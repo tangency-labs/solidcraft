@@ -49,7 +49,7 @@ use solidcraft_geom::drawing_detail::Boundary;
 use solidcraft_geom::drawing_sheet::view_letter;
 use solidcraft_geom::drawing_view::{NamedView, ProjectedSide, Scale, is_paper_coordinate, projected_basis};
 use solidcraft_geom::paper::MAX_SIDE_MM;
-use solidcraft_geom::paper::line::LineGroup;
+use solidcraft_geom::paper::line::{LineGroup, LineWeights, Pens};
 use solidcraft_render::VisualStyle;
 
 use super::cutting_line::{CuttingLine, SectionKind};
@@ -676,6 +676,8 @@ pub struct ResolvedView {
     pub shows: Setting<Shows>,
     /// The line group its lines are drawn in: the chain's, else its sheet's, else the drawing's.
     pub line_group: Setting<LineGroup>,
+    /// The line weights its lines are drawn with (#25625): its sheet's over the drawing's.
+    pub line_weights: LineWeights,
     pub reference_shown_percent: f64,
     /// The state of its assembly it draws: assembled, or an exploded view of the design.
     pub exploded: Setting<Exploded>,
@@ -698,6 +700,11 @@ pub struct ResolvedView {
 }
 
 impl ResolvedView {
+    /// What its lines are drawn with: its line group and its line weights.
+    pub fn pens(&self) -> Pens {
+        Pens::new(self.line_group.value, self.line_weights)
+    }
+
     /// Its basis turned anticlockwise on paper by its rotation, about the basis's normal: what its
     /// picture, its box and its place on paper are drawn through. `basis` stays the model's: its
     /// dimensions measure on it and the views made from it fold from it. Unturned, `basis` itself; a
@@ -1228,7 +1235,9 @@ impl Drawing {
         let mut contents = self.with_contents(broken);
         contents.views.clear();
         contents.dimensions.clear();
-        require(contents.is_empty(), || "not supported yet: annotations or sketches on a broken view, other than linear and angle dimensions".into())
+        require(contents.is_empty(), || {
+            "a broken view can only have linear and angle dimensions for now: remove its other annotations and sketches first".into()
+        })
     }
 
     /// Whether a view can be made from view `parent`, the one rule a new view, a saved one and a
@@ -1258,7 +1267,10 @@ impl Drawing {
 
     /// Whether a detail view can be made of view `parent`: one a view can be made from
     /// ([`Self::can_project_from`]). A detail of a section view keeps its cut ([`Self::resolve_view`]).
+    /// One of a pictorial view is refused in its own words: nothing is projected from it.
     pub fn can_detail(&self, parent: u64) -> Result<()> {
+        let pictorial = matches!(self.view(parent).map(|view| &view.kind), Some(ViewKind::Pictorial { .. }));
+        require(!pictorial, || "not supported yet: a detail view of a pictorial view; one of a base view that looks the same way works".into())?;
         self.can_make_from(parent)
     }
 
@@ -1365,6 +1377,7 @@ impl Drawing {
             hide_bodies: or_default(&chain, |s| s.hide_bodies.clone().map(Some), None),
             shows: or_default(&chain, |s| s.shows, Shows::All),
             line_group,
+            line_weights: sheet.map_or(self.line_weights, |sheet| sheet.line_weights.over(self.line_weights)),
             reference_shown_percent: chain.first().map_or(0.0, |view| view.reference_shown_percent),
             exploded: or_default(&chain, |s| s.exploded, Exploded::Assembled),
             pose: or_default(&chain, |s| s.pose.clone(), Pose::Designed),

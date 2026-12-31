@@ -25,9 +25,10 @@ pub struct ZoneParams {
 pub struct ZoneResult {
     pub frame: u64,
     /// `ok`; `lost`, `ambiguous`, `suppressed`, `failed` or `unmeasurable` when its face or a datum
-    /// isn't found as one flat face (`ambiguous` too when two datum features share a letter);
-    /// `invalid` when the frame can't have a zone as it is; `not_yet` when a zone like it isn't
-    /// described yet.
+    /// isn't found as one flat face (`ambiguous` too when two datum features share a letter,
+    /// `unmeasurable` too when a name is found, but not by its exact history); `invalid` when the
+    /// frame can't have a zone as it is, such as one with a datum on another component's face;
+    /// `not_yet` when a zone like it isn't described yet.
     pub status: String,
     /// Why there is no zone.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -70,7 +71,8 @@ pub enum ZoneShapeWord {
 pub struct MiddlePlane {
     /// The middle (centroid) of the face's area, in mm.
     pub point: [f64; 3],
-    /// The face's unit normal, out of the material.
+    /// Its unit normal, on the side of the face's own, out of the material. For parallelism and
+    /// perpendicularity it is at exactly 0° or 90° to the first datum, else it is the face's.
     pub normal: [f64; 3],
 }
 

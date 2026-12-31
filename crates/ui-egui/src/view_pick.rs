@@ -38,7 +38,7 @@ const DEFAULT_MODEL_H: f64 = 600.0;
 /// clips at `n·p <= n·o`; this is the same hairline `clip_segment` allows).
 pub(crate) const SECTION_EPS: f64 = 1e-6;
 
-/// Crossings one body may contribute before the section-cap walk gives up on it.
+/// Crossings one body may contribute before the section-cap walk stops counting and asks the body.
 const MAX_CROSSINGS: usize = 64;
 
 /// One input: the raw request (echoed back), its screen pixel when it came from one, and
@@ -173,7 +173,7 @@ pub fn pick_command(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
     }
     let replaced: &[String] = &skipped;
     let section = crate::viewport::section_planes(app);
-    let wireframe = app.ui.visual_style == 2;
+    let wireframe = crate::viewport::uniform_wireframe(app);
     let slack = crate::viewport::scene_pick_slack(app);
     let occ = occurrence_map(app);
     let comps = component_names(app);
@@ -232,7 +232,10 @@ pub fn pick_command(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
         }
         // Its edge or vertex with no face of it along the ray (right on its outline): answered
         // on its own, as a pixel off every face is.
-        let edge_only = on_disabled.filter(|body| kept.first().is_some_and(|c| &c.body != *body)).cloned();
+        // A wire body has no face to carry its edge or vertex. A shaded face
+        // behind it still answers through the open space between lines.
+        let on_wire = edge.as_ref().filter(|e| e.wire).map(|e| &e.body).or_else(|| vertex.as_ref().filter(|v| v.wire).map(|v| &v.body));
+        let edge_only = on_wire.or_else(|| on_disabled.filter(|body| kept.first().is_some_and(|c| &c.body != *body))).cloned();
         // Whatever is nearest in front hides the cloud: the first kept face or the section's cap.
         let cover_t = match (kept.first().map(|c| c.t), cap.as_ref().map(|c| c.t)) {
             (Some(f), Some(c)) => Some(f.min(c)),
@@ -327,6 +330,7 @@ fn face_candidates(
     feedback: Option<&egui::Context>,
 ) -> Option<Vec<Cand>> {
     let mut out = Vec::new();
+    let wireframe = crate::viewport::uniform_wireframe(app);
     for (i, b) in st.bodies.iter().enumerate() {
         if !crate::viewport::body_shown(app, &b.name) || replaced.contains(&b.name) {
             continue;
@@ -336,7 +340,7 @@ fn face_candidates(
         // does an Isolate's wireframe: only its edges are drawn.
         if (ghosted && !include_ghosted)
             || crate::viewport::frame_ghosted(app, b)
-            || crate::viewport::wire_ghost(app, b)
+            || crate::viewport::wire_faces_absent(app, b, wireframe)
             || crate::viewport::bead_passes_click(app, b)
         {
             continue;
@@ -448,6 +452,14 @@ pub(crate) fn section_entry(planes: &[SectionPlane], o: Vec3, d: Vec3) -> Option
     (lo > 0.0 && lo < hi).then_some((lo, i))
 }
 
+/// The part of the segment from `a` to `b` the section keeps.
+pub(crate) fn section_kept_part(planes: &[SectionPlane], a: Vec3, b: Vec3) -> Option<(Vec3, Vec3)> {
+    let end = |p: Vec3, q: Vec3| {
+        if section_keeps(planes, p) { Some(p) } else { section_entry(planes, p, q - p).filter(|(t, _)| *t < 1.0).map(|(t, _)| p + (q - p) * t) }
+    };
+    Some((end(a, b)?, end(b, a)?))
+}
+
 /// A cut cap under a pick: where, in which body, and the plane it is a cut face of.
 pub(crate) struct CapHit {
     pub t: f64,
@@ -528,8 +540,9 @@ fn cap_at(app: &SolveApp, proj: &crate::viewport::Proj, pos: Pos2, include_ghost
 
 /// The body the ray `o + d·t` is inside of at `t_cap` (where it crosses the section plane): an
 /// odd number of mesh crossings before it. The walk re-raycasts each body past every crossing
-/// it finds, bounded per body. The viewport's picker asks the same, so a cut cap hides what lies
-/// behind it there too.
+/// it finds, bounded per body; past that bound the body itself says whether the place is in its
+/// material. The viewport's picker asks the same, so a cut cap hides what lies behind it there
+/// too.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn body_cut_at(
     app: &SolveApp,
@@ -543,6 +556,7 @@ pub(crate) fn body_cut_at(
     active_bodies: &Option<crate::viewport::ActiveBodyNames>,
 ) -> Option<String> {
     let walk_eps = 1e-6 * (1.0 + crate::viewport::scene_radius(app));
+    let wireframe = crate::viewport::uniform_wireframe(app);
     for (i, b) in st.bodies.iter().enumerate() {
         if !crate::viewport::body_shown(app, &b.name) || replaced.contains(&b.name) {
             continue;
@@ -552,7 +566,10 @@ pub(crate) fn body_cut_at(
         }
         // Ghost Frame Members lets picks through a member, its cut too, as `face_candidates` does;
         // an Isolate's wireframe has no faces to cut.
-        if crate::viewport::frame_ghosted(app, b) || crate::viewport::wire_ghost(app, b) || crate::viewport::bead_passes_click(app, b) {
+        if crate::viewport::frame_ghosted(app, b)
+            || crate::viewport::wire_faces_absent(app, b, wireframe)
+            || crate::viewport::bead_passes_click(app, b)
+        {
             continue;
         }
         // A sheet or an open shell has no inside to cut: a ray crossing it once is not within
@@ -583,7 +600,14 @@ pub(crate) fn body_cut_at(
                 break;
             }
         }
-        if crossings % 2 == 1 {
+        // A body with more walls in front than the walk counts is asked itself, on its exact faces
+        // (a mesh body on its triangles).
+        let inside = if crossings > MAX_CROSSINGS {
+            b.body.classify_point(o + d * t_cap).is_ok_and(|at| at == solidcraft_kernel::PointClass::Inside)
+        } else {
+            crossings % 2 == 1
+        };
+        if inside {
             return Some(b.name.clone());
         }
     }
@@ -663,7 +687,12 @@ fn near_edges(
                             && best_v.as_ref().is_none_or(|x| dd < x.dist_px)
                             && !running_on.get_or_init(|| b.running_on()).at(ei, end)
                         {
-                            best_v = Some(VertexHit { body: b.name.clone(), dist_px: dd, point: v });
+                            best_v = Some(VertexHit {
+                                body: b.name.clone(),
+                                wire: crate::viewport::wire_faces_absent(app, b, wireframe),
+                                dist_px: dd,
+                                point: v,
+                            });
                         }
                     }
                 }
@@ -679,7 +708,13 @@ fn near_edges(
                 && best_e.as_ref().is_none_or(|x| dd < x.dist_px)
             {
                 let k = seg_param(pos, a, c);
-                best_e = Some(EdgeHit { body: b.name.clone(), index: ei, dist_px: dd, point: p0 + (p1 - p0) * f64::from(k) });
+                best_e = Some(EdgeHit {
+                    body: b.name.clone(),
+                    wire: crate::viewport::wire_faces_absent(app, b, wireframe),
+                    index: ei,
+                    dist_px: dd,
+                    point: p0 + (p1 - p0) * f64::from(k),
+                });
             }
         }
     }
@@ -689,6 +724,7 @@ fn near_edges(
 struct EdgeHit {
     /// The body the edge belongs to: a hit reports it only on that body.
     body: String,
+    wire: bool,
     index: usize,
     dist_px: f32,
     point: Vec3,
@@ -696,6 +732,7 @@ struct EdgeHit {
 
 struct VertexHit {
     body: String,
+    wire: bool,
     dist_px: f32,
     point: Vec3,
 }

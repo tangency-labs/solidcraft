@@ -208,10 +208,7 @@ pub fn rows<H: ToolBody>(app: &mut SolveApp, host: &mut H, f: &mut CouplingForm,
         f.animate = !f.animate;
     }
     if f.animate {
-        let now = host.time_seconds();
-        // 48 steps over 4 s: each one a preview.
-        f.phase = ((now / 4.0).fract() * 48.0).floor() / 48.0;
-        host.request_frame_after(std::time::Duration::from_millis(30));
+        crate::dialogs_assembly::play_on(app, host, &mut f.phase, 4.0, 48.0);
     }
     enter
 }

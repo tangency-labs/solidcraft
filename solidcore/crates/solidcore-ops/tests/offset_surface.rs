@@ -403,7 +403,7 @@ fn tight_corner_face_offsets_in_both_directions() {
                 matches!(
                     &f.surface,
                     Surface::RationalSpline { homogeneous, .. }
-                        if homogeneous.len() == 3 && homogeneous[0].len() == 3
+                        if homogeneous.len() == 9 && homogeneous[0].len() == 3
                 )
                 .then_some(i)
             })
