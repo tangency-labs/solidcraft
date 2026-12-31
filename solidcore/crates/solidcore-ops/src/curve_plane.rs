@@ -120,7 +120,7 @@ fn one_line(curves: &[Curve]) -> Result<Option<(Vec3, Vec3)>> {
             Curve::RationalSpline { homogeneous, .. } => points.extend(
                 homogeneous
                     .iter()
-                    .map(|[x, y, z, w]| Vec3::new(x / w, y / w, z / w)),
+                    .map(|[x, y, z, w]| Vec3::new(*x, *y, *z) / *w),
             ),
             Curve::Circle { .. } | Curve::Ellipse { .. } | Curve::SurfaceIntersection { .. } => {
                 return Ok(None)
@@ -261,5 +261,32 @@ mod tests {
         };
         assert_eq!(plane_of(&[a, b]), Ok(None));
         assert_eq!(plane_of(&[]), Err(Error::Argument));
+    }
+
+    /// A straight curve with a weight of 2 in its middle: its control points are (0, 3), (2, 3), (6, 3)
+    /// and (10, 3) once divided by their weights, on the line y = 3, so any plane through it will do.
+    #[test]
+    fn a_weighted_curve_along_a_line_is_read_at_its_points() {
+        let straight = Curve::RationalSpline {
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            homogeneous: vec![
+                [0.0, 3.0, 0.0, 1.0],
+                [4.0, 6.0, 0.0, 2.0],
+                [12.0, 6.0, 0.0, 2.0],
+                [10.0, 3.0, 0.0, 1.0],
+            ],
+        };
+        let chain = [straight];
+        assert_eq!(
+            growth_plane(&chain, None).unwrap(),
+            CurvesPlane::AlongOneLine
+        );
+        let CurvesPlane::In(p) = growth_plane(&chain, Some(Vec3::Y)).unwrap() else {
+            panic!("one plane")
+        };
+        assert!(
+            p.origin.y == 3.0 && p.normal().dist(Vec3::Y) < 1e-12,
+            "{p:?}"
+        );
     }
 }
