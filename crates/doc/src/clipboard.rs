@@ -1543,7 +1543,7 @@ mod clone_tests {
     fn the_way_pieces_are_counted_is_remapped_as_the_names_picked_on_them() {
         let mut doc = crate::Document::new("Copy");
         let plane = PlaneRef::Origin { name: "XY".into() };
-        let mirror = FeatureKind::Mirror { features: vec![], plane, bodies: vec![], combine: false, placements: vec![] };
+        let mirror = FeatureKind::Mirror { features: vec![], plane, bodies: vec![], combine: false, placements: vec![], remove_originals: false };
         let id = doc.add_feature(mirror, None).unwrap();
         let feature = doc.feature_mut(id).unwrap();
         let pieces = "F8:blend(F6:side:l4|F6:top)#[F6:top]";
@@ -1574,6 +1574,7 @@ mod clone_tests {
                     bodies: vec!["Source".into()],
                     combine: false,
                     placements: vec![vec![4, 9]],
+                    remove_originals: false,
                 },
                 None,
             )
@@ -1609,6 +1610,7 @@ mod clone_tests {
             bodies: Vec::new(),
             combine: false,
             placements: Vec::new(),
+            remove_originals: false,
         };
         let mirror = |id, copy_places| {
             let mut doc = crate::Document::new("Source");

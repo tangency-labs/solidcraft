@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.mirror_remove_originals": "Remove Originals",
+    "ui.mirror_remove_originals_tip": "Keep only the mirrored copies: the picked bodies are removed."
+  },
+  "ar": {
+    "ui.mirror_remove_originals": "إزالة الأجسام الأصلية",
+    "ui.mirror_remove_originals_tip": "يحتفظ بالنسخ المعكوسة فقط: تُزال الأجسام المختارة."
+  },
+  "de": {
+    "ui.mirror_remove_originals": "Originale entfernen",
+    "ui.mirror_remove_originals_tip": "Behält nur die gespiegelten Kopien: Die gewählten Körper werden entfernt."
+  },
+  "he": {
+    "ui.mirror_remove_originals": "הסרת המקור",
+    "ui.mirror_remove_originals_tip": "משאיר רק את ההעתקים המשוקפים: הגופים שנבחרו מוסרים."
+  },
+  "ja": {
+    "ui.mirror_remove_originals": "元のボディを削除",
+    "ui.mirror_remove_originals_tip": "ミラーしたコピーだけを残し、選択したボディは削除します。"
+  },
+  "ko": {
+    "ui.mirror_remove_originals": "원본 제거",
+    "ui.mirror_remove_originals_tip": "대칭 복사본만 남기고 선택한 바디는 제거합니다."
+  },
+  "vi": {
+    "ui.mirror_remove_originals": "Xóa khối gốc",
+    "ui.mirror_remove_originals_tip": "Chỉ giữ lại các bản sao đối xứng: các khối đã chọn sẽ bị xóa."
+  },
+  "zh": {
+    "ui.mirror_remove_originals": "移除原始实体",
+    "ui.mirror_remove_originals_tip": "只保留镜像副本：所选实体将被移除。"
+  }
+}

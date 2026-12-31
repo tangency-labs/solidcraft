@@ -45,6 +45,7 @@ pub(crate) use dense::angle_step;
 pub(crate) use dense::name_row;
 pub(crate) use dense::primitive_label;
 pub(crate) use dense::{AXIS_OFFSETS, axis_offsets};
+pub(crate) use dense::{REMOVE_ORIGINALS, removes_originals};
 pub(crate) use targets::AutoTargets;
 pub(crate) use tool_definitions::fields as tool_fields;
 #[path = "dialogs_transform_face.rs"]
@@ -15305,6 +15306,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             if takes_fixed_face(&d.kind) && (k == FIXED_FACE || k == FIXED_OFFER) {
                 continue;
             }
+            // Remove Originals goes with bodies only.
+            if matches!(d.kind, Kind::Mirror) && k == REMOVE_ORIGINALS && !m.contains_key("bodies") {
+                continue;
+            }
             // Join goes with bodies, the copy's kind and whether it follows with components.
             if matches!(d.kind, Kind::Mirror) {
                 let applies = match k.as_str() {
@@ -18426,7 +18431,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             d
         }
-        FeatureKind::Mirror { features, plane, bodies, placements, combine } => {
+        FeatureKind::Mirror { features, plane, bodies, placements, combine, remove_originals } => {
             let mut d = start("solid.mirror")?;
             let ids: Vec<u64> = features.iter().map(|f| f.0).collect();
             // Replay references stay features, including features that created a body.
@@ -18457,6 +18462,9 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             // Body copies are a new body or joined to their source; a feature replay keeps its own operation.
             if !as_features {
                 d.extra.insert("combine".into(), json!(combine));
+                if *remove_originals {
+                    d.extra.insert(REMOVE_ORIGINALS.into(), json!(true));
+                }
             }
             d
         }

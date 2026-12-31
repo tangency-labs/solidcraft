@@ -1420,6 +1420,7 @@ fn body_pattern_measure_isolates_edits_nesting_placements_saved_and_nonrigid_cop
             bodies: vec!["MirSrc".into()],
             combine: false,
             placements: Vec::new(),
+            remove_originals: false,
         };
         doc.add_feature(mirror, None).unwrap();
         let mut model = Model::new();
@@ -4254,6 +4255,7 @@ fn mirror_of(doc: &mut Document, features: &[u64], plane: PlaneRef) -> u64 {
         bodies: Vec::new(),
         combine: false,
         placements: Vec::new(),
+        remove_originals: false,
     };
     doc.add_feature(kind, None).unwrap()
 }
@@ -10303,6 +10305,7 @@ fn unrelated_earlier_edits_keep_downstream_shell_scale_mirror_and_extrude_patter
                 bodies: vec!["BlockB".into()],
                 combine: false,
                 placements: Vec::new(),
+                remove_originals: false,
             },
             Some("MirrorB"),
         )
@@ -11947,6 +11950,7 @@ fn parallel_pattern_mirror_fillet_scale_move_and_cut_are_deterministic() {
             bodies: vec![BodyName("M0".into()), BodyName("M1".into()), BodyName("M2".into())],
             combine: false,
             placements: Vec::new(),
+            remove_originals: false,
         },
         None,
     )
@@ -14055,6 +14059,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 bodies: vec!["ArmCopyBody".into()],
                 combine: false,
                 placements: Vec::new(),
+                remove_originals: false,
             },
             Some("ArmMirror"),
         )
@@ -14347,6 +14352,7 @@ fn shared_evaluation_falls_back_on_cross_component_parametric_dependencies() {
                 bodies: vec!["Cube".into()],
                 combine: false,
                 placements: vec![vec![occ]],
+                remove_originals: false,
             },
             None,
         )
@@ -15264,6 +15270,7 @@ fn cosmetic_threads_follow_body_patterns_and_mirrors() {
                 bodies: vec!["Plate".into()],
                 combine: join,
                 placements: Vec::new(),
+                remove_originals: false,
             }
         } else {
             let mut kind = pattern_along_x(0);
@@ -15394,6 +15401,7 @@ fn saved_body_copies_without_thread_marker_rebuild() {
                 bodies: vec!["Plate".into()],
                 combine: false,
                 placements: Vec::new(),
+                remove_originals: false,
             }
         } else {
             let mut kind = pattern_along_x(0);
@@ -15466,6 +15474,7 @@ fn mirrored_in_yz(make: impl FnOnce(&mut Document)) -> (Document, u64, Model) {
                 bodies: vec![name.as_str().into()],
                 combine: false,
                 placements: Vec::new(),
+                remove_originals: false,
             },
             None,
         )
@@ -15548,6 +15557,7 @@ fn a_mirror_of_a_torus_cut_is_salted_and_one_of_a_box_cut_is_not() {
                     bodies: Vec::new(),
                     combine: false,
                     placements: Vec::new(),
+                    remove_originals: false,
                 },
                 None,
             )
@@ -15604,6 +15614,7 @@ fn a_mirror_of_a_combine_with_a_torus_tool_is_salted() {
         bodies: Vec::new(),
         combine: false,
         placements: Vec::new(),
+        remove_originals: false,
     };
     let id = doc.add_feature(kind, None).unwrap();
     let model = built(&doc);
@@ -15683,6 +15694,7 @@ fn a_mirror_or_pattern_that_replays_a_hole_is_salted_and_one_of_a_box_cut_is_not
                 bodies: Vec::new(),
                 combine: false,
                 placements: Vec::new(),
+                remove_originals: false,
             }
         } else {
             pattern_along_x(src)
@@ -15828,6 +15840,7 @@ fn a_saved_mirror_of_an_edge_flange_rebuilds_once_and_the_flange_keeps_its_resul
         plane: PlaneRef::Origin { name: "YZ".into() },
         bodies: Vec::new(),
         combine: false,
+        remove_originals: false,
         placements: Vec::new(),
     };
     let copy = doc.add_feature(mirror, None).unwrap();
@@ -16325,6 +16338,7 @@ fn mirrored_threads_follow_occurrence_past_unrelated_feature() {
                 bodies: vec!["Plate".into()],
                 combine: false,
                 placements: vec![vec![occurrence]],
+                remove_originals: false,
             },
             None,
         )
@@ -16379,6 +16393,7 @@ fn mirrored_modelled_threads_follow_occurrence_past_unrelated_feature() {
                 bodies: vec!["Plate".into()],
                 combine: false,
                 placements: vec![vec![occurrence]],
+                remove_originals: false,
             },
             None,
         )
@@ -16415,6 +16430,7 @@ fn repeated_combined_mirror_has_no_duplicate_modelled_threads() {
             bodies: vec!["Plate".into(), "Plate".into()],
             combine: true,
             placements: Vec::new(),
+            remove_originals: false,
         },
         None,
     )
@@ -16441,6 +16457,7 @@ fn repeated_combined_mirror_has_no_duplicate_threads() {
             bodies: vec!["Plate".into(), "Plate".into()],
             combine: true,
             placements: Vec::new(),
+            remove_originals: false,
         },
         None,
     )
@@ -21357,7 +21374,14 @@ mod placement_component_table {
             _ => {
                 let hole = *holes.last()?;
                 let plane = PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "YZ".into() }), distance: "3 mm".into() };
-                Some(FeatureKind::Mirror { features: vec![FeatureId(hole)], plane, bodies: Vec::new(), combine: false, placements: Vec::new() })
+                Some(FeatureKind::Mirror {
+                    features: vec![FeatureId(hole)],
+                    plane,
+                    bodies: Vec::new(),
+                    combine: false,
+                    placements: Vec::new(),
+                    remove_originals: false,
+                })
             }
         }?;
         let id = doc.add_feature(kind, None).ok()?;
@@ -22920,6 +22944,7 @@ fn a_replay_before_an_adopted_sketch_moves_the_fingerprint_start_back() {
                 bodies: Vec::new(),
                 combine: false,
                 placements: Vec::new(),
+                remove_originals: false,
             },
             Some("M"),
         )

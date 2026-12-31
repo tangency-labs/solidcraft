@@ -282,6 +282,7 @@ fn schemas_and_the_key_check_agree() {
             "participants",
             "placements",
             "plane",
+            "remove_originals",
             "symmetry",
             "touching",
         ],
