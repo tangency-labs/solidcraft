@@ -925,6 +925,7 @@ ui.palette                        the view: the command search; tested in crates
 ui.toggle_visibility              the view: hides what the app has selected; tested in crates/ui-egui/src/keymap.rs
 view.ambient_occlusion            the view: camera, layout, display
 view.angle_readout                the view: camera, layout, display
+view.annotate                     draws marks on a picture of the view, no geometry; tested in crates/ui-egui/src/view_annotate_tests.rs
 view.apply                        the view: camera, layout, display
 view.back                         the view: camera, layout, display
 view.body_styles                  display only: view_body_styles_requires_a_boolean_and_leaves_saved_styles_alone (crates/engine/tests/unit/schema/view_navigation_tests.rs)

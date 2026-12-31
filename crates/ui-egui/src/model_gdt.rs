@@ -221,8 +221,9 @@ fn mode_plane(app: &SolveApp) -> Option<On> {
 /// The Annotate tab's tools, which enter Annotate mode: its GD&T tools wherever they are started
 /// from, and any other tool when it is started from the tab.
 pub(crate) fn enters_mode(app: &SolveApp, id: &str) -> bool {
-    // The 3D Brush draws in its own ink sketch, with its own Finish.
-    if id == crate::brush_3d::COMMAND {
+    // The 3D Brush draws in its own ink sketch, with its own Finish; In-View Annotation draws on a
+    // picture and leaves the design alone.
+    if matches!(id, crate::brush_3d::COMMAND | crate::view_annotate::COMMAND) {
         return false;
     }
     matches!(id, DATUM | FRAME)

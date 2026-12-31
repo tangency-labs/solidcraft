@@ -41,7 +41,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&ASSISTANT_MARKUP_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::edit::MarkupResult>)
-        .params("{marks: [{kind: pen | arrow | rectangle | ellipse, points: [[x, y], …]}]}, places as fractions of the view from its top left corner. Puts a picture of the view with the marks on the Assistant's next message and returns its name. The app only: a headless call is refused. The design is not changed"),
+        .params("{marks: [{kind: pen | line | arrow | rectangle | ellipse | text, points: [[x, y], …], color?: #rrggbb, width?: points, text?}]}, places as fractions of the view from its top left corner. Puts a picture of the view with the marks on the Assistant's next message and returns its name. The app only: a headless call is refused. The design is not changed"),
     CommandSpec::new("ui.assistant", "Toggle Assistant", crate::checked!("ui.assistant", assistant))
         .any_part()
         .icon("assistant")

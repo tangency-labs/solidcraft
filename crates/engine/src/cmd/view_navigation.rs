@@ -8,21 +8,22 @@ use solidcraft_viewport::{Camera, StandardView};
 use super::CommandSpec;
 use crate::params::{bad, direction3, num, req_vec2, req_vec3};
 use crate::schema::view_navigation::{
-    AmbientOcclusionParams, AmbientOcclusionResult, BrowserTreeParams, BrowserTreeResult, CameraReply, DisplayToggleParams, DisplayToggleResult,
-    FitHomeParams, FitHomeResult, GraphicsPreset, GraphicsPresetParams, GraphicsPresetResult, HistoryDock, HistoryLayoutParams, HistoryLayoutResult,
-    LayoutMode, LayoutParams, LayoutResult, NavigateParams, NavigateResult, NavigationBarParams, NavigationBarResult, NavigationTool,
-    NavigatorParams, NormalToParams, NormalToReply, PerspectiveParams, PerspectiveResult, PresetQuality, RenderBrowser, RenderFocus, RenderLive,
-    RenderPanelVisibilityParams, RenderPanelVisibilityResult, RenderSelect, RenderStageParams, RenderStageResult, RibbonTabsOnly,
-    RibbonTabsOnlyParams, StandardViewParams, TabStep, TabStepParams, TimelinePanelParams, TimelinePanelResult, ToolParams, ToolResult,
-    ToolbarResetAll, ToolbarResetAllParams, VisualStyle, VisualStyleParams, VisualStyleResult, ZoomTool,
+    AmbientOcclusionParams, AmbientOcclusionResult, AnnotateParams, AnnotateResult, BrowserTreeParams, BrowserTreeResult, CameraReply,
+    DisplayToggleParams, DisplayToggleResult, FitHomeParams, FitHomeResult, GraphicsPreset, GraphicsPresetParams, GraphicsPresetResult, HistoryDock,
+    HistoryLayoutParams, HistoryLayoutResult, LayoutMode, LayoutParams, LayoutResult, NavigateParams, NavigateResult, NavigationBarParams,
+    NavigationBarResult, NavigationTool, NavigatorParams, NormalToParams, NormalToReply, PerspectiveParams, PerspectiveResult, PresetQuality,
+    RenderBrowser, RenderFocus, RenderLive, RenderPanelVisibilityParams, RenderPanelVisibilityResult, RenderSelect, RenderStageParams,
+    RenderStageResult, RibbonTabsOnly, RibbonTabsOnlyParams, StandardViewParams, TabStep, TabStepParams, TimelinePanelParams, TimelinePanelResult,
+    ToolParams, ToolResult, ToolbarResetAll, ToolbarResetAllParams, VisualStyle, VisualStyleParams, VisualStyleResult, ZoomTool,
 };
 use crate::schema::{TypedContract, output_schema_for};
-use crate::{Result, Sel, Session};
+use crate::{EngineError, Result, Sel, Session};
 
 const ZOOM_TOOL_CONTRACT: TypedContract<ZoomTool> = TypedContract::new();
 const GROUND_SHADOW_CONTRACT: TypedContract<crate::schema::view_navigation::GroundShadowParams> = TypedContract::new();
 const DISPLAY_TOGGLE_CONTRACT: TypedContract<DisplayToggleParams> = TypedContract::new();
 const NAVIGATION_BAR_CONTRACT: TypedContract<NavigationBarParams> = TypedContract::new();
+const ANNOTATE_CONTRACT: TypedContract<AnnotateParams> = TypedContract::new();
 const FOCUS_CONTRACT: TypedContract<RenderFocus> = TypedContract::new();
 const NAVIGATOR_CONTRACT: TypedContract<NavigatorParams> = TypedContract::new();
 const RENDER_LIVE_CONTRACT: TypedContract<RenderLive> = TypedContract::new();
@@ -164,6 +165,10 @@ CommandSpec::new("view.review", "Review", crate::checked!("view.review", review)
     .at("SOLID", "INSPECT").icon("review_mark").noundo().doc_only()
     .contract(&NAVIGATION_BAR_CONTRACT).output(output_schema_for::<NavigationBarResult>)
     .params("visible?: bool (omitted: toggle) → visible?; show the Review list and the review pins on the model, and let M mark (window setting; the markups themselves are markup.*)"),
+CommandSpec::new("view.annotate", "In-View Annotation", crate::checked!("view.annotate", annotate))
+    .any_part().at("SOLID", "INSPECT").icon("edit").noundo().doc_only()
+    .contract(&ANNOTATE_CONTRACT).output(output_schema_for::<AnnotateResult>)
+    .params("{marks: [{kind: pen | line | arrow | rectangle | ellipse | text, points: [[x, y], …], color?: #rrggbb, width?: points, text?}]}, places as fractions of the view from its top left corner → marks, width, height. Copies a picture of the view with the marks to the clipboard. The app only: a headless call is refused. The design is not changed; never opens a dialog (a toolbar start opens the drawing tools)"),
 CommandSpec::new("view.navigator", "Custom View Navigator", crate::checked!("view.navigator", navigator))
     .icon("nav_settings").noundo().doc_only()
     .contract(&NAVIGATOR_CONTRACT).output(output_schema_for::<NavigatorParams>)
@@ -627,6 +632,12 @@ fn parts_library(_s: &mut Session, p: &Value) -> Result<Value> {
     view_toggle(p, "view.parts_library", "visible")
 }
 
+/// `view.annotate`: the app draws the picture and copies it (`view_annotate` in `ui-egui`).
+fn annotate(_s: &mut Session, p: &Value) -> Result<Value> {
+    crate::schema::view_navigation::annotate_params(p).map_err(|e| bad("view.annotate", e))?;
+    Err(EngineError::Other("view.annotate copies a picture of the view in the app; no view or clipboard exists in a headless session".into()))
+}
+
 /// `view.browser`: the Browser tree panel is a window setting, so the engine only checks the
 /// request and echoes it. The window opens or closes the panel; the design is not changed.
 fn browser_tree(_s: &mut Session, p: &Value) -> Result<Value> {
@@ -1067,6 +1078,31 @@ mod tests {
         assert_eq!(s.doc.to_json(), before);
         assert!(s.undo.is_empty());
         assert!(s.camera.is_none());
+    }
+
+    /// `view.annotate` checks its marks as the app does, then says that it needs the app.
+    #[test]
+    fn annotating_the_view_checks_its_marks_and_needs_the_app() {
+        let mut s = Session::default();
+        let before = s.doc.to_json();
+        let mut refused = |params: Value| s.execute("view.annotate", &params).unwrap_err().to_string();
+        let marks = json!([
+            {"kind": "line", "points": [[0, 0], [1, 1]], "color": "#0a7Fff", "width": 8},
+            {"kind": "text", "points": [[0.5, 0.5]], "text": "too thin"},
+        ]);
+        let right = refused(json!({"marks": marks}));
+        assert!(right.contains("headless session"), "{right}");
+        for (params, says) in [
+            (json!({}), "marks"),
+            (json!({"marks": []}), "1 to 200 marks"),
+            (json!({"marks": marks, "to": "file"}), "to"),
+            (json!({"marks": [{"kind": "text", "points": [[0.5, 0.5]]}]}), "marks[0].text: give 1 to 500 characters"),
+        ] {
+            let error = refused(params);
+            assert!(error.contains(says) && !error.contains("headless"), "{error}");
+        }
+        assert_eq!(s.doc.to_json(), before);
+        assert!(s.undo.is_empty());
     }
 
     /// `view.toolbar_reset_all` takes no parameters, refuses any, and leaves the design and undo.

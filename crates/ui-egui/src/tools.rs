@@ -27,6 +27,7 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
         })
     },
     crate::agent_chat::markup::registration,
+    crate::agent_chat::markup::annotate_registration,
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "annotation.zone.save_check",

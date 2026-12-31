@@ -411,7 +411,7 @@ pub(crate) fn header_field(app: &mut SolveApp, ui: &mut egui::Ui) {
 /// end. Never in Render, which has its own search.
 pub(crate) fn bar_shown(app: &SolveApp) -> bool {
     let search = &app.tree.search;
-    !crate::render_workspace::active(app) && (search.shown || search.on())
+    !crate::render_workspace::active(app) && !crate::agent_chat::markup::drawing(app) && (search.shown || search.on())
 }
 
 /// Only this view filter gives the design history priority over text undo.

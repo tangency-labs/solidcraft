@@ -771,8 +771,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             /// Pick what the agent chat's next message is about (#2286): elements, features and bodies.
             /// OK hands the picks to the chat (`agent_chat::pick_done`); nothing is run.
             ChatContext,
-            /// Draw on the view for the Assistant (`agent_chat::markup`): OK puts the picture on the
-            /// next message; nothing is run.
+            /// Draw on the view (`view_annotate`): the picture goes to the clipboard or on the
+            /// Assistant's next message; nothing is run.
             Markup(crate::agent_chat::markup::Markup),
             /// The selection fields of a plugin command's dialog (`plugin_menu`, by its dialog id):
             /// the viewport picks into them as into any dialog's inputs, while the plugin's own
@@ -1843,7 +1843,12 @@ impl Dialog {
         let s = &app.session;
         let has_bodies = !crate::open_meshing::session_world(s).bodies.is_empty();
         let mut d = match id {
-            crate::agent_chat::markup::COMMAND => return Some(crate::agent_chat::markup::dialog()),
+            crate::agent_chat::markup::COMMAND => {
+                return Some(crate::agent_chat::markup::dialog(crate::view_annotate::To::Assistant, Default::default()));
+            }
+            crate::view_annotate::COMMAND => {
+                return Some(crate::agent_chat::markup::dialog(crate::view_annotate::To::Clipboard, Default::default()));
+            }
             crate::brush_3d::EDIT => {
                 let edit = crate::brush_3d::EditStroke::selected(app)?;
                 return Some(Dialog::new(Kind::EditInk(edit), vec![]));
@@ -3946,6 +3951,12 @@ impl Dialog {
             (state.panel.section_picked, state.panel.skipping) = (None, false);
             return true;
         }
+        // Words being typed on the view.
+        if let Kind::Markup(markup) = &mut self.kind
+            && markup.drop_text()
+        {
+            return true;
+        }
         let mut cleared = false;
         for input in &mut self.inputs {
             if input.multi && input.places && !input.items.is_empty() {
@@ -6009,7 +6020,8 @@ fn title(k: &Kind) -> &'static str {
         Kind::BoundaryFill { .. } => "BOUNDARY FILL",
         Kind::Remove => "REMOVE",
         Kind::ChatContext => "PICK CONTEXT",
-        Kind::Markup(_) => "ui.markup.title",
+        Kind::Markup(k) if k.to == crate::view_annotate::To::Assistant => "ui.markup.title",
+        Kind::Markup(_) => "ui.annotate.title",
         Kind::PluginPick { .. } => "PLUGIN",
         Kind::PathPattern { .. } => "PATTERN ON PATH",
         Kind::Split { .. } => "SPLIT BODY",
@@ -9417,6 +9429,7 @@ pub(crate) fn action_labels(kind: &Kind) -> (&'static str, &'static str) {
         Kind::Package(_) => ("package.button", "Cancel"),
         Kind::ViewDxf { .. } | Kind::Sheet(crate::dialogs_sheet::Sm::ExportDxf { .. }) => ("Export DXF…", "Cancel"),
         Kind::Section { .. } => ("Save", "Cancel"),
+        Kind::Markup(k) => (k.to.label(), "Cancel"),
         _ => ("OK", "Cancel"),
     }
 }
@@ -9565,6 +9578,19 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     };
     let mut d = d;
+    // The Browser has the drawing tools; only a window with no room for it shows them in a card.
+    if let Kind::Markup(markup) = &d.kind
+        && crate::view_annotate::in_browser(app, ctx, markup)
+    {
+        let close = escape_pressed && !app.esc_handled && escape_routed_here;
+        app.esc_handled |= close;
+        let close = close && !d.cancel_pending_places();
+        app.dialog = Some(d);
+        if close {
+            cancel(app);
+        }
+        return;
+    }
     // Edit Text lasts as long as its text: other design changes leave it open.
     if let Kind::Text(k) = &mut d.kind
         && !crate::sketch_text::refresh(app, k)
@@ -10158,7 +10184,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             _ if missing.is_some() => missing.map(|why| Err(why.to_string())),
             Kind::Text(k) => Some(crate::sketch_text::apply(app, k)),
             Kind::ChatContext => Some(crate::agent_chat::pick_done(app, &d)),
-            Kind::Markup(_) => Some(crate::agent_chat::markup::done(app, &d)),
+            Kind::Markup(markup) => Some(crate::view_annotate::done(app, ctx, markup)),
             Kind::InsertDrawing(p) if p.opens_design() => Some(crate::dialogs_insert_drawing::apply_open(app, p)),
             Kind::Move { .. } if nothing_to_run => Some(Ok(())),
             // The net editor's changes ran as they were made: OK keeps them.
@@ -13262,7 +13288,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
     }
     let (cmd, params): (&str, Value) = match &d.kind {
         Kind::ChatContext => return Err("the chat takes these picks; nothing runs".into()),
-        Kind::Markup(_) => return Err("the chat takes the picture; nothing runs".into()),
+        Kind::Markup(_) => return Err("the clipboard or the chat takes the picture; nothing runs".into()),
         Kind::PluginPick { .. } => return Err("the plugin's dialog takes these picks; nothing runs here".into()),
         Kind::Extrude {
             distance,

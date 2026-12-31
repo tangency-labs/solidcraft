@@ -134,7 +134,8 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::ScaleInk { .. } => Some(crate::brush_3d::SCALE),
         Kind::PartingDraft { .. } => Some("solid.parting_draft"),
         Kind::EditInk(_) => Some(crate::brush_3d::EDIT),
-        Kind::Markup(_) => Some(crate::agent_chat::markup::COMMAND),
+        Kind::Markup(k) if k.to == crate::view_annotate::To::Assistant => Some(crate::agent_chat::markup::COMMAND),
+        Kind::Markup(_) => Some(crate::view_annotate::COMMAND),
         Kind::SketchIntersect { .. } => Some("sketch.intersect"),
         Kind::SketchProject { .. } => Some("sketch.project"),
         Kind::SketchModify(k) => Some(crate::sketch_modify_ui::command(k)),
@@ -2712,7 +2713,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             }
         }
         Kind::EditInk(edit) => edit.fields(app, host),
-        Kind::Markup(markup) => markup.fields(host),
+        Kind::Markup(markup) => markup.fields(host, true),
         Kind::Thread { designation, length, suggested, of, options, side, .. } => {
             let mut modeled = d.extra.get("modeled").and_then(Value::as_bool).unwrap_or(false);
             let before = modeled;

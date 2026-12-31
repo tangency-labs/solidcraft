@@ -276,7 +276,8 @@ fn reads_only(id: &str) -> bool {
 /// Commands that change the app and not the design, which no undo brings back: settings profiles,
 /// saved panel and window layouts, the defaults of new windows and the toolbar's buttons.
 /// `panel.action` presses a button of a panel's header, the Assistant's own New Chat among them.
-/// `assistant.markup` puts a picture on the message the user is writing, which is theirs.
+/// `assistant.markup` puts a picture on the message the user is writing, and `view.annotate` one on
+/// the clipboard: both are theirs.
 /// Whole families are named, so a command added to one is refused until it is listed as reading.
 /// So are the commands that set one of the user's preferences ([`sets_a_preference`]).
 /// What only changes what the window shows (the grid, an open panel) is not here: the same
@@ -286,7 +287,9 @@ fn changes_the_app(id: &str) -> bool {
     let family = ["app.", "prefs.", "settings.", "layout.", "tab.layout.", "window."].iter().any(|f| id.starts_with(f));
     // An export reads the profile; one written to a file asks as any file does.
     let reads = matches!(id, "settings.profile.list" | "settings.profile.export" | "layout.get" | "tab.layout.list");
-    (family && !reads) || matches!(id, "assistant.markup" | "panel.action" | "ui.appBarReset" | "view.toolbar_reset_all") || sets_a_preference(id)
+    (family && !reads)
+        || matches!(id, "assistant.markup" | "panel.action" | "ui.appBarReset" | "view.annotate" | "view.toolbar_reset_all")
+        || sets_a_preference(id)
 }
 
 /// Commands named after the view, a click or a sketch that set a preference: the window writes
@@ -1249,6 +1252,7 @@ mod tests {
                 ("view.toolbar_reset_all", json!({})),
                 ("ui.appBarReset", json!({})),
                 ("assistant.markup", json!({"marks": [{"kind": "arrow", "points": [[0, 0], [1, 1]]}]})),
+                ("view.annotate", json!({"marks": [{"kind": "arrow", "points": [[0, 0], [1, 1]]}]})),
                 ("panel.action", json!({"target": {"type": "instance", "id": "assistant"}, "action": "new-chat"})),
             ] {
                 assert!(matches!(run(id, p.clone()), Verdict::Refuse(e) if e.contains(id)), "{id} {p} {reach:?}");

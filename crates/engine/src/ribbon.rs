@@ -333,7 +333,8 @@ pub const SECTIONS: &[Section] = &[
     Section { tab: "ANNOTATE", panel: "GD&T", promoted: 2, ids: &["annotation.frame.add", "annotation.datum.add"] },
     Section { tab: "ANNOTATE", panel: "NOTES", promoted: 1, ids: &["note.add"] },
     // Freehand marks on the model (owner 2026-12-07: the 3D Brush moves here from the sketch tabs).
-    Section { tab: "ANNOTATE", panel: "MARKUP", promoted: 1, ids: &["sketch.brush_3d"] },
+    // In-View Annotation draws on a picture of the view instead, and leaves the model alone.
+    Section { tab: "ANNOTATE", panel: "MARKUP", promoted: 2, ids: &["sketch.brush_3d", "view.annotate"] },
     Section { tab: "ANNOTATE", panel: "FINISH ANNOTATE", promoted: 2, ids: &["annotation.finish", "annotation.cancel"] },
     Section {
         tab: "MANAGE",
@@ -667,6 +668,7 @@ pub const RIBBON_LABELS: &[(&str, &str)] = &[
     ("surface.sweep", "Sweep"),
     ("surface.loft", "Loft"),
     ("timeline.dependents", "Dependents"),
+    ("view.annotate", "Annotate View"),
     ("view.apply", "Restore View"),
     ("view.save", "Save View"),
 ];

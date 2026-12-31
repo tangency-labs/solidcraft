@@ -14471,7 +14471,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     let sketch = app.session.active_sketch;
     let held_tool = if sketch.is_some() && crate::sketch_view::active_sketch(app).is_none() { app.tool.take() } else { None };
     show_view(app, ui);
-    crate::agent_chat::markup::show(app, ui);
+    crate::view_annotate::show(app, ui);
     if let Some(tool) = held_tool
         && app.session.active_sketch == sketch
         && app.tool.is_none()
@@ -19272,24 +19272,33 @@ pub(crate) fn show_host_controls(app: &mut SolveApp, ui: &mut egui::Ui, rect: Re
         return;
     }
     refresh_layout(app, ui.ctx());
-    if crate::navigation_bar_view::canvas_caps(app).orbit {
+    // The still picture being drawn on has the compass and the pins; nothing on it moves the camera.
+    let [no_navigation, still] = crate::view_annotate::hides_controls(app);
+    if !still && crate::navigation_bar_view::canvas_caps(app).orbit {
         axis_view(app, ui, rect, true);
         if !crate::render_workspace::active(app) {
             crate::view_angles::show(app, ui, rect);
         }
     }
     crate::review_pins::poll(app, ui.ctx());
-    crate::review_pins::show(app, ui, rect);
-    crate::navigation_bar_view::show(app, ui, rect);
+    if !still {
+        crate::review_pins::show(app, ui, rect);
+    }
+    if !no_navigation {
+        crate::navigation_bar_view::show(app, ui, rect);
+    }
 }
 
 /// Controls inside a tiled card, acting on the view the app is standing in for.
 pub(crate) fn show_card_controls(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
     refresh_layout(app, ui.ctx());
-    if crate::navigation_bar_view::canvas_caps(app).orbit {
+    let [no_navigation, still] = crate::view_annotate::hides_controls(app);
+    if !still && crate::navigation_bar_view::canvas_caps(app).orbit {
         axis_view(app, ui, rect, false);
     }
-    crate::navigation_bar_view::show(app, ui, rect);
+    if !no_navigation {
+        crate::navigation_bar_view::show(app, ui, rect);
+    }
 }
 
 /// Orientation controls share the layout reservation used by model fitting.

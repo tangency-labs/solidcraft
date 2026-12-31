@@ -1,13 +1,13 @@
-//! Draw on the view for the Assistant (#16585).
+//! The marks drawn over the view (#16585).
 
 use super::*;
 use crate::scenario::Harness;
 
 fn mark(kind: MarkKind, points: &[[f64; 2]]) -> MarkupMark {
-    MarkupMark { kind, points: points.to_vec() }
+    MarkupMark::new(kind, points.to_vec())
 }
 
-fn open() -> Harness {
+fn open_chat() -> Harness {
     let mut h = Harness::new();
     h.call("ui.agent_chat", json!({"open": true}));
     h.frames(3);
@@ -22,7 +22,7 @@ fn markup(h: &Harness) -> &Markup {
 }
 
 fn drag(h: &mut Harness, from: [f32; 2], to: [f32; 2]) {
-    let view = h.app.viewport.rect.unwrap();
+    let view = solidcraft_ui_registry::rect_of("viewport:annotate").unwrap();
     let (a, b) = (view.lerp_inside(egui::Vec2::from(from)), view.lerp_inside(egui::Vec2::from(to)));
     h.call("ui.drag", json!({"x0": a.x, "y0": a.y, "x1": b.x, "y1": b.y, "steps": 12}));
     h.frames(2);
@@ -33,11 +33,12 @@ fn drag(h: &mut Harness, from: [f32; 2], to: [f32; 2]) {
 fn a_picture_carries_each_mark_where_it_was_drawn_and_nothing_else() {
     let (w, h) = (200u32, 100u32);
     let grey = [90u8, 90, 90, 255];
-    let red = Color32::from_rgb(220, 30, 30);
     let ink = [220u8, 30, 30, 255];
+    let ctx = crate::fonts::test_context();
     let picture = |marks: &[MarkupMark]| {
         let mut rgba = grey.repeat((w * h) as usize);
-        paint(&mut rgba, w, h, 1.0, marks, red);
+        let marks: Marks = marks.iter().map(|mark| Arc::new(MarkupMark { color: Some("#dc1e1e".into()), ..mark.clone() })).collect();
+        paint(&mut rgba, w, h, 1.0, &marks, &ctx);
         rgba
     };
     let at = |rgba: &[u8], x: u32, y: u32| <[u8; 4]>::try_from(&rgba[((y * w + x) * 4) as usize..][..4]).unwrap();
@@ -72,8 +73,25 @@ fn a_picture_carries_each_mark_where_it_was_drawn_and_nothing_else() {
     let marked = |x: u32| (0..h).filter(|&y| at(&arrow, x, y) != grey).count();
     assert!(marked(168) > 2 * marked(100) && marked(25) <= marked(100), "{} {} {}", marked(168), marked(100), marked(25));
 
+    // A wide line is as wide as it says, and a light one has a dark edge.
+    let wide = MarkupMark { width: Some(20.0), ..mark(MarkKind::Line, &[[0.1, 0.5], [0.9, 0.5]]) };
+    let band = picture(&[wide.clone()]);
+    assert_eq!((at(&band, 100, 41), at(&band, 100, 58), at(&band, 100, 37)), (ink, ink, grey));
+    let mut light = grey.repeat((w * h) as usize);
+    paint(&mut light, w, h, 1.0, &[Arc::new(MarkupMark { color: Some("#ffffff".into()), ..wide })], &ctx);
+    assert_eq!((at(&light, 100, 50), at(&light, 100, 39)), ([255; 4], [0, 0, 0, 255]));
+
+    // Words start at their place, in their own ink, and stay on their line.
+    let words = picture(&[MarkupMark { text: Some("Wall".into()), ..mark(MarkKind::Text, &[[0.25, 0.3]]) }]);
+    let inked = |x: std::ops::Range<u32>, y: std::ops::Range<u32>| {
+        y.flat_map(|y| x.clone().map(move |x| (x, y))).filter(|&(x, y)| at(&words, x, y) == ink).count()
+    };
+    assert!(inked(50..110, 30..60) > 60, "{}", inked(50..110, 30..60));
+    assert_eq!(inked(0..48, 0..h) + inked(0..w, 0..28) + inked(0..w, 65..h), 0);
+
     // Marks that reach the edge, or have no length, are no fault.
     picture(&[mark(MarkKind::Ellipse, &[[0.0, 0.0], [1.0, 1.0]]), mark(MarkKind::Arrow, &[[0.3, 0.3], [0.3, 0.3]])]);
+    picture(&[MarkupMark { text: Some("Off the edge".into()), ..mark(MarkKind::Text, &[[1.0, 1.0]]) }]);
 }
 
 /// The picture is as large as the view, but no larger than what is sent.
@@ -86,41 +104,42 @@ fn the_picture_has_the_views_shape_and_a_size_that_can_be_sent() {
 }
 
 /// The button by the message opens the tool; what the pointer draws stays where it was drawn, the
-/// camera and the design stay as they are, and Undo takes back one mark at a time.
+/// camera and the design stay as they are, and Undo takes back one change at a time.
 #[test]
 fn drags_draw_marks_while_the_view_and_the_design_stay() {
-    let mut h = open();
-    h.call("engine.execute", json!({"command": "solid.box", "params": {"size": [20, 20, 20]}}));
+    let mut h = open_chat();
+    h.call("engine.execute", json!({"command": "solid.box", "params": {"length": 20, "width": 20, "height": 20}}));
     h.settle();
     let before = (h.app.session.doc.to_json(), h.app.session.undo.len(), format!("{:?}", h.app.cam));
     let [x, y] = h.widget("Draw on view").expect("the button is there");
     h.call("ui.click", json!({"x": x, "y": y}));
     h.frames(3);
-    assert!(markup(&h).marks.is_empty() && !markup(&h).ready(), "OK waits for a mark");
+    assert!(markup(&h).marks.is_empty() && !markup(&h).ready(), "the buttons wait for the picture");
+    open_mut(&mut h.app).unwrap().frame = Frame::Live;
+    h.frames(3);
     drag(&mut h, [0.3, 0.4], [0.5, 0.6]);
     let [pen] = &markup(&h).marks[..] else { panic!("one mark: {:?}", markup(&h).marks) };
     assert!(pen.kind == MarkKind::Pen && pen.points.len() > 5, "{pen:?}");
     let near = |a: [f64; 2], b: [f64; 2]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.01);
     assert!(near(pen.points[0], [0.3, 0.4]) && near(*pen.points.last().unwrap(), [0.5, 0.6]), "{pen:?}");
-    for (n, (kind, label)) in SHAPES.iter().enumerate().skip(1) {
-        for handle in ["dialog:ui.markup.shape".to_string(), format!("dialog:ui.markup.shape:{label}")] {
-            h.step(&json!({"click": {"handle": handle}})).unwrap();
-        }
+    let shapes = TOOLS.iter().filter(|(kind, ..)| kind.is_some_and(|kind| !matches!(kind, MarkKind::Pen | MarkKind::Text)));
+    for (n, (kind, key, ..)) in shapes.enumerate() {
+        h.step(&json!({"click": {"handle": key}})).unwrap();
         h.frames(2);
         drag(&mut h, [0.4, 0.3], [0.6, 0.5]);
         let last = markup(&h).marks.last().unwrap();
-        assert!(markup(&h).marks.len() == n + 1 && last.kind == *kind && last.points.len() == 2, "{last:?}");
+        assert!(markup(&h).marks.len() == n + 2 && Some(last.kind) == *kind && last.points.len() == 2, "{last:?}");
     }
     // Undo reaches the marks drawn with another shape too, and stops at the design.
-    for left in [3, 2] {
+    for left in [4, 3] {
         h.call("ui.key", json!({"key": "Z", "cmd": true}));
         h.frames(2);
         assert_eq!(markup(&h).marks.len(), left);
     }
     h.call("ui.key", json!({"key": "Y", "cmd": true}));
     h.frames(2);
-    assert_eq!(markup(&h).marks.len(), 3, "Redo draws it again");
-    for _ in 0..5 {
+    assert_eq!(markup(&h).marks.len(), 4, "Redo draws it again");
+    for _ in 0..6 {
         h.call("ui.key", json!({"key": "Z", "cmd": true}));
         h.frames(2);
     }
@@ -131,10 +150,20 @@ fn drags_draw_marks_while_the_view_and_the_design_stay() {
     assert!(h.app.dialog.is_none() && h.app.agent_chat.files() == 0, "Esc leaves nothing behind");
 }
 
-/// Another tool's dialog, a page without the model and a switched-off Assistant start nothing.
+/// With Shift a line keeps to an eighth of a turn and a box is a square.
+#[test]
+fn shift_keeps_lines_straight_and_boxes_square() {
+    let from = pos2(10.0, 10.0);
+    let level = squared(MarkKind::Line, from, pos2(110.0, 20.0));
+    assert!((level.y - 10.0).abs() < 1e-3 && level.x > 109.0, "{level:?}");
+    assert_eq!(squared(MarkKind::Rectangle, from, pos2(-30.0, 90.0)), pos2(-30.0, 50.0));
+}
+
+/// Another tool's dialog and a switched-off Assistant start nothing; the Annotate tab's tool needs no
+/// Assistant.
 #[test]
 fn the_tool_starts_only_over_the_model_view_with_the_assistant_on() {
-    let mut h = open();
+    let mut h = open_chat();
     h.app.start("solid.box");
     h.app.start(COMMAND);
     assert!(!drawing(&h.app));
@@ -145,12 +174,14 @@ fn the_tool_starts_only_over_the_model_view_with_the_assistant_on() {
     h.call("ui.agent_chat", json!({"features": false}));
     h.app.start(COMMAND);
     assert!(!drawing(&h.app));
+    h.app.start(crate::view_annotate::COMMAND);
+    assert!(drawing(&h.app));
 }
 
 /// A program's call gives its marks: it opens nothing, and wrong ones are told as without a window.
 #[test]
 fn a_programs_call_opens_no_tool_and_checks_its_marks() {
-    let mut h = open();
+    let mut h = open_chat();
     let error = h.app.run(COMMAND, json!({"marks": [{"kind": "arrow", "points": [[0, 0]]}]})).unwrap_err();
     assert!(error.contains("marks[0].points: give 2 points, not 1"), "{error}");
     let marks = json!({"marks": [{"kind": "arrow", "points": [[0.1, 0.1], [0.5, 0.5]]}, {"kind": "ellipse", "points": [[0.4, 0.4], [0.6, 0.6]]}]});

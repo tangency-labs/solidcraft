@@ -174,7 +174,7 @@ pub fn run(app: &mut SolveApp, ctx: &egui::Context, action: PanelAction) {
         PanelAction::SetServiceTier(tier) => super::set_service_tier(app, tier),
         PanelAction::SetConfigOption { id, value } => set_config_option(app, &id, &value),
         PanelAction::StartPick { at } => start_pick(app, at),
-        PanelAction::DrawOnView => super::markup::start(app),
+        PanelAction::DrawOnView => crate::view_annotate::start(app, crate::view_annotate::To::Assistant),
         PanelAction::AttachDropped(paths) => attach_dropped(app, paths.into_iter()),
         PanelAction::ChooseAttachment => {
             // A coding agent reads any file itself; an endpoint gets what the chat can send or import.

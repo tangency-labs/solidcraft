@@ -25,6 +25,9 @@ pub struct AssistantResult {}
 /// The most marks of one picture, and the most points of one of them.
 pub const MAX_MARKS: usize = 200;
 pub const MAX_MARK_POINTS: usize = 2_000;
+/// The widest line of a mark, in points, and the longest text of one.
+pub const MAX_MARK_WIDTH: f64 = 40.0;
+pub const MAX_MARK_TEXT: usize = 500;
 
 /// Put a picture of the 3D view with these marks drawn on it on the Assistant's next message. The
 /// marks belong to the picture only: the design does not change.
@@ -42,10 +45,34 @@ pub struct MarkupParams {
 pub struct MarkupMark {
     pub kind: MarkKind,
     /// Places in the view as fractions of its size, `[across, down]`: `[0, 0]` is the top left
-    /// corner and `[1, 1]` the bottom right one. A pen line takes 2 to 2,000 of them; an arrow its
-    /// start and its tip; a rectangle and an ellipse two opposite corners of the box they fill.
-    #[schemars(length(min = 2, max = 2000))]
+    /// corner and `[1, 1]` the bottom right one. A pen line takes 2 to 2,000 of them; a line its
+    /// ends; an arrow its start and its tip; a rectangle and an ellipse two opposite corners of the
+    /// box they fill; a text the one place its top left corner is at.
+    #[schemars(length(min = 1, max = 2000))]
     pub points: Vec<[f64; 2]>,
+    /// The colour, `#rrggbb`. Left out: the red the view marks errors with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    /// How wide the line is, in points of the window, over 0 up to 40. A text grows with it.
+    /// Left out: 3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<f64>,
+    /// What a text says; only a text has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+impl MarkupMark {
+    pub fn new(kind: MarkKind, points: Vec<[f64; 2]>) -> Self {
+        Self { kind, points, color: None, width: None, text: None }
+    }
+
+    /// The colour as red, green and blue; none for a mark that names none, or not as `#rrggbb`.
+    pub fn rgb(&self) -> Option<[u8; 3]> {
+        let hex = self.color.as_deref()?.strip_prefix('#').filter(|hex| hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()))?;
+        let [_, r, g, b] = u32::from_str_radix(hex, 16).ok()?.to_be_bytes();
+        Some([r, g, b])
+    }
 }
 
 /// What a mark is drawn as.
@@ -54,10 +81,14 @@ pub struct MarkupMark {
 pub enum MarkKind {
     /// A line through all its points.
     Pen,
+    /// A straight line.
+    Line,
     /// A straight line with its head at the second point.
     Arrow,
     Rectangle,
     Ellipse,
+    /// Words, from their top left corner.
+    Text,
 }
 
 /// The picture is on the next message.
@@ -73,21 +104,42 @@ pub struct MarkupResult {
 /// too, so a call says the same with a window and without one.
 pub fn markup_params(params: &Value) -> Result<MarkupParams, String> {
     let given = super::path_de::deserialize_value::<MarkupParams>(params).map_err(|e| format!("{}: {}", e.path(), e.inner()))?;
-    if given.marks.is_empty() || given.marks.len() > MAX_MARKS {
-        return Err(format!("marks: give 1 to {MAX_MARKS} marks, not {}", given.marks.len()));
+    check_marks(&given.marks)?;
+    Ok(given)
+}
+
+/// What is wrong with the marks of a picture, for each command that draws them.
+pub(crate) fn check_marks(marks: &[MarkupMark]) -> Result<(), String> {
+    if marks.is_empty() || marks.len() > MAX_MARKS {
+        return Err(format!("marks: give 1 to {MAX_MARKS} marks, not {}", marks.len()));
     }
-    for (n, mark) in given.marks.iter().enumerate() {
+    for (n, mark) in marks.iter().enumerate() {
         let count = mark.points.len();
-        let most = if mark.kind == MarkKind::Pen { MAX_MARK_POINTS } else { 2 };
-        if !(2..=most).contains(&count) {
-            let wants = if mark.kind == MarkKind::Pen { format!("2 to {MAX_MARK_POINTS}") } else { "2".into() };
-            return Err(format!("marks[{n}].points: give {wants} points, not {count}"));
+        let (takes, wants) = match mark.kind {
+            MarkKind::Pen => (2..=MAX_MARK_POINTS, format!("2 to {MAX_MARK_POINTS} points")),
+            MarkKind::Text => (1..=1, "1 point".into()),
+            _ => (2..=2, "2 points".into()),
+        };
+        if !takes.contains(&count) {
+            return Err(format!("marks[{n}].points: give {wants}, not {count}"));
         }
         if let Some(p) = mark.points.iter().find(|p| p.iter().any(|c| !(0.0..=1.0).contains(c))) {
             return Err(format!("marks[{n}].points: {p:?} is outside the view: each number goes from 0 to 1"));
         }
+        if let Some(color) = mark.color.as_deref().filter(|_| mark.rgb().is_none()) {
+            return Err(format!("marks[{n}].color: {color:?} is not a colour as #rrggbb"));
+        }
+        if let Some(width) = mark.width.filter(|w| !(*w > 0.0 && *w <= MAX_MARK_WIDTH)) {
+            return Err(format!("marks[{n}].width: give over 0 up to {MAX_MARK_WIDTH}, not {width}"));
+        }
+        match (mark.kind, &mark.text) {
+            (MarkKind::Text, Some(text)) if !text.trim().is_empty() && text.chars().count() <= MAX_MARK_TEXT => {}
+            (MarkKind::Text, _) => return Err(format!("marks[{n}].text: give 1 to {MAX_MARK_TEXT} characters")),
+            (_, Some(_)) => return Err(format!("marks[{n}].text: only a text says something")),
+            _ => {}
+        }
     }
-    Ok(given)
+    Ok(())
 }
 
 /// Reset the connected app's saved application bar. No design or parameters are needed.

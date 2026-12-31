@@ -286,6 +286,12 @@ impl Product {
         if self == Self::SketchOptions {
             return crate::sketch_palette::shared_presentation(app).unwrap_or_else(|| self.empty_presentation());
         }
+        // In-View Annotation has its tools in the Browser's place while it is open.
+        if self == Self::Browser
+            && let Some(presentation) = crate::view_annotate::presentation(app)
+        {
+            return presentation;
+        }
         let mut presentation = self.empty_presentation();
         if self == Self::Assistant {
             let waiting = app.agent_chat.waiting();
@@ -1811,7 +1817,7 @@ impl PanelController for ProductionController {
 /// their content.
 fn panel_fills(app: &crate::SolveApp, product: Product) -> bool {
     match product {
-        Product::Browser => crate::browser::holds_compact_history(app),
+        Product::Browser => crate::browser::holds_compact_history(app) && !crate::agent_chat::markup::drawing(app),
         Product::PartsLibrary => docked_at_side(app, product),
         Product::SketchOptions => crate::environment::card_env(app).is_some_and(|env| env.card_fills_column()) && docked_at_side(app, product),
         _ => false,
@@ -2119,6 +2125,7 @@ impl FramePanelContent for ProductionFrame<'_> {
             )
         });
         match product {
+            Product::Browser if crate::agent_chat::markup::drawing(self.app) => crate::view_annotate::panel(self.app, ui),
             Product::Browser => crate::browser::panel_contents(self.app, ui),
             Product::DrawingSheets => crate::drawing_workspace::sheets_section(self.app, ui),
             Product::DrawingInspector => crate::drawing_workspace::inspector_contents(self.app, ui),

@@ -581,6 +581,7 @@ pub mod update;
 pub mod usage_stats;
 mod value_step;
 pub(crate) mod view_angles;
+mod view_annotate;
 pub use solidcraft_ui_kit::view_compass;
 mod view_confirm;
 pub mod view_gizmo;
@@ -1240,6 +1241,8 @@ pub struct SolveApp {
     pub issue_report: issue_report::ReportState,
     /// Review pins over the view (`view.review`); window state, never saved in the design.
     pub(crate) review: review_pins::State,
+    /// In-View Annotation (`view.annotate`): what the window keeps for it between pictures.
+    pub(crate) annotate: view_annotate::State,
     /// Problem reports on the ticket server: sign-in, sending, the offline queue.
     pub tickets: tickets::Tickets,
     /// The Crash Reports window.
@@ -1860,6 +1863,7 @@ impl SolveApp {
             messages: messages::Messages::default(),
             issue_report: issue_report::ReportState::default(),
             review: review_pins::State::default(),
+            annotate: view_annotate::State::default(),
             tickets: tickets::Tickets::new(),
             crashes: crash_ui::CrashUi::default(),
             updater: update::Updater::default(),
@@ -2667,6 +2671,9 @@ impl SolveApp {
         let id = solidcraft_engine_app::find_command(id).map_or(id, |spec| spec.id);
         if id == agent_chat::markup::COMMAND {
             return agent_chat::markup::run(self, &params);
+        }
+        if id == view_annotate::COMMAND {
+            return view_annotate::run(self, &params);
         }
         // A save or a close takes the design with the part where a release still computing puts it.
         if (id.starts_with("file.") || matches!(id, "doc.open" | "document.close"))
@@ -4035,7 +4042,11 @@ impl SolveApp {
             return;
         }
         if id == agent_chat::markup::COMMAND {
-            agent_chat::markup::start(self);
+            view_annotate::start(self, view_annotate::To::Assistant);
+            return;
+        }
+        if id == view_annotate::COMMAND {
+            view_annotate::start(self, view_annotate::To::Clipboard);
             return;
         }
         if matches!(id, "form.blend.import" | "form.blend.export") {
@@ -6929,6 +6940,7 @@ impl SolveApp {
         easyprint_ui::tick(self, ctx);
         render_workspace::sync_backend(self);
         render_workspace::tick(self, ctx);
+        view_annotate::tick(self, ctx);
         parts_library::tick(self, ctx);
         file_load::tick(self, ctx);
         #[cfg(not(target_arch = "wasm32"))]
@@ -8312,13 +8324,14 @@ impl SolveApp {
 
     fn collect_screenshots(&mut self, ctx: &egui::Context) {
         self.refuse_out_of_scope_shots();
-        let report = issue_report::pending(self) || review_pins::pending(self);
+        let report = issue_report::pending(self) || review_pins::pending(self) || view_annotate::pending(self);
         let scopes = &self.shot_scopes;
         let shots = self.shots.collect(ctx, now_ms(), report, |token, image, path| control::save_requested_screenshot(scopes, token, image, path));
         let pending = &self.shots.pending;
         self.shot_scopes.retain(|token, _| pending.iter().any(|(t, ..)| t == token));
         for (token, image) in shots {
             review_pins::receive(self, token, image.clone());
+            view_annotate::receive(self, token, &image);
             issue_report::receive(self, token, image);
         }
     }

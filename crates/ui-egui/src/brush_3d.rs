@@ -182,10 +182,13 @@ pub(crate) fn palette(app: &mut SolveApp, ui: &mut Ui) {
     }
 }
 
-const INK_SWATCHES: [(&str, [u8; 3]); 6] = [
+/// The red of [`INK_SWATCHES`].
+pub(crate) const INK_RED: [u8; 3] = [235, 64, 65];
+
+pub(crate) const INK_SWATCHES: [(&str, [u8; 3]); 6] = [
     ("sketch.brush_3d.white", [255, 255, 255]),
     ("sketch.brush_3d.black", [0, 0, 0]),
-    ("color.red", [235, 64, 65]),
+    ("color.red", INK_RED),
     ("sketch.brush_3d.yellow", [245, 203, 45]),
     ("color.green", [47, 175, 92]),
     ("color.blue", [59, 130, 246]),

@@ -143,6 +143,10 @@ pub(crate) fn report_status(app: &mut SolveApp) {
 /// Place the described notices in the free rectangle supplied by the owning surface.
 pub(crate) fn paint(app: &mut SolveApp, ui: &egui::Ui, free: egui::Rect, fallback: Option<egui::Rect>, only: Option<&str>) -> Vec<egui::Rect> {
     let mut shown = Vec::new();
+    // No notice is in the picture of the view In-View Annotation takes.
+    if crate::view_annotate::pending(app) {
+        return shown;
+    }
     if let Some(module) = app.ui_runtime.placement(app, "notices", None) {
         let place = match crate::viewport::ToastPlace::current(ui.ctx()) {
             crate::viewport::ToastPlace::Corner => crate::ui_kit::toast::Place::Corner,

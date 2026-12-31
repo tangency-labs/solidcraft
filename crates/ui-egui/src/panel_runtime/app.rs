@@ -1557,6 +1557,7 @@ pub(crate) fn tick_app(app: &mut crate::SolveApp, ctx: &egui::Context) {
     let direction = crate::i18n::panel_direction(&app.preferences.language);
     // The Browser's search field takes its title's place while it is open (#1634).
     let browser_header = crate::browser_search::bar_shown(app).then(crate::browser_search::header_min_width);
+    let annotating = crate::agent_chat::markup::drawing(app);
     let history_row = app.panel_runtime.as_ref().map_or((false, false), super::production::history_row);
     if let Some(integration) = &mut app.panel_runtime {
         let frame = ctx.cumulative_frame_nr();
@@ -1583,8 +1584,8 @@ pub(crate) fn tick_app(app: &mut crate::SolveApp, ctx: &egui::Context) {
             // Only the vertical list centres its buttons; a narrow 2D Timeline keeps them at the end.
             host.set_action_row_centred(history.clone(), !history_row.0);
             host.set_header_content(InstanceId("browser".into()), browser_header);
-            // The open search box holds the magnifier.
-            host.set_header_action_visible(InstanceId("browser".into()), ControlId("magnifier".into()), browser_header.is_none());
+            // The open search box holds the magnifier, and In-View Annotation has no tree to search.
+            host.set_header_action_visible(InstanceId("browser".into()), ControlId("magnifier".into()), browser_header.is_none() && !annotating);
             // Deleting the design's notes is a row of the Assistant's menu, not a button beside New chat.
             host.set_header_action_visible(InstanceId("assistant".into()), ControlId(super::production::DELETE_NOTES.into()), false);
             host.set_live_drag(app.preferences.live_panel_drag_preview);
