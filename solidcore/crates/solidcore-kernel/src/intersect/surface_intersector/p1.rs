@@ -714,6 +714,10 @@ pub struct SurfaceIntersector<'s> {
     /// [`Self::last_through_parameter`] is not that point: upstream records it only while
     /// clipping an extension of an arc ([`Self::doing_extension_clipping`]).
     pub traced_end_parameter: Option<f64>,
+    /// Not upstream (tangency-labs/solidcraft#41804): the last `DoPointIntersection`'s trace came
+    /// to where it could not go on, off the domains' sides: no step however small gave a good
+    /// point, it stalled or it failed.
+    pub trace_broke_off: bool,
     /// Not upstream (#30537): the trace is running the extension back from its start (the
     /// second pass of `DoPointIntersection`), for [`Self::on_extension`].
     pub extending_back: bool,
@@ -976,6 +980,7 @@ impl<'s> SurfaceIntersector<'s> {
             extension_closes_at: None,
             extension_left_closure: false,
             extension_closed: false,
+            trace_broke_off: false,
             traced_end_parameter: None,
             extending_back: false,
             curve_is_closed: false,

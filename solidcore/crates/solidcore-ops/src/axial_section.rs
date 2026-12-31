@@ -6,6 +6,8 @@ pub use solidcore::geom::axial_section::AxisSpread;
 use solidcore::geom::axial_section::{
     self as k, AxialPiece as KPiece, CommonAxis as KCommonAxis, Revolved as KRevolved,
 };
+use solidcore::geom::axial_turn::AxialTurn as KAxialTurn;
+pub use solidcore::geom::axial_turn::{stations, WHOLE};
 use solidcore::geom::vector3d::Vec3;
 use solidcore_record::brep::Surface;
 
@@ -241,6 +243,52 @@ pub fn spread_about_axis(
     let points: Vec<Vec3> = points.iter().map(|&p| vec(p)).collect();
     let normals: Vec<Vec3> = normals.iter().map(|&n| vec(n)).collect();
     k::spread_about_axis(vec(axis_point), vec(axis_dir), &points, &normals)
+}
+
+/// How far round an axis a body goes from a given side (the kernel's [`KAxialTurn`]).
+#[derive(Clone, Copy, Debug)]
+pub struct AxialTurn(KAxialTurn);
+
+impl AxialTurn {
+    /// About the line through `on` along `axis`, from the side `towards` lies on
+    /// ([`KAxialTurn::new`]).
+    #[must_use]
+    pub fn new(on: [f64; 3], axis: [f64; 3], towards: [f64; 3]) -> Option<Self> {
+        KAxialTurn::new(vec(on), vec(axis), vec(towards)).map(Self)
+    }
+
+    /// The angle of `p` ([`KAxialTurn::turn_to`]).
+    #[must_use]
+    pub fn turn_to(&self, p: [f64; 3]) -> Option<f64> {
+        self.0.turn_to(vec(p))
+    }
+
+    /// How far a curve goes between its ends ([`KAxialTurn::along_curve`]).
+    pub fn along_curve(
+        &self,
+        stations: &[f64],
+        mut point: impl FnMut(f64) -> Option<[f64; 3]>,
+    ) -> Option<f64> {
+        self.0.along_curve(stations, |t| point(t).map(vec))
+    }
+
+    /// How far a surface goes ([`KAxialTurn::over_surface`]): the places at which it stops rising,
+    /// each with its angle, and places at which it comes to a whole turn.
+    #[allow(clippy::type_complexity)]
+    pub fn over_surface(
+        &self,
+        stations: [&[f64]; 2],
+        mut point: impl FnMut([f64; 2]) -> Option<[f64; 3]>,
+    ) -> Option<(Vec<(f64, [f64; 3])>, Vec<[f64; 3]>)> {
+        let found = self.0.over_surface(stations, |uv| point(uv).map(vec))?;
+        let triple = |p: Vec3| [p.x, p.y, p.z];
+        let tops = found
+            .tops
+            .into_iter()
+            .map(|(angle, p)| (angle, triple(p)))
+            .collect();
+        Some((tops, found.crossings.into_iter().map(triple).collect()))
+    }
 }
 
 /// `count` points `radius` from the line through `axis_point` along `axis_dir`, at `level` along

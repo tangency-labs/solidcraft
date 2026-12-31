@@ -104,3 +104,104 @@ fn strips_on_edges_the_spline_face_split_saved_by_0_70_0_open_as_saved() {
     strip(&mut s, "rebuilt", "Fin", 30.0 + over_fillet);
     strip(&mut s, "rebuilt", "Stub", 30.0 + over_fillet);
 }
+
+/// Saving the recipe must rebuild the same smooth bridge for R>r. The volumes follow from the
+/// sections, as derived in solidcore-ops' `a_round_larger_than_the_tip_builds_on_a_hollow_wall`
+/// and `a_hollow_wall_round_below_the_tip_radius_keeps_its_volume`. The smooth bridge has one
+/// floor pole and two side seams: 10 faces, 21 edges and 13 vertices, as derived there.
+#[test]
+fn a_hollow_wall_round_recipe_saves_and_rebuilds_with_its_smooth_bridge() {
+    for (tip_radius, radius, expected) in [
+        (3.0, 2.9, 6_403.770_871_987_862),
+        (3.0, 3.1, 6_389.628_359_071_7),
+        (3.0, 4.0, 6_313.909_336_079_8),
+        (3.0, 6.0, 6_083.044_071_684_0),
+        (1.0, 2.0, 6_536.270_273_449_8),
+        (1.0, 4.0, 6_387.124_794_220_8),
+    ] {
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "solid.box",
+            json!({
+                "corner": [0, 0, 0], "length": 20, "width": 50, "height": 10, "body_name": "Block"
+            }),
+        );
+        run(
+            &mut s,
+            "sketch.create",
+            json!({
+                "name": "Hollow", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}
+            }),
+        );
+        run(&mut s, "sketch.circle.center", json!({"center": [20, 55], "radius": 25}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(
+            &mut s,
+            "solid.extrude",
+            json!({
+                "sketch": "Hollow", "distance": 10, "operation": "cut", "targets": ["Block"]
+            }),
+        );
+        run(&mut s, "solid.fillet", json!({"name": "Tip", "edges": [[0, 40, 5]], "radius": tip_radius}));
+        run(&mut s, "solid.fillet", json!({"name": "Bottom", "edges": [[0, 20, 0]], "radius": radius}));
+        let measure = |s: &mut Session, when: &str| {
+            let measured = run(s, "inspect.measure", json!({"bodies": ["Block"]}));
+            let body = &measured["bodies"][0];
+            let volume = body["volume_mm3"].as_f64().unwrap();
+            assert_eq!(body["closed"].as_bool(), Some(true), "{when}: {body}");
+            assert_eq!(body["faces"].as_u64(), Some(10), "{when}: {body}");
+            assert!((volume - expected).abs() < 1e-3, "{when}: r={tip_radius}, R={radius}, V={volume}");
+            if radius > tip_radius {
+                let counts = &body["kernel"];
+                assert_eq!(counts["faces"].as_u64(), Some(10), "{when}: {counts}");
+                assert_eq!(counts["edges"].as_u64(), Some(21), "{when}: {counts}");
+                assert_eq!(counts["vertices"].as_u64(), Some(13), "{when}: {counts}");
+            }
+            volume
+        };
+        let before = measure(&mut s, "before saving");
+        let saved = s.doc.to_json();
+        let mut back = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+        assert!(back.model.results.iter().all(|r| r.error.is_none()), "{:?}", back.model.results);
+        let kinds = |s: &Session| s.doc.features.iter().map(|f| f.kind.clone()).collect::<Vec<_>>();
+        assert_eq!(kinds(&back), kinds(&s));
+        let rebuilt = measure(&mut back, "rebuilt");
+        assert!((rebuilt - before).abs() < 1e-3, "r={tip_radius}, R={radius}: {before} -> {rebuilt}");
+    }
+}
+
+/// tangency-labs/solidcore#3771: `inside-corner-round-0.73.0.sc` is a plate 10 thick with an inside
+/// corner rounded R12.5; in `inside-corner-round-moved-wall-0.73.0.sc` Offset Face then moves the
+/// wall y = 40 out by 1, which makes the round again. 0.73.0 left the round's tolerance on an end
+/// face, so the face's edges were kept at it too, not only the round's four. The kernel's result
+/// version builds both designs again on open, with the plate's own tolerance on the end faces: the
+/// same body, so nothing is said and the design is not changed.
+///
+/// The outline (0, 0), (60.8, 0), (60.8, 44), (30, 40), (0, 40) holds 2493.6, the moved one, whose
+/// corner is at (37.7, 41), 2527.45. Each turns by a, tan a = 4 / 30.8, at the corner, where the
+/// round fills R^2 (tan(a / 2) - a / 2).
+#[test]
+fn an_inside_corner_s_round_saved_by_0_73_0_is_built_again_with_the_plate_s_tolerance() {
+    let a = 4.0_f64.det_atan2(30.8);
+    let round = 10.0 * 12.5 * 12.5 * ((a / 2.0).det_tan() - a / 2.0);
+    for (file, plate) in [("inside-corner-round-0.73.0.sc", 24_936.0), ("inside-corner-round-moved-wall-0.73.0.sc", 25_274.5)] {
+        let want = plate + round;
+        let mut s = opened(file);
+        // the edges at the round's tolerance, four times the plate's 2e-5 (Offset Face alone leaves
+        // the moved wall's edges beside its corners at twice the plate's, with or without a round)
+        let is = |s: &mut Session, when: &str| {
+            let m = run(s, "inspect.measure", json!({}));
+            let b = &m["bodies"][0];
+            assert!((b["volume_mm3"].as_f64().unwrap() - want).abs() < 1e-7, "{file}, {when}: {b} against {want}");
+            assert_eq!((b["faces"].as_u64(), b["edges"].as_u64(), b["vertices"].as_u64()), (Some(8), Some(18), Some(12)), "{file}, {when}: {b}");
+            s.model.state().bodies[0].body.try_record().unwrap().edges.iter().filter(|e| e.tolerance > 6e-5).count()
+        };
+        assert!(is(&mut s, "shown as saved") > 4, "{file}: as 0.73.0 saved it");
+        let said = s.settle_recheck(true);
+        assert!(said.is_empty() && !s.is_dirty(), "{file}, the same plate: {said:?}");
+        assert_eq!(is(&mut s, "built again"), 4, "{file}: the round's own edges");
+        run(&mut s, "timeline.compute_all", json!({}));
+        assert_eq!(is(&mut s, "computed anew"), 4, "{file}: the round's own edges");
+    }
+}

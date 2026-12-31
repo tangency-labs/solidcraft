@@ -2,12 +2,14 @@
 //! first picks determines the order of the links even when selections overlap.
 
 use super::*;
-use crate::schema::sketch_project::{SurfaceSource, SurfaceTarget};
+use crate::cmd::{RefForm, ref_form};
+use crate::schema::sketch_project::SurfaceSource;
 use solidcraft_doc::{ModelBody, ModelState};
 use std::collections::{HashMap, HashSet};
 
 const CMD: &str = "sketch.project_to_surface";
-const MAX_PAIRS: usize = 500;
+/// A face projected onto: its body (empty: any body the point is on) and a point on it.
+type Target = (String, Vec3);
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum Input {
@@ -48,14 +50,37 @@ fn face_index(b: &ModelBody, at: Vec3) -> Result<usize> {
     b.body.face_within(at, solidcraft_doc::pick_reach(b))?.ok_or_else(|| bad(CMD, format!("no face of {} at the point", b.name)))
 }
 
-fn targets(st: &ModelState, faces: Vec<SurfaceTarget>) -> Result<Vec<(String, Vec3)>> {
+/// The faces `sketch.project_to_surface` projects onto, each its body (empty: any body the point is
+/// on) and a point on it: `face`, on `body`, then the `faces`, each `{face, body?}` (#41886). The
+/// same face given twice in the same words counts once.
+fn target_faces(p: &Value) -> Result<Vec<Target>> {
+    const FACES: &str = "`faces` must list 1…100 faces, each {face: [x,y,z], body?}";
+    let mut faces = Vec::new();
+    let more = p.get("faces").filter(|v| !v.is_null());
+    if more.is_none() || p.get("face").is_some() {
+        let at = p.get("face").and_then(vec3).ok_or_else(|| bad(CMD, "`face` must be a point [x,y,z] on the target face"))?;
+        faces.push((str_(p, "body").unwrap_or("").to_string(), at));
+    }
+    if let Some(more) = more {
+        let list = more.as_array().filter(|list| (1..=MAX_TARGET_FACES).contains(&list.len())).ok_or_else(|| bad(CMD, FACES))?;
+        for v in list {
+            let Ok(RefForm::Face { body, at }) = ref_form(v) else { return Err(bad(CMD, FACES)) };
+            if !faces.contains(&(body.clone(), at)) {
+                faces.push((body, at));
+            }
+        }
+    }
+    Ok(faces)
+}
+
+/// The `faces` for picked `sources`: one on a named body must be there, and two points on one face
+/// count once.
+fn picked_targets(st: &ModelState, faces: Vec<Target>) -> Result<Vec<Target>> {
     let mut seen = HashSet::new();
     let mut targets = Vec::new();
-    for SurfaceTarget { body, face } in faces {
-        let b = model_body(st, &body)?;
-        let index = face_index(b, face.0)?;
-        if seen.insert((body.clone(), index)) {
-            targets.push((body, face.0));
+    for (body, at) in faces {
+        if body.is_empty() || seen.insert((body.clone(), face_index(model_body(st, &body)?, at)?)) {
+            targets.push((body, at));
         }
     }
     Ok(targets)
@@ -74,8 +99,8 @@ fn inputs(s: &Session, st: &ModelState, picks: Vec<SurfaceSource>, target_count:
             };
             pairs = pairs.saturating_add(curves.saturating_mul(target_count));
             out.push(input);
-            if pairs > MAX_PAIRS {
-                return Err(bad(CMD, "select at most 500 combinations of source curves and target faces"));
+            if pairs > MAX_PROJECTED_ENTITIES {
+                return Err(bad(CMD, format!("`sources` onto {target_count} faces: at most {MAX_PROJECTED_ENTITIES} curves times faces")));
             }
         }
         Ok(())
@@ -86,7 +111,7 @@ fn inputs(s: &Session, st: &ModelState, picks: Vec<SurfaceSource>, target_count:
                 let id = source_sketch(s, &sketch.0, sketch_store::active(s), CMD)?;
                 let sk = sketch_store::read(&s.doc, id)?;
                 if let Some(curve) = curve {
-                    if sk.curve_index(&curve).is_none() {
+                    if sk.curve_index(&curve).is_none() && sk.wire_index(&curve).is_none() {
                         return Err(bad(CMD, format!("unknown curve `{curve}` in sketch {id}")));
                     }
                     add(Input::Curve(id, curve))?;
@@ -104,11 +129,14 @@ fn inputs(s: &Session, st: &ModelState, picks: Vec<SurfaceSource>, target_count:
                         add(Input::Profile(id, boundary, solidcraft_doc::project::profile_sides(ss, index)))?;
                     }
                 } else {
-                    if sk.curves.iter().all(|c| c.construction) {
+                    // Its 3D curves too, but no 3D points or brush strokes.
+                    let wires = sk.wires.iter().filter(|w| w.pts.len() > 1 && w.ink_diameter.is_none()).map(|w| &w.id);
+                    let mut whole = sk.curves.iter().filter(|c| !c.construction).map(|c| &c.id).chain(wires).peekable();
+                    if whole.peek().is_none() {
                         return Err(bad(CMD, format!("sketch {id} has no non-construction curves")));
                     }
-                    for c in sk.curves.iter().filter(|c| !c.construction) {
-                        add(Input::Curve(id, c.id.clone()))?;
+                    for curve in whole {
+                        add(Input::Curve(id, curve.clone()))?;
                     }
                 }
                 continue;
@@ -143,7 +171,7 @@ fn inputs(s: &Session, st: &ModelState, picks: Vec<SurfaceSource>, target_count:
 
 fn individual_curves(s: &Session, p: &Value) -> Result<Vec<Input>> {
     let list = p.get("curves").and_then(Value::as_array).ok_or_else(|| bad(CMD, "`curves` must list {sketch, curve}"))?;
-    if list.is_empty() || list.len() > MAX_PAIRS {
+    if list.is_empty() || list.len() > 500 {
         return Err(bad(CMD, "`curves` must list 1…500 curves"));
     }
     let mut out = Vec::with_capacity(list.len());
@@ -151,7 +179,11 @@ fn individual_curves(s: &Session, p: &Value) -> Result<Vec<Input>> {
         let LinkSource::SketchCurve { sketch, curve } = source(s, v, CMD)? else {
             return Err(bad(CMD, "each entry must be {sketch, curve}"));
         };
-        if sketch_store::read(&s.doc, sketch)?.curve_index(&curve).is_none() {
+        // A curve that is not there is a bad request, not a miss: refused before anything is
+        // projected, so it can't be listed as missing the face beside curves that land. A curve
+        // of the sketch's plane or a 3D curve of the sketch (a wire) is there.
+        let from = sketch_store::read(&s.doc, sketch)?;
+        if from.curve_index(&curve).is_none() && from.wire_index(&curve).is_none() {
             return Err(bad(CMD, format!("unknown curve `{curve}` in sketch {sketch}")));
         }
         out.push(Input::Curve(sketch, curve));
@@ -159,28 +191,28 @@ fn individual_curves(s: &Session, p: &Value) -> Result<Vec<Input>> {
     Ok(out)
 }
 
-/// A curve goes on past the edge of one face, on that face's surface. On several faces the
-/// continuations could overlap on a neighbour, and only whole sketch curves are continued: a
-/// profile's trimmed spans and model edges are not.
-fn check_past_edge(sources: &[Input], targets: usize) -> Result<()> {
-    if targets > 1 {
-        return Err(bad(CMD, "`past_edge` works with one target face; choose one face or leave `past_edge` out"));
+/// Only whole curves of a sketch go on past the face's edge or along the face's normal: a
+/// profile's trimmed spans and model edges do not.
+fn check_whole_curves(sources: &[Input], direction: SurfaceDirection, past_edge: bool) -> Result<()> {
+    if sources.iter().all(|i| matches!(i, Input::Curve(..))) {
+        return Ok(());
     }
-    if sources.iter().any(|i| !matches!(i, Input::Curve(..))) {
-        return Err(bad(
-            CMD,
-            "`past_edge` works with whole sketch curves only, not with model edges, model faces or a profile cut by crossing curves",
-        ));
+    let others = "not with model edges, model faces or a profile cut by crossing curves";
+    if direction == SurfaceDirection::FaceNormal {
+        return Err(bad(CMD, format!("`direction` face_normal works with whole sketch curves only, {others}; use direction sketch for those")));
+    }
+    if past_edge {
+        return Err(bad(CMD, format!("`past_edge` works with whole sketch curves only, {others}")));
     }
     Ok(())
 }
 
-pub(super) fn project_to_surface(s: &mut Session, p: &Value) -> Result<Value> {
-    let (picks, faces) = ProjectToSurfaceParams::selections(p).map_err(|why| bad(CMD, why))?;
-    let id = sketch_store::active(s).ok_or_else(|| EngineError::Other("no sketch is being edited".into()))?;
+/// The curves and edges of the picked `sources` and the faces they go onto, read in the model as it
+/// is before the receiving sketch `id`.
+fn picked(s: &Session, id: u64, picks: Vec<SurfaceSource>, faces: Vec<Target>) -> Result<(Vec<Input>, Vec<Target>)> {
     let before = s.model.state_before(id);
     let mut bodies = Vec::new();
-    for pick in picks.iter().flatten() {
+    for pick in &picks {
         if let SurfaceSource::Edge { body, .. } | SurfaceSource::Face { body, .. } = pick {
             bodies.push(body.as_str());
         }
@@ -203,84 +235,91 @@ pub(super) fn project_to_surface(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
-    bodies.extend(str_(p, "body"));
-    bodies.extend(faces.iter().flatten().map(|t| t.body.as_str()));
+    bodies.extend(faces.iter().map(|(body, _)| body.as_str()).filter(|body| !body.is_empty()));
     let doc = placed_candidate(s, &s.doc);
     let state = state_for_sketch(s, &doc, id, &before, &bodies)?;
-    let targets = if let Some(faces) = faces {
-        targets(&state, faces)?
-    } else {
-        let at = p.get("face").and_then(vec3).ok_or_else(|| bad(CMD, "`face` must be a point [x,y,z] on the target face"))?;
-        let body = str_(p, "body").unwrap_or("");
-        if picks.is_some() && !body.is_empty() {
-            face_index(model_body(&state, body)?, at)?;
-        }
-        vec![(body.to_string(), at)]
-    };
+    let targets = picked_targets(&state, faces)?;
+    let sources = inputs(s, &state, picks, targets.len())?;
+    Ok((sources, targets))
+}
+
+pub(super) fn project_to_surface(s: &mut Session, p: &Value) -> Result<Value> {
+    let picks = ProjectToSurfaceParams::sources(p).map_err(|why| bad(CMD, why))?;
+    let faces = target_faces(p)?;
     let direction = match p.get("direction") {
         None => SurfaceDirection::Sketch,
         Some(Value::String(d)) if d.eq_ignore_ascii_case("sketch") => SurfaceDirection::Sketch,
         Some(Value::String(d)) if d.eq_ignore_ascii_case("curve") => SurfaceDirection::Curve,
-        Some(_) => return Err(bad(CMD, "`direction` must be sketch or curve")),
+        Some(Value::String(d)) if d.eq_ignore_ascii_case("face_normal") => SurfaceDirection::FaceNormal,
+        Some(_) => return Err(bad(CMD, "`direction` must be sketch, curve or face_normal")),
     };
     let past_edge = match p.get("past_edge") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err(bad(CMD, "`past_edge` must be true or false")),
     };
-    let sources = match picks {
-        Some(picks) => inputs(s, &state, picks, targets.len())?,
-        None => individual_curves(s, p)?,
+    let editing = || sketch_store::active(s).ok_or_else(|| EngineError::Other("no sketch is being edited".into()));
+    let (sources, faces) = match picks {
+        Some(picks) => picked(s, editing()?, picks, faces)?,
+        None => (individual_curves(s, p)?, faces),
     };
-    if sources.len().saturating_mul(targets.len()) > MAX_PAIRS {
-        return Err(bad(CMD, "select at most 500 combinations of source curves and target faces"));
+    if sources.len() * faces.len() > MAX_PROJECTED_ENTITIES {
+        return Err(bad(CMD, format!("{} curves onto {} faces: at most {MAX_PROJECTED_ENTITIES} curves times faces", sources.len(), faces.len())));
     }
-    if past_edge {
-        check_past_edge(&sources, targets.len())?;
-    }
-    let count = sources.len();
-    let result = sketch_store::update(s, id, |s, doc, sk| {
+    check_whole_curves(&sources, direction, past_edge)?;
+    let id = editing()?;
+    // Each curve goes onto each face, so one that runs over several faces gets its piece on each.
+    // A curve that misses every face (it lies beside them, seen along the direction) is left out and
+    // named, so the curves that do land are still projected: a logo wider than the face, or a
+    // rectangle whose sides run past it. Only when none lands is the command refused, with the
+    // first curve's reason. Any other failure (a lost face, a projection that failed on a curve
+    // that does land) refuses the command with its own reason: a curve is never dropped as a miss
+    // when it did not miss.
+    let mut out = Vec::new();
+    let mut cut_at_edge = Vec::new();
+    let mut skipped = Vec::new();
+    let mut landed = 0;
+    // One change to the sketch for them all: its other links are worked out again once, not once for
+    // each curve and face.
+    sketch_store::update(s, id, |s, doc, sk| {
         refresh(s, doc, id, sk);
-        let mut links: Vec<LinkMade> = Vec::new();
-        let mut cut_at_edge = Vec::new();
-        let mut skipped = Vec::new();
         let mut first_error = None;
         for input in sources {
-            let start = links.len();
-            let mut miss = None;
-            for (body, at) in &targets {
+            let mut missed = None;
+            let before = out.len();
+            for (body, at) in &faces {
                 let src = input.on_face(body.clone(), *at, direction, past_edge);
                 check_link_source(s, id, &src, CMD)?;
-                match add_reported_link(s, doc, id, sk, CMD, LinkKind::Project, src) {
-                    Ok((made, cut)) => {
+                let what = src.describe();
+                match add_link_noting_cut(s, doc, id, sk, LinkKind::Project, src, None).map_err(|e| bad(CMD, format!("{what}: {e}"))) {
+                    Ok((link, cut)) => {
                         if cut {
-                            cut_at_edge.push(made.link.clone());
+                            cut_at_edge.push(link.clone());
                         }
-                        links.push(made);
+                        out.push(link_made(sk, link));
                     }
                     Err(e) if misses_the_face(&e) => {
-                        miss.get_or_insert_with(|| e.to_string());
-                        first_error.get_or_insert(e);
+                        missed.get_or_insert(e);
                     }
                     Err(e) => return Err(e),
                 }
             }
-            // A curve across a seam need not land on every selected face.
-            if links.len() == start
-                && let Some(reason) = miss
-            {
-                skipped.push(input.skipped(reason));
+            if out.len() > before {
+                landed += 1;
+            } else if let Some(e) = missed {
+                skipped.push(input.skipped(e.to_string()));
+                first_error.get_or_insert(e);
             }
         }
-        if links.is_empty() {
-            return Err(first_error.unwrap_or_else(|| bad(CMD, "no curves to project")));
+        match first_error {
+            Some(e) if out.is_empty() => Err(e),
+            _ => Ok(()),
         }
-        let warning = (!skipped.is_empty()).then(|| {
-            let names: Vec<&str> = skipped.iter().map(|c| c.curve.as_str()).collect();
-            let what = if targets.len() == 1 { "the face" } else { "all selected faces" };
-            format!("{} of {count} curves miss {what} and were left out: {}", skipped.len(), names.join(", "))
-        });
-        Ok(ProjectToSurfaceResult { links, skipped, warning, cut_at_edge, created: None, param_warnings: Vec::new() })
     })?;
-    reply(CMD, result)
+    let warning = (!skipped.is_empty()).then(|| {
+        let names: Vec<&str> = skipped.iter().map(|c| c.curve.as_str()).collect();
+        let target = if faces.len() == 1 { "the face" } else { "the faces" };
+        format!("{} of {} curves miss {target} and were left out: {}", skipped.len(), skipped.len() + landed, names.join(", "))
+    });
+    reply(CMD, ProjectToSurfaceResult { links: out, skipped, warning, cut_at_edge, created: None, param_warnings: Vec::new() })
 }

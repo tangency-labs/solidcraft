@@ -383,7 +383,7 @@ impl Startup {
                     kept: Vec::new(),
                 });
             }
-            Err(e) => app.set_status(format!("autosave is off: {e}"), true),
+            Err(e) => app.set_localized_status(tr!(app, "recovery.autosave_off", error = &crate::i18n::tr_diagnostic(&e.to_string())), true),
         }
     }
 }
@@ -700,6 +700,11 @@ pub fn answer(app: &mut SolveApp, action: &str, id: Option<&str>) -> Result<(), 
     if action == "recover" && app.docs.count() >= crate::documents::MAX_OPEN && !crate::documents::active_is_blank(app) {
         return Err("too many open designs; close a tab before opening another".into());
     }
+    if action == "discard"
+        && let Some(dir) = folder(app)
+    {
+        solidcraft_engine::io::vfs::check_write(&dir.to_string_lossy()).map_err(|e| e.to_string())?;
+    }
     apply(app, e, action == "recover");
     Ok(())
 }
@@ -729,7 +734,7 @@ pub fn browser_copies_window(ctx: &egui::Context, language: &str, copies: &[Brow
     let _language = solidcraft_ui_text::scope(language);
     copies.first()?;
     let title = match copies {
-        [one] => tr!("recovery.restore_title_one", name = &crate::i18n::tr_name(one.name), when = &one.when),
+        [one] => tr!("recovery.restore_title_one", name = &crate::i18n::tr_design_name(one.name), when = &one.when),
         _ => tr!("recovery.restore_title").to_string(),
     };
     let mut act = None;
@@ -738,7 +743,7 @@ pub fn browser_copies_window(ctx: &egui::Context, language: &str, copies: &[Brow
         for (index, c) in copies.iter().enumerate() {
             if copies.len() > 1 {
                 ui_kit::divider(ui, &format!("entry:{index}"));
-                let row = tr!("recovery.restore_row", name = &crate::i18n::tr_name(c.name), when = &c.when);
+                let row = tr!("recovery.restore_row", name = &crate::i18n::tr_design_name(c.name), when = &c.when);
                 ui_kit::text(ui, &row, ui_kit::Text::Report(&format!("row:{index}"), false));
             }
             ui.horizontal(|ui| {
@@ -787,13 +792,18 @@ fn discard_all(app: &mut SolveApp) {
     }
 }
 
+/// Where the copies offered are.
+fn folder(app: &SolveApp) -> Option<PathBuf> {
+    app.autosave.as_ref().map(|a| a.dir.clone()).or_else(recovery::default_dir)
+}
+
 /// Shared recovery action for the launch prompt and File view; dirty work is never replaced.
 pub(crate) fn apply(app: &mut SolveApp, entry: Entry, recover: bool) {
-    let dir_s = app.autosave.as_ref().map(|a| a.dir.clone()).or_else(recovery::default_dir).map(|d| d.to_string_lossy().to_string());
+    let dir_s = folder(app).map(|d| d.to_string_lossy().to_string());
     app.recoverable.retain(|x| x.id != entry.id);
     if recover {
         if app.session.is_dirty() {
-            app.set_status("save or discard the open design's changes before recovering another", true);
+            app.set_status(tr!(app, "recovery.save_first"), true);
             app.recoverable.insert(0, entry);
             return;
         }
@@ -802,7 +812,23 @@ pub(crate) fn apply(app: &mut SolveApp, entry: Entry, recover: bool) {
         let kind = crate::file_load::Kind::Recover { id: entry.id.clone(), dir: dir_s };
         let _ = crate::file_load::begin_request(app, crate::file_load::Request::new(&entry.name, kind));
     } else {
-        let _ = app.run("doc.recovery_discard", json!({"id": entry.id, "dir": dir_s}));
+        delete(app, &entry.id, dir_s.as_deref());
+    }
+}
+
+/// Delete a recovery copy the person discarded, or whose design is autosaved as ours. At once, not as
+/// `doc.recovery_discard` does while a batch runs in the design shown: this is no step of that batch.
+pub(crate) fn delete(app: &mut SolveApp, id: &str, dir: Option<&str>) {
+    let Some(dir) = dir.map(PathBuf::from).or_else(recovery::default_dir) else { return };
+    // A client limited to its folders deletes nothing outside them, nor in one it may only read.
+    if let Err(e) = solidcraft_engine::io::vfs::check_write(&dir.to_string_lossy()) {
+        app.set_status(e.to_string(), true);
+        return;
+    }
+    // One that is gone already is what was asked for.
+    let _ = recovery::remove(&dir, id);
+    if let Some(left) = recovery::left_of(&dir, id) {
+        app.set_localized_status(tr!("recovery.not_deleted", path = &left.display().to_string()), true);
     }
 }
 
@@ -1803,6 +1829,88 @@ mod tests {
         h.step(&json!({"widget": "Later"})).unwrap();
         h.frames(2);
         assert!(h.app.recoverable.is_empty(), "Later hides the card for this launch");
+    }
+
+    /// #43621: Discard in the window deletes the copy at once, also while a batch holds its checkpoint
+    /// in the design shown, or left it there because its client ended.
+    #[test]
+    fn discard_in_the_window_does_not_wait_for_a_batch() {
+        let (mut app, dir) = app("discard-held", Duration::from_secs(3600));
+        let mut lost = Session::default();
+        lost.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        let mut saver = Autosaver::new(&dir, Duration::ZERO).unwrap();
+        assert!(saver.save(&lost).unwrap());
+        drop(saver);
+        let entry = recovery::orphans(&dir).pop().unwrap();
+        app.run("edit.checkpoint", json!({"internal": true, "held": true})).unwrap();
+        apply(&mut app, entry, false);
+        assert!(recovery::orphans(&dir).is_empty());
+        // A copy that is gone already is no error.
+        app.set_status("before", false);
+        delete(&mut app, "1-2-3", dir.to_str());
+        assert_eq!(app.status.as_ref().map(|s| s.0.as_str()), Some("before"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// #43621: a copy whose design file alone is still there after Discard is named with its path.
+    #[test]
+    fn discard_in_the_window_names_a_copy_it_could_not_delete() {
+        let (mut app, dir) = app("discard-left", Duration::from_secs(3600));
+        fs::create_dir_all(&dir).unwrap();
+        let left = dir.join("1-2-3.sc");
+        fs::write(&left, "locked").unwrap();
+        delete(&mut app, "1-2-3", dir.to_str());
+        let (text, _, error) = app.status.clone().unwrap();
+        assert!(error && text.contains(&left.display().to_string()), "{text}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// #43621: a client that may only read the recovery folder discards nothing there, neither through
+    /// `ui.recover` nor at the delete itself; the copy is still offered.
+    #[test]
+    fn a_client_that_may_only_read_the_folder_discards_no_copy() {
+        use solidcraft_engine::io::vfs::{PathScope, scoped};
+        let (mut app, dir) = app("discard-read-only", Duration::from_secs(3600));
+        let mut lost = Session::default();
+        lost.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        let mut saver = Autosaver::new(&dir, Duration::ZERO).unwrap();
+        assert!(saver.save(&lost).unwrap());
+        drop(saver);
+        app.recoverable = recovery::orphans(&dir);
+        let id = app.recoverable[0].id.clone();
+        let read_only = || Some(PathScope::new([dir.clone()]).with_read_only([dir.clone()]));
+        assert!(scoped(read_only(), || answer(&mut app, "discard", None)).is_err());
+        scoped(read_only(), || delete(&mut app, &id, dir.to_str()));
+        assert_eq!((recovery::orphans(&dir).len(), app.recoverable.len()), (1, 1));
+        scoped(Some(PathScope::new([dir.clone()])), || answer(&mut app, "discard", None)).unwrap();
+        assert_eq!((recovery::orphans(&dir).len(), app.recoverable.len()), (0, 0));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// #43621: `ui.recover` from a client limited to its folders discards nothing outside them, and the
+    /// copy is still offered; from one that may use the recovery folder it does.
+    #[test]
+    fn a_client_limited_to_its_folders_discards_no_copy_outside_them() {
+        let (mut app, dir) = app("discard-scoped", Duration::from_secs(3600));
+        let mut lost = Session::default();
+        lost.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        let mut saver = Autosaver::new(&dir, Duration::ZERO).unwrap();
+        assert!(saver.save(&lost).unwrap());
+        drop(saver);
+        app.recoverable = recovery::orphans(&dir);
+        let own = dir.with_extension("own");
+        fs::create_dir_all(&own).unwrap();
+        for (folder, allowed) in [(&own, false), (&dir, true)] {
+            let params = json!({"action": "discard", "allow_paths": [folder]});
+            let (request, _answer) = crate::ControlRequest::new("ui.recover", params);
+            let crate::control::Outcome::Done(reply) = crate::control::handle(&mut app, &egui::Context::default(), &request) else {
+                panic!("answered at once");
+            };
+            assert_eq!(reply["ok"], allowed, "{reply}");
+            assert_eq!((recovery::orphans(&dir).len(), app.recoverable.len()), if allowed { (0, 0) } else { (1, 1) }, "{reply}");
+        }
+        fs::remove_dir_all(own).unwrap();
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// #9299: Discard all asks first; Cancel keeps every entry, confirming discards them all.

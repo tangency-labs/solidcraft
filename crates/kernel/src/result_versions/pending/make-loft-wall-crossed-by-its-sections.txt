@@ -1,1 +1,0 @@
-make: a loft with a flat wall whose two sections cross each other is refused where the crossed wall was built, with the wrong area or volume (#41818)
