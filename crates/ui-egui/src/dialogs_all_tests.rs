@@ -2056,6 +2056,25 @@ fn a_new_rib_starts_with_extend_ends_off() {
     }
 }
 
+/// Extend ends ticked In plane is not sent once the rib's direction hides the switch: along the normal
+/// nothing runs on, and the reply would warn about a switch that isn't shown (#30938). It is kept, so
+/// going back to In plane sends it again.
+#[test]
+fn a_rib_sends_extend_ends_only_where_its_switch_is_shown() {
+    for command in ["solid.rib", "solid.web"] {
+        let h = fixture();
+        let mut d = representative(&h, command);
+        for (now, sent) in [(0, true), (1, false), (0, true)] {
+            if let Kind::Rib { direction, extend, .. } = &mut d.kind {
+                *direction = now;
+                *extend = now == 0 || *extend;
+            }
+            let p = apply_commands(&h.app, &d).unwrap()[0].1.clone();
+            assert_eq!(p["extend"], sent, "{command}, direction {now}: {p}");
+        }
+    }
+}
+
 #[test]
 fn rib_root_fillet_reopens_with_its_radius_and_can_be_cleared() {
     for command in ["solid.rib", "solid.web"] {
