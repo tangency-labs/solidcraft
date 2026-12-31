@@ -397,6 +397,49 @@ fn a_datum_whose_leader_is_only_its_triangle_is_drawn() {
     }
 }
 
+/// #36564: an annotation that only a drawing can say is not drawn either when it is on a body that
+/// is not written, or names a datum that is not: the lines say which.
+#[test]
+fn a_drawing_needs_its_body_and_its_datums_in_the_file() {
+    let mut s = Session::default();
+    for (name, x) in [("Near", 0), ("Far", 100)] {
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [x, 0, 0], "body_name": name, "operation": "new"}));
+    }
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let mut angle = |x: i32, body: &str| {
+        let on = json!([{"edge": [x, 0, 10], "body": body}]);
+        run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": on, "type": "angle", "text_at": [x + 10, 30]}));
+    };
+    angle(0, "Near");
+    angle(100, "Far");
+    run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": [120, 15, 0]}, "at": [120, -20], "letters": "A"}));
+    run(&mut s, "annotation.standard", json!({"standard": "asme"}));
+    for (x, body, datums) in [(100, "Far", json!([])), (0, "Near", json!([{"letters": "A"}]))] {
+        let ends = json!([{"edge": [x, 0, 10], "body": body}, {"edge": [x + 40, 0, 10], "body": body}]);
+        run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": ends, "text_at": [x + 20, 40]}));
+        let width = s.doc.annotations.planes[0].sketch.constraints.iter().rfind(|c| c.kind.is_dimension()).unwrap().id.clone();
+        let frame = json!({"plane": plane, "controls": {"dimension": width}, "at": [x + 10, 50], "characteristic": "position", "tolerance_mm": 0.2, "datums": datums});
+        let frame = run(&mut s, "annotation.frame.add", frame)["id"].clone();
+        if body == "Near" {
+            run(&mut s, "annotation.frame.edit", json!({"frame": frame, "set": {"projected_height_mm": 12}}));
+        }
+    }
+    let lines = |reply: &Value| -> Vec<String> {
+        reply["pmi"]["not_written"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect()
+    };
+    let (reply, _) = export(&mut s, json!({"pmi": true}));
+    assert_eq!((reply["pmi"]["drawings"].as_u64(), reply["pmi"]["linked"].as_u64()), (Some(7), Some(3)), "{reply}");
+    assert!(lines(&reply).len() == 4 && lines(&reply).iter().all(|l| l.contains(": drawing only, ")), "{reply}");
+    for form in ["both", "drawings"] {
+        let (reply, text) = export(&mut s, json!({"pmi": true, "pmi_form": form, "bodies": ["Near"]}));
+        assert_eq!(reply["pmi"]["drawings"].as_u64(), Some(2), "{form}: {reply}");
+        let left: Vec<String> = lines(&reply).into_iter().filter(|l| !l.contains("drawing only")).collect();
+        assert_eq!(left.iter().filter(|l| l.ends_with("body `Far` is not in the export")).count(), 4, "{form}: {left:?}");
+        assert!(left.iter().any(|l| l.ends_with("it names datum A, which is not written")), "{form}: {left:?}");
+        assert!(left.len() == 5 && !text.contains("'datum A'") && !text.contains("'position "), "{form}: {left:?}");
+    }
+}
+
 /// #36564: a mesh body is not written to STEP, so it does not set the size of the lettering.
 #[test]
 fn a_mesh_left_out_does_not_set_the_lettering_height() {

@@ -195,6 +195,7 @@ fn size_faces(bodies: &[&ModelBody], plane: &AnnotationPlane, constraint: &str) 
     let sketch = &plane.sketch;
     let c = sketch.constraints.iter().find(|c| c.id == constraint).ok_or_else(|| format!("its dimension `{constraint}` is gone"))?;
     let (ConstraintKind::Diameter { c: curve, .. } | ConstraintKind::Radius { c: curve, .. }) = c.kind else {
+        projected_from_export(bodies, sketch, c)?;
         return Err(drawn_only(Vec::new(), "its dimension is not a ⌀ or R; other sizes are not written yet"));
     };
     Ok(circle_faces(bodies, sketch, curve)?)
@@ -287,6 +288,27 @@ fn end_edge(bodies: &[&ModelBody], sketch: &Sketch, link: &str, curve: Option<us
         _ => return Err(format!("the edge of `{body}` one of its ends was projected from is not found by name")),
     };
     Ok(PmiItem::Edge(PmiEdge { body: index, edge }))
+}
+
+/// Refuses dimension `c` of `sketch` when geometry it refers to was projected from a body that is not
+/// in the export: then it isn't drawn either.
+fn projected_from_export(bodies: &[&ModelBody], sketch: &Sketch, c: &Constraint) -> Result<(), String> {
+    let (points, curves) = c.kind.indices();
+    // A projected line's or circle's points have no link of their own.
+    let through = sketch.curves.iter().filter(|curve| curve.kind.point_ids().iter().any(|p| points.contains(p)));
+    let links = through
+        .chain(curves.iter().filter_map(|i| sketch.curves.get(*i)))
+        .filter_map(|curve| curve.link.as_deref())
+        .chain(points.iter().filter_map(|p| sketch.points.get(*p)?.link.as_deref()));
+    for link in links {
+        let source = sketch.links.iter().find(|l| l.id == link).map(|l| &l.source);
+        if let Some(LinkSource::Edge { body, .. } | LinkSource::Face { body, .. } | LinkSource::Vertex { body, .. }) = source
+            && !bodies.iter().any(|b| b.name == *body)
+        {
+            return Err(format!("body `{body}` is not in the export"));
+        }
+    }
+    Ok(())
 }
 
 /// The model vertex a dimension's end was projected from: the one vertex with its persistent name,
@@ -455,9 +477,13 @@ fn dimension(bodies: &[&ModelBody], plane: &AnnotationPlane, c: &Constraint) -> 
             (PmiMeasured::Angle { from: vec![curve_end(a)?], to: vec![curve_end(b)?] }, value)
         }
         ConstraintKind::LineAngle { .. } => {
+            projected_from_export(bodies, sketch, c)?;
             return Err(drawn_only(Vec::new(), "it is an angle from the sketch's own axis, which is not on the model"));
         }
-        _ => return Err(drawn_only(Vec::new(), "only ⌀, R, linear distances and angles between two edges are written yet")),
+        _ => {
+            projected_from_export(bodies, sketch, c)?;
+            return Err(drawn_only(Vec::new(), "only ⌀, R, linear distances and angles between two edges are written yet"));
+        }
     };
     count.map_err(|why| drawn_only(measured_items(&measured), why))?;
     if let PmiMeasured::Distance { from, to } | PmiMeasured::Angle { from, to } = &measured
@@ -648,9 +674,6 @@ pub(crate) fn step_pmi(
                 if !f.filters.is_empty() {
                     return Err("the flatness filter cannot be written to STEP".into());
                 }
-                if f.zone.projected_height_mm.is_some() {
-                    return Err(drawn_only(items(bodies, plane, &f.controls)?, "a projected zone is not written yet"));
-                }
                 let datum = |of: &[(u64, &str)], label: &str| of.contains(&(plane.component, label));
                 if let Some(missing) = f.datums.iter().find(|r| !datum(&letters, &r.identifier)) {
                     let label = &missing.identifier;
@@ -665,6 +688,9 @@ pub(crate) fn step_pmi(
                     .into());
                 }
                 let items = items(bodies, plane, &f.controls)?;
+                if f.zone.projected_height_mm.is_some() {
+                    return Err(drawn_only(items, "a projected zone is not written yet"));
+                }
                 let on_size = matches!(f.controls, ModelControls::Dimension { .. });
                 Ok(PmiTolerance {
                     kind: kind(f.characteristic, on_size),
