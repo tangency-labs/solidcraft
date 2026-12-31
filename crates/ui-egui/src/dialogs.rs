@@ -1169,6 +1169,10 @@ pub struct Dialog {
     /// picked at (#26245). They are not in `inputs[0]` and are never sent: the Edges list shows them
     /// first, in red, each removable, and OK asks to drop them before it applies.
     pub(crate) missing_edges: Vec<Vec3>,
+    /// The row of `missing_edges` under the pointer: its mark in the view stands out.
+    pub(crate) missing_hover: Option<usize>,
+    /// The row of `missing_edges` clicked, for the view to go to once the window is drawn.
+    locate_missing: Option<usize>,
     /// The bodies an edited pattern or Mirror copies that no longer exist (#37850). Held as an
     /// edited Fillet's missing edges are: not in `inputs[0]`, never sent, first in the Objects list.
     pub(crate) missing_bodies: Vec<String>,
@@ -1753,6 +1757,8 @@ impl Dialog {
             picked_edges: Vec::new(),
             sheet_corners: false,
             missing_edges: Vec::new(),
+            missing_hover: None,
+            locate_missing: None,
             missing_bodies: Vec::new(),
             left_out_bodies: std::collections::BTreeMap::new(),
             chain_applied,
@@ -4668,6 +4674,7 @@ impl Dialog {
         if row < self.missing_rows(0) {
             if matches!(self.kind, Kind::Fillet { .. }) {
                 self.missing_edges.remove(row);
+                self.missing_hover = None;
             } else {
                 self.missing_bodies.remove(row);
             }
@@ -7229,6 +7236,9 @@ struct PickEvents {
     remove: Option<(PickAt, usize, Sel)>,
     /// A row of the saved picks that no longer exist ([`Dialog::remove_missing`]).
     remove_missing: Option<usize>,
+    /// A missing row under the pointer, and one clicked to see where it was.
+    hover_missing: Option<usize>,
+    locate_missing: Option<usize>,
     chain_set: Option<(PickAt, bool)>,
     /// A Path or Member Ends row's own turn set (`dialogs_frame::set_row_turn`): its item and the turn in degrees.
     turn: Option<(PickAt, Sel, f64)>,
@@ -7271,6 +7281,8 @@ impl PickEvents {
         {
             self.turn = Some((at, item, degrees));
         }
+        self.hover_missing = outcome.hovered.filter(|&row| row < gone).or(self.hover_missing);
+        self.locate_missing = outcome.located.or(self.locate_missing);
         match outcome.removed {
             Some(row) if row < gone => self.remove_missing = Some(row),
             Some(row) => {
@@ -7306,6 +7318,14 @@ fn apply_pick_events(d: &mut Dialog, s: &Session, events: PickEvents) -> bool {
     if hovered.is_some() || ours(&d.list_hover) {
         repaint = d.list_hover != hovered;
         d.list_hover = hovered;
+    }
+    if drawn.contains(&0) && d.missing_hover != events.hover_missing {
+        d.missing_hover = events.hover_missing;
+        repaint = true;
+    }
+    if events.locate_missing.is_some() {
+        d.locate_missing = events.locate_missing;
+        repaint = true;
     }
     if let Some(i) = events.toggle_list.and_then(|at| pick_index(d, at))
         && !crate::dialogs_frame::toggle_own_rows(&mut d.kind, i)
@@ -7462,6 +7482,7 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
                 detail: Some(&detail_at),
                 tone: Some(&tone_at),
                 missing: gone,
+                locates: fillet,
                 lit,
                 turn: Some(&turn_at),
                 flip: matches!(d.kind, Kind::EndPlate(_)),
@@ -7536,6 +7557,7 @@ impl PickSlot {
                 detail: Some(&*self.list_detail),
                 tone: Some(&*self.list_tone),
                 missing: 0,
+                locates: false,
                 lit: None,
                 turn: Some(&*self.list_turn),
                 flip: self.flip,
@@ -10185,6 +10207,11 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     crate::plugin_menu::settle_docked_card(ctx, grow_key, grow_key);
     cancel |= !keep;
+    if let Some(row) = d.locate_missing.take()
+        && !cancel
+    {
+        crate::lost_edges::zoom_to(app, &d, row);
+    }
     // A refused mesh goes to Convert Mesh: this dialog gives way to it.
     let convert_mesh = d.convert_mesh.take();
     cancel |= convert_mesh.is_some();

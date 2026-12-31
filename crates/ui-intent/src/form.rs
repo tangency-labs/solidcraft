@@ -381,6 +381,8 @@ pub struct PickList<'a> {
     pub tone: Option<&'a dyn Fn(usize) -> PickTone>,
     /// The first `missing` rows are saved picks that no longer find their geometry: drawn as errors.
     pub missing: usize,
+    /// A click on a missing row, beside its remove button, shows where its pick was ([`PickOutcome::located`]).
+    pub locates: bool,
     /// The row whose item is lit from the view (under the pointer there, or clicked again): drawn
     /// lit and scrolled into sight.
     pub lit: Option<usize>,
@@ -405,6 +407,8 @@ pub struct PickOutcome {
     pub chain: Option<bool>,
     pub hovered: Option<usize>,
     pub removed: Option<usize>,
+    /// A missing row clicked beside its remove button ([`PickList::locates`]).
+    pub located: Option<usize>,
     /// A row's own turn set, in degrees.
     pub turned: Option<(usize, f64)>,
 }
