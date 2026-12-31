@@ -6577,7 +6577,7 @@ fn a_block_that_dips_a_little_into_a_low_arched_net_shares_the_dip() {
         let shared = 4.0 / 3.0 * depth * 45.0 * (depth / bow).sqrt() * 35.0;
         let mut cuts = Vec::new();
         // (no answer stands, so any other is asked for)
-        let _ = session::settling_splits(
+        session::settling_splits(
             || {
                 let low = [-3.0, 25.0 + bow - depth, -2.5];
                 let block = make_box(low, [96.0, 11.0, 40.0]).unwrap();
