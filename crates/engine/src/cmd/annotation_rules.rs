@@ -35,6 +35,8 @@ use crate::schema::annotation::{CheckKind, ShapeWord};
 #[derive(Clone, Copy)]
 pub(crate) struct Rule {
     pub kind: CheckKind,
+    /// Bump when this rule changes what it judges or how it decides.
+    pub revision: u32,
     pub standards: &'static [Standard],
     answer: fn(&Asked) -> Option<Answer>,
 }
@@ -45,11 +47,11 @@ const ISO_AND_ASME: &[Standard] = &[Standard::Iso1101_2017Iso5459_2024, Standard
 /// no clause of a standard. A standard a rule doesn't list gets "unchecked" where the rule would
 /// have answered, so a new one starts with no findings and is added here rule by rule.
 pub(crate) const RULES: &[Rule] = &[
-    Rule { kind: CheckKind::ShapeMismatch, standards: ISO_AND_ASME, answer: form_fits_shape },
-    Rule { kind: CheckKind::SelfDatum, standards: ISO_AND_ASME, answer: datum_is_another },
-    Rule { kind: CheckKind::AngleMismatch, standards: ISO_AND_ASME, answer: datum_is_at_the_angle },
-    Rule { kind: CheckKind::NoDatumAxis, standards: ISO_AND_ASME, answer: datum_has_an_axis },
-    Rule { kind: CheckKind::ZoneShape, standards: ISO_AND_ASME, answer: round_zone_has_an_axis },
+    Rule { kind: CheckKind::ShapeMismatch, revision: 1, standards: ISO_AND_ASME, answer: form_fits_shape },
+    Rule { kind: CheckKind::SelfDatum, revision: 1, standards: ISO_AND_ASME, answer: datum_is_another },
+    Rule { kind: CheckKind::AngleMismatch, revision: 1, standards: ISO_AND_ASME, answer: datum_is_at_the_angle },
+    Rule { kind: CheckKind::NoDatumAxis, revision: 1, standards: ISO_AND_ASME, answer: datum_has_an_axis },
+    Rule { kind: CheckKind::ZoneShape, revision: 1, standards: ISO_AND_ASME, answer: round_zone_has_an_axis },
 ];
 
 /// Two directions within this angle, in degrees, are at the same angle: the kernel's own measure of
@@ -58,7 +60,7 @@ const SAME_ANGLE: f64 = PARALLEL_ANGLE.to_degrees();
 /// The most datums a reason names.
 const MAX_NAMED: usize = 3;
 
-enum Answer {
+pub(super) enum Answer {
     Fits,
     Mismatch(String),
     Unchecked(String),
@@ -131,13 +133,22 @@ impl Verdict {
 
 /// What `rules` say about `asked` in `standard`.
 pub(crate) fn judge(rules: &[Rule], standard: Standard, asked: &Asked) -> Verdict {
+    judge_recording(rules, standard, asked, |_, _| {})
+}
+
+/// Observe even a successful check and a rule with no application, without judging twice.
+pub(super) fn judge_recording(rules: &[Rule], standard: Standard, asked: &Asked, mut record: impl FnMut(CheckKind, Option<&Answer>)) -> Verdict {
     let mut verdict = Verdict::default();
     for rule in rules {
-        match (rule.answer)(asked) {
-            None => {}
+        let answer = match (rule.answer)(asked) {
             Some(_) if !rule.standards.contains(&standard) => {
-                verdict.unchecked.push((rule.kind, format!("the rule for {} isn't checked for this standard yet", about(rule.kind))));
+                Some(Answer::Unchecked(format!("the rule for {} isn't checked for this standard yet", about(rule.kind))))
             }
+            answer => answer,
+        };
+        record(rule.kind, answer.as_ref());
+        match answer {
+            None => {}
             Some(Answer::Fits) => {}
             Some(Answer::Mismatch(why)) => verdict.mismatches.push((rule.kind, why)),
             Some(Answer::Unchecked(why)) => verdict.unchecked.push((rule.kind, why)),
@@ -268,6 +279,14 @@ impl Element {
 fn is_form(characteristic: Characteristic) -> bool {
     use Characteristic::*;
     matches!(characteristic, Straightness | Flatness | Roundness | Cylindricity)
+}
+
+/// The shape advice from `annotation.choices` for a face the editor has already resolved.
+/// A new frame may not have an annotation plane yet. An unchecked shape is not a mismatch.
+pub fn annotation_shape_mismatch(standard: Standard, characteristic: Characteristic, shape: ReferenceShape) -> bool {
+    let on = Element { shape: Shape::Model(shape), place: None };
+    let asked = Asked { characteristic, zone: ZoneShape::Width, on: &on, datums: &[], named: false };
+    judge(RULES, standard, &asked).mismatches.iter().any(|(kind, _)| *kind == CheckKind::ShapeMismatch)
 }
 
 /// `shape_mismatch`: a form tolerance needs the shape it is the form of.

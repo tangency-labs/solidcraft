@@ -249,6 +249,10 @@ impl NameCell {
     pub(crate) fn moved_source(&self) -> Option<(&ModelBody, &crate::Mat)> {
         Some((self.copy_of.as_deref()?, self.copy_moved.as_ref()?))
     }
+    /// The body whose names a moved copy has.
+    pub(crate) fn copied(&self) -> Option<&ModelBody> {
+        self.copy_of.as_deref()
+    }
     /// Names a saved model kept (worked out when it was saved), at `depth` in the chain of
     /// features that named them.
     pub(crate) fn saved(names: Arc<Names>, depth: Option<usize>) -> Self {
@@ -423,7 +427,8 @@ impl Drop for NameCell {
 pub use crate::history_names::names_split_piece;
 pub use crate::name_lookup::{
     EdgeHit, FaceHit, LEGACY_MARK, VertexHit, edge_called, face_called, face_has_look, face_has_name, faces_with_looks, faces_with_stem,
-    is_split_piece_match, legacy_name, locate_edge, locate_face, locate_face_on_body, locate_one, locate_vertex, merged_surface_face, successor_edge,
+    is_split_piece_match, legacy_name, locate_edge, locate_face, locate_face_on_body, locate_level_face_on_body, locate_one, locate_vertex,
+    merged_surface_face, successor_edge,
 };
 pub use crate::piece_names::parent_piece;
 
@@ -450,7 +455,7 @@ fn chain_through(before: &ModelState, lineage: &Lineage) -> usize {
             }
             Operand::Historical(body) => body.names.chain,
             Operand::Stage(stage) => chain_through(before, &stage.lineage),
-            Operand::Made(_) | Operand::CopiedTool { .. } | Operand::Rebuilt { .. } | Operand::Grown { body: None, .. } => 0,
+            Operand::Halves { .. } | Operand::Made(_) | Operand::CopiedTool { .. } | Operand::Rebuilt { .. } | Operand::Grown { body: None, .. } => 0,
         })
         .max()
         .unwrap_or(0)
@@ -745,7 +750,7 @@ pub enum BlendSeamKind {
 /// A seam of a blend face ([`blend_seams`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlendSeam {
-    /// The edge, by mesh edge index (the body's edge order).
+    /// The edge, by its index in the body's edge order.
     pub edge: usize,
     pub kind: BlendSeamKind,
     /// Whether one side is a corner patch: a blend face made from several replaced edges (its
@@ -789,9 +794,9 @@ pub fn blend_seams(b: &ModelBody) -> Vec<BlendSeam> {
         })
     };
     let mut out = Vec::new();
-    for (edge, faces) in b.mesh().edge_faces.iter().enumerate() {
-        let [f, g] = faces.as_slice() else { continue };
-        let (f, g) = (*f as usize, *g as usize);
+    let topology = b.body.topology();
+    for edge in 0..topology.edge_count() {
+        let &[f, g] = topology.edge_faces(edge).as_slice() else { continue };
         let kind = if blend(f) && blend(g) {
             BlendSeamKind::Blend
         } else if (blend(f) && contact(f, g)) || (blend(g) && contact(g, f)) {
@@ -1266,7 +1271,11 @@ pub(crate) fn names(b: &ModelBody) -> Arc<Names> {
             let names = match b.names.origin.as_ref() {
                 Some(o) if o.depth < MAX_DEPTH => b.names.lineage.as_ref().and_then(|l| crate::history_names::derive(b, o, l)).unwrap_or_else(|| {
                     let centres = PieceCentres::of(b);
-                    Names::unverified(geometric_names(b, o, face_count(b)), &mesh_adjacency(b), crate::history_names::by_place(&o.feature, &centres))
+                    Names::unverified(
+                        geometric_names(b, o, face_count(b)),
+                        &mesh_adjacency(b),
+                        crate::history_names::by_place(&o.feature, b, &centres),
+                    )
                 }),
                 past => past
                     .filter(|o| follows_history(&b.names, o))
@@ -1623,33 +1632,33 @@ fn number_pieces(names: &mut [String], pts: &[Vec<Vec3>], mark: char) {
 /// then the next: how the pieces of one face or edge are numbered, the same on every run
 /// whatever order the kernel gives them in.
 pub(crate) fn along_spread(cs: Vec<(usize, Vec3)>) -> Vec<usize> {
+    let axes = spread_axes(&cs);
+    ordered_along(cs, axes)
+}
+
+/// The world axes, each first in its turn, as [`ordered_along`] takes them.
+pub(crate) const WORLD_AXES: [[[f64; 3]; 3]; 3] = [
+    [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+    [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]],
+    [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+];
+
+/// The one of [`WORLD_AXES`] with the longest spread of the centres `cs` first.
+pub(crate) fn spread_axes(cs: &[(usize, Vec3)]) -> [[f64; 3]; 3] {
     let ext = cs.iter().map(|(_, c)| *c).collect::<Aabb3>().size();
-    let axis = if ext.x >= ext.y && ext.x >= ext.z {
-        Axis::X
+    let [x, y, z] = WORLD_AXES;
+    if ext.x >= ext.y && ext.x >= ext.z {
+        x
     } else if ext.y >= ext.z {
-        Axis::Y
+        y
     } else {
-        Axis::Z
-    };
-    along_axis(cs, axis)
+        z
+    }
 }
 
-/// The axis pieces are sorted along first (see [`along_spread`]).
-#[derive(Clone, Copy)]
-enum Axis {
-    X,
-    Y,
-    Z,
-}
-
-/// The items of `cs` (index, centre) ordered along `axis`, then the next two.
-fn along_axis(cs: Vec<(usize, Vec3)>, axis: Axis) -> Vec<usize> {
+/// The items of `cs` (index, centre) ordered along the first of `axes`, then the next.
+pub(crate) fn ordered_along(cs: Vec<(usize, Vec3)>, axes: [[f64; 3]; 3]) -> Vec<usize> {
     let ext = cs.iter().map(|(_, c)| *c).collect::<Aabb3>().size();
-    let key = |c: Vec3| match axis {
-        Axis::X => (c.x, c.y, c.z),
-        Axis::Y => (c.y, c.z, c.x),
-        Axis::Z => (c.z, c.x, c.y),
-    };
     let mut order = cs;
     // Pieces lying almost level along the sort axis differ only in the last bits of their centre:
     // the centre is the mean of a tessellated boundary, and that depends on where the loop's
@@ -1658,13 +1667,12 @@ fn along_axis(cs: Vec<(usize, Vec3)>, axis: Axis) -> Vec<usize> {
     // keeps its number across runs (solidcraft#569).
     let tol = ext.x.max(ext.y).max(ext.z).max(1.0) * 1e-9;
     let bucket = |c: Vec3| {
-        let k = key(c);
         // Rounding onto the grid, rather than comparing with a tolerance, is what keeps this a
         // total order: `a` and `b` in one bucket and `b` and `c` in the next must not leave `a`
         // and `c` in different ones, or the sort has no order to work with. Since Rust 1.81
         // `sort_by` may panic on a comparator that is not one. Two pieces can still flip when
         // they straddle a bucket edge; that is the price of a key that ignores their low bits.
-        ((k.0 / tol).round() as i64, (k.1 / tol).round() as i64, (k.2 / tol).round() as i64)
+        axes.map(|axis| (cad_geom::vector::dot(c.into(), axis) / tol).round() as i64)
     };
     order.sort_by_key(|a| bucket(a.1));
     order.into_iter().map(|(j, _)| j).collect()
@@ -1691,8 +1699,8 @@ pub(crate) fn edges_numbered_along_any_axis(b: &ModelBody, name: &str) -> Vec<us
         .filter(|(_, (n, _))| n.rsplit_once('~').is_some_and(|(s, _)| s == stem))
         .map(|(i, (_, (_, ps)))| (i, ps.iter().fold(Vec3::ZERO, |a, p| a + *p) * (1.0 / ps.len().max(1) as f64)))
         .collect();
-    for axis in [Axis::X, Axis::Y, Axis::Z] {
-        if let Some(&i) = along_axis(pieces.clone(), axis).get(k)
+    for axes in WORLD_AXES {
+        if let Some(&i) = ordered_along(pieces.clone(), axes).get(k)
             && !out.contains(&i)
         {
             out.push(i);
@@ -1756,6 +1764,18 @@ impl<'a> PieceCentres<'a> {
         }
         along_spread(tied.into_iter().filter_map(|i| Some((i, *at.get(i)?))).collect())
     }
+
+    /// [`PieceCentres::order`] along the first of `axes`, then the next, instead of along their
+    /// spread (see `piece_axes`).
+    pub(crate) fn order_along(&self, tied: Vec<usize>, count: usize, axes: [[f64; 3]; 3]) -> Vec<usize> {
+        self.needed.set(true);
+        let Some(b) = self.body.filter(|_| tied.len() > 1) else { return tied };
+        let at = self.mesh.get_or_init(|| face_centres(b).unwrap_or_default());
+        if at.len() != count {
+            return tied;
+        }
+        ordered_along(tied.into_iter().filter_map(|i| Some((i, *at.get(i)?))).collect(), axes)
+    }
 }
 
 /// The order [`along_spread`] gives items whose centres lie anywhere in the balls `cs` (index,
@@ -1769,7 +1789,7 @@ fn clear_order(cs: &[(usize, Vec3, f64)]) -> Option<Vec<usize>> {
     if (0..3).any(|k| k != widest && sides[widest] - sides[k] <= 4.0 * reach) {
         return None;
     }
-    // Far enough out, `along_axis`'s grid numbers end at the largest whole number they are held in:
+    // Far enough out, `ordered_along`'s grid numbers end at the largest whole number they are held in:
     // pieces there share it, and keep the order they came in. (`grid`: the finest it can be.)
     let grid = (sides[widest] - 2.0 * reach).max(1.0) * 1e-9;
     if !cs.iter().all(|&(_, c, r)| [c.x, c.y, c.z][widest].abs() + r < 9e18 * grid) {
@@ -2054,7 +2074,8 @@ pub(crate) fn legacy_rim_edge(b: &ModelBody, name: &str) -> Option<usize> {
         let start = if forward { from } else { to };
         corners.push((place, b.body.vertex_point(start as usize)?));
     }
-    let first = *along_axis(corners, Axis::X).first()?;
+    let [x, ..] = WORLD_AXES;
+    let first = *ordered_along(corners, x).first()?;
     Some(rim.get((first + k) % count)?.0 as usize)
 }
 
@@ -2157,6 +2178,24 @@ pub(crate) fn vertex_name_index(b: &ModelBody) -> Arc<VertexNameIndex> {
 /// with `~k` when repeated along the longest axis of their spread. Empty for a mesh body.
 pub fn vertex_names(b: &ModelBody) -> Vec<String> {
     vertex_name_index(b).names.clone()
+}
+
+/// Capture the name of the one vertex exactly at the picked point. A name can
+/// distinguish two corners here even when it cannot follow them through edits.
+pub fn exact_vertex_name_at(b: &ModelBody, point: Vec3) -> Option<String> {
+    if !point.is_finite() {
+        return None;
+    }
+    let vertices = vertex_name_index(b);
+    let mut at = vertices.names.iter().enumerate().filter(|(i, _)| b.body.vertex_point(*i) == Some(point));
+    let (index, name) = at.next()?;
+    (at.next().is_none() && vertices.by_name.get(name) == Some(&index)).then(|| name.clone())
+}
+
+/// Check the current name itself, without aliases, successors or a pick radius.
+/// A numbered corner can keep its name while moving to a different point.
+pub fn vertex_has_name_at(b: &ModelBody, name: &str, point: Vec3) -> bool {
+    point.is_finite() && vertex_name_index(b).by_name.get(name).is_some_and(|&i| b.body.vertex_point(i) == Some(point))
 }
 
 /// Names of `body`'s vertices from `incident` face indices and face names `faces`.
@@ -2877,7 +2916,7 @@ mod tests {
         assert!(clear > 300, "only {clear} were clear");
     }
 
-    /// Pieces so far out that the numbers of [`along_axis`]'s grid run out keep the order they came
+    /// Pieces so far out that the numbers of [`ordered_along`]'s grid run out keep the order they came
     /// in: that is left to it, and a little nearer, where the numbers still tell them apart, is not.
     #[test]
     fn pieces_past_the_grids_numbers_are_left_to_the_mesh() {
@@ -2930,6 +2969,56 @@ mod tests {
             assert!(!seams.is_empty(), "the blend face meets the faces it rounded");
             assert!(seams.iter().all(|s| s.kind == BlendSeamKind::Contact), "a blend face meets the face it rounded: {seams:?}");
         }
+    }
+
+    /// Which faces an edge separates is the body's topology, so the seams are the same on a body
+    /// without display triangles. A box's front face and a cylinder's wall are each named as a
+    /// blend between the bottom and the top: two seams, at height 0 and at the full height. The
+    /// box's two side edges are ends of the blend, and the wall's own seam bounds one face.
+    #[test]
+    fn blend_seams_do_not_need_the_display_mesh() {
+        let block = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(4., 2., 1.)).unwrap();
+        let round = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 4., 9.).unwrap();
+        let cases = [
+            (block, [6, 12, 8], 1., [Vec3::new(2., 0., 0.5), Vec3::new(2., 1., 0.), Vec3::new(2., 1., 1.)]),
+            (round, [3, 3, 2], 9., [Vec3::new(4., 0., 4.5), Vec3::new(1., 0., 0.), Vec3::new(1., 0., 9.)]),
+        ];
+        for (body, [faces, edges, vertices], height, points) in cases {
+            assert_eq!([body.face_count(), body.edge_count(), body.vertex_count()], [faces, edges, vertices]);
+            let [blend, bottom, top] = points.map(|p| body.face_at_point(p).unwrap().unwrap());
+            let mut names: Vec<String> = (0..faces).map(|f| format!("F2:side:l{f}")).collect();
+            names[blend] = "F5:blend(F2:bottom|F2:top)".into();
+            names[bottom] = "F2:bottom".into();
+            names[top] = "F2:top".into();
+            let mut body = ModelBody::new("Part".into(), body, 1);
+            body.names = NameCell::known(Arc::new(names));
+            let bare = body.clone().with_reference_mesh_for_test(Mesh::default());
+            assert!(!body.mesh().triangles.is_empty() && bare.mesh().triangles.is_empty());
+            assert_eq!(blend_seams(&bare), blend_seams(&body), "the same edges, in the same order");
+            for (what, body) in [("with triangles", &body), ("without triangles", &bare)] {
+                let seams = blend_seams(body);
+                assert!(seams.iter().all(|s| s.kind == BlendSeamKind::Contact && !s.corner), "{what}: {seams:?}");
+                let mut heights: Vec<f64> = seams
+                    .iter()
+                    .map(|s| {
+                        let curve = body.body.edge_curve(s.edge).unwrap();
+                        let [t0, t1] = curve.interval();
+                        let middle = curve.point(0.5 * (t0 + t1)).unwrap();
+                        assert!(body.body.point_lies_on_face(blend, middle, 1e-8).unwrap().is_some(), "{what}: {middle:?} is off the blend");
+                        middle.z
+                    })
+                    .collect();
+                heights.sort_by(f64::total_cmp);
+                assert_eq!(heights.len(), 2, "{what}: the blend's seams with the bottom and the top");
+                assert!(heights[0].abs() < 1e-8 && (heights[1] - height).abs() < 1e-8, "{what}: {heights:?}");
+            }
+        }
+        // A mesh body has no edges, whatever its one face is called.
+        let corners = [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z];
+        let mesh = solidcraft_kernel::mesh_body(&corners, &[[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]]).unwrap();
+        let mut mesh = ModelBody::new("Scan".into(), mesh, 1);
+        mesh.names = NameCell::known(Arc::new(vec!["F5:blend(F2:bottom|F2:top)".into()]));
+        assert_eq!(blend_seams(&mesh), []);
     }
 
     /// The `:blend` mark is the outer face's role. A name that holds a blend inside it (an inner
