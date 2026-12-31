@@ -223,25 +223,25 @@ struct Outlines(Vec<(FaceId, Vec<Outline>)>);
 impl Outlines {
     /// The edges of face `f`, each once.
     fn of(&mut self, b: &Brep, f: FaceId) -> Result<&[Outline]> {
-        let place = match self.0.iter().position(|(g, _)| *g == f) {
-            Some(place) => place,
-            None => {
-                let mut read: Vec<Outline> = Vec::new();
-                for e in face4::edges(b, f, None, false, None)? {
-                    if read.iter().any(|o| o.edge == e) {
-                        continue;
-                    }
-                    if let Some(curve) = edge::evaluation_curve(b, e)? {
-                        read.push(Outline {
-                            edge: e,
-                            curve,
-                            interval: edge::interval(b, e)?,
-                        });
-                    }
+        let known = self.0.iter().position(|(g, _)| *g == f);
+        let place = if let Some(place) = known {
+            place
+        } else {
+            let mut read: Vec<Outline> = Vec::new();
+            for e in face4::edges(b, f, None, false, None)? {
+                if read.iter().any(|o| o.edge == e) {
+                    continue;
                 }
-                self.0.push((f, read));
-                self.0.len() - 1
+                if let Some(curve) = edge::evaluation_curve(b, e)? {
+                    read.push(Outline {
+                        edge: e,
+                        curve,
+                        interval: edge::interval(b, e)?,
+                    });
+                }
             }
+            self.0.push((f, read));
+            self.0.len() - 1
         };
         match self.0.get(place) {
             Some((_, read)) => Ok(read),
