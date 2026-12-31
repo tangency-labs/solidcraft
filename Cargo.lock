@@ -7118,6 +7118,7 @@ dependencies = [
  "serde_json",
  "solidcore-cadir",
  "solidcraft-doc",
+ "solidcraft-format",
  "solidcraft-geom",
  "solidcraft-kernel",
  "solidcraft-profile",
@@ -7545,6 +7546,7 @@ name = "solidcraft-format"
 version = "0.79.0"
 dependencies = [
  "crc32fast",
+ "memchr",
  "serde_json",
  "sha2 0.11.1",
  "zip",
