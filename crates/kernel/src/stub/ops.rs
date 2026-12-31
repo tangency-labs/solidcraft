@@ -1956,11 +1956,27 @@ pub fn patch_path(_path: &PointPath, _crown: f64) -> Result<Body> {
     refused("patch path")
 }
 
+/// [`patch_path`], with the piece of the path each edge of the face is.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn patch_path_from(_path: &PointPath, _crown: f64) -> Result<(Body, Vec<Option<usize>>)> {
+    refused("patch path")
+}
+
 /// A planar surface filling a sketch region. Its history has no operands: the face is new.
 ///
 /// # Errors
 /// Always, in the stub build.
 pub fn patch_region(_plane: &Plane, _region: &Region2) -> Result<Body> {
+    refused("patch region")
+}
+
+/// [`patch_region`], with the segment of the region (its loop, its place there) each edge is.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn patch_region_from(_plane: &Plane, _region: &Region2) -> Result<(Body, Vec<[usize; 2]>)> {
     refused("patch region")
 }
 

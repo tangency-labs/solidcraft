@@ -684,6 +684,12 @@ pub(crate) fn tensor_sheet(n: &NurbsSurface) -> Result<Body> {
 
 /// A planar surface filling a sketch region. Its history has no operands: the face is new.
 pub fn patch_region(plane: &Plane, region: &Region2) -> Result<Body> {
+    patch_region_from(plane, region).map(|(body, _)| body)
+}
+
+/// [`patch_region`], with the segment of `region` each edge of the surface is: which loop (0 for the
+/// outer one, then the holes in their order), and its place there, as `region` has them.
+pub fn patch_region_from(plane: &Plane, region: &Region2) -> Result<(Body, Vec<[usize; 2]>)> {
     if !crate::build::frame_ok(plane) {
         return Err(invalid("patch frame is not finite and orthonormal"));
     }
@@ -694,13 +700,21 @@ pub fn patch_region(plane: &Plane, region: &Region2) -> Result<Body> {
     let mut parts = Parts { tolerance: PATCH_TOLERANCE, ..Parts::default() };
     // Seen from the plane's normal the outer loop runs counter-clockwise, holes clockwise.
     let holes = region.holes.iter().map(|h| h.ccw().reversed());
-    let loops = std::iter::once(region.outer.ccw()).chain(holes).map(|lp| sketch_loop(&mut parts, plane, &lp.segs)).collect::<Result<Vec<_>>>()?;
+    let laid: Vec<solidcore_record::Loop2> = std::iter::once(region.outer.ccw()).chain(holes).collect();
+    let loops = laid.iter().map(|lp| sketch_loop(&mut parts, plane, &lp.segs)).collect::<Result<Vec<_>>>()?;
+    // The parts' edges are the loops' segments one after another, a turned loop's from its last.
+    let mut segments = Vec::with_capacity(parts.edges.len());
+    for (on, (lp, given)) in laid.iter().zip(region.loops()).enumerate() {
+        let places = (0..lp.segs.len()).map(|at| [on, at]);
+        if lp == given { segments.extend(places) } else { segments.extend(places.rev()) }
+    }
     let domain = uv_box(&loops).ok_or_else(|| invalid("the region has no area"))?;
     parts.faces.push((b::Face { nurbs: None, surface: crate::freeform::plane_surface(plane), domain, loops }, true));
     let c = parts.canonical()?;
+    let from = c.edges.iter().map(|edge| segments.get(*edge).copied()).collect::<Option<Vec<_>>>().ok_or_else(|| failed("patch: edge order"))?;
     let h = record_history(&c.brep, 0, vec![record::generated(Vec::new())], |_, _, _| Vec::new());
     let (body, same) = record_body(&c.brep)?;
-    with_history(body, same, h, &[])
+    Ok((with_history(body, same, h, &[])?, from))
 }
 
 /// The record tolerance of a sheet whose faces and edges are exact to rounding, a planar patch or
@@ -11304,6 +11318,35 @@ mod tests {
         let closed = stitch(&[&open, &lid], 0.0).unwrap();
         assert!(!closed.is_surface());
         assert!(rel(measure(&closed).unwrap().volume, 6000.0) < 1e-9);
+    }
+
+    /// Each edge of a planar patch is the segment of the region that `patch_region_from` says it is,
+    /// whichever way the region's loops run.
+    #[test]
+    fn a_planar_patch_says_which_segment_each_edge_is() {
+        let square = |low: f64, high: f64| Loop2::polygon(&[Vec2::new(low, low), Vec2::new(high, low), Vec2::new(high, high), Vec2::new(low, high)]);
+        let (outer, hole) = (square(0.0, 10.0), square(2.0, 5.0));
+        for region in [
+            Region2 { outer: outer.clone(), holes: vec![hole.reversed()] },
+            Region2 { outer: outer.reversed(), holes: vec![hole.clone()] },
+            Region2 { outer, holes: vec![hole, Loop2::circle(Vec2::new(7.5, 7.5), 1.0)] },
+        ] {
+            let (body, from) = patch_region_from(&Plane::XY, &region).unwrap();
+            let segments: usize = region.loops().map(|lp| lp.segs.len()).sum();
+            assert_eq!((from.len(), body.edge_count()), (segments, segments));
+            let mut seen = from.clone();
+            seen.sort_unstable();
+            seen.dedup();
+            assert_eq!(seen.len(), segments, "each segment once");
+            for (edge, [on, at]) in from.into_iter().enumerate() {
+                let segment = region.loops().nth(on).unwrap().segs[at];
+                let (_, points) = &body.edge_faces_and_points()[edge];
+                let middle = Plane::XY.to_world(segment.point_at(0.5));
+                let near =
+                    points.windows(2).map(|w| (w[0] + w[1]) * 0.5).chain(points.iter().copied()).map(|p| p.dist(middle)).fold(f64::MAX, f64::min);
+                assert!(near < 0.5, "edge {edge} is not segment {at} of loop {on}: {near}");
+            }
+        }
     }
 
     #[test]

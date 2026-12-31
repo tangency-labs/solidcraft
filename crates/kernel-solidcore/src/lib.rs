@@ -544,7 +544,7 @@ pub use fill::patch_edges_crowned;
 pub use fill::patch_edges_report;
 pub use fill::patch_edges_with;
 pub use fill::patch_parts;
-pub use fill::patch_path;
+pub use fill::{patch_path, patch_path_from};
 pub use held::RecordReadSite;
 pub use held::RecordReads;
 pub use held::record_reads;
@@ -978,7 +978,6 @@ pub use surfaces::loft_sheet_with_rails_legacy_sides;
 pub use surfaces::morph_surface;
 pub use surfaces::patch_edges;
 pub use surfaces::patch_edges_on_face;
-pub use surfaces::patch_region;
 pub use surfaces::remove_faces;
 pub use surfaces::reverse_faces;
 pub use surfaces::revolve_sheet;
@@ -1004,6 +1003,7 @@ pub use surfaces::{
     stitch_distance,
 };
 pub use surfaces::{loft_space_paired, loft_space_shown};
+pub use surfaces::{patch_region, patch_region_from};
 pub use sweep_faces::{PATH_ON_FACES, sweep_over_faces, sweep_over_faces_point_path};
 pub use sweep_path::RailFit;
 pub use sweep_path::SweepOptions;

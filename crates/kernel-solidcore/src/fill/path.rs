@@ -17,6 +17,7 @@ use solidcraft_geom::bspline::CurveN;
 use solidcraft_geom::prelude::*;
 
 use crate::body::Body;
+use crate::history::{EdgeOrigin, EdgeProv};
 use crate::point_path::PointPath;
 use crate::{KernelError, PathSeg, Result};
 
@@ -86,6 +87,15 @@ fn weighted(p: Vec3, w: f64) -> [f64; 4] {
 /// crown on a loop that bounds no height field). `crown` fills the middle of a fitted face as
 /// [`crate::patch_edges_crowned`]'s does; a loop lying in a plane is its plane whatever the crown.
 pub fn patch_path(path: &PointPath, crown: f64) -> Result<Body> {
+    patch_path_from(path, crown).map(|(body, _)| body)
+}
+
+/// [`patch_path`], with the piece of `path` each edge of the face is (`None` for an edge that is none
+/// of them, between two faces of a fill that has several).
+///
+/// # Errors
+/// As [`patch_path`].
+pub fn patch_path_from(path: &PointPath, crown: f64) -> Result<(Body, Vec<Option<usize>>)> {
     if !(solidcraft_geom::fill::MIN_CROWN..=solidcraft_geom::fill::MAX_CROWN).contains(&crown) {
         return Err(KernelError::Invalid("a patch's crown must be between -0.9 and 3".into()));
     }
@@ -144,7 +154,14 @@ pub fn patch_path(path: &PointPath, crown: f64) -> Result<Body> {
         )));
     }
     let chain: Vec<(usize, bool)> = (0..edges.len()).map(|e| (e, true)).collect();
-    Ok(super::fill_chain(&carrier, &record, &chain, crown, None)?.without_history())
+    let made = super::fill_chain(&carrier, &record, &chain, crown, None)?;
+    // The carrier's edge k is the path's piece k.
+    let piece = |edge: &EdgeProv| match edge.origins.as_slice() {
+        [EdgeOrigin::Edge { edge, .. }] => Some(*edge),
+        _ => None,
+    };
+    let from = made.history().map(|history| history.edges.iter().map(piece).collect()).unwrap_or_default();
+    Ok((made.without_history(), from))
 }
 
 /// The edge of one piece's segments: a line, one segment's exact NURBS, or the segments' rational
