@@ -1337,6 +1337,7 @@ fn a_view_the_sheet_refuses_names_the_line() {
         plane_box: None,
         unbroken: None,
         frame: None,
+        middle: Vec2::ZERO,
         owners: Some(Arc::new(owners)),
         why: None,
         chord_mm: None,
@@ -2456,6 +2457,20 @@ fn views_of_one_row_share_one_copy_and_the_active_row_needs_none() {
     assert!((drawn_width(&s, sheet, own_row) - 50.0).abs() < 1e-6, "the row, not the design's 55: {:?}", widths(&s));
 }
 
+/// A preview's copy of the session, made at every step of the pointer, shares its page's lines rather than
+/// copying them (#32755): a view of a large assembly has hundreds of thousands, and their memory with them.
+#[test]
+fn a_previews_copy_shares_the_lines_of_its_page() {
+    let (mut s, sheet, [front, top], _) = configured_front_and_top();
+    run(&mut s, "drawing.scene", json!({"sheet": ids::encode(sheet)}));
+    let copy = s.scratch_for_preview();
+    for view in [front, top] {
+        let lines = |s: &Session| s.drawing_scenes.views.get(&view).and_then(|entry| entry.drawn.group.clone());
+        let (page, kept) = (lines(&s).expect("the page drew the view"), lines(&copy).expect("the copy keeps the view"));
+        assert!(Arc::ptr_eq(&page, &kept), "the copy has lines of its own");
+    }
+}
+
 /// A view of a row the design no longer has is its placeholder, and so are the views that follow it:
 /// each can still be picked, by the 20 x 20 mm round its centre (#13048).
 #[test]
@@ -3192,6 +3207,7 @@ fn a_view_past_the_sheets_records_leaves_out_only_itself() {
             plane_box: None,
             unbroken: None,
             frame: None,
+            middle: Vec2::ZERO,
             owners: None,
             why: None,
             chord_mm: None,
@@ -3604,6 +3620,7 @@ fn a_views_box_is_what_it_draws() {
             plane_box: None,
             unbroken: None,
             frame: None,
+            middle: Vec2::ZERO,
             owners: None,
             why: None,
             chord_mm: None,
@@ -3859,6 +3876,7 @@ fn overfill(s: &mut Session, view: u64) -> Drawn {
             plane_box: None,
             unbroken: None,
             frame: None,
+            middle: Vec2::ZERO,
             owners: None,
             why: None,
             tessellation_failure: None,
@@ -4237,6 +4255,7 @@ fn a_dimension_past_the_scenes_limits_is_left_out_and_says_why() {
         plane_box: None,
         unbroken: None,
         frame: Some(ViewFrame::new(cad_values::Plane::XY, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap()),
+        middle: Vec2::ZERO,
         owners: None,
         why: None,
         chord_mm: None,
@@ -4294,6 +4313,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
         plane_box: None,
         unbroken: None,
         frame: Some(frame),
+        middle: Vec2::ZERO,
         owners: None,
         why: None,
         tessellation_failure: None,
@@ -4433,6 +4453,7 @@ fn dimensions_share_one_font_table_and_one_left_out_adds_nothing() {
         plane_box: None,
         unbroken: None,
         frame: Some(frame),
+        middle: Vec2::ZERO,
         owners: None,
         why: None,
         chord_mm: None,
@@ -9374,6 +9395,7 @@ fn a_views_sketch_holding_anything_but_strokes_is_refused_and_says_why() {
         plane_box: None,
         unbroken: None,
         frame: Some(frame),
+        middle: Vec2::ZERO,
         owners: None,
         why: None,
         tessellation_failure: None,
@@ -9589,6 +9611,7 @@ fn sheet_sketch_assembly_budget_names_only_the_excluded_sketch_and_can_recover()
         plane_box: None,
         unbroken: None,
         frame: None,
+        middle: Vec2::ZERO,
         owners: None,
         why: None,
         chord_mm: None,
@@ -13294,6 +13317,7 @@ fn assemble_compacts_real_views_only_when_sheet_exceeds_record_limit() {
             plane_box: None,
             unbroken: None,
             frame: None,
+            middle: Vec2::ZERO,
             owners: None,
             why: None,
             tessellation_failure: None,
@@ -13365,6 +13389,7 @@ fn a_flat_views_perforation_gives_way_to_the_sheets_other_views() {
         plane_box: None,
         unbroken: None,
         frame: None,
+        middle: Vec2::ZERO,
         owners: None,
         why: None,
         tessellation_failure: None,

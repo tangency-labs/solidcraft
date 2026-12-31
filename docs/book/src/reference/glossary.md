@@ -452,7 +452,8 @@ How opaque a body or component is drawn in the modelling view, in percent of wha
 says. It changes no appearance, and renders and exports do not use it. Compare *appearance*, whose
 own opacity is part of how the body looks everywhere.
 
-- **In SolidCraft:** **Opacity** in the menus of bodies and components; `browser.opacity`.
+- **In SolidCraft:** **Opacity** in the menus of bodies and components, **Toggle See-Through**; `browser.opacity`,
+  `browser.see_through`.
 - **Don't use:** transparency (the opposite scale), visibility (that is Show/Hide).
 - **Elsewhere:** opacity.
 - **For translators:** in the menus the word is only *Opacity*.
@@ -1619,6 +1620,18 @@ until its key comes up or you click.
 - **Don't use:** magnet, osnap.
 - **Elsewhere:** object snap, inference, quick snap.
 - **For translators:** not a snap fit, which is a plastic part's catch.
+
+### spin edge
+
+A Form edit that turns the edge between two four-sided cage faces to the next pair of their corners.
+The faces run another way afterwards, and no point moves.
+
+- **In SolidCraft:** `form.prototype.topology` with `tool: "spin_edge"` and `edges`; Edit Form ›
+  Topology tools › Spin edge.
+- **Don't use:** rotate for this: Rotate moves points about an axis.
+- **Elsewhere:** rotate edge, edge spin, turn edge.
+- **For translators:** the edge changes the corners it joins. The part does not rotate, and no point
+  changes place.
 
 ### standard part
 
