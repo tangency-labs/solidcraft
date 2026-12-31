@@ -4042,36 +4042,38 @@ pub fn edge_inward(k: &Kernel, brep: &mut Brep, e: EdgeId, f: FaceId) -> Result<
 }
 
 /// Points beside edge `e` on the side of face `f` (not upstream: where to ask whether something
-/// lies on a face just inside its rim). At each of the `fractions` of the edge's interval: the
-/// edge's point there moved by `step` along the binormal of the face's use of the edge
-/// ([`evaluate_binormal`], as [`edge_inward`] reads it at the middle). The points lie in the
-/// face's tangent plane at the edge, so on a planar face's plane; near a sharp corner, or where
-/// the face is narrower than `step`, a point can lie past another edge of the face.
+/// lies on a face just inside its rim). At the middles of `stations` equal parts of the edge's
+/// interval: the edge's point there moved by `widths` times `band` along the binormal of the
+/// face's use of the edge ([`evaluate_binormal`], as [`edge_inward`] reads it at the middle). The
+/// points lie in the face's tangent plane at the edge, so on a planar face's plane; near a sharp
+/// corner, or where the face is narrower than the step, a point can lie past another edge of the
+/// face.
 ///
 /// # Errors
 ///
-/// [`SolidError::InvalidInput`] for an edge that does not bound `f`, a seam of `f`, a fraction
-/// or step that is not finite, or an edge interval that is not finite; those of
-/// [`evaluate_binormal`].
+/// [`SolidError::InvalidInput`] for an edge that does not bound `f`, a seam of `f`, a step that
+/// is not finite, or an edge interval that is not finite; those of [`evaluate_binormal`].
 pub fn points_beside_edge(
     k: &Kernel,
     brep: &mut Brep,
     e: EdgeId,
     f: FaceId,
-    fractions: &[f64],
-    step: f64,
+    stations: u32,
+    widths: f64,
+    band: f64,
 ) -> Result<Vec<Point3>> {
     let eu = one_sided_edgeuse(brep, e, f)?;
     let ivl = brep.edge(e)?.interval;
-    fractions
-        .iter()
-        .map(|&fraction| {
+    let step = widths * band;
+    (0..stations)
+        .map(|station| {
+            let fraction = (f64::from(station) + 0.5) / f64::from(stations);
             // both ends apart: no overflow for a huge finite interval
             let t = (1.0 - fraction) * ivl.min() + fraction * ivl.max();
             if !(t.is_finite() && step.is_finite()) {
                 return Err(SolidError::invalid_input(
                     OP,
-                    "edge interval, fraction or step not finite",
+                    "edge interval or step not finite",
                 ));
             }
             let at = evaluate_binormal(k, brep, eu, t, true, &BinormalOptions::default())?;

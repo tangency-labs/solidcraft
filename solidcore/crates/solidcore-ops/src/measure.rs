@@ -4023,19 +4023,16 @@ impl Body {
             return Err(Error::Argument);
         }
         let f = order::face(order, face)?;
-        let fractions: Vec<f64> = (0..stations)
-            .map(|k| (f64::from(k) + 0.5) / f64::from(stations))
-            .collect();
         with_body("points_beside_rim", self, |k, b| {
             let rims = match rim_edges(b, &[f])? {
                 Ok(rims) => rims,
                 Err(e) => return Ok(Err(e)),
             };
-            let mut out = Vec::with_capacity(rims.len() * fractions.len());
+            let mut out = Vec::new();
             for e in rims {
                 k.check_cancelled("points_beside_rim")?;
                 let band = b.edge(e)?.tolerance.max(tolerance);
-                let points = q::points_beside_edge(k, b, e, f, &fractions, widths * band)?;
+                let points = q::points_beside_edge(k, b, e, f, stations, widths, band)?;
                 out.extend(points.into_iter().map(|p| (array(p), band)));
             }
             Ok(Ok(out))
