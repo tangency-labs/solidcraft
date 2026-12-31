@@ -2002,7 +2002,7 @@ fn add_feature_check_warnings(
 /// kept for that file (#38967), and what follows the healed parts (joints, mirrored occurrences)
 /// is placed by the refresh that ends the open. A check that evaluation starts is waited for too, as
 /// [`add_import_check_warnings`] does.
-fn settle_opened_imports(opened: &mut Session, stop: &solidcraft_kernel::Stop) -> bool {
+pub(super) fn settle_opened_imports(opened: &mut Session, stop: &solidcraft_kernel::Stop) -> bool {
     loop {
         let running: Vec<_> = opened.model.running_import_checks().map(|(_, checks)| checks).collect();
         let ended = running.iter().all(|checks| {
@@ -7191,7 +7191,15 @@ fn pmi_written(s: &Session, report: solidcraft_io::PmiReport, gone: Vec<String>)
     not_written.extend(gone);
     // Notes are personal documentation (#1631), not PMI, so none is written; the reply says
     // how many were left out, so an instruction kept as a note is never dropped unseen (#34415).
-    match s.doc.notes.len() {
+    // Those that are part of the requirements (#36559) are not written yet either, and counted
+    // on their own line.
+    let required = s.doc.notes.iter().filter(|n| n.requirement).count();
+    match required {
+        0 => {}
+        1 => not_written.push("1 requirement note: requirement notes are not written to STEP".to_owned()),
+        n => not_written.push(format!("{n} requirement notes: requirement notes are not written to STEP")),
+    }
+    match s.doc.notes.len() - required {
         0 => {}
         1 => not_written.push("1 note: notes are not written to STEP".to_owned()),
         n => not_written.push(format!("{n} notes: notes are not written to STEP")),
@@ -9182,6 +9190,87 @@ Shape { geometry Box { size 2 2 2 } }",
                     assert_eq!(body.color, Some([1.0, 0.0, 0.0]));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn updating_a_step_link_distinguishes_a_flattened_copy_from_a_deleted_placement() {
+        use import::{MAX_COMPONENTS, OldStep, Plan};
+        use solidcraft_doc::{Document, IDENTITY, kernel::StepNode};
+        use solidcraft_kernel::{ExportBody, api::record::Vec3, box_solid, step_export_bodies, step_import};
+
+        // The current file has P0, P1 and another placement of P0 at x=100.
+        let solid = box_solid(Vec3::ZERO, Vec3::new(1., 1., 1.)).unwrap();
+        let text = step_export_bodies(&[ExportBody { name: "P".into(), body: &solid, color: None }], &Default::default()).unwrap();
+        let mut imp = step_import(&text).unwrap();
+        let root = StepNode {
+            name: "Assembly".into(),
+            occurrence: None,
+            transform: IDENTITY,
+            metadata: Default::default(),
+            bodies: Vec::new(),
+            items: Vec::new(),
+            left_out: Vec::new(),
+            children: Vec::new(),
+        };
+        let part = |index: usize, product: usize| {
+            let mut transform = IDENTITY;
+            let copy = index != product;
+            if copy {
+                transform[3][0] = 100.;
+            }
+            StepNode {
+                name: format!("P{product}"),
+                occurrence: Some(format!("P{product}:{}", if copy { 2 } else { 1 })),
+                transform,
+                bodies: vec![index],
+                items: vec![product as u64 + 1],
+                ..root.clone()
+            }
+        };
+        imp.bodies = vec![imp.bodies[0].clone(); 3];
+        imp.tree = vec![StepNode { children: vec![part(0, 0), part(1, 1), part(2, 0)], ..root.clone() }];
+        for (body, node) in imp.bodies.iter_mut().zip(&imp.tree[0].children) {
+            body.source_item = node.items[0];
+        }
+        assert_eq!(Plan::of(&imp, false).places.len(), 3);
+        assert_eq!(import::step_skip(&imp), [2]);
+        let built = [(0, "Body0".to_string()), (1, "Body1".to_string())].into_iter().collect();
+
+        // Only the saved tree needs all the products. The design has since deleted P2 onwards.
+        // Just before the limit, the copy was a real occurrence the user deleted. Just after
+        // the limit, it had its own unskipped body in the parent and must still be shown.
+        for (deleted, repeated) in [(true, false), (false, false), (true, true)] {
+            let mut children: Vec<_> = (0..MAX_COMPONENTS).map(|i| part(i, i)).collect();
+            children.push(part(MAX_COMPONENTS, 0));
+            let mut skip: Vec<_> = (2..MAX_COMPONENTS as u64).collect();
+            if deleted {
+                if repeated {
+                    // P1 already has a slot. There were only 4,999 distinct products before the last copy.
+                    children[2] = part(2, 1);
+                } else {
+                    children.swap(MAX_COMPONENTS - 1, MAX_COMPONENTS);
+                }
+                skip.push(MAX_COMPONENTS as u64);
+            }
+            let old = OldStep {
+                tree: vec![StepNode { children, ..root.clone() }],
+                names: (0..=MAX_COMPONENTS).map(|i| format!("Body{i}")).collect(),
+                skip,
+            };
+            let mut doc = Document::default();
+            let top = doc.add_component(Some("Assembly"), 0).unwrap();
+            let p = doc.add_component(Some("P0"), top).unwrap();
+            let other = doc.add_component(Some("P1"), top).unwrap();
+            doc.body_components.insert("Body0".into(), p);
+            doc.body_components.insert("Body1".into(), other);
+            let first = doc.occurrence_of(p).unwrap().id;
+            import::sync_step_structure(&mut doc, top, &old, &imp, false, &built).unwrap();
+            let copies: Vec<_> = doc.occurrences.iter().filter(|o| o.parent == top && o.component == p).collect();
+            let x: Vec<_> = copies.iter().map(|o| o.transform[3][0]).collect();
+            assert_eq!(x, if deleted { vec![0.] } else { vec![0., 100.] }, "deleted={deleted}");
+            assert_eq!(copies[0].id, first);
+            assert_eq!(doc.occurrences.iter().filter(|o| o.parent == top).count(), if deleted { 2 } else { 3 });
         }
     }
 

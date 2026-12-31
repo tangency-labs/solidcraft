@@ -572,6 +572,7 @@ pub use sketch_project::dimension_operands;
 pub(crate) use sketch_project::model_ref;
 pub(crate) use sketch_project::ref_form;
 mod sketch_rational;
+mod sketch_rebuild;
 pub mod sketch_selection;
 mod sketch_store;
 /// What the command family crates (crates/engine-*) use from this module's private ones. Not
@@ -749,6 +750,9 @@ pub struct CommandSpec {
     pub edit_start: crate::EditStart,
     /// Command authority, independent of undo history. New commands require edit authority.
     pub effect: craft_plugin::Effect,
+    /// Only changes what is shown, selected or measured, so its key also works in the view-only
+    /// web embed. Off unless the command says so ([`CommandSpec::for_viewing`]).
+    pub viewing: bool,
     /// What runs instead of `run` when the command is given `live: true` (a frame of an
     /// interactive gesture, see [`Session::execute`]).
     pub live: Option<LiveRun>,
@@ -784,6 +788,7 @@ impl CommandSpec {
             undoable: true,
             edit_start: crate::EditStart::Preserve,
             effect: craft_plugin::Effect::Edit,
+            viewing: false,
             live: None,
             reads_model: true,
             planned: None,
@@ -866,6 +871,12 @@ impl CommandSpec {
     /// Explicitly reviewed to leave the design and authoring state unchanged.
     pub const fn read_only(mut self) -> Self {
         self.effect = craft_plugin::Effect::Read;
+        self
+    }
+    /// Only for looking at the design: what is shown or selected, the camera, or a measurement.
+    /// Never for a command that changes geometry, handles files or opens Preferences.
+    pub const fn for_viewing(mut self) -> Self {
+        self.viewing = true;
         self
     }
     pub const fn noundo(mut self) -> Self {
@@ -1087,6 +1098,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(sketch_create::COMMANDS.iter());
     v.extend(sketch_construction::COMMANDS.iter());
     v.extend(sketch_divide::COMMANDS.iter());
+    v.extend(sketch_rebuild::COMMANDS.iter());
     v.extend(sketch_merge_lines::COMMANDS.iter());
     v.extend(sketch_equation::COMMANDS.iter());
     v.extend(sketch_constraints::COMMANDS.iter());
