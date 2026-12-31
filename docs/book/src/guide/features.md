@@ -70,6 +70,34 @@ To move the same part again, select it again. **Done** applies the last move and
 window. **Cancel** discards the current preview and keeps moves and copies already applied. In the
 History, a step made with **Create Copy** is named Copy/Move1, one without it Move1.
 
+### Move/Copy, Align or a joint?
+
+All three can place a part. They differ in what they remember.
+
+| I want to | Use |
+|---|---|
+| move a part by a distance or an angle, or to a typed position | **Move/Copy** |
+| place a part once against a face, an axis or a point | **Align** |
+| keep two parts connected so that they still move together | a **joint** (see [Components and joints](assemblies.md)) |
+
+Move/Copy places the part once and keeps nothing: if the other part moves later, this one stays
+where it was put. Align can keep a plane or frame it was set on and follows that reference when
+the design is rebuilt, but it does not keep two parts connected. A joint is kept in the design and is solved again whenever the parts
+change. For a joint, both parts must be components.
+
+Example: a 60 × 40 × 10 mm plate with its lower corner at (0, 0, 0), its length along X, width
+along Y and thickness along Z (Z 0 to 10 mm), with a ⌀8 mm through hole at (45, 20), and a ⌀8 × 6 mm
+peg with its base at (100, 20, 0).
+
+- **Move/Copy** by X -55 mm puts the peg in the hole, from Z 0 to 6 mm.
+- **Align** from the peg's top rim to the hole's top rim centres the peg without measuring. It
+  then stands on the plate, from Z 10 to 16 mm. With **Flip** it sits in the hole, flush with the
+  top face, from Z 4 to 10 mm.
+- A **rigid joint** between the peg and the hole keeps the peg in the hole when the plate moves.
+
+Components can also be placed from the Assemble Mode tab: see **Align on the Assemble Mode tab** in
+[Components and joints](assemblies.md).
+
 **Identification Color** lets you mark machining steps. Right-click the stock body in the
 Browser and choose **Identification Color** to make it grey. On the timeline or in the Browser,
 right-click the feature that cut the pocket and give it a red colour. Setting a colour turns on
@@ -114,10 +142,16 @@ Select an edge for its length, a circle for its diameter (⌀) and radius (R), a
 perimeter, or a point for its position. Select two items for their distance or angle. Click the
 readout to copy it. For a distance, the click also shows or hides the X, Y and Z offsets.
 
-The Measure tool (**I**) does more. With its **Spacing of several holes** option ticked, three or more round edges or
+The Measure tool (**I**) does more. With one circle selected, click its ⌀ or R row to show that value
+on the circle in the view, and click the row again to hide it. With its **Spacing of several holes** option ticked, three or more round edges or
 holes measure together: the gap between each neighbouring pair in order along the row, the span,
 whether the spacing is even (and the gap that differs when a hole is left out), and for a bolt
 circle its pitch-circle diameter and the angle between holes.
+
+To measure an open path, pick two edges or sketch curves in **Measure**, then Shift-click
+each additional line, arc or spline. **Total length** updates as you add or remove curves.
+You can also select the curves before pressing **I**. A plain click on a third curve starts
+a new measurement. Leave the spacing and enclosed area options off for an open path.
 
 Press **Keep** next to a result in Measure to keep it with the design. **Kept** below the results
 lists what the design keeps and measures it again after every change, so you need not pick the same
@@ -273,6 +307,55 @@ stops at neither. **Extrude arrow stops at faces** (Preferences › Tools, on by
 the face stops off; the arrow then moves in round steps only, as before. The distance stays a number; to follow the face when the model changes, use
 **To Object** or **Through All**.
 
+While the window of a **Box**, **Cylinder**, **Sphere**, **Torus**, **Cone**, **Wedge** or **Coil**
+is open, for a new shape or in Edit Feature, an arrow stands on each wall a size moves. Pull it and
+the wall follows the pointer in the same round steps. Hold Ctrl (Cmd on a Mac) to pull freely, or
+Alt while **Alt / Option also frees manipulator arrows** (Preferences › Sketch) is on, as it is by
+default.
+
+| Shape | Arrows | What stays |
+| --- | --- | --- |
+| Box | Length, Width, Height | The corner, or the center when that places the box |
+| Cylinder | Diameter or Radius, Height | The axis and the bottom |
+| Sphere | Diameter or Radius | The center |
+| Cone | Both diameters or radii, Height | The axis and the bottom |
+| Torus | Major radius, Minor radius | The center |
+| Wedge | Length, Width, Height, and the four sides of the small face | The corner |
+| Coil | Diameter, and Pitch or Height, as **Size by** says | The axis, the start and the revolutions |
+
+A coil sized by height and pitch keeps its pitch and changes its revolutions. A coil with a sketch
+profile has only the arrow for its pitch or height. Revolutions and Section size are typed.
+
+The value shows beside the arrow, where you can type it too, and Esc during a pull puts it back. A
+size that holds a parameter's name or a formula has no arrow, so a pull never replaces it. An arrow
+that would lie on another one stands a little further out.
+
+**Shell**, **Dome** and **Bounding Solid** have one such arrow, with its value beside it from the
+start:
+
+| Feature | Arrow | Where it stands |
+| --- | --- | --- |
+| Shell | Thickness | Across the wall at the rim of the opening: inward for Inside, outward for Outside, both ways for Both. For a closed hollow, or when the first face picked is curved, on the largest flat face that stays |
+| Dome | Height | On the middle of the picked face, the way the dome rises |
+| Bounding Solid | Margin | On the middle of the top of the box; all six sides move together, down to 0 for a tight box |
+
+When one of these three holds just a parameter's name, a pull changes the parameter: the field shows
+`wall = 3 mm` until OK, then `wall` again, and one Undo takes back the feature and the parameter
+together. A formula has no arrow.
+
+**Circular Pattern** and **Pattern on Path** have a handle too, for a new pattern and in Edit Feature:
+
+| Pattern | Handle | What a drag sets |
+| --- | --- | --- |
+| Circular Pattern | A grip at the end of the arc the copies cover | Total angle, in 5° steps up to 360° |
+| Pattern on Path | A mark on the path, at the second copy for Spacing and at the last copy for Distance | Spacing or Distance, in round steps |
+
+Ctrl (Cmd on a Mac) or Alt drags freely, and Esc during a drag puts the value back. With many
+copies the handle and the value follow at once, and the copies as soon as they are ready. If the
+field holds only a parameter's name, the drag changes that parameter when you click OK. A formula
+has no handle, and neither has a pattern spread evenly along its path. While **Instances to skip** is
+on, its markers take the handle's place. Quantity is typed.
+
 A positive extrude taper slopes the side walls outward, so the profile grows along the
 extrusion direction and the far end is larger; a negative taper slopes them inward, making
 the far end smaller. For example, a 10 × 10 mm square extruded 10 mm with `taper: "5 deg"`
@@ -320,7 +403,13 @@ is the side it bends toward (the inside of a U), and a straight line's is the le
 curve as drawn. Curves that meet end to end are one chain whose corners are mitred; walls that
 cross or meet (a ring and a cross, a honeycomb) become one piece. Every extent, operation and target of an extrude applies, and a taper
 for walls of straight lines or of whole circles. A wall thicker than the
-radius of a curve it follows on the inside is refused. Spline walls follow the exact offset
+radius of a curve it follows on the inside is refused. A closed wall is open at both ends;
+**Close Ends** (`close_ends`: `none`, `start`, `end` or `both`) closes the space inside it with a
+plate as thick as the wall, at the start, at the far end or at both, so a closed outline becomes a
+box with a floor or a hollow part. The start is the end by the sketch; with two sides it is the
+second side's end, and with Symmetric the end below the sketch. A wall that stands inside another joins that
+plate, and what it goes round itself stays open. Closed ends don't yet go with a taper, To Next,
+Symmetric Offset or an end on a slanted or curved face, and say so. Spline walls follow the exact offset
 within 0.0001 mm.
 
 **Sweep** mitres the sharp corners of its path. Where lines and arcs of one plane meet at a corner,
@@ -425,6 +514,28 @@ measured in the face's plane. Moving the hole measures the distances again. The 
 distances when the part changes: it follows its edges, and the distances are parameters like its
 diameter.
 
+While the **Hole** window is open, for a new hole or in Edit Feature, its sizes have handles in the
+model beside the arrow of its depth. Pull one and the wall follows the pointer in round steps. Hold
+Ctrl (Cmd on a Mac) to pull freely, or Alt while **Alt / Option also frees manipulator arrows**
+(Preferences › Sketch) is on, as it is by default.
+
+| Hole Type | Handles | What stays |
+| --- | --- | --- |
+| Simple | Diameter, Depth | The centre |
+| Counterbore | Also its diameter, at its edge, and its depth, at its floor, in a second colour | The hole |
+| Countersink | Also its diameter, at its edge, and its angle, on an arc between the two sides, in a second colour | The hole; the angle also keeps the diameter |
+
+A pull stops where the hole could no longer be made: a counterbore stays wider than its hole and
+above its bottom. The diameter of a tapped hole or a clearance hole comes from its list and has no
+arrow. With several holes the handles are at the first one, and a pull changes them all.
+
+A size that is a parameter's name keeps the name: the pull gives the parameter a new value, with
+everything else that reads it, once you click OK. The field shows both until then, such as
+`bore = 10 mm`. A formula has no handle, so a pull never replaces it.
+
+Seen from so far away that two grips would lie on each other, only the size whose box has the
+keyboard shows its grip, or else Diameter and Depth. Zoom in and all are back.
+
 A **Cylinder** placed on a planar face takes reference edges the same way. Select the face, then
 start **Cylinder**: it stands where you clicked, and the window has **Reference 1** and
 **Reference 2**. Pick one or two straight edges of that face; each gets a **Distance**, measured
@@ -527,6 +638,11 @@ and every edge that meets there is picked, such as all three edges of a box corn
 default, runs the chamfers on until they meet in a point. **Chamfer** cuts the corner itself off
 with a flat face through the ends of the chamfers. A chamfered corner is made for equal-distance
 chamfers only, so the row is greyed out for a chamfer with two distances or an angle.
+
+**Keep edges** in the Chamfer dialog is for a chamfer larger than a face beside its edge, such as a
+10 mm chamfer on a 6 mm step. Off, the default, the chamfer cuts past that face at its full size and
+into what stands beyond it. On, it ends on the face's far edge, and what lies beyond stays as it is.
+It works for one edge with equal distances so far and is greyed out otherwise.
 
 To round only the edge where two faces meet, pick those two faces in **Fillet** and turn on
 **Between faces**. Pick both faces on one solid. By default Fillet rounds eligible
@@ -704,6 +820,9 @@ local segment. Preview does not change the design; OK creates one editable timel
 The plane follows later path edits. Curved paths use their sampled polyline; absolute distance,
 reference-object placement and multi-curve chains are not yet available in this dialog.
 
+**Point Along Path** puts a construction point on the path the same way. In both, you can also drag
+the dot on the path: the position follows in steps of 0.01.
+
 ## Splitting a body with another body
 
 **Split Body** (Model › Modify, or Surface › Edit) can cut a body with a surface body of any shape,
@@ -846,6 +965,12 @@ turned a quarter round where needed, so bodies whose cuts touch never look alike
   and a click there leaves the plane as it is. Click **Plane** to pick again.
   With a section on show, the toolbar button turns the section off instead (unless
   Preferences › Interface › **Show viewport section status** is off).
+- **Cut with: Box** hides everything outside a box instead. Pick the parts to put it **Around**
+  (none picked means the whole design) and the **Space** left between; the box takes the parts'
+  exact size. Then move single sides, in their X, Y and Z fields or by the arrow on each side in
+  the view: only that side changes, and it stops before the opposite one. A box uses all six
+  planes, so the section can have no others beside it. Save keeps it as one saved section, which
+  opens as a box again. The box stays where it is when a part moves.
 - **Face the View**, under Options, is off by default. With it on, picking a plane for a new cut
   hides the side towards you, so the cut face is in sight, whichever way the plane points. **Keep**
   still changes the side, and turning the view afterwards doesn't. The choice is remembered.
@@ -882,6 +1007,15 @@ Scripts use `inspect.section`: a `plane` replaces the section, `add: true` adds 
 plane ids, `folder: false` and `folder: true` hide and show the Analysis folder, and `clear: true`
 removes them all. `offset` moves the cut against the plane's normal,
 so a positive offset cuts more away; `at` is a world coordinate on a named plane's axis.
+
+`box` hides everything outside a box in one step: `{"box": {"around": ["Bearing seat"], "space": 5}}`
+puts it around the named bodies or components, by their exact size, with 5 mm between on every
+side, and `{"box": {"min": [20, 15, 10], "max": [40, 25, 20]}}` gives its corners in mm. Without
+`around` it goes around everything visible, and `space` is 5 mm unless given. A box is three
+slices, one square to each axis, so it uses all six planes: it takes the place of the section on
+show, and with `add: true` it is refused while the section has other planes. The reply's `box` has
+its corners and size, and a `note` when no visible part reaches into it. `save` keeps it as a saved
+section.
 
 `inspect.section.measure` takes a `plane` (with `offset` or `at`) and gives the area of the cut
 from the exact faces, without showing a section or changing the one on show. For each body it

@@ -973,6 +973,12 @@ fn make_begun(key: &str, stop: &std::sync::Arc<solidcraft_engine::doc::progress:
     made.unwrap_or_else(|_| (key.to_string(), None, None))
 }
 
+/// What a card's design is built in. A sample's is the design a person gets when they open it
+/// ([`open_sample`]); a file's is only for its picture.
+fn empty_for(sample: Option<usize>) -> Session {
+    if sample.is_some() { Session::new_design("Sample") } else { Session::default() }
+}
+
 /// [`make`], with no picture once `stopped` says so: a build stopped part way is not the design,
 /// and its picture must not be cached as the design's. `begin` is asked right before a design is read, and `not_drawn` told
 /// that the renderer failed on its picture, or that its file can't be read just now.
@@ -984,7 +990,7 @@ fn make_unless(key: &str, stopped: &dyn Fn() -> bool, begin: &dyn Fn() -> bool, 
     {
         return (key.to_string(), Some(img), None);
     }
-    let mut s = Session::default();
+    let mut s = empty_for(sample);
     // The file as it is before it is read: one saved over meanwhile does not take this picture as its own.
     #[cfg(not(target_arch = "wasm32"))]
     let identity = sample.is_none().then(|| cache_path(key)).flatten();
@@ -1525,7 +1531,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         interactive,
         back: Some(start_page::Back {
             template: template!(app, "home.back").into(),
-            document: app.session.doc.name.as_str().into(),
+            document: crate::i18n::tr_design_name(&crate::documents::tab_name(app, &app.session)).into(),
             shortcut: "Esc".into(),
             chosen: FileAction::Back,
             // The File view handles Escape above, after its own windows and questions.
@@ -3651,6 +3657,17 @@ mod tests {
         assert!(!app.home.open);
         assert_eq!(app.session.doc.name, "Sample Plate");
         assert!(!app.session.is_dirty());
+    }
+
+    /// A sample is a new design, on the kernel named for designs; a picture of a file is the program's work.
+    #[test]
+    fn a_sample_runs_on_the_designs_kernel() {
+        let probe = std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel);
+        solidcraft_engine::kernel::held_kernel::with_for_designs(probe, || {
+            assert_eq!(empty_for(Some(0)).doc.runs_on.name(), Some("probe"));
+            assert_eq!(empty_for(None).doc.runs_on.name(), None);
+        });
+        assert_eq!(empty_for(Some(0)).doc.runs_on.name(), None, "no kernel is named for designs");
     }
 
     /// The gear, Ctrl+, and Home's own links open Preferences over Home, not after leaving it.
