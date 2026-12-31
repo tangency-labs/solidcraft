@@ -827,11 +827,11 @@ fn a_crash_report_names_the_kernel_of_the_design() {
 }
 
 /// The same command that ends the app on two kernels is two reports, each naming its kernel, also where
-/// the design came to its kernel by a command since the journal's base, or since a copy's own trace began.
+/// the design came to its kernel by a command since the journal's base.
 #[test]
 fn the_same_abort_on_two_kernels_is_two_reports() {
     let d = fresh_dir("two_kernels");
-    for mode in ["abort", "own_kernel_opened", "own_kernel_opened", "own_kernel_opened_beside"] {
+    for mode in ["abort", "own_kernel_opened", "own_kernel_opened"] {
         assert!(!run_child(&d, mode).1, "the child aborted");
         assert!(run_child(&d, "none").1);
     }
@@ -850,8 +850,20 @@ fn the_same_abort_on_two_kernels_is_two_reports() {
             (report["kernel"]["route"].as_str().unwrap().to_owned(), (s.count, report["base_kernel"]["route"].clone()))
         })
         .collect();
-    let want = [("all probe", 3, json!("all solidcore")), ("all solidcore", 1, Value::Null), ("probe first, solidcore the rest", 1, Value::Null)];
+    let want = [("all probe", 2, json!("all solidcore")), ("all solidcore", 1, Value::Null), ("probe first, solidcore the rest", 1, Value::Null)];
     assert_eq!(reports, want.map(|(route, count, base)| (route.to_owned(), (count, base))).into());
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// Work beside the window that began on solidcore and then opened a design on another kernel: the report
+/// names both, so its replay begins where the work did.
+#[test]
+fn a_crash_beside_the_window_names_the_kernel_its_work_began_on() {
+    let d = fresh_dir("kernel_beside");
+    assert!(!run_child(&d, "own_kernel_opened_beside").1, "the child aborted");
+    assert!(run_child(&d, "none").1);
+    let (_, report) = only_report(&d);
+    assert_eq!((&report["kernel"]["route"], &report["base_kernel"]["route"]), (&json!("all probe"), &json!("all solidcore")), "{report}");
     let _ = fs::remove_dir_all(&d);
 }
 
