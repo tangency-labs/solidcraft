@@ -262,8 +262,15 @@ the edge's points where the two are more than the tolerance apart on the side th
 on. Faces that only touch never are, so a coil cut out of the rod it touches keeps the first
 reading. A cylinder's wall that leaves a plane at 0.0061° along the cylinder's axis crosses it in a
 hairpin, and where the crossing line's middle lay 0.013 mm from the hairpin's other branch, the
-walls within 2e-5 between them, an Intersect kept the whole cylinder. The sector's region gives the
-class: `region_keep` reads its void flag.
+walls within 2e-5 between them, an Intersect kept the whole cylinder. A coincidence read in the same
+way, where the steps never part the faces, gives way likewise to another point of the edge where they
+part by more than the tolerance (`coincidence_held`, `topology/edge.rs`), unless both faces lie on
+planes, which then lie on one plane. A plane tilted 0.0001 rad that cuts a cap 0.0001 deep off the top
+of a torus meets it in a loop 9 long and 0.05 wide, the two within 1e-5 of each other over about 0.4
+at each end of it; where the cap lies across the torus's seam, the loop is two edges between two
+vertices on the seam, each with its middle at an end, and the plane read as coincident there left the
+torus whole (`solidcore-ops` `boolean.rs`, `a_tilted_slab_cuts_a_thin_cap_off_the_top_of_a_torus`).
+The sector's region gives the class: `region_keep` reads its void flag.
 
 A sector whose faces coincide is the coincident case of §5.
 
@@ -781,6 +788,13 @@ block less a box reaching `depth` past its face, 10 wide) comes out as the block
 and a boss overhanging a cut ball's rim by as much is dropped by the union.
 
 The sites move to the rule one at a time (§10, "The coincidence rule in migration"). Reading it:
+- two parallel planar faces in the intersector's coincidence check (`intersect_topology`,
+  `topology_intersector/p2.rs`): one place within `coincidence_reach_3d` of each other,
+  whatever the shape of their edges, where the check read the operation's own tolerance and
+  only faces with a mated line edge pair more. Two equal cylinders end to end 7e-6 apart had
+  their rims related and their end faces not, so the union left two solids
+  (`solidcore-ops` `boolean.rs`,
+  `flat_faces_apart_by_up_to_the_tolerance_join_whatever_their_outline`);
 - the side test of an edge use (`is_edgeuse_side_in_surface`, `topology/edgeuse/p2.rs`; the
   check's Loop test 2): a sample of the edge, dropped onto the surface, lies on a non-periodic
   side of the surface's domain within the larger of the surface's zone tolerance and the
@@ -2017,7 +2031,8 @@ A reviewer can check each of these on a change to the boolean.
   touch to a crossing along both edges (a boss 5e-8 past a rim at a zone tolerance of 1e-7),
   is kept as a curve; the contact makes it no event (§6).
 - The coincidence rule in migration (§5, "The coincidence rule"): the side test of an edge use
-  reads `zone_reach_3d` (the body's own tolerances, no contact floor); the proto vertices
+  reads `zone_reach_3d` (the body's own tolerances, no contact floor); parallel planar faces
+  in the intersector's coincidence check read `coincidence_reach_3d`; the proto vertices
   (`find_proto_vertex_within`, `DeclaredContact::overlaps`) and a seam's end vertex in the
   seam stretch of `edge_solutions` read `coincidence_tol_3d`; the intersection
   curve along an edge (`edge_solutions`), a vertex on a line edge (`split_edges_at_vertices`),
