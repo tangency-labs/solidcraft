@@ -1404,7 +1404,7 @@ struct DocumentScopedBackend<'a> {
 pub(crate) fn rereads_design(id: &str, params: Option<&Value>) -> bool {
     solidcraft_engine::find_command(id).is_some_and(|spec| match spec.id {
         "file.revert_saved" | "doc.recover" => true,
-        "file.new" => !command_turns_tab(spec.id, params),
+        "file.new" => !command_turns_tab(spec.id, params) && params.and_then(|p| p.get("background")) != Some(&Value::Bool(true)),
         _ => false,
     })
 }
@@ -1417,7 +1417,7 @@ fn opens_beside(b: &mut dyn Backend, step: &Value, document: &Value) -> Option<S
         return None;
     }
     let id = solidcraft_engine::find_command(step.get("command").or_else(|| step.get("id"))?.as_str()?)?.id;
-    if !matches!(id, "file.new" | "doc.recover") || step["params"]["new_tab"] == true {
+    if !matches!(id, "file.new" | "doc.recover") || step["params"]["new_tab"] == true || step["params"]["background"] == true {
         return None;
     }
     let mut info = json!({"command": "doc.info", "params": {}});

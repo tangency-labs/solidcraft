@@ -114,6 +114,12 @@ impl DocWork {
     fn is_working(&self) -> bool {
         self.dialog.is_some() || self.editing_state.is_some() || self.tool.is_some()
     }
+
+    /// [`Self::is_working`], or a window kept open with what was typed in it, which replacing the
+    /// design would drop unapplied.
+    fn holds_input(&self) -> bool {
+        self.is_working() || self.params.is_some() || self.design_properties.is_some() || self.inline_sketch.is_some()
+    }
 }
 
 impl DocSlot {
@@ -2576,7 +2582,6 @@ fn method_requires_foreground_tab(req: &crate::control::ControlRequest) -> bool 
             | "ui.documents"
             | "ui.panel_fixture"
             | "ui.icon_audit"
-            | "document.import"
     ) {
         return true;
     }
@@ -2591,7 +2596,9 @@ fn is_true(params: Option<&Value>, key: &str) -> bool {
 /// control request for one keeps unsaved changes there: see [`run_beside`].
 pub(crate) fn replaces_design(id: &str, params: Option<&Value>) -> Option<&'static str> {
     let id = solidcraft_engine::find_command(id)?.id;
-    matches!(id, "file.new" | "doc.recover").then_some(id).filter(|id| *id != "file.new" || !is_true(params, "new_tab"))
+    matches!(id, "file.new" | "doc.recover")
+        .then_some(id)
+        .filter(|id| *id != "file.new" || !(is_true(params, "new_tab") || is_true(params, "background")))
 }
 
 /// [`replaces_design`] where the design in front has changes to keep.
@@ -2601,7 +2608,7 @@ pub(crate) fn replaces_unsaved(app: &SolveApp, id: &str, params: Option<&Value>)
 
 /// Whether a page that embeds the app shows its designs: it has no tabs, so nobody would see a
 /// design kept in another one.
-fn has_no_tabs(app: &SolveApp) -> bool {
+pub(crate) fn has_no_tabs(app: &SolveApp) -> bool {
     app.embedded || app.embed_editor
 }
 
@@ -2712,7 +2719,7 @@ pub(crate) fn run_beside(app: &mut SolveApp, id: &str, mut params: Value) -> Res
     // Checked at the level of the design left open: the new tab's design has its own.
     let warnings = crate::control::contract_check_before_run(id, &params, app.session.param_check)?;
     let beside = Beside { opened: 0, left: 0, kept: left_open(app), held: None };
-    let mut reply = run_in_new_tab(app, id, params)?;
+    let mut reply = run_in_new_tab(app, id, params, false)?;
     beside.tell(&app.session.document_id, &mut reply);
     if !warnings.is_empty() {
         reply["param_warnings"] = json!(warnings);
@@ -2856,7 +2863,7 @@ pub(crate) fn resolve_request_tab(app: &SolveApp, req: &crate::control::ControlR
     if let Some(cmd) = is_global_control_command(req)
         && (matches!(cmd, "document.list" | "document.activate" | "doc.open" | "file.import" | "view.next_tab" | "view.previous_tab")
             // A new design in a tab of its own replaces none.
-            || (cmd == "file.new" && is_true(req.params.get("params"), "new_tab")))
+            || (cmd == "file.new" && ["new_tab", "background"].into_iter().any(|key| is_true(req.params.get("params"), key))))
     {
         return Ok(RequestTab::Active);
     }
@@ -3361,11 +3368,13 @@ pub(crate) fn reused_open_reply(s: &Session, path: &str) -> Result<Value, String
     .map_err(|e| format!("doc.open: {e}"))
 }
 
-/// Run `id` (`file.new` or `doc.open`, given `new_tab`, or one that [`run_beside`] keeps apart) in a tab of its own: a blank tab opens
-/// after the active one and is shown, then the command runs in it as it would in any tab. When the
-/// command fails the tab closes again and the design that was shown comes back, as nothing had
-/// happened. `new_tab` is taken off the parameters: the engine has no tabs.
-pub(crate) fn run_in_new_tab(app: &mut SolveApp, id: &str, params: Value) -> Result<Value, String> {
+/// Run `id` (`file.new` or `doc.open`, given `new_tab` or `background`, or one that [`run_beside`]
+/// keeps apart) in a tab of its own: a blank tab opens after the active one and is shown, then the
+/// command runs in it as it would in any tab. When the command fails the tab closes again and the design that was shown comes back,
+/// as nothing had happened. With `background` the tab opens behind the shown one, which stays
+/// shown, and the reply says so and names the design. `new_tab` and `background` are taken off
+/// the parameters: the engine has no tabs.
+pub(crate) fn run_in_new_tab(app: &mut SolveApp, id: &str, params: Value, background: bool) -> Result<Value, String> {
     // A design already open in a tab is shown, as the control channel's loader shows it: opening
     // it again would make a second copy and could lose the unsaved edits of the first.
     let request_read_only = params.get("read_only").and_then(Value::as_bool) == Some(true);
@@ -3375,14 +3384,20 @@ pub(crate) fn run_in_new_tab(app: &mut SolveApp, id: &str, params: Value) -> Res
             .as_object()
             .is_some_and(|p| p.iter().all(|(key, value)| key == "path" || value.is_null() || (key == "read_only" && value.is_boolean())))
         && !(request_read_only && session_at(app, path).is_some_and(Session::is_dirty))
-        && reuse_path_read_only(app, path, request_read_only)?
     {
-        let s = session_at(app, path).unwrap_or(&app.session);
-        return reused_open_reply(s, path);
+        if background {
+            if let Some(reply) = reuse_path_behind(app, path, request_read_only)? {
+                return Ok(reply);
+            }
+        } else if reuse_path_read_only(app, path, request_read_only)? {
+            let s = session_at(app, path).unwrap_or(&app.session);
+            return reused_open_reply(s, path);
+        }
     }
     let tool_turn = crate::agent_chat::dispatching_turn(app);
     let from_assistant = tool_turn.is_some() || app.agent_chat.following_document;
-    if from_assistant && !app.preferences.agent_follow_opened_tabs {
+    let assistant_behind = from_assistant && !app.preferences.agent_follow_opened_tabs;
+    if background || assistant_behind {
         open_tab_behind(app, Session::new_design("Untitled"))?;
         let at = app.docs.active + 1;
         let app_only = app.docs.app_only_caller;
@@ -3392,24 +3407,34 @@ pub(crate) fn run_in_new_tab(app: &mut SolveApp, id: &str, params: Value) -> Res
                 return Err("background tab unavailable".into());
             };
             crate::prefs::apply_new_design_to_session(&mut slot.session, personal_materials, preferences);
+            // A failed command still closes the tab opened for it, below.
             slot.session.execute(id, &params).map_err(|e| e.to_string()).map(|mut reply| {
+                // `file.new` starts a design afresh, so it takes Units of new designs after (#1205).
+                if id == "file.new" {
+                    crate::prefs::apply_new_design_to_session(&mut slot.session, personal_materials, preferences);
+                }
                 // Shown later, it reads its links by itself within the folders of the model that opened
                 // it, as a design opened in front does (`SolveApp::run`).
                 slot.link_scope = solidcraft_engine::io::vfs::current_scope().filter(|_| app_only);
                 if matches!(id, "doc.open" | "doc.recover") {
                     home_when_shown(slot, ui.up_axis);
                 }
-                if id == "file.new"
+                if (id == "file.new" || background)
                     && let Some(obj) = reply.as_object_mut()
                 {
                     obj.insert("document_id".into(), json!(slot.session.document_id));
+                    if background {
+                        obj.insert("background".into(), Value::Bool(true));
+                    }
                 }
                 (slot.tab, reply)
             })
         };
         return match result {
             Ok((tab_id, reply)) => {
-                if let Some(turn) = tool_turn.as_ref() {
+                if !assistant_behind {
+                    // Asked for behind the shown design: later commands stay on the shown one.
+                } else if let Some(turn) = tool_turn.as_ref() {
                     crate::agent_chat::rebind_turn_to_background_tab_for(app, turn, tab_id);
                 } else {
                     crate::agent_chat::rebind_turn_to_background_tab(app, tab_id);
@@ -3448,10 +3473,57 @@ pub(crate) fn run_in_new_tab(app: &mut SolveApp, id: &str, params: Value) -> Res
 /// refuses it, as it has one design and no tabs). Left out, null or false it changes nothing. A
 /// value that is no boolean stays in `params`, so the engine's own contract check sees it.
 pub(crate) fn take_new_tab(params: &mut Value) -> bool {
+    take_tab_flag(params, "new_tab")
+}
+
+/// `background` of a `file.new` or `doc.open`, taken off `params` as [`take_new_tab`] takes `new_tab`.
+pub(crate) fn take_background(params: &mut Value) -> bool {
+    take_tab_flag(params, "background")
+}
+
+fn take_tab_flag(params: &mut Value, key: &str) -> bool {
     let Some(p) = params.as_object_mut() else { return false };
-    match p.get("new_tab") {
-        Some(Value::Bool(_) | Value::Null) => p.remove("new_tab") == Some(Value::Bool(true)),
+    match p.get(key) {
+        Some(Value::Bool(_) | Value::Null) => p.remove(key) == Some(Value::Bool(true)),
         _ => false,
+    }
+}
+
+/// A `doc.open` with `background` of a design already open in a tab: that tab stays where it is,
+/// shown or not, and the reply names it (`document_id`, and `background` when it is not shown).
+/// `None` when no tab has it open.
+pub(crate) fn reuse_path_behind(app: &mut SolveApp, path: &str, read_only: bool) -> Result<Option<Value>, String> {
+    solidcraft_engine::io::vfs::check(path).map_err(|e| e.to_string())?;
+    // Imports create unsaved designs, rather than owning their source file (as `reuse_path`).
+    if solidcraft_engine::io::is_step_path(path) || solidcraft_engine::io::is_mesh_path(path) {
+        return Ok(None);
+    }
+    let matches = |s: &Session| s.path.as_deref().is_some_and(|p| same_path(p, path));
+    let index = if matches(&app.session) {
+        Some(app.docs.active)
+    } else {
+        app.docs.slots.iter().position(|s| s.as_ref().is_some_and(|s| matches(&s.session)))
+    };
+    let Some(index) = index else { return Ok(None) };
+    // A file read-only on disk sets it too, and one no longer so ends it, as [`reuse_path_read_only`] does (#35308, #42728).
+    let on_disk = solidcraft_engine::io::safe_write::is_read_only_on_disk(std::path::Path::new(path));
+    if set_tab_read_only(app, index, read_only, on_disk) && index == app.docs.active {
+        crate::open_elsewhere::say_writable_again(app);
+    }
+    let shown = index == app.docs.active;
+    let s = open_sessions(app)[index];
+    let mut reply = reused_open_reply(s, path)?;
+    mark_behind(&mut reply, &s.document_id, !shown);
+    Ok(Some(reply))
+}
+
+/// Name the design a `background` open landed in, and whether it is behind the shown one.
+pub(crate) fn mark_behind(reply: &mut Value, document_id: &str, behind: bool) {
+    if let Some(obj) = reply.as_object_mut() {
+        obj.insert("document_id".into(), json!(document_id));
+        if behind {
+            obj.insert("background".into(), Value::Bool(true));
+        }
     }
 }
 
@@ -3595,16 +3667,7 @@ pub fn import(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
     if app.file_picker_busy() || app.file_load.busy() || app.docs.save_prompt_busy() {
         return Err("a file is being opened or saved, or designs are being closed: try again".into());
     }
-    let text = p.get("text").and_then(Value::as_str).ok_or("missing `text` (the design's JSON)")?;
-    let mut doc = solidcraft_engine::io::read_design(text.as_bytes()).map_err(|e| e.to_string())?;
-    if let Some(name) = p.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()) {
-        doc.name = name.to_string();
-    }
-    // Like a design opened from a file, it comes in without its print faces unless they are kept
-    // (#11512); dropped before the session starts, so it still opens saved with nothing to undo.
-    if !app.preferences.keep_print_faces {
-        doc.print_faces.clear();
-    }
+    let doc = imported_design(p, app.preferences.keep_print_faces)?;
     let replaced = app.docs.active;
     let left = (shown_unsaved(app) && !has_no_tabs(app)).then(|| Beside { opened: 0, left: 0, kept: left_open(app), held: None });
     if left.is_some() {
@@ -3634,6 +3697,68 @@ pub fn saved(session: &mut Session, p: &Value) -> Result<Value, String> {
     }
     session.mark_saved();
     Ok(json!({"revision": revision, "dirty": session.is_dirty()}))
+}
+
+/// The design a `document.import` puts back: `text` read as a design file, named `name` when given.
+fn imported_design(p: &Value, keep_print_faces: bool) -> Result<solidcraft_engine::doc::Document, String> {
+    let text = p.get("text").and_then(Value::as_str).ok_or("missing `text` (the design's JSON)")?;
+    let mut doc = solidcraft_engine::io::read_design(text.as_bytes()).map_err(|e| e.to_string())?;
+    if let Some(name) = p.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()) {
+        doc.name = name.to_string();
+    }
+    // Like a design opened from a file, it comes in without its print faces unless they are kept
+    // (#11512); dropped before the session starts, so it still opens saved with nothing to undo.
+    if !keep_print_faces {
+        doc.print_faces.clear();
+    }
+    Ok(doc)
+}
+
+/// `document.import` with `document` naming a background tab: the design goes into that tab, which
+/// stays behind the one shown. It opens saved, with nothing to undo, as on the shown tab, but keeps
+/// the tab's `document_id`, so a caller that follows the design by its id still finds it. What the
+/// tab held goes as a closed tab's design goes. Refused while the tab is busy, so nothing open in
+/// it is cut short, and over unsaved changes (#42238), except where the page that embeds the app
+/// keeps the designs (`page_keeps`).
+pub(crate) fn import_behind(slot: &mut DocSlot, keep_print_faces: bool, page_keeps: bool, p: &Value) -> Result<Value, String> {
+    if slot.session.provisional
+        || slot.edit_in_place.is_some()
+        || slot.kernel_rebuild_owed
+        || slot.session.active_sheet_sketch.is_some()
+        || slot.work.holds_input()
+        || !slot.is_idle_for_background_release()
+    {
+        return Err(
+            "the design in that tab is busy (a dialog, tool, sketch, window with unapplied input, rebuild or work of its own): try again".into()
+        );
+    }
+    if slot.session.is_dirty() && !page_keeps {
+        return Err(format!(
+            "{} the import would drop the unsaved changes of the design in that tab; save it, send document.saved once you have kept it, or \
+             open a new tab with file.new and `background: true` and import into that one",
+            solidcraft_control::NOT_RUN
+        ));
+    }
+    let doc = imported_design(p, keep_print_faces)?;
+    let mut session = Session::opened_from_text(doc, slot.session.validation());
+    session.plugin_state.publish_user_settings().map_err(|e| e.to_string())?;
+    session.document_id = slot.session.document_id.clone();
+    let mut fresh = DocSlot::new(session);
+    fresh.tab = slot.tab;
+    fresh.fit = true;
+    fresh.link_scope = slot.link_scope.take();
+    let mut old = std::mem::replace(slot, fresh);
+    old.agent_chat.disconnect_document(&mut old.session, false);
+    old.jobs.chat_jobs.cancel_all();
+    old.session.release_for_close();
+    if let Some(a) = old.autosave {
+        a.discard();
+    }
+    free_off_window(old.session);
+    let s = &mut slot.session;
+    let errors = s.model.results.iter().filter(|r| r.error.is_some()).count();
+    let revision = s.design_revision();
+    Ok(json!({"name": s.doc.name, "features": s.doc.features.len(), "errors": errors, "revision": revision, "document_id": s.document_id}))
 }
 
 /// A new, empty design in its own tab. One that is already empty keeps its tab and still
@@ -7120,6 +7245,33 @@ mod tests {
 
     fn app() -> SolveApp {
         SolveApp::new(Session::default(), Services::default())
+    }
+
+    /// #35623: a design put back into a background tab never drops what is still open there
+    /// unapplied (a kept Parameters window); once that is closed, the import goes through.
+    #[test]
+    fn an_import_behind_waits_for_what_is_open_in_that_tab() {
+        let mut a = app();
+        a.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let text = export(&mut a.session).unwrap()["text"].clone();
+        let made = a.run("file.new", json!({"background": true})).unwrap();
+        let id = made["document_id"].clone();
+        let slot = a.docs.slots.iter_mut().flatten().find(|s| json!(s.session.document_id) == id).unwrap();
+        slot.work.params = Some(crate::params_dialog::ParamsDialog::new());
+        let refused = import_behind(slot, true, false, &json!({"text": text}));
+        assert!(refused.as_ref().is_err_and(|e| e.contains("busy")), "{refused:?}");
+        assert!(slot.work.params.is_some() && slot.session.doc.features.is_empty(), "the tab is as it was");
+        slot.work.params = None;
+        let back = import_behind(slot, true, false, &json!({"text": text})).unwrap();
+        assert_eq!((back["document_id"].clone(), back["features"].clone()), (id.clone(), json!(1)));
+
+        // Unsaved work there stays, however the design is named (#42238), except where a page keeps the designs.
+        slot.session.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "operation": "new"})).unwrap();
+        let refused = import_behind(slot, true, false, &json!({"text": text}));
+        assert!(refused.as_ref().is_err_and(|e| e.starts_with(solidcraft_control::NOT_RUN) && e.contains("unsaved changes")), "{refused:?}");
+        assert_eq!(slot.session.doc.features.len(), 2);
+        let back = import_behind(slot, true, true, &json!({"text": text})).unwrap();
+        assert_eq!((back["document_id"].clone(), back["features"].clone()), (id, json!(1)));
     }
 
     /// Each tab keeps its own design, undo, selection and camera; closing asks when there are

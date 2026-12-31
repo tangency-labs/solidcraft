@@ -85,7 +85,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&NEW_DESIGN_CONTRACT)
         .output(output_schema_for::<NewDesignResult>)
-        .params("name?; new_tab?: bool (true opens the design in a tab of its own after the active one and shows it, so the design that was open stays open and every later command acts on the new one; the desktop window only; default false: the active design is replaced, but in the desktop window one with unsaved changes stays open and the new design gets a tab of its own; the command line and headless servers hold one design, so there unsaved changes are lost, with no Undo) → name, document_id; kept_open {document_id, name} names the design left open"),
+        .params("name?; new_tab?: bool (true opens the design in a tab of its own after the active one and shows it, so the design that was open stays open and every later command acts on the new one; the desktop window only; default false: the active design is replaced, but in the desktop window one with unsaved changes stays open and the new design gets a tab of its own; the command line and headless servers hold one design, so there unsaved changes are lost, with no Undo); background?: bool (true opens the design in a tab of its own behind the one shown, which stays shown, and later commands act on it only when they name it with `document`; the desktop window only) → name, document_id, background (with background); kept_open {document_id, name} names the design left open"),
     CommandSpec::new("doc.open", "Open", crate::checked!("doc.open", open)).any_part()
         .icon("open")
         .key("Ctrl+O")
@@ -96,6 +96,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "path: .sc design, a .scprt part or .scasm assembly (the same design file under another name; or a .solidcraft design from an earlier release), a .scdwg drawing file (opens the design it draws with the drawing open, as drawing.open_file; the reply's drawing_file names it), .dxf/.svg drawing (opens as a new, unsaved design with an XY sketch, using sketch.insert_dxf/sketch.insert_svg units and defaults), or a .step/.stp/.stpZ/.step.gz/.stpx/.igs/.fcstd/.3dm/.prt/.asm/.3mf/.stl/.obj/.osd/.glb/.gltf/.kicad_pro/.kicad_pcb file (STEP, STEP XML (an AP242 Edition 3 assembly: its part files are read from its folder), IGES, FreeCAD, Rhino, Creo (also a versioned part.prt.3; an assembly's parts are read from its folder), 3MF, STL, OBJ, SprutCAM OSD, glTF or KiCad PCB; opens as a new design holding the file as a component named after it, as file.insert_step and file.insert_mesh make), or a .ply/.pcd/.e57/.xyz/.pts/.asc point cloud (opens as a new design holding it, as pointcloud.insert makes; its `units` and `max_points` as there); ",
             "svg_placement?: {at?, scale?, angle?, align?, dpi?, simplify?, flip_x?, flip_y?} for SolidCraft's SVG reader (see sketch.insert_svg); ",
             "new_tab?: bool (true opens the file in a tab of its own after the active one and shows it, even when the active design is empty, so the design that was open stays open; default false: a design that is not empty is kept in its tab and the file gets one, an empty one is replaced; a design already open in a tab is shown instead; a person in the middle of a dialog or tool at the window gets the tab behind the active one, so check document.list; sent by the in-app Assistant while Follow tabs opened by the Assistant is off, the design opens behind the one shown and the reply adds background: true and a note: the turn goes on with it there; the desktop window only); ",
+            "background?: bool (true opens the file in a tab of its own behind the one shown, which stays shown as it is; the reply adds background: true and the design's document_id; a design already open in a tab stays where it is; the desktop window only); ",
             "tab?: whole number (the desktop app: open it as a design in a new tab at this place among the tabs, 0 the first, past the last at the end, never in place of the design shown; a design already open shows its tab instead; given with `new_tab`, the place wins; elsewhere ignored); ",
             "up?: z|y for a STEP, IGES, FreeCAD, Rhino, Creo or glTF file (see file.insert_step and file.insert_mesh); ",
             "names?: auto|solid|product|instance for a STEP, IGES, FreeCAD, Rhino or Creo file (see file.insert_step); ",
@@ -543,6 +544,9 @@ fn clear_import_cache(_: &mut Session, _: &Value) -> Result<Value> {
 /// Why `new_tab` is refused where there is one design and no tab strip.
 const NEW_TAB_NEEDS_TABS: &str = "`new_tab` needs the desktop window, which has design tabs; this host holds one design";
 
+/// Why `background` is refused where there is one design and no tab strip.
+const BACKGROUND_NEEDS_TABS: &str = "`background` needs the desktop window, which has design tabs; this host holds one design";
+
 /// What `file.new` and `doc.recover` say where they replaced a design that was not saved.
 const UNSAVED_GONE: &str = "The design it replaced had unsaved changes, and they are gone.";
 
@@ -552,6 +556,9 @@ fn new_doc(s: &mut Session, p: &Value) -> Result<Value> {
     if p.get("new_tab").and_then(Value::as_bool) == Some(true) {
         return Err(bad("file.new", NEW_TAB_NEEDS_TABS));
     }
+    if p.get("background").and_then(Value::as_bool) == Some(true) {
+        return Err(bad("file.new", BACKGROUND_NEEDS_TABS));
+    }
     let name = str_(p, "name").unwrap_or("Untitled");
     let lost = s.is_dirty();
     s.replace_design(Session::new_design(name));
@@ -560,6 +567,7 @@ fn new_doc(s: &mut Session, p: &Value) -> Result<Value> {
     let reply = NewDesignResult {
         name: name.to_string(),
         document_id: Some(s.document_id.clone()),
+        background: false,
         kept_open: None,
         warning: lost.then(|| UNSAVED_GONE.to_string()),
         param_warnings: Vec::new(),
@@ -2807,6 +2815,9 @@ fn open_on_the_programs(s: &mut Session, p: &Value) -> Result<Value> {
     if p.get("new_tab").and_then(Value::as_bool) == Some(true) {
         return Err(bad("doc.open", NEW_TAB_NEEDS_TABS));
     }
+    if p.get("background").and_then(Value::as_bool) == Some(true) {
+        return Err(bad("doc.open", BACKGROUND_NEEDS_TABS));
+    }
     let path = path_arg(p, "doc.open")?;
     if p.get("body_index").is_some_and(|v| !v.is_null())
         && (!solidcraft_io::StepReader::SolidCraft.supports_body_selection(path) || str_(p, "format").is_some())
@@ -2919,7 +2930,7 @@ fn open_on_the_programs(s: &mut Session, p: &Value) -> Result<Value> {
                 let overwrite = split_step::read_overwrite(p, "doc.open")?;
                 let written = split_step::write(path, &options, &folder, overwrite, s.validation())?;
                 let mut open_again = json!({"path": written.root.to_string_lossy()});
-                for key in ["read_only", "verify", "linked_bodies", "new_tab", "tab"] {
+                for key in ["read_only", "verify", "linked_bodies", "new_tab", "background", "tab"] {
                     if let Some(v) = p.get(key).filter(|v| !v.is_null()) {
                         open_again[key] = v.clone();
                     }

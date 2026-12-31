@@ -429,8 +429,14 @@ const LOADS_A_FILE: [&str; 5] = ["doc.open", "file.insert_step", "file.insert_me
 const SWITCHES_DESIGN: [&str; 6] =
     ["component.edit_in_place", "component.finish_edit", "view.next_tab", "view.previous_tab", "document.activate", "document.close"];
 
-/// Commands that open a design in a tab of its own, and show it, when `new_tab` is true.
+/// Commands that open a design in a tab of its own, and show it, when `new_tab` is true (or
+/// behind the shown one, when `background` is true).
 const OPENS_A_TAB: [&str; 2] = ["file.new", "doc.open"];
+
+/// Whether the parameters of one of [`OPENS_A_TAB`] ask for a tab of its own.
+fn asks_for_a_tab(params: Option<&Value>) -> bool {
+    params.is_some_and(|p| ["new_tab", "background"].into_iter().any(|key| p.get(key).and_then(Value::as_bool) == Some(true)))
+}
 
 /// `command` names the command `id`, in any of the spellings the engine takes.
 fn is_command(command: Option<&str>, id: &str) -> bool {
@@ -439,7 +445,7 @@ fn is_command(command: Option<&str>, id: &str) -> bool {
 
 /// The command of `step` when it goes to another design's tab.
 fn switches_design(step: &Value) -> Option<&'static str> {
-    let new_tab = step.get("params").and_then(|p| p.get("new_tab")).and_then(Value::as_bool) == Some(true);
+    let new_tab = asks_for_a_tab(step.get("params"));
     SWITCHES_DESIGN.into_iter().chain(OPENS_A_TAB.into_iter().filter(|_| new_tab)).find(|id| is_command(command(step), id))
 }
 
@@ -1012,7 +1018,7 @@ fn allows_outside_active_design(method: &str, params: &Value) -> bool {
     let Some(id) = command(params).and_then(solidcraft_engine::find_command).map(|spec| spec.id) else {
         return false;
     };
-    let new_tab = params.get("params").and_then(|p| p.get("new_tab")).and_then(Value::as_bool) == Some(true);
+    let new_tab = asks_for_a_tab(params.get("params"));
     matches!(id, "document.list" | "document.activate" | "engine.commands" | "doc.recovery_list")
         || (new_tab && matches!(id, "file.new" | "doc.open"))
 }
@@ -2972,6 +2978,8 @@ pub(crate) struct BackgroundContext<'a> {
     pub(crate) help_gpu: Option<&'a str>,
     pub(crate) custom_titlebar: bool,
     pub(crate) persist_design_present: bool,
+    /// Whether a page that embeds the app keeps its designs (`documents::has_no_tabs`).
+    pub(crate) page_keeps_designs: bool,
     pub(crate) open_documents: Vec<solidcraft_engine::schema::documents::OpenDocument>,
     /// The design the window shows (`document.list`'s `shown_document_id`).
     pub(crate) shown_document_id: String,
@@ -3053,6 +3061,24 @@ pub(crate) fn handle_background_slot(
         && let Err(e) = crate::joint_drag::land_behind(slot)
     {
         log::warn!("a dragged part went back: {e}");
+    }
+    // The design in the tab is replaced, so the tab's own state goes with it, not only the session.
+    if req.method == "document.import" {
+        let reply = match request_scope_for_control(&slot.session, req) {
+            Ok(scope) => {
+                let before = slot.session.doc.links.clone();
+                let reply = vfs::scoped(scope.clone(), || {
+                    crate::documents::import_behind(slot, bg.preferences.keep_print_faces, bg.page_keeps_designs, &req.params)
+                });
+                // Links an app-only model brings in are read again later within its folders, as below.
+                if let Some(scope) = scope.filter(|_| req.app_only) {
+                    crate::linked_source::remember_links_brought_in(&before, &slot.session.doc.links, &scope);
+                }
+                reply
+            }
+            Err(e) => Err(e),
+        };
+        return outcome_value(wrap(reply));
     }
     let crate::documents::DocSlot { session, agent_chat, cam, big_operation, sketch_last_views, .. } = slot;
     let background = session.background_checks();
@@ -3604,6 +3630,7 @@ pub(crate) mod tests {
             help_gpu: None,
             custom_titlebar: false,
             persist_design_present: false,
+            page_keeps_designs: false,
             open_documents: Vec::new(),
             shown_document_id: h.app.session.document_id.clone(),
             start_page: false,
