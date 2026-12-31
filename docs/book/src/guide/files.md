@@ -190,7 +190,8 @@ Opening a STEP, IGES, FreeCAD, Rhino or Creo file creates a design with the file
 inserting one adds them to the current design. Later features build on them. A FreeCAD file's
 sketches and features are rebuilt as SolidCraft features instead, so its dimensions can be edited;
 when one cannot be, its bodies come in as a base feature with its sketches beside them (those
-hidden in FreeCAD start hidden), and a warning says why, naming every feature type that is not
+hidden in FreeCAD start hidden; in a file saved without a window, only those of them that another
+object was built from), and a warning says why, naming every feature type that is not
 rebuilt (Preferences › General › FreeCAD files turns the rebuild off). A FreeCAD body that starts from a copy of another
 object's shape (its BaseFeature) keeps that shape as a base feature when the file stores it as one
 solid, and the features after it are rebuilt on it. A copied object outside a PartDesign body is
