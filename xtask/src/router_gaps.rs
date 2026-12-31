@@ -371,10 +371,6 @@ mod tests {
         list.iter().map(|(p, t)| ((*p).to_owned(), (*t).to_owned())).collect()
     }
 
-    /// Seen: a maker re-exported at the adapter's root, one that gives a struct holding a body, one
-    /// that gives an alias of a type of the interface made with a body, one in a public module, and one the router names itself. Not seen: a question, a private
-    /// function, a test's, a maker the router has a facade for and one it names without `pub`. The stub build's
-    /// stand-ins of the same names (`sew`, `read`) hide none.
     #[test]
     fn a_maker_left_out_of_test_builds_is_no_tests() {
         let adapter =
@@ -384,6 +380,10 @@ mod tests {
         assert_eq!(found.iter().map(String::as_str).collect::<Vec<_>>(), ["made"]);
     }
 
+    /// Seen: a maker re-exported at the adapter's root, one that gives a struct holding a body, one
+    /// that gives an alias of a type of the interface made with a body, one in a public module, and one the router names itself. Not seen: a question, a private
+    /// function, a test's, a maker the router has a facade for and one it names without `pub`. The stub build's
+    /// stand-ins of the same names (`sew`, `read`) hide none.
     #[test]
     fn a_maker_past_the_router_is_found() {
         let adapter = src(&[

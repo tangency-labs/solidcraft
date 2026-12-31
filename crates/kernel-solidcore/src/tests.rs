@@ -864,6 +864,13 @@ fn a_reduced_fillet_with_another_kernels_rounds_keeps_to_its_tries_and_its_cance
         assert!(matches!(&found, Err(e) if e.to_string().contains("cancelled")), "a stop, not a radius that isn't there");
         assert_eq!(stopped_at, rounds);
     }
+    // The same while the first group's own round is refused, the last one allowed (one more is kept
+    // for the round of all) and not the last.
+    for most in [2, 3] {
+        let (found, stopped_at) = crate::watch::watching(Arc::new(After(1, built.clone())), || search(&body, &edges, 3.5, most, true));
+        assert!(matches!(&found, Err(e) if e.to_string().contains("cancelled")), "a stop, with {most} allowed");
+        assert_eq!(stopped_at, 1);
+    }
     let (found, rounds) = search(&body, &edges, 3.5, 44, false);
     assert_eq!(radii(found), Some(vec![3.0; 5]));
     assert!(rounds <= 44, "{rounds}");
