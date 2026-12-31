@@ -1,1 +1,0 @@
-blend: a round beside a moved face of an open surface body follows the moved face, without the extra faces the move used to add

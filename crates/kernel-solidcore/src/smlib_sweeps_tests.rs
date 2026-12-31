@@ -657,6 +657,22 @@ fn a_profile_off_the_path_in_the_paths_own_plane_is_refused() {
     in_plane(smlib_sweeps::sweep(&xz, &pieces_of(&square), &line, false).unwrap_err());
 }
 
+/// A profile off the path whose plane holds the direction of a straight first line is carried along
+/// that line within its own plane, so it sweeps no volume there, though the path then turns out of
+/// the plane at a corner or round an arc: refused in words, where SMLib failed with a bare status.
+#[test]
+fn a_profile_off_the_path_in_the_plane_of_a_straight_side_is_refused() {
+    let square = region(Loop2::polygon(&[Vec2::new(2.0, 2.0), Vec2::new(6.0, 2.0), Vec2::new(6.0, 5.0), Vec2::new(2.0, 5.0)]));
+    let corner = Vec3::new(0.0, 20.0, 0.0);
+    let first = crate::PathSeg::Line { a: Vec3::ZERO, b: corner };
+    let across = crate::PathSeg::Line { a: corner, b: Vec3::new(-30.0, 20.0, 0.0) };
+    let round = crate::PathSeg::Arc { a: corner, center: Vec3::new(-30.0, 20.0, 0.0), axis: Vec3::Z, angle: FRAC_PI_2 };
+    for next in [across, round] {
+        let e = smlib_sweeps::sweep(&Plane::YZ, &pieces_of(&square), &[first, next], false).unwrap_err().to_string();
+        assert!(e.contains("the profile lies along the path") && !e.contains("SMLib"), "{e}");
+    }
+}
+
 #[test]
 fn a_sweep_follows_a_free_form_path_as_a_curve() {
     // A 4 x 4 square along a planar S-shaped cubic Bézier (curvature radius above 20): V = A L.
@@ -2499,4 +2515,18 @@ fn a_sweep_whose_path_starts_in_the_profile_plane_starts_at_the_nearest_crossing
     let near_plane = Plane { origin: Vec3::new(100.0 * 0.04_f64.det_cos(), -100.0 * 0.04_f64.det_sin(), 0.0), x: Vec3::Y, y: Vec3::Z };
     let moved = smlib_sweeps::at_path_start(&near_plane, small_pieces.iter().map(|p| &p.seg), &near_end_arc, true).unwrap();
     assert!(moved.origin.dist(arc_start) < 1e-3, "expected crossing at y ≈ -3.9989 (moved origin {arc_start:?}), got {:?}", moved.origin);
+
+    // A path leaving its start along the profile's plane keeps the profile's plane unchanged even
+    // when a later joint in the same plane is nearer the profile (l1.start is ~9.68 mm away,
+    // a1.start is ~4.91 mm away).
+    let in_plane_disc = region(Loop2::circle(Vec2::ZERO, 2.464));
+    let in_plane_pieces = pieces_of(&in_plane_disc);
+    let in_plane_profile = Plane { origin: Vec3::new(0.0, 9.699, 7.309), x: Vec3::Y, y: Vec3::Z };
+    let in_plane_start_path = [
+        crate::PathSeg::Line { a: Vec3::ZERO, b: Vec3::new(0.0, 10.647, 0.0) },
+        crate::PathSeg::Arc { a: Vec3::new(0.0, 10.647, 0.0), center: Vec3::new(39.578, 10.647, 0.0), axis: -Vec3::Z, angle: FRAC_PI_2 },
+        crate::PathSeg::Line { a: Vec3::new(39.578, 50.225, 0.0), b: Vec3::new(53.835, 50.225, 0.0) },
+    ];
+    let kept_in_plane = smlib_sweeps::at_path_start(&in_plane_profile, in_plane_pieces.iter().map(|p| &p.seg), &in_plane_start_path, false).unwrap();
+    assert_eq!(kept_in_plane, in_plane_profile);
 }
