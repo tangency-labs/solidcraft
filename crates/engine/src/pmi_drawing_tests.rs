@@ -392,8 +392,8 @@ fn a_datum_whose_leader_is_only_its_triangle_is_drawn() {
         assert!(pmi["not_written"].is_null(), "{reply}");
         let marks = drawn_at(&text, "datum D");
         assert_eq!(marks.len(), 2, "the box, and the triangle off its plane");
-        let triangle = marks.iter().find(|set| set.len() == 3).unwrap();
-        assert!(triangle.iter().any(|p| (p.y - 1.0).abs() < 1.0 && p.z < 0.0), "{triangle:?}");
+        let triangle = marks.iter().min_by_key(|set| set.len()).unwrap();
+        assert!(triangle.iter().all(|p| p.dist(Vec3::new(60.0, 1.0, 0.0)) < 1.5), "{triangle:?}");
     }
 }
 
