@@ -21,6 +21,16 @@ use crate::{DocError, IDENTITY, Mat, Result};
 pub const MAX_POINTS: usize = 20_000_000;
 /// Largest point coordinate (mm) from the cloud's origin, and largest origin coordinate.
 pub const MAX_COORD: f64 = 1e9;
+/// Spacings a cloud may remember (mm): what a command takes ([`SPACING_ASKED`]), in any of
+/// [`UNITS`] turned to any other, up to the largest number a design file holds.
+pub const SPACING: std::ops::RangeInclusive<f64> = 5e-7..=crate::format::MAX_REAL;
+/// Spacings a command takes (mm).
+pub const SPACING_ASKED: std::ops::RangeInclusive<f64> = 1e-3..=1e9;
+/// Graphics memory a point of a shown cloud takes, drawn as a dot (bytes): the size of its record
+/// in the viewport, which the window checks.
+pub const DOT_BYTES: usize = 36;
+/// As [`DOT_BYTES`], a segment or a triangle.
+pub const CELL_BYTES: usize = 132;
 /// Point sizes on screen (pixels).
 pub const POINT_SIZE: std::ops::RangeInclusive<f64> = 0.5..=16.0;
 /// Most filters on one cloud.
@@ -97,6 +107,10 @@ pub struct PointCloud {
     /// reader's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_points: Option<u64>,
+    /// The least distance (mm) between two points the file was thinned to, which a reload thins it
+    /// to again; `None`: thinned by count alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spacing: Option<f64>,
 }
 
 // A point cloud's id loads only as a whole number, as before point clouds held an ObjectId: no
@@ -560,6 +574,9 @@ impl PointCloud {
         if unit_scale(&self.units).is_none() {
             return bad("its units are not mm, cm, m, in or ft");
         }
+        if self.spacing.is_some_and(|s| !SPACING.contains(&s)) {
+            return bad(&format!("its spacing must be from {} to {} mm", SPACING.start(), SPACING.end()));
+        }
         if !(self.point_size.is_finite() && POINT_SIZE.contains(&self.point_size)) {
             return bad("its point size is out of range");
         }
@@ -789,6 +806,7 @@ mod tests {
             filters: Vec::new(),
             source: String::new(),
             max_points: None,
+            spacing: None,
         }
     }
 

@@ -11,7 +11,21 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<PointCloudInsertParams>(),
-        &["center", "color", "color_by", "color_range", "filters", "height_range", "max_points", "name", "path", "point_size", "units", "up"],
+        &[
+            "center",
+            "color",
+            "color_by",
+            "color_range",
+            "filters",
+            "height_range",
+            "max_points",
+            "name",
+            "path",
+            "point_size",
+            "spacing",
+            "units",
+            "up",
+        ],
     );
     assert_keys(
         input_schema_for::<PointCloudEditParams>(),
@@ -54,6 +68,10 @@ fn strict_keeps_todays_errors() {
         ("pointcloud.insert", json!({"path": ""})),
         ("pointcloud.insert", json!({"path": path, "max_points": 0})),
         ("pointcloud.insert", json!({"path": path, "max_points": 30_000_000})),
+        ("pointcloud.insert", json!({"path": path, "spacing": 0})),
+        ("pointcloud.insert", json!({"path": path, "spacing": -0.5})),
+        ("pointcloud.insert", json!({"path": path, "spacing": 1e30})),
+        ("pointcloud.insert", json!({"path": path, "spacing": "0.5"})),
         ("pointcloud.insert", json!({"path": path, "units": "furlong"})),
         ("pointcloud.insert", json!({"path": path, "point_size": 0.1})),
         ("pointcloud.insert", json!({"path": path, "color_by": 5})),

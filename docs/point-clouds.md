@@ -39,9 +39,8 @@ link does, or keeps the whole path for a file on another drive or server. To rea
 name, placement, units, up axis, point size and colouring are kept, and so are the filters on properties
 the file still has. A filter on a set of named values goes when the file no longer names them.
 Colouring by a property the file no longer has goes back to the file's colours. The file is read
-under the limit the cloud was inserted with (`max_points`), so the same file reads as the very
-same points and a file that grew comes in whole unless it exceeds that limit, when it is thinned
-as an insert would thin it. The file is read beside the window, with
+under the limit the cloud was inserted with (`max_points`) and the spacing, if any, so the same file reads as the very
+same points and a file that grew is thinned only as an insert would thin it. The file is read beside the window, with
 progress and Cancel. A cloud opened from a design saved before it remembered its file cannot be
 reloaded. A file on another computer (`\\host\share`) is treated as a linked design's is:
 **Reload from file** asks before it connects to that server, and `pointcloud.reload` is refused
@@ -127,6 +126,30 @@ refused before it is read, saying how to raise it. The points are stored single 
 to the cloud's first point (kept double precision), so a scan far from the origin keeps its
 detail; they travel inside the design file as a binary part (12 bytes a point, 3 more with
 colours).
+
+While a cloud is shown, each of its points takes 36 bytes of graphics memory (180 MB at the
+default limit, 720 MB at the largest), and each segment or triangle 132 bytes. A cloud with more to draw than the
+default limit still goes in, with a warning that says about how much it takes.
+
+### Thinning to a spacing
+
+Keeping one point in *n* leaves dense places dense and makes sparse ones sparser. `spacing` on
+`pointcloud.insert` or `doc.open` thins by distance instead: `spacing: 0.5` goes through the file
+in its order and leaves a point out when it is nearer than 0.5 mm to one already kept.
+
+- No two kept points are nearer than the spacing, as the cloud stores them, and every point left out has a kept one within
+  it. Points exactly the spacing apart, as on an even grid, all stay: a difference of up to 0.1 % is
+  taken as rounding.
+- Every kept point is one of the file's, with its own colour and properties.
+- The same file and spacing always keep the same points, on every system. The points' order counts:
+  the same points in another order are thinned as evenly, but others of them are kept.
+- When more than `max_points` are left the file is refused, asking for a larger spacing.
+- The cloud remembers its spacing, so a reload thins the file the same way. The spacing is in
+  millimetres; changing the cloud's units scales it with the points, though a reload may then keep
+  other points far from the first one, where positions round differently.
+- A file's edges and faces are left out when points are, with a warning.
+
+The window has no control for it yet.
 
 ## Deviation from a body
 
@@ -233,8 +256,8 @@ Scripted `view.pick` calls use the stored point cloud placement, even while the 
 
 ## Commands
 
-- `pointcloud.insert` — `path`; `name?`, `units?`, `up?` (`z` or `y`), `max_points?`, `center?` (move the middle of
-  its base to the origin), `point_size?` (pixels), `color_by?` (`file`, `single`, `height` or a
+- `pointcloud.insert` — `path`; `name?`, `units?`, `up?` (`z` or `y`), `max_points?`, `spacing?` (mm; see
+  [Thinning to a spacing](#thinning-to-a-spacing)), `center?` (move the middle of its base to the origin), `point_size?` (pixels), `color_by?` (`file`, `single`, `height` or a
   property's name), `color?` (`[r, g, b]` 0…1; alone it means `single`, `null` means `file`),
   `color_range?` (`[low, high]`, or `null` for the automatic range; `height_range` is the same),
   `filters?` (`[{"property": …, "range": [low, high]}` or `{"property": …, "values": [whole
