@@ -2666,7 +2666,8 @@ impl SolveApp {
     pub fn run(&mut self, id: &str, mut params: Value) -> Result<Value, String> {
         // The rules below name registered ids; a command spelled in another case is the same
         // command (the engine runs it), so it meets the same rules.
-        let id = solidcraft_engine_app::find_command(id).map_or(id, |spec| spec.id);
+        let command = solidcraft_engine_app::find_command(id);
+        let id = command.map_or(id, |spec| spec.id);
         // A save or a close takes the design with the part where a release still computing puts it.
         if (id.starts_with("file.") || matches!(id, "doc.open" | "document.close"))
             && !control_job::refused_export(id, &params, solidcraft_engine::io::vfs::current_scope().as_ref())
@@ -2804,6 +2805,10 @@ impl SolveApp {
             // A reading of an agent's batch already answered on a copy takes that answer.
             let answered = match self.read_ahead_answer(id, &params) {
                 Some(reply) => Ok(reply),
+                None if self.session.doc.marker.is_some() && command.is_some_and(|spec| spec.starts_edit(&params)) => {
+                    let folder = timeline_fold::open_folder_at_marker(self);
+                    self.session.execute_at_history_marker(id, &params, folder).map_err(|e| e.to_string())
+                }
                 None => self.session.execute(id, &params).map_err(|e| e.to_string()),
             };
             answered.and_then(|reply| {

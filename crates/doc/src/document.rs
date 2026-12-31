@@ -11869,30 +11869,30 @@ impl Document {
         format!("{base}{n}")
     }
 
-    /// The deepest timeline folder spanning the insertion slot between `marker - 1` and
-    /// `marker`. A slot at a folder's outer boundary is not inside that folder.
-    fn timeline_group_at_insertion(&self, marker: usize) -> Option<ObjectId> {
+    /// Walk out from the preceding feature. An open folder can take another feature at
+    /// its end. Never leave a folder spanning the slot, which would split its contents.
+    fn timeline_group_at_insertion(&self, marker: usize, open: Option<ObjectId>) -> Option<ObjectId> {
         let before = self.features.get(marker.checked_sub(1)?)?.id;
         let after = self.features.get(marker)?.id;
         let direct = |feature| self.timeline_groups.iter().find(|group| group.features.contains(&feature)).map(|group| group.id);
         let parents: std::collections::BTreeMap<ObjectId, Option<ObjectId>> =
             self.timeline_groups.iter().map(|group| (group.id, group.parent)).collect();
 
-        let mut before_ancestors = std::collections::BTreeSet::new();
-        let mut current = direct(before);
+        let mut after_ancestors = std::collections::BTreeSet::new();
+        let mut current = direct(after);
         let mut steps = 0usize;
         while let Some(id) = current {
-            if !before_ancestors.insert(id) || steps >= self.timeline_groups.len() {
+            if !after_ancestors.insert(id) || steps >= self.timeline_groups.len() {
                 return None;
             }
             current = parents.get(&id).copied().flatten();
             steps = steps.saturating_add(1);
         }
 
-        current = direct(after);
+        current = direct(before);
         steps = 0;
         while let Some(id) = current {
-            if before_ancestors.contains(&id) {
+            if Some(id) == open || after_ancestors.contains(&id) {
                 return Some(id);
             }
             if steps >= self.timeline_groups.len() {
@@ -11912,7 +11912,12 @@ impl Document {
     /// Insert a feature at the marker (or the end) and return its id, in `component` (0 is the
     /// root). The name is checked against the features of that component: a name belongs to the
     /// component that holds the feature (#11258).
-    pub fn add_feature_in(&mut self, mut kind: FeatureKind, name: Option<&str>, component: u64) -> Result<u64> {
+    pub fn add_feature_in(&mut self, kind: FeatureKind, name: Option<&str>, component: u64) -> Result<u64> {
+        self.add_feature_at_marker(kind, name, component, None)
+    }
+
+    /// As `add_feature_in`, with the open History folder at the marker, if supplied by the view.
+    pub fn add_feature_at_marker(&mut self, mut kind: FeatureKind, name: Option<&str>, component: u64, open: Option<ObjectId>) -> Result<u64> {
         if self.features.len() >= MAX_FEATURES {
             return Err(DocError::Invalid("too many features".into()));
         }
@@ -11987,7 +11992,7 @@ impl Document {
             added_by_open: None,
             kind,
         };
-        self.place_feature(f);
+        self.place_feature(f, open);
         Ok(id)
     }
 
@@ -12065,7 +12070,7 @@ impl Document {
         let id = f.id;
         self.next_id = self.next_id.max(id.saturating_add(1));
         self.params.extend(params.into_iter().map(|p| Param { model: true, ..p }));
-        self.place_feature(f);
+        self.place_feature(f, None);
         Ok(id)
     }
 
@@ -12084,9 +12089,9 @@ impl Document {
 
     /// Put a feature at the marker (or the end), in the timeline folder that spans that slot,
     /// and name its inputs.
-    fn place_feature(&mut self, f: Feature) {
+    fn place_feature(&mut self, f: Feature, open: Option<ObjectId>) {
         let id = f.id;
-        let insertion_group = self.marker.and_then(|marker| self.timeline_group_at_insertion(marker));
+        let insertion_group = self.marker.and_then(|marker| self.timeline_group_at_insertion(marker, open));
         match self.marker {
             // A marker right after the last feature moves on past a feature added there, or the
             // new feature would be added rolled back (#7741).

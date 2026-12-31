@@ -1934,7 +1934,8 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     let sheet_walls = solidcraft_doc::sheet_walls(&s.doc, &s.model.state(), &kind, &face_names, s.active_component);
     let lacks_rim_anchors = s.model.lacks_rim_anchors();
     let comp = s.active_component;
-    let id = s.doc_mut().add_feature_in(kind, name, comp)?;
+    let folder = s.open_history_folder;
+    let id = s.doc_mut().add_feature_at_marker(kind, name, comp, folder)?;
     if let Some(f) = s.doc_mut().feature_mut(id) {
         f.section_face_order = section_face_order;
         f.section_whole_sides = section_whole_sides;

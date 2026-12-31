@@ -2056,7 +2056,8 @@ pub(super) fn sketch_on_plane_with_translation(
         super::construct::attach(s, p, "sketch.create", plane)?;
         resolve_attached_frame(s, plane)?;
     }
-    let id = s.doc_mut().add_feature_in(kind, name, comp)?;
+    let folder = s.open_history_folder;
+    let id = s.doc_mut().add_feature_at_marker(kind, name, comp, folder)?;
     s.active_sketch = Some(id);
     if !s.selection.is_empty() {
         let mut selection = Vec::with_capacity(s.selection.len());

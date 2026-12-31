@@ -5071,6 +5071,33 @@ fn feature_inserted_at_a_marker_inside_a_timeline_folder_joins_it() {
     assert!(Document::from_json(&doc.to_json()).is_ok(), "the inserted feature must leave a reopenable design");
 }
 
+#[test]
+fn timeline_folder_at_a_nested_boundary_keeps_successive_insertions_together() {
+    let mut doc = Document::new("folder boundary");
+    let sketch = || FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: Sketch::new() };
+    let a = doc.add_feature(sketch(), None).unwrap();
+    let b = doc.add_feature(sketch(), None).unwrap();
+    let outer = ObjectId::numbered(100);
+    let inner = ObjectId::numbered(101);
+    doc.timeline_groups.push(TimelineGroup { id: outer, name: "Outer".into(), parent: None, features: vec![b], joints: vec![] });
+    doc.timeline_groups.push(TimelineGroup { id: inner, name: "Inner".into(), parent: Some(outer), features: vec![a], joints: vec![] });
+    doc.marker = Some(1);
+
+    let first = doc.add_feature_at_marker(sketch(), None, 0, Some(inner)).unwrap();
+    let second = doc.add_feature_at_marker(sketch(), None, 0, Some(inner)).unwrap();
+    assert_eq!(doc.timeline_groups[1].features, [a, first, second]);
+    assert_eq!(doc.marker, Some(3));
+
+    // Without a view's choice the same boundary still belongs to the enclosing folder.
+    let next = doc.add_feature(sketch(), None).unwrap();
+    assert_eq!(doc.timeline_groups[0].features, [next, b]);
+    doc.marker = None;
+    let appended = doc.add_feature_at_marker(sketch(), None, 0, Some(outer)).unwrap();
+    assert!(!doc.timeline_groups.iter().any(|g| g.features.contains(&appended)));
+    assert!(non_contiguous_timeline_group(&doc.features, &doc.timeline_groups).is_none());
+    assert!(Document::from_json(&doc.to_json()).is_ok());
+}
+
 /// Folder 1 holds feature 10 and folders 2 (20) and 3 (30); folder 4 (40) stands alone, 5 and 6 are
 /// each other's parent and 7's parent is missing.
 #[test]

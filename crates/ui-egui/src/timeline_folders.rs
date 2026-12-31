@@ -502,6 +502,39 @@ mod tests {
         Span { id: ObjectId::numbered(id), start, end, joints: 0, children }
     }
 
+    /// The marker follows the last feature of Inner, with another feature of Outer still
+    /// rolled back. Folding Inner puts that same slot outside it (#33864).
+    #[test]
+    fn a_feature_at_the_end_of_an_open_history_folder_joins_it() {
+        use serde_json::json;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let add = |h: &mut crate::scenario::Harness, name: &str, offset: i32| {
+            h.app.run("construct.plane.offset", json!({"base":"XY","offset":offset,"name":name})).unwrap();
+            h.app.session.doc.find_feature(name).unwrap().id
+        };
+        let a = add(&mut h, "A", 0);
+        let b = add(&mut h, "B", 10);
+        let c = add(&mut h, "C", 20);
+        let make = |h: &mut crate::scenario::Harness, p| ObjectId::from_json(&h.app.run("timeline.group", p).unwrap()["group"]).unwrap();
+        let outer = make(&mut h, json!({"name":"Outer","features":[a,b,c]}));
+        let inner = make(&mut h, json!({"name":"Inner","features":[a,b],"parent":outer}));
+        super::set_open(&mut h.app, outer, true);
+        super::set_open(&mut h.app, inner, true);
+        h.app.run("timeline.roll_to", json!({"feature":b})).unwrap();
+        let inserted = add(&mut h, "Inserted", 30);
+        let members = |h: &crate::scenario::Harness, id| h.app.session.doc.timeline_groups.iter().find(|g| g.id == id).unwrap().features.clone();
+        assert_eq!(members(&h, inner), [a, b, inserted]);
+        assert_eq!(members(&h, outer), [c]);
+        assert_eq!(h.app.session.doc.marker, Some(3));
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(members(&h, inner), [a, b]);
+        super::set_open(&mut h.app, inner, false);
+        let outside = add(&mut h, "Outside", 40);
+        assert_eq!(members(&h, outer), [outside, c]);
+        assert_eq!(members(&h, inner), [a, b]);
+    }
+
     /// Move to Folder lists the design's folders, nested ones one level in: the one that holds the
     /// feature is off and says so, and a folder that moves is left out with those in it. Picking
     /// one moves the feature there, though it was not next to it; Move out of Folder takes it out.

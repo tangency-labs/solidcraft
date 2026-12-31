@@ -2447,6 +2447,8 @@ pub struct Session {
     pub camera: Option<solidcraft_viewport::Camera>,
     /// The host viewport's up axis, used for camera requests in world coordinates.
     pub view_up_axis: solidcraft_viewport::UpAxis,
+    /// The deepest open History folder at the marker, supplied by the view for new features.
+    open_history_folder: Option<solidcraft_doc::ids::ObjectId>,
     /// The explicit render camera set by `render.camera.set`, `render.camera.fit`, or
     /// `render.settings.apply`, retained after the desktop viewport consumes `camera`.
     pub render_camera: Option<solidcraft_viewport::Camera>,
@@ -3766,6 +3768,7 @@ impl Session {
             visibility,
             camera: None,
             view_up_axis: Default::default(),
+            open_history_folder: None,
             render_camera: None,
             render_viewport: None,
             render_jobs: Default::default(),
@@ -7312,6 +7315,15 @@ impl Session {
         runs_on.run(|| self.execute_on_its_kernel(id, params))
     }
 
+    /// Run one command with the view's insertion context. A subsequent command, including
+    /// one issued directly by a script, must not inherit the view's choice.
+    pub fn execute_at_history_marker(&mut self, id: &str, params: &Value, folder: Option<solidcraft_doc::ids::ObjectId>) -> Result<Value> {
+        let previous = std::mem::replace(&mut self.open_history_folder, folder);
+        let result = self.execute(id, params);
+        self.open_history_folder = previous;
+        result
+    }
+
     fn execute_on_its_kernel(&mut self, id: &str, params: &Value) -> Result<Value> {
         if let Some(call) = plugin::resolve_call(self, id, params)? {
             return self.execute("plugin.run", &call);
@@ -8694,6 +8706,7 @@ impl Session {
             visibility: self.visibility.clone(),
             camera: self.camera,
             view_up_axis: self.view_up_axis,
+            open_history_folder: self.open_history_folder,
             render_camera: self.render_camera,
             render_viewport: self.render_viewport.clone(),
             render_jobs: self.render_jobs.scratch(),
@@ -9010,6 +9023,7 @@ impl Session {
             visibility: Default::default(),
             camera: None,
             view_up_axis: Default::default(),
+            open_history_folder: None,
             render_camera: None,
             render_viewport: None,
             render_jobs: Default::default(),
