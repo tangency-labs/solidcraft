@@ -2766,6 +2766,39 @@ fn the_first_edit_of_an_older_design_evaluates_no_point_on_a_corner_again() {
     assert_eq!(feature_notes(&s, pins[1]), (None, None));
 }
 
+/// The first edit of an older design is compared with the design as it was with its corners' places
+/// written down: a rename is still only a rename, a command that changes nothing or is refused leaves
+/// the design as saved, and an edit whose command evaluates the design itself evaluates only its own.
+#[test]
+fn the_first_edit_of_an_older_design_is_only_that_edit() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Box"}));
+    let pins = [[40.0, 30.0, 20.0], [0.0, 30.0, 20.0], [40.0, 0.0, 0.0]].map(|at| pin_corner_at(&mut s, "Pin", at));
+    for id in pins {
+        *picked_corner(&mut s, id).1 = Some(GoneCorner::Nearest);
+    }
+    s.refresh();
+    let opened = s.doc.clone();
+    let name = s.doc.feature(pins[0]).unwrap().name.clone();
+    let evaluations = s.evaluations();
+    // Refused, and the name it has: the design is the very one from before.
+    assert!(s.execute("timeline.rename", &json!({"feature": "Nothing", "name": "First"})).is_err());
+    assert!(std::sync::Arc::ptr_eq(&s.doc, &opened), "refused");
+    assert!(s.model.is_current(&s.doc));
+    run(&mut s, "timeline.rename", json!({"feature": name, "name": "First"}));
+    assert_eq!(s.evaluations(), evaluations, "a name builds nothing");
+    assert_eq!(*picked_corner(&mut s, pins[2]).1, None);
+    assert!(s.model.is_current(&s.doc));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(*s.doc == *opened, "undone");
+    // A refusal after the command evaluated the design, and then an edit.
+    assert!(s.execute("solid.fillet", &json!({"edges": [[40, 30, 10]], "radius": 400})).is_err());
+    assert!(*s.doc == *opened, "refused after its evaluation");
+    assert!(s.model.is_current(&s.doc));
+    run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 5, "width": 5, "height": 5, "name": "Far"}));
+    assert_eq!(s.model.last_recomputed, 1, "only the new box");
+}
+
 /// The edge names and the stand-in of the corner that point `id` was picked on.
 fn picked_corner(s: &mut Session, id: u64) -> (&mut Vec<String>, &mut Option<GoneCorner>) {
     match &mut s.doc_mut().feature_mut(id).unwrap().kind {

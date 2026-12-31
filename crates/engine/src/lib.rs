@@ -4362,6 +4362,52 @@ impl Session {
         self.refreshed_doc = None;
     }
 
+    /// Before an edit of a design with corners noted ([`Session::gone_corners`]): the design goes on
+    /// with their places written down, and the model, evaluated for it as it was, is the model of that
+    /// one too. So the edit, and whatever compares the design with the one before it, sees only what
+    /// the edit itself changes, and nothing else is evaluated again. Returns the design as it was and
+    /// as it is now; `None`, with nothing changed, when there is nothing to write down or a result
+    /// would change by it (the places are then written down after the edit).
+    fn settle_corners_for_edit(&mut self) -> Option<(Arc<Document>, Arc<Document>)> {
+        let original = self.doc.clone();
+        let mut settled = original.clone();
+        if !self.gone_corners.keeps_results(&original) || !self.gone_corners.settle(&mut settled) || !self.model.is_current(&original) {
+            return None;
+        }
+        self.design_revision();
+        self.put_same_design(settled.clone());
+        self.share_design_revision(Arc::as_ptr(&original));
+        Some((original, settled))
+    }
+
+    /// After a command that left the design as [`Session::settle_corners_for_edit`] gave it: nothing was
+    /// edited, so the design is again the one before, as saved.
+    fn unsettle_corners(&mut self, original: Arc<Document>, settled: &Arc<Document>) {
+        if Arc::ptr_eq(&self.doc, settled) {
+            self.put_same_design(original);
+        }
+    }
+
+    /// Makes `doc`, which evaluates to the same as the design does, the design, with the model and what
+    /// is placed of it kept.
+    fn put_same_design(&mut self, doc: Arc<Document>) {
+        let (token_current, model_current) = (self.design_token_is_current(), self.model.is_current(&self.doc));
+        if let Ok(mut cache) = self.world_cache.lock()
+            && let Some(cache) = cache.as_mut()
+            && Arc::ptr_eq(&cache.doc, &self.doc)
+        {
+            cache.doc = doc.clone();
+        }
+        self.forget_document_caches();
+        self.doc = doc;
+        if model_current {
+            self.model.refingerprint(&self.doc);
+        }
+        if token_current {
+            self.follow_design_token();
+        }
+    }
+
     /// Monotonic counter that changes whenever `self.doc` is mutated or replaced, without changing
     /// on view-only updates such as selection, visibility or active component changes (#24011).
     pub fn doc_revision(&self) -> u64 {
@@ -7637,6 +7683,18 @@ impl Session {
             // (`sketch.edit`) rolls the history back, past what was built after it.
             self.gone_corners.note(&self.doc, &self.model);
         }
+        let settled = if spec.undoable
+            && live.is_none()
+            && (outermost || !frames::inner_undoable())
+            && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint" | "file.save" | "file.save_as")
+        {
+            self.settle_corners_for_edit()
+        } else {
+            None
+        };
+        if let Some((_, settled)) = &settled {
+            before.doc = settled.clone();
+        }
         let before_inspection_picks = outermost.then(|| (self.control_nets.clone(), self.comb.clone()));
         let track_copy_appearances = outermost
             && live.is_none()
@@ -7902,6 +7960,9 @@ impl Session {
                         // steps still hold, as undo puts back only the part a step changed.
                         let part = before.part;
                         before.active_switch = self.active_switch_since(&active_before);
+                        if let Some((original, _)) = &settled {
+                            before.doc = original.clone();
+                        }
                         self.undo.push(before);
                         self.trim_undo_history();
                         self.redo.retain(|step| step.part != part);
@@ -8133,6 +8194,9 @@ impl Session {
         // What undo or redo offered from its step was for the evaluation just made.
         if matches!(spec.id, "edit.undo" | "edit.redo") {
             self.model.unprime_after(offered_before);
+        }
+        if let Some((original, settled)) = settled {
+            self.unsettle_corners(original, &settled);
         }
         // Refresh/pinning preserve the authored state just committed. A failure
         // restored its immutable snapshot and pre-call token; saves keep their token.
