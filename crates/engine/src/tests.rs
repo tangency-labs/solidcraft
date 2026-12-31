@@ -3954,6 +3954,7 @@ mod join_touching_cylinders_saved;
 mod joined_body_made_a_part;
 mod joined_body_used_up;
 mod joined_pattern_names_saved;
+mod joined_pattern_of_bodies;
 mod kernel_pool;
 mod kicad_import;
 pub(crate) mod large_step_import;

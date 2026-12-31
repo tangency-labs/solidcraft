@@ -8021,6 +8021,11 @@ pub struct Feature {
     /// the body and drops this mark (see `Document::with_sheet_bodies`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sheet_by_order: bool,
+    /// A Pattern with Join of several bodies, saved when every piece was named after the first of them
+    /// (`format/pending/joined-pattern-keeps-its-bodies.rs`), also the piece that holds another one: the
+    /// features after it name the pieces so. Made since, such a piece keeps its body's name (#41807).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub join_named_after_first: bool,
     /// The names this feature still has from before format 52 of the caps of two-sided extrudes, which
     /// those builds named otherwise ([`crate::old_cap_names`]). Given their name of today when the
     /// design opens; one that could not be stays here and is read the old way.
@@ -8496,6 +8501,12 @@ impl Feature {
         matches!(&self.kind, FeatureKind::Pattern { bodies, .. } if bodies.len() > 1)
     }
 
+    /// Whether this is a Pattern with Join of several bodies whose pieces keep the names of the bodies
+    /// they hold (#41807), and not one saved before they did ([`Self::join_named_after_first`]).
+    pub fn pieces_keep_bodies(&self) -> bool {
+        !self.join_named_after_first && matches!(&self.kind, FeatureKind::Pattern { join: true, bodies, .. } if bodies.len() > 1)
+    }
+
     /// `layout` when it has a place for each of the `made` copies.
     fn fits_layout<'a>(&self, made: usize, layout: Option<&'a crate::PatternBodyLayout>) -> Option<&'a crate::PatternBodyLayout> {
         layout.filter(|layout| {
@@ -8585,13 +8596,17 @@ impl Feature {
                 .collect();
             // Fewer names than places were stored for a Join's pieces one after another, so none of
             // them is a skipped copy's (#36370).
-            if join && !self.pattern_names_by_place && self.body_names.len() < copies {
+            if join && !self.pattern_names_by_place && (self.body_names.len() < copies || self.pieces_keep_bodies()) {
                 names.iter_mut().for_each(String::clear);
             }
             for (name, &slot) in made.iter().zip(&layout.made_slots) {
                 names.get_mut(slot)?.clone_from(name);
             }
             return Some((names, layout.made_slots.clone()));
+        }
+        // The pieces a Join of several bodies leaves are no copies of one source each: they are named in order.
+        if join && self.pieces_keep_bodies() {
+            return None;
         }
         let left: std::collections::BTreeSet<usize> = left_out.iter().copied().filter(|s| *s < sources).collect();
         let copied = sources.checked_sub(left.len()).filter(|c| *c > 0)?;
@@ -11948,6 +11963,7 @@ impl Document {
             plain_face_names: false,
             piece_face_names: false,
             sheet_by_order: false,
+            join_named_after_first: false,
             old_cap_names: Vec::new(),
             require_sheet_faces: matches!(kind, FeatureKind::SheetRecognize { .. }),
             exact_box_pick: false,

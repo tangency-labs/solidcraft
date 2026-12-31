@@ -324,6 +324,31 @@ impl Lineage {
             .collect()
     }
 
+    /// Which of `lumps`, the lumps of the body this is the lineage of, has a face that came from each of the bodies
+    /// joined into it. `operands` says how many operands each brought, in the order they were joined. `None` for a
+    /// body no face came from, and for all of them where the counts don't add up.
+    pub(crate) fn lumps_holding(&self, operands: &[usize], lumps: &[Body]) -> Vec<Option<usize>> {
+        let mut holding = vec![None; operands.len()];
+        let bodies: Vec<usize> = operands.iter().enumerate().flat_map(|(body, count)| std::iter::repeat_n(body, *count)).collect();
+        if bodies.len() != self.operands.len() {
+            return holding;
+        }
+        for (k, lump) in lumps.iter().enumerate() {
+            for origin in lump.history().into_iter().flat_map(|history| &history.faces).flat_map(|face| &face.origins) {
+                let FaceOrigin::Face { face, .. } = *origin else { continue };
+                for from in self.history.faces.get(face).into_iter().flat_map(|face| &face.origins) {
+                    let (FaceOrigin::Face { operand, .. } | FaceOrigin::Edge { operand, .. } | FaceOrigin::Offset { operand, .. }) = *from else {
+                        continue;
+                    };
+                    if let Some(slot) = bodies.get(operand).and_then(|body| holding.get_mut(*body)) {
+                        slot.get_or_insert(k);
+                    }
+                }
+            }
+        }
+        holding
+    }
+
     /// The names (without piece qualifiers) of the faces of the bodies `names` of the model `before`
     /// the feature that the body this is the lineage of holds, in whole or in part. Read from the
     /// history alone, through every stage: a pattern has one for each copy. `named` gives a body's
