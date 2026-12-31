@@ -18,8 +18,9 @@ pub struct StepSource<'a> {
     /// What a design that keeps the text took for bodies and units when it was made.
     pub mode: StepReadMode,
     /// The product tree such a design kept: of a part the file gives in several shapes, the ones it
-    /// names ([`StepNode::items`]) are read, whatever a new import would choose. `None` for a new
-    /// import.
+    /// names ([`StepNode::items`]) are read, whatever a new import would choose. An empty list is from
+    /// before the tree was kept: every shape of such a part is read, each as a body. `None` for a new
+    /// import, and first for a design's too: the tree comes only where that reading chose other shapes.
     pub kept: Option<&'a [StepNode]>,
     /// Parts with defects may be healed, as the person's settings say.
     pub heal: bool,

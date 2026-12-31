@@ -59,6 +59,7 @@ fn by_its_kernel(source: &StepSource<'_>) -> Option<Result<Arc<StepImport>>> {
     let key = key_of(&*kernel, source);
     let kept = RECENT.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|r| r.key == key).and_then(|r| r.import.upgrade());
     if let Some(import) = kept {
+        adapter::adopt::noted_again(&import);
         return Some(Ok(import));
     }
     let made = crate::held_kernel::ask(WHAT, |k| k.step_importer().map(|reader| reader.read(source)))?;
@@ -131,8 +132,14 @@ pub fn step_import_of_design(
     read: StepReadMode,
     saved: &[StepNode],
 ) -> Result<Arc<StepImport>> {
-    by_its_kernel(&source(text, body_index, read, Some(saved), workers))
-        .unwrap_or_else(|| adapter::step_import_of_design(text, workers, body_index, read, saved))
+    // As a new import first: the command that read the file reads it so, and that reading is taken here.
+    match by_its_kernel(&source(text, body_index, read, None, workers)) {
+        None => adapter::step_import_of_design(text, workers, body_index, read, saved),
+        Some(Ok(import)) if body_index.is_none() && import.chose_other_shapes_than(saved) => {
+            by_its_kernel(&source(text, None, read, Some(saved), workers)).unwrap_or(Ok(import))
+        }
+        Some(import) => import,
+    }
 }
 
 /// [`adapter::step_import_shared_with_workers`], by the kernel the work runs on.
@@ -231,12 +238,75 @@ impl StepReading {
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_kernel_api::{BackendId, Vec3};
-    use solidcraft_kernel_probe::{NAME, ProbeKernel};
+    use solidcraft_kernel_api::{BackendError, BackendId, CheckedInRead, Exported, HeldBody, HeldImport, Note, PartShape, StepImporter, Vec3};
+    use solidcraft_kernel_probe::{NAME, ProbeBox, ProbeKernel};
 
     use super::*;
+    use solidcraft_kernel_api::asked::noting;
+
     use crate::held_kernel::{WorkKernel, with};
     use crate::{Body, KernelError, box_solid, sphere, step_export};
+
+    /// The probe with something to say of each body it reads, or without the topology of its bodies.
+    #[derive(Debug)]
+    enum Reads {
+        Noting,
+        NoTopology,
+        OtherShapes,
+    }
+
+    impl HeldKernel for Reads {
+        fn backend(&self) -> BackendId {
+            BackendId(NAME)
+        }
+
+        fn version(&self) -> Option<String> {
+            Some(format!("{self:?}"))
+        }
+
+        fn step_importer(&self) -> Option<&dyn StepImporter> {
+            Some(self)
+        }
+    }
+
+    impl StepImporter for Reads {
+        fn read(&self, source: &StepSource<'_>) -> std::result::Result<HeldImport, BackendError> {
+            let mut import = ProbeKernel.read(source)?.with_bodies(CheckedInRead, |body| {
+                let [min, max] = body.bounds().unwrap();
+                let read = ProbeBox::new(min, max).unwrap().noting(vec![Note { text: "a note".into(), at: vec![] }]);
+                Ok::<_, BackendError>(match self {
+                    Reads::NoTopology => Arc::new(Bare(read)) as Arc<dyn HeldBody>,
+                    _ => Arc::new(read),
+                })
+            })?;
+            if matches!(self, Reads::OtherShapes) {
+                // The file names two shapes of the part. A new import takes this one.
+                let items = import.tree[0].items.clone();
+                import.representations =
+                    vec![PartShape { definition: 1, part: "part".into(), name: String::new(), tessellated: false, used: true, items }];
+                import.description = format!("{:?}", source.kept.map(<[StepNode]>::len));
+            }
+            Ok(import)
+        }
+    }
+
+    /// A body that gives no more than it must.
+    #[derive(Debug)]
+    struct Bare(ProbeBox);
+
+    impl HeldBody for Bare {
+        fn backend(&self) -> BackendId {
+            BackendId(NAME)
+        }
+
+        fn export(&self) -> std::result::Result<Exported, BackendError> {
+            self.0.export()
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
 
     #[derive(Debug)]
     struct NoReader;
@@ -289,6 +359,44 @@ mod tests {
         let mut reading = probe.run(|| StepReading::new(&text)).unwrap();
         assert_eq!((reading.step(), reading.progress()), (false, (1, 1)));
         assert!(Arc::ptr_eq(&there, &reading.finish_shared().unwrap()));
+    }
+
+    /// A command reads a file and the timeline then reads the text its design keeps: that is one reading.
+    /// Only a design that holds other shapes of the file's parts has it read again, by its own tree.
+    #[test]
+    fn the_timeline_takes_the_reading_of_the_command() {
+        let text = exported(&[&a_box(13.5)]);
+        let of_design = |saved: &[StepNode]| step_import_of_design(&text, None, None, StepReadMode::default(), saved).unwrap();
+        let read = |kernel: Reads| {
+            WorkKernel::only(Arc::new(kernel)).run(|| {
+                let command = step_import_shared(&text).unwrap();
+                let (timeline, older) = (of_design(&command.tree), of_design(&[]));
+                (Arc::ptr_eq(&command, &timeline), Arc::ptr_eq(&command, &older), older.description.clone())
+            })
+        };
+        assert_eq!(read(Reads::Noting), (true, true, String::new()), "one shape of each part");
+        assert_eq!(read(Reads::OtherShapes), (true, false, "Some(0)".into()), "a design from before the tree was kept");
+    }
+
+    /// What the kernel says of a body it read reaches the import step also where the reading is a kept one.
+    #[test]
+    fn a_kept_reading_says_again_what_its_kernel_notes() {
+        let text = exported(&[&a_box(14.5)]);
+        let said = WorkKernel::only(Arc::new(Reads::Noting)).run(|| {
+            let (first, notes) = noting(|| step_import_shared(&text).unwrap());
+            let (again, notes_again) = noting(|| step_import_shared(&text).unwrap());
+            assert!(Arc::ptr_eq(&first, &again));
+            [notes, notes_again].map(|notes| notes.into_iter().map(|note| note.text).collect::<Vec<_>>())
+        });
+        assert_eq!(said, [["a note"], ["a note"]]);
+    }
+
+    /// A body whose faces nobody can tell apart does not come in with places in the file by chance.
+    #[test]
+    fn a_body_without_a_topology_is_refused() {
+        let text = exported(&[&a_box(15.5)]);
+        let refused = WorkKernel::only(Arc::new(Reads::NoTopology)).run(|| step_import(&text)).unwrap_err();
+        assert!(refused.to_string().contains("probe doesn't say of each face of Body1"), "{refused}");
     }
 
     #[test]

@@ -30,23 +30,31 @@ fn taken(made: Arc<dyn HeldBody>) -> Body {
 /// numbers the faces.
 ///
 /// # Errors
-/// A body's history does not check, or its faces are not each named once.
+/// A body's history does not check, or its faces are not each named once: also where its kernel gives
+/// no topology to name them by.
 pub fn imported(read: solidcraft_kernel_api::HeldImport) -> Result<crate::StepImport> {
     let mut import = read.with_bodies(crate::ImportChecks::default(), made_from_nothing)?;
     for b in &mut import.bodies {
-        let Some(held) = b.body.held_body() else { continue };
-        let Some(topology) = held.topology().transpose()? else { continue };
+        let unnamed = |kernel: solidcraft_kernel_api::BackendId| {
+            crate::KernelError::Internal(format!("{kernel} doesn't say of each face of {} where it is in the file", b.name))
+        };
+        let Some(held) = b.body.held_body() else { return Err(unnamed(solidcraft_kernel_api::BackendId("a kernel"))) };
+        let topology = held.topology().transpose()?.ok_or_else(|| unnamed(held.backend()))?;
         let listed: std::collections::HashMap<u64, usize> = topology.faces.iter().enumerate().map(|(at, face)| (face.id, at)).collect();
         let all: Vec<usize> = (0..topology.faces.len()).collect();
         let order = b.body.held_face_ids(held.backend().0, &all).map(|ids| ids.iter().filter_map(|id| listed.get(id).copied()).collect::<Vec<_>>());
         let named = b.face_origin.len() == all.len() && b.face_numbers.as_ref().is_none_or(|n| n.len() == all.len());
-        let Some(order) = order.filter(|order| named && order.len() == all.len()) else {
-            return Err(crate::KernelError::Internal(format!("{} doesn't say of each face of {} where it is in the file", held.backend(), b.name)));
-        };
+        let order = order.filter(|order| named && order.len() == all.len()).ok_or_else(|| unnamed(held.backend()))?;
         b.face_origin = order.iter().filter_map(|&at| b.face_origin.get(at).copied()).collect();
         b.face_numbers = b.face_numbers.as_ref().map(|numbers| order.iter().filter_map(|&at| numbers.get(at).copied()).collect());
     }
     Ok(import)
+}
+
+/// What the kernels say of the bodies of `import`, given to the work under way again: a reading that is
+/// kept and taken a second time says it to that work too.
+pub fn noted_again(import: &crate::StepImport) {
+    solidcraft_kernel_api::asked::noted(import.bodies.iter().filter_map(|b| b.body.held_body()).flat_map(|held| held.notes()).collect());
 }
 
 /// A body the registered kernel made from no operands, held, with its history renumbered and
