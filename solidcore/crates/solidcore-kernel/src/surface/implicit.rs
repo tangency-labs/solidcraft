@@ -5549,17 +5549,44 @@ impl AnalyticSupport {
     /// rows, or does not prove to be that cylinder ([`Self::build`], on the form
     /// [`with_straight_rulings`] writes: a sweep's walls come at a raised degree).
     ///
+    /// A cylinder's sweep turns counter-clockwise about its axis, and the axis read off the rows
+    /// runs as the generators do, which can be against the arc: the height interval then comes
+    /// out backwards and nothing is proved. Only then is the same cylinder tried about the
+    /// reversed axis, so a form the first reading proves keeps it.
+    ///
     /// # Errors
     ///
     /// Only an unported path or a stop asked for, from [`Self::build`].
     pub fn short_arc_cylinder(k: &Kernel, form: &BSplineSurface) -> Result<Option<Surface>> {
         let straight = with_straight_rulings(form);
         let form = straight.as_ref().unwrap_or(form);
-        match Self::cylinder_from_rows(form).map(|a| a.build(k, form.copy())) {
-            Some(Ok(cylinder)) => Ok(Some(cylinder)),
-            Some(Err(e)) if e.is_unported_or_cancelled() => Err(e),
-            _ => Ok(None),
+        let Some(read) = Self::cylinder_from_rows(form) else {
+            return Ok(None);
+        };
+        for cylinder in [Some(read), read.about_reversed_axis()]
+            .into_iter()
+            .flatten()
+        {
+            match cylinder.build(k, form.copy()) {
+                Ok(cylinder) => return Ok(Some(cylinder)),
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(_) => {}
+            }
         }
+        Ok(None)
+    }
+
+    /// This cylinder with its axis run the other way: the same points, its angles counted in
+    /// the other direction. `None` for another kind.
+    fn about_reversed_axis(&self) -> Option<Self> {
+        let Self::Cylinder { placement, radius } = *self else {
+            return None;
+        };
+        let (origin, x, y) = placement.canonical();
+        Some(Self::Cylinder {
+            placement: Axis2Placement::from_stored(origin, x, -y),
+            radius,
+        })
     }
 
     /// [`Self::short_arc_cylinder`]'s numbers, not proved.
@@ -6344,6 +6371,85 @@ mod tests {
                         // roundoff at 1e9, but not a displaced foot or a tolerance-sized gap.
                         assert!(foot.success && foot.gap < 1e-6, "{h}, {swap}: {foot:?}");
                     }
+                }
+            }
+        }
+    }
+
+    /// A cylinder of radius 37 and height 19 over 3 degrees, off the origin, is found whichever
+    /// way its arc turns and its generators run, at degree 1 or 3 along them and with u and v
+    /// exchanged. The rows' own reading proves it exactly where the generators run along the
+    /// axis the arc turns counter-clockwise about; the reversed axis takes the rest. Its axis is
+    /// +Z for a counter-clockwise arc and -Z for a clockwise one either way.
+    #[test]
+    fn a_short_cylinder_is_found_with_its_generators_against_its_arc() {
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as Net;
+
+        let k = Kernel::default();
+        let form = |turn: f64, along: f64, degree: usize, swap: bool, off: f64| {
+            let angle = turn * 3.0_f64.to_radians();
+            let arc = [
+                (37.0, 0.0, 1.0),
+                (37.0, 37.0 * det::tan(angle / 2.0), det::cos(angle / 2.0)),
+                (37.0 * det::cos(angle), 37.0 * det::sin(angle), 1.0),
+            ];
+            let rows: Vec<Vec<CPoint>> = (0..=degree)
+                .map(|i| {
+                    let z = 11.0 + along * 19.0 * i as f64 / degree as f64;
+                    arc.iter()
+                        .enumerate()
+                        .map(|(j, &(x, y, w))| {
+                            // the last row's middle point moved alone leaves no cylinder
+                            let dx = if i == degree && j == 1 { off } else { 0.0 };
+                            CPoint::new((41.0 + x + dx) * w, (-23.0 + y) * w, z * w, w)
+                        })
+                        .collect()
+                })
+                .collect();
+            let knots = |p: usize| [vec![0.0; p + 1], vec![1.0; p + 1]].concat();
+            let net = if swap {
+                let across = (0..3)
+                    .map(|j| rows.iter().map(|r| r[j]).collect())
+                    .collect();
+                Net::new(across, 2, degree, knots(2), knots(degree)).unwrap()
+            } else {
+                Net::new(rows, degree, 2, knots(degree), knots(2)).unwrap()
+            };
+            BSplineSurface::from_gw_nurb(&net)
+        };
+        for turn in [-1.0, 1.0] {
+            for along in [-1.0, 1.0] {
+                for (degree, swap) in [(1, false), (1, true), (3, false), (3, true)] {
+                    let case = format!("turn {turn}, along {along}, degree {degree}, swap {swap}");
+                    let source = form(turn, along, degree, swap, 0.0);
+                    let straight = with_straight_rulings(&source);
+                    let rows = straight.as_ref().unwrap_or(&source);
+                    let read = AnalyticSupport::cylinder_from_rows(rows).unwrap();
+                    let proved = read.build(&k, rows.copy()).is_ok();
+                    assert_eq!(proved, turn * along > 0.0, "{case}");
+                    let found = AnalyticSupport::short_arc_cylinder(&k, &source)
+                        .unwrap()
+                        .unwrap_or_else(|| panic!("{case}: no cylinder"));
+                    let Some(AnalyticSupport::Cylinder { placement, radius }) =
+                        AnalyticSupport::of(&found)
+                    else {
+                        panic!("{case}: not a cylinder");
+                    };
+                    assert!((radius - 37.0).abs() < 1e-8, "{case}: {radius}");
+                    assert!(placement.z_axis().dot(Vec3::Z) * turn > 0.0, "{case}");
+                    for u in [0.0, 0.37, 1.0] {
+                        for v in [0.0, 0.63, 1.0] {
+                            let uv = Vec2::new(u, v);
+                            let want = source.evaluate_point(uv).unwrap();
+                            let step = found.convert_uv_from_nurbs_to_step(&k, uv).unwrap();
+                            let is = found.evaluate_step_point(&k, step).unwrap();
+                            assert!(is.distance(want) < 1e-9, "{case}: {is:?}, want {want:?}");
+                        }
+                    }
+                    let deformed = form(turn, along, degree, swap, 0.01);
+                    let named = AnalyticSupport::short_arc_cylinder(&k, &deformed).unwrap();
+                    assert!(named.is_none(), "{case}: deformed");
                 }
             }
         }
