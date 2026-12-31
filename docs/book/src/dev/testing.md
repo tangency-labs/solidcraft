@@ -8,7 +8,8 @@ shared crate on its own only when the change can affect it, without running its 
 (the workspace's test run runs them; `cargo xtask shared` runs them on their own).
 
 It does not lint or test the kernel's own workspace, `solidcore/`. When you change code there, also
-run `cargo xtask fast` (below), or the commands in solidcore/AGENTS.md §4.
+run `cargo xtask fast` (below). A kernel change also needs the comparison with `main`'s results that
+solidcore/AGENTS.md §4 asks for, which `cargo xtask fast` does not make.
 
 It numbers each step as it starts and times it as it ends (`ci: [7/17] clippy -D warnings: ok in
 3m12s`), counting only the steps this run makes, and a failure names its step.
