@@ -581,11 +581,12 @@ load servers you configured for them:
   - A picture file the answer names (`![caption](/path/to/picture.png)`, or a link to a picture
     file) shows under its caption, in headings and tables too. The path must be absolute and on this
     computer: a picture on the web shows as a link and is never fetched, and an address of another
-    computer (`//host/…`) is never opened. A network drive that is mounted here is read like a local
-    folder. On Windows a drive or a link that leads to a network share counts as that share: only an
+    computer (`//host/…`) is never opened. On macOS and Linux a mounted network drive is read like a
+    local folder. On Windows a drive that leads to a network share counts as that share: only an
     allowed folder there, or a file you sent, is read without asking, as for the agent's commands
-    ([mcp.md](mcp.md)). A picture elsewhere on a share that a call links to isn't read. A path with
-    `%20` in it is tried as written, then with a space.
+    ([mcp.md](mcp.md)). A picture elsewhere on a share that a call links to isn't read. A link in a
+    folder that leads to a share elsewhere isn't followed, because Windows would sign in there: its
+    picture can't be read. A path with `%20` in it is tried as written, then with a space.
   - A file an answer names is drawn by itself only where the agent may read without asking you. The
     agent is the one running in the chat; while none runs, the one that ran in it last. For a
     coding agent that is the chat's working folder, your **Allowed folders** (unless your

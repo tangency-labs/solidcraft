@@ -363,17 +363,21 @@ pub(super) fn decode_picture(bytes: &[u8]) -> Option<egui::ColorImage> {
 /// The bytes of a picture file a tool's result links, reduced when they are too big to keep. One
 /// that turns out to be on a network share is read only in `folders`.
 fn read_linked(path: &str, folders: &[PathBuf]) -> Option<Vec<u8>> {
-    let scope = OnceLock::new();
+    let held = OnceLock::new();
+    let scope = || held.get_or_init(|| scope_of(folders));
     let bytes = markdown::readings(path).find_map(|path| {
-        let real = std::fs::canonicalize(path).ok()?;
-        let refused = in_named_share(&real, || scope.get_or_init(|| scope_of(folders))) == Some(false);
-        if refused { None } else { attach::read_picture_file(&real) }
+        let real = resolved(&path, scope)?;
+        if in_named_share(&real, scope) == Some(false) { None } else { attach::read_picture_file(&real) }
     })?;
     if bytes.len() <= MAX_PICTURE_BYTES { Some(bytes) } else { attach::reduced(&decode_picture(&bytes)?) }
 }
 
 /// The bytes of the file at the resolved path `real`; none once a link there leads elsewhere.
 fn read_resolved(real: &Path) -> Option<Vec<u8>> {
+    let path = real.to_string_lossy();
+    if vfs::remote(&path).is_none() && vfs::network_host(&path).is_some() {
+        return None;
+    }
     if std::fs::canonicalize(real).ok()? == real { attach::read_picture_file(real) } else { None }
 }
 
@@ -614,6 +618,17 @@ fn scope_of(folders: &[PathBuf]) -> vfs::PathScope {
     vfs::PathScope::of_agent(own.into_iter().chain(temp), named)
 }
 
+/// `path` with its links resolved, where [`follows`] lets them be.
+fn resolved<'a>(path: &str, scope: impl FnOnce() -> &'a vfs::PathScope) -> Option<PathBuf> {
+    if follows(path, scope) { std::fs::canonicalize(path).ok() } else { None }
+}
+
+/// Whether the links on the way to `path` may be followed: not to a network share outside the
+/// folders of `scope`, since Windows signs in there to resolve one.
+fn follows<'a>(path: &str, scope: impl FnOnce() -> &'a vfs::PathScope) -> bool {
+    vfs::network_host(path).is_none() || scope().check(path).is_ok()
+}
+
 /// Whether the resolved path `real` lies in a folder of `scope`, when it is on a network share;
 /// `None` for a file on this computer.
 fn in_named_share<'a>(real: &Path, scope: impl FnOnce() -> &'a vfs::PathScope) -> Option<bool> {
@@ -630,8 +645,8 @@ struct Unasked {
 
 impl Unasked {
     fn look_for(&self, path: &str, note: &str) -> Option<Found> {
-        let real = markdown::readings(path).find_map(|path| std::fs::canonicalize(path).ok())?;
         let scope = self.scope.get_or_init(|| scope_of(&self.folders));
+        let real = markdown::readings(path).find_map(|path| resolved(&path, || scope))?;
         let unasked = drawn_unasked(&real, scope.roots(), &self.asked) || in_named_share(&real, || scope) == Some(true);
         Some(if unasked { Found::Picture(Picture::named(&real, path, note)) } else { Found::Asks(real) })
     }
@@ -669,13 +684,36 @@ mod tests {
     /// counts, as for the agent's commands.
     #[test]
     fn a_file_on_a_network_share_is_read_only_in_a_named_folder() {
-        let scope = scope_of(&[std::env::temp_dir()]);
-        for shared in [r"\\?\UNC\nas\private\a.png", r"\\nas\private\a.png"] {
+        let folder = std::env::temp_dir().join(format!("sc-share-rule-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let scope = scope_of(std::slice::from_ref(&folder));
+        for shared in [r"\\?\UNC\nas\private\a.png", r"\\nas\private\a.png", "/??/UNC/nas/private/a.png"] {
             assert_eq!(in_named_share(Path::new(shared), || &scope), Some(false), "{shared}");
+            assert!(!follows(shared, || &scope), "{shared}");
         }
-        let local = std::fs::canonicalize(std::env::temp_dir()).unwrap().join("a.png");
+        let local = std::fs::canonicalize(&folder).unwrap().join("a.png");
         assert_eq!(in_named_share(&local, || panic!("a file on this computer needs no folder")), None);
+        assert!(follows(&local.to_string_lossy(), || panic!("a file on this computer needs no folder")));
         assert!(drawn_unasked(&local, scope.roots(), &HashSet::new()));
+        std::fs::remove_dir(&folder).unwrap();
+    }
+
+    /// A link says where it leads: one to a share nobody named is refused before that server is asked.
+    #[cfg(windows)]
+    #[test]
+    fn a_link_to_a_network_share_is_not_followed() {
+        let folder = std::env::temp_dir().join(format!("sc-share-link-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let link = folder.join("far");
+        if std::os::windows::fs::symlink_dir(r"\\localhost\solidcraft-test-no-such-share", &link).is_err() {
+            eprintln!("skipped: this account may not make symbolic links");
+            return;
+        }
+        let scope = scope_of(std::slice::from_ref(&folder));
+        assert!(!follows(&link.join("a.png").to_string_lossy(), || &scope));
+        assert!(follows(&folder.join("a.png").to_string_lossy(), || &scope));
+        std::fs::remove_dir(&link).unwrap();
+        std::fs::remove_dir(&folder).unwrap();
     }
 
     #[test]
