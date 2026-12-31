@@ -2635,6 +2635,29 @@ fn a_3d_line_end_held_to_a_corner_on_the_plane_follows_it_off_the_plane() {
     }
 }
 
+/// #45704: Repair Link to a corner on the sketch plane keeps the point in space, and with it the
+/// constraint that names it.
+#[test]
+fn a_corner_in_space_repaired_to_one_on_the_plane_keeps_its_constraint() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 36, "width": 22, "height": 14}));
+    sketch_3d_on_xy(&mut s);
+    let sketch = s.active_sketch.unwrap();
+    let line = run(&mut s, "sketch.line3d", json!({"points": [[45, 30, 20], [60, 35, 33]]}))["curves"][0].as_str().unwrap().to_string();
+    let corner = json!({"body": "Body1", "vertex": [36, 22, 14]});
+    run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{line}.start"), "b": corner}));
+    let link = {
+        let state = s.model.state();
+        let sk = &state.sketch(sketch).unwrap().sketch;
+        assert_eq!(sk.links.len(), 1);
+        sk.links[0].id.clone()
+    };
+    let r = run(&mut s, "sketch.repair_link", json!({"link": link, "ref": {"body": "Body1", "vertex": [36, 22, 0]}}));
+    assert_eq!(r["points"], json!([]), "no flat point: {r}");
+    run(&mut s, "sketch.finish", json!({}));
+    near(solved_fit(&s, sketch, &line, 0), Vec3::new(36.0, 22.0, 0.0));
+}
+
 /// #45704: Symmetry in 3D takes a corner where it is in space as well.
 #[test]
 fn symmetry_3d_mirrors_a_point_from_a_corner_in_space() {

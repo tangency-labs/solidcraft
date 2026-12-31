@@ -1468,6 +1468,26 @@ pub(super) fn add_link(
     add_link_noting_cut(s, doc, id, sk, kind, src, placement).map(|(link, _)| link)
 }
 
+/// [`add_link`]; with `in_space`, a point on the sketch plane is a point in 3D space too
+/// ([`point_in_space`]).
+pub(super) fn add_link_in_space(
+    s: &Session,
+    doc: &Document,
+    id: u64,
+    sk: &mut Sketch,
+    kind: LinkKind,
+    src: LinkSource,
+    placement: Option<LinkPlacement>,
+    in_space: bool,
+) -> Result<String> {
+    match add_link_unless_present(s, doc, id, sk, kind, src, placement, false, in_space)? {
+        Added::Link(link, _) => Ok(link),
+        // Only with `skip_present`.
+        Added::Present(_) => Ok(String::new()),
+        Added::NoTrace(e) => Err(e),
+    }
+}
+
 /// [`add_link`], and whether a projection continued past its face's edge stopped short of the
 /// curve's end (`solidcraft_doc::project::Resolved::cut_at_edge`).
 pub(super) fn add_link_noting_cut(
@@ -1903,12 +1923,7 @@ fn project_ref(s: &Session, doc: &Document, id: u64, sk: &mut Sketch, v: &Value,
         }) {
         existing.id.clone()
     } else {
-        match add_link_unless_present(s, doc, id, sk, kind, src, placement, false, in_space).map_err(|e| bad(cmd, format!("{what}: {e}")))? {
-            Added::Link(link, _) => link,
-            // Only with `skip_present`.
-            Added::Present(_) => String::new(),
-            Added::NoTrace(e) => return Err(bad(cmd, format!("{what}: {e}"))),
-        }
+        add_link_in_space(s, doc, id, sk, kind, src, placement, in_space).map_err(|e| bad(cmd, format!("{what}: {e}")))?
     };
     if kind == LinkKind::Include
         && let Some(wire) = sk.link_wires(&link).first().and_then(|wire| sk.wires.get(*wire))
