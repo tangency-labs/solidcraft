@@ -1363,6 +1363,8 @@ fn check_turned_foot_parts([below, above]: &[(&str, Body); 2], up: f64, case: &s
 /// line's (1, 5). The face's plane crosses z = 0 in that straight line, which goes on past (4, 0)
 /// beside the foot and ends in nothing on the edge to the raised corner. It was imprinted beside
 /// the foot, and the split was refused: "no radial sector of the edge takes the new edge use".
+/// (1, 4.99) is `up` / 2000 off the plane of the other facet, so the two are one face for an `up`
+/// under 2e-4.
 ///
 /// The part below is the slab, 20 x 20 x 10. The part above is the tower and the wedge under the
 /// three facets at the raised corner. The tower's foot has the area 54.96 (shoelace), so it holds
@@ -1393,7 +1395,7 @@ fn a_faceted_body_splits_beside_a_foot_that_turns_by_a_hair() {
             [[0.8, 0.6, 0.0], [-0.6, 0.8, 0.0], Z],
         ),
     ];
-    for up in [3e-5, 5e-5, 1e-4, 2e-4, -5e-5, -2e-4] {
+    for up in [3e-5, 5e-5, 1e-4, 1.5e-4, -5e-5, -1.5e-4] {
         for (place, origin, axes) in places {
             let case = format!("{up:e} up, {place}");
             let (points, triangles) = slab_and_turned_foot(up);
