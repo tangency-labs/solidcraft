@@ -1039,7 +1039,7 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
         }
         "export_step_options" => {
             let pmi = step_pmi_default(app);
-            export_options(app, "step", crate::dialogs::Kind::StepExport { named_selections: false, pmi, edition: 0, sketch_curves: false });
+            export_options(app, "step", crate::dialogs::Kind::StepExport { named_selections: false, pmi, edition: 0, unit: 0, sketch_curves: false });
         }
         "export_iges_options" => export_options(app, "igs", crate::dialogs::Kind::IgesExport { sketch_curves: false }),
         "export_iges" => FileAction::Export("igs").run(app),
@@ -1357,6 +1357,8 @@ pub(crate) struct StepOptions {
     pmi: bool,
     /// An index into [`STEP_EDITIONS`].
     edition: usize,
+    /// An index into `LengthUnit::ALL`.
+    unit: usize,
     /// File › Export › Visible bodies only (#26619).
     visible_only: bool,
     instance_suffix: bool,
@@ -1365,9 +1367,9 @@ pub(crate) struct StepOptions {
 
 impl StepOptions {
     /// The dialog's choices with the preferences every STEP export follows.
-    pub(crate) fn of(app: &SolveApp, named_selections: bool, pmi: bool, edition: usize, sketch_curves: bool) -> Self {
+    pub(crate) fn of(app: &SolveApp, named_selections: bool, pmi: bool, edition: usize, unit: usize, sketch_curves: bool) -> Self {
         let (visible_only, instance_suffix) = (app.preferences.export_visible_only, app.preferences.step_export_instance_suffix);
-        Self { named_selections, pmi, edition, visible_only, instance_suffix, sketch_curves }
+        Self { named_selections, pmi, edition, unit, visible_only, instance_suffix, sketch_curves }
     }
 
     /// `file.export_step`'s parameters for the design of `session`, without the path.
@@ -1375,6 +1377,9 @@ impl StepOptions {
         let mut params = json!({"instance_suffix": self.instance_suffix});
         if let Some(edition) = STEP_EDITIONS.get(self.edition).filter(|_| self.edition > 0) {
             params["ap242_edition"] = json!(edition);
+        }
+        if let Some(unit) = solidcraft_kernel::LengthUnit::ALL.get(self.unit).filter(|_| self.unit > 0) {
+            params["units"] = json!(unit.symbol());
         }
         if self.sketch_curves {
             params["sketch_curves"] = json!(true);
@@ -1411,16 +1416,17 @@ fn export_options(app: &mut SolveApp, ext: &'static str, kind: crate::dialogs::K
 }
 
 /// Only SolidCraft's STEP writer supports named faces and GD&T, both in a flat file, a later
-/// AP242 `edition` (an index into [`STEP_EDITIONS`]) and the curves of sketches. Leave the user's
-/// usual writer and assembly structure alone when the options are as they start.
-pub(crate) fn export_step(app: &mut SolveApp, named_selections: bool, pmi: bool, edition: usize, sketch_curves: bool) {
-    if !named_selections && !pmi && edition == 0 && !sketch_curves {
+/// AP242 `edition` (an index into [`STEP_EDITIONS`]), another length `unit` (an index into
+/// `LengthUnit::ALL`, millimetres first) and the curves of sketches. Leave the user's usual writer
+/// and assembly structure alone when the options are as they start.
+pub(crate) fn export_step(app: &mut SolveApp, named_selections: bool, pmi: bool, edition: usize, unit: usize, sketch_curves: bool) {
+    if !named_selections && !pmi && edition == 0 && unit == 0 && !sketch_curves {
         return export_as(app, "step", None);
     }
     let name = export_filename(app, "step");
     app.pick_save(&name, &["step"], move |app, path| {
         if let Some(path) = path {
-            let params = StepOptions::of(app, named_selections, pmi, edition, sketch_curves).params(&app.session);
+            let params = StepOptions::of(app, named_selections, pmi, edition, unit, sketch_curves).params(&app.session);
             crate::file_load::export_command(app, &path, "file.export_step", params, true, crate::file_load::ExportReport::File);
         }
     });
@@ -4943,6 +4949,41 @@ mod header_report_tests {
         ] {
             let text = export(&mut h, "export_step_options", Some(edition));
             assert!(text.contains(declared) && text.contains("MANIFOLD_SOLID_BREP("), "{edition}: {text}");
+        }
+    }
+
+    /// #34015: STEP options › Length unit: as it starts the file is the one the plain STEP… row
+    /// writes; another unit is what the file is then written in, with the box the same size.
+    #[test]
+    fn step_options_choose_the_length_unit_of_the_file() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let path = h.dir.join("block.step");
+        let chosen = path.to_string_lossy().into_owned();
+        h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(chosen.clone())))));
+        h.app.run("solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Block"})).unwrap();
+        run_file_row(&mut h.app, "file.export_step");
+        h.settle();
+        let plain = std::fs::read_to_string(&path).unwrap();
+        for unit in [None, Some("cm"), Some("m"), Some("in"), Some("ft")] {
+            run_file_row(&mut h.app, "export_step_options");
+            h.frames(3);
+            if let Some(unit) = unit {
+                h.step(&json!({"click":{"handle":"dialog:step:unit"}})).unwrap();
+                h.frames(2);
+                h.step(&json!({"click":{"handle":format!("dialog:Length unit:step_export.unit_{unit}")}})).unwrap();
+                h.frames(2);
+            }
+            h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+            h.frames(3);
+            h.settle();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(text == plain, unit.is_none(), "{unit:?}");
+            assert_eq!(text.contains("CONVERSION_BASED_UNIT('INCH'"), unit == Some("in"));
+            assert_eq!(text.contains("CONVERSION_BASED_UNIT('FOOT'"), unit == Some("ft"));
+            let read = solidcraft_kernel::step_import(&text).unwrap();
+            let volume = solidcraft_kernel::measure(&read.bodies[0].body).unwrap().volume;
+            assert!((volume - 12_000.0).abs() < 1e-3, "{unit:?}: {volume}");
         }
     }
 

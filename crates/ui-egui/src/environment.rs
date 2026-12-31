@@ -165,7 +165,7 @@ impl ContextualEnvironment for Sketch {
     }
 
     fn context(&self, app: &SolveApp) -> Option<String> {
-        crate::workspace::focused_sketch(app).filter(|_| !crate::sketch3d::planeless(app)).map(|id| format!("sketch:{id}"))
+        crate::workspace::focused_sketch(app).filter(|_| !crate::sketch3d::no_plane_chosen(app)).map(|id| format!("sketch:{id}"))
     }
 
     /// The 3D Brush's own ink sketch keeps the Annotate tab it is on (owner 2026-12-07: the brush
@@ -175,7 +175,7 @@ impl ContextualEnvironment for Sketch {
     }
 
     fn tab_kept(&self, app: &SolveApp) -> bool {
-        app.preferences.sketch_tab_always && !(crate::workspace::focused_sketch(app).is_some() && crate::sketch3d::planeless(app))
+        app.preferences.sketch_tab_always && !(crate::workspace::focused_sketch(app).is_some() && crate::sketch3d::no_plane_chosen(app))
     }
 
     fn edits(&self, kind: &FeatureKind) -> bool {

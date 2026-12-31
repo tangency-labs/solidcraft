@@ -132,6 +132,14 @@ impl DrawPlane {
     }
 }
 
+/// Whether the sketch being edited is a 3D sketch nobody chose a plane for: the plane it is stored
+/// on is only where it rests, so nothing should be named after it or aimed along it.
+pub(crate) fn no_plane_chosen(app: &SolveApp) -> bool {
+    let Some(sketch) = app.session.active_sketch else { return false };
+    let st = crate::open_meshing::session_world(&app.session);
+    st.sketch(sketch).is_some_and(|ss| ss.sketch.view.three_d && ss.sketch.view.no_plane_chosen)
+}
+
 /// The command whose tool `id` runs as. A sketch started by 3D Sketch opens with 3D Line in it, so
 /// Line there, from the ribbon, a menu or a key, is that tool again, with its drawing plane (#37399).
 /// A sketch on a picked plane keeps Line as it is, also with 3D Sketch on.
@@ -139,14 +147,7 @@ pub(crate) fn tool_command<'a>(app: &SolveApp, id: &'a str) -> &'a str {
     if id != "sketch.line" {
         return id;
     }
-    if planeless(app) { LINE3D } else { id }
-}
-
-/// Is the sketch being edited one started by 3D Sketch, so on a plane nobody picked?
-pub(crate) fn planeless(app: &SolveApp) -> bool {
-    let Some(sketch) = app.session.active_sketch else { return false };
-    let st = crate::open_meshing::session_world(&app.session);
-    st.sketch(sketch).is_some_and(|ss| ss.sketch.view.three_d && ss.sketch.view.no_plane_chosen)
+    if no_plane_chosen(app) { LINE3D } else { id }
 }
 
 /// Whether `tool` draws only on a sketch plane (Rectangle, Circle, Slot, ...) and the sketch being
@@ -156,7 +157,7 @@ pub(crate) fn needs_a_plane(app: &SolveApp, tool: &Tool) -> bool {
     let draws = matches!(tool.kind, crate::tools::Kind::Draw(_))
         || crate::sketch_tools::is_drawing_tool(tool.cmd)
         || matches!(tool.cmd, "sketch.circle.two_tangent" | "sketch.circle.three_tangent");
-    draws && !takes(tool.cmd) && !lifts(tool.cmd) && tool.cmd != BLEND && planeless(app)
+    draws && !takes(tool.cmd) && !lifts(tool.cmd) && tool.cmd != BLEND && no_plane_chosen(app)
 }
 
 /// The drawing plane of `cmd`'s tool in a sketch whose plane has the unit normal `normal`: Tab's
