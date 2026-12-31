@@ -837,6 +837,151 @@ fn a_torus_cut_a_hair_beside_its_axis_keeps_the_half_less_the_slab() {
     one_valid_solid_measuring(&cut, want, 1e-9);
 }
 
+/// #43946: a torus of radii 10 and 3 about z, and a slab whose bottom face is tilted `tilt` rad
+/// about y (one way or the other, `turn`) and lies `depth` inside the torus at its highest point
+/// in that direction. The cut takes that cap off and the common part is the cap, with the volume
+/// of [`torus_cap_volume`]. Turned -1, the cap lies across the torus's seam, and the loop the
+/// face cuts in it is two edges between two vertices on the seam, each with its middle at an end
+/// of the loop, where the face and the torus run within the tolerance of each other: a cap 0.0001
+/// deep under a face tilted 0.0001 rad (9 long, 0.05 wide, 1.728e-5) left the torus whole, as did
+/// one under a face tilted 0.01 rad; 0.001 deep at 0.01 rad the common part was refused. A level
+/// face, 0.001 deep at 0.0001 rad, and turned 1 at 0.0001 rad were cut right before and are
+/// kept beside them. Not covered: turned 1 at 0.01 rad, the loop (0.9 or 2.8 long) lies inside
+/// the torus's face, and the intersection of the two surfaces does not find it.
+#[test]
+fn a_tilted_slab_cuts_a_thin_cap_off_the_top_of_a_torus() {
+    all_fixes();
+    let cases = [
+        (0.0, 1e-4, 1.0),
+        (0.0, 1e-4, -1.0),
+        (1e-4, 1e-3, 1.0),
+        (1e-4, 1e-3, -1.0),
+        (1e-4, 1e-4, 1.0),
+        (1e-4, 1e-4, -1.0),
+        (0.01, 1e-4, -1.0),
+        (0.01, 1e-3, -1.0),
+    ];
+    let failures: Vec<String> = cases
+        .into_iter()
+        .filter_map(|(tilt, depth, turn)| {
+            torus_cap_cut(tilt, depth, turn)
+                .err()
+                .map(|e| format!("tilt {tilt} turned {turn}, depth {depth}: {e}"))
+        })
+        .collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The cut and the common part of [`a_tilted_slab_cuts_a_thin_cap_off_the_top_of_a_torus`],
+/// the slab turned about y by `turn` times `tilt` (either way gives the same cap, the torus being
+/// symmetric about the yz plane): each one valid solid, the common part the cap, the cut the
+/// torus less it.
+#[allow(clippy::disallowed_methods)] // the test's operands and closed form, not ops computing geometry
+fn torus_cap_cut(tilt: f64, depth: f64, turn: f64) -> Result<(), String> {
+    let (big, small) = (10.0, 3.0);
+    let (s, c) = det::sin_cos(tilt);
+    let level = big * s + small - depth;
+    let s_turned = turn * s;
+    let slab = || {
+        let b = make_box([-20.0, -20.0, level], [40.0, 40.0, 10.0]).unwrap();
+        b.transform(&[
+            [c, 0.0, s_turned, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [-s_turned, 0.0, c, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+        b
+    };
+    let torus = || solidcore_ops::make_torus([0.0; 3], big, small).unwrap();
+    let cap = torus_cap_volume(big, small, tilt, level);
+    let whole = 2.0 * PI * PI * big * small * small;
+    for (op, want) in [
+        (BooleanOp::Subtract, whole - cap),
+        (BooleanOp::Intersect, cap),
+    ] {
+        let r = match boolean(torus(), slab(), op) {
+            Ok(Some(r)) => r,
+            Ok(None) => return Err(format!("{op:?}: empty, want {want}")),
+            Err(e) => return Err(format!("{op:?}: {e:?}")),
+        };
+        let report = r.check(CheckLevel::All).unwrap();
+        if !report.is_valid() {
+            return Err(format!("{op:?}: invalid:\n{}", report.text));
+        }
+        let (solids, got) = (r.solid_count().unwrap(), r.volume(1e-11).unwrap());
+        // within a thousandth of the cap, which is all the cut takes off
+        if solids != 1 || (got - want).abs() > 1e-3 * cap {
+            return Err(format!(
+                "{op:?}: {solids} solids, volume {got}, want {want} (cap {cap})"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The volume of the torus of radii `big` and `small` about z, centred on the origin, beyond
+/// the plane `n . x = level`, `n = (sin tilt, 0, cos tilt)`. At the angle `t` about z the plane
+/// meets the tube's disc (centre `(big, 0)` in the half-plane's `(ρ, z)`) in the line
+/// `sin tilt cos t ρ + cos tilt z = level`, which cuts off a circular segment, its distance
+/// from the disc's centre `h`: area `r² acos(h / r) − h √(r² − h²)`, centroid
+/// `2 (r² − h²)^{3/2} / (3 area)` from the centre along the line's normal. By Pappus the
+/// slice's volume is its area times the centroid's `ρ`, integrated over `t` (Simpson, on the
+/// angles where `h < r`).
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn torus_cap_volume(big: f64, small: f64, tilt: f64, level: f64) -> f64 {
+    let (s, c) = det::sin_cos(tilt);
+    // the slice at the angle t: the segment's area times its centroid's distance from z
+    let slice = |t: f64| {
+        let (a, b) = (s * det::cos(t), c);
+        let l = det::sqrt(a * a + b * b);
+        let h = (level - a * big) / l;
+        if h >= small {
+            return 0.0;
+        }
+        let w = det::sqrt(small * small - h * h);
+        let area = small * small * det::acos(h / small) - h * w;
+        let centroid = 2.0 * w * w * w / (3.0 * area);
+        area * (big + a / l * centroid)
+    };
+    // the angles where the plane reaches into the tube: |t| up to where h = r (all of them for
+    // a level plane), found by bisection on h, which grows with |t| over [0, π]
+    let reach = |t: f64| {
+        let (a, b) = (s * det::cos(t), c);
+        (level - a * big) / det::sqrt(a * a + b * b) < small
+    };
+    let end = if reach(PI) {
+        PI
+    } else {
+        let (mut lo, mut hi) = (0.0, PI);
+        for _ in 0..200 {
+            let m = 0.5 * (lo + hi);
+            if reach(m) {
+                lo = m;
+            } else {
+                hi = m;
+            }
+        }
+        hi
+    };
+    // Simpson over [-end, end], in t = end sin(u) so the square-root ends are smooth
+    let n = 20_000_u32;
+    let du = PI / f64::from(n);
+    let mut sum = 0.0;
+    for i in 0..=n {
+        let u = -0.5 * PI + f64::from(i) * du;
+        let weight = if i == 0 || i == n {
+            1.0
+        } else if i % 2 == 1 {
+            4.0
+        } else {
+            2.0
+        };
+        sum += weight * slice(end * det::sin(u)) * end * det::cos(u);
+    }
+    sum * du / 3.0
+}
+
 /// Two 2° wedges of a ring (radii 4 to 10, 4 high) grooved by a whole turn of a torus (radii
 /// 7 and 1, its centre circle in the top face), the second the first's mirror image in the
 /// plane at 2°, both through their records: they meet in that plane only, and their union is
@@ -1660,6 +1805,67 @@ fn a_cylinder_sunk_a_hair_into_a_flat_face_joins_it() {
             );
             assert_eq!(u.solid_count().unwrap(), solids, "d {d} fixes {fixes}");
             assert!(u.to_record().is_ok(), "d {d} fixes {fixes}");
+        }
+    }
+}
+
+/// tangency-labs/solidcraft#39797: a cylinder (radius 3) or a 4 x 4 box standing a gap `g` above
+/// the middle of a larger flat face, or a cylinder above one of its own radius. Parallel planes
+/// within the coincidence rule (the larger zone tolerance, 1e-5) are one place, so up to there
+/// the union is one solid; the faces were compared at half of that, and from 5e-6 the union left
+/// two. The gap may be filled or not: the volume lies between the two solids' sum `v` and
+/// `v` + `g` times the contact's area. Past the tolerance sum (2e-5) the two stay apart.
+#[test]
+fn flat_faces_apart_by_up_to_the_tolerance_join_whatever_their_outline() {
+    all_fixes();
+    let cylinder = |z: f64, h: f64| solidcore_ops::make_cylinder([0.0, 0.0, z], 3.0, h).unwrap();
+    let block = || make_box([-5.0, -5.0, 0.0], [10.0, 10.0, 10.0]).unwrap();
+    let (disc, square) = (PI * 9.0, 16.0);
+    for (g, solids) in [
+        (0.0, 1),
+        (5e-6, 1),
+        (5.5e-6, 1),
+        (7e-6, 1),
+        (9.9e-6, 1),
+        (1e-5, 1),
+        (2.1e-5, 2),
+    ] {
+        let z = 10.0 + g;
+        let cases = [
+            (
+                "equal cylinders",
+                cylinder(0.0, 10.0),
+                cylinder(z, 5.0),
+                disc,
+                disc * 15.0,
+            ),
+            (
+                "cylinder on a block",
+                block(),
+                cylinder(z, 5.0),
+                disc,
+                1000.0 + disc * 5.0,
+            ),
+            (
+                "box on a block",
+                block(),
+                make_box([-2.0, -2.0, z], [4.0, 4.0, 5.0]).unwrap(),
+                square,
+                1000.0 + square * 5.0,
+            ),
+        ];
+        for (what, a, b, area, v) in cases {
+            let u = boolean(a, b, BooleanOp::Union)
+                .unwrap_or_else(|e| panic!("{what}, gap {g}: {e:?}"))
+                .unwrap();
+            let report = u.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{what}, gap {g}: {}", report.text);
+            assert_eq!(u.solid_count().unwrap(), solids, "{what}, gap {g}");
+            let (got, rounding) = (volume(&u), 1e-9 * v);
+            assert!(
+                got >= v - rounding && got <= v + g * area + rounding,
+                "{what}, gap {g}: {got}, at least {v}"
+            );
         }
     }
 }
@@ -9440,6 +9646,175 @@ fn a_rod_with_a_split_wall_stands_clear_of_a_narrow_part_of_a_hole() {
             };
             if count != solids || off.abs() > 1e-9 * want {
                 wrong.push(format!("{name}: {count} solids, {off:e} off {want}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// tangency-labs/solidcraft#34750: a plain pin standing g clear of a plate's hole all round, past
+/// the coincidence tolerance (1e-5) and within 2e-5. Its two ends are circles g from the hole's
+/// wall, and the hole's are as near the pin's. They were drawn there, and the pin was refused or
+/// taken for part of the plate. Nothing is in both, a cut takes nothing and a union is two
+/// solids, whether the pin stands through the plate, ends in it or ends flush with it.
+#[test]
+fn a_plain_pin_stands_clear_in_its_hole() {
+    all_fixes();
+    session::set_thread_certify(false);
+    let turn = solidcore_ops::affine::rotation([0.0; 3], [1.0, 2.0, 3.0], 0.7).unwrap();
+    let mut wrong = Vec::new();
+    // the pin's radius, its gap, its two ends, the plate's thickness, and where its wall is split
+    for (r, g, [low, high], thick, split, turned) in [
+        (5.0, 1.05e-5, [-3.0, 22.0], 10.0, None, false),
+        (5.0, 1.05e-5, [-3.0, 22.0], 10.0, Some(16.0), false),
+        (8.0, 1.2e-5, [-3.0, 7.0], 10.0, Some(-0.856), false),
+        (8.0, 1.92e-5, [4.0, 14.0], 20.0, None, false),
+        (3.0, 1.13e-5, [2.0, 7.0], 10.0, None, true),
+        (8.0, 1.56e-5, [2.0, 13.4], 10.0, None, true),
+        (20.0, 1.1e-5, [0.0, 5.0], 5.0, None, true),
+        (3.0, 1.82e-5, [-7.0, 27.3], 20.0, None, true),
+    ] {
+        let hole: f64 = r + g;
+        let pin_volume = PI * r * r * (high - low);
+        let plate_volume = PI * (3.0 * r - hole) * (3.0 * r + hole) * thick;
+        let between = |radius: f64, low: f64, high: f64| {
+            solidcore_ops::make_cylinder([0.0, 0.0, low], radius, high - low).unwrap()
+        };
+        let operands = || {
+            let drill = between(hole, -thick, 2.0 * thick);
+            let plate = boolean(between(3.0 * r, 0.0, thick), drill, BooleanOp::Subtract);
+            let plate = plate.unwrap().unwrap();
+            let pin = between(r, low, high);
+            let pin = match split {
+                Some(at) => walls_split_at(&pin, at),
+                None => pin,
+            };
+            if turned {
+                plate.transform(&turn).unwrap();
+                pin.transform(&turn).unwrap();
+            }
+            (pin, plate)
+        };
+        for (what, op, plate_first, solids, want) in [
+            ("both", BooleanOp::Intersect, false, 0, 0.0),
+            ("both, plate first", BooleanOp::Intersect, true, 0, 0.0),
+            ("pin less plate", BooleanOp::Subtract, false, 1, pin_volume),
+            ("plate less pin", BooleanOp::Subtract, true, 1, plate_volume),
+            (
+                "union",
+                BooleanOp::Union,
+                false,
+                2,
+                pin_volume + plate_volume,
+            ),
+        ] {
+            let name = format!("r {r} g {g:e} {low} to {high} split {split:?} {what}");
+            let (pin, plate) = operands();
+            let (first, second) = if plate_first {
+                (plate, pin)
+            } else {
+                (pin, plate)
+            };
+            let (count, off) = match boolean(first, second, op) {
+                Ok(None) => (0, -want),
+                Ok(Some(got)) => {
+                    let report = got.check(CheckLevel::All).unwrap();
+                    if !report.is_valid() {
+                        wrong.push(format!("{name}: {}", report.text));
+                    }
+                    (got.solid_count().unwrap(), volume(&got) - want)
+                }
+                Err(e) => {
+                    wrong.push(format!("{name}: {e:?}"));
+                    continue;
+                }
+            };
+            if count != solids || off.abs() > 1e-10 * want {
+                wrong.push(format!("{name}: {count} solids, {off:e} off {want}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// tangency-labs/solidcraft#34750: a plain pin g too thick for its hole, g past the coincidence
+/// tolerance (1e-5) and within 2e-5: the other side of [`a_plain_pin_stands_clear_in_its_hole`].
+/// The two share a ring as thin as g and as tall as they stand together, π (r² − (r − g)²) h.
+/// The operations were refused. The ring's volume is read to 1e-5 of itself, the rest to 1e-10.
+#[test]
+fn a_plain_pin_a_hair_too_thick_for_its_hole_shares_a_ring_with_it() {
+    all_fixes();
+    session::set_thread_certify(false);
+    let turn = solidcore_ops::affine::rotation([0.0; 3], [1.0, 2.0, 3.0], 0.7).unwrap();
+    let mut wrong = Vec::new();
+    // the pin's radius, how much smaller the hole is, the pin's two ends, the plate's thickness
+    for (r, g, [low, high], thick, turned) in [
+        (5.0, 1.05e-5, [-3.0, 22.0], 10.0, false),
+        (8.0, 1.5e-5, [4.0, 14.0], 20.0, false),
+        (3.0, 1.9e-5, [2.0, 7.0], 5.0, true),
+        (20.0, 1.2e-5, [-3.0, 7.0], 10.0, true),
+    ] {
+        let hole: f64 = r - g;
+        let ring = PI * (r - hole) * (r + hole) * (f64::min(high, thick) - f64::max(low, 0.0));
+        let pin_volume = PI * r * r * (high - low);
+        let plate_volume = PI * (3.0 * r - hole) * (3.0 * r + hole) * thick;
+        let between = |radius: f64, low: f64, high: f64| {
+            solidcore_ops::make_cylinder([0.0, 0.0, low], radius, high - low).unwrap()
+        };
+        for (what, op, plate_first, want) in [
+            ("both", BooleanOp::Intersect, false, ring),
+            ("both, plate first", BooleanOp::Intersect, true, ring),
+            (
+                "pin less plate",
+                BooleanOp::Subtract,
+                false,
+                pin_volume - ring,
+            ),
+            (
+                "plate less pin",
+                BooleanOp::Subtract,
+                true,
+                plate_volume - ring,
+            ),
+            (
+                "union",
+                BooleanOp::Union,
+                false,
+                pin_volume + plate_volume - ring,
+            ),
+        ] {
+            let name = format!("r {r} g {g:e} {low} to {high} {what}");
+            let drill = between(hole, -thick, 2.0 * thick);
+            let plate = boolean(between(3.0 * r, 0.0, thick), drill, BooleanOp::Subtract);
+            let (pin, plate) = (between(r, low, high), plate.unwrap().unwrap());
+            if turned {
+                plate.transform(&turn).unwrap();
+                pin.transform(&turn).unwrap();
+            }
+            let (first, second) = if plate_first {
+                (plate, pin)
+            } else {
+                (pin, plate)
+            };
+            let got = match boolean(first, second, op) {
+                Ok(Some(got)) => got,
+                other => {
+                    wrong.push(format!("{name}: {:?}", other.err()));
+                    continue;
+                }
+            };
+            let report = got.check(CheckLevel::All).unwrap();
+            let bound = if op == BooleanOp::Intersect {
+                1e-5
+            } else {
+                1e-10
+            } * want;
+            let (off, count) = (volume(&got) - want, got.solid_count().unwrap());
+            if !report.is_valid() || count != 1 || off.abs() > bound {
+                wrong.push(format!(
+                    "{name}: {count} solids, {off:e} off {want}, {}",
+                    report.text
+                ));
             }
         }
     }

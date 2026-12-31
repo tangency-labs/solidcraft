@@ -171,14 +171,16 @@ const ANSWERED_ON_A_COPY: &[&str] = &[
 /// Whether `id` is an export to a file its caller's folders (`scope`) don't let it write: it is
 /// refused, so it lands no part drag's release ([`crate::joint_drag::land`]).
 pub(crate) fn refused_export(id: &str, params: &Value, scope: Option<&solidcraft_engine::io::vfs::PathScope>) -> bool {
-    spec_id(id).is_some_and(|id| ANSWERED_ON_A_COPY.contains(&id))
-        && scope.zip(params.get("path").and_then(Value::as_str)).is_some_and(|(scope, path)| scope.check_new(path).is_err())
+    // A variant's export names its files in a list of its own.
+    let listed = params.get("export").and_then(|export| export.get("paths")).and_then(Value::as_array);
+    let mut paths = params.get("path").into_iter().chain(listed.into_iter().flatten()).filter_map(Value::as_str);
+    spec_id(id).is_some_and(|id| writes_on_a_copy(id, params)) && scope.is_some_and(|scope| paths.any(|path| scope.check_new(path).is_err()))
 }
 
 /// Whether `id`, answered on a copy, takes the design with the part where a release still computing
 /// puts it: an export that is not refused. `assembly.propagate` reads the designs on disk.
 fn takes_release(id: &str, params: &Value, scope: Option<&solidcraft_engine::io::vfs::PathScope>) -> bool {
-    ANSWERED_ON_A_COPY.contains(&id) && id != "assembly.propagate" && !refused_export(id, params, scope)
+    writes_on_a_copy(id, params) && id != "assembly.propagate" && !refused_export(id, params, scope)
 }
 
 /// Whether `req` runs [`refused_export`].
@@ -452,6 +454,10 @@ fn executed(params: &Value) -> Option<(&str, Value)> {
     Some((command, params.get("params").cloned().filter(|v| !v.is_null()).unwrap_or(json!({}))))
 }
 
+fn writes_on_a_copy(id: &str, params: &Value) -> bool {
+    ANSWERED_ON_A_COPY.contains(&id) || (id == "inspect.parameter_variants" && params.get("export").is_some_and(|v| !v.is_null()))
+}
+
 /// A request that only reads design data or an inert package and can take long ([`READ_ON_A_COPY`]): an
 /// `engine.execute` of such a command, or the `document.inspect` method. The command and its
 /// parameters.
@@ -460,7 +466,7 @@ fn reading(req: &ControlRequest) -> Option<(&'static str, Value)> {
         "document.inspect" => Some(("document.inspect", req.params.clone())),
         "engine.execute" | "command" => {
             let (command, params) = executed(&req.params)?;
-            spec_id(command).filter(|id| READ_ON_A_COPY.contains(id)).map(|id| (id, params))
+            spec_id(command).filter(|id| READ_ON_A_COPY.contains(id) && !writes_on_a_copy(id, &params)).map(|id| (id, params))
         }
         _ => None,
     }
@@ -493,13 +499,13 @@ pub(crate) fn copy_read_for(session: &solidcraft_engine::Session, req: &ControlR
     Some((id, params))
 }
 
-/// An export answered on a copy ([`ANSWERED_ON_A_COPY`]): the command and its parameters.
+/// An export answered on a copy ([`writes_on_a_copy`]): the command and its parameters.
 fn exporting(req: &ControlRequest) -> Option<(&'static str, Value)> {
     if !matches!(req.method.as_str(), "engine.execute" | "command") {
         return None;
     }
     let (command, params) = executed(&req.params)?;
-    spec_id(command).filter(|id| ANSWERED_ON_A_COPY.contains(id)).map(|id| (id, params))
+    spec_id(command).filter(|id| writes_on_a_copy(id, &params)).map(|id| (id, params))
 }
 
 /// Whether `req` runs on a copy of `session` when an answering place is free: a reading, or an
@@ -535,6 +541,10 @@ pub(crate) fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'
     ) {
         copy.pending_poses.clone_from(&session.pending_poses);
         copy.drag_preview.clone_from(&session.drag_preview);
+    }
+    // Point measurements default to the active analysis settings, even off the window thread.
+    if id == "inspect.value_at" {
+        copy.analysis = session.analysis;
     }
     // It measures cut faces of the section on show.
     if id == "inspect.measure" {
@@ -1119,6 +1129,7 @@ fn evaluate_ahead_for(
     let reading = answers.clone().map(|answers| {
         let mut copy = session.scratch();
         copy.cut_as(session);
+        copy.analysis = session.analysis;
         copy.checkpoints_as(session, &reads);
         if let Ok(Some(level)) = crate::control::request_param_check(method, request) {
             copy.param_check = level;
@@ -1601,10 +1612,12 @@ fn reads_ahead(method: &str, p: &Value) -> Vec<(String, Value)> {
 }
 
 /// Whether a batch step leaves the session as the steps after it find it: a reading (one that
-/// only reads, or one of [`READ_ON_A_COPY`]) or a checkpoint taken.
+/// only reads, or one of [`READ_ON_A_COPY`]) or a checkpoint taken. Not one that writes a file
+/// ([`writes_on_a_copy`]): computed ahead, it could write its file twice.
 fn steady(command: &str, params: &Value) -> bool {
     spec_id(command).is_some_and(|id| {
         !changes_copy_read(id, params)
+            && !writes_on_a_copy(id, params)
             && (id == "edit.checkpoint"
                 || READ_ON_A_COPY.contains(&id)
                 || solidcraft_engine::control_pending::command_effect(id, params) == solidcraft_control::Effect::ReadsOnly)
@@ -2246,11 +2259,11 @@ impl SolveApp {
     /// there: at once when it is done within the app's wait, otherwise once it is in. `None`: it
     /// is taken care of; `Some`: it runs here (no threads).
     fn answer_on_a_copy_into(&mut self, req: ControlRequest, id: &'static str, params: Value, target: JobTarget) -> Option<ControlRequest> {
+        let writes_file = writes_on_a_copy(id, &params);
         let Ok(scope) = crate::control::request_scope_for_control(&self.session, &req) else { return Some(req) };
         // The request's own level (#9184) checks it on the copy, and the reply says so, as
         // `control::handle` does; a word that is no level is refused there.
         let Ok(level) = crate::control::request_param_check(&req.method, &req.params) else { return Some(req) };
-        let writes_file = ANSWERED_ON_A_COPY.contains(&id);
         // A file has the part where a release still computing puts it.
         if takes_release(id, &params, scope.as_ref()) {
             crate::joint_drag::land(self);
@@ -2317,6 +2330,7 @@ impl SolveApp {
         let Ok(level) = crate::control::request_param_check(&req.method, &req.params) else { return Some(req) };
         let mut copy = self.session.scratch();
         copy.cut_as(&self.session);
+        copy.analysis = self.session.analysis;
         if let Some(level) = level {
             copy.param_check = level;
         }
@@ -3405,7 +3419,7 @@ fn answered_on(
     if job.req.refuse_cancelled_chat() {
         return;
     }
-    let export = executed(&job.req.params).and_then(|(command, _)| spec_id(command)).is_some_and(|id| ANSWERED_ON_A_COPY.contains(&id));
+    let export = executed(&job.req.params).is_some_and(|(command, params)| spec_id(command).is_some_and(|id| writes_on_a_copy(id, &params)));
     let writes_file = export || matches!(job.work, Work::Answer { writes_file: true, .. });
     if !job.req.ticket.back() {
         let _ = job.req.reply.send(stopped_reply(&job.label, writes_file));
@@ -3479,9 +3493,9 @@ fn answer_on_a_copy_for(
     apply_off_thread: Option<std::time::Duration>,
     #[cfg(test)] apply_gate: &Option<Arc<std::sync::Mutex<Receiver<()>>>>,
 ) -> Option<ControlRequest> {
+    let writes_file = writes_on_a_copy(id, &params);
     let Ok(scope) = crate::control::request_scope_for_control(&slot.session, &req) else { return Some(req) };
     let Ok(level) = crate::control::request_param_check(&req.method, &req.params) else { return Some(req) };
-    let writes_file = ANSWERED_ON_A_COPY.contains(&id);
     // A file has the part where a release still computing puts it.
     if takes_release(id, &params, scope.as_ref())
         && let Err(e) = crate::joint_drag::land_behind(slot)
@@ -4133,6 +4147,48 @@ mod tests {
         let next = rows[0]["next"].as_array().unwrap();
         assert_eq!(next.len(), 2, "the import and the hole: {next:?}");
         assert!(next.iter().all(|n| n.as_str().is_some_and(|n| !n.is_empty())), "{next:?}");
+    }
+
+    #[test]
+    fn point_reads_keep_the_build_direction_on_a_worker() {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.box", &json!({"length":10,"width":10,"height":2,"body_name":"Plate"})).unwrap();
+        s.execute("inspect.overhang", &json!({"direction":[0,0,-1]})).unwrap();
+        let params = json!({"body":"Plate","at":[5,5,2],"values":["overhang"]});
+        let mut copy = copy_session_for_read(&s, "inspect.value_at", &params);
+        let r = copy.execute("inspect.value_at", &params).unwrap();
+        assert_eq!(r["overhang_deg"], 90.0);
+        assert_eq!(r["on_build_plate"], true);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn point_reads_keep_the_build_direction_in_both_batch_workers() -> Result<(), Box<dyn std::error::Error>> {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.session.execute("solid.box", &json!({"length":10,"width":10,"height":2,"body_name":"Plate"}))?;
+        h.app.session.execute("inspect.overhang", &json!({"direction":[0,0,-1]}))?;
+        h.app.session.settle_feature_checks(true);
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.preferences.agent_off_thread = true;
+        let read = json!({"command":"inspect.value_at","params":{"body":"Plate","at":[5,5,2],"values":["overhang"]}});
+        for discard in [false, true] {
+            let request = json!({"commands":[read],"rollback":true,"discard":discard});
+            let (left, reply) = offload(&mut h, &request);
+            assert!(left.is_none());
+            if discard {
+                assert_eq!(h.app.control_answering.len(), 1);
+                h.app.finish_control_answers_for_test()?;
+            } else {
+                worker_done(&mut h.app);
+                h.app.poll_control_jobs(&h.ctx);
+            }
+            let got = reply.try_recv()?;
+            let point = &got["result"]["results"][0];
+            assert_eq!(point["overhang_deg"], 90.0, "discard {discard}: {got}");
+            assert_eq!(point["on_build_plate"], true, "discard {discard}: {got}");
+        }
+        Ok(())
     }
 
     /// A part that a drag or a previewed motion shows elsewhere is read there, on a copy too.
@@ -5820,6 +5876,9 @@ mod tests {
         let coloured = json!({"command": "inspect.compare", "params": {"a": "Before", "b": "After", "color": true}});
         let coloured_batch = json!({"commands": [classify.clone(), coloured.clone()]});
         assert!(!steady("inspect.compare", &json!({"a": "Before", "b": "After", "color": true})));
+        // Parameter variants are read ahead too, but not when one is exported: that writes files.
+        assert!(steady("inspect.parameter_variants", &json!({"variants": []})));
+        assert!(!steady("inspect.parameter_variants", &json!({"variants": [], "export": {"variant": "Wide", "paths": ["wide.stl"]}})));
         assert_eq!(reads_ahead("engine.batch", &coloured_batch).len(), 1);
         assert_eq!(
             solidcraft_engine::control_pending::command_effect("inspect.compare", &json!({"a": "Before", "b": "After", "color": true})),
@@ -5905,6 +5964,7 @@ mod tests {
         let original_bodies = h.app.session.world_state().unwrap().bodies.len();
         let original_gen = h.app.session.doc_revision();
         let original_undo = h.app.session.undo.len();
+        let worker_recomputed_before = h.app.session.model.recomputed;
 
         h.app.apply_off_thread = Some(std::time::Duration::ZERO);
         h.app.preferences.agent_off_thread = true;
@@ -5954,7 +6014,7 @@ mod tests {
         let req = twin.app.offload_control_into(&twin.ctx, req, JobTarget::App).expect("runs synchronously");
         twin.app.run_control(&twin.ctx, req);
         assert_eq!(
-            accepted_recomputed,
+            accepted_recomputed - worker_recomputed_before,
             twin.app.session.model.recomputed - twin_recomputed_before,
             "features evaluated once on the worker, never re-evaluated on the window thread"
         );
