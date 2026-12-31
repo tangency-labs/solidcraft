@@ -4748,7 +4748,7 @@
   "prefs.sketch_selection": "Náčrt a výber",
   "prefs.sketch_selection_heading": "Náčrt a výber",
   "prefs.sketch_selection_note": "Prichytávanie v náčrtoch a výber kliknutím.",
-  "prefs.sketch_snap_to_visible_grid_note": "Ak ukazovateľ smeruje na priesečník zobrazených čiar mriežky, bod náčrtu sa k nemu prichytí. Inak sa prichytí k jemnejšej mriežke medzi čiarami. Pri vypnutí sa ako predtým použije iba jemnejšia mriežka.",
+  "prefs.sketch_snap_to_visible_grid_note": "Bod náčrtu sa prichytí k najbližšiemu priesečníku viditeľných čiar mriežky. Po vypnutí sa prichytí k desaťkrát jemnejšej mriežke.",
   "prefs.sketch_square_rectangles": "Pri kreslení obdĺžnika vytvoriť so Shift štvorec",
   "prefs.sketch_state_icons": "Ikony náčrtov vo farbe ich stavu",
   "prefs.sketch_state_icons_note": "V histórii a prehliadači modelu sa ikona náčrtu zafarbí podľa jeho stavu (neúplne určený, úplne určený alebo konfliktný). Stav sa zobrazí aj v popise ikony. Pri vypnutí majú všetky náčrty rovnakú ikonu.",

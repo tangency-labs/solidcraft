@@ -820,7 +820,7 @@ fn inputs(k: &Surf) -> Vec<SelInput> {
         Surf::Sweep(opts) => {
             let [rail, rail2] = crate::dialogs_sweep::rail_inputs(crate::dialogs_sweep::SWEEP_RAIL_TIP);
             let mut v = vec![
-                SelInput::new("Profiles or curves", PROFILES | CURVES, true),
+                SelInput::new("Profiles or curves", PROFILES | CURVES | EDGES, true).tip("ui.surface_sweep_profile_tip"),
                 SelInput::new("Path", CURVES | EDGES, true).chains(),
                 crate::dialogs_sweep::direction_input(),
                 rail,
@@ -1926,7 +1926,11 @@ pub(crate) fn commands_in(
         Surf::Sweep(opts) => {
             need(0, "profiles or curves to sweep")?;
             need(1, "the path")?;
-            let mut p = sheet_picks(app, items(inputs, 0))?;
+            // The profile is the edges of a body or the profiles and curves of a sketch (#14313).
+            let mut p = match crate::dialogs_sweep::edge_profile(items(inputs, 0))? {
+                Some((body, edges)) => json!({"profile_body": body, "profile_edges": edges}),
+                None => sheet_picks(app, items(inputs, 0))?,
+            };
             // The path is a chain of a body's edges or the curves of a sketch (#2216).
             if let Some((body, edges)) = crate::dialogs_sweep::edge_path(&crate::dialogs::path_picks(&app.session, items(inputs, 1)))? {
                 p["path_body"] = json!(body);
