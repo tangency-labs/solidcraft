@@ -1814,18 +1814,7 @@ fn continuity(s: &mut Session, p: &Value) -> Result<Value> {
                     feature: body.feature,
                 },
             });
-            rows.push(contract::EdgeReport {
-                edge: seam.edge,
-                length_mm: seam.length,
-                samples: seam.samples,
-                gap_mm: metric(seam.gap_mm),
-                normal_angle_deg: metric(seam.normal_angle_deg),
-                curvature_jump_per_mm: metric(seam.curvature_jump_per_mm),
-                curvature_change_jump_per_mm2: metric(seam.curvature_change_jump_per_mm2),
-                curvature_change_rate_jump_per_mm3: metric(seam.curvature_change_rate_jump_per_mm3),
-                order: seam.order.map(|g| g.as_str().to_string()),
-                verdict: verdict(seam.verdict),
-            });
+            rows.push(edge_report(seam));
         }
         summary.skipped += report.skipped;
         summary.unmeasured += report.unmeasured;
@@ -1868,6 +1857,22 @@ fn continuity(s: &mut Session, p: &Value) -> Result<Value> {
         param_warnings: Vec::new(),
     })
     .map_err(|e| bad(cmd, e.to_string()))
+}
+
+/// One seam as the reply gives it: `inspect.continuity`'s, and a boundary surface's `sides`.
+pub(super) fn edge_report(seam: &kernel::SeamReport) -> contract::EdgeReport {
+    contract::EdgeReport {
+        edge: seam.edge,
+        length_mm: seam.length,
+        samples: seam.samples,
+        gap_mm: metric(seam.gap_mm),
+        normal_angle_deg: metric(seam.normal_angle_deg),
+        curvature_jump_per_mm: metric(seam.curvature_jump_per_mm),
+        curvature_change_jump_per_mm2: metric(seam.curvature_change_jump_per_mm2),
+        curvature_change_rate_jump_per_mm3: metric(seam.curvature_change_rate_jump_per_mm3),
+        order: seam.order.map(|g| g.as_str().to_string()),
+        verdict: verdict(seam.verdict),
+    }
 }
 
 fn verdict(value: kernel::SeamVerdict) -> contract::Verdict {

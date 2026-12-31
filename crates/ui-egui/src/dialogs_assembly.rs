@@ -318,6 +318,8 @@ pub struct JointForm {
     pub between_sides: [Option<[Option<Sel>; 3]>; 2],
     /// Flip B relative to the mate (faces apart instead of together).
     pub flip: bool,
+    /// A revolute joint turns B the other way for the same value (#33564).
+    pub reverse: bool,
     /// Edit Joint: derive flip, offsets and angle to keep both occurrences in their current world poses.
     pub keep_in_place: bool,
     pub angle: String,
@@ -417,6 +419,7 @@ impl JointForm {
             between_faces: [false, false],
             between_sides: [None, None],
             flip: false,
+            reverse: false,
             keep_in_place: false,
             angle: "0 deg".into(),
             angle_shown: "0 deg".into(),
@@ -1220,6 +1223,7 @@ pub fn edit_joint(app: &SolveApp, id: u64) -> Option<Dialog> {
     inputs.extend([SelInput::new("dialog.alignment_1_optional", ALIGNMENTS, false), SelInput::new("dialog.alignment_2_optional", ALIGNMENTS, false)]);
     f.kind = TYPES.iter().position(|t| JointKind::parse(t) == Some(j.kind)).unwrap_or(0);
     f.flip = j.flip;
+    f.reverse = j.reverse;
     for (i, origin) in [&j.a, &j.b].into_iter().enumerate() {
         if let Snap::FaceCenter { x: Some(XRef::Planar { planar_face, reverse }), .. }
         | Snap::CircleCenter { x: Some(XRef::Planar { planar_face, reverse }), .. }
@@ -2341,6 +2345,11 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                     host.show([Field::hint("alignment_problem", solidcraft_ui_text::tr_by_id(problem))]);
                 }
                 enter |= host.show([Field::expr("angle", "Angle", &mut f.angle, "").enabled(!f.keep_in_place)]);
+                let mut turn = false;
+                host.show([Field::action("angle_quarter_turn", "+90°", !f.keep_in_place, &mut turn)]);
+                if turn {
+                    f.angle = quarter_turn(&f.angle);
+                }
                 let lateral = f.lateral_offsets(&app.session.doc);
                 let offsets = JOINT_OFFSETS
                     .into_iter()
@@ -2355,9 +2364,13 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                 enter |= host.show([Field::section("joint_position", "Position", false, offsets)
                     .reveal(std::mem::take(&mut f.show_position))
                     .enabled(!f.keep_in_place)]);
+                let turns = f.joint_kind() == JointKind::Revolute;
                 let was_between = f.between_faces;
                 let [b0, b1] = &mut f.between_faces;
                 let mut options = vec![Field::toggle("flip", "Flip", &mut f.flip)];
+                if turns {
+                    options.push(Field::toggle("reverse", "Reverse Direction", &mut f.reverse));
+                }
                 if f.editing.is_some() {
                     options.push(Field::toggle("keep_in_place", "joint.keep_in_place", &mut f.keep_in_place));
                 } else {
@@ -2754,6 +2767,7 @@ fn socket_reach(app: &SolveApp, inputs: &[SelInput], diameter: &str, length: &st
         _ => None,
     });
     let ignore: Vec<String> = inputs.get(1).map(|i| i.items.body_names()).unwrap_or_default();
+    let runs_on = app.session.doc.runs_on.clone();
     let (scale, _) = crate::prefs::unit_scale(&app.session.doc.units);
     let size = |text: &str| crate::prefs::parse_length_mm(text, scale).filter(|v| *v > 0.0);
     let reply = match (edge, size(diameter), size(length)) {
@@ -2765,8 +2779,9 @@ fn socket_reach(app: &SolveApp, inputs: &[SelInput], diameter: &str, length: &st
             if app.apply_off_thread.is_some() {
                 let (ahead, world, out, params) =
                     (app.session.ahead(), crate::open_meshing::session_world(&app.session), check.reply.clone(), p.clone());
+                let its_kernel = runs_on.clone();
                 let spawned = solidcraft_engine::kernel::kernel_thread("socket reach").spawn(move || {
-                    let r = socket_reach_now(ahead, &world, params);
+                    let r = its_kernel.run(|| socket_reach_now(ahead, &world, params));
                     if let Ok(mut slot) = out.lock() {
                         *slot = Some(r);
                     }
@@ -2775,7 +2790,7 @@ fn socket_reach(app: &SolveApp, inputs: &[SelInput], diameter: &str, length: &st
                     return check;
                 }
             }
-            socket_reach_now(app.session.ahead(), &crate::open_meshing::session_world(&app.session), p)
+            runs_on.run(|| socket_reach_now(app.session.ahead(), &crate::open_meshing::session_world(&app.session), p))
         }
     };
     if let Ok(mut slot) = check.reply.lock() {
@@ -2785,7 +2800,8 @@ fn socket_reach(app: &SolveApp, inputs: &[SelInput], diameter: &str, length: &st
 }
 
 /// `inspect.socket_reach` with `p` on a copy of the session; the socket's space and the part of
-/// each blocking body in it, meshed in world placement for the view only.
+/// each blocking body in it, meshed in world placement for the view only. Run on the design's
+/// kernel (`Document::runs_on`), as [`check_now`] is.
 fn socket_reach_now(ahead: solidcraft_engine::Ahead, world: &solidcraft_engine::doc::ModelState, p: Value) -> (Value, Vec<Mesh>) {
     use solidcraft_engine::kernel;
     let r = match ahead.replies(&[("inspect.socket_reach".to_string(), p)]).pop() {
@@ -3040,8 +3056,9 @@ fn interference(app: &SolveApp, picked: &[Sel], clearance: &str) -> Check {
             if app.apply_off_thread.is_some() {
                 let (ahead, world, out, params) =
                     (app.session.ahead(), crate::open_meshing::session_world(&app.session), check.reply.clone(), p.clone());
+                let runs_on = app.session.doc.runs_on.clone();
                 let spawned = solidcraft_engine::kernel::kernel_thread("interference").spawn(move || {
-                    let r = check_now(ahead, &world, params);
+                    let r = runs_on.run(|| check_now(ahead, &world, params));
                     if let Ok(mut slot) = out.lock() {
                         *slot = Some(r);
                     }
@@ -3050,7 +3067,7 @@ fn interference(app: &SolveApp, picked: &[Sel], clearance: &str) -> Check {
                     return check;
                 }
             }
-            check_now(app.session.ahead(), &crate::open_meshing::session_world(&app.session), p)
+            app.session.doc.runs_on.run(|| check_now(app.session.ahead(), &crate::open_meshing::session_world(&app.session), p))
         }
         _ => (json!({ "error": tr!("dialog.clearance_invalid") }), Vec::new()),
     };
@@ -4287,6 +4304,9 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
                     }
                 }
                 let old = s.doc.assembly.joints.iter().find(|j| j.id == id).ok_or("joint no longer exists")?;
+                if jk == JointKind::Revolute && f.reverse != old.reverse {
+                    p["reverse"] = json!(f.reverse);
+                }
                 for (i, (key, origin)) in [("a_alignment", &old.a), ("b_alignment", &old.b)].into_iter().enumerate() {
                     if alignment[i].is_some()
                         || matches!(
@@ -4307,7 +4327,7 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
                     // Offset X and Y go along world axes; the joint keeps them along A's frame
                     // (#23822). Left as shown on a joint that turns no other way, they aren't sent,
                     // so the joint keeps its own offsets and their expressions exactly.
-                    let turns = ["a", "b", "angle", "a_alignment", "b_alignment"].iter().any(|k| p.get(k).is_some())
+                    let turns = ["a", "b", "angle", "a_alignment", "b_alignment", "reverse"].iter().any(|k| p.get(k).is_some())
                         || f.flip != old.flip
                         || f.joint_kind() != old.kind;
                     if turns || [&f.offset[0], &f.offset[1]] != [&shown[0], &shown[1]] {
@@ -4394,6 +4414,9 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
             // so it follows that face or edge.
             let mut p = json!({"type": kind, "a": a.param, "b": b.param, "flip": f.flip,
                 "offset_x": 0.0, "offset_y": 0.0, "offset": f.offset[2], "angle": f.angle, "limits": limits});
+            if jk == JointKind::Revolute && f.reverse {
+                p["reverse"] = json!(true);
+            }
             if !custom_name.is_empty() {
                 p["name"] = json!(custom_name);
             }
@@ -6336,6 +6359,31 @@ fn placement_joint_index(doc: &solidcraft_engine::doc::Document) -> JointIndex {
     }
     index.attach = attach.into_iter().map(|(o, list)| (o, list.into())).collect();
     index
+}
+
+/// The joint's angle a quarter turn further on. A plain angle stays one, under a full turn, with
+/// its digits; an expression keeps its text and gains the turn at its end (#44003).
+fn quarter_turn(angle: &str) -> String {
+    let angle = angle.trim();
+    if angle.is_empty() {
+        return "90 deg".into();
+    }
+    let plain = angle.trim_end_matches("deg").trim_end_matches('°').trim();
+    // `inf` and `nan` can name parameters, so they are expressions here.
+    if let Some(a) = plain.parse::<f64>().ok().filter(|a| a.is_finite()) {
+        return format!("{} deg", ((a + 90.0) % 360.0 * 1e9).round() / 1e9);
+    }
+    // Only a turn this button added is counted up: after an operator the `+` is a sign.
+    let added = |suffix: &str| angle.strip_suffix(suffix).filter(|head| !head.trim_end().ends_with(['+', '-', '*', '/', '^', '(', ',']));
+    if let Some(head) = added(" + 90 deg") {
+        format!("{head} + 180 deg")
+    } else if let Some(head) = added(" + 180 deg") {
+        format!("{head} + 270 deg")
+    } else if let Some(head) = added(" + 270 deg") {
+        head.to_string()
+    } else {
+        format!("{angle} + 90 deg")
+    }
 }
 
 #[cfg(test)]
