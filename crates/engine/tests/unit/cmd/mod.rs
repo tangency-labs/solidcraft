@@ -279,6 +279,11 @@ pub(crate) mod sketch_curve_face {
     mod tests;
 }
 #[path = "."]
+pub(crate) mod sketch_intersection_face {
+    #[path = "sketch_intersection_face_tests.rs"]
+    mod tests;
+}
+#[path = "."]
 pub(crate) mod sketch_ends {
     #[path = "sketch_ends_tests.rs"]
     mod tests;

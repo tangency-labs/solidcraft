@@ -890,6 +890,7 @@ fn repair_link(s: &mut Session, p: &Value) -> Result<Value> {
         l.source = new.source;
         l.face_name = new.face_name;
         l.face_name_at = new.face_name_at;
+        l.side_faces = new.side_faces;
         l.edge_name = new.edge_name;
         l.read_planes = new.read_planes;
         l.numbered_piece = new.numbered_piece;

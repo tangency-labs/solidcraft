@@ -346,6 +346,22 @@ impl LinkSource {
         }
     }
 
+    /// The two sides of an intersection curve. None for every other source.
+    pub fn sides(&self) -> Option<[&LinkSource; 2]> {
+        match self {
+            LinkSource::Intersection { a, b } => Some([a, b]),
+            _ => None,
+        }
+    }
+
+    /// [`Self::sides`], to change them.
+    pub fn sides_mut(&mut self) -> Option<[&mut LinkSource; 2]> {
+        match self {
+            LinkSource::Intersection { a, b } => Some([a, b]),
+            _ => None,
+        }
+    }
+
     /// Short description for messages and the browser. A construction feature is named by its
     /// id; [`Self::describe_with`] names it as the design does.
     pub fn describe(&self) -> String {
@@ -507,6 +523,10 @@ pub struct Link {
     /// ([`Link::kept_face`]). None on every other link, whose `face_name` counts by itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub face_name_at: Option<Vec3>,
+    /// The faces the two sides of an [`LinkSource::Intersection`] were picked on. Empty on every
+    /// other link, and for a side that is a body or a sketch curve or was saved without a name.
+    #[serde(default, skip_serializing_if = "SideFaces::is_empty")]
+    pub side_faces: SideFaces,
     /// Persistent model edge identity of an `Edge` source, resolved by the document before
     /// geometry refresh. None: the edge is the one nearest the source's point.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -636,7 +656,58 @@ impl LinkPlacement {
     }
 }
 
+/// The face one side of an intersection curve was picked on.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SideFace {
+    /// The face's persistent name.
+    pub name: String,
+    /// The side's point when the name was saved. As [`Link::face_name_at`], the name counts only
+    /// while the side still has this point.
+    pub at: Vec3,
+}
+
+/// The faces the sides of an intersection curve were picked on ([`Link::side_faces`]).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SideFaces {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub a: Option<SideFace>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub b: Option<SideFace>,
+}
+
+impl SideFaces {
+    pub fn is_empty(&self) -> bool {
+        self.a.is_none() && self.b.is_none()
+    }
+
+    /// The names saved, of `a` and then of `b`.
+    pub fn names(&self) -> impl Iterator<Item = &String> {
+        self.a.iter().chain(&self.b).map(|face| &face.name)
+    }
+}
+
 impl Link {
+    /// The persistent names of the faces the sides of an intersection curve were picked on. None for
+    /// a side that is no face, that was saved without a name, or whose point is no longer the one
+    /// the name was saved with ([`SideFace::at`]): its face is then the one nearest the point.
+    pub fn kept_sides(&self) -> [Option<&str>; 2] {
+        let Some([a, b]) = self.source.sides() else { return [None, None] };
+        [(a, &self.side_faces.a), (b, &self.side_faces.b)].map(|(side, kept)| match (side, kept) {
+            (LinkSource::Face { at, .. }, Some(kept)) if kept.at == *at => Some(kept.name.as_str()),
+            _ => None,
+        })
+    }
+
+    /// Keep the faces named `names` for the sides of an intersection curve, each with the point its
+    /// side has now; no name leaves that side to its point. Any other link keeps none.
+    pub fn keep_sides(&mut self, names: [Option<String>; 2]) {
+        let Some(sides) = self.source.sides() else { return };
+        let at = sides.map(|side| if let LinkSource::Face { at, .. } = side { Some(*at) } else { None });
+        let ([a, b], [at_a, at_b]) = (names, at);
+        let kept = |name: Option<String>, at: Option<Vec3>| name.zip(at).map(|(name, at)| SideFace { name, at });
+        self.side_faces = SideFaces { a: kept(a, at_a), b: kept(b, at_b) };
+    }
+
     /// The persistent name of the face a curve on a face was made on ([`LinkSource::on_one_face`]).
     /// None for any other link, for one saved without the name, and where the point is no longer
     /// the one the name was saved with (see [`Link::face_name_at`]): the face is then the one
@@ -664,6 +735,7 @@ impl Link {
             sketch_placements: Vec::new(),
             face_name: None,
             face_name_at: None,
+            side_faces: SideFaces::default(),
             edge_name: None,
             vertex_name: None,
             curve_edges: Vec::new(),

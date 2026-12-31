@@ -688,6 +688,8 @@ fn remap_sketch_link(
     frozen_faces: FrozenFaces<'_>,
 ) -> crate::Result<()> {
     let faces = frozen_faces.linked(&link.source);
+    // Each side of an intersection curve reads its own body.
+    let sides = link.source.sides().map(|sides| sides.map(|side| frozen_faces.linked(side)));
     remap_link(&mut link.source, ids, bodies, 0);
     for pin in &mut link.sketch_placements {
         if let Some(id) = ids.get(&pin.sketch) {
@@ -700,6 +702,13 @@ fn remap_sketch_link(
         }
     } else if let Some(n) = link.face_name.as_mut() {
         *n = remap_frozen_faces(n, ids, bodies, faces)?;
+    }
+    if let Some([a, b]) = sides {
+        for (side, faces) in [(&mut link.side_faces.a, a), (&mut link.side_faces.b, b)] {
+            if let Some(face) = side {
+                face.name = remap_frozen_faces(&face.name, ids, bodies, faces)?;
+            }
+        }
     }
     for n in link.edge_name.iter_mut().chain(&mut link.vertex_name).chain(&mut link.omit_edges) {
         *n = remap_frozen_faces(n, ids, bodies, faces)?;

@@ -261,6 +261,9 @@ pub struct Resolved {
     /// Exact face selected during this resolution, before its closest point is
     /// projected onto an edge shared with another face. Computed metadata only.
     pub face_index: Option<usize>,
+    /// The face each side of an intersection curve was taken on, whose persistent names the link
+    /// keeps ([`resolved_side_names`]). Computed metadata only.
+    pub side_faces: [Option<usize>; 2],
     /// The edge an `Edge` reference resolved to (its index in the body's mesh), whose
     /// persistent name the link keeps ([`resolved_edge_name`]). Computed metadata only.
     pub edge_index: Option<usize>,
@@ -291,6 +294,7 @@ impl Default for Resolved {
             source: LinkSource::Body { body: String::new() },
             moved: false,
             face_index: None,
+            side_faces: [None; 2],
             edge_index: None,
             vertex_index: None,
             edge_names: Vec::new(),
@@ -454,7 +458,7 @@ impl From<LinkKind> for CacheKind {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum CachedSide {
     Body,
-    Face { at: [u64; 3] },
+    Face { at: [u64; 3], on: Option<usize> },
 }
 
 enum CacheQuery {
@@ -939,10 +943,10 @@ fn cache_insert(lookup: &CacheLookup<'_>, value: Resolved) {
     }
 }
 
-fn intersection_side<'a>(st: &'a ModelState, src: &LinkSource) -> Option<(&'a crate::ModelBody, CachedSide)> {
+fn intersection_side<'a>(st: &'a ModelState, src: &LinkSource, on: Option<usize>) -> Option<(&'a crate::ModelBody, CachedSide)> {
     match src {
         LinkSource::Body { body } => Some((st.body(body)?, CachedSide::Body)),
-        LinkSource::Face { body, at } => Some((st.body(body)?, CachedSide::Face { at: vec3_bits(*at) })),
+        LinkSource::Face { body, at } => Some((st.body(body)?, CachedSide::Face { at: vec3_bits(*at), on })),
         _ => None,
     }
 }
@@ -958,19 +962,19 @@ fn cache_lookup<'a>(
     scan_fit: bool,
     src: &'a LinkSource,
     skip: &'a std::collections::BTreeSet<usize>,
-    on_face: Option<usize>,
+    on_faces: [Option<usize>; 2],
 ) -> Option<CacheLookup<'a>> {
     let (first, second, query) = match src {
         LinkSource::Edge { body, at } => (st.body(body)?, None, CacheQueryRef::Edge { at: vec3_bits(*at) }),
         LinkSource::Face { body, at } => (st.body(body)?, None, CacheQueryRef::Face { at: vec3_bits(*at), skip }),
         LinkSource::Body { body } => (st.body(body)?, None, CacheQueryRef::Body),
         LinkSource::Vertex { body, at } => (st.body(body)?, None, CacheQueryRef::Vertex { at: vec3_bits(*at) }),
-        LinkSource::Iso { body, at, dir } => (st.body(body)?, None, CacheQueryRef::Iso { at: vec3_bits(*at), dir: dir.as_str(), on: on_face }),
+        LinkSource::Iso { body, at, dir } => (st.body(body)?, None, CacheQueryRef::Iso { at: vec3_bits(*at), dir: dir.as_str(), on: on_faces[0] }),
         LinkSource::Spun { body, origin, dir } => (st.body(body)?, None, CacheQueryRef::Spun { origin: vec3_bits(*origin), dir: vec3_bits(*dir) }),
         // An intersection with a sketch curve (#11048) changes with that sketch, not with body identity.
         LinkSource::Intersection { a, b } => {
-            let (first, side_a) = intersection_side(st, a)?;
-            let (second, side_b) = intersection_side(st, b)?;
+            let (first, side_a) = intersection_side(st, a, on_faces[0])?;
+            let (second, side_b) = intersection_side(st, b, on_faces[1])?;
             (first, Some(second), CacheQueryRef::Intersection { a: side_a, b: side_b })
         }
         // An offset from a sketch curve changes with that sketch; one from an edge of the face's
@@ -1028,7 +1032,7 @@ pub fn resolve_at_fit(
     frame: Option<&(u64, crate::Mat)>,
     scan_fit: bool,
 ) -> Result<Resolved> {
-    resolve_omitting_in_space(doc, vals, st, plane, kind, src, frame, &std::collections::BTreeSet::new(), false, scan_fit, true, None)
+    resolve_omitting_in_space(doc, vals, st, plane, kind, src, frame, &std::collections::BTreeSet::new(), false, scan_fit, true, [None; 2])
 }
 
 /// [`resolve_at`] leaving out the face edges `skip` (indices in the source body's mesh): the
@@ -1044,16 +1048,17 @@ pub fn resolve_omitting(
     frame: Option<&(u64, crate::Mat)>,
     skip: &std::collections::BTreeSet<usize>,
 ) -> Result<Resolved> {
-    resolve_omitting_in_space(doc, vals, st, plane, kind, src, frame, skip, false, true, true, None)
+    resolve_omitting_in_space(doc, vals, st, plane, kind, src, frame, skip, false, true, true, [None; 2])
 }
 
 /// [`resolve_omitting`] for a link that keeps its source in 3D space (`in_space`): an Include
 /// link that already owns 3D wires stays 3D wherever its source goes, so a point a joint carries
 /// onto the sketch plane keeps its wire and its id (#27440). The source is read again at where it
 /// is now, so the wire moves with it. `scan_fit`: whether a flat-shaded mesh section uses
-/// [`ChainFit::Scan`] (`true` for newly linked sections, `Link::scan_fit` on refresh). `on_face`:
+/// [`ChainFit::Scan`] (`true` for newly linked sections, `Link::scan_fit` on refresh). `on_faces`:
 /// the face of its body a curve made on one face ([`LinkSource::on_one_face`]) lies on, with the
-/// source's point on it; without it the curve is made on the face nearest the point.
+/// source's point on it, or the face of each side of an intersection curve ([`LinkSource::sides`]);
+/// without it the face is the one nearest the point.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_omitting_in_space(
     doc: &Document,
@@ -1067,15 +1072,15 @@ pub(crate) fn resolve_omitting_in_space(
     in_space: bool,
     scan_fit: bool,
     closed_control_spline: bool,
-    on_face: Option<usize>,
+    on_faces: [Option<usize>; 2],
 ) -> Result<Resolved> {
-    let lookup = cache_lookup(st, plane, kind, in_space, scan_fit, src, skip, on_face);
+    let lookup = cache_lookup(st, plane, kind, in_space, scan_fit, src, skip, on_faces);
     if let Some(lookup) = &lookup
         && let Some(hit) = cache_get(lookup)
     {
         return Ok(hit);
     }
-    let r = resolve_uncached(doc, vals, st, plane, kind, src, frame, skip, in_space, scan_fit, closed_control_spline, on_face)?;
+    let r = resolve_uncached(doc, vals, st, plane, kind, src, frame, skip, in_space, scan_fit, closed_control_spline, on_faces)?;
     if let Some(lookup) = &lookup {
         cache_insert(lookup, r.clone());
     }
@@ -1095,9 +1100,10 @@ fn resolve_uncached(
     in_space: bool,
     scan_fit: bool,
     closed_control_spline: bool,
-    on_face: Option<usize>,
+    on_faces: [Option<usize>; 2],
 ) -> Result<Resolved> {
     let lost = |what: &str| DocError::Invalid(format!("{what} no longer exists"));
+    let (on_face, mut side_faces) = (on_faces[0], [None; 2]);
     let mut section_mesh_faces = 0;
     let mut used_scan_fit = false;
     let mut used_closed_control_spline = false;
@@ -1425,9 +1431,18 @@ fn resolve_uncached(
             // Where the bodies, faces or other sketches' curves meet, as the edges SMLib's imprint
             // of one by the other makes: each its exact record curve, its points at the display
             // tolerance.
-            for (pts, curves) in crate::project3d::meeting(st, a, b)? {
+            let (curves, on) = crate::project3d::meeting(st, [a, b], on_faces)?;
+            for (pts, curves) in curves {
                 wires.push(pts);
                 exact.push(curves);
+            }
+            for ((side, on), face) in source.sides_mut().into_iter().flatten().zip(on).zip(&mut side_faces) {
+                let (LinkSource::Face { body, .. }, Some((name, index))) = (side, on) else { continue };
+                // A pick that names no body is on the one it was found on.
+                if body.is_empty() {
+                    *body = name;
+                }
+                *face = Some(index);
             }
             Vec::new()
         }
@@ -1585,6 +1600,7 @@ fn resolve_uncached(
         source,
         moved,
         face_index,
+        side_faces,
         edge_index,
         vertex_index,
         edge_names,
@@ -3322,6 +3338,24 @@ pub fn resolved_curve_face_name(doc: &Document, st: &ModelState, r: &Resolved) -
     crate::naming::face_on_body(body, &name, at).is_some_and(|(found, _)| found == index).then_some(name)
 }
 
+/// A side of an intersection curve that is a face, as a curve made on that face alone, for what
+/// names and finds the face of one ([`resolved_curve_face_name`], [`named_curve_face`]).
+fn on_side(side: &LinkSource) -> Option<LinkSource> {
+    let LinkSource::Face { body, at } = side else { return None };
+    Some(LinkSource::Iso { body: body.clone(), at: *at, dir: String::new() })
+}
+
+/// The persistent names of the faces the sides of an intersection curve resolved to, for its link to
+/// keep ([`Link::keep_sides`]) and be found by from then on. None for a side that is no face, and
+/// for a face that gives no name to keep ([`resolved_curve_face_name`]).
+pub fn resolved_side_names(doc: &Document, st: &ModelState, r: &Resolved) -> [Option<String>; 2] {
+    let Some([a, b]) = r.source.sides() else { return [None, None] };
+    [(a, r.side_faces[0]), (b, r.side_faces[1])].map(|(side, face_index)| {
+        let on = Resolved { source: on_side(side)?, face_index: Some(face_index?), ..Default::default() };
+        resolved_curve_face_name(doc, st, &on)
+    })
+}
+
 /// The persistent name of the vertex a `Vertex` reference resolved to, for its link to keep and
 /// be found by from then on. None on a mesh body, whose vertices have no names.
 pub fn resolved_vertex_name(st: &ModelState, r: &Resolved) -> Option<String> {
@@ -4601,6 +4635,19 @@ pub(crate) fn refresh_sketch_links_with(
             }
             on_face = Some(index);
         }
+        // So are the faces the sides of an intersection curve were picked on.
+        let mut sides = NamedSides::default();
+        if l.kept_sides().iter().any(Option::is_some) {
+            match named_sides(doc, vals, st, plane, sk, l, &mut source) {
+                Ok(found) => sides = found,
+                Err(name) => {
+                    lost_by_name.extend(lose_named(doc, sk, l, &name, lost_names, &mut warn));
+                    continue;
+                }
+            }
+            warn.append(&mut sides.notes);
+        }
+        let on_faces = if on_face.is_some() { [on_face, None] } else { sides.on };
         // An edge the link keeps by name is that edge of its body, wherever it went. When no
         // edge has the name any more no other edge is taken for it: the sketch fails.
         let mut named_edge = None;
@@ -4784,7 +4831,7 @@ pub(crate) fn refresh_sketch_links_with(
         } else if let Some((body, index, at)) = named_vertex {
             resolve_named_vertex(plane, l.kind, &body, index, at, in_space)
         } else {
-            resolve_omitting_in_space(doc, vals, st, plane, l.kind, &source, frame, &skip, in_space, l.scan_fit, l.closed_control_spline, on_face)
+            resolve_omitting_in_space(doc, vals, st, plane, l.kind, &source, frame, &skip, in_space, l.scan_fit, l.closed_control_spline, on_faces)
         };
         match resolved {
             Ok(mut r) => {
@@ -4941,6 +4988,13 @@ pub(crate) fn refresh_sketch_links_with(
                     && let Some(link) = sk.links.iter_mut().find(|link| link.id == l.id)
                 {
                     link.keep_face(if on_face.is_some() { l.face_name.clone() } else { resolved_curve_face_name(doc, st, &r) });
+                }
+                if updated.is_ok()
+                    && r.source.sides().is_some()
+                    && let Some(link) = sk.links.iter_mut().find(|link| link.id == l.id)
+                {
+                    let ([kept_a, kept_b], [a, b]) = (sides.names, resolved_side_names(doc, st, &r));
+                    link.keep_sides([kept_a.or(a), kept_b.or(b)]);
                 }
                 match updated {
                     Ok(update) => {
@@ -5118,15 +5172,102 @@ fn unchanged_curve_face_at_saved_point(
     let held: Vec<&Vec<Vec3>> = sk.link_wires(&l.id).into_iter().filter_map(|i| sk.wires.get(i).map(|w| &w.pts)).collect();
     let unchanged = |index: usize| {
         let none = std::collections::BTreeSet::new();
-        resolve_uncached(doc, vals, st, plane, l.kind, source, None, &none, true, l.scan_fit, l.closed_control_spline, Some(index)).is_ok_and(|r| {
-            !held.is_empty()
-                && r.wires.len() == held.len()
-                && r.wires.iter().zip(&held).all(|(now, was)| now.len() == was.len() && now.iter().zip(*was).all(|(a, b)| a.dist(*b) <= tolerance))
-        })
+        resolve_uncached(doc, vals, st, plane, l.kind, source, None, &none, true, l.scan_fit, l.closed_control_spline, [Some(index), None]).is_ok_and(
+            |r| {
+                !held.is_empty()
+                    && r.wires.len() == held.len()
+                    && r.wires
+                        .iter()
+                        .zip(&held)
+                        .all(|(now, was)| now.len() == was.len() && now.iter().zip(*was).all(|(a, b)| a.dist(*b) <= tolerance))
+            },
+        )
     };
     let mut same = crate::name_lookup::faces_at_saved_point(target, at).into_iter().filter(|(index, _)| unchanged(*index));
     let found = same.next()?;
     same.next().is_none().then_some(found)
+}
+
+/// The faces the sides of an intersection curve are on by their names ([`named_sides`]).
+#[derive(Default)]
+struct NamedSides {
+    /// Each side's face on its body; `None` for a side that goes by its point.
+    on: [Option<usize>; 2],
+    /// The name each side was found by, for the link to keep.
+    names: [Option<String>; 2],
+    notes: Vec<String>,
+}
+
+/// The faces the sides of the intersection curve `l` were picked on, by the names it keeps for them
+/// ([`Link::kept_sides`]), with each such side of `source` put on its face ([`named_curve_face`]). A
+/// face whose name finds nothing is, as in [`unchanged_curve_face_at_saved_point`], the one its
+/// saved point lies on, when the curve made with it is exactly the one the link holds. An error is
+/// the name of a face that is gone.
+fn named_sides(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    plane: &Plane,
+    sk: &Sketch,
+    l: &Link,
+    source: &mut LinkSource,
+) -> std::result::Result<NamedSides, String> {
+    let mut found = NamedSides::default();
+    // What a side can be: the face found by its name, or those at its point when that finds none.
+    let mut can_be: [Vec<(Option<usize>, Option<Vec3>)>; 2] = [vec![(None, None)], vec![(None, None)]];
+    let mut missing: Option<(&str, f64)> = None;
+    for (k, (side, name)) in source.sides_mut().into_iter().flatten().zip(l.kept_sides()).enumerate() {
+        let (Some(name), Some(on)) = (name, on_side(side)) else { continue };
+        let LinkSource::Face { body, at } = side else { continue };
+        let target = st.body(body);
+        if target.is_some_and(|b| b.body.is_mesh()) {
+            continue;
+        }
+        if let Some((holder, index, p)) = named_curve_face(st, &on, name) {
+            (*body, *at) = (holder, p);
+            (found.on[k], found.names[k]) = (Some(index), Some(name.to_string()));
+            can_be[k] = vec![(Some(index), None)];
+            continue;
+        }
+        let Some(target) = target.filter(|b| crate::name_lookup::refound_at_saved_point(name, *at, Some(b))) else {
+            return Err(name.to_string());
+        };
+        can_be[k] = crate::name_lookup::faces_at_saved_point(target, *at).into_iter().map(|(index, p)| (Some(index), Some(p))).collect();
+        missing = Some((name, missing.map_or(0.0, |(_, size)| size).max(target.body.size())));
+        found.notes.push(format!(
+            "the face `{name}` an intersection curve was picked on has a new name; it was found again at its saved point, with the same curve"
+        ));
+    }
+    let Some((name, size)) = missing else { return Ok(found) };
+    let tolerance = (size * 1e-6).max(1e-6);
+    let held: Vec<&Vec<Vec3>> = sk.link_wires(&l.id).into_iter().filter_map(|i| sk.wires.get(i).map(|w| &w.pts)).collect();
+    let mut same = None;
+    for a in &can_be[0] {
+        for b in &can_be[1] {
+            let on = [a.0, b.0];
+            let none = std::collections::BTreeSet::new();
+            let unchanged = resolve_uncached(doc, vals, st, plane, l.kind, source, None, &none, true, l.scan_fit, l.closed_control_spline, on)
+                .is_ok_and(|r| {
+                    !held.is_empty()
+                        && r.wires.len() == held.len()
+                        && r.wires
+                            .iter()
+                            .zip(&held)
+                            .all(|(now, was)| now.len() == was.len() && now.iter().zip(*was).all(|(a, b)| a.dist(*b) <= tolerance))
+                });
+            if unchanged && same.replace((on, [a.1, b.1])).is_some() {
+                return Err(name.to_string());
+            }
+        }
+    }
+    let Some((on, at)) = same else { return Err(name.to_string()) };
+    found.on = on;
+    for (side, p) in source.sides_mut().into_iter().flatten().zip(at) {
+        if let (LinkSource::Face { at, .. }, Some(p)) = (side, p) {
+            *at = p;
+        }
+    }
+    Ok(found)
 }
 
 /// An edge link whose stored `name` finds no edge of `body` now, found again as the one edge its
@@ -9003,7 +9144,7 @@ mod projection_cache_tests {
         // this tests the note's cache and refresh plumbing without a fragile failing surface.
         resolved.section_mesh_faces = 2;
         let skip = BTreeSet::new();
-        let lookup = cache_lookup(&state, &plane, LinkKind::Intersect, false, false, &source, &skip, None).unwrap();
+        let lookup = cache_lookup(&state, &plane, LinkKind::Intersect, false, false, &source, &skip, [None; 2]).unwrap();
         cache_insert(&lookup, resolved);
         let expected = format!(
             "projected {}: 2 faces were cut from the display mesh because their exact section could not be made",
@@ -9058,7 +9199,7 @@ mod projection_cache_tests {
                 true,
                 false,
                 false,
-                None,
+                [None; 2],
             )
             .unwrap();
             // Angular parameter zero: the exact generator is (10,0,z), 0 ≤ z ≤ 20.

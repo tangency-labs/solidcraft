@@ -1474,6 +1474,7 @@ fn add_link_unless_present(
     };
     // The link is the face, edge or vertex that was picked, not whichever is nearest the picked point later.
     let curve_face = solidcraft_doc::project::resolved_curve_face_name(&doc, &st, &r);
+    let sides = solidcraft_doc::project::resolved_side_names(&doc, &st, &r);
     let edge_name = solidcraft_doc::project::resolved_edge_name(&st, &r);
     let vertex_name = solidcraft_doc::project::resolved_vertex_name(&st, &r);
     let sketch_placements = match frame {
@@ -1493,6 +1494,7 @@ fn add_link_unless_present(
     if let Some(l) = sk.links.iter_mut().find(|l| l.id == link) {
         l.face_name = name;
         l.keep_face(curve_face);
+        l.keep_sides(sides);
         l.edge_name = edge_name;
         l.vertex_name = vertex_name;
         l.sketch_placements = sketch_placements;
@@ -1930,10 +1932,12 @@ pub(super) fn relink<T>(
         }
         let before: Vec<String> = sk.link_wires(link).iter().filter_map(|w| sk.wires.get(*w).map(|w| w.id.clone())).collect();
         let curve_face = solidcraft_doc::project::resolved_curve_face_name(&doc, &st, &r);
+        let sides = solidcraft_doc::project::resolved_side_names(&doc, &st, &r);
         sk.set_link_source(link, r.source);
         if let Some(l) = sk.links.iter_mut().find(|l| l.id == link) {
             // The face picked now, not the one the curve was on.
             l.keep_face(curve_face);
+            l.keep_sides(sides);
             l.sketch_placements = sketch_placements;
         }
         sk.set_link_lost(link, false);

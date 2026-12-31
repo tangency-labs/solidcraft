@@ -11,18 +11,19 @@ use solidcraft_sketch::{LinkSource, WireCurve};
 use crate::eval::ModelState;
 use crate::hole_reference::{exact_face_distances, nearest_exact_face, not_stopped};
 
-/// The body of a body or face reference and, for a face reference, the faces (indices in the
-/// body's face order) of the freeform surface its face is part of ([`smooth_patch`]), on the named
-/// body or else the one picked ([`picked_face`]), so a spline wall of one face per span meets as a
-/// whole (#9009). A mesh body has no faces to choose from: it is taken whole, for the kernel to refuse.
-fn part_of<'a>(st: &'a ModelState, src: &LinkSource) -> crate::Result<Option<(&'a crate::ModelBody, Option<Vec<usize>>)>> {
+/// The body of a body or face reference and, for a face reference, its face (its index in the
+/// body's face order): `on_face` of the named body when given, as the reference's name found it, else
+/// the one picked ([`picked_face`]) on the named body or on any. A mesh body has no faces to choose
+/// from: it is taken whole, for the kernel to refuse.
+fn part_of<'a>(st: &'a ModelState, src: &LinkSource, on_face: Option<usize>) -> crate::Result<Option<(&'a crate::ModelBody, Option<usize>)>> {
     Ok(match src {
         LinkSource::Body { body } => st.body(body).map(|b| (b, None)),
         LinkSource::Face { body, at } => match st.body(body) {
             Some(b) if b.body.is_mesh() => Some((b, None)),
+            Some(b) if on_face.is_some() => Some((b, on_face)),
             named => {
                 let among: Vec<&crate::ModelBody> = named.map_or_else(|| st.bodies.iter().filter(|b| !b.body.is_mesh()).collect(), |b| vec![b]);
-                picked_face(&among, *at)?.map(|(b, f)| (b, Some(smooth_patch(&b.body, f))))
+                picked_face(&among, *at)?.map(|(b, f)| (b, Some(f)))
             }
         },
         _ => None,
@@ -139,10 +140,17 @@ enum Side<'a> {
     Curve { plane: Plane, segs: Vec<Seg2>, pts: Vec<Vec3> },
 }
 
-fn side_of<'a>(st: &'a ModelState, src: &LinkSource) -> crate::Result<Option<Side<'a>>> {
+/// The name of the body and the index of the face an intersection side was taken on; `None` for a
+/// side that is no face.
+pub(crate) type SideOn = Option<(String, usize)>;
+
+/// The side `src` is, and the face it is on ([`part_of`]). A face stands for the whole freeform
+/// surface it is part of ([`smooth_patch`]), so a spline wall of one face per span meets as a whole
+/// (#9009).
+fn side_of<'a>(st: &'a ModelState, src: &LinkSource, on_face: Option<usize>) -> crate::Result<Option<(Side<'a>, SideOn)>> {
     Ok(match src {
-        LinkSource::SketchCurve { sketch, curve } => curve_side(st, *sketch, curve),
-        _ => part_of(st, src)?.map(|(b, f)| Side::Part(b, f)),
+        LinkSource::SketchCurve { sketch, curve } => curve_side(st, *sketch, curve).map(|side| (side, None)),
+        _ => part_of(st, src, on_face)?.map(|(b, f)| (Side::Part(b, f.map(|f| smooth_patch(&b.body, f))), f.map(|f| (b.name.clone(), f)))),
     })
 }
 
@@ -175,10 +183,12 @@ fn span_over(plane: &Plane, n: Vec3, lo: Vec3, hi: Vec3) -> (f64, f64) {
 /// SMLib's imprint of each by the other makes, each its exact record curve, its points at the
 /// display tolerance. A sketch curve stands in for its extrusion along its sketch's normal, both
 /// ways and as far as the other side reaches: a sheet made here for this alone and never added to
-/// the model (#11048).
-pub(crate) fn meeting(st: &ModelState, a: &LinkSource, b: &LinkSource) -> crate::Result<Vec<(Vec<Vec3>, Vec<WireCurve>)>> {
+/// the model (#11048). `on_faces`: the face each side's name found, if any. With the curves come the
+/// faces the sides were taken on.
+pub(crate) fn meeting(st: &ModelState, [a, b]: [&LinkSource; 2], on_faces: [Option<usize>; 2]) -> crate::Result<(Vec<Joined>, [SideOn; 2])> {
     let lost = |s: &LinkSource| crate::DocError::Unknown(format!("{} no longer exists", s.describe()));
-    let (sa, sb) = (side_of(st, a)?.ok_or_else(|| lost(a))?, side_of(st, b)?.ok_or_else(|| lost(b))?);
+    let (sa, on_a) = side_of(st, a, on_faces[0])?.ok_or_else(|| lost(a))?;
+    let (sb, on_b) = side_of(st, b, on_faces[1])?.ok_or_else(|| lost(b))?;
     let unit = |p: &Plane, s: &LinkSource| p.normal().normalized().ok_or_else(|| lost(s));
     // How far each curve is swept: across the other side's bounds, or for two curves as far as a
     // crossing can lie (a + s·na = b + t·nb with a, b within the curves' bounds, so |s|·sin ≤ |a − b|).
@@ -223,7 +233,7 @@ pub(crate) fn meeting(st: &ModelState, a: &LinkSource, b: &LinkSource) -> crate:
             piece.curve = without_smooth_joints(&piece.curve, 1e-9 * size);
         }
     }
-    Ok(wires)
+    Ok((wires, [on_a, on_b]))
 }
 
 /// `curve` without the joints it runs through smoothly (within `tolerance`), or `curve` itself
