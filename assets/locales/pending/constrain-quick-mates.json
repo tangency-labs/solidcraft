@@ -1,0 +1,34 @@
+{
+  "en": {
+    "constrain.pick_rule": "Choose a rule to preview the placement.",
+    "constrain.quick_mates": "Show rule buttons"
+  },
+  "ar": {
+    "constrain.pick_rule": "اختر قيدًا لمعاينة موضع الجزء.",
+    "constrain.quick_mates": "إظهار أزرار القيود"
+  },
+  "de": {
+    "constrain.pick_rule": "Wählen Sie eine Regel für die Platzierungsvorschau.",
+    "constrain.quick_mates": "Regelschaltflächen anzeigen"
+  },
+  "he": {
+    "constrain.pick_rule": "יש לבחור אילוץ כדי לראות את מיקום החלק בתצוגה מקדימה.",
+    "constrain.quick_mates": "הצגת לחצני אילוצים"
+  },
+  "ja": {
+    "constrain.pick_rule": "種類を選ぶと、合致後の位置に部品が移動します。",
+    "constrain.quick_mates": "合致候補をボタンで表示"
+  },
+  "ko": {
+    "constrain.pick_rule": "구속 조건을 선택하면 배치 결과를 미리 볼 수 있습니다.",
+    "constrain.quick_mates": "구속 조건 버튼 표시"
+  },
+  "vi": {
+    "constrain.pick_rule": "Chọn một ràng buộc để xem trước vị trí của chi tiết.",
+    "constrain.quick_mates": "Hiện nút chọn ràng buộc"
+  },
+  "zh": {
+    "constrain.pick_rule": "选择约束即可预览零件的位置。",
+    "constrain.quick_mates": "显示约束按钮"
+  }
+}
