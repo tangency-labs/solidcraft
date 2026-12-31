@@ -332,6 +332,28 @@ fn colored_components_override_appearances_and_restore_them() {
 
 /// Surface Types colours a cylinder's wall in the cylinder colour over the body's own look, keeps
 /// its planar caps in the stock grey, changes nothing in the design, and gives the look back off.
+/// #45042: the picture gets the opacity of a face with a look of its own, so a box whose six faces
+/// are see-through is drawn as one whose body is, and a single such face alone.
+#[test]
+fn faces_with_a_see_through_look_are_see_through_in_the_picture() {
+    let mut s = Session::default();
+    let faces = [[10, 10, 20], [10, 0, 10], [20, 10, 10], [0, 10, 10], [10, 20, 10], [10, 10, 0]];
+    s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20, "body_name": "Faces"})).unwrap();
+    let glass = |s: &Session| {
+        let scene = scene(s, &Camera::default()).unwrap();
+        let [mesh] = &scene.meshes[..] else { panic!("one body") };
+        assert!(!mesh.glass(), "the body itself is solid");
+        let mut alphas: Vec<_> = mesh.face_alphas().into_values().collect();
+        alphas.sort_by(|a, b| a.1.total_cmp(&b.1));
+        alphas
+    };
+    assert!(glass(&s).is_empty(), "a body without such faces is drawn as before");
+    s.execute("appearance.assign", &json!({"body": "Faces", "faces": [faces[0]], "color": "#2060c0", "opacity": 0.25})).unwrap();
+    assert_eq!(glass(&s), [(true, 0.25)], "one face see-through, the others as the body");
+    s.execute("appearance.assign", &json!({"body": "Faces", "faces": faces, "color": "#2060c0", "opacity": 0.25})).unwrap();
+    assert_eq!(glass(&s), [(true, 0.25); 6]);
+}
+
 #[test]
 fn surface_types_colours_faces_by_kind_over_appearances_and_restores_them() {
     let mut s = Session::default();
