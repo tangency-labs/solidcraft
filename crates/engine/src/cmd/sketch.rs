@@ -1116,6 +1116,13 @@ const FLUNG: f64 = 1000.0;
 /// run the same checks, so a parameter, a configuration row or the dimension editor cannot
 /// store a sketch whose curve has been squeezed away and which can never be solved back.
 pub(crate) fn collapse_reason(before: &Sketch, after: &Sketch) -> Option<String> {
+    // A chamfer longer than a line beside it would cross the outline, as the Chamfer tool refuses to draw it.
+    if let Some(tight) = before.chamfer_without_room(after) {
+        return Some(format!(
+            "the chamfer {} has no room: it would use up {}, the line beside it. Make that line longer or the chamfer smaller",
+            tight.chamfer, tight.line
+        ));
+    }
     if let Some(curve) = shrunk(before, after) {
         return Some(shrink_message(after, &curve));
     }

@@ -1,7 +1,7 @@
 //! Rounded corners whose radius changes: the arc grows or shrinks in its corner, and the lines
-//! beside it stay on their supports.
+//! beside it stay on their supports. And chamfered corners that a line beside them gets too short for.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use cad_values::Vec2;
 use solidcraft_geom::prelude::*;
@@ -29,7 +29,84 @@ pub struct TightRound {
     pub largest: f64,
 }
 
+/// The length (mm) that a line beside a chamfer must have before an edit, and the one it must keep
+/// after it, for the edit to be what used it up.
+const LINE_LEFT: f64 = 1e-3;
+const LINE_USED_UP: f64 = 1e-5;
+
+/// A line beside a chamfer that is too short for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UsedUpLine {
+    /// The chamfer's line.
+    pub chamfer: String,
+    /// The line beside it: the chamfer takes all of it, or ends past its far end.
+    pub line: String,
+}
+
+/// One side of a chamfer of two lines: curves and points by index.
+struct ChamferSide {
+    chamfer: usize,
+    line: usize,
+    /// The sharp corner where the two lines' extensions meet.
+    corner: usize,
+    /// Where the chamfer meets the line, and the line's other end.
+    cut: usize,
+    far: usize,
+}
+
 impl Sketch {
+    /// The chamfer that a value edit from this solved sketch to the solved `after` left no room for:
+    /// a line beside it had a length and now has none, or runs back from the chamfer's end. Such a
+    /// chamfer still meets its dimensions, so the solve alone doesn't tell.
+    pub fn chamfer_without_room(&self, after: &Sketch) -> Option<UsedUpLine> {
+        // How far the line runs on from the chamfer, away from the corner.
+        let left = |sk: &Sketch, side: &ChamferSide| {
+            let place = |p: usize| sk.points.get(p).filter(|q| self.points.get(p).is_some_and(|was| was.id == q.id)).map(|q| q.pos);
+            let (corner, cut, far) = (place(side.corner)?, place(side.cut)?, place(side.far)?);
+            Some(cad_geom::sketch::along(far - cut, cad_geom::sketch::line_direction(corner, cut)?))
+        };
+        let tight = self
+            .chamfer_sides()
+            .into_iter()
+            .find(|side| left(self, side).is_some_and(|was| was > LINE_LEFT) && left(after, side).is_some_and(|now| now < LINE_USED_UP))?;
+        Some(UsedUpLine { chamfer: self.curves.get(tight.chamfer)?.id.clone(), line: self.curves.get(tight.line)?.id.clone() })
+    }
+
+    /// The sides of the sketch's chamfers of two lines: a line from one of them to the other, and a
+    /// driving distance to one of its ends from the corner that both are held on.
+    fn chamfer_sides(&self) -> Vec<ChamferSide> {
+        let driving = || self.constraints.iter().filter(|c| !c.driven).map(|c| &c.kind);
+        let held: BTreeSet<(usize, usize)> =
+            driving().filter_map(|k| if let ConstraintKind::PointOnCurve { p, c } = k { Some((*p, *c)) } else { None }).collect();
+        if held.is_empty() {
+            return Vec::new();
+        }
+        // The lines that end at each point, each with its other end.
+        let mut lines: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
+        for line in 0..self.curves.len() {
+            if let Some((a, b)) = self.line_points(line) {
+                lines.entry(a).or_default().push((line, b));
+                lines.entry(b).or_default().push((line, a));
+            }
+        }
+        let ending_at = |p: usize| lines.get(&p).into_iter().flatten().copied();
+        let beside = |corner: usize, cut: usize| ending_at(cut).find(|(line, _)| held.contains(&(corner, *line)));
+        let mut sides = Vec::new();
+        for kind in driving() {
+            let ConstraintKind::Distance { p, q, .. } = *kind else { continue };
+            for (corner, cut) in [(p, q), (q, p)] {
+                let Some((line, far)) = beside(corner, cut) else { continue };
+                for (chamfer, other_cut) in ending_at(cut).filter(|(l, _)| *l != line && !held.contains(&(corner, *l))) {
+                    if let Some((other, other_far)) = beside(corner, other_cut).filter(|(l, _)| *l != line) {
+                        sides.push(ChamferSide { chamfer, line, corner, cut, far });
+                        sides.push(ChamferSide { chamfer, line: other, corner, cut: other_cut, far: other_far });
+                    }
+                }
+            }
+        }
+        sides
+    }
+
     /// The rounded corner that has no room for the radius `asked` gives it, the lines of this solved
     /// sketch staying where they are. `asked` is the same sketch with new dimension values. `None`
     /// when every corner has room, or when the corners that change do not all grow to one radius:

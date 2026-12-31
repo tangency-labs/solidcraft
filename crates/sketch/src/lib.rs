@@ -276,6 +276,7 @@ pub use region_offset::OffsetRegions;
 pub use region_offset::moves_profile;
 pub use region_offset::offset_regions;
 pub use rounds::TightRound;
+pub use rounds::UsedUpLine;
 pub use shape::LineInference;
 pub use shape::LineInferenceKind;
 pub use shape::Shape;

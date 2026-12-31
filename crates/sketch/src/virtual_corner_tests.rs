@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
-use crate::{Constraint, ConstraintKind, CurveKind, Sketch};
+use crate::{Constraint, ConstraintKind, CurveKind, Sketch, UsedUpLine, solve_after_value_edit};
 use cad_values::Vec2;
 use solidcraft_geom::prelude::*;
 
@@ -143,4 +143,74 @@ fn a_corner_past_an_arcs_end_extends_it_round_its_circle() {
     for (a, b) in round {
         assert!((a.dist(Vec2::new(0., 0.)) - 6.).abs() < 1e-9 && (b.dist(Vec2::new(0., 0.)) - 6.).abs() < 1e-9, "on the circle");
     }
+}
+
+/// A 20 x 10 mm rectangle from the origin whose lower right corner has a chamfer of 3 mm, held as
+/// the Rectangle and Chamfer tools hold it: the sharp corner stays on both lines, and the chamfer's
+/// ends are dimensioned from it. Gives the ids of the side's length and of the chamfer's distances.
+fn chamfered_rectangle() -> (Sketch, [String; 3]) {
+    let mut sk = Sketch::new();
+    let [start, corner, right, left, cut_x, cut_y] =
+        [(0., 0.), (20., 0.), (20., 10.), (0., 10.), (17., 0.), (20., 3.)].map(|(x, y)| point(&mut sk, x, y));
+    let mut line = |a: usize, b: usize, id: &str| {
+        let (p, q) = (sk.point(a).unwrap(), sk.point(b).unwrap());
+        sk.add_line(p, q, Some(a), Some(b), Some(id)).unwrap()
+    };
+    let bottom = line(start, cut_x, "bottom");
+    let side = line(cut_y, right, "side");
+    let top = line(right, left, "top");
+    let back = line(left, start, "back");
+    line(cut_x, cut_y, "chamfer");
+    let mut add = |kind: ConstraintKind| sk.add_constraint(kind, None).unwrap();
+    add(ConstraintKind::Horizontal { l: bottom });
+    add(ConstraintKind::Horizontal { l: top });
+    add(ConstraintKind::Vertical { l: side });
+    add(ConstraintKind::Vertical { l: back });
+    add(ConstraintKind::Coincident { p: 0, q: start });
+    add(ConstraintKind::Distance { p: start, q: corner, value: 20. });
+    let length = add(ConstraintKind::Distance { p: corner, q: right, value: 10. });
+    add(ConstraintKind::PointOnCurve { p: corner, c: bottom });
+    add(ConstraintKind::PointOnCurve { p: corner, c: side });
+    let first = add(ConstraintKind::Distance { p: corner, q: cut_x, value: 3. });
+    let second = add(ConstraintKind::Distance { p: corner, q: cut_y, value: 3. });
+    (sk, [length, first, second])
+}
+
+/// `sk` solved after the dimensions `values` names are changed. Whether the solver also calls the
+/// result turned over is its own question: the chamfer check reads the geometry alone.
+fn with_values(sk: &Sketch, values: &[(&String, f64)]) -> Sketch {
+    let (mut after, old) = (sk.clone(), sk.driving_values());
+    for (id, value) in values {
+        after.constraints.iter_mut().find(|c| c.id == **id).unwrap().kind.set_value(*value);
+    }
+    let report = solve_after_value_edit(&mut after, &old);
+    assert!(report.ok(), "{values:?}: the dimensions are met: {report:?}");
+    after
+}
+
+#[test]
+fn a_chamfer_longer_than_the_line_beside_it_has_no_room() {
+    let (sk, [length, first, second]) = chamfered_rectangle();
+    let side = Some(UsedUpLine { chamfer: "chamfer".into(), line: "side".into() });
+    // The 10 mm side has room up to 10 mm; past it, the side runs back from the chamfer's end.
+    assert_eq!(sk.chamfer_without_room(&with_values(&sk, &[(&first, 9.), (&second, 9.)])), None);
+    let crossed = with_values(&sk, &[(&first, 12.), (&second, 12.)]);
+    assert_eq!(sk.chamfer_without_room(&crossed), side);
+    assert_eq!(sk.chamfer_without_room(&with_values(&sk, &[(&second, 12.)])), side);
+    // The same where the side gets shorter than its chamfer.
+    assert_eq!(sk.chamfer_without_room(&with_values(&sk, &[(&length, 4.)])), None);
+    assert_eq!(sk.chamfer_without_room(&with_values(&sk, &[(&length, 2.)])), side);
+    // A sketch that was stored crossed can still be edited, and brought back.
+    assert_eq!(crossed.chamfer_without_room(&with_values(&crossed, &[(&first, 11.), (&second, 11.)])), None);
+    assert_eq!(crossed.chamfer_without_room(&with_values(&crossed, &[(&first, 3.), (&second, 3.)])), None);
+}
+
+#[test]
+fn a_line_without_a_sharp_corner_kept_for_it_is_no_chamfer() {
+    // The same outline and the same change, the corner held on one of the two lines only.
+    let (mut sk, [_, first, second]) = chamfered_rectangle();
+    let crossed = with_values(&sk, &[(&first, 12.), (&second, 12.)]);
+    let bottom = sk.curve_index("bottom").unwrap();
+    sk.constraints.retain(|c| !matches!(c.kind, ConstraintKind::PointOnCurve { c, .. } if c == bottom));
+    assert_eq!(sk.chamfer_without_room(&crossed), None);
 }
