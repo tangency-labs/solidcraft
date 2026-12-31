@@ -9,12 +9,16 @@
 //! that has to make way is dropped: a later step can miss its body and say so, but never moves to
 //! another one.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
 use solidcraft_kernel as kernel;
 
-use crate::{Document, Feature, FeatureKind, ModelBody, ModelState, PatternAddress};
+use crate::{DocError, Document, Feature, FeatureKind, ModelBody, ModelState, PatternAddress};
 
 /// The pieces a pattern's Join left, by the copies in them ([`pattern_pieces`]).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PatternPieces {
     /// The address of the copy in each place.
     copies: Vec<PatternAddress>,
@@ -30,7 +34,48 @@ pub struct PatternPieces {
     others: u32,
 }
 
+/// Copy places become indices into the stored names. Check them before they can grow
+/// a name list, and require each copy to belong to at most one piece. Copies joined
+/// to the source itself are made but absent from the separate pieces.
+pub(crate) fn read_inactive<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Arc<PatternPieces>>, D::Error> {
+    let Some(saved) = Option::<PatternPieces>::deserialize(d)? else { return Ok(None) };
+    let mut made = BTreeSet::new();
+    if saved.copies.len() > crate::MAX_PATTERN_INSTANCES
+        || saved.made.iter().any(|&place| place >= saved.copies.len() || !made.insert(place))
+        || saved.pieces.as_ref().is_some_and(|pieces| {
+            pieces.len() != saved.names.len() || pieces.iter().any(|piece| piece.is_empty() || piece.iter().any(|place| !made.remove(place)))
+        })
+    {
+        return Err(serde::de::Error::custom("invalid copy places in a joined pattern"));
+    }
+    Ok(Some(Arc::new(saved)))
+}
+
 impl PatternPieces {
+    /// The body copied from.
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    /// The pieces' saved names.
+    pub fn names(&self) -> &[String] {
+        &self.names
+    }
+
+    /// Give the saved pieces and their source their renamed bodies. Returns whether any name changed.
+    pub fn remap_bodies(&mut self, bodies: &BTreeMap<String, String>) -> bool {
+        let mut changed = false;
+        for name in std::iter::once(&mut self.source).chain(&mut self.names) {
+            if let Some(copy) = bodies.get(name.as_str())
+                && copy != name
+            {
+                name.clone_from(copy);
+                changed = true;
+            }
+        }
+        changed
+    }
+
     fn same_copies(&self, other: &Self) -> bool {
         self.copies == other.copies && self.made == other.made && self.pieces == other.pieces && self.names.len() == other.names.len()
     }
@@ -129,6 +174,25 @@ fn own_names(stored: &[String], by_place: bool, was: &PatternPieces, pieces: &[V
 /// The number in a copy's name `source (n)`.
 fn numbered_after(name: &str, source: &str) -> Option<u32> {
     name.trim().strip_prefix(source.trim())?.strip_prefix(" (")?.strip_suffix(')')?.parse().ok()
+}
+
+/// Error `e` of feature `f`, with the reason where it is an unknown body that was a piece of an
+/// earlier joined Pattern: none of the pieces has that name now. `left` gives the model an earlier
+/// feature left. A piece that was there and that a feature in between used up keeps the plain error.
+pub(crate) fn explain_lost_piece<'a>(doc: &Document, f: &Feature, left: &dyn Fn(u64) -> Option<&'a ModelState>, e: DocError) -> DocError {
+    let DocError::Unknown(what) = &e else { return e };
+    let Some(name) = what.strip_prefix("body `").and_then(|w| w.strip_suffix('`')) else { return e };
+    let was_piece = |g: &&Feature| {
+        let Some(after) = left(g.id).filter(|_| !g.suppressed && names_follow_copies(g)) else { return false };
+        let FeatureKind::Pattern { features, bodies, .. } = &g.kind else { return false };
+        let source = |b: &&ModelBody| features.iter().any(|h| h.0 == b.feature) || bodies.iter().any(|n| *n == b.name);
+        after.body(name).is_none()
+            && (g.body_names.iter().any(|n| n == name) || after.bodies.iter().filter(source).any(|b| numbered_after(name, &b.name).is_some()))
+    };
+    match doc.features.iter().take_while(|g| g.id != f.id).filter(was_piece).last() {
+        Some(g) => DocError::Unknown(format!("{what}: none of the pieces of {} has this name now; pick the piece again", g.name)),
+        None => e,
+    }
 }
 
 /// The highest number `n` of a body `source (n)` that a feature after `id` names.

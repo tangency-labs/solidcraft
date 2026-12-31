@@ -11,7 +11,9 @@ use solidcraft_kernel_api::FacePicks;
 use solidcraft_kernel_api::OpKind;
 use solidcraft_kernel_api::record::Vec3;
 
-pub use solidcraft_kernel_api::picks::{CylinderFace, CylinderStart, EdgeBeside, EdgeCircle, EdgeSought, EndOpening, FieldKind, PieceSides};
+pub use solidcraft_kernel_api::picks::{
+    CylinderFace, CylinderStart, EdgeBeside, EdgeCircle, EdgeSought, EndOpening, FieldKind, FlatHoleSupport, PieceSides,
+};
 
 #[cfg(not(feature = "solidcore"))]
 use crate::stub::{NO_KERNEL, unanswered};
@@ -50,6 +52,18 @@ pub fn cylinder_between_rims(b: &Body, face: usize) -> Option<CylinderFace> {
         Which::Solidcore => Solidcore.cylinder_between_rims(b, face),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => unanswered("cylinder_between_rims", None),
+    }
+}
+
+/// The flat face reached from the hole wall's rim nearest `near`, across widening internal
+/// cones, or directly when no cone is present. Reads exact topology and whole circular rims.
+#[must_use]
+pub fn flat_hole_support(b: &Body, face: usize, near: Vec3) -> Option<FlatHoleSupport> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.flat_hole_support(b, face, near),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("flat_hole_support", None),
     }
 }
 

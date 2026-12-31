@@ -24,6 +24,7 @@ mod ply;
 mod read;
 mod rhino;
 mod step;
+mod step_xml;
 mod stl;
 mod text_points;
 mod threemf;
@@ -335,6 +336,7 @@ const VIEW_DXF_OPTIONS: &[OptionSpec] = &[
         label: "Hidden edges",
         kind: OptionKind::Choice { choices: &[("omit", "Omitted"), ("dashed", "Dashed")], default: 0 },
     },
+    OptionSpec { param: "tangent_edges", label: "Tangent edges", kind: OptionKind::Bool { default: true } },
     OptionSpec {
         param: "tolerance",
         label: "Tolerance",
@@ -377,8 +379,13 @@ static DESIGN_KIND: WriteKind = from_design(
     &[],
     &write::FromDesign("sc (save the document instead)"),
 );
-static GLB_KIND: WriteKind =
-    from_design(&["glb"], "Glb", "GLB", &["hierarchy", "visible_only"], &write::FromDesign("glb (its looks come from the design; use file.export)"));
+static GLB_KIND: WriteKind = from_design(
+    &["glb"],
+    "Glb",
+    "GLB",
+    &["face_ids", "hierarchy", "visible_only"],
+    &write::FromDesign("glb (its looks come from the design; use file.export)"),
+);
 /// A robot description of the assembly with its mesh files ([`crate::urdf()`]).
 static URDF_KIND: WriteKind = from_design(&["urdf"], "Urdf", "URDF", &[], &write::FromDesign("urdf (an assembly package; use file.export)"));
 /// A Gazebo model folder of the design ([`crate::sdf_model`]).
@@ -386,6 +393,9 @@ static SDF_KIND: WriteKind = from_design(&["sdf"], "Sdf", "SDF", &[], &write::Fr
 /// A MuJoCo model of the assembly with its mesh files ([`crate::mjcf()`]). By name only: `.xml` is
 /// any XML, which an exporter plugin may claim.
 static MJCF_KIND: WriteKind = from_design(&["mjcf"], "Mjcf", "MJCF", &[], &write::FromDesign("mjcf (an assembly package; use file.export)"));
+/// The design's steps as OpenSCAD code ([`solidcraft_doc::write_openscad`]).
+static SCAD_KIND: WriteKind =
+    from_design(&["scad"], "Scad", "OpenSCAD", &["visible_only"], &write::FromDesign("scad (code of the design's steps; use file.export)"));
 
 static DESIGN: FormatSpec = FormatSpec {
     id: "design",
@@ -469,6 +479,16 @@ static MJCF: FormatSpec = FormatSpec {
     export: Some(ExportSpec { command: "file.export", format: Some("mjcf"), options: &[], scope: ExportScope::Design, lossless: false }),
 };
 
+static SCAD: FormatSpec = FormatSpec {
+    id: "scad",
+    label: "OpenSCAD code",
+    extensions: &["scad"],
+    role: Role::Artifact,
+    writes: &[&SCAD_KIND],
+    import: None,
+    export: Some(ExportSpec { command: "file.export", format: None, options: &[], scope: ExportScope::Design, lossless: false }),
+};
+
 static DESIGN_JSON: FormatSpec = FormatSpec {
     id: "design-json",
     label: "Design as JSON",
@@ -516,6 +536,7 @@ pub static FORMATS: &[&FormatSpec] = &[
     &DESIGN,
     &DRAWING,
     &step::FORMAT,
+    &step_xml::FORMAT,
     &iges::FORMAT,
     &freecad::FORMAT,
     &rhino::FORMAT,
@@ -538,6 +559,7 @@ pub static FORMATS: &[&FormatSpec] = &[
     &URDF,
     &SDF,
     &MJCF,
+    &SCAD,
     &DESIGN_JSON,
     &DXF_SKETCH,
     &VIEW_DXF,
@@ -764,7 +786,7 @@ mod tests {
         for e in with_target(ImportTarget::Brep) {
             assert!(crate::is_step_path(&format!("part.{e}")), "is_step_path misses .{e}");
         }
-        for e in ["step", "stp", "igs", "iges", "fcstd", "3dm"] {
+        for e in ["step", "stp", "stpx", "igs", "iges", "fcstd", "3dm"] {
             assert!(with_target(ImportTarget::Brep).contains(&e), "registry misses B-rep .{e}");
         }
         for e in with_target(ImportTarget::Kicad) {
@@ -902,7 +924,8 @@ mod tests {
         let find = |label: &str| native.iter().find(|(l, _)| *l == label).map(|(_, e)| e.clone()).unwrap_or_default();
         assert_eq!(find("SolidCraft design (container or JSON)"), vec!["sc", "scprt", "scasm", "solidcraft", "json"]);
         assert_eq!(find("SolidCraft drawing"), vec!["scdwg"]);
-        assert_eq!(find("STEP"), vec!["step", "stp"]);
+        assert_eq!(find("STEP"), vec!["step", "stp", "stpz", "stepz", "step.gz", "stp.gz"]);
+        assert_eq!(find("STEP XML"), vec!["stpx"]);
         assert_eq!(find("IGES"), vec!["igs", "iges"]);
         assert_eq!(find("FreeCAD and Rhino"), vec!["fcstd", "3dm"]);
         assert_eq!(find("Creo"), vec!["prt", "asm"]);

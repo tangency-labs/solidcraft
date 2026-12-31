@@ -72,9 +72,14 @@ created:
 
 ## Joint dynamics
 
-`joint.dynamics {joint, index?, effort?, velocity?, damping?, friction?}` saves what a simulator
-reads for one joint value, in the design, in SI units: effort in N or N m, velocity in m/s or rad/s,
-damping in N s/m or N m s/rad, friction in N or N m. Editing a joint shows them under **Dynamics**.
+`joint.dynamics {joint, index?, effort?, velocity?, damping?, friction?, armature?, drive_stiffness?,
+drive_damping?, drive_target?}` saves what a simulator reads for one joint value, in the design, in
+SI units: effort in N or N m, velocity in m/s or rad/s, damping in N s/m or N m s/rad, friction in N
+or N m, armature (a motor's rotor inertia seen at the joint) in kg or kg m², and a position drive's
+stiffness (N/m or N m/rad), damping and target (m or rad), its output limited by the effort. URDF
+has no armature or drive: MJCF writes the armature, OpenUSD physics both. Edit Joint shows effort,
+velocity, damping and friction under **Dynamics**. Set the armature and the drive with
+`joint.dynamics`; Edit Joint keeps those values. `joint.list` reports all of them.
 The joint solver does not use them. `damping` and `friction` are written as `<dynamics>` only where
 set. In a chain, each step uses the values of the joint value it follows.
 
@@ -100,6 +105,12 @@ set. In a chain, each step uses the values of the joint value it follows.
   the centre of mass stays and the inertia is scaled. Nested components are links of their own and keep
   theirs. The root design can't take one: move those bodies into a component. Properties and the bill
   of materials keep showing the mass worked out from the bodies.
+- **A body's own mass:** `body.mass {body, mass}` (kg) makes one body weigh that instead of its volume
+  times its material's density, here and in properties, the bill of materials, the joint tools and the
+  MJCF, SDF and OpenUSD exports: its centre of mass stays its shape's and its inertia scales with it,
+  and it keeps its material and look. `mass: null` takes it off; `include: false` leaves a body out of
+  the mass altogether (a drawn cable). A linked design's bodies come with the masses given there, and
+  Update Links follows them until `body.mass` sets the body in the assembly.
 - **Open surfaces** are drawn but add no mass or collision, with a warning naming them.
 - **A link with no mass** (only surfaces, no bodies, or a chain's in-between link) gets a token
   mass of 1e-6 kg and inertia of 1e-12 kg m², because Gazebo drops massless links and breaks
@@ -212,7 +223,7 @@ shape that gives it a volume. It still adds no mass.
 
 ## Linked sub-assemblies
 
-A component linked to another document (`component.link`) is one block by default. With
+A component linked to another document (`component.insert_design`) is one block by default. With
 `expand_linked: true` the export reads the child document through the same linked-document loader
 and folder scope as the rest of the app, and puts the child's links and joints in the tree. The
 child is joined to the placement link by a fixed joint, and every child element is named
