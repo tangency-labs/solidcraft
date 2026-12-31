@@ -108,15 +108,6 @@ fn asks_for_tests(tokens: proc_macro2::TokenStream) -> bool {
     })
 }
 
-/// Whether any identifier in `tokens` is one `wanted` takes.
-fn names(tokens: proc_macro2::TokenStream, wanted: &dyn Fn(&str) -> bool) -> bool {
-    tokens.into_iter().any(|t| match t {
-        proc_macro2::TokenTree::Ident(i) => wanted(&i.to_string()),
-        proc_macro2::TokenTree::Group(g) => names(g.stream(), wanted),
-        _ => false,
-    })
-}
-
 fn is_pub(vis: &syn::Visibility) -> bool {
     matches!(vis, syn::Visibility::Public(_))
 }
