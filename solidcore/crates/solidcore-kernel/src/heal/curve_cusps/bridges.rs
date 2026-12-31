@@ -327,8 +327,8 @@ impl SharpEdge {
             [self.tolerance, allowed],
             None,
         )?;
-        Ok(match gap {
-            Some(gap) if gap <= allowed => {
+        Ok(match proved_within(gap, allowed) {
+            Some(gap) => {
                 let (holder, face) = (t.holder, t.face);
                 let bridge = Bridged {
                     holder,
@@ -338,7 +338,7 @@ impl SharpEdge {
                 };
                 Tried::Made(bridge, gap)
             }
-            _ => Tried::Refused,
+            None => Tried::Refused,
         })
     }
 
@@ -376,6 +376,12 @@ impl SharpEdge {
         }
         Ok(best.map(|(made, _)| made))
     }
+}
+
+/// `gap` where it is proved within `allowed`. An infinite one says that nothing was proved, also where
+/// the caller lets the edge grow without a limit. Pinned by `an_unproved_gap_is_within_no_limit`.
+fn proved_within(gap: Option<f64>, allowed: f64) -> Option<f64> {
+    gap.filter(|gap| gap.is_finite() && *gap <= allowed)
 }
 
 /// The edge curve's own B-spline in space; `None` for a curve of another kind.
@@ -577,6 +583,23 @@ mod tests {
     use crate::math::{Point2, Point3};
     use crate::topology::brep::p3::edit_brep;
     use crate::topology::brep::validation::{check_brep, CheckLevel};
+
+    /// (#39522 review) A bridge is taken by a proved gap alone: with no limit on the growth an infinite
+    /// gap would otherwise become the tolerance of the edge and of its vertices.
+    #[test]
+    fn an_unproved_gap_is_within_no_limit() {
+        for (gap, allowed, taken) in [
+            (Some(2e-3), 1e-2, Some(2e-3)),
+            (Some(2e-3), f64::INFINITY, Some(2e-3)),
+            (Some(2e-2), 1e-2, None),
+            (Some(f64::INFINITY), 1e-2, None),
+            (Some(f64::INFINITY), f64::INFINITY, None),
+            (Some(f64::NAN), f64::INFINITY, None),
+            (None, f64::INFINITY, None),
+        ] {
+            assert_eq!(proved_within(gap, allowed), taken, "{gap:?} in {allowed}");
+        }
+    }
 
     /// A 10 mm cube and its edges, with one of them stepping sideways as an intersection curve does
     /// where the error of one of its surfaces crosses it.
