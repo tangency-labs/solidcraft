@@ -17,7 +17,8 @@ use super::check::whole;
 use super::types::{Point3, StringList};
 use crate::params;
 
-/// Assign an identification colour to exactly one target in the modelling view.
+/// Assign an identification colour in the modelling view: to one `body`, `feature` or
+/// `component`, or in one undo step to everything the lists name.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = identification_target)]
 pub struct IdentificationColorParams {
@@ -33,16 +34,36 @@ pub struct IdentificationColorParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "u64")]
     pub component: Option<u64>,
-    /// Omit or pass null to clear this assignment.
+    /// Several bodies, by name. The three lists can be combined; one unknown entry refuses the call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "StringList")]
+    pub bodies: Option<StringList>,
+    /// Several features, by id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<u64>")]
+    pub features: Option<Vec<u64>>,
+    /// Several components, by id (0 for the design root).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<u64>")]
+    pub components: Option<Vec<u64>>,
+    /// Omit or pass null to clear the assignments.
     #[serde(default)]
     pub color: Option<ColorParam>,
-    /// Cover local colours without removing them. Only for a body or component with a colour.
+    /// Cover local colours without removing them. Only for bodies or components with a colour.
     #[serde(default)]
     pub uniform: bool,
 }
 
 fn identification_target(schema: &mut Schema) {
-    schema.insert("oneOf".into(), json!([{"required":["body"]},{"required":["feature"]},{"required":["component"]}]));
+    schema.insert(
+        "oneOf".into(),
+        json!([
+            {"required":["body"]},
+            {"required":["feature"]},
+            {"required":["component"]},
+            {"anyOf":[{"required":["bodies"]},{"required":["features"]},{"required":["components"]}]},
+        ]),
+    );
 }
 
 #[derive(Debug, Serialize, JsonSchema)]

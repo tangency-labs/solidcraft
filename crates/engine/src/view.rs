@@ -1253,6 +1253,45 @@ pub fn component_color(s: &Session, component: u64) -> Option<[u8; 3]> {
     Some(s.doc.component_identification_color(component))
 }
 
+/// The colours Component Colors gives a body: the whole body's, or none where it keeps its own
+/// look, and those of single faces.
+pub struct ComponentColors {
+    pub body: Option<[u8; 3]>,
+    pub faces: Vec<(usize, [u8; 3])>,
+}
+
+/// What Component Colors draws `body` of `doc` in, for the window and for pictures. `None` while
+/// it is off. `doc` is the session's design, or the one a preview shows in its place.
+pub fn component_colors(s: &Session, doc: &solidcraft_doc::Document, body: &solidcraft_doc::ModelBody) -> Option<ComponentColors> {
+    s.colored_components?;
+    Some(if s.shows_marks_only() {
+        let marks = doc.identification_marks(body);
+        ComponentColors { body: marks.body.map(|tint| tint.color), faces: marks.faces }
+    } else {
+        ComponentColors { body: Some(doc.identification_tint(body).color), faces: doc.identification_faces(body) }
+    })
+}
+
+/// The faces of `body` with a look of their own while its marked faces show `marks`: the design's
+/// look for the others, the plain identification colour, as see-through as the face is, for those.
+pub fn marked_face_looks(
+    doc: &solidcraft_doc::Document,
+    body: &solidcraft_doc::ModelBody,
+    marks: &[(usize, [u8; 3])],
+) -> Vec<(usize, solidcraft_doc::appearance::Look)> {
+    let own = doc.face_colors(body);
+    if marks.is_empty() {
+        return own;
+    }
+    let mut looks: std::collections::BTreeMap<_, _> = own.into_iter().collect();
+    let opacity = doc.model_body_opacity(body);
+    for (face, color) in marks {
+        let opacity = looks.get(face).map_or(opacity, |look| look.opacity);
+        looks.insert(*face, solidcraft_doc::appearance::Look::custom(*color, opacity));
+    }
+    looks.into_iter().collect()
+}
+
 /// The scene for a headless render, cut by the session's section. A model that cannot be placed
 /// is the error.
 pub fn scene(s: &Session, cam: &Camera) -> Result<Scene> {
@@ -1728,13 +1767,13 @@ fn build_scene(
         // The body's appearance (or imported colour) and faces with looks of their own, as in
         // the viewport.
         let to8 = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let identified = component_colors(s, &s.doc, body).filter(|_| !selected && !s.surface_types);
         let color = if selected {
             p.body_selected
         } else if s.surface_types {
             // Surface Types: a plane keeps the stock grey, whatever look the body has.
             p.body
-        } else if s.colored_components.is_some() {
-            let [r, g, b] = s.doc.identification_tint(body).color;
+        } else if let Some([r, g, b]) = identified.as_ref().and_then(|own| own.body) {
             Rgb(r, g, b)
         } else {
             s.doc.body_color(body).map_or(p.body, |[r, g, b]| Rgb(to8(r), to8(g), to8(b)))
@@ -1746,14 +1785,15 @@ fn build_scene(
             // Surface Types: each face in its kind's colour, whatever look the design gives it.
             all_faces_opaque = Some(true);
             surface_types_face_colors(&body.body, &p.kernel_kinds)
-        } else if s.colored_components.is_some() {
+        } else if let Some(own) = identified.as_ref().filter(|own| own.body.is_some()) {
             // Identification colours share the body's opacity and have no surface finish.
             all_faces_opaque = Some(true);
-            s.doc.identification_faces(body).into_iter().filter_map(|(f, [r, g, b])| Some((u32::try_from(f).ok()?, Rgb(r, g, b), None))).collect()
+            own.faces.iter().filter_map(|(f, [r, g, b])| Some((u32::try_from(*f).ok()?, Rgb(*r, *g, *b), None))).collect()
         } else {
             let mut out = Vec::new();
             let mut opaque = true;
-            for (f, l) in s.doc.face_colors(body) {
+            let marks = identified.as_ref().map_or(&[][..], |own| &own.faces);
+            for (f, l) in marked_face_looks(&s.doc, body, marks) {
                 opaque &= l.opacity >= 0.999;
                 // A face with a look of its own takes that look's finish; a see-through one is
                 // drawn as glass, without one.
@@ -1770,7 +1810,7 @@ fn build_scene(
         // The body's finish (metallic, roughness, IOR), if its appearance has one: the picture
         // shades the body with it, as the modelling viewport does. A body drawn in another
         // colour (a selection, a coloured component) or drawn see-through has none.
-        let finish = if selected || s.surface_types || s.colored_components.is_some() {
+        let finish = if selected || s.surface_types || identified.as_ref().is_some_and(|own| own.body.is_some()) {
             None
         } else {
             let look = s.doc.model_body_look(body).map(|l| l.opaque_surface()).transpose().map_err(|e| EngineError::Other(e.to_string()))?;

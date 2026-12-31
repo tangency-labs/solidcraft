@@ -296,8 +296,8 @@ pub struct BodyFeaturesParams {
     pub body: Option<String>,
 }
 
-/// Show or hide the temporary component colours (`inspect.colored_components`): the one flag
-/// the command reads, as its handler reads it (`cmd/inspect.rs`'s `colored_components`).
+/// Show or hide the temporary component colours (`inspect.colored_components`), and choose what
+/// unmarked geometry looks like meanwhile (`cmd/inspect.rs`'s `colored_components`).
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ColoredComponentsParams {
@@ -305,6 +305,16 @@ pub struct ColoredComponentsParams {
     #[serde(default, deserialize_with = "enabled_flag", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub enabled: Option<bool>,
+    /// While a body, feature or component has an identification colour: true (the default) keeps
+    /// the own appearance of everything unmarked, false gives it the components' automatic
+    /// colours. Without `enabled` it leaves the colours on or off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub keep_original: Option<bool>,
+    /// True hides the colours, as `enabled: false` does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub clear: Option<bool>,
 }
 
 /// `true` or `false`; anything else, `null` included, is the handler's own message.
@@ -321,6 +331,8 @@ pub struct ColoredComponentsResult {
     /// Whether the temporary component colours are shown. They are a view setting: never saved
     /// with the design, and no appearance is changed.
     pub enabled: bool,
+    /// Whether unmarked geometry keeps its own appearance beside identification colours.
+    pub keep_original: bool,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

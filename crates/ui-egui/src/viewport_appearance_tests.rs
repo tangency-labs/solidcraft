@@ -541,7 +541,7 @@ fn a_cut_by_a_marked_body_repaints_with_the_tool_s_and_the_combine_s_mark() {
     app.run("solid.box", json!({"length":12,"width":10,"height":10,"corner":[10,10,5],"body_name":"Tool"})).unwrap();
     let cut = app.run("solid.combine", json!({"operation":"cut","target":"Plate","tools":["Tool"],"keep_tools":true})).unwrap()["feature"].clone();
     app.run("select.clear", json!({})).unwrap();
-    app.run("inspect.colored_components", json!({"enabled":true})).unwrap();
+    app.run("inspect.colored_components", json!({"enabled":true,"keep_original":false})).unwrap();
     let state = app.session.world_state().unwrap();
     let plate = state.body("Plate").unwrap();
     let floor = doc::appearance::one_face_at(plate, Vec3::new(16.0, 15.0, 5.0)).unwrap();
@@ -561,6 +561,88 @@ fn a_cut_by_a_marked_body_repaints_with_the_tool_s_and_the_combine_s_mark() {
     assert_eq!(colours(&app), [blue, plain]);
     app.run("edit.undo", json!({})).unwrap();
     assert_eq!(colours(&app), [plain, plain]);
+}
+
+/// #45740: a body marked red in its menu goes into a Combine as the tool and as the target: its
+/// faces stay red in the window, and the other body's keep the look they had.
+#[test]
+fn a_red_body_s_faces_stay_red_in_a_combine_either_way() {
+    use crate::context_menu::{Target, entries, run_item};
+    for (target, tool) in [("Plate", "Tool"), ("Tool", "Plate")] {
+        let mut app = SolveApp::new(Session::default(), Services::default());
+        app.run("solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Plate"})).unwrap();
+        app.run("solid.box", json!({"length":12,"width":10,"height":10,"corner":[10,10,5],"operation":"new_body","body_name":"Tool"})).unwrap();
+        app.run("appearance.assign", json!({"bodies":["Plate","Tool"],"color":"#2244cc"})).unwrap();
+        app.run("select.clear", json!({})).unwrap();
+        let menu = entries(&app, &Target::Body { name: "Tool".into() }).into_iter().find(|i| i.id == "appearance.identification_color").unwrap();
+        let red = menu.children.iter().find(|i| i.label == "#E65C5C").unwrap().clone();
+        run_item(&mut app, &red, egui::Pos2::ZERO);
+        app.run("solid.combine", json!({"operation":"join","target":target,"tools":[tool]})).unwrap();
+        app.run("select.clear", json!({})).unwrap();
+        let state = app.session.world_state().unwrap();
+        let body = state.body(target).unwrap();
+        assert_eq!(app.session.doc.identification_marks(body).body, None, "{target}: the mark covers part of the body");
+        let colours = |app: &SolveApp| {
+            let scene = build_scene(app);
+            let slots = app.viewport.palette.lock().unwrap().slots(target).unwrap();
+            // The tool's top and one side of it, then the plate's top and underside.
+            [[16.0, 15.0, 15.0], [10.0, 15.0, 12.0], [3.0, 3.0, 10.0], [3.0, 3.0, 0.0]].map(|[x, y, z]| {
+                let face = doc::appearance::one_face_at(body, Vec3::new(x, y, z)).unwrap();
+                scene.palette.get(slots.face(face)).unwrap()
+            })
+        };
+        let (red, own) = ([0xE6, 0x5C, 0x5C, 255], [0x22, 0x44, 0xCC, 255]);
+        assert_eq!(colours(&app), [red, red, own, own], "into {target}");
+        app.run("inspect.colored_components", json!({"clear":true})).unwrap();
+        assert_eq!(colours(&app), [own; 4], "into {target}");
+        app.run("inspect.colored_components", json!({"enabled":true})).unwrap();
+        assert_eq!(colours(&app), [red, red, own, own], "into {target}");
+    }
+}
+
+/// #45740: beside identification colours the window draws everything unmarked as it does without
+/// Component Colors: its colour, face colours, finish and transparency.
+#[test]
+fn unmarked_bodies_keep_their_look_beside_identification_colors() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.ui.ground_shadow = false;
+    app.set_origin_shown(false);
+    app.run("solid.box", json!({"length":20,"width":20,"height":10,"body_name":"Plate"})).unwrap();
+    let metal = json!({"metallic":1.0,"roughness":0.3,"dielectric_ior":1.5});
+    app.run("appearance.assign", json!({"bodies":["Plate"],"color":"#335577","pbr":metal})).unwrap();
+    let cut = app.run("solid.cylinder", json!({"base":[10,10,-1],"radius":3,"height":12,"operation":"cut"})).unwrap()["feature"].clone();
+    app.run("solid.box", json!({"corner":[40,0,0],"length":20,"width":20,"height":10,"operation":"new_body","body_name":"Guard"})).unwrap();
+    app.run("appearance.assign", json!({"bodies":["Guard"],"color":"#2244cc","opacity":0.4})).unwrap();
+    app.run("appearance.assign", json!({"faces":[[50,10,10]],"color":"#cc3344"})).unwrap();
+    app.run("select.clear", json!({})).unwrap();
+    let state = app.session.world_state().unwrap();
+    let look = |app: &SolveApp, name: &str| {
+        let resolved = super::resolve_appearance(app, &app.session.doc, state.body(name).unwrap());
+        let mut faces: Vec<_> = resolved.face_looks.iter().map(|(f, l)| (*f, l.color, l.opacity.to_bits())).collect();
+        faces.sort_unstable();
+        (resolved.component, resolved.body, resolved.opacity.to_bits(), resolved.pbr.is_some(), faces)
+    };
+    let (plate, guard) = (look(&app, "Plate"), look(&app, "Guard"));
+    app.run("appearance.identification_color", json!({"feature":cut,"color":[200,20,20]})).unwrap();
+    assert_eq!(look(&app, "Guard"), guard);
+    let marked = look(&app, "Plate");
+    assert_eq!((marked.0, marked.1, marked.2, marked.3), (plate.0, plate.1, plate.2, plate.3), "the finish of the unmarked faces");
+    assert_eq!(marked.4.iter().map(|f| f.1).collect::<Vec<_>>(), [[200, 20, 20]], "the hole's wall alone");
+
+    // The cached looks follow a mark that has the very colour the palette gives.
+    let cached = |app: &SolveApp| super::cached_appearance(app, &app.session.doc, state.body("Guard").unwrap()).component;
+    assert_eq!(cached(&app), None);
+    let automatic = app.session.doc.component_identification_color(0);
+    app.run("appearance.identification_color", json!({"body":"Guard","color":automatic})).unwrap();
+    assert_eq!(cached(&app), Some(egui::Color32::from_rgb(automatic[0], automatic[1], automatic[2])));
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(cached(&app), None);
+    let key = super::scene_key(&app);
+    app.run("inspect.colored_components", json!({"keep_original":false})).unwrap();
+    assert_ne!(super::scene_key(&app), key);
+    assert!(look(&app, "Guard").0.is_some(), "the automatic colours by choice");
+    app.run("inspect.colored_components", json!({"enabled":false,"keep_original":true})).unwrap();
+    assert_eq!((look(&app, "Plate"), look(&app, "Guard")), (plate, guard));
 }
 
 #[test]

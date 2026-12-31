@@ -1004,7 +1004,7 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
     let suppress = if feature.suppressed { tr!("timeline.unsuppress_features") } else { tr!("timeline.suppress_features") };
     let targets = menu_targets(app, id);
     v.push(rule.one(Item::action("ui.rename", "Rename", "rename").with(json!({ "feature": id, "dialog": true }))));
-    v.extend(crate::context_menu::feature_color_item(app, feature, &rule));
+    v.extend(crate::context_menu::feature_color_item(app, feature));
     // The folders, for the selected features, or for this one when it isn't selected.
     v.extend(crate::timeline_folders::menu_items(app, &targets, &[]));
     // On several selected features the entry for them all takes this one's place. With the

@@ -9571,8 +9571,9 @@ pub(crate) fn takes_full_height(kind: &Kind) -> bool {
 /// Sketch Palette keeps the right there, and the dialog takes the left so both stay on screen.
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     crate::press_pull::sync(app);
-    // The Custom Opacity card is drawn after this dialog and owns the keyboard while it is open.
-    let opacity_card = crate::opacity_menu::asking(app);
+    // The Custom Opacity and More Colors cards are drawn after this dialog and own the keyboard
+    // while they are open.
+    let opacity_card = crate::opacity_menu::asking(app) || crate::identification_menu::asking(app);
     let escape_routed_here =
         !opacity_card && (!crate::viewport_status::enabled(app) || app.escape_owner.is_none_or(|owner| owner == crate::EscapeOwner::Dialog));
     // Editors can consume Escape while dropping focus. Keep the press for the command's

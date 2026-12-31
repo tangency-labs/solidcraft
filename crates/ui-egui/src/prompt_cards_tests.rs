@@ -766,3 +766,62 @@ fn device_buttons_run_no_command_behind_a_question_card() {
     press(&mut h, 0b01);
     assert_eq!(h.app.session.undo.len(), undo - 1, "with the card gone the button works");
 }
+
+/// Identification Color's More Colors card for two bodies, one marked already.
+fn more_identification_colors() -> Harness {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    for (name, x) in [("Plate", 0), ("Stock", 30)] {
+        let block = json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "operation": "new_body", "body_name": name});
+        h.app.run("solid.box", block).unwrap();
+    }
+    h.app.run("appearance.identification_color", json!({"body": "Plate", "color": "#ff0000"})).unwrap();
+    let bodies = json!([{"type": "body", "name": "Plate"}, {"type": "body", "name": "Stock"}]);
+    h.app.run("select.set", json!({"items": bodies})).unwrap();
+    let body = crate::context_menu::Target::Body { name: "Stock".into() };
+    let item = crate::context_menu::entries(&h.app, &body)
+        .into_iter()
+        .find(|i| i.id == "appearance.identification_color")
+        .and_then(|menu| menu.children.into_iter().find(|i| i.id == "ui.identificationColor"))
+        .unwrap();
+    crate::context_menu::run_item(&mut h.app, &item, egui::Pos2::ZERO);
+    card_is_drawn(&mut h);
+    h
+}
+
+/// #45740: any colour for everything selected, by the same picker as Appearance, in one undo step.
+#[test]
+fn more_identification_colors_take_a_free_colour_on_ok_alone() {
+    let marks = |h: &Harness| ["Plate", "Stock"].map(|name| h.app.session.doc.identification_body(name).map(|t| t.color));
+    let red = Some([255, 0, 0]);
+    let mut h = more_identification_colors();
+    assert!(scenario::rect_of("dialog:report:identification_color_targets").is_some(), "it names what it colours");
+    let undo = h.app.session.undo.len();
+    h.app.menu.identification.as_mut().unwrap().color = [18, 52, 86];
+    h.frames(2);
+    assert_eq!(marks(&h), [red, None], "nothing changes before OK");
+    press(&mut h, "OK");
+    h.frames(3);
+    assert!(h.app.menu.identification.is_none());
+    assert_eq!(marks(&h), [Some([18, 52, 86]); 2]);
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(marks(&h), [red, None]);
+
+    for leave in ["Escape", "Cancel", "close"] {
+        let mut h = more_identification_colors();
+        h.app.menu.identification.as_mut().unwrap().color = [18, 52, 86];
+        match leave {
+            "Escape" => h.step(&json!({"key": "Escape"})).unwrap(),
+            "close" => h.step(&json!({"click": {"handle": "dialog:close"}})).unwrap(),
+            button => press(&mut h, button),
+        }
+        h.frames(3);
+        assert!(h.app.menu.identification.is_none(), "{leave}");
+        assert_eq!(marks(&h), [red, None], "{leave}");
+    }
+    let mut h = more_identification_colors();
+    h.app.run("file.new", json!({"name": "Other"})).unwrap();
+    h.frames(3);
+    assert!(h.app.menu.identification.is_none(), "it was asked for another design");
+}

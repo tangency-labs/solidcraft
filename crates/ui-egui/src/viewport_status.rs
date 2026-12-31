@@ -22,6 +22,10 @@ fn allowed(app: &SolveApp) -> Vec<StatusId> {
     }
     if app.preferences.viewport_analysis_status {
         ids.extend([StatusId::SurfaceAnalysis, StatusId::Continuity, StatusId::ControlNet]);
+        // Render draws the finish, whatever Component Colors is set to.
+        if !crate::render_workspace::active(app) {
+            ids.push(StatusId::ComponentColors);
+        }
     }
     if app.preferences.viewport_section_status {
         ids.push(StatusId::Section);
@@ -170,6 +174,10 @@ fn description(app: &SolveApp, effect: &Effect) -> Option<(Node, StatusControls)
         StatusSetting::Section { origin_mm, normal, .. } => Text::User(section_setting(app, origin_mm, normal)?),
         StatusSetting::Isolate { hidden } => formatted("ui.viewport_status_hidden", "count", hidden.to_string()),
         StatusSetting::ControlNet { face_count } => formatted("ui.viewport_status_faces", "count", face_count.to_string()),
+        StatusSetting::ComponentColors { marks_only, .. } => {
+            let shown = if marks_only { "ui.component_colors.marks_only" } else { "ui.component_colors.automatic" };
+            Text::Msg { id: MessageId(shown.into()), args: Default::default() }
+        }
     };
     let id = identity(effect);
     let name = if effect.id == StatusId::Isolate {

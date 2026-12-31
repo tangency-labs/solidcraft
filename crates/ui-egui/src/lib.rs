@@ -189,6 +189,7 @@ mod i18n_painted_tests;
 mod i18n_ui_tests;
 pub mod icon_svg;
 pub mod icons;
+pub(crate) mod identification_menu;
 pub mod import_options;
 pub mod inference;
 pub mod input_sources;
@@ -3418,6 +3419,14 @@ impl SolveApp {
             }
             if id == "view.origin_axes_across_view" {
                 self.preferences.origin_axes_across_view = v.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+            }
+            // The choice is the user's, for every open design.
+            if id == "inspect.colored_components"
+                && let Some(keep) = v.get("keep_original").and_then(Value::as_bool)
+                && keep != self.preferences.keep_unmarked_appearance
+            {
+                self.preferences.keep_unmarked_appearance = keep;
+                prefs::sync_surface_analysis(self);
             }
             if id == "view.isolate_others" {
                 if let Some(show) = v.get("show").and_then(|s| serde_json::from_value(s.clone()).ok()) {
@@ -7679,6 +7688,7 @@ impl SolveApp {
         mouse_gesture::show(self, ui.ctx());
         delete::show(self, ui.ctx());
         opacity_menu::show(self, ui.ctx());
+        identification_menu::show(self, ui.ctx());
         easyprint_ui::show(self, ui.ctx());
         plugin_install::show(self, ui.ctx());
         workshop::show(self, ui.ctx());

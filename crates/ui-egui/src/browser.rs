@@ -2739,11 +2739,16 @@ fn document_colour([r, g, b]: [u8; 3]) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
+/// Component Colors draws the components' automatic colours, not identification colours alone.
+fn automatic_colours_shown(app: &SolveApp) -> bool {
+    app.session.colored_components.is_some() && !app.session.shows_marks_only()
+}
+
 fn component_colour_at(app: &SolveApp, pos: usize) -> Option<Color32> {
     let c = app.session.doc.components.get(pos)?;
     let rgb = match c.identification_color {
         Some(rgb) => rgb,
-        None if app.session.colored_components.is_some() => {
+        None if automatic_colours_shown(app) => {
             solidcraft_engine::doc::component_color::automatic_color(c.identification_color_index.unwrap_or(pos as u64))
         }
         None => return None,
@@ -2752,7 +2757,7 @@ fn component_colour_at(app: &SolveApp, pos: usize) -> Option<Color32> {
 }
 
 /// The identification colour a component's rows are marked with (#16677): the colour it was
-/// given, or, while Component Colors is on, the automatic colour the 3D view tints its bodies
+/// given, or, while Component Colors shows them, the automatic colour the 3D view tints its bodies
 /// with. None for the design row and for a component left on its automatic colour while the
 /// switch is off. The row draws it as a bar down its left edge, left of every control it has, so
 /// it marks the row without crowding the select button, the icon or the name; the appearance
@@ -2764,7 +2769,7 @@ fn component_colour_bar(app: &SolveApp, component: u64) -> Option<Color32> {
     if let Some(pos) = app.session.doc.components.iter().position(|c| c.id == component) {
         return component_colour_at(app, pos);
     }
-    app.session.colored_components.as_ref().map(|_| document_colour(solidcraft_engine::doc::component_color::automatic_color(0)))
+    automatic_colours_shown(app).then(|| document_colour(solidcraft_engine::doc::component_color::automatic_color(0)))
 }
 
 /// Theme-tuned colour for a component and its nested Browser rows' vertical colour tab (#27671):
@@ -2780,7 +2785,7 @@ fn component_tab_color(app: &SolveApp, cache: &cache::Cache, component: u64) -> 
         if let Some(colour) = component_colour_at(app, pos) {
             return Some(colour);
         }
-    } else if component != 0 && app.session.colored_components.is_some() {
+    } else if component != 0 && automatic_colours_shown(app) {
         return Some(document_colour(solidcraft_engine::doc::component_color::automatic_color(0)));
     }
     let highlights = solidcraft_theme::Tokens::get().library_highlights;

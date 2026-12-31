@@ -66,7 +66,7 @@ pub(super) fn whole_scene_built(app: &mut SolveApp) {
 fn layer_base(app: &SolveApp, world: &Arc<ModelState>) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     super::base_scene_key(app, world).hash(&mut h);
-    app.session.colored_components.hash(&mut h);
+    (app.session.colored_components, app.session.shows_marks_only()).hash(&mut h);
     app.session.surface_types.hash(&mut h);
     h.finish()
 }

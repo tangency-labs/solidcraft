@@ -689,6 +689,14 @@ pub fn command_items(app: &SolveApp, id: &str) -> Vec<Item> {
     let listed = crate::drawing_workspace::listed_id(id);
     let fav = app.sbox.pinned.iter().any(|p| p == listed);
     let mut v = Vec::new();
+    if id == solidcraft_engine::cmd::state::COMPONENT_COLORS {
+        // The way back to the automatic colours beside identification colours (#45740).
+        let keep = app.session.keep_original_looks;
+        let mut choice = crate::context_menu::cmd(app, id, tr!(app, "ui.component_colors.keep")).key("");
+        choice = choice.with(json!({ "keep_original": !keep })).checked(keep);
+        choice.tip = Some(tr!(app, "ui.component_colors.keep_hint").to_string());
+        v.extend([choice, Item::sep()]);
+    }
     v.push(if on {
         Item::action("ui.toolbarRemove", "Remove from Toolbar", "close").with(json!({ "command": id }))
     } else {

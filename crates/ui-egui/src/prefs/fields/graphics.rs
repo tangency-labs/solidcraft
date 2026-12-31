@@ -56,6 +56,10 @@ macro_rules! graphics_preferences {
             /// the joint type's pictogram: 1 white on dark, 2 solid accent, 3 solid amber, 4 outline,
             /// 5 a colour and outline for each family of types, 6 dots (`joint_symbols::STYLES`).
             joint_symbols: u8 = 0, PAGE_GRAPHICS, accept(0..=6);
+            /// Beside identification colours, Component Colors leaves unmarked geometry its own
+            /// appearance; off, it takes the automatic colours as before (#45740). Chosen at
+            /// Component Colors: its menu under Inspect, Check, or its card in the view.
+            keep_unmarked_appearance: bool = true, PAGE_GRAPHICS;
             /// Anti-aliasing samples (applies on restart).
             msaa: u32 = 4, PAGE_GRAPHICS;
             /// Perspective view's vertical field of view in radians (#5364), 15° to 90°. The view reads a

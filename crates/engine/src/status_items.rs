@@ -20,6 +20,8 @@ pub enum StatusId {
     /// Control Net Analysis shows faces' control nets: a slot of its own, beside the analyses
     /// that are on one at a time.
     ControlNet,
+    /// Component Colors draws bodies and faces in identification colours (#45740).
+    ComponentColors,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
@@ -99,6 +101,12 @@ pub enum StatusSetting {
         /// Faces whose control nets are shown.
         face_count: usize,
     },
+    ComponentColors {
+        /// Only what has an identification colour is coloured now; the rest keeps its own look.
+        marks_only: bool,
+        /// The choice for unmarked geometry, which counts once something has a colour.
+        keep_original: bool,
+    },
 }
 
 /// An executable request that ends this effect, through the same command as other clients.
@@ -170,12 +178,14 @@ impl Session {
         let section = !self.section.is_empty();
         let isolate = self.visibility.before_isolate.is_some();
         let control_net = !self.control_nets.is_empty();
+        let component_colors = self.colored_components.is_some();
         self.status_activation.retain(|source| match source {
             StatusId::SurfaceAnalysis => shading,
             StatusId::Continuity => continuity,
             StatusId::Section => section,
             StatusId::Isolate => isolate,
             StatusId::ControlNet => control_net,
+            StatusId::ComponentColors => component_colors,
         });
         self.status_order.clear();
         for item in &before {
@@ -190,6 +200,7 @@ impl Session {
                 StatusId::Section => !self.section.is_empty(),
                 StatusId::Isolate => self.visibility.before_isolate.is_some(),
                 StatusId::ControlNet => !self.control_nets.is_empty(),
+                StatusId::ComponentColors => self.colored_components.is_some(),
             };
             self.status_slot(id, active);
         }
@@ -207,7 +218,7 @@ impl Session {
             match source {
                 StatusId::SurfaceAnalysis => self.continuity.clear(),
                 StatusId::Continuity => self.analysis = None,
-                StatusId::Section | StatusId::Isolate | StatusId::ControlNet => {}
+                StatusId::Section | StatusId::Isolate | StatusId::ControlNet | StatusId::ComponentColors => {}
             }
         }
         // A successful Continuity measurement may find only open boundaries and no seams.
@@ -217,7 +228,7 @@ impl Session {
         let active = |source: &StatusId| match source {
             StatusId::SurfaceAnalysis => shading,
             StatusId::Continuity => continuity,
-            StatusId::Section | StatusId::Isolate | StatusId::ControlNet => false,
+            StatusId::Section | StatusId::Isolate | StatusId::ControlNet | StatusId::ComponentColors => false,
         };
         let remaining = if shading {
             Some(StatusId::SurfaceAnalysis)
@@ -226,13 +237,31 @@ impl Session {
         } else {
             None
         };
-        self.status_activation.retain(|id| matches!(id, StatusId::Section | StatusId::Isolate | StatusId::ControlNet) || active(id));
+        self.status_activation
+            .retain(|id| matches!(id, StatusId::Section | StatusId::Isolate | StatusId::ControlNet | StatusId::ComponentColors) || active(id));
         if let Some(id) = activated.filter(active) {
             self.status_activated(id);
         }
         self.latest_analysis = activated.filter(active).or(self.latest_analysis.filter(active)).or(remaining);
         self.status_slot(StatusId::SurfaceAnalysis, self.analysis.is_some() || (self.single_surface_analysis && !self.continuity.is_empty()));
         self.status_slot(StatusId::Continuity, !self.single_surface_analysis && !self.continuity.is_empty());
+    }
+
+    /// Turn Component Colors on or off in the view, and with it its place among the effects.
+    pub(crate) fn show_component_colors(&mut self, on: bool) {
+        let was = self.colored_components.is_some();
+        self.colored_components = on.then_some(());
+        self.identification_marked &= on;
+        self.status_slot(StatusId::ComponentColors, on);
+        if on && !was {
+            self.status_activated(StatusId::ComponentColors);
+        }
+    }
+
+    /// Whether Component Colors shows identification colours alone and leaves everything unmarked
+    /// its own look. Without an identification colour it is the components' automatic palette.
+    pub fn shows_marks_only(&self) -> bool {
+        self.colored_components.is_some() && self.keep_original_looks && (self.identification_marked || !self.doc.identification.is_empty())
     }
 
     /// Current effects, derived without evaluating the model or changing any session state.
@@ -282,10 +311,16 @@ impl Session {
         let face_count = self.control_net_face_count();
         let control_net =
             (face_count > 0).then(|| item(StatusId::ControlNet, "inspect.control_net", StatusSetting::ControlNet { face_count }, false));
+        // Ended by inspect.colored_components {clear: true}.
+        let component_colors = self.colored_components.map(|()| {
+            let setting = StatusSetting::ComponentColors { marks_only: self.shows_marks_only(), keep_original: self.keep_original_looks };
+            item(StatusId::ComponentColors, "inspect.colored_components", setting, false)
+        });
         // Public effect fields can also be populated by embedders without command chronology.
         // Include those effects after recorded slots, without inventing or storing timestamps.
         let mut items = Vec::new();
-        let declared = [StatusId::SurfaceAnalysis, StatusId::Continuity, StatusId::Section, StatusId::Isolate, StatusId::ControlNet];
+        let declared =
+            [StatusId::SurfaceAnalysis, StatusId::Continuity, StatusId::Section, StatusId::Isolate, StatusId::ControlNet, StatusId::ComponentColors];
         for id in self.status_order.iter().chain(declared.iter()) {
             let effect = match id {
                 StatusId::SurfaceAnalysis => &analysis,
@@ -293,6 +328,7 @@ impl Session {
                 StatusId::Section => &section,
                 StatusId::Isolate => &isolate,
                 StatusId::ControlNet => &control_net,
+                StatusId::ComponentColors => &component_colors,
             };
             if let Some(effect) = effect
                 && !items.iter().any(|item: &StatusItem| item.id == *id)
@@ -320,6 +356,7 @@ impl Session {
                             StatusId::Section => item.id == StatusId::Section,
                             StatusId::Isolate => item.id == StatusId::Isolate,
                             StatusId::ControlNet => item.id == StatusId::ControlNet,
+                            StatusId::ComponentColors => item.id == StatusId::ComponentColors,
                         }
                 })
                 .cloned()
@@ -335,7 +372,7 @@ impl Session {
     pub(crate) fn status_slot(&mut self, id: StatusId, active: bool) {
         if !active {
             self.status_order.retain(|slot| *slot != id);
-            if matches!(id, StatusId::Section | StatusId::ControlNet) {
+            if matches!(id, StatusId::Section | StatusId::ControlNet | StatusId::ComponentColors) {
                 self.status_activation.retain(|source| *source != id);
             }
         } else if !self.status_order.contains(&id) {

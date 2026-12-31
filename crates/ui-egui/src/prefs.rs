@@ -2507,12 +2507,16 @@ pub(crate) fn rebuild_open_designs_shown(app: &mut SolveApp) {
     }
 }
 
-/// The user's analysis policy applies immediately to every open design, without document edits.
+/// The user's analysis policy and what Component Colors does with unmarked geometry apply
+/// immediately to every open design, without document edits.
 pub(crate) fn sync_surface_analysis(app: &mut SolveApp) {
     let single = app.preferences.single_surface_analysis;
+    let keep = app.preferences.keep_unmarked_appearance;
     app.session.set_single_surface_analysis(single);
+    app.session.keep_original_looks = keep;
     for slot in app.docs.background_mut() {
         slot.session.set_single_surface_analysis(single);
+        slot.session.keep_original_looks = keep;
     }
 }
 
