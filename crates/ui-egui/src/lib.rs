@@ -7223,7 +7223,11 @@ impl SolveApp {
             || (control_job::reads_design_contents(req)
                 && self.file_load.updating_tab(self.docs.current_tab(), self.session.path.as_deref()))
             || self.copy_read_answering_full(req, target)
-            || control_job::waits_for_a_file_copy(req, self.control_answering.iter().chain(&self.chat_jobs.answering))
+            || control_job::waits_for_a_file_copy(
+                req,
+                self.session.uid,
+                self.control_answering.iter().chain(&self.chat_jobs.answering).filter_map(control_job::file_copy_uid),
+            )
             || (req.chat_turn.is_some() && agent_chat::is_busy_in_background(self))
             || (self.file_picker_busy() && matches!(req.method.as_str(), "ui.file" | "ui.home"))
             // A screenshot shows the whole design: it waits until an opened one is meshed.

@@ -399,11 +399,19 @@ fn exporting(req: &ControlRequest) -> Option<(&'static str, Value)> {
     spec_id(command).filter(|id| ANSWERED_ON_A_COPY.contains(id)).map(|id| (id, params))
 }
 
-/// Whether `req` waits for a `file.copy` sent before it to the same design, still among
-/// `answering`: it may write, move or remove a design file, or is a copy itself. A design copied and
-/// then saved is copied as it was before that save, as when the copy held the window.
-pub(crate) fn waits_for_a_file_copy<'a>(req: &ControlRequest, answering: impl IntoIterator<Item = &'a ControlJob>) -> bool {
-    if !answering.into_iter().any(|job| exporting(&job.req).is_some_and(|(id, _)| id == "file.copy")) {
+/// The session `uid` of a running `file.copy` job, if `job` is one.
+pub(crate) fn file_copy_uid(job: &ControlJob) -> Option<u64> {
+    match job.work {
+        Work::Answer { file_copy_uid, .. } => file_copy_uid,
+        _ => None,
+    }
+}
+
+/// Whether `req` waits for a `file.copy` sent before it to the design `uid`, whose running copy
+/// uids are `copy_uids`: it may write, move or remove a design file, or is a copy itself. A design
+/// copied and then saved is copied as it was before that save, even after a tab switch.
+pub(crate) fn waits_for_a_file_copy(req: &ControlRequest, uid: u64, copy_uids: impl IntoIterator<Item = u64>) -> bool {
+    if !copy_uids.into_iter().any(|u| u == uid) {
         return false;
     }
     let writes = |command: &str, params: &Value| {
@@ -636,8 +644,9 @@ enum Work {
         kept: Arc<KeptResults>,
         answers: Option<Arc<ReadAnswers>>,
     },
-    /// Run on a copy; the reply comes from there.
-    Answer { inspection: Option<(u64, usize)>, writes_file: bool },
+    /// Run on a copy; the reply comes from there. `file_copy_uid` keeps the originating design's
+    /// `Session::uid` for `file.copy` so its ordering barrier follows the design across tab switches.
+    Answer { inspection: Option<(u64, usize)>, writes_file: bool, file_copy_uid: Option<u64> },
     /// Read an immutable Form input. A cancelled read keeps its slot until the worker drains.
     #[cfg(not(target_arch = "wasm32"))]
     FormValidation { replied: bool },
@@ -1894,7 +1903,7 @@ impl SolveApp {
             let job = ControlJob {
                 label: label(self, "ui.render"),
                 req,
-                work: Work::Answer { inspection: None, writes_file },
+                work: Work::Answer { inspection: None, writes_file, file_copy_uid: None },
                 done,
                 started: crate::now_ms(),
                 steps: None,
@@ -1990,10 +1999,11 @@ impl SolveApp {
         });
         let Some(rx) = rx else { return Some(req) };
         let writes_file = ANSWERED_ON_A_COPY.contains(&id);
+        let file_copy_uid = (id == "file.copy").then_some(self.session.uid);
         let job = ControlJob {
             label: label(self, id),
             req,
-            work: Work::Answer { inspection, writes_file },
+            work: Work::Answer { inspection, writes_file, file_copy_uid },
             done: rx,
             started: crate::now_ms(),
             steps: None,
@@ -2039,7 +2049,7 @@ impl SolveApp {
         let job = ControlJob {
             label: label(self, &first),
             req,
-            work: Work::Answer { inspection: None, writes_file: false },
+            work: Work::Answer { inspection: None, writes_file: false, file_copy_uid: None },
             done: rx,
             started: crate::now_ms(),
             steps: None,
@@ -2375,6 +2385,7 @@ impl SolveApp {
         if !any_active {
             return;
         }
+        let control_copy_uids: Vec<u64> = self.control_answering.iter().filter_map(file_copy_uid).collect();
         let (open_documents, shown_document_id, open_paths) = self.snapshot_background_docs();
         let viewport_dark = self.viewport_dark();
         let show_grid = self.ui.show_grid;
@@ -2619,6 +2630,7 @@ impl SolveApp {
                 reserved_reasons.insert(slot.tab, reason);
             }
         }
+        let control_copy_uids: Vec<u64> = self.control_answering.iter().filter_map(file_copy_uid).collect();
         let (open_documents, shown_document_id, open_paths) = self.snapshot_background_docs();
         let viewport_dark = self.viewport_dark();
         let show_grid = self.ui.show_grid;
@@ -2676,7 +2688,13 @@ impl SolveApp {
                     // A request cancelled while it waited is answered now: it does not wait for an
                     // answering place or for the checks.
                     check_idle_release |= answer_cancelled_fronts(&mut slot.jobs.chat_jobs.held);
-                    if slot.jobs.chat_jobs.held.front().is_some_and(|r| waits_for_a_file_copy(r, &slot.jobs.chat_jobs.answering)) {
+                    if slot.jobs.chat_jobs.held.front().is_some_and(|r| {
+                        waits_for_a_file_copy(
+                            r,
+                            slot.session.uid,
+                            control_copy_uids.iter().copied().chain(slot.jobs.chat_jobs.answering.iter().filter_map(file_copy_uid)),
+                        )
+                    }) {
                         break;
                     }
                     if apply_off_thread.is_some()
@@ -2766,6 +2784,7 @@ impl SolveApp {
         }
         // A frame stuck in it names it (#29140).
         let _named = crate::frame_watch::background_request(&self.frame_watch, &req);
+        let control_copy_uids: Vec<u64> = self.control_answering.iter().filter_map(file_copy_uid).collect();
         let (open_documents, shown_document_id, open_paths) = self.snapshot_background_docs();
         let viewport_dark = self.viewport_dark();
         let show_grid = self.ui.show_grid;
@@ -3027,10 +3046,11 @@ fn answer_on_a_copy_for(
     });
     let Some(rx) = rx else { return Some(req) };
     let writes_file = ANSWERED_ON_A_COPY.contains(&id);
+    let file_copy_uid = (id == "file.copy").then_some(slot.session.uid);
     let job = ControlJob {
         label: label_for(&bg.preferences.language, id),
         req,
-        work: Work::Answer { inspection, writes_file },
+        work: Work::Answer { inspection, writes_file, file_copy_uid },
         done: rx,
         started: crate::now_ms(),
         steps: None,
@@ -3236,7 +3256,7 @@ fn offload_background_chat_control(
             return Some(req);
         };
         let label = label_for(&bg.preferences.language, "ui.render");
-        let job = ControlJob { label, req, work: Work::Answer { inspection: None, writes_file }, done, started: crate::now_ms(), steps: None };
+        let job = ControlJob { label, req, work: Work::Answer { inspection: None, writes_file, file_copy_uid: None }, done, started: crate::now_ms(), steps: None };
         match within_wait_duration(apply_off_thread, &job.done) {
             Some(reply) => answered_on(&mut slot.session, bg.inspection_versions, bg.preferences, job, reply),
             None => {
@@ -3308,7 +3328,7 @@ mod tests {
         let (_worker, done) = std::sync::mpsc::channel();
         h.app.control_job = Some(ControlJob {
             req,
-            work: Work::Answer { inspection: None, writes_file: false },
+            work: Work::Answer { inspection: None, writes_file: false, file_copy_uid: None },
             done,
             started: 0.0,
             label: String::new(),
@@ -3340,7 +3360,7 @@ mod tests {
         let (_worker, done) = std::sync::mpsc::channel();
         h.app.control_job = Some(ControlJob {
             req,
-            work: Work::Answer { inspection: None, writes_file: false },
+            work: Work::Answer { inspection: None, writes_file: false, file_copy_uid: None },
             done,
             started: 0.0,
             label: String::new(),
@@ -3562,7 +3582,7 @@ mod tests {
             h.app.control_answering.push(ControlJob {
                 label: String::new(),
                 req: dummy_req,
-                work: Work::Answer { inspection: None, writes_file: false },
+                work: Work::Answer { inspection: None, writes_file: false, file_copy_uid: None },
                 done,
                 started: 0.0,
                 steps: None,
@@ -3626,7 +3646,7 @@ mod tests {
             h.app.control_answering.push(ControlJob {
                 label: String::new(),
                 req: dummy_req,
-                work: Work::Answer { inspection: None, writes_file: false },
+                work: Work::Answer { inspection: None, writes_file: false, file_copy_uid: None },
                 done,
                 started: 0.0,
                 steps: None,

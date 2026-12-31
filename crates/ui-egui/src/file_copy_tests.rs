@@ -198,6 +198,47 @@ fn a_save_sent_after_a_file_copy_waits_for_it() {
     }
 }
 
+/// A save sent after a copy still waits for it when another tab is shown in between, so the copy
+/// keeps the design before the save — while a save on the newly shown tab does not wait for the
+/// first tab's copy.
+#[test]
+fn a_save_sent_after_a_file_copy_still_waits_across_a_tab_switch() {
+    let mut c = Copying::new("switch", false, true);
+    let to = c.backup("BeforeSwitch.sc");
+    let other_path = c.dir.join("design/Other.sc");
+    let (before, _) = design_in(&c.source);
+    let copy = c.copy_held(&to);
+    let change = c.send("solid.box", json!({"corner": [50, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new_body"}));
+    assert_eq!(c.answer(&change)["ok"], true);
+
+    // Switch to a fresh tab while the first design's copy is still running in `control_answering`.
+    crate::documents::new_tab(&mut c.h.app);
+    c.h.app.run("solid.box", json!({"length": 4, "width": 4, "height": 4})).unwrap();
+    c.h.app.session.settle_feature_checks(true);
+    let other_doc = c.h.app.session.document_id.clone();
+
+    // A save for the first (now background) design must wait for its copy in `control_answering`.
+    let save = c.send("file.save", json!({}));
+    // Meanwhile a save for the unrelated newly shown design must NOT wait for the first tab's copy.
+    let (other_req, other_save) =
+        crate::ControlRequest::new("engine.execute", json!({"document": other_doc, "command": "file.save", "params": {"path": other_path}}));
+    c.requests.send(other_req).unwrap();
+    c.h.frames(5);
+    assert_eq!(c.answer(&other_save)["ok"], true, "unrelated tab's save must not wait for first tab's copy");
+    assert!(matches!(save.try_recv(), Err(TryRecvError::Empty)), "first design's save must wait for its copy");
+    assert_eq!(c.h.app.docs.slot_for_tab(c.tab).unwrap().jobs.chat_jobs.held.len(), 1);
+    assert_eq!(design_in(&c.source).0, before, "first design not saved yet");
+
+    c.release();
+    for reply in [&copy, &save] {
+        let got = c.answer(reply);
+        assert_eq!(got["ok"], true, "{got}");
+    }
+    let features = |path: &Path| solidcraft_engine::io::read_design(&std::fs::read(path).unwrap()).unwrap().features.len();
+    let saved = features(&c.source);
+    assert_eq!(features(&to), saved - 1, "the copy holds the design before the save");
+}
+
 /// Its tab closed while it is made, a copy is answered with an error that says so.
 #[test]
 fn a_file_copy_whose_tab_closes_is_answered() {
