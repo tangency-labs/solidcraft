@@ -2325,6 +2325,22 @@ fn material_list(s: &mut Session, _p: &Value) -> Result<Value> {
     typed_reply("material.list", MaterialListResult { materials: built_in.chain(user).collect(), param_warnings: Vec::new() })
 }
 
+/// Refuse a colour for a Combine that no face could show, with the reason. Any other feature passes.
+fn combine_can_be_marked(s: &Session, id: u64) -> Result<()> {
+    use solidcraft_doc::component_color::UnmarkedCombine;
+    let state = s.world_state()?;
+    let why = match s.doc.combine_marks_nothing(&s.model, &state, id) {
+        None => return Ok(()),
+        Some(UnmarkedCombine::NotBuilt) => {
+            "this Combine is not in the model now: it is suppressed, rolled back or failed. Bring it back, then colour it"
+        }
+        Some(UnmarkedCombine::Mesh) => "this Combine made a mesh body, whose faces do not say which tool they came from. Colour the body instead",
+        Some(UnmarkedCombine::NotRecorded) => "this file does not say which faces the Combine's tools brought. Run Compute All, then colour it",
+        Some(UnmarkedCombine::NoToolFace) => "no face of the result comes from a tool of this Combine, so there is nothing to colour",
+    };
+    Err(bad("appearance.identification_color", why))
+}
+
 fn set_identification_color(s: &mut Session, p: &Value) -> Result<Value> {
     use solidcraft_doc::component_color::Tint;
     const CMD: &str = "appearance.identification_color";
@@ -2346,26 +2362,8 @@ fn set_identification_color(s: &mut Session, p: &Value) -> Result<Value> {
             if !s.doc.feature(id).is_some_and(|f| f.kind.can_supply_bodies()) {
                 return Err(bad(CMD, "choose a feature that creates or changes a body"));
             }
-            if color.is_some()
-                && let state = s.world_state()?
-                && let Some(why) = s.doc.combine_marks_nothing(&s.model, &state, id)
-            {
-                use solidcraft_doc::component_color::UnmarkedCombine;
-                return Err(bad(
-                    CMD,
-                    match why {
-                        UnmarkedCombine::NotBuilt => {
-                            "this Combine is not in the model now: it is suppressed, rolled back or failed. Bring it back, then colour it"
-                        }
-                        UnmarkedCombine::Mesh => {
-                            "this Combine made a mesh body, whose faces do not say which tool they came from. Colour the body instead"
-                        }
-                        UnmarkedCombine::NotRecorded => {
-                            "this file does not say which faces the Combine's tools brought. Run Compute All, then colour it"
-                        }
-                        UnmarkedCombine::NoToolFace => "no face of the result comes from a tool of this Combine, so there is nothing to colour",
-                    },
-                ));
+            if color.is_some() {
+                combine_can_be_marked(s, id)?;
             }
             let features = &mut s.doc_mut().identification.features;
             if let Some(color) = color {

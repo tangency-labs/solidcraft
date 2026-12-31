@@ -744,7 +744,7 @@ fn a_combine_s_colour_goes_to_its_tool_s_faces_or_says_why_not() {
     s.execute("timeline.edit", &json!({"feature": combine, "set": {"operation": "join"}})).unwrap();
     s.execute("timeline.edit", &json!({"feature": tool, "set": {"corner": [10, 10, 2], "height": "5 mm"}})).unwrap();
     let before = s.doc.to_json();
-    let mut why = |s: &mut Session| {
+    let why = |s: &mut Session| {
         let error = s.execute("appearance.identification_color", &json!({"feature": combine, "color": "#E02040"})).unwrap_err().to_string();
         assert!(s.doc.identification.features.is_empty());
         error

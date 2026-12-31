@@ -939,6 +939,37 @@ mod tests {
     }
 
     #[test]
+    fn a_model_kept_without_the_bodies_of_its_faces_shows_the_old_colours_until_computed() {
+        fn forget(record: &mut serde_json::Value) {
+            match record {
+                serde_json::Value::Object(map) => {
+                    for key in ["taken", "exact", "taken_face_records"] {
+                        map.remove(key);
+                    }
+                    map.values_mut().for_each(forget);
+                }
+                serde_json::Value::Array(all) => all.iter_mut().for_each(forget),
+                _ => {}
+            }
+        }
+        let mut doc = plate_and_tool(vec![combine("Plate", "Tool", "join")]);
+        doc.mark_identification_body("Tool", plain(RED));
+        let mut saved = built(&doc).saved(&doc).unwrap();
+        forget(&mut saved.records);
+        let model = crate::Model::adopt(&doc, &saved).unwrap();
+        assert!(model.lacks_taken_faces());
+        assert!(doc.identification_marks(model.state().body("Plate").unwrap()).is_empty());
+        assert_eq!(doc.combine_marks_nothing(&model, &model.state(), 4), Some(UnmarkedCombine::NotRecorded));
+        // Saved again, it still says so.
+        assert!(crate::Model::adopt(&doc, &model.saved(&doc).unwrap()).unwrap().lacks_taken_faces());
+        // Compute All.
+        let model = built(&doc);
+        assert!(!model.lacks_taken_faces());
+        assert_eq!(doc.combine_marks_nothing(&model, &model.state(), 4), None);
+        all(&shown(&doc, &model.state(), "Plate"), 2, Some(RED));
+    }
+
+    #[test]
     fn a_combine_s_colour_goes_to_the_faces_its_tools_brought() {
         for operation in ["join", "cut", "intersect"] {
             let mut doc = plate_and_tool(vec![combine("Plate", "Tool", operation)]);
