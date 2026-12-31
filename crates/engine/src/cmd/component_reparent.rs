@@ -430,6 +430,15 @@ pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
             ),
         ));
     }
+    // A kept measurement in the placement moved goes with it. One in another placement of the old
+    // parent has nothing to measure any more: the part is there no longer, and keeps its path.
+    if !scratch.doc.measurements.is_empty() {
+        for item in scratch.doc_mut().measurements.iter_mut().flat_map(|m| m.items.iter_mut()) {
+            if let Some(inside) = item.path.strip_prefix(old_path.as_slice()) {
+                item.path = new_path.iter().chain(inside).copied().collect();
+            }
+        }
+    }
     // The paths through it follow it before the model is worked out again: that drops a selected
     // or active placement whose path no longer leads anywhere.
     for sel in &mut scratch.selection {
@@ -480,6 +489,7 @@ pub(super) fn follow_visibility(s: &mut Session, old_path: &[u64], new_path: &[u
         *paths = std::mem::take(paths).into_iter().map(|path| rebased(&path, old_path, new_path).unwrap_or(path)).collect();
     }
     let mut opacity = (*s.visibility.opacity).clone();
+    s.visibility.placement_orders.move_placements(|path| rebased(path, old_path, new_path));
     opacity.move_placements(|path| rebased(path, old_path, new_path));
     if opacity != *s.visibility.opacity {
         s.visibility.opacity = opacity.into();

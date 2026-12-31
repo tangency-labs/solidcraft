@@ -862,7 +862,7 @@ fn joined_runs(ends: &[[Option<VertexId>; 2]]) -> Vec<usize> {
 /// material given back would undo.
 ///
 /// # Errors
-/// The kernel's errors reading the edges and planning the walls.
+/// The kernel's errors copying the body, reading the edges and planning the walls.
 pub(super) fn separate_square_runs(
     body: &Body,
     order: Option<&crate::Order>,
@@ -915,6 +915,46 @@ pub(super) fn separate_square_runs(
             .any(|c| !c.half_spaces.is_empty() && !c.leans());
         Ok(Ok::<_, Error>(square.then_some(run)))
     })?
+}
+
+/// Whether a blend of `each` on `edges` of `body` (through `order`) has an open run of walls
+/// square to its face planned: where not, [`super::square_walls`] builds nothing.
+///
+/// # Errors
+/// The kernel's errors copying the body, reading the edges and planning the walls.
+pub(super) fn plans_square_runs(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    each: &[f64],
+) -> Result<bool> {
+    let Some(&size) = each.first() else {
+        return Ok(false);
+    };
+    if each.iter().any(|&r| r != size) {
+        return Ok(false);
+    }
+    // on a copy: planning opens the body to change, which the caller's other tries would take for
+    // another call's edit
+    let order = order.cloned().unwrap_or_else(|| body.own_order());
+    let (copy, order, _) = body.copy_counted_with_order(&order)?;
+    with_body("plans_square_runs", &copy, |k, b| {
+        let mut picked = Vec::with_capacity(edges.len());
+        for &i in edges {
+            match order.edges.get(i) {
+                Some(&e) if b.edge_list().contains(&e) => picked.push(e),
+                _ => return Ok(false),
+            }
+        }
+        for &e in &picked {
+            if solidcore::blend::fillet_solver::p5::is_concave_edge(k, b, e)? {
+                return Ok(false);
+            }
+        }
+        Ok(plan(k, b, &picked, size, true, false)?
+            .iter()
+            .any(|c| !c.half_spaces.is_empty() && !c.leans()))
+    })
 }
 
 // whether the tests force the build with the columns of feet that close no loop to fail, to

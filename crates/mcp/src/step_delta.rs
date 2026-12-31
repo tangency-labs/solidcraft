@@ -119,7 +119,8 @@ fn note_is_content(command: &str) -> bool {
 /// The command's own warnings: `warning`, `note` and `notice.message` of its reply, then each
 /// entry of `warnings`: a text as it is, and a feature's warning (`{feature, warning}`, as
 /// `parameters.change` lists them) as `feature: warning`. A feature whose warning ended (`null`)
-/// warns of nothing. Then `mate_warnings`, the joints a parameter change broke.
+/// warns of nothing. Then `mate_warnings`, the joints a parameter change broke, and `failing_joints`,
+/// those another change did, as `name: why`.
 fn reply_warnings(command: &str, reply: &Value) -> Vec<String> {
     let mut out = Vec::new();
     let note = if note_is_content(command) { &Value::Null } else { &reply["note"] };
@@ -136,6 +137,9 @@ fn reply_warnings(command: &str, reply: &Value) -> Vec<String> {
         }));
     }
     out.extend(reply["mate_warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string));
+    if let Some(joints) = reply["failing_joints"].as_array() {
+        out.extend(joints.iter().filter_map(|j| Some(format!("{}: {}", j["name"].as_str()?, j["why"].as_str()?))));
+    }
     out
 }
 
@@ -171,6 +175,8 @@ mod tests {
         assert_eq!(reply_warnings("solid.hole", &json!({"note": "measured from the entry face"})), ["measured from the entry face"]);
         // #40563: a joint the change broke is a warning too, so a short step list keeps the step.
         assert_eq!(reply_warnings("parameters.change", &json!({"warnings": ["w"], "mate_warnings": ["joint"]})), ["w", "joint"]);
+        let edited = json!({"feature": 5, "failing_joints": [{"joint": 9, "name": "Pin", "why": "the face no longer exists"}]});
+        assert_eq!(reply_warnings("timeline.edit", &edited), ["Pin: the face no longer exists"]);
     }
 
     /// A parameter change lists the features whose warning it gave, changed or ended as
