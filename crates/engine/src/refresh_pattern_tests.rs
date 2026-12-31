@@ -597,12 +597,11 @@ fn a_copy_held_by_its_own_joint_stays_where_the_joint_puts_it() {
     assert_xyz(world_xyz(&s2, copy_via_link), (30.0, 0.0, 12.0), "indirectly jointed copy stays at z=12");
 }
 
-/// #34422 review: following a sketch pattern's copies takes only the thin extrudes on that sketch
-/// mutably; every other feature stays shared with a copy of the list taken before (an undo step
-/// holds one), instead of being copied. On the old walk over every feature mutably, each shared
-/// feature was copied before its kind was read.
+/// #34422 review: following a sketch pattern's copies takes the features mutably only where a thin
+/// extrude lies on that sketch. Without one they stay shared with a copy of the design taken before
+/// (an undo step holds one); a walk over every feature mutably copied them all.
 #[test]
-fn following_pattern_copies_leaves_unrelated_features_shared() {
+fn following_pattern_copies_leaves_features_shared_without_a_wall_on_the_sketch() {
     let mut doc = Document::new("thin copies");
     for k in 0..3 {
         let x = 20.0 * f64::from(k);
@@ -611,15 +610,13 @@ fn following_pattern_copies_leaves_unrelated_features_shared() {
     }
     let before = doc.features.clone();
     crate::follow_thin_copies(&mut doc.features, 999, &[], &solidcraft_sketch::Sketch::new());
-    let shared = doc.features.as_slice().iter().zip(before.as_slice()).filter(|(a, b)| std::sync::Arc::ptr_eq(a, b)).count();
-    assert_eq!(shared, 3, "every feature stays shared with the copy taken before");
+    assert!(doc.features.shared_with(&before), "the features stay shared with the copy taken before");
 }
 
 /// #34422 review: the thin extrudes on the sketch whose pattern changed follow it, and only they
-/// are taken mutably. Sketch 7's pattern had one copy, `c2`, that is no longer made: the wall on
-/// sketch 7 that ran along `c1` and `c2` keeps `c1`, while a box and a wall on sketch 8 with the
-/// same curves stay shared with the copy of the list taken before (an undo step holds one). A
-/// walk that took every feature mutably once one matched would copy those two as well.
+/// change. Sketch 7's pattern had one copy, `c2`, that is no longer made: the wall on sketch 7 that
+/// ran along `c1` and `c2` keeps `c1`, while a box and a wall on sketch 8 with the same curves stay
+/// as they were.
 #[test]
 fn following_pattern_copies_changes_only_the_walls_on_that_sketch() {
     let mut doc = Document::new("thin copies");
@@ -641,6 +638,6 @@ fn following_pattern_copies_changes_only_the_walls_on_that_sketch() {
     };
     assert_eq!(curves(1), ["c1"], "the wall on sketch 7 leaves the copy no longer made");
     assert_eq!(curves(2), ["c1", "c2"], "the wall on sketch 8 keeps its curves");
-    let shared: Vec<bool> = doc.features.as_slice().iter().zip(before.as_slice()).map(|(a, b)| std::sync::Arc::ptr_eq(a, b)).collect();
-    assert_eq!(shared, [true, false, true], "only the wall on sketch 7 is copied");
+    let same: Vec<bool> = doc.features.iter().zip(&before).map(|(a, b)| a == b).collect();
+    assert_eq!(same, [true, false, true], "only the wall on sketch 7 changes");
 }

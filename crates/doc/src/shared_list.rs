@@ -1,12 +1,10 @@
 //! A list whose items each lie behind a shared pointer: a copy of the list shares them, and an
 //! item is copied only when it is changed while another copy still shares it (#27041).
 //!
-//! Two lists of a design are long, copied at every command and changed in one or two places: the
-//! timeline's features (a command's undo step keeps the design as it was, so the command's first
-//! change copies the document) and the bodies of a model state (every feature starts from the
-//! bodies before it, and every state is kept). With the items held in place, adding or moving one
-//! body of a design of n copied n features and n bodies at every command. Here a copy of the list
-//! copies n pointers, and the item a command changes is the only one copied
+//! The bodies of a model state are a long list, copied at every command and changed in one or two
+//! places: every feature starts from the bodies before it, and every state is kept. With the items
+//! held in place, adding or moving one body of a design of n copied n bodies at every command. Here
+//! a copy of the list copies n pointers, and the item a command changes is the only one copied
 //! ([`SharedSlice::get_mut`], [`SharedList::find_mut`]).
 //!
 //! The pointer also tells what did not change: an item two lists share is the same in both

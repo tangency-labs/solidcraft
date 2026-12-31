@@ -1105,7 +1105,7 @@ fn commit_in_author(s: &mut Session, p: &Value, ownership: &super::extrude_compo
     }
     let mut result = if let Some(id) = editing_feature {
         let feature =
-            s.doc_mut().features.find_mut(|f| f.id == id).ok_or_else(|| EngineError::Other("the edited Form feature was removed".into()))?;
+            s.doc_mut().features.iter_mut().find(|f| f.id == id).ok_or_else(|| EngineError::Other("the edited Form feature was removed".into()))?;
         feature.kind = kind;
         if let Some(names) = recaptured {
             feature.face_names = names;
@@ -3157,7 +3157,7 @@ mod tests {
                 }
             }
             let fit = profile.fit(&state, &repaired.cage, &repaired.placement, 0.01).unwrap_or_else(|e| panic!("mapping {bits} fit: {e}"));
-            assert!(fit.report.gap <= 0.01 && fit.report.point_gap <= 0.01);
+            assert!(fit.farthest <= 0.01);
             assert!(
                 !fit.solid.is_surface() && fit.solid.shell_count() == 1 && fit.solid.validity().is_empty(),
                 "mapping {bits} must sew as one valid solid"
