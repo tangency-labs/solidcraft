@@ -5098,6 +5098,84 @@ fn a_design_saved_without_the_bend_a_corner_cut_took_opens_as_saved() {
     assert!((exact_volume(&old) - rebuilt).abs() < 1e-3, "rebuilt: {}", exact_volume(&old));
 }
 
+/// #39977: once a cut has taken a flange's bend whole, the slots of its bend relief stay open. The first
+/// of two boxes takes the 1 mm the bend starts in from the plate, between the slots, and the second one
+/// of the slots with the plate's corner round it: that filled the other slot again, without a message.
+/// The slots are 2 wide and 2 deep in the plate, the obround ones with a half round 1 deep at the end.
+#[test]
+fn the_slots_beside_a_bend_a_cut_took_stay_open() {
+    for (shape, slot) in [("rectangular", 4.0), ("obround", 2.0 + PI / 2.0)] {
+        let mut s = session();
+        rule(&mut s, "Q", 2.0, 0.44, 1.0, 0.5);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-150, -39], "p1": [150, 39]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Base", "flip": true, "body_name": "Plate"}));
+        run(
+            &mut s,
+            "sheet.flange",
+            json!({"type": "edge", "edges": [[0, -39, -2]], "height": 12, "position": "material_outside", "start_setback": 30,
+                "end_setback": 30, "bend_relief_shape": shape}),
+        );
+        let cut = |s: &mut Session, x: f64, length: f64, width: f64| {
+            run(s, "solid.box", json!({"corner": [x, -60, -20], "length": length, "width": width, "height": 40, "operation": "cut"}));
+        };
+        let near = |s: &Session, want: f64, what: &str| {
+            let v = exact_volume(s);
+            assert!((v - want).abs() < 1e-3, "{shape}, {what}: {v} vs {want}");
+        };
+        let left = 2.0 * (300.0 * 78.0 - 240.0 - 2.0 * slot);
+        cut(&mut s, -120.0, 240.0, 22.0);
+        near(&s, left, "the bend taken");
+        // The box from x = 115 takes 35 by 14 less what is gone there already.
+        cut(&mut s, 115.0, 50.0, 35.0);
+        let left = left - 2.0 * (35.0 * 14.0 - 5.0 - slot);
+        near(&s, left, "one slot cut away");
+        run(&mut s, "sheet.unfold", json!({}));
+        near(&s, left, "unfolded");
+        run(&mut s, "sheet.refold", json!({}));
+        near(&s, left, "refolded");
+    }
+}
+
+/// #39977: a cut that takes the whole bend of a flange with sides that lean across it builds, and the
+/// slots of its bend relief stay open. The base is 100 x 60 x 2.5 and the bend ends 5 in, so a box
+/// across it leaves 100 x 55; the slots are 2.5 wide and 6.25 deep, of which 1.25 lies in what is left,
+/// the obround ones' half round. A flange as wide as the base has none.
+#[test]
+fn a_cut_takes_the_whole_bend_of_a_flange_with_leaning_sides() {
+    let narrow = [[20, 0], [80, 0], [70, 20], [30, 20]];
+    let flared = [[20, 0], [80, 0], [90, 20], [20, 20]];
+    let whole = [[0, 0], [100, 0], [80, 20], [20, 20]];
+    let (square, round) = (2.5 * 1.25, PI * 1.25 * 1.25 / 2.0);
+    for (what, profile, shape, slot) in [
+        ("narrow, rectangular", narrow, "rectangular", square),
+        ("narrow, obround", narrow, "obround", round),
+        ("flared, rectangular", flared, "rectangular", square),
+        ("flared, obround", flared, "obround", round),
+        ("whole", whole, "rectangular", 0.0),
+    ] {
+        let mut s = session();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Shape"}));
+        run(&mut s, "sketch.line", json!({"points": profile, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 2.5]], "height": 1, "profile": "Shape", "bend_relief_shape": shape}));
+        run(&mut s, "solid.box", json!({"corner": [-20, -20, -30], "length": 140, "width": 25, "height": 60, "operation": "cut"}));
+        let want = 2.5 * (5500.0 - 2.0 * slot);
+        for step in ["", "sheet.unfold", "sheet.refold"] {
+            if !step.is_empty() {
+                run(&mut s, step, json!({}));
+            }
+            let v = exact_volume(&s);
+            assert!((v - want).abs() < 1e-3, "{what} {step}: {v} vs {want}");
+        }
+    }
+}
+
 /// `sheet-cut-flush-with-a-bend-0.71.0.sc` is the part of #39520 as the 0.71.0 release saved it,
 /// its bend still there after the cut that took it (100 mm of the quarter ring between radius 1 and
 /// 4): it opens as saved, says that it came out differently, and Undo shows it without the bend.

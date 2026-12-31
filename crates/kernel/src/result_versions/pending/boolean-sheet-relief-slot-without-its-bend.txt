@@ -1,0 +1,1 @@
+boolean: a bend relief's slot stays open once a cut takes its whole bend, also through later cuts (#39977)
