@@ -1166,19 +1166,6 @@ pub fn dragging() -> bool {
 /// Most moves one pointer position makes of a held point.
 const DRAG_STEPS: usize = 4;
 
-/// The way a held point slid from `from` to `to`, as a line to aim the pointer along: none when it
-/// hardly moved, or slid so nearly along the pointer's ray that the pointer says nothing of how far.
-fn slide(proj: &Proj, pos: Pos2, from: Vec3, to: Vec3) -> Option<Vec3> {
-    let way = to - from;
-    let (len, ray) = (way.len(), proj.ray(pos).1);
-    if len < 1e-9 {
-        return None;
-    }
-    let u = way * (1.0 / len);
-    let b = u.dot(ray);
-    (1.0 - b * b / ray.dot(ray) > 1e-3).then_some(u)
-}
-
 /// The point goes under the pointer, or where its 3D constraints cannot hold it there, as near as
 /// they allow: one held on a line slides along it (#45716). Sliding changes its depth, and with it
 /// the plane the pointer is read in, so a held point is moved again until it stays. On a plane its
@@ -1188,16 +1175,20 @@ pub fn drag_to(app: &mut SolveApp, proj: &Proj, pos: Pos2) {
     let Some(Drag { axis, normal, start, grab }) = DRAG.with(|d| d.borrow().clone()) else { return };
     let Some((w, i, mut p)) = selected(app) else { return };
     // Where the pointer puts the point from `p`. What was grabbed beside it stays beside it.
-    let aim = |p: Vec3, along: Option<Vec3>| target(proj, pos, along, normal, p - grab).map(|t| t + grab);
+    let aim = |p: Vec3| target(proj, pos, axis, normal, p - grab).map(|t| t + grab);
+    // The same along the way it slid: none when it hardly moved, or slid so nearly along the pointer's
+    // ray that the pointer says nothing of how far.
+    let (eye, ray) = proj.ray(pos);
+    let ahead_of = |p: Vec3, way: Vec3| cad_geom::vec_geom::axis_line_nearest_ray(p - grab, way, eye, ray, AXIS_END_ON, AXIS_SPAN).map(|t| t + grab);
     let mut way = None;
     for step in 0..DRAG_STEPS {
-        let Some(under) = aim(p, axis) else { return };
-        let ahead = way.filter(|_| step >= 2 && axis.is_none()).and_then(|u| aim(p, Some(u)));
+        let Some(under) = aim(p) else { return };
+        let ahead = way.filter(|_| step >= 2 && axis.is_none()).and_then(|way| ahead_of(p, way));
         if !move_to(app, &w, i, ahead.unwrap_or(under), &start) {
             return;
         }
         let Some((_, _, now)) = selected(app) else { return };
-        let Some(left) = aim(now, axis).map(|t| t.dist(now)) else { return };
+        let Some(left) = aim(now).map(|t| t.dist(now)) else { return };
         let off = under.dist(p);
         if ahead.is_some() && left > off + 1e-9 {
             // On a curve the way it slid leads off it: back to where it was nearer the pointer.
@@ -1208,7 +1199,7 @@ pub fn drag_to(app: &mut SolveApp, proj: &Proj, pos: Pos2) {
         if left < 1e-6 || now.dist(p) < 1e-3 * off {
             return;
         }
-        way = slide(proj, pos, p, now);
+        way = Some(now - p);
         p = now;
     }
 }
