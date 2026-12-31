@@ -136,6 +136,75 @@ fn a_support_frame_refuses_a_leave_direction_that_crosses_back_at_a_fold() {
     );
 }
 
+/// A wall over an arc of more than 90° has a knot in its middle, where the middle one of an odd
+/// number of stations stands. Left down and towards the axis, in the arc's plane of symmetry, the
+/// frame there leaves straight down the wall: its part round the wall is rounding, which must not
+/// decide the side of the knot. Every station leaves by the direction's part in the wall's plane
+/// there and bends by the wall's normal curvature, `-sin^2(a) / R`, `sin(a)` that part's share
+/// round the wall.
+#[test]
+fn a_wall_is_left_smoothly_at_the_knot_in_its_middle() {
+    use solidcore::geom::extent2d::Extent2d;
+    use solidcore::geom::tol::USE_DEFAULT;
+    use solidcore::nurbs::b_spline_surface::BSplineSurface;
+    use solidcore::nurbs::math::CPoint;
+    use solidcore::nurbs::srf_basic::Surface as Net;
+    use solidcore::surface::surface::Surface;
+    use solidcore::topology::brep::{p3::new_brep, sheet::face_on};
+
+    for radius in [5.0, 12.0, 25.0, 40.0] {
+        for degrees in (95..=175).step_by(5) {
+            let sweep = f64::from(degrees).to_radians();
+            // Two rational quadratic arcs of half the sweep each.
+            let w = det::cos(sweep / 4.0);
+            let rows = (0..5)
+                .map(|i| {
+                    let (sin, cos) = det::sin_cos(sweep * f64::from(i) / 4.0);
+                    let (reach, w) = if i % 2 == 1 {
+                        (radius / w, w)
+                    } else {
+                        (radius, 1.0)
+                    };
+                    [0.0, 20.0]
+                        .map(|z| CPoint::weighted(Vec3::new(reach * cos, reach * sin, z), w))
+                        .to_vec()
+                })
+                .collect();
+            let net = Net::new(
+                rows,
+                2,
+                1,
+                vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0],
+                vec![0.0, 0.0, 1.0, 1.0],
+            )
+            .unwrap();
+            let mut k = Kernel::default();
+            let surface = Surface::from(BSplineSurface::from_nurb(net, false));
+            let mut sheet = new_brep(&mut k, USE_DEFAULT, USE_DEFAULT).unwrap();
+            let trim = Extent2d::from_points(Point2::new(0.0, 0.0), Point2::new(1.0, 1.0));
+            face_on(&mut k, &mut sheet, surface, &trim).unwrap();
+            let (sin, cos) = det::sin_cos(sweep / 2.0);
+            let foot = pick(&k, &sheet, [radius * cos, radius * sin, 0.0]);
+            for inward in [0.1, 0.35, 0.6, 1.0, 1.7] {
+                let leave = Vec3::new(-inward * cos, -inward * sin, -1.0);
+                let frames = section_frames(&k, &sheet, &[foot], leave, &opts(33))
+                    .unwrap_or_else(|e| panic!("R{radius}, {degrees}°, inward {inward}: {e}"));
+                let to = leave.unitize().unwrap();
+                for f in &frames {
+                    let out = Vec3::new(f.p.x, f.p.y, 0.0).unitize().unwrap();
+                    let round = Vec3::new(-out.y, out.x, 0.0);
+                    let want = (to - out * to.dot(out)).unitize().unwrap();
+                    let bend = -det::powi(want.dot(round), 2) / radius;
+                    assert!(
+                        near(f.leave, want, 1e-9) && (f.bend.dot(out) - bend).abs() < 1e-9,
+                        "R{radius}, {degrees}°, inward {inward}: {f:?}, not {want:?}, {bend}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// A cylinder's top rim (radius 5 at z = 10), left along the axis, down the wall: the wall's
 /// generators are straight, so every frame's bend and change of bend are 0, and it leaves
 /// straight down.

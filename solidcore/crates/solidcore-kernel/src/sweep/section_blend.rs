@@ -1851,6 +1851,9 @@ impl Walk {
     }
 }
 
+/// The share of a unit direction across a knot line up to which it runs along that line.
+const ALONG_KNOT: f64 = 1e-12;
+
 #[derive(Clone, Copy, PartialEq)]
 enum SpanSide {
     /// Evaluate derivatives on the span `leave` enters (`section_frames`).
@@ -1943,8 +1946,21 @@ fn frame_at(
                 current
             }
         };
+        // How far the unit `w` runs across a knot line, 0 where that is only rounding: its sign
+        // can change with each side's own derivatives, and either span has the frame's shape
+        // then, as they share the surface and its derivatives along the line.
+        let crossing = |d: f64, along: Vec3| {
+            if d.abs() * along.length() <= ALONG_KNOT {
+                0.0
+            } else {
+                d
+            }
+        };
         let target = match span_side {
-            SpanSide::Outgoing => (side(du, sides.0), side(dv, sides.1)),
+            SpanSide::Outgoing => (
+                side(crossing(du, su), sides.0),
+                side(crossing(dv, sv), sides.1),
+            ),
             SpanSide::Material { along_in_edge } => {
                 let (du_in, dv_in) = (-du, -dv);
                 if let Some(along) = along_in_edge {
