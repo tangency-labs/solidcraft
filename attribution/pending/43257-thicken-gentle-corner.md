@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/thicken-gentle-corner-symmetric-0.75.0.sc` | SolidCraft | made for the test, not from any other product: two walls with sloping tops stitched at a corner of 0.2 degrees and thickened half each way, saved by the released solidcraft-cli 0.75.0 | MIT OR Apache-2.0 |

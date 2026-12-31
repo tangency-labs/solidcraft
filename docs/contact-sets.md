@@ -76,8 +76,8 @@ that keeps the two parallel and at the same levels, such as a pin slid along or 
 nearer the hole's top or bottom it is narrower, so a pin moved up or down in it is measured on the
 solids. Only the whole wall of a hole counts: a slotted hole, half a hole, a rounded edge, a boss or
 the outside of a pipe across the direction leaves the part unread along it. A pair is checked this way wherever both parts are flat along the same direction, either
-way up, a direction no hole crosses first. A countersink along the direction, or a part tilted out
-of the plane, leaves the pair to its solids. A contact less than 0.00002 mm deep counts as touching.
+way up, a direction no hole crosses first. A pair with a countersink along the direction, or
+with a part tilted out of the plane, is not flat. A contact less than 0.00002 mm deep counts as touching.
 Flat parts come to rest just short of contact: within two millionths of the largest part's size, and
 never more than 0.002 mm.
 
@@ -89,6 +89,16 @@ overlap; between the two the pair is left to its solids, as for a hole across. A
 spline face that is revolved or lofted, and a spline wall on a part that also has a hole across
 leave the part to its solids. So does a part whose spline walls take more than 4096 arcs in all to
 hold that closely: a gear of many spline teeth, for one.
+
+A pair that is not flat is decided on the parts' exact faces when every face is a plane, cylinder,
+cone, sphere or torus bounded by straight edges and circular arcs: shafts and bores, balls and
+sockets, countersinks and chamfers, tilted pins and plates. Each part is read once, the first time
+such a pair comes near, and is then compared where it stands without intersecting the solids. A pair
+found clear or overlapping is decided there; a pair whose faces come within the touch band, or that
+has a face or edge of another kind, is intersected as before. Parts measured this way come to rest
+just short of contact as flat parts do, and stay there when driven at each other again. Only a pair
+whose faces take too long to search, or one closed in on after the drive has used up its checks of
+such pairs, rests where it is, short of contact: the next drive may bring it nearer.
 
 When a motion or assembly exceeds the sampling, geometry or collision-work budget, the command
 returns an error and restores the document. Use smaller drive increments or a smaller contact set.

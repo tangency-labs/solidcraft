@@ -19,6 +19,7 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
 #[test]
 fn schemas_and_the_key_check_agree() {
+    assert_keys(input_schema_for::<super::BodyVisualStyleParams>(), &["bodies", "body", "style"]);
     assert_keys(input_schema_for::<EditInPlaceParams>(), &["component", "path"]);
     assert_keys(input_schema_for::<FinishEditParams>(), &[]);
     assert_keys(input_schema_for::<MirrorComponentsParams>(), &["as", "components", "follow", "plane", "symmetry"]);
@@ -49,12 +50,12 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<MoveSketchesToPartsParams>(), &["sketches"]);
     assert_keys(input_schema_for::<ReparentItemsParams>(), &["bodies", "component", "component_path", "features", "occurrences"]);
     assert_keys(input_schema_for::<CreateParams>(), &["activate", "bom_quantity", "grounded", "name", "parent", "parent_path", "virtual"]);
-    assert_keys(input_schema_for::<FromBodiesParams>(), &["bodies"]);
+    assert_keys(input_schema_for::<FromBodiesParams>(), &["bodies", "history"]);
     assert_keys(input_schema_for::<ActivateParams>(), &["component", "occurrence", "path"]);
     assert_keys(input_schema_for::<ListParams>(), &["bodies", "compact"]);
     assert_keys(input_schema_for::<PropertiesParams>(), &["about", "component", "descendants"]);
     assert_keys(input_schema_for::<RenameParams>(), &["component", "name"]);
-    assert_keys(input_schema_for::<DeleteParams>(), &["component"]);
+    assert_keys(input_schema_for::<DeleteParams>(), &["component", "components"]);
     assert_keys(input_schema_for::<UnlockParams>(), &["component"]);
     assert_keys(input_schema_for::<HistoryVisibilityParams>(), &["component"]);
     assert_keys(input_schema_for::<CycleColorParams>(), &["component"]);
@@ -141,6 +142,13 @@ fn strict_keeps_todays_errors() {
         ("component.delete", json!({})),
         ("component.delete", json!({"component": false})),
         ("component.delete", json!({"component": 0})),
+        ("component.delete", json!({"components": null})),
+        ("component.delete", json!({"components": []})),
+        ("component.delete", json!({"components": "Part"})),
+        ("component.delete", json!({"components": [true]})),
+        ("component.delete", json!({"components": [0]})),
+        ("component.delete", json!({"components": ["no such part"]})),
+        ("component.delete", json!({"component": 0, "components": [0]})),
         ("component.unlock", json!({})),
         ("component.unlock", json!({"component": [0]})),
         ("component.unlock", json!({"component": 0})),
@@ -234,7 +242,17 @@ fn the_schemas_take_what_the_handlers_read() {
     // `conforms` doesn't read patterns: pin the text that keeps blank names out.
     let rename = input_schema_for::<RenameParams>();
     assert_eq!(rename.as_value()["$defs"]["ComponentName"]["pattern"], crate::schema::types::not_blank_pattern());
-    takes(input_schema_for::<DeleteParams>(), &[(json!({"component": 2}), true), (json!({}), false)]);
+    takes(
+        input_schema_for::<DeleteParams>(),
+        &[
+            (json!({"component": 2}), true),
+            (json!({"components": [2, "Arm"]}), true),
+            (json!({}), false),
+            (json!({"components": []}), false),
+            (json!({"components": "Arm"}), false),
+            (json!({"component": 2, "components": ["Arm"]}), false),
+        ],
+    );
     takes(input_schema_for::<UnlockParams>(), &[(json!({"component": "rig"}), true), (json!({}), false)]);
     takes(
         input_schema_for::<HistoryVisibilityParams>(),
@@ -333,6 +351,29 @@ fn matches(schema: impl std::borrow::Borrow<schemars::Schema>, id: &str, reply: 
     let schema = schema.borrow().as_value();
     assert!(conforms(schema, schema, reply), "{id}: {reply} doesn't match {schema}");
     assert!(reply.get("param_warnings").is_none(), "{id}: {reply}");
+}
+
+#[test]
+fn body_visual_style_publishes_all_choices_and_returns_the_selected_style() {
+    let cmd = "body.visual_style";
+    let mut s = crate::schema::tests::session_at(ParamCheck::Strict);
+    s.execute("solid.box", &json!({"length":10,"width":8,"height":3,"body_name":"Plate"})).unwrap();
+    let described = s.execute("engine.describe", &json!({"command":cmd})).unwrap();
+    assert_eq!(described["input"]["required"], json!(["style"]));
+    assert!(crate::find_command(cmd).unwrap().undoable);
+    let styles = ["shaded_with_edges", "shaded", "wireframe", "shaded_with_hidden_edges", "inherit"];
+    for (index, style) in styles.into_iter().enumerate() {
+        let p = json!({"body":"Plate","style":style});
+        assert!(conforms(&described["input"], &described["input"], &p), "{p}");
+        let reply = s.execute(cmd, &p).unwrap();
+        assert_eq!(reply, json!({"bodies":["Plate"],"style":style}));
+        matches(output_schema_for::<super::BodyVisualStyleResult>(), cmd, &reply);
+        if style == "inherit" {
+            assert!(s.doc.body_visual_styles.is_empty());
+        } else {
+            assert_eq!(usize::from(s.doc.body_visual_styles["Plate"].index()), index);
+        }
+    }
 }
 
 #[test]

@@ -119,3 +119,142 @@ fn half_a_cone_stays_a_cone_when_an_end_moves() {
         }
     }
 }
+
+/// A step's section: how long it is, where its wall stands and how high its top lies, with the
+/// radii of the round on its outer edge and of the one on its inner edge, which rolls onto the
+/// first, no flat left between.
+#[derive(Clone, Copy)]
+struct RolledStep {
+    long: f64,
+    wall: f64,
+    top: f64,
+    outer: f64,
+    inner: f64,
+}
+
+/// A step 40 long, its upper part 20 high.
+const STEP: RolledStep = RolledStep {
+    long: 40.0,
+    wall: 15.0,
+    top: 20.0,
+    outer: 6.0,
+    inner: 5.0,
+};
+
+impl RolledStep {
+    /// The section's area with the lower part `low` high: both rounds' sections as sectors and
+    /// trapezia.
+    #[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+    fn area(self, low: f64) -> f64 {
+        let (r, s) = (self.outer, self.inner);
+        let (outer, inner) = ((self.wall + r, self.top - r), low + s);
+        // the inner arc's centre is its radius above the ground, and both radii from the outer's
+        let down = inner - outer.1;
+        let across = ((r + s).powi(2) - down * down).sqrt();
+        let x = outer.0 - across;
+        let at = (outer.0 - across * r / (r + s), outer.1 + down * r / (r + s));
+        // both arcs turn from the upright to that normal
+        let turn = (across / (r + s)).asin();
+        // under each arc: the trapezium between its centre and where they meet, less the inner
+        // arc's sector or with the outer one's
+        let under_inner = (at.0 - x) * (inner + at.1) / 2.0 - s * s / 2.0 * turn;
+        let under_outer = (outer.0 - at.0) * (outer.1 + at.1) / 2.0 + r * r / 2.0 * turn;
+        x * low + under_inner + under_outer + (self.long - outer.0) * self.top
+    }
+
+    /// The step, `thick`, its lower part `low` high.
+    fn body(self, low: f64, thick: f64) -> Body {
+        let ground = make_box([0.0; 3], [self.long, low, thick]).unwrap();
+        let size = [self.long - self.wall, self.top, thick];
+        let high = make_box([self.wall, 0.0, 0.0], size).unwrap();
+        let b = boolean(ground, high, BooleanOp::Union).unwrap().unwrap();
+        for (height, radius) in [(self.top, self.outer), (low, self.inner)] {
+            let edge = common::edge_at(&b, [self.wall, height, thick / 2.0]);
+            blend(&b, Blend::Round, &[edge], &[radius], &[], Corners::Filled).unwrap();
+        }
+        b
+    }
+}
+
+/// The step's lower wall moved, alone and with a square boss flush with it: its round, which
+/// runs smoothly into the next one, follows it. The sharp corner it hides lies past the arc the
+/// next round's face was made with, and the move was refused (solidcraft#39065).
+#[test]
+fn a_wall_moves_whose_round_runs_smoothly_into_the_next_one() {
+    let alone = STEP.body(10.0, 8.0);
+    let close = |got: f64, want: f64, d: f64| {
+        assert!((got - want).abs() < 1e-7 * want, "{d}: {got} for {want}");
+    };
+    close(alone.volume(1e-10).unwrap(), 8.0 * STEP.area(10.0), 0.0);
+    // the boss, 4 x 5 and 3 above the step's end face, its front in the wall's plane
+    let boss = make_box([3.0, 5.0, 4.0], [4.0, 5.0, 7.0]).unwrap();
+    let with_boss = boolean(STEP.body(10.0, 8.0), boss, BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    for d in [-0.99, -0.1, 0.1, 0.8, 2.0] {
+        let want = 8.0 * STEP.area(10.0 + d);
+        let b = moved(&alone, [2.0, 10.0, 2.0], d);
+        close(b.volume(1e-10).unwrap(), want, d);
+        let (mut radii, cones, faces) = rounds(&b);
+        radii.sort_by(f64::total_cmp);
+        assert_eq!((cones, faces), (0, 9), "{d}");
+        assert!(
+            (radii[0] - 5.0).abs() < 1e-9 && (radii[1] - 6.0).abs() < 1e-9,
+            "{d}: {radii:?}"
+        );
+        let b = moved(&with_boss, [2.0, 10.0, 2.0], d);
+        close(b.volume(1e-10).unwrap(), want + 4.0 * 3.0 * (5.0 + d), d);
+    }
+}
+
+/// The same wall moved so far down that its round and the next one no longer meet: a flat piece
+/// of the wall between them would have to come back. Such a move is refused, as the round put
+/// back ran on along the back of the next one's cylinder and left an undercut
+/// (solidcraft#39065). The rounds just touch where their centres are level.
+#[test]
+fn a_wall_whose_round_would_leave_the_next_one_stays() {
+    let part = RolledStep {
+        long: 100.0,
+        wall: 30.265,
+        top: 50.0,
+        outer: 11.796,
+        inner: 5.341,
+    };
+    // its corner lies so little past the arc that the exact removal's first try widens the
+    // cylinder that far, though it fails
+    let near = RolledStep {
+        long: 31.39,
+        wall: 19.074,
+        top: 17.349,
+        outer: 4.441,
+        inner: 3.393,
+    };
+    for (step, low, thick, far) in [
+        (part, 35.6, 26.592, -6.276),
+        (STEP, 10.0, 8.0, -1.5),
+        (near, 12.113, 8.524, -3.1),
+    ] {
+        let b = step.body(low, thick);
+        let volume = b.volume(1e-10).unwrap();
+        let level = step.top - step.outer - step.inner - low;
+        let at = [2.0, low, thick / 2.0];
+        let up = moved(&b, at, level + 0.01);
+        let want = thick * step.area(low + level + 0.01);
+        let got = up.volume(1e-10).unwrap();
+        assert!((got - want).abs() < 1e-7 * want, "{got} for {want}");
+        for d in [level - 0.01, level - 0.1, far] {
+            let c = b.copy().unwrap();
+            let order = c.to_record().unwrap().1;
+            let f = c.face_at(&order, at, 1e-3).unwrap().expect("the wall");
+            let refused = offset_faces(&c, &order, &[f], d).unwrap_err().to_string();
+            assert!(
+                refused.contains("would no longer meet the round it runs into"),
+                "{d}: {refused}"
+            );
+            assert!(
+                (c.volume(1e-10).unwrap() - volume).abs() < 1e-9 * volume,
+                "{d}: unchanged"
+            );
+        }
+    }
+}

@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use solidcraft_doc::Occurrence;
 
 use super::check::{located, whole};
-use super::component_link::{ComponentRef, component_key, require};
+use super::component_link::{ComponentList, ComponentRef, component_key, require};
 use super::edit::FailingFeature;
 use super::types::{
     AngleExpr, Direction3, IdOrName, LengthExpr, Move3, PatternAxis, Point3, PointExpr3, StringList, not_blank_pattern, picked_at, present,
@@ -578,6 +578,12 @@ fn component_required(schema: &mut Schema) {
     require(schema, "component");
 }
 
+/// `component` or `components`, not both.
+fn component_or_components(schema: &mut Schema) {
+    schema.insert("anyOf".into(), json!([{"required": ["component"]}, {"required": ["components"]}]));
+    schema.insert("not".into(), json!({"required": ["component", "components"]}));
+}
+
 /// Make a new component, in the active component unless `parent` says another, and make it the
 /// active one unless `activate` is false. The design's first part is grounded; the others are
 /// not. Bodies are not moved here (`component.move_bodies`, `component.from_bodies`).
@@ -676,6 +682,11 @@ fn bodies_required(schema: &mut Schema) {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = bodies_required)]
 pub struct FromBodiesParams {
+    /// Take each body's history along: the features that built it, and the sketches and
+    /// construction geometry only they use, move into its component. A body whose history
+    /// something else depends on moves without it, and `notices` says why. Default: `false`.
+    #[serde(default)]
+    pub history: Option<bool>,
     // Optional in the type and required in the schema (`bodies_required`).
     /// The bodies, by name.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -690,8 +701,12 @@ pub struct BodyComponent {
     pub component: u64,
     /// The body it holds, by name.
     pub body: String,
-    /// The Body Transfer feature that moved the body, by id.
-    pub feature: u64,
+    /// The Body Transfer feature that moved the body, by id. Left out when its history moved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feature: Option<u64>,
+    /// With `history`: the features and sketches that moved along, by name in timeline order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<String>,
 }
 
 /// What `component.from_bodies` returns.
@@ -699,6 +714,10 @@ pub struct BodyComponent {
 pub struct FromBodiesResult {
     /// The new components, in the order of `bodies`.
     pub components: Vec<BodyComponent>,
+    /// With `history`: each body that moved without its history, and why; and the sketches,
+    /// construction geometry and suppressed features that stay while the rest moves.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -764,7 +783,7 @@ pub struct ActivateParams(pub ActivateKeys);
 impl<'de> Deserialize<'de> for ActivateParams {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let value = Value::deserialize(d)?;
-        let keys: ActivateKeys = serde_path_to_error::deserialize(&value).map_err(|e| D::Error::custom(located(&e)))?;
+        let keys: ActivateKeys = super::path_de::deserialize_value(&value).map_err(|e| D::Error::custom(located(&e)))?;
         if keys.path.is_some() && keys.occurrence.is_none() {
             return Err(D::Error::custom(whole("`occurrence` must be an id or name")));
         }
@@ -827,7 +846,7 @@ impl<'de> Deserialize<'de> for ListParams {
         {
             keys.remove("bodies");
         }
-        serde_path_to_error::deserialize(&value).map(ListParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(ListParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -1269,23 +1288,29 @@ pub struct RenameResult {
     pub param_warnings: Vec<String>,
 }
 
-/// Delete a component with its subcomponents, placements and features. Refused for the design
-/// itself, and for a tree that supplies a body transfer recorded outside it. Features outside it
-/// that fail without it stay and are named in `failing`.
+/// Delete a component, or several together, with their subcomponents, placements and features, as
+/// one undo step. Refused for the design itself, and for a tree that supplies a body transfer
+/// recorded outside it. Features outside them that fail without them stay and are named in
+/// `failing`.
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields, transform = component_required)]
+#[schemars(deny_unknown_fields, transform = component_or_components)]
 pub struct DeleteParams {
-    // Optional in the type and required in the schema (`component_required`).
-    /// The component, by id or name.
+    // Both optional in the type, one required in the schema (`component_or_components`).
+    /// One component, by id or name. Not with `components`.
     #[serde(default, deserialize_with = "component", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ComponentRef")]
     pub component: Option<ComponentRef>,
+    /// Several components, by id or name, deleted together: the design is computed once after the
+    /// last, where a call for each computes it every time. Not with `component`.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "ComponentList")]
+    pub components: Option<ComponentList>,
 }
 
 /// What `component.delete` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct DeleteResult {
-    /// The components removed, by id: it and everything inside it.
+    /// The components removed, by id: those asked for and everything inside them.
     pub deleted: Vec<u64>,
     /// The features that were inside them, by id.
     pub features: Vec<u64>,
@@ -1441,13 +1466,13 @@ fn only(value: &Value, keys: &[&str]) -> Value {
 /// handler reads them in, so the first refusal is the handler's), then from all of it.
 fn staged<K: serde::de::DeserializeOwned, E: serde::de::Error>(value: &Value, stages: &[&[&str]]) -> Result<K, E> {
     read_stages::<K, E>(value, stages)?;
-    serde_path_to_error::deserialize(value).map_err(|e| E::custom(located(&e)))
+    super::path_de::deserialize_value(value).map_err(|e| E::custom(located(&e)))
 }
 
 /// What [`staged`] reads first: just the keys of each of `stages` in turn, for the first refusal.
 fn read_stages<K: serde::de::DeserializeOwned, E: serde::de::Error>(value: &Value, stages: &[&[&str]]) -> Result<(), E> {
     for stage in stages {
-        serde_path_to_error::deserialize::<_, K>(&only(value, stage)).map_err(|e| E::custom(located(&e)))?;
+        super::path_de::deserialize_value::<K>(&only(value, stage)).map_err(|e| E::custom(located(&e)))?;
     }
     Ok(())
 }
@@ -1886,6 +1911,13 @@ pub struct CapturePositionResult {
     /// The timeline feature created, when at least one move or joint was captured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feature: Option<u64>,
+    /// The occurrences whose move was not kept, by name: the joints put them back where they hold
+    /// them. Left out when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reverted: Vec<String>,
+    /// With `reverted`: what to change instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1952,6 +1984,39 @@ pub struct GroundResult {
     /// Degrees of freedom and the fixed-occurrence list are omitted.
     #[serde(flatten)]
     pub solved: super::joints::SolveReport,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+fn occurrence_and_name_required(schema: &mut Schema) {
+    require(schema, "occurrence");
+    require(schema, "name");
+}
+
+/// Rename one placement of a component. The component and its other placements keep their names.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = occurrence_and_name_required)]
+pub struct RenameOccurrenceParams {
+    // Optional in the type and required in the schema (`occurrence_and_name_required`).
+    /// The occurrence, by id or name.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "OccurrenceRef")]
+    pub occurrence: Option<OccurrenceRef>,
+    /// The new name. One another placement or component has takes the next free number:
+    /// `Left (2)`. A bare number or `root` is refused, as commands read those as ids.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "ComponentName")]
+    pub name: Option<ComponentName>,
+}
+
+/// What `occurrence.rename` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RenameOccurrenceResult {
+    /// The occurrence, by id.
+    pub occurrence: u64,
+    /// Its name now, trimmed, with the number it took when the name was another's.
+    pub name: String,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -2029,9 +2094,32 @@ pub struct CopyResult {
     pub occurrence: u64,
     /// The component it places, by id.
     pub component: u64,
+    /// When a Combine had used up a body of the part, tools not kept: the new placement places a
+    /// copy of the part of its own instead (then `occurrence` and `component` are the copy's), and
+    /// why. Left out otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub independent: Vec<IndependentPlacement>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// A part placed again after a Combine used up one of its bodies, tools not kept. Placed again,
+/// the part would lose that body at every placement, and the Combine refuses that. So the new
+/// placements place a copy of the part of its own, made as Paste New makes it: the part as it is
+/// shown, without that body, unlinked from it. The Combine keeps the placement it used.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct IndependentPlacement {
+    /// The part placed again.
+    pub part: String,
+    /// The copy of its own that the new placements place, unlinked from `part`.
+    pub copy: String,
+    /// The copy, by component id.
+    pub component: u64,
+    /// The Combine that used up a body of `part`.
+    pub combine: String,
+    /// The body it used up.
+    pub body: String,
 }
 
 /// Paste New: an independent copy of a component, with its nested components, features, bodies,
@@ -2310,7 +2398,8 @@ pub struct MoveResult {
     /// `transform` is where it is.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reverted: bool,
-    /// With `reverted`: the joint that holds it and what to change instead.
+    /// With `reverted`, or for a pending move that the joints will not keep: the joint that holds the
+    /// occurrence and what to change instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
     /// When `angle` or `to.angle` was a plain number: that it was read as radians, the turn in
@@ -2761,6 +2850,11 @@ pub struct MirrorComponentsResult {
     pub occurrences: Vec<u64>,
     /// Each one with what it mirrors and how.
     pub mirrored: Vec<MirroredOccurrence>,
+    /// Each part a Combine had used up a body of, tools not kept: its new placements place a copy
+    /// of it of its own instead, as `occurrence.copy` does (`mirrored` names that copy's). Left out
+    /// when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub independent: Vec<IndependentPlacement>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -2811,6 +2905,53 @@ pub struct BodyCollisionParams {
     pub component: Option<IdOrName>,
     /// `auto` (the export decides), `mesh`, `box`, `cylinder`, `sphere` or `none`.
     pub shape: String,
+}
+
+/// A body can follow the view or keep a style of its own. Only the latter is stored.
+fn body_style<'de, D: Deserializer<'de>>(d: D) -> Result<Option<solidcraft_doc::BodyVisualStyle>, D::Error> {
+    use serde::de::IntoDeserializer;
+    let name = String::deserialize(d)?;
+    if name == "inherit" {
+        return Ok(None);
+    }
+    solidcraft_doc::BodyVisualStyle::deserialize(name.into_deserializer()).map(Some)
+}
+
+fn body_style_schema(_: &mut SchemaGenerator) -> Schema {
+    use solidcraft_doc::BodyVisualStyle::{Shaded, ShadedWithEdges, ShadedWithHiddenEdges, Wireframe};
+    json_schema!({"type": "string", "enum": ["inherit", ShadedWithEdges, Shaded, Wireframe, ShadedWithHiddenEdges]})
+}
+
+fn body_or_bodies(schema: &mut Schema) {
+    schema.insert("oneOf".into(), json!([{"required": ["body"]}, {"required": ["bodies"]}]));
+}
+
+/// Save a visual style for one or more bodies, or clear their saved style.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = body_or_bodies)]
+pub struct BodyVisualStyleParams {
+    /// One body, by name. Give this or `bodies`.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub body: Option<String>,
+    /// Several bodies, by name. Give this or `body`.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<String>", length(min = 1))]
+    pub bodies: Option<Vec<String>>,
+    /// The style to save, or `inherit` to follow the view.
+    #[serde(deserialize_with = "body_style")]
+    #[schemars(required, schema_with = "body_style_schema")]
+    pub style: Option<solidcraft_doc::BodyVisualStyle>,
+}
+
+/// What `body.visual_style` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct BodyVisualStyleResult {
+    pub bodies: Vec<String>,
+    #[schemars(schema_with = "body_style_schema")]
+    pub style: &'static str,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
 }
 
 /// Draw bodies with or without their edge lines, whatever the visual style.
@@ -2896,8 +3037,17 @@ pub struct BodyMassParams {
     pub component: Option<IdOrName>,
     /// `false` leaves the bodies out of the mass: they add no mass, centre of mass or inertia to
     /// physical properties, the bill of materials' weight or a physics export, and are still
-    /// drawn and exported as geometry. `true` counts them again.
-    pub include: bool,
+    /// drawn and exported as geometry. `true` counts them again. Give this, `mass` or both.
+    #[serde(default)]
+    pub include: Option<bool>,
+    /// The mass the body weighs, in kg, in place of its volume times its material's density, in
+    /// physical properties, the bill of materials, the joint tools and every export: its centre
+    /// of mass stays its shape's and its inertia scales with the mass; it keeps its material and
+    /// look. One `body` only; `null` takes the given mass off (any bodies), so it weighs what its
+    /// material says again. Above 0, at most 1e9. A body of a linked design has the mass given in
+    /// that design until this command sets the body here.
+    #[serde(default)]
+    pub mass: Option<f64>,
 }
 
 /// What `body.mass` returns.
@@ -2907,6 +3057,9 @@ pub struct BodyMassResult {
     pub bodies: Vec<String>,
     /// Whether they now add their mass.
     pub include: bool,
+    /// The mass the body is now given, in kg; left out when it weighs what its material says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mass: Option<f64>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
