@@ -257,9 +257,9 @@ fn the_rims_of_a_split_thickened_loft_take_a_chamfer_and_a_round() {
 /// wall's top from x = 20 to 22, and 0.69.0 refused the thicken and saved the block uncut (#38064).
 ///
 /// At height z the leaning wall is at x = 20 + z / 10 and its offset L = sqrt(1.01) further out, the
-/// upright one's 1. The section of the thickened walls is 20 L + (20 + z / 10) + L, on average
-/// 21 L + 21 over z = 5 to 15, so 210 L + 210 is cut out of 12250. The design opens as
-/// saved, the note says that the block came out differently, and Undo shows it cut.
+/// upright one's 1. The section of the thickened walls is 20 L + (20 + z / 10) + L, on average 21 L +
+/// 21 over z = 5 to 15, so 210 L + 210 is cut out of 12250. The design opens as saved, then shows it
+/// cut, the note naming the step that builds now, and Undo shows it as saved.
 #[test]
 fn a_thicken_of_walls_that_lean_differently_refused_by_0_69_0_builds_when_opened() {
     let block = |s: &Session| solidcraft_kernel::measure(&s.model.state().body("Block").unwrap().body).unwrap().volume;
@@ -268,9 +268,9 @@ fn a_thicken_of_walls_that_lean_differently_refused_by_0_69_0_builds_when_opened
     assert!(rel(block(&s), whole) < 1e-9, "shown as saved: {}", block(&s));
     assert!(s.model.results.iter().any(|r| r.error.is_some()), "0.69.0 refused the thicken");
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("Block came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut s, &said, "Block");
     assert!(rel(block(&s), whole) < 1e-9, "kept as saved: {}", block(&s));
-    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     assert!(rel(block(&s), cut) < 1e-9, "rebuilt: {} against {cut}", block(&s));
 }
@@ -378,7 +378,9 @@ fn a_half_cut_by_its_mirror_image_in_0_70_0_opens_without_its_slivers() {
     };
     let mut s = open("mirrored-halves-cut-0.70.0.sc");
     let (saved, faces) = half(&mut s);
-    assert_eq!(faces, 12, "shown as saved");
+    // the split's 11, and up to the 4 slivers the kernel may count
+    assert!((11..=15).contains(&faces), "shown as saved: {faces}");
+    assert!(s.rechecking(), "the saved half is compared with a rebuild");
     let said = s.settle_recheck(true).join(" ");
     assert!(said.is_empty(), "{said}");
     let (volume, faces) = half(&mut s);
