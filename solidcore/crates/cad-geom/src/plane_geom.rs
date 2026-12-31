@@ -41,6 +41,18 @@ impl DirectedWall {
         })
     }
 
+    /// The ends of the segment the wall starts from.
+    #[must_use]
+    pub fn line(&self) -> [Vec3; 2] {
+        [Vec2::ZERO, self.end].map(|at| self.plane.to_world(at))
+    }
+
+    /// The unit direction of the travel.
+    #[must_use]
+    pub fn along(&self) -> Vec3 {
+        self.start.normal()
+    }
+
     /// Draft about the original sketch line, against the specified travel.
     #[must_use]
     pub fn draft_section(&self) -> crate::extrude::WallSection {
@@ -75,7 +87,7 @@ impl DirectedWall {
         // Square to the travel in the plane of the wall, out of it at the end of the run.
         let square = Vec2::new(self.step.y, -self.step.x);
         WallPlanes {
-            along: self.start.normal(),
+            along: self.along(),
             planes: [
                 (WallFace::Start, out(Vec2::ZERO, Vec2::new(0.0, -1.0))),
                 (WallFace::Far, out(self.step * travel, Vec2::new(0.0, 1.0))),
@@ -251,6 +263,13 @@ impl PlaneGeom for Plane {
         let t = (self.origin - o).dot(n) / den;
         t.is_finite().then(|| o + dir * t)
     }
+}
+
+/// A run of length `run` along the unit direction `across`, found from `inset`, a point just in from
+/// the curve's end `tip`, measured from the end itself; never behind it.
+#[must_use]
+pub fn run_from_tip(run: f64, tip: Vec2, inset: Vec2, across: Vec2) -> f64 {
+    (run + (inset - tip).dot(across)).max(0.0)
 }
 
 /// World points comparing a run across a sketch plane at a curve's tip and just in from it.

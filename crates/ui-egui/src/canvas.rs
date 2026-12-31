@@ -14,12 +14,13 @@ use cad_values::Vec3;
 use egui::{Color32, Pos2, Stroke, vec2};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
+use solidcraft_engine::doc::tolerance::DIAMETER_SIGN;
 use solidcraft_engine::doc::{ObjectEnd, PatternDistance};
 use solidcraft_engine::geom::Mesh;
 use solidcraft_engine::geom::prelude::*;
 
 use crate::SolveApp;
-use crate::dialogs::{Dialog, Kind};
+use crate::dialogs::{Dialog, Kind, Shown};
 use crate::viewport::{Proj, projected_polygon};
 use solidcraft_theme::Tokens;
 
@@ -679,8 +680,9 @@ pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
         // Edit Canvas's image and grips: a press there drags the image, also where a preset's
         // left drag on empty space orbits (OpenSCAD).
         || crate::browser_canvas::owns_pointer(app, proj, p)
-        || app.dialog.as_ref().and_then(|d| crate::dialogs_move::triad(app, d)).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
+        || app.dialog.as_ref().and_then(|d| crate::dialogs_move::handles(app, d, proj)).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
         || app.dialog.as_ref().and_then(|d| crate::dialogs::section_triad(app, d)).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
+        || app.dialog.as_ref().and_then(|d| crate::dialogs_capture::triad(app, d)).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
         || crate::tspline_edit::triad(app).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
         || crate::tspline_edit::owns_pointer(app, proj, p)
         || crate::dialogs_tspline::owns_pointer(app, proj, p)
@@ -809,6 +811,23 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         app.dialog = Some(d);
         return;
     }
+    // Capture Position: Move/Copy's triad on the part, where the feature puts it.
+    if matches!(d.kind, Kind::CapturePosition(_)) {
+        if let Some(t) = crate::dialogs_capture::triad(app, &d)
+            && let Some(g) = crate::gizmo::show(
+                ui,
+                painter,
+                proj,
+                egui::Id::unique(crate::dialogs_capture::TRIAD_ID),
+                &t,
+                snap_step(app.cam.half_height(), grid_ctx),
+            )
+        {
+            crate::dialogs_capture::drag(app, &mut d, g, grid_ctx);
+        }
+        app.dialog = Some(d);
+        return;
+    }
     // Move: the triad at the pivot; dragging it sets the distances and angles. Its value box
     // sits beside it and reads the move's main value, so a drag shows its number and typing
     // one sets it. The triad is the manipulator here, so the box comes without the drag arrow
@@ -819,12 +838,15 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         // leave the keyboard where it was.
         let (mut dragged, mut released) = (false, false);
         let triad_id = egui::Id::unique("sc_move_triad");
-        if let Some(t) = crate::dialogs_move::triad(app, &d) {
+        if let Some(t) = crate::dialogs_move::handles(app, &d, proj) {
             let steps = crate::dialogs_move::increments(app, &d);
             let step = steps.travel(snap_step(app.cam.half_height(), grid_ctx));
             if let Some(g) = crate::gizmo::show_move(ui, painter, proj, triad_id, &t, step, steps.rotation()) {
                 dragged = crate::dialogs_move::handle_value_field(app, &d, g.handle).is_some();
                 released = dragged && g.done;
+                if g.started {
+                    crate::dialogs_move::hold_handles(app, &mut d, &t);
+                }
                 crate::dialogs_move::drag(app, &mut d, g, grid_ctx);
             } else if let Some(handle) = crate::gizmo::take_click(ui, triad_id) {
                 // A click on a handle, with no drag, still shows the value it drives.
@@ -834,7 +856,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         // Read the triad again after the drag, so the box follows it in the same frame. Move
         // types with no triad put the box on the picked bodies, or beside Rotate's handle
         // once an axis is selected.
-        let triad = crate::dialogs_move::triad(app, &d);
+        let triad = crate::dialogs_move::handles(app, &d, proj);
         let rotation = draw_move_rotation(app, ui, painter, proj, &mut d);
         dragged |= rotation.is_some_and(|(_, changed)| changed);
         let handled = dragged || released;
@@ -1008,7 +1030,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         && let Some(bs) = proj.to_screen(base)
     {
         draw(app, ui, painter, proj, &mut d, base, bs, dir);
-    } else if matches!(d.kind, Kind::PathPlane { .. }) {
+    } else if path_position(&mut d.kind).is_some() {
         // A path the box has no anchor for (a 3D sketch wire) still gets its handle (#26900).
         let focus = take_focus(ui.ctx(), &mut d);
         draw_path_plane(app, ui, painter, proj, &mut d, None, focus);
@@ -1499,9 +1521,9 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         draw_angle_plane(app, ui, painter, proj, d, bs, focus);
         return;
     }
-    // Plane Along Path: a handle on the path slides the plane along it, and the position box
-    // stays beside it for typing an exact value (#26900).
-    if matches!(d.kind, Kind::PathPlane { .. }) {
+    // Plane and Point Along Path: a handle on the path slides the plane or point along it, and the
+    // position box stays beside it for typing an exact value (#26900, #20225).
+    if path_position(&mut d.kind).is_some() {
         draw_path_plane(app, ui, painter, proj, d, Some(bs), focus);
         return;
     }
@@ -1743,9 +1765,13 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
                 let thick = 2.0 * v.abs();
                 let thick = if crate::tool_modifiers::manipulator_free() { thick } else { (thick / step).round() * step };
                 if let Kind::Section { thickness, .. } = &mut d.kind {
-                    let s = format!("{:.4}", thick.max(0.0));
-                    let s = s.trim_end_matches('0').trim_end_matches('.');
-                    *thickness = format!("{} mm", if s.is_empty() { "0" } else { s });
+                    // In the design's unit, as the Distance arrow beside it writes.
+                    let thick = thick.max(0.0);
+                    *thickness = if crate::tool_modifiers::manipulator_free() {
+                        crate::length_input::model(&app.session.doc, (thick * 1e4).round() / 1e4)
+                    } else {
+                        format_len_triad_drag(&app.session.doc, thick, step, app.preferences.length_decimals)
+                    };
                 }
             }
             let ink = if r.hovered() || r.dragged() { t.accent } else { t.manipulator };
@@ -2369,7 +2395,7 @@ impl Drop for ToolWindow {
 /// top-left corner. `select_all` re-selects the whole field, both right after a pick and on every
 /// frame a drag is changing the value underneath it: without the latter, a drag that grows the
 /// text (e.g. "4 mm" -> "15 mm") would leave the stale, shorter selection from the pick in place,
-/// covering only part of the new text. With value stepping on, the box stays where it is while
+/// covering only part of the new text. With wheel stepping on, the box stays where it is while
 /// the pointer is over it: the wheel steps its value (`value_step`), which moves the arrow tip
 /// the box follows, and a box sliding out from under the pointer would hand the next notch to
 /// the camera.
@@ -2658,7 +2684,7 @@ fn value_box_full(
         let (r, pivot) = dock.clear_place(bar, box_size(ui, area, label, note), view, place)?;
         Some((pivot.pos_in_rect(&r), pivot))
     });
-    // Held in place while the pointer is over it and value stepping is on (see `value_box`): by
+    // Held in place while the pointer is over it and the wheel can step it (see `value_box`): by
     // its pivot, the point of the box that sits at `at`, which is not always its top-left corner.
     let pointer = ui.ctx().pointer_hover_pos();
     let held =
@@ -4366,21 +4392,24 @@ fn drag_label(ui: &mut egui::Ui, labels: &mut MeasureLabels, i: usize, rect: egu
 
 /// `rect` moved by a dragged label's `offset`, kept inside the view so it can be dragged back.
 fn moved_label(proj: &Proj, rect: egui::Rect, offset: egui::Vec2) -> egui::Rect {
-    if offset == egui::Vec2::ZERO {
-        return rect;
-    }
+    if offset == egui::Vec2::ZERO { rect } else { label_in_view(proj, rect.translate(offset)) }
+}
+
+/// The label `moved`, pushed back inside the view where it left it.
+fn label_in_view(proj: &Proj, moved: egui::Rect) -> egui::Rect {
     let bounds = proj.rect.shrink(4.0);
-    let moved = rect.translate(offset);
     let min = egui::pos2(
-        moved.left().clamp(bounds.left(), (bounds.right() - rect.width()).max(bounds.left())),
-        moved.top().clamp(bounds.top(), (bounds.bottom() - rect.height()).max(bounds.top())),
+        moved.left().clamp(bounds.left(), (bounds.right() - moved.width()).max(bounds.left())),
+        moved.top().clamp(bounds.top(), (bounds.bottom() - moved.height()).max(bounds.top())),
     );
-    egui::Rect::from_min_size(min, rect.size())
+    egui::Rect::from_min_size(min, moved.size())
 }
 
 /// The measured distance: a line between the ends of the shown measure (the centres for
-/// centre to centre, the closest or farthest points) with its length. Its labels can be dragged
-/// away from the part; a moved one keeps a leader to what it measures.
+/// centre to centre, the closest or farthest points) with its length. A single circle's chosen
+/// size is drawn the same way (#37719): its diameter across it, its radius from the centre to the
+/// rim, the label past the rim. The labels can be dragged away from the part; a moved one keeps a
+/// leader to what it measures.
 fn measure_line(
     app: &SolveApp,
     ui: &mut egui::Ui,
@@ -4396,7 +4425,8 @@ fn measure_line(
         measure_spacing(app, ui, painter, proj, sp, labels, dual);
         return;
     }
-    let Some((_, d, a, b)) = crate::dialogs::shown_distance(r, show) else { return };
+    let circle = crate::dialogs::shown_circle(r, show);
+    let Some((which, d, a, b)) = circle.or_else(|| crate::dialogs::shown_distance(r, show)) else { return };
     if !a.is_finite() || !b.is_finite() || !d.is_finite() {
         return;
     }
@@ -4408,21 +4438,40 @@ fn measure_line(
     for s in [sa, sb] {
         measure_end(painter, s);
     }
-    let mid = sa + (sb - sa) * 0.5;
+    let sign = match which {
+        Shown::Diameter => DIAMETER_SIGN,
+        Shown::Radius => "R",
+        Shown::Centre | Shown::Min | Shown::Max => "",
+    };
     let galley = painter.layout_no_wrap(
-        crate::prefs::show_measure(app, d, 1, dual),
+        format!("{sign}{}", crate::prefs::show_measure(app, d, 1, dual)),
         egui::FontId::proportional(solidcraft_theme::Tokens::get().font_label),
         t.text,
     );
-    let own = egui::Rect::from_min_size(mid + vec2(10.0, -14.0), galley.size() + vec2(10.0, 6.0));
+    let size = galley.size() + vec2(10.0, 6.0);
+    let along = sb - sa;
+    // Where the label belongs, and its own place there: beside the middle of a distance, past the
+    // rim of a circle, which stays clear.
+    let (at, beside) = if circle.is_some() {
+        let out = vec2(along.x.signum(), along.y.signum());
+        (sb, egui::Rect::from_center_size(sb + out * (size * 0.5 + vec2(6.0, 6.0)), size))
+    } else {
+        let mid = sa + along * 0.5;
+        (mid, egui::Rect::from_min_size(mid + vec2(10.0, -14.0), size))
+    };
+    // Close up, a circle's rim can be near the view's edge or past it: its label stays in the view,
+    // and is dragged from where it shows.
+    let own = if circle.is_some() { label_in_view(proj, beside) } else { beside };
     let rect = moved_label(proj, own, labels.offset(0));
-    pick_numbers(painter, sa, sb, rect);
+    if circle.is_none() {
+        pick_numbers(painter, sa, sb, rect);
+    }
     crate::scenario::publish_target("measure:label", rect);
-    if app.preferences.measure_axis_distances {
+    if circle.is_none() && app.preferences.measure_axis_distances {
         measure_components(app, ui, painter, proj, a, b, rect, labels, dual);
     }
-    if rect != own {
-        painter.line_segment([mid, rect.clamp(mid)], Stroke::new(1.0, t.manipulator));
+    if rect != beside {
+        painter.line_segment([at, rect.clamp(at)], Stroke::new(1.0, t.manipulator));
     }
     painter.rect(rect, t.radius_sm.saturating_sub(1), t.overlay, t.control_border_stroke(t.border), egui::StrokeKind::Inside);
     painter.galley(rect.min + vec2(5.0, 3.0), galley, t.text);
@@ -5083,39 +5132,61 @@ fn draw_angle_plane(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, 
     value_box(ui, "Angle", angle, box_at, focus || dragging, place);
 }
 
-/// How many even steps of position a Plane Along Path's handle samples its path in.
+/// The position of a command that puts something along a path, Plane or Point Along Path; none for
+/// any other command.
+fn path_position(kind: &mut Kind) -> Option<&mut String> {
+    match kind {
+        Kind::PathPlane { t, .. } => Some(t),
+        Kind::Construct { command: "construct.point.along_path", t, .. } => t.as_mut(),
+        _ => None,
+    }
+}
+
+/// How many even steps of position a Plane or Point Along Path's handle samples its path in.
 const PATH_PLANE_STEPS: u32 = 64;
 
-/// The samples a Plane Along Path's handle stands on, kept for one path, chain, component and
-/// model in one slot for the window, so memory stays bounded. The model is held weakly: it is
+/// The samples a Plane or Point Along Path's handle stands on, kept for one path, chain, component
+/// and model in one slot for the window, so memory stays bounded. The model is held weakly: it is
 /// not kept alive for this, and while the slot holds it no later model can take its place in
 /// memory and match by chance. A path that gave no samples is kept too.
 #[derive(Clone)]
 struct PathPlaneSamples {
     path: solidcraft_engine::doc::construct::GeoRef,
     chain: bool,
-    /// The component of the plane edited, whose frame a saved edge's point is in.
+    /// The component of the plane or point edited, whose frame a saved edge's point is in.
     component: u64,
     world: std::sync::Weak<solidcraft_engine::doc::ModelState>,
     samples: Option<std::sync::Arc<Vec<(f64, Vec3)>>>,
 }
 
-/// Where a Plane Along Path's handle can stand: the point on its path at each of
-/// [`PATH_PLANE_STEPS`] even steps of position, with the position, as the saved plane reads
-/// the path (Tangent chain included). The path is resolved once per path, chain and model, and
+/// The sketch of a picked sketch curve that doesn't name one, as Point Along Path finds it.
+fn holding_sketch(app: &SolveApp, curve: &Sel) -> Option<u64> {
+    crate::dialogs::construct_ref(app, curve).ok()?.get("sketch")?.as_u64()
+}
+
+/// Where a Plane or Point Along Path's handle can stand: the point on its path at each of
+/// [`PATH_PLANE_STEPS`] even steps of position, with the position, as the saved plane or point
+/// reads the path (Tangent chain included). The path is resolved once per path, chain and model, and
 /// the answer kept in the context's memory.
 fn path_plane_samples(app: &SolveApp, ctx: &egui::Context, d: &Dialog) -> Option<std::sync::Arc<Vec<(f64, Vec3)>>> {
     use solidcraft_engine::doc::construct::GeoRef;
-    let Kind::PathPlane { sketch, chain, .. } = &d.kind else { return None };
-    // A reopened plane keeps its saved edge, name included, until another is picked.
+    let (sketch, chain) = match &d.kind {
+        Kind::PathPlane { sketch, chain, .. } => (*sketch, *chain),
+        Kind::Construct { command: "construct.point.along_path", chain, .. } => (None, *chain == Some(true)),
+        _ => return None,
+    };
+    // A reopened plane or point keeps its saved edge, name included, until another is picked.
     let saved = d
         .extra
         .get("path")
         .and_then(|saved| serde_json::from_value::<GeoRef>(saved.clone()).ok())
         .filter(|saved| matches!(saved, GeoRef::Edge { .. }));
-    let path = match d.inputs.first()?.items.first()? {
+    let sel = d.inputs.first()?.items.first()?;
+    let path = match sel {
         Sel::Edge { point, .. } => saved.clone().unwrap_or(GeoRef::Edge { at: *point, name: None }),
-        Sel::SketchCurve { id, sketch: named } => GeoRef::SketchCurve { sketch: named.or(*sketch)?, curve: id.clone() },
+        Sel::SketchCurve { id, sketch: named } => {
+            GeoRef::SketchCurve { sketch: named.or(sketch).or_else(|| holding_sketch(app, sel))?, curve: id.clone() }
+        }
         _ => return None,
     };
     let component = d.editing.and_then(|(id, _)| app.session.doc.feature(id)).map_or(0, |f| f.component);
@@ -5123,7 +5194,7 @@ fn path_plane_samples(app: &SolveApp, ctx: &egui::Context, d: &Dialog) -> Option
     let slot = egui::Id::unique("sc_path_plane_samples");
     if let Some(kept) = ctx.data(|m| m.get_temp::<PathPlaneSamples>(slot))
         && kept.path == path
-        && kept.chain == *chain
+        && kept.chain == chain
         && kept.component == component
         && std::sync::Weak::ptr_eq(&kept.world, &std::sync::Arc::downgrade(&world))
     {
@@ -5139,11 +5210,11 @@ fn path_plane_samples(app: &SolveApp, ctx: &egui::Context, d: &Dialog) -> Option
         *at = solidcraft_engine::doc::apply_point(&crate::dialogs::feature_frame(&app.session, component), *at);
     }
     let positions: Vec<f64> = (0..=PATH_PLANE_STEPS).map(|k| f64::from(k) / f64::from(PATH_PLANE_STEPS)).collect();
-    let samples = solidcraft_engine::doc::construct::along_path_points(&app.session.doc, &world, &found, *chain, &positions)
+    let samples = solidcraft_engine::doc::construct::along_path_points(&app.session.doc, &world, &found, chain, &positions)
         .ok()
         .filter(|s| s.len() > 1)
         .map(std::sync::Arc::new);
-    let kept = PathPlaneSamples { path, chain: *chain, component, world: std::sync::Arc::downgrade(&world), samples: samples.clone() };
+    let kept = PathPlaneSamples { path, chain, component, world: std::sync::Arc::downgrade(&world), samples: samples.clone() };
     ctx.data_mut(|m| m.insert_temp(slot, kept));
     samples
 }
@@ -5242,15 +5313,15 @@ fn path_mark(
     Some(PathMark { at, grip, moved })
 }
 
-/// Plane Along Path: the handle that slides the plane along its path (#26900), as a [`path_mark`]
-/// in steps of 0.01 unless the manipulators run free. The position box sits beside the handle
-/// (beside the pick at `bs` while there is none) for typing an exact value.
+/// Plane and Point Along Path: the handle that slides the plane or point along its path (#26900,
+/// #20225), as a [`path_mark`] in steps of 0.01 unless the manipulators run free. The position box
+/// sits beside the handle (beside the pick at `bs` while there is none) for typing an exact value.
 fn draw_path_plane(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog, bs: Option<Pos2>, focus: bool) {
     let samples = path_plane_samples(app, ui.ctx(), d);
-    let Kind::PathPlane { t, .. } = &mut d.kind else { return };
+    let Some(t) = path_position(&mut d.kind) else { return };
     let before = t.clone();
     let mut handle = None;
-    // A position the plane refuses (outside 0 to 1) shows no handle.
+    // A position the command refuses (outside 0 to 1) shows no handle.
     let now = crate::length_input::eval(&app.session.doc, t, ValueKind::Unitless).ok().filter(|v| (0.0..=1.0).contains(v));
     if let (Some(samples), Some(now)) = (samples, now) {
         let screen = path_on_screen(proj, &samples);
@@ -5687,6 +5758,59 @@ mod tests {
         assert_eq!(nearest_on_polyline(&edge, p(4.0, 2.0)), Some(p(4.0, 0.0)));
         assert_eq!(nearest_on_polyline(&edge, p(15.0, 1.0)), Some(p(10.0, 0.0)));
         assert_eq!(nearest_on_polyline(&edge, p(-3.0, -1.0)), Some(p(0.0, 0.0)));
+    }
+
+    /// A circle's rim 5 points from the right edge of a view 800 wide: its label has no room past the
+    /// rim and rests inside the view. A pull of 50 to the left moves it by 50 from there, and its
+    /// leader still starts at the rim.
+    #[test]
+    fn a_circles_label_at_the_views_edge_follows_a_pull_from_where_it_rests() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.cylinder", serde_json::json!({"radius": 2, "height": 5, "base": [0, 0, 0], "body_name": "Pin"})).unwrap();
+        let items = serde_json::json!([{"type": "edge", "body": "Pin", "point": [2, 0, 5]}]);
+        let r = h.app.run("inspect.measure", serde_json::json!({ "items": items })).unwrap();
+        for show in [Shown::Diameter, Shown::Radius] {
+            let (.., rim) = crate::dialogs::shown_circle(&r, Some(show)).unwrap();
+            let view = egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+            let mut cam = solidcraft_viewport::Camera::default().looking_from(Vec3::Z);
+            let proj = |cam: solidcraft_viewport::Camera| Proj { cam, vp: cam.view_proj(4.0 / 3.0, 100.0), rect: view, bounds: None };
+            // Move the view until the rim is at x = 795.
+            let (at, right) = (proj(cam).to_screen(rim).unwrap(), cam.basis().0);
+            let px = f64::from(proj(cam).to_screen(rim + right).unwrap().x - at.x);
+            cam.target += right * (f64::from(at.x - 795.0) / px);
+            let proj = proj(cam);
+            let rim = proj.to_screen(rim).unwrap();
+            assert!((rim.x - 795.0).abs() < 0.01, "{rim:?}");
+
+            let ctx = egui::Context::default();
+            let mut labels = MeasureLabels::default();
+            let mut frame = |events: Vec<egui::Event>| {
+                let input = egui::RawInput { screen_rect: Some(view), events, ..Default::default() };
+                let mut output = ctx.run_ui(input, |ui| {
+                    let painter = ui.painter().clone();
+                    measure_line(&h.app, ui, &painter, &proj, &r, Some(show), &mut labels, false);
+                });
+                output.textures_delta.clear();
+                let leader = output.shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::LineSegment { points, stroke } if stroke.width == 1.0 => Some(*points),
+                    _ => None,
+                });
+                (crate::scenario::rect_of("measure:label").unwrap(), leader.unwrap())
+            };
+            let button =
+                |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            frame(vec![]);
+            let (rest, leader) = frame(vec![]);
+            assert!((rest.right() - 796.0).abs() < 0.01 && leader[0].distance(rim) < 0.01, "in the view: {rest:?}, {leader:?}");
+            let from = rest.center();
+            frame(vec![egui::Event::PointerMoved(from), button(from, true)]);
+            let to = from - vec2(50.0, 0.0);
+            frame(vec![egui::Event::PointerMoved(to)]);
+            frame(vec![button(to, false)]);
+            let (moved, leader) = frame(vec![]);
+            assert!((moved.min - rest.min - vec2(-50.0, 0.0)).length() < 0.01, "pulled by 50: {rest:?} to {moved:?}");
+            assert!(leader[0].distance(rim) < 0.01 && leader[1].distance(moved.clamp(rim)) < 0.01, "{leader:?} from {rim:?} to {moved:?}");
+        }
     }
 
     #[test]
