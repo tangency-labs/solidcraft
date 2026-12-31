@@ -118,8 +118,18 @@ fn ranked(app: &SolveApp, q: &str) -> Vec<(CatalogCommand, SearchMatch)> {
         Some((revision, hidden)) if *revision == app.session.revision => hidden.clone(),
         _ => crate::shortcut_box::hidden_now(app),
     };
+    let drawing = crate::drawing_workspace::active(app);
+    // A drawing tool with both a ribbon entry and a command is listed once; its exact id still
+    // finds the other one.
+    let listed_beside = |id: &str| {
+        drawing
+            && (crate::drawing_workspace::ribbon_entry(id).is_some()
+                || crate::drawing_workspace::command_of_idle_entry(id).is_some_and(|command| !hidden.contains(command)))
+    };
     let include = |c: &solidcraft_engine::CommandSpec| {
-        !crate::workspace::AGENT_ONLY.contains(&c.id) && available_in_workspace(app, c.id) && (c.id == q || !hidden.contains(c.id))
+        !crate::workspace::AGENT_ONLY.contains(&c.id)
+            && available_in_workspace(app, c.id)
+            && (c.id == q || (!hidden.contains(c.id) && !listed_beside(c.id)))
     };
     // Whether a command can run is read live at every call; only the scoring and the sort are
     // reused, while everything they read is unchanged.
@@ -184,8 +194,10 @@ impl Ranking {
                     .max(command_score(&q, tab).max(command_score(&q, home_tab)) / 3)
                     .max(command_score(&q, panel).max(command_score(&q, home_panel)) / 3);
                 let recent = recent.iter().position(|r| r == c.id).map_or(0, |i| 2000u32.saturating_sub(i.min(2000) as u32));
-                // Commands that can run now come before those that can't.
-                let usable = if info.enabled { 150 } else { 0 };
+                // Commands that can run now come before those that can't. A ribbon entry listed in
+                // place of its command ranks as usable, as the command would.
+                let stands_in = c.id.strip_suffix(".planned").is_some_and(|command| crate::drawing_workspace::ribbon_entry(command).is_some());
+                let usable = if info.enabled || stands_in { 150 } else { 0 };
                 let row = (c.id, label, info.icon, place);
                 (s > 0).then_some((s + usable + if q.is_empty() { recent } else { recent / 20 }, row, at))
             })
@@ -420,7 +432,7 @@ fn design_key(uid: u64, row: &DesignRow) -> String {
 
 // Include the submitted text in the identity. A receipt for an earlier set of
 // parameters must never submit a subsequently edited command line.
-fn typed_key(query: &str, command: &str) -> String {
+pub(crate) fn typed_key(query: &str, command: &str) -> String {
     format!("typed:{}:{:x}", command.to_ascii_lowercase(), Sha256::digest(query.as_bytes()))
 }
 
@@ -444,8 +456,9 @@ pub(crate) fn typed_step<'a>(path: &str, mut queries: impl Iterator<Item = &'a s
             .flatten()
     });
     // An earlier queued producer might supply this exact result. Treat an unknown
-    // set of parameters as potentially opening a tab during scoped preflight.
-    Some(serde_json::json!({"command":spec.id,"params":params.unwrap_or_else(|| serde_json::json!({"new_tab":true}))}))
+    // set of parameters as potentially opening a tab during scoped preflight, and say it is unknown.
+    let unread = params.is_none();
+    Some(serde_json::json!({"command":spec.id,"params":params.unwrap_or_else(|| serde_json::json!({"new_tab":true})),"unread":unread}))
 }
 
 impl Module<SolveApp> for CommandSearch {

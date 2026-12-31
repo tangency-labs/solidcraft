@@ -1,0 +1,1 @@
+blend: a round at the foot of a low wall whose face is split along its length rolls onto the wall's sharp top rim instead of leaving a ledge (#41502)
