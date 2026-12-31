@@ -86,7 +86,14 @@ fn every_dome_refusal_keeps_its_words() {
     use DomeRefusal as R;
     let words = [
         (R::NotPlanar, "the face is not planar"),
-        (R::Holes, "the face has holes, and a dome takes one outline"),
+        (
+            R::Holes,
+            "the face has holes, and a dome takes one outline or a ring between two concentric circles",
+        ),
+        (
+            R::RingTooNarrow,
+            "a spherical dome on a ring can be at most as high as half the ring's width; an elliptical one can be higher",
+        ),
         (
             R::OpenOutline,
             "the face's outline does not close, or an edge has no curve the kernel can read",

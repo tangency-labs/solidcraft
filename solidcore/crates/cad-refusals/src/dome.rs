@@ -17,9 +17,16 @@ pub enum DomeRefusal {
     /// The face is not planar.
     #[error("the face is not planar")]
     NotPlanar,
-    /// The face has holes; a dome takes one outline.
-    #[error("the face has holes, and a dome takes one outline")]
+    /// The face has holes and is no ring between two circles about one centre.
+    #[error(
+        "the face has holes, and a dome takes one outline or a ring between two concentric circles"
+    )]
     Holes,
+    /// An arc over a ring higher than half its width would lean out over the rims.
+    #[error(
+        "a spherical dome on a ring can be at most as high as half the ring's width; an elliptical one can be higher"
+    )]
+    RingTooNarrow,
     /// The outline does not close, or an edge has no curve the kernel reads.
     #[error("the face's outline does not close, or an edge has no curve the kernel can read")]
     OpenOutline,
