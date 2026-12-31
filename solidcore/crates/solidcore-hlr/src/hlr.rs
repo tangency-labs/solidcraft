@@ -5208,11 +5208,25 @@ fn classify_point_counted(
                     // surface as large as the face reaches; a ray that runs along its own wall
                     // meets it farther on. A face that waves within that reach can rise in front
                     // of the edge and still leave at so small a slope: halfway it is deeper than t.
+                    // The surface at the edge has to face the viewer (b >= 0), or the edge is past
+                    // its outline there and hidden, however shallow the ray runs behind it. The
+                    // point is up to t from the edge, which turns b by up to t times the curvature
+                    // along the ray, (c - b) / lam. A fitted spline leans by more than its distance
+                    // from what it was fitted to says: imported walls seen edge-on have their edges up
+                    // to 4 t past the outline, and are allowed twice that.
                     let reach = 2. * (2. * (f.hi - f.lo).len() * own_tol).sqrt();
                     if is_own && h.lam <= reach && !h.grazing {
-                        let slope = f.surface.normal(h.uv).map(|n| n.dot(dl).abs());
-                        if slope.is_some_and(|c| c * h.lam <= 2. * own_tol)
-                            && side(0.5 * h.lam, h).is_some_and(|e| e.abs() <= own_tol)
+                        let leaving = f.surface.normal(h.uv).map(|n| n.dot(dl));
+                        let faces_viewer = |c: f64| {
+                            let at = f.surface.inverse(p0, Some(h.uv))?;
+                            let b = f.surface.normal(at)?.dot(dl) * c.signum();
+                            let fitted = matches!(f.surface, S3::Nurbs(_));
+                            let (times, off) = if fitted { (8., 1e-5) } else { (1., 1e-7) };
+                            Some(b >= -(times * own_tol * (c.abs() - b) / h.lam + off))
+                        };
+                        if leaving.is_some_and(|c| {
+                            c.abs() * h.lam <= 2. * own_tol && faces_viewer(c) == Some(true)
+                        }) && side(0.5 * h.lam, h).is_some_and(|e| e.abs() <= own_tol)
                         {
                             continue;
                         }
