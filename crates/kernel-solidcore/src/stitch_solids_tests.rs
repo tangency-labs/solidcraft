@@ -137,6 +137,41 @@ fn rods_as_narrow_as_twice_the_tolerance_join() {
     assert_eq!(made.face_count(), 10);
 }
 
+/// A stepped cut: two wide faces with a ledge between them hardly wider than twice the tolerance.
+/// The ledge is taken out with the wide ones, so no doubled wall stays inside the joined block.
+#[test]
+fn a_narrow_shared_face_between_wide_ones_is_joined_too() {
+    let (tol, step) = (0.01, 0.024);
+    let block = |x0, x1, z0, z1| box_solid(at(x0, 0.0, z0), at(x1, 8.0, z1)).unwrap();
+    let whole = |low: Body, high: Body| boolean(&low, &high, BoolOp::Union).unwrap().unwrap();
+    let left = whole(block(-7.0, 0.0, 0.0, 5.0), block(-7.0, step, 5.0, 11.0));
+    let right = whole(block(0.0, 6.0, 0.0, 5.0), block(step, 6.0, 5.0, 11.0));
+    for pair in [[&left, &right], [&right, &left]] {
+        one_solid(&stitch_joining_solids(&pair, tol, false, true).unwrap(), 13.0 * 8.0 * 11.0, 1e-6);
+    }
+}
+
+/// The parts of [`solids_that_also_meet_over_a_round_face_are_refused`], each cleared away from the
+/// round wall but for a corner region, so that the two touch there over a patch 0.05 mm high and
+/// wide only, far less than the distance between two of the points compared along an edge.
+#[test]
+fn solids_that_also_meet_over_a_small_patch_of_a_round_face_are_refused() {
+    let rod = |y, r| cylinder(at(0.0, y, -1.0), Vec3::Z, r, 14.0).unwrap();
+    let cut = |a: &Body, b: &Body| boolean(a, b, BoolOp::Cut).unwrap().unwrap();
+    let common = |a: &Body, b: &Body| boolean(a, b, BoolOp::Intersect).unwrap().unwrap();
+    let slab = |y0, y1, z0, z1| box_solid(at(1.0, y0, z0), at(20.0, y1, z1)).unwrap();
+    let ring = common(&cut(&rod(0.0, 9.0), &rod(0.0, 4.0)), &box_solid(at(-20.0, -20.0, 0.0), at(20.0, 20.0, 12.0)).unwrap());
+    let tool = common(&rod(7.0, 9.5), &box_solid(at(0.0, -20.0, -2.0), at(20.0, 20.0, 20.0)).unwrap());
+    let (within, beyond) = (cut(&rod(7.0, 9.5), &rod(7.0, 9.3)), cut(&rod(7.0, 9.7), &rod(7.0, 9.5)));
+    let cleared = |part: Body, skin: &Body, slabs: [Body; 2]| slabs.iter().fold(part, |part, slab| cut(&part, &common(skin, slab)));
+    let inside = cleared(common(&ring, &tool), &within, [slab(-20.0, 20.0, -2.0, 5.975), slab(0.525, 7.0, -2.0, 20.0)]);
+    let outside = cleared(cut(&ring, &tool), &beyond, [slab(-20.0, 20.0, 6.025, 20.0), slab(-20.0, 0.475, -2.0, 20.0)]);
+    for pair in [[&inside, &outside], [&outside, &inside]] {
+        let said = refusal(&pair, 1e-3);
+        assert!(said.contains("not flat"), "{said}");
+    }
+}
+
 /// A joined result kept a surface body is joined on as the solid it closes: no wall stays inside.
 #[test]
 fn a_closed_surface_body_is_joined_on() {

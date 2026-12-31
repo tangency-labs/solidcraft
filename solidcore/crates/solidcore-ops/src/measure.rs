@@ -1325,6 +1325,21 @@ pub fn distance_to_meeting_line(
     solidcore::query::edge_turn::distance_to_meeting_line(Vec3::from(p), plane(one), plane(two))
 }
 
+/// The four points `off` from both of two lines crossing at `at` along `u` and `v`, one in each
+/// angle between them; `None` where a direction has no length or the sine between the two is below
+/// `least_sine` (`query::edge_turn::points_beside_crossing`).
+#[must_use]
+pub fn points_beside_crossing(
+    at: [f64; 3],
+    [u, v]: [[f64; 3]; 2],
+    off: f64,
+    least_sine: f64,
+) -> Option<[[f64; 3]; 4]> {
+    let [at, u, v] = [at, u, v].map(Vec3::from);
+    solidcore::query::edge_turn::points_beside_crossing(at, u, v, off, least_sine)
+        .map(|points| points.map(array))
+}
+
 /// How far two stretches of one line overlap: each of `a` and `b` is an axis (origin, direction)
 /// and a span along it from its origin; 0 unless the axes are one line within `dist_tol` and
 /// `turn_tol` (`query::edge_turn::coaxial_overlap`).

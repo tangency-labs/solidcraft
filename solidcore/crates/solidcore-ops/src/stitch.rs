@@ -73,7 +73,7 @@ use solidcore::topology::face::p1::swap_uv_with_notifications;
 use solidcore::topology::face::p2::{self as face_p2, face_side_regions};
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
 use solidcore::topology::topology_traverser::Marks;
-use solidcore::topology::{edge, Brep, EdgeId, FaceId, FaceuseId, RegionId, VertexId};
+use solidcore::topology::{edge, vertex, Brep, EdgeId, FaceId, FaceuseId, RegionId, VertexId};
 use solidcore::EntityRef;
 
 use crate::body::{finish, finish_under, give_missing_trims, Body, Contract, Expect, Proof};
@@ -342,10 +342,9 @@ fn sewn(
     // Sheets left open keep the areas they came with.
     if reach && lamina == 0 {
         match grow_planes_to_edges(k, &mut b) {
-            // Tolerances only grow; a failed update leaves the test of the result to judge.
-            Ok(edges) if !edges.is_empty() => {
-                let level = CheckLevel::Level2 as u8;
-                if let Err(e) = update_tolerances_of_edges(k, &mut b, &edges, level) {
+            // A failed update leaves the test of the result to judge.
+            Ok(moved) if !moved.is_empty() => {
+                if let Err(e) = state_tolerances_at(k, &mut b, &moved) {
                     if e.is_cancelled() {
                         return Err(e);
                     }
@@ -373,6 +372,48 @@ fn sewn(
         lamina,
         renumbered,
     }))
+}
+
+/// States the tolerances of the edges `moved` ([`grow_planes_to_edges`]) and of their vertices
+/// again; tolerances only grow.
+///
+/// Another edge that ends at one of those vertices may stop short of it by the gap that was
+/// closed, so its gaps count for that vertex too. Its own tolerance and its other vertex's stay as
+/// they were: a gap there is a fault the body came with, for the check to find.
+fn state_tolerances_at(k: &mut Kernel, b: &mut Brep, moved: &[EdgeId]) -> solidcore::Result<()> {
+    let level = CheckLevel::Level2 as u8;
+    update_tolerances_of_edges(k, b, moved, level)?;
+    let mut ends = BTreeSet::new();
+    for &e in moved {
+        ends.extend(edge::vertices(b, e, None)?.into_iter().flatten());
+    }
+    let mut near = BTreeSet::new();
+    for &v in &ends {
+        near.extend(vertex::edges(b, v, None)?);
+    }
+    for e in moved {
+        near.remove(e);
+    }
+    let mut edges = Vec::new();
+    let mut far = BTreeMap::new();
+    for &e in &near {
+        edges.push((e, edge::tolerance(b, e)?));
+        for v in edge::vertices(b, e, None)?.into_iter().flatten() {
+            if !ends.contains(&v) {
+                far.insert(v, b.vertex(v)?.tolerance);
+            }
+        }
+    }
+    let near: Vec<EdgeId> = near.into_iter().collect();
+    let stated = update_tolerances_of_edges(k, b, &near, level);
+    // (put back after a failure too, which may come with some of them raised)
+    for (e, tolerance) in edges {
+        b.edge_mut(e)?.tolerance = tolerance;
+    }
+    for (v, tolerance) in far {
+        b.vertex_mut(v)?.tolerance = tolerance;
+    }
+    stated.map(|_| ())
 }
 
 /// Most times [`with_smooth_seams_joined`] sews one body again.
@@ -1457,7 +1498,7 @@ pub fn join_edges_at(body: &Body, order: &Order, vertices: &[usize]) -> Result<(
 fn joined_at(k: &mut Kernel, b: &mut Brep, vertices: &[VertexId]) -> solidcore::Result<bool> {
     b.refresh_cached_topology();
     for &v in vertices {
-        if solidcore::topology::vertex::edges(b, v, None)?.len() != 2 {
+        if vertex::edges(b, v, None)?.len() != 2 {
             return Ok(false);
         }
     }

@@ -753,6 +753,57 @@ fn two_open_boxes_a_small_gap_apart_sew_into_one_valid_solid() {
     }
 }
 
+/// The two open boxes of [`two_open_boxes_a_small_gap_apart_sew_into_one_valid_solid`], with one
+/// corner at an outer end, 10 from the cut, moved 5e-4 off its three edges. Closing the gap at the
+/// cut raises tolerances there; those of the far corner and its edges must stay under its own gap,
+/// or the sewn body would record that fault as within tolerance.
+#[test]
+fn sewing_a_small_gap_does_not_cover_a_fault_away_from_the_cut() {
+    all_fixes();
+    let gap = 1e-3;
+    let a = open_box([-10.0, 0.0, 0.0], [0.0, 10.0, 10.0], 0.0);
+    let b = open_box([gap, 0.0, 0.0], [10.0 + gap, 10.0, 10.0], gap);
+    let faulty = |body: &Body, end: f64| {
+        let mut record = body.to_record().unwrap().0;
+        let corner = record
+            .vertices
+            .iter_mut()
+            .find(|v| (v.point[0] - end).abs() < 1e-9)
+            .unwrap();
+        corner.point[1] += 5e-4;
+        Body::from_record(&record, true).unwrap().0
+    };
+    let (bad_a, bad_b) = (faulty(&a, -10.0), faulty(&b, 10.0 + gap));
+    let valid = |body: &Body| {
+        body.check(solidcore_ops::check::CheckLevel::All)
+            .unwrap()
+            .is_valid()
+    };
+    assert!(valid(&a) && valid(&b) && !valid(&bad_a) && !valid(&bad_b));
+    for pair in [[&bad_a, &b], [&b, &bad_a], [&a, &bad_b], [&bad_b, &a]] {
+        let (body, closed) =
+            stitch_opened_solids(gather(&pair).unwrap(), 2.0 * gap, false).unwrap();
+        assert!(closed);
+        // The gap is 5e-4: a tolerance as wide as that would cover it.
+        let record = body.to_record().unwrap().0;
+        let far = |p: [f64; 3]| (p[1].rem_euclid(10.0) - 5e-4).abs() < 1e-9;
+        let corners: Vec<usize> = (0..record.vertices.len())
+            .filter(|&v| far(record.vertices[v].point))
+            .collect();
+        let [corner] = corners[..] else {
+            panic!("one corner is off its edges: {corners:?}");
+        };
+        assert!(record.vertices[corner].tolerance < 1e-4);
+        let at_it = record
+            .edges
+            .iter()
+            .filter(|e| e.vertices.iter().any(|&v| v as usize == corner));
+        let tolerances: Vec<f64> = at_it.map(|e| e.tolerance).collect();
+        assert_eq!(tolerances.len(), 3);
+        assert!(tolerances.iter().all(|&t| t < 1e-4), "{tolerances:?}");
+    }
+}
+
 /// The six outward faces of the box between `low` and `high`, as separate sheets.
 fn box_sheets(low: [f64; 3], high: [f64; 3]) -> [Body; 6] {
     let [x, y, z] = low;

@@ -5,7 +5,7 @@
 use std::cell::OnceCell;
 
 use solidcore_ops::eval_curve::ExactCurve;
-use solidcore_ops::measure::directions_aligned;
+use solidcore_ops::measure::{directions_aligned, points_beside_crossing};
 use solidcore_record::{Plane, Vec3};
 use solidcraft_geom::{Aabb3, PlaneGeom, Vec3Geom};
 
@@ -17,6 +17,13 @@ const STATIONS: u32 = 16;
 
 /// How far inside an edge two faces are compared, in widths of the edge's band.
 const INSIDE: f64 = 4.0;
+
+/// How far from both rims two faces must still lie on each other to overlap there, in tolerances:
+/// each may lie one off the other, so nearer a rim they may only touch along it.
+const CLEAR: f64 = 2.0;
+
+/// The least sine between two edges for a corner of an overlap to be looked into.
+const CORNER: f64 = 0.1;
 
 /// Pieces of an edge boxed apart, so that only those near a point are searched.
 const CHORDS: u32 = 64;
@@ -117,8 +124,14 @@ fn meet_elsewhere((a, fa, gone_a): Opened, (b, fb, gone_b): Opened, tol: f64) ->
             if crate::blend::cancelled() {
                 return Err(crate::watch::cancelled_error("stitch"));
             }
-            for (a, p, b, q) in [(a, p, b, *q), (b, *q, a, p)] {
-                let Some(at) = covered(a, p, b, q, tol)? else { continue };
+            // Flat faces that do not face each other cannot lie on each other.
+            if p.plane.is_some() && q.plane.is_some() && !p.faces(q, tol) {
+                continue;
+            }
+            let tries: [&dyn Fn() -> Result<Option<Vec3>>; 3] =
+                [&|| covered(a, p, b, q, tol), &|| covered(b, q, a, p, tol), &|| overlap_corner(a, p, b, q, tol)];
+            for found in tries {
+                let Some(at) = found()? else { continue };
                 if let (Some(u), Some(v)) = (a.face_normal_at(p.face, at)?, b.face_normal_at(q.face, at)?)
                     && directions_aligned((-u).into(), v.into(), OPPOSED, false)
                 {
@@ -197,6 +210,7 @@ struct Side {
     plane: Option<Plane>,
     bounds: Aabb3,
     inside: OnceCell<Vec<(Vec3, f64)>>,
+    rim: OnceCell<Rim>,
 }
 
 impl Side {
@@ -205,7 +219,7 @@ impl Side {
         Ok(boxes
             .into_iter()
             .enumerate()
-            .map(|(face, bounds)| Side { face, plane: body.planar_face(face), bounds, inside: OnceCell::new() })
+            .map(|(face, bounds)| Side { face, plane: body.planar_face(face), bounds, inside: OnceCell::new(), rim: OnceCell::new() })
             .collect())
     }
 
@@ -229,6 +243,15 @@ impl Side {
         Ok(self.inside.get_or_init(|| points))
     }
 
+    /// The edges around this face of `body`, read once.
+    fn rim(&self, body: &Body) -> Result<&Rim> {
+        if let Some(rim) = self.rim.get() {
+            return Ok(rim);
+        }
+        let rim = Rim::of(body, &[self.face])?;
+        Ok(self.rim.get_or_init(|| rim))
+    }
+
     /// Whether the box of this face is within `tol` of that of `other`.
     fn near(&self, other: &Side, tol: f64) -> bool {
         self.bounds.distance_to_box(&other.bounds) <= tol
@@ -250,7 +273,7 @@ fn shared_faces(a: &Body, fa: &[Side], b: &Body, fb: &[Side], tol: f64) -> Resul
             if crate::blend::cancelled() {
                 return Err(crate::watch::cancelled_error("stitch"));
             }
-            if covered(a, p, b, q, tol)?.is_none() && covered(b, q, a, p, tol)?.is_none() {
+            if covered(a, p, b, q, tol)?.is_none() && covered(b, q, a, p, tol)?.is_none() && overlap_corner(a, p, b, q, tol)?.is_none() {
                 continue;
             }
             // The groups either face is in become one with this pair.
@@ -295,16 +318,81 @@ fn covered(a: &Body, f: &Side, b: &Body, g: &Side, tol: f64) -> Result<Option<Ve
     Ok(None)
 }
 
+/// Where face `f` of `a` and face `g` of `b` lie on each other in a corner of the ground they share,
+/// which may be far smaller than the steps between the points of [`covered`]. Unless a whole loop of
+/// one face bounds it, that ground has a corner where two edges of one face meet or where an edge
+/// of one crosses an edge of the other. The four points [`INSIDE`] tolerances from both edges there
+/// are tried; one counts where it lies on both faces, more than [`CLEAR`] tolerances from the
+/// edges of either. Edges that meet at less than [`CORNER`], and ground narrower than a few
+/// tolerances, are passed over, as is a pair of edges the kernel cannot intersect.
+fn overlap_corner(a: &Body, f: &Side, b: &Body, g: &Side, tol: f64) -> Result<Option<Vec3>> {
+    let (rim_f, rim_g) = (f.rim(a)?, g.rim(b)?);
+    let on_both = |corner: &Corner| -> Result<Option<Vec3>> {
+        if !near(&f.bounds, corner.at, tol) || !near(&g.bounds, corner.at, tol) {
+            return Ok(None);
+        }
+        for p in corner.points_beside(INSIDE * tol) {
+            if near(&f.bounds, p, tol)
+                && near(&g.bounds, p, tol)
+                && a.point_lies_on_face(f.face, p, tol)?.is_some()
+                && b.point_lies_on_face(g.face, p, tol)?.is_some()
+                && !rim_f.reaches(p, CLEAR * tol)
+                && !rim_g.reaches(p, CLEAR * tol)
+            {
+                return Ok(Some(p));
+            }
+        }
+        Ok(None)
+    };
+    for corner in rim_f.corners(tol).iter().chain(rim_g.corners(tol)) {
+        if let Some(p) = on_both(corner)? {
+            return Ok(Some(p));
+        }
+    }
+    for e in &rim_f.edges {
+        for h in rim_g.edges.iter().filter(|h| e.bounds.distance_to_box(&h.bounds) <= tol + e.chord + h.chord) {
+            if crate::blend::cancelled() {
+                return Err(crate::watch::cancelled_error("stitch"));
+            }
+            for corner in e.crossings(a, h, b, tol) {
+                if let Some(p) = on_both(&corner)? {
+                    return Ok(Some(p));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// A point where two edges meet, with each edge's direction there.
+struct Corner {
+    at: Vec3,
+    along: [Vec3; 2],
+}
+
+impl Corner {
+    /// The four points `off` from both edges' tangents, one in each angle between them; none where
+    /// the edges run nearly along each other.
+    fn points_beside(&self, off: f64) -> impl Iterator<Item = Vec3> {
+        points_beside_crossing(self.at.into(), self.along.map(Into::into), off, CORNER).into_iter().flatten().map(Vec3::from)
+    }
+}
+
 /// Whether `p` is within `tol` of box `b` along each axis.
 fn near(b: &Aabb3, p: Vec3, tol: f64) -> bool {
     let along = |p: f64, min: f64, max: f64| p >= min - tol && p <= max + tol;
     along(p.x, b.min.x, b.max.x) && along(p.y, b.min.y, b.max.y) && along(p.z, b.min.z, b.max.z)
 }
 
-/// The edges around a group of faces.
-struct Rim(Vec<RimEdge>);
+/// The edges around a group of faces and, once asked for, the corners where they meet.
+struct Rim {
+    edges: Vec<RimEdge>,
+    corners: OnceCell<Vec<Corner>>,
+}
 
 struct RimEdge {
+    /// Its index in the body.
+    edge: usize,
     curve: ExactCurve,
     interval: [f64; 2],
     /// Points evenly along it, and their box.
@@ -312,6 +400,27 @@ struct RimEdge {
     bounds: Aabb3,
     /// The longest step between two of the points: no point of the edge is further from one.
     chord: f64,
+}
+
+impl RimEdge {
+    /// Its two ends, each with the edge's direction there.
+    fn ends(&self) -> impl Iterator<Item = (Vec3, Vec3)> {
+        self.interval.into_iter().filter_map(|t| Some((self.curve.point(t)?, self.direction(t)?)))
+    }
+
+    /// Where this edge of `a` crosses `other` of `b` within `tol`, or starts to run along it.
+    fn crossings(&self, a: &Body, other: &RimEdge, b: &Body, tol: f64) -> Vec<Corner> {
+        let (Some(e), Some(h)) = (a.record().edges.get(self.edge), b.record().edges.get(other.edge)) else { return Vec::new() };
+        solidcore_ops::curve::crossings_over((e.parameters(), e.interval), (h.parameters(), h.interval), None, tol)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|x| Some(Corner { at: Vec3::from(x.on_a), along: [self.direction(x.a)?, other.direction(x.b)?] }))
+            .collect()
+    }
+
+    fn direction(&self, t: f64) -> Option<Vec3> {
+        self.curve.derivative(t).map(Vec3::from)
+    }
 }
 
 impl Rim {
@@ -325,22 +434,31 @@ impl Rim {
             let chord = points.windows(2).map(|w| if let [a, b] = w { a.dist(*b) } else { 0.0 }).fold(0.0, f64::max);
             let mut bounds = Aabb3::EMPTY;
             points.iter().for_each(|p| bounds.add(*p));
-            Some(RimEdge { curve, interval: edge.interval, points, bounds, chord })
+            Some(RimEdge { edge: e, curve, interval: edge.interval, points, bounds, chord })
         };
         edges
             .into_iter()
             .map(|e| read(e).ok_or_else(|| KernelError::Failed("stitch: an edge of a shared face could not be read".into())))
             .collect::<Result<_>>()
-            .map(Rim)
+            .map(|edges| Rim { edges, corners: OnceCell::new() })
+    }
+
+    /// Where two of these edges end within `tol` of each other, found once.
+    fn corners(&self, tol: f64) -> &[Corner] {
+        self.corners.get_or_init(|| {
+            let ends: Vec<(Vec3, Vec3)> = self.edges.iter().flat_map(RimEdge::ends).collect();
+            let pairs = ends.iter().enumerate().flat_map(|(n, x)| ends.iter().skip(n + 1).map(move |y| (x, y)));
+            pairs.filter(|((p, _), (q, _))| p.dist(*q) <= tol).map(|((p, u), (_, v))| Corner { at: *p, along: [*u, *v] }).collect()
+        })
     }
 
     /// Whether every edge of this rim runs along `other` within `tol`.
     fn follows(&self, other: &Rim, tol: f64) -> bool {
-        self.0.iter().all(|edge| edge.points.iter().step_by((CHORDS / STATIONS) as usize).all(|p| other.reaches(*p, tol)))
+        self.edges.iter().all(|edge| edge.points.iter().step_by((CHORDS / STATIONS) as usize).all(|p| other.reaches(*p, tol)))
     }
 
     fn reaches(&self, p: Vec3, tol: f64) -> bool {
-        self.0.iter().filter(|edge| near(&edge.bounds, p, tol + edge.chord)).any(|edge| {
+        self.edges.iter().filter(|edge| near(&edge.bounds, p, tol + edge.chord)).any(|edge| {
             let nearest = edge.points.iter().map(|q| q.dist(p)).fold(f64::INFINITY, f64::min);
             nearest <= tol || (nearest <= tol + edge.chord && nearest_parameter(&edge.curve, edge.interval, p).is_some_and(|(_, d)| d <= tol))
         })

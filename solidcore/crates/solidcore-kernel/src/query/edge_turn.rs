@@ -22,6 +22,7 @@
 
 use crate::blend::fillet_section::interval::Ivl;
 use crate::error::{Result, SolidError, SM_FALSE, SM_TRUE};
+use crate::geom::certified::unit;
 use crate::geom::geom_utility::p1::line_point_distance;
 use crate::geom::interval_vector::{cross as cross_ivl, dot as dot_ivl, norm as norm_ivl};
 use crate::geom::vector2d::Vec2;
@@ -725,6 +726,24 @@ pub fn distance_to_meeting_line(p: Vec3, one: (Vec3, Vec3), two: (Vec3, Vec3)) -
     (sine > 1e-6).then(|| (a * a + b * b - 2.0 * a * b * c).max(0.0).sqrt() / sine)
 }
 
+/// The four points `off` from both of two lines crossing at `at` along `u` and `v` (of any length),
+/// one in each angle between them; `None` where a direction has no length or the sine between the
+/// two is below `least_sine`.
+#[must_use]
+pub fn points_beside_crossing(
+    at: Vec3,
+    u: Vec3,
+    v: Vec3,
+    off: f64,
+    least_sine: f64,
+) -> Option<[Vec3; 4]> {
+    let (u, v) = (unit(u)?, unit(v)?);
+    let sine = u.cross(v).length();
+    // From `at` along `u + v`, whose distance from either line is that sine.
+    (sine > 0.0 && sine >= least_sine)
+        .then(|| [u + v, u - v, v - u, -(u + v)].map(|d| at + (off / sine) * d))
+}
+
 /// How far point `p` lies from the line through `origin` along `dir`.
 #[must_use]
 pub fn distance_to_line(origin: Vec3, dir: Vec3, p: Vec3) -> f64 {
@@ -859,6 +878,32 @@ mod coaxial_tests {
 #[cfg(test)]
 mod hole_measure_tests {
     use super::*;
+
+    #[test]
+    fn points_beside_a_crossing_are_as_far_from_both_lines() {
+        let (at, u) = (Vec3::new(3.0, -2.0, 5.0), Vec3::new(4.0, 0.0, 0.0));
+        for v in [Vec3::new(0.0, 0.5, 0.0), Vec3::new(3.0, 1.0, 0.0)] {
+            let points = points_beside_crossing(at, u, v, 0.04, 0.1).unwrap();
+            for p in points {
+                assert!((distance_to_line(at, u, p) - 0.04).abs() < 1e-12, "{p:?}");
+                let v = v.unitize().unwrap();
+                assert!((distance_to_line(at, v, p) - 0.04).abs() < 1e-12, "{p:?}");
+            }
+            // One in each angle: every pair of sides of the two lines once.
+            let mut sides = points.map(|p| {
+                let side = |d: Vec3| d.cross(p - at).z > 0.0;
+                (side(u), side(v))
+            });
+            sides.sort_unstable();
+            let all = [(false, false), (false, true), (true, false), (true, true)];
+            assert_eq!(sides, all);
+        }
+        let lean = Vec3::new(1.0, 0.09, 0.0);
+        assert_eq!(points_beside_crossing(at, u, lean, 0.04, 0.1), None);
+        assert_eq!(points_beside_crossing(at, u, u, 0.04, 0.0), None);
+        let zero = Vec3::new(0.0, 0.0, 0.0);
+        assert_eq!(points_beside_crossing(at, u, zero, 0.04, 0.0), None);
+    }
 
     #[test]
     fn angles_between_directions_are_exact_for_tiny_leans() {
