@@ -1,0 +1,1 @@
+blend: edges round a face are blended together past one shorter than the size, so a Fillet set to reduce can keep a larger radius (#17995)

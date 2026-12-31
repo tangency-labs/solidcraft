@@ -7684,6 +7684,11 @@ fn blend_routes(
     } else {
         None
     };
+    let picked_curves = if picked_ends.is_some() && edges.len() >= 3 {
+        taken_whole::picked_curves(body, edges).ok().flatten()
+    } else {
+        None
+    };
     if in_turn == InTurn::No
         && corners == Corners::Filled
         && setbacks.is_empty()
@@ -8890,6 +8895,43 @@ fn blend_routes(
                         e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
                     ) => return Err(e),
                     Ok(None) | Err(_) => crate::session::note_back(note),
+                }
+            }
+            // (not upstream, #17995) an edge between two others of the same blends so short that the
+            // corners at its ends take all of it (a small chamfer on an upright, the edges above
+            // blended by more): the blends in groups parted at corners, the bodies intersected
+            // ([`taken_whole::apart_at_short_edges`])
+            let short_edge = in_turn == InTurn::No
+                && (kind != Blend::Chamfer || options.chamfer_corner == ChamferCorner::Mitre)
+                && corners == Corners::Filled
+                && setbacks.is_empty()
+                && edge_turns.is_empty()
+                && !any_swept(turn, edge_turns)
+                && (order.is_some() || picked_curves.is_some())
+                && (refused.is_no_room()
+                    || matches!(refused, Error::TooLarge { .. } | Error::BlendFailed { .. }));
+            if short_edge {
+                let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
+                match crate::attempts::run_opt("ops.blend.apart_at_short_edges", || {
+                    let curves = picked_curves.as_ref();
+                    taken_whole::apart_at_short_edges(
+                        body, order, kind, edges, &each, options, curves,
+                    )
+                }) {
+                    Ok(Some(made)) => {
+                        return Ok(Blended {
+                            dropped: vec![false; edges.len()],
+                            holes: Vec::new(),
+                            made,
+                        });
+                    }
+                    Err(
+                        e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
+                    ) => return Err(e),
+                    Ok(None) | Err(_) => {
+                        crate::session::note_back(note);
+                        crate::session::failure_back(failed);
+                    }
                 }
             }
             let full_round = in_turn == InTurn::No
