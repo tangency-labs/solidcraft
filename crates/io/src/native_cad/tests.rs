@@ -2126,6 +2126,56 @@ fn a_freecad_parts_colours_come_in_without_step() {
     assert_eq!(read_differences(&PAINTED_BOX, crate::StepReader::Cadmpeg), Vec::<String>::new());
 }
 
+/// `fcstd` with one more property on `object`'s view provider: an empty list `name`, as FreeCAD
+/// writes one (`file=""`).
+fn with_empty_list(fcstd: &[u8], object: &str, name: &str, kind: &str) -> Vec<u8> {
+    use std::io::{Read as _, Write as _};
+    let mut source = zip::ZipArchive::new(std::io::Cursor::new(fcstd)).unwrap();
+    let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for i in 0..source.len() {
+        let mut entry = source.by_index(i).unwrap();
+        if entry.name().unwrap() != "GuiDocument.xml" {
+            out.raw_copy_file(entry).unwrap();
+            continue;
+        }
+        let mut xml = String::new();
+        entry.read_to_string(&mut xml).unwrap();
+        let provider = xml.find(&format!("<ViewProvider name=\"{object}\"")).unwrap();
+        let open = provider + xml[provider..].find("<Properties Count=\"").unwrap() + "<Properties Count=\"".len();
+        let quote = open + xml[open..].find('"').unwrap();
+        let end = quote + xml[quote..].find('>').unwrap() + 1;
+        let count: usize = xml[open..quote].parse().unwrap();
+        let property = format!("<Property name=\"{name}\" type=\"App::Property{kind}\"><{kind} file=\"\"/></Property>");
+        xml.insert_str(end, &property);
+        xml.replace_range(open..quote, &(count + 1).to_string());
+        out.start_file("GuiDocument.xml", zip::write::SimpleFileOptions::default()).unwrap();
+        out.write_all(xml.as_bytes()).unwrap();
+    }
+    out.finish().unwrap().into_inner()
+}
+
+/// #45392: an empty colour or material list says an object has no colours of its own. It costs no
+/// other object its colours, and shows nothing FreeCAD hides.
+#[test]
+fn an_empty_colour_list_changes_nothing() {
+    // Each on an object that has no list of that name: a view provider has one of each.
+    for (file, bytes, object, name, kind) in [
+        ("painted_box.FCStd", PAINTED_BOX.bytes, "Moved", "DiffuseColor", "ColorList"),
+        ("painted_box.FCStd", PAINTED_BOX.bytes, "Moved", "LineColorArray", "ColorList"),
+        ("painted_box.FCStd", PAINTED_BOX.bytes, "Moved", "PointColorArray", "ColorList"),
+        ("based.FCStd", BASED_FCSTD, "Bar", "DiffuseColor", "ColorList"),
+        ("based.FCStd", BASED_FCSTD, "Origin", "ShapeAppearance", "MaterialList"),
+    ] {
+        let empty = with_empty_list(bytes, object, name, kind);
+        let records = |b: &[u8]| {
+            let read = native_cad_records(b, file).unwrap();
+            format!("{:?} {:?}", read.records, read.warnings)
+        };
+        assert_eq!(records(&empty), records(bytes), "{file}: {name}");
+        assert_eq!(native_cad_to_step(&empty, file).unwrap(), native_cad_to_step(bytes, file).unwrap(), "{file}: {name}");
+    }
+}
+
 /// #42580: holes drawn on a turned sketch are rebuilt where FreeCAD has them, not a quarter turn
 /// off, where the volume, area, extent and centroid would be the same.
 #[test]

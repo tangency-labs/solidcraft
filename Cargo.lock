@@ -7115,6 +7115,7 @@ dependencies = [
  "cadmpeg-ir",
  "cadmpeg-registry",
  "png",
+ "quick-xml",
  "serde_json",
  "solidcore-cadir",
  "solidcraft-doc",
@@ -7122,6 +7123,7 @@ dependencies = [
  "solidcraft-kernel",
  "solidcraft-profile",
  "thiserror 2.0.21",
+ "zip",
 ]
 
 [[package]]
