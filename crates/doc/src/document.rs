@@ -706,6 +706,15 @@ impl RuledMode {
     }
 }
 
+/// One edge of a Ruled Surface's chain and the chain's traversal direction along it, saved when
+/// an edit changes `edges` so adding, removing or reordering edges keeps the strip on the same
+/// side (#43662).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct RuledChainSide {
+    pub point: Position,
+    pub tangent: Dir,
+}
+
 /// What a Surface Fillet does with the two surfaces it rounds between (#769).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1099,7 +1108,7 @@ impl From<&str> for PathEntry {
 }
 
 /// How a swept profile turns as it follows its path.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 #[serde(rename_all = "snake_case")]
 pub enum SweepOrientation {
     /// Square to the path, turning with it (a rotation-minimising frame).
@@ -1110,11 +1119,35 @@ pub enum SweepOrientation {
     /// Square to the path, its turn about the path fixed by this direction (in the feature's
     /// frame): the direction's projection onto the profile stays where it was at the start.
     Direction(Dir),
+    /// Square to the path, its turn about the path fixed by the faces the path lies on: the profile
+    /// keeps the angle to their normal it has at the start (`format/pending/sweep-square-to-faces.rs`).
+    Faces(SweepFaces),
+}
+
+/// The faces a sweep keeps its profile's angle to ([`SweepOrientation::Faces`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct SweepFaces {
+    pub body: BodyName,
+    /// A point on each face, in the feature's frame.
+    pub faces: Vec<FacePick>,
+    /// Turns the profile about the path's start from how it is drawn, right hand about the way
+    /// the path runs: the angle it then keeps to the faces. Without it, it stays as drawn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[walk(angle = "Angle to Faces")]
+    pub angle: Option<Expr>,
 }
 
 impl SweepOrientation {
     pub fn is_perpendicular(&self) -> bool {
         *self == SweepOrientation::Perpendicular
+    }
+
+    /// The faces the profile keeps its angle to, if it does.
+    pub fn faces(&self) -> Option<&SweepFaces> {
+        match self {
+            SweepOrientation::Faces(on) => Some(on),
+            _ => None,
+        }
     }
 }
 
@@ -4812,6 +4845,11 @@ pub enum FeatureKind {
         /// when its part moves (#41126). Features saved before keep them in this feature's component.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         picks_on_bodies: bool,
+        /// One staying edge and the chain's traversal direction along it before an edit changed
+        /// `edges`, so adding, removing or reordering edges keeps the strip on the same side
+        /// (#43662). Missing on unedited and older features, which keep the natural chain side.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chain_side: Option<RuledChainSide>,
     },
     /// A surface body's boundary edges through `edges` extended outward: by `distance`, or up
     /// to `up_to`; the surface continued (`mode` natural) or a run-off face along each edge
@@ -7044,6 +7082,14 @@ impl FeatureKind {
         matches!(self, FeatureKind::ConstructionPlane { .. } | FeatureKind::ConstructionAxis { .. } | FeatureKind::ConstructionPoint { .. })
     }
 
+    /// The faces a Sweep or a Surface Sweep keeps its profile's angle to.
+    pub fn sweep_faces(&self) -> Option<&SweepFaces> {
+        match self {
+            FeatureKind::Sweep { orientation, .. } | FeatureKind::SurfaceSweep { orientation, .. } => orientation.faces(),
+            _ => None,
+        }
+    }
+
     /// The body and the points on its edges that a Sweep, Surface Sweep, Pipe or Pattern on Path follows as its
     /// path (`path_body` and `path_edges`, one point on each edge): `None` for a path of sketch
     /// curves. The feature's `edge_names` hold the persistent name of each of those edges.
@@ -8163,6 +8209,11 @@ pub struct Feature {
     /// each of its faces, and an edit elsewhere copied and compared them all (#37069).
     #[serde(default, skip_serializing_if = "no_link_faces")]
     pub link_faces: std::sync::Arc<Vec<Vec<String>>>,
+    /// The Import feature of a linked file whose faces have no names of their own (a STEP file):
+    /// the numbers its faces go by, by the file's body index, once an update has listed them in
+    /// another order (#39268). Empty, or an empty entry: each face goes by its place in the file.
+    #[serde(default, skip_serializing_if = "crate::linked_face_numbers::LinkedFaceNumbers::is_empty")]
+    pub link_face_numbers: crate::linked_face_numbers::LinkedFaceNumbers,
     /// Cosmetic threads carried with a linked Import, by the file's body index. Their
     /// coordinates are in the imported geometry's frame; evaluation assigns local identities.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -9083,6 +9134,11 @@ pub struct Document {
     /// Never saved; ignored by equality.
     #[serde(skip)]
     pub tangents_estimated: bool,
+    /// The features with a sketch profile picked by its place in the list, in a design saved by a build that
+    /// listed profiles of its size in an order this one can't tell ([`crate::old_profile_places`]): the open
+    /// says to check them. Never saved; ignored by equality.
+    #[serde(skip)]
+    pub unsure_picks: Vec<u64>,
     /// Its modelled threads are drawn as symbols, in a drawing view's copy of the design (#30710): each sets
     /// its face to the thread's size and cuts its chamfered ends as ever, but no groove, and is listed as a
     /// cosmetic thread. Never saved; part of equality and of what a thread is evaluated from.
@@ -9150,6 +9206,11 @@ pub struct Document {
     /// differs; nothing reads it to build.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel: Option<crate::kernel_stamp::DesignKernel>,
+    /// The kernel designs run on can't build this one, which runs on solidcore
+    /// ([`crate::kernel_stamp::KeptOnSolidcore`], `format/pending/kept-on-solidcore.rs`): left out
+    /// otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::kernel_stamp::KeptOnSolidcore::if_readable")]
+    pub kept_on_solidcore: Option<crate::kernel_stamp::KeptOnSolidcore>,
     /// The kernel this open design runs on ([`crate::kernel_stamp::RunsOn`]): the program's unless
     /// it was given its own. Never saved.
     #[serde(skip)]
@@ -10018,6 +10079,7 @@ impl Document {
             pieces_never_asked: false,
             threads_as_symbols: false,
             tangents_estimated: false,
+            unsure_picks: Vec::new(),
             joins_saved_as_one: Default::default(),
             body_name_log: NameLog::default(),
             param_name_log: NameLog::default(),
@@ -10033,6 +10095,7 @@ impl Document {
             units: default_units(),
             certify_geometry: false,
             kernel: None,
+            kept_on_solidcore: None,
             runs_on: Default::default(),
             metadata: Default::default(),
             params: Vec::new(),
@@ -10109,7 +10172,7 @@ impl Document {
 
     /// Rename body `old` to `new` where the design keeps things by body name outside its
     /// features: materials, print faces, appearances, plastic rules, configuration columns, offsets, components and the
-    /// browser's groups and order, intended contacts, and drawing references. (The features are the rename command's to change.)
+    /// browser's groups and order, intended contacts, annotations on the model, and drawing references. (The features are the rename command's to change.)
     ///
     /// A name the design numbered (`Body1`) is not used again after the rename: the design's
     /// counter starts over at every evaluation, so without this a design that is evaluated
@@ -10223,6 +10286,7 @@ impl Document {
                 f.body = new.to_string();
             }
         }
+        self.annotations.rename_bodies(&renames);
         // A weld's picks follow their part's new name: by the old one the weld was lost (item 20)
         for pick in self.welds.iter_mut().flat_map(|w| w.settings.picks.values_mut().flatten()) {
             if let Some(&new) = pick.body.as_deref().and_then(|b| renames.get(b)) {
@@ -10567,6 +10631,7 @@ impl Document {
             renamed_faces: _,
             pieces_never_asked: _,
             tangents_estimated: _,
+            unsure_picks: _,
             threads_as_symbols,
             // Set with the joins' `touching`, which `features` compares.
             joins_saved_as_one: _,
@@ -10586,6 +10651,7 @@ impl Document {
             units,
             certify_geometry,
             kernel,
+            kept_on_solidcore,
             runs_on,
             metadata,
             params,
@@ -10701,6 +10767,7 @@ impl Document {
             && *certify_geometry == other.certify_geometry
             && *threads_as_symbols == other.threads_as_symbols
             && *kernel == other.kernel
+            && *kept_on_solidcore == other.kept_on_solidcore
             && *runs_on == other.runs_on
             && *reserved_body_names == other.reserved_body_names
             && *first_box_picks == other.first_box_picks
@@ -11043,13 +11110,29 @@ impl Document {
 
         let links: Vec<(String, OwnedCopySources)> = {
             let creators = BodyCreators::with_inactive(self);
+            // The names more than one feature holds. While all of those are off, nothing tells whose
+            // copy the saved value is, so it stays as it is.
+            let mut holders: std::collections::HashMap<&str, u64> = std::collections::HashMap::new();
+            let mut shared: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            for f in &self.features {
+                for name in &f.body_names {
+                    if *holders.entry(name.as_str()).or_insert(f.id) != f.id {
+                        shared.insert(name.as_str());
+                    }
+                }
+            }
+            let marker = self.lineage_features().len();
             let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
             let mut links = Vec::new();
-            for f in self.features.iter().filter(|f| makes_copies(f)) {
+            for (at, f) in self.features.iter().enumerate().filter(|(_, f)| makes_copies(f)) {
+                let off = f.suppressed || at >= marker;
                 for name in &f.body_names {
                     // Two features can hold one name while one of them is off: the name is the one's
                     // that `creators` finds.
                     if name.is_empty() || !creators.find(name.as_str()).is_some_and(|(owner, _)| owner.id == f.id) || !seen.insert(name.as_str()) {
+                        continue;
+                    }
+                    if off && shared.contains(name.as_str()) {
                         continue;
                     }
                     match creators.copy_material_sources(name.as_str()) {
@@ -11893,6 +11976,7 @@ impl Document {
             inactive_pattern_pieces: None,
             made_component: None,
             link_faces: Default::default(),
+            link_face_numbers: Default::default(),
             link_threads: Vec::new(),
             touching: Touching::Separate,
             keep_removed: false,
@@ -13202,10 +13286,12 @@ impl<'a> BodyCreators<'a> {
                         Some(copied) => copied.get(idx).map(String::as_str),
                         // Not evaluated: what the timeline tells holds only while it has a source for
                         // each copy. A body it misses would shift the ones after it.
-                        None => self
-                            .move_copy_seeds(f.id, bodies, body_features)
-                            .filter(|seeds| seeds.len() == f.body_names.len())
-                            .and_then(|seeds| seeds.get(idx).copied()),
+                        None => {
+                            let seeds =
+                                |all_on| self.move_copy_seeds(f.id, bodies, body_features, all_on).filter(|seeds| seeds.len() == f.body_names.len());
+                            // A copy of what a suppressed feature makes is found with that feature on.
+                            seeds(false).or_else(|| self.inactive_from.and_then(|_| seeds(true))).and_then(|seeds| seeds.get(idx).copied())
+                        }
                     };
                     seed.filter(|s| *s != body).map(CopyMaterialSources::Single)
                 }
@@ -13243,7 +13329,9 @@ impl<'a> BodyCreators<'a> {
     /// when an earlier static or feature seed is suppressed, removed, or consumed. Returns `None`
     /// if an explicit seed might come from a placed occurrence whose liveness cannot be proven
     /// from `self.features` alone, preventing misaligned material inheritance.
-    fn move_copy_seeds(&self, move_id: u64, bodies: &'a [BodyName], body_features: &'a [FeatureId]) -> Option<Vec<&'a str>> {
+    ///
+    /// With `all_on`, as if no feature were suppressed.
+    fn move_copy_seeds(&self, move_id: u64, bodies: &'a [BodyName], body_features: &'a [FeatureId], all_on: bool) -> Option<Vec<&'a str>> {
         let mut live: Vec<&'a str> = Vec::new();
         let mut ever_seen: Vec<&'a str> = Vec::new();
         let mut feature_bodies: std::collections::HashMap<u64, Vec<&'a str>> = std::collections::HashMap::new();
@@ -13284,7 +13372,7 @@ impl<'a> BodyCreators<'a> {
                     ever_seen.push(s);
                 }
             }
-            if g.suppressed {
+            if g.suppressed && !all_on {
                 continue;
             }
             match &g.kind {
