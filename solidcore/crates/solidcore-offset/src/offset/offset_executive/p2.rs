@@ -7362,10 +7362,15 @@ fn run_shell_offset_closing(
                 past,
                 t,
             )? {
-                // its own checks look only at the holes it was made for
-                if super::lost_bores::walls_kept(kernel, &source, &cavity, &open, t)? {
-                    let cavity = super::isolated::adopt(cavity, notifications)?;
-                    return Ok((cavity, corners));
+                // its own checks look only at the holes it was made for; what cannot be
+                // measured is not taken
+                match crate::offset::wall_room::wall_kept(kernel, &source, &cavity, &open, t) {
+                    Ok(true) => {
+                        let cavity = super::isolated::adopt(cavity, notifications)?;
+                        return Ok((cavity, corners));
+                    }
+                    Err(e) if e.is_cancelled() => return Err(e),
+                    Ok(false) | Err(_) => {}
                 }
             }
         }
