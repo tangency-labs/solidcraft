@@ -456,17 +456,26 @@ mod tests {
             run(&mut s, "edit.undo", json!({}));
         }
         // Three curves: the triangle's patch rises too, on its three edges, to crown × 10.2√7 (the
-        // kernel test derives its size).
-        run(&mut s, "surface.boundary", json!({"curves": triangle}));
-        let (flat_area, _, flat_edges) = shape(&mut s);
-        assert!((flat_area - 100.0 * 3.0f64.sqrt()).abs() < 1e-6, "the flat triangle: {flat_area}");
-        run(&mut s, "edit.undo", json!({}));
-        run(&mut s, "surface.boundary", json!({"curves": triangle, "crown": 1}));
-        let (area, [lo, hi], edges) = shape(&mut s);
+        // kernel test derives its size), to the same dome whichever of its lines is picked first
+        // and whichever way round. The dome keeps the edges to the sheet's tolerance, 9.2·10⁻⁵ mm
+        // here, so its box may reach that far below the plane.
         let peak = 10.2 * 7.0f64.sqrt();
-        assert!(area > 100.0 * 3.0f64.sqrt() + 1.0, "the crowned triangle: {area}");
-        assert!(lo[2] > -1e-6 && (hi[2] - peak).abs() <= 1e-4 * peak, "the crowned triangle: z {} … {}, the peak {peak}", lo[2], hi[2]);
-        assert!(same_edges(&edges, &flat_edges), "the triangle's edges moved: {edges:?} against {flat_edges:?}");
+        let mut areas: Vec<f64> = Vec::new();
+        for order in [[0, 1, 2], [1, 2, 0], [2, 1, 0]] {
+            let picked = order.map(|k| triangle[k].clone());
+            run(&mut s, "surface.boundary", json!({"curves": picked}));
+            let (flat_area, _, flat_edges) = shape(&mut s);
+            assert!((flat_area - 100.0 * 3.0f64.sqrt()).abs() < 1e-6, "the flat triangle: {flat_area}");
+            run(&mut s, "edit.undo", json!({}));
+            run(&mut s, "surface.boundary", json!({"curves": picked, "crown": 1}));
+            let (area, [lo, hi], edges) = shape(&mut s);
+            assert!(area > 100.0 * 3.0f64.sqrt() + 1.0, "the crowned triangle: {area}");
+            assert!(lo[2] > -1e-4 && (hi[2] - peak).abs() <= 1e-4 * peak, "the crowned triangle: z {} … {}, the peak {peak}", lo[2], hi[2]);
+            assert!(same_edges(&edges, &flat_edges), "the triangle's edges moved: {edges:?} against {flat_edges:?}");
+            run(&mut s, "edit.undo", json!({}));
+            areas.push(area);
+        }
+        assert!(areas.iter().all(|a| (a - areas[0]).abs() < 1e-6), "one triangle, picked in another order, takes another shape: {areas:?}");
     }
 
     #[test]

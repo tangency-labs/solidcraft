@@ -20,7 +20,7 @@
 use super::own_sections::{own_sections, Member, OffsetLaws, OwnOffsets};
 use super::{FilletBody, FilletObject, FilletSession, FilletSurfaceGenerator};
 use crate::blend::blend_refusal::{chains_among, setback_below_resolution, BlendRefusal};
-use crate::blend::chamfer_section;
+use crate::blend::chamfer_section::{self, AskedFeet};
 use crate::blend::chamfer_side::{
     narrowest_wedge_station, widest_wedge_at_points, widest_wedge_bound, widest_wedge_station,
     MAX_WEDGE_PIECES,
@@ -115,6 +115,10 @@ enum Along {
 /// The tangency of a solver these prepare, radians: 10 degrees.
 const TANGENCY: f64 = 10.0 * (crate::math::PI / 180.0);
 
+/// How far an edge's own wedge may be from the one its chamfer is measured at, radians, for the
+/// sizes to be measured on its faces' curves.
+const SAME_WEDGE: f64 = 1e-5;
+
 /// How many of a chain's edge tolerances the smallest setback keeps at its widest station: a
 /// bound that is open, as a refusal's fit size is (`docs/generic-blend.md`, §3.5).
 const FOLD_MARGIN: f64 = 1000.0;
@@ -159,6 +163,7 @@ struct Prepared {
     straight: ChamferDefinition,
     curved: Option<(ChamferDefinition, [f64; 2])>,
     section_feet: Option<[[f64; 2]; 2]>,
+    asked_feet: Option<AskedFeet>,
     held: Option<ChamferDefinition>,
 }
 
@@ -941,6 +946,66 @@ fn one_wedge_all_along(
     Ok(true)
 }
 
+/// Whether the chain's edges `on_chain` are pieces of one rim whose section is one and the same
+/// everywhere, and a chamfer of `size` fits on that section: one pair of offsets, measured on it at
+/// the wedge `wedge`, then holds the size all round, and exactly. A rim is split where a seam
+/// crosses it, and each piece's wedge is read off its own curve.
+///
+/// Each edge's section is exact ([`section_is_exact`]), so its wedge is constant, and the wedges
+/// read differ only by where the edges' curves lie. A curve lies within its edge's tolerance `t`
+/// of the rim, and a face that bends by `kappa` in the section turns by at most `kappa t` over
+/// that way. So two edges of one rim read wedges at most `(|kappa_1| + |kappa_2|) (t + t')` apart,
+/// besides the rounding of an angle between two unit vectors. The offsets magnify that without
+/// bound as the angle nears the largest that fits, so they can't tell a wedge that varies from
+/// one that doesn't.
+///
+/// On that section the offsets agree over the chain as [`chain_takes_curved`] asks.
+fn one_exact_section(
+    k: &Kernel,
+    b: &mut crate::Brep,
+    edges: &[EdgeId],
+    along: &[Along],
+    on_chain: &[usize],
+    wedges: &[f64],
+    (size, wedge): (ChamferSize, f64),
+) -> Result<bool> {
+    let mut slack = 0.0_f64;
+    for &i in on_chain {
+        let id = value(OP_ALONG, edges, i)?;
+        slack = slack.max(edge::tolerance(b, id)?);
+    }
+    let mut members = Vec::new();
+    for &i in on_chain {
+        let id = value(OP_ALONG, edges, i)?;
+        let u0 = edge::blend_edgeuse(k, b, id)?
+            .ok_or_else(|| defect(OP_ALONG, "the edge's blend edge use was found above"))?;
+        let u1 = eu1::radial(b, u0)?.ok_or_else(|| defect(OP_ALONG, RADIAL_OF_BLENDABLE))?;
+        if !section_is_exact(k, b, id, u0, u1)? {
+            return Ok(false);
+        }
+        let middle = b.edge(id)?.interval.evaluate(0.5);
+        let Some(bends) = section_bends(k, b, u0, u1, middle)? else {
+            return Ok(false);
+        };
+        let turned = bends.iter().map(|x| x.abs()).sum::<f64>() * 2.0 * slack;
+        let rounding = 64.0 * f64::EPSILON / det::sin(wedge);
+        let apart = (value(OP_ALONG, wedges, i)? - wedge).abs();
+        if apart > (turned + rounding).min(SAME_WEDGE) {
+            return Ok(false);
+        }
+        let bends = if first_on_second(b, id, [u0, u1], value(OP_ALONG, along, i)?)? {
+            [bends[1], bends[0]]
+        } else {
+            bends
+        };
+        members.push(match chamfer_section::offsets(wedge, bends, size)? {
+            chamfer_section::Section::Fits(r) => Some(r),
+            chamfer_section::Section::NoChamfer(_) => None,
+        });
+    }
+    Ok(chain_takes_curved(members, 0.5 * b.tolerance()))
+}
+
 /// The wedge between the faces of edge `id` where it is narrowest along the edge
 /// ([`narrowest_wedge_station`]), to within about one edge tolerance of a chamfer of `size`'s
 /// offsets: the search's gap on the normals' cosine is the edge's tolerance over twice the
@@ -1477,7 +1542,7 @@ impl FilletSession<'_> {
         second: &[f64],
         generators: &[FilletSurfaceGenerator],
     ) -> Result<()> {
-        self.prepare_two_offsets(k, edges, first, second, generators, &[], &[], &[], &[])
+        self.prepare_two_offsets(k, edges, first, second, generators, &[], &[], &[], &[], &[])
     }
 
     fn prepare_two_offsets(
@@ -1491,6 +1556,7 @@ impl FilletSession<'_> {
         on_curves: &[bool],
         laws: &[Option<OffsetLaws>],
         section_feet: &[Option<[[f64; 2]; 2]>],
+        asked_feet: &[Option<AskedFeet>],
     ) -> Result<()> {
         check_lists(
             OP,
@@ -1605,6 +1671,7 @@ impl FilletSession<'_> {
                     on_curves.get(index).copied().unwrap_or(false);
                 retained.base_mut().chamfer_section_feet =
                     section_feet.get(index).copied().flatten();
+                retained.base_mut().chamfer_asked_feet = asked_feet.get(index).copied().flatten();
                 self.prepare_closed_chamfer_supports(k, id, solver)?;
             }
             self.load_solver(k, solver)?;
@@ -2455,13 +2522,13 @@ impl FilletSession<'_> {
                             )
                         })
                     }),
-                    // a distance and an angle, between planes whose wedges ask for different
-                    // offsets: both held at every station of the edges between them (#37076),
-                    // where the angle fits every edge. The offset on the distance's face may be
-                    // 0 or negative (`HeldAngle`: an angle at or below a wall's lean)
+                    // a distance and an angle: both held at every station, between planes whose
+                    // wedges ask for different offsets (#37076) and along a curved edge whose
+                    // wedge varies (a slanted or crossing rim, #20162), where the angle fits
+                    // every edge. The offset on the distance's face may be 0 or negative
+                    // (`HeldAngle`: an angle at or below a wall's lean)
                     ChamferSize::DistanceAngle { .. } => {
                         !conic
-                            && conflicting_planes
                             && !super::open_chains_one_offset()
                             && on_chain.iter().all(|&other| {
                                 wedges.get(other).copied().is_some_and(|w| {
@@ -2474,6 +2541,8 @@ impl FilletSession<'_> {
                     }
                     ChamferSize::Chord(_) => false,
                 };
+            // an angle's two offsets vary apart: either may be the same all along
+            let angled = matches!(size, ChamferSize::DistanceAngle { .. });
             let mut varying_chain = conflicting_planes;
             if !conic
                 && equal_chamfer
@@ -2484,6 +2553,17 @@ impl FilletSession<'_> {
                     &on_chain,
                     size,
                     0.5 * target.tolerance(),
+                )?
+                // (the pieces of one rim whose section is one all round are read a little apart:
+                // their wedges are one, and that section's offsets hold the size exactly)
+                && !one_exact_section(
+                    k,
+                    target,
+                    edges,
+                    along,
+                    &on_chain,
+                    &wedges,
+                    (size, wedge),
                 )?
             {
                 // Where the walls meet in creases it is counted as the chains below are, so a
@@ -2520,11 +2600,26 @@ impl FilletSession<'_> {
                 let tol = 0.5 * target.tolerance();
                 let mut low = [f64::INFINITY; 2];
                 let mut high = [f64::NEG_INFINITY; 2];
+                // takes in the offsets the size asks for at the wedge `w`: false where it has none
+                let mut widen = |w: f64| -> bool {
+                    match ChamferDefinition::new(size, w).and_then(|c| c.offsets()) {
+                        // the offset on an angle's own face may be 0 or negative (`HeldAngle`)
+                        Ok(r) if r[1] > 0.0 && (angled || r[0] > 0.0) => {
+                            for ((low, high), r) in low.iter_mut().zip(&mut high).zip(r) {
+                                *low = low.min(r);
+                                *high = high.max(r);
+                            }
+                            true
+                        }
+                        _ => false,
+                    }
+                };
                 // a wedge the size has no positive offsets at: the faces tangent (the chain runs
                 // out into a tangent end, where no setback can be held: its offsets grow
                 // without bound there), or, for two setbacks that differ, a wedge so sharp that
                 // the offsets' meeting point lies on a face (#31223: no ball touches both feet).
-                // The chain keeps its one offset there, as before.
+                // So too for an angle that closes no triangle there. The chain keeps its one
+                // offset there, as before.
                 let mut runs_out = false;
                 // COMPROMISE (T-7073): a chain that shares a face with another blend of the call
                 // near enough for their bands to meet, other than at a corner of both, keeps its
@@ -2564,15 +2659,7 @@ impl FilletSession<'_> {
                     if planes(&other) {
                         // a planar edge's wedge is its middle's all along it
                         if let Some(w) = wedges.get(other).copied() {
-                            match ChamferDefinition::new(size, w).and_then(|c| c.offsets()) {
-                                Ok([r, r2]) if r > 0.0 && r2 > 0.0 => {
-                                    low[0] = low[0].min(r);
-                                    high[0] = high[0].max(r);
-                                    low[1] = low[1].min(r2);
-                                    high[1] = high[1].max(r2);
-                                }
-                                _ => runs_out = true,
-                            }
+                            runs_out |= !widen(w);
                         }
                         continue;
                     }
@@ -2593,23 +2680,26 @@ impl FilletSession<'_> {
                         samples.extend(widest_wedge(k, target, id, size)?);
                     }
                     for w in samples {
-                        match ChamferDefinition::new(size, w).and_then(|c| c.offsets()) {
-                            // a tangent end is one however its angle rounds (#39425)
-                            Ok(_) if faces_tangent(w) => runs_out = true,
-                            Ok([r, r2]) if r > 0.0 && r2 > 0.0 => {
-                                low[0] = low[0].min(r);
-                                high[0] = high[0].max(r);
-                                low[1] = low[1].min(r2);
-                                high[1] = high[1].max(r2);
-                            }
-                            _ => runs_out = true,
-                        }
+                        // a tangent end is one however its angle rounds (#39425)
+                        runs_out |= faces_tangent(w) || !widen(w);
                     }
                 }
+                let varies = low
+                    .iter()
+                    .zip(&high)
+                    .any(|(low, high)| high.is_finite() && high - low > tol);
+                // (nor the pieces of one rim whose section is one all round, as above)
                 if !runs_out
-                    && low.iter().all(|v| v.is_finite())
-                    && high.iter().all(|v| v.is_finite())
-                    && (high[0] - low[0] > tol || high[1] - low[1] > tol)
+                    && varies
+                    && !one_exact_section(
+                        k,
+                        target,
+                        edges,
+                        along,
+                        &on_chain,
+                        &wedges,
+                        (size, wedge),
+                    )?
                 {
                     super::note_open_chain_stationwise();
                     // a closed chain has no ends and keeps main's room checks
@@ -2631,7 +2721,7 @@ impl FilletSession<'_> {
             // for the rim.
             if closed
                 && !conic
-                && equal_chamfer
+                && (equal_chamfer || (uniform && angled))
                 && !varying_chain
                 && super::open_chains_one_offset()
                 && on_chain.first() == Some(&index)
@@ -2639,7 +2729,7 @@ impl FilletSession<'_> {
                 note_narrow_rim(k, target, edges, &on_chain, size, wedge)?;
             }
             let stationwise = varying_chain && equal_chamfer && !planes(&index);
-            if stationwise && matches!(size, ChamferSize::DistanceAngle { .. }) {
+            if stationwise && angled {
                 // refused, it is built as before
                 super::note_open_chain_stationwise();
                 // the angle fits the edge at its middle, but its wedge can be wider elsewhere on
@@ -2782,6 +2872,7 @@ impl FilletSession<'_> {
                 asked
             };
             let mut section_feet = None;
+            let mut asked_feet = None;
             let curved = {
                 let own = wedges.get(index).copied().unwrap_or(f64::NAN);
                 let target: &mut crate::Brep = &mut *self.objects.target;
@@ -2793,7 +2884,7 @@ impl FilletSession<'_> {
                 // wedge. Elsewhere (a face of another kind, a section that is no circle or that
                 // varies along the edge, an edge measured at its chain's wedge) the sizes are
                 // read on the straight section at the measured wedge, as before.
-                let own_wedge = (own - wedge).abs() <= 1e-5;
+                let own_wedge = (own - wedge).abs() <= SAME_WEDGE;
                 let exact = own_wedge && section_is_exact(k, target, id, u0, u1)?;
                 // Beside a cone, along a flat that is not square to its axis, the section is no
                 // circle and changes along the edge (#38176). Two distances kept as one pair of
@@ -2829,6 +2920,9 @@ impl FilletSession<'_> {
                             chamfer_section::Section::Fits(along_first) => {
                                 section_feet =
                                     chamfer_section::contact_coordinates(wedge, bends, size);
+                                asked_feet = Some(chamfer_section::asked_feet(
+                                    wedge, bends, size, on_second,
+                                ));
                                 if on_second {
                                     section_feet = section_feet.map(|[a, b]| [b, a]);
                                 }
@@ -2890,6 +2984,9 @@ impl FilletSession<'_> {
                                         return Err(self.larger_than_face(id, Some(face)));
                                     }
                                 }
+                                asked_feet = Some(chamfer_section::asked_feet(
+                                    wedge, bends, size, on_second,
+                                ));
                                 None
                             }
                         }
@@ -2901,6 +2998,7 @@ impl FilletSession<'_> {
                 straight: chamfer,
                 curved,
                 section_feet,
+                asked_feet,
                 held: match size {
                     _ if !stationwise => None,
                     // measured from the support the distance is along, 1 or 2
@@ -2934,11 +3032,13 @@ impl FilletSession<'_> {
         let mut chamfers = Vec::new();
         let mut on_curves = Vec::new();
         let mut section_contacts = Vec::new();
+        let mut asked_contacts = Vec::new();
         let mut first = Vec::new();
         let mut second = Vec::new();
         let mut laws: Vec<Option<OffsetLaws>> = Vec::new();
         for (index, &id) in edges.iter().enumerate() {
             laws.push(None);
+            asked_contacts.push(None);
             let entry = built
                 .get(index)
                 .copied()
@@ -2947,6 +3047,7 @@ impl FilletSession<'_> {
                 straight,
                 curved,
                 section_feet,
+                asked_feet,
                 held,
             }) = entry
             else {
@@ -3008,6 +3109,12 @@ impl FilletSession<'_> {
             };
             on_curves.push(on_curve);
             section_contacts.push(if on_curve { section_feet } else { None });
+            // (a chain kept on straight sections keeps an edge's too that has offsets on its curves)
+            if held.is_none() && (on_curve || curved.is_none()) {
+                if let Some(slot) = asked_contacts.last_mut() {
+                    *slot = asked_feet;
+                }
+            }
             let [r1, r2] = chamfer.offsets().map_err(|_| size_invalid(id))?;
             // A negative offset (an acute wedge with unequal setbacks, #31223) puts the
             // offsets' meeting point past one face; the conic takes it (`tangent_conic`
@@ -3034,6 +3141,7 @@ impl FilletSession<'_> {
             &on_curves,
             &laws,
             &section_contacts,
+            &asked_contacts,
         )?;
         self.objects.knife_chamfers.extend(knives);
         Ok(offsets)
