@@ -1053,6 +1053,43 @@ fn intersect_cuts_a_body_with_the_sketch_plane() {
     assert_eq!(si["profiles"].as_array().unwrap().len(), 1);
 }
 
+/// #40752: Intersect takes a construction plane and an axis. On a sketch on XZ, a plane 10 above
+/// XY crosses it in the line z = 10, linked to the plane; the Y axis crosses it at the origin,
+/// one linked point; the Z axis lies in it, a linked line along it.
+#[test]
+fn intersect_takes_a_construction_plane_and_an_axis() {
+    let mut s = Session::default();
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 10, "name": "Plane1"}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+    let worlds = |s: &mut Session, ids: &serde_json::Value| -> Vec<[f64; 3]> {
+        let si = inspect(s);
+        ids.as_array()
+            .unwrap()
+            .iter()
+            .map(|id| {
+                let p = si["points"].as_array().unwrap().iter().find(|p| p["id"] == *id).unwrap();
+                let w = p["world"].as_array().unwrap();
+                [0, 1, 2].map(|i| w[i].as_f64().unwrap())
+            })
+            .collect()
+    };
+    let r = run(&mut s, "sketch.intersect", json!({"refs": [{"plane": "Plane1"}]}));
+    assert_eq!(r["created"]["curves"].as_array().unwrap().len(), 1, "{r}");
+    let ends = worlds(&mut s, &r["created"]["points"]);
+    assert_eq!(ends.len(), 2, "{ends:?}");
+    assert!(ends.iter().all(|p| p[1].abs() < 1e-9 && (p[2] - 10.0).abs() < 1e-9), "{ends:?}");
+    assert!((ends[0][0] - ends[1][0]).abs() > 1.0, "{ends:?}");
+    let r = run(&mut s, "sketch.intersect", json!({"refs": [{"axis": "Y"}]}));
+    assert!(r["created"]["curves"].as_array().unwrap().is_empty(), "{r}");
+    let at = worlds(&mut s, &r["created"]["points"]);
+    assert_eq!(at.len(), 1, "{at:?}");
+    assert!(at[0].iter().all(|c| c.abs() < 1e-9), "{at:?}");
+    let r = run(&mut s, "sketch.intersect", json!({"refs": [{"axis": "Z"}]}));
+    assert_eq!(r["created"]["curves"].as_array().unwrap().len(), 1, "{r}");
+    let ends = worlds(&mut s, &r["created"]["points"]);
+    assert!(ends.iter().all(|p| p[0].abs() < 1e-9 && p[1].abs() < 1e-9), "{ends:?}");
+}
+
 /// Four vertical R5 rounds leave four straight sides and four quarter circles at z = 5.
 /// Resolving all record faces together exercises the batched multi-face Intersect path.
 #[test]
@@ -10481,14 +10518,25 @@ fn offset_of_intersected_tilted_rod_and_loft_follows_size_changes() {
     let got_4 = body_volume(&mut s, "Plate");
     assert!((got_4 - expected_4).abs() < 0.2, "r=4: got {got_4}, want {expected_4}");
 
-    // A design saved before splines had face names (0.72.0): nothing says which of the two splines is
-    // which once they have another number of points, so the plate is refused, not guessed.
+    // A design saved before splines had face names (0.72.0): opening learns each spline's exact
+    // face name at the saved geometry (#43660), so resizing the rod follows cleanly.
     let mut legacy_doc = (*s.doc).clone();
     legacy_doc.sketch_mut(sk_id).unwrap().links[0].curve_edges.clear();
     let mut legacy = Session::new(solidcraft_doc::Document::from_json(&legacy_doc.to_json()).unwrap());
+    assert!(!legacy.is_dirty(), "learning face names on open leaves no unsaved change");
     assert!((body_volume(&mut legacy, "Plate") - got_4).abs() < 1e-9, "opened as it was saved");
     let r_legacy = run(&mut legacy, "parameters.change", json!({"name":"r","expression":"5"}));
-    assert!(r_legacy["errors"].as_array().is_some_and(|e| !e.is_empty()), "legacy r=5: {r_legacy}");
+    assert!(r_legacy["errors"].as_array().is_none_or(Vec::is_empty), "legacy r=5: {r_legacy}");
+    let expected_5 = steiner_plate_volume(5.0, tilt, 1.0, 2.0);
+    let got_legacy_5 = body_volume(&mut legacy, "Plate");
+    assert!((got_legacy_5 - expected_5).abs() < 0.2, "legacy r=5: got {got_legacy_5}, want {expected_5}");
+    // The same curves, in the same order, as the design that was saved with the names.
+    let mut named = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    run(&mut named, "parameters.change", json!({"name":"r","expression":"5"}));
+    let drawn = |s: &Session| s.model.state().sketch(sk_id).unwrap().sketch.curves.iter().map(|c| c.id.clone()).collect::<Vec<_>>();
+    assert_eq!(drawn(&legacy), drawn(&named), "legacy r=5");
+    run(&mut legacy, "edit.undo", json!({}));
+    assert!(!legacy.is_dirty(), "undoing the resize leaves no unsaved change");
 
     for (param, expr, r_val) in [("r", "4.01", 4.01), ("r", "5", 5.0), ("len", "110", 5.0)] {
         let out = run(&mut s, "parameters.change", json!({"name": param, "expression": expr}));

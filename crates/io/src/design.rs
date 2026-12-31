@@ -775,11 +775,14 @@ fn write_container(
     native_cache::take_last_cache_refusal();
     native_cache::take_last_cache_partial();
     let cache = match geometry {
-        Some(g) => match native_cache::encode_model_with_budget(g, &metadata, writer.file_space(2, budget), writer.expanded_space(2)) {
-            Ok(cache) => Some(cache),
-            Err(_) if crate::safe_write::cancelled() => return Err(cancelled()),
-            Err(_) => None,
-        },
+        // Named after the kernel the design runs on.
+        Some(g) => {
+            match doc.runs_on.run(|| native_cache::encode_model_with_budget(g, &metadata, writer.file_space(2, budget), writer.expanded_space(2))) {
+                Ok(cache) => Some(cache),
+                Err(_) if crate::safe_write::cancelled() => return Err(cancelled()),
+                Err(_) => None,
+            }
+        }
         None => None,
     };
     if let Some((manifest, data)) = cache {
@@ -2269,11 +2272,13 @@ fn records_whole(text: &[u8], records: &solidcraft_kernel::ImportRecords) -> Res
     Ok(())
 }
 
-/// The import records parts of one design being read. Parts are named by their content, so
+/// The STEP and records parts of one design being read. Parts are named by their content, so
 /// several imports may name one part. Each part is read the first time an import names it, and
-/// every import that names it shares those records. The parts kept hold at most
+/// every import that names it shares the same text or records. The records hold at most
 /// [`MAX_RECORD_BODIES`] bodies together.
 struct RecordsParts {
+    /// One UTF-8 source per STEP part, regardless of how many imports use it.
+    steps: BTreeMap<String, Arc<str>>,
     /// Each part read so far, by name, with its records or why they do not read.
     read: BTreeMap<String, std::result::Result<Arc<solidcraft_kernel::ImportRecords>, String>>,
     /// The bodies of the parts kept so far.
@@ -2312,7 +2317,14 @@ fn resolve_import_blobs<R: Read + Seek>(
     let step_name = step_name.ok_or_else(|| invalid("missing `step_blob` reference"))?;
     match mode {
         BlobReadMode::Full => {
-            *step = std::str::from_utf8(read_inflated_blob(reader, step_name, "step")?).map_err(invalid)?.into();
+            // Charge every reference against the resolved budget, even when its text is shared.
+            let bytes = read_inflated_blob(reader, step_name, "step")?;
+            if let Some(text) = records_parts.steps.get(step_name) {
+                *step = Arc::clone(text);
+            } else {
+                *step = std::str::from_utf8(bytes).map_err(invalid)?.into();
+                records_parts.steps.insert(step_name.to_owned(), Arc::clone(step));
+            }
         }
         BlobReadMode::WrittenStructureOnly => {
             reader.check_blob_named(step_name, "step")?;
@@ -2348,7 +2360,7 @@ fn resolve_mesh_blob<R: Read + Seek>(reader: &mut PackageReader<R>, mesh: &mut M
 
 impl RecordsParts {
     fn new(newer: bool, limit: usize) -> Self {
-        Self { read: BTreeMap::new(), bodies: 0, limit, newer }
+        Self { steps: BTreeMap::new(), read: BTreeMap::new(), bodies: 0, limit, newer }
     }
 
     /// The records of the part named `name`.
@@ -4667,6 +4679,65 @@ mod tests {
         Ok(())
     }
 
+    /// W206: a weld's bead that cannot be stored is left out, and nothing is encoded again for it: a part, the
+    /// bead that fails and a sound one are three encodings. The part and the sound bead are kept, and the
+    /// model's own states lack nothing to tell of.
+    #[test]
+    fn a_bead_that_cannot_be_stored_encodes_nothing_twice_w558() -> Result<()> {
+        use solidcraft_doc::weld_beads::SavedBeads;
+        let cube = |size: f64| solidcraft_kernel::box_solid(cad_values::Vec3::ZERO, cad_values::Vec3::new(size, 20., 30.));
+        let bead = |weld, body| SavedBeads { weld, bodies: vec![body], notices: Vec::new(), region: Vec::new(), touches: Default::default() };
+        let model = saved_model(vec![cube(10.)?]).with_weld_beads(vec![bead(1, unencodable_box()), bead(2, cube(5.)?)]);
+        take_last_cache_partial();
+        let before = native_cache::ENCODED_UNIQUE.with(std::cell::Cell::get);
+        let (manifest, _) = native_cache::encode_model(&model, b"{}", usize::MAX)?;
+        assert_eq!(native_cache::ENCODED_UNIQUE.with(std::cell::Cell::get) - before, 3);
+        assert!(take_last_cache_partial().is_none(), "no state of the model is left out");
+        let manifest: Value = serde_json::from_slice(&manifest).map_err(invalid)?;
+        assert_eq!(manifest["model"]["features"][0]["state"], json!(0));
+        assert_eq!([&manifest["bodies"], &manifest["slices"]].map(|l| l.as_array().map(Vec::len)), [Some(2); 2]);
+        let beads = manifest["model"]["weld_beads"].as_array().ok_or_else(|| invalid("beads"))?;
+        assert_eq!(beads.iter().map(|b| (&b["weld"], &b["bodies"])).collect::<Vec<_>>(), [(&json!(2), &json!([1]))]);
+        Ok(())
+    }
+
+    /// A weld of two beads, one that cannot be stored: the sound one is left out with it, and its bytes, kept
+    /// for the next save, stay whole. The second save, of the same model, writes the same; a third one,
+    /// with that bead a body of its own, takes the kept bytes and they open as the solid they were.
+    #[test]
+    fn a_bead_left_out_of_one_save_is_whole_in_the_next() -> Result<()> {
+        use solidcraft_doc::weld_beads::SavedBeads;
+        let cube = |size: f64| solidcraft_kernel::box_solid(cad_values::Vec3::ZERO, cad_values::Vec3::new(size, 20., 30.));
+        let saved = |model: &solidcraft_doc::SavedModel| -> Result<(usize, (Vec<u8>, Vec<u8>))> {
+            let before = native_cache::ENCODED_UNIQUE.with(std::cell::Cell::get);
+            let written = native_cache::encode_model(model, b"{}", usize::MAX)?;
+            Ok((native_cache::ENCODED_UNIQUE.with(std::cell::Cell::get) - before, written))
+        };
+        let (part, sound) = (cube(10.)?, cube(5.)?);
+        let beads = SavedBeads {
+            weld: 1,
+            bodies: vec![unencodable_box(), sound.clone()],
+            notices: Vec::new(),
+            region: Vec::new(),
+            touches: Default::default(),
+        };
+        let model = saved_model(vec![part.clone()]).with_weld_beads(vec![beads]);
+        let (first, written) = saved(&model)?;
+        let manifest: Value = serde_json::from_slice(&written.0).map_err(invalid)?;
+        assert_eq!((first, manifest["bodies"].as_array().map(Vec::len)), (3, Some(1)), "the part alone is stored");
+        let (second, again) = saved(&model)?;
+        assert_eq!(second, 1, "only the bead that cannot be stored is tried again");
+        assert!(again == written, "and the same bytes are written");
+
+        let alone = saved_model(vec![part, sound]);
+        assert_eq!(saved(&alone)?.0, 0, "both are kept from the save before");
+        let bytes = write_design_container_with_cache(&document(), DesignCompression::Fast, None, Some(&alone))?;
+        let opened = DesignContainerReader::new(Cursor::new(&bytes))?.geometry().ok_or_else(|| invalid("missing cache"))?;
+        let volumes: Vec<_> = opened.bodies.iter().map(|b| b.volume_at(1e-9).unwrap_or(0.).round()).collect();
+        assert_eq!(volumes, [6000., 3000.]);
+        Ok(())
+    }
+
     #[test]
     fn a_second_save_encodes_only_the_bodies_changed_since_the_first() -> Result<()> {
         use cad_values::Vec3;
@@ -5888,6 +5959,22 @@ mod tests {
         // A route that asks a registered kernel for an operation keeps caches of its own; the
         // all-solidcore route keeps today's identity.
         let route: std::collections::BTreeMap<String, String> = [("fillet".to_owned(), "probe".to_owned())].into();
+        // A design that runs on a kernel of its own names that one in its saved model, which a
+        // design on solidcore then does not take.
+        #[derive(Debug)]
+        struct Own;
+        impl solidcraft_kernel::api::HeldKernel for Own {
+            fn backend(&self) -> solidcraft_kernel::api::BackendId {
+                solidcraft_kernel::api::BackendId("own")
+            }
+        }
+        let own = solidcraft_kernel::held_kernel::WorkKernel::only(std::sync::Arc::new(Own));
+        let on_own = Document { runs_on: solidcraft_doc::kernel_stamp::RunsOn::only(own), ..doc.clone() };
+        let bytes = write_design_container_with_cache(&on_own, DesignCompression::Fast, None, Some(&native_geometry())).unwrap();
+        let own_manifest: Value = serde_json::from_slice(&parts(&bytes)["cache/model.json"]).unwrap();
+        assert_eq!(own_manifest["kernel"], json!(format!("{active} route:*=own")));
+        assert!(read_design_geometry(&bytes).is_none(), "not solidcore's");
+        assert!(on_own.runs_on.run(|| read_design_geometry(&bytes)).is_some(), "its own");
         let routed = native_cache::identity_for_route("solidcore", &route);
         assert_ne!(routed, native_cache::identity_for_kernel("solidcore"));
         assert_eq!(routed.as_array().and_then(|a| a.last()), Some(&json!("route:fillet=probe")));
@@ -6429,6 +6516,61 @@ mod tests {
             .iter()
             .map(|f| if let FeatureKind::Import { records, .. } = &f.kind { records.as_ref().map(|r| r.as_arc()) } else { None })
             .collect()
+    }
+
+    #[test]
+    fn imports_naming_one_step_part_share_its_text() {
+        let mut doc = document();
+        let mut other = doc.features[0].kind.clone();
+        let FeatureKind::Import { step, .. } = &mut other else { panic!("expected an import") };
+        *step = "ISO-10303-21;\n/* different */\nEND-ISO-10303-21;".into();
+        doc.add_feature(other, None).unwrap();
+
+        let bytes = write_design_container(&doc).unwrap();
+        let mut entries = parts(&bytes);
+        for newer in [false, true] {
+            if newer {
+                mark_newer(&mut entries);
+            }
+            let opened = crate::read_design(&package(&entries)).unwrap();
+            assert_eq!(opened.newer_file.is_some(), newer);
+            let steps: Vec<_> = opened
+                .features
+                .iter()
+                .filter_map(|f| match &f.kind {
+                    FeatureKind::Import { step, .. } => Some(step),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(steps.len(), 3);
+            assert!(Arc::ptr_eq(steps[0], steps[1]));
+            assert_ne!(steps[0], steps[2]);
+            if !newer {
+                assert_eq!(write_design_container(&opened).unwrap(), bytes);
+            }
+        }
+    }
+
+    #[test]
+    fn imports_naming_one_step_part_still_count_each_reference() {
+        let mut doc = Document::new("Repeated STEP");
+        let mut import = document().features[0].kind.clone();
+        let FeatureKind::Import { step, .. } = &mut import else { panic!("expected an import") };
+        *step = padded_step(32 << 10, false).into();
+        for _ in 0..4 {
+            doc.add_feature(import.clone(), None).unwrap();
+        }
+        let fits = write_design_container(&doc).unwrap();
+        doc.add_feature(import, None).unwrap();
+        let over = write_design_container(&doc).unwrap();
+
+        // The resolved budget is the sum of the STEP and design limits.
+        crate::limits::test_cap::set(Some(64 << 10));
+        let at_limit = crate::read_design(&fits);
+        let above = crate::read_design(&over);
+        crate::limits::test_cap::set(None);
+        assert_eq!(at_limit.unwrap().features.len(), 4);
+        assert!(above.unwrap_err().to_string().contains("resolved payloads too large"));
     }
 
     /// Imports with the same records name one records part, since parts are named by their
@@ -8126,6 +8268,7 @@ mod tests {
             od: Some(3.0),
             lengths: None,
             section: None,
+            support: None,
             accepted: None,
         });
         let plain = crate::write_design(&doc).unwrap();

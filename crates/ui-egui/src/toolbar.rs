@@ -1272,6 +1272,13 @@ pub(crate) fn download_design(app: &mut SolveApp) {
 }
 
 pub(crate) fn export(app: &mut SolveApp, ext: &str) {
+    // These formats write bodies, and `file.export` refuses them without one: say so before
+    // asking for options or a file, in its words. Not SDF: it writes the links and joints too,
+    // as URDF and MJCF do, so a design without bodies has something to export.
+    if matches!(ext, "step" | "igs" | "obj" | "glb" | "usd" | "3dm") && app.session.model.state().bodies.is_empty() {
+        app.set_status("nothing to export: the design has no bodies", true);
+        return;
+    }
     match ext {
         // MJCF is saved as the usual `.xml`, which alone does not name the format.
         "mjcf" => export_as(app, "xml", Some("mjcf")),
@@ -1343,6 +1350,54 @@ fn step_pmi_default(app: &SolveApp) -> bool {
 /// The AP242 editions STEP options offers, in its order: the first is what every other export writes.
 const STEP_EDITIONS: [u8; 4] = [1, 2, 3, 4];
 
+/// What STEP options asks of an export.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StepOptions {
+    named_selections: bool,
+    pmi: bool,
+    /// An index into [`STEP_EDITIONS`].
+    edition: usize,
+    /// File › Export › Visible bodies only (#26619).
+    visible_only: bool,
+    instance_suffix: bool,
+    sketch_curves: bool,
+}
+
+impl StepOptions {
+    /// The dialog's choices with the preferences every STEP export follows.
+    pub(crate) fn of(app: &SolveApp, named_selections: bool, pmi: bool, edition: usize, sketch_curves: bool) -> Self {
+        let (visible_only, instance_suffix) = (app.preferences.export_visible_only, app.preferences.step_export_instance_suffix);
+        Self { named_selections, pmi, edition, visible_only, instance_suffix, sketch_curves }
+    }
+
+    /// `file.export_step`'s parameters for the design of `session`, without the path.
+    pub(crate) fn params(self, session: &solidcraft_engine::Session) -> Value {
+        let mut params = json!({"instance_suffix": self.instance_suffix});
+        if let Some(edition) = STEP_EDITIONS.get(self.edition).filter(|_| self.edition > 0) {
+            params["ap242_edition"] = json!(edition);
+        }
+        if self.sketch_curves {
+            params["sketch_curves"] = json!(true);
+        }
+        if self.named_selections {
+            params["named_selections"] = json!(true);
+        }
+        if self.pmi {
+            params["pmi"] = json!(true);
+            // A flat file of a design with components names the placed bodies it holds.
+            if !self.named_selections && !self.visible_only && !session.doc.occurrences.is_empty() {
+                let world = crate::open_meshing::session_world(session);
+                params["bodies"] = json!(world.bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>());
+            }
+        }
+        // Named faces on hidden bodies are left out with their bodies.
+        if self.visible_only {
+            params["visible_only"] = json!(true);
+        }
+        params
+    }
+}
+
 /// Opens the options dialog `kind` of an export with extension `ext`, unless a file operation is in
 /// progress.
 fn export_options(app: &mut SolveApp, ext: &'static str, kind: crate::dialogs::Kind) {
@@ -1365,29 +1420,7 @@ pub(crate) fn export_step(app: &mut SolveApp, named_selections: bool, pmi: bool,
     let name = export_filename(app, "step");
     app.pick_save(&name, &["step"], move |app, path| {
         if let Some(path) = path {
-            let mut params = json!({"instance_suffix": app.preferences.step_export_instance_suffix});
-            if let Some(edition) = STEP_EDITIONS.get(edition).filter(|_| edition > 0) {
-                params["ap242_edition"] = json!(edition);
-            }
-            if sketch_curves {
-                params["sketch_curves"] = json!(true);
-            }
-            if named_selections {
-                params["named_selections"] = json!(true);
-            }
-            if pmi {
-                params["pmi"] = json!(true);
-                // A flat file of a design with components names the placed bodies it holds.
-                if !named_selections && !app.preferences.export_visible_only && !app.session.doc.occurrences.is_empty() {
-                    let world = crate::open_meshing::session_world(&app.session);
-                    params["bodies"] = json!(world.bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>());
-                }
-            }
-            // File › Export › Visible bodies only (#26619): named faces on hidden bodies are left
-            // out with their bodies.
-            if app.preferences.export_visible_only {
-                params["visible_only"] = json!(true);
-            }
+            let params = StepOptions::of(app, named_selections, pmi, edition, sketch_curves).params(&app.session);
             crate::file_load::export_command(app, &path, "file.export_step", params, true);
         }
     });
@@ -2206,10 +2239,8 @@ impl<'n> RibbonPanels<'n> {
             .last()
             .is_some_and(|p| children(p.section).iter().any(|s| matches!(s.kind, NodeKind::ActionSet { purpose: ActionSetPurpose::Exit, .. })));
         let all = if tab == "MODEL" { crate::plugin_menu::ribbon_buttons(app) } else { Vec::new() };
-        // Declared plugin group buttons remain as upstream; only individual commands
-        // use the personal unpinned list.
-        let buttons: Vec<_> =
-            all.iter().filter(|b| !b.id.starts_with(crate::plugin_menu::RIBBON_PREFIX) || app.toolbar_custom.plugin_pinned(&b.id)).cloned().collect();
+        // The personal unpinned list takes commands and declared groups off; a screen's button stays.
+        let buttons: Vec<_> = all.iter().filter(|b| b.pin.as_deref().is_none_or(|pin| app.toolbar_custom.plugin_pinned(pin))).cloned().collect();
         let plugins = (!all.is_empty()).then(|| PluginGroup {
             label: tr!(app, "ui.plugins").to_string(),
             tip: format!("{} ({})", tr!(app, "ui.plugins"), all.len()),
@@ -3612,6 +3643,8 @@ pub(crate) fn cancel_unfinished(app: &mut SolveApp) -> bool {
         || crate::occurrence_rotate::cancel(app)
         || crate::joint_drag::cancel(app)
         || crate::browser_canvas::cancel_drag(app)
+        // While an apply computes, Esc ends that instead (#14205).
+        || (app.applying.is_none() && app.dialog.as_mut().is_some_and(crate::dialog_drag_undo::cancel_pull))
     {
         return true;
     }
@@ -3720,12 +3753,14 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     }
     crate::sketch3d::follow_view(app);
     crate::sketch3d::tab_shortcut(app, ctx);
-    // Insert Design's options panel and configuration picker, an open Search commands box, and the
-    // card of an export that quitting waits for (`cad_ui`) handle Escape before clean view.
+    // Insert Design's options panel and configuration picker, the question about a network server, an
+    // open Search commands box, and the card of an export that quitting waits for (`cad_ui`) handle
+    // Escape before clean view.
     if crate::view_windows::is_clean(app)
         && !app.ui.palette_open
         && !(app.quit_waits_for_export() && app.file_load.card_shown)
         && app.insert_design_options.is_none()
+        && app.network_prompt.is_none()
         && !matches!(app.dialog.as_ref().map(|dialog| &dialog.kind), Some(crate::dialogs::Kind::InsertDesign(_)))
         && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
     {
@@ -3868,10 +3903,12 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                 let plain = key.trim_start_matches("Shift+");
                 let types = plain.len() == 1 || matches!(plain, "Period" | "Comma" | "Minus");
                 let commands = crate::keymap::commands_for(app, &key);
-                let here = ["sketch.line.segment_kind", "sketch.snap.next", "sketch.snap.previous"];
+                let here = ["sketch.line.segment_kind", "sketch.snap.next", "sketch.snap.previous", crate::snap_cycle::HOLD];
                 if let Some(id) = here.into_iter().find(|id| !types && commands.contains(id)) {
                     // Held down, the switch happens once; the snap steps on.
-                    if id != "sketch.line.segment_kind" || !press.repeat {
+                    if id == crate::snap_cycle::HOLD {
+                        crate::snap_cycle::press(app, &key, press.repeat);
+                    } else if id != "sketch.line.segment_kind" || !press.repeat {
                         drop(app.run(id, json!({})));
                     }
                     ran.push(index);
@@ -5188,6 +5225,40 @@ mod header_report_tests {
         run_file_row(&mut h.app, EXPORT_VISIBLE_ONLY);
         assert!(!h.app.preferences.export_visible_only);
         assert_eq!(export(&mut h, "file.export_step", "again.step"), 2, "unticked again: every body");
+    }
+
+    /// A format that writes bodies is refused on a design with none before anything is asked, in
+    /// the words `file.export` refuses it with.
+    #[test]
+    fn an_export_with_no_bodies_to_write_is_refused_before_anything_is_asked() {
+        let mut h = crate::scenario::Harness::new();
+        let asked = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = asked.clone();
+        h.app.services.pick_save = Some(Box::new(move |_, _| {
+            seen.set(seen.get() + 1);
+            Box::pin(std::future::ready(None))
+        }));
+        for ext in ["step", "igs", "obj", "glb", "usd", "3dm"] {
+            h.app.status = None;
+            crate::toolbar::export(&mut h.app, ext);
+            h.frames(2);
+            assert_eq!(asked.get(), 0, "{ext}: no file asked for");
+            assert!(h.app.dialog.is_none(), "{ext}: no options asked for");
+            let said = h.app.status.clone().map(|(text, _, error)| (text, error));
+            assert_eq!(said, Some(("nothing to export: the design has no bodies".to_string(), true)), "{ext}");
+            let refused = h.app.session.execute("file.export", &json!({"path": h.dir.join(format!("empty.{ext}"))})).unwrap_err().to_string();
+            assert!(refused.contains("nothing to export: the design has no bodies"), "{ext}: {refused}");
+        }
+        // SDF writes a model of a design without bodies, so its options are asked for as before.
+        crate::toolbar::export(&mut h.app, "sdf");
+        assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::SdfExport(_))));
+        let model = crate::dialogs_sdf::params(&crate::dialogs_sdf::SdfExport::default(), &h.dir.join("empty").to_string_lossy());
+        h.app.session.execute("file.export", &model).unwrap();
+        assert!(h.dir.join("empty").join("model.sdf").is_file());
+        h.app.dialog = None;
+        h.app.run("solid.box", json!({"length":2,"width":3,"height":4})).unwrap();
+        crate::toolbar::export(&mut h.app, "step");
+        assert_eq!(asked.get(), 1, "with a body the file is asked for, as before");
     }
 
     /// File › Export SDF Model… first asks whether gravity pulls on the links (on unless unticked),
