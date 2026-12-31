@@ -27,6 +27,7 @@ use solidcore::error::boolean::BooleanFailure;
 use solidcore::error::topology::TopologyFailure;
 use solidcore::error::Reason;
 use solidcore::geom::a_object::BooleanOperation;
+use solidcore::geom::extent3d::Extent3d;
 use solidcore::geom::tol::{
     brep_zone_tol_3d, clear_of_brep, skin_reach_3d, well_off_tol3d, zone_tol3d, SmallTopoType,
     ZONE_TOL_3D,
@@ -37,7 +38,7 @@ use solidcore::mass::integrator::properties::brep_volume_default;
 use solidcore::math::Point3;
 use solidcore::primitive::primitive_creation::p1::Boolean2d;
 use solidcore::query::api_queries::{
-    longest_side, nearest_face_distances, surface_closest_point, whole_face_box,
+    longest_side, nearest_face_distances, surface_side, whole_face_box,
 };
 use solidcore::query::boundary_points::boundary_points;
 use solidcore::query::self_intersection::{
@@ -57,7 +58,6 @@ use solidcore::topology::brep::p9::boundary_reach_of_vertex;
 use solidcore::topology::brep::validation::update_tolerances_after_boolean;
 use solidcore::topology::brep::validity_failure;
 use solidcore::topology::edge;
-use solidcore::topology::face::p2::surface as face_surface;
 use solidcore::topology::face::p4::at_faces_between_voids;
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
 use solidcore::topology::BrepId;
@@ -1956,12 +1956,13 @@ impl Witnesses {
                 // again, as in [`Witnesses::first_kept`].
                 let mut own = brep_copy(k, &check.against)?;
                 let again = locate_points_with_tolerances(k, &own, &[(at, reach)]);
-                if again.iter().all(in_void)
-                    && void_around(k, &own, at, reach)
-                    && off_boundary(k, &mut own, at, reach)?
-                    && off_surfaces(k, &own, at, reach)?
-                {
-                    return Ok(Some(at));
+                if !again.iter().all(in_void) || !void_around(k, &own, at, reach) {
+                    continue;
+                }
+                if let Some(nearest) = off_boundary(k, &mut own, at, reach)? {
+                    if off_surfaces(k, &own, at, reach, nearest)? {
+                        return Ok(Some(at));
+                    }
                 }
             }
         }
@@ -2114,51 +2115,76 @@ fn void_around(k: &Kernel, b: &Brep, at: [f64; 3], reach: f64) -> bool {
         .all(in_void)
 }
 
-/// Not upstream (#38144): whether `at` lies outside `b` by more than `reach` of the face nearest to
-/// it, asked of the faces themselves. The rays that locate a point can read a whole neighbourhood
-/// wrong: the tip of the sliver by which a ring stands out of the ball round it lies on both, to
-/// 1e-14 mm, and was located in the void with points 6e-4 mm inside. A nearest face that is not
-/// known is no evidence, nor is one that has the point in the material: both answer `false`.
+/// Not upstream (#38144): how far `at` lies from the face of `b` nearest to it, where that is more
+/// than `reach`, asked of the faces themselves. The rays that locate a point can read a whole
+/// neighbourhood wrong: the tip of the sliver by which a ring stands out of the ball round it lies
+/// on both, to 1e-14 mm, and was located in the void with points 6e-4 mm inside. A nearest face that
+/// is not known is no evidence, nor is one that has the point in the material: both answer `None`.
 ///
 /// # Errors
 /// A cancellation or a spent work budget.
-fn off_boundary(k: &mut Kernel, b: &mut Brep, at: [f64; 3], reach: f64) -> KernelResult<bool> {
+fn off_boundary(
+    k: &mut Kernel,
+    b: &mut Brep,
+    at: [f64; 3],
+    reach: f64,
+) -> KernelResult<Option<f64>> {
     let faces = b.face_list().to_vec();
     let id = BrepId::from_index(0);
     match nearest_face_distances(k, b, id, &faces, &[at.into()], 0.0) {
         Ok(near) => Ok(near
             .first()
             .and_then(Option::as_ref)
-            .is_some_and(|n| n.distance > reach && n.material != Some(true))),
+            .filter(|n| n.distance > reach && n.material != Some(true))
+            .map(|n| n.distance)),
         Err(stop) if stop.is_cancelled() => Err(stop),
-        Err(_) => Ok(false),
+        Err(_) => Ok(None),
     }
 }
 
-/// Not upstream (#38144): whether `at` lies more than `reach` off the surface of every face of `b`
-/// whose box holds it, wherever that face is trimmed. A face can be read as not there: most of a
-/// chamfer 0.04 mm wide in the bore of a tube was, and the corner of an intersection on its cone
-/// lay in the void by every reading of the body, 0.01 mm from the nearest face. Only a face whose
-/// box holds the point can be the one it lies on: the corner of a cube beside a box, level with
-/// the box's top, is on that plane and still outside. A distance that is not known is no evidence.
+/// Not upstream (#38144): whether no face of `b` that was read as not there can have `at` on it or
+/// in its material, `nearest` being how far the nearest face that was read lies ([`off_boundary`]).
+/// Most of a chamfer 0.04 mm wide in the bore of a tube was read so, and points on its cone and in
+/// the material behind it lay in the void by every reading of the body, 0.01 mm from the nearest
+/// face. The surfaces tell, wherever their faces are trimmed ([`surface_side`]):
+///
+/// - One within `reach` of the point may hold it, if the face's box does. Only such a face can: the
+///   corner of a cube beside a box, level with the box's top, is on that plane and still outside.
+/// - One nearer than `nearest`, with the point on its material side, may be the wall the point is
+///   behind. A point in the material has such a face: the one that is really nearest to it.
+///
+/// A distance that is not known is no evidence.
 ///
 /// # Errors
-/// A cancellation; a read of the B-rep.
-fn off_surfaces(k: &Kernel, b: &Brep, at: [f64; 3], reach: f64) -> KernelResult<bool> {
+/// A cancellation or a spent work budget.
+fn off_surfaces(
+    k: &Kernel,
+    b: &Brep,
+    at: [f64; 3],
+    reach: f64,
+    nearest: f64,
+) -> KernelResult<bool> {
     let at = Point3::from(at);
     for &face in b.face_list() {
-        match whole_face_box(k, b, face) {
-            Ok(held) if held.is_defined() && !held.contains_point(at, reach) => continue,
+        let held = match whole_face_box(k, b, face) {
+            Ok(held) => Some(held).filter(Extent3d::is_defined),
             Err(stop) if stop.is_cancelled() => return Err(stop),
-            _ => {}
-        }
-        let Some(surface) = face_surface(b, face)? else {
-            return Ok(false);
+            Err(_) => None,
         };
-        match surface_closest_point(k, surface, at) {
-            Ok(near) if near.closest.distance > reach => {}
+        let holds = |by: f64| held.as_ref().is_none_or(|h| h.contains_point(at, by));
+        if !holds(nearest) {
+            continue;
+        }
+        match surface_side(k, b, face, at) {
+            Ok((distance, material)) => {
+                let on_it = distance <= reach && holds(reach);
+                if on_it || (material == Some(true) && distance < nearest) {
+                    return Ok(false);
+                }
+            }
             Err(stop) if stop.is_cancelled() => return Err(stop),
-            _ => return Ok(false),
+            Err(_) if holds(reach) => return Ok(false),
+            Err(_) => {}
         }
     }
     Ok(true)
