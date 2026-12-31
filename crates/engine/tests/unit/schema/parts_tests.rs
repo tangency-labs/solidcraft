@@ -27,6 +27,7 @@ fn schemas_and_the_key_check_agree() {
         &[
             "at",
             "auto_length",
+            "body_name",
             "direction",
             "family",
             "flip",
