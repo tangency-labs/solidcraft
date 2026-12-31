@@ -2906,6 +2906,21 @@ mod tests {
             let worst = farthest_off(&k, &rib, &fillet, &end);
             assert!(worst <= tol, "{worst:e}");
         }
+        // (tangency-labs/solidcraft#45272) the plane starts a hair before the tangent end, as
+        // far as a rail's own rounding: `sigma0 + (sigma1 − sigma0)`, rounded once, is then
+        // past the domain's end at about every second place, and the rib was refused there
+        let step = across * (1.0 / across.length());
+        for i in 1..=16 {
+            let before = f64::from(i) * 3.0e-14;
+            let origin = p(3.5, 30.0, -5.0) - step * before;
+            let unit = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+            let scale = Vec2::new(length, width + before);
+            let fillet = Surface::from(Plane::new(origin, along, step, scale, &unit));
+            let rib = tangent_end_rib(&k, &fillet, &end, 1, start, other, None, false, tol, 0.0)
+                .unwrap_or_else(|e| panic!("{i}: {e:?}"));
+            let worst = farthest_off(&k, &rib, &fillet, &end);
+            assert!(worst <= tol, "{i}: {worst:e}");
+        }
     }
 
     /// A rational 45-degree chamfer surface (`u_degree = 1`, `v_degree = 2`) on a vertical
