@@ -5552,7 +5552,8 @@ const MAX_PREVIEW_BODIES: usize = 1024;
 
 /// The bodies the design shows, by their place in the model, with their display meshes, or why a
 /// save keeps none. Only warm display geometry: a save never waits for an unevaluated mesh. A hidden
-/// body is left out, and its mesh is not asked for (it is not drawn, so it may have none).
+/// body, or one at 0 % display opacity, is left out, and its mesh is not asked for (it is not drawn,
+/// so it may have none).
 #[allow(clippy::type_complexity)]
 fn shown_meshes(
     s: &Session,
@@ -5570,7 +5571,7 @@ fn shown_meshes(
     }
     let not_drawn = |what: &str| format!("{what} was not drawn yet. Take a picture of the model, then save again");
     let world = s.cached_world_state().ok_or_else(|| not_drawn("the model"))?;
-    let shown: Vec<(usize, &solidcraft_doc::ModelBody)> = world.bodies.iter().enumerate().filter(|(_, b)| s.body_visible(&b.name)).collect();
+    let shown: Vec<(usize, &solidcraft_doc::ModelBody)> = crate::view::visible_body_meshes(s, &world).collect();
     if shown.is_empty() {
         return Err("the design shows no body".into());
     }
@@ -14795,6 +14796,10 @@ Shape { geometry Box { size 2 2 2 } }",
         // Drawn once and hidden after: still not in the file, as the design does not show it.
         draw(&s, "Hidden");
         assert_eq!(save(&mut s, "hidden_warm.sc", true), only_shown);
+        // At 0 % display opacity a body is not drawn either.
+        s.execute("browser.visibility", &json!({"items":["Hidden"],"visible":true})).unwrap();
+        s.execute("browser.opacity", &json!({"percent":0,"bodies":["Hidden"]})).unwrap();
+        assert_eq!(save(&mut s, "faded.sc", true), only_shown);
 
         s.execute("browser.visibility", &json!({"items":["Shown"],"visible":false})).unwrap();
         let (meshes, said) = save(&mut s, "all_hidden.sc", true);
