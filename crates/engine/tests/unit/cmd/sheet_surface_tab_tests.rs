@@ -472,8 +472,8 @@ fn a_tab_in_the_hollow_of_a_bend_builds_and_one_into_its_metal_is_refused() {
 fn a_tab_that_grows_the_flat_past_the_hole_limit_of_its_field_is_refused() {
     let mut s = crate::session();
     tab_sketch(&mut s);
-    // 100 x 60: about 8.2 million holes on the flat now, about 12 million once the tab makes it 100 x 90.
-    run(&mut s, "sheet.perforate", json!({"diameter": "0.02", "pitch": "0.027", "margin": "0", "pattern": "square"}));
+    // One hole takes 0.025 x 0.025 mm: 9.6 million on the 100 x 60 flat now, 11.52 million once the tab adds its 40 x 30.
+    run(&mut s, "sheet.perforate", json!({"diameter": "0.02", "pitch": "0.025", "margin": "0", "pattern": "square"}));
     refused(&mut s, json!({"sketch": "Ear"}), "too many holes for one sheet");
     // No tab metal. (The flat pattern would lay out every one of the millions of holes.)
     assert!(!contains(&s, [50.0, 75.0, 1.0]));
