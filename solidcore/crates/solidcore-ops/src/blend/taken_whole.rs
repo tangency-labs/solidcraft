@@ -614,7 +614,7 @@ mod tests {
     use super::*;
     use solidcore::curve::curve::Curve;
     use solidcore::primitive::api_curves::create_line_segment;
-    use solidcore::primitive::api_primitives::{self as primitives, create_box};
+    use solidcore::primitive::api_primitives::create_box;
     use solidcore::Point3;
 
     /// A rib 15 x 2 x 10, its two long top edges and one at an end chamfered at half its width.
@@ -625,7 +625,7 @@ mod tests {
         let rib_at = |x: f64| {
             let mut k = Kernel::default();
             let corner = Vec3::new(x, 0.0, 0.0);
-            Body::from_kernel(primitives::create_box(&mut k, corner, 15.0, 2.0, 10.0).unwrap())
+            Body::from_kernel(create_box(&mut k, corner, 15.0, 2.0, 10.0).unwrap())
         };
         let body = rib_at(0.0);
         let count = read_body("the rib's edges", &body, |_, b| {
