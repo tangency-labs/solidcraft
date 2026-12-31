@@ -2594,10 +2594,10 @@ fn coincident_3d_accepts_model_picks_and_keeps_them_linked() {
     assert!(error.to_string().contains("give two points"), "{error}");
     assert_eq!(s.doc.to_json(), before);
 
-    // A vertex is projected to the sketch plane, as for the planar Coincident command.
+    // A vertex keeps its true height (#45704), as the edge below does.
     let result = run(&mut s, "sketch.constraint.coincident", json!({"a": vertex, "b": format!("{line}.start")}));
     assert!(result["constraint"].is_string(), "{result}");
-    near(fit(&s, &line, 0), Vec3::new(0.0, 0.0, 0.0));
+    near(fit(&s, &line, 0), Vec3::new(0.0, 0.0, 10.0));
 
     // The edge pick keeps its true height. The reverse operand order works too.
     run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{line}.end"), "b": edge}));
@@ -2607,6 +2607,7 @@ fn coincident_3d_accepts_model_picks_and_keeps_them_linked() {
     run(&mut s, "parameters.change", json!({"name": "h", "expression": "25 mm"}));
     let end = solved_fit(&s, sketch, &line, 1);
     near(end, Vec3::new(end.x, 0.0, 25.0));
+    near(solved_fit(&s, sketch, &line, 0), Vec3::new(0.0, 0.0, 25.0));
 }
 
 #[test]
@@ -2620,7 +2621,8 @@ fn coincident_3d_accepts_a_model_vertex_and_the_whole_3d_line() {
     let start = fit(&s, &line, 0);
     let direction = fit(&s, &line, 1) - start;
     assert!(direction.len() > 1.0);
-    assert!(start.cross(direction).len() / direction.len() < 1e-7, "{start:?}, {direction:?}");
+    let from_vertex = start - Vec3::new(0.0, 0.0, 10.0);
+    assert!(from_vertex.cross(direction).len() / direction.len() < 1e-7, "{start:?}, {direction:?}");
 }
 
 /// #29215: a corner included with Include 3D Geometry is a fixed 3D point, and a 3D line's end

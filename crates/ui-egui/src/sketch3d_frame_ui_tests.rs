@@ -1246,6 +1246,57 @@ fn the_tool_at_the_cursor_does_not_cover_the_drawing_plane_hint() {
     assert_eq!(hint_at(&mut h), plain);
 }
 
+/// A 3D sketch on XY beside a box 60 mm high, in the home view: the harness, the sketch and the
+/// box's upper front corner.
+fn beside_a_tall_box() -> (crate::scenario::Harness, u64, Vec3) {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length":30,"width":24,"height":60,"corner":[0,0,0],"body_name":"Post"})).unwrap();
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.options", json!({"sketch_3d":true})).unwrap();
+    h.app.set_origin_shown(false);
+    (h, sketch, Vec3::new(30.0, 0.0, 60.0))
+}
+
+/// #45704: Coincident between the end of a 3D line and a corner of a body puts the end on the
+/// corner itself. It went to the corner's place on the sketch plane, 60 mm below.
+#[test]
+fn a_3d_line_end_clicked_onto_a_body_corner_goes_to_the_corner() {
+    let (mut h, sketch, corner) = beside_a_tall_box();
+    let line = h.app.run("sketch.line3d", json!({"points":[[70,-10,20],[95,-30,45]]})).unwrap()["curves"][0].as_str().unwrap().to_string();
+    h.call("ui.view", json!({"view":"home"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h.frames(3);
+    h.app.start("sketch.constraint.coincident");
+    h.frames(2);
+    h.step(&json!({"click":{"world":[70,-10,20]}})).unwrap();
+    h.step(&json!({"click":{"world":[corner.x, corner.y, corner.z]}})).unwrap();
+    h.frames(2);
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let sk = &state.sketch(sketch).unwrap().sketch;
+    let start = sk.wires.iter().find(|w| w.id == line).unwrap().fit[0];
+    assert!(start.dist(corner) < 1e-6, "{start:?}: {:?}", h.app.status);
+}
+
+/// #45704: over a corner of a body, the marker of Include 3D Geometry stands at the corner, which
+/// comes into the sketch where it is, and not at its place on the sketch plane.
+#[test]
+fn include_3d_marks_a_body_corner_where_it_is() {
+    let (mut h, _, corner) = beside_a_tall_box();
+    h.call("ui.view", json!({"view":"home"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h.frames(3);
+    h.app.start("sketch.include_3d");
+    h.frames(2);
+    h.step(&json!({"move":{"world":[corner.x, corner.y, corner.z]}})).unwrap();
+    h.frames(2);
+    assert!(matches!(h.app.viewport.hover, Some(crate::viewport::Hit::Vertex { .. })), "over the corner: {:?}", h.app.viewport.hover);
+    let hint = crate::scenario::rect_of("viewport:snap_hint").expect("the corner's badge is drawn");
+    let view = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let from = |p: Vec3| hint.distance_to_pos(view.to_screen(p).unwrap());
+    let below = Vec3::new(corner.x, corner.y, 0.0);
+    assert!(from(corner) < 40.0 && from(below) > 80.0, "{hint:?}: {} from the corner, {} from its place on the plane", from(corner), from(below));
+}
+
 /// #24156: Tab is the 3D Line tool's key only. In a flat sketch, and for the Line tool of a 3D
 /// sketch, there is no drawing plane to step and the tool's hint stays.
 #[test]

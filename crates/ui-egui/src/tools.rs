@@ -1809,7 +1809,7 @@ fn active_entity(app: &SolveApp, hits: &[Hit], cmd: &str) -> Option<(String, boo
             let sk = &st.sketch(active)?.sketch;
             // A corner added with Include 3D Geometry is a one-point linked wire, which Coincident
             // holds a 3D point to where it is (#29215): the pick is that wire, not the model
-            // vertex under it, which the tool would project onto the sketch plane.
+            // vertex under it, which the command would look up again.
             sk.wire_point(&r)
                 .map(|_| (r, false))
                 .or_else(|| sk.wires.iter().find(|w| w.id == wire && w.link.is_some() && w.pts.len() == 1).map(|w| (w.id.clone(), false)))

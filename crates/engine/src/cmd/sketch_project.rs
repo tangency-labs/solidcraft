@@ -1784,9 +1784,9 @@ pub(super) fn project_operands(s: &mut Session, p: &Value, cmd: &str, keys: &[&s
     project_operands_with(s, p, cmd, keys, LinkKind::Project)
 }
 
-/// A model edge or another sketch's curve picked against 3D geometry keeps its 3D position, as
-/// in Include 3D Geometry. Vertex and external sketch point picks use the sketch's existing linked
-/// vertex/point projection (#30282).
+/// A model edge or vertex (#45704) or another sketch's curve picked against 3D geometry keeps its
+/// 3D position, as in Include 3D Geometry. Another sketch's point uses the sketch's linked point
+/// projection (#30282).
 pub(super) fn project_3d_coincident_operands(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
     project_operands_with(s, p, cmd, &["a", "b"], LinkKind::Include)
 }
@@ -1795,7 +1795,7 @@ fn middle_of(v: &Value) -> Option<Value> {
     v.get("midpoint").filter(|m| (m.get("edge").is_some() || m.get("curve").is_some()) && model_ref(m)).cloned()
 }
 
-fn project_operands_with(s: &mut Session, p: &Value, cmd: &str, keys: &[&str], edge_kind: LinkKind) -> Result<Value> {
+fn project_operands_with(s: &mut Session, p: &Value, cmd: &str, keys: &[&str], model_kind: LinkKind) -> Result<Value> {
     if !keys.iter().any(|k| p.get(*k).is_some_and(|v| model_ref(v) || middle_of(v).is_some())) {
         return Ok(p.clone());
     }
@@ -1812,7 +1812,8 @@ fn project_operands_with(s: &mut Session, p: &Value, cmd: &str, keys: &[&str], e
         if let Some(m) = middle_of(v) {
             out[*key] = json!({"midpoint": project_ref(s, &doc, id, &mut sk, &m, cmd, LinkKind::Project)?});
         } else if model_ref(v) {
-            let kind = if v.get("edge").is_some() || (v.get("sketch").is_some() && v.get("curve").is_some()) { edge_kind } else { LinkKind::Project };
+            let in_space = v.get("edge").is_some() || v.get("vertex").is_some() || (v.get("sketch").is_some() && v.get("curve").is_some());
+            let kind = if in_space { model_kind } else { LinkKind::Project };
             out[*key] = json!(project_ref(s, &doc, id, &mut sk, v, cmd, kind)?);
         }
     }
