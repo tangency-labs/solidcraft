@@ -8,7 +8,7 @@ description: "Use after pushing a SolidCraft pull request: the local check befor
 Adapted from tstack's babysit-pr (https://github.com/t3dotgg/tstack, MIT; see `.agents/skills/LICENSE-tstack`).
 
 ## Before each push
-- Run `cargo xtask ci` before each push (`AGENTS.md`); for `solidcore/` code, `cargo xtask fast` too. The merge queue runs the heavy tests. Every push restarts CI: batch fixes, and don't push only to catch up with `main`.
+- Run `cargo xtask ci` before each push (`AGENTS.md`); for `solidcore/`, `cargo xtask fast` too. Heavy tests run in the queue or nightly. Every push restarts CI: batch fixes, and don't push only to catch up with `main`.
 
 ## Waiting
 - Never write your own polling loop. Use the watcher in this skill, one per PR: `python3 -I .agents/skills/solidcraft-babysit-pr/scripts/pr-wait <N> --until ready`. It prints one line per real event and exits when there is something to do (exit 1) or the PR is ready (exit 0). Run it again after each push: on your branch it first waits until GitHub shows your pushed commit as the head (`--sha <commit>` names one, `--sha any` skips that).
