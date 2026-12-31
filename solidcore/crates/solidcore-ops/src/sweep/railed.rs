@@ -7,8 +7,9 @@ use solidcore::geom::tol::USE_DEFAULT;
 use solidcore::surface::surface::Surface;
 use solidcore::sweep::loft_rails::{
     arc_nurbs as kernel_arc_nurbs, loft_rails as kernel_loft_rails,
-    loft_rails_space as kernel_loft_rails_space, polyline, RailLoftOptions,
-    RailSection as KernelSection, SpaceRailSection as KernelSpaceSection, DEFAULT_MAX_WIRES,
+    loft_rails_space as kernel_loft_rails_space, polyline,
+    scale_rails_pass as kernel_scale_rails_pass, RailLoftOptions, RailSection as KernelSection,
+    SpaceRailSection as KernelSpaceSection, DEFAULT_MAX_WIRES,
 };
 use solidcore::sweep::section_blend::{
     section_blend_surface, ClosedSection as KernelLoop, EndOrder, Pairing, SectionFrame,
@@ -108,6 +109,21 @@ impl RailLoft {
             ..Self::new(0.0)
         }
     }
+}
+
+/// Where two rails' guided wire parameters pass each other in a span of a scale loft, as
+/// fractions of the span, asked before its stations are made. Unless the rails themselves are at
+/// one point there, the loft has no scale at that height ([`solidcore::sweep::loft_rails::scale_rails_pass`]).
+/// `ends[r]` is rail `r`'s parameter on the first and last sections, after pairing their
+/// `curves` curves; `closed` says whether each section closes.
+///
+/// # Errors
+/// [`Error::Refused`] for a count or parameter out of range; cancellation keeps its status.
+pub fn scale_rails_pass(ends: [[f64; 2]; 2], curves: usize, closed: bool) -> Result<Vec<f64>> {
+    crate::session::run("scale_rails_pass", |k| {
+        k.check_cancelled("sweep::loft_rails")?;
+        Ok(kernel_scale_rails_pass(ends, curves, closed).map_err(refused))
+    })?
 }
 
 /// A railed loft's ends as the kernel takes them: both free as they are, else as

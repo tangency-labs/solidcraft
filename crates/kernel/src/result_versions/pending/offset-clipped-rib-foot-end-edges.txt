@@ -1,1 +1,0 @@
-offset: a flat face moved outward takes both endpoints of the edges between clipped rib feet and the flat along, retaining the full fillets instead of retrimming stationary cylinders (#42196)

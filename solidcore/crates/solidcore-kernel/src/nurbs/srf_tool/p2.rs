@@ -7,6 +7,7 @@
 //! |----------------------------------------------|------------------------------|
 //! | [`remove_knot_conditional`], [`KnotRemoval`] | `N_SrfRemoveKnotConditional` |
 //! | [`remove_one_knot`]                          | `N_SrfRemoveOneKnot`         |
+//! | `remove_one_knot_on` (module)                | `N_SrfRemoveOneKnot`'s body  |
 //! | [`elevate_degree`]                           | `N_SrfElevateDegree`         |
 //! | [`REMOVAL_PARAM_TOL`]                        | `sto` (file-private)         |
 //!
@@ -492,7 +493,23 @@ pub fn remove_one_knot(
     dir: Direction,
     mr: f64,
 ) -> Result<f64> {
+    remove_one_knot_on(sur, |a, b| sur.cpt(a, b), r, s, f..=l, dir, mr)
+}
+
+/// [`remove_one_knot`] for the lines `lines`, with the knots and degrees of `sur` and
+/// its control point `Pw[a][b]` read as `net(a, b)` (the knot removal keeps its net
+/// outside the surface).
+pub(super) fn remove_one_knot_on(
+    sur: &Surface,
+    net: impl Fn(usize, usize) -> Result<CPoint>,
+    r: usize,
+    s: usize,
+    lines: std::ops::RangeInclusive<usize>,
+    dir: Direction,
+    mr: f64,
+) -> Result<f64> {
     const OP: &str = "nurbs::srf_tool::p2::remove_one_knot";
+    let (f, l) = lines.into_inner();
     // Local notation; the net is read in place below (upstream reads `Pw` directly),
     // not copied and transposed.
     let idx = sur.indices();
@@ -524,7 +541,7 @@ pub fn remove_one_knot(
         } else {
             (row, i)
         };
-        at(sur.row(ix(a, OP)?).map_err(|_| oob(OP))?, b, OP)
+        net(ix(a, OP)?, ix(b, OP)?).map_err(|_| oob(OP))
     };
 
     let first = r - deg;
