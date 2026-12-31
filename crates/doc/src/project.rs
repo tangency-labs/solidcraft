@@ -4975,7 +4975,7 @@ fn unchanged_curve_face_at_saved_point(
     let held: Vec<&Vec<Vec3>> = sk.link_wires(&l.id).into_iter().filter_map(|i| sk.wires.get(i).map(|w| &w.pts)).collect();
     let unchanged = |index: usize| {
         let none = std::collections::BTreeSet::new();
-        resolve_uncached(doc, vals, st, plane, l.kind, source, None, &none, true, l.scan_fit, Some(index)).is_ok_and(|r| {
+        resolve_uncached(doc, vals, st, plane, l.kind, source, None, &none, true, l.scan_fit, l.closed_control_spline, Some(index)).is_ok_and(|r| {
             !held.is_empty()
                 && r.wires.len() == held.len()
                 && r.wires.iter().zip(&held).all(|(now, was)| now.len() == was.len() && now.iter().zip(*was).all(|(a, b)| a.dist(*b) <= tolerance))
