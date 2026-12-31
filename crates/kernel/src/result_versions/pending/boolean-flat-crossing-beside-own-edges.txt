@@ -1,0 +1,1 @@
+boolean: a cut, join or intersection of a body with a flat face whose edges on the other body's plane turn by a hair is built without a second line beside them: some were refused, some had a sliver face there (solidcore#3700)
