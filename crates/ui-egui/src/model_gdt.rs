@@ -1246,6 +1246,19 @@ mod tests {
         click(&mut h, "annotation:standard:keep");
         h.frames(2);
         assert!(design(&h) == start && h.widget("30 ±0.1").is_none());
+        // An edit while it is asked: the size is named as it is then. In inches the units already
+        // give ASME, so the choice changes no size and nothing is asked any more.
+        asme(&mut h);
+        h.app.run("sketch.dimension_tolerance", json!({"sketch": plane, "dimension": id, "tolerance": {"plus": 0.2, "minus": 0.2}})).unwrap();
+        h.frames(2);
+        assert!(h.widget("30 ±0.2").is_some() && h.widget("30 ±0.1").is_none());
+        h.app.run("document.units", json!({"units": "in"})).unwrap();
+        h.frames(2);
+        assert!(h.widget("Sizes that also limit form in ASME Y14.5: 1").is_none() && h.widget("30 ±0.2").is_none());
+        for _ in 0..2 {
+            h.app.run("edit.undo", json!({})).unwrap();
+        }
+        assert_eq!(design(&h), start);
 
         h.app.run("sketch.dimension_tolerance", json!({"sketch": plane, "dimension": id, "form": "independent"})).unwrap();
         h.frames(2);

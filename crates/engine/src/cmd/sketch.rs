@@ -5889,11 +5889,16 @@ fn dimension_tolerance(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.dimension_tolerance";
     let request: DimensionToleranceParams = crate::schema::read(cmd, p)?;
     let key = request.dimension.clone();
+    let role = request.role.map(|role| match role {
+        RoleParam::Normal => DimensionRole::Normal,
+        RoleParam::Auxiliary => DimensionRole::Auxiliary,
+        RoleParam::Exact => DimensionRole::Exact,
+    });
     if let Some(Some(_)) = request.form {
         if s.sheet_sketching() {
             return Err(bad(cmd, "only a dimension on an annotation plane says whether its size limits the form"));
         }
-        if let Some(why) = super::annotation_form::cannot_say(s, sketch_store::target(s, p, cmd)?, &key) {
+        if let Some(why) = super::annotation_form::cannot_say(s, sketch_store::target(s, p, cmd)?, &key, role) {
             return Err(bad(cmd, format!("`form`: {why}")));
         }
     }
@@ -5905,19 +5910,15 @@ fn dimension_tolerance(s: &mut Session, p: &Value) -> Result<Value> {
         let c = sk
             .constraints
             .iter_mut()
-            .find(|c| c.kind.is_dimension() && (c.id == key || c.param.as_deref() == Some(key.as_str())))
+            .find(|c| super::annotation_form::is_dimension_named(c, &key))
             .ok_or_else(|| bad(cmd, format!("no dimension `{key}` in this sketch")))?;
         let is_angle = c.kind.is_angle();
         let before = (c.tolerance.clone(), c.role, c.count, c.size_form);
         if let Some(tolerance) = request.tolerance {
             c.tolerance = tolerance.map(|t| tolerance_in(t, is_angle, &units));
         }
-        if let Some(role) = request.role {
-            c.role = match role {
-                RoleParam::Normal => DimensionRole::Normal,
-                RoleParam::Auxiliary => DimensionRole::Auxiliary,
-                RoleParam::Exact => DimensionRole::Exact,
-            };
+        if let Some(role) = role {
+            c.role = role;
         }
         if let Some(count) = request.count {
             c.count = count;

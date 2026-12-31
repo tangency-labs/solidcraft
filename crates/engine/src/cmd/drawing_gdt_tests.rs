@@ -2156,6 +2156,33 @@ fn a_size_the_envelope_is_not_checked_for_says_so_and_what_is_no_size_is_refused
         json!({"plane": plane, "controls": {"dimension": bore}, "at": [60, 40], "characteristic": "straightness", "tolerance_mm": 0.1, "diameter": true}),
     );
     assert!(form(&mut s, &bore)["unchecked"].as_str().unwrap().contains("straightness"));
+    // It is on the bore, whichever plane shows it: a second plane's ⌀ of the bore says so, and its
+    // width between other faces doesn't.
+    let front = plane;
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "back"}}))["plane"].as_u64().unwrap();
+    let on_back = |mut params: Value| {
+        params["sketch"] = json!(plane);
+        params["tolerance"] = json!({"plus": 0.01, "minus": 0.01});
+        params
+    };
+    run(&mut s, "sketch.dimension", on_back(json!({"entities": [{"edge": [46, 40, 15], "body": "Box"}], "type": "diameter", "text_at": [-60, 35]})));
+    let ends = json!([{"edge": [0, 40, 15], "body": "Box"}, {"edge": [80, 40, 15], "body": "Box"}]);
+    run(&mut s, "sketch.dimension", on_back(json!({"entities": ends, "text_at": [-20, -15]})));
+    let back: Vec<Value> = run(&mut s, "annotation.list", json!({"kind": "dimension"}))["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["plane"] == json!(plane))
+        .map(|i| i["size_form"].clone())
+        .collect();
+    assert_eq!(back.len(), 2);
+    assert!(back[0]["unchecked"].as_str().is_some_and(|why| why.contains("straightness")), "{back:?}");
+    assert_eq!(back[1], json!({"form": "envelope", "source": "standard"}));
+    let plane = front;
+    // A size that says it is independent has no envelope to get out of.
+    run(&mut s, "sketch.dimension_tolerance", json!({"sketch": plane, "dimension": bore, "form": "independent"}));
+    assert_eq!(form(&mut s, &bore), json!({"form": "independent", "source": "dimension"}));
+    run(&mut s, "sketch.dimension_tolerance", json!({"sketch": plane, "dimension": bore, "form": null}));
     // ISO's independency holds for all three.
     run(&mut s, "annotation.standard", json!({"standard": "iso"}));
     for id in [&width, &radius, &bore] {
@@ -2183,10 +2210,25 @@ fn a_size_the_envelope_is_not_checked_for_says_so_and_what_is_no_size_is_refused
     assert!(refused(&mut s, "sketch.dimension_tolerance", json!({"sketch": plane, "dimension": width, "role": "exact"})).contains("limits no form"));
     run(&mut s, "sketch.dimension_tolerance", json!({"sketch": plane, "dimension": width, "role": "exact", "form": null}));
     assert!(refused(&mut s, "sketch.dimension_tolerance", set(&width, "envelope")).contains("limits no form"));
+    // The role given with it counts, not the one it has: both in one step.
+    let both = |role: &str| json!({"sketch": plane, "dimension": width, "role": role, "form": "envelope"});
+    assert!(refused(&mut s, "sketch.dimension_tolerance", both("auxiliary")).contains("limits no form"));
+    let reply = run(&mut s, "sketch.dimension_tolerance", both("normal"));
+    assert_eq!((&reply["role"], &reply["form"]), (&json!("normal"), &json!("envelope")));
+    run(&mut s, "edit.undo", json!({}));
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(serde_json::to_string(&*s.doc).unwrap(), before);
     for wrong in [json!("Envelope"), json!(5), json!("")] {
         refused(&mut s, "sketch.dimension_tolerance", json!({"sketch": plane, "dimension": bore, "form": wrong}));
+    }
+    // An angle is refused by its parameter's name as by its id.
+    let sides = json!([{"edge": [40, 0, 0], "body": "Box"}, {"edge": [0, 0, 15], "body": "Box"}]);
+    run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": sides, "type": "angle", "text_at": [10, 10]}));
+    let angle = s.doc_mut().annotations.planes[0].sketch.constraints.iter_mut().find(|c| c.kind.is_angle()).unwrap();
+    angle.param = Some("Lean".into());
+    let id = angle.id.clone();
+    for key in [id.as_str(), "Lean"] {
+        assert!(refused(&mut s, "sketch.dimension_tolerance", set(key, "envelope")).contains("an angle"), "{key}");
     }
     // The outer rim of a chamfer is on a cone, which has another diameter at every height.
     let mut chamfered = model_fixture();
@@ -3355,6 +3397,49 @@ fn two_part_fixture() -> (Session, [u64; 2]) {
         run(&mut s, "annotation.plane.add", json!({"component": component, "on": {"view": "top"}}))["plane"].as_u64().unwrap()
     });
     (s, planes)
+}
+
+/// #36548: parts in two standards give a STEP file that names none, so each toleranced size says itself
+/// what its own part's standard says of its form: Rule #1's envelope for the bore and the width of the
+/// part in ASME, independency for the bore in ISO (CAx-IF PMI practice 4.1, table 5). A location, a
+/// basic size and one without a tolerance say nothing, and neither does any where the file names the
+/// one standard. The design is the same after it.
+#[test]
+fn a_step_file_of_two_standards_says_at_each_size_whether_it_limits_the_form() {
+    let (mut s, [a, b]) = two_part_fixture();
+    let component = s.doc.annotations.planes[0].component;
+    run(&mut s, "annotation.standard", json!({"component": component, "standard": "asme"}));
+    let tolerance = json!({"plus": 0.05, "minus": 0.05});
+    let bore = |plane: u64, body: &str, x: f64| json!({"sketch": plane, "entities": [{"edge": [x + 26.0, 20, 10], "body": body}], "type": "diameter", "text_at": [x + 40.0, 50], "tolerance": tolerance});
+    run(&mut s, "sketch.dimension", bore(a, "BodyA", 0.0));
+    run(&mut s, "sketch.dimension", bore(b, "BodyB", 100.0));
+    let ends = json!([{"edge": [0, 20, 10], "body": "BodyA"}, {"edge": [40, 20, 10], "body": "BodyA"}]);
+    run(&mut s, "sketch.dimension", json!({"sketch": a, "entities": ends, "text_at": [20, -10], "tolerance": tolerance}));
+    // The depth of the part, without a tolerance, and the hole's place from its side, with one.
+    let depth = json!([{"edge": [20, 0, 10], "body": "BodyA"}, {"edge": [20, 40, 10], "body": "BodyA"}]);
+    run(&mut s, "sketch.dimension", json!({"sketch": a, "entities": depth, "text_at": [-10, 20]}));
+    let sketch = &s.doc.annotations.planes[0].sketch;
+    let centre = sketch
+        .curves
+        .iter()
+        .find_map(|c| match c.kind {
+            solidcraft_sketch::CurveKind::Circle { c, .. } => sketch.points.get(c).map(|p| p.id.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let place = json!([centre, {"vertex": [0, 0, 10], "body": "BodyA"}]);
+    run(&mut s, "sketch.dimension", json!({"sketch": a, "entities": place, "type": "horizontal", "text_at": [10, 60], "tolerance": tolerance}));
+    let start = serde_json::to_string(&*s.doc).unwrap();
+    let named = |s: &mut Session| {
+        let (pmi, step) = export_pmi(s, json!({"bodies": ["BodyA", "BodyB"]}));
+        assert_eq!(pmi["dimensions"], 5, "{pmi}");
+        let of = |word: &str| step.matches(&format!("SHAPE_DIMENSION_REPRESENTATION('{word}'")).count();
+        (pmi["standard"].clone(), of("envelope requirement"), of("independency"), of(""))
+    };
+    assert_eq!(named(&mut s), (json!(null), 2, 1, 2));
+    assert_eq!(serde_json::to_string(&*s.doc).unwrap(), start);
+    run(&mut s, "annotation.standard", json!({"component": component, "standard": "automatic"}));
+    assert_eq!(named(&mut s), (json!("iso"), 0, 0, 5));
 }
 
 /// Exports `s` to STEP with PMI: the reply's `pmi` and the file's text.

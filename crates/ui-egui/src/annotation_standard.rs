@@ -87,8 +87,22 @@ impl Choice {
 pub(crate) struct Pending {
     pub(crate) component: u64,
     pub(crate) choice: Choice,
-    /// The sizes that mean something else then, worked out once, when it was picked.
+    /// The sizes that mean something else then, worked out for the design's `revision`.
     forms: Rc<[FormChange]>,
+    /// [`solidcraft_engine::Session::revision`] when they were.
+    revision: u64,
+}
+
+impl Pending {
+    /// `choice` for `component` as the design is now. `None` where it refuses no tolerance and
+    /// changes what no size means, so there is nothing to ask.
+    fn of(app: &SolveApp, component: u64, choice: Choice) -> Option<Self> {
+        let (annotations, units) = (&app.session.doc.annotations, app.session.doc.units.as_str());
+        let after = choice.applied(annotations, component);
+        let forms = solidcraft_engine::annotation_form_changes(&app.session, annotations, units, &after, units);
+        let asks = !forms.is_empty() || !annotations.newly_refused(units, &after, units).is_empty();
+        asks.then(|| Pending { component, choice, forms: forms.into(), revision: app.session.revision })
+    }
 }
 
 /// What the rows show.
@@ -196,6 +210,11 @@ pub(crate) fn rows(app: &mut SolveApp, host: &mut impl ToolBody, component: u64,
     if pending.as_ref().is_some_and(|p| p.component != component) {
         *pending = None;
     }
+    // Other units, or any other edit, can change what the choice does: asked again as the design is
+    // now, and no more where it changes nothing.
+    if let Some(old) = pending.take_if(|p| p.revision != app.session.revision) {
+        *pending = Pending::of(app, component, old.choice);
+    }
     let act = host.annotation_standard(&shown(app, component, plane, pending.as_ref()));
     if let Some(act) = act {
         done(app, component, pending, act);
@@ -216,14 +235,11 @@ pub(crate) fn done(app: &mut SolveApp, component: u64, pending: &mut Option<Pend
         },
         Act::Pick(choice) => {
             *pending = None;
-            let (annotations, units) = (&app.session.doc.annotations, app.session.doc.units.as_str());
-            if choice == Choice::now(annotations, component) {
+            if choice == Choice::now(&app.session.doc.annotations, component) {
                 return;
             }
-            let after = choice.applied(annotations, component);
-            let forms = solidcraft_engine::annotation_form_changes(&app.session, annotations, units, &after, units);
-            if !forms.is_empty() || !annotations.newly_refused(units, &after, units).is_empty() {
-                *pending = Some(Pending { component, choice, forms: forms.into() });
+            *pending = Pending::of(app, component, choice);
+            if pending.is_some() {
                 return;
             }
             choice

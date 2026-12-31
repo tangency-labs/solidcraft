@@ -6288,7 +6288,15 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
         for plane in &mut now.planes {
             let fresh = super::annotation::plane_now(s, plane);
             gone.extend(fresh.lost.iter().map(|id| format!("dimension {id} on {}: the model geometry it measures is gone", plane.name)));
+            // Each toleranced size says itself whether it limits the form (#36548): a file of parts in
+            // two standards names none to read it by. The writer leaves out what its standard says.
+            let standard = s.doc.annotations.standard_in_use(plane.component, &s.doc.units);
+            let form = |c: &solidcraft_sketch::Constraint| super::annotation_form::form_in_use(s, plane, &fresh, c, standard);
+            let forms: Vec<_> = plane.sketch.constraints.iter().filter_map(|c| Some((c.id.clone(), form(c)?))).collect();
             plane.sketch = fresh.sketch;
+            for c in &mut plane.sketch.constraints {
+                c.size_form = forms.iter().find(|(id, _)| *id == c.id).map(|(_, form)| *form).or(c.size_form);
+            }
             plane.sketch.constraints.retain(|c| !fresh.lost.contains(&c.id));
         }
         let (bytes, warnings, mut report) =
