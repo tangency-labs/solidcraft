@@ -709,6 +709,7 @@ fn read_within(s: &str, shared: usize) -> Result<Document> {
         keep_numbered_pieces(&mut d, header.version, header.applied.as_deref());
         renumber_profiles(&mut d, header.version, header.applied.as_deref());
         keep_stitched_geometry_names(&mut d, header.version);
+        mark_copy_looks_due(&mut d, header.version, header.applied.as_deref());
         if DESIGN.predates_change(header.version, header.applied.as_deref(), CAPS_NAMED_BY_END) {
             crate::old_cap_names::mark(&mut d);
         }
@@ -733,6 +734,7 @@ fn read_within(s: &str, shared: usize) -> Result<Document> {
     keep_numbered_pieces(&mut d, version, applied.as_deref());
     renumber_profiles(&mut d, version, applied.as_deref());
     keep_stitched_geometry_names(&mut d, version);
+    mark_copy_looks_due(&mut d, version, applied.as_deref());
     if DESIGN.predates_change(version, applied.as_deref(), CAPS_NAMED_BY_END) {
         crate::old_cap_names::mark(&mut d);
     }
@@ -1238,6 +1240,16 @@ fn tell_rebuilt_welds(d: &mut Document, version: u32, applied: Option<&[String]>
     if d.welds.iter().any(|w| !w.suppressed && !converted(w.id)) {
         d.load_warnings.push("Welds were built again in this version and can differ in size. Check their sizes.".into());
     }
+}
+
+/// The change since which the bodies a Pattern or Mirror of features makes take their source's
+/// material and look: see [`Document::copy_looks_due`].
+const COPIES_TAKE_SOURCE: &str = "model-cache-copied-from";
+
+/// Say of `d`, just read from a design from before then, that the copies it has of features are
+/// still to be given their sources' looks.
+fn mark_copy_looks_due(d: &mut Document, version: u32, applied: Option<&[String]>) {
+    d.copy_looks_due = d.features.iter().any(crate::Feature::repeats_features) && DESIGN.predates_change(version, applied, COPIES_TAKE_SOURCE);
 }
 
 /// The change since which a line or circle tangent to a free-form curve touches the exact curve: see
