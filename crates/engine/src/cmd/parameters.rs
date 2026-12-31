@@ -469,10 +469,10 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
     // The joints as they were before the deferred edits this one evaluates too.
     let issues_before = s.joint_issues_before_a_change();
     let driven = has_driven_params(s);
-    if driven {
+    if driven || !s.doc.welds.is_empty() {
         s.flush_deferred_edits_checked()?;
     }
-    let defer = s.defers_edit_refresh() && !driven;
+    let defer = s.defers_change_refresh() && !driven;
     let solved = s.solved_sketches();
     if let Some(changes) = p.get("changes") {
         return change_many(s, changes, &solved, &issues_before, defer);

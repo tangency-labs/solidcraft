@@ -159,6 +159,35 @@ fn a_pattern_of_bodies_takes_the_weld_along() {
     assert!(weld_at(&s, 400.0));
 }
 
+/// A run of steps that is evaluated once, at its last step, leaves the same welds as one step after
+/// the other: the pattern deleted, or made smaller, before a parameter that has nothing to do with it.
+#[test]
+fn a_run_evaluated_once_takes_the_welds_of_lost_copies_away() {
+    let built = || {
+        let mut s = bodies_welded(0);
+        run(&mut s, "parameters.add", json!({"name": "n", "expression": "3", "unit": ""}));
+        run(&mut s, "parameters.add", json!({"name": "w", "expression": "8 mm"}));
+        let made = run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Plate", "Stem"], "dir1": [0, 1, 0], "count1": "n", "spacing1": 200}));
+        assert_eq!(s.doc.welds.len(), 3, "{made}");
+        (s, made["feature"].clone())
+    };
+    let (_, pattern) = built();
+    let last = ("parameters.change", json!({"name": "w", "expression": "9 mm"}));
+    for (first, left) in [(("timeline.delete", json!({"feature": pattern})), 1), (("parameters.change", json!({"name": "n", "expression": "2"})), 2)]
+    {
+        let ((mut once, _), (mut each, _)) = (built(), built());
+        once.set_defer_edit_refreshes(true);
+        run(&mut once, first.0, first.1.clone());
+        once.set_defer_edit_refreshes(false);
+        run(&mut once, last.0, last.1.clone());
+        run(&mut each, first.0, first.1.clone());
+        run(&mut each, last.0, last.1.clone());
+        assert_eq!((once.doc.welds.len(), each.doc.welds.len()), (left, left), "{first:?}");
+        assert!(*once.doc == *each.doc, "{first:?}");
+        assert_eq!(weld_at(&once, 200.0), left == 2);
+    }
+}
+
 /// The features that made both bodies patterned, not the bodies: as [`a_pattern_of_bodies_takes_the_weld_along`]. W1 at
 /// y = 200 deleted is not made again by n = 4; n = 2 takes the ones at 400 and 600 away with their parts.
 #[test]

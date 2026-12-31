@@ -5237,8 +5237,15 @@ impl Session {
     }
 
     /// Whether `timeline.edit` leaves the design to be evaluated later ([`Session::set_defer_edit_refreshes`]).
+    /// Never with weld-on parts: they go along with their plate from one evaluated design to the next.
     pub fn defers_edit_refresh(&self) -> bool {
-        self.defer_edit_refresh
+        self.defer_edit_refresh && self.doc.weld_parts.is_empty()
+    }
+
+    /// Whether `parameters.change` and `timeline.delete` do. Not in a design with welds: those on the
+    /// copies of a pattern come and go with each evaluated step.
+    pub(crate) fn defers_change_refresh(&self) -> bool {
+        self.defers_edit_refresh() && self.doc.welds.is_empty()
     }
 
     /// An edit changed feature `id` and left the design to be evaluated later.
