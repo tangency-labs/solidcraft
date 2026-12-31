@@ -4,7 +4,9 @@
 //! sketch curve laid flat there. A profile across a seam stays one solid: its cap is a cylinder
 //! piece and a plane piece meeting tangentially along a straight edge, and its footprint takes a
 //! notch out of both faces, whose seam is split around it. Nothing is unioned: two pieces
-//! touching along the seam are the case exact booleans get wrong (history 2026-11-20).
+//! touching along the seam are the case exact booleans get wrong (history 2026-11-20). A second
+//! round tangent to the wall is a face of the chain too: its pieces are wrapped as the wall's are,
+//! about its own axis, their coordinates measured from its seam.
 use std::collections::HashMap;
 
 use super::flat::Flat;
@@ -31,6 +33,8 @@ enum Key {
 enum Zone {
     Wall,
     Flat(usize),
+    /// A second round, tangent to the wall ([`Flat::round`]).
+    Round(usize),
 }
 
 /// One boundary item of a loop in a zone: an edge use with its wall-coordinate segment, or a
@@ -53,6 +57,8 @@ struct Built {
 pub(super) struct Chain<'a> {
     wall: &'a Wrap,
     flats: Vec<Flat>,
+    /// For each of `flats` that is a second round, the wrap round it, its coordinates from the seam.
+    rounds: Vec<Option<Wrap>>,
     seams: Vec<f64>,
     zones: Vec<Zone>,
     rr: f64,
@@ -67,25 +73,33 @@ pub(super) struct Rebuilt {
 }
 
 impl<'a> Chain<'a> {
-    pub(super) fn new(wall: &'a Wrap, mut flats: Vec<Flat>, rr: f64, depth: f64) -> Chain<'a> {
-        flats.sort_by(|a, b| a.x.total_cmp(&b.x));
+    pub(super) fn new(wall: &'a Wrap, mut faces: Vec<(Flat, Option<Wrap>)>, rr: f64, depth: f64) -> Chain<'a> {
+        faces.sort_by(|a, b| a.0.x.total_cmp(&b.0.x));
+        let (flats, rounds): (Vec<Flat>, Vec<Option<Wrap>>) = faces.into_iter().unzip();
         let seams = flats.iter().map(|f| f.x).collect();
+        let zone = |k: usize| if rounds.get(k).is_some_and(Option::is_some) { Zone::Round(k) } else { Zone::Flat(k) };
         let zones = (0..=flats.len())
             .map(|i| {
                 if flats.get(i).is_some_and(|f| f.side < 0.0) {
-                    Zone::Flat(i)
+                    zone(i)
                 } else if i > 0 && flats.get(i - 1).is_some_and(|f| f.side > 0.0) {
-                    Zone::Flat(i - 1)
+                    zone(i - 1)
                 } else {
                     Zone::Wall
                 }
             })
             .collect();
-        Chain { wall, flats, seams, zones, rr, depth }
+        Chain { wall, flats, rounds, seams, zones, rr, depth }
     }
 
     fn flat(&self, k: usize) -> Result<&Flat> {
         self.flats.get(k).ok_or_else(|| fail("tangent plane"))
+    }
+
+    /// The wrap round the second round `k`, and where its coordinates start in the wall's.
+    fn round(&self, k: usize) -> Result<(&Wrap, Vec2)> {
+        let wrap = self.rounds.get(k).and_then(Option::as_ref).ok_or_else(|| fail("tangent round"))?;
+        Ok((wrap, Vec2::new(self.flat(k)?.x, 0.0)))
     }
 
     /// The point at wall coordinates `p` in zone `zone`, `lift` out of the wall.
@@ -95,6 +109,10 @@ impl<'a> Chain<'a> {
             Zone::Flat(k) => {
                 let f = self.flat(k)?;
                 f.foot + f.dir * (f.side * (p.x - f.x)) + self.wall.axis * p.y + f.normal * lift
+            }
+            Zone::Round(k) => {
+                let (wrap, from) = self.round(k)?;
+                wrap.at(p - from, wrap.r + lift)
             }
         })
     }
@@ -107,15 +125,18 @@ impl<'a> Chain<'a> {
 
     /// Wall coordinates of a point on the face of zone `zone`.
     fn coords(&self, zone: Zone, p: Vec3, near: f64) -> Result<Vec2> {
-        let w = self.wall;
-        let z = (p - w.o).dot(w.axis);
+        let z = (p - self.wall.o).dot(self.wall.axis);
+        let round = |w: &Wrap, near: f64| {
+            let a = super::angle(p, w.o, w.axis, w.radial, w.tangent);
+            // Onto the turn round `near` (the face's middle).
+            let m = near / w.r;
+            (m + (a - m + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI) * w.r
+        };
         Ok(match zone {
-            Zone::Wall => {
-                let a = super::angle(p, w.o, w.axis, w.radial, w.tangent);
-                // Onto the turn round `near` (the face's middle).
-                let m = near / w.r;
-                let a = m + (a - m + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
-                Vec2::new(a * w.r, z)
+            Zone::Wall => Vec2::new(round(self.wall, near), z),
+            Zone::Round(k) => {
+                let (wrap, from) = self.round(k)?;
+                from + Vec2::new(round(wrap, near - from.x), z)
             }
             Zone::Flat(k) => {
                 let f = self.flat(k)?;
@@ -137,7 +158,7 @@ impl<'a> Chain<'a> {
         let eb = asm.edge(cb.clone(), ib, ba, bb)?;
         let et = asm.edge(ct, it, ta, tb)?;
         let up = f.normal * self.depth;
-        let line = |a: [f64; 2], b: [f64; 2]| Some(Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![a, b] });
+        let line = |a: [f64; 2], b: [f64; 2]| Some(Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![a, b] }.into());
         let ruled_uses = || {
             vec![
                 AUse { edge: eb, forward: true, given: line([0.0, 0.0], [1.0, 0.0]) },
@@ -284,6 +305,18 @@ impl<'a> Chain<'a> {
                             let (b, t, f) = self.flat_piece(asm, fk, seg, v, shell)?;
                             (b, t, f, true)
                         }
+                        Zone::Round(k) => {
+                            let (wrap, from) = self.round(k)?;
+                            let (seg, rr) = (shifted(seg, from), wrap.r + self.depth);
+                            if wrap.exact(&seg) {
+                                let (b, t, f) = wrap.exact_piece(asm, seg.start(), seg.end(), rr, v, shell, 0.0)?;
+                                (b, t, f, true)
+                            } else {
+                                wrap.check_wall_form(flat_faces.get(k).ok_or_else(|| fail("tangent round face"))?, Some(&seg))?;
+                                let (b, t, f) = wrap.fitted(asm, &seg, seg.end(), rr, v, shell, 0.0)?;
+                                (b, t, f, false)
+                            }
+                        }
                     };
                     added.push((face, solidcraft_kernel::api::history::profile(nl.numbers(piece.of))));
                     pieces.push(Built { base, top, seg: *seg, exact });
@@ -306,18 +339,20 @@ impl<'a> Chain<'a> {
                     let loops: Vec<Vec<AUse>> =
                         std::iter::once(&outer).chain(&holes).map(|l| l.iter().map(|(u, _, _)| u.clone()).collect()).collect();
                     let face = match zone {
-                        Zone::Wall => {
+                        Zone::Wall | Zone::Round(_) => {
+                            let (wrap, from, rr) = match zone {
+                                Zone::Round(k) => self.round(*k).map(|(w, from)| (w, from, w.r + self.depth))?,
+                                _ => (wall, Vec2::ZERO, self.rr),
+                            };
                             let (nurbs, domain) = if fitted {
-                                let region = cad_values::Region2 {
-                                    outer: Loop2 { segs: outer.iter().map(|(_, s, _)| *s).collect() },
-                                    holes: holes.iter().map(|h| Loop2 { segs: h.iter().map(|(_, s, _)| *s).collect() }).collect(),
-                                };
-                                let (n, d) = wall.cap_form(&region, self.rr)?;
-                                (Some(n), Some(d))
+                                let own = |l: &Loop3| Loop2 { segs: l.iter().map(|(_, s, _)| shifted(s, from)).collect() };
+                                let region = cad_values::Region2 { outer: own(&outer), holes: holes.iter().map(own).collect() };
+                                let (n, d) = wrap.cap_form(&region, rr)?;
+                                (Some(n.into()), Some(d))
                             } else {
                                 (None, None)
                             };
-                            AFace { surface: wall.cylinder(self.rr), nurbs, natural_out: true, loops, shell, domain }
+                            AFace { surface: wrap.cylinder(rr), nurbs, natural_out: true, loops, shell, domain }
                         }
                         Zone::Flat(k) => {
                             let p = self.plane(*k, self.depth)?;
@@ -351,7 +386,7 @@ impl<'a> Chain<'a> {
                 for (outer, holes) in group(traced)? {
                     let (surface, nurbs, natural_out) = match zone {
                         Zone::Wall => (selected.surface.clone(), selected.nurbs.clone(), selected.natural_out),
-                        Zone::Flat(k) => {
+                        Zone::Flat(k) | Zone::Round(k) => {
                             let f = flat_faces.get(*k).ok_or_else(|| fail("tangent plane face"))?;
                             (f.surface.clone(), f.nurbs.clone(), f.natural_out)
                         }
@@ -386,7 +421,7 @@ impl<'a> Chain<'a> {
         for (z, zone) in self.zones.iter().enumerate() {
             let (face, record_face) = match zone {
                 Zone::Wall => (selected, fi),
-                Zone::Flat(k) => (flat_faces.get(*k).ok_or_else(|| fail("tangent plane face"))?, self.flat(*k)?.face),
+                Zone::Flat(k) | Zone::Round(k) => (flat_faces.get(*k).ok_or_else(|| fail("tangent plane face"))?, self.flat(*k)?.face),
             };
             let mut runs: Vec<Run<Item>> = Vec::new();
             let mut closed: Vec<Vec<Item>> = Vec::new();
@@ -487,6 +522,7 @@ impl<'a> Chain<'a> {
                 }
             }
             Zone::Flat(k) => self.flat(k)?.x,
+            Zone::Round(k) => self.flat(k).map(|f| f.x + 0.5 * f.side * f.width)?,
         };
         let n = outer.len();
         let Some(first) = (0..n).find(|i| outer.get(*i).and_then(|u| seam_line(u.edge)).is_some()) else {
@@ -581,6 +617,14 @@ impl<'a> Chain<'a> {
             out.push(items);
         }
         Ok(out)
+    }
+}
+
+/// Segment `seg` in coordinates that start at `from` (an arc's centre is no control point of it).
+fn shifted(seg: &Seg2, from: Vec2) -> Seg2 {
+    match *seg {
+        Seg2::Arc { center, radius, start, sweep } => Seg2::Arc { center: center - from, radius, start, sweep },
+        _ => seg.map_controls(|p| p - from),
     }
 }
 

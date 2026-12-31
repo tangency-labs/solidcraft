@@ -347,7 +347,7 @@ pub(crate) fn window_layout(app: &SolveApp) -> solidcraft_ui_kit::view_layout_me
         },
         saved,
         matching_saved,
-        design: crate::i18n::tr_name(&documents::tab_name(app, &app.session)),
+        design: crate::i18n::tr_design_name(&documents::tab_name(app, &app.session)),
         window: app.view_windows.current_window(),
         native: crate::view_windows::supports_pop_out(app) && crate::view_windows::can_create(app),
         visible: visible.len(),
@@ -466,7 +466,7 @@ pub(crate) fn show_move_error(app: &mut SolveApp, reason: String) {
 /// that is not saved says so and stays; one that starts the new window leaves this one.
 fn open_new_window(app: &mut SolveApp, view: Option<&str>) {
     let _language = solidcraft_ui_text::scope(&app.preferences.language);
-    let name = crate::i18n::tr_name(&documents::tab_name(app, &app.session));
+    let name = crate::i18n::tr_design_name(&documents::tab_name(app, &app.session));
     let path = app.session.path.clone().filter(|_| !new_window::needs_save_first(app.session.path.as_deref(), app.session.is_dirty()));
     let Some(path) = path else {
         app.set_localized_status(tr!("ui.new_window.save_first", name = &name), false);
@@ -634,7 +634,7 @@ mod tests {
         open_new_window(&mut h.app, None);
         let said = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
         let language = solidcraft_ui_text::Locale::for_language("de");
-        let name = crate::i18n::tr_name(&documents::tab_name(&h.app, &h.app.session));
+        let name = crate::i18n::tr_design_name(&documents::tab_name(&h.app, &h.app.session));
         assert!(name.contains(sentence), "{name}");
         assert_eq!(said, tr!(language, "ui.new_window.save_first", name = &name));
         assert!(!said.contains(&stitch), "{said}");

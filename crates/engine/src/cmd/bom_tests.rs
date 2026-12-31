@@ -320,6 +320,160 @@ fn a_mirrored_copy_with_another_appearance_stays_as_bodies() {
     assert_eq!(summary(&run(&mut s, "assembly.bom", json!({}))), bolts_and_plates(2));
 }
 
+/// Steel plates of 60 x 40 x 8 mm: one placed part, and `P (2)` and `P (3)` made of its body by a
+/// pattern in the assembly, 100 mm apart. (#42549)
+fn three_plates() -> Session {
+    let mut s = Session::default();
+    let plate = run(&mut s, "component.create", json!({"name": "Plate"}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 8, "corner": [0, 0, 0], "body_name": "P", "operation": "new"}));
+    run(&mut s, "material.assign", json!({"bodies": ["P"], "material": "Steel"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["P"], "placements": [[plate]], "dir1": [1, 0, 0], "count1": 3, "spacing1": 100}));
+    s
+}
+
+/// A hole through `body` at `x`, `y`.
+fn drill(s: &mut Session, body: &str, x: f64, y: f64, radius: f64) {
+    run(s, "solid.cylinder", json!({"radius": radius, "height": 40, "base": [x, y, -10], "operation": "cut", "targets": [body]}));
+}
+
+/// How many of the design's one part a list counts, once the list weighs what the bodies do.
+fn counted(s: &mut Session, case: &str) -> u64 {
+    let r = run(s, "assembly.bom", json!({"mass": true}));
+    let real: f64 = s.model.state().bodies.iter().map(|b| b.volume().unwrap() * s.doc.density(&b.name) / 1000.0).sum();
+    let listed = r["total_mass_g"].as_f64().unwrap();
+    assert!((listed - real).abs() <= 1e-6 * real, "{case}: the list weighs {listed} g, the bodies {real} g: {r}");
+    assert_eq!(r["rows"].as_array().unwrap().len(), 1, "{case}: {r}");
+    r["rows"][0]["count"].as_u64().unwrap()
+}
+
+/// A copy changed after the pattern counts as one more of the part only while it has the shape of the
+/// first body, wherever it is and however it is turned; the list weighs what the bodies do. (#42549)
+#[test]
+fn a_patterned_copy_counts_while_it_has_the_shape_of_the_first() {
+    type Change = fn(&mut Session);
+    let cases: [(&str, Change, u64); 12] = [
+        ("no change", |_| {}, 3),
+        ("a hole in the second", |s| drill(s, "P (2)", 130.0, 20.0, 10.0), 1),
+        ("a hole in the first", |s| drill(s, "P", 30.0, 20.0, 10.0), 1),
+        (
+            "a round on the third",
+            |s| {
+                run(s, "solid.fillet", json!({"edges": [[200, 0, 4]], "radius": 5, "body": "P (3)"}));
+            },
+            1,
+        ),
+        ("the same hole in all", |s| [("P", 30.0), ("P (2)", 130.0), ("P (3)", 230.0)].iter().for_each(|(b, x)| drill(s, b, *x, 20.0, 10.0)), 3),
+        (
+            "a hole in all, 2 mm off in the second",
+            |s| [("P", 30.0), ("P (2)", 132.0), ("P (3)", 230.0)].iter().for_each(|(b, x)| drill(s, b, *x, 20.0, 10.0)),
+            1,
+        ),
+        (
+            "a hole of 2 mm in all, 0.1 mm off in the second",
+            |s| [("P", 10.0), ("P (2)", 110.1), ("P (3)", 210.0)].iter().for_each(|(b, x)| drill(s, b, *x, 20.0, 1.0)),
+            1,
+        ),
+        ("a cut that misses the second", |s| drill(s, "P (2)", 130.0, 60.0, 10.0), 3),
+        // The same part, turned half round.
+        (
+            "a hole at the other end of the second",
+            |s| [("P", 10.0), ("P (2)", 150.0), ("P (3)", 210.0)].iter().for_each(|(b, x)| drill(s, b, *x, 20.0, 5.0)),
+            3,
+        ),
+        (
+            "the second moved",
+            |s| {
+                run(s, "solid.move", json!({"bodies": ["P (2)"], "translate": [7, 300, 11]}));
+            },
+            3,
+        ),
+        (
+            "the second drilled as the others, then turned and moved",
+            |s| {
+                [("P", 10.0), ("P (2)", 110.0), ("P (3)", 210.0)].iter().for_each(|(b, x)| drill(s, b, *x, 12.0, 5.0));
+                run(
+                    s,
+                    "solid.move",
+                    json!({"bodies": ["P (2)"], "origin": [130, 20, 0], "axis": [0.3, 0.5, 0.8], "angle": 37, "translate": [0, 500, 90]}),
+                );
+            },
+            3,
+        ),
+        (
+            "the second moved and drilled",
+            |s| {
+                run(s, "solid.move", json!({"bodies": ["P (2)"], "translate": [0, 300, 0]}));
+                drill(s, "P (2)", 130.0, 320.0, 10.0);
+            },
+            1,
+        ),
+    ];
+    for (case, change, count) in cases {
+        let mut s = three_plates();
+        change(&mut s);
+        assert_eq!(s.model.state().bodies.len(), 3, "{case}");
+        assert_eq!(counted(&mut s, case), count, "{case}");
+    }
+}
+
+/// A design opened again counts its changed copies as it did before it was saved. (#42549)
+#[test]
+fn changed_copies_count_the_same_after_opening_the_design_again() {
+    let dir = scratch("changed-copies");
+    for (name, alike) in [("alike", true), ("one", false)] {
+        let mut s = three_plates();
+        drill(&mut s, "P (2)", 130.0, 20.0, 10.0);
+        if alike {
+            drill(&mut s, "P", 30.0, 20.0, 10.0);
+            drill(&mut s, "P (3)", 230.0, 20.0, 10.0);
+        }
+        let path = dir.join(format!("{name}.solidcraft")).display().to_string();
+        run(&mut s, "file.save", json!({"path": path}));
+        let mut back = Session::default();
+        run(&mut back, "doc.open", json!({"path": path}));
+        let count = if alike { 3 } else { 1 };
+        assert_eq!((counted(&mut s, name), counted(&mut back, name)), (count, count), "{name}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Copies nothing changed since the pattern are the first body moved: a list counts them without
+/// measuring one, however many there are. A changed one is measured, and its first body. (#42549)
+#[test]
+fn copies_left_as_they_were_made_are_not_measured() {
+    // Which of the three have been measured, in their order: P, P (2) and P (3).
+    let measured = |s: &Session| -> Vec<bool> { s.model.state().bodies.iter().map(|b| b.body.cached_measure_bits().0.is_some()).collect() };
+    let mut s = three_plates();
+    let before = measured(&s);
+    assert_eq!(run(&mut s, "assembly.bom", json!({}))["rows"][0]["count"], 3);
+    assert_eq!(measured(&s), before);
+    drill(&mut s, "P (2)", 130.0, 20.0, 10.0);
+    let before = measured(&s);
+    assert_eq!(run(&mut s, "assembly.bom", json!({}))["rows"][0]["count"], 1);
+    assert_eq!(measured(&s), [true, true, before[2]]);
+}
+
+/// A mirror image that got its own hole is not one more of the part; one drilled as the part is, is.
+/// (#42549)
+#[test]
+fn a_mirror_image_counts_while_it_has_the_shape_of_the_part() {
+    for (both, count) in [(false, 1), (true, 2)] {
+        let (mut s, bracket) = bracketed(false);
+        let mirror =
+            run(&mut s, "solid.mirror", json!({"bodies": ["Bracket"], "placements": [[bracket]], "plane": "YZ"}))["feature"].as_u64().unwrap();
+        let image = s.model.state().bodies.iter().find(|b| b.feature == mirror).unwrap().name.clone();
+        // Through the long leg at its mid-width, so the drilled bracket is still its own mirror image.
+        for (body, x) in [(image.as_str(), -40), ("Bracket", 40)].into_iter().take(if both { 2 } else { 1 }) {
+            run(&mut s, "solid.cylinder", json!({"radius": 2, "height": 20, "base": [x, 13, -5], "operation": "cut", "targets": [body]}));
+        }
+        let r = run(&mut s, "assembly.bom", json!({"mass": true}));
+        assert_eq!(summary(&r), [("BR-40".into(), "Bracket".into(), count), ("PL-100".into(), "Plate".into(), 1)], "both {both}: {r}");
+        let real: f64 = s.model.state().bodies.iter().map(|b| b.volume().unwrap() * s.doc.density(&b.name) / 1000.0).sum();
+        assert!((r["total_mass_g"].as_f64().unwrap() - real).abs() <= 1e-6 * real, "both {both}: {real} g in all: {r}");
+    }
+}
+
 #[test]
 fn equal_part_numbers_share_a_row_unless_grouped_by_definition() {
     let mut s = assembly();
@@ -588,6 +742,89 @@ fn a_part_a_configuration_switches_off_leaves_the_bill_of_materials() {
         assert_eq!((summary(&shown), &shown["show_suppressed_parts"]), (vec![plate.clone(), pins.clone()], &json!(true)), "{row}: {shown}");
         // The hinge places the pin, so it is a row of its own in the first level either way.
         assert_eq!(summary(&run(&mut s, "assembly.bom", json!({"levels": "top"})))[1], (String::new(), "Hinge".into(), 2), "{row}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #41614: a part made from a body drawn outside it leaves the lists when a row suppresses the
+/// feature that makes the body: the transfer passes with a note instead of failing, the other
+/// bodies it moves are still moved, and the other row, or the saved file, brings the part back.
+#[test]
+fn a_part_made_from_a_switched_off_body_leaves_the_bill_of_materials() {
+    let dir = scratch("switched-off-moved");
+    for command in ["component.from_bodies", "component.move_bodies"] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Base"}));
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "Cover", "name": "Cover box", "operation": "new"}),
+        );
+        if command == "component.from_bodies" {
+            run(&mut s, command, json!({"bodies": ["Base", "Cover"]}));
+        } else {
+            run(&mut s, "component.create", json!({"name": "Base", "activate": false}));
+            run(&mut s, "component.create", json!({"name": "Cover", "activate": false}));
+            run(&mut s, command, json!({"bodies": ["Base"], "component": "Base"}));
+            run(&mut s, command, json!({"bodies": ["Cover"], "component": "Cover"}));
+        }
+        run(&mut s, "config.configure", json!({"features": ["Cover box"]}));
+        run(&mut s, "config.row", json!({"name": "Open", "values": {"suppress:Cover box": true}}));
+        let listed = |s: &mut Session, show: bool| -> Vec<String> {
+            summary(&run(s, "assembly.bom", json!({"show_suppressed_parts": show}))).into_iter().map(|(_, part, _)| part).collect()
+        };
+        let problems = |s: &mut Session| -> Vec<(bool, String)> {
+            s.model.results.iter().flat_map(|r| [r.error.clone().map(|e| (true, e)), r.warning.clone().map(|w| (false, w))]).flatten().collect()
+        };
+
+        run(&mut s, "config.activate", json!({"row": "Open"}));
+        assert_eq!(listed(&mut s, false), ["Base"], "{command}");
+        assert_eq!(listed(&mut s, true), ["Base", "Cover"], "{command}");
+        assert_eq!(problems(&mut s), [(false, "`Cover` is left out: the feature that makes it is suppressed".to_string())], "{command}");
+
+        let path = dir.join("open.sc");
+        run(&mut s, "file.save", json!({"path": path}));
+        let mut back = Session::default();
+        run(&mut back, "doc.open", json!({"path": path}));
+        assert_eq!(listed(&mut back, false), ["Base"], "{command}");
+
+        run(&mut back, "config.activate", json!({"row": "Default"}));
+        assert_eq!(listed(&mut back, false), ["Base", "Cover"], "{command}");
+        assert_eq!(problems(&mut back), [], "{command}");
+    }
+
+    // Two bodies moved by one feature into one part: the one that is left stays, and so does the part.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Base"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 5, "width": 5, "height": 5, "corner": [20, 0, 0], "body_name": "Lid", "name": "Lid box", "operation": "new"}),
+    );
+    run(&mut s, "component.create", json!({"name": "Both", "activate": false}));
+    run(&mut s, "component.move_bodies", json!({"bodies": ["Lid", "Base"], "component": "Both"}));
+    run(&mut s, "timeline.suppress", json!({"features": ["Lid box"], "suppressed": true}));
+    assert_eq!(summary(&run(&mut s, "assembly.bom", json!({}))), [(String::new(), "Both".to_string(), 1)]);
+    let state = s.model.state();
+    let both = s.doc.find_component("Both").unwrap();
+    assert_eq!(state.bodies.iter().zip(s.doc.model_body_components(&state)).map(|(b, c)| (b.name.as_str(), c)).collect::<Vec<_>>(), [("Base", both)]);
+
+    // The material a cut keeps and a renamed piece of a join are named apart from a feature's own bodies.
+    let slot = json!({"length": 1, "width": 30, "height": 30, "corner": [6, -10, -10], "operation": "cut", "targets": ["Bar"], "name": "Second", "keep_removed": true});
+    let block = json!({"length": 8, "width": 10, "height": 10, "corner": [20, 10, 0], "operation": "join", "targets": ["Bar"], "name": "Second"});
+    for (second, body) in [(slot, "Body1"), (block, "Bar (1)")] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "body_name": "Bar"}));
+        run(&mut s, "solid.box", second);
+        run(&mut s, "component.create", json!({"name": "Lug", "activate": false}));
+        run(&mut s, "body.rename", json!({"body": body, "name": "Piece"}));
+        run(&mut s, "component.move_bodies", json!({"bodies": ["Piece"], "component": "Lug"}));
+        let parts = |s: &mut Session| summary(&run(s, "assembly.bom", json!({}))).into_iter().map(|(_, part, _)| part).collect::<Vec<_>>();
+        assert!(parts(&mut s).contains(&"Lug".to_string()), "{body}: {:?}", parts(&mut s));
+        run(&mut s, "timeline.suppress", json!({"features": ["Second"], "suppressed": true}));
+        let said: Vec<_> = s.model.results.iter().flat_map(|r| [r.error.clone(), r.warning.clone()]).flatten().collect();
+        assert_eq!(said, ["`Piece` is left out: the feature that makes it is suppressed"], "{body}");
+        assert!(!parts(&mut s).contains(&"Lug".to_string()), "{body}: {:?}", parts(&mut s));
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
