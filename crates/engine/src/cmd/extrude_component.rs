@@ -141,6 +141,7 @@ pub(super) fn apply(trial: &mut Session, id: u64, change: &Change, left_frame: O
                 feature.started_component = component;
                 feature.profile_frame = frame;
             }
+            super::features::keep_profile_places(trial, id);
             same_model(trial, before, id, cmd, "into a new component")
         }
         Change::Leave { from, to } => {
@@ -158,6 +159,7 @@ pub(super) fn apply(trial: &mut Session, id: u64, change: &Change, left_frame: O
                 feature.started_component = 0;
                 feature.profile_frame = left_frame;
             }
+            super::features::keep_profile_places(trial, id);
             remove_if_unused(trial, *from)?;
             // Join, Cut and Intersect change the model on purpose; New Body must not.
             if new_body { same_model(trial, before, id, cmd, "out of its component") } else { Ok(()) }

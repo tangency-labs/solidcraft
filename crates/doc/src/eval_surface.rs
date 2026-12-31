@@ -2323,11 +2323,11 @@ fn sheet_from(
     extent: &crate::Extent,
 ) -> Result<f64> {
     let regions: Vec<Region2> = chains.iter().map(|c| Region2 { outer: cad_values::Loop2 { segs: c.clone() }, holes: Vec::new() }).collect();
-    let tst = state_in_frame_pinned_to(doc, st, f.component, &extent.picked_placements)?;
+    let tst = super::object_state(doc, st, f, &extent.picked_placements)?;
     // The face names follow `face_points`: To, then From.
     let name = f.face_names.get(usize::from(extent.named_picks()[0])).map(String::as_str);
     let ctx = crate::construct::Ctx { doc, vals, st: &tst, depth: 0, component: f.component };
-    let from = from_object(&ctx, name, extent, &ss.plane, profiles_middle(&ss.plane, &regions), &regions)?;
+    let from = from_object(&ctx, f, name, extent, &ss.plane, profiles_middle(&ss.plane, &regions), &regions)?;
     if from.slanted.is_some() {
         return Err(DocError::Invalid(
             "not supported yet: a surface extrude from a face or plane at a slant to the sketch; pick one parallel to the sketch or a point".into(),
@@ -2366,7 +2366,7 @@ fn sheet_to_object(
     let plane = &ss.plane;
     let n = plane.normal();
     // The target is measured where it stood when it was picked, as a solid extrude's is.
-    let tst = state_in_frame_pinned_to(doc, st, f.component, &extent.picked_placements)?;
+    let tst = super::object_state(doc, st, f, &extent.picked_placements)?;
     let face =
         object_face_at_level(&tst, f.face_names.first().map(String::as_str), to, plane).filter(|face| !on_edge_without_cap(&tst, *face, to, n));
     let to_offset = extent.to_offset.as_deref().map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or(0.0);
@@ -2458,7 +2458,7 @@ fn sheet_to_next(
     let toward = if extent.direction == crate::Direction::Negative { -1.0 } else { 1.0 };
     // The bodies as this feature's component sees them, as To Object measures its target. A
     // component's envelope only stands in for its contents: it stops nothing.
-    let tst = state_in_frame_pinned_to(doc, st, f.component, &extent.picked_placements)?;
+    let tst = super::object_state(doc, st, f, &extent.picked_placements)?;
     let bodies: Vec<&kernel::Body> = super::to_next_bodies(&tst).into_iter().filter_map(|i| tst.bodies.get(i)).map(|b| &b.body).collect();
     if bodies.is_empty() {
         return Err(DocError::Invalid("a surface extrude To Next needs a body in its way, and the model has none".into()));

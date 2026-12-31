@@ -3762,6 +3762,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         let st = s.model.state_before(id);
         nf.profile_frame = solidcraft_doc::fill_frame_after_edit(&s.placed_document(), &st, &f, &nf.kind)
             .unwrap_or_else(|| super::features::cross_component_profile_frame_for(s, nf.component, &nf.kind, &st));
+        nf.profile_places = solidcraft_doc::profile_places(&s.placed_document(), &nf);
     }
     super::split_picks::after_edit(s, &f, &mut nf);
     edit_pattern_names(s, &f, &mut nf, set.get("body_names").is_some());
@@ -8089,7 +8090,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some((_, removed)) = &cap_names {
         trial.doc_mut().reserved_body_names.extend(removed.iter().cloned());
     }
-    let left_frame = new.profile_frame;
+    let (left_frame, left_places) = (new.profile_frame, new.profile_places.clone());
     let new_cuts = solidcraft_doc::keeps_removed_material(&new.kind);
     let copy_sources = super::features::copy_sources_of(s, Some(id), &new.kind);
     let previous_copy_sources: std::collections::HashMap<String, String> = if copy_sources.is_some() {
@@ -8147,6 +8148,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         if !old.kind.same_frame_inputs(&new.kind) {
             slot.profile_frame =
                 solidcraft_doc::fill_frame_after_edit(&s.placed_document(), &s.model.state_before(id), &old, &new.kind).unwrap_or(new.profile_frame);
+            slot.profile_places = left_places;
         }
         // A frame member names its members by their lines and pairs from now on (pinned above).
         if matches!(new.kind, FeatureKind::FrameMember { .. }) {

@@ -7533,6 +7533,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         requested_kept_names: _,
         split_names,
         profile_frame,
+        profile_places,
         added_by_open,
         plate_face_history,
         network_face_history,
@@ -7589,6 +7590,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *kept_names == b.kept_names
         && *split_names == b.split_names
         && *profile_frame == b.profile_frame
+        && *profile_places == b.profile_places
         && *added_by_open == b.added_by_open
         && *plate_face_history == b.plate_face_history
         && *network_face_history == b.network_face_history
@@ -12339,6 +12341,18 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                 FeatureKind::Extrude { extent, .. } | FeatureKind::SurfaceExtrude { extent, .. } => &extent.picked_placements,
                 _ => &[],
             };
+            // Once its component has moved, an end is read from where that stood when the feature was
+            // made (#12040): where it stands now in each component that holds it counts too.
+            if (picked_pins.is_empty() || object_names.iter().flatten().any(String::is_empty)) && moved_from_profile(doc, f).is_some() {
+                for holder in doc.component_ancestors(f.component).into_iter().skip(1) {
+                    ("ends beside the captured profile", holder).hash(&mut h);
+                    hash_placement(&doc.component_transform_in(f.component, holder), &mut h);
+                }
+                for place in &f.profile_places {
+                    place.component.hash(&mut h);
+                    hash_placement(&place.placement, &mut h);
+                }
+            }
             has_captured_anchor |=
                 hash_object_faces_pinned(doc, f.component, st, object_names.as_deref(), picked_pins, &mut reads, components, &mut h);
             if drawn_tools_change_bodies(kind) {
@@ -27034,8 +27048,9 @@ fn revolve_plane_holds_axis((origin, axis): (Vec3, Vec3), target: &Plane) -> boo
 /// Those of finding the plane, the profile and the axis.
 pub fn revolve_to_plane_point(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Result<Option<Vec3>> {
     let FeatureKind::Revolve { sketch, profiles, axis, convention, to_ref: Some(r), .. } = &f.kind else { return Ok(None) };
-    let tst = state_in_frame(doc, st, f.component)?;
-    let crate::construct::ObjectAt::Plane(target) = revolve_to_at(doc, vals, (st, &tst), f.component, r)? else { return Ok(None) };
+    let tst = object_state(doc, st, f, &[])?;
+    let at = object_beside_profile(doc, f, r, revolve_to_at(doc, vals, (st, &tst), f.component, r)?)?;
+    let crate::construct::ObjectAt::Plane(target) = at else { return Ok(None) };
     let (ss, regions, o, d) = revolve_profile(doc, vals, st, f, *sketch, profiles, axis)?;
     let turn_axis = (ss.plane.to_world(o), ss.plane.dir_to_world(d));
     if !revolve_plane_holds_axis(turn_axis, &target) {
@@ -27999,7 +28014,7 @@ fn feature_tools_with_constructor(
             // model is seen from there: a target in another, moved component where it is shown.
             let n = ss.plane.normal();
             let tst = if extent.to.is_some() || extent.from.is_some() || extent.to2.is_some() || extent.to_next {
-                state_in_frame_pinned_to(doc, st, f.component, &extent.picked_placements)?
+                object_state(doc, st, f, &extent.picked_placements)?
             } else {
                 std::borrow::Cow::Borrowed(st)
             };
@@ -28060,9 +28075,9 @@ fn feature_tools_with_constructor(
             // To / From Object on a construction plane or point is found where it is now (#8527):
             // its point stands for the level through it, and a slanted plane for the end itself.
             let ctx = crate::construct::Ctx { doc, vals, st: &tst, depth: 0, component: f.component };
-            let to_at = extent.to_ref.as_ref().map(|r| reference_end(&ctx, r, &ss.plane, centre, &regions)).transpose()?;
+            let to_at = extent.to_ref.as_ref().map(|r| reference_end(&ctx, f, r, &ss.plane, centre, &regions)).transpose()?;
             let FromObject { level: from, face: from_face, slanted: slanted_from } =
-                from_object(&ctx, from_name, extent, &ss.plane, centre, &regions)?;
+                from_object(&ctx, f, from_name, extent, &ss.plane, centre, &regions)?;
             // A design kept on the level start with To Object still says why it starts at the
             // level: one saved before From + To on flat faces ran between them, or before format
             // 58, when every From started at the level.
@@ -28282,7 +28297,7 @@ fn feature_tools_with_constructor(
                     let h = match &extent.to2_ref {
                         // A construction plane or point is found where it is now (#8527), as for the
                         // first side. It has no face, so no body joins for it.
-                        Some(r) => match reference_end(&ctx, r, &ss.plane, centre, &regions)? {
+                        Some(r) => match reference_end(&ctx, f, r, &ss.plane, centre, &regions)? {
                             ReferenceEnd::Level(h) => h,
                             ReferenceEnd::Slanted(_) => {
                                 return Err(DocError::Invalid(
@@ -29090,7 +29105,7 @@ fn feature_tools_with_constructor(
             // To Object, on a point or a reference, is in this feature's component frame: the
             // model as seen from there.
             let to_object = to.is_some() || to_ref.is_some();
-            let tst = if to_object { state_in_frame(doc, st, f.component)? } else { std::borrow::Cow::Borrowed(st) };
+            let tst = if to_object { object_state(doc, st, f, &[])? } else { std::borrow::Cow::Borrowed(st) };
             let angles = if to_object {
                 (0.0, None)
             } else {
@@ -29098,7 +29113,7 @@ fn feature_tools_with_constructor(
             };
             // To Object on a construction plane or point is found where it is now (#8527).
             let to_at = match (to_ref, to) {
-                (Some(r), _) => Some(revolve_to_at(doc, vals, (st, &tst), f.component, r)?),
+                (Some(r), _) => Some(object_beside_profile(doc, f, r, revolve_to_at(doc, vals, (st, &tst), f.component, r)?)?),
                 (None, Some(p)) => Some(crate::construct::ObjectAt::Point(Vec3::from(*p))),
                 (None, None) => None,
             };
@@ -30281,6 +30296,150 @@ fn profile_in_frame(doc: &Document, sketch: &SolvedSketch, consumer: u64) -> Res
         crate::mat_inverse(&doc.component_transform(consumer)).ok_or_else(|| DocError::Invalid("profile consumer frame is invalid".into()))?;
     let relative = crate::mat_mul(&inverse, &doc.component_transform(owner));
     profile_with_transform(sketch, &relative)
+}
+
+/// Where the component of extrude or revolve `f` stood, in the world, for the profile it captured
+/// ([`Feature::profile_frame`]), when it has moved since. `None` when it stands there still, and
+/// for a feature that captured no frame or whose sketch is its own component's.
+fn moved_from_profile(doc: &Document, f: &Feature) -> Option<Mat> {
+    let captured = f.profile_frame.filter(crate::is_placement)?;
+    let owner = doc.feature(f.kind.constructor_profile_sketch()?)?.component;
+    if owner == f.component {
+        return None;
+    }
+    let ancestor = doc.common_ancestor(f.component, owner);
+    let now = doc.component_transform_in(f.component, ancestor);
+    let moved = now.iter().flatten().zip(captured.iter().flatten()).any(|(a, b)| (a - b).abs() > 1e-9);
+    moved.then(|| crate::mat_mul(&doc.component_transform(ancestor), &captured))
+}
+
+/// Where the component of extrude or revolve `f` stood beside its profile, in each component that
+/// holds it, for [`Feature::profile_places`]: from the nearest up to the one that holds the
+/// sketch's component too. Empty for a feature that needs none, or one that has moved since its
+/// frame was captured. `doc` has the placements as shown.
+pub fn profile_places(doc: &Document, f: &Feature) -> Vec<crate::PickedPlacement> {
+    if !matches!(f.kind, FeatureKind::Extrude { .. } | FeatureKind::Revolve { .. } | FeatureKind::SurfaceExtrude { .. }) {
+        return Vec::new();
+    }
+    let Some(ancestor) = profile_ancestor(doc, f).filter(|_| f.profile_frame.is_some() && moved_from_profile(doc, f).is_none()) else {
+        return Vec::new();
+    };
+    let mut places = Vec::new();
+    for holder in doc.component_ancestors(f.component).into_iter().skip(1) {
+        places.push(crate::PickedPlacement { component: holder, placement: doc.component_transform_in(f.component, holder) });
+        if holder == ancestor {
+            break;
+        }
+    }
+    if places.len() < 2 { Vec::new() } else { places }
+}
+
+/// The nearest component that holds both `f`'s own and that of the sketch it is drawn on.
+fn profile_ancestor(doc: &Document, f: &Feature) -> Option<u64> {
+    let owner = doc.feature(f.kind.constructor_profile_sketch()?)?.component;
+    Some(doc.common_ancestor(f.component, owner))
+}
+
+/// Where the component of `f`, moved since it was made, is read from for an end in a part that one
+/// of the components holding it also holds, below the one that holds the sketch too: that
+/// component, and where `f`'s own stood in it ([`Feature::profile_places`]) on where it stands now.
+/// The two parts can be moved together there, so without the kept places an end is read from where
+/// `f`'s component stands now (#12040).
+fn shared_frames(doc: &Document, f: &Feature) -> Vec<(u64, Mat)> {
+    let Some(ancestor) = profile_ancestor(doc, f) else { return Vec::new() };
+    let close = |a: &Mat, b: &Mat| a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| (a - b).abs() <= 1e-9);
+    let kept = f.profile_places.last().is_some_and(|p| p.component == ancestor && f.profile_frame.is_some_and(|m| close(&m, &p.placement)));
+    let live = doc.component_transform(f.component);
+    doc.component_ancestors(f.component)
+        .into_iter()
+        .skip(1)
+        .take_while(|holder| *holder != ancestor)
+        .map(|holder| {
+            let place = f.profile_places.iter().find(|p| kept && p.component == holder);
+            (holder, place.map_or(live, |p| crate::mat_mul(&doc.component_transform(holder), &p.placement)))
+        })
+        .collect()
+}
+
+/// Where the parts are that an assembly holds together with extrude or revolve `f`'s component, as
+/// `f` reads its ends in them ([`shared_frames`]).
+fn placed_in_shared(doc: &Document, f: &Feature) -> Result<Vec<crate::PickedPlacement>> {
+    let frames = shared_frames(doc, f);
+    let Some((top, _)) = frames.last() else { return Ok(Vec::new()) };
+    let mut inverses = std::collections::HashMap::new();
+    for (holder, frame) in &frames {
+        let inverse = crate::mat_inverse(frame).ok_or_else(|| DocError::Invalid("the feature's component frame is invalid".into()))?;
+        inverses.insert(*holder, inverse);
+    }
+    // Every part that is held, at its first placement.
+    let mut held: std::collections::HashMap<u64, Vec<&crate::Occurrence>> = std::collections::HashMap::new();
+    let mut known = std::collections::HashSet::from([*top]);
+    for o in &doc.occurrences {
+        if known.insert(o.component) {
+            held.entry(o.parent).or_default().push(o);
+        }
+    }
+    // Each with where it stands and the nearest holder it shares with `f`'s component. What that
+    // component holds itself stays in place in it, as it is read without an entry here.
+    let mut placed = Vec::new();
+    let mut open = vec![(*top, doc.component_transform(*top), *top)];
+    let live = crate::mat_inverse(&doc.component_transform(f.component))
+        .ok_or_else(|| DocError::Invalid("the feature's component frame is invalid".into()))?;
+    while let Some((component, at, shared)) = open.pop() {
+        let shared = if component == f.component || inverses.contains_key(&component) { component } else { shared };
+        if component != f.component {
+            let inverse = inverses.get(&shared).unwrap_or(&live);
+            placed.push(crate::PickedPlacement { component, placement: crate::mat_mul(inverse, &at) });
+        }
+        for o in held.remove(&component).unwrap_or_default() {
+            open.push((o.component, crate::mat_mul(&at, &o.transform), shared));
+        }
+    }
+    Ok(placed)
+}
+
+/// The model the To / From Object picks of `f` are found in, as its component sees it. The body it
+/// builds moves whole with the component, so its ends are read from the same place as its profile,
+/// where the component stood when it was made (#12040): beside the sketch's component, and in each
+/// assembly that holds it with the target's ([`shared_frames`]). `pins` are the placements kept with
+/// the picks; they win.
+pub(crate) fn object_state<'a>(
+    doc: &Document,
+    st: &'a ModelState,
+    f: &Feature,
+    pins: &[crate::PickedPlacement],
+) -> Result<std::borrow::Cow<'a, ModelState>> {
+    let Some(from) = moved_from_profile(doc, f) else { return state_in_frame_pinned_to(doc, st, f.component, pins) };
+    let pins: Vec<_> = pins.iter().cloned().chain(placed_in_shared(doc, f)?).collect();
+    state_in_frame_pinned(doc, st, f.component, from, &pins)
+}
+
+/// `at`, where the reference `r` of `f` is as its component stands now, as seen from where the
+/// component stood beside its profile ([`object_state`]). Only a construction plane or point of
+/// another component is moved: a sketch point is read in [`object_state`], and the rest is in the
+/// feature's own frame.
+fn object_beside_profile(doc: &Document, f: &Feature, r: &crate::ObjectRef, at: crate::construct::ObjectAt) -> Result<crate::construct::ObjectAt> {
+    use crate::construct::{GeoRef, ObjectAt};
+    let Some(from) = moved_from_profile(doc, f) else { return Ok(at) };
+    let owner = match &r.0 {
+        GeoRef::Plane { plane } => crate::frame_source::plane_source(doc, plane).map(|s| s.component),
+        GeoRef::ConstructPoint { feature } => doc.feature(feature.0).map(|c| c.component),
+        _ => None,
+    };
+    let Some(owner) = owner.filter(|owner| *owner != f.component) else { return Ok(at) };
+    let shared = doc.common_ancestor(owner, f.component);
+    let from = match shared_frames(doc, f).into_iter().find(|(holder, _)| *holder == shared) {
+        Some((_, frame)) => frame,
+        // A part `f`'s own component holds moves with it.
+        None if shared == f.component => return Ok(at),
+        None => from,
+    };
+    let singular = || DocError::Invalid("the feature's component frame is invalid".into());
+    let m = crate::mat_mul(&crate::mat_inverse(&from).ok_or_else(singular)?, &doc.component_transform(f.component));
+    Ok(match at {
+        ObjectAt::Point(p) => ObjectAt::Point(crate::apply_point(&m, p)),
+        ObjectAt::Plane(p) => ObjectAt::Plane(placed_plane(&m, &p)?),
+    })
 }
 
 /// The frames a feature reads the geometry of other components through: the frame it captured
@@ -35647,8 +35806,16 @@ fn named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state: &Mod
         FeatureKind::Hole { position, at: at @ Some(_), .. } => hole_position(vals, position, at).ok(),
         _ => None,
     };
-    let fst = face_point_state(doc, state, &f.kind, f.component)?;
-    let normal = extrude_normal(doc, state, &f.kind, f.component);
+    // An end's face is found in the frame its end is then read from (`object_state`): one found from
+    // where a moved component stands now would leave the pick beside the face (#12040).
+    let (fst, normal) = match &f.kind {
+        FeatureKind::Extrude { sketch, extent, .. } => {
+            let profile = state.sketch(sketch.0).and_then(|ss| constructor_profile_in_frame(doc, ss, f).ok());
+            (object_state(doc, state, f, &extent.picked_placements)?, profile.map(|ss| ss.plane.normal()))
+        }
+        FeatureKind::Revolve { .. } => (object_state(doc, state, f, &[])?, None),
+        _ => (face_point_state(doc, state, &f.kind, f.component)?, None),
+    };
     // An Offset Faces list that picked every piece of a split face saved the face's own name
     // (`name_whole_split_faces`): that pick stands for every piece the face has now. A list saved
     // before that (`piece_face_names`), or the plain way, keeps meaning the one piece it found.
@@ -41408,8 +41575,15 @@ impl ReferenceEnd {
 /// [`ReferenceEnd`] of `r` for profiles `regions` around `centre` on `plane` (#8527). A plane
 /// that keeps one level over the profiles is parallel to the sketch. A plane the extrusion runs
 /// along never meets the profiles, so it is refused.
-fn reference_end(ctx: &crate::construct::Ctx, r: &crate::ObjectRef, plane: &Plane, centre: Vec3, regions: &[Region2]) -> Result<ReferenceEnd> {
-    Ok(match crate::construct::object_at(ctx, r)? {
+fn reference_end(
+    ctx: &crate::construct::Ctx,
+    f: &Feature,
+    r: &crate::ObjectRef,
+    plane: &Plane,
+    centre: Vec3,
+    regions: &[Region2],
+) -> Result<ReferenceEnd> {
+    Ok(match object_beside_profile(ctx.doc, f, r, crate::construct::object_at(ctx, r)?)? {
         crate::construct::ObjectAt::Point(q) => ReferenceEnd::Level(level_along(plane, q)),
         crate::construct::ObjectAt::Plane(pl) => {
             let Ok(level) = level_on(plane, centre, &pl) else {
@@ -41445,13 +41619,14 @@ struct FromObject {
 /// `ctx.st` seen from the feature's component; `name` is the stored name of the picked face.
 fn from_object(
     ctx: &crate::construct::Ctx,
+    f: &Feature,
     name: Option<&str>,
     extent: &crate::Extent,
     plane: &Plane,
     centre: Vec3,
     regions: &[Region2],
 ) -> Result<FromObject> {
-    let at = extent.from_ref.as_ref().map(|r| reference_end(ctx, r, plane, centre, regions)).transpose()?;
+    let at = extent.from_ref.as_ref().map(|r| reference_end(ctx, f, r, plane, centre, regions)).transpose()?;
     let face = extent.from.filter(|_| extent.from_ref.is_none()).and_then(|p| object_face_at_level(ctx.st, name, p.0, plane));
     let level = match (&at, extent.from) {
         (Some(ReferenceEnd::Level(h)), _) => *h,
