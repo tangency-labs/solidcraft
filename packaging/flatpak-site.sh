@@ -26,8 +26,10 @@ fi
 published="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" \
   --jq 'select(.draft == false and .published_at != null) | .tag_name')"
 test "$published" = "$tag"
-test -s "$site/index.html"
-test -s "$site/app/index.html"
+if [ "${FLATPAK_STANDALONE:-0}" != "1" ]; then
+  test -s "$site/index.html"
+  test -s "$site/app/index.html"
+fi
 
 version="${tag#v}"
 bundles="$(mktemp -d)"

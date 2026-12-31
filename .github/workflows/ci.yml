@@ -277,7 +277,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          # Commits and trees without historical blobs: Select checks diffs trees and reads only the
+          # few blobs changed by the diff (fetched on demand), matching kernel-rig.yml's plan job.
+          # Schedule and workflow_dispatch need no history at all.
+          fetch-depth: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '1' || '0' }}
+          filter: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '' || 'blob:none' }}
       - id: paths
         name: Detect code and CI changes
         env:
@@ -864,16 +868,17 @@ jobs:
           elif [ "$solidcore_caches" = true ]; then
             solidcore_checks='["fmt and clippy", "kernel rig", "wasm"]'
           fi
-          # What Native Linux tests runs. The clients' tests, the naming corpus and the STEP export test
-          # are part of that job: with one of them there is something to test.
+          # What Native Linux tests runs. The clients' tests, reference tests, doc tests, the naming
+          # corpus and the STEP export test are part of that job: with one of them there is something
+          # to test.
           test_full=$full
           test_packages=$packages
           test_nothing=false
           if [ "$EVENT_NAME" = pull_request ]; then
             test_full=false
             test_packages=$own_tests
-            case "$test_packages$test_extra${naming_designs:-} $python $typescript ${naming_corpus:-false} ${step_export:-false}" in
-              " false false false false") test_nothing=true ;;
+            case "$test_packages$test_extra${naming_designs:-} $python $typescript $oracle $doctests ${naming_corpus:-false} ${step_export:-false}" in
+              " false false false false false false") test_nothing=true ;;
             esac
           fi
           {
@@ -959,104 +964,26 @@ jobs:
         with:
           key: repo-checks
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' }}
-      - name: Format
-        run: cargo fmt --all -- --check
-      # Here too, not only in SolidCore's lint: a push says so, and no full run starts with it.
-      - name: Format (solidcore)
-        run: cd solidcore && cargo fmt --all --check
-      - name: Asset attribution
-        run: cargo xtask assets
-      - name: UI icon standards and review tool
-        run: cargo xtask icons
-      - name: Licences
-        run: cargo xtask licences --check
-      - name: Package includes
-        run: |
-          cargo xtask package-includes
-          cargo test -p xtask package_includes --locked
-      - name: Dependency layers
-        run: cargo xtask layers
-      - name: Universal UI containers
-        run: |
-          cargo xtask ui-containers
-          cargo test -p xtask ui_containers --locked
-          cargo xtask ui-modules
-          cargo test -p xtask ui_modules --locked
-      - name: Sorted lists
-        run: cargo xtask lists
-      # New UI text must reach every complete catalog; report it here, before review (#8542).
-      # Catalog coverage only: the command labels need the app's command table, which this job
-      # never builds (a release build of the CLI took 9-15 minutes). The `tests` job checks them
-      # against the CLI it builds anyway.
-      - name: Translations in the complete catalogs
-        run: cargo xtask i18n --check --no-registry
-      - name: Model decisions use exact geometry, not meshes
-        run: |
-          cargo xtask mesh-decisions
-          cargo test -p xtask mesh_decisions --locked
-      - name: Apps compute no geometry
-        run: |
-          cargo xtask app-geometry
-          cargo test -p xtask app_geometry --locked
-      - name: Engine files go through the shared file rules
-        run: |
-          cargo xtask raw-files
-          cargo test -p xtask raw_files --locked
-      - name: Maths is not copied out of SolidCore
-        run: |
-          cargo xtask maths-copies
-          cargo test -p xtask maths_copies --locked
-      # #20255: new code reads UI text with `tr!`; branches opened before it only warn.
-      - name: UI text is read by checked ids
-        run: |
-          cargo xtask ui-text-ids
-          cargo test -p xtask ui_text_ids --locked
-      - name: Agent router and skills cite real files
-        run: |
-          cargo xtask skills
-          cargo test -p xtask skills --locked
-      - name: Design format pending changes
-        run: bash scripts/test-format-pending.sh
-      - name: Kernel result pending changes
-        run: bash scripts/test-result-versions-pending.sh
+      # Covers both the root workspace and solidcore in parallel across available cores, and builds
+      # the xtask binary once so the parallel repository checks below reuse it without cargo lock
+      # contention.
+      - name: Format (workspace and solidcore)
+        run: cargo xtask fmt --check
+      - name: Repository checks
+        run: python3 -I scripts/ci/run_repo_checks.py --phase xtask
+      - name: xtask self-tests
+        run: >-
+          cargo test -p xtask --locked --
+          package_includes ui_containers ui_modules mesh_decisions app_geometry
+          raw_files maths_copies ui_text_ids skills rustfmt
       - name: Web app offline use and updates (headless Chrome)
         # Not blocking while #14591 is open: the check "the open v3 page was given another build's
         # file after the update" fails in about one queue batch in a few, with no PR to blame. A
         # failure is reported as a warning (and still printed in this step's log), not as a failure.
         run: |
           cargo xtask web-offline-test || echo "::warning title=Web app offline test failed (non-blocking, #14591)::cargo xtask web-offline-test failed; see this step's log. Tracked in #14591."
-      - name: Affected-package selection self-test
-        run: python3 -I scripts/ci/test_affected.py
-      - name: Windows shader job selection self-test
-        run: python3 -I scripts/ci/test_windows_shaders.py
-      - name: Build disk file times self-test
-        run: python3 -I scripts/ci/test_warm_target.py
-      - name: Merge onto main self-test
-        run: python3 -I scripts/ci/test_merge_main.py
-      - name: Merge-of-main detection self-test
-        run: python3 -I scripts/ci/test_main_merge.py
-      - name: SolidCore result check self-test
-        run: python3 -I scripts/ci/test_solidcore_result.py
-      - name: Early start of the tests
-        run: python3 -I scripts/ci/test_early_tests.py
-      - name: Release version PR detection self-test
-        run: python3 -I scripts/ci/test_release_pr.py
-      - name: macOS change detection self-test
-        run: python3 -I scripts/ci/test_names_macos.py
-      - name: SolidCore publish-list self-test
-        run: python3 -I scripts/ci/test_solidcore_publish.py
-      # Static acceptance recipes are checked on every non-draft CI run; tests/fixtures
-      # are introduced by separate Drawing PRs, so run each validator when present.
-      - name: Drawing acceptance fixture contracts
-        run: |
-          if test -f tests/fixtures/w23a-drawing-updates/validate.py; then
-            python3 -I tests/fixtures/w23a-drawing-updates/validate.py
-          fi
-          if test -f tests/fixtures/w23-assembly-sheet/validate.py; then
-            python3 -I tests/fixtures/w23-assembly-sheet/validate.py
-          fi
-      - name: Claim, triage and PR-check bot tests
-        run: node --test scripts/claim/*.test.js scripts/triage/*.test.js scripts/pr-checks/*.test.js
+      - name: CI, format-version, drawing-fixture and bot self-tests
+        run: python3 -I scripts/ci/run_repo_checks.py --phase scripts
 
   # `checks` for every run but a pull request's (see there). Not on a push to main the merge queue
   # (or a batch) already tested and passed: nothing changed.
@@ -1173,17 +1100,58 @@ jobs:
             scope=(); for p in $PACKAGES; do scope+=(-p "$p"); done
           fi
           cargo clippy "${scope[@]}" --all-targets --profile ci --locked -- -D warnings
-      # docs/design/kernel-layer.md §3, the acceptance test: `cargo xtask kernel-stub` builds every
-      # composition root with the stub kernel and without solidcore, and checks that the tests of
-      # the crates between them and the router reach no solidcore crate without their defaults. The
-      # cargo check after it compiles, with the stub kernel, the tests of the crates whose tests
-      # build without solidcore (the stub kernel's twins stand in for what they call). One more
-      # cargo pass in this job, on the same warm target/ disk (main's run seals the stub build's
-      # artifacts
-      # with the rest). About 2 minutes warm; about 9 more on a cold disk, which the job's timeout
-      # (40, was 30) allows for. A pull request runs only the last pass, which compiles both roots and
-      # every test: `cargo xtask kernel-stub` runs in the batch that lands it (every batch that reaches
-      # code runs this job), on main and in the nightly.
+      - name: Seal the build directory
+        if: success() && github.ref == 'refs/heads/main'
+        run: python3 -I scripts/ci/warm_target.py seal --target target
+
+  clippy-queue:
+    name: Native Linux Clippy (queue and main)
+    needs: changes
+    if: github.event_name != 'pull_request' && (needs.changes.outputs.native == 'true' || needs.changes.outputs.warm == 'true')
+    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-8vcpu-ubuntu-2404' }}
+    timeout-minutes: ${{ vars.CI_RUNNER && 90 || 40 }}
+    steps: *clippy-steps
+
+  # docs/design/kernel-layer.md §3, the acceptance test: `cargo xtask kernel-stub` builds every
+  # composition root with the stub kernel and without solidcore, and checks that the tests of
+  # the crates between them and the router reach no solidcore crate without their defaults. The
+  # cargo check after it compiles, with the stub kernel, the tests of the crates whose tests
+  # build without solidcore (the stub kernel's twins stand in for what they call). Runs in
+  # parallel with `clippy` / `clippy-queue` on its own warm target/ disk so the two disjoint
+  # feature builds never serialize on the merge-batch critical path.
+  kernel-stub:
+    name: Stub kernel build
+    needs: changes
+    if: github.event_name == 'pull_request' && needs.changes.outputs.native == 'true'
+    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-8vcpu-ubuntu-2404' }}
+    timeout-minutes: ${{ vars.CI_RUNNER && 90 || 35 }}
+    steps: &kernel-stub-steps
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@1.100.1
+      # target/ from main's last stub build (see WARM_TARGET); only main commits it.
+      - name: Mount the build directory
+        uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
+        if: vars.CI_RUNNER == ''
+        continue-on-error: true
+        with:
+          key: ${{ github.repository }}-${{ env.WARM_TARGET }}-kernel-stub
+          path: ${{ github.workspace }}/target
+          commit: ${{ github.ref == 'refs/heads/main' && 'on-change' || 'false' }}
+      - name: The main commit of the build directory
+        id: disk
+        if: github.event_name == 'pull_request'
+        run: echo "sha=$(head -c 40 target/.warm-base 2>/dev/null || true)" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/merge-main
+        with:
+          try-base-sha: ${{ steps.disk.outputs.sha }}
+      - name: Mark what changed since the build directory's tree
+        run: python3 -I scripts/ci/warm_target.py prepare --target target --incremental-limit 60 ${{ github.ref == 'refs/heads/main' && '--writer' || '' }}
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: ". -> target/not-cached"
+          key: native-kernel-stub
+          cache-targets: "false"
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' }}
       - name: Stub kernel build
         env:
           CARGO_INCREMENTAL: "1"
@@ -1196,13 +1164,13 @@ jobs:
         if: success() && github.ref == 'refs/heads/main'
         run: python3 -I scripts/ci/warm_target.py seal --target target
 
-  clippy-queue:
-    name: Native Linux Clippy (queue and main)
+  kernel-stub-queue:
+    name: Stub kernel build (queue and main)
     needs: changes
     if: github.event_name != 'pull_request' && (needs.changes.outputs.native == 'true' || needs.changes.outputs.warm == 'true')
     runs-on: ${{ vars.CI_RUNNER || 'blacksmith-8vcpu-ubuntu-2404' }}
-    timeout-minutes: ${{ vars.CI_RUNNER && 90 || 40 }}
-    steps: *clippy-steps
+    timeout-minutes: ${{ vars.CI_RUNNER && 90 || 35 }}
+    steps: *kernel-stub-steps
 
   shared-crates:
     name: Shared crates build on their own
@@ -1382,8 +1350,9 @@ jobs:
     name: Native Linux tests
     needs: [changes, checks, clippy, solidcore-lint]
     # `warm`: a push to main whose checks don't run here builds the tests without running them,
-    # to write the target/ disk (see WARM_TARGET).
-    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'pull_request' || (needs.checks.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.clippy.result) && contains(fromJSON('["success", "skipped"]'), needs.solidcore-lint.result))) && (needs.changes.outputs.native == 'true' || needs.changes.outputs.warm == 'true') }}
+    # to write the target/ disk (see WARM_TARGET). Merge batches (`merge_group` and `batch/*`)
+    # run in the 3-shard `tests-merge` job below to cut batch critical-path wall time.
+    if: ${{ !cancelled() && needs.changes.result == 'success' && github.event_name != 'merge_group' && !(github.event_name == 'push' && startsWith(github.ref, 'refs/heads/batch/')) && (github.event_name != 'pull_request' || (needs.checks.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.clippy.result) && contains(fromJSON('["success", "skipped"]'), needs.solidcore-lint.result))) && (needs.changes.outputs.native == 'true' || needs.changes.outputs.warm == 'true') }}
     # Builds the tests and runs them in one job on a big runner: there is no archive to upload
     # and download (3 GB on a full run), and the job starts beside the repository checks, not
     # after them. nextest hands tests to its threads as they free up, the slowest first (priority
@@ -1641,6 +1610,47 @@ jobs:
           cli="${CARGO_TARGET_DIR:-target}/ci/solidcraft-cli"
           [ -x "$cli" ] || cargo build -p solidcraft-cli --profile ci --locked
           scripts/ci/typescript-client.sh "$cli"
+      # Reference tests (~32 s) reuse `solidcraft-cli` already compiled by the workspace test build
+      # instead of spending ~11.4 minutes compiling it cold in a separate `oracle` job. The
+      # standalone `oracle` job runs only when `native != true`.
+      - name: Replay tests/oracle and compare with expected.json
+        if: needs.changes.outputs.warm != 'true' && needs.changes.outputs.oracle == 'true'
+        run: |
+          cli="${CARGO_TARGET_DIR:-target}/ci/solidcraft-cli"
+          [ -x "$cli" ] || cargo build -p solidcraft-cli --profile ci --locked
+          cargo xtask oracle --cli "$cli"
+      - name: Upload the oracle report
+        if: always() && needs.changes.outputs.warm != 'true' && needs.changes.outputs.oracle == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: oracle-report
+          path: docs/oracle.md
+      # nextest does not run doc tests. Running them here reuses the workspace rlibs already built
+      # on the warm target/ disk instead of compiling the entire workspace from cold on a separate
+      # 8-vCPU runner (same pattern as SolidCore's doctests in solidcore-tests-build, #41019).
+      # When the warm disk is active, keep `--workspace` so Cargo preserves the workspace feature
+      # unification and compiles nothing a second time.
+      - name: Doc tests
+        if: needs.changes.outputs.warm != 'true' && needs.changes.outputs.doctests == 'true'
+        env:
+          FULL: ${{ needs.changes.outputs.full }}
+          PACKAGES: ${{ needs.changes.outputs.packages }}
+          WARM_DISK: ${{ steps.target.outputs.warm }}
+        run: |
+          scope=(--workspace)
+          if [ "$FULL" != true ] && [ "$WARM_DISK" != true ]; then
+            scope=()
+            libs=$(cargo metadata --no-deps --format-version 1 --locked \
+              | python3 -I -c 'import json, sys; print(" ".join(p["name"] for p in json.load(sys.stdin)["packages"] if any("lib" in t["kind"] for t in p["targets"])))')
+            for p in $PACKAGES; do
+              case " $libs " in *" $p "*) scope+=(-p "$p") ;; esac
+            done
+          fi
+          if [ ${#scope[@]} -eq 0 ]; then
+            echo "No affected package has a library: no doc tests to run."
+            exit 0
+          fi
+          cargo test "${scope[@]}" --profile ci --locked --doc
       # What early_tests.py starts from in the next runs. Without it they only start later.
       - name: Save the list of test binaries
         if: success() && github.ref == 'refs/heads/main'
@@ -1662,6 +1672,158 @@ jobs:
         run: |
           full=${{ needs.changes.outputs.full }}
           echo "::notice title=Memory::peak $(cat "$RUNNER_TEMP/peak-memory" 2>/dev/null || echo unknown). The runner: $(awk '/MemTotal/{printf "%d", $2/1048576}' /proc/meminfo) GB, $(nproc) vCPU; whole workspace: ${full:-false}"
+
+  tests-merge:
+    name: Native Linux tests (${{ matrix.shard }}/3)
+    needs: [changes, checks, clippy, solidcore-lint]
+    # Merge batches (`merge_group` and `batch/*`) shard the ~1,100 CPU-minute workspace suite
+    # across 3 runners on read-only clones of main's warm target/ disk, cutting merge-batch
+    # critical-path wall time from ~41m to ~14-16m. `main` stays unsharded in `tests` so a single
+    # writer commits the sticky disk.
+    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name == 'merge_group' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/batch/'))) && needs.changes.outputs.native == 'true' }}
+    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-32vcpu-ubuntu-2404' }}
+    timeout-minutes: ${{ vars.CI_RUNNER && 120 || 45 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    env:
+      SOLIDCRAFT_GPU: software
+      SOLIDCRAFT_REQUIRE_GPU: "1"
+      VIEWPORT_TEST_GPU: software
+      VIEWPORT_TEST_REQUIRE_GPU: "1"
+      RUST_MIN_STACK: "8388608"
+      ACTION_MATRIX_JOBS: "12"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+      - name: Fetch main for the batch's base
+        run: |
+          git fetch -q --no-tags --filter=blob:none --unshallow origin +refs/heads/main:refs/remotes/origin/main \
+            || git fetch -q --no-tags --filter=blob:none --deepen=200 origin +refs/heads/main:refs/remotes/origin/main \
+            || echo "::warning title=Could not fetch main::app-geometry judges against HEAD~1 only"
+      - name: Install a software Vulkan driver (lavapipe)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
+      - name: Size parallel compiles to the job's memory
+        run: scripts/ci/build-jobs.sh
+      - uses: dtolnay/rust-toolchain@1.100.1
+      # Read-only clone of main's warm target/ disk (never commits from batch/merge_group).
+      - name: Mount the build directory
+        uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
+        if: vars.CI_RUNNER == ''
+        continue-on-error: true
+        with:
+          key: ${{ github.repository }}-${{ env.WARM_TARGET }}-tests
+          path: ${{ github.workspace }}/target
+          commit: 'false'
+      - name: Mark what changed since the build directory's tree
+        id: target
+        run: python3 -I scripts/ci/warm_target.py prepare --target target
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: ". -> target/not-cached"
+          key: native-tests
+          cache-targets: "false"
+          save-if: false
+      - uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
+        with:
+          tool: cargo-nextest
+      - name: Run shard ${{ matrix.shard }}/3 of tests
+        env:
+          SHARD: ${{ matrix.shard }}
+          FULL: ${{ needs.changes.outputs.test_full }}
+          PACKAGES: ${{ needs.changes.outputs.test_packages }}
+          EXTRA: ${{ needs.changes.outputs.test_extra }}
+          NAMING_CORPUS: ${{ needs.changes.outputs.naming_corpus }}
+          NAMING_CORPUS_DESIGNS: ${{ needs.changes.outputs.naming_designs }}
+          WARM_DISK: ${{ steps.target.outputs.warm }}
+        run: |
+          profile=ci-merge
+          base='default() & not (package(solidcraft-kernel-solidcore) & binary(boolean_props))'
+          scope=(--workspace)
+          kinds=(--lib --bins --tests)
+          if [ "$FULL" != true ] && [ "$WARM_DISK" = true ]; then
+            picked='none()'
+            for p in $PACKAGES; do picked="$picked | package(=$p)"; done
+            base="($base) & ($picked)"
+          elif [ "$FULL" != true ]; then
+            read -ra pkgs <<< "$PACKAGES"
+            if [ "$NAMING_CORPUS" = true ] || [ -n "$NAMING_CORPUS_DESIGNS" ] || [ "${#pkgs[@]}" -eq 0 ]; then pkgs+=(solidcraft-cli); fi
+            if [ -n "$EXTRA" ]; then pkgs+=(solidcraft-engine solidcraft-kernel-solidcore); fi
+            picked='none()'
+            for p in $PACKAGES; do picked="$picked | package(=$p)"; done
+            base="($base) & ($picked)"
+            scope=(); for p in "${pkgs[@]}"; do scope+=(-p "$p"); done
+            flags=$(python3 -I scripts/ci/affected.py --test-targets "${pkgs[@]}"); read -ra kinds <<< "$flags"
+          fi
+          if [ "$NAMING_CORPUS" = true ] || [ -n "$NAMING_CORPUS_DESIGNS" ]; then
+            base="($base) | (package(=solidcraft-cli) & binary(=naming_corpus))"
+          fi
+          if [ -n "$EXTRA" ]; then base="($base) | (default() & ($EXTRA))"; fi
+          excluded='(package(=solidcraft-gpu) & test(/^path::/)) | (package(=solidcraft-ui-egui) & test(=render_workspace::tests::progressive_image_controls_route_to_the_registered_host))'
+          filter="($base) & not ($excluded)"
+          partition="hash:$SHARD/3"
+          junit=target/nextest/$profile/junit.xml
+          rm -f "$junit" "target/nextest/ci/junit.xml"
+          status=0
+          if [ "$WARM_DISK" = true ]; then
+            python3 -I scripts/ci/early_tests.py run --profile "$profile" --filter "$filter" --partition "$partition" --junit "$junit" || status=$?
+          else
+            cargo nextest run "${scope[@]}" "${kinds[@]}" --cargo-profile ci --locked --profile "$profile" --no-tests=pass \
+              --ignore-default-filter -E "$filter" --partition "$partition" || status=$?
+          fi
+          if [ "$status" -ne 0 ] && [ "$status" -ne 100 ]; then exit "$status"; fi
+          if [ -f "$junit" ]; then
+            mkdir -p "target/nextest/ci"
+            cp "$junit" "target/nextest/ci/junit.xml"
+          fi
+          cargo xtask known-failing --junit "$junit" --nextest-exit "$status"
+      - name: Command labels in the translation catalogs
+        if: matrix.shard == 1
+        run: cargo xtask i18n --check --cli "${CARGO_TARGET_DIR:-target}/ci/solidcraft-cli"
+      - name: Replay tests/oracle and compare with expected.json
+        if: matrix.shard == 1 && needs.changes.outputs.oracle == 'true'
+        run: |
+          cli="${CARGO_TARGET_DIR:-target}/ci/solidcraft-cli"
+          [ -x "$cli" ] || cargo build -p solidcraft-cli --profile ci --locked
+          cargo xtask oracle --cli "$cli"
+      - name: Upload the oracle report
+        if: always() && matrix.shard == 1 && needs.changes.outputs.oracle == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: oracle-report
+          path: docs/oracle.md
+      - name: Python client tests
+        if: matrix.shard == 1 && needs.changes.outputs.python == 'true'
+        run: |
+          cli="${CARGO_TARGET_DIR:-target}/ci/solidcraft-cli"
+          [ -x "$cli" ] || cargo build -p solidcraft-cli --profile ci --locked
+          scripts/ci/python-client.sh "$cli"
+      - name: Set up bun for the TypeScript client
+        if: matrix.shard == 1 && needs.changes.outputs.typescript == 'true'
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.2
+      - name: TypeScript client tests
+        if: matrix.shard == 1 && needs.changes.outputs.typescript == 'true'
+        run: |
+          cli="${CARGO_TARGET_DIR:-target}/ci/solidcraft-cli"
+          [ -x "$cli" ] || cargo build -p solidcraft-cli --profile ci --locked
+          scripts/ci/typescript-client.sh "$cli"
+      - name: Doc tests
+        if: matrix.shard == 1 && needs.changes.outputs.doctests == 'true'
+        run: cargo test --workspace --profile ci --locked --doc
+      - name: Upload test timings
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-${{ matrix.shard }}
+          path: target/nextest/ci/junit.xml
+          retention-days: 7
 
   gpu-path-tests:
     name: GPU path tests (${{ matrix.shard }}/4)
@@ -1879,7 +2041,9 @@ jobs:
   doc-tests:
     name: Doc tests
     needs: [changes, checks, clippy, solidcore-lint]
-    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'pull_request' || (needs.checks.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.clippy.result) && contains(fromJSON('["success", "skipped"]'), needs.solidcore-lint.result))) && (needs.changes.outputs.doctests == 'true') }}
+    # Runs on its own only when Native Linux tests do not run: when native == true, Native Linux
+    # tests runs `cargo test --doc` against the warm workspace build it already compiled.
+    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'pull_request' || (needs.checks.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.clippy.result) && contains(fromJSON('["success", "skipped"]'), needs.solidcore-lint.result))) && (needs.changes.outputs.doctests == 'true' && needs.changes.outputs.native != 'true') }}
     runs-on: ${{ vars.CI_RUNNER || 'blacksmith-8vcpu-ubuntu-2404' }}
     timeout-minutes: ${{ vars.CI_RUNNER && 135 || 45 }}
     env:
@@ -1950,10 +2114,10 @@ jobs:
   oracle:
     name: Reference tests
     needs: [changes, checks, clippy, solidcore-lint]
-    # Also the Python client's tests (Select checks' `python`) when the native checks don't run
-    # (a change to python/ alone): they need the CLI this job builds, so they reuse its build and
-    # caches. With the native checks, Native Linux tests runs them against its own build instead.
-    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'pull_request' || (needs.checks.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.clippy.result) && contains(fromJSON('["success", "skipped"]'), needs.solidcore-lint.result))) && (needs.changes.outputs.oracle == 'true' || ((needs.changes.outputs.python == 'true' || needs.changes.outputs.typescript == 'true') && needs.changes.outputs.native != 'true')) }}
+    # Runs standalone only when Native Linux tests do not run (e.g. a change to python/ or
+    # typescript/ alone): when native == true, Native Linux tests runs oracle, python, and
+    # typescript tests against the solidcraft-cli binary its workspace build already made.
+    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'pull_request' || (needs.checks.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.clippy.result) && contains(fromJSON('["success", "skipped"]'), needs.solidcore-lint.result))) && needs.changes.outputs.native != 'true' && (needs.changes.outputs.oracle == 'true' || needs.changes.outputs.python == 'true' || needs.changes.outputs.typescript == 'true') }}
     runs-on: ${{ vars.CI_RUNNER || 'blacksmith-8vcpu-ubuntu-2404' }}
     timeout-minutes: ${{ vars.CI_RUNNER && 180 || 60 }}
     env:
@@ -2276,7 +2440,7 @@ jobs:
     # commit's real run instead: the merge queue reads `ci` from the newest run of a commit, so a
     # run without a passing `ci` would block a pull request that passed (#1850, #3182, #3252).
     name: ci
-    needs: [changes, checks, checks-queue, quick-compile, clippy, clippy-queue, solidcore-lint, shared-crates, build-tests, tests, loopback-tests, gpu-path-tests, doc-tests, oracle, windows-fxc, windows-build, windows-startup, windows-check, dependency-advisories, wasm, solidcore, solidcore-tests, solidcore-standalone, kernel-rig, no-usage-stats, release-pr]
+    needs: [changes, checks, checks-queue, quick-compile, clippy, clippy-queue, kernel-stub, kernel-stub-queue, solidcore-lint, shared-crates, build-tests, tests, tests-merge, loopback-tests, gpu-path-tests, doc-tests, oracle, windows-fxc, windows-build, windows-startup, windows-check, dependency-advisories, wasm, solidcore, solidcore-tests, solidcore-standalone, kernel-rig, no-usage-stats, release-pr]
     if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     runs-on: ${{ vars.CI_RUNNER || 'blacksmith-2vcpu-ubuntu-2404' }}
     permissions:
@@ -2367,6 +2531,7 @@ jobs:
           TYPESCRIPT_RUN: ${{ needs.changes.outputs.typescript }}
           DOCTESTS: ${{ needs.changes.outputs.doctests }}
           CLIPPY: ${{ github.event_name == 'pull_request' && needs.clippy.result || needs.clippy-queue.result }}
+          KERNEL_STUB: ${{ github.event_name == 'pull_request' && needs.kernel-stub.result || needs.kernel-stub-queue.result }}
           # The build-variant checks: with the native flag, except on a pull request that does not
           # touch what they guard (Select checks' `shared` and `no_usage_stats`).
           SHARED_RUN: ${{ needs.changes.outputs.shared }}
@@ -2375,6 +2540,8 @@ jobs:
           BUILD: ${{ needs.build-tests.result }}
           EVENT_NAME: ${{ github.event_name }}
           TESTS: ${{ needs.tests.result }}
+          TESTS_MERGE: ${{ needs.tests-merge.result }}
+          IS_MERGE_BATCH: ${{ github.event_name == 'merge_group' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/batch/')) }}
           LOOPBACK_RUN: ${{ needs.changes.outputs.loopback }}
           LOOPBACK: ${{ needs.loopback-tests.result }}
           GPU_RUN: ${{ needs.changes.outputs.gpu }}
@@ -2424,11 +2591,16 @@ jobs:
           fi
           if [ "$NATIVE" = true ]; then
             test "$CLIPPY" = success
+            test "$KERNEL_STUB" = success
             # The archive for the action matrix and property tests exists nightly and by hand only.
             if [ "$EVENT_NAME" = schedule ] || [ "$EVENT_NAME" = workflow_dispatch ]; then
               test "$BUILD" = success
             fi
-            test "$TESTS" = success
+            if [ "$IS_MERGE_BATCH" = true ]; then
+              test "$TESTS_MERGE" = success
+            else
+              test "$TESTS" = success
+            fi
             test "$WINDOWS_CHECK" = success
           fi
           if [ "$LOOPBACK_RUN" = true ]; then
@@ -2444,11 +2616,13 @@ jobs:
           if [ "$GPU_RUN" = true ]; then
             test "$GPU" = success
           fi
-          if [ "$DOCTESTS" = true ]; then
+          # Doc tests run inside Native Linux tests when native == true; standalone job only otherwise.
+          if [ "$DOCTESTS" = true ] && [ "$NATIVE" != true ]; then
             test "$DOCS" = success
           fi
-          # The Python client's tests run in Reference tests only without the native checks.
-          if [ "$ORACLE_RUN" = true ] || { { [ "$PYTHON_RUN" = true ] || [ "$TYPESCRIPT_RUN" = true ]; } && [ "$NATIVE" != true ]; }; then
+          # Reference, Python, and TypeScript tests run inside Native Linux tests when native == true;
+          # standalone `oracle` job runs only when native != true.
+          if [ "$NATIVE" != true ] && { [ "$ORACLE_RUN" = true ] || [ "$PYTHON_RUN" = true ] || [ "$TYPESCRIPT_RUN" = true ]; }; then
             test "$ORACLE" = success
           fi
           if [ "$WINDOWS_SHADERS" = true ]; then
@@ -2512,7 +2686,7 @@ jobs:
   wasm:
     name: Compile WebAssembly and test browser startup
     needs: changes
-    if: ${{ !cancelled() && ((github.event_name == 'workflow_dispatch' && inputs.cross_compile) || needs.changes.outputs.wasm == 'true') }}
+    if: ${{ !cancelled() && ((github.event_name == 'workflow_dispatch' && inputs.cross_compile) || needs.changes.outputs.wasm == 'true' || (github.ref == 'refs/heads/main' && needs.changes.outputs.warm == 'true')) }}
     runs-on: ${{ vars.CI_RUNNER || 'blacksmith-8vcpu-ubuntu-2404' }}
     # Full code generation needs more time than the former check-only job, especially cold.
     timeout-minutes: ${{ vars.CI_RUNNER && 135 || 45 }}
@@ -2522,9 +2696,23 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: wasm32-unknown-unknown
+      # Warm target/ disk from main's last wasm build (see WARM_TARGET); only main commits it,
+      # so untrusted PRs and merge batches mount read-only and skip recompiling unchanged crates.
+      - name: Mount the build directory
+        uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
+        if: vars.CI_RUNNER == ''
+        continue-on-error: true
+        with:
+          key: ${{ github.repository }}-${{ env.WARM_TARGET }}-wasm
+          path: ${{ github.workspace }}/target
+          commit: ${{ github.ref == 'refs/heads/main' && 'on-change' || 'false' }}
+      - name: Mark what changed since the build directory's tree
+        run: python3 -I scripts/ci/warm_target.py prepare --target target ${{ github.ref == 'refs/heads/main' && '--writer' || '' }}
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
+          workspaces: ". -> target/not-cached"
           key: wasm
+          cache-targets: "false"
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' }}
       - run: cargo xtask wasm
       - run: cargo xtask plugin-examples
@@ -2545,6 +2733,9 @@ jobs:
         run: trunk build --cargo-profile ci-web --public-url ./
       - name: Test browser startup, frames and opening a design
         run: cargo xtask web-api-test --smoke --site dist/web
+      - name: Seal the build directory
+        if: success() && github.ref == 'refs/heads/main'
+        run: python3 -I scripts/ci/warm_target.py seal --target target
 
   # SolidCore's own checks (its required fmt, clippy, test, kernel-rig and wasm, and its
   # deny and publish-dry-run, in solidcore/.github/workflows/ci.yml, which GitHub does not run from

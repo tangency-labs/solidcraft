@@ -86,6 +86,31 @@ class MergeOfMain(unittest.TestCase):
         head = self.merge_main()
         self.assertEqual(main_merge.merge_of_main(base, head), self.change)
 
+    def test_treeless_blob_none_clone_matches_full_clone(self):
+        base = self.main_commit(**{"b.txt": LINES.replace("line 30\n", "line thirty\n")})
+        head = self.merge_main()
+        want_merge = main_merge.merge_of_main(base, head)
+        want_chain = main_merge.merge_chain(base, head)
+        want_paths = main_merge.git("diff", "--no-renames", "--name-only", "-z", f"{base}...{head}")
+        want_tree = main_merge.git("rev-parse", f"{head}^{{tree}}").strip()
+        with tempfile.TemporaryDirectory() as td:
+            origin = os.path.join(td, "origin.git")
+            clone = os.path.join(td, "clone")
+            subprocess.run(["git", "clone", "-q", "--bare", self.tmp.name, origin], check=True)
+            subprocess.run(["git", "-C", origin, "config", "uploadpack.allowFilter", "true"], check=True)
+            subprocess.run(
+                ["git", "clone", "-q", "--filter=blob:none", f"file://{origin}", clone],
+                check=True,
+            )
+            os.chdir(clone)
+            try:
+                self.assertEqual(main_merge.merge_of_main(base, head), want_merge)
+                self.assertEqual(main_merge.merge_chain(base, head), want_chain)
+                self.assertEqual(main_merge.git("diff", "--no-renames", "--name-only", "-z", f"{base}...{head}"), want_paths)
+                self.assertEqual(main_merge.git("rev-parse", f"{head}^{{tree}}").strip(), want_tree)
+            finally:
+                os.chdir(self.tmp.name)
+
     def test_consecutive_merges_of_main_chain_back_to_the_change(self):
         self.main_commit(**{"b.txt": LINES.replace("line 30\n", "line thirty\n")})
         first = self.merge_main()
