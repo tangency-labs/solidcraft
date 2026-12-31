@@ -5465,6 +5465,16 @@ mod tests {
         assert!(handle_at("timeline:A").is_none());
         menu(&mut h, "Pair", "Show Each Feature");
         assert!(handle_at("timeline:A").is_some());
+        // The whole folder at once, and back with one Undo (#45179).
+        let off = |h: &Harness| ["A", "B", "C"].map(|name| h.app.session.doc.find_feature(name).unwrap().suppressed);
+        menu(&mut h, "Pair", "Suppress Features");
+        assert_eq!(off(&h), [true, true, false]);
+        menu(&mut h, "Pair", "Unsuppress Features");
+        assert_eq!(off(&h), [false; 3]);
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(off(&h), [true, true, false], "one step for the folder");
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.frames(2);
         menu(&mut h, "Pair", "Rename");
         h.step(&json!({"text": "Renamed"})).unwrap();
         h.step(&json!({"key": "Enter"})).unwrap();

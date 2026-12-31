@@ -890,6 +890,7 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
             let items = vec![
                 crate::ui_kit::Item::action("fold", tr!("ui.timeline_2d_open_group"), "folder"),
                 crate::ui_kit::Item::action("rename", tr!("ui.timeline_2d_rename_group"), "rename"),
+                crate::timeline_left::suppress_folders_item(app, &[gid], false),
                 crate::ui_kit::Item::action("ungroup", tr!("ui.timeline_2d_delete_group_expand"), "folder"),
                 crate::ui_kit::Item::action("delete", tr!("ui.timeline_2d_delete_group_all"), "delete"),
             ];
@@ -904,6 +905,7 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
                     "ungroup" => {
                         let _ = app.run_heavy("timeline.ungroup", serde_json::json!({ "group": gid }));
                     }
+                    "ui.history.suppressFolders" => suppress_group(app, &mut state, gid, &picked),
                     "delete" => {
                         let contents = crate::timeline_left::folder_features(app, &[gid]);
                         crate::timeline::delete_folders(app, vec![gid], contents);
@@ -1523,6 +1525,7 @@ fn paint_two_tier_header(
                 let items = vec![
                     crate::ui_kit::Item::action("fold", tr!("ui.timeline_2d_close_group"), "folder"),
                     crate::ui_kit::Item::action("rename", tr!("ui.timeline_2d_rename_group"), "rename"),
+                    crate::timeline_left::suppress_folders_item(app, &[gid], false),
                     crate::ui_kit::Item::action("ungroup", tr!("ui.timeline_2d_delete_group_expand"), "folder"),
                     crate::ui_kit::Item::action("delete", tr!("ui.timeline_2d_delete_group_all"), "delete"),
                 ];
@@ -1537,6 +1540,7 @@ fn paint_two_tier_header(
                         "ungroup" => {
                             let _ = app.run_heavy("timeline.ungroup", serde_json::json!({ "group": gid }));
                         }
+                        "ui.history.suppressFolders" => suppress_group(app, state, gid, &picked),
                         "delete" => {
                             let contents = crate::timeline_left::folder_features(app, &[gid]);
                             crate::timeline::delete_folders(app, vec![gid], contents);
@@ -2200,6 +2204,14 @@ pub fn feature_affected_components(doc: &Document, model: Option<&Model>, f: &Fe
     let states = before.as_ref().zip(after).map(|(a, b)| (a.bodies.as_slice(), b.state.bodies.as_slice()));
     let final_state = model.map(Model::state);
     affected_components(doc, f, states, before.as_deref(), final_state.as_deref())
+}
+
+/// Suppress or unsuppress a whole group from its menu. Its features then count as suppressed for
+/// themselves, as with the menu of one feature.
+fn suppress_group(app: &mut SolveApp, state: &mut Timeline2DState, group: ObjectId, item: &crate::ui_kit::Item) {
+    crate::timeline_left::run_selection_item(app, item);
+    let suppressed = |id: &u64| app.session.doc.feature(*id).is_some_and(|f| f.suppressed);
+    state.separately_suppressed_features.extend(crate::timeline_left::folder_features(app, &[group]).into_iter().filter(suppressed));
 }
 
 #[cfg(test)]
