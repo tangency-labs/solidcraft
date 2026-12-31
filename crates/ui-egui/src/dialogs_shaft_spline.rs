@@ -26,7 +26,7 @@ use solidcraft_engine::{Sel, Session};
 use solidcraft_ui_text::{format, tr_by_id};
 
 use crate::SolveApp;
-use crate::dialogs::{CHAMFER_TYPES, Dialog, Kind, face_sel, face_sel_on, named_refill, shown_expr};
+use crate::dialogs::{CONSTANT_CHAMFER_TYPES, Dialog, Kind, face_sel, face_sel_on, named_refill, shown_expr};
 use crate::selection::{FACES, SelInput, point_value as pt};
 
 /// The command the dialog fills in.
@@ -300,7 +300,7 @@ struct ChamferRows {
 }
 
 impl ChamferRows {
-    /// The row a chamfer of type `kind` (an index into [`CHAMFER_TYPES`]) adds under its size: a second distance
+    /// The row a chamfer of type `kind` (an index into [`CONSTANT_CHAMFER_TYPES`]) adds under its size: a second distance
     /// for Two Distances, an angle for Distance and Angle, none for Equal Distance.
     fn second(&self, kind: usize) -> Option<Field> {
         match kind {
@@ -378,7 +378,7 @@ pub struct Spline {
     pub end_chamfer: String,
     /// The chamfer at the entry of a picked bore, as typed (0: none).
     pub entry_chamfer: String,
-    /// How the end chamfer is set, an index into [`CHAMFER_TYPES`]: as far across the end as along the teeth (45
+    /// How the end chamfer is set, an index into [`CONSTANT_CHAMFER_TYPES`]: as far across the end as along the teeth (45
     /// degrees), a second distance across the end, or an angle to the round face.
     pub end_chamfer_type: usize,
     /// How far the end chamfer reaches across the end, as typed (Two Distances).
@@ -931,7 +931,7 @@ impl Spline {
         }
     }
 
-    /// The Type of the chamfer of a shaft's teeth (`hub`: of a hub's), an index into [`CHAMFER_TYPES`].
+    /// The Type of the chamfer of a shaft's teeth (`hub`: of a hub's), an index into [`CONSTANT_CHAMFER_TYPES`].
     fn chamfer_type(&self, hub: bool) -> usize {
         if hub { self.entry_chamfer_type } else { self.end_chamfer_type }
     }
@@ -1229,7 +1229,7 @@ pub(crate) fn reopen(d: &mut Dialog, s: &Session, feature: &Feature) {
     d.kind = Kind::ShaftSpline(Box::new(spline));
 }
 
-/// A saved chamfer's Type, an index into [`CHAMFER_TYPES`]: Two Distances with a second distance, Distance and
+/// A saved chamfer's Type, an index into [`CONSTANT_CHAMFER_TYPES`]: Two Distances with a second distance, Distance and
 /// Angle with an angle, else Equal Distance.
 fn chamfer_type_of(distance2: Option<&Expr>, angle: Option<&Expr>) -> usize {
     if distance2.is_some() {
@@ -1444,7 +1444,7 @@ pub fn rows(app: &SolveApp, host: &mut impl ToolBody, s: &mut Spline, inputs: &[
                 definition.choice,
                 "shaft_spline.chamfer_type",
                 selected,
-                &CHAMFER_TYPES,
+                &CONSTANT_CHAMFER_TYPES,
                 Some("shaft_spline.chamfer_type_help"),
             ));
             if let Some(second) = second {

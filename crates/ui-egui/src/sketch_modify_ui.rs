@@ -37,7 +37,7 @@ use solidcraft_engine::sketch::{Coordinates, PatternAlignment, PatternDistance, 
 
 use crate::SolveApp;
 use crate::dialogs::tool_body::{ToolBody, render};
-use crate::dialogs::{CHAMFER_TYPES, Dialog, Kind};
+use crate::dialogs::{CONSTANT_CHAMFER_TYPES, Dialog, Kind};
 use crate::selection::{AXES, CURVES, PROFILES, SKETCH_POINTS, SelInput};
 use crate::tool_form::{Control, Field};
 use crate::tool_modifiers::{Audit, Scope, ToolModifiers};
@@ -100,7 +100,7 @@ fn first_formulas(coordinates: Coordinates) -> [&'static str; 3] {
     }
 }
 
-/// The three chamfer types, drawn as the cut each one makes, in `CHAMFER_TYPES` order.
+/// The three constant chamfer types, drawn as the cut each one makes, in `CONSTANT_CHAMFER_TYPES` order.
 const CHAMFER_TYPE_ICONS: [&str; 3] = ["sketch_chamfer_equal", "sketch_chamfer_two", "sketch_chamfer_angle"];
 
 /// The engine's own cap on the copies one sketch pattern may make.
@@ -1263,7 +1263,7 @@ pub fn rows(
                         leading: None,
                         label: "Chamfer Type",
                         selected: ctype,
-                        labels: &CHAMFER_TYPES,
+                        labels: &CONSTANT_CHAMFER_TYPES,
                         icons: &CHAMFER_TYPE_ICONS,
                         off: None,
                     },
