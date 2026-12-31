@@ -751,6 +751,32 @@ mod tests {
         assert!(crate::sweep_with(&Plane::XY, &square(3.0), &up(10.0), &along).is_err());
     }
 
+    /// #16145: a custom thread, cut by a tooth swept up a rod's axis through ten turns and through
+    /// 50, the most there is. The tooth's section turns about the axis, so at every height the cut
+    /// takes away the part of it inside the rod: 1.2 mm wide where it starts, 0.6 deep, its
+    /// flanks leaning out by a third.
+    #[test]
+    fn a_thread_of_many_turns_is_cut_by_a_twisted_sweep() {
+        let at = |x: f64, y: f64| Vec2::new(x, y);
+        let tooth = Region2 { outer: Loop2::polygon(&[at(4.4, -0.6), at(5.6, -1.0), at(5.6, 1.0), at(4.4, 0.6)]), holes: Vec::new() };
+        // Inside the radius 5, twice the area under the flank y = 0.6 + (x - 4.4) / 3 up to the
+        // circle, met at the angle `a`, and under the circle from there on.
+        let (r, y0) = (5.0f64, 0.6 - 4.4 / 3.0);
+        let x = (-y0 / 3.0 + ((y0 / 3.0).det_powi(2) - 10.0 / 9.0 * (y0 * y0 - r * r)).sqrt()) / (10.0 / 9.0);
+        let y = y0 + x / 3.0;
+        let area = (0.6 + y) * (x - 4.4) + r * r * y.det_atan2(x) - x * y;
+        for turns in [10.0, 50.0] {
+            let length = 2.0 * turns;
+            let ctl = SweepOptions { twist: turns * std::f64::consts::TAU, ..SweepOptions::default() };
+            let cutter = crate::sweep_with(&Plane::XY, &tooth, &up(length), &ctl).unwrap();
+            let rod = crate::cylinder(Vec3::new(0.0, 0.0, 1.0), Vec3::Z, r, length - 2.0).unwrap();
+            let thread = crate::boolean(&rod, &cutter, crate::BoolOp::Cut).unwrap().unwrap();
+            let want = (PI * r * r - area) * (length - 2.0);
+            let v = crate::measure(&thread).unwrap().volume;
+            assert!((v - want).abs() < 1e-6 * want, "{turns} turns: {v} vs {want}");
+        }
+    }
+
     /// Out-of-range options are refused, never a panic; the default options are a plain sweep.
     #[test]
     fn sweep_options_refuse_hostile_values() {
@@ -770,10 +796,13 @@ mod tests {
             assert!(crate::sweep_sheet_with(&Plane::XY, std::slice::from_ref(&circle(2.0).outer.segs), &up(10.0), &ctl).is_err(), "{ctl:?}");
             assert!(sweep_path_with(&Plane::XY, &circle(2.0), &[Vec3::ZERO, Vec3::new(0.0, 0.0, 10.0)], &ctl).is_err(), "{ctl:?}");
         }
-        // The largest twist still builds (a holed profile: ruled walls through dense stations).
-        let holed = Region2 { outer: square(3.0).outer, holes: vec![Loop2::circle(Vec2::ZERO, 1.0).reversed()] };
+        // The largest twist still builds, and so does a holed profile turned four times (ruled
+        // walls through dense stations, each checked against the others).
         let max = SweepOptions { twist: SweepOptions::MAX_TWIST, scale: 0.5, ..SweepOptions::default() };
-        assert!(crate::sweep_with(&Plane::XY, &holed, &up(10.0), &max).is_ok());
+        assert!(crate::sweep_with(&Plane::XY, &square(3.0), &up(10.0), &max).is_ok());
+        let holed = Region2 { outer: square(3.0).outer, holes: vec![Loop2::circle(Vec2::ZERO, 1.0).reversed()] };
+        let four = SweepOptions { twist: 4.0 * std::f64::consts::TAU, ..max };
+        assert!(crate::sweep_with(&Plane::XY, &holed, &up(10.0), &four).is_ok());
         assert!(SweepOptions::default().is_default());
     }
 

@@ -1185,6 +1185,17 @@ impl PathScope {
         if verbatim && dots_in_verbatim(&rest) { Some(DOTS_IN_VERBATIM) } else { names_refusal(&rest) }
     }
 
+    /// Why nothing may be asked of `place`, one off this computer's drives: a share no folder of the
+    /// scope is on, or a device. The names below a share are not judged, as [`PathScope::text_refusal`]
+    /// judges them. Text only.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    fn place_refusal(&self, place: &str) -> Option<&'static str> {
+        match share_of(place) {
+            Some((server, share, _)) => (!self.opens_share(&server, &share)).then_some(OTHER_SHARE),
+            None => windows_refusal(place),
+        }
+    }
+
     /// Whether the user named a folder on this network share, in any case of its letters (the ones
     /// [`one_share_spelling`] folds).
     fn opens_share(&self, server: &str, share: &str) -> bool {
@@ -1847,16 +1858,17 @@ pub fn same_path_text(a: &str, b: &str) -> bool {
 /// case-insensitive filesystem, case; nothing is lowercased, because Windows can host
 /// case-sensitive folders. A path [`design_path_refusal`] refuses for the other (a network location
 /// not allowed, other than the host the other path is on, or a device) is never resolved: on
-/// Windows that connects to the host before any "network location" question. When either path
-/// can't be resolved, a file that is gone included, the answer is [`same_path_text`]'s, so a deleted
-/// file still matches its open editing session. In the browser it is [`same_path_text`].
+/// Windows that connects to the host before any "network location" question. Nor is one that is on
+/// a share an active scope doesn't open, or behind a link to one. When either path can't be resolved,
+/// a file that is gone included, the answer is [`same_path_text`]'s, so a deleted file still matches
+/// its open editing session. In the browser it is [`same_path_text`].
 pub fn same_file(a: &str, b: &str) -> bool {
     if a == b {
         return true;
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let reachable = |p: &str, other: &str| design_path_refusal(p, Some(other)).is_none();
+        let reachable = |p: &str, other: &str| design_path_refusal(p, Some(other)).is_none() && !leaves_the_scope_by_a_share(p);
         if reachable(a, b)
             && reachable(b, a)
             && let (Ok(a), Ok(b)) = (canonicalize(a).map(system_spelling), canonicalize(b).map(system_spelling))
@@ -1865,6 +1877,16 @@ pub fn same_file(a: &str, b: &str) -> bool {
         }
     }
     same_path_text(a, b)
+}
+
+/// Whether `path` is on a network share, or a link on its way leads to one, that the scope active on
+/// this thread doesn't open ([`link_refusal`]). Only that: the scope's other rules are for paths an
+/// agent reads or writes, and a file is compared with the open design wherever that is and however
+/// it is spelled, by a short name too. `false` without a scope, and off Windows.
+#[cfg(not(target_arch = "wasm32"))]
+fn leaves_the_scope_by_a_share(path: &str) -> bool {
+    let refused = |scope: &PathScope| link_refusal(std::path::Path::new(path), |place| scope.place_refusal(place)).is_some();
+    cfg!(windows) && SCOPE.with(|s| s.borrow().as_ref().is_some_and(refused))
 }
 
 /// The temporary folder in the browser. std has none there (`std::env::temp_dir` panics on
@@ -2700,6 +2722,20 @@ mod tests {
         ] {
             assert!(scope.text_refusal(elsewhere).is_some(), "{elsewhere}");
         }
+        // To compare two paths, only which share it is counts, not how a name on it is spelled.
+        for (place, asked) in [
+            (r"\\nas\cad\jobs\x.sc", true),
+            (r"\\NAS\Cad\JOBS~1\x.sc", true),
+            (r"\\?\UNC\nas\cad\jobs\..\x.sc", true),
+            (r"\\nas\private\x.sc", false),
+            (r"\\other\cad\jobs\x.sc", false),
+            (r"\\nas", false),
+            (r"\\.\UNC\nas\cad\jobs\x.sc", false),
+            (r"\\.\pipe\x", false),
+            (r"\\?\GLOBALROOT\Device\Null", false),
+        ] {
+            assert_eq!(scope.place_refusal(place).is_none(), asked, "{place}");
+        }
         // Without a folder on a share, no share at all.
         let local = super::PathScope { roots: vec![r"\\?\C:\work".into()], ..Default::default() };
         assert!(local.text_refusal(r"\\nas\cad\jobs\x.sc").is_some());
@@ -3134,6 +3170,64 @@ mod tests {
         }
         // The same server named straight, for a design opened through the link.
         assert_eq!(design_path_refusal(&format!(r"{share}\a.sc"), Some(&text(r"far\host.sc"))), None);
+    }
+
+    /// Under a folder limit, two paths are compared on the disk only where the limit lets the disk be
+    /// asked: not on a share it doesn't open, nor behind a link to one. Files of this computer are
+    /// compared as without a limit, outside its folders and by a short name too, so the open design is
+    /// known however it is spelled. Comparing is no refusal of a path the agent asked for.
+    #[cfg(windows)]
+    #[test]
+    fn same_file_under_a_scope_follows_no_link_to_a_share() {
+        use super::{PathScope, file_calls, refused_paths, same_file, scoped};
+        use std::os::windows::fs::{symlink_dir, symlink_file};
+        let temp = tempfile::tempdir().unwrap();
+        let dir = super::long_names(temp.path());
+        let (mine, other) = (dir.join("the folder of the agent"), dir.join("the folder beside it"));
+        for folder in [&mine, &other] {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(folder.join("a.sc"), b"a").unwrap();
+        }
+        let text = |p: std::path::PathBuf| p.to_string_lossy().into_owned();
+        let own = text(mine.join("a.sc"));
+        let scope = PathScope::new([mine.clone()]);
+        let refused = refused_paths();
+        scoped(Some(scope.clone()), || {
+            for folder in [&mine, &other] {
+                let file = text(folder.join("a.sc"));
+                assert!(same_file(&file, &text(folder.join("A.SC"))), "{file}");
+                if let Some(short) = short_spelling(folder) {
+                    assert!(same_file(&file, &text(short.join("a.sc"))), "{file} by its short name");
+                }
+            }
+            assert!(!same_file(&own, &text(other.join("a.sc"))));
+        });
+        // Links need rights this account may lack (Windows without Developer Mode).
+        if symlink_dir(&mine, other.join("near")).is_err() {
+            eprintln!("skipped: this account may not make symbolic links");
+            return;
+        }
+        let share = r"\\files.invalid\cad";
+        for folder in [&mine, &other] {
+            symlink_dir(share, folder.join("far")).unwrap();
+            symlink_dir("far", folder.join("to-far")).unwrap();
+            symlink_file(format!(r"{share}\a.sc"), folder.join("far.sc")).unwrap();
+        }
+        scoped(Some(scope), || {
+            assert!(same_file(&own, &text(other.join(r"near\a.sc"))), "a link to a folder of this computer is followed");
+            let calls = file_calls();
+            for folder in [&mine, &other] {
+                for name in [r"far\a.sc", r"to-far\a.sc", "far.sc"] {
+                    let path = text(folder.join(name));
+                    assert!(!same_file(&path, &own) && !same_file(&own, &path), "{path}");
+                    assert!(same_file(&path, &text(folder.join(".").join(name))), "{path}: its text is still compared");
+                }
+            }
+            // Allowed to designs, the server is still none of the scope's.
+            super::allowing_hosts(&["files.invalid".to_string()], || assert!(!same_file(&format!(r"{share}\a.sc"), &own)));
+            assert_eq!(file_calls(), calls, "a path to a share was resolved");
+        });
+        assert_eq!(refused_paths(), refused);
     }
 
     /// The open design's folder counts only when it is safe (#205): strictly inside home (or the

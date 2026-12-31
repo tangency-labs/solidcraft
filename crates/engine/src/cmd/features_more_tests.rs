@@ -8,7 +8,7 @@ use solidcraft_doc::kernel::{Body, EdgeInfo};
 use solidcraft_doc::{ModelBody, ModelState};
 use std::cell::Cell;
 
-use super::{edge_floor, edge_mid};
+use super::{circle_pick, edge_floor, edge_mid};
 use crate::Session;
 
 #[test]
@@ -15213,6 +15213,170 @@ fn bench_edge_mid_sampled_bodies() {
     }
 }
 
+// `snap_point`'s `circle_center` asks a body for its circles, which makes its exact kernel form,
+// only when the point may reach one. The circle it finds is the one asking every body found.
+
+/// `circle_pick` as it was when it asked every body.
+fn circle_pick_before(st: &ModelState, at: Vec3) -> Result<Option<(Vec3, Vec3)>, String> {
+    use solidcraft_doc::kernel::{FaceSurface, circle_edge_at, face_edge_indices, face_surface, rim_circle};
+    let mut on_edge: Option<(f64, &Body, usize)> = None;
+    for b in &st.bodies {
+        if let Some((e, d)) = circle_edge_at(&b.body, at, solidcraft_doc::pick_reach(b), &[]).map_err(|e| e.to_string())?
+            && on_edge.is_none_or(|(x, ..)| d < x)
+        {
+            on_edge = Some((d, &b.body, e));
+        }
+    }
+    let mut found = on_edge.map(|(_, b, e)| (b, e));
+    for b in &st.bodies {
+        if found.is_some() {
+            break;
+        }
+        let walls = solidcraft_doc::appearance::faces_within(b, at, solidcraft_doc::pick_reach(b));
+        let walls = walls.into_iter().filter(|&f| matches!(face_surface(&b.body, f), Some(FaceSurface::Cylinder { .. })));
+        let rims: Vec<usize> = walls.flat_map(|f| face_edge_indices(&b.body, f)).collect();
+        if !rims.is_empty() {
+            found = circle_edge_at(&b.body, at, f64::MAX, &rims).map_err(|e| e.to_string())?.map(|(e, _)| (&b.body, e));
+        }
+    }
+    let Some((b, e)) = found else { return Ok(None) };
+    let rim = rim_circle(b, e).map_err(|e| e.to_string())?.ok_or("that circle lies between two round faces and faces out of its body neither way")?;
+    Ok(Some((rim.center, rim.axis.vec())))
+}
+
+/// `circle_pick` at `at`, checked bit for bit against asking every body. That search runs after it.
+fn same_circle_as_before(st: &ModelState, at: Vec3) -> Option<(Vec3, Vec3)> {
+    let bits = |r: &Result<Option<(Vec3, Vec3)>, String>| r.clone().map(|c| c.map(|(centre, axis)| (bits(Some(centre)), bits(Some(axis)))));
+    let after = circle_pick(st, at, &|_| true);
+    let before = circle_pick_before(st, at);
+    assert_eq!(bits(&after), bits(&before), "circle_pick at {at:?}");
+    after.ok().flatten()
+}
+
+/// A 10 x 6 x 4 plate with a bore of radius 1 through it at (3, 3), and `count` copies of it placed
+/// lazily as [`grid`] places its boxes.
+#[cfg(feature = "solidcore")]
+fn bored_grid(count: usize) -> (ModelState, Vec<[[f64; 4]; 4]>) {
+    let drill = solidcraft_kernel::cylinder(Vec3::new(3.0, 3.0, -1.0), Vec3::Z, 1.0, 6.0).unwrap();
+    let plate = solidcraft_kernel::boolean(&block([0.0; 3], [10.0, 6.0, 4.0]), &drill, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap();
+    let places: Vec<_> = (0..count).map(|i| placement(0.1 * i as f64, 0.05 * i as f64, grid_corner(i))).collect();
+    let copies: Vec<Body> = places.iter().map(|m| placed(&plate, *m)).collect();
+    assert!(copies.iter().all(Body::has_pending_lazy_record), "a plate placed rigidly is placed lazily");
+    (state(copies), places)
+}
+
+/// The point `p` of a part, where `m` places it.
+#[cfg(feature = "solidcore")]
+fn at_place(m: &[[f64; 4]; 4], p: [f64; 3]) -> Vec3 {
+    let on = |k: usize| m[0][k] * p[0] + m[1][k] * p[1] + m[2][k] * p[2] + m[3][k];
+    Vec3::new(on(0), on(1), on(2))
+}
+
+#[cfg(feature = "solidcore")]
+#[test]
+fn circle_pick_leaves_far_parts_unmoved_and_finds_the_bore() {
+    // On the bore's top rim, at the rim's centre, and on the bore's wall nearer the top: the top
+    // rim, whose centre is (3, 3, 4), facing up out of the plate.
+    for pick in [[4.0, 3.0, 4.0], [3.0, 3.0, 4.0], [4.0, 3.0, 2.5]] {
+        let (st, places) = bored_grid(60);
+        let m = &places[23];
+        let (centre, axis) = circle_pick(&st, at_place(m, pick), &|_| true).unwrap().unwrap();
+        assert!(centre.dist(at_place(m, [3.0, 3.0, 4.0])) < 1e-9, "{pick:?}: {centre:?}");
+        assert!(axis.dist(at_place(m, [0.0, 0.0, 1.0]) - at_place(m, [0.0; 3])) < 1e-9, "{pick:?}: {axis:?}");
+        let moved = st.bodies.iter().filter(|b| !b.body.has_pending_lazy_record()).count();
+        assert!((1..=3).contains(&moved), "{pick:?}: {moved} of 60 plates read");
+        same_circle_as_before(&st, at_place(m, pick));
+    }
+}
+
+#[cfg(feature = "solidcore")]
+#[test]
+fn circle_pick_finds_the_circle_asking_every_body_found() {
+    let mut rng = Rng(0x2821_2005);
+    let (mut found, mut none) = (0, 0);
+    for _ in 0..3 {
+        // Built again each round, so the placed copies start unmoved.
+        let (grid, places) = bored_grid(12);
+        let st = state(parts().into_iter().chain(grid.bodies.iter().map(|b| b.body.clone())).collect());
+        let points = sampled_points(&state(parts()));
+        for k in 0..60_usize {
+            let m = &places[rng.index(places.len())];
+            let turn = std::f64::consts::TAU * rng.unit();
+            let (s, c) = turn.det_sin_cos();
+            // From on the circle or the wall to past the reach (0.2 % of the body's size).
+            let off = [1e-6, 0.01, 0.03, 0.5][k / 6 % 4];
+            let at = match k % 6 {
+                0 => at_place(m, [3.0 + c, 3.0 + s, 4.0]) + rng.point(-off, off),
+                1 => at_place(m, [3.0, 3.0, 0.0]) + rng.point(-off, off),
+                2 => at_place(m, [3.0 + c, 3.0 + s, rng.within(0.0, 4.0)]) + rng.point(-off, off),
+                3 => near_one_of(&points, &mut rng, off),
+                4 => Vec3::new(25.0, 3.0, 0.0) + rng.point(-off, off),
+                _ => rng.point(-80.0, 80.0),
+            };
+            if same_circle_as_before(&st, at).is_some() {
+                found += 1;
+            } else {
+                none += 1;
+            }
+        }
+    }
+    assert!(found > 60 && none > 30, "{found} picks on a circle, {none} on none");
+    // Two bodies with the same circle: the first keeps it. A point not finite asks every body.
+    let pin = || solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 2.0, 5.0).unwrap();
+    assert!(same_circle_as_before(&state(vec![pin(), pin()]), Vec3::new(2.0, 0.0, 5.0)).is_some());
+    for at in [Vec3::new(f64::NAN, 0.0, 0.0), Vec3::new(0.0, f64::INFINITY, 0.0), Vec3::new(1e300, 0.0, 0.0)] {
+        same_circle_as_before(&state(vec![pin(), pin()]), at);
+    }
+}
+
+/// A cylinder of radius 3 and height 5 as an import may leave it: its top rim and the end of its
+/// seam lie 0.1 below the end of its wall, which their tolerance says.
+#[cfg(feature = "solidcore")]
+fn loose_rimmed_pin() -> Body {
+    use cad_values::brep::Curve;
+    let mut record = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 3.0, 5.0).unwrap().record().clone();
+    let mut lowered = 0;
+    for e in &mut record.edges {
+        match &mut e.curve {
+            Curve::Circle { frame, .. } if frame.origin[2] > 4.0 => {
+                frame.origin[2] = 4.9;
+                let Some(Curve::RationalSpline { knots, homogeneous }) = e.nurbs.as_deref() else { panic!("a rim has a form") };
+                let homogeneous = homogeneous.iter().map(|&[x, y, _, w]| [x, y, 4.9 * w, w]).collect();
+                e.nurbs = Some(Curve::RationalSpline { knots: knots.clone(), homogeneous }.into());
+            }
+            Curve::Line { start, end } => {
+                assert_eq!((start[2], end[2], e.interval), (0.0, 1.0, [0.0, 5.0]));
+                end[2] = 4.9 / 5.0;
+            }
+            _ => continue,
+        }
+        e.tolerance = 0.11;
+        lowered += 1;
+    }
+    assert_eq!(lowered, 2);
+    for v in record.vertices.iter_mut().filter(|v| v.point[2] > 4.0) {
+        v.point[2] = 4.9;
+        v.tolerance = 0.11;
+    }
+    Body::from_record(record).unwrap()
+}
+
+#[cfg(feature = "solidcore")]
+#[test]
+fn circle_pick_on_a_wall_past_its_loose_rim_finds_the_rim() {
+    let far = placement(0.0, 0.0, [40.0, 7.0, 1.0]);
+    for st in [state(vec![loose_rimmed_pin()]), state(vec![block([-30.0; 3], [-20.0; 3]), placed(&loose_rimmed_pin(), far)])] {
+        for turn in 0..16 {
+            let (s, c) = (std::f64::consts::TAU * f64::from(turn) / 16.0).det_sin_cos();
+            let on_wall = [3.0 * c, 3.0 * s, 4.97];
+            let at = if st.bodies.len() == 1 { Vec3::from(on_wall) } else { at_place(&far, on_wall) };
+            let pin = st.bodies.last().unwrap();
+            assert!(!pin.body.edges_may_reach(at, 2.0 * solidcraft_doc::pick_reach(pin)), "the wall runs on past the reach of its edges");
+            assert!(same_circle_as_before(&st, at).is_some(), "no rim at turn {turn} of 16");
+        }
+    }
+}
+
 // Refs #8842: the annular end of a revolved tube must accept a sketch.
 #[test]
 fn revolved_tube_end_accepts_an_exact_face_sketch() {
@@ -15763,6 +15927,27 @@ mod dome_emboss {
         assert!(added > 0.0, "{added}");
         let tag = s.model.results.last().and_then(|r| r.result_tag()).unwrap_or_default();
         assert!(tag.iter().any(|(family, _)| *family == "offset"), "{tag:?}");
+    }
+
+    /// A cut through two bodies names the boolean family in its saved tag, as a cut through one
+    /// does: each body is cut on a thread of its own, and what the threads used is the feature's.
+    #[test]
+    fn a_cut_through_two_bodies_names_the_boolean_family() {
+        for bodies in [1, 2] {
+            let mut s = Session::default();
+            for (i, name) in ["A", "B"].into_iter().take(bodies).enumerate() {
+                let corner = [0.0, 0.0, 20.0 * i as f64];
+                let box_ = json!({"corner": corner, "length": 20, "width": 20, "height": 10, "operation": "new", "body_name": name});
+                run(&mut s, "solid.box", box_);
+            }
+            let bore = json!({"base": [10, 10, -5], "axis": [0, 0, 1], "radius": 3, "height": 50, "operation": "cut"});
+            run(&mut s, "solid.cylinder", bore);
+            let want = bodies as f64 * (4000.0 - 90.0 * std::f64::consts::PI);
+            let got = volume(&mut s);
+            assert!((got - want).abs() < 1e-3, "{bodies} bodies: {got}, by hand {want}");
+            let tag = s.model.results.last().and_then(|r| r.result_tag()).unwrap_or_default();
+            assert!(tag.iter().any(|(family, _)| *family == "boolean"), "{bodies} bodies: {tag:?}");
+        }
     }
 
     /// Over the pole, the dome's emboss is refused by name.
