@@ -76,8 +76,9 @@ pub struct Tx {
     start: Option<u64>,
     /// The newest undo step when `start` was made.
     before: Option<StepId>,
-    /// The undo history holds the step from before the dialog: later changes fold into it.
-    folded: bool,
+    /// The dialog's own undo step, from before its first change: while the history holds it,
+    /// later changes fold into it.
+    folded: Option<StepId>,
     /// The last parameters the canvas was given (tried once, whether they worked or not).
     tried: Option<Value>,
     /// The source the live preview made: a design that shows it was changed by the dialog itself.
@@ -440,7 +441,7 @@ fn kind_for(app: &SolveApp, entity: &str) -> Option<Kind> {
         font_filter: String::new(),
         start: None,
         before: None,
-        folded: false,
+        folded: None,
         tried: None,
         shown: None,
         placed: false,
@@ -499,7 +500,7 @@ pub(crate) fn place(app: &mut SolveApp, at: cad_values::Vec2, height: f64) {
         Some(Kind::Text(mut tx)) => {
             tx.start = Some(checkpoint);
             tx.before = before;
-            tx.folded = true;
+            tx.folded = newest_step(app);
             tx.placed = true;
             app.dialog = Some(match open {
                 Some(mut d) => {
@@ -545,14 +546,16 @@ pub(crate) fn place_next(app: &mut SolveApp, k: &mut Tx) {
 }
 
 /// Run one of the dialog's changes: the undo history keeps one step for the whole dialog (the
-/// first change's, which goes back to the design from before it).
+/// first change's, which goes back to the design from before it). Once Undo has taken that one
+/// back, the next change makes a new one.
 fn folded<T>(app: &mut SolveApp, k: &mut Tx, run: impl FnOnce(&mut SolveApp) -> T) -> T {
     let mut undo = std::mem::take(&mut app.session.undo);
     let out = run(app);
     let pushed = std::mem::take(&mut app.session.undo);
-    if !k.folded && !pushed.is_empty() {
+    let held = k.folded.is_some_and(|own| undo.iter().any(|step| step.id == own));
+    if !held && !pushed.is_empty() {
+        k.folded = pushed.iter().map(|step| step.id).next();
         undo.extend(pushed);
-        k.folded = true;
     }
     app.session.undo = undo;
     out
@@ -2006,6 +2009,32 @@ mod tests {
         let sid = h.app.session.active_sketch.unwrap();
         let source = &h.app.session.doc.sketch(sid).unwrap().link(&link).unwrap().source;
         assert!(matches!(source, LinkSource::Text { text, .. } if text == "I"), "Undo takes the text back: {source:?}");
+    }
+
+    #[test]
+    fn a_change_after_the_dialogs_step_was_undone_has_a_step_of_its_own() {
+        let (mut h, link, _) = setup();
+        h.app.start("sketch.edit_text");
+        h.frames(3);
+        replace(&mut h, "dialog:Text", "OK");
+        h.frames(2);
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.frames(2);
+        replace(&mut h, "dialog:Text", "No");
+        h.frames(2);
+        h.app.run("parameters.add", json!({"name":"w","expression":"5 mm"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget":"Cancel"})).unwrap();
+        h.frames(2);
+        let text = |h: &Harness| {
+            let sid = h.app.session.active_sketch.unwrap();
+            h.app.session.doc.sketch(sid).unwrap().link(&link).map(|l| l.source.clone())
+        };
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert!(matches!(text(&h), Some(LinkSource::Text { text, .. }) if text == "No"), "the parameter went back");
+        h.app.run("edit.undo", json!({})).unwrap();
+        let source = text(&h);
+        assert!(matches!(&source, Some(LinkSource::Text { text, .. }) if text == "I"), "Undo takes only the change back: {source:?}");
     }
 
     #[test]
