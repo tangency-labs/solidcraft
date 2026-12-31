@@ -11,7 +11,7 @@ use solidcraft_kernel_api::history::{Change, EdgeOrigin, FaceOrigin};
 use solidcraft_kernel_api::neutral::{BodyKind, EdgeCarrier, Model, SurfaceCarrier};
 use solidcraft_kernel_api::op_values::SEAM_ANGLE;
 use solidcraft_kernel_api::{
-    BackendError, BoolOp, HandedOver, HeldBody, HeldKernel, HeldLoop, HeldShell, NeutralBody, Primitive, StoredBody, Vec3, watch,
+    BackendError, BoolOp, HandedOver, HeldBody, HeldKernel, HeldLoop, HeldShell, NeutralBody, Place, PlaceOn, Primitive, StoredBody, Vec3, watch,
 };
 
 use crate::{NAME, RELEASE, ScxBody, ScxKernel, store, with_cx};
@@ -450,14 +450,19 @@ fn a_boolean_that_leaves_nothing_says_so() {
     assert!(combined(small, far, BoolOp::Intersect).unwrap().is_none());
 }
 
-/// Two boxes that share one corner and nothing else: scx joins them and warns that they hold
-/// together by a point, which can't be passed on yet.
+/// Two boxes that share one corner and nothing else are joined, with a note that names the point
+/// they hold together by. Joined where they overlap, they have none.
 #[test]
-fn a_result_with_a_warning_is_refused_by_the_warnings_name() {
+fn a_join_at_a_single_point_comes_with_a_note() {
     let one = Primitive::Box { a: Vec3::ZERO, b: v(10.0, 10.0, 10.0) };
-    let next = Primitive::Box { a: v(10.0, 10.0, 10.0), b: v(20.0, 20.0, 20.0) };
-    let e = combined(one, next, BoolOp::Union).unwrap_err();
-    assert!(matches!(&e, BackendError::Unsupported(why) if why.contains("Pinched")), "{e}");
+    let next = |from: f64| Primitive::Box { a: v(from, from, from), b: v(20.0, 20.0, 20.0) };
+    let joined = combined(one, next(10.0), BoolOp::Union).unwrap().unwrap();
+    assert_eq!(joined.topology().unwrap().unwrap().faces.len(), 12);
+    let notes = joined.notes();
+    let [note] = notes.as_slice() else { panic!("{notes:?}") };
+    assert!(note.text.contains("a single point, (10.000, 10.000, 10.000)"), "{note:?}");
+    assert_eq!(note.at, [Place { on: PlaceOn::Made, point: Some(v(10.0, 10.0, 10.0)), edge: None, face: None }]);
+    assert_eq!(combined(one, next(5.0), BoolOp::Union).unwrap().unwrap().notes(), []);
 }
 
 #[test]

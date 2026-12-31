@@ -8,7 +8,7 @@ use scx_num::math::{Affine, det3};
 use scx_num::vector3d::{Point3, Vec3};
 use solidcraft_kernel_api::history::{Change, FaceOrigin, FaceProv};
 use solidcraft_kernel_api::{
-    BackendError, BackendId, Exported, HeldBody, HeldEdge, HeldFace, HeldHistory, HeldLoop, HeldRegion, HeldShell, HeldTopology, NeutralBody,
+    BackendError, BackendId, Exported, HeldBody, HeldEdge, HeldFace, HeldHistory, HeldLoop, HeldRegion, HeldShell, HeldTopology, NeutralBody, Note,
     StoredBody,
 };
 
@@ -25,6 +25,8 @@ pub struct ScxBody {
     body: Brep,
     ids: Ids,
     history: Option<HeldHistory>,
+    /// What scx has to say about the operation that made it.
+    notes: Vec<Note>,
 }
 
 /// A body's faces, edges and vertices in scx's id order.
@@ -70,7 +72,7 @@ fn place<T: Ord>(ids: &[T], id: T, what: &str) -> Result<u64, BackendError> {
 impl ScxBody {
     /// `body` with no history.
     pub(crate) fn hold(body: Brep) -> ScxBody {
-        ScxBody { ids: Ids::of(&body), body, history: None }
+        ScxBody { ids: Ids::of(&body), body, history: None, notes: Vec::new() }
     }
 
     /// `body` made from no other: every edge new, and each face with its one role in `roles`.
@@ -92,6 +94,11 @@ impl ScxBody {
         let mut made = ScxBody::hold(body);
         made.history = Some(of(&made)?);
         Ok(made)
+    }
+
+    /// The body with what scx says of the operation that made it.
+    pub(crate) fn with_notes(self, notes: Vec<Note>) -> ScxBody {
+        ScxBody { notes, ..self }
     }
 
     /// Where the body's faces and edges are in scx's id order.
@@ -209,6 +216,10 @@ impl HeldBody for ScxBody {
 
     fn history(&self) -> Option<Result<HeldHistory, BackendError>> {
         self.history.clone().map(Ok)
+    }
+
+    fn notes(&self) -> Vec<Note> {
+        self.notes.clone()
     }
 
     fn store(&self) -> Option<Result<StoredBody, BackendError>> {
