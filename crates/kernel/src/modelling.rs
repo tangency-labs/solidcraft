@@ -20,7 +20,7 @@
 use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::{
     Axis2, BoolOp, ChamferSide, DraftCorner, EndChamfer, ExtrudeSides, FilletTurn, FirstFace, FurtherSide, HeldBody, HeldKernel, Helix, Modelling,
-    OpKind, Primitive, RailFit, RevolveSides, ShortSides, Taper, ThickWall, TrimKeep,
+    OpKind, Primitive, RailFit, RevolveSides, ShellNotes, ShortSides, Taper, ThickWall, TrimKeep,
 };
 
 use crate::{Body, FaceSetRefusal, FaceSetTool, PathSeg, PointPath, Result, SplitTool, SweepOptions, Which, which};
@@ -563,24 +563,24 @@ pub fn chamfer_end(body: &Body, end: &EndChamfer) -> Result<Body> {
 /// # Errors
 /// The kernel's refusal (walls that cannot be offset that far).
 pub fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
-    shell_with_walls(b, open, thickness).map(|(made, _)| made)
+    shell_noted(b, open, thickness).map(|(made, _)| made)
 }
 
-/// [`shell`], with each place where a feature it left solid leaves the wall thicker than asked
-/// (solidcore's shell says so; another kernel's gives none).
+/// [`shell`], with what it made otherwise than asked: walls thicker than that, inside corners left
+/// sharp (solidcore's shell says so; another kernel's gives none).
 ///
 /// # Errors
 /// Those of [`shell`].
-pub fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Result<(Body, Vec<ThickWall>)> {
+pub fn shell_noted(b: &Body, open: &[Vec3], thickness: f64) -> Result<(Body, ShellNotes)> {
     if let Some(made) = held_body_as(b, OpKind::Shell, |k, h| k.shell(h, open, thickness), |made| adopt::shell(b, open, thickness, made)) {
-        return made.map(|made| (made, Vec::new()));
+        return made.map(|made| (made, ShellNotes::default()));
     }
     #[cfg(feature = "backend-occt")]
     if let Some(made) = crate::foreign::asked(|| solidcraft_kernel_solidcore::occt_exchange::shell(b, open, thickness)) {
-        return made.map(|made| (made, Vec::new()));
+        return made.map(|made| (made, ShellNotes::default()));
     }
     match which(OpKind::Shell) {
-        Which::Solidcore => crate::held_kernel::reran(OpKind::Shell.name(), || Solidcore.shell_with_walls(b, open, thickness)),
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Shell.name(), || Solidcore.shell_noted(b, open, thickness)),
     }
 }
 
@@ -592,6 +592,7 @@ pub fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Result<(Body
 /// # Errors
 /// The kernel's refusal (walls that cannot be offset that far).
 pub fn shell_outward(b: &Body, open: &[Vec3], thickness: f64) -> Result<Option<(Body, Vec<ThickWall>)>> {
+    crate::held_kernel::only_solidcore(&[b], OpKind::Shell.name())?;
     match which(OpKind::Shell) {
         Which::Solidcore => crate::held_kernel::reran(OpKind::Shell.name(), || Solidcore.shell_outward(b, open, thickness)),
     }
@@ -1663,6 +1664,58 @@ mod tests {
             assert!(refused(&crate::half_space_part(&probes, &middle, true).unwrap_err()));
             assert!(refused(&delete_faces(&probes, &[0]).unwrap_err()));
         });
+    }
+
+    /// The makers that were called past the router are held to the rule as well: in the probe's work
+    /// they refuse its own cube, or make nothing from nothing, and take solidcore's cube. A
+    /// rectangle 1 by 2 turned about its side is a cylinder of 2 pi in solidcore's work; in the
+    /// probe's the probe is asked, which cannot revolve, so there is none.
+    #[test]
+    fn makers_once_called_past_the_router_are_held_to_the_rule_too() {
+        use crate::bead::{self, BeadFace, End, OutsideCorners};
+        use crate::held_kernel::WorkKernel;
+        use solidcraft_kernel_probe::{NAME, ProbeKernel};
+        let v = Vec3::new;
+        let probe = WorkKernel::only(std::sync::Arc::new(ProbeKernel));
+        let make = || box_solid(v(0.0, 0.0, 0.0), v(10.0, 10.0, 10.0)).unwrap();
+        let (own, probes) = (make(), probe.run(make));
+        let refused = |e: &crate::KernelError| matches!(e, crate::KernelError::Refused { kernel, .. } if kernel == NAME);
+        let ends = [End::default(); 2];
+        let corner = OutsideCorners::default();
+        let weld = |b: &Body| bead::weld(b, &[], BeadFace::Arc(0.0), &[], &[], ends, &corner).map(drop);
+        let among = |b: &Body| bead::weld_among(&[b], &[], BeadFace::Arc(0.0), &[], ends, &[], &[], &corner).map(drop);
+        let shelled = |b: &Body| shell_outward(b, &[v(5.0, 5.0, 10.0)], 1.0).map(drop);
+        let parts = |b: &Body| crate::rounded_parts(b, v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0)).map(drop);
+        let seams = |b: &Body| crate::seam_ends_set_apart(b).map(drop);
+        let largest = |b: &Body| crate::chamfer_max_why(b, &[v(5.0, 0.0, 10.0)], 20.0, None).map(drop);
+        let largest_sides =
+            |b: &Body| crate::chamfer_sides_max_why(b, &[v(5.0, 0.0, 10.0)], 20.0, crate::ChamferSide::Distance(20.0), true).map(drop);
+        let rod = || crate::revolve_about_axis(Vec3::ZERO, v(0.0, 0.0, 1.0), &[[0.0, 0.0], [1.0, 0.0], [1.0, 2.0], [0.0, 2.0]]);
+        let reduced = |b: &Body| crate::fillet_max_each_removing(b, &[v(5.0, 0.0, 10.0)], 20.0, FilletTurn::Auto, None).map(drop);
+        let makers: [(&str, &dyn Fn(&Body) -> Result<()>); 8] = [
+            ("fillet_max_each_removing", &reduced),
+            ("weld", &weld),
+            ("weld_among", &among),
+            ("shell_outward", &shelled),
+            ("rounded_parts", &parts),
+            ("seam_ends_set_apart", &seams),
+            ("chamfer_max_why", &largest),
+            ("chamfer_sides_max_why", &largest_sides),
+        ];
+        probe.run(|| {
+            for (name, maker) in makers {
+                assert!(refused(&maker(&probes).unwrap_err()), "{name} takes the probe's cube");
+                assert!(!maker(&own).is_err_and(|e| refused(&e)), "{name}: solidcore says itself what it thinks of its cube");
+            }
+            assert!(refused(&crate::sew(&[]).unwrap_err()));
+            assert!(refused(&crate::bridge(&[], &[], [solidcraft_kernel_api::Continuity::G0; 2], [1.0; 2]).unwrap_err()));
+            // The probe is asked to turn it, and it turns nothing.
+            assert!(rod().is_empty());
+        });
+        let rod = rod();
+        assert_eq!(rod.len(), 1);
+        let volume = crate::measure::measure_mass(&rod[0]).unwrap().volume;
+        assert!((volume - 2.0 * std::f64::consts::PI).abs() < 1e-6, "{volume}");
     }
 
     /// Where bodies cross by design the work's kernel takes the other's in: named by the caller,

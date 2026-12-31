@@ -9212,6 +9212,11 @@ pub struct Document {
     /// differs; nothing reads it to build.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel: Option<crate::kernel_stamp::DesignKernel>,
+    /// The kernel designs run on can't build this one, which runs on solidcore
+    /// ([`crate::kernel_stamp::KeptOnSolidcore`], `format/pending/kept-on-solidcore.rs`): left out
+    /// otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::kernel_stamp::KeptOnSolidcore::if_readable")]
+    pub kept_on_solidcore: Option<crate::kernel_stamp::KeptOnSolidcore>,
     /// The kernel this open design runs on ([`crate::kernel_stamp::RunsOn`]): the program's unless
     /// it was given its own. Never saved.
     #[serde(skip)]
@@ -10096,6 +10101,7 @@ impl Document {
             units: default_units(),
             certify_geometry: false,
             kernel: None,
+            kept_on_solidcore: None,
             runs_on: Default::default(),
             metadata: Default::default(),
             params: Vec::new(),
@@ -10651,6 +10657,7 @@ impl Document {
             units,
             certify_geometry,
             kernel,
+            kept_on_solidcore,
             runs_on,
             metadata,
             params,
@@ -10766,6 +10773,7 @@ impl Document {
             && *certify_geometry == other.certify_geometry
             && *threads_as_symbols == other.threads_as_symbols
             && *kernel == other.kernel
+            && *kept_on_solidcore == other.kept_on_solidcore
             && *runs_on == other.runs_on
             && *reserved_body_names == other.reserved_body_names
             && *first_box_picks == other.first_box_picks
