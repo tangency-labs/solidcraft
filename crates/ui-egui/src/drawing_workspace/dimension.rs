@@ -54,6 +54,7 @@ use crate::{
     SolveApp,
     dim_view::DimensionOrientation,
     drawing_sheet_page::{OnScreen, text_snap::TextSnap},
+    drawing_tool_panel::{LockRows, RotatedRows},
     ui_kit::{self, Action, Button},
 };
 
@@ -1031,26 +1032,44 @@ fn outline_kind(picks: &[Picked], at: Vec2) -> Option<Value> {
     }
 }
 
-/// The card's direction lock (#32740): the sketch tool's four choices, in its words and order, then
-/// Rotated with its Angle field and Pick edge button. A change shows in the preview at once.
-fn lock_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
-    let current = lock(app).clone();
-    let mut options: Vec<&str> = DimensionOrientation::ALL.iter().map(|choice| app.tr_by_id(choice.label_id())).collect();
+/// The direction lock's choices (#32740): the sketch tool's four, in its words and order, then
+/// Rotated. With them, which one the tool measures by.
+fn lock_choices(app: &SolveApp) -> (Vec<&'static str>, usize) {
+    let mut options: Vec<&str> = DimensionOrientation::ALL.iter().map(|choice| solidcraft_ui_text::tr_by_id(choice.label_id())).collect();
     options.push(tr!("ui.drawing_dimension_tool.rotated"));
-    let mut selected = if current.rotated {
+    let current = lock(app);
+    let selected = if current.rotated {
         DimensionOrientation::ALL.len()
     } else {
         DimensionOrientation::ALL.iter().position(|choice| *choice == current.orientation).unwrap_or(0)
     };
+    (options, selected)
+}
+
+/// Locks the tool to the choice at `selected` in [`lock_choices`].
+fn choose_lock(app: &mut SolveApp, selected: usize) {
+    match DimensionOrientation::ALL.get(selected) {
+        Some(choice) => set_orientation(app, *choice),
+        None => choose_rotated(app),
+    }
+}
+
+/// Starts Pick edge, or ends it when it waits for its edge.
+fn toggle_picking_edge(app: &mut SolveApp) {
+    let lock = Lock { picking_edge: !lock(app).picking_edge, ..lock(app).clone() };
+    set_lock(app, lock);
+}
+
+/// The docked panel's direction lock: its choices, then Rotated's Angle field and Pick edge button.
+/// A change shows in the preview at once. The card has the same rows ([`lock_draft`]).
+fn lock_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
+    let (options, mut selected) = lock_choices(app);
     let mut changed = false;
     ui_kit::row(ui, app.tr_by_id("sketch.dimension_orientation"), |ui| {
         changed = ui_kit::dropdown(ui, "drawing_dimension_orientation", &mut selected, &options).changed();
     });
     if changed {
-        match DimensionOrientation::ALL.get(selected) {
-            Some(choice) => set_orientation(app, *choice),
-            None => choose_rotated(app),
-        }
+        choose_lock(app, selected);
     }
     if !lock(app).rotated {
         return;
@@ -1065,13 +1084,39 @@ fn lock_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     let style = if picking { Button::SmallSelected } else { Button::Small };
     if ui_kit::button(ui, tr!("ui.drawing_dimension_tool.pick_edge"), style).clicked() {
-        let lock = Lock { picking_edge: !picking, ..lock(app).clone() };
-        set_lock(app, lock);
+        toggle_picking_edge(app);
     }
     if lock(app).picking_edge {
         ui_kit::text(ui, tr!("ui.drawing_dimension_tool.pick_edge_hint"), ui_kit::Text::Note("ui.drawing_dimension_tool.pick_edge_hint"));
     } else if lock(app).rotation(&app.session.doc).is_none() {
         ui_kit::text(ui, tr!("ui.drawing_dimension_tool.not_an_angle"), ui_kit::Text::Error("ui.drawing_dimension_tool.not_an_angle"));
+    }
+}
+
+/// The card's direction rows this frame, as [`lock_rows`] has them.
+fn lock_draft(app: &SolveApp) -> LockRows {
+    let (options, selected) = lock_choices(app);
+    let current = lock(app);
+    let rotated = current.rotated.then(|| RotatedRows {
+        angle: current.angle.clone(),
+        pick_edge: false,
+        picking: current.picking_edge,
+        wrong: current.rotation(&app.session.doc).is_none(),
+    });
+    LockRows { options, selected, rotated }
+}
+
+/// Takes what the card's direction rows changed from `before`, one change a frame.
+fn take_lock_draft(app: &mut SolveApp, before: &LockRows, after: &LockRows) {
+    if after.selected != before.selected {
+        return choose_lock(app, after.selected);
+    }
+    let (Some(was), Some(now)) = (&before.rotated, &after.rotated) else { return };
+    if now.angle != was.angle {
+        set_rotated(app, &now.angle);
+    }
+    if now.pick_edge {
+        toggle_picking_edge(app);
     }
 }
 
@@ -1163,16 +1208,21 @@ pub(super) fn show(app: &mut SolveApp, host: Host<'_>) {
         }),
         Host::Card(ctx) => {
             let title = super::Tool::Dimension(None).title();
-            crate::drawing_tool_panel::placing(app, ctx, "drawing:dimension", "drawing.dimension", title, None, |app, body| {
+            let before = lock_draft(app);
+            let mut lock = before.clone();
+            let answer = crate::drawing_tool_panel::placing(app, ctx, "drawing:dimension", "drawing.dimension", title, None, |app, body| {
                 crate::drawing_tool_panel::dimension_fields(
                     body,
                     (key, &text),
+                    &mut lock,
                     &mut app.drawing_workspace.prefer_hidden_dimension,
                     straight.then_some(&mut overall),
                     slots.then_some(&mut slot_centres),
                     chosen.as_mut(),
                 );
-            })
+            });
+            take_lock_draft(app, &before, &lock);
+            answer
         }
     };
     if overall != previous.0 {

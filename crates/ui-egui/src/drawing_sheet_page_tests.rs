@@ -5178,6 +5178,53 @@ fn dimension_finish_keeps_both_picks_and_reports_a_refused_preview() {
     assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().dimensions.len(), before);
 }
 
+/// The Dimension card has the docked panel's direction rows, in the same order, and they set the same
+/// way: Rotated along the plate's left edge, picked for it, measures that edge's 20 mm.
+#[test]
+fn dimension_card_measures_the_way_its_direction_rows_say_as_the_docked_panel_does() {
+    for card in [false, true] {
+        let (mut h, _) = holed_plate_dimensioning();
+        h.app.preferences.drawing_dimension_card = card;
+        h.frames(3);
+        assert_eq!(in_a_card(&h), card);
+        assert!(h.widget("Pick edge").is_none(), "only Rotated has its angle and Pick edge");
+        h.step(&json!({"widget": "Auto"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": "Rotated"})).unwrap();
+        h.frames(3);
+        let rows = ["Rotated", "Angle", "Pick edge", tr!("ui.drawing_dimension_tool.prefer_hidden")];
+        let down: Vec<f64> = rows.iter().map(|row| h.widget(row).unwrap_or_else(|| panic!("card {card}: no {row}"))[1]).collect();
+        assert!(down.is_sorted_by(|a, b| a < b), "card {card}: {down:?}");
+
+        let told = |id: &str| crate::scenario::rect_of(&format!("dialog:report:{id}")).is_some();
+        assert!(!told("ui.drawing_dimension_tool.not_an_angle"));
+        h.step(&json!({"widget": "Pick edge"})).unwrap();
+        h.frames(2);
+        click_paper(&mut h, 115.0, 180.0);
+        assert!(!crate::drawing_workspace::dimension::has_picks(&h.app), "card {card}: the edge gives the way, it isn't picked");
+        let read = dimension_of(&mut h, &[(115.0, 180.0)], (105.0, 180.0));
+        assert!((number(&read["value"]) - 20.0).abs() < 1e-6, "card {card}: {read}");
+    }
+}
+
+/// The Dimension card's Angle field takes what is typed: words are refused in the card, and 30
+/// degrees measures the plate's 100 mm edge along that way.
+#[test]
+fn dimension_card_takes_a_typed_angle() {
+    use crate::drawing_workspace::dimension::choose_rotated;
+    let (mut h, _) = holed_plate_dimensioning();
+    h.app.preferences.drawing_dimension_card = true;
+    choose_rotated(&mut h.app);
+    h.frames(3);
+    for (typed, wrong) in [("thirty", true), ("30", false)] {
+        h.run(&json!([{"click": {"handle": "drawing:dimension:angle"}}, {"key": "A", "cmd": true}, {"text": typed}])).unwrap();
+        h.frames(3);
+        assert_eq!(crate::scenario::rect_of("dialog:report:ui.drawing_dimension_tool.not_an_angle").is_some(), wrong, "{typed}");
+    }
+    let read = dimension_of(&mut h, &[(125.0, 175.0)], (140.0, 160.0));
+    assert!((number(&read["value"]) - 100.0 * cad_geom::det::sin_cos(30f64.to_radians()).1).abs() < 1e-6, "{read}");
+}
+
 /// Enter places the dimension the picks make where its preview is, as a click there does (#22661):
 /// the plate's bottom edge, then Enter with the pointer above the view, off every edge. It is the
 /// same dimension a click at that place adds, the picks are gone and the tool is still in hand.
