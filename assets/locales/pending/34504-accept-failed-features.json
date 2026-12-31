@@ -1,0 +1,42 @@
+{
+  "en": {
+    "prefs.accept_failed_features": "Allow acceptance of failed features",
+    "prefs.accept_failed_features_tip": "OK in a feature window keeps the feature even when it fails to build. It stays in the timeline with its error, and the design saves with it, so you can report it or fix it later.",
+    "ui.kept_failed_feature": "Feature kept, though it fails: {error}"
+  },
+  "ar": {
+    "prefs.accept_failed_features": "السماح بقبول الميزات الفاشلة",
+    "prefs.accept_failed_features_tip": "يحتفظ زر موافق في نافذة الميزة بالميزة حتى عندما يفشل بناؤها. تبقى في المخطط الزمني مع خطئها، ويُحفظ التصميم معها، لتتمكن من الإبلاغ عنها أو إصلاحها لاحقًا.",
+    "ui.kept_failed_feature": "تم الاحتفاظ بالميزة رغم فشلها: {error}"
+  },
+  "de": {
+    "prefs.accept_failed_features": "Fehlgeschlagene Features übernehmen erlauben",
+    "prefs.accept_failed_features_tip": "OK in einem Feature-Fenster behält das Feature, auch wenn es sich nicht aufbauen lässt. Es bleibt mit seinem Fehler in der Zeitleiste, und das Design wird damit gespeichert, sodass Sie es melden oder später beheben können.",
+    "ui.kept_failed_feature": "Feature behalten, obwohl es fehlschlägt: {error}"
+  },
+  "he": {
+    "prefs.accept_failed_features": "לאפשר קבלה של תכונות שנכשלו",
+    "prefs.accept_failed_features_tip": "אישור בחלון תכונה שומר את התכונה גם כשבנייתה נכשלת. היא נשארת בציר הזמן עם השגיאה שלה, והתכנון נשמר איתה, כך שאפשר לדווח עליה או לתקן אותה מאוחר יותר.",
+    "ui.kept_failed_feature": "התכונה נשמרה למרות שהיא נכשלת: {error}"
+  },
+  "ja": {
+    "prefs.accept_failed_features": "失敗したフィーチャーの確定を許可",
+    "prefs.accept_failed_features_tip": "フィーチャーウィンドウの OK で、作成に失敗したフィーチャーも残します。エラー付きでタイムラインに残り、デザインもそのまま保存されるので、後で報告や修正ができます。",
+    "ui.kept_failed_feature": "失敗していますがフィーチャーを残しました: {error}"
+  },
+  "ko": {
+    "prefs.accept_failed_features": "실패한 피처 수락 허용",
+    "prefs.accept_failed_features_tip": "피처 창에서 확인을 누르면 생성에 실패한 피처도 유지합니다. 오류와 함께 타임라인에 남고 디자인도 그대로 저장되므로 나중에 보고하거나 고칠 수 있습니다.",
+    "ui.kept_failed_feature": "실패했지만 피처를 유지했습니다: {error}"
+  },
+  "vi": {
+    "prefs.accept_failed_features": "Cho phép chấp nhận các tính năng bị lỗi",
+    "prefs.accept_failed_features_tip": "Nút OK trong cửa sổ tính năng giữ lại tính năng ngay cả khi không dựng được. Tính năng nằm trong dòng thời gian cùng lỗi của nó, và thiết kế được lưu kèm, để bạn báo cáo hoặc sửa sau.",
+    "ui.kept_failed_feature": "Đã giữ tính năng dù nó bị lỗi: {error}"
+  },
+  "zh": {
+    "prefs.accept_failed_features": "允许接受失败的特征",
+    "prefs.accept_failed_features_tip": "在特征窗口中点击确定时，即使特征构建失败也会保留。它会带着错误留在时间线中，设计也会连同它一起保存，以便之后报告或修复。",
+    "ui.kept_failed_feature": "已保留特征，但它构建失败：{error}"
+  }
+}

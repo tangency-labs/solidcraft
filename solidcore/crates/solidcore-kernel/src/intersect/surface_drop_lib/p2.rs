@@ -70,6 +70,9 @@
 //!   the point the pole point continues (the drop point, the span's start) is on that
 //!   end: upstream's in-domain image of the natural domain could put the point across
 //!   the seam from its curve, out of a drop domain that ends there ([`keep_seam_side`]).
+//! - **A point near a pole.** Not upstream (#29854): a drop point the singularity test
+//!   reads as singular is on the pole only within the larger of the drop's tolerance and
+//!   the intersection tolerance of it ([`only_at_a_pole`]).
 //! - **Not ported here.** The `SM_DEBUG_CODE` blocks, the `SM_ASSERT`s and the
 //!   messages (`MSG` at 2000 control points).
 
@@ -84,10 +87,10 @@ use crate::geom::geom_utility::p1::{
 };
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::solution_array::SolutionArray;
-use crate::geom::tol::scaled_zero2;
+use crate::geom::tol::{scaled_zero2, ZONE_TOL_3D};
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::geom::vector3d::{Point3, Vec3};
-use crate::kernel::Kernel;
+use crate::kernel::{Kernel, PoleReading};
 use crate::math::{max2, max3, rad_to_deg, EFF_ZERO, EFF_ZERO_SQ, PI};
 use crate::nurbs::b_spline_curve::p1::{BSplineCurveForm, CanonicalData, KnotType};
 use crate::nurbs::b_spline_curve::BSplineCurve;
@@ -105,6 +108,7 @@ use crate::topology::ObjectHandle;
 use super::boundary_moves::{fix_boundary_curves_bounded, MoveBound};
 use super::knot_lines::KnotLines;
 use super::p1::{fix_boundary_curves, DropPt, SM_ERR_OUTSIDE_OF_DOMAIN, SM_SUCCESS};
+use super::p3::start_at_a_pole;
 
 /// `SM_ERR_INVALID_INPUT` (`SmMessages.h`).
 pub use crate::error::SM_ERR_INVALID_INPUT;
@@ -157,6 +161,11 @@ pub struct DropOffset {
     /// Not upstream: the drop surface's `C0` knot lines ([`KnotLines`]); none until
     /// [`DropOffset::set_knot_lines`].
     knot_lines: KnotLines,
+    /// Not upstream (#29854): which points near a pole the steps take for the pole.
+    reading: PoleReading,
+    /// Not upstream (#29854): whether a point the singularity test reads as singular was
+    /// taken as off the pole ([`DropOffset::on_pole`]).
+    beside_pole: bool,
 }
 
 impl DropOffset {
@@ -168,7 +177,39 @@ impl DropOffset {
             singularities,
             surface: None,
             knot_lines: KnotLines::none(),
+            reading: PoleReading::ByDistance,
+            beside_pole: false,
         }
+    }
+
+    /// Not upstream (#29854): sets which points near a pole are taken for the pole.
+    pub(super) const fn set_pole_reading(&mut self, reading: PoleReading) {
+        self.reading = reading;
+    }
+
+    /// Not upstream (#29854): whether [`DropOffset::on_pole`] took a point the singularity
+    /// test reads as singular as off the pole.
+    pub(super) const fn passed_beside_pole(&self) -> bool {
+        self.beside_pole
+    }
+
+    /// Not upstream (#29854): whether `uv`, for which the singularity test answered `found`,
+    /// is on a pole by this drop's [`PoleReading`].
+    fn on_pole(
+        &mut self,
+        k: &Kernel,
+        surface: &Surface,
+        uv: Point2,
+        found: (bool, SurfParamType),
+        poles: Option<(u32, &[Point3; 4])>,
+        tol: f64,
+    ) -> Result<bool> {
+        let on_pole = match self.reading {
+            PoleReading::ByDerivatives => found.0,
+            PoleReading::ByDistance => only_at_a_pole(k, surface, uv, found, poles, tol)?,
+        };
+        self.beside_pole |= found.0 && !on_pole;
+        Ok(on_pole)
     }
 
     /// Not upstream: gives the drop surface's `C0` knot lines, which
@@ -378,6 +419,56 @@ fn is_singularity_with_poles(
         false,
     )?;
     Ok((r.singular, r.direction))
+}
+
+/// Not upstream (#29854): whether the singularity test's answer `found` for `uv` stands: only
+/// where the surface point lies within the larger of `tol` and the intersection tolerance (twice
+/// the zone tolerance) of a pole, to the rounding of the pole's coordinates
+/// ([`start_at_a_pole`] measures it, as at a drop's start). A boolean joins a corner that near
+/// a pole to the pole's vertex, so the curve ends on the pole there. `poles` are the surface's
+/// singular sides and their points, when known.
+///
+/// The test also reads a point as singular by its derivatives alone, in a band that grows
+/// with the surface: on a sphere of radius 100 it holds points 1.5e-4 from the pole. The
+/// drop gives a point on a pole the parameter of its curve's tangent, as the pole is one
+/// point; off the pole that moves it: the end of a circle passing 3e-5 beside a sphere's
+/// pole went to the longitude of its tangent, a quarter turn and 4.2e-5 away.
+///
+/// # Errors
+///
+/// Those of the singularities and the surface evaluation: [`SolidError::Unported`] and
+/// cancellation.
+fn only_at_a_pole(
+    k: &Kernel,
+    surface: &Surface,
+    uv: Point2,
+    found: (bool, SurfParamType),
+    poles: Option<(u32, &[Point3; 4])>,
+    tol: f64,
+) -> Result<bool> {
+    let (singular, direction) = found;
+    if !singular || direction == SurfParamType::Neither {
+        return Ok(singular);
+    }
+    let known = if poles.is_some() {
+        None
+    } else {
+        ignored(surface.get_singularities(k, true, false))?
+    };
+    let found_poles = known
+        .as_ref()
+        .and_then(|s| s.pole_points.as_ref().map(|points| (s.singular, points)));
+    let Some((sides, points)) = poles.or(found_poles).filter(|(sides, _)| *sides != SS_NONE) else {
+        // no pole to measure from: the answer stands
+        return Ok(true);
+    };
+    let far = [SS_UMIN, SS_VMIN, SS_UMAX, SS_VMAX]
+        .into_iter()
+        .zip(points)
+        .filter(|(side, _)| sides & side != 0)
+        .fold(0.0, |m, (_, pole)| max2(m, pole.max_dimension()));
+    let reach = max2(tol, 2.0 * ZONE_TOL_3D) + EFF_ZERO * (1.0 + far);
+    start_at_a_pole(k, surface, uv, sides, points, reach)
 }
 
 /// `crSurface.IsOnSeam(uv, &dTol3d)` (virtual: the plane override, never on a seam;
@@ -666,10 +757,14 @@ impl DropPt {
         // param is on a pole - change it's UV pos so that the Crv1stDeriv lines up with
         // the sole SrfTangent
         let mut singular_direction = SurfParamType::U;
+        self.beside_pole = false;
         let on_pole = singularities != SS_NONE && {
-            let (is, dir) = is_singularity(k, surface, self.uv_pd[0], approx_tol_3d)?;
-            singular_direction = dir;
-            is
+            let uv = self.uv_pd[0];
+            let found = is_singularity(k, surface, uv, approx_tol_3d)?;
+            singular_direction = found.1;
+            let on_pole = offset.on_pole(k, surface, uv, found, None, approx_tol_3d)?;
+            self.beside_pole = found.0 && !on_pole;
+            on_pole
         };
         self.on_pole = Some(on_pole);
         if on_pole && self.degen_curve != Some(true) && adjust_pole_pt {
@@ -1166,7 +1261,7 @@ impl DropPt {
             end.uv_pd[0] = solution;
 
             // When SpanEnd[UV] is on a pole - adjust it's singular param value [061001]
-            let (singular, singular_direction) = match pole_points {
+            let found = match pole_points {
                 Some(poles) => is_singularity_with_poles(
                     k,
                     surface,
@@ -1177,7 +1272,12 @@ impl DropPt {
                 )?,
                 None => is_singularity(k, surface, end.uv_pd[0], approx_tol_3d)?,
             };
-            if singular {
+            let singular_direction = found.1;
+            // not upstream (#29854): only at the pole
+            let poles = pole_points
+                .and_then(|p| <&[Point3; 4]>::try_from(p).ok())
+                .map(|p| (singularities, p));
+            if offset.on_pole(k, surface, end.uv_pd[0], found, poles, approx_tol_3d)? {
                 let found = find_degen_param(
                     k,
                     surface,
@@ -1482,8 +1582,13 @@ pub(crate) fn near_pole_polygon(
         return Ok(None);
     }
     let (min, max) = (uv_domain.min(), uv_domain.max());
-    for (at_start, end_pt, inner) in [(true, p1, p2), (false, p4, p3)] {
-        if uv_domain.contains_point(inner, 0.0) {
+    for (at_start, end_pt, inner, beside_pole) in [
+        (true, p1, p2, start.beside_pole),
+        (false, p4, p3, end.beside_pole),
+    ] {
+        // not upstream (#29854): off the pole, moving the end along the side moves it on the
+        // surface
+        if beside_pole || uv_domain.contains_point(inner, 0.0) {
             continue;
         }
         let (singular, direction) = is_singularity(k, surface, end_pt, approx_tol_3d)?;

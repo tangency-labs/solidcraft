@@ -252,12 +252,14 @@ fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody, i: usize) -> b
                 continuity_id: format!("bo_cont_{name}"),
                 continuity_label: tr!("ui.boundary_curve_continuity", curve = name),
                 strength_id: format!("bo_strength_{name}"),
+                meets_id: format!("bo_meets_{name}"),
                 strength_label: tr!("ui.boundary_curve_strength", curve = name),
                 warning: invalid.then(|| tr!("ui.boundary_strength_out_of_range", curve = name, min = &min.to_string(), max = &max.to_string())),
                 selected: orders.iter().position(|g| *g == before).unwrap_or_default(),
                 before,
                 own,
                 strength,
+                meets: meets(app, name),
                 removed: false,
                 hovered: false,
                 focused: false,
@@ -282,6 +284,9 @@ fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody, i: usize) -> b
                     )
                     .with_help(&strength_tip),
                 );
+            }
+            if let Some(text) = &draft.meets {
+                children.push(Field::hint(&draft.meets_id, text));
             }
             fields.push(
                 Field::reference_card(&draft.key, &draft.summary, "surface_boundary", true, children)
@@ -333,6 +338,21 @@ fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody, i: usize) -> b
     enter
 }
 
+/// How the previewed surface meets the faces beside curve `name`, the worst over its edges: the gap,
+/// the angle and the curvature difference, as the continuity analysis measures them (#40199).
+/// `None` for a curve with Position, and while no preview shows.
+fn meets(app: &SolveApp, name: &str) -> Option<String> {
+    let side = app.preview.boundary_sides.iter().find(|side| side.curve == name)?;
+    let worst = |of: fn(&solidcraft_engine::kernel::SeamReport) -> f64| side.report.seams.iter().map(of).reduce(f64::max);
+    let (scale, unit) = crate::prefs::unit_scale(&app.session.doc.units);
+    Some(tr!(
+        "ui.boundary_curve_meets",
+        gap = &crate::prefs::show_mm(app, worst(|s| s.gap_mm.value)?, 1),
+        angle = &format!("{:.3}°", worst(|s| s.normal_angle_deg.value)?),
+        curvature = &format!("{:.5} /{unit}", worst(|s| s.curvature_jump_per_mm.value)? / scale)
+    ))
+}
+
 /// What a curve's row says after its name: its body and how many edges, or its sketch and curves.
 fn describe(s: &Session, chain: &Chain) -> String {
     match chain {
@@ -355,6 +375,9 @@ struct CurveDraft {
     continuity_label: String,
     strength_id: String,
     strength_label: String,
+    /// How the previewed surface meets the faces beside it ([`meets`]).
+    meets: Option<String>,
+    meets_id: String,
     warning: Option<String>,
     selected: usize,
     before: Continuity,

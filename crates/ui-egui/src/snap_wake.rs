@@ -13,7 +13,7 @@ use cad_values::Vec3;
 use egui::{Painter, Pos2, Stroke};
 use solidcraft_engine::Sel;
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_engine::snap::{SnapKind, SnapPoint};
+use solidcraft_engine::snap::{JointSlot, SnapKind, SnapPoint};
 
 use crate::SolveApp;
 use crate::viewport::{Hit, Proj};
@@ -38,6 +38,8 @@ pub struct Woken {
     /// a hole's circle the pointer is on its way to the centre, whatever shows through the hole
     /// (#11476).
     pub rims: Vec<(Vec3, Vec3)>,
+    /// Keep the slot's face with its middle so a hover never rereads the body's holes.
+    pub slots: Vec<JointSlot>,
     /// The design's revision the points were found in: an edit, undo or redo sleeps them.
     pub revision: u64,
 }
@@ -46,6 +48,12 @@ impl Woken {
     /// Whether `sel` is the item, or the crossed face, whose points are awake.
     pub fn has(&self, sel: &Sel) -> bool {
         [&self.item, &self.face].into_iter().flatten().any(|w| same_item(w, sel))
+    }
+
+    /// Only the body that offered a slot middle can supply the joint's normal.
+    pub(crate) fn slot(&self, sel: &Sel) -> Option<&JointSlot> {
+        let Sel::Vertex { body, point } = sel else { return None };
+        self.slots.iter().find(|slot| &slot.point.body == body && &slot.point.at == point)
     }
 
     /// Only this item's handles, without any contributed by a second face.
@@ -70,13 +78,28 @@ pub(crate) fn is_face_snap(s: &solidcraft_engine::Session, face: &Sel, pick: &Se
         if body == owner && solidcraft_engine::snap::snap_points(s, face).iter().any(|p| p.at == *point))
 }
 
-/// Whether the active dialog input takes snap points (Move, Align, Measure, joints).
+/// Whether the active dialog input takes snap points (Move, Align, Measure, joints, a section's
+/// plane while that is the active field).
 /// Not a joint origin's while the selection filter leaves Vertices out: its points could not be
 /// picked (#18255).
 fn input_takes(app: &SolveApp) -> bool {
     let Some(d) = app.dialog.as_ref() else { return false };
+    if !crate::dialogs::section::offers_picks(d) {
+        return false;
+    }
     let joint = crate::dialogs_assembly::takes_snaps(d);
     d.active_input().is_some_and(|i| i.accept & crate::selection::SNAP_POINTS != 0) && !(joint && app.ui.pick_off.iter().any(|x| x == "vertices"))
+}
+
+/// Whether the active dialog input is a field for one point of the model (`SelInput::point`)
+/// whose command keeps the point picked. Cell Grid and Living Hinge save only where it is, so
+/// the middle of an edge is not offered there: it would not follow the edge.
+fn keeps_point(app: &SolveApp) -> bool {
+    use crate::dialogs::Kind;
+    app.dialog.as_ref().is_some_and(|d| {
+        matches!(d.kind, Kind::OffsetPlane { .. } | Kind::AnglePlane { .. })
+            && d.active_input().is_some_and(|i| i.purpose == crate::selection::Purpose::Point)
+    })
 }
 
 /// Whether a sketch tool that places points is active (2D or 3D).
@@ -129,7 +152,9 @@ fn same_item(a: &Sel, b: &Sel) -> bool {
 ///
 /// A sketch curve under the pointer wakes its points even where the input doesn't take the
 /// curve itself (Move's points), so it is looked for among all the hits (`hits`), not only the
-/// hover.
+/// hover. So does an edge in a field that keeps one point of the model ([`keeps_point`]) and takes
+/// no edges: the hover never holds a straight one there, and its middle could not be picked
+/// (#39319).
 ///
 /// In a joint origin input snap points belong to a face (#11476): an edge, or a body vertex that
 /// isn't a woken point, stands for the flat face beside it ([`face_context`]; `hits` again),
@@ -173,10 +198,17 @@ pub fn update(app: &mut SolveApp, hits: &[Hit], keep: bool, near: Option<(&Proj,
         Some(h @ Hit::Edge { .. }) if joint => face_context(app, h, hits, near).or_else(|| item_of(app, h)),
         Some(h @ Hit::Vertex { point, .. }) if joint && !is_woken(*point) => face_context(app, h, hits, near),
         Some(h) => item_of(app, h),
+        // A section's pivot takes points only, so the edge or face under the pointer is no hover,
+        // but still shows its points (#44065).
+        None if app.dialog.as_ref().is_some_and(crate::dialogs::section::picks_pivot) => hits.iter().find_map(|h| item_of(app, h)),
         None => None,
     };
-    let curve = hits.iter().find_map(|h| item_of(app, h)).filter(|i| matches!(i, Sel::ExternalSketchCurve { .. }));
-    let Some(item) = curve.or(hovered) else { return };
+    let edges = keeps_point(app);
+    let under = hits
+        .iter()
+        .find_map(|h| item_of(app, h))
+        .filter(|i| matches!(i, Sel::ExternalSketchCurve { .. }) || (edges && matches!(i, Sel::Edge { .. })));
+    let Some(item) = under.or(hovered) else { return };
     if app.viewport.woken.has(&item) || app.viewport.woken.kept_over.as_ref().is_some_and(|k| same_item(k, &item)) {
         return;
     }
@@ -187,25 +219,26 @@ pub fn update(app: &mut SolveApp, hits: &[Hit], keep: bool, near: Option<(&Proj,
     }
     // Crossing a face of the rim's own body on the way to its centre keeps the rim's points and
     // adds the face's; a face of another body sleeps them and wakes its own.
-    let (points, rims) = offered(app, &item);
+    let offered_item = offered(app, &item);
     if let Sel::Face { body: face_body, .. } = &item
         && let Some(rim) = app.viewport.woken.item.clone().filter(|w| matches!(w, Sel::Edge { body, .. } if body == face_body))
     {
         // The rim's own points, without any an earlier crossed face added; then this face's.
-        let (rim_points, rim_rims) = offered(app, &rim);
+        let rim_points = offered(app, &rim);
         let w = &mut app.viewport.woken;
-        w.points = rim_points;
+        w.points = rim_points.points;
         // Only the face's own points are remembered as the face's: a point the rim already
         // shows there stays the rim's, as it is drawn and picked.
         let mut added = Vec::new();
-        for p in points {
+        for p in offered_item.points {
             let tol = 1e-6 * (1.0 + p.at.x.abs().max(p.at.y.abs()).max(p.at.z.abs()));
             if !w.points.iter().any(|q| (q.at.x - p.at.x).abs() <= tol && (q.at.y - p.at.y).abs() <= tol && (q.at.z - p.at.z).abs() <= tol) {
                 added.push(p);
             }
         }
         w.points.extend(added.iter().cloned());
-        w.rims = rim_rims.into_iter().chain(rims).collect();
+        w.rims = rim_points.rims.into_iter().chain(offered_item.rims).collect();
+        w.slots = offered_item.slots.into_iter().filter(|slot| added.iter().any(|p| p.at == slot.point.at)).collect();
         w.face = Some(item.clone());
         remember(app, &item, &added);
         return;
@@ -213,21 +246,33 @@ pub fn update(app: &mut SolveApp, hits: &[Hit], keep: bool, near: Option<(&Proj,
     // An item that offers nothing the woken points lack (a hole's rim after its wall, a woken
     // face's own edge) keeps them; it is remembered, so it is not asked again while it stays
     // under the pointer.
-    let within = |a: &[SnapPoint], b: &[SnapPoint]| a.iter().all(|x| b.iter().any(|y| y.at.dist(x.at) <= 1e-6 * (1.0 + x.at.len())));
-    if !app.viewport.woken.points.is_empty() && within(&points, &app.viewport.woken.points) {
+    // Coincident copies can offer identical points. A slot still belongs to the hovered copy.
+    let slot = !offered_item.slots.is_empty() || !app.viewport.woken.slots.is_empty();
+    let within = |a: &[SnapPoint], b: &[SnapPoint]| {
+        a.iter().all(|x| b.iter().any(|y| (!slot || x.body == y.body) && y.at.dist(x.at) <= 1e-6 * (1.0 + x.at.len())))
+    };
+    if !app.viewport.woken.points.is_empty() && within(&offered_item.points, &app.viewport.woken.points) {
         app.viewport.woken.kept_over = Some(item);
         return;
     }
-    remember(app, &item, &points);
-    app.viewport.woken = Woken { item: Some(item), face: None, points, kept_over: None, rims, revision: app.session.revision };
+    remember(app, &item, &offered_item.points);
+    app.viewport.woken = offered_item;
 }
 
 /// The points an item offers, found where the design keeps it ([`in_model`]), and the holes'
 /// centres among them, each with a point on its rim (#11476).
-fn offered(app: &SolveApp, item: &Sel) -> (Vec<SnapPoint>, Vec<(Vec3, Vec3)>) {
-    let from = solidcraft_engine::snap::snap_points_from(&app.session, &in_model(app, item));
-    let rims = from.iter().filter(|(p, _)| p.kind == SnapKind::Centre).filter_map(|(p, source)| source.edge.map(|e| (p.at, e))).collect();
-    (from.into_iter().map(|(p, _)| p).collect(), rims)
+fn offered(app: &SolveApp, item: &Sel) -> Woken {
+    use crate::dialogs::Kind;
+    use crate::dialogs_assembly::Asm;
+    let model = in_model(app, item);
+    let from = solidcraft_engine::snap::snap_points_from(&app.session, &model);
+    let mut w = Woken { item: Some(item.clone()), revision: app.session.revision, ..Default::default() };
+    if joint_input(app) && matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Assembly(Asm::Joint(_) | Asm::JointOrigin { .. }))) {
+        w.slots = solidcraft_engine::snap::joint_slot_points(&app.session, &model, &from);
+    }
+    w.rims = from.iter().filter(|(p, _)| p.kind == SnapKind::Centre).filter_map(|(p, source)| source.edge.map(|e| (p.at, e))).collect();
+    w.points = from.into_iter().map(|(p, _)| p).chain(w.slots.iter().map(|slot| slot.point.clone())).collect();
+    w
 }
 
 /// Whether the active input takes joint origins (Joint, Joint Origin, Motion Trace).
@@ -318,7 +363,8 @@ fn in_reach(app: &SolveApp, proj: &Proj, pos: Pos2) -> bool {
         (Some(c), Some(e)) => pos.distance(c) <= c.distance(e) + ON,
         _ => false,
     };
-    if shown_rims(app).into_iter().any(|(c, rim)| inside(c, rim)) {
+    let cut = own_cut(app);
+    if shown_rims(app).into_iter().any(|(c, rim)| crate::view_pick::section_keeps(&cut, c) && inside(c, rim)) {
         return true;
     }
     let centre = shown.iter().find(|(_, p)| p.kind == SnapKind::Centre).and_then(|(at, _)| proj.to_screen(*at));
@@ -347,6 +393,13 @@ fn in_model(app: &SolveApp, item: &Sel) -> Sel {
     }
 }
 
+/// What an open Section Analysis cuts away: it offers no point there (#44065). Empty for every
+/// other dialog and tool, and while nothing is awake.
+fn own_cut(app: &SolveApp) -> Vec<solidcraft_engine::SectionPlane> {
+    let section = app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Section { .. }));
+    if section && !app.viewport.woken.points.is_empty() { crate::viewport::section_planes(app) } else { Vec::new() }
+}
+
 /// The woken points where they show: a point of a body a Move dialog moves is where the move
 /// so far draws that body, not where the design keeps it.
 pub fn shown(app: &SolveApp) -> Vec<(Vec3, &SnapPoint)> {
@@ -365,7 +418,15 @@ pub fn shown(app: &SolveApp) -> Vec<(Vec3, &SnapPoint)> {
     {
         return Vec::new();
     }
-    app.viewport.woken.points.iter().filter(|p| p.body.is_empty() || app.body_drawn(&p.body)).map(|p| (at(p), p)).collect()
+    let cut = own_cut(app);
+    app.viewport
+        .woken
+        .points
+        .iter()
+        .filter(|p| p.body.is_empty() || app.body_drawn(&p.body))
+        .map(|p| (at(p), p))
+        .filter(|(at, _)| crate::view_pick::section_keeps(&cut, *at))
+        .collect()
 }
 
 /// The woken holes' rims (centre, point on the rim) where they show, as [`shown`] places the
@@ -385,16 +446,38 @@ fn shown_rims(app: &SolveApp) -> Vec<(Vec3, Vec3)> {
     }
 }
 
-/// How many woken points a dialog remembers (the oldest are forgotten first).
+/// How many woken points a dialog remembers besides the picked ones (the oldest are forgotten
+/// first).
 const REMEMBERED: usize = 256;
 
-/// Remember points woken by `item`, for [`snapped`].
+/// Remember points woken by `item`, for [`snapped`]. A point the dialog holds as a pick stays,
+/// however many others wake after it: the pick is only its place, and without the item that woke
+/// it an edge's middle would be sent as a vertex, which is the nearest corner.
 fn remember(app: &mut SolveApp, item: &Sel, points: &[SnapPoint]) {
     let seen = &mut app.viewport.snapped;
     seen.retain(|(_, p)| !points.iter().any(|q| q.at == p.at));
     seen.extend(points.iter().map(|p| (item.clone(), p.clone())));
-    let over = seen.len().saturating_sub(REMEMBERED);
-    seen.drain(..over);
+    if seen.len() <= REMEMBERED {
+        return;
+    }
+    let picks: Vec<Vec3> = app
+        .dialog
+        .iter()
+        .flat_map(|d| &d.inputs)
+        .flat_map(|i| &i.items)
+        .filter_map(|s| match s {
+            Sel::Vertex { point, .. } => Some(*point),
+            _ => None,
+        })
+        .collect();
+    // The picks don't count: a field that holds more of them than this still remembers the points
+    // just woken, which the next click can take.
+    let mut over = seen.iter().filter(|(_, p)| !picks.contains(&p.at)).count().saturating_sub(REMEMBERED);
+    seen.retain(|(_, p)| {
+        let forget = over > 0 && !picks.contains(&p.at);
+        over -= usize::from(forget);
+        !forget
+    });
 }
 
 /// The snap point picked at `at` while this dialog was open, and the item that woke it.

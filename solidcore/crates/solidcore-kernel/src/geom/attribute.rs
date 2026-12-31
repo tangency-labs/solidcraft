@@ -210,6 +210,11 @@ pub mod ids {
     /// `PiecewiseMerge` with `Behavior::Copy` so split fragments carry it to winding-number
     /// region selection, and removed immediately after.
     pub const OFFSET_VOID_ORIENT: u64 = 144;
+    /// Not upstream (tangency-labs/solidcraft#38616): the number of a surface body's free edge
+    /// before some of its faces move, set on each with `Behavior::Copy`, so what the move makes
+    /// of the edge carries it, and read and removed after the move
+    /// (`offset_faces::sheet_shape::FreeEdges`).
+    pub const FREE_EDGE: u64 = 146;
     /// `SM_AI_METRIC_BASE`: first of the ids used by metric attributes (150-199).
     pub const METRIC_BASE: u64 = 150;
     /// `SM_AI_MASS_PROPERTIES`.
@@ -1384,6 +1389,11 @@ impl AttributeStore {
     pub fn attributes(&self, obj: ObjectKey) -> Vec<AttributeHandle> {
         // CO-PORT(geom.a_object): SmAObject::GetAttributes
         self.lists.get(&obj).cloned().unwrap_or_default()
+    }
+
+    /// Whether `obj`'s attribute list holds any attribute.
+    pub(crate) fn is_attributed(&self, obj: ObjectKey) -> bool {
+        self.lists.get(&obj).is_some_and(|list| !list.is_empty())
     }
 
     /// Whether `h` is live and attached to `obj`'s attribute list.

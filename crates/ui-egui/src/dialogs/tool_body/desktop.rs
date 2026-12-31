@@ -3,7 +3,7 @@
 use super::{FieldsSink, PickLayout, Picks, ToolBody};
 use crate::dialogs::{Dialog, PickSlots, input_rows_range, surrender_keyboard_focus};
 use crate::prefs::OriginPlaneNames;
-use crate::tool_form::{Field, render};
+use crate::tool_form::{Field, adapter::placeholder, render};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,6 +25,8 @@ impl<'a> DesktopToolBody<'a> {
 impl ToolBody for DesktopToolBody<'_> {
     fn picks(&mut self, picks: Picks<'_>) {
         let range = picks.roles();
+        // input_rows_range renders each visible pick as a GeometryPick field,
+        // which already supplies the adapter's node and stable draft ID.
         let show = |ui: &mut egui::Ui| input_rows_range(picks.dialog, ui, picks.session, self.names, range);
         match picks.layout {
             PickLayout::Inline => show(self.ui),
@@ -53,9 +55,30 @@ impl ToolBody for DesktopToolBody<'_> {
         }
     }
 
+    fn scrub_source(&mut self, key: &str, source: &mut String, draw: impl FnOnce(&mut Self) -> Option<String>) {
+        use crate::tool_form::adapter;
+        let ctx = self.ui.ctx().clone();
+        let phase = adapter::active_phase(&ctx);
+        adapter::prepare_expression(&ctx, key, source);
+        if let Some(replacement) = draw(self) {
+            adapter::scrub_expression(&ctx, key, phase, source, replacement);
+        }
+    }
+
     fn note<'a>(&mut self, fields: impl IntoIterator<Item = Field<'a>>) {
         let rect = crate::tool_form::render_region(self.ui, fields);
         reveal_new_note(self.ui, rect);
+    }
+
+    fn show_in_view<'a>(&mut self, fields: impl IntoIterator<Item = Field<'a>>, first_frame: &mut Option<u64>) -> bool {
+        let shown = self.ui.scope(|ui| render(ui, fields));
+        let frame = self.ui.ctx().cumulative_frame_nr();
+        // Like a new note, allow for discarded passes and the next frame's panel height.
+        if frame <= first_frame.get_or_insert(frame).saturating_add(1) {
+            let rect = shown.response.rect;
+            self.ui.scroll_to_rect(rect.with_max_y(rect.max.y + crate::ui_kit::Panel::body_fade()), None);
+        }
+        shown.inner
     }
 
     fn hold_picks(&mut self, picks: PickSlots) -> Option<PickSlots> {
@@ -145,18 +168,24 @@ impl ToolBody for DesktopToolBody<'_> {
         view: crate::tool_form::shaft_figure::View,
         look: &crate::tool_form::shaft_figure::Look<'_>,
     ) {
+        placeholder(self.ui.ctx(), target, target);
         crate::tool_form::shaft_figure::show(self.ui, target, preview, view, look);
     }
 
     fn end_plate_ends(&mut self, labels: [&str; 2], enabled: [bool; 2]) -> [bool; 2] {
+        for (i, label) in labels.iter().enumerate() {
+            placeholder(self.ui.ctx(), &format!("end:{i}"), label);
+        }
         crate::end_plate_canvas::ends_buttons(self.ui, labels, enabled)
     }
 
     fn end_plate_plates(&mut self, label: &str, names: &[String], open: &mut bool) {
+        placeholder(self.ui.ctx(), "plates", label);
         crate::end_plate_canvas::plates_row(self.ui, label, names, open);
     }
 
     fn end_plate_preview(&mut self, app: &mut crate::SolveApp, k: &mut crate::dialogs_end_plate::EndPlate) {
+        placeholder(self.ui.ctx(), "end_plate_preview", "end_plate_preview");
         crate::end_plate_canvas::show(app, self.ui, k);
     }
 
@@ -246,6 +275,8 @@ pub(in crate::dialogs) fn advance_form_focus(d: &Dialog, ui: &mut egui::Ui, allo
             }
             m.move_focus(egui::FocusDirection::Next);
         });
+        // Pick fields drawn after this point are inputs too; Shift+Tab goes back to them.
+        crate::ui_kit::tab_past_pick_fields(ctx);
         ctx.request_repaint();
     }
 }
