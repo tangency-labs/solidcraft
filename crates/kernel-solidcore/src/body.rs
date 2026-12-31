@@ -1643,6 +1643,13 @@ impl Body {
         }
     }
 
+    /// Whether this thread's work is held to the very kernel that holds the body
+    /// ([`solidcraft_kernel_api::asked::held_to`]): SMLib has no say on it, its kernel's own check is
+    /// the check of it, and it is kept in that kernel's form. Not so on the program's route.
+    pub(crate) fn its_kernels_alone(&self) -> bool {
+        self.held_body().is_some_and(|held| solidcraft_kernel_api::asked::held_to().is_some_and(|kernel| kernel.name() == held.backend().0))
+    }
+
     /// The body made ready for exact queries by the kernel holding it
     /// ([`solidcraft_kernel_api::HeldBody::queries`]), asked in the body's own indices: what the
     /// router's `Query` answers it with, no record made. `None` when no other kernel holds it, or
@@ -2496,7 +2503,7 @@ impl Body {
     /// would send it (and kept there for the operations to come). `None` for a body SMLib takes,
     /// and for a mesh body (no operation sends one).
     pub fn smlib_refusal(&self) -> Option<&Refusal> {
-        if self.is_mesh() {
+        if self.is_mesh() || self.its_kernels_alone() {
             return None;
         }
         let _ = self.smlib();
