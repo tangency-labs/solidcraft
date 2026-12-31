@@ -630,6 +630,23 @@ fn coincident_keep(
     }
 }
 
+/// Whether two coincident faces, their face uses pointing the same way, are kept by
+/// [`coincident_keep`] though the regions of `primary` and of `other` on the two sides differ:
+/// where only one of the two faces is a sheet's. Upstream asks for equal regions on the first
+/// side, so whether a union kept the wall a solid stands on depended on which way the sheet
+/// faced: extruded from its own front, a sheet joined to the solid lost that wall and left the
+/// body open (solidcraft#11296). A sheet bounds no material whichever way it faces, so a union
+/// keeps the solid's wall on both sides of it. The other operations ask as upstream does.
+fn one_is_sheet(operation: BooleanOperation, primary: (i32, i32), other: (i32, i32)) -> bool {
+    let (first_equal, second_equal) = (primary.0 == other.0, primary.1 == other.1);
+    let sheet = |(a, b): (i32, i32)| a != 0 && b != 0;
+    let facing_away = operation == BooleanOperation::Union
+        && second_equal
+        && !first_equal
+        && sheet(primary) != sheet(other);
+    (first_equal && !second_equal) || facing_away
+}
+
 fn region_keep(
     operation: BooleanOperation,
     other: bool,
@@ -2247,10 +2264,10 @@ fn classify_edge_faces(
                 of,
                 intersector.approx_tol_3d(),
             )?;
-            let first_equal = void(primary, pf_regions.0)? == void(other, of_regions.0)?;
-            let second_equal = void(primary, pf_regions.1)? == void(other, of_regions.1)?;
-            let same_side = first_equal && second_equal;
-            let non_solid = first_equal && !second_equal;
+            let pf_voids = (void(primary, pf_regions.0)?, void(primary, pf_regions.1)?);
+            let of_voids = (void(other, of_regions.0)?, void(other, of_regions.1)?);
+            let same_side = pf_voids == of_voids;
+            let non_solid = one_is_sheet(operation, pf_voids, of_voids);
             // the coincident faceuses point the same way (FindRadialSector): when the
             // primary face bounds material, its faceuse faces it if its region is solid
             let slice_same = if operation == BooleanOperation::Slice {
@@ -3811,10 +3828,10 @@ fn on_boundary_pair_deleted(
             return Ok(false);
         };
         let of_regions = region_pair(opposite, opposite_fu)?;
-        let first_equal = void(source, pf_regions.0)? == void(opposite, of_regions.0)?;
-        let second_equal = void(source, pf_regions.1)? == void(opposite, of_regions.1)?;
-        let same_side = first_equal && second_equal;
-        let non_solid = first_equal && !second_equal;
+        let pf_voids = (void(source, pf_regions.0)?, void(source, pf_regions.1)?);
+        let of_voids = (void(opposite, of_regions.0)?, void(opposite, of_regions.1)?);
+        let same_side = pf_voids == of_voids;
+        let non_solid = one_is_sheet(operation, pf_voids, of_voids);
         if coincident_keep(operation, same_side, non_solid, None) != Some(false) {
             return Ok(false);
         }
