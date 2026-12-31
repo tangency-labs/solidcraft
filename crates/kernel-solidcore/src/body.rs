@@ -2615,6 +2615,11 @@ impl Body {
         self.history.as_deref()
     }
 
+    /// [`Body::history`], held together with this body.
+    pub fn shared_history(&self) -> Option<std::sync::Arc<crate::history::History>> {
+        self.history.clone()
+    }
+
     /// The identity step over this body, shared by its unchanged and rigidly moved copies.
     fn kept_identity(&self) -> std::sync::Arc<crate::history::History> {
         self.placing.identity.get_or_init(|| std::sync::Arc::new(<crate::history::History as crate::history::BodyHistory>::identity(self))).clone()

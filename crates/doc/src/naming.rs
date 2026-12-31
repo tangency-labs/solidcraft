@@ -539,7 +539,7 @@ pub(crate) fn former_numbers(b: &ModelBody) -> Option<Vec<String>> {
 /// `None` for a body whose faces do not.
 fn answering_numbers(b: &ModelBody) -> Option<Vec<String>> {
     let (names, body) = (names(b), numbered_body(b));
-    let number = |(k, face): (usize, &crate::history_names::FaceInfo)| Some(by_number(&body.name, k)).filter(|own| face.synonyms.contains(own));
+    let number = |(k, face): (usize, &crate::history_names::SharedInfo)| Some(by_number(&body.name, k)).filter(|own| face.synonyms.contains(own));
     if names.info.is_empty() { None } else { names.info.iter().enumerate().map(number).collect() }
 }
 
@@ -2684,8 +2684,8 @@ mod tests {
         let mut lineage = Lineage::of(&body, Operand::Body("Box".into()));
         // A rigid transform is allowed to reorder entities: the map must be bijective,
         // rather than requiring that every index remain at its old position.
-        lineage.history.faces.swap(0, 1);
-        lineage.history.edges.swap(0, 1);
+        Arc::make_mut(&mut lineage.history).faces.swap(0, 1);
+        Arc::make_mut(&mut lineage.history).edges.swap(0, 1);
         let made = |feature: Feature, lineage: Option<Lineage>| {
             let mut moved = source.clone();
             let origin = Arc::new(NamingOrigin { feature, before: before.clone(), depth: 1, mats: Vec::new() });
@@ -2699,10 +2699,11 @@ mod tests {
         *copy = true;
         assert!(rigid_predecessor(&made(copied, Some(lineage.clone()))).is_none(), "a copy has its own names");
         let mut duplicate = lineage.clone();
-        duplicate.history.faces[1].origins = duplicate.history.faces[0].origins.clone();
+        let first = duplicate.history.faces[0].origins.clone();
+        Arc::make_mut(&mut duplicate.history).faces[1].origins = first;
         assert!(rigid_predecessor(&made(feature.clone(), Some(duplicate))).is_none(), "two faces from one source are not a rigid move");
         let mut missing = lineage.clone();
-        missing.history.edges[0].origins.clear();
+        Arc::make_mut(&mut missing.history).edges[0].origins.clear();
         assert!(rigid_predecessor(&made(feature, Some(missing))).is_none(), "an edge with no source is not a rigid move");
     }
 

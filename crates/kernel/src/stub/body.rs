@@ -1369,6 +1369,12 @@ impl Body {
         unanswered("Body::history", None)
     }
 
+    /// [`Body::history`], held together with this body: none, as there.
+    #[must_use]
+    pub fn shared_history(&self) -> Option<Arc<History>> {
+        unanswered("Body::shared_history", None)
+    }
+
     /// Where each face came from, for its name. No operation runs in the stub build, so no body
     /// has them.
     #[must_use]

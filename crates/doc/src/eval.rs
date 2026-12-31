@@ -50475,7 +50475,7 @@ mod body_name_tests {
         // doesn't take a position among the material regions.
         let wall = mb.body.face_within(Vec3::new(2.0, 5.0, 5.0), 1e-6).unwrap().unwrap();
         let mut lineage = Lineage::of(&mb.body, Operand::Body(mb.name.clone()));
-        for (i, face) in lineage.history.faces.iter_mut().enumerate() {
+        for (i, face) in Arc::make_mut(&mut lineage.history).faces.iter_mut().enumerate() {
             if i != wall {
                 *face = kernel::api::history::generated(Vec::new());
             }
@@ -50520,7 +50520,7 @@ mod body_name_tests {
         let body = Body::held(Arc::new(Pieces));
         let mut lineage = Lineage::of(&body, Operand::Body("Base".into()));
         // The walk meets 70 first. Only that face, in the second material region, is Base's.
-        lineage.history.faces[1] = kernel::api::history::generated(Vec::new());
+        Arc::make_mut(&mut lineage.history).faces[1] = kernel::api::history::generated(Vec::new());
         let mb = ModelBody::new("Base".into(), body, 1).with_lineage(Some(lineage));
         assert_eq!(groups_from_body(&mb, &[vec![0], vec![1]]), Some(vec![false, true]));
         assert_eq!(mb.body.held_record_reads(), Some((false, 0)));

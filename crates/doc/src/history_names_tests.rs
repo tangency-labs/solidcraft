@@ -937,8 +937,8 @@ mod one_pass_lineage {
 
     /// `history` composed with `inputs` by `Lineage::from_history`, checked against the reference.
     fn same(history: &History, inputs: &[&Lineage]) -> Option<History> {
-        let one = Lineage::from_history(history.clone(), inputs).map(|lineage| lineage.history);
-        let inners: Vec<&History> = inputs.iter().map(|input| &input.history).collect();
+        let one = Lineage::from_history(history.clone(), inputs).map(|lineage| lineage.history.as_ref().clone());
+        let inners: Vec<&History> = inputs.iter().map(|input| input.history.as_ref()).collect();
         assert_eq!(one, per_operand(history.clone(), inputs), "{history:?} over {inners:?}");
         one
     }
@@ -946,7 +946,7 @@ mod one_pass_lineage {
     /// A lineage over bodies of the model whose history is `history`.
     fn over_bodies(history: History) -> Lineage {
         let operands = (0..history.operands).map(|i| Arc::new(Operand::Body(format!("B{i}")))).collect();
-        Lineage { history, operands, cap_pieces: Vec::new(), pieces: None, placed: Vec::new() }
+        Lineage { history: Arc::new(history), operands, cap_pieces: Vec::new(), pieces: None, placed: Vec::new() }
     }
 
     fn of(body: &Body, name: &str) -> Lineage {
@@ -1011,7 +1011,7 @@ mod one_pass_lineage {
         let entries = history.faces.len() + history.edges.len();
         eprintln!("101 bodies apart: {composed} entries composed, {} one operand at a time", entries * inputs.len());
         assert_eq!(composed, entries);
-        assert_eq!(Some(lineage.history), per_operand(history.clone(), &inputs));
+        assert_eq!(Some(lineage.history.as_ref().clone()), per_operand(history.clone(), &inputs));
     }
 
     /// A small xorshift: the same histories on every run.
@@ -1182,4 +1182,50 @@ fn a_stitched_wall_answers_to_its_place_in_kept_names_too() {
         assert_eq!(names.info[wall].synonyms, [format!("F6:face:{wall}")]);
     }
     assert_eq!(named.faces, kept.faces);
+}
+
+/// The steps of a chain of cuts hold the details of a face no cut changed once, not once per step:
+/// a plate with holes cut one after another keeps the names of
+/// all its faces for every step. A name changed for one step stays as it was for the others.
+#[test]
+fn the_steps_of_a_chain_of_cuts_hold_an_unchanged_faces_details_once() {
+    let mut features = vec![json!({"id": 1, "name": "Plate", "type": "box", "corner": [0, 0, 0], "length": "60", "width": "20",
+        "height": "5", "body_names": ["P"], "operation": "new_body"})];
+    for i in 0..5 {
+        features.push(json!({"id": i + 2, "name": format!("H{i}"), "type": "cylinder", "base": [8.0 + 10.0 * f64::from(i), 10, -5],
+            "axis": [0, 0, 1], "radius": "2", "height": "20", "operation": "cut", "participants": ["P"]}));
+    }
+    let doc = json!({"format": "solidcraft/108", "units": "mm", "name": "holes", "next_id": 7, "params": [], "features": features});
+    let mut model = crate::Model::new();
+    model.evaluate(&crate::Document::from_json(&doc.to_string()).unwrap());
+    let state = model.state();
+    let last = state.body("P").unwrap();
+    let at = crate::naming::names(last);
+    let mut steps = vec![at.clone()];
+    let mut body = last;
+    let holds_its_bodys = |b: &crate::ModelBody| Arc::ptr_eq(&b.names.lineage().unwrap().history, &b.body.shared_history().unwrap());
+    while let Some(before) = body.names.origin_before().and_then(|state| state.body("P")) {
+        assert!(holds_its_bodys(body), "where the faces came from is held once");
+        steps.push(crate::naming::names(before));
+        body = before;
+    }
+    assert_eq!(steps.len(), 6);
+    let place = |names: &Names, face: &str| names.faces.iter().position(|n| n == face);
+    for (now, before) in steps.iter().zip(&steps[1..]) {
+        for (face, info) in before.faces.iter().zip(&before.info) {
+            let here = &now.info[place(now, face).unwrap()];
+            // the top and the bottom have one more face around them after each cut
+            let cut = face.ends_with("+z") || face.ends_with("-z");
+            assert_eq!(Arc::ptr_eq(&info.0, &here.0), !cut, "{face}");
+            assert_eq!(info.bounds.len() + usize::from(cut), here.bounds.len(), "{face}");
+        }
+    }
+    // changed for the last step alone
+    let wall = place(&at, "F1:+x").unwrap();
+    let kept = at.info[wall].former.clone();
+    let mut changed = Names::new(at.faces.as_ref().clone(), at.info.clone());
+    changed.info[wall].former = Some("another".into());
+    for step in &steps {
+        assert_eq!(step.info[place(step, "F1:+x").unwrap()].former, kept);
+    }
 }

@@ -39,7 +39,7 @@ use crate::naming::{NamingOrigin, PieceCentres};
 #[derive(Debug, Default)]
 pub struct Names {
     pub faces: Arc<Vec<String>>,
-    pub(crate) info: Vec<FaceInfo>,
+    pub(crate) info: Vec<SharedInfo>,
     /// The features whose names the faces answer to ([`Names::answers_to`]), in order.
     makers: OnceLock<Vec<u64>>,
     /// The mesh conversions the faces' names are made from ([`Names::with_same_meshes`]).
@@ -47,7 +47,7 @@ pub struct Names {
 }
 
 /// What a face answers to besides its name, and how sure its name is.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct FaceInfo {
     /// Names of the other faces merged into it. A reference to one of them is to a face that is
     /// not this one as it was picked: a feature's reference by one finds nothing, but for a
@@ -79,9 +79,34 @@ pub(crate) struct FaceInfo {
     pub parted: BTreeSet<String>,
 }
 
+/// A face's [`FaceInfo`], held once by every body that has the face with the same one
+/// ([`sharing_with_operands`]). Changing it changes it for this body alone.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SharedInfo(Arc<FaceInfo>);
+
+impl From<FaceInfo> for SharedInfo {
+    fn from(info: FaceInfo) -> Self {
+        Self(Arc::new(info))
+    }
+}
+
+impl std::ops::Deref for SharedInfo {
+    type Target = FaceInfo;
+    fn deref(&self) -> &FaceInfo {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for SharedInfo {
+    fn deref_mut(&mut self) -> &mut FaceInfo {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
 impl Names {
     /// The faces' names, and what each answers to besides.
-    pub(crate) fn new(faces: Vec<String>, info: Vec<FaceInfo>) -> Names {
+    pub(crate) fn new(faces: Vec<String>, info: Vec<impl Into<SharedInfo>>) -> Names {
+        let info = info.into_iter().map(Into::into).collect();
         Names { faces: Arc::new(faces), info, makers: OnceLock::new(), conversions: OnceLock::new() }
     }
 
@@ -140,7 +165,7 @@ impl Names {
 
     /// Names given as they are (a moved copy keeps its source's), taken as exact.
     pub(crate) fn given(names: Arc<Vec<String>>) -> Names {
-        let info = vec![FaceInfo { verified: true, ..FaceInfo::default() }; names.len()];
+        let info = vec![SharedInfo::from(FaceInfo { verified: true, ..FaceInfo::default() }); names.len()];
         Names { faces: names, info, makers: OnceLock::new(), conversions: OnceLock::new() }
     }
 
@@ -258,7 +283,8 @@ pub(crate) fn derive(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage) -> Opti
         None => names,
     };
     let names = keep_rim_names(names, rims);
-    Some(part_shared_former_names(names, &adjacent, by_place(&o.feature, &centres)))
+    let names = part_shared_former_names(names, &adjacent, by_place(&o.feature, &centres));
+    Some(sharing_with_operands(names, h, &operands))
 }
 
 /// The names builds before gave the faces of `body` (see [`keep_earlier_names`]).
@@ -473,6 +499,26 @@ fn part_shared_former_names(mut names: Names, adjacent: &[(usize, usize)], centr
     names
 }
 
+/// `names`, holding what they have in common with the bodies the faces came from once: a face with
+/// the [`FaceInfo`] its face there has takes that very one, and the names are the operand's own list
+/// where they are all the same. A step of a long chain of features changes a few faces of a body with
+/// many, and every step's names are kept.
+fn sharing_with_operands(mut names: Names, h: &History, operands: &[OperandNames]) -> Names {
+    for (info, face) in names.info.iter_mut().zip(&h.faces) {
+        let theirs = face.origins.iter().find_map(|origin| match *origin {
+            FaceOrigin::Face { operand, face } => operands.get(operand)?.names.info.get(face).filter(|theirs| ***theirs == **info),
+            _ => None,
+        });
+        if let Some(theirs) = theirs {
+            *info = theirs.clone();
+        }
+    }
+    if let Some(same) = operands.iter().find(|op| op.names.faces == names.faces) {
+        names.faces = same.names.faces.clone();
+    }
+    names
+}
+
 /// Exact history face names for `b` without meshing, sampling geometry, or forcing uncomputed
 /// ancestor names. Returns `None` when any operand's names or cached edge names are not ready,
 /// when any face falls back to geometric naming, or when tied pieces require kernel face centres.
@@ -507,7 +553,7 @@ pub(crate) fn derive_exact_no_mesh(b: &ModelBody, o: &NamingOrigin, lineage: &Li
         None => names,
     };
     let names = part_shared_former_names(keep_rim_names(names, rims), &adjacent, by_place(&o.feature, &centres));
-    (!centres.needed()).then_some(names)
+    (!centres.needed()).then(|| sharing_with_operands(names, h, &operands))
 }
 
 /// `named` (the faces of the body `b` feature `o` made), those of a Stitch also answering to their

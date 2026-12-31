@@ -168,7 +168,8 @@ pub(crate) struct SplitPieces {
 /// The history of a body over operands that can be named.
 #[derive(Clone, Debug)]
 pub(crate) struct Lineage {
-    pub(crate) history: History,
+    /// The very one the body holds, where they are the same ([`Lineage::step`]).
+    pub(crate) history: Arc<History>,
     pub(crate) operands: Vec<Arc<Operand>>,
     /// The pieces of a sheet's panel caps that folds parted, by face of the body this is the
     /// lineage of: each the folds' roles of the piece it is on (`F30:fold:stay`, the part Fold F30
@@ -217,7 +218,13 @@ impl Lineage {
 
     /// `body` as it is: every face and edge its own, named as `operand` names them.
     pub(crate) fn of(body: &Body, operand: Operand) -> Lineage {
-        Lineage { history: History::identity(body), operands: vec![Arc::new(operand)], cap_pieces: Vec::new(), pieces: None, placed: Vec::new() }
+        Lineage {
+            history: Arc::new(History::identity(body)),
+            operands: vec![Arc::new(operand)],
+            cap_pieces: Vec::new(),
+            pieces: None,
+            placed: Vec::new(),
+        }
     }
 
     /// The lineage of `result`, made by one kernel operation from operands whose lineages are
@@ -225,7 +232,14 @@ impl Lineage {
     /// history or its history cannot be composed with theirs: the result is then named from
     /// geometry, flagged as unverified.
     pub(crate) fn step(result: &Body, inputs: &[&Lineage]) -> Option<Lineage> {
-        Self::from_history(result.history()?.clone(), inputs)
+        let own = result.shared_history()?;
+        let mut lineage = Self::from_history(own.as_ref().clone(), inputs)?;
+        // Over whole bodies it says what the body's own says, and both are kept with every step of a
+        // chain of features.
+        if lineage.history == own {
+            lineage.history = own;
+        }
+        Some(lineage)
     }
 
     pub(crate) fn from_history(mut history: History, inputs: &[&Lineage]) -> Option<Lineage> {
@@ -233,7 +247,7 @@ impl Lineage {
             return None;
         }
         // Each operand's operands come in at its place, all in one pass (#28865).
-        let inners: Vec<&History> = inputs.iter().map(|input| &input.history).collect();
+        let inners: Vec<&History> = inputs.iter().map(|input| input.history.as_ref()).collect();
         #[cfg(test)]
         COMPOSED.with(|c| c.set(c.get() + history.faces.len() + history.edges.len()));
         if let Err(e) = history.substitute_all(&inners) {
@@ -246,7 +260,7 @@ impl Lineage {
         } else {
             inputs.iter().flat_map(|l| (0..l.operands.len()).map(|k| l.placed.get(k).cloned().unwrap_or_default())).collect()
         };
-        (history.operands == operands.len()).then_some(Lineage { history, operands, cap_pieces: Vec::new(), pieces: None, placed })
+        (history.operands == operands.len()).then(|| Lineage { history: Arc::new(history), operands, cap_pieces: Vec::new(), pieces: None, placed })
     }
 
     /// Records that the body this is the lineage of was moved by `m`, with all it was made from.
@@ -384,7 +398,7 @@ impl Lineage {
         pieces
             .iter()
             .map(|piece| {
-                let history = piece.history()?.clone();
+                let history = piece.shared_history()?;
                 (history.operands == 1).then(|| Lineage {
                     history,
                     operands: vec![stage.clone()],
@@ -404,7 +418,7 @@ impl Lineage {
         pieces
             .iter()
             .map(|piece| {
-                let history = piece.history()?.clone();
+                let history = piece.shared_history()?;
                 let body = crate::ModelBody::new(String::new(), whole.clone(), 0);
                 let stage = Arc::new(Operand::Stage(Box::new(Stage { body, lineage: lineage.clone(), names: OnceLock::new(), edge_names: false })));
                 (history.operands == 1).then(|| Lineage { history, operands: vec![stage], cap_pieces: Vec::new(), pieces: None, placed: Vec::new() })
@@ -614,12 +628,12 @@ impl Traced {
         if let Some(lineage) = &mut made.lineage {
             let operand = lineage.history.operands;
             let mut roles = Vec::new();
-            for face in lineage.history.faces.iter_mut().filter(|face| face.origins.is_empty()) {
+            for face in Arc::make_mut(&mut lineage.history).faces.iter_mut().filter(|face| face.origins.is_empty()) {
                 face.origins.push(FaceOrigin::Face { operand, face: roles.len() });
                 roles.push(vec![role.to_string()]);
             }
             if !roles.is_empty() {
-                lineage.history.operands += 1;
+                Arc::make_mut(&mut lineage.history).operands += 1;
                 lineage.operands.push(Arc::new(Operand::Made(roles)));
             }
         }
@@ -673,7 +687,7 @@ impl Traced {
     /// faces of its own: [`Lineage::own_sources`] takes one with no roles as such) (#31010).
     pub fn also_copy_of(mut self, feature: u64, instance: usize) -> Traced {
         if let Some(lineage) = &mut self.lineage {
-            lineage.history.operands += 1;
+            Arc::make_mut(&mut lineage.history).operands += 1;
             lineage.operands.push(Arc::new(Operand::CopiedTool { roles: Vec::new(), feature, instance, source: None }));
         }
         self
@@ -695,7 +709,7 @@ impl Traced {
             return step;
         }
         let staged = self.lineage.as_ref().and_then(|l| {
-            let history = result.history()?.clone();
+            let history = result.shared_history()?;
             if history.operands != 1 {
                 return None;
             }
@@ -1579,7 +1593,7 @@ pub(crate) fn sheet_lineage(before: Option<SheetBefore<'_>>, sheet: &crate::Surf
                         .map(|face| FaceProv { origins: vec![FaceOrigin::Face { operand: 0, face }], change: Change::Kept })
                         .collect();
                     Lineage {
-                        history: History { operands: 1, faces, edges: Vec::new() },
+                        history: Arc::new(History { operands: 1, faces, edges: Vec::new() }),
                         operands: vec![Arc::new(Operand::Halves { faces: names })],
                         cap_pieces: Vec::new(),
                         pieces: None,
@@ -1591,7 +1605,7 @@ pub(crate) fn sheet_lineage(before: Option<SheetBefore<'_>>, sheet: &crate::Surf
                     let faces =
                         (0..b.faces).map(|face| FaceProv { origins: vec![FaceOrigin::Face { operand: 0, face }], change: Change::Kept }).collect();
                     Lineage {
-                        history: History { operands: 1, faces, edges: Vec::new() },
+                        history: Arc::new(History { operands: 1, faces, edges: Vec::new() }),
                         operands: vec![Arc::new(Operand::Body(b.name.to_string()))],
                         cap_pieces: Vec::new(),
                         pieces: None,
@@ -1689,7 +1703,7 @@ pub(crate) fn sheet_lineage(before: Option<SheetBefore<'_>>, sheet: &crate::Surf
     let cap_pieces = crate::sheet::fold_cap_roles(sheet);
     let Some(first) = first else {
         return Some(Lineage {
-            history,
+            history: Arc::new(history),
             operands: vec![Arc::new(Operand::Grown { body: None, faces: grown, names: None, unnamed_before })],
             cap_pieces,
             pieces: None,
@@ -1764,7 +1778,7 @@ pub(crate) fn sheet_lineage(before: Option<SheetBefore<'_>>, sheet: &crate::Surf
     } else {
         operands.push(Arc::new(Operand::Grown { body: body_name, faces: grown, names: None, unnamed_before }));
     }
-    (history.operands == operands.len()).then_some(Lineage { history, operands, cap_pieces, pieces: None, placed: Vec::new() })
+    (history.operands == operands.len()).then(|| Lineage { history: Arc::new(history), operands, cap_pieces, pieces: None, placed: Vec::new() })
 }
 
 /// The role of a face a sheet's build made for `part` (see `SheetPart`), the `place`th of the faces

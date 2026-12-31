@@ -749,7 +749,7 @@ fn also_from(st: &mut ModelState, body: &str, role: &str, face: Option<usize>) {
         })
     };
     let mut changed = false;
-    for prov in history.faces.iter_mut() {
+    for prov in Arc::make_mut(history).faces.iter_mut() {
         let from_tool =
             prov.origins.iter().any(|o| matches!(*o, kernel::history::FaceOrigin::Face { operand, face: tool_face } if of_role(operand, tool_face)));
         if from_tool && !prov.origins.contains(&origin) {

@@ -324,17 +324,16 @@ impl History {
             // An origin on an operand past the last moved past each step's operands.
             outer: |op: usize| op - n + total,
         };
-        let mut faces = self
-            .faces
-            .iter()
-            .map(|f| sub.face_after_steps(f, n))
-            .collect::<Result<Vec<_>>>()?;
+        // Made at their size: a history is kept as long as the body it is of.
+        let mut faces = Vec::with_capacity(self.faces.len());
+        for f in &self.faces {
+            faces.push(sub.face_after_steps(f, n)?);
+        }
         mark_shared_split(&mut faces);
-        let edges = self
-            .edges
-            .iter()
-            .map(|e| sub.edge(e))
-            .collect::<Result<Vec<_>>>()?;
+        let mut edges = Vec::with_capacity(self.edges.len());
+        for e in &self.edges {
+            edges.push(sub.edge(e)?);
+        }
         self.operands = total;
         self.faces = faces;
         self.edges = edges;
