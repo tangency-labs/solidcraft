@@ -114,7 +114,8 @@ Select an edge for its length, a circle for its diameter (⌀) and radius (R), a
 perimeter, or a point for its position. Select two items for their distance or angle. Click the
 readout to copy it. For a distance, the click also shows or hides the X, Y and Z offsets.
 
-The Measure tool (**I**) does more. With its **Spacing of several holes** option ticked, three or more round edges or
+The Measure tool (**I**) does more. With one circle selected, click its ⌀ or R row to show that value
+on the circle in the view, and click the row again to hide it. With its **Spacing of several holes** option ticked, three or more round edges or
 holes measure together: the gap between each neighbouring pair in order along the row, the span,
 whether the spacing is even (and the gap that differs when a hole is left out), and for a bolt
 circle its pitch-circle diameter and the angle between holes.
@@ -599,6 +600,11 @@ default, runs the chamfers on until they meet in a point. **Chamfer** cuts the c
 with a flat face through the ends of the chamfers. A chamfered corner is made for equal-distance
 chamfers only, so the row is greyed out for a chamfer with two distances or an angle.
 
+**Keep edges** in the Chamfer dialog is for a chamfer larger than a face beside its edge, such as a
+10 mm chamfer on a 6 mm step. Off, the default, the chamfer cuts past that face at its full size and
+into what stands beyond it. On, it ends on the face's far edge, and what lies beyond stays as it is.
+It works for one edge with equal distances so far and is greyed out otherwise.
+
 To round only the edge where two faces meet, pick those two faces in **Fillet** and turn on
 **Between faces**. Pick both faces on one solid. By default Fillet rounds eligible
 boundary edges on both faces. It skips smooth joins, so a plate with rounded outer edges
@@ -917,6 +923,12 @@ turned a quarter round where needed, so bodies whose cuts touch never look alike
   and a click there leaves the plane as it is. Click **Plane** to pick again.
   With a section on show, the toolbar button turns the section off instead (unless
   Preferences › Interface › **Show viewport section status** is off).
+- **Cut with: Box** hides everything outside a box instead. Pick the parts to put it **Around**
+  (none picked means the whole design) and the **Space** left between; the box takes the parts'
+  exact size. Then move single sides, in their X, Y and Z fields or by the arrow on each side in
+  the view: only that side changes, and it stops before the opposite one. A box uses all six
+  planes, so the section can have no others beside it. Save keeps it as one saved section, which
+  opens as a box again. The box stays where it is when a part moves.
 - **Face the View**, under Options, is off by default. With it on, picking a plane for a new cut
   hides the side towards you, so the cut face is in sight, whichever way the plane points. **Keep**
   still changes the side, and turning the view afterwards doesn't. The choice is remembered.
@@ -953,6 +965,15 @@ Scripts use `inspect.section`: a `plane` replaces the section, `add: true` adds 
 plane ids, `folder: false` and `folder: true` hide and show the Analysis folder, and `clear: true`
 removes them all. `offset` moves the cut against the plane's normal,
 so a positive offset cuts more away; `at` is a world coordinate on a named plane's axis.
+
+`box` hides everything outside a box in one step: `{"box": {"around": ["Bearing seat"], "space": 5}}`
+puts it around the named bodies or components, by their exact size, with 5 mm between on every
+side, and `{"box": {"min": [20, 15, 10], "max": [40, 25, 20]}}` gives its corners in mm. Without
+`around` it goes around everything visible, and `space` is 5 mm unless given. A box is three
+slices, one square to each axis, so it uses all six planes: it takes the place of the section on
+show, and with `add: true` it is refused while the section has other planes. The reply's `box` has
+its corners and size, and a `note` when no visible part reaches into it. `save` keeps it as a saved
+section.
 
 `inspect.section.measure` takes a `plane` (with `offset` or `at`) and gives the area of the cut
 from the exact faces, without showing a section or changing the one on show. For each body it
