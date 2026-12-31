@@ -58,6 +58,18 @@ fn saving_renaming_and_overwriting_keep_the_library_readable() {
     assert_eq!(back.recall("Printed 90"), Ok("Custom 8x1.5x90"));
 }
 
+#[test]
+fn pending_rename_refuses_a_size_replaced_under_the_same_name() {
+    let mut library = Library::default();
+    library.save("Shared", Some("Custom 8x1.25x60".into())).unwrap();
+    let expected = serde_json::to_value(&library.0[0]).unwrap();
+    library.remove("Shared");
+    library.save("Shared", Some("Custom 10x1.5x60".into())).unwrap();
+    assert_eq!(library.rename_matching("Shared", "Renamed", Some(&expected)), Err(MISSING));
+    assert_eq!(library.recall("Shared"), Ok("Custom 10x1.5x60"));
+    assert_eq!(library.recall("Renamed"), Err(MISSING));
+}
+
 /// The rows of a parametric custom thread are saved as the numbers they come to now, so the size
 /// is the same thread in a design without that parameter; a row that is no length (a parameter
 /// the design lacks) gives nothing to save.

@@ -65,8 +65,8 @@
 //! fixed number of nets, and a net that cannot be read leaves the surface as it was. No recursion.
 
 use super::{
-    at_strengths, check_folds, collapse_sides, gt, skinned, surface, Across, Continuity, CurveId,
-    Made, Network, Step, Stop, Tolerances, Track, MIN_STRENGTH, OP,
+    at_strengths, check_folds, collapse_sides, gt, skinned, surface, Across, Coarse, Continuity,
+    CurveId, Made, Network, Step, Stop, Tolerances, Track, MIN_STRENGTH, OP,
 };
 use crate::error::Result;
 use crate::geom::spline_space::Linear;
@@ -249,7 +249,13 @@ impl Loft {
                 }
             }
         }
-        let mut net = skinned(&self.across_v, &ctrl, &self.der_index, &[None, None], count)?;
+        let mut net = skinned(
+            &self.across_v,
+            &ctrl,
+            &self.der_index,
+            &Coarse::default(),
+            count,
+        )?;
         collapse_sides(&mut net, &self.meet);
         Ok(net)
     }

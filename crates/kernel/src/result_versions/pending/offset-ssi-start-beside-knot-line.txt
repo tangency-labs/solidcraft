@@ -1,1 +1,0 @@
-offset: a trace that runs over a C0 knot line right after its start starts with the speed the surface has past the line (#40680)

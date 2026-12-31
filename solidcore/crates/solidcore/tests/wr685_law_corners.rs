@@ -23,8 +23,9 @@ use solidcore::blend::fillet_executive::session::FilletSession;
 use solidcore::blend::fillet_solver::p1::FilletSolverType;
 use solidcore::blend::fillet_standard_solver::p1::{CircularCrossSectionFsg, FilletLaw};
 use solidcore::blend::law_corners::{
-    arc_between, curve_between, find_law_corner_pieces, has_built_law_corners, sphere_zone,
-    ArcApproximation, LawCorner, LawCornerKind, LawCornerPieces,
+    arc_between, corners_left_to_wider_search, curve_between, find_law_corner_pieces,
+    has_built_law_corners, sphere_zone, with_traced_crossings_only, ArcApproximation, LawCorner,
+    LawCornerKind, LawCornerPieces,
 };
 use solidcore::curve::curve::Curve;
 use solidcore::curve::ellipse::Ellipse;
@@ -190,6 +191,34 @@ fn a_crossing_curve_runs_from_the_edge_s_start_to_its_end() {
     let off = Point3::new(1.0, 2.0, 3.0 + 1e-3);
     assert!(curve_between(&k, &line, a, off, 1e-6).unwrap().is_none());
     assert!(curve_between(&k, &line, a, off, 1e-2).unwrap().is_some());
+}
+
+/// A crossing from x = 0 to 10 that runs past the rail points at x = 2 and 7 is trimmed to them,
+/// either way round. With traced crossings only it is left out and counted; one that ends at the
+/// rail points is taken there too, and nothing is counted for it. The switch ends with the call.
+#[test]
+fn a_crossing_past_its_rail_points_is_trimmed_only_by_the_wider_search() {
+    let k = Kernel::default();
+    let at = |x| Point3::new(x, 0.0, 0.0);
+    let line = Curve::from(polyline(&[at(0.0), at(10.0)], &[0.0, 1.0]));
+    let ends = |from, to| {
+        let curve = curve_between(&k, &line, from, to, 1e-6).unwrap()?;
+        let ivl = curve.natural_interval();
+        let end = |t| curve.evaluate_point(&k, t).unwrap().x;
+        Some((end(ivl.min()), end(ivl.max())))
+    };
+    let trimmed = |from: f64, to: f64| {
+        let (a, b) = ends(at(from), at(to)).expect("trimmed");
+        assert!((a - from).abs() < 1e-6 && (b - to).abs() < 1e-6, "{a} {b}");
+    };
+    trimmed(2.0, 7.0);
+    trimmed(7.0, 2.0);
+    let before = corners_left_to_wider_search();
+    assert_eq!(with_traced_crossings_only(|| ends(at(2.0), at(7.0))), None);
+    assert_eq!(corners_left_to_wider_search(), before + 1);
+    assert!(with_traced_crossings_only(|| ends(at(0.0), at(10.0))).is_some());
+    assert_eq!(corners_left_to_wider_search(), before + 1);
+    trimmed(2.0, 7.0);
 }
 
 // ---- the arc of a closed crossing ----------------------------------------------------------
