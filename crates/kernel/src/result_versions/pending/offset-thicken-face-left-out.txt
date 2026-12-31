@@ -1,1 +1,0 @@
-offset: Thicken no longer leaves a face of a stitched sheet out of the wall

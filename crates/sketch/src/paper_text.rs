@@ -9,8 +9,9 @@
 //! - Bold takes the family's bold face, and is refused without one; an italic takes its italic
 //!   face, or leans as sketch text's made-up italic does.
 //! - A face is admitted once a process, the first time it is asked for (#4890 F2). Any face with
-//!   outlines is: a variable one at its default instance (what a PDF draws), with the cap height sketch
-//!   text scales it by, and what its tables lack made up for:
+//!   outlines is: a variable one at Regular on its weight axis, whatever its default instance (a PDF
+//!   draws the outlines set here), with the cap height sketch text scales it by, and what its tables
+//!   lack made up for:
 //!   - a PostScript name of what a PDF name can hold of its own, else of its family and style, else
 //!     `Font-` and the start of its id;
 //!   - without a `post` table, no italic angle, and a fixed pitch when every glyph advances alike;
@@ -56,6 +57,7 @@ use solidcraft_geom::prelude::*;
 use crate::fonts::fallback::{self, Han, Query};
 use crate::fonts::{
     DEFAULT_FONT_FAMILY, FontData, check_family, drawing_symbols, face_at, face_family, find_style_in, font_data, font_dirs, normalize,
+    variable_regular,
 };
 use crate::model::{Result, SketchError};
 use crate::text::{LaidLine, MAX_TEXT_CHARS, MixedLineError, Run, SLANT_DEG, TextMetrics, TextStyle, check_height, check_spacing};
@@ -874,7 +876,7 @@ fn fallback_faces(
             Some(place) => *place,
             None => {
                 // A face that can't be set on paper sets nothing: its characters are refused by name.
-                let Some(face) = face_at(&key.0, key.1).and_then(|data| admitted(&data).ok().map(|font| (data, font))) else { continue };
+                let Some(face) = face_at(&key.0, key.1).map(regular).and_then(|data| admitted(&data).ok().map(|font| (data, font))) else { continue };
                 others.push(face);
                 places.insert(key, others.len());
                 others.len()
@@ -941,7 +943,7 @@ pub fn paper_fallback_notes<'t>(dirs: &[PathBuf], family: &str, language: &str, 
 
 /// Admits the face `index` of the file at `path`, the search's last step, so the window finds it done.
 pub(crate) fn warm(path: &Path, index: u32) {
-    if let Some(data) = face_at(path, index) {
+    if let Some(data) = face_at(path, index).map(regular) {
         let _ = admitted(&data);
     }
 }
@@ -1038,11 +1040,22 @@ fn installed_face(dirs: &[PathBuf], name: &str, bold: bool, italic: bool) -> Opt
     }
     Some(match find_style_in(dirs, name, bold, italic) {
         Ok(Some((data, face_bold, _))) => {
+            // A bold face, or the weight asked of a variable one, is kept.
+            let data = if face_bold { data } else { regular(data) };
             admitted(&data).map(|font| (data, font, face_bold)).map_err(|e| format!("{name} can't be set on paper ({e})"))
         }
         Ok(None) => Err(format!("{name} isn't on this computer")),
         Err(e) => Err(format!("{name} can't be read ({e})")),
     })
+}
+
+/// `data` as paper sets it when nothing else chose its weight: a variable face at Regular. A face
+/// has one weight on paper, so its admitted record goes by its file alone.
+fn regular(mut data: FontData) -> FontData {
+    if data.weight.is_none() {
+        data.weight = variable_regular(&data);
+    }
+    data
 }
 
 /// Why text in `family` is set in the built-in font instead, from the fonts of `dirs`, for a

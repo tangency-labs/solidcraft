@@ -17,7 +17,8 @@
 //!
 //! Not the fork's: [`band_breaks_through_the_part`] (WR-707, #2299), the same sections
 //! judged for breaking through the part into a hollow behind a wall, less the hollows a
-//! concave round of the same blend fills ([`ConcaveFill`]).
+//! concave round of the same blend fills ([`ConcaveFill`]). And one ray answers for the
+//! sections of a band that no face of the part comes between (#36542, [`material_run`]).
 //!
 //! Deviations: the fork's out-params are returned (`None` for no cut). The solutions of
 //! `SmSurface::GlobalCurveIntersect` carry no object handles (the fork reads only their
@@ -27,12 +28,14 @@
 
 // the fork's NaN-safe tests (`!(a > b)`) are kept as written
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
+use crate::blend::fillet_custom_solver::OffsetSurface;
 use crate::blend::fillet_executive::session::ball_regular::{
     ball_law, ball_section_at, ball_section_from, rolls_a_ball, section_symmetry, set_ball_radius,
     SectionSymmetry, SymmetryDomains,
 };
 use crate::blend::fillet_executive::session::SolverObject;
-use crate::blend::fillet_solver::p1::{FilletSurfaceGeneratorType, SeamDomain};
+use crate::blend::fillet_outline::{outline_supports, RoundEnd};
+use crate::blend::fillet_solver::p1::{FilletSurfaceGeneratorType, OffsetSurfaceSlot, SeamDomain};
 use crate::curve::curve::{Curve, CurveKind};
 use crate::curve::ellipse::p2::EllipseOptions;
 use crate::curve::ellipse::Ellipse;
@@ -54,13 +57,18 @@ use crate::math::det;
 use crate::math::{rad_to_deg, Point2, Point3, Vec3, EFF_ZERO};
 use crate::nurbs::b_spline_curve::BoundingBoxRequest;
 use crate::query::brep::BrepQuery;
+use crate::surface::offset_surface::SS_UNKNOWN;
 use crate::surface::plane::p1::Plane;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep_cache::CacheObject;
 use crate::topology::edge;
 use crate::topology::edgeuse::p1 as eu;
 use crate::topology::{face, vertex, Brep, EdgeuseId, FaceId, VertexId};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+
+mod material_run;
+use material_run::MaterialRun;
 
 const OP: &str = "blend::fillet_executive::session::band_cuts";
 
@@ -175,6 +183,9 @@ pub(crate) struct BandCutCache {
     /// break-through check judge the same stations, and a section solved from the same inputs
     /// is the same section.
     sections: BTreeMap<SectionInputs, Option<(TsectPnt, [Point3; 3])>>,
+    /// The last section's middle known to lie in the part's material (#36542): the next
+    /// one needs no ray where no face comes between them.
+    material: RefCell<MaterialRun>,
 }
 
 /// What a section at a solver's own radius is solved from: the solver's edge use and its two
@@ -242,6 +253,7 @@ impl BandCutCache {
             unseen,
             query,
             sections: BTreeMap::new(),
+            material: RefCell::default(),
         })
     }
 }
@@ -406,7 +418,10 @@ fn section_middle(
 }
 
 /// Whether `middle` lies in the part's material, off its boundary or on it, by one ray: `false`
-/// where the ray finds a void or none is found, which leaves the boundary to be asked.
+/// where the ray finds a void or none is found, which leaves the boundary to be asked. No ray
+/// is needed for a middle that no face of the part separates from the last one found in the
+/// material (#36542): both lie in one region. Not asked where a face without a surface is
+/// missing from the cache's faces.
 ///
 /// # Errors
 /// [`SolidError::Unported`](crate::error::SolidError::Unported) and a cancellation from the ray.
@@ -417,12 +432,24 @@ fn middle_in_material(
     middle: Point3,
     zone: f64,
 ) -> Result<bool> {
+    if !cache.unseen
+        && cache
+            .material
+            .borrow_mut()
+            .reaches(&cache.faces, middle, zone)
+    {
+        return Ok(true);
+    }
     k.work_counters.add_band_middle_classified();
     match cache.query.point_3d_classify(k, body, middle, zone, false) {
         Ok(fast) => {
             if fast.point_class() == PointClassType::Region {
                 if let Some(EntityRef::Region(region)) = fast.object() {
-                    return Ok(body.region(region)?.is_void() == 0);
+                    let kept = body.region(region)?.is_void() == 0;
+                    if kept {
+                        cache.material.borrow_mut().found(middle);
+                    }
+                    return Ok(kept);
                 }
             }
             Ok(false)
@@ -741,6 +768,88 @@ fn keeps_material_nearest(
     Ok(first)
 }
 
+/// For a solver whose face offset surfaces were replaced by `end_round_on_outline` for its
+/// requested radius, temporarily installs the surfaces that apply at `trial`: either the
+/// outline supports computed at `trial`, or the original face surfaces where `trial` fits on
+/// them. Returns the saved `own` surfaces to restore after evaluating `trial`.
+fn swap_outline_surfaces_for_trial(
+    k: &Kernel,
+    target: &mut Brep,
+    solver: &mut SolverObject,
+    trial: f64,
+) -> Result<Option<[Option<OffsetSurfaceSlot>; 2]>> {
+    if !solver
+        .base()
+        .outline_original_surfaces
+        .iter()
+        .any(Option::is_some)
+    {
+        return Ok(None);
+    }
+    let (uses, orientations, tangency) = {
+        let base = solver.base();
+        (base.edgeuses, base.orientations, base.tangency_tolerance)
+    };
+    let [Some(u0), Some(u1)] = uses else {
+        return Ok(None);
+    };
+    let Some(edge_id) = eu::edge(target, u0)? else {
+        return Ok(None);
+    };
+    let mut face_ids = Vec::with_capacity(2);
+    for u in [u0, u1] {
+        let Some(f) = eu::faceuse(target, u)?
+            .map(|fu| eu::faceuse_face(target, fu))
+            .transpose()?
+            .flatten()
+        else {
+            return Ok(None);
+        };
+        face_ids.push(f);
+    }
+    let Ok(faces) = <[FaceId; 2]>::try_from(face_ids) else {
+        return Ok(None);
+    };
+    let trial_offsets = [trial * orientations[0], trial * orientations[1]];
+    let supports = match outline_supports(k, target, edge_id, faces, trial_offsets, tangency)? {
+        RoundEnd::OnOutline(supports) => *supports,
+        RoundEnd::WithinRims | RoundEnd::PastRim => [None, None],
+    };
+    let base = solver.base_mut();
+    // both made before either is installed: a failure leaves the solver's own in place
+    let mut trial_surfaces = base.surfaces.clone();
+    for (rail, support) in supports.into_iter().enumerate() {
+        let distance = trial_offsets.get(rail).copied().unwrap_or(trial);
+        if let Some(support) = support {
+            if let Some(Some(cur)) = base.surfaces.get(rail) {
+                let (key, base_id, extends) = (
+                    cur.key,
+                    cur.surface.base_id,
+                    cur.surface.surface.allow_extension(),
+                );
+                let mut surface = OffsetSurface::new(
+                    k,
+                    distance,
+                    support.clone_for_evaluation()?,
+                    base_id,
+                    SS_UNKNOWN,
+                )?;
+                surface.surface.set_allow_extension(extends);
+                if let Some(slot) = trial_surfaces.get_mut(rail) {
+                    *slot = Some(OffsetSurfaceSlot { key, surface });
+                }
+            }
+        } else if let Some(Some(orig)) = base.outline_original_surfaces.get(rail) {
+            let mut restored = orig.clone();
+            restored.surface.set_offset_distance(distance);
+            if let Some(slot) = trial_surfaces.get_mut(rail) {
+                *slot = Some(restored);
+            }
+        }
+    }
+    Ok(Some(std::mem::replace(&mut base.surfaces, trial_surfaces)))
+}
+
 /// The `Keeps` lambda of `BandCutsThePart`: at the edge's `t` with the ball's radius
 /// `trial` (0: the solver's own, restored to `own` after), whether material is kept behind
 /// the section; `near` is the guess, then this section if found. `from_near`: the section
@@ -769,6 +878,18 @@ fn keeps(
     if trial > 0.0 && !set_ball_radius(solver, trial)? {
         return Ok(out);
     }
+    let saved_outline = if trial > 0.0 {
+        match swap_outline_surfaces_for_trial(k, target, solver, trial) {
+            Ok(saved) => saved,
+            Err(e) => {
+                // the solver's own radius back here too
+                let _ = set_ball_radius(solver, own);
+                return Err(e);
+            }
+        }
+    } else {
+        None
+    };
     // a solve from `near` alone is asked only where a section seems to cut: not kept
     let inputs: Option<SectionInputs> = if trial > 0.0 || from_near {
         None
@@ -794,12 +915,20 @@ fn keeps(
     let evaluated = if let Some(found) = cached {
         Ok(found)
     } else {
-        let solved = section_points(k, target, solver, edge_curve, t, near.as_ref(), from_near);
+        let guess = if saved_outline.is_some() {
+            None
+        } else {
+            near.as_ref()
+        };
+        let solved = section_points(k, target, solver, edge_curve, t, guess, from_near);
         if let (Some(key), Ok(found)) = (inputs, &solved) {
             cache.sections.insert(key, found.clone());
         }
         solved
     };
+    if let Some(saved) = saved_outline {
+        solver.base_mut().surfaces = saved;
+    }
     if trial > 0.0 {
         // the solver's own radius back, whatever the solve did
         let _ = set_ball_radius(solver, own);
@@ -2612,6 +2741,7 @@ pub(crate) fn band_sections(
         Some(c) => c,
         None => cache_slot.insert(BandCutCache::new(k, target)?),
     };
+    cache.material.borrow_mut().start();
     let sym_sec = SymmetricSection::try_new(k, target, cache, solver, &curve, &ivl, own)?;
 
     let station = |j: usize| ivl.evaluate((j as f64 + 0.5) / STEPS as f64);

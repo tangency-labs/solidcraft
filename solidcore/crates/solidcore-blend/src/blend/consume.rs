@@ -10,6 +10,9 @@
 //! each other picked edge (to find it again), and the tolerances the application tests the
 //! result to: within the part as it was, up to what a boolean of coincident faces leaves.
 //!
+//! A narrow flat face beside one edge of a chain is swallowed too, where the ball rolls wholly
+//! past it on to a face that turns little from it (`passed_side`).
+//!
 //! The concave case is narrower (tangency-labs/solidcraft#22150): a flat strip whose two long
 //! edges are both picked, parallel and concave, such as the floor of a V groove. A ball too
 //! large to touch the strip touches both sides instead, on the part with the strip taken out,
@@ -19,9 +22,10 @@
 use std::collections::BTreeSet;
 
 use crate::blend::carried_face::{plane_normal, SQUARE};
+use crate::blend::contact_crossings::ROLL_TANGENCY_DEG;
 use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::blend::run_out::{bars, holds_contact_line, loops_in_box, RunOut, RunOutKind};
-use crate::blend::straight_wedge::{straight_wedge, StraightWedge, CORNER};
+use crate::blend::straight_wedge::{flat_wedge, straight_wedge, StraightWedge, CORNER};
 use crate::math::{det, Vec2};
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::surface::surface::SurfaceKind;
@@ -33,10 +37,15 @@ use crate::{Brep, Kernel, Point3, Result, Vec3};
 /// A swallowed-faces plan ([`plan`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Consume {
-    /// The faces with two or more picked edges: taken out.
+    /// The faces with two or more picked edges, and those a chain's ball rolls past: taken out.
     pub swallowed: Vec<FaceId>,
-    /// The faces across picked edges of those: their new edges are blended.
+    /// The faces across picked edges of those, and the face a ball rolls on to past one: their
+    /// new edges are blended.
     pub beyond: Vec<FaceId>,
+    /// Where a ball rolls past a face: the two faces it touches instead, for each such edge. Only
+    /// the new edges between two of these are blended then, not one where two faces rolled on to
+    /// meet each other. Empty where the faces are swallowed between their picked edges.
+    pub meet: Vec<[FaceId; 2]>,
     /// Those of `beyond` across a picked edge that no other picked edge runs on from, on that face,
     /// at both its ends: such a pick is answered only by a new edge of the face. One that others
     /// run on from (the top of a corner cut between two picked rims) is answered by their meeting.
@@ -66,7 +75,9 @@ pub struct Consume {
 /// module's concave case, for rounds only). A face is taken as swallowed (a candidate the application's test of the result
 /// settles) where two or more of its edges are picked, every vertex of it ends a picked edge of
 /// it, and each of its other edges is no longer than [`ACROSS`] sizes: a strip between two
-/// picked edges, or a small cut whose sides are picked, not a face the blend runs round.
+/// picked edges, or a small cut whose sides are picked, not a face the blend runs round. A flat
+/// four-sided face beside one edge of a chain is taken too, where the ball rolls wholly past it on
+/// to the next face.
 ///
 /// # Errors
 /// The kernel's errors from the topology walks, the edges' curves and the bounding box.
@@ -90,10 +101,22 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], size: f64) -> Result<Op
             swallowed.insert(f);
         }
     }
+    let mut beyond = BTreeSet::new();
+    let mut meet = Vec::new();
+    // Only without a face swallowed between its picked edges: such a pick keeps its result.
+    if swallowed.is_empty() {
+        let part_tol = b.tolerance();
+        for &e in picked {
+            if let Some(past) = passed_side(k, b, e, picked, size, part_tol)? {
+                swallowed.insert(past.side);
+                beyond.insert(past.next);
+                meet.push([past.other, past.next]);
+            }
+        }
+    }
     if swallowed.is_empty() {
         return Ok(None);
     }
-    let mut beyond = BTreeSet::new();
     let mut answer = Vec::new();
     let mut kept = Vec::new();
     let mut lines = Vec::new();
@@ -148,6 +171,7 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], size: f64) -> Result<Op
     Ok(Some(Consume {
         swallowed: swallowed.into_iter().collect(),
         beyond: beyond.into_iter().collect(),
+        meet,
         answer,
         kept,
         sharp,
@@ -155,6 +179,91 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], size: f64) -> Result<Op
         outside: nothing_of(part),
         concave,
     }))
+}
+
+/// A narrow face a ball rolls wholly past ([`passed_side`]).
+struct Past {
+    /// The narrow face.
+    side: FaceId,
+    /// The face across the narrow face's far edge, which the ball touches instead.
+    next: FaceId,
+    /// The picked edge's other face.
+    other: FaceId,
+}
+
+/// The flat face beside the convex edge `e` that the ball of radius `size` rolls wholly past, and
+/// the flat face across its far edge that the ball touches instead. `None` where neither face of
+/// `e` is one, or where `e` meets no other of `picked`: a lone round past a narrow face is built
+/// another way.
+///
+/// The ball on both faces of `e` touches them `size tan(a / 2)` from it, where they turn by `a`.
+/// Where the whole far edge is nearer than that, the ball would touch the narrow face's plane
+/// past the far edge. That edge is convex, so this point is outside the plane beyond it. The ball
+/// that touches that plane and `e`'s other face is therefore further in, clear of the narrow face.
+/// The ball rolls on only where the far edge turns by no more than [`ROLL_TANGENCY_DEG`], as a
+/// lone round does; past a sharper edge a round is trimmed at its crease, which this is not.
+fn passed_side(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    picked: &[EdgeId],
+    size: f64,
+    tol: f64,
+) -> Result<Option<Past>> {
+    let Some(w) = flat_wedge(k, b, e, tol)?.filter(|w| !w.concave) else {
+        return Ok(None);
+    };
+    let mut chained = false;
+    for v in w.vertices {
+        chained |= vertex::edges(b, v, None)?
+            .iter()
+            .any(|x| *x != e && picked.contains(x));
+    }
+    if !chained {
+        return Ok(None);
+    }
+    let [n0, n1] = w.normals;
+    let contact = size * det::tan(0.5 * det::atan2(n0.cross(n1).length(), n0.dot(n1)));
+    let [f0, f1] = w.faces;
+    for (face, other, into) in [(f0, f1, w.into[0]), (f1, f0, w.into[1])] {
+        let around = face_edges(b, face)?;
+        if around.len() != 4 || around.iter().any(|x| *x != e && picked.contains(x)) {
+            continue;
+        }
+        for far in around {
+            let (Some(s), Some(t)) = (edge::start_vertex(b, far)?, edge::end_vertex(b, far)?)
+            else {
+                continue;
+            };
+            if far == e || w.vertices.contains(&s) || w.vertices.contains(&t) {
+                continue;
+            }
+            let mut nearer = true;
+            for v in [s, t] {
+                nearer &= (vertex::point(b, v)? - w.start).dot(into) < contact;
+            }
+            if !nearer {
+                continue;
+            }
+            let Some(over) = flat_wedge(k, b, far, tol)?.filter(|x| !x.concave) else {
+                continue;
+            };
+            let [m0, m1] = over.normals;
+            let turn = det::atan2(m0.cross(m1).length(), m0.dot(m1));
+            if turn > ROLL_TANGENCY_DEG.to_radians() {
+                continue;
+            }
+            let next = over.faces.into_iter().find(|f| *f != face);
+            if let Some(next) = next.filter(|f| !w.faces.contains(f)) {
+                return Ok(Some(Past {
+                    side: face,
+                    next,
+                    other,
+                }));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Takes the slits out of the flat faces of `b`: the lines with one face on both sides that end within

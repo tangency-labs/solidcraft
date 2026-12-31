@@ -163,6 +163,8 @@ impl Notices {
                         n.respond("save", message("document.save_as_sc"), primary, None);
                     } else if offer_settings {
                         n.respond("import_settings", message("prefs.open_import_settings"), primary, None);
+                    } else if *error && app.offers_convert_mesh().is_some() {
+                        n.respond("convert_mesh", message("cmd.mesh_convert"), primary, None);
                     } else if *error && crate::issue_report::toast_offers_report(app) {
                         n.respond("report", message("report.report_action"), None, None);
                     }
@@ -170,6 +172,9 @@ impl Notices {
                 }
                 n.dismiss();
             });
+        }
+        for (key, text) in crate::drawing_workspace::projection_notices(app) {
+            add(&key, Text::User(text), Persistent, &Notice::dismiss);
         }
         if let Some(since) = app.computing_shown_since().filter(|_| !(app.preferences.operations_panel && app.operations.rect.is_some())) {
             let seconds = ((frame.now_ms - since) / 1000.0).floor().max(0.0);
@@ -308,6 +313,14 @@ fn respond(app: &mut SolveApp, id: &NodeId, button: &str) -> Outcome {
         ("wheel_hint", "never" | "dismiss") => crate::wheel_hint::act(app, crate::wheel_hint::Action::Dismiss),
         ("status", "messages") => app.messages.open = true,
         ("status", "import_settings") => crate::prefs::open_import_limit(app),
+        ("status", "convert_mesh") => {
+            let body = app.offers_convert_mesh().map(str::to_owned);
+            app.status = None;
+            app.status_refused_mesh = None;
+            if let Some(body) = body {
+                crate::mesh_refusal::open_on(app, crate::mesh_refusal::CONVERT, &body);
+            }
+        }
         ("status", "undo") => {
             app.status = None;
             app.status_undo = false;
@@ -342,8 +355,10 @@ fn respond(app: &mut SolveApp, id: &NodeId, button: &str) -> Outcome {
             app.status_undo = false;
             app.status_save_sc = false;
             app.status_use_rebuilt = false;
+            app.status_refused_mesh = None;
             app.status_sticky_at = None;
         }
+        ("other_projection", "dismiss") => crate::drawing_workspace::close_projection_notice(app, id.as_str()),
         ("placement", "dismiss") => app.notice_frame.dismissed_placement = Some(id.clone()),
         ("computing", "dismiss") => app.notice_frame.dismissed_computing = Some(id.clone()),
         ("computing", "cancel") => {

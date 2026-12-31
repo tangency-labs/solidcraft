@@ -10,9 +10,10 @@ use crate::path::{PathSpan, rotate_about};
 use crate::profile::Seg2Geom;
 use crate::sketch::plane_normal;
 use crate::space_section::{
-    FrameRefusal, close_joints, farthest_off, frame_section, frame_spans, has_rational,
-    one_curve_runs, points_on_one_line, section_frame, section_in_frame, short_segment,
-    span_beziers, span_in_frame, span_part, span_parts, vector_area, vector_area_and_rounding,
+    FrameRefusal, close_joints, farthest_along, farthest_off, frame_section, frame_spans,
+    has_rational, one_curve_runs, onto_plane, points_on_one_line, section_frame, section_in_frame,
+    short_segment, span_beziers, span_in_frame, span_part, span_parts, vector_area,
+    vector_area_and_rounding,
 };
 use crate::vec_geom::{Vec2Geom as _, Vec3Geom as _};
 
@@ -344,6 +345,49 @@ fn a_loop_is_framed_in_another_loops_plane() {
         section_in_frame(&nan, &frame),
         Err(FrameRefusal::NotFinite)
     ));
+}
+
+/// How far curves reach along a direction, never less than they do. A parabola along x,
+/// `x(t) = 1 - 4 (t - 65/128)²` (controls -0.031494140625, 1.999755859375, 0.031005859375), is
+/// farthest, 1, between two of 65 samples, which reach only 0.999755859375 (at t = 1/2): its
+/// reach is 1. A circle of radius 5 about (1, 2, 0) reaches 0.6 + 1.6 + 5 = 7.2 along
+/// (0.6, 0.8, 0). The cubic (0, 0), (1, 3), (2, 1), (3, 0) is at height t (1 - t) (9 - 6t),
+/// highest at t = (5 - √7)/6. Each is within 1e-12 of its reach and not below it.
+#[test]
+fn curves_reach_along_a_direction_as_far_as_their_farthest_point() {
+    let flat = |seg: Seg2| PathSpan::Curve {
+        plane: Plane::XY,
+        seg,
+    };
+    let parabola = flat(Seg2::Conic {
+        a: Vec2::new(-0.031_494_140_625, 0.0),
+        apex: Vec2::new(1.999_755_859_375, 0.5),
+        b: Vec2::new(0.031_005_859_375, 1.0),
+        w: 1.0,
+    });
+    let x = Vec3::new(1.0, 0.0, 0.0);
+    let got = farthest_along(&[parabola], Vec3::ZERO, x).unwrap();
+    assert!((0.0..1e-12).contains(&(got - 1.0)), "{got}");
+    let circle = PathSpan::Arc {
+        a: Vec3::new(6.0, 2.0, 0.0),
+        center: Vec3::new(1.0, 2.0, 0.0),
+        axis: Vec3::new(0.0, 0.0, 1.0),
+        angle: TAU,
+    };
+    let got = farthest_along(&[circle], Vec3::ZERO, Vec3::new(0.6, 0.8, 0.0)).unwrap();
+    assert!((-1e-15..1e-12).contains(&(got - 7.2)), "{got}");
+    let cubic = flat(Seg2::Cubic {
+        p0: Vec2::new(0.0, 0.0),
+        p1: Vec2::new(1.0, 3.0),
+        p2: Vec2::new(2.0, 1.0),
+        p3: Vec2::new(3.0, 0.0),
+    });
+    let t = (5.0 - 7f64.sqrt()) / 6.0;
+    let want = t * (1.0 - t) * (9.0 - 6.0 * t);
+    let got = farthest_along(&[cubic, parabola], Vec3::ZERO, Vec3::new(0.0, 1.0, 0.0)).unwrap();
+    assert!((-1e-15..1e-12).contains(&(got - want)), "{got} vs {want}");
+    let nan = [line([f64::NAN, 0.0, 0.0], [1.0, 0.0, 0.0])];
+    assert!(farthest_along(&nan, Vec3::ZERO, x).is_none());
 }
 
 /// Joints of a closed loop no wider than the given distance are closed by the control point of
@@ -1482,6 +1526,38 @@ fn points_lie_on_one_line_only_where_their_chords_are_it() {
         p(2.0, 0.0, 0.0)
     ]));
     assert!(!points_on_one_line(&[]));
+}
+
+/// A rational curve's control points moved square onto a plane make its projection: a quarter
+/// circle's conic (weights 1, s, 1 with s = √½) tilted off the plane z = 2 comes down to it with x
+/// and y as they were, at the control points and between them; one in the plane stays bit for bit.
+#[test]
+fn control_points_move_square_onto_a_plane() {
+    let plane = Plane {
+        origin: Vec3::new(7.0, -3.0, 2.0),
+        x: Vec3::new(0.0, 1.0, 0.0),
+        y: Vec3::new(1.0, 0.0, 0.0),
+    };
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    let conic = |z: [f64; 3]| {
+        [
+            [1.0, 0.0, z[0], 1.0],
+            [s, s, z[1] * s, s],
+            [0.0, 1.0, z[2], 1.0],
+        ]
+    };
+    let mut tilted = conic([2.5, 1.0, 1.75]);
+    onto_plane(&mut tilted, &plane);
+    for (a, b) in tilted
+        .iter()
+        .flatten()
+        .zip(conic([2.0; 3]).iter().flatten())
+    {
+        assert!((a - b).abs() < 1e-15, "{tilted:?}");
+    }
+    let mut level = conic([2.0; 3]);
+    onto_plane(&mut level, &plane);
+    assert_eq!(level, conic([2.0; 3]));
 }
 
 /// Closing a joint by moving a short line's start onto its end leaves it no length, and that is
