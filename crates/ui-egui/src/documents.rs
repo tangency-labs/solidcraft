@@ -2495,6 +2495,11 @@ pub(crate) fn session_at_mut<'a>(app: &'a mut SolveApp, path: &str) -> Option<&'
     app.docs.slots.iter_mut().flatten().map(|s| &mut s.session).find(|s| saved_at(s))
 }
 
+/// The design `uid` behind another tab.
+pub(crate) fn session_behind_mut(app: &mut SolveApp, uid: u64) -> Option<&mut Session> {
+    app.docs.slots.iter_mut().flatten().map(|s| &mut s.session).find(|s| s.uid == uid)
+}
+
 /// The background `DocSlot` saved at `path` (if open in a non-active tab).
 pub(crate) fn slot_for_path<'a>(app: &'a SolveApp, path: &str) -> Option<&'a DocSlot> {
     app.docs.slots.iter().flatten().find(|s| s.session.path.as_deref().is_some_and(|p| same_path(p, path)))
@@ -4744,6 +4749,28 @@ pub(crate) fn check_close_without_prompt(app: &SolveApp, index: Option<&Value>, 
     Ok(())
 }
 
+/// Refuse a `new` or `switch` of [`control`] that would do nothing, which its reply (the list of
+/// tabs, as after any call) does not tell apart from one that worked.
+pub(crate) fn check_new_or_switch(app: &SolveApp, action: &str, index: Option<&Value>) -> Result<(), String> {
+    if !matches!(action, "new" | "switch") {
+        return Ok(());
+    }
+    if app.file_picker_busy() {
+        return Err("a file dialog is open: try again".into());
+    }
+    if action == "new" {
+        // A blank design shown is kept as the new one, so it needs no room for another tab.
+        return if active_is_blank(app) { Ok(()) } else { tab_room(app) };
+    }
+    let index = index.and_then(Value::as_u64).ok_or("`switch` needs `index`, a nonnegative tab index")?;
+    let count = app.docs.count();
+    if usize::try_from(index).is_ok_and(|i| i < count) {
+        Ok(())
+    } else {
+        Err(format!("no design tab at index {index}: {count} open (indices start at 0)"))
+    }
+}
+
 /// Refuse a noninteractive quit before changing the active tab or creating a save prompt.
 pub(crate) fn check_quit_without_prompt(app: &SolveApp, force: bool) -> Result<(), String> {
     check_noninteractive_idle(app)?;
@@ -5971,6 +5998,27 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// The diagnostics and a report name the kernel of the design that is shown, not
+    /// the program's: a design on the probe beside one on the program's own.
+    #[test]
+    fn the_reports_name_the_shown_designs_kernel() {
+        use solidcraft_engine::doc::kernel_stamp::RunsOn;
+        use solidcraft_engine::kernel::held_kernel::WorkKernel;
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        app.home.open = false;
+        let says_probe = |app: &SolveApp| {
+            let ticket = crate::issue_report::ticket::system(app, None).1;
+            let diagnostics = crate::help::diagnostics(app);
+            [ticket.contains("Kernel: all probe ("), diagnostics.contains("Kernel: all probe (")]
+        };
+        assert_eq!(says_probe(&app), [false; 2]);
+        let probe = WorkKernel::only(std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel));
+        std::sync::Arc::make_mut(&mut app.session.doc).runs_on = RunsOn::only(probe);
+        assert_eq!(says_probe(&app), [true; 2]);
+        std::sync::Arc::make_mut(&mut app.session.doc).runs_on = RunsOn::default();
+        assert_eq!(says_probe(&app), [false; 2]);
     }
 
     #[test]

@@ -1617,6 +1617,33 @@ impl Sketch {
             .collect()
     }
 
+    /// The curve each pattern copy in the sketch repeats, by id: the drawn one, also for a copy of
+    /// another pattern's copy. A drawn curve that no pattern copied is not listed.
+    pub fn pattern_copy_sources(&self) -> std::collections::HashMap<&str, &str> {
+        if self.patterns.is_empty() {
+            return Default::default();
+        }
+        let curves: std::collections::HashSet<_> = self.curves.iter().map(|c| c.id.as_str()).collect();
+        let mut sources = std::collections::HashMap::new();
+        for pattern in &self.patterns {
+            // An instance lists its copies in the order of the curves among the pattern's entities.
+            let seeds: Vec<_> = pattern.entities.iter().map(String::as_str).filter(|id| curves.contains(id)).collect();
+            for instance in &pattern.instances {
+                sources.extend(instance.curves.iter().map(String::as_str).zip(seeds.iter().copied()));
+            }
+        }
+        let drawn = |copy: &str| {
+            let mut at = sources.get(copy).copied()?;
+            // Each step goes to an earlier pattern, so there are at most as many as patterns.
+            for _ in 0..self.patterns.len() {
+                let Some(next) = sources.get(at).copied() else { break };
+                at = next;
+            }
+            Some(at)
+        };
+        sources.keys().filter_map(|copy| Some((*copy, drawn(copy)?))).collect()
+    }
+
     /// Deleting a seed, instance or relation breaks that pattern's association. Remaining
     /// geometry stays in the sketch, without stale metadata that could resurrect a deletion.
     pub fn prune_patterns(&mut self) {

@@ -1,0 +1,1 @@
+offset: Surface Extend in tangent mode off two or more separate trimmed ends of a curved sheet runs each off flat, as each does alone, where together they followed the surface and bent with it, or were refused (#38598)

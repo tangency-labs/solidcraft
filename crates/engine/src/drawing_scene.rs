@@ -271,6 +271,9 @@ pub struct ViewState {
     pub records: Option<usize>,
     /// What a drawn view leaves out, independently of its other notes.
     pub left_out: Option<ViewOmission>,
+    /// A drawn section view whose cutting line crosses none of its parts, as after a model change:
+    /// it shows them uncut.
+    pub cuts_nothing: bool,
 }
 
 /// Missing parts make a sheet unsafe to export. Perforation holes that do not
@@ -2141,6 +2144,8 @@ struct Drawn {
     fonts: Vec<Font>,
     /// The holes of a flat pattern view's perforations, apart from `group`: they join the sheet last.
     holes: Holes,
+    /// [`ViewState::cuts_nothing`].
+    cuts_nothing: bool,
 }
 
 /// A flat pattern view's perforation holes: how many its flat has, and a circle for each, centred on the
@@ -2520,6 +2525,7 @@ fn draw(
         (Some(closed), Some(uncut)) => Some(format!("{closed}; {uncut}")),
         (closed, uncut) => closed.or(uncut),
     };
+    let cuts_nothing = view.cut.is_some() && view.detail.is_none() && measured.as_ref().is_ok_and(|(set, ..)| crate::drawing_view::cuts_no_part(set));
     let why = view_reason(s, view, failing, uncut, overlays.iter().map(|overlay| overlay.as_ref().err().copied()));
     let none = |status| Drawn {
         group: None,
@@ -2537,6 +2543,7 @@ fn draw(
         chord_mm: None,
         fonts: Vec::new(),
         holes: Holes::default(),
+        cuts_nothing: false,
     };
     let styles = Styles::from(&view.view);
     let lines_only = |style: VisualStyle| matches!(style, VisualStyle::Visible | VisualStyle::VisibleHidden);
@@ -2734,6 +2741,7 @@ fn draw(
                 chord_mm: Some(request.chord_mm),
                 fonts: Vec::new(),
                 holes: Holes::default(),
+                cuts_nothing,
             }
         }
         Err(e) => none(Status::Failed(reason(e))),
@@ -3076,6 +3084,7 @@ fn draw_flat(s: &Session, id: u64, view: &DrawnView, of: &FlatOf) -> Drawn {
         chord_mm: None,
         fonts: Vec::new(),
         holes: Holes::default(),
+        cuts_nothing: false,
     };
     if let Some(why) = crate::drawing_view::not_drawable_flat(view) {
         return none(Status::Failed(why.into()));
@@ -3125,6 +3134,7 @@ fn draw_flat(s: &Session, id: u64, view: &DrawnView, of: &FlatOf) -> Drawn {
         chord_mm: Some(CHORD_MM),
         fonts,
         holes: Holes { count: holes.len(), circles },
+        cuts_nothing: false,
     }
 }
 
@@ -3287,7 +3297,17 @@ fn drawn_notes(
         return Vec::new();
     }
     let on: Vec<(u64, u64)> = notes.iter().map(|note| (note.id, note.anchor.view().unwrap_or_default())).collect();
-    let read = read_with(s, sessions, d, &on, solidcraft_doc::Document::resolve_notes);
+    let mut sessions = sessions;
+    let read = read_with(s, sessions.as_deref_mut(), d, &on, solidcraft_doc::Document::resolve_notes);
+    // A hardware callout says what its hole's record says on the design its view draws.
+    let callouts: Vec<Option<String>> = notes
+        .iter()
+        .map(|note| {
+            note.hardware.as_ref()?;
+            let from = sessions.as_deref_mut()?.of_view(d, note.anchor.view()?);
+            Some(note_text(s, from, d, note, &mut Tree::new(&s.doc, &s.model.state())))
+        })
+        .collect();
     let state = s.model.state();
     let mut tree = Tree::new(&s.doc, &state);
     let one = |at: usize, note: &Arc<Note>, tree: &mut Tree<'_>| {
@@ -3314,7 +3334,7 @@ fn drawn_notes(
             return DrawnDimension { why: Some(NO_PLACE.to_string()), ..base };
         }
         let (Some(resolved), Some((frame, group))) = (resolved, frame(view)) else { return base };
-        let text = note_text(s, d, note, tree);
+        let text = callouts.get(at).cloned().flatten().unwrap_or_else(|| note_text(s, s, d, note, tree));
         let tips = crate::drawing_note_paper::note_tips(s, d, note, resolved, &frame, "drawing.scene");
         // Centred on the view, as its frame is: the scene moves it to the view's centre.
         let end = d.sheet_of(&note.anchor).map(|at| d.sheet_terminator(at)).unwrap_or_default();
@@ -3343,9 +3363,11 @@ pub(crate) fn callout_text(s: &Session, d: &Drawing, note: &Note) -> Option<Stri
     Some(format!("{} {reference}", crate::paper_words::word(d.words_language(), id)))
 }
 
-/// The callout or the note's own text, its fields read for its sheet.
-fn note_text(s: &Session, d: &Drawing, note: &Note, tree: &mut Tree<'_>) -> String {
-    callout_text(s, d, note).unwrap_or_else(|| {
+/// What `note` of `d` says on its sheet now, as the sheet sets it: a hardware callout what its hole's
+/// record says now on `from`, the design its view draws (lost, the text it had); any other note its
+/// content, its fields read for its sheet.
+fn note_text(s: &Session, from: &Session, d: &Drawing, note: &Note, tree: &mut Tree<'_>) -> String {
+    callout_text(from, d, note).unwrap_or_else(|| {
         d.sheet_of(&note.anchor).and_then(|at| title_block_text::read(s, tree, d, at, std::iter::once(&note.content)).pop()).unwrap_or_default()
     })
 }
@@ -3467,7 +3489,8 @@ pub fn note_preview_scene(s: &Session, params: &serde_json::Value) -> Result<Sce
     let read = ViewSessions::new(&copy).read_on(&d, &[(id, view)], Document::resolve_notes).map_err(|e| bad(ADD, e.to_string()))?;
     let resolved = read.into_iter().next().ok_or_else(|| bad(ADD, "the note wasn't read"))?;
     let state = copy.model.state();
-    let text = note_text(&copy, &d, note, &mut Tree::new(&copy.doc, &state));
+    let mut views = ViewSessions::new(&copy);
+    let text = note_text(&copy, views.of_view(&d, view), &d, note, &mut Tree::new(&copy.doc, &state));
     crate::cmd::note_alone_on_view(&copy, &d, note, &resolved, &text, view).map(|(.., scene)| scene).map_err(|why| bad(ADD, why))
 }
 
@@ -4601,6 +4624,7 @@ fn assemble<D: Borrow<Drawn>>(
             hatches: drawn.hatches.clone(),
             unhatched: drawn.unhatched.clone(),
             records,
+            cuts_nothing: drawn.cuts_nothing && drawn.status == Status::Drawn,
             left_out: drawn
                 .tessellation_failure
                 .as_ref()
@@ -6529,8 +6553,14 @@ struct ViewDone {
 }
 
 impl ViewJob {
-    /// Works the view's lines, dimensions and notes out: the one long piece of work, on any thread.
+    /// Works the view's lines, dimensions and notes out: the one long piece of work, on any thread,
+    /// on the design's kernel.
     fn run(self) -> ViewDone {
+        let runs_on = self.copy.doc.runs_on.clone();
+        runs_on.run(|| self.work_out())
+    }
+
+    fn work_out(self) -> ViewDone {
         let ViewJob { copy, refused, later, placed, base, drawing, ticket, shown, prepared, mut section_prepared, neighbours } = self;
         // A view of another configuration: its copy, made here ([`copy_for`]). A panic while it is made
         // fails the view, as `Session::execute` fails a command, and the view is then up to date: its
