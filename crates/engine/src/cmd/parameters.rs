@@ -433,7 +433,6 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
         check_pending_move_delete(s, n.trim(), cmd)?;
         s.doc_mut().remove_param(n.trim())?;
         s.settle_value_edit(&solved)?;
-        let sketch_notes = if e.is_some() { turned_corner_notes(&sketches_before, &s.model.results) } else { Vec::new() };
         let mate_warnings = broken_mates(s, &issues_before);
         return reply(
             cmd,
@@ -541,6 +540,7 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
         keep_lines_at_rounds(s);
     }
     s.settle_value_edit(&solved)?;
+    let sketch_notes = if e.is_some() { turned_corner_notes(&sketches_before, &s.model.results) } else { Vec::new() };
     let live_driven = s.model.state().driven_params();
     let (vals, _) = s.doc.param_values_with(Some(&live_driven));
     // Only a new expression is refused for a text it can't make; a comment or a rename alone
