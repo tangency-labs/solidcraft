@@ -1067,14 +1067,14 @@ mod tests {
     /// An imported edge is a spline fitted to where its two faces meet, and lies up to its
     /// tolerance inside one of them. Seen from that face's side, the ray toward the viewer leaves
     /// the face's own surface that little further on, which hides nothing. A cone frustum with a
-    /// flat, the hyperbola between them fitted by a cubic of 4 spans, 3e-3 mm inside the cone at
-    /// most, seen from above and from behind the flat.
+    /// flat, the hyperbola between them fitted by a cubic of 4 spans, 6.4e-3 mm inside the cone
+    /// at most, seen from above and from behind the flat.
     #[test]
     #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
     fn an_edge_within_its_tolerance_inside_its_own_face_is_seen() {
         use crate::boolean::{boolean, BooleanOp};
         use std::f64::consts::PI;
-        let (base, top, tall, flat) = (11.73, 3.87, 5.29, 6.43);
+        let (base, top, tall, flat) = (25.5106, 8.0086, 15.263, 15.1315);
         let cone = crate::body::make_cone([0.; 3], base, top, tall).unwrap();
         let size = [4. * base, 2. * base, 2. * tall];
         let beyond = crate::body::make_box([-2. * base, flat, -0.5 * tall], size).unwrap();
@@ -1110,7 +1110,7 @@ mod tests {
         }
         e.curve = Curve::Spline { knots, points };
         e.nurbs = None;
-        e.tolerance = 5e-3;
+        e.tolerance = 9.7e-3;
         // From above: the base's arc and the flat's chord (the hyperbola lies on it), and the top.
         let arc = base * (2. * PI - 2. * det::atan2(half, flat));
         let above = arc + 2. * half + 2. * PI * top;
@@ -1133,15 +1133,16 @@ mod tests {
 
     /// The own face of an edge can wave: rise in front of it and come back down past the sight line
     /// at a small slope, all within the reach of the edge's tolerance. The edge is then hidden. The
-    /// wall is z = x (1 - x) (0.02 + 2 (1 - x)^2), 0.2 mm high in front of the edge at x = 0 and
-    /// back at its height at x = 1, where its slope is 0.02.
+    /// wall is z = x (1 - x) (p + q (1 - x)^2), 0.18 mm high in front of the edge at x = 0 and back
+    /// at its height at x = 1, where its slope is p.
     #[test]
     #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
     fn an_edge_behind_a_wave_of_its_own_face_is_hidden() {
         use crate::sweep::{extrude, Curve as Side, DraftCorner};
-        let (long, deep, wide) = (1.17_f64, 2.87, 3.61);
+        let (long, deep, wide): (f64, _, _) = (1.2952, 4.4584, 10.094);
+        let (p, q) = (0.0163, 1.6885);
         // z = a[1] x + a[2] x^2 + a[3] x^3 + a[4] x^4 as a Bezier curve over 0..long.
-        let a = [0., 2.02, -6.02, 6., -2.];
+        let a = [0., p + q, -(p + 3. * q), 3. * q, -q];
         let choose =
             |n: i32, k: i32| (0..k).fold(1., |c, i| c * f64::from(n - i) / f64::from(i + 1));
         let points: Vec<[f64; 4]> = (0..=4)
@@ -1183,7 +1184,7 @@ mod tests {
             .edges
             .iter()
             .position(|e| e.vertices.iter().all(at_edge));
-        body.edges[edge.unwrap()].tolerance = 0.02;
+        body.edges[edge.unwrap()].tolerance = 0.0176;
         let [_, hidden, unsure] = drawn_along(&body, -Vec3::X, Vec3::Z);
         assert!((hidden - wide).abs() < 1e-3, "{hidden} of {wide} hidden");
         assert!(unsure < 1e-6, "{unsure} undecided");
