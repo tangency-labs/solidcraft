@@ -6,7 +6,7 @@
     "cmd.tolerance.study.simulate": "Simulatu tolerantzia-azterketa",
     "diagnostic.history_left": "{body} bere historiarik gabe mugitu da: {why}",
     "diagnostic.history_left_shared": "{body} bere historiarik gabe mugitu da: {feature} eginbideak {other} ere eraikitzen edo aldatzen du",
-    "diagnostic.history_stays_suppressed": "{feature} ezabatuta dago eta dagoen lekuan geratzen da",
+    "diagnostic.history_stays_suppressed": "{feature} desaktibatuta dago eta dagoen lekuan geratzen da",
     "diagnostic.history_stays_used": "{feature} dagoen lekuan geratzen da: {by} elementuak ere erabiltzen du",
     "measure.length_limit": "Gehienez {limit} kurba neur daitezke aldi berean.",
     "measure.total_length": "Luzera osoa",
