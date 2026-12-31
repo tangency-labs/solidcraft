@@ -88,7 +88,10 @@ pub(crate) fn heal_ahead_unless(body: &Body, unneeded: Option<&solidcore_ops::ca
     if unneeded.is_some_and(solidcore_ops::cancel::CancelToken::is_cancelled) {
         return None;
     }
-    let form = body.ops_body()?;
+    let form = match body.ops_body_as_read()? {
+        Ok(form) => form,
+        Err(e) => return Some(OpsHeal(Err(e))),
+    };
     let (ops, order) = &*form;
     let heal = || solidcore_ops::heal::heal_tolerance_defects_beside(ops, order, join_unless(unneeded));
     Some(OpsHeal(match stop_also(unneeded) {
@@ -99,7 +102,10 @@ pub(crate) fn heal_ahead_unless(body: &Body, unneeded: Option<&solidcore_ops::ca
 
 /// [`heal_ahead`], stopped once it makes more changes than `most`, which its caller would not take.
 fn heal_within(body: &Body, most: solidcore_ops::heal::Most) -> Option<OpsHeal> {
-    let form = body.ops_body()?;
+    let form = match body.ops_body_as_read()? {
+        Ok(form) => form,
+        Err(e) => return Some(OpsHeal(Err(e))),
+    };
     let (ops, order) = &*form;
     let heal = || solidcore_ops::heal::heal_tolerance_defects_within(ops, order, most);
     Some(OpsHeal(match stop_also(None) {
@@ -118,8 +124,9 @@ fn stop_also(also: Option<&solidcore_ops::cancel::CancelToken>) -> Option<solidc
 }
 
 /// [`heal_given_check`], taking solidcore-ops' heal of the body's form from `ahead` where the
-/// caller ran it ([`heal_ahead`]): it is a function of the form alone, which nothing writes
-/// between, so the heal decides as it would have.
+/// caller ran it ([`heal_ahead`]): it is a function of the record alone, as it runs on a form of its
+/// own as the record gives it ([`Body::ops_body_as_read`]), whatever was asked of the body's shared
+/// form meanwhile (#45447), so the heal decides as it would have.
 pub(crate) fn heal_given_check_ahead(
     body: &Body,
     own: Option<&CheckFailure>,

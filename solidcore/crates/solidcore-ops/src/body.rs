@@ -74,6 +74,20 @@ pub(crate) struct Held {
     /// builds its result on a copy reads it with the copy and installs the result only while it
     /// is the same ([`Body::copy_counted`], [`Body::take_from_unchanged`]).
     edits: u64,
+    /// The B-rep's write stamps when the body had just been made from its record
+    /// ([`Body::from_record_unchecked`]); `None` for a body made another way, a copy among them.
+    /// While the B-rep still has them, it is what the record gave ([`Body::copy_as_made`]).
+    /// Boxed, as few bodies have them.
+    as_made: Option<Box<solidcore::topology::WriteStamps>>,
+}
+
+impl Held {
+    /// Whether the B-rep is as the body's record gave it: nothing wrote to it since.
+    fn is_as_made(&self) -> bool {
+        self.as_made
+            .as_ref()
+            .is_some_and(|made| **made == self.brep.write_stamps())
+    }
 }
 
 /// The B-rep cache (`SM_OC_BREP`, the trees a ray's solve walks) of a body's B-rep, with the
@@ -573,6 +587,11 @@ impl BodyGuard<'_> {
         self.0.trusted_record = true;
     }
 
+    /// Notes the B-rep as it is now as the one the body's record gave ([`Held::as_made`]).
+    fn set_as_made(&mut self) {
+        self.0.as_made = Some(Box::new(self.0.brep.write_stamps()));
+    }
+
     /// Replaces any attribute with `id` on each target entity with the supplied application
     /// attribute, leaving geometry, topology and tolerances untouched so the body's proof,
     /// primitive template and ray cache stay valid (solidcore#3714). Increments `edits` once
@@ -662,6 +681,7 @@ impl Body {
             trusted_record: false,
             rays: None,
             edits: 0,
+            as_made: None,
         }))
     }
 
@@ -677,6 +697,7 @@ impl Body {
             trusted_record: false,
             rays: None,
             edits: 0,
+            as_made: None,
         }))
     }
 
@@ -839,6 +860,7 @@ impl Body {
             trusted_record,
             rays: None,
             edits: 0,
+            as_made: None,
         }));
         Ok((copy, edits))
     }
@@ -875,7 +897,33 @@ impl Body {
     /// # Errors
     /// Those of [`Body::copy_with_order`].
     pub(crate) fn copy_counted_with_order(&self, order: &Order) -> Result<(Body, Order, u64)> {
-        let (copy, order, trusted_record, edits) = read_held("SmApiBrepCopy", self, |k, held| {
+        self.copy_with_order_where(order, |_| true)?
+            .ok_or(Error::Exception)
+    }
+
+    /// [`Body::copy_with_order`] of a body made from a record, as the record gave it: `None`
+    /// when something was written to its B-rep since (a question that made missing trims and
+    /// raised edge tolerances with them, solidcraft#45447), or when it was not made by
+    /// [`Body::from_record_unchecked`]. Looked at and copied under one lock.
+    ///
+    /// # Errors
+    /// Those of [`Body::copy_with_order`].
+    pub fn copy_as_made(&self, order: &Order) -> Result<Option<(Body, Order)>> {
+        let copied = self.copy_with_order_where(order, Held::is_as_made)?;
+        Ok(copied.map(|(copy, order, _)| (copy, order)))
+    }
+
+    /// [`Body::copy_counted_with_order`] where `wanted` says so of the body, asked under the lock
+    /// the copy is made under; else `None`.
+    fn copy_with_order_where(
+        &self,
+        order: &Order,
+        wanted: impl FnOnce(&Held) -> bool,
+    ) -> Result<Option<(Body, Order, u64)>> {
+        let copied = read_held("SmApiBrepCopy", self, |k, held| {
+            if !wanted(&held.0) {
+                return Ok(Ok(None));
+            }
             let b: &Brep = held;
             let (copy, map) = brep_copy_mapped(k, b)?;
             let Some(faces) = copies_of(&map, &order.faces, EntityRef::Face, |e| match e {
@@ -902,7 +950,7 @@ impl Body {
                     "copy record order names a vertex without a copy".to_owned(),
                 )));
             };
-            Ok(Ok((
+            Ok(Ok(Some((
                 copy,
                 Order {
                     split_edges: 0,
@@ -912,13 +960,16 @@ impl Body {
                 },
                 held.0.trusted_record,
                 held.0.edits,
-            )))
+            ))))
         })??;
+        let Some((copy, order, trusted_record, edits)) = copied else {
+            return Ok(None);
+        };
         let out = Body::new(copy);
         if trusted_record {
             out.lock().set_trusted_record();
         }
-        Ok((out, order, edits))
+        Ok(Some((out, order, edits)))
     }
 
     /// Moves this body by the affine `matrix` (`SmBrep::Transform(matrix, TRUE)`): rows 0-2 the
@@ -1176,6 +1227,8 @@ impl Body {
                 if trusted {
                     body.lock().set_trusted_record();
                 }
+                // last: a write after it would make the body look written to
+                body.lock().set_as_made();
                 Ok((body, order))
             }
             _ => Err(Error::Exception),
