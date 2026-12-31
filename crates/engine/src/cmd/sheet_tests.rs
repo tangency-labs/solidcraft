@@ -18169,6 +18169,11 @@ fn a_recess_refold_loses_a_little_of_says_how_much() {
 /// the bend's start at x 90. It opens on the bend's outside, where the bend turns away from it, or on
 /// its inside.
 fn recess_into_a_shallow_bend(up: bool, outside: bool, reach: f64) -> (Session, f64, Value) {
+    recess_this_deep_into_a_shallow_bend(up, outside, reach, 0.25)
+}
+
+/// [`recess_into_a_shallow_bend`], `deep` deep.
+fn recess_this_deep_into_a_shallow_bend(up: bool, outside: bool, reach: f64, deep: f64) -> (Session, f64, Value) {
     let mut s = Session::default();
     run(&mut s, "sheet.manage_rules", json!({"name": "r", "thickness": 1.2, "k_factor": 0.5, "bend_radius": 1.5, "active": true}));
     base(&mut s, 90.0, 50.0);
@@ -18177,8 +18182,8 @@ fn recess_into_a_shallow_bend(up: bool, outside: bool, reach: f64) -> (Session, 
     let folded = exact_volume(&s);
     run(&mut s, "sheet.unfold", json!({}));
     // Folded up, the sheet's lower face is the bend's outside.
-    let z = if up == outside { -20.0 } else { 1.2 - 0.25 };
-    let out = run(&mut s, "solid.box", json!({"corner": [80, 18, z], "length": 10.0 + reach, "width": 7, "height": 20.25, "operation": "cut"}));
+    let z = if up == outside { -20.0 } else { 1.2 - deep };
+    let out = run(&mut s, "solid.box", json!({"corner": [80, 18, z], "length": 10.0 + reach, "width": 7, "height": 20.0 + deep, "operation": "cut"}));
     (s, folded, out)
 }
 
@@ -18219,6 +18224,22 @@ fn a_recess_into_a_bend_is_cut_once_whichever_way_the_bend_turns() {
         }
         assert_eq!(said[0], said[1], "{reach} into the bend");
         assert!(said[0].as_ref().is_some_and(|w| w.contains("Refold will lose about")), "{reach} into the bend: {said:?}");
+    }
+}
+
+/// A recess 0.02 deep runs out of the metal √(2.7² - 2.68²) = 0.328 past the bend's start, short of its
+/// own end at 0.7: nothing of its floor is left there. A hole cut elsewhere in the folded part leaves
+/// it as long as it was, so unfolded it takes 7 x 10.7 x 0.02 again; it came back 0.328 past the
+/// bend's start (#40726).
+#[test]
+fn a_hole_elsewhere_leaves_a_recess_that_runs_out_of_a_bend_as_long_as_it_was() {
+    for up in [true, false] {
+        let (mut s, folded, _) = recess_this_deep_into_a_shallow_bend(up, true, 0.7, 0.02);
+        run(&mut s, "sheet.refold", json!({}));
+        run(&mut s, "solid.box", json!({"corner": [40, 5, -5], "length": 3, "width": 3, "height": 10, "operation": "cut"}));
+        run(&mut s, "sheet.unfold", json!({}));
+        let taken = folded - exact_volume(&s);
+        assert!((taken - (7.0 * 10.7 * 0.02 + 10.8)).abs() < 0.001, "up {up}: the flat lost {taken}");
     }
 }
 

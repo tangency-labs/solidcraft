@@ -3535,9 +3535,9 @@ fn onto_panels(
                 taken.claimed.extend(walls.filter(|f| !bounded(&qb, &sk.flat, &[*f], &ran_on, tol * 100.0).is_empty()));
             }
         } else if !sk.unfolded {
-            for (far, list) in [(false, &mut near_floors), (true, &mut far_floors)] {
+            for (far, list, shown) in [(false, &mut near_floors, &before.near_floors), (true, &mut far_floors, &before.far_floors)] {
                 let had: Vec<&Recess> = recesses.iter().filter(|r| r.panel == p && r.far == far).collect();
-                *list = past_the_sharp(std::mem::take(list), &had, &sight, tol)?;
+                *list = with_unseen(std::mem::take(list), &had, shown, tol)?;
             }
         }
         // Unfolded, a recess this cut made across a bend's edge is cut square to the panel when the
@@ -4367,6 +4367,10 @@ fn own_floors(
     whole: &[(f64, Region2)],
     tol: f64,
 ) -> std::result::Result<(Vec<(f64, Region2)>, Vec<Region2>), String> {
+    // Boxes that hold the loops (see [`loop_box`]): a pair whose boxes are apart shares nothing.
+    let boxed = |g: &Region2| loop_box(&g.outer).inflated(tol);
+    let clear =
+        |a: &solidcraft_geom::Aabb2, b: &solidcraft_geom::Aabb2| a.max.x < b.min.x || b.max.x < a.min.x || a.max.y < b.min.y || b.max.y < a.min.y;
     // A zero test on a computed area, not a geometric tolerance.
     let some = |list: &[Region2], of: &Region2| area(list) > tol * 10.0 * perimeter(std::slice::from_ref(of)).max(1.0);
     let of_two = |a: &Region2, b: &Region2, op: BoolOp| {
@@ -4376,14 +4380,16 @@ fn own_floors(
     let (mut own, mut ran_on): (Vec<(f64, Region2)>, Vec<Region2>) = (Vec::new(), Vec::new());
     'floors: for (depth, r) in floors {
         let laid = place.region(&r);
+        let laid_box = boxed(&laid);
         for (d, floor) in whole {
-            if (d - depth).abs() > tol * 10.0 || !some(&of_two(&laid, floor, BoolOp::Intersect)?, &laid) {
+            let floor_box = boxed(floor);
+            if (d - depth).abs() > tol * 10.0 || clear(&floor_box, &laid_box) || !some(&of_two(&laid, floor, BoolOp::Intersect)?, &laid) {
                 continue;
             }
             let mut on: BTreeSet<usize> = BTreeSet::new();
             for (piece, material) in pieces {
                 let (Piece::Panel(i) | Piece::Tab(_, i)) = *piece else { continue };
-                if !on.contains(&i) && some(&of_two(floor, material, BoolOp::Intersect)?, floor) {
+                if !on.contains(&i) && !clear(&floor_box, &boxed(material)) && some(&of_two(floor, material, BoolOp::Intersect)?, floor) {
                     on.insert(i);
                 }
             }
@@ -4429,13 +4435,17 @@ fn turns_away(sk: &SurfaceSheet, dev: &Development, pieces: &[(Piece, Region2)],
     Ok(!bent.is_empty() && bent.iter().all(away))
 }
 
-/// The `floors` a panel of the folded sheet reads within its outline `sight`, each with what the
-/// recess it was, one of `had`, has past it (see [`own_floors`]).
-fn past_the_sharp(floors: Vec<(f64, Region2)>, had: &[&Recess], sight: &Region2, tol: f64) -> std::result::Result<Vec<(f64, Region2)>, String> {
+/// The `floors` a panel of the folded sheet reads after a cut, each with what the recess it was, one
+/// of `had`, has past the floors the panel had `shown` before it: past the panel's sharp (see
+/// [`own_floors`]), or where the bend has turned away farther than the recess is deep.
+fn with_unseen(floors: Vec<(f64, Region2)>, had: &[&Recess], shown: &[(f64, Region2)], tol: f64) -> std::result::Result<Vec<(f64, Region2)>, String> {
     let mut out = floors;
     for r in had {
-        let past =
-            planar_regions_boolean(std::slice::from_ref(&r.region), std::slice::from_ref(sight), BoolOp::Cut, tol).map_err(|e| e.to_string())?;
+        let level: Vec<Region2> = shown.iter().filter(|(depth, _)| (depth - r.depth).abs() <= tol * 10.0).map(|(_, g)| g.clone()).collect();
+        if level.is_empty() {
+            continue;
+        }
+        let past = planar_regions_boolean(std::slice::from_ref(&r.region), &level, BoolOp::Cut, tol).map_err(|e| e.to_string())?;
         // A zero test on a computed area, not a geometric tolerance.
         if area(&past) <= tol * 10.0 * perimeter(std::slice::from_ref(&r.region)).max(1.0) {
             continue;
@@ -4443,7 +4453,7 @@ fn past_the_sharp(floors: Vec<(f64, Region2)>, had: &[&Recess], sight: &Region2,
         let (at, others): (Vec<_>, Vec<_>) = out.into_iter().partition(|(depth, _)| (depth - r.depth).abs() <= tol * 10.0);
         out = others;
         let seen: Vec<Region2> = at.iter().map(|(_, r)| r.clone()).collect();
-        // Past the outline alone it is what a cut left of nothing here.
+        // With none of its floor seen any longer, the recess is gone.
         let joined = union(seen.iter().cloned().chain(past).collect(), tol).map_err(|e| e.to_string())?;
         for g in joined {
             if seen.iter().any(|s| region_holds(&g, s.interior_point())) {
