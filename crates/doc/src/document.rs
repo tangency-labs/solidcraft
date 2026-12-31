@@ -9134,6 +9134,11 @@ pub struct Document {
     /// Never saved; ignored by equality.
     #[serde(skip)]
     pub tangents_estimated: bool,
+    /// The features with a sketch profile picked by its place in the list, in a design saved by a build that
+    /// listed profiles of its size in an order this one can't tell ([`crate::old_profile_places`]): the open
+    /// says to check them. Never saved; ignored by equality.
+    #[serde(skip)]
+    pub unsure_picks: Vec<u64>,
     /// Its modelled threads are drawn as symbols, in a drawing view's copy of the design (#30710): each sets
     /// its face to the thread's size and cuts its chamfered ends as ever, but no groove, and is listed as a
     /// cosmetic thread. Never saved; part of equality and of what a thread is evaluated from.
@@ -10069,6 +10074,7 @@ impl Document {
             pieces_never_asked: false,
             threads_as_symbols: false,
             tangents_estimated: false,
+            unsure_picks: Vec::new(),
             joins_saved_as_one: Default::default(),
             body_name_log: NameLog::default(),
             param_name_log: NameLog::default(),
@@ -10619,6 +10625,7 @@ impl Document {
             renamed_faces: _,
             pieces_never_asked: _,
             tangents_estimated: _,
+            unsure_picks: _,
             threads_as_symbols,
             // Set with the joins' `touching`, which `features` compares.
             joins_saved_as_one: _,
@@ -11095,13 +11102,29 @@ impl Document {
 
         let links: Vec<(String, OwnedCopySources)> = {
             let creators = BodyCreators::with_inactive(self);
+            // The names more than one feature holds. While all of those are off, nothing tells whose
+            // copy the saved value is, so it stays as it is.
+            let mut holders: std::collections::HashMap<&str, u64> = std::collections::HashMap::new();
+            let mut shared: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            for f in &self.features {
+                for name in &f.body_names {
+                    if *holders.entry(name.as_str()).or_insert(f.id) != f.id {
+                        shared.insert(name.as_str());
+                    }
+                }
+            }
+            let marker = self.lineage_features().len();
             let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
             let mut links = Vec::new();
-            for f in self.features.iter().filter(|f| makes_copies(f)) {
+            for (at, f) in self.features.iter().enumerate().filter(|(_, f)| makes_copies(f)) {
+                let off = f.suppressed || at >= marker;
                 for name in &f.body_names {
                     // Two features can hold one name while one of them is off: the name is the one's
                     // that `creators` finds.
                     if name.is_empty() || !creators.find(name.as_str()).is_some_and(|(owner, _)| owner.id == f.id) || !seen.insert(name.as_str()) {
+                        continue;
+                    }
+                    if off && shared.contains(name.as_str()) {
                         continue;
                     }
                     match creators.copy_material_sources(name.as_str()) {
@@ -13255,10 +13278,12 @@ impl<'a> BodyCreators<'a> {
                         Some(copied) => copied.get(idx).map(String::as_str),
                         // Not evaluated: what the timeline tells holds only while it has a source for
                         // each copy. A body it misses would shift the ones after it.
-                        None => self
-                            .move_copy_seeds(f.id, bodies, body_features)
-                            .filter(|seeds| seeds.len() == f.body_names.len())
-                            .and_then(|seeds| seeds.get(idx).copied()),
+                        None => {
+                            let seeds =
+                                |all_on| self.move_copy_seeds(f.id, bodies, body_features, all_on).filter(|seeds| seeds.len() == f.body_names.len());
+                            // A copy of what a suppressed feature makes is found with that feature on.
+                            seeds(false).or_else(|| self.inactive_from.and_then(|_| seeds(true))).and_then(|seeds| seeds.get(idx).copied())
+                        }
                     };
                     seed.filter(|s| *s != body).map(CopyMaterialSources::Single)
                 }
@@ -13296,7 +13321,9 @@ impl<'a> BodyCreators<'a> {
     /// when an earlier static or feature seed is suppressed, removed, or consumed. Returns `None`
     /// if an explicit seed might come from a placed occurrence whose liveness cannot be proven
     /// from `self.features` alone, preventing misaligned material inheritance.
-    fn move_copy_seeds(&self, move_id: u64, bodies: &'a [BodyName], body_features: &'a [FeatureId]) -> Option<Vec<&'a str>> {
+    ///
+    /// With `all_on`, as if no feature were suppressed.
+    fn move_copy_seeds(&self, move_id: u64, bodies: &'a [BodyName], body_features: &'a [FeatureId], all_on: bool) -> Option<Vec<&'a str>> {
         let mut live: Vec<&'a str> = Vec::new();
         let mut ever_seen: Vec<&'a str> = Vec::new();
         let mut feature_bodies: std::collections::HashMap<u64, Vec<&'a str>> = std::collections::HashMap::new();
@@ -13337,7 +13364,7 @@ impl<'a> BodyCreators<'a> {
                     ever_seen.push(s);
                 }
             }
-            if g.suppressed {
+            if g.suppressed && !all_on {
                 continue;
             }
             match &g.kind {

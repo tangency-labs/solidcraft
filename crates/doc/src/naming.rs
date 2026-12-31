@@ -2180,6 +2180,24 @@ pub fn vertex_names(b: &ModelBody) -> Vec<String> {
     vertex_name_index(b).names.clone()
 }
 
+/// Capture the name of the one vertex exactly at the picked point. A name can
+/// distinguish two corners here even when it cannot follow them through edits.
+pub fn exact_vertex_name_at(b: &ModelBody, point: Vec3) -> Option<String> {
+    if !point.is_finite() {
+        return None;
+    }
+    let vertices = vertex_name_index(b);
+    let mut at = vertices.names.iter().enumerate().filter(|(i, _)| b.body.vertex_point(*i) == Some(point));
+    let (index, name) = at.next()?;
+    (at.next().is_none() && vertices.by_name.get(name) == Some(&index)).then(|| name.clone())
+}
+
+/// Check the current name itself, without aliases, successors or a pick radius.
+/// A numbered corner can keep its name while moving to a different point.
+pub fn vertex_has_name_at(b: &ModelBody, name: &str, point: Vec3) -> bool {
+    point.is_finite() && vertex_name_index(b).by_name.get(name).is_some_and(|&i| b.body.vertex_point(i) == Some(point))
+}
+
 /// Names of `body`'s vertices from `incident` face indices and face names `faces`.
 pub(crate) fn vertex_names_of(body: &solidcraft_kernel::Body, incident: &[Vec<u32>], faces: &[String]) -> Vec<String> {
     let mut names: Vec<String> = incident

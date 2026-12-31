@@ -123,6 +123,31 @@ fn imported_rigid_groups_do_not_reuse_released_ids() {
     assert!(group.id < s.doc.next_id, "import did not reserve its group's id");
 }
 
+/// `doc.open {unlocked: true}` leaves an assembly's parts free: a post is dragged at once, and one
+/// undo puts it back. Without it they are held as before, also when the import is taken from the
+/// cache the unlocked open wrote (#25335).
+#[test]
+fn an_assembly_opened_unlocked_has_its_parts_free() {
+    let path = frame_file("open-unlocked");
+    let mut s = Session::default();
+    let drag = json!({"occurrence": "Post-2", "at": [28, 20, 10], "point": [48, 20, 10]});
+    for (unlocked, held) in [(Some(true), false), (None, true), (Some(false), true), (Some(true), false)] {
+        let opened = run(&mut s, "doc.open", json!({"path": path, "unlocked": unlocked}));
+        assert_eq!(opened["rigid_members"], if held { json!(3) } else { json!(null) }, "{opened}");
+        assert_eq!(s.doc.assembly.rigid_groups.len(), usize::from(held));
+        assert_eq!(json!(s.active_component), opened["component"], "the assembly is the active component");
+        let moved = s.execute("occurrence.drag", &drag);
+        assert_eq!(moved.is_err(), held, "{moved:?}");
+        if !held {
+            assert!(near(extent(&s).1, [50.0, 34.0, 20.0]), "the post went 20 mm along X: {:?}", extent(&s));
+            run(&mut s, "edit.undo", json!({}));
+            assert!(near(extent(&s).1, [40.0, 34.0, 20.0]), "and back: {:?}", extent(&s));
+        }
+    }
+    let refused = s.execute("doc.open", &json!({"path": path, "unlocked": "yes"}));
+    assert!(refused.is_err_and(|e| e.to_string().contains("unlocked")));
+}
+
 /// `up: "y"` turns the file's bodies a quarter turn about X, Y becoming Z: the frame's height
 /// lies along Z, and what was its depth now runs towards -Y.
 #[test]
