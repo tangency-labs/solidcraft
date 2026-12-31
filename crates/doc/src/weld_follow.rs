@@ -21,7 +21,7 @@ use cad_values::Vec3;
 use solidcraft_feature_weld::edge_place::{self, FaceEdge};
 
 use crate::name_lookup::{faces_with_stem, locate_edge, locate_on};
-use crate::naming::{edge_names, face_names, face_spot};
+use crate::naming::{edge_names, face_names, roomiest};
 use crate::persistent_name::{EdgeName, FaceName, FeatureId};
 use crate::weld::{FromEdges, WeldPick, WeldSettings};
 use crate::weld_build::{BuiltWeld, TOUCH, WeldBuildRefusal, WeldNotice, build_saving_start};
@@ -352,7 +352,7 @@ pub fn name_new_picks(settings: &mut WeldSettings, parts: &[&ModelBody]) {
 /// by two edges of its face ([`WeldPick::from_edges`]) goes where they put it. Else a face pick's
 /// point is kept where the builder takes it as on its face (within [`TOUCH`]); else a place
 /// moves to the nearest point of the face, so the places keep their layout, and a pick that only
-/// says which face moves to a point inside the face, clear of its edges, so it
+/// says which face moves to the middle of the face's roomiest part, clear of its edges, so it
 /// cannot read as the face beside it.
 fn follow_pick(pick: &mut WeldPick, place: bool, parts: &[&ModelBody]) -> Result<(), WeldStatus> {
     // a fixed point names nothing; a pick without its part or index is refused by the builder
@@ -390,7 +390,7 @@ fn follow_pick(pick: &mut WeldPick, place: bool, parts: &[&ModelBody]) -> Result
         return Ok(());
     }
     // a face pick without a point is looked for from where its face was
-    let near = pick.face.map(Vec3::from).or_else(|| face_spot(part, index).map(|s| s.point)).unwrap_or(Vec3::ZERO);
+    let near = pick.face.map(Vec3::from).or_else(|| roomiest(part, index)).unwrap_or(Vec3::ZERO);
     let Some(hit) = locate_on(part, &name, near) else {
         // the face split into pieces: each is offered, none is taken (jyviko, #15130)
         let faces = faces_with_stem(part, &name);
@@ -537,12 +537,11 @@ fn nearest_on(part: &ModelBody, face: usize, p: Vec3) -> Option<Vec3> {
     }
 }
 
-/// A point inside face `face` of `part`, clear of its edges, on the exact face.
+/// A point inside face `face` of `part`, clear of its edges: the middle of its roomiest triangle,
+/// taken onto the exact face.
 fn inside(part: &ModelBody, face: usize) -> Option<Vec3> {
-    let at = face_spot(part, face)?.point;
-    let clear = part.body.face_point_clear_of_edges(face, at, crate::name_lookup::clear_reach(part)).ok().flatten();
-    let on_face = |p: &Vec3| part.body.point_lies_on_face(face, *p, part.body.tolerance()).ok().flatten().is_some();
-    Some(clear.filter(on_face).unwrap_or(at))
+    let spot = roomiest(part, face)?;
+    Some(nearest_on(part, face, spot).unwrap_or(spot))
 }
 
 /// The size that fits, where the builder's refusal names one: its key among the weld's sizes and

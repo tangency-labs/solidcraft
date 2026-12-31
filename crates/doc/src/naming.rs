@@ -2515,6 +2515,30 @@ fn on_faces(b: &ModelBody, at: &[(usize, Vec3)]) -> Vec<(usize, Vec3)> {
     at.iter().zip(found).filter_map(|((face, _), found)| Some((*face, found?.0))).collect()
 }
 
+/// The middle of the roomiest display triangle of face `face` (the incentre of the one of greatest
+/// inradius), moved onto a plane, cylinder, cone, sphere or torus while it stays well inside that
+/// triangle; the kernel's point inside a face with no triangle. A weld alone still reads it, where a
+/// pick is found again on a part that moved: of a web's two sides the point says which one is welded, so
+/// another point would change welds saved in designs (`crate::weld_follow`).
+pub(crate) fn roomiest(b: &ModelBody, face: usize) -> Option<Vec3> {
+    let m = b.mesh();
+    let mut best: Option<(f64, Vec3)> = None;
+    for (t, _) in m.triangles.iter().zip(&m.tri_face).filter(|(_, f)| **f as usize == face) {
+        let Some([a, b, c]) = m.tri(t) else { continue };
+        // The incentre weighs each corner by the side opposite it; the inradius is area / half the perimeter.
+        let (la, lb, lc) = (b.dist(c), c.dist(a), a.dist(b));
+        let perimeter = la + lb + lc;
+        let radius = (b - a).cross(c - a).len() / perimeter;
+        let centre = (a * la + b * lb + c * lc) / perimeter;
+        if radius.is_finite() && centre.is_finite() && best.is_none_or(|(old, _)| radius > old) {
+            best = Some((radius, centre));
+        }
+    }
+    let Some((radius, centre)) = best else { return b.body.point_inside_face(face).ok().filter(|p| p.is_finite()) };
+    let on = solidcraft_kernel::face_surface(&b.body, face).and_then(|s| s.nearest(centre));
+    Some(on.filter(|q| q.dist(centre) <= radius * 0.5).unwrap_or(centre))
+}
+
 /// The kernel's point inside each of `faces` that it has one in.
 fn points_inside(b: &ModelBody, faces: &[usize]) -> Vec<(usize, Vec3)> {
     let given = match b.body.points_inside_faces(faces) {

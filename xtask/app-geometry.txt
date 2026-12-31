@@ -264,6 +264,7 @@ crates/doc/src/naming.rs:normals cross=1,normalized=1,triangles=1
 crates/doc/src/naming.rs:polyline_dist dot=1
 crates/doc/src/naming.rs:ray_hit cross=2,dot=4
 crates/doc/src/naming.rs:role_name cross=6,dot=6,normalized=2
+crates/doc/src/naming.rs:roomiest cross=1,triangles=1
 crates/doc/src/naming.rs:samples_up_to triangles=1
 crates/doc/src/placed_mesh.rs:mesh_outlines cross=1,dot=1,normalized=1
 crates/doc/src/placed_mesh.rs:proper_rigid cross=1,dot=5
