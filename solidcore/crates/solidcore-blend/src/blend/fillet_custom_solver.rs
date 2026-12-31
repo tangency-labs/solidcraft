@@ -331,10 +331,11 @@ pub(crate) fn surface_global_point_solve(
 
 /// Whether `uv` is a spurious boundary-clamped solution on a periodic seam of `surface`:
 /// it lies on a periodic domain boundary (`min` or `max`) and the squared distance
-/// `|surface(u, v) - target|^2 / 2` strictly decreases stepping across that seam
-/// (`(p - target) · S_u > 0` at `u_min` or `< 0` at `u_max`, and symmetrically in `v`).
-/// Such a point is not a stationary foot on the periodic surface: it only appears because
-/// the global point solver searches the non-wrapping parameter rectangle `[min, max]`.
+/// `|surface(u, v) - target|^2 / 2` strictly decreases stepping across that seam onto the
+/// wrapped side (`(p - target) · S_u(u_max-) > 0` at `u_min` or `(p - target) · S_u(u_min+) < 0`
+/// at `u_max`, and symmetrically in `v`). Evaluating the wrapped-side derivative ensures a
+/// slightly kinked V-shaped seam whose true minimum sits at the seam is not discarded, while a
+/// true boundary clamp where distance decreases past the seam is rejected.
 ///
 /// # Errors
 /// Those of [`Surface::evaluate`].
@@ -357,44 +358,90 @@ fn is_periodic_seam_clamp(
     if !(at_u_min || at_u_max || at_v_min || at_v_max) {
         return Ok(false);
     }
-    let flags = crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags {
-        u_side: if at_u_min { Side::Right } else { Side::Left },
-        v_side: if at_v_min { Side::Right } else { Side::Left },
-        only_upper_half: true,
-        non_zero_tangents: false,
-    };
-    let mat = surface.evaluate(k, uv, 1, 1, flags)?;
-    let (Some(&p), Some(&su), Some(&sv)) = (
-        mat.first().and_then(|r| r.first()),
-        mat.get(1).and_then(|r| r.first()),
-        mat.first().and_then(|r| r.get(1)),
-    ) else {
-        return Ok(false);
-    };
-    let diff = p - target;
-    let diff_len = diff.length();
-    if !diff_len.is_finite() || diff_len <= crate::math::EFF_ZERO {
-        return Ok(false);
-    }
-    if at_u_min || at_u_max {
-        let su_len = su.length();
-        let dot = diff.dot(su);
-        if su_len.is_finite() && dot.is_finite() {
-            let eps = crate::math::EFF_ZERO * diff_len * su_len;
-            if (at_u_min && dot > eps) || (at_u_max && dot < -eps) {
-                return Ok(true);
-            }
+    let inner_side = |coord: f64, min: f64, tol: f64| {
+        if (coord - min).abs() <= tol {
+            Side::Right
+        } else {
+            Side::Left
         }
-    }
-    if at_v_min || at_v_max {
-        let sv_len = sv.length();
-        let dot = diff.dot(sv);
-        if sv_len.is_finite() && dot.is_finite() {
-            let eps = crate::math::EFF_ZERO * diff_len * sv_len;
-            if (at_v_min && dot > eps) || (at_v_max && dot < -eps) {
-                return Ok(true);
+    };
+    let decreases_across =
+        |wrapped: Point2, u_side: Side, v_side: Side, is_u: bool, at_min: bool| -> Result<bool> {
+            let flags = crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags {
+                u_side,
+                v_side,
+                only_upper_half: true,
+                non_zero_tangents: false,
+            };
+            let mat = surface.evaluate(k, wrapped, 1, 1, flags)?;
+            let p = mat.first().and_then(|r| r.first()).copied();
+            let deriv = if is_u {
+                mat.get(1).and_then(|r| r.first()).copied()
+            } else {
+                mat.first().and_then(|r| r.get(1)).copied()
+            };
+            let (Some(p), Some(deriv)) = (p, deriv) else {
+                return Ok(false);
+            };
+            let diff = p - target;
+            let diff_len = diff.length();
+            let deriv_len = deriv.length();
+            if !diff_len.is_finite() || diff_len <= crate::math::EFF_ZERO || !deriv_len.is_finite()
+            {
+                return Ok(false);
             }
-        }
+            let dot = diff.dot(deriv);
+            if !dot.is_finite() {
+                return Ok(false);
+            }
+            let eps = crate::math::EFF_ZERO * diff_len * deriv_len;
+            Ok(if at_min { dot > eps } else { dot < -eps })
+        };
+    let other_v_side = inner_side(uv.y, domain.min().y, v_tol);
+    if at_u_min
+        && decreases_across(
+            Point2::new(domain.max().x, uv.y),
+            Side::Left,
+            other_v_side,
+            true,
+            true,
+        )?
+    {
+        return Ok(true);
+    }
+    if at_u_max
+        && decreases_across(
+            Point2::new(domain.min().x, uv.y),
+            Side::Right,
+            other_v_side,
+            true,
+            false,
+        )?
+    {
+        return Ok(true);
+    }
+    let other_u_side = inner_side(uv.x, domain.min().x, u_tol);
+    if at_v_min
+        && decreases_across(
+            Point2::new(uv.x, domain.max().y),
+            other_u_side,
+            Side::Left,
+            false,
+            true,
+        )?
+    {
+        return Ok(true);
+    }
+    if at_v_max
+        && decreases_across(
+            Point2::new(uv.x, domain.min().y),
+            other_u_side,
+            Side::Right,
+            false,
+            false,
+        )?
+    {
+        return Ok(true);
     }
     Ok(false)
 }
@@ -2836,6 +2883,128 @@ mod tests {
         let clamped_and_true = [Point2::new(dom.min().x, mid_v), true_foot];
         assert_eq!(
             unique_surface_foot(&k, &surf, [1, 0], &dom, near_seam, &clamped_and_true).unwrap(),
+            Some(true_foot)
+        );
+    }
+
+    /// A slightly kinked closed B-spline seam where the true minimum sits at the V-shaped seam
+    /// keeps both seam names and collapses them to one foot; a near-seam clamp still drops only
+    /// the clamped name.
+    #[test]
+    fn unique_surface_foot_preserves_kinked_periodic_seam_minimum() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::{CPoint, NOW};
+
+        let k = Kernel::default();
+        // Closed 3-span quadratic B-spline tube with a slight outward V-kink at the seam (5.02, 0).
+        let ring = [
+            (5.02, 0.0),
+            (5.0, 5.0),
+            (0.0, 5.0),
+            (-5.0, 0.0),
+            (0.0, -5.0),
+            (5.0, -5.0),
+            (5.02, 0.0),
+        ];
+        let net: Vec<Vec<CPoint>> = ring
+            .iter()
+            .map(|&(x, y)| vec![CPoint::new(x, y, 0.0, NOW), CPoint::new(x, y, 10.0, NOW)])
+            .collect();
+        let nurb = crate::nurbs::srf_basic::Surface::new(
+            net,
+            2,
+            1,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 3.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let surf = Surface::from(BSplineSurface::from_nurb(nurb, false));
+        let dom = surf.natural_uv_domain_with_nurb(&k).unwrap();
+        let mid_v = 0.5 * (dom.min().y + dom.max().y);
+        let seam_feet = [
+            Point2::new(dom.min().x, mid_v),
+            Point2::new(dom.max().x, mid_v),
+        ];
+        // Target directly outside the V-seam: both domain-side slopes point away from the seam,
+        // so wrapped-side evaluation keeps both names and collapses them to one foot.
+        let on_kink = Point3::new(10.0, 0.0, 5.0);
+        assert_eq!(
+            unique_surface_foot(&k, &surf, [1, 0], &dom, on_kink, &seam_feet).unwrap(),
+            Some(seam_feet[0])
+        );
+        // Target shifted below the seam: stepping left across u_min decreases distance, so u_min
+        // is discarded as a clamp while the interior foot survives.
+        let below_kink = Point3::new(10.0, -0.5, 5.0);
+        let interior = Point2::new(dom.max().x - 0.05, mid_v);
+        assert_eq!(
+            unique_surface_foot(
+                &k,
+                &surf,
+                [1, 0],
+                &dom,
+                below_kink,
+                &[Point2::new(dom.min().x, mid_v), interior],
+            )
+            .unwrap(),
+            Some(interior)
+        );
+    }
+
+    /// On a both-periodic torus, all four UV names of a seam corner collapse to one foot, while a
+    /// target just past both seams discards the corner and side clamps and returns the true foot.
+    #[test]
+    fn unique_surface_foot_handles_both_periodic_torus_corner() {
+        let mut k = Kernel::default();
+        let torus = crate::primitive::api_primitives::create_torus(
+            &mut k,
+            Point3::new(0.0, 0.0, 0.0),
+            10.0,
+            2.0,
+        )
+        .unwrap();
+        let surf = torus
+            .faces()
+            .ids()
+            .filter_map(|f| crate::topology::face::p2::surface(&torus, f).ok().flatten())
+            .find(|s| matches!(s.kind(), SurfaceKind::Torus(_)))
+            .unwrap()
+            .clone_for_evaluation()
+            .unwrap();
+        let dom = surf.natural_uv_domain_with_nurb(&k).unwrap();
+        let corners = [
+            Point2::new(dom.min().x, dom.min().y),
+            Point2::new(dom.max().x, dom.min().y),
+            Point2::new(dom.min().x, dom.max().y),
+            Point2::new(dom.max().x, dom.max().y),
+        ];
+        let p_corner = surf.evaluate_point(&k, corners[0]).unwrap();
+        let n_corner = surf
+            .evaluate_normal(&k, corners[0], Side::Right, Side::Right)
+            .unwrap()
+            .unitize()
+            .unwrap();
+        let at_corner = p_corner + n_corner * 3.0;
+        assert_eq!(
+            unique_surface_foot(&k, &surf, [1, 1], &dom, at_corner, &corners).unwrap(),
+            Some(corners[0])
+        );
+
+        let true_foot = Point2::new(dom.max().x - 1.0e-3, dom.max().y - 1.0e-3);
+        let p_true = surf.evaluate_point(&k, true_foot).unwrap();
+        let n_true = surf
+            .evaluate_normal(&k, true_foot, Side::Left, Side::Left)
+            .unwrap()
+            .unitize()
+            .unwrap();
+        let near_corner = p_true + n_true * 3.0;
+        let with_clamps = [
+            Point2::new(dom.min().x, dom.min().y),
+            Point2::new(dom.min().x, true_foot.y),
+            Point2::new(true_foot.x, dom.min().y),
+            true_foot,
+        ];
+        assert_eq!(
+            unique_surface_foot(&k, &surf, [1, 1], &dom, near_corner, &with_clamps).unwrap(),
             Some(true_foot)
         );
     }
