@@ -114,10 +114,16 @@ Select an edge for its length, a circle for its diameter (⌀) and radius (R), a
 perimeter, or a point for its position. Select two items for their distance or angle. Click the
 readout to copy it. For a distance, the click also shows or hides the X, Y and Z offsets.
 
-The Measure tool (**I**) does more. With its **Spacing of several holes** option ticked, three or more round edges or
+The Measure tool (**I**) does more. With one circle selected, click its ⌀ or R row to show that value
+on the circle in the view, and click the row again to hide it. With its **Spacing of several holes** option ticked, three or more round edges or
 holes measure together: the gap between each neighbouring pair in order along the row, the span,
 whether the spacing is even (and the gap that differs when a hole is left out), and for a bolt
 circle its pitch-circle diameter and the angle between holes.
+
+To measure an open path, pick two edges or sketch curves in **Measure**, then Shift-click
+each additional line, arc or spline. **Total length** updates as you add or remove curves.
+You can also select the curves before pressing **I**. A plain click on a third curve starts
+a new measurement. Leave the spacing and enclosed area options off for an open path.
 
 Press **Keep** next to a result in Measure to keep it with the design. **Kept** below the results
 lists what the design keeps and measures it again after every change, so you need not pick the same
@@ -369,7 +375,13 @@ is the side it bends toward (the inside of a U), and a straight line's is the le
 curve as drawn. Curves that meet end to end are one chain whose corners are mitred; walls that
 cross or meet (a ring and a cross, a honeycomb) become one piece. Every extent, operation and target of an extrude applies, and a taper
 for walls of straight lines or of whole circles. A wall thicker than the
-radius of a curve it follows on the inside is refused. Spline walls follow the exact offset
+radius of a curve it follows on the inside is refused. A closed wall is open at both ends;
+**Close Ends** (`close_ends`: `none`, `start`, `end` or `both`) closes the space inside it with a
+plate as thick as the wall, at the start, at the far end or at both, so a closed outline becomes a
+box with a floor or a hollow part. The start is the end by the sketch; with two sides it is the
+second side's end, and with Symmetric the end below the sketch. A wall that stands inside another joins that
+plate, and what it goes round itself stays open. Closed ends don't yet go with a taper, To Next,
+Symmetric Offset or an end on a slanted or curved face, and say so. Spline walls follow the exact offset
 within 0.0001 mm.
 
 **Sweep** mitres the sharp corners of its path. Where lines and arcs of one plane meet at a corner,
@@ -599,6 +611,11 @@ default, runs the chamfers on until they meet in a point. **Chamfer** cuts the c
 with a flat face through the ends of the chamfers. A chamfered corner is made for equal-distance
 chamfers only, so the row is greyed out for a chamfer with two distances or an angle.
 
+**Keep edges** in the Chamfer dialog is for a chamfer larger than a face beside its edge, such as a
+10 mm chamfer on a 6 mm step. Off, the default, the chamfer cuts past that face at its full size and
+into what stands beyond it. On, it ends on the face's far edge, and what lies beyond stays as it is.
+It works for one edge with equal distances so far and is greyed out otherwise.
+
 To round only the edge where two faces meet, pick those two faces in **Fillet** and turn on
 **Between faces**. Pick both faces on one solid. By default Fillet rounds eligible
 boundary edges on both faces. It skips smooth joins, so a plate with rounded outer edges
@@ -775,6 +792,9 @@ local segment. Preview does not change the design; OK creates one editable timel
 The plane follows later path edits. Curved paths use their sampled polyline; absolute distance,
 reference-object placement and multi-curve chains are not yet available in this dialog.
 
+**Point Along Path** puts a construction point on the path the same way. In both, you can also drag
+the dot on the path: the position follows in steps of 0.01.
+
 ## Splitting a body with another body
 
 **Split Body** (Model › Modify, or Surface › Edit) can cut a body with a surface body of any shape,
@@ -917,6 +937,12 @@ turned a quarter round where needed, so bodies whose cuts touch never look alike
   and a click there leaves the plane as it is. Click **Plane** to pick again.
   With a section on show, the toolbar button turns the section off instead (unless
   Preferences › Interface › **Show viewport section status** is off).
+- **Cut with: Box** hides everything outside a box instead. Pick the parts to put it **Around**
+  (none picked means the whole design) and the **Space** left between; the box takes the parts'
+  exact size. Then move single sides, in their X, Y and Z fields or by the arrow on each side in
+  the view: only that side changes, and it stops before the opposite one. A box uses all six
+  planes, so the section can have no others beside it. Save keeps it as one saved section, which
+  opens as a box again. The box stays where it is when a part moves.
 - **Face the View**, under Options, is off by default. With it on, picking a plane for a new cut
   hides the side towards you, so the cut face is in sight, whichever way the plane points. **Keep**
   still changes the side, and turning the view afterwards doesn't. The choice is remembered.
@@ -953,6 +979,15 @@ Scripts use `inspect.section`: a `plane` replaces the section, `add: true` adds 
 plane ids, `folder: false` and `folder: true` hide and show the Analysis folder, and `clear: true`
 removes them all. `offset` moves the cut against the plane's normal,
 so a positive offset cuts more away; `at` is a world coordinate on a named plane's axis.
+
+`box` hides everything outside a box in one step: `{"box": {"around": ["Bearing seat"], "space": 5}}`
+puts it around the named bodies or components, by their exact size, with 5 mm between on every
+side, and `{"box": {"min": [20, 15, 10], "max": [40, 25, 20]}}` gives its corners in mm. Without
+`around` it goes around everything visible, and `space` is 5 mm unless given. A box is three
+slices, one square to each axis, so it uses all six planes: it takes the place of the section on
+show, and with `add: true` it is refused while the section has other planes. The reply's `box` has
+its corners and size, and a `note` when no visible part reaches into it. `save` keeps it as a saved
+section.
 
 `inspect.section.measure` takes a `plane` (with `offset` or `at`) and gives the area of the cut
 from the exact faces, without showing a section or changing the one on show. For each body it

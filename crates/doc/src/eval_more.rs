@@ -980,12 +980,14 @@ pub fn extrude_step(
 }
 
 /// A straight extrude's tool leaned by `map`. Its faces stay the ones it had, in their order, so
-/// they keep their names; what a straight extrude certifies of them goes.
+/// they keep their names; what a straight extrude certifies of them goes. The lean is kept as the
+/// motion from where the sides were built, so a side made from several sketch lines is named by the
+/// line it stands on where it is picked.
 pub(super) fn leaning_tool(feature: u64, sketch: u64, tool: Traced, map: &crate::Mat) -> Result<Traced> {
     let body = kernel::transform_matrix(&tool.body, *map)?;
     let none = vec![None; body.face_count()];
     let body = body.with_extrude_certificates(feature, sketch, &none)?.with_extrude_cap_certificates(feature, sketch, &vec![None; none.len()])?;
-    Ok(Traced { body, lineage: tool.lineage, recipe: None })
+    Ok(Traced { body, lineage: tool.lineage, recipe: None }.placed_by(map))
 }
 
 /// Run a straight wall past the supports and keep the portion from the sketch to
@@ -1032,9 +1034,10 @@ fn directed_rib_to_next(
     let travel = through_all_distance(st, &wall.start, 0.0, &names)?;
     extrude_within_reach([0.0, travel])?;
     let turn = (draft.angle != 0.0).then(|| draft.turn(&wall.plane, wall.draft_section(), false)).transpose()?;
-    let lean = turn.as_ref().map(|(neutral, pull)| (neutral, *pull, draft.angle));
+    // The kernel works out the neutral plane from the pull, as `turn` does.
+    let lean = turn.map(|(_, pull)| (pull, draft.angle));
     let bodies: Vec<_> = supports.iter().map(|b| &b.body).collect();
-    let (body, faces, end) = kernel::wall_to_next(&wall.planes(travel, thickness), lean, &bodies)?;
+    let (body, faces, end) = kernel::wall_to_next(wall, travel, thickness, lean, &bodies)?;
     // The long sides answer to the names the same wall gives them with a depth.
     let ([low, high], [also_low, also_high]) = if draft.angle == 0.0 {
         extrude_cap_names(CapRoles::ByHeight, -thickness / 2.0, thickness / 2.0, None)
@@ -5308,7 +5311,8 @@ pub(super) fn surface_prism_cut(
                     if out.bores.iter().any(|b| b.panel == p) {
                         return Ok(Vec::new());
                     }
-                    let Ok((kept, origins, parted)) = crate::sheet_surface_cuts::left_of_panel(&out, p, std::slice::from_ref(&mapped), tol) else {
+                    let Ok((kept, origins, parted)) = crate::sheet_surface_cuts::left_of_panel(sk, &out, p, std::slice::from_ref(&mapped), tol)
+                    else {
                         return Ok(Vec::new());
                     };
                     out.set_panel_region(p, kept, origins)?;
