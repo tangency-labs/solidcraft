@@ -412,7 +412,7 @@ fn a_layers_own_colour_goes_over_its_kinds() {
     assert!(svg(none) == svg(kinds) && pdf(none) == pdf(kinds) && png(none) == png(kinds), "no colours, the same files");
     // The colour each line is drawn in, 1 mm along it: 10 pixels a millimetre, from the top.
     let pixels = |lines| {
-        let image = crate::paper::png_tests::read(&png(lines));
+        let image = crate::paper::png::tests::read(&png(lines));
         [10, 20, 30, 40, 50, 60, 70].map(|y| <[u8; 3]>::try_from(image.at(110, (80 - y) * 10)).unwrap())
     };
     let SheetLines { hidden, line: annotation, .. } = SheetLines::LIGHT;
