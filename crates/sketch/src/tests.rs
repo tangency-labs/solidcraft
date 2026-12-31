@@ -9164,6 +9164,7 @@ fn a_circle_tangent_to_a_closed_spline_at_its_point_never_loses_an_area_unsaid()
         (false, [(16.6, 0.0), (4.92, 14.12), (-11.42, 9.16), (-12.41, -8.96), (4.7, -15.87)], (-14.54, 11.66), 4.0),
         (false, [(15.01, 0.0), (4.88, 12.76), (-12.04, 7.81), (-12.83, -7.85), (4.76, -15.28)], (18.008889517242203, 0.19999588936767485), 3.0),
     ];
+    let mut wrong = Vec::new();
     for (inside, pts, (x, y), r) in cases {
         let mut sk = Sketch::new();
         let mut pts: Vec<usize> = pts.map(|(x, y)| sk.add_point(v(x, y), None).unwrap()).to_vec();
@@ -9181,8 +9182,12 @@ fn a_circle_tangent_to_a_closed_spline_at_its_point_never_loses_an_area_unsaid()
         areas.sort_by(f64::total_cmp);
         let rest = if inside { whole - round } else { whole };
         let right = areas.len() == 2 && (areas[0] - round).abs() < 0.01 && (areas[1] - rest).abs() < 0.01;
-        assert!(right || areas.is_empty(), "at ({x}, {y}): {areas:?} for {round}, {rest}");
+        println!("circle at ({x}, {y}): {areas:.4?}, by hand {round:.4} and {rest:.4}");
+        if !right && !areas.is_empty() {
+            wrong.push((x, y));
+        }
     }
+    assert!(wrong.is_empty(), "wrong areas beside the circles at {wrong:?}");
 }
 
 /// #43948: a line that touches the ellipse, the side of a triangle outside it, leaves both areas too.

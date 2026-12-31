@@ -2646,8 +2646,10 @@ fn circles_apart(sk: &Sketch, found: &[Profile]) -> bool {
     if unsure.is_empty() {
         return true;
     }
-    let along = |s: &Seg2| [0.0, 0.25, 0.5, 0.75, 1.0].map(|t| s.point_at(t));
-    let points: Vec<(usize, Vec<Vec2>)> = curves.iter().map(|&ci| (ci, sk.segs(ci).iter().flat_map(along).collect())).collect();
+    // On the curves as they are: a chord of one that touches a circle inside it cuts into the circle.
+    let drawn = |ci: usize| sk.exact_segs(ci).unwrap_or_else(|| sk.segs(ci));
+    let along = |s: Seg2| (0..=32).map(move |k| s.point_at(f64::from(k) / 32.0));
+    let points: Vec<(usize, Vec<Vec2>)> = curves.iter().map(|&ci| (ci, drawn(ci).into_iter().flat_map(along).collect())).collect();
     unsure.into_iter().all(|(ci, c, r)| {
         let crosses = |pts: &[Vec2]| {
             let side = |out: f64| pts.iter().any(|p| (p.dist(c) - r) * out > TOLD_APART);
