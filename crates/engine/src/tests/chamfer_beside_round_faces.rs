@@ -311,6 +311,35 @@ fn both_chamfers_of_a_flat_saved_too_large_by_0_73_0_open_as_saved_and_say_so() 
     assert!((got - (part - cut)).abs() < 1e-4, "{got} against {}", part - cut);
 }
 
+/// #45217: `chamfer-two-pins-close-together-0.79.0.sc`, saved by SolidCraft 0.79.0: a bar of radius 15 and length 64
+/// with two pins of radius 6 across it, 3.7 apart, both feet chamfered 1 in one step. 0.79.0 made both narrower than
+/// asked, with 25.92 mm³ added, and said nothing. By hand it is 38.987, the integral of the chamfer's section along
+/// both feet (`two_pin_rims_nearer_than_four_chamfers_are_as_wide_as_asked` in solidcore-ops's blend tests). The
+/// design opens as saved, the note says that it came out differently, and Undo shows both chamfers at the size asked.
+#[test]
+fn chamfers_of_two_pins_saved_too_narrow_by_0_79_0_open_as_saved_and_say_so() {
+    let foot = (225.0f64 - 36.0).sqrt();
+    let mut fresh = Session::default();
+    run(&mut fresh, "solid.cylinder", json!({"base": [-32, 0, 0], "radius": 15, "height": 64, "axis": [1, 0, 0]}));
+    for x in [-7.85, 7.85] {
+        run(&mut fresh, "solid.cylinder", json!({"base": [x, 0, 0], "radius": 6, "height": 21, "axis": [0, 0, 1], "operation": "join"}));
+    }
+    let bare = volume(&mut fresh);
+    run(&mut fresh, "solid.chamfer", json!({"edges": [[-7.85, 6, foot], [7.85, 6, foot]], "distance": 1}));
+    let now = volume(&mut fresh);
+    assert!((now - bare - 38.987).abs() < 0.01, "both feet 1 wide: {} added", now - bare);
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-two-pins-close-together-0.79.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Body1 came out differently"), "{said}");
+    assert!((volume(&mut s) - 46691.306763).abs() < 1e-4, "kept as saved");
+    run(&mut s, "edit.undo", json!({}));
+    let got = volume(&mut s);
+    assert!((got - now).abs() < 1e-4, "{got} against {now}");
+}
+
 /// #41202: `chamfer-flat-edges-and-end-0.73.0.sc`, saved by SolidCraft 0.73.0: both edges of a flat and the edge at its
 /// end in one chamfer, which took off 213 mm³ of a shaft of 343 mm³. Such a chamfer is refused now. The design opens as
 /// saved, the note says that the chamfer can't be rebuilt, and Undo shows the shaft without it.
