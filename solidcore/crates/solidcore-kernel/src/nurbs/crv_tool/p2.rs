@@ -1503,6 +1503,127 @@ pub(crate) fn make_compatible_knots_resolved_mapped(
     make_compatible_mapped(curves, None, true, maps)
 }
 
+/// The full breaks of `c` between the ends of its domain, in order: the knots repeated as
+/// often as its degree or more, where two pieces of it meet that share only a point.
+fn full_breaks(c: &Curve) -> Vec<f64> {
+    let (us, ue) = c.param_bounds();
+    let full = c.degree().max(1);
+    c.knots()
+        .chunk_by(|a, b| a.to_bits() == b.to_bits())
+        .filter(|run| run.len() >= full)
+        .filter_map(|run| run.first().copied())
+        .filter(|&k| us < k && k < ue)
+        .collect()
+}
+
+/// Gives full breaks ([`full_breaks`]) of different curves that lie within a thousandth of the
+/// range of each other one parameter, the least of them, and leaves every curve the curve it was
+/// (not upstream, tangency-labs/solidcraft#34056). The pieces on both sides of a full break share
+/// only its point, so each piece's knots may be stretched to end where the break goes, control
+/// points untouched: the same points at other parameters. Knots that are not full breaks go
+/// along with their piece; moving one of them against its neighbours would change the curve.
+///
+/// A skin needs it, because its rows blend the curves' homogeneous points. At a full break the
+/// homogeneous derivative of a curve through `P` may jump by `d (P, 1)`, `d` the jump of the
+/// weight's derivative, as an arc's does where two of its quadratics meet with one tangent. Where
+/// every curve has the break at one parameter with the same `d`, the blend jumps by `d (S, 1)`
+/// at its own point `S`, and its tangent goes straight on. Where one curve has it a hair before
+/// the others, the blend jumps there by a multiple of `(P, 1)`, towards that curve: the skin has
+/// two creases a hair apart, however small the hair. Curves with corners give it two edges there
+/// for one.
+///
+/// A thousandth of the range is the distance at which [`make_compatible_knot_tol`] takes knots
+/// for one by default, so breaks that close pair up as they do in a skin made with it. Breaks
+/// farther apart stay where they are. They are taken from the least up, each time with the ones
+/// within that distance of the least, so of three in a row the first two may pair and the third
+/// stay; two breaks of one curve never become one. Simple knots that two curves had in common may
+/// part when their pieces are stretched differently, which gives the skin more knots and no crease.
+/// Curves whose parameter ranges differ are first
+/// reparameterised to `[0, 1]`; `maps` follow each knot, as in
+/// [`make_compatible_knot_tol_mapped`].
+///
+/// # Errors
+///
+/// Those of the reparameterisation and of [`compatible_knot_vectors_resolved`].
+pub(crate) fn share_full_breaks(
+    curves: &mut [Curve],
+    mut maps: Option<&mut [Option<KnotMap>]>,
+) -> Result<()> {
+    let Some((us, ue)) = curves.first().map(Curve::param_bounds) else {
+        return Ok(());
+    };
+    let mut rewrite =
+        |i: usize, c: &mut Curve, edit: &mut dyn FnMut(&mut Curve) -> Result<()>| -> Result<()> {
+            let before = maps.is_some().then(|| c.knots().to_vec());
+            edit(c)?;
+            if let (Some(m), Some(b)) = (maps.as_deref_mut().and_then(|m| m.get_mut(i)), before) {
+                KnotMap::follow(m, KnotMap::positional(&b, c.knots()));
+            }
+            Ok(())
+        };
+    let differ = curves.iter().any(|c| c.param_bounds() != (us, ue));
+    if differ {
+        for (i, c) in curves.iter_mut().enumerate() {
+            rewrite(i, c, &mut |c| c.reparam_to_interval(UNIT_SPAN))?;
+        }
+    }
+    let (us, ue) = if differ { (0.0, 1.0) } else { (us, ue) };
+    // each curve's breaks with its ends, which stay
+    let from: Vec<Vec<f64>> = curves
+        .iter()
+        .map(|c| {
+            let inner = full_breaks(c);
+            std::iter::once(us)
+                .chain(inner)
+                .chain(std::iter::once(ue))
+                .collect()
+        })
+        .collect();
+    let mut to = from.clone();
+    compatible_knot_vectors_resolved(&mut to, (ue - us) / 1000.0)?;
+    for (i, (c, (from, to))) in curves.iter_mut().zip(from.iter().zip(&to)).enumerate() {
+        if from == to {
+            continue;
+        }
+        let moved: Vec<f64> = c.knots().iter().map(|&k| stretched(k, from, to)).collect();
+        // two knots rounded into one would take a continuity from the curve: it keeps its own
+        if KnotMap::distinct(&moved).len() != KnotMap::distinct(c.knots()).len() {
+            continue;
+        }
+        rewrite(i, c, &mut |c| {
+            for (k, m) in c.knots_mut().iter_mut().zip(&moved) {
+                *k = *m;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// Where `k` goes when the breaks `from` go to `to` (both in order, as many of each) and
+/// everything between two breaks is stretched with them: a break goes exactly to its own, and
+/// what lies between two breaks that stay, or outside them all, stays.
+fn stretched(k: f64, from: &[f64], to: &[f64]) -> f64 {
+    for (f, t) in from.windows(2).zip(to.windows(2)) {
+        let (&[f0, f1], &[t0, t1]) = (f, t) else {
+            continue;
+        };
+        if k == f0 {
+            return t0;
+        }
+        if k == f1 {
+            return t1;
+        }
+        if f0 < k && k < f1 {
+            if (f0, f1) == (t0, t1) {
+                return k;
+            }
+            return (t0 + (k - f0) * ((t1 - t0) / (f1 - f0))).max(t0).min(t1);
+        }
+    }
+    k
+}
+
 /// The compatibility of [`make_compatible_knot_tol_mapped`] (`knot_tol`),
 /// [`make_compatible_knots_mapped`] (none) and [`make_compatible_knots_resolved_mapped`]
 /// (none, `resolved`).
@@ -1748,6 +1869,104 @@ mod tests {
         assert_eq!(b.get(0.5005).map(f64::to_bits), Some(merged.to_bits()));
         assert_eq!(b.get(0.8), Some(0.8));
         assert_eq!(cs[0].knots(), cs[1].knots());
+    }
+
+    /// The point of `c` at `u`.
+    fn point(c: &Curve, u: f64) -> [f64; 3] {
+        let mut p = [crate::math::Vec3::ZERO];
+        crate::nurbs::nurbs_crv::crv_derivs_into(c, u, Side::Left, &mut p).unwrap();
+        p[0].to_array()
+    }
+
+    /// A cubic of two pieces that meet in a corner at `corner`, the first with a simple knot at
+    /// `inner`, over `[0, 1]`.
+    fn cornered(inner: f64, corner: f64) -> Curve {
+        let pw = [
+            [0.0, 0.0],
+            [1.0, 2.0],
+            [2.0, -1.0],
+            [3.0, 3.0],
+            [4.0, 0.0],
+            [4.0, 1.0],
+            [6.0, 2.0],
+            [7.0, 0.0],
+        ];
+        let c = corner;
+        let u = vec![0.0, 0.0, 0.0, 0.0, inner, c, c, c, 1.0, 1.0, 1.0, 1.0];
+        Curve::new(pw.iter().map(|p| pt(p[0], p[1], 1.0)).collect(), 3, u).unwrap()
+    }
+
+    /// Full breaks of different curves within a thousandth of the range become the least of
+    /// them, bit for bit, and each curve is the curve it was: its points are those it had at the
+    /// parameters its knots came from, the simple knot stretched with its piece. The maps say
+    /// where each knot went.
+    #[test]
+    fn full_breaks_close_together_become_one_and_the_curves_stay() {
+        let was = [
+            polyline(&[0.0, 1.0, 2.0], vec![0.0, 0.0, 0.5, 1.0, 1.0]),
+            cornered(0.2, 0.5 + 9e-4),
+            cornered(0.3, 0.5 + 5e-8),
+        ];
+        let mut cs = was.clone();
+        let mut maps: Vec<Option<KnotMap>> = cs
+            .iter()
+            .map(|c| Some(KnotMap::identity(c.knots())))
+            .collect();
+        share_full_breaks(&mut cs, Some(&mut maps)).unwrap();
+        assert_eq!(cs[0], was[0]);
+        for (i, inner) in [(1, 0.2), (2, 0.3)] {
+            let (from, to) = (was[i].knots()[5], cs[i].knots()[5]);
+            assert_eq!(to.to_bits(), 0.5_f64.to_bits());
+            let map = maps[i].as_ref().unwrap();
+            assert_eq!(map.get(from), Some(0.5));
+            assert_eq!(map.get(1.0), Some(1.0));
+            let went = map.get(inner).unwrap();
+            assert!((went - inner * 0.5 / from).abs() < 1e-15, "{went}");
+            for k in 0..=40 {
+                let u = f64::from(k) / 40.0;
+                let v = if u < from {
+                    u * to / from
+                } else {
+                    1.0 - (1.0 - u) * (1.0 - to) / (1.0 - from)
+                };
+                let (p, q) = (point(&was[i], u), point(&cs[i], v));
+                let off = (0..3).map(|j| (p[j] - q[j]).abs()).fold(0.0, f64::max);
+                assert!(off < 1e-13, "curve {i} at {u}: {off:e}");
+            }
+        }
+    }
+
+    /// What stays: full breaks farther apart than a thousandth, knots that are not full breaks
+    /// however close, and two breaks of one curve, which never become one: another curve's break
+    /// between them goes to the first.
+    #[test]
+    fn full_breaks_far_apart_and_simple_knots_stay() {
+        let mut cs = [cornered(0.2, 0.5), cornered(0.2 + 1e-7, 0.5 + 2e-3)];
+        let was = cs.clone();
+        share_full_breaks(&mut cs, None).unwrap();
+        assert_eq!(cs, was);
+
+        let line = |a: f64, b: f64| polyline(&[0.0, 1.0, 2.0, 3.0], vec![0.0, 0.0, a, b, 1.0, 1.0]);
+        let mut cs = [line(0.5, 0.5004), line(0.5003, 0.8)];
+        share_full_breaks(&mut cs, None).unwrap();
+        assert_eq!(cs[0], line(0.5, 0.5004));
+        assert_eq!(cs[1], line(0.5, 0.8));
+    }
+
+    /// Curves on different ranges share their breaks on `[0, 1]`, a break beside an end does not
+    /// go to the end, and curves whose breaks agree keep every bit.
+    #[test]
+    fn full_breaks_are_shared_on_one_range() {
+        let mut cs = [
+            polyline(&[0.0, 1.0, 2.0], vec![0.0, 0.0, 1.0 + 1e-7, 2.0, 2.0]),
+            polyline(&[0.0, 1.0, 2.0, 3.0], vec![0.0, 0.0, 0.5, 0.9995, 1.0, 1.0]),
+        ];
+        share_full_breaks(&mut cs, None).unwrap();
+        assert_eq!(cs[0].knots(), [0.0, 0.0, 0.5, 1.0, 1.0]);
+        assert_eq!(cs[1].knots(), [0.0, 0.0, 0.5, 0.9995, 1.0, 1.0]);
+        let was = cs.clone();
+        share_full_breaks(&mut cs, None).unwrap();
+        assert_eq!(cs, was);
     }
 
     /// A degree elevation keeps the distinct knots: the map is the identity through it.

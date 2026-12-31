@@ -41,6 +41,29 @@ fn lofted(
     crate::held_kernel::reran(op.name(), run)
 }
 
+/// [`lofted`] with what solidcore found of the loft's walls, none where another kernel made it. A
+/// loft closed back onto its first section (`shape.closed`) isn't asked of another kernel: one that
+/// doesn't know the field would make it open.
+///
+/// # Errors
+/// As [`lofted`].
+fn lofted_noting(
+    shape: &LoftShape,
+    ask: impl FnOnce(&dyn HeldKernel) -> Option<std::result::Result<std::sync::Arc<dyn HeldBody>, BackendError>>,
+    run: impl FnOnce() -> Result<(Body, Option<crate::LoftNote>)>,
+) -> Result<(Body, Option<crate::LoftNote>)> {
+    let mut note = None;
+    let body = lofted(
+        |k| if shape.closed { None } else { ask(k) },
+        || {
+            let (body, found) = run()?;
+            note = found;
+            Ok(body)
+        },
+    )?;
+    Ok((body, note))
+}
+
 /// Whether an operation made of routed ones (`op` names it) runs through the router on `bodies`,
 /// so that the kernel holding them makes each step: where another kernel holds one of them. Else
 /// solidcore's own runs, unchanged.
@@ -113,8 +136,12 @@ pub fn loft_blend_strips(strips: &[Vec<Vec<Frame>>], orders: [Continuity; 2], cr
 
 /// [`solidcraft_kernel_solidcore::loft_regions_shaped`], marking the Loft operation's family used.
 #[allow(clippy::too_many_arguments)]
-pub fn loft_regions_shaped(sections: &[(Plane, Region2)], joins: &[bool], shape: &LoftShape) -> Result<Body> {
-    lofted(|k| k.loft_regions_shaped(sections, joins, shape), || solidcraft_kernel_solidcore::loft_regions_shaped(sections, joins, shape))
+pub fn loft_regions_shaped(sections: &[(Plane, Region2)], joins: &[bool], shape: &LoftShape) -> Result<(Body, Option<crate::LoftNote>)> {
+    lofted_noting(
+        shape,
+        |k| k.loft_regions_shaped(sections, joins, shape),
+        || solidcraft_kernel_solidcore::loft_regions_shaped(sections, joins, shape),
+    )
 }
 
 /// [`solidcraft_kernel_solidcore::loft_with_rails_shaped`], marking the Loft operation's family used.
@@ -144,8 +171,9 @@ pub fn loft_sheet_shaped(
     fit: crate::RailFit,
     faced: bool,
     shape: &LoftShape,
-) -> Result<Body> {
-    lofted(
+) -> Result<(Body, Option<crate::LoftNote>)> {
+    lofted_noting(
+        shape,
         |k| k.loft_sheet_shaped(sections, joins, rails, fit, faced, shape),
         || solidcraft_kernel_solidcore::loft_sheet_shaped(sections, joins, rails, fit, faced, shape),
     )
@@ -1354,9 +1382,9 @@ mod tests {
                 "loft_regions_shaped",
                 840.0,
                 10,
-                loft_regions_shaped(&[(up(0.0), holed.clone()), (up(10.0), holed)], &[false; 16], &plain).expect("a holed loft"),
+                loft_regions_shaped(&[(up(0.0), holed.clone()), (up(10.0), holed)], &[false; 16], &plain).expect("a holed loft").0,
             ),
-            ("loft_sheet_shaped", 100.0, 1, loft_sheet_shaped(&lines, &apart, &[], scale, true, &plain).expect("a sheet")),
+            ("loft_sheet_shaped", 100.0, 1, loft_sheet_shaped(&lines, &apart, &[], scale, true, &plain).expect("a sheet").0),
             (
                 "loft_sheet_square_ends",
                 200.0,

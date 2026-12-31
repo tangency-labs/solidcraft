@@ -1429,7 +1429,7 @@ fn loft_plan_by(sections: &[(Plane, Loop2)], joins: LoftJoins, pins: Pins) -> Re
 
 /// sections between. Without rails, the plain loft.
 pub fn loft_with_rails(sections: &[(Plane, Loop2)], rails: &[Vec<Vec3>], fit: RailFit) -> Result<Body> {
-    loft_with_rails_by(sections, None, rails, fit, &LoftShape::default())
+    loft_with_rails_by(sections, None, rails, fit, &LoftShape::default()).map(|(body, _)| body)
 }
 
 /// [`loft_with_rails`] where the pieces of one drawn curve are one curve for the loft (#17014):
@@ -1439,16 +1439,17 @@ pub fn loft_with_rails(sections: &[(Plane, Loop2)], rails: &[Vec<Vec3>], fit: Ra
 /// guide rails, the stations are made from those runs too, and along three or more rails
 /// solidcore's railed skin takes those runs (#25084).
 pub fn loft_with_rails_joined(sections: &[(Plane, Loop2)], joins: &[bool], rails: &[Vec<Vec3>], fit: RailFit) -> Result<Body> {
-    loft_with_rails_by(sections, Some(joins), rails, fit, &LoftShape::default())
+    loft_with_rails_by(sections, Some(joins), rails, fit, &LoftShape::default()).map(|(body, _)| body)
 }
 
 /// [`loft_with_rails_joined`] with its shape control (#16528): `shape`'s connectors pair across
 /// the sections, and its ends leave as it says (an end angle or strength refused with rails;
 /// ends above g0 taken along rails, #7830). With one or two rails, each rail's point
 /// on a section pairs with its point on the next: the rails turn the pairing of smooth sections
-/// without cutting any.
+/// without cutting any. It says nothing of a closed loft's walls, which takes no rails:
+/// [`loft_regions_shaped`] does.
 pub fn loft_with_rails_shaped(sections: &[(Plane, Loop2)], joins: &[bool], rails: &[Vec<Vec3>], fit: RailFit, shape: &LoftShape) -> Result<Body> {
-    loft_with_rails_by(sections, Some(joins), rails, fit, shape)
+    loft_with_rails_by(sections, Some(joins), rails, fit, shape).map(|(body, _)| body)
 }
 
 /// The refusal of shape control on a loft whose sections' pieces each go as a curve of their own:
@@ -1470,7 +1471,14 @@ fn skin_options(shape: &LoftShape) -> solidcore_ops::sweep::LoftOptions {
     }
 }
 
-fn loft_with_rails_by(sections: &[(Plane, Loop2)], joins: LoftJoins, rails: &[Vec<Vec3>], fit: RailFit, shape: &LoftShape) -> Result<Body> {
+/// The loft of [`loft_with_rails_shaped`], and what the user should know of it.
+fn loft_with_rails_by(
+    sections: &[(Plane, Loop2)],
+    joins: LoftJoins,
+    rails: &[Vec<Vec3>],
+    fit: RailFit,
+    shape: &LoftShape,
+) -> Result<(Body, Option<crate::LoftNote>)> {
     let _span = solidcraft_profile::span("kernel", "loft_with_rails");
     refuse_shape_unjoined(joins, shape)?;
     if rails.is_empty() {
@@ -1488,7 +1496,7 @@ fn loft_with_rails_by(sections: &[(Plane, Loop2)], joins: LoftJoins, rails: &[Ve
                 skin_options(shape),
             )
         } else {
-            crate::smlib_sweeps::loft(&pieces, first)
+            crate::smlib_sweeps::loft(&pieces, first).map(|body| (body, None))
         };
     }
     loft_shape::refuse_angle_with_rails(shape, rails.len())?;
@@ -1500,7 +1508,8 @@ fn loft_with_rails_by(sections: &[(Plane, Loop2)], joins: LoftJoins, rails: &[Ve
         // one curve (#25084); ends above g0 leave square as along one or two (#7830).
         let (_, _, loops, first) = loft_start(sections, joins, Pins::default())?;
         let ends = loft_shape::ends(shape, first != 0)?;
-        return crate::smlib_sweeps::loft_many_rails(&loft_pieces_of(&loops), first, rails, fit, joins.is_some(), ends, shape.homogeneous_spacing);
+        return crate::smlib_sweeps::loft_many_rails(&loft_pieces_of(&loops), first, rails, fit, joins.is_some(), ends, shape.homogeneous_spacing)
+            .map(|body| (body, None));
     }
     // Where each rail meets each section as given, for the matching: the rails turn the pairing of
     // smooth sections (#16528). A rail that misses a section is refused where the stations are
@@ -1519,7 +1528,7 @@ fn loft_with_rails_by(sections: &[(Plane, Loop2)], joins: LoftJoins, rails: &[Ve
     // solidcore conditions them on the skin through the sections and the rails' stations, so
     // the loft follows the rails from the first station in (#7830).
     let ends = loft_shape::ends(shape, first != 0)?;
-    crate::smlib_sweeps::loft_curves(&pieces, first, &all, !shape.connectors.is_empty(), ends, shape.homogeneous_spacing)
+    crate::smlib_sweeps::loft_curves(&pieces, first, &all, !shape.connectors.is_empty(), ends, shape.homogeneous_spacing).map(|body| (body, None))
 }
 
 /// The end frames of the loft [`loft_with_rails_shaped`] builds through `sections` without rails
@@ -1548,22 +1557,23 @@ pub(crate) fn rail_guides(sections: &[(Plane, Loop2)], rails: &[Vec<Vec3>]) -> V
 /// Holes are paired by their positions relative to the outline, independently of sketch
 /// curve order. A hole cannot appear or disappear partway through a loft.
 pub fn loft_regions(sections: &[(Plane, Region2)]) -> Result<Body> {
-    loft_regions_by(sections, None, &LoftShape::default())
+    loft_regions_by(sections, None, &LoftShape::default()).map(|(body, _)| body)
 }
 
 /// [`loft_regions`] where the pieces of one drawn curve are one curve for the loft (#17014):
 /// `joins` as [`LoftJoins`] says, for the outlines and the holes.
 pub fn loft_regions_joined(sections: &[(Plane, Region2)], joins: &[bool]) -> Result<Body> {
-    loft_regions_by(sections, Some(joins), &LoftShape::default())
+    loft_regions_by(sections, Some(joins), &LoftShape::default()).map(|(body, _)| body)
 }
 
 /// [`loft_regions_joined`] with its shape control (#16528), as [`loft_with_rails_shaped`] takes
-/// it: connectors on sections with holes are refused.
-pub fn loft_regions_shaped(sections: &[(Plane, Region2)], joins: &[bool], shape: &LoftShape) -> Result<Body> {
+/// it: connectors on sections with holes are refused. With it, what the user should know of a
+/// closed loft's walls.
+pub fn loft_regions_shaped(sections: &[(Plane, Region2)], joins: &[bool], shape: &LoftShape) -> Result<(Body, Option<crate::LoftNote>)> {
     loft_regions_by(sections, Some(joins), shape)
 }
 
-fn loft_regions_by(sections: &[(Plane, Region2)], joins: LoftJoins, shape: &LoftShape) -> Result<Body> {
+fn loft_regions_by(sections: &[(Plane, Region2)], joins: LoftJoins, shape: &LoftShape) -> Result<(Body, Option<crate::LoftNote>)> {
     let _span = solidcraft_profile::span("kernel", "loft_regions");
     refuse_shape_unjoined(joins, shape)?;
     if !(2..=50).contains(&sections.len()) {
@@ -1584,7 +1594,7 @@ fn loft_regions_by(sections: &[(Plane, Region2)], joins: LoftJoins, shape: &Loft
         let outlines: Vec<(Plane, Loop2)> = sections.iter().map(|(p, r)| (*p, r.outer.clone())).collect();
         // The outlines alone are numbered without the holes' segments: none here.
         return match joins {
-            None => loft(&outlines),
+            None => loft(&outlines).map(|body| (body, None)),
             Some(_) => loft_with_rails_by(&outlines, joins, &[], RailFit::Scale, shape),
         };
     }
@@ -1674,7 +1684,7 @@ fn smlib_loft_regions_by(
     joins: LoftJoins,
     (leaves, ends): ([solidcore_ops::sweep::LoftLeave; 2], [solidcore_ops::sweep::LoftEnd; 2]),
     options: solidcore_ops::sweep::LoftOptions,
-) -> Result<Body> {
+) -> Result<(Body, Option<crate::LoftNote>)> {
     let mut sections: Vec<(Plane, Vec<crate::smlib_sweeps::Piece>)> =
         loft_pieces_of(&loft_numbered_runs(outlines, reversed, resplit, joins, Pins::default())?);
     let holes = numbered.first().map_or(0, |r| r.holes.len());
@@ -1709,7 +1719,7 @@ fn smlib_loft_regions_by(
     if joins.is_some() {
         crate::smlib_sweeps::loft_joined(&sections, first, leaves, ends, false, options)
     } else {
-        crate::smlib_sweeps::loft(&sections, first)
+        crate::smlib_sweeps::loft(&sections, first).map(|body| (body, None))
     }
 }
 

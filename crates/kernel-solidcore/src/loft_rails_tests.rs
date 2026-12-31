@@ -1787,6 +1787,114 @@ fn a_sheet_loft_between_sections_in_one_plane_is_the_ring_between_them() {
     assert!(solid.to_string().contains("no volume between them"), "{solid}");
 }
 
+/// A sheet loft between sections in one plane that closes back onto its first (#34056) is refused:
+/// squares 20, 40 and 60 wide make the ring of 3600 − 400 = 3200 (#33031), and the way back from the
+/// third to the first would cover those 3200 again, turned over. The connectors it shows and the
+/// points it pairs are refused in the same words.
+#[test]
+fn a_closed_sheet_loft_between_sections_in_one_plane_is_refused() {
+    use crate::{LoftPoint, LoftShape, loft_paired_points, loft_sheet_shaped, loft_shown};
+    let sections: Vec<(Plane, Vec<Seg2>)> = [10.0, 20.0, 30.0].map(|h| (at(5.0), square(h).segs)).to_vec();
+    let joins = vec![vec![false; 4]; 3];
+    let shape = |closed: bool| LoftShape { closed, ..LoftShape::default() };
+    let loft = |closed: bool| loft_sheet_shaped(&sections, &joins, &[], RailFit::Scale, true, &shape(closed));
+    let (open, note) = loft(false).unwrap();
+    let area = measure(&open).unwrap().area;
+    assert!(close(area, 3200.0, 1e-6) && note.is_none(), "area {area}, {note:?}");
+    let corner = LoftPoint { piece: 0, fraction: 0.0 };
+    for (what, said) in [
+        ("the loft", loft(true).map(|_| ())),
+        ("its connectors", loft_shown(&sections, &joins, &[], &shape(true), true).map(|_| ())),
+        ("its pairs", loft_paired_points(&sections, &joins, &[], &shape(true), true, 0, corner).map(|_| ())),
+    ] {
+        let e = said.expect_err(what).to_string();
+        assert!(e.contains("sections 1 and 2 lie in the same plane"), "{what}: {e}");
+    }
+}
+
+/// A closed loft round four upright squares, solid and sheet, stopped at any check for a stop says it
+/// was stopped, not that it can't be made: at the first, at twice as many each time, and between the
+/// last that stops it and the first that does not.
+#[test]
+fn a_closed_loft_stopped_at_any_step_is_a_stop() {
+    use crate::{LoftShape, loft_sheet_shaped, loft_with_rails_shaped};
+    let sections: Vec<(Plane, Loop2)> =
+        [Vec3::X, Vec3::Y, -Vec3::X, -Vec3::Y].map(|out| (Plane { origin: out * 50.0, x: out, y: Vec3::Z }, square(5.0))).to_vec();
+    let sides: Vec<(Plane, Vec<Seg2>)> = sections.iter().map(|(plane, l)| (*plane, l.segs.clone())).collect();
+    let shape = LoftShape { closed: true, ..LoftShape::default() };
+    let solid = || loft_with_rails_shaped(&sections, &[false; 16], &[], RailFit::Scale, &shape).map(|_| ());
+    let joins = [(); 4].map(|()| vec![false; 4]);
+    let sheet = || loft_sheet_shaped(&sides, &joins, &[], RailFit::Scale, true, &shape).map(|_| ());
+    let made: [(&str, &dyn Fn() -> crate::Result<()>); 2] = [("solid", &solid), ("sheet", &sheet)];
+    for (what, make) in made {
+        make().unwrap();
+        let stopped = |polls: u64| {
+            let (answer, spent) = solidcraft_smlib::stop::within_polls(polls, make);
+            assert!(if spent { matches!(answer, Ok(()) | Err(KernelError::Stopped(_))) } else { answer.is_ok() }, "{what} at {polls}: {answer:?}");
+            spent
+        };
+        // (only a stop after the last work that heeds one may still end in the loft)
+        let (first, _) = solidcraft_smlib::stop::within_polls(1, make);
+        assert!(matches!(first, Err(KernelError::Stopped(_))), "{what} stopped at the first check: {first:?}");
+        let mut most = 2;
+        while stopped(most) {
+            most *= 2;
+        }
+        let mut least = most / 2;
+        while most - least > 1 {
+            let polls = least + (most - least) / 2;
+            if stopped(polls) { least = polls } else { most = polls }
+        }
+    }
+}
+
+/// #34056, #42787: a closed loft joins the matching sides of sections turned from each other, the
+/// last to the first too. A half disc of radius 4 on a block 6 by 8, its flat side 40 from the z
+/// axis, at `n` even steps round it. Each is drawn from another of its curves, every second on a
+/// plane that faces the other way. The skin is `(ρ a(u), ρ b(u), z)` over the section's `(ρ, z)`,
+/// `(a, b)` the periodic cubic spline through the unit circle's points there, so the volume is
+/// `2 A M`. `M` is the section's first moment about the axis: `48 (40 − 3)` for the block and
+/// `8π (40 + 16/(3π))` for the half disc. `A` is the area the spline encloses, for steps of `t`:
+/// `n (6 / (4 + 2 cos t))² (245 sin t + 56 sin 2t + sin 3t) / 720`, from its control points and the
+/// integrals of the cubic basis (61/20 for four). The sheet's walls are the solid's.
+#[test]
+fn a_closed_loft_joins_the_matching_sides_of_turned_sections() {
+    use crate::{LoftShape, loft_sheet_shaped, loft_with_rails_shaped};
+    let shape = LoftShape { closed: true, ..LoftShape::default() };
+    let moment = 48.0 * 37.0 + 8.0 * PI * 40.0 + 128.0 / 3.0;
+    for n in [3_usize, 4, 5] {
+        let t = 2.0 * PI / n as f64;
+        let scale = 6.0 / (4.0 + 2.0 * t.det_cos());
+        let enclosed = n as f64 * scale * scale * (245.0 * t.det_sin() + 56.0 * (2.0 * t).det_sin() + (3.0 * t).det_sin()) / 720.0;
+        let want = 2.0 * enclosed * moment;
+        let sections: Vec<(Plane, Loop2)> = (0..n)
+            .map(|k| {
+                let a = t * k as f64;
+                // (`out`: which way the sketch's x points, 1 away from the axis)
+                let out = if k % 2 == 0 { 1.0 } else { -1.0 };
+                let at = |x: f64, y: f64| Vec2::new(out * x, y);
+                let mut segs = vec![
+                    Seg2::Line { a: at(40.0, 4.0), b: at(34.0, 4.0) },
+                    Seg2::Line { a: at(34.0, 4.0), b: at(34.0, -4.0) },
+                    Seg2::Line { a: at(34.0, -4.0), b: at(40.0, -4.0) },
+                    Seg2::Arc { center: at(40.0, 0.0), radius: 4.0, start: -PI / 2.0, sweep: out * PI },
+                ];
+                segs.rotate_left(k % 4);
+                (Plane { origin: Vec3::ZERO, x: Vec3::new(a.det_cos(), a.det_sin(), 0.0) * out, y: Vec3::Z }, Loop2 { segs })
+            })
+            .collect();
+        let solid = loft_with_rails_shaped(&sections, &vec![false; 4 * n], &[], RailFit::Scale, &shape).unwrap_or_else(|e| panic!("{n}: {e}"));
+        assert!(solid.validity().is_empty(), "{n}: {:?}", solid.validity());
+        let solid = measure(&solid).unwrap();
+        assert!(close(solid.volume, want, 1e-6), "{n} sections: {} against {want}", solid.volume);
+        let sides: Vec<(Plane, Vec<Seg2>)> = sections.iter().map(|(plane, l)| (*plane, l.segs.clone())).collect();
+        let (sheet, _) =
+            loft_sheet_shaped(&sides, &vec![vec![false; 4]; n], &[], RailFit::Scale, true, &shape).unwrap_or_else(|e| panic!("{n}: {e}"));
+        let sheet = measure(&sheet).unwrap().area;
+        assert!(close(sheet, solid.area, 1e-6), "{n} sections: the sheet's {sheet} against {}", solid.area);
+    }
+}
+
 /// Two nested outlines in one plane with a side each on one line, y = 0: the strip between those
 /// two sides has no area and is left out (#32998), and the other three are the whole ring (#33031).
 /// The outer quad encloses 1320 by the shoelace sum, the square 100. Both orders.
@@ -1864,7 +1972,7 @@ fn a_sheet_loft_between_nested_sections_that_its_connectors_fold_is_refused() {
             let shape = LoftShape { connectors: vec![vec![on(0, 0.0), to, to]], ..LoftShape::default() };
             loft_sheet_shaped(&sections, &joins, &[], RailFit::Scale, true, &shape)
         };
-        let m = measure(&ring(on(0, 0.0)).unwrap_or_else(|e| panic!("{what}: {e}"))).unwrap();
+        let m = measure(&ring(on(0, 0.0)).unwrap_or_else(|e| panic!("{what}: {e}")).0).unwrap();
         assert!(close(m.area, area, 1e-6), "{what}: area {}", m.area);
         let e = ring(turned).unwrap_err();
         assert!(matches!(&e, KernelError::Invalid(m) if m.contains(why)), "{what}: {e:?}");
@@ -2104,7 +2212,7 @@ fn flat_space_region_is_a_loft_section_in_its_own_plane() {
         joins.extend(these);
         sections.push((plane, region));
     }
-    let b = loft_regions_shaped(&sections, &joins, &LoftShape::default()).unwrap();
+    let (b, _) = loft_regions_shaped(&sections, &joins, &LoftShape::default()).unwrap();
     let m = measure(&b).unwrap();
     let want = 30.0 * (400.0 - 25.0 * PI);
     assert!(close(m.volume, want, 1e-6), "volume {} vs {want}", m.volume);

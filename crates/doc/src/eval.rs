@@ -2232,6 +2232,9 @@ pub(crate) fn append_warning(warning: &mut Option<String>, note: String) {
     });
 }
 
+/// What a closed loft says where Keep circle start points is on (#34056): it has no such choice.
+const CLOSED_LOFT_KEEPS_NO_STARTS: &str =
+    "Keep circle start points does nothing on a closed loft: each circle starts in line with the one before. Switch it off, or open the loft";
 /// Say in `warning` how far `what` ("patch", "surface"), filled over a loop, leaves the heights of
 /// that loop, where the fill's `report` tells it ([`kernel::PatchReport::past`]).
 fn note_past_loop(warning: &mut Option<String>, what: &str, report: &kernel::PatchReport) {
@@ -29160,9 +29163,12 @@ fn feature_tools_with_constructor(
                 })
                 .collect()
         }
-        FeatureKind::Loft { sections, rails, rail_fit, centerline, connectors, leave, continuity, rails_leaning, .. }
+        FeatureKind::Loft { sections, rails, rail_fit, centerline, connectors, leave, continuity, closed, rails_leaning, .. }
             if sections.iter().any(|s| s.point.is_some()) =>
         {
+            if *closed {
+                return Err(DocError::Invalid("a closed loft has no ends, so it takes no point section: remove the point, or open the loft".into()));
+            }
             if sections.iter().any(|s| !s.loop_3d.is_empty()) {
                 return Err(DocError::Invalid("not supported yet: a loft to a point from a 3D sketch loop".into()));
             }
@@ -29447,6 +29453,7 @@ fn feature_tools_with_constructor(
             connectors,
             leave,
             continuity,
+            closed,
             keep_circle_starts,
             rails_leaning,
             measured_spacing,
@@ -29549,6 +29556,7 @@ fn feature_tools_with_constructor(
             let rail_centerline = match (centerline, &rails[..]) {
                 (None, [only])
                     if connectors.is_empty()
+                        && !*closed
                         && !crate::LoftEndLeave::any_set(leave)
                         && *continuity == [kernel::Continuity::G0; 2]
                         && secs.iter().all(|(_, r)| r.holes.is_empty()) =>
@@ -29569,6 +29577,9 @@ fn feature_tools_with_constructor(
                 // path (#20229). With guide rails too, and through sections with holes, it waits.
                 if rail_centerline.is_none() && !rails.is_empty() {
                     return Err(DocError::Invalid("not supported yet: a loft with both a centerline and guide rails".into()));
+                }
+                if *closed {
+                    return Err(DocError::Invalid("not supported yet: a closed loft along a centerline".into()));
                 }
                 if !connectors.is_empty() || crate::LoftEndLeave::any_set(leave) {
                     return Err(DocError::Invalid(
@@ -29607,9 +29618,11 @@ fn feature_tools_with_constructor(
                 // Keep circle start points: off, each circle starts where the one before does. On,
                 // between whole circles with no connector given, a connector through each circle's
                 // start pairs them start to start, so circles drawn from other angles twist the walls.
-                // Guide rails, an end above g0 and holes pair the sections their own way: such a loft
-                // is built as without the choice.
+                // Guide rails, an end above g0 and holes pair the sections their own way, and a closed
+                // loft takes no connector: such a loft is built as without the choice. A closed one
+                // says so in its warning.
                 let keep_starts = *keep_circle_starts
+                    && !*closed
                     && rails.is_empty()
                     && *continuity == [kernel::Continuity::G0; 2]
                     && secs.iter().all(|(_, r)| r.holes.is_empty());
@@ -29618,6 +29631,7 @@ fn feature_tools_with_constructor(
                 let shape = kernel::LoftShape {
                     continuity: *continuity,
                     draft,
+                    closed: *closed,
                     align_circle_seams: !keep_starts,
                     homogeneous_spacing: !*measured_spacing,
                     control_point_ends: !*measured_ends,
@@ -29626,9 +29640,17 @@ fn feature_tools_with_constructor(
                 if rails.is_empty() {
                     // The connector is the choice's, not one the user can find and take out.
                     let said = if kept_starts.is_some() { "; or switch off Keep circle start points" } else { "" };
-                    kernel::loft_regions_shaped(&secs, &joins, &shape).map_err(|e| kernel::failure::and_said(e, said))?
+                    let (body, note) = kernel::loft_regions_shaped(&secs, &joins, &shape).map_err(|e| kernel::failure::and_said(e, said))?;
+                    if let Some(note) = note {
+                        append_warning(warning, note.words().into());
+                    }
+                    if *closed && *keep_circle_starts {
+                        append_warning(warning, CLOSED_LOFT_KEEPS_NO_STARTS.into());
+                    }
+                    body
                 } else {
-                    if crate::LoftEndLeave::any_set(leave) {
+                    // (a closed loft takes no rails at all, and the kernel says that)
+                    if crate::LoftEndLeave::any_set(leave) && !*closed {
                         return Err(DocError::Invalid(
                             "a loft that follows guide rails takes no end angle or strength: remove the rails, or set both ends back to angle 0 and strength 1"
                                 .into(),
@@ -53423,6 +53445,7 @@ mod blend_failing_edge_diagnostic_tests {
                     connectors: Vec::new(),
                     leave: Default::default(),
                     continuity,
+                    closed: false,
                     keep_circle_starts: false,
                     operation: crate::Operation::NewBody,
                     targets: Vec::new(),

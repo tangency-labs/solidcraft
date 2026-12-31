@@ -426,6 +426,10 @@ pub struct LoftShape {
     /// otherwise along the section's extrusion drafted by it, outward from its inside when
     /// positive (a body's drafted walls, where the section is its face).
     pub draft: [f64; 2],
+    /// The loft closes back onto its first section (#34056): periodic across the sections, with
+    /// no ends, so no end condition, leave or connector goes with it, and
+    /// `homogeneous_spacing` changes nothing.
+    pub closed: bool,
     /// Whether a section loop that is one full circle, after a full circle on a parallel section,
     /// starts at the angle the circle before starts at (`true`, the default: where a circle was
     /// drawn from does not twist the walls), or keeps the start it was drawn from (`false`: a
@@ -454,6 +458,7 @@ impl Default for LoftShape {
             leave: [LoftLeave::default(); 2],
             continuity: [crate::Continuity::G0; 2],
             draft: [0.0; 2],
+            closed: false,
             align_circle_seams: true,
             homogeneous_spacing: false,
             control_point_ends: false,
@@ -464,9 +469,9 @@ impl Default for LoftShape {
 
 impl LoftShape {
     /// Whether it changes nothing: no connector, both ends at their default and at `g0`, the
-    /// sections spaced as a new loft's.
+    /// sections spaced as a new loft's, open.
     pub fn is_plain(&self) -> bool {
-        self.connectors.is_empty() && self.leaves_default() && self.free_ends() && !self.homogeneous_spacing
+        self.connectors.is_empty() && self.leaves_default() && self.free_ends() && !self.closed && !self.homogeneous_spacing
     }
 
     /// Whether both ends only pass through their sections (`g0`).
@@ -507,6 +512,36 @@ pub struct LoftEndFrame {
 pub struct LoftShown {
     pub connector: Option<usize>,
     pub points: Vec<LoftPoint>,
+}
+
+/// What the user should know of a closed loft's walls ([`LoftShape::closed`]): how solidcore's check
+/// that they do not run through themselves came out, where it was not simply passed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoftNote {
+    /// They would have, and were made again: tangent at the sections, not curvature-continuous.
+    MadeAgain,
+    /// They seem to, but have too many corners and sections to be sure.
+    Unconfirmed,
+    /// They have too many corners and sections to be looked at.
+    Unchecked,
+}
+
+impl LoftNote {
+    /// The note as a feature's warning says it.
+    #[must_use]
+    pub fn words(self) -> &'static str {
+        match self {
+            Self::MadeAgain => {
+                "the closed loft's walls would run through each other between sections this different, so they are smooth to the tangent at every section, not in curvature: add a section between them to change that"
+            }
+            Self::Unconfirmed => {
+                "the closed loft's walls seem to run through each other between two sections, but it has too many corners and sections to be sure: look at it there, or give it sections with fewer corners"
+            }
+            Self::Unchecked => {
+                "the closed loft has too many corners and sections to check that its walls do not run through each other: look at it between its sections"
+            }
+        }
+    }
 }
 
 /// One station of a bridge or patch boundary: where the bridge starts, the direction it leaves in, and what the

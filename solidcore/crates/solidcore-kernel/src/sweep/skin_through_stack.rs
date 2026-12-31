@@ -48,19 +48,35 @@ pub enum LoftWalls {
     AsTheyAre,
 }
 
+/// What was found of a loft's wall, and done with it, that whoever asked for the loft should know.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LoftWallsFound {
+    /// Nothing: the wall is as asked, not shown to run through itself.
+    #[default]
+    Nothing,
+    /// It ran through itself and was made again: tangent-continuous at the sections, not
+    /// curvature-continuous.
+    MadeAgain,
+    /// It seems to run through itself, but has too many points to look closely enough to be sure
+    /// (closed skins only). It is as asked.
+    Unconfirmed,
+    /// It has too many points to look at all (closed skins only). It is as asked.
+    Unchecked,
+}
+
 /// How finely a wall is sampled.
 #[derive(Debug, Clone, Copy)]
-struct Grid {
+pub(super) struct Grid {
     /// Rows in each knot span across the sections.
-    rows: usize,
+    pub rows: usize,
     /// Columns inside each curved span along them, at least.
-    columns_between: usize,
+    pub columns_between: usize,
 }
 
 /// The grids a wall is looked at on, first and, where that shows it wrong, to confirm it: a
 /// contour is joined up straight between two columns and two rows, so what only the coarser grid
 /// shows is the grid's and not the wall's.
-const GRIDS: [Grid; 2] = [
+pub(super) const GRIDS: [Grid; 2] = [
     Grid {
         rows: 24,
         columns_between: 0,
@@ -71,14 +87,14 @@ const GRIDS: [Grid; 2] = [
     },
 ];
 /// Columns along the sections, where their spans are fewer.
-const COLUMNS: usize = 96;
+pub(super) const COLUMNS: usize = 96;
 /// The heights contours are made at together.
 const HEIGHTS_AT_ONCE: usize = 64;
-/// The most points a wall is looked at on. A wall of more keeps the skin it has: 50 sections of
-/// 440 corners, or 8 of 3000, are within it.
-const MOST_POINTS: usize = 1 << 21;
+/// The most points a wall is looked at on. A wall of more keeps the skin it has: 50 polygons of
+/// 440 corners, or 8 of 3000, are within it, open. Closed there is one span more: 8 of 2700.
+pub(super) const MOST_POINTS: usize = 1 << 21;
 /// What a contour must be wrong by to count, over its own size: above what sampling can invent.
-const MARGIN: f64 = 1e-3;
+pub(super) const MARGIN: f64 = 1e-3;
 /// What a wall must pass the first or last plane by to count, over the gap to the next plane.
 const PAST: f64 = 1e-2;
 /// What a fold must reach either side of an inner section's plane by to count, over the
@@ -101,7 +117,7 @@ pub(crate) struct Stack<'a> {
     pub heights: &'a [f64],
 }
 
-type Flat = (f64, f64);
+pub(super) type Flat = (f64, f64);
 /// Samples of the wall across its sections: each point and its height.
 type Column = Vec<(Flat, f64)>;
 
@@ -369,7 +385,7 @@ fn combined(points: &[CPoint], from: usize, basis: &[f64]) -> CPoint {
 }
 
 /// The distinct knots of the domain with `between` more parameters in every span.
-fn stations(knots: &[f64], degree: usize, between: usize) -> Vec<f64> {
+pub(super) fn stations(knots: &[f64], degree: usize, between: usize) -> Vec<f64> {
     let domain = knots
         .get(degree..knots.len().saturating_sub(degree))
         .unwrap_or(&[]);
@@ -383,6 +399,55 @@ fn stations(knots: &[f64], degree: usize, between: usize) -> Vec<f64> {
     at
 }
 
+/// The points of `surface` at each of `across_at`, each a row of those at `along_at`.
+pub(super) fn points_on(
+    k: &Kernel,
+    surface: &BSplineSurface,
+    across_at: Vec<f64>,
+    along_at: Vec<f64>,
+) -> Result<Vec<Vec<Point3>>> {
+    let (_, _, points) = surface.control_points()?;
+    let Some(net) = surface.gw_nurb() else {
+        return Err(SolidError::invalid_input(OP, "a skin without its net"));
+    };
+    let (across, along) = net.knot_vectors()?;
+    let (across, along) = (across.knots().to_vec(), along.knots().to_vec());
+    let along_basis = along_at
+        .into_iter()
+        .map(|v| basis_at(&along, net.q(), v))
+        .collect::<Result<Vec<_>>>()?;
+    let count = net.m() + 1;
+    let mut lines: Vec<Vec<CPoint>> = vec![Vec::new(); net.n() + 1];
+    for (i, p) in points.iter().enumerate() {
+        if let Some(line) = i.checked_div(count).and_then(|i| lines.get_mut(i)) {
+            line.push(*p);
+        }
+    }
+    let mut rows = Vec::new();
+    for u in across_at {
+        k.check_cancelled(OP)?;
+        let (from, basis) = basis_at(&across, net.p(), u)?;
+        let row: Vec<CPoint> = (0..count)
+            .map(|j| {
+                let line: Vec<CPoint> = lines
+                    .iter()
+                    .skip(from)
+                    .take(basis.len())
+                    .filter_map(|line| line.get(j).copied())
+                    .collect();
+                combined(&line, 0, &basis)
+            })
+            .collect();
+        rows.push(
+            along_basis
+                .iter()
+                .map(|(from, basis)| to_euclid(combined(&row, *from, basis)))
+                .collect(),
+        );
+    }
+    Ok(rows)
+}
+
 /// The wall sampled on a grid, column by column (a column runs across the sections): each point
 /// in the planes' own coordinates and its height over the last plane's. Every span along the
 /// sections has a column at both ends: a contour without one of a section's corners can cross
@@ -393,7 +458,6 @@ fn columns_of(
     stack: &Stack<'_>,
     grid: Grid,
 ) -> Result<Option<Samples>> {
-    let (_, _, points) = surface.control_points()?;
     let Some(net) = surface.gw_nurb() else {
         return Err(SolidError::invalid_input(OP, "a skin without its net"));
     };
@@ -418,11 +482,6 @@ fn columns_of(
     let mut along_at = stations(&along, net.q(), between);
     // (the wall is closed: its last column is its first)
     along_at.pop();
-    let along_basis = along_at
-        .into_iter()
-        .map(|v| basis_at(&along, net.q(), v))
-        .collect::<Result<Vec<_>>>()?;
-
     let x = if stack.unit.x.abs() < 0.6 {
         Vec3::X
     } else {
@@ -430,30 +489,10 @@ fn columns_of(
     };
     let x = (x - stack.unit * stack.unit.dot(x)).unitize()?;
     let y = stack.unit.cross(x);
-    let mut columns: Vec<Column> = vec![Vec::new(); along_basis.len()];
-    let count = net.m() + 1;
-    let mut lines: Vec<Vec<CPoint>> = vec![Vec::new(); net.n() + 1];
-    for (i, p) in points.iter().enumerate() {
-        if let Some(line) = i.checked_div(count).and_then(|i| lines.get_mut(i)) {
-            line.push(*p);
-        }
-    }
-    for u in across_at {
-        k.check_cancelled(OP)?;
-        let (from, basis) = basis_at(&across, net.p(), u)?;
-        let row: Vec<CPoint> = (0..count)
-            .map(|j| {
-                let line: Vec<CPoint> = lines
-                    .iter()
-                    .skip(from)
-                    .take(basis.len())
-                    .filter_map(|line| line.get(j).copied())
-                    .collect();
-                combined(&line, 0, &basis)
-            })
-            .collect();
-        for (column, (from, basis)) in columns.iter_mut().zip(&along_basis) {
-            let d = to_euclid(combined(&row, *from, basis)) - stack.origin;
+    let mut columns: Vec<Column> = vec![Vec::new(); along_at.len()];
+    for row in points_on(k, surface, across_at, along_at)? {
+        for (column, p) in columns.iter_mut().zip(row) {
+            let d = p - stack.origin;
             column.push(((x.dot(d), y.dot(d)), stack.unit.dot(d) / stack.last));
         }
     }
@@ -781,19 +820,21 @@ fn eased(a: f64, b: f64) -> f64 {
 /// A layer's skin and where each section's knots went in it.
 pub(crate) type MappedSkin = (BSplineSurface, Option<Vec<Option<KnotMap>>>);
 
+/// A section's control points and weights, or the derivatives of both.
+pub(super) type Row = Vec<(Vec3, f64)>;
+
 /// Sections made compatible for [`skinned_surfaces_through_stack`]: one wall of the loft.
 struct Layer {
-    /// The parameter of each section, and the gaps between them.
+    /// The parameter of each section.
     ts: Vec<f64>,
-    gaps: Vec<f64>,
     /// Along the sections.
     degree: usize,
     knots: Vec<f64>,
     rational: bool,
     /// Every section's control points and weights.
-    rows: Vec<Vec<(Vec3, f64)>>,
+    rows: Vec<Row>,
     /// The steps between sections over their gaps.
-    steps: Vec<Vec<(Vec3, f64)>>,
+    steps: Vec<Row>,
     maps: Option<Vec<Option<KnotMap>>>,
 }
 
@@ -835,12 +876,8 @@ pub(crate) fn skinned_surfaces_through_stack(
     }
     // How each inner section's derivative leans over the steps on either side, and by how much
     // it is the longer.
-    let shares: Vec<f64> = moves
-        .iter()
-        .zip(moves.iter().skip(1))
-        .map(|(g, h)| if g + h > 0.0 { h / (g + h) } else { 0.5 })
-        .collect();
-    let inner: Vec<Vec<Vec<(Vec3, f64)>>> = layers
+    let shares = shares_of(&moves);
+    let inner: Vec<Vec<Row>> = layers
         .iter()
         .map(|layer| inner_slopes(&layer.steps, &shares))
         .collect();
@@ -916,30 +953,10 @@ fn layer_of(cross_sections: &[BSplineCurve], stack: &Stack<'_>, want_maps: bool)
         return Err(bad("the sections are not compatible"));
     }
     let rational = first.is_rational();
-    // Every section's control points and weights, and the steps between sections over their gaps.
-    let rows: Vec<Vec<(Vec3, f64)>> = curves
-        .iter()
-        .map(|c| {
-            c.cpts()
-                .iter()
-                .map(|p| (to_euclid(*p), if p.w == NOW { 1.0 } else { p.w }))
-                .collect()
-        })
-        .collect();
-    let steps: Vec<Vec<(Vec3, f64)>> = rows
-        .iter()
-        .zip(rows.iter().skip(1))
-        .zip(&gaps)
-        .map(|((a, b), gap)| {
-            a.iter()
-                .zip(b)
-                .map(|((p, v), (q, w))| ((*q - *p) * (1.0 / gap), (w - v) / gap))
-                .collect()
-        })
-        .collect();
+    let rows = rows_of(&curves);
+    let steps = steps_between(&rows, &gaps);
     Ok(Layer {
         ts,
-        gaps,
         degree,
         knots,
         rational,
@@ -949,9 +966,46 @@ fn layer_of(cross_sections: &[BSplineCurve], stack: &Stack<'_>, want_maps: bool)
     })
 }
 
+/// Every section's control points and weights.
+pub(super) fn rows_of(curves: &[Curve]) -> Vec<Row> {
+    curves
+        .iter()
+        .map(|c| {
+            c.cpts()
+                .iter()
+                .map(|p| (to_euclid(*p), if p.w == NOW { 1.0 } else { p.w }))
+                .collect()
+        })
+        .collect()
+}
+
+/// The steps from each of `rows` to the next over the gap between them.
+pub(super) fn steps_between(rows: &[Row], gaps: &[f64]) -> Vec<Row> {
+    rows.iter()
+        .zip(rows.iter().skip(1))
+        .zip(gaps)
+        .map(|((a, b), gap)| {
+            a.iter()
+                .zip(b)
+                .map(|((p, v), (q, w))| ((*q - *p) * (1.0 / gap), (w - v) / gap))
+                .collect()
+        })
+        .collect()
+}
+
+/// For each step but the last, the share it has in the derivative at the section after it, by
+/// how far each step `moves`: the slower one counts the more.
+pub(super) fn shares_of(moves: &[f64]) -> Vec<f64> {
+    moves
+        .iter()
+        .zip(moves.iter().skip(1))
+        .map(|(g, h)| if g + h > 0.0 { h / (g + h) } else { 0.5 })
+        .collect()
+}
+
 /// The derivatives at the inner sections, `shares` of the step before each and the rest of the
 /// one after.
-fn inner_slopes(steps: &[Vec<(Vec3, f64)>], shares: &[f64]) -> Vec<Vec<(Vec3, f64)>> {
+pub(super) fn inner_slopes(steps: &[Row], shares: &[f64]) -> Vec<Row> {
     steps
         .iter()
         .zip(steps.iter().skip(1))
@@ -977,7 +1031,6 @@ fn skin_of(
 ) -> Result<MappedSkin> {
     let Layer {
         ts,
-        gaps,
         degree,
         knots,
         rational,
@@ -1008,6 +1061,26 @@ fn skin_of(
     }
     slopes.push(leaning(&end(steps.last(), inner.last()), 1.0));
 
+    let skin = hermite_skin(&rows, &slopes, &ts, (degree, knots), rational)?;
+    // (on its own knots: moved apart, two close ones along the sections would leave the end
+    // sections' edges off the caps')
+    Ok((BSplineSurface::keeping_knots(&skin), maps))
+}
+
+/// The cubic Hermite skin through `rows` at the parameters `ts` with the derivatives `slopes` there
+/// (`degree` and `knots` along the sections): every inner parameter a double knot.
+pub(super) fn hermite_skin(
+    rows: &[Row],
+    slopes: &[Row],
+    ts: &[f64],
+    (degree, knots): (usize, Vec<f64>),
+    rational: bool,
+) -> Result<Surface> {
+    let gaps: Vec<f64> = ts
+        .iter()
+        .zip(ts.iter().skip(1))
+        .map(|(a, b)| b - a)
+        .collect();
     let made = |p: Vec3, w: f64| {
         if rational {
             CPoint::weighted(p, w)
@@ -1018,7 +1091,7 @@ fn skin_of(
         }
     };
     let mut net: Vec<Vec<CPoint>> = Vec::new();
-    for (i, (row, slope)) in rows.iter().zip(&slopes).enumerate() {
+    for (i, (row, slope)) in rows.iter().zip(slopes).enumerate() {
         // The control row a third of the way into the gap on one side (`toward` its sign).
         let beside = |gap: f64, toward: f64| -> Vec<CPoint> {
             let t = toward * gap / 3.0;
@@ -1046,15 +1119,13 @@ fn skin_of(
         ts.last().copied().unwrap_or(1.0),
     );
     let mut across = vec![t0; 4];
-    for t in ts.iter().skip(1).take(gaps.len() - 1) {
+    for t in ts.iter().skip(1).take(gaps.len().saturating_sub(1)) {
         across.extend([*t, *t]);
     }
     across.extend([t1; 4]);
     let skin = Surface::new(net, 3, degree, across, knots)?;
     skin.weights_are_valid()?;
-    // (on its own knots: moved apart, two close ones along the sections would leave the end
-    // sections' edges off the caps')
-    Ok((BSplineSurface::keeping_knots(&skin), maps))
+    Ok(skin)
 }
 
 #[cfg(test)]

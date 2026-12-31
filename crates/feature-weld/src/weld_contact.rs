@@ -512,7 +512,7 @@ fn loft_pinned(sections: &[(Plane, Region2)]) -> solidcraft_kernel::Result<Body>
         connectors: (0..corners).map(|piece| vec![LoftPoint { piece, fraction: 0.0 }; sections.len()]).collect(),
         ..LoftShape::default()
     };
-    loft_regions_shaped(sections, &vec![false; corners * sections.len()], &shape)
+    loft_regions_shaped(sections, &vec![false; corners * sections.len()], &shape).map(|(body, _)| body)
 }
 
 // The outer wall of a coped tube. Only use this constraint when the

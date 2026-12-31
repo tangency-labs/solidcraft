@@ -74,7 +74,7 @@ use solidcore::sweep::skin_flat_walls::refuse_crossed_sections;
 use solidcore::sweep::skin_round_walls::{arc_round_wall, walls_as_cylinders, RoundWall};
 /// What becomes of a loft whose wall runs through itself, and the words such a loft is refused
 /// with.
-pub use solidcore::sweep::skin_through_stack::{LoftWalls, WALLS_CROSS};
+pub use solidcore::sweep::skin_through_stack::{LoftWalls, LoftWallsFound, WALLS_CROSS};
 
 /// Whether `e` refuses a loft because its walls run through each other ([`WALLS_CROSS`]).
 #[must_use]
@@ -2815,11 +2815,7 @@ pub fn loft_with(
     let starts = SkinStarts {
         align_circle_seams: options.align_circle_seams,
         homogeneous_spacing: options.homogeneous_spacing,
-        matched: if options.turns_matched {
-            SectionMatch::Turns
-        } else {
-            SectionMatch::Unmatched
-        },
+        matched: turning(options.turns_matched),
     };
     let leaves = [LoftLeave::default(); 2];
     skinned_loft(sections, degree, cap, leaves, starts, options.walls)
@@ -2892,13 +2888,29 @@ fn leave_refused(e: &SolidError) -> Option<Error> {
         SweepFailure::LoftEndFolds { .. } => {
             "the loft's walls may fold with the angle and strength at the last section: lower the strength or the angle"
         }
+        SweepFailure::LoftClosedSections { .. } => "a closed loft needs three sections or more",
+        SweepFailure::LoftClosedWithEnds => "a closed loft has no ends, so it takes no end condition",
+        SweepFailure::LoftClosedFacesBack => {
+            "the closed loft's last section faces back from its first, so the loft would fold where it closes"
+        }
+        SweepFailure::LoftClosedHoles => "not supported yet: a closed loft through sections with holes",
+        SweepFailure::LoftClosedWeights => {
+            "the closed loft's weights through the sections are not all above 0"
+        }
+        SweepFailure::LoftClosedSectionsTooNear => {
+            "two neighbouring sections of the closed loft coincide, or are too near each other for the length of the loft: no parameter step between them"
+        }
         SweepFailure::LoftWallsFold { .. } => "the loft's walls fold",
         _ => return None,
     };
-    Some(Error::Refused {
-        operation: "loft",
-        reason,
-    })
+    // (the refusal keeps the kernel's failure code)
+    Some(crate::session::noted(
+        e,
+        Error::Refused {
+            operation: "loft",
+            reason,
+        },
+    ))
 }
 
 /// [`loft`] through sections matched and started alike
@@ -2945,6 +2957,15 @@ pub fn loft_leaving_with(
     skinned_loft(sections, degree, cap, leaves, starts, walls)
 }
 
+/// How sections come matched, as [`LoftOptions::turns_matched`] says.
+fn turning(matched: bool) -> SectionMatch {
+    if matched {
+        SectionMatch::Turns
+    } else {
+        SectionMatch::Unmatched
+    }
+}
+
 /// The starts of sections matched and started alike, spaced as
 /// [`LoftOptions::homogeneous_spacing`] says.
 fn matched(homogeneous_spacing: bool) -> SkinStarts {
@@ -2984,7 +3005,7 @@ fn skinned_loft(
             }
         }
         let curves = made.refs();
-        let (skin, remade) = k.with_loft_walls_noted(walls, |k| {
+        let (skin, found) = k.with_loft_walls_noted(walls, |k| {
             create_loft_primitive(k, &counts, &curves, degree as usize, cap, ends, starts)
         });
         let stopped = matches!(&skin, Err(e) if e.is_unported_or_cancelled());
@@ -2992,7 +3013,7 @@ fn skinned_loft(
             Ok(r) => finish_closed(k, r.brep, if cap { Expect::SOLID } else { Expect::FACES }),
             Err(e) => Ok(Err(leave_refused(&e).unwrap_or_else(|| status(e)))),
         };
-        if remade && !stopped {
+        if found == LoftWallsFound::MadeAgain && !stopped {
             return checked_remade(k, done?);
         }
         done
@@ -3248,6 +3269,7 @@ type Traced = Option<Vec<(FaceId, Vec<usize>)>>;
 /// kernel's status; [`Error::Empty`].
 pub fn loft_sheet(sections: &[Vec<Curve>], degree: u32) -> Result<(Body, Option<Vec<Vec<usize>>>)> {
     skinned_sheet(sections, degree, [SkinEnd::Free; 2], SkinStarts::default())
+        .map(|(sheet, _)| sheet)
 }
 
 /// [`loft_sheet`] through sections matched and started alike, leaving its first section and
@@ -3264,11 +3286,11 @@ pub fn loft_sheet_leaving(
     homogeneous_spacing: bool,
 ) -> Result<(Body, Option<Vec<Vec<usize>>>)> {
     let starts = matched(homogeneous_spacing);
-    skinned_sheet(sections, degree, leave_ends(leaves), starts)
+    skinned_sheet(sections, degree, leave_ends(leaves), starts).map(|(sheet, _)| sheet)
 }
 
 /// [`loft_sheet_leaving`] with how it leaves its first section and arrives at its last given
-/// as [`loft_with_ends`] takes them (at least one [`LoftEnd::Square`]): the sheet of
+/// as [`loft_with_ends`] takes them (at least one [`LoftEnd::Square`], or both closed): the sheet of
 /// [`loft_with_ends`]'s skin, uncapped, cubic across the sections (quartic for an end of
 /// order 3), with the sources [`loft_sheet`] gives. Every section must lie in a plane for a
 /// square end, as there.
@@ -3276,26 +3298,65 @@ pub fn loft_sheet_leaving(
 /// # Errors
 /// As [`loft_sheet`]; [`Error::Argument`] for no square end, a weight that is not a number above
 /// 0 or an order outside 1 to [`LOFT_END_MOST_ORDER`].
+/// With both ends [`LoftEnd::Closed`] the sheet closes back onto its first section;
+/// [`Error::Refused`] as [`loft_with_ends`] refuses a closed loft.
 pub fn loft_sheet_with_ends(
     sections: &[Vec<Curve>],
     ends: [LoftEnd; 2],
     homogeneous_spacing: bool,
 ) -> Result<(Body, Option<Vec<Vec<usize>>>)> {
+    loft_sheet_with_ends_noted(sections, ends, homogeneous_spacing).map(|(sheet, _)| sheet)
+}
+
+/// A sheet loft and the curves each face is skinned from ([`loft_sheet`]).
+pub type LoftedSheet = (Body, Option<Vec<Vec<usize>>>);
+
+/// [`loft_sheet_with_ends`], with what was found of a closed loft's wall that the user should
+/// know, as [`loft_with_ends_noted`] gives it.
+///
+/// # Errors
+/// As [`loft_sheet_with_ends`].
+pub fn loft_sheet_with_ends_noted(
+    sections: &[Vec<Curve>],
+    ends: [LoftEnd; 2],
+    homogeneous_spacing: bool,
+) -> Result<(LoftedSheet, LoftWallsFound)> {
     let starts = matched(homogeneous_spacing);
-    skinned_sheet(sections, 3, square_ends(ends)?, starts)
+    let ends = square_ends(ends)?;
+    let (sheet, found) = skinned_sheet(sections, 3, ends, starts)?;
+    let closed = ends == [SkinEnd::Closed; 2];
+    Ok((
+        sheet,
+        if closed {
+            found
+        } else {
+            LoftWallsFound::Nothing
+        },
+    ))
 }
 
 /// `ends` as the kernel's skin takes them, checked: at least one square or drafted, each one's
 /// weight a number above 0, its order 1 to [`LOFT_END_MOST_ORDER`] and its draft a number within
-/// [`LOFT_END_MOST_DRAFT`] (a draft of 0 is square).
+/// [`LOFT_END_MOST_DRAFT`] (a draft of 0 is square); or both [`LoftEnd::Closed`], the kernel's
+/// closed skin (one closed end beside another end is refused).
 fn square_ends(ends: [LoftEnd; 2]) -> Result<[SkinEnd; 2]> {
     if ends == [LoftEnd::Free; 2] {
         return Err(Error::Argument);
+    }
+    // (a closed loft has no ends: both or neither)
+    if ends == [LoftEnd::Closed; 2] {
+        return Ok([SkinEnd::Closed; 2]);
     }
     let mut kernel_ends = [SkinEnd::Free; 2];
     for (to, end) in kernel_ends.iter_mut().zip(ends) {
         let (weight, order, angle) = match end {
             LoftEnd::Free => continue,
+            LoftEnd::Closed => {
+                return Err(Error::Refused {
+                    operation: "loft",
+                    reason: "a closed loft has no ends, so it takes no end condition",
+                })
+            }
             LoftEnd::Square { weight, order, .. } => (weight, order, 0.0),
             LoftEnd::Drafted {
                 angle,
@@ -3388,7 +3449,7 @@ fn skinned_sheet(
     degree: u32,
     ends: [SkinEnd; 2],
     starts: SkinStarts,
-) -> Result<(Body, Option<Vec<Vec<usize>>>)> {
+) -> Result<(LoftedSheet, LoftWallsFound)> {
     let n = sections.first().map_or(0, Vec::len);
     if sections.len() < 2
         || !(1..=3).contains(&degree)
@@ -3398,6 +3459,7 @@ fn skinned_sheet(
         return Err(Error::Argument);
     }
     let all: Vec<Curve> = sections.iter().flatten().map(nurbs_line).collect();
+    let mut walls = LoftWallsFound::Nothing;
     let made = run(
         "loft_sheet",
         |k| -> solidcore::Result<Out<(Brep, Traced)>> {
@@ -3410,15 +3472,19 @@ fn skinned_sheet(
             }
             let counts = vec![n; sections.len()];
             let refs = made.refs();
-            let (skin, sources) = match create_skin_primitive_with_sources_and_ends(
-                k,
-                &counts,
-                &refs,
-                degree as usize,
-                false,
-                ends,
-                starts,
-            ) {
+            let (skin, found) = k.with_loft_walls_noted(LoftWalls::MadeAgain, |k| {
+                create_skin_primitive_with_sources_and_ends(
+                    k,
+                    &counts,
+                    &refs,
+                    degree as usize,
+                    false,
+                    ends,
+                    starts,
+                )
+            });
+            walls = found;
+            let (skin, sources) = match skin {
                 Ok(r) => r,
                 Err(e) => return Ok(Err(leave_refused(&e).unwrap_or_else(|| status(e)))),
             };
@@ -3438,7 +3504,7 @@ fn skinned_sheet(
     let (brep, traced) = made?;
     let body = Body::new(brep);
     let Some(traced) = traced else {
-        return Ok((body, None));
+        return Ok(((body, None), walls));
     };
     let (_, order) = body.to_record()?;
     let mut sources: BTreeMap<FaceId, Vec<usize>> = traced.into_iter().collect();
@@ -3449,7 +3515,7 @@ fn skinned_sheet(
         .map(|f| sources.remove(f))
         .collect::<Option<Vec<_>>>()
         .ok_or(Error::Exception)?;
-    Ok((body, Some(faces)))
+    Ok(((body, Some(faces)), walls))
 }
 
 /// A point of a loft's end section as its curves are given to the loft: the curve (an index
@@ -3712,6 +3778,19 @@ pub enum LoftEnd {
         /// The derivatives across the section fixed, 1 to [`LOFT_END_MOST_ORDER`].
         order: usize,
     },
+    /// No end (tangency-labs/solidcraft#34056): at both ends, the loft closes back onto its
+    /// first section, periodic across the sections, cubic and curvature-continuous through
+    /// every section and the first again (the kernel's `sweep::skin_closed`). The closing step
+    /// pairs the last section's curves with the first's. Three sections or more; a closed end
+    /// beside any other end is refused, and a last section that faces back from the first (the
+    /// loft would fold where it closes). Capped, the closed shell is the solid (a ring through
+    /// closed sections); uncapped, a closed sheet.
+    ///
+    /// Through closed sections, a wall that runs through itself, as between sections of very
+    /// different size, is made again as one that does not: tangent-continuous then, not
+    /// curvature-continuous, at the sections. Where that one does too the loft is refused
+    /// ([`WALLS_CROSS`]). The wall is sampled for this.
+    Closed,
 }
 
 /// The largest draft a [`LoftEnd::Drafted`] takes either way: 85 degrees, in radians.
@@ -3731,17 +3810,45 @@ pub const LOFT_END_MOST_ORDER: usize = solidcore::sweep::skin_ends::SQUARE_MOST_
 /// (an end section or its neighbour that does not span a unique plane, open sections when
 /// `cap` is true or a drafted end is asked, an end whose next section's centre lies in its
 /// plane); [`Error::Empty`], [`Error::NotSolid`].
+/// [`Error::Refused`] for a closed loft ([`LoftEnd::Closed`]) of fewer than three sections, with a
+/// closed end beside another end, whose last section faces back from its first, whose
+/// interpolated weights are not all above 0, or whose walls cross or fold, made again too
+/// ([`WALLS_CROSS`]). A closed loft's sections are spaced by points on
+/// them whatever `homogeneous_spacing` says: none was made before that spacing.
 pub fn loft_with_ends(
     sections: &[Vec<Curve>],
     cap: bool,
     ends: [LoftEnd; 2],
     homogeneous_spacing: bool,
 ) -> Result<Body> {
+    loft_with_ends_noted(sections, cap, ends, homogeneous_spacing, false).map(|(body, _)| body)
+}
+
+/// [`loft_with_ends`], with what was found of a closed loft's wall that the user should know
+/// ([`LoftWallsFound`]; [`LoftWallsFound::Nothing`] for every other end). With `turns_matched`
+/// the sections come matched, and one whose plane turns from the one before keeps its start, as
+/// [`LoftOptions::turns_matched`] says; [`loft_with_ends`] starts each itself.
+///
+/// # Errors
+/// As [`loft_with_ends`].
+pub fn loft_with_ends_noted(
+    sections: &[Vec<Curve>],
+    cap: bool,
+    ends: [LoftEnd; 2],
+    homogeneous_spacing: bool,
+    turns_matched: bool,
+) -> Result<(Body, LoftWallsFound)> {
     if sections.len() < 2 || sections.len() > MAX_CURVES {
         return Err(Error::Argument);
     }
     let all: Vec<Curve> = sections.iter().flatten().cloned().collect();
-    making("loft_with_ends", |k| {
+    let mut walls = LoftWallsFound::Nothing;
+    let starts = SkinStarts {
+        homogeneous_spacing,
+        matched: turning(turns_matched),
+        ..SkinStarts::default()
+    };
+    let body = making("loft_with_ends", |k| {
         let made = parsed!(parse(k, &all));
         if sections
             .iter()
@@ -3750,12 +3857,24 @@ pub fn loft_with_ends(
             return Ok(Err(Error::Argument));
         }
         let counts: Vec<usize> = sections.iter().map(Vec::len).collect();
-        match skin_with_ends(k, &counts, &made.refs(), cap, ends, homogeneous_spacing) {
+        let curves = made.refs();
+        // (only a closed loft's wall is ever made again here: the other ends keep theirs)
+        let (skin, found) = k.with_loft_walls_noted(LoftWalls::MadeAgain, |k| {
+            skin_with_ends_started(k, &counts, &curves, cap, ends, starts)
+        });
+        walls = found;
+        let stopped = matches!(&skin, Err(e) if e.is_unported_or_cancelled());
+        let done = match skin {
             Ok(Ok(b)) => finish_closed(k, b, if cap { Expect::SOLID } else { Expect::FACES }),
             Ok(Err(e)) => Ok(Err(e)),
-            Err(e) => Ok(Err(status(e))),
+            Err(e) => Ok(Err(leave_refused(&e).unwrap_or_else(|| status(e)))),
+        };
+        if found == LoftWallsFound::MadeAgain && !stopped {
+            return checked_remade(k, done?);
         }
-    })
+        done
+    })?;
+    Ok((body, walls))
 }
 
 /// The skin of [`loft_with_ends`] on the caller's kernel `k`, as the kernel made it (not yet
@@ -3764,7 +3883,8 @@ pub fn loft_with_ends(
 /// for an application that runs its sweeps on its own kernel.
 ///
 /// # Errors
-/// The kernel's, as it reports them; inside, [`Error::Argument`] for both ends free, a weight
+/// The kernel's, as it reports them (for a closed loft also those of [`loft`]'s checks on its
+/// walls); inside, [`Error::Argument`] for both ends free, a weight
 /// that is not a number above 0, an order outside 1 to [`LOFT_END_MOST_ORDER`] and a draft
 /// that is not a number within [`LOFT_END_MOST_DRAFT`].
 pub fn skin_with_ends(
@@ -3775,23 +3895,34 @@ pub fn skin_with_ends(
     ends: [LoftEnd; 2],
     homogeneous_spacing: bool,
 ) -> solidcore::Result<std::result::Result<Brep, Error>> {
+    let starts = SkinStarts {
+        homogeneous_spacing,
+        ..SkinStarts::default()
+    };
+    skin_with_ends_started(k, counts, curves, cap, ends, starts)
+}
+
+/// [`skin_with_ends`] with its sections started as `starts` says.
+fn skin_with_ends_started(
+    k: &mut Kernel,
+    counts: &[usize],
+    curves: &[Option<&KCurve>],
+    cap: bool,
+    ends: [LoftEnd; 2],
+    starts: SkinStarts,
+) -> solidcore::Result<std::result::Result<Brep, Error>> {
     let kernel_ends = match square_ends(ends) {
         Ok(e) => e,
         Err(e) => return Ok(Err(e)),
     };
-    create_skin_primitive_with_ends(
-        k,
-        counts,
-        curves,
-        3,
-        cap,
-        kernel_ends,
-        SkinStarts {
-            homogeneous_spacing,
-            ..SkinStarts::default()
-        },
-    )
-    .map(|r| Ok(r.brep))
+    // Closing a loft loses none of the open loft's checks on its walls. The other ends don't ask
+    // for them: lofts whose walls cross were built and saved with those.
+    let skin = if ends == [LoftEnd::Closed; 2] {
+        create_loft_primitive(k, counts, curves, 3, cap, kernel_ends, starts)
+    } else {
+        create_skin_primitive_with_ends(k, counts, curves, 3, cap, kernel_ends, starts)
+    };
+    skin.map(|r| Ok(r.brep))
 }
 
 /// How near its section's plane (mm) an apex lies in it, for [`apex_above`]: a distance, the

@@ -4371,7 +4371,7 @@ pub fn loft_sheet(sections: &[(Plane, Vec<Seg2>)]) -> Result<Body> {
 /// The k-th segments of every section make a column: one skin runs through every column, so the
 /// walls share their seams (#14048), each wall named by its column's segments.
 pub fn loft_sheet_with_rails(sections: &[(Plane, Vec<Seg2>)], rails: &[Vec<Vec3>], fit: crate::RailFit) -> Result<Body> {
-    lofted_sheet(sections, None, rails, fit, true, &LoftShape::default())
+    lofted_sheet(sections, None, rails, fit, true, &LoftShape::default()).map(|(sheet, _)| sheet)
 }
 
 /// [`loft_sheet_with_rails`] where the pieces of one drawn curve are one curve for the loft
@@ -4383,7 +4383,7 @@ pub fn loft_sheet_with_rails(sections: &[(Plane, Vec<Seg2>)], rails: &[Vec<Vec3>
 /// joints between separately drawn curves give edges. [`loft_sheet_with_rails`] takes every
 /// piece as a curve of its own, as designs saved before this did.
 pub fn loft_sheet_with_rails_joined(sections: &[(Plane, Vec<Seg2>)], joins: &[Vec<bool>], rails: &[Vec<Vec3>], fit: crate::RailFit) -> Result<Body> {
-    lofted_sheet(sections, Some(joins), rails, fit, true, &LoftShape::default())
+    lofted_sheet(sections, Some(joins), rails, fit, true, &LoftShape::default()).map(|(sheet, _)| sheet)
 }
 
 /// [`loft_sheet_with_rails_joined`] as designs saved before it faced its faces built it: each wall
@@ -4394,7 +4394,7 @@ pub fn loft_sheet_with_rails_legacy_sides(
     rails: &[Vec<Vec3>],
     fit: crate::RailFit,
 ) -> Result<Body> {
-    lofted_sheet(sections, Some(joins), rails, fit, false, &LoftShape::default())
+    lofted_sheet(sections, Some(joins), rails, fit, false, &LoftShape::default()).map(|(sheet, _)| sheet)
 }
 
 /// [`loft_sheet_with_rails_joined`] (or, with `faced` false, [`loft_sheet_with_rails_legacy_sides`])
@@ -4402,6 +4402,7 @@ pub fn loft_sheet_with_rails_legacy_sides(
 /// sections in the matching, on open ones as boundaries of strips that pair), and its ends leave
 /// as it says (refused with rails). With one or two rails on closed sections, each rail's point
 /// on a section pairs with its point on the next. A plain [`LoftShape`] is the loft without it.
+/// With it, what the user should know of a closed loft's walls.
 pub fn loft_sheet_shaped(
     sections: &[(Plane, Vec<Seg2>)],
     joins: &[Vec<bool>],
@@ -4409,7 +4410,7 @@ pub fn loft_sheet_shaped(
     fit: crate::RailFit,
     faced: bool,
     shape: &LoftShape,
-) -> Result<Body> {
+) -> Result<(Body, Option<crate::LoftNote>)> {
     lofted_sheet(sections, Some(joins), rails, fit, faced, shape)
 }
 
@@ -4655,11 +4656,57 @@ fn sheet_matched(
     let (matched, reversed) = if all_closed {
         // Sections in one plane bound a flat ring where nothing draws the sheet off it (#33031).
         let ring = loft_shape::makes_ring(rails, shape);
-        closed_sections(sections, joins, rails, &shape.connectors, ring)?
+        match ring_from(sections, shape.closed) {
+            0 => closed_sections(sections, joins, rails, &shape.connectors, ring)?,
+            from => sections_from(sections, joins, rails, from)?,
+        }
     } else {
         (open_sections(sections, joins, &shape.connectors, shape.steady_halves)?, false)
     };
     Ok((all_closed, matched, reversed))
+}
+
+/// Which of its `sections` a closed sheet loft (#34056) is matched from: the first, unless the one
+/// pair of neighbours in one plane comes inside the list. A half ring's two ends are such a pair,
+/// and the step between them tells the matcher nothing of which way they face; matched from the
+/// second of the two, that step is the closing one. The ring is the same whichever of its sections
+/// comes first. With two such pairs one is left inside, and [`closed_sections`] refuses it.
+fn ring_from(sections: &[(Plane, Vec<Seg2>)], closed: bool) -> usize {
+    if !closed {
+        return 0;
+    }
+    let level = |(a, b): (&(Plane, Vec<Seg2>), &(Plane, Vec<Seg2>))| {
+        let pair = [a, b].map(|(p, c)| (*p, solidcore_record::Loop2 { segs: c.clone() }));
+        crate::build::all_in_one_plane(&pair)
+    };
+    let pairs = sections.iter().zip(sections.iter().skip(1).chain(sections.first()));
+    let mut found = pairs.enumerate().filter(|(_, pair)| level(*pair)).map(|(i, _)| i + 1);
+    match (found.next(), found.next()) {
+        (Some(from), None) if from < sections.len() => from,
+        _ => 0,
+    }
+}
+
+/// [`closed_sections`] of a closed loft's `sections` taken from the one at `from` on, round to the
+/// one before it, their curves numbered as the sections are given. Without connectors, which a
+/// closed loft is refused for ([`loft_shape::ends`]).
+fn sections_from(
+    sections: &[(Plane, Vec<Seg2>)],
+    joins: Option<&[Vec<bool>]>,
+    rails: &[Vec<Vec3>],
+    from: usize,
+) -> Result<(Vec<crate::loft_rails::Section>, bool)> {
+    let turned = [sections.get(from..), sections.get(..from)].into_iter().flatten().flatten().cloned().collect::<Vec<_>>();
+    let joins =
+        joins.map(|j| (0..sections.len()).map(|i| j.get((i + from) % sections.len().max(1)).cloned().unwrap_or_default()).collect::<Vec<_>>());
+    let (mut matched, reversed) = closed_sections(&turned, joins.as_deref(), rails, &[], false)?;
+    // Numbered from the first section taken: the curves before it come after the rest.
+    let count = |s: &[(Plane, Vec<Seg2>)]| s.iter().map(|(_, c)| c.len()).sum::<usize>();
+    let (all, before) = (count(sections), sections.get(..from).map_or(0, count));
+    for number in matched.iter_mut().flat_map(|s| s.numbers.iter_mut().flatten()) {
+        *number = (*number + before) % all.max(1);
+    }
+    Ok((matched, reversed))
 }
 
 /// The rows a sheet loft along one or two `rails` (or none) skins: the matched sections and the
@@ -4707,7 +4754,7 @@ fn lofted_sheet(
     fit: crate::RailFit,
     faced: bool,
     shape: &LoftShape,
-) -> Result<Body> {
+) -> Result<(Body, Option<crate::LoftNote>)> {
     let (all_closed, matched, reversed) = sheet_matched(sections, joins, rails, shape)?;
     if rails.len() > 2 {
         // solidcore's skin is open, so a closed loop's sheet is not built along three or more rails.
@@ -4715,16 +4762,22 @@ fn lofted_sheet(
             return Err(KernelError::Failed("not supported yet: a sheet loft of closed sections along three or more guide rails".into()));
         }
         let skin = crate::smlib_sweeps::skin_sections(&matched)?;
-        return all_new(Body::from_record(crate::smlib_sweeps::railed_skin(&skin, rails, fit, false, shape.homogeneous_spacing)?)?, &[]);
+        return all_new(Body::from_record(crate::smlib_sweeps::railed_skin(&skin, rails, fit, false, shape.homogeneous_spacing)?)?, &[])
+            .map(|sheet| (sheet, None));
     }
     let lofted = sheet_rows(&matched, all_closed, reversed, rails, fit, shape.homogeneous_spacing)?;
     let ring = all_closed && in_one_plane(&matched);
     // The rows run as the sections were matched: last section first when `reversed`.
-    let (r, sources) = imp::lofted(&lofted, loft_shape::leaves(shape, reversed)?, reversed, shape.homogeneous_spacing)?;
+    // A closed loft (#34056) is solidcore's closed skin, through the rows as matched.
+    let ((r, sources), note) = if shape.closed {
+        imp::lofted_closed(&lofted, loft_shape::ends(shape, reversed)?)?
+    } else {
+        (imp::lofted(&lofted, loft_shape::leaves(shape, reversed)?, reversed, shape.homogeneous_spacing)?, None)
+    };
     if ring {
-        return flat_ring(named_sheet(r, sources, &matched, all_closed, false)?, &matched, faced);
+        return Ok((flat_ring(named_sheet(r, sources, &matched, all_closed, false)?, &matched, faced)?, note));
     }
-    named_sheet(r, sources, &matched, all_closed, faced)
+    Ok((named_sheet(r, sources, &matched, all_closed, faced)?, note))
 }
 
 /// Whether the matched closed sections all lie in one plane, a 3D section's its mean plane.
@@ -5402,7 +5455,8 @@ fn flat_joins(sections: &[(Plane, Vec<Seg2>)], joins: &[Vec<bool>]) -> Vec<bool>
 /// The connectors a loft through `sections` (closed or open, in the order given) shows
 /// ([`crate::loft_shown`]). `ring`: it is a surface loft with both ends g0, which takes closed
 /// sections in one plane (#33031) where it has no `rails` and no end angle; they are refused here as
-/// the loft itself refuses them.
+/// the loft itself refuses them. `shape.closed`: it is a closed surface loft, matched from the
+/// section [`ring_from`] says, which shows no connectors (#34056).
 pub fn loft_shown(
     sections: &[(Plane, Vec<Seg2>)],
     joins: &[Vec<bool>],
@@ -5412,6 +5466,10 @@ pub fn loft_shown(
 ) -> Result<Vec<LoftShown>> {
     if !sheet_sections_closed(sections)? {
         return open_shown(sections, joins, &shape.connectors, shape.steady_halves);
+    }
+    let from = ring_from(sections, shape.closed);
+    if from > 0 {
+        return sections_from(sections, Some(joins), rails, from).map(|_| Vec::new());
     }
     let mut loops: Vec<(Plane, solidcore_record::Loop2)> = sections.iter().map(|(p, c)| (*p, solidcore_record::Loop2 { segs: c.clone() })).collect();
     let reversed = crate::build::closed_loft_reversed(&mut loops, ring && loft_shape::makes_ring(rails, shape))?;
@@ -7338,18 +7396,43 @@ mod imp {
         ends: [solidcore_ops::sweep::LoftEnd; 2],
         homogeneous_spacing: bool,
     ) -> Result<(Brep, Option<Vec<Vec<usize>>>)> {
+        lofted_with_ends_noted(sections, ends, homogeneous_spacing).map(|(sheet, _)| sheet)
+    }
+
+    /// The sheet that closes back onto its first section (#34056; `ends` both closed), and what the
+    /// user should know of its walls. It has one spacing, whatever the design asks for.
+    pub(super) fn lofted_closed(
+        sections: &[Vec<solidcraft_geom::bspline::CurveN<4>>],
+        ends: [solidcore_ops::sweep::LoftEnd; 2],
+    ) -> Result<(Lofted, Option<crate::LoftNote>)> {
+        lofted_with_ends_noted(sections, ends, false)
+    }
+
+    /// A sheet's record, and the curves each of its faces is skinned from where the kernel traced
+    /// them ([`lofted`]).
+    pub(super) type Lofted = (Brep, Option<Vec<Vec<usize>>>);
+
+    fn lofted_with_ends_noted(
+        sections: &[Vec<solidcraft_geom::bspline::CurveN<4>>],
+        ends: [solidcore_ops::sweep::LoftEnd; 2],
+        homogeneous_spacing: bool,
+    ) -> Result<(Lofted, Option<crate::LoftNote>)> {
         let (curves, _) = sheet_skin(sections);
-        let (body, sources) =
-            crate::watch::under_stop(|| solidcore_ops::sweep::loft_sheet_with_ends(&curves, ends, homogeneous_spacing)).map_err(|e| match e {
-                solidcore_ops::Error::Argument => invalid("surface loft: a section or an end refused"),
-                e => failed(format!("surface loft: {e}")),
-            })?;
+        let ((body, sources), found) =
+            crate::watch::under_stop(|| solidcore_ops::sweep::loft_sheet_with_ends_noted(&curves, ends, homogeneous_spacing)).map_err(
+                |e| match e {
+                    solidcore_ops::Error::Argument => invalid("surface loft: a section or an end refused"),
+                    // (stopped work is passed on as a stop, not read as a loft that can't be made)
+                    e if crate::body::ops_stopped(&e) => crate::body::ops_failure("surface loft", e),
+                    e => failed(format!("surface loft: {e}")),
+                },
+            )?;
         let (r, _) = body.to_record().map_err(|e| failed(format!("surface loft: {e}")))?;
         let check = SmBrep::from_record(&r, true).and_then(|b| b.check(CheckLevel::All)).map_err(sm("surface loft"))?;
         if !check.is_valid() {
             return Err(failed(format!("SMLib surface loft: SMLib's check refuses the result: {check}")));
         }
-        Ok((r, sources))
+        Ok(((r, sources), loft_shape::note(found)))
     }
 
     pub(super) fn lofted(
@@ -8902,7 +8985,7 @@ mod tests {
             let joins = [vec![false; sides], (0..circle.len()).map(|i| i > 0).collect()];
             let shape = LoftShape { homogeneous_spacing: true, steady_halves: true, ..LoftShape::default() };
             let secs = [(Plane::XY, outline), (Plane::XY.offset(40.0), circle)];
-            let sheet = loft_sheet_shaped(&secs, &joins, &[], crate::RailFit::Scale, true, &shape).unwrap();
+            let (sheet, _) = loft_sheet_shaped(&secs, &joins, &[], crate::RailFit::Scale, true, &shape).unwrap();
             let built = |rigor| {
                 crate::with_rigor(rigor, || {
                     validating(Validation::EachFeature, || {
@@ -9948,7 +10031,7 @@ mod tests {
                 let want = exact_vol(r0, r1, h, t);
                 let secs = [(plane(o), circle(r0)), (plane([o[0], o[1], o[2] + h]), circle(r1))];
                 let joins = [vec![false], vec![false]];
-                let sheet = match loft_sheet_shaped(&secs, &joins, &[], crate::RailFit::Scale, true, &LoftShape::default()) {
+                let sheet = match loft_sheet_shaped(&secs, &joins, &[], crate::RailFit::Scale, true, &LoftShape::default()).map(|(sheet, _)| sheet) {
                     Ok(s) => s,
                     Err(e) => {
                         failures.push(format!("{label}: loft failed: {e}"));

@@ -6374,6 +6374,17 @@ fn keep_rebuild_directions(before: &FeatureKind, after: &mut FeatureKind) {
     }
 }
 
+/// Whether `params`, which redefine the loft `before` by `command`, leave it closed without saying so
+/// (#34056): it is closed, and they have no `closed`. Asked by the edit and by its editing handles.
+pub(super) fn stays_closed(before: &FeatureKind, command: &str, params: &Value) -> bool {
+    let stored = match before {
+        FeatureKind::Loft { closed, .. } if command == "solid.loft" => *closed,
+        FeatureKind::SurfaceLoft { closed, .. } if command == "surface.loft" => *closed,
+        _ => false,
+    };
+    stored && params.as_object().is_some_and(|p| !p.contains_key("closed"))
+}
+
 /// A Match Surface saved before it took the side of a turned target (`turned_side`, #42459) goes
 /// on facing as it did, whatever a redefine changes: the steps after it were made on that side.
 fn keep_match_side(before: &FeatureKind, after: &mut FeatureKind) {
@@ -7008,6 +7019,12 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("omit_construction").or_insert_with(|| json!(omit_construction));
+    }
+    // A redefine that does not say `closed` keeps a closed loft closed (#34056).
+    if stays_closed(&old.kind, cid, &params)
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.insert("closed".into(), json!(true));
     }
     // A redefine that names no end continuity keeps the stored one (#20545): it does not depend on
     // the sections, so it carries over whatever they become.

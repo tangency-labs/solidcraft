@@ -1152,6 +1152,32 @@ fn an_edit_that_names_the_body_leaves_one_body_and_says_so() {
     crate::wait_for_kept_designs();
 }
 
+/// A refused edit that also names the body leaves the design as it was: the kept body, which takes
+/// the new name before the edit is tried, has its own back, wherever the history stands.
+#[test]
+fn a_refused_edit_leaves_a_kept_bodys_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plate.sc");
+    std::fs::write(&path, include_bytes!("../tests/fixtures/plate-chamfered-bore-0.67.0.sc")).unwrap();
+    for marker in [None, Some(1)] {
+        let mut s = Session::default();
+        s.execute("doc.open", &json!({"path": path})).unwrap();
+        if let Some(position) = marker {
+            s.execute("timeline.rollback", &json!({"position": position})).unwrap();
+        }
+        let before = serde_json::to_value(&*s.doc).unwrap();
+        let p = json!({"feature": "Box1", "command": "solid.box",
+            "params": {"length": "no_such_parameter * 2", "width": 40, "height": 10, "corner": [-20, -20, -10], "body_name": "Plate"}});
+        s.execute("timeline.redefine", &p).unwrap_err();
+        assert_eq!(serde_json::to_value(&*s.doc).unwrap(), before, "marker {marker:?}");
+        s.execute("timeline.rollback", &json!({"position": "end"})).unwrap();
+        let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+        assert_eq!(names, ["Body1"], "marker {marker:?}");
+        assert!((volume(&s, "Body1") - 15087.726).abs() < 1e-2, "as saved: {:?}", volumes(&s));
+    }
+    crate::wait_for_kept_designs();
+}
+
 /// An edit that cuts the hidden body in two hides both pieces: none stands in the kept body. Cut
 /// back, the piece that is gone does not fail the Remove feature.
 #[test]

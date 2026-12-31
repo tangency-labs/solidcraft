@@ -153,6 +153,40 @@ fn four_rails_take_square_ends() {
     assert!((v - want).abs() <= 1e-6 * want, "{v} against {want}");
 }
 
+/// A loft that closes back onto its first section (tangency-labs/solidcraft#34056) takes no rails,
+/// one or four: they run from the first section to the last, and nothing would guide the walls
+/// back. It is refused in those words, capped or not, not closed along no rail; one closed end
+/// beside another is refused too.
+#[test]
+fn a_closed_loft_along_rails_is_refused() {
+    use solidcore_ops::sweep::LoftEnd;
+    let up: Vec<Curve> = [[1.0, -1.0], [1.0, 1.0], [-1.0, 1.0], [-1.0, -1.0]]
+        .iter()
+        .map(|c| line([c[0], c[1], 0.0], [c[0], c[1], 20.0]))
+        .collect();
+    let sections = [section(1.0, 0.0), section(1.0, 10.0), section(1.0, 20.0)];
+    for rails in [&up[..1], &up[..]] {
+        for cap in [true, false] {
+            let how = RailLoft {
+                ends: [LoftEnd::Closed; 2],
+                cap,
+                ..RailLoft::new(1e-6)
+            };
+            let e = loft_rails(&sections, rails, &how).unwrap_err();
+            assert!(
+                matches!(&e, Error::Refused { reason, .. } if reason.contains("takes no guide rails")),
+                "{} rails, cap {cap}: {e:?}",
+                rails.len()
+            );
+        }
+        let how = RailLoft {
+            ends: [LoftEnd::Closed, LoftEnd::Free],
+            ..RailLoft::new(1e-6)
+        };
+        assert!(loft_rails(&sections, rails, &how).is_err());
+    }
+}
+
 /// Square ends along three rails that are not alike, on a circle of radius 10 carried a quarter
 /// turn round an axis 40 away: each rail runs 45° round the circle on the way, and one bulges
 /// out by 2 between the ends. The stations are started alike, as the rails guide them, so the

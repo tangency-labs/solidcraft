@@ -230,7 +230,8 @@ pub struct SkinStarts {
     /// The sections are spaced as before #33625, by the distances between their homogeneous
     /// control points, which moves a skin through arcs or conics with where it lies: for a
     /// caller that keeps the shape of a loft it made then. No effect where the sections are
-    /// spaced by their planes, nor through sections of plain (not rational) curves.
+    /// spaced by their planes, through sections of plain (not rational) curves, nor in a skin
+    /// that closes on itself ([`SkinEnd::Closed`]).
     pub homogeneous_spacing: bool,
 }
 
@@ -294,6 +295,10 @@ pub enum SkinEnd {
     /// default leave), cubic across the sections ([`skin_leaving`]); with every leave the
     /// default the skin is the free one.
     Leave(Leave),
+    /// No end: the skin closes back onto its first section, periodic across the sections
+    /// ([`crate::sweep::skin_closed`]). Both ends or neither: a closed end beside any other is
+    /// refused.
+    Closed,
 }
 
 /// The end tangents `ends` ask for of a skin whose sections lie on planes: `sections` each
@@ -330,7 +335,7 @@ pub(crate) fn end_tangents_of(
                 weight,
                 order,
             } => (weight, order, angle),
-            SkinEnd::Free | SkinEnd::Leave(_) => return Ok(None),
+            SkinEnd::Free | SkinEnd::Leave(_) | SkinEnd::Closed => return Ok(None),
         };
         let (centre, normal) = plane(at)?;
         let (other, _) = plane(beside)?;
@@ -584,7 +589,7 @@ pub(crate) fn open_end_tangents(
                 weight,
                 order,
             } => (weight, order, angle),
-            SkinEnd::Free | SkinEnd::Leave(_) => return Ok(None),
+            SkinEnd::Free | SkinEnd::Leave(_) | SkinEnd::Closed => return Ok(None),
         };
         let p_at = get_plane(&mut cache, at)?;
         let p_beside = get_plane(&mut cache, beside)?;
@@ -660,7 +665,7 @@ pub(crate) fn leaves_of(ends: [SkinEnd; 2]) -> Result<Option<[Leave; 2]>> {
         match end {
             SkinEnd::Leave(l) => *slot = l,
             SkinEnd::Free => {}
-            SkinEnd::Square { .. } | SkinEnd::Drafted { .. } => {
+            SkinEnd::Square { .. } | SkinEnd::Drafted { .. } | SkinEnd::Closed => {
                 return Err(SolidError::invalid_input(
                     "sweep::skin_ends::leaves_of",
                     "an end square to its section beside an end with an angle or strength",
@@ -834,19 +839,23 @@ pub(super) fn prepared(
         Some(p) if p.len() == cur.len() => p.to_vec(),
         Some(_) => return Err(bad("one skinning parameter for each section")),
         None if homogeneous_spacing => crate::nurbs::srf_adv::p4::homogeneous_params(cur)?,
-        None => {
-            if let Some(pts) = crate::nurbs::srf_adv::p4::skin_sample_grid(cur)? {
-                interp_params(&pts, ParamMethod::ChordLength, DataDir::U)?
-            } else {
-                let net: Vec<Vec<CPoint>> = cur.iter().map(|c| c.cpts().to_vec()).collect();
-                interp_params(&net, ParamMethod::ChordLength, DataDir::U)?
-            }
-        }
+        None => measured_params(cur)?,
     };
     if ts.len() != cur.len() {
         return Err(bad("one skinning parameter for each section"));
     }
     Ok(ts)
+}
+
+/// The chord-length parameters, from 0 to 1, of the compatible sections `cur`: by points on them
+/// where they are rational ([`crate::nurbs::srf_adv::p4::skin_sample_grid`]), by their control
+/// points where not, so where the sections lie does not change them (#33625).
+pub(crate) fn measured_params(cur: &[Curve]) -> Result<Vec<f64>> {
+    if let Some(pts) = crate::nurbs::srf_adv::p4::skin_sample_grid(cur)? {
+        return interp_params(&pts, ParamMethod::ChordLength, DataDir::U);
+    }
+    let net: Vec<Vec<CPoint>> = cur.iter().map(|c| c.cpts().to_vec()).collect();
+    interp_params(&net, ParamMethod::ChordLength, DataDir::U)
 }
 
 /// The skin through B-spline `cross_sections` whose first and last ends, as `ends` asks, leave

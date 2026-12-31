@@ -2507,6 +2507,15 @@ pub enum FeatureKind {
         /// change of curvature.
         #[serde(default = "loft_plain_continuity", skip_serializing_if = "loft_continuity_is_plain")]
         continuity: [Continuity; 2],
+        /// The loft closes back onto its first section (#34056): periodic across the sections,
+        /// smooth (curvature-continuous) through every one and the first again, with no ends, so
+        /// a solid loft is a ring (`format/pending/loft-closed.rs`). A wall that would run through itself,
+        /// between sections of very different size, is smooth to the tangent instead, and
+        /// refused where that one does too. Lofts saved before it are open. Closed, its
+        /// sections are always spaced by points on them, whatever `measured_spacing` says: no
+        /// closed loft was made before that spacing.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        closed: bool,
         /// Keep each section circle's start point where it was drawn from (Keep circle start
         /// points; `format/pending/loft-keep-circle-starts.rs`). Off, as lofts saved before it: a
         /// full circle after a full circle on a parallel section starts at the angle of the one
@@ -4686,6 +4695,15 @@ pub enum FeatureKind {
         /// lofted exactly whatever it says (#32025). A loft with a body's edges is always sampled.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sampled_sections: bool,
+        /// The loft closes back onto its first section (#34056): periodic across the sections,
+        /// smooth (curvature-continuous) through every one and the first again, with no ends, so
+        /// a solid loft is a ring (`format/pending/loft-closed.rs`). A wall that would run through itself,
+        /// between sections of very different size, is smooth to the tangent instead, and
+        /// refused where that one does too. Lofts saved before it are open. Closed, its
+        /// sections are always spaced by points on them, whatever `measured_spacing` says: no
+        /// closed loft was made before that spacing.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        closed: bool,
         /// The loft runs through every section but keeps only its part between these two
         /// sections (indices into `sections`, the first before the second): each wall cut back,
         /// exactly, to where those sections lie on it. `None`, as every surface loft saved before

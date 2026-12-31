@@ -1674,6 +1674,7 @@ pub(super) fn eval(
             leave,
             sampled_ends,
             sampled_sections,
+            closed: closed_loft,
             keep_between,
             rails_leaning,
             measured_spacing,
@@ -1684,6 +1685,7 @@ pub(super) fn eval(
             // How its sections are spaced (#33625): a loft saved before keeps the spacing it had.
             let homogeneous_spacing = !*measured_spacing;
             use kernel::Continuity::{G0, G1};
+            let asked_to_keep = keep_between.is_some();
             let keep_between = loft_keep_between(*keep_between, sections.len())?;
             // Kept between two sections: only where the walls are skinned through the sections
             // exactly, each section a line of its walls' surfaces.
@@ -1698,6 +1700,29 @@ pub(super) fn eval(
             let in_space = sections.iter().any(|s| section_in_space(st, s));
             let sketch_only = sections.iter().all(|s| s.body.is_none());
             let planar = !in_space && sketch_only;
+            // A closed loft (#34056) is solidcore's closed skin through planar sketch sections; it
+            // has no ends, so no end condition.
+            if *closed_loft {
+                if !planar {
+                    return Err(DocError::Invalid(super::loft_shape::CLOSED_NEEDS_PLANAR.into()));
+                }
+                // (a centerline is lofted along below, before the closed skin is asked for)
+                if centerline.is_some() {
+                    return Err(DocError::Invalid("not supported yet: a closed loft along a centerline".into()));
+                }
+                // (its walls run on past the last section, so two sections part it in two, the
+                // first and the last too: they are no whole loft here)
+                if asked_to_keep {
+                    return Err(DocError::Invalid(
+                        "not supported yet: keeping the part between two sections of a closed surface loft: keep the whole loft, or open it".into(),
+                    ));
+                }
+                if *continuity != [G0, G0] {
+                    return Err(DocError::Invalid(
+                        "a closed loft has no ends, so it takes no end continuity: set both ends to g0, or open the loft".into(),
+                    ));
+                }
+            }
             // Connectors and end angles (#16528) go where the plain loft does: planar sketch
             // sections, both ends g0.
             let leaving = crate::LoftEndLeave::any_set(leave);
@@ -1719,7 +1744,8 @@ pub(super) fn eval(
                 if !connectors.is_empty() && *continuity != [G0, G0] {
                     return Err(DocError::Invalid("not supported yet: loft connectors on a surface loft whose ends are above g0".into()));
                 }
-                if leaving && !rails.is_empty() {
+                // (a closed loft takes no rails at all, and the kernel says that)
+                if leaving && !rails.is_empty() && !*closed_loft {
                     return Err(DocError::Invalid(
                         "a loft that follows guide rails takes no end angle or strength: remove the rails, or set both ends back to angle 0 and strength 1"
                             .into(),
@@ -1938,15 +1964,20 @@ pub(super) fn eval(
                 let shaped: Vec<super::loft_shape::ShapeSection> =
                     sketches.iter().zip(&secs).map(|(ss, (_, chain))| super::loft_shape::ShapeSection { ss, segs: chain.as_slice() }).collect();
                 let shape = kernel::LoftShape {
+                    closed: *closed_loft,
                     homogeneous_spacing,
                     steady_halves: *steady_halves,
                     ..super::loft_shape::kernel_shape(connectors, leave, &shaped)?
                 };
                 // The pieces of one drawn curve are one curve for the loft (#17014); with `faced`
                 // off, each wall along its skinned surface's normal, as designs saved before it.
-                crate::eval::along_rails(doc, st, rails, f.component, start, &planes, |rails| {
+                let (body, note) = crate::eval::along_rails(doc, st, rails, f.component, start, &planes, |rails| {
                     Ok(kernel::loft_sheet_shaped(&secs, &joins, &rails, fit, *faced, &shape)?)
-                })?
+                })?;
+                if let Some(note) = note {
+                    append_warning(warning, note.words().into());
+                }
+                body
             };
             let body = planar_loft_kept_between(body, keep_between, &secs)?;
             // Each wall named by the section curves it runs between, as a loft's sides are.

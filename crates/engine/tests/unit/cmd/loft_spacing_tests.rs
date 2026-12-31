@@ -307,6 +307,73 @@ fn a_loft_saved_by_0_69_0_keeps_its_shape_rounded_mirrored_patterned_and_configu
     }
 }
 
+/// #34056: a loft saved by 0.69.0, before a loft could close, says nothing of it and stays open:
+/// what that release made of it, solid and sheet. `Circles angled` alone came out differently, by
+/// its end angle ([`ANGLED`]) and not by its being open: it is kept as saved, and Undo shows it
+/// rebuilt, the others as they were.
+#[test]
+fn lofts_saved_by_0_69_0_stay_open() {
+    let (mut s, said) = opened();
+    assert!(said.contains(&format!("{ANGLED} came out differently")), "{said}");
+    assert_eq!(said.matches("differently").count(), 1, "no other body is named: {said}");
+    for (body, saved, _) in SAVED {
+        let kind = &s.doc.find_feature(&format!("{body} loft")).unwrap().kind;
+        assert!(matches!(kind, FeatureKind::Loft { closed: false, .. } | FeatureKind::SurfaceLoft { closed: false, .. }), "{body}");
+        assert!(serde_json::to_value(kind).unwrap().get("closed").is_none(), "{body}: saved again as it was");
+        close(size(&mut s, body), saved, body);
+    }
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.kept_as_saved().is_empty());
+    let got = size(&mut s, ANGLED);
+    assert!((got - ANGLED_REBUILT[0]).abs() < 0.01, "rebuilt: {got}, not {}", ANGLED_REBUILT[0]);
+    for (body, saved, _) in SAVED.into_iter().filter(|(body, ..)| *body != ANGLED) {
+        close(size(&mut s, body), saved, body);
+    }
+}
+
+/// #34056: a closed loft is spaced by points on its sections whatever its mark says, as none was
+/// made before that spacing: a loft saved without the mark and then closed is the new closed loft.
+/// Circles and squares in turn round a ring, about the origin and moved by (300, -200, 1000): one
+/// volume (measured the old way the moved ring's steps are unequal). Opened again, the loft without
+/// the mark still has none.
+#[test]
+fn a_closed_loft_is_spaced_alike_with_and_without_the_mark() {
+    let mut s = crate::session();
+    let mut volumes = Vec::new();
+    for (n, [x, y, z]) in [("Near", [0.0, 0.0, 0.0]), ("Far", [300.0, -200.0, 1000.0])] {
+        for (i, [c, d]) in [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]].into_iter().enumerate() {
+            // The section's own x points out of the ring, its y up.
+            let plane = json!({"origin": [x + 50.0 * c, y + 50.0 * d, z], "x_dir": [c, d, 0], "y_dir": [0, 0, 1]});
+            run(&mut s, "sketch.create", json!({"name": format!("{n}{i}"), "plane": plane}));
+            if i % 2 == 0 {
+                run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+            } else {
+                run(&mut s, "sketch.line", json!({"points": [[5, 0], [0, 5], [-5, 0], [0, -5]], "closed": true}));
+            }
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        let sections: Vec<Value> = (0..4).map(|i| json!({"sketch": format!("{n}{i}")})).collect();
+        run(&mut s, "solid.loft", json!({"sections": sections, "closed": true, "operation": "new", "body_name": n, "name": format!("{n} loft")}));
+        volumes.push(size(&mut s, n));
+    }
+    let [near, far] = volumes[..] else { panic!("{volumes:?}") };
+    assert!((near - far).abs() < 1e-8 * near, "{near} near, {far} far");
+
+    // The same design with the mark taken off both, as an older loft closed by an edit has it.
+    let mut doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    for loft in ["Near loft", "Far loft"] {
+        let id = doc.find_feature(loft).unwrap().id;
+        let FeatureKind::Loft { measured_spacing, closed, .. } = &mut doc.feature_mut(id).unwrap().kind else { panic!("{loft}") };
+        assert!(*closed && std::mem::replace(measured_spacing, false), "{loft} was saved closed, with its mark");
+    }
+    let mut old = Session::new(doc);
+    for (body, want) in [("Near", near), ("Far", far)] {
+        assert!(!measured(&old, &format!("{body} loft")));
+        let v = size(&mut old, body);
+        assert!((v - want).abs() < 1e-12 * want, "{body}: {v} without the mark, {want} with it");
+    }
+}
+
 /// A surface loft with a connector through arcs drawn in 3D sketches (#34055) is spaced as the loft
 /// without one: a new one has the same shape moved by (300, -200, 1000), and one that was saved
 /// with the old spacing keeps that, whose shape depends on where the loft lies (the middle arc is

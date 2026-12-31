@@ -175,7 +175,8 @@ pub static COMMANDS: &[CommandSpec] = &[
             "connectors?: [[{curve: id, at: 0…1}, …]] (at most 64, each one point on every section in order, on a curve of that section's sketch at the fraction of the curve's own parameter: the walls join these points; the vertices between pair as without them; not on sections with holes, an apex or a centerline); ",
             "leave?: [null | {angle?: degrees within 85 either way (default 0, positive turns outwards), strength?: above 0 and below 3 (default 1)}, same for the last section] (how the loft leaves its first section and arrives at its last against the loft without it; not with rails, an apex or a centerline); ",
             "keep_circle_starts?: bool (default false: a section that is one full circle, after a full circle on a parallel section, starts at the angle the circle before starts at, so where a circle was drawn from does not twist the walls; true keeps each circle's start where it was drawn from, so a ruled loft between circles drawn a quarter turn apart is a hyperboloid); ",
-            "continuity?: [g0|g1|g2|g3, g0|g1|g2|g3] (each end, default g0: how smoothly the loft meets the straight extrusion of its first and last section, square to the section's plane, such as the walls of a body extruded from it — g0 only passes through the section, g1 tangent, g2 curvature, g3 the change of curvature; with rails the end leaves square and the loft follows the rails from there; not with an apex, a centerline, connectors or an end angle or strength); ",
+            "continuity?: [g0|g1|g2|g3, g0|g1|g2|g3] (each end, default g0: how smoothly the loft meets the straight extrusion of its first and last section, square to the section's plane, such as the walls of a body extruded from it — g0 only passes through the section, g1 tangent, g2 curvature, g3 the change of curvature; with rails the end leaves square and the loft follows the rails from there; not with closed, an apex, a centerline, connectors or an end angle or strength); ",
+            "closed?: bool (default false: true closes the loft back onto its first section, smooth through every section and the first again, with no ends, so through closed sections it is a ring; where such walls would run through each other between very different sections they are smooth to the tangent only and the feature's warning says so, or the loft is refused; three sections or more; not with rails, one or several, a centerline, an apex, connectors, leave or ends above g0; keep_circle_starts does nothing on it, and the feature's warning says so); ",
             "operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), touching?, keep_removed?: bool (as solid.extrude's), targets? (Join excludes hidden bodies from automatic targets; explicit targets or participants may include them)",
             feature_common_doc!(all_bodies_touched),
         )),
@@ -11514,7 +11515,8 @@ pub(crate) fn loft_shape_params(p: &Value, cmd: &str, count: usize) -> Result<(V
 /// give it. With `edited`, the loft those parameters redefine, it is spaced as that one stays
 /// ([`super::edit::keep_loft_spacing`]), the connectors they leave as they were are taken as the
 /// edit takes them, and a surface loft keeps whether it builds construction curves when the
-/// parameters leave that out ([`super::edit::keep_edited_omit_construction`]). Nothing in `s` changes.
+/// parameters leave that out ([`super::edit::keep_edited_omit_construction`]). A closed loft stays
+/// closed where they do not say ([`super::edit::stays_closed`]). Nothing in `s` changes.
 pub(crate) fn loft_handles(
     s: &Session,
     command: &str,
@@ -11522,13 +11524,22 @@ pub(crate) fn loft_handles(
     edited: Option<&str>,
     at: Option<&solidcraft_doc::LoftHandleAt>,
 ) -> Result<solidcraft_doc::LoftHandles> {
+    // (the feature the edit itself finds, of the active component first: `timeline.redefine`)
+    let old = edited.and_then(|name| s.doc.resolve_feature_name_in(name, s.active_component).ok());
+    let mut given = params.clone();
+    if old.is_some_and(|old| super::edit::stays_closed(&old.kind, command, params))
+        && let Some(given) = given.as_object_mut()
+    {
+        given.insert("closed".into(), json!(true));
+    }
+    let params = &given;
     let mut scratch = s.scratch();
     let mut kind = match command {
         "solid.loft" => loft_kind(&mut scratch, params)?,
         "surface.loft" => super::surface::surface_loft_kind(&mut scratch, params)?,
         _ => return Err(EngineError::Other("loft handles are for solid.loft or surface.loft".into())),
     };
-    if let Some(old) = edited.and_then(|name| s.doc.find_feature(name)) {
+    if let Some(old) = old {
         super::edit::keep_loft_spacing(&old.kind, &mut kind);
         super::edit::keep_connectors_nearest_for_the_same_points(&old.kind, &mut kind);
         super::edit::keep_edited_omit_construction(&old.kind, params, &mut kind);
@@ -11775,6 +11786,7 @@ pub(super) fn loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKind> {
     }
     let (connectors, leave) = loft_shape_params(p, cmd, sections.len())?;
     let continuity = loft_continuity_param(p, cmd)?;
+    let closed = loft_closed_param(p, cmd)?;
     let keep_circle_starts = match p.get("keep_circle_starts") {
         None | Some(Value::Null) => false,
         Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`keep_circle_starts` must be true or false"))?,
@@ -11790,11 +11802,22 @@ pub(super) fn loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKind> {
         connectors,
         leave,
         continuity,
+        closed,
         keep_circle_starts,
         rails_leaning: false,
         measured_spacing: true,
         measured_ends: true,
     })
+}
+
+/// A loft's `closed` (#34056): whether it closes back onto its first section. What it may not go
+/// with (rails, an apex, end conditions, fewer than three sections) the design's evaluation and
+/// the kernel refuse, by name.
+pub(crate) fn loft_closed_param(p: &Value, cmd: &str) -> Result<bool> {
+    match p.get("closed") {
+        None | Some(Value::Null) => Ok(false),
+        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`closed` must be true or false")),
+    }
 }
 
 /// The curve ids of a centerline belong to one sketch, unlike a guide rail's.

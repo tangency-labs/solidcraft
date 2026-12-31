@@ -245,7 +245,7 @@ pub struct RailLoftOptions {
     /// ([`crate::sweep::skin_ends`]): free, the skin through the wires as it runs; square (or
     /// drafted) to a planar section, conditioned on the skin through the sections and the
     /// stations, so the guided edges are certified against the rails with the ends' bend in
-    /// the first and last spans.
+    /// the first and last spans. [`SkinEnd::Closed`] is refused: rails guide no way back.
     pub ends: [SkinEnd; 2],
     /// Whether stations warped along three or more rails lean where their guided points lie
     /// across the loft's direction, as they did before that was mended (the walls beside such a
@@ -1409,6 +1409,17 @@ fn check_distinct_anchors(anchors: &[Vec<Anchor>], size: f64) -> Result<()> {
     Ok(())
 }
 
+/// Rejects a skin along rails that closes back onto its first section ([`SkinEnd::Closed`]): the
+/// rails run from the first section to the last, so nothing would guide the walls back.
+fn refuse_closed_ends(opts: &RailLoftOptions) -> Result<()> {
+    if opts.ends.contains(&SkinEnd::Closed) {
+        return Err(invalid(
+            "a loft that closes back onto its first section takes no guide rails",
+        ));
+    }
+    Ok(())
+}
+
 /// The loft's sections as plain curves and the construction of its stations.
 struct Loft<'a> {
     sections: Vec<Vec<(Plain, NurbCurve)>>,
@@ -1451,6 +1462,7 @@ impl<'a> Loft<'a> {
         if !(1..=3).contains(&opts.degree) {
             return Err(invalid("a loft's skin degree is 1 to 3"));
         }
+        refuse_closed_ends(opts)?;
         for source in sources {
             check_section_curves(&source.curves)?;
         }
@@ -2216,6 +2228,7 @@ pub fn sweep_two_rails(
     if !(1..=3).contains(&opts.degree) {
         return Err(invalid("a sweep's skin degree is 1 to 3"));
     }
+    refuse_closed_ends(opts)?;
     if opts.closed || opts.cap {
         return Err(unsupported(
             "a closed or capped two-rail sweep: two-rail sweeps take open profiles",

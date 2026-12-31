@@ -942,7 +942,7 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         joins: &[bool],
         shape: &solidcraft_kernel_api::op_values::LoftShape,
     ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
-        Self::held(crate::held_kernel::bypassed(|| crate::loft_regions_shaped(sections, joins, shape)))
+        Self::held(crate::held_kernel::bypassed(|| crate::loft_regions_shaped(sections, joins, shape).map(|(body, _)| body)))
     }
 
     fn loft_sheet_shaped(
@@ -954,7 +954,7 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         faced: bool,
         shape: &solidcraft_kernel_api::op_values::LoftShape,
     ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
-        Self::held(crate::held_kernel::bypassed(|| crate::loft_sheet_shaped(sections, joins, rails, fit, faced, shape)))
+        Self::held(crate::held_kernel::bypassed(|| crate::loft_sheet_shaped(sections, joins, rails, fit, faced, shape).map(|(body, _)| body)))
     }
 
     fn loft_sheet_square_ends(

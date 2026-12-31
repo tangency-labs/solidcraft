@@ -76,6 +76,7 @@ pub struct RailLoft {
     /// [`super::loft_with_ends`] takes them: both [`LoftEnd::Free`], the railed loft as it
     /// runs; square or drafted to a planar section, conditioned on the skin through the
     /// sections and the stations, the guided edges still certified within `tolerance`.
+    /// [`LoftEnd::Closed`] is refused: the rails guide no way back to the first section.
     pub ends: [LoftEnd; 2],
     /// Whether stations warped along three or more rails lean, as in lofts made before that was
     /// mended ([`RailLoftOptions::leaning_warp`]).

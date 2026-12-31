@@ -3648,7 +3648,8 @@ mod imp {
     /// its first section and arrives at its last, in the order the sections are given here
     /// (#16528); both at their default, it is the loft without them. `connected` says the
     /// sections' starts are a connector's points: the skin keeps them ([`loft_through`]).
-    /// `options` as [`loft_through`] takes them.
+    /// `options` as [`loft_through`] takes them; a closed loft has none of them ([`loft_closed`]).
+    /// With it, what the user should know of a closed loft's walls.
     pub(crate) fn loft_joined(
         sections: &[(Plane, Vec<Piece>)],
         first: usize,
@@ -3656,9 +3657,43 @@ mod imp {
         ends: [solidcore_ops::sweep::LoftEnd; 2],
         connected: bool,
         options: solidcore_ops::sweep::LoftOptions,
-    ) -> Result<Body> {
+    ) -> Result<(Body, Option<crate::LoftNote>)> {
         let (curves, degree) = joined_skin(sections)?;
-        loft_through(sections, first, &curves, degree, (leaves, ends), connected, matched_turns(options))
+        if ends == [solidcore_ops::sweep::LoftEnd::Closed; 2] {
+            return loft_closed(sections, first, &curves);
+        }
+        loft_through(sections, first, &curves, degree, (leaves, ends), connected, matched_turns(options)).map(|body| (body, None))
+    }
+
+    /// The loft through `sections` (skinned through `curves`, as [`loft_joined`] takes them) that
+    /// closes back onto its first (#34056), and what the user should know of its walls. It has one
+    /// spacing, by points on the sections, whatever the design asks for. Turned sections keep the
+    /// starts they were matched with, as in an open loft ([`matched_turns`]); the last is joined to
+    /// the first where that leaves the two.
+    fn loft_closed(sections: &[(Plane, Vec<Piece>)], first: usize, curves: &[Vec<Curve>]) -> Result<(Body, Option<crate::LoftNote>)> {
+        let ends = [solidcore_ops::sweep::LoftEnd::Closed; 2];
+        let (made, found) =
+            crate::watch::under_stop(|| solidcore_ops::sweep::loft_with_ends_noted(curves, true, ends, false, true)).map_err(ends_failed)?;
+        Ok((ended_body(&made, sections, first)?, crate::loft_shape::note(found)))
+    }
+
+    /// Why solidcore made no loft with end conditions or closed.
+    fn ends_failed(e: solidcore_ops::Error) -> LoftFailed {
+        let cross = solidcore_ops::sweep::is_walls_cross(&e);
+        let said = match e {
+            solidcore_ops::Error::Argument => KernelError::Invalid("loft: a section or an end refused".into()),
+            // (stopped work is passed on as a stop, not read as a loft that can't be made)
+            e if crate::body::ops_stopped(&e) => crate::body::ops_failure("loft", e),
+            e => KernelError::Failed(format!("loft: {e}")),
+        };
+        LoftFailed::of(cross, said)
+    }
+
+    /// solidcore's loft with end conditions or closed, `made`, with the roles and history its faces
+    /// have ([`loft_roles`]).
+    fn ended_body(made: &solidcore_ops::Body, sections: &[(Plane, Vec<Piece>)], first: usize) -> Result<Body> {
+        let (record, _) = made.to_record().map_err(|e| KernelError::Failed(format!("loft: {e}")))?;
+        loft_roles(body_from_record(&record, "loft")?, sections, first)
     }
 
     /// `options` for sections matched here: one whose plane turns from the one before keeps the
@@ -3907,17 +3942,9 @@ mod imp {
         options: solidcore_ops::sweep::LoftOptions,
     ) -> std::result::Result<Body, LoftFailed> {
         if ends != [solidcore_ops::sweep::LoftEnd::Free; 2] {
-            let made =
-                crate::watch::under_stop(|| solidcore_ops::sweep::loft_with_ends(curves, true, ends, options.homogeneous_spacing)).map_err(|e| {
-                    let cross = solidcore_ops::sweep::is_walls_cross(&e);
-                    let said = match e {
-                        solidcore_ops::Error::Argument => KernelError::Invalid("loft: a section or an end refused".into()),
-                        e => KernelError::Failed(format!("loft: {e}")),
-                    };
-                    LoftFailed::of(cross, said)
-                })?;
-            let (record, _) = made.to_record().map_err(|e| KernelError::Failed(format!("loft: {e}")))?;
-            return Ok(loft_roles(body_from_record(&record, "loft")?, sections, first)?);
+            let made = crate::watch::under_stop(|| solidcore_ops::sweep::loft_with_ends(curves, true, ends, options.homogeneous_spacing))
+                .map_err(ends_failed)?;
+            return Ok(ended_body(&made, sections, first)?);
         }
         if !connected && leaves.iter().all(solidcore_ops::sweep::LoftLeave::is_default) {
             let brep = Brep::loft_with(curves, degree, true, options).map_err(|e| {

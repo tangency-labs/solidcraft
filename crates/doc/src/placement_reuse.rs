@@ -811,6 +811,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             connectors: _,
             leave: _,
             continuity: _,
+            closed: _,
             keep_circle_starts: _,
             rails_leaning: _,
             measured_spacing: _,

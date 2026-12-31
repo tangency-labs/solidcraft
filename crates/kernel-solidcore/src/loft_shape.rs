@@ -12,7 +12,7 @@
 //! to the plane, `g2` with no bend across the section, `g3` with no change of that bend
 //! (solidcore's square ends, `solidcore_ops::sweep::LoftEnd::Square`).
 
-use solidcore_ops::sweep::{LoftEnd as OpsEnd, LoftLeave as OpsLeave, LoftPointRefusal, LoftSectionPoint, LoftShownConnector};
+use solidcore_ops::sweep::{LoftEnd as OpsEnd, LoftLeave as OpsLeave, LoftPointRefusal, LoftSectionPoint, LoftShownConnector, LoftWallsFound};
 
 use crate::continuity_order::{Construction, Continuity};
 
@@ -20,7 +20,17 @@ use solidcore_record::{Plane, Seg2, Vec2, Vec3};
 
 use crate::{KernelError, Result};
 
-pub use solidcraft_kernel_api::op_values::{LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown};
+pub use solidcraft_kernel_api::op_values::{LoftEndFrame, LoftLeave, LoftNote, LoftPoint, LoftShape, LoftShown};
+
+/// What solidcore found of a closed loft's walls, as the app says it; `None` for nothing to say.
+pub(crate) fn note(found: LoftWallsFound) -> Option<LoftNote> {
+    match found {
+        LoftWallsFound::Nothing => None,
+        LoftWallsFound::MadeAgain => Some(LoftNote::MadeAgain),
+        LoftWallsFound::Unconfirmed => Some(LoftNote::Unconfirmed),
+        LoftWallsFound::Unchecked => Some(LoftNote::Unchecked),
+    }
+}
 
 /// An end as solidcore takes it: the angle in radians. The one place degrees become radians.
 fn leave_ops(leave: LoftLeave) -> OpsLeave {
@@ -33,6 +43,18 @@ fn leave_ops(leave: LoftLeave) -> OpsLeave {
 /// speed. Refused past `g3`, and beside an end angle or strength or connectors, which measure
 /// against the free loft.
 pub(crate) fn ends(shape: &LoftShape, reversed: bool) -> Result<[OpsEnd; 2]> {
+    // A closed loft has no ends (#34056): solidcore's closed skin, both ways round alike.
+    if shape.closed {
+        if !shape.free_ends() || !shape.leaves_default() {
+            return Err(KernelError::Invalid(
+                "a closed loft has no ends, so it takes no end continuity, angle or strength: set both ends to g0, angle 0 and strength 1, or open the loft".into(),
+            ));
+        }
+        if !shape.connectors.is_empty() {
+            return Err(KernelError::Invalid("not supported yet: loft connectors on a closed loft".into()));
+        }
+        return Ok([OpsEnd::Closed; 2]);
+    }
     let mut ends = [OpsEnd::Free; 2];
     for ((end, g), angle) in ends.iter_mut().zip(shape.continuity).zip(shape.draft) {
         let g = crate::continuity_order::built_by(g, Construction::LoftEnds)?;
@@ -86,8 +108,12 @@ pub(crate) fn refuse_leave_with_rails(shape: &LoftShape, rails: usize) -> Result
 }
 
 /// The refusal of end angles and strengths on a loft that follows guide rails: the rails set how
-/// the loft leaves its sections.
+/// the loft leaves its sections. First, of a closed loft along any number of rails, whatever ends
+/// it is given ([`ends`] refuses those without rails).
 pub(crate) fn refuse_angle_with_rails(shape: &LoftShape, rails: usize) -> Result<()> {
+    if rails > 0 && shape.closed {
+        return Err(KernelError::Invalid("not supported yet: a closed loft that follows guide rails: remove the rails, or open the loft".into()));
+    }
     if rails > 0 && !shape.leaves_default() {
         return Err(KernelError::Invalid(
             "a loft that follows guide rails takes no end angle or strength: remove the rails, or set both ends back to angle 0 and strength 1"
@@ -316,9 +342,10 @@ pub fn profile_curve_fraction(pieces: &[Seg2], point: Vec2, hint: Option<usize>)
 }
 
 /// Whether closed sections all in one plane bound the flat sheet between them (#33031) in a surface
-/// loft along `rails` with `shape`: nothing draws it off the plane.
+/// loft along `rails` with `shape`: nothing draws it off the plane, and it is not `closed`. From the
+/// last section back to the first a closed loft would cover the same ring a second time.
 pub(crate) fn makes_ring(rails: &[Vec<Vec3>], shape: &LoftShape) -> bool {
-    rails.is_empty() && shape.leaves_default() && shape.free_ends()
+    rails.is_empty() && !shape.closed && shape.leaves_default() && shape.free_ends()
 }
 
 /// The points the skin of the loft through `sections` (plane and segments, in the order given;

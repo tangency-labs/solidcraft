@@ -1180,6 +1180,14 @@ pub struct SurfaceLoftParams {
     /// points, open or closed, and may round its sections' corners.
     #[serde(default)]
     pub sampled_sections: Option<bool>,
+    /// True closes the loft back onto its first section, smooth through every section and the
+    /// first again, with no ends: a solid loft through closed sections is a ring. Where the walls
+    /// would run through each other between very different sections they are smooth to the tangent
+    /// only, and the feature's warning says so. Needs three sections or more, not all in one plane.
+    /// Use it without rails, a centerline, an apex, connectors, an end angle or strength, or ends
+    /// above g0. Default: false.
+    #[serde(default)]
+    pub closed: Option<bool>,
     /// A result whose shells close stays a surface body, which Stitch makes a solid. Default:
     /// true. False makes a solid of it, as features saved before it keep.
     #[serde(default)]
@@ -1193,8 +1201,8 @@ pub struct SurfaceLoftParams {
     /// Two section indices, counted from 0 in `sections` order, the first before the second:
     /// the loft still runs through every section, shaped by all of them, but keeps only its
     /// part between these two, each wall cut back exactly to where they lie on it. Refused
-    /// where the sections are blended through sampled points, and with a centerline. Default: the
-    /// whole loft.
+    /// where the sections are blended through sampled points, on a `closed` loft, and with a
+    /// centerline. Default: the whole loft.
     #[serde(default)]
     pub keep_between: Option<[usize; 2]>,
     #[serde(flatten, deserialize_with = "feature_common")]
@@ -1424,6 +1432,14 @@ pub struct SolidLoftParams {
     #[serde(default, deserialize_with = "loft_continuity", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "loft_continuity_schema")]
     pub continuity: Option<Value>,
+    /// True closes the loft back onto its first section, smooth through every section and the
+    /// first again, with no ends: a solid loft through closed sections is a ring. Where the walls
+    /// would run through each other between very different sections they are smooth to the tangent
+    /// only, and the feature's warning says so. Needs three sections or more. Use it without rails,
+    /// a centerline, an apex, connectors, an end angle or strength, or ends above g0. On it
+    /// `keep_circle_starts` does nothing, and the feature's warning says so. Default: false.
+    #[serde(default)]
+    pub closed: Option<bool>,
     /// How the loft combines with bodies. Defaults to a new body.
     #[serde(default)]
     pub operation: Option<OperationParam>,
