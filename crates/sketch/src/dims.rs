@@ -435,9 +435,7 @@ pub fn angle_labels(sk: &Sketch) -> Vec<AngleLabel> {
         .iter()
         .filter_map(|c| {
             let (text, (ends, vertex)) = (c.text?, angle_ends(sk, &c.kind)?);
-            let [a0, a1, b0, b1] = ends;
-            let on = |p: Vec2, q: Vec2| cad_geom::polyline::point_segment_distance(vertex, p, q) <= 1e-6 * p.dist(q);
-            (!on(a0, a1) && !on(b0, b1)).then(|| AngleLabel { id: c.id.clone(), ends, at: vertex + text })
+            (!cad_geom::dimension::crosses_on_a_line(vertex, ends)).then(|| AngleLabel { id: c.id.clone(), ends, at: vertex + text })
         })
         .collect()
 }
@@ -451,9 +449,7 @@ pub fn keep_angle_labels(sk: &mut Sketch, labels: &[AngleLabel]) {
         if ends == label.ends {
             continue;
         }
-        let moves = ends.iter().zip(&label.ends).map(|(now, was)| *now - *was);
-        let Some(moved) = moves.min_by(|p, q| p.len().total_cmp(&q.len())) else { continue };
-        let text = label.at + moved - vertex;
+        let text = cad_geom::dimension::label_beside(label.at, label.ends, ends) - vertex;
         if let Some(c) = sk.constraints.get_mut(i)
             && text.is_finite()
             && text.x.abs() < 1e9
