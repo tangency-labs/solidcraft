@@ -64,7 +64,9 @@ component, and **Paste New** creates an independent copy. Move an occurrence wit
 triad, then **Capture Position** to keep it or **Revert** to put it back. **Capture Position**
 also saves every joint's current values, and **Revert Position** puts the joints back to them,
 clamped to their limits, together with the parts, as one undo step. SolidCraft asks before the
-next command if a move wasn't captured. **Ground** fixes an occurrence in place, and
+next command if a move wasn't captured. Editing a **Capture Position** in the History shows the
+move triad on the part again. When the feature moves several parts, **Handles on** chooses which
+one; a part that joints hold has no triad, because its joints place it. **Ground** fixes an occurrence in place, and
 **Unground** (the same row of **Placement** in the browser's context menu) frees it again.
 A joint solve that moves a part drops the part's move not captured, so the part is shown where
 its joints put it; an exploded view stays shown.
@@ -139,6 +141,8 @@ of another part that it faces and overlaps lands flush on it: both faces light u
 on until the two lie in one plane. The **Snap** rows in the mode's options panel turn Centers,
 Middles, Corners, Axes and Faces on or off.
 
+To choose between Move/Copy, Align and a joint, see [Move/Copy, Align or a joint?](features.md#movecopy-align-or-a-joint).
+
 **Align on the Assemble Mode tab.** **Align** opens the Align dialog for components, ready for
 From: pick a flat face on the part to move, then a flat face on another part, and the part holding
 the first face is the one that moves. It turns and moves so the first face lies flush on the
@@ -197,8 +201,8 @@ worked out once, when the move is made.
 Paste New copies nested component definitions, sketches, feature histories and generated
 dimension parameters. Repeated child instances remain shared within the new copy. Materials,
 appearances and wholly internal joints/motion records receive copied references. The copy has its
-own annotation planes, datums, tolerance frames and notes. Dimensions on an annotation plane stay
-with the original. Design-wide user parameters remain shared; retained external links, omitted
+own annotation planes, dimensions, datums, tolerance frames and notes. A dimension to something
+outside the component stays with the original. Design-wide user parameters remain shared; retained external links, omitted
 cross-boundary motion records and annotations that stay are reported. Unsupported destructive links refuse the entire copy. See
 [individual-instance and copy details](https://github.com/tangency-labs/solidcraft/blob/main/docs/occurrence-workflows.md).
 
@@ -384,7 +388,19 @@ Combine takes both bodies, a screw sits in its tapped hole, or the pair was decl
 
 **Reviewing clashes over time.** An assembly is checked many times while it is being designed. The
 design can keep what you decided about each clash, so the next check only has to show what is
-different. There is no window for this yet; it works from commands, scripts and agents.
+different. In the Interference window, select a pair in the list, give a short reason and choose:
+
+- **Accept**: the two are meant to meet, such as a press fit. This needs a reason.
+- **To fix**: this one has to change.
+- **Open**: not settled yet.
+
+**Save check** saves what the check of the whole design found, for later checks to compare with.
+From the first decision or saved check on, the list is grouped by what became of each pair, and
+accepted pairs are folded away. A changed pair says what changed and what was decided before, such as
+*Moved by 5.00 mm · Accepted: press fit*. **Unmark** takes an accepted pair's decision out again.
+Every decision and every saved check is one undo step.
+
+The same works from commands, scripts and agents:
 
 ```json
 {"command": "assembly.clash_review.set", "params": {"a": "Clash", "b": "Plate", "state": "accepted", "reason": "press fit"}}
@@ -392,11 +408,12 @@ different. There is no window for this yet; it works from commands, scripts and 
 {"command": "inspect.clearance", "params": {"review": true}}
 ```
 
-`set` decides on a pair: `accepted` (the two are meant to meet), `to_fix` or `open`. Accepted is the
-same as **Mark intended**, so contacts marked before are accepted ones. As there, each side is a body
-or an occurrence, which means every body in it; a decision for the two bodies counts over one for an
-occurrence they are in. `save_check` checks the whole design and saves what it finds. With
-`review: true` the check says of each pair what became of it since:
+`set` decides on a pair: `accepted`, `to_fix` or `open`. Contacts marked as intended before are
+accepted ones. Each side is a body or an occurrence, which means every body in it; a decision for
+the two bodies counts over one for an occurrence they are in. `save_check` checks the whole design
+and saves what it finds, with the settings it ran with. `inspect.clearance` with `review: true` then
+says of each pair what became of it since. Settings you leave out, or give as `null`, are the saved
+check's, so that both look for the same; only `skip_within: null` means that no pair is skipped.
 
 | State | Meaning |
 |---|---|
@@ -686,8 +703,8 @@ including both bodies' tessellation tolerances when their triangles were used. P
 already touching at `from`, such as parts joined face to face or a door resting on its frame, are
 listed in `touching_at_start` and stop the sweep only once they pass into each other, deeper than
 they start. Of those, a part that only turns about its own axis of revolution, such as a shaft in
-its bearing, stands as it started: it is not measured, and the pair is listed in
-`turning_in_place`. A pair of bodies declared intended, for the session (`inspect.interference`'s
+its bearing, or a ball that only turns about its centre, stands as it started: it is not measured,
+and the pair is listed in `turning_in_place`. A pair of bodies declared intended, for the session (`inspect.interference`'s
 `exclude_pairs` with a reason) or saved in the design (`assembly.intended_contact.add`), such as a
 bolt threaded into a horn of another part, never stops it: only those two bodies are left out, and
 the pair is listed in `intended` with its reason. The sweep runs on a copy (closed loops follow, contact sets don't stop it) and
@@ -1347,6 +1364,8 @@ it never treats display-mesh volume drift as material removal.
 
 One **Invert alignment** checkbox reverses the relative secondary orientation. The authored **Angle**
 expression, component **Flip**, motion values, limits and degrees of freedom keep their meaning.
+The **+90°** button under **Angle** turns it a quarter turn further: a plain angle stays under a
+full turn, and an expression gains `+ 90 deg`.
 After choosing the primary origins, picking and highlighting continue on the solved placement.
 An incomplete or invalid secondary input keeps the last valid pose while explaining the error.
 Once its counterpart is confirmed, hovering a valid reference previews that candidate

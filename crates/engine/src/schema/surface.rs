@@ -7,8 +7,7 @@
 //! The handlers read their parameters from the raw JSON, so each key here reads as its handler
 //! reads it and fails with the handler's message. Whether a body or a face exists, and whether a
 //! value evaluates and fits the surface, stay the handlers' to check. Where a handler ignores a
-//! key of the wrong type (a `chain` that isn't true or false, an item of `faces` that isn't a
-//! point, which the handlers skip), the contract refuses it.
+//! key of the wrong type (a `chain` that isn't true or false), the contract refuses it.
 
 use std::borrow::Cow;
 
@@ -49,8 +48,8 @@ fn body_name<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
 }
 
 /// Points on faces of one body, at most 10 000: the faces Unstitch takes out, Reverse Normal turns
-/// over or Fair Surface fairs. The handlers skip an item that isn't a point, and read `faces`
-/// that isn't a list as none; the contract refuses both.
+/// over or Fair Surface fairs. An item that isn't a point, or `faces` that isn't a list, is
+/// refused.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FacePoints(pub Vec<Value>);
 
@@ -270,8 +269,6 @@ fn thicken_thickness_schema(generator: &mut SchemaGenerator) -> Schema {
 }
 
 /// Points on the faces to offset, 1 to 10 000, with the handler's message for anything else.
-/// The handler skips an item that isn't a point and refuses the call only when none is left; the
-/// contract refuses any such item.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OffsetFaces(pub Vec<Value>);
 
@@ -626,7 +623,7 @@ fn up_to_schema(generator: &mut SchemaGenerator) -> Schema {
     });
     let plane = generator.subschema_for::<PlaneParam>();
     json_schema!({
-        "description": "Extend up to this instead of by `distance`: `bounds`, each picked edge's face back to its surface's own bounds (natural mode only; on a sheet of several faces each is sewn back to the faces it shared edges with; where its bounds no longer meet theirs, or would lie along an edge it was not sewn to, or where a face is held to the others by a corner alone, one face picked alone is left apart from them, with a warning, and several are refused); `each_other`, two faces extended at each other (`edges` picks exactly two edges, the end edge of each of two faces at a corner they share, such as two Angle strips off a base's two edges at its corner: each face is continued in its own surface past its edge until it reaches the other's surface, both are cut where they meet and sewn, the joint running from the corner up to the shorter face's top and the taller keeping its part above it; natural, tangent or curvature mode, not Angle mode, `law`; refused with the reason when they don't meet past their end edges); a face, its surface extended; a whole body, where the surface first runs into any of its faces (natural or Angle mode, `law`: an Angle strip stops there; where the body is smaller than the extension, the surfaces of the faces it meets first are extended for the cut); or a plane.",
+        "description": "Extend up to this instead of by `distance`: `bounds`, each picked edge's face back to its surface's own bounds (natural mode only; on a sheet of several faces each is sewn back to the faces it shared edges with; where its bounds no longer meet theirs, or would lie along an edge it was not sewn to, or where a face is held to the others by a corner alone, one face picked alone is left apart from them, with a warning, and several are refused); `each_other`, two faces extended at each other (`edges` picks exactly two edges, the end edge of each of two faces at a corner they share, such as two Angle strips off a base's two edges at its corner: each face is continued in its own surface past its edge until it reaches the other's surface, both are cut where they meet and sewn, the joint running from the corner up to the shorter face's top and the taller keeping its part above it; natural, tangent or curvature mode, not Angle mode, `law`; refused with the reason when they don't meet past their end edges); a face, its surface extended; a whole body, where the surface first runs into any of its faces (natural mode, or an Angle strip (mode `law`), which stops there; where the body is smaller than the extension, the surfaces of the faces it meets first are extended for the cut; where the extension passes a surface body beside its border, the surfaces of the faces it passes; the warning then names the end that stays open past the body, or says that the end could not be checked for it); or a plane.",
         "anyOf": [{"const": "bounds"}, {"const": "each_other"}, face, whole, plane]
     })
 }

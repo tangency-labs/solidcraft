@@ -832,7 +832,22 @@ pub struct BrowserOrderParams {
     pub order: Option<OrderEntries>,
 }
 
-/// What `browser.order` returns: nothing but the warnings.
+/// Set the display order under one assembly, keeping placements in their folders.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct BrowserNameOrderParams {
+    /// Occurrence ids from the design down. The empty path means the design.
+    pub path: PlacementPath,
+    /// Manual keeps the existing order, including any drag-and-drop changes.
+    #[schemars(schema_with = "name_order_schema")]
+    pub direction: solidcraft_doc::placement_order::Order,
+}
+
+fn name_order_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"type":"string", "enum":["manual","ascending","descending"]})
+}
+
+/// What `browser.order` and `browser.name_order` return: nothing but the warnings.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct BrowserOrdered {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
@@ -1189,7 +1204,7 @@ pub struct BrowserVisibilityParams {
     #[schemars(with = "Visible")]
     pub visible: Option<Visible>,
     /// Sketches, bodies, construction items, joints, joint origins or origin items, by key. With `isolate` and
-    /// `visible: true`: the bodies to keep.
+    /// `visible: true`: the bodies, sketches or construction items to keep, all of one kind.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ShownItems")]
     pub items: Option<ShownItems>,
@@ -1228,8 +1243,10 @@ pub struct BrowserVisibilityParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "PlacementPaths")]
     pub paths: Option<PlacementPaths>,
-    /// With `paths`, or `items` of bodies, and `visible: true`: show only those and hide
-    /// everything else, other placements as placements. Default: false.
+    /// With `visible: true`. With `paths`, or `items` of bodies: show only those and hide
+    /// everything else, other placements as placements. With `items` that are all sketches or all
+    /// construction items: hide the others in that Browser folder of their component, and nothing
+    /// else. Default: false.
     #[serde(default)]
     pub isolate: Option<bool>,
     /// With `visible: true` and no target: put back what the Isolates since the last Unisolate
@@ -1437,7 +1454,21 @@ pub struct BrowserOpacityParams {
     pub paths: Option<PlacementPaths>,
 }
 
-/// What `browser.opacity` returns.
+/// Draw bodies and placements see-through, or as opaque as their appearances say once all of them
+/// are see-through: the ones given, or the selection. The percentages are `browser.opacity`'s.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct BrowserSeeThroughParams {
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "OpacityBodies")]
+    pub bodies: Option<OpacityBodies>,
+    /// Exact placements, each by its occurrence ids: each with everything in it.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "PlacementPaths")]
+    pub paths: Option<PlacementPaths>,
+}
+
+/// What `browser.opacity` and `browser.see_through` return.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct BrowserOpacityResult {
     /// What was asked for.
@@ -1455,8 +1486,10 @@ pub struct BrowserOpacityResult {
 #[derive(Debug, Serialize, JsonSchema)]
 #[serde(untagged)]
 pub enum Isolated {
-    /// The bodies kept, by name (`items`).
-    Bodies(Vec<String>),
+    /// The bodies or construction items kept, by name (`items`).
+    Named(Vec<String>),
+    /// The sketches kept, by id (`items`).
+    Sketches(Vec<u64>),
     /// The placements kept, by occurrence path (`paths`).
     Paths(Vec<Vec<u64>>),
 }

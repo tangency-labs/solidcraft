@@ -61,9 +61,11 @@ What comes in:
 
 | STEP records | Model annotation |
 |---|---|
-| `DATUM_FEATURE` and its `DATUM` | a datum with the same letters, on the first face or edge of the datum feature (any others are listed in `not_read`); the same letters again on that face or edge are the same datum |
-| `DIMENSIONAL_SIZE_WITH_DATUM_FEATURE` and its `DATUM` | a datum with the same letters, on the size's first face |
-| A geometric tolerance | a frame of the same characteristic (`COAXIALITY_TOLERANCE` as concentricity) on the first toleranced face or edge, with its zone value, a ⌀ zone, Ⓜ or Ⓛ on the zone, and its datum system's datums in order with their Ⓜ or Ⓛ |
+| `DATUM_FEATURE` and its `DATUM` | a datum with the same letters, on the face or edge of the datum feature; the same letters again on that face or edge are the same datum |
+| `DIMENSIONAL_SIZE_WITH_DATUM_FEATURE` and its `DATUM` | a datum with the same letters, on the size's face |
+| A geometric tolerance | a frame of the same characteristic (`COAXIALITY_TOLERANCE` as concentricity) on the toleranced face or edge, with its zone value, a ⌀ zone, Ⓜ or Ⓛ on the zone, and its datum system's datums in order with their Ⓜ or Ⓛ |
+
+A feature's faces are the ones it names itself, one at a time (`GEOMETRIC_ITEM_SPECIFIC_USAGE`) or as a set (`ITEM_IDENTIFIED_REPRESENTATION_USAGE`), and those of its members (`SHAPE_ASPECT_RELATIONSHIP`) when it is a group (`COMPOSITE_SHAPE_ASPECT`, `COMPOSITE_GROUP_SHAPE_ASPECT`, `ALL_AROUND_SHAPE_ASPECT`) or a `DATUM_FEATURE`, through groups inside groups. A member or face named twice counts once. A datum or tolerance comes in when that is one face or edge. On several, such as the two halves of a bore or a pattern of holes, it is left out, and its line in `not_read` gives their number: on the first alone it would ask for less. A datum or tolerance all around its feature is left out the same way, also when only a member of its group is all around. A group with no members, one that is a member of itself, one with a member that names no face, and one of more than 4096 features or 16 levels are listed too.
 
 A tolerance comes in as the file has it or not at all: without one of its conditions it would ask for something else. When a frame holds a condition SolidCraft can't keep yet, the frame is left out, and its line in `not_read` gives its name and the condition:
 
@@ -74,9 +76,56 @@ A tolerance comes in as the file has it or not at all: without one of its condit
 - the angle a runout is measured at;
 - a frame of several rows (each row is listed) or another link to a second tolerance.
 
-Not brought in yet, each listed in `not_read`: dimensions (on the model they are plane dimensions on projected edges, and the file names no plane) of every kind, datum targets by their letter and number, datum features and tolerances on a group of other features, spherical zones (S⌀), annotations on a vertex or a centre, frames naming a datum that did not come in or that is on another component, and records whose faces or edges did not come in as one item of the imported bodies. Text notes get one line with their number, and so do callouts that are only drawn: a file whose PMI is only graphical gives that one line.
+Not brought in yet, each listed in `not_read`: dimensions (on the model they are plane dimensions on projected edges, and the file names no plane) of every kind, datum targets by their letter and number, datum features and tolerances on several faces or edges, between two ends or on the whole part, spherical zones (S⌀), annotations on a vertex or a centre, frames naming a datum that did not come in or that is on another component, and records whose faces or edges did not come in as one item of the imported bodies. Text notes get one line with their number, and so do callouts that are only drawn: a file whose PMI is only graphical gives that one line.
 
 A name from the file is cut to its first 60 characters in these lines. A datum with more letters than that is listed and not read, and so is a frame that names it.
+
+### Reading tables without applying them
+
+With `pmi: true`, the built-in STEP reader can also return `pmi.table_sources` in
+`file.insert_step` and `doc.open`. This is a list of source records in STEP instance number
+order. It is absent when the file has no supported table or structured text. It describes the
+source file, even when only one body was requested. These records add no model annotations
+and do not change what an export writes.
+
+Each record has an `id`, a `kind` (the long STEP name), outgoing `links` and a list of source
+ids in `referenced_by`. An empty list means no referring record was found in this result.
+Use a link's `role` and `target` to follow it. A target can also be outside the list, for
+example a part shape, unit, dimension or presentation record. The numbers belong to this
+file only. They are not persistent identifiers.
+
+| Source | What to follow |
+| --- | --- |
+| `TABLE_REPRESENTATION_ITEM` | Follow each `row` to a `ROW_REPRESENTATION_ITEM`, then its `cell` links to the items. A table's name can supply a heading. A text item carries its own `text`. |
+| `STRUCTURED_TEXT_REPRESENTATION` | Follow the items and their compositions. A block of text by itself does not establish a table or a manufacturing requirement. |
+| `DEFAULT_TOLERANCE_TABLE` | Follow `tolerance_cell` links, then each cell's `member` links. Use measure names such as `lower limit` and `upper limit`, never the positions in a set. |
+| Individual dimensions alongside defaults | A `DIMENSIONAL_CHARACTERISTIC_REPRESENTATION` links the dimension to its nominal representation. A `PLUS_MINUS_TOLERANCE` names its own dimension and range. A `TOLERANCE_VALUE` points to the individual lower and upper measures. |
+
+For a list, `ordered: true` means the links preserve its order, including missing slots.
+For a set, `ordered: false` means the order has no significance. An absent flag gives no
+ordering guarantee. Moving a row does not redirect an explicit use of that row. The reader
+reports property, representation, item, identification and document links where supplied.
+An identified use can name one item or a list or set of items. A missing reference keeps its
+slot even if another row has the same words. The reader does not reconstruct a view from a
+row number or a matching caption.
+
+A representation named `default tolerances` can carry a descriptive item named
+`tolerance class`. Its name and text are source data. Look for an explicit relationship
+between the representation and a table. Matching class names alone establish no link.
+A document or other external target is identified by its file number only.
+
+A supported length or angle gives its original `measure` with `quantity`, `value`, `unit_id`
+and `unit` (for example `MILLIMETRE`). A conversion-based unit uses its stated name. No
+conversion or interval selection is made. For example, two ranges meeting at 10 mm do not
+say which includes 10 mm. Two sizes of 12 mm can have different ids. An individual ±0.05 mm
+on one of them stays with that id, even when the table says ±0.2 mm.
+
+Check `problem` on both the record and its links. A dangling reference keeps its target
+number, a missing slot has no target, and a duplicate id is ambiguous. A missing or
+unsupported unit cannot supply a numeric result. Source records are evidence, not a check
+that a table is complete, non-overlapping or applicable. If the reader exceeds 4,096 records,
+16,384 links or 1 MiB of copied text, it omits the entire list and explains why in
+`pmi.not_read`. Other PMI and the imported bodies are unaffected.
 
 ## Review the text of a drawn annotation
 
