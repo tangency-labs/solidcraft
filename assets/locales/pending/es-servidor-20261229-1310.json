@@ -1,0 +1,27 @@
+{
+  "es": {
+    "cmd.form.prototype.edit_curve": "Editar forma con curva",
+    "document.writable_again": "El archivo ya no es de solo lectura en el disco: Guardar vuelve a escribir en él",
+    "forms.edit_curve.button": "Editar con curva…",
+    "forms.edit_curve.closed_chain": "Cadena cerrada de {count} puntos",
+    "forms.edit_curve.handles": "Tiradores",
+    "forms.edit_curve.handles_range": "Los tiradores deben ser un número entero de {min} a {max}.",
+    "forms.edit_curve.held": "Puntos de la cadena que la curva no mueve: {count} (puntos congelados y el borde fijo de una superficie de forma). Congelar fija el punto de control: la superficie en un punto congelado sigue a los puntos que se mueven a su lado.",
+    "forms.edit_curve.help": "Una curva suave recorre la cadena, con unos pocos tiradores. Arrastra un tirador en la vista: la curva lo sigue y cada punto de la cadena se mueve tanto como la curva en su lugar a lo largo de ella. No se mueve nada antes de arrastrar un tirador. Con menos tiradores la cadena cambia de forma más amplia. Pon los puntos en la curva para igualar la cadena: cada punto pasa a la curva en su propio lugar a lo largo de ella. Los puntos congelados y el borde de una superficie de forma se quedan donde están.",
+    "forms.edit_curve.on_curve": "Poner los puntos en la curva",
+    "forms.edit_curve.open_chain": "Cadena abierta de {count} puntos",
+    "forms.edit_curve.reset": "Restablecer curva",
+    "forms.edit_curve.select_chain": "Selecciona las aristas de una cadena para Editar con curva: aristas que se unen extremo con extremo sin ramificarse, abiertas o cerradas.",
+    "forms.edit_curve.title": "Editar con curva",
+    "ui.extend_bounds": "Volver a los límites",
+    "ui.extend_extent_tip": "Hasta dónde llegan las aristas.\nHasta objeto: hasta un plano, una cara o un cuerpo.\nEntre sí: las aristas finales de dos caras, hasta que las caras se encuentran.\nVolver a los límites: toda la cara de vuelta al contorno propio de su superficie, deshaciendo un recorte. Sus agujeros se conservan.",
+    "ui.extend_target_too": "Extender también el objetivo",
+    "ui.extend_target_too_tip": "Las caras en las que se detiene la extensión también crecen, de modo que las dos superficies se encuentran a lo largo de todo su extremo. Solo pueden crecer las caras de un cuerpo de superficie, no las de un sólido.",
+    "ui.midsurface.find_pairs_again_limits": "Ha cambiado el grosor mínimo o la tolerancia: pulsa Buscar pares otra vez",
+    "ui.midsurface.min_aspect": "Proporción mínima de anchura",
+    "ui.midsurface.min_aspect_tip": "Cuántas veces su grosor debe medir de ancho una pared. Un par por debajo de esto necesita una decisión: su tarjeta empieza sin marcar, con una nota.\nBuscar pares usa un valor nuevo. Una tarjeta ya mostrada conserva su marca.",
+    "ui.midsurface.min_thickness": "Grosor mínimo",
+    "ui.midsurface.min_thickness_tip": "Omite las paredes más delgadas que esto. Vacío: sin límite.\nPulsa Buscar pares después de cambiarlo.",
+    "ui.midsurface.tolerance_tip": "Cuánto puede alejarse la lámina de una pared de forma libre del centro de la pared. Las paredes planas, con desmoldeo y redondas son exactas y no la usan.\nAutomática: el 1 % del grosor de la pared, como máximo {limit}. Pulsa Buscar pares después de cambiarla."
+  }
+}

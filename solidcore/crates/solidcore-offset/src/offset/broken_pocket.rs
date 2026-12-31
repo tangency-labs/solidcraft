@@ -35,7 +35,7 @@ use super::boss_over_edge::any_square_to;
 use super::offset_executive::cancel::privately;
 use super::offset_executive::clip::{edge_hull, projection};
 use super::offset_executive::consumed::plane;
-use super::offset_executive::p2::{shell_brep_simple, ShellOptions};
+use super::offset_executive::p2::{shell_brep_simple_reporting, ShellOptions, SimpleShell};
 use super::offset_executive::past_opening::as_it_came;
 use super::offset_executive::patch_solid::inherit;
 use super::thin_features::{oriented_cylinder, remove_cap_rims, MAX_FEATURES, TANGENT_DEG};
@@ -347,7 +347,8 @@ fn reach(k: &Kernel, b: &Brep, p: &Pocket, size: f64) -> Result<Option<(f64, f64
 
 /// The inward shell of `b` (`options`, `open` left open) with each round pocket that breaks out
 /// grown on its own (module docs), for a shell the offset refused; `None` where `b` has no such
-/// pocket or a step declines.
+/// pocket or a step declines. The inside corners it has sharp are those of the shell without the
+/// pockets.
 ///
 /// # Errors
 ///
@@ -358,7 +359,7 @@ pub(super) fn shell_growing_pockets(
     b: &Brep,
     options: ShellOptions,
     open: &[FaceId],
-) -> Result<Option<Brep>> {
+) -> Result<Option<SimpleShell>> {
     match as_it_came(k, |k| growing(k, b, options, open)) {
         Err(e) if e.is_cancelled() => Err(e),
         Err(_) => Ok(None),
@@ -372,7 +373,7 @@ fn growing(
     b: &Brep,
     options: ShellOptions,
     open: &[FaceId],
-) -> Result<Option<Brep>> {
+) -> Result<Option<SimpleShell>> {
     let wall = -options.offset.distance;
     let sharp = options.offset.extend_convex_edges && options.create_offset_solid;
     if !(wall.is_finite() && wall > 0.0 && sharp && is_manifold_solid(b)?) {
@@ -407,7 +408,11 @@ fn growing(
     }
     let mut again = filled.clone_standing_for_self_keeping_definitions()?;
     // (the shell of the filled body has its own second tries, which the offset alone has not)
-    let shell = shell_brep_simple(k, &filled, options, &kept)?;
+    let SimpleShell {
+        shell,
+        seams,
+        sharp_inside,
+    } = shell_brep_simple_reporting(k, &filled, options, &kept)?;
     let mut hollow = privately(k, |k| boolean_difference(k, filled, shell))?;
     hollow.refresh_cached_topology();
     for p in &found {
@@ -427,5 +432,10 @@ fn growing(
     let whole = b.clone_standing_for_self_keeping_definitions()?;
     let mut made = boolean_difference(k, whole, hollow)?;
     made.refresh_cached_topology();
-    Ok((is_manifold_solid(&made)? && wall_kept(k, b, &made, open, wall)?).then_some(made))
+    let whole = is_manifold_solid(&made)? && wall_kept(k, b, &made, open, wall)?;
+    Ok(whole.then_some(SimpleShell {
+        shell: made,
+        seams,
+        sharp_inside,
+    }))
 }
