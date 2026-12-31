@@ -162,7 +162,7 @@ pub(crate) fn offered(s: &Session, commands: &[(String, Value)], all: &ModelStat
     }
     let made = s.preview(&again).ok();
     let kept = made.as_ref().and_then(|made| match &made.doc.feature(id)?.kind {
-        FeatureKind::Split { body, .. } => made.model.result(id)?.state.body(body),
+        FeatureKind::Split { body, .. } => made.model.result(id).filter(|split| split.error.is_none())?.state.body(body),
         _ => None,
     });
     all.edited_trim_pieces(id, saved, kept).unwrap_or((listed, None))
