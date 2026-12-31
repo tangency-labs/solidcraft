@@ -652,8 +652,8 @@ fn editing_a_hole_on_a_moved_body_it_does_not_cut_keeps_it_there() {
 }
 
 /// #44846: a hole picked on a Lid it does not cut, with only the Lid moved: its place is in the
-/// Lid's frame, not in that of the Block it cuts. The window shows it on the Lid, not on a Shelf
-/// that has a face where the Block's frame would put the place, and OK leaves the hole there.
+/// Block's frame. The window shows it where it enters the Block, not on a Shelf or the Lid's place
+/// as modelled, and OK leaves the hole there.
 #[test]
 fn editing_a_hole_picked_on_a_moved_lid_it_does_not_cut_keeps_it_there() {
     let mut h = Harness::new();
@@ -674,7 +674,10 @@ fn editing_a_hole_picked_on_a_moved_lid_it_does_not_cut_keeps_it_there() {
     h.step(&json!({"call": "ui.editFeature", "params": {"feature": hole}})).unwrap();
     h.frames(3);
     let seeded = &h.app.dialog.as_ref().unwrap().inputs[0].items;
-    assert!(matches!(seeded.as_slice(), [Sel::Face { body, point, .. }] if body == "LidBody" && point.dist(at) < 1e-6), "{seeded:?}");
+    assert!(
+        matches!(seeded.as_slice(), [Sel::Face { body, point, .. }] if body == "Block" && point.dist(Vec3::new(20.0, 15.0, 10.0)) < 1e-6),
+        "{seeded:?}"
+    );
     h.step(&json!({"key": "Enter"})).unwrap();
     assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
     let (again, position) = last_hole(&h);

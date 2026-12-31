@@ -14190,19 +14190,27 @@ fn a_hole_over_an_opening_stays_in_its_part_beside_a_moved_one() {
 #[test]
 fn a_new_hole_goes_into_the_part_it_cuts_under_the_place_picked() {
     use solidcraft_kernel::PointClass;
-    let ways = [None, Some(json!({"translate": [7, 3, 0]})), Some(json!({"translate": [50, 0, 0], "axis": [0, 0, 1], "angle": "90 deg"}))];
+    // The last way is a Lid's alone: modelled 30 mm higher and moved down.
+    let ways = [
+        None,
+        Some(json!({"translate": [7, 3, 0]})),
+        Some(json!({"translate": [50, 0, 0], "axis": [0, 0, 1], "angle": "90 deg"})),
+        Some(json!({"translate": [7, 3, -30]})),
+    ];
     let to = |way: usize, p: Vec3| match way {
         0 => p,
         1 => p + Vec3::new(7.0, 3.0, 0.0),
+        3 => p + Vec3::new(7.0, 3.0, -30.0),
         _ => Vec3::new(50.0 - p.y, p.x, p.z),
     };
     let back = |way: usize, p: Vec3| match way {
         0 => p,
         1 => p - Vec3::new(7.0, 3.0, 0.0),
+        3 => p - Vec3::new(7.0, 3.0, -30.0),
         _ => Vec3::new(p.y, 50.0 - p.x, p.z),
     };
     let mut rows = Vec::new();
-    for cut in 0..ways.len() {
+    for cut in 0..3 {
         for opening in [false, true] {
             for active in [false, true] {
                 rows.extend([false, true].map(|named| (cut, None, opening, named, active)));
@@ -14239,7 +14247,7 @@ fn a_new_hole_goes_into_the_part_it_cuts_under_the_place_picked() {
         place(&mut s, &part, cut);
         if let Some(way) = lid {
             let top = run(&mut s, "component.create", json!({"name": "Lid", "grounded": false}));
-            run(&mut s, "solid.box", slab("Lid", 10.0, 5.0));
+            run(&mut s, "solid.box", slab("Lid", if way == 3 { 40.0 } else { 10.0 }, 5.0));
             if opening {
                 bore(&mut s, way);
             }
@@ -14262,9 +14270,9 @@ fn a_new_hole_goes_into_the_part_it_cuts_under_the_place_picked() {
             let block = &st.body("Block").unwrap().body;
             let inside = |x: f64, z: f64| block.classify_point(back(cut, Vec3::new(at.x + x, at.y, z))).unwrap() == PointClass::Inside;
             let found = [inside(2.9, 9.0), inside(-2.9, 3.1), inside(3.1, 9.0), inside(-3.1, 3.1), inside(2.0, 2.0)];
-            // Over an opening in a Lid that stands as the Block does, the depth counts from the
-            // Block's own top, as in a design where nothing is moved: 12 mm go through its 10 mm.
-            let through = opening && lid == Some(cut);
+            // Over an opening in a Lid the depth counts from the Block's own top, as in a design
+            // where nothing is moved: 12 mm go through its 10 mm.
+            let through = opening && lid.is_some();
             assert_eq!(found, [false, false, true, true, !through], "{what}");
         };
         run(&mut s, "solid.hole", hole.clone());
@@ -14277,7 +14285,9 @@ fn a_new_hole_goes_into_the_part_it_cuts_under_the_place_picked() {
         assert_eq!((&again.kind, &again.participants), (&made.kind, &made.participants), "redefined unchanged");
         // The place is the Block's own.
         let solidcraft_doc::FeatureKind::Hole { position, .. } = &made.kind else { panic!("a hole") };
-        assert!(to(cut, position.0).dist(at) < 1e-6, "saved at {:?}", position.0);
+        let beside = opening && lid.is_some_and(|way| way != cut);
+        let saved = if beside { Vec3::new(at.x, at.y, 10.0) } else { at };
+        assert!(to(cut, position.0).dist(saved) < 1e-6, "saved at {:?}", position.0);
     };
     let failed: Vec<String> = rows
         .into_iter()

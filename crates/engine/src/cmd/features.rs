@@ -9412,6 +9412,23 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     // Placed by its reference edges: drilled where their distances put it, which `position`
     // then keeps. The edges must be straight edges at the given points, and cross.
     let position = if references.is_empty() { position } else { referenced_centre(s, cmd, &references, position, direction)? };
+    let (position, measure_from) = if points.is_none() && at.is_none() && references.is_empty() && !from_position {
+        let given = |key: &str| p.get(key).is_some_and(|v| !v.is_null());
+        match start_beside_cut_body(s, position, direction)? {
+            // Picked on a face of another part: the depths count from the pick.
+            Some((_, true)) if hardware.is_none() && !given("measure_from") && (given("depth") || given("cb_depth")) => {
+                (position, solidcraft_doc::HoleMeasure::Position)
+            }
+            // Over another part's opening: placed on the face it enters.
+            Some((start, on_face)) if !given("measure_from") && (!on_face || hardware.is_some()) => {
+                crate::frames::move_pick(position, start);
+                (start, measure_from)
+            }
+            _ => (position, measure_from),
+        }
+    } else {
+        (position, measure_from)
+    };
     // The diameter: given, or the tapped thread's drill as the thread service gives it, or an ISO
     // 273 clearance hole for a bolt size (close, normal or loose fit).
     // A diameter number out of range says so, rather than that none was given (#9625).
@@ -9996,11 +10013,51 @@ fn hole_direction_place(
     Ok((s.world_state()?, solidcraft_doc::apply_point(&frame, position), shown, Some(frame)))
 }
 
+/// For a hole picked on another part, placed apart from the body it cuts: where the axis from
+/// `position` enters that body, and whether the pick is on a face of the other part (else it is over
+/// an opening in it). Evaluation reads the place in the cut body's own frame, where the other part
+/// may be anywhere: left at the pick, the depth would count from whichever face is met there.
+/// `None` for a pick on the cut body itself, or on a part placed as it is.
+fn start_beside_cut_body(s: &Session, position: Vec3, direction: Vec3) -> crate::Result<Option<(Vec3, bool)>> {
+    let (Some(frame), Some(world)) = (crate::frames::picked_frame(position), crate::frames::picked_world(position, 0)) else {
+        return Ok(None);
+    };
+    let st = s.model.state();
+    let names = crate::frames::picked(position).unwrap_or_default();
+    let Some(cut) = model_bodies_of(s, names).unwrap_or_default().first().and_then(|name| st.body(name)) else { return Ok(None) };
+    let alone = |b: &solidcraft_doc::ModelBody| {
+        let mut one = solidcraft_doc::ModelState::default();
+        one.bodies.push(b.clone());
+        one
+    };
+    let own = alone(cut);
+    if cut.body.is_mesh() || solidcraft_doc::on_a_face_exactly(&own, position) {
+        return Ok(None);
+    }
+    let shown = s.world_state()?;
+    let mut on_face = false;
+    let mut found = false;
+    for b in shown.bodies.iter().filter(|b| !b.body.is_mesh() && b.body.exact_bounds().is_ok_and(|bounds| bounds.inflated(1.0).contains(world))) {
+        if !solidcraft_doc::on_a_face_exactly(&alone(b), world) {
+            continue;
+        }
+        if s.body_frames().iter().any(|(name, _, placed)| *name == b.name && same_frame(placed, &frame)) {
+            return Ok(None);
+        }
+        found = true;
+        on_face |= matches!(b.body.classify_point(world), Ok(solidcraft_kernel::PointClass::OnBoundary));
+    }
+    Ok(found.then(|| (solidcraft_doc::hole_on_surface(&own, position, direction, &[]), on_face)))
+}
+
+fn same_frame(a: &solidcraft_doc::Mat, b: &solidcraft_doc::Mat) -> bool {
+    a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-9)
+}
+
 /// The bodies placed in `frame`: a point in that frame that is on no body's face can be compared
 /// with these alone.
 fn bodies_placed_in(s: &Session, frame: &solidcraft_doc::Mat) -> Vec<String> {
-    let same = |m: &solidcraft_doc::Mat| m.iter().flatten().zip(frame.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-9);
-    let names = s.body_frames().iter().filter(|(_, _, m)| same(m)).map(|(_, own, _)| own.clone()).collect();
+    let names = s.body_frames().iter().filter(|(_, _, m)| same_frame(m, frame)).map(|(_, own, _)| own.clone()).collect();
     model_bodies_of(s, names).unwrap_or_default()
 }
 

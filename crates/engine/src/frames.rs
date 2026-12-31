@@ -652,7 +652,7 @@ fn hole_cut_body(s: &Session, world: &solidcraft_doc::ModelState, f: &Frames, ho
         let near = b.body.exact_bounds().is_ok_and(|bounds| bounds.inflated(1.0).contains(p));
         near && !b.body.is_mesh() && {
             let mut one = solidcraft_doc::ModelState::default();
-            one.bodies = vec![(*b).clone()];
+            one.bodies.push((*b).clone());
             solidcraft_doc::on_a_face_exactly(&one, p)
         }
     };
@@ -1497,6 +1497,16 @@ pub(crate) fn picked_nth(point: Vec3, nth: usize) -> Option<Vec<String>> {
 /// face: other world points that go with the pick (a hole's To Object point) go into it too.
 pub(crate) fn picked_frame(point: Vec3) -> Option<Mat> {
     PICKS.with(|picks| picks.borrow().iter().find(|p| p.local == point && !p.bodies.is_empty()).map(|p| p.frame))
+}
+
+/// The running command's pick seen at `from` counts as made at `to`, a point in the same frame.
+pub(crate) fn move_pick(from: Vec3, to: Vec3) {
+    PICKS.with(|picks| {
+        for pick in picks.borrow_mut().iter_mut().filter(|p| p.local == from) {
+            pick.local = to;
+            pick.world = solidcraft_doc::apply_point(&pick.frame, to);
+        }
+    });
 }
 
 /// The frame the running command's `nth` pick seen at `point` was taken into (counting from 0, as
