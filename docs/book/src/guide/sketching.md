@@ -662,6 +662,10 @@ to prefer a line midpoint instead; hold Ctrl/Cmd or Alt/Option (the default supp
 to stop snapping for that gesture. Scripts pass `"x:<curve>+<curve>:x,y"` as a point
 argument, the same way `"mid:<line>"` and `"on:<curve>:x,y"` work.
 
+**Line** also snaps parallel or perpendicular to other lines. A line started at the end of a
+slanted line snaps straight on from it. A dashed guide and the constraint's icon show the snap, and
+the click adds the constraint: Parallel, Perpendicular or, straight on, Collinear.
+
 A **Line** can start and end anywhere on another line, and its end stays on that line. Where it
 meets the line at a right angle, the snap hint shows **⊥** beside the point-on-curve sign, and the
 click adds a Perpendicular constraint. A horizontal or vertical line gets that constraint instead.

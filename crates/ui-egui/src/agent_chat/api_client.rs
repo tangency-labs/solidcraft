@@ -3598,6 +3598,48 @@ mod tests {
         assert!(e.ends_with("(Request body is too large.)"), "{e}");
     }
 
+    /// The model's MCP server is really started with the folders of the chat: without any it would
+    /// have no limit.
+    #[cfg(unix)]
+    #[test]
+    fn the_tools_server_is_started_with_its_folders() {
+        let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("sc-api-server-folders-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("arguments");
+        let script = r#"printf '%s\n' "$@" > "$0.part" && mv "$0.part" "$0""#;
+        let bridge = crate::agent_chat::acp::McpBridge {
+            cli: "/bin/sh".into(),
+            cli_args: vec!["-c".into(), script.into(), log.to_string_lossy().into_owned()],
+            port: 41234,
+            allow_paths: vec!["/work/chat".into(), " ".into(), "/work/shared".into()],
+        };
+        let cfg = ApiConfig {
+            name: "Test".into(),
+            protocol: Protocol::OpenAi,
+            base_url: "http://localhost:1/v1".into(),
+            model: "m".into(),
+            allow_insecure_http: false,
+            key: None,
+            http: Arc::new(|_: &HttpRequest| Ok((200, b"{\"data\":[]}".to_vec()))),
+            http_stream: None,
+            request_timeout_s: 300,
+            reasoning_effort: String::new(),
+            openai_responses: false,
+        };
+        let ctx = StartContext { cwd: dir.clone(), bridge: Some(bridge), tools: None, wake: Box::new(|| {}) };
+        let mut b = ApiBackend::start(cfg, ctx).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !log.exists() {
+            assert!(std::time::Instant::now() < deadline, "the server was not started");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let given = std::fs::read_to_string(&log).unwrap();
+        let expected = ["mcp", "--connect", "127.0.0.1:41234", "--allow-path", "/work/chat", "--allow-path", "/work/shared"];
+        assert_eq!(given.lines().collect::<Vec<_>>(), expected);
+        b.shutdown(true);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A scripted endpoint: one answer with a tool call, then a plain answer. The loop runs the
     /// tool (here without SolidCraft tools: an unknown tool fails) and reports the turn's end.
     #[test]

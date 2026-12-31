@@ -1630,6 +1630,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         inactive_pattern_pieces: _, // Only used to settle names after rebuilding.
         made_component,
         link_faces,
+        link_face_numbers,
         link_threads,
         require_sheet_faces,
         profile_frame,
@@ -1682,6 +1683,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *copy_places == b.copy_places
         && *made_component == b.made_component
         && *link_faces == b.link_faces
+        && *link_face_numbers == b.link_face_numbers
         && *link_threads == b.link_threads
         && *require_sheet_faces == b.require_sheet_faces
         && match (kind, &b.kind) {
