@@ -1035,7 +1035,7 @@ pub fn surface_kinds(body: &dyn HeldBody) -> Vec<String> {
 /// as it was. The changes are the boolean's and then the cuts', over the boolean's operands.
 ///
 /// `read`: the first operand's creases were all looked at before, so only those the boolean made
-/// or changed are ([`crease_as_it_was`]). Joining many bodies one after another would otherwise
+/// or changed are ([`CreasesBefore`]). Joining many bodies one after another would otherwise
 /// look at every earlier crease again at each step. Also given back: whether every crease of the
 /// result has now been looked at.
 fn split_crease_turns(body: scx_brep::Brep, changes: scx_brep::Changes, read: bool) -> (scx_brep::Brep, scx_brep::Changes, bool) {
@@ -1043,6 +1043,7 @@ fn split_crease_turns(body: scx_brep::Brep, changes: scx_brep::Changes, read: bo
     let curved = |f: FaceId| body.face(f).map(|x| x.surface().clone()).filter(|s| !matches!(s, Surface::Plane(_)));
     let mut cuts: Vec<(scx_brep::EdgeId, Vec<f64>)> = Vec::new();
     let mut all_read = true;
+    let before = read.then(|| CreasesBefore::of(&changes));
     let (mut budget, stop) = (scx_num::budget::Budget::new(1 << 28), call_stop());
     for e in body.edges() {
         let faces: Vec<FaceId> = e.fins().map(|fin| fin.face).collect();
@@ -1051,7 +1052,7 @@ fn split_crease_turns(body: scx_brep::Brep, changes: scx_brep::Changes, read: bo
             all_read &= matches!(e.shape(), scx_brep::EdgeShape::Collapsed);
             continue;
         };
-        if fa == fb || (read && crease_as_it_was(&changes, e.id(), [*fa, *fb])) {
+        if fa == fb || before.as_ref().is_some_and(|b| b.holds(e.id(), [*fa, *fb])) {
             continue;
         }
         let (Some(sa), Some(sb)) = (curved(*fa), curved(*fb)) else { continue };
@@ -1102,12 +1103,30 @@ thread_local! {
     static CREASES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Whether an edit with `changes` left `edge`, between `faces`, the crease it was: the edge is
-/// neither new nor changed, and both faces keep their surfaces. Where a crease turns over follows
-/// from its curve and the two surfaces, so it turns over nowhere it did not before.
-fn crease_as_it_was(changes: &scx_brep::Changes, edge: scx_brep::EdgeId, faces: [FaceId; 2]) -> bool {
-    let kept = |f: FaceId| changes.faces.origins(f).is_none() && changes.faces.touch(f) != Some(scx_brep::Touch::Geometry);
-    changes.edges.origins(edge).is_none() && changes.edges.touch(edge).is_none() && faces.into_iter().all(kept)
+/// Which creases an edit left as they were. Where a crease turns over follows from its curve and
+/// its two surfaces, so one with none of them new or changed turns over nowhere it did not before.
+struct CreasesBefore<'a> {
+    changes: &'a scx_brep::Changes,
+    /// The edges and faces that kept their number and took others in, or were cut into pieces. The
+    /// edit need not list them as touched, and which piece keeps the number is scx's own choice.
+    edges: std::collections::BTreeSet<scx_brep::EdgeId>,
+    faces: std::collections::BTreeSet<FaceId>,
+}
+
+impl<'a> CreasesBefore<'a> {
+    fn of(changes: &'a scx_brep::Changes) -> Self {
+        fn parted<I: Copy + Ord>(c: &scx_brep::EntityChanges<I>) -> std::collections::BTreeSet<I> {
+            c.merged.iter().map(|m| m.survivor).chain(c.split.iter().flat_map(|s| s.pieces.iter().copied())).collect()
+        }
+        Self { changes, edges: parted(&changes.edges), faces: parted(&changes.faces) }
+    }
+
+    /// Whether `edge`, between `faces`, is the crease it was before the edit.
+    fn holds(&self, edge: scx_brep::EdgeId, faces: [FaceId; 2]) -> bool {
+        let (e, f) = (&self.changes.edges, &self.changes.faces);
+        let kept = |x: FaceId| !self.faces.contains(&x) && f.origins(x).is_none() && f.touch(x) != Some(scx_brep::Touch::Geometry);
+        !self.edges.contains(&edge) && e.origins(edge).is_none() && e.touch(edge).is_none() && faces.into_iter().all(kept)
+    }
 }
 
 #[cfg(test)]

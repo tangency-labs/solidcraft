@@ -1,8 +1,8 @@
 //! Which creases a Boolean looks at for a place where they turn over ([`super::split_crease_turns`]).
 
-use super::{CREASES, ScxBody, scx_of, with_cx};
+use super::{CREASES, CreasesBefore, ScxBody, scx_of, with_cx};
 use crate::tests::{edge_points, mitred_tubes};
-use crate::{Body, BoolOp, boolean, box_solid, cylinder, sphere, transform};
+use crate::{Body, BoolOp, boolean, box_solid, cylinder, decode_native_body, decode_saved_body, encode_native_body, sphere, transform};
 use solidcraft_geom::prelude::*;
 use solidcraft_values::Vec3;
 
@@ -107,4 +107,49 @@ fn a_crease_a_join_changes_is_looked_at_again() {
     let up = Vec3::new(0.0, 0.0, 10.0);
     let moved = transform(&transform(&elbow, up, Vec3::ZERO, Vec3::Z, 0.0).unwrap(), -up, Vec3::ZERO, Vec3::Z, 0.0).unwrap();
     assert!(cut_at_the_tips(&joined(&moved, &far_peg(1.0))), "the body was moved");
+}
+
+/// A body read from a file is looked at in full: that its creases were looked at is not saved. It
+/// then joins to the same body as one that was never written.
+#[test]
+fn a_body_read_from_a_file_is_looked_at_in_full_and_joins_the_same() {
+    let post = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 80.0).unwrap();
+    let ball = |z: f64| sphere(Vec3::new(10.0, 0.0, z), 3.0).unwrap();
+    let one = joined(&post, &ball(20.0));
+    let bytes = encode_native_body(&one).unwrap();
+    let (once, straight) = counted(|| joined(&one, &ball(50.0)));
+    for read in [decode_native_body(&bytes).unwrap(), decode_saved_body(&bytes).unwrap().body] {
+        let (again, two) = counted(|| joined(&read, &ball(50.0)));
+        assert_eq!(again, 2 * once, "both balls' creases, not only the new one's");
+        assert_eq!(encode_native_body(&two).unwrap(), encode_native_body(&straight).unwrap());
+    }
+
+    // An elbow whose crease was passed over is cut once it has been written and read.
+    let bytes = encode_native_body(&elbow_left_whole(true)).unwrap();
+    assert!(cut_at_the_tips(&joined(&decode_native_body(&bytes).unwrap(), &far_peg(1.0))));
+}
+
+/// An edge or face that kept its number and took another in, or is a piece of what was cut, counts
+/// as changed even where the edit lists it nowhere else.
+#[test]
+fn a_crease_merged_or_cut_is_not_the_one_it_was() {
+    let post = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 80.0).unwrap();
+    let brep = scx_of(post.held_body().unwrap()).unwrap();
+    let faces: Vec<_> = brep.faces().map(|f| f.id()).collect();
+    let edges: Vec<_> = brep.edges().map(|e| e.id()).collect();
+    let ((e, e2), sides) = ((edges[0], edges[1]), [faces[0], faces[1]]);
+    let holds = |change: &dyn Fn(&mut scx_brep::Changes)| {
+        let mut c = scx_brep::Changes::default();
+        change(&mut c);
+        CreasesBefore::of(&c).holds(e, sides)
+    };
+    assert!(holds(&|_| {}));
+    assert!(holds(&|c| c.edges.replaced.push((e2, scx_brep::Touch::Geometry))));
+    assert!(holds(&|c| c.faces.replaced.push((sides[0], scx_brep::Touch::Boundary))));
+    assert!(!holds(&|c| c.edges.replaced.push((e, scx_brep::Touch::Boundary))));
+    assert!(!holds(&|c| c.faces.replaced.push((sides[1], scx_brep::Touch::Geometry))));
+    assert!(!holds(&|c| c.edges.merged.push(scx_brep::Merge { survivor: e, absorbed: vec![e2], taken: vec![] })));
+    assert!(!holds(&|c| c.edges.split.push(scx_brep::Split { from: e2, pieces: vec![e2, e] })));
+    assert!(!holds(&|c| c.faces.merged.push(scx_brep::Merge { survivor: sides[1], absorbed: vec![faces[2]], taken: vec![] })));
+    assert!(!holds(&|c| c.faces.split.push(scx_brep::Split { from: sides[0], pieces: vec![sides[0], faces[2]] })));
 }
