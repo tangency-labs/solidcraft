@@ -36,10 +36,10 @@ pub fn screen_sheet(tiles: &[[[f32; 3]; 4]], plane: [[f64; 3]; 3]) -> Option<(Me
 
 /// The sheet for a face decal laid out on `corners` (bottom left, bottom right, top right, top
 /// left, already lifted slightly along the outward `normal` in mm), optionally clipped to `cover`
-/// triangles in world coordinates. Every vertex uses `normal`; when `flip_winding` is true (e.g.
-/// a mirrored decal whose corner order runs clockwise from outside), each triangle's winding is
-/// reversed so front-facing rays still meet `normal`. `None` for non-finite inputs, empty cover
-/// triangles, or a non-rectangular frame.
+/// triangles in world coordinates that arrive already wound to face `normal`. Every vertex uses
+/// `normal`; when `flip_winding` is true (e.g. a mirrored decal whose corner order runs clockwise
+/// from outside), the unclipped quad's triangle winding is reversed so front-facing rays still
+/// meet `normal`. `None` for non-finite inputs, empty cover triangles, or a non-rectangular frame.
 pub fn decal_sheet(corners: [[f64; 3]; 4], normal: [f64; 3], flip_winding: bool, cover: Option<&[[[f64; 3]; 3]]>) -> Option<(Mesh, PlanarFrame)> {
     if corners.iter().flatten().chain(normal.iter()).any(|c| !c.is_finite()) {
         return None;
@@ -68,8 +68,7 @@ pub fn decal_sheet(corners: [[f64; 3]; 4], normal: [f64; 3], flip_winding: bool,
                     positions.push((*point).into());
                     normals.push(n);
                 }
-                let indices = if flip_winding { [at, at + 2, at + 1] } else { [at, at + 1, at + 2] };
-                triangles.push(indices);
+                triangles.push([at, at + 1, at + 2]);
                 tri_face.push(0);
             }
         }
@@ -131,10 +130,13 @@ mod tests {
         assert_eq!(flipped.normals[0], [0.0, 0.0, 1.0].into());
         assert!(near(f_frame.uv(mirrored[3].into()).unwrap(), [0.0, 0.0]));
 
-        // Clipped cover triangles replace the full quad.
+        // Clipped cover triangles replace the full quad and arrive already outward-wound, so
+        // `flip_winding` does not reverse them.
         let cover = [[[0.0, 0.0, 10.01], [10.0, 0.0, 10.01], [10.0, 10.0, 10.01]]];
         let (clipped, _) = decal_sheet(corners, [0.0, 0.0, 1.0], false, Some(&cover)).unwrap();
         assert_eq!(clipped.triangles, vec![[0, 1, 2]]);
+        let (flipped_clipped, _) = decal_sheet(mirrored, [0.0, 0.0, 1.0], true, Some(&cover)).unwrap();
+        assert_eq!(flipped_clipped.triangles, vec![[0, 1, 2]]);
         assert!(decal_sheet(corners, [0.0, 0.0, 1.0], false, Some(&[])).is_none());
     }
 }

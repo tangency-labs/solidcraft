@@ -1061,15 +1061,10 @@ fn prepare_setup(
     if resolved.executor != expected_executor {
         return Err(bad(command, "resolved executor is not installed as an image job host"));
     }
+    let texture_filtering = input.raytrace.as_ref().is_some_and(|options| options.texture_filtering);
     let textures = if let Some(bindings) = saved_surfaces {
         let overrides = super::surface_bindings::resolve(s, &scene, bindings, command)?;
-        super::textures::capture_with_resources_and_filtering(
-            &scene,
-            &overrides,
-            Some(&s.doc.render.texture_resources),
-            command,
-            input.raytrace.as_ref().is_some_and(|options| options.texture_filtering),
-        )?
+        super::textures::capture_with_resources_and_filtering(&scene, &overrides, Some(&s.doc.render.texture_resources), command, texture_filtering)?
     } else {
         None
     };
@@ -1094,9 +1089,21 @@ fn prepare_setup(
         );
     }
     // Face decals and live plugin screens show their pictures in a ray-traced image; the raster executor takes no maps.
+    let cpu_textures_supported =
+        input.raytrace.as_ref().is_none_or(|options| solidcraft_render::job::textures::validate_cpu_options(options).is_ok());
     let textures = if input.integrator == Integrator::Raytrace {
-        let textures = crate::render_decals::apply(s, &mut scene, textures, command)?;
-        crate::render_screens::apply(s, &mut scene, textures, command)?
+        if textures.is_none() && !cpu_textures_supported {
+            if crate::render_decals::has_visible_decals(s) {
+                warnings.push(
+                    "Face decals were omitted because CPU raytrace textures do not combine with reflections, direct glass, anisotropy, or procedural surface effects. Use GPU path tracing to render them together."
+                        .into(),
+                );
+            }
+            None
+        } else {
+            let textures = crate::render_decals::apply(s, &mut scene, textures, texture_filtering, command)?;
+            crate::render_screens::apply(s, &mut scene, textures, texture_filtering, command)?
+        }
     } else {
         textures
     };
@@ -1499,8 +1506,8 @@ fn prepare_progressive(
         )?;
         // Face decals and live plugin screens show their pictures in a progressive (path traced) image.
         let textures = if input.progressive {
-            let textures = crate::render_decals::apply(s, &mut scene, textures, command)?;
-            crate::render_screens::apply(s, &mut scene, textures, command)?
+            let textures = crate::render_decals::apply(s, &mut scene, textures, input.texture_filtering, command)?;
+            crate::render_screens::apply(s, &mut scene, textures, input.texture_filtering, command)?
         } else {
             textures
         };
