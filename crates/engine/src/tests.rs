@@ -17312,6 +17312,45 @@ fn hole_to_a_point_near_a_face_ends_level_with_it_not_on_the_face() {
     assert!(rel(v0 - volume(&mut s), PI * 9.98) < 1e-6, "{}", (v0 - volume(&mut s)) / PI);
 }
 
+/// Hole To Object on a corner or an edge of the face it comes out of, or just above that edge on the
+/// wall, ends level with the point: from the top of a 20 mm box, 4 pi mm³ per mm. The point was
+/// named after the wall beside it, whose name moved it 0.215 mm up the wall when the hole was built:
+/// 19.785 mm deep, with a floor left. The same up from the bottom, and for a hole at a sketch point.
+/// A corner of the far face is that face: the hole follows it when a parameter moves it.
+#[test]
+fn hole_to_a_corner_or_an_edge_ends_level_with_it() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "H", "expression": "20 mm"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": "H"}));
+    run(&mut s, "sketch.create", json!({"plane": {"face": [20, 15, 20]}, "name": "Top"}));
+    let point = run(&mut s, "sketch.point", json!({"point": [20, 15]}))["point"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    let v0 = volume(&mut s);
+    let down = |to: Value| json!({"position": [20, 15, 20], "diameter": 4, "to": to});
+    let up = |to: Value| json!({"position": [20, 15, 0], "direction": [0, 0, 1], "diameter": 4, "to": to});
+    let sketched = |to: Value| json!({"sketch": "Top", "points": [point], "diameter": 4, "to": to});
+    for (hole, depth) in [
+        (down(json!([0, 0, 0])), 20.0),
+        (down(json!([40, 30, 0])), 20.0),
+        (down(json!([0, 15, 0])), 20.0),
+        (down(json!([0, 15, 0.1])), 19.9),
+        (down(json!([0, 15, 7])), 13.0),
+        (up(json!([0, 0, 20])), 20.0),
+        (up(json!([40, 15, 20])), 20.0),
+        (sketched(json!([0, 0, 0])), 20.0),
+    ] {
+        run(&mut s, "solid.hole", hole.clone());
+        let deep = (v0 - volume(&mut s)) / (4.0 * PI);
+        assert!((deep - depth).abs() < 1e-5, "{hole}: {deep} mm deep, not {depth}");
+        run(&mut s, "edit.undo", json!({}));
+    }
+    // The box 30 mm high: the hole from the bottom to a corner of the top goes with that face.
+    run(&mut s, "solid.hole", up(json!([0, 0, 20])));
+    run(&mut s, "parameters.change", json!({"name": "H", "expression": "30 mm"}));
+    let deep = (40.0 * 30.0 * 30.0 - volume(&mut s)) / (4.0 * PI);
+    assert!((deep - 30.0).abs() < 1e-5, "{deep} mm deep, not 30");
+}
+
 /// A To point on a slanted floor under a roof: each hole ends where its axis meets the floor,
 /// though it meets the roof's underside first. A 60 x 40 x 40 block with a tunnel along Y whose
 /// floor rises 0.2 mm per mm from z = 5 and whose roof is 10 mm thick. A flat 4 mm drill from the
