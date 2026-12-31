@@ -208,7 +208,7 @@ pub enum CamRefusal {
     /// than the roller, which the point-by-point curvature check cannot see.
     #[error(
         "stage {stage} at {angle_deg:.2}°: the roller cuts into the part of the cam's profile it touches at \
-         {profile_angle_deg:.2} deg, which lies {clearance:.4} mm from the roller's centre, inside its {roller_radius:.4} mm \
+         {profile_angle_deg:.2}°, which lies {clearance:.4} mm from the roller's centre, inside its {roller_radius:.4} mm \
          radius: the lobe is too narrow for this roller; use a smaller roller or spread the lift over a wider sweep"
     )]
     RollerCutsProfile {
@@ -793,7 +793,11 @@ mod tests {
         let clear = lobe(10.0, 6.7, LiftLaw::Cycloidal, 25.0, 150.0);
         assert!(plan(&clear).is_ok(), "{clear:?}");
         let touching = lobe(10.0, 6.8, LiftLaw::Cycloidal, 25.0, 150.0);
-        assert!(matches!(plan(&touching), Err(CamRefusal::RollerCutsProfile { .. })), "{touching:?}");
+        let refusal = plan(&touching).unwrap_err();
+        assert!(matches!(refusal, CamRefusal::RollerCutsProfile { .. }), "{touching:?}");
+        // Both angles carry the sign, as text a person reads does.
+        let text = refusal.to_string();
+        assert!(text.matches('°').count() == 2 && !text.contains(" deg"), "{text}");
     }
 
     #[test]
