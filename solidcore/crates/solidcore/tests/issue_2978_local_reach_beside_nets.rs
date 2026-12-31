@@ -1021,3 +1021,138 @@ fn raising_a_spline_extrusions_top_keeps_its_boss_and_overhang() {
         );
     }
 }
+
+/// A profile of the kind of `Solids/extrusion.smb`'s, built here, in z = 0: from (0, 0) the
+/// cubic B-spline to (10, 4) (the file's own, polynomial), the lines to (10, 8) and (8, 10),
+/// and back the file's rational curve of a line to (2, 10), a quarter circle of radius 2 about
+/// (2, 8) and a line down to (0, 0) (quadratic, its arc's middle weight √2/2).
+fn extrusion_profile() -> Vec<solidcore::curve::curve::Curve> {
+    use solidcore::nurbs::b_spline_curve::BSplineCurve;
+    use solidcore::nurbs::crv_basic::Curve as NurbCurve;
+    use solidcore::nurbs::math::CPoint;
+    let curve = |pw: Vec<CPoint>, p: usize, knots: Vec<f64>| {
+        solidcore::curve::curve::Curve::from(BSplineCurve::from_nurb(
+            NurbCurve::new(pw, p, knots).unwrap(),
+            3,
+            false,
+        ))
+    };
+    let point = |x: f64, y: f64| CPoint::new(x, y, 0.0, 1.0);
+    let line = |a: (f64, f64), b: (f64, f64)| {
+        curve(
+            vec![point(a.0, a.1), point(b.0, b.1)],
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+    };
+    let end = 4.366_348_726_731_37;
+    let cubic = curve(
+        vec![
+            point(0.0, 0.0),
+            point(0.656_147_615_478_865_8, 0.750_518_685_111_373_4),
+            point(3.0, 4.0),
+            point(6.0, 0.0),
+            point(9.0, 3.0),
+            point(10.0, 4.0),
+        ],
+        3,
+        vec![
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1.495_348_781_221_22,
+            2.684_555_896_223_941,
+            end,
+            end,
+            end,
+            end,
+        ],
+    );
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let (a, b, c, d) = (
+        7.897_082_456_191_729,
+        10.897_082_456_191_73,
+        12.427_816_185_652_09,
+        16.427_816_185_652_09,
+    );
+    let back = curve(
+        vec![
+            point(8.0, 10.0),
+            point(5.0, 10.0),
+            point(2.0, 10.0),
+            CPoint::new(0.0, 10.0 * w, 0.0, w),
+            point(0.0, 8.0),
+            point(0.0, 4.0),
+            point(0.0, 0.0),
+        ],
+        2,
+        vec![a, a, a, b, b, c, c, d, d, d],
+    );
+    vec![
+        cubic,
+        line((10.0, 4.0), (10.0, 8.0)),
+        line((10.0, 8.0), (8.0, 10.0)),
+        back,
+    ]
+}
+
+/// gen0032 of `topology.brep_local_operation`, on a profile of its kind built here
+/// ([`extrusion_profile`], extruded 10): the cubic wall given its tangent plane at its middle
+/// and the top raised 0.93. The rational wall and the line x = 10 run on to the new plane and
+/// the top, so the body is the prism of the profile cut by the tangent line, as high as the new
+/// top: the polygon of the tangent line's points on x = 0 and x = 10, (10, 8), (8, 10) and
+/// (0, 10), less the corner the arc rounds off, `4 − π`. Taken about the origin, the rational
+/// wall's partials were enclosed too wide to decide where the top meets it by the arc's end, and
+/// the top was refused as `ReachUncertified`; enclosed about a point by the box, it is decided.
+#[test]
+fn a_cubic_wall_given_its_tangent_plane_under_a_raised_top_builds_the_prism_of_its_profile() {
+    let mut k = Kernel::default();
+    let profile = extrusion_profile();
+    let curves: Vec<Option<&solidcore::curve::curve::Curve>> = profile.iter().map(Some).collect();
+    let mut b =
+        solidcore::sweep::api_brep::create_linear_sweep(&mut k, &curves, Vec3::Z, 10.0, true)
+            .unwrap();
+    // the cubic's wall: the one face whose middle is below y = 4, inside 0 < x < 10
+    let walls: Vec<(FaceId, (Point3, Vec3))> = (0..bp1::faces(&b, None).unwrap().len())
+        .map(|i| plane_for(&k, &b, i, 0.0, [0.0; 3]))
+        .filter(|(_, (o, _))| o.y < 3.9 && o.x > 0.1 && o.x < 9.9)
+        .collect();
+    assert_eq!(walls.len(), 1, "{walls:?}");
+    let (wall, (o, n)) = walls[0];
+    let top = cap_at(&k, &b, 10.0);
+    let height = 10.0 + 0.932_839_061_484_709_3;
+    let surfaces = vec![
+        Surface::from(Plane::from_normal(o, n)),
+        Surface::from(Plane::from_normal(Point3::new(5.0, 5.0, height), Vec3::Z)),
+    ];
+    let mut notifications = Notifications::new(&mut b);
+    let r = local_operation(
+        &mut k,
+        &mut b,
+        &[wall, top],
+        surfaces,
+        &mut notifications.context(),
+    );
+    drop(notifications);
+    assert!(r.is_ok(), "{r:?}");
+    assert!(solidcore::topology::brep::p2::is_manifold_solid(&b).unwrap());
+    // the tangent line in z = 0: (p − o)·n = 0 at x = 0 and x = 10
+    let on_line = |x: f64| Point3::new(x, o.y - (x - o.x) * n.x / n.y, 0.0);
+    let polygon = [
+        on_line(0.0),
+        on_line(10.0),
+        Point3::new(10.0, 8.0, 0.0),
+        Point3::new(8.0, 10.0, 0.0),
+        Point3::new(0.0, 10.0, 0.0),
+    ];
+    let twice: f64 = (0..polygon.len())
+        .map(|i| {
+            let (p, q) = (polygon[i], polygon[(i + 1) % polygon.len()]);
+            p.x * q.y - q.x * p.y
+        })
+        .sum();
+    let want = height * (0.5 * twice - (4.0 - std::f64::consts::PI));
+    let v = volume(&mut k, &mut b).unwrap();
+    assert!((v - want).abs() <= AGREE * want, "{v} vs {want}");
+}

@@ -1,0 +1,1 @@
+blend: a fillet or chamfer that moves faces on its way (onto a wall on a sphere, or a fill past moved faces) runs Offset Face's reach beside curved faces, which now encloses every net's partials about a point near the meeting, so such a blend can differ (#44095)

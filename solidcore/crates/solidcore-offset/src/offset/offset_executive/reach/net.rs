@@ -37,10 +37,10 @@
 //! is taken only where the box proved to hold it is within the B-rep's tolerance of the side
 //! as built ([`Net::jet_as_built`]): one past the turn's end by more is not proved, though on
 //! a revolved circle it may be on the executive's turned-on surface (the reach then falls
-//! short of it: the operation is refused, it builds nothing wrong). Its partials are enclosed
-//! about a point near the box ([`Net::jet_near`]): its rows' weights vary round the axis,
-//! and taken about the origin the quotient's enclosure grows with the point's distance from
-//! it.
+//! short of it: the operation is refused, it builds nothing wrong). Every net's partials are
+//! enclosed about a point near the box ([`Net::jet_near`]): taken about the origin, a rational
+//! net's enclosure grows with the box's distance from it times the weights' spread (a
+//! revolution's rows' weights vary round the axis, an arc's along it).
 //!
 //! A meeting is proved by Krawczyk's operator (definitions-and-certificates.md §4.3): a box
 //! `Y` about Newton's root `ỹ` with `K(Y) = ỹ − C F(ỹ) + (I − C F′(Y)) (Y − ỹ)` strictly
@@ -794,8 +794,8 @@ impl Net {
     }
 
     /// [`Net::jet`], its partials enclosed about `near` (a point near the box: Krawczyk's
-    /// middle), where the net's weights vary round an axis ([`Net::centred`]): the same
-    /// surface, its partials far narrower than when taken about the origin.
+    /// middle, [`Net::centred`]): the same surface, its partials far narrower than when taken
+    /// about the origin for a box far from it.
     ///
     /// # Errors
     ///
@@ -804,17 +804,14 @@ impl Net {
         self.jet_as(u, v, Form::Either, self.centred(near))
     }
 
-    /// The point a revolution's partials are enclosed about ([`Net::jet_near`]): `near`
-    /// for a net that continues round an axis ([`Net::continues`]), whose rows' weights vary
-    /// round it and whose points lie far from the origin along it, where the quotient's
-    /// enclosure of a partial takes the point's distance from the origin times its weights'
-    /// spread; `None` (about the origin, as before) for every other net.
+    /// The point a net's partials are enclosed about ([`Net::jet_near`]): `near` for every
+    /// net, where it is finite. Taken about the origin, the quotient's enclosure of a partial
+    /// takes the point's distance from the origin times the weights' spread, for a revolution
+    /// and for every other rational net (an extrusion of an arc, a quarter of a cylinder): a box
+    /// far from the origin is not decided though its surface is the same. `None` (about the
+    /// origin) only where `near` is not finite.
     fn centred(&self, near: Vec3) -> Option<Vec3> {
-        (self.continues.iter().any(|&c| c)
-            && near.x.is_finite()
-            && near.y.is_finite()
-            && near.z.is_finite())
-        .then_some(near)
+        (near.x.is_finite() && near.y.is_finite() && near.z.is_finite()).then_some(near)
     }
 
     /// [`Net::jet`] for the extensions past the u sides `form` names.
@@ -4827,5 +4824,131 @@ mod tests {
             .is_none(),
             "point past VMin must not snap to VMin"
         );
+    }
+
+    /// [`quarter_cylinder`] moved by `c`: radius 2 about the line x = c.x, y = c.y, from (2, 0)
+    /// to (0, 2) about it, z from c.z to c.z + 3. Its weights vary round the arc, and it neither
+    /// continues round its axis nor is closed.
+    fn quarter_cylinder_at(c: Vec3) -> Surface {
+        let w = core::f64::consts::FRAC_1_SQRT_2;
+        let row = |x: f64, y: f64, w: f64| {
+            vec![
+                CPoint::new((c.x + x) * w, (c.y + y) * w, c.z * w, w),
+                CPoint::new((c.x + x) * w, (c.y + y) * w, (c.z + 3.0) * w, w),
+            ]
+        };
+        let net = vec![row(2.0, 0.0, 1.0), row(2.0, 2.0, w), row(0.0, 2.0, 1.0)];
+        let patch = Patch::new(
+            net,
+            2,
+            1,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        Surface::from(BSplineSurface::from_gw_nurb(&patch))
+    }
+
+    /// The lines of [`line_meets_piece_eliminates_first_order_wrapping_on_curved_net`] on the
+    /// quarter cylinder moved along the diagonal (1, 1, 0): from the point at angle θ on the
+    /// radius-2 circle about the axis, at z = 5 (past the top), towards the axis, θ over
+    /// π/4 ± 0.05. Every line meets the net where it starts, τ = 0, whatever the placement.
+    /// Taken about the origin, the enclosure of the net's partials takes the box's distance from
+    /// the origin times the weights' spread, and the piece was not decided 100 from it. About the
+    /// piece's middle it is decided 100 and 1e4 from the origin, within 1e-6 as tightly as at the
+    /// origin.
+    #[test]
+    fn a_piece_far_from_the_origin_is_decided_where_its_closed_form_says() {
+        use crate::math::det;
+        let k = Kernel::default();
+        let tau_at = |far: f64| {
+            let c = Vec3::new(far, far, 0.0);
+            let n = net(&k, &quarter_cylinder_at(c));
+            let (r, z) = (2.0_f64, 5.0_f64);
+            let theta_m = core::f64::consts::FRAC_PI_4;
+            let half = 0.05_f64;
+            let dt = Ivl::checked(-half, half);
+            let (t0, t1) = (theta_m - half, theta_m + half);
+            let cos_over = Ivl::new(det::cos(t1), det::cos(t0));
+            let sin_over = Ivl::new(det::sin(t0), det::sin(t1));
+            let (cm, sm) = (det::cos(theta_m), det::sin(theta_m));
+            let x0_mid = [
+                Ivl::from(c.x) + Ivl::from(r) * Ivl::from(cm),
+                Ivl::from(c.y) + Ivl::from(r) * Ivl::from(sm),
+                Ivl::from(z),
+            ];
+            let u_mid = [Ivl::from(-cm), Ivl::from(-sm), Ivl::from(0.0)];
+            let dx0_over = [
+                Ivl::from(-r) * sin_over,
+                Ivl::from(r) * cos_over,
+                Ivl::from(0.0),
+            ];
+            let du_over = [sin_over, Ivl::from(-1.0) * cos_over, Ivl::from(0.0)];
+            let x0_over = [
+                x0_mid[0] + dx0_over[0] * dt,
+                x0_mid[1] + dx0_over[1] * dt,
+                Ivl::from(z),
+            ];
+            let u_over = [
+                u_mid[0] + du_over[0] * dt,
+                u_mid[1] + du_over[1] * dt,
+                Ivl::from(0.0),
+            ];
+            let piece = LinePiece {
+                x0_mid,
+                u_mid,
+                x0_over,
+                dx0_over,
+                u_over,
+                du_over,
+                mid_x0: Vec3::new(c.x + r * cm, c.y + r * sm, z),
+                mid_u: Vec3::new(-cm, -sm, 0.0),
+                mid_dx0: Vec3::new(-r * sm, r * cm, 0.0),
+                mid_du: Vec3::new(sm, -cm, 0.0),
+                dt,
+            };
+            let guess = Cell::new(None);
+            let (tau, _) = line_meets_piece(&n, &piece, &guess)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{far}: the piece was not decided"));
+            assert!(tau.lo <= 0.0 && tau.hi >= 0.0, "{far}: {tau:?} for τ = 0");
+            tau.hi - tau.lo
+        };
+        let at_origin = tau_at(0.0);
+        for far in [100.0, 1e4] {
+            let width = tau_at(far);
+            assert!(
+                width <= at_origin + 1e-6,
+                "{far}: width {width} where at the origin it is {at_origin}"
+            );
+        }
+    }
+
+    /// The corner line (c.x + 3, c.y + y, 1.5) + τ (−1, 0, 0) of two planes beside the quarter
+    /// cylinder moved by c = (1e7, 1e7, 0) meets it at x − c.x = √(4 − y²): τ = 3 − √(4 − y²), for
+    /// y from 0.25 to 1.75. Taken about the origin, 1.4e7 away, the enclosure of the net's
+    /// partials was too wide for Krawczyk's box to contract and no corner was proved; about the
+    /// line's point each is, to its closed form.
+    #[test]
+    fn a_corner_far_from_the_origin_is_proved_where_its_closed_form_says() {
+        let k = Kernel::default();
+        let c = Vec3::new(1e7, 1e7, 0.0);
+        let n = net(&k, &quarter_cylinder_at(c));
+        for i in 1..=7 {
+            let y = 0.25 * f64::from(i);
+            let mx0 = Vec3::new(c.x + 3.0, c.y + y, 1.5);
+            let mu = Vec3::new(-1.0, 0.0, 0.0);
+            let x0 = [Ivl::from(mx0.x), Ivl::from(mx0.y), Ivl::from(mx0.z)];
+            let u = [Ivl::from(-1.0), Ivl::from(0.0), Ivl::from(0.0)];
+            let guess = Cell::new(None);
+            let tau = line_meets(&n, (x0, u), (mx0, mu), &guess)
+                .unwrap()
+                .unwrap_or_else(|| panic!("y = {y}: the corner was not proved"));
+            let want = 3.0 - (4.0 - y * y).sqrt();
+            assert!(
+                tau.lo <= want + 1e-12 && want - 1e-12 <= tau.hi && tau.hi - tau.lo < 2e-6,
+                "y = {y}: {tau:?} for {want}"
+            );
+        }
     }
 }
