@@ -240,10 +240,10 @@ CommandSpec::new("view.navigate", "Navigate View", crate::checked!("view.navigat
 CommandSpec::new("view.normal_to", "Normal to Selection", crate::checked!("view.normal_to", normal_to))
         .icon("camera")
         .noundo()
-        .enabled(|s| normal_target(s).map(|_| ()).ok_or_else(|| NORMAL_TO_NEEDS.into()))
+        .enabled(|s| normal_target(s).map(|_| ()).ok_or_else(|| normal_needs(s).into()))
         .contract(&NORMAL_TO_CONTRACT)
         .output(output_schema_for::<NormalToReply>)
-        .params("camera?: Camera (default: current session camera or home view) → camera; look along a straight edge or normal to a planar edge, flat face, cut face of a section, plane, finished sketch curve or profile; use the first supported pick and aim at the circle center for rims and arcs; a flat face or straight edge picked right after it sets the top of the view: the face's outward normal or the edge's direction points up on the screen, on both sides (ignored when it runs along the view); section?: a plane's id in the Section Analysis, hidden or not, or a saved section's name (its first plane), faced from its open side instead of the selection and centered on what it cuts (`cuts`: whether it cuts a visible body; if not, the view keeps looking where it did); repeat while aligned to flip the side; preserves scale and projection"),
+        .params("camera?: Camera (default: current session camera or home view) → camera; look along a straight edge or normal to a planar edge, face, cut face of a section, plane, finished sketch curve or profile; use the mean radial direction on a cylinder segment and the normal at the original pick on other curved faces; aim at the circle center for rims and arcs, preferring a selected rim over its wall; a flat face or straight edge picked right after it sets the top of the view: the face's outward normal or the edge's direction points up on the screen, on both sides (ignored when it runs along the view); section?: a plane's id in the Section Analysis, hidden or not, or a saved section's name (its first plane), faced from its open side instead of the selection and centered on what it cuts (`cuts`: whether it cuts a visible body; if not, the view keeps looking where it did); repeat while aligned to flip the side; preserves scale and projection"),
 CommandSpec::new("view.front", "Front View", crate::checked!("view.front", front)).icon("view_front").noundo().key("Ctrl+1").contract(&STANDARD_VIEW_CONTRACT).output(output_schema_for::<CameraReply>).params(STANDARD_PARAMS),
 CommandSpec::new("view.back", "Back View", crate::checked!("view.back", back)).icon("view_back").noundo().key("Ctrl+2").contract(&STANDARD_VIEW_CONTRACT).output(output_schema_for::<CameraReply>).params(STANDARD_PARAMS),
 CommandSpec::new("view.left", "Left View", crate::checked!("view.left", left)).icon("view_left").noundo().key("Ctrl+3").contract(&STANDARD_VIEW_CONTRACT).output(output_schema_for::<CameraReply>).params(STANDARD_PARAMS),
@@ -339,9 +339,78 @@ const NORMAL_TO_NEEDS: &str =
 /// The cosine from which a second pick runs along the view: within 1e-5 of a radian.
 const ALONG_VIEW: f64 = 1.0 - 5e-11;
 
+/// On an exact cylinder the oriented unit normal is the signed radial
+/// component of (point - origin) divided by R. This affine map commutes
+/// with the area mean. The centroid itself is generally inside the wall.
+fn cylinder_mean_pick(shape: &solidcraft_kernel::Body, index: usize) -> Option<cad_values::Vec3> {
+    let c = solidcraft_kernel::exact_cylinder_face(shape, index)?;
+    let (area, centroid) = shape.face_centroid(index).ok()??;
+    if !area.is_finite() || area <= 0.0 || !centroid.is_finite() || !c.radius.is_finite() || c.radius <= shape.tolerance() {
+        return None;
+    }
+    // A wide arc can still have a clear mean. Reject cancellation near the
+    // axis (a complete wall), allowing for the centroid's relative accuracy.
+    let gap = c.off(centroid);
+    if !gap.is_finite() || gap + shape.tolerance().max(1e-5 * c.radius) >= c.radius {
+        return None;
+    }
+    // The caller checks the trim and the material side at this point.
+    solidcraft_kernel::FaceSurface::Cylinder { origin: c.axis_point, axis: c.axis, radius: c.radius }.nearest(centroid)
+}
+
 /// The point and normal Look At uses, and how many picks into the selection it found them.
 fn normal_target(s: &Session) -> Option<(usize, cad_values::Vec3, cad_values::Vec3)> {
-    s.selection.iter().enumerate().find_map(|(at, pick)| pick_target(s, pick).map(|(point, normal)| (at, point, normal)))
+    let state = s.world_state().ok()?;
+    for (at, pick) in s.selection.iter().enumerate() {
+        let Sel::Face { body, index, point } = pick else {
+            if let Some((point, normal)) = pick_target(s, pick) {
+                return Some((at, point, normal));
+            }
+            continue;
+        };
+        let shape = &state.body(body)?.body;
+        if !point.is_finite() || *index >= shape.face_count() {
+            return None;
+        }
+        if let Some(plane) = shape.planar_face(*index) {
+            return Some((at, *point, plane.normal()));
+        }
+        // A selected circular boundary still identifies the rim (#38907).
+        if s.active_sketch.is_none()
+            && let Some((center, axis)) = s.selection.iter().find_map(|item| {
+                let Sel::Edge { body: name, index: edge, point: at } = item else { return None };
+                if name != body || !at.is_finite() {
+                    return None;
+                }
+                let (center, axis, _) = solidcraft_kernel::datum::edge_circle(shape, *edge).ok()?;
+                solidcraft_kernel::face_edge_indices(shape, *index).contains(edge).then_some((center, axis))
+            })
+        {
+            return Some((at, center, axis));
+        }
+        // Never skip an invalid face to look at an unrelated one. A later real
+        // pick on the same face can supply the point missing from an earlier pick.
+        let hit = if s.is_face_spot(pick) {
+            s.selection.iter().find_map(|item| match item {
+                Sel::Face { body: b, index: i, point: p } if b == body && i == index && !s.is_face_spot(item) => Some(*p),
+                _ => None,
+            })
+        } else {
+            Some(*point)
+        };
+        let target = |spot: cad_values::Vec3| {
+            let normal = shape.face_normal_at(*index, spot).ok()??;
+            normal.is_finite().then_some((spot, normal))
+        };
+        // Validate an explicit hit even when the segment determines the view.
+        // On a whole cylinder the normals cancel, so keep the original hit.
+        let picked = match hit {
+            Some(spot) => Some(target(spot)?),
+            None => None,
+        };
+        return cylinder_mean_pick(shape, *index).and_then(target).or(picked).map(|(point, normal)| (at, point, normal));
+    }
+    None
 }
 
 /// Where the pick after the one Look At faces puts the top of the screen (#38905): the way a flat
@@ -378,13 +447,10 @@ fn facing(cam: &Camera, direction: cad_values::Vec3, top: Option<(cad_values::Ve
     .unwrap_or_else(|| cam.looking_from(direction))
 }
 
+/// The point and normal of a pick other than a face ([`normal_target`] takes those).
 fn pick_target(s: &Session, selection: &Sel) -> Option<(cad_values::Vec3, cad_values::Vec3)> {
     let state = s.world_state().ok()?;
     match selection {
-        Sel::Face { body, index, point } if point.is_finite() => {
-            let plane = state.body(body)?.body.planar_face(*index)?;
-            Some((*point, plane.normal()))
-        }
         // The section's own plane, its normal towards the side it hides: that is where its cut
         // face is seen from.
         Sel::CutFace { plane, point, .. } => Some((*point, s.cut_plane_at(*plane, *point)?.normal)),
@@ -446,6 +512,14 @@ fn pick_target(s: &Session, selection: &Sel) -> Option<(cad_values::Vec3, cad_va
     }
 }
 
+fn normal_needs(s: &Session) -> &'static str {
+    if s.selection.iter().any(|item| matches!(item, Sel::Face { .. })) {
+        "the selected face has no unique viewing direction without a valid surface point"
+    } else {
+        NORMAL_TO_NEEDS
+    }
+}
+
 fn status_details(s: &mut Session, p: &Value) -> Result<Value> {
     let p = if p.is_null() { json!({}) } else { p.clone() };
     if !p.as_object().is_some_and(|object| object.is_empty()) {
@@ -468,7 +542,7 @@ fn normal_to(s: &mut Session, p: &Value) -> Result<Value> {
     let section = p.get("section").filter(|v| !v.is_null()).map(|v| super::section::faced_plane(s, v, cmd)).transpose()?;
     let picked = match section {
         Some(_) => None,
-        None => Some(normal_target(s).ok_or_else(|| bad(cmd, NORMAL_TO_NEEDS))?),
+        None => Some(normal_target(s).ok_or_else(|| bad(cmd, normal_needs(s)))?),
     };
     let cam = given_camera(s, p)?
         .filter(|cam| cam.yaw.abs() <= 1e6 && cam.roll.abs() <= 1e6 && cam.pitch.abs() <= std::f64::consts::FRAC_PI_2)
@@ -1498,6 +1572,145 @@ mod tests {
             assert!(s.execute("view.normal_to", &json!({})).is_err());
             assert_eq!(s.camera, before);
         }
+    }
+
+    fn check_surface(s: &mut Session, point: [f64; 3], expected: Vec3) -> usize {
+        let body = s.world_state().unwrap().bodies[0].name.clone();
+        s.execute("select.set", &json!({"items":[{"type":"face","body":body,"point":point}]})).unwrap();
+        let cam = Camera { distance: 123., fov: 0.6, ..Default::default() };
+        s.execute("view.front", &json!({"camera":cam})).unwrap();
+        let (selection, history) = (s.selection.clone(), s.undo.len());
+        for direction in [expected, -expected] {
+            s.execute("view.normal_to", &json!({})).unwrap();
+            let view = s.camera.unwrap();
+            assert!(view.back().dist(direction) < 2e-6);
+            assert!(view.target.dist(Vec3::from(point)) < 1e-8);
+            assert_eq!((view.distance, view.fov), (cam.distance, cam.fov));
+            assert_eq!(s.selection, selection);
+            assert_eq!(s.undo.len(), history);
+        }
+        let Sel::Face { index, .. } = &selection[0] else { panic!() };
+        *index
+    }
+
+    fn refused_face(s: &mut Session, item: Value) {
+        s.execute("select.set", &json!({"items":[item]})).unwrap();
+        let before = (s.camera, s.selection.clone(), s.undo.len());
+        let err = s.execute("view.normal_to", &json!({})).unwrap_err();
+        assert!(err.to_string().contains("surface point"), "{err}");
+        assert_eq!((s.camera, s.selection.clone(), s.undo.len()), before);
+    }
+
+    #[test]
+    fn normal_to_selection_uses_the_same_bisector_across_a_cylindrical_fillet() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":40,"width":30,"height":20})).unwrap();
+        s.execute("solid.fillet", &json!({"edges":[[40,30,10]],"radius":5})).unwrap();
+        let body = s.world_state().unwrap().bodies[0].name.clone();
+        let face = |point: [i32; 3]| json!({"type":"face","body":body,"point":point});
+        s.execute("select.set", &json!({"items":[face([38,29,4])]})).unwrap();
+        let Sel::Face { index, .. } = s.selection[0] else { panic!() };
+        let d = std::f64::consts::FRAC_1_SQRT_2;
+        for item in [face([38, 29, 4]), face([39, 28, 16]), json!({"type":"face","body":body,"index":index})] {
+            s.execute("select.set", &json!({"items":[item]})).unwrap();
+            s.execute("view.front", &json!({})).unwrap();
+            let before = (s.selection.clone(), s.undo.len());
+            for direction in [Vec3::new(d, d, 0.), Vec3::new(-d, -d, 0.)] {
+                s.execute("view.normal_to", &json!({})).unwrap();
+                let camera = s.camera.unwrap();
+                assert!(camera.back().dist(direction) < 2e-6);
+                assert!(camera.target.dist(Vec3::new(35. + 5. * d, 25. + 5. * d, 10.)) < 1e-5);
+                assert_eq!((s.selection.clone(), s.undo.len()), before);
+            }
+        }
+        // A bad explicit pick on the same patch must never fall back to the mean.
+        refused_face(&mut s, json!({"type":"face","body":body,"index":index,"point":[35,25,10]}));
+    }
+
+    #[test]
+    fn normal_to_section_overrides_a_wall_pick_without_replacing_it() {
+        let mut s = Session::default();
+        s.execute("solid.cylinder", &json!({"body_name":"Round","radius":5,"height":10})).unwrap();
+        s.execute("inspect.section", &json!({"plane":"XY","at":6})).unwrap();
+        s.execute("select.set", &json!({"items":[{"type":"face","body":"Round","point":[3,4,5]}]})).unwrap();
+        s.execute("view.front", &json!({})).unwrap();
+        let selection = s.selection.clone();
+        let section = s.execute("view.normal_to", &json!({"section":1})).unwrap();
+        assert_eq!(section["cuts"], true);
+        assert!(s.camera.unwrap().target.dist(Vec3::new(0., 0., 6.)) < 1e-6);
+        let wall = s.execute("view.normal_to", &json!({})).unwrap();
+        assert!(wall.get("cuts").is_none());
+        let camera = s.camera.unwrap();
+        assert!(camera.back().dist(Vec3::new(0.6, 0.8, 0.)) < 2e-6);
+        assert!(camera.target.dist(Vec3::new(3., 4., 5.)) < 1e-8);
+        assert_eq!(s.selection, selection);
+    }
+
+    #[test]
+    fn normal_to_selection_distinguishes_a_pick_from_a_face_spot() {
+        let mut s = Session::default();
+        s.execute("solid.cylinder", &json!({"body_name":"Round","radius":5,"height":10})).unwrap();
+        let index = check_surface(&mut s, [3., 4., 5.], Vec3::new(0.6, 0.8, 0.));
+        refused_face(&mut s, json!({"type":"face","body":"Round","index":index}));
+        // An explicit hit may be exactly the representative point.
+        let hit = s.selection[0].clone();
+        s.execute("select.set", &json!({"items":[hit],"add":true})).unwrap();
+        assert_eq!(s.selection.len(), 1);
+        assert!(s.selection_input(&s.selection[0]).get("point").is_some());
+        for point in [[0, 0, 5], [3, 4, 12]] {
+            refused_face(&mut s, json!({"type":"face","body":"Round","index":index,"point":point}));
+        }
+        check_surface(&mut s, [0., 0., 10.], Vec3::Z);
+    }
+
+    #[test]
+    fn normal_to_selection_keeps_a_whole_wall_through_rename_and_named_selection() {
+        let mut s = Session::default();
+        s.execute("solid.cylinder", &json!({"body_name":"Round","radius":5,"height":10})).unwrap();
+        let index = check_surface(&mut s, [3., 4., 5.], Vec3::new(0.6, 0.8, 0.));
+        s.execute("named_selection.save", &json!({"name":"Hit"})).unwrap();
+        s.execute("select.set", &json!({"items":[{"type":"face","body":"Round","index":index}]})).unwrap();
+        s.execute("body.rename", &json!({"body":"Round","name":"Shaft"})).unwrap();
+        assert!(matches!(&s.selection[..], [Sel::Face { body, .. }] if body == "Shaft"));
+        let before = s.camera;
+        assert!(s.execute("view.normal_to", &json!({})).is_err());
+        assert_eq!(s.camera, before);
+        s.execute("named_selection.save", &json!({"name":"Wall"})).unwrap();
+        s.execute("named_selection.apply", &json!({"selection":"Hit"})).unwrap();
+        s.execute("view.normal_to", &json!({})).unwrap();
+        let before = s.camera;
+        s.execute("named_selection.apply", &json!({"selection":"Wall"})).unwrap();
+        assert_eq!(s.selection.len(), 1);
+        assert!(s.is_face_spot(&s.selection[0]));
+        assert!(s.execute("view.normal_to", &json!({})).is_err());
+        assert_eq!(s.camera, before);
+    }
+
+    #[test]
+    fn normal_to_selection_uses_placed_and_inward_normals() {
+        let mut s = Session::default();
+        s.execute("component.create", &json!({"name":"Part","grounded":false})).unwrap();
+        s.execute("solid.cylinder", &json!({"radius":5,"height":10})).unwrap();
+        s.execute("occurrence.move", &json!({"occurrence":"Part:1","axis":[1,0,0],"angle":"90 deg","translate":[50,20,10]})).unwrap();
+        check_surface(&mut s, [53., 15., 14.], Vec3::new(0.6, 0., 0.8));
+
+        let mut s = Session::default();
+        s.execute("solid.cylinder", &json!({"radius":10,"height":10})).unwrap();
+        s.execute("solid.cylinder", &json!({"radius":5,"base":[0,0,-1],"height":12,"operation":"cut"})).unwrap();
+        check_surface(&mut s, [3., 4., 5.], Vec3::new(-0.6, -0.8, 0.));
+    }
+
+    #[test]
+    fn normal_to_selection_needs_a_regular_point_on_a_cone_or_sphere() {
+        let mut s = Session::default();
+        s.execute("solid.cone", &json!({"body_name":"Cone","radius":5,"top_radius":0,"height":10})).unwrap();
+        let index = check_surface(&mut s, [1.5, 2., 5.], Vec3::new(0.6, 0.8, 0.5).normalized().unwrap());
+        refused_face(&mut s, json!({"type":"face","body":"Cone","index":index,"point":[0,0,10]}));
+        refused_face(&mut s, json!({"type":"face","body":"Cone","index":index}));
+        let mut s = Session::default();
+        s.execute("solid.sphere", &json!({"body_name":"Ball","radius":5})).unwrap();
+        let index = check_surface(&mut s, [3., 4., 0.], Vec3::new(0.6, 0.8, 0.));
+        refused_face(&mut s, json!({"type":"face","body":"Ball","index":index}));
     }
 
     #[test]

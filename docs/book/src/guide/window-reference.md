@@ -317,6 +317,11 @@ to panning, even during the same gesture. Shift does not snap this gesture to st
 orbit gestures do nothing on flat 2D pages. Other presets keep their existing scroll behaviour.
 Shift+middle orbits freely in **Fusion (Middle pan, Shift orbit)** and **Inventor (Middle pan, Ctrl zoom)**.
 
+Select a cylindrical fillet and press **Ctrl+8** (**Look At**). The view faces the
+middle of the bend wherever you clicked. On a complete cylinder or another curved
+surface, the view follows the normal at the original click. Select a circular rim
+for an end view. If the selection has no unique direction, the view stays put.
+
 Select a straight model edge and press **Ctrl+8** (**Look At**) to look along it at the
 picked point. A circle or arc faces you with its centre in view, or with the arc alone
 where the centre is too far away for your zoom. Other planar edges face you at the pick.
@@ -329,7 +334,7 @@ click the face to look at, then **Ctrl**-click the one for the top. The second f
 points up, or the edge runs upwards, also after the view flips. A second pick that points
 straight at you or away from you changes nothing, and neither do further picks.
 
-With **SolidWorks (Middle orbit, Shift zoom)**, right-click a planar face, supported
+With **SolidWorks (Middle orbit, Shift zoom)**, right-click a face at the desired point, a supported
 edge or finished sketch curve and choose **Normal to Selection** to use Look At.
 Picking **SolidWorks (Middle orbit, Shift zoom)** turns **Right drag orbits** off and sets
 Middle double-click to Fit. Both can be changed back afterwards.

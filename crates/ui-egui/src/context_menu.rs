@@ -4341,6 +4341,8 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
         let line = if over_view && mark.is_none() { crate::drawing_sheet_page::line_under(app, at) } else { None };
         let cell = title_cell_under(app, at);
         let before = app.session.selection.clone();
+        // Picking a mark clears the selection, and with it which faces were picked whole.
+        let spots: Vec<Sel> = before.iter().filter(|item| app.session.is_face_spot(item)).cloned().collect();
         let picks = mark.as_ref().is_some_and(|mark| !auto_marks::is_picked(app, &auto_marks::Which::of(mark)));
         if let Some(mark) = &mark {
             auto_marks::pick(app, mark.clone());
@@ -4348,7 +4350,7 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
         open_on_sheet(app, at, held, if mark.is_some() { None } else { under });
         // The mark took the selection's place: Select Other goes back to what was selected before.
         if picks {
-            app.menu.picked = Some(MenuSelection { at, before, made: app.session.selection.clone(), ink_paths: Default::default() });
+            app.menu.picked = Some(MenuSelection { at, before, spots, made: app.session.selection.clone(), ink_paths: Default::default() });
         }
         app.menu.drawing_line = line;
         app.menu.auto_mark = mark;
@@ -4450,24 +4452,46 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
 
 /// A right-click on something not selected selects it first, so the menu is about what is under
 /// the cursor; something already in the selection keeps the whole selection.
-fn select_under(app: &mut SolveApp, at: Pos2, before: Vec<Sel>, sel: Sel) {
-    if !in_selection(app, &sel) {
-        let ink_paths = app
-            .viewport
-            .ink_selected_paths
-            .iter()
-            .filter(|((uid, _, _), _)| *uid == app.session.uid)
-            .map(|(key, path)| (key.clone(), path.clone()))
-            .collect();
-        let items = crate::sketch_group_tree::whole_groups(&app.session, vec![sel]);
-        let _ = app.run("select.set", json!({ "items": items }));
-        app.menu.picked = Some(MenuSelection { at, before, made: app.session.selection.clone(), ink_paths });
+fn select_under(app: &mut SolveApp, at: Pos2, before: Vec<Sel>, mut sel: Sel) {
+    // A right-click supplies the missing hit without discarding other picks
+    // or replacing a deliberate earlier hit on the same face.
+    let replace = before.iter().position(|item| app.session.is_face_spot(item) && crate::selection::same_item(item, &sel));
+    if replace.is_none() && in_selection(app, &sel) {
+        return;
+    }
+    let ink_paths = app
+        .viewport
+        .ink_selected_paths
+        .iter()
+        .filter(|((uid, _, _), _)| *uid == app.session.uid)
+        .map(|(key, path)| (key.clone(), path.clone()))
+        .collect();
+    let spots: Vec<_> = before.iter().filter(|item| app.session.is_face_spot(item)).cloned().collect();
+    crate::viewport::refine_face_hit(app, &mut sel);
+    let items = if let Some(i) = replace {
+        let mut items = before.clone();
+        let Some(item) = items.get_mut(i) else { return };
+        *item = sel;
+        items
+    } else {
+        crate::sketch_group_tree::whole_groups(&app.session, vec![sel])
+    };
+    if app.run("select.set", json!({ "items": items })).is_ok() {
+        if let Some(i) = replace {
+            for spot in &spots {
+                if Some(spot) != before.get(i) {
+                    app.session.mark_face_spots(std::slice::from_ref(spot));
+                }
+            }
+        }
+        app.menu.picked = Some(MenuSelection { at, before, spots, made: app.session.selection.clone(), ink_paths });
     }
 }
 
 struct MenuSelection {
     at: Pos2,
     before: Vec<Sel>,
+    spots: Vec<Sel>,
     made: Vec<Sel>,
     ink_paths: crate::brush_3d::InkPickPaths,
 }
@@ -4508,6 +4532,7 @@ pub(crate) fn restore_picked(app: &mut SolveApp, at: Pos2) {
         && app.session.selection == picked.made
         && app.run("select.set", json!({ "items": picked.before })).is_ok()
     {
+        app.session.mark_face_spots(&picked.spots);
         app.viewport.ink_selected_paths.extend(picked.ink_paths);
         if app.menu.auto_mark.is_some() && crate::drawing_workspace::active(app) {
             crate::drawing_sheet_page::auto_marks::clear(app);
@@ -5125,6 +5150,26 @@ fn workspace_rows(list: Vec<Item>) -> Vec<Item> {
 mod tests {
     use super::*;
     use cad_geom::det::DetMath;
+
+    #[test]
+    fn right_click_supplies_a_wall_hit_and_restoring_the_menu_keeps_the_whole_face() {
+        let mut h = crate::scenario::Harness::new();
+        let app = &mut h.app;
+        app.run("solid.cylinder", json!({"body_name":"Round","radius":5,"height":10})).unwrap();
+        app.run("select.set", json!({"items":[{"type":"face","body":"Round","point":[3,4,5]}]})).unwrap();
+        let hit = app.session.selection[0].clone();
+        let Sel::Face { index, .. } = &hit else { panic!() };
+        app.run("select.set", json!({"items":[{"type":"face","body":"Round","index":index},{"type":"face","body":"Round","point":[0,0,10]}]}))
+            .unwrap();
+        let before = app.session.selection.clone();
+        assert!(app.session.is_face_spot(&before[0]));
+        select_under(app, Pos2::ZERO, before.clone(), hit.clone());
+        assert_eq!(app.session.selection, [hit, before[1].clone()]);
+        assert!(!app.session.is_face_spot(&app.session.selection[0]));
+        restore_picked(app, Pos2::ZERO);
+        assert_eq!(app.session.selection, before);
+        assert!(app.session.is_face_spot(&app.session.selection[0]));
+    }
 
     #[test]
     fn repeat_item_translates_the_command_and_template() {
