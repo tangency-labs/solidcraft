@@ -4912,6 +4912,15 @@ fn pump_tools(app: &mut SolveApp) {
     pump_tools_for(&mut app.agent_chat, &mut app.session, &app.preferences, &app.policy, &mut app.chat_jobs.held, None, None, true, None);
 }
 
+/// A request [`send_home`] sent on waits in the queue of all tabs: the shown tab's own goes along
+/// with that tab when the user looks at another, and would run it on the wrong design.
+fn keep_sent_home(app: &mut SolveApp) {
+    let held = &mut app.chat_jobs.held;
+    while let Some(req) = held.iter().position(|req| req.home_guard.is_some() && names_document(req)).and_then(|at| held.remove(at)) {
+        app.control_held.push_back(req);
+    }
+}
+
 /// Whether putting another design in place of `session`'s loses work. An import not changed
 /// since it was opened is all in its file.
 fn has_unsaved_changes(session: &solidcraft_engine::Session) -> bool {
@@ -5631,6 +5640,7 @@ pub fn poll(app: &mut SolveApp, ctx: &egui::Context) {
     if !app.preferences.agent_shared_session {
         poll_background_chats(app, ctx);
     }
+    keep_sent_home(app);
     if !app.agent_chat.held.is_empty()
         || app.agent_chat.state() == State::Busy
         || (app.preferences.agent_shared_session && app.docs.background_mut().any(|s| s.jobs.chat_jobs.is_busy()))
