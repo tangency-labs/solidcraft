@@ -31,12 +31,21 @@ static OFFERED: RwLock<Vec<Arc<dyn HeldKernel>>> = RwLock::new(Vec::new());
 #[allow(clippy::type_complexity)]
 static START: RwLock<Option<(Vec<Arc<dyn HeldKernel>>, Route)>> = RwLock::new(None);
 
+/// The kernel designs run on, each held to it alone ([`set_for_designs`]).
+static DESIGNS: RwLock<Option<Arc<dyn HeldKernel>>> = RwLock::new(None);
+
 thread_local! {
+    static SCOPED_DESIGNS: RefCell<Option<WorkKernel>> = const { RefCell::new(None) };
     static SCOPED: RefCell<Option<Arc<dyn HeldKernel>>> = const { RefCell::new(None) };
     static BYPASSED: Cell<bool> = const { Cell::new(false) };
     static SCOPED_FALLBACK: Cell<Option<Fallback>> = const { Cell::new(None) };
     static WORK: RefCell<Option<WorkKernel>> = const { RefCell::new(None) };
+    static CROSSING: Cell<bool> = const { Cell::new(false) };
+    static NOTES: RefCell<Option<Notes>> = const { RefCell::new(None) };
 }
+
+/// Where the kernels' notes of a piece of work are gathered ([`noting`]), from all its threads.
+type Notes = Arc<std::sync::Mutex<Vec<crate::Note>>>;
 
 /// The one kernel a piece of work runs on ([`WorkKernel::run`]), whatever the program's route
 /// says: solidcore, or a kernel the program has. Two designs open side by side can each run on
@@ -48,6 +57,12 @@ thread_local! {
 /// one (a raised band the kernel does not take is built from solidcore's form of the body).
 #[derive(Clone, Debug, Default)]
 pub struct WorkKernel(Option<Arc<dyn HeldKernel>>);
+
+// A design holds one, and work on a design is caught when it panics. A kernel is asked by many
+// threads at once and the router catches a panic in each ask, so what a panic leaves of one is what
+// the next ask finds with or without a design.
+impl std::panic::UnwindSafe for WorkKernel {}
+impl std::panic::RefUnwindSafe for WorkKernel {}
 
 impl WorkKernel {
     /// Solidcore alone: no other kernel is asked.
@@ -80,13 +95,19 @@ impl WorkKernel {
         self.0.as_ref().map_or(crate::route::SOLIDCORE, |k| k.backend().0)
     }
 
+    /// The version the kernel gives; `None` for one that gives none, and for solidcore.
+    #[must_use]
+    pub fn version(&self) -> Option<String> {
+        self.0.as_ref().and_then(|k| k.version())
+    }
+
     /// `f` run on this kernel, on this thread and on the worker threads the kernel's helpers start
     /// for it ([`ThreadKernels`]). A kernel or a fallback the caller set on the thread ([`with`],
     /// [`with_fallback`]) does not reach into it; inside a kernel's own work ([`bypassed`]) no
     /// kernel is asked here either. The thread's earlier choice comes back after, even when `f`
     /// panics.
     pub fn run<R>(&self, f: impl FnOnce() -> R) -> R {
-        ThreadKernels { work: Some(self.clone()), scoped: None, fallback: None, bypassed: thread_kernels().bypassed }.within(f)
+        ThreadKernels { work: Some(self.clone()), scoped: None, fallback: None, crossing: false, ..ThreadKernels::kept() }.within(f)
     }
 }
 
@@ -100,6 +121,8 @@ pub struct ThreadKernels {
     scoped: Option<Arc<dyn HeldKernel>>,
     bypassed: bool,
     fallback: Option<Fallback>,
+    crossing: bool,
+    notes: Option<Notes>,
 }
 
 /// This thread's [`ThreadKernels`], to run work under on another thread.
@@ -110,10 +133,18 @@ pub fn thread_kernels() -> ThreadKernels {
         scoped: SCOPED.with(|s| s.borrow().clone()),
         bypassed: BYPASSED.with(Cell::get),
         fallback: SCOPED_FALLBACK.with(Cell::get),
+        crossing: CROSSING.with(Cell::get),
+        notes: NOTES.with(|n| n.borrow().clone()),
     }
 }
 
 impl ThreadKernels {
+    /// What of this thread's a run on another kernel ([`WorkKernel::run`]) keeps.
+    fn kept() -> ThreadKernels {
+        let ThreadKernels { bypassed, notes, .. } = thread_kernels();
+        ThreadKernels { bypassed, notes, ..ThreadKernels::default() }
+    }
+
     /// Makes these this thread's own, and gives those it had.
     fn set(self) -> ThreadKernels {
         ThreadKernels {
@@ -121,6 +152,8 @@ impl ThreadKernels {
             scoped: SCOPED.with(|s| s.replace(self.scoped)),
             bypassed: BYPASSED.with(|b| b.replace(self.bypassed)),
             fallback: SCOPED_FALLBACK.with(|s| s.replace(self.fallback)),
+            crossing: CROSSING.with(|c| c.replace(self.crossing)),
+            notes: NOTES.with(|n| n.replace(self.notes)),
         }
     }
 
@@ -136,6 +169,62 @@ impl ThreadKernels {
         let _restore = Restore(self.clone().set());
         f()
     }
+}
+
+/// `f` run, with what the kernels said of the bodies they made in it ([`noted`]), in the order they
+/// said it and each only once. An inner call takes the notes of its own part: the caller of that
+/// part keeps those of the bodies it keeps ([`noted`] again), and lets the others go.
+pub fn noting<R>(f: impl FnOnce() -> R) -> (R, Vec<crate::Note>) {
+    let notes = Notes::default();
+    let made = ThreadKernels { notes: Some(notes.clone()), ..thread_kernels() }.within(f);
+    let mut said: Vec<crate::Note> = Vec::new();
+    for note in std::mem::take(&mut *notes.lock().unwrap_or_else(PoisonError::into_inner)) {
+        if !said.contains(&note) {
+            said.push(note);
+        }
+    }
+    (made, said)
+}
+
+/// Gives `notes` to the work under way ([`noting`]); outside any they are let go.
+pub fn noted(notes: Vec<crate::Note>) {
+    if let Some(said) = NOTES.with(|n| n.borrow().clone()) {
+        said.lock().unwrap_or_else(PoisonError::into_inner).extend(notes);
+    }
+}
+
+/// `f` run where bodies of two kernels may meet in one operation, as the kernel of the work takes
+/// the other's in. Work on one kernel ([`WorkKernel::run`]) refuses that everywhere else. Each
+/// place that calls this is a crossing by design; it says there which bodies cross and why.
+pub fn crossing<R>(f: impl FnOnce() -> R) -> R {
+    ThreadKernels { crossing: true, ..thread_kernels() }.within(f)
+}
+
+/// Whether bodies of two kernels may meet in one operation here ([`crossing`]).
+pub fn may_cross() -> bool {
+    CROSSING.with(Cell::get)
+}
+
+/// The one kernel this thread's operations are held to: its work's ([`WorkKernel::run`]). `None`
+/// where the program's route decides, where a caller named a kernel ([`with`]), and inside a
+/// kernel's own work ([`bypassed`]).
+pub fn held_to() -> Option<WorkKernel> {
+    if BYPASSED.with(Cell::get) || SCOPED.with(|s| s.borrow().is_some()) {
+        return None;
+    }
+    work()
+}
+
+/// `f` run on the program's own kernels, also inside work that runs on one of its own
+/// ([`WorkKernel::run`]).
+pub fn on_the_programs<R>(f: impl FnOnce() -> R) -> R {
+    ThreadKernels { work: None, crossing: false, ..thread_kernels() }.within(f)
+}
+
+/// `f` to be run on another thread, on the kernels this one asks now ([`thread_kernels`]).
+pub fn carrying<R>(f: impl FnOnce() -> R) -> impl FnOnce() -> R {
+    let kernels = thread_kernels();
+    move || kernels.within(f)
 }
 
 /// The kernel this thread's work runs on ([`WorkKernel::run`]); `None` where the program's route
@@ -166,6 +255,36 @@ pub fn install(kernels: Vec<Arc<dyn HeldKernel>>, route: Route) {
 /// in the list.
 pub fn offer(kernels: Vec<Arc<dyn HeldKernel>>) {
     *OFFERED.write().unwrap_or_else(PoisonError::into_inner) = kernels;
+}
+
+/// Sets the kernel a design runs on, alone ([`WorkKernel::run`]), when it opens and can be built on
+/// it whole ([`for_designs`]). The composition root calls this once, at start. No build we ship does:
+/// every design then runs on the program's kernels, as ever.
+pub fn set_for_designs(kernel: Option<Arc<dyn HeldKernel>>) {
+    *DESIGNS.write().unwrap_or_else(PoisonError::into_inner) = kernel;
+}
+
+/// The kernel a design is to run on alone: the one [`with_for_designs`] set on this thread, else the
+/// program's ([`set_for_designs`]). `None` where designs run on the program's route.
+pub fn for_designs() -> Option<WorkKernel> {
+    if let Some(scoped) = SCOPED_DESIGNS.with(|d| d.borrow().clone()) {
+        return Some(scoped);
+    }
+    DESIGNS.read().unwrap_or_else(PoisonError::into_inner).clone().map(WorkKernel::only)
+}
+
+/// `f` run with designs opened on this thread to run on `kernel`, whatever the program's: for a test.
+/// The thread's earlier choice comes back after, even when `f` panics.
+pub fn with_for_designs<R>(kernel: Arc<dyn HeldKernel>, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<WorkKernel>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0.take();
+            SCOPED_DESIGNS.with(|d| *d.borrow_mut() = before);
+        }
+    }
+    let _restore = Restore(SCOPED_DESIGNS.with(|d| d.borrow_mut().replace(WorkKernel::only(kernel))));
+    f()
 }
 
 /// The names of the kernels the program may be switched to ([`offer`]), solidcore not among
@@ -229,6 +348,19 @@ pub fn first() -> Option<String> {
 /// else the program's ([`install`]), all solidcore unless the composition root set one.
 pub fn route() -> Route {
     work().map_or_else(program_route, |w| Route::first(Some(w.name())))
+}
+
+/// The route of this thread's work ([`route`]) as a cache kept on disk names it: `route:*=other`,
+/// with ` alone` where the work runs on that kernel and no other ([`WorkKernel::run`]), since on the
+/// program's route solidcore may have helped out. `None` where solidcore makes everything, whichever
+/// of the two it is.
+pub fn route_for_a_cache() -> Option<String> {
+    cache_words(&route().spelling(), work().is_some())
+}
+
+fn cache_words(spelling: &std::collections::BTreeMap<String, String>, alone: bool) -> Option<String> {
+    let spelled: Vec<String> = spelling.iter().map(|(op, k)| format!("{op}={k}")).collect();
+    (!spelled.is_empty()).then(|| format!("route:{}{}", spelled.join(","), if alone { " alone" } else { "" }))
 }
 
 /// The program's own route ([`install`]), whatever this thread's work runs on.
@@ -574,6 +706,25 @@ mod tests {
         active().map(|k| k.backend().0)
     }
 
+    /// The notes of a piece of work are gathered from its threads and from a run on another kernel
+    /// inside it, each once. An inner gathering takes its own part's; outside any they go nowhere.
+    #[test]
+    fn notes_reach_the_work_that_asked_for_them() {
+        let note = |text: &str| crate::Note { text: text.into(), at: Vec::new() };
+        let (inner, said) = noting(|| {
+            noted(vec![note("a"), note("b")]);
+            WorkKernel::solidcore().run(|| noted(vec![note("a"), note("c")]));
+            std::thread::scope(|s| {
+                s.spawn(carrying(|| noted(vec![note("d")])));
+            });
+            noting(|| noted(vec![note("e")])).1
+        });
+        assert_eq!(inner, [note("e")]);
+        assert_eq!(said, ["a", "b", "c", "d"].map(note));
+        noted(vec![note("f")]);
+        assert_eq!(noting(|| ()).1, []);
+    }
+
     /// A scoped kernel is asked on its thread only while `with` runs, and `bypassed` asks none,
     /// both restoring the earlier state after.
     #[test]
@@ -659,6 +810,7 @@ mod tests {
                 assert!(!asks(BackendId("probe")) && !asks(BackendId("alt")) && route().is_all_solidcore());
             });
             assert_eq!(chosen().0, Some("probe"), "the outer work's kernel is back");
+            assert_eq!(on_the_programs(chosen), program, "the program's own, inside the work too");
             bypassed(|| assert_eq!(active_name(), None, "a kernel's own work is not asked for again"));
             with(Arc::new(Named("inner")), || assert_eq!(active_name(), Some("inner")));
             with_fallback(Fallback::Solidcore, || assert_eq!(fallback(), Fallback::Solidcore));
@@ -668,6 +820,38 @@ mod tests {
         assert!(failed.is_err());
         assert_eq!((chosen(), route()), (program, route_of_program));
         install(Vec::new(), Route::default());
+    }
+
+    /// A cache names the kernel asked first, or the operations sent to one, and tells work on that
+    /// kernel alone from the program's route, where solidcore may have helped out. All on solidcore
+    /// has no name, for a piece of work as for the program.
+    #[test]
+    fn a_cache_tells_work_on_one_kernel_from_the_programs_route_to_it() {
+        let _routing = routing();
+        assert_eq!(route_for_a_cache(), None);
+        WorkKernel::solidcore().run(|| assert_eq!(route_for_a_cache(), None));
+        register(Arc::new(Named("alt")));
+        assert_eq!(route_for_a_cache().as_deref(), Some("route:*=alt"));
+        WorkKernel::only(Arc::new(Named("alt"))).run(|| assert_eq!(route_for_a_cache().as_deref(), Some("route:*=alt alone")));
+        WorkKernel::solidcore().run(|| assert_eq!(route_for_a_cache(), None));
+        install(vec![Arc::new(Named("alt"))], Route::parse("fillet=alt").0);
+        assert_eq!(route_for_a_cache().as_deref(), Some("route:fillet=alt"));
+        install(Vec::new(), Route::default());
+    }
+
+    /// Designs run on the program's kernels until one is named for them; a thread's own choice stands
+    /// before it, and goes when its work ends.
+    #[test]
+    fn designs_have_a_kernel_of_their_own_once_one_is_named() {
+        let _routing = routing();
+        let name = || for_designs().map(|k| k.name());
+        assert_eq!(name(), None);
+        with_for_designs(Arc::new(Named("mine")), || assert_eq!(name(), Some("mine")));
+        set_for_designs(Some(Arc::new(Named("alt"))));
+        with_for_designs(Arc::new(Named("mine")), || assert_eq!(name(), Some("mine")));
+        assert_eq!((name(), first()), (Some("alt"), None), "the program's route is as it was");
+        set_for_designs(None);
+        assert_eq!(name(), None);
     }
 
     /// Switching the program inside a piece of work switches the program, not the work, and the
@@ -725,7 +909,9 @@ mod tests {
             (all, bypassed(thread_kernels), with(Arc::new(Named("inner")), || with_fallback(Fallback::Solidcore, thread_kernels)))
         });
         let (work, own, scoped) = handed;
+        let carried = WorkKernel::only(Arc::new(Named("carried"))).run(|| carrying(active_name));
         std::thread::spawn(move || {
+            assert_eq!(carried(), Some("carried"));
             assert_eq!(work.within(|| (active_name(), fallback())), (Some("probe"), Fallback::Refuse));
             assert_eq!(own.within(active_name), None);
             assert_eq!(scoped.within(|| (active_name(), fallback())), (Some("inner"), Fallback::Solidcore));

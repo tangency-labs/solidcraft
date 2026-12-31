@@ -347,6 +347,50 @@ fn rotate_handle_updates_the_angle_without_moving_the_camera() {
     assert_eq!(serde_json::to_value(&*h.app.session.doc).unwrap(), before);
 }
 
+/// #15113: close up, the pivot can lie far outside the view. The arrows show in the view then, drag
+/// the body as they do at the pivot, and go back to the pivot once it shows.
+#[test]
+fn move_handles_stay_in_the_view_when_the_pivot_is_outside_it() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 100, "width": 100, "height": 20})).unwrap();
+    h.step(&json!({"call": "ui.view", "params": {"view": "iso"}})).unwrap();
+    h.app.start("solid.move");
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Body { name: "Body1".into() }];
+    h.frames(5);
+    let shown = |h: &crate::scenario::Harness| {
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        let d = h.app.dialog.as_ref().unwrap();
+        (triad(&h.app, d).unwrap(), handles(&h.app, d, &proj).unwrap(), proj)
+    };
+    let (pivot, drawn, _) = shown(&h);
+    assert_eq!(pivot.center, drawn.center, "the pivot shows, so the handles are on it");
+    assert!(drawn.rotate);
+    for fov in [0.0, 0.8] {
+        // A corner of the box from 6 mm away.
+        h.app.cam.target = Vec3::new(100.0, 0.0, 20.0);
+        h.app.cam.distance = 6.0;
+        h.app.cam.fov = fov;
+        h.frames(5);
+        let camera = h.app.cam;
+        let (pivot, drawn, proj) = shown(&h);
+        assert!(proj.to_screen(pivot.center).is_none_or(|p| !proj.rect.contains(p)), "the pivot is out of the view");
+        let free = h.app.viewport.layout.as_ref().unwrap().drawable;
+        let region = gizmo::handles_region(&proj, &drawn).unwrap();
+        assert!(free.expand(gizmo::HIT_TOLERANCE + 1.0).contains_rect(region), "{region:?} in {free:?}");
+        assert!(!drawn.rotate, "a ring would turn about a point that can't be seen");
+        let start = h.at(&json!({"handle": "move_x"})).unwrap();
+        let before = drawn.center;
+        let far = proj.to_screen(before + Vec3::X * 0.5).unwrap() - proj.to_screen(before).unwrap();
+        let end = [start[0] + f64::from(far.x), start[1] + f64::from(far.y)];
+        h.step(&json!({"drag": [start, end], "steps": 12})).unwrap();
+        let p = params(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        let moved = (triad(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().center - pivot.center).x;
+        assert!((moved - 0.5).abs() < 0.11, "{moved} {p}");
+        assert_eq!(h.app.cam, camera, "the handle owns the drag");
+        assert!(!h.app.dialog.as_ref().unwrap().extra.contains_key("drag0_handles"));
+    }
+}
+
 /// Rotate about a picked body edge keeps the edge (#17974): the command gets it as `about`, the
 /// Move saves it, and a move dragged before the turn takes the turn with the edge.
 #[test]
@@ -5831,6 +5875,162 @@ fn rotate_pivot_takes_a_sketch_point_on_another_copy() {
     near(got, Vec3::new(5.0, 45.0, 10.0));
 }
 
+fn cylinder_picking_from() -> crate::scenario::Harness {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.cylinder", json!({"radius": 8, "height": 40})).unwrap();
+    h.app.cam.distance = 115.;
+    h.settle();
+    h.app.start("solid.move");
+    let d = h.app.dialog.as_mut().unwrap();
+    d.kind = kind(POINT_TO_POINT, &h.app.session.doc);
+    d.inputs = inputs(POINT_TO_POINT);
+    d.inputs[0].items = vec![Sel::Body { name: "Body1".into() }];
+    d.active = 1;
+    h
+}
+
+/// Both points come from a circular edge. A hold reaches the far centre through the wall.
+/// On the near cap, a Shift-click still toggles the body just like a visible flat face.
+#[test]
+fn held_rim_center_only_takes_priority_through_the_cylinder_wall() {
+    for z in [0., 40.] {
+        let mut h = cylinder_picking_from();
+        h.app.fit_view();
+        h.settle();
+        h.app.dialog.as_mut().unwrap().point_pick_through = true;
+        let Some(Sel::Edge { body, index, point }) = crate::dialogs::edge_sel(&h.app.session, Vec3::new(8., 0., z)) else { panic!("no rim at {z}") };
+        h.app.viewport.hover = Some(crate::viewport::Hit::Edge { body, index, mid: point, point });
+        crate::snap_wake::update(&mut h.app, &[], false, None);
+        let centre = Vec3::new(0., 0., z);
+        assert!(woken_has(&h, centre));
+        h.step(&json!({"click":{"world":[0,0,z]},"shift":true})).unwrap();
+        let inputs = &h.app.dialog.as_ref().unwrap().inputs;
+        let from = &inputs[1].items;
+        if z == 0. {
+            assert!(matches!(from.as_slice(), [Sel::Vertex { point, .. }] if point.dist(centre) < 1e-9), "{from:?}");
+            assert_eq!(inputs[0].items.len(), 1);
+        } else {
+            assert!(from.is_empty(), "{from:?}");
+            assert!(inputs[0].items.is_empty(), "Shift-click should toggle off the body on its visible cap");
+        }
+    }
+}
+
+/// Pressing Shift before moving onto a face must lock the markers on the very
+/// first frame, even when the pointer never moves again.
+#[test]
+fn first_wake_with_shift_updates_the_hold_state_immediately() {
+    let mut h = cylinder_picking_from();
+    let [x, y] = h.at(&json!({"world":[8.,0.,20.]})).unwrap();
+    assert!(h.app.viewport.woken.points.is_empty());
+    let at = egui::pos2(x as f32, y as f32);
+    h.frame_with_modifiers(vec![egui::Event::PointerMoved(at)], egui::Modifiers::SHIFT);
+    assert!(!h.app.viewport.woken.points.is_empty());
+    assert!(h.app.viewport.holding_points);
+    h.frame_with_modifiers(Vec::new(), egui::Modifiers::NONE);
+    assert!(!h.app.viewport.holding_points);
+}
+
+/// A construction uses end centres, a placement also offers the midpoint.
+/// The face and design revision stay unchanged throughout.
+#[test]
+fn placement_switches_rebuild_the_same_cylinders_markers() {
+    let mut h = cylinder_picking_from();
+    let mut moving = h.app.dialog.take().unwrap();
+    h.app.start("construct.plane.offset");
+    h.app.dialog.as_mut().unwrap().active = 1;
+    h.app.viewport.hover = Some(face_hit(&h, Vec3::new(8., 0., 20.)));
+    for count in [2, 3, 2] {
+        crate::snap_wake::update(&mut h.app, &[], false, None);
+        assert_eq!(h.app.viewport.woken.points.len(), count);
+        std::mem::swap(&mut moving, h.app.dialog.as_mut().unwrap());
+    }
+}
+
+/// All three centreline locations can be reached from one hover, even when the
+/// cylindrical wall is in front of its own axis.
+#[test]
+fn move_picks_a_cylinder_axis_midpoint_and_filters_visible_targets() {
+    let mut h = cylinder_picking_from();
+    h.app.viewport.hover = Some(face_hit(&h, Vec3::new(8., 0., 20.)));
+    crate::snap_wake::update(&mut h.app, &[], false, None);
+    assert_eq!(crate::snap_wake::shown(&h.app).len(), 3);
+    for (choice, count) in [(1, 2), (2, 1), (3, 0), (0, 3)] {
+        h.app.dialog.as_mut().unwrap().point_snap_filter = choice;
+        let points = crate::snap_wake::shown(&h.app);
+        assert_eq!(points.len(), count);
+        assert_eq!(crate::snap_wake::holding(&h.app, true), count > 0);
+        if choice == 2 {
+            assert!(points[0].0.dist(Vec3::new(0., 0., 20.)) < 1e-9);
+        }
+    }
+    h.frame_with_modifiers(Vec::new(), egui::Modifiers::SHIFT);
+    assert!(h.app.viewport.holding_points);
+    h.frame_with_modifiers(Vec::new(), egui::Modifiers::NONE);
+    assert!(!h.app.viewport.holding_points);
+    h.step(&json!({"click":{"world":[0,0,20]}})).unwrap();
+    let from = &h.app.dialog.as_ref().unwrap().inputs[1].items;
+    assert!(matches!(from.as_slice(), [Sel::Vertex { point, .. }] if point.dist(Vec3::new(0., 0., 20.)) < 1e-9), "{from:?}");
+}
+
+/// #14205: Shift-click picks the front body by default, even over a held marker.
+/// Reaching the point behind it requires both the Move option and the hold.
+#[test]
+fn holding_snap_points_reaches_a_target_behind_the_front_face() {
+    for (through, hold) in [(false, true), (true, false), (true, true), (false, false)] {
+        let mut h = holed_plate_picking_from();
+        h.app.run("solid.box", json!({"corner":[20,8,12],"length":26,"width":24,"height":2,"operation":"new_body","body_name":"Cap"})).unwrap();
+        h.settle();
+        assert!(!h.app.dialog.as_ref().unwrap().point_pick_through);
+        if through {
+            h.step(&json!({"click":{"handle":"dialog:Pick through bodies with Shift"}})).unwrap();
+            assert!(h.app.dialog.as_ref().unwrap().point_pick_through);
+        }
+        h.app.viewport.hover = Some(face_hit(&h, Vec3::new(12., 15., 10.)));
+        crate::snap_wake::update(&mut h.app, &[], false, None);
+        let target = h.app.viewport.woken.points.iter().find(|p| p.kind == solidcraft_engine::snap::SnapKind::FaceCentre).unwrap().at;
+        h.step(&json!({"click":{"world":[target.x,target.y,target.z]}, "shift":hold})).unwrap();
+        let d = h.app.dialog.as_ref().unwrap();
+        let from = &d.inputs[1].items;
+        let took_centre = matches!(from.as_slice(), [Sel::Vertex { body, point }] if body == "Body1" && point.dist(target) < 1e-9);
+        assert_eq!(took_centre, through && hold, "through = {through}, hold = {hold}, picked {from:?}");
+        if hold {
+            let mut bodies = vec![Sel::Body { name: "Body1".into() }];
+            if !through {
+                bodies.push(Sel::Body { name: "Cap".into() });
+                assert_eq!(d.active, 1);
+                assert!(from.is_empty());
+            }
+            assert_eq!(d.inputs[0].items, bodies);
+        }
+    }
+}
+
+/// A short sleeve and a longer dowel should line up at both their midplanes and
+/// axes. Picking arbitrary spots on their walls leaves a visible radial offset.
+#[test]
+fn move_picks_a_cylinder_midpoint_at_each_end_of_the_move() {
+    let mut h = crate::scenario::Harness::new();
+    h.run(&json!([
+        {"call":"engine.execute","params":{"command":"solid.cylinder","params":{"base":[0,0,10],"axis":"X","height":38,"radius":6,"body_name":"Dowel"}}},
+        {"call":"engine.execute","params":{"command":"solid.cylinder","params":{"base":[7,28,10],"axis":"X","height":24,"radius":10,"body_name":"Sleeve","operation":"new_body"}}},
+        {"call":"engine.execute","params":{"command":"solid.cylinder","params":{"base":[5,28,10],"axis":"X","height":28,"radius":6.5,"operation":"cut"}}},
+        {"call":"ui.view","params":{"view":"home"}},
+        {"call":"engine.execute","params":{"command":"select.set","params":{"items":[{"type":"body","name":"Dowel"}]}}},
+        {"start":"solid.move"},
+        {"click":{"handle":"dialog:Move Type"}},
+        {"click":{"handle":"dialog:Move Type:Point to Point"}},
+        {"click":{"handle":"dialog:Snap points"}},
+        {"click":{"handle":"dialog:Snap points:Midpoints"}},
+        {"move":{"world":[8,-6,10]}},
+        {"click":{"world":[19,0,10]}},
+        {"move":{"world":[15,18,10]}},
+        {"click":{"world":[19,28,10]}},
+        {"click":{"handle":"dialog:OK"}},
+        {"expect":{"dialog":null,"errors":0,"bodies":2,"bbox":{"body":"Dowel","min":[0,22,4],"max":[38,34,16]}}}
+    ])).unwrap();
+}
+
 /// #36706: a turn made with no point picked is about the bodies' centre, and follows them. The
 /// box at x 0..40 moved by 250 is at 250..290; turned half round its centre and moved -100, the
 /// copy is at 150..190. With the box at 280..320 it is at 180..220: the turn, opened again, shows
@@ -6292,6 +6492,27 @@ fn zero_fields_is_absent_for_joint_drives_and_feature_edits() {
     assert!(crate::scenario::rect_of("dialog:action:zero_fields").is_none());
 }
 
+/// A component pattern's copies chosen with their seed go where the pattern takes them: a move of
+/// one on its own would be refused and undo the whole OK.
+#[test]
+fn a_pattern_seed_and_its_copies_move_together() {
+    let mut h = crate::scenario::Harness::new();
+    let seed = h.app.run("component.create", json!({"name": "Pin", "grounded": false})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    h.app.run("solid.pattern.rectangular", json!({"components": ["Pin"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 30})).unwrap();
+    let row: Vec<u64> = h.app.session.doc.occurrences.iter().map(|o| o.id).collect();
+    assert_eq!((row.len(), row[0]), (3, seed));
+    open_on_occurrences(&mut h.app, row.iter().map(|&id| vec![id]).collect(), false);
+    h.settle();
+    if let Kind::Move { y, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+        *y = "5 mm".into();
+    }
+    press_ok(&mut h);
+    let ys: Vec<f64> = h.app.session.doc.occurrences.iter().map(|o| o.transform[3][1]).collect();
+    assert_eq!(ys, [5.0, 5.0, 5.0]);
+}
+
 /// The fields of World, Parent or Reference hold where the part is: zeroed, they would put it at the
 /// frame's origin. The same move typed as offsets has the button.
 #[test]
@@ -6374,4 +6595,257 @@ fn an_arrow_drag_keeps_the_digits_of_a_typed_distance() {
     drag(&app, &mut d, arrow, solidcraft_engine::view::GridDrawContext::default());
     let Kind::Move { x, .. } = &d.kind else { panic!("not a move") };
     assert_eq!(x, "5.2345 mm");
+}
+
+/// The issue's bodies: a 10 x 4 x 2 mm Slider at the origin and a 10 x 8 x 4 mm Stop with its
+/// corner at (40, 0, 0), each in a component of that name. Move/Copy is open on Translate with
+/// the slider picked. The gap along +X is 40 - 10 = 30 mm.
+fn slider_and_stop() -> (crate::scenario::Harness, u64, u64) {
+    let mut h = crate::scenario::Harness::new();
+    let mut made = Vec::new();
+    for (name, size, x) in [("Slider", [10, 4, 2], 0), ("Stop", [10, 8, 4], 40)] {
+        made.push(h.app.run("component.create", json!({"name": name, "grounded": false})).unwrap()["occurrence"].as_u64().unwrap());
+        let block = json!({"length": size[0], "width": size[1], "height": size[2], "corner": [x, 0, 0], "body_name": format!("{name} body")});
+        h.app.run("solid.box", block).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    }
+    h.app.start("solid.move");
+    let d = h.app.dialog.as_mut().unwrap();
+    d.kind = kind(TRANSLATE, &h.app.session.doc);
+    d.inputs = inputs(TRANSLATE);
+    d.inputs[0].items = vec![occurrence(&[made[0]])];
+    h.frames(2);
+    (h, made[0], made[1])
+}
+
+fn stop_at_contact(h: &mut crate::scenario::Harness, clearance: &str) {
+    let d = h.app.dialog.as_mut().unwrap();
+    d.extra.insert("stop_at_contact".into(), json!(true));
+    d.extra.insert("stop_clearance".into(), json!(clearance));
+}
+
+/// Issue 37737: 100 mm along +X ends at the 30 mm gap, at 30 - 2 = 28 mm with 2 mm clearance, and
+/// a longest travel of 20 mm is free. The search ends at most its 0.001 mm tolerance short.
+#[test]
+fn translate_stops_a_component_at_first_contact_or_at_the_clearance() {
+    let text = |id: &str, travel: &str| {
+        let args = [
+            ("travel", travel),
+            ("requested", if id == "move.stop_free" { travel } else { "100.00 mm" }),
+            ("clearance", "2.00 mm"),
+            ("part", "Stop:1"),
+        ];
+        solidcraft_ui_text::format(id, &args)
+    };
+    for (x, clearance, far, id, travel) in [
+        ("100 mm", "0 mm", 30.0, "move.stop_touches", "30.00 mm"),
+        ("100 mm", "2 mm", 28.0, "move.stop_clear_of", "28.00 mm"),
+        ("20 mm", "0 mm", 20.0, "move.stop_free", "20.00 mm"),
+    ] {
+        let stopped = x == "100 mm";
+        let (mut h, slider, _) = slider_and_stop();
+        // Only once the app is made is there a language to look the text up in.
+        let says = text(id, travel);
+        type_x(&mut h, x);
+        stop_at_contact(&mut h, clearance);
+        h.frames_after_preview(3);
+        assert_eq!(command_ids(&h), ["occurrence.move"], "the command captures it");
+        let reached = |mm: f64| mm <= far + 1e-9 && mm >= far - 0.001 - 1e-9;
+
+        let shown = made(&h.app, h.app.dialog.as_ref().unwrap()).expect("a previewed stop");
+        assert!(reached(shown[3][0]), "{x}, {clearance}: previewed at {}", shown[3][0]);
+        // Both bodies that limit the move are lit: the stop by the view, the slider, a box of 12
+        // triangles, by the preview that draws it where it ends.
+        let lit: Vec<Sel> = if stopped { vec![body("Stop body")] } else { Vec::new() };
+        assert_eq!(contact::highlighted(&h.app), lit, "{x}, {clearance}");
+        let cmds = crate::dialogs::preview_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        let colors = crate::preview::colors(&h.app);
+        let scene = crate::preview::compute(&h.app.session, &cmds, colors).unwrap().scene;
+        let selected = scene.tris.chunks(crate::gpu::TRI_SIZE).filter(|vertex| {
+            let colour = u32::from_le_bytes(vertex[24..28].try_into().unwrap());
+            scene.palette.get(crate::gpu::PaletteIndex(colour)) == Some(colors.selected)
+        });
+        assert_eq!(selected.count(), if stopped { 3 * 12 } else { 0 }, "{x}, {clearance}");
+        assert!(h.widget(&says).is_some(), "the form says: {says}");
+        assert!(placement_x(&h, slider).abs() < 1e-9, "nothing moves until OK");
+
+        press_ok(&mut h);
+        assert!(h.app.dialog.is_none());
+        assert!(reached(placement_x(&h, slider)), "{x}, {clearance}: moved to {}", placement_x(&h, slider));
+        assert!(h.app.session.pending_moves.is_empty(), "captured");
+        assert_eq!(h.app.status.clone().map(|s| s.0), Some(says), "the status line says it too");
+
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert!(placement_x(&h, slider).abs() < 1e-9, "one Undo takes it back");
+        assert!(h.app.session.pending_moves.is_empty());
+    }
+}
+
+/// Off when Move/Copy opens, also after a move that stopped at contact: the whole distance is
+/// moved. Cancel leaves the component where it stood.
+#[test]
+fn stop_at_contact_is_off_on_opening_and_cancel_moves_nothing() {
+    let (mut h, slider, _) = slider_and_stop();
+    assert!(!contact::active(&h.app, h.app.dialog.as_ref().unwrap()));
+    type_x(&mut h, "100 mm");
+    stop_at_contact(&mut h, "0 mm");
+    h.settle();
+    crate::dialogs::cancel(&mut h.app);
+    h.settle();
+    assert!(h.app.dialog.is_none() && h.app.session.pending_moves.is_empty());
+    assert!(placement_x(&h, slider).abs() < 1e-9);
+
+    h.app.start("solid.move");
+    pick(&mut h, occurrence(&[slider]));
+    let d = h.app.dialog.as_mut().unwrap();
+    d.kind = kind(TRANSLATE, &h.app.session.doc);
+    type_x(&mut h, "100 mm");
+    assert!(!contact::active(&h.app, h.app.dialog.as_ref().unwrap()));
+    press_ok(&mut h);
+    assert!((placement_x(&h, slider) - 100.0).abs() < 1e-9, "{}", placement_x(&h, slider));
+}
+
+/// Bodies, several components and joined components can't stop at contact, and the form says why.
+/// Ticked for one component before, the option then does nothing.
+#[test]
+fn stop_at_contact_needs_one_free_component() {
+    let (mut h, slider, stop) = slider_and_stop();
+    type_x(&mut h, "100 mm");
+    stop_at_contact(&mut h, "0 mm");
+    let why = |h: &crate::scenario::Harness| contact::unavailable(&h.app, h.app.dialog.as_ref().unwrap());
+    assert_eq!(why(&h), None);
+    for (items, want) in
+        [(vec![body("Slider body")], "move.stop_needs_component"), (vec![occurrence(&[slider]), occurrence(&[stop])], "move.stop_one_component")]
+    {
+        h.app.dialog.as_mut().unwrap().inputs[0].items = items;
+        h.frames(2);
+        assert_eq!(why(&h), Some(want));
+        assert!(!contact::active(&h.app, h.app.dialog.as_ref().unwrap()));
+        let cmds = commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        assert!(cmds.iter().all(|(_, p)| p.get("until_contact").is_none()), "{cmds:?}");
+        assert!(h.widget(solidcraft_ui_text::tr_by_id(want)).is_some(), "the form says {want}");
+    }
+    let dialog = h.app.dialog.take();
+    h.app.run("joint.rigid_group", json!({"occurrences": [slider, stop]})).unwrap();
+    h.app.dialog = dialog;
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![occurrence(&[slider])];
+    h.frames(2);
+    assert_eq!(why(&h), Some("move.stop_joined"));
+    assert!(!contact::active(&h.app, h.app.dialog.as_ref().unwrap()));
+}
+
+/// A Move Type chosen while the stop is still looked for waits for it, and the switch then keeps
+/// how far the slider goes: the 30 mm gap along +X, and all 100 mm along -X, where nothing is.
+/// The stop found for +100 mm is never kept for the -100 mm typed after it.
+#[test]
+fn changing_the_move_type_waits_for_the_stop_at_contact() {
+    let choose = |h: &mut crate::scenario::Harness| {
+        let mut d = h.app.dialog.take().unwrap();
+        assert!(contact::type_after(&h.app, &mut d, ROTATE), "the stop is not known yet");
+        assert_eq!(contact::reached(&h.app, &d), None);
+        h.app.dialog = Some(d);
+        h.frames_after_preview(5);
+        let d = h.app.dialog.as_ref().unwrap();
+        assert!(matches!(d.kind, Kind::Move { mode: ROTATE, .. }), "switched once the stop is found");
+        assert_eq!(contact::type_chosen(d), None);
+        chain(d).expect("the move made so far")[3][0]
+    };
+    let reached = |x: f64| (30.0 - 0.001 - 1e-9..=30.0 + 1e-9).contains(&x);
+
+    // Before any stop is found.
+    let (mut h, ..) = slider_and_stop();
+    type_x(&mut h, "100 mm");
+    stop_at_contact(&mut h, "0 mm");
+    let kept = choose(&mut h);
+    assert!(reached(kept), "{kept}");
+
+    // After the distance changed, with the stop found for the last one still shown.
+    let (mut h, ..) = slider_and_stop();
+    type_x(&mut h, "100 mm");
+    stop_at_contact(&mut h, "0 mm");
+    h.frames_after_preview(3);
+    let shown = |h: &crate::scenario::Harness| contact::drawn(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[3][0];
+    assert!(reached(shown(&h)), "{}", shown(&h));
+    type_x(&mut h, "-100 mm");
+    assert!(reached(shown(&h)), "drawn there until the next stop is found: {}", shown(&h));
+    let kept = choose(&mut h);
+    assert!((kept + 100.0).abs() < 1e-9, "{kept}");
+}
+
+/// A Direction chosen while the stop is still looked for waits for it as a Move Type does: the
+/// 30 mm gap along +X is kept, not dropped and not the 100 mm typed.
+#[test]
+fn changing_the_direction_waits_for_the_stop_at_contact() {
+    let (mut h, ..) = slider_and_stop();
+    type_x(&mut h, "100 mm");
+    stop_at_contact(&mut h, "0 mm");
+    let mut d = h.app.dialog.take().unwrap();
+    assert!(contact::direction_after(&h.app, &mut d, 1, 0), "the stop is not known yet");
+    h.app.dialog = Some(d);
+    h.frames_after_preview(5);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(along_picked(&d.kind, &d.inputs), "switched once the stop is found");
+    assert_eq!(contact::direction_chosen(d), None);
+    let kept = chain(d).expect("the move made so far")[3][0];
+    assert!((30.0 - 0.001 - 1e-9..=30.0 + 1e-9).contains(&kept), "{kept}");
+}
+
+/// Along a picked direction the slider stops too: 100 mm along the X axis ends at the 30 mm gap.
+#[test]
+fn a_move_along_a_picked_direction_stops_at_contact() {
+    let (mut h, ..) = slider_and_stop();
+    let mut d = h.app.dialog.take().unwrap();
+    switch_direction(&h.app, &mut d, true);
+    d.inputs[1].items = vec![Sel::Axis { name: "X".into(), feature: None }];
+    h.app.dialog = Some(d);
+    type_x(&mut h, "100 mm");
+    stop_at_contact(&mut h, "0 mm");
+    h.frames_after_preview(3);
+    let shown = contact::drawn(&h.app, h.app.dialog.as_ref().unwrap()).expect("the stop")[3];
+    assert!((30.0 - 0.001 - 1e-9..=30.0 + 1e-9).contains(&shown[0]), "{shown:?}");
+    assert!(shown[1].abs() < 1e-9 && shown[2].abs() < 1e-9, "{shown:?}");
+}
+
+/// The command keeps no expression for the clearance, so `gap = 2 mm` is refused there as in the
+/// distances beside it, rather than making no parameter without a word. A type is then changed at
+/// once: there is no stop to wait for.
+#[test]
+fn stop_at_contact_refuses_a_definition_in_the_clearance() {
+    let (mut h, ..) = slider_and_stop();
+    type_x(&mut h, "100 mm");
+    stop_at_contact(&mut h, "gap = 2 mm");
+    let refusal = commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
+    assert!(refusal.contains("cannot define `gap`"), "{refusal}");
+    let mut d = h.app.dialog.take().unwrap();
+    assert!(!contact::type_after(&h.app, &mut d, ROTATE));
+}
+
+/// An earlier move of the slider left pending, 5 mm by the parameter `dx`, is captured before the
+/// slider goes on to the stop at 30 mm, so it still follows `dx`: at 8 mm the slider is
+/// 8 - 5 = 3 mm further on. One Undo of the move leaves the earlier one pending again.
+#[test]
+fn stop_at_contact_keeps_the_expression_of_a_move_left_pending() {
+    let (mut h, slider, _) = slider_and_stop();
+    let dialog = h.app.dialog.take();
+    h.app.run("parameters.add", json!({"name": "dx", "expression": "5 mm"})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": slider, "translate": ["dx", 0, 0], "capture": false})).unwrap();
+    h.app.dialog = dialog;
+    type_x(&mut h, "100 mm");
+    stop_at_contact(&mut h, "0 mm");
+    assert_eq!(command_ids(&h), ["component.capture_position", "occurrence.move"]);
+    h.frames_after_preview(3);
+    press_ok(&mut h);
+    let stands_at = |h: &crate::scenario::Harness, want: f64| {
+        let x = placement_x(h, slider);
+        assert!(x <= want + 1e-9 && x >= want - 0.001 - 1e-9, "at {x}, not {want}");
+    };
+    stands_at(&h, 30.0);
+    assert!(h.app.session.pending_moves.is_empty(), "both are captured");
+    h.app.run("parameters.change", json!({"name": "dx", "expression": "8 mm"})).unwrap();
+    stands_at(&h, 33.0);
+    h.app.run("edit.undo", json!({})).unwrap();
+    stands_at(&h, 30.0);
+    h.app.run("edit.undo", json!({})).unwrap();
+    stands_at(&h, 5.0);
+    assert!(h.app.session.pending_moves.contains_key(&slider));
 }

@@ -1321,6 +1321,7 @@ fn a_view_the_sheet_refuses_names_the_line() {
         items: vec![Some((0, Source::Edge { edge: 2, tangent: false })), Some((0, Source::Edge { edge: 5, tangent: false }))],
     };
     let drawn = Drawn {
+        uncut_bodies: None,
         tessellation_failure: None,
         hatches: Vec::new(),
         unhatched: Vec::new(),
@@ -1331,11 +1332,13 @@ fn a_view_the_sheet_refuses_names_the_line() {
         plane_box: None,
         unbroken: None,
         frame: None,
+        middle: Vec2::ZERO,
         owners: Some(Arc::new(owners)),
         why: None,
         chord_mm: None,
         fonts: Vec::new(),
         holes: Holes::default(),
+        cuts_nothing: false,
     };
     let (_, states, ..) =
         assemble_for_test(&record, Projection::Third, &labels(&record), &[], &[], [(7, Vec2::new(150.0, 150.0), &drawn)].into_iter())
@@ -2449,6 +2452,20 @@ fn views_of_one_row_share_one_copy_and_the_active_row_needs_none() {
     assert!((drawn_width(&s, sheet, own_row) - 50.0).abs() < 1e-6, "the row, not the design's 55: {:?}", widths(&s));
 }
 
+/// A preview's copy of the session, made at every step of the pointer, shares its page's lines rather than
+/// copying them (#32755): a view of a large assembly has hundreds of thousands, and their memory with them.
+#[test]
+fn a_previews_copy_shares_the_lines_of_its_page() {
+    let (mut s, sheet, [front, top], _) = configured_front_and_top();
+    run(&mut s, "drawing.scene", json!({"sheet": ids::encode(sheet)}));
+    let copy = s.scratch_for_preview();
+    for view in [front, top] {
+        let lines = |s: &Session| s.drawing_scenes.views.get(&view).and_then(|entry| entry.drawn.group.clone());
+        let (page, kept) = (lines(&s).expect("the page drew the view"), lines(&copy).expect("the copy keeps the view"));
+        assert!(Arc::ptr_eq(&page, &kept), "the copy has lines of its own");
+    }
+}
+
 /// A view of a row the design no longer has is its placeholder, and so are the views that follow it:
 /// each can still be picked, by the 20 x 20 mm round its centre (#13048).
 #[test]
@@ -3175,6 +3192,7 @@ fn a_view_past_the_sheets_records_leaves_out_only_itself() {
         let path = (0..n).map(|i| Seg2::Line { a: Vec2::new(i as f64 * 1e-3, 0.0), b: Vec2::new((i + 1) as f64 * 1e-3, 0.0) }).collect();
         let items = vec![Item::Stroke { path, closed: false, width_mm: 0.5, pattern: None }];
         Drawn {
+            uncut_bodies: None,
             tessellation_failure: None,
             hatches: Vec::new(),
             unhatched: Vec::new(),
@@ -3185,11 +3203,13 @@ fn a_view_past_the_sheets_records_leaves_out_only_itself() {
             plane_box: None,
             unbroken: None,
             frame: None,
+            middle: Vec2::ZERO,
             owners: None,
             why: None,
             chord_mm: None,
             fonts: Vec::new(),
             holes: Holes::default(),
+            cuts_nothing: false,
         }
     };
     for title_block in [None, Some(solidcraft_geom::title_block::default_block())] {
@@ -3359,12 +3379,16 @@ fn a_change_of_line_group_redraws_the_views_in_its_widths() {
     run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": shown_whole}));
     let added = run(&mut s, "drawing.dimension.add", json!({"view": ids::encode(front), "kind": {"linear": {"a": [0, 0, 10], "b": [20, 0, 10]}}}));
     let dimension = ids::decode(added["dimension"].as_str().unwrap()).unwrap();
+    // Exercise the same line-group replay with reference parts, dashes and a dimension.
+    s.drawing_scenes.width_min_bytes = Some(0);
     let before = settled(&mut s, sheet);
+    let projection = projection_for_width(&s, front);
     let set = |s: &mut Session, group: Value| run(s, "drawing.sheet.set", json!({"sheet": ids::encode(sheet), "line_group": group}));
     set(&mut s, json!("0.7"));
     let stale = extract(&mut s, sheet).unwrap().stale;
     assert!(stale.len() == 2 && stale.contains(&front) && stale.contains(&top), "{stale:?}");
     let after = settled(&mut s, sheet);
+    assert!(Arc::ptr_eq(&projection, &projection_for_width(&s, front)));
     let strokes = |group: &Group| {
         let mut found: Vec<(f64, Option<Vec<f64>>)> = group
             .items
@@ -3582,6 +3606,7 @@ fn a_views_box_is_what_it_draws() {
     let moved_to = [105.0, 107.0];
     for (items, min, max) in [(vec![], [70.0, 80.0], [130.0, 120.0]), (vec![fill], moved, moved_to), (vec![picture], moved, moved_to)] {
         let drawn = Drawn {
+            uncut_bodies: None,
             tessellation_failure: None,
             hatches: Vec::new(),
             unhatched: Vec::new(),
@@ -3592,11 +3617,13 @@ fn a_views_box_is_what_it_draws() {
             plane_box: None,
             unbroken: None,
             frame: None,
+            middle: Vec2::ZERO,
             owners: None,
             why: None,
             chord_mm: None,
             fonts: Vec::new(),
             holes: Holes::default(),
+            cuts_nothing: false,
         };
         let (_, _, objects, _, _, _) =
             assemble_for_test(&record, Projection::Third, &labels(&record), &[], &[], [(7, centre, &drawn)].into_iter()).unwrap().finish().unwrap();
@@ -3839,6 +3866,7 @@ fn overfill(s: &mut Session, view: u64) -> Drawn {
     std::mem::replace(
         &mut entry.drawn,
         Drawn {
+            uncut_bodies: None,
             group: Some(Arc::new(group)),
             status: Status::Drawn,
             stats: None,
@@ -3846,6 +3874,7 @@ fn overfill(s: &mut Session, view: u64) -> Drawn {
             plane_box: None,
             unbroken: None,
             frame: None,
+            middle: Vec2::ZERO,
             owners: None,
             why: None,
             tessellation_failure: None,
@@ -3854,6 +3883,7 @@ fn overfill(s: &mut Session, view: u64) -> Drawn {
             chord_mm: None,
             fonts: Vec::new(),
             holes: Holes::default(),
+            cuts_nothing: false,
         },
     )
 }
@@ -4213,6 +4243,7 @@ fn a_dimension_past_the_scenes_limits_is_left_out_and_says_why() {
     let record = sheet_of(&d, sheet).unwrap();
     let group = |items| Group { object: front, kind: ObjectKind::View, items };
     let view = Drawn {
+        uncut_bodies: None,
         tessellation_failure: None,
         hatches: Vec::new(),
         unhatched: Vec::new(),
@@ -4223,11 +4254,13 @@ fn a_dimension_past_the_scenes_limits_is_left_out_and_says_why() {
         plane_box: None,
         unbroken: None,
         frame: Some(ViewFrame::new(cad_values::Plane::XY, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap()),
+        middle: Vec2::ZERO,
         owners: None,
         why: None,
         chord_mm: None,
         fonts: Vec::new(),
         holes: Holes::default(),
+        cuts_nothing: false,
     };
     let mut assembly =
         assemble_for_test(record, Projection::Third, &labels(record), &[], &[], std::iter::once((front, Vec2::new(100.0, 100.0), view))).unwrap();
@@ -4271,6 +4304,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
     let frame = ViewFrame::new(Plane::XY, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap();
     let centre = |i: usize| Vec2::new(2.0 + 2.0 * (i % 39) as f64, 2.0 + 2.0 * (i / 39) as f64);
     let view = |id, items| Drawn {
+        uncut_bodies: None,
         group: Some(Arc::new(Group { object: id, kind: ObjectKind::View, items })),
         status: Status::Drawn,
         stats: None,
@@ -4278,6 +4312,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
         plane_box: None,
         unbroken: None,
         frame: Some(frame),
+        middle: Vec2::ZERO,
         owners: None,
         why: None,
         tessellation_failure: None,
@@ -4286,6 +4321,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
         chord_mm: None,
         fonts: Vec::new(),
         holes: Holes::default(),
+        cuts_nothing: false,
     };
     let stroke = |path| Item::Stroke { path, closed: true, width_mm: 0.5, pattern: None };
     let circles = (0..HOLES).map(|i| stroke(vec![Seg2::Arc { center: centre(i), radius: 0.5, start: 0.0, sweep: std::f64::consts::TAU }])).collect();
@@ -4312,6 +4348,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
                 kind: DimensionKind::Radial {
                     edge: ModelEdge { body: "Plate".into(), origin_feature: 1, name: format!("rim {i}"), path: vec![] },
                     diameter: true,
+                    linear: None,
                 },
                 offset_mm: 10.0,
                 text: TextPlace::Centred,
@@ -4326,6 +4363,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
                 second_end: None,
                 extension_from_point: false,
                 text_height: None,
+                text_direction: None,
                 length_format: None,
                 alternate_unit: None,
             };
@@ -4404,6 +4442,7 @@ fn dimensions_share_one_font_table_and_one_left_out_adds_nothing() {
     };
     let frame = ViewFrame::new(cad_values::Plane::XY, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap();
     let view = Drawn {
+        uncut_bodies: None,
         tessellation_failure: None,
         hatches: Vec::new(),
         unhatched: Vec::new(),
@@ -4414,11 +4453,13 @@ fn dimensions_share_one_font_table_and_one_left_out_adds_nothing() {
         plane_box: None,
         unbroken: None,
         frame: Some(frame),
+        middle: Vec2::ZERO,
         owners: None,
         why: None,
         chord_mm: None,
         fonts: Vec::new(),
         holes: Holes::default(),
+        cuts_nothing: false,
     };
     let text = |id, text: &str, more: usize| {
         let style = solidcraft_sketch::TextStyle::default();
@@ -5459,6 +5500,140 @@ fn a_read_of_a_sheet_takes_the_views_the_window_drew() {
     // what drawing it says besides is not in what was kept.
     s.drawing_scenes.views.get_mut(&front).unwrap().retold = true;
     assert_eq!(read(&mut s, &d), (scaled, 1));
+}
+
+fn projection_for_width(s: &Session, view: u64) -> Arc<WidthLines> {
+    let (_, _, input) = s.drawing_scenes.widths.iter().find(|(id, ..)| *id == view).expect("a retained projection");
+    input.clone()
+}
+
+/// Exercise projection reuse on a small block. The front view and its section
+/// inherit a new width together. The hatch pattern and owners must be made anew.
+#[test]
+fn line_width_reuses_projection_but_rebuilds_hatching_and_owners() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let section = add_full_section(&mut s, front, 40.0);
+    run(&mut s, "drawing.set", json!({"line_weights": {"visible": 0.6}}));
+    s.drawing_scenes.width_min_bytes = Some(0);
+    let before = settled(&mut s, sheet);
+    // Matching scene bytes do not tell us whether the same strokes can still be picked.
+    let picks = |s: &Session| {
+        [front, section].map(|id| {
+            let drawn = &s.drawing_scenes.views[&id].drawn;
+            let owners = drawn.owners.as_ref().unwrap();
+            let items = &drawn.group.as_ref().unwrap().items;
+            let point = items
+                .iter()
+                .zip(&owners.items)
+                .find_map(|(item, owner)| match item {
+                    Item::Stroke { path, .. } if owner.is_some() => path.iter().find_map(|seg| match seg {
+                        Seg2::Line { a, b } => Some((*a + *b) * 0.5),
+                        _ => None,
+                    }),
+                    _ => None,
+                })
+                .unwrap();
+            let (at, _) = owners.nearest(items, point, 0.1).unwrap();
+            let (body, source) = owners.items[at].unwrap();
+            (owners.bodies[body].clone(), source)
+        })
+    };
+    let original_picks = picks(&s);
+    let front_lines = projection_for_width(&s, front);
+    let cut_lines = projection_for_width(&s, section);
+    let original = s.drawing_scenes.views[&section].drawn.hatches[0].spacing_mm;
+    let old_owners = s.drawing_scenes.views[&section].drawn.owners.clone().unwrap();
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"line_group": "0.7"}}));
+    let after = settled(&mut s, sheet);
+    assert_ne!(bytes(&before.scene), bytes(&after.scene));
+    assert_eq!(bytes(&after.scene), bytes(&built(&s, sheet).scene));
+    // The new group changes the hatch spacing but keeps the visible layer's own pen.
+    assert!(group_of(&after.scene, front).items.iter().any(|item| matches!(item, Item::Stroke { width_mm, .. } if *width_mm == 0.6)));
+    let cut = &s.drawing_scenes.views[&section].drawn;
+    assert_ne!(cut.hatches[0].spacing_mm, original);
+    let owners = cut.owners.as_ref().unwrap();
+    assert!(!Arc::ptr_eq(owners, &old_owners));
+    assert_eq!(owners.items.len(), cut.group.as_ref().unwrap().items.len());
+    assert_eq!(picks(&s), original_picks);
+    for (id, old) in [(front, &front_lines), (section, &cut_lines)] {
+        assert!(Arc::ptr_eq(old, &projection_for_width(&s, id)), "view {id} projected again");
+        let stats = s.drawing_scenes.views[&id].drawn.stats.unwrap();
+        assert_eq!((stats.prepared, stats.scenes, stats.prepare_ms, stats.projection_ms, stats.occlusion_ms), (0, 0, 0.0, 0.0, 0.0));
+        assert_eq!(stats.bodies, old.lines.stats.bodies);
+    }
+    run(&mut s, "edit.undo", json!({}));
+    let restored = settled(&mut s, sheet);
+    assert_eq!(bytes(&restored.scene), bytes(&before.scene));
+    assert_eq!(picks(&s), original_picks);
+    assert_eq!(s.drawing_scenes.views[&section].drawn.hatches[0].spacing_mm, original);
+    assert!(Arc::ptr_eq(&front_lines, &projection_for_width(&s, front)));
+    assert!(Arc::ptr_eq(&cut_lines, &projection_for_width(&s, section)));
+}
+
+#[test]
+fn line_width_rejects_a_different_scale_world_or_measured_cut() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let section = add_full_section(&mut s, front, 40.0);
+    s.drawing_scenes.width_min_bytes = Some(0);
+    settled(&mut s, sheet);
+    let first = projection_for_width(&s, front);
+    let cut = projection_for_width(&s, section);
+    // The old numbered cut is no longer held. Even an identical cut made again must project again.
+    s.drawing_scenes.section_prepared = SectionCaches::default();
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"line_group": "0.7"}}));
+    assert_eq!(bytes(&settled(&mut s, sheet).scene), bytes(&built(&s, sheet).scene));
+    assert!(Arc::ptr_eq(&first, &projection_for_width(&s, front)));
+    assert!(!Arc::ptr_eq(&cut, &projection_for_width(&s, section)));
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"line_group": "0.35", "scale": "1:4"}}));
+    assert_eq!(bytes(&settled(&mut s, sheet).scene), bytes(&built(&s, sheet).scene));
+    let scaled = projection_for_width(&s, front);
+    assert!(!Arc::ptr_eq(&first, &scaled));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [120, 0, 0], "operation": "new"}));
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"line_group": "0.7"}}));
+    assert_eq!(bytes(&settled(&mut s, sheet).scene), bytes(&built(&s, sheet).scene));
+    assert!(!Arc::ptr_eq(&scaled, &projection_for_width(&s, front)));
+}
+
+#[test]
+fn line_width_jobs_can_finish_in_reverse_order() {
+    let (mut s, sheet, views) = front_and_top();
+    s.drawing_scenes.width_min_bytes = Some(0);
+    let before = settled(&mut s, sheet);
+    let inputs = views.map(|id| projection_for_width(&s, id));
+    run(&mut s, "drawing.sheet.set", json!({"sheet": ids::encode(sheet), "line_group": "0.7"}));
+    let jobs = begin_together(&mut s);
+    assert_eq!(jobs.len(), 2);
+    for done in run_together(jobs).into_iter().rev() {
+        assert!(finish(&mut s, done));
+    }
+    let after = settled(&mut s, sheet);
+    assert_ne!(bytes(&before.scene), bytes(&after.scene));
+    assert_eq!(bytes(&after.scene), bytes(&built(&s, sheet).scene));
+    for (id, input) in views.into_iter().zip(inputs) {
+        assert!(Arc::ptr_eq(&input, &projection_for_width(&s, id)));
+    }
+}
+
+#[test]
+fn line_width_respects_the_cache_budget_and_cancelled_jobs() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    settled(&mut s, sheet);
+    assert!(s.drawing_scenes.widths.is_empty(), "small exact views normally keep no extra projection");
+    s.drawing_scenes.width_min_bytes = Some(0);
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"line_group": "0.7"}}));
+    let cancelled = begin(&mut s).unwrap().run();
+    cancel(&mut s);
+    assert!(!finish(&mut s, cancelled));
+    assert!(s.drawing_scenes.widths.is_empty());
+    let hot = settled(&mut s, sheet);
+    let bytes_held: usize = s.drawing_scenes.widths.iter().map(|(_, _, source)| source.bytes).sum();
+    assert!(bytes_held > 0);
+    s.drawing_scenes.keep_within(bytes_held - 1);
+    let now: usize = s.drawing_scenes.widths.iter().map(|(_, _, source)| source.bytes).sum();
+    assert!(now < bytes_held);
+    s.drawing_scenes.keep_within(0);
+    assert!(s.drawing_scenes.widths.is_empty());
+    assert_eq!(bytes(&hot.scene), bytes(&settled(&mut s, sheet).scene));
 }
 
 fn add_full_section(s: &mut Session, front: u64, x: f64) -> u64 {
@@ -6623,6 +6798,8 @@ fn a_centre_mark_or_line_with_no_own_ends_draws_as_before_and_one_end_reaches_it
     assert!(arms.iter().zip([12.0, 5.0, 5.0, 5.0]).all(|(arm, want)| (arm - want).abs() < 1e-9), "{arms:?}");
     let moved = ends(&dragged, mark_id);
     assert!(near(at(&moved, "+x"), c + Vec2::new(12.0, 0.0)) && near(at(&moved, "-x"), c - Vec2::new(5.0, 0.0)), "{moved:?}");
+    // The mark's middle stays the hole's, whatever its arms: the line has none.
+    assert!(matches!(dragged.mark_middles.as_slice(), [middle] if near(*middle, c)), "{:?}", dragged.mark_middles);
     // The line from (125, 145) to (175, 145): 2 mm past a, 7 mm past b.
     let (lo, hi, _) = reach(group_of(&dragged.scene, line_id));
     assert!((lo.x - 123.0).abs() < 1e-9 && (hi.x - 182.0).abs() < 1e-9, "{lo:?} {hi:?}");
@@ -7605,7 +7782,12 @@ fn automatic_marks_share_manual_strokes_and_refresh_the_cached_scene() {
     let once = built(&s, sheet).scene;
     let initial = automatic(&once);
     assert_eq!(initial.len(), 4);
-    assert_eq!(automatic(&settled(&mut s, sheet).scene), initial);
+    let shown = settled(&mut s, sheet);
+    assert_eq!(automatic(&shown.scene), initial);
+    let middles: Vec<Vec2> = initial.iter().map(reach).map(|(lo, hi, _)| (lo + hi) * 0.5).collect();
+    assert_eq!(shown.mark_middles.len(), 4);
+    assert!(middles.iter().all(|middle| shown.mark_middles.iter().any(|one| one.dist(*middle) < 1e-9)), "{:?}", shown.mark_middles);
+    assert_eq!(built(&s, sheet).mark_middles, shown.mark_middles);
     let (lo, hi, _) = reach(&initial[0]);
     let point = (lo + hi) * 0.5;
     let hit = run(&mut s, "drawing.scene.hit", json!({"sheet":ids::encode(sheet),"point_mm":[point.x,point.y],"band_mm":0.0}));
@@ -9199,6 +9381,7 @@ fn a_views_sketch_holding_anything_but_strokes_is_refused_and_says_why() {
     let frame = ViewFrame::new(cad_values::Plane::XY, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap();
     let group = Some(Arc::new(Group { object: front, kind: ObjectKind::View, items: Vec::new() }));
     let view = Drawn {
+        uncut_bodies: None,
         group,
         status: Status::Drawn,
         stats: None,
@@ -9206,6 +9389,7 @@ fn a_views_sketch_holding_anything_but_strokes_is_refused_and_says_why() {
         plane_box: None,
         unbroken: None,
         frame: Some(frame),
+        middle: Vec2::ZERO,
         owners: None,
         why: None,
         tessellation_failure: None,
@@ -9214,6 +9398,7 @@ fn a_views_sketch_holding_anything_but_strokes_is_refused_and_says_why() {
         chord_mm: None,
         fonts: Vec::new(),
         holes: Holes::default(),
+        cuts_nothing: false,
     };
     let stroke = Item::Stroke { path: vec![Seg2::Line { a: Vec2::ZERO, b: Vec2::X }], closed: false, width_mm: 0.5, pattern: None };
     let style = solidcraft_sketch::TextStyle::default();
@@ -9409,6 +9594,7 @@ fn sheet_sketch_assembly_budget_names_only_the_excluded_sketch_and_can_recover()
     let lines = record.border.as_ref().unwrap().layout(&record.sheet).unwrap().paper(sheet);
     let left = MAX_RECORDS - lines.iter().map(Group::records).sum::<usize>();
     let view = Drawn {
+        uncut_bodies: None,
         tessellation_failure: None,
         hatches: Vec::new(),
         unhatched: Vec::new(),
@@ -9419,11 +9605,13 @@ fn sheet_sketch_assembly_budget_names_only_the_excluded_sketch_and_can_recover()
         plane_box: None,
         unbroken: None,
         frame: None,
+        middle: Vec2::ZERO,
         owners: None,
         why: None,
         chord_mm: None,
         fonts: Vec::new(),
         holes: Holes::default(),
+        cuts_nothing: false,
     };
     let sketches = [
         DrawnSketch { group: Some(group(101, ObjectKind::Sketch, 10)), status: SketchStatus::Drawn, view: None },
@@ -11944,6 +12132,165 @@ fn a_half_sections_cutting_line_has_its_arrow_and_letter_at_its_first_end_only()
     assert_eq!(letters, 1, "the letter at that arrow alone");
 }
 
+/// A section whose letter is hidden still draws its cutting line on its parent (#32740): the same
+/// chain line and an arrow at each end, with no letter past them, and no label of its own (it reads
+/// nothing else). Where its letters would stand there is nothing to click or to break a line for (#32741).
+/// Shown again, the cut is drawn as it was, letters and all.
+#[test]
+fn a_section_whose_letter_is_hidden_still_draws_its_cutting_line_and_arrows() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let made = run(
+        &mut s,
+        "drawing.view.section",
+        json!({"parent": ids::encode(front), "line": {"kind": "full", "points": [[50.0, -10.0], [50.0, 70.0]], "arrows": "right"}, "place": {"at": [300.0, 60.0]}}),
+    );
+    let section = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    let cut_of = |scene: &SheetScene| {
+        scene
+            .scene
+            .groups
+            .iter()
+            .find(|g| g.object == section && g.kind == ObjectKind::ViewLabel && g.items.iter().any(|i| matches!(i, Item::Fill { .. })))
+            .cloned()
+    };
+    let first = built(&s, sheet);
+    let lettered = cut_of(&first).expect("the cutting line on the parent");
+    let boxes = |scene: &SheetScene| scene.cuts.iter().map(|cut| cut.letters_mm().len()).collect::<Vec<_>>();
+    assert_eq!(boxes(&first), [2], "a letter past each arrow");
+    let letter = |s: &mut Session, set: Value| run(s, "drawing.view.edit", json!({"view": ids::encode(section), "set": {"label": set}}));
+    letter(&mut s, json!({"show_letter": false}));
+    let scene = built(&s, sheet);
+    let cut = cut_of(&scene).expect("the cutting line, its letter hidden");
+    let (path, _) = chain_of(&cut);
+    let ends: Vec<(Vec2, Vec2)> = path.iter().map(|seg| (seg.start(), seg.end())).collect();
+    assert_eq!(ends, chain_of(&lettered).0.iter().map(|seg| (seg.start(), seg.end())).collect::<Vec<_>>(), "the same line");
+    assert_eq!(cut.items.iter().filter(|i| matches!(i, Item::Fill { .. })).count(), 2, "an arrow at each end");
+    assert!(!cut.items.iter().any(|i| matches!(i, Item::Text(_))), "no letter: {:?}", cut.items);
+    assert_eq!(boxes(&scene), [0], "no letter, so no box where one would stand");
+    let label = scene.views.iter().find(|v| v.view == section).and_then(|v| v.label.clone());
+    assert_eq!(label, None, "it reads nothing, so it draws no label");
+    letter(&mut s, json!({"show_letter": true}));
+    assert_eq!(cut_of(&built(&s, sheet)), Some(lettered), "shown again, the letters come back as they were");
+}
+
+/// The section `line` of the front view of [`front_and_top`], placed at (300, 60): the session, the
+/// sheet, the front view and the section.
+fn front_cut(line: Value) -> (Session, u64, u64, u64) {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let made = run(&mut s, "drawing.view.section", json!({"parent": ids::encode(front), "line": line, "place": {"at": [300.0, 60.0]}}));
+    (s, sheet, front, ids::decode(made["view"].as_str().unwrap()).unwrap())
+}
+
+fn near_all(got: &[Vec2], want: &[(f64, f64)]) -> bool {
+    got.len() == want.len() && got.iter().zip(want).all(|(p, (x, y))| (*p - Vec2::new(*x, *y)).len() < 1e-9)
+}
+
+/// A section view's cutting line is listed with the map it is drawn through (#32740): its section,
+/// its parent, its line on the parent's plane, and its points and arrow on the sheet where the
+/// sheet draws them. A point taken to the sheet and back is where it was. The page's sheet lists
+/// the same cut.
+#[test]
+fn a_section_views_cut_is_listed_with_the_map_it_is_drawn_through() {
+    let (mut s, sheet, front, section) = front_cut(json!({"kind": "half", "points": [[-10.0, 10.0], [50.0, 10.0], [50.0, -10.0]], "arrows": "left"}));
+    let scene = built(&s, sheet);
+    let [cut] = scene.cuts.as_slice() else { panic!("one cut: {:?}", scene.cuts) };
+    assert_eq!((cut.view, cut.parent), (section, front));
+    // On the front's paper (1:2 about (150, 150)), as the half section above draws it.
+    assert!(near_all(&cut.points_mm(), &[(120.0, 150.0), (150.0, 150.0), (150.0, 140.0)]), "{:?}", cut.points_mm());
+    let arrows: Vec<Vec2> = cut.arrows_mm().into_iter().flat_map(|(base, tip)| [base, tip]).collect();
+    assert!(near_all(&arrows, &[(120.0, 150.0), (120.0, 153.0)]), "one arrow, at the first end, pointing up: {arrows:?}");
+    for p in cut.line.points() {
+        assert!((cut.to_plane(cut.to_sheet(*p)) - *p).len() < 1e-9, "{p:?} there and back");
+    }
+    let shown = settled(&mut s, sheet);
+    let [listed] = shown.cuts.as_ref() else { panic!("the page's sheet lists it too: {:?}", shown.cuts) };
+    assert!(listed.view == section && near_all(&listed.points_mm(), &[(120.0, 150.0), (150.0, 150.0), (150.0, 140.0)]));
+}
+
+/// A click on a section's cutting line picks the section view, before the parent it is drawn on
+/// (#32740); its arrow and its letter pick it too. Beside the line, inside the parent, the parent is
+/// picked: the line has no box to take that click. `drawing.scene.hit` picks by the same rule.
+#[test]
+fn a_click_on_a_cutting_line_picks_its_section_view_before_its_parent() {
+    let (mut s, sheet, front, section) = front_cut(json!({"kind": "full", "points": [[50.0, -10.0], [50.0, 70.0]], "arrows": "right"}));
+    let scene = built(&s, sheet);
+    let [cut] = scene.cuts.as_slice() else { panic!("one cut: {:?}", scene.cuts) };
+    let (a, b) = (cut.points_mm()[0], cut.points_mm()[1]);
+    let on_line = a.lerp(b, 0.25) + Vec2::new(0.3, 0.0);
+    let pick = |p: Vec2| hit_sheet(&scene.objects, &scene.cuts, p, 0.5).map(|hit| (hit.object, hit.kind));
+    assert_eq!(pick(on_line), Some((section, ObjectKind::View)), "on the line");
+    let (base, tip) = cut.arrows_mm()[0];
+    assert_eq!(pick(base.lerp(tip, 0.6)), Some((section, ObjectKind::View)), "on its arrow");
+    let letters = cut.letters_mm();
+    assert_eq!(letters.len(), cut.arrows_mm().len(), "a letter past each arrow");
+    for letter in &letters {
+        assert_eq!(pick(letter.center()), Some((section, ObjectKind::View)), "on its letter {letter:?}");
+    }
+    assert_eq!(pick(a.lerp(b, 0.25) + Vec2::new(3.0, 0.0)), Some((front, ObjectKind::View)), "beside it, inside the parent");
+    assert_eq!(cut_at(&scene.cuts, Vec2::new(f64::NAN, 0.0), 0.5), None);
+    let read = run(&mut s, "drawing.scene.hit", json!({"sheet": ids::encode(sheet), "point_mm": [on_line.x, on_line.y], "band_mm": 0.5}));
+    assert_eq!(read["hit"]["object"], json!(ids::encode(section)), "{read}");
+}
+
+/// A note's text over a cutting line is on top of it (#32741), whether the note is the sheet's or the
+/// parent view's: a click there finds the note, and beside it the section. A turned text covers what is
+/// inside it, not the corners of the box round it.
+#[test]
+fn a_click_on_a_text_over_a_cutting_line_finds_the_text() {
+    let (mut s, sheet, front, section) = front_cut(json!({"kind": "full", "points": [[50.0, -10.0], [50.0, 70.0]], "arrows": "right"}));
+    // On the sheet the line runs up x 150 from 140 to 180; the view's centre is (150, 150).
+    for (anchor, at) in [(json!({"sheet": ids::encode(sheet)}), [146.0, 172.0]), (json!({"view": ids::encode(front)}), [-4.0, 22.0])] {
+        let note = run(&mut s, "drawing.note.add", json!({"anchor": anchor, "at": at, "content": "NOTE"}))["note"].clone();
+        let note = ids::decode(note.as_str().unwrap()).unwrap();
+        let shown = settled(&mut s, sheet);
+        let drawn = shown.objects.iter().find(|one| one.object == note).unwrap().bounds_mm;
+        let p = Vec2::new(150.0, drawn.center().y);
+        assert!(drawn.contains(p), "{anchor}: the line crosses the note: {drawn:?}");
+        let pick = |p: Vec2| hit_sheet(&shown.objects, &shown.cuts, p, 0.5).map(|hit| (hit.object, hit.kind));
+        assert_eq!(pick(p), Some((note, ObjectKind::Note)), "{anchor}: on the note");
+        assert_eq!(cut_at(&shown.cuts, p, 0.5), None, "{anchor}: the line has no press there");
+        let below = Vec2::new(150.0, drawn.min.y - 2.0);
+        assert_eq!(pick(below), Some((section, ObjectKind::View)), "{anchor}: on the line below the note");
+        let mut turned = shown.cuts[0].clone();
+        turned.over = Arc::from([[(150.0, 160.0), (155.0, 165.0), (150.0, 170.0), (145.0, 165.0)].map(|(x, y)| Vec2::new(x, y))]);
+        assert!(turned.covered_at(Vec2::new(150.0, 165.0)) && !turned.covered_at(Vec2::new(146.0, 161.0)), "a turned text's own box");
+        run(&mut s, "edit.undo", json!({}));
+    }
+}
+
+/// A 5 mm fillet weld's symbol (#33763) on `view`'s `edge`, placed so that the middle of its text is at `x` on
+/// the sheet, with its own place `up` above the view's centre: its id, and the box round its text on the sheet.
+fn weld_with_text_at_x(s: &mut Session, sheet: u64, view: u64, edge: [f64; 3], x: f64, up: f64) -> (u64, Aabb2) {
+    let fillet = json!({"kind": "fillet", "size": {"kind": "leg", "mm": 5}, "length_mm": null, "intermittent": null, "contour": null});
+    let weld = json!({"arrow_side": fillet, "other_side": null, "all_round": false, "field": false, "tail": null});
+    let added = json!({"view": ids::encode(view), "controls": {"edge": edge}, "at": [0.0, up], "weld": weld});
+    let added = run(s, "drawing.manual_weld.add", added)["weld"].clone();
+    let weld = ids::decode(added.as_str().unwrap()).unwrap();
+    let text = |shown: &SheetView| {
+        let texts = group_of(&shown.scene, weld).items.iter().filter(|item| matches!(item, Item::Text(_)));
+        texts.fold(Aabb2::EMPTY, |bounds, item| bounds.union(&item_bounds(item, &shown.scene.fonts)))
+    };
+    let by = x - text(&settled(s, sheet)).center().x;
+    run(s, "drawing.manual_weld.edit", json!({"weld": added, "set": {"at": [by, up]}}));
+    (weld, text(&settled(s, sheet)))
+}
+
+/// A weld symbol's text over a cutting line is on top of it, as a note's is: a click there finds the weld
+/// symbol, as it did before a cutting line was found by its strokes, and further down the line the section.
+#[test]
+fn a_click_on_a_weld_symbols_text_over_a_cutting_line_finds_the_symbol() {
+    let (mut s, sheet, front, section) = front_cut(json!({"kind": "full", "points": [[50.0, -10.0], [50.0, 70.0]], "arrows": "right"}));
+    // On the sheet the line runs up x 150 from 140 to 180; the view's top edge is at y 155.
+    let (weld, text) = weld_with_text_at_x(&mut s, sheet, front, [50.0, 0.0, 20.0], 150.0, 15.0);
+    let p = Vec2::new(150.0, text.center().y);
+    assert!(text.contains(p) && p.y > 156.0 && p.y < 179.0, "the line crosses the text: {text:?}");
+    let shown = settled(&mut s, sheet);
+    let pick = |p: Vec2| hit_sheet(&shown.objects, &shown.cuts, p, 0.5).map(|hit| (hit.object, hit.kind));
+    assert_eq!(pick(p), Some((weld, ObjectKind::WeldAnnotation)), "on the text");
+    assert_eq!(cut_at(&shown.cuts, p, 0.5), None, "the line has no press there");
+    assert_eq!(pick(Vec2::new(150.0, 142.0)), Some((section, ObjectKind::View)), "on the line below the view");
+}
+
 /// A detail view's region is given on the sheet as well as on the parent's plane, and both make the
 /// same view; what isn't a region and a detail of a detail are refused.
 #[test]
@@ -12024,6 +12371,36 @@ fn a_detail_of_a_section_view_keeps_its_hatching_cut_to_its_region() {
     assert!(strokes.iter().any(|path| !within(path, Vec2::new(300.0, 200.0), 11.0)), "reaching its edge: {strokes:?}");
 }
 
+/// A section flipped to look the other way (#32740) keeps its detail on the part it showed: the cut
+/// face is still hatched in it, and a second flip gives back the same region and the same picture.
+#[test]
+fn a_flipped_section_keeps_what_its_detail_shows() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let line = |arrows: &str| json!({"kind": "full", "points": [[50.0, -10.0], [50.0, 70.0]], "arrows": arrows});
+    let made = run(&mut s, "drawing.view.section", json!({"parent": ids::encode(front), "line": line("right"), "place": {"at": [300.0, 60.0]}}));
+    let section = made["view"].clone();
+    let boundary = json!({"circle": {"centre": [303.0, 61.0], "radius": 3.0}});
+    let made =
+        run(&mut s, "drawing.view.detail", json!({"parent": section, "boundary_mm": boundary, "scale": "2:1", "place": {"at": [300.0, 200.0]}}));
+    let detail = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    let shown = |s: &Session| {
+        let scene = built(s, sheet);
+        let state = scene.views.iter().find(|v| v.view == detail).unwrap();
+        assert_eq!(state.status, Status::Drawn, "{:?}", state.why);
+        let strokes: usize = state.hatches.iter().filter(|h| h.body == "Block").map(|h| h.strokes).sum();
+        (s.drawing("test").unwrap().view(detail).unwrap().kind.clone(), strokes, format!("{:?}", drawn_in(&scene, detail)))
+    };
+    let first = shown(&s);
+    assert!(first.1 > 2, "hatched: {}", first.2);
+    let flipped = run(&mut s, "drawing.view.edit", json!({"view": section, "set": {"line": line("left")}}));
+    assert!(flipped["followers"].as_array().unwrap().contains(&json!(ids::encode(detail))), "{flipped}");
+    let other = shown(&s);
+    assert!(other.1 > 2, "still hatched: {}", other.2);
+    assert_ne!(other.0, first.0, "its region is on the other side of the section's plane");
+    run(&mut s, "drawing.view.edit", json!({"view": section, "set": {"line": line("right")}}));
+    assert_eq!(shown(&s), first, "flipped back");
+}
+
 /// A detail of a section through a plate too thin to hatch (#30348) paints the part of its cut
 /// face inside the region: the 0.5 mm strip, filled, crosses the 10 mm circle on paper and is cut
 /// to it rather than refused, as a fill crossing a clip's edge would be.
@@ -12052,6 +12429,37 @@ fn a_detail_of_a_section_cuts_a_filled_face_to_its_region() {
     let xs: Vec<f64> = fills.iter().flat_map(|region| region.outer.segs.iter().map(|seg| seg.start().x)).collect();
     let across = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max) - xs.iter().copied().fold(f64::INFINITY, f64::min);
     assert!(across > 19.0, "across the whole region: {across}");
+}
+
+/// A section view cutting through a round flange with a central bore and a 6-hole bolt circle
+/// passes multiple circular holes inside a circular outer boundary through `solidcore-ops` and
+/// hatches cleanly without warning.
+#[test]
+fn a_section_through_a_round_flange_with_bore_and_bolt_circle_hatches() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 50.0, "height": 10.0, "body_name": "Flange"}));
+    run(&mut s, "solid.hole", json!({"position": [0, 0, 10.0], "diameter": 30.0, "name": "Bore"}));
+    run(&mut s, "solid.hole", json!({"position": [35.0, 0.0, 10.0], "diameter": 8.0, "name": "BoltHole"}));
+    run(
+        &mut s,
+        "solid.pattern.circular",
+        json!({"features": ["BoltHole"], "axis": {"dir": [0, 0, 1], "origin": [0, 0, 0]}, "count": 6, "name": "BoltCircle"}),
+    );
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let front = run(&mut s, "drawing.view.base", json!({"sheet": ids::encode(sheet), "view": "front", "scale": "1:1", "position_mm": [150, 200]}));
+    let line = json!({"kind": "full", "points": [[-60.0, 5.0], [60.0, 5.0]], "arrows": "right"});
+    let made = run(&mut s, "drawing.view.section", json!({"parent": front["view"], "line": line, "place": {"at": [150.0, 100.0]}}));
+    let section = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    let scene = built(&s, sheet);
+    let state = scene.views.iter().find(|v| v.view == section).unwrap();
+    assert_eq!(state.status, Status::Drawn, "{:?}", state.why);
+    assert!(state.why.is_none(), "expected no hatch refusal warning, got {:?}", state.why);
+    assert!(
+        state.hatches.iter().any(|h| h.body == "Flange" && !h.filled && h.strokes > 0),
+        "expected hatched flange section, got {:?}",
+        state.hatches
+    );
 }
 
 /// A detail of a shaded view draws (#25425). It takes the parent's shaded style with its lines;
@@ -12890,6 +13298,7 @@ fn assemble_compacts_real_views_only_when_sheet_exceeds_record_limit() {
             (0..segs).map(|i| Seg2::Line { a: Vec2::new(i as f64 * 1e-3, 0.0), b: Vec2::new((i + 1) as f64 * 1e-3, 0.0) }).collect();
         let group = Group { object: id, kind: ObjectKind::View, items: vec![Item::Stroke { path, closed: false, width_mm: 0.5, pattern: None }] };
         Drawn {
+            uncut_bodies: None,
             group: Some(Arc::new(group)),
             status: Status::Drawn,
             stats: None,
@@ -12897,6 +13306,7 @@ fn assemble_compacts_real_views_only_when_sheet_exceeds_record_limit() {
             plane_box: None,
             unbroken: None,
             frame: None,
+            middle: Vec2::ZERO,
             owners: None,
             why: None,
             tessellation_failure: None,
@@ -12905,6 +13315,7 @@ fn assemble_compacts_real_views_only_when_sheet_exceeds_record_limit() {
             chord_mm: Some(CHORD_MM),
             fonts: Vec::new(),
             holes: Holes::default(),
+            cuts_nothing: false,
         }
     };
     let centre = Vec2::new(150.0, 150.0);
@@ -12960,6 +13371,7 @@ fn a_flat_views_perforation_gives_way_to_the_sheets_other_views() {
     let d = s.drawing("test").unwrap().clone();
     let record = Sheet { title_block: None, ..(**d.sheets.iter().find(|x| x.id == sheet).unwrap()).clone() };
     let view = |id: u64, items: Vec<Item>, holes: Holes| Drawn {
+        uncut_bodies: None,
         group: Some(Arc::new(Group { object: id, kind: ObjectKind::View, items })),
         status: Status::Drawn,
         stats: None,
@@ -12967,6 +13379,7 @@ fn a_flat_views_perforation_gives_way_to_the_sheets_other_views() {
         plane_box: None,
         unbroken: None,
         frame: None,
+        middle: Vec2::ZERO,
         owners: None,
         why: None,
         tessellation_failure: None,
@@ -12975,6 +13388,7 @@ fn a_flat_views_perforation_gives_way_to_the_sheets_other_views() {
         chord_mm: Some(CHORD_MM),
         fonts: Vec::new(),
         holes,
+        cuts_nothing: false,
     };
     let stroke = |path, closed| Item::Stroke { path, closed, width_mm: 0.5, pattern: None };
     let line = |i: usize| Seg2::Line { a: Vec2::new(i as f64 * 1e-3, 0.0), b: Vec2::new((i + 1) as f64 * 1e-3, 0.0) };
@@ -13891,6 +14305,36 @@ fn a_mark_hidden_at_a_point_or_by_its_rim_is_saved_and_brought_back_the_same_way
     run(&mut opened, "edit.undo", json!({}));
     run(&mut opened, "drawing.auto_center_mark.include", json!({"view": view, "all": true}));
     assert_eq!(crosses(&mut opened), 2, "back with all of them");
+}
+
+/// A mark is hidden at a point as soon as its file is open (#32487), before anything has drawn the
+/// sheet: the command draws what it reads. A deferred drawing holds its views until it is updated, so
+/// there it is refused, says which command to run, and hides the mark after that.
+#[test]
+fn a_mark_is_hidden_at_a_point_before_the_opened_sheet_is_drawn() {
+    let (mut s, sheet, front) = bolted(&[[75.0, 50.0], [25.0, 50.0]]);
+    let drawing = s.drawing("test").unwrap().id;
+    let crosses = |s: &mut Session| crosses_and_circles(&settled(s, sheet).scene, front).0.len();
+    assert_eq!(crosses(&mut s), 2);
+    // The hole at (75, 50) is 1.5 mm across on paper at 1:2; its arm runs 2 mm past that.
+    let arm = paper_of(&s, sheet, front, Vec3::new(75.0, 0.0, 50.0)) + Vec2::new(2.5, 0.0);
+    let hide = json!({"view": ids::encode(front), "at": [arm.x, arm.y]});
+
+    let mut opened = reopened(&mut s, drawing, "hide-at-once.solidcraft");
+    assert!(opened.drawing_scenes.views.is_empty(), "nothing has drawn the sheet");
+    let reply = run(&mut opened, "drawing.auto_center_mark.hide", hide.clone());
+    assert_eq!((reply["changed"].clone(), reply["exclusions"].as_array().map(Vec::len)), (json!(true), Some(1)), "{reply}");
+    assert_eq!(crosses(&mut opened), 1, "that mark only");
+    run(&mut opened, "edit.undo", json!({}));
+    assert_eq!(crosses(&mut opened), 2, "one undo step brings it back");
+
+    run(&mut s, "drawing.set", json!({"updates": "deferred"}));
+    let mut held = reopened(&mut s, drawing, "hide-held.solidcraft");
+    let refused = held.execute("drawing.auto_center_mark.hide", &hide).unwrap_err().to_string();
+    assert!(refused.contains("drawing.update"), "{refused}");
+    run(&mut held, "drawing.update", json!({}));
+    run(&mut held, "drawing.auto_center_mark.hide", hide);
+    assert_eq!(crosses(&mut held), 1, "hidden once updated");
 }
 
 /// A hole edited past the view's largest radius loses its mark, and one edited back gets it again

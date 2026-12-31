@@ -1040,6 +1040,12 @@ impl ToolSide {
         ToolSide::against(tool, near, Against::Faces { body: near, faces: &[], solid: false, apart: None })
     }
 
+    /// [`ToolSide::of`] with a face tool as it cuts `near` where it has to part `apart`
+    /// ([`split_apart_if_crossed`]).
+    pub(crate) fn of_apart(tool: &SplitTool, near: &Body, apart: &FarPoints) -> Result<ToolSide> {
+        ToolSide::against(tool, near, Against::Faces { body: near, faces: &[], solid: false, apart: Some(apart) })
+    }
+
     /// [`ToolSide::of`] with a face tool as it stands, never continued: for Mutual Trim's
     /// probes of a sheet of several surfaces, which asks of the face as it is.
     pub(crate) fn of_as_it_is(tool: &SplitTool, near: &Body) -> Result<ToolSide> {
@@ -1087,7 +1093,7 @@ impl ToolSide {
     }
 
     /// Whether `p` lies on one of the tool's patches, within `tol` (not where it can't be told).
-    fn holds(&self, p: Vec3, tol: f64) -> bool {
+    pub(crate) fn holds(&self, p: Vec3, tol: f64) -> bool {
         self.patches.iter().filter_map(|m| m.near(p, None, true)).any(|(d, _)| d <= tol)
     }
 }
@@ -1929,8 +1935,22 @@ pub fn split_at_facing_side(tool: &Body, sheet: &Body, face: usize, near: Vec3, 
 /// The two heights are told apart by the body's own tolerance, never more than a quarter of the
 /// distance between them, as in [`face_split_if_on_face`].
 pub fn face_split_extended(tool: &Body, target: &Body, face: usize, plane: &Plane, start: f64, far: f64) -> Result<Option<Vec<Body>>> {
+    face_split_extended_with(tool, target, face, plane, start, far, split_body)
+}
+
+/// [`face_split_extended`], the prism cut at the face's extended surface by `split` (the router's,
+/// for bodies another kernel holds: that kernel cuts it).
+pub fn face_split_extended_with(
+    tool: &Body,
+    target: &Body,
+    face: usize,
+    plane: &Plane,
+    start: f64,
+    far: f64,
+    split: impl FnOnce(&Body, &SplitTool) -> Result<Vec<Body>>,
+) -> Result<Option<Vec<Body>>> {
     let mut out = Vec::new();
-    for part in split_body(tool, &SplitTool::Face { body: target, face })? {
+    for part in split(tool, &SplitTool::Face { body: target, face })? {
         if !has_cap_at(&part, plane, start, far - start) {
             continue;
         }
