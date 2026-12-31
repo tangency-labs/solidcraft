@@ -187,6 +187,47 @@ fn skip_ws_comments(bytes: &[u8], mut i: usize) -> usize {
     }
 }
 
+/// The ISO short names whose long name ends in `MEASURE_WITH_UNIT`: `LMWU` is
+/// `LENGTH_MEASURE_WITH_UNIT` (the reader's whole table is solidcore-record's `short_names.rs`).
+const SHORT_MEASURES: &[&str] = &[
+    "ADMWU", "AMW0", "AMWU", "AOSMWU", "CMW0", "CMW1", "CMWU", "CTMWU", "DCMWU", "DEMWU", "ECM0", "ECMWU", "EMWU", "EPMWU", "FMW0", "FMWU", "IMW0",
+    "IMWU", "LFMWU", "LIMWU", "LMWU", "LTMWU", "MFDMWU", "MFMWU", "MMWU", "MSWTUN", "PAMWU", "PLMWU", "PMW0", "PMWU", "PPAMWU", "RMW0", "RMW1",
+    "RMWU", "SAMWU", "TMWU", "TRMWU", "TTMWU", "UMWU", "VMW0", "VMWU",
+];
+
+/// Whether STEP text can hold a `..._MEASURE_WITH_UNIT` as a record of a complex instance
+/// (`#6=(LENGTH_MEASURE_WITH_UNIT()MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#5));`), the form of a
+/// unit's conversion factor that imports read by its first record before #33773. Takes a name as the
+/// reader does: in either case, and by its ISO short name too. Never misses one; one inside a string
+/// or beside a comment can count too. Text without any reads the same either way.
+pub fn complex_measures(text: &str) -> bool {
+    let in_name = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    // The last byte before the name that is not white space: `=` starts a simple instance.
+    let mut before = b'=';
+    let mut rest = text.as_bytes();
+    while let Some(&b) = rest.first() {
+        let len = rest.iter().take_while(|b| in_name(**b)).count();
+        let (name, after) = rest.split_at(len.max(1));
+        if before != b'=' && is_measure_with_unit(name) {
+            return true;
+        }
+        if !b.is_ascii_whitespace() {
+            before = b;
+        }
+        rest = after;
+    }
+    false
+}
+
+/// Whether an entity name, in either case, is a `..._MEASURE_WITH_UNIT` or the short name of one.
+fn is_measure_with_unit(name: &[u8]) -> bool {
+    const LONG: &[u8] = b"MEASURE_WITH_UNIT";
+    match name.len().checked_sub(LONG.len()) {
+        Some(at) => name.get(at..).is_some_and(|end| end.eq_ignore_ascii_case(LONG)),
+        None => name.first().is_some_and(u8::is_ascii_alphabetic) && SHORT_MEASURES.iter().any(|short| name.eq_ignore_ascii_case(short.as_bytes())),
+    }
+}
+
 /// The FILE_NAME `time_stamp` string of a STEP file, if it has one. Doubled quotes are
 /// unescaped. Reads only the header; anything it cannot parse answers `None`.
 ///
@@ -582,6 +623,30 @@ mod endsec_comment_tests {
             // Header is pinned, the DATA date is untouched.
             assert!(text.contains("FILE_NAME('p.step','1980-01-01T00:00:00'"), "{terminator:?}\n{text}");
             assert!(text.contains("#1=PRODUCT('2026-01-02','x')"), "{terminator:?}\n{text}");
+        }
+    }
+
+    #[test]
+    fn a_measure_in_a_complex_instance_is_found() {
+        for simple in [
+            "",
+            "#6=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#5);",
+            "#6 = \n LENGTH_MEASURE_WITH_UNIT ( LENGTH_MEASURE(25.4),#5);",
+            "#6=LMWU(LENGTH_MEASURE(25.4),#5);",
+            "#6=length_measure_with_unit(length_measure(25.4),#5);",
+        ] {
+            assert!(!complex_measures(simple), "{simple}");
+        }
+        for complex in [
+            "#6=(LENGTH_MEASURE_WITH_UNIT()MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#5));",
+            "#6 = ( LENGTH_MEASURE_WITH_UNIT ( )\n MEASURE_WITH_UNIT ( LENGTH_MEASURE(25.4), #5 ) );",
+            "#6=(A()MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#5));",
+            "#6=(LMWU()MSWTUN(LENGTH_MEASURE(25.4),#5));",
+            "#6=(length_measure_with_unit()measure_with_unit(length_measure(25.4),#5));",
+            "#6=(lmwu()mswtun(length_measure(25.4),#5));",
+            "#6=(A()ECM0(ELECTRIC_CHARGE_MEASURE(1.),#5));",
+        ] {
+            assert!(complex_measures(complex), "{complex}");
         }
     }
 }

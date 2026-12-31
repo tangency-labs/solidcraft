@@ -12,7 +12,8 @@ use solidcraft_kernel_api::op_values::{
 use solidcraft_kernel_api::picks::EdgeSought;
 use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::{
-    BoolOp, ChamferSide, Continuity, DomeShape, DraftCorner, FilletTurn, FirstFace, FurtherSide, Mesh, RailFit, ShortSides, TrimKeep,
+    BoolOp, ChamferSide, Continuity, DomeShape, DraftCorner, FilletTurn, FirstFace, FurtherSide, Mesh, RailFit, ShortSides, SweepOrientation,
+    TrimKeep,
 };
 
 use super::body::{Body, SplitTool, refused};
@@ -1328,6 +1329,27 @@ pub fn project_onto_face(
     refused("project onto face")
 }
 
+/// The path spans `path` projected along `direction` onto the face of `body` at `face_at`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn project_path_onto_face(
+    _body: &Body,
+    _face_at: Vec3,
+    _path: &[PathSeg],
+    _direction: Vec3,
+) -> Result<Vec<(solidcraft_kernel_api::record::brep::Curve, [f64; 2])>> {
+    refused("project onto face")
+}
+
+/// The path spans `path` dropped onto the face of `body` at `face_at` along its normal.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn drop_path_onto_face(_body: &Body, _face_at: Vec3, _path: &[PathSeg]) -> Result<Vec<(solidcraft_kernel_api::record::brep::Curve, [f64; 2])>> {
+    refused("drop onto face")
+}
+
 /// One piece of a projection onto a face and its continuation past the face's edges, as the
 /// solidcore build's `PastFace`.
 #[derive(Debug, Clone, PartialEq)]
@@ -1340,11 +1362,11 @@ pub struct PastFace {
     pub cut: bool,
 }
 
-/// [`project_onto_face`] with each piece continued past the face's edges.
+/// [`project_path_onto_face`] with each piece continued past the face's edges.
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn project_past_face(_body: &Body, _face_at: Vec3, _plane: &Plane, _segs: &[Seg2], _direction: Vec3) -> Result<Vec<PastFace>> {
+pub fn project_past_face(_body: &Body, _face_at: Vec3, _path: &[PathSeg], _direction: Vec3) -> Result<Vec<PastFace>> {
     refused("project past face")
 }
 
@@ -1387,7 +1409,7 @@ pub struct Turning {
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn project_onto_face_with_turns(_body: &Body, _face_at: Vec3, _plane: &Plane, _segs: &[Seg2], _direction: Vec3) -> Result<Vec<Turning>> {
+pub fn project_onto_face_with_turns(_body: &Body, _face_at: Vec3, _path: &[PathSeg], _direction: Vec3) -> Result<Vec<Turning>> {
     refused("project onto face with turns")
 }
 
@@ -1655,6 +1677,25 @@ pub fn mutual_trim(_a: &Body, _b: &Body, _keep_a: TrimKeep, _keep_b: TrimKeep, _
     refused("mutual trim")
 }
 
+/// Result of [`mutual_trim_extending_first`].
+pub type SecondTrim = solidcraft_kernel_api::op_values::SecondTrim<Body>;
+
+/// As [`mutual_trim_noted`], except `b` is extended only within `max_second_gap`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn mutual_trim_extending_first(
+    _a: &Body,
+    _b: &Body,
+    _keep_a: TrimKeep,
+    _keep_b: TrimKeep,
+    _extend_a: bool,
+    _max_second_gap: f64,
+    _sides: ShortSides,
+) -> Result<SecondTrim> {
+    refused("mutual trim")
+}
+
 /// [`mutual_trim`] with a surface that stops short extended at `sides`, and what came of its
 /// further sides.
 ///
@@ -1906,6 +1947,15 @@ pub fn loft_sheet_square_ends(
     refused("loft sheet square ends")
 }
 
+/// One fitted face filling a closed path of 3D sketch curves that lies in no plane, its edges
+/// the curves. It has no history: the face and its edges are new.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn patch_path(_path: &PointPath, _crown: f64) -> Result<Body> {
+    refused("patch path")
+}
+
 /// A planar surface filling a sketch region. Its history has no operands: the face is new.
 ///
 /// # Errors
@@ -1921,6 +1971,14 @@ pub fn patch_region(_plane: &Plane, _region: &Region2) -> Result<Body> {
 /// # Errors
 /// Always, in the stub build.
 pub fn rounded_parts(_body: &Body, _a: Vec3, _b: Vec3) -> Result<(Body, Vec<Body>)> {
+    refused("rounded parts")
+}
+
+/// Whether the rounds of `rounded` land on `real_faces`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn rounded_parts_land_on_faces(_rounded: &Body, _a: Vec3, _b: Vec3, _extended_faces: &Body, _real_faces: &Body) -> Result<bool> {
     refused("rounded parts")
 }
 
@@ -2004,11 +2062,19 @@ pub fn shell(_b: &Body, _open: &[Vec3], _thickness: f64) -> Result<Body> {
     refused("shell")
 }
 
-/// [`shell`], with each place where it left the wall thicker than asked.
+/// [`shell`], with what it made otherwise than asked.
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn shell_with_walls(_b: &Body, _open: &[Vec3], _thickness: f64) -> Result<(Body, Vec<crate::ThickWall>)> {
+pub fn shell_noted(_b: &Body, _open: &[Vec3], _thickness: f64) -> Result<(Body, crate::ShellNotes)> {
+    refused("shell")
+}
+
+/// The body hollowed with walls grown out of its faces, open at the faces nearest `open`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn shell_outward(_b: &Body, _open: &[Vec3], _thickness: f64) -> Result<Option<(Body, Vec<crate::ThickWall>)>> {
     refused("shell")
 }
 
@@ -2033,6 +2099,19 @@ pub fn meeting_edges(
     _chord: f64,
 ) -> Result<Vec<solidcraft_kernel_api::op_values::MeetingEdge>> {
     refused("meeting edges")
+}
+
+/// One staying edge's pick and traversal direction on `body`'s old ruled edge chain (#43662).
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn ruled_chain_edge_direction(
+    _body: &Body,
+    _old_edges: &[Vec3],
+    _old_chain_side: Option<(Vec3, Vec3)>,
+    _new_edges: &[Vec3],
+) -> Result<Option<(Vec3, Vec3)>> {
+    refused("ruled surface")
 }
 
 /// A ruled surface along the picked edges, with the interior control points of free strips' far
@@ -2406,6 +2485,23 @@ pub fn sweep_sheet_points_with(_plane: &Plane, _chains: &[Vec<Seg2>], _path: &[V
     refused("sweep sheet points with")
 }
 
+/// The orientation of a sweep along `path` that keeps its profile at a fixed angle to the faces
+/// `faces` of `body`, on which the path has to lie.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn sweep_over_faces(_body: &Body, _faces: &[usize], _path: &[PathSeg], _twist: f64) -> Result<SweepOrientation> {
+    refused("sweep over faces")
+}
+
+/// `sweep_over_faces` along a path through 3D sketch curves.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn sweep_over_faces_point_path(_body: &Body, _faces: &[usize], _path: &PointPath, _twist: f64) -> Result<SweepOrientation> {
+    refused("sweep over faces point path")
+}
+
 /// `sweep_sheet_with` with each run of segments that `one_curve` says are pieces of one curve
 /// swept into one wall (`adapter::sweep_sheet_whole_curves`).
 ///
@@ -2744,12 +2840,29 @@ pub fn fair_faces(
     refused("fair faces")
 }
 
-/// A patch on the loop of edges at `at` whose picks may lie on several bodies, as `spec` asks.
+/// A patch on the loop of edges at `at` whose picks may lie on several bodies, as `spec` asks, with
+/// what the fill achieved.
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn patch_edges_across(_bodies: &[&Body], _at: &[Vec3], _spec: &solidcraft_kernel_api::op_values::PatchSpec) -> Result<Body> {
+pub fn patch_edges_across(
+    _bodies: &[&Body],
+    _at: &[Vec3],
+    _spec: &solidcraft_kernel_api::op_values::PatchSpec,
+) -> Result<(Body, solidcraft_kernel_api::op_values::PatchReport)> {
     refused("patch edges across")
+}
+
+/// A patch on each closed loop of the edges at `at`, as `spec` asks, with what each fill achieved.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn patch_loops_across(
+    _bodies: &[&Body],
+    _at: &[Vec3],
+    _spec: &solidcraft_kernel_api::op_values::PatchSpec,
+) -> Result<Vec<(Body, solidcraft_kernel_api::op_values::PatchReport)>> {
+    refused("patch loops across")
 }
 
 /// A patch on the loop of edges at `at` as `spec` asks, with what the general fill achieved.
@@ -2776,6 +2889,19 @@ pub type BoundaryCurve<'a> = solidcraft_kernel_api::op_values::BoundaryCurve<'a,
 /// Always, in the stub build.
 pub fn boundary_surface(_u: &[BoundaryCurve], _v: &[BoundaryCurve]) -> Result<Body> {
     refused("boundary surface")
+}
+
+/// How a boundary surface meets the faces beside `curve`'s edges.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn boundary_side_seams(
+    _made: &Body,
+    _curve: &BoundaryCurve,
+    _samples: usize,
+    _tolerances: crate::ContinuityTolerances,
+) -> Result<Option<crate::ContinuityReport>> {
+    refused("continuity")
 }
 
 /// [`boundary_surface`], with what the caller may want to say about it.
@@ -3066,14 +3192,15 @@ pub fn cut_to_next(_prism: &Body, _bodies: &[&Body], _along: Vec3) -> Result<ToN
     refused("the extrude To Next")
 }
 
-/// A straight wall run To Next: the solid between the planes of `wall`, its long sides leaning by
-/// `draft`, cut where each part of it first meets the material of `bodies`.
+/// A straight wall run To Next: the solid `wall` describes, its long sides leaning by `draft`, cut where each part of it first meets the material of `bodies`.
 ///
 /// # Errors
 /// Always, in the stub build.
 pub fn wall_to_next(
-    _wall: &cad_geom::plane_geom::WallPlanes,
-    _draft: Option<(&Plane, Vec3, f64)>,
+    _wall: &cad_geom::plane_geom::DirectedWall,
+    _travel: f64,
+    _thickness: f64,
+    _draft: Option<(Vec3, f64)>,
     _bodies: &[&Body],
 ) -> Result<(Body, Vec<cad_geom::plane_geom::WallFace>, ToNextEnd)> {
     refused("the wall To Next")

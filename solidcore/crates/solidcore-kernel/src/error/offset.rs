@@ -55,7 +55,7 @@
 //! | [`OffsetFailure::EdgeOffsetsUnpaired`], [`OffsetFailure::GapEndWithoutEdge`], [`OffsetFailure::FaceuseNotGiven`], [`OffsetFailure::SelfIntersectionWithoutUvCurve`], [`OffsetFailure::FaceuseHasNoFace`] | `SM_ERR_NULL_POINTER` (`offset_executive::p1`) |
 //! | [`OffsetFailure::BrepNotGiven`] | `SM_ERR_NULL_POINTER`, or the site's through `with_status` (`offset_executive::p2`) |
 //! | [`OffsetFailure::ShellLeavesNoCavity`], [`OffsetFailure::ShellWallUnresolved`], [`OffsetFailure::ShellFaceNotOfBody`], [`OffsetFailure::ShellFeatureOverhangsRound`], [`OffsetFailure::ShellVoidsTouch`] | `SM_ERR_INVALID_INPUT` (`offset_executive::p2`) |
-//! | [`OffsetFailure::ExtendedFaceCollapses`], [`OffsetFailure::TrimPastExtension`] | `SM_ERR` (`offset_executive::p2`) |
+//! | [`OffsetFailure::ExtendedFaceCollapses`], [`OffsetFailure::TrimPastExtension`], [`OffsetFailure::ShellHollowNotKept`] | `SM_ERR` (`offset_executive::p2`) |
 //! | [`OffsetFailure::FaceHasNoFaceuse`], [`OffsetFailure::FaceuseHasNoShell`], [`OffsetFailure::ShellHasNoRegion`], [`OffsetFailure::FaceuseHasNoMate`], [`OffsetFailure::EdgeuseHasNoEdge`], [`OffsetFailure::EdgeuseHasNoMate`], [`OffsetFailure::EdgeuseHasNoRadial`], [`OffsetFailure::EdgeuseHasNoFaceuse`] | `SM_ERR_NULL_POINTER` (`offset_executive::p1`, `offset_executive::p2`) |
 //!
 //! A stage of an offset routine that fails with no reason the kernel names is an
@@ -706,6 +706,13 @@ pub enum OffsetFailure {
         /// The offset distance asked for (signed, as the shell takes it).
         distance: f64,
     },
+    /// An inward shell beside a side that closes to nothing and is left out: the hollow is
+    /// lost behind an open face, or is not proved to keep the wall asked for everywhere
+    /// (solidcraft#37233, solidcraft#38534). A shape this shell cannot make, not invalid input.
+    ShellHollowNotKept {
+        /// The offset distance asked for (signed, as the shell takes it).
+        distance: f64,
+    },
     /// An inset shell opens a face that a feature stands on, and the feature overhangs a face
     /// tangent to the open face (a boss on a top whose edge is rounded, crossing the round's
     /// tangent edge onto the round): the feature's underside lies on the open face's plane,
@@ -895,7 +902,8 @@ pub enum OffsetFailure {
     /// sides cross, on cylinders of radii `r_a` and `r_b` with parallel axes `d` apart, by a
     /// wall at which their insets (radii `r_a - distance` and `r_b - distance`) miss each other
     /// or touch along one line: the reflex edge where the sides cross has no offset, and the
-    /// hollow would split under the bosses' shared top, which the offset does not build. Every
+    /// hollow would split under the bosses' shared top, which the offset does not build. (Bosses
+    /// in a row, more than a tolerance past the touch, get a column each instead.) Every
     /// wall thinner than `below`, `(r_a + r_b - d) / 2`, keeps the insets crossing; `below`
     /// itself does not (the limit is open). Named only once the shell has been refused.
     BossInsetsPart {
@@ -1149,6 +1157,7 @@ impl OffsetFailure {
             | Self::BrepNotGiven
             | Self::SheetOffsetEmpty { .. }
             | Self::ShellLeavesNoCavity { .. }
+            | Self::ShellHollowNotKept { .. }
             | Self::ShellFeatureOverhangsRound { .. }
             | Self::ShellVoidsTouch { .. }
             | Self::ShellWallUnresolved { .. }
@@ -1189,6 +1198,7 @@ impl OffsetFailure {
                 | Self::FaceuseHasNoFace { .. }
                 | Self::BrepNotGiven
                 | Self::ShellLeavesNoCavity { .. }
+                | Self::ShellHollowNotKept { .. }
                 | Self::ShellFeatureOverhangsRound { .. }
                 | Self::ShellVoidsTouch { .. }
                 | Self::ShellWallUnresolved { .. }
@@ -1320,6 +1330,7 @@ impl OffsetFailure {
             | Self::ShellVoidsTouch { .. }
             | Self::ShellHasNoRegion { .. }
             | Self::ShellLeavesNoCavity { .. }
+            | Self::ShellHollowNotKept { .. }
             | Self::ShellTangentCurveUncertified
             | Self::ShellTangentUvUnmatched
             | Self::ShellTangentVertexMoveTooFar { .. }
@@ -1431,6 +1442,7 @@ impl OffsetFailure {
             | Self::ShellVoidsTouch { .. }
             | Self::ShellHasNoRegion { .. }
             | Self::ShellLeavesNoCavity { .. }
+            | Self::ShellHollowNotKept { .. }
             | Self::ShellTangentCurveUncertified
             | Self::ShellTangentUvUnmatched
             | Self::ShellTangentVertexMoveTooFar { .. }
@@ -1552,6 +1564,7 @@ impl OffsetFailure {
             | Self::SheetNonManifold { .. }
             | Self::SheetClosedBesideOpen { .. }
             | Self::SheetNotJoined { .. }
+            | Self::ShellHollowNotKept { .. }
             | Self::BossInsetsPart { .. } => SM_ERR,
             Self::DistanceUnresolved { .. } | Self::ToleranceUnresolved { .. } => {
                 SM_ERR_INVALID_INPUT
@@ -1668,6 +1681,7 @@ impl OffsetFailure {
             | Self::Failed(_)
             | Self::GapCornerBlendNotMade { .. }
             | Self::Inconsistent(_)
+            | Self::ShellHollowNotKept { .. }
             | Self::VertexArcsNotOneSphere => ErrorKind::Failed,
             Self::Folds { .. } | Self::TubeFolds { .. } | Self::TubeNotCertified { .. } => {
                 ErrorKind::OffsetFolds
@@ -1808,6 +1822,8 @@ impl core::fmt::Display for Unsoundness {
 }
 
 impl core::fmt::Display for OffsetFailure {
+    #[cold]
+    #[inline(never)]
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match *self {
             Self::Folds {
@@ -2335,6 +2351,10 @@ impl core::fmt::Display for OffsetFailure {
                 "an inward shell by {distance} leaves no offset of the solid: the wall is as \
                  thick as the solid or thicker, so there is no cavity"
             ),
+            Self::ShellHollowNotKept { .. } => f.write_str(
+                "beside a short side that is left out, the hollow is lost behind an open face, or \
+                 is not proved to keep the wall asked for everywhere",
+            ),
             Self::ShellVoidsTouch {
                 face,
                 at: [x, y, z],
@@ -2419,6 +2439,8 @@ impl crate::SolidError {
     /// [`crate::SolidError::Failed`] for an offset routine that fails with `failure`.
     #[must_use]
     #[track_caller]
+    #[cold]
+    #[inline(never)]
     pub fn offset(operation: &'static str, failure: OffsetFailure) -> Self {
         Failure::new(operation, failure).into_error()
     }
@@ -2431,6 +2453,8 @@ impl crate::SolidError {
     #[cfg(test)]
     #[must_use]
     #[track_caller]
+    #[cold]
+    #[inline(never)]
     pub(crate) fn offset_stage_failed(operation: &'static str, status: i32) -> Self {
         Failure::new(operation, OffsetFailure::StageFailed)
             .with_status(status)
@@ -3253,6 +3277,13 @@ mod tests {
                 true,
             ),
             (
+                O::ShellHollowNotKept { distance: -2.0 },
+                ErrorKind::Failed,
+                false,
+                false,
+                true,
+            ),
+            (
                 O::ShellLeavesNoCavity { distance: -5.0 },
                 ErrorKind::OffsetCollapses,
                 false,
@@ -3534,6 +3565,7 @@ mod tests {
                 O::ShellFaceNotOfBody { .. } => "ShellFaceNotOfBody",
                 O::ShellFeatureOverhangsRound { .. } => "ShellFeatureOverhangsRound",
                 O::ShellHasNoRegion { .. } => "ShellHasNoRegion",
+                O::ShellHollowNotKept { .. } => "ShellHollowNotKept",
                 O::ShellLeavesNoCavity { .. } => "ShellLeavesNoCavity",
                 O::ShellTangentCurveUncertified => "ShellTangentCurveUncertified",
                 O::ShellTangentUvUnmatched => "ShellTangentUvUnmatched",
@@ -3749,6 +3781,11 @@ mod tests {
             (
                 OffsetFailure::ShellLeavesNoCavity { distance: -5.0 },
                 SM_ERR_INVALID_INPUT,
+                None,
+            ),
+            (
+                OffsetFailure::ShellHollowNotKept { distance: -2.0 },
+                SM_ERR,
                 None,
             ),
             (

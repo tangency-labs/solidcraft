@@ -482,6 +482,42 @@ fn circles_tangent_equal_concentric() {
     assert!(sk.center(c3).unwrap().dist(sk.center(c2).unwrap()) < 1e-7);
 }
 
+#[test]
+fn equal_to_an_arc_opens_a_collapsed_line() {
+    for length in [0.0, 0.001] {
+        let mut sk = Sketch::new();
+        let a = sk.add_line(v(0.0, 10.0), v(length, 10.0), None, None, None).unwrap();
+        let b = sk.add_arc(Vec2::ZERO, v(5.0, 0.0), v(-5.0, 0.0), [Some(0), None, None], None).unwrap();
+        sk.curves[b].fixed = true;
+        sk.add_constraint(ConstraintKind::EqualLineArc { a, b }, None).unwrap();
+        let report = solve(&mut sk);
+        assert!(report.ok(), "{report:?}");
+        let (p, q) = sk.curves[a].kind.ends().unwrap();
+        assert!((sk.points[p].pos.dist(sk.points[q].pos) - 5.0 * PI).abs() < 1e-6);
+        if length > 0.0 {
+            assert!((sk.points[p].pos.y - sk.points[q].pos.y).abs() < 1e-6);
+        }
+    }
+}
+
+/// #37699: the free end starts within a derivative step of the start, on either side.
+/// With radius 5 the line calls for a quarter turn or three quarters of a turn.
+#[test]
+fn equal_line_arc_solves_on_both_sides_of_a_full_turn() {
+    for (dy, sweep, y) in [(1e-8, FRAC_PI_2, 5.0), (-1e-8, 3.0 * FRAC_PI_2, -5.0)] {
+        let mut sk = Sketch::new();
+        let a = sk.add_line(v(0.0, 10.0), v(5.0 * sweep, 10.0), None, None, None).unwrap();
+        sk.curves[a].fixed = true;
+        let b = sk.add_arc(Vec2::ZERO, v(5.0, 0.0), v(5.0, dy), [Some(0), None, None], None).unwrap();
+        let (start, end) = sk.curves[b].kind.ends().unwrap();
+        sk.points[start].fixed = true;
+        sk.add_constraint(ConstraintKind::EqualLineArc { a, b }, None).unwrap();
+        let report = solve(&mut sk);
+        assert!(report.ok() && report.dof == 0, "{report:?}");
+        assert!(sk.points[end].pos.dist(v(0.0, y)) < 1e-6, "{:?}", sk.points[end].pos);
+    }
+}
+
 /// The major and minor half-axes of ellipse `e`.
 fn ellipse_axes(sk: &Sketch, e: usize) -> (f64, f64) {
     let CurveKind::Ellipse { c, m, r } = sk.curves[e].kind else { panic!("not an ellipse") };
@@ -870,6 +906,95 @@ fn line_tangent_to_circle_and_angles() {
     assert!(solve(&mut sk).ok());
     let (p2, q2) = line_pts(&sk, n2);
     assert!(((q2 - p2).angle() - (PI / 6.0 + FRAC_PI_2)).abs() < 1e-6 || ((q2 - p2).angle() - (PI / 6.0 - FRAC_PI_2)).abs() < 1e-6);
+}
+
+/// Line `a` along x from the origin and line `b` from it at `at` degrees, every point fixed, with
+/// an angle between them. `inwards` draws `b` towards the corner, so the angle takes its flip.
+fn fixed_corner(at: f64, value: f64, driven: bool, inwards: bool) -> Sketch {
+    let mut sk = Sketch::new();
+    let corner = 0;
+    let (x, end) = (sk.add_point(v(10.0, 0.0), None).unwrap(), sk.add_point(v(7.0, 0.0), None).unwrap());
+    let a = sk.add_line_pts(corner, x, None).unwrap();
+    let b = if inwards { sk.add_line_pts(end, corner, None) } else { sk.add_line_pts(corner, end, None) }.unwrap();
+    sk.points.iter_mut().for_each(|p| p.fixed = true);
+    sk.add_constraint(ConstraintKind::Angle { a, b, value: value.to_radians(), flip: inwards }, None).unwrap();
+    sk.constraints[0].driven = driven;
+    turn_corner(&mut sk, at);
+    sk
+}
+
+/// Points line `b` of a [`fixed_corner`] at `at` degrees and solves.
+fn turn_corner(sk: &mut Sketch, at: f64) {
+    sk.points.last_mut().unwrap().pos = Vec2::from_angle(at.to_radians()) * 7.0;
+    let report = solve(sk);
+    assert!(report.ok(), "at {at}: {report:?}");
+}
+
+/// What the corner's angle is stored with, measures and is drawn over, in degrees: all the same.
+fn corner_reads(sk: &Sketch) -> f64 {
+    let k = &sk.constraints[0].kind;
+    let Some(DimFrame::Angular { sweep, .. }) = dim_frame(sk, k) else { panic!("no arc for {k:?}") };
+    let stored = k.value().unwrap();
+    let apart = (stored - measure_dimension(sk, k).unwrap()).abs().max((stored - sweep).abs());
+    assert!(apart < 1e-9, "stored {stored}, arc {sweep}: {k:?}");
+    stored.to_degrees()
+}
+
+/// #39568: a driven angle that reads the angle between its lines goes on doing so when they pass
+/// each other, either way, in line with each other and opposite: never 360° less it.
+#[test]
+fn a_driven_angle_reads_the_angle_between_its_lines_after_they_pass_each_other() {
+    for inwards in [false, true] {
+        let mut sk = fixed_corner(33.7, 33.7, true, inwards);
+        for (at, want) in [
+            (33.7, 33.7),
+            (-33.7, 33.7),
+            (33.7, 33.7),
+            (0.0, 0.0),
+            (-20.0, 20.0),
+            (-100.0, 100.0),
+            (100.0, 100.0),
+            (170.0, 170.0),
+            (190.0, 170.0),
+            (180.0, 180.0),
+            (170.0, 170.0),
+        ] {
+            turn_corner(&mut sk, at);
+            assert!((corner_reads(&sk) - want).abs() < 1e-9, "inwards {inwards}, at {at}: {}", corner_reads(&sk));
+            // A second solve of the same lines changes nothing, also where rounding could.
+            let settled = sk.constraints.clone();
+            assert!(solve(&mut sk).ok());
+            assert_eq!(sk.constraints, settled, "inwards {inwards}, at {at}");
+        }
+        // Made driving after they passed, it holds the lines where they are.
+        turn_corner(&mut sk, -33.7);
+        sk.constraints[0].driven = false;
+        assert!(solve(&mut sk).ok());
+        assert!((corner_reads(&sk) - 33.7).abs() < 1e-9);
+    }
+}
+
+/// #39568: an angle above 180° is only ever asked for. Typed, it keeps its lines and its value,
+/// and made driven it goes on reading the outside of the corner while that is above 180°. Once an
+/// edit brings it to 180° or less it is a driven angle like any other.
+#[test]
+fn an_angle_above_half_a_turn_stays_when_it_drives_and_when_it_is_made_driven() {
+    for inwards in [false, true] {
+        let mut sk = fixed_corner(270.0, 270.0, false, inwards);
+        let typed = sk.constraints.clone();
+        assert!((corner_reads(&sk) - 270.0).abs() < 1e-9);
+        assert_eq!(typed[0].kind, ConstraintKind::Angle { a: 0, b: 1, value: 270f64.to_radians(), flip: inwards }, "it stays as typed");
+        sk.constraints[0].driven = true;
+        for at in [270.0, 200.0, 326.3] {
+            turn_corner(&mut sk, at);
+            assert!((corner_reads(&sk) - at).abs() < 1e-9, "inwards {inwards}, at {at}: {}", corner_reads(&sk));
+        }
+        assert_eq!(sk.constraints[0].kind.indices(), typed[0].kind.indices(), "its lines keep their order");
+        for (at, want) in [(170.0, 170.0), (200.0, 160.0)] {
+            turn_corner(&mut sk, at);
+            assert!((corner_reads(&sk) - want).abs() < 1e-9, "inwards {inwards}, at {at}: {}", corner_reads(&sk));
+        }
+    }
 }
 
 #[test]
@@ -3106,6 +3231,40 @@ fn a_fillet_follows_its_corner_when_the_corner_mirrors() {
     assert!((sweep_deg(&sk, arc) - 90.0).abs() < 1e-6, "sweep {}", sweep_deg(&sk, arc));
     assert!(lines_leave_the_arc(&sk, arc, [l1, l2]));
     assert!(sk.center(arc).unwrap().dist(v(35.0, 15.0)) < 1e-6, "{:?}", sk.center(arc));
+}
+
+/// #39568: the corner above mirrors in two solves, and the first is given up. A driven angle is
+/// read from a line at the end of the arc (from (60, 10)) to one at the far end of the vertical
+/// line (from (60, -20)). Before, the lines point at 166.0° and 111.8°, so it reads 305.8°, chosen
+/// that way round. The first solve moves only the far end, to (40, -20): 180° - 166.0° = 14.0°. The
+/// second has the arc's end at (40, 5) as well: 180° - 194.0° = 346.0°. An angle left at the 14.0°
+/// that was given up would have its lines swapped there and read 14.0°.
+#[test]
+fn a_driven_angle_above_half_a_turn_stays_when_a_corner_mirrors_in_two_solves() {
+    let (mut sk, _, arc, _, _, far2) = filleted_corner();
+    let CurveKind::Arc { b: tb, .. } = sk.curves[arc].kind else { panic!() };
+    let [a, b] = [(v(60.0, 10.0), tb), (v(60.0, -20.0), far2)].map(|(from, to)| {
+        let p = sk.add_point(from, None).unwrap();
+        sk.points[p].fixed = true;
+        sk.add_line_pts(p, to, None).unwrap()
+    });
+    let k = sk.constraints.len();
+    sk.add_constraint(ConstraintKind::Angle { a, b, value: 305.8f64.to_radians(), flip: false }, None).unwrap();
+    sk.constraints[k].driven = true;
+    let reads = |sk: &Sketch| match sk.constraints[k].kind {
+        ConstraintKind::Angle { a, b, value, .. } => (a, b, value.to_degrees()),
+        _ => panic!("{:?}", sk.constraints[k]),
+    };
+    assert!(solve(&mut sk).ok());
+    assert!((reads(&sk).2 - 305.838).abs() < 1e-3, "{:?}", reads(&sk));
+    let q = sk.add_point(v(40.0, -20.0), None).unwrap();
+    sk.points[q].fixed = true;
+    sk.add_constraint(ConstraintKind::Coincident { p: far2, q }, None).unwrap();
+    assert!(solve(&mut sk).ok());
+    assert!(sk.points[tb].pos.dist(v(40.0, 5.0)) < 1e-6, "the corner mirrored: {:?}", sk.points[tb].pos);
+    let (first, second, degrees) = reads(&sk);
+    assert_eq!((first, second), (a, b), "its lines keep their order");
+    assert!((degrees - 345.964).abs() < 1e-3, "{degrees}");
 }
 
 #[test]
@@ -7597,6 +7756,24 @@ fn curvature_continuity_without_a_tangent_at_the_joint_still_compares_the_curvat
     assert!(r > CONSISTENT, "opposite curvatures at a joint without a tangent read as continuous: {r}");
 }
 
+/// #43035: Curvature between a line and a cubic control point spline leaves the spline without
+/// curvature at the joint: its third control point on the line.
+#[test]
+fn curvature_with_a_line_leaves_the_splines_third_control_point_on_the_line() {
+    let mut sk = Sketch::new();
+    let pts: Vec<usize> = [[0.0, 0.0], [10.0, 6.0], [22.0, 5.0], [30.0, -4.0]].iter().map(|p| sk.add_point(v(p[0], p[1]), None).unwrap()).collect();
+    let spline = CurveKind::Spline { pts: pts.clone(), control: true, degree: 3, periodic: false, nurbs: None, handles: Vec::new() };
+    let b = sk.add_curve(spline, None).unwrap();
+    let end = sk.add_point(v(-14.0, -9.0), None).unwrap();
+    let a = sk.add_line_pts(pts[0], end, None).unwrap();
+    sk.add_constraint(ConstraintKind::Smooth { a, b }, None).unwrap();
+    solve(&mut sk);
+    let at = |i: usize| sk.points[i].pos;
+    let u = (at(end) - at(pts[0])).normalized().unwrap();
+    let off = u.cross(at(pts[2]) - at(pts[0])).abs();
+    assert!(off < 1e-8, "{off:e}");
+}
+
 #[test]
 fn unchanged_sketch_clones_share_point_and_curve_storage() {
     let mut sketch = Sketch::new();
@@ -7958,6 +8135,78 @@ fn a_slanted_infinite_line_fixed_by_angle_and_offset_shows_no_freedom_wherever_i
             }
         }
     }
+}
+
+/// #28954: the freedoms without those of construction geometry. A 20 x 10 rectangle on the origin
+/// is placed; a construction line from its corner with a loose end has two freedoms, a loose
+/// construction circle three, and neither moves the drawing. A rectangle that slides, or that a
+/// loose construction line carries, still shows that freedom.
+#[test]
+fn freedoms_that_move_construction_geometry_only_can_be_left_out() {
+    use crate::drawing_dof;
+    let rectangle = |tied: bool| {
+        let mut sk = Sketch::new();
+        let at = [v(0.0, 0.0), v(20.0, 0.0), v(20.0, 10.0), v(0.0, 10.0)];
+        let p: Vec<usize> = at.iter().map(|q| sk.add_point(*q, None).unwrap()).collect();
+        let l: Vec<usize> = (0..4).map(|i| sk.add_line_pts(p[i], p[(i + 1) % 4], None).unwrap()).collect();
+        for (i, l) in l.iter().enumerate() {
+            let k = if i % 2 == 0 { ConstraintKind::Horizontal { l: *l } } else { ConstraintKind::Vertical { l: *l } };
+            sk.add_constraint(k, None).unwrap();
+        }
+        sk.add_constraint(ConstraintKind::Distance { p: p[0], q: p[1], value: 20.0 }, None).unwrap();
+        sk.add_constraint(ConstraintKind::Distance { p: p[1], q: p[2], value: 10.0 }, None).unwrap();
+        if tied {
+            sk.add_constraint(ConstraintKind::Coincident { p: p[0], q: 0 }, None).unwrap();
+        }
+        (sk, p, l)
+    };
+    let counts = |sk: &mut Sketch| {
+        let rep = crate::solve(sk);
+        assert!(rep.ok(), "{rep:?}");
+        (rep.shown_dof(), drawing_dof(sk, &rep))
+    };
+    let (mut sk, p, _) = rectangle(true);
+    assert_eq!(counts(&mut sk), (0, 0));
+    let end = sk.add_point(v(31.0, 22.0), None).unwrap();
+    let aid = sk.add_line_pts(p[2], end, None).unwrap();
+    assert_eq!(counts(&mut sk), (2, 2), "a line of the drawing counts");
+    sk.curves[aid].construction = true;
+    assert_eq!(counts(&mut sk), (2, 0));
+    let circle = sk.add_circle(v(40.0, 5.0), 3.0, None, None).unwrap();
+    assert_eq!(counts(&mut sk), (5, 3));
+    sk.curves[circle].construction = true;
+    assert_eq!(counts(&mut sk), (5, 0));
+    let parts = sk.construction_parts();
+    assert!(parts.point(end) && !parts.point(p[2]) && !parts.point(0) && parts.curve(aid) && !parts.curve(0), "{parts:?}");
+
+    // The rectangle itself slides: its two freedoms stay, the loose end's go.
+    let (mut sk, p, _) = rectangle(false);
+    let end = sk.add_point(v(31.0, 22.0), None).unwrap();
+    let aid = sk.add_line_pts(p[2], end, None).unwrap();
+    sk.curves[aid].construction = true;
+    assert_eq!(counts(&mut sk), (4, 2));
+
+    // Carried by a construction line from the origin that may turn: that one freedom moves the
+    // drawing, so it counts.
+    let (mut sk, p, _) = rectangle(false);
+    let aid = sk.add_line_pts(0, p[2], None).unwrap();
+    sk.curves[aid].construction = true;
+    let long = 500f64.sqrt();
+    sk.add_constraint(ConstraintKind::Distance { p: 0, q: p[2], value: long }, None).unwrap();
+    assert_eq!(counts(&mut sk), (1, 1));
+
+    // A point on its own can place a hole: it counts.
+    let mut sk = Sketch::new();
+    sk.add_point(v(3.0, 4.0), None).unwrap();
+    assert_eq!(counts(&mut sk), (2, 2));
+
+    // An infinite line's slides were never shown, and its angle and offset are its own.
+    let (mut sk, _, _) = rectangle(true);
+    let a = sk.add_point(v(-3.0, 1.0), None).unwrap();
+    let b = sk.add_point(v(-5.0, 9.0), None).unwrap();
+    let l = sk.add_line_pts(a, b, None).unwrap();
+    (sk.curves[l].infinite, sk.curves[l].construction) = (true, true);
+    assert_eq!(counts(&mut sk), (2, 0));
 }
 
 /// #28843: freedoms that are not a slide stay. Two free infinite lines kept parallel have an
@@ -8759,4 +9008,32 @@ fn a_curve_a_side_ends_at_is_not_left_out_for_one_that_passes_beside_the_corner(
     }
     let area: f64 = find_profiles(&sk).iter().map(|p| p.area).sum();
     assert!((area - (2.0 * 0.6 + 2.0 * 0.61)).abs() < 2e-4, "{area}");
+}
+
+/// Areas a rounding apart are of one size, and so are those between which a row of such steps leads; an area
+/// larger by more is not, though it is the next in the list.
+#[test]
+fn areas_a_rounding_apart_are_of_one_size() {
+    // Five rooms 10 deep over one bottom line, `wide` wide.
+    let rooms = |wide: [f64; 5]| {
+        let mut sk = Sketch::new();
+        let mut line = |a: (f64, f64), b: (f64, f64)| sk.add_line(v(a.0, a.1), v(b.0, b.1), None, None, None).unwrap();
+        let end: f64 = wide.iter().sum();
+        line((0.0, 0.0), (end, 0.0));
+        line((0.0, 10.0), (end, 10.0));
+        line((0.0, 0.0), (0.0, 10.0));
+        let mut x = 0.0;
+        for w in wide {
+            x += w;
+            line((x, 0.0), (x, 10.0));
+        }
+        let profiles = find_profiles(&sk);
+        assert_eq!(profiles.len(), 5);
+        crate::runs_of_one_size(&sk, &profiles)
+    };
+    // 0.8e-9 of the area between neighbours: the first and the third are 1.6e-9 apart.
+    let step = 8.0 * 0.8e-9;
+    let (middle_three, two) = (1..4, 2..4);
+    assert_eq!(rooms([9.0, 8.0 + 2.0 * step, 8.0 + step, 8.0, 7.0]), [middle_three]);
+    assert_eq!(rooms([9.0, 8.0 + 1e-6, 8.0, 8.0, 7.0]), [two], "a millionth wider is another size");
 }

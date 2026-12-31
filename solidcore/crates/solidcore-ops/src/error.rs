@@ -98,6 +98,20 @@ pub enum Error {
         /// The second operand's vertex inside the result.
         at: [f64; 3],
     },
+    /// A difference or intersection of solids that kept its first operand where the operation
+    /// takes it away: the result's vertex `at` lies there, clear of the second operand, so an
+    /// intersection of the operands was missed (tangency-labs/solidcraft#31836).
+    FirstBodyKept {
+        /// The result's vertex the operation takes away.
+        at: [f64; 3],
+    },
+    /// An intersection of solids that came back as its first operand, though the result's vertex
+    /// `at` lies outside the second: an intersection of the operands was missed
+    /// (tangency-labs/solidcraft#31834).
+    IntersectionLeavesTool {
+        /// The result's vertex outside the second operand.
+        at: [f64; 3],
+    },
     /// A difference or intersection of solids that lost a whole piece: the vertex `at` of an
     /// operand, clear of the other and on the side the operation keeps, lies on a piece that the
     /// result marks as void (tangency-labs/solidcraft#39048).
@@ -989,6 +1003,8 @@ impl Error {
             Error::IntersectionKeptOutside { .. } => "IntersectionKeptOutside",
             Error::UnionLostMaterial { .. } => "UnionLostMaterial",
             Error::ToolMissed { .. } => "ToolMissed",
+            Error::FirstBodyKept { .. } => "FirstBodyKept",
+            Error::IntersectionLeavesTool { .. } => "IntersectionLeavesTool",
             Error::PieceLost { .. } => "PieceLost",
             Error::NotSolid => "NotSolid",
             Error::NotSolidBecause(..) => "NotSolidBecause",
@@ -1127,6 +1143,8 @@ impl Error {
             | Error::IntersectionKeptOutside { .. }
             | Error::UnionLostMaterial { .. }
             | Error::ToolMissed { .. }
+            | Error::FirstBodyKept { .. }
+            | Error::IntersectionLeavesTool { .. }
             | Error::PieceLost { .. }
             | Error::ResultBoundsNoMaterial
             | Error::Internal(..)
@@ -1204,6 +1222,10 @@ impl Error {
             Error::OffsetRefused { why, .. } => match why {
                 OffsetRefusal::Phrase { defect: true, .. } => Some(Remedy::Report),
                 OffsetRefusal::Phrase { class, .. } => class.remedy(None),
+                // the kernel's kind `Failed`
+                OffsetRefusal::HollowNotKept { .. } => {
+                    solidcore::error::ErrorKind::Failed.remedy(None)
+                }
                 // a joined offset stopped on the kernel's own fault (its cause's kind a
                 // defect, as the kernel's error is through its cause chain): report it
                 OffsetRefusal::SheetNotJoined {
@@ -1568,6 +1590,12 @@ pub enum OffsetRefusal {
         /// Where the feature's underside, the open face and the tangent face meet.
         at: [f64; 3],
     },
+    /// An inward shell beside a side that closes to nothing and is left out: the hollow is
+    /// lost behind an open face, or is not proved to keep the wall asked for everywhere.
+    HollowNotKept {
+        /// The offset distance asked for (signed, as the shell takes it).
+        distance: f64,
+    },
     /// A closed inset shell at a wall of exactly half a dome's radius (a sphere's cap standing
     /// on a plane): the dome's inset ball, kept as a void of its own above that wall
     /// (solidcraft#22788), touches the main cavity at one point, `at`, so the two voids would
@@ -1894,6 +1922,11 @@ impl std::fmt::Display for OffsetRefusal {
                 down_to_4_places(*y),
                 down_to_4_places(*z)
             ),
+            OffsetRefusal::HollowNotKept { .. } => write!(
+                f,
+                "beside a short side that is left out, the hollow is lost behind an open face, or \
+                 is not proved to keep the wall asked for everywhere"
+            ),
             OffsetRefusal::VoidsTouch { face, at: [x, y, z] } => {
                 match face {
                     Some(i) => write!(f, "the wall is exactly half the radius of the dome of face {i}")?,
@@ -2209,6 +2242,11 @@ pub enum RefusedAt {
 pub enum RoomReason {
     /// The rolling ball does not fit a face it rolls on.
     BallDoesNotFit,
+    /// The requested chamfer has both feet but cannot be expressed by the two offsets.
+    ChamferOffsetsUnavailable,
+    /// No offset from the round face beside its edge holds the chamfer, though each face, carried on,
+    /// is far enough across for it: a larger one can have offsets again, past that face.
+    TooLargeForRoundFace,
     /// A contact line leaves the face it rolls on.
     RailLeavesFace,
     /// The blends take the whole of a face they roll on.
@@ -2282,6 +2320,10 @@ impl RoomReason {
     pub const fn words(self) -> &'static str {
         match self {
             RoomReason::BallDoesNotFit => "the rolling ball does not fit a face it rolls on",
+            RoomReason::ChamferOffsetsUnavailable => "the offsets cannot hold the requested chamfer",
+            RoomReason::TooLargeForRoundFace => {
+                "it is too large for the round face beside the edge"
+            }
             RoomReason::RailLeavesFace => "a contact line leaves the face it rolls on",
             RoomReason::FaceConsumed => "the blends take the whole of a face they roll on",
             RoomReason::BandsOverlap => {
@@ -2415,6 +2457,14 @@ impl std::fmt::Display for Error {
             Error::ToolMissed { at: [x, y, z] } => write!(
                 f,
                 "the result is the first body unchanged, but the second body's vertex ({x}, {y}, {z}) lies inside it: an intersection was missed"
+            ),
+            Error::FirstBodyKept { at: [x, y, z] } => write!(
+                f,
+                "the result keeps the corner ({x}, {y}, {z}), where the second body leaves nothing of the first: an intersection was missed"
+            ),
+            Error::IntersectionLeavesTool { at: [x, y, z] } => write!(
+                f,
+                "the result is the first body, but its vertex ({x}, {y}, {z}) lies outside the second body: an intersection was missed"
             ),
             Error::PieceLost { at: [x, y, z] } => write!(
                 f,
@@ -4143,6 +4193,9 @@ mod remedy_tests {
             (Error::UnionLostMaterial { at: p }, REPORT),
             // an intersection was missed: the kernel's fault
             (Error::ToolMissed { at: p }, REPORT),
+            // an intersection was missed: the kernel's fault
+            (Error::FirstBodyKept { at: p }, REPORT),
+            (Error::IntersectionLeavesTool { at: p }, REPORT),
             // a piece was marked as void: the kernel's fault
             (Error::PieceLost { at: p }, REPORT),
             (Error::NotSolid, None),

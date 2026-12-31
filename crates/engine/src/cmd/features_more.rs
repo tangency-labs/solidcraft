@@ -3,7 +3,7 @@
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_doc::expr::Kind;
-use solidcraft_doc::{AlignFrame, FeatureKind, RibEndMode, RibGrowth};
+use solidcraft_doc::{AlignFrame, FeatureKind, RibEndMode, RibGrowth, RibThicknessSide};
 use solidcraft_doc::{BodyName, Expr, SketchId};
 use solidcraft_doc::{Dir, DomeShape, FacePick, Position};
 use solidcraft_geom::prelude::*;
@@ -53,13 +53,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("rib")
         .contract(&RIB_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("operation?: join (default) or new (keep fitted walls separate); sketch, curves: [open curve ids, in order]; thickness (across the sketch plane, or across the curves when normal); depth? (default: to the next face); fillet? (root radius where each wall meets the part, default 0, only with operation join); draft?: angle (default zero, positive narrows both wall faces along the pull); pull?: X|Y|Z|[x,y,z] (default against growth); flip?: bool (fill to the other side); direction?: in_plane|normal|custom; growth?: [x,y,z] (unitless), {axis: name}, {edge: [x,y,z]} or {sketch, curve} (required with custom, one straight run, no extend or symmetric, thickness perpendicular to wall); extend?: bool (run the curves' open ends on to the body; default false); start_mode?, end_mode?: auto (follow extend), sketch, distance, support; start_offset?, end_offset?: trim along the path in distance mode (negative extends), optional gap in support mode; whole_curves?: bool (default true: in the plane, the wall's side along the curves follows them exactly, one face per spline or ellipse, and the far side too with a depth the body does not cut short; along the normal, both sides are the curves' exact offsets, one face per spline or ellipse on each side; false: they follow samples of the curves, as ribs saved before it keep); symmetric?: bool (grow to both sides of the curves, or of the sketch plane with direction normal; default false); copies_keep_side?: bool (default true: with direction normal, a mirrored or patterned copy of a one-sided wall grows to the side of the sketch the wall took; false: each copy decides again, as ribs saved before it keep)", feature_common_doc!())),
+        .params(concat!("operation?: join (default) or new (keep fitted walls separate); sketch, curves: [open curve ids, in order]; thickness (across the sketch plane, or across the curves when normal); depth? (default: to the next face); fillet? (root radius where each wall meets the part, default 0, only with operation join); draft?: angle (default zero, positive narrows both wall faces along the pull); pull?: X|Y|Z|[x,y,z] (default against growth); flip?: bool (fill to the other side); direction?: in_plane|normal|custom; growth?: [x,y,z] (unitless), {axis: name}, {edge: [x,y,z]} or {sketch, curve} (required with custom, one straight run, no extend or symmetric, thickness perpendicular to wall); extend?: bool (run the curves' open ends on to the body; default false); start_mode?, end_mode?: auto (follow extend), sketch, distance, support; start_offset?, end_offset?: trim along the path in distance mode (negative extends), optional gap in support mode; whole_curves?: bool (default true: in the plane, the wall's side along the curves follows them exactly, one face per spline or ellipse, and the far side too with a depth the body does not cut short; along the normal, both sides are the curves' exact offsets, one face per spline or ellipse on each side; false: they follow samples of the curves, as ribs saved before it keep); symmetric?: bool (grow to both sides of the curves, or of the sketch plane with direction normal; default false); thickness_side?: center|side1|side2 (where the thickness sits relative to the curve or sketch plane; default center, not with direction custom); copies_keep_side?: bool (default true: with direction normal, a mirrored or patterned copy of a one-sided wall grows to the side of the sketch the wall took; false: each copy decides again, as ribs saved before it keep)", feature_common_doc!())),
     CommandSpec::new("solid.web", "Web", crate::checked!("solid.web", web)).begins_edit()
         .at("SOLID", "CREATE")
         .icon("web")
         .contract(&RIB_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("operation?: join (default) or new (keep fitted walls separate); sketch, curves: [open curve ids] (one wall each); thickness; depth? (default: to the next face); fillet? (root radius where each wall meets the part, default 0, only with operation join); draft?: angle (default zero, positive narrows both wall faces along the pull); pull?: X|Y|Z|[x,y,z] (default against growth); flip?: bool; direction?: in_plane|normal|custom; growth?: vector or reference as solid.rib (required with custom, straight lines only, no extend or symmetric); extend?: bool (default false); start_mode?, end_mode?: auto (follow extend), sketch, distance, support; start_offset?, end_offset?: trim along the path in distance mode (negative extends), optional gap in support mode; whole_curves?: bool (default true, as solid.rib); symmetric?: bool (grow to both sides of the curves, or of the sketch plane with direction normal; default false); copies_keep_side?: bool (default true: with direction normal, a mirrored or patterned copy of a one-sided wall grows to the side of the sketch the wall took; false: each copy decides again, as ribs saved before it keep)", feature_common_doc!())),
+        .params(concat!("operation?: join (default) or new (keep fitted walls separate); sketch, curves: [open curve ids] (one wall each); thickness; depth? (default: to the next face); fillet? (root radius where each wall meets the part, default 0, only with operation join); draft?: angle (default zero, positive narrows both wall faces along the pull); pull?: X|Y|Z|[x,y,z] (default against growth); flip?: bool; direction?: in_plane|normal|custom; growth?: vector or reference as solid.rib (required with custom, straight lines only, no extend or symmetric); extend?: bool (default false); start_mode?, end_mode?: auto (follow extend), sketch, distance, support; start_offset?, end_offset?: trim along the path in distance mode (negative extends), optional gap in support mode; whole_curves?: bool (default true, as solid.rib); symmetric?: bool (grow to both sides of the curves, or of the sketch plane with direction normal; default false); thickness_side?: center|side1|side2 (where the thickness sits relative to the curve or sketch plane; default center, not with direction custom); copies_keep_side?: bool (default true: with direction normal, a mirrored or patterned copy of a one-sided wall grows to the side of the sketch the wall took; false: each copy decides again, as ribs saved before it keep)", feature_common_doc!())),
     CommandSpec::new("solid.emboss", "Emboss", crate::checked!("solid.emboss", emboss)).begins_edit()
         .at("SOLID", "CREATE")
         .icon("emboss")
@@ -393,6 +393,12 @@ fn rib_like(s: &mut Session, p: &Value, cmd: &str, web: bool) -> Result<Value> {
     // Opt-in (#13019): without `extend` a rib ends where its curves end, as before.
     let extend = bool_(p, "extend").unwrap_or(false);
     let symmetric = bool_(p, "symmetric").unwrap_or(false);
+    let thickness_side = match str_(p, "thickness_side").map(str::to_ascii_lowercase).as_deref() {
+        None | Some("center" | "centre" | "centered" | "centred" | "symmetric") => RibThicknessSide::Center,
+        Some("side1" | "side_1" | "one_side") => RibThicknessSide::Side1,
+        Some("side2" | "side_2" | "other_side") => RibThicknessSide::Side2,
+        Some(o) => return Err(bad(cmd, format!("unknown thickness side `{o}` (center, side1 or side2)"))),
+    };
     let whole_curves = match p.get("whole_curves").filter(|v| !v.is_null()) {
         None => true,
         Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`whole_curves` must be true or false"))?,
@@ -455,6 +461,7 @@ fn rib_like(s: &mut Session, p: &Value, cmd: &str, web: bool) -> Result<Value> {
             end_offset,
             whole_curves,
             symmetric,
+            thickness_side,
             copies_keep_side,
         },
     )
@@ -814,6 +821,8 @@ fn infer_emboss_selection(
     let world = s.world_state()?;
     let placed = s.placed_document();
     let mut chosen = None;
+    // The rounds the sketch touches on their edge, beside the flat face the profiles run off.
+    let mut beside_flat = Vec::new();
     let mut faces = 0usize;
     for selected in &world.bodies {
         let name = selected.definition_name();
@@ -843,16 +852,35 @@ fn infer_emboss_selection(
         if flat_face_holding_profiles(&raw.body, &plane, &regions).is_some() {
             continue;
         }
-        if let Some((_, at)) = solidcraft_feature_plastic::emboss::infer_cylinder_emboss(&raw.body, &plane, &regions, if deboss { -d } else { d })
-            .map_err(|e| bad(cmd, e.to_string()))?
+        if let Some((_, at, on_edge)) =
+            solidcraft_feature_plastic::emboss::infer_unpicked_cylinder_emboss(&raw.body, &plane, &regions, if deboss { -d } else { d })
+                .map_err(|e| bad(cmd, e.to_string()))?
         {
-            face.sketch_frame(&placed, s.active_component, sketch_owner, raw).map_err(|e| bad(cmd, e.to_string()))?;
-            check_emboss_positions(s, sketch, selected, &face)?;
+            let ready = face
+                .sketch_frame(&placed, s.active_component, sketch_owner, raw)
+                .map_err(|e| bad(cmd, e.to_string()))
+                .and_then(|_| check_emboss_positions(s, sketch, selected, &face));
+            // A round the sketch touches on its edge only is never the reason to refuse: where it
+            // cannot be the target, the profiles are raised flat (#21420).
+            if on_edge {
+                if ready.is_ok() {
+                    beside_flat.push((face, body_frame, at));
+                }
+                continue;
+            }
+            ready?;
             let author_inverse = solidcraft_doc::mat_inverse(&s.active_component_frame()).ok_or_else(|| bad(cmd, "invalid author frame"))?;
             face.at = FacePick(solidcraft_doc::apply_point(&solidcraft_doc::mat_mul(&author_inverse, &body_frame), at));
             if chosen.is_some() {
                 return Err(bad(cmd, "multiple tangent cylinders match the selected profiles; select a target face or body"));
             }
+            chosen = Some(face);
+        }
+    }
+    if chosen.is_none() && beside_flat.len() == 1 {
+        for (mut face, body_frame, at) in beside_flat {
+            let author_inverse = solidcraft_doc::mat_inverse(&s.active_component_frame()).ok_or_else(|| bad(cmd, "invalid author frame"))?;
+            face.at = FacePick(solidcraft_doc::apply_point(&solidcraft_doc::mat_mul(&author_inverse, &body_frame), at));
             chosen = Some(face);
         }
     }
@@ -931,7 +959,7 @@ fn replace_face(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let target = match p.get("target_face").and_then(vec3) {
         Some(tp) => {
-            let n = super::face::face_normal(s, tp).ok_or_else(|| bad(cmd, "the target face must be planar"))?;
+            let n = super::face::target_face_normal(s, tp, picked.lookup()).map_err(|why| bad(cmd, why))?;
             face_plane(None, Some((tp, n))).ok_or_else(|| bad(cmd, "the target face's plane"))?
         }
         None => plane_param(s, p.get("target"), cmd)?,
@@ -1015,7 +1043,7 @@ pub(crate) fn side_point(v: Option<&Value>, pk: &str, fk: &str) -> std::result::
 /// away from its weld.
 fn align(s: &mut Session, p: &Value) -> Result<Value> {
     let Some((with, note)) = super::features::with_welded(s, p, "aligned") else { return align_as_given(s, p) };
-    let bodies: Vec<String> = p.get("bodies").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+    let bodies = super::features::moved_body_names(s, p).unwrap_or_default();
     let target = p.get("to_face").and_then(vec3).or_else(|| p.get("to").and_then(|v| vec3(v).or_else(|| v.get("at").and_then(vec3))));
     if let Some(at) = target {
         let world = s.world_state()?;
@@ -1262,6 +1290,26 @@ pub(crate) fn take_align_picks(set: &mut Value) -> Result<[Option<AlignPick>; 2]
     Ok([side("from")?, side("to")?])
 }
 
+/// Forgets a picked point that is the one `old` stores (`timeline.inspect` prints `from` and `to`):
+/// sent back, it is the pick the side has, not a new bare point, which would face no way. That is
+/// when no pick in `set` differs, or when the side's stored way or plane comes back with the point,
+/// as in a whole printed definition with another side changed.
+pub(crate) fn keep_saved_align_points(old: &FeatureKind, before: &Value, set: &Value, picks: &mut [Option<AlignPick>; 2]) {
+    let FeatureKind::Align { from, to, .. } = old else { return };
+    let saved = |pick: &Option<AlignPick>, at: &Position| matches!(pick, Some(AlignPick::Point(v)) if matches!(side_point(Some(v), "from", "from_face"), Ok(SidePoint::Point(p)) if p.dist(at.0) < 1e-9));
+    let same = [saved(&picks[0], from), saved(&picks[1], to)];
+    let changed = picks.iter().zip(same).any(|(pick, same)| pick.is_some() && !same);
+    for ((pick, same), side) in picks.iter_mut().zip(same).zip(["from", "to"]) {
+        let way_back = ["normal", "plane"].iter().any(|k| {
+            let key = format!("{side}_{k}");
+            set.get(&key).is_some_and(|v| !v.is_null() && before.get(&key) == Some(v))
+        });
+        if same && (!changed || way_back) {
+            *pick = None;
+        }
+    }
+}
+
 /// The keys of an Align's `timeline.edit` besides its picks that decide the stored ways again.
 pub(crate) const ALIGN_WAY_KEYS: [&str; 5] = ["from_plane", "to_plane", "from_frame", "to_frame", "flip"];
 
@@ -1270,7 +1318,7 @@ pub(crate) const ALIGN_WAY_KEYS: [&str; 5] = ["from_plane", "to_plane", "from_fr
 /// out again ([`mate_ways`]), so none is left from an old pick, plane or frame. A side not picked
 /// again keeps its stored way; one that was stored as the exact opposite of the side picked again
 /// may have been taken from it, so then the new pick must face as the old one did, or both sides
-/// are asked for. `flip` with no side that faces a way is refused. An edit of an Align from an
+/// are asked for; a side `sent` as its saved point counts as given. `flip` with no side that faces a way is refused. An edit of an Align from an
 /// older design takes this build's reading of `flip` (`flip_moves_only` is cleared).
 pub(crate) fn repick_align(
     s: &Session,
@@ -1279,6 +1327,7 @@ pub(crate) fn repick_align(
     old: &FeatureKind,
     new: &mut FeatureKind,
     picks: [Option<AlignPick>; 2],
+    sent: [bool; 2],
 ) -> Result<()> {
     let cmd = "timeline.edit";
     let (
@@ -1332,13 +1381,13 @@ pub(crate) fn repick_align(
         (*at, *mine) = (Position(p), n);
         Ok(())
     };
-    let given_to = to_pick.is_some();
+    let [given_from, given_to] = sent;
     if let Some(v) = &from_pick {
         repick(v, "from", from_plane.is_some() || from_frame.is_some(), from, &mut from_way, way(was_from), way(was_to), given_to)?;
     }
     if let Some(v) = &to_pick {
         let custom = matches!(to_plane, Some(solidcraft_doc::PlaneRef::Custom { .. }));
-        repick(v, "to", (to_plane.is_some() && !custom) || to_frame.is_some(), to, &mut to_way, way(was_to), way(was_from), from_pick.is_some())?;
+        repick(v, "to", (to_plane.is_some() && !custom) || to_frame.is_some(), to, &mut to_way, way(was_to), way(was_from), given_from)?;
         let on_mesh = matches!(v, AlignPick::Face(f) if vec3(f).is_some_and(|fp| face_pick(&st, fp).is_none()));
         let face = (matches!(v, AlignPick::Face(_)) && !on_mesh).then_some(to.0).zip(to_way);
         *to_plane = face_plane(None, face);
@@ -1574,6 +1623,10 @@ pub(crate) fn planar_face_normal(st: &solidcraft_doc::ModelState, at: Vec3) -> O
 /// circular edge (on it or at its centre), else the cylindrical face it lies on (that face's
 /// nearer rim). Its centre, and its axis pointing out of its body. `None` when the pick lies on
 /// neither; `Err` for a circle that faces out of its body neither way (between two walls).
+///
+/// Asking a body for its circles makes its exact kernel form, so only a body the pick may reach is
+/// asked: in a large assembly making every part's took seconds. The bodies left out hold nothing
+/// within reach, so the circle found is the one a search of every body finds.
 fn circle_pick(
     st: &solidcraft_doc::ModelState,
     at: Vec3,
@@ -1584,7 +1637,7 @@ fn circle_pick(
     let bodies: Vec<&solidcraft_doc::ModelBody> = st.bodies.iter().filter(|b| !b.body.is_mesh() && keep(b)).collect();
     // A pick lies on what is within the reach references take picks at (`pick_reach`).
     let mut on_edge: Option<(f64, &solidcraft_doc::ModelBody, usize)> = None;
-    for &b in &bodies {
+    for &b in bodies.iter().filter(|b| b.body.circle_edges_may_reach(at, solidcraft_doc::pick_reach(b))) {
         if let Some((e, d)) = circle_edge_at(&b.body, at, solidcraft_doc::pick_reach(b), &[]).map_err(failed)?
             && on_edge.is_none_or(|(x, ..)| d < x)
         {
@@ -1593,7 +1646,7 @@ fn circle_pick(
     }
     let mut found = on_edge.map(|(_, b, e)| (b, e));
     if found.is_none() {
-        for &b in &bodies {
+        for &b in bodies.iter().filter(|b| b.body.cylinder_walls_may_reach(at, solidcraft_doc::pick_reach(b))) {
             let walls = solidcraft_doc::appearance::faces_within(b, at, solidcraft_doc::pick_reach(b));
             let walls: Vec<usize> = walls.into_iter().filter(|&f| matches!(face_surface(&b.body, f), Some(FaceSurface::Cylinder { .. }))).collect();
             let rims: Vec<usize> = walls.iter().flat_map(|&f| face_edge_indices(&b.body, f)).collect();
@@ -1735,10 +1788,9 @@ fn boundary_fill_body(s: &mut Session, p: &Value) -> Result<Value> {
     if (tools.is_empty() && tool_features.is_empty()) || tools.len() > 64 || tools.iter().any(|t| st.body(t).is_none()) {
         return Err(bad(cmd, "`tools` must list 1…64 bodies"));
     }
-    let cells: Vec<Vec3> = p.get("cells").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
-    if cells.is_empty() || cells.len() > 1000 {
+    let Some(cells) = crate::params::listed_points(p, "cells").filter(|cells| (1..=1000).contains(&cells.len())) else {
         return Err(bad(cmd, "`cells` must list 1…1000 points [x, y, z], one inside each cell"));
-    }
+    };
     // Planes that also bound the cells: origin planes or construction planes, by name.
     let mut planes = Vec::new();
     for name in string_list(cmd, p, "planes")? {

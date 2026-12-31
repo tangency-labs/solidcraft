@@ -222,6 +222,10 @@ impl Catalog {
                     "ui.extrude_extent_type_2" => ids.entry("Extent Type 2").or_default().push(id.as_str()),
                     "ui.taper_angle" => ids.entry("Taper Angle").or_default().push(id.as_str()),
                     "ui.taper_angle_2" => ids.entry("Taper Angle 2").or_default().push(id.as_str()),
+                    "ui.extrude_symmetric_offset" => ids.entry("Symmetric Offset").or_default().push(id.as_str()),
+                    "ui.rib.draft_angle" => ids.entry("Draft Angle").or_default().push(id.as_str()),
+                    "ui.rib_root_fillet" => ids.entry("Root Fillet").or_default().push(id.as_str()),
+                    "thread.steep_flank" => ids.entry("Steep Flank").or_default().push(id.as_str()),
                     _ => {}
                 }
             }
@@ -307,6 +311,12 @@ const READ_BY_ID_ONLY: &[&str] = &[
     "ui.properties.frame",
     "ui.sheet_jog.measure",
     "ui.model_gdt.measure",
+    // These terms belong to one dialog. Keep the shared labels for thread length
+    // ("Full"), weld layers ("Layers"), layout ("Compact") and switches ("On").
+    "ui.drawing_section.full",
+    "ui.frame_section.layers",
+    "ui.save_mesh.flat_faces_compact",
+    "ui.model_gdt.plane_on",
     "render.stage_frame",
     "ui.tab_slot.layout",
     "ui.drawing_panel.layout",
