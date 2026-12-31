@@ -740,17 +740,61 @@ fn a_hole_drawn_as_a_circle_with_a_polygon_a_hair_off_it_extrudes_as_one_hole() 
     }
 }
 
-/// #11924: two halves of a circle, split by an arc drawn almost on it, cut together. The
-/// unpicked slivers a micron wide between the circle and the arc made the merged outline fail to
-/// extrude, and would leave walls a micron thick; the extrude takes them along and cuts the
-/// halves and the slivers, 1.5 mm deep.
+/// #11924: two halves of a circle, split by an arc drawn almost on it, cut together 1.5 mm deep.
+/// The slivers a micron wide between the circle and the arc were not picked.
+///
+/// As reported (the arc's centre 1.4 micron off), the extrude builds and cuts what was picked: the
+/// circle's half, the arc's half, and two strips of the circle over the short sides. It was refused
+/// while the sketch still split the outline at caps under a millionth of a millimetre wide (#45522).
+///
+/// With the arc 1.6 micron off, those caps are wide enough to stay, and the picked halves alone are
+/// refused. The extrude then takes the slivers along: it cuts the whole circle and what the arc's
+/// half has beyond it.
 #[test]
 fn a_cut_of_regions_split_by_hairline_slivers_takes_the_slivers_along() {
-    let s = replay(include_str!("../../../../examples/regressions/hairline_slivers_between_picked_regions.json"));
-    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
-    assert!(errors.is_empty(), "{errors:?}");
-    let removed = 14.0 * 8.0 * 12.0 - volume(&s, "Body1");
-    assert!((removed - 2.650_719).abs() < 1e-3, "{removed}");
+    let mut script: Value =
+        serde_json::from_str(include_str!("../../../../examples/regressions/hairline_slivers_between_picked_regions.json")).unwrap();
+    let pi = std::f64::consts::PI;
+    // The circle's radius, the height of the arc's ends over its centre, and that centre.
+    let (r, h, at) = (0.75_f64, 8.447257438463492 - 7.698628719231746, [37.45, 7.698628719231746]);
+    // Half a disc of radius `r`, and the part of it beyond a line `c` from the centre.
+    let half = |r: f64| pi * r * r / 2.0;
+    let beyond = |r: f64, c: f64| r * r * (c / r).det_acos() - c * (r * r - c * c).sqrt();
+    // The arc's radius with its centre `d` beside the circle's, and its half: up to the line
+    // through its ends, which passes `d` from its centre.
+    let arc = |d: f64| (d * d + h * h).sqrt();
+    let arc_half = |d: f64| 2.0 * half(arc(d)) - beyond(arc(d), d);
+    let removed = |script: &Value| {
+        let s = replay_value(script);
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "{errors:?}");
+        let body = s.model.state().body("Body1").unwrap().body.clone();
+        assert!(body.validity().is_empty(), "{:?}", body.validity());
+        14.0 * 8.0 * 12.0 - volume(&s, "Body1")
+    };
+
+    let got = removed(&script);
+    let want = 1.5 * (half(r) + arc_half(37.45 - 37.44862872851365) + beyond(r, h));
+    assert!((got - want).abs() < 1e-6, "as reported: {got} against {want}");
+
+    // The arc and the circle meet `x` from the circle's centre, `y` over and under it.
+    let d = 0.0016;
+    let x = (h * h - r * r) / (2.0 * d);
+    let y = (r * r - x * x).sqrt();
+    let points = script["commands"][1]["params"]["feature"]["sketch"]["points"].as_array_mut().unwrap();
+    let mut put = |id: &str, axis: usize, to: f64| points.iter_mut().find(|p| p["id"] == id).unwrap()["pos"][axis] = json!(to);
+    // The arcs' centres only move sideways: level with the circles' to the last digit, the cut is
+    // refused.
+    put("a1.center", 0, at[0] - 5.0 + d);
+    put("a2.center", 0, at[0] - d);
+    for (id, to) in [("p6", at[0] - 5.0 - x), ("p7", at[0] + x)] {
+        put(id, 0, to);
+        put(id, 1, at[1] - y);
+    }
+    let got = removed(&script);
+    let lens = beyond(arc(d), -x - d) - beyond(r, -x);
+    let want = 1.5 * (2.0 * half(r) + lens);
+    assert!((got - want).abs() < 1e-6, "with the slivers: {got} against {want}");
 }
 
 /// #40959: a pocket cut with an outline of splines drawn twice, up to 0.008 mm apart. The
