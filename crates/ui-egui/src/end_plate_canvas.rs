@@ -1310,7 +1310,8 @@ pub fn show_window(app: &mut SolveApp, ctx: &egui::Context, k: &mut EndPlate, ca
     bounds.max.x = (dialog.left() - gap).max(bounds.left());
     // Room on the window's left for the axis view, which goes there (`Layout::axis_left_of`),
     // unless the window would no longer fit: then the axis view takes its general place.
-    let reserve = crate::viewport::axis_view_size(crate::view_gizmo::style(app)) + 2.0 * t.space_4;
+    let view = app.viewport.rect.unwrap_or_else(|| ctx.content_rect());
+    let reserve = crate::viewport::navigator(app, ctx, view).extent() + 2.0 * t.space_4;
     if crate::navigation_bar_view::canvas_caps(app).orbit && bounds.width() - reserve >= MIN {
         bounds.min.x += reserve;
     }

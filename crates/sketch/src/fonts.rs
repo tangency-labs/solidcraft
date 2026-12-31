@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use crate::model::{Result, SketchError};
 
 pub mod fallback;
+mod names;
 
 static DEFAULT_FONT: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/fonts/liberation-sans/LiberationSans-Regular.ttf"));
 /// The drawing symbols shared by paper text and the desktop and web interfaces.
@@ -473,6 +474,21 @@ pub struct InstalledFamily {
     pub name: String,
     pub path: PathBuf,
     pub index: u32,
+    other_names: names::OtherNames,
+}
+
+impl InstalledFamily {
+    /// What the font calls its family in the app's `language` (a tag such as `ja` or `zh-TW`).
+    /// `name` when it has no name of its own there; that is also the one to save in a design.
+    pub fn name_in(&self, language: &str) -> &str {
+        self.other_names.in_language(language).unwrap_or(&self.name)
+    }
+
+    /// Does one of the font's names, in any language, hold `query`? Case makes no difference.
+    pub fn is_called(&self, query: &str) -> bool {
+        let query = query.to_lowercase();
+        self.name.to_lowercase().contains(&query) || self.other_names.contain(&query)
+    }
 }
 
 /// The family names of the installed fonts, for choosing one by name: sorted, without repeats
@@ -506,7 +522,7 @@ pub fn family_faces_in(dirs: &[PathBuf]) -> Vec<InstalledFamily> {
             if key.is_empty() || key == builtin || candidate.name.starts_with('.') || check_family(&candidate.name).is_err() {
                 continue;
             }
-            let entry = InstalledFamily { name: candidate.name, path: path.clone(), index: candidate.index };
+            let entry = InstalledFamily { name: candidate.name, path: path.clone(), index: candidate.index, other_names: candidate.other_names };
             match best.get_mut(&key) {
                 Some((rank, current)) if candidate.rank < *rank => {
                     *rank = candidate.rank;
@@ -532,6 +548,7 @@ struct FamilyFaceCandidate {
     name: String,
     index: u32,
     rank: RegularRank,
+    other_names: names::OtherNames,
 }
 
 /// Largest name table read when listing families.
@@ -579,9 +596,9 @@ fn file_family_faces(path: &Path) -> Vec<FamilyFaceCandidate> {
             continue;
         }
         let Some(name_bytes) = read_at(u64::from(name_off), name_len as usize) else { continue };
-        let Some(name) = ttf_parser::name::Table::parse(&name_bytes).and_then(|table| family_name(&table)) else {
-            continue;
-        };
+        let Some(table) = ttf_parser::name::Table::parse(&name_bytes) else { continue };
+        let Some(name) = family_name(&table) else { continue };
+        let other_names = names::OtherNames::read(&table, &name);
         let head_bytes = find_table(b"head").and_then(|(off, len)| read_at(u64::from(off), len.min(54) as usize));
         let os2_bytes = find_table(b"OS/2").and_then(|(off, len)| read_at(u64::from(off), len.min(108) as usize));
         let post_bytes = find_table(b"post").and_then(|(off, len)| read_at(u64::from(off), len.min(16) as usize));
@@ -595,7 +612,7 @@ fn file_family_faces(path: &Path) -> Vec<FamilyFaceCandidate> {
         let is_italic = (fs_selection & 0x0201 != 0) || (mac_style & 0x0002 != 0) || italic_angle != 0;
         let is_bold = (fs_selection & 0x0020 != 0) || (mac_style & 0x0001 != 0);
         let rank = (is_italic, is_bold, weight.abs_diff(400), width.abs_diff(5));
-        out.push(FamilyFaceCandidate { name, index, rank });
+        out.push(FamilyFaceCandidate { name, index, rank, other_names });
     }
     out
 }

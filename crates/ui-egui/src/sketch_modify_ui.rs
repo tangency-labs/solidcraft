@@ -33,7 +33,7 @@ use solidcraft_engine::Sel;
 use solidcraft_engine::doc::Document;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_engine::sketch::{PatternAlignment, PatternDistance, VariableUnit};
+use solidcraft_engine::sketch::{Coordinates, PatternAlignment, PatternDistance, VariableUnit};
 
 use crate::SolveApp;
 use crate::dialogs::tool_body::{ToolBody, render};
@@ -69,6 +69,36 @@ pub const MODIFIERS: &[ToolModifiers] = &[
 
 /// The equation curve's two forms: x(t) and y(t), or y = f(x).
 pub(crate) const EQUATION_FORMS: [&str; 2] = ["Parametric", "Explicit"];
+
+/// The parametric form's coordinates (#35574), in the order of [`EQUATION_COORDINATES`]. On the
+/// sketch plane cylindrical coordinates are polar ones, and there are no spherical ones.
+const EQUATION_COORDINATE_NAMES: [&str; 3] = ["Cartesian", "Cylindrical", "Spherical"];
+const PLANE_COORDINATE_NAMES: [&str; 2] = ["Cartesian", "Polar"];
+const EQUATION_COORDINATES: [Coordinates; 3] = [Coordinates::Cartesian, Coordinates::Cylindrical, Coordinates::Spherical];
+
+/// The coordinates the window's `index` stands for.
+fn equation_coordinates(index: usize) -> Coordinates {
+    EQUATION_COORDINATES.get(index).copied().unwrap_or_default()
+}
+
+/// The rows' labels for the three formulas of these coordinates.
+fn formula_labels(coordinates: Coordinates) -> [&'static str; 3] {
+    match coordinates {
+        Coordinates::Cartesian => ["x(t)", "y(t)", "z(t)"],
+        Coordinates::Cylindrical => ["rho(t)", "phi(t)", "z(t)"],
+        Coordinates::Spherical => ["r(t)", "theta(t)", "phi(t)"],
+    }
+}
+
+/// The formulas a new curve starts with, for t from 0 to 360: a sine wave, a spiral of one turn,
+/// or a line round a ball from its top to its bottom.
+fn first_formulas(coordinates: Coordinates) -> [&'static str; 3] {
+    match coordinates {
+        Coordinates::Cartesian => ["t / 9", "5 * sin(t)", ""],
+        Coordinates::Cylindrical => ["t / 9", "t", ""],
+        Coordinates::Spherical => ["20", "t / 2", "t"],
+    }
+}
 
 /// The three chamfer types, drawn as the cut each one makes, in `CHAMFER_TYPES` order.
 const CHAMFER_TYPE_ICONS: [&str; 3] = ["sketch_chamfer_equal", "sketch_chamfer_two", "sketch_chamfer_angle"];
@@ -166,12 +196,14 @@ pub enum Mod {
     /// lines, `flip` joins them at the other end (the half circle's side).
     Corner { chamfer: bool, ctype: usize, size: String, distance2: String, angle: String, flip: bool },
     /// `sketch.equation_curve` (or `.edit` on the curve the window's `curve` extra names): the
-    /// form (an index into [`EQUATION_FORMS`]), x(t) and y(t) (or y(x)), z(t), the variable's
+    /// form (an index into [`EQUATION_FORMS`]), the parametric form's `coordinates` (an index into
+    /// [`EQUATION_COORDINATES`], which says what `x`, `y` and `z` give), x(t) and y(t) (or y(x)), z(t), the variable's
     /// range and how far the curve may stray from the formulas. `three_d` is the 3D Sketch
     /// option of the sketch being edited: only then is z(t) offered, and a formula there makes
     /// the curve a 3D one (#12662). `radians_trig` keeps an older curve's radians convention.
     Equation {
         form: usize,
+        coordinates: usize,
         x: String,
         y: String,
         explicit_y: String,
@@ -301,8 +333,8 @@ fn inputs(k: &Mod) -> Vec<SelInput> {
         // default, the way the engine reads it.
         Mod::PatternRect { .. } => vec![
             SelInput::new("Entities", CURVES | SKETCH_POINTS | PROFILES, true),
-            SelInput::new("Direction", AXES, false),
-            SelInput::new("Direction 2", AXES, false),
+            SelInput { accept: AXES, ..SelInput::direction("Direction") },
+            SelInput { accept: AXES, ..SelInput::direction("Direction 2") },
         ],
         // The centre is required: `sketch.pattern.circular` has no default for it.
         Mod::PatternCirc { .. } => {
@@ -385,6 +417,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         // A sine wave to start from: one period, 40 wide and 10 high in the design's unit.
         "sketch.equation_curve" => Mod::Equation {
             form: 0,
+            coordinates: 0,
             x: "t / 9".into(),
             y: "5 * sin(t)".into(),
             explicit_y: "5 * sin(x)".into(),
@@ -453,6 +486,7 @@ pub fn edit_equation(app: &mut SolveApp, id: &str) -> bool {
     let three_d = state.sketch(sid).is_some_and(|s| s.sketch.view.three_d);
     let kind = Mod::Equation {
         form: usize::from(eq.x.is_none()),
+        coordinates: EQUATION_COORDINATES.iter().position(|c| *c == eq.coordinates).unwrap_or_default(),
         x: eq.x.clone().unwrap_or_else(|| "t".into()),
         y: if eq.x.is_some() { eq.y.clone() } else { "5 * sin(t)".into() },
         explicit_y: if eq.x.is_none() { eq.y } else { "5 * sin(x)".into() },
@@ -1151,6 +1185,7 @@ pub fn rows(
         }
         Mod::Equation {
             form,
+            coordinates,
             x,
             y,
             z,
@@ -1179,11 +1214,24 @@ pub fn rows(
                 fields.push(Field::hint("number_units", unit_note));
             }
             fields.push(Field::choice("equation_form", "Form", form, &EQUATION_FORMS));
+            let before = equation_coordinates(*coordinates);
+            // A spherical curve keeps its rows in a sketch whose 3D option was turned off since.
+            let space = *three_d || before == Coordinates::Spherical;
             if parametric {
-                fields.push(Field::text("parametric_x", "x(t)", x, ""));
-                fields.push(Field::text("parametric_y", "y(t)", y, ""));
-                if *three_d {
-                    fields.push(Field::text("parametric_z", "z(t)", z, ""));
+                let names: &[&str] = if space { &EQUATION_COORDINATE_NAMES } else { &PLANE_COORDINATE_NAMES };
+                fields.push(Field::choice("equation_coordinates", "Coordinates", coordinates, names));
+                match before {
+                    Coordinates::Cartesian => {}
+                    Coordinates::Cylindrical if space => fields.push(Field::hint("equation_axes", tr!("ui.equation_note_cylindrical"))),
+                    Coordinates::Cylindrical => fields.push(Field::hint("equation_axes", tr!("ui.equation_note_polar"))),
+                    Coordinates::Spherical => fields.push(Field::hint("equation_axes", tr!("ui.equation_note_spherical"))),
+                }
+                let [first, second, third] = formula_labels(before);
+                fields.push(Field::text("parametric_x", first, x, ""));
+                fields.push(Field::text("parametric_y", second, y, ""));
+                // Also on the plane while something is in it: OK sends it, so it must be there to clear.
+                if space || !z.trim().is_empty() {
+                    fields.push(Field::text("parametric_z", third, z, ""));
                 }
             } else {
                 fields.push(Field::text("explicit_y", "y(x)", explicit_y, ""));
@@ -1197,7 +1245,13 @@ pub fn rows(
             if uses_range_unit {
                 fields.push(Field::hint("equation_range", tr!("ui.equation_note_range")));
             }
-            render(host, fields)
+            let entered = render(host, fields);
+            // Formulas nobody has changed yet mean little in other coordinates: start with theirs.
+            let after = equation_coordinates(*coordinates);
+            if after != before && [x.as_str(), y.as_str(), z.as_str()] == first_formulas(before) {
+                [*x, *y, *z] = first_formulas(after).map(String::from);
+            }
+            entered
         }
         Mod::Corner { chamfer, ctype, size, distance2, angle, flip } => {
             let mode = *ctype;
@@ -2175,7 +2229,19 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
             }
         }
         Mod::Equation {
-            form, x, y, z, explicit_y, explicit_range: [x_start, x_end], explicit_range_unit, start, end, tolerance, range_unit, ..
+            form,
+            coordinates,
+            x,
+            y,
+            z,
+            explicit_y,
+            explicit_range: [x_start, x_end],
+            explicit_range_unit,
+            start,
+            end,
+            tolerance,
+            range_unit,
+            ..
         } => {
             let (start, end, range_unit) = if *form == 0 { (start, end, range_unit) } else { (x_start, x_end, explicit_range_unit) };
             let filled = |label: &str, text: &str| -> Result<String, String> {
@@ -2186,13 +2252,17 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
             if !(tol.is_finite() && (1e-4..=10.0).contains(&tol)) {
                 return Err("Tolerance must be from 0.0001 mm to 10 mm".into());
             }
-            let mut p = json!({"y": if *form == 0 { filled("y(t)", y)? } else { filled("y(x)", explicit_y)? }, "start": filled("Start", start)?, "end": filled("End", end)?, "tolerance": tol});
+            let system = equation_coordinates(*coordinates);
+            let [first, second, third] = formula_labels(system);
+            let mut p = json!({"y": if *form == 0 { filled(second, y)? } else { filled("y(x)", explicit_y)? }, "start": filled("Start", start)?, "end": filled("End", end)?, "tolerance": tol});
             if *form == 0 {
-                p["x"] = json!(filled("x(t)", x)?);
+                p["x"] = json!(filled(first, x)?);
+                p["coordinates"] = json!(system);
                 // Empty leaves a new curve on the plane; on an edit it takes the formula away and
                 // the curve is a plane curve again, where leaving `z` out would keep it (#12662).
-                if !z.trim().is_empty() {
-                    p["z"] = json!(filled("z(t)", z)?);
+                // Spherical coordinates always take the third formula.
+                if !z.trim().is_empty() || system == Coordinates::Spherical {
+                    p["z"] = json!(filled(third, z)?);
                 } else if extra.contains_key("curve") {
                     p["z"] = json!(null);
                 }
