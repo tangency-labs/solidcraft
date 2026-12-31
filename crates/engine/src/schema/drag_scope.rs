@@ -14,6 +14,9 @@ pub enum DragScope {
     Subassembly,
     /// Only the part's own joint moves.
     Joint,
+    /// In Assemble mode, what sits directly in the active component moves, each subassembly as
+    /// one group; what is outside the active component stays.
+    Active,
     /// No part moves: the drag selects with a rectangle.
     #[serde(rename = "none")]
     Nothing,
@@ -21,7 +24,7 @@ pub enum DragScope {
 
 impl DragScope {
     /// Every scope, in the order the Navigation Bar's Drag menu lists them.
-    pub const ALL: [DragScope; 4] = [DragScope::Assembly, DragScope::Subassembly, DragScope::Joint, DragScope::Nothing];
+    pub const ALL: [DragScope; 5] = [DragScope::Assembly, DragScope::Subassembly, DragScope::Joint, DragScope::Active, DragScope::Nothing];
 
     /// The scope's name, as `scope` takes it.
     pub fn name(self) -> &'static str {
@@ -29,6 +32,7 @@ impl DragScope {
             DragScope::Assembly => "assembly",
             DragScope::Subassembly => "subassembly",
             DragScope::Joint => "joint",
+            DragScope::Active => "active",
             DragScope::Nothing => "none",
         }
     }
@@ -46,8 +50,9 @@ impl DragScope {
 #[serde(deny_unknown_fields)]
 pub struct DragScopeParams {
     /// `assembly` (every joint on the part's chain moves), `subassembly` (only the joints inside
-    /// the subassembly it sits in), `joint` (only its own joint) or `none` (no part moves: the
-    /// drag selects with a rectangle).
+    /// the subassembly it sits in), `joint` (only its own joint), `active` (in Assemble mode, what
+    /// sits directly in the active component, each subassembly as one group) or `none` (no part
+    /// moves: the drag selects with a rectangle).
     pub scope: DragScope,
 }
 

@@ -1,0 +1,153 @@
+{
+  "area": "shell",
+  "bodies": {
+    "b16": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b19": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b22": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [
+        "b16"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b17"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "inputs": [
+        "b17"
+      ],
+      "op": "offset_faces",
+      "outputs": [
+        "b18"
+      ],
+      "params": {
+        "distance": -4.0,
+        "faces": {
+          "kind": "face",
+          "picked": [
+            {
+              "at": [],
+              "index": 4
+            }
+          ]
+        }
+      }
+    },
+    {
+      "inputs": [
+        "b19"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b20"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "inputs": [
+        "b20"
+      ],
+      "op": "thicken",
+      "outputs": [
+        "b21"
+      ],
+      "params": {
+        "symmetric": false,
+        "thickness": -4.0
+      }
+    },
+    {
+      "inputs": [
+        "b16",
+        "b22"
+      ],
+      "op": "boolean_tagged",
+      "outputs": [
+        "b24"
+      ],
+      "params": {
+        "op": "subtract"
+      }
+    }
+  ],
+  "case": "38858-offset-face-side-past-the-rounded-foot-of-a-boss-on-top",
+  "expected": {
+    "body_count": 1,
+    "faces": 13,
+    "method": "V = 36*40*20 + 10*10*8 + (1 - pi/4) * 1.5^2 * 10 = 28800 + 800 + 4.828541 = 29604.828541; faces: the block's 6, the boss's 5, the round, and the underside at z = 20 from x 36 to 38.5: 13",
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcraft#38858"
+    ],
+    "volume_mm3": 29604.828541,
+    "what": "Offset Face -4 on the side x = 40 of a 40 x 40 x 20 block with a 10 x 10 x 8 boss on its top (x 27 to 37), the boss's foot at x = 37 rounded 1.5 (x 37 to 38.5): the side moves to x = 36, past the round and into the boss. Its edge crosses the boss's flat sides, so boss and round keep their shape and stand out over the side, closed at z = 20"
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "outcome": {
+    "ran": true,
+    "raw_counts": {
+      "edges": 31,
+      "faces": 13,
+      "vertices": 20
+    }
+  },
+  "records": "38858-offset-face-side-past-the-rounded-foot-of-a-boss-on-top.bodies.json.gz",
+  "result": [
+    {
+      "body": "P",
+      "made": "b18"
+    }
+  ],
+  "rig": {
+    "error": null,
+    "known_failing": null,
+    "measured": {
+      "area_mm2": 6284.527653166635,
+      "body_count": 1,
+      "edges": 31,
+      "faces": 13,
+      "vertices": 20,
+      "volume_mm3": 29604.828541323557
+    },
+    "refused_with": null,
+    "status": "pass"
+  },
+  "sources": [
+    "tangency-labs/solidcraft#38858"
+  ],
+  "traced_ops": [
+    "extrude",
+    "extrude",
+    "boolean_tagged",
+    "tagged",
+    "blend_dropping",
+    "tagged",
+    "merge_faces_keeping_edges",
+    "tagged",
+    "offset_faces",
+    "tagged",
+    "thicken",
+    "boolean_tagged"
+  ],
+  "ungraded": [],
+  "what": "Offset Face -4 on the side x = 40 of a 40 x 40 x 20 block with a 10 x 10 x 8 boss on its top (x 27 to 37), the boss's foot at x = 37 rounded 1.5 (x 37 to 38.5): the side moves to x = 36, past the round and into the boss. Its edge crosses the boss's flat sides, so boss and round keep their shape and stand out over the side, closed at z = 20",
+  "why_not": []
+}

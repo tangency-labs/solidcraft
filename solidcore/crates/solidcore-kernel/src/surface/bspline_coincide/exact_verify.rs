@@ -545,7 +545,7 @@ fn exact_distinct_breaks(
 impl ExactNet {
     /// Builds an exact rational Bézier decomposition via exact `ExactRat` Boehm knot insertion
     /// from raw input `f64` knots and homogeneous poles.
-    pub(super) fn from_raw(raw: &RawBSplineNet) -> Option<Self> {
+    pub(super) fn from_raw(raw: &RawBSplineNet, work: &ExactWork<'_>) -> Option<Self> {
         let (p, q) = (raw.u_degree, raw.v_degree);
         if p == 0 || q == 0 || p > MAX_PATCH_DEGREE || q > MAX_PATCH_DEGREE {
             return None;
@@ -581,7 +581,7 @@ impl ExactNet {
         }
         let mut v_decomposed = try_vec(rows_h.len())?;
         for row in rows_h {
-            v_decomposed.push(decompose_curve_exact(&v_knots, q, row)?);
+            v_decomposed.push(decompose_curve_exact(&v_knots, q, row, work)?);
         }
         let v_spans = v_decomposed.first().map_or(0, Vec::len);
         if v_spans == 0 {
@@ -596,7 +596,7 @@ impl ExactNet {
                 for row in &v_decomposed {
                     col.push(row.get(s)?.points.get(j)?.clone());
                 }
-                columns.push(decompose_curve_exact(&u_knots, p, col)?);
+                columns.push(decompose_curve_exact(&u_knots, p, col, work)?);
             }
             let u_spans = columns.first().map_or(0, Vec::len);
             for r in 0..u_spans {
@@ -655,7 +655,7 @@ impl ExactNet {
                     &pc.v1
                 };
                 if ou0.cmp_val(ou1)? == Ordering::Less && ov0.cmp_val(ov1)? == Ordering::Less {
-                    clipped.push(exact_restrict_cell(pc, ou0, ou1, ov0, ov1)?);
+                    clipped.push(exact_restrict_cell(pc, ou0, ou1, ov0, ov1, work)?);
                 }
             }
             if clipped.is_empty() {
@@ -676,9 +676,9 @@ impl ExactNet {
     }
 
     /// Fallback exact construction from already-decomposed Bézier pieces when raw net is absent.
-    pub(super) fn from_surface_net(net: &SurfaceNet) -> Option<Self> {
+    pub(super) fn from_surface_net(net: &SurfaceNet, work: &ExactWork<'_>) -> Option<Self> {
         if let Some(raw) = &net.raw_net {
-            return Self::from_raw(raw);
+            return Self::from_raw(raw, work);
         }
         let u_knots = f64_slice_to_exact(&net.u_knots)?;
         let v_knots = f64_slice_to_exact(&net.v_knots)?;
@@ -690,6 +690,7 @@ impl ExactNet {
         ];
         let mut pieces = try_vec(net.pieces.len())?;
         for p in &net.pieces {
+            work.go_on()?;
             let c = exact_cell_poles(p)?;
             pieces.push(ExactBezCell {
                 u0: ExactRat::from_f64(p.u0)?,
@@ -784,6 +785,7 @@ fn decompose_curve_exact(
     knots_in: &[ExactRat],
     p: usize,
     points_in: Vec<[ExactRat; 4]>,
+    work: &ExactWork<'_>,
 ) -> Option<Vec<ExactCurveSpan>> {
     let mut knots = knots_in.to_vec();
     let mut points = points_in;
@@ -803,6 +805,7 @@ fn decompose_curve_exact(
     for t in values {
         let mut mult = knots.iter().filter(|&k| k == &t).count();
         while mult < p {
+            work.go_on()?;
             (knots, points) = insert_knot_exact(&knots, p, &points, &t)?;
             mult += 1;
         }
@@ -833,6 +836,7 @@ fn exact_restrict_cell(
     cu1: &ExactRat,
     cv0: &ExactRat,
     cv1: &ExactRat,
+    work: &ExactWork<'_>,
 ) -> Option<ExactBezCell> {
     let du_span = cell.u1.sub(&cell.u0)?;
     let dv_span = cell.v1.sub(&cell.v0)?;
@@ -856,10 +860,10 @@ fn exact_restrict_cell(
     }
     let mut out = cell.clone();
     if s0 != zero || s1 != one {
-        out = exact_restrict_dir(&out, 0, &s0, &s1)?;
+        out = exact_restrict_dir(&out, 0, &s0, &s1, work)?;
     }
     if t0 != zero || t1 != one {
-        out = exact_restrict_dir(&out, 1, &t0, &t1)?;
+        out = exact_restrict_dir(&out, 1, &t0, &t1, work)?;
     }
     out.u0 = cu0.clone();
     out.u1 = cu1.clone();
@@ -873,6 +877,7 @@ fn exact_restrict_dir(
     dir: usize,
     lo: &ExactRat,
     hi: &ExactRat,
+    work: &ExactWork<'_>,
 ) -> Option<ExactBezCell> {
     let zero = ExactRat::zero();
     let one = ExactRat::one();
@@ -882,19 +887,20 @@ fn exact_restrict_dir(
     let left = if *hi == one {
         cell.clone()
     } else {
-        exact_split_dir(cell, dir, hi)?.0
+        exact_split_dir(cell, dir, hi, work)?.0
     };
     if *lo == zero {
         return Some(left);
     }
     let x = lo.div(hi)?;
-    Some(exact_split_dir(&left, dir, &x)?.1)
+    Some(exact_split_dir(&left, dir, &x, work)?.1)
 }
 
 fn exact_split_dir(
     cell: &ExactBezCell,
     dir: usize,
     x: &ExactRat,
+    work: &ExactWork<'_>,
 ) -> Option<(ExactBezCell, ExactBezCell)> {
     let (du, dv) = (cell.du, cell.dv);
     let (n, m) = if dir == 0 { (du, dv) } else { (dv, du) };
@@ -913,19 +919,20 @@ fn exact_split_dir(
     ];
     let mut left = vec![z4.clone(); cell.c.len()];
     let mut right = vec![z4.clone(); cell.c.len()];
-    let mut work = vec![z4; n + 1];
+    let mut row = vec![z4; n + 1];
     let ox = ExactRat::one().sub(x)?;
     for j in 0..=m {
         for i in 0..=n {
-            work.get_mut(i)?.clone_from(cell.c.get(idx(i, j))?);
+            row.get_mut(i)?.clone_from(cell.c.get(idx(i, j))?);
         }
         for r in 0..=n {
-            left.get_mut(idx(r, j))?.clone_from(work.first()?);
-            right.get_mut(idx(n - r, j))?.clone_from(work.get(n - r)?);
+            work.go_on()?;
+            left.get_mut(idx(r, j))?.clone_from(row.first()?);
+            right.get_mut(idx(n - r, j))?.clone_from(row.get(n - r)?);
             for i in 0..(n - r) {
-                let a = work.get(i)?.clone();
-                let b = work.get(i + 1)?.clone();
-                let slot = work.get_mut(i)?;
+                let a = row.get(i)?.clone();
+                let b = row.get(i + 1)?.clone();
+                let slot = row.get_mut(i)?;
                 for ((s, av), bv) in slot.iter_mut().zip(&a).zip(&b) {
                     *s = ox.mul(av)?.add(&x.mul(bv)?)?;
                 }
@@ -992,7 +999,11 @@ fn exact_pascal_ratios(p1: usize, p2: usize) -> Option<Vec<ExactRat>> {
     Some(out)
 }
 
-fn exact_cross_product_diff(a: &ExactBezCell, b: &ExactBezCell) -> Option<ExactCrossDiff> {
+fn exact_cross_product_diff(
+    a: &ExactBezCell,
+    b: &ExactBezCell,
+    work: &ExactWork<'_>,
+) -> Option<ExactCrossDiff> {
     if a.du > MAX_PATCH_DEGREE
         || a.dv > MAX_PATCH_DEGREE
         || b.du > MAX_PATCH_DEGREE
@@ -1011,6 +1022,7 @@ fn exact_cross_product_diff(a: &ExactBezCell, b: &ExactBezCell) -> Option<ExactC
         let len = a.c.len();
         let mut comp = [try_vec(len)?, try_vec(len)?, try_vec(len)?];
         for (ha, hb) in a.c.iter().zip(&b.c) {
+            work.go_on()?;
             for ((slot, av), bv) in comp
                 .iter_mut()
                 .zip(ha.iter().take(3))
@@ -1030,6 +1042,14 @@ fn exact_cross_product_diff(a: &ExactBezCell, b: &ExactBezCell) -> Option<ExactC
     let du = a.du + b.du;
     let dv = a.dv + b.dv;
     let out_len = (du + 1).checked_mul(dv + 1)?;
+    if same_poles_up_to_scale(a, b, work)? {
+        let zero = || vec![ExactRat::zero(); out_len];
+        return Some(ExactCrossDiff {
+            du,
+            dv,
+            comp: [zero(), zero(), zero()],
+        });
+    }
     let ru = exact_pascal_ratios(a.du, b.du)?;
     let rv = exact_pascal_ratios(a.dv, b.dv)?;
     let mut comp = [
@@ -1042,6 +1062,7 @@ fn exact_cross_product_diff(a: &ExactBezCell, b: &ExactBezCell) -> Option<ExactC
             let fac_u = ru.get(i * (b.du + 1) + m)?;
             let out_i = i + m;
             for j in 0..=a.dv {
+                work.go_on()?;
                 let ha = a.c.get(i * (a.dv + 1) + j)?;
                 for n in 0..=b.dv {
                     let hb = b.c.get(m * (b.dv + 1) + n)?;
@@ -1064,6 +1085,37 @@ fn exact_cross_product_diff(a: &ExactBezCell, b: &ExactBezCell) -> Option<ExactC
         }
     }
     Some(ExactCrossDiff { du, dv, comp })
+}
+
+/// Whether `b`'s homogeneous poles are `a`'s times one factor. Then every coefficient of
+/// `X_A W_B - X_B W_A` is 0, which a product over every pair of poles need not work out.
+fn same_poles_up_to_scale(
+    a: &ExactBezCell,
+    b: &ExactBezCell,
+    work: &ExactWork<'_>,
+) -> Option<bool> {
+    if a.du != b.du || a.dv != b.dv || a.c.len() != b.c.len() {
+        return Some(false);
+    }
+    let (wa, wb) = (&a.c.first()?[3], &b.c.first()?[3]);
+    if wa.is_zero() || wb.is_zero() {
+        return Some(false);
+    }
+    let same_scale = wa == wb;
+    for (ha, hb) in a.c.iter().zip(&b.c) {
+        work.go_on()?;
+        for (x, y) in ha.iter().zip(hb) {
+            let same = if same_scale {
+                x == y
+            } else {
+                matches!((x.mul(wb), y.mul(wa)), (Some(p), Some(q)) if p == q)
+            };
+            if !same {
+                return Some(false);
+            }
+        }
+    }
+    Some(true)
 }
 
 /// Without the original definition, only lossless coefficients are valid
@@ -1092,7 +1144,7 @@ pub(super) fn exact_bezier_identical_exact(a: &BezCell, b: &BezCell) -> bool {
     let (Some(ea), Some(eb)) = (to_exact(a), to_exact(b)) else {
         return false;
     };
-    exact_cross_product_diff(&ea, &eb).is_some_and(|d| d.all_zero())
+    exact_cross_product_diff(&ea, &eb, &ExactWork::unlimited()).is_some_and(|d| d.all_zero())
 }
 
 fn sort_and_dedup_exact(vals: &mut Vec<ExactRat>) -> Option<()> {
@@ -1693,7 +1745,11 @@ fn exact_to_ivl(r: &ExactRat) -> Option<(f64, f64)> {
 /// (`dir == 0`) or `dS/dt` (`dir == 1`) directly from an exact `ExactBezCell` (zero
 /// floating-point Boehm decomposition error, invariant under arbitrary positive weight gauges
 /// such as `2^+-600`).
-fn outward_derivative_hull_exact(cell: &ExactBezCell, dir: usize) -> Option<Vec<[(f64, f64); 3]>> {
+fn outward_derivative_hull_exact(
+    cell: &ExactBezCell,
+    dir: usize,
+    work: &ExactWork<'_>,
+) -> Option<Vec<[(f64, f64); 3]>> {
     let first = cell.c.first()?;
     let w0 = &first[3];
     if w0.signum() <= 0 {
@@ -1705,6 +1761,7 @@ fn outward_derivative_hull_exact(cell: &ExactBezCell, dir: usize) -> Option<Vec<
         if dir == 0 {
             for i in 0..cell.du {
                 for j in 0..=cell.dv {
+                    work.go_on()?;
                     let a = cell.c.get(i * (cell.dv + 1) + j)?;
                     let b = cell.c.get((i + 1) * (cell.dv + 1) + j)?;
                     out.push([
@@ -1717,6 +1774,7 @@ fn outward_derivative_hull_exact(cell: &ExactBezCell, dir: usize) -> Option<Vec<
         } else {
             for i in 0..=cell.du {
                 for j in 0..cell.dv {
+                    work.go_on()?;
                     let a = cell.c.get(i * (cell.dv + 1) + j)?;
                     let b = cell.c.get(i * (cell.dv + 1) + j + 1)?;
                     out.push([
@@ -1735,6 +1793,7 @@ fn outward_derivative_hull_exact(cell: &ExactBezCell, dir: usize) -> Option<Vec<
     let origin = [first[0].div(w0)?, first[1].div(w0)?, first[2].div(w0)?];
     let mut shifted: Vec<[(f64, f64); 4]> = try_vec(cell.c.len())?;
     for h in &cell.c {
+        work.go_on()?;
         if h[3].signum() <= 0 {
             return None;
         }
@@ -1749,6 +1808,15 @@ fn outward_derivative_hull_exact(cell: &ExactBezCell, dir: usize) -> Option<Vec<
             exact_to_ivl(&wn)?,
         ]);
     }
+    rational_derivative_hull(cell, dir, &shifted)
+}
+
+/// The numerator `W dH' - dW H'` of a rational cell's derivative from its shifted poles.
+fn rational_derivative_hull(
+    cell: &ExactBezCell,
+    dir: usize,
+    shifted: &[[(f64, f64); 4]],
+) -> Option<Vec<[(f64, f64); 3]>> {
     let (n_du, n_dv) = if dir == 0 {
         (cell.du.checked_sub(1)?, cell.dv)
     } else {
@@ -1802,14 +1870,135 @@ fn outward_derivative_hull_exact(cell: &ExactBezCell, dir: usize) -> Option<Vec<
     Some(acc)
 }
 
+/// [`outward_derivative_hull_exact`] from each pole rounded outward first, so without its exact
+/// differences: wider intervals, of the same directions times a positive factor.
+fn outward_derivative_hull_rounded(
+    cell: &ExactBezCell,
+    dir: usize,
+    work: &ExactWork<'_>,
+) -> Option<Vec<[(f64, f64); 3]>> {
+    let w0 = &cell.c.first()?[3];
+    let const_w = cell.c.iter().all(|h| &h[3] == w0);
+    let mut poles: Vec<[(f64, f64); 4]> = try_vec(cell.c.len())?;
+    for [x, y, z, w] in &cell.c {
+        work.go_on()?;
+        if w.signum() <= 0 {
+            return None;
+        }
+        poles.push([
+            exact_to_ivl(x)?,
+            exact_to_ivl(y)?,
+            exact_to_ivl(z)?,
+            exact_to_ivl(w)?,
+        ]);
+    }
+    if !const_w {
+        // Any one point does as the origin: the first pole, rounded.
+        let [x0, y0, z0, w0] = *poles.first()?;
+        let origin = [x0, y0, z0].map(|c| c.0 / w0.0);
+        if !origin.iter().all(|o| o.is_finite()) {
+            return None;
+        }
+        for h in &mut poles {
+            let w = h[3];
+            for (c, o) in h.iter_mut().zip(origin) {
+                *c = ivl_sub(*c, ivl_mul((o, o), w));
+            }
+        }
+        return rational_derivative_hull(cell, dir, &poles);
+    }
+    let (step, rows, columns) = if dir == 0 {
+        (cell.dv + 1, cell.du, cell.dv + 1)
+    } else {
+        (1, cell.du + 1, cell.dv)
+    };
+    let mut out = try_vec(cell.c.len())?;
+    for i in 0..rows {
+        for j in 0..columns {
+            let k = i * (cell.dv + 1) + j;
+            let (a, b) = (poles.get(k)?, poles.get(k + step)?);
+            out.push([
+                ivl_sub(b[0], a[0]),
+                ivl_sub(b[1], a[1]),
+                ivl_sub(b[2], a[2]),
+            ]);
+        }
+    }
+    Some(out)
+}
+
+/// The derivative directions of every piece of two nets, along u and along v.
+type DirectionHulls = [Vec<[(f64, f64); 3]>; 2];
+
+/// [`DirectionHulls`] of `pieces`, kept for each direction they are projected along.
+struct PieceDirections<'a> {
+    pieces: [&'a [ExactBezCell]; 2],
+    /// From rounded poles ([`outward_derivative_hull_rounded`]).
+    rounded: Option<DirectionHulls>,
+    /// From exact differences, made when the rounded ones leave a projection open.
+    exact: core::cell::OnceCell<Option<DirectionHulls>>,
+}
+
+impl<'a> PieceDirections<'a> {
+    fn new(a: &'a [ExactBezCell], b: &'a [ExactBezCell], work: &ExactWork<'_>) -> Self {
+        let pieces = [a, b];
+        Self {
+            pieces,
+            rounded: Self::hulls(pieces, |c, dir| {
+                outward_derivative_hull_rounded(c, dir, work)
+            }),
+            exact: core::cell::OnceCell::new(),
+        }
+    }
+
+    fn hulls(
+        pieces: [&[ExactBezCell]; 2],
+        hull: impl Fn(&ExactBezCell, usize) -> Option<Vec<[(f64, f64); 3]>>,
+    ) -> Option<DirectionHulls> {
+        let (mut along_u, mut along_v) = (Vec::new(), Vec::new());
+        for piece in pieces.into_iter().flatten() {
+            along_u.append(&mut hull(piece, 0)?);
+            along_v.append(&mut hull(piece, 1)?);
+        }
+        Some([along_u, along_v])
+    }
+
+    fn exact(&self, work: &ExactWork<'_>) -> Option<&DirectionHulls> {
+        self.exact
+            .get_or_init(|| {
+                Self::hulls(self.pieces, |c, dir| {
+                    outward_derivative_hull_exact(c, dir, work)
+                })
+            })
+            .as_ref()
+    }
+}
+
+/// Whether one `u` of `u_vecs` turns to one `v` of `v_vecs` strictly one way and another pair
+/// strictly the other, so no proof that all turn one way can exist. One pass; it may miss it.
+fn turns_both_ways(u_vecs: &[DirectionBox], v_vecs: &[DirectionBox], work: &ExactWork<'_>) -> bool {
+    let (mut left, mut right) = (false, false);
+    for (u, v) in u_vecs.iter().zip(v_vecs) {
+        work.count_direction_tests(1);
+        let (lo, hi) = direction_cross(u, v);
+        left |= lo > 0.0;
+        right |= hi < 0.0;
+        if left && right {
+            return true;
+        }
+    }
+    false
+}
+
 /// Checks rigorous outward global univalence of exact projection
 /// `pi(v) = (dir[k] * v[a] - dir[a] * v[k], dir[k] * v[b] - dir[b] * v[k])`
-/// across all exact pieces of `A` and remapped `B`.
+/// across all exact pieces of `A` and remapped `B`: from their poles rounded outward where that
+/// settles it, else from exact differences.
 fn pieces_univalent_exact_proj(
-    pieces_a: &[ExactBezCell],
-    pieces_b: &[ExactBezCell],
+    directions: &PieceDirections<'_>,
     dir: &[ExactRat; 3],
     dom_k: usize,
+    work: &ExactWork<'_>,
 ) -> bool {
     let (dir_k, dir_a, dir_b) = match dom_k {
         0 => (&dir[0], &dir[1], &dir[2]),
@@ -1823,7 +2012,7 @@ fn pieces_univalent_exact_proj(
     ) else {
         return false;
     };
-    let proj = |v: [(f64, f64); 3]| -> [(f64, f64); 2] {
+    let proj = |v: [(f64, f64); 3]| -> DirectionBox {
         let (vk, va, vb) = match dom_k {
             0 => (v[0], v[1], v[2]),
             1 => (v[1], v[0], v[2]),
@@ -1834,48 +2023,162 @@ fn pieces_univalent_exact_proj(
             ivl_sub(ivl_mul(dk, vb), ivl_mul(db, vk)),
         ]
     };
-    let mut u_vecs: Vec<[(f64, f64); 2]> = Vec::new();
-    let mut v_vecs: Vec<[(f64, f64); 2]> = Vec::new();
-    for piece in pieces_a.iter().chain(pieces_b.iter()) {
-        let (Some(gu), Some(gv)) = (
-            outward_derivative_hull_exact(piece, 0),
-            outward_derivative_hull_exact(piece, 1),
-        ) else {
+    let project = |[along_u, along_v]: &DirectionHulls| -> [Vec<DirectionBox>; 2] {
+        [along_u, along_v].map(|hull| hull.iter().map(|v| proj(*v)).collect())
+    };
+    if let Some(rounded) = &directions.rounded {
+        let [u_vecs, v_vecs] = project(rounded);
+        if turns_both_ways(&u_vecs, &v_vecs, work) {
             return false;
-        };
-        for v in gu {
-            u_vecs.push(proj(v));
         }
-        for v in gv {
-            v_vecs.push(proj(v));
+        if all_pairs_turn_one_way(&u_vecs, &v_vecs, work) {
+            return true;
         }
     }
-    if u_vecs.is_empty() || v_vecs.is_empty() {
+    let Some(exact) = directions.exact(work) else {
         return false;
-    }
+    };
+    let [u_vecs, v_vecs] = project(exact);
+    all_pairs_turn_one_way(&u_vecs, &v_vecs, work)
+}
+
+/// A direction of the plane, each coordinate an outward interval.
+type DirectionBox = [(f64, f64); 2];
+
+/// The interval enclosing `a x b`.
+fn direction_cross(a: &DirectionBox, b: &DirectionBox) -> (f64, f64) {
+    ivl_sub(ivl_mul(a[0], b[1]), ivl_mul(a[1], b[0]))
+}
+
+/// Whether `u x v` has one strict sign over every `u` of `u_vecs` and every `v` of `v_vecs`,
+/// proved without testing every pair (#38058: two nets of 5,254 bicubic pieces together have
+/// 63,048 directions either way, 4.0e9 pairs).
+///
+/// `u x v` is linear in each argument, so where it is positive for the two extreme rays of a
+/// cone narrower than a half turn it is positive for every direction in the cone, a sum of
+/// them with coefficients not negative and not all 0. So the four pairs of the two cones'
+/// extreme rays ([`extreme_boxes`]) decide every pair. Each is tested as the box it is a corner
+/// of, so a set all of whose pairs pass that interval test passes here: directions that do not
+/// lie in such a cone have, for every `v`, a pair that is not of the one sign.
+fn all_pairs_turn_one_way(
+    u_vecs: &[DirectionBox],
+    v_vecs: &[DirectionBox],
+    work: &ExactWork<'_>,
+) -> bool {
+    let (Some(u_ends), Some(v_ends)) = (extreme_boxes(u_vecs, work), extreme_boxes(v_vecs, work))
+    else {
+        return false;
+    };
     let mut sign: i8 = 0;
-    for u in &u_vecs {
-        for v in &v_vecs {
-            let det = ivl_sub(ivl_mul(u[0], v[1]), ivl_mul(u[1], v[0]));
+    for u in &u_ends {
+        for v in &v_ends {
+            work.count_direction_tests(1);
+            let det = direction_cross(u, v);
             if !(det.0.is_finite() && det.1.is_finite()) {
                 return false;
             }
-            if det.0 > 0.0 {
-                if sign < 0 {
-                    return false;
-                }
-                sign = 1;
+            let turn = if det.0 > 0.0 {
+                1
             } else if det.1 < 0.0 {
-                if sign > 0 {
-                    return false;
-                }
-                sign = -1;
+                -1
             } else {
                 return false;
+            };
+            if sign != 0 && sign != turn {
+                return false;
             }
+            sign = turn;
         }
     }
     sign != 0
+}
+
+/// An extreme ray of a cone of directions, and the box it is a corner of.
+#[derive(Clone, Copy)]
+struct ExtremeRay {
+    ray: [f64; 2],
+    of: DirectionBox,
+}
+
+/// The boxes that hold the two extreme rays (clockwise, counterclockwise) of the cone spanned by
+/// every corner of `boxes`, so by every direction in them. `None` where that cone is not
+/// narrower than a half turn (a box about 0 included), a coordinate is not finite, or there are
+/// no boxes. One pass; a corner is placed by the exact sign of its cross products
+/// ([`exact_turn`]), so no rounding leaves a direction outside the cone.
+fn extreme_boxes(boxes: &[DirectionBox], work: &ExactWork<'_>) -> Option<[DirectionBox; 2]> {
+    let point = |r: [f64; 2]| [(r[0], r[0]), (r[1], r[1])];
+    let mut ends: Option<[ExtremeRay; 2]> = None;
+    for b in boxes {
+        let [(x0, x1), (y0, y1)] = *b;
+        if ![x0, x1, y0, y1].iter().all(|c| c.is_finite()) {
+            return None;
+        }
+        if let Some([cw, ccw]) = &ends {
+            // strictly between the rays, the whole box: nothing to widen
+            work.count_direction_tests(1);
+            if direction_cross(&point(cw.ray), b).0 > 0.0 {
+                work.count_direction_tests(1);
+                if direction_cross(b, &point(ccw.ray)).0 > 0.0 {
+                    continue;
+                }
+            }
+        }
+        for ray in [[x0, y0], [x1, y0], [x0, y1], [x1, y1]] {
+            ends = Some(widened_cone(ends, ExtremeRay { ray, of: *b }, work)?);
+        }
+    }
+    ends.map(|[cw, ccw]| [cw.of, ccw.of])
+}
+
+/// The cone between the rays `ends` (clockwise, counterclockwise; less than a half turn apart)
+/// widened to hold `w`: `None` where it would reach a half turn, or `w` is 0.
+fn widened_cone(
+    ends: Option<[ExtremeRay; 2]>,
+    w: ExtremeRay,
+    work: &ExactWork<'_>,
+) -> Option<[ExtremeRay; 2]> {
+    if w.ray == [0.0, 0.0] {
+        return None;
+    }
+    let Some([cw, ccw]) = ends else {
+        return Some([w, w]);
+    };
+    if w.ray == cw.ray || w.ray == ccw.ray {
+        return Some([cw, ccw]);
+    }
+    work.count_direction_tests(2);
+    match (exact_turn(cw.ray, w.ray)?, exact_turn(w.ray, ccw.ray)?) {
+        // along both rays, which are then one: the same way, not the opposite
+        (Ordering::Equal, Ordering::Equal) => {
+            let same = |i: usize| -> Option<bool> {
+                let (a, b) = (*cw.ray.get(i)?, *w.ray.get(i)?);
+                Some((a > 0.0 && b > 0.0) || (a < 0.0 && b < 0.0))
+            };
+            (same(0)? || same(1)?).then_some([cw, ccw])
+        }
+        // past the counterclockwise ray, less than a half turn from the clockwise one
+        (Ordering::Greater, Ordering::Less) => Some([cw, w]),
+        // past the clockwise ray, less than a half turn from the counterclockwise one
+        (Ordering::Less, Ordering::Greater) => Some([w, ccw]),
+        // opposite a ray or the cone: a half turn or more
+        (Ordering::Less, _) | (_, Ordering::Less) => None,
+        // between them, or on one
+        _ => Some([cw, ccw]),
+    }
+}
+
+/// The exact sign of `a x b`: `Greater` where `b` lies counterclockwise of `a`. Exact
+/// products only where the rounded interval holds 0; `None` for a coordinate not finite.
+fn exact_turn(a: [f64; 2], b: [f64; 2]) -> Option<Ordering> {
+    let point = |r: [f64; 2]| [(r[0], r[0]), (r[1], r[1])];
+    let (lo, hi) = direction_cross(&point(a), &point(b));
+    if lo > 0.0 {
+        return Some(Ordering::Greater);
+    }
+    if hi < 0.0 {
+        return Some(Ordering::Less);
+    }
+    cad_geom::exact::diff_products_sign(a[0], b[1], a[1], b[0]).map(|sign| sign.cmp(&0))
 }
 
 fn union_univalent_default_normal(
@@ -1883,6 +2186,7 @@ fn union_univalent_default_normal(
     b_ex: &ExactNet,
     pieces_a_fp: &[BezCell],
     pieces_b_ex: &[ExactBezCell],
+    work: &ExactWork<'_>,
 ) -> bool {
     if is_c0_continuous_exact(
         &a_ex.u_knots,
@@ -1912,6 +2216,7 @@ fn union_univalent_default_normal(
         return false;
     }
 
+    let directions = PieceDirections::new(&a_ex.pieces, pieces_b_ex, work);
     let try_f64_dir = |raw: [f64; 3]| -> bool {
         let len = norm3(raw);
         if !(len > 0.0 && len.is_finite()) {
@@ -1932,7 +2237,7 @@ fn union_univalent_default_normal(
         } else {
             2
         };
-        pieces_univalent_exact_proj(&a_ex.pieces, pieces_b_ex, &[dx, dy, dz], dom_k)
+        pieces_univalent_exact_proj(&directions, &[dx, dy, dz], dom_k, work)
     };
 
     // 1. Average aligned unit normal across all cells of `A` (optimal for curved heightfields
@@ -1969,7 +2274,7 @@ fn union_univalent_default_normal(
         ([ExactRat::one(), ExactRat::zero(), ExactRat::zero()], 0),
     ];
     for (dir_ex, dom_k) in axes {
-        if pieces_univalent_exact_proj(&a_ex.pieces, pieces_b_ex, &dir_ex, dom_k) {
+        if pieces_univalent_exact_proj(&directions, &dir_ex, dom_k, work) {
             return true;
         }
     }
@@ -2055,6 +2360,7 @@ fn overhangs_disjoint_from_all_exact(
     pieces_a: &[ExactBezCell],
     pieces_b: &[ExactBezCell],
     overlap: &[ExactRat; 4],
+    work: &ExactWork<'_>,
 ) -> bool {
     let strictly_inside = |p: &ExactBezCell| -> Option<bool> {
         Some(
@@ -2068,7 +2374,7 @@ fn overhangs_disjoint_from_all_exact(
         return false;
     };
     for pa in pieces_a {
-        let Some(ba) = exact_cell_bounds_ivl(pa) else {
+        let Some(ba) = work.go_on().and_then(|()| exact_cell_bounds_ivl(pa)) else {
             return false;
         };
         boxes_a.push(ba);
@@ -2077,7 +2383,7 @@ fn overhangs_disjoint_from_all_exact(
         return false;
     };
     for pb in pieces_b {
-        let Some(bb) = exact_cell_bounds_ivl(pb) else {
+        let Some(bb) = work.go_on().and_then(|()| exact_cell_bounds_ivl(pb)) else {
             return false;
         };
         boxes_b.push(bb);
@@ -2163,6 +2469,7 @@ pub(super) fn exact_certify_with_map(
 
     let mut b_remapped_ex = try_vec(b_ex.pieces.len())?;
     for pb in &b_ex.pieces {
+        work.go_on()?;
         b_remapped_ex.push(map.remap_piece_b(pb)?);
     }
 
@@ -2257,15 +2564,15 @@ pub(super) fn exact_certify_with_map(
             charge()?;
             let pa = find_exact_piece_covering(&a_ex.pieces, cu0, cu1, cv0, cv1)?;
             let pb = find_exact_piece_covering(&b_remapped_ex, cu0, cu1, cv0, cv1)?;
-            let ra = exact_restrict_cell(pa, cu0, cu1, cv0, cv1)?;
-            let rb = exact_restrict_cell(pb, cu0, cu1, cv0, cv1)?;
+            let ra = exact_restrict_cell(pa, cu0, cu1, cv0, cv1, work)?;
+            let rb = exact_restrict_cell(pb, cu0, cu1, cv0, cv1, work)?;
             // Do not build a full rational cross-product just to reject a span
             // whose exact corresponding corner already disagrees. The product
             // is needed later only if another span gives a coincidence to peel.
             let diff = if exact_corners_agree(&ra, &rb) == Some(false) {
                 None
             } else {
-                Some(exact_cross_product_diff(&ra, &rb)?)
+                Some(exact_cross_product_diff(&ra, &rb, work)?)
             };
             cells_a.push(Some(ra));
             if diff.as_ref().is_some_and(ExactCrossDiff::all_zero) {
@@ -2317,14 +2624,14 @@ pub(super) fn exact_certify_with_map(
                 let cv1 = v_grid_ex.get(j + 1)?;
                 charge()?;
                 let pb = find_exact_piece_covering(&b_remapped_ex, cu0, cu1, cv0, cv1)?;
-                let rb = exact_restrict_cell(pb, cu0, cu1, cv0, cv1)?;
+                let rb = exact_restrict_cell(pb, cu0, cu1, cv0, cv1, work)?;
                 let slot = cells_a.get_mut(i * nv + j)?;
                 if slot.is_none() {
                     let pa = find_exact_piece_covering(&a_ex.pieces, cu0, cu1, cv0, cv1)?;
-                    *slot = Some(exact_restrict_cell(pa, cu0, cu1, cv0, cv1)?);
+                    *slot = Some(exact_restrict_cell(pa, cu0, cu1, cv0, cv1, work)?);
                 }
                 let ra = slot.as_ref()?;
-                *diff = Some(exact_cross_product_diff(ra, &rb)?);
+                *diff = Some(exact_cross_product_diff(ra, &rb, work)?);
             }
         }
         // Pick exact direction `dir_exact` from first nonzero coefficient of `D`.
@@ -2364,7 +2671,12 @@ pub(super) fn exact_certify_with_map(
                 }
             }
             if all_collinear
-                && pieces_univalent_exact_proj(&a_ex.pieces, &b_remapped_ex, &dir_ex, dom_k)
+                && pieces_univalent_exact_proj(
+                    &PieceDirections::new(&a_ex.pieces, &b_remapped_ex, work),
+                    &dir_ex,
+                    dom_k,
+                    work,
+                )
             {
                 has_global_projection = true;
                 for i in 0..mu {
@@ -2409,8 +2721,8 @@ pub(super) fn exact_certify_with_map(
     let overhangs_disjoint = if (covers_all_a && covers_all_b) || has_global_projection {
         true
     } else if all_identical {
-        union_univalent_default_normal(a_ex, b_ex, &a_fp.pieces, &b_remapped_ex)
-            || overhangs_disjoint_from_all_exact(&a_ex.pieces, &b_remapped_ex, &overlap_ex)
+        union_univalent_default_normal(a_ex, b_ex, &a_fp.pieces, &b_remapped_ex, work)
+            || overhangs_disjoint_from_all_exact(&a_ex.pieces, &b_remapped_ex, &overlap_ex, work)
     } else {
         false
     };
@@ -3254,6 +3566,174 @@ impl ExactCertData {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// The extreme rays decide what testing every pair decides (#38058). Directions with
+    /// coordinates in -1, 0, 1, so every cross product is an integer the intervals tell from 0
+    /// exactly: over every set of a box and a direction against every two directions, in every
+    /// order, the answer is that of the test of every pair written out here. The sets that span
+    /// a half turn or more, hold 0 or an opposite direction are among them, and are refused.
+    #[test]
+    fn the_extreme_rays_decide_every_pair_of_directions() {
+        let every_pair = |us: &[DirectionBox], vs: &[DirectionBox]| {
+            let turns = |one: bool| {
+                us.iter().all(|u| {
+                    vs.iter().all(|v| {
+                        let (lo, hi) = direction_cross(u, v);
+                        if one {
+                            lo > 0.0
+                        } else {
+                            hi < 0.0
+                        }
+                    })
+                })
+            };
+            turns(true) || turns(false)
+        };
+        let work = ExactWork {
+            left: core::cell::Cell::new(0),
+            cancelled: &|| false,
+            stopped: &|| false,
+            direction_tests: &|_| {},
+        };
+        let units = [-1.0_f64, 0.0, 1.0];
+        let rays: Vec<[f64; 2]> = units
+            .iter()
+            .flat_map(|&x| units.iter().map(move |&y| [x, y]))
+            .collect();
+        let spanned = |a: [f64; 2], b: [f64; 2]| -> DirectionBox {
+            [
+                (a[0].min(b[0]), a[0].max(b[0])),
+                (a[1].min(b[1]), a[1].max(b[1])),
+            ]
+        };
+        let (mut proved, mut refused) = (0, 0);
+        for &a in &rays {
+            for &b in &rays {
+                for &c in &rays {
+                    let us = [spanned(a, b), spanned(c, c)];
+                    for &d in &rays {
+                        for &e in &rays {
+                            let vs = [spanned(d, d), spanned(e, e)];
+                            let want = every_pair(&us, &vs);
+                            assert_eq!(
+                                all_pairs_turn_one_way(&us, &vs, &work),
+                                want,
+                                "{us:?} against {vs:?}"
+                            );
+                            assert_eq!(
+                                all_pairs_turn_one_way(&vs, &us, &work),
+                                want,
+                                "{vs:?} against {us:?}"
+                            );
+                            if want {
+                                proved += 1;
+                            } else {
+                                refused += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(proved > 0 && refused > 0);
+    }
+
+    /// A rational biquadratic piece with the poles `at(i, j)` and the weights `1 + i j / 8`.
+    fn piece(at: impl Fn(u8, u8) -> [f64; 3]) -> ExactBezCell {
+        let q = |x: f64| ExactRat::from_f64(x).unwrap();
+        let pole = |i: u8, j: u8| {
+            let ([x, y, z], w) = (at(i, j), 1.0 + f64::from(i * j) / 8.0);
+            [q(x * w), q(y * w), q(z * w), q(w)]
+        };
+        ExactBezCell {
+            u0: q(0.0),
+            u1: q(1.0),
+            v0: q(0.0),
+            v1: q(1.0),
+            du: 2,
+            dv: 2,
+            c: (0..3)
+                .flat_map(|i| (0..3).map(move |j| (i, j)))
+                .map(|(i, j)| pole(i, j))
+                .collect(),
+        }
+    }
+
+    /// Poles that are the other's times one factor make every coefficient of the product 0, and
+    /// the product isn't worked out for them (#42833). With one pole moved it is, and isn't 0.
+    #[test]
+    fn a_product_of_the_same_poles_is_zero_without_working_it_out() {
+        let bowl = |i: u8, j: u8| [f64::from(i), f64::from(j), f64::from(i * i + j) / 4.0];
+        let looks = core::cell::Cell::new(0_u32);
+        let count = || {
+            looks.set(looks.get() + 1);
+            false
+        };
+        let work = ExactWork {
+            left: core::cell::Cell::new(0),
+            cancelled: &|| false,
+            stopped: &count,
+            direction_tests: &|_| {},
+        };
+        let a = piece(bowl);
+        for factor in [1.0, 3.0] {
+            let factor = ExactRat::from_f64(factor).unwrap();
+            let mut b = a.clone();
+            for x in b.c.iter_mut().flatten() {
+                *x = x.mul(&factor).unwrap();
+            }
+            looks.set(0);
+            let diff = exact_cross_product_diff(&a, &b, &work).unwrap();
+            assert!(diff.all_zero());
+            assert_eq!((diff.du, diff.dv, diff.comp[2].len()), (4, 4, 25));
+            assert_eq!(looks.get(), 9, "one look for each pole");
+            b.c[4][2] = ExactRat::zero();
+            looks.set(0);
+            let diff = exact_cross_product_diff(&a, &b, &work).unwrap();
+            assert!(!diff.all_zero());
+            assert!(looks.get() > 27, "{} looks", looks.get());
+        }
+    }
+
+    /// Whether two nets lie one to one over a plane comes out the same from rounded poles as from
+    /// exact differences (#42833), for sheets that do, an arch and a sheet folded back over
+    /// itself.
+    #[test]
+    fn rounded_directions_decide_a_projection_as_the_exact_ones_do() {
+        let near = |i: u8, j: u8| [f64::from(i), f64::from(j), 0.1 * f64::from(i * j)];
+        let next = |i: u8, j: u8| [f64::from(i) + 2.0, f64::from(j), 0.1 * f64::from(i + j)];
+        let arch = |i: u8, j: u8| {
+            let (x, z) = [(-1.0, 0.0), (0.0, 3.0), (1.0, 0.0)][usize::from(i)];
+            [x, f64::from(j), z]
+        };
+        let folded = |i: u8, j: u8| [f64::from(2 * i - i * i), f64::from(j), f64::from(i)];
+        let work = ExactWork::unlimited();
+        let axis = |k: usize| {
+            core::array::from_fn(|i| ExactRat::from_f64(if i == k { 1.0 } else { 0.0 }).unwrap())
+        };
+        let mut seen = [0; 2];
+        for (a, b) in [
+            (piece(near), piece(next)),
+            (piece(arch), piece(arch)),
+            (piece(folded), piece(near)),
+        ] {
+            let (a, b) = ([a], [b]);
+            let rounded = PieceDirections::new(&a, &b, &work);
+            let exact = PieceDirections {
+                rounded: None,
+                ..PieceDirections::new(&a, &b, &work)
+            };
+            for k in 0..3 {
+                let one_to_one = pieces_univalent_exact_proj(&exact, &axis(k), k, &work);
+                assert_eq!(
+                    pieces_univalent_exact_proj(&rounded, &axis(k), k, &work),
+                    one_to_one
+                );
+                seen[usize::from(one_to_one)] += 1;
+            }
+        }
+        assert!(seen[0] > 0 && seen[1] > 0, "{seen:?}");
+    }
 
     fn raw_probe_graph(du: usize, knots: &[f64], rows: &[(f64, f64)], w: f64) -> RawBSplineNet {
         RawBSplineNet {
