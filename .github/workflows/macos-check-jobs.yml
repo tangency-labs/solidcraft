@@ -48,5 +48,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: clippy
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: macos-check
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Clippy for macOS
         run: cargo clippy --workspace --profile ci --locked -- -D warnings
