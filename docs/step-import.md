@@ -7,6 +7,65 @@ SolidCraft reads STEP (ISO 10303-21; AP203, AP214 and AP242 geometry) with its o
 - **Drag and drop** a STEP file on the window: inserted when the design has features, opened otherwise.
 - **Packed files**: `.stpZ`, `.stepZ`, `.step.gz` and `.stp.gz` open, insert and drop the same way. `crates/io/src/step_package.rs` unpacks them in memory before either reader sees them, so the import is the one the unpacked file gives. The first bytes say whether a file is a ZIP archive, GZip or plain text, not its name. A ZIP archive holds exactly one STEP file (a `.step`, `.stp` or `.p21` name, or contents that start as a STEP file does; other files beside it are ignored); none, several, an encrypted entry or an unsafe path is refused, as is a file that unpacks to more than the limit for STEP files (512 MB unless raised), counted while it unpacks. A packed file is never linked: `file.insert_step` brings it in as a copy. `.stpA` and `.stpxZ` are refused, with a message that says what they are; a plain `.stpx` is read ([STEP XML](#step-xml)).
 
+## Body layers and visibility
+
+On STEP import, the first named presentation layer of a body supplies its Browser
+folder. A body can belong to several layers, including layers with the same name.
+The design keeps those assignments by import and STEP entity number. An invisible
+layer hides its members. A separate instruction can also hide a body directly.
+Large layers do not count against the assembly placement limit. If expanding
+linked representations exceeds the parser's parameter budget, import warns
+about the omitted rules and continues with the geometry.
+
+Use `file.step_layers` with the definition body's name to inspect its assignments.
+Use the returned layer ID to remove one membership, or change the direct rule in
+a separate call. An edit applies to all placements of that definition. A STEP
+body with no assignments returns an empty list. Inspecting it leaves its folder
+available for export.
+
+```json
+{"command": "file.step_layers", "params": {"body": "Bracket"}}
+{"command": "file.step_layers", "params": {"body": "Bracket", "remove_layer": 81}}
+{"command": "file.step_layers", "params": {"body": "Bracket", "direct_hidden": false}}
+```
+
+The reply gives the import feature, each layer's ID, name and hidden state,
+`direct_hidden` and the resulting `hidden` state. Removing the last hidden layer
+reveals a body only if the direct rule is clear. The Browser eye and isolation
+remain display controls. If a placement was already hidden with its eye when
+you set the direct rule, clearing the rule leaves that placement hidden.
+
+STEP export uses the current Browser folder. Moving a body into a different
+folder or renaming its folder replaces the first named layer in the file
+and keeps the other assignments. A body with only a direct hiding rule can
+also take its folder as a layer. An unchanged folder keeps the original
+STEP label, including spaces around a slash.
+
+Showing a body with the eye clears both direct and layer hiding for that
+body in the export. It still belongs to its layers. Members that stay
+hidden can keep a separate hidden assignment with the same name. An assembly
+writes a shared definition as visible if any of its exported placements is
+visible. These export choices leave the rules reported by `file.step_layers`
+unchanged.
+
+Saving the design keeps the edited rules. Paste New copies the rules to the new
+definition. Insert Design inherits them with the linked body's other properties.
+When two source imports use the same layer number, a link assigns distinct local
+numbers. Query the linked body before editing it. After Update Links, a
+local edit may retain a number reused by another layer. Flat and assembly
+STEP exports keep assignments with different names or visibility separate
+even when their numbers coincide. New STEP entity numbers are local to
+that export. Bodies without stored rules, including those in older designs,
+still use the current Browser folder. This covers body assignments, not face
+groups, classifications or overrides for individual placements.
+
+### Not handled
+
+A layer assigned only to an unused alternative shape does not transfer to the
+displayed shape. For example, hiding a preview mesh does not hide a separate
+exact solid. If the mesh stands in for an unreadable solid, the mesh keeps its
+own layers. Assign the layer to both representations to cover both cases.
+
 ## Uncertainty names in AP242 files
 
 In Editions 1 to 4 the STEP reader checks `consistent_uncertainty` WR1 before choosing a distance tolerance for the geometry. Two uncertainty measures in one representation context must have different names, even if they have different values or units. A second context may reuse a name. The import report gives the edition, context and both record numbers. When the context identifies one body directly, its part and placement paths accompany the warning. The reader can still bring in the shape.

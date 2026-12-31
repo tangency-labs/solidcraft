@@ -131,6 +131,12 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "file.step_layers",
+            reason: "reads or changes the layers an import kept, given as parameters",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "route.guide",
             reason: "takes the cable, the edge and the radius as parameters",
         })

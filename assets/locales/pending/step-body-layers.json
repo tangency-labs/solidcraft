@@ -1,0 +1,26 @@
+{
+  "ar": {
+    "cmd.file.step_layers": "طبقات أجسام STEP"
+  },
+  "de": {
+    "cmd.file.step_layers": "STEP-Körperlayer"
+  },
+  "en": {
+    "cmd.file.step_layers": "STEP Body Layers"
+  },
+  "he": {
+    "cmd.file.step_layers": "שכבות גופי STEP"
+  },
+  "ja": {
+    "cmd.file.step_layers": "STEP ボディのレイヤー"
+  },
+  "ko": {
+    "cmd.file.step_layers": "STEP 바디 레이어"
+  },
+  "vi": {
+    "cmd.file.step_layers": "Lớp của vật thể STEP"
+  },
+  "zh": {
+    "cmd.file.step_layers": "STEP 实体图层"
+  }
+}

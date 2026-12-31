@@ -66,6 +66,15 @@ impl Kept for crate::appearance::Look {}
 impl Kept for crate::CollisionShape {}
 impl Kept for crate::BodyVisualStyle {}
 impl Kept for crate::component_color::Tint {}
+impl Kept for crate::StepBodyPresentation {
+    /// Compared by what the file says of the body: its layers by name, not by the numbers one import
+    /// gave them, and whether it is hidden.
+    fn alike(&self, other: &Self, _pair: &Pair<'_>) -> bool {
+        let (own, other) = (&self.scoped.rules, &other.scoped.rules);
+        own.direct_hidden == other.direct_hidden
+            && own.layers.iter().map(|l| (&l.name, l.hidden)).eq(other.layers.iter().map(|l| (&l.name, l.hidden)))
+    }
+}
 impl Kept for crate::config::ConfigFaceTarget {
     fn alike(&self, other: &Self, pair: &Pair<'_>) -> bool {
         self.name == other.name || pair.same_place(self.point, other.point)
@@ -128,6 +137,7 @@ struct BodyRecord {
 const BODY_RECORDS: &[BodyRecord] = &[
     BodyRecord { what: "material", get: |d| &d.materials, get_mut: |d| &mut d.materials },
     BodyRecord { what: "material from its file", get: |d| &d.file_materials, get_mut: |d| &mut d.file_materials },
+    BodyRecord { what: "layers from its file", get: |d| &d.step_presentations, get_mut: |d| &mut d.step_presentations },
     BodyRecord { what: "appearance", get: |d| &d.appearances.bodies, get_mut: |d| &mut d.appearances.bodies },
     BodyRecord { what: "identification colour", get: |d| &d.identification.bodies, get_mut: |d| &mut d.identification.bodies },
     BodyRecord { what: "face appearances", get: |d| &d.appearances.faces, get_mut: |d| &mut d.appearances.faces },
@@ -220,6 +230,7 @@ impl Document {
             .chain(self.body_components.keys().map(String::as_str))
             .chain(self.materials.keys().map(String::as_str))
             .chain(self.file_materials.keys().map(String::as_str))
+            .chain(self.step_presentations.keys().map(String::as_str))
             .chain(self.appearances.bodies.keys().map(String::as_str))
             .chain(self.appearances.faces.iter().map(|face| face.body.as_str()))
             .chain(self.identification.bodies.keys().map(String::as_str))

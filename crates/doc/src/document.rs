@@ -8955,6 +8955,9 @@ pub struct LinkedBodyProperties {
     /// inheritance.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub group_path: Vec<String>,
+    /// The last source rules, to distinguish a local edit from a link update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_rules: Option<solidcraft_kernel::api::import::StepPresentation>,
     /// Whether the source design left the body out of the mass ([`Document::massless_bodies`])
     /// when last read. None marks links saved before this was inherited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -9096,6 +9099,19 @@ fn compose_rename_step(cur: &mut std::collections::BTreeMap<String, String>, ste
             cur.insert(a.clone(), b.clone());
         }
     }
+}
+
+/// The definition owns its rules. Eye choices belong to individual placements.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepBodyPresentation {
+    pub scoped: solidcraft_kernel::api::import::ScopedPresentation,
+    /// The import's body-name slot when the stored name is unambiguous. A reader
+    /// that predates this field still updates the feature on a body rename.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<usize>,
+    /// Placements already hidden before a STEP edit hid the whole definition.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub hidden_before: std::collections::BTreeSet<Vec<u64>>,
 }
 
 /// The document.
@@ -9309,6 +9325,10 @@ pub struct Document {
     /// shows its look, as on any body ([`Self::material_from_file`]).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub file_materials: std::collections::BTreeMap<String, String>,
+    /// Imported STEP assignments by definition body. A folder projects just the first
+    /// named layer. The source feature scopes the STEP ids and guards against name reuse.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub step_presentations: std::collections::BTreeMap<String, StepBodyPresentation>,
     /// Per face of a body kept as it was saved (by its name there) that something is on, the face
     /// of the rebuilt body it is, as that body was before any edit of the features behind the kept
     /// one: written by a save after such an edit, when only the session still knows that body
@@ -9929,7 +9949,43 @@ impl Serialize for Document {
 
 impl<'de> Deserialize<'de> for Document {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-        Document::deserialize(deserializer)
+        let mut doc = Document::deserialize(deserializer)?;
+        // An older version preserves this field verbatim when renaming a
+        // body. Follow the slot only within its import and never overwrite
+        // another binding or move a name still present on the same feature.
+        if !doc.step_presentations.is_empty() {
+            let mut renames = Vec::new();
+            let mut by_feature = std::collections::HashMap::<_, Vec<_>>::new();
+            for (name, entry) in &doc.step_presentations {
+                if let Some(slot) = entry.slot {
+                    by_feature.entry(entry.scoped.source).or_default().push((name, slot));
+                }
+            }
+            for f in &doc.features {
+                let Some(entries) = by_feature.remove(&f.id) else { continue };
+                if !matches!(f.kind, FeatureKind::Import { .. }) {
+                    continue;
+                }
+                let names: std::collections::HashSet<_> = f.body_names.iter().map(String::as_str).collect();
+                for (name, slot) in entries {
+                    if !names.contains(name.as_str())
+                        && let Some(to) = f.body_names.get(slot)
+                        && !to.is_empty()
+                        && !doc.step_presentations.contains_key(to)
+                    {
+                        renames.push((name.clone(), to.clone()));
+                    }
+                }
+            }
+            for (name, to) in renames {
+                if !doc.step_presentations.contains_key(&to)
+                    && let Some(entry) = doc.step_presentations.remove(&name)
+                {
+                    doc.step_presentations.insert(to, entry);
+                }
+            }
+        }
+        Ok(doc)
     }
 }
 
@@ -10117,6 +10173,7 @@ impl Document {
             body_offsets: Default::default(),
             materials: Default::default(),
             file_materials: Default::default(),
+            step_presentations: Default::default(),
             collision_shapes: Default::default(),
             body_visual_styles: Default::default(),
             edgeless_bodies: Default::default(),
@@ -10242,6 +10299,7 @@ impl Document {
         }
         remap_body_map(&mut self.materials, pairs);
         remap_body_map(&mut self.file_materials, pairs);
+        remap_body_map(&mut self.step_presentations, pairs);
         remap_body_map(&mut self.collision_shapes, pairs);
         remap_body_map(&mut self.body_visual_styles, pairs);
         remap_body_set(&mut self.edgeless_bodies, pairs);
@@ -10674,6 +10732,7 @@ impl Document {
             param_comments,
             materials,
             file_materials,
+            step_presentations,
             kept_faces,
             print_faces,
             plugin_screens,
@@ -10778,6 +10837,7 @@ impl Document {
             && *param_comments == other.param_comments
             && *materials == other.materials
             && *file_materials == other.file_materials
+            && *step_presentations == other.step_presentations
             && *kept_faces == other.kept_faces
             && *print_faces == other.print_faces
             && *plugin_screens == other.plugin_screens
@@ -10953,6 +11013,10 @@ impl Document {
             let name = c.and_then(|_| Self::display_look_with_look(b, look)).and_then(|l| l.file_name());
             // The browser folder it sits in goes as its layer (a STEP layer), so it comes back as a folder.
             let layer = self.model_body_folder(b);
+            let presentation = self.step_presentations.get(b.definition_name()).map(|p| &p.scoped).filter(|p| p.source == b.feature);
+            if b.body.step_presentation() != presentation {
+                b.body = b.body.clone().with_step_presentation(presentation.cloned());
+            }
             let paint = solidcraft_kernel::Paint { opacity, faces, name, layer };
             if c != b.body.color() || b.body.paint() != Some(&paint) {
                 b.body = b.body.clone().with_color(c).with_paint(Some(paint));

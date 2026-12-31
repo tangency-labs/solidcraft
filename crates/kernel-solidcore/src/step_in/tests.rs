@@ -5207,6 +5207,38 @@ fn an_exact_alternative_comes_in_for_a_mesh_that_is_the_main_shape() {
     assert_eq!(imp.report.issues[0].kind, IssueKind::File);
 }
 
+/// Layer assignments belong to the representation that the file names. An
+/// unused mesh must not hide the solid or inherit its layer when it stands in.
+#[test]
+fn step_layer_memberships_follow_the_shape_used_for_the_part() {
+    let both = shaped_block(CENTIMETRES, &[EXACT, LOD_1, LOD_1_IS_ALTERNATIVE]).replace(
+        TAIL,
+        &format!(
+            "#9001=PRESENTATION_LAYER_ASSIGNMENT('Exact','',(#60));\n\
+            #9002=PRESENTATION_LAYER_ASSIGNMENT('Preview','',(#760));\n#9003=INVISIBILITY((#9002));\n{TAIL}"
+        ),
+    );
+    let fallback =
+        both.replace("(#101),#20", "(#102),#20").replace(TAIL, &format!("#102=MANIFOLD_SOLID_BREP('',#103);\n#103=CLOSED_SHELL('',());\n{TAIL}"));
+    for (text, item, layer, hidden) in [(&both, 101, "Exact", false), (&fallback, 770, "Preview", true)] {
+        let read = step_import(text).unwrap();
+        assert_eq!(read.bodies.len(), 1);
+        assert_eq!(read.bodies[0].body.is_mesh(), item == 770);
+        // The native B-rep store deliberately refuses mesh bodies.
+        let cached = (item == 101).then(|| super::store::decode(&super::store::encode(&read).unwrap()).unwrap());
+        for imp in std::iter::once(&read).chain(cached.as_ref()) {
+            assert_eq!(imp.representations, read.representations);
+            assert_eq!(imp.bodies.len(), 1);
+            let body = &imp.bodies[0];
+            assert_eq!(body.source_item, item);
+            assert_eq!(body.presentation.layers.len(), 1);
+            assert_eq!(body.presentation.layers[0].name, layer);
+            assert_eq!(body.hidden, hidden);
+            assert!(!body.presentation.direct_hidden);
+        }
+    }
+}
+
 /// Where the shape that stands for a part gives no body, the next best does, and only that one.
 #[test]
 fn the_next_shape_stands_in_for_one_that_cannot_be_read() {
@@ -10598,8 +10630,74 @@ fn an_invisibility_record_hides_its_styled_item_and_representation() {
     assert!(!shown.bodies[0].hidden);
 }
 
+/// Two ordinary layers on the same large representation exceed the occurrence
+/// count in references, but there is just one imported body.
+#[test]
+fn step_layer_memberships_do_not_count_points_as_occurrences() {
+    use std::fmt::Write as _;
+    let mut t = String::from(HEAD);
+    t += &cube_entities();
+    t += &context(20, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    let mut items = String::from("#101");
+    for id in 1000..51_000 {
+        writeln!(t, "#{id}=CARTESIAN_POINT('',(0.,0.,0.));").unwrap();
+        write!(items, ",#{id}").unwrap();
+    }
+    writeln!(t, "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',({items}),#20);").unwrap();
+    t += "#80=PRESENTATION_LAYER_ASSIGNMENT('First','',(#60));\n";
+    t += "#81=PRESENTATION_LAYER_ASSIGNMENT('Second','',(#60));\n";
+    t += TAIL;
+    let read = step_import(&t).unwrap();
+    assert_eq!(read.bodies.len(), 1);
+    assert_eq!(read.bodies[0].presentation.layers.len(), 2);
+}
+
+#[test]
+fn step_layer_memberships_warn_at_a_complete_assignment_on_expansion_limit() {
+    let text =
+        format!("{HEAD}{}#60=SHAPE_REPRESENTATION('',(#101),$);\n#80=PRESENTATION_LAYER_ASSIGNMENT('Layer','',(#60));\n{TAIL}", cube_entities());
+    let ex = std::sync::Arc::new(p21::parse(&text).unwrap());
+    let mut reader = Reader::new(ex.clone(), 1);
+    reader.index();
+    reader.presentation.clear();
+    let items = ex.get(80).unwrap().params()[2].as_list().unwrap();
+    reader.index_presentations(vec![(80, "Layer", items), (81, "Other", items)], 1);
+    assert_eq!(reader.presentation[&101].layers.len(), 1);
+    assert_eq!(reader.presentation[&101].layers[0].id, 80);
+    assert!(reader.warnings.keys().any(|message| message.contains("layer #81")));
+    assert_eq!(reader.solid_items, 1);
+}
+
+/// A single assignment can reach the same body through its representation,
+/// a styled item and the body itself. Two assignments with the same label are distinct.
+#[test]
+fn step_layer_memberships_keep_identity_and_visibility_in_the_import_store() {
+    let mut t = String::from(HEAD);
+    t += &cube_entities();
+    t += &context(20, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    t += "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101),#20);\n";
+    t += "#70=STYLED_ITEM('',(),#101);\n#90=INVISIBILITY((#81,#70));\n";
+    t += "#81=PRESENTATION_LAYER_ASSIGNMENT('Same','',(#60,#70,#101));\n";
+    t += "#80=PRESENTATION_LAYER_ASSIGNMENT('Same','',(#101));\n";
+    t += TAIL;
+    let read = step_import(&t).unwrap();
+    let kept = super::store::decode(&super::store::encode(&read).unwrap()).unwrap();
+    for file in [&read, &kept] {
+        let p = &file.bodies[0].presentation;
+        assert!(p.direct_hidden);
+        let got: Vec<_> = p.layers.iter().map(|l| (l.id, l.name.as_str(), l.hidden)).collect();
+        assert_eq!(got, [(80, "Same", false), (81, "Same", true)]);
+        let mut edited = p.clone();
+        assert!(edited.remove_layer(81));
+        assert!(!edited.remove_layer(81));
+        assert_eq!(edited.layers.len(), 1);
+        assert!(edited.hidden());
+        assert_eq!(p.layers.len(), 2);
+    }
+}
+
 /// The presentation layer a file puts a body on is read with it, whether the layer lists the
-/// solid, its styled item or its representation; a body on two layers is on the first, a blank
+/// solid, its styled item or its representation; its folder uses the first named layer, a blank
 /// layer name is no layer, and a body on none has none.
 #[test]
 fn a_body_is_read_with_the_layer_it_is_assigned_to() {
@@ -11815,6 +11913,7 @@ fn the_checks_heal_a_shared_import_once_they_end() {
             file_faces: 8,
             refused: None,
             hidden: k > 1,
+            presentation: Default::default(),
             layer: None,
             material: None,
         })

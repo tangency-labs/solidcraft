@@ -76,7 +76,8 @@ pub(super) fn find(text: &str, body_index: Option<usize>, heal: bool, mode: Read
 /// 5: the import keeps the shapes of the parts the file gives alternatives of.
 /// 6: bodies keep the names the file gives their colours.
 /// 7: flat faces written as B-splines are planes, so an import kept before that is read again.
-const MAGIC: &[u8; 8] = b"SCSTEPI7";
+/// 8: keep all layer memberships and the independent hiding instruction.
+const MAGIC: &[u8; 8] = b"SCSTEPI8";
 
 fn key(identity: &str, text: &str, body_index: Option<usize>, heal: bool, mode: ReadMode, rigor: &str) -> String {
     let text = Sha256::digest(text.as_bytes());
@@ -406,6 +407,7 @@ struct KeptBody {
     import_note: Option<String>,
     hidden: bool,
     layer: Option<String>,
+    presentation: solidcraft_kernel_api::import::StepPresentation,
     #[serde(default)]
     material: Option<FileMaterial>,
     /// The length of its encoded B-rep.
@@ -519,6 +521,7 @@ fn encode_with(read: &StepImport, check: Option<(&[ImportIssue], &[HealedBody])>
             import_note: b.body.import_note.as_deref().map(str::to_owned),
             hidden: b.hidden,
             layer: b.layer.clone(),
+            presentation: b.presentation.clone(),
             material: b.material.clone(),
             bytes: brep.len() as u64,
             share: shares.of(&b.body),
@@ -667,6 +670,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<StepImport> {
             refused: b.refused,
             hidden: b.hidden,
             layer: b.layer,
+            presentation: b.presentation,
             material: b.material,
         });
     }
@@ -799,6 +803,7 @@ pub(super) fn decode_serial(bytes: &[u8]) -> Result<StepImport> {
             refused: b.refused,
             hidden: b.hidden,
             layer: b.layer,
+            presentation: b.presentation,
             material: b.material,
         });
     }
