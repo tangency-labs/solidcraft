@@ -440,7 +440,7 @@ pub(crate) fn fields(app: &mut SolveApp, k: &mut Pt, inputs: &[SelInput], host: 
         fields.push(Field::choice("pt_len", "Length", &mut length, &length_names));
     }
     if typed {
-        fields.push(Field::text("pt_len_typed", tr!("parts.length_typed"), &mut k.typed_length, typed_hint));
+        fields.push(Field::value_text("pt_len_typed", tr!("parts.length_typed"), &mut k.typed_length, typed_hint));
         if unread {
             fields.push(Field::error_status("pt_len_unread", tr!("parts.length_unread")));
         }

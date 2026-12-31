@@ -206,6 +206,11 @@ pub fn any_painted_text(ctx: &egui::Context, test: &mut dyn FnMut(&str) -> bool)
     ctx.graphics(|g| layers.iter().filter_map(|l| g.get(*l)).any(|list| list.all_entries().any(|c| shape_has_text(&c.shape, test))))
 }
 
+/// [`any_painted_text`] for the finished shapes of a frame, which have every layer and window.
+pub fn any_text_in(shapes: &[egui::epaint::ClippedShape], test: &mut dyn FnMut(&str) -> bool) -> bool {
+    shapes.iter().any(|clipped| shape_has_text(&clipped.shape, test))
+}
+
 fn shape_has_text(shape: &egui::Shape, test: &mut dyn FnMut(&str) -> bool) -> bool {
     match shape {
         egui::Shape::Text(t) => test(&t.galley.job.text),

@@ -608,8 +608,10 @@ fn pattern_direction_group(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 enter |= render(host, [field]);
             }
             if distance.uses_list() {
-                enter |=
-                    render(host, [Field::text(list_label, list_label, list, "10 mm; 20 mm; 30 mm").with_help(tr!("ui.pattern_spacing_list_tip"))]);
+                enter |= render(
+                    host,
+                    [Field::value_text(list_label, list_label, list, "10 mm; 20 mm; 30 mm").with_help(tr!("ui.pattern_spacing_list_tip"))],
+                );
             }
         }
         if distance == PatternDistance::SpacingExtent {
@@ -1998,7 +2000,7 @@ fn coil_rows(
     // A saved line, or a model edge no longer found, is no direction: the Axis row holds it and
     // describes it, as it does a pick, and the saved axis stays as it is until replaced (#29824).
     let held_by_axis_row = picked_axis || (!unresolved_axis && extra.get("axis").is_some_and(Value::is_object));
-    let axis_enter = !held_by_axis_row && render(host, [Field::text("axis", "ui.direction", &mut axis, "Z (X, Y, Z, [x, y, z])")]);
+    let axis_enter = !held_by_axis_row && render(host, [Field::value_text("axis", "ui.direction", &mut axis, "Z (X, Y, Z, [x, y, z])")]);
     if axis != before {
         if axis.trim().is_empty() {
             extra.remove("axis");

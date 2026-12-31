@@ -101,7 +101,7 @@ pub(super) fn orientation_picker(ui: &mut egui::Ui, prefix: &str, selected: &mut
             }
         }
     });
-    let angle_row = ui.scope(|ui| ui_kit::text_row(ui, tr!("ui.drawing_panel.angle"), angle, "0°"));
+    let angle_row = ui.scope(|ui| ui_kit::value_text_row(ui, tr!("ui.drawing_panel.angle"), angle, "0°"));
     crate::scenario::publish_handle(&format!("{prefix}:angle"), angle_row.response.rect.right_center() - vec2(12.0, 0.0));
     let (enter, _) = angle_row.inner;
     let valid = parse_angle_deg(angle).is_some();

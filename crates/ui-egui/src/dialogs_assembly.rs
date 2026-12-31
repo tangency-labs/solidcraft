@@ -2381,7 +2381,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                         fields.push(Field::hint(name, name));
                         let units = if kind.is_angle(i) { ["N m", "rad/s", "N m s/rad", "N m"] } else { ["N", "m/s", "N s/m", "N"] };
                         for (((id, label), value), unit) in ids.iter().zip(labels).zip(row.iter_mut()).zip(units) {
-                            fields.push(Field::text(id, label, value, unit));
+                            fields.push(Field::value_text(id, label, value, unit));
                         }
                     }
                     enter |= host.show([Field::section("joint_dynamics", "Dynamics", false, fields)]);
@@ -2771,7 +2771,11 @@ fn socket_reach_rows(app: &SolveApp, host: &mut impl ToolBody, r: &Value) {
         host.show([Field::value(&format!("socket_reach_block_{i}"), b["body"].as_str().unwrap_or(""), &text)]);
     }
     for (i, u) in unchecked.iter().enumerate() {
-        host.show([Field::value(&format!("socket_reach_unchecked_{i}"), u["body"].as_str().unwrap_or(""), u["reason"].as_str().unwrap_or(""))]);
+        host.show([Field::value(
+            &format!("socket_reach_unchecked_{i}"),
+            u["body"].as_str().unwrap_or(""),
+            &shown(u["reason"].as_str().unwrap_or("")),
+        )]);
     }
 }
 
@@ -2843,7 +2847,7 @@ fn find_limits(app: &SolveApp, f: &mut JointForm, id: u64, inputs: &[SelInput]) 
     // A joint OK would refuse (an expression that doesn't read) says so at once, before any search.
     let mut probe = app.session.scratch();
     if let Some(e) = searched.joint.iter().find_map(|(id, p)| probe.execute(id, p).err()) {
-        f.found_note = Some(e.to_string());
+        f.found_note = Some(crate::i18n::tr_diagnostic(&e.to_string()));
         return;
     }
     let mut commands = searched.joint.clone();
@@ -3216,7 +3220,7 @@ fn interference_rows(app: &SolveApp, host: &mut impl ToolBody, r: &Value) {
                 } else {
                     crate::prefs::show_mm(app, hit[field].as_f64().unwrap_or(0.0), power)
                 };
-                let help = hit["reason"].as_str().unwrap_or(&value).to_owned();
+                let help = shown(hit["reason"].as_str().unwrap_or(&value)).into_owned();
                 ResultRow { label, value, help }
             })
             .collect();
@@ -4579,7 +4583,7 @@ pub fn drive_stop(reply: &Value) -> Option<String> {
         return Some(tr!("drive.stopped_by_loop", value = &at, joint = &name(&l["joint"])));
     }
     let Some(c) = reply.get("stopped_by_contact").filter(|v| v.is_object()) else {
-        return nothing_moved_why(reply).map(str::to_string);
+        return nothing_moved_why(reply).map(|why| shown(why).into_owned());
     };
     Some(tr!("drive.stopped_by_contact", value = &at, a = &name(&c["a"]), b = &name(&c["b"])))
 }

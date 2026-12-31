@@ -2,6 +2,7 @@
 //! The message machinery (lookup, labels, substitution, the language choice) is the shared
 //! `solidcraft_ui_text` crate; [`install`] hands it these catalogs at startup.
 
+use solidcraft_display_units::{shown, unshown};
 use solidcraft_ui_text::{Catalog, Locale};
 
 /// A catalog's JSON, for the tests that read it (the catalogs' coverage and wording). The app
@@ -159,7 +160,16 @@ pub trait LocaleNames {
     /// another component, a feature's request to reselect a reference it lost, an open Stitch
     /// result, a revolve axis hint, a profile pick with too many curves and a pattern's coordinate
     /// range refusal are translated where they are shown. Other text is returned unchanged.
-    fn diagnostic(self, text: &str) -> String;
+    fn diagnostic_words(self, text: &str) -> String;
+    /// [`Self::diagnostic_words`] for the window, where a negative number has a real minus sign. A
+    /// reply and the command log take [`solidcraft_display_units::unshown`] of it. The catalogs know
+    /// the text as the engine writes it, so one that was made for the window before is turned back.
+    fn diagnostic(self, text: &str) -> String
+    where
+        Self: Sized,
+    {
+        shown(&self.diagnostic_words(&unshown(text))).into_owned()
+    }
     /// Translate generated browser names and labels, preserving custom names otherwise.
     fn dynamic(self, text: &str) -> String;
 }
@@ -576,7 +586,7 @@ impl LocaleNames for Locale {
         default_name(self, text).unwrap_or_else(|| solidcraft_ui_text::bidi::visual(text).into_owned())
     }
 
-    fn diagnostic(self, text: &str) -> String {
+    fn diagnostic_words(self, text: &str) -> String {
         if let Some(message) = airfoil_binary_hint(self, text) {
             return message;
         }
@@ -1107,6 +1117,29 @@ mod tests {
         assert_eq!(Locale::for_language("de").diagnostic(&format!("{prefix}{english}")), format!("{prefix}{german}"));
     }
 
+    /// The window writes a negative number of a message with a real minus sign, once the message has
+    /// found its translation, and a second pass changes nothing. Names in quotes, threads and ranges
+    /// stay, and [`unshown`] gives a reply the engine's own text back (#40332).
+    #[test]
+    fn a_message_has_a_minus_sign_after_it_is_translated() {
+        use super::{LocaleNames, unshown};
+
+        install();
+        let engine = "Turn at -45°: A pattern copy would lie beyond the supported coordinate range. Reduce the spacing or count.";
+        let german = "Turn at −45°: Eine Kopie der Anordnung läge außerhalb des unterstützten Koordinatenbereichs. Verringern Sie den Abstand oder die Anzahl.";
+        let de = Locale::for_language("de");
+        assert_eq!(de.diagnostic(engine), german);
+        assert_eq!(de.diagnostic(german), german);
+        // One made for the window before still finds its translation.
+        assert_eq!(de.diagnostic(&engine.replace('-', "−")), german);
+        for locale in [Locale::for_language("en"), de] {
+            let told = "offset -5 mm, at (-60, -40, 0): \"Rib -5\", `-x`, 1/4-20 UNC, 10-20 mm";
+            let read = "offset −5 mm, at (−60, −40, 0): \"Rib -5\", `-x`, 1/4-20 UNC, 10-20 mm";
+            assert_eq!(locale.diagnostic(told), read);
+            assert_eq!(unshown(read), told);
+        }
+    }
+
     #[test]
     fn boundary_fill_refusals_are_translated() {
         install();
@@ -1630,7 +1663,8 @@ mod tests {
         install();
         for count in ["", "0", "-1", "+14", "1.5", " 14", "14 ", "١٤", "184467440737095516160"] {
             let message = format!("Stitch result `A` remains open (boundary edges: {count}).");
-            assert_eq!(Locale::for_language("ja").diagnostic(&message), message);
+            // Its words stay; "-1" is painted with a real minus sign like every number.
+            assert_eq!(super::unshown(&Locale::for_language("ja").diagnostic(&message)), message);
         }
         for message in [
             "Stitch result `` remains open (boundary edges: 14).",
@@ -3227,6 +3261,7 @@ mod tests {
         KitCall { name: "expr_row", args: &[1], id: false, trim: &[1] },
         KitCall { name: "hint_row", args: &[1], id: false, trim: &[1] },
         KitCall { name: "text_row", args: &[1], id: false, trim: &[1] },
+        KitCall { name: "value_text_row", args: &[1], id: false, trim: &[1] },
         KitCall { name: "choice_row", args: &[1, 4], id: false, trim: &[1] },
         KitCall { name: "action_row", args: &[2], id: false, trim: &[] },
         KitCall { name: "section", args: &[2], id: false, trim: &[] },

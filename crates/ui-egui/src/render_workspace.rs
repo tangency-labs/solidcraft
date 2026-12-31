@@ -2041,7 +2041,7 @@ fn job_controls(app: &mut SolveApp, ui: &mut egui::Ui, compact: bool) {
     let params = image_params(app);
     if !compact {
         if let Err(error) = &params {
-            ui.add(egui::Label::new(egui::RichText::new(error).color(Tokens::get().warning)).wrap());
+            ui.add(egui::Label::new(egui::RichText::new(solidcraft_display_units::shown(error)).color(Tokens::get().warning)).wrap());
         }
         cpu::checked_status(app, ui, params.as_ref().ok());
     }
@@ -2056,7 +2056,7 @@ fn job_controls(app: &mut SolveApp, ui: &mut egui::Ui, compact: bool) {
             }
             Err(error) => {
                 if !compact {
-                    ui.add(egui::Label::new(egui::RichText::new(error.to_string()).small()).wrap());
+                    ui.add(egui::Label::new(egui::RichText::new(solidcraft_display_units::shown(&error.to_string())).small()).wrap());
                 }
             }
         }
@@ -2103,7 +2103,10 @@ fn job_controls(app: &mut SolveApp, ui: &mut egui::Ui, compact: bool) {
             .to_string()
         },
     );
-    let response = ui.add_sized([ui.available_width(), ui.text_style_height(&egui::TextStyle::Body)], egui::Label::new(message).truncate());
+    let response = ui.add_sized(
+        [ui.available_width(), ui.text_style_height(&egui::TextStyle::Body)],
+        egui::Label::new(solidcraft_display_units::shown(&message)).truncate(),
+    );
     crate::scenario::publish_target("render:job-summary", response.rect);
     if let Err(error) = &params {
         response.backing_on_hover_text(error);
@@ -2112,7 +2115,7 @@ fn job_controls(app: &mut SolveApp, ui: &mut egui::Ui, compact: bool) {
         if !compact {
             cpu::captured_status(app, ui, status);
             if let Some(message) = status["error"]["message"].as_str() {
-                ui.add(egui::Label::new(egui::RichText::new(message).small()).wrap());
+                ui.add(egui::Label::new(egui::RichText::new(solidcraft_display_units::shown(message)).small()).wrap());
             }
         }
         if busy {
@@ -2172,11 +2175,11 @@ fn completed_image(app: &mut SolveApp, ui: &mut egui::Ui) {
                 }
             }
             Err(error) => {
-                ui.add(egui::Label::new(error).wrap());
+                ui.add(egui::Label::new(solidcraft_display_units::shown(error)).wrap());
             }
         }
     } else if let Some((_, Err(error))) = &app.render_workspace.image {
-        ui.add(egui::Label::new(error).wrap());
+        ui.add(egui::Label::new(solidcraft_display_units::shown(error)).wrap());
     }
 }
 
@@ -2781,7 +2784,7 @@ fn result_header(app: &mut SolveApp, ui: &mut egui::Ui) {
     if let Some(display) = displayed_image(app)
         && let Err(error) = display.image
     {
-        ui.colored_label(t.warning, error);
+        ui.colored_label(t.warning, solidcraft_display_units::shown(error));
     }
     ui.horizontal_wrapped(|ui| {
         ui.strong(format!("{} × {} px · PNG · {}", info.width, info.height, info.executor.as_str()));
@@ -2975,7 +2978,7 @@ fn show_result(app: &mut SolveApp, ui: &mut egui::Ui) {
                 if ribbon::busy(app)
                     && let Some(reason) = unavailable
                 {
-                    ui.small(reason);
+                    ui.small(solidcraft_display_units::shown(reason));
                 }
             });
         });

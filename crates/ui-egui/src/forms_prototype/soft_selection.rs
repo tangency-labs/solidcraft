@@ -53,7 +53,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             refresh(app)
         }
         if let Some((_, Err(error))) = &app.forms_prototype.soft.cached {
-            ui.colored_label(Tokens::get().warning, error);
+            ui.colored_label(Tokens::get().warning, solidcraft_display_units::shown(error));
         }
     });
 }

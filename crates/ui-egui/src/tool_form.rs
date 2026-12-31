@@ -220,8 +220,9 @@ fn show(
             offer_variable(ui, value);
             enter
         }
-        Element::Text { label, value, placeholder, changed } => {
-            let (entered, edited) = kit::text_row(ui, label, value, placeholder);
+        Element::Text { label, value, placeholder, number, changed } => {
+            let row = if number { kit::value_text_row } else { kit::text_row };
+            let (entered, edited) = row(ui, label, value, placeholder);
             if let Some(changed) = changed {
                 *changed = edited;
             }

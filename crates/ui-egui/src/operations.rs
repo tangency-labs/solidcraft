@@ -865,7 +865,7 @@ fn paint_row(ui: &egui::Ui, painter: &egui::Painter, t: &Tokens, row: &Row, alph
     // Over the row (the X's own tip wins over its corner), opening beside the panel so no row is
     // covered: why a failed row failed, else the steps of a batch still to come.
     let tip = match &row.ended {
-        Some(Outcome::Failed(why)) => Some(why.clone()),
+        Some(Outcome::Failed(why)) => Some(solidcraft_display_units::shown(why).into_owned()),
         _ if row.next.is_empty() => None,
         _ => Some(row.next.iter().map(|(n, name)| numbered(*n, name)).collect::<Vec<_>>().join("\n")),
     };
@@ -997,7 +997,7 @@ pub fn control(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
         .map(|f| {
             let mut v = json!({"key": f.key, "label": f.label, "outcome": f.outcome.id(), "ms_ago": (now - f.at).max(0.0).round()});
             if let Outcome::Failed(why) = &f.outcome {
-                v["error"] = json!(why);
+                v["error"] = json!(solidcraft_display_units::unshown(why));
             }
             v
         })

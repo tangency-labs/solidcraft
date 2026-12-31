@@ -587,6 +587,16 @@ pub fn text_field(ui: &mut Ui, value: &mut String, hint: &str) -> (bool, bool) {
     (enter, changed)
 }
 
+/// [`text_field`] for a value that takes no expression: a typed or pasted minus sign becomes the `-`
+/// its reader knows, and that `-` is painted as a minus sign. Returns (Enter, response).
+/// Tokens: `same as field`.
+pub fn value_text_field(ui: &mut Ui, value: &mut String, hint: &str) -> (bool, Response) {
+    let font = egui::FontId::monospace(Tokens::get().font_label);
+    let (enter, _, response) =
+        editor_with(ui, value, hint, false, Some(font), 0.0, |ui, edit| ui.add_sized(vec2(dimension(ui.available_width()), row_height()), edit));
+    (enter, response)
+}
+
 /// A date's text field with a month calendar ([`crate::calendar`]) that opens under it when it is
 /// clicked: the date can be typed or picked. `selected` is the date the text reads, if any; the
 /// calendar opens on its month, or on `today`'s. Returns the day picked this frame, for the caller to
@@ -635,6 +645,13 @@ pub fn focused_field(ui: &mut Ui, value: &mut String) -> bool {
 /// accepted Enter. Tokens: `same as field`.
 pub fn focused_text_field(ui: &mut Ui, value: &mut String, hint: &str) -> bool {
     let (enter, _, response) = editor(ui, value, hint, false);
+    crate::hold_focus(&response);
+    enter
+}
+
+/// [`value_text_field`] that takes the keyboard as [`focused_text_field`] does.
+pub fn focused_value_text_field(ui: &mut Ui, value: &mut String, hint: &str) -> bool {
+    let (enter, response) = value_text_field(ui, value, hint);
     crate::hold_focus(&response);
     enter
 }
@@ -2955,8 +2972,8 @@ pub(crate) fn slider_with_clamping<T: egui::emath::Numeric>(
                 .custom_formatter(move |v, _| {
                     let text = super::number_text(&(options.format)(v));
                     text_now.borrow_mut().clone_from(&text);
-                    // As in `add_number`: `-` while the value box has the keyboard, a real minus sign
-                    // otherwise. egui gives the box an id of its own, so it is known by its place.
+                    // As in `add_number`: the text is edited with `-`, and at rest it has a real minus
+                    // sign. egui gives the box an id of its own, so it is known by its place.
                     let editing = format_ctx
                         .memory(|memory| memory.focused())
                         .and_then(|id| format_ctx.read_response(id))
@@ -3001,7 +3018,7 @@ pub(crate) fn slider_with_clamping<T: egui::emath::Numeric>(
             widget = widget.integer();
         }
         let layer = ui.layer_id();
-        let paint_start = ui.ctx().graphics(|graphics| graphics.get(layer).map_or(egui::layers::ShapeIdx(0), |list| list.next_idx()));
+        let paint_start = super::next_shape(ui);
         let response = ui.add(widget);
         if !response.has_focus() {
             ui.data_mut(|data| data.remove::<bool>(edited));
@@ -3010,6 +3027,8 @@ pub(crate) fn slider_with_clamping<T: egui::emath::Numeric>(
         if options.show_value {
             let rect = egui::Rect::from_min_max(slider.right_top(), response.rect.max);
             ui.data_mut(|data| data.insert_temp(value_box, rect));
+            // The whole widget's response carries the box's id while the box has the keyboard.
+            super::paint_minus(ui, response.id, paint_start);
         }
         // egui 0.36.2 paints the rail, then the circular handle, then the value editor.
         // Suppress only a positively identified pair added by this widget. A backing

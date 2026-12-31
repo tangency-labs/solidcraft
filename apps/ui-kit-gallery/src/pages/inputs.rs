@@ -466,11 +466,24 @@ pub const ROWS: Page = Page {
     id: "rows",
     title: "Form rows",
     group: Group::Inputs,
-    items: &["row", "text_row", "hint_row", "checked_row", "choice_row", "count_row", "value_pair", "settings_form", "caption", "warning_caption"],
+    items: &[
+        "row",
+        "text_row",
+        "value_text_row",
+        "hint_row",
+        "checked_row",
+        "choice_row",
+        "count_row",
+        "value_pair",
+        "settings_form",
+        "caption",
+        "warning_caption",
+    ],
     what: "A label in the form's label column and a control beside it. Every dialog is built from rows, so labels line up and the keyboard moves through them in order.",
     usage: r#"
 ui_kit::row(ui, "Depth", |ui| ui_kit::length_field(ui, &mut depth, "mm", 2));
 ui_kit::text_row(ui, "Name", &mut name, "Body1");
+ui_kit::value_text_row(ui, "Offset", &mut offset, "mm");
 let (changed, response) = ui_kit::checked_row(ui, "Name", &mut name, "Required", warning);
 ui_kit::value_pair(ui, "Position", [&mut x, &mut y], ["X", "Y"], None);
 ui_kit::caption(ui, "Depth", "Measured from the sketch plane");
@@ -483,6 +496,7 @@ ui_kit::caption(ui, "Depth", "Measured from the sketch plane");
     demo: |ui, d| {
         state(ui, "Rows", |ui| {
             ui_kit::text_row(ui, "Name", &mut d.text, "Body1");
+            ui_kit::value_text_row(ui, "Offset", &mut d.offset, "mm");
             ui_kit::hint_row(ui, "Tag", &mut d.empty, "Optional");
             ui_kit::row(ui, "Depth", |ui| ui_kit::length_field(ui, &mut d.length, "mm", 2));
             ui_kit::caption(ui, "Depth", "Measured from the sketch plane");

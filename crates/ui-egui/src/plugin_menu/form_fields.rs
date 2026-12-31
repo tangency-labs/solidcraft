@@ -114,7 +114,7 @@ pub(super) fn describe_field(
                 (_, None) => hint.to_owned(),
             };
             let mut changed = false;
-            show(host, &target, field, Row::tracked_text(&id, &label, text, &hint, &mut changed));
+            show(host, &target, field, Row::tracked_value_text(&id, &label, text, &hint, &mut changed));
             changed
         }
         (Kind::Boolean, Input::Boolean(value)) => {

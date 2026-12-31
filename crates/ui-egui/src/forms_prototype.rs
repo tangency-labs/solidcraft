@@ -648,7 +648,7 @@ pub(crate) fn repair_prompt(app: &mut SolveApp, ctx: &egui::Context) {
                     ui.label(tr!(app, "forms.prototype.previewing"));
                 });
             }
-            ui.add(egui::Label::new(egui::RichText::new(&error).color(Tokens::get().error)).wrap());
+            ui.add(egui::Label::new(egui::RichText::new(solidcraft_display_units::shown(&error)).color(Tokens::get().error)).wrap());
         });
     if action == crate::ui_kit::Action::Ok {
         start_repair_entry(app, ctx, feature);

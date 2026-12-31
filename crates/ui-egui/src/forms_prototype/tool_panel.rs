@@ -1084,7 +1084,7 @@ fn show_body(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
     // An empty error shows no message (Add face before its third point); Apply waits because nothing is desired.
     let errors = [state.error.as_ref(), app.forms_prototype.live.error.as_ref(), app.forms_prototype.context.error.as_ref()];
     if let Some(error) = errors.into_iter().flatten().find(|error| !error.is_empty()) {
-        ui.add(egui::Label::new(egui::RichText::new(error).color(Tokens::get().error)).wrap());
+        ui.add(egui::Label::new(egui::RichText::new(solidcraft_display_units::shown(error)).color(Tokens::get().error)).wrap());
     }
 }
 fn opening_choices(openings: &[Vec<usize>]) -> Vec<String> {

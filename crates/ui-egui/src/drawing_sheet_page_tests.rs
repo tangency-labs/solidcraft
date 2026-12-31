@@ -1721,6 +1721,22 @@ fn the_selected_object_shows_its_options_and_a_dimensions_apply() {
     assert_eq!(h.app.session.undo.len(), undo + 1, "in one undo step");
     assert!(crate::drawing_workspace::inspector_visible(&h.app), "Apply keeps the panel");
 
+    // A negative offset has a real minus sign in its field, while it is typed and after Apply. The
+    // field and the design keep the number that was typed (#40332).
+    let field = h.widget(&format!("{} mm", offset * 2.0)).expect("the Offset field");
+    let shows = |h: &mut Harness, text: &str| crate::test_support::painted_texts(h).iter().any(|painted| painted == text);
+    h.step(&json!({"click": field})).unwrap();
+    h.step(&json!({"key": "A", "cmd": true})).unwrap();
+    h.step(&json!({"text": "-12.5"})).unwrap();
+    h.frames(2);
+    assert!(shows(&mut h, "−12.5"), "while it is typed");
+    let apply = h.widget("Apply").unwrap();
+    h.step(&json!({"click": apply})).unwrap();
+    h.frames(4);
+    assert!(shows(&mut h, "−12.5 mm"), "after Apply");
+    assert!(h.widget("-12.5 mm").is_some(), "the field holds the hyphen");
+    assert_eq!(read(&mut h)["record"]["offset_mm"].as_f64(), Some(-12.5));
+
     // One Esc, as in a sketch: the selection goes, and its options with it.
     h.step(&json!({"click": screen(300.0, 250.0)})).unwrap();
     h.step(&json!({"key": "Escape"})).unwrap();

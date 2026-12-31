@@ -224,7 +224,7 @@ fn more_options(app: &mut SolveApp, ui: &mut egui::Ui, profile: bool, pipe: bool
 fn repair_settings(app: &mut SolveApp, ui: &mut egui::Ui) {
     ui.add(egui::Label::new(tr!(app, "forms.repair.retained")).wrap());
     if let Some(error) = app.session.forms_prototype.as_ref().and_then(|form| form.repair.as_ref()) {
-        ui.add(egui::Label::new(egui::RichText::new(error).color(Tokens::get().error)).wrap());
+        ui.add(egui::Label::new(egui::RichText::new(solidcraft_display_units::shown(error)).color(Tokens::get().error)).wrap());
     }
     let mode =
         if app.session.forms_prototype.as_ref().is_some_and(|f| f.profile.is_some()) { tool_panel::Mode::Surface } else { tool_panel::Mode::Match };

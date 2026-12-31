@@ -15,7 +15,13 @@ fn run(name: &str) {
     if let Err(e) = h.run(&steps) {
         panic!("{name}: {e}");
     }
+    let listed = HYPHENS.iter().filter(|(scenario, ..)| *scenario == name).map(|(_, text, _)| (*text).to_owned()).collect();
+    assert_eq!(h.hyphens, listed, "{name}: left, the texts painted with `-` for a minus (see display_units::shown); right, the ones HYPHENS lists");
 }
+
+/// The texts that keep a `-` where a negative number would have a real minus sign: the scenario
+/// that paints it, the text, and why. One that is no longer painted fails its scenario, too.
+const HYPHENS: &[(&str, &str, &str)] = &[];
 
 include!(concat!(env!("OUT_DIR"), "/scenario_tests.rs"));
 

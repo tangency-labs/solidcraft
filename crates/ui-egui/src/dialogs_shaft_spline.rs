@@ -1554,7 +1554,10 @@ fn caption(doc: &Document, p: &SplinePreview, view: View) -> String {
     match (view, &p.master) {
         (View::Master, Some(m)) => {
             let id = if m.form == MasterSplineParam::ToothOut { "shaft_spline.caption_tooth_out" } else { "shaft_spline.caption_wide_tooth" };
-            format(id, &[("angle", &plain(m.angle, 3)), ("turn", &plain(m.turn, 3))])
+            format(
+                id,
+                &[("angle", &solidcraft_display_units::shown(&plain(m.angle, 3))), ("turn", &solidcraft_display_units::shown(&plain(m.turn, 3)))],
+            )
         }
         (View::Teeth, _) => tr!("shaft_spline.caption_teeth", side = &mm(n.side_clearance_each), tip = &mm(n.tip_gap)),
         _ => {

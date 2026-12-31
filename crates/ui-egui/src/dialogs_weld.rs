@@ -958,9 +958,10 @@ pub(crate) fn tell_news(app: &mut SolveApp) {
         match news {
             WeldNews::Placed(weld) => app.set_localized_status(format!("{weld} is still being calculated. It finishes in the background."), false),
             WeldNews::Ready(weld) => app.set_localized_status(format!("{weld} is ready."), false),
-            WeldNews::Failed(weld, why) => {
-                app.set_localized_status_sticky(format!("{weld} has no bead: {why}. Edit it or delete it in the Welds folder."))
-            }
+            WeldNews::Failed(weld, why) => app.set_localized_status_sticky(format!(
+                "{weld} has no bead: {why}. Edit it or delete it in the Welds folder.",
+                why = solidcraft_display_units::shown(&why)
+            )),
         }
     }
 }
@@ -2246,7 +2247,7 @@ pub(crate) fn rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl crate::di
         // what the user is told about the bead drawn: a size made smaller to fit, say
         for (k, note) in state.notes.iter().enumerate() {
             let id = format!("weld_note_{k}");
-            host.show([crate::tool_form::Field::hint(&id, note)]);
+            host.show([crate::tool_form::Field::hint(&id, &solidcraft_display_units::shown(note))]);
         }
         let requested = crate::weld_panel::show_body(host, &mut state.panel);
         event(app, d, requested);
@@ -2336,7 +2337,7 @@ pub(crate) fn built_notices(app: &SolveApp, id: Option<u64>) -> Vec<WeldNotice> 
                 "joints_lost" => {
                     let why = told.words.iter().find(|(n, _)| *n == "why").map(|(_, w)| w.as_str())?;
                     let count = format!("{:.0}", value("count")?);
-                    let text = tr!(app, "ui.weld.notice.joints_lost", count = &count, why = why);
+                    let text = tr!(app, "ui.weld.notice.joints_lost", count = &count, why = &solidcraft_display_units::shown(why));
                     Some(WeldNotice { kind: NoticeKind::Warn, message: "ui.weld.notice.joints_lost", text: Some(text), action: None })
                 }
                 "concavity_past_standard" => {

@@ -125,7 +125,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             let label = tr!(app, "forms.translation_snap.increment").to_owned();
             crate::ui_kit::expr_row(ui, &label, &mut app.forms_prototype.translation_snap.increment);
             if let Err(error) = step(app) {
-                ui.colored_label(Tokens::get().warning, error);
+                ui.colored_label(Tokens::get().warning, solidcraft_display_units::shown(&error));
             }
         }
     });
@@ -141,7 +141,7 @@ pub(super) fn show_scale(app: &mut SolveApp, ui: &mut egui::Ui) {
             let label = tr!(app, "forms.scale_snap.increment").to_owned();
             crate::ui_kit::expr_row(ui, &label, &mut app.forms_prototype.translation_snap.scale_increment);
             if let Err(error) = scale_step(app) {
-                ui.colored_label(Tokens::get().warning, error);
+                ui.colored_label(Tokens::get().warning, solidcraft_display_units::shown(&error));
             }
         }
     });

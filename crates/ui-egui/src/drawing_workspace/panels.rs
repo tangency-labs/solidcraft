@@ -1,4 +1,5 @@
 use serde_json::{Value, json};
+use solidcraft_display_units::Signed;
 use solidcraft_engine::doc::drawing::view::{MAX_VIEW_NAME_BYTES, SetBy, ViewKind};
 use solidcraft_engine::doc::drawing::{
     Drawing, MAX_DPI, MAX_NAME_BYTES, MIN_DPI, Sheet,
@@ -882,7 +883,7 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
             );
         });
         ui_kit::section_heading(ui, tr!("ui.drawing_panel.layout"));
-        ui_kit::text_row(ui, tr!("ui.drawing_panel.offset"), &mut edit.offset, "mm");
+        ui_kit::value_text_row(ui, tr!("ui.drawing_panel.offset"), &mut edit.offset, "mm");
         if reading.is_some() {
             let readings = [tr!("ui.drawing_panel.reading_projected"), tr!("ui.drawing_panel.reading_true")];
             ui_kit::choice_row(ui, tr!("ui.drawing_panel.reading"), "drawing:dimension:reading", &mut edit.reading, &readings);
@@ -919,12 +920,12 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
                 ui_kit::choice_row(ui, tr!("ui.drawing_panel.tolerance"), "drawing:dimension:tolerance", &mut fields.choice, &kinds);
                 match fields.choice {
                     1 => {
-                        ui_kit::text_row(ui, tr!("ui.drawing_panel.tolerance_plus"), &mut fields.first, suffix);
-                        ui_kit::text_row(ui, tr!("ui.drawing_panel.tolerance_minus"), &mut fields.second, suffix);
+                        ui_kit::value_text_row(ui, tr!("ui.drawing_panel.tolerance_plus"), &mut fields.first, suffix);
+                        ui_kit::value_text_row(ui, tr!("ui.drawing_panel.tolerance_minus"), &mut fields.second, suffix);
                     }
                     2 => {
-                        ui_kit::text_row(ui, tr!("ui.drawing_panel.tolerance_upper"), &mut fields.first, suffix);
-                        ui_kit::text_row(ui, tr!("ui.drawing_panel.tolerance_lower"), &mut fields.second, suffix);
+                        ui_kit::value_text_row(ui, tr!("ui.drawing_panel.tolerance_upper"), &mut fields.first, suffix);
+                        ui_kit::value_text_row(ui, tr!("ui.drawing_panel.tolerance_lower"), &mut fields.second, suffix);
                     }
                     3 => {
                         ui_kit::text_row(ui, tr!("ui.drawing_panel.tolerance_fit"), &mut fields.first, "H7");
@@ -1018,7 +1019,7 @@ fn dimension(ui: &mut egui::Ui, drawing: Option<&Drawing>, sheet: Option<u64>, s
         ui_kit::section_heading(ui, tr!("ui.drawing_panel.references"));
         caption(ui, "ui.drawing_panel.pick_references");
         ui_kit::section_heading(ui, tr!("ui.drawing_panel.layout"));
-        text(ui, tr!("ui.drawing_panel.offset"), &format!("{} mm", selected.map_or(0.0, |item| item.offset_mm)));
+        text(ui, tr!("ui.drawing_panel.offset"), &format!("{} mm", Signed(selected.map_or(0.0, |item| item.offset_mm))));
         let decimals = [tr!("ui.drawing_panel.default"), "0", "1", "2", "3", "4", "5", "6"];
         let precision = selected.map_or(0, |item| usize::from(item.decimals).saturating_add(1).min(decimals.len() - 1));
         choice(ui, tr!("ui.drawing_panel.decimals"), precision, &decimals);
@@ -1034,7 +1035,7 @@ fn dimension(ui: &mut egui::Ui, drawing: Option<&Drawing>, sheet: Option<u64>, s
             if let Some(value) = item.override_text.as_deref() {
                 ui.label(format!("{value} · {}", tr!("ui.drawing_panel.overridden")));
             } else if let Some(value) = item.last_good {
-                ui.label(format!("{value:.precision$}", precision = usize::from(item.decimals)));
+                ui.label(format!("{:.precision$}", Signed(value), precision = usize::from(item.decimals)));
             }
         }
     }

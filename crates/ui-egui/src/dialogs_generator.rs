@@ -176,7 +176,7 @@ pub fn rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Gen) -> bool {
                         }
                     }
                     None => {
-                        host.show([Field::value(&format!("generator_field_{name}"), name, &shown(value))]);
+                        host.show([Field::value(&format!("generator_field_{name}"), name, &solidcraft_display_units::shown(&shown(value)))]);
                     }
                 }
             }
@@ -191,7 +191,12 @@ pub fn rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Gen) -> bool {
                 host.show([Field::value("generator_configuration", tr!(app, "ui.generator.configuration"), row)]);
             }
             if !r.parameters.is_empty() {
-                let line = r.parameters.iter().map(|(n, v)| format!("{n} = {v}")).collect::<Vec<_>>().join(", ");
+                let line = r
+                    .parameters
+                    .iter()
+                    .map(|(n, v)| format!("{n} = {}", solidcraft_display_units::shown(&v.to_string())))
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 host.show([Field::value("generator_parameters", tr!(app, "ui.generator.parameters"), &line)]);
             }
             if let Some(d) = &r.description {

@@ -266,7 +266,7 @@ impl BreakPreview {
         };
         ui.colored_label(t.accent, tr(hint));
         if let Some(error) = &self.error {
-            ui.colored_label(t.error, error);
+            ui.colored_label(t.error, solidcraft_display_units::shown(error));
         }
         ui.label(tr("Parallel breaks only. Line angle is locked while breaks exist. Holes in this fixture are sampled polylines."));
         let (response, painter) = ui.allocate_painter(ui.available_size().max(vec2(100.0, 180.0)), Sense::click());

@@ -260,6 +260,8 @@ rules. Its compass is 110 pt; the 48 pt Shots strip clears the docks by 8 pt.
 - `expr_row`, `hint_row`, `text_row` and `choice_row` compose `row` with the existing
   expression, hinted expression, plain text and dropdown controls. They preserve row order,
   labels, focus IDs and completion; callers keep Enter/change ownership and explicit dropdown IDs.
+  `value_text_row` (`value_text_field` in a row of its own) is `text_row` for a text that is a
+  number, an expression or a list of them: it shows a real minus sign and keeps the typed `-`.
   `count_row` composes `row` with `count_field` for pattern quantities. `action_row` composes `row`
   (empty label column) with `button_at` across the control column, for a one-shot action in a
   card (its text from the catalog); it returns clicked and publishes `dialog:action:{key}`. `checked_row` is

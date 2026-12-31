@@ -111,7 +111,7 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
             }
         }
         if let Some(error) = &state.error {
-            ui.label(error);
+            ui.label(solidcraft_display_units::shown(error));
         }
     });
     if let Some((method, request)) = command {

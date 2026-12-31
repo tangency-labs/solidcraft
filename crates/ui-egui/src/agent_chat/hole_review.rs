@@ -79,7 +79,7 @@ impl Review {
         let mut row = |label: &str, key: &str, value: &mut String, hint: &str| {
             ui.push_id(key, |ui| {
                 ui_kit::row(ui, label, |ui| {
-                    let (_, response) = ui_kit::text_field_reserving(ui, value, hint, 0.0);
+                    let (_, response) = ui_kit::value_text_field(ui, value, hint);
                     solidcraft_ui_registry::publish_handle(&format!("agent_chat:hole_review:{key}"), response.rect.center());
                 });
             });

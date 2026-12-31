@@ -1164,13 +1164,13 @@ pub fn rows(
             }
             fields.push(Field::choice("equation_form", "Form", form, &EQUATION_FORMS));
             if parametric {
-                fields.push(Field::text("parametric_x", "x(t)", x, ""));
-                fields.push(Field::text("parametric_y", "y(t)", y, ""));
+                fields.push(Field::value_text("parametric_x", "x(t)", x, ""));
+                fields.push(Field::value_text("parametric_y", "y(t)", y, ""));
                 if *three_d {
-                    fields.push(Field::text("parametric_z", "z(t)", z, ""));
+                    fields.push(Field::value_text("parametric_z", "z(t)", z, ""));
                 }
             } else {
-                fields.push(Field::text("explicit_y", "y(x)", explicit_y, ""));
+                fields.push(Field::value_text("explicit_y", "y(x)", explicit_y, ""));
             }
             fields.extend([
                 Field::expr(start_id, "Start", start, ""),

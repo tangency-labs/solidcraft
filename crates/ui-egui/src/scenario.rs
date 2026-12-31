@@ -188,6 +188,9 @@ pub struct Harness {
     repaint_delay: std::time::Duration,
     /// The last frame's painted shapes.
     pub shapes: Vec<egui::epaint::ClippedShape>,
+    /// Every text painted so far with a `-` where people read a real minus sign
+    /// ([`solidcraft_display_units::shown`] would change it). A scenario fails on one (#40332).
+    pub hyphens: std::collections::BTreeSet<String>,
     /// The last frame's `raw.events` as seen inside the pass before `end_pass` clears them.
     pub last_raw_events: Vec<egui::Event>,
     /// Every texture the frames have uploaded (the font atlas, icons), for [`Harness::picture`].
@@ -265,6 +268,7 @@ impl Harness {
             #[cfg(test)]
             repaint_delay: std::time::Duration::MAX,
             shapes: Vec::new(),
+            hyphens: Default::default(),
             last_raw_events: Vec::new(),
             #[cfg(test)]
             textures: std::collections::HashMap::new(),
@@ -401,6 +405,18 @@ impl Harness {
             self.repaint_delay = out.viewport_output.get(&egui::ViewportId::ROOT).map_or(std::time::Duration::MAX, |v| v.repaint_delay);
         }
         self.shapes = out.shapes;
+        self.note_hyphens();
+    }
+
+    /// Keeps the texts of the last frame that show a negative number with a `-` in [`Self::hyphens`].
+    fn note_hyphens(&mut self) {
+        let hyphens = &mut self.hyphens;
+        crate::ui_kit::type_face::any_text_in(&self.shapes, &mut |text| {
+            if matches!(solidcraft_display_units::shown(text), std::borrow::Cow::Owned(shown) if shown != text) {
+                hyphens.insert(text.to_owned());
+            }
+            false
+        });
     }
 
     /// The last frame as a picture of the whole window, drawn on the CPU: the rect egui laid it

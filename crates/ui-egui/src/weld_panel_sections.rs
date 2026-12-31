@@ -672,8 +672,8 @@ fn length(host: &mut impl ToolBody, state: &mut WeldPanelState) {
             render(
                 sink,
                 [
-                    Field::text("extent_start", &start_label, &mut state.extent_start, "0"),
-                    Field::text("extent_length", &length_label, &mut state.extent_length, &length_hint),
+                    Field::value_text("extent_start", &start_label, &mut state.extent_start, "0"),
+                    Field::value_text("extent_length", &length_label, &mut state.extent_length, &length_hint),
                     Field::hint(
                         "extent_hint",
                         "The path starts at the joint's end the weld keeps as its start. A length past the path's end stops there.",
@@ -701,8 +701,8 @@ fn length(host: &mut impl ToolBody, state: &mut WeldPanelState) {
             render(
                 sink,
                 [
-                    Field::text("span_length", &weld_label, &mut state.span_length, &length_hint),
-                    Field::text(key, label, text, &gap_hint),
+                    Field::value_text("span_length", &weld_label, &mut state.span_length, &length_hint),
+                    Field::value_text(key, label, text, &gap_hint),
                     Field::text("span_count", "Count (empty: as many as fit)", &mut state.span_count, ""),
                 ],
             );

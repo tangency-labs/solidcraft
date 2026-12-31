@@ -110,7 +110,7 @@ pub(super) fn show_status(app: &SolveApp, ui: &mut egui::Ui) {
         });
     }
     if let Some(Err(error)) = ready(app) {
-        ui.add(egui::Label::new(egui::RichText::new(error).color(Tokens::get().warning)).wrap());
+        ui.add(egui::Label::new(egui::RichText::new(solidcraft_display_units::shown(error)).color(Tokens::get().warning)).wrap());
     }
 }
 pub(super) fn ready(app: &SolveApp) -> Option<Result<&[Curve], &str>> {

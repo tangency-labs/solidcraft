@@ -6,6 +6,15 @@ use solidcraft_engine::Sel;
 // The generic frame and event helpers are the kit's; SolidCraft's tests use them under these names.
 pub(crate) use crate::ui_kit::test_support::{each_shape, key, pointer, raw_frame as frame, text_shapes};
 
+/// Every text the window paints in one more frame.
+pub(crate) fn painted_texts(h: &mut Harness) -> Vec<String> {
+    let output = h.ctx.run_ui(egui::RawInput { screen_rect: Some(h.ctx.content_rect()), focused: true, ..Default::default() }, |ui| {
+        h.app.logic(ui.ctx());
+        h.app.ui(ui);
+    });
+    text_shapes(&output).map(|t| t.galley.text().to_string()).collect()
+}
+
 /// What SolidCraft installs into the shared crates before its first frame: its catalogs, its
 /// icons, its tab table, its navigation slots and its built-in themes. A test that reads theme files or draws icons without an app or a
 /// test context ([`crate::fonts::test_context`]) calls it first.

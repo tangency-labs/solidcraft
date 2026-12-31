@@ -5,6 +5,7 @@ use super::{
 };
 use crate::BackingTooltipExt as _;
 use egui::{Response, RichText, Ui, vec2};
+use solidcraft_display_units::{shown, unshown};
 use solidcraft_theme::Tokens;
 
 pub(super) const FORM: &str = "sc_dense_form";
@@ -265,7 +266,8 @@ pub enum StatusTone {
 }
 
 /// Full-width, wrapping status or refusal text. Place directly in the form, outside a `row`:
-/// rows clip their controls to one line. Tokens: `font_label, text_dim, warning, error`.
+/// rows clip their controls to one line. Its negative numbers have a real minus sign.
+/// Tokens: `font_label, text_dim, warning, error`.
 pub fn status_line(ui: &mut Ui, text: &str, tone: StatusTone) -> Response {
     let t = Tokens::get();
     let ink = match tone {
@@ -273,7 +275,7 @@ pub fn status_line(ui: &mut Ui, text: &str, tone: StatusTone) -> Response {
         StatusTone::Warning => t.warning,
         StatusTone::Error => t.error,
     };
-    let response = ui.add(egui::Label::new(RichText::new(solidcraft_ui_text::tr_label(text)).size(t.font_label).color(ink)).wrap());
+    let response = ui.add(egui::Label::new(RichText::new(shown(solidcraft_ui_text::tr_label(text))).size(t.font_label).color(ink)).wrap());
     solidcraft_ui_registry::publish_rect(&format!("dialog:status:{text}"), response.rect);
     response
 }
@@ -372,6 +374,14 @@ pub fn checked_row(ui: &mut Ui, label: &str, value: &mut String, hint: &str, war
 /// Plain text row; the caller retains Enter/change ownership. Tokens: `row, text_field`.
 pub fn text_row(ui: &mut Ui, label: &str, value: &mut String, hint: &str) -> (bool, bool) {
     row(ui, label, |ui| super::text_field(ui, value, hint))
+}
+
+/// [`text_row`] for a value that takes no expression ([`super::value_text_field`]). Tokens: `row, text_field`.
+pub fn value_text_row(ui: &mut Ui, label: &str, value: &mut String, hint: &str) -> (bool, bool) {
+    row(ui, label, |ui| {
+        let (enter, response) = super::value_text_field(ui, value, hint);
+        (enter, response.changed())
+    })
 }
 
 /// Labelled [`super::date_field`]: a date typed, or picked from the calendar under it. Returns the
@@ -531,7 +541,7 @@ pub fn caption(ui: &mut Ui, aligned_to: &str, text: &str) {
 /// [`caption`] in the warning colour, for what is wrong with the row's value (a value the
 /// operation would refuse). Tokens: `caption tokens, warning`.
 pub fn warning_caption(ui: &mut Ui, aligned_to: &str, text: &str) {
-    caption_in(ui, aligned_to, text, Tokens::get().warning);
+    caption_in(ui, aligned_to, &shown(text), Tokens::get().warning);
 }
 
 fn caption_in(ui: &mut Ui, aligned_to: &str, text: &str, color: egui::Color32) {
@@ -1296,7 +1306,7 @@ pub fn copy_cell(ui: &mut Ui, value: &str, name: &str, mono: bool, hint: &str) -
     }
     let copied = response.clicked();
     if copied {
-        ui.ctx().copy_text(solidcraft_display_units::unshown(value).into_owned());
+        ui.ctx().copy_text(unshown(value).into_owned());
     }
     copied
 }
@@ -1318,6 +1328,9 @@ fn text_impl(ui: &mut Ui, text: &str, style: Text<'_>, hover_tooltip: CellToolti
             super::settings_search::reveal(ui);
         }
     }
+    // A message may come from the engine, which writes `-`.
+    let message = matches!(style, Text::Error(_) | Text::Report(..) | Text::SuccessReport(_)).then(|| shown(text));
+    let text = message.as_deref().unwrap_or(text);
     let t = Tokens::get();
     let fixed = matches!(style, Text::Cell | Text::NameCell(_) | Text::SelectedNameCell | Text::MonoCell | Text::Value(_, _));
     let ink = match style {

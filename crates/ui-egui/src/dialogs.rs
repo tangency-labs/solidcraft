@@ -7450,7 +7450,7 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
                 }
             }
             if copy {
-                ui.ctx().copy_text(error.clone());
+                ui.ctx().copy_text(solidcraft_display_units::unshown(&error).into_owned());
             }
             if report {
                 crate::issue_report::begin(app, ctx, Some(d), Some(&error));

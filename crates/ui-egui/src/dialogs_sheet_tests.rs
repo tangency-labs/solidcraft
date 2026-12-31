@@ -1,4 +1,4 @@
-use crate::test_support::run_all;
+use crate::test_support::{painted_texts, run_all};
 use serde_json::json;
 use solidcraft_engine::Session;
 
@@ -496,15 +496,6 @@ fn flat_panel_with_profile_file(profile: &str) -> crate::scenario::Harness {
     h.frames(4);
     h.step(&json!({"choose_file": "example-laser.json"})).unwrap();
     h
-}
-
-/// Everything the Flat Pattern panel paints in one more frame.
-fn painted_texts(h: &mut crate::scenario::Harness) -> Vec<String> {
-    let output = h.ctx.run_ui(egui::RawInput { screen_rect: Some(h.ctx.content_rect()), focused: true, ..Default::default() }, |ui| {
-        h.app.logic(ui.ctx());
-        h.app.ui(ui);
-    });
-    crate::test_support::text_shapes(&output).map(|t| t.galley.text().to_string()).collect()
 }
 
 /// The one DXF the panel's Export DXF… wrote into the scenario's folder.

@@ -214,7 +214,7 @@ pub(super) fn passes(host: &mut impl ToolBody, state: &mut WeldPanelState) {
             sink,
             [
                 Field::hint("passes_standard", &standard),
-                Field::text("pass_height", "Pass height", &mut state.pass_height, &placeholder),
+                Field::value_text("pass_height", "Pass height", &mut state.pass_height, &placeholder),
                 Field::choice("passes_vertical", "Layers", &mut state.passes_vertical, &["Stacked (horizontal)", "Side by side (vertical)"]),
                 Field::toggle("passes", "Set the passes", &mut state.passes_shown),
             ],

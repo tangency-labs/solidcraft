@@ -63,7 +63,7 @@ pub(crate) fn placing(app: &mut SolveApp, ctx: &egui::Context, rows: Rows<'_>) -
         let line = if refused { "drawing:center_line:refused" } else { "drawing:center_line:result" };
         body.fields(vec![
             Field::control("drawing:center_line:holes", holes_pick),
-            Field::hint(line, result),
+            Field::hint(line, &solidcraft_display_units::shown(result)),
             Field::expr("drawing:center_line:overshoot", tr!("ui.drawing_centre_line_tool.overshoot"), overshoot, "2 mm"),
         ]);
     })

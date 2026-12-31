@@ -48,8 +48,9 @@ pub(crate) fn number_text(formatted: &str) -> String {
 /// field and leaving it, or typing the shown text back, set 9.99998 mm and reported a change.
 /// Text that is still what the field showed when it took the keyboard keeps the exact value.
 ///
-/// At rest the number has a real minus sign. While the field has the keyboard its text is the one
-/// that is typed, copied and read back, with `-`: egui's DragValue paints that text as it is.
+/// The number is painted with a real minus sign, also while the field has the keyboard
+/// ([`paint_minus`]). The text it is edited as is the one that is typed, copied and read back, with
+/// `-`.
 pub(crate) fn add_number<'a>(
     ui: &mut egui::Ui,
     drag: egui::DragValue<'a>,
@@ -86,7 +87,9 @@ pub(crate) fn add_number<'a>(
                 None => parse(text),
             }
         });
+    let from = next_shape(ui);
     let response = ui.add(drag);
+    paint_minus(ui, id, from);
     note_value_focus(ui.ctx(), &response);
     let (pass, focus) = (ui.ctx().cumulative_pass_nr(), ui.memory(|memory| memory.has_focus(id)));
     ui.data_mut(|data| {
@@ -131,6 +134,95 @@ pub(crate) fn value_galley(ui: &egui::Ui, text: &str, font: &egui::FontId, wrap:
         section.format.line_height = Some(line);
     }
     ui.fonts_mut(|fonts| fonts.layout_job(job))
+}
+
+/// Where the next shape painted in `ui` goes, for [`paint_minus`].
+pub(crate) fn next_shape(ui: &egui::Ui) -> egui::layers::ShapeIdx {
+    ui.ctx().graphics(|graphics| graphics.get(ui.layer_id()).map_or(egui::layers::ShapeIdx(0), |list| list.next_idx()))
+}
+
+/// Paints the text of the number field `id`, drawn since `from`, with a real minus sign while it is
+/// edited, in the frame that ends the edit as well. egui's DragValue takes no layouter, so this swaps
+/// the text it painted for the one people read ([`shown`]), in the same style and with the same
+/// selection. What is typed, copied, undone and read back is still the `-` of the field.
+pub(crate) fn paint_minus(ui: &egui::Ui, id: egui::Id, from: egui::layers::ShapeIdx) {
+    let layer = ui.layer_id();
+    let mut found = None;
+    ui.ctx().graphics_mut(|graphics| {
+        let Some(list) = graphics.get_mut(layer) else { return };
+        for at in (from.0..list.next_idx().0).map(egui::layers::ShapeIdx) {
+            list.mutate_shape(at, |entry| {
+                if let egui::Shape::Text(text) = &entry.shape
+                    && shown(text.galley.text()) != text.galley.text()
+                {
+                    found = Some((at, Arc::clone(&text.galley)));
+                }
+            });
+        }
+    });
+    let Some((at, typed)) = found else { return };
+    let Some(mut read) = minus_galley(ui, &typed) else { return };
+    let edited = ui.memory(|memory| memory.has_focus(id)).then(|| egui::TextEdit::load_state(ui.ctx(), id)).flatten();
+    let range = edited.and_then(|state| state.cursor.range(&read));
+    if let Some(range) = range {
+        egui::text_selection::visuals::paint_text_selection(&mut read, ui.visuals(), &range, None);
+    }
+    // Centred text would move by half of what a wider sign adds: the end stays where it is.
+    let moved = typed.pos_from_cursor(typed.end()).min - read.pos_from_cursor(read.end()).min;
+    // The cursor before a wider sign belongs at the left end of that sign.
+    let caret = range.map(|range| {
+        let place = |galley: &egui::Galley| galley.pos_from_cursor(range.primary).min;
+        place(&read) + moved - place(&typed)
+    });
+    let stroke = ui.visuals().text_cursor.stroke;
+    ui.ctx().graphics_mut(|graphics| {
+        let Some(list) = graphics.get_mut(layer) else { return };
+        for later in (at.0 + 1..list.next_idx().0).map(egui::layers::ShapeIdx) {
+            list.mutate_shape(later, |entry| {
+                if let egui::Shape::LineSegment { points, stroke: line } = &mut entry.shape
+                    && *line == stroke
+                {
+                    points.iter_mut().for_each(|point| *point += caret.unwrap_or_default());
+                }
+            });
+        }
+        list.mutate_shape(at, |entry| {
+            if let egui::Shape::Text(text) = &mut entry.shape {
+                text.pos += moved;
+                text.galley = read;
+            }
+        });
+    });
+}
+
+/// The text of `typed`, a line in one style, with real minus signs. Every other character stays where
+/// it is, so the cursor and a click find their places as in the field's own text: a sign that is wider
+/// than the hyphen reaches out to the left, for the first one into the field's margin.
+fn minus_galley(ui: &egui::Ui, typed: &egui::Galley) -> Option<Arc<egui::Galley>> {
+    use egui::text::{ByteIndex, LayoutSection};
+    let [style] = typed.job.sections.as_slice() else { return None };
+    let font = &style.format.font_id;
+    let mut job = egui::text::LayoutJob { text: shown(typed.text()).into_owned(), sections: Vec::new(), ..(*typed.job).clone() };
+    let mut start = 0;
+    let mut push = |end: usize, leading_space: f32| {
+        if end > start {
+            job.sections.push(LayoutSection { leading_space, byte_range: ByteIndex(start)..ByteIndex(end), ..style.clone() });
+            start = end;
+        }
+    };
+    let changed: Vec<_> = job
+        .text
+        .char_indices()
+        .zip(typed.text().chars())
+        .filter(|((_, read), typed)| read != typed)
+        .map(|((at, read), was)| (at, read, was))
+        .collect();
+    for (at, read, was) in changed {
+        push(at, 0.0);
+        push(at + read.len_utf8(), ui.fonts_mut(|fonts| fonts.glyph_width(font, was) - fonts.glyph_width(font, read)));
+    }
+    push(job.text.len(), 0.0);
+    Some(ui.fonts_mut(|fonts| fonts.layout_job(job)))
 }
 
 /// [`add_number`] with egui's own number text, for a field without a formatter of its own.

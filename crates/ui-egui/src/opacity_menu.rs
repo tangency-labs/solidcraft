@@ -157,7 +157,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         ui_kit::Confirm::new(egui::Id::unique("sc_custom_opacity"), "style_translucent", solidcraft_ui_text::tr_label("Custom Opacity"))
             .actions("OK", "Cancel", None)
             .show(ctx, valid, |ui| {
-                ui_kit::row(ui, "Custom opacity %", |ui| ui_kit::focused_text_field(ui, &mut prompt.text, "0–100"));
+                ui_kit::row(ui, "Custom opacity %", |ui| ui_kit::focused_value_text_field(ui, &mut prompt.text, "0–100"));
                 // A percentage needs a few characters; anything longer is refused below in any case.
                 if let Some((end, _)) = prompt.text.char_indices().nth(16) {
                     prompt.text.truncate(end);

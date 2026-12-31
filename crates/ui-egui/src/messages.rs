@@ -70,9 +70,10 @@ impl Messages {
     }
 
     /// The messages as text, oldest first, one per line: how long ago, `error:` for errors, the
-    /// text and the repeat count.
+    /// text and the repeat count. It is copied, so a negative number has the hyphen that a
+    /// spreadsheet or a terminal reads (#40332).
     pub fn as_text(&self, now: f64) -> String {
-        self.list.iter().map(|m| format!("{}\t{}", ago(now, m.at), line(m))).collect::<Vec<_>>().join("\n")
+        self.list.iter().map(|m| format!("{}\t{}", ago(now, m.at), solidcraft_display_units::unshown(&line(m)))).collect::<Vec<_>>().join("\n")
     }
 }
 
@@ -104,7 +105,11 @@ pub fn control(app: &mut SolveApp, p: &Value) -> Value {
     if let Some(open) = p.get("open").and_then(Value::as_bool) {
         app.messages.open = open;
     }
-    let list: Vec<Value> = app.messages.iter().map(|m| json!({"text": m.text, "error": m.error, "at": m.at, "count": m.count})).collect();
+    let list: Vec<Value> = app
+        .messages
+        .iter()
+        .map(|m| json!({"text": solidcraft_display_units::unshown(&m.text), "error": m.error, "at": m.at, "count": m.count}))
+        .collect();
     json!({ "messages": list, "open": app.messages.open })
 }
 
@@ -157,6 +162,37 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::{KEEP, Messages};
+
+    /// The window shows a real minus sign on a message's number. What is copied from the window, the
+    /// replies of the control channel and the command log have the engine's `-` (#40332).
+    #[test]
+    fn a_message_shows_a_minus_sign_and_copies_and_reports_a_hyphen() {
+        let mut h = crate::scenario::Harness::new();
+        let (engine, window) = ("the offset -5 mm is too small for \"Rib -5\"", "the offset −5 mm is too small for \"Rib -5\"");
+        h.app.set_status(engine, true);
+        for (open, place) in [(false, "the status line"), (true, "the message list")] {
+            h.app.messages.open = open;
+            h.frames(3);
+            let painted = crate::test_support::painted_texts(&mut h);
+            assert!(painted.iter().any(|text| text.contains(window)), "{place}: {painted:?}");
+            assert!(!painted.iter().any(|text| text.contains(engine)), "{place}: {painted:?}");
+        }
+        assert_eq!(h.call("ui.inspect", serde_json::json!({}))["result"]["status"]["text"], engine);
+        assert_eq!(h.call("ui.messages", serde_json::json!({}))["result"]["messages"][0]["text"], engine);
+        // A refused command, in the log and in the window.
+        assert!(h.app.run("solid.fillet", serde_json::json!({"radius": -5})).is_err());
+        h.frames(1);
+        let logged = h.app.session.log.last().cloned().unwrap_or_default();
+        let shown = h.app.status.as_ref().map(|status| status.0.clone()).unwrap_or_default();
+        assert!(!logged.contains('−'), "{logged}");
+        assert_eq!(logged, solidcraft_display_units::unshown(&shown));
+        // The check that every scenario runs finds a text that is painted as the engine wrote it.
+        assert!(h.hyphens.is_empty(), "{:?}", h.hyphens);
+        h.app.set_localized_status(engine.into(), true);
+        h.frames(3);
+        assert!(h.hyphens.iter().any(|text| text.contains(engine)), "{:?}", h.hyphens);
+        assert!(h.app.messages.as_text(0.0).ends_with(&format!("error: {engine}")), "{}", h.app.messages.as_text(0.0));
+    }
 
     #[test]
     fn repeats_count_up_and_the_oldest_go_past_the_limit() {

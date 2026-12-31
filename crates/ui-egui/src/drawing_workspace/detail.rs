@@ -231,8 +231,8 @@ impl RegionRows {
             DetailBoundary::Rectangle { min, max } => (false, [(min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5], [max[0] - min[0], max[1] - min[1]]),
         };
         // As the break card shows its numbers: the shortest text that reads back as the value, so a
-        // region placed by clicks shows 18, not 18.00000599470451.
-        let text = |v: f64| egui::emath::format_with_decimals_in_range(v, 0..=6);
+        // region placed by clicks shows 18, not 18.00000599470451, and 0, not -0.000000.
+        let text = |v: f64| egui::emath::format_with_decimals_in_range(if (v * 1e6).round() == 0.0 { 0.0 } else { v }, 0..=6);
         RegionRows { circle, centre: centre.map(text), size: size.map(text) }
     }
 

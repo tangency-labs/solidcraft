@@ -595,7 +595,7 @@ fn fail_attach(app: &mut SolveApp, context: &PartContext, old: Option<PartContex
         crate::documents::close(app, part_tab, true);
     }
     app.edit_in_place.last_attach_error = Some(error.clone());
-    app.set_localized_status(error, true);
+    app.set_localized_status(crate::i18n::tr_diagnostic(&error), true);
 }
 
 /// The design shown has become the part an edit waits for: the edit starts there. An edit whose

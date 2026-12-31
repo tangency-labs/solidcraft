@@ -433,7 +433,8 @@ pub(super) fn show_status(app: &SolveApp, ui: &mut egui::Ui) {
     crate::scenario::publish_target("forms_fit_status", fit.rect);
     let notices = errors(app);
     if let Some((hint, error)) = notices.first() {
-        ui.add(egui::Label::new(egui::RichText::new(error).color(Tokens::get().error)).truncate()).backing_on_hover_text(error);
+        ui.add(egui::Label::new(egui::RichText::new(solidcraft_display_units::shown(error)).color(Tokens::get().error)).truncate())
+            .backing_on_hover_text(solidcraft_display_units::shown(error));
         ui.add(egui::Label::new(app.tr_by_id(hint)).wrap());
     }
 }
@@ -468,7 +469,7 @@ pub(super) fn show_check(app: &mut SolveApp, ui: &mut egui::Ui) {
 fn show_details(app: &SolveApp, ui: &mut egui::Ui) {
     ui.add(egui::Label::new(tr!(app, "forms.diagnostics.sample_limit")).wrap());
     for (_, error) in errors(app) {
-        ui.add(egui::Label::new(error).wrap());
+        ui.add(egui::Label::new(solidcraft_display_units::shown(&error)).wrap());
     }
     if let Some(Ok(report)) = ready(app) {
         details(app, ui, report);
@@ -505,7 +506,7 @@ fn check_row(app: &SolveApp, ui: &mut egui::Ui, label: &str, check: &CheckResult
     });
     ui.label(tr!("forms.diagnostics.check_line", check = app.tr_by_id(label), status = status));
     if let Some(message) = &check.message {
-        ui.add(egui::Label::new(message).wrap());
+        ui.add(egui::Label::new(solidcraft_display_units::shown(message)).wrap());
     }
 }
 fn details(app: &SolveApp, ui: &mut egui::Ui, report: &ValidationReply) {

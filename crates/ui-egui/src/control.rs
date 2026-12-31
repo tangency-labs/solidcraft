@@ -215,9 +215,9 @@ fn dialog_state(app: &SolveApp) -> Value {
         "title": crate::dialogs::report_title(d),
         "editing": d.editing.map(|(feature, _)| feature),
         "inputs": d.inputs.iter().enumerate().map(|(i, input)| json!({"label": input.label, "items": input.items, "active": i == d.active})).collect::<Vec<_>>(),
-        "error": d.error,
+        "error": d.error.as_deref().map(solidcraft_display_units::unshown),
         "commands": runs.as_ref().ok().map(|cmds| cmds.iter().map(|(command, params)| json!({"command": command, "params": params})).collect::<Vec<_>>()),
-        "waiting": runs.err(),
+        "waiting": runs.err().as_deref().map(solidcraft_display_units::unshown),
     })
 }
 
@@ -3197,7 +3197,7 @@ fn execute_background(
             }
         }
         Err(e) => {
-            session.echo(crate::friendly_error(id, e));
+            session.echo(solidcraft_display_units::unshown(&crate::friendly_error(id, e)));
         }
     }
     result

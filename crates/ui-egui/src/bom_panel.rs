@@ -489,7 +489,7 @@ fn details(ui: &mut egui::Ui, d: &mut BomPanel, selected: bool) {
         }
     }
     if let Some(e) = &d.error {
-        ui.label(RichText::new(e).color(Tokens::get().error));
+        ui.label(RichText::new(solidcraft_display_units::shown(e)).color(Tokens::get().error));
     }
 }
 

@@ -726,7 +726,7 @@ fn combs(app: &mut SolveApp, painter: &egui::Painter, proj: &Proj) {
     {
         let locale = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
         let message = issues.iter().map(|issue| issue.message(locale)).collect::<Vec<_>>().join(" ");
-        app.set_localized_status(message, true);
+        app.set_localized_status(solidcraft_display_units::shown(&message).into_owned(), true);
     }
     let tk = solidcraft_theme::Tokens::get();
     for comb in &shown.teeth {

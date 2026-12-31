@@ -1894,7 +1894,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Sm, inputs: &m
                         *status = Some(export_flat(app, v["body"].as_str().unwrap_or(""), None));
                     }
                     if let Some(s) = status {
-                        render(host, [Field::hint("sm_flat_export_status", s.as_str())]);
+                        render(host, [Field::hint("sm_flat_export_status", &solidcraft_display_units::shown(s))]);
                     }
                     dxf_profile_change_rows(host, profile.as_ref());
                 }

@@ -791,11 +791,10 @@ fn integer_and_integral_sliders_use_effective_step_and_round_typed_values() {
     assert_eq!(u_val, 2, "u32 slider must round 1.9 to 2 instead of truncating");
 }
 
-/// A slider's value box shows a real minus sign, and none on a value that rounds to zero, except
-/// while it holds the keyboard: then its text is the one that is typed and copied, with `-`. The
-/// keyboard on the slider itself leaves the minus sign.
+/// A slider's value box shows a real minus sign, and none on a value that rounds to zero, whether the
+/// keyboard is elsewhere, on the slider or in the box. The box copies the `-` that is typed.
 #[test]
-fn a_slider_value_box_shows_a_minus_sign_and_edits_a_hyphen() {
+fn a_slider_value_box_shows_a_minus_sign_and_copies_a_hyphen() {
     for by_tab in [false, true] {
         for (exact, text) in [(-1.234_567, "-1.23"), (-0.001, "0.00")] {
             let minus = text.replace('-', "−");
@@ -820,7 +819,7 @@ fn a_slider_value_box_shows_a_minus_sign_and_edits_a_hyphen() {
             let output = draw(vec![]);
             let focused = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).expect("the value box has the keyboard");
             assert!(focused.rect.left() >= track.right(), "tab {by_tab}: {:?} beside {track:?}", focused.rect);
-            assert_eq!(shown(&output), [text], "tab {by_tab}: the text that is edited");
+            assert_eq!(shown(&output), [minus.as_str()], "tab {by_tab}: while it is edited");
             let copied = draw(vec![egui::Event::Copy]).platform_output.commands.into_iter().find_map(|command| match command {
                 egui::OutputCommand::CopyText(text) => Some(text),
                 _ => None,

@@ -2420,7 +2420,7 @@ impl SolveApp {
                         let level = m.get("level").and_then(Value::as_str).unwrap_or("info");
                         let text = m.get("message").and_then(Value::as_str).unwrap_or_default();
                         let error = level == "error";
-                        self.messages.push(text, error, crate::now_ms());
+                        self.messages.push(&solidcraft_display_units::shown(text), error, crate::now_ms());
                     }
                 }
                 crate::render_workspace::apply_command(self, "plugin.run", &reply)?;
@@ -2843,7 +2843,7 @@ impl SolveApp {
                         let label = crate::agent_label::name_in(locale, "plugin.run");
                         slot.session.echo(tr!(locale, "ui.command_done", command = label.as_str()));
                     } else if let Err(error) = &result {
-                        slot.session.echo(crate::friendly_error("plugin.run", error));
+                        slot.session.echo(solidcraft_display_units::unshown(&crate::friendly_error("plugin.run", error)));
                     }
                     let mut reply = match result {
                         Ok(result) => json!({"ok":true,"result":result}),
@@ -3787,7 +3787,7 @@ fn finish_background_break_link_job(
             }
         }
         Err(error) => {
-            slot.session.echo(crate::friendly_error("component.break_link", error));
+            slot.session.echo(solidcraft_display_units::unshown(&crate::friendly_error("component.break_link", error)));
         }
     }
     let mut reply = match result {

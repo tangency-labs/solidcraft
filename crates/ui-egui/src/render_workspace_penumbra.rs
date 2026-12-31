@@ -87,7 +87,7 @@ pub(super) fn controls(app: &mut SolveApp, ui: &mut egui::Ui) {
                 return;
             }
             PathHost::Failed(error) => {
-                ui.small(error.as_str());
+                ui.small(solidcraft_display_units::shown(error));
                 return;
             }
             PathHost::Ready(host) if !host.is_available() => {

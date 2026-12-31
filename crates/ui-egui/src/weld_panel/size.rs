@@ -227,7 +227,7 @@ fn groove_sizes(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
     let angled = dims.is_none_or(|d| d.angle.is_some());
     let mut typed = false;
     if angled {
-        render(sink, [Field::tracked_text("groove_width", &width_label, &mut state.groove_width, "", &mut typed)]);
+        render(sink, [Field::tracked_value_text("groove_width", &width_label, &mut state.groove_width, "", &mut typed)]);
     }
     if typed
         && let (Some(width), Some(depth)) = (state.mm(&state.groove_width), state.float_depth())
@@ -238,19 +238,22 @@ fn groove_sizes(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
     }
     let own = |read: fn(&solidcraft_engine::doc::weld_float::GrooveDims) -> Option<f64>| shown(dims.as_ref().and_then(read));
     let gap = own(|d| Some(d.gap));
-    render(sink, [Field::text("root_gap", &gap_label, &mut state.root_gap, &gap)]);
+    render(sink, [Field::value_text("root_gap", &gap_label, &mut state.root_gap, &gap)]);
     if angled {
         // a V's, Y's or X's opens both plates; the rest is each plate's own
         let label = if matches!(state.groove_name(), "v" | "y" | "x") { "Opening angle α, °" } else { "Bevel angle β, °" };
         let (angle, face) = (own(|d| d.angle), own(|d| d.root_face));
         render(
             sink,
-            [Field::text("float_angle", label, &mut state.float_angle, &angle), Field::text("root_face", &face_label, &mut state.root_face, &face)],
+            [
+                Field::value_text("float_angle", label, &mut state.float_angle, &angle),
+                Field::value_text("root_face", &face_label, &mut state.root_face, &face),
+            ],
         );
     }
     if matches!(state.groove_name(), "u" | "j" | "uu" | "jj") {
         let radius = own(|d| d.radius);
-        render(sink, [Field::text("root_radius", &radius_label, &mut state.root_radius, &radius)]);
+        render(sink, [Field::value_text("root_radius", &radius_label, &mut state.root_radius, &radius)]);
     }
     let hint = match state.groove_name() {
         "flare_v" | "flare_bevel" => "The weld lies between rounds t across, flush with their tops. They touch unless a gap is typed.",
@@ -309,7 +312,7 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState, event: 
         if state.floating && state.weld_type.floats() {
             let hint = match state.weld_type {
                 WeldType::Fillet => {
-                    render(sink, [Field::text("float_angle", "Angle between the legs, °", &mut state.float_angle, "90")]);
+                    render(sink, [Field::value_text("float_angle", "Angle between the legs, °", &mut state.float_angle, "90")]);
                     return;
                 }
                 WeldType::Butt => {
@@ -415,8 +418,8 @@ fn spot_row(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
     let inset = format!("{}, {unit}", tr!("ui.weld.edge_distance"));
     let pitch = format!("{}, {unit}", tr!("ui.weld.pitch"));
     let second = match row {
-        SpotRow::Pitch => Field::text("row_pitch", &pitch, &mut state.size.e, ""),
+        SpotRow::Pitch => Field::value_text("row_pitch", &pitch, &mut state.size.e, ""),
         SpotRow::Count => Field::text("row_count", tr!("ui.weld.count"), &mut state.size.n, ""),
     };
-    render(sink, [Field::text("row_inset", &inset, &mut state.size.o, ""), second]);
+    render(sink, [Field::value_text("row_inset", &inset, &mut state.size.o, ""), second]);
 }

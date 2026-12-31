@@ -217,7 +217,7 @@ pub(crate) fn clearance_rows(host: &mut impl ToolBody, opts: &mut HoleOpts) -> b
     let tip = tr!("hole.clearance_tip", size = opts.clearance_size.as_str(), fit = fit, diameter = &d.to_string());
     let mut text = opts.clearance_diameter.clone().unwrap_or_else(|| default.clone());
     let previous = text.clone();
-    let enter = render(host, [Field::text("clearance_diameter", "ui.clearance_diameter", &mut text, &default).with_help(&tip)]);
+    let enter = render(host, [Field::value_text("clearance_diameter", "ui.clearance_diameter", &mut text, &default).with_help(&tip)]);
     if previous != text {
         opts.clearance_diameter = (!text.trim().is_empty() && text.trim() != default).then_some(text);
     }

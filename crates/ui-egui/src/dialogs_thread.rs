@@ -294,9 +294,9 @@ fn designation_text(host: &mut impl ToolBody, id: &str, value: &mut String, plac
     (enter, changed)
 }
 
-fn tracked_text(host: &mut impl ToolBody, id: &str, label: &str, value: &mut String, placeholder: &str) -> (bool, bool) {
+fn tracked_value(host: &mut impl ToolBody, id: &str, label: &str, value: &mut String, placeholder: &str) -> (bool, bool) {
     let mut changed = false;
-    let enter = render(host, [Field::tracked_text(id, label, value, placeholder, &mut changed)]);
+    let enter = render(host, [Field::tracked_value_text(id, label, value, placeholder, &mut changed)]);
     (enter, changed)
 }
 
@@ -545,8 +545,10 @@ pub(crate) fn hole_rows(host: &mut impl ToolBody, doc: &Document, opts: &mut Hol
         (Some(_), Some((d, default))) => {
             let mut text = opts.drill.clone().unwrap_or_else(|| default.clone());
             let mut changed = false;
-            let submitted =
-                render(host, [Field::tracked_text("tap_drill", "Tap drill diameter", &mut text, &default, &mut changed).with_help(&drill_tip(&d))]);
+            let submitted = render(
+                host,
+                [Field::tracked_value_text("tap_drill", "Tap drill diameter", &mut text, &default, &mut changed).with_help(&drill_tip(&d))],
+            );
             if changed {
                 opts.drill = (text.trim() != default && !text.trim().is_empty()).then_some(text);
             }
@@ -645,8 +647,8 @@ fn size_rows(host: &mut impl ToolBody, doc: &Document, series: ThreadItem, opts:
     }
     let mut enter = false;
     if let Some(draft) = &mut opts.custom_thread {
-        let (diameter_enter, diameter_changed) = tracked_text(host, "nominal_diameter", "Nominal diameter", &mut draft.diameter, "");
-        let (pitch_enter, pitch_changed) = tracked_text(host, "pitch", "Pitch", &mut draft.pitch, "");
+        let (diameter_enter, diameter_changed) = tracked_value(host, "nominal_diameter", "Nominal diameter", &mut draft.diameter, "");
+        let (pitch_enter, pitch_changed) = tracked_value(host, "pitch", "Pitch", &mut draft.pitch, "");
         if diameter_changed || pitch_changed {
             draft.update(doc, &mut opts.thread);
         }

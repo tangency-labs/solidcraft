@@ -78,7 +78,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     if at_cursor(app) {
         crate::ui_kit::expr_row_as(ui, &distance_label, "forms_insert_distance", &mut app.forms_prototype.tools.loop_position.distance);
         if let Err(error) = distance(app) {
-            ui.add(egui::Label::new(egui::RichText::new(error).color(Tokens::get().warning)).wrap());
+            ui.add(egui::Label::new(egui::RichText::new(solidcraft_display_units::shown(&error)).color(Tokens::get().warning)).wrap());
         }
         if app.session.forms_prototype.as_ref().is_some_and(|form| form.hierarchy.is_none()) {
             ui.add(egui::Label::new(tr!(app, "forms.insert.unrefined_moves")).wrap());

@@ -661,7 +661,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                     ui_kit::text(ui, error, ui_kit::Text::Error("parameters_error"));
                 }
                 if let Some(notice) = &d.notice {
-                    ui_kit::text(ui, notice, ui_kit::Text::Hint("parameters_notice"));
+                    ui_kit::text(ui, &shown(notice), ui_kit::Text::Hint("parameters_notice"));
                 }
                 let filter = d.filter.to_ascii_lowercase();
                 let visible: Vec<_> = all.iter().filter(|r| d.lists(r, &filter)).collect();
@@ -918,7 +918,7 @@ impl ParamGrid<'_> {
     /// The Value column: the live check of an edited expression, the row's error, or its value.
     fn shown(&self, r: &Row) -> (String, bool) {
         match (self.live.get(&r.name), &r.error) {
-            (Some(Err(message)), _) | (None, Some(message)) => (message.clone(), true),
+            (Some(Err(message)), _) | (None, Some(message)) => (shown(message).into_owned(), true),
             (Some(Ok(value)), _) => (value.clone(), false),
             (None, None) => (show_value(r), false),
         }
@@ -1107,7 +1107,7 @@ impl ui_kit::GridSource for ParamGrid<'_> {
                 };
                 let (shown, error) = match (&live, &r.error) {
                     (Some(Err(_)), _) if crate::expression_complete::navigating(ui.ctx(), id) => (String::new(), false),
-                    (Some(Err(message)), _) | (None, Some(message)) => (message.clone(), true),
+                    (Some(Err(message)), _) | (None, Some(message)) => (shown(message).into_owned(), true),
                     (Some(Ok(value)), _) => (value.clone(), false),
                     (None, None) => (show_value(&r), false),
                 };
@@ -3961,6 +3961,44 @@ mod tests {
         assert!(r.iter().any(|x| x.name == "width" && x.source == "user"));
         assert!(check(&mut app, "width / 2", "mm").is_ok());
         assert!(check(&mut app, "width + 1 deg", "mm").is_err());
+    }
+
+    /// Showing a model on the negative side of the origin in Parameters, Properties and a dialog
+    /// changes no byte of the design, of the tables and models written from it or of the replies to
+    /// scripts, and none of them holds the window's minus sign (#40332).
+    #[test]
+    fn the_minus_sign_stays_out_of_the_design_exports_and_replies() {
+        let mut h = crate::scenario::Harness::new();
+        let run = |h: &mut crate::scenario::Harness, id: &str, params: serde_json::Value| h.app.run(id, params).unwrap();
+        run(&mut h, "parameters.add", json!({"name": "neg", "expression": "-5 mm"}));
+        run(&mut h, "parameters.add", json!({"name": "tilt", "expression": "-45 deg"}));
+        run(&mut h, "solid.box", json!({"corner": [-60, -40, -10], "length": 40, "width": 30, "height": 10, "name": "Rib -5"}));
+        let written = |h: &mut crate::scenario::Harness, round: &str| {
+            let mut out = vec![h.app.session.doc.to_json().into_bytes()];
+            for (id, params) in [("parameters.list", json!({})), ("component.properties", json!({}))] {
+                out.push(run(h, id, params).to_string().into_bytes());
+            }
+            for (id, name) in [("parameters.export", "table.csv"), ("parameters.export", "table.json"), ("file.export", "model.obj")] {
+                let path = h.dir.join(format!("{round}-{name}"));
+                run(h, id, json!({"path": path.to_string_lossy()}));
+                out.push(std::fs::read(&path).unwrap());
+            }
+            out
+        };
+        let before = written(&mut h, "before");
+        for open in ["parameters.change", "component.properties", "solid.box"] {
+            h.step(&json!({"start": open})).unwrap();
+            h.frames(5);
+        }
+        assert!(crate::test_support::painted_texts(&mut h).iter().any(|text| text.contains("−5")), "the window shows the numbers");
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.frames(3);
+        let after = written(&mut h, "after");
+        for (before, after) in before.iter().zip(&after) {
+            let (before, after) = (String::from_utf8_lossy(before), String::from_utf8_lossy(after));
+            assert_eq!(before, after);
+            assert!(before.contains('-') && !before.contains('−'), "{before}");
+        }
     }
 
     /// #4811: a mass parameter's row shows its value in its unit, a check reads the unit picked,

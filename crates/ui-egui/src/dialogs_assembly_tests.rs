@@ -6005,6 +6005,34 @@ fn the_edit_dialog_sets_and_shows_a_joints_dynamics() {
     assert!(app.session.doc.assembly.joints[0].dynamics.is_empty());
 }
 
+/// A negative number in the dynamics rows has a real minus sign; the row keeps the `-` (#40332).
+#[test]
+fn the_dynamics_rows_show_a_minus_sign_and_keep_the_hyphen() {
+    let mut h = crate::scenario::Harness::new();
+    *h.app = two_boxes();
+    let (a, b) = (occ(&h.app, "A"), occ(&h.app, "B"));
+    h.app
+        .run(
+            "joint.create",
+            json!({"type": "revolute", "a": {"occurrence": a, "face": [10, 10, 10]}, "b": {"occurrence": b, "face": [40, 10, 0]}, "name": "J"}),
+        )
+        .unwrap();
+    let mut d = edit_joint(&h.app, h.app.session.doc.assembly.joints[0].id).unwrap();
+    if let Kind::Assembly(Asm::Joint(f)) = &mut d.kind {
+        f.dynamics[0] = ["-12.5".into(), "-0.25".into(), "-0.1".into(), String::new()];
+    }
+    h.app.dialog = Some(d);
+    h.settle();
+    h.step(&json!({"click": {"handle": "dialog:section:Dynamics"}})).unwrap();
+    h.frames(3);
+    let painted = crate::test_support::painted_texts(&mut h);
+    for text in ["−12.5", "−0.25", "−0.1"] {
+        assert!(painted.iter().any(|t| t == text), "{text}: {painted:?}");
+    }
+    let Some(Kind::Assembly(Asm::Joint(f))) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("the joint is edited") };
+    assert_eq!(f.dynamics[0], ["-12.5", "-0.25", "-0.1", ""]);
+}
+
 #[test]
 fn find_limits_leaves_the_dynamics_out() {
     let mut app = two_boxes();

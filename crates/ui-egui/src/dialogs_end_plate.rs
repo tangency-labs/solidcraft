@@ -541,7 +541,8 @@ pub(crate) fn rows(
             .flatten()
             .map(|l| {
                 let n = l["index"].as_u64().unwrap_or(0) + 1;
-                tr!(app, "ui.end_plate.left_out", n = &n.to_string(), reason = l["reason"].as_str().unwrap_or("")).to_string()
+                tr!(app, "ui.end_plate.left_out", n = &n.to_string(), reason = &crate::i18n::tr_diagnostic(l["reason"].as_str().unwrap_or("")))
+                    .to_string()
             })
             .collect();
         fill_plate(&mut k.params, report, &mut k.generated);

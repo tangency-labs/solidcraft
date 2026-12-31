@@ -1888,6 +1888,14 @@ pub const ELEMENTS: &[Element] = &[
     element!("text_row", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, s| {
         text_row(ui, "Gallery", &mut s.value, "Name");
     }),
+    element!("value_text_field", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, s| {
+        row(ui, "Gallery", |ui| {
+            value_text_field(ui, &mut s.value, "0");
+        });
+    }),
+    element!("value_text_row", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, s| {
+        value_text_row(ui, "Gallery", &mut s.value, "0");
+    }),
     element!("choice_row", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, s| {
         choice_row(ui, "Gallery", "gallery", &mut s.selected, &["One", "Two"]);
     }),
@@ -1989,6 +1997,11 @@ pub const ELEMENTS: &[Element] = &[
     element!("focused_text_field", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, s| {
         row(ui, "Gallery", |ui| {
             focused_text_field(ui, &mut s.value, "Name");
+        });
+    }),
+    element!("focused_value_text_field", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, s| {
+        row(ui, "Gallery", |ui| {
+            focused_value_text_field(ui, &mut s.value, "0");
         });
     }),
     element!("fraction_field", "dialog:row:Gallery", Some("dialog:fraction:Gallery"), |ui, _| {

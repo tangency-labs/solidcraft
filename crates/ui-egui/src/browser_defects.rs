@@ -35,7 +35,7 @@ fn tip(head: &str, warning: String, issues: &[&ImportIssue]) -> StatusTip {
     let mut tail = tr!("import_report.details").to_string();
     for issue in issues {
         tail.push('\n');
-        tail.push_str(&issue.detail);
+        tail.push_str(&solidcraft_display_units::shown(&issue.detail));
     }
     StatusTip { head: head.to_string(), error: None, warning: Some(warning), tail }
 }

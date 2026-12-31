@@ -1528,7 +1528,7 @@ fn source_preview(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut View, id: &s
         ui.add(egui::Image::new(&preview.texture).max_size(egui::vec2(ui.available_width(), height)).shrink_to_fit());
     }
     if let Some(error) = &view.preview_error {
-        ui.small(error);
+        ui.small(solidcraft_display_units::shown(error));
     }
 }
 #[cfg(test)]

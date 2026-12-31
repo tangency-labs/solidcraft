@@ -159,7 +159,7 @@ pub(super) fn show_status(app: &SolveApp, ui: &mut egui::Ui) {
     if let Some((given, Err(error), _)) = &state.ready
         && given == desired
     {
-        ui.add(egui::Label::new(egui::RichText::new(error).color(Tokens::get().warning)).wrap());
+        ui.add(egui::Label::new(egui::RichText::new(solidcraft_display_units::shown(error)).color(Tokens::get().warning)).wrap());
     }
 }
 /// The command refused the hovered loop.

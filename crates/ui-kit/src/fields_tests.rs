@@ -2836,11 +2836,12 @@ fn copied_text(output: &egui::FullOutput) -> Option<String> {
 }
 
 /// The kit's text editors of a value, and the ones for words.
-const VALUE_EDITORS: [&str; 8] = ["expression", "draft number", "draft expression", "cell", "wide", "wide open", "placement", "canvas"];
+const VALUE_EDITORS: [&str; 9] = ["value text", "expression", "draft number", "draft expression", "cell", "wide", "wide open", "placement", "canvas"];
 const WORD_EDITORS: [&str; 5] = ["text", "draft text", "word cell", "wide words", "name"];
 
 fn draw_editor(ui: &mut Ui, kind: &str, id: egui::Id, value: &mut String) -> egui::Response {
     match kind {
+        "value text" => super::value_text_field(ui, value, "").1,
         "expression" => super::editor(ui, value, "", true).2,
         "draft number" => super::buffered_field(ui, id, value, false, true),
         "draft expression" => super::buffered_field(ui, id, value, true, false),
@@ -3007,11 +3008,11 @@ fn a_canvas_value_field_has_room_for_its_painted_minus_signs() {
     assert!(rect.contains_rect(text.galley.rect.translate(text.pos.to_vec2())), "{rect:?}");
 }
 
-/// A number field shows a real minus sign at rest and no sign on a value that rounds to zero. With
-/// the keyboard in it, its text has the `-` that is typed and copied. Selecting and leaving it keeps
+/// A number field shows a real minus sign, at rest and with the keyboard in it, and no sign on a
+/// value that rounds to zero. The text it is edited as has the `-` that is typed and copied. Selecting and leaving it keeps
 /// the exact value.
 #[test]
-fn number_fields_show_a_minus_sign_at_rest_and_a_hyphen_to_edit() {
+fn number_fields_show_a_minus_sign_and_copy_a_hyphen() {
     type Add<'a> = &'a dyn Fn(&mut Ui, &mut f64) -> egui::Response;
     let cases: [(&str, &str, Add<'_>, [&str; 2]); 4] = [
         ("length", "dialog:length:Value", &|ui, value| length_field(ui, value, "mm", 2), ["-5.12", "0.00"]),
@@ -3036,7 +3037,8 @@ fn number_fields_show_a_minus_sign_at_rest_and_a_hyphen_to_edit() {
             frame(&ctx, pointer(at, true), &mut draw);
             frame(&ctx, pointer(at, false), &mut draw);
             let output = frame_output(&ctx, vec![], &mut draw);
-            assert!(has(&output, text), "{name}: {text} is edited: {:?}", painted_texts(&output));
+            assert!(has(&output, &shown), "{name}: {shown} while it is edited: {:?}", painted_texts(&output));
+            assert!(!painted_texts(&output).iter().any(|text| text.contains('-')), "{name}: {:?}", painted_texts(&output));
             // Selecting the field selects its text.
             let output = frame_output(&ctx, vec![egui::Event::Copy], &mut draw);
             assert_eq!(copied_text(&output).as_deref(), Some(text), "{name}: what it copies");
@@ -3067,6 +3069,63 @@ fn a_real_minus_typed_into_a_value_editor_is_held_as_a_hyphen() {
         menu_frame(&ctx, vec![], &mut draw);
         assert_eq!(value, if VALUE_EDITORS.contains(kind) { "-5" } else { "−5" }, "{kind}");
     }
+}
+
+/// While a negative number is edited in a number field, only the sign that is painted differs from
+/// the text of the field: the selection, the cursor and the place a click puts it are those of egui's
+/// own field, and undo gives the `-` back.
+#[test]
+fn a_minus_sign_painted_in_a_number_field_leaves_the_cursor_and_the_selection() {
+    let ctx = crate::test_support::context();
+    let mut value = -5.5;
+    let mut draw = |ui: &mut Ui| {
+        row(ui, "Value", |ui| number_field(ui, &mut value, -10.0..=10.0, 0.5, ""));
+    };
+    frame(&ctx, vec![], &mut draw);
+    let at = registry::rect_of("dialog:widget:Value").expect("the field").center();
+    frame(&ctx, pointer(at, true), &mut draw);
+    frame(&ctx, pointer(at, false), &mut draw);
+    frame(&ctx, vec![], &mut draw);
+    let id = ctx.memory(|m| m.focused()).expect("the field has the keyboard");
+    ctx.all_styles_mut(|style| style.visuals.text_cursor.blink = false);
+    let field = |output: &egui::FullOutput| {
+        let (mut text, mut caret) = (None, None);
+        for clipped in &output.shapes {
+            each_shape(&clipped.shape, &mut |shape| match shape {
+                egui::Shape::Text(shape) if shape.galley.text().contains('5') => text = Some((shape.pos, shape.galley.clone())),
+                egui::Shape::LineSegment { points, .. } if text.is_some() && caret.is_none() => caret = Some(points[0].x),
+                _ => {}
+            });
+        }
+        let (pos, galley) = text.expect("the number is painted");
+        (pos, galley, caret)
+    };
+    // egui paints the cursor from its own `-5.5`: each place is there in the painted text as well.
+    for to in 0..=4 {
+        select(&ctx, id, to, to);
+        let (pos, painted, caret) = field(&frame_output(&ctx, vec![], &mut draw));
+        assert_eq!((painted.text(), selection(&ctx, id)), ("−5.5", Some((to, to))));
+        let place = pos.x + painted.pos_from_cursor(egui::text::CCursor::new(to)).min.x;
+        let caret = caret.expect("the cursor is painted");
+        assert!((place - caret).abs() < 1.0, "place {to}: the text has it at {place}, the cursor is at {caret}");
+        // What is selected from the start is marked under the painted text.
+        let vertices = |galley: &egui::Galley| galley.rows.iter().map(|row| row.visuals.mesh.vertices.len()).sum::<usize>();
+        select(&ctx, id, 0, to);
+        let marked = field(&frame_output(&ctx, vec![], &mut draw)).1;
+        assert_eq!(vertices(&marked) > vertices(&painted), to > 0, "selected up to {to}");
+    }
+    // The sign is one character: Delete takes it, undo gives it back, and both are read as typed.
+    select(&ctx, id, 0, 1);
+    let output = frame_output(&ctx, key(egui::Key::Delete), &mut draw);
+    assert_eq!(field(&output).1.text(), "5.5");
+    let undo = egui::Event::Key { key: egui::Key::Z, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND };
+    let output = frame_output(&ctx, vec![undo], &mut draw);
+    assert_eq!(field(&output).1.text(), "−5.5");
+    select(&ctx, id, 0, 4);
+    assert_eq!(copied_text(&frame_output(&ctx, vec![egui::Event::Copy], &mut draw)).as_deref(), Some("-5.5"));
+    frame(&ctx, key(egui::Key::Enter), &mut draw);
+    frame(&ctx, vec![], &mut draw);
+    assert_eq!(value, -5.5);
 }
 
 /// A minus typed into a number field, either character, is read as one.

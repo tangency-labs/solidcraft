@@ -208,7 +208,7 @@ pub(crate) fn rows(
 fn freedom(app: &SolveApp, inputs: &[SelInput]) -> Option<(String, bool)> {
     let placed = app.preview.placed.as_ref()?;
     if let Some(e) = placed["error"].as_str() {
-        return Some((e.to_string(), true));
+        return Some((crate::i18n::tr_diagnostic(e), true));
     }
     let dof = placed["dof"].as_u64()?;
     let tool = match inputs.get(1).and_then(|i| i.items.first()) {

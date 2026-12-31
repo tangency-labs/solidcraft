@@ -61,6 +61,8 @@ pub enum Element<'a> {
         label: &'a str,
         value: &'a mut String,
         placeholder: &'a str,
+        /// Whether the text is a value, not words.
+        number: bool,
         changed: Option<&'a mut bool>,
     },
     Choice {
@@ -184,10 +186,18 @@ impl<'a> Field<'a> {
         Self::new(id, Element::Choice { label, selected, options, targets: None, picked: Some(picked) })
     }
     pub fn text(id: &'a str, label: &'a str, value: &'a mut String, placeholder: &'a str) -> Self {
-        Self::new(id, Element::Text { label, value, placeholder, changed: None })
+        Self::new(id, Element::Text { label, value, placeholder, number: false, changed: None })
+    }
+    /// [`Field::text`] for a value that takes no expression: its `-` is painted as a minus sign.
+    pub fn value_text(id: &'a str, label: &'a str, value: &'a mut String, placeholder: &'a str) -> Self {
+        Self::new(id, Element::Text { label, value, placeholder, number: true, changed: None })
     }
     pub fn tracked_text(id: &'a str, label: &'a str, value: &'a mut String, placeholder: &'a str, changed: &'a mut bool) -> Self {
-        Self::new(id, Element::Text { label, value, placeholder, changed: Some(changed) })
+        Self::new(id, Element::Text { label, value, placeholder, number: false, changed: Some(changed) })
+    }
+    /// [`Field::value_text`] that says when its text changed.
+    pub fn tracked_value_text(id: &'a str, label: &'a str, value: &'a mut String, placeholder: &'a str, changed: &'a mut bool) -> Self {
+        Self::new(id, Element::Text { label, value, placeholder, number: true, changed: Some(changed) })
     }
     pub fn warning(id: &'a str, text: &'a str) -> Self {
         Self::new(id, Element::Status(text, ResultSeverity::Warning))

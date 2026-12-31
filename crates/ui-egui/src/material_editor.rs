@@ -453,7 +453,13 @@ fn property_rows(ui: &mut egui::Ui, property: &mut PropertyDraft, sources: &[Sou
     if show_axes {
         fields.push(Field::choice("axes", tr!("material.editor.axes"), &mut axes, &axes_labels));
     }
-    fields.extend(property.values.iter_mut().zip(&value_fields).map(|(value, (id, target, label))| material_text(id, label, value).target(target)));
+    fields.extend(
+        property
+            .values
+            .iter_mut()
+            .zip(&value_fields)
+            .map(|(value, (id, target, label))| Field::value_text(id, label, value, tr!("ui.material_review.unknown")).target(target)),
+    );
     let conditions = property.conditions.iter_mut().zip(&condition_fields).map(|(value, (id, label))| material_text(id, label, value)).collect();
     fields.extend([
         Field::choice(&source_id, tr!("ui.material_review.source"), &mut selected, &labels),
