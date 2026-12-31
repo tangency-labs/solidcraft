@@ -12064,7 +12064,7 @@ Shape { geometry Box { size 2 2 2 } }",
         let agent = vfs::scoped(Some(vfs::PathScope::new([dir.clone()])), || s.execute("file.save", &json!({"path": path}))).unwrap();
         assert!(warned(&agent), "{agent}");
         let w = agent["warnings"][0].as_str().unwrap();
-        assert!(w.contains("in a folder of the user's") && w.contains("Storage Sense"), "{w}");
+        assert!(w.contains("one of the user's own folders") && w.contains("may delete files"), "{w}");
         assert!(std::path::Path::new(&path).is_file(), "the design is saved all the same");
         s.execute("solid.sphere", &json!({"diameter": 6})).unwrap();
         let user = s.execute("file.save", &json!({})).unwrap();

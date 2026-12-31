@@ -30,8 +30,8 @@ pub fn assistant_dir() -> PathBuf {
 /// the design is saved, but it is not safe there, and belongs in one of the user's folders.
 pub fn saved_in_temp_dir_warning(temp: &Path) -> String {
     format!(
-        "Saved in the system's temporary folder ({}), where it is not kept safe: the system may delete files there \
-         (on Windows, Storage Sense and Disk Cleanup do). Save the design in a folder of the user's to keep it.",
+        "Saved in the system's temporary folder ({}). The system may delete files there. \
+         To keep the design, save it in one of the user's own folders.",
         temp.display()
     )
 }

@@ -4239,8 +4239,7 @@ fn a_save_in_the_temporary_folder_is_noted_without_a_limit() {
     let at = |d: &std::path::Path, f: &str| d.join(f).to_string_lossy().to_string();
     let (addr, _) = scripted_app(|_| json!({"ok": true, "result": {}}));
     let remote = crate::Remote::connect_with_token(&addr, Some("0123456789abcdef0123456789abcdef")).unwrap();
-    for mut s in [server(), Server::new(Box::new(remote))] {
-        let bridged = !s.backend.in_process();
+    for (mut s, bridged) in [(server(), false), (Server::new(Box::new(remote)), true)] {
         let mut noted = |name: &str, args: Value| {
             let r = raw_tool(&mut s, name, args);
             assert_ne!(r["result"]["isError"], json!(true), "{name}: {r}");
