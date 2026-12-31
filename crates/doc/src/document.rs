@@ -11683,6 +11683,13 @@ impl Document {
         Ok(crate::json_layout::pretty(&compact))
     }
 
+    /// Whether feature `id` comes after the one being built on `st`, so `st` can't hold what it
+    /// makes. `false` when nothing is being built, as when a command asks.
+    fn still_to_come(&self, id: u64, st: &crate::ModelState) -> bool {
+        let user = st.building.and_then(|user| self.feature_index(user));
+        self.feature_index(id).zip(user).is_some_and(|(at, user)| at > user)
+    }
+
     pub fn feature(&self, id: u64) -> Option<&Feature> {
         #[cfg(test)]
         crate::eval::cost_tests::count_feature_search();
@@ -12626,7 +12633,9 @@ impl Document {
                     Some(Feature { kind: FeatureKind::ConstructionPlane { plane }, component: owner, name, .. }) => {
                         // Not built (suppressed or failed). One on a body's face saved the frame the
                         // face had when the plane was made: where the face is now is not known here.
-                        if st.is_some() && crate::face_anchor::plane_face_anchor(plane).is_some() {
+                        // One that comes later in the timeline than what uses it has not failed: it is
+                        // used where it was saved, as designs with a sketch on such a plane need.
+                        if st.is_some_and(|st| !self.still_to_come(feature.0, st)) && crate::face_anchor::plane_face_anchor(plane).is_some() {
                             return Err(DocError::Invalid(format!(
                                 "construction plane `{name}` is on a face and is not built (suppressed or failed)"
                             )));

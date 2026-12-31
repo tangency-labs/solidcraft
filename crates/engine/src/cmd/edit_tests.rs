@@ -9346,6 +9346,45 @@ fn what_uses_an_unbuilt_plane_on_a_face_fails_instead_of_going_back_to_where_the
     }
 }
 
+/// A design can hold a sketch on a plane on a face that comes after it in the timeline. The plane
+/// has not failed there: the sketch builds where the plane was saved, and so does what follows it.
+#[test]
+fn a_sketch_on_a_plane_on_a_face_that_comes_later_still_builds() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Base"}));
+    let plane = run(&mut s, "construct.plane.offset", json!({"base": {"face": [30, 10, 10]}, "offset": 5, "name": "P"}))["feature"].clone();
+    run(&mut s, "sketch.create", json!({"plane": "P", "name": "S"}));
+    run(&mut s, "sketch.circle", json!({"center": [0, 0], "radius": 2}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 3, "operation": "new", "body_name": "Pin"}));
+    let pin = |s: &Session| {
+        let bounds = s.model.state().body("Pin")?.body.exact_bounds().ok()?;
+        Some([bounds.min.z, bounds.max.z].map(|z| (z * 1e6).round() / 1e6))
+    };
+    assert_eq!(pin(&s), Some([15.0, 18.0]));
+    run(&mut s, "timeline.reorder", json!({"feature": plane, "position": 3, "allow_errors": true}));
+    let order: Vec<&str> = s.doc.features.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!((order[1], order[3]), ("S", "P"), "{order:?}");
+    let errors: Vec<_> = s.doc.features.iter().filter_map(|f| s.model.result(f.id)?.error.clone()).collect();
+    assert_eq!(errors, Vec::<String>::new());
+    assert_eq!(pin(&s), Some([15.0, 18.0]));
+}
+
+/// Redefine Sketch Plane onto a plane on a face that comes later moves the sketch after the plane,
+/// so it follows the plane, instead of leaving it where the plane was saved.
+#[test]
+fn a_sketch_redefined_onto_a_later_plane_on_a_face_moves_after_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Base"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.circle", json!({"center": [0, 0], "radius": 2}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "construct.plane.offset", json!({"base": {"face": [30, 10, 10]}, "offset": 5, "name": "P"}));
+    let reply = run(&mut s, "sketch.redefine", json!({"sketch": "S", "plane": "P"}));
+    let order: Vec<&str> = s.doc.features.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(order[1..], ["P", "S"], "{reply}");
+}
+
 /// Two input names swapped by a feature edit: the rule that limited the length goes on limiting
 /// it, and an expression reads what it read (#44370).
 #[test]

@@ -2754,6 +2754,9 @@ pub struct ModelState {
     /// The feature being built takes only a body whose box is the very nearest to such a pick
     /// (`Feature::exact_box_pick`).
     pub(crate) exact_box_pick: bool,
+    /// The feature being built (by id), only while it is: what comes after it in the timeline is
+    /// not built yet, which is no failure (`Document::still_to_come`).
+    pub(crate) building: Option<u64>,
     /// Frame placements belong to the evaluator. A weak reference avoids a cycle through
     /// cached bodies' naming origins, which retain earlier model states.
     frame_bodies: std::sync::Weak<std::sync::Mutex<FrameBodies>>,
@@ -3039,6 +3042,7 @@ impl ModelState {
         let ModelState {
             first_box_pick,
             exact_box_pick,
+            building,
             frame_bodies,
             fingerprint_texts,
             origin_frames,
@@ -3089,6 +3093,7 @@ impl ModelState {
         ModelState {
             first_box_pick: *first_box_pick,
             exact_box_pick: *exact_box_pick,
+            building: *building,
             frame_bodies: frame_bodies.clone(),
             fingerprint_texts: fingerprint_texts.clone(),
             origin_frames: origin_frames.clone(),
@@ -43472,6 +43477,7 @@ fn eval_feature(
     sources: Option<&SourceStates>,
 ) -> Result<()> {
     let before = crate::kernel_stamp::BodiesBefore::of(&st.bodies);
+    let outer = st.building.replace(f.id);
     let (made, notes) = kernel::held_kernel::noting(|| {
         eval_feature_on_any(
             doc,
@@ -43489,6 +43495,7 @@ fn eval_feature(
             sources,
         )
     });
+    st.building = outer;
     made?;
     // Kept as the feature's own warning is, so they come back with a result from the model cache.
     notes.into_iter().for_each(|note| append_warning(warning, note.text));
