@@ -25,6 +25,8 @@ const STOP: &str = "stop_at_contact";
 const CLEARANCE: &str = "stop_clearance";
 /// The Move Type chosen while the stop is still looked for ([`type_after`]).
 const NEXT_TYPE: &str = "type_after_stop";
+/// The Direction chosen while the stop is still looked for ([`direction_after`]).
+const NEXT_DIRECTION: &str = "direction_after_stop";
 /// The options Apply keeps for the next component, as it keeps Create Copy.
 pub(crate) const KEPT: [&str; 2] = [STOP, CLEARANCE];
 /// How close to the stop the search ends (mm).
@@ -269,20 +271,45 @@ pub(super) fn reached(app: &SolveApp, d: &Dialog) -> Option<Mat> {
 
 /// The Move Type chosen while the stop was still looked for, which the form shows meanwhile.
 pub(super) fn type_chosen(d: &Dialog) -> Option<usize> {
-    d.extra.get(NEXT_TYPE).and_then(Value::as_u64).and_then(|m| usize::try_from(m).ok())
+    chosen(d, NEXT_TYPE)
+}
+
+/// The Direction chosen while the stop was still looked for, as [`type_chosen`].
+pub(super) fn direction_chosen(d: &Dialog) -> Option<usize> {
+    chosen(d, NEXT_DIRECTION)
+}
+
+fn chosen(d: &Dialog, key: &str) -> Option<usize> {
+    d.extra.get(key).and_then(Value::as_u64).and_then(|m| usize::try_from(m).ok())
 }
 
 /// Whether the switch from Translate to the Move Type `m` has to wait: it keeps how far the
 /// component went, which is not known while the stop is still looked for. `m` is then kept, and
 /// the switch is made in the frame that has the stop.
 pub(super) fn type_after(app: &SolveApp, d: &mut Dialog, m: usize) -> bool {
-    let waits = m != TRANSLATE && searching(app, d);
+    after(app, d, NEXT_TYPE, m, TRANSLATE)
+}
+
+/// Whether the switch from Translate's Direction `current` to `choice` has to wait, as
+/// [`type_after`]: it keeps how far the component went too.
+pub(super) fn direction_after(app: &SolveApp, d: &mut Dialog, choice: usize, current: usize) -> bool {
+    after(app, d, NEXT_DIRECTION, choice, current)
+}
+
+fn after(app: &SolveApp, d: &mut Dialog, key: &str, choice: usize, current: usize) -> bool {
+    let waits = choice != current && searching(app, d);
     if waits {
-        d.extra.insert(NEXT_TYPE.into(), json!(m));
+        d.extra.insert(key.into(), json!(choice));
     } else {
-        d.extra.remove(NEXT_TYPE);
+        d.extra.remove(key);
     }
     waits
+}
+
+/// Forgets a Move Type and a Direction still waiting: one of them was switched to.
+pub(super) fn clear_chosen(d: &mut Dialog) {
+    d.extra.remove(NEXT_TYPE);
+    d.extra.remove(NEXT_DIRECTION);
 }
 
 /// The body that stops the move the preview shows, lit in the view. The preview draws the moving

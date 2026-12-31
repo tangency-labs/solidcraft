@@ -1,0 +1,1 @@
+boolean: flat faces apart by up to the tolerance (0.00001 mm) join into one body whatever their outline, where round and inset faces past half of it stayed two bodies; past it they are said to be apart (#39797)

@@ -1,4 +1,6 @@
 //! The Align dialog's command: what each From and To pick stands for, and the bodies it moves.
+pub(crate) mod cumulative;
+
 use serde_json::{Value, json};
 use solidcraft_engine::doc::Mat;
 use solidcraft_engine::{Sel, Session};
@@ -309,7 +311,7 @@ fn is_round(s: &Session, sel: &Sel) -> bool {
 }
 
 /// Whether edge `index` of `body` is a circle by its exact curve, whatever the display mesh draws.
-fn is_circle(s: &Session, body: &str, index: usize) -> bool {
+pub(crate) fn is_circle(s: &Session, body: &str, index: usize) -> bool {
     use solidcraft_engine::kernel;
     let st = crate::open_meshing::session_world(s);
     st.body(body).is_some_and(|b| matches!(kernel::guard("align edge circle", || Ok(kernel::edge_circle(&b.body, index))), Ok(Some(_))))

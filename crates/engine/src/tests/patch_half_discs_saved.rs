@@ -342,12 +342,22 @@ fn a_saved_patch_upgraded_feature_by_feature_is_the_one_upgraded_whole() {
                 whole[key] = header.clone();
             }
         }
-        assert_eq!(read(&text).unwrap(), read(&whole.to_string()).unwrap(), "{name}");
+        let mut upgraded = read(&whole.to_string()).unwrap();
+        // The format a file says tells whether its joints keep a face's centre as 0.69.0 had it (#39653), and
+        // `whole` says today's.
+        for joint in &mut upgraded.assembly.joints {
+            for side in [&mut joint.a, &mut joint.b] {
+                if let solidcraft_doc::joints::Snap::FaceCenter { mesh_centre, .. } = &mut side.snap {
+                    *mesh_centre = true;
+                }
+            }
+        }
+        assert_eq!(read(&text).unwrap(), upgraded, "{name}");
     }
 }
 
 /// `text`, a design's, with 18 sketches of 5,000 lines after its own features.
-fn with_large_sketches(text: &str) -> String {
+pub(super) fn with_large_sketches(text: &str) -> String {
     const LINES: usize = 5_000;
     let mut points = vec![r#"{"id":"origin","pos":[0.0,0.0],"fixed":true}"#.to_string()];
     let mut curves = Vec::new();
@@ -376,7 +386,7 @@ fn picks(design: &str) -> Vec<String> {
     design.split(":face:0~").skip(1).map(|p| p.chars().take_while(char::is_ascii_digit).collect()).collect()
 }
 
-fn fixture_text(name: &str) -> String {
+pub(super) fn fixture_text(name: &str) -> String {
     saved_text(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(name))
 }
 
