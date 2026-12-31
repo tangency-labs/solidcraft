@@ -1773,6 +1773,44 @@ fn project_to_surface_in_a_3d_sketch_is_a_window_with_a_preview() {
     }
 }
 
+/// Until OK the window only shows: the preview follows the picks, Cancel leaves the design as it was,
+/// and what OK makes goes with one Undo.
+#[test]
+fn project_to_surface_in_a_3d_sketch_changes_nothing_until_ok() {
+    let mut h = Harness::new();
+    let (src, curve) = projecting_in_a_3d_sketch(&mut h);
+    let (before, undo) = (h.app.session.doc.to_json(), h.app.session.undo.len());
+    let previewed = |h: &Harness| h.app.preview.sketches.iter().map(|s| s.wires.len()).sum::<usize>();
+    let pick = |h: &mut Harness| {
+        h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::ExternalSketchCurve { sketch: src, id: curve.clone() }];
+        h.step(&json!({"click": {"world": [0, 20, 10]}})).unwrap();
+        h.settle();
+    };
+    pick(&mut h);
+    assert_eq!(previewed(&h), 1, "{:?}", h.app.preview.error);
+    h.app.dialog.as_mut().unwrap().inputs[1].items.clear();
+    h.frames(2);
+    h.settle();
+    assert_eq!(previewed(&h), 0, "the preview goes with the face");
+    pick(&mut h);
+    assert_eq!(previewed(&h), 1);
+    h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none());
+    assert_eq!(previewed(&h), 0);
+    assert_eq!(h.app.session.doc.to_json(), before, "Cancel leaves the design");
+    assert_eq!(h.app.session.undo.len(), undo);
+
+    h.step(&json!({"start": "sketch.project_to_surface"})).unwrap();
+    h.settle();
+    pick(&mut h);
+    h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+    h.settle();
+    assert_eq!(wires_of_open_sketch(&h).len(), 1, "{:?}", h.app.status);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(wires_of_open_sketch(&h).is_empty(), "one Undo takes it back");
+}
+
 /// The same window takes a plane, for which Continue past the face's edge is not offered: the
 /// command is asked without it even when it was left on.
 #[test]
