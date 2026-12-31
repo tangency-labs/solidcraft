@@ -2,7 +2,6 @@
 //! independently. Only the resulting rigid move goes to the existing commands.
 //! A change of reference re-expresses the current preview, never the geometry.
 use super::*;
-use crate::selection::{AXES, OCCURRENCES, PLANES};
 use cad_geom::affine::{self, IDENTITY};
 use cad_geom::polyline::{polyline_fraction_at, polyline_point_at};
 
@@ -66,33 +65,22 @@ fn parent_frame(app: &SolveApp, sel: &Sel) -> Option<Mat> {
     if path.is_empty() { Some(IDENTITY) } else { Some(app.session.occurrence_placement(&path).ok()?.world) }
 }
 
-/// Resolve the same occurrence the user picked. A bare vertex has no direction.
-/// A straight edge supplies its tangent even when used at one of its ends.
+/// The frame a pick stands for, as every field for a frame reads it (`pick_frame::world`), with
+/// what a move adds: a pick on the moving part follows the steps made so far, a straight edge
+/// gives its nearer end as well as its middle, and a body and a sketch line are frames too.
+/// A pick with a direction alone turns its X toward the world's. A bare vertex has no direction.
 pub(super) fn picked_frame(app: &SolveApp, d: &Dialog, pick: &Sel) -> Option<Mat> {
     let s = &app.session;
     // A reference on the moving part follows completed steps, including when
     // the Browser names its origin or a nested placement instead of a body.
-    let follows = |path: &[u64]| placements(d).iter().any(|m| path.starts_with(m));
-    let mut carried = chain(d).filter(|_| match pick {
-        Sel::Occurrence { path } => items(d, 0).contains(pick) || follows(path),
-        Sel::Body { name } => bodies_of(app, d).contains(name),
-        Sel::ConstructionPoint { name, feature: None } | Sel::Axis { name, feature: None } | Sel::Plane { name, feature: None } => {
-            solidcraft_engine::origins::datum(name).is_some_and(|o| follows(&o.path))
-        }
-        _ => on_moved(&bodies_of(app, d), pick),
-    });
+    let carried = chain(d).filter(|_| goes_along(app, d, pick));
+    let shared = || crate::pick_frame::world(app, &input("Pivot"), pick);
     let frame = match pick {
-        Sel::Occurrence { .. } | Sel::Body { .. } => object_frame(app, pick)?,
-        Sel::ConstructionPoint { name, feature: None } if s.origin_point(name).is_some() => {
-            let (path, _) = solidcraft_engine::origins::item(name)?;
-            s.occurrence_placement(&path).ok()?.world
-        }
-        Sel::JointOrigin { name } => {
-            let origin = s.joint_origin_for_alignment(&json!(name)).ok()?;
-            let path = crate::dialogs_assembly::origin_placement(s, &origin)?;
-            carried = chain(d).filter(|_| follows(&path));
-            s.placed_document().origin_world(&s.model.state(), &origin).ok()?
-        }
+        Sel::Body { .. } => object_frame(app, pick)?,
+        Sel::Occurrence { .. } | Sel::JointOrigin { .. } => shared()?,
+        Sel::ConstructionPoint { name, feature: None } if s.origin_point(name).is_some() => shared()?,
+        // Its row in the Browser is a pick while its Origin folder is hidden, too.
+        Sel::Plane { name, feature: None } if s.origin_plane(name).is_some() => shared()?,
         Sel::Plane { name, feature } => {
             let pl = crate::dialogs::plane_of_pick(s, name, *feature)?;
             joints::frame_of(pl.origin, pl.normal(), Some(pl.x))?
@@ -129,8 +117,8 @@ pub(super) fn picked_frame(app: &SolveApp, d: &Dialog, pick: &Sel) -> Option<Mat
             }
         }
         Sel::Face { .. } => {
-            let snap = crate::dialogs_assembly::picked_snap(app, pick)?;
-            joints::frame_of(snap.at, snap.z, Some(Vec3::X))?
+            let [_, _, [x, y, z, _], [ox, oy, oz, _]] = shared()?;
+            joints::frame_of(Vec3::new(ox, oy, oz), Vec3::new(x, y, z), Some(Vec3::X))?
         }
         Sel::Vertex { point, .. } => {
             // The point already includes earlier steps. A face marker can
@@ -239,8 +227,11 @@ pub(super) fn with_motion(mut p: Value, m: &Mat) -> Value {
     p
 }
 
-fn input(label: &'static str) -> SelInput {
-    SelInput::new(label, PLACEMENT_POINTS | AXES | PLANES | BODIES | OCCURRENCES, false).tip("move.frame_pick")
+/// Free Move's Pivot and Reference: a field for a frame, which here also takes a body (it has a
+/// frame of its own) and a sketch point kept with its sketch, as one of a 3D sketch curve is.
+pub(crate) fn input(label: &'static str) -> SelInput {
+    let frame = SelInput::frame(label);
+    SelInput { accept: frame.accept | BODIES | EXTERNAL_POINTS, ..frame }.tip("move.frame_pick")
 }
 
 pub(super) fn set(app: &mut SolveApp, d: &mut Dialog, mode: usize, anchor: usize) {
@@ -347,7 +338,7 @@ pub(crate) fn pivot_input(d: &Dialog) -> bool {
 }
 
 pub(crate) fn pick_active(d: &Dialog) -> bool {
-    active(d) && d.active > 0 && d.active_input().is_some_and(|i| i.accept & OCCURRENCES != 0)
+    active(d) && crate::pick_frame::picking(d)
 }
 
 fn stale(app: &SolveApp, d: &Dialog) -> bool {
@@ -476,6 +467,23 @@ pub(super) fn handle_axis(app: &SolveApp, d: &Dialog, axis: usize) -> Option<usi
     }
     let direction = row(*handles(d, || motion(app, d).ok())?.get(axis)?);
     read(d, BASIS)?[..3].iter().position(|&v| affine::directions_parallel(direction.into(), row(v).into(), 1e-8))
+}
+
+/// The one angle (0 to 2, about X, Y and Z) a turn of a ring changes, if there is one. The pose
+/// turns about X, then Y, then Z ([`gizmo::ANGLE_ORDER`]), and each turn takes the axes of the
+/// ones before it along. So a ring changes the angle whose axis, as turned, lies along the ring's,
+/// and an oblique ring changes several. Where the X and Z axes meet, the fields keep Z Angle at 0.
+pub(super) fn ring_angle(app: &SolveApp, d: &Dialog, axis: usize) -> Option<usize> {
+    if !active(d) {
+        return Some(axis);
+    }
+    let direction = row(*handles(d, || motion(app, d).ok())?.get(axis)?);
+    let basis = read(d, BASIS)?;
+    let [_, ry, rz] = angles(app, d).ok()?;
+    let about = |axis: Vec3, by: f64| affine::rotation([0.; 3], axis.into(), by).ok();
+    let (about_y, about_z) = (about(Vec3::Y, ry)?, about(Vec3::Z, rz)?);
+    let axes = [apply_vector(&about_z, apply_vector(&about_y, Vec3::X)), apply_vector(&about_z, Vec3::Y), Vec3::Z];
+    axes.iter().position(|v| affine::directions_parallel(direction.into(), apply_vector(&basis, *v).into(), 1e-6))
 }
 
 /// A placement stores the three directions followed by the origin.

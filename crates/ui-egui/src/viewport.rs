@@ -11412,9 +11412,6 @@ pub(crate) fn dialog_pick_with_add(app: &mut SolveApp, hit: &Hit, sel: Sel, add:
             _ => {}
         }
     }
-    if crate::dialogs_move::coordinates::pick_active(&d) {
-        from_face = crate::dialogs_assembly::face_point_source(app, true, &sel);
-    }
     let target = d.active;
     crate::dialogs::keep_picked_point(&mut d, hit, &sel);
     // With several holes on a face (Preferences), a Single hole's pick adds a hole or takes one

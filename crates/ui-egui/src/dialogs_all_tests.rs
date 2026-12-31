@@ -6940,7 +6940,9 @@ fn fields_of_one_purpose_take_the_same_picks() {
     /// - Section Analysis takes axes, edges and points as well, and works its plane out of them.
     /// - Align's sides take no component for bodies, which follow a frame on their own component
     ///   only, and no snap point in the Assemble Mode tab.
-    const EXCEPTIONS: [&str; 31] = [
+    /// - Free Move's fields take more: a body, which has a frame of its own there, and a sketch point
+    ///   kept with its sketch.
+    const EXCEPTIONS: [&str; 33] = [
         "construct.axis.edge: Edge",
         "construct.axis.normal_to_face: Face or plane",
         "construct.plane.axis_point: Axis",
@@ -6968,6 +6970,8 @@ fn fields_of_one_purpose_take_the_same_picks() {
         "solid.align, frames: From",
         "solid.align, frames: To",
         "solid.living_hinge: Anchor",
+        "solid.move, Coordinates: Pivot",
+        "solid.move, Coordinates: material.editor.reference",
         "solid.split_body, keep one side: planes",
         "solid.thread: Cylindrical face",
         "surface.trim: Keep (points on it)",
@@ -7015,6 +7019,14 @@ fn fields_of_one_purpose_take_the_same_picks() {
     let (cam, edited) = (crate::dialogs_coupling::cam::inputs(false), crate::dialogs_coupling::cam::inputs(true));
     let changed: Vec<&str> = cam.iter().zip(&edited).filter(|(new, edited)| new != edited).map(|(new, _)| new.label).collect();
     assert_eq!(changed, ["Profile", "Tip (optional)"], "the fields of an edited cam that differ from a new one's");
+    for command in ["solid.align", "occurrence.align"] {
+        let mut align = Dialog::for_command(&h.app, command).unwrap();
+        crate::dialogs_align::frames::configure(&mut align, true);
+        fields.extend(align.inputs.into_iter().map(|input| (format!("{command}, frames: {}", input.label), input)));
+    }
+    for label in ["Pivot", "material.editor.reference"] {
+        fields.push((format!("solid.move, Coordinates: {label}"), crate::dialogs_move::coordinates::input(label)));
+    }
     let of = |purpose| {
         let mut of: Vec<&str> = fields.iter().filter(|(_, input)| input.purpose == purpose).map(|(field, _)| field.as_str()).collect();
         of.sort_unstable();
@@ -7076,15 +7088,8 @@ fn fields_of_one_purpose_take_the_same_picks() {
         "the fields for one point of the model"
     );
 
-    for command in ["solid.align", "occurrence.align"] {
-        let mut align = Dialog::for_command(&h.app, command).unwrap();
-        crate::dialogs_align::frames::configure(&mut align, true);
-        fields.extend(align.inputs.into_iter().map(|input| (format!("{command}, frames: {}", input.label), input)));
-    }
-    let mut frames: Vec<&str> = fields.iter().filter(|(_, input)| input.is_frame()).map(|(field, _)| field.as_str()).collect();
-    frames.sort_unstable();
     assert_eq!(
-        frames,
+        of(Purpose::Frame),
         [
             "joint.as_built: Position",
             "joint.create: Component 1",
@@ -7092,7 +7097,9 @@ fn fields_of_one_purpose_take_the_same_picks() {
             "occurrence.align, frames: From",
             "occurrence.align, frames: To",
             "solid.align, frames: From",
-            "solid.align, frames: To"
+            "solid.align, frames: To",
+            "solid.move, Coordinates: Pivot",
+            "solid.move, Coordinates: material.editor.reference",
         ],
         "the fields for a position and a direction"
     );
@@ -7144,15 +7151,7 @@ fn fields_of_one_purpose_take_the_same_picks() {
         Some(accept) => input.accept != accept,
         None => {
             named(input.label)
-                || [
-                    Purpose::Axis,
-                    Purpose::Direction,
-                    Purpose::Plane,
-                    Purpose::Point,
-                    Purpose::Frame,
-                    Purpose::FacePlace,
-                    Purpose::JointOrigin,
-                ]
+                || [Purpose::Axis, Purpose::Direction, Purpose::Plane, Purpose::Point, Purpose::Frame, Purpose::FacePlace, Purpose::JointOrigin]
                     .into_iter()
                     .any(|p| kinds(p) == Some(input.accept))
         }

@@ -37,7 +37,8 @@ pub const ROTATE: usize = 2;
 pub const POINT_TO_POINT: usize = 3;
 pub const POINT_TO_POSITION: usize = 4;
 const POINTS: crate::selection::Accept = VERTICES | FACES | EDGES | ORIGIN | SNAP_POINTS;
-/// The From, To and Point inputs also take sketch points (2D and 3D) and construction points (#14473).
+/// The Pivot, From, To and Point inputs also take sketch points (2D and 3D) and construction points
+/// (#14473, #39319).
 pub(crate) const PLACEMENT_POINTS: crate::selection::Accept = POINTS | crate::selection::POINTS | EXTERNAL_POINTS | CONSTRUCTION_POINTS;
 /// From, To and Point take a component and a named joint origin too, picked by their rows in the
 /// Browser: each stands for its origin (#39314).
@@ -64,7 +65,7 @@ pub fn kind(mode: usize, doc: &solidcraft_engine::doc::Document) -> Kind {
 pub fn inputs(mode: usize) -> Vec<SelInput> {
     let mut v = vec![SelInput::new("Selection", crate::selection::BODY_OR_FEATURE, true)];
     match mode {
-        FREE => v.push(SelInput::new("Pivot", POINTS, false)),
+        FREE => v.push(SelInput::new("Pivot", PLACEMENT_POINTS, false)),
         ROTATE => {
             v.push(SelInput::axis("Axis"));
             // Optional: the axis then runs through this point, as the axis of a circle runs
@@ -618,6 +619,26 @@ fn on_moved(moved: &[String], s: &Sel) -> bool {
     match s {
         Sel::Edge { body, .. } | Sel::Face { body, .. } | Sel::Vertex { body, .. } => moved.contains(body),
         _ => false,
+    }
+}
+
+/// Whether a pick goes with the move made so far (`chain`): one on a body being moved, and all that
+/// belongs to a component being moved, which are its origin, its named joint origins, its
+/// construction and its sketches.
+fn goes_along(app: &SolveApp, d: &Dialog, pick: &Sel) -> bool {
+    let s = &app.session;
+    let within = |path: &[u64]| goes_with_move(d, path);
+    let made_in = |feature: u64| s.doc.feature(feature).is_some_and(|f| within(&s.feature_path(f.component)));
+    match pick {
+        Sel::Occurrence { path } => items(d, 0).contains(pick) || within(path),
+        Sel::Body { name } => bodies_of(app, d).contains(name),
+        Sel::JointOrigin { .. } | Sel::ConstructionPoint { .. } | Sel::Axis { .. } | Sel::Plane { .. } => {
+            crate::pick_frame::owner(s, pick).is_some_and(|path| within(&path))
+        }
+        Sel::PlacedSketchPoint { path, .. } => within(path),
+        Sel::SketchCurve { sketch: Some(sketch), .. } | Sel::ExternalSketchPoint { sketch, .. } => made_in(*sketch),
+        Sel::SketchPoint { id } => id.split_once(':').and_then(|(sketch, _)| sketch.parse().ok()).is_some_and(made_in),
+        _ => on_moved(&bodies_of(app, d), pick),
     }
 }
 
@@ -1573,7 +1594,8 @@ pub(crate) fn sel_point(app: &SolveApp, d: &Dialog, s: Option<&Sel>) -> Option<V
         Sel::Vertex { point, .. } | Sel::Face { point, .. } => Some(*point),
         // A sketch point on another copy of its part, where that copy stands.
         Sel::PlacedSketchPoint { sketch, id, path } => {
-            crate::open_meshing::session_world(&app.session).placed_sketch_point(*sketch, path, id).map(|(at, _)| at)
+            let placed = crate::open_meshing::session_world(&app.session).placed_sketch_point(*sketch, path, id);
+            placed.map(|(at, _)| carried(d, goes_along(app, d, s), at))
         }
         Sel::SketchPoint { .. } | Sel::ExternalSketchPoint { .. } => {
             let (sketch, point) = match s {
@@ -1585,24 +1607,22 @@ pub(crate) fn sel_point(app: &SolveApp, d: &Dialog, s: Option<&Sel>) -> Option<V
                 _ => return None,
             };
             let state = crate::open_meshing::session_world(&app.session);
-            solidcraft_engine::doc::construct::sketch_point_position(&state, sketch, point)
+            solidcraft_engine::doc::construct::sketch_point_position(&state, sketch, point).map(|p| carried(d, goes_along(app, d, s), p))
         }
         // A component's origin is no construction feature: its key names the placement (#32392).
-        // The origin of a component being moved goes with the move made so far.
         Sel::ConstructionPoint { name, feature: None } if app.session.origin_point(name).is_some() => {
-            let moved = solidcraft_engine::origins::datum(name).is_some_and(|o| goes_with_move(d, &o.path));
-            app.session.origin_point(name).map(|p| carried(d, moved, p))
+            app.session.origin_point(name).map(|p| carried(d, goes_along(app, d, s), p))
         }
         Sel::ConstructionPoint { name, feature } => solidcraft_engine::view::construction_points(&app.session)
             .into_iter()
-            .find_map(|(f, candidate, point)| feature.map_or(candidate == *name, |id| f == id).then_some(point)),
+            .find_map(|(f, candidate, point)| feature.map_or(candidate == *name, |id| f == id).then_some(point))
+            .map(|p| carried(d, goes_along(app, d, s), p)),
         // The origin a field for a frame reads from the same pick. On a component being moved it
         // goes with the move made so far, as the component's own origin point does.
         Sel::Occurrence { .. } | Sel::JointOrigin { .. } => {
             let field = d.inputs.iter().skip(1).find(|i| i.items.contains(s))?;
             let [.., [x, y, z, _]] = crate::pick_frame::world(app, field, s)?;
-            let moved = crate::pick_frame::owner(&app.session, s).is_some_and(|path| goes_with_move(d, &path));
-            Some(carried(d, moved, Vec3::new(x, y, z)))
+            Some(carried(d, goes_along(app, d, s), Vec3::new(x, y, z)))
         }
         _ => None,
     }
@@ -2524,11 +2544,11 @@ pub(crate) fn optional_pivot(k: &Kind, index: usize) -> bool {
 
 /// An axis line: origin axes and sketch lines, a straight or circular body edge, or a cylinder,
 /// cone or torus face (`dialogs::picked_axis`), or a straight edge of a body where it was modelled;
-/// on a moved body, where the earlier types' move puts it.
+/// on what moves ([`goes_along`]), where the earlier types' move puts it.
 fn axis_line(app: &SolveApp, d: &Dialog, s: &Sel) -> Option<(Vec3, Vec3)> {
     let (o, a) = modelled_axis(app, s)?;
     match chain(d) {
-        Some(c) if on_moved(&bodies_of(app, d), s) => Some((apply_point(&c, o), apply_vector(&c, a))),
+        Some(c) if goes_along(app, d, s) => Some((apply_point(&c, o), apply_vector(&c, a))),
         _ => Some((o, a)),
     }
 }
@@ -2732,7 +2752,7 @@ pub fn show_handle_value(app: &SolveApp, d: &mut Dialog, handle: crate::gizmo::H
 pub fn handle_value_field(app: &SolveApp, d: &Dialog, handle: crate::gizmo::Handle) -> Option<usize> {
     let field = match handle {
         crate::gizmo::Handle::Axis(i) => coordinates::handle_axis(app, d, i.min(2))?,
-        crate::gizmo::Handle::Ring(i) => 3 + coordinates::handle_axis(app, d, i.min(2))?,
+        crate::gizmo::Handle::Ring(i) => 3 + coordinates::ring_angle(app, d, i.min(2))?,
         _ => return None,
     };
     fields(d).contains(&field).then_some(field)
