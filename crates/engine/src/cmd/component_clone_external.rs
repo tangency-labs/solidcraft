@@ -825,6 +825,12 @@ pub(super) fn prepare_brought_kind(kind: &mut FeatureKind, info: &BroughtExterna
     }
 }
 
+/// How the frame of body `name` changes when the feature that made it is brought along: what a pick
+/// kept on that body (`picks_on_bodies`) moves by. `None` for a body that is not brought.
+fn brought_body_delta(before: &solidcraft_doc::ModelState, brought: &BTreeMap<u64, BroughtExternal>, name: &str) -> Option<Mat> {
+    brought.get(&before.body(name)?.feature)?.frame_delta
+}
+
 pub(super) fn prepare_brought_feature(
     f: &mut Feature,
     old: &Feature,
@@ -857,6 +863,7 @@ pub(super) fn prepare_brought_feature(
         f.participants = info.affected_bodies.clone();
         f.participant_features.retain(|id| cloned_ids.contains(&id.0));
     }
+    let body_delta = |name: &str| brought_body_delta(before, brought, name);
     if let Some(delta) = info.frame_delta
         && !solidcraft_doc::is_identity(&delta)
     {
@@ -866,7 +873,7 @@ pub(super) fn prepare_brought_feature(
             }
             _ => {}
         }
-        f.kind.transform_geometry(&delta);
+        f.kind.transform_geometry_with_bodies(&delta, &body_delta);
         let dep_delta = |id: u64| brought.get(&id).and_then(|b| b.frame_delta).unwrap_or(solidcraft_doc::IDENTITY);
         match &mut f.kind {
             FeatureKind::Sketch { plane, sketch } => {
@@ -878,6 +885,8 @@ pub(super) fn prepare_brought_feature(
             }
             _ => {}
         }
+    } else if f.kind.keeps_picks_on_bodies() {
+        f.kind.transform_geometry_with_bodies(&solidcraft_doc::IDENTITY, &body_delta);
     }
     if let Some(m) = f.profile_frame
         && let Some(read) = solidcraft_doc::frame_source(source, before, old.component, &old.kind)
@@ -919,6 +928,9 @@ pub(super) fn rebase_owned_profile_frame(
     before: &solidcraft_doc::ModelState,
     brought: &BTreeMap<u64, BroughtExternal>,
 ) {
+    if f.kind.keeps_picks_on_bodies() {
+        f.kind.transform_geometry_with_bodies(&solidcraft_doc::IDENTITY, &|name| brought_body_delta(before, brought, name));
+    }
     if let Some(m) = f.profile_frame
         && let Some(read) = solidcraft_doc::frame_source(source, before, old.component, &old.kind)
         && let Some(sketch_brought) = read.feature.and_then(|id| brought.get(&id))
