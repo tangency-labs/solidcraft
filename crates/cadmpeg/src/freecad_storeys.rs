@@ -4,8 +4,9 @@
 //! (`App::GeometryPython` objects with their members in `Group`). Each stores a shape of its own,
 //! all its members' shapes together, and is marked visible beside them, so every wall would come
 //! in once for itself, once for its storey and once for the building (#45427).
-//! [`hide_storey_copies`] hides such a shape where it is only that: each of its solids lies on one
-//! of a member's. A member the user hid then stays hidden, as its copies are.
+//! [`hide_storey_copies`] hides each solid of such a shape that lies on one of a member's. A member
+//! the user hid then stays hidden, as its copies are. A solid no member has stays: a storey's shape
+//! can be the only place the file keeps one (an array of beams that stores no shape itself).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -13,6 +14,7 @@ use cadmpeg_core::decode::WorkBudget;
 use cadmpeg_ir::document::CadIr;
 use cadmpeg_ir::eval::{admission::EvaluationAdmission, finite_or_refusal, model_curve_point_by_id, model_surface_point_by_id};
 use cadmpeg_ir::geometry::{SolvedSurfaceGeometry, SurfaceGeometry};
+use cadmpeg_ir::ids::BodyId;
 use cadmpeg_ir::index::ModelIndex;
 use cadmpeg_ir::math::Point3;
 use cadmpeg_ir::topology::{Edge, Face};
@@ -24,14 +26,14 @@ const PLAIN_GROUP: &str = "App::DocumentObjectGroup";
 /// Points closer than this (mm) along each axis are one point: the same shape, placed once by its
 /// own object and once inside a storey's shape, differs by rounding alone.
 const SAME: f64 = 1e-6;
-/// Steps spent comparing one file's shapes, at most. A storey not compared by then keeps its shape.
+/// Steps spent comparing one file's shapes, at most. What is not compared by then stays as it is.
 const WORK: usize = 1 << 26;
 
-/// Mark hidden the shape of each FreeCAD storey or building in `ir` that only repeats its members:
-/// the objects its `Group` lists, and what the storeys and plain groups among them hold. A storey
-/// whose members are not in the file, or whose shape has a solid none of them has, keeps its shape
-/// as it is. A member counts whether or not it is hidden, a storey among them too, so a building
-/// whose storeys have no members in the file repeats the storeys. Run it once each body is placed
+/// Mark hidden, in the shape of each FreeCAD storey or building in `ir`, the solids that repeat its
+/// members': the objects its `Group` lists, and what the storeys and plain groups among them hold. A
+/// solid none of them has stays as it is, so a storey whose members are not in the file keeps its
+/// whole shape. A member counts whether or not it is hidden, a storey among them too, so a building
+/// repeats such a storey. Run it once each body is placed
 /// ([`crate::decode::fold_freecad_bodies`]).
 pub(crate) fn hide_storey_copies(ir: &mut CadIr) {
     let work = WorkBudget::new(WORK);
@@ -41,12 +43,44 @@ pub(crate) fn hide_storey_copies(ir: &mut CadIr) {
     }
     let wanted: BTreeSet<usize> = storeys.iter().flat_map(|s| s.own.iter().chain(&s.members)).copied().collect();
     let shapes = shapes(ir, &wanted, &work);
-    let copies: Vec<usize> = storeys.iter().filter(|s| s.repeats_members(&shapes, &work)).flat_map(|s| s.own.iter().copied()).collect();
-    for body in copies {
-        if let Some(body) = ir.geometry.bodies.get_mut(body) {
-            body.visible = Some(false);
+    let copies: Vec<(usize, Vec<usize>)> = storeys.iter().flat_map(|s| s.repeated(&shapes, &work)).collect();
+    for (body, regions) in copies {
+        if shapes.get(&body).is_some_and(|shape| shape.len() == regions.len()) {
+            if let Some(body) = ir.geometry.bodies.get_mut(body) {
+                body.visible = Some(false);
+            }
+        } else {
+            // A body that cannot be parted comes in whole, as it did.
+            let _ = part_off_hidden(ir, body, &regions);
         }
     }
+    // The model lists its bodies by id.
+    ir.geometry.bodies.sort_by(|a, b| a.id.cmp(&b.id));
+}
+
+/// Move the regions at the places `regions` out of the body at `body` into a hidden body of their
+/// own, listed last. `None`, with nothing changed, where more names the body than its definition and
+/// the bodies no feature made: that would have to be parted too.
+fn part_off_hidden(ir: &mut CadIr, body: usize, regions: &[usize]) -> Option<()> {
+    let whole = ir.geometry.bodies.get(body)?;
+    let mut copies = whole.clone();
+    copies.id = BodyId::mint(format!("{}:copies", whole.id)).ok()?;
+    copies.visible = Some(false);
+    let whole = whole.id.clone();
+    if ir.model.tessellations.iter().any(|t| t.of.body() == Some(&whole)) || ir.design.scopes.iter().any(|s| !s.unproduced.contains(&whole)) {
+        return None;
+    }
+    ir.model.product_definitions.iter_mut().find(|d| d.bodies.contains(&whole))?.bodies.push(copies.id.clone());
+    for scope in &mut ir.design.scopes {
+        scope.unproduced.insert(copies.id.clone());
+    }
+    for &region in regions {
+        if let Some(region) = ir.geometry.regions.get_mut(region) {
+            region.body = copies.id.clone();
+        }
+    }
+    ir.geometry.bodies.push(copies);
+    Some(())
 }
 
 /// A storey's bodies and its members', by their places in the model's list of bodies.
@@ -55,28 +89,33 @@ struct Storey {
     members: Vec<usize>,
 }
 
-/// The storeys and buildings of `ir` that have a shape, and members with shapes.
+/// The storeys and buildings of `ir` that have a shape, and members with shapes. One that holds
+/// itself (a damaged file) is left out: it would be a copy of its own shape.
 fn storeys(ir: &CadIr, work: &WorkBudget) -> Vec<Storey> {
     let Some(objects) = ir.native.namespace("fcstd").and_then(|n| n.arenas().get("objects")) else { return Vec::new() };
     let text = |v: Option<serde_json::Value>| v.and_then(|v| v.as_str().map(str::to_string));
-    // The members of each group and storey, by its name, and which names are storeys'.
-    let mut groups: HashMap<String, Vec<String>> = HashMap::new();
-    let mut named: Vec<String> = Vec::new();
-    for object in objects {
+    // The members of each group and storey, and which are storeys. An object goes by the key of its
+    // id, its name as ids spell it (`fcstd:native:object#<key>`).
+    let mut groups: HashMap<&str, Vec<String>> = HashMap::new();
+    let mut named: Vec<&str> = Vec::new();
+    for object in objects.iter() {
         let Some(kind) = text(object.field("type_name")) else { continue };
         if kind != STOREY && !kind.starts_with(PLAIN_GROUP) {
             continue;
         }
-        let (Some(name), Some(xml)) = (text(object.field("name")), text(object.field("raw_xml"))) else { continue };
+        let (Some((_, key)), Some(xml)) = (object.id().split_once('#'), text(object.field("raw_xml"))) else { continue };
         if kind == STOREY {
-            named.push(name.clone());
+            named.push(key);
         }
-        groups.insert(name, group_members(&xml));
+        groups.insert(key, group_members(&xml));
     }
     if named.is_empty() {
         return Vec::new();
     }
-    // A FreeCAD body's id names its object (`fcstd:model:body#<object>:...`).
+    let keys: HashMap<String, &str> = objects.iter().filter_map(|o| Some((text(o.field("name"))?, o.id().split_once('#')?.1))).collect();
+    let (groups, keys) = (&groups, &keys);
+    let held = |group: &str| groups.get(group).into_iter().flatten().filter_map(move |name| keys.get(name.as_str()).copied());
+    // A FreeCAD body's id names its object (`fcstd:model:body#<key>:...`).
     let mut bodies: HashMap<&str, Vec<usize>> = HashMap::new();
     for (i, body) in ir.geometry.bodies.iter().enumerate() {
         if let Some(object) = body.id.as_str().strip_prefix("fcstd:model:body#").and_then(|rest| rest.split(':').next()) {
@@ -84,19 +123,23 @@ fn storeys(ir: &CadIr, work: &WorkBudget) -> Vec<Storey> {
         }
     }
     let mut out = Vec::new();
-    for name in &named {
-        let Some(own) = bodies.get(name.as_str()) else { continue };
+    for storey in named {
+        let Some(own) = bodies.get(storey) else { continue };
         let mut members = Vec::new();
-        let mut seen: HashSet<&str> = HashSet::from([name.as_str()]);
-        let mut next: Vec<&str> = groups.get(name).into_iter().flatten().map(String::as_str).collect();
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut next: Vec<&str> = held(storey).collect();
         while let Some(member) = next.pop() {
-            if !seen.insert(member) || !work.charge() {
+            if !seen.insert(member) {
                 continue;
             }
-            members.extend(bodies.get(member).into_iter().flatten());
-            next.extend(groups.get(member).into_iter().flatten().map(String::as_str));
+            let shape = bodies.get(member).map(Vec::as_slice).unwrap_or_default();
+            if !work.charge_by(1 + shape.len()) {
+                break;
+            }
+            members.extend(shape);
+            next.extend(held(member));
         }
-        if !members.is_empty() {
+        if !members.is_empty() && !seen.contains(storey) {
             out.push(Storey { own: own.clone(), members });
         }
     }
@@ -111,23 +154,27 @@ fn group_members(xml: &str) -> Vec<String> {
 }
 
 impl Storey {
-    /// Whether each solid of this storey's shape lies on a solid of a member's.
-    fn repeats_members(&self, shapes: &HashMap<usize, Shape>, work: &WorkBudget) -> bool {
+    /// Each body of this storey's shape with solids that lie on a member's, and those solids, by
+    /// their regions' places in the model's list.
+    fn repeated(&self, shapes: &HashMap<usize, Shape>, work: &WorkBudget) -> Vec<(usize, Vec<usize>)> {
         let mut members: Cells<&Solid> = Cells::default();
-        for solid in self.members.iter().filter_map(|b| shapes.get(b)).flatten().flatten() {
+        for solid in self.members.iter().filter_map(|b| shapes.get(b)).flatten().filter_map(|(_, solid)| solid.as_ref()) {
+            if !work.charge() {
+                return Vec::new();
+            }
             members.add(solid.low, solid);
         }
         let held = |solid: &Solid| members.around(solid.low).take_while(|_| work.charge()).any(|m| solid.lies_on(m, work));
-        self.own.iter().all(|body| {
-            let shape = shapes.get(body).map(Vec::as_slice).unwrap_or_default();
-            !shape.is_empty() && shape.iter().all(|solid| solid.as_ref().is_some_and(held))
-        })
+        let copies = |body: &usize| -> Vec<usize> {
+            shapes.get(body).into_iter().flatten().filter(|(_, solid)| solid.as_ref().is_some_and(held)).map(|(region, _)| *region).collect()
+        };
+        self.own.iter().map(|body| (*body, copies(body))).filter(|(_, regions)| !regions.is_empty()).collect()
     }
 }
 
-/// A body's solids (or loose surfaces and wires), each `None` where it could not be read well
-/// enough to compare.
-type Shape = Vec<Option<Solid>>;
+/// A body's solids (or loose surfaces and wires), each with its region's place in the model's list,
+/// and `None` where it could not be read well enough to compare.
+type Shape = Vec<(usize, Option<Solid>)>;
 
 /// A solid as it is compared with another: how many faces and edges it has, and where its corners
 /// are, the middle of each edge and the middle of each spline surface, which its edges do not fix.
@@ -155,7 +202,7 @@ impl Solid {
         let covers = |a: &Self, b: &Self| {
             let mut cells = Cells::default();
             a.points.iter().for_each(|p| cells.add(*p, *p));
-            b.points.iter().all(|p| cells.around(*p).any(|q| near(p, q)))
+            b.points.iter().all(|p| cells.around(*p).take_while(|_| work.charge()).any(|q| near(p, q)))
         };
         (self.faces, self.edges, self.points.len()) == (other.faces, other.edges, other.points.len())
             && near(&self.low, &other.low)
@@ -248,8 +295,8 @@ fn shapes(ir: &CadIr, wanted: &BTreeSet<usize>, work: &WorkBudget) -> HashMap<us
     let edges: HashMap<&str, &Edge> = g.edges.iter().map(|e| (e.id.as_str(), e)).collect();
     let surfaces: HashMap<&str, &SurfaceGeometry> = g.surfaces.iter().map(|s| (s.id.as_str(), &s.geometry)).collect();
     let mut out: HashMap<usize, Shape> = HashMap::new();
-    for (region, parts) in parts {
-        let Some(region) = g.regions.get(region) else { continue };
+    for (place, parts) in parts {
+        let Some(region) = g.regions.get(place) else { continue };
         let Some(&body) = bodies.get(region.body.as_str()) else { continue };
         let placement = g.bodies.get(body).and_then(|b| b.transform);
         let placed = |p: Point3| match placement {
@@ -260,7 +307,7 @@ fn shapes(ir: &CadIr, wanted: &BTreeSet<usize>, work: &WorkBudget) -> HashMap<us
         // A region the file states only in part is not compared.
         let points = if region.unstated.is_none() { points_of(parts, &index, &edges, &surfaces, work) } else { None };
         let points: Option<Vec<[f64; 3]>> = points.and_then(|points| points.into_iter().map(|p| placed(p).map(|p| [p.x, p.y, p.z])).collect());
-        out.entry(body).or_default().push(points.and_then(|points| Solid::new(faces, edge_count, points)));
+        out.entry(body).or_default().push((place, points.and_then(|points| Solid::new(faces, edge_count, points))));
     }
     out
 }
@@ -335,7 +382,7 @@ mod tests {
     fn a_spline_face_is_compared_by_its_middle() {
         let shapes = all_shapes(TROUGH_FCSTD);
         let [shape] = shapes.as_slice() else { panic!("one body, not {}", shapes.len()) };
-        let [Some(solid)] = shape.as_slice() else { panic!("one solid to compare, not {}", shape.len()) };
+        let [(_, Some(solid))] = shape.as_slice() else { panic!("one solid to compare, not {}", shape.len()) };
         let from_middle = |p: &[f64; 3]| p.iter().zip([0.0, -1.0, 20.0]).fold(0.0f64, |d, (a, b)| d.max((a - b).abs()));
         assert!(solid.points.iter().any(|p| from_middle(p) < 1e-3), "{:?}", solid.points);
     }
@@ -348,7 +395,7 @@ mod tests {
         let shapes = all_shapes(SWEPT_FCSTD);
         assert_eq!(shapes.len(), 2);
         for shape in &shapes {
-            let [Some(a), Some(b)] = shape.as_slice() else { panic!("two solids to compare, not {}", shape.len()) };
+            let [(_, Some(a)), (_, Some(b))] = shape.as_slice() else { panic!("two solids to compare, not {}", shape.len()) };
             let (first, second) = if a.low[1] < b.low[1] { (a, b) } else { (b, a) };
             let moved = |bulge: f64, at: usize| {
                 let mut points: Vec<[f64; 3]> = first.points.iter().map(|[x, y, z]| [*x, y + 100.0, *z]).collect();

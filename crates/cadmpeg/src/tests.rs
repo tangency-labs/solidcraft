@@ -1100,8 +1100,9 @@ fn freecad_file(objects: &[StoredObject<'_>]) -> Vec<u8> {
             holds.len()
         )];
         if !boxes.is_empty() {
-            properties.push(format!("<Property name=\"Shape\" type=\"Part::PropertyPartShape\"><Part file=\"{name}.Shape.brp\"/></Property>"));
-            shapes.push((format!("{name}.Shape.brp"), stored_boxes(boxes, *kind == "App::GeometryPython")));
+            let entry = format!("Shape{}.brp", shapes.len());
+            properties.push(format!("<Property name=\"Shape\" type=\"Part::PropertyPartShape\"><Part file=\"{entry}\"/></Property>"));
+            shapes.push((entry, stored_boxes(boxes, *kind == "App::GeometryPython")));
         }
         data += &format!("<Object name=\"{name}\"><Properties Count=\"{}\">{}</Properties></Object>", properties.len(), properties.concat());
         views += &format!(
@@ -1163,32 +1164,48 @@ fn a_freecad_building_brings_each_wall_in_once() {
     assert_shown_boxes(&file, &[WALL, SIDE, SHED], "a building");
 }
 
-/// A storey's shape that is more than its members' comes in, once: a storey whose members are not
-/// in the file (its building's shape repeats the storey's then), and one whose shape was not
-/// brought up to date with a wall that moved or grew since, or holds a solid no member has.
+/// A solid of a storey's shape that no member has comes in, once, and only that one: where the
+/// members are not in the file (its building's shape repeats the storey's then), where a wall moved
+/// or grew since the storey was brought up to date, and where a member stores no shape itself, as
+/// an array of beams does in FreeCAD's own BIM example.
 #[test]
-fn a_freecad_storey_with_a_shape_of_its_own_keeps_it() {
-    let alone = freecad_file(&[
-        ("Floor", "App::GeometryPython", &[], true, &[WALL, SIDE]),
-        ("House", "App::GeometryPython", &["Floor"], true, &[WALL, SIDE]),
-    ]);
+fn a_freecad_storey_keeps_the_solids_only_it_has() {
+    let part = "Part::FeaturePython";
+    let storey = "App::GeometryPython";
+    let alone = freecad_file(&[("Floor", storey, &[], true, &[WALL, SIDE]), ("House", storey, &["Floor"], true, &[WALL, SIDE])]);
     assert_shown_boxes(&alone, &[WALL, SIDE], "a storey without its members");
-    // The storey's shape is of before the wall moved; the building's is of the wall as it is.
-    let (size, at) = SIDE;
-    let before = (size, [at[0] + 5.0, at[1], at[2]]);
-    let stale = freecad_file(&[
-        ("Side", "Part::FeaturePython", &[], true, &[SIDE]),
-        ("Floor", "App::GeometryPython", &["Side"], true, &[before]),
-        ("House", "App::GeometryPython", &["Floor"], true, &[SIDE]),
-    ]);
-    assert_shown_boxes(&stale, &[SIDE, before], "a building newer than its storey");
     let (size, at) = WALL;
     let moved = (size, [at[0], at[1] + 0.001, at[2]]);
     let grown = ([size[0], size[1], size[2] + 0.001], at);
-    for (own, what) in [(&[moved][..], "a wall moved"), (&[grown][..], "a wall grown"), (&[WALL, SIDE][..], "a solid more")] {
-        let file = freecad_file(&[("Wall", "Part::FeaturePython", &[], true, &[WALL]), ("Floor", "App::GeometryPython", &["Wall"], true, own)]);
-        assert_shown_boxes(&file, &[&[WALL][..], own].concat(), what);
+    for (before, what) in [(moved, "a wall moved"), (grown, "a wall grown")] {
+        // The storey's shape is of before the change; the building's is of the wall as it is.
+        let file = freecad_file(&[
+            ("Wall", part, &[], true, &[WALL]),
+            ("Side", part, &[], true, &[SIDE]),
+            ("Floor", storey, &["Wall", "Side"], true, &[before, SIDE]),
+            ("House", storey, &["Floor"], true, &[WALL, SIDE]),
+        ]);
+        assert_shown_boxes(&file, &[WALL, SIDE, before], what);
     }
+    const BEAM: PlacedBox = ([2.0, 2.0, 40.0], [150.0, 0.0, 0.0]);
+    let array = freecad_file(&[
+        ("Wall", part, &[], true, &[WALL]),
+        ("Side", part, &[], false, &[SIDE]),
+        ("Beams", part, &[], true, &[]),
+        ("Roof", storey, &["Wall", "Side", "Beams"], true, &[WALL, BEAM, SIDE]),
+        ("House", storey, &["Roof"], true, &[WALL, BEAM, SIDE]),
+    ]);
+    assert_shown_boxes(&array, &[WALL, BEAM], "beams only the storey has, beside a hidden wall");
+}
+
+/// A member is found by its name whatever letters that has, and storeys that hold each other, as in
+/// a damaged file, are not taken for copies of each other, which would leave nothing.
+#[test]
+fn a_freecad_storeys_members_are_found_by_name() {
+    let named = freecad_file(&[("Mür", "Part::FeaturePython", &[], true, &[WALL]), ("Étage", "App::GeometryPython", &["Mür"], true, &[WALL])]);
+    assert_shown_boxes(&named, &[WALL], "names outside ASCII");
+    let circle = freecad_file(&[("A", "App::GeometryPython", &["B"], true, &[WALL]), ("B", "App::GeometryPython", &["A"], true, &[WALL])]);
+    assert_shown_boxes(&circle, &[WALL, WALL], "two storeys that hold each other");
 }
 
 /// The parts compared between the two routes: every FreeCAD and Rhino fixture, and every
