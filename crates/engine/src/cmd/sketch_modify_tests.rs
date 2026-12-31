@@ -15346,6 +15346,32 @@ fn trim_keeps_the_parameters_that_are_still_used() {
     assert_eq!(names, ["d1", "d2"]);
 }
 
+/// A parameter that a saved section or a part's quantity uses stays when Trim takes its dimension.
+#[test]
+fn trim_keeps_a_parameter_used_outside_the_sketches() {
+    let section = |s: &mut Session| {
+        run(s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+        run(s, "construct.plane.offset", json!({"base": "XY", "offset": 1, "name": "Datum"}));
+        run(s, "inspect.section", json!({"plane": "Datum", "offset": "d1 / 10", "follow": true, "save": "Cut"}));
+    };
+    let quantity = |s: &mut Session| {
+        run(s, "component.create", json!({"name": "Lid", "activate": false, "bom_quantity": "d1 / 1 mm"}));
+    };
+    let uses: [&dyn Fn(&mut Session); 2] = [&section, &quantity];
+    for (k, make) in uses.iter().enumerate() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Layout"}));
+        let cut = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]], "infer": false}))["curves"])[0].clone();
+        run(&mut s, "sketch.line", json!({"points": [[10, -5], [10, 5]], "infer": false}));
+        run(&mut s, "sketch.dimension", json!({"entities": [cut], "value": "20"}));
+        run(&mut s, "sketch.finish", json!({}));
+        make(&mut s);
+        run(&mut s, "sketch.edit", json!({"sketch": "Layout"}));
+        run(&mut s, "sketch.trim", json!({"curve": cut, "at": [15, 0]}));
+        assert!(s.doc.params.iter().any(|p| p.name == "d1"), "use {k}: {:?}", s.doc.params);
+    }
+}
+
 /// The same for a line of a 3D sketch.
 #[test]
 fn trimming_a_3d_line_away_drops_the_parameter_of_its_length() {

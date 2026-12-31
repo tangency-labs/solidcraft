@@ -265,7 +265,7 @@ pub(super) fn trim_drawn(s: &mut Session, p: &Value, cmd: &str, wire: &str, pick
         };
         Ok((out, notes))
     })?;
-    s.doc_mut().prune_model_params();
+    s.doc_mut().prune_model_params_without_users();
     Ok((out, info, notes))
 }
 

@@ -12240,6 +12240,19 @@ impl Document {
         });
     }
 
+    /// [`Self::prune_model_params`] for a tool that takes dimensions away as part of its work (Trim,
+    /// Break, Merge Lines): a parameter that anything [`Self::param_users`] lists still uses stays
+    /// too, such as one that a saved section's offset or a part's quantity reads.
+    pub fn prune_model_params_without_users(&mut self) {
+        let used = self.referenced_names();
+        let unused = |p: &&Param| p.model && !used.contains(&p.name) && self.param_users(&p.name).is_empty();
+        let gone: std::collections::HashSet<String> = self.params.iter().filter(unused).map(|p| p.name.clone()).collect();
+        self.params.retain(|p| !gone.contains(&p.name));
+        for name in &gone {
+            self.favorites.remove(name);
+        }
+    }
+
     /// Forget the comment and favourite of each of `inputs`, the feature inputs of deleted
     /// features, that no longer names anything: a later feature may take the name.
     pub fn forget_input_marks(&mut self, inputs: &[String]) {

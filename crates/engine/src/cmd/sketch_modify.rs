@@ -1042,7 +1042,7 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if model_edit {
         // The edit has stored the sketch: only now are the parameters of its lost dimensions unused.
-        s.doc_mut().prune_model_params();
+        s.doc_mut().prune_model_params_without_users();
     }
     let follows = match &out {
         TrimOutcome::Trimmed { trimmed, .. } => source_of(s, p, cmd, trimmed),
@@ -1872,7 +1872,7 @@ fn trim_path_reply(s: &mut Session, p: &Value) -> Result<TrimPathResult> {
     if model_edit {
         #[cfg(test)]
         trim_path_counts::prune();
-        s.doc_mut().prune_model_params();
+        s.doc_mut().prune_model_params_without_users();
     }
     let released_patterns = released_patterns(s, p, cmd, &patterns)?;
     Ok(TrimPathResult {
@@ -2248,7 +2248,7 @@ fn break_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         super::sketch_project::follow_split_links(s, sketch, &cuts)?;
     }
     if model_edit {
-        s.doc_mut().prune_model_params();
+        s.doc_mut().prune_model_params_without_users();
     }
     let follows = out.iter().find_map(|id| source_of(s, p, cmd, id));
     let released_patterns = released_patterns(s, p, cmd, &patterns)?;
