@@ -14140,9 +14140,9 @@ mod tests {
     /// knots). That edge extended 20 Natural: every point of the new face lies within 20 of the
     /// old face, so the box grows by at most 20 each way past the old one's (y to 140, z within
     /// -7.1 - 20 and 10.5 + 20); measured at the side's middle only (before #32916) it ran to
-    /// z = 47.1. The extension meets the distance all along, so it says nothing. Tangent is the
-    /// stated limit (part of #32916): the geodesics across the continuation's seam with the
-    /// surface do not converge, so it keeps the middle extension and says so.
+    /// z = 47.1. The extension meets the distance all along, so it says nothing. Tangent too: its
+    /// continuation bends otherwise than the surface from the seam on, and the geodesics across
+    /// that seam take the bend of the side they run into.
     #[test]
     fn extend_a_lofted_edge_the_distance_all_along_it() {
         let mut s = Session::default();
@@ -14172,9 +14172,10 @@ mod tests {
         assert!(bb.max.z <= old.max.z + 20.0 + tol && bb.min.z >= old.min.z - 20.0 - tol, "natural: {bb:?} from {old:?}");
         run(&mut s, "edit.undo", json!({}));
         let reply = run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[30, 120, 10]], "distance": 20, "mode": "tangent"}));
-        let said = reply["warning"].as_str().unwrap_or_default();
-        assert!(said.contains("at its middle only"), "tangent: {reply}");
-        assert!(bbox(&s, "Sheet").max.y > 135.0, "tangent");
+        assert!(reply["warning"].is_null(), "tangent: {reply}");
+        let bb = bbox(&s, "Sheet");
+        assert!(bb.max.y > 135.0 && bb.max.y <= 140.0 + tol, "tangent: {bb:?}");
+        assert!(bb.max.z <= old.max.z + 20.0 + tol && bb.min.z >= old.min.z - 20.0 - tol, "tangent: {bb:?} from {old:?}");
         run(&mut s, "edit.undo", json!({}));
     }
 
