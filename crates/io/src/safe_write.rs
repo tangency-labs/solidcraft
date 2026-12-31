@@ -1111,7 +1111,9 @@ fn write_atomic_no_follow_mode(path: &Path, bytes: &[u8], still: impl FnOnce() -
     // A rename replaces the name itself, so a link put there since the check above goes, and the
     // file it pointed to stays as it was.
     if let Err(e) = still().and_then(|()| replace_synced(&tmp, path)) {
-        let _ = fs::remove_file(&tmp);
+        // On a partial ReplaceFileW failure the destination can already be gone; keep the temp
+        // then, as it may be the only copy of the new contents.
+        remove_rejected_temp(&tmp, path);
         return Err(e);
     }
     sync_dir(path);
