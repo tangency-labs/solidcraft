@@ -14514,6 +14514,26 @@ mod round_consumes_small_arc {
         }
     }
 
+    /// The same where offsets from the two faces do hold the chamfer, from the small arc's end, a
+    /// chord of 1.169 from the edge, up to 1.658: rolled on with those offsets it ended on the wall
+    /// where it should and on the R20 arc too near the edge (1.5 left 3228.7187, not 3227.1933).
+    #[test]
+    fn a_chamfer_just_past_a_short_arc_keeps_its_flat_too() {
+        fixes();
+        for size in [1.17, 1.18, 1.2, 1.4, 1.5, 1.65, 1.658, 1.659] {
+            let b = chamfered(1.0, false, [size, size]).unwrap_or_else(|e| panic!("{size}: {e}"));
+            check(&b, volume_after_flat(size, size));
+        }
+        for (scale, turned) in [(2.0, false), (1.0, true)] {
+            let b = chamfered(scale, turned, [1.5, 1.5]).unwrap();
+            check(&b, volume_after_flat(1.5, 1.5) * scale.powi(3));
+        }
+        for sizes in [[1.0, 1.5], [3.0, 1.3]] {
+            let b = chamfered(1.0, false, sizes).unwrap_or_else(|e| panic!("{sizes:?}: {e}"));
+            check(&b, volume_after_flat(sizes[0], sizes[1]));
+        }
+    }
+
     /// The same with two distances, the longer one on either face.
     #[test]
     fn a_two_distance_chamfer_past_a_short_arc_keeps_its_flat() {

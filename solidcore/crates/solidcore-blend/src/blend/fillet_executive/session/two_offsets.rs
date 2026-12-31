@@ -2833,8 +2833,10 @@ impl FilletSession<'_> {
                             chamfer_section::Section::Fits(along_first) => {
                                 section_feet =
                                     chamfer_section::contact_coordinates(wedge, bends, size);
+                                asked_feet = chamfer_section::feet_coordinates(wedge, bends, size);
                                 if on_second {
                                     section_feet = section_feet.map(|[a, b]| [b, a]);
+                                    asked_feet = asked_feet.map(|[a, b]| [b, a]);
                                 }
                                 let r = if on_second {
                                     [along_first[1], along_first[0]]
@@ -3020,7 +3022,8 @@ impl FilletSession<'_> {
             };
             on_curves.push(on_curve);
             section_contacts.push(if on_curve { section_feet } else { None });
-            if held.is_none() {
+            // (a chain kept on straight sections keeps an edge's too that has offsets on its curves)
+            if held.is_none() && (on_curve || curved.is_none()) {
                 if let Some(slot) = asked_contacts.last_mut() {
                     *slot = asked_feet;
                 }

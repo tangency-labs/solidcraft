@@ -761,8 +761,8 @@ pub struct FilletSolver {
     /// offset-intersection component even where it is farther from the picked edge.
     pub(crate) chamfer_section_feet: Option<[[f64; 2]; 2]>,
     /// Not upstream: where a chamfer beside a round face is asked to end, on the faces' curves
-    /// carried on, in the frame of [`FilletSolver::chamfer_section_feet`], where no offsets from
-    /// the faces hold it: [`FilletSolver::chamfer`] is then the straight section's, whose feet
+    /// carried on, in the frame of [`FilletSolver::chamfer_section_feet`]. Where no offsets from
+    /// the faces hold it, [`FilletSolver::chamfer`] is the straight section's, whose feet
     /// lie elsewhere. The flat between these feet can still run on over a round side shorter
     /// than itself ([`crate::blend::fillet_tangent_rollover::flat_past_round_sides`]).
     pub(crate) chamfer_asked_feet: Option<[[f64; 2]; 2]>,
