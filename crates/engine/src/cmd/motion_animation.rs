@@ -134,6 +134,18 @@ impl Session {
     }
 }
 
+const STILL_WARNING: &str =
+    "The exploded view moves no part that is shown (those it moves may be hidden, suppressed or deleted), so nothing moves in the frames.";
+
+/// Where what a frame draws stands: each shown mesh's box, and each line's points.
+type Drawn = (Vec<(Vec3, Vec3)>, Vec<Vec<Vec3>>);
+
+fn drawn(t: &Session, cam: &Camera, cuts: &[crate::SectionPlane], palette: &crate::view::Palette, guides: crate::view::Guides) -> Result<Drawn> {
+    let scene = crate::view::scene_with_palette_and_guides(t, cam, cuts, crate::view::world_curve_parts, palette, guides)?;
+    let meshes = scene.meshes.iter().filter(|m| m.shown > 0.0).map(|m| solidcraft_geom::MeshGeom::bounds(&*m.mesh)).map(|b| (b.min, b.max)).collect();
+    Ok((meshes, scene.lines.into_iter().map(|line| line.points).collect()))
+}
+
 /// RGBA budget for Pass 1 palette sampling (~64 MB raw pixels).
 const PALETTE_BUDGET_PIXELS: u64 = 1 << 24;
 
@@ -242,6 +254,18 @@ pub(super) fn export_with_budget(
     solidcraft_io::vfs::check(path).map_err(io)?;
     let frame_path = |k: usize| std::path::Path::new(path).join(format!("frame-{k:04}.png")).to_string_lossy().to_string();
     let cuts = s.section_cuts();
+    // Parts hidden, suppressed or deleted since the view was made leave nothing to move: say so.
+    let still = match &motion {
+        Motion::Explode(moves, _) => {
+            let mut t = frame_session(s);
+            let bare = crate::view::Guides { grid: false, axes: false, ..guides };
+            t.clear_pending_moves();
+            let assembled = drawn(&t, &cam, &cuts, &palette, bare)?;
+            t.pending_moves = exploded_at(moves, 1.0);
+            (drawn(&t, &cam, &cuts, &palette, bare)? == assembled).then_some(STILL_WARNING)
+        }
+        Motion::None | Motion::Drive(..) => None,
+    };
     if matches!(motion, Motion::Drive(..)) && s.camera.is_none() && p.get("camera").is_none() && camera_keys.is_none() {
         // The largest excursion need not be at either end or the midpoint. Replay the
         // export samples in order with a separate plan so model keys and contact history
@@ -382,6 +406,7 @@ pub(super) fn export_with_budget(
         Some((k, by_loop, by_contact)) => (Some(k), by_loop, by_contact),
         None => (None, None, None),
     };
+    let warning = [capture::warning(drawn_by), still].into_iter().flatten().collect::<Vec<_>>().join(" ");
     super::typed_reply(
         cmd,
         AnimationExported {
@@ -397,7 +422,7 @@ pub(super) fn export_with_budget(
             fps,
             bytes,
             renderer: drawn_by,
-            warning: capture::warning(drawn_by),
+            warning: (!warning.is_empty()).then_some(warning),
             stop: StudyStop { stopped_at, stopped_by_loop },
             stopped_by_contact,
             unmoved,
