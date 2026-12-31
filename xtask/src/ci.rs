@@ -288,6 +288,8 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         if on(name) { p.step(name, || runner(name).map_or_else(|| Err(format!("no check named `{name}`")), |f| f(root))) } else { Ok(()) }
     };
 
+    // The wasm check comes near the end: say now, not then, that its compiler is missing.
+    crate::wasm_compiler::find()?;
     p.step("fmt --check", || crate::rustfmt::run(root, true))?;
     p.step("assets", || crate::assets::run(root))?;
     p.step("icons", || crate::icons::run(root))?;
