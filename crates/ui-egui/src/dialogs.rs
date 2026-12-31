@@ -8855,8 +8855,11 @@ fn update_measure(app: &SolveApp, d: &mut Dialog) {
         // stands for the next pair, and one item's value for the next item measured alone.
         if *of != items {
             *labels = Default::default();
-            if of.len() == 1 {
-                *alone = show.and_then(|show| if let Shown::Item(_, reading) = show { Some(reading) } else { None });
+            match *show {
+                Some(Shown::Item(_, reading)) => *alone = Some(reading),
+                // What a pair shows of its own says nothing about one item's values.
+                _ if of.len() == 1 => *alone = None,
+                _ => {}
             }
             let distance = show.filter(|show| matches!(show, Shown::Centre | Shown::Min | Shown::Max));
             *show = alone.filter(|_| items.len() == 1).map(|reading| Shown::Item(0, reading)).or(distance);

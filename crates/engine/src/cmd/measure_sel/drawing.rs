@@ -74,8 +74,12 @@ impl Session {
 }
 
 fn of_one(s: &Session, st: &ModelState, sel: &Sel, reading: Reading) -> Option<MeasureDrawing> {
-    // Only a slot and the edges of a perimeter have to be measured to be found.
-    let measured = !matches!(reading, Reading::Diameter | Reading::Radius | Reading::Length | Reading::Angle | Reading::Area);
+    // Only a slot, the edges of a perimeter and a sketch's spline or conic have to be measured to
+    // be found. An edge or a face is not, for its other values: that costs more.
+    let measured = match (reading, sel) {
+        (Reading::Length, Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. }) => true,
+        _ => !matches!(reading, Reading::Diameter | Reading::Radius | Reading::Length | Reading::Angle | Reading::Area),
+    };
     let item = describe_as(s, st, sel, measured)?;
     match reading {
         Reading::Diameter | Reading::Radius => {

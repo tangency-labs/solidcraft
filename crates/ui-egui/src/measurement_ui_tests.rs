@@ -833,6 +833,13 @@ fn a_chosen_size_stands_for_the_next_item_measured_alone() {
     measure_only(&mut h, curve(&circle));
     let (d, a, b) = circle_ends(&h).expect("the radius is still chosen");
     assert!((d - 3.0).abs() < 1e-12 && a.dist(cad_values::Vec3::new(40.0, 0.0, 0.0)) < 1e-12 && (a.dist(b) - 3.0).abs() < 1e-12, "{a:?} {b:?}");
+
+    // The value of one item, chosen in a pair, is the newer choice.
+    measure_only(&mut h, vec![curve(&circle).remove(0), curve(&arc).remove(0)]);
+    choose(&mut h, "measure_item_1_0");
+    measure_only(&mut h, curve(&circle));
+    let (d, ..) = circle_ends(&h).expect("the diameter, as chosen last");
+    assert!((d - 6.0).abs() < 1e-12, "{d}");
 }
 
 #[test]
@@ -2396,9 +2403,8 @@ fn every_drawn_values_label_stays_in_the_view_and_drags_away() {
         assert_eq!(label(), own, "{kind} {row}: a double-click puts it back");
         h.app.cam.distance = 8.0;
         h.frames(3);
-        if label_shown() {
-            assert!(h.app.viewport.rect.unwrap().contains_rect(label()), "{kind} {row}: close up");
-        }
+        assert!(label_shown(), "{kind} {row}: close up");
+        assert!(h.app.viewport.rect.unwrap().contains_rect(label()), "{kind} {row}: close up");
     }
     h.app.dialog = None;
     let top = vec![plate_pick(&h, TOP.0, TOP.1)];
