@@ -1,0 +1,44 @@
+{
+  "en": {
+    "cmd.sketch.spline.freehand": "Free Draw",
+    "help.sketch.spline.freehand": "Draws a smooth spline along a stroke you draw by hand: press, drag and let go. Letting go near the start closes the stroke. Zoom in for finer detail; zoomed out, the stroke is smoothed more.",
+    "sketch.hint.freehand": "Free Draw: press and drag to draw a stroke; let go near its start to close it",
+    "ui.free_draw_tolerance_tip": "How closely the spline follows the stroke, from 0.0001 mm to 10 mm. Left empty, the tolerance follows the view: about 2.5 points on screen."
+  },
+  "ar": {
+    "cmd.sketch.spline.freehand": "رسم حر",
+    "help.sketch.spline.freehand": "يرسم منحنى شريحيًا أملس على امتداد خط ترسمه بيدك: اضغط واسحب ثم اترك. تركه قرب البداية يغلق الخط. قرّب العرض لتفاصيل أدق؛ وعند التبعيد يُنعَّم الخط أكثر.",
+    "sketch.hint.freehand": "رسم حر: اضغط واسحب لرسم خط؛ اتركه قرب بدايته لإغلاقه",
+    "ui.free_draw_tolerance_tip": "مدى قرب المنحنى الشريحي من الخط المرسوم، من 0.0001 مم إلى 10 مم. إذا تُرك فارغًا، يتبع التفاوت العرض: نحو 2.5 نقطة على الشاشة."
+  },
+  "de": {
+    "cmd.sketch.spline.freehand": "Freihand zeichnen",
+    "help.sketch.spline.freehand": "Zeichnet einen glatten Spline entlang eines von Hand gezogenen Strichs: drücken, ziehen und loslassen. Loslassen nahe dem Anfang schließt den Strich. Hineinzoomen für feinere Details; herausgezoomt wird der Strich stärker geglättet.",
+    "sketch.hint.freehand": "Freihand zeichnen: Drücken und ziehen, um einen Strich zu zeichnen; nahe dem Anfang loslassen, um ihn zu schließen",
+    "ui.free_draw_tolerance_tip": "Wie genau der Spline dem Strich folgt, von 0,0001 mm bis 10 mm. Bleibt das Feld leer, folgt die Toleranz der Ansicht: etwa 2,5 Punkte auf dem Bildschirm."
+  },
+  "he": {
+    "cmd.sketch.spline.freehand": "שרטוט חופשי",
+    "help.sketch.spline.freehand": "משרטט ספליין חלק לאורך קו שאתה מצייר ביד: לחץ, גרור ושחרר. שחרור ליד ההתחלה סוגר את הקו. התקרב לפרטים עדינים יותר; בהתרחקות הקו מוחלק יותר.",
+    "sketch.hint.freehand": "שרטוט חופשי: לחץ וגרור כדי לצייר קו; שחרר ליד תחילתו כדי לסגור אותו",
+    "ui.free_draw_tolerance_tip": "עד כמה הספליין צמוד לקו ששורטט, מ-0.0001 מ״מ עד 10 מ״מ. כשהשדה ריק, הסבולת נקבעת לפי התצוגה: כ-2.5 נקודות על המסך."
+  },
+  "ja": {
+    "cmd.sketch.spline.freehand": "フリードロー",
+    "help.sketch.spline.freehand": "手で描いたストロークに沿って滑らかなスプラインを描きます。押してドラッグし、離します。始点の近くで離すとストロークが閉じます。拡大すると細部まで追従し、縮小するとより滑らかになります。",
+    "sketch.hint.freehand": "フリードロー: 押してドラッグしてストロークを描きます。始点の近くで離すと閉じます",
+    "ui.free_draw_tolerance_tip": "スプラインがストロークにどれだけ沿うかを 0.0001 mm から 10 mm で指定します。空欄にすると、許容差は表示に合わせて決まります（画面上で約 2.5 ポイント）。"
+  },
+  "vi": {
+    "cmd.sketch.spline.freehand": "Vẽ tự do",
+    "help.sketch.spline.freehand": "Vẽ một spline mượt theo nét bạn vẽ bằng tay: nhấn, kéo rồi thả. Thả gần điểm đầu sẽ khép kín nét vẽ. Phóng to để giữ chi tiết mịn hơn; khi thu nhỏ, nét vẽ được làm mượt nhiều hơn.",
+    "sketch.hint.freehand": "Vẽ tự do: nhấn và kéo để vẽ một nét; thả gần điểm đầu để khép kín",
+    "ui.free_draw_tolerance_tip": "Mức độ spline bám sát nét vẽ, từ 0,0001 mm đến 10 mm. Để trống thì dung sai theo khung nhìn: khoảng 2,5 điểm trên màn hình."
+  },
+  "zh": {
+    "cmd.sketch.spline.freehand": "自由绘制",
+    "help.sketch.spline.freehand": "沿手绘笔画绘制一条光滑样条：按下、拖动、松开。在起点附近松开会闭合笔画。放大可保留更细的细节；缩小时笔画会被平滑得更多。",
+    "sketch.hint.freehand": "自由绘制：按下并拖动以绘制笔画；在起点附近松开即可闭合",
+    "ui.free_draw_tolerance_tip": "样条曲线贴合笔画的程度，范围为 0.0001 mm 至 10 mm。留空时，公差随视图而定：约为屏幕上的 2.5 点。"
+  }
+}

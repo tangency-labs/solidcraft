@@ -860,6 +860,8 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut listed_clicked = false;
     // Control Point Spline's Degree row edits a copy, as the panel only reads `app` (#12323).
     let mut degree_text = app.ui.spline_degree.clone();
+    // Free Draw's Tolerance row, likewise (#33466).
+    let mut tolerance_text = app.ui.free_draw_tolerance.clone();
     let has_curves = !selected_curves(app).is_empty();
     let selected_types = if has_curves { selected_linetypes(app) } else { std::array::from_fn(|i| mode(app) == i as u8) };
     // A construction line tool that can draw a segment has a line type of its own, which the Line
@@ -1033,6 +1035,18 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
                     });
                     if degree_of(&degree_text).is_none() {
                         crate::ui_kit::warning_caption(ui, label, tr!("ui.spline_degree_tip"));
+                    }
+                }
+                // Free Draw fits its stroke within the tolerance set here; left empty, within a
+                // tolerance that follows the view (#33466).
+                if current == crate::sketch_tools::FREEHAND {
+                    let label = solidcraft_ui_text::tr_label("Tolerance");
+                    let flagged = crate::sketch_tools::freehand_typed_tolerance(app, &tolerance_text).is_some_and(|typed| typed.is_err());
+                    crate::ui_kit::with_row_label_tooltip(ui, tr!("ui.free_draw_tolerance_tip"), |ui| {
+                        crate::ui_kit::checked_expr_row(ui, label, &mut tolerance_text, solidcraft_ui_text::tr_label("Automatic"), flagged)
+                    });
+                    if flagged {
+                        crate::ui_kit::warning_caption(ui, label, tr!("ui.free_draw_tolerance_tip"));
                     }
                 }
                 // Only for a family whose tools a key starts.
@@ -1422,6 +1436,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             }
         }
         app.ui.spline_degree = degree_text;
+    }
+    if tolerance_text != app.ui.free_draw_tolerance {
+        app.ui.free_draw_tolerance = tolerance_text;
     }
     if dim_auto_clicked {
         crate::dim_view::set_auto_place(!dim_auto);
@@ -2331,6 +2348,65 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// #33466: Free Draw's Feature Options has a Tolerance row and the other spline tools have
+    /// none. Left empty, a stroke is fitted within a tolerance that follows the view; a length
+    /// typed there is the tolerance, so a looser one leaves fewer fit points; text that is no
+    /// tolerance the command takes is refused by the row and leaves the view's.
+    #[test]
+    fn free_draw_fits_within_the_tolerance_in_feature_options() {
+        fn fit_points(h: &crate::scenario::Harness) -> Vec<usize> {
+            let state = h.app.session.model.state();
+            let sketch = &state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+            sketch
+                .curves
+                .iter()
+                .filter_map(|c| match &c.kind {
+                    solidcraft_engine::sketch::CurveKind::Spline { pts, control: false, .. } => Some(pts.len()),
+                    _ => None,
+                })
+                .collect()
+        }
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "en".into();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.call("ui.view", json!({"view": "top"}));
+        h.call("ui.camera", json!({"target": [0, 0, 0], "distance": 120}));
+        h.app.start("sketch.spline.freehand");
+        h.settle();
+        assert!(h.widget("Tolerance").is_some(), "Feature Options has a Tolerance row");
+        for other in ["sketch.spline.fit_point", "sketch.spline.control_point"] {
+            h.app.start(other);
+            h.settle();
+            assert!(h.widget("Tolerance").is_none(), "{other} has no Tolerance row");
+        }
+        h.app.start("sketch.spline.freehand");
+        h.settle();
+
+        let typed = |h: &crate::scenario::Harness, text: &str| crate::sketch_tools::freehand_typed_tolerance(&h.app, text);
+        assert_eq!(typed(&h, ""), None, "an empty row leaves the tolerance to the view");
+        assert_eq!(typed(&h, "0.5 mm"), Some(Ok(0.5)));
+        assert_eq!(typed(&h, "50 mm"), Some(Err(())), "over the 10 mm the command takes");
+        assert_eq!(typed(&h, "0"), Some(Err(())));
+
+        // The same stroke three times: by the view, loose and tight.
+        let stroke = json!({"drag": [{"sketch": [-24, 0]}, {"sketch": [-8, 10]}, {"sketch": [8, -10]}, {"sketch": [24, 0]}], "steps": 16});
+        let draw = |h: &mut crate::scenario::Harness, tolerance: &str| {
+            h.app.ui.free_draw_tolerance = tolerance.into();
+            h.step(&stroke).unwrap();
+            h.settle();
+            let points = fit_points(h);
+            assert_eq!(points.len(), 1, "one spline at {tolerance:?}: {:?}", h.app.status);
+            h.app.run("edit.undo", json!({})).unwrap();
+            points[0]
+        };
+        let by_view = draw(&mut h, "");
+        let loose = draw(&mut h, "5 mm");
+        let tight = draw(&mut h, "0.05 mm");
+        assert!(loose < tight, "{loose} fit points at 5 mm, {tight} at 0.05 mm");
+        assert_eq!(draw(&mut h, "50 mm"), by_view, "no tolerance the command takes: the view's is used");
+        assert_eq!(h.app.tool.as_ref().map(|t| t.cmd), Some("sketch.spline.freehand"));
     }
 
     /// Blend Curve's Feature Options has the shared continuity picker, Tangent (G1) to Smooth

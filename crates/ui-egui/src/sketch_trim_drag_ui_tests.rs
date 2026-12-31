@@ -351,6 +351,85 @@ fn trimming_construction_source_and_offsets_by_click_or_drag_is_independent() {
     }
 }
 
+/// An empty sketch seen from the top with Free Draw on.
+fn free_draw() -> Harness {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    run(&mut h, "sketch.create", json!({"plane": "XY"}));
+    h.call("ui.view", json!({"view": "top"}));
+    h.app.cam.distance = 60.0;
+    h.frames(3);
+    h.call("ui.start", json!({"command": "sketch.spline.freehand"}));
+    h.frames(2);
+    h
+}
+
+/// Free Draw: a press and drag draws a stroke that changes nothing until it is let go, then
+/// becomes one open spline in one undo step, and the tool stays on for the next stroke.
+#[test]
+fn a_free_draw_stroke_becomes_one_spline_and_the_tool_stays_on() {
+    let mut h = free_draw();
+    let before = h.app.session.doc.to_json();
+    let undo = h.app.session.undo.len();
+    let a = screen(&mut h, -12.0, 0.0);
+    let b = screen(&mut h, -4.0, 6.0);
+    let c = screen(&mut h, 4.0, -6.0);
+    let d = screen(&mut h, 12.0, 0.0);
+    let mut path = vec![a];
+    path.extend(steps(a, b, 20));
+    path.extend(steps(b, c, 30));
+    path.extend(steps(c, d, 20));
+    press_and_move(&mut h, &path);
+    assert!(h.app.viewport.freehand_drag);
+    assert_eq!(h.app.session.doc.to_json(), before, "a stroke changes nothing before it is let go");
+
+    release(&mut h, d);
+    assert!(!h.app.viewport.freehand_drag);
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step: {:?}", h.app.status);
+    let sk = sketch(&h);
+    assert_eq!(sk.curves.len(), 1, "{:?}", sk.curves);
+    let solidcraft_engine::sketch::CurveKind::Spline { pts, periodic, .. } = &sk.curves[0].kind else { panic!("{:?}", sk.curves) };
+    assert!(!periodic);
+    assert!(pts.len() < path.len(), "{} fit points for {} samples", pts.len(), path.len());
+    let (first, last) = (sk.point(pts[0]).unwrap(), sk.point(pts[pts.len() - 1]).unwrap());
+    assert!(first.dist(Vec2::new(-12.0, 0.0)) < 0.5 && last.dist(Vec2::new(12.0, 0.0)) < 0.5, "{first:?} {last:?}");
+    assert_eq!(h.app.tool.as_ref().map(|t| t.cmd), Some("sketch.spline.freehand"));
+
+    run(&mut h, "edit.undo", json!({}));
+    assert_eq!(h.app.session.doc.to_json(), before);
+}
+
+/// Free Draw: a stroke let go near its start closes on it; a click or a press that barely moves
+/// draws nothing.
+#[test]
+fn a_free_draw_stroke_let_go_at_its_start_closes_and_a_click_draws_nothing() {
+    let mut h = free_draw();
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"click": {"sketch": [3, 3]}})).unwrap();
+    let a = screen(&mut h, 6.0, -6.0);
+    press_and_move(&mut h, &[a, a + egui::vec2(5.0, 0.0)]);
+    release(&mut h, a + egui::vec2(5.0, 0.0));
+    assert_eq!(h.app.session.undo.len(), undo, "{:?}", sketch(&h).curves);
+
+    // Round a circle of radius 10, let go one step short of the start.
+    let ring: Vec<egui::Pos2> = (0..=119)
+        .map(|i| {
+            let t = std::f64::consts::TAU * f64::from(i) / 120.0;
+            screen(&mut h, 10.0 * cad_geom::det::cos(t), 10.0 * cad_geom::det::sin(t))
+        })
+        .collect();
+    let end = ring[ring.len() - 1];
+    press_and_move(&mut h, &ring);
+    release(&mut h, end);
+    assert_eq!(h.app.session.undo.len(), undo + 1, "{:?}", h.app.status);
+    let sk = sketch(&h);
+    assert!(
+        matches!(&sk.curves[..], [c] if matches!(c.kind, solidcraft_engine::sketch::CurveKind::Spline { periodic: true, .. })),
+        "{:?}",
+        sk.curves
+    );
+}
+
 /// A click that trims a projected edge cuts a live copy and says the piece follows the edge (#8979).
 #[test]
 fn clicking_a_projected_edge_with_trim_says_the_piece_follows_it() {

@@ -237,6 +237,31 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
             reason: "it holds the snap of the sketch tool that is already out",
         })
     },
+    // Free Draw (#33466): the stroke is drawn in the view, and the sketch palette's Tolerance row
+    // is its one field.
+    || {
+        use solidcraft_ui_intent::form::registration::{Input, Mode, Registration, Route};
+        let id = |path: &str| solidcraft_ui_intent::NodeId::new(path).map_err(|e| e.to_string());
+        let boundary = id("free_draw")?;
+        let mut tolerance = String::new();
+        let fields = [solidcraft_ui_intent::form::Field::positive("tolerance", "Tolerance", &mut tolerance, "Automatic")];
+        let inputs = [
+            Input { parameter: Some("points[][]"), route: Route::System { reason: "the samples of the stroke drawn in the view" } },
+            Input { parameter: Some("sketch"), route: Route::System { reason: "the sketch being edited" } },
+            Input { parameter: Some("connect"), route: Route::System { reason: "left at the command's default by the tool" } },
+            Input { parameter: Some("construction"), route: Route::System { reason: "left at the command's default by the tool" } },
+            Input { parameter: Some("periodic"), route: Route::System { reason: "set when the stroke is let go near its start" } },
+            Input {
+                parameter: Some("tolerance"),
+                route: Route::NonSpatial {
+                    field: id("free_draw/tolerance")?,
+                    reason: "how closely the spline follows the stroke, not a size in the sketch",
+                },
+            },
+        ];
+        let mode = Mode::bind(id("stroke")?, &boundary, &fields, &inputs, None)?;
+        Ok(Registration::Interactive { command: crate::sketch_tools::FREEHAND, boundary, modes: vec![mode], inventory: None })
+    },
 ];
 
 const DRAW_SCOPES: &[Scope] = &[Scope::SketchDraw, Scope::SketchDrag];

@@ -35,11 +35,11 @@ use crate::params::{bad, num, req_vec2, str_, string_list, vec2_list};
 use crate::schema::sketch_create::{
     ArcDirection, ArcSlotCenterParams, ArcSlotResult, ArcSlotThreePointParams, ArcTangentParams, BlendCurveParams, CenterlineParams, ConicParams,
     ControlKnotsSplineParams, ControlPointDegreeSplineParams, ControlPointSplineParams, DrawResult, EditTextParams, EditTextResult, EllipseParams,
-    FitPointSplineParams, InfiniteLineParams, LineTypeResult, MidpointLineParams, SegmentKind, SegmentKindParams, SegmentKindResult,
-    SketchTextParams, SlotCenterPointParams, SplineControlPolygonParams, SplineHandlesParams, SplineHandlesResult, SplineInsertPointParams,
-    SplineInsertPointResult, SplineRemovePointParams, SplineRemovePointResult, SplineResetHandlesParams, SplineResetHandlesResult,
-    SplineReverseParams, SplineReverseResult, TextChange, TextEditsResult, TextExpressions, TextResult, ThreeTangentCircleParams,
-    ToleranceSplineParams, ToleranceSplineResult, TwoTangentCircleParams,
+    FitPointSplineParams, FreehandSplineParams, InfiniteLineParams, LineTypeResult, MidpointLineParams, SegmentKind, SegmentKindParams,
+    SegmentKindResult, SketchTextParams, SlotCenterPointParams, SplineControlPolygonParams, SplineHandlesParams, SplineHandlesResult,
+    SplineInsertPointParams, SplineInsertPointResult, SplineRemovePointParams, SplineRemovePointResult, SplineResetHandlesParams,
+    SplineResetHandlesResult, SplineReverseParams, SplineReverseResult, TextChange, TextEditsResult, TextExpressions, TextResult,
+    ThreeTangentCircleParams, ToleranceSplineParams, ToleranceSplineResult, TwoTangentCircleParams,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -59,6 +59,7 @@ const ARC_SLOT_CENTER_CONTRACT: TypedContract<ArcSlotCenterParams> = TypedContra
 const ELLIPSE_CONTRACT: TypedContract<EllipseParams> = TypedContract::new();
 const SPLINE_FIT_CONTRACT: TypedContract<FitPointSplineParams> = TypedContract::new();
 const SPLINE_FIT_TOLERANCE_CONTRACT: TypedContract<ToleranceSplineParams> = TypedContract::new();
+const SPLINE_FREEHAND_CONTRACT: TypedContract<FreehandSplineParams> = TypedContract::new();
 const SPLINE_CONTROL_CONTRACT: TypedContract<ControlPointSplineParams> = TypedContract::new();
 const SPLINE_CONTROL_DEGREE_CONTRACT: TypedContract<ControlPointDegreeSplineParams> = TypedContract::new();
 const SPLINE_KNOTS_CONTRACT: TypedContract<ControlKnotsSplineParams> = TypedContract::new();
@@ -176,6 +177,21 @@ pub static COMMANDS: &[CommandSpec] = &[
             "points: [[x,y]…] (2…10000, plain coordinates, in order along the contour): one fit point spline through as few of them as keep every given point within the tolerance, as a contour from a computation needs (traced, scanned or generated; sketch.spline.fit_point takes at most 500 and passes through each). ",
             "tolerance?: mm (default 0.01, from 0.0001 to 10): how far any given point may stray from the spline. periodic?: boolean (default false): the contour closes smoothly (a closing repeat of the first point is dropped). ",
             "Returns the curve, how many of the given points it passes through and the largest deviation reached (mm); when even 500 spline points do not reach the tolerance it refuses, naming the deviation, as sketch.equation_curve does",
+            sketch_target_doc!(),
+            created_doc!()
+        )),
+    CommandSpec::new("sketch.spline.freehand", "Free Draw", crate::checked!("sketch.spline.freehand", spline_freehand))
+        .in_sketch_part()
+        .at("SKETCH", "CREATE")
+        .icon("spline")
+        .enabled(in_sketch)
+        .contract(&SPLINE_FREEHAND_CONTRACT)
+        .output(output_schema_for::<ToleranceSplineResult>)
+        .params(concat!(
+            "points: [[x,y]…] (2…10000, plain coordinates, in order along the stroke): one smooth fit point spline that follows a stroke drawn by hand, through as few of its points as keep every one within the tolerance. ",
+            "tolerance?: mm (default 0.5, from 0.0001 to 10): how far the spline may stray from the stroke; larger is smoother. periodic?: boolean (default false): the stroke closes smoothly on its start. construction?: bool. ",
+            "connect?: bool (default true: an end landing exactly on an existing point is made coincident with it). ",
+            "Returns the curve, how many points it passes through and the largest deviation reached (mm)",
             sketch_target_doc!(),
             created_doc!()
         )),
@@ -1250,14 +1266,31 @@ fn spline_fit(s: &mut Session, p: &Value) -> Result<Value> {
 /// given point within the tolerance (#20048). The fit itself is `fit_within_tolerance`; the
 /// curve is created as `sketch.spline.fit_point` creates one, through the points it chose.
 fn spline_fit_tolerance(s: &mut Session, p: &Value) -> Result<Value> {
-    let cmd = "sketch.spline.fit_tolerance";
+    fit_contour(s, p, "sketch.spline.fit_tolerance", 0.01, false)
+}
+
+/// The tolerance (mm) `sketch.spline.freehand` fits a stroke to when it is given none: a hand's
+/// wobble at an ordinary drawing size.
+const FREEHAND_TOLERANCE: f64 = 0.5;
+
+/// `sketch.spline.freehand`: a stroke drawn by hand becomes one smooth spline. The fit of
+/// `sketch.spline.fit_tolerance` with a looser default, and the stroke's ends join the points
+/// they land on, as any drawn shape's do.
+fn spline_freehand(s: &mut Session, p: &Value) -> Result<Value> {
+    fit_contour(s, p, "sketch.spline.freehand", FREEHAND_TOLERANCE, true)
+}
+
+/// One fit point spline through as few of `points` as keep every one within the tolerance
+/// (`default_tolerance` when none is given). `connect`: its points join the existing points they
+/// land on (see `draw`).
+fn fit_contour(s: &mut Session, p: &Value, cmd: &str, default_tolerance: f64, connect: bool) -> Result<Value> {
     let periodic = match p.get("periodic") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(v)) => *v,
         _ => return Err(bad(cmd, "`periodic` must be true or false")),
     };
     let tolerance = match p.get("tolerance") {
-        None | Some(Value::Null) => 0.01,
+        None | Some(Value::Null) => default_tolerance,
         Some(v) => v
             .as_f64()
             .filter(|t| t.is_finite() && (1e-4..=10.0).contains(t))
@@ -1268,7 +1301,7 @@ fn spline_fit_tolerance(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "a contour needs 2 to 10000 points"));
     }
     let fit = solidcraft_sketch::fit_within_tolerance(&given, tolerance, periodic)?;
-    let ((curves, _), info) = edit(s, p, cmd, false, |sk, _| {
+    let step = |sk: &mut Sketch, _: &mut solidcraft_doc::Document| {
         let mut pts = Vec::with_capacity(fit.chosen.len() + usize::from(periodic));
         for q in &fit.chosen {
             let i = sk.add_point(*q, None)?;
@@ -1286,7 +1319,8 @@ fn spline_fit_tolerance(s: &mut Session, p: &Value) -> Result<Value> {
         let c = sk.add_curve(CurveKind::Spline { pts, control: false, degree: 3, periodic, nurbs: None, handles: Vec::new() }, None)?;
         mark_construction(sk, &[c], p);
         Ok((ids_of(sk, &[c]), Vec::<String>::new()))
-    })?;
+    };
+    let ((curves, _), info) = if connect { draw(s, p, cmd, step)? } else { edit(s, p, cmd, false, step)? };
     reply(ToleranceSplineResult {
         curve: curves.first().cloned().unwrap_or_default(),
         curves,

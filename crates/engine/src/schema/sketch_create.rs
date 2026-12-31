@@ -1367,6 +1367,34 @@ pub struct ToleranceSplineParams {
     pub sketch: Option<SketchTarget>,
 }
 
+/// Turn a stroke drawn by hand into one smooth spline (`sketch.spline.freehand`): the fit of
+/// `sketch.spline.fit_tolerance`, with a tolerance for a hand and ends that join what they land on.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = points_required)]
+pub struct FreehandSplineParams {
+    /// The stroke's points, in order along it.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "ContourPoints")]
+    pub points: Option<ContourPoints>,
+    /// How far (mm) the spline may stray from the stroke; larger is smoother. Default: 0.5.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    pub tolerance: Option<crate::schema::sketch_equation::Tolerance>,
+    /// The stroke closes smoothly on its start. Default: false.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Periodic")]
+    pub periodic: Option<Periodic>,
+    /// Make it construction geometry. Default: false.
+    #[serde(default)]
+    pub construction: Option<bool>,
+    /// Make an end that lands exactly on an existing point (the origin too) coincident with it.
+    /// Default: true.
+    #[serde(default)]
+    pub connect: Option<bool>,
+    /// The sketch (default: the one being edited).
+    #[serde(default)]
+    pub sketch: Option<SketchTarget>,
+}
+
 /// What `sketch.spline.fit_tolerance` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ToleranceSplineResult {

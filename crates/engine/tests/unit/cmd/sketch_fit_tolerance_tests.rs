@@ -122,3 +122,119 @@ fn hostile_parameters_are_refused() {
     }
     assert!(sketch(&s).curves.is_empty());
 }
+
+/// A wobbly stroke, as a hand draws it: 300 samples along a gentle wave with a small jitter.
+fn stroke_points() -> Vec<[f64; 2]> {
+    (0..300)
+        .map(|i| {
+            let x = 60.0 * i as f64 / 299.0;
+            [x, 8.0 * (x / 12.0).det_sin() + 0.1 * ((i * 7) % 5) as f64 - 0.2]
+        })
+        .collect()
+}
+
+/// Free Draw (`sketch.spline.freehand`): a hand's stroke becomes one smooth open spline through
+/// far fewer points than it was drawn with, within the default tolerance for a hand.
+#[test]
+fn a_stroke_drawn_by_hand_becomes_one_smooth_spline() {
+    let mut s = new_sketch();
+    let r = run(&mut s, "sketch.spline.freehand", json!({"points": stroke_points()}));
+    assert_eq!(r["curves"].as_array().map(Vec::len), Some(1), "{r}");
+    assert_eq!(r["closed"], false);
+    let points = r["points"].as_u64().unwrap();
+    assert!((3..=60).contains(&points), "chose {points} points");
+    assert!(r["deviation"].as_f64().unwrap() <= 0.5, "{r}");
+    let sk = sketch(&s);
+    assert!(
+        matches!(&sk.curves[..], [c] if matches!(c.kind, CurveKind::Spline { control: false, periodic: false, degree: 3, .. })),
+        "{:?}",
+        sk.curves
+    );
+    // A tighter tolerance follows the stroke more closely, through more points.
+    let mut tight = new_sketch();
+    let t = run(&mut tight, "sketch.spline.freehand", json!({"points": stroke_points(), "tolerance": 0.05}));
+    assert!(t["points"].as_u64().unwrap() > points, "{t}");
+}
+
+/// A stroke that closes on its start is a profile: it extrudes to one body.
+#[test]
+fn a_closed_stroke_is_a_profile() {
+    let pts: Vec<[f64; 2]> = (0..200)
+        .map(|i| {
+            let a = std::f64::consts::TAU * i as f64 / 200.0;
+            let r = 10.0 + 0.15 * ((i * 3) % 4) as f64;
+            [r * a.det_cos(), r * a.det_sin()]
+        })
+        .collect();
+    let mut s = new_sketch();
+    let r = run(&mut s, "sketch.spline.freehand", json!({"points": pts, "periodic": true}));
+    assert_eq!(r["closed"], true, "{r}");
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 5}));
+    let found = bodies(&s);
+    assert_eq!(found.len(), 1, "{found:?}");
+    let want = std::f64::consts::PI * 100.0 * 5.0;
+    assert!((found[0].1 - want).abs() < 0.1 * want, "volume {} want {want}", found[0].1);
+}
+
+/// A stroke that starts exactly on an existing point is joined to it, as a drawn line is;
+/// `connect: false` leaves it free.
+#[test]
+fn a_stroke_s_end_joins_the_point_it_lands_on() {
+    for connect in [true, false] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": [[-20, 0], [0, 0]], "connect": false}));
+        let (before, tied_before) = (sketch(&s).points.len(), sketch(&s).constraints.len());
+        let mut pts = stroke_points();
+        pts[0] = [0.0, 0.0];
+        let r = run(&mut s, "sketch.spline.freehand", json!({"points": pts, "connect": connect}));
+        let chosen = r["points"].as_u64().unwrap() as usize;
+        let added = sketch(&s).points.len() - before;
+        let sk = sketch(&s);
+        let tied = added < chosen || sk.constraints.len() > tied_before;
+        assert_eq!(tied, connect, "connect {connect}: {added} points for {chosen} chosen, {:?}", sk.constraints);
+    }
+}
+
+/// What Free Draw leaves is an ordinary fit point spline: a point can be added to it, its
+/// tangent handles shown, and the distance between its ends dimensioned, and the solved sketch
+/// then holds that distance.
+#[test]
+fn a_drawn_spline_is_edited_and_dimensioned_like_any_other() {
+    let mut s = new_sketch();
+    let r = run(&mut s, "sketch.spline.freehand", json!({"points": stroke_points()}));
+    let curve = r["curves"][0].as_str().unwrap().to_string();
+    let ends = |s: &Session| {
+        let sk = sketch(s);
+        let CurveKind::Spline { pts, .. } = &sk.curves[sk.curve_index(&curve).unwrap()].kind else { panic!("a spline") };
+        (pts.len(), sk.points[pts[0]].id.clone(), sk.points[pts[pts.len() - 1]].id.clone(), sk.points[pts[0]].pos, sk.points[pts[pts.len() - 1]].pos)
+    };
+    let (count, first, last, a, b) = ends(&s);
+    assert!((a.x - 0.0).abs() < 0.5 && (b.x - 60.0).abs() < 0.5, "ends at {a:?} and {b:?}");
+    // Reshape: one more fit point on the curve, then the tangent handles.
+    run(&mut s, "sketch.spline.insert_point", json!({"curve": curve.as_str(), "at": [30.0, 8.0 * (30.0f64 / 12.0).det_sin()]}));
+    assert_eq!(ends(&s).0, count + 1);
+    run(&mut s, "sketch.spline.handles", json!({"curve": curve.as_str()}));
+    // Dimension: the stroke was drawn about 60 mm long; make its ends exactly 50 mm apart.
+    run(&mut s, "sketch.dimension", json!({"entities": [first.as_str(), last.as_str()], "type": "horizontal", "value": "50 mm"}));
+    let (_, _, _, a, b) = ends(&s);
+    assert!(((b.x - a.x).abs() - 50.0).abs() < 1e-6, "ends {} apart", (b.x - a.x).abs());
+}
+
+/// Free Draw refuses hostile parameters and leaves the sketch unchanged.
+#[test]
+fn free_draw_refuses_hostile_parameters() {
+    let mut s = new_sketch();
+    let too_many: Vec<[f64; 2]> = (0..10001).map(|i| [i as f64, 0.0]).collect();
+    for p in [
+        json!({}),
+        json!({"points": [[0, 0]]}),
+        json!({"points": too_many}),
+        json!({"points": [[0, 0], [f64::MAX, "x"]]}),
+        json!({"points": [[0, 0], [1, 1]], "tolerance": 11.0}),
+        json!({"points": [[0, 0], [1, 1]], "periodic": "yes"}),
+    ] {
+        assert!(s.execute("sketch.spline.freehand", &p).is_err(), "refused nothing: {p}");
+    }
+    assert!(sketch(&s).curves.is_empty());
+}

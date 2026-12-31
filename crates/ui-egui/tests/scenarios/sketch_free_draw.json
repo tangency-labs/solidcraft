@@ -1,0 +1,28 @@
+[
+ {"note": "#33466: Free Draw turns a stroke drawn by hand into one ordinary spline, one undo step a stroke."},
+ {"call": "engine.execute", "params": {"command": "sketch.create", "params": {"plane": "XY"}}},
+ {"call": "ui.view", "params": {"view": "top"}},
+ {"call": "ui.camera", "params": {"target": [0, 0, 0], "distance": 120}},
+ {"start": "sketch.spline.freehand"},
+ {"expect": {"sketching": true, "tool": "sketch.spline.freehand", "sketch_curves": {"own": 0}}},
+
+ {"note": "A click draws nothing; a press and drag draws one open spline and the tool stays on."},
+ {"click": {"sketch": [0, 20]}},
+ {"expect": {"sketch_curves": {"own": 0}}},
+ {"drag": [{"sketch": [-24, 0]}, {"sketch": [-8, 10]}, {"sketch": [8, -10]}, {"sketch": [24, 0]}], "steps": 16},
+ {"expect": {"tool": "sketch.spline.freehand", "errors": 0, "sketch_curves": {"own": 1}}},
+ {"expect": {"query": {"command": "sketch.inspect", "path": ["curves", 0, "type"], "value": "spline"}}},
+
+ {"note": "A stroke let go where it started closes."},
+ {"drag": [{"sketch": [-10, -30]}, {"sketch": [10, -30]}, {"sketch": [10, -45]}, {"sketch": [-10, -45]}, {"sketch": [-10, -30]}], "steps": 16},
+ {"expect": {"errors": 0, "sketch_curves": {"own": 2}}},
+ {"expect": {"query": {"command": "sketch.inspect", "path": ["curves", 1, "type"], "value": "spline"}}},
+
+ {"note": "Each stroke is one undo step."},
+ {"call": "engine.execute", "params": {"command": "edit.undo"}},
+ {"expect": {"sketch_curves": {"own": 1}}},
+ {"call": "engine.execute", "params": {"command": "edit.redo"}},
+ {"expect": {"sketch_curves": {"own": 2}}},
+ {"key": "Escape"},
+ {"expect": {"sketching": true, "tool": null, "errors": 0}}
+]

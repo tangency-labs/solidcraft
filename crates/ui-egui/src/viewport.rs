@@ -277,6 +277,8 @@ pub struct ViewportState {
     pub(crate) pen_line_stroke: Option<(Option<u64>, crate::tools::Tool, crate::tools::Tool)>,
     /// A Trim drag is drawing its path (`sketch_tools::trim_drag_*`).
     pub(crate) trim_drag: bool,
+    /// A Free Draw stroke is being drawn (`sketch_tools::freehand_drag_*`).
+    pub(crate) freehand_drag: bool,
     /// Per-body boxes of one world state, held (not just its address, which a later state can
     /// reuse once the old one is freed, so stale boxes would come back).
     pick_bounds: std::sync::Mutex<Option<BodyBounds>>,
@@ -15416,6 +15418,16 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             crate::sketch_tools::trim_drag_to(app, &proj, p);
         }
     }
+    // A Free Draw stroke follows the pointer; letting go makes it a spline.
+    if app.viewport.freehand_drag {
+        let at = ui.input(|i| i.pointer.latest_pos()).filter(|p| rect.contains(*p));
+        if resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
+            app.viewport.freehand_drag = false;
+            crate::sketch_tools::freehand_drag_end(app, &proj, at);
+        } else if let Some(p) = at {
+            crate::sketch_tools::freehand_drag_to(app, &proj, p);
+        }
+    }
     // Selection chords via resolve (add-only Shift is a preference; default both toggle).
     let held_mods = crate::tool_modifiers::Held::from_modifiers(mods);
     let (add, allow_toggle) = crate::tool_modifiers::selection_click(held_mods, app.preferences.selection_shift_add_only);
@@ -15530,6 +15542,19 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 crate::sketch_tools::trim_drag_to(app, &proj, p);
             }
         }
+        // Free Draw draws by press and drag only: the stroke, from where it was pressed.
+        if app.tool.as_ref().is_some_and(|t| t.cmd == crate::sketch_tools::FREEHAND)
+            && !held
+            && primary_nav.is_none()
+            && mode.is_none()
+            && resp.drag_started_by(egui::PointerButton::Primary)
+            && let Some(a) = ui.input(|i| i.pointer.press_origin())
+        {
+            app.viewport.freehand_drag = crate::sketch_tools::freehand_drag_start(app, &proj, a);
+            if app.viewport.freehand_drag {
+                crate::sketch_tools::freehand_drag_to(app, &proj, p);
+            }
+        }
         // Rectangles, circles and polygons also draw by press, drag and release (#1630): the press
         // places the first point as a click there would, the release the second. So does a line
         // with Preferences › Sketch › "Press and drag draws one line" (#7247).
@@ -15557,6 +15582,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && app.viewport.draw_drag.is_none()
             && !freehand
             && !app.viewport.trim_drag
+            && !app.viewport.freehand_drag
             && !app.viewport.menu_press
             && !crate::sketch_line_arc::dragging(app)
             && !crate::dim_view::consumed_outside_press(ui.ctx().viewport_id())
