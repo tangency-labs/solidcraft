@@ -2630,10 +2630,30 @@ pub(crate) fn was_stopped(_e: &KernelError) -> bool {
 /// that distance has it. A strip that would run through another part of the sheet is refused either way.
 ///
 /// Tried only after a refusal, so what was built stays as it was, the wall's part that is left known
-/// as the edge it was. Refused as before where that builds nothing either.
+/// as the edge it was. Refused as before where that builds nothing either. Where no face that grows is
+/// flat there is no such second way to build it ([`grows_a_flat_face`]), and none is tried.
 fn up_to(body: &Body, at: &[Vec3], picked: &[(usize, usize)], tool: &SplitTool, mode: ExtendMode) -> Result<Body> {
+    if !grows_a_flat_face(body, picked) {
+        return up_to_built(body, at, picked, tool, mode, BuiltFor::Target, &mut false);
+    }
     let built = |built, passed: &mut bool| up_to_built(body, at, picked, tool, mode, built, passed).map(|out| (out, ()));
     past_walls_if_refused(body, built).map(|(out, ())| out)
+}
+
+/// Whether a face on a plane is one of those an extension of the `picked` edges grows ([`grown`]). Only
+/// such a face's strips are let go on past the walls beside them ([`Measure::ToTargetPastWalls`]): a
+/// curved face is grown the same way for either ([`Measure`]), so building it again gives the same refusal.
+/// Where the growing faces can't be told, no extension is built at all, and it is none.
+pub(crate) fn grows_a_flat_face(body: &Body, picked: &[(usize, usize)]) -> bool {
+    let record = body.record();
+    let flat = |f: &usize| {
+        let surface = record.faces.get(*f).map(|face| &face.surface);
+        matches!(surface, Some(brep::Surface::Plane { .. } | brep::Surface::PlaneThrough { .. }))
+    };
+    match body.face_count() {
+        1 => flat(&0),
+        _ => grown(body, record, picked).is_ok_and(|g| g.faces.keys().any(flat)),
+    }
 }
 
 /// What `search` builds with each strip ending on the wall beside it, or, where that is refused and it
@@ -3519,6 +3539,9 @@ const NEARLY: f64 = 0.99;
 /// [`up_to_body_built`], and where that is refused after a strip passed the end of the wall beside it at
 /// an inside corner, again with the strips let go on past there, as [`up_to`] does.
 fn up_to_body(body: &Body, at: &[Vec3], picked: &[(usize, usize)], target: (&Body, Beside), mode: ExtendMode) -> Result<(Body, StoppedBy)> {
+    if !grows_a_flat_face(body, picked) {
+        return up_to_body_built(body, at, picked, target, mode, BuiltFor::Target, &mut false);
+    }
     past_walls_if_refused(body, |built, passed| up_to_body_built(body, at, picked, target, mode, built, passed))
 }
 

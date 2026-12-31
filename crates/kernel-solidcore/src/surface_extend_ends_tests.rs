@@ -595,6 +595,24 @@ fn an_edge_at_an_inside_corner_of_a_curved_sheet_extends_where_the_plane_crosses
     assert_refused(extended(&s, &at, ExtendLimit::UpTo(&level(32.0))));
 }
 
+/// A second search with the strips let go past the walls beside them is worth its time only where a flat face
+/// grows: the L's foot, and the round part of a wall that runs on tangent into a flat one, which grows with it.
+/// Not the round part where it meets the flat one at a crease, which stays as it is.
+#[test]
+fn only_an_extension_that_grows_a_flat_face_is_searched_past_the_walls() {
+    let grows = |s: &Body, at: Vec3| {
+        let picked = crate::surface_extend::picked_edges(s.record(), s.size(), &[at]).unwrap();
+        crate::surface_extend::grows_a_flat_face(s, &picked)
+    };
+    assert!(grows(&outline(&ELL), Vec3::new(30.0, 10.0, 0.0)));
+    let round = Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 20.0, start: 0.0, sweep: PI };
+    let wall = |segs: Vec<Seg2>| crate::extrude_sheet(&Plane::XY, &[segs], 0.0, 30.0).unwrap();
+    let top = Vec3::new(0.0, 20.0, 30.0);
+    assert!(!grows(&wall(vec![round]), top));
+    assert!(grows(&wall(vec![round, line([-20.0, 0.0], [-20.0, -10.0])]), top));
+    assert!(!grows(&wall(vec![round, line([-20.0, 0.0], [-30.0, 0.0])]), top));
+}
+
 /// #43244: two edges of the L (0, 0) (40, 0) (40, 10) (20, 10) (20, 25) (0, 25) at once, the foot's end x = 40
 /// and the wall's side x = 20 at the inside corner, up to the plane x = 42 − 0.4 y. It crosses the end
 /// itself at y = 5, so what the foot has past it would go: refused, as past one of several edges no part of
