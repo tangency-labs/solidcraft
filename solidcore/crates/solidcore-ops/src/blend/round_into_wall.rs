@@ -651,6 +651,13 @@ fn with_seams_back(away: &SeamsAway, made: &[usize], options: BlendOptions) -> R
 /// blend's band turned away, where there are any ([`seams_out_of_the_band`]); `None`, `body` untouched, too
 /// where the result is no valid solid with them put back.
 ///
+/// The copy with the seams turned is tried first, and the part as it is next, wherever the copy
+/// gives anything but a result (nothing, too large, a step that failed, an error that stops
+/// nothing): a seam turned changes which pieces a wall's foot is in, and a post whose foot
+/// touches the picked edge, built with its seam where it was, is refused at the touch with the
+/// seam turned. Turning must not take away a part that builds without it. The session's note and
+/// failure are put back between the two, so the second try answers as if it were the only one.
+///
 /// # Errors
 /// The blend's cancellation, the session running out of fuel, and [`Error::ChangedMeanwhile`]
 /// where `body` changed while this was built.
@@ -682,6 +689,7 @@ pub(super) fn blend_into_walls(
         judge: None,
         ..options
     };
+    let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
     let made = match on_the_part(
         &away.body,
         None,
@@ -693,9 +701,18 @@ pub(super) fn blend_into_walls(
         split,
         last,
         pieces,
-    )? {
-        Some(IntoWalls::Made(made)) => made,
-        nothing => return Ok(nothing),
+    ) {
+        Ok(Some(IntoWalls::Made(made))) => made,
+        Err(e) if stops(&e) => return Err(e),
+        // the turn is a try, not a condition: a post that touches the picked edge is refused
+        // with its seam turned, at the touch, and built with it where it was
+        Ok(_) | Err(_) => {
+            crate::session::note_back(note);
+            crate::session::failure_back(failed);
+            return on_the_part(
+                body, order, kind, edges, size, options, no_room, split, last, pieces,
+            );
+        }
     };
     let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
     match with_seams_back(&away, &made, options) {

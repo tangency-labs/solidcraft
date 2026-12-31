@@ -44720,6 +44720,11 @@ mod rim_touching_a_foot {
 
     /// The angles, in degrees about the post's axis, of the seams of its wall's faces.
     fn wall_seams(b: &Body, post: f64) -> Vec<f64> {
+        seams_about(b, post, [10.0, HALF - post])
+    }
+
+    /// [`wall_seams`] of a post about the axis through `centre`.
+    fn seams_about(b: &Body, post: f64, centre: [f64; 2]) -> Vec<f64> {
         let (k, mut brep) = kernel_copy(b);
         let mut out: Vec<f64> = Vec::new();
         for e in brep.edge_list().to_vec() {
@@ -44733,7 +44738,7 @@ mod rim_touching_a_foot {
                 let at = edge::interval(&brep, e).unwrap().evaluate(0.5);
                 let curve = edge::curve(&brep, e).unwrap().unwrap();
                 let p = curve.evaluate_point(&k, at).unwrap();
-                out.push(det::atan2(p.y - (HALF - post), p.x - 10.0).to_degrees());
+                out.push(det::atan2(p.y - centre[1], p.x - centre[0]).to_degrees());
             }
         }
         out
@@ -44794,6 +44799,101 @@ mod rim_touching_a_foot {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Where the Cylinder tool puts a wall's seam, in degrees about its axis from +x.
+    const TOOL_SEAM: f64 = 35.13;
+
+    /// A box from `(low_x, low_y, 0)` to `(post, high_y, high)` with a post of radius `post` and
+    /// height `tall` standing on it about the z axis, as the Cylinder tool joins one: the post
+    /// touches the box's side x = `post` at y = 0, and its wall's seam lies [`TOOL_SEAM`] round
+    /// from the touch.
+    fn box_with_post(low: [f64; 2], high_y: f64, high: f64, post: f64, tall: f64) -> Body {
+        let b = make_box(
+            [low[0], low[1], 0.0],
+            [post - low[0], high_y - low[1], high],
+        )
+        .unwrap();
+        let pin = make_cylinder([0.0, 0.0, high], post, tall).unwrap();
+        let (s, c) = (
+            det::sin(TOOL_SEAM.to_radians()),
+            det::cos(TOOL_SEAM.to_radians()),
+        );
+        pin.transform(&[
+            [c, s, 0.0, 0.0],
+            [-s, c, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+        boolean(b, pin, BooleanOp::Union).unwrap().unwrap()
+    }
+
+    /// (tangency-labs/solidcraft#41015) A post touching the side of a box, the rim along that side
+    /// rounded, with the seam of the post's wall where the Cylinder tool puts it: it ends on the
+    /// top face inside the round's band, past its middle, where it is turned away. With the seam
+    /// turned the round is refused at the touch (the face narrows to a point there), so the part is
+    /// built with the seam where it was, as it was before seams were turned.
+    ///
+    /// The first, both long rims rounded 1: the seam 35.1 degrees from the touch, its end 0.786
+    /// from the rim. The second, the touched rim alone rounded 2: its end 1.092 from the rim.
+    #[test]
+    fn a_touching_post_s_seam_in_the_band_does_not_refuse_the_rim() {
+        all_fixes();
+        // the box's low corner and far side, its height, the post's radius and height, the
+        // round, whether the rim away from the post is rounded too, the volume
+        let parts = [
+            (
+                [-6.793_992, -14.0139],
+                17.1281,
+                8.071,
+                4.318_008,
+                8.324,
+                1.0,
+                true,
+                3267.7139,
+            ),
+            (
+                [-11.007_051, -17.547_75],
+                21.447_25,
+                9.975,
+                5.996_949,
+                3.841,
+                2.0,
+                false,
+                7018.1155,
+            ),
+        ];
+        for (low, high_y, high, post, tall, r, both, want) in parts {
+            let label = format!("post {post}, round {r}");
+            let b = box_with_post(low, high_y, high, post, tall);
+            // the seam ends where it was measured: in the band's outer half
+            let seams = seams_about(&b, post, [0.0, 0.0]);
+            assert!(
+                !seams.is_empty() && seams.iter().all(|a| (a - TOOL_SEAM).abs() < 1e-6),
+                "{label}: seams at {seams:?}"
+            );
+            let off = post * (1.0 - det::cos(TOOL_SEAM.to_radians()));
+            assert!(2.0 * off > r && off < r, "{label}: the seam ends {off} off");
+            // the touched rim on either side of the touch, and the far one
+            let mut edges = Vec::new();
+            let mut pick = |at: [f64; 3]| {
+                let e = edge_at(&b, at);
+                if !edges.contains(&e) {
+                    edges.push(e);
+                }
+            };
+            pick([post, 0.5 * low[1], high]);
+            pick([post, 0.5 * high_y, high]);
+            if both {
+                pick([low[0], 0.5 * low[1], high]);
+            }
+            blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+            whole(&b, &label);
+            let got = volume(&b);
+            assert!((got - want).abs() < 1e-3, "{label}: {got}, not {want}");
+        }
     }
 
     /// A round sized by its chord, or by two distances, is not built in that order: it is refused,
