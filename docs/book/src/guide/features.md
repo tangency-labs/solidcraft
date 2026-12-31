@@ -370,7 +370,13 @@ is the side it bends toward (the inside of a U), and a straight line's is the le
 curve as drawn. Curves that meet end to end are one chain whose corners are mitred; walls that
 cross or meet (a ring and a cross, a honeycomb) become one piece. Every extent, operation and target of an extrude applies, and a taper
 for walls of straight lines or of whole circles. A wall thicker than the
-radius of a curve it follows on the inside is refused. Spline walls follow the exact offset
+radius of a curve it follows on the inside is refused. A closed wall is open at both ends;
+**Close Ends** (`close_ends`: `none`, `start`, `end` or `both`) closes the space inside it with a
+plate as thick as the wall, at the start, at the far end or at both, so a closed outline becomes a
+box with a floor or a hollow part. The start is the end by the sketch; with two sides it is the
+second side's end, and with Symmetric the end below the sketch. A wall that stands inside another joins that
+plate, and what it goes round itself stays open. Closed ends don't yet go with a taper, To Next,
+Symmetric Offset or an end on a slanted or curved face, and say so. Spline walls follow the exact offset
 within 0.0001 mm.
 
 **Sweep** mitres the sharp corners of its path. Where lines and arcs of one plane meet at a corner,

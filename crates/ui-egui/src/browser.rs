@@ -5461,6 +5461,18 @@ pub(crate) fn pick_sketch_into_dialog(app: &mut SolveApp, id: u64) -> bool {
     taken
 }
 
+/// Offer a plain click on a sketch pattern's row to the open dialog, whose Profiles take the
+/// profiles of its sources and copies. Otherwise the click selects as usual.
+pub(crate) fn pick_pattern_into_dialog(app: &mut SolveApp, sketch: u64, pattern: &str) -> bool {
+    if app.applying.is_some() {
+        return false;
+    }
+    let Some(mut d) = app.dialog.take() else { return false };
+    let taken = d.pick_sketch_pattern(&app.session, sketch, pattern);
+    app.dialog = Some(d);
+    taken
+}
+
 /// Selecting an item in the Browser while a dialog is open gives the keyboard back from any
 /// dialog value field so shortcuts such as Show/Hide (`V`) act on the selection instead of
 /// typing into that field (#35034).
@@ -6331,11 +6343,16 @@ fn entry_row(
         app.tree.reveal_construction = None;
     }
     if r.eye {
-        // Ctrl-click (Command on macOS) isolates this body. The engine's isolate
-        // command keeps this body and hides other bodies in one undo step (#17864).
-        let isolate = folder == "bodies" && rows.ui().input(|i| i.modifiers.ctrl || i.modifiers.command);
-        if isolate && !e.bodies.is_empty() {
-            let _ = app.run("browser.visibility", json!({"items": e.bodies, "visible": true, "isolate": true}));
+        // Ctrl-click (Command on macOS) isolates this body, sketch or construction item. The
+        // engine's isolate command keeps it and hides the others of its kind in one undo step
+        // (#17864). A sketch and a construction item go by their feature id, as in `set_visible`.
+        let isolate = rows.ui().input(|i| i.modifiers.ctrl || i.modifiers.command);
+        let kept = match folder {
+            "bodies" => json!(e.bodies),
+            _ => e.key.parse::<u64>().map_or_else(|_| json!([]), |id| json!([id])),
+        };
+        if isolate && kept.as_array().is_some_and(|kept| !kept.is_empty()) {
+            let _ = app.run("browser.visibility", json!({"items": kept, "visible": true, "isolate": true}));
         } else {
             set_visible(app, folder, &[e], !visible);
         }
