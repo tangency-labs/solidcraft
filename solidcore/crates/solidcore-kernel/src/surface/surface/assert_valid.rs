@@ -853,7 +853,7 @@ fn b_spline_surface_assert_valid(k: &Kernel, s: &Surface, r: &mut Reporter<'_>) 
     /*  5 */
     // when surface is not degenerate - check for Planar Control Net that doubles back on itself
     if !degen_point && !degen_curve && !internal_pole && !degen_row {
-        let non_monotonic = net_doubles_back(k, s, &part, tol)?;
+        let non_monotonic = net_doubles_back(k, s, &part, tol, true)?;
         rtn &= r.report(B_SPLINE_SURFACE_TYPE, 5, 0, !non_monotonic, UNDEF, UNDEF)?;
     }
 
@@ -866,7 +866,13 @@ fn b_spline_surface_assert_valid(k: &Kernel, s: &Surface, r: &mut Reporter<'_>) 
 /// degrees between neighbouring steps, where knots inserted into an open net do not certify
 /// it monotone after all ([`certify_monotone_net`]) and the surface is not proved to lie over
 /// a plane without folding ([`certify_over_plane`]).
-fn net_doubles_back(k: &Kernel, s: &Surface, part: &BSplineSurface, tol: f64) -> Result<bool> {
+fn net_doubles_back(
+    k: &Kernel,
+    s: &Surface,
+    part: &BSplineSurface,
+    tol: f64,
+    second_plane: bool,
+) -> Result<bool> {
     let uv_domain = s.natural_uv_domain_with_nurb(k)?;
     let (closed_row, _) = s.is_closed(k, &uv_domain, SurfParamType::U, Some(tol), false)?;
     let (closed_col, _) = s.is_closed(k, &uv_domain, SurfParamType::V, Some(tol), false)?;
@@ -892,7 +898,7 @@ fn net_doubles_back(k: &Kernel, s: &Surface, part: &BSplineSurface, tol: f64) ->
     )?;
     Ok(non_monotonic
         && (closed_row || closed_col || !certify_monotone_net(part, &net)?)
-        && !certify_over_plane(part, &net)?)
+        && !certify_over_plane(part, &net, second_plane)?)
 }
 
 /// (not upstream) Whether `s` fails `SmBSplineSurface` test #5 as [`Surface::assert_valid`]
@@ -905,6 +911,11 @@ fn net_doubles_back(k: &Kernel, s: &Surface, part: &BSplineSurface, tol: f64) ->
 ///
 /// Those of the NURB's making, the degeneracy tests and [`net_doubles_back`].
 pub(crate) fn fails_net_fold_test(k: &Kernel, s: &Surface) -> Result<bool> {
+    net_fold_test(k, s, true)
+}
+
+/// [`fails_net_fold_test`], trying [`certify_over_plane`]'s second plane only where asked.
+fn net_fold_test(k: &Kernel, s: &Surface, second_plane: bool) -> Result<bool> {
     let Some(part) = make_nurb(k, s)? else {
         return Ok(false);
     };
@@ -924,12 +935,14 @@ pub(crate) fn fails_net_fold_test(k: &Kernel, s: &Surface) -> Result<bool> {
     if has_internal_pole(k, s, &part, tol)? || has_degenerate_control_point_row(&part, tol)? {
         return Ok(false);
     }
-    net_doubles_back(k, s, &part, tol)
+    net_doubles_back(k, s, &part, tol, second_plane)
 }
 
-/// [`fails_net_fold_test`] on a B-spline surface.
+/// [`fails_net_fold_test`] on a B-spline surface, as a curve network reads it to shorten a
+/// tangent: without the second plane, which would take a hairpin that does not cross itself
+/// and leave it as long as asked.
 fn spline_fails_net_fold_test(k: &Kernel, s: &BSplineSurface) -> Result<bool> {
-    fails_net_fold_test(k, &Surface::from(s.clone()))
+    net_fold_test(k, &Surface::from(s.clone()), false)
 }
 
 /// (not upstream) The readings of a net that doubles back which a curve network, a layer below,
@@ -988,7 +1001,10 @@ fn advancing_control_lines(net: &ControlPointNet, interior: bool) -> Result<bool
 /// plane (a steep bump on a flat outline turns a control line by nearly 180 degrees at its
 /// top).
 ///
-/// The plane's normal `d` is the net's vector area. A polynomial B-spline's derivative in u
+/// The plane's normal `d` is the net's vector area or, where that proves nothing and
+/// `second_plane` asks for it, the
+/// [`widest_normals_mean`]: a wave whose ends differ in height has its area tilted to the
+/// chord, and folds seen along it. A polynomial B-spline's derivative in u
 /// is a combination, with coefficients not below zero, of the differences of control points
 /// successive in u, and likewise in v. So where `(a x b) . d > 0` for every difference `a`
 /// in u and every difference `b` in v (seen along `d`), the same holds for every mean of the
@@ -1012,9 +1028,11 @@ fn advancing_control_lines(net: &ControlPointNet, interior: bool) -> Result<bool
 /// most `2 D R`. The factor on `S'` is above 0 and turns nothing, and likewise in v. `R`
 /// and the differences come from control points relative to each other, so a surface far
 /// from the origin is not refused for that.
-fn certify_over_plane(part: &BSplineSurface, net: &ControlPointNet) -> Result<bool> {
-    // the least sine of the angle between the two directions that counts as a turn
-    const MIN_SINE: f64 = 1e-9;
+fn certify_over_plane(
+    part: &BSplineSurface,
+    net: &ControlPointNet,
+    second_plane: bool,
+) -> Result<bool> {
     let (nu, nv) = (net.u_count, net.v_count);
     if nu < 2 || nv < 2 || net.weights.iter().any(|w| !w.is_finite() || *w <= 0.0) {
         return Ok(false);
@@ -1048,7 +1066,6 @@ fn certify_over_plane(part: &BSplineSurface, net: &ControlPointNet) -> Result<bo
     if !(length.is_finite() && length > 0.0) {
         return Ok(false);
     }
-    let d = area * (1.0 / length);
     // `D` about the middle of the weights (none: a polynomial net), and `R`
     let least = net.weights.iter().copied().reduce(min2).unwrap_or(1.0);
     let most = net.weights.iter().copied().reduce(max2).unwrap_or(1.0);
@@ -1064,6 +1081,45 @@ fn certify_over_plane(part: &BSplineSurface, net: &ControlPointNet) -> Result<bo
     });
     let rational =
         (1.0 + gamma(8)) * 2.0 * (half / (least + half)) * (high_corner - low_corner).length();
+    Ok(proves_over_plane(net, area * (1.0 / length), rational)
+        || (second_plane
+            && widest_normals_mean(net).is_some_and(|d| proves_over_plane(net, d, rational))))
+}
+
+/// The unit sum of two of the net's cell normals that are far apart: the normal farthest
+/// from the first cell's, and the one farthest from that. Where all the normals lie in one
+/// fan, as a swept wave's do, this is the middle of the fan, however many lean to one side.
+/// Only a direction to try: [`proves_over_plane`] holds the whole net to it.
+fn widest_normals_mean(net: &ControlPointNet) -> Option<Vec3> {
+    let (nu, nv) = (net.u_count, net.v_count);
+    let at = |u: usize, v: usize| net.points.get(u * nv + v).copied();
+    let normals: Vec<Vec3> = (1..nu)
+        .flat_map(|u| (1..nv).map(move |v| (u, v)))
+        .filter_map(|(u, v)| {
+            let n = (at(u, v)? - at(u - 1, v - 1)?).cross(at(u - 1, v)? - at(u, v - 1)?);
+            let length = n.length();
+            (length.is_finite() && length > 0.0).then(|| n * (1.0 / length))
+        })
+        .collect();
+    let farthest = |from: Vec3| {
+        normals
+            .iter()
+            .copied()
+            .min_by(|a, b| a.dot(from).total_cmp(&b.dot(from)))
+    };
+    let one = farthest(*normals.first()?)?;
+    let sum = one + farthest(one)?;
+    let length = sum.length();
+    (length > 0.0).then(|| sum * (1.0 / length))
+}
+
+/// The condition of [`certify_over_plane`] seen along the unit vector `d`, `rational` the
+/// `2 D R` a rational net's differences are widened by.
+fn proves_over_plane(net: &ControlPointNet, d: Vec3, rational: f64) -> bool {
+    // the least sine of the angle between the two directions that counts as a turn
+    const MIN_SINE: f64 = 1e-9;
+    let (nu, nv) = (net.u_count, net.v_count);
+    let at = |u: usize, v: usize| net.points.get(u.checked_mul(nv)?.checked_add(v)?).copied();
     // The differences seen along `d`, each with a bound on its rounding.
     let step = |p: Option<Point3>, q: Option<Point3>| {
         let (p, q) = p.zip(q)?;
@@ -1081,7 +1137,7 @@ fn certify_over_plane(part: &BSplineSurface, net: &ControlPointNet) -> Result<bo
         .map(|(u, v)| step(at(u, v - 1), at(u, v)))
         .collect();
     let (Some(along_u), Some(along_v)) = (along_u, along_v) else {
-        return Ok(false);
+        return false;
     };
     let turn = |a: Vec3, b: Vec3| a.cross(b).dot(d);
     // The u differences within a quarter turn of their mean direction span a cone narrower
@@ -1092,7 +1148,7 @@ fn certify_over_plane(part: &BSplineSurface, net: &ControlPointNet) -> Result<bo
             sum + a * (1.0 / a.length())
         });
     let Some(&start) = along_u.first() else {
-        return Ok(false);
+        return false;
     };
     let (mut low, mut high) = (start.0, start.0);
     // The most the direction of any one of them may be off: a short one inside the cone can be
@@ -1101,7 +1157,7 @@ fn certify_over_plane(part: &BSplineSurface, net: &ControlPointNet) -> Result<bo
     for &(a, error) in &along_u {
         spread = spread.max(error / a.length());
         if a.dot(mean) <= error * mean.length() {
-            return Ok(false);
+            return false;
         }
         if turn(low, a) < 0.0 {
             low = a;
@@ -1110,12 +1166,12 @@ fn certify_over_plane(part: &BSplineSurface, net: &ControlPointNet) -> Result<bo
             high = a;
         }
     }
-    Ok([low, high].iter().all(|&a| {
+    [low, high].iter().all(|&a| {
         along_v.iter().all(|&(b, eb)| {
             let (la, lb) = (a.length(), b.length());
             turn(a, b) > spread * la * lb + eb * la + MIN_SINE * la * lb
         })
-    }))
+    })
 }
 
 /// Knot insertion preserves the surface and its parameterization. A high-degree
@@ -4701,6 +4757,30 @@ mod tests {
         }
     }
 
+    /// tangency-labs/solidcraft#45419: the wave z = x^2 (x - 2) swept 10 along y turns its
+    /// control line by 177 degrees, and its ends differ by 128 in height, so its vector area
+    /// leans along the chord. It is the graph of a height over XY and nowhere folds. The same
+    /// sweep of a cubic with a loop in it does cross itself, and is still refused.
+    #[test]
+    fn issue_45419_a_tall_wave_swept_along_a_line_is_not_a_fold() {
+        let k = Kernel::default();
+        let wave = [
+            [-4.0, -96.0],
+            [-4.0 / 3.0, 224.0 / 3.0],
+            [4.0 / 3.0, -160.0 / 3.0],
+            [4.0, 32.0],
+        ];
+        let looped = [[0.0, 0.0], [30.0, 2.0], [-29.0, 2.0], [1.0, 0.0]];
+        for (profile, folds) in [(wave, false), (looped, true)] {
+            let points: Vec<_> = [0.0, 10.0]
+                .into_iter()
+                .flat_map(|y| profile.map(|[x, z]| [x, y, z]))
+                .collect();
+            let s = bspline(1, 3, &[0.0, 0.0, 1.0, 1.0], &BEZ3, &points);
+            assert_eq!(fails_net_fold_test(&k, &s).unwrap(), folds, "{profile:?}");
+        }
+    }
+
     #[test]
     fn b_spline_net_doubles_back() {
         let mut pts = bicubic_points();
@@ -4866,7 +4946,7 @@ mod tests {
         };
         let proved = |s: &Surface| {
             let part = make_nurb(&k, s).unwrap().unwrap();
-            certify_over_plane(&part, &part.control_point_net().unwrap()).unwrap()
+            certify_over_plane(&part, &part.control_point_net().unwrap(), true).unwrap()
         };
         let rounded = surface(&|n| [1.0 - f64::EPSILON, 1.0, 1.0 + f64::EPSILON][n % 3]);
         assert!(proved(&rounded));

@@ -11029,10 +11029,10 @@ mod tests {
         (s, notes)
     }
 
+    /// The network's own reading of the net, which its tangents are shortened by.
     fn net_doubles_back(s: &BSplineSurface) -> bool {
-        use crate::surface::surface::assert_valid::fails_net_fold_test;
-        use crate::surface::surface::Surface as Whole;
-        fails_net_fold_test(&Kernel::default(), &Whole::from(s.clone())).unwrap()
+        use crate::surface::surface::assert_valid::NET_FOLD_TESTS;
+        (NET_FOLD_TESTS.net)(&Kernel::default(), s).unwrap()
     }
 
     /// #37172: two flat sheets 270 mm apart (z = 0 and z = 270) cut along the same bent edge
