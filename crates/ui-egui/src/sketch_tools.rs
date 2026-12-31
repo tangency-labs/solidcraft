@@ -1173,6 +1173,9 @@ pub fn refine_snap(
     let held = crate::snap_cycle::held(app, sk, lp);
     let lp = held.as_ref().map_or(lp, crate::snap_cycle::Snap::at);
     let free = held.is_none();
+    // Held to a direction, the point takes no snap that would take it off that line.
+    let along = matches!(held, Some(crate::snap_cycle::Snap::Along { .. }));
+    let stays = |p: Vec2| !along || p.dist(lp) <= 1e-9;
     let mid_only = free && crate::tool_modifiers::target_midpoint();
     // Shift midpoint mode: widen the midpoint capture a little and skip other inferences.
     let mid_tol = if mid_only { tol * 1.5 } else { tol };
@@ -1233,9 +1236,9 @@ pub fn refine_snap(
             break;
         }
     }
-    if let Some(crate::snap_cycle::Snap::At { at, label, arg, curves }) = &held {
-        locked =
-            Some((*at, *label, Some(arg.clone()), curves.iter().cloned().map(SnapTarget::Curve).chain([SnapTarget::Point(*at)]).collect(), None));
+    if let Some(crate::snap_cycle::Snap::At { at, label, arg, curves, inferred }) = &held {
+        let targets = curves.iter().cloned().map(SnapTarget::Curve).chain([SnapTarget::Point(*at)]).collect();
+        locked = Some((*at, *label, arg.clone(), targets, inferred.first().cloned()));
     }
     if locked.is_none()
         && free
@@ -1367,6 +1370,12 @@ pub fn refine_snap(
             }
             crate::inference::set_pending(inf);
         }
+        if let Some(crate::snap_cycle::Snap::At { inferred, .. }) = &held {
+            for other in inferred.iter().skip(1) {
+                state.push_label(other.label());
+                crate::inference::add_pending(other.clone());
+            }
+        }
         // Where two guides meet, the point lines up with the two references the guides come from:
         // level with one and plumb with the other (#20859), never with another point that happens
         // to share a coordinate.
@@ -1417,7 +1426,7 @@ pub fn refine_snap(
     let mut best_on: Option<(f64, usize, String, Vec2)> = None;
     if let Some(crate::snap_cycle::Snap::On { at, index, id }) = &held {
         best_on = Some((0.0, *index, id.clone(), *at));
-    } else if !mid_only {
+    } else if !mid_only && !along {
         for (i, c) in sk.curves.iter().enumerate() {
             let (d, q) = match sk.shape(i) {
                 Some(sh) => (sh.dist(lp), sh.project(lp)),
@@ -1435,9 +1444,9 @@ pub fn refine_snap(
 
     let axis_from_prev = (!mid_only && line_tool).then_some(prev).flatten().and_then(|pr| {
         let (dx, dy) = ((lp.x - pr.x).abs(), (lp.y - pr.y).abs());
-        if dy < tol && dx > tol {
+        if dy < tol && dx > tol && stays(Vec2::new(lp.x, pr.y)) {
             Some(("H", pr, Vec2::X))
-        } else if dx < tol && dy > tol {
+        } else if dx < tol && dy > tol && stays(Vec2::new(pr.x, lp.y)) {
             Some(("V", pr, Vec2::Y))
         } else {
             None
@@ -1449,9 +1458,10 @@ pub fn refine_snap(
         && let Some(pr) = prev
     {
         let d = crate::inference::tangent(sk, pr, lp, tol)
-            .or_else(|| crate::inference::through_center(sk, pr, lp, tol))
-            .or_else(|| crate::inference::lines_directions(sk, pr, lp, tol));
-        let e = crate::inference::extension(sk, pr, lp, tol);
+            .filter(|i| stays(i.at))
+            .or_else(|| crate::inference::through_center(sk, pr, lp, tol).filter(|i| stays(i.at)))
+            .or_else(|| crate::inference::lines_directions(sk, pr, lp, tol).filter(|i| stays(i.at)));
+        let e = crate::inference::extension(sk, pr, lp, tol).filter(|i| stays(i.at));
         crate::inference::clear();
         (d, e)
     } else {
@@ -1642,7 +1652,10 @@ pub fn refine_snap(
         return finish(state, lined, arg);
     }
 
-    if level.is_some() || plumb.is_some() {
+    if (level.is_some() || plumb.is_some())
+        && level.iter().all(|l| stays(Vec2::new(lp.x, l.at.y)))
+        && plumb.iter().all(|pl| stays(Vec2::new(pl.at.x, lp.y)))
+    {
         let at = Vec2::new(
             plumb.as_ref().map_or_else(|| g(lp.x, level.as_ref().map_or(lp.y, |l| l.at.y)), |pl| pl.at.x),
             level.as_ref().map_or_else(|| g(lp.y, plumb.as_ref().map_or(lp.x, |pl| pl.at.x)), |l| l.at.y),
@@ -1659,6 +1672,10 @@ pub fn refine_snap(
             lined.push(pl);
         }
         return finish(state, lined, None);
+    }
+
+    if along {
+        return finish(SnapState::new(lp), lined, None);
     }
 
     // 3. A single horizontal or vertical guide that shows takes the cursor onto it (#25163); the
@@ -3247,7 +3264,14 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
             .or_else(|| trim_hover_piece_3d(app, *sketch, id, *point));
         if let Some(world) = trim_world {
             // In the error colour, thicker than a hover: it is what the click deletes.
-            crate::tools::paint_sketch_path(&world, 0, 0.0, painter, proj, Stroke::new(4.5, tk.error));
+            crate::tools::paint_sketch_path(
+                &world,
+                0,
+                0.0,
+                painter,
+                proj,
+                Stroke::new(crate::prefs::sketch_highlight_width(&app.preferences, 4.5), tk.error),
+            );
         }
         // Extend preview: the line or arc that would be added (or the end that would move).
         let extend_world = extend_preview_piece(app, *sketch, id)
@@ -3255,10 +3279,19 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
             .or_else(|| extend_preview_piece_3d(app, *sketch, id, *point));
         if let Some(world) = extend_world {
             // Draw the preview extension line using preview_new color (same as fillet/chamfer preview)
-            crate::tools::paint_sketch_path(&world, 0, 0.0, painter, proj, Stroke::new(2.0, tk.preview_new.gamma_multiply(0.9)));
+            crate::tools::paint_sketch_path(
+                &world,
+                0,
+                0.0,
+                painter,
+                proj,
+                Stroke::new(crate::prefs::sketch_line_width(&app.preferences, 2.0), tk.preview_new.gamma_multiply(0.9)),
+            );
         }
     }
     let stroke = Stroke::new(1.5, tk.sketch_accent);
+    // What is being drawn is as thick as the sketch's curves (#12374).
+    let drawn = Stroke::new(crate::prefs::sketch_line_width(&app.preferences, 1.5), tk.sketch_accent);
     // A Trim drag: the pieces it will remove, then the path drawn so far.
     if t.cmd == "sketch.trim" && !t.pts.is_empty() {
         TRIM_REMOVED.with(|r| {
@@ -3297,11 +3330,11 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
             // The Line tool switched to tangent arcs: the arc a click makes, or (straight ahead,
             // where there is none) only a faint guide.
             match crate::sketch_line_arc::preview_arc(&ss.sketch, t, *h) {
-                Some(arc) => crate::tools::paint_preview_curve(arc, &ss.plane, painter, proj, stroke, mode),
+                Some(arc) => crate::tools::paint_preview_curve(arc, &ss.plane, painter, proj, drawn, mode),
                 None => crate::tools::paint_sketch_path(&[ss.plane.to_world(last.0), hw], mode, 0.0, painter, proj, faint),
             }
         } else {
-            crate::tools::paint_sketch_path(&[ss.plane.to_world(last.0), hw], mode, 0.0, painter, proj, stroke);
+            crate::tools::paint_sketch_path(&[ss.plane.to_world(last.0), hw], mode, 0.0, painter, proj, drawn);
         }
     }
     if let Some(hover) = t.hover.as_ref()
@@ -3313,15 +3346,15 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
             crate::sketch_dims::locked_value(app, t, "Width"),
         )
     {
-        crate::tools::paint_preview_curve(curve, &ss.plane, painter, proj, stroke, crate::sketch_palette::mode(app));
+        crate::tools::paint_preview_curve(curve, &ss.plane, painter, proj, drawn, crate::sketch_palette::mode(app));
     }
     // Picked curves and points highlighted with normal selection styling.
     let mut display_budget = solidcraft_engine::render::SamplingBudget::new(32_768, 65_536);
     for id in t.picks.iter().filter(|x| *x != "|") {
         if let Some(ci) = ss.sketch.curve_index(id) {
-            crate::tools::highlight_curve(&ss.sketch, ci, &ss.plane, painter, proj, &mut display_budget);
+            crate::tools::highlight_curve(app, &ss.sketch, ci, &ss.plane, painter, proj, &mut display_budget);
         } else if let Some(w) = ss.sketch.wire_index(id).and_then(|wi| ss.sketch.wires.get(wi)) {
-            let sel = Stroke::new(3.5, solidcraft_theme::Tokens::view().sel_edge);
+            let sel = Stroke::new(crate::prefs::sketch_highlight_width(&app.preferences, 3.5), solidcraft_theme::Tokens::view().sel_edge);
             crate::tools::paint_sketch_path(&w.pts, 0, 0.0, painter, proj, sel);
         } else if let Some(sp) = ss.sketch.wire_point(id).and_then(|p| ss.sketch.wire_point_at(&p)).and_then(|p| proj.to_screen(p)) {
             crate::tools::highlight_point(painter, sp);
@@ -3339,9 +3372,9 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
             // A curve of another sketch (Project to Surface, Intersection Curve) is lit in that
             // sketch's own plane (#15083).
             if let Some(ci) = ext.sketch.curve_index(curve) {
-                crate::tools::highlight_curve(&ext.sketch, ci, &ext.plane, painter, proj, &mut display_budget);
+                crate::tools::highlight_curve(app, &ext.sketch, ci, &ext.plane, painter, proj, &mut display_budget);
             } else if let Some(w) = ext.sketch.wire_index(curve).and_then(|wi| ext.sketch.wires.get(wi)) {
-                let sel = Stroke::new(3.5, solidcraft_theme::Tokens::view().sel_edge);
+                let sel = Stroke::new(crate::prefs::sketch_highlight_width(&app.preferences, 3.5), solidcraft_theme::Tokens::view().sel_edge);
                 crate::tools::paint_sketch_path(&w.pts, 0, 0.0, painter, proj, sel);
             }
         }
@@ -3693,10 +3726,11 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
     let hovered = hovered_at.as_ref().filter(|(_, fixed, _)| fixed.is_none()).map(|(id, _, _)| id.clone());
     let hovered_fixed = hovered_at.as_ref().and_then(|(_, fixed, _)| *fixed);
     let mut display_budget = solidcraft_engine::render::SamplingBudget::new(32_768, 65_536);
+    let lit = Stroke::new(crate::prefs::sketch_highlight_width(&app.preferences, 3.0), tk.accent.gamma_multiply(0.7));
     // A hovered Fix glyph of fixed geometry lights that geometry up.
     match hovered_fixed {
         Some(Fixed::Curve(ci)) => {
-            crate::tools::paint_curve(&ss.sketch, ci, &ss.plane, painter, proj, Stroke::new(3.0, tk.accent.gamma_multiply(0.7)), &mut display_budget);
+            crate::tools::paint_curve(&ss.sketch, ci, &ss.plane, painter, proj, lit, &mut display_budget);
         }
         Some(Fixed::Point(pi)) => {
             if let Some(q) = ss.sketch.point(pi).and_then(|q| proj.to_screen(ss.plane.to_world(q))) {
@@ -3710,7 +3744,7 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
         if let Some(c) = ss.sketch.wire_constraints.iter().find(|c| &c.id == id) {
             for wire in c.kind.wires() {
                 if let Some(w) = ss.sketch.wire_index(wire).and_then(|i| ss.sketch.wires.get(i)) {
-                    crate::tools::paint_sketch_path(&w.pts, 0, 0.0, painter, proj, Stroke::new(3.0, tk.accent.gamma_multiply(0.7)));
+                    crate::tools::paint_sketch_path(&w.pts, 0, 0.0, painter, proj, lit);
                 }
             }
         }
@@ -3724,7 +3758,7 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
             },
         );
         for ci in cs {
-            crate::tools::paint_curve(&ss.sketch, ci, &ss.plane, painter, proj, Stroke::new(3.0, tk.accent.gamma_multiply(0.7)), &mut display_budget);
+            crate::tools::paint_curve(&ss.sketch, ci, &ss.plane, painter, proj, lit, &mut display_budget);
         }
         for pi in ps {
             if let Some(q) = ss.sketch.point(pi).and_then(|q| proj.to_screen(ss.plane.to_world(q))) {
@@ -4099,8 +4133,7 @@ fn glyph_anchors(sk: &solidcraft_engine::sketch::Sketch, k: &solidcraft_engine::
     }
 }
 
-/// Active snap/constraint labels at the cursor (in display order), for tests.
-#[cfg(test)]
+/// Active snap/constraint labels at the cursor (in display order).
 pub(crate) fn current_snap_labels() -> Vec<&'static str> {
     SNAP.with(|s| s.borrow().as_ref().map(|snap| snap.labels.clone()).unwrap_or_default())
 }
@@ -4236,7 +4269,7 @@ fn snap_hint(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         match target {
             SnapTarget::Curve(id) if !inf_curves.iter().any(|c| c == id) => {
                 if let Some(ci) = ss.sketch.curve_index(id) {
-                    crate::tools::highlight_curve(&ss.sketch, ci, &ss.plane, painter, proj, &mut display_budget);
+                    crate::tools::highlight_curve(app, &ss.sketch, ci, &ss.plane, painter, proj, &mut display_budget);
                 }
             }
             SnapTarget::Point(pt) => {
