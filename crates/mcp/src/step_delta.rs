@@ -119,7 +119,8 @@ fn note_is_content(command: &str) -> bool {
 /// The command's own warnings: `warning`, `note` and `notice.message` of its reply, then each
 /// entry of `warnings`: a text as it is, and a feature's warning (`{feature, warning}`, as
 /// `parameters.change` lists them) as `feature: warning`. A feature whose warning ended (`null`)
-/// warns of nothing.
+/// warns of nothing. Then `mate_warnings`, the joints a parameter change broke, and `failing_joints`,
+/// those another change did, as `name: why`.
 fn reply_warnings(command: &str, reply: &Value) -> Vec<String> {
     let mut out = Vec::new();
     let note = if note_is_content(command) { &Value::Null } else { &reply["note"] };
@@ -135,18 +136,22 @@ fn reply_warnings(command: &str, reply: &Value) -> Vec<String> {
             _ => None,
         }));
     }
+    out.extend(reply["mate_warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string));
+    if let Some(joints) = reply["failing_joints"].as_array() {
+        out.extend(joints.iter().filter_map(|j| Some(format!("{}: {}", j["name"].as_str()?, j["why"].as_str()?))));
+    }
     out
 }
 
-/// Newly failing features reported by a command's reply (`failing: [{feature, error}]`), such as
-/// features after the timeline rollback marker that `timeline.delete` checks on the whole history
-/// (#36073).
+/// Newly failing features reported by a command's reply (`failing: [{feature, error}]` or
+/// `batch`'s `[{name, error}]`), such as features after the timeline rollback marker that
+/// `timeline.delete` checks on the whole history (#36073).
 fn reply_failing(reply: &Value) -> Vec<String> {
     let Some(list) = reply["failing"].as_array() else { return Vec::new() };
     list.iter()
         .filter_map(|f| {
             let error = f["error"].as_str().filter(|e| !e.is_empty())?;
-            let feature = match f.get("feature") {
+            let feature = match f.get("feature").filter(|v| !v.is_null()).or_else(|| f.get("name").filter(|v| !v.is_null())) {
                 None => "a feature",
                 Some(v) => v.as_str().filter(|s| !s.is_empty())?,
             };
@@ -203,6 +208,10 @@ mod tests {
         assert_eq!(reply_warnings("drawing.note.add", &reply), ["w"]);
         assert_eq!(reply_warnings("markup.add", &json!({"note": "fix the hole"})), Vec::<String>::new());
         assert_eq!(reply_warnings("solid.hole", &json!({"note": "measured from the entry face"})), ["measured from the entry face"]);
+        // #40563: a joint the change broke is a warning too, so a short step list keeps the step.
+        assert_eq!(reply_warnings("parameters.change", &json!({"warnings": ["w"], "mate_warnings": ["joint"]})), ["w", "joint"]);
+        let edited = json!({"feature": 5, "failing_joints": [{"joint": 9, "name": "Pin", "why": "the face no longer exists"}]});
+        assert_eq!(reply_warnings("timeline.edit", &edited), ["Pin: the face no longer exists"]);
     }
 
     /// A parameter change lists the features whose warning it gave, changed or ended as
@@ -224,7 +233,7 @@ mod tests {
     /// the first, a parameter change that makes the hole fail, and an undo.
     #[test]
     fn the_session_s_delta_is_the_one_read_through_the_control_channel() {
-        let mut h = crate::backend::Headless::default();
+        let mut h = crate::tests::plain_headless();
         let read = |h: &mut crate::backend::Headless| Snapshot(Arc::new(StepState::read(read_bodies(h), read_failing(h))));
         let steps = [
             ("parameters.change", json!({"name": "depth", "expression": "10 mm"})),

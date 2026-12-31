@@ -124,6 +124,59 @@ const SIDE_INDEX: &str = "a side or blend index of the Join is past its two side
 const PER_BLEND: &str = "the Join has no solver or geometry for a blend, though the loop that \
      resolves its solvers takes one solver and one geometry for each of its one or two blends";
 
+impl FilletCorner {
+    /// Whether all side seams of a tangent Join lie in both square end-cap planes.
+    /// Such a seam can bound either round independently. Otherwise the contact-line
+    /// transition can move past the cap on inclined supports. If the original split
+    /// refuses, a shared pass can avoid that cap; it need not build every such join.
+    /// The extrema of each seam's exact curve, projected onto each cap normal, bound
+    /// its whole interval; the corner's existing positional tolerance is unchanged.
+    ///
+    /// # Errors
+    /// Missing corner topology, or errors evaluating the exact tangents and curve bounds.
+    pub(crate) fn join_has_square_side_seams(&self, k: &Kernel, target: &Brep) -> Result<bool> {
+        use crate::topology::{edge, vertex};
+
+        let at = self.vertex.ok_or_else(|| invalid("Join without vertex"))?;
+        let point = vertex::point(target, at)?;
+        let (first, second) = self.filleted_edgeuses()?;
+        let first = eu1::edge(target, first)?.ok_or_else(|| invalid("Join use without edge"))?;
+        let second = eu1::edge(target, second)?.ok_or_else(|| invalid("Join use without edge"))?;
+        let sides: Vec<_> = vertex::edges(target, at, None)?
+            .into_iter()
+            .filter(|&e| e != first && e != second)
+            .collect();
+        if sides.is_empty() {
+            return Ok(false);
+        }
+        for blended in [first, second] {
+            let tangent = vertex::edge_end_tangent(
+                k,
+                target,
+                blended,
+                edge::start_vertex(target, blended)? == Some(at),
+            )?;
+            let basis @ [normal, _, _] = tangent.make_unit_ortho_vectors(None)?;
+            let origin = point.dot(normal);
+            for &side in &sides {
+                let curve = edge::curve(target, side)?
+                    .ok_or_else(|| invalid("Join side edge without curve"))?;
+                let bounds =
+                    curve.calculate_tight_pseudo_box(k, &edge::interval(target, side)?, basis)?;
+                let Some(projected) = bounds.interval(0) else {
+                    return Ok(false);
+                };
+                if !((projected.min() - origin).abs() <= self.approx_tol_3d
+                    && (projected.max() - origin).abs() <= self.approx_tol_3d)
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+}
+
 /// The live solver `id` (`NULL`: a reviewed `Defect`, `SM_ERR_NULL_POINTER`).
 fn live(solvers: &[Option<SolverObject>], id: Option<FilletSolverId>) -> Result<&FilletSolver> {
     let id = id.ok_or_else(|| missing_defect(OP, NO_SOLVER_OF_BLENDED_EU))?;
@@ -403,8 +456,8 @@ fn unequal_blends(
         }
         (Some(SolverObject::ConstantDistance(a)), Some(SolverObject::ConstantDistance(b)))
             if cliff_join
-                && a.solver.station_setbacks().is_none()
-                && b.solver.station_setbacks().is_none() =>
+                && a.solver.station_size().is_none()
+                && b.solver.station_size().is_none() =>
         {
             ([a.distance(); 2], [b.distance(); 2], FitKind::Chord)
         }
@@ -1098,6 +1151,35 @@ impl FilletCorner {
             join_sides(target, &solver_eus, &all_eus)?
         };
         let rolled = rolled_sides(target, solvers, &solver_eu_solvers, &side, &mut between)?;
+        // The original seam is now internal to the shared support.
+        // The other rail meets the seam from the far end of this link.
+        let mut crossed = [None; 2];
+        for (idx, id) in solver_eu_solvers.iter().enumerate() {
+            let fs = live(solvers, *id)?;
+            if let Some(seams) = fs.crossed_seams {
+                for (((slot, edges), own), shared) in
+                    crossed.iter_mut().zip(&mut between).zip(side).zip(rolled)
+                {
+                    if shared.is_some() {
+                        continue;
+                    }
+                    let rail =
+                        fs.find_index_of_rail_on_face(target, own.get(idx).copied().flatten())?;
+                    let dest = need(
+                        fs.rolled_faces.get(rail).copied().flatten(),
+                        "missing crossed support",
+                    )?;
+                    let seam = need(seams.get(rail).copied(), "missing seam index")?;
+                    let first = if idx == 0 { Some(dest) } else { own[0] };
+                    let eu = need(
+                        crate::topology::edge::edgeuse_of_face(target, seam, first)?,
+                        "missing crossed seam",
+                    )?;
+                    *edges = vec![eu];
+                    *slot = Some(eu);
+                }
+            }
+        }
         let cusp = cusp_sides(
             k,
             target,
@@ -1170,24 +1252,28 @@ impl FilletCorner {
         for (ee, &s) in [first, other].iter().enumerate() {
             let fv = new_corner_vertex(k, pseudo, corner)?;
             if on_edge.get(s).copied().unwrap_or(false) {
-                let side_eu = find_side_edgeuse(
-                    target,
-                    *solver_eus.first().ok_or_else(|| {
-                        defect(
-                            OP,
-                            "the Join has no blended edge use, though it was checked above to \
+                let side_eu = if let Some(c) = crossed.get(s).copied().flatten() {
+                    c
+                } else {
+                    find_side_edgeuse(
+                        target,
+                        *solver_eus.first().ok_or_else(|| {
+                            defect(
+                                OP,
+                                "the Join has no blended edge use, though it was checked above to \
                              have one or two",
-                        )
-                    })?,
-                    *between.get(s).and_then(|b| b.first()).ok_or_else(|| {
-                        defect(
-                            OP,
-                            "the side of the Join on an edge has no edge between the blends, \
+                            )
+                        })?,
+                        *between.get(s).and_then(|b| b.first()).ok_or_else(|| {
+                            defect(
+                                OP,
+                                "the side of the Join on an edge has no edge between the blends, \
                              though it is on an edge where it has exactly one",
-                        )
-                    })?,
-                )?
-                .ok_or_else(|| shape_not_built(OP, CornerShape::SideEdgeNotBesideBlend))?;
+                            )
+                        })?,
+                    )?
+                    .ok_or_else(|| shape_not_built(OP, CornerShape::SideEdgeNotBesideBlend))?
+                };
                 let v = pseudo.fillet_vertex_mut(fv)?;
                 v.set_point_class(PointClassType::Edgeuse, Some(EntityRef::Edgeuse(side_eu)));
                 v.set_fillet_vertex_type(FilletVertexType::RailXEdgeuse);
@@ -1364,7 +1450,7 @@ impl FilletCorner {
             let Some(side_eu) = find_side_edgeuse(target, eu1_, only)? else {
                 continue;
             };
-            if crate::blend::blend_corner::end::side_edgeuse_across_seam_vertex(
+            if crate::blend::blend_corner::end::side_edgeuse_across_seam_or_split_vertex(
                 k,
                 target,
                 side_eu,

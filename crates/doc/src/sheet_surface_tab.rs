@@ -113,10 +113,12 @@ impl SurfaceSheet {
                 }
             }
         }
-        // The panel's joints: each runs along a line of its chart, the panel's material on one
+        // The panel's bends: each runs along a line of its chart, the panel's material on one
         // side (an `a` anchor's on its left, a `b` anchor's on its right, see
-        // [`solidcraft_feature_sheet_metal::Anchor`]). Across the line, along its length, is the bend's zone
-        // or the next panel: no part of this one. These are the strips across them, along what
+        // [`solidcraft_feature_sheet_metal::Anchor`]). Across a bend line, along its length, is the
+        // bend's zone: no part of this panel. Rips and seams have no bend zone (a tab extending
+        // across a closed-corner rip is checked in 3D by `clear_folded` and in the flat by
+        // `flat_apart` / `cut_by_rips`, #34870). These are the strips across bends, along what
         // `cuts` (panel `i`'s chart) leave of each bend: where a cut took a bend away, the tab
         // may fill the gap (see [`Self::fill_cuts`], which checks what it fills).
         let reach = {
@@ -127,17 +129,15 @@ impl SurfaceSheet {
         let across = |cuts: &[Region2]| {
             let mut strips = Vec::new();
             for joint in &self.sheet.joints {
-                let (length, bend) = match &joint.kind {
-                    JointKind::Bend(b) => (b.length, true),
-                    JointKind::Rip(r) => (r.edges.0.first().zip(r.edges.0.last()).map_or(0.0, |(p, q)| p.dist(*q)), false),
-                    JointKind::Seam => continue,
+                let JointKind::Bend(b) = &joint.kind else {
+                    continue;
                 };
+                let length = b.length;
                 for (an, away) in [(&joint.a, -1.0), (&joint.b, 1.0)] {
                     if an.panel != i {
                         continue;
                     }
-                    let left =
-                        if bend && !cuts.is_empty() { crate::sheet_surface_convert::left_along(an, length, cuts, 1e-6) } else { vec![(0.0, length)] };
+                    let left = if !cuts.is_empty() { crate::sheet_surface_convert::left_along(an, length, cuts, 1e-6) } else { vec![(0.0, length)] };
                     let across = an.dir.perp() * away;
                     for (from, to) in left {
                         let (p, q) = (an.origin + an.dir * from, an.origin + an.dir * to);
@@ -224,7 +224,7 @@ impl SurfaceSheet {
                 }
             }
         }
-        let shrink = (t * 1e-3).max(1e-6);
+        let shrink = crate::sheet_surface_through::touch(t);
         let overlaps = |o: &solidcraft_geom::Aabb3| {
             let part = |lo: f64, hi: f64, olo: f64, ohi: f64| hi.min(ohi) - lo.max(olo) > shrink;
             part(b.min.x, b.max.x, o.min.x, o.max.x) && part(b.min.y, b.max.y, o.min.y, o.max.y) && part(b.min.z, b.max.z, o.min.z, o.max.z)
@@ -254,12 +254,7 @@ impl SurfaceSheet {
                 Some(body) => &*body,
                 None => &*tab.insert(slab_body(&frame, added)?),
             };
-            let meets = match solidcraft_kernel::boolean(tab, &theirs, BoolOp::Intersect) {
-                Ok(None) => false,
-                Ok(Some(common)) => solidcraft_kernel::measure_mass(&common).map_or(true, |m| m.volume > 0.0 && overlaps(&m.bbox)),
-                Err(_) => true,
-            };
-            if meets {
+            if !matches!(crate::sheet_surface_through::shared(tab, &theirs, shrink), Ok(None)) {
                 return err(TAB_OVERLAPS);
             }
         }

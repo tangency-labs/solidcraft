@@ -247,8 +247,8 @@ fn compute_value(
     level: solidcraft_engine::schema::ParamCheck,
 ) -> solidcraft_engine::Result<serde_json::Value> {
     solidcraft_engine::schema::run_read_query_checked(level, params, "form.prototype.validate", || {
-        let args: solidcraft_engine::schema::forms_prototype::Validate =
-            serde_json::from_value(params.clone()).map_err(|error| solidcraft_engine::EngineError::Other(error.to_string()))?;
+        // The refusal the command gives, in the same words (the command and the parameter named).
+        let args: solidcraft_engine::schema::forms_prototype::Validate = solidcraft_engine::schema::check::read("form.prototype.validate", params)?;
         Ok(json!(input.check(&args)?))
     })
 }
@@ -463,6 +463,8 @@ fn show_check_button(app: &mut SolveApp, ui: &mut egui::Ui) {
 pub(super) fn show_check(app: &mut SolveApp, ui: &mut egui::Ui) {
     show_check_button(app, ui);
     show_details(app, ui);
+    ui.separator();
+    cage_check::show(app, ui);
 }
 fn show_details(app: &SolveApp, ui: &mut egui::Ui) {
     ui.add(egui::Label::new(tr!(app, "forms.diagnostics.sample_limit")).wrap());

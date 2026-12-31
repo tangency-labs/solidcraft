@@ -1,1 +1,0 @@
-offset: a concave arc and a convex line chamfered together on a hollowed quarter cylinder build (#35737)
