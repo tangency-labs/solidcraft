@@ -908,7 +908,7 @@ fn a_top_moved_down_past_a_hole_beside_a_slope_leaves_no_fin() {
     let triangle = (height - low) * (height - low) / slope / 2.0;
     let want = (45.0 * height - triangle) * 30.0 - PI * radius * radius * height;
     let got = volume_of(&mut s, "P");
-    assert!((want - 18_603.2465).abs() < 1e-3 && (got - want).abs() < 1e-3, "{got} for {want}");
+    assert!((want - 18_603.246_5).abs() < 1e-3 && (got - want).abs() < 1e-3, "{got} for {want}");
     let faces = s.world_state().unwrap().body("P").unwrap().body.face_count();
     assert_eq!(faces, 8, "the fin's two walls are gone");
 }
