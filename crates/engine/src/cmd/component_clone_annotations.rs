@@ -1,9 +1,9 @@
-//! The annotation planes, dimensions, datums, tolerance frames and notes of a copied component: its copy has its own,
+//! The annotation planes, dimensions, datums, tolerance frames, surface textures and notes of a copied component: its copy has its own,
 //! on its own faces and edges and as far from them as the original's are (#42642).
 use super::{CMD, FrozenBodyInfo, Mat, Result, Session, bad, cloned_path};
 use crate::cmd::annotation_check::measures_askew;
 use crate::cmd::notes::MAX_NOTES;
-use solidcraft_doc::annotations::{AnnotationPlane, MAX_PLANES, ModelControls, ModelDatum, ModelFrame, PlaneSource};
+use solidcraft_doc::annotations::{AnnotationPlane, MAX_PLANES, ModelControls, ModelDatum, ModelFrame, ModelTexture, PlaneSource};
 use solidcraft_doc::model_ref::{ModelEdge, ModelFace, Status};
 use solidcraft_doc::notes::Note;
 use solidcraft_doc::{Document, FaceMap, FeatureKind, ModelState, PlaneRef};
@@ -174,6 +174,10 @@ fn datum_name(datum: &ModelDatum, plane: &str) -> String {
     format!("datum {} on {plane}", datum.letters)
 }
 
+fn texture_name(texture: &ModelTexture, plane: &str) -> String {
+    format!("surface texture {} on {plane}", texture.id)
+}
+
 fn dimension_name(id: &str, plane: &str) -> String {
     format!("dimension {id} on {plane}")
 }
@@ -249,6 +253,7 @@ pub(super) fn copy(scratch: &mut Session, maps: &CopyMaps<'_>) -> Result<Vec<Str
             sketch,
             frames: Vec::new(),
             datums: Vec::new(),
+            textures: Vec::new(),
             hidden: plane.hidden,
         };
         for datum in &plane.datums {
@@ -261,6 +266,12 @@ pub(super) fn copy(scratch: &mut Session, maps: &CopyMaps<'_>) -> Result<Vec<Str
             match maps.controls(&scratch.doc, &places, &copy.sketch, &frame.controls) {
                 Some(controls) => copy.frames.push(ModelFrame { id: scratch.doc_mut().allocate_id()?, controls, ..frame.clone() }),
                 None => left.push(stays(&frame_name(frame, &plane.name))),
+            }
+        }
+        for texture in &plane.textures {
+            match maps.controls(&scratch.doc, &places, &copy.sketch, &texture.controls) {
+                Some(controls) => copy.textures.push(ModelTexture { id: scratch.doc_mut().allocate_id()?, controls, ..texture.clone() }),
+                None => left.push(stays(&texture_name(texture, &plane.name))),
             }
         }
         planes.insert(plane.id, copy.id);
@@ -340,6 +351,12 @@ pub(super) fn drop_lost(scratch: &mut Session, from: usize, source: &Document, c
         copy.frames.retain(|frame| {
             found(&frame.controls) || {
                 left.push(stays(&frame_name(frame, &plane.name)));
+                false
+            }
+        });
+        copy.textures.retain(|texture| {
+            found(&texture.controls) || {
+                left.push(stays(&texture_name(texture, &plane.name)));
                 false
             }
         });

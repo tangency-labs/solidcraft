@@ -331,6 +331,7 @@ fn plane_for(s: &mut Session, planes: &mut BTreeMap<u64, u64>, component: u64, o
         sketch: solidcraft_sketch::Sketch::new(),
         frames: Vec::new(),
         datums: Vec::new(),
+        textures: Vec::new(),
         hidden: false,
     });
     probe.validate().map_err(|e| EngineError::Other(e.to_string()))?;

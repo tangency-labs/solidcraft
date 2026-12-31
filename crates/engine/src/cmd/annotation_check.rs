@@ -2,11 +2,12 @@
 //! person or a script acts on, each finding with the fix. Each comes from the rule that already
 //! says it: a plane's and a reference's status as `annotation.list` gives it, the GD&T findings
 //! ([`solidcraft_doc::annotations::Annotations::findings`]) and a bend note's status as
-//! `bend_note.list` gives it. Beside those, two rules of its own: a frame or datum feature names a
-//! face or edge of a body of another component than its plane's, and one on a plane dimension
-//! needs that dimension to measure a feature of size. Whether a frame's type, datums and zone fit
-//! what it is on is [`super::annotation_rules`]', which `annotation.choices` asks too. Nothing is
-//! refused or changed.
+//! `bend_note.list` gives it. Beside those, three rules of its own: a frame, datum feature or
+//! surface texture names a face or edge of a body of another component than its plane's, a frame or
+//! datum feature on a plane dimension needs that dimension to measure a feature of size, and two
+//! surface textures ask different things of one parameter on one face. Whether a frame's type,
+//! datums and zone fit what it is on is [`super::annotation_rules`]', which `annotation.choices`
+//! asks too. Nothing is refused or changed.
 
 use std::collections::BTreeMap;
 
@@ -24,6 +25,7 @@ use super::CommandSpec;
 use super::annotation::{PlaneNow, plane_now, reference_status, standard_of};
 use super::annotation_coverage::{COMPARE, Recorder, checked, compare};
 use super::annotation_rules::{Answer, Asked, End, RULES, datums_of, element, fix, judge_recording, named, shown_on, span};
+use super::annotation_texture::conflicts;
 use crate::schema::annotation::{
     CheckCount, CheckFinding, CheckKind, CheckParams, CheckResult, CheckedRecord, CompareChecks, CoverageDiff, UncheckedResult,
 };
@@ -40,7 +42,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CHECK, "Check Annotatio
     .read_only()
     .contract(&CONTRACT)
     .output(output_schema_for::<CheckResult>)
-    .params("component?: id (default: every component), coverage?: bool (default: false) → {coverage?: report for annotation.check.compare, findings: [{kind, object: {kind: plane|frame|datum|dimension|bend_note, id}, plane?, component, why, fix}], counts: [{kind, count}], unchecked?: [{rule, object, plane, component, why}]}: what makes the model annotations wrong, in plane order (on each plane: the plane, its dimensions, datums, frames), then the dimensions of ordinary sketches that have a tolerance or are exact (sketch: the sketch's id, in place of plane), then the bend notes. kind is one of a closed list: lost, ambiguous, suppressed, failed, unmeasurable (a plane, frame, datum, dimension or bend note whose reference isn't found as one thing, depends on a suppressed or failed feature, or can't be worked out yet; a plane's dimensions, frames and datums are not listed again for their plane's status), missing_datum (a frame naming a datum letter no datum feature of its component has), invalid_frame (a frame whose grammar its component's standard or its pick refuses), duplicate_datum (a datum feature whose letters another of its component has too), other_component (a frame or datum feature on a face or edge of a body of another component than its plane's), not_a_size (a frame or datum feature on a plane dimension that measures no feature of size: one end at the centre of a circle or arc, a pattern's spacing, a length along an arc, or two faces that face the same way), turned_part (a plane with dimensions that an older version put on a face of a part standing turned: they can measure wrong lengths until the plane and its dimensions are made again), shape_mismatch (a form tolerance on a shape it is not the form of, such as flatness on a hole's wall), self_datum (a frame naming its own feature as a datum), angle_mismatch (parallelism or perpendicularity whose first datum with a direction isn't at 0° or 90° to its feature), no_datum_axis (a runout with no datum that gives an axis), zone_shape (a diameter zone on the distance between two flat faces). The last five are read off the exact model and are the rules annotation.choices {plane, controls} answers by; unchecked lists each frame they couldn't judge (a free-form face, a datum not found) and why. fix says what fixes it and with which command. Lost records are kept, never deleted. Read-only: the same design always gives the same answer."),
+    .params("component?: id (default: every component), coverage?: bool (default: false) → {coverage?: report for annotation.check.compare, findings: [{kind, object: {kind: plane|frame|datum|dimension|texture|bend_note, id}, plane?, component, why, fix}], counts: [{kind, count}], unchecked?: [{rule, object, plane, component, why}]}: what makes the model annotations wrong, in plane order (on each plane: the plane, its dimensions, datums, frames, surface textures), then the dimensions of ordinary sketches that have a tolerance or are exact (sketch: the sketch's id, in place of plane), then the bend notes. kind is one of a closed list: lost, ambiguous, suppressed, failed, unmeasurable (a plane, frame, datum, dimension, surface texture or bend note whose reference isn't found as one thing, depends on a suppressed or failed feature, or can't be worked out yet; a plane's dimensions, frames, datums and surface textures are not listed again for their plane's status), missing_datum (a frame naming a datum letter no datum feature of its component has), invalid_frame (a frame whose grammar its component's standard or its pick refuses), duplicate_datum (a datum feature whose letters another of its component has too), other_component (a frame, datum feature or surface texture on a face or edge of a body of another component than its plane's), not_a_size (a frame or datum feature on a plane dimension that measures no feature of size: one end at the centre of a circle or arc, a pattern's spacing, a length along an arc, or two faces that face the same way), turned_part (a plane with dimensions that an older version put on a face of a part standing turned: they can measure wrong lengths until the plane and its dimensions are made again), conflicting_texture (a surface texture that gives a parameter another value or acceptance rule than an earlier one on the same face, or a lower limit above the other's upper one; µin are compared with µm by their exact ratio), shape_mismatch (a form tolerance on a shape it is not the form of, such as flatness on a hole's wall), self_datum (a frame naming its own feature as a datum), angle_mismatch (parallelism or perpendicularity whose first datum with a direction isn't at 0° or 90° to its feature), no_datum_axis (a runout with no datum that gives an axis), zone_shape (a diameter zone on the distance between two flat faces). The last five are read off the exact model and are the rules annotation.choices {plane, controls} answers by; unchecked lists each frame they couldn't judge (a free-form face, a datum not found) and why. fix says what fixes it and with which command. Lost records are kept, never deleted. Read-only: the same design always gives the same answer."),
     CommandSpec::new(COMPARE, "Compare Annotation Checks", crate::checked!("annotation.check.compare", compare))
         .icon("inspect").noundo().read_only().doc_only().contract(&COMPARE_CONTRACT).output(output_schema_for::<CoverageDiff>)
         .params("before, after: two saved coverage objects from annotation.check → {incompatible, lost_coverage, newly_evaluated, changed_findings, unknown}. Compares only the reports. Missing baseline rows are unknown. No standards certification is implied."),
@@ -52,6 +54,7 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
     let wanted = |component: u64| request.component.is_none_or(|c| c == component);
     let annotations = &s.doc.annotations;
     let gdt = annotations.findings(&s.doc.units);
+    let conflicts = conflicts(s);
     let mut findings = Vec::new();
     let mut unchecked = Vec::new();
     // Each component's datum features on the model, read once.
@@ -164,6 +167,21 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
             }
             findings.extend(checks.issues.into_iter().map(|(kind, why, fix)| on(kind, "frame", frame.id.into(), why, fix)));
         }
+        for texture in &plane.textures {
+            let mut checks = reference_findings(s, plane, &now, &texture.controls, "texture");
+            checks.issues.extend(conflicts.get(&texture.id).into_iter().flatten().map(|why| {
+                (
+                    CheckKind::ConflictingTexture,
+                    why.clone(),
+                    "change one of them with annotation.texture.edit {texture, set: {indication}}, or delete it with annotation.texture.delete"
+                        .to_owned(),
+                )
+            }));
+            if let Some(r) = &mut report {
+                r.controls(s, plane, "texture", texture.id, &texture.controls, Some(&checks))?;
+            }
+            findings.extend(checks.issues.into_iter().map(|(kind, why, fix)| on(kind, "texture", texture.id.into(), why, fix)));
+        }
     }
     findings.extend(super::annotation_sketch::findings(s, request.component, report.as_mut())?);
     for note in s.doc.bend_notes.iter().filter(|n| wanted(n.component)) {
@@ -245,10 +263,13 @@ pub(super) fn kind_of(status: Status, what: &str) -> Option<(CheckKind, String)>
 /// What fixes a status finding on a record of kind `record`.
 pub(super) fn status_fix(kind: CheckKind, record: &str) -> String {
     let again = match record {
-        "plane" => "delete it with annotation.plane.delete (its frames, datums and notes go with it), or undo the change that took what it lies on",
+        "plane" => {
+            "delete it with annotation.plane.delete (its frames, datums, surface textures and notes go with it), or undo the change that took what it lies on"
+        }
         "dimension" => "delete it with sketch.delete on its plane, or undo the change that took what it measures",
         "bend_note" => "delete it with bend_note.delete and add the bend's note again with sheet.bend_notes.add",
         "datum" => "pick its face again with annotation.datum.edit {datum, set: {controls}}, or delete it with annotation.datum.delete",
+        "texture" => "pick its face again with annotation.texture.edit {texture, set: {controls}}, or delete it with annotation.texture.delete",
         _ => "pick its face or edge again with annotation.frame.edit {frame, set: {controls}}, or delete it with annotation.frame.delete",
     };
     match kind {
@@ -268,8 +289,8 @@ pub(super) struct Checks {
 }
 
 /// The findings of what `controls` names on `plane` (`now`, as [`plane_now`] finds it), for a
-/// record of kind `record` (`frame` or `datum`): its reference's status, a face or edge of a body
-/// of another component, and a dimension that measures no feature of size.
+/// record of kind `record` (`frame`, `datum` or `texture`): its reference's status, a face or edge
+/// of a body of another component, and a dimension that measures no feature of size.
 fn reference_findings(s: &Session, plane: &AnnotationPlane, now: &PlaneNow, controls: &ModelControls, record: &str) -> Checks {
     let mut checks = Checks::default();
     if let Some((kind, why)) = kind_of(reference_status(s, plane, || now, controls), "its reference") {
@@ -288,11 +309,12 @@ fn reference_findings(s: &Session, plane: &AnnotationPlane, now: &PlaneNow, cont
         }
     }
     if let Some((body, owner)) = other_component(s, plane, controls) {
+        let pick = if record == "texture" { "a face" } else { "a face or edge" };
         checks.issues.push((
             CheckKind::OtherComponent,
             format!("body `{body}` belongs to component {owner}, and its plane to component {}", plane.component),
             format!(
-                "pick a face or edge of component {} with annotation.{record}.edit {{{record}, set: {{controls}}}}, or add it again on a plane of component {owner}",
+                "pick {pick} of component {} with annotation.{record}.edit {{{record}, set: {{controls}}}}, or add it again on a plane of component {owner}",
                 plane.component
             ),
         ));

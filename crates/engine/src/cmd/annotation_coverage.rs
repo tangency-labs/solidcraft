@@ -128,6 +128,9 @@ impl Recorder {
             for f in &plane.frames {
                 self.controls(s, plane, "frame", f.id, &f.controls, None)?;
             }
+            for t in &plane.textures {
+                self.controls(s, plane, "texture", t.id, &t.controls, None)?;
+            }
         }
         Ok(())
     }
@@ -219,6 +222,9 @@ impl Recorder {
         simple(NotASize, matches!(controls, ModelControls::Dimension { .. }))?;
         if kind == "datum" {
             return simple(DuplicateDatum, true);
+        }
+        if kind == "texture" {
+            return simple(ConflictingTexture, true);
         }
         simple(InvalidFrame, true)?;
         simple(MissingDatum, findings.is_some_and(|checks| checks.names_datum))?;

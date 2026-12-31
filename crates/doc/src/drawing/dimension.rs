@@ -2548,6 +2548,17 @@ impl Document {
         Lookup::new(self, model).finds_one(reference)
     }
 
+    /// The one face `face` finds on `model`: the occurrences its body is placed through, its body's
+    /// index and its own. None when the name finds no face, or several, as [`Document::finds_one`].
+    /// Without a path, the body is at its component's own placement ([`Document::body_frame_at`]), the
+    /// first. So two references are on the same face exactly when this is the same.
+    pub fn found_face(&self, model: &Model, face: &ModelFace) -> Option<(Vec<u64>, usize, usize)> {
+        let lookup = Lookup::new(self, model);
+        let (body, found) = lookup.found_face(face)?;
+        let path = if face.path.is_empty() { self.first_path(self.model_body_component(lookup.state.bodies.get(body)?)) } else { face.path.clone() };
+        Some((path, body, found))
+    }
+
     /// The one face each of `asked` names on `model` (this design's), at the point of it nearest the
     /// point beside it: where a leader that ended there ends now. None when the name finds no face, or
     /// several.
@@ -4081,10 +4092,16 @@ impl<'a> Lookup<'a> {
             Reference::Edge(edge) => self.edges(edge).is_ok_and(|found| found.whole),
             Reference::Point(point) if let Some(side) = point.extreme => self.finds_extreme(point, side),
             Reference::Point(point) => self.corner(point).is_ok(),
-            Reference::Face(face) => {
-                let body = self.body(&face.body, face.origin_feature, &face.path).ok().and_then(|(i, _)| self.state.bodies.get(i));
-                body.is_some_and(|b| faces_named(b, &face.name).0.len() == 1)
-            }
+            Reference::Face(face) => self.found_face(face).is_some(),
+        }
+    }
+
+    /// [`Document::found_face`].
+    fn found_face(&self, face: &ModelFace) -> Option<(usize, usize)> {
+        let (i, _) = self.body(&face.body, face.origin_feature, &face.path).ok()?;
+        match faces_named(self.state.bodies.get(i)?, &face.name).0.as_slice() {
+            [only] => Some((i, *only)),
+            _ => None,
         }
     }
 

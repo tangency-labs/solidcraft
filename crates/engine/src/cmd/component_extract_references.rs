@@ -302,7 +302,8 @@ pub(in crate::cmd) fn follow_faces(s: &mut Session, anew: &dyn BuiltAnew) {
             follow(&s.doc, anew, (&mut face.body, &mut face.origin_feature, &mut face.name), &mut face.path, Some(plane.origin));
         }
         let datums = plane.datums.iter_mut().map(|datum| &mut datum.controls);
-        for controls in datums.chain(plane.frames.iter_mut().map(|frame| &mut frame.controls)) {
+        let frames = plane.frames.iter_mut().map(|frame| &mut frame.controls);
+        for controls in datums.chain(frames).chain(plane.textures.iter_mut().map(|texture| &mut texture.controls)) {
             match controls {
                 ModelControls::Face { face, at } => {
                     follow(&s.doc, anew, (&mut face.body, &mut face.origin_feature, &mut face.name), &mut face.path, Some(*at));

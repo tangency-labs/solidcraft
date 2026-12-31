@@ -1,7 +1,8 @@
 //! Contracts and replies for the model annotation commands in `cmd/annotation.rs` (RFC 0025):
 //! annotation planes, and feature control frames and datum features on them. A frame's or a
 //! datum's content takes the same parameters as `drawing.gdt.*` ([`super::drawing_gdt`]), with
-//! `plane` in place of `view` and a model face or edge in place of a view pick.
+//! `plane` in place of `view` and a model face or edge in place of a view pick. Surface textures
+//! take their parameters from [`super::annotation_texture`] and reply with the types here.
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
@@ -93,6 +94,8 @@ pub struct PlaneResult {
     pub frames: usize,
     pub datums: usize,
     pub dimensions: usize,
+    /// Surface textures.
+    pub textures: usize,
     pub hidden: bool,
 }
 
@@ -436,10 +439,10 @@ pub struct FlatnessInspection {
     pub checks: Vec<CheckApplicability>,
 }
 
-/// A frame or a datum, as add, inspect and the list give it.
+/// A frame, a datum or a surface texture, as add, inspect and the list give it.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ItemResult {
-    /// `frame`, `datum` or `dimension`.
+    /// `frame`, `datum`, `dimension` or `texture`.
     pub kind: String,
     /// Its id; a dimension's constraint id.
     pub id: Value,
@@ -455,7 +458,8 @@ pub struct ItemResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inspection: Option<FlatnessInspection>,
     /// A frame's text (`⌖ ⌀0.1 Ⓜ | A | B | C`, its tolerance in mm), a datum's letters, a dimension's
-    /// value and tolerance (`Ø12 ±0.05`, in the design's length unit).
+    /// value and tolerance (`⌀12 ±0.05`, in the design's length unit), a surface texture's
+    /// standard, unit, values, lay and process in words (its own unit, never the design's).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     /// The persistent names of the faces and edges it references, as `model.faces` gives them.
@@ -506,7 +510,7 @@ pub struct ListParams {
     pub component: Option<u64>,
     #[serde(default)]
     pub plane: Option<u64>,
-    /// `frame`, `datum` or `dimension`.
+    /// `frame`, `datum`, `dimension` or `texture`.
     #[serde(default)]
     pub kind: Option<KindParam>,
 }
@@ -518,6 +522,7 @@ pub enum KindParam {
     Frame,
     Datum,
     Dimension,
+    Texture,
 }
 
 /// What `annotation.list` returns.
@@ -580,11 +585,14 @@ pub enum CheckKind {
     InvalidFrame,
     /// A datum feature whose letters another of its component has too.
     DuplicateDatum,
-    /// A frame or datum feature on a face or edge of a body of another component.
+    /// A frame, datum feature or surface texture on a face or edge of a body of another component.
     OtherComponent,
     /// A frame or datum feature on a plane dimension that measures no feature of size: a
     /// location, a pitch, a length along an arc, or two faces that face the same way.
     NotASize,
+    /// A surface texture that gives a parameter another value, or another acceptance rule, than an
+    /// earlier one on the same face.
+    ConflictingTexture,
     /// A plane with dimensions that an older version put on a face of a part standing turned: they measure
     /// the face as if seen from another side.
     TurnedPart,
@@ -613,6 +621,7 @@ impl CheckKind {
         CheckKind::DuplicateDatum,
         CheckKind::OtherComponent,
         CheckKind::NotASize,
+        CheckKind::ConflictingTexture,
         CheckKind::TurnedPart,
         CheckKind::ShapeMismatch,
         CheckKind::SelfDatum,
@@ -625,7 +634,7 @@ impl CheckKind {
 /// The record a finding names.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct CheckedRecord {
-    /// `plane`, `frame`, `datum`, `dimension` or `bend_note`.
+    /// `plane`, `frame`, `datum`, `dimension`, `texture` or `bend_note`.
     pub kind: String,
     /// Its id; a dimension's constraint id.
     pub id: Value,

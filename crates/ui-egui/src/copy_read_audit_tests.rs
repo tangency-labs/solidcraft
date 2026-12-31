@@ -67,6 +67,7 @@ const ON_THE_WINDOW: &[(&str, &str)] = &[
     ("sketch.inspect", "one sketch's records"),
     ("annotation.datum.inspect", "one annotation's record"),
     ("annotation.frame.inspect", "one annotation's record"),
+    ("annotation.texture.inspect", "one annotation's record"),
     ("form.prototype.inspect", "the form prototype's record"),
     // Lists of records, catalogs and settings: nothing computed.
     ("annotation.datum_system.list", "groups saved datum references and lists their frames without reading geometry"),

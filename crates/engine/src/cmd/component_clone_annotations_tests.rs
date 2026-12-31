@@ -163,6 +163,29 @@ fn a_copy_has_its_own_annotations_and_notes_on_its_own_faces() {
     assert_eq!(planes(&s, new), copy);
 }
 
+/// A copy has the surface textures of the original as well, on its own face and with the same limit.
+#[test]
+fn a_copy_has_its_own_surface_textures() {
+    let mut s = Session::default();
+    let (part, _) = plate(&mut s, "Plate", "P", 100);
+    let front = plane(&mut s, part, "Front", json!({"view": "front"}));
+    let indication = json!({"specification": {"standard": "iso_21920_1_2021", "lines": [{"parameter": "Ra", "tolerance": "upper", "limit_um": 0.8, "acceptance": "maximum"}]},
+        "kind": "removal_required"});
+    run(&mut s, "annotation.texture.add", json!({"plane": front, "controls": {"face": [130, 20, 8]}, "at": [30, 20], "indication": indication}));
+    let original = planes(&s, part)[0].textures.clone();
+    let reply = run(&mut s, "component.paste_new", json!({"component": part, "translate": [0, 60, 0]}));
+    assert_eq!(reply["notices"], json!([]), "{reply}");
+    let copy = planes(&s, reply["component"].as_u64().unwrap())[0].textures.clone();
+    let ([was], [now]) = (&original[..], &copy[..]) else { panic!("{original:?} {copy:?}") };
+    assert_eq!((now.id == was.id, &now.indication, now.at), (false, &was.indication, was.at));
+    let ModelControls::Face { face, at } = &now.controls else { panic!("{now:?}") };
+    assert_ne!(face.body, "P");
+    near(*at, [130.0, 80.0, 8.0]);
+    all_found(&mut s, 2);
+    // Two limits on one face would be a conflict: each is on its own part's.
+    assert_eq!(run(&mut s, "annotation.check", json!({}))["findings"], json!([]));
+}
+
 /// A part inside the copied one, in a turned original; and a body that came into the part from outside, which an import
 /// stands in for in the copy.
 #[test]

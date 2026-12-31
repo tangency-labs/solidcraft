@@ -64,6 +64,7 @@ pub(crate) mod annotation_mode;
 mod annotation_review;
 pub(crate) mod annotation_rules;
 mod annotation_sketch;
+pub(crate) mod annotation_texture;
 mod annotation_zone;
 mod annotation_zone_check;
 pub(crate) mod assemble_mode;
@@ -1201,6 +1202,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(annotation_check::COMMANDS.iter());
     v.extend(annotation_mode::COMMANDS.iter());
     v.extend(annotation_review::COMMANDS.iter());
+    v.extend(annotation_texture::COMMANDS.iter());
     v.extend(annotation_zone::COMMANDS.iter());
     v.extend(annotation_zone_check::COMMANDS.iter());
     v.extend(assemble_mode::COMMANDS.iter());
