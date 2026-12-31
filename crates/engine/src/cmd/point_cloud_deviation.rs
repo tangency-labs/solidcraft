@@ -102,7 +102,8 @@ impl Samples<'_> {
             Self::Cloud(cloud) => {
                 if !shown_only && (!cloud.filters.is_empty() || cloud.trim.is_some() || !self.cloud_shown(s)) {
                     warnings.push(
-                        "the cloud's filters, trim box and visibility change only what the view shows: every point was a candidate to measure".to_string(),
+                        "the cloud's filters, trim box and visibility change only what the view shows: every point was a candidate to measure"
+                            .to_string(),
                     );
                 }
                 // Coordinates are 32-bit offsets from the cloud's origin, before placement.
