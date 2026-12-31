@@ -16,6 +16,9 @@
 //! where it lies, so a split one is the piece the reference's point lies on (see
 //! [`locate_level_face_on_body`], #22281). A face whose name was worked out from
 //! geometry, found where the reference's point no longer lies, is reported: only geometry decided.
+//! So is a name that still finds its face or edge while the reference's point lies on another
+//! feature's face or edge now, as when an edit parts again two features' faces a join made one:
+//! the name decides, and the point only says that the reference changed ([`face_at_pick_instead`]).
 //! Saved numbered Project links also have a compatibility check for a whole face that
 //! contains the saved pick and comes directly from its original construction feature.
 //! This check is local to manual sketch projection. A thread alone also finds a round side
@@ -2971,6 +2974,7 @@ fn locate_face_with(st: &ModelState, name: &str, p: Vec3, round: bool) -> Option
             .or_else(|| replaced_side_line(st, name, p))
             .or_else(|| numbered_sheet_face(st, name, p))
             .or_else(|| numbered_rib_face(st, name, p, false))
+            .or_else(|| only_face_of_numbered_feature(st, name, p))
             .or_else(|| recover_positional_face(st, name, p))
             .or_else(|| face_of_combine(st, name, p)),
         Err(Miss::Several) => None,
@@ -3001,7 +3005,6 @@ fn numbered_sheet_face(st: &ModelState, name: &str, p: Vec3) -> Option<FaceHit> 
     if !p.is_finite() {
         return None;
     }
-    let made = |own: &str| own.split_once(':').is_some_and(|(s, _)| s == stem);
     let sheet = |b: &ModelBody| st.surface_sheets.iter().any(|s| s.body == b.name);
     let mut found: Option<FaceHit> = None;
     for (bi, b) in st.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh() && sheet(b) && b.body.face_count() <= MAX_PROJECTION_RECOVERY_FACES)
@@ -3011,7 +3014,7 @@ fn numbered_sheet_face(st: &ModelState, name: &str, p: Vec3) -> Option<FaceHit> 
             continue;
         }
         for (face, own) in names.faces.iter().enumerate() {
-            if !made(own.as_str()) {
+            if !made_by(own, stem) {
                 continue;
             }
             let Some((_, point)) = on_face(b, face, p) else { continue };
@@ -3708,6 +3711,59 @@ fn edge_at_saved_pick(b: &ModelBody, sa: &[usize], sb: &[usize], near: Vec3, rea
     });
     let edge = on.next().filter(|_| on.next().is_none())?;
     Some(EdgeHit { edge, point: near, verified: false, on_point: true })
+}
+
+/// Whether face name `own` is of a face feature `stem` (`F2`) made.
+fn made_by(own: &str, stem: &str) -> bool {
+    own.split_once(':').is_some_and(|(s, _)| s == stem)
+}
+
+/// A face saved as face 0 (`F3:face:0`) of a feature that numbers no face now, as a tangent-end
+/// Surface Loft's one wall before #22436 (#22855): the one wall that feature made, if the point
+/// lies on it. A wall the loft splits at its section's joins now (`F3:side:c1#1` .. `#4`, the
+/// pieces of one round wall) is that one wall: the piece the point lies on. Another number meant
+/// several walls then, so it asks again.
+fn only_face_of_numbered_feature(st: &ModelState, name: &str, p: Vec3) -> Option<FaceHit> {
+    only_wall_of_numbered_feature(st, name, p).map(|(hit, _)| hit)
+}
+
+/// The wall face name `name` finds at `p` only as the one its feature makes now
+/// ([`only_face_of_numbered_feature`]), and whether that wall is all its body has; `None` for a name
+/// found any other way.
+pub(crate) fn wall_found_again(st: &ModelState, name: &str, p: Vec3) -> Option<(FaceHit, bool)> {
+    let (hit, faces) = only_wall_of_numbered_feature(st, name, p)?;
+    let alone = st.bodies.get(hit.body)?.body.face_count() == faces.len();
+    locate_face(st, name, p).is_some_and(|now| (now.body, now.face) == (hit.body, hit.face)).then_some((hit, alone))
+}
+
+fn only_wall_of_numbered_feature(st: &ModelState, name: &str, p: Vec3) -> Option<(FaceHit, Vec<usize>)> {
+    let stem = numbered_face_name(name)?;
+    if !name.ends_with(":face:0") || !p.is_finite() {
+        return None;
+    }
+    let mut made: Option<(usize, String, Vec<usize>)> = None;
+    for (bi, b) in st.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh()) {
+        let names = naming::names(b);
+        for (face, own) in names.faces.iter().enumerate() {
+            if numbered_face_name(own) == Some(stem) {
+                return None;
+            }
+            if !made_by(own, stem) {
+                continue;
+            }
+            match &mut made {
+                None => made = Some((bi, strip_piece(own).to_owned(), vec![face])),
+                Some((on, wall, faces)) if *on == bi && *wall == strip_piece(own) => faces.push(face),
+                Some(_) => return None,
+            }
+        }
+    }
+    let (bi, _, faces) = made?;
+    let b = st.bodies.get(bi)?;
+    // A pick on the seam between two pieces lies on both: the first in face order is taken (any
+    // piece gives the same tangent plane there).
+    let (face, point) = faces.iter().find_map(|&face| on_face(b, face, p))?;
+    Some((FaceHit { body: bi, face, point, verified: naming::names(b).verified(face), on_point: true }, faces))
 }
 
 /// The `F2` and the number of a side face named after a sketch line (`F2:side:l1`): `None` for any
@@ -5801,6 +5857,77 @@ pub(crate) fn faces_at_saved_point(body: &ModelBody, p: Vec3) -> Vec<(usize, Vec
     }
     let tolerance = saved_point_tolerance(body);
     (0..body.body.face_count()).filter_map(|face| Some((face, body.body.point_lies_on_face(face, p, tolerance).ok()??))).collect()
+}
+
+/// The face of `body` that a reference's own pick `p` lies on now, when none of the faces its name
+/// found (`found`) holds the pick any more and another feature made that face. `None` otherwise.
+///
+/// A join makes one face of coplanar faces of two features and names it after the first; the
+/// second's name is an alias of it (`history_names`). A pick on the second feature's part saves the
+/// first's name. An edit that parts the two faces again (a taper on one of them) leaves the name on
+/// the first's piece, and the pick on the second's. The name still decides which face the
+/// reference is. This only finds where the pick went, so that the reference can say so. The face
+/// under the pick is the one holding it within the body's own tolerance, decided exactly on the
+/// trimmed faces ([`solidcraft_kernel::Body::face_at_point`]): a face that moved off the point holds
+/// it no more.
+/// A face of the feature that made a found face is never it: a piece of the same face, or a face
+/// of the same feature that an edit moved under the pick, is no sign of a join parted again.
+pub(crate) fn face_at_pick_instead(body: &ModelBody, found: &[usize], p: Vec3) -> Option<usize> {
+    if body.body.is_mesh() || !p.is_finite() || found.is_empty() {
+        return None;
+    }
+    let tolerance = saved_point_tolerance(body);
+    if found.iter().any(|&face| body.body.point_lies_on_face(face, p, tolerance).ok().flatten().is_some()) {
+        return None;
+    }
+    let face = body.body.face_at_point(p).ok().flatten().filter(|face| !found.contains(face))?;
+    let names = face_names(body);
+    let maker = |face: usize| names.get(face).and_then(|name| crate::persistent_name::made_by(name));
+    let there = maker(face)?;
+    found.iter().all(|&named| maker(named).is_some_and(|maker| maker != there)).then_some(face)
+}
+
+/// The edge of `b` that a reference's own pick `near` lies on now, clear of its ends, when the
+/// edge its name found (`found`) no longer runs through the pick and the faces of the edge under
+/// the pick are all made by other features than the faces of `found`. `None` otherwise.
+///
+/// As [`face_at_pick_instead`] for faces: an edge along two features' coplanar faces that a join
+/// made one is named after the first feature's faces. When an edit parts those faces again, the
+/// name finds the first's piece of the edge, and a pick on the second's part lies on the other piece.
+/// The edge under the pick is the one a pick there finds ([`exact_edge_through`]), and it must hold
+/// the pick within the body's own tolerance ([`on_tolerance`]), measured on its exact curve: a pick
+/// reaches farther, and an edge that moved off the point by less than that holds it no more than
+/// the named one does.
+pub(crate) fn edge_at_pick_instead(b: &ModelBody, found: usize, near: Vec3) -> Option<usize> {
+    if b.body.is_mesh() || !near.is_finite() {
+        return None;
+    }
+    let lookup = LookupEdges::of(b);
+    if lookup.near(found, near).unwrap_or(true) {
+        return None;
+    }
+    let edge = exact_edge_through(b, near).filter(|&edge| edge != found)?;
+    let holds = solidcraft_kernel::edge_distance(&b.body, edge, near).ok().flatten().is_some_and(|d| d <= on_tolerance(b));
+    if !holds {
+        return None;
+    }
+    let names = face_names(b);
+    let makers = |edge: usize| -> Option<std::collections::BTreeSet<u64>> {
+        lookup.faces_of(edge)?.into_iter().map(|face| names.get(face as usize).and_then(|name| crate::persistent_name::made_by(name))).collect()
+    };
+    let (named, there) = (makers(found)?, makers(edge)?);
+    (!named.is_empty() && !there.is_empty() && named.is_disjoint(&there)).then_some(edge)
+}
+
+/// What a reference says when the name it keeps finds a face or edge that no longer holds its pick,
+/// and the pick lies on `other` ([`face_at_pick_instead`], [`edge_at_pick_instead`]): `what` is
+/// `face` or `edge`.
+pub(crate) fn picked_on_another(what: &str, name: &str, other: &str) -> String {
+    format!(
+        "{what} `{}` is no longer where it was picked: the point lies on {what} `{}` now; pick that {what} again if it is the one meant",
+        quoted(name),
+        quoted(other)
+    )
 }
 
 /// The one face a name `model.faces` lists finds, on the body called `body` or, without one, on
