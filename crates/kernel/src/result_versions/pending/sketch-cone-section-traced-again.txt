@@ -1,1 +1,0 @@
-sketch: a plane section of a cone is traced again and gets a fitted curve on the cone, and starts at the end of its longer axis also beside the seam, as in 0.73.0, so that a sketch's section keeps its curves (#41430)

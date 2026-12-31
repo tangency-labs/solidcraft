@@ -1,1 +1,0 @@
-exchange: Convert Mesh's Reconstruct reads one row of facets round the axis of a flat end as one cylinder, cone or round, not as several cones side by side (#39761)
