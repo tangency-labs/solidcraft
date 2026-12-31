@@ -151,6 +151,19 @@ impl Stop {
     }
 }
 
+/// `f` on one thread, for work beside what a person does. The build without solidcore starts none.
+#[cfg(not(feature = "solidcore"))]
+pub fn alone<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    f()
+}
+
+/// Whether this thread's work is to start no others ([`alone`]).
+#[cfg(not(feature = "solidcore"))]
+#[must_use]
+pub fn is_alone() -> bool {
+    true
+}
+
 /// `f` on every item as [`map_on_threads`] runs it, the results dropped.
 pub fn for_each_on_threads<T: Sync>(items: &[T], max_threads: usize, f: impl Fn(&T) + Sync) {
     let _ = map_on_threads(items, max_threads, f);

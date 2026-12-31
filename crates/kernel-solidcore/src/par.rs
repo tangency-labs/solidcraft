@@ -17,6 +17,38 @@ pub fn kernel_thread(name: &str) -> std::thread::Builder {
     std::thread::Builder::new().name(name.to_owned()).stack_size(KERNEL_STACK)
 }
 
+thread_local! {
+    /// Whether this thread works alone ([`alone`]).
+    static ALONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether this thread's work is to start no others ([`alone`]).
+#[must_use]
+pub fn is_alone() -> bool {
+    ALONE.with(std::cell::Cell::get)
+}
+
+/// `f` on one thread, for work beside what a person does: [`map_on_threads`] runs its items in turn, and
+/// what asks rayon for threads finds one. A kernel that starts threads of its own is not held to it.
+pub fn alone<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ALONE.with(|alone| alone.set(self.0));
+        }
+    }
+    let f = || {
+        let _restore = Restore(ALONE.with(|alone| alone.replace(true)));
+        f()
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    match rayon::ThreadPoolBuilder::new().num_threads(1).stack_size(KERNEL_STACK).build() {
+        Ok(pool) => return pool.install(f),
+        Err(e) => log::info!("work beside the window has no pool of its own: {e}"),
+    }
+    f()
+}
+
 /// Run `f` on every item, spread over plain threads (one per core, at most `max_threads`),
 /// each pulling the next item ([`solidcore_par::map`]: the browser build's worker pool where it
 /// has one); on the calling thread where there are no threads. Each call runs under [`crate::guard`] (a panic is that item's loss).
@@ -89,6 +121,7 @@ pub fn map_on_threads<T: Sync, R: Send>(items: &[T], max_threads: usize, f: impl
     // (`crate::rigor::second_try`), and inside its certified-retry scope
     // (`crate::rigor::within_retry`): a refusal an item words by its rigor is noted on the
     // caller's thread once all items are done.
+    let max_threads = if is_alone() { 1 } else { max_threads };
     let kernels = thread_kernels();
     let scope = crate::validation::current();
     let stop = solidcraft_smlib::stop::current();
@@ -238,6 +271,18 @@ mod tests {
             assert!(*x != 500, "a panicking item is that item's loss");
         });
         assert!(seen.iter().all(|s| s.load(std::sync::atomic::Ordering::Relaxed) == 1));
+    }
+
+    /// Work beside the window starts no other thread, and the threads come back after it.
+    #[test]
+    fn work_alone_runs_its_items_in_turn_on_its_own_thread() {
+        let items: Vec<usize> = (0..64).collect();
+        let (own, on) = alone(|| {
+            assert!(is_alone() && rayon::current_num_threads() == 1);
+            (std::thread::current().id(), map_on_threads(&items, 8, |_| std::thread::current().id()))
+        });
+        assert!(on.iter().all(|id| *id == Some(own)), "every item ran on the one thread");
+        assert!(!is_alone());
     }
 
     #[test]

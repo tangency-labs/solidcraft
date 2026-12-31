@@ -584,6 +584,16 @@ fn a_window_shows_a_design_before_it_is_built_on_the_designs_kernel() {
     run(&mut s, "edit.redo", json!({}));
     assert_eq!((on(&s).0, not_the_probes(&s), lengths(&s)), (Some("probe"), vec![], vec![10.0, 5.0]));
 
+    // It gives way to what the person has built, and begins again after.
+    let mut s = open();
+    s.tick_kernel_trial(Default::default(), std::sync::Arc::new(|| {}));
+    s.rest_kernel_trial(false);
+    assert!(s.kernel_trial_progress().is_some());
+    s.rest_kernel_trial(true);
+    assert_eq!((s.kernel_trial_progress().is_some(), on(&s)), (false, (Some("solidcore"), true, false)));
+    idle(&mut s);
+    assert_eq!(on(&s), (Some("probe"), false, false));
+
     let mut s = open();
     s.tick_kernel_trial(Default::default(), std::sync::Arc::new(|| {}));
     s.cancel_kernel_trial();

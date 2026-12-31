@@ -116,6 +116,8 @@ enum Cancel {
     ImportCheck(u64),
     /// The SMLib checks of the last features' bodies.
     FeatureChecks,
+    /// The design's build on the designs' own kernel beside the window.
+    KernelTrial,
     /// A saved design's signature check.
     Verify,
     /// A Thickness analysis measuring beside the window.
@@ -241,6 +243,13 @@ pub fn current(app: &SolveApp) -> Vec<Row> {
     }
     if let Some(check) = app.session.model.running_feature_checks() {
         rows.push(feature_check_row(check));
+    }
+    if let Some(progress) = app.session.kernel_trial_progress() {
+        rows.push(Row {
+            steps: evaluation_steps(progress),
+            cancel: Some(Cancel::KernelTrial),
+            ..Row::new(format!("kernel-trial:{}", app.session.uid), tr!("operations.kernel_trial").to_string())
+        });
     }
     if let Some(verifying) = &app.verifying {
         rows.push(Row {
@@ -387,6 +396,17 @@ pub fn current(app: &SolveApp) -> Vec<Row> {
         rows.push(Row { queued: true, agent: true, cancel: Some(Cancel::AgentQueued(serial)), ..Row::new(format!("{HELD}{serial}"), label) });
     }
     rows
+}
+
+/// Whether something a person or an agent asked for is being built or read, which work beside the window
+/// gives way to. A save is not: it waits for the disk.
+pub(crate) fn builds_for_the_person(app: &SolveApp) -> bool {
+    app.applying.is_some()
+        || app.deferred.is_some()
+        || app.delete_check.is_some()
+        || app.sketch_refreshes.contains_key(&app.session.uid)
+        || app.file_load.busy()
+        || app.agent_computing().is_some()
 }
 
 /// The operations panel's row for an import's background check or heal: one stage each, since
@@ -549,6 +569,8 @@ pub fn cancel(app: &mut SolveApp, key: &str) -> Result<(), String> {
                 return Err(format!("no operation `{}` is under way", row.key));
             }
         }
+        // The design stays as it is shown until it is opened again.
+        Cancel::KernelTrial => app.session.cancel_kernel_trial(),
         // Dropping the check's answer is the cancel: the worker's read cannot be cut short, and
         // nothing it finds is applied.
         Cancel::Verify => {

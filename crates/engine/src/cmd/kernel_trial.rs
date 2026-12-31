@@ -2,7 +2,8 @@
 //! shows the design at once on solidcore, as it was saved, and the designs' kernel builds it beside the
 //! window. Comes it out there as it is, the design moves to that kernel; else it stays on solidcore and
 //! says why ([`solidcraft_doc::kernel_stamp::RunsOn::instead_of`]). Nothing waits for it: not the window,
-//! not an edit, and not a save, which saves the design as it runs then.
+//! not an edit, and not a save, which saves the design as it runs then. The build keeps to one thread
+//! ([`solidcraft_kernel::alone`]) and gives way to what the person has built ([`Session::rest_kernel_trial`]).
 
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -30,6 +31,8 @@ pub(crate) struct KernelTrial {
 struct Build {
     /// The design being built, as the window showed it.
     of: Arc<Document>,
+    /// The design as last found to be what `of` builds.
+    seen: Arc<Document>,
     progress: Arc<Progress>,
     /// Closed without an outcome where the build was stopped or fell over.
     outcome: Mutex<Receiver<Outcome>>,
@@ -77,19 +80,29 @@ impl Build {
         let (watched, kernel, of, here, validation) = (progress.clone(), kernel.clone(), s.doc.clone(), s.model.clone(), s.validation());
         let build = move || {
             let _wake = AtEnd(wake);
-            let end = watch(watched.clone(), || outcome_of(&kernel, &of, &here, validation, quality, &watched));
+            let running = watched.clone();
+            let end = solidcraft_kernel::alone(move || watch(running.clone(), || outcome_of(&kernel, &of, &here, validation, quality, &running)));
             if let Some(end) = end.filter(|_| !watched.is_cancelled()) {
                 // The window let the build go: nobody asks.
                 let _ = send.send(end);
             }
         };
         match std::thread::Builder::new().name("kernel-trial".into()).spawn(build) {
-            Ok(_) => Some(Build { of: s.doc.clone(), progress, outcome: Mutex::new(outcome) }),
+            Ok(_) => Some(Build { of: s.doc.clone(), seen: s.doc.clone(), progress, outcome: Mutex::new(outcome) }),
             Err(e) => {
                 log::info!("the design is not built on its kernel beside the window: {e}");
                 None
             }
         }
+    }
+
+    /// Whether `doc` builds as the design being built does.
+    fn is_of(&mut self, doc: &Arc<Document>) -> bool {
+        let same = Arc::ptr_eq(&self.seen, doc) || !edited(&self.of, doc);
+        if same {
+            self.seen = doc.clone();
+        }
+        same
     }
 
     /// `Err` while it runs; `Ok(None)` where it ended without an outcome.
@@ -145,6 +158,22 @@ impl Session {
         self.kernel_trial = None;
     }
 
+    /// How far that build is, while it runs.
+    pub fn kernel_trial_progress(&self) -> Option<&Arc<Progress>> {
+        self.kernel_trial.as_ref()?.build.as_ref().map(|build| &build.progress)
+    }
+
+    /// For each of the window's frames: stops that build where the design was edited since it began, or
+    /// where the person has something else built (`busy`). It begins again once the window is idle.
+    pub fn rest_kernel_trial(&mut self, busy: bool) {
+        let doc = &self.doc;
+        if let Some(trial) = &mut self.kernel_trial
+            && trial.build.as_mut().is_some_and(|build| busy || !build.is_of(doc))
+        {
+            trial.build = None;
+        }
+    }
+
     /// For the window once it is idle, with nothing selected and no tool open: starts the build on the
     /// designs' own kernel, for drawing at `quality`, and takes it up once it has ended. `wake` is called
     /// then. A design edited since the build began is built again as it is now. Returns whether the
@@ -177,12 +206,9 @@ impl Session {
         if self.kernel_trial_held() {
             return;
         }
-        let Some(trial) = self.kernel_trial.as_mut() else { return };
+        self.rest_kernel_trial(false);
+        let Some(trial) = self.kernel_trial.as_ref() else { return };
         let Some(build) = trial.build.as_ref() else { return };
-        if !Arc::ptr_eq(&build.of, &self.doc) && edited(&build.of, &self.doc) {
-            trial.build = None;
-            return;
-        }
         let Ok(end) = build.ended(wait) else { return };
         let on = RunsOn::only(trial.kernel.clone());
         self.kernel_trial = None;

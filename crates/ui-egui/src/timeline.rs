@@ -1374,10 +1374,14 @@ pub(crate) fn tick_open_rebuild(app: &mut SolveApp, ctx: &egui::Context) {
     }
     // Stamped while nothing rebuilds too: the frame a file finished loading in is not idle.
     let rechecking = app.session.rechecking();
+    if app.session.kernel_trial_progress().is_some() {
+        let busy = editing || crate::operations::builds_for_the_person(app);
+        app.session.rest_kernel_trial(busy);
+    }
     if !rechecking && !app.session.kernel_trial_pending() {
         return;
     }
-    let picks = app.dialog.is_some() || app.tool.is_some() || !app.session.selection.is_empty();
+    let picks = app.dialog.is_some() || app.tool.is_some() || !app.session.selection.is_empty() || crate::operations::builds_for_the_person(app);
     if editing || (!rechecking && picks) {
         // Looked at again once the editor has closed, without asking for frames meanwhile: the
         // click or key that closes it asks for the next frame, which waits out the idle time.

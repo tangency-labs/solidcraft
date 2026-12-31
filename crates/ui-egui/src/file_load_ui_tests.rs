@@ -4143,13 +4143,16 @@ fn a_design_moves_to_the_designs_kernel_once_idle_with_nothing_selected() {
     from.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30, "body_name": "Block"})).unwrap();
     from.execute("file.save", &json!({"path": path})).unwrap();
     // As the loader's thread reads it, where a build names the probe for designs.
-    let mut read = Session::default();
-    read.open_stale = Some(Box::new(|_| {}));
-    let probe = std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel);
-    solidcraft_engine::kernel::held_kernel::with_for_designs(probe, || read.execute("doc.open", &json!({"path": path}))).unwrap();
+    let read = || {
+        let mut read = Session::default();
+        read.open_stale = Some(Box::new(|_| {}));
+        let probe = std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel);
+        solidcraft_engine::kernel::held_kernel::with_for_designs(probe, || read.execute("doc.open", &json!({"path": path}))).unwrap();
+        read
+    };
     let mut w = Win::new();
     w.app.home.open = false;
-    w.app.session.replace_design(read);
+    w.app.session.replace_design(read());
     w.app.session.selection = vec![solidcraft_engine::Sel::Body { name: "Block".into() }];
     for _ in 0..400 {
         w.frame(vec![]);
@@ -4160,5 +4163,14 @@ fn a_design_moves_to_the_designs_kernel_once_idle_with_nothing_selected() {
     frames_until(&mut w, "the design moves", |app| !app.session.kernel_trial_pending());
     assert_eq!(w.app.session.doc.runs_on.name(), Some("probe"));
     assert!(!w.app.session.is_dirty());
+
+    // The operations panel has the build while it runs, and its X leaves the design as it is.
+    w.app.session.replace_design(read());
+    w.app.session.tick_kernel_trial(Default::default(), std::sync::Arc::new(|| {}));
+    let rows = crate::operations::current(&w.app);
+    let row = rows.iter().find(|row| row.key.starts_with("kernel-trial:")).unwrap();
+    assert!(row.cancellable());
+    crate::operations::cancel(&mut w.app, &row.key).unwrap();
+    assert_eq!((w.app.session.kernel_trial_pending(), w.app.session.doc.runs_on.name()), (false, Some("solidcore")));
     let _ = std::fs::remove_dir_all(&dir);
 }

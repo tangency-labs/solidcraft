@@ -1,0 +1,26 @@
+{
+  "en": {
+    "operations.kernel_trial": "Trying the new geometry kernel"
+  },
+  "de": {
+    "operations.kernel_trial": "Neuer Geometriekernel wird ausprobiert"
+  },
+  "ar": {
+    "operations.kernel_trial": "جارٍ تجربة نواة الهندسة الجديدة"
+  },
+  "he": {
+    "operations.kernel_trial": "מנסה את ליבת הגאומטריה החדשה"
+  },
+  "ja": {
+    "operations.kernel_trial": "新しい形状カーネルを試しています"
+  },
+  "vi": {
+    "operations.kernel_trial": "Đang thử nhân hình học mới"
+  },
+  "zh": {
+    "operations.kernel_trial": "正在尝试新的几何内核"
+  },
+  "ko": {
+    "operations.kernel_trial": "새 형상 커널을 시험하는 중"
+  }
+}
