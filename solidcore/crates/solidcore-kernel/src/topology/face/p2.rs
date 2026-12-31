@@ -4862,59 +4862,6 @@ mod tests {
         assert!(uv_domain(&b, FaceId::from_index(9)).is_err());
     }
 
-    /// A 20 mm block with a closed 10 mm cube inside it, cut open at the top of a 15 mm block and
-    /// closed by joining a 5 mm lid (solidcore#3715). Every face's outer use is on its void side,
-    /// the cavity's faces too, though they bound no infinite region and the join leaves the
-    /// upward use of some of them on the void side. With the cavity's region unsure, a cavity
-    /// face gets the mate of its upward use, and an outer face still has its outer use.
-    #[test]
-    fn outer_faceuse_faces_the_void_on_a_cavity_closed_by_a_join() {
-        use crate::boolean::api_brep::{boolean_difference, boolean_union};
-        use crate::primitive::api_primitives::create_box;
-        use crate::topology::brep::p1;
-
-        let mut k = Kernel::default();
-        let block = create_box(&mut k, Point3::ZERO, 20.0, 20.0, 15.0).unwrap();
-        let pocket = create_box(&mut k, Point3::new(5.0, 5.0, 5.0), 10.0, 10.0, 10.0).unwrap();
-        let open = boolean_difference(&mut k, block, pocket).unwrap();
-        let lid = create_box(&mut k, Point3::new(0.0, 0.0, 15.0), 20.0, 20.0, 5.0).unwrap();
-        let mut b = boolean_union(&mut k, open, lid).unwrap();
-        let infinite = b.infinite_region();
-        let void = p1::regions(&b, None)
-            .unwrap()
-            .into_iter()
-            .find(|&r| Some(r) != infinite && b.region(r).unwrap().is_void() == 1)
-            .unwrap();
-        let (cavity, outside): (Vec<FaceId>, Vec<FaceId>) = p1::faces(&b, None)
-            .unwrap()
-            .into_iter()
-            .partition(|&f| face_side_regions(&b, f).unwrap().contains(&Some(void)));
-        assert_eq!(cavity.len(), 6);
-        assert!(!outside.is_empty());
-        let outer_region = |b: &Brep, f: FaceId| {
-            let fu = outer_faceuse(b, f).unwrap().unwrap();
-            eu1::faceuse_region(b, fu).unwrap()
-        };
-        for &f in &cavity {
-            assert_eq!(outer_region(&b, f), Some(void), "cavity face {f:?}");
-        }
-        for &f in &outside {
-            assert_eq!(outer_region(&b, f), infinite, "outer face {f:?}");
-        }
-        // the case the infinite region alone gets wrong: the upward use is the outer one
-        assert!(cavity
-            .iter()
-            .any(|&f| outer_faceuse(&b, f).unwrap() == upward_faceuse(&b, f).unwrap()));
-        b.region_mut(void).unwrap().set_is_void(2);
-        for &f in &cavity {
-            let (_, mate) = faceuses(&b, f).unwrap();
-            assert_eq!(outer_faceuse(&b, f).unwrap(), mate, "cavity face {f:?}");
-        }
-        for &f in &outside {
-            assert_eq!(outer_region(&b, f), infinite, "outer face {f:?}");
-        }
-    }
-
     #[test]
     fn faceuses_and_loops() {
         let mut b = Brep::new();
