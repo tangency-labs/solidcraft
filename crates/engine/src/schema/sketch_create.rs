@@ -55,12 +55,16 @@ pub struct ConstructionLineParams {
     /// A segment of this length from `at` instead of an infinite line, held by a length
     /// dimension. For the horizontal, vertical, angle, parallel and perpendicular methods.
     pub length: Option<LengthExpr>,
+    /// `true` makes a common tangent a segment that ends where it touches the two curves,
+    /// instead of an infinite line. Its ends stay at the touching points as the curves change.
+    #[serde(default)]
+    pub bounded: Option<bool>,
     /// Positive distance from the reference, on the side of `at`. For a parallel line that is
     /// the picked line; for a horizontal line, the sketch X axis; for a vertical line, the
     /// sketch Y axis. A typed value becomes a driving dimension.
     #[serde(default)]
     pub offset: Option<LengthExpr>,
-    /// `false` makes a line with a `length` a normal sketch line, ready for a profile, instead
+    /// `false` makes a line with a `length`, or a `bounded` common tangent, a normal sketch line, ready for a profile, instead
     /// of construction geometry (default `true`). An infinite line is always construction.
     pub construction: Option<bool>,
     /// The sketch (default: the one being edited).
@@ -872,7 +876,7 @@ impl<'de> Deserialize<'de> for TwoTangentCircleParams {
         if let Some(keys) = value.as_object_mut() {
             keys.remove(if radius { "diameter" } else { "radius" });
         }
-        serde_path_to_error::deserialize(&value).map(TwoTangentCircleParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(TwoTangentCircleParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -1048,7 +1052,7 @@ impl<'de> Deserialize<'de> for ArcSlotCenterParams {
         if let Some(keys) = value.as_object_mut().filter(|o| o.contains_key("sweep")) {
             keys.remove("end");
         }
-        serde_path_to_error::deserialize(&value).map(ArcSlotCenterParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(ArcSlotCenterParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -1200,7 +1204,7 @@ impl<'de> Deserialize<'de> for EllipseParams {
         if let Some(keys) = value.as_object_mut() {
             keys.remove(if radius { "minor" } else { "minor_radius" });
         }
-        serde_path_to_error::deserialize(&value).map(EllipseParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(EllipseParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -1293,6 +1297,9 @@ pub struct FitPointSplineParams {
     /// Make it construction geometry. Default: false.
     #[serde(default)]
     pub construction: Option<bool>,
+    /// Connect new points to existing ones at the same place. Default: false.
+    #[serde(default)]
+    pub connect: Option<bool>,
     /// The sketch (default: the one being edited).
     #[serde(default)]
     pub sketch: Option<SketchTarget>,
@@ -1865,7 +1872,7 @@ fn read_text_keys<E: serde::de::Error>(value: &Value) -> Result<TextKeys, E> {
     if given("text") && given("text_expression") {
         return Err(E::custom(whole("give `text` or `text_expression`, not both")));
     }
-    serde_path_to_error::deserialize(value).map_err(|e| E::custom(located(&e)))
+    super::path_de::deserialize_value(value).map_err(|e| E::custom(located(&e)))
 }
 
 /// Make text in the sketch being edited: outlines that stay linked to their words and style, so a
@@ -1989,7 +1996,7 @@ impl<'de> Deserialize<'de> for EditTextParams {
                 }
                 let edits = edits
                     .iter()
-                    .map(|e| serde_path_to_error::deserialize::<_, TextEdit>(e).map_err(|e| D::Error::custom(whole(parse_issue(&e).message))))
+                    .map(|e| super::path_de::deserialize_value::<TextEdit>(e).map_err(|e| D::Error::custom(whole(parse_issue(&e).message))))
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(EditTextParams { edits: Some(edits), single: None, live })
             }
