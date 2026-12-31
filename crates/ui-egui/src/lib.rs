@@ -85,6 +85,7 @@ pub mod dialogs_appearance;
 pub mod dialogs_assembly;
 pub mod dialogs_capture;
 pub mod dialogs_cell_grid;
+pub mod dialogs_clash;
 pub mod dialogs_combine;
 pub mod dialogs_constrain;
 pub mod dialogs_coupling;
@@ -389,6 +390,7 @@ pub mod pen_offer;
 pub(crate) mod pen_wheel;
 pub mod pencil;
 pub mod personal_sheet_rules;
+pub(crate) mod pick_frame;
 pub(crate) mod pick_index;
 pub(crate) mod pick_policy;
 pub(crate) mod place_gizmo;
@@ -493,6 +495,7 @@ mod sketch_drag_ui_tests;
 #[cfg(test)]
 mod sketch_edit_tests;
 mod sketch_families;
+mod sketch_freedom;
 mod sketch_group_canvas;
 mod sketch_group_tree;
 #[cfg(test)]
@@ -535,6 +538,7 @@ pub(crate) mod verify_job;
 pub use solidcraft_ui_kit::start_page;
 pub mod starting;
 mod status_bar;
+mod step_pmi_preview;
 pub(crate) mod surface_types_view;
 #[cfg(test)]
 mod sweep_dialog_tests;
@@ -1168,6 +1172,8 @@ pub struct SolveApp {
     drawing_check: Option<drawing_check_job::Checking>,
     /// A dropped check's worker, still running.
     drawing_check_dropped: Option<std::sync::mpsc::Receiver<drawing_check_job::Checked>>,
+    /// What STEP options says the file will leave out ([`step_pmi_preview`]).
+    step_pmi_preview: step_pmi_preview::Preview,
     /// A drawing being read for the Insert SVG/DXF window, on a worker (see
     /// [`dialogs_insert_drawing`]); the operations panel shows it while it runs.
     pub(crate) insert_read: Option<dialogs_insert_drawing::InsertRead>,
@@ -1190,6 +1196,8 @@ pub struct SolveApp {
     pub dialog: Option<dialogs::Dialog>,
     /// The joint dialogs' picked and hovered snaps ([`dialogs_assembly::picked_snap`]).
     pub(crate) snaps: dialogs_assembly::SnapMemo,
+    /// Face matching in Joint, remembered only while this app instance is running.
+    pub(crate) joint_match_faces: bool,
     /// Each command dialog's options and values as last applied (this session only).
     pub(crate) remembered_commands: Vec<dialogs::RememberedCommand>,
     /// Radius of the last new Fillet applied this session, for the next new Fillet dialog.
@@ -1727,10 +1735,10 @@ impl SolveApp {
         safe_graphics::steady_cursor(self, ctx);
     }
 
+    /// Every program calls `solidcraft_engine_app::install()` before this, as its `main` does, so the
+    /// command families that live in crates of their own are found. This crate doesn't depend on
+    /// engine-app, so an edit to a family rebuilds the programs, not the UI.
     pub fn new(mut session: Session, services: Services) -> Self {
-        // The command families that live in crates of their own, before the first command lookup (every program and
-        // test that opens a window comes through here; a second call does nothing).
-        solidcraft_engine_app::install();
         session.model_focus = true;
         // Long work asked for on this thread is left to workers ([`thickness_job`]).
         solidcraft_engine::mark_window_thread();
@@ -1820,6 +1828,7 @@ impl SolveApp {
             drawing_jobs: Vec::new(),
             drawing_check: None,
             drawing_check_dropped: None,
+            step_pmi_preview: Default::default(),
             insert_read: None,
             dropped_pick: None,
             starting_drop: false,
@@ -1833,6 +1842,7 @@ impl SolveApp {
             ink_sketches: Default::default(),
             dialog: None,
             snaps: Default::default(),
+            joint_match_faces: false,
             remembered_commands: Vec::new(),
             last_fillet_radius: String::new(),
             last_text: None,
@@ -2659,7 +2669,7 @@ impl SolveApp {
     pub fn run(&mut self, id: &str, mut params: Value) -> Result<Value, String> {
         // The rules below name registered ids; a command spelled in another case is the same
         // command (the engine runs it), so it meets the same rules.
-        let id = solidcraft_engine_app::find_command(id).map_or(id, |spec| spec.id);
+        let id = solidcraft_engine::find_command(id).map_or(id, |spec| spec.id);
         // A save or a close takes the design with the part where a release still computing puts it.
         if (id.starts_with("file.") || matches!(id, "doc.open" | "document.close"))
             && !control_job::refused_export(id, &params, solidcraft_engine::io::vfs::current_scope().as_ref())
@@ -2869,11 +2879,20 @@ impl SolveApp {
             timeline::stop_playback(self);
         }
         let selection_changed = self.session.selection != selected_before
-            || matches!(id, "select.set" | "select.clear" | "select.same_look" | "select.invert" | "select.all");
+            || matches!(
+                id,
+                "select.set" | "select.clear" | "select.same_look" | "select.same_surface" | "select.components" | "select.invert" | "select.all"
+            );
         if done.is_ok() && selection_changed {
             self.tree.clear_folder_pick();
             if id == "select.set" {
                 sketch_attachment_ui::selection_picked(self);
+            }
+            // It replaces the selection: what was picked in the Browser before is not part of it,
+            // and Delete would take that too.
+            if id == "select.components" {
+                browser::let_go_of_picks(self);
+                self.tree.picked_components.clear();
             }
         }
         // Render focus already applies its semantic selection after clearing object picks.
@@ -2929,7 +2948,7 @@ impl SolveApp {
         }
         crate::sketch_view::consume_finishes(self);
         // The engine has no edit in place to start or finish; the window does, and says when it can't.
-        let r = match solidcraft_engine_app::find_command(id).map(|spec| spec.id) {
+        let r = match solidcraft_engine::find_command(id).map(|spec| spec.id) {
             // `queued`: it waits for the end of the agent's turn.
             Some("component.edit_in_place") => r.and_then(|v| edit_in_place::command_ran(self, &v).map(|queued| with_queued(v, queued))),
             Some("component.finish_edit") => r.and_then(|v| edit_in_place::finish_command(self).map(|queued| with_queued(v, queued))),
@@ -3016,7 +3035,7 @@ impl SolveApp {
                 forms_prototype::opened(self);
             }
             if v.get("form_restored").and_then(Value::as_bool) == Some(true)
-                && solidcraft_engine_app::find_command(id).is_some_and(|spec| spec.id == "edit.restore_checkpoint")
+                && solidcraft_engine::find_command(id).is_some_and(|spec| spec.id == "edit.restore_checkpoint")
             {
                 *self.forms_prototype = Default::default();
                 self.viewport.invalidate_view_uploads();
@@ -3160,8 +3179,16 @@ impl SolveApp {
                         self.set_localized_status(status, false);
                     }
                 }
+                // Some of them may be in folded rows or hidden: say how many there are.
+                "select.components" => {
+                    if let Some(count) = v.get("selected").and_then(Value::as_u64) {
+                        let language = solidcraft_ui_text::Locale::for_language(&self.preferences.language);
+                        self.set_localized_status(tr!(language, "ui.instances_selected", count = &count.to_string()), false);
+                    }
+                }
                 "view.fit" | "view.home" => self.frame_view(id == "view.home"),
                 "view.level" => crate::navigation::level(self),
+                "view.roll_left" | "view.roll_right" => crate::navigation::roll(self, id == "view.roll_right", crate::navigation::ROLL_STEP_DEGREES),
                 "sketch.snap.next" | "sketch.snap.previous" => crate::snap_cycle::step(self, if id == "sketch.snap.next" { 1 } else { -1 }),
                 crate::snap_cycle::HOLD => crate::snap_cycle::hold(self),
                 "view.tool" => {
@@ -3215,7 +3242,10 @@ impl SolveApp {
                 // The command and the preference are one setting.
                 "diagnostics.validation" => self.preferences.validation = self.session.validation(),
                 "view.grid" => {
-                    if let Some(sketch) = crate::sketch_view::active_sketch(self) {
+                    // A sketch's own grid is saved in the design, which the view-only embed leaves alone.
+                    if !self.embedded
+                        && let Some(sketch) = crate::sketch_view::active_sketch(self)
+                    {
                         let current = !viewport::active_view(self).hide_grid;
                         let on = v.get("on").and_then(Value::as_bool).unwrap_or(!current);
                         if on != current
@@ -3224,7 +3254,7 @@ impl SolveApp {
                             self.set_status(error, true);
                         } else {
                             // Kept for the next new sketch, as the Sketch Palette's own box is.
-                            self.preferences.sketch_grid_hidden = !on;
+                            prefs::remember_send_choice(self, |p| p.sketch_grid_hidden = !on);
                         }
                     } else {
                         self.ui.show_grid = v.get("on").and_then(Value::as_bool).unwrap_or(!self.ui.show_grid);
@@ -3539,7 +3569,7 @@ impl SolveApp {
     }
 
     fn finish_command_inner(&mut self, id: &str, r: &Result<Value, String>, notify_live_save: bool, try_folder: Option<&str>) {
-        let id = solidcraft_engine_app::find_command(id).map_or(id, |spec| spec.id);
+        let id = solidcraft_engine::find_command(id).map_or(id, |spec| spec.id);
         issue_report::ticket::record_step(self, id, r);
         match r {
             Ok(v) => {
@@ -3736,7 +3766,7 @@ impl SolveApp {
     /// edited, and starting it would not open one first.
     pub(crate) fn repeat_refusal(&self) -> Option<String> {
         let (id, label) = self.last_command.as_ref()?;
-        let spec = solidcraft_engine_app::find_command(id)?;
+        let spec = solidcraft_engine::find_command(id)?;
         // On the ANNOTATE tab, Dimension dimensions the model: it needs no sketch.
         if workspace::starts_a_sketch(self, id) || (id == "sketch.dimension" && model_gdt::dimensions_on_a_plane(self)) {
             return None;
@@ -3958,6 +3988,10 @@ impl SolveApp {
             opacity_menu::ask_for_selection(self);
             return;
         }
+        if id == "browser.see_through" {
+            opacity_menu::toggle_see_through(self);
+            return;
+        }
         // Swap Shown and Hidden judges the Origin by what the view shows, which the Origin
         // preference decides while the design keeps no choice of its own.
         if id == "browser.swap_visibility" {
@@ -3980,7 +4014,7 @@ impl SolveApp {
         // A tool or dialog started, for usage statistics (`usage_stats`), even if it is cancelled.
         #[cfg(feature = "usage-stats")]
         if self.session.count_usage
-            && let Some(spec) = solidcraft_engine_app::find_command(id)
+            && let Some(spec) = solidcraft_engine::find_command(id)
         {
             solidcraft_engine::usage::note(solidcraft_engine::usage::Bucket::Tools, spec.id);
             // Timed from here until it is applied or cancelled (`usage_stats::tick`).
@@ -4094,19 +4128,15 @@ impl SolveApp {
         // The Dependents button of INSPECT ▸ HISTORY asks for the dependents of ONE
         // feature, so it needs a target. With nothing selected it used to run the
         // command with no feature and the engine answered "Feature Dependents:
-        // `feature` must be an id or name". It reports the dependents of what is
-        // selected, one command call per selected feature.
+        // `feature` must be an id or name". The status line names the features
+        // that use what is selected.
         if id == "timeline.dependents" {
             let selected = timeline::selected_feature_ids(self);
             if selected.is_empty() {
                 self.set_status(tr!(self, "ui.dependents_select_first"), false);
                 return;
             }
-            for feature_id in selected {
-                if let Err(why) = self.run("timeline.dependents", json!({ "feature": feature_id })) {
-                    self.set_status(why, true);
-                }
-            }
+            timeline::show_dependents(self, &selected);
             return;
         }
         // Toggle Driven Dimension and Toggle Radius / Diameter take the dimension to act on as
@@ -4183,7 +4213,7 @@ impl SolveApp {
         // Sketch, on the selected plane or planar face or else on the plane picked next, and then
         // the tool, as the tool's shortcut does outside a sketch (`keymap::press`).
         if workspace::starts_a_sketch(self, id)
-            && let Some(then) = solidcraft_engine_app::find_command(id).map(|c| c.id)
+            && let Some(then) = solidcraft_engine::find_command(id).map(|c| c.id)
         {
             self.start("sketch.create");
             if let Some(d) = self.dialog.as_mut().filter(|d| matches!(d.kind, dialogs::Kind::Sketch)) {
@@ -4200,7 +4230,7 @@ impl SolveApp {
         // A disabled command starts nothing, however it was reached. The toolbar greys its
         // button, but a shortcut, the command palette and the control channel all land here.
         // Its reason goes to the status line, so the refusal is never silent.
-        if let Some(info) = solidcraft_engine_app::find_command(id).map(|c| c.info(&self.session))
+        if let Some(info) = solidcraft_engine::find_command(id).map(|c| c.info(&self.session))
             && let Some(why) = info.disabled_reason
         {
             let label = self.tr_command(id, info.label).to_string();
@@ -4255,6 +4285,8 @@ impl SolveApp {
             id,
             "view.fit"
                 | "view.home"
+                | "view.roll_left"
+                | "view.roll_right"
                 | "select.dimensions_on_click"
                 | "view.tool.zoom"
                 | "view.pan_mode"
@@ -4560,7 +4592,7 @@ impl SolveApp {
         if !section_edit && !sketch_tools::start_hook(self, id) {
             return;
         }
-        if remember_variant && solidcraft_engine_app::find_command(id).is_some_and(|c| c.info(&self.session).enabled) {
+        if remember_variant && solidcraft_engine::find_command(id).is_some_and(|c| c.info(&self.session).enabled) {
             self.preferences.sketch_variants.remember(id);
         }
         if id == "document.units" {
@@ -4697,15 +4729,19 @@ impl SolveApp {
         // The Annotate tab's tools enter Annotate mode first, as a sketch tool opens its sketch;
         // after an open editor is cancelled, so it puts its timeline back first.
         model_gdt::enter_mode_for(self, id);
-        let starts_edit = solidcraft_engine_app::find_command(id).is_some_and(|spec| self.session.command_starts_edit(spec, &Value::Null));
+        let starts_edit = solidcraft_engine::find_command(id).is_some_and(|spec| self.session.command_starts_edit(spec, &Value::Null));
         let previous_sketch = self.session.active_sketch.filter(|_| starts_edit);
         self.pre_command_cam = previous_sketch.is_some().then(|| self.settled_cam());
         if let (Some(sketch), "solid.box" | "solid.sphere" | "solid.torus" | "solid.wedge") = (previous_sketch, id) {
+            let open = self.session.doc.sketch(sketch).ok();
             for sel in &mut self.session.selection {
                 if let solidcraft_engine::Sel::SketchPoint { id } = sel {
-                    // A point kept from a sketch finished before names that sketch, not this one.
+                    // A point kept from a sketch finished before names that sketch, not this one,
+                    // unless this one has a point of that whole id.
                     let id = id.as_str();
-                    let (sketch, id) = solidcraft_engine::Sel::point_sketch(id).unwrap_or((sketch, id));
+                    let own = open.is_some_and(|open| open.resolve_point(id).is_some());
+                    let named = solidcraft_engine::Sel::point_sketch(id).filter(|_| !own);
+                    let (sketch, id) = named.unwrap_or((sketch, id));
                     *sel = solidcraft_engine::Sel::ExternalSketchPoint { sketch, id: id.to_string() };
                 }
             }
@@ -4768,7 +4804,7 @@ impl SolveApp {
 
     /// The rest of [`SolveApp::start`], once any sketch `id` ends is finished.
     pub(crate) fn start_interactive(&mut self, id: &str, finished_sketch: Option<u64>) {
-        if let Some(spec) = solidcraft_engine_app::find_command(id)
+        if let Some(spec) = solidcraft_engine::find_command(id)
             && self.interactive(id)
             && id != "sketch.create"
         {
@@ -4856,7 +4892,7 @@ impl SolveApp {
                 t.line_type = 3;
             }
             // A selection the constraint takes whole runs it at once (`CommandSpec::for_selection`).
-            if let Some(params) = solidcraft_engine_app::find_command(id).and_then(|c| c.for_selection(&self.session)) {
+            if let Some(params) = solidcraft_engine::find_command(id).and_then(|c| c.for_selection(&self.session)) {
                 if let Ok(reply) = self.run(id, params) {
                     let _ = self.session.execute("select.clear", &json!({}));
                     // What the command had to say comes first, as in the tool (#30210).
@@ -5653,7 +5689,7 @@ impl SolveApp {
     /// Everything shown as selected, including the Assistant's temporary highlights.
     pub fn highlighted(&self) -> Vec<solidcraft_engine::Sel> {
         // A colour previewed on the picked objects shows as it is, not under the selection's blue.
-        if matches!(self.dialog.as_ref().map(|d| &d.kind), Some(dialogs::Kind::Appearance(k)) if k.live) {
+        if matches!(self.dialog.as_ref().map(|d| &d.kind), Some(dialogs::Kind::Appearance(k)) if k.live.is_some()) {
             return Vec::new();
         }
         let mut v = self.session.selection.clone();
@@ -5680,6 +5716,7 @@ impl SolveApp {
         v.extend(sketch_text::highlighted(self));
         v.extend(sketch_tools::highlighted(self));
         v.extend(sketch_text_move::highlighted(self));
+        v.extend(dialogs_move::contact::highlighted(self));
         // Redefine Sketch Plane lights the face or plane the sketch is on now (#30297).
         v.extend(sketch_attachment_ui::highlighted(self));
         // A picked joint lights the faces, edges and planes it uses (#27919).
@@ -6874,6 +6911,7 @@ impl SolveApp {
             self.hovered_sketch_plane = None;
         }
         prefs::level_key::track(self, ctx);
+        prefs::axis_orbit::track(self, ctx);
         let fresh_input = take_fresh_pass_input(ctx);
         self.control_click.enabled = ctx.os() == egui::os::OperatingSystem::Mac;
         self.control_click.keeps = value_step::control_click_steps(ctx);
@@ -6928,6 +6966,7 @@ impl SolveApp {
         thickness_job::tick(self, ctx);
         kept_measurements::tick(self);
         drawing_check_job::tick(self, ctx);
+        step_pmi_preview::tick(self, ctx);
         timeline::tick_import_checks(self, ctx);
         timeline::tick_open_rebuild(self, ctx);
         timeline::tick_last_edited(self);
@@ -7022,7 +7061,7 @@ impl SolveApp {
             }
             // The Endplate Connector sketch's keys, while the pointer is over it.
             end_plate_canvas::claim_keys(self, ctx);
-            if !self.embedded && self.pick_history.is_none() {
+            if self.pick_history.is_none() {
                 toolbar::shortcuts(self, ctx);
             }
         } else if !fresh_input {
@@ -7069,6 +7108,7 @@ impl SolveApp {
     pub(crate) fn view_window_logic(&mut self, ctx: &egui::Context) {
         // The Keep level key is read in the window that has the keyboard (#29141).
         prefs::level_key::track(self, ctx);
+        prefs::axis_orbit::track(self, ctx);
         let fresh_input = take_fresh_pass_input(ctx);
         let _language = solidcraft_ui_text::scope(&self.preferences.language);
         self.now = ctx.input(|i| i.time);
@@ -7443,12 +7483,14 @@ impl SolveApp {
         plugin_panels::prepare(self, ui.ctx());
         render_workspace::displayed::begin(self);
         let _blur_scope = self.blur.begin(ui.ctx());
-        value_step::configure(ui.ctx(), self.preferences.step_values, self.preferences.wheel_focused_only);
+        let set = &self.preferences;
+        value_step::configure(ui.ctx(), set.step_values, set.wheel_steps_values(), set.wheel_focused_only);
         value_step::set_fine_key(ui.ctx(), self.preferences.fine_step_key);
         canvas::set_boxes_shown(ui.ctx(), self.preferences.value_boxes_in_view);
         canvas::share_box_drag(ui.ctx());
         if let Some(dock) = canvas::take_box_dock_change(ui.ctx()) {
-            self.preferences.value_box_dock = canvas::BarDock::pref(dock).to_owned();
+            let dock = canvas::BarDock::pref(dock);
+            prefs::remember_send_choice(self, |p| dock.clone_into(&mut p.value_box_dock));
         }
         canvas::set_box_dock(ui.ctx(), canvas::BarDock::from_pref(&self.preferences.value_box_dock));
         // #9841: dialog buttons answer their first letter only when the preference says so;
@@ -7849,7 +7891,7 @@ impl SolveApp {
         }
         if matches!(req.method.as_str(), "engine.execute" | "command")
             && let Some(cmd) = req.params.get("command").or_else(|| req.params.get("id")).and_then(Value::as_str)
-            && let Some(id) = solidcraft_engine_app::find_command(cmd).map(|s| s.id)
+            && let Some(id) = solidcraft_engine::find_command(cmd).map(|s| s.id)
             && matches!(
                 id,
                 "document.list"
@@ -8446,7 +8488,7 @@ fn with_queued(mut result: Value, queued: bool) -> Value {
 
 /// A command's name as people see it (its label), for the status bar.
 pub fn command_label(id: &str) -> &str {
-    solidcraft_engine_app::find_command(id).map_or(id, |c| c.label)
+    solidcraft_engine::find_command(id).map_or(id, |c| c.label)
 }
 
 /// `path` as a whole path. A file named on the command line may be relative to the folder
