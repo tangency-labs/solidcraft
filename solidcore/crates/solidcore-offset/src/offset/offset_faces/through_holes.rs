@@ -14,17 +14,25 @@
 //! The filled body drilled again where it stands must be the body as it was, in volume and number of
 //! faces, or the move stays refused.
 //!
+//! So is the move of a flat face whose edge a hole cuts in two, once that edge has passed the hole: the
+//! hole opened on the face and on the one beside it, and opens on one of them after the move
+//! ([`super::cut_edges`], tangency-labs/solidcraft#43401). There the faces it opens on are all flat. A
+//! blind hole is drilled again from its flat floor, and a boss across the edge is taken off and
+//! put back the same way.
+//!
 //! [`close_openings`] closes the openings of picked faces the same way, for good, by straight lines
 //! only.
 
+use super::cut_edges::{corner_left, cut_corners};
 use super::cut_rounds::{facing, touches};
 use super::holes::{cylinder_of, same_cylinder, Cylinder};
 use super::{
-    edge, face_across, face_edges, keep, marked_moved, on_target, put, FollowedBlendMark, Move,
-    OffsetFacesExecutive, OffsetFacesRefusal, MARK_MOVED, TANGENCY_TOL_DEG,
+    edge, face_across, face_edges, keep, marked_moved, on_target, outward_normal, put,
+    FollowedBlendMark, Move, OffsetFacesExecutive, OffsetFacesRefusal, MARK_MOVED,
+    TANGENCY_TOL_DEG,
 };
 use crate::blend::feature_executive::remove_patch_rims;
-use crate::boolean::api_brep::boolean_difference;
+use crate::boolean::api_brep::{boolean_difference, boolean_union};
 use crate::curve::curve::Curve;
 use crate::curve::line::Line;
 use crate::error::{EntityRef, Result};
@@ -64,6 +72,15 @@ const SAME_VOLUME: f64 = 1e-4;
 /// The accuracy the two volumes are measured with.
 const VOLUME_ACCURACY: f64 = 1e-9;
 
+/// What the holes to fill for a move cut.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Across {
+    /// A round, or its lines with the flat faces beside it.
+    Round,
+    /// An edge of a moved flat face with another flat face ([`cut_corners`]).
+    Edge,
+}
+
 /// Where a piece of a patch's boundary ends.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Corner {
@@ -87,10 +104,25 @@ struct Drill {
     reach: [f64; 2],
     /// What the wall's face carries, for the face the drill leaves.
     attributes: Vec<Attribute>,
+    /// The flat end of a blind hole or a boss.
+    end: Option<FlatEnd>,
+    /// The wall faces away from its axis: a boss, which is put back, not a hole.
+    boss: bool,
+}
+
+/// The flat end of a blind hole or a boss, square to its axis and bounded by its wall alone.
+struct FlatEnd {
+    /// How far along the axis it is, from the cylinder's origin.
+    at: f64,
+    /// It is the lower end of the wall along the axis.
+    low: bool,
+    /// What its face carries.
+    attributes: Vec<Attribute>,
 }
 
 /// A hole through a round.
 struct ThroughHole {
+    /// The faces that come off: its wall's pieces and its flat end.
     wall: Vec<FaceId>,
     drill: Drill,
     closing: Closing,
@@ -674,8 +706,34 @@ fn lost_contacts(
     Ok(cuts.iter().all(Option::is_none).then_some(sides))
 }
 
-/// The hole through a round whose wall holds `start`, or `None` for anything else.
-fn through_hole(k: &Kernel, b: &mut Brep, start: FaceId, tol: f64) -> Result<Option<ThroughHole>> {
+/// The faces across the edges `mouth` of `wall` that `wall` alone bounds: the floor of a blind hole, or
+/// the top of a boss.
+fn closed_ends(b: &Brep, wall: &[FaceId], mouth: &[(EdgeId, FaceId)]) -> Result<Vec<FaceId>> {
+    let mut ends = Vec::new();
+    for &(_, g) in mouth {
+        if ends.contains(&g) {
+            continue;
+        }
+        let mut alone = true;
+        for e in face_edges(b, g)? {
+            alone &= face_across(b, e, g)?.is_some_and(|f| wall.contains(&f));
+        }
+        if alone {
+            ends.push(g);
+        }
+    }
+    Ok(ends)
+}
+
+/// The hole through a round whose wall holds `start`, or the hole or boss across an edge between two
+/// flat faces, as `across` says; `None` for anything else.
+fn through_hole(
+    k: &Kernel,
+    b: &mut Brep,
+    start: FaceId,
+    tol: f64,
+    across: Across,
+) -> Result<Option<ThroughHole>> {
     let Some(cylinder) = cylinder_of(k, b, start, tol)? else {
         return Ok(None);
     };
@@ -717,10 +775,40 @@ fn through_hole(k: &Kernel, b: &mut Brep, start: FaceId, tol: f64) -> Result<Opt
     if reach.iter().any(|x| !x.is_finite()) {
         return Ok(None);
     }
+    let (mut end, mut boss) = (None, false);
+    if across == Across::Edge {
+        match closed_ends(b, &wall, &mouth)?.as_slice() {
+            [] => {}
+            &[face] => {
+                let Some(plane) =
+                    consumed::plane(b, face)?.filter(|p| cylinder.is_square_to(p.normal))
+                else {
+                    return Ok(None);
+                };
+                let at = cylinder.along(plane.origin);
+                end = Some(FlatEnd {
+                    at,
+                    low: (at - reach[0]).abs() <= (at - reach[1]).abs(),
+                    attributes: keep(b, EntityRef::Face(face)),
+                });
+                mouth.retain(|&(_, g)| g != face);
+                wall.push(face);
+            }
+            _ => return Ok(None),
+        }
+        let Some((at, normal)) = outward_normal(k, b, start)? else {
+            return Ok(None);
+        };
+        let off = at - cylinder.origin;
+        boss = normal.dot(off - cylinder.axis * off.dot(cylinder.axis)) > 0.0;
+        if boss && end.is_none() {
+            return Ok(None);
+        }
+    }
     let Some(closing) = closing(k, b, &wall, &mouth, Some(&cylinder), tol)? else {
         return Ok(None);
     };
-    if !closing.curved {
+    if closing.curved != (across == Across::Round) {
         return Ok(None);
     }
     let marked =
@@ -739,6 +827,8 @@ fn through_hole(k: &Kernel, b: &mut Brep, start: FaceId, tol: f64) -> Result<Opt
             cylinder,
             reach,
             attributes,
+            end,
+            boss,
         },
         closing,
     }))
@@ -921,8 +1011,27 @@ fn closing(
 
 /// The first hole through a round, in the order of the body's faces.
 fn first_through_hole(k: &Kernel, b: &mut Brep, tol: f64) -> Result<Option<ThroughHole>> {
-    for f in all_faces(b, None)? {
-        match through_hole(k, b, f, tol) {
+    let faces = all_faces(b, None)?;
+    first_hole_of(k, b, &faces, tol, Across::Round)
+}
+
+/// The first hole or boss across an edge of the faces marked moved.
+fn first_hole_across_an_edge(k: &Kernel, b: &mut Brep, tol: f64) -> Result<Option<ThroughHole>> {
+    let moved = marked_moved(b)?;
+    let walls: Vec<FaceId> = cut_corners(k, b, &moved)?.iter().map(|c| c.by).collect();
+    first_hole_of(k, b, &walls, tol, Across::Edge)
+}
+
+/// The first hole of `across` with one of `walls` as its wall.
+fn first_hole_of(
+    k: &Kernel,
+    b: &mut Brep,
+    walls: &[FaceId],
+    tol: f64,
+    across: Across,
+) -> Result<Option<ThroughHole>> {
+    for &f in walls {
+        match through_hole(k, b, f, tol, across) {
             Ok(None) => {}
             Err(e) if !e.is_unported_or_cancelled() => {}
             r => return r,
@@ -1012,21 +1121,54 @@ pub fn close_openings(k: &mut Kernel, b: &mut Brep, picked: &[FaceId]) -> Result
 }
 
 impl Drill {
-    /// Cuts the hole out of `b`, the drill `past` both ends of the wall as it was. Returns whether
-    /// it went through: neither end of the drill is left as a face.
+    /// How far the drill of a move by `distance` runs past the open ends of the wall as it was. A
+    /// boss's foot stays within the move of the faces it stands on, so that it comes out of no
+    /// other side of a thin part.
+    fn past(&self, distance: f64) -> f64 {
+        if self.boss {
+            1.5 * distance.abs()
+        } else {
+            distance.abs() + self.cylinder.radius()
+        }
+    }
+
+    /// Cuts the hole out of `b`, or puts the boss back on it, the drill `past` each end of the wall
+    /// as it was but a flat one. Returns whether it went through: an end of the drill that is not
+    /// the hole's or the boss's own is not left as a face.
     fn cut(&self, k: &mut Kernel, b: &mut Brep, past: f64, tol: f64) -> Result<bool> {
-        let [from, to] = [self.reach[0] - past, self.reach[1] + past];
+        let [mut from, mut to] = [self.reach[0] - past, self.reach[1] + past];
+        let mut open = vec![from, to];
+        if let Some(end) = &self.end {
+            if end.low {
+                from = end.at;
+                open.remove(0);
+            } else {
+                to = end.at;
+                open.truncate(1);
+            }
+        }
         let Some(frame) = self.cylinder.frame_at(from) else {
             return Ok(false);
         };
         let mut drill = self.solid(k, &frame, to - from)?;
         for f in all_faces(&drill, None)? {
-            if consumed::plane(&drill, f)?.is_none() {
-                put(&mut drill, &self.attributes, Some(EntityRef::Face(f)))?;
+            match consumed::plane(&drill, f)? {
+                None => put(&mut drill, &self.attributes, Some(EntityRef::Face(f)))?,
+                Some(p) => {
+                    if let Some(end) = &self.end {
+                        if (self.cylinder.along(p.origin) - end.at).abs() <= tol {
+                            put(&mut drill, &end.attributes, Some(EntityRef::Face(f)))?;
+                        }
+                    }
+                }
             }
         }
         let body = std::mem::take(b);
-        *b = boolean_difference(k, body, drill)?;
+        *b = if self.boss {
+            boolean_union(k, body, drill)?
+        } else {
+            boolean_difference(k, body, drill)?
+        };
         b.refresh_cached_topology();
         if !crate::topology::brep::p2::is_manifold_solid(b)? {
             return Ok(false);
@@ -1036,7 +1178,7 @@ impl Drill {
                 continue;
             };
             if self.cylinder.is_square_to(p.normal)
-                && [from, to]
+                && open
                     .iter()
                     .any(|end| (self.cylinder.along(p.origin) - end).abs() <= tol)
             {
@@ -1058,9 +1200,10 @@ impl Drill {
 }
 
 impl OffsetFacesExecutive {
-    /// (not in the fork) The move `how` of the faces marked moved, made with the holes through
-    /// rounds filled and drilled again after it. `None` where there is no such hole, one does not
-    /// fill, no round follows, or a drill does not go through.
+    /// (not in the fork) The move `how` of the faces marked moved, made with the holes of `across`
+    /// filled and drilled again after it. `None` where there is no such hole, one does not
+    /// fill, no round follows where the holes are through rounds, a corner of a cut edge stays
+    /// where it was, or a drill does not go through or leaves nothing of the hole.
     ///
     /// # Errors
     ///
@@ -1071,10 +1214,14 @@ impl OffsetFacesExecutive {
         b: &mut Brep,
         distance: f64,
         tol: f64,
+        across: Across,
     ) -> Result<Option<()>> {
         let mut drills: Vec<Drill> = Vec::new();
-        while let Some(hole) = first_through_hole(k, b, tol)? {
-            let past = distance.abs() + hole.drill.cylinder.radius();
+        while let Some(hole) = match across {
+            Across::Round => first_through_hole(k, b, tol)?,
+            Across::Edge => first_hole_across_an_edge(k, b, tol)?,
+        } {
+            let past = hole.drill.past(distance);
             let mut before = b.clone_standing_for_self()?;
             let faces = all_faces(b, None)?;
             let drill = hole.drill;
@@ -1100,15 +1247,30 @@ impl OffsetFacesExecutive {
             return Ok(None);
         }
         let moved = marked_moved(b)?;
+        if moved.is_empty() {
+            return Ok(None);
+        }
+        let corners = match across {
+            Across::Round => Vec::new(),
+            Across::Edge => cut_corners(k, b, &moved)?,
+        };
         self.follow_with_picked(k, b, &moved, Vec::new(), Move::By { distance, tol }, tol)?;
+        if corner_left(b, &corners, distance)? {
+            return Ok(None);
+        }
         // the hole kept a round beside the moved faces from following, and with the hole filled
         // none follows: it would stay behind, beside a step
-        if self.followed == 0 {
+        if across == Across::Round && self.followed == 0 {
             return Ok(None);
         }
         for drill in drills.iter().rev() {
-            let past = distance.abs() + drill.cylinder.radius();
-            if !drill.cut(k, b, past, tol)? {
+            let had = all_faces(b, None)?.len();
+            if !drill.cut(k, b, drill.past(distance), tol)? {
+                return Ok(None);
+            }
+            // (a face moved past a hole's floor or a boss's top leaves nothing of it)
+            let own = 1 + usize::from(drill.end.is_some());
+            if across == Across::Edge && all_faces(b, None)?.len() < had + own {
                 return Ok(None);
             }
         }
@@ -1120,24 +1282,25 @@ impl OffsetFacesExecutive {
     }
 
     /// (not in the fork) `first`, the refusal of the move of the faces marked moved, unless the
-    /// move can be made with the holes through rounds filled ([`Self::move_without_through_holes`]).
+    /// move can be made with the holes of `across` filled ([`Self::move_without_through_holes`]).
     ///
     /// # Errors
     ///
     /// `first` where that fails too; a cancellation.
-    pub(super) fn past_through_holes(
+    pub(super) fn past_holes(
         &mut self,
         k: &mut Kernel,
         b: &mut Brep,
         distance: f64,
         tol: f64,
+        across: Across,
         first: crate::error::SolidError,
     ) -> Result<()> {
         let (refusal, reason, followed) = (self.refusal, self.reason.clone(), self.followed);
         self.refusal = OffsetFacesRefusal::None;
         self.reason.clear();
         match b.with_rollback(
-            |b| self.move_without_through_holes(k, b, distance, tol),
+            |b| self.move_without_through_holes(k, b, distance, tol, across),
             |r| matches!(r, Ok(Some(()))),
         ) {
             Ok(Some(())) => Ok(()),
