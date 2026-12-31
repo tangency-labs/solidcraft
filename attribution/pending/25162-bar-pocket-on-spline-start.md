@@ -1,0 +1,5 @@
+| File | Author | Source | Licence |
+|---|---|---|---|
+| tests/step-regressions/bar_pocket_across_spline_start.step | SolidCraft contributors | Original synthetic part (a rounded square bar with a round pocket across the line where its wall's spline starts), written entity by entity from formulas for issue #25162; no user part, no third-party geometry; STEP import regression fixture | MIT OR Apache-2.0 |
+| tests/step-regressions/bar_pocket_halves_meet_on_spline_start.step | SolidCraft contributors | Original synthetic part (a rounded square bar with a round pocket in two halves that meet on the line where its wall's spline starts), written entity by entity from formulas for issue #25162; no user part, no third-party geometry; STEP import regression fixture | MIT OR Apache-2.0 |
+| tests/step-regressions/bar_pocket_touching_spline_start.step | SolidCraft contributors | Original synthetic part (a rounded square bar with a round pocket touching the line where its wall's spline starts), written entity by entity from formulas for issue #25162; no user part, no third-party geometry; STEP import regression fixture | MIT OR Apache-2.0 |
