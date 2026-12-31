@@ -1121,6 +1121,35 @@ fn a_stopped_script_leaves_a_design_the_user_changed_in_another_tab() {
     }
 }
 
+/// The user changes that design, or a Form in it, while the request to go back waits for its turn:
+/// it is refused, and the change stays with the steps.
+#[test]
+fn a_change_while_the_request_waits_keeps_the_steps() {
+    for (command, params) in [("solid.box", boxed(80.0)["params"].clone()), ("form.prototype.create", json!({"primitive": "box", "size": 4}))] {
+        let (mut app, tx, _, taken) = app_in_a_script(1);
+        let mut left = app.session.design_revision();
+        own_step(&mut app, &tx, json!({"command": "file.new", "params": {}}), &mut left);
+        cancel(&mut app);
+        let reply = ask(&tx, "engine.execute", restore_from(&taken, left));
+        poll(&mut app, &crate::fonts::test_context());
+        assert!(reply.try_recv().is_err(), "{command}: it has not run yet");
+        let first = &mut app.docs.slot_mut(0).unwrap().session;
+        first.execute(command, &params).unwrap();
+        let (design, form) = (first.doc.clone(), first.form_revision());
+        let refused = answer_in_time(&mut app, &reply);
+        assert!(refused["error"].as_str().is_some_and(|e| e.starts_with(solidcraft_control::NOT_RUN)), "{command}: {refused}");
+        let first = &app.docs.slot_mut(0).unwrap().session;
+        assert!(Arc::ptr_eq(&first.doc, &design) && first.form_revision() == form, "{command}");
+        frame(&mut app);
+        end_turn(&mut app);
+        assert_eq!(
+            notices(&app),
+            ["Stopped. You changed the design in the meantime, so the steps already done stay in it.", "The new design stays open in its own tab."],
+            "{command}"
+        );
+    }
+}
+
 /// The same for a call that holds its checkpoints, also with Conjure's own around a batch's: it goes
 /// back and lets go of each of them in the design it began in. With a change of the user's there it
 /// lets go of them only, and the chat says that the steps stay.
