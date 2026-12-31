@@ -3094,6 +3094,10 @@ fn view_save(s: &mut Session, p: &Value) -> Result<Value> {
         None => s.doc.named_views.iter().find(|x| x.name == name).and_then(|x| x.pmi.clone()),
     };
     let (warning, pmi) = (standard_view_name_warning(&name), v.pmi.clone());
+    // A new view with the name of a deleted one is another one.
+    if s.shown_view.as_ref() == Some(&name) && s.shown_view().is_none() {
+        s.shown_view = None;
+    }
     let d = s.doc_mut();
     d.named_views.retain(|x| x.name != name);
     d.named_views.push(v);
@@ -3300,6 +3304,9 @@ fn view_rename(s: &mut Session, p: &Value) -> Result<Value> {
         let old = std::mem::replace(&mut v.name, name.to_string());
         if s.shown_view.as_ref() == Some(&old) {
             s.shown_view = Some(name.to_string());
+        } else if s.shown_view.as_deref() == Some(name) {
+            // The name of a view that is deleted: this is another one.
+            s.shown_view = None;
         }
     }
     let warning = standard_view_name_warning(name);
@@ -3309,10 +3316,8 @@ fn view_rename(s: &mut Session, p: &Value) -> Result<Value> {
 fn view_delete(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "view.delete";
     let i = view_index(s, p, cmd)?;
+    // `shown_view` keeps the name, so Undo brings the view back as the one that shows.
     let v = s.doc_mut().named_views.remove(i);
-    if s.shown_view.as_ref() == Some(&v.name) {
-        s.shown_view = None;
-    }
     reply(cmd, ViewDeleted { deleted: v.name, param_warnings: Vec::new() })
 }
 
@@ -8214,8 +8219,32 @@ mod tests {
         run(&mut s, "edit.undo", json!({}));
         assert_eq!((pmi_shown(&s), view_pmi(&s, "Hole")), (json!([frame, dimension, b]), json!([a, dimension, frame, b])));
 
+        // Its name and its being there follow Undo and Redo.
+        let name = |s: &Session| s.shown_view().map(|v| v.name.clone());
         run(&mut s, "view.rename", json!({"view": "Hole", "name": "Bore"}));
-        assert_eq!(s.shown_view().map(|v| v.name.as_str()), Some("Bore"));
+        assert_eq!(name(&s).as_deref(), Some("Bore"));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(name(&s).as_deref(), Some("Hole"));
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(name(&s).as_deref(), Some("Bore"));
+        run(&mut s, "view.delete", json!({"view": "Bore"}));
+        assert_eq!(name(&s), None);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(name(&s).as_deref(), Some("Bore"));
+        // Another view that gets the name of a deleted one is not that one.
+        run(&mut s, "view.delete", json!({"view": "Bore"}));
+        run(&mut s, "view.rename", json!({"view": "Datums", "name": "Bore"}));
+        assert_eq!(name(&s), None);
+        for _ in 0..2 {
+            run(&mut s, "edit.undo", json!({}));
+        }
+        run(&mut s, "view.apply", json!({"view": "Bore", "pmi": true}));
+        run(&mut s, "view.delete", json!({"view": "Bore"}));
+        run(&mut s, "view.save", json!({"name": "Bore", "camera": PMI_CAMERA(), "pmi": [a]}));
+        assert_eq!(name(&s), None);
+        for _ in 0..2 {
+            run(&mut s, "edit.undo", json!({}));
+        }
         run(&mut s, "view.apply", json!({"view": "Camera", "pmi": true}));
         assert_eq!(s.shown_view().map(|v| v.pmi.is_some()), Some(false));
         run(&mut s, "view.pmi.add", json!({"views": ["Camera"], "items": [a]}));

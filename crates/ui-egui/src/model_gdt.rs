@@ -1138,10 +1138,14 @@ mod tests {
         h.app.cam.yaw += 0.3;
         place(&mut h, 30.0);
         assert_eq!(kept(&h), [Some(1), None], "turning the model does not leave the view");
+        let camera_only = crate::browser::save_view(&mut h.app, None).unwrap();
+        assert_ne!(camera_only, "Bore");
+        assert_eq!(place(&mut h, 35.0), "Added to view Bore");
+        assert_eq!(kept(&h), [Some(2), None, None], "saving a view that keeps its camera only does not leave it");
         for leave in ["Side", "Top"] {
             crate::browser::restore_view(&mut h.app, leave);
             place(&mut h, 40.0);
-            assert_eq!(kept(&h), [Some(1), None], "{leave}");
+            assert_eq!(kept(&h), [Some(2), None, None], "{leave}");
         }
     }
 

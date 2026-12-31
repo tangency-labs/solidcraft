@@ -275,6 +275,25 @@ pub(crate) fn remove(s: &mut Session, names: &[String], picks: &[PmiPick]) -> Re
     Ok(removed)
 }
 
+/// After Undo or Redo took the design from the named views `before` to those it has now: a view renamed
+/// by the step is still the one that shows ([`Session::shown_view`]). One the step brought back is found
+/// by its name, which is kept when it is deleted.
+pub(crate) fn follow_rename(s: &mut Session, before: &[solidcraft_doc::NamedView]) {
+    let now = &s.doc.named_views;
+    let Some(shown) = s.shown_view.as_deref().filter(|name| now.iter().all(|v| v.name != *name)) else { return };
+    let renamed = before
+        .iter()
+        .zip(now)
+        .find(|(was, _)| was.name == shown)
+        .map(|(was, is)| (solidcraft_doc::NamedView { name: is.name.clone(), ..was.clone() }, is));
+    if before.len() == now.len()
+        && let Some((was, is)) = renamed
+        && was == *is
+    {
+        s.shown_view = Some(is.name.clone());
+    }
+}
+
 /// Shows the design's PMI that is in `kept` and hides the rest; the items of `kept` the design no
 /// longer has are returned.
 ///

@@ -635,6 +635,7 @@ fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
         s.set_section_state(section);
     }
     s.doc = snap.doc;
+    crate::view_pmi::follow_rename(s, &old_s_doc.named_views);
     // A step that switched components (making one activates it) takes the session back to the
     // component it was made in, and Redo on to the new one, unless it has moved on since.
     if let Some(switch) = snap.active_switch.as_ref().filter(|_| snap.part.is_none()) {

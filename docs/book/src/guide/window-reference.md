@@ -166,7 +166,8 @@ deletes the item. A view that keeps only its camera has no number; the first ite
 show that item alone.
 
 The view you restored last is marked. A dimension, frame or datum you add now joins it, if it keeps PMI,
-also after you turned the model. Restore a view without PMI or a standard one to add an item to no view.
+also after you turned the model or saved a view that keeps only its camera. Restore a view without PMI or a
+standard one to add an item to no view.
 PMI that no view shows is listed under **Not in a View**, below the views.
 
 To set an annotation plane back or lay it on another plane or face, right-click it in the Annotations folder
