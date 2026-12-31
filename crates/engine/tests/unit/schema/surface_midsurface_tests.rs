@@ -2445,7 +2445,48 @@ fn a_wall_over_a_tab_under_the_plates_end_steps_down_where_the_sheet_under_it_st
 #[test]
 fn a_wall_that_runs_from_a_plate_onto_a_block_steps_up_where_the_plates_sheet_ends() {
     let walls = [([60.0, 0.0, -26.0], [60.0, 90.0, 30.0]), ([40.0, 28.0, 4.0], [100.0, 4.0, 20.0])];
-    assert_joined_whole(&mut plate_with_walls([60.0, 90.0], &[], &walls), "onto a block", json!({}), 5_400.0 + 2_000.0 + 40.0);
+    let mut part = plate_with_walls([60.0, 90.0], &[], &walls);
+    assert_joined_whole(&mut part, "onto a block", json!({}), 5_400.0 + 2_000.0 + 40.0);
+    // With the corner under the plate rounded 1, its sheet ends where the round starts, at x = 59.
+    let mut part = plate_with_walls([60.0, 90.0], &[], &walls);
+    part.execute("solid.fillet", &json!({"edges": [[60, 45, 0]], "radius": 1, "body": "Part"})).unwrap_or_else(|e| panic!("{e}"));
+    assert_joined_whole(&mut part, "onto a block, rounded", json!({}), 59.0 * 90.0 + 2_000.0 + 38.0);
+}
+
+/// A plate with one edge of its end x = 0 rounded 1 or chamfered 1, under it or on top: its two faces
+/// share what lies from x = 1 on, so its sheet starts there, and a wall on it past that end steps down
+/// square at x = 1, not along the chamfer. So does a wall that starts at x = -2. An end that runs from
+/// (0, 0) to (45, 90), chamfered under it, is moved in by 1 across it, sqrt(1.25) along x.
+#[test]
+fn a_wall_past_a_plates_rounded_or_chamfered_end_steps_where_the_plates_sheet_ends() {
+    for (command, size) in [("solid.fillet", "radius"), ("solid.chamfer", "distance")] {
+        for z in [0, 4] {
+            for start in [-10.0, -2.0] {
+                let mut s = plate_with_walls([90.0, 90.0], &[], &[]);
+                s.execute(command, &json!({"edges": [[0, 45, z]], size: 1, "body": "Part"})).unwrap_or_else(|e| panic!("{e}"));
+                let wall =
+                    json!({"corner": [start, 28, 4], "length": 100.0 - start, "width": 4, "height": 20, "operation": "join", "targets": ["Part"]});
+                s.execute("solid.box", &wall).unwrap_or_else(|e| panic!("{e}"));
+                let want = 89.0 * 90.0 + (100.0 - start) * 20.0 + 89.0 * 2.0;
+                assert_joined_whole(&mut s, &format!("{command} at z = {z}, the wall from {start}"), json!({}), want);
+            }
+        }
+    }
+    let mut s = drawn_plate_with_a_wall(&json!("XY"), &json!([[0, 0], [90, 0], [90, 90], [45, 90]]), 4, 0.0);
+    s.execute("solid.chamfer", &json!({"edges": [[22.5, 45, 0]], "distance": 1, "body": "Part"})).unwrap_or_else(|e| panic!("{e}"));
+    let along = 1.25_f64.sqrt();
+    assert_joined_whole(&mut s, "a slanted end", json!({}), 6_075.0 - 90.0 * along + 90.0 * 20.0 + (75.0 - along) * 2.0);
+}
+
+/// The taller wall of [`a_taller_wall_ending_on_a_lower_one_reaches_its_sheet_as_high_as_that_goes`],
+/// 24 high, with the lower one's far top edge rounded 1: that one's sheet ends at z = 13, and the taller
+/// wall's steps back there: 90 x 11, 30 x 11 and 28 x 11.
+#[test]
+fn a_taller_wall_steps_back_where_the_sheet_of_a_lower_rounded_one_ends() {
+    let walls = [([0.0, 28.0, 0.0], [90.0, 4.0, 14.0]), ([28.0, 0.0, 0.0], [4.0, 28.0, 24.0])];
+    let mut s = plate_with_walls([90.0, 90.0], &[], &walls);
+    s.execute("solid.fillet", &json!({"edges": [[45, 32, 14]], "radius": 1, "body": "Part"})).unwrap_or_else(|e| panic!("{e}"));
+    assert_joined_whole(&mut s, "a rounded far top edge", json!({"min_aspect": 3}), 8_100.0 + 90.0 * 11.0 + 30.0 * 11.0 + 28.0 * 11.0);
 }
 
 /// Such a wall that also lies on another along part of a side. Ending on the face x = 60 of a wall 14

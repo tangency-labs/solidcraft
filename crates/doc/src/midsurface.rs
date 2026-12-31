@@ -40,7 +40,7 @@ use cad_geom::stepped_lines::{
     same_direction, span_on_line, spans_overlap,
 };
 use cad_geom::symmetry::MirrorPlane;
-use cad_geom::vector::{direction_between, distance_along};
+use cad_geom::vector::{cross, direction_between, distance_along};
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::topology::TopoLoop;
@@ -5079,7 +5079,7 @@ fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run, cut: bool) 
             let split = split_at_steps(&q, pairs, &mut built, &whole, matching, body.size())?;
             let parted: Vec<usize> = split.groups.iter().filter_map(|g| built.get(g.start).map(|(i, _)| *i)).collect();
             // The joints, and the faces closing the walls ([`join_flat`]).
-            let FlatPass { original, mut joining, by_joint } =
+            let FlatPass { original, mut joining, by_joint, past_on } =
                 match join_flat(body, &q, pairs, &mut built, &split, [tol, matching], matches!(run, Run::Survey), in_parts) {
                     Ok(pass) if parted.is_empty() || pass.joining.failed.is_empty() => pass,
                     Err(e) if parted.is_empty() || stopped(&e) => return Err(e),
@@ -5100,6 +5100,7 @@ fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run, cut: bool) 
             }
             let refused = merge_pieces(&mut built, split.groups)?;
             if refused.is_empty() {
+                mark_in_pieces(&mut built, &past_on, matching)?;
                 joining.cut = !parted.is_empty();
                 return Ok((built, joining));
             }
@@ -5453,6 +5454,9 @@ struct FlatPass {
     /// Whether a joint moved each sheet (a move onto the face closing its wall alone does not
     /// count): only such a sheet can be absorbed into the walls it joins.
     by_joint: Vec<bool>,
+    /// The pairs whose sheet runs on past a wall's that it is flush with, each with a line it is joined
+    /// on ([`mark_in_pieces`]).
+    past_on: Vec<(usize, Line)>,
 }
 
 /// How moving a sheet's side onto a line went ([`join_side`]).
@@ -6223,7 +6227,9 @@ impl Standing<'_> {
     /// round lies on: the contact's face can run on past it (the top of a plate over a wall that hangs
     /// under part of its end). Of several such edges, one that holds the side end for end, then one with
     /// a wall across, then the last, as [`join_flat`] moves the side. `None` where no edge is read there.
-    fn end_beside(&self, contact: &WallContact, end: usize) -> Result<Option<(usize, [usize; 2])>> {
+    /// With them, where the face across does not close that sheet's wall (a round or a chamfer along one
+    /// edge of a plate's end): the plane through that side, square to the sheet, as nothing moves it.
+    fn end_beside(&self, contact: &WallContact, end: usize) -> Result<Option<(usize, [usize; 2], Option<OutwardPlane>)>> {
         // How far the sheet ends from the contact's end, the sheet, its next side, and its pair.
         let mut nearest: Option<(f64, usize, usize, &Pair)> = None;
         for w in self.pairs_of.get(contact.face).into_iter().flatten().copied() {
@@ -6264,41 +6270,50 @@ impl Standing<'_> {
                 }
             }
         }
-        Ok(found.map(|(_, at)| at))
+        let Some((_, (edge, faces @ [_, face]))) = found else { return Ok(None) };
+        let closed = closes(self.borders, face, wall) && planar_face(self.body, self.q, face, self.tol).is_some();
+        let own = direction_between(*a, *b).filter(|_| !closed).map(|side| OutwardPlane { point: *a, outward: cross(side, wall.mid.outward) });
+        Ok(Some((edge, faces, own)))
     }
 
     /// The line flat pair `p`'s outline steps along at end `end` of its `contact`, where the other
     /// wall's sheet ends ([`Standing::end_beside`]; where that is not read, at the edge the contact
-    /// ends on), and how far along the contact's line it crosses it. Where the face there closes the
+    /// ends on), and where it crosses the contact's line. Where the face there closes the
     /// other wall (a plate's end, the top of a lower wall), the sheet ends on that face: the step runs
     /// where the face meets `p`'s halfway plane. Where the face is another wall's, the sheet ends on the
     /// line the two walls' halfway planes meet in: the step runs square to the joint from the point the
     /// three halfway planes meet in, not along that wall's plane, which at a shallow bend comes
-    /// back over the other wall a long way before it reaches the side.
+    /// back over the other wall a long way before it reaches the side. Where the face neither closes the
+    /// wall nor is another's (a round or a chamfer under a plate's end), the sheet ends on its own side
+    /// there, and the step runs square to the joint from where that side meets it.
     fn step_at(&self, p: &Pair, contact: &WallContact, end: usize) -> Result<OrWhy<(Line, [f64; 3])>> {
         let q = self.q;
-        let (next, [from, beside]) = if let Some(at) = self.end_beside(contact, end)? {
+        let (next, [from, beside], own) = if let Some(at) = self.end_beside(contact, end)? {
             at
         } else {
             let Some(at) = contact.ends.get(end).copied() else { return Ok(Err(NO_STEP)) };
             let mut others = self.edges_of(contact.face).into_iter().filter(|(e, _)| *e != contact.edge);
             let Some((next, beside)) = others.find(|(e, g)| self.ends_at(*e, [contact.face, *g], at)) else { return Ok(Err(NO_STEP)) };
-            (next, [contact.face, beside])
+            (next, [contact.face, beside], None)
         };
         let what = |e| ops_error(format_args!("where face {beside} ends the joint of the sheet of faces {:?}", p.faces), e);
         let Line { point, direction } = contact.line;
-        let (plane, slight) = if let Some(wall) = self.wall_across(next, [from, beside])? {
-            (wall.mid, true)
+        // Where the other sheet ends, and what is said where no place on the joint is that; the step
+        // runs along a face closing the wall, else square to the joint.
+        let (plane, square, none) = if let Some(wall) = self.wall_across(next, [from, beside])? {
+            (wall.mid, true, PART_ENDS_SLIGHT)
+        } else if let Some(own) = own {
+            (own, true, NO_STEP)
         } else {
             let Some((plane, out)) = planar_face(self.body, q, beside, self.tol) else { return Ok(Err(PART_ENDS_CURVED)) };
-            (OutwardPlane { point: array(plane.origin), outward: array(out) }, false)
+            (OutwardPlane { point: array(plane.origin), outward: array(out) }, false, NO_STEP)
         };
         let far = match along_axis_to_plane(&plane, point, direction) {
             Ok(Some(far)) => point_on_line(point, direction, far),
             Err(e) if stops(&e) => return Err(what(e)),
-            Ok(None) | Err(_) => return Ok(Err(if slight { PART_ENDS_SLIGHT } else { NO_STEP })),
+            Ok(None) | Err(_) => return Ok(Err(none)),
         };
-        let plane = if slight { OutwardPlane { point: far, outward: direction } } else { plane };
+        let plane = if square { OutwardPlane { point: far, outward: direction } } else { plane };
         match planes_meeting(&p.mid, &plane) {
             Err(e) if stops(&e) => Err(what(e)),
             met => Ok(met.ok().flatten().map(|line| (line, far)).ok_or(NO_STEP)),
@@ -6947,28 +6962,10 @@ fn join_flat(
         }
         break;
     }
-    // Over slots a wall flush with the plate's underside and the plate's halves end on one line in
-    // several pieces, the wall's foot or, at slots on one side of it alone, only that half: it is sewn
-    // as one whose foot is moved in parts ([`Standing`]).
-    let mut standing_on: Vec<usize> = Vec::new();
-    for ((n, moves), _) in moves.iter().enumerate().zip(past).filter(|(_, past)| *past) {
-        'lines: for (_, line, _) in moves.iter().filter(|(_, _, target)| *target == Target::Joint) {
-            for (_, sheet) in built.iter().filter(|(_, sheet)| !sheet.curved) {
-                match ms::sides_on_line(&sheet.corners, line) {
-                    Ok(on) if on.len() > 1 => {
-                        standing_on.push(n);
-                        break 'lines;
-                    }
-                    Err(e) if stops(&e) => return Err(ops_error("which sides of a sheet lie on a joint line", e)),
-                    _ => {}
-                }
-            }
-        }
-    }
-    for n in standing_on {
-        if let Some((_, sheet)) = built.get_mut(n) {
-            sheet.stood = true;
-        }
+    // The lines such a wall's sheet is joined on ([`mark_in_pieces`]).
+    let mut past_on: Vec<(usize, Line)> = Vec::new();
+    for (((i, _), moves), _) in built.iter().zip(&moves).zip(past).filter(|(_, past)| *past) {
+        past_on.extend(moves.iter().filter(|(_, _, target)| *target == Target::Joint).map(|(_, line, _)| (*i, *line)));
     }
     // A sheet not joined to another (on no edge, or moved off their line since) is joined when a
     // side of it lies on the line their halfway planes meet in, within the zone tolerance: a
@@ -7001,7 +6998,33 @@ fn join_flat(
             }
         }
     }
-    Ok(FlatPass { original: start, joining: out, by_joint })
+    Ok(FlatPass { original: start, joining: out, by_joint, past_on })
+}
+
+/// Marks the sheets that run on past a plate, level with its underside, to be sewn as one moved in
+/// parts is ([`Sheet::stood`]): where such a wall (`past_on`: its pair, and a line its sheet is joined
+/// on) and the plate's halves end on that line in several pieces, over slots: the wall's foot or, at
+/// slots on one side of it alone, only that half. A sheet elsewhere on the line, beside no side of the
+/// wall's, counts for nothing.
+fn mark_in_pieces(built: &mut [(usize, Sheet)], past_on: &[(usize, Line)], matching: f64) -> Result<()> {
+    for (i, line) in past_on {
+        // The sides of each sheet on the line.
+        let mut on_line: Vec<Vec<[[f64; 3]; 2]>> = Vec::with_capacity(built.len());
+        for (_, sheet) in built.iter() {
+            let on = if sheet.curved || sheet.collapsed { Ok(Vec::new()) } else { ms::sides_on_line(&sheet.corners, line) };
+            let on = match on {
+                Err(e) if stops(&e) => return Err(ops_error("which sides of a sheet lie on a joint line", e)),
+                on => on.unwrap_or_default(),
+            };
+            let corners = &sheet.corners;
+            on_line.push(on.into_iter().filter_map(|k| Some([*corners.get(k)?, *corners.get(k + 1).or_else(|| corners.first())?])).collect());
+        }
+        for ((_, sheet), mine) in built.iter_mut().zip(&on_line).filter(|((j, _), _)| j == i) {
+            let beside = |theirs: &[[f64; 3]; 2]| mine.iter().any(|side| part_of_side(*side, *theirs, matching).is_some());
+            sheet.stood |= on_line.iter().any(|sides| sides.iter().filter(|side| beside(side)).count() > 1);
+        }
+    }
+    Ok(())
 }
 
 /// The joints a build of every pair of `analysis` (as `include_review_pairs` builds) makes
