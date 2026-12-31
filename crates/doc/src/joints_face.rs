@@ -135,11 +135,16 @@ pub(super) fn owner<'a, B: IntoIterator<Item = &'a ModelBody>>(
     bodies_for: &impl Fn(u64) -> B,
 ) -> Option<u64> {
     let (Snap::FaceCenter { pick, face, .. } | Snap::CircleCenter { pick, face, .. }) = &side.snap else { return None };
-    if super::origin_key(doc, side, bodies_for).is_some_and(|(key, bodies)| matches!(st.origin_frames.get(&key, &bodies), Some(Ok(_)))) {
+    let face = face.as_deref()?;
+    let here = named_face(doc, st, component, *pick, face).ok()?;
+    let still_here = doc.model_body_component(here.body) == component;
+    if still_here
+        && super::origin_key(doc, side, bodies_for).is_some_and(|(key, bodies)| matches!(st.origin_frames.get(&key, &bodies), Some(Ok(_))))
+    {
         return Some(component);
     }
     st.origin_frames.note_resolved();
-    Some(doc.model_body_component(named_face(doc, st, component, *pick, face.as_deref()?).ok()?.body))
+    Some(doc.model_body_component(here.body))
 }
 
 /// Where the design has component `other`, in the coordinates of `component` (`None`: a singular placement).

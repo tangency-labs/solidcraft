@@ -207,6 +207,36 @@ fn a_second_solve_with_a_moved_body_looks_for_no_face_again() {
     assert_follows(&s, 10.0, "solved again");
 }
 
+/// Cap leaves its part while Knob stays; the part must follow Post once per geometry change, not on
+/// every rebuild (#45205).
+#[test]
+fn a_part_stays_put_when_a_joined_body_leaves_and_nothing_geometry_changes() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "h", "expression": "10 mm"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": "h", "body_name": "Post", "name": "FPost", "operation": "new"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "body_name": "Cap", "name": "FCap", "operation": "new"}));
+    run(&mut s, "component.from_bodies", json!({"bodies": ["Cap"]}));
+    run(&mut s, "occurrence.ground", json!({"occurrence": "Cap:1", "grounded": false}));
+    run(&mut s, "component.activate", json!({"component": "Cap"}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 6, "corner": [42, 2, 10], "body_name": "Knob", "name": "FKnob", "operation": "new"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type": "rigid", "name": "Seat", "a": {"occurrence": "Cap:1", "face": [45, 5, 0], "x": [1, 0, 0]}, "b": {"occurrence": 0, "face": [10, 10, 10], "x": [1, 0, 0]}}),
+    );
+    run(&mut s, "component.move_bodies", json!({"bodies": ["Cap"], "component": 0}));
+    let seated = corner(&s, "Knob");
+    assert!((seated[2] - 20.0).abs() < 1e-3, "Knob should sit on the post after Cap leaves: {seated:?}");
+    run(&mut s, "parameters.change", json!({"name": "h", "expression": "12 mm"}));
+    let after_h = corner(&s, "Knob");
+    assert!((after_h[2] - 22.0).abs() < 1e-3, "h=12 should lift Knob once: {after_h:?}");
+    run(&mut s, "parameters.add", json!({"name": "p", "expression": "1"}));
+    assert_eq!(corner(&s, "Knob"), after_h, "an unused parameter must not move Knob again");
+    run(&mut s, "timeline.compute_all", json!({}));
+    assert_eq!(corner(&s, "Knob"), after_h, "Compute All must not creep Knob further");
+}
+
 /// `Post` goes into the component `Goal`, which stands 50 mm up and slides along z on `on`.
 fn slide_post(s: &mut Session, on: Value) {
     run(s, "component.create", json!({"name": "Goal", "grounded": false}));
