@@ -1277,6 +1277,23 @@ fn reconstructed(facets: &[[[f64; 3]; 3]], case: &str) -> (usize, usize, usize, 
     (of("plane"), of("cylinder"), faces.values().sum(), volume(&mut s))
 }
 
+/// #28876: a plate with a boss lower than the tolerance was refused ("an edge is used by one face only"): the
+/// plate's top and the boss's end came on one plane. The solid has both, and the volume of the boss, round or square.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn reconstruct_keeps_a_boss_lower_than_the_tolerance() {
+    for (n, height) in [(64, 0.01), (64, 0.025), (64, 0.04), (4, 0.025), (4, 0.04)] {
+        let (low, high) = (ring(4, 14.0, 0.0), ring(4, 14.0, 3.0));
+        let (foot, end) = (ring(n, 4.0, 3.0), ring(n, 4.0, 3.0 + height));
+        let facets = [flat(&low, &[], false), side(&low, &high, false), flat(&high, &foot, true), side(&foot, &end, false), flat(&end, &[], true)];
+        let (planes, cylinders, faces, volume) = reconstructed(&facets.concat(), &format!("boss {n} {height}"));
+        let (made, base) = if n == 4 { ((11, 0, 11), 32.0) } else { ((7, 1, 8), std::f64::consts::PI * 16.0) };
+        assert_eq!((planes, cylinders, faces), made, "boss {n} {height}");
+        let want = 2.0 * 14.0 * 14.0 * 3.0 + base * height;
+        assert!((volume - want).abs() < 1e-3, "boss {n} {height}: {volume}, not {want}");
+    }
+}
+
 /// #39246: the corners of a nut's flats are on a cylinder about its bore, which was made of them: a washer. The same
 /// of a square plate under a round shaft, and of a hexagon socket in a round body.
 ///
@@ -2366,6 +2383,31 @@ fn open_names_the_design_a_lock_file_belongs_to() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// #36432: opening or inserting an elevation map (.tif) says that a mesh of the terrain can be
+/// inserted instead, not to export STEP from the program that made it.
+#[test]
+fn a_tiff_points_at_a_mesh_of_the_terrain() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-open-tiff-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["hill.tif", "hill.TIFF"] {
+        let file = dir.join(name);
+        std::fs::write(&file, b"II*\0\x08\0\0\0\0\0").unwrap();
+        for command in ["doc.open", "file.insert_step"] {
+            let error = Session::default().execute(command, &json!({"path": file.to_string_lossy()})).unwrap_err().to_string();
+            assert!(error.contains(name) && error.contains("GeoTIFF") && error.contains("Insert Mesh"), "{command}: {error}");
+            assert!(!error.contains("export STEP"), "{command}: {error}");
+        }
+    }
+    let error = Session::default().execute("doc.open", &json!({"path": dir.join("gone.tif").to_string_lossy()})).unwrap_err().to_string();
+    assert!(error.contains("file not found"), "{error}");
+    // Outside the folders the caller may use, the scope's refusal stands.
+    let refused = solidcraft_io::vfs::scoped(Some(Default::default()), || {
+        Session::default().execute("doc.open", &json!({"path": dir.join("hill.tif").to_string_lossy()})).unwrap_err().to_string()
+    });
+    assert!(refused.contains("outside the folders this agent may use") && !refused.contains("GeoTIFF"), "{refused}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// #34300: opening the material library an OBJ export writes beside the mesh says what it is and
 /// that the `.obj` is the file to open, naming the one beside it, not to export STEP elsewhere.
 #[test]
@@ -2408,6 +2450,28 @@ fn open_points_a_material_library_at_its_obj() {
     });
     assert!(refused.contains("outside the folders this agent may use") && refused.contains("--allow-path"), "{refused}");
     assert!(!refused.contains("plane.obj") && !refused.contains("material library"), "{refused}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Opening a drawing template (a double-click in Finder opens `.scdwgt` with SolidCraft) says it
+/// is a template and how to use it, not to export STEP or to rename it to a drawing.
+#[test]
+fn open_names_a_drawing_template_and_says_how_to_use_it() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-open-template-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let template = dir.join("company.SCDWGT");
+    let mut maker = Session::default();
+    maker.execute("solid.sphere", &json!({"diameter": 4})).unwrap();
+    maker.execute("drawing.create", &json!({})).unwrap();
+    let written = maker.execute("drawing.template.save", &json!({"path": template.to_string_lossy()})).unwrap();
+    let error = Session::default().execute("doc.open", &json!({"path": written["path"]})).unwrap_err().to_string();
+    assert!(error.contains("drawing template, not a design") && error.contains("Apply Drawing Template"), "{error}");
+    assert!(!error.contains("export STEP") && !error.contains("importer plugin") && !error.contains(".scdwg name"), "{error}");
+    // Outside the folders the caller may use, the scope's refusal stands.
+    let refused = solidcraft_io::vfs::scoped(Some(Default::default()), || {
+        Session::default().execute("doc.open", &json!({"path": written["path"]})).unwrap_err().to_string()
+    });
+    assert!(refused.contains("--allow-path") && !refused.contains("drawing template"), "{refused}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -3672,4 +3736,63 @@ fn reconstruct_keeps_a_plate_under_a_shaft_with_its_end_cut_from_one_corner() {
     assert_eq!((planes, cylinders), (7, 1), "shaft on a plate");
     let (least, most) = (136_890.0 + frusta(&outline), 136_890.0 + PI * 45.0 * 45.0 * 55.0 + quarter_round(37.0, 8.0));
     assert!(got > least - 0.5 && got < most + 0.5, "shaft on a plate: {got}, not from {least} to {most}");
+}
+
+/// #41169: a shaft's straight foot in one row of facets below a ball whose centre sits about half-way
+/// up the foot has both end circles on the ball within 0.05 mm, while the middles of the foot's sides
+/// lie 0.15–0.38 mm inside it. Reconstruct keeps the foot as a cylinder and the ball as a sphere,
+/// matching the closed-form volume `π r² h + π (R² (z₂ - z₁) - (z₂³ - z₁³) / 3)`.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn reconstruct_keeps_a_shafts_straight_foot_under_a_ball() {
+    let foot_rings = |r_foot: f64, h_foot: f64, r_ball: f64, z_c: f64, top_deg: f64, rows: u32| -> (Vec<(f64, f64)>, f64) {
+        let low_rad = ((h_foot - z_c) / r_ball).det_asin();
+        let high_rad = top_deg.to_radians();
+        let mut rings = vec![(0.0, r_foot)];
+        for k in 0..=rows {
+            let a = low_rad + (high_rad - low_rad) * f64::from(k) / f64::from(rows);
+            let (s, c) = a.det_sin_cos();
+            rings.push((z_c + r_ball * s, r_ball * c));
+        }
+        let z1 = h_foot - z_c;
+        let z2 = r_ball * high_rad.det_sin();
+        let exact = PI * r_foot * r_foot * h_foot + PI * (r_ball * r_ball * (z2 - z1) - (z2 * z2 * z2 - z1 * z1 * z1) / 3.0);
+        (rings, exact)
+    };
+
+    // #41169 main repro: cyl 12558.51 + zone 17318.90 = 29877.41 mm³ (was 30093.94), both ways up
+    // and with either flat-end triangulation.
+    let (rings, exact) = foot_rings(23.299, 7.364, 23.595, 3.638_329, 43.0, 9);
+    assert!((exact - 29_877.41).abs() < 0.02, "issue_41169 closed-form {exact}");
+    for from_a_corner in [false, true] {
+        for (got, faces, also_round) in converted_part(&rings, 96, Some("0.05 mm"), from_a_corner) {
+            assert!(!also_round, "issue_41169 (corner={from_a_corner}): unexpected also_round");
+            assert_eq!(
+                (faces.get("cylinder"), faces.get("sphere"), faces.get("plane"), faces.values().sum::<usize>()),
+                (Some(&1), Some(&1), Some(&2), 4),
+                "issue_41169 (corner={from_a_corner}): {faces:?}"
+            );
+            assert!((got - exact).abs() < 0.1, "issue_41169 (corner={from_a_corner}): got {got} vs exact {exact}");
+        }
+    }
+
+    // #41169 comment cases (ball centre exactly half-way up the foot): exact 65219.15 mm³ (was
+    // 65679.51) and 3970.50 mm³ (was 3999.38). Checked here in the orientation that passes the
+    // kernel's seam check on `main` (the upright triangulation currently trips SMLib's pre-existing
+    // Test #36 missing-seam check tracked in #40638; `solidcraft-feature-mesh-fit` tests both
+    // orientations directly).
+    for (name, r_foot, h_foot, r_ball, z_c, top_deg, want) in
+        [("comment_1", 30.0, 9.58, 30.38, 4.79, 45.0, 65_219.15), ("comment_2", 12.0, 3.81, 12.15, 1.905, 40.0, 3_970.50)]
+    {
+        let (rings, exact) = foot_rings(r_foot, h_foot, r_ball, z_c, top_deg, 9);
+        assert!((exact - want).abs() < 0.02, "{name} closed-form {exact} vs {want}");
+        let [_, (got, faces, also_round)] = converted_part(&rings, 96, Some("0.05 mm"), false);
+        assert!(!also_round, "{name}: unexpected also_round");
+        assert_eq!(
+            (faces.get("cylinder"), faces.get("sphere"), faces.get("plane"), faces.values().sum::<usize>()),
+            (Some(&1), Some(&1), Some(&2), 4),
+            "{name}: {faces:?}"
+        );
+        assert!((got - exact).abs() < 0.1, "{name}: got {got} vs exact {exact}");
+    }
 }

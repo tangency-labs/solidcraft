@@ -513,11 +513,12 @@ fn an_older_drawing_keeps_its_dates_until_a_format_is_chosen() {
     for date in typed {
         add(&mut s, json!({"date": date}));
     }
-    // As a build before the format saved it: with no format, and without the change in its list of them.
+    // As a build just before the change saved it: no date format, drawing format 35, and the other
+    // changes of drawing format 36 in its list, so this one alone runs as it opens.
     let mut saved: Value = serde_json::from_str(&s.drawing("test").unwrap().to_json().unwrap()).unwrap();
     saved.as_object_mut().unwrap().remove("dates");
-    let changes = saved["format_pending"].as_array_mut().unwrap();
-    changes.retain(|name| name != "drawing-dates");
+    saved["format"] = json!("solidcraft-drawing/35");
+    saved["format_pending"] = json!(["alternate-unit", "centre-lines-catch-up", "paper-text-messages", "start-alignment"]);
     let older = Drawing::from_json(&saved.to_string()).unwrap();
     assert_eq!(older.dates, DateFormat::Computer);
     s.doc_mut().put_drawing(Arc::new(older));

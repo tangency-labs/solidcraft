@@ -14,7 +14,7 @@ use solidcore::surface::face_pair::{
     facing_planes as kernel_facing_planes, inset as kernel_inset, OutwardPlane as Plane,
 };
 use solidcore::surface::face_pair_cylinder::{
-    axial_range_in as kernel_axial_range_in, facing_cylinders as kernel_facing_cylinders,
+    axial_range_in as kernel_axial_range_in, facing_cylinders_within as kernel_facing_cylinders,
     material_toward_axis as kernel_material_toward_axis,
     round_directions as kernel_round_directions, wall_steps as kernel_wall_steps,
     CylinderFace as KernelCylinder,
@@ -276,6 +276,9 @@ pub struct FacingCylinders {
     pub axis_point: [f64; 3],
     /// The shared axis's unit direction.
     pub axis: [f64; 3],
+    /// How far apart the two axes are (0 when they are one): the wall is `thickness` thick to
+    /// within this everywhere.
+    pub apart: f64,
 }
 
 fn cylinder(c: &CylinderFace) -> KernelCylinder {
@@ -295,13 +298,29 @@ fn cylinder(c: &CylinderFace) -> KernelCylinder {
 /// The kernel's refusal ([`crate::Error::Status`]) of a point, axis or radius that is not finite,
 /// a radius that is not positive, or an axis of zero length.
 pub fn facing_cylinders(a: &CylinderFace, b: &CylinderFace) -> Result<Option<FacingCylinders>> {
+    facing_cylinders_within(a, b, 0.0)
+}
+
+/// [`facing_cylinders`], with the two axes parallel and up to `apart` from each other
+/// ([`solidcore::surface::face_pair_cylinder::facing_cylinders_within`]).
+///
+/// # Errors
+/// As [`facing_cylinders`], and for an `apart` that is negative or not finite.
+pub fn facing_cylinders_within(
+    a: &CylinderFace,
+    b: &CylinderFace,
+    apart: f64,
+) -> Result<Option<FacingCylinders>> {
     run("face_pair::facing_cylinders", |k| {
         Ok(
-            kernel_facing_cylinders(k, &cylinder(a), &cylinder(b))?.map(|f| FacingCylinders {
-                thickness: f.thickness,
-                mid_radius: f.mid_radius,
-                axis_point: [f.axis_point.x, f.axis_point.y, f.axis_point.z],
-                axis: [f.axis.x, f.axis.y, f.axis.z],
+            kernel_facing_cylinders(k, &cylinder(a), &cylinder(b), apart)?.map(|f| {
+                FacingCylinders {
+                    thickness: f.thickness,
+                    mid_radius: f.mid_radius,
+                    axis_point: [f.axis_point.x, f.axis_point.y, f.axis_point.z],
+                    axis: [f.axis.x, f.axis.y, f.axis.z],
+                    apart: f.apart,
+                }
             }),
         )
     })
