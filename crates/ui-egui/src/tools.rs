@@ -159,7 +159,200 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
             reason: "it holds the snap of the sketch tool that is already out",
         })
     },
+    coordinate_system_registration,
 ];
+
+/// The schema keys each Coordinate System pick fills, as the registry reads them from its input
+/// schema: every kind of reference the pick can give.
+const COORDINATE_SYSTEM_ORIGIN: &[&str] = &[
+    "origin",
+    "origin.axis",
+    "origin.construct_point",
+    "origin.curve",
+    "origin.edge.x",
+    "origin.edge.y",
+    "origin.edge.z",
+    "origin.edge[]",
+    "origin.face.x",
+    "origin.face.y",
+    "origin.face.z",
+    "origin.face[]",
+    "origin.plane",
+    "origin.plane.normal.x",
+    "origin.plane.normal.y",
+    "origin.plane.normal.z",
+    "origin.plane.normal[]",
+    "origin.plane.origin.x",
+    "origin.plane.origin.y",
+    "origin.plane.origin.z",
+    "origin.plane.origin[]",
+    "origin.plane.x_dir.x",
+    "origin.plane.x_dir.y",
+    "origin.plane.x_dir.z",
+    "origin.plane.x_dir[]",
+    "origin.plane.y_dir.x",
+    "origin.plane.y_dir.y",
+    "origin.plane.y_dir.z",
+    "origin.plane.y_dir[]",
+    "origin.point",
+    "origin.point.x",
+    "origin.point.y",
+    "origin.point.z",
+    "origin.point[]",
+    "origin.sketch",
+    "origin.type",
+    "origin.vertex.x",
+    "origin.vertex.y",
+    "origin.vertex.z",
+    "origin.vertex[]",
+    "origin.x",
+    "origin.y",
+    "origin.z",
+    "origin[]",
+];
+const COORDINATE_SYSTEM_Z: &[&str] = &[
+    "z",
+    "z.axis",
+    "z.construct_point",
+    "z.curve",
+    "z.edge.x",
+    "z.edge.y",
+    "z.edge.z",
+    "z.edge[]",
+    "z.face.x",
+    "z.face.y",
+    "z.face.z",
+    "z.face[]",
+    "z.plane",
+    "z.plane.normal.x",
+    "z.plane.normal.y",
+    "z.plane.normal.z",
+    "z.plane.normal[]",
+    "z.plane.origin.x",
+    "z.plane.origin.y",
+    "z.plane.origin.z",
+    "z.plane.origin[]",
+    "z.plane.x_dir.x",
+    "z.plane.x_dir.y",
+    "z.plane.x_dir.z",
+    "z.plane.x_dir[]",
+    "z.plane.y_dir.x",
+    "z.plane.y_dir.y",
+    "z.plane.y_dir.z",
+    "z.plane.y_dir[]",
+    "z.point",
+    "z.point.x",
+    "z.point.y",
+    "z.point.z",
+    "z.point[]",
+    "z.sketch",
+    "z.type",
+    "z.vertex.x",
+    "z.vertex.y",
+    "z.vertex.z",
+    "z.vertex[]",
+    "z.x",
+    "z.y",
+    "z.z",
+    "z[]",
+    "z_flip",
+];
+const COORDINATE_SYSTEM_X: &[&str] = &[
+    "x",
+    "x.axis",
+    "x.construct_point",
+    "x.curve",
+    "x.edge.x",
+    "x.edge.y",
+    "x.edge.z",
+    "x.edge[]",
+    "x.face.x",
+    "x.face.y",
+    "x.face.z",
+    "x.face[]",
+    "x.plane",
+    "x.plane.normal.x",
+    "x.plane.normal.y",
+    "x.plane.normal.z",
+    "x.plane.normal[]",
+    "x.plane.origin.x",
+    "x.plane.origin.y",
+    "x.plane.origin.z",
+    "x.plane.origin[]",
+    "x.plane.x_dir.x",
+    "x.plane.x_dir.y",
+    "x.plane.x_dir.z",
+    "x.plane.x_dir[]",
+    "x.plane.y_dir.x",
+    "x.plane.y_dir.y",
+    "x.plane.y_dir.z",
+    "x.plane.y_dir[]",
+    "x.point",
+    "x.point.x",
+    "x.point.y",
+    "x.point.z",
+    "x.point[]",
+    "x.sketch",
+    "x.type",
+    "x.vertex.x",
+    "x.vertex.y",
+    "x.vertex.z",
+    "x.vertex[]",
+    "x.x",
+    "x.y",
+    "x.z",
+    "x[]",
+    "x_flip",
+];
+
+/// Coordinate System (#14644): its construction panel's three picks, in the order the panel
+/// draws them (`pick_0`, `pick_1`, `pick_2`). Z and X are optional; the turn on a filled Z or X
+/// row flips that axis, so each flip goes with its pick.
+fn coordinate_system_registration() -> Result<solidcraft_ui_intent::form::registration::Registration, String> {
+    use solidcraft_ui_intent::NodeId;
+    use solidcraft_ui_intent::form::registration::{Input, Mode, Registration, Route};
+    use solidcraft_ui_intent::form::{Accessory, Field, GeometryPick, PickOutcome};
+    let id = |path: &str| NodeId::new(path).map_err(|e| format!("{path}: {e}"));
+    let boundary = id("tool")?;
+    let pick = |label| GeometryPick {
+        label,
+        prompt: "",
+        help: "",
+        active: false,
+        filled: false,
+        available: true,
+        clearable: true,
+        expanded: None,
+        chain: None,
+        listed: None,
+        colour: None,
+    };
+    let picks = [pick("Origin"), pick("Z direction"), pick("X direction")];
+    let mut outcomes: [PickOutcome; 3] = Default::default();
+    let [o, z, x] = &mut outcomes;
+    let fields = [
+        Field::accessory("pick_0", Accessory::GeometryPick(&picks[0], o)),
+        Field::accessory("pick_1", Accessory::GeometryPick(&picks[1], z)),
+        Field::accessory("pick_2", Accessory::GeometryPick(&picks[2], x)),
+    ];
+    let (origin_role, z_role, x_role) = (id("origin")?, id("z")?, id("x")?);
+    let inputs = [
+        Input { parameter: None, route: Route::PickGroup { field: id("tool/pick_0")?, role: origin_role, parameters: COORDINATE_SYSTEM_ORIGIN } },
+        Input { parameter: None, route: Route::PickGroup { field: id("tool/pick_1")?, role: z_role, parameters: COORDINATE_SYSTEM_Z } },
+        Input { parameter: None, route: Route::PickGroup { field: id("tool/pick_2")?, role: x_role, parameters: COORDINATE_SYSTEM_X } },
+        Input { parameter: Some("name"), route: Route::System { reason: "the feature takes the next free name, renamed in the timeline" } },
+        Input {
+            parameter: Some("participants"),
+            route: Route::System { reason: "only a redefinition passes a feature's own back; a construction changes no body" },
+        },
+        Input {
+            parameter: Some("participants[]"),
+            route: Route::System { reason: "only a redefinition passes a feature's own back; a construction changes no body" },
+        },
+    ];
+    let mode = Mode::bind(id("default")?, &boundary, &fields, &inputs, None)?;
+    Ok(Registration::Interactive { command: "construct.coordinate_system", boundary, modes: vec![mode], inventory: None })
+}
 
 const DRAW_SCOPES: &[Scope] = &[Scope::SketchDraw, Scope::SketchDrag];
 
