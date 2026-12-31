@@ -2392,9 +2392,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         let mut enter = render(host, fields);
         scale_type_switched(&mut d.kind, scale_was);
         show_scale_size(app, d);
-        if let Kind::Rib { direction, .. } = &d.kind {
-            d.mode_drafts.pick(&mut d.inputs, &mut d.active, "Axis", RIB_AXIS_PICKS, *direction == 2);
-        }
+        rib_source_inputs(d);
         if matches!(d.kind, Kind::Pipe { .. }) {
             enter |= crate::dialogs_new_component::name_row(d, host);
         }

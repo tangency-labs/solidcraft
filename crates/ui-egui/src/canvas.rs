@@ -73,6 +73,10 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
     if crate::dialogs::one_axis_angle_plane(&app.session, d).is_some() {
         return crate::dialogs::angle_axis(app, d).map(|(origin, _)| (origin, None));
     }
+    // A rib on a face: its length runs from its start, once the preview has found it.
+    if let Kind::Rib { on_face: true, .. } = &d.kind {
+        return app.preview.rib_foot.map(|foot| (foot.start, Some(foot.along)));
+    }
     if main_size::owns(&d.kind) {
         return main_size::anchor(app, d);
     }
@@ -1006,6 +1010,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         }
     }
     weld_extent_arrows(app, ui, painter, proj, &mut d);
+    rib_height_arrow(app, ui, painter, proj, &mut d);
     weld_sections_view(app, ui, painter, proj, &mut d);
     weld_corners_view(ui, painter, proj, &mut d);
     if let Some((base, dir)) = anchor(app, &d)
@@ -3378,6 +3383,37 @@ fn weld_extent_arrows(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter
         let id = egui::Id::unique("sc_weld_extent_length");
         drag_arrow_to(doc, ui, painter, proj, line, id, half_height, grid_ctx, &[], decimals, &mut p.extent_length, second_inks());
     }
+}
+
+/// The height of a rib on a face: an arrow off the face from the middle of the rib's foot, in the
+/// second arrow colour. The length's arrow runs along the foot ([`anchor`]).
+fn rib_height_arrow(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog) {
+    let Kind::Rib { on_face: true, length, height, .. } = &mut d.kind else { return };
+    let Some(foot) = app.preview.rib_foot else { return };
+    let doc = &app.session.doc;
+    let value = |text: &str| crate::length_input::eval(doc, text, ValueKind::Length).ok().filter(|v| v.is_finite() && *v > 0.0);
+    let (Some(run), Some(l)) = (value(length), value(height)) else { return };
+    let base = foot.end(run / 2.0);
+    let Some(bs) = proj.to_screen(base) else { return };
+    let line = ArrowLine {
+        base,
+        bs,
+        n: foot.up,
+        l,
+        signed: false,
+        clear_px: 0.0,
+        keep_clear: false,
+        look: ArrowLook::Plain,
+        max: None,
+        head_on_value: false,
+        give_way: None,
+        base_dot: false,
+        rests: false,
+        wall: None,
+    };
+    let id = egui::Id::unique("sc_rib_height");
+    let (half_height, decimals, grid_ctx) = (app.cam.half_height(), app.preferences.length_decimals, grid_draw_context(app, proj));
+    drag_arrow_to(doc, ui, painter, proj, line, id, half_height, grid_ctx, &[], decimals, height, second_inks());
 }
 
 /// How near (px) the pointer takes a corner of the Weld panel's preview (pg2 W2).

@@ -667,6 +667,378 @@ fn rib_to_the_next_face_fills_the_corner() {
 }
 
 /// A plate ending at Z=0, with runs along X on the datum Z=10.
+/// #36498: a plate 100 x 60 x 10 with its top at z = 10, sized by the parameters `long` and `high`.
+fn plate_for_a_rib() -> Session {
+    let mut s = Session::default();
+    for (name, value) in [("long", "100 mm"), ("high", "10 mm")] {
+        run(&mut s, "parameters.add", json!({"name": name, "expression": value}));
+    }
+    run(&mut s, "solid.box", json!({"length": "long", "width": 60, "height": "high", "body_name": "Plate"}));
+    s
+}
+
+/// A 30 x 8 x 2 rib from the point `start` on the plate's top, along its long edge.
+fn rib_on_the_plate(start: Value) -> Value {
+    json!({"run": {"face": {"face": [50, 30, 10]}, "start": start, "along": {"edge": [50, 0, 10]}, "length": 30}, "depth": 8, "thickness": 2, "name": "Rib"})
+}
+
+fn bounds_of(s: &Session, body: &str) -> solidcraft_geom::Aabb3 {
+    s.model.state().body(body).unwrap().body.exact_bounds().unwrap()
+}
+
+/// The plate's faces of the rib: its one end, square to the plate's length, at `x`.
+fn has_wall_at_x(s: &Session, x: f64) -> bool {
+    let st = s.model.state();
+    let body = &st.body("Plate").unwrap().body;
+    (0..body.face_count()).any(|i| body.planar_face(i).is_some_and(|p| p.normal().x.abs() > 1.0 - 1e-9 && (p.origin.x - x).abs() < 1e-6))
+}
+
+#[test]
+fn rib_from_a_point_and_a_direction_needs_no_sketch() {
+    for (reverse, end) in [(false, 70.0), (true, 10.0)] {
+        let mut s = plate_for_a_rib();
+        let mut p = rib_on_the_plate(json!({"point": [40, 20, 10]}));
+        p["run"]["reverse"] = json!(reverse);
+        run(&mut s, "solid.rib", p);
+        assert!(rel(volume(&mut s), 60000.0 + 30.0 * 8.0 * 2.0) < 1e-9, "{}", volume(&mut s));
+        let st = s.model.state();
+        let body = &st.body("Plate").unwrap().body;
+        assert!(body.validity().is_empty(), "{:?}", body.validity());
+        assert_eq!((st.bodies.len(), body.face_count()), (1, 11));
+        assert!(has_wall_at_x(&s, 40.0) && has_wall_at_x(&s, end));
+        assert!((bounds_of(&s, "Plate").max.z - 18.0).abs() < 1e-9);
+        // It is a Rib in the timeline, made and taken back in one step.
+        let feature = s.doc.features.last().unwrap();
+        assert!(matches!(feature.kind, solidcraft_doc::FeatureKind::Rib { sketch: None, web: false, .. }));
+        assert!(!s.doc.features.iter().any(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Sketch { .. })));
+        let made = s.doc.to_json();
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&made).unwrap());
+        assert_eq!(reopened.doc.to_json(), made);
+        assert!(rel(volume(&mut reopened), 60480.0) < 1e-9);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.features.len(), 1);
+        assert!(rel(volume(&mut s), 60000.0) < 1e-9);
+        run(&mut s, "edit.redo", json!({}));
+        assert!(rel(volume(&mut s), 60480.0) < 1e-9);
+    }
+}
+
+#[test]
+fn rib_from_a_point_stands_on_a_sloping_face() {
+    // A wedge 40 long, 30 high at one end and 0 at the other, 50 wide: a 3-4-5 slope.
+    for reverse in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Side"}));
+        for points in [[[0, 0], [40, 0]], [[40, 0], [0, 30]], [[0, 30], [0, 0]]] {
+            run(&mut s, "sketch.line", json!({"points": points}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Side", "distance": 50, "body_name": "Wedge"}));
+        let before = volume(&mut s);
+        assert!(rel(before, 30000.0) < 1e-9);
+        let y = bounds_of(&s, "Wedge").center().y;
+        // World X leans out of the face: laid onto it, it runs down the slope.
+        let p = json!({"run": {"face": {"face": [20, y, 15]}, "along": {"axis": "X"}, "length": 20, "reverse": reverse}, "depth": 8, "thickness": 2});
+        run(&mut s, "solid.rib", p);
+        assert!(rel(volume(&mut s), before + 20.0 * 8.0 * 2.0) < 1e-9, "{reverse}: {}", volume(&mut s));
+        let st = s.model.state();
+        let body = &st.body("Wedge").unwrap().body;
+        assert!(body.validity().is_empty(), "{:?}", body.validity());
+        // Its far corner: 20 along the slope (4, -3)/5 and 8 off it along (3, 4)/5.
+        let way = if reverse { -1.0 } else { 1.0 };
+        let corner = Vec3::new(20.0 + way * 16.0 + 4.8, y + 1.0, 15.0 - way * 12.0 + 6.4);
+        let near = (0..body.topology().vertex_count()).filter_map(|v| body.vertex_point(v)).map(|v| v.dist(corner)).fold(f64::MAX, f64::min);
+        assert!(near < 1e-9, "{reverse}: {near}");
+    }
+}
+
+#[test]
+fn rib_on_a_face_follows_its_point_its_direction_and_its_face() {
+    // The far end of the plate, and the top it stands on, follow the plate's parameters.
+    let mut s = plate_for_a_rib();
+    let mut p = rib_on_the_plate(json!({"vertex": [100, 0, 10]}));
+    p["run"]["reverse"] = json!(true);
+    // Half of the wall hangs over the plate's side: the point is a corner.
+    run(&mut s, "solid.rib", p);
+    assert!(rel(volume(&mut s), 60480.0) < 1e-9);
+    assert!(has_wall_at_x(&s, 70.0));
+    for (name, value) in [("long", "150 mm"), ("high", "25 mm")] {
+        run(&mut s, "parameters.change", json!({"name": name, "expression": value}));
+    }
+    assert!(rel(volume(&mut s), 150.0 * 60.0 * 25.0 + 480.0) < 1e-9);
+    assert!(has_wall_at_x(&s, 120.0) && !has_wall_at_x(&s, 70.0));
+    assert!((bounds_of(&s, "Plate").max.z - 33.0).abs() < 1e-9);
+
+    // An axis turned a quarter turns the rib; its picks survive the design's file.
+    let mut s = plate_for_a_rib();
+    let axis = |x, y| json!({"name": "Way", "a": {"point": [0, 0, 0]}, "b": {"point": [x, y, 0]}});
+    run(&mut s, "construct.axis.two_points", axis(1, 0));
+    let mut p = rib_on_the_plate(json!({"point": [40, 20, 10]}));
+    p["run"]["along"] = json!({"axis": "Way"});
+    run(&mut s, "solid.rib", p);
+    assert!(has_wall_at_x(&s, 70.0));
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    run(&mut s, "timeline.redefine", json!({"feature": "Way", "command": "construct.axis.two_points", "params": axis(0, 1)}));
+    assert!(rel(volume(&mut s), 60480.0) < 1e-9);
+    assert!(!has_wall_at_x(&s, 70.0) && has_wall_at_x(&s, 41.0) && has_wall_at_x(&s, 39.0));
+
+    // A sketch point gives the start, and is laid onto the face.
+    let mut s = plate_for_a_rib();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Marks"}));
+    run(&mut s, "sketch.point", json!({"point": [25, 30], "id": "mark", "connect": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.rib", rib_on_the_plate(json!({"sketch": "Marks", "point": "mark"})));
+    assert!(rel(volume(&mut s), 60480.0) < 1e-9 && has_wall_at_x(&s, 25.0) && has_wall_at_x(&s, 55.0));
+}
+
+#[test]
+fn rib_on_a_face_takes_expressions_and_stays_a_rib_when_edited() {
+    let mut s = plate_for_a_rib();
+    let mut p = rib_on_the_plate(json!({"point": [40, 20, 10]}));
+    p["run"]["length"] = json!("long * 0.3");
+    p["depth"] = json!("high - 2 mm");
+    p["thickness"] = json!("high / 5");
+    let id = run(&mut s, "solid.rib", p.clone())["feature"].as_u64().unwrap();
+    assert!(rel(volume(&mut s), 60480.0) < 1e-9);
+    run(&mut s, "parameters.change", json!({"name": "long", "expression": "200 mm"}));
+    assert!(rel(volume(&mut s), 120000.0 + 60.0 * 8.0 * 2.0) < 1e-9);
+    // Another way round and other sizes, then a sketch in place of the point, and back.
+    p["run"]["reverse"] = json!(true);
+    p["run"]["length"] = json!(20);
+    p["thickness"] = json!(4);
+    run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.rib", "params": p}));
+    assert!(rel(volume(&mut s), 120000.0 + 20.0 * 8.0 * 4.0) < 1e-9 && has_wall_at_x(&s, 20.0));
+    let feature = s.doc.feature(id).unwrap();
+    assert!(matches!(feature.kind, solidcraft_doc::FeatureKind::Rib { sketch: None, run: Some(_), .. }) && feature.name == "Rib");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(rel(volume(&mut s), 120960.0) < 1e-9);
+}
+
+#[test]
+fn rib_on_a_face_says_which_pick_is_missing_or_wrong() {
+    let mut s = plate_for_a_rib();
+    let good = rib_on_the_plate(json!({"point": [40, 20, 10]}));
+    let refused = |s: &mut Session, p: &Value| s.execute("solid.rib", p).unwrap_err().to_string();
+    let mut square = good.clone();
+    square["run"]["along"] = json!({"axis": "Z"});
+    assert!(refused(&mut s, &square).contains("stands square to its face"), "{}", refused(&mut s, &square));
+    for (key, value, says) in [
+        ("face", Value::Null, "run.face"),
+        ("along", Value::Null, "run.along"),
+        ("length", json!(0), "length must be positive"),
+        ("length", json!(-3), "length must be positive"),
+    ] {
+        let mut p = good.clone();
+        p["run"][key] = value;
+        // The schema refuses a missing pick first; both name it.
+        let e = refused(&mut s, &p);
+        assert!(e.contains(says) || e.contains(key), "{key}: {e}");
+    }
+    for (key, value, says) in [("depth", json!(0), "height must be positive"), ("thickness", json!(0), "thickness must be positive")] {
+        let mut p = good.clone();
+        p[key] = value;
+        assert!(refused(&mut s, &p).contains(says), "{key}: {}", refused(&mut s, &p));
+    }
+    let mut flat = good.clone();
+    flat.as_object_mut().unwrap().remove("depth");
+    assert!(refused(&mut s, &flat).contains("depth"));
+    for key in ["flip", "extend", "symmetric"] {
+        let mut p = good.clone();
+        p[key] = json!(true);
+        assert!(refused(&mut s, &p).contains(key), "{key}");
+    }
+    assert!(s.execute("solid.web", &good).unwrap_err().to_string().contains("solid.rib"));
+    assert_eq!(s.doc.features.len(), 1);
+
+    // A pick that is gone is named. Its old point still lies on the plate: nothing else is taken.
+    run(&mut s, "solid.rib", rib_on_the_plate(json!({"vertex": [0, 0, 10]})));
+    for (path, says) in [("face", "the rib's face"), ("start", "the rib's starting point"), ("along", "the rib's direction")] {
+        let mut design = serde_json::from_str::<Value>(&s.doc.to_json()).unwrap();
+        let feature = design["features"].as_array_mut().unwrap().last_mut().unwrap();
+        let kind = if feature.get("kind").is_some() { &mut feature["kind"] } else { feature };
+        let pick = &mut kind["run"][path];
+        if path == "start" {
+            pick["edges"] = json!(["gone a", "gone b", "gone c"]);
+        } else {
+            pick["name"] = json!("gone");
+        }
+        let lost = Session::new(solidcraft_doc::Document::from_json(&design.to_string()).unwrap());
+        let error = lost.model.results.last().unwrap().error.clone().unwrap_or_default();
+        assert!(error.contains(says) && error.contains("gone"), "{path}: {error}");
+        let left = solidcraft_kernel::measure(&lost.model.state().body("Plate").unwrap().body).unwrap().volume;
+        assert!(rel(left, 60000.0) < 1e-9, "{path}: {left}");
+    }
+}
+
+#[test]
+fn rib_on_a_face_is_copied_and_built_in_a_placed_component() {
+    // A row across the plate, then the row mirrored: each copy adds the same 480 mm³.
+    let mut s = plate_for_a_rib();
+    run(&mut s, "solid.rib", rib_on_the_plate(json!({"vertex": [0, 0, 10]})));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Rib"], "dir1": [0, 1, 0], "count1": 3, "spacing1": 15}));
+    assert!(rel(volume(&mut s), 60000.0 + 3.0 * 480.0) < 1e-9, "{}", volume(&mut s));
+    run(&mut s, "solid.mirror", json!({"features": ["Rib"], "plane": {"origin": [50, 0, 0], "normal": [1, 0, 0]}}));
+    assert!(rel(volume(&mut s), 60000.0 + 4.0 * 480.0) < 1e-9, "{}", volume(&mut s));
+    assert!(has_wall_at_x(&s, 70.0));
+
+    // A root fillet, a draft and a body of its own work as on any rib.
+    let mut s = plate_for_a_rib();
+    let mut p = rib_on_the_plate(json!({"point": [40, 20, 10]}));
+    p["operation"] = json!("new");
+    run(&mut s, "solid.rib", p);
+    let st = s.model.state();
+    assert_eq!(st.bodies.len(), 2);
+    let own = st.bodies.iter().find(|b| b.name != "Plate").unwrap();
+    assert!(rel(solidcraft_kernel::measure(&own.body).unwrap().volume, 480.0) < 1e-9);
+    let mut s = plate_for_a_rib();
+    let mut p = rib_on_the_plate(json!({"point": [40, 20, 10]}));
+    p["fillet"] = json!(1);
+    run(&mut s, "solid.rib", p);
+    // A 1 mm round fills 1 - pi/4 of its square along both sides, and corners add a little.
+    let added = volume(&mut s) - 60480.0;
+    let sides = (1.0 - std::f64::consts::FRAC_PI_4) * 2.0 * 30.0;
+    assert!(added > sides * 0.99 && added < sides * 1.2, "{added} beside {sides}");
+
+    // In a component shown turned and moved, the picks are given where it is shown.
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 10, "body_name": "Plate"}));
+    // The part's (x, y, z) shows at (x + 200, -z, y): its top faces -Y at y = -10.
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "matrix": [[1, 0, 0, 200], [0, 0, -1, 0], [0, 1, 0, 0]]}));
+    let p = json!({"run": {"face": {"face": [250, -10, 30]}, "start": {"point": [240, -10, 20]}, "along": {"edge": [250, -10, 0]}, "length": 30},
+        "depth": 8, "thickness": 2});
+    run(&mut s, "solid.rib", p);
+    assert!(rel(volume(&mut s), 60480.0) < 1e-9, "{}", volume(&mut s));
+    assert!(has_wall_at_x(&s, 40.0) && has_wall_at_x(&s, 70.0));
+}
+
+/// A sketch's curve in a moved component is met where it is shown, as its points are: the middle
+/// of a line and the centre of a circle (#36498).
+#[test]
+fn rib_on_a_face_starts_at_a_curve_of_a_moved_component() {
+    for (kind, curve) in [("middle", "line"), ("centre", "c1")] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 400, "width": 60, "height": 10, "body_name": "Plate"}));
+        run(&mut s, "component.create", json!({"name": "Guide", "grounded": false}));
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        let sketch = s.doc.features.last().unwrap().id;
+        run(&mut s, "sketch.line", json!({"points": [[30, 20], [50, 20]], "ids": ["line"]}));
+        run(&mut s, "sketch.circle.center", json!({"center": [40, 20], "radius": 5}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Guide:1", "matrix": [[1, 0, 0, 200], [0, 1, 0, 0], [0, 0, 1, 0]]}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let of = json!({"type": "sketch_curve", "sketch": sketch, "curve": curve});
+        let start = json!({"type": "snap", "of": of, "kind": kind, "at": [240, 20, 0]});
+        let p = json!({"run": {"face": {"face": [300, 30, 10]}, "start": start, "along": {"edge": [200, 0, 10]}, "length": 30}, "depth": 8, "thickness": 2});
+        run(&mut s, "solid.rib", p);
+        assert!(has_wall_at_x(&s, 240.0) && has_wall_at_x(&s, 270.0), "{kind}: the curve shows at x = 240");
+    }
+}
+
+/// Where a rib stands on a face of a moved component is told as it is built: the window's arrows
+/// stand there (#36498).
+#[test]
+fn rib_foot_stands_on_a_moved_components_face() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "matrix": [[1, 0, 0, 200], [0, 1, 0, 0], [0, 0, 1, 5]]}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let p = json!({"run": {"face": {"face": [250, 30, 15]}, "along": {"edge": [250, 0, 15]}, "length": 30}, "depth": 8, "thickness": 2});
+    run(&mut s, "solid.rib", p);
+    let rib = s.doc.features.last().unwrap();
+    let foot = solidcraft_doc::rib_foot(&s.doc, &s.model.state_before(rib.id), rib).expect("where it stands");
+    assert!(foot.start.dist(Vec3::new(250.0, 30.0, 15.0)) < 1e-9 && foot.up.z > 1.0 - 1e-9 && foot.along.x.abs() > 1.0 - 1e-9, "{foot:?}");
+}
+
+/// A copied component's rib stands on the copy's plate and follows the copy's sketch (#36498):
+/// moving the original's point leaves the copy where it was.
+#[test]
+fn rib_on_a_face_copied_with_its_component_follows_the_copys_picks() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}))["component"].clone();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Guide"}));
+    run(&mut s, "sketch.line", json!({"points": [[40, 20], [60, 20]], "ids": ["way"]}));
+    run(&mut s, "sketch.constraint.horizontal", json!({"line": "way"}));
+    let beside = run(&mut s, "sketch.dimension", json!({"entities": ["origin", "way.start"], "type": "horizontal", "value": 40}))["param"].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    let point = s.doc.sketch(s.doc.find_feature("Guide").unwrap().id).unwrap().points[1].id.clone();
+    let (start, along) = (json!({"sketch": "Guide", "point": point}), json!({"sketch": "Guide", "curve": "way"}));
+    run(
+        &mut s,
+        "solid.rib",
+        json!({"run": {"face": {"face": [50, 30, 10]}, "start": start, "along": along, "length": 30}, "depth": 8, "thickness": 2}),
+    );
+    let runs = |s: &Session| -> Vec<solidcraft_doc::RibRun> {
+        let ribs = s.doc.features.iter().filter_map(|f| if let solidcraft_doc::FeatureKind::Rib { run, .. } = &f.kind { run.clone() } else { None });
+        ribs.collect()
+    };
+    let old: std::collections::BTreeSet<u64> = s.doc.features.iter().map(|f| f.id).collect();
+    run(&mut s, "component.paste_new", json!({"component": part, "translate": [0, 100, 0]}));
+    let [first, copy] = runs(&s).try_into().unwrap();
+    let sketch_of = |r: &solidcraft_doc::ObjectRef| match &r.0 {
+        solidcraft_doc::construct::GeoRef::SketchPoint { sketch, .. } | solidcraft_doc::construct::GeoRef::SketchCurve { sketch, .. } => *sketch,
+        other => panic!("{other:?}"),
+    };
+    for (a, b) in [(first.start.as_ref().unwrap(), copy.start.as_ref().unwrap()), (&first.along, &copy.along)] {
+        assert!(old.contains(&sketch_of(a)) && !old.contains(&sketch_of(b)), "{a:?} {b:?}");
+    }
+    let face = |r: &solidcraft_doc::RibRun| serde_json::to_value(&r.face).unwrap()["name"].as_str().unwrap().to_string();
+    assert_ne!(face(&first), face(&copy), "the copy's own face");
+    run(&mut s, "parameters.change", json!({"name": beside, "expression": "50 mm"}));
+    let starts: Vec<f64> = s
+        .model
+        .state()
+        .bodies
+        .iter()
+        .map(|b| {
+            let ends = (0..b.body.face_count()).filter_map(|i| b.body.planar_face(i)).filter(|p| p.normal().x.abs() > 1.0 - 1e-9);
+            ends.map(|p| p.origin.x).filter(|x| *x > 1.0 && *x < 99.0).fold(f64::INFINITY, f64::min)
+        })
+        .collect();
+    assert!((starts[0] - 50.0).abs() < 1e-9 && (starts[1] - 40.0).abs() < 1e-9, "{starts:?}");
+    // The copy's plate made higher takes only the copy's rib up with it.
+    let plate = s.doc.features.iter().find(|f| !old.contains(&f.id) && matches!(f.kind, solidcraft_doc::FeatureKind::Box { .. })).unwrap().id;
+    run(&mut s, "timeline.edit", json!({"feature": plate, "set": {"height": 25}}));
+    let st = s.model.state();
+    for (body, height) in st.bodies.iter().zip([10.0, 25.0]) {
+        let volume = solidcraft_kernel::measure(&body.body).unwrap().volume;
+        assert!(rel(volume, 6000.0 * height + 480.0) < 1e-9, "{}: {volume}", body.name);
+        assert!((body.body.exact_bounds().unwrap().max.z - height - 8.0).abs() < 1e-9, "{}", body.name);
+    }
+}
+
+/// The line that gives an inclined rib its direction is copied with it (#36498 review).
+#[test]
+fn inclined_rib_copied_with_its_component_keeps_to_the_copys_line() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}))["component"].clone();
+    run(&mut s, "solid.box", json!({"corner":[0,0,-5],"length":40,"width":40,"height":5,"body_name":"Base"}));
+    run(&mut s, "sketch.create", json!({"plane":"YZ","name":"Way"}));
+    run(&mut s, "sketch.line", json!({"points":[[0,10],[3,6]],"ids":["down"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","offset":10,"name":"R"}));
+    run(&mut s, "sketch.line", json!({"points":[[10,10],[30,10]],"ids":["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.rib", json!({"sketch":"R","curves":["l1"],"thickness":2,"direction":"custom","growth":{"sketch":"Way","curve":"down"}}));
+    let old: std::collections::BTreeSet<u64> = s.doc.features.iter().map(|f| f.id).collect();
+    run(&mut s, "component.paste_new", json!({"component": part, "translate": [0, 100, 0]}));
+    let lines: Vec<bool> = s
+        .doc
+        .features
+        .iter()
+        .filter_map(|f| match &f.kind {
+            solidcraft_doc::FeatureKind::Rib { growth: Some(solidcraft_doc::RibGrowth::Reference { line }), .. } => match &line.0 {
+                solidcraft_doc::construct::GeoRef::SketchCurve { sketch, .. } => Some(old.contains(sketch)),
+                other => panic!("{other:?}"),
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(lines, [true, false], "each rib reads its own component's line");
+}
+
 fn inclined_rib_plate() -> Session {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"corner":[0,0,-5],"length":40,"width":40,"height":5,"body_name":"Base"}));

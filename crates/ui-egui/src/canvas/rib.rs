@@ -118,7 +118,8 @@ fn end_mode<'a>(d: &'a mut Dialog, key: &str) -> Option<&'a mut usize> {
 }
 
 pub(super) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog) -> Option<()> {
-    let Kind::Rib { direction, flip, symmetric, extend, ref thickness, ref depth, .. } = d.kind else { return None };
+    // A rib on a face has its own arrows, for its length and its height.
+    let Kind::Rib { on_face: false, direction, flip, symmetric, extend, ref thickness, ref depth, .. } = d.kind else { return None };
     let normal = along_normal(direction)?;
     let doc = &app.session.doc;
     let length = |v: &str| crate::length_input::eval(doc, v, ValueKind::Length).ok().filter(|x| x.is_finite());

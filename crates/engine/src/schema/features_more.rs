@@ -61,8 +61,30 @@ fn rib_curves_schema(_: &mut SchemaGenerator) -> Schema {
     names_schema("The sketch's open curves, by id: 1 to 1000.", MAX_CURVES)
 }
 
-fn curves_required(schema: &mut Schema) {
-    require(schema, "curves");
+/// A rib follows `curves`, or stands on a face with `run`.
+fn curves_or_run_required(schema: &mut Schema) {
+    schema.insert("anyOf".into(), json!([{"required": ["curves"]}, {"required": ["run", "depth"]}]));
+}
+
+/// A straight rib on a flat face, without a sketch: `depth` is its height off the face.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RibRunParam {
+    /// The flat face the rib stands on.
+    pub face: GeoRefParam,
+    /// Where it starts: a vertex, a sketch or construction point, or a fixed point, laid square
+    /// onto the face. Default: the point given for the face.
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "GeoRefParam")]
+    pub start: Option<GeoRefParam>,
+    /// The way it runs: a straight edge, a sketch line or an axis, laid onto the face. One that
+    /// stands square to the face is refused.
+    pub along: GeoRefParam,
+    /// How far it runs from the start.
+    pub length: LengthExpr,
+    /// True: it runs the other way. Default: false.
+    #[serde(default)]
+    pub reverse: Option<bool>,
 }
 
 /// A wall end can follow Extend ends (auto), stay at its sketch endpoint (sketch),
@@ -107,7 +129,7 @@ pub(super) fn rib_pull<'de, D: Deserializer<'de>>(d: D) -> Result<Option<AxisDir
 /// (`solid.rib`) is one wall along a chain of curves, in order; a web (`solid.web`) is one wall
 /// along each curve. It joins the part by default. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields, transform = curves_required)]
+#[schemars(deny_unknown_fields, transform = curves_or_run_required)]
 pub struct RibParams {
     #[serde(default, deserialize_with = "present")]
     pub operation: Option<RibOperationParam>,
@@ -120,10 +142,15 @@ pub struct RibParams {
     #[serde(default, deserialize_with = "rib_curves")]
     #[schemars(schema_with = "rib_curves_schema")]
     pub curves: Option<NameList>,
+    /// Rib only, in place of a sketch and its curves: a straight rib on a flat face.
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "RibRunParam")]
+    pub run: Option<RibRunParam>,
     /// The wall's thickness: across the sketch plane, or across the curves with `direction:
     /// normal`, or perpendicular to the wall with `direction: custom`.
     pub thickness: LengthExpr,
-    /// How far the wall grows. Default: until it meets the part.
+    /// How far the wall grows. Default: until it meets the part. With `run`, its height off the
+    /// face, which has no default.
     #[serde(default)]
     pub depth: Option<LengthExpr>,
     /// Root fillet radius where the sides meet the part. Leave blank or set to zero for sharp roots.

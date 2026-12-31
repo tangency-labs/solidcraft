@@ -284,7 +284,15 @@ const PROJECT_GEOMETRY: Accept = EDGES
 /// points where it crosses, a plane the line where it does, and an axis what `sketch.intersect`
 /// gives for it.
 const INTERSECT_GEOMETRY: Accept = EDGES | FACES | selection::SKETCH_LINES | PLANES | AXES;
+const RIB_START_PICKS: Accept = selection::VERTICES | selection::POINTS | selection::CONSTRUCTION_POINTS | selection::SNAP_POINTS;
 const RIB_AXIS_PICKS: Accept = AXES | EDGES | selection::SKETCH_LINES;
+/// The picks of a rib on a face, in their order, and where Edit Feature keeps the reference of each
+/// until another pick replaces it.
+const RIB_FACE_INPUTS: [&str; 3] = ["ui.rib_face", "ui.rib_start_point", "ui.direction"];
+const RIB_FACE_KEYS: [&str; 3] = ["rib_face", "rib_start", "rib_along"];
+/// The picks of either source of a rib, which stand under its Source row: the row keeps its place
+/// when the source changes.
+const RIB_SOURCE_PICKS: [&str; 4] = ["Curves", "ui.rib_face", "ui.rib_start_point", "ui.direction"];
 /// What Align's From and To pick: model geometry, planes and the origin, and sketch points and
 /// circles (a frame the bodies follow, #6257).
 const ALIGN_PICKS: Accept = FACES | EDGES | selection::VERTICES | PLANES | selection::ORIGIN | selection::POINTS | CURVES;
@@ -596,6 +604,11 @@ crate::dialog_descriptor::dialog_descriptors! {
                 end_offset: String,
                 /// Grow to both sides of the curves (or of the sketch plane).
                 symmetric: bool,
+                /// A straight rib from a point and a direction on a face, without a sketch.
+                on_face: bool,
+                length: String,
+                height: String,
+                reverse: bool,
             },
             /// Delete picked faces, optionally healing the gap left behind.
             DeleteFaces { heal: bool },
@@ -1984,8 +1997,12 @@ impl Dialog {
                     end_mode: 0,
                     end_offset: String::new(),
                     symmetric: false,
+                    on_face: false,
+                    length: length_default(s, "10"),
+                    height: length_default(s, "5"),
+                    reverse: false,
                 },
-                vec![SelInput::new("Curves", CURVES, true)],
+                vec![rib_curves_input(id == "solid.web")],
             ),
             "solid.replace_face" => Dialog::new(Kind::ReplaceFace, vec![SelInput::new("Faces", PLANAR_FACES, true), SelInput::plane("Target")]),
             "face.delete" => Dialog::new(Kind::DeleteFaces { heal: true }, vec![SelInput::new("Faces", FACES, true).chains()]),
@@ -2900,7 +2917,7 @@ impl Dialog {
                 || ((index == 0 || index >= 3) && matches!(self.kind, Kind::Align { .. }))
                 || (index == 1 && self.attachment.is_some() && matches!(self.kind, Kind::OffsetPlane { .. }))
                 || (index == 2 && matches!(self.kind, Kind::TangentPlane { .. }))
-                || matches!(self.inputs[index].label, "joint.side_1_snap" | "joint.side_2_snap")
+                || matches!(self.inputs[index].label, "joint.side_1_snap" | "joint.side_2_snap" | "ui.rib_start_point")
                 || crate::dialogs_move::optional_pivot(&self.kind, index)
                 || crate::hole_refs::hidden_input(self, index)
                 || (circled && matches!(self.kind, Kind::Hole { .. }) && self.inputs[index].label == targets::TARGETS)
@@ -3090,6 +3107,7 @@ impl Dialog {
             Kind::PathPlane { t, .. } | Kind::Construct { command: "construct.point.along_path", t: Some(t), .. } => {
                 ("Position (0 to 1)", ValueKind::Unitless, t)
             }
+            Kind::Rib { on_face: true, length, .. } => ("Length", ValueKind::Length, length),
             Kind::Rib { thickness, .. } => ("Thickness", ValueKind::Length, thickness),
             Kind::Emboss { depth, .. } => ("Depth", ValueKind::Length, depth),
             // An evenly spaced pattern has no step to type: the path gives it.
@@ -6890,6 +6908,9 @@ fn stored_input_reference_key(d: &Dialog, index: usize) -> Option<&'static str> 
     }
     if matches!(d.kind, Kind::Primitive { cmd: "solid.coil", .. }) && index == 1 {
         return Some("axis");
+    }
+    if matches!(d.kind, Kind::Rib { on_face: true, .. }) {
+        return RIB_FACE_KEYS.get(index).copied();
     }
     if matches!(d.kind, Kind::Rib { direction: 2, .. }) && index == 1 {
         return Some("growth");
@@ -14285,6 +14306,22 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             ("construct.plane.at_angle", p)
         }
+        Kind::Rib { on_face: true, new_body, thickness, fillet, draft, pull, length, height, reverse, .. } => {
+            need(0, "a flat face")?;
+            need(2, "an edge or axis")?;
+            let mut run = json!({"length": length, "reverse": reverse});
+            for (index, (key, saved)) in ["face", "start", "along"].into_iter().zip(RIB_FACE_KEYS).enumerate() {
+                if let Some(pick) = sels(d, index).first() {
+                    run[key] = match d.extra.get(saved) {
+                        Some(saved) => saved.clone(),
+                        None => construct_ref(app, pick)?,
+                    };
+                }
+            }
+            let mut p = json!({"run": run, "depth": height, "thickness": thickness});
+            put_rib_wall(&mut p, *new_body, fillet, draft, pull);
+            ("solid.rib", p)
+        }
         Kind::Rib {
             new_body,
             draft,
@@ -14302,6 +14339,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             end_mode,
             end_offset,
             symmetric,
+            ..
         } => {
             need(0, "open sketch curves")?;
             let curves = sels(d, 0).curve_ids();
@@ -14351,15 +14389,8 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                     put(&mut p, &[(distance, value)]);
                 }
             }
-            put(&mut p, &[("depth", depth), ("draft", draft)]);
-            // A wall kept as a body of its own has no root on the part.
-            if !*new_body {
-                put(&mut p, &[("fillet", fillet)]);
-            }
-            if !draft.trim().is_empty() && !pull.trim().is_empty() {
-                p["pull"] = serde_json::from_str::<Value>(pull).ok().filter(|v| v.is_array() || v.is_object()).unwrap_or_else(|| json!(pull.trim()));
-            }
-            p["operation"] = json!(if *new_body { "new" } else { "join" });
+            put(&mut p, &[("depth", depth)]);
+            put_rib_wall(&mut p, *new_body, fillet, draft, pull);
             (if *web { "solid.web" } else { "solid.rib" }, p)
         }
         Kind::Emboss { offset_x, offset_y, angle, .. } => {
@@ -15283,7 +15314,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 continue;
             }
             // A saved rib direction belongs only to the matching axis pick.
-            if matches!(d.kind, Kind::Rib { .. }) && k == "growth" {
+            if matches!(d.kind, Kind::Rib { .. }) && (k == "growth" || RIB_FACE_KEYS.contains(&k.as_str())) {
                 continue;
             }
             // The coil's size choice and height are put in the parameters by the command's own rows.
@@ -16919,6 +16950,82 @@ fn saved_pick(s: &Session, reference: &solidcraft_engine::doc::construct::GeoRef
     })
 }
 
+/// The parameters every rib and web wall has, whatever it is drawn from.
+fn put_rib_wall(p: &mut Value, new_body: bool, fillet: &str, draft: &str, pull: &str) {
+    put(p, &[("draft", draft)]);
+    // A wall kept as a body of its own has no root on the part.
+    if !new_body {
+        put(p, &[("fillet", fillet)]);
+    }
+    if !draft.trim().is_empty() && !pull.trim().is_empty() {
+        p["pull"] = serde_json::from_str::<Value>(pull).ok().filter(|v| v.is_array() || v.is_object()).unwrap_or_else(|| json!(pull.trim()));
+    }
+    p["operation"] = json!(if new_body { "new" } else { "join" });
+}
+
+/// The face a rib stands on, as a pick: found by its name, as the rib finds it, so it is still
+/// there once the plate has another height. A face without a name is found at its point.
+fn rib_face_pick(s: &Session, face: &solidcraft_engine::doc::construct::GeoRef) -> Option<Sel> {
+    match face {
+        solidcraft_engine::doc::construct::GeoRef::Face { at, name: Some(name), body } => {
+            named_refill(s, body.as_ref().map(|b| b.0.as_str()), name, *at, false)
+        }
+        _ => geo_sel(s, face),
+    }
+}
+
+/// The edge, sketch line or axis a rib keeps as its direction, as a pick.
+fn rib_line_pick(s: &Session, line: &solidcraft_engine::doc::construct::GeoRef) -> Option<Sel> {
+    match line {
+        solidcraft_engine::doc::construct::GeoRef::Datum { datum } => Some(Sel::Axis { name: datum.key(), feature: None }),
+        _ => saved_pick(s, line),
+    }
+}
+
+/// The curves a rib or web is drawn from. Those of a rib stand under its Source, which a web has not.
+fn rib_curves_input(web: bool) -> SelInput {
+    let input = SelInput::new("Curves", CURVES, true);
+    if web { input } else { input.follows_control() }
+}
+
+/// Show the picks of the rib's source: its curves, or its face, point and direction. The picks of
+/// the other one are kept while the dialog is open.
+pub(crate) fn rib_source_inputs(d: &mut Dialog) {
+    let Kind::Rib { on_face, direction, .. } = d.kind else { return };
+    let shown = d.inputs.first().is_some_and(|input| input.label == RIB_FACE_INPUTS[0]);
+    let Dialog { mode_drafts, inputs, active, .. } = d;
+    if shown != on_face {
+        let accepts = [PLANAR_FACES, RIB_START_PICKS, RIB_AXIS_PICKS];
+        let face = |mode_drafts: &mut ModeDrafts, inputs: &mut Vec<SelInput>, active: &mut usize| {
+            for (label, accept) in RIB_FACE_INPUTS.into_iter().zip(accepts) {
+                mode_drafts.pick_as(
+                    inputs,
+                    active,
+                    label,
+                    || {
+                        let mut input = SelInput::new(label, accept, false).follows_control();
+                        input.tip = (label == RIB_FACE_INPUTS[1]).then_some("ui.rib_start_point_tip");
+                        input
+                    },
+                    on_face,
+                );
+            }
+        };
+        // The new picks go in before the old ones leave, so the list is never empty.
+        if on_face {
+            face(mode_drafts, inputs, active);
+            mode_drafts.pick(inputs, active, "Curves", CURVES, false);
+        } else {
+            mode_drafts.pick_as(inputs, active, "Curves", || rib_curves_input(false), true);
+            face(mode_drafts, inputs, active);
+        }
+    }
+    d.mode_drafts.pick(&mut d.inputs, &mut d.active, "Axis", RIB_AXIS_PICKS, !on_face && direction == 2);
+    if shown != on_face {
+        d.active = d.inputs.iter().position(|input| input.items.is_empty()).unwrap_or_default();
+    }
+}
+
 /// A stored point reference as the pick it stands for, the vertex on its body where it can be
 /// found. Never none: a dialog that keeps the reference itself shows something for each one.
 pub(crate) fn point_pick(s: &Session, g: &solidcraft_engine::doc::construct::GeoRef) -> Sel {
@@ -17275,7 +17382,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
     } else {
         None
     };
-    if f.component != 0 && matches!(f.kind, FeatureKind::Rib { growth: Some(_), .. }) {
+    if f.component != 0 && matches!(f.kind, FeatureKind::Rib { growth: Some(_), .. } | FeatureKind::Rib { run: Some(_), .. }) {
         f.kind.transform_geometry(&feature_frame(s, f.component));
     }
     // A reversed plane or axis (#30164) reopens as its method's own form, with Reverse ticked.
@@ -19296,6 +19403,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             pull,
             sketch,
             curves,
+            run,
             thickness,
             depth,
             fillet,
@@ -19321,11 +19429,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 }
                 Some(RibGrowth::Reference { line }) => {
                     set_object_accepting(&mut d.inputs, &mut d.active, "Axis", RIB_AXIS_PICKS, true);
-                    let pick = match &line.0 {
-                        solidcraft_engine::doc::construct::GeoRef::Datum { datum } => Some(Sel::Axis { name: datum.key(), feature: None }),
-                        _ => saved_pick(s, &line.0),
-                    };
-                    if let Some(pick) = pick {
+                    if let Some(pick) = rib_line_pick(s, &line.0) {
                         d.inputs.get_mut(1)?.items = vec![pick];
                         d.extra.insert("growth".into(), json!(line));
                     }
@@ -19349,8 +19453,28 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 end_mode: RIB_END_MODES.iter().position(|m| m == end_mode).unwrap_or_default(),
                 end_offset: end_offset.as_deref().map(|e| shown_expr(e, ValueKind::Length)).unwrap_or_default(),
                 symmetric: *symmetric,
+                on_face: run.is_some(),
+                length: run.as_ref().map_or_else(|| length_default(s, "10"), |run| shown_expr(&run.length, ValueKind::Length)),
+                height: match (run, depth) {
+                    (Some(_), Some(height)) => shown_expr(height, ValueKind::Length),
+                    _ => length_default(s, "5"),
+                },
+                reverse: run.as_ref().is_some_and(|run| run.reverse),
             };
-            if let Some(inp) = d.inputs.first_mut() {
+            if let Some(run) = run {
+                rib_source_inputs(&mut d);
+                let picks = [
+                    rib_face_pick(s, &run.face.0).map(|sel| (sel, &run.face)),
+                    run.start.as_ref().map(|start| (point_pick(s, &start.0), start)),
+                    rib_line_pick(s, &run.along.0).map(|sel| (sel, &run.along)),
+                ];
+                for ((input, key), pick) in d.inputs.iter_mut().zip(RIB_FACE_KEYS).zip(picks) {
+                    if let Some((sel, reference)) = pick {
+                        input.items = vec![sel];
+                        d.extra.insert(key.into(), json!(reference));
+                    }
+                }
+            } else if let (Some(inp), Some(sketch)) = (d.inputs.first_mut(), sketch) {
                 inp.items = curves.iter().map(|id| crate::selection::curve_pick(id, sketch.0, s.active_sketch)).collect();
             }
             d
