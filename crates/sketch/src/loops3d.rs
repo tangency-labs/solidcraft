@@ -145,7 +145,7 @@ fn wire_hull(w: &Wire) -> Option<Vec<[f64; 3]>> {
         return Some(all(&w.fit));
     }
     if w.fit.len() >= 3 {
-        return solidcraft_geom::catmull_rom::beziers(&w.fit).map(|spans| all(spans.as_flattened()));
+        return w.fit_pieces().map(|spans| all(spans.as_flattened()));
     }
     if w.exact.is_empty() {
         return Some(all(&w.pts));
@@ -196,7 +196,8 @@ pub(crate) fn find_spatial_3d_loops(sk: &Sketch, plane: Plane, planar: &[Profile
         }
     }
     for w in &sk.wires {
-        if w.space != WireSpace::Component {
+        // A tangent handle bounds nothing, as a construction line does not.
+        if w.space != WireSpace::Component || w.handle_of.is_some() {
             continue;
         }
         let (Some(&a), Some(&b)) = (w.pts.first(), w.pts.last()) else { continue };

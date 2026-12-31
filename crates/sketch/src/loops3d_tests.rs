@@ -26,6 +26,8 @@ fn wire(id: &str, pts: &[Vec3]) -> Wire {
         control: None,
         exact: Vec::new(),
         blend: None,
+        handles: Vec::new(),
+        handle_of: None,
     }
 }
 
@@ -101,6 +103,19 @@ fn a_curve_hanging_off_a_loop_is_left_out_of_it() {
     sk.wires.push(wire("tail", &[v(20.0, 20.0, 0.0), v(30.0, 30.0, 9.0)]));
     sk.wires.push(wire("twig", &[v(30.0, 30.0, 9.0), v(40.0, 30.0, 9.0)]));
     assert_eq!(loops(&sk), vec![vec!["w1", "w2", "w3", "w4"]]);
+}
+
+#[test]
+fn tangent_handles_take_no_part_in_a_loop() {
+    // The saddle's last side as a spline, its first handle drawn right across to another corner,
+    // where a line of the drawing would make a network of three curves at each end.
+    let mut sk = saddle();
+    sk.wires.pop();
+    let id = sk.add_drawn_wire_in(&[v(0.0, 20.0, 4.0), v(-3.0, 10.0, 6.0), v(0.0, 0.0, 0.0)], WireSpace::Component).unwrap();
+    let handle = sk.add_wire_handles(&id).unwrap().remove(0);
+    sk.move_drawn_point(&handle, 1, v(20.0, 0.0, 4.0)).unwrap();
+    assert_eq!(loops(&sk).len(), 1);
+    assert_eq!(loops(&sk)[0].len(), 4);
 }
 
 #[test]

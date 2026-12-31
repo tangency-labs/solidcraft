@@ -365,7 +365,7 @@ fn default_member_lines(ss: &SolvedSketch) -> Result<Vec<Piece>> {
             }
         }
     }
-    for w in sk.wires.iter().filter(|w| w.link.is_none()) {
+    for w in sk.wires.iter().filter(|w| w.link.is_none() && w.handle_of.is_none()) {
         if let Some(geometry) = wire_line(w)? {
             out.push(Piece { id: w.id.clone(), geometry });
         }
@@ -381,6 +381,7 @@ fn default_member_lines(ss: &SolvedSketch) -> Result<Vec<Piece>> {
 
 /// A drawn line's defining points, or one linked exact line on its retained interval.
 pub(super) fn wire_line(w: &solidcraft_sketch::Wire) -> Result<Option<PieceData>> {
+    crate::eval::no_tangent_handle(w)?;
     if w.arc.is_some() {
         return Ok(None);
     }

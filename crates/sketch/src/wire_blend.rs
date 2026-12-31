@@ -132,7 +132,7 @@ impl Wire {
             // A clamped B-spline leaves its first control point towards the second.
             segment(&self.fit)
         } else if self.link.is_none() && self.fit.len() >= 3 {
-            let pieces = solidcraft_geom::catmull_rom::beziers(&self.fit)?;
+            let pieces = self.fit_pieces()?;
             let piece = if start { pieces.first() } else { pieces.last() }?;
             let outwards: Vec<Vec3> = if start { piece.to_vec() } else { piece.iter().rev().copied().collect() };
             // A Bézier leaves its end along its first leg, or the next where that has no length.
@@ -168,7 +168,7 @@ impl Wire {
             return unit(self.control_curve()?.curve);
         }
         if self.link.is_none() && self.fit.len() >= 3 {
-            let pieces = solidcraft_geom::catmull_rom::beziers(&self.fit)?;
+            let pieces = self.fit_pieces()?;
             let piece = if start { pieces.first() } else { pieces.last() }?;
             let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
             return unit(Curve::Spline { knots, points: piece.iter().map(coordinates).collect() });

@@ -28,7 +28,7 @@ use crate::schema::inspect::{
     ModelEdge, ModelEdges, ModelFace, ModelFaces, ModelThread, ModelThreads, ModelThreadsParams, PointFixedBy, ProfilePiece, RevisionResult,
     SketchConstraint, SketchCurve, SketchInspectParams, SketchInspected, SketchPoint, SketchProfile, SketchWire, SplineTangentHandle, SummaryBody,
     SummaryBodyFailure, SummaryBodyFigures, SummaryBodyOutcome, SummaryTotal, SurfaceCurvature, SurfaceType, SurfaceTypesParams, SurfaceTypesResult,
-    SurfaceValue, TimelineEntry, TimelineSummary, ValueAtParams, ValueAtResult, WireArcInfo, WireControlInfo,
+    SurfaceValue, TimelineEntry, TimelineSummary, ValueAtParams, ValueAtResult, WireArcInfo, WireControlInfo, WireHandleInfo,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -846,6 +846,8 @@ fn sketch_json(s: &Session, world: &solidcraft_doc::ModelState, id: u64) -> Opti
                 sweep_deg: solidcraft_sketch::arc_sweep(&a).to_degrees(),
             }),
             control: w.control.map(|c| WireControlInfo { degree: c.degree, points: w.fit.iter().map(|&p| p.into()).collect() }),
+            handles: if w.handles.is_empty() { Vec::new() } else { sk.handle_ends(&w.id).into_iter().map(|(line, _)| line).collect() },
+            handle_of: w.handle_of.as_ref().map(|h| WireHandleInfo { wire: h.wire.clone(), index: h.index }),
         })
         .collect();
     Some(SketchInspected {

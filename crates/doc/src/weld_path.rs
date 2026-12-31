@@ -185,8 +185,12 @@ pub fn wire_tangent_chain(sketch: &solidcraft_sketch::Sketch, start: &str, toler
     let Some(wire) = sketch.wires.iter().find(|w| w.id == start) else { return chain };
     let Some(own) = ends(wire).filter(|[a, b]| a.0.dist(b.0) > MEETS) else { return chain };
     // (a world curve and one that follows its component do not share coordinates)
-    let others: Vec<(&str, [WireEnd; 2])> =
-        sketch.wires.iter().filter(|w| w.id != start && w.space == wire.space).filter_map(|w| Some((w.id.as_str(), ends(w)?))).collect();
+    let others: Vec<(&str, [WireEnd; 2])> = sketch
+        .wires
+        .iter()
+        .filter(|w| w.id != start && w.space == wire.space && w.handle_of.is_none())
+        .filter_map(|w| Some((w.id.as_str(), ends(w)?)))
+        .collect();
     // two unit ways out that run on into each other add to no more than this
     let straight = 2.0 * (tolerance / 2.0).det_sin();
     for mut end in own {
@@ -249,5 +253,13 @@ mod tests {
         let wire = sketch.wires.iter().find(|w| w.id == controlled).unwrap();
         let piece = crate::eval::wire_piece(wire).unwrap();
         assert!(matches!(&piece, solidcraft_kernel::PointPiece::Spans(segs) if matches!(segs[..], [PathSeg::Bezier(_)])), "{piece:?}");
+
+        // A tangent handle of a spline is no path, split line or frame member, also when it is named (#29544).
+        let handle = sketch.add_wire_handles(&spline).unwrap().swap_remove(0);
+        let wire = sketch.wires.iter().find(|w| w.id == handle).unwrap();
+        for why in [crate::eval::wire_piece(wire).map(drop), crate::eval::wire_path(wire).map(drop)] {
+            assert!(why.unwrap_err().to_string().contains("tangent handle"));
+        }
+        assert!(!crate::frame::is_straight_curve(&sketch, &handle) && crate::frame::is_straight_curve(&sketch, &line));
     }
 }

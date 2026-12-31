@@ -3553,17 +3553,18 @@ fn sketch_splits_with_wires(st: &ModelState, id: u64) -> bool {
 }
 
 /// The 3D sketch curve `w` as its exact segments end to end: a drawn arc as its arc, a drawn
-/// control point spline as its B-spline's spans, a drawn spline through three or more points as
+/// control point spline or one with tangent handles as its B-spline's spans, another drawn spline through three or more points as
 /// its spans, a drawn line as itself, a linked curve held exactly (an included edge or sketch
 /// curve, an intersection curve) as its curves. `None` for a point, and for a curve known only as
 /// points (projected onto a face, an iso curve).
 pub(crate) fn wire_path(w: &solidcraft_sketch::Wire) -> Result<Option<Vec<kernel::PathSeg>>> {
+    no_tangent_handle(w)?;
     Ok(Some(match w {
         solidcraft_sketch::Wire { arc: Some(arc), .. } => {
             vec![kernel::PathSeg::Arc { a: arc.start, center: arc.center, axis: arc.normal, angle: solidcraft_sketch::arc_sweep(arc) }]
         }
-        w if w.control.is_some() => {
-            let c = w.control_curve().ok_or_else(|| DocError::Invalid(format!("3D control point spline `{}` has no curve", w.id)))?;
+        w if w.is_shaped() => {
+            let c = w.shaped_curve().ok_or_else(|| DocError::Invalid(format!("3D spline `{}` has no curve", w.id)))?;
             kernel::curve_path(&c.curve, c.interval)?
         }
         w if w.fit.len() >= 3 => kernel::piece_spans(&kernel::PointPiece::Spline { fit: w.fit.clone(), reversed: false })?.unwrap_or_default(),
@@ -3587,7 +3588,7 @@ pub(crate) fn wire_path(w: &solidcraft_sketch::Wire) -> Result<Option<Vec<kernel
 /// an iso curve), is refused: its sweep would not be the curve's.
 fn split_wires(ss: &SolvedSketch, ids: &[String]) -> Result<Vec<Vec<kernel::PathSeg>>> {
     let picked: Vec<&solidcraft_sketch::Wire> = if ids.is_empty() {
-        ss.sketch.wires.iter().collect()
+        ss.sketch.wires.iter().filter(|w| w.handle_of.is_none()).collect()
     } else {
         ids.iter()
             .map(|id| {
@@ -7829,6 +7830,7 @@ fn adopt_wires(stored: &mut solidcraft_sketch::Sketch, solved: &solidcraft_sketc
             w.fit.clone_from(&s.fit);
             w.pts.clone_from(&s.pts);
             w.arc = s.arc;
+            w.handles.clone_from(&s.handles);
         }
     }
     if stored.wire_constraints.len() == solved.wire_constraints.len()
@@ -14333,7 +14335,7 @@ impl Model {
                         || stored.groups != s.sketch.groups
                         // 3D dimensions and 3D points placed by expressions (#10608).
                         || stored.wire_constraints != s.sketch.wire_constraints
-                        || stored.wires.iter().zip(&s.sketch.wires).any(|(a, b)| a.link.is_none() && a.id == b.id && a.fit != b.fit)
+                        || stored.wires.iter().zip(&s.sketch.wires).any(|(a, b)| a.link.is_none() && a.id == b.id && (a.fit != b.fit || a.handles != b.handles))
                         || s.sketch.texts_follow_other_values(stored)
                         || s.sketch.points.iter().zip(&stored.points).any(|(p, q)| p.link.is_some() && p.id == q.id && p.pos != q.pos)
                 })
@@ -30278,8 +30280,20 @@ fn sweep_readers(doc: &Document, profile: u64, path: &[crate::PathEntry], path_s
     owners
 }
 
+/// Refuse a tangent handle of a 3D spline by name: it is reference geometry, no feature's curve.
+pub(crate) fn no_tangent_handle(w: &solidcraft_sketch::Wire) -> Result<()> {
+    match &w.handle_of {
+        Some(of) => Err(DocError::Invalid(format!(
+            "`{}` is a tangent handle of the 3D spline `{}`, not a curve to build with: pick the spline",
+            w.id, of.wire
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// One 3D sketch curve as a path's piece, as drawn (see [`path_points`]).
 pub(crate) fn wire_piece(wire: &solidcraft_sketch::Wire) -> Result<kernel::PointPiece> {
+    no_tangent_handle(wire)?;
     use solidcraft_kernel::api::record::brep::{Curve, Frame};
     Ok(match wire {
         // A drawn 3D arc is its circle, from its start counter-clockwise about its normal (its
@@ -30292,9 +30306,9 @@ pub(crate) fn wire_piece(wire: &solidcraft_sketch::Wire) -> Result<kernel::Point
             kernel::PointPiece::Spans(kernel::curve_path(&circle, [0.0, solidcraft_sketch::arc_sweep(arc)])?)
         }
         // A drawn control point spline is its B-spline, as its Bézier spans (a spline through its
-        // control points is another curve).
-        w if w.control.is_some() => {
-            let c = w.control_curve().ok_or_else(|| DocError::Invalid(format!("3D control point spline `{}` has no curve", w.id)))?;
+        // control points is another curve), and so is a spline with tangent handles.
+        w if w.is_shaped() => {
+            let c = w.shaped_curve().ok_or_else(|| DocError::Invalid(format!("3D spline `{}` has no curve", w.id)))?;
             kernel::PointPiece::Spans(kernel::curve_path(&c.curve, c.interval)?)
         }
         w if w.fit.len() >= 3 => kernel::PointPiece::Spline { fit: w.fit.clone(), reversed: false },

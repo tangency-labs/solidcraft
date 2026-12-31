@@ -20,6 +20,9 @@
 //! which leaves it leaving each end straight towards the next fit point. A spline of more than
 //! three points whose last point is its first (within 1e-9) is closed: its neighbours wrap round,
 //! so it is as smooth where it closes as anywhere else.
+//!
+//! A spline can also carry tangent handles, one per fit point, that turn and stretch its derivative
+//! there ([`tangent_handles`], [`handled_beziers`]); its knots stay as above.
 
 use crate::prelude::*;
 use cad_values::Vec3;
@@ -111,4 +114,122 @@ pub fn beziers(fit: &[Vec3]) -> Option<Vec<[Vec3; 4]>> {
         })
         .collect();
     out.iter().flatten().all(|p| p.is_finite()).then_some(out)
+}
+
+/// How far each fit point's tangent handle reaches per unit of the curve's derivative there: a
+/// third of the mean of the knot intervals on either side of it (of the one interval at an open
+/// spline's end), so a handle is as long as its span's own control offset where the intervals are
+/// equal, and scaling points and handles alike scales the curve alike.
+fn handle_units(knots: &[f64], closing: bool) -> Vec<f64> {
+    let n = knots.len();
+    let count = if closing { n } else { n + 1 };
+    (0..count)
+        .map(|i| {
+            let after = knots.get(i).copied();
+            let before = if i > 0 {
+                knots.get(i - 1).copied()
+            } else if closing {
+                knots.last().copied()
+            } else {
+                None
+            };
+            match (before, after) {
+                (Some(a), Some(b)) => (a + b) / 6.0,
+                (Some(a), None) | (None, Some(a)) => a / 3.0,
+                (None, None) => 1.0,
+            }
+        })
+        .collect()
+}
+
+/// The end of the tangent handle at each fit point of the spline through `fit` (three or more
+/// points), where [`handled_beziers`] gives the spline back as it is. A handle runs from its point
+/// on along the curve; the one at the last point of an open spline runs back into it. A closed
+/// spline has no handle for its last point, which is its first. Where the curve stands still at a
+/// point its handle is a hair long, towards the next point. `None` for fewer points and for a
+/// spline that is not finite.
+pub fn tangent_handles(fit: &[Vec3]) -> Option<Vec<Vec3>> {
+    let pieces = beziers(fit).filter(|p| !p.is_empty())?;
+    let knots: Vec<f64> = spans(fit).iter().map(|s| s.t[2] - s.t[1]).collect();
+    let units = handle_units(&knots, is_closed(fit));
+    let mut out = Vec::with_capacity(units.len());
+    for (i, unit) in units.iter().enumerate() {
+        let (at, arm) = match (pieces.get(i), knots.get(i)) {
+            (Some(p), Some(h)) => (p[0], (p[1] - p[0]) * (unit / h * 3.0)),
+            _ => {
+                let (p, h) = (pieces.last()?, knots.last()?);
+                (p[3], (p[2] - p[3]) * (unit / h * 3.0))
+            }
+        };
+        let end = at + arm;
+        let end = if end.dist(at) > 1e-9 {
+            end
+        } else {
+            let next = if i + 1 < fit.len() { *fit.get(i + 1)? } else { *fit.get(i.checked_sub(1)?)? };
+            at + (next - at) * (1e-6 / next.dist(at).max(1e-9))
+        };
+        out.push(end);
+    }
+    out.iter().all(|p| p.is_finite()).then_some(out)
+}
+
+/// The spline through `fit` (three or more points) that leaves each of them along its tangent
+/// handle, whose end `handles` gives ([`tangent_handles`]), as one cubic Bézier per span with the
+/// knot intervals of [`beziers`]: the spans on either side of a fit point share its derivative, so
+/// the spline is C1 however the handles are turned. One handle fewer than points closes the
+/// spline smoothly: its last point takes the first one's. `None` for another count, and for a
+/// spline that does not come out finite.
+pub fn handled_beziers(fit: &[Vec3], handles: &[Vec3]) -> Option<Vec<[Vec3; 4]>> {
+    let closing = handles.len() + 1 == fit.len();
+    if fit.len() < 3 || !(closing || handles.len() == fit.len()) {
+        return None;
+    }
+    let knots: Vec<f64> = spans(fit).iter().map(|s| s.t[2] - s.t[1]).collect();
+    let units = handle_units(&knots, closing);
+    let last = fit.len() - 1;
+    // The derivative at each fit point, over three.
+    let thirds: Vec<Vec3> = handles
+        .iter()
+        .zip(fit)
+        .zip(&units)
+        .enumerate()
+        .map(|(i, ((handle, at), unit))| if i == last { (*at - *handle) * (1.0 / (3.0 * unit)) } else { (*handle - *at) * (1.0 / (3.0 * unit)) })
+        .collect();
+    let mut out = Vec::with_capacity(last);
+    for (i, h) in knots.iter().enumerate() {
+        let (a, b) = (*fit.get(i)?, *fit.get(i + 1)?);
+        let (leaves, arrives) = (*thirds.get(i)?, *thirds.get(i + 1).or(thirds.first())?);
+        out.push([a, a + leaves * *h, b - arrives * *h, b]);
+    }
+    out.iter().flatten().all(|p| p.is_finite()).then_some(out)
+}
+
+/// The polyline of the spline's cubic `pieces` ([`handled_beziers`]): the first point, then
+/// [`SPAN_SAMPLES`] points per span, the last of each on its fit point.
+pub fn piece_samples(pieces: &[[Vec3; 4]]) -> Vec<Vec3> {
+    let mut out: Vec<Vec3> = pieces.first().map(|p| p[0]).into_iter().collect();
+    for [a, b, c, d] in pieces {
+        for s in 1..SPAN_SAMPLES {
+            let t = s as f64 / SPAN_SAMPLES as f64;
+            let u = 1.0 - t;
+            out.push(*a * (u * u * u) + *b * (3.0 * u * u * t) + *c * (3.0 * u * t * t) + *d * (t * t * t));
+        }
+        out.push(*d);
+    }
+    out
+}
+
+/// The spline's cubic pieces ([`beziers`], [`handled_beziers`]) through `fit` as the control
+/// points and knots of the one cubic B-spline they make: three knots at each joint, and each
+/// span's knot interval between them. `None` for no pieces.
+pub fn joined(pieces: &[[Vec3; 4]]) -> Option<(Vec<Vec3>, Vec<f64>)> {
+    let mut points = vec![pieces.first()?[0]];
+    let mut u = 0.0;
+    let mut knots = vec![u; 4];
+    for (i, piece) in pieces.iter().enumerate() {
+        points.extend(&piece[1..]);
+        u += piece[0].dist(piece[3]).sqrt().max(1e-9);
+        knots.extend(std::iter::repeat_n(u, if i + 1 == pieces.len() { 4 } else { 3 }));
+    }
+    Some((points, knots))
 }

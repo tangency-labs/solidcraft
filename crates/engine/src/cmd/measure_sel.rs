@@ -348,11 +348,11 @@ fn sketch_curve(ss: &solidcraft_doc::SolvedSketch, id: &str, measure: bool) -> O
     Some(Item { geo: Geo::Points(pts), dir, json, shape, slot: None, exact, on_mesh: OnMesh::default() })
 }
 
-/// 3D curve `w` itself, as its exact spans where it has them: a control point spline's B-spline,
-/// a fit point spline's spans, a linked curve held exactly. `None` for a curve known only as
-/// points (its polyline is then the curve).
+/// 3D curve `w` itself, as its exact spans where it has them: a control point spline's B-spline
+/// or that of a spline with tangent handles, a fit point spline's spans, a linked curve held
+/// exactly. `None` for a curve known only as points (its polyline is then the curve).
 fn wire_spans(w: &solidcraft_sketch::Wire) -> Option<Vec<PathSeg>> {
-    if let Some(c) = w.control_curve() {
+    if let Some(c) = w.shaped_curve() {
         solidcraft_kernel::curve_path(&c.curve, c.interval).ok()
     } else if w.fit.len() >= 3 {
         solidcraft_kernel::piece_spans(&solidcraft_kernel::PointPiece::Spline { fit: w.fit.clone(), reversed: false }).ok()?

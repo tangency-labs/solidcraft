@@ -25,6 +25,7 @@ use crate::model::{CEILING_CONSTRAINTS, Result, Sketch, SketchError, in_range3};
 use crate::sparse::{Normal, Pattern, Slots};
 use crate::union_find::{find, union};
 use crate::wire::{Wire, arc_from_3_points, arc_polyline};
+use crate::wire_handles::{PointName, point_name};
 
 #[path = "wire_dual.rs"]
 mod dual;
@@ -925,6 +926,7 @@ enum Pt {
 }
 
 /// What a solver block constrains: a user-facing 3D constraint or an internal gauge.
+#[derive(Clone, Copy)]
 enum BlockKind<'a> {
     Constraint(&'a WireConstraintKind),
     /// Keeps a fillet arc's middle point centered on the chord bisector so it cannot slide
@@ -970,7 +972,7 @@ struct Block<'a> {
     vars: Vec<usize>,
 }
 
-impl Block<'_> {
+impl<'b> Block<'b> {
     #[cfg_attr(not(test), allow(dead_code))]
     fn new<'a>(id: &'a str, kind: &'a WireConstraintKind, pts: Vec<Pt>) -> Block<'a> {
         Self::with_kind(Some(id), BlockKind::Constraint(kind), pts)
@@ -986,6 +988,15 @@ impl Block<'_> {
             }
         }
         Block { id, kind, pts, vars }
+    }
+
+    /// The same constraint with the unknowns `stays` held where they are in `x`.
+    fn staying(&self, stays: &HashSet<usize>, x: &[f64]) -> Block<'b> {
+        let pts = self.pts.iter().map(|p| match p {
+            Pt::Var(v) if stays.contains(v) => Pt::At(Self::at(x, *v)),
+            p => *p,
+        });
+        Self::with_kind(self.id, self.kind, pts.collect())
     }
 
     fn at(x: &[f64], v: usize) -> Vec3 {
@@ -1045,6 +1056,14 @@ impl Sketch {
     /// arc's middle point), `<wire>.<n>` (fit point n), or a 3D point's own id. `@` works
     /// like `.` (`<wire>@<n>`, the notation `sketch.move` documents, #31004).
     pub fn wire_point(&self, r: &str) -> Option<WirePoint> {
+        let point = self.named_wire_point(r)?;
+        // A tangent handle starts at its spline's fit point: one point, by the spline's name.
+        Some(self.handle_start(&point).unwrap_or(point))
+    }
+
+    /// The point of [`Sketch::wire_point`] by the name of the curve the reference names: the start
+    /// of a tangent handle stays the line's own.
+    fn named_wire_point(&self, r: &str) -> Option<WirePoint> {
         if let Some(w) = self.drawn_wire(r).filter(|w| w.fit.len() == 1) {
             return Some(WirePoint { wire: w.id.clone(), index: 0 });
         }
@@ -1387,7 +1406,7 @@ impl Sketch {
     /// 3D Tangent. Returns `None` if `r` names an interior point (like `.through`) or a lone
     /// 3D point.
     fn parse_tangent_ref(&self, r: &str) -> Option<(String, Option<usize>)> {
-        if let Some(wp) = self.wire_point(r) {
+        if let Some(wp) = self.named_wire_point(r) {
             let w = self.drawn_wire(&wp.wire)?;
             let last = w.fit.len().checked_sub(1)?;
             if last == 0 {
@@ -1685,7 +1704,7 @@ impl Sketch {
         let ends: Vec<End> = self
             .wires
             .iter()
-            .filter(|w| w.link.is_none() && !w.fit.is_empty())
+            .filter(|w| w.link.is_none() && !w.fit.is_empty() && w.handle_of.is_none())
             .flat_map(|w| {
                 let last = w.fit.len() - 1;
                 let idx: Vec<usize> = if last == 0 { vec![0] } else { vec![0, last] };
@@ -1776,11 +1795,15 @@ impl Sketch {
 
     /// Whether a fit point is fixed, itself or through the points joined to it.
     pub fn wire_point_fixed(&self, p: &WirePoint) -> bool {
+        // A tangent handle's start and its spline's fit point are one point, by the spline's name.
+        let starts = self.handle_starts();
+        let one = |p| point_name(&starts, p);
+        let p = one(p);
         // The points reached, in walk order.
         let mut joined = vec![p];
         // The index, built the first time the walk goes past the direct scans, and the points it
         // has reached (`joined` as a set).
-        let mut index: Option<(_, _, std::collections::HashSet<&WirePoint>)> = None;
+        let mut index: Option<(_, _, std::collections::HashSet<PointName>)> = None;
         let mut k = 0;
         while let Some(&q) = joined.get(k) {
             k += 1;
@@ -1792,28 +1815,28 @@ impl Sketch {
                     #[cfg(test)]
                     point_fixed_tests::SCANS.with(|n| n.set(n.get() + 1));
                     match &c.kind {
-                        WireConstraintKind::Fix { p, .. } if p == q => return true,
+                        WireConstraintKind::Fix { p, .. } if one(p) == q => return true,
                         // Joined to fixed geometry (an included curve's end, a 2D point).
                         WireConstraintKind::Coincident { a, b }
-                            if (a == q && self.drawn_wire(&b.wire).is_none()) || (b == q && self.drawn_wire(&a.wire).is_none()) =>
+                            if (one(a) == q && self.drawn_wire(&b.wire).is_none()) || (one(b) == q && self.drawn_wire(&a.wire).is_none()) =>
                         {
                             return true;
                         }
-                        WireConstraintKind::Coincident { a, b } if a == q && !joined.contains(&b) => joined.push(b),
-                        WireConstraintKind::Coincident { a, b } if b == q && !joined.contains(&a) => joined.push(a),
+                        WireConstraintKind::Coincident { a, b } if one(a) == q && !joined.contains(&one(b)) => joined.push(one(b)),
+                        WireConstraintKind::Coincident { a, b } if one(b) == q && !joined.contains(&one(a)) => joined.push(one(a)),
                         _ => {}
                     }
                 }
                 continue;
             }
             let (fixed, adj, visited) = index.get_or_insert_with(|| {
-                let (fixed, adj) = self.wire_joins();
+                let (fixed, adj) = self.wire_joins(&starts);
                 (fixed, adj, joined.iter().copied().collect())
             });
-            if fixed.contains(q) {
+            if fixed.contains(&q) {
                 return true;
             }
-            for &n in adj.get(q).into_iter().flatten() {
+            for &n in adj.get(&q).into_iter().flatten() {
                 if visited.insert(n) {
                     joined.push(n);
                 }
@@ -1825,7 +1848,10 @@ impl Sketch {
     /// The 3D constraints read once for a long [`Sketch::wire_point_fixed`] walk: the points
     /// fixed on their own (a `Fix`, or joined to fixed geometry: an included curve's end, a 2D
     /// point) and each point's joined points, in constraint order.
-    fn wire_joins(&self) -> (std::collections::HashSet<&WirePoint>, HashMap<&WirePoint, Vec<&WirePoint>>) {
+    fn wire_joins<'a>(
+        &'a self,
+        starts: &HashMap<&'a str, PointName<'a>>,
+    ) -> (std::collections::HashSet<PointName<'a>>, HashMap<PointName<'a>, Vec<PointName<'a>>>) {
         #[cfg(test)]
         point_fixed_tests::INDEXES.with(|n| n.set(n.get() + 1));
         let drawn: std::collections::HashSet<&str> =
@@ -1836,17 +1862,18 @@ impl Sketch {
             point_fixed_tests::SCANS.with(|n| n.set(n.get() + 1));
             match &c.kind {
                 WireConstraintKind::Fix { p, .. } => {
-                    fixed.insert(p);
+                    fixed.insert(point_name(starts, p));
                 }
                 WireConstraintKind::Coincident { a, b } => {
+                    let (at, bt) = (point_name(starts, a), point_name(starts, b));
                     if !drawn.contains(b.wire.as_str()) {
-                        fixed.insert(a);
+                        fixed.insert(at);
                     }
                     if !drawn.contains(a.wire.as_str()) {
-                        fixed.insert(b);
+                        fixed.insert(bt);
                     }
-                    adj.entry(a).or_default().push(b);
-                    adj.entry(b).or_default().push(a);
+                    adj.entry(at).or_default().push(bt);
+                    adj.entry(bt).or_default().push(at);
                 }
                 _ => {}
             }
@@ -1978,8 +2005,21 @@ impl Sketch {
             first.insert(w.id.clone(), (positions.len(), w.fit.len()));
             positions.extend(&w.fit);
         }
+        let handled = self.handles_before();
+        // A tangent handle starts at its spline's fit point: one point, with one place.
+        let starts: Vec<(usize, usize)> = if handled.is_empty() {
+            Vec::new()
+        } else {
+            let start = |w: &Wire| {
+                let of = w.handle_of.as_ref()?;
+                let (line, _) = first.get(&w.id)?;
+                let (spline, _) = first.get(&of.wire).filter(|(_, n)| of.index < *n)?;
+                Some((*line, spline + of.index))
+            };
+            self.wires.iter().filter_map(start).collect()
+        };
         if self.wire_constraints.iter().all(|c| c.driven) {
-            rep.dof = if count { positions.len().saturating_mul(3) } else { 0 };
+            rep.dof = if count { positions.len().saturating_sub(starts.len()).saturating_mul(3) } else { 0 };
             self.measure_driven();
             return rep;
         }
@@ -2004,6 +2044,9 @@ impl Sketch {
             if let (WireConstraintKind::Coincident { .. }, [Ref::Slot(a), Ref::Slot(b)]) = (k, pts.as_slice()) {
                 union(&mut parent, *a, *b);
             }
+        }
+        for (line, point) in &starts {
+            union(&mut parent, *line, *point);
         }
         let class: Vec<usize> = (0..positions.len()).map(|s| find(&mut parent, s)).collect();
         let held = hold.and_then(slot);
@@ -2213,7 +2256,23 @@ impl Sketch {
             let x0: Vec<f64> = vars.iter().flat_map(|c| xyz(start.get(c).copied().unwrap_or(Vec3::ZERO))).collect();
             let hold_var = held_class.and_then(|c| var_of.get(&c).copied());
             let mut x = Lm::Diverged;
-            if let Some(h) = hold_var {
+            // A constraint on a tangent handle turns the handle where it stands: its spline's
+            // fit point moves only when the handle cannot turn that way alone.
+            let stays: HashSet<usize> = starts
+                .iter()
+                .filter_map(|(line, _)| class.get(*line))
+                .filter(|c| Some(**c) != held_class)
+                .filter_map(|c| var_of.get(c).copied())
+                .collect();
+            if !stays.is_empty() && !blocks.iter().all(|b| b.holds(&x0)) {
+                let staying: Vec<Block> = blocks.iter().map(|b| b.staying(&stays, &x0)).collect();
+                match lm(&staying, n, &x0, hold_var, &mut work) {
+                    Lm::Done(at) if blocks.iter().all(|b| b.holds(&at)) => x = Lm::Done(at),
+                    Lm::OutOfTime => x = Lm::OutOfTime,
+                    _ => {}
+                }
+            }
+            if let Some(h) = hold_var.filter(|_| matches!(x, Lm::Diverged)) {
                 x = lm(&blocks, n, &x0, Some(h), &mut work);
                 if matches!(&x, Lm::Done(x) if !blocks.iter().all(|b| b.holds(x))) {
                     x = Lm::Diverged;
@@ -2324,6 +2383,8 @@ impl Sketch {
                         [a, b, c] => arc_from_3_points(*a, *b, *c).map(|arc| (Some(arc), arc_polyline(&arc, ARC_TOL))),
                         _ => None,
                     },
+                    // Made again once its handles have followed ([`Sketch::follow_solved_handles`]).
+                    None if w.has_or_is_handle() => Some((None, w.pts.clone())),
                     None => w.samples_of(&fit).ok().map(|pts| (None, pts)).or_else(|| {
                         self.is_following_blend(&w.id).then(|| {
                             deferred.push((wi, (*s, *n)));
@@ -2342,7 +2403,10 @@ impl Sketch {
             let (s, n) = match broken {
                 Some(slots) => slots,
                 None => {
-                    let saved = self.wires_before(rebuilt.iter().map(|r| r.0), !deferred.is_empty());
+                    let saved = match handled.is_empty() {
+                        true => self.wires_before(rebuilt.iter().map(|r| r.0), !deferred.is_empty()),
+                        false => self.wires_before(0..self.wires.len(), true),
+                    };
                     for (wi, fit, arc, pts) in rebuilt {
                         if let Some(w) = self.wires.get_mut(wi) {
                             w.fit = fit;
@@ -2350,12 +2414,14 @@ impl Sketch {
                             w.pts = pts;
                         }
                     }
-                    if deferred.is_empty() {
+                    let turned = self.follow_solved_handles(&handled);
+                    if deferred.is_empty() && turned.is_ok() {
                         self.measure_driven();
                         return rep;
                     }
                     self.follow_blends();
-                    let Some(slots) = self.first_unmade(deferred) else {
+                    let unturned = turned.err().and_then(|(wi, _)| first.get(&self.wires.get(wi)?.id).copied());
+                    let Some(slots) = unturned.or_else(|| self.first_unmade(deferred)) else {
                         self.measure_driven();
                         return rep;
                     };

@@ -22,6 +22,8 @@ fn wire(id: &str, pts: &[Vec3]) -> crate::wire::Wire {
         control: None,
         exact: Vec::new(),
         blend: None,
+        handles: Vec::new(),
+        handle_of: None,
     }
 }
 

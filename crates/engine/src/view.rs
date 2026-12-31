@@ -400,7 +400,8 @@ pub fn sketch_bounds(ss: &solidcraft_doc::SolvedSketch) -> Aabb3 {
             b.add(ss.plane.to_world(p));
         }
     }
-    for w in ss.sketch.wires.iter().filter(|w| !w.fit.is_empty() || !ss.sketch.view.hide_projected) {
+    // (a tangent handle of a 3D spline shows only while its spline is selected)
+    for w in ss.sketch.wires.iter().filter(|w| w.handle_of.is_none()).filter(|w| !w.fit.is_empty() || !ss.sketch.view.hide_projected) {
         for p in &w.pts {
             b.add(*p);
         }
@@ -1062,7 +1063,9 @@ fn sketch_lines_in(
     }
     // 3D curves are in world coordinates already.
     let hidden_link = |w: &solidcraft_sketch::Wire| w.link.as_deref().and_then(|l| sk.link(l)).is_some_and(|l| l.hidden);
-    for w in sk.wires.iter().filter(|w| w.ink_diameter.is_none() && (!w.fit.is_empty() || !sk.view.hide_projected) && !hidden_link(w)) {
+    // Tangent handles are drawn only beside their selected spline, as those on the plane are.
+    let handle = |w: &solidcraft_sketch::Wire| w.ink_diameter.is_some() || w.handle_of.is_some();
+    for w in sk.wires.iter().filter(|w| !handle(w) && (!w.fit.is_empty() || !sk.view.hide_projected) && !hidden_link(w)) {
         // Curves drawn in a 3D sketch look like the sketch's own; included ones are references.
         let col = if w.fit.is_empty() {
             p.sketch_projected
