@@ -99,6 +99,15 @@ impl Brep {
         core::check_owned(self.body, level)
     }
 
+    /// [`Brep::check_owned`] that goes on past edges and vertices held too wide for the body's
+    /// tolerance, which otherwise end the check with the rest of the body's faults unsaid.
+    ///
+    /// # Errors
+    /// As [`Brep::check_owned`].
+    pub fn check_owned_past_tolerances(self, level: CheckLevel) -> Result<CheckReport> {
+        core::check_owned_past_tolerances(self.body, level)
+    }
+
     /// [`Brep::check_stitched`] on a body nobody else reads, which it takes: stopped by the token
     /// over this thread's work ([`crate::stop`]) just like [`Brep::check_owned`].
     pub fn check_owned_stitched(self, level: CheckLevel) -> Result<CheckReport> {

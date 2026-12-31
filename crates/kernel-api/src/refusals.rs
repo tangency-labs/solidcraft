@@ -61,7 +61,7 @@ pub struct FailedTest {
     /// The kinds of entity it failed on (`SmVertex`), each once, when the check names them.
     pub owners: Vec<String>,
     /// The edges it failed on, each once, in the order the check first reported them, by the
-    /// index of the edge in the checked body's edge arena (`EdgeId::index`): the check's `[edge N]`.
+    /// edge's place in the checked body's own edge order: the check's `[edge N]`.
     pub edges: Vec<u32>,
     /// How many times it failed.
     pub times: usize,

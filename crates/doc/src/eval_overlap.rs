@@ -1074,6 +1074,174 @@ mod tests {
         });
     }
 
+    /// An imported plate, 40 x 20 x 5 mm, with a slot in its side narrower than the tolerance of
+    /// the slot's edges: SMLib's check finds coincident edges in it.
+    fn plate_with_coincident_edges() -> crate::Document {
+        use cad_values::Vec3;
+        let plate = kernel::box_solid(Vec3::ZERO, Vec3::new(40.0, 20.0, 5.0)).unwrap();
+        let slot = kernel::box_solid(Vec3::new(-1.0, 10.0, 1.0), Vec3::new(4.0, 10.001, 4.0)).unwrap();
+        let cut = kernel::boolean(&plate, &slot, kernel::BoolOp::Cut).unwrap().unwrap();
+        let mut brep = kernel::query::Query::of(&cut).record().clone();
+        let points: Vec<[f64; 3]> = brep.vertices.iter().map(|v| v.point).collect();
+        let on_slot = |v: u32| points[v as usize][0] < 4.0 + 1e-6 && (points[v as usize][1] - 10.0005).abs() < 1e-3;
+        for e in brep.edges.iter_mut().filter(|e| e.vertices.iter().all(|v| on_slot(*v))) {
+            e.tolerance = 2e-3;
+            e.vertices.iter().for_each(|v| brep.vertices[*v as usize].tolerance = 2e-3);
+        }
+        let face_origin = (0..brep.faces.len() as u64).collect();
+        let body = kernel::RecordBody {
+            name: "Plate".into(),
+            path: Vec::new(),
+            instance: None,
+            color: None,
+            paint: None,
+            hidden: false,
+            placement: None,
+            brep: Some(brep),
+            face_origin,
+            mesh: None,
+            copy_of: None,
+            sheet: false,
+            unchecked_faces: Vec::new(),
+        };
+        let node = kernel::StepNode {
+            name: "Plate".into(),
+            occurrence: None,
+            transform: crate::IDENTITY,
+            metadata: Default::default(),
+            bodies: vec![0],
+            items: Vec::new(),
+            left_out: Vec::new(),
+            children: Vec::new(),
+        };
+        let mut records = kernel::ImportRecords::new(vec![body], vec![node], Vec::new(), String::new());
+        records.native = true;
+        let records = Some(kernel::SharedRecords::new(records));
+        let mut doc = crate::Document::new("plate with coincident edges");
+        let kind = crate::FeatureKind::Import {
+            file: "plate.step".into(),
+            step: "".into(),
+            components: Vec::new(),
+            skip: Vec::new(),
+            records,
+            body_index: None,
+        };
+        doc.add_feature(kind, Some("Plate")).unwrap();
+        doc
+    }
+
+    /// #17689: a cut away from the coincident edges an imported plate came in with is taken, and
+    /// the feature says what was left as it came in, the same whether the check ran in line or
+    /// beside the evaluation, and once however often the model is evaluated.
+    #[test]
+    fn a_cut_away_from_an_imported_fault_is_taken_and_says_so() {
+        use super::super::Model;
+        let mut doc = plate_with_coincident_edges();
+        let kind = |corner| crate::FeatureKind::Box {
+            corner: crate::point_expr(corner),
+            length: "10".into(),
+            width: "10".into(),
+            height: "10".into(),
+            operation: crate::Operation::Cut,
+            centred: false,
+            turn: None,
+        };
+        let whole = 4000.0 - 4.0 * 0.001 * 3.0;
+        let cut = doc.add_feature(kind(cad_values::Vec3::new(35.0, 15.0, -2.0)), Some("Cut")).unwrap();
+        for background in [false, true] {
+            let mut m = Model::new();
+            m.set_validation(kernel::Validation::EachFeature);
+            m.set_background_checks(background);
+            m.evaluate(&doc);
+            assert!(!m.settle_feature_checks(true), "background {background}: {:?}", m.result(cut).unwrap().error);
+            for _ in 0..2 {
+                let r = m.result(cut).unwrap();
+                assert_eq!(r.error, None, "background {background}");
+                let warning = r.warning.as_deref().unwrap_or_default();
+                assert_eq!(warning.matches("the part came in with faults").count(), 1, "background {background}: {warning}");
+                assert!(warning.contains(" near ("), "{warning}");
+                let volume = kernel::measure(&m.state().bodies[0].body).unwrap().volume;
+                assert!((volume - (whole - 5.0 * 5.0 * 5.0)).abs() < 1e-6, "{volume}");
+                m.evaluate(&doc);
+                m.settle_feature_checks(true);
+            }
+        }
+        // A cut that parts the plate: the piece with the slot is told of, and both are there.
+        let crate::FeatureKind::Box { corner, length, width, height, .. } = &mut doc.feature_mut(cut).unwrap().kind else { panic!("a box") };
+        *corner = crate::point_expr(cad_values::Vec3::new(20.0, -5.0, -5.0));
+        (*length, *width, *height) = ("5".into(), "30".into(), "20".into());
+        let mut m = Model::new();
+        m.set_validation(kernel::Validation::EachFeature);
+        m.evaluate(&doc);
+        assert!(!m.settle_feature_checks(true), "{:?}", m.result(cut).unwrap().error);
+        let r = m.result(cut).unwrap();
+        assert_eq!(r.error, None);
+        assert_eq!(r.warning.as_deref().unwrap_or_default().matches("the part came in with faults").count(), 1, "{:?}", r.warning);
+        let volume: f64 = m.state().bodies.iter().map(|b| kernel::measure(&b.body).unwrap().volume).sum();
+        assert!(m.state().bodies.len() == 2 && (volume - (whole - 5.0 * 20.0 * 5.0)).abs() < 1e-6, "{volume}");
+        // A cut that trims a face with those edges is refused as before.
+        doc.feature_mut(cut).unwrap().kind = kind(cad_values::Vec3::new(-5.0, 14.0, -2.0));
+        let mut m = Model::new();
+        m.evaluate(&doc);
+        assert!(m.result(cut).unwrap().error.is_some());
+    }
+
+    /// #17689: Split Body by a plane away from the coincident edges an imported plate came in with
+    /// gives both pieces, which sum to it, and says what was left as it came in; through a face
+    /// that holds them it is refused as before.
+    #[test]
+    fn a_plane_split_away_from_an_imported_fault_is_taken_and_says_so() {
+        use super::super::Model;
+        let mut doc = plate_with_coincident_edges();
+        let kind = |origin, x, y| crate::FeatureKind::Split {
+            body: "Plate".into(),
+            plane: crate::PlaneRef::Custom { plane: cad_values::Plane { origin, x, y } },
+            keep_name_at: None,
+            plane_trim: None,
+            tool: None,
+            tool_plane: false,
+            tool_sheet: Default::default(),
+            tool_faces: Vec::new(),
+            tool_bodies: Vec::new(),
+            tool_body_features: Vec::new(),
+            sketch: None,
+            line: None,
+            curves: Vec::new(),
+            extend: true,
+            whole_curves: false,
+            passed_by_once: true,
+        };
+        let whole = 4000.0 - 4.0 * 0.001 * 3.0;
+        let (at, y, z) = (cad_values::Vec3::new(24.0, 0.0, 0.0), cad_values::Vec3::Y, cad_values::Vec3::Z);
+        let split = doc.add_feature(kind(at, y, z), Some("Split")).unwrap();
+        // Square to the plate's length, turned round, and slanted.
+        let slanted = cad_values::Vec3::new(-0.6, 0.8, 0.0);
+        for (x, y, first) in [(y, z, Some(1600.0)), (z, y, Some(1600.0)), (slanted, z, None)] {
+            doc.feature_mut(split).unwrap().kind = kind(at, x, y);
+            for mode in [kernel::Validation::EachFeature, kernel::Validation::EachStep] {
+                let mut m = Model::new();
+                m.set_validation(mode);
+                m.evaluate(&doc);
+                m.settle_feature_checks(true);
+                let r = m.result(split).unwrap();
+                assert_eq!(r.error, None, "{mode:?} {x:?}");
+                let warning = r.warning.as_deref().unwrap_or_default();
+                assert_eq!(warning.matches("the part came in with faults").count(), 1, "{mode:?}: {warning}");
+                let volumes: Vec<f64> = m.state().bodies.iter().map(|b| kernel::measure(&b.body).unwrap().volume).collect();
+                assert_eq!(volumes.len(), 2, "{mode:?}");
+                assert!((volumes.iter().sum::<f64>() - whole).abs() < 1e-6, "{mode:?} {x:?}: {volumes:?}");
+                assert!(first.is_none_or(|first| volumes.iter().any(|v| (v - first).abs() < 1e-6)), "{mode:?} {x:?}: {volumes:?}");
+            }
+        }
+        // Along the plate, across the end face the slot opens in.
+        doc.feature_mut(split).unwrap().kind = kind(cad_values::Vec3::new(0.0, 15.0, 0.0), z, cad_values::Vec3::X);
+        let mut m = Model::new();
+        m.set_validation(kernel::Validation::EachFeature);
+        m.evaluate(&doc);
+        m.settle_feature_checks(true);
+        assert!(m.result(split).unwrap().error.is_some());
+    }
+
     /// A fast refusal must rebuild the cut exactly once at certified rigor. The
     /// rejected boolean must not satisfy that retry from the target's recipe cache.
     #[test]

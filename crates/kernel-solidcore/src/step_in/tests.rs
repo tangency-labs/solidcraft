@@ -17411,3 +17411,64 @@ fn a_shallow_cone_stays_a_cone_whatever_accuracy_its_file_states() {
         }
     }
 }
+
+/// The volume of `pipe_spline_bore_without_a_seam.step`: a wall of radius 12 and length 40 around
+/// a bore whose rows are circles of four cubic pieces, of radius r(t) = 6 - 3t + 3t² at z = 40t.
+/// (A cubic piece with its middle points k off its ends covers (1 + 1.2k - 0.3k²)/2 of r².)
+fn pipe_with_a_spline_bore_volume() -> f64 {
+    let k = 0.552_284_749_830_793_6;
+    let of_unit = 2.0 * (1.0 + 1.2 * k - 0.3 * k * k);
+    40.0 * (144.0 * std::f64::consts::PI - of_unit * 30.3)
+}
+
+/// What came of `op`, kept as a design keeps it under `mode`.
+fn kept_under(mode: crate::Validation, op: impl FnOnce() -> Result<Vec<Body>>) -> Result<Vec<Body>> {
+    let (made, deferred) = crate::validating(mode, op);
+    let made = made?;
+    if deferred {
+        made.iter().try_for_each(crate::check_kept)?;
+    }
+    Ok(made)
+}
+
+/// A pipe whose bore is one closed, non-periodic B-spline face written with two loops and no seam
+/// comes in with the seam put in, and is cut through that face, joined on both sides of it and
+/// split across and along it, with the volumes these leave.
+#[test]
+fn a_pipe_with_a_spline_bore_without_a_seam_is_cut_joined_and_split() {
+    use crate::Validation::{EachFeature, EachStep};
+    let imported = step_import(include_str!("../../../../tests/step-regressions/pipe_spline_bore_without_a_seam.step")).unwrap();
+    let [came] = imported.bodies.as_slice() else { panic!("{} bodies: {:?}", imported.bodies.len(), imported.warnings) };
+    assert!(came.closed && came.refused.is_none(), "{:?} {:?}", came.refused, imported.warnings);
+    let pipe = &came.body;
+    let volume = |b: &Body| measure(b).unwrap().volume;
+    let whole = volume(pipe);
+    assert!((whole - pipe_with_a_spline_bore_volume()).abs() < 1e-6, "{whole}");
+    assert!(crate::validation::failing_check(pipe).unwrap().into_failure().is_none());
+    let c = |x: f64, y: f64| Vec3::new(20.0 + x, 20.0 + y, 20.0);
+    // Through the wall and the bore's face, over its seam and a quarter turn from it, and into the
+    // wall alone.
+    let tools = [(Vec3::X, 0.0, 18.0), (Vec3::Y, 0.0, 18.0), (Vec3::X, 8.0, 10.0)]
+        .map(|(dir, from, long)| (cylinder(c(from * dir.x, from * dir.y), dir, 2.0, long).unwrap(), 4.0 * std::f64::consts::PI * long));
+    let plane = |z: f64, x: Vec3, y: Vec3| Plane { origin: Vec3::new(20.0, 20.0, z), x, y };
+    let planes = [plane(15.0, Vec3::X, Vec3::Y), plane(0.0, Vec3::Y, Vec3::Z), plane(0.0, Vec3::X, Vec3::Z)];
+    for mode in [EachFeature, EachStep] {
+        for (i, (tool, own)) in tools.iter().enumerate() {
+            let made = |op| {
+                let made = kept_under(mode, || Ok(boolean(pipe, tool, op)?.into_iter().collect()));
+                volume(&made.unwrap_or_else(|e| panic!("{mode:?} tool {i} {op:?}: {e}"))[0])
+            };
+            let common = made(BoolOp::Intersect);
+            assert!(common > 40.0 && common < own - 60.0, "{mode:?} tool {i}: {common} of {own}");
+            assert!((made(BoolOp::Cut) - (whole - common)).abs() < 1e-6, "{mode:?} tool {i}");
+            assert!((made(BoolOp::Union) - (whole + own - common)).abs() < 1e-6, "{mode:?} tool {i}");
+        }
+        for (i, plane) in planes.iter().enumerate() {
+            let pieces = kept_under(mode, || crate::split_body(pipe, &crate::SplitTool::Plane(*plane)));
+            let volumes: Vec<f64> = pieces.unwrap_or_else(|e| panic!("{mode:?} plane {i}: {e}")).iter().map(volume).collect();
+            assert_eq!(volumes.len(), 2, "{mode:?} plane {i}");
+            assert!((volumes.iter().sum::<f64>() - whole).abs() < 1e-6, "{mode:?} plane {i}: {volumes:?} of {whole}");
+            assert!(i == 0 || (volumes[0] - volumes[1]).abs() < 1e-6, "{mode:?} plane {i}: {volumes:?}");
+        }
+    }
+}

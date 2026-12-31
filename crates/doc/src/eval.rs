@@ -13695,7 +13695,8 @@ impl Model {
                     self.retried = Some(made);
                     self.feature_refusal_owed = true;
                 }
-                overlap::Outcome::Passed => {}
+                // The checks that left a part's own faults alone said so on the bodies they judged.
+                overlap::Outcome::Passed => self.note_left_alone(),
             }
         }
         self.feature_refusal_owed
@@ -16024,6 +16025,7 @@ impl Model {
         self.component_keys = component_keys;
         note_loose_letters(doc, &mut out);
         self.results = out;
+        self.note_left_alone();
         self.settle_cavity_notes();
         if self.stamped_records.as_ref() != Some(&doc.body_components) {
             self.stamped_records = Some(doc.body_components.clone());
@@ -18535,6 +18537,30 @@ fn voids_added(was: &ModelState, now: &ModelBody) -> Vec<std::collections::BTree
 }
 
 impl Model {
+    /// Says in the warning of each feature whose step left a part's own faults as they came in
+    /// ([`kernel::left_alone_note`]) how many there are and where. The check that finds this may
+    /// end after the feature's result is given, so it is read from the feature's bodies once the
+    /// checks are settled, wherever they ran. A note the warning has already is not said again.
+    pub(crate) fn note_left_alone(&mut self) {
+        for r in &mut self.results {
+            if r.error.is_some() || r.skipped || r.stale || r.unkept {
+                continue;
+            }
+            for name in r.state.feature_body_names(r.id) {
+                let Some(b) = r.state.bodies.iter().find(|b| b.name == name) else { continue };
+                let Some(note) = kernel::left_alone_note(&b.body) else { continue };
+                let note = format!("{name}: {note}");
+                let has = |w: &Option<String>| w.as_deref().is_some_and(|w| w.contains(&note));
+                if !has(&r.warning) {
+                    append_warning(&mut r.warning, note.clone());
+                }
+                if r.unsettled_warning.is_some() && !has(&r.unsettled_warning) {
+                    append_warning(&mut r.unsettled_warning, note);
+                }
+            }
+        }
+    }
+
     /// Leaves out of each cut's warning the closed cavities that are closed no more in the model as
     /// it is now, because a later feature opened, filled or removed them (#39695). A cavity is
     /// followed by the names of its faces, so another one still closed in the same body keeps its

@@ -259,12 +259,25 @@ pub(crate) fn check_owned(body: Body, level: CheckLevel) -> Result<CheckReport> 
 /// [`check_owned`] holding the tolerance pass to `scope` ([`ValidityScope::Stitched`] for a
 /// pending stitch check that can still be cancelled by the work's stop token).
 pub(crate) fn check_owned_scoped(body: Body, level: CheckLevel, scope: ValidityScope) -> Result<CheckReport> {
+    checked_owned(level, |lv| body.check_scoped_taken(lv, scope))
+}
+
+/// [`check_owned`] that goes on past edges and vertices held too wide for the body's tolerance
+/// ([`Body::check_past_tolerances_taken`]).
+pub(crate) fn check_owned_past_tolerances(body: Body, level: CheckLevel) -> Result<CheckReport> {
+    checked_owned(level, |lv| body.check_past_tolerances_taken(lv))
+}
+
+fn checked_owned(
+    level: CheckLevel,
+    check: impl FnOnce(solidcore_ops::check::CheckLevel) -> solidcore_ops::Result<solidcore_ops::check::CheckReport>,
+) -> Result<CheckReport> {
     let lv = match level {
         CheckLevel::Basic => solidcore_ops::check::CheckLevel::Basic,
         CheckLevel::Geometry => solidcore_ops::check::CheckLevel::Geometry,
         CheckLevel::All => solidcore_ops::check::CheckLevel::All,
     };
-    let c = ops_once("check", &[], refused, || body.check_scoped_taken(lv, scope))?;
+    let c = ops_once("check", &[], refused, || check(lv))?;
     Ok(CheckReport { failures: c.failures, text: c.text })
 }
 

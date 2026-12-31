@@ -1335,6 +1335,11 @@ pub(crate) fn brought_back(name: &str, body: &Body, ob: &solidcraft_smlib::histo
     if !check.is_valid() {
         return Err(failed(name, format!("SMLib's check refuses the result: {check}")));
     }
+    decoded(name, body, ob, r)
+}
+
+/// [`brought_back`] without the check.
+fn decoded(name: &str, body: &Body, ob: &solidcraft_smlib::history::Order, r: &solidcraft_smlib::Brep) -> Result<(Body, History)> {
     let (out, or) = crate::native::body_from_smlib_ordered(r)?;
     let or = or.ok_or_else(|| failed(name, "the result's record is numbered unlike SMLib's body"))?;
     let h = r.history().map_err(|e| failed(name, e))?.history(std::slice::from_ref(ob), &or).map_err(|e| failed(name, e))?;
@@ -2021,7 +2026,9 @@ const SPLIT_BODY: &str = "split body";
 /// `body` cut in two by `cut` (SMLib's slice of its tagged copy, giving the parts behind and in
 /// front of the tool's surface), the parts in the tool's order of sides (`flip`: the tool's side
 /// is its surface's back), each solid of a part its own body. The body whole where the tool
-/// cuts nothing.
+/// cuts nothing. A part that fails SMLib's check is taken only where every fault of it is one the
+/// body came in with, away from the cut, and the parts fill the body
+/// ([`crate::untouched_faults::left_alone`]).
 fn sliced(
     body: &Body,
     flip: bool,
@@ -2034,9 +2041,12 @@ fn sliced(
         let Some((back, front)) = cut(&sb).map_err(|e| failed(SPLIT_BODY, e))? else { return Ok(vec![whole()]) };
         // SMLib's sides are the surface's; the tool's are the face's.
         let sides = if flip { [front, back] } else { [back, front] };
-        let (mut parts, mut cut) = (Vec::new(), false);
+        // A body known to fail its check has a side that does: only its parts are checked.
+        let faulty = crate::validation::known_now(body).is_some_and(|c| !c.is_valid());
+        let (mut parts, mut cut, mut sound) = (Vec::new(), false, !faulty);
         for side in &sides {
-            let (part, h) = brought_back(SPLIT_BODY, body, &ob, side)?;
+            sound = sound && side.check(solidcraft_smlib::CheckLevel::All).map_err(|e| failed(SPLIT_BODY, e))?.is_valid();
+            let (part, h) = decoded(SPLIT_BODY, body, &ob, side)?;
             // The section comes from no face of the body.
             cut |= h.faces.iter().any(|f| f.origins.is_empty());
             let part = part.with_checked_history(Some(h), &counts);
@@ -2050,8 +2060,31 @@ fn sliced(
                 parts.push(lump.with_checked_history(h, &counts));
             }
         }
-        Ok(if cut { parts } else { vec![whole()] })
+        if !cut {
+            return Ok(vec![whole()]);
+        }
+        if !sound {
+            parts_kept(body, &parts)?;
+        }
+        Ok(parts)
     })
+}
+
+/// Checks each of `parts`, all that `body` was cut into.
+///
+/// # Errors
+/// A part with a fault that the body did not come in with, or that the cut may have touched.
+fn parts_kept(body: &Body, parts: &[Body]) -> Result<()> {
+    use crate::validation::{DecodedCheck, Judged, check_imported, operand_check};
+    for part in parts {
+        let DecodedCheck::Refused(detail) = check_imported(SPLIT_BODY, part)? else { continue };
+        let checks = [operand_check(Judged::Body(body), &detail)];
+        if !crate::untouched_faults::left_alone(part, &detail, &checks, &[body], crate::untouched_faults::Did::Cut(parts)) {
+            let placed = crate::untouched_faults::placed(part, &detail);
+            return Err(failed(SPLIT_BODY, format!("SMLib's check refuses the result: {placed}")));
+        }
+    }
+    Ok(())
 }
 
 /// The faces of the surface body `sheet` joined to its face `face` tangentially, through edges

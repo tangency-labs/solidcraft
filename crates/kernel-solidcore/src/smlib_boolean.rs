@@ -21,6 +21,7 @@ mod smlib {
         body_from_smlib_ordered, smlib_operand_ordered, smlib_operand_to_consume, smlib_screw_cut_operand, smlib_shared_operand_ordered,
     };
     use crate::ops::BoolOp;
+    use crate::untouched_faults::Did;
     use crate::validation::Step;
     use crate::{KernelError, Result, record};
     use solidcore_record::Vec3;
@@ -177,7 +178,7 @@ mod smlib {
         let contacts = |turn| {
             solidcore_ops::session::settling_splits_held(
                 || boolean_as_read(a, b, op, turn),
-                |r| stands(r.as_ref().map(Option::as_ref)) && !lost(r),
+                |r| stands(r.as_ref().map(Option::as_ref), &[a, b]) && !lost(r),
                 |r| whole(r.as_ref().ok().and_then(Option::as_ref), a),
                 |r, dips| refuted(a, b, op, r.as_ref().ok()?.as_ref(), dips, 0.0).map(Err),
                 |r, dips| r.as_ref().is_ok_and(|made| shown_right(a, b, op, made.as_ref(), dips)),
@@ -499,7 +500,7 @@ mod smlib {
         match r {
             Ok(Some(body)) => {
                 let kept = crate::validation::step() != Step::Defer
-                    || crate::validation::would_keep("SMLib boolean", body, operands).unwrap_or_else(|e| stopped(&e));
+                    || crate::validation::would_keep(crate::validation::BOOLEAN, body, operands).unwrap_or_else(|e| stopped(&e));
                 kept && measures(body)
             }
             Ok(None) => true,
@@ -540,14 +541,15 @@ mod smlib {
 
     /// Whether the answer of a boolean stands, asked where a contact in it was in doubt: a body
     /// the full check accepts, an empty result, or stopped work. A step that leaves its check to
-    /// the end of the feature is checked here, while the operation can still be done another way.
-    fn stands(r: std::result::Result<Option<&Body>, &KernelError>) -> bool {
+    /// the end of the feature is checked here, while the operation can still be done another way:
+    /// one that fails the check only where `operands` came in so, away from what it did, stands
+    /// too, as another way cannot mend them.
+    fn stands(r: std::result::Result<Option<&Body>, &KernelError>, operands: &[&Body]) -> bool {
         match r {
             // (at [`Step::Check`] the operation has checked its result already)
-            Ok(Some(body)) if crate::validation::step() == Step::Defer => match crate::validation::check_decoded("SMLib boolean", body.record()) {
-                Ok(check) => matches!(check, crate::validation::DecodedCheck::Valid),
-                Err(e) => stopped(&e),
-            },
+            Ok(Some(body)) if crate::validation::step() == Step::Defer => {
+                crate::validation::boolean_did_no_wrong(body, operands).unwrap_or_else(|e| stopped(&e))
+            }
             Ok(_) => true,
             Err(e) => stopped(e),
         }
@@ -568,7 +570,7 @@ mod smlib {
         }
         solidcore_ops::session::settling_short_lines_that_join(
             || boolean_once(a, b, op, None),
-            |r| stands(r.as_ref().map(Option::as_ref)),
+            |r| stands(r.as_ref().map(Option::as_ref), &[a, b]),
             |r| op != BoolOp::Union || r.as_ref().map_or(true, |made| joined(made.as_ref(), &[a, b])),
         )
     }
@@ -690,12 +692,12 @@ mod smlib {
         };
         let body = with_history(body, history, a, b);
         if let Some((sa, sb)) = check_operands {
-            checked_decoded(&body, &[&sa, &sb], &[a, b], (op == BoolOp::Cut).then_some((a, b)))?;
+            checked_decoded(&body, &[&sa, &sb], &[a, b], op)?;
         }
         if step == Step::Defer && op == BoolOp::Cut {
-            return Ok(Some(body.left_cut_unchecked("SMLib boolean", &[a, b], a.solid_id())));
+            return Ok(Some(body.left_cut_unchecked(crate::validation::BOOLEAN, &[a, b], a.solid_id())));
         }
-        Ok(Some(left(body, step, &[a, b])))
+        Ok(Some(left(body, step, op, &[a, b])))
     }
 
     /// The union of `bodies` in one SMLib call, each tagged as its own operand, checked once:
@@ -706,7 +708,7 @@ mod smlib {
         let lost = |r: &Result<Body>| guarded && r.as_ref().is_ok_and(|made| lost_a_piece(made, bodies));
         let contacts = |turn| {
             let whole = |r: &Result<Body>| bodies.first().is_none_or(|first| whole(r.as_ref().ok(), first));
-            solidcore_ops::session::settling_splits(|| union_all_as_read(bodies, turn), |r| stands(r.as_ref().map(Some)) && !lost(r), whole)
+            solidcore_ops::session::settling_splits(|| union_all_as_read(bodies, turn), |r| stands(r.as_ref().map(Some), bodies) && !lost(r), whole)
         };
         let passes = |r: &Result<Body>| passes(r.as_ref().map(Some), bodies) && !lost(r);
         let integrates = |r: &Result<Body>| passes(r) && r.as_ref().map_or(true, integrates);
@@ -732,7 +734,7 @@ mod smlib {
         }
         solidcore_ops::session::settling_short_lines_that_join(
             || union_all_once(bodies, None),
-            |r| stands(r.as_ref().map(Some)),
+            |r| stands(r.as_ref().map(Some), bodies),
             |r| r.as_ref().map_or(true, |made| joined(Some(made), bodies)),
         )
     }
@@ -793,34 +795,45 @@ mod smlib {
         };
         let body = body.with_checked_history(history, &record::counts(bodies));
         if step == Step::Check {
-            checked_decoded(&body, &operand_refs, bodies, None)?;
+            checked_decoded(&body, &operand_refs, bodies, BoolOp::Union)?;
         }
-        Ok(left(body, step, bodies))
+        Ok(left(body, step, BoolOp::Union, bodies))
     }
 
-    /// `body`, the result of combining `operands`, marking its check for the end of its feature
+    /// `body`, the result of `op` of `operands`, marking its check for the end of its feature
     /// when the step left it there.
-    fn left(body: Body, step: Step, operands: &[&Body]) -> Body {
-        if step == Step::Defer { body.left_unchecked("SMLib boolean", operands) } else { body }
+    fn left(body: Body, step: Step, op: BoolOp, operands: &[&Body]) -> Body {
+        if step == Step::Defer { body.left_combined_unchecked(op, operands) } else { body }
     }
 
     /// An error when SMLib's check refuses `body` as [`Body::smlib`] imports it (for a
     /// non-manifold result, already the separate solids export split it into; #22138).
-    fn checked_decoded(body: &Body, operands: &[&solidcraft_smlib::Brep], bodies: &[&Body], cut: Option<(&Body, &Body)>) -> Result<()> {
-        let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded("SMLib boolean", body.record())? else {
+    fn checked_decoded(body: &Body, operands: &[&solidcraft_smlib::Brep], bodies: &[&Body], op: BoolOp) -> Result<()> {
+        let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded(crate::validation::BOOLEAN, body.record())? else {
             return Ok(());
         };
+        let cut = if let (BoolOp::Cut, [a, b]) = (op, bodies) { Some((*a, *b)) } else { None };
         // Each operand may be its body's own form, shared (`crate::native::smlib_operand_ordered`).
-        let checks: Vec<_> = operands.iter().map(|s| crate::validation::operand_check(crate::validation::Judged::Open(s), &detail)).collect();
+        // Then the check known of that body is taken, not made again (it takes the time of the whole
+        // part, and an imported one is checked as it comes in), and one made here is kept with it.
+        let judged = |(i, s): (usize, &&'_ solidcraft_smlib::Brep)| {
+            let own = |b: &&&Body| b.smlib.get().is_some_and(|form| std::ptr::eq(&*form, *s));
+            let judged = bodies.get(i).filter(own).map_or(crate::validation::Judged::Open(s), |b| crate::validation::Judged::Body(b));
+            crate::validation::operand_check(judged, &detail)
+        };
+        let checks: Vec<_> = operands.iter().enumerate().map(judged).collect();
         if crate::validation::accepts_inherited(Some(body), &detail, &checks, bodies)
             || cut.is_some() && crate::validation::cut_keeps_untouched_fold(body, &detail, &checks)
         {
             return Ok(());
         }
+        if crate::untouched_faults::left_alone(body, &detail, &checks, bodies, Did::Combined(op)) {
+            return Ok(());
+        }
         let face = cut.and_then(|(a, b)| {
             crate::validation::grazing_cut_face(body, &detail, &checks, a.face_count(), b.face_count()).map(|face| (a.solid_id(), face))
         });
-        let detail = crate::validation::with_fold_note(&detail, &checks);
+        let detail = crate::validation::with_fold_note(&crate::untouched_faults::placed(body, &detail), &checks);
         let detail = crate::validation::with_boolean_note(&detail, &checks);
         let why = crate::validation::refuses(checks.into_iter());
         Err(crate::validation::cut_refusal(format!("SMLib boolean: {why}: {detail}"), face))
