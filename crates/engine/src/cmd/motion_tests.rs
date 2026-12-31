@@ -9089,6 +9089,70 @@ fn a_branch_that_comes_back_near_its_trunk_is_reported_beside_the_split() {
     }
 }
 
+/// A review tells the split of two cables from a gap between them away from it: each has its own
+/// state, its own earlier value and its own finding in the saved check.
+#[test]
+fn a_review_tells_a_gap_beside_the_split_from_the_split_itself() {
+    let mut s = Session::default();
+    let at = |x: i32, y: f64| json!({"occurrence": "root", "point": [x, y, 0]});
+    let corner = |x: i32, y: i32| json!({"occurrence": "root", "point": [x, y, 0], "round": true, "radius": 8});
+    let back = |end: f64| json!([corner(120, 30), corner(60, 30), at(60, end)]);
+    let lay = |s: &mut Session, end: f64| run(s, "route.edit", json!({"route": "Back", "anchors": back(end)}));
+    run(&mut s, "route.create", json!({"name": "Trunk", "od": 4, "anchors": [at(0, 0.0), at(120, 0.0)]}));
+    run(&mut s, "route.create", json!({"name": "Back", "od": 4, "from": {"route": "Trunk", "anchor": 1}, "anchors": back(5.0)}));
+    run(&mut s, "route.body", json!({"route": "Trunk", "body_name": "TrunkBody"}));
+    run(&mut s, "route.body", json!({"route": "Back", "body_name": "BackBody"}));
+    let review = |s: &mut Session| run(s, "inspect.clearance", json!({"clearance": 2.0, "review": true}));
+    let count = |r: &Value, state: &str| r["review"]["counts"][state].as_u64().unwrap();
+    let rows = |r: &Value| (r["near"].as_array().unwrap().len(), r["intended"].as_array().map_or(0, Vec::len));
+
+    // Only the split is in the saved check: the gap that comes after it is new, and has no earlier value.
+    let saved = run(&mut s, "assembly.clash_review.save_check", json!({"clearance": 2.0}));
+    assert_eq!(saved["check"]["findings"], 1, "{saved}");
+    lay(&mut s, 3.0);
+    let r = review(&mut s);
+    assert_eq!(rows(&r), (1, 1), "{r}");
+    assert_eq!(r["intended"][0]["review"], json!({"state": "open"}), "the split is as it was: {r}");
+    assert_eq!(r["near"][0]["review"], json!({"state": "new"}), "{r}");
+    assert_eq!((count(&r, "new"), count(&r, "open"), count(&r, "changed")), (1, 1, 0), "{r}");
+
+    // Saved with the gap, both are known, and neither takes the other's place.
+    let saved = run(&mut s, "assembly.clash_review.save_check", json!({"clearance": 2.0}));
+    assert_eq!(saved["check"]["findings"], 2, "{saved}");
+    let r = review(&mut s);
+    assert_eq!(rows(&r), (1, 1), "{r}");
+    assert_eq!((&r["intended"][0]["review"], &r["near"][0]["review"]), (&json!({"state": "open"}), &json!({"state": "open"})), "{r}");
+    assert_eq!((count(&r, "new"), count(&r, "open"), count(&r, "changed")), (0, 2, 0), "{r}");
+
+    // A check that looks less closely leaves the gap open, and says why.
+    let r = run(&mut s, "inspect.clearance", json!({"clearance": 0.0, "review": true}));
+    assert_eq!((count(&r, "open"), count(&r, "fixed"), count(&r, "not_checked")), (1, 0, 1), "{r}");
+    assert!((r["review"]["not_checked"][0]["was"]["distance_mm"].as_f64().unwrap() - 1.0).abs() < 1e-6, "{r}");
+
+    // Another gap is changed from the gap, not from the overlap at the split.
+    lay(&mut s, 2.5);
+    let r = review(&mut s);
+    assert_eq!(r["intended"][0]["review"], json!({"state": "open"}), "{r}");
+    let near = &r["near"][0]["review"];
+    assert_eq!(near["state"], "changed", "{r}");
+    assert!((near["was"]["distance_mm"].as_f64().unwrap() - 1.0).abs() < 1e-6, "{r}");
+
+    // Laid away again, the gap is fixed and the split still as it was.
+    lay(&mut s, 5.0);
+    let r = review(&mut s);
+    assert_eq!(rows(&r), (0, 1), "{r}");
+    assert_eq!(r["intended"][0]["review"], json!({"state": "open"}), "{r}");
+    assert_eq!((count(&r, "open"), count(&r, "fixed")), (1, 1), "{r}");
+    assert!((r["review"]["fixed"][0]["was"]["distance_mm"].as_f64().unwrap() - 1.0).abs() < 1e-6, "{r}");
+
+    // Accepted as a pair, the one row is about all of the two cables.
+    lay(&mut s, 3.0);
+    run(&mut s, "assembly.clash_review.set", json!({"a": "TrunkBody", "b": "BackBody", "state": "accepted", "reason": "tied together"}));
+    let r = review(&mut s);
+    assert_eq!((rows(&r), &r["intended"][0]["review"]["state"]), ((0, 1), &json!("accepted")), "{r}");
+    assert_eq!((count(&r, "accepted"), count(&r, "fixed"), count(&r, "not_checked")), (1, 0, 0), "{r}");
+}
+
 /// Cable bodies moved together after they were made still join at the split, where they stand now;
 /// one moved off by itself has left it.
 #[test]
@@ -9272,6 +9336,36 @@ fn a_branch_stays_with_its_split_as_the_parents_anchors_change() {
         let e = refused(&mut s, "route.create", json!({"from": {"route": parent, "anchor": 1}, "anchors": [at(100, 90)]}));
         assert!(e.contains(why), "{e}");
     }
+}
+
+/// A new start for a branch, also one at the very place a branch of its own leaves from, keeps that
+/// one on its anchor: only an edit that takes a branch's start away is refused.
+#[test]
+fn a_new_start_at_a_child_splits_place_keeps_the_child_on_its_anchor() {
+    let mut s = Session::default();
+    let at = |x: i32, y: i32| json!({"occurrence": "root", "point": [x, y, 0]});
+    // `Main` runs through A (anchor 0) and C (anchor 1); `Middle` starts at A and goes on over B to C.
+    run(&mut s, "route.create", json!({"name": "Main", "anchors": [at(0, 0), at(100, 0)]}));
+    let start = |anchor: usize| json!({"route": "Main", "anchor": anchor});
+    run(&mut s, "route.create", json!({"name": "Middle", "from": start(0), "anchors": [at(50, 40), at(100, 0)]}));
+    run(&mut s, "route.create", json!({"name": "Child", "from": {"route": "Middle", "anchor": 2}, "anchors": [at(100, 80)]}));
+    for (from, anchor, why) in [
+        (start(1), 2, "the new start is at C too"),
+        (start(0), 2, "back to A"),
+        (Value::Null, 1, "detached from A"),
+        (start(1), 2, "attached at C"),
+        (Value::Null, 1, "detached from C"),
+    ] {
+        run(&mut s, "route.edit", json!({"route": "Middle", "from": from}));
+        let child = run(&mut s, "route.list", json!({}))["routes"][2].clone();
+        assert_eq!((&child["from"]["anchor"], &child["segment_length_mm"]), (&json!(anchor), &json!(80.0)), "{why}: {child}");
+    }
+
+    // A child on the start itself loses it when the start is taken away.
+    run(&mut s, "route.edit", json!({"route": "Middle", "from": start(0)}));
+    run(&mut s, "route.create", json!({"name": "First", "from": {"route": "Middle", "anchor": 0}, "anchors": [at(0, 80)]}));
+    let e = s.execute("route.edit", &json!({"route": "Middle", "from": null})).unwrap_err().to_string();
+    assert!(e.contains("`First` (anchor 0)") && !e.contains("`Child`"), "{e}");
 }
 
 /// A split is no clash whatever the angle, diameters and set lengths of the cables that meet

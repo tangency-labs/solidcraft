@@ -424,6 +424,9 @@ pub(super) struct Checked {
     pub found: Vec<(String, String, Found)>,
     /// For each pair asked for, what the check says of it.
     pub answers: Vec<PairAnswer>,
+    /// For each two cables whose split is listed as intended, what the check says of them away from
+    /// that split, and the gap it found there. `found` and `answers` are about the split itself.
+    pub elsewhere: Vec<(String, String, PairAnswer, Option<Found>)>,
 }
 
 /// What a check says of one pair of bodies.
@@ -1096,24 +1099,36 @@ pub(super) fn clearance(s: &Session, p: &Value, cmd: &str, pairs_asked: Option<&
     // A split says nothing about the rest of the two cables (#44956): where they come near each
     // other again is measured away from it.
     let (mut near_elsewhere, mut unread_elsewhere) = (Vec::new(), Vec::new());
+    let mut elsewhere = Vec::new();
     let mut check_elsewhere = |a: &str, b: &str| {
         let (Some(&i), Some(&j)) = (solid_by_name.get(a), solid_by_name.get(b)) else { return };
         let (Some(x), Some(y)) = (solid.get(i), solid.get(j)) else { return };
+        let mut say = |answer: PairAnswer, value: Option<Found>| {
+            if reviewed {
+                elsewhere.push((a.to_string(), b.to_string(), answer, value));
+            }
+        };
         if gap <= 0.0 {
+            say(PairAnswer::Clear, None);
             return;
         }
         match cable_junctions.elsewhere((a, &x.body), (b, &y.body), gap) {
-            Elsewhere::Clear => {}
-            Elsewhere::Near(d) => near_elsewhere.push(NearPair {
-                a: a.to_string(),
-                b: b.to_string(),
-                distance_mm: if d.distance < tolerance { 0.0 } else { d.distance },
-                from: d.from.into(),
-                to: d.to.into(),
-                overlap_mm3: None,
-                exact: (!d.exact).then_some(false),
-            }),
+            Elsewhere::Clear => say(PairAnswer::Clear, None),
+            Elsewhere::Near(d) => {
+                let distance_mm = if d.distance < tolerance { 0.0 } else { d.distance };
+                say(PairAnswer::Found, Some(Found::Gap(distance_mm)));
+                near_elsewhere.push(NearPair {
+                    a: a.to_string(),
+                    b: b.to_string(),
+                    distance_mm,
+                    from: d.from.into(),
+                    to: d.to.into(),
+                    overlap_mm3: None,
+                    exact: (!d.exact).then_some(false),
+                });
+            }
             Elsewhere::Unknown(reason) => {
+                say(PairAnswer::Unmeasured(reason.clone()), None);
                 unread_elsewhere.push(Unchecked { a: a.to_string(), b: Some(b.to_string()), reason, distance_mm: None, exact: None });
             }
         }
@@ -1228,7 +1243,7 @@ pub(super) fn clearance(s: &Session, p: &Value, cmd: &str, pairs_asked: Option<&
         review: None,
         param_warnings: Vec::new(),
     };
-    Ok(Checked { reply, found, answers })
+    Ok(Checked { reply, found, answers, elsewhere })
 }
 
 struct PairContext<'a> {

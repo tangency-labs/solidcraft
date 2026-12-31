@@ -235,7 +235,10 @@ const SAME_ANCHOR: f64 = 1e-6;
 /// to another place. `inherited` says whether anchor 0 came from the parent's own parent, before
 /// and after.
 ///
-/// The branch stays with its place. Where no anchor is there any more, but the parent has as many
+/// While the parent's own anchors are the same as before, a branch on one of them keeps it, moved
+/// by one where an inherited start was added or taken away, whatever place that start is at.
+///
+/// Otherwise the branch stays with its place. Where no anchor is there any more, but the parent has as many
 /// anchors as before and the one now at `split` is new, the split point itself was moved and the
 /// branch goes with it. Where the parent passes the split's place more often or less often than
 /// before, only an edit past the split leaves it known: an anchor added or taken out up to it
@@ -247,6 +250,13 @@ pub fn moved_split(old: &[RouteAnchor], new: &[RouteAnchor], inherited: (bool, b
     }
     let same = |a: &RouteAnchor, b: &RouteAnchor| a.occurrence == b.occurrence && a.component == b.component && a.point.dist(b.point) <= SAME_ANCHOR;
     let start = old.get(split)?;
+    let (own_before, own_after) = (old.get(usize::from(inherited.0)..)?, new.get(usize::from(inherited.1)..)?);
+    if let Some(own) = split.checked_sub(usize::from(inherited.0))
+        && own_before.len() == own_after.len()
+        && own_before.iter().zip(own_after).all(|(a, b)| same(a, b))
+    {
+        return Some(own + usize::from(inherited.1));
+    }
     let places = |anchors: &[RouteAnchor]| -> Vec<usize> { (0..anchors.len()).filter(|&i| anchors.get(i).is_some_and(|a| same(a, start))).collect() };
     let (before, after) = (places(old), places(new));
     if after.is_empty() {
@@ -613,5 +623,20 @@ mod tests {
         let other = RouteAnchor { occurrence: vec![7], component: 2, ..b.clone() };
         assert_eq!(moved_split(&old, &on(&[&a, &c, &other]), own, 1), None);
         assert_eq!(moved_split(&old, &old, own, 9), None);
+    }
+
+    /// Only the inherited start changes, to or from the very place the branch is at: the branch
+    /// keeps its anchor. That start itself, or an own anchor among edited ones, is not guessed at.
+    #[test]
+    fn a_split_on_an_own_anchor_is_kept_when_only_the_inherited_start_changes() {
+        let (a, b, c, d) = (pt(0.0, 0.0), pt(50.0, 0.0), pt(100.0, 0.0), pt(75.0, 9.0));
+        let on = |list: &[&RouteAnchor]| list.iter().map(|&x| x.clone()).collect::<Vec<_>>();
+        let (abc, cbc, bc) = (on(&[&a, &b, &c]), on(&[&c, &b, &c]), on(&[&b, &c]));
+        assert_eq!(moved_split(&abc, &cbc, (true, true), 2), Some(2), "a new start at the split's place");
+        assert_eq!(moved_split(&cbc, &abc, (true, true), 2), Some(2), "and back");
+        assert_eq!(moved_split(&bc, &cbc, (false, true), 1), Some(2), "a start added");
+        assert_eq!(moved_split(&cbc, &bc, (true, false), 2), Some(1), "the start taken away");
+        assert_eq!(moved_split(&abc, &bc, (true, false), 0), None, "the split was the start taken away");
+        assert_eq!(moved_split(&abc, &on(&[&c, &d, &c]), (true, true), 2), None, "own anchors changed: two could be it");
     }
 }
