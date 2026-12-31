@@ -19,6 +19,10 @@ use crate::session::{self, run};
 use crate::{make_box, make_cylinder, make_sphere, Body, Contract, Error, Order};
 use solidcore::math::det;
 
+// The tests build their sheets from closed forms (circles, an ellipse); ops itself computes none.
+#[allow(clippy::disallowed_methods)]
+mod free_edges;
+
 fn all_fixes() {
     session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
 }
@@ -23001,6 +23005,50 @@ fn a_slab_with_a_turned_pad_overhanging_its_edge_shells_split_or_not() {
     }
 }
 
+/// A box 50 x 30 x 10 with `overhang` standing on its top and over its front side, the corner
+/// under the overhang rounded by `radius`, read from its record as SolidCraft hands a body to
+/// the kernel.
+fn rounded_under(overhang: Body, radius: f64) -> Body {
+    let base = make_box([0.0; 3], [50.0, 30.0, 10.0]).unwrap();
+    let part = crate::boolean::boolean(base, overhang, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let corner = edge_at(&part, [25.0, 0.0, 10.0]);
+    blend(
+        &part,
+        Blend::Round,
+        &[corner],
+        &[radius],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    Body::from_record(&part.to_record().unwrap().0, true)
+        .unwrap()
+        .0
+}
+
+/// The hollow a `wall` leaves in [`rounded_under`] a cylinder r 15.3, 24 high, about (25, 10),
+/// open at its top: the inset box and, for each y, the inset cylinder's width times its height,
+/// down to the inset box's top, or in front of it to the grown round, whose axis is at
+/// (y, z) = (-radius, 10 - radius).
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn cavity_under_a_cylinder(radius: f64, wall: f64) -> f64 {
+    let (inset, grown) = (15.3 - wall, radius + wall);
+    let width = |y: f64| 2.0 * (inset * inset - (y - 10.0).powi(2)).max(0.0).sqrt();
+    let round_at = |y: f64| 10.0 - radius + (grown * grown - (y + radius).powi(2)).max(0.0).sqrt();
+    let front = 10.0 - inset;
+    let over_round = |y: f64| width(y) * (34.0 - round_at(y));
+    let before_box = if front < -radius {
+        integral(front, -radius, |y| width(y) * (24.0 - wall)) + integral(-radius, wall, over_round)
+    } else {
+        integral(front, wall, over_round)
+    };
+    (50.0 - 2.0 * wall) * (30.0 - 2.0 * wall) * (10.0 - 2.0 * wall)
+        + integral(wall, 10.0 + inset, width) * (24.0 + wall)
+        + before_box
+}
+
 /// A box 50 x 30 x 10 with a cylinder r 15.3 standing on it, 5.3 over its front side, the
 /// corner under the overhang rounded, hollowed open at the cylinder's top. The flat underside
 /// between the round and the cylinder is 5.3 less the radius wide, so an inset by a wall wider
@@ -23023,7 +23071,7 @@ fn a_slab_with_a_turned_pad_overhanging_its_edge_shells_split_or_not() {
 fn a_shell_crosses_the_flat_underside_that_disappears_beneath_a_round() {
     use solidcore_record::brep::Surface;
 
-    use crate::{boolean, BooleanOp, PointClass};
+    use crate::PointClass;
 
     all_fixes();
     for (radius, wall) in [
@@ -23037,23 +23085,8 @@ fn a_shell_crosses_the_flat_underside_that_disappears_beneath_a_round() {
         (5.0, 2.0),
     ] {
         let case = format!("round {radius}, wall {wall}");
-        let base = make_box([0.0; 3], [50.0, 30.0, 10.0]).unwrap();
         let overhang = make_cylinder([25.0, 10.0, 10.0], 15.3, 24.0).unwrap();
-        let part = boolean::boolean(base, overhang, BooleanOp::Union)
-            .unwrap()
-            .unwrap();
-        let corner = edge_at(&part, [25.0, 0.0, 10.0]);
-        blend(
-            &part,
-            Blend::Round,
-            &[corner],
-            &[radius],
-            &[],
-            Corners::Filled,
-        )
-        .unwrap();
-        // read from its record, as SolidCraft hands a body to the kernel
-        let (part, _) = Body::from_record(&part.to_record().unwrap().0, true).unwrap();
+        let part = rounded_under(overhang, radius);
         let solid = volume(&part);
         let o = order(&part);
         let opening = face(&part, &o, |bounds| {
@@ -23070,20 +23103,7 @@ fn a_shell_crosses_the_flat_underside_that_disappears_beneath_a_round() {
 
         // the inset cylinder and the grown round
         let (inset, grown) = (15.3 - wall, radius + wall);
-        let width = |y: f64| 2.0 * (inset * inset - (y - 10.0).powi(2)).max(0.0).sqrt();
-        let round_at =
-            |y: f64| 10.0 - radius + (grown * grown - (y + radius).powi(2)).max(0.0).sqrt();
-        let front = 10.0 - inset;
-        let over_round = |y: f64| width(y) * (34.0 - round_at(y));
-        let before_box = if front < -radius {
-            integral(front, -radius, |y| width(y) * (24.0 - wall))
-                + integral(-radius, wall, over_round)
-        } else {
-            integral(front, wall, over_round)
-        };
-        let cavity = (50.0 - 2.0 * wall) * (30.0 - 2.0 * wall) * (10.0 - 2.0 * wall)
-            + integral(wall, 10.0 + inset, width) * (24.0 + wall)
-            + before_box;
+        let cavity = cavity_under_a_cylinder(radius, wall);
         let got = volume(&part);
         assert!(
             rel(got, solid - cavity) < 1e-7,
@@ -23144,6 +23164,170 @@ fn a_shell_crosses_the_flat_underside_that_disappears_beneath_a_round() {
             ] {
                 assert_eq!(part.classify_point(point).unwrap(), class, "{point:?}");
             }
+        }
+    }
+}
+
+/// The part of `a_shell_crosses_the_flat_underside_that_disappears_beneath_a_round` with a wall
+/// at least as thick as the round, and the same with a block 20 x 20 in the cylinder's place.
+/// The hollow's ceiling, z = 10 - wall, is then at or below the grown round's lower line, which
+/// stays at z = 10 - radius. The upright edge between the front side and the overhang's side
+/// runs up from the part's ceiling line to that line in the hollow, and down from it in the
+/// part: its ends have passed one another. No face is lost. Where the wall is the radius the
+/// two ends are one corner of four faces, so the hollow has two edges and two corners less. So
+/// it has where they are nearer each other than the merge tells two corners apart, and wherever
+/// the part lies: far from the origin the ends of equal walls differ by the coordinates' rounding.
+///
+/// The cylinder's outer boundary has 10 faces, 24 edges and 16 vertices, its inner one 9 (the
+/// top is the shared rim), 24 and 16, less one face and one edge where the underside is gone.
+/// The block's has 13, 33 and 22, and 12, 33 and 22. With no face opened the hollow is a shell
+/// of its own, with a top one wall lower and so one face more.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_shell_at_least_as_thick_as_the_round_beneath_an_overhang_builds() {
+    use solidcore_record::brep::Surface;
+
+    all_fixes();
+    let (here, far) = ([0.0; 3], [20_000.0, -30_000.0, 10_000.0]);
+    for (round, radius, wall, at, closed) in [
+        (true, 1.0_f64, 2.0_f64, here, false),
+        (true, 2.0, 2.0, here, false),
+        (true, 1.0, 1.0, here, false),
+        (true, 1.0, 3.0, here, false),
+        (true, 1.5, 1.5, here, false),
+        (true, 2.0, 2.5, here, false),
+        // the underside is gone too
+        (true, 2.5, 3.0, here, false),
+        (true, 3.0, 3.0, here, false),
+        (false, 1.0, 2.0, here, false),
+        (false, 2.0, 2.0, here, false),
+        (true, 2.0, 2.0 + 1e-5, here, false),
+        (true, 1.0, 1.0 + 1e-10, here, false),
+        (true, 1.0, 1.0 + 1e-5, here, false),
+        (true, 2.0, 2.0 - 1e-6, here, false),
+        (true, 2.0, 2.0002, here, false),
+        (true, 2.0, 1.9998, here, false),
+        (true, 2.0, 2.001, here, false),
+        (true, 1.0, 2.0, far, false),
+        (true, 2.0, 2.0, far, false),
+        (true, 1.7, 1.7, far, false),
+        // no face opened: the hollow has its own top
+        (true, 1.0, 2.0, here, true),
+        (true, 2.0, 2.0, here, true),
+        (false, 1.0, 2.0, here, true),
+    ] {
+        let case =
+            format!("cylinder {round}, round {radius}, wall {wall}, at {at:?}, closed {closed}");
+        let overhang = if round {
+            make_cylinder([25.0, 10.0, 10.0], 15.3, 24.0)
+        } else {
+            make_box([15.0, -5.3, 10.0], [20.0, 20.0, 24.0])
+        }
+        .unwrap();
+        let part = rounded_under(overhang, radius);
+        part.transform(&[
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [at[0], at[1], at[2], 1.0],
+        ])
+        .unwrap();
+        let solid = volume(&part);
+        let o = order(&part);
+        let opening = face(&part, &o, |bounds| {
+            (bounds.min().z - at[2] - 34.0).abs() < 1e-9
+                && (bounds.max().z - at[2] - 34.0).abs() < 1e-9
+        });
+
+        let openings: &[usize] = if closed { &[] } else { &[opening] };
+        shell(&part, &o, openings, -wall).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+
+        let kept = usize::from(5.3 - radius > wall);
+        let one_corner = (wall - radius).abs() < 4e-4;
+        let met = if one_corner { 2 } else { 0 };
+        let want = if round {
+            [18 + kept, 47 + kept - met, 32 - met]
+        } else {
+            [24 + kept, 65 + kept - met, 44 - met]
+        };
+        let want = [want[0] + usize::from(closed), want[1], want[2]];
+        assert_eq!(part.counts().unwrap(), want, "{case}");
+        let shells = part.to_record().unwrap().0.shells.len();
+        assert_eq!(shells, 1 + usize::from(closed), "{case}");
+        let report = part.check(crate::CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "{case}: {}", report.text);
+
+        let cavity = if round {
+            cavity_under_a_cylinder(radius, wall)
+        } else {
+            // the inset block's section across x: above the inset box's top, above the inset
+            // underside, and before the box above the grown round
+            let grown = radius + wall;
+            let round_at =
+                |y: f64| 10.0 - radius + (grown * grown - (y + radius).powi(2)).max(0.0).sqrt();
+            let section = (14.7 - 2.0 * wall) * (24.0 + wall)
+                + (5.3 - wall - radius) * (24.0 - wall)
+                + integral(-radius, wall, |y| 34.0 - round_at(y));
+            (50.0 - 2.0 * wall) * (30.0 - 2.0 * wall) * (10.0 - 2.0 * wall)
+                + (20.0 - 2.0 * wall) * section
+        };
+        let top = if round {
+            PI * (15.3 - wall).powi(2)
+        } else {
+            (20.0 - 2.0 * wall).powi(2)
+        };
+        let cavity = cavity - if closed { top * wall } else { 0.0 };
+        let got = volume(&part);
+        assert!(
+            rel(got, solid - cavity) < 1e-7,
+            "{case}: {got} vs {}",
+            solid - cavity
+        );
+
+        // the round and the cylinder, each with its inset, and nothing else is curved
+        let record = part.to_record().unwrap().0;
+        let mut radii: Vec<f64> = Vec::new();
+        for f in &record.faces {
+            match &f.surface {
+                Surface::Plane { .. } => {}
+                Surface::Cylinder { radius, .. } => radii.push(*radius),
+                other => panic!("{case}: {other:?}"),
+            }
+        }
+        radii.sort_by(f64::total_cmp);
+        let mut curved = vec![radius, radius + wall];
+        if round {
+            curved.extend([15.3 - wall, 15.3]);
+        }
+        assert_eq!(radii.len(), curved.len(), "{case}: {radii:?}");
+        for (got, want) in radii.iter().zip(&curved) {
+            assert!((got - want).abs() < 1e-9, "{case}: {radii:?}");
+        }
+
+        // the hollow's upright edges between its front side and the overhang's inset sides: a
+        // corner of three faces at each end, or one of four
+        let half = if round {
+            ((15.3 - wall).powi(2) - (10.0 - wall).powi(2)).sqrt()
+        } else {
+            10.0 - wall
+        };
+        for x in [25.0 - half, 25.0 + half] {
+            let edges_at = |z: f64| -> Vec<usize> {
+                let near = |v: &u32| {
+                    let [px, py, pz] = record.vertices[*v as usize].point;
+                    (px - at[0] - x).abs() < 3e-4
+                        && (py - at[1] - wall).abs() < 3e-4
+                        && (pz - at[2] - z).abs() < 3e-4
+                };
+                let corners = (0..record.vertices.len() as u32).filter(near).count();
+                assert_eq!(corners, 1, "{case}, corner at x {x}, z {z}");
+                let ends_there = |e: &usize| record.edges[*e].vertices.iter().any(near);
+                (0..record.edges.len()).filter(ends_there).collect()
+            };
+            let (ceiling, line) = (edges_at(10.0 - wall), edges_at(10.0 - radius));
+            let both = ceiling.iter().filter(|&e| line.contains(e)).count();
+            let want = if one_corner { (4, 4, 4) } else { (3, 3, 1) };
+            assert_eq!((ceiling.len(), line.len(), both), want, "{case}, x {x}");
         }
     }
 }
@@ -34923,4 +35107,153 @@ fn a_leaning_neighbour_with_its_cap_in_the_sweep_does_not_take_the_cut_fillet_al
     assert!(!taken);
     part.check_solid().unwrap();
     assert_eq!(part.to_record().unwrap().0, before);
+}
+
+/// The turned part of solidcraft#44991: the Bezier curve through `points` (radius, height) in
+/// the xz plane, closed by lines out to the axis at the height of its last point and back along
+/// the axis, turned once about z. Read back from its record, as SolidCraft passes a body between
+/// features. The flat end at the first point is at height 0.
+fn turned_under_a_groove(points: [[f64; 2]; 4]) -> Body {
+    use crate::sweep::{revolve, Curve};
+    let [first, .., last] = points;
+    let line = |a: [f64; 2], b: [f64; 2]| Curve::Line {
+        start: [a[0], 0.0, a[1]],
+        end: [b[0], 0.0, b[1]],
+    };
+    let profile = [
+        Curve::Nurbs {
+            degree: 3,
+            points: points.map(|[x, z]| [x, 0.0, z, 1.0]).to_vec(),
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        },
+        line(last, [0.0, last[1]]),
+        line([0.0, last[1]], [0.0, first[1]]),
+        line([0.0, first[1]], first),
+    ];
+    let made = revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, true).unwrap();
+    let record = made.to_record().unwrap().0;
+    Body::from_record(&record, true).unwrap().0
+}
+
+/// The record index of the curved wall of [`turned_under_a_groove`]: the face at the middle of
+/// the curve, a quarter turn from the seam.
+fn turned_wall(b: &Body, points: [[f64; 2]; 4]) -> usize {
+    let [p0, p1, p2, p3] = points;
+    let mid = |c: usize| (p0[c] + 3.0 * p1[c] + 3.0 * p2[c] + p3[c]) / 8.0;
+    let picked = crate::pick::faces(b, &[[0.0, mid(0), mid(1)]], 1e-4)
+        .unwrap()
+        .unwrap();
+    let [wall] = picked.as_slice() else {
+        panic!("faces at the wall's middle: {picked:?}");
+    };
+    *wall
+}
+
+/// The profile of solidcraft#44991 as the kernel gets it (the sketch's y is the kernel's -z): a
+/// flat end of radius 10 at height 0, beside it a groove 0.0106 deep, then a crest 0.976 past
+/// the end, and the wall out to radius 17 at height 10.
+const GROOVED_44991: [[f64; 2]; 4] = [[10.0, 0.0], [12.0, 0.3], [13.0, -6.0], [17.0, 10.0]];
+
+/// What holds for a turned wall of [`turned_under_a_groove`] moved out by `d`, however the meeting
+/// at the flat end's own edge comes out: the move is refused (the surfaces meet nowhere near
+/// their edge) and the body is left as it was, or it is built, valid, and larger than it was by
+/// `d` times the wall's area to within 0.2 (a crest cut away is 146 below that).
+fn refused_or_grown_by_its_wall(points: [[f64; 2]; 4], d: f64) {
+    let b = turned_under_a_groove(points);
+    let before = b.to_record().unwrap().0;
+    let base = volume(&b);
+    let counts = b.counts().unwrap();
+    let o = order(&b);
+    let wall = turned_wall(&b, points);
+    let area = b.face_area(&o, wall, 1e-8).unwrap();
+    if let Err(error) = offset_faces(&b, &o, &[wall], d) {
+        assert!(
+            matches!(
+                error,
+                Error::OffsetRefused {
+                    why: crate::OffsetRefusal::FacesApart,
+                    ..
+                }
+            ),
+            "by {d}: {error:?}"
+        );
+        let text = error.to_string();
+        assert!(
+            text.contains("its new surface and a neighbour's meet nowhere near their edge"),
+            "by {d}: {text}"
+        );
+        assert_eq!(b.to_record().unwrap().0, before, "by {d}");
+    } else {
+        let got = volume(&b);
+        assert!(got > base, "by {d}: {got} from {base}");
+        let want = base + d * area;
+        assert!((got - want).abs() < 0.2, "by {d}: {got} vs {want}");
+        assert_eq!(b.counts().unwrap(), counts, "by {d}");
+        assert!(b.is_manifold_solid().unwrap(), "by {d}");
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "by {d}: {}", report.text);
+    }
+    b.check_solid().unwrap();
+}
+
+/// solidcraft#44991: the wall moved out by less than the groove is deep. The moved wall meets
+/// the flat end's plane three times: at the end's own edge moved (radius 10.030 at 0.004), where
+/// the groove comes up again (10.256, crossed the other way) and past the crest (13.638). In
+/// SolidCraft the intersection gives the first without length between about 0.001 and 0.005, the
+/// second is no candidate, and the third was taken: the crest was cut away without a message
+/// (7623.610 at 0.004, where pi times the integral of the moved wall's radius squared from the
+/// first meeting gives 7770.067). The move is refused there at the end's face and the part is
+/// left as it was. The body built here is not SolidCraft's where that matters (the first meeting
+/// comes out with its length, and the move is built), so this holds what is true of both; the
+/// refusal on SolidCraft's own part is pinned by its engine test
+/// `a_turned_wall_moved_out_less_than_its_groove_is_deep_is_refused_and_the_part_kept`.
+#[test]
+fn a_turned_wall_moved_less_than_its_groove_is_deep_keeps_its_crest_or_is_refused() {
+    all_fixes();
+    let b = turned_under_a_groove(GROOVED_44991);
+    assert!((volume(&b) - 7764.659).abs() < 1e-3, "{}", volume(&b));
+    for d in [0.001, 0.004, 0.005] {
+        refused_or_grown_by_its_wall(GROOVED_44991, d);
+    }
+}
+
+/// solidcraft#44991: below and above that range the first meeting is a curve and is taken, as it
+/// was: the hand integrals 7765.335 at 0.0005 and 7772.770 at 0.006, 7775.470 at 0.008. The curve
+/// crossed the other way is left out there too, and the one taken lies nearer than it, so nothing
+/// is refused. The crest stays: the part is as high as it was, 0.976 past the flat end.
+#[test]
+fn a_turned_wall_moved_past_or_short_of_that_range_is_built_as_before() {
+    all_fixes();
+    for (d, want) in [(0.0005, 7765.335), (0.006, 7772.770), (0.008, 7775.470)] {
+        let b = turned_under_a_groove(GROOVED_44991);
+        assert!((volume(&b) - 7764.659).abs() < 1e-3, "{}", volume(&b));
+        let counts = b.counts().unwrap();
+        let o = order(&b);
+        let wall = turned_wall(&b, GROOVED_44991);
+        offset_faces(&b, &o, &[wall], d).unwrap_or_else(|e| panic!("by {d}: {e:?}"));
+        let got = volume(&b);
+        assert!((got - want).abs() < 2e-3, "by {d}: {got} vs {want}");
+        assert!(got > 7764.659, "by {d}: {got}");
+        assert_eq!(b.counts().unwrap(), counts, "by {d}");
+        assert!(b.is_manifold_solid().unwrap(), "by {d}");
+        b.check_solid().unwrap();
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "by {d}: {}", report.text);
+        // the crest: the wall still reaches 0.976 past the flat end, at height 0
+        let o = order(&b);
+        let lowest = |x: &Extent3d| x.min().z < -0.9 && x.min().z > -1.1;
+        assert_eq!(face(&b, &o, lowest), wall, "by {d}");
+    }
+}
+
+/// solidcraft#44991: the part of #40062 (a little smaller, its crest and groove alike) shows the
+/// same in SolidCraft from 0.001 to 0.0045. Here, as above: refused and left as it was, or built
+/// with its crest.
+#[test]
+fn another_turned_wall_moved_less_than_its_groove_is_deep_keeps_its_crest_or_is_refused() {
+    all_fixes();
+    refused_or_grown_by_its_wall(
+        [[9.81, 0.0], [11.91, 0.27], [13.35, -6.42], [16.9, 10.0]],
+        0.004,
+    );
 }

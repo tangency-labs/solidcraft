@@ -52,7 +52,7 @@ const CAM_CONTRACT: TypedContract<CamParams> = TypedContract::new();
 #[path = "joints_drive_kept.rs"]
 mod drive_kept;
 #[path = "joints_filter.rs"]
-mod filter;
+pub(crate) mod filter;
 #[path = "joints_inspect.rs"]
 mod inspect;
 
@@ -801,7 +801,8 @@ pub(super) fn apply_solution(s: &mut Session, sol: &joints::Solution, adjust_bas
             #[cfg(test)]
             solve_counts::copied();
             let before = s.doc.occurrences.iter().map(|o| (o.id, o.transform));
-            let (moved, follow) = moved_by_solution(&mut next.occurrences, before, adjust_base, s);
+            let carried = if adjust_base { Default::default() } else { carried_along(&s.doc, sol) };
+            let (moved, follow) = moved_by_solution(&mut next.occurrences, before, &carried, adjust_base, s);
             // Stored as is: `doc_mut` would first copy the shared design (its undo step holds it) to overwrite the copy.
             s.set_doc(next);
             after_solution_moved(s, &moved, follow);
@@ -820,12 +821,20 @@ pub(super) fn apply_solution_in_place(s: &mut Session, sol: &joints::Solution) {
     if !doc.apply_joint_solution(sol) {
         return;
     }
+    // Asked before the occurrences are taken out of the design.
+    let carried = carried_along(doc, sol);
     let mut occurrences = std::mem::take(&mut doc.occurrences);
-    let (moved, follow) = moved_by_solution(&mut occurrences, before.into_iter(), false, s);
+    let (moved, follow) = moved_by_solution(&mut occurrences, before.into_iter(), &carried, false, s);
     // Held by the session alone: no copy, and the design's caches are let go as `apply_solution`
     // lets them go.
     s.doc_mut().occurrences = occurrences;
     after_solution_moved(s, &moved, follow);
+}
+
+/// The parts the joints carry along with a captured one ([`solidcraft_doc::Document::carried_by_captures`]).
+/// Looked for only when the solution has a group nothing fixed reaches: a drag solves many times.
+fn carried_along(doc: &solidcraft_doc::Document, sol: &joints::Solution) -> std::collections::HashSet<u64> {
+    if sol.ungrounded.is_empty() { Default::default() } else { doc.carried_by_captures() }
 }
 
 /// A move of an exploded view that follows a part the joints moved: the part, its shown placement,
@@ -833,10 +842,11 @@ pub(super) fn apply_solution_in_place(s: &mut Session, sol: &joints::Solution) {
 type Follow = (u64, solidcraft_doc::Mat, solidcraft_doc::Mat, solidcraft_doc::Mat);
 
 /// The occurrences a solution moved (`next`, against where they were `before`), and the moves of
-/// an exploded view that follow them.
+/// an exploded view that follow them. `carried`: the parts [`carried_along`] gives.
 fn moved_by_solution(
     next: &mut [solidcraft_doc::Occurrence],
     before: impl Iterator<Item = (u64, solidcraft_doc::Mat)>,
+    carried: &std::collections::HashSet<u64>,
     adjust_base: bool,
     s: &Session,
 ) -> (BTreeSet<u64>, Vec<Follow>) {
@@ -851,6 +861,10 @@ fn moved_by_solution(
             if adjust_base {
                 let next_transform = n.transform;
                 n.adjust_base_for_direct_move(&transform, &next_transform);
+            } else if carried.contains(&n.id) {
+                // Moved without its captured start, it keeps where it stood: that is all the
+                // timeline's Capture Positions have to start it from (#32931).
+                n.base_transform.get_or_insert(transform);
             }
             moved.insert(n.id);
             if let Some(m) = s.exploded.get(&n.id).filter(|m| s.pending_moves.get(&n.id) == Some(m)) {
@@ -6274,14 +6288,47 @@ pub(crate) fn overlapping_pairs(boxes: &[Aabb3], limit: usize) -> (Vec<(usize, u
 /// are neither listed nor counted against `limit` or in the number left out.
 pub(crate) fn overlapping_pairs_where(boxes: &[Aabb3], limit: usize, keep: impl Fn(usize, usize) -> bool) -> (Vec<(usize, usize)>, usize) {
     let mut order: Vec<usize> = (0..boxes.len()).collect();
-    order.sort_by(|&a, &b| match (boxes.get(a), boxes.get(b)) {
-        (Some(a), Some(b)) => a.min.x.total_cmp(&b.min.x),
+    // Ties in a stable X sort are in input order. The tree can visit matches
+    // in any order, but the limit must keep the same prefix.
+    let by_x = |&i: &usize, &j: &usize| match (boxes.get(i), boxes.get(j)) {
+        (Some(a), Some(b)) => a.min.x.total_cmp(&b.min.x).then(i.cmp(&j)),
         _ => std::cmp::Ordering::Equal,
-    });
+    };
+    order.sort_unstable_by(by_x);
+    const ROW_CAPACITY: usize = 512;
+    // Reuse one traversal stack (median splits of u32 indices) and one row.
+    // If the optional storage is unavailable the original sweep still works.
+    let mut stack = Vec::new();
+    let mut hits = Vec::new();
+    let tree = if long_sparse_sweep(boxes, &order) && stack.try_reserve_exact(64).is_ok() && hits.try_reserve_exact(ROW_CAPACITY).is_ok() {
+        solidcraft_geom::Bvh::try_new(boxes).ok()
+    } else {
+        None
+    };
     let (mut pairs, mut skipped) = (Vec::new(), 0);
     for (k, &i) in order.iter().enumerate() {
         let Some(a) = boxes.get(i) else { continue };
-        for &j in order.iter().skip(k + 1) {
+        let mut candidates = order.get(k + 1..).unwrap_or_default();
+        if let Some(tree) = &tree {
+            hits.clear();
+            tree.visit_with(
+                &mut stack,
+                (),
+                |node, ()| a.meets(node).then_some(()),
+                |j, ()| {
+                    let j = j as usize;
+                    if hits.len() < ROW_CAPACITY && by_x(&i, &j).is_lt() {
+                        hits.push(j);
+                    }
+                },
+            );
+            // Dense row: sweep it directly. The scratch limit never drops a pair.
+            if hits.len() < ROW_CAPACITY {
+                hits.sort_unstable_by(by_x);
+                candidates = &hits;
+            }
+        }
+        for &j in candidates {
             let Some(b) = boxes.get(j) else { continue };
             // Sorted by min.x: once one starts past `a`, all later ones do.
             if b.min.x > a.max.x {
@@ -6303,6 +6350,27 @@ pub(crate) fn overlapping_pairs_where(boxes: &[Aabb3], limit: usize, keep: impl 
     }
     pairs.sort_unstable();
     (pairs, skipped)
+}
+
+/// A stack of plates can share X but be far apart on Y or Z. Sample runs
+/// in sweep order. For most runs, does the first box reach the last on X
+/// while meeting few of the boxes in between?
+/// The tree omits empty and non-finite boxes and uses u32 indices, so keep
+/// the original comparisons outside that domain.
+fn long_sparse_sweep(boxes: &[Aabb3], order: &[usize]) -> bool {
+    const RUN: usize = 2048;
+    const MAX_HITS: usize = 64;
+    if order.len() < 2 * RUN || u32::try_from(order.len()).is_err() {
+        return false;
+    }
+    let samples = order.windows(RUN).step_by(RUN / 4);
+    let half = samples.len() / 2;
+    let wide = samples.filter(|run| {
+        let Some(a) = run.first().and_then(|&i| boxes.get(i)) else { return false };
+        let Some(b) = run.last().and_then(|&i| boxes.get(i)) else { return false };
+        b.min.x <= a.max.x && run.iter().skip(1).filter_map(|&j| boxes.get(j)).filter(|b| a.meets(b)).nth(MAX_HITS).is_none()
+    });
+    wide.count() > half && boxes.iter().all(|b| !b.is_empty() && b.min.is_finite() && b.max.is_finite())
 }
 
 #[cfg(test)]
