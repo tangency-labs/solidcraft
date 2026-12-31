@@ -195,11 +195,7 @@ impl TrimmedFace<'_> {
 
 /// The curve of edge `e` of the caller's body `b`; without one, `operation`'s refusal of that
 /// input, naming the edge.
-fn curve_of<'b>(
-    b: &'b Brep,
-    e: EdgeId,
-    operation: &'static str,
-) -> solidcore::Result<&'b solidcore::curve::curve::Curve> {
+fn curve_of<'b>(b: &'b Brep, e: EdgeId, operation: &'static str) -> solidcore::Result<&'b Curve> {
     edge::curve(b, e)?.ok_or_else(|| {
         Failure::new(operation, QueryFailure::EdgeWithoutCurve)
             .at(EntityRef::Edge(e))
