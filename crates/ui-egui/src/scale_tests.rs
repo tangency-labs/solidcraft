@@ -341,6 +341,8 @@ pub(crate) fn view_frame(
         slot: model.1.clone(),
         sketch_key: 0,
         sketch_slot: none(),
+        grid_key: 0,
+        grid_slot: Default::default(),
         hl_key: highlight.0,
         hl_slot: highlight.1.clone(),
         pv_key: 0,
@@ -1331,6 +1333,49 @@ fn large_mesh_body_highlight_cost() {
         }
         println!("{line}");
     }
+}
+
+/// #7961: an edge in several pieces, picked piece by piece, is grouped once in a pass, and going
+/// past the other picks loses no piece. A slot across a pin's top cuts one arc of the rim where
+/// the side's seam ends, so that arc is two pieces of one edge.
+#[test]
+fn an_edge_in_pieces_is_grouped_once_in_a_pass() {
+    use solidcraft_engine::Sel;
+    use solidcraft_engine::pick_pieces::{Grouping, polyline_mid};
+    let mut h = Harness::new();
+    h.app.run("solid.cylinder", json!({"radius": 5, "height": 10})).unwrap();
+    h.app.run("solid.box", json!({"length": 2, "width": 20, "height": 3, "corner": [-1, -10, 9], "operation": "cut"})).unwrap();
+    let st = h.app.session.world_state().unwrap();
+    assert_eq!(st.bodies.len(), 1, "one slotted pin");
+    let b = &st.bodies[0];
+    let m = b.mesh();
+    let pick = |e: usize| Sel::Edge { body: b.name.clone(), index: e, point: polyline_mid(&m.edges[e]) };
+    let edges: Vec<usize> = (0..m.edges.len()).filter(|&e| m.edge_pickable(e)).collect();
+    let mut pass = Grouping::default();
+    let (mut kept, mut skipped): (Vec<Sel>, Vec<usize>) = (Vec::new(), Vec::new());
+    for &e in &edges {
+        assert!(!pass.gave(&st, &Sel::Body { name: b.name.clone() }), "a body is never skipped");
+        if pass.gave(&st, &pick(e)) {
+            skipped.push(e);
+            continue;
+        }
+        for piece in pass.group(&st, &pick(e)) {
+            if !kept.contains(&piece) {
+                kept.push(piece);
+            }
+        }
+    }
+    let mut every: Vec<Sel> = Vec::new();
+    for &e in &edges {
+        for piece in Grouping::default().group(&st, &pick(e)) {
+            if !every.contains(&piece) {
+                every.push(piece);
+            }
+        }
+    }
+    assert_eq!(kept, every, "the same pieces, in the same order");
+    let pieced = edges.iter().filter(|&&e| Grouping::default().group(&st, &pick(e)).len() == 2).count();
+    assert_eq!((pieced, skipped.len()), (2, 1), "the second piece of the parted arc, and no other pick, is gone past");
 }
 
 /// #34268: a selection of every edge and face of a body is drawn from one measure of the body's

@@ -1,7 +1,8 @@
 //! A face moved until the fillet that follows it rolls over a pin or a hole on the face beside
 //! it: the fillet is put back round the pin or hole, which stays. Each result is compared with
 //! the same shape made the other way round: moved first, filleted, and the pin joined or the
-//! hole cut last. And a flat side moved along the round wall it ends on, as far as that wall goes.
+//! hole cut last. So is a face moved away from the chamfer of a hole's slanted rim that ends on it.
+//! And a flat side moved along the round wall it ends on, as far as that wall goes.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -139,6 +140,304 @@ fn a_round_boss_grown_over_a_feature_keeps_it() {
         }
     }
     assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// The top of the base is an arc with half chord 42.5 and rise 4.
+/// Translate the whole part by `y_shift` to vary the rounding of the offsets.
+fn curved_base(y_shift: f64) -> Body {
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+    use std::f64::consts::FRAC_PI_2;
+
+    solidcore_ops::session::set_thread_fixes(
+        solidcore::kernel::UpstreamFixes::NAMES.iter().copied(),
+    )
+    .unwrap();
+    let line = |start, end| Curve::Line { start, end };
+    let x = [1.0, 0.0, 0.0];
+    let radius: f64 = (42.5 * 42.5 + 4.0 * 4.0) / 8.0;
+    #[allow(clippy::disallowed_methods)] // the sketch arc from its half chord
+    let half_angle = det::asin(42.5 / radius);
+    let yz = |y, z| [-40.0, y + y_shift, z];
+    let base = [
+        line(yz(-45.0, 0.0), yz(40.0, 0.0)),
+        line(yz(40.0, 0.0), yz(40.0, 20.0)),
+        Curve::Arc {
+            center: yz(-2.5, 24.0 - radius),
+            axis: x,
+            reference: [0.0, 1.0, 0.0],
+            radius,
+            start: FRAC_PI_2 - half_angle,
+            end: FRAC_PI_2 + half_angle,
+        },
+        line(yz(-45.0, 20.0), yz(-45.0, 0.0)),
+    ];
+    extrude(&base, x, 140.0, 0.0, DraftCorner::default(), true).unwrap()
+}
+
+/// An optional bow in the front follows the arc through the end centres,
+/// offset outwards by the end radius. For a 60 chord and 2.5 rise the
+/// centres lie on a circle of radius 181.25, centred at (30, 183.75).
+fn round_ended_boss(y_shift: f64, bowed: bool) -> Body {
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+    use std::f64::consts::{FRAC_PI_2, PI};
+
+    let base = curved_base(y_shift);
+    let xy = |x, y| [x, y + y_shift, 10.0];
+    let z = [0.0, 0.0, 1.0];
+    let arc = |cx, cy, radius, start, end| Curve::Arc {
+        center: xy(cx, cy),
+        axis: z,
+        reference: [1.0, 0.0, 0.0],
+        radius,
+        start,
+        end,
+    };
+    let line = |start, end| Curve::Line { start, end };
+    let (front, angle) = if bowed {
+        #[allow(clippy::disallowed_methods)] // half the angle subtended by the chord
+        let a = det::asin(30.0 / 181.25);
+        (arc(30.0, 183.75, 186.25, -FRAC_PI_2 - a, -FRAC_PI_2 + a), a)
+    } else {
+        (line(xy(0.0, 0.0), xy(60.0, 0.0)), 0.0)
+    };
+    let boss = [
+        front,
+        arc(60.0, 5.0, 5.0, -FRAC_PI_2 + angle, FRAC_PI_2),
+        line(xy(60.0, 10.0), xy(0.0, 10.0)),
+        arc(0.0, 5.0, 5.0, FRAC_PI_2, PI + FRAC_PI_2 - angle),
+    ];
+    let post = extrude(&boss, z, 25.0, 0.0, DraftCorner::default(), true).unwrap();
+    joined(base, post, BooleanOp::Union)
+}
+
+/// Independent volume calculation for all three profiles. At y (before translation)
+/// the post above the base is H(y) = 11 + R - sqrt(R² - (y + 2.5)²) high.
+/// By Green's theorem integrate (x - 30) H(y) dy around the outline, then subtract
+/// the integral at d = 0. On each arc use (x, y) = centre + (r + d)(cos t, sin t)
+/// with unchanged end angles. Values below use Simpson's rule with 4096 panels.
+fn check_boss(b: &Body, picks: &[[f64; 2]], d: f64, want: f64) {
+    let before = b.volume(1e-10).unwrap();
+    let order = b.to_record().unwrap().1;
+    let walls: Vec<_> = picks
+        .iter()
+        .map(|&[x, y]| b.face_at(&order, [x, y, 30.0], 1e-6).unwrap().unwrap())
+        .collect();
+    let result = offset_faces(b, &order, &walls, d);
+    assert!(result.is_ok(), "{d}: {result:?}");
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{d}: {}", report.text);
+    let got = b.volume(1e-10).unwrap() - before;
+    assert!((got - want).abs() < 1e-6, "{d}: {got} against {want}");
+}
+
+#[test]
+fn rounded_boss_walls_move_together_on_a_curved_base() {
+    let picks = [[30.0, 0.0], [65.0, 5.0], [30.0, 10.0], [-5.0, 5.0]];
+    for (d, want) in [
+        (-0.5, -836.752_399_508),
+        (-0.05, -84.495_526_596),
+        (0.5, 855.014_671_114),
+    ] {
+        check_boss(&round_ended_boss(0.0, false), &picks, d, want);
+    }
+}
+
+#[test]
+fn translated_boss_on_a_curved_base() {
+    let picks = [[30.0, 95.0], [65.0, 100.0], [30.0, 105.0], [-5.0, 100.0]];
+    for (d, want) in [
+        (-0.1, -168.808_524_411),
+        (0.1, 169.539_006_948),
+        (-0.3, -504.237_054_511),
+    ] {
+        check_boss(&round_ended_boss(95.0, false), &picks, d, want);
+    }
+}
+
+#[test]
+fn arc_front_and_round_ends_on_a_curved_base() {
+    let picks = [[30.0, -2.5], [65.0, 5.0], [30.0, 10.0], [-5.0, 5.0]];
+    for (d, want) in [
+        (-0.5, -837.889_518_926),
+        (-0.05, -84.614_204_372),
+        (0.5, 856.262_307_620),
+    ] {
+        check_boss(&round_ended_boss(0.0, true), &picks, d, want);
+    }
+}
+
+#[test]
+fn filleted_rectangle_on_a_curved_base() {
+    // Four quarter circles centred at x = -3 or 63, y = 2 or 8.
+    let s = std::f64::consts::SQRT_2;
+    let picks = [
+        [30.0, 0.0],
+        [63.0 + s, 2.0 - s],
+        [65.0, 5.0],
+        [63.0 + s, 8.0 + s],
+        [30.0, 10.0],
+        [-3.0 - s, 8.0 + s],
+        [-5.0, 5.0],
+        [-3.0 - s, 2.0 - s],
+    ];
+    for (d, want) in [
+        (-0.5, -865.573_285_103),
+        (-0.05, -87.379_391_458),
+        (0.5, 883.876_588_397),
+    ] {
+        let base = curved_base(0.0);
+        let post = make_box([-5.0, 0.0, 10.0], [70.0, 10.0, 25.0]).unwrap();
+        let b = joined(base, post, BooleanOp::Union);
+        let corners = [
+            [-5.0, 0.0, 30.0],
+            [65.0, 0.0, 30.0],
+            [65.0, 10.0, 30.0],
+            [-5.0, 10.0, 30.0],
+        ];
+        let edges = solidcore_ops::pick::edges(&b, &corners, 1e-6)
+            .unwrap()
+            .unwrap();
+        blend(&b, Blend::Round, &edges, &[2.0; 4], &[], Corners::Filled).unwrap();
+        check_boss(&b, &picks, d, want);
+    }
+}
+
+/// Each arc rises 0.004 mm more than its half chord. Its two intersections with
+/// the side wall are distinct even though the crown is within tolerance.
+#[test]
+fn nearly_tangent_round_ended_boss_on_cylinder_keeps_direct_meeting() {
+    use solidcore::math::det;
+    use solidcore::offset::offset_executive::reach::{local_extension_reach, EdgeBounds};
+    use solidcore::primitive::api_surface_ops::create_offset_surface;
+    use solidcore::surface::{cone::Cone, surface::SurfaceKind};
+    use solidcore::topology::face::p2::upward_faceuse;
+    use solidcore_ops::session::with_body;
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+    use std::f64::consts::{PI, TAU};
+
+    solidcore_ops::session::set_thread_fixes(
+        solidcore::kernel::UpstreamFixes::NAMES.iter().copied(),
+    )
+    .unwrap();
+    let x = [1.0, 0.0, 0.0];
+    let z = [0.0, 0.0, 1.0];
+    let seam = 0.6131;
+    let circle = Curve::Arc {
+        center: [-83.625, 0.0, 0.0],
+        axis: x,
+        reference: [0.0, 1.0, 0.0],
+        radius: 55.75,
+        start: seam,
+        end: seam + TAU,
+    };
+    let base = extrude(&[circle], x, 167.25, 0.0, DraftCorner::default(), true).unwrap();
+
+    // Equate the distances of (cx, 0) from (tip, 0) and (a, h).
+    let (a, h, tip) = (7.68, 7.7, 15.383_999_999_999_999);
+    let cx = (tip * tip - a * a - h * h) / (2.0 * (tip - a));
+    let radius = det::sqrt((cx - a) * (cx - a) + h * h);
+    #[allow(clippy::disallowed_methods)] // half-angle of the sketch arc from its chord endpoints
+    let angle = det::atan2(h, a - cx);
+    let arc = |center, start, end| Curve::Arc {
+        center: [center, 0.0, 0.0],
+        axis: z,
+        reference: x,
+        radius,
+        start,
+        end,
+    };
+    let side = |x, y| Curve::Line {
+        start: [x, y, 0.0],
+        end: [-x, y, 0.0],
+    };
+    let profile = [
+        arc(cx, -angle, angle),
+        side(a, h),
+        arc(-cx, PI - angle, PI + angle),
+        side(-a, -h),
+    ];
+    let post = extrude(&profile, z, 40.45, 0.0, DraftCorner::default(), true).unwrap();
+    post.transform(&[
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 22.3, 1.0],
+    ])
+    .unwrap();
+
+    // Read the post and the join as the command does. Recognising the
+    // cylinders on their rational forms changes the rounding at the trim.
+    let read = |body: &Body| {
+        let (b, order) = Body::from_record(&body.to_record().unwrap().0, true).unwrap();
+        with_body("recognise cylinders", &b, |k, brep| {
+            for &id in &order.faces {
+                let surface = brep.face_mut(id)?.surface.as_mut().unwrap();
+                if let SurfaceKind::Cone(c) = surface.kind_with_nurb(k)? {
+                    *surface = Cone::is_nurb_surface_cylinder(k, c.rev().base(), 1.0)?
+                        .unwrap()
+                        .into();
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        b
+    };
+    let joined = joined(base, read(&post), BooleanOp::Union);
+    let order = joined.to_record().unwrap().1;
+    let picks = [
+        [tip, 0.0, 61.75],
+        [-tip, 0.0, 61.75],
+        [0.0, h, 61.75],
+        [0.0, -h, 61.75],
+    ];
+    let walls = picks.map(|p| joined.face_at(&order, p, 1e-5).unwrap().unwrap());
+
+    let b = read(&joined);
+    let order = b.own_order();
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let before = b.volume(1e-10).unwrap();
+    // The nearer root at y = 7.5 is cx - sqrt((r - 0.2)² - 7.5²).
+    // From (a, h) this moves x by 0.0000523 and z by the difference of
+    // sqrt(55.75² - y²) at the two heights. Check the reach even when
+    // the trim happens to succeed with the farther root in its bound.
+    let reach = with_body("wall reach", &b, |k, brep| {
+        let mut offsets = Vec::new();
+        for wall in walls {
+            let id = order.faces[wall];
+            let surface = brep.face(id)?.surface.as_ref().unwrap();
+            offsets.push((id, create_offset_surface(k, surface, -0.2)?));
+        }
+        let moved: Vec<_> = offsets.iter().map(|(id, s)| (*id, s)).collect();
+        let side = upward_faceuse(brep, order.faces[walls[2]])?.unwrap();
+        Ok(
+            local_extension_reach(k, brep, side, &moved, &[], 1e-3, &mut EdgeBounds::default())?
+                .unwrap()
+                .reach,
+        )
+    })
+    .unwrap();
+    solidcore_ops::offset::offset_faces_with(
+        &b,
+        &order,
+        &walls,
+        -0.2,
+        solidcore_ops::Contract::Closed,
+    )
+    .unwrap();
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+
+    // As in check_boss, integrate x H(y) dy, with H = 62.75 - sqrt(55.75² - y²).
+    // At distance d the right arc ends at cos(t) = -sqrt(1 - ((h+d)/(r+d))²).
+    // Subtracting the integrals at d = -0.2 and 0 gives -115.565846591 mm³.
+    let change = b.volume(1e-10).unwrap() - before;
+    assert!((change + 115.565_847).abs() < 5e-7, "{change}");
+    assert!(
+        (reach - 0.201_884_715).abs() < b.tolerance().unwrap(),
+        "{reach}"
+    );
 }
 fn line(a: [f64; 2], b: [f64; 2]) -> Curve {
     Curve::Line {
@@ -531,6 +830,129 @@ fn a_round_that_grazes_a_hole_in_a_low_boss_does_not_run_down_into_it() {
     let b = walled_boss(WALL + d, WALL + d + off, boss, &holes);
     let e = round_foot(&b, WALL + d, r).unwrap_err().to_string();
     assert!(e.contains("would remove the hole"), "the fillet: {e}");
+}
+
+/// A block 45 by 30 whose top, at `top`, falls off at 45 degrees below x = `line`, with holes
+/// through it: each `[x, y, radius, chamfer]`, the chamfer on its rim in the slope (0: none).
+fn sloped_block(line: f64, top: f64, holes: &[[f64; 4]]) -> Body {
+    let mut b = make_box([0.0; 3], [45.0, 30.0, top]).unwrap();
+    let chamfered = |b: Body, at: [f64; 3], size: f64| {
+        let edge = solidcore_ops::pick::edges(&b, &[at], 1e-3)
+            .unwrap()
+            .unwrap()[0];
+        blend(&b, Blend::Chamfer, &[edge], &[size], &[], Corners::Filled).unwrap();
+        b
+    };
+    b = chamfered(b, [0.0, 15.0, top], line);
+    for &[x, y, r, _] in holes {
+        let tool = make_cylinder([x, y, -1.0], r, top + 2.0).unwrap();
+        b = joined(b, tool, BooleanOp::Subtract);
+    }
+    for &[x, y, r, size] in holes {
+        if size > 0.0 {
+            b = chamfered(b, [x - r, y, x - r + top - line], size);
+        }
+    }
+    b
+}
+
+/// The top moved up beside a hole that opens in it and in the slope, its rim in the slope
+/// chamfered: the slope grows up past the hole, and the chamfer with it, at the size it has. The
+/// chamfer's surface was carried on in straight lines instead: the chamfer came out a little off,
+/// and once the slope's upper edge passed the hole's widest place the move was refused. So were many
+/// moves down, which trim the chamfer.
+#[test]
+fn a_top_moved_beside_a_chamfered_slanted_rim_takes_the_chamfer_along() {
+    // (name, where the slope starts, holes, moves)
+    type Case<'a> = (&'a str, f64, &'a [[f64; 4]], &'a [f64]);
+    let hole = [12.0, 14.0, 3.3, 1.3];
+    let small = [12.0, 24.0, 2.6, 0.6];
+    let plain = [35.0, 15.0, 4.0, 0.0];
+    // (up: the slope's upper edge short of the holes' widest places, and past them)
+    let up: &[f64] = &[0.4, 1.0, 3.0, 3.5];
+    // (down: that edge still past the hole's widest place, then short of it)
+    let down: &[f64] = &[-0.5, -1.5, -2.5];
+    let cases: [Case; 4] = [
+        ("one hole", 10.0, &[hole], up),
+        ("two sizes", 10.0, &[hole, small], up),
+        ("a plain hole in the top", 10.0, &[hole, plain], up),
+        ("mostly in the slope", 12.6, &[[11.75, 9.3, 3.0, 0.5]], down),
+    ];
+    let mut failed = Vec::new();
+    for (what, line, holes, moves) in cases {
+        for &d in moves {
+            let what = format!("{what}, by {d}");
+            // (a chamfer that is only trimmed keeps its fitted net)
+            let near = if d > 0.0 { 1e-6 } else { 2e-5 };
+            match moved(sloped_block(line, 15.0, holes), [43.0, 28.0, 15.0], d) {
+                Ok(got) => {
+                    let want = sloped_block(line + d, 15.0 + d, holes);
+                    let [got, want] = [got, want].map(|b| b.volume(1e-10).unwrap());
+                    let off = (got - want).abs();
+                    if off.is_nan() || off > near {
+                        failed.push(format!("{what}: {got} against {want}"));
+                    }
+                }
+                Err(e) => failed.push(format!("{what}: {e}")),
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// A block 45 by 30 and `top` high whose top slopes down (30 degrees) from x = `line` to its side at
+/// x = 0, with a round hole through it near that line, the hole's rim in the slope chamfered by
+/// `size` (0: not at all).
+fn gently_sloped_block(line: f64, top: f64, size: f64) -> Body {
+    let [run, drop] = [10.840_205, 6.258_595];
+    let [x, y, r] = [12.380_524, 11.720_824, 2.205_354];
+    let corners = [
+        [0.0, 0.0],
+        [45.0, 0.0],
+        [45.0, top],
+        [line, top],
+        [0.0, top - line * drop / run],
+    ];
+    let outline: Vec<Curve> = (0..5)
+        .map(|i| {
+            let at = |i: usize| [corners[i % 5][0], 0.0, corners[i % 5][1]];
+            Curve::Line {
+                start: at(i),
+                end: at(i + 1),
+            }
+        })
+        .collect();
+    let along = [0.0, 1.0, 0.0];
+    let block = extrude(&outline, along, 30.0, 0.0, DraftCorner::default(), true).unwrap();
+    let tool = make_cylinder([x, y, -1.0], r, top + 2.0).unwrap();
+    let b = joined(stored(&block), tool, BooleanOp::Subtract);
+    if size > 0.0 {
+        let rim = [x - r, y, top - (line - x + r) * drop / run];
+        let edge = solidcore_ops::pick::edges(&b, &[rim], 1e-3)
+            .unwrap()
+            .unwrap()[0];
+        blend(&b, Blend::Chamfer, &[edge], &[size], &[], Corners::Filled).unwrap();
+    }
+    b
+}
+
+/// The top moved until the slope's upper edge has passed the whole hole, up or down: the hole then
+/// lies wholly in the slope or wholly in the top, and the move is refused or gives that block. Down,
+/// it left a fin of the old slope standing in front of the hole, between two new upright walls, and
+/// a volume above that of the block with a plain hole.
+#[test]
+fn a_top_moved_past_a_whole_chamfered_hole_leaves_no_fin() {
+    let (line, top) = (10.840_205, 16.906_641);
+    let slope = 6.258_595 / line;
+    for (d, chamfer_left) in [(-2.725_763, 0.0), (3.5, 0.327_981), (5.0, 0.327_981)] {
+        let b = gently_sloped_block(line, top, 0.327_981);
+        let Ok(got) = moved(b, [44.3, 29.3, top], d) else {
+            continue;
+        };
+        let want = gently_sloped_block(line + d / slope, top + d, chamfer_left);
+        let [got, want] = [got, want].map(|b| b.volume(1e-10).unwrap());
+        assert!((got - want).abs() < 2e-5, "by {d}: {got} against {want}");
+    }
 }
 
 /// How deep the plates below are.
