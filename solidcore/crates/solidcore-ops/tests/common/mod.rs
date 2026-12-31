@@ -17,7 +17,7 @@ use solidcore::topology::loopuse;
 use solidcore::topology::topology::NotifyRecords;
 use solidcore::topology::EdgeuseId;
 use solidcore::{Brep, EdgeId, FaceId, Vec3};
-use solidcore_ops::{make_box, session, Body};
+use solidcore_ops::{make_box, session, Body, CheckLevel};
 
 /// The body `f` builds on a kernel with every fix on, as an ops body (through its `.smb` bytes).
 pub fn built(f: impl FnOnce(&mut Kernel) -> solidcore::Result<Brep>) -> Body {
@@ -166,4 +166,21 @@ pub fn wall_angle(k: &Kernel, b: &Brep, e: EdgeId, p: Vec3) -> f64 {
     };
     let (n, m) = (normal(*f), normal(*g));
     det::atan2(n.cross(m).length(), n.dot(m).abs())
+}
+
+/// `a` and `b` combined by `op` much as the application does: a contact read one way is read
+/// the other way where the check refuses the result.
+pub fn settled(
+    a: &Body,
+    b: &Body,
+    op: solidcore_ops::boolean::BooleanOp,
+) -> solidcore_ops::Result<Option<Body>> {
+    session::settling_contacts(
+        || solidcore_ops::boolean::boolean(a.copy()?, b.copy()?, op),
+        |made| match made {
+            Ok(Some(body)) => body.check(CheckLevel::All).is_ok_and(|r| r.is_valid()),
+            Ok(None) => true,
+            Err(_) => false,
+        },
+    )
 }

@@ -9,7 +9,8 @@ use solidcraft_doc::FeatureKind;
 use solidcraft_doc::expr::{self, Kind};
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{
-    Analysis, ConstraintKind, CurveKind, Hold, Sketch, joints_doubled_back, keep_point_order, keep_sides_at_zero, solve_with, turns_a_corner,
+    Analysis, ConstraintKind, CurveKind, Hold, Sketch, angle_labels, joints_doubled_back, keep_angle_labels, keep_point_order, keep_sides_at_zero,
+    solve_with, turns_a_corner,
 };
 
 use super::{CommandSpec, sketch_store};
@@ -296,7 +297,7 @@ fn check_pending_move_delete(s: &Session, name: &str, cmd: &str) -> Result<()> {
 
 // These edits participate in Session::execute's snapshot alongside the document.
 // Returning an error here restores all pending steps, joint bases and the name tree.
-fn rename_pending<'a>(s: &mut Session, lookup: &dyn Fn(&str) -> Option<&'a str>) -> Result<usize> {
+pub(super) fn rename_pending<'a>(s: &mut Session, lookup: &dyn Fn(&str) -> Option<&'a str>) -> Result<usize> {
     let mut n = 0;
     let mut rewrite = |input: &str| -> Result<Option<String>> {
         let updated = expr::rename_references(input, lookup);
@@ -725,6 +726,11 @@ fn keep_dimension_start(s: &mut Session, name: &str) {
         if s.doc.apply_dimension_values(&vals, &mut trial).is_err() {
             continue;
         }
+        // The solve holds every curve a released offset follows; the one this dimension names is
+        // not enough (#10658).
+        if trial.moves_released_offsets_only(&stored.driving_values()) {
+            continue;
+        }
         let reference: Vec<_> = stored.points.iter().map(|p| p.pos).collect();
         let offsets = !(trial.offsets.is_empty() && trial.freeform_offsets.is_empty() && trial.freeform_chain_offsets.is_empty());
         let hold = Hold { points, radii: Vec::new() };
@@ -771,6 +777,7 @@ fn keep_dimension_start(s: &mut Session, name: &str) {
             for (p, q) in kept.points.iter_mut().zip(&trial.points) {
                 p.pos = q.pos;
             }
+            keep_angle_labels(&mut kept, &angle_labels(stored));
             for (c, t) in kept.constraints.iter_mut().zip(&trial.constraints) {
                 keep_point_order(&mut c.kind, &t.kind);
             }
@@ -826,6 +833,7 @@ fn keep_lines_at_rounds(s: &mut Session) {
         for (p, at) in kept.points.iter_mut().zip(places) {
             p.pos = at;
         }
+        keep_angle_labels(&mut kept, &angle_labels(stored));
         let _ = sketch_store::write(s.doc_mut(), *id, kept);
     }
 }
@@ -1327,10 +1335,31 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let solved = s.solved_sketches();
     let issues_before = s.joint_issues_before_a_change();
+    let live_before = s.model.state().driven_params();
+    let before = s.doc.param_values_with(Some(&live_before)).0;
     let names = s.doc_mut().import_params(&text)?;
+    move_sketches_as_a_change(s, &names, &before);
     s.settle_value_edit(&solved)?;
     let mate_warnings = broken_mates(s, &issues_before);
     reply(cmd, ParamImportResult { imported: names, errors: failing(s), param_warnings: Vec::new(), mate_warnings })
+}
+
+/// Two sketch steps `parameters.change` takes before the rebuild, for the imported parameters
+/// whose value differs from `before`: a negative distance flips its side, and rounded corners
+/// keep their sides. A new parameter drives nothing yet.
+fn move_sketches_as_a_change(s: &mut Session, names: &[String], before: &std::collections::BTreeMap<String, expr::Value>) {
+    let after = s.doc.param_values().0;
+    let changed: std::collections::BTreeSet<&str> =
+        names.iter().map(String::as_str).filter(|n| before.get(*n).is_some_and(|old| after.get(*n) != Some(old))).collect();
+    if changed.is_empty() {
+        return;
+    }
+    for name in changed {
+        if let Some(expr) = s.doc.param(name).map(|p| p.expr.clone()) {
+            normalize_negative_dimension(s, name, &expr);
+        }
+    }
+    keep_lines_at_rounds(s);
 }
 
 fn evaluate(s: &mut Session, p: &Value) -> Result<Value> {
