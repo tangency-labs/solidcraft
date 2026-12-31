@@ -1226,7 +1226,9 @@ ground, carried on under it, meets that round's cylinder further down. That cyli
 round its axis to the edge, as the same cylinder, and the round taken off exactly
 (`FilletRemoval::set_continue_cylinders`). Ground that passes the cylinder without meeting it leaves no
 such edge, and the move is refused. So is one after which the round, put back, touches that cylinder past
-where it ended before (`refuse_past_carried_ends`): the two rounds no longer meet there, and the wall
+where it ended before (`refuse_past_carried_ends`), whether the cylinder was carried on by
+`set_continue_cylinders`, by `FeatureExecutive` defeature on a pocket, or past a partial cylinder's
+equator during the move (solidcraft#43491): the two rounds no longer meet there, and the wall
 between them would have to come back. A named
 face that is itself a clean round (a fillet of circular section and constant radius between two
 faces that meet at an angle, as `IdentifyFillet` finds it, that can be taken off and put back) is not
