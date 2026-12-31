@@ -333,11 +333,16 @@ segment is a normal sketch line, ready to close a profile.
 
 Tangents through an external point take a circle or circular arc, the external point, and a
 click choosing the desired preview. A common tangent takes two circles/arcs and a click choosing
-the solution. Contacts outside an arc's drawn sweep are excluded. A tangent at a curve point
-takes a circle/arc and a contact point, or an endpoint of an open spline or conic. Interior
-free-form contacts and ellipse tangents are not supported by these tools yet. A bisector takes
-two intersecting straight lines; click near the desired one of the two preview lines. Parallel
-or coincident references have no unique angle bisector and are refused.
+the solution. Contacts outside an arc's drawn sweep are excluded. With the Sketch Palette's Line
+Type at Infinite it is an infinite line; with any other type it is a segment of that type that
+ends at the two touching points and follows them as the curves change (`bounded` in a command
+call). With Preferences › Sketch › **Classic construction line tools** on, the Line Type leaves this
+tool alone and the line is always infinite. Like any point held on an arc, an end stays on the arc's
+circle when the arc is shortened past it later. A tangent at a curve point takes a circle/arc and a contact point, or an endpoint of an
+open spline or conic. Interior free-form contacts and ellipse tangents are not supported by these
+tools yet. A bisector takes two intersecting straight lines; click near the desired one of the
+two preview lines. Parallel or coincident references have no unique angle bisector and are
+refused.
 
 Each placement is one undo step. Direction, parallel, perpendicular, tangency and bisector
 relations are kept as ordinary sketch constraints; the reference geometry follows later edits
@@ -1003,6 +1008,12 @@ Under-constrained geometry is blue and fully constrained geometry turns dark, an
 shows the remaining degrees of freedom. A constraint or dimension that would over-constrain the
 sketch is refused rather than applied. Drag a point to move it; the solver keeps every
 constraint while you drag.
+
+A loose construction line counts too, although the shape itself may be fully placed. Turn on
+**More › Ignore loose construction** in the Sketch Palette to count only what can still
+move the drawing. The palette, the status bar and the Sketch Report then leave out what is free in
+construction geometry alone; a construction line that carries part of the drawing still counts.
+The option is off until you turn it on, and it is kept for the next sketch.
 
 If sketch lines are hard to see on your screen, Preferences › Sketch › **Sketch line thickness**
 draws them up to three times as thick, in the open sketch and in finished ones. The colours come
