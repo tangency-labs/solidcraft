@@ -2394,59 +2394,57 @@ pub struct FaceSpot {
     pub surface: Option<solidcraft_kernel::FaceSurface>,
 }
 
-/// The incentre and inradius of the roomiest triangle (greatest inradius) of each face of a mesh,
-/// of face `only` alone if given.
-fn roomiest(m: &Mesh, only: Option<usize>) -> Vec<Option<(f64, Vec3)>> {
-    let mut best = vec![None; m.tri_face.iter().map(|f| *f as usize + 1).max().unwrap_or(0)];
-    for (t, f) in m.triangles.iter().zip(&m.tri_face) {
-        let f = *f as usize;
-        if only.is_some_and(|i| i != f) {
-            continue;
-        }
-        let Some([a, b, c]) = m.tri(t) else { continue };
-        // The incentre weighs each corner by the side opposite it; the inradius is area / half the perimeter.
-        let (la, lb, lc) = (b.dist(c), c.dist(a), a.dist(b));
-        let perimeter = la + lb + lc;
-        let radius = (b - a).cross(c - a).len() / perimeter;
-        let centre = (a * la + b * lb + c * lc) / perimeter;
-        if let Some(slot) = best.get_mut(f)
-            && radius.is_finite()
-            && centre.is_finite()
-            && slot.is_none_or(|(old, _)| radius > old)
-        {
-            *slot = Some((radius, centre));
-        }
-    }
-    best
-}
-
-/// Keep the established roomiest-triangle point where a face has display triangles: saved
-/// picks and named-face lookup use it, including on long, narrow swept faces. Move it onto an
-/// analytic surface only while it stays well inside that triangle. A B-rep face without a
-/// usable triangle still exists and gets the kernel's trim-aware interior point instead.
-fn spot(b: &ModelBody, index: usize, roomiest: Option<(f64, Vec3)>) -> Option<FaceSpot> {
-    let surface = solidcraft_kernel::face_surface(&b.body, index);
-    if let Some((radius, centre)) = roomiest {
-        let point = surface.and_then(|s| s.nearest(centre)).filter(|q| q.dist(centre) <= radius * 0.5).unwrap_or(centre);
-        return Some(FaceSpot { point, surface });
-    }
-    if !b.body.is_mesh() {
-        let point = b.body.point_inside_face(index).ok().filter(|p| p.is_finite())?;
-        return Some(FaceSpot { point, surface });
-    }
-    None
+/// Where face `index` of `b` is (`None`: the kernel has no point of it).
+pub fn face_spot(b: &ModelBody, index: usize) -> Option<FaceSpot> {
+    spots(b, &[index]).pop().flatten()
 }
 
 /// [`face_spot`] of every face of a body, in canonical order.
 pub fn face_spots(b: &ModelBody) -> Vec<Option<FaceSpot>> {
-    let best = roomiest(&b.mesh(), None);
-    let count = if b.body.is_mesh() { best.len() } else { b.body.face_count() };
-    (0..count).map(|i| spot(b, i, best.get(i).copied().flatten())).collect()
+    spots(b, &(0..b.body.face_count()).collect::<Vec<_>>())
 }
 
-/// Where face `index` of `b` is (`None`: no usable triangle or kernel interior point).
-pub fn face_spot(b: &ModelBody, index: usize) -> Option<FaceSpot> {
-    spot(b, index, roomiest(&b.mesh(), Some(index)).get(index).copied().flatten())
+/// Where each of `faces` of `b` is, from the exact body, never its display mesh: the kernel's point
+/// inside the face. Where the body doesn't find the face at that point, it is one of the kernel's
+/// points over the face where it does ([`point_over`]): another solid's face can lie there too, and
+/// the point inside a small corner patch can lie off it (#44686). A mesh body's one face has a point
+/// on its largest triangle.
+fn spots(b: &ModelBody, faces: &[usize]) -> Vec<Option<FaceSpot>> {
+    let given = b.body.points_inside_faces(faces).unwrap_or_default();
+    let inside: Vec<Option<Vec3>> = faces
+        .iter()
+        .enumerate()
+        .map(|(i, &face)| {
+            // (given with the normal there: a face without one is asked for its point alone)
+            let point = given.get(i).copied().flatten().map(|(point, _)| point);
+            point.or_else(|| b.body.point_inside_face(face).ok()).filter(|p| p.is_finite())
+        })
+        .collect();
+    let mut found = b.body.faces_at_points(&inside.iter().flatten().copied().collect::<Vec<_>>()).unwrap_or_default().into_iter();
+    let over = std::cell::OnceCell::new();
+    let spot = |(&face, inside): (&usize, Option<Vec3>)| {
+        let picks = inside.is_some() && found.next().flatten() == Some(face);
+        let point = if picks || b.body.is_mesh() { inside } else { point_over(b, face, over.get_or_init(|| points_over(b))).or(inside) };
+        Some(FaceSpot { point: point?, surface: solidcraft_kernel::face_surface(&b.body, face) })
+    };
+    faces.iter().zip(inside).map(spot).collect()
+}
+
+/// The kernel's points over the faces of `b`, for the few faces its point inside doesn't pick.
+fn points_over(b: &ModelBody) -> Vec<solidcraft_kernel::api::AreaSample> {
+    /// The points over the body for each side of its box, and the most of them.
+    const ACROSS: f64 = 64.0;
+    const MOST: usize = 4096;
+    b.body.area_samples(b.body.size() / ACROSS, MOST, solidcraft_kernel::api::AreaPart::ALL).map(|made| made.points).unwrap_or_default()
+}
+
+/// Of the points `over` the faces of `b`, the one of face `face` that stands for the most of it among
+/// those where the exact body finds that face (a point of its edges stands for none), else any of them.
+fn point_over(b: &ModelBody, face: usize, over: &[solidcraft_kernel::api::AreaSample]) -> Option<Vec3> {
+    let own: Vec<_> = over.iter().filter(|p| p.face == face).collect();
+    let found = b.body.faces_at_points(&own.iter().map(|p| p.point.into()).collect::<Vec<_>>()).unwrap_or_default();
+    let picks = own.iter().zip(found).filter(|(_, found)| *found == Some(face)).map(|(p, _)| p);
+    picks.max_by(|p, q| p.area.total_cmp(&q.area)).map(|p| p.point.into())
 }
 
 /// Picks from the names listed by `model.faces` on one solid. The caller resolves any
@@ -2479,14 +2477,15 @@ pub fn named_face_picks<'a>(st: &ModelState, body: Option<&str>, requested: &[&'
     if faces.is_empty() {
         return HashMap::new();
     }
-    let spots = face_spots(b);
+    // (before the probe, which nothing may call back into the kernel under)
+    let spots: HashMap<usize, FaceSpot> = faces.values().filter_map(|&face| Some((face, face_spot(b, face)?))).collect();
     // Check the analytic spots against the actual trimmed faces in one kernel session.
     // A spot off the face or without an analytic surface still needs named_face_point's
-    // full projection. Never call back into the kernel while holding the probe.
+    // full projection.
     solidcraft_kernel::probe::probe(&b.body, "named face picks", |probe| {
         let mut picks = HashMap::new();
         for (name, face) in faces {
-            if let Some(Some(spot)) = spots.get(face)
+            if let Some(spot) = spots.get(&face)
                 && spot.surface.is_some()
                 && probe.lies_on_face(face, spot.point.into(), 1e-12)
             {
@@ -2507,9 +2506,8 @@ pub fn named_face_point(st: &ModelState, body: Option<&str>, name: &str) -> Resu
     face_pick(b, hit.face).ok_or_else(|| format!("face `{name}` has no surface to pick"))
 }
 
-/// A point on face `face` of `b` that picks it (`None`: it has no triangles). The spot starts on a
-/// display triangle. Project it onto the known face before exact face-name capture; a non-analytic
-/// curved face has no analytic projection in `spot`. When the exact projection finds nothing, the
+/// A point on face `face` of `b` that picks it (`None`: the kernel places no point in it): its
+/// [`face_spot`], where the kernel's nearest-point query finds the face. When that finds nothing, the
 /// spot itself is returned.
 pub(crate) fn face_pick(b: &ModelBody, face: usize) -> Option<Vec3> {
     let spot = face_spot(b, face)?;

@@ -16914,6 +16914,32 @@ fn shell_outward_makes_every_wall_of_solids_that_touch() {
     }
 }
 
+/// #45508: in the body of [`shell_outward_makes_every_wall_of_solids_that_touch`] the block's end lies
+/// on the middle of the cube's side. The point `model.faces` lists for either solid's faces lies on
+/// that face, and it picks that face wherever the face has a place of its own: the cube's side beside
+/// the block does, the block's end does not.
+#[test]
+fn listed_face_points_pick_the_faces_of_solids_that_touch() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/touching-blocks.step");
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": path}));
+    let listed = run(&mut s, "model.faces", json!({"body": "Import"}));
+    let state = s.model.state();
+    let body = &state.body("Import").unwrap().body;
+    assert_eq!([body.face_count(), body.edge_count(), body.vertex_count()], [12, 24, 16]);
+    let mut shared = Vec::new();
+    for (index, face) in listed["faces"].as_array().unwrap().iter().enumerate() {
+        let at = |k: usize| face["point"][k].as_f64().unwrap();
+        let point = cad_values::Vec3::new(at(0), at(1), at(2));
+        assert!(body.point_lies_on_face(index, point, 1e-9).unwrap().is_some(), "{point:?} is off face {index}");
+        if body.face_at_point(point).unwrap() != Some(index) {
+            shared.push(face["area"].as_f64().unwrap());
+        }
+    }
+    // The block's end, 50 x 50 mm, lies on the cube's side with all of its area.
+    assert!(shared.iter().all(|area| rel(*area, 2500.0) < 1e-9) && shared.len() <= 1, "{shared:?}");
+}
+
 /// #41893: the two blocks of [`shell_outward_makes_every_wall_of_solids_that_touch`] with a gap
 /// between them that is as wide as a wall, or as the walls of both: these meet in it.
 #[test]
