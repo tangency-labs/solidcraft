@@ -1,9 +1,10 @@
 //! Rebuild as Timeline (`import.rebuild_timeline`, #37828, #37754): an imported turned part's
 //! half-section or a straight part's profile, read beside the window, with a value and a Keep tick
 //! for each dimension that drives, and for a straight part which of two does. An edit can be tried
-//! on the result first. The view shows what was found and marks each face it does not explain. OK
-//! waits until the result has been compared with the body and matches it, then opens it as a new
-//! design, or puts it beside the body in this one.
+//! on the result first. A part made of more than one profile is read as steps (`steps`, #37827).
+//! The view shows what was found and marks each face it does not explain. OK waits until the
+//! result has been compared with the body and matches it, then opens it as a new design, or puts
+//! it beside the body in this one.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, Weak};
@@ -18,8 +19,8 @@ use solidcraft_engine::doc::{Document, Mat};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::kernel::Stop;
 use solidcraft_engine::schema::timeline_rebuild::{
-    CheckedTimeline, DimensionKind, ProposedDimension, ProposedTimeline, SectionPlane, TimelineKind, TimelineMatch, TimelineSource, TimelineTrial,
-    TriedEdit, UnresolvedWhy,
+    CheckedTimeline, DimensionKind, PlanStep, ProposedDimension, ProposedTimeline, SectionPlane, TimelineChoices, TimelineMatch, TimelineSource,
+    TimelineTrial, TriedEdit, UnresolvedWhy,
 };
 use solidcraft_engine::{Sel, Session};
 use solidcraft_theme::Tokens;
@@ -33,6 +34,8 @@ use crate::selection::{AXES, BODIES, EDGES, FACES, SelInput};
 use crate::tool_form::Field;
 use crate::viewport::Proj;
 
+mod steps;
+
 const COMMAND: &str = "import.rebuild_timeline";
 /// The ways the new sketch and feature can go: a design of their own, or this one.
 const HERE: usize = 1;
@@ -42,6 +45,8 @@ const HERE: usize = 1;
 struct Answer {
     made: Mutex<Option<Made>>,
     check: CheckedTimeline,
+    /// The edges of what each step made, by its id.
+    regions: BTreeMap<String, Vec<Vec<Vec3>>>,
 }
 
 type Reply = Arc<Mutex<Option<Result<Arc<Answer>, String>>>>;
@@ -114,6 +119,8 @@ struct Row {
     kind: DimensionKind,
     /// Which of its kind it is, from 1.
     nth: usize,
+    /// The step it is of, but for the blank.
+    step: Option<String>,
     /// Whether it holds the sketch. If not, it follows from the others and takes no value.
     drives: bool,
     /// The one that can drive in its place.
@@ -134,6 +141,15 @@ pub struct RebuildForm {
     rows_from: Weak<Document>,
     /// The straight sides that drive in place of the whole width or height.
     drive: BTreeSet<String>,
+    /// What was chosen otherwise than proposed.
+    choices: TimelineChoices,
+    /// Whether what is not read stays as a body without features.
+    partial: bool,
+    /// The step shown in the view, and the one the pointer is on.
+    step: Option<String>,
+    over: Option<String>,
+    /// Whether an edit being tried may not change the box about the part.
+    hold_box: bool,
     job: Option<Arc<Job>>,
     shown: Option<Shown>,
     /// The dimension an edit is tried on, and the value.
@@ -166,6 +182,17 @@ impl RebuildForm {
 impl RebuildForm {
     fn proposal(&self) -> Option<&ProposedTimeline> {
         self.shown.as_ref()?.answer.as_ref().ok().map(|a| &a.check.proposal)
+    }
+
+    /// The steps read, if it was read as steps.
+    fn steps(&self) -> &[PlanStep] {
+        self.proposal().and_then(|p| p.plan.as_ref()).map_or(&[], |p| p.steps.as_slice())
+    }
+
+    /// The step to show in the view.
+    fn lit(&self) -> Option<&PlanStep> {
+        let id = self.over.as_ref().or(self.step.as_ref())?;
+        self.steps().iter().find(|s| s.id == *id)
     }
 
     /// The edit shown, if it can be made.
@@ -203,14 +230,18 @@ pub(crate) fn start(s: &Session) -> Dialog {
         body.items = vec![Sel::Body { name: name.clone() }];
     }
     let axis = SelInput::new("Axis", AXES | EDGES | FACES, true).tip("rebuild_timeline.axis_help");
-    Dialog::new(Kind::RebuildTimeline(Box::default()), vec![body, axis])
+    let onto = SelInput::new("Earlier body", BODIES, true).tip("rebuild_timeline.onto_help");
+    Dialog::new(Kind::RebuildTimeline(Box::default()), vec![body, axis, onto])
 }
 
 /// The body and axis picked, as the command takes them. `None` with no body.
 fn picked(inputs: &[SelInput]) -> Option<Value> {
     let items = |i: usize| inputs.get(i).map_or(&[][..], |i| i.items.as_slice());
-    let name = items(0).iter().find_map(|x| if let Sel::Body { name } = x { Some(name) } else { None })?;
-    let mut p = json!({"body": name});
+    let body = |i: usize| items(i).iter().find_map(|x| if let Sel::Body { name } = x { Some(name) } else { None });
+    let mut p = json!({"body": body(0)?});
+    if let Some(onto) = body(2) {
+        p["onto"] = json!(onto);
+    }
     let faces: Vec<Value> =
         items(1).iter().filter_map(|x| if let Sel::Face { point, .. } = x { Some(json!([point.x, point.y, point.z])) } else { None }).collect();
     match items(1).first() {
@@ -226,8 +257,11 @@ fn picked(inputs: &[SelInput]) -> Option<Value> {
 /// those the section does not explain stay unlit. `None` until the body is read, and for a mesh, which has no faces.
 pub(crate) fn evidence(kind: &Kind) -> Option<Vec<Sel>> {
     let Kind::RebuildTimeline(form) = kind else { return None };
-    let proposal = form.proposal()?;
-    let axis = proposal.axis.as_ref().filter(|_| proposal.source == TimelineSource::Exact)?;
+    let proposal = form.proposal().filter(|p| p.source == TimelineSource::Exact)?;
+    if let Some(faces) = steps::evidence(form) {
+        return Some(faces.into_iter().map(|index| Sel::Face { body: proposal.body.clone(), index, point: Vec3::ZERO }).collect());
+    }
+    let axis = proposal.axis.as_ref()?;
     // Those an edit being tried moves, in place of the axis's.
     let moved: Option<Vec<usize>> = form.edit().map(|t| t.moved.iter().flat_map(|m| m.faces.iter().copied()).collect());
     let faces = moved.as_ref().unwrap_or(&axis.faces);
@@ -254,7 +288,10 @@ fn read(app: &SolveApp, params: Value) -> Job {
     let work = move || {
         let answer = stop
             .within(|| timeline_rebuild::prepared(&copy, &params))
-            .map(|(made, check)| Arc::new(Answer { made: Mutex::new(made), check }))
+            .map(|(made, check)| {
+                let regions = made.as_ref().map(Made::regions).unwrap_or_default();
+                Arc::new(Answer { made: Mutex::new(made), check, regions })
+            })
             .map_err(|e| e.to_string());
         if let Ok(mut slot) = reply.lock() {
             *slot = Some(answer);
@@ -313,7 +350,8 @@ fn rows_of(app: &SolveApp, dimensions: &[ProposedDimension]) -> Vec<Row> {
         let nth = d.id.split('_').find_map(|part| part.parse().ok()).unwrap_or(*nth);
         let text = length(app, d.value.unwrap_or(d.measured));
         let (kind, measured, proposed, instead) = (d.kind, d.measured, text.clone(), d.instead.clone());
-        Row { id: d.id.clone(), kind, nth, drives: d.drives, instead, measured, text, proposed, keep: false }
+        let step = d.step.clone().filter(|s| s != steps::STOCK);
+        Row { id: d.id.clone(), kind, nth, step, drives: d.drives, instead, measured, text, proposed, keep: false }
     };
     dimensions.iter().map(&mut row).collect()
 }
@@ -338,6 +376,17 @@ fn renewed(app: &SolveApp, rows: &[Row], dimensions: &[ProposedDimension]) -> Ve
 }
 
 fn label(row: &Row) -> String {
+    match &row.step {
+        Some(step) => tr!("rebuild_timeline.of_step", step = &steps::title(step), name = &own_label(row)),
+        None => own_label(row),
+    }
+}
+
+/// The name of the dimension within its step.
+fn own_label(row: &Row) -> String {
+    if row.step.is_some() {
+        return steps::own_label(row);
+    }
     let n = &row.nth.to_string();
     match row.kind {
         DimensionKind::Diameter => tr!("rebuild_timeline.diameter", n = n),
@@ -357,6 +406,8 @@ fn label(row: &Row) -> String {
         DimensionKind::CornerY => tr!("rebuild_timeline.corner_y", n = n),
         DimensionKind::PointX => tr!("rebuild_timeline.point_x", n = n),
         DimensionKind::PointY => tr!("rebuild_timeline.point_y", n = n),
+        // Of steps only.
+        _ => steps::own_label(row),
     }
 }
 
@@ -373,7 +424,8 @@ fn typed(app: &SolveApp, text: &str) -> Option<f64> {
 }
 
 /// The parameters with what the rows ask for, or which row has no length.
-fn asked(app: &SolveApp, mut p: Value, rows: &[Row], drive: &BTreeSet<String>) -> Result<Value, String> {
+fn asked(app: &SolveApp, mut p: Value, form: &RebuildForm) -> Result<Value, String> {
+    let (rows, drive) = (&form.rows, &form.drive);
     let (mut values, mut keep) = (BTreeMap::new(), BTreeSet::new());
     for row in rows.iter().filter(|r| r.drives) {
         if row.keep {
@@ -390,6 +442,12 @@ fn asked(app: &SolveApp, mut p: Value, rows: &[Row], drive: &BTreeSet<String>) -
     }
     if !drive.is_empty() {
         p["drive"] = json!(drive);
+    }
+    if form.choices != TimelineChoices::default() {
+        p["choices"] = json!(form.choices);
+    }
+    if form.partial {
+        p["partial"] = json!(true);
     }
     Ok(p)
 }
@@ -418,7 +476,10 @@ pub(crate) fn fields(host: &mut impl ToolBody, app: &SolveApp, d: &mut Dialog) -
         match &answer {
             Ok(a) => form.rows = renewed(app, &form.rows, &a.check.proposal.dimensions),
             // A value for a dimension the changed body has no more: read it without.
-            Err(_) if !form.rows_from.ptr_eq(&job.design) => form.rows.clear(),
+            Err(_) if !form.rows_from.ptr_eq(&job.design) => {
+                form.rows.clear();
+                form.choices = TimelineChoices::default();
+            }
             Err(_) => {}
         }
         form.rows_from = job.design.clone();
@@ -427,9 +488,10 @@ pub(crate) fn fields(host: &mut impl ToolBody, app: &SolveApp, d: &mut Dialog) -
 
     let mut enter = false;
     let mut turned = None;
-    for row in &mut form.rows {
+    for row in form.rows.iter_mut().filter(|r| r.step.is_none()) {
         enter |= dimension(host, app, row, &form.drive, &mut turned);
     }
+    enter |= steps::cards(host, app, form);
     if let Some((id, on)) = turned {
         if on {
             form.drive.insert(id.clone())
@@ -445,7 +507,7 @@ pub(crate) fn fields(host: &mut impl ToolBody, app: &SolveApp, d: &mut Dialog) -
         }
     }
 
-    match asked(app, base, &form.rows, &form.drive) {
+    match asked(app, base, form) {
         Ok(params) => {
             let current = |p: &Value, design: &Weak<Document>, placed: &Placed| *p == params && same(design, placed, app);
             let reading = form.job.as_ref().is_some_and(|j| current(&j.params, &j.design, &j.placed));
@@ -477,6 +539,11 @@ pub(crate) fn fields(host: &mut impl ToolBody, app: &SolveApp, d: &mut Dialog) -
         && answer.check.status == TimelineMatch::Matches
     {
         enter |= try_an_edit(host, app, form, answer);
+        // Features of this design are kept in a new one only.
+        if answer.check.proposal.plan.as_ref().is_some_and(|p| steps::kept(&p.steps)) {
+            form.into = 0;
+            return enter;
+        }
         let options = [tr!("rebuild_timeline.into_new"), tr!("rebuild_timeline.into_here")];
         host.show([
             Field::segments("rebuild_into", tr!("rebuild_timeline.into"), &mut form.into, &options, &[]).with_help(tr!("rebuild_timeline.into_help"))
@@ -504,26 +571,57 @@ fn dimension(host: &mut impl ToolBody, app: &SolveApp, row: &mut Row, drive: &BT
             *turned = Some((side.clone(), now == 1));
         }
     }
-    let (label, measured) = (label(row), tr!("rebuild_timeline.measured", value = &length(app, row.measured)));
-    if !row.drives {
-        let follows = tr!("rebuild_timeline.follows", value = &row.text);
-        host.show([Field::value(&format!("rebuild_{}", row.id), &label, &follows).with_help(&measured)]);
-        return false;
-    }
-    let keep = tr!("rebuild_timeline.keep", name = &label);
-    let was = row.keep;
-    let (value_id, keep_id) = (format!("rebuild_{}", row.id), format!("rebuild_keep_{}", row.id));
-    let enter = host.show([
-        Field::positive(&value_id, &label, &mut row.text, &measured).with_help(&measured).enabled(!was),
-        Field::hint(&format!("rebuild_measured_{}", row.id), &measured),
-        Field::toggle(&keep_id, &keep, &mut row.keep).with_help(tr!("rebuild_timeline.keep_help")),
-    ]);
-    if row.keep && !was {
-        row.text = length(app, row.measured);
-    } else if was && !row.keep {
-        row.text.clone_from(&row.proposed);
-    }
+    let texts = RowTexts::of(app, row);
+    let enter = host.show(texts.fields(row));
+    texts.settle(app, row);
     enter
+}
+
+/// What a dimension's fields say.
+struct RowTexts {
+    label: String,
+    measured: String,
+    follows: String,
+    keep: String,
+    /// The fields' ids: the value, what was measured, and Keep.
+    ids: [String; 3],
+    /// Whether it was kept before the fields were shown.
+    kept: bool,
+}
+
+impl RowTexts {
+    fn of(app: &SolveApp, row: &Row) -> RowTexts {
+        let label = own_label(row);
+        RowTexts {
+            measured: tr!("rebuild_timeline.measured", value = &length(app, row.measured)),
+            follows: tr!("rebuild_timeline.follows", value = &row.text),
+            keep: tr!("rebuild_timeline.keep", name = &label),
+            ids: ["rebuild", "rebuild_measured", "rebuild_keep"].map(|what| format!("{what}_{}", row.id)),
+            kept: row.keep,
+            label,
+        }
+    }
+
+    fn fields<'a>(&'a self, row: &'a mut Row) -> Vec<Field<'a>> {
+        let [value, measured, keep] = &self.ids;
+        if !row.drives {
+            return vec![Field::value(value, &self.label, &self.follows).with_help(&self.measured)];
+        }
+        vec![
+            Field::positive(value, &self.label, &mut row.text, &self.measured).with_help(&self.measured).enabled(!self.kept),
+            Field::hint(measured, &self.measured),
+            Field::toggle(keep, &self.keep, &mut row.keep).with_help(tr!("rebuild_timeline.keep_help")),
+        ]
+    }
+
+    /// Keep ticked puts the measured value back, and unticked the proposed one.
+    fn settle(&self, app: &SolveApp, row: &mut Row) {
+        if row.keep && !self.kept {
+            row.text = length(app, row.measured);
+        } else if self.kept && !row.keep {
+            row.text.clone_from(&row.proposed);
+        }
+    }
 }
 
 /// One dimension given another value on the result, before anything is made: which faces move, and
@@ -550,7 +648,13 @@ fn try_an_edit(host: &mut impl ToolBody, app: &SolveApp, form: &mut RebuildForm,
         host.show([Field::warning("rebuild_try_invalid", &tr!("rebuild_timeline.value_invalid", name = name))]);
         return enter;
     };
-    let keep: Vec<String> = form.rows.iter().filter(|r| r.keep && r.id != *id).map(|r| r.id.clone()).collect();
+    let mut keep: Vec<String> = form.rows.iter().filter(|r| r.keep && r.id != *id).map(|r| r.id.clone()).collect();
+    if answer.check.proposal.plan.is_some() {
+        host.show([
+            Field::toggle("rebuild_hold_box", tr!("rebuild_timeline.hold_box"), &mut form.hold_box).with_help(tr!("rebuild_timeline.hold_box_help"))
+        ]);
+        keep.extend(form.hold_box.then(|| steps::ENVELOPE.to_owned()));
+    }
     let asked = TimelineTrial { set: [(id.clone(), mm)].into(), keep: Some(keep) };
     // Another edit, or another result.
     if form.trial.as_ref().is_some_and(|t| t.asked != asked || !Arc::ptr_eq(&t.answer, answer)) {
@@ -588,7 +692,8 @@ fn outcome(host: &mut impl ToolBody, app: &SolveApp, rows: &[Row], id: &str, tri
         return host.note([Field::warning("rebuild_try_failed", why)]);
     }
     let count = edit.moved.iter().map(|m| m.faces.len()).sum::<usize>().to_string();
-    let which = names(rows, edit.moved.iter().filter_map(|m| m.dimension.as_ref()));
+    let of_steps: Vec<String> = edit.moved.iter().filter_map(|m| m.step.as_deref()).map(steps::title).collect();
+    let which = if of_steps.is_empty() { names(rows, edit.moved.iter().filter_map(|m| m.dimension.as_ref())) } else { of_steps.join(", ") };
     host.show([Field::status("rebuild_try_moves", &tr!("rebuild_timeline.try_moves", count = &count, names = &which))]);
     let mut stays = true;
     for d in edit.dimensions.iter().filter(|d| d.id != id) {
@@ -598,11 +703,13 @@ fn outcome(host: &mut impl ToolBody, app: &SolveApp, rows: &[Row], id: &str, tri
         let change = tr!("rebuild_timeline.try_change", before = &before, after = &after);
         host.show([Field::value(&format!("rebuild_try_{}", d.id), &label(row), &change)]);
     }
+    steps::outcome(host, app, edit);
     if stays {
         host.show([Field::hint("rebuild_try_stays", tr!("rebuild_timeline.try_stays"))]);
     }
-    if !edit.broken.is_empty() {
-        let which = names(rows, edit.broken.iter());
+    let broken: Vec<&String> = edit.broken.iter().filter(|b| *b != steps::ENVELOPE).collect();
+    if !broken.is_empty() {
+        let which = names(rows, broken.into_iter());
         host.show([Field::warning("rebuild_try_broken", &tr!("rebuild_timeline.try_broken", names = &which))]);
     }
 }
@@ -631,6 +738,7 @@ fn report(host: &mut impl ToolBody, app: &SolveApp, answer: &Result<Arc<Answer>,
     if !check.proposal.unresolved.is_empty() {
         let count = check.proposal.unresolved.len().to_string();
         host.show([Field::warning("rebuild_unresolved", &tr!("rebuild_timeline.unresolved", count = &count))]);
+        steps::left(host, &check.proposal);
     }
     let why = check.why.as_deref().unwrap_or_default();
     match check.status {
@@ -731,7 +839,7 @@ pub(crate) fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &
     let t = Tokens::get();
     let on = |a: Vec3| proj.to_screen(a).filter(|p| p.x.is_finite() && p.y.is_finite());
     let line = |a: Vec3, b: Vec3| Some([on(a)?, on(b)?]);
-    let straight = proposal.kind == TimelineKind::Straight;
+    let straight = !proposal.profile.is_empty();
     // The axis, a little past the faces that show it, whether or not they close to a section.
     if let Some([a, b]) = proposal.axis.as_ref().and_then(|a| a.ends).map(|e| e.map(|[x, y, z]| Vec3::new(x, y, z)))
         && let [a, b] = carried_past(a, b, 0.15)
@@ -774,6 +882,7 @@ pub(crate) fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &
     if straight {
         dimension_lines(app, painter, form, proposal, &planes, &line, &t);
     }
+    steps::overlay(form, painter, &line, &t);
     // Where the result is farthest off the body.
     let check = form.shown.as_ref().and_then(|s| s.answer.as_ref().ok()).map(|a| &a.check);
     let off = check.filter(|c| c.max_mm.is_some_and(|m| m > c.allowed_mm.unwrap_or(0.0) * 0.1));

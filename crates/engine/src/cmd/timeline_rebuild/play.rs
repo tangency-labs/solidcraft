@@ -16,8 +16,8 @@ use super::{EXACT, FACET_SAG, Made, Names, Source, cancelled, loops_of, shell_of
 use crate::params::bad;
 use crate::schema::timeline_rebuild::{
     AxisCandidate, MeshLand, MeshSupport, MovedFaces, PlanDimension, PlanMeasure, PlanOrigin, PlanPlace, PlanSource, PlanUnresolved,
-    ProposedDimension, ProposedTimeline, StepStatus, TimelineChoices, TimelinePlan, TimelineTrial, TriedDimension, TriedEdit,
-    TriedEnvelope, UnresolvedFace, UnresolvedWhy, ValueStatus,
+    ProposedDimension, ProposedTimeline, StepStatus, TimelineChoices, TimelinePlan, TimelineTrial, TriedDimension, TriedEdit, TriedEnvelope,
+    UnresolvedFace, UnresolvedWhy, ValueStatus,
 };
 use crate::{EngineError, Result, Session};
 
@@ -130,7 +130,14 @@ fn unread(shell: &Shell, face: usize) -> UnresolvedFace {
 
 fn planned(d: &ProposedDimension, measure: Option<&PlanMeasure>) -> PlanDimension {
     let value = d.value.unwrap_or(d.measured);
-    PlanDimension { id: d.id.clone(), kind: d.kind, measured_mm: d.measured, value_mm: value, status: ValueStatus::Nominal, measure: measure.cloned() }
+    PlanDimension {
+        id: d.id.clone(),
+        kind: d.kind,
+        measured_mm: d.measured,
+        value_mm: value,
+        status: ValueStatus::Nominal,
+        measure: measure.cloned(),
+    }
 }
 
 /// A plan given, for this body: what in it cannot be is refused, whatever else is wrong with it
@@ -207,6 +214,10 @@ fn allowed(command: &str, params: &Value) -> std::result::Result<(), String> {
     const OUTSIDE: [&str; 5] = ["insert_", "export_", "paste", "options", "cancel"];
     const FILES: [&str; 4] = ["path", "file", "url", "data"];
     let spec = super::super::find_command(command).ok_or_else(|| format!("there is no command `{command}`"))?;
+    // It ends a sketch, which is no step of its own to undo.
+    if command == "sketch.finish" {
+        return Ok(());
+    }
     let models = AREAS.iter().any(|a| command.strip_prefix(a).is_some_and(|rest| !OUTSIDE.iter().any(|o| rest.starts_with(o))));
     if !models || !spec.undoable {
         return Err(format!("`{command}` is no command that models"));
@@ -367,6 +378,18 @@ impl Steps {
         dimensions.iter().filter_map(one).collect()
     }
 
+    /// The edges of each step's faces on `now`, what was made of them.
+    pub(super) fn regions(&self, now: &Steps) -> BTreeMap<String, Vec<Vec<Vec3>>> {
+        let near = self.near();
+        let there = |f: &usize| now.shell.holder(&self.shell, *f, &near);
+        let edges = |faces: &[usize]| {
+            let own: BTreeSet<usize> = faces.iter().filter_map(there).collect();
+            let steps = own.iter().filter_map(|&f| now.shell.loops.get(f)).flatten().flatten();
+            steps.map(|s| s.points.clone()).collect()
+        };
+        self.plan.steps.iter().map(|s| (s.id.clone(), edges(&s.faces))).collect()
+    }
+
     fn near(&self) -> Tolerance {
         Tolerance { length: self.tol.length + EXACT.length, ..self.tol }
     }
@@ -390,7 +413,8 @@ impl Steps {
         for d in made.dimensions.iter().filter(|d| d.drives) {
             let before = d.value.unwrap_or(d.measured);
             let measure = values.get(&d.id).copied();
-            if keep.contains(&d.id) && measure.is_none_or(|v| (v - before).abs() > EXACT.length) {
+            let gauged = self.plan.dimensions.iter().any(|p| p.id == d.id && p.measure.is_some());
+            if keep.contains(&d.id) && measure.map_or(gauged, |v| (v - before).abs() > EXACT.length) {
                 out.broken.push(d.id.clone());
             }
             if let Some(after) = measure {
@@ -398,14 +422,16 @@ impl Steps {
             }
         }
         let near = self.near();
-        let mut moved = Vec::new();
+        let (mut moved, mut gone) = (Vec::new(), Vec::new());
         for f in 0..self.shell.faces.len() {
-            let there = now.shell.holder(&self.shell, f, &near).and_then(names);
-            if there.is_none_or(|g| !after.shell.shape(g).same_as(&self.shell.shape(f), &near)) {
-                moved.push(f);
+            match now.shell.holder(&self.shell, f, &near).and_then(names) {
+                None => gone.push(f),
+                Some(g) if !after.shell.shape(g).same_as(&self.shell.shape(f), &near) => moved.push(f),
+                Some(_) => {}
             }
         }
-        out.moved = self.by_step(moved).into_iter().map(|(step, dimension, faces)| MovedFaces { faces, dimension, step, line: Vec::new() }).collect();
+        let listed = |faces| self.by_step(faces).into_iter().map(|(step, dimension, faces)| MovedFaces { faces, dimension, step, line: Vec::new() });
+        (out.moved, out.gone) = (listed(moved).collect(), listed(gone).collect());
         let corners = |s: &Shell| s.bounds().map(|b| b.map(xyz));
         if let (Some(before), Some(after)) = (corners(&now.shell), corners(&after.shell)) {
             let apart = before.iter().flatten().zip(after.iter().flatten()).any(|(a, b)| (a - b).abs() > 10.0 * EXACT.length);

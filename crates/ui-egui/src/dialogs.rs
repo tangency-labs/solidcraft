@@ -2808,7 +2808,8 @@ impl Dialog {
         let count = self.visible_input_count();
         let circled = (0..count).any(|index| crate::hole_refs::hidden_input(self, index));
         let optional = |index: usize| {
-            (index == 1 && matches!(self.kind, Kind::Primitive { cmd: "solid.coil", .. } | Kind::RebuildTimeline(_)))
+            (index == 1 && matches!(self.kind, Kind::Primitive { cmd: "solid.coil", .. }))
+                || (index >= 1 && matches!(self.kind, Kind::RebuildTimeline(_)))
                 || ((index == 0 || index >= 3) && matches!(self.kind, Kind::Align { .. }))
                 || (index == 2 && matches!(self.kind, Kind::TangentPlane { .. }))
                 || matches!(self.inputs[index].label, "joint.side_1_snap" | "joint.side_2_snap")

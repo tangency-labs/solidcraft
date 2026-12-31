@@ -141,7 +141,7 @@ pub struct RingFilletRemoval {
     /// A continued cylinder to install with its existing UV parameters.
     continued_cylinder: Option<(FaceId, Box<Surface>)>,
     /// A plane and cylinder whose search windows had to be opened for the sharp circle.
-    opened_chamfer_supports: bool,
+    opened_supports: bool,
     /// `m_bNotExact`.
     not_exact: bool,
     /// Not upstream: the rails the removal takes ([`RingRails`]).
@@ -193,7 +193,7 @@ impl PlannedChamferRing {
     /// Those of the edits.
     pub fn remove(mut self, k: &mut Kernel, b: &mut Brep) -> Result<()> {
         // A split rail is joined after the chamfer has gone: a join that fails is taken back too.
-        if self.0.opened_chamfer_supports || self.0.splits.iter().any(Option::is_some) {
+        if self.0.opened_supports || self.0.splits.iter().any(Option::is_some) {
             commit_ring_removal(k, b, |k, b| self.0.do_removal(k, b))
         } else {
             self.0.do_removal(k, b)
@@ -1110,7 +1110,7 @@ impl RingFilletRemoval {
             new_edge_curve: None,
             tan_domains: [None; 2],
             continued_cylinder: None,
-            opened_chamfer_supports: false,
+            opened_supports: false,
             not_exact: false,
             kind: RingRails::Tangent(TANGENCY_TOL_DEG),
             axis: None,
@@ -1238,9 +1238,9 @@ impl RingFilletRemoval {
             });
         }
         self.plan(k, b)?;
-        if self.splits.iter().any(Option::is_some) {
+        if self.opened_supports || self.splits.iter().any(Option::is_some) {
             // Not upstream (T-7756): a split rail is joined after the fillet has gone, so a
-            // join that fails leaves the input as it was.
+            // join that fails leaves the input as it was. So does an edit on opened supports.
             commit_ring_removal(k, b, |k, b| self.do_removal(k, b))
         } else {
             self.do_removal(k, b)
@@ -1262,29 +1262,44 @@ impl RingFilletRemoval {
             face_surface(b, faces[0])?.clone(),
             face_surface(b, faces[1])?.clone(),
         ];
-        self.open_chamfer_supports(k, faces, &mut supports)?;
-        self.intersect_tangent_surfaces(k, b, &supports)?;
+        if self.kind == RingRails::Chamfer {
+            self.open_supports(k, faces, &mut supports)?;
+        }
+        if let Err(refused) = self.intersect_tangent_surfaces(k, b, &supports) {
+            // A round read from a file: its cylinder ends at the rail, so the search window
+            // stops short of the sharp circle. Only that refusal opens the supports, so no
+            // round removed without it changes.
+            if self.kind == RingRails::Chamfer || !self.not_exact {
+                return Err(refused);
+            }
+            match self.open_supports(k, faces, &mut supports) {
+                Ok(true) => {}
+                Err(e) if e.is_cancelled() => return Err(e),
+                Ok(false) | Err(_) => return Err(refused),
+            }
+            self.not_exact = false;
+            self.intersect_tangent_surfaces(k, b, &supports)?;
+        }
         for (ii, support) in supports.iter().enumerate() {
             self.find_side_edge_extension(k, b, ii, support)?;
         }
         Ok(())
     }
 
-    fn open_chamfer_supports(
+    /// Not upstream: the search windows of a plane and a cylinder opened to their section.
+    /// Whether either had to be.
+    fn open_supports(
         &mut self,
         k: &Kernel,
         [first, second]: [FaceId; 2],
         [a, b]: &mut [Surface; 2],
-    ) -> Result<()> {
-        if self.kind != RingRails::Chamfer {
-            return Ok(());
-        }
+    ) -> Result<bool> {
         let is_cylinder =
             |s: &Surface| matches!(s.kind(), SurfaceKind::Cone(c) if c.is_cylinder_class());
         let (plane, cylinder, face) = match (a.kind(), b.kind()) {
             (SurfaceKind::Plane(_), _) if is_cylinder(b) => (a, b, second),
             (_, SurfaceKind::Plane(_)) if is_cylinder(a) => (b, a, first),
-            _ => return Ok(()),
+            _ => return Ok(false),
         };
         let SurfaceKind::Plane(plane) = plane.kind_mut() else {
             return Err(defect("the ring's plane was classified before extension"));
@@ -1298,14 +1313,14 @@ impl RingFilletRemoval {
         let old = plane.natural_uv_domain();
         if !domain.is_contained_by(&old, 0.0) {
             plane.update_analytical_domain(&old.union(&domain));
-            self.opened_chamfer_supports = true;
+            self.opened_supports = true;
         }
         if let Some(continued) = continue_cylinder(k, cylinder, section, self.tol_3d)? {
             self.continued_cylinder = Some((face, Box::new(continued.clone())));
             *cylinder = continued;
-            self.opened_chamfer_supports = true;
+            self.opened_supports = true;
         }
-        Ok(())
+        Ok(self.opened_supports)
     }
 
     /// Not upstream: whether `face` is a ring chamfer, decided from its geometry before any
@@ -1454,7 +1469,7 @@ impl RingFilletRemoval {
             face_surface(b, neighbour)?,
             far,
         )?);
-        self.opened_chamfer_supports = true;
+        self.opened_supports = true;
         Ok(())
     }
 
@@ -2263,7 +2278,7 @@ impl RingFilletRemoval {
         } else {
             None
         };
-        let prove_span = if seam_ivl.is_none() && self.opened_chamfer_supports {
+        let prove_span = if seam_ivl.is_none() && self.opened_supports {
             let old = edge::interval(b, side)?;
             let (start, end) = if at_high {
                 (old.max(), new_t)
@@ -2515,7 +2530,7 @@ impl RingFilletRemoval {
             let Some(uv) = eu1::uv_trim_curve(b, eu)?.0 else {
                 return Err(uv_trim_not_made(eu));
             };
-            if self.opened_chamfer_supports {
+            if self.opened_supports {
                 k.check_cancelled(OP)?;
                 certified_lift(
                     k,
@@ -2925,7 +2940,7 @@ mod tests {
         let plan = RingFilletRemoval::planned_chamfer(&k, &mut scratch, chamfer, tol)
             .unwrap()
             .unwrap();
-        assert!(plan.0.opened_chamfer_supports);
+        assert!(plan.0.opened_supports);
         let faces = b.face_list().to_vec();
         let edges = b.edge_list().to_vec();
         let trims = trimmed_uses(&b);
@@ -2995,7 +3010,7 @@ mod tests {
             let result = removal.remove_face(&mut k, &mut b);
             if commit {
                 result.unwrap();
-                assert!(removal.opened_chamfer_supports);
+                assert!(removal.opened_supports);
                 assert_eq!(
                     (
                         b.face_list().len(),

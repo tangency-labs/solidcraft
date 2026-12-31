@@ -269,6 +269,19 @@ fn torus_of_face(b: &Body, face: usize) -> Option<FaceSurface> {
     Some(FaceSurface::Torus { center: at(torus.centre), axis: at(torus.axis).unit()?, major, minor: torus.minor })
 }
 
+/// The sphere face `face` lies on where the record holds it as a spline
+/// ([`solidcore_ops::face_surface::spline_sphere`]): the ball a STEP file gives where three rounds
+/// meet. [`face_surface`] names no surface for it, so a caller that wants the ball asks here.
+/// `None` for any other face, a mesh body, or a body another kernel holds.
+pub fn spline_sphere(b: &Body, face: usize) -> Option<FaceSurface> {
+    if b.is_mesh() || b.held_body().is_some() {
+        return None;
+    }
+    let ball = solidcore_ops::face_surface::spline_sphere(b.record(), face).ok()??;
+    let [x, y, z] = ball.centre;
+    Some(FaceSurface::Sphere { center: Vec3::new(x, y, z), radius: ball.radius })
+}
+
 /// The analytic surface of face `face` of the record `b`, as the record holds it; a round kept
 /// as its definition is the torus that definition gives, when it is one.
 pub(crate) fn surface_of(b: &Brep, face: usize) -> Option<FaceSurface> {

@@ -301,6 +301,74 @@ fn a_step_can_be_cut_from_two_sides() {
     assert_eq!(c.faces.len(), 2);
 }
 
+/// The plate with a block of 14 × 8 mm standing 4 mm high on it at (6, 8), a pocket in its top
+/// where `cut`.
+fn bossed(cut: bool) -> Shell {
+    let at = |z: f64, by: f64| {
+        [
+            p(6.0 + by, 8.0 + by, z),
+            p(20.0 - by, 8.0 + by, z),
+            p(20.0 - by, 16.0 - by, z),
+            p(6.0 + by, 16.0 - by, z),
+        ]
+    };
+    let foot = vec![back(corners(&at(10.0, 0.0)))];
+    let mut made = block(&PLATE, [0.0, 10.0], vec![], foot);
+    let (low, high) = (at(10.0, 0.0), at(14.0, 0.0));
+    for k in 0..4 {
+        let n = (k + 1) % 4;
+        let way = (low[n] - low[k]).normalized().unwrap();
+        made.flat(
+            way.cross(Z),
+            vec![corners(&[low[k], low[n], high[n], high[k]])],
+        );
+    }
+    if cut {
+        made.flat(Z, vec![corners(&high), back(corners(&at(14.0, 1.0)))]);
+        hollow(&mut made, &at(12.0, 1.0), &at(14.0, 1.0));
+        made.flat(Z, vec![corners(&at(12.0, 1.0))]);
+    } else {
+        made.flat(Z, vec![corners(&high)]);
+    }
+    made.shell()
+}
+
+#[test]
+fn what_stands_on_a_face_is_a_boss_once_its_top_is_plain() {
+    let shell = bossed(false);
+    let found = bosses(&shell, &TOL);
+    let [b] = found.as_slice() else {
+        panic!("{found:?}")
+    };
+    assert_eq!((b.foot, b.top), (1, 10));
+    assert_eq!(b.at, [10.0, 14.0]);
+    assert_eq!(b.faces, [6, 7, 8, 9, 10]);
+    let frame = Plane {
+        origin: p(0.0, 0.0, 10.0),
+        x: p(1.0, 0.0, 0.0),
+        y: p(0.0, 1.0, 0.0),
+    };
+    let outline = b.profile(&shell, &frame, &TOL).unwrap();
+    assert_eq!(outline.corner(), Vec2::new(6.0, 8.0));
+    assert_eq!(outline.size(), [14.0, 8.0]);
+    let moved = b.clone().renumbered(&|f| Some(f + 1)).unwrap();
+    assert_eq!((moved.foot, moved.top), (2, 11));
+    assert!(b.clone().renumbered(&|f| (f != 1).then_some(f)).is_none());
+    // The room round it is a cut too, but one with no wall of its own.
+    let round = cuts(&shell, &TOL);
+    let [c] = round.as_slice() else {
+        panic!("{round:?}")
+    };
+    assert!(!c.walled());
+    assert!(cuts(&pocketed([6.0, 8.0, 14.0, 8.0], 3.0), &TOL)[0].walled());
+    // With a pocket in its top, that comes first.
+    let shell = bossed(true);
+    assert!(bosses(&shell, &TOL).is_empty());
+    assert_eq!(cuts(&shell, &TOL)[0].faces, [11, 12, 13, 14, 15]);
+    // A plate has none, a pocket's floor neither.
+    assert!(bosses(&pocketed([6.0, 8.0, 14.0, 8.0], 3.0), &TOL).is_empty());
+}
+
 #[test]
 fn pieces_keep_their_faces_through_new_numbers() {
     let h = one(&bored(12.0, 12.0, 6.0));

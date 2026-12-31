@@ -7,7 +7,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use cad_geom::peel::{self, Blend, BlendSize, Cut, Hole, Seat};
+use cad_geom::circle_points::{HoleGrid, HoleRing, hole_grid, hole_ring};
+use cad_geom::peel::{self, Blend, BlendSize, Boss, Cut, Hole, Seat};
 use cad_geom::prism::{self, Curve, Profile};
 use cad_geom::prism_rules::{Measure, Size};
 use cad_geom::shell::Shell;
@@ -23,7 +24,7 @@ use crate::Result;
 use crate::params::bad;
 use crate::schema::timeline_rebuild::{
     DimensionKind, PlanCommand, PlanMeasure, PlanPlace, PlanStep, PlanUnresolved, ProposedDimension, StepKind, StepStatus, TimelineChoices,
-    TimelineEnd, TimelineStock,
+    TimelineEnd, TimelineRepeats, TimelineStock,
 };
 
 /// The most features a body is taken apart into.
@@ -35,6 +36,7 @@ enum Piece {
     /// Alike, on one face.
     Holes(Vec<Hole>),
     Cut(Box<Cut>),
+    Boss(Box<Boss>),
 }
 
 struct Taken {
@@ -96,7 +98,7 @@ pub(super) fn peel(body: &Body, source: &Shell, tol: Tolerance, asked: &Asked<'_
     let of = (0..source.faces.len()).map(|f| vec![f]).collect();
     let mut p = Peel { source, tol, asked, cmd, body: body.clone(), shell: source.clone(), of, taken: Vec::new(), refused: BTreeMap::new() };
     let whole = asked.choices.stock == Some(TimelineStock::Box);
-    let mut stocks = Vec::new();
+    let (mut stocks, mut around) = (Vec::new(), false);
     while p.taken.len() < MAX_STEPS {
         cancelled(cmd)?;
         if asked.onto.is_some_and(|o| p.shell.unlike(o, &p.tol).iter().all(Vec::is_empty)) {
@@ -110,11 +112,13 @@ pub(super) fn peel(body: &Body, source: &Shell, tol: Tolerance, asked: &Asked<'_
         // its box is to be.
         let blank = if asked.onto.is_none() { p.blank()? } else { None };
         let cuts = p.open_ones(&then);
+        // What stands on the blank could have been left by a cut round it.
+        around |= cuts && then.iter().flatten().any(|p| matches!(p, Piece::Boss(_)));
         if let Some(blank) = &blank
             && stocks.is_empty()
         {
             stocks.push(TimelineStock::Outline);
-            if cuts && matches!(blank, Blank::Straight(_)) {
+            if (cuts || around) && matches!(blank, Blank::Straight(_)) {
                 stocks.push(TimelineStock::Box);
             }
         }
@@ -143,12 +147,14 @@ impl Peel<'_> {
     }
 
     /// What can come off: rounds, bevels, holes and what has a wall all round first; then what is
-    /// open at a side, and a bore about the axis the part may turn about.
+    /// open at a side, a bore about the axis the part may turn about, and what stands on a face.
     fn candidates(&self) -> (Vec<Vec<Piece>>, Vec<Vec<Piece>>) {
         let (mut first, mut then) = (Vec::new(), Vec::new());
         first.extend(peel::blends(&self.shell, &self.tol).into_iter().map(|b| vec![Piece::Blend(b)]));
         let mut groups: Vec<Vec<Hole>> = Vec::new();
-        for hole in peel::holes(&self.shell, &self.tol) {
+        let holes = peel::holes(&self.shell, &self.tol);
+        let bored: Vec<Vec<usize>> = holes.iter().map(|h| h.faces.clone()).collect();
+        for hole in holes {
             let same = groups.iter_mut().find(|g| g.first().is_some_and(|h| h.alike(&hole, &self.tol)));
             match same {
                 Some(group) => group.push(hole),
@@ -164,12 +170,30 @@ impl Peel<'_> {
             let central = group.iter().any(|h| self.turns_about(&h.axis, h.diameter / 2.0));
             if central { &mut then } else { &mut first }.push(ways(group));
         }
-        let mut open = Vec::new();
+        let (mut open, mut round) = (Vec::new(), Vec::new());
         for cut in peel::cuts(&self.shell, &self.tol) {
-            let to = if cut.open.is_empty() { &mut first } else { &mut open };
+            // The same faces are a hole already.
+            if bored.contains(&cut.faces) {
+                continue;
+            }
+            let central = cut.faces.iter().any(|&f| match self.shell.shape(f) {
+                Shape::Cylinder { origin, axis, radius, outward: false } => Axis::new(origin, axis).is_some_and(|a| self.turns_about(&a, radius)),
+                _ => false,
+            });
+            let to = match () {
+                () if !cut.walled() => &mut round,
+                () if !cut.open.is_empty() => &mut open,
+                () if central => &mut then,
+                () => &mut first,
+            };
             to.push(vec![Piece::Cut(Box::new(cut))]);
         }
         open.extend(then);
+        let on: Vec<Vec<Piece>> = peel::bosses(&self.shell, &self.tol).into_iter().map(|b| vec![Piece::Boss(Box::new(b))]).collect();
+        // The whole box as the blank: then the room round what stands on it is cut away.
+        let (before, after) = if self.asked.choices.stock == Some(TimelineStock::Box) { (round, on) } else { (on, round) };
+        open.extend(before);
+        open.extend(after);
         (first, open)
     }
 
@@ -190,6 +214,7 @@ impl Peel<'_> {
             Piece::Blend(b) => b.faces.clone(),
             Piece::Holes(h) => h.iter().flat_map(|h| h.faces.iter().copied()).collect(),
             Piece::Cut(c) => c.faces.clone(),
+            Piece::Boss(b) => b.faces.clone(),
         }
     }
 
@@ -230,6 +255,7 @@ impl Peel<'_> {
             Piece::Blend(b) => b.renumbered(&number).map(Piece::Blend),
             Piece::Holes(h) => h.into_iter().map(|h| h.renumbered(&number)).collect::<Option<_>>().map(Piece::Holes),
             Piece::Cut(c) => c.renumbered(&number).map(|c| Piece::Cut(Box::new(c))),
+            Piece::Boss(b) => b.renumbered(&number).map(|b| Piece::Boss(Box::new(b))),
         };
         let piece = piece.ok_or("a face beside it is none of the body's")?;
         let healed = solidcraft_kernel::delete_faces(&self.body, own).map_err(|e| e.to_string())?;
@@ -374,8 +400,7 @@ fn plain(v: f64) -> f64 {
 pub(super) fn written(source: &Shell, peeled: &Peeled, asked: &Asked<'_>, body: &str, tol: Tolerance) -> Written {
     let out = Written { steps: Vec::new(), dimensions: Vec::new(), measures: BTreeMap::new() };
     let axes = [asked.own.x, asked.own.y, asked.own.x.cross(asked.own.y)];
-    let mut w =
-        Writer { source, tol, body, choices: asked.choices, origin: Vec3::ZERO, axes, levels: Vec::new(), rounds: Vec::new(), out };
+    let mut w = Writer { source, tol, body, choices: asked.choices, origin: Vec3::ZERO, axes, levels: Vec::new(), rounds: Vec::new(), out };
     let taken: BTreeSet<usize> = peeled.taken.iter().flat_map(|t| t.faces.iter().copied()).collect();
     let rest: Vec<usize> = (0..source.faces.len()).filter(|f| !taken.contains(f)).collect();
     match &peeled.blank {
@@ -393,6 +418,7 @@ pub(super) fn written(source: &Shell, peeled: &Peeled, asked: &Asked<'_>, body: 
                 let other = out.and_then(|o| c.or.iter().find(|c| c.normal.cross(o).len() <= 1e-6 * o.len() && c.normal.dot(o) > 0.0));
                 w.cut(other.unwrap_or(c), c, &t.faces);
             }
+            Piece::Boss(b) => w.boss(b, &t.faces),
         }
     }
     w.out
@@ -402,9 +428,12 @@ pub(super) fn written(source: &Shell, peeled: &Peeled, asked: &Asked<'_>, body: 
 fn in_order<'a>(source: &Shell, taken: &'a [Taken], choices: &TimelineChoices) -> Vec<&'a Taken> {
     let mut order: Vec<&Taken> = taken.iter().rev().collect();
     let stands = |t: &Taken, on: &Taken| match &t.piece {
-        Piece::Blend(_) => t.faces.iter().filter_map(|&f| source.loops.get(f)).flatten().flatten().any(|s| s.beside.is_some_and(|b| on.faces.contains(&b))),
+        Piece::Blend(_) => {
+            t.faces.iter().filter_map(|&f| source.loops.get(f)).flatten().flatten().any(|s| s.beside.is_some_and(|b| on.faces.contains(&b)))
+        }
         Piece::Holes(h) => h.iter().any(|h| h.mouth.is_some_and(|m| on.faces.contains(&m))),
         Piece::Cut(c) => c.mouth.is_some_and(|m| on.faces.contains(&m)),
+        Piece::Boss(b) => on.faces.contains(&b.foot),
     };
     for &f in choices.first.iter().flatten().rev() {
         let Some(at) = order.iter().position(|t| t.faces.contains(&f)) else { continue };
@@ -465,6 +494,7 @@ impl Writer<'_> {
             ends: Vec::new(),
             out: None,
             directions: Vec::new(),
+            repeats: Vec::new(),
         }
     }
 
@@ -546,7 +576,8 @@ impl Writer<'_> {
             if let Some(&face) = one.faces.first() {
                 let round = matches!(one.kind, DimensionKind::Diameter | DimensionKind::Bore);
                 let from = end;
-                let measure = if round { PlanMeasure::Diameter(face) } else { PlanMeasure::Between { from, to: PlanPlace::Face(face), along: xyz(d) } };
+                let measure =
+                    if round { PlanMeasure::Diameter(face) } else { PlanMeasure::Between { from, to: PlanPlace::Face(face), along: xyz(d) } };
                 self.out.measures.insert(one.id.clone(), measure);
             }
             self.out.dimensions.push(one);
@@ -661,54 +692,8 @@ impl Writer<'_> {
             start = Level { face: floor, way: if at < 0.0 { out * -1.0 } else { out }, at: at.abs(), says };
         }
         let sheet = self.sheet(out, start.way, start.at, start.says.as_deref());
-        let Some((profile, corner)) = cut.profile(self.source, &sheet.at, &self.tol).map(|p| {
-            let c = p.corner();
-            (p.shifted(c * -1.0), c)
-        }) else {
-            return;
-        };
-        let Some(rules) = profile.rules(&[], &self.tol) else { return };
-        let ways = [sheet.at.x, sheet.at.y];
-        let mut place = Place { corner, from: [None, None] };
-        let sizes = [(corner.x, "x", DimensionKind::CutX), (corner.y, "y", DimensionKind::CutY)];
-        for (axis, (at, own, kind)) in sizes.into_iter().enumerate() {
-            let Some(&way) = ways.get(axis) else { continue };
-            let to = low_side(&profile, axis);
-            // Open at that side, it goes on as far as the body does.
-            let open = to.1.and_then(|f| cut.open.contains(&f).then(|| self.level(f)).flatten()).and_then(|l| l.says.filter(|_| l.way.dot(way) > 0.0));
-            let says = if open.is_some() { open } else { self.away(&id, &format!("{id}_{own}"), kind, at, way, to.0, faces) };
-            if let Some(from) = place.from.get_mut(axis) {
-                *from = says;
-            }
-        }
-        let mut says: Vec<(Size, String)> = Vec::new();
-        for d in rules.dimensions.iter().filter(|d| d.drives) {
-            let side = profile.side(d.size.on);
-            let open = side.and_then(|s| s.faces.iter().copied().find(|f| cut.open.contains(f)));
-            let axis = usize::from(d.size.what == Measure::Height);
-            let known = match d.size.what {
-                Measure::Width | Measure::Height => open.and_then(|f| self.level(f)).and_then(|l| {
-                    let whole = l.says.filter(|_| ways.get(axis).is_some_and(|w| l.way.dot(*w) > 0.0))?;
-                    let c = if axis == 0 { corner.x } else { corner.y };
-                    match place.from.get(axis)? {
-                        None => Some(whole),
-                        Some(own) if c > 0.0 => Some(format!("{whole} - {own}")),
-                        Some(_) => None,
-                    }
-                }),
-                Measure::Radius | Measure::Diameter => open.and_then(|f| self.rounds.iter().find(|(r, _)| *r == f)).map(|(_, id)| {
-                    if d.size.what == Measure::Radius { format!("{id} / 2") } else { id.clone() }
-                }),
-                _ => None,
-            };
-            let name = known.unwrap_or_else(|| {
-                let own = format!("{id}_{}", straight::id_of(&profile, Some(d.size)));
-                let faces = side.map(|s| s.faces.clone()).unwrap_or_default();
-                let measure = measure_of(&profile, d.size, sheet.at.x, sheet.at.y);
-                self.dimension(&id, &own, straight::kind_of(&profile, Some(d.size)), d.measured, faces, measure)
-            });
-            says.push((d.size, name));
-        }
+        let Some(profile) = cut.profile(self.source, &sheet.at, &self.tol) else { return };
+        let Some(drawn) = self.outline(&id, profile, &sheet, &cut.open, [DimensionKind::CutX, DimensionKind::CutY], faces) else { return };
         let own = if runs_out || (cut.floor.is_none() && !cut.beyond) { TimelineEnd::ThroughAll } else { TimelineEnd::Distance };
         let end = self.end(faces, own);
         let bottom = cut.floor.or(cut.far);
@@ -721,7 +706,14 @@ impl Writer<'_> {
         } else {
             let place = |f: Option<usize>, at: f64| f.map_or(PlanPlace::At(plain(at)), PlanPlace::Face);
             let measure = PlanMeasure::Between { from: place(bottom, cut.at[0]), to: place(cut.mouth, cut.at[1]), along: xyz(out) };
-            let own = self.dimension(&id, &format!("{id}_depth"), DimensionKind::CutDepth, cut.at[1] - cut.at[0], bottom.into_iter().collect(), Some(measure));
+            let own = self.dimension(
+                &id,
+                &format!("{id}_depth"),
+                DimensionKind::CutDepth,
+                cut.at[1] - cut.at[0],
+                bottom.into_iter().collect(),
+                Some(measure),
+            );
             extrude["distance"] = json!(own);
             if let Some(floor) = cut.floor.filter(|_| !runs_out) {
                 // In from where it starts, whichever way that is counted.
@@ -735,15 +727,98 @@ impl Writer<'_> {
             self.levels.push(Level { face: floor, ..start.clone() });
         }
         let mut commands = vec![create(&format!("{label} profile"), &sheet.plane)];
-        let held = |d: &cad_geom::prism_rules::Dimension| says.iter().find(|(s, _)| *s == d.size).map(|(_, n)| Held::By(n.clone()));
-        commands.extend(straight::drawing(&profile.squared(&self.tol), &rules, &place, &held));
-        commands.push(("sketch.finish".into(), json!({})));
+        commands.extend(drawn);
         commands.push(("solid.extrude".into(), extrude));
         let sides = || std::iter::once(first).chain(&first.or).map(|c| c.normal).filter(|n| n.dot(out) < 1.0 - 1e-9);
         let directions = sides().map(|n| xyz(n).map(plain)).collect();
         let step = self.step(id, label, kind, commands, faces.to_vec(), &cut.mouth.into_iter().collect::<Vec<_>>());
         let ends = if cut.floor.is_none() && !cut.beyond { vec![TimelineEnd::ThroughAll, TimelineEnd::Distance] } else { Vec::new() };
         self.out.steps.push(PlanStep { end: Some(end), ends, out: Some(xyz(out).map(plain)), directions, ..step });
+    }
+
+    /// The commands that draw `profile` on `sheet`, with the dimensions that hold it: its own, but
+    /// where it is open, beside one of `open_at`, those of what it runs out to.
+    fn outline(
+        &mut self,
+        id: &str,
+        profile: Profile,
+        sheet: &Sheet,
+        open_at: &[usize],
+        kinds: [DimensionKind; 2],
+        faces: &[usize],
+    ) -> Option<Vec<(String, Value)>> {
+        let corner = profile.corner();
+        let profile = profile.shifted(corner * -1.0);
+        let rules = profile.rules(&[], &self.tol)?;
+        let ways = [sheet.at.x, sheet.at.y];
+        let mut place = Place { corner, from: [None, None] };
+        let sizes = [(corner.x, "x", kinds[0]), (corner.y, "y", kinds[1])];
+        for (axis, (at, own, kind)) in sizes.into_iter().enumerate() {
+            let Some(&way) = ways.get(axis) else { continue };
+            let to = low_side(&profile, axis);
+            // Open at that side, it goes on as far as the body does.
+            let open = to.1.and_then(|f| open_at.contains(&f).then(|| self.level(f)).flatten()).and_then(|l| l.says.filter(|_| l.way.dot(way) > 0.0));
+            let says = if open.is_some() { open } else { self.away(id, &format!("{id}_{own}"), kind, at, way, to.0, faces) };
+            if let Some(from) = place.from.get_mut(axis) {
+                *from = says;
+            }
+        }
+        let mut says: Vec<(Size, String)> = Vec::new();
+        for d in rules.dimensions.iter().filter(|d| d.drives) {
+            let side = profile.side(d.size.on);
+            let open = side.and_then(|s| s.faces.iter().copied().find(|f| open_at.contains(f)));
+            let axis = usize::from(d.size.what == Measure::Height);
+            let known = match d.size.what {
+                Measure::Width | Measure::Height => open.and_then(|f| self.level(f)).and_then(|l| {
+                    let whole = l.says.filter(|_| ways.get(axis).is_some_and(|w| l.way.dot(*w) > 0.0))?;
+                    let c = if axis == 0 { corner.x } else { corner.y };
+                    match place.from.get(axis)? {
+                        None => Some(whole),
+                        Some(own) if c > 0.0 => Some(format!("{whole} - {own}")),
+                        Some(_) => None,
+                    }
+                }),
+                Measure::Radius | Measure::Diameter => open
+                    .and_then(|f| self.rounds.iter().find(|(r, _)| *r == f))
+                    .map(|(_, id)| if d.size.what == Measure::Radius { format!("{id} / 2") } else { id.clone() }),
+                _ => None,
+            };
+            let name = known.unwrap_or_else(|| {
+                let own = format!("{id}_{}", straight::id_of(&profile, Some(d.size)));
+                let faces = side.map(|s| s.faces.clone()).unwrap_or_default();
+                let measure = measure_of(&profile, d.size, sheet.at.x, sheet.at.y);
+                self.dimension(id, &own, straight::kind_of(&profile, Some(d.size)), d.measured, faces, measure)
+            });
+            says.push((d.size, name));
+        }
+        let held = |d: &cad_geom::prism_rules::Dimension| says.iter().find(|(s, _)| *s == d.size).map(|(_, n)| Held::By(n.clone()));
+        let mut commands = straight::drawing(&profile.squared(&self.tol), &rules, &place, &held);
+        commands.push(("sketch.finish".into(), json!({})));
+        Some(commands)
+    }
+
+    /// What stands on a face, added to it.
+    fn boss(&mut self, boss: &Boss, faces: &[usize]) {
+        let (id, n) = self.next("boss");
+        let label = format!("Boss {n}");
+        let out = boss.normal;
+        let start = self.level(boss.foot).unwrap_or_else(|| Level { face: boss.foot, way: out, at: boss.at[0] - self.origin.dot(out), says: None });
+        let sheet = self.sheet(out, start.way, start.at, start.says.as_deref());
+        let Some(profile) = boss.profile(self.source, &sheet.at, &self.tol) else { return };
+        let Some(drawn) = self.outline(&id, profile, &sheet, &[], [DimensionKind::BossX, DimensionKind::BossY], faces) else { return };
+        let high = boss.at[1] - boss.at[0];
+        let measure = PlanMeasure::Between { from: PlanPlace::Face(boss.foot), to: PlanPlace::Face(boss.top), along: xyz(out) };
+        let own = self.dimension(&id, &format!("{id}_height"), DimensionKind::BossHeight, high, vec![boss.top], Some(measure));
+        let up = out.dot(start.way);
+        let sign = if up > 0.0 { '+' } else { '-' };
+        let says = start.says.as_ref().map_or_else(|| format!("{} mm {sign} {own}", plain(start.at)), |s| format!("{s} {sign} {own}"));
+        self.levels.push(Level { face: boss.top, way: start.way, at: start.at + high * up, says: Some(says) });
+        let mut commands = vec![create(&format!("{label} profile"), &sheet.plane)];
+        commands.extend(drawn);
+        let extrude = json!({"name": label, "sketch": format!("{label} profile"), "operation": "join", "distance": own, "targets": [self.body]});
+        commands.push(("solid.extrude".into(), extrude));
+        let step = self.step(id, label, StepKind::Boss, commands, faces.to_vec(), &[boss.foot]);
+        self.out.steps.push(PlanStep { out: Some(xyz(out).map(plain)), ..step });
     }
 
     fn holes(&mut self, holes: &[Hole], faces: &[usize]) {
@@ -754,7 +829,9 @@ impl Writer<'_> {
         let start = h.mouth.and_then(|m| self.level(m)).unwrap_or_else(|| {
             // On a round face: from where that is highest over the hole.
             let round = self.source.beside(&h.faces).into_iter().find_map(|f| match self.source.shape(f) {
-                Shape::Cylinder { origin, radius, outward: true, .. } => Some((f, (origin - self.origin).dot(out) + radius, (origin - self.origin).dot(out))),
+                Shape::Cylinder { origin, radius, outward: true, .. } => {
+                    Some((f, (origin - self.origin).dot(out) + radius, (origin - self.origin).dot(out)))
+                }
                 _ => None,
             });
             let known = round.filter(|(_, _, off)| off.abs() <= self.tol.length);
@@ -766,13 +843,15 @@ impl Writer<'_> {
         let diameter = self.dimension(&id, &id, DimensionKind::Bore, h.diameter, bores(holes), Some(PlanMeasure::Diameter(h.bore)));
         let mut commands = vec![create(&format!("{label} places"), &sheet.plane)];
         let mut points = Vec::new();
-        for (k, h) in holes.iter().enumerate() {
-            let v = h.axis.origin - sheet.at.origin;
-            let at = Vec2::new(v.dot(sheet.at.x), v.dot(sheet.at.y));
-            let p = format!("p{}", k + 1);
+        let repeat = self.repeat(holes, &sheet.at);
+        let pattern = repeat.as_ref().filter(|_| self.choices.repeats == Some(TimelineRepeats::Pattern));
+        // Of a pattern only the first is placed.
+        let first = pattern.map(Repeat::first);
+        for h in holes.iter().enumerate().filter(|(k, _)| first.is_none_or(|f| f == *k)).map(|(_, h)| h) {
+            let at = on_sheet(&sheet.at, h.axis.origin);
+            let p = format!("place_{}", points.len() + 1);
             commands.push(("sketch.point".into(), json!({"point": [at.x, at.y], "id": p, "connect": false})));
-            for (at, way, axis, own, kind) in
-                [(at.x, sheet.at.x, "y", "x", DimensionKind::HoleX), (at.y, sheet.at.y, "x", "y", DimensionKind::HoleY)]
+            for (at, way, axis, own, kind) in [(at.x, sheet.at.x, "y", "x", DimensionKind::HoleX), (at.y, sheet.at.y, "x", "y", DimensionKind::HoleY)]
             {
                 let says = self.away(&id, &format!("{id}_{own}"), kind, at, way, PlanPlace::Face(h.bore), &[h.bore]);
                 commands.push(match says {
@@ -793,7 +872,8 @@ impl Writer<'_> {
             let own = |what: &str| if far { format!("{id}_far_{what}") } else { format!("{id}_{what}") };
             match *s {
                 Seat::Bore { diameter, depth, faces: [wall, floor] } => {
-                    let wide = w.dimension(&id, &own("counterbore"), DimensionKind::SeatDiameter, diameter, vec![wall], Some(PlanMeasure::Diameter(wall)));
+                    let wide =
+                        w.dimension(&id, &own("counterbore"), DimensionKind::SeatDiameter, diameter, vec![wall], Some(PlanMeasure::Diameter(wall)));
                     let mouth = h.mouth.filter(|_| !far);
                     let measure = mouth.map(|m| PlanMeasure::Between { from: PlanPlace::Face(floor), to: PlanPlace::Face(m), along: xyz(out) });
                     let deep = w.dimension(&id, &own("counterbore_depth"), DimensionKind::SeatDepth, depth, vec![floor], measure);
@@ -818,12 +898,61 @@ impl Writer<'_> {
         if end == TimelineEnd::Distance {
             let floor = h.floor.zip(h.mouth);
             let measure = floor.map(|(f, m)| PlanMeasure::Between { from: PlanPlace::Face(f), to: PlanPlace::Face(m), along: xyz(out) });
-            hole["depth"] = json!(self.dimension(&id, &format!("{id}_depth"), DimensionKind::HoleDepth, h.depth, h.floor.into_iter().collect(), measure));
+            hole["depth"] =
+                json!(self.dimension(&id, &format!("{id}_depth"), DimensionKind::HoleDepth, h.depth, h.floor.into_iter().collect(), measure));
         }
         commands.push(("solid.hole".into(), hole));
+        if let Some(repeat) = pattern {
+            commands.push(self.pattern(&id, &label, holes, repeat, &sheet.at));
+        }
         let step = self.step(id, label, StepKind::Hole, commands, faces.to_vec(), &h.mouth.into_iter().collect::<Vec<_>>());
         let ends = if through { vec![TimelineEnd::ThroughAll, TimelineEnd::Distance] } else { Vec::new() };
-        self.out.steps.push(PlanStep { end: Some(end), ends, out: Some(xyz(out).map(plain)), ..step });
+        let repeats = match (&repeat, pattern) {
+            (None, _) => Vec::new(),
+            (Some(_), None) => vec![TimelineRepeats::Separate, TimelineRepeats::Pattern],
+            (Some(_), Some(_)) => vec![TimelineRepeats::Pattern, TimelineRepeats::Separate],
+        };
+        self.out.steps.push(PlanStep { end: Some(end), ends, out: Some(xyz(out).map(plain)), repeats, ..step });
+    }
+
+    /// How `holes` repeat on the sheet `at`: in rows, or all round a circle. Four in a square are
+    /// both: a circle on a part that is turned.
+    fn repeat(&self, holes: &[Hole], at: &Plane) -> Option<Repeat> {
+        let on = |h: &Hole| on_sheet(at, h.axis.origin);
+        let points: Vec<Vec2> = holes.iter().map(on).collect();
+        let rows = || hole_grid(&points, self.tol.length).map(Repeat::Rows);
+        let ring = || hole_ring(&points, self.tol.length).map(Repeat::Ring);
+        if self.rounds.is_empty() { rows().or_else(ring) } else { ring().or_else(rows) }
+    }
+
+    /// The command that repeats the first of `holes`.
+    fn pattern(&mut self, id: &str, label: &str, holes: &[Hole], repeat: &Repeat, at: &Plane) -> (String, Value) {
+        let name = format!("{label} pattern");
+        match repeat {
+            Repeat::Rows(grid) => {
+                let mut params = json!({"name": name, "features": [label]});
+                for (k, (step, count)) in [grid.along, grid.across].into_iter().zip(grid.counts).enumerate().filter(|(_, (_, n))| *n > 1) {
+                    let way = at.x * step.x + at.y * step.y;
+                    let hole = |place: [usize; 2]| grid.places.iter().position(|p| *p == place).and_then(|i| holes.get(i)).map(|h| h.bore);
+                    let next = if k == 0 { [1, 0] } else { [0, 1] };
+                    let measure = hole([0, 0]).zip(hole(next)).zip(way.normalized()).map(|((a, b), along)| PlanMeasure::Between {
+                        from: PlanPlace::Face(a),
+                        to: PlanPlace::Face(b),
+                        along: xyz(along),
+                    });
+                    let own = self.dimension(id, &format!("{id}_spacing"), DimensionKind::Spacing, step.len(), bores(holes), measure);
+                    params[format!("dir{}", k + 1)] = json!(way.normalized().map(|w| xyz(w).map(plain)));
+                    params[format!("count{}", k + 1)] = json!(count);
+                    params[format!("spacing{}", k + 1)] = json!(own);
+                }
+                ("solid.pattern.rectangular".into(), params)
+            }
+            Repeat::Ring(ring) => {
+                let centre = at.origin + at.x * ring.centre.x + at.y * ring.centre.y;
+                let axis = json!({"origin": xyz(centre).map(plain), "dir": xyz(at.x.cross(at.y)).map(plain)});
+                ("solid.pattern.circular".into(), json!({"name": name, "features": [label], "axis": axis, "count": holes.len()}))
+            }
+        }
     }
 
     fn blend(&mut self, b: &Blend, faces: &[usize]) {
@@ -854,6 +983,28 @@ impl Writer<'_> {
         let step = self.step(id, label, kind, vec![(command.0.to_owned(), command.1)], faces.to_vec(), &beside);
         self.out.steps.push(step);
     }
+}
+
+/// Alike holes that one placed and a pattern make.
+enum Repeat {
+    Rows(HoleGrid),
+    Ring(HoleRing),
+}
+
+impl Repeat {
+    /// Which of the holes is the one placed.
+    fn first(&self) -> usize {
+        match self {
+            Repeat::Rows(grid) => grid.places.iter().position(|p| *p == [0, 0]).unwrap_or(0),
+            Repeat::Ring(ring) => ring.order.first().copied().unwrap_or(0),
+        }
+    }
+}
+
+/// Where `p` is on the sheet `at`.
+fn on_sheet(at: &Plane, p: Vec3) -> Vec2 {
+    let v = p - at.origin;
+    Vec2::new(v.dot(at.x), v.dot(at.y))
 }
 
 fn bores(holes: &[Hole]) -> Vec<usize> {
@@ -902,3 +1053,7 @@ fn measure_of(p: &Profile, size: Size, x: Vec3, y: Vec3) -> Option<PlanMeasure> 
         Measure::Straight | Measure::StartX | Measure::StartY => None,
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/cmd/timeline_rebuild_steps_tests.rs"]
+mod tests;

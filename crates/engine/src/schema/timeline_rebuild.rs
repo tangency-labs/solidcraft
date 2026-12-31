@@ -111,6 +111,8 @@ pub enum StepKind {
     Step,
     /// A cut that comes out at the other side.
     Opening,
+    /// What stands on a face.
+    Boss,
     Hole,
     Pattern,
     Fillet,
@@ -231,6 +233,9 @@ pub struct PlanStep {
     /// The other sides it may have been cut from.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub directions: Vec<[f64; 3]>,
+    /// How its places repeat, and how else they may: alike holes evenly spaced can be a pattern.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repeats: Vec<TimelineRepeats>,
 }
 
 /// The body a plan is for.
@@ -591,6 +596,12 @@ pub enum DimensionKind {
     CutY,
     /// How far from the axis or first face the floor of a cut without a flat side to start on is.
     CutLevel,
+    /// A boss's lower left corner from its sketch's y axis.
+    BossX,
+    /// A boss's lower left corner from its sketch's x axis.
+    BossY,
+    /// How high a boss stands on its face.
+    BossHeight,
     /// How deep a hole goes at its full diameter.
     HoleDepth,
     /// The diameter of a counterbore, or a countersink's at the face.
@@ -842,6 +853,10 @@ pub struct TriedEdit {
     pub dimensions: Vec<TriedDimension>,
     /// The parts of the body that would lie elsewhere. One that only ends elsewhere is not named.
     pub moved: Vec<MovedFaces>,
+    /// The parts of the body that would no longer be there, as a pocket's floor cut deeper than the
+    /// part is thick.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub gone: Vec<MovedFaces>,
     /// Those of `keep` that would not stay, by `id`.
     pub broken: Vec<String>,
     /// Features that could no longer be made, by name.

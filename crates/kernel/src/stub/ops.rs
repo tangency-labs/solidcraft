@@ -1543,6 +1543,12 @@ pub fn sweep_face_count(_b: &Body) -> usize {
     0
 }
 
+/// The sphere a spline face of `b` lies on: none known of a body another kernel holds.
+#[must_use]
+pub fn spline_sphere(_b: &Body, _face: usize) -> Option<FaceSurface> {
+    None
+}
+
 /// The axes of the rounds Offset Face extended beside the faces it moved to make `b`: none known
 /// of a body another kernel holds.
 #[must_use]

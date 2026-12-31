@@ -7,15 +7,18 @@
 //! mark's cross with a gap is laid out here ([`gapped_cross`]), and a cross is turned to lie along
 //! a straight edge ([`cross_turn`], [`turned_about`]). How much of a turn a circle's arcs cover
 //! ([`arc_cover`]) says which arcs get an automatic centre mark, and the full grid hole centres
-//! make ([`hole_grid`]) where their automatic centre lines run. The rays and ends a dimension
+//! make ([`hole_grid`]) where their automatic centre lines run; holes evenly spaced all round a
+//! circle are [`hole_ring`]'s. The rays and ends a dimension
 //! between centres reads are here as well: a radius's way out from its circle's centre
 //! ([`ray_out`]), two pieces of one radial line ([`same_ray`]), and a centre line's end carried
 //! past its point in model space ([`moved_along_3d`]). A pitch circle's centre is carried to its
 //! holes' one depth ([`common_depth`]), and a hole's centre onto the centre's plane
 //! ([`onto_plane`]).
 
+use crate::det::DetMath;
 use crate::prelude::*;
 use cad_values::{Plane, Vec2, Vec3};
+use std::f64::consts::TAU;
 
 /// The distances from the projected centre of an open arc to its supporting ellipse
 /// along the two axes of an orthonormal view. A closed rim or an edge-on projection
@@ -29,10 +32,7 @@ pub fn projected_arc_radii(
     same_angle: f64,
     edge_on: f64,
 ) -> Option<[f64; 2]> {
-    if !(same_angle..std::f64::consts::TAU - same_angle).contains(&angle)
-        || !radius.is_finite()
-        || radius <= 0.0
-    {
+    if !(same_angle..TAU - same_angle).contains(&angle) || !radius.is_finite() || radius <= 0.0 {
         return None;
     }
     let cosine = |v: Vec3| crate::affine::direction_cosine(axis.into(), v.into());
@@ -358,7 +358,6 @@ pub fn opens_towards(vertex: Vec2, u: Vec2, v: Vec2, p: Vec2) -> bool {
 /// no spans or a value isn't finite; the caller bounds how many there are.
 #[must_use]
 pub fn arc_cover(spans: &[(f64, f64)]) -> Option<f64> {
-    use std::f64::consts::TAU;
     if spans.is_empty() {
         return None;
     }
@@ -530,6 +529,59 @@ pub fn hole_grid(points: &[Vec2], tol: f64) -> Option<HoleGrid> {
     })
 }
 
+/// Points evenly spaced all round one circle ([`hole_ring`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct HoleRing {
+    /// The middle of the circle.
+    pub centre: Vec2,
+    /// The circle's.
+    pub radius: f64,
+    /// The points in turn, by their place in the list given, counter-clockwise from the first.
+    pub order: Vec<usize>,
+}
+
+/// The circle that three or more `points` stand on evenly spaced all the way round, each within
+/// `tol` of its place. Holes laid out by a circular pattern. `None` for anything else, for more
+/// than [`MAX_GRID_POINTS`] and for a value that isn't finite.
+#[must_use]
+pub fn hole_ring(points: &[Vec2], tol: f64) -> Option<HoleRing> {
+    let total = points.len();
+    let sound = (3..=MAX_GRID_POINTS).contains(&total) && tol.is_finite() && tol >= 0.0;
+    if !sound || !points.iter().all(|p| p.is_finite()) {
+        return None;
+    }
+    // Of points all round, the middle is the centre.
+    let centre = points.iter().fold(Vec2::ZERO, |sum, p| sum + *p) * (1.0 / total as f64);
+    let first = *points.first()? - centre;
+    let radius = first.len();
+    // Neighbours are farther apart than what each may be off.
+    if TAU * radius / total as f64 <= 2.0 * tol {
+        return None;
+    }
+    let turn = |p: Vec2| -> f64 {
+        let d = p - centre;
+        first.cross(d).det_atan2(first.dot(d)).rem_euclid(TAU)
+    };
+    let mut order: Vec<usize> = (1..total).collect();
+    order.sort_by(|a, b| {
+        let at = |k: &usize| points.get(*k).map_or(0.0, |p| turn(*p));
+        at(a).total_cmp(&at(b))
+    });
+    order.insert(0, 0);
+    let there = |(k, i): (usize, &usize)| {
+        let (sin, cos) = (TAU * k as f64 / total as f64).det_sin_cos();
+        let place = Vec2::new(first.x * cos - first.y * sin, first.x * sin + first.y * cos);
+        points
+            .get(*i)
+            .is_some_and(|p| (centre + place).dist(*p) <= tol)
+    };
+    order.iter().enumerate().all(there).then_some(HoleRing {
+        centre,
+        radius,
+        order,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -566,7 +618,7 @@ mod tests {
         assert_eq!(read(Vec3::X, half, &plane), None);
         assert_eq!(read(Vec3::new(1.0, 0.0, 5e-7), half, &plane), None);
         assert!(read(Vec3::new(1.0, 0.0, 2e-6), half, &plane).is_some());
-        assert_eq!(read(axis, std::f64::consts::TAU, &plane), None);
+        assert_eq!(read(axis, TAU, &plane), None);
         assert_eq!(read(axis, 1e-10, &plane), None);
     }
 
@@ -1096,6 +1148,26 @@ mod tests {
     /// column. A row of three or more is a grid of one row. A place missing or taken twice, a point
     /// between places, a slanted lattice, too few points, a bad tolerance or a value that isn't
     /// finite make none.
+    #[test]
+    fn hole_ring_finds_holes_evenly_spaced_all_round() {
+        let centre = Vec2::new(7.0, -3.0);
+        let found = hole_ring(&on_circle(centre, 9.0, &[20.0, 260.0, 140.0]), TOL).unwrap();
+        assert!(found.centre.dist(centre) < 1e-9 && (found.radius - 9.0).abs() < 1e-9);
+        assert_eq!(found.order, [0, 2, 1]);
+        let six: Vec<f64> = (0..6).map(|k| f64::from(k) * 60.0).collect();
+        assert!(hole_ring(&on_circle(centre, 9.0, &six), TOL).is_some());
+        // One left out, one a degree on, one farther out, two in one place.
+        assert!(hole_ring(&on_circle(centre, 9.0, &six[1..]), TOL).is_none());
+        let mut off = six.clone();
+        off[2] += 1.0;
+        assert!(hole_ring(&on_circle(centre, 9.0, &off), TOL).is_none());
+        let mut out = on_circle(centre, 9.0, &six);
+        out[3] = centre + (out[3] - centre) * 1.01;
+        assert!(hole_ring(&out, TOL).is_none());
+        assert!(hole_ring(&[centre; 4], TOL).is_none());
+        assert!(hole_ring(&[Vec2::new(f64::NAN, 0.0); 3], TOL).is_none());
+    }
+
     #[test]
     fn hole_grid_finds_full_rectangular_patterns() {
         let turn = |p: Vec2| turned_about(Vec2::new(5.0, -3.0), Vec2::new(0.6, 0.8), p);

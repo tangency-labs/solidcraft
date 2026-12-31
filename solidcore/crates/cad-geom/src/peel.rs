@@ -1,5 +1,6 @@
 //! What can be taken off a part one piece at a time, read back from its faces: rounds and bevels
-//! ([`blends`]), holes ([`holes`]), and pockets, steps and openings ([`cuts`]).
+//! ([`blends`]), holes ([`holes`]), pockets, steps and openings ([`cuts`]), and what stands on a
+//! face ([`bosses`]).
 //!
 //! Each piece is the set of faces that would be gone with it, and what a feature needs to put it
 //! back: the edges to round, a hole's axis and sizes, a cut's outline and its two levels. Whether
@@ -1020,21 +1021,147 @@ impl Cut {
     /// Its outline in the plane `frame`, square to its normal.
     #[must_use]
     pub fn profile(&self, shell: &Shell, frame: &Plane, tol: &Tolerance) -> Option<Profile> {
-        let flat = |p: Vec3| {
-            let v = p - frame.origin;
-            Vec2::new(v.dot(frame.x), v.dot(frame.y))
-        };
-        let read = |l: &Vec<Step>| sides(&shell.faces, l, &flat, tol);
-        let loops: Option<Vec<_>> = self.rims.iter().map(read).collect();
         let end = |f: Option<usize>| f.or(self.floor).unwrap_or_default();
-        Some(Profile {
-            frame: *frame,
-            reach: [0.0, self.at[1] - self.at[0]],
-            loops: in_order(loops?)?,
-            ends: [end(self.mouth), end(self.floor.or(self.far))],
-            unresolved: Vec::new(),
+        let ends = [end(self.mouth), end(self.floor.or(self.far))];
+        outline(shell, &self.rims, self.at, ends, frame, tol)
+    }
+
+    /// Whether it has a wall on some side of the outline: without, it is the room round what
+    /// stands on its floor.
+    #[must_use]
+    pub fn walled(&self) -> bool {
+        let outer = self.rims.first().into_iter().flatten();
+        outer
+            .filter_map(|s| s.beside)
+            .any(|f| !self.open.contains(&f))
+    }
+}
+
+/// `rims` as an outline in the plane `frame`, between the two levels `at`.
+fn outline(
+    shell: &Shell,
+    rims: &[Vec<Step>],
+    at: [f64; 2],
+    ends: [usize; 2],
+    frame: &Plane,
+    tol: &Tolerance,
+) -> Option<Profile> {
+    let flat = |p: Vec3| {
+        let v = p - frame.origin;
+        Vec2::new(v.dot(frame.x), v.dot(frame.y))
+    };
+    let read = |l: &Vec<Step>| sides(&shell.faces, l, &flat, tol);
+    let loops: Option<Vec<_>> = rims.iter().map(read).collect();
+    Some(Profile {
+        frame: *frame,
+        reach: [0.0, at[1] - at[0]],
+        loops: in_order(loops?)?,
+        ends,
+        unresolved: Vec::new(),
+    })
+}
+
+/// What stands on a flat face, with a wall straight up all round and a flat top.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Boss {
+    /// The way out of the part, square to its outline.
+    pub normal: Vec3,
+    /// The face it stands on.
+    pub foot: usize,
+    /// Its top.
+    pub top: usize,
+    /// Its foot and its top, along the normal.
+    pub at: [f64; 2],
+    /// Its outline's edges, on its foot.
+    pub rim: Vec<Step>,
+    /// Its faces, by index.
+    pub faces: Vec<usize>,
+}
+
+impl Boss {
+    /// It with its faces numbered by `new`.
+    #[must_use]
+    pub fn renumbered(self, new: &dyn Fn(usize) -> Option<usize>) -> Option<Boss> {
+        let step = |s: Step| {
+            Some(Step {
+                beside: Some(new(s.beside?)?),
+                points: s.points,
+            })
+        };
+        Some(Boss {
+            foot: new(self.foot)?,
+            top: new(self.top)?,
+            rim: self.rim.into_iter().map(step).collect::<Option<_>>()?,
+            faces: all(&self.faces, new)?,
+            ..self
         })
     }
+
+    /// Its outline in the plane `frame`, square to its normal.
+    #[must_use]
+    pub fn profile(&self, shell: &Shell, frame: &Plane, tol: &Tolerance) -> Option<Profile> {
+        let rims = std::slice::from_ref(&self.rim);
+        outline(shell, rims, self.at, [self.foot, self.top], frame, tol)
+    }
+}
+
+/// What stands on the part's flat faces, the highest first. One with anything on its top or cut
+/// into it is not named until that is off.
+#[must_use]
+pub fn bosses(shell: &Shell, tol: &Tolerance) -> Vec<Boss> {
+    let one = |f: usize, normal: Vec3, level: f64, l: &Vec<Step>| -> Option<Boss> {
+        let mut faces = Vec::new();
+        for s in l {
+            let n = s.beside?;
+            if !shell.rises(f, s, tol)? || !along(shell.faces.get(n)?, normal, tol) {
+                return None;
+            }
+            faces.extend(shell.patch(n, tol));
+        }
+        faces.sort_unstable();
+        faces.dedup();
+        let beside = shell.beside(&faces);
+        let top = match beside.as_slice() {
+            [a, b] if *a == f => *b,
+            [a, b] if *b == f => *a,
+            _ => return None,
+        };
+        let Shape::Plane {
+            point: q,
+            normal: m,
+        } = shell.shape(top)
+        else {
+            return None;
+        };
+        let at = [level, q.dot(normal)];
+        let flat = m.cross(normal).len() <= slack(tol) && m.dot(normal) > 0.0;
+        if !flat || at[1] <= at[0] + tol.length || shell.loops.get(top)?.len() != 1 {
+            return None;
+        }
+        faces.push(top);
+        faces.sort_unstable();
+        Some(Boss {
+            normal,
+            foot: f,
+            top,
+            at,
+            rim: l.clone(),
+            faces,
+        })
+    };
+    let mut out: Vec<Boss> = Vec::new();
+    for f in 0..shell.faces.len() {
+        let Shape::Plane { point, normal } = shell.shape(f) else {
+            continue;
+        };
+        let round = outer(shell, f);
+        let loops = shell.loops.get(f).into_iter().flatten().enumerate();
+        let inner = loops.filter(|(i, _)| Some(*i) != round).map(|(_, l)| l);
+        out.extend(inner.filter_map(|l| one(f, normal, point.dot(normal), l)));
+    }
+    let high = |b: &Boss| b.at[1] - b.at[0];
+    out.sort_by(|a, b| high(b).total_cmp(&high(a)).then(a.faces.cmp(&b.faces)));
+    out
 }
 
 /// The pockets, steps and openings: those with a wall all round first, the innermost and deepest

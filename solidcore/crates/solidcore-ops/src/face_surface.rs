@@ -6,6 +6,7 @@
 //! when it does not settle. The kernel computes every value (`surface::face_evaluation`); this
 //! module reads the record and converts.
 
+use solidcore::geom::tol::{context_zone_tol_3d, SmallTopoType};
 use solidcore::kernel::Kernel;
 use solidcore::surface::face_evaluation as fe;
 use solidcore::surface::face_surface::{face_surface, FaceSurface as KernelFace};
@@ -404,6 +405,51 @@ pub fn spline_torus(record: &Brep, face: usize) -> Result<Option<SplineTorus>> {
                 _ => None,
             },
         )
+    })
+}
+
+/// The sphere a face's B-spline or NURBS surface is ([`spline_sphere`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SplineSphere {
+    /// Its centre.
+    pub centre: [f64; 3],
+    /// Its radius.
+    pub radius: f64,
+}
+
+/// The sphere face `face` of `record` lies on, where the record holds its surface as a
+/// B-spline or NURBS surface, as a file gives the ball where three rounds meet: the kernel's
+/// [`analytic_of`](solidcore::surface::recognise::analytic_of), proved on the surface to the
+/// rounding of its stored points, or else every point of a dense grid within the model's zone
+/// tolerance (a surface written with fewer digits). `None` for a face the record holds as
+/// another surface, and for a surface that is no sphere.
+///
+/// # Errors
+///
+/// [`Error::Argument`] for a face past the record's, or a surface the conversion refuses; the
+/// kernel's refusals.
+pub fn spline_sphere(record: &Brep, face: usize) -> Result<Option<SplineSphere>> {
+    use solidcore::surface::implicit::Implicit;
+    let f = record.faces.get(face).ok_or(Error::Argument)?;
+    if !matches!(
+        f.surface,
+        Surface::Spline { .. } | Surface::RationalSpline { .. }
+    ) {
+        return Ok(None);
+    }
+    let label = solidcore_convert::surface(&f.surface).map_err(|_| Error::Argument)?;
+    let domain = f.domain;
+    run("face_surface::spline_sphere", move |k: &mut Kernel| {
+        let made = face_surface(k, &label, None, domain, &[])?;
+        let zone = context_zone_tol_3d(k, None, SmallTopoType::NormalSize);
+        let found = solidcore::surface::recognise::analytic_of(k, &made.surface, zone)?;
+        Ok(match found.map(|f| f.implicit) {
+            Some(Implicit::Sphere { centre, radius }) => Some(SplineSphere {
+                centre: triple(centre),
+                radius,
+            }),
+            _ => None,
+        })
     })
 }
 

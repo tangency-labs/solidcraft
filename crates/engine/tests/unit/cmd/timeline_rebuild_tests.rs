@@ -12,7 +12,7 @@ use solidcraft_derive::json;
 
 use crate::Session;
 
-fn run(s: &mut Session, id: &str, p: Value) -> Value {
+pub(super) fn run(s: &mut Session, id: &str, p: Value) -> Value {
     match s.execute(id, &p) {
         Ok(v) => v,
         Err(e) => panic!("{id} {p}: {e}"),
@@ -26,7 +26,7 @@ fn shaft(s: &mut Session) {
 }
 
 /// The design saved as STEP and read into a new one.
-fn as_step(s: &mut Session, dir: &Path) -> Session {
+pub(super) fn as_step(s: &mut Session, dir: &Path) -> Session {
     let path = dir.join("part.step");
     run(s, "file.export_step", json!({"path": path.to_str().unwrap()}));
     let mut read = Session::default();
@@ -34,7 +34,7 @@ fn as_step(s: &mut Session, dir: &Path) -> Session {
     read
 }
 
-fn volume(s: &mut Session) -> f64 {
+pub(super) fn volume(s: &mut Session) -> f64 {
     run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap()
 }
 
@@ -55,7 +55,7 @@ fn has_the_shafts_dimensions(plan: &Value, tol: f64) {
     }
 }
 
-fn rebuild(s: &mut Session, dir: &Path, p: Value) -> (Value, Session) {
+pub(super) fn rebuild(s: &mut Session, dir: &Path, p: Value) -> (Value, Session) {
     let path: PathBuf = dir.join("rebuilt.solidcraft");
     let mut p = p;
     p["path"] = Value::from(path.to_str().unwrap());
@@ -238,12 +238,12 @@ fn what_is_not_turned_is_named_and_not_filled() {
     run(&mut made, "solid.cylinder", json!({"base": [5, 0, 0], "axis": [0, 0, 1], "radius": 0.5, "height": 10, "operation": "cut"}));
     parts.push(("hole", as_step(&mut made, dir.path()), "off_axis"));
     for (name, mut s, why) in parts {
-        let plan = run(&mut s, "inspect.propose_timeline", json!({}));
+        let plan = run(&mut s, "inspect.propose_timeline", json!({"kinds": ["turned"]}));
         let whys: Vec<&str> = plan["unresolved"].as_array().unwrap().iter().map(|u| u["why"].as_str().unwrap()).collect();
         assert!(plan["ready"] == false && whys.contains(&why) && whys.contains(&"interrupted"), "{name}: {plan}");
-        assert_eq!(run(&mut s, "inspect.check_timeline", json!({}))["status"], "not_checked", "{name}");
+        assert_eq!(run(&mut s, "inspect.check_timeline", json!({"kinds": ["turned"]}))["status"], "not_checked", "{name}");
         let path = dir.path().join("never.solidcraft");
-        let refused = s.execute("import.rebuild_timeline", &json!({"path": path.to_str().unwrap()})).unwrap_err().to_string();
+        let refused = s.execute("import.rebuild_timeline", &json!({"path": path.to_str().unwrap(), "kinds": ["turned"]})).unwrap_err().to_string();
         assert!(refused.contains("not explained") && !path.exists(), "{name}: {refused}");
     }
 }
@@ -354,7 +354,7 @@ fn plate_volume(height: f64, r: f64, d: f64) -> f64 {
 }
 
 /// The design saved as STL and read into a new one.
-fn as_mesh(s: &mut Session, dir: &Path) -> Session {
+pub(super) fn as_mesh(s: &mut Session, dir: &Path) -> Session {
     let path = dir.join("plate.stl");
     run(s, "file.export_stl", json!({"path": path.to_str().unwrap()}));
     from_stl(dir, std::fs::read(&path).unwrap())
@@ -400,7 +400,7 @@ fn has_the_plates_dimensions(plan: &Value, tol: f64) {
     }
 }
 
-fn change(s: &mut Session, name: &str, to: &str) {
+pub(super) fn change(s: &mut Session, name: &str, to: &str) {
     run(s, "parameters.change", json!({"changes": {name: to}}));
 }
 
@@ -562,14 +562,17 @@ fn a_blind_bore_never_goes_through() {
     plate(&mut made, 7.0);
     for mut s in [as_mesh(&mut made, dir.path()), as_step(&mut made, dir.path())] {
         let before = s.revision;
-        let plan = run(&mut s, "inspect.propose_timeline", json!({}));
+        let plan = run(&mut s, "inspect.propose_timeline", json!({"kinds": ["straight"]}));
         assert!(plan["ready"] == false && plan["kind"] == "straight", "{plan}");
         let mut whys: Vec<&str> = plan["unresolved"].as_array().unwrap().iter().map(|u| u["why"].as_str().unwrap()).collect();
         whys.sort_unstable();
         assert_eq!(whys, ["floor", "short"], "{plan}");
         assert!(plan["why"].as_str().unwrap().contains("mesh.section_stack"), "{plan}");
-        assert_eq!(run(&mut s, "inspect.check_timeline", json!({}))["status"], "not_checked");
-        for p in [json!({"path": dir.path().join("never.solidcraft").to_str().unwrap()}), json!({"here": true})] {
+        assert_eq!(run(&mut s, "inspect.check_timeline", json!({"kinds": ["straight"]}))["status"], "not_checked");
+        for p in [
+            json!({"kinds": ["straight"], "path": dir.path().join("never.solidcraft").to_str().unwrap()}),
+            json!({"kinds": ["straight"], "here": true}),
+        ] {
             assert!(s.execute("import.rebuild_timeline", &p).is_err());
         }
         assert!(s.revision == before && !dir.path().join("never.solidcraft").exists());

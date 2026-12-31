@@ -418,7 +418,8 @@ fn faces_of(body: &Body, cmd: &str) -> std::result::Result<Vec<Face>, String> {
                 .and_then(|at| body.face_normal_at(f, *at).ok().flatten().map(|n| Shape::cylinder(origin, axis.into(), radius, *at, n)))
                 .unwrap_or(Shape::Other),
             Some(other) => curved(body, f, other, &rim).unwrap_or(Shape::Other),
-            None => Shape::Other,
+            // The ball where three rounds meet, as a file has it.
+            None => solidcraft_kernel::spline_sphere(body, f).and_then(|ball| curved(body, f, ball, &rim)).unwrap_or(Shape::Other),
         };
         // A face that cannot be measured covers nothing, so it is never taken for a whole ring.
         let area = body.face_area(f).ok().flatten().unwrap_or(0.0);
@@ -529,7 +530,9 @@ fn plan(s: &Session, request: Request, cmd: &str) -> Result<Plan> {
     // What only features have says that they are meant.
     let only = p.onto.is_some() || partial || choices != Default::default();
     let look = |kind| kinds.contains(&kind) && (kind == TimelineKind::Features || !only);
-    let ready = |best: &Option<(Option<Shaped>, ProposedTimeline, f64)>| best.as_ref().is_some_and(|(shaped, reply, _)| reply.ready || (shaped.is_some() && reply.plan.is_some()));
+    let ready = |best: &Option<(Option<Shaped>, ProposedTimeline, f64)>| {
+        best.as_ref().is_some_and(|(shaped, reply, _)| reply.ready || (shaped.is_some() && reply.plan.is_some()))
+    };
     if look(TimelineKind::Turned) && best.is_none() {
         let mut reply = blank(TimelineKind::Turned);
         let section = read_turned(&source, explicit, &picked, &mut reply);
@@ -784,7 +787,8 @@ impl Shaped {
             }
             (Shaped::Steps(a), Shaped::Steps(b)) => {
                 let [first, second] = a.shell.unlike(&b.shell, &Tolerance { length: near, ..a.tol });
-                let own = a.by_step(first).into_iter().map(|(step, dimension, faces)| FaceDiffers { of: ComparedBody::Source, faces, dimension, step });
+                let own =
+                    a.by_step(first).into_iter().map(|(step, dimension, faces)| FaceDiffers { of: ComparedBody::Source, faces, dimension, step });
                 own.chain((!second.is_empty()).then(|| differ(false, second))).collect()
             }
             _ => vec![differ(true, Vec::new())],
@@ -824,6 +828,15 @@ impl Made {
     #[must_use]
     pub fn into_session(self) -> Session {
         self.session
+    }
+
+    /// The edges of what each step made, by its id, for a part read as steps.
+    #[must_use]
+    pub fn regions(&self) -> BTreeMap<String, Vec<Vec<Vec3>>> {
+        match (&self.source, &self.again) {
+            (Shaped::Steps(own), Shaped::Steps(now)) => own.regions(now),
+            _ => BTreeMap::new(),
+        }
     }
 
     /// What every dimension comes to in `after`, by `id`.
