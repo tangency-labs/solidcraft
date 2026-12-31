@@ -90,6 +90,9 @@ pub struct Request {
     pub kind: Kind,
     /// A control-channel caller waiting for the command's reply.
     pub reply: Option<Sender<ControlResponse>>,
+    /// A person opened it although the result is asked for (the web app's design links), so the
+    /// messages for a person show.
+    pub(crate) by_person: bool,
     /// The folders that caller's agent may use: the worker reads the file inside them.
     pub scope: Option<solidcraft_engine::io::vfs::PathScope>,
     /// What that caller asked of an open or import besides its path (`up`, `names`, `matrix`,
@@ -175,12 +178,22 @@ impl Request {
         self.scope.clone().filter(|_| self.app_only)
     }
 
+    /// An open or insert run in the window at once offers the message on a damaged file itself: a
+    /// program that asked has it in its reply, and no window opens for it.
+    #[cfg(target_arch = "wasm32")]
+    fn keep_message(&self, app: &mut SolveApp) {
+        if self.reply.is_some() && !self.by_person {
+            app.incomplete_file = None;
+        }
+    }
+
     pub fn new(path: &str, kind: Kind) -> Self {
         Request {
             path: path.into(),
             linked_name: None,
             kind,
             reply: None,
+            by_person: false,
             scope: solidcraft_engine::io::vfs::current_scope(),
             options: Default::default(),
             allow_hosts: Vec::new(),
@@ -1130,7 +1143,11 @@ pub fn begin_request(app: &mut SolveApp, mut request: Request) -> Result<(), Str
                 }
             }
             // A failed import is the request's answer, as a staged one's is.
-            Kind::Insert => app.insert_path_with(&request.path, &request.options, request.mesh).map(|()| Value::Null),
+            Kind::Insert => {
+                let r = app.insert_path_with(&request.path, &request.options, request.mesh);
+                request.keep_message(app);
+                r.map(|()| Value::Null)
+            }
             Kind::InsertDesign => {
                 let (command, params) = request.command();
                 let r = solidcraft_engine::io::vfs::allowing_hosts(&allowed_hosts(request.host_sources()), || app.run(command, params));
@@ -1155,6 +1172,7 @@ pub fn begin_request(app: &mut SolveApp, mut request: Request) -> Result<(), Str
                 };
                 // Opened in place of the blank tab it made, with no switch to it.
                 crate::edit_in_place::attach(app);
+                request.keep_message(app);
                 r.map(|()| Value::Null)
             }
             Kind::Recover { .. } => {
@@ -1500,6 +1518,7 @@ pub fn control(app: &mut SolveApp, req: crate::control::ControlRequest) -> Optio
         linked_name: None,
         kind,
         reply: Some(req.reply.clone()),
+        by_person: false,
         scope,
         options,
         allow_hosts: Vec::new(),
@@ -3472,6 +3491,8 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                         // that asked has it in the reply instead.
                         if request.reply.is_none() {
                             crate::import_report::offer(app, &made.result);
+                        }
+                        if request.reply.is_none() || request.by_person {
                             crate::incomplete_file::offer(app, &made.result);
                         }
                     }

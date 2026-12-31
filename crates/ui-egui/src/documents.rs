@@ -4140,9 +4140,11 @@ pub(crate) fn forget_sketch_views(app: &mut SolveApp) {
 }
 
 /// Parameters and Design Properties hold the text of the design they were opened on, and what is
-/// typed in them goes by name into the design shown. So they go with a design replaced in its tab.
+/// typed in them goes by name into the design shown. So they go with a design replaced in its tab,
+/// and so does the message on its damaged file, whose Repair Part names a part.
 pub(crate) fn close_design_windows(app: &mut SolveApp) {
     app.params = None;
+    app.incomplete_file = None;
     app.design_properties = None;
 }
 
