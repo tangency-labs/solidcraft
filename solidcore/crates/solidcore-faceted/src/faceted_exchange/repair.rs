@@ -8,7 +8,8 @@
 //! going on only while the mesh is still open:
 //!
 //! 1. Corners within a micrometre ([`SAME_CORNER`]) become one, and a facet given twice is
-//!    there once; a facet given once each way (a fin of no thickness) goes. Open corners are
+//!    there once; a facet given once each way (a fin of no thickness) goes, as does such a fin
+//!    whose two sides are split differently ([`drop_flat_films`]). Open corners are
 //!    not pulled together over larger gaps: on a fine mesh that zips the wrong corners together
 //!    and makes edges of three or four facets. A crack is closed by step 4 instead, with facets
 //!    over the corners it has. An open edge with an open corner of another face on it (to a
@@ -629,6 +630,10 @@ fn one_pass(
     if tris.is_empty() {
         return Err(RepairError::Invalid);
     }
+    // The same fin with its two sides split differently.
+    let films = drop_flat_films(points, tris, work, stop)?;
+    report.facets_doubled += films;
+    report.triangles_removed += films;
     // A face that meets its neighbour part way along an edge: the edge is split at that corner,
     // so the two share whole edges.
     stop()?;
@@ -1252,6 +1257,121 @@ fn drop_doubles(tris: &mut Vec<Tri>) -> usize {
         _ => false,
     });
     before - tris.len()
+}
+
+/// Flat films hung on the rest taken out: facets in one plane (within [`SAME_CORNER`]), joined
+/// edge to edge, whose edges are run as often one way as the other, so they cover each place as
+/// often looking each way and enclose nothing, and that share an edge with more than two facets.
+/// A fin thinner than the weld becomes one, its two sides split along different diagonals, which
+/// [`drop_doubles`] cannot match. Every edge keeps the balance of the ways it is run, so a closed
+/// mesh stays closed. Each facet looked at is one unit of `work`. Returns how many went.
+fn drop_flat_films(
+    points: &[V3],
+    tris: &mut Vec<Tri>,
+    work: &mut u64,
+    stop: &dyn Fn() -> Result<(), RepairError>,
+) -> Result<usize, RepairError> {
+    let mut on_edge: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+    for (i, t) in tris.iter().enumerate() {
+        for (a, b) in sides(*t) {
+            on_edge.entry(key(a, b)).or_default().push(i);
+        }
+    }
+    if on_edge.values().all(|f| f.len() <= 2) {
+        return Ok(0);
+    }
+    // The largest facets first: each gives the plane its neighbours are measured from.
+    let area2 = |t: &Tri| {
+        let n = area_vector(points, t[0], t[1], t[2]);
+        dot(n, n)
+    };
+    let mut order: Vec<(f64, usize)> = tris
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (area2(t), i))
+        .collect();
+    order.sort_by(|x, y| y.0.total_cmp(&x.0).then(x.1.cmp(&y.1)));
+    let mut seen = vec![false; tris.len()];
+    let mut gone = vec![false; tris.len()];
+    let mut looked = 0u64;
+    for (_, seed) in order {
+        if seen.get(seed) != Some(&false) {
+            continue;
+        }
+        let Some(&[a, b, c]) = tris.get(seed) else {
+            continue;
+        };
+        // A film goes only where it hangs on a crowded edge, so it is sought from the facets
+        // there.
+        if !sides([a, b, c])
+            .iter()
+            .any(|(a, b)| on_edge.get(&key(*a, *b)).is_some_and(|f| f.len() > 2))
+        {
+            continue;
+        }
+        let (Some(normal), Some(&origin)) =
+            (unit(area_vector(points, a, b, c)), points.get(a as usize))
+        else {
+            continue;
+        };
+        let flat = |t: &Tri| {
+            t.iter().all(|&c| {
+                points
+                    .get(c as usize)
+                    .is_some_and(|p| dot(sub(*p, origin), normal).abs() <= SAME_CORNER)
+            })
+        };
+        let mut film = vec![seed];
+        if let Some(slot) = seen.get_mut(seed) {
+            *slot = true;
+        }
+        let mut walked = BTreeSet::new();
+        let mut next = 0;
+        while let Some(&i) = film.get(next) {
+            next += 1;
+            let Some(&t) = tris.get(i) else { continue };
+            for (a, b) in sides(t) {
+                if !walked.insert(key(a, b)) {
+                    continue;
+                }
+                let beside = on_edge.get(&key(a, b)).map_or(&[][..], Vec::as_slice);
+                looked = looked.saturating_add(beside.len() as u64);
+                if work.saturating_add(looked) > MOST_FILL_WORK {
+                    return Err(RepairError::Limit);
+                }
+                for &j in beside {
+                    if seen.get(j) == Some(&false) && tris.get(j).is_some_and(&flat) {
+                        if let Some(slot) = seen.get_mut(j) {
+                            *slot = true;
+                        }
+                        film.push(j);
+                    }
+                }
+            }
+        }
+        stop()?;
+        let mut run: BTreeMap<(u32, u32), i64> = BTreeMap::new();
+        let mut hangs = false;
+        for &i in &film {
+            let Some(&t) = tris.get(i) else { continue };
+            for (a, b) in sides(t) {
+                *run.entry(key(a, b)).or_default() += if a < b { 1 } else { -1 };
+                hangs |= on_edge.get(&key(a, b)).is_some_and(|f| f.len() > 2);
+            }
+        }
+        if hangs && run.values().all(|n| *n == 0) {
+            for i in film {
+                if let Some(slot) = gone.get_mut(i) {
+                    *slot = true;
+                }
+            }
+        }
+    }
+    *work = work.saturating_add(looked);
+    let before = tris.len();
+    let mut gone = gone.into_iter();
+    tris.retain(|_| !gone.next().unwrap_or(false));
+    Ok(before - tris.len())
 }
 
 /// The holes of a mesh whose sheets run one way, each filled. One list of new triangles per hole.

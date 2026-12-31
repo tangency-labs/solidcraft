@@ -411,6 +411,49 @@ fn a_fin_of_two_facets_that_face_each_other_goes() {
 }
 
 #[test]
+fn a_fin_thinner_than_a_weld_goes_though_its_two_sides_are_split_differently() {
+    // #45542: a 10 mm cube with a fin 3 mm long on its far face, thinner than SAME_CORNER. The
+    // weld lays the fin's two sides on each other, but split along different diagonals.
+    for thickness in [0.0005, 0.0009] {
+        let x = 5.0 + thickness;
+        let mut points = Vec::new();
+        for z in [0.0, 10.0] {
+            points.extend(
+                [
+                    [0.0, 0.0],
+                    [10.0, 0.0],
+                    [10.0, 10.0],
+                    [x, 10.0],
+                    [x, 13.0],
+                    [5.0, 13.0],
+                    [5.0, 10.0],
+                    [0.0, 10.0],
+                ]
+                .map(|[x, y]| [x, y, z]),
+            );
+        }
+        let mut triangles = Vec::new();
+        for [a, b, c] in [
+            [7, 1, 0],
+            [1, 3, 2],
+            [3, 5, 4],
+            [3, 6, 5],
+            [1, 6, 3],
+            [1, 7, 6],
+        ] {
+            triangles.push([a, b, c]);
+            triangles.push([a + 8, c + 8, b + 8]);
+        }
+        for i in 0..8 {
+            let j = (i + 1) % 8;
+            triangles.extend([[i, j, j + 8], [i, j + 8, i + 8]]);
+        }
+        let r = repaired(&points, &triangles);
+        assert_solid(&r, 1000.0, 1e-2);
+    }
+}
+
+#[test]
 fn loose_open_debris_goes_and_a_small_closed_part_stays() {
     let (mut points, mut triangles) = cuboid([0.0; 3], [100.0, 100.0, 100.0]);
     let (small, small_triangles) = cuboid([200.0, 0.0, 0.0], [201.0, 1.0, 1.0]);
