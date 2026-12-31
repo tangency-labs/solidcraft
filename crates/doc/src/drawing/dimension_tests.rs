@@ -100,6 +100,7 @@ fn measured() -> (Drawing, [u64; 3]) {
             text_height: None,
             text_direction: None,
             length_format: None,
+            angle_format: None,
             alternate_unit: None,
             first_end: None,
             second_end: None,
@@ -176,6 +177,38 @@ fn a_dimensions_length_format_is_saved_only_when_it_sets_one() {
     for hostile in [json!("thirds"), json!(16), json!({"fractional_inch": {}}), json!({"fractional_inch": {"denominator": 300}})] {
         assert_ne!(refused(&d, |v| dim(v, &id)["length_format"] = hostile.clone()), "read", "{hostile}");
     }
+}
+
+/// A dimension saves its angle format only when it sets one of its own; otherwise it follows the
+/// drawing's, an older dimension having no key reads the same, and anything else is refused.
+#[test]
+fn a_dimensions_angle_format_is_saved_only_when_it_sets_one() {
+    use crate::drawing::angle_format::AngleFormat;
+    let (d, added) = measured();
+    let id = ids::encode(added[0]);
+    assert!(dim(&mut file(&d), &id).get("angle_format").is_none(), "unset follows the drawing's");
+    for (format, saved) in [(AngleFormat::Decimal, json!("decimal")), (AngleFormat::Taper, json!("taper"))] {
+        let mut own = d.clone();
+        let at = own.dimension_index(added[0]).unwrap();
+        Arc::make_mut(&mut own.dimensions[at]).angle_format = Some(format);
+        let mut v = file(&own);
+        assert_eq!(dim(&mut v, &id)["angle_format"], saved);
+        let read = Drawing::from_json(&v.to_string()).unwrap();
+        assert_eq!(read.dimension(added[0]).map(|d| d.angle_format), Some(Some(format)));
+    }
+    for hostile in [json!("slope"), json!(50), json!({"taper": 50})] {
+        assert_ne!(refused(&d, |v| dim(v, &id)["angle_format"] = hostile.clone()), "read", "{hostile}");
+    }
+    // Taper labels format diametral taper ratios for both half-angles and included cone angles.
+    use crate::drawing::dimension::reading_label_with_formats;
+    use crate::drawing::length_format::LengthFormat::Decimal;
+    let half_1_50 = 0.5_f64.atan2(50.0);
+    let half_1_10 = 0.5_f64.atan2(10.0);
+    assert_eq!(reading_label_with_formats(LabelKind::Angle, half_1_50, "mm", 2, Decimal, AngleFormat::Taper, false), "1:50");
+    assert_eq!(reading_label_with_formats(LabelKind::Angle, 2.0 * half_1_50, "mm", 2, Decimal, AngleFormat::Taper, true), "1:50");
+    assert_eq!(reading_label_with_formats(LabelKind::Angle, half_1_10, "mm", 2, Decimal, AngleFormat::Taper, false), "1:10");
+    assert_eq!(reading_label_with_formats(LabelKind::Angle, 2.0 * half_1_10, "mm", 2, Decimal, AngleFormat::Taper, true), "1:10");
+    assert_eq!(reading_label_with_formats(LabelKind::Angle, 90.0_f64.to_radians(), "mm", 2, Decimal, AngleFormat::Taper, false), "90.00°");
 }
 
 /// A broken view keeps its linear, length and angle dimensions (#34337: an angle on a broken view
@@ -515,6 +548,7 @@ fn a_radial_dimension_saves_its_edge_and_whether_it_is_a_diameter() {
         text_height: None,
         text_direction: None,
         length_format: None,
+        angle_format: None,
         alternate_unit: None,
         first_end: None,
         second_end: None,
@@ -561,6 +595,7 @@ fn a_linear_diameter_saves_its_way_and_keeps_its_rules() {
         text_direction: None,
         alternate_unit: None,
         length_format: None,
+        angle_format: None,
         first_end: None,
         second_end: None,
         extension_from_point: false,
@@ -603,6 +638,7 @@ fn a_dimensions_own_text_direction_is_saved_and_an_old_one_follows_its_drawing()
         text_direction: Some(TextDirection::Unidirectional),
         alternate_unit: None,
         length_format: None,
+        angle_format: None,
         first_end: None,
         second_end: None,
         extension_from_point: false,
@@ -649,6 +685,7 @@ fn a_chain_saves_its_points_in_order_and_keeps_its_rules() {
         text_height: None,
         text_direction: None,
         length_format: None,
+        angle_format: None,
         alternate_unit: None,
         first_end: None,
         second_end: None,
@@ -715,6 +752,7 @@ fn a_baseline_set_saves_its_origin_and_targets_and_keeps_its_rules() {
         text_height: None,
         text_direction: None,
         length_format: None,
+        angle_format: None,
         alternate_unit: None,
         first_end: None,
         second_end: None,
@@ -784,6 +822,7 @@ fn an_ordinate_set_saves_its_origin_and_targets_and_keeps_its_rules() {
         text_height: None,
         text_direction: None,
         length_format: None,
+        angle_format: None,
         alternate_unit: None,
         first_end: None,
         second_end: None,
@@ -844,6 +883,7 @@ fn a_cylinder_sphere_or_cone_dimension_saves_its_face() {
             text_height: None,
             text_direction: None,
             length_format: None,
+            angle_format: None,
             alternate_unit: None,
             first_end: None,
             second_end: None,
@@ -919,7 +959,7 @@ fn a_profile_formats_half_way_dimensions_on_their_decimal_digits() {
     use crate::display_units::DecimalMarker;
 
     let number = NumberFormat { marker: DecimalMarker::Comma, trailing_zeros: false, ..NumberFormat::default() };
-    let label = |kind, value, places| profiled_label(kind, value, "in", places, LengthFormat::Decimal, number);
+    let label = |kind, value, places| profiled_label(kind, value, "in", places, LengthFormat::Decimal, AngleFormat::Decimal, false, number);
     assert_eq!(label(LabelKind::Length, 9.525, 2), "0,38");
     assert_eq!(label(LabelKind::Length, 12.7, 2), "0,5");
     assert_eq!(label(LabelKind::Angle, 7.5_f64.to_radians(), 0), "8°");
@@ -1073,6 +1113,7 @@ fn a_silhouettes_dimension_saves_each_face_and_side() {
         text_height: None,
         text_direction: None,
         length_format: None,
+        angle_format: None,
         alternate_unit: None,
         first_end: None,
         second_end: None,
@@ -2142,6 +2183,7 @@ fn a_line_intersection_point_saves_validates_and_exposes_both_references() {
         second_end: None,
         extension_from_point: false,
         length_format: None,
+        angle_format: None,
         alternate_unit: None,
     })]);
     d.validate().unwrap();
@@ -2215,6 +2257,9 @@ fn a_drawing_writes_the_unit_after_its_lengths_only_when_asked() {
             after,
             "mm",
             LengthFormat::Decimal,
+            AngleFormat::Decimal,
+            false,
+            NumberFormat::default(),
         );
         (text.unwrap(), tolerance)
     };
@@ -2564,9 +2609,21 @@ fn a_second_units_limits_stay_inside_the_printed_ones() {
         let format = if units == "in" && case % 11 == 0 { LengthFormat::FractionalInch { denominator: 64 } } else { LengthFormat::Decimal };
         let other = AlternateUnit { unit: ["in", "mm"][(case / 2) % 2].into(), decimals: (next() % 9) as u8, place: AlternatePlacement::Brackets };
 
-        let shown = profiled_label(LabelKind::Length, value, units, d.decimals, format, point);
+        let shown = profiled_label(LabelKind::Length, value, units, d.decimals, format, AngleFormat::Decimal, false, point);
         let measured = Measured { value, foreshortened: false };
-        let (text, ..) = resolve_display(&d, d.tolerance.as_ref(), Some(measured), Some(LabelKind::Length), Some(&shown), "", units, format);
+        let (text, ..) = resolve_display(
+            &d,
+            d.tolerance.as_ref(),
+            Some(measured),
+            Some(LabelKind::Length),
+            Some(&shown),
+            "",
+            units,
+            format,
+            AngleFormat::Decimal,
+            false,
+            point,
+        );
         let text = text.unwrap();
         // What the paper allows, the lower limit first.
         let (low, high) = if limits {
@@ -2646,6 +2703,7 @@ fn a_pitch_dimension_saves_its_circle_by_id_and_whether_it_is_a_diameter() {
         tolerance_from: None,
         text_height: None,
         length_format: None,
+        angle_format: None,
         alternate_unit: None,
         first_end: None,
         second_end: None,
@@ -2745,6 +2803,7 @@ fn a_centres_dimension_saves_its_ends_by_id_and_refuses_a_slanted_line() {
         tolerance_from: None,
         text_height: None,
         length_format: None,
+        angle_format: None,
         alternate_unit: None,
         first_end: None,
         second_end: None,
@@ -2819,6 +2878,7 @@ fn a_chain_saves_a_centre_point_by_id_and_a_linear_corner_refuses_one() {
         tolerance_from: None,
         text_height: None,
         length_format: None,
+        angle_format: None,
         alternate_unit: None,
         first_end: None,
         second_end: None,
@@ -2877,6 +2937,7 @@ fn a_centre_angle_saves_its_radii_by_circle_and_hole() {
         tolerance_from: None,
         text_height: None,
         length_format: None,
+        angle_format: None,
         alternate_unit: None,
         first_end: None,
         second_end: None,

@@ -46,6 +46,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<DrawingOpenParams>(), &["drawing", "reply"]);
     let set = [
         "alternate_unit",
+        "angle_format",
         "dates",
         "font",
         "fraction_denominator",

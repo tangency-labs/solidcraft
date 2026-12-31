@@ -735,6 +735,7 @@ fn inspect(s: &mut Session, _p: &Value) -> Result<Value> {
         "tangent_edges": d.tangent_edges.unwrap_or_default(),
         "view_letters": d.view_letters,
         "length_format": d.length_format,
+        "angle_format": d.angle_format,
         "show_units": d.show_units,
         "alternate_unit": d.alternate_unit,
         "dates": d.dates,
@@ -879,6 +880,9 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if request.length_format.is_some() || request.fraction_denominator.is_some() {
             d.length_format = length_format(cmd, d.length_format, request.length_format.as_deref(), request.fraction_denominator)?;
+        }
+        if let Some(format) = request.angle_format {
+            d.angle_format = format.format();
         }
         if let Some(show) = request.show_units {
             d.show_units = show;

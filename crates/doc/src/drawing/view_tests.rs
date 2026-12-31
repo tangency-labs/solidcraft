@@ -2341,6 +2341,7 @@ fn a_flipped_section_keeps_its_numbers_and_what_its_leaders_end_on() {
                     text_direction: None,
                     alternate_unit: None,
                     length_format: None,
+                    angle_format: None,
                     first_end: None,
                     second_end: None,
                     extension_from_point: false,

@@ -108,6 +108,7 @@ use solidcraft_geom::paper::MAX_SIDE_MM;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::brep::{Curve, Frame};
 
+use super::angle_format::{AngleFormat, format_taper, rounded_to_taper};
 use super::centre_mark::MarkCircle;
 use super::coverage::{edge_makers, face_maker, measures_sketched};
 use super::flat_ref::{self, FlatFeatures, FlatPlace, FlatRef};
@@ -303,12 +304,36 @@ pub fn reading_label(kind: LabelKind, value: f64, units: &str, decimals: u8) -> 
     reading_label_in(kind, value, units, decimals, LengthFormat::Decimal)
 }
 
-/// [`reading_label`] with the drawing's [`LengthFormat`]. An angle is always a decimal.
+/// [`reading_label`] with the drawing's [`LengthFormat`]. An angle is formatted as decimal degrees.
 pub fn reading_label_in(kind: LabelKind, value: f64, units: &str, decimals: u8, format: LengthFormat) -> String {
-    profiled_label(kind, value, units, decimals, format, NumberFormat::default())
+    profiled_label(kind, value, units, decimals, format, AngleFormat::Decimal, false, NumberFormat::default())
 }
 
-fn profiled_label(kind: LabelKind, value: f64, units: &str, decimals: u8, format: LengthFormat, number: NumberFormat) -> String {
+/// [`reading_label`] with both [`LengthFormat`] and [`AngleFormat`]. `is_included` is true when
+/// `value` is a cone's included angle `2α`, and false for a half-angle `α`.
+pub fn reading_label_with_formats(
+    kind: LabelKind,
+    value: f64,
+    units: &str,
+    decimals: u8,
+    format: LengthFormat,
+    angle_format: AngleFormat,
+    is_included: bool,
+) -> String {
+    profiled_label(kind, value, units, decimals, format, angle_format, is_included, NumberFormat::default())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn profiled_label(
+    kind: LabelKind,
+    value: f64,
+    units: &str,
+    decimals: u8,
+    format: LengthFormat,
+    angle_format: AngleFormat,
+    is_included: bool,
+    number: NumberFormat,
+) -> String {
     let length = || {
         // A length before its origin that reads as zero is at it: `0`, never `-0`.
         if value <= 0.0 {
@@ -322,6 +347,11 @@ fn profiled_label(kind: LabelKind, value: f64, units: &str, decimals: u8, format
     match kind {
         LabelKind::Length => length(),
         LabelKind::Angle => {
+            if angle_format == AngleFormat::Taper
+                && let Some(taper) = format_taper(value, is_included, decimals, &number)
+            {
+                return taper;
+            }
             let number = NumberFormat { trailing_zeros: true, ..number };
             format!("{}°", rounded_as_asked(value, expr::Kind::Angle, "deg", decimals, value.to_degrees(), number))
         }
@@ -476,10 +506,13 @@ pub struct Dimension {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_direction: Option<TextDirection>,
     /// How it writes a length, when it sets its own (#27833): a decimal with its own `decimals`, or
-    /// fractional inches; otherwise the drawing's ([`super::Drawing::length_format`]). An angle is
-    /// always a decimal.
+    /// fractional inches; otherwise the drawing's ([`super::Drawing::length_format`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub length_format: Option<LengthFormat>,
+    /// How it writes an angle, when it sets its own: decimal degrees or a diametral taper ratio
+    /// (`1:50`); otherwise the drawing's ([`super::Drawing::angle_format`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub angle_format: Option<AngleFormat>,
     /// Its own second unit (#22084): none, or a unit of its own; otherwise the drawing's
     /// ([`super::Drawing::alternate_unit`]). An angle never shows one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1022,6 +1055,13 @@ impl DimensionKind {
     /// Whether it reads an angle, as its label says: between two lines, or a cone's.
     pub fn is_angle(&self) -> bool {
         label_of(self) == Some(LabelKind::Angle)
+    }
+
+    /// Whether this angular dimension can be formatted as a diametral taper ratio. Pitch-circle
+    /// hole-to-hole `CentreAngle` dimensions measure angular spacing between holes, not a taper,
+    /// so they stay in decimal degrees.
+    pub fn supports_taper(&self) -> bool {
+        self.is_angle() && !matches!(self, DimensionKind::CentreAngle { a, b, .. } if at_pitch_centre(a, b))
     }
 }
 
@@ -2963,7 +3003,15 @@ impl Document {
             .map(|id| {
                 let d = drawing.dimension(*id).ok_or_else(|| DocError::Unknown(format!("dimension {}", ids::encode(*id))))?;
                 let view = drawing.resolve_view(d.view)?;
-                Ok(lookup.resolve(drawing, d, &view, units, d.length_format.unwrap_or(drawing.length_format), number))
+                Ok(lookup.resolve(
+                    drawing,
+                    d,
+                    &view,
+                    units,
+                    d.length_format.unwrap_or(drawing.length_format),
+                    d.angle_format.unwrap_or(drawing.angle_format),
+                    number,
+                ))
             })
             .collect()
     }
@@ -3549,7 +3597,17 @@ impl<'a> Lookup<'a> {
         Lookup { doc, model, state: model.state(), named: BTreeMap::new(), curved: BTreeMap::new(), leads: BTreeMap::new(), flats: BTreeMap::new() }
     }
 
-    fn resolve(&mut self, drawing: &Drawing, d: &Dimension, view: &ResolvedView, units: &str, format: LengthFormat, rules: NumberFormat) -> Resolved {
+    #[allow(clippy::too_many_arguments)]
+    fn resolve(
+        &mut self,
+        drawing: &Drawing,
+        d: &Dimension,
+        view: &ResolvedView,
+        units: &str,
+        format: LengthFormat,
+        angle_format: AngleFormat,
+        rules: NumberFormat,
+    ) -> Resolved {
         let alternate = d.second_unit(drawing);
         // A text that shows the measured number follows the model, as a plain dimension does: only
         // one that hides the number is typed over it.
@@ -3560,17 +3618,19 @@ impl<'a> Lookup<'a> {
         };
         let measured = found.as_ref().map(|f| f.measured);
         let label = found.as_ref().and_then(|f| f.label.or_else(|| label_of(&d.kind)));
+        let is_included = matches!(d.kind, DimensionKind::Cone { .. });
+        let effective_angle_format = if d.kind.supports_taper() { angle_format } else { AngleFormat::Decimal };
         let second = |mm: f64| alternate.and_then(|alternate| second_value(mm, units, alternate, &rules));
         let unit = unit_after(drawing, units, format);
         let length = |m: Measured| {
-            let mut text = profiled_label(LabelKind::Length, m.value, units, d.decimals, format, rules) + &unit;
+            let mut text = profiled_label(LabelKind::Length, m.value, units, d.decimals, format, effective_angle_format, false, rules) + &unit;
             if let Some(second) = second(m.value) {
                 second.push_to(&mut text);
             }
             text
         };
         let origin = format!("0{unit}");
-        let bare = measured.zip(label).map(|(m, kind)| profiled_label(kind, m.value, units, d.decimals, format, rules));
+        let bare = measured.zip(label).map(|(m, kind)| profiled_label(kind, m.value, units, d.decimals, format, effective_angle_format, is_included, rules));
         let unit = if label == Some(LabelKind::Angle) { "" } else { unit.as_str() };
         let number = bare.as_ref().map(|bare| format!("{bare}{unit}"));
         let (members, points, reach, exact) = found.map_or_else(Default::default, |f| (f.members, f.points, f.reach, f.exact));
@@ -3580,8 +3640,19 @@ impl<'a> Lookup<'a> {
             Err(why) => (None, Some(why)),
         };
         let shows = if own.is_plain() { followed.clone().unwrap_or_default() } else { own };
-        let (mut text, mut tolerance, mut warnings) =
-            resolve_display(d, shows.tolerance.as_ref(), measured, label, bare.as_deref(), unit, units, format);
+        let (mut text, mut tolerance, mut warnings) = resolve_display(
+            d,
+            shows.tolerance.as_ref(),
+            measured,
+            label,
+            bare.as_deref(),
+            unit,
+            units,
+            format,
+            effective_angle_format,
+            is_included,
+            rules,
+        );
         warnings.extend(unfollowed);
         if let (Some(theirs), Some(from)) = (&followed, &d.tolerance_from)
             && *theirs != shows
@@ -5465,6 +5536,7 @@ pub fn in_role(role: DimensionRole, text: String) -> String {
 /// 129-1 tolerance layout, and any warnings from `measured` and `label` in `units`. `after` is what
 /// follows its `bare` number, the unit's sign ([`unit_after`]): it stands once, after a numeric
 /// tolerance (`80 ±0.1 mm`) and before a fit (`80 mm H7`).
+#[allow(clippy::too_many_arguments)]
 fn resolve_display(
     d: &Dimension,
     shown: Option<&DimensionTolerance>,
@@ -5474,6 +5546,9 @@ fn resolve_display(
     after: &str,
     units: &str,
     format: LengthFormat,
+    angle_format: AngleFormat,
+    is_included: bool,
+    rules: NumberFormat,
 ) -> (Option<String>, Option<ResolvedTolerance>, Vec<String>) {
     let number = bare.map(|bare| format!("{bare}{after}"));
     let number = number.as_deref();
@@ -5528,10 +5603,16 @@ fn resolve_display(
             let Ok(formatted) = format_dimension(&value, &style) else {
                 return (plain_fallback(), None, warnings);
             };
-            // A length written as a fraction is read from the fraction, not from the decimal the
-            // number formatter rounded (#27833): 3.937 in at sixteenths reads 3 15/16.
-            let fraction = if is_angle { None } else { fraction_shown_mm(m.value, units, format) };
-            let outside = match fraction {
+            // A length written as a fraction or an angle written as a diametral taper is read from
+            // the printed ratio/fraction, not from the decimal the number formatter rounded (#27833).
+            let shown_value = if is_angle {
+                (angle_format == AngleFormat::Taper)
+                    .then(|| rounded_to_taper(m.value, is_included, d.decimals, &rules))
+                    .flatten()
+            } else {
+                fraction_shown_mm(m.value, units, format)
+            };
+            let outside = match shown_value {
                 Some(shown) => shown_leaves_tolerance(m.value, shown, *plus, -*minus),
                 None => formatted.warnings.contains(&DimensionWarning::RoundingOutsideTolerance),
             };
