@@ -37,6 +37,20 @@ impl DesignState {
     }
 }
 
+/// What the reply to the last command said of the design's revision (`revisions` beside `ok`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Revisions {
+    /// The design's revision right before and right after the command ran. No `before` when the
+    /// command was sent twice: its own first run may be what changed the design.
+    Said { before: Option<u64>, after: u64 },
+    /// A reply without them, from an app before the field or for a command it answers elsewhere;
+    /// or a command refused here, never sent.
+    Unsaid,
+    /// No reply: the app may still be running the command.
+    #[default]
+    NoReply,
+}
+
 /// Outcome error from calling `engine.batch`: distinguishes an explicit `{"ok": false}`
 /// reply (or pre-send unrun refusal) from a lost connection / bad reply where the app may have run.
 pub enum BatchCallError {
@@ -156,6 +170,16 @@ pub trait Backend {
     fn design_state(&mut self) -> Option<DesignState> {
         None
     }
+    /// [`Backend::design_state`] of the design `document` names, where several can be open. A
+    /// backend with one design has only that one to report.
+    fn design_state_of(&mut self, _document: &Value) -> Option<DesignState> {
+        self.design_state()
+    }
+    /// The design's revisions around the last [`Backend::call`], as the app said them with its
+    /// reply. Nothing is known of a session in this process, which no one else edits.
+    fn last_revisions(&self) -> Revisions {
+        Revisions::NoReply
+    }
     /// Whether ending this process would lose work held here: a design with changes not saved,
     /// or a render still running (`solidcraft_mcp_server::Tools::holds_work`). A bridge to the app
     /// holds none: the design is the app's.
@@ -178,7 +202,7 @@ pub trait Backend {
     fn disconnect(&mut self) {}
     /// Take a temporary internal checkpoint without evicting user-created milestone checkpoints.
     fn take_internal_checkpoint(&mut self) -> Option<u64> {
-        self.call("engine.execute", json!({"command": "edit.checkpoint", "params": {"internal": true}})).ok().and_then(|v| v["checkpoint"].as_u64())
+        held_checkpoint_by(|request| self.call("engine.execute", request))
     }
     /// Snapshot the current camera/view before a temporary render so automatic feedback or
     /// `capture_views` does not alter the user's viewport camera.
@@ -213,6 +237,9 @@ pub(crate) const BODY_LABELS_NOT_ADVERTISED: &str = "screenshot: the connected a
 
 pub(crate) const TRANSPARENT_NOT_ADVERTISED: &str = "screenshot: the connected app does not take `transparent`; update it and try again";
 pub(crate) const PICTURE_SHOWN_NOT_ADVERTISED: &str = "screenshot: the connected app does not take `isolate`, `hide` and `opacity` for one picture; update it, or set them with browser.visibility and browser.opacity";
+
+pub(crate) const THREADS_NOT_ADVERTISED: &str =
+    "screenshot: the connected app does not take `threads: false` and would draw the thread marks; update it, or leave `threads` out";
 
 /// What a call refused at the app's connection limit says (#10967): the app ran nothing, so
 /// `batch` says that, not that the steps may have run.
@@ -391,15 +418,38 @@ impl Headless {
                 let shown = |k: &str| p.get(k).and_then(Value::as_bool).unwrap_or(true);
                 let guides =
                     Guides { grid: shown("grid"), axes: shown("axes"), viewport_height_px: h, ladder: solidcraft_engine::view::GridLadder::DEFAULT };
+                // Cosmetic thread marks are left out unless the request asks for them.
+                let threads = match p.get("threads").filter(|v| !v.is_null()) {
+                    Some(v) => v.as_bool().ok_or("ui.render: `threads` must be true or false")?,
+                    None => false,
+                };
                 let path = str_p("path").ok_or("missing `path`")?;
                 // A path outside the agent's folders is refused before anything is drawn.
-                solidcraft_engine::io::vfs::check(path).map_err(|e| format!("{path}: {e}"))?;
+                solidcraft_engine::io::vfs::check(path).map_err(|e| solidcraft_engine::io::vfs::named(path, &e))?;
+                if solidcraft_engine::io::holds_solidcraft_file(path) {
+                    return Err(format!(
+                        "ui.render: `path`: {path} is a SolidCraft design or drawing file, or cannot be read to tell, and the picture would replace it; give a .png name"
+                    ));
+                }
                 // Bodies this picture hides, isolates or fades: drawn from a copy, the design
                 // and its undo history stay as they are.
                 let shown = solidcraft_engine::view::picture_shown(s, &p).map_err(|e| e.to_string())?;
                 let section = s.section.clone();
                 let s = shown.as_ref().unwrap_or(s);
-                let mut scene = solidcraft_engine::view::scene_with_guides(s, &cam, &section, guides).map_err(|e| e.to_string())?;
+                let cam = match p.get("fit").and_then(Value::as_bool) {
+                    Some(true) => solidcraft_engine::view::picture_fit(s, cam).map_err(|e| e.to_string())?,
+                    _ => cam,
+                };
+                let mut scene = solidcraft_engine::view::scene_with_thread_markings(
+                    s,
+                    &cam,
+                    &section,
+                    solidcraft_engine::view::world_curve_parts,
+                    &solidcraft_engine::view::Palette::DEFAULT,
+                    guides,
+                    threads,
+                )
+                .map_err(|e| e.to_string())?;
                 // Drawn on the GPU by the renderer the host installed (`solidcraft-cli mcp`).
                 use solidcraft_engine::capture;
                 let transparent = p.get("transparent").and_then(Value::as_bool).unwrap_or(false);
@@ -414,7 +464,7 @@ impl Headless {
                 } else {
                     (capture::png(&scene, &cam, w, h)?, None)
                 };
-                solidcraft_engine::io::vfs::write(path, &png.bytes).map_err(|e| format!("{path}: {e}"))?;
+                solidcraft_engine::io::vfs::write(path, &png.bytes).map_err(|e| solidcraft_engine::io::vfs::named(path, &e))?;
                 let mut reply = json!({
                     "path": path,
                     "bytes": png.bytes.len(),
@@ -511,7 +561,7 @@ impl Backend for Headless {
         Some(DesignState { document_id, revision, structure: Some(DesignStructure { bodies, sketches, features }) })
     }
     fn take_internal_checkpoint(&mut self) -> Option<u64> {
-        Some(self.session.internal_checkpoint())
+        Some(self.session.held_checkpoint())
     }
     fn save_camera(&mut self) -> Option<Value> {
         Some(json!({
@@ -526,4 +576,15 @@ impl Backend for Headless {
         }
         self.session.camera = serde_json::from_value(saved["camera"].clone()).ok().flatten();
     }
+}
+
+/// [`Backend::take_internal_checkpoint`] asked through `execute`, which sends `engine.execute`.
+pub(crate) fn held_checkpoint_by(mut execute: impl FnMut(Value) -> Result<Value, String>) -> Option<u64> {
+    let mut take = |params: Value| execute(json!({"command": "edit.checkpoint", "params": params}));
+    let taken = match take(json!({"internal": true, "held": true})) {
+        // An older app that checks parameters strictly does not know the key and took none.
+        Err(e) if e.contains("`held`") => take(json!({"internal": true})),
+        taken => taken,
+    };
+    taken.ok().and_then(|v| v["checkpoint"].as_u64())
 }

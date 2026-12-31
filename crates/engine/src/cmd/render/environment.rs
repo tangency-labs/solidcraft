@@ -28,6 +28,7 @@ pub(super) fn set(s: &mut crate::Session, params: &serde_json::Value) -> Result<
         })
         .transpose()?;
     let mut setup = super::patched_settings(s, &input.name, &input.set, command)?;
+    let no_such_setup = setup.job.is_none() && !s.doc.render.setups.contains_key(&input.name);
     let (angle, intensity, maximum) = match &mut setup.job {
         Some(RenderJob::CpuRaytrace { options, .. }) => {
             if let Some(hdr) = &mut options.hdr {
@@ -49,6 +50,9 @@ pub(super) fn set(s: &mut crate::Session, params: &serde_json::Value) -> Result<
                 return Err(bad(command, "choose an environment before editing it"));
             }
         }
+        // A name that is not a saved setup got a default one from the patch above, which has no job:
+        // say that the setup is missing, not that its job is the wrong kind.
+        _ if no_such_setup => return Err(bad(command, format!("there is no render setup named `{}`", input.name))),
         _ => return Err(bad(command, "environment editing requires a typed raytrace setup")),
     };
     if let Some(value) = input.intensity {

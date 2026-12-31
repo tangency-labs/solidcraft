@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/reconstruct-five-circles-0.73.0.sc` | SolidCraft | made for the test, not from anyone's model: the mesh of a stack of four cones between five circles, 48 round, made a solid by Convert Mesh with Reconstruct and saved with SolidCraft 0.73.0 | MIT OR Apache-2.0 |

@@ -1,1 +1,0 @@
-boolean: a join with several targets leaves out a target the tool clears by a small gap (a hexagonal or tilted pin in a bore), which the contact test left undecided and the join took as touching (#34448)

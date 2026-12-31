@@ -15,7 +15,7 @@ in those diagnostics. The JSON reply includes a
 Scripts can check for this field to flag incomplete pictures. Both commands omit it
 when no feature failed.
 
-`snapshot` looks at the model from the iso view. `--view NAME` takes another standard view (`front`, `back`, `top`, `bottom`, `left`, `right`) or the name of a view saved in the design with `view.save`. A standard view's name comes first, in any letter case, so a view saved as `Top` is not reached by `--view Top` (`view.save` warns about such a name). `--camera JSON` takes any camera, as the MCP `screenshot` tool does (its conventions are in [the MCP page](mcp.md#camera-and-close-up-recipe)). A script that applies a view itself with `view.apply` sets the camera too. The ground grid lies on Z 0, so it cuts through a part that straddles it: `--no-grid` leaves it out of the picture, and `--no-axes` the origin's axes. `--transparent` saves the picture on a transparent background instead of the gradient. Where nothing is drawn the picture is fully transparent; the model is fully opaque, and its anti-aliased edges and see-through bodies are partly transparent. The picture is drawn twice to recover the alpha, so it takes about twice as long. The grid and the axes stay unless `--no-grid` and `--no-axes` leave them out. The picture is drawn on the GPU with the viewport's own pipelines, so it shows what the window would (a surface analysis such as `inspect.zebra` included); a machine without a GPU uses a software one (Mesa's lavapipe on Linux, WARP on Windows), and with neither (a Mac without usable Metal, a Linux box without Mesa's Vulkan) the CPU rasterizer draws it, without surface analysis colours, and the reply's `renderer` says `cpu` with a warning. `SOLIDCRAFT_GPU=auto|hardware|software|cpu` chooses (`hardware` and `software` fail rather than fall to the CPU), and `solidcraft-cli gpu` lists the adapters and the tier a snapshot would use.
+`snapshot` looks at the model from the iso view. `--view NAME` takes another standard view (`front`, `back`, `top`, `bottom`, `left`, `right`) or the name of a view saved in the design with `view.save`. A standard view's name comes first, in any letter case, so a view saved as `Top` is not reached by `--view Top` (`view.save` warns about such a name). `--camera JSON` takes any camera, as the MCP `screenshot` tool does (its conventions are in [the MCP page](mcp.md#camera-and-close-up-recipe)). A script that applies a view itself with `view.apply` sets the camera too. The ground grid lies on Z 0, so it cuts through a part that straddles it: `--no-grid` leaves it out of the picture, and `--no-axes` the origin's axes. `--threads` draws the marks of cosmetic threads, which the app shows and a snapshot otherwise leaves out. `--transparent` saves the picture on a transparent background instead of the gradient. Where nothing is drawn the picture is fully transparent; the model is fully opaque, and its anti-aliased edges and see-through bodies are partly transparent. The picture is drawn twice to recover the alpha, so it takes about twice as long. The grid and the axes stay unless `--no-grid` and `--no-axes` leave them out. The picture is drawn on the GPU with the viewport's own pipelines, so it shows what the window would (a surface analysis such as `inspect.zebra` included); a machine without a GPU uses a software one (Mesa's lavapipe on Linux, WARP on Windows), and with neither (a Mac without usable Metal, a Linux box without Mesa's Vulkan) the CPU rasterizer draws it, without surface analysis colours, and the reply's `renderer` says `cpu` with a warning. `SOLIDCRAFT_GPU=auto|hardware|software|cpu` chooses (`hardware` and `software` fail rather than fall to the CPU), and `solidcraft-cli gpu` lists the adapters and the tier a snapshot would use.
 
 ```sh
 solidcraft-cli snapshot part.sc --out photo.png --view Photo
@@ -160,7 +160,8 @@ stops the run at that step. No `--out` or `--save` file is written.
 ## Results, timings and profiles
 
 `run` prints each command's result with `--results` (otherwise the measurement), and `eval`
-prints the measurement, as JSON on stdout. `--json-out FILE` writes that JSON to a file
+prints the measurement, as JSON on stdout. What a step warns of, such as a point that lies on two
+parts, is printed on stderr either way, with the step's number. `--json-out FILE` writes that JSON to a file
 instead. The file is plain UTF-8, which is not what a redirect gives you everywhere: Windows
 PowerShell's `>` re-encodes a program's output, as UTF-16 or as UTF-8 with a byte-order mark
 depending on its settings, and strict JSON readers such as Python's `json.load` then refuse it.
@@ -195,6 +196,36 @@ so a failure there can exit before the CLI writes any results.
 A successful cut can split a body into several pieces. If you expect one piece, check
 `created_bodies` on the `solid.combine` cut result before exporting just the named
 target. The cut can list new bodies there even when `warning` is null.
+
+### Read a wall at one point
+
+Use `run --results` with this script in a new millimetre design. With MCP, pass each object
+to `execute` in order. The last two calls read the same point on the underside of a 2 mm plate.
+
+```json
+[
+  {"command":"solid.box","params":{"length":10,"width":10,"height":2,"body_name":"Plate"}},
+  {"command":"inspect.value_at","params":{"body":"Plate","at":[5,5,0],"values":["thickness","overhang"]}},
+  {"command":"inspect.value_at","params":{"body":"Plate","at":[5,5,0],"values":["overhang"],"direction":[0,0,-1]}}
+]
+```
+
+The first reading gives `thickness_mm` of 2 and `overhang_deg` of 90. The underside rests
+on the build plate, so `on_build_plate` is true and `overhang` is false. The plate level
+comes from the lowest visible geometry along the build direction. Reversing that direction
+makes the same face point up (−90°). Vertical walls read 0°. Only points off the plate
+and strictly beyond the angle limit plus its allowance count as overhanging.
+
+The command reads the nearest exact face at the supplied world point in mm. It also accepts
+`draft` and `curvature` in the same `values` list. The draft `pull` is independent of the build
+direction. A missing measurement is omitted and explained in `note`. A measured zero stays
+zero, as for a ball touching a sharp convex edge.
+
+Each option overrides the matching active analysis for this call alone. With no matching
+analysis, thickness uses `method: "ray"` along the inward normal and `edge_margin: 0`.
+Use `"ball"` for the inscribed diameter or a margin such as `"0.2 mm"` to exclude points
+near sharp convex edges. Overhang defaults to `direction: "Z"`, `angle: 45` and
+`angle_tolerance_deg: 0`. Both angles are in degrees from 0 to 90.
 
 ## A design as a script
 
