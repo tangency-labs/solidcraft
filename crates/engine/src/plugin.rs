@@ -1109,6 +1109,11 @@ fn run_package(
         scratch.plugin_state.undo_caller =
             package.manifest.granted_capabilities().iter().any(|c| c.starts_with("undo-own@")).then(|| package.manifest.id.clone());
         scratch.plugin_state.undo_requested = false;
+        // Settings a run saves beside its own undo wait until the undo is sure.
+        let publish_here = scratch.plugin_state.undo_caller.is_some() && !session.plugin_state.user.defer_user_settings;
+        if publish_here {
+            scratch.plugin_state.defer_user_settings();
+        }
         scratch.plugin_state.ui_caller = Some(package.manifest.id.clone());
         scratch.plugin_state.file_grants = grants.folders;
         scratch.plugin_state.user.user_storage_caller =
@@ -1137,7 +1142,7 @@ fn run_package(
         let file_folders = approved_file_folders(&approved, &rt.permissions.files, true);
         let host = SolidCraftHost { file_folders, file_read_folders, ..host };
         let event = panels::event_for(&package.manifest, entry, ui_event)?;
-        let (host, result) = match event {
+        let (mut host, result) = match event {
             Some(event) => craft_plugin_wasm::run_ui_event(host, &package.manifest, &package.component, entry, params, &event),
             None => craft_plugin_wasm::run(host, &package.manifest, &package.component, entry, params),
         };
@@ -1146,20 +1151,31 @@ fn run_package(
             Ok(value) => value,
             Err(error) => return Err(messages::with_log(error, host.messages)),
         };
-        session.plugin_state.user.pending_user_settings = host.session.plugin_state.user.pending_user_settings.clone();
-        if host.session.plugin_state.undo_requested {
+        let undoes = host.session.plugin_state.undo_requested;
+        if undoes {
             if changed_by(session, &host.session) {
-                return Err(error("Undo own step must run without other edits."));
+                return Err(undo_refused("Undo own step must run without other edits."));
             }
             if session.plugin_state.defer_own_undo {
                 if session.plugin_state.pending_own_undo.is_some() {
-                    return Err(error("Only one own undo may be requested per run."));
+                    return Err(undo_refused("Only one own undo may be requested per run."));
                 }
+            } else {
+                check_own_undo(session, &package.manifest.id)?;
+            }
+        }
+        if publish_here {
+            host.session.plugin_state.publish_user_settings()?;
+        }
+        session.plugin_state.user.pending_user_settings = host.session.plugin_state.user.pending_user_settings.clone();
+        if undoes {
+            if session.plugin_state.defer_own_undo {
                 session.plugin_state.pending_own_undo = Some(package.manifest.id.clone());
             } else {
                 undo_own(session, &package.manifest.id)?;
                 session.plugin_state.own_undo_applied = true;
             }
+            session.plugin_state.panels.clone_from(&host.session.plugin_state.panels);
         } else {
             accept_plugin_session(session, host.session)?;
             session.plugin_state.step_owner = Some(package.manifest.id.clone());
@@ -1762,16 +1778,28 @@ pub fn describe_entry(s: &Session, id: &str) -> Result<Option<Value>> {
     tools::describe(s, id)
 }
 
-/// Undo only the newest, authenticated entry's step, without searching older history.
-pub(crate) fn undo_own(session: &mut Session, plugin: &str) -> Result<Value> {
+/// Why a plugin's own undo is refused, in words the window shows: any other error there reads as a
+/// design that changed while the plugin ran.
+pub(crate) fn undo_refused(reason: impl Into<String>) -> EngineError {
+    HostError::CommandFailed { command: "plugin.undo_own".into(), reason: reason.into() }.into()
+}
+
+/// Whether [`undo_own`] may undo now. Asked before anything else of the run is kept.
+pub(crate) fn check_own_undo(session: &Session, plugin: &str) -> Result<()> {
     if session.active_sketch.is_some()
         || session.active_sheet_sketch.is_some()
         || session.undo.last().is_some_and(|step| step.part != session.history_part())
     {
-        return Err(error("Close the current editor before undoing a plugin step."));
+        return Err(undo_refused("Close the current editor before undoing a plugin step."));
     }
     if session.undo.last().and_then(|step| step.plugin_owner.as_deref()) != Some(plugin) {
-        return Err(error("Cannot undo: the latest step does not belong to this plugin."));
+        return Err(undo_refused("Cannot undo: the latest step does not belong to this plugin."));
     }
+    Ok(())
+}
+
+/// Undo only the newest, authenticated entry's step, without searching older history.
+pub(crate) fn undo_own(session: &mut Session, plugin: &str) -> Result<Value> {
+    check_own_undo(session, plugin)?;
     session.execute("edit.undo", &json!({}))
 }

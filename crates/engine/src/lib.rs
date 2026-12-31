@@ -1762,6 +1762,11 @@ impl ComputedCommands {
         }
     }
 
+    /// Whether accepting this undoes a step instead of adding one: a plugin's undo of its own.
+    pub fn undoes_own_step(&self) -> bool {
+        self.computed.plugin_state.pending_own_undo.is_some()
+    }
+
     /// Whether the source design and authoring context still match this result.
     pub fn is_current(&self, session: &Session) -> bool {
         let source = &self.source;
@@ -7424,7 +7429,7 @@ impl Session {
         }
         let open_drawing = self.open_drawing;
         let redo_watch_before = self.redo_watch.clone();
-        let history_before = matches!(spec.id, "plugin.run" | "edit.undo" | "edit.redo").then(|| (self.undo.clone(), self.redo.clone()));
+        let history_before = (spec.id == "plugin.run").then(|| (self.undo.clone(), self.redo.clone()));
         self.note_pattern_pieces();
         let mut before = Snapshot {
             part: open_drawing.filter(|_| match spec.part {
@@ -8392,6 +8397,13 @@ impl Session {
         }
     }
 
+    /// Puts back `aside`, the redo steps moved out while [`Self::accept_commands`] undid a plugin's
+    /// own step: the step just undone is redone first, then those, as after an ordinary Undo.
+    pub fn put_back_redo(&mut self, mut aside: Vec<Snapshot>) {
+        aside.append(&mut self.redo);
+        self.redo = aside;
+    }
+
     /// A scratch copy of the session (same design and model, no history or log) to try
     /// commands on without touching this one. An active command can be named in a crash report.
     pub fn scratch(&self) -> Session {
@@ -9112,9 +9124,18 @@ impl Session {
         }
         if let Some(plugin) = prepared.computed.plugin_state.pending_own_undo.take() {
             if prepared.steps.len() != 1 || prepared.steps.iter().any(|step| step.changed) {
-                return Err(params::bad("plugin.run", "Undo own step must run without other edits."));
+                return Err(plugin::undo_refused("Undo own step must run without other edits."));
+            }
+            // The settings and panels of the run go with its undo: both, or neither if it is refused.
+            plugin::check_own_undo(self, &plugin)?;
+            if !self.plugin_state.user.defer_user_settings {
+                prepared.computed.plugin_state.publish_user_settings()?;
             }
             plugin::undo_own(self, &plugin)?;
+            self.plugin_state.user.pending_user_settings = std::mem::take(&mut prepared.computed.plugin_state.user.pending_user_settings);
+            if prepared.computed.plugin_state.panels != prepared.source.plugin_state.panels {
+                self.plugin_state.panels.clone_from(&prepared.computed.plugin_state.panels);
+            }
             return Ok(prepared.steps.into_iter().map(|step| (step.id, step.reply)).collect());
         }
         if !self.plugin_state.user.defer_user_settings {

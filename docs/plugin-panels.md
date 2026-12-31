@@ -239,5 +239,9 @@ installation. Older hosts refuse it through the existing unsupported-capability
 message; existing manifests do not need to change. No new WIT interface is needed.
 
 Own-step undo requests from background plugin runs are checked against the live
-session when the window accepts the result. A newer user step causes refusal; a
-successful request preserves redo and does not append another edit.
+session when the window accepts the result. A newer user step causes refusal,
+and the reply says why; a successful request does not append another edit. Redo
+brings the undone step back first, then the steps that were undone before it.
+
+Panel data and user settings the entry writes in the same run are kept with the
+undo. When the undo is refused, neither is.

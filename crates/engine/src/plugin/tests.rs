@@ -3064,6 +3064,42 @@ mod native {
         assert_eq!(s.doc.to_json(), edited);
     }
 
+    /// Settings saved by a run that undoes its own step are kept with the undo, and not when it is
+    /// refused.
+    #[test]
+    fn settings_of_a_run_that_undoes_its_own_step_go_with_the_undo() {
+        let f = Fixture::new("call $box");
+        let settings = f.0.join("settings");
+        let mut s = Session::default();
+        s.plugin_state.user.user_settings_dir = Some(settings.clone());
+        f.run(&mut s).unwrap();
+        s.execute("solid.box", &json!({"length":2,"width":3,"height":4})).unwrap();
+        let mut manifest = manifest();
+        manifest["capabilities"] = json!(["commands@0.2", "user-storage@0.1"]);
+        std::fs::write(f.0.join("sample/plugin.json"), manifest.to_string()).unwrap();
+        let code = "i32.const 512 i32.const 5 i32.const 2048 i32.const 2 i32.const 128 call $set";
+        let source = include_str!("../../../craft-plugin-wasm/src/user_storage_fixture.wat").replace("__CODE__", code);
+        std::fs::write(f.0.join("sample/plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+        let approval = s.execute("plugin.inspect", &json!({"path":f.path()})).unwrap()["approval"].clone();
+        let calls = vec![("plugin.run".into(), json!({"path":f.path(),"approval":approval,"entry":"make","params":{}}))];
+        let undoing = |s: &Session| {
+            let mut prepared = s.scratch().compute_commands(&calls, None).unwrap();
+            prepared.computed.plugin_state.pending_own_undo = Some("sample".into());
+            assert!(prepared.undoes_own_step());
+            prepared
+        };
+        let prepared = undoing(&s);
+        let error = s.accept_commands(prepared).unwrap_err();
+        assert!(matches!(error.host_error(), Some(HostError::CommandFailed { .. })), "{error}");
+        assert!(user_storage::load(&settings, "sample").unwrap().is_empty());
+        assert_eq!(s.doc.features.len(), 2);
+        s.execute("edit.undo", &json!({})).unwrap();
+        let prepared = undoing(&s);
+        s.accept_commands(prepared).unwrap();
+        assert!(s.doc.features.is_empty());
+        assert_eq!(user_storage::load(&settings, "sample").unwrap()["hinge"], json!(42));
+    }
+
     /// A finished run says what it used of its budgets, so an author sees the headroom before a
     /// heavier input fails (#26189). Until then only a run that trapped reported its fuel.
     #[test]
