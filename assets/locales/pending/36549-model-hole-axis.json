@@ -2,10 +2,28 @@
   "en": {
     "ui.model_gdt.why_needs_axis": "Needs the wall or rim of a whole round hole or boss, or a size dimension."
   },
+  "ar": {
+    "ui.model_gdt.why_needs_axis": "يتطلب جدار ثقب مستدير كامل أو نتوء مستدير كامل أو حافته، أو بُعد حجم."
+  },
   "de": {
     "ui.model_gdt.why_needs_axis": "Braucht die Wand oder den Rand einer ganzen runden Bohrung oder eines Zapfens oder ein Größenmaß."
   },
   "es": {
     "ui.model_gdt.why_needs_axis": "Necesita la pared o el borde de un agujero o saliente redondo completo, o una cota de tamaño."
+  },
+  "he": {
+    "ui.model_gdt.why_needs_axis": "דורש דופן או שפה של חור עגול שלם או של בליטה עגולה שלמה, או מידת גודל."
+  },
+  "ja": {
+    "ui.model_gdt.why_needs_axis": "丸穴または丸いボス全体の壁か縁、またはサイズ寸法が必要です。"
+  },
+  "ko": {
+    "ui.model_gdt.why_needs_axis": "온전한 둥근 구멍이나 보스의 벽 또는 테두리, 혹은 크기 치수가 필요합니다."
+  },
+  "vi": {
+    "ui.model_gdt.why_needs_axis": "Cần thành hoặc vành của một lỗ tròn hay vấu lồi tròn nguyên vẹn, hoặc một kích thước."
+  },
+  "zh": {
+    "ui.model_gdt.why_needs_axis": "需要完整圆孔或圆形凸台的壁面或边缘，或者一个尺寸。"
   }
 }
