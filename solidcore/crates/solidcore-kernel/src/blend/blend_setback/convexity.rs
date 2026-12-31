@@ -14,8 +14,8 @@
 //! certificate ([`super::certify::certified_convex`]).
 
 use super::certify::{affine_fundamentals, t_make, t_nonneg, t_pieces, t_scale, AffinePatch};
-use super::qp::QpRows;
-use super::{el, el_mut, el_ref, past_table, smax, tensor_elevate, Tensor};
+use super::qp::{first_violated, QpRows};
+use super::{el, el_mut, el_ref, past_table, smax, smin, tensor_elevate, Tensor};
 use crate::error::Result;
 use crate::geom::vector3d::sqrt;
 use crate::math::det;
@@ -145,6 +145,9 @@ pub(super) struct SectorRows {
     rows_built: Cell<usize>,
     /// What earlier scans computed of each piece's coefficient ([`Seen`]).
     seen: RefCell<(Drift, Vec<Seen>)>,
+    /// Per slot, the largest free coefficient its row is divided by (0: it has no row), once the
+    /// row was built (`NaN`: not yet). It doesn't depend on `y`.
+    sizes: RefCell<Vec<f64>>,
 }
 
 /// The `y` of each scan of one programme, and how far this scan's `y` is from each
@@ -244,6 +247,7 @@ impl SectorRows {
             patches: Vec::new(),
             rows_built: Cell::new(0),
             seen: RefCell::new((Drift::default(), Vec::new())),
+            sizes: RefCell::new(Vec::new()),
         }
     }
 
@@ -365,21 +369,21 @@ fn every_direction(
     (lo > 0.0 && turn > -1.0 && low.is_finite() && big.is_finite()).then_some((low, big))
 }
 
-impl QpRows for SectorRows {
-    fn slot_count(&self) -> usize {
-        self.slots
-    }
-
-    fn rows_built(&self) -> usize {
-        self.rows_built.get()
-    }
-
-    fn violated(
+impl SectorRows {
+    /// The violated rows not `taken`, in slot order; of more than `most`, those that can be among
+    /// the first `most` by slack.
+    ///
+    /// A row built before is not built again to be ranked: the scan's own `v` over the row's
+    /// largest coefficient is its slack to within the bound the scan allows between the two
+    /// (twice it, for the native correction and this division). With `limit` the `most`-th least
+    /// of the rows' upper bounds, a row whose lower bound is above it has `most` rows before it.
+    fn scan(
         &self,
         y: &[f64],
         tol: f64,
         taken: &[bool],
         native: bool,
+        most: usize,
     ) -> Result<Vec<(f64, usize)>> {
         if y.len() != self.free || taken.len() != self.slots {
             return Err(past_table());
@@ -405,6 +409,13 @@ impl QpRows for SectorRows {
             && y_size.is_finite()
             && y_size < f64::MAX / 16.0;
         let mut out = Vec::new();
+        // rows ranked by their bounds: `(lower, upper, slot)`
+        let mut ranked: Vec<(f64, f64, usize)> = Vec::new();
+        let mut sizes = self.sizes.borrow_mut();
+        if sizes.len() != self.slots {
+            sizes.clear();
+            sizes.resize(self.slots, f64::NAN);
+        }
         let mut scratch = Vec::new();
         let mut seen = self.seen.borrow_mut();
         let (drift, entries) = &mut *seen;
@@ -559,21 +570,21 @@ impl QpRows for SectorRows {
                         {
                             continue;
                         }
-                        let Some(b) = self.row(current, &mut scratch)? else {
+                        let size = el(&sizes, current)?;
+                        let ranks = most != usize::MAX;
+                        if ranks && size == 0.0 {
                             continue;
-                        };
-                        let mut slack = -b;
-                        let mut size = b.abs();
-                        for (&c, &yf) in scratch.iter().zip(y) {
-                            let term = c * yf;
-                            slack += term;
-                            if native {
-                                size += term.abs();
+                        }
+                        if ranks && regular && size > 0.0 {
+                            let (lower, upper) =
+                                ((v - 2.0 * bound) / size, (v + 2.0 * bound) / size);
+                            if lower.is_finite() && upper.is_finite() {
+                                ranked.push((lower, upper, current));
+                                continue;
                             }
                         }
-                        if native {
-                            slack += (y.len() + 1) as f64 * f64::EPSILON * size;
-                        }
+                        let (slack, size) = self.slack(current, y, native, &mut scratch)?;
+                        *el_mut(&mut sizes, current)? = size;
                         if slack < -tol {
                             out.push((slack, current));
                         }
@@ -587,10 +598,64 @@ impl QpRows for SectorRows {
                 }
             }
         }
+        if ranked.is_empty() {
+            return Ok(out);
+        }
+        let mut limit = -tol;
+        if ranked.len().saturating_add(out.len()) > most {
+            let mut upper: Vec<f64> = ranked
+                .iter()
+                .map(|r| r.1)
+                .chain(out.iter().map(|r| r.0))
+                .collect();
+            if let Some(last) = most.checked_sub(1) {
+                let (_, at, _) = upper.select_nth_unstable_by(last, f64::total_cmp);
+                limit = smin(limit, *at);
+            }
+        }
+        for (lower, _, slot) in ranked {
+            if lower > limit {
+                continue;
+            }
+            let (slack, _) = self.slack(slot, y, native, &mut scratch)?;
+            if slack < -tol {
+                out.push((slack, slot));
+            }
+        }
+        out.sort_unstable_by_key(|r| r.1);
         Ok(out)
     }
 
-    fn row(&self, slot: usize, scratch: &mut Vec<f64>) -> Result<Option<f64>> {
+    /// A slot's slack at `y` as [`QpRows::violated`] has it, and its largest free coefficient;
+    /// infinite and 0 where it has no row.
+    fn slack(
+        &self,
+        slot: usize,
+        y: &[f64],
+        native: bool,
+        scratch: &mut Vec<f64>,
+    ) -> Result<(f64, f64)> {
+        let Some((b, largest)) = self.build(slot, scratch)? else {
+            return Ok((f64::INFINITY, 0.0));
+        };
+        let mut slack = -b;
+        let mut size = b.abs();
+        for (&c, &yf) in scratch.iter().zip(y) {
+            let term = c * yf;
+            slack += term;
+            if native {
+                size += term.abs();
+            }
+        }
+        if native {
+            slack += (y.len() + 1) as f64 * f64::EPSILON * size;
+        }
+        Ok((slack, largest))
+    }
+
+    /// Slot `slot`'s row, its coefficients into `scratch`: its right-hand side and the largest free
+    /// coefficient the two were divided by.
+    fn build(&self, slot: usize, scratch: &mut Vec<f64>) -> Result<Option<(f64, f64)>> {
         let patch = self
             .patches
             .iter()
@@ -635,7 +700,45 @@ impl QpRows for SectorRows {
         for rf in scratch {
             *rf /= dmax;
         }
-        Ok(Some((-cst + patch.inside) / dmax))
+        Ok(Some(((-cst + patch.inside) / dmax, dmax)))
+    }
+}
+
+impl QpRows for SectorRows {
+    fn slot_count(&self) -> usize {
+        self.slots
+    }
+
+    fn rows_built(&self) -> usize {
+        self.rows_built.get()
+    }
+
+    fn violated(
+        &self,
+        y: &[f64],
+        tol: f64,
+        taken: &[bool],
+        native: bool,
+    ) -> Result<Vec<(f64, usize)>> {
+        self.scan(y, tol, taken, native, usize::MAX)
+    }
+
+    fn most_violated(
+        &self,
+        y: &[f64],
+        tol: f64,
+        taken: &[bool],
+        native: bool,
+        most: usize,
+    ) -> Result<Vec<(f64, usize)>> {
+        Ok(first_violated(
+            self.scan(y, tol, taken, native, most)?,
+            most,
+        ))
+    }
+
+    fn row(&self, slot: usize, scratch: &mut Vec<f64>) -> Result<Option<f64>> {
+        Ok(self.build(slot, scratch)?.map(|(b, _)| b))
     }
 }
 
@@ -669,7 +772,7 @@ pub(super) fn sector_pieces(
     if kp >= 0.0 {
         theta.push(kp);
     }
-    theta.sort_by(|a, b| a.partial_cmp(b).unwrap_or(core::cmp::Ordering::Equal));
+    theta.sort_by(f64::total_cmp);
     theta.push(el(&theta, 0)? + PI);
     let (mut big_p, mut big_q) = (0, 0);
     for t in q0p {
@@ -1339,6 +1442,115 @@ mod tests {
             }
         }
         assert!(skipped_later > 0);
+    }
+
+    /// Random programmes of two patches, `slots` rows or more over 12 unknowns: met by some `y`
+    /// where `room` is large, by none where it is not.
+    fn random_programme(seed: u64, room: f64) -> (SectorRows, Vec<f64>, Vec<f64>) {
+        const FREE: usize = 12;
+        let mut state = seed;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 11) as f64 / (1_u64 << 53) as f64 - 0.5
+        };
+        let theta: Vec<f64> = (0..=GRAPH_DIRECTIONS)
+            .map(|k| PI * k as f64 / GRAPH_DIRECTIONS as f64)
+            .collect();
+        let mut rows = SectorRows::new(FREE);
+        for side in [1.0, -1.0] {
+            let mut net = |level: f64, spread: f64| -> Vec<Tensor> {
+                (0..10)
+                    .map(|_| Tensor {
+                        p: 2,
+                        q: 2,
+                        c: (0..9).map(|_| level + spread * next()).collect(),
+                    })
+                    .collect()
+            };
+            let pc0 = [room, 0.0, room].map(|l| net(side * l, 0.3)).to_vec();
+            let pcf: Vec<Vec<Tensor>> = (0..3 * FREE).map(|_| net(0.0, 1.0)).collect();
+            rows.add_patch(&theta, side, 1.0, 1e-12, pc0, &pcf).unwrap();
+        }
+        // G = I and a little off the diagonal
+        let mut gm = vec![0.0; FREE * FREE];
+        for i in 0..FREE {
+            for j in 0..FREE {
+                gm[i * FREE + j] = if i == j { 1.0 } else { 0.05 };
+            }
+        }
+        let g = (0..FREE).map(|_| 8.0 * next()).collect();
+        (rows, gm, g)
+    }
+
+    /// Ranking rows by their bounds gives the first rows of the whole list, to the last bit,
+    /// whatever `y` did before.
+    #[test]
+    fn the_most_violated_rows_are_the_first_of_all_of_them() {
+        let bits = |v: &[(f64, usize)]| v.iter().map(|r| (r.0.to_bits(), r.1)).collect::<Vec<_>>();
+        let mut cut = 0;
+        for seed in 1..=4_u64 {
+            let (kept, _, g) = random_programme(seed, 0.5);
+            let (whole, _, _) = random_programme(seed, 0.5);
+            for native in [false, true] {
+                for (step, most) in [1, 7, 2000, 300, 6000, usize::MAX].into_iter().enumerate() {
+                    let y: Vec<f64> = g.iter().map(|v| v / (step + 1) as f64).collect();
+                    let taken: Vec<bool> = (0..kept.slot_count())
+                        .map(|i| (i + step) % 13 == 0)
+                        .collect();
+                    let all = whole.violated(&y, 1e-13, &taken, native).unwrap();
+                    cut += usize::from(all.len() > most);
+                    let first = kept.most_violated(&y, 1e-13, &taken, native, most).unwrap();
+                    assert_eq!(bits(&first), bits(&first_violated(all, most)));
+                }
+            }
+        }
+        assert!(cut > 10, "{cut} lists longer than asked for");
+    }
+
+    /// Beside a curved face the steps pick from a shortlist: the programme comes to the solution
+    /// that a scan of every row before each step comes to (there is one: it is strictly convex),
+    /// which meets every row, or is refused where that is.
+    #[test]
+    fn a_shortlist_comes_to_the_one_solution() {
+        use super::super::qp::{dual_qp_source, QpOutcome, QpStats};
+
+        let (mut solved, mut refused, mut most) = (0, 0, 0);
+        for seed in 1..=12_u64 {
+            for room in [0.05, 1.0, 2.0, 4.0] {
+                let (rows, gm, g) = random_programme(seed, room);
+                let mut solve = |native| {
+                    let mut stats = QpStats::default();
+                    let outcome =
+                        dual_qp_source(&gm, &g, &rows, g.len(), 1e-13, native, &mut stats).unwrap();
+                    most = most.max(stats.peak_rows_held);
+                    outcome
+                };
+                match (solve(true), solve(false)) {
+                    (QpOutcome::Solved(a), QpOutcome::Solved(b)) => {
+                        let gap = a
+                            .iter()
+                            .zip(&b)
+                            .fold(0.0, |m, (x, y)| smax(m, (x - y).abs()));
+                        assert!(gap < 1e-9, "seed {seed}, room {room}: {gap} apart");
+                        let taken = vec![false; rows.slot_count()];
+                        assert!(rows.violated(&a, 1e-13, &taken, true).unwrap().is_empty());
+                        solved += 1;
+                    }
+                    (a, b) => {
+                        assert_eq!(a, b, "seed {seed}, room {room}");
+                        refused += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            solved > 5 && refused > 5,
+            "{solved} solved, {refused} refused"
+        );
+        // more than twice the shortlist, so it was used
+        assert!(most > 2048, "at most {most} rows held");
     }
 
     #[test]

@@ -10,12 +10,14 @@ use crate::schema::end_plate::{
 use crate::schema::{Contract, TypedContract, output_schema_for};
 use crate::{Result, Session};
 use serde_json::{Value, json};
+use solidcraft_doc::config::{Column, ConfigFaceTarget};
 use solidcraft_doc::end_plate::{self, Chamfers, CheckLevel, End, FacePlate, Hole, Mating, Plate, PlateNums, TiltAxis};
 use solidcraft_doc::end_plate_mating::{self, HoleState, MatingKind};
 use solidcraft_doc::expr::Kind;
-use solidcraft_doc::{Expr, FeatureKind, PlaneRef, end_cap, frame};
+use solidcraft_doc::{Expr, Feature, FeatureKind, PlaneRef, end_cap, frame};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::{Vec3, WallVerdict};
+use std::collections::BTreeMap;
 
 const CONTRACT: TypedContract<EndPlateParams> = TypedContract::new();
 const INSPECT_CONTRACT: TypedContract<InspectParams> = TypedContract::new();
@@ -27,19 +29,19 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<EndPlateResult>)
         .at("WELDMENTS", "CREATE")
         .icon("end_plate")
-        .params(concat!("faces: [{face:[x,y,z],body,index,path?,number?}] planar end faces of frame members, picked in world mm (1–256): any flat end, square or cut about one profile axis; the first that fits sets the type's profile and cut, and ends of another profile or cut, picked twice, or already on another Endplate Connector are left out (listed in the reply's left_out with the reason; none fitting is refused); number: the end's number in the plate names (default: one past the highest); mark?: the type's mark (default the next free EP-n); plate?: {x0,x1,y0,y1 (the outline from the profile's centre along its x and y), thickness, hole? (default the bolt's clearance: M4 4.5, M5 5.5, M6 6.6, M8 9, M10 11, M12 up the bolt + 2), edge_limit? (the Hole Edge Limit: the least distance from a hole's edge to the plate's edge, for editing and the checks; default 0), chamfer?: {corner?, bottom? (the Top Chamfer: the member side, welded to it), top? (the Bottom Chamfer: the face away from the member), hole_bottom?, hole_top? (the same for the holes)}} (default: the bounding box of every end's section where its member meets the plate, and 20 mm all round, 10 thick, no chamfers); holes?: [{x,y,vertical?}] (at most 64, shared by both plates; vertical: the slot runs along y); bolt? (default 16); slot?: the end plate's slot length centre to centre (default 0: round holes); face_plate?: {plate's fields, slot?} (default none; hole defaults to the end plate's); mating?: {hole?, slot?, hole_top?, hole_bottom?} the Mating Surface: holes cut through the member face each end plate bolts to, found by itself per end (default none; hole defaults to the end plate's, the rest to 0; not with face_plate; a redefine that leaves it out keeps the type's unless it gives a face plate, null takes it off); direction?: outward|inward (default inward: the member is cut back by the plates' thickness; outward: the plates stand past the end). One end plate body per end, named `<mark>.<number>`, and `<mark>.<number> FP` for its face plate", feature_common_doc!(), " → left_out: [{index, reason}]")),
+        .params(concat!("faces: [{face:[x,y,z],body,index,path?,number?,turn?}] planar end faces of frame members, picked in world mm (1–256): any flat end, square or cut about one profile axis; the first that fits sets the type's profile and cut, and ends of another profile or cut, picked twice, or already on another Endplate Connector are left out (listed in the reply's left_out with the reason; none fitting is refused); number: the end's number in the plate names (default: one past the highest); turn: degrees the end's plates, their holes and mating holes are turned about the profile's centre, anticlockwise seen from outside the member (default 0; 180 flips them; the member stays); mark?: the type's mark (default the next EP-n no other type has and no body is called after); plate?: {x0,x1,y0,y1 (the outline from the profile's centre along its x and y), thickness, hole? (default the bolt's clearance: M4 4.5, M5 5.5, M6 6.6, M8 9, M10 11, M12 up the bolt + 2), edge_limit? (the Hole Edge Limit: the least distance from a hole's edge to the plate's edge, for editing and the checks; default 0), chamfer?: {corner?, bottom? (the Top Chamfer: the member side, welded to it), top? (the Bottom Chamfer: the face away from the member), hole_bottom?, hole_top? (the same for the holes)}} (default: the bounding box of every end's section where its member meets the plate, and 20 mm all round, 10 thick, no chamfers); holes?: [{x,y,vertical?}] (at most 64, shared by both plates; vertical: the slot runs along y); bolt? (default 16); slot?: the end plate's slot length centre to centre (default 0: round holes); face_plate?: {plate's fields, slot?} (default none; hole defaults to the end plate's); mating?: {hole?, slot?, hole_top?, hole_bottom?} the Mating Surface: holes cut through the member face each end plate bolts to, found by itself per end (default none; hole defaults to the end plate's, the rest to 0; not with face_plate; a redefine that leaves it out keeps the type's unless it gives a face plate, null takes it off); direction?: outward|inward (default inward: the member is cut back by the plates' thickness; outward: the plates stand past the end). One end plate body per end, named `<mark>.<number>`, and `<mark>.<number> FP` for its face plate", feature_common_doc!(), " → left_out: [{index, reason}]")),
     CommandSpec::new("frame.end_plate.inspect", "Inspect Endplate Connector", crate::checked!("frame.end_plate.inspect", inspect))
         .icon("inspect")
         .noundo()
         .read_only()
         .contract(&INSPECT_CONTRACT)
         .output(output_schema_for::<InspectResult>)
-        .params("feature: id|name of an Endplate Connector, mating_kind?: the kind of mating face (its place in the reply's mating) to give scan lines and hole clearances for (default none: no kind's) → mark, variant (the profile and cut it fits), section: the profile's section where the member meets the end plate (the end face, or behind it for inward plates), in plate mm (outline first, then holes; from the first end that resolves), beside: the faces facing that end's plates of the nearest body in front of them (up to the plates' larger side away, at most 2000 mm, or the plates' thickness into them; each face only where no nearer one hides it), in plate mm (each region's outline, then its holes), ends: [{number, body}] (body: the end plate's, null while the end is skipped), checks: [{level: ok|info|warn|err, text, mating?, kind?}], fitting: [{body, index, point}] (member end faces, as the design is now, that would fit and no Endplate Connector has yet; at most 256), mating: [{label, ends, thickness, tube, taper, gap, outline, lines: [{from, to, runs: [{at, verdict}]}], holes: [{state, clearance}], plate: [verdict], conflicts}] (the kinds of mating face, most ends first, in plate mm; verdicts flat|root_radius|corner_radius|behind|off|open|proud; hole states clear|shared|on_root|on_corner|behind|off|no_partner|overlap); a check line of the Mating Surface's has mating: true, and kind when it is about one kind"),
+        .params("feature: id|name of an Endplate Connector, mating_kind?: the kind of mating face (its place in the reply's mating) to give scan lines and hole clearances for (default none: no kind's) → mark, variant (the profile and cut it fits), section: the profile's section where the member meets the end plate (the end face, or behind it for inward plates), in plate mm (outline first, then holes; from the first end that resolves), beside: the faces facing that end's plates of the nearest body in front of them (up to the plates' larger side away, at most 2000 mm, or the plates' thickness into them; each face only where no nearer one hides it), in plate mm (each region's outline, then its holes), ends: [{number, body, face_body, turn}] (body: the end plate's, null while the end is skipped; turn: degrees its plates are turned), checks: [{level: ok|info|warn|err, text, mating?, kind?}], fitting: [{body, index, point}] (member end faces, as the design is now, that would fit and no Endplate Connector has yet; at most 256), mating: [{label, ends, thickness, tube, taper, gap, outline, lines: [{from, to, runs: [{at, verdict}]}], holes: [{state, clearance}], plate: [verdict], conflicts}] (the kinds of mating face, most ends first, in plate mm; verdicts flat|root_radius|corner_radius|behind|off|open|proud; hole states clear|shared|on_root|on_corner|behind|off|no_partner|overlap); a check line of the Mating Surface's has mating: true, and kind when it is about one kind"),
     CommandSpec::new("frame.end_plate.split", "Split Endplate Connector", crate::checked!("frame.end_plate.split", split))
         .icon("end_plate")
         .contract(&SPLIT_CONTRACT)
         .output(output_schema_for::<SplitResult>)
-        .params("feature: id|name of an Endplate Connector, ends: [number] (1–256; some of its ends, not all) → feature, mark, would_fail: [feature names] (those the moved plates' old names broke): a new Endplate Connector with the next free mark, a copy of the type and those ends, which leave the original; their plates take the new mark"),
+        .params("feature: id|name of an Endplate Connector, ends: [number] (1–256; some of its ends, not all) → feature, mark, would_fail: [feature names] (those the moved plates' old names broke): a new Endplate Connector with the next free mark, a copy of the type and those ends, which leave the original; their plates take the new mark, and what is set on them (material, colour, mass, named selections) goes with them"),
 ];
 
 /// What `frame.end_plate` refuses with a face plate and a Mating Surface together.
@@ -158,7 +160,7 @@ fn fitting(s: &Session, variant: &end_plate::Variant) -> Vec<InspectFit> {
         else {
             continue;
         };
-        let end = End { plane, member: member.clone(), number: 0 };
+        let end = End { plane, member: member.clone(), number: 0, turn: 0.0 };
         let Ok(fr) = end_plate::end_frame(&s.doc, &vals, s.active_component, &st, &end) else { continue };
         let out_axis = world_dir(s, &end.plane, s.active_component, fr.plane.normal());
         let normal = picked_normal(&end.plane).map(|n| world_dir(s, &end.plane, s.active_component, n)).unwrap_or(normal);
@@ -211,6 +213,7 @@ fn fit(
     picked: &[(end_cap::Member, Vec3)],
     variant: Option<&end_plate::Variant>,
     plane: PlaneRef,
+    turn: f64,
 ) -> std::result::Result<(End, end_plate::EndFrame, Vec3), String> {
     // A face an Endplate Connector made: its plate, or a member end it cut back.
     if let Some(anchor) = super::sketch::face::anchor(&plane)
@@ -220,7 +223,7 @@ fn fit(
     }
     let st = s.model.state();
     let member = end_cap::member(&s.doc, &st, &plane).map_err(|e| e.to_string())?;
-    let end = End { plane, member, number: 0 };
+    let end = End { plane, member, number: 0, turn };
     let fr = end_plate::end_frame(&s.doc, vals, s.active_component, &st, &end).map_err(|e| e.to_string())?;
     // In world coordinates, as `taken` has them: the pick is in the active component's frame.
     let axis = world_dir(s, &end.plane, s.active_component, fr.plane.normal());
@@ -234,6 +237,7 @@ fn fit(
     } else {
         match variant {
             None if matches!(fr.variant.profile, frame::MemberProfile::Sketch { .. }) => Some("not supported yet: sketch profiles".into()),
+            None if matches!(fr.variant.profile, frame::MemberProfile::Custom { .. }) => Some("not supported yet: custom file profiles".into()),
             None => None,
             Some(want) => end_plate::misfit(want, &fr.variant),
         }
@@ -265,7 +269,7 @@ pub fn end_plate_refusals(s: &Session, feature: Option<u64>, picked: &[Value], p
     let mut sides = Vec::new();
     for p in picked.iter().take(end_plate::MAX_ENDS) {
         let Ok(plane) = super::sketch::face::capture(s, p, cmd) else { continue };
-        if let Ok((end, fr, normal)) = fit(s, &vals, &taken, &sides, variant.as_ref(), plane) {
+        if let Ok((end, fr, normal)) = fit(s, &vals, &taken, &sides, variant.as_ref(), plane, 0.0) {
             variant.get_or_insert(fr.variant);
             sides.push((end.member, normal));
         }
@@ -279,7 +283,7 @@ pub fn end_plate_refusals(s: &Session, feature: Option<u64>, picked: &[Value], p
                 continue;
             }
         };
-        match fit(s, &vals, &taken, &sides, variant.as_ref(), plane) {
+        match fit(s, &vals, &taken, &sides, variant.as_ref(), plane, 0.0) {
             Ok((end, fr, normal)) => {
                 variant.get_or_insert(fr.variant);
                 sides.push((end.member, normal));
@@ -306,6 +310,10 @@ fn end_plate_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let Some(n) = args.faces.iter().filter_map(|f| f.number).find(|n| !(1..=MAX_NUMBER).contains(n)) {
         return Err(bad(cmd, format!("end number {n} must be from 1 to {MAX_NUMBER}")));
+    }
+    let most = crate::schema::frame::MAX_TURN_DEGREES;
+    if args.faces.iter().filter_map(|f| f.turn).any(|t| !(t.is_finite() && t.abs() <= most)) {
+        return Err(bad(cmd, format!("an end's `turn` must be a number of degrees within ±{most}")));
     }
     let marks: Vec<String> = s
         .doc
@@ -356,7 +364,9 @@ fn end_plate_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let plane = super::sketch::face::capture(s, &value, cmd)?;
         let sides: Vec<_> = fitted.iter().map(|(_, e, _, n)| (e.member.clone(), *n)).collect();
-        let (end, fr, normal) = match fit(s, &vals, &taken, &sides, variant.as_ref(), plane) {
+        // Within one turn, so a whole turn is none.
+        let turn = pick.turn.map_or(0.0, |t| t.rem_euclid(360.0)).min(360.0) % 360.0;
+        let (end, fr, normal) = match fit(s, &vals, &taken, &sides, variant.as_ref(), plane, turn) {
             Ok(fit) => fit,
             Err(reason) => {
                 left_out.push(LeftOut { index, reason });
@@ -481,7 +491,7 @@ fn end_plate_cmd(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "frame.end_plate.inspect";
-    let args: InspectParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let args: InspectParams = crate::schema::read(cmd, p)?;
     let id = super::edit::feature_id(s, p.get("feature"), cmd)?;
     let f = s.doc.feature(id).ok_or_else(|| bad(cmd, "no such feature"))?;
     let FeatureKind::FrameEndPlate { mark, variant, ends, plate, holes, bolt, slot, face, mating, direction, .. } = &f.kind else {
@@ -508,7 +518,8 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "the plate's sizes and hole positions must be finite numbers"));
     }
     let before = s.model.state_before(id);
-    let first = ends.iter().find_map(|e| end_plate::end_frame(&s.doc, &vals, f.component, &before, e).ok());
+    let frame_of = |e: &End| end_plate::end_frame(&s.doc, &vals, f.component, &before, e).ok();
+    let first = ends.iter().find_map(frame_of);
     // The faces of the body the first end's plates face, from the stack's outer face, over both
     // plates' bounds.
     let stack = ep.t + fp.as_ref().map_or(0.0, |p| p.t);
@@ -518,19 +529,22 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     // Where the member meets the end plate (#30889): behind the end face for inward plates.
     let depth = end_plate::back_depth(*direction, ep.t, fp.as_ref().map(|p| p.t));
     let section = first.map(|fr| fr.section_at(depth)).unwrap_or_default();
-    // The bodies built, by their slots: 2·i is end i's plate, 2·i + 1 its face plate.
-    let built: std::collections::BTreeMap<usize, String> = s
-        .model
-        .result(id)
-        .filter(|r| r.error.is_none() && !r.skipped)
-        .map(|r| {
-            let made: Vec<String> = r.state.bodies.iter().filter(|b| b.feature == id).map(|b| b.name.clone()).collect();
-            f.body_name_slots_left_out(made.len(), r.state.pattern_left_out(id)).into_iter().zip(made).collect()
+    // The type's own lines are about its plate as it stands unturned (without such an end, only
+    // what doesn't depend on the member); each turned plate gets a line of its own.
+    let unturned = ends.iter().filter(|e| e.turn == 0.0).find_map(frame_of).map(|fr| fr.section_at(depth)).unwrap_or_default();
+    let turned: Vec<InspectCheck> = ends
+        .iter()
+        .filter(|e| e.turn != 0.0)
+        .filter_map(|e| {
+            let line = end_plate::turned_check(&format!("{mark}.{}", e.number), e.turn, &ep, &at, &frame_of(e)?.section_at(depth))?;
+            Some(InspectCheck { level: "warn".into(), text: line.text, mating: false, kind: None })
         })
-        .unwrap_or_default();
+        .collect();
+    let built = plates_built(s, f);
     let profile = match &variant.profile {
         frame::MemberProfile::Library { profile } => profile.resolve(|_, e, kind| s.doc.eval(e, kind)).map_err(doc_err)?.description(),
         frame::MemberProfile::Sketch { .. } => "Sketch profile".into(),
+        frame::MemberProfile::Custom { label, .. } => label.clone(),
     };
     let variant_fit = variant;
     let variant = if variant.tilt < 0.05f64.to_radians() {
@@ -562,7 +576,8 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
         })
     });
     let checks = mating_checks
-        .chain(end_plate::checks(&ep, fp.as_ref(), &at, d, &section).into_iter().map(|c| {
+        .chain(turned)
+        .chain(end_plate::checks(&ep, fp.as_ref(), &at, d, &unturned).into_iter().map(|c| {
             InspectCheck {
                 level: match c.level {
                     CheckLevel::Ok => "ok",
@@ -593,13 +608,29 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
         ends: ends
             .iter()
             .enumerate()
-            .map(|(i, e)| InspectEnd { number: e.number, body: built.get(&(2 * i)).cloned(), face_body: built.get(&(2 * i + 1)).cloned() })
+            .map(|(i, e)| InspectEnd {
+                number: e.number,
+                body: built.get(&(2 * i)).cloned(),
+                face_body: built.get(&(2 * i + 1)).cloned(),
+                turn: e.turn,
+            })
             .collect(),
         checks,
         fitting: fitting(s, variant_fit),
         mating,
     };
     serde_json::to_value(out).map_err(|e| bad(cmd, e.to_string()))
+}
+
+/// The plates the Endplate Connector `f` builds, by their slots: 2·i is end i's plate, 2·i + 1 its face plate.
+fn plates_built(s: &Session, f: &Feature) -> BTreeMap<usize, String> {
+    let built = s.model.result(f.id).filter(|r| r.error.is_none() && !r.skipped);
+    built
+        .map(|r| {
+            let made: Vec<String> = r.state.bodies.iter().filter(|b| b.feature == f.id).map(|b| b.name.clone()).collect();
+            f.body_name_slots_left_out(made.len(), r.state.pattern_left_out(f.id)).into_iter().zip(made).collect()
+        })
+        .unwrap_or_default()
 }
 
 /// A verdict of the kernel's wall scan, as inspect gives it.
@@ -651,12 +682,54 @@ fn inspect_kind(k: MatingKind) -> InspectMating {
     }
 }
 
+/// What the design keeps for the plates that went from the connector `from` to `to` (material, colour, own
+/// mass, print face, named selections and so on) goes with them (#43213): `plates` gives each one's name
+/// before and now. A face is known by the feature that made it as well, also of a plate that keeps its name.
+/// The later features that name a plate do not follow: `split` reports them.
+fn carry_plate_settings(s: &mut Session, (from, to): (u64, u64), plates: &BTreeMap<String, String>) {
+    let ids = BTreeMap::from([(from, to)]);
+    let renamed: Vec<(String, String)> = plates.iter().filter(|(was, now)| was != now).map(|(was, now)| (was.clone(), now.clone())).collect();
+    let moved = |body: &str| plates.values().any(|now| now == body);
+    let face_name = |name: &str| solidcraft_doc::remap_topology(name, &ids, plates);
+    let face = |target: &mut ConfigFaceTarget| {
+        if moved(&target.body) && target.origin_feature == from {
+            target.origin_feature = to;
+            target.name = face_name(&target.name);
+        }
+    };
+    let doc = s.doc_mut();
+    doc.rename_body_keys_batch(&renamed);
+    doc.note_body_renames(renamed);
+    for painted in doc.appearances.faces.iter_mut().filter(|painted| moved(&painted.body)) {
+        painted.name = painted.name.as_deref().map(face_name);
+    }
+    doc.print_faces.values_mut().for_each(face);
+    for column in &mut doc.configs.columns {
+        if let Column::FaceAppearance(target) = column {
+            face(target);
+        }
+    }
+    for item in doc.named_selections.iter_mut().flat_map(|group| &mut group.items).filter_map(Value::as_object_mut) {
+        let body = if item.get("type").and_then(Value::as_str) == Some("body") { "name" } else { "body" };
+        if !item.get(body).and_then(Value::as_str).is_some_and(moved) || item.get("made_by").and_then(Value::as_u64) != Some(from) {
+            continue;
+        }
+        item.insert("made_by".into(), json!(to));
+        if body == "body"
+            && let Some(name) = item.get("name").and_then(Value::as_str).map(face_name)
+        {
+            item.insert("name".into(), json!(name));
+        }
+    }
+}
+
 /// Moves some ends of an Endplate Connector to a new type: a copy of its fields with the next free
 /// mark, right after it in the timeline, in one undo step. Each end keeps its number; its body
-/// names go with it, a name the old mark made made again from the new one.
+/// names go with it, a name the old mark made made again from the new one, and what was set on its
+/// plates goes with them.
 fn split(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "frame.end_plate.split";
-    let args: SplitParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let args: SplitParams = crate::schema::read(cmd, p)?;
     let id = super::edit::feature_id(s, p.get("feature"), cmd)?;
     let f = s.doc.feature(id).cloned().ok_or_else(|| bad(cmd, "no such feature"))?;
     let FeatureKind::FrameEndPlate { mark: was, ends, face, .. } = &f.kind else {
@@ -692,6 +765,7 @@ fn split(s: &mut Session, p: &Value) -> Result<Value> {
     let (before_doc, before) = (s.doc.clone(), s.model.clone());
     let error = |s: &Session, f: u64| s.model.result(f).and_then(|r| r.error.clone());
     let was_failing = error(s, id);
+    let selection = s.selection.clone();
     let doc = s.doc_mut();
     if let Some(src) = doc.feature_mut(id) {
         if let FeatureKind::FrameEndPlate { ends, .. } = &mut src.kind {
@@ -723,6 +797,27 @@ fn split(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(e) = error(s, id).filter(|e| was_failing.as_ref() != Some(e)).or_else(|| error(s, new).filter(|_| was_failing.is_none())) {
         return Err(bad(cmd, e));
     }
+    // Each moved plate's name before and now; one that isn't built has the name it will get, unless another
+    // body has that name (the end is skipped for it then): what is set on that body stays its own.
+    let built = s.doc.feature(new).map(|f| plates_built(s, f)).unwrap_or_default();
+    let state = s.model.state();
+    let (before_names, own_names) = (slots(&f.body_names, true, false), slots(&f.body_names, true, true));
+    let plates: BTreeMap<String, String> = before_names
+        .into_iter()
+        .zip(own_names)
+        .enumerate()
+        .filter(|(_, (name, _))| !name.is_empty())
+        .map(|(slot, (name, own))| {
+            let marked = || format!("{mark}{}", name.strip_prefix(was.as_str()).unwrap_or_default());
+            let now = built.get(&slot).cloned().unwrap_or_else(|| if own.is_empty() { marked() } else { own });
+            (name, now)
+        })
+        .filter(|(_, now)| state.body(now).is_none_or(|body| body.feature == new))
+        .collect();
+    carry_plate_settings(s, (id, new), &plates);
+    // The rebuild let go of the plates selected under their old names.
+    s.selection = selection;
+    s.follow_body_renames_batch(&before_doc, &before.state(), &plates.into_iter().filter(|(was, now)| was != now).collect());
     // The features that used the moved plates' old names, as an edit reports them.
     let would_fail = super::edit::newly_broken_in_history(&before_doc, &before, &s.doc, &s.model).into_iter().map(|(name, _)| name).collect();
     serde_json::to_value(SplitResult { feature: new, mark, would_fail }).map_err(|e| bad(cmd, e.to_string()))

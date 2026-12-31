@@ -3,9 +3,10 @@
 #   gh workflow run release-gate.yml --ref develop
 # It calls the workflows that own each check instead of copying their jobs:
 # - ci.yml as Run workflow with cross-compilation: every native suite in full (not scoped), the
-#   reference tests, the doc tests, the GPU path tests, the action matrix (all 16 shards) and its
+#   reference tests, the doc tests, the action matrix (all 16 shards) and its
 #   determinism check, the property tests, the repository checks (web-offline among them),
-#   WebAssembly and RISC-V, Windows D3D12 FXC and Windows app startup;
+#   WebAssembly and RISC-V, Windows D3D12 FXC and Windows app startup (the GPU path tests run in
+#   the nightly only);
 # - kernel-rig.yml: every rig area against its KNOWN_FAILING and the ladder against its golden;
 # - release.yml as a dry run (draft false, packages_only): the Linux, Flatpak, Snap, FreeBSD,
 #   macOS, Windows and web packages with their smoke tests and package checks, unsigned (no

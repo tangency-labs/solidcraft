@@ -28,7 +28,6 @@
     "ui.drawing_section.step_turn": "Egin klik ebaketa-lerroa biratzen den lekuan. Shift-ek horizontal edo bertikal mantentzen du.",
     "ui.drawing_section.title": "Sekzio-bista",
     "ui.split_body.tool_body_itself": "Zatitu beharreko gorputza ezin da bere zatitze-tresna izan.",
-    "ui.split_body.tool_body_no_face": "Ez da {body} gorputzaren aurpegirik aurkitu. Hautatu bere aurpegi bat zatitze-tresna gisa.",
-    "ui.split_body.tool_body_solid": "{body} solido bat da. Hautatu gainazal-gorputz bat, edo solido baten aurpegi bat, zatitze-tresna gisa."
+    "ui.split_body.tool_body_no_face": "Ez da {body} gorputzaren aurpegirik aurkitu. Hautatu bere aurpegi bat zatitze-tresna gisa."
   }
 }

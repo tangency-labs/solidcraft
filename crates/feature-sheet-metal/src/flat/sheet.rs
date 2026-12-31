@@ -1,12 +1,14 @@
 //! A sheet metal part's surfaces as the development takes them: its panels, each drawn in its own
 //! chart, the joints where they meet, and the reliefs cut where bends meet. Plain data, beside the
 //! record's own (`solidcore-record`'s `develop`, which `solidcore-convert` copies field by field),
-//! and the closed forms of a rip's lap and a bend's allowance and setback.
+//! and what a rip's lap and a bend's allowance, setback and spread come to.
 //!
 //! Not upstream (SolidCraft's sheet development, moved into the kernel, docs/layers.md §1).
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
+use super::slit::corner_spread;
 use crate::data::{Bend, Datum, Lap};
+use cad_geom::bend_side::ahead_of_side;
 use cad_geom::det::DetMath;
 use cad_values::Vec3;
 
@@ -99,6 +101,17 @@ impl Bend {
                 let surface_radius = if self.toward_material { self.radius + thickness } else { self.radius };
                 surface_radius * (self.angle / 2.0).det_tan()
             }
+        }
+    }
+
+    /// How much further toward a flange on the other edge of an inside corner the bend and its
+    /// panel reach than the side they end on ([`corner_spread`]).
+    #[must_use]
+    pub fn spread(&self, thickness: f64, k_factor: f64) -> f64 {
+        match self.datum {
+            Datum::Sharp => corner_spread(self.angle, self.radius, thickness, self.k(k_factor), self.toward_material),
+            // Its end runs square to its axis: there is no sharp for its panels' sides to run to.
+            Datum::Tangent => ahead_of_side(self.angle, 0.0, self.neutral(thickness, k_factor), self.radius + thickness),
         }
     }
 }

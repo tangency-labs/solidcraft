@@ -30,6 +30,7 @@ pub use check::CheckReport;
 pub use measure::MEASURE_ACCURACY;
 pub use measure::MassProperties;
 pub use measure::PointClass;
+pub use measure::PointQueries;
 pub use ops::Blend;
 pub use ops::BooleanOp;
 pub use ops::ChamferCorner;
@@ -42,12 +43,15 @@ pub use ops::MAX_POINTS;
 pub use ops::MAX_UNION_BREPS;
 pub use ops::Overflow;
 pub use ops::OverflowScope;
+pub use ops::PairedRiserScope;
 pub use ops::PickedFace;
 pub use ops::Turn;
 pub use ops::chamfer_corner;
 pub use ops::chamfer_corner_scope;
 pub use ops::overflow;
 pub use ops::overflow_scope;
+pub use ops::paired_riser;
+pub use ops::paired_riser_scope;
 
 /// Why an SMLib call failed.
 #[derive(Clone, Debug, PartialEq)]
@@ -126,7 +130,7 @@ pub enum Error {
     CornerUnsupported { why: Option<String>, at: Option<[f64; 3]> },
     /// A blend whose edge touches another edge of a face beside it tangentially at `at`, where
     /// that face narrows to a point, so no blend of any size fits there (#16404).
-    FaceClosesToPoint { at: Option<[f64; 3]> },
+    FaceClosesToPoint { at: Option<[f64; 3]>, walls_gap: Option<f64> },
     /// A swept turn ([`Turn::Swept`]) solidcore does not build at the corner `at`: `room` where
     /// no radius builds it (a sharp concave side edge between the rounds, solidcore's `NoRoom`),
     /// else not supported there (`CornerUnsupported`: unequal or variable rounds, a corner of
@@ -150,8 +154,9 @@ pub enum Error {
     /// trim running past the surface's continuation or across its outline), and the longest
     /// distance that works, when the kernel names one. A shorter extension may build.
     ExtendTooFar { largest: Option<f64>, why: solidcore_ops::extend::ExtendRefusal },
-    /// A drafted extrusion could not close the corner (or wall) at `at` on its profile, for `why`.
-    Corner { why: sweeps::CornerRefusal, at: [f64; 3] },
+    /// A drafted extrusion could not close the corner (or wall) at `at` on its profile, for `why`;
+    /// for a wall that closes before the far end, where it does, when that is known.
+    Corner { why: sweeps::CornerRefusal, at: [f64; 3], closing: Option<sweeps::WallClosing> },
     /// solidcore found its own state inconsistent part way through a call (a hole it rebuilt did
     /// not close).
     Exception,
@@ -159,6 +164,10 @@ pub enum Error {
     Record(import::Unsupported),
     /// solidcore reported an error (the call, then its message).
     Solidcore(String),
+    /// A union left one of its solids open to the outside
+    /// ([`solidcore_ops::Error::SolidLeaks`]): the call, then solidcore's message, and whether
+    /// a union of copies places a face elsewhere, so that it can still help.
+    SolidLeaks { by_rule: bool, words: String },
     /// A refusal solidcore-ops types, carried as it is: the app words it from its fields
     /// (an offset refused with its reason, [`solidcore_ops::Error::OffsetRefused`]; a fillet or
     /// chamfer failed with the kernel's statement of why, [`solidcore_ops::Error::BlendFailed`]).
@@ -192,7 +201,7 @@ pub enum Error {
 /// ([`Error::TooLarge`]): ops' own, as its refusal gives them.
 pub use solidcore_ops::FitKind;
 pub use solidcore_ops::RoomReason;
-pub use solidcore_ops::offset::ThickWall;
+pub use solidcore_ops::offset::{ShellRules, ThickWall};
 
 impl Error {
     /// Whether this error is a failed radial-sector search during `make_faceuse`, for which a
@@ -200,12 +209,49 @@ impl Error {
     pub(crate) fn is_radial_sector_failure(&self) -> bool {
         matches!(self, Error::Solidcore(msg) if msg.contains("boolean::merge::p2::make_faceuse") && msg.contains("no radial edge use"))
     }
+
+    /// Whether a union left one of its solids open to the outside, for which it is tried again.
+    pub(crate) fn is_solid_leak(&self) -> bool {
+        matches!(self, Error::SolidLeaks { .. })
+    }
+
+    /// Whether `holds` is true of the solidcore-ops error this one stands for: the refusal it
+    /// carries, or a status passed on, as solidcore-ops' own. What a status means is
+    /// solidcore-ops' to say; nothing here reads the number (RFC 0024 §7.3).
+    #[allow(deprecated)] // solidcore-ops' bare status: goes with this crate's own (#25055)
+    fn stands_for(&self, holds: impl Fn(&solidcore_ops::Error) -> bool) -> bool {
+        use solidcore_ops::Error as Ops;
+        match self {
+            Error::Status(status) => holds(&Ops::Status(*status)),
+            Error::Refused(refusal) | Error::RefusedWithDiagnostic { refusal, .. } => holds(refusal),
+            _ => false,
+        }
+    }
+
+    /// A kernel failure with no type yet ([`solidcore_ops::Error::is_generic_kernel_failure`]).
+    pub fn is_generic_kernel_failure(&self) -> bool {
+        self.stands_for(solidcore_ops::Error::is_generic_kernel_failure)
+    }
+
+    /// A profile that reaches across the axis it is turned about
+    /// ([`solidcore_ops::Error::is_axis_inside_face`]).
+    pub fn is_axis_inside_face(&self) -> bool {
+        self.stands_for(solidcore_ops::Error::is_axis_inside_face)
+    }
+
+    /// An operation the kernel failed naming no size or input to change
+    /// ([`solidcore_ops::Error::is_failed_operation`]).
+    pub fn is_failed_operation(&self) -> bool {
+        self.stands_for(solidcore_ops::Error::is_failed_operation)
+    }
 }
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Error::Status(1007) => write!(f, "SMLib rejected the input (SM_ERR_INVALID_INPUT)"),
+            Error::Status(_) if self.stands_for(solidcore_ops::Error::is_input_rejected_without_reason) => {
+                write!(f, "SMLib rejected the input (SM_ERR_INVALID_INPUT)")
+            }
             Error::Status(s) => write!(f, "SMLib failed (status {s})"),
             Error::Argument => write!(f, "invalid argument for SMLib"),
             Error::Empty => write!(f, "SMLib returned an empty body"),
@@ -282,7 +328,18 @@ impl std::fmt::Display for Error {
                 }
                 Ok(())
             }
-            Error::FaceClosesToPoint { at } => {
+            Error::FaceClosesToPoint { at, walls_gap } => {
+                if let Some(gap) = walls_gap {
+                    write!(f, "the walls on either side of a face beside the blend's edge touch only along a line")?;
+                    if let Some([x, y, z]) = at {
+                        write!(f, " through ({x:.3}, {y:.3}, {z:.3})")?;
+                    }
+                    return write!(
+                        f,
+                        ", so that face narrows to a point there (it is at most {gap:.3} mm wide beside the edge) and no blend of any size fits there; \
+                         make the walls overlap there, or move them apart by more than twice the blend's size"
+                    );
+                }
                 write!(f, "a face beside the blend's edge narrows to a point")?;
                 if let Some([x, y, z]) = at {
                     write!(f, " at ({x:.3}, {y:.3}, {z:.3})")?;
@@ -311,21 +368,22 @@ impl std::fmt::Display for Error {
                     None => Ok(()),
                 }
             }
-            Error::Corner { why, at } => {
+            Error::Corner { why, at, closing } => {
                 let at = format!("({:.4}, {:.4}, {:.4})", at[0], at[1], at[2]);
                 match why {
                     sweeps::CornerRefusal::Apart => write!(f, "the draft's continued curves do not meet at the corner at {at}"),
-                    sweeps::CornerRefusal::WallCloses => write!(f, "the draft closes the wall at {at} before the far end"),
+                    sweeps::CornerRefusal::WallCloses => write!(f, "the draft closes a wall at {at}, before or at the far end"),
                     sweeps::CornerRefusal::NotExact => {
                         write!(f, "the draft cannot continue the walls exactly: the curve from {at} is neither a line nor an arc")
                     }
-                }
+                }?;
+                closing.iter().try_for_each(|c| write!(f, "{c}"))
             }
             Error::BlendsNotFollowed { exact: true, why } => write!(f, "SMLib cannot build this exactly in the input's geometry: {why}"),
             Error::BlendsNotFollowed { exact: false, why } => write!(f, "SMLib cannot do this yet: {why}"),
             Error::Exception => write!(f, "SMLib raised an internal exception"),
             Error::Record(u) => write!(f, "{u}"),
-            Error::Solidcore(e) => write!(f, "solidcore: {e}"),
+            Error::Solidcore(e) | Error::SolidLeaks { words: e, .. } => write!(f, "solidcore: {e}"),
             Error::Refused(e) => write!(f, "{e}"),
             Error::Rejected { operation, reason } => write!(f, "SMLib rejected the input: {reason} ({operation})"),
             // (#26460) a refusal with no kernel detail is said alone, with no separator after it
@@ -464,6 +522,14 @@ impl Brep {
     pub fn transformed(&self, matrix: &[[f64; 4]; 4]) -> Result<Brep> {
         let r = core::transform::transform(self.core(), matrix).map(Brep::made_core);
         trace::made("transform", &[self], &r, || serde_json::json!({"matrix": matrix}));
+        r
+    }
+
+    /// A copy of this body turned about its centre by `turn`, where it is one whole ball: the same
+    /// body in the same place, its poles and its seam elsewhere (#32271). `None` for any other body.
+    pub fn turned_ball(&self, turn: solidcore_ops::session::BallTurn) -> Result<Option<Brep>> {
+        let r = core::transform::turned_ball(self.core(), turn).map(|b| b.map(Brep::made_core));
+        trace::maybe("turned_ball", &[self], &r, || serde_json::json!({"turn": format!("{turn:?}")}));
         r
     }
 
