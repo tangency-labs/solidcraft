@@ -217,12 +217,12 @@ fn every_annotation_is_written_as_data_and_as_a_drawing_that_says_the_same() {
     // The links of the two bores' drawings exchanged: both still say something of the file, but not
     // of the record they lead to.
     let link = |diameter: &str| {
-        let line = text.lines().filter(|l| l.contains("'PMI representation to presentation link'"));
+        let mut line = text.lines().filter(|l| l.contains("'PMI representation to presentation link'"));
         let of = |l: &&str| {
             let id = l.split('#').nth(2).unwrap().split(',').next().unwrap().parse().unwrap();
             data_says(&ex, id).is_some_and(|says| says[0] == diameter)
         };
-        line.filter(of).next_back().unwrap().to_owned()
+        line.rfind(of).unwrap().to_owned()
     };
     let (a, b) = (link("12"), link("8"));
     let callout = |l: &str| l.rsplit('#').next().unwrap().to_owned();
