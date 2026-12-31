@@ -13,6 +13,7 @@
 use crate::drawn_twice::{Drawings, LeaveOut};
 use cad_geom::det::DetMath;
 use cad_geom::moved_joint::moved_joint;
+use cad_geom::outline_touch::{ONE_DIRECTION, corners_fit, just_inside, turns_back, turns_off_circle, turns_off_line};
 use solidcraft_geom::prelude::*;
 use std::collections::HashSet;
 use std::f64::consts::{PI, TAU};
@@ -2597,7 +2598,8 @@ fn search_without_closing_lines(sk: &Sketch, max_edges: usize, split: bool, cach
     // The whole sketch again, not only the curves beside the touch: with one area left out and another
     // kept, an extrusion of all of them would leave the one out without a message.
     let (crossing, ..) = search_touching(sk, max_edges, split, cached, listing, false);
-    let clear = !crowded && found.profiles.iter().all(|p| corners_fit(&p.region)) && nothing_lost(&found.profiles, &crossing.profiles);
+    let clear =
+        !crowded && found.profiles.iter().all(|p| corners_fit(&p.region, 2.0 * NODE_TOL)) && nothing_lost(&found.profiles, &crossing.profiles);
     if clear { found } else { crossing }
 }
 
@@ -2612,15 +2614,10 @@ fn nothing_lost(found: &[Profile], crossing: &[Profile]) -> bool {
     let moved = crossing.iter().map(length).sum::<f64>() * 2.0 * NODE_TOL;
     // The crumbs between two crossings beside one touch are no areas of the drawing.
     let drawn: Vec<&Profile> = crossing.iter().filter(|p| 2.0 * p.area > length(p) * HAIRLINE_WIDTH).collect();
-    // Just inside the middle of each side: the region lies to the left of its outlines.
+    // Just inside the middle of each side.
     let beside = |p: &Profile| -> Vec<Vec2> {
         let inside = p.area / length(p).max(NODE_TOL);
-        p.region
-            .loops()
-            .flat_map(|l| &l.segs)
-            .map(|s| s.point_at(0.5) + s.derivative(0.5).normalized().unwrap_or(Vec2::ZERO).perp() * inside)
-            .filter(|q| p.contains(*q))
-            .collect()
+        just_inside(&p.region, inside).into_iter().filter(|q| p.contains(*q)).collect()
     };
     area(found) >= area(crossing) - moved
         && found.len() >= drawn.len()
@@ -2630,42 +2627,6 @@ fn nothing_lost(found: &[Profile], crossing: &[Profile]) -> bool {
 thread_local! {
     /// `touching` of the [`search_touching`] under way on this thread, for every [`island_loops`] it calls.
     static TOUCHING: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
-}
-
-/// How near (radians) two directions at a corner have to be for [`corners_fit`] to take them for one: a
-/// little less than the kernel's 1e-6.
-const ONE_DIRECTION: f64 = 0.8e-6;
-
-/// Whether the outlines of `region` can be told apart at every point they pass twice, by their directions
-/// alone. The region lies to the left of each outline, so at such a point it takes up a sector from the
-/// way out to the way back, and no two sectors overlap. Two curves that share a point a little beside
-/// their touch have directions that cross there. The kernel lets the bends decide only between directions
-/// 1e-6 rad apart; past that it can run one outline backwards, and an extrusion of an ellipse less the circle
-/// touching it inside took the circle in, without a message (#43948).
-fn corners_fit(region: &Region2) -> bool {
-    let plain = |s: &Seg2| matches!(s, Seg2::Line { .. } | Seg2::Arc { .. });
-    let segs = || region.loops().flat_map(|l| &l.segs);
-    if segs().all(plain) || !segs().any(plain) {
-        return true;
-    }
-    // Where each corner is, the direction it is left in, and its sector.
-    let mut corners: Vec<(Vec2, f64, f64)> = region
-        .loops()
-        .flat_map(|l| l.segs.iter().zip(l.segs.iter().cycle().skip(1)))
-        .map(|(a, b)| {
-            let (out, back) = (b.start_tangent().angle(), a.reversed().start_tangent().angle());
-            let sector = (back - out).rem_euclid(TAU);
-            (b.start(), out, if sector > TAU - ONE_DIRECTION { 0.0 } else { sector })
-        })
-        .collect();
-    corners.sort_by(|a, b| a.0.x.total_cmp(&b.0.x));
-    let near = 2.0 * NODE_TOL;
-    corners.iter().enumerate().all(|(i, (p, out, sector))| {
-        corners.iter().skip(i + 1).take_while(|(q, ..)| q.x - p.x <= near).filter(|(q, ..)| p.dist(*q) <= near).all(|(_, other_out, other)| {
-            let turn = (other_out - out).rem_euclid(TAU);
-            [turn - TAU, turn, turn + TAU].iter().any(|t| *t >= sector - ONE_DIRECTION && t + other <= TAU + ONE_DIRECTION)
-        })
-    })
 }
 
 /// [`search_without_closing_lines`], with `touching` where a sampled curve may only touch a line or arc
@@ -2975,10 +2936,9 @@ fn chord_crossing_from_sampling(chord: &Shape, seg: &Seg2, other: &Shape, tol: f
 
 /// How far the free-form segment `seg` turns off `other` at `t`, times its speed: of either sign beside a touch.
 fn turn_off(seg: &Seg2, other: &Shape, t: f64) -> f64 {
-    let (p, d) = (seg.point_at(t), seg.derivative(t));
     match *other {
-        Shape::Line { a, b } => d.cross(b - a) / a.dist(b).max(MERGE_TOL),
-        Shape::Round { c, .. } => d.dot(p - c) / p.dist(c).max(MERGE_TOL),
+        Shape::Line { a, b } => turns_off_line(seg, t, [a, b], MERGE_TOL),
+        Shape::Round { c, .. } => turns_off_circle(seg, t, c, MERGE_TOL),
     }
 }
 
@@ -3105,7 +3065,7 @@ fn with_joints_back(mut segs: Vec<Seg2>, moved: &[MovedJoint]) -> Vec<Seg2> {
         for i in 0..segs.len() {
             let next = (i + 1) % segs.len();
             let (Some(a), Some(b)) = (segs.get(i).copied(), segs.get(next).copied()) else { continue };
-            if i == next || a.end().dist(m.to) > ONE_JOINT || b.start().dist(m.to) > ONE_JOINT || a.end_tangent().dot(b.start_tangent()) < 0.0 {
+            if i == next || a.end().dist(m.to) > ONE_JOINT || b.start().dist(m.to) > ONE_JOINT || turns_back(&a, &b) {
                 continue;
             }
             let Some((a, b)) = moved_joint(&a, &b, m.from, ONE_JOINT) else { continue };

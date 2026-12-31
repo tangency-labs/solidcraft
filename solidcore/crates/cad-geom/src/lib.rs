@@ -113,6 +113,7 @@ pub mod numbered;
 pub mod offset_ends;
 pub mod opposite_rounds;
 pub mod outline_side;
+pub mod outline_touch;
 pub mod panel_drill;
 pub mod paper_snap;
 pub mod parted;
