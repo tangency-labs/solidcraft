@@ -2854,6 +2854,7 @@ fn line_past(a: [f64; 2], b: [f64; 2], before: f64, after: f64) -> [[f64; 2]; 2]
 /// region between the line, the walls and the floor, 2 thick, by the shoelace rule.
 #[test]
 fn a_rib_fills_out_to_a_slanted_wall_wherever_its_line_ends() {
+    let mut wrong = Vec::new();
     for (high, low) in [(0.0, 0.0), (-6.0, 6.0), (6.0, -6.0), (-6.0, -6.0), (6.0, 6.0)] {
         let outline = floor_between_walls(high, low, &[[40.0, 8.0]]);
         let corners = [[0.0, 8.0], [40.0, 8.0], [40.0 + low, 26.0], [high, 60.0]];
@@ -2863,10 +2864,13 @@ fn a_rib_fills_out_to_a_slanted_wall_wherever_its_line_ends() {
             let [a, b] = line_past([high, 60.0], [40.0 + low, 26.0], before, after);
             for line in [[a, b], [b, a]] {
                 let added = slanted_rib_adds(&outline, line, &json!({"extend": extend}));
-                assert!((added - want).abs() < 0.01, "walls {high} and {low}, {line:?}, extend {extend}: {added} against {want}");
+                if (added - want).abs() >= 0.01 {
+                    wrong.push(format!("walls {high} and {low}, {line:?}, extend {extend}: {added} against {want}"));
+                }
             }
         }
     }
+    assert!(wrong.is_empty(), "{} of 50:\n{}", wrong.len(), wrong.join("\n"));
 }
 
 /// With a round of 6 at the low wall's foot the rib follows it: the region is smaller by the
