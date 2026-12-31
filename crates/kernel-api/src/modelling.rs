@@ -71,6 +71,37 @@ pub enum ChamferCorner {
     Facet,
 }
 
+/// What a feature chose for its rounds and chamfers besides their edges and sizes, handed to each
+/// method of [`HeldKernel`](crate::HeldKernel) that rounds or chamfers edges. The default is how
+/// blends were built before there were choices, and what a call outside a feature gets.
+///
+/// A kernel that would build a shape otherwise than chosen says so (`None`, or
+/// [`BackendError::Unsupported`](crate::BackendError::Unsupported) naming the choice) instead of
+/// building it: a saved design would change without a word. A choice that makes no difference to
+/// the shape asked (a corner's type where no chamfers meet) needs no answer. To be told of a
+/// choice added later, take the struct apart by all its fields, without `..`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlendChoices {
+    /// What a round or chamfer bigger than a face beside its edge does at that face's far edge.
+    pub overflow: FilletOverflow,
+    /// How equal chamfers close a corner where every edge meeting it is chamfered.
+    pub chamfer_corner: ChamferCorner,
+    /// A blend that reaches a closed cavity is refused rather than opening it: the caller answers
+    /// the refusal with a smaller or a tapered blend.
+    pub voids_kept: bool,
+    /// A chamfer of a knife edge (two faces tangent along it, folded back on each other) is the
+    /// chord between the contacts of the ball of radius the distance, as chamfers saved before
+    /// their sizes were measured exactly were built; `false`: its distances are measured along its
+    /// faces, as on any other edge.
+    pub chamfers_as_before: bool,
+}
+
+impl Default for BlendChoices {
+    fn default() -> Self {
+        Self { overflow: FilletOverflow::RollPast, chamfer_corner: ChamferCorner::Mitre, voids_kept: false, chamfers_as_before: false }
+    }
+}
+
 /// The second side of an unequal chamfer: a distance along the other face, or the angle the
 /// chamfer makes with the first face.
 #[derive(Clone, Copy, Debug, PartialEq)]

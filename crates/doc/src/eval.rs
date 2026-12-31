@@ -17500,7 +17500,7 @@ mod largest_fit_tests {
     /// whose search would name a size it built, is not asked about another kernel's body.
     #[test]
     fn a_chamfer_too_large_for_the_designs_kernel_keeps_the_size_it_names() {
-        use kernel::api::{BackendError, BackendId, ChamferSide, FirstFace, HeldBody, HeldKernel, Primitive};
+        use kernel::api::{BackendError, BackendId, BlendChoices, ChamferSide, FirstFace, HeldBody, HeldKernel, Primitive};
         use std::sync::Arc;
         type Made = Option<std::result::Result<Arc<dyn HeldBody>, BackendError>>;
         /// The probe, refusing every chamfer as too large with 2.5 as the largest that builds.
@@ -17516,10 +17516,10 @@ mod largest_fit_tests {
             fn primitive(&self, p: &Primitive) -> Made {
                 solidcraft_kernel_probe::ProbeKernel.primitive(p)
             }
-            fn chamfer_carrying_face(&self, _: &dyn HeldBody, _: &[Vec3], _: f64) -> Made {
+            fn chamfer_carrying_face(&self, _: &dyn HeldBody, _: &[Vec3], _: f64, _: &BlendChoices) -> Made {
                 too_large()
             }
-            fn chamfer_sides_carrying_face(&self, _: &dyn HeldBody, _: &[Vec3], _: f64, _: ChamferSide, _: FirstFace) -> Made {
+            fn chamfer_sides_carrying_face(&self, _: &dyn HeldBody, _: &[Vec3], _: f64, _: ChamferSide, _: FirstFace, _: &BlendChoices) -> Made {
                 too_large()
             }
         }

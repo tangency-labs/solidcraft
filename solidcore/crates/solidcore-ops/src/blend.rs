@@ -175,7 +175,7 @@ pub use carry_on::{
     Lids, OverHoles, PastTurn, StepCause, StepFailure,
 };
 pub use flared_mouths::{chamfer_reaches, flares_run_on, may_have_cones};
-pub use past_voids::with_voids_kept;
+pub use past_voids::{voids_kept, with_voids_kept, within_voids};
 pub use resize::{
     remove_blends, resize_blend, NotABlendWhy, RemovedBlends, ResizeRefusal, Resized,
 };
@@ -6896,6 +6896,12 @@ pub fn chamfers_as_before(as_before: bool) -> ChamfersAsBeforeScope {
     ChamfersAsBeforeScope {
         before: CHAMFERS_AS_BEFORE.with(|c| c.replace(as_before)),
     }
+}
+
+/// Whether this thread's chamfers are made as [`chamfers_as_before`] says now.
+#[must_use]
+pub fn chamfers_are_as_before() -> bool {
+    CHAMFERS_AS_BEFORE.with(std::cell::Cell::get)
 }
 
 thread_local! {

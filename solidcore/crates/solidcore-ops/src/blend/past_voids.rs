@@ -240,7 +240,8 @@ thread_local! {
 }
 
 /// Whether [`with_voids_kept`] is running on this thread.
-pub(super) fn voids_kept() -> bool {
+#[must_use]
+pub fn voids_kept() -> bool {
     VOIDS_KEPT.with(std::cell::Cell::get)
 }
 
@@ -248,6 +249,12 @@ pub(super) fn voids_kept() -> bool {
 /// opened into a blend: for a caller that answers the refusal with a smaller or a tapered blend,
 /// which keeps the void closed and its walls whole for the features after it.
 pub fn with_voids_kept<T>(f: impl FnOnce() -> T) -> T {
+    within_voids(true, f)
+}
+
+/// `f`, with the blends it makes on this thread refused where they reach a void ([`with_voids_kept`])
+/// where `kept`, and else opening it, whatever holds around the call.
+pub fn within_voids<T>(kept: bool, f: impl FnOnce() -> T) -> T {
     struct Restore(bool);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -255,7 +262,7 @@ pub fn with_voids_kept<T>(f: impl FnOnce() -> T) -> T {
             VOIDS_KEPT.with(|c| c.set(before));
         }
     }
-    let _restore = Restore(VOIDS_KEPT.with(|c| c.replace(true)));
+    let _restore = Restore(VOIDS_KEPT.with(|c| c.replace(kept)));
     f()
 }
 

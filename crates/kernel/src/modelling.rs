@@ -26,6 +26,7 @@ use solidcraft_kernel_api::{
 use crate::{Body, FaceSetRefusal, FaceSetTool, PathSeg, PointPath, Result, SplitTool, SweepOptions, Which, which};
 use solidcraft_kernel_solidcore::adopt;
 use solidcraft_kernel_solidcore::backend::Solidcore;
+use solidcraft_kernel_solidcore::blend_choices;
 
 /// The axis-aligned box between two opposite corners.
 ///
@@ -403,7 +404,7 @@ fn held_body(
 /// # Errors
 /// The kernel's refusal (a radius too large, an edge it cannot round).
 pub fn fillet(body: &Body, edges: &[Vec3], radius: f64) -> Result<Body> {
-    if let Some(made) = held_body(body, OpKind::Fillet, |k, h| k.fillet(h, edges, radius, FilletTurn::Mitre)) {
+    if let Some(made) = held_body(body, OpKind::Fillet, |k, h| k.fillet(h, edges, radius, FilletTurn::Mitre, &blend_choices())) {
         return made;
     }
     #[cfg(feature = "backend-occt")]
@@ -423,7 +424,7 @@ pub fn fillet(body: &Body, edges: &[Vec3], radius: f64) -> Result<Body> {
 /// # Errors
 /// As [`fillet`].
 pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
-    if let Some(made) = held_one(body, OpKind::Fillet, |k, h| k.fillet_removing(h, edges, radius, turn)) {
+    if let Some(made) = held_one(body, OpKind::Fillet, |k, h| k.fillet_removing(h, edges, radius, turn, &blend_choices())) {
         return made;
     }
     #[cfg(feature = "backend-occt")]
@@ -440,7 +441,7 @@ pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
 /// # Errors
 /// As [`fillet`].
 pub fn fillet_each(body: &Body, edges: &[Vec3], radii: &[f64], turn: FilletTurn) -> Result<Body> {
-    if let Some(made) = held_body(body, OpKind::Fillet, |k, h| k.fillet_each(h, edges, radii, turn)) {
+    if let Some(made) = held_body(body, OpKind::Fillet, |k, h| k.fillet_each(h, edges, radii, turn, &blend_choices())) {
         return made;
     }
     #[cfg(feature = "backend-occt")]
@@ -458,7 +459,7 @@ pub fn fillet_each(body: &Body, edges: &[Vec3], radii: &[f64], turn: FilletTurn)
 /// # Errors
 /// As [`fillet`].
 pub fn fillet_setback(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]) -> Result<Body> {
-    if let Some(made) = held_body(body, OpKind::Fillet, |k, h| k.fillet_setback(h, edges, radius, setbacks)) {
+    if let Some(made) = held_body(body, OpKind::Fillet, |k, h| k.fillet_setback(h, edges, radius, setbacks, &blend_choices())) {
         return made;
     }
     match which(OpKind::Fillet) {
@@ -472,7 +473,7 @@ pub fn fillet_setback(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec
 /// # Errors
 /// As [`chamfer`].
 pub fn chamfer_carrying_face(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body> {
-    if let Some(made) = held_body(body, OpKind::Chamfer, |k, h| k.chamfer_carrying_face(h, edges, distance)) {
+    if let Some(made) = held_body(body, OpKind::Chamfer, |k, h| k.chamfer_carrying_face(h, edges, distance, &blend_choices())) {
         return made;
     }
     #[cfg(feature = "backend-occt")]
@@ -492,13 +493,9 @@ pub fn chamfer_carrying_face(body: &Body, edges: &[Vec3], distance: f64) -> Resu
 pub fn chamfer_sides_carrying_face(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, first: impl Into<FirstFace>) -> Result<Body> {
     let first = first.into();
     // Which surface a face was sewn from is in `body`'s history, which a held body need not have.
-    if let Some(made) =
-        held_body(
-            body,
-            OpKind::Chamfer,
-            |k, h| if first.sewn_from.is_some() { None } else { k.chamfer_sides_carrying_face(h, edges, d1, side, first) },
-        )
-    {
+    if let Some(made) = held_body(body, OpKind::Chamfer, |k, h| {
+        if first.sewn_from.is_some() { None } else { k.chamfer_sides_carrying_face(h, edges, d1, side, first, &blend_choices()) }
+    }) {
         return made;
     }
     match which(OpKind::Chamfer) {
@@ -511,7 +508,7 @@ pub fn chamfer_sides_carrying_face(body: &Body, edges: &[Vec3], d1: f64, side: C
 /// # Errors
 /// The kernel's refusal (a distance too large, an edge it cannot cut).
 pub fn chamfer(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body> {
-    if let Some(made) = held_body(body, OpKind::Chamfer, |k, h| k.chamfer(h, edges, distance)) {
+    if let Some(made) = held_body(body, OpKind::Chamfer, |k, h| k.chamfer(h, edges, distance, &blend_choices())) {
         return made;
     }
     #[cfg(feature = "backend-occt")]
@@ -529,7 +526,7 @@ pub fn chamfer(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body> {
 /// # Errors
 /// As [`chamfer`].
 pub fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, flip: bool) -> Result<Body> {
-    if let Some(made) = held_body(body, OpKind::Chamfer, |k, h| k.chamfer_sides(h, edges, d1, side, flip)) {
+    if let Some(made) = held_body(body, OpKind::Chamfer, |k, h| k.chamfer_sides(h, edges, d1, side, flip, &blend_choices())) {
         return made;
     }
     match which(OpKind::Chamfer) {

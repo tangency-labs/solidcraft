@@ -337,7 +337,7 @@ pub fn fillet_overflow_scope(overflow: FilletOverflow) -> solidcraft_smlib::Over
     })
 }
 
-pub use solidcraft_kernel_api::ChamferCorner;
+pub use solidcraft_kernel_api::{BlendChoices, ChamferCorner};
 
 /// Every equal chamfer this thread makes closes a corner where every edge meeting it is
 /// chamfered as `corner` says until the returned scope is dropped (with none held,
@@ -355,6 +355,37 @@ pub fn chamfer_corner_scope(corner: ChamferCorner) -> solidcraft_smlib::ChamferC
 /// contacts of the ball of radius the distance. With none held, the sizes asked.
 pub fn chamfers_as_before_scope(as_before: bool) -> solidcore_ops::ChamfersAsBeforeScope {
     solidcore_ops::chamfers_as_before(as_before)
+}
+
+/// What this thread's rounds and chamfers are to follow now, as the scopes held on it say
+/// ([`fillet_overflow_scope`], [`chamfer_corner_scope`], [`chamfers_as_before_scope`],
+/// [`crate::with_voids_kept`]): what the router hands another kernel with each blend.
+#[must_use]
+pub fn blend_choices() -> BlendChoices {
+    BlendChoices {
+        overflow: match solidcraft_smlib::overflow() {
+            solidcraft_smlib::Overflow::KeepEdges => FilletOverflow::KeepEdges,
+            solidcraft_smlib::Overflow::RollPast => FilletOverflow::RollPast,
+            solidcraft_smlib::Overflow::RideEdges => FilletOverflow::RideEdges,
+        },
+        chamfer_corner: match solidcraft_smlib::chamfer_corner() {
+            solidcraft_smlib::ChamferCorner::Mitre => ChamferCorner::Mitre,
+            solidcraft_smlib::ChamferCorner::Facet => ChamferCorner::Facet,
+        },
+        voids_kept: solidcore_ops::voids_kept(),
+        chamfers_as_before: solidcore_ops::chamfers_are_as_before(),
+    }
+}
+
+/// `blend` with this thread's rounds and chamfers following `choices`, whatever holds around the
+/// call: for the loopback, which is handed them as any other kernel is.
+#[cfg(feature = "backend-loopback")]
+pub(crate) fn with_blend_choices<T>(choices: &BlendChoices, blend: impl FnOnce() -> T) -> T {
+    let BlendChoices { overflow, chamfer_corner, voids_kept, chamfers_as_before } = *choices;
+    let _overflow = fillet_overflow_scope(overflow);
+    let _corner = chamfer_corner_scope(chamfer_corner);
+    let _measure = chamfers_as_before_scope(chamfers_as_before);
+    solidcore_ops::within_voids(voids_kept, blend)
 }
 
 /// Constant-radius fillet of the edges nearest to the given points. A radius too large for the
