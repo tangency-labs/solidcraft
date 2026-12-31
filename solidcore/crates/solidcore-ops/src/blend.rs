@@ -5653,7 +5653,11 @@ fn blend_impl_tried(
                             Err(_) => None,
                         },
                     };
-                    (sized, sized_cut::why_refused(asked, refused)?)
+                    let refused = match sized {
+                        Some(_) => refused,
+                        None => sized_cut::why_refused(asked, refused)?,
+                    };
+                    (sized, refused)
                 } else {
                     (None, refused)
                 };
