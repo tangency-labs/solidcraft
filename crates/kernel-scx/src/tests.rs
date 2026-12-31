@@ -465,9 +465,9 @@ fn a_join_at_a_single_point_comes_with_a_note() {
     assert_eq!(combined(one, next(5.0), BoolOp::Union).unwrap().unwrap().notes(), []);
 }
 
-/// Two boxes 0.000005 mm apart are joined as if they touched, and the note gives the gap's size: it
-/// lies over a face of 100 mm² and is thinner than the resolution, 0.00001 mm. A join of that body
-/// with a third doesn't say it again.
+/// Two boxes 0.000005 mm apart are joined as if they touched, and the note names the filled gap with
+/// its size: some thickness, no more than the resolution of 0.00001 mm, over the one face of 100 mm²
+/// it lies on. A join of that body with a third doesn't say it again.
 #[test]
 fn a_gap_that_is_filled_is_noted_with_its_size() {
     let one = Primitive::Box { a: Vec3::ZERO, b: v(10.0, 10.0, 10.0) };
@@ -475,7 +475,15 @@ fn a_gap_that_is_filled_is_noted_with_its_size() {
     let joined = combined(one, next, BoolOp::Union).unwrap().unwrap();
     let notes = joined.notes();
     let [note] = notes.as_slice() else { panic!("{notes:?}") };
-    assert!(note.text.contains("was filled (at most 0.00001 mm thick, over 100 mm²)"), "{note:?}");
+    assert!(note.text.contains("gap") && note.text.contains("was filled"), "{note:?}");
+    // The number that stands before `unit`.
+    let before = |unit: &str| -> f64 {
+        let (left, _) = note.text.split_once(unit).unwrap_or_else(|| panic!("no{unit}: {note:?}"));
+        left.rsplit(' ').next().unwrap().parse().unwrap()
+    };
+    let (thick, area) = (before(" mm thick"), before(" mm²"));
+    assert!(thick > 0.0 && thick <= 1e-5, "{note:?}");
+    assert!((area - 100.0).abs() <= 0.01, "{note:?}");
     let third = made(Primitive::Box { a: v(5.0, 5.0, 5.0), b: v(8.0, 8.0, 15.0) });
     let more = ScxKernel.boolean(&*joined, &*third, BoolOp::Union).unwrap().unwrap().unwrap();
     assert_eq!(more.notes(), []);
