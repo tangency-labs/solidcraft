@@ -39,12 +39,34 @@ pub fn takes_up(ends: [[f64; 3]; 2], reach: f64, tol: f64) -> bool {
     (length([bx - ax, by - ay, bz - az]) - reach).abs() <= tol
 }
 
+/// Whether the straight edge from the first of `ends`, a point of the flat face with the outward
+/// unit normal `normal`, to the second leaves the face on its outer side. The round of an outside
+/// edge of that face through that point lies on the inner side, so it takes nothing of such an edge.
+#[must_use]
+pub fn stands_off(normal: [f64; 3], ends: [[f64; 3]; 2]) -> bool {
+    let [[ax, ay, az], [bx, by, bz]] = ends;
+    unit([bx - ax, by - ay, bz - az]).is_some_and(|along| dot(normal, along) > 1e-9)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{reach_along, takes_up};
+    use super::{reach_along, stands_off, takes_up};
 
     const UP: [f64; 3] = [0.0, 0.0, 1.0];
     const X: [f64; 3] = [1.0, 0.0, 0.0];
+
+    /// Off a floor: an edge up from it, square or leaning, but none that goes down, lies in it, or
+    /// has no length.
+    #[test]
+    fn only_an_edge_on_the_outer_side_stands_off_a_face() {
+        let foot = [3.0, -2.0, 5.0];
+        let to = |d: [f64; 3]| [foot, [foot[0] + d[0], foot[1] + d[1], foot[2] + d[2]]];
+        assert!(stands_off(UP, to([0.0, 0.0, 0.5])));
+        assert!(stands_off(UP, to([4.0, 0.0, 0.5])));
+        for d in [[0.0, 0.0, -0.5], [4.0, 0.0, -0.5], X, [0.0; 3]] {
+            assert!(!stands_off(UP, to(d)), "{d:?}");
+        }
+    }
 
     /// Square faces: the round reaches its radius down the wall, whichever way the edges run.
     #[test]

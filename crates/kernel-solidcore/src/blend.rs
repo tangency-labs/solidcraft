@@ -743,10 +743,11 @@ struct UsedUp {
 }
 
 /// The straight edges among `picks` (each edge once, with its radius) that other picks meet at one
-/// end only, at a corner of three edges, and whose rounds end at the other end exactly: each of
+/// end, at a corner of three edges, and whose rounds end at the other end exactly: each of
 /// those is straight between two flat faces, and its round's line of contact on the face it shares
 /// with the edge runs through that end, within `within`
-/// ([`fillet_reach`]). Where two are at the corner they have one radius. Where one is, the edge between
+/// ([`fillet_reach`]). A pick that meets the edge at that other end is one whose round leads away from
+/// it ([`leads_away`]), as the edge of a plate at the foot of a ridge's end does. Where two are at the corner they have one radius. Where one is, the edge between
 /// is an outside one: at an inside one the round would stop short of what one go gives a hair under
 /// that radius, so its refusal stands. None at all where two such
 /// edges share a corner: which is to be rounded first is then not told.
@@ -757,11 +758,13 @@ fn edges_used_up(rec: &Faces, picks: &[(usize, f64)], within: f64) -> Vec<UsedUp
     for &(c, _) in picks {
         let Some([a, b]) = ends(c).filter(|[a, b]| a != b) else { continue };
         let others = |v: u32| -> Vec<(usize, f64)> { picks.iter().copied().filter(|&(e, _)| e != c && at(e, v)).collect() };
-        let (corner, far, beside) = match (others(a), others(b)) {
-            (beside, none) if none.is_empty() => (a, b, beside),
-            (none, beside) if none.is_empty() => (b, a, beside),
+        let clear = |v: u32| others(v).iter().all(|&(e, _)| leads_away(rec, c, e, v));
+        let (corner, far) = match (!others(a).is_empty() && clear(b), !others(b).is_empty() && clear(a)) {
+            (true, false) => (a, b),
+            (false, true) => (b, a),
             _ => continue,
         };
+        let beside = others(corner);
         let faces = rec.faces_of(c);
         if !rec.straight(c) || faces.len() != 2 || (0..rec.rec.edges.len()).filter(|&e| at(e, corner)).count() != 3 {
             continue;
@@ -785,6 +788,21 @@ fn edges_used_up(rec: &Faces, picks: &[(usize, f64)], within: f64) -> Vec<UsedUp
     if found.iter().any(shared) { Vec::new() } else { found }
 }
 
+/// Whether the round of the outside edge `e`, which meets the straight edge `edge` at its end `v`,
+/// takes nothing of `edge`: `edge` leaves the body's face of `e` that it does not bound
+/// ([`fillet_reach::stands_off`]). False where that is not known, for an inside edge, and where that
+/// face is not flat.
+fn leads_away(rec: &Faces, edge: usize, e: usize, v: u32) -> bool {
+    let (faces, shared) = (rec.faces_of(e), rec.faces_of(edge));
+    let mut other = faces.difference(&shared);
+    let (Some(&over), None) = (other.next(), other.next()) else { return false };
+    let Some(ends) = rec.rec.edges.get(edge).map(|x| x.vertices) else { return false };
+    let far = if ends[0] == v { ends[1] } else { ends[0] };
+    let (Some(from), Some(to), Some(normal)) = (rec.point(v), rec.point(far), rec.plane_normal(over as usize)) else { return false };
+    let xyz = |p: Vec3| [p.x, p.y, p.z];
+    faces.len() == 2 && convex_at(rec, e, v) == Some(true) && fillet_reach::stands_off(xyz(normal), [xyz(from), xyz(to)])
+}
+
 /// Whether the round of the straight edge `e` at `radius` ends at the far end of the edge between
 /// `ends` that it meets at its start, an edge of the faces `beside`, within `within`. `None` where
 /// `e` is not straight between two flat faces, one of them among `beside`.
@@ -805,7 +823,8 @@ fn round_takes_up(rec: &Faces, beside: &BTreeSet<u32>, ends: [Vec3; 2], (e, radi
 /// ([`edges_used_up`]): the upright edge of a recess, or of a plate, as long as the radius of its
 /// rim's rounds (#42385). In one go nothing is left of that edge's own round for the corner's patch
 /// to end on, and SMLib refuses it; a hair smaller it builds. In two steps that edge is rounded
-/// first, and then what is left of the other picks. Where both edges beside it are picked, so is the
+/// first, and then what is left of the other picks, those at its other end too (the edge of a plate at
+/// the foot of a ridge's end, #45854). Where both edges beside it are picked, so is the
 /// arc the first round left between them: its round is the patch the blend in one go has there.
 /// Where one is, at an outside corner, the arc is left sharp and that round runs on past the edge's end until it leaves
 /// the body, as in one go, whether the caller followed tangent chains or not (the chain was
@@ -10185,6 +10204,52 @@ mod tests {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
+    /// A plate 50 x 40 x 6 with a ridge 5 wide and 1 high along one side, drawn as its profile and
+    /// extruded along the ridge.
+    fn plate_with_a_ridge() -> Body {
+        let outline = [[0.0, 0.0], [50.0, 0.0], [50.0, 6.0], [5.0, 6.0], [5.0, 7.0], [0.0, 7.0]].map(|[x, y]| Vec2::new(x, y));
+        let region = Region2 { outer: Loop2::polygon(&outline), holes: vec![] };
+        crate::extrude(&Plane::XY, &[region], 0.0, 40.0).unwrap().pop().unwrap()
+    }
+
+    /// #45854: a ridge's upright end (at `R`), its long top edge at exactly the ridge's height `h`,
+    /// and the edge of the plate at the foot of that end (at `R`), at one end of the ridge and at both.
+    ///
+    /// With `q = 1 - pi/4`, an end takes `q R^2 h`, the top round `q h^2` along what the ends leave of
+    /// the ridge, and the plate's round `q R^2` along the 45 beside the ridge. Past each end's tangent
+    /// line the top round runs straight on: `s` out from its inner line it takes `h - sqrt(h^2 - s^2)`
+    /// over the `sqrt(R^2 - (R - h + s)^2)` there is of the ridge, summed as for a plate's corner above.
+    /// The plate's round runs on under the end's arc: `d` out from its own inner line it is
+    /// `R - sqrt(R^2 - d^2)` deep, and the arc leaves as much of the plate's edge free there, so it
+    /// takes the integral of `(R - sqrt(R^2 - d^2))^2` over `d` from 0 to `R`, `R^3 (5/3 - pi/2)`.
+    #[test]
+    fn a_ridges_end_between_two_picked_edges_is_rounded_at_exactly_the_ridges_height() {
+        let body = plate_with_a_ridge();
+        let h = 1.0;
+        let (ridge, end, foot) = (Vec3::new(5.0, 7.0, 20.0), |z: f64| Vec3::new(5.0, 6.5, z), |z: f64| Vec3::new(27.0, 6.0, z));
+        let quarter = 1.0 - PI / 4.0;
+        let run_out = |big: f64| -> f64 {
+            let past = |u: f64| 2.0 * h * u * u * (h - h * u * (2.0 - u * u).sqrt()) * (h * (2.0 * big - h * u * u)).sqrt();
+            let n = 400;
+            let weight = |k: i32| if k == 0 || k == n { 1.0 } else { f64::from(2 + 2 * (k % 2)) };
+            (0..=n).map(|k| weight(k) * past(f64::from(k) / f64::from(n))).sum::<f64>() / f64::from(3 * n)
+        };
+        let taken = |big: f64, ends: f64| {
+            let one_end = quarter * big * big * (h + 45.0) + run_out(big) + big * big * big * (5.0 / 3.0 - PI / 2.0);
+            ends * one_end + quarter * h * h * (40.0 - ends * big)
+        };
+        let mut wrong = Vec::new();
+        for (what, picks, radii, want) in [
+            ("one end", vec![foot(40.0), end(40.0), ridge], vec![2.0, 2.0, h], taken(2.0, 1.0)),
+            ("one radius", vec![ridge, foot(0.0), end(0.0)], vec![h; 3], taken(h, 1.0)),
+            ("both ends", vec![foot(40.0), end(40.0), ridge, end(0.0), foot(0.0)], vec![2.0, 2.0, h, 2.0, 2.0], taken(2.0, 2.0)),
+        ] {
+            let made = fillet_each_removing(&body, &picks, &radii, FilletTurn::Mitre);
+            wrong.extend(wrongly_rounded(&body, &picks, made, -want).map(|why| format!("{what}: {why}")));
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     /// The rim of a 30 x 22 pocket in a 50 x 42 x 6 plate and its four upright edges, all rounded at
     /// the pocket's depth: each rim edge lies between two of the corners. The uprights fill
     /// `(1 - pi/4) r^2` each over the depth, the rim edges lose as much along what the uprights leave
@@ -10314,6 +10379,19 @@ mod tests {
         };
         assert_eq!(found(3.0), [(upright, 1, false)]);
         assert!(found(2.999).is_empty() && found(3.001).is_empty());
+        // the box's edge at the foot, whose round comes up the upright edge: not told which goes first
+        let (foot, _) = crate::blend_smlib::picked_edges(&block, &[Vec3::new(15.0, 0.0, 0.0)]).unwrap();
+        let used = edges_used_up(&rec, &[(top, 3.0), (upright, 1.0), (foot[0], 1.0)], 2e-6);
+        assert!(used.is_empty(), "{:?}", used.iter().map(|u| u.edge).collect::<Vec<_>>());
+
+        // a plate's edge at the foot of a ridge's end, whose round goes down from it
+        let ridged = plate_with_a_ridge();
+        let rec = Faces::of(&ridged).unwrap();
+        let picks = [Vec3::new(5.0, 7.0, 20.0), Vec3::new(5.0, 6.5, 40.0), Vec3::new(27.0, 6.0, 40.0)];
+        let (edges, _) = crate::blend_smlib::picked_edges(&ridged, &picks).unwrap();
+        let [top, end, foot] = edges[..] else { panic!("{edges:?}") };
+        let used = edges_used_up(&rec, &[(top, 1.0), (end, 2.0), (foot, 2.0)], 2e-6);
+        assert_eq!(used.iter().map(|u| (u.edge, u.beside.clone(), u.top)).collect::<Vec<_>>(), [(end, vec![(top, 1.0)], None)]);
     }
 
     /// A round too large for the chain at a corner of a box rounded before, with no wall standing

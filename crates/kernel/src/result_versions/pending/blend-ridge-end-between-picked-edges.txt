@@ -1,0 +1,1 @@
+blend: a fillet that reduces to fit takes the full radius at a ridge's end exactly as high as that radius, the plate's edge at its foot picked too (#45854)
