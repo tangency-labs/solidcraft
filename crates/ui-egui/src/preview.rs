@@ -1268,6 +1268,15 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
             "solid.sweep" => &["twist", "scale"],
             "solid.rib" | "solid.web" => &["thickness", "depth", "draft"],
             "surface.offset" => &["distance"],
+            // The sheet metal sizes dragged (#37089), a flange's own also for each edge, segment,
+            // further bend and corner ([`FLANGE_LISTS`]). The edges or bend line, where the bend
+            // stands, the side, the rule and the relief shapes are the setup.
+            "sheet.flange" => FLANGE_SIZES,
+            "sheet.hem" => &["length", "gap"],
+            "sheet.jog" => &["offset", "angle", "radius"],
+            "sheet.fold" => &["angle", "radius"],
+            "sheet.path_flange" => &["radius"],
+            "sheet.corner_join" => &["overlap", "gap"],
             // A primitive's sizes dragged (a coil's pitch slider, #34540): each body shows while
             // the next computes. Its placement, axis, section shape, ends and operation are its
             // setup.
@@ -1301,8 +1310,60 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
                 *value = Value::Null;
             }
         }
+        if command == "sheet.flange" {
+            for list in FLANGE_LISTS {
+                if let Some(rows) = params.get_mut(list) {
+                    blank_sizes(rows, fields);
+                }
+            }
+        }
     }
     Some(job_key(&setup, revision, colors))
+}
+
+/// The sizes of a flange that stream ([`stream_key`]), under the names they have on the flange
+/// itself and in the rows of its [`FLANGE_LISTS`].
+const FLANGE_SIZES: &[&str] = &[
+    "distance",
+    "height",
+    "angle",
+    "radius",
+    "offset",
+    "start_setback",
+    "end_setback",
+    "start_extension",
+    "end_extension",
+    "corner_relief",
+    // A segment's ends along its edge, and its relief's size.
+    "from",
+    "to",
+    "width",
+    "depth",
+    // A corner's.
+    "overlap",
+    "gap",
+];
+
+/// A flange's lists whose rows have sizes of their own: its edges (with their segments), its
+/// further bends and its corners.
+const FLANGE_LISTS: [&str; 3] = ["edges", "then", "corners"];
+
+/// Blanks the values named in `sizes` in `value` and everything it holds. The names stay: a row
+/// that gains or loses a size of its own is another setup.
+fn blank_sizes(value: &mut Value, sizes: &[&str]) {
+    match value {
+        Value::Array(rows) => rows.iter_mut().for_each(|row| blank_sizes(row, sizes)),
+        Value::Object(row) => {
+            for (name, value) in row.iter_mut() {
+                if sizes.contains(&name.as_str()) {
+                    *value = Value::Null;
+                } else {
+                    blank_sizes(value, sizes);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The colours the open dialog's preview is drawn in.
