@@ -15,6 +15,7 @@ use crate::SolveApp;
 use crate::history_bar;
 use crate::ui_kit::Item;
 use solidcraft_engine::doc::Document;
+use solidcraft_engine::doc::KeptSeparate;
 use solidcraft_engine::doc::ids::ObjectId;
 use solidcraft_theme::Tokens;
 use std::sync::Arc;
@@ -715,8 +716,8 @@ pub(crate) fn folder_kind_icon(app: &SolveApp, id: ObjectId) -> Option<&'static 
 }
 
 fn construction_plane_icon(plane: &PlaneRef) -> &'static str {
-    // A reversed plane (#30164) shows how it is made.
-    match plane.unreversed().0 {
+    // A reversed (#30164) or attached plane shows how it is made.
+    match plane.support().unreversed().0 {
         PlaneRef::AtAngle { .. } => "plane_angle",
         PlaneRef::Midplane { .. } => "plane_midplane",
         PlaneRef::TwoEdges { .. } => "plane_two_edges",
@@ -745,27 +746,37 @@ fn reveal_once(ui: &egui::Ui, reveal: &mut Option<usize>, holds: bool, rect: Rec
 /// Check what deleting `ids` takes with it or makes fail (off the window thread when that takes a
 /// while, #2678), then delete them or ask first.
 pub(crate) fn delete_features(app: &mut SolveApp, ids: Vec<u64>) {
-    let checks = ids.iter().map(|id| ("timeline.dependents".to_string(), json!({ "feature": id }))).collect();
+    let checks = delete_checks(app, &ids);
     app.check_delete(checks, crate::deferred::AfterCheck::Timeline { features: ids, groups: Vec::new() });
+}
+
+/// The check before `ids` are deleted: all of them at once, so the history after them is built once
+/// and not once for each (#6958).
+fn delete_checks(app: &SolveApp, ids: &[u64]) -> Vec<(String, Value)> {
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    vec![("timeline.dependents".to_string(), crate::delete::checked_as_preferred(app, json!({ "features": ids })))]
 }
 
 /// Delete timeline folders with their features (`contents`, nested folders' included) after the
 /// same check as [`delete_features`] (#7219).
 pub(crate) fn delete_folders(app: &mut SolveApp, groups: Vec<ObjectId>, contents: Vec<u64>) {
-    let checks = contents.iter().map(|id| ("timeline.dependents".to_string(), json!({ "feature": id }))).collect();
+    let checks = delete_checks(app, &contents);
     app.check_delete(checks, crate::deferred::AfterCheck::Timeline { features: contents, groups });
 }
 
-/// [`delete_features`] once each feature's `timeline.dependents` report is in; `groups` are
-/// timeline folders deleted with them.
+/// [`delete_features`] once its `timeline.dependents` report is in; `groups` are timeline folders
+/// deleted with them.
 pub(crate) fn delete_checked_features(app: &mut SolveApp, ids: Vec<u64>, groups: Vec<ObjectId>, reports: &[Value]) {
-    // Each report is about one feature alone, so it names the others being deleted too: those
-    // go anyway and are left out of the confirmation.
+    // The features being deleted go anyway and are left out of the confirmation.
     let deleting: Vec<&str> = ids.iter().filter_map(|id| app.session.doc.feature(*id)).map(|f| f.name.as_str()).collect();
     let mut with = std::collections::BTreeSet::new();
     let mut fail = std::collections::BTreeSet::new();
     let mut canvases = std::collections::BTreeSet::new();
+    let mut unchecked = Vec::new();
     for deps in reports {
+        unchecked.extend(crate::delete::unchecked_to_name(app, deps));
         // (a canvas is no feature: one with a deleted feature's name is still listed)
         canvases.extend(crate::delete::names(deps, "lost_canvases"));
         for (key, output) in [("deleted_with_it", &mut with), ("would_fail", &mut fail)] {
@@ -780,17 +791,50 @@ pub(crate) fn delete_checked_features(app: &mut SolveApp, ids: Vec<u64>, groups:
             );
         }
     }
-    if with.is_empty() && fail.is_empty() && canvases.is_empty() {
-        let _ = app.run_heavy("timeline.delete", delete_params(&ids, &groups));
+    if with.is_empty() && fail.is_empty() && canvases.is_empty() && unchecked.is_empty() {
+        let params = crate::delete::checked_as_preferred(app, delete_params(&ids, &groups));
+        let _ = app.run_heavy("timeline.delete", params);
     } else {
-        app.dialog = Some(crate::dialogs::Dialog::confirm_delete_many(
+        let asked = crate::dialogs::Dialog::confirm_delete_many(
             ids,
             groups,
             with.into_iter().collect(),
             fail.into_iter().collect(),
             canvases.into_iter().collect(),
-        ));
+        );
+        app.dialog = Some(asked.naming_unchecked(unchecked));
     }
+}
+
+/// How many names the Dependents button writes out; the others are counted.
+const DEPENDENTS_NAMED: usize = 8;
+
+/// The Dependents button (INSPECT ▸ HISTORY): name in the status line what uses the features
+/// `ids`, in timeline order (#6549). It reads the graph the 2D Timeline draws its outlines from,
+/// so both give the same answer and nothing is evaluated. Images that take their size from one of
+/// these features come last.
+pub(crate) fn show_dependents(app: &mut SolveApp, ids: &[u64]) {
+    let doc = &app.session.doc;
+    let graph = crate::timeline_2d::deps::DependencyGraph::from_doc(doc);
+    let using: std::collections::BTreeSet<u64> = ids.iter().filter_map(|id| graph.dependents_of(*id)).flatten().copied().collect();
+    let picked: Vec<String> = doc.features.iter().filter(|f| ids.contains(&f.id)).map(|f| crate::i18n::tr_name(&f.name)).collect();
+    let features = doc.features.iter().filter(|f| using.contains(&f.id) && !ids.contains(&f.id)).map(|f| f.name.as_str());
+    let sized_by = |sketch: u64| ids.contains(&sketch) || using.contains(&sketch);
+    let images = doc.canvases.iter().filter(|c| c.anchor.as_ref().is_some_and(|a| sized_by(a.sketch))).map(|c| c.name.as_str());
+    let mut names: Vec<String> = features.chain(images).map(crate::i18n::tr_name).collect();
+    let picked = picked.join(", ");
+    let text = if names.is_empty() {
+        tr!(app, "ui.dependents_none", name = &picked).to_string()
+    } else {
+        let more = names.len().saturating_sub(DEPENDENTS_NAMED);
+        names.truncate(DEPENDENTS_NAMED);
+        let mut list = names.join(", ");
+        if more > 0 {
+            list = format!("{list} {}", tr!(app, "delete.and_more", count = &more.to_string()));
+        }
+        tr!(app, "ui.dependents_used_by", name = &picked, list = &list).to_string()
+    };
+    app.set_localized_status(text, false);
 }
 
 /// `timeline.delete`'s parameters for these features and timeline folders.
@@ -988,6 +1032,9 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
     // One feature's message: not offered for several.
     if !rule.many && feature_message(app, id).is_some() {
         let failed = app.session.model.result(id).is_some_and(|r| r.error.is_some());
+        if failed && solidcraft_engine::cmd::pick_history::inputs(feature).is_some() {
+            v.push(Item::action("ui.pickHistory", tr!(app, "cmd.timeline.inspect_pick"), "inspect").with(json!({ "feature": id })));
+        }
         let label = if failed { "Copy Error Message" } else { "Copy Warning Message" };
         v.push(Item::action("ui.copyMessage", label, "copy").with(json!({ "feature": id })));
     }
@@ -1108,10 +1155,20 @@ pub(crate) fn type_label(kind: solidcraft_engine::doc::DefaultFeatureKind) -> St
     solidcraft_ui_text::tr_label(&words).to_string()
 }
 
+/// Why a join kept pieces that only touch as bodies of their own, and how to join them.
+fn kept_separate_text(kept: KeptSeparate) -> &'static str {
+    match kept {
+        KeptSeparate::AtPoint => tr!("timeline.kept_separate_at_point"),
+        KeptSeparate::Touching => tr!("timeline.kept_separate_touching"),
+        KeptSeparate::AlongLine => tr!("timeline.kept_separate_along_line"),
+        KeptSeparate::AlongEdge => tr!("timeline.kept_separate_along_edge"),
+    }
+}
+
 /// A feature's tooltip in the bottom and the left History: its name and type (`ty`, from
 /// [`type_label`]), its error and warning, then why a rolled-back feature isn't shown, what a body transfer moves, a sketch's
-/// state, the time it took and the edit hint. Both Histories show this one, so the two stay
-/// identical (#14027).
+/// state, why a join left bodies apart, the time it took and the edit hint. Both Histories show
+/// this one, so the two stay identical (#14027).
 pub(crate) fn feature_tooltip(
     name: &str,
     ty: &str,
@@ -1130,6 +1187,10 @@ pub(crate) fn feature_tooltip(
     if let Some(distance) = result.and_then(FeatureResult::hole_start_distance) {
         let distance = format!("{distance:.6}");
         lines.push(solidcraft_ui_text::format("timeline.hole_start_moved", &[("distance", distance.trim_end_matches('0').trim_end_matches('.'))]));
+    }
+    // A join that left bodies apart looks as if it had failed: say why (#39880).
+    if let Some(kept) = result.filter(|_| !rolled).and_then(|r| r.state.kept_separate(r.id)) {
+        lines.push(kept_separate_text(kept).to_string());
     }
     // No time for a feature taken from a design file that keeps none (#33202).
     lines.extend(result.and_then(FeatureResult::time_ms).map(|ms| format!("{ms:.1} ms")));
@@ -1267,11 +1328,14 @@ pub(crate) fn import_warning_status(app: &SolveApp, reply: &Value) -> Option<Str
     let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
     import_status(app, reply).or_else(|| {
         let w = reply.get("warnings").and_then(Value::as_array).filter(|w| !w.is_empty())?;
+        let first = w.first().and_then(Value::as_str).unwrap_or("");
+        // Of many steps to check only the first few are named here; Messages has them all.
+        let short = solidcraft_engine::doc::old_profile_places::PicksToCheck::read(first).map(|picks| picks.short().message());
         Some(tr!(
             language,
             "ui.import_warning_status",
             count = &w.len().to_string(),
-            warning = &language.diagnostic(w.first().and_then(Value::as_str).unwrap_or(""))
+            warning = &language.diagnostic(short.as_deref().unwrap_or(first))
         ))
     })
 }
@@ -2694,6 +2758,28 @@ mod tests {
             let texts: Vec<_> = crate::test_support::text_shapes(&output).map(|t| t.galley.text()).collect();
             assert!(texts.contains(&expected), "left={left}: {texts:?}");
         }
+    }
+
+    /// #39880: the tooltip of a join that left bodies apart says why, in the reader's language. The
+    /// other features and a rolled-back join say nothing of it.
+    #[test]
+    fn a_join_that_only_touches_says_so_in_its_history_tooltip() {
+        crate::i18n::install();
+        let mut s = solidcraft_engine::Session::default();
+        let mut add = |corner: [f64; 3], operation: &str| {
+            let params = json!({"length": 10, "width": 10, "height": 10, "corner": corner, "operation": operation});
+            s.execute("solid.box", &params).unwrap()["feature"].as_u64().unwrap()
+        };
+        let first = add([0.0; 3], "new");
+        let join = add([10.0, 10.0, 0.0], "join");
+        let tip = |id: u64, rolled: bool| super::feature_tooltip("Block", "BoxFeature", s.model.result(id), rolled, None, None).plain();
+        let _english = solidcraft_ui_text::scope("en");
+        let why = "These bodies only touch along an edge, so they were kept as separate bodies. To join them, let the shapes overlap a little.";
+        assert!(tip(join, false).lines().any(|line| line == why), "{}", tip(join, false));
+        assert!(!tip(first, false).contains("only touch") && !tip(join, true).contains("only touch"));
+        let _japanese = solidcraft_ui_text::scope("ja");
+        let translated = solidcraft_ui_text::tr_by_id("timeline.kept_separate_along_edge");
+        assert!(translated != why && tip(join, false).contains(translated), "{}", tip(join, false));
     }
 
     /// #8301: the feature menu's suppress item is drawn from the catalog, so it follows the
@@ -4362,6 +4448,51 @@ mod tests {
     }
 
     #[test]
+    fn closing_pick_history_preserves_the_live_selection_and_undo() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("sketch.create", json!({"plane":"XY","name":"Outline"})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[0,0],[100,0],[100,40],[60,40],[60,70],[0,70]],"closed":true})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("solid.extrude", json!({"sketch":"Outline","distance":15,"operation":"new_body","name":"Plate","body_name":"Bracket"})).unwrap();
+        h.app.run("solid.fillet", json!({"edges":[[100,40,7],[60,40,7],[60,70,7],[0,70,7]],"radius":"5 mm","name":"Corner rounds"})).unwrap();
+        h.app.run("edit.checkpoint", json!({})).unwrap();
+        h.app.run("sketch.edit", json!({"sketch":"Outline"})).unwrap();
+        h.app.run("sketch.delete", json!({"entities":["l2","l3","l4","l5"]})).unwrap();
+        h.app.run("sketch.line", json!({"points":["l1.end",[100,70],"l6.start"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("timeline.rename", json!({"feature":"Plate","name":"Edited plate"})).unwrap();
+        h.frames(3);
+        let id = h.app.session.doc.find_feature("Corner rounds").unwrap().id;
+        h.app.session.selection = vec![solidcraft_engine::Sel::Feature { id }];
+        let item = super::feature_items(&h.app, id).into_iter().find(|i| i.id == "ui.pickHistory").unwrap();
+        let state = |h: &Harness| {
+            let s = &h.app.session;
+            (s.revision, s.selection.clone(), s.undo.len(), s.redo.len(), s.checkpoints().collect::<Vec<_>>())
+        };
+        let before = state(&h);
+        crate::context_menu::run_item(&mut h.app, &item, egui::Pos2::ZERO);
+        h.frames(2);
+        assert!(h.app.pick_history.is_some());
+        crate::test_support::click(&mut h, "dialog:pick_preview");
+        assert!(crate::scenario::handle_at("dialog:pick_history").is_some());
+        assert_eq!(state(&h), before);
+        // A dropdown owns the first Escape. The second closes only the comparison.
+        crate::test_support::click(&mut h, "dialog:Edge");
+        assert!(egui::Popup::is_any_open(&h.ctx));
+        h.step(&json!({"key":"Escape"})).unwrap();
+        h.frames(2);
+        assert!(!egui::Popup::is_any_open(&h.ctx));
+        assert!(h.app.pick_history.is_some());
+        assert!(crate::scenario::rect_of("dialog:pick_history").is_some());
+        assert_eq!(state(&h), before);
+        h.step(&json!({"key":"Escape"})).unwrap();
+        h.frames(2);
+        assert!(h.app.pick_history.is_none());
+        assert_eq!(state(&h), before);
+    }
+
+    #[test]
     fn the_feature_menu_copies_a_warning_message() {
         for left in [false, true] {
             let mut h = two_boxes(left);
@@ -4986,6 +5117,112 @@ mod tests {
             h.app.run("edit.undo", json!({})).unwrap();
             assert_eq!(names(&h), ["First", "Second", "Third"], "left: {left}");
         }
+    }
+
+    /// Several features are checked in one go before they are deleted. With Design's "Check deletes
+    /// only up to the history marker", the features after the marker are left out: the confirmation
+    /// names them, its box stops that note, and what the delete is known to break is still asked
+    /// about (#6958).
+    #[test]
+    fn a_delete_in_a_rolled_back_history_can_leave_the_later_features_unchecked() {
+        let mut h = three_boxes(true);
+        h.app
+            .run(
+                "solid.box",
+                json!({"length": 30, "width": 30, "height": 5, "corner": [200, 0, 0], "operation": "new", "name": "Plate", "body_name": "Plate"}),
+            )
+            .unwrap();
+        for (name, x) in [("Early", 200), ("Late", 230)] {
+            h.app.run("solid.fillet", json!({"edges": [[x, 0, 2.5]], "radius": 2, "body": "Plate", "name": name})).unwrap();
+        }
+        let id = |h: &Harness, name: &str| h.app.session.doc.find_feature(name).unwrap().id;
+        let (first, second, plate) = (id(&h, "First"), id(&h, "Second"), id(&h, "Plate"));
+        assert_eq!(super::delete_checks(&h.app, &[first, second]).len(), 1, "one check for both");
+        h.app.run("timeline.roll_to", json!({"position": 5})).unwrap();
+        h.settle();
+        let asked = |h: &Harness| match h.app.dialog.as_ref().map(|dialog| &dialog.kind) {
+            Some(crate::dialogs::Kind::ConfirmDelete { fail, unchecked, .. }) => Some((fail.clone(), unchecked.clone())),
+            _ => None,
+        };
+        let list = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+        // As before: the whole history is checked.
+        assert!(!h.app.preferences.delete_check_to_marker);
+        super::delete_features(&mut h.app, vec![plate]);
+        h.settle();
+        assert_eq!(asked(&h), Some((list(&["Early", "Late"]), Vec::new())));
+        h.app.dialog = None;
+        h.app.preferences.delete_check_to_marker = true;
+        super::delete_features(&mut h.app, vec![plate]);
+        h.settle();
+        assert_eq!(asked(&h), Some((list(&["Early"]), list(&["Late"]))));
+        h.app.dialog = None;
+        // Nothing is known to go or fail with these: only the note asks.
+        super::delete_features(&mut h.app, vec![first, second]);
+        h.settle();
+        assert_eq!(asked(&h), Some((Vec::new(), list(&["Late"]))));
+        h.frames(3);
+        let again = crate::scenario::handle_at("sketch_palette:toggle:delete_unchecked_again").expect("the box under the note");
+        h.call("ui.click", json!({"x": again.x, "y": again.y}));
+        assert!(!h.app.preferences.delete_names_unchecked);
+        assert!(h.app.session.doc.feature(first).is_some(), "ticking the box deletes nothing");
+        h.app.dialog = None;
+        super::delete_features(&mut h.app, vec![plate]);
+        h.settle();
+        assert_eq!(asked(&h), Some((list(&["Early"]), Vec::new())), "a known failure is still asked about");
+        h.app.dialog = None;
+        super::delete_features(&mut h.app, vec![first, second]);
+        h.settle();
+        assert_eq!(asked(&h), None, "deleted without a question");
+        assert!(h.app.session.doc.feature(first).is_none() && h.app.session.doc.feature(second).is_none());
+    }
+
+    /// The Delete key's confirmation for a selection has the same note, and its box stops it there
+    /// too: a later question about a known failure comes without the note (#6958).
+    #[test]
+    fn the_note_stopped_in_a_selections_delete_stays_away() {
+        const AGAIN: &str = "sketch_palette:toggle:delete_unchecked_again";
+        let mut h = three_boxes(true);
+        h.app
+            .run(
+                "solid.box",
+                json!({"length": 30, "width": 30, "height": 5, "corner": [200, 0, 0], "operation": "new", "name": "Plate", "body_name": "Plate"}),
+            )
+            .unwrap();
+        for (name, x) in [("Early", 200), ("Late", 230)] {
+            h.app.run("solid.fillet", json!({"edges": [[x, 0, 2.5]], "radius": 2, "body": "Plate", "name": name})).unwrap();
+        }
+        let id = |h: &Harness, name: &str| h.app.session.doc.find_feature(name).unwrap().id;
+        let (first, plate) = (id(&h, "First"), id(&h, "Plate"));
+        h.app.run("timeline.roll_to", json!({"position": 5})).unwrap();
+        h.settle();
+        h.app.preferences.delete_check_to_marker = true;
+        let delete = |h: &mut Harness, feature: u64| {
+            h.app.run("select.set", json!({"items": [{"type": "feature", "id": feature}]})).unwrap();
+            crate::delete::delete_selection(&mut h.app);
+            h.settle();
+            h.frames(3);
+        };
+        delete(&mut h, plate);
+        let asked = h.app.menu.confirm.as_ref().expect("asks about the known failure");
+        assert_eq!(asked.unchecked, ["Late"]);
+        crate::test_support::click(&mut h, AGAIN);
+        assert!(!h.app.preferences.delete_names_unchecked);
+        assert!(crate::scenario::handle_at(AGAIN).is_some(), "the note stays while this question is open");
+        crate::delete::confirm(&mut h.app, false);
+        h.frames(3);
+        assert!(h.app.session.doc.feature(plate).is_some(), "cancelled");
+
+        delete(&mut h, plate);
+        let asked = h.app.menu.confirm.as_ref().expect("a known failure is still asked about");
+        assert_eq!(crate::delete::names(&asked.report, "would_fail"), ["Early"]);
+        assert!(asked.unchecked.is_empty());
+        assert!(crate::scenario::handle_at(AGAIN).is_none(), "the note stays away");
+        crate::delete::confirm(&mut h.app, false);
+        h.frames(3);
+
+        delete(&mut h, first);
+        assert!(h.app.menu.confirm.is_none(), "only the note would have asked");
+        assert!(h.app.session.doc.feature(first).is_none());
     }
 
     /// With the timeline showing one component's features, the entry counts and deletes that

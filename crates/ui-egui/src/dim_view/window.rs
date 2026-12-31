@@ -135,7 +135,7 @@ pub(super) fn parameter_rows(doc: &solidcraft_engine::doc::Document, own: &str, 
 /// A row's typed value as its parameter keeps it: a bare number (`8`) in the parameter's own unit
 /// (`8 mm`, `30 deg`), since `parameters.change` stores a user parameter's expression as given;
 /// a unitless parameter's number, an explicit unit and an expression as typed.
-fn in_unit(text: &str, unit: &str) -> String {
+pub(crate) fn in_unit(text: &str, unit: &str) -> String {
     let unit = unit.trim();
     if solidcraft_engine::doc::expr::is_bare_number(text) && unit_info(unit).is_some_and(|(kind, _)| kind != Kind::Unitless) {
         format!("{text} {unit}")
@@ -439,7 +439,7 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                     by += ui.input(|i| crate::value_step::key_tenths(i, fine)) as f64 / 10.0;
                 }
                 let wheel = id.with("dimwin_wheel");
-                // The dimension window also steps independently of the general stepping switch.
+                // The dimension window also steps while the wheel setting is off.
                 let wheel_over = if crate::value_step::focused_only(ctx) {
                     crate::value_step::note_wheel_target(ctx, r.id, r.rect);
                     r.has_focus() && r.hovered()
