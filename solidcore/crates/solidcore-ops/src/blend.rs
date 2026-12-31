@@ -12392,6 +12392,19 @@ fn blend_on_body_inner(
     if order.is_some() && back.iter().any(|(v, _)| !b.vertex_list().contains(v)) {
         return Ok(Err(Error::Argument));
     }
+    // Only where these rounds can be cut together from the original instead
+    // ([`RunOutPlan::OverlappingRounds`]) does an inside-out result need finding here; every
+    // other caller measures the solid it is handed, as before.
+    let cut_together = kind == Blend::Round
+        && picked.len() > 1
+        && back.is_empty()
+        && corners == Corners::Filled
+        && !has_swept
+        && or_nothing(solidcore::blend::run_out::plan_overlapping_rounds(
+            k, b, &picked, each,
+        ))?
+        .flatten()
+        .is_some();
     let contract = options.contract;
     let expect = match expect_override {
         Some(e) => e,
@@ -13016,7 +13029,7 @@ fn blend_on_body_inner(
                 *b = made;
                 spread_dropped(&first_picks, &places, &mut dropped);
                 // overflow_first has already checked the chosen attempt's full solid.
-                let made = if kind == Blend::Round && picked.len() > 1 && turned_inside_out(k, b)? {
+                let made = if cut_together && turned_inside_out(k, b)? {
                     Err(Error::NoRoom)
                 } else {
                     Ok(())
@@ -13111,9 +13124,7 @@ fn blend_on_body_inner(
     };
     if corners == Corners::Filled {
         let finished = match done(k, b, expect, contract)? {
-            Ok(()) if kind == Blend::Round && picked.len() > 1 && turned_inside_out(k, b)? => {
-                Err(Error::NoRoom)
-            }
+            Ok(()) if cut_together && turned_inside_out(k, b)? => Err(Error::NoRoom),
             other => other,
         };
         return Ok(finished.map(|()| Blended {
@@ -13608,7 +13619,6 @@ impl Drop for EntryChecked {
     }
 }
 
-/// The result contract on the body in place ([`finish_under`]).
 /// Whether a closed solid blend result encloses non-positive volume (turned inside out).
 fn turned_inside_out(k: &mut Kernel, b: &mut Brep) -> solidcore::Result<bool> {
     if !is_manifold_solid(b)? {
@@ -13629,6 +13639,7 @@ fn turned_inside_out(k: &mut Kernel, b: &mut Brep) -> solidcore::Result<bool> {
     }
 }
 
+/// The result contract on the body in place ([`finish_under`]).
 fn done(
     k: &mut Kernel,
     b: &mut Brep,
