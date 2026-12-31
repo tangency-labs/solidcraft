@@ -42,6 +42,7 @@ use super::ball_regular::{ball_section_at, ball_section_from, ops_of, set_ball_r
 use super::fit_size::{circle_of, support_of, Support};
 use super::trim_at_creases::curve_plane_crossings;
 use super::{FilletObject, FilletSession, PastWalls, SessionObjects, SolverObject};
+use crate::blend::carried_face::NO_LEDGE;
 use crate::blend::contact_crossings::{END_CLEARANCE, END_STUB};
 use crate::blend::edge_support::{
     edge_pipe_between, held_by_edge, outward_normal_near, EdgeSupport, FanParameter, FanReach,
@@ -1920,7 +1921,8 @@ fn rails_wholly_past(
     // Neither sharp edge need carry the ball while the other contact stays on its face:
     // both contacts can lie past their faces until the ball rests on both edges together.
     // Try those pairs before leaving both sides unrolled. The same fan and section checks
-    // apply, including the tangency margin for a ball carried on two edges.
+    // apply, including the tangency margin for a ball carried on two edges, but for a round along
+    // a lone edge that is only a hair past one of its faces ([`carried_rolled`]).
     if rims_together && out.iter().all(Option::is_none) && sides.wholly_off.iter().all(|off| *off) {
         let [first, second] = &sides.candidates;
         for &a in first.iter().filter(|r| r.onto_edge) {
@@ -3216,7 +3218,7 @@ fn carried_rolled(
     // tolerance, as before #41649, but on a flat ledge about a coaxial wall: rolled onto that
     // ledge's sharp rim, a post's foot round too large for it is refused naming the size the
     // post's top allows. A ball rolled onto two edges at once keeps the tangency tolerance, as
-    // before.
+    // before, but for the one a hair past a face below.
     // Nor where the edge ends at an end of the round's own edge ([`ends_at_own_end`]): there the
     // face between the two runs out to nothing, and the round before it on the chain, whose ball is
     // still on that face, does not roll with it (#43614: the foot of a plate's slope that thins out
@@ -3226,6 +3228,16 @@ fn carried_rolled(
     // that face, so it is on the edge however little it is past it. A margin there refused a ball
     // only just too large for the wall, and the caller then built the round on the wall carried on,
     // up to a ledge beside its edge.
+    // A round along a lone edge that rests on the sharp ends of both its faces takes that rule at
+    // both edges only where it is a hair too large for one of the faces
+    // (tangency-labs/solidcraft#44976): where, at every section, the ball on that face's end dips
+    // no further than [`NO_LEDGE`] past the face's plane, the ledge that counts as none where the
+    // face is carried on instead (#43591). That face then holds the ball as well as its end does,
+    // so the round is the one along a lone edge that rolls onto the other face's end alone, and a
+    // margin at either face refused it, though nothing else builds it without a ledge: an L's
+    // inside corner with one leg 0.001 short of the radius and the other 0.14 short. A ball
+    // further past both faces keeps the tangency tolerance at both ends of each fan, as before: an
+    // inside corner 1.57 degrees past both its faces stays refused.
     let one_edge = rollovers.iter().flatten().count() == 1;
     let onto_one_edge = rollovers.iter().flatten().filter(|r| r.onto_edge).count() == 1;
     let past_its_face = match sides.look {
@@ -3237,7 +3249,8 @@ fn carried_rolled(
     let edge_only = sides.look == LookFor::EdgeOnly;
     let ledge =
         one_edge && !edge_only && slight && rolls_off_coaxial_ledge(target, inputs, &rollovers)?;
-    let off_its_face = one_edge && (edge_only || ledge);
+    let both_edges = edge_only && rollovers.iter().flatten().filter(|r| r.onto_edge).count() == 2;
+    let off_its_face = (one_edge && (edge_only || ledge)) || both_edges;
     let slight = slight
         && one_edge
         && !edge_only
@@ -3250,6 +3263,9 @@ fn carried_rolled(
         inputs.tangency
     };
     let last = rolled.len().saturating_sub(1);
+    // of a ball on both edges: whether it has lain within both fans' margins so far, whether each
+    // edge has held it by the one-edge rule, and of which face it has been a hair past throughout
+    let (mut pair_within, mut pair_on_edges, mut pair_hair) = (true, true, [true; 2]);
     for (index, section) in rolled.iter().enumerate() {
         for (rail, rollover) in rollovers.iter().enumerate() {
             let Some(rollover) = rollover else {
@@ -3333,8 +3349,19 @@ fn carried_rolled(
                         } else {
                             (n1, n0)
                         };
-                        in_fan(centre - contact, off, beyond, [0.0, fan_margin])?
-                            && held_by_edge(centre, contact, off, beyond, tolerance)?
+                        let to = centre - contact;
+                        let on_edge = in_fan(to, off, beyond, [0.0, fan_margin])?
+                            && held_by_edge(centre, contact, off, beyond, tolerance)?;
+                        if both_edges {
+                            pair_within &= in_fan(to, n0, n1, [fan_margin; 2])?;
+                            pair_on_edges &= on_edge;
+                            if let Some(hair) = pair_hair.get_mut(rail) {
+                                *hair &= to.length() - to.dot(off) <= NO_LEDGE;
+                            }
+                            pair_within || pair_on_edges
+                        } else {
+                            on_edge
+                        }
                     }
                     None => in_fan(centre - contact, n0, n1, [fan_margin; 2])?,
                 };
@@ -3352,6 +3379,9 @@ fn carried_rolled(
                 return Ok(false);
             }
         }
+    }
+    if both_edges && !pair_within && !(pair_on_edges && pair_hair.contains(&true)) {
+        return Ok(false);
     }
     // the face beyond's offset by the ball, proved not to fold over the whole face
     let Some(first) = rolled.first() else {

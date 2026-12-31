@@ -6315,6 +6315,65 @@ mod tests {
         }
     }
 
+    /// The L of #44976: the outline (0, 0) (15 + a, 0) (15 + a, 15) (15, 15) (15, 15 + b) (0, 15 + b),
+    /// 20 high, with the inside edge at (15, 15) rounded at 10.
+    fn l_corner_rounded(a: f64, b: f64) -> (Body, Result<Body>) {
+        let outline = [(0.0, 0.0), (15.0 + a, 0.0), (15.0 + a, 15.0), (15.0, 15.0), (15.0, 15.0 + b), (0.0, 15.0 + b)];
+        let outline: Vec<Vec2> = outline.iter().map(|p| Vec2::new(p.0, p.1)).collect();
+        let body =
+            crate::build::extrude(&Plane::XY, &[Region2 { outer: Loop2::polygon(&outline), holes: vec![] }], 0.0, 20.0).unwrap().pop().unwrap();
+        let rounded = fillet_removing(&body, &[Vec3::new(15.0, 15.0, 10.0)], 10.0, FilletTurn::Mitre).map(|(out, _)| out);
+        (body, rounded)
+    }
+
+    /// #44976: a round of 10 in the inside corner of an L whose legs are both shorter than 10, one of
+    /// them by a hair, rests on the outer edges of both legs. A hair: the ball on both edges dips no
+    /// more than 1e-7 mm past that leg's face (2e-11 for the 9.999 leg beside the 9.86 one, 5e-8 for
+    /// a 9.999 leg beside a 9.99 or a 9.999 one), the ledge that counts as none since #43591. The
+    /// volumes are by hand: the L, plus the triangle of the corner and the two edges less the ball's
+    /// segment over it. 0.77.0 built the first two so (with the 9.999 leg carried on, 4e-9 mm³ off),
+    /// 0.78.0 left a ledge of 0.001 mm on them, and they were refused after that; the last two came
+    /// out 1e-5 mm³ too large, with a leg carried on. Both legs' faces are gone: one face fewer than
+    /// the L has, so nothing is left beside the round, however narrow.
+    ///
+    /// Further past both faces the round is refused, as before and as in 0.77.0: 0.8 degrees with
+    /// legs of 9.86 (the ball dips 0.001 mm past each face), 2.8 degrees with legs of 9.5.
+    #[test]
+    fn a_round_a_hair_larger_than_one_leg_of_an_l_and_larger_than_the_other_rests_on_both_their_outer_edges() {
+        let rows = [
+            (9.999, 9.86, 10_886.709_493_037_148),
+            (9.86, 9.999, 10_886.709_493_054_954),
+            (9.99, 9.999, 10_925.902_663_981_698),
+            (9.999, 9.999, 10_928.603_653_208_891),
+        ];
+        for (a, b, want) in rows {
+            let (body, rounded) = l_corner_rounded(a, b);
+            let out = rounded.unwrap_or_else(|e| panic!("legs {a} and {b}: {e}"));
+            let got = crate::measure(&out).unwrap().volume;
+            assert!((got - want).abs() < 1e-6, "legs {a} and {b}: {got}, want {want}");
+            assert_eq!(out.face_count(), body.face_count() - 1, "legs {a} and {b}: a face is left beside the round");
+            assert!(out.validity().is_empty(), "legs {a} and {b}: {:?}", out.validity());
+        }
+        for (a, b) in [(9.5, 9.5), (9.86, 9.86)] {
+            match l_corner_rounded(a, b).1 {
+                Err(KernelError::TooLarge(_)) => {}
+                other => panic!("legs {a} and {b}: expected TooLarge, got {:?}", other.map(|out| crate::measure(&out).unwrap().volume)),
+            }
+        }
+    }
+
+    /// Beside #44976: where one leg of the L is as long as the round or longer, the ball rests on
+    /// the shorter leg's outer edge and on the longer leg's face, as since #43347. By hand.
+    #[test]
+    fn a_round_larger_than_one_leg_of_an_l_still_rests_on_that_leg_s_edge_alone() {
+        for (a, b, want) in [(9.99, 10.0, 10_926.202_673_871_52), (9.999, 10.5, 11_078.903_663_205_77)] {
+            let (_, rounded) = l_corner_rounded(a, b);
+            let out = rounded.unwrap_or_else(|e| panic!("legs {a} and {b}: {e}"));
+            let got = crate::measure(&out).unwrap().volume;
+            assert!((got - want).abs() < 1e-6, "legs {a} and {b}: {got}, want {want}");
+        }
+    }
+
     /// The section of [`walled_plate`]'s round of radius `r` whose ball touches the wall and the
     /// top's sharp end at (30, 10): its centre `C = E + s u + r n` (E the edge, u up the wall, n
     /// off it into the wedge) with `|C - (30, 10)| = r`; the section is the quad of the edge, the

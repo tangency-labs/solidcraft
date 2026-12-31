@@ -2010,6 +2010,38 @@ fn c2_edge_end_section(
     let on_edge = st.edge_curve.evaluate_point(cx.k, end_param)?;
     let pnt = pnt - tangent * ((pnt - on_edge).dot(tangent) / tangent.length_squared());
     let mut end_tsect = TsectPnt::new();
+    // Not upstream (tangency-labs/solidcraft#44976): a ball on two edges at once. The guess
+    // above is taken on the first rail's side alone (its face's parameters, read on its edge's
+    // pipe), so the section was found or not by which of the two edges came first: legs of
+    // 9.999 and 9.86 built, 9.86 and 9.999 had no trace point. Both pipes are seeded as the
+    // sections of the edge are (`ball_regular::seed_guesses`): each towards the centre of the
+    // ball before it rolled, one rule for both rails.
+    //
+    // An ordinary error of that seed's guesses or of its solve is no section at this end, as
+    // one of the solve below is ([`seed_section_error`]): the trace starts from the other end.
+    if !on_extended {
+        let found = match two_edge_end_section(
+            ops,
+            cx,
+            st,
+            on_edge,
+            tangent,
+            [&domain1, &domain2],
+            &mut end_tsect,
+        ) {
+            Ok(found) => found,
+            Err(e) => return seed_section_error(e),
+        };
+        match found {
+            Some(true) => {
+                end_tsect.curve_parameter = -BIG_DOUBLE;
+                return Ok(Some(st.store.alloc(end_tsect)));
+            }
+            Some(false) => return Ok(None),
+            // not a ball on two edges: the guess above
+            None => {}
+        }
+    }
     match super::p3::find_fillet_tsect_pnt_in(
         ops,
         cx.k,
@@ -2026,7 +2058,7 @@ fn c2_edge_end_section(
         // A seed of a trace with no point is a section on the faces themselves: where the
         // edge's end has none there (the ball has left a face before it), the trace starts
         // from the other end's and is extended to it
-        Err(e) if !on_extended && !e.is_unported_or_cancelled() => return Ok(None),
+        Err(e) if !on_extended => return seed_section_error(e),
         // Not the fork's (#2406): at an End at a smooth vertex past a tangent edge of
         // a face of the edge the ball may have left that face before the edge's end,
         // its section there not on these faces: the trace goes on without it, out to
@@ -2042,6 +2074,85 @@ fn c2_edge_end_section(
     }
     end_tsect.curve_parameter = -BIG_DOUBLE;
     Ok(Some(st.store.alloc(end_tsect)))
+}
+
+/// What an error of the section at an edge's end means for a seed of a trace with no point
+/// ([`c2_edge_end_section`] on the faces' own surfaces): `Ok(None)`, no section at this end,
+/// for an ordinary error, so that the other end is still tried; the error itself where it is
+/// one every fallback passes on ([`SolidError::is_unported_or_cancelled`]: an unported step,
+/// a cancellation, a spent budget).
+///
+/// # Errors
+///
+/// `error`, where it is unported or cancelled.
+fn seed_section_error<T>(error: SolidError) -> Result<Option<T>> {
+    if error.is_unported_or_cancelled() {
+        Err(error)
+    } else {
+        Ok(None)
+    }
+}
+
+/// Not upstream (tangency-labs/solidcraft#44976): [`c2_edge_end_section`]'s section for a
+/// ball on two edges at once, in the plane through `on_edge` with normal `tangent`, solved
+/// into `end_tsect` on `domains` from both pipes' seeds towards the centre of the ball before
+/// it rolled. `None` where the ball is not on two edges (no such centres); else whether the
+/// section was found, `Some(false)` also where a pipe has no seed.
+///
+/// # Errors
+///
+/// Those of the centres, the seeds and the solve; the caller reads them with
+/// [`seed_section_error`].
+fn two_edge_end_section(
+    ops: &mut dyn FilletSolverOps,
+    cx: &mut Cx<'_>,
+    st: &CalcState,
+    on_edge: Point3,
+    tangent: Vec3,
+    domains: [&Extent2d; 2],
+    end_tsect: &mut TsectPnt,
+) -> Result<Option<bool>> {
+    let bases = [st.base_surfaces[0].clone(), st.base_surfaces[1].clone()];
+    let centres = crate::blend::fillet_executive::session::ball_regular::unrolled_centres(
+        cx.k,
+        cx.target,
+        ops.solver(),
+        &bases,
+        on_edge,
+    )?;
+    let Some(centres) = centres else {
+        return Ok(None);
+    };
+    let mut guesses = [None; 2];
+    for ((guess, base), rolled) in guesses
+        .iter_mut()
+        .zip(&bases)
+        .zip(ops.solver().rolled_edges)
+    {
+        *guess = crate::blend::fillet_standard_solver::p2::edge_support_guess_towards(
+            cx.k,
+            base,
+            rolled.map(|rolled| rolled.fan),
+            on_edge,
+            centres,
+        )?;
+    }
+    let [Some(g0), Some(g1)] = guesses else {
+        return Ok(Some(false));
+    };
+    let [domain1, domain2] = domains;
+    let found = ops.point_on_plane_solve(
+        cx.k,
+        Some(&mut *cx.target),
+        on_edge,
+        tangent,
+        domain1,
+        domain2,
+        g0,
+        g1,
+        end_tsect,
+    )?;
+    Ok(Some(found))
 }
 
 /// Not the fork's (#2406): whether the corner at the edge's end (`at_end`, else its start)
@@ -6183,6 +6294,186 @@ mod c7_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::blend::edge_support::FanParameter;
+    use crate::blend::fillet_custom_solver::SurfaceId;
+    use crate::blend::fillet_solver::p1::{OffsetSurfaceSlot, RolledEdge};
+    use crate::primitive::api_primitives::create_box;
+    use crate::topology::FaceId;
+
+    /// A solver whose `PointOnPlaneSolve` is scripted: the first call fails, with a
+    /// cancellation where `cancelled` and with an ordinary solver failure otherwise, and every
+    /// later call finds a section. `calls` counts them.
+    struct EndSeedOps {
+        solver: FilletSolver,
+        cancelled: bool,
+        calls: usize,
+    }
+
+    impl FilletSolverOps for EndSeedOps {
+        fn solver(&self) -> &FilletSolver {
+            &self.solver
+        }
+        fn solver_mut(&mut self) -> &mut FilletSolver {
+            &mut self.solver
+        }
+        fn point_on_plane_solve(
+            &mut self,
+            _k: &Kernel,
+            _brep: Option<&mut Brep>,
+            _plane_origin: Point3,
+            _plane_normal: Vec3,
+            _uv_domain1: &Extent2d,
+            _uv_domain2: &Extent2d,
+            _uv1: Point2,
+            _uv2: Point2,
+            _point: &mut TsectPnt,
+        ) -> Result<bool> {
+            self.calls += 1;
+            if self.calls > 1 {
+                return Ok(true);
+            }
+            if self.cancelled {
+                Err(SolidError::cancelled("end section"))
+            } else {
+                Err(fail(SolverFailure::NoSingleCurveFoot { count: 0 }))
+            }
+        }
+    }
+
+    /// The support of a rail that left `face` for an edge, as far as the end's seed reads it:
+    /// an offset surface (here over the face's own surface, not over an edge's pipe).
+    fn end_seed_support(k: &Kernel, target: &Brep, face: FaceId) -> Surface {
+        let own = target.face(face).unwrap().surface.clone().unwrap();
+        Surface::from(
+            crate::surface::offset_surface::OffsetSurface::new(k, 0.5, own, false, 0).unwrap(),
+        )
+    }
+
+    /// A box, a solver on its first edge marked as resting on two edges (both rails rolled,
+    /// both supports offset surfaces, both ends extended) and the setup state of that edge
+    /// with no trace point.
+    fn two_edge_end(k: &mut Kernel, cancelled: bool) -> (Brep, EndSeedOps, CalcState) {
+        let target = create_box(k, Point3::new(0.0, 0.0, 0.0), 10.0, 20.0, 30.0).unwrap();
+        let edge = *target.edge_list().first().unwrap();
+        // one use of the edge on each of its two faces
+        let mut sides: Vec<(EdgeuseId, FaceId)> = Vec::new();
+        for &edgeuse in &target.edge(edge).unwrap().edgeuses {
+            if let Some(face) = eu::face(&target, edgeuse).unwrap() {
+                if sides.iter().all(|&(_, other)| other != face) {
+                    sides.push((edgeuse, face));
+                }
+            }
+        }
+        let [(use0, face0), (use1, face1)] = <[(EdgeuseId, FaceId); 2]>::try_from(sides).unwrap();
+        let support0 = end_seed_support(k, &target, face0);
+        let support1 = end_seed_support(k, &target, face1);
+        let mut solver = FilletSolver::new(1.0e-5, 0.01, 0.01);
+        solver.edgeuses = [Some(use0), Some(use1)];
+        solver
+            .set_surface(
+                0,
+                Some(OffsetSurfaceSlot {
+                    key: 0,
+                    surface: OffsetSurface::new(k, 0.5, support0.clone(), SurfaceId::Free(0), 0)
+                        .unwrap(),
+                }),
+            )
+            .unwrap();
+        solver
+            .set_surface(
+                1,
+                Some(OffsetSurfaceSlot {
+                    key: 1,
+                    surface: OffsetSurface::new(k, 0.5, support1.clone(), SurfaceId::Free(1), 0)
+                        .unwrap(),
+                }),
+            )
+            .unwrap();
+        let rolled = RolledEdge {
+            edge,
+            fan: FanParameter::U,
+        };
+        solver.rolled_edges = [Some(rolled), Some(rolled)];
+        solver.extend_before = true;
+        solver.extend_after = true;
+        let curve = target.edge(edge).unwrap().curve.clone().unwrap();
+        let ivl = target.edge(edge).unwrap().interval;
+        let st = CalcState::new(
+            curve,
+            ivl,
+            [Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0)],
+            [Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0)],
+            [support0, support1],
+            FilletGeomId(0),
+            false,
+        );
+        let ops = EndSeedOps {
+            solver,
+            cancelled,
+            calls: 0,
+        };
+        (target, ops, st)
+    }
+
+    /// #44976: the two-edge seed's solve failing with an ordinary error at the edge's start is
+    /// no section there, and the trace still takes the section of the edge's end.
+    #[test]
+    fn an_ordinary_error_of_the_two_edge_end_seed_leaves_the_other_end_its_section() {
+        let mut k = Kernel::default();
+        let (mut target, mut ops, mut st) = two_edge_end(&mut k, false);
+        let mut fillets = FilletBrep::new();
+        let mut cx = Cx {
+            k: &k,
+            target: &mut target,
+            fillets: &mut fillets,
+            solvers: GeometrySolvers::Indexed(&[]),
+            error_info: None,
+        };
+        c2_trace_to_edge_ends(&mut ops, &mut cx, &mut st).unwrap();
+        // both ends reached the two-edge solve: the start's failed, the end's is the point
+        assert_eq!(ops.calls, 2);
+        assert_eq!(st.tsect_pnts.len(), 1);
+        // the same at the edge's end, asked for alone
+        ops.calls = 0;
+        let none = c2_edge_end_section(&mut ops, &mut cx, &mut st, 1, false).unwrap();
+        assert_eq!(none, None);
+        assert_eq!(ops.calls, 1);
+        assert_eq!(st.tsect_pnts.len(), 1);
+    }
+
+    /// #44976: a cancellation in the two-edge seed's solve leaves as it is, the other end not
+    /// tried.
+    #[test]
+    fn a_cancelled_two_edge_end_seed_is_passed_on() {
+        let mut k = Kernel::default();
+        let (mut target, mut ops, mut st) = two_edge_end(&mut k, true);
+        let mut fillets = FilletBrep::new();
+        let mut cx = Cx {
+            k: &k,
+            target: &mut target,
+            fillets: &mut fillets,
+            solvers: GeometrySolvers::Indexed(&[]),
+            error_info: None,
+        };
+        let err = c2_trace_to_edge_ends(&mut ops, &mut cx, &mut st).unwrap_err();
+        assert!(matches!(err, SolidError::Cancelled { .. }), "{err:?}");
+        assert_eq!(ops.calls, 1);
+        assert!(st.tsect_pnts.is_empty());
+    }
+
+    #[test]
+    fn seed_section_error_keeps_going_on_ordinary_errors_only() {
+        // an ordinary error at a seed's end: no section there, the other end is tried
+        let none: Result<Option<TsRef>> = seed_section_error(invalid("no section"));
+        assert_eq!(none.unwrap(), None);
+        let none: Result<Option<TsRef>> =
+            seed_section_error(fail(SolverFailure::NoSingleCurveFoot { count: 0 }));
+        assert_eq!(none.unwrap(), None);
+        // a cancellation leaves as it is
+        let err = seed_section_error::<TsRef>(SolidError::cancelled("end section")).unwrap_err();
+        assert!(matches!(err, SolidError::Cancelled { .. }), "{err:?}");
+        assert!(err.is_unported_or_cancelled());
+    }
 
     #[test]
     fn store_handles_write_back_to_their_storage() {
