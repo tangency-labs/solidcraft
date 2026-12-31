@@ -3790,7 +3790,6 @@
   "sketch_text.formula": "Comeza con = para construír as palabras a partir de parámetros: ='W' + number(Width)",
   "sketch_text.italic": "Cursiva",
   "sketch_text.loading_fonts": "Buscando os tipos de letra instalados…",
-  "sketch_text.no_bold": "O tipo de letra integrado non ten versión en negra: escolle un tipo de letra instalado",
   "sketch_text.on_path": "O texto segue a súa traxectoria: a curva colócao",
   "sketch_text.path_clear": "Separar o texto da súa curva",
   "sketch_text.path_hint": "Unha curva do bosquexo que segue o texto: fai clic aquí e despois na curva",

@@ -1012,6 +1012,15 @@ fn a_fillet_rounds_an_arc_and_conic_corner_and_both_corners_of_one_conic() {
     let f = run(&mut s, "sketch.fillet", json!({"a": arc, "b": c, "radius": 1}));
     check_round(&s, &before, &curves(&f)[0], [&arc, &c], 1.0);
 
+    // Cutting back the arc would shorten a separate line held equal to it.
+    run(&mut s, "edit.undo", json!({}));
+    let line = curves(&run(&mut s, "sketch.line", json!({"points": [[0, 25], [14, 25]], "infer": false})))[0].clone();
+    run(&mut s, "sketch.constraint.equal", json!({"a": arc, "b": line}));
+    let before = sk(&s);
+    let e = s.execute("sketch.fillet", &json!({"a": arc, "b": c, "radius": 1})).unwrap_err().to_string();
+    assert!(e.contains("measures how far"), "{e}");
+    assert_eq!(sk(&s), before);
+
     let mut s = new_sketch();
     let a = curves(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "connect": false})))[0].clone();
     let c = curves(&run(&mut s, "sketch.conic", json!({"start": format!("{a}.end"), "apex": [20, 5], "end": [20, 10], "rho": 0.5})))[0].clone();
@@ -2016,6 +2025,30 @@ fn a_fillet_by_point_names_the_projected_line_it_left_out() {
     assert_eq!(curves(&f).len(), 1, "{f}");
 }
 
+/// A text is made again from its words at every solve: a fillet or a chamfer of two of its lines
+/// reported success, the sharp corner came back and the new arc or line lay beside it.
+#[test]
+fn a_fillet_or_chamfer_of_text_lines_is_refused_until_break_link() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.text", json!({"text": "L", "at": [6, 11], "height": 10}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 5]], "ids": ["drawn"]}));
+    let before = sk(&s);
+    let text: Vec<String> = before.curves.iter().filter(|c| c.link.is_some()).map(|c| c.id.clone()).collect();
+    for (cmd, p) in [
+        ("sketch.fillet", json!({"a": text[0], "b": text[1], "radius": 0.3})),
+        ("sketch.fillet", json!({"a": "drawn", "b": text[0], "radius": 0.3})),
+        ("sketch.chamfer.equal_distance", json!({"a": text[0], "b": text[1], "distance": 0.3})),
+    ] {
+        let e = s.execute(cmd, &p).unwrap_err().to_string();
+        assert!(e.contains("is text from a link: use Break Link on it first"), "{cmd}: {e}");
+        assert_eq!(sk(&s).curves.len(), before.curves.len(), "{cmd}");
+    }
+    let link = before.links[0].id.clone();
+    run(&mut s, "sketch.break_link", json!({"link": link}));
+    run(&mut s, "sketch.fillet", json!({"a": text[0], "b": text[1], "radius": 0.3}));
+    assert_eq!(sk(&s).curves.len(), before.curves.len() + 1, "six text lines, the drawn line and the arc");
+}
+
 #[test]
 fn a_corner_given_by_a_missing_or_repeated_curve_says_so() {
     let mut s = new_sketch();
@@ -2090,6 +2123,81 @@ fn a_fillet_by_point_rounds_a_line_and_an_arc_beside_a_construction_line() {
     run(&mut s, "sketch.construction", json!({"value": true, "curves": ["l1"]}));
     let f = run(&mut s, "sketch.fillet", json!({"points": ["l1.end"], "radius": "1 mm"}));
     assert_eq!(curves(&f).len(), 1, "{f}");
+}
+
+/// Construction lines and centerlines are never part of a profile, so the round or chamfer added
+/// between two of them is construction too. A corner with a solid side gets a solid curve.
+#[test]
+fn a_fillet_or_chamfer_between_guide_curves_is_construction() {
+    let flags = |s: &Session, reply: &Value| {
+        let sk = sk(s);
+        curves(reply).iter().map(|id| sk.curves[sk.curve_index(id).unwrap()].construction).collect::<Vec<_>>()
+    };
+    let corner = |line_type: &str, sides: [bool; 2]| {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": [[0, 20], [0, 0], [20, 0]], "ids": ["a", "b"]}));
+        let picked: Vec<_> = ["a", "b"].into_iter().zip(sides).filter_map(|(id, on)| on.then_some(id)).collect();
+        if !picked.is_empty() {
+            run(&mut s, line_type, json!({"value": true, "curves": picked}));
+        }
+        s
+    };
+    for (command, size) in [
+        ("sketch.fillet", json!({"radius": 2})),
+        ("sketch.chamfer.equal_distance", json!({"distance": 2})),
+        ("sketch.chamfer.two_distance", json!({"distance": 2, "distance2": 3})),
+        ("sketch.chamfer.distance_angle", json!({"distance": 2, "angle": 30})),
+    ] {
+        let mut p = size;
+        p["a"] = json!("a");
+        p["b"] = json!("b");
+        for line_type in ["sketch.construction", "sketch.centerline"] {
+            for (sides, want) in [([true, true], true), ([true, false], false), ([false, true], false)] {
+                let mut s = corner(line_type, sides);
+                let r = run(&mut s, command, p.clone());
+                assert_eq!(flags(&s, &r), [want], "{command} {line_type} {sides:?}");
+            }
+        }
+    }
+
+    // Two parallel construction lines joined by a half circle.
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]], "construction": true, "ids": ["a"]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 10], [20, 10]], "construction": true, "ids": ["b"]}));
+    let r = run(&mut s, "sketch.fillet", json!({"a": "a", "b": "b", "radius": 5}));
+    assert_eq!(flags(&s, &r), [true], "parallel lines");
+
+    // A line meeting an arc, and a line meeting a conic.
+    for conic in [false, true] {
+        for command in ["sketch.fillet", "sketch.chamfer.equal_distance"] {
+            // A chamfer of a line and an arc goes the same way as one with a conic.
+            let mut s = new_sketch();
+            run(&mut s, "sketch.line", json!({"points": [[-20, 2], [0, 5]], "construction": true, "ids": ["a"]}));
+            let side = if conic {
+                run(&mut s, "sketch.conic", json!({"start": "a.end", "apex": [0, 15], "end": [10, 15], "rho": 0.5}))
+            } else {
+                run(&mut s, "sketch.arc.three_point", json!({"start": "a.end", "end": [10, 15], "through": [2.9289322, 12.0710678]}))
+            };
+            let side = curves(&side)[0].clone();
+            run(&mut s, "sketch.construction", json!({"value": true, "curves": [side]}));
+            let r = run(&mut s, command, json!({"a": "a", "b": side, "radius": 2, "distance": 2}));
+            assert_eq!(flags(&s, &r), [true], "{command} conic: {conic}");
+        }
+    }
+
+    // A radius that uses up the middle line joins the first round, construction or not: no
+    // extra construction line is left in its place.
+    let u = |construction: bool| {
+        let mut s = new_sketch();
+        let points = [[0, 10], [0, 0], [10, 0], [10, 10]];
+        run(&mut s, "sketch.line", json!({"points": points, "construction": construction, "ids": ["a", "b", "c"]}));
+        run(&mut s, "sketch.fillet", json!({"a": "a", "b": "b", "radius": 5}));
+        run(&mut s, "sketch.fillet", json!({"a": "b", "b": "c", "radius": 5}));
+        sk(&s)
+    };
+    let (solid, guide) = (u(false), u(true));
+    assert_eq!(guide.curves.len(), solid.curves.len());
+    assert!(guide.curves.iter().all(|c| c.construction), "{:?}", guide.curves);
 }
 
 /// A fillet or chamfer keeps a pattern copy's corner, or the original's, as a virtual sharp

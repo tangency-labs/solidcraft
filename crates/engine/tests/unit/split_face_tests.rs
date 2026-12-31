@@ -1426,3 +1426,51 @@ fn a_colour_still_crosses_a_seam_no_split_line_runs_along() {
     assert_eq!(want.len(), 3, "three faces");
     assert_eq!(coloured(&s, "B"), want);
 }
+
+/// #42620: a wall that cuts across a tongue and ends there leaves the rest of the sheet on both
+/// sides of its surface. One point to keep keeps the piece it is on.
+#[test]
+fn a_trim_by_a_wall_that_ends_beside_the_cut_keeps_the_piece_the_point_is_on() {
+    for (keep, want) in [([5, 5, 0], 1300.0), ([20, 16, 0], 50.0), ([5, 35, 0], 1300.0)] {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({ "name": "T", "plane": "XY" }));
+        run(&mut s, "sketch.line", json!({ "points": [[0, 0], [40, 0], [40, 40], [0, 40]], "closed": true }));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({ "sketch": "T", "body_name": "U" }));
+        run(&mut s, "sketch.create", json!({ "name": "H", "plane": "XY" }));
+        let hole = [[10, 10], [30, 10], [30, 30], [25, 30], [25, 15], [15, 15], [15, 30], [10, 30]];
+        run(&mut s, "sketch.line", json!({ "points": hole, "closed": true }));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.trim", json!({ "body": "U", "curves": { "sketch": "H" }, "keep": [1, 1, 0] }));
+        run(&mut s, "sketch.create", json!({ "name": "C", "plane": "XY" }));
+        let points = json!([[14.999, 20.0], [18.333, 21.0], [21.667, 19.0], [25.001, 20.0]]);
+        run(&mut s, "sketch.spline.control_knots", json!({ "points": points, "degree": 3, "knots": [0, 0, 0, 0, 1, 1, 1, 1] }));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({ "sketch": "C", "distance": 10, "direction": "symmetric", "body_name": "W", "curves": ["s1"] }));
+        run(&mut s, "surface.trim", json!({ "body": "U", "tool": { "body": "W", "point": [20, 20, 0] }, "keep": keep }));
+        let area = run(&mut s, "inspect.measure", json!({ "bodies": ["U"] }))["bodies"][0]["area_mm2"].as_f64().unwrap_or(f64::NAN);
+        assert!((area - want).abs() < 1e-6 * want, "keep {keep:?}: {area}");
+    }
+}
+
+/// #42620, the U: a wall across the left leg cuts its top off, the rest of its surface running on
+/// across the right leg. A point on the right leg keeps the piece it is on.
+#[test]
+fn a_trim_across_one_leg_of_a_u_keeps_the_rest_for_a_point_on_the_other_leg() {
+    for (keep, want) in [([35, 28, 0], 700.0), ([5, 30, 0], 200.0), ([20, 5, 0], 700.0)] {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({ "name": "T", "plane": "XY" }));
+        let u = [[0, 0], [40, 0], [40, 35], [30, 35], [30, 10], [10, 10], [10, 35], [0, 35]];
+        run(&mut s, "sketch.line", json!({ "points": u, "closed": true }));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({ "sketch": "T", "body_name": "U" }));
+        run(&mut s, "sketch.create", json!({ "name": "C", "plane": "XY" }));
+        let points = json!([[-0.001, 15.0], [3.333, 16.0], [6.667, 14.0], [10.001, 15.0]]);
+        run(&mut s, "sketch.spline.control_knots", json!({ "points": points, "degree": 3, "knots": [0, 0, 0, 0, 1, 1, 1, 1] }));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({ "sketch": "C", "distance": 10, "direction": "symmetric", "body_name": "W", "curves": ["s1"] }));
+        run(&mut s, "surface.trim", json!({ "body": "U", "tool": { "body": "W", "point": [5, 15, 0] }, "keep": keep }));
+        let area = run(&mut s, "inspect.measure", json!({ "bodies": ["U"] }))["bodies"][0]["area_mm2"].as_f64().unwrap_or(f64::NAN);
+        assert!((area - want).abs() < 1e-6 * want, "keep {keep:?}: {area}");
+    }
+}
