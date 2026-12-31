@@ -3233,6 +3233,24 @@ fn construction_picks_on_a_part_whose_move_is_pending_are_found_where_the_design
         assert!(d.dot(turned(0.0, 0.0, 1.0)).abs() > 1.0 - 1e-9 && (off - d * off.dot(d)).length() < 1e-6, "{placing:?}: {o:?} {d:?}");
         let (.., corner) = construction_points(&s).into_iter().find(|(_, n, _)| n == "Corner").unwrap();
         assert!(near(corner, placed(30.0, 20.0, 10.0)), "{placing:?}: {corner:?}");
+        // A sketch started across the block's front top edge stands on the plane that Plane Along
+        // Path makes there (#14936).
+        let path = json!({"edge": at(15.0, 0.0, 10.0)});
+        run(&mut s, "construct.plane.along_path", json!({"path": path, "t": 0.25, "name": "Across"}));
+        let reply = run(&mut s, "sketch.create", json!({"path": path, "t": 0.25}));
+        let (sketch, made) = (reply["sketch"].as_u64().unwrap(), reply["plane"].as_u64().unwrap());
+        if placing.1 {
+            let on = s.world_state().unwrap().sketch(sketch).unwrap().plane.origin;
+            assert!([7.5, 22.5].iter().any(|x| near(on, placed(*x, 0.0, 10.0))), "{placing:?}: the sketch is on the edge as it is shown: {on:?}");
+        }
+        let by_id = |id: u64| construction_planes(&s).into_iter().find(|(i, ..)| *i == id).map(|(.., p)| p).unwrap();
+        let (across, sketched) = (by_id(s.doc.find_feature("Across").unwrap().id), by_id(made));
+        assert!(
+            near(sketched.origin, across.origin) && near(sketched.x, across.x) && near(sketched.y, across.y),
+            "{placing:?}: {sketched:?} {across:?}"
+        );
+        assert!([7.5, 22.5].iter().any(|x| near(sketched.origin, placed(*x, 0.0, 10.0))), "{placing:?}: {sketched:?}");
+        assert!(sketched.normal().dot(turned(1.0, 0.0, 0.0)).abs() > 1.0 - 1e-9, "{placing:?}: {sketched:?}");
     }
 }
 

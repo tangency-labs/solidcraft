@@ -829,6 +829,18 @@ fn plane_tangent(s: &mut Session, p: &Value) -> Result<Value> {
     plane(s, p, PlaneRef::Tangent { face: Box::new(face), at, reference, angle, point })
 }
 
+/// The plane square to `path` at `t`, for a command that makes it on the way to something else
+/// (`sketch.create`): the construction plane feature's id. The path is picked in the world, as Plane
+/// Along Path's is, and taken into the active component's frame with the plane: `cmd` itself maps no
+/// `path`.
+pub(super) fn plane_across_path(s: &mut Session, p: &Value, cmd: &str) -> Result<u64> {
+    let _world = crate::frames::world_geometry();
+    let path = pick_ref(s, p.get("path"), "construct.plane.along_path", "path")?;
+    let t = t_param(s, p, cmd)?;
+    let made = plane(s, &serde_json::json!({}), PlaneRef::AlongPath { path: Box::new(path), t, chain: false, lie_along: false })?;
+    made.get("feature").and_then(Value::as_u64).ok_or_else(|| bad(cmd, "the plane across `path` was not made"))
+}
+
 fn plane_along(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "construct.plane.along_path";
     let path = pick_ref(s, p.get("path"), cmd, "path")?;
