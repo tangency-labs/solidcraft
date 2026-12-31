@@ -2003,38 +2003,6 @@ fn notch_split(
     )))
 }
 
-/// The cap's two edges beside a contact line that ends past its side edge's far end
-/// ([`across_faces`]), through the fillet vertices `through`: along the next edge, on the next
-/// face, and along the side edge, on the end face, the next edge first where `rail_first`.
-///
-/// # Errors
-/// Those of the pseudo-topology.
-fn cap_along_two_edges(
-    pseudo: &mut FilletBrep,
-    corner: FilletCornerId,
-    across: &across_faces::AcrossFaces,
-    through: [VertexId; 3],
-    rail_first: bool,
-) -> Result<[EdgeId; 2]> {
-    let next = (across.next_edge, across.seam.wall);
-    let side = (across.side_edge, across.end_face);
-    let on = if rail_first {
-        [next, side]
-    } else {
-        [side, next]
-    };
-    let [from, middle, to] = through;
-    let first = pseudo.make_fillet_edge(Some(from), Some(middle), Some(corner))?;
-    let second = pseudo.make_fillet_edge(Some(middle), Some(to), Some(corner))?;
-    for (piece, (edge, face)) in [first, second].into_iter().zip(on) {
-        let record = pseudo.fillet_edge_mut(piece)?;
-        record.set_fillet_edge_type(FilletEdgeType::OnEdge);
-        record.set_original_edge(Some(edge));
-        record.set_original_face(Some(face));
-    }
-    Ok([first, second])
-}
-
 /// The live objects of the end of `SmFilletNx1Corner::MakeCornerTopology`.
 pub(crate) struct Nx1End<'a> {
     pub k: &'a Kernel,
@@ -3163,12 +3131,22 @@ impl FilletCorner {
             let (v0, v1, v2) = (v(0)?, v(1)?, v(2)?);
 
             let rib_index = self.edges.len().saturating_sub(1);
-            // Not upstream (#44195): the vertex at the side edge's far end, where a contact line
-            // that ends past it leaves the cap two edges: along the next edge, then the side edge
-            let far_vertex = match across {
+            // Not upstream (#44195): where a contact line ends past its side edge's far end, the
+            // cap's two edges beside it, along the next edge and the side edge, and the vertex
+            // between them
+            let across_cap = match across {
                 Some(across) => {
+                    let (next, side) = (across.next_edge, across.side_edge);
+                    let (wall, end) = (across.seam.wall, across.end_face);
+                    let (ends, originals, faces) = if across.side == 1 {
+                        ([v1, v2], [next, side], [wall, end])
+                    } else {
+                        ([v2, v0], [side, next], [end, wall])
+                    };
                     let far = across.seam.vertex;
-                    Some((across, far_end_vertex(k, pseudo, corner, far)?))
+                    let (middle, pieces) =
+                        run_on::cap_edges_past(k, pseudo, corner, far, ends, originals, faces)?;
+                    Some((across.side, middle, pieces))
                 }
                 None => None,
             };
@@ -3229,11 +3207,10 @@ impl FilletCorner {
                 let pieces = split_rolled_cap(k, pseudo, corner, original, [v1, v2], split, true)?;
                 self.edges.extend(pieces);
                 need(pieces.last().copied(), "split cap without edge")?
-            } else if let Some((across, f)) = far_vertex.filter(|(across, _)| across.side == 1) {
-                let pieces = cap_along_two_edges(pseudo, corner, &across, [v1, f, v2], true)?;
+            } else if let Some((1, _, pieces)) = across_cap {
                 topo_edges.extend(pieces.map(|piece| Some(pseudo_edge(piece))));
                 self.edges.extend(pieces);
-                need(pieces.last().copied(), "split cap without edge")?
+                pieces[1]
             } else if let Some(tb) = turned_back[1] {
                 let f = far_end_vertex(k, pseudo, corner, tb.far)?;
                 self.vertices.push(f);
@@ -3296,11 +3273,10 @@ impl FilletCorner {
                 let pieces = split_rolled_cap(k, pseudo, corner, original, [v2, v0], split, false)?;
                 self.edges.extend(pieces);
                 need(pieces.first().copied(), "split cap without edge")?
-            } else if let Some((across, f)) = far_vertex.filter(|(across, _)| across.side == 0) {
-                let pieces = cap_along_two_edges(pseudo, corner, &across, [v2, f, v0], false)?;
+            } else if let Some((0, _, pieces)) = across_cap {
                 topo_edges.extend(pieces.map(|piece| Some(pseudo_edge(piece))));
                 self.edges.extend(pieces);
-                need(pieces.first().copied(), "split cap without edge")?
+                pieces[0]
             } else if let Some(tb) = turned_back[0] {
                 let f = far_end_vertex(k, pseudo, corner, tb.far)?;
                 self.vertices.push(f);
@@ -3418,7 +3394,7 @@ impl FilletCorner {
                 let fs = need(split_vertex, "the seam's split vertex")?;
                 let end_face = need(end_face, "the seam cap's end face")?;
                 self.vertices.push(fs);
-                let seam_vertex = far_vertex.map(|(_, f)| f);
+                let seam_vertex = across_cap.map(|(_, middle, _)| middle);
                 self.vertices.extend(seam_vertex);
                 let tangent_at_end =
                     tangent_side[1] || across.is_some_and(|across| across.side == 0);
