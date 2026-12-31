@@ -1914,6 +1914,8 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
             v.push(cmd(app, "solid.press_pull", "Press Pull"));
         }
         v.push(cmd(app, "select.boundary", "Select Boundary"));
+        let on_mesh = |s: &Sel| matches!(s, Sel::Face { body, .. } if crate::open_meshing::session_world(&app.session).body(body).is_some_and(|b| b.body.is_mesh()));
+        v.push(cmd(app, "select.same_surface", "Select Same Surface Type").on(!sel.iter().any(on_mesh)));
         v.push(cmd(app, "inspect.measure", "Measure"));
         // What cannot act on these faces is left out; Repeat stays, greyed (#28162).
         v.retain(|i| i.enabled || i.is_sep() || i.id == "ui.repeat");
@@ -3905,6 +3907,9 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
         // Moving features into or out of a folder can rebuild them.
         id @ ("solid.convert_blend" | "timeline.move_to_group") => {
             let _ = app.run_heavy(id, p);
+        }
+        crate::paste_job::FEATURES => {
+            crate::paste_job::features(app, None, p, None);
         }
         crate::break_links::COMMAND if p.get("component").is_some_and(Value::is_u64) => {
             crate::break_links::start(app, p.get("component").and_then(Value::as_u64).into_iter().collect(), true);
