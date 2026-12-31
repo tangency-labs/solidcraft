@@ -9764,3 +9764,28 @@ fn a_face_is_not_prepared_with_what_was_prepared_of_another_body() {
         }
     }
 }
+
+/// The chart of a whole tube starts and ends at one point, its outer equator. A point just short of
+/// the end is as near the first sample as the last one: its parameters are found all the same,
+/// from nothing and from either end.
+#[test]
+fn a_point_beside_the_start_of_a_whole_tube_has_its_own_parameters() {
+    let tau = std::f64::consts::TAU;
+    let torus = Analytic::Torus {
+        c: Vec3::new(0., 0., 41.327),
+        a: Vec3::new(0., 0., 1.),
+        major: 7.313,
+        minor: 1.711,
+    };
+    let s = S3::from_analytic(&torus, [0., tau], Vec3::ZERO).unwrap();
+    for angle in [1e-9, 1e-6, 1e-3, 0.01, 0.03, 0.083, 0.2] {
+        for v in [angle, tau - angle] {
+            let p = s.point([1.37, v]);
+            for hint in [None, Some([1.37, 0.]), Some([1.37, tau])] {
+                let uv = s.inverse(p, hint).unwrap();
+                let off = s.point(uv).dist(p);
+                assert!(off < 1e-12, "{v} from {hint:?}: {uv:?}, {off} away");
+            }
+        }
+    }
+}
