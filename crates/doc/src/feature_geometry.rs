@@ -85,7 +85,9 @@ impl FeatureKind {
     /// The fields of this kind that hold face points (a feature's `faces`, a hole's `position`,
     /// an extrude's `extent.to`: a dotted path reaches into a nested field, so an edit of only
     /// `extent.distance` is not one): the fields whose names an edit that sends them stores fresh, even when the point sent is
-    /// the stored one (#16661). A field this lists but the kind has no point in is harmless.
+    /// the stored one (#16661). A field this lists but the kind has no point in is harmless. The faces a
+    /// sweep is square to are not one: they are sent whole with every change of its angle, and count as
+    /// picked again only where a point or their body is another ([`FeatureKind::same_sweep_faces`]).
     pub fn face_point_fields(&self) -> &'static [&'static str] {
         match self {
             FeatureKind::Fillet { .. }
@@ -120,6 +122,16 @@ impl FeatureKind {
             FeatureKind::Extrude { .. } | FeatureKind::SurfaceExtrude { .. } => &["extent.to", "extent.from", "extent.to2"],
             FeatureKind::SurfaceExtend { .. } => &["up_to"],
             _ => &[],
+        }
+    }
+
+    /// Whether `edited` is square to the same picks of the same body as this sweep, whatever their
+    /// angle: its saved face names stay good, where the points can be out of date (an earlier
+    /// feature moved the faces). `true` for two features that are square to none.
+    pub fn same_sweep_faces(&self, edited: &FeatureKind) -> bool {
+        match (self.sweep_faces(), edited.sweep_faces()) {
+            (Some(was), Some(now)) => was.body == now.body && was.faces == now.faces,
+            (was, now) => was.is_none() && now.is_none(),
         }
     }
 
@@ -188,8 +200,8 @@ impl FeatureKind {
     }
 
     /// The body a face point slot picks a face of, when each slot names its own body: a Thread's
-    /// target faces, Split Face across bodies, the `a` and `b` faces of Surface Fillet and Surface Chamfer, the
-    /// tool face of Split Face, Surface Trim and Surface Extend, and the reference faces of
+    /// target faces, Split Face across bodies, the `a` and `b` faces of Surface Fillet and Surface Chamfer, the faces a
+    /// sweep is square to, the tool face of Split Face, Surface Trim and Surface Extend, and the reference faces of
     /// Morph. The point is named, and found again, on that body only.
     pub fn face_slot_body(&self, slot: usize) -> Option<&str> {
         match self {
@@ -209,6 +221,9 @@ impl FeatureKind {
                 if slot == 0 =>
             {
                 Some(face.body.as_ref())
+            }
+            FeatureKind::Sweep { .. } | FeatureKind::SurfaceSweep { .. } => {
+                self.sweep_faces().filter(|on| slot < on.faces.len()).map(|on| on.body.as_ref())
             }
             // After the faces it morphs: the base face, then the target face, each only when picked.
             FeatureKind::SurfaceMorph { faces, base, base_face, control, control_face, .. } => {
