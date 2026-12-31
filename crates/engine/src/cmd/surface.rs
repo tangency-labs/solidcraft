@@ -24284,6 +24284,257 @@ mod tests {
             ]);
             check_everywhere(&Row("a wall 1 short at one end and 4 at the other", short_wall(true), floor_and_wall()));
         }
+
+        fn block(name: &str, corner: [i32; 3], [length, width, height]: [i32; 3]) -> Vec<Step> {
+            step("solid.box", json!({"corner": corner, "length": length, "width": width, "height": height, "operation": "new", "body_name": name}))
+        }
+
+        fn prism(name: &str, plane: [[f64; 3]; 3], outline: Value, depth: i32) -> Vec<Step> {
+            let made = json!({"sketch": format!("S{name}"), "profiles": [0], "distance": depth, "operation": "new", "body_name": name});
+            drawn(name, plane, vec![("sketch.line", json!({"points": outline, "closed": true}))], ("solid.extrude", made))
+        }
+
+        /// The solid `Block` with others joined to it or cut from it, and these edges rounded.
+        fn rounded_solid(tools: Value, operation: &str, edges: Value, radius: i32) -> Vec<Step> {
+            vec![
+                ("solid.combine", json!({"target": "Block", "tools": tools, "operation": operation})),
+                ("solid.fillet", json!({"body": "Block", "edges": edges, "radius": radius})),
+            ]
+        }
+
+        /// Each face of `Block` picked here offset by `by` into a sheet of its own, the solid then removed.
+        fn sheets_off(faces: &[(&str, Value)], by: i32) -> Vec<Step> {
+            let mut steps: Vec<Step> = faces
+                .iter()
+                .map(|(name, at)| ("surface.offset", json!({"body": "Block", "faces": [at], "distance": by, "body_name": name})))
+                .collect();
+            steps.push(("solid.remove", json!({"bodies": ["Block"]})));
+            steps
+        }
+
+        fn stitch(bodies: Value) -> Vec<Step> {
+            step("surface.stitch", json!({"bodies": bodies}))
+        }
+
+        /// Each wall extended from the point on its foot up to the floor's face, in this order.
+        fn down_to_floor(feet: &[(&str, Value)], floor: &Value) -> Vec<Step> {
+            feet.iter().flat_map(|(wall, foot)| extend(wall, json!([foot]), json!({"up_to": {"body": "F", "point": floor}}))).collect()
+        }
+
+        /// These pairs trimmed by each other with Extend, one after another.
+        fn trim_pairs(pairs: &[[&(&str, Value); 2]]) -> Vec<Step> {
+            pairs.iter().flat_map(|[a, b]| trim(a.0, a.1.clone(), json!(b.0), b.1.clone(), false)).collect()
+        }
+
+        /// Walls `A` (over the line y = 4) and `B` made into sheets with the floor `F`: both extended down to
+        /// it, all three trimmed by each other and stitched. `at` is where the sheets are kept.
+        fn corner_of_sheets(at: [(&str, Value); 3], feet: [(&str, Value); 2]) -> Vec<Vec<Step>> {
+            let [f, a, b] = &at;
+            vec![down_to_floor(&feet, &f.1), trim_pairs(&[[a, b], [f, a], [f, b]]), stitch(json!(["F", "A", "B"]))]
+        }
+
+        /// A block with a pocket 40 x 30 x 20 over 4 of floor, every inside edge rounded by 3.
+        fn pocket() -> Vec<Vec<Step>> {
+            let upright = [[4, 4, 14], [4, 34, 14], [44, 4, 14], [44, 34, 14]];
+            let edges = [upright, [[24, 4, 4], [24, 34, 4], [4, 19, 4], [44, 19, 4]]].concat();
+            vec![
+                block("Block", [0, 0, 0], [48, 38, 24]),
+                block("Core", [4, 4, 4], [40, 30, 21]),
+                rounded_solid(json!(["Core"]), "cut", json!(edges), 3),
+            ]
+        }
+
+        /// The pocket's floor and four walls, `z` up the walls, the sheets `by` off its faces.
+        fn around(by: i32, z: i32) -> [(&'static str, Value); 5] {
+            [
+                ("F", json!([24, 19, 4 + by])),
+                ("A", json!([24, 4 + by, z])),
+                ("B", json!([4 + by, 19, z])),
+                ("C", json!([24, 34 - by, z])),
+                ("D", json!([44 - by, 19, z])),
+            ]
+        }
+
+        /// Several tools one after another, each on what the last one made: flat faces of a solid offset
+        /// without the rounds between them, the sheets extended, trimmed and stitched into one. A fault in one
+        /// step can show in a later one only, so what is looked at is the last sheet: its area, and the edges
+        /// that say its seams are closed.
+        #[test]
+        fn sheets_from_a_solids_faces_join_into_one_with_the_area_worked_out_by_hand() {
+            let r3 = 3f64.sqrt();
+            // Offset by d: a floor of (40 - 2 d) by (30 - 2 d), and walls from 4 + d up to 24.
+            let pocket_area = |d: f64| {
+                let (x, y, z) = (40.0 - 2.0 * d, 30.0 - 2.0 * d, 20.0 - d);
+                x * y + 2.0 * (x + y) * z
+            };
+            let [f, a, b, c, d] = &around(2, 15);
+            let mut inside = pocket();
+            inside.extend([
+                sheets_off(&around(0, 15), 2),
+                down_to_floor(&around(2, 7)[1..], &f.1),
+                trim_pairs(&[[a, b], [b, c], [c, d], [d, a], [f, a], [f, b], [f, c], [f, d]]),
+                stitch(json!(["F", "A", "B", "C", "D"])),
+            ]);
+            let [f, a, b, c, d] = &around(-2, 15);
+            let mut other_order = pocket();
+            let feet: Vec<_> = around(-2, 7)[1..].iter().rev().cloned().collect();
+            other_order.extend([
+                sheets_off(&around(0, 15), -2),
+                down_to_floor(&feet, &f.1),
+                trim_pairs(&[[c, d], [b, c], [a, b], [d, a], [d, f], [c, f], [b, f], [a, f]]),
+                stitch(json!(["D", "C", "B", "A", "F"])),
+            ]);
+            let mut one_trim = pocket();
+            one_trim.extend([sheets_off(&around(0, 15)[..3], -2), trim("F", f.1.clone(), json!(["A", "B"]), json!([a.1, b.1]), true)]);
+
+            // Two walls 4 thick on a floor 4 thick and 40 by 30, 20 and 12 high above it, offset by 2. The higher
+            // one's side is cut back by the round between them up to the lower one's top, and is moved on first.
+            let mut unequal = vec![
+                block("Block", [0, 0, 0], [40, 30, 4]),
+                block("High", [0, 0, 0], [40, 4, 24]),
+                block("Low", [0, 0, 0], [4, 30, 16]),
+                rounded_solid(json!(["High", "Low"]), "join", json!([[22, 4, 4], [4, 17, 4], [4, 4, 10]]), 3),
+                sheets_off(&[("F", json!([25, 20, 4])), ("A", json!([25, 4, 10])), ("B", json!([4, 20, 10]))], 2),
+                extend("A", json!([[7, 6, 10]]), json!({"distance": 5})),
+            ];
+            unequal.extend(corner_of_sheets(
+                [("F", json!([25, 20, 6])), ("A", json!([25, 6, 10])), ("B", json!([6, 20, 10]))],
+                [("A", json!([25, 6, 7])), ("B", json!([6, 20, 7]))],
+            ));
+
+            // The same with walls at 60° in plan on a floor with sides of 40 along x and along (1, √3)/2, all
+            // measured along those: `along(p, q)` is p along x and q along the other. A wall 4 thick is 8/√3
+            // along the other direction.
+            let along = |p: f64, q: f64| [p + q / 2.0, q * r3 / 2.0];
+            let over = |p: f64, q: f64, z: f64| {
+                let [x, y] = along(p, q);
+                [x, y, z]
+            };
+            let thick = 8.0 / r3;
+            let four = |p: f64, q: f64| json!([along(0.0, 0.0), along(p, 0.0), along(p, q), along(0.0, q)]);
+            // One off the first wall is +y, one off the other (√3, -1)/2.
+            let off_a = |z: f64| json!([over(25.0, thick, 0.0)[0], 5, z]);
+            let off_b = |z: f64| {
+                let [x, y, _] = over(thick, 25.0, 0.0);
+                json!([x + r3 / 2.0, y - 0.5, z])
+            };
+            let mut at_an_angle = vec![
+                prism("Block", level(0.0), four(40.0, 40.0), 4),
+                prism("P", level(0.0), four(40.0, thick), 20),
+                prism("Q", level(0.0), four(thick, 40.0), 20),
+                rounded_solid(json!(["P", "Q"]), "join", json!([over(25.0, thick, 4.0), over(thick, 25.0, 4.0), over(thick, thick, 12.0)]), 2),
+                sheets_off(&[("F", json!(over(25.0, 25.0, 4.0))), ("A", json!(over(25.0, thick, 12.0))), ("B", json!(over(thick, 25.0, 12.0)))], 1),
+            ];
+            at_an_angle.extend(corner_of_sheets(
+                [("F", json!(over(25.0, 25.0, 5.0))), ("A", off_a(12.0)), ("B", off_b(12.0))],
+                [("A", off_a(6.0)), ("B", off_b(6.0))],
+            ));
+            // The floor's sides are 40 - 5 · 2/√3 now; a wall moved 1 square to itself ends 1/√3 before that.
+            let side = 40.0 - 10.0 / r3;
+            let angle_area = side * side * r3 / 2.0 + 2.0 * (side - 1.0 / r3) * 15.0;
+
+            // A wall that leans by 30° over the floor from (10, 4) up to z = 20, drawn as a section and 30 deep,
+            // and an upright one along y = 0 to 4, both offset by 1: the leaning sheet is x = 10 + (z - 4)/√3 + 2/√3,
+            // from z = 5 to 20 - 1/2.
+            let lean_x = |z: f64| 10.0 + (z - 2.0) / r3;
+            let top = 16.0 / r3;
+            let section = json!([[0, 0], [50, 0], [50, 4], [10, 4], [10.0 + top, 20], [4.0 + top, 20], [0, 4]]);
+            // The round of 2 in the corner of 60° takes 2 √3 off the wall: 3 of it in height.
+            let foot = json!([10.0 + 3.0 / r3 + r3 / 2.0, 20, 7.0 - 0.5]);
+            let mut leaning = vec![
+                prism("Block", [[0.0, 30.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], section, 30),
+                block("P", [0, 0, 0], [50, 4, 20]),
+                rounded_solid(json!(["P"]), "join", json!([[35, 4, 4], [10, 17, 4], [10.0 + 8.0 / r3, 4, 12]]), 2),
+                sheets_off(&[("F", json!([40, 20, 4])), ("A", json!([10.0 + 8.0 / r3, 20, 12])), ("B", json!([40, 4, 12]))], 1),
+            ];
+            leaning.extend(corner_of_sheets(
+                [("F", json!([40, 20, 5])), ("A", json!([lean_x(12.0), 20, 12])), ("B", json!([40, 5, 12]))],
+                [("A", foot), ("B", json!([40, 5, 6]))],
+            ));
+            let lean_area = 25.0 * (50.0 - lean_x(5.0)) + 25.0 * 14.5 * 2.0 / r3 + 15.0 * (50.0 - (lean_x(5.0) + lean_x(20.0)) / 2.0);
+
+            // The floor from the wall at x = 10 back to x = 0 and from y = -10 up to the parabola, 100 + 100/3; half
+            // the parabola and the wall from -10 to 5, both 8 high.
+            let (f, w) = (("F", json!([5, -5, 0])), ("W", json!([10, -5, 4])));
+            let c = ("C", json!([2, 1.8, 4]));
+            let with_a_spline = vec![
+                flat("F", [0, 20], [-10, 8]),
+                parabola("C", -3),
+                wall("W", [10.0, -10.0], [10.0, 3.0], [2.0; 2], [8.0; 2], 0.0),
+                trim_pairs(&[[&w, &c], [&f, &w], [&f, &c]]),
+                stitch(json!(["F", "W", "C"])),
+            ];
+
+            // The floor is 80° of a cylinder of 20 about the line x = 0, z = -20: 40° of it by 20 are kept. One wall
+            // stands along its top, 20 by 12; the other across it, x 0 to 10, from the arc √(400 - x²) - 20 to 12.
+            let (f, w) =
+                (("F", json!([20.0 * 15f64.to_radians().det_sin(), 10, 20.0 * 15f64.to_radians().det_cos() - 20.0])), ("W", json!([0, 10, 8])));
+            let v = ("V", json!([5, 0, 8]));
+            let start = [20.0 * 50f64.to_radians().det_cos(), 20.0 * 50f64.to_radians().det_sin()];
+            let on_a_curve = vec![
+                drawn(
+                    "F",
+                    [[0.0, 20.0, -20.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+                    vec![("sketch.arc.center_point", json!({"center": [0, 0], "start": start, "sweep": 80, "id": "a"}))],
+                    ("surface.extrude", json!({"sketch": "SF", "curves": ["a"], "distance": 25, "body_name": "F"})),
+                ),
+                wall("W", [0.0, -5.0], [0.0, 20.0], [2.0; 2], [12.0; 2], 0.0),
+                wall("V", [-5.0, 0.0], [10.0, 0.0], [2.0; 2], [12.0; 2], 0.0),
+                trim_pairs(&[[&f, &w], [&f, &v], [&w, &v]]),
+                stitch(json!(["F", "W", "V"])),
+            ];
+            let across = 10.0 * 32.0 - (5.0 * 300f64.sqrt() + 200.0 * PI / 6.0);
+
+            // Two floors, one 3 short of the line x = 0, a wall 3 above it and one that comes up through it.
+            let (p, q) = (("P", json!([-8, 5, 0])), ("Q", json!([15, 5, 0])));
+            let (u, down) = (("U", json!([0, 5, 12])), ("D", json!([0, 5, -7])));
+            let cross = vec![
+                flat("P", [-10, 2], [0, 10]),
+                flat("Q", [3, 20], [0, 10]),
+                over_y("U", [3, 3], 15, 0),
+                over_y("D", [-9, -9], 3, 0),
+                trim_pairs(&[[&p, &u], [&q, &u], [&down, &p]]),
+                stitch(json!(["P", "Q", "U", "D"])),
+            ];
+
+            check(&[
+                // Guards the picks on what an extension and a trim before them made, five sheets deep.
+                Row("floor and four walls of a pocket, inside it", inside, Areas(vec![("F", pocket_area(2.0))], [5, 12])),
+                Row("the pocket's sheets behind its faces, all picks in another order", other_order, Areas(vec![("D", pocket_area(-2.0))], [5, 12])),
+                // The same without the extensions first: one trim closes gaps of a round and an offset. The planes
+                // are x, y and z = 2: 39 of the floor and wall along x, 29 along y, walls 22 high.
+                Row("a corner of the pocket in one trim", one_trim, Areas(vec![("F", 39.0 * 29.0 + 39.0 * 22.0 + 29.0 * 22.0)], [3, 9])),
+                // Guards a side moved on before the trim. The higher wall's side is in two pieces: 9 edges and one more.
+                Row("walls of unequal height", unequal, Areas(vec![("F", 34.0 * 24.0 + 34.0 * 18.0 + 24.0 * 10.0)], [3, 10])),
+                // Guards sides that aren't square to their foot. Each wall ends before the floor's seam does: 9 edges and two more.
+                Row("walls at 60° on a floor", at_an_angle, Areas(vec![("F", angle_area)], [3, 11])),
+                // The leaning wall ends 1/2 below the other, so that one's side is in two pieces.
+                Row("a wall that leans to the floor", leaning, Areas(vec![("F", lean_area)], [3, 10])),
+                Row(
+                    "a spline wall and a short flat one on a floor",
+                    with_a_spline,
+                    Areas(vec![("F", 100.0 + 100.0 / 3.0 + 8.0 * parabola_length(1.0) + 8.0 * 15.0)], [3, 9]),
+                ),
+                // Guards a foot that is curved only once it is cut. The wall across stops at x = 10, the floor at 20 sin 40° = 12.9.
+                Row(
+                    "two walls short of a curved floor",
+                    on_a_curve,
+                    Areas(vec![("F", 20.0 * 20.0 * 2.0 * PI / 9.0 + 20.0 * 12.0 + across)], [3, 10]),
+                ),
+                // How a line of four is joined isn't looked at, only that nothing is lost or left apart.
+                Row("four sheets at one line, stitched as a cross", cross, AllAreas(100.0 + 200.0 + 150.0 + 90.0, 1)),
+                // The wall is 17 long, 4 and 3 of it past the floor: its foot is in three pieces.
+                Row(
+                    "a wall that runs past the floor's sides",
+                    vec![
+                        flat("F", [-10, 20], [0, 10]),
+                        wall("W", [0.0, -4.0], [0.0, 13.0], [3.0; 2], [15.0; 2], 0.0),
+                        trim("F", json!([15, 5, 0]), json!("W"), json!([0, 5, 12]), true),
+                    ],
+                    Areas(vec![("F", 200.0 + 17.0 * 15.0)], [2, 9]),
+                ),
+            ]);
+        }
     }
 }
 
