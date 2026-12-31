@@ -35,8 +35,8 @@ use crate::schema::apps::{AppInfo, AppsParams, AppsResult, SendToAppParams, Send
 use crate::schema::file::GpgKeyInfo;
 use crate::schema::file::{
     ExportResult, GpgKeysParams, GpgKeysResult, NewerFileReport, OpenElsewhere, OpenReply, OpenResult, OpenedDesign, OpenedDrawing, OpenedFile,
-    OpenedPointCloud, RecoverParams, RecoverResult, RecoveredDesign, RecoveryDiscardParams, RecoveryDiscardResult, RecoveryListParams,
-    RecoveryListResult, SignatureRecord, SignatureReport, VerifyParams, VerifyResult,
+    OpenedPointCloud, PmiWritten, RecoverParams, RecoverResult, RecoveredDesign, RecoveryDiscardParams, RecoveryDiscardResult, RecoveryListParams,
+    RecoveryListResult, SignatureRecord, SignatureReport, StepDryRun, VerifyParams, VerifyResult,
 };
 use crate::schema::insert_mesh::{InsertMeshParams, MeshInserted};
 use crate::schema::insert_step::{InsertStepParams, StepImportHeader, StepInserted, StepTask, SurfaceBody};
@@ -108,6 +108,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "split_folder?: folder path with `split_to_files` (default: the file's directory); ",
             "overwrite?: bool with `split_to_files` (default false: refuse when a target `.sc` already exists); ",
             "structure?: bool with `split_to_files` (default true: each linked assembly keeps its components, as component.insert_design with structure; false: each linked assembly is one component holding all its bodies); refused without `split_to_files`); ",
+            "unlocked?: bool for an imported assembly (default false: a rigid group holds its parts where the file has them; true: nothing holds them, as after component.unlock, so each can be moved at once; ignored for other files and with `split_to_files`); ",
             "reuse_import?: bool (STEP/IGES: reuse an unchanged import from the local saved-model cache, default true; false recomputes without reading or writing the cache; → import_reused: bool, content_sha256: exact source digest. A design whose file keeps no model this build takes: false rebuilds it without reading or writing the model this build kept for it); ",
             "history?: features|solids for a FreeCAD file (see file.insert_step); ",
             "reader?: solidcraft|cadmpeg for a STEP, IGES, FreeCAD or Rhino file (see file.insert_step); ",
@@ -283,8 +284,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("export")
         .noundo()
         .contract(&EXPORT_STEP_CONTRACT)
-        .output(crate::schema::output_schema_for::<crate::schema::file::ExportResult>)
-        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly); visible_only?: bool (default false: true writes only the bodies the view shows, leaving hidden bodies out, and a design with components keeps the components of the bodies shown, unless structure is products; refused with bodies, and when no body is visible); structure?: products (one product per placed body under one assembly, without instance_suffix: false) or component (use the sole top-level occurrence as the root, with no root bodies, translation, rotation, bodies selection or body hidden under visible_only); both omit face names, named selections and PMI; face_names?: {body: {persistent_face_name: export_name}}; persistent_face_names?: bool (default false; true: every face not in face_names is named by its persistent name, the one model.faces lists); named_selections?: bool (default false; true: use saved face-only selections as names and write a flat STEP file, refusing missing faces or conflicting names); for other named-face exports, a design with components and several bodies lists the placed bodies for flat export; stamp?: bool (default false: the header as before; true: the design's provenance stamp as extra FILE_DESCRIPTION strings, solidcraft:design-hash=<hex> and the like, for file.verify_export, and stamp in the reply); sketch_curves?: bool or [sketches by name or id] (default false: no curves; true: also the curves of every sketch the view shows, beside the given bodies only of sketches placed with them; named sketches are written shown or not; each sketch is one GEOMETRIC_CURVE_SET with its name at its place in the assembly, without construction curves and points, exact but for the curves that warnings name with their deviation; a design without bodies then exports too); instance_suffix?: bool (default true: keep :1, :2 occurrence index suffixes in STEP assembly exports; false: omit the :n suffix to preserve clean base names); check_uncertainty?: bool (default false: check for repeated uncertainty names in each AP242 context before replacing the file); ap242_edition?: 1|2|3|4 (default 1: the edition of AP242 the file declares, for a receiver that asks for Edition 2 (2020), 3 (2022) or 4 (2025); the model and PMI records are the same) → {path, bytes, format, ap242_edition?, warnings?, skipped?}: STEP, whatever the path's extension, but .stpx is refused: it names STEP as XML, which is not written"),
+        .output(crate::schema::output_schema_for::<crate::schema::file::StepExportResult>)
+        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly); visible_only?: bool (default false: true writes only the bodies the view shows, leaving hidden bodies out, and a design with components keeps the components of the bodies shown, unless structure is products; refused with bodies, and when no body is visible); structure?: products (one product per placed body under one assembly, without instance_suffix: false) or component (use the sole top-level occurrence as the root, with no root bodies, translation, rotation, bodies selection or body hidden under visible_only); both omit face names, named selections and PMI; face_names?: {body: {persistent_face_name: export_name}}; persistent_face_names?: bool (default false; true: every face not in face_names is named by its persistent name, the one model.faces lists); named_selections?: bool (default false; true: use saved face-only selections as names and write a flat STEP file, refusing missing faces or conflicting names); for other named-face exports, a design with components and several bodies lists the placed bodies for flat export; stamp?: bool (default false: the header as before; true: the design's provenance stamp as extra FILE_DESCRIPTION strings, solidcraft:design-hash=<hex> and the like, for file.verify_export, and stamp in the reply); sketch_curves?: bool or [sketches by name or id] (default false: no curves; true: also the curves of every sketch the view shows, beside the given bodies only of sketches placed with them; named sketches are written shown or not; each sketch is one GEOMETRIC_CURVE_SET with its name at its place in the assembly, without construction curves and points, exact but for the curves that warnings name with their deviation; a design without bodies then exports too); instance_suffix?: bool (default true: keep :1, :2 occurrence index suffixes in STEP assembly exports; false: omit the :n suffix to preserve clean base names); check_uncertainty?: bool (default false: check for repeated uncertainty names in each AP242 context before replacing the file); ap242_edition?: 1|2|3|4 (default 1: the edition of AP242 the file declares, for a receiver that asks for Edition 2 (2020), 3 (2022) or 4 (2025); the model and PMI records are the same); dry_run?: bool (default false; true, with pmi: true: answers which PMI the file would leave out and why, writes no file and needs no path) → {path, bytes, format, ap242_edition?, warnings?, skipped?, pmi?}, or with dry_run {dry_run, format, pmi, ap242_edition?, warnings?, skipped?}: STEP, whatever the path's extension, but .stpx is refused: it names STEP as XML, which is not written"),
     CommandSpec::new("file.stl_to_step", "Convert STL to STEP", crate::checked!("file.stl_to_step", stl_to_step))
         .any_part()
         .icon("export")
@@ -2844,6 +2845,11 @@ fn open_on_the_programs(s: &mut Session, p: &Value) -> Result<Value> {
     if !solidcraft_io::is_mesh_path(path) && p.get("origin").is_some_and(|v| !v.is_null()) {
         return Err(bad("doc.open", "`origin` applies to 3MF, STL, OBJ and glTF files only"));
     }
+    let unlocked = match p.get("unlocked") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(unlocked)) => *unlocked,
+        _ => return Err(bad("doc.open", "`unlocked` must be a boolean")),
+    };
     let geometry = usd_geometry(p, path, "doc.open")?;
     if solidcraft_io::is_drawing_path(path) {
         return open_drawing_file(s, p, path);
@@ -2962,6 +2968,12 @@ fn open_on_the_programs(s: &mut Session, p: &Value) -> Result<Value> {
             }
             // The design is the file: its component is the one being worked in.
             if let Some(c) = r["component"].as_u64() {
+                if unlocked {
+                    import::release_contents(&mut fresh, c);
+                    if let Some(reply) = r.as_object_mut() {
+                        reply.remove("rigid_members");
+                    }
+                }
                 fresh.active_component = c;
                 fresh.active_occurrence_path = Some(fresh.doc.first_path(c));
             }
@@ -4053,6 +4065,10 @@ fn write_design(
     // would let the rename through. Refused before the drawings or the backup are written.
     if !host_saving(s) && solidcraft_io::safe_write::is_read_only_on_disk(std::path::Path::new(path)) {
         return Err(EngineError::Other(format!("{path}: the file is read-only on disk; save it to another file with file.save_as")));
+    }
+    // Nor is a drawing file kept beside the design, which the save writes too.
+    if !host_saving(s) {
+        super::drawing_file::check_writable(s, path)?;
     }
     // A check that stops at a link graph limit does not refuse the save; the reply says so, as
     // opening the saved file will.
@@ -6982,7 +6998,12 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// [`export_step`], the file declaring `edition`.
 fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraft_kernel::Ap242Edition) -> Result<Value> {
-    let path = path_arg(p, cmd)?;
+    let dry_run = match p.get("dry_run") {
+        None | Some(Value::Null) => false,
+        Some(value) => value.as_bool().ok_or_else(|| bad(cmd, "`dry_run` must be true or false"))?,
+    };
+    // A dry run writes nothing, so it needs no path and reads none.
+    let path = if dry_run { "" } else { path_arg(p, cmd)? };
     refuse_step_xml_path(path, cmd)?;
     let sketch_curves = crate::schema::file::sketch_curves(p.get("sketch_curves"), Format::STEP, None).map_err(|e| bad(cmd, e))?;
     let shown = shown_bodies(s, cmd, p)?;
@@ -7009,6 +7030,9 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
         None | Some(Value::Null) => false,
         Some(value) => value.as_bool().ok_or_else(|| bad(cmd, "`pmi` must be true or false"))?,
     };
+    if dry_run && !pmi {
+        return Err(bad(cmd, "`dry_run` says which PMI the file would leave out: give `pmi: true` with it"));
+    }
     let mut names: solidcraft_io::StepFaceNames = match p.get("face_names").filter(|value| !value.is_null()) {
         Some(value) => serde_json::from_value(value.clone()).map_err(|e| bad(cmd, format!("face_names: {e}")))?,
         None => solidcraft_io::StepFaceNames::new(),
@@ -7062,21 +7086,28 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
         if !selections && bodies.is_empty() && !s.doc.occurrences.is_empty() && !visible_only(p, cmd)? {
             return Err(bad(cmd, "supply bodies to export PMI in a flat STEP file for an assembly"));
         }
-        let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
-        let proof_notes = prove_for_export(s, &bodies)?;
         let WrittenState { state, sets, warnings: said } = written.world(s, cmd)?;
         // The planes as the model is now (RFC 0025: worked out when read), so each dimension
         // writes what it measures on the geometry exported; one whose geometry is gone is listed.
-        let mut now = s.doc.annotations.clone();
-        let mut gone = Vec::new();
-        for plane in &mut now.planes {
-            let fresh = super::annotation::plane_now(s, plane);
-            gone.extend(fresh.lost.iter().map(|id| format!("dimension {id} on {}: the model geometry it measures is gone", plane.name)));
-            plane.sketch = fresh.sketch;
-            plane.sketch.constraints.retain(|c| !fresh.lost.contains(&c.id));
-        }
+        let (now, gone) = super::annotation::planes_to_export(s)?;
         let sketches = s.doc.sketch_pmi(&s.model);
-        let (bytes, mut warnings, mut report) = solidcraft_io::export_step_with_pmi(
+        if dry_run {
+            let (mut warnings, report) = solidcraft_io::step_pmi_report(&state, &bodies, &sets, &names, &now, &sketches, &s.doc.units)?;
+            warnings.extend(said);
+            let reply = StepDryRun {
+                dry_run,
+                format: format!("{:?}", Format::STEP),
+                skipped: skipped_from_warnings(&warnings),
+                warnings,
+                ap242_edition: None,
+                pmi: pmi_written(s, report, gone),
+                param_warnings: Vec::new(),
+            };
+            return serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()));
+        }
+        let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
+        let proof_notes = prove_for_export(s, &bodies)?;
+        let (bytes, mut warnings, report) = solidcraft_io::export_step_with_pmi(
             &state,
             &bodies,
             &sets,
@@ -7090,22 +7121,8 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
             &s.doc.units,
         )?;
         warnings.extend(said);
-        report.not_written.extend(gone);
-        // Notes are personal documentation (#1631), not PMI, so none is written; the reply says
-        // how many were left out, so an instruction kept as a note is never dropped unseen (#34415).
-        match s.doc.notes.len() {
-            0 => {}
-            1 => report.not_written.push("1 note: notes are not written to STEP".to_owned()),
-            n => report.not_written.push(format!("{n} notes: notes are not written to STEP")),
-        }
         let mut reply = delivery.write(s, cmd, path, bytes, warnings, proof_notes)?;
-        reply["pmi"] = serde_json::to_value(crate::schema::file::PmiWritten {
-            datums: report.datums,
-            tolerances: report.tolerances,
-            dimensions: report.dimensions,
-            not_written: report.not_written,
-        })
-        .map_err(|e| EngineError::Other(e.to_string()))?;
+        reply["pmi"] = serde_json::to_value(pmi_written(s, report, gone)).map_err(|e| EngineError::Other(e.to_string()))?;
         return Ok(reply);
     }
     // Nothing here needs a flat file: a design with components exports as a STEP assembly.
@@ -7143,6 +7160,21 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
     };
     warnings.extend(said);
     delivery.write(s, cmd, path, bytes, warnings, proof_notes)
+}
+
+/// What a STEP export and its dry run say of the PMI: `report`, the dimensions whose geometry is
+/// `gone`, and the notes.
+fn pmi_written(s: &Session, report: solidcraft_io::PmiReport, gone: Vec<String>) -> PmiWritten {
+    let mut not_written = report.not_written;
+    not_written.extend(gone);
+    // Notes are personal documentation (#1631), not PMI, so none is written; the reply says
+    // how many were left out, so an instruction kept as a note is never dropped unseen (#34415).
+    match s.doc.notes.len() {
+        0 => {}
+        1 => not_written.push("1 note: notes are not written to STEP".to_owned()),
+        n => not_written.push(format!("{n} notes: notes are not written to STEP")),
+    }
+    PmiWritten { datums: report.datums, tolerances: report.tolerances, dimensions: report.dimensions, not_written }
 }
 
 fn export_stl(s: &mut Session, p: &Value) -> Result<Value> {

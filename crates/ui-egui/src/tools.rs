@@ -35,6 +35,18 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     || Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive { command: "assembly.clash_review.list", reason: "lists records" }),
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "view.roll_left",
+            reason: "turns the view one step and opens nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "view.roll_right",
+            reason: "turns the view one step and opens nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "annotation.check.audit",
             reason: "compares a list of checks with a report, both given by a program, and changes nothing",
         })
@@ -139,6 +151,12 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "drawing.sketch.line_weight",
             reason: "takes the sketch, its curves and the line as parameters",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "drawing.dimension.compare",
+            reason: "compares the dimensions given with the model and changes nothing",
         })
     },
     || {

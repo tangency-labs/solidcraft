@@ -467,7 +467,7 @@ fn a_sign_in_request_keeps_the_question_for_after_the_login() {
     c.on_event(Event::AuthRequired { methods: vec![] });
     assert_eq!(c.state(), State::NeedsAuth);
     let (text, image, _, files, _) = c.queued.clone().expect("queued for after the login");
-    assert_eq!((text.as_str(), image), ("make a cube", false));
+    assert_eq!((text.words.as_str(), image), ("make a cube", false));
     assert_eq!(files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["motor.step"], "its files go again too");
 }
 
@@ -1438,7 +1438,7 @@ fn a_design_note_keeps_the_request_as_typed_not_the_prompt() {
     let typed = std::mem::take(&mut app.agent_chat.input);
     send(&mut app, &ctx, typed);
     let (text, image, _at, files, request) = app.agent_chat.queued.take().unwrap();
-    assert!(text.contains("> an earlier reply"), "the queued prompt carries the quote: {text}");
+    assert!(text.words.contains("> an earlier reply"), "the queued prompt carries the quote: {}", text.words);
     assert_eq!(request, "and the floor 2 mm", "the queue carries the request as typed");
     // The conversation's copy is gone by the time it goes: the request does not depend on it.
     app.agent_chat.items.clear();
@@ -9871,6 +9871,7 @@ fn entries_that_read_the_same_light_their_own_things() {
         detail: String::new(),
         sels: vec![Sel::Body { name: name.into() }],
         names: Vec::new(),
+        vertex_document: None,
         group: 1,
         cut: None,
         attached: false,
@@ -9910,6 +9911,265 @@ fn a_chip_lights_its_face_by_name_after_the_faces_are_renumbered() {
     // A name no face has any more: gone, lights nothing.
     entry.names = vec!["F99:nowhere".into()];
     assert!(context::current_sels(&app.session, &entry, &mut names).is_empty());
+}
+
+/// #43290: a cut keeps the body and one corner, but removes the other.
+#[test]
+fn vertex_pills_follow_the_cut_in_the_box_queue_and_transcript() {
+    use cad_values::Vec3;
+    use solidcraft_engine::{Sel, Session};
+    let (mut app, script, ctx) = app_with_script();
+    app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+    *app.agent_chat.attach_selection = false;
+    let corners = [Vec3::new(40.0, 30.0, 20.0), Vec3::ZERO].map(|point| Sel::Vertex { body: "Body1".into(), point });
+    control(&mut app, &ctx, &json!({"open": true})).unwrap();
+    // The first message is sent, the second waits behind it and the third is still being typed.
+    for n in 0..3 {
+        app.agent_chat.input = "Compare ".into();
+        for corner in &corners {
+            let at = app.agent_chat.input.chars().count();
+            pick_pill(&mut app, at, std::slice::from_ref(corner));
+            app.agent_chat.input.push(' ');
+        }
+        if n < 2 {
+            let text = std::mem::take(&mut app.agent_chat.input);
+            send(&mut app, &ctx, text);
+        }
+    }
+    let at = app.agent_chat.items.iter().position(|i| matches!(i, Item::User { .. })).unwrap();
+    let Item::User { text, context: original, .. } = &app.agent_chat.items[at] else { panic!("sent item") };
+    let (text, original) = (text.clone(), original.clone());
+    let check = |app: &mut SolveApp, flags: [bool; 2]| {
+        refresh_gone(app);
+        assert_eq!(app.agent_chat.gone.sent[&at], flags);
+        assert_eq!(app.agent_chat.gone.pending[0], flags);
+        assert_eq!(app.agent_chat.gone.pills, flags);
+        assert_eq!(app.agent_chat.gone.historical, flags);
+        let picked = composer_context_json(app);
+        for (i, corner) in corners.iter().enumerate() {
+            let item = &picked[i]["items"][0];
+            assert_eq!(item["names"] == json!([]), flags[i]);
+            assert_eq!(item["detail"].as_str().unwrap().contains("historical point only"), flags[i]);
+            let group = (i + 1) as u32;
+            for hover in [
+                panel::Hovered::Pill(app.agent_chat.pills[i].id),
+                panel::Hovered::Group { sent: true, at, group },
+                panel::Hovered::Group { sent: false, at: 0, group },
+            ] {
+                app.agent_chat.hovered = Some(hover);
+                light_hovered(app);
+                let expected = if flags[i] { &[][..] } else { std::slice::from_ref(corner) };
+                assert_eq!(hovered_chip(app), expected);
+            }
+        }
+        let Item::User { text: shown, context: saved, .. } = &app.agent_chat.items[at] else { panic!("sent item") };
+        assert_eq!((shown, saved), (&text, &original));
+    };
+    let document_id = app.session.document_id.clone();
+    let check_original = |app: &mut SolveApp, cut: bool| {
+        assert_eq!(app.session.document_id, document_id);
+        check(app, [cut, false]);
+    };
+    check_original(&mut app, false);
+    app.run("solid.box", json!({"operation":"cut","targets":["Body1"],"length":10,"width":10,"height":10,"corner":[35,25,15]})).unwrap();
+    check_original(&mut app, true);
+    app.run("edit.undo", json!({})).unwrap();
+    check_original(&mut app, false);
+    app.run("edit.redo", json!({})).unwrap();
+    check_original(&mut app, true);
+
+    // A close and reopen of the panel leaves both markers and their message intact.
+    control(&mut app, &ctx, &json!({"open": false})).unwrap();
+    control(&mut app, &ctx, &json!({"open": true})).unwrap();
+    check_original(&mut app, true);
+    // Reopening the same bytes creates a different open document, even with cached geometry.
+    let bytes = app.session.design_container(solidcraft_engine::io::DesignCompression::Fast, false, true).unwrap();
+    for reuse in [false, true] {
+        let reopened = Session::opened_container_at(&bytes, "corners.sc", Default::default(), reuse).unwrap().0;
+        let running = std::mem::replace(&mut app.session, reopened);
+        assert_ne!(app.session.document_id, running.document_id);
+        check(&mut app, [true, true]);
+        // A fresh pick still finds the surviving corner in the reopened document.
+        let fresh = context::describe(&mut app.session, &corners[1..]);
+        assert_eq!(lit(&mut None, &app.session, fresh.items.iter()), corners[1..]);
+        app.session = running;
+        check_original(&mut app, true);
+    }
+    ended(&script, "");
+    poll(&mut app, &ctx);
+    let prompt = script.calls().pop().expect("queued follow-up");
+    assert_eq!(prompt.matches("historical point only").count(), 1, "{prompt}");
+}
+
+/// A shared transcript keeps the original picks while the active design changes.
+#[test]
+fn vertex_pills_in_shared_chat_only_light_in_their_original_document() {
+    use cad_values::Vec3;
+    use solidcraft_engine::{Sel, doc::naming};
+    let (mut app, script, ctx) = app_with_script();
+    app.preferences.agent_shared_session = true;
+    *app.agent_chat.attach_selection = false;
+    app.agent_chat.attach_view = false;
+    app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+    let point = Vec3::new(40.0, 30.0, 20.0);
+    let pick = Sel::Vertex { body: "Body1".into(), point };
+    pick_pill(&mut app, 0, std::slice::from_ref(&pick));
+    let text = std::mem::take(&mut app.agent_chat.input);
+    send(&mut app, &ctx, text);
+    ended(&script, "");
+    poll(&mut app, &ctx);
+    let at = app.agent_chat.items.iter().position(|i| matches!(i, Item::User { .. })).unwrap();
+    let Item::User { context, .. } = &app.agent_chat.items[at] else { panic!("sent item") };
+    let original = context.clone();
+    let check = |app: &mut SolveApp, gone: bool| {
+        refresh_gone(app);
+        assert_eq!(app.agent_chat.gone.sent[&at], [gone]);
+        app.agent_chat.hovered = Some(panel::Hovered::Group { sent: true, at, group: 1 });
+        light_hovered(app);
+        let expected = if gone { &[][..] } else { std::slice::from_ref(&pick) };
+        assert_eq!(hovered_chip(app), expected);
+        let Item::User { context, .. } = &app.agent_chat.items[at] else { panic!("sent item") };
+        assert_eq!(context, &original);
+    };
+    check(&mut app, false);
+    let origin = [Sel::Vertex { body: "Body1".into(), point: Vec3::ZERO }];
+    let first = context::describe(&mut app.session, &origin);
+    let mut other = solidcraft_engine_app::session();
+    other.execute("solid.box", &json!({"length":60,"width":30,"height":20})).unwrap();
+    crate::documents::open_tab(&mut app, other).unwrap();
+    // The local name really does resolve in the second box, even at a different point.
+    let world = app.session.world_state().unwrap();
+    let hit = naming::locate_vertex(world.body("Body1").unwrap(), &original.items[0].names[0], point).unwrap();
+    assert!(hit.verified);
+    assert_eq!(hit.point, Vec3::new(60.0, 30.0, 20.0));
+    check(&mut app, true);
+    // At the origin even the coordinates match. The two picks must stay distinct
+    // and hovering one must not reuse the other's cached highlight.
+    let second = context::describe(&mut app.session, &origin);
+    assert_eq!(first.items[0].names, second.items[0].names);
+    assert!(!first.items[0].same_item(&second.items[0]));
+    let mut cache = None;
+    assert_eq!(lit(&mut cache, &app.session, second.items.iter()), origin);
+    assert!(lit(&mut cache, &app.session, first.items.iter()).is_empty());
+    crate::documents::switch(&mut app, 0);
+    check(&mut app, false);
+}
+
+/// The two top corners of a shaft with a flat share all their faces. Their
+/// numbers tell them apart at the picked points, but cannot prove a move.
+#[test]
+fn vertex_pills_light_a_numbered_shaft_corner_until_it_is_cut_away() {
+    use solidcraft_engine::{Sel, doc::naming};
+    let (mut app, _script, _ctx) = app_with_script();
+    app.run("solid.cylinder", json!({"radius":10,"height":20,"body_name":"Shaft"})).unwrap();
+    let flat = |app: &mut SolveApp, x: i32| {
+        app.run("solid.box", json!({"operation":"cut","targets":["Shaft"],"corner":[x,-12,-1],"length":8,"width":24,"height":22})).unwrap();
+    };
+    flat(&mut app, 6);
+    let state = app.session.world_state().unwrap();
+    let shaft = state.body("Shaft").unwrap();
+    // Use the actual B-rep point as picking does. At x = 6 the top rim meets the flat at y = ±8.
+    let point = (0..shaft.body.vertex_count())
+        .filter_map(|i| shaft.body.vertex_point(i))
+        .find(|p| (p.x - 6.0).abs() < 1e-8 && (p.y - 8.0).abs() < 1e-8 && (p.z - 20.0).abs() < 1e-8)
+        .unwrap();
+    let pick = Sel::Vertex { body: "Shaft".into(), point };
+    pick_pill(&mut app, 0, std::slice::from_ref(&pick));
+    let entry = &app.agent_chat.pills[0].context.items[0];
+    let name = &entry.names[0];
+    assert!(name.contains('~'), "{name}");
+    assert!(!naming::locate_vertex(shaft, name, point).unwrap().verified);
+    let mut displaced = entry.clone();
+    let Sel::Vertex { point: saved, .. } = &mut displaced.sels[0] else { panic!("expected a vertex") };
+    saved.x += 1e-8;
+    assert!(lit(&mut None, &app.session, std::iter::once(&displaced)).is_empty(), "a nearby point is not enough");
+    let check = |app: &mut SolveApp, gone: bool| {
+        refresh_gone(app);
+        assert_eq!(app.agent_chat.gone.historical, [gone]);
+        let detail = composer_context_json(app);
+        assert_eq!(detail[0]["items"][0]["detail"].as_str().unwrap().contains("historical point only"), gone);
+        app.agent_chat.hovered = Some(panel::Hovered::Pill(app.agent_chat.pills[0].id));
+        light_hovered(app);
+        let expected = if gone { &[][..] } else { std::slice::from_ref(&pick) };
+        assert_eq!(hovered_chip(app), expected);
+    };
+    check(&mut app, false);
+    flat(&mut app, 4);
+    check(&mut app, true);
+    app.run("edit.undo", json!({})).unwrap();
+    check(&mut app, false);
+}
+
+#[test]
+fn vertex_pills_resolve_at_dispatch_after_startup_or_sign_in() {
+    use solidcraft_engine::Sel;
+    for (state, restore) in [(State::Starting, false), (State::NeedsAuth, true)] {
+        let (mut app, script, ctx) = app_with_script();
+        app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+        *app.agent_chat.attach_selection = false;
+        app.agent_chat.attach_view = false;
+        let pick = Sel::Vertex { body: "Body1".into(), point: cad_values::Vec3::new(40.0, 30.0, 20.0) };
+        pick_pill(&mut app, 0, &[pick]);
+        let cut = |app: &mut SolveApp| {
+            app.run("solid.box", json!({"operation":"cut","targets":["Body1"],"length":10,"width":10,"height":10,"corner":[35,25,15]})).unwrap();
+        };
+        if restore {
+            cut(&mut app);
+        }
+        app.agent_chat.state = Some(state);
+        let text = std::mem::take(&mut app.agent_chat.input);
+        send(&mut app, &ctx, text);
+        assert!(app.agent_chat.queued.is_some() && script.prompts().is_empty());
+        if restore {
+            app.run("edit.undo", json!({})).unwrap();
+        } else {
+            cut(&mut app);
+        }
+        // Dispatch must not depend on a transcript position or today's selection.
+        app.agent_chat.items.clear();
+        app.session.selection.clear();
+        script.report(Event::Ready { agent: "fake".into(), images: false });
+        if restore {
+            let entries = agents::entries(&app);
+            poll_background_events(&mut app.agent_chat, &mut app.session, &app.cam, &mut app.preferences, &app.policy, &entries, false, false);
+        } else {
+            poll(&mut app, &ctx);
+        }
+        let prompts = script.prompts();
+        assert_eq!(prompts.len(), 1);
+        let sent = text_of(&prompts[0]);
+        assert!(sent.contains("Vertex of Body1"), "{sent}");
+        assert_eq!(sent.matches("Selected in SolidCraft").count(), 1, "{sent}");
+        assert_eq!(sent.contains("historical point only"), !restore, "{sent}");
+    }
+}
+
+#[test]
+fn vertex_pills_reject_coincident_replacements_and_legacy_points() {
+    use cad_values::Vec3;
+    use solidcraft_engine::Sel;
+    let (mut app, _script, _ctx) = app_with_script();
+    app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+    let pick = Sel::Vertex { body: "Body1".into(), point: Vec3::new(40.0, 30.0, 20.0) };
+    let capture = |app: &mut SolveApp| context::describe(&mut app.session, std::slice::from_ref(&pick)).items.remove(0);
+    let original = capture(&mut app);
+    let almost = Sel::Vertex { body: "Body1".into(), point: Vec3::new(39.999, 30.0, 20.0) };
+    let near = context::describe(&mut app.session, &[almost]);
+    assert!(near.items[0].names.is_empty(), "a nearby point is not a vertex");
+    let mut legacy = original.clone();
+    legacy.names.clear();
+    let mut cache = None;
+    let mut hover = |app: &SolveApp, item: &context::Entry| lit(&mut cache, &app.session, std::iter::once(item));
+    assert_eq!(hover(&app, &original).as_slice(), std::slice::from_ref(&pick));
+    assert!(hover(&app, &legacy).is_empty(), "a saved coordinate alone proves nothing");
+    // A narrower extension reaches the same point from inside the notch. Its end face is new.
+    app.run("solid.box", json!({"operation":"cut","targets":["Body1"],"length":10,"width":10,"height":10,"corner":[35,25,15]})).unwrap();
+    app.run("solid.box", json!({"operation":"join","targets":["Body1"],"length":6,"width":3,"height":3,"corner":[34,27,17]})).unwrap();
+    let replacement = capture(&mut app);
+    assert_eq!(hover(&app, &replacement).as_slice(), std::slice::from_ref(&pick), "fresh pick");
+    assert!(!original.same_item(&replacement));
+    assert!(hover(&app, &original).is_empty());
+    assert!(hover(&app, &legacy).is_empty());
 }
 
 /// Editing a queued message: the marks that are left keep their groups (numbered 1, 2, ... again), a

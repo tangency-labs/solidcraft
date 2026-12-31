@@ -9922,6 +9922,252 @@ fn a_huge_joint_index_or_link_number_names_nothing_and_is_refused() {
     assert_eq!(s.doc.to_json(), before, "nothing changed");
 }
 
+/// `s` saved, with what the save says, and opened again from its design alone.
+fn saved_and_reopened(s: &mut Session, name: &str) -> (Value, Session) {
+    let dir = std::env::temp_dir().join(format!("solidcraft-capture-cache-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("design.sc").to_string_lossy().to_string();
+    let saved = run(s, "file.save_as", json!({"path": path}));
+    let _ = std::fs::remove_dir_all(&dir);
+    (saved, Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()))
+}
+
+fn boxed_component(s: &mut Session, name: &str, parent: &str, grounded: bool, y: f64) {
+    run(s, "component.create", json!({"name": name, "parent": parent, "grounded": grounded, "activate": true}));
+    run(s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, y, 0], "body_name": format!("{name}b")}));
+}
+
+/// Two parts joined after a Capture Position moved one of them by the parameter `d`, neither held
+/// by anything fixed: `B` is captured, `E` is carried along.
+fn carried_pair() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "d", "expression": "40.3 mm"}));
+    boxed_component(&mut s, "B", "root", false, 30.0);
+    boxed_component(&mut s, "E", "root", false, 120.0);
+    let face = |body: &str, y: f64, occurrence: &str| json!({"face": [5.0, y, 10.0], "body": body, "occurrence": occurrence});
+    run(&mut s, "joint.create", json!({"type": "planar", "a": face("Eb", 125.0, "E:1"), "b": face("Bb", 35.0, "B:1"), "name": "Flat"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "B:1", "translate": [0, "d", 0], "capture": false}));
+    run(&mut s, "component.capture_position", json!({}));
+    run(&mut s, "joint.as_built", json!({"type": "rigid", "a": "B:1", "b": "E:1", "name": "Weld"}));
+    s
+}
+
+/// A Capture Position moves a part, and a joint made after it carries another part along, with
+/// neither held by anything fixed (#32931). The carried part kept no start of its own, so each
+/// evaluation replayed the captured move from where the last one left the two: they went 40.3 mm
+/// further every time the design was opened, and no save kept the model cache.
+#[test]
+fn a_part_carried_by_a_captured_one_stays_put_across_opens_and_its_cache_is_saved_32931() {
+    let mut s = carried_pair();
+    let y = |s: &Session, name: &str| place(s, name, Vec3::ZERO).y;
+    let (b, e) = (y(&s, "B"), y(&s, "E"));
+    for open in 0..3 {
+        let (saved, again) = saved_and_reopened(&mut s, "carried");
+        assert!(saved.get("cache_not_saved").is_none(), "open {open}: {saved}");
+        s = again;
+        assert!((y(&s, "B") - b).abs() < 1e-6 && (y(&s, "E") - e).abs() < 1e-6, "open {open}: B {} from {b}, E {} from {e}", y(&s, "B"), y(&s, "E"));
+    }
+    // The captured move still follows its parameter, by as much as the parameter changes.
+    run(&mut s, "parameters.change", json!({"name": "d", "expression": "50.3 mm"}));
+    assert!((y(&s, "B") - b - 10.0).abs() < 1e-6 && (y(&s, "E") - e - 10.0).abs() < 1e-6, "B {}, E {}", y(&s, "B"), y(&s, "E"));
+    assert!(s.model.is_current(&s.doc));
+}
+
+/// Three parts in a row, the first captured 5 mm along and carrying the others by rigid joints.
+fn three_carried() -> Session {
+    let mut s = Session::default();
+    for (name, y) in [("X", 0.0), ("Y", 30.0), ("Z", 60.0)] {
+        boxed_component(&mut s, name, "root", false, y);
+    }
+    run(&mut s, "joint.as_built", json!({"type": "rigid", "a": "X:1", "b": "Y:1", "name": "W1"}));
+    run(&mut s, "joint.as_built", json!({"type": "rigid", "a": "Y:1", "b": "Z:1", "name": "W2"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "X:1", "translate": [0, 5, 0], "capture": false}));
+    run(&mut s, "component.capture_position", json!({}));
+    s
+}
+
+fn stand_at(s: &Session, y: [f64; 3], what: &str) {
+    let again = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    for (s, how) in [(s, "live"), (&again, "opened again")] {
+        let got = ["X", "Y", "Z"].map(|n| place(s, n, Vec3::ZERO).y);
+        assert!(got.iter().zip(y).all(|(g, y)| (g - y).abs() < 1e-6), "{what}, {how}: {got:?}, not {y:?}");
+        assert!(s.model.is_current(&s.doc), "{what}, {how}");
+    }
+}
+
+/// A Capture Position suppressed, deleted or brought back takes the parts its part carries with
+/// it, once and by its own move (#32931). They went the captured move further each time.
+#[test]
+fn a_capture_suppressed_deleted_or_undone_takes_the_carried_parts_with_it_32931() {
+    let mut s = carried_pair();
+    let y = |s: &Session| ["B", "E"].map(|n| place(s, n, Vec3::ZERO).y);
+    let at = y(&s);
+    let moved = |s: &Session, by: f64, what: &str| {
+        let again = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        for (s, how) in [(s, "live"), (&again, "opened again")] {
+            let now = y(s);
+            assert!(now.iter().zip(&at).all(|(n, a)| (n - a - by).abs() < 1e-6), "{what}, {how}: {now:?}, not {by} from {at:?}");
+            assert!(s.model.is_current(&s.doc), "{what}, {how}");
+        }
+    };
+    let first = s.doc.features.last().unwrap().id;
+    run(&mut s, "timeline.suppress", json!({"feature": first, "suppressed": true}));
+    moved(&s, -40.3, "suppressed");
+    run(&mut s, "timeline.suppress", json!({"feature": first, "suppressed": false}));
+    moved(&s, 0.0, "unsuppressed");
+    run(&mut s, "occurrence.move", json!({"occurrence": "B:1", "translate": [0, 10, 0], "capture": false}));
+    run(&mut s, "component.capture_position", json!({}));
+    moved(&s, 10.0, "captured twice");
+    run(&mut s, "timeline.delete", json!({"feature": first}));
+    moved(&s, -30.3, "the first deleted");
+    run(&mut s, "edit.undo", json!({}));
+    moved(&s, 10.0, "undone");
+    let second = s.doc.features.last().unwrap().id;
+    run(&mut s, "timeline.delete", json!({"features": [first, second]}));
+    moved(&s, -40.3, "both deleted");
+    assert!(s.doc.occurrences.iter().all(|o| o.base_transform.is_none()));
+}
+
+/// Parts no longer carried by a captured one stay where they are shown: its joint deleted or
+/// suppressed, or one of them grounded (#32931).
+#[test]
+fn a_carried_part_let_go_or_grounded_stays_where_it_is_32931() {
+    for (what, command, p) in [
+        ("joint deleted", "joint.delete", json!({"joint": "W1"})),
+        ("joint suppressed", "joint.edit", json!({"joint": "W1", "suppressed": true})),
+        ("grounded", "occurrence.ground", json!({"occurrence": "Y:1", "grounded": true})),
+    ] {
+        let mut s = three_carried();
+        run(&mut s, command, p);
+        stand_at(&s, [5.0; 3], what);
+        run(&mut s, "timeline.compute_all", json!({}));
+        stand_at(&s, [5.0; 3], what);
+        run(&mut s, "edit.undo", json!({}));
+        stand_at(&s, [5.0; 3], &format!("{what}, undone"));
+    }
+}
+
+/// A part grounded inside a component that a Capture Position moves stands where it is grounded
+/// each time the design is opened (#32931). It went back by the captured move every time.
+#[test]
+fn a_part_grounded_inside_a_captured_component_stays_across_opens_32931() {
+    for grounded_first in [true, false] {
+        let mut s = Session::default();
+        boxed_component(&mut s, "A", "root", true, 0.0);
+        boxed_component(&mut s, "C", "root", false, 60.0);
+        boxed_component(&mut s, "E", "C", false, 90.0);
+        let ground = json!({"occurrence": "E:1", "grounded": true});
+        if grounded_first {
+            run(&mut s, "occurrence.ground", ground.clone());
+        }
+        run(&mut s, "joint.as_built", json!({"type": "slider", "a": "C:1", "b": "A:1", "name": "Rail"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "C:1", "translate": [0, 0, 4], "capture": false}));
+        run(&mut s, "component.capture_position", json!({}));
+        if !grounded_first {
+            run(&mut s, "occurrence.ground", ground);
+        }
+        let at = |s: &Session| ["C", "E"].map(|n| place(s, n, Vec3::ZERO));
+        let first = at(&s);
+        for open in 0..3 {
+            s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            let now = at(&s);
+            assert!(now.iter().zip(&first).all(|(a, b)| near(*a, *b)), "open {open}, grounded first {grounded_first}: {now:?} from {first:?}");
+            assert!(s.model.is_current(&s.doc));
+        }
+    }
+}
+
+/// Two parts of a group nothing fixed holds, one captured, and a joint to a grounded part held
+/// from a later Capture Position (`Joint::starts_at`). Rolled back to between the two captures,
+/// both stand where they did before that joint, at each opening, and the save keeps the model
+/// cache (#32931): the joint was taken to place them already, and the carried part lost its start.
+#[test]
+fn a_carried_part_keeps_its_start_before_a_joint_held_from_a_later_capture_32931() {
+    for held in ["E:1", "B:1"] {
+        let mut s = carried_pair();
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        boxed_component(&mut s, "A", "root", true, 0.0);
+        boxed_component(&mut s, "D", "root", false, 300.0);
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let between = s.doc.features.len();
+        run(&mut s, "occurrence.move", json!({"occurrence": "D:1", "translate": [0, 40, 0], "capture": false}));
+        run(&mut s, "component.capture_position", json!({}));
+        let at = |s: &Session| ["B", "E"].map(|n| place(s, n, Vec3::ZERO));
+        let stood = at(&s);
+        // The joint holds the parts where they are, so it moves nothing and is put on the later
+        // marker by hand, in the design as it was before the joint.
+        let mut doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+        let marker = doc.features.last().unwrap().id;
+        run(&mut s, "joint.as_built", json!({"type": "rigid", "a": held, "b": "A:1", "name": "Hold"}));
+        let mut hold = s.doc.assembly.joints.iter().find(|j| j.name == "Hold").unwrap().clone();
+        hold.starts_at = Some(marker);
+        doc.assembly.joints.push(hold);
+        let mut s = Session::new(doc);
+        let stands = |s: &Session, when: &str| {
+            let now = at(s);
+            assert!(now.iter().zip(&stood).all(|(a, b)| near(*a, *b)), "{held}, {when}: {now:?}, not {stood:?}");
+            assert!(s.model.is_current(&s.doc), "{held}, {when}");
+        };
+        stands(&s, "opened");
+        run(&mut s, "timeline.rollback", json!({"position": between}));
+        stands(&s, "rolled back");
+        for open in 1..=3 {
+            let (saved, again) = saved_and_reopened(&mut s, "held-later");
+            assert!(saved.get("cache_not_saved").is_none(), "{held}, opening {open}: {saved}");
+            s = again;
+            stands(&s, &format!("rolled back, opening {open}"));
+        }
+        run(&mut s, "timeline.rollback", json!({"position": "end"}));
+        stands(&s, "at the end again");
+        let (saved, again) = saved_and_reopened(&mut s, "held-later-end");
+        assert!(saved.get("cache_not_saved").is_none(), "{held}, at the end: {saved}");
+        stands(&again, "at the end, opened again");
+    }
+}
+
+/// A joint of a group nothing fixed holds, driven after the capture and not captured itself
+/// (#32931): the refresh swung between the driven and the captured places and ended with a model
+/// of neither, so the save left its cache out and the drive was lost.
+#[test]
+fn a_joint_driven_after_a_capture_in_a_loose_group_holds_and_its_cache_is_saved_32931() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "d", "expression": "40.3 mm"}));
+    boxed_component(&mut s, "D", "root", false, 90.0);
+    boxed_component(&mut s, "E", "D", false, 120.0);
+    let face = |body: &str, y: f64, occurrence: &str| json!({"face": [5.0, y, 10.0], "body": body, "occurrence": occurrence});
+    run(&mut s, "joint.create", json!({"type": "revolute", "a": face("Eb", 125.0, "E:1"), "b": face("Db", 95.0, "D:1"), "name": "Turn"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "D:1", "translate": [0, "d", 0], "axis": [0, 0, 1], "angle": "31 deg", "capture": false}));
+    run(&mut s, "component.capture_position", json!({}));
+    let turned = |s: &Session| s.doc.assembly.joints.iter().find(|j| j.name == "Turn").unwrap().values[0];
+    run(&mut s, "joint.drive", json!({"joint": "Turn", "value": 3.1}));
+    assert!((turned(&s) - 3.1_f64.to_radians()).abs() < 1e-9, "driven to {}", turned(&s));
+    assert!(s.model.is_current(&s.doc), "the model is the design's after the drive");
+    let (saved, again) = saved_and_reopened(&mut s, "driven");
+    assert!((turned(&s) - 3.1_f64.to_radians()).abs() < 1e-9, "{} once saved", turned(&s));
+    assert!(saved.get("cache_not_saved").is_none(), "{saved}");
+    assert!(again.model.is_current(&again.doc));
+}
+
+/// A joint driven away from its captured value, and the design saved so (#32931): opening puts the
+/// parts back where the capture has them, and the model is the design's as it then stands.
+#[test]
+fn a_design_saved_with_a_joint_driven_off_its_capture_opens_current_32931() {
+    let mut s = Session::default();
+    for (name, parent) in [("A", "root"), ("B", "A"), ("C", "B"), ("D", "A"), ("E", "C")] {
+        run(&mut s, "component.create", json!({"name": name, "parent": parent, "grounded": name == "A", "activate": true}));
+    }
+    run(&mut s, "joint.as_built", json!({"type": "revolute", "a": "E:1", "b": "A:1", "name": "Turn"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "C:1", "translate": [9.99, 0, 0], "capture": false}));
+    run(&mut s, "joint.as_built", json!({"type": "cylindrical", "a": "C:1", "b": "D:1", "name": "Rod"}));
+    run(&mut s, "joint.as_built", json!({"type": "planar", "a": "E:1", "b": "B:1", "name": "Flat"}));
+    run(&mut s, "component.capture_position", json!({}));
+    run(&mut s, "joint.drive", json!({"joint": "Flat", "value": 1.55}));
+    let (_, mut again) = saved_and_reopened(&mut s, "off");
+    assert!(again.model.is_current(&again.doc), "the model is the design's once it is open");
+    let (saved, _) = saved_and_reopened(&mut again, "off-again");
+    assert!(saved.get("cache_not_saved").is_none(), "{saved}");
+}
+
 /// The box of the body `solid.box` made in `part`, in the world (`shown_box` has the parts inside
 /// `part` too).
 fn own_box(s: &mut Session, part: &str) -> [Vec3; 2] {
