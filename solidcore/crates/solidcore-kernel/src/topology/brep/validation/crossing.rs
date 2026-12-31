@@ -19,7 +19,8 @@
 //! edge's curve is intersected with the face, and a point inside the face (classified on the face,
 //! not on its edges or vertices), away from the edge's ends, where the curve crosses the surface
 //! at more than [`MIN_CROSSING_ANGLE_DEG`], is a crossing. A crossing curve that closes inside
-//! both faces without reaching an edge is not found.
+//! both faces without reaching an edge is not found. [`first_crossing_of_any_face`] is the same test
+//! of a sheet's faces, which bound no solid region.
 //!
 //! An edge never meets the faces that hold it, so faces that share an edge are not paired over
 //! it, and touching is never a crossing: an edge end on a face (a pinch or a T-junction), an edge
@@ -157,10 +158,10 @@ fn edge_facts(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Option<EdgeFacts>> {
 }
 
 /// A box holding every point of face `f`, or `None` (no bound, every edge is near it) when none
-/// can be made. [`crate::query::face::p1::calculate_bounding_box`]'s loose box holds a face
-/// linear in one direction only by its edges and vertices, so where such a face bulges between
-/// interior knots it takes the surface's own box too
-/// ([`crate::query::face::p1::linear_face_surface_box`]): an edge through the bulge is near.
+/// can be made: [`crate::query::face::p1::calculate_bounding_box`]'s loose box, and for a face
+/// linear in one direction the surface's own box too
+/// ([`crate::query::face::p1::linear_face_surface_box`]), as such a face can bulge between interior
+/// knots: an edge through the bulge is near.
 ///
 /// # Errors
 ///
@@ -188,13 +189,27 @@ pub(crate) fn face_box(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Extent3
 /// A cancellation; those of reading the topology and of copying the body. A curve/surface solve
 /// or a classification that fails is no crossing.
 pub fn first_crossing(k: &Kernel, b: &Brep) -> Result<Option<Crossing>> {
-    let faces = solid_faces(b)?;
+    crossing_among(k, b, &solid_faces(b)?)
+}
+
+/// [`first_crossing`] of every face of `b`, those of a sheet too, which bound no solid and which
+/// [`first_crossing`] leaves out: whether a sheet passes through itself.
+///
+/// # Errors
+///
+/// As [`first_crossing`].
+pub fn first_crossing_of_any_face(k: &Kernel, b: &Brep) -> Result<Option<Crossing>> {
+    crossing_among(k, b, b.face_list())
+}
+
+/// The first edge of one of `faces` that runs through the inside of another of them.
+fn crossing_among(k: &Kernel, b: &Brep, faces: &[FaceId]) -> Result<Option<Crossing>> {
     if faces.len() < 2 {
         return Ok(None);
     }
     let mut facts: Vec<FaceFacts> = Vec::new();
     let mut edges: Vec<EdgeId> = Vec::new();
-    for &f in &faces {
+    for &f in faces {
         k.check_cancelled(OP)?;
         let bbox = face_box(k, b, f)?;
         let mut own = face_edges(b, f)?;
@@ -876,9 +891,9 @@ mod tests {
     /// A face quadratic in U and linear in V with an interior V knot at 0.5, its 3 x 3 net flat
     /// at z = 0 but for the middle point at z = 2, reaches z = 1 at (0.5, 0.5) (the quadratic
     /// Bernstein weights 1/4, 1/2, 1/4 times the middle V column) while its four boundary curves
-    /// stay at z = 0. The loose box, of its edges and vertices, stops below z = 0.5, so an edge
-    /// crossing the bulge at z = 0.75..1 would be ruled out before any solve; the crossing
-    /// test's box holds the bulge.
+    /// stay at z = 0. In a box of its edges and vertices, as its loose box was before #40382, an
+    /// edge crossing the bulge at z = 0.75..1 would be ruled out before any solve; both the loose
+    /// box and the crossing test's hold the bulge.
     #[test]
     fn the_face_box_holds_a_linear_face_that_bulges_between_interior_knots() {
         use crate::geom::extent2d::Extent2d;
@@ -927,12 +942,73 @@ mod tests {
             create_face_from_surface(&mut k, &mut b, Some(surface), &domain, &mut fenv).unwrap();
         let loose = calculate_bounding_box(&k, &b, face, false).unwrap();
         assert!(
-            loose.max_at(2) < 0.5,
-            "the loose box stops at its edges: {loose:?}"
+            loose.max_at(2) >= 1.0,
+            "the loose box holds the bulge: {loose:?}"
         );
         let held = super::face_box(&k, &b, face).unwrap().expect("a box");
         for (i, c) in [0.5, 0.5, 1.0].into_iter().enumerate() {
             assert!(held.min_at(i) <= c && c <= held.max_at(i), "{held:?}");
+        }
+    }
+
+    /// A sheet of two squares that cross, one lying at z = 0, 1 wide, one standing across it at
+    /// x = 0.5 from y = 0.25 to 0.75 and z = -0.5 to 0.5: the standing one's upright sides run
+    /// through the lying one. They bound no solid, so only the test of any face finds it; with the
+    /// standing one lifted to start at z = 0.5 there is nothing to find.
+    #[test]
+    fn a_sheet_that_crosses_itself_is_found_among_any_faces_only() {
+        use super::first_crossing_of_any_face;
+        use crate::geom::extent2d::Extent2d;
+        use crate::geom::tol::USE_DEFAULT;
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+        use crate::surface::surface::Surface;
+        use crate::topology::brep::p2::ArenaNotifyState;
+        use crate::topology::brep::p3::new_brep;
+        use crate::topology::brep::p8::{create_face_from_surface, FaceBuildEnv};
+        use crate::topology::brep_cache::{arena_identity, CacheObject};
+        use crate::topology::topology_traverser::Marks;
+        let lying = [
+            [(0.0, 0.0, 0.0), (0.0, 1.0, 0.0)],
+            [(1.0, 0.0, 0.0), (1.0, 1.0, 0.0)],
+        ];
+        let standing = |z: f64| {
+            [
+                [(0.5, 0.25, z), (0.5, 0.25, z + 1.0)],
+                [(0.5, 0.75, z), (0.5, 0.75, z + 1.0)],
+            ]
+        };
+        for (foot, crosses) in [(-0.5, true), (0.5, false)] {
+            let mut k = Kernel::default();
+            let mut b = new_brep(&mut k, USE_DEFAULT, USE_DEFAULT).unwrap();
+            for corners in [lying, standing(foot)] {
+                let net = corners
+                    .map(|row| row.map(|(x, y, z)| CPoint::new(x, y, z, 1.0)).to_vec())
+                    .to_vec();
+                let knots = vec![0.0, 0.0, 1.0, 1.0];
+                let net = NlSurface::new(net, 1, 1, knots.clone(), knots).unwrap();
+                let surface = Surface::from(BSplineSurface::from_nurb(net, false));
+                let mut state = ArenaNotifyState::new(&b);
+                let mut env = state.env(None);
+                let mut marks = Marks::default();
+                let keys = |f| arena_identity(CacheObject::Face(f));
+                let mut fenv = FaceBuildEnv {
+                    env: &mut env,
+                    marks: &mut marks,
+                    this_face: &keys,
+                };
+                let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+                create_face_from_surface(&mut k, &mut b, Some(surface), &domain, &mut fenv)
+                    .unwrap();
+            }
+            assert_eq!(b.face_list().len(), 2);
+            assert_eq!(first_crossing(&k, &b).unwrap(), None);
+            let found = first_crossing_of_any_face(&k, &b).unwrap();
+            assert_eq!(found.is_some(), crosses, "{found:?}");
+            if let Some(c) = found {
+                assert!((c.at.x - 0.5).abs() < 1e-6 && c.at.z.abs() < 1e-6, "{c:?}");
+            }
         }
     }
 

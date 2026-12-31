@@ -12,6 +12,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<AddParams>(),
         &[
+            "alternate_unit",
             "decimals",
             "dry_run",
             "first_end",
@@ -36,6 +37,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<DimensionSet>(),
         &[
+            "alternate_unit",
             "decimals",
             "diameter",
             "direction",
@@ -43,6 +45,7 @@ fn schemas_and_the_key_check_agree() {
             "fraction_denominator",
             "length_format",
             "line_through_mm",
+            "linear",
             "offset_mm",
             "other_side",
             "override_text",
@@ -51,6 +54,7 @@ fn schemas_and_the_key_check_agree() {
             "second_end",
             "targets",
             "text",
+            "text_direction",
             "text_height",
             "text_to_mm",
             "tolerance",

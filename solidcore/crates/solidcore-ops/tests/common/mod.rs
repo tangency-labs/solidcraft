@@ -111,6 +111,22 @@ pub fn edge_at(b: &Body, p: [f64; 3]) -> usize {
         .unwrap()
 }
 
+/// The index of the edge of `b` nearest `p`, however far: for an edge whose curve is a fit, or one
+/// whose points are not known in closed form.
+pub fn nearest_edge(b: &Body, p: [f64; 3]) -> usize {
+    let (k, brep) = kernel_copy(b);
+    let q = Vec3::new(p[0], p[1], p[2]);
+    let gap = |&e: &_| {
+        edge_closest_point(&k, &brep, e, q)
+            .unwrap()
+            .closest
+            .distance
+    };
+    let gaps: Vec<f64> = brep.edge_list().iter().map(gap).collect();
+    let nearest = gaps.iter().enumerate().min_by(|a, b| a.1.total_cmp(b.1));
+    nearest.unwrap().0
+}
+
 /// The index of the vertex of `b` at `p`.
 pub fn vertex_at(b: &Body, p: [f64; 3]) -> usize {
     let (_, brep) = kernel_copy(b);
