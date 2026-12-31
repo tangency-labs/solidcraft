@@ -490,6 +490,7 @@ fn capture_pick_names(s: &mut Session, step_raw: &Map<String, Value>, f: &mut Fe
                 }
                 let mut scoped = solidcraft_doc::ModelState::default();
                 scoped.bodies = st.bodies.iter().filter(|b| f.participants.contains(&b.name)).cloned().collect();
+                scoped.sketches.clone_from(&st.sketches);
                 match solidcraft_doc::face_point_names(&s.doc, &scoped, &f.kind, f.component) {
                     Ok(own) => own.into_iter().zip(all).map(|(own, any)| if own.is_empty() { any } else { own }).collect(),
                     Err(_) => all,
