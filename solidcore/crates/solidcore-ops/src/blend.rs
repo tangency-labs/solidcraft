@@ -14675,6 +14675,11 @@ pub struct Raised {
     pub crosses_smooth_boundary: bool,
     /// Whether a round kept over the face alone would end in a ledge there.
     pub ledge: bool,
+    /// Whether the entire contact line at the ledge level lies outside the face's outer boundary.
+    pub wholly_past_ledge: bool,
+    /// When `wholly_past_ledge` holds, whether the outer boundary ends along straight, sharp,
+    /// falling edge(s) inside the ledge level spanning the picked edge's band.
+    pub straight_ledge_edge: bool,
 }
 
 /// `c` as the kernel's own, its face `face`: without the other face, which nothing read off the face
@@ -14844,6 +14849,8 @@ pub fn raised_ordered(
                 short: raised.short,
                 crosses_smooth_boundary: raised.crosses_smooth_boundary,
                 ledge: raised.ledge,
+                wholly_past_ledge: raised.wholly_past_ledge,
+                straight_ledge_edge: raised.straight_ledge_edge,
             })
             .ok_or(Error::Exception))
     })?
