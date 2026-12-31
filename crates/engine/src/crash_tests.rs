@@ -274,10 +274,15 @@ fn child() {
             }
             let _ = s.execute("diagnostics.crash_test", &json!({"mode": "abort"}));
         }
-        // The process dies after opening a design that runs on a kernel of its own.
-        "own_kernel_opened" => {
+        // The process dies after opening a design that runs on a kernel of its own: in the window, or in
+        // a session of its own beside it that built a box first.
+        "own_kernel_opened" | "own_kernel_opened_beside" => {
             let path = std::env::temp_dir().join(format!("solidcraft-crash-own-kernel-{}.sc", std::process::id()));
             s.execute("file.save", &json!({"path": path})).unwrap();
+            if mode == "own_kernel_opened_beside" {
+                s = s.fresh_for_background_work();
+                s.execute("solid.box", &json!({"length": 40, "width": 50, "height": 60})).unwrap();
+            }
             let probe = std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel);
             solidcraft_kernel::held_kernel::with_for_designs(probe, || s.execute("doc.open", &json!({"path": path}))).unwrap();
             let _ = std::fs::remove_file(path);
@@ -822,11 +827,11 @@ fn a_crash_report_names_the_kernel_of_the_design() {
 }
 
 /// The same command that ends the app on two kernels is two reports, each naming its kernel, also where
-/// the design came to its kernel by a command since the journal's base.
+/// the design came to its kernel by a command since the journal's base, or since a copy's own trace began.
 #[test]
 fn the_same_abort_on_two_kernels_is_two_reports() {
     let d = fresh_dir("two_kernels");
-    for mode in ["abort", "own_kernel_opened", "own_kernel_opened"] {
+    for mode in ["abort", "own_kernel_opened", "own_kernel_opened", "own_kernel_opened_beside"] {
         assert!(!run_child(&d, mode).1, "the child aborted");
         assert!(run_child(&d, "none").1);
     }
@@ -845,8 +850,25 @@ fn the_same_abort_on_two_kernels_is_two_reports() {
             (report["kernel"]["route"].as_str().unwrap().to_owned(), (s.count, report["base_kernel"]["route"].clone()))
         })
         .collect();
-    let want = [("all probe", 2, json!("all solidcore")), ("all solidcore", 1, Value::Null), ("probe first, solidcore the rest", 1, Value::Null)];
+    let want = [("all probe", 3, json!("all solidcore")), ("all solidcore", 1, Value::Null), ("probe first, solidcore the rest", 1, Value::Null)];
     assert_eq!(reports, want.map(|(route, count, base)| (route.to_owned(), (count, base))).into());
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// A full journal still says that the design came to another kernel: a crash after that is this kernel's.
+#[test]
+fn a_full_journal_names_the_kernel_the_design_came_to() {
+    let d = fresh_dir("full_kernel");
+    fs::create_dir_all(d.join("sessions")).unwrap();
+    let mut j = Journal::open(&d, &build(), now());
+    let probe = solidcraft_kernel::held_kernel::WorkKernel::only(std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel));
+    let on_the_probe = Document { runs_on: solidcraft_doc::kernel_stamp::RunsOn::only(probe), ..Document::default() };
+    j.bytes = MAX_JOURNAL_BYTES + 1;
+    j.run("doc.open", &json!({}));
+    j.follow(&std::sync::Arc::new(on_the_probe));
+    let read = read_journal_file(j.file.as_ref().unwrap().try_clone().unwrap());
+    assert_eq!((read.full, read.kernel.unwrap()["route"].as_str()), (true, Some("all probe")));
+    drop(j);
     let _ = fs::remove_dir_all(&d);
 }
 
@@ -857,10 +879,12 @@ fn a_report_is_replayed_on_the_kernel_it_names() {
     s.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
     let report = |route: &str| json!({"kernel": {"route": route, "versions": {}}});
     let probe = std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel);
+    let opened = json!({"kernel": {"route": "all probe"}, "base_kernel": {"route": "all solidcore"}});
+    let why = replay_on_its_kernel(&mut s, &opened).unwrap_err();
+    assert!(why.contains("probe"), "no command puts it there again in this build: {why}");
     solidcraft_kernel::held_kernel::with_for_designs(probe, || {
         replay_on_its_kernel(&mut s, &report("all solidcore")).unwrap();
         assert_eq!(s.doc.runs_on.name(), None, "it ran on the program's");
-        let opened = json!({"kernel": {"route": "all probe"}, "base_kernel": {"route": "all solidcore"}});
         replay_on_its_kernel(&mut s, &opened).unwrap();
         assert_eq!(s.doc.runs_on.name(), None, "a command put it on the test kernel, and does so again");
         replay_on_its_kernel(&mut s, &report("all probe")).unwrap();

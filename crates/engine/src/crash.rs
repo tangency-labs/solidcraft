@@ -1081,6 +1081,8 @@ impl Compute {
 
 struct ComputeTrace {
     base: Option<ComputeBase>,
+    /// The kernel of its own the design ran on at the `base`.
+    base_kernel: Option<Value>,
     doc: std::sync::Weak<Document>,
     commands: Vec<Value>,
     bytes: u64,
@@ -1132,8 +1134,10 @@ pub(crate) fn compute_begin(s: &mut Session, id: &str, params: &Value) -> Option
         (j.path.as_ref()?.with_extension(format!("compute-{seq}")), base)
     };
     let doc = std::sync::Arc::downgrade(&s.doc);
+    let kernel = own_kernel(&s.doc);
     let compute = s.crash_compute.as_mut()?;
-    let trace = compute.trace.get_or_insert_with(|| Box::new(ComputeTrace { base, doc: doc.clone(), commands: Vec::new(), bytes: 0 }));
+    let new = || Box::new(ComputeTrace { base, base_kernel: kernel.clone(), doc: doc.clone(), commands: Vec::new(), bytes: 0 });
+    let trace = compute.trace.get_or_insert_with(new);
     if !trace.doc.ptr_eq(&doc) {
         trace.forget_replay();
     }
@@ -1152,8 +1156,15 @@ pub(crate) fn compute_begin(s: &mut Session, id: &str, params: &Value) -> Option
         trace.forget_replay();
     }
     let thread = std::thread::current().name().map(|name| limited(name, 63));
-    let record =
-        json!({"base": trace.base, "commands": trace.commands, "running": command, "thread": thread, "kernel": own_kernel(&s.doc)}).to_string();
+    let record = json!({
+        "base": trace.base,
+        "base_kernel": trace.base_kernel,
+        "commands": trace.commands,
+        "running": command,
+        "thread": thread,
+        "kernel": kernel,
+    })
+    .to_string();
     // One small file per active command keeps concurrent copies separate. A file cut short
     // during the write does not name a command that had yet to start.
     let Ok(mut file) = OpenOptions::new().write(true).create_new(true).open(&path) else {
@@ -1201,15 +1212,20 @@ fn only_kernel(kernel: &Value) -> Option<&str> {
 
 /// Puts the design a report is replayed on, `s`, on the kernel it ran on at the start of the replay, for
 /// a design that ran on one of its own: built again there, unless opening it here did so. A command that
-/// put the design on another kernel does so again.
+/// put the design on another kernel, the one it crashed on, does so again where designs run on that one.
 ///
 /// # Errors
-/// This build doesn't have that kernel: the replay would say nothing about the crash.
+/// This build doesn't have one of the two: the replay would say nothing about the crash.
 pub fn replay_on_its_kernel(s: &mut Session, report: &Value) -> std::result::Result<(), String> {
     use solidcraft_kernel::held_kernel::{WorkKernel, for_designs};
-    let own = own_kernel(&s.doc);
-    let here = own.clone().or_else(|| serde_json::to_value(solidcraft_kernel::kernel_route()).ok());
+    let program = serde_json::to_value(solidcraft_kernel::kernel_route()).ok();
+    let here = own_kernel(&s.doc).or_else(|| program.clone());
     let then = report.get("base_kernel").or_else(|| report.get("kernel"));
+    let crashed_on = report.get("kernel").and_then(only_kernel);
+    let by_a_command = crashed_on.filter(|name| ![then, program.as_ref()].iter().any(|k| k.and_then(only_kernel) == Some(name)));
+    if let Some(name) = by_a_command.filter(|name| for_designs().is_none_or(|kernel| kernel.name() != *name)) {
+        return Err(format!("the design crashed on the kernel {name}, and this build runs no designs on it"));
+    }
     let Some(name) = then.and_then(only_kernel).filter(|name| here.as_ref().and_then(only_kernel) != Some(name)) else {
         return Ok(());
     };
@@ -1295,11 +1311,11 @@ impl Journal {
     }
 
     /// The design is `doc` after a command: says so where that put it on another kernel, as opening a
-    /// design does.
+    /// design does. A full journal takes this line too: a crash is told apart by its kernel.
     fn follow(&mut self, doc: &std::sync::Arc<Document>) {
         self.last_doc = std::sync::Arc::as_ptr(doc) as usize;
         let name = doc.runs_on.name();
-        if name != self.kernel && !self.full {
+        if name != self.kernel {
             self.record(&json!({ "kernel": own_kernel(doc) }));
         }
         self.kernel = name;
@@ -1411,6 +1427,7 @@ struct UnfinishedCompute {
     running: Value,
     thread: Option<String>,
     kernel: Option<Value>,
+    base_kernel: Option<Value>,
 }
 
 impl JournalRead {
@@ -1448,6 +1465,7 @@ impl JournalRead {
         match work.base {
             Some(ComputeBase::Fresh { ids }) => {
                 self.base = json!("new");
+                self.base_kernel = work.base_kernel;
                 self.ids = Some(ids);
             }
             Some(ComputeBase::Journal { generation, bytes }) if self.generation == Some(generation) && bytes <= MAX_JOURNAL_BYTES => {
