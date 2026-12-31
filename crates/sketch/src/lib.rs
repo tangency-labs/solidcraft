@@ -18,6 +18,7 @@
 
 pub mod cancel;
 mod construct;
+mod construction_freedom;
 mod curves;
 mod decompose;
 mod dims;
@@ -65,6 +66,8 @@ mod wire_fillet;
 mod wire_modify;
 mod wire_solve;
 
+pub use construction_freedom::ConstructionParts;
+pub use construction_freedom::drawing_dof;
 pub use curves::MAX_SPLINE_POINTS;
 pub use curves::ToleranceFit;
 pub use curves::arc_middle;
@@ -338,6 +341,7 @@ pub use symmetry_seed::axis_supports;
 pub use symmetry_seed::line_on_support;
 pub use symmetry_seed::mirror_target;
 pub use symmetry_seed::seed_distance;
+pub use text::MissingCharacters;
 pub use text::SavedTextGeometry;
 pub use text::SketchTextFontNote;
 pub use text::TextAlign;
@@ -347,6 +351,7 @@ pub use text::TextVerticalAlign;
 pub use text::missing_glyph_warning;
 pub use text::saved_text_geometry;
 pub use text::sketch_text_font_note;
+pub use text::sketch_text_missing_characters;
 pub use text::text_geometry;
 pub use text::text_geometry_in;
 pub use text::text_geometry_styled;

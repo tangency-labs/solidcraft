@@ -1,1 +1,0 @@
-blend: a chamfer longer than the short round face beside its edge keeps its flat where it runs on to the next face; it was cut far too deep there
