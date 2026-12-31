@@ -1239,6 +1239,53 @@ impl ThinSide {
     }
 }
 
+/// Which side of the sketch line (`normal: true`) or sketch plane (`normal: false`) a Rib or Web
+/// places its thickness on (#31936).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[serde(rename_all = "snake_case")]
+pub enum RibThicknessSide {
+    /// Centred on the curve or sketch plane (`-t/2 .. +t/2`). Default.
+    #[default]
+    Center,
+    /// Whole thickness on side 1 (`0 .. +t`: left of the curve in sketch space, or `+normal` of the sketch plane).
+    Side1,
+    /// Whole thickness on side 2 (`-t .. 0`: right of the curve in sketch space, or `-normal` of the sketch plane).
+    Side2,
+}
+
+impl RibThicknessSide {
+    pub fn is_center(&self) -> bool {
+        *self == RibThicknessSide::Center
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().replace([' ', '-'], "_").as_str() {
+            "center" | "centre" | "centered" | "centred" | "symmetric" => Some(Self::Center),
+            "side1" | "side_1" | "one_side" => Some(Self::Side1),
+            "side2" | "side_2" | "other_side" => Some(Self::Side2),
+            _ => None,
+        }
+    }
+
+    /// Thickness interval `(lo, hi)` across the sketch plane for `direction: in_plane`.
+    pub fn bounds(self, t: f64) -> (f64, f64) {
+        match self {
+            Self::Center => (-0.5 * t, 0.5 * t),
+            Self::Side1 => (0.0, t),
+            Self::Side2 => (-t, 0.0),
+        }
+    }
+
+    /// `(left, right)` non-negative offsets beside the curve for `direction: normal`.
+    pub fn normal_distances(self, t: f64) -> (f64, f64) {
+        match self {
+            Self::Center => (0.5 * t, 0.5 * t),
+            Self::Side1 => (t, 0.0),
+            Self::Side2 => (0.0, t),
+        }
+    }
+}
+
 /// Which ends of a thin extrude are closed (#8649): the start is the end at the sketch (or where
 /// the extrude starts; with a second side, that side's end; the low end of a symmetric one), the
 /// far end the one the distance runs to.
@@ -3270,6 +3317,11 @@ pub enum FeatureKind {
         /// face or `depth`. Ribs saved before this option grow to one side (#22902).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         symmetric: bool,
+        /// Which side of the sketch curve (with `normal`) or sketch plane (across the plane) the
+        /// wall's thickness sits on: centred (default), side 1 (`0..+t`), or side 2 (`-t..0`)
+        /// (#31936). Ribs saved before this option omit it and stay centred.
+        #[serde(default, skip_serializing_if = "RibThicknessSide::is_center")]
+        thickness_side: RibThicknessSide,
         /// A mirrored or patterned copy of a one-sided wall along the normal grows to the side
         /// of the sketch the rib's own wall took, carried to the copy. Ribs saved before this
         /// decide again at each copy (#37240).
@@ -8078,8 +8130,13 @@ pub struct Feature {
     /// finds the piece where no piece has the face the cut made any more (its outline drawn anew).
     /// A Split Body made since #39553 records its piece too, its largest the first time: the place of
     /// the piece among those the tool gives (`piece:1`), or a face name the body had that only that
-    /// piece holds (`lineage::kept_split_piece`). A `keep_name_at` point goes before it, and so does a whole
-    /// solid as the tool, whose inside keeps the name.
+    /// piece holds (`lineage::kept_split_piece`). A whole solid as the tool goes before it: its inside keeps the
+    /// name. A split by planes whose piece is picked by a point (`keep_name_at`, or the `at` of the one piece it
+    /// keeps) records the piece at the point when it was picked (#45358, `lineage::split_pick`): `[id, "picked"]`,
+    /// its side of the planes, which way each plane looked then, and of several pieces on that side the faces only
+    /// it has. What it had recorded without a point stays before that. Where that side is in several pieces later
+    /// and the faces don't tell one, the point decides among those. Without the `picked` entry, and by any
+    /// other tool, it decides among all.
     /// A join an older build made has it stored as its design opens, where the saved bodies tell
     /// which piece kept the name (#37253).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -13005,11 +13062,15 @@ impl Document {
         moved_from: Option<&Sketch>,
         analysis: solidcraft_sketch::Analysis,
     ) -> Result<solidcraft_sketch::SolveReport> {
+        // Where links moved the lines already, the labels still stand beside where they were.
+        let labels = solidcraft_sketch::angle_labels(moved_from.unwrap_or(sk));
         // The solve stops with the evaluation it runs for: the app's Cancel, a design that closed.
-        match solidcraft_kernel::stop_token() {
+        let report = match solidcraft_kernel::stop_token() {
             Some(token) => solidcraft_sketch::cancel::within(&token, || self.solve_sketch_settled(vals, sk, stored, moved_from, analysis)),
             None => self.solve_sketch_settled(vals, sk, stored, moved_from, analysis),
-        }
+        }?;
+        solidcraft_sketch::keep_angle_labels(sk, &labels);
+        Ok(report)
     }
 
     /// The solve, then again while the sketch's dimensions that use its own driven dimensions

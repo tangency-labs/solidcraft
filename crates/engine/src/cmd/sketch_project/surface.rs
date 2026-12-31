@@ -290,6 +290,7 @@ pub(super) fn project_to_surface(s: &mut Session, p: &Value) -> Result<Value> {
             for (body, at) in &faces {
                 let src = input.on_face(body.clone(), *at, direction, past_edge);
                 check_link_source(s, id, &src, CMD)?;
+                let src = own_part_source(s, src);
                 let what = src.describe();
                 match add_link_noting_cut(s, doc, id, sk, LinkKind::Project, src, None).map_err(|e| bad(CMD, format!("{what}: {e}"))) {
                     Ok((link, cut)) => {
