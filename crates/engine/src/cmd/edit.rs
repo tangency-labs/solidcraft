@@ -6623,7 +6623,7 @@ fn picked_profiles(state: &solidcraft_doc::ModelState, was: &FeatureKind, now: &
     let solved = state.sketch(*sketch).filter(|_| sketch == same)?;
     let each = |sel: &solidcraft_doc::ProfileSel| {
         let built = solidcraft_doc::select_profiles(solved, sel).ok()?;
-        let at = |region: &solidcraft_geom::Region2| solidcraft_sketch::profile_at_point(&solved.profiles, region.interior_point());
+        let at = |region: &cad_values::Region2| solidcraft_sketch::profile_at_point(&solved.profiles, region.interior_point());
         let picks = built.iter().map(at).collect::<Option<Vec<usize>>>()?;
         let different = picks.iter().collect::<std::collections::BTreeSet<_>>().len() == picks.len();
         different.then_some(picks)
