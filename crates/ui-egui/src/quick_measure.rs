@@ -168,8 +168,7 @@ fn start(app: &SolveApp, key: &Key) -> Option<std::sync::mpsc::Receiver<Option<V
 /// pieces of its rim is one edge: alone it measures as that circle, among others it counts once.
 /// `None`: nothing to show.
 fn measure(session: &solidcraft_engine::Session, selection: &[Sel]) -> Option<Value> {
-    let lengths =
-        selection.iter().all(|s| matches!(s, Sel::Edge { .. } | Sel::CutEdge { .. } | Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. }));
+    let lengths = length_selection(selection);
     if selection.len() <= 2 {
         if selection.len() == 2 && lengths {
             let edges = distinct_edges(session, selection)?;
@@ -194,8 +193,7 @@ fn measure(session: &solidcraft_engine::Session, selection: &[Sel]) -> Option<Va
         return None;
     }
     if lengths {
-        let edges = distinct_edges(session, selection)?;
-        let mut r = json!({"count": edges.len(), "total_length_mm": edges.iter().map(|(_, length)| length).sum::<f64>()});
+        let mut r = length_total(session, selection)?;
         // Edges that close a flat loop: the area inside too (#37717).
         if let Some(enclosed) = session.measure_items(selection).get("enclosed") {
             r["enclosed"] = enclosed.clone();
@@ -208,6 +206,18 @@ fn measure(session: &solidcraft_engine::Session, selection: &[Sel]) -> Option<Va
         total += r.get("items").and_then(|items| items.get(0))?["area_mm2"].as_f64()?;
     }
     Some(json!({"count": selection.len(), "total_area_mm2": total}))
+}
+
+pub(crate) fn length_selection(selection: &[Sel]) -> bool {
+    selection.iter().all(|s| matches!(s, Sel::Edge { .. } | Sel::CutEdge { .. } | Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. }))
+}
+
+/// Shared with Measure: a curve (including a spline) need only be measurable on its own.
+/// A missing length invalidates the whole sum.
+pub(crate) fn length_total(session: &solidcraft_engine::Session, selection: &[Sel]) -> Option<Value> {
+    let edges = distinct_edges(session, selection)?;
+    let total = edges.iter().map(|(_, length)| length).sum::<f64>();
+    total.is_finite().then(|| json!({"count": edges.len(), "total_length_mm": total}))
 }
 
 /// The selected edges and sketch curves with their lengths, a whole circle once however many

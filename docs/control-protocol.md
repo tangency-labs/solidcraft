@@ -641,15 +641,15 @@ reads, writes or deletes (command paths such as `file.export`'s `path` or `doc.r
 symlinks are resolved, or the request fails with `… outside the folders this agent may use …`.
 The app adds its own recovery folder. With `allow_paths`, `design_folders: ["/abs/folder", …]`
 (at most 16) names folders the agent opened or saved a design in; each counts on the open design
-folder's terms (hidden files stay out of reach). When `allow_open_design: true` is also sent (as a
-bridged MCP server started without any `--allow-path` does) or the request belongs to an in-app
+folder's terms (hidden files stay out of reach). When `allow_open_design: true` is also sent (as
+bridged MCP servers of 0.78 and earlier started without any `--allow-path` do) or the request belongs to an in-app
 assistant turn, the app also adds the open design's folder when it lies safely inside the home or
 temporary folder and not in a hidden folder. Otherwise, while the active design's saved file lies
 outside the caller's folders, commands that read, edit, export, render, or replace the active
 design are refused (`… outside the folders this caller may use …`); `document.list`,
 `document.activate`, `mcp.options`, `engine.commands`, `doc.recovery_list`, and `doc.open` /
 `file.new` with `new_tab: true` remain available so the caller can switch to or open a design in
-its own folders. The bridged MCP server sends its folders this way on every request
+its own folders. A bridged MCP server started with `--allow-path` sends its folders this way on every request
 ([mcp.md](mcp.md)). Without `allow_paths` file paths are not limited: a client holding the token
 can do what the user can.
 
@@ -1501,6 +1501,7 @@ One setting per line, sorted by name. A change that adds a setting adds its own 
 - `angle_decimals`
 - `ask_import_options` (default true: ask for available file import options, including SVG placement when opening from the desktop File menu or its shortcut. False opens those files with their default import settings. Preferences → General → Dialogs, handle `prefs:ask_import_options`.)
 - `auto_operation` (default true: feature windows choose Join, New Body or Cut from what their material touches until one is picked; false: each keeps the operation it opens with, Extrude its own Join or Cut)
+- `axis_orbit_keys` (default false: X, Y or Z pressed during a mouse orbit drag turns the model about that world axis alone while the key is held, the last one pressed when several are; let go, the drag is an ordinary orbit again; no shortcut sees a key pressed during the drag, and at any other time the keys keep their shortcuts; #5398)
 - `background_image` (string, default empty: a picture's file, shown behind the model and covering the window from its centre; a photo stored turned by its EXIF orientation is shown upright, #19138).
 - `background_shader` (string, default empty: none; `plugin-id/shader-id` draws that installed plugin's background effect behind the model, `shaders@0.1`).
 - `browser_arrow_keys` (default true: while the Browser has the keyboard, which a click on one of its rows gives it and a click elsewhere takes back, the arrow keys stop on every row: Up/Down step to the next row, Left closes an open row or goes out to the row holding it, Right opens a closed row or goes in to its first row, Enter opens the row and F2 renames it, and the arrows, with or without Shift, Ctrl or Alt, do not move the view; nor does that Enter run a command bound to it. An item is selected when a key reaches it, as a plain click selects it; the rows whose click picks something of their own (components and the design row, joints, motion links, canvases, named views, notes, History folders, sketch groups, projections and patterns, the Render workspace's settings) are items, which a key picks alone but never unpicks (a key on a Render shot selects it without switching to it). A folder, or another row that is no item, takes the keyboard with an outline and selects nothing (a click on it gives it the keyboard too); false: the arrows always turn the view, as before #17931; the Browser also lets them go while its name editor is open)
@@ -1532,6 +1533,7 @@ One setting per line, sorted by name. A change that adds a setting adds its own 
 - `dimension_step_deg` (default 1, 0.001…180: what the dimension window's arrows, Up/Down and the wheel over its field add to an angle, in degrees)
 - `dimension_step_mm` (default 1, 0.001…1000: what the window's arrows, Up/Down and the wheel over its field add to a length, in millimetres, written in the unit the value is written in)
 - `dimension_text_scale` (default 1, 0.5…2.5: how far a sketch dimension's text is scaled; it applies in the open sketch and to Show Dimensions, #14121)
+- `dimension_values_centred` (default false; a mode of the Dimension tool, set in the Sketch Palette under More, not on a Preferences page. True: each new dimension's value goes halfway between the ends of its dimension line, halfway round an angle or arc, at the pointer's distance; a radius or diameter stays at the pointer; values already placed or dragged afterwards stay; #26661)
 - `drag_arrow_scale` (1…2, default 1: how large the arrows that drag a value in the view are drawn and how near a press takes them, a multiple of their usual size; Preferences › Tools › Drag arrow size, #38924)
 - `escape_twice_finishes_sketch` (default false: Esc only cancels the tool, dialog or selection and the sketch stays open until Finish Sketch; true: in a sketch, two quick presses of Esc (0.4 s apart or less) with no tool or dialog left to cancel finish it, #12069. Preferences saved before the default changed read it as false once)
 - `export_name` (string, default empty: each export offers the design's name, or a mesh its body's; otherwise the name File › Export and Save As Mesh offer, with `{design}`, `{body}` (the exported body's name), `{source}` (the name of the file it was imported from) and the design properties (`{project}`, `{part_number}`, `{revision}`, `{author}`, `{organization}`, `{description}`, `{license}`) replaced; [export file names](book/src/guide/files.md#export-file-names))
@@ -1654,6 +1656,7 @@ One setting per line, sorted by name. A change that adds a setting adds its own 
 - `sketch_construction_lines` (default true: show the Construction Line tool family in Sketch CREATE; false restores the earlier menu)
 - `sketch_exit_view` (`keep` (default: the view stays where it is when a sketch ends), `previous` (back to the view from before the sketch), `unless_rotated` (back unless the sketch view was turned))
 - `sketch_infer_constraints` (default true, set in the Sketch Palette under Feature Options while Line is active). Turn it off to snap line endpoints to geometry without adding automatic direction or alignment constraints. Typed dimensions and the Snap checkbox are independent.
+- `sketch_line_scale` (1…3, default 1: how thick sketch curves are drawn, a multiple of their usual width, in the open sketch and in finished ones; selected and hovered curves are as much wider; Preferences › Sketch › Sketch line thickness, #12374)
 - `sketch_mirror_auto_line` (default true: opening Sketch Mirror uses the only preselected straight construction line of the active sketch as its reference; unselected lines do not count; false keeps manual reference selection)
 - `sketch_move_classic` (default false: Move/Copy Sketch Entities shows its X/Y/Z triad, and a drawn 3D point drags freely; true: only its X Distance arrow, and a clicked drawn 3D point gets its own arrows, as before)
 - `sketch_open_look_at` (default true: creating or editing a sketch turns the view to face it; false leaves the view as it is, and Look At faces the sketch when asked)

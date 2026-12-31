@@ -1423,6 +1423,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 wall,
                 wall_side,
                 wall2,
+                wall_ends,
                 ..
             } = &mut d.kind
             else {
@@ -1440,6 +1441,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             let location_tip = extrude_tip("Wall Location", tr!("ui.extrude_location_tip"));
             let wall_tip = extrude_tip("Wall Thickness", tr!("ui.extrude_wall_tip"));
             let outside_tip = extrude_tip("Thickness Outside", tr!("ui.extrude_outside_tip"));
+            let ends_tip = extrude_tip("ui.extrude_close_ends", tr!("ui.extrude_close_ends_tip"));
             let mut options = vec![Field::toggle("thin", "Thin Extrude", thin).with_help(&thin_tip)];
             if *direction != 2 {
                 options.push(Field::toggle("reverse", "Reverse Direction", &mut reverse).with_help(&reverse_tip));
@@ -1452,6 +1454,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 if second_wall {
                     options.push(Field::positive("wall2", "Thickness Outside", wall2, "").with_help(&outside_tip));
                 }
+                options.push(Field::choice("ex_wall_ends", "ui.extrude_close_ends", wall_ends, &WALL_END_LABELS).with_help(&ends_tip));
             }
             if cuts {
                 options.push(keep_removed_field(&mut keep));
@@ -1607,8 +1610,10 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             }
             // A round bigger than a face beside its edge keeps that face's far edge (#30466), the
             // default for a new fillet; off, it rolls past it, as a fillet saved before the
-            // option does. Kept in `extra` as solid.fillet's `overflow`.
-            let kept_edges = d.extra.get("overflow").and_then(Value::as_str) != Some("roll_past");
+            // option does. A chamfer cuts past it unless asked to keep it (#7272). Kept in `extra`
+            // as the command's `overflow`.
+            let overflow = d.extra.get("overflow").and_then(Value::as_str);
+            let kept_edges = if *chamfer { overflow == Some("keep_edges") } else { overflow != Some("roll_past") };
             let mut keep_edges = kept_edges;
             let mut sheet_corners = d.sheet_corners && !full_round && !between;
             let mut options = Vec::new();
@@ -1620,15 +1625,21 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                     );
                 }
             }
-            if !*chamfer && !full_round {
+            if !full_round {
                 // Greyed where it has no effect yet: a fillet other than a constant round of the
                 // radius asked, or several edges picked at once, rolls past (#30612, #30568). It
-                // still saves `keep_edges`, so the fillet keeps the edge once those land.
+                // still saves `keep_edges`, so the fillet keeps the edge once those land. A
+                // chamfer keeps the edge for equal distances only (#7272).
                 // (not an option `fillet_option_applies` drops: a fillet's saved `overflow` is
                 // always sent, so editing it never changes its choice)
-                let lone = lone_fillet_edge(&app.session, selection::items(&d.inputs, 0), between);
-                let applies = keep_edges_applies(&d.extra) && lone;
-                let help = if applies { tr!("ui.fillet_keep_edges_tip") } else { tr!("ui.fillet_keep_edges_not_yet") };
+                let lone = lone_fillet_edge(&app.session, selection::items(&d.inputs, 0), between && !*chamfer);
+                let applies = lone && if *chamfer { *ctype == 0 } else { keep_edges_applies(&d.extra) };
+                let help = match (*chamfer, applies) {
+                    (true, true) => tr!("ui.chamfer_keep_edges_tip"),
+                    (true, false) => tr!("ui.chamfer_keep_edges_not_yet"),
+                    (false, true) => tr!("ui.fillet_keep_edges_tip"),
+                    (false, false) => tr!("ui.fillet_keep_edges_not_yet"),
+                };
                 options.push(Field::toggle("keep_edges", "ui.fair_keep_edges", &mut keep_edges).enabled(applies).with_help(help));
             }
             options.push(Field::toggle("preview", "Preview", &mut d.preview_enabled).with_help(tr!("ui.fillet_options_tip")));
@@ -2321,8 +2332,8 @@ fn scale_type_switched(kind: &mut Kind, was: usize) {
     }
 }
 
-/// Scale's To size opens at the size the picked bodies have, and follows the picks: a size nobody
-/// changed becomes the new bodies', one that was typed stays.
+/// Scale's To size opens at the size the picked bodies have, and follows the picks and the design: a
+/// size nobody changed becomes the one the bodies have now, one that was typed stays.
 fn show_scale_size(app: &SolveApp, d: &mut Dialog) {
     let Kind::Scale { by: super::SCALE_TO_SIZE, size, present, .. } = &mut d.kind else { return };
     // A field left empty follows the picks again.
@@ -2330,7 +2341,8 @@ fn show_scale_size(app: &SolveApp, d: &mut Dialog) {
         *typed = !size.trim().is_empty() && (*typed || size != present);
     }
     let picks = selection::items(&d.inputs, 0);
-    if d.mode_drafts.scale_picks.as_deref() == Some(picks) {
+    let revision = app.session.revision;
+    if d.mode_drafts.scale_measured.as_ref().is_some_and(|(at, of)| *at == revision && of == picks) {
         return;
     }
     // Bodies that can't be sized together show no size here; the command says why.
@@ -2344,7 +2356,7 @@ fn show_scale_size(app: &SolveApp, d: &mut Dialog) {
         }
         *present = now;
     }
-    d.mode_drafts.scale_picks = Some(picks.to_vec());
+    d.mode_drafts.scale_measured = Some((revision, picks.to_vec()));
 }
 
 /// A construction plane's Reverse normal, or an axis's Reverse direction (#30164), under the
@@ -2733,7 +2745,8 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             keep_circle_starts_row(host, &mut d.extra);
         }
         Kind::Sweep { operation, opts } => {
-            crate::dialogs_sweep::orientation_row(host, opts, "sw");
+            let picks = crate::dialogs_sweep::Picks { inputs: &mut d.inputs, active: &mut d.active, drafts: &mut d.mode_drafts };
+            enter |= crate::dialogs_sweep::orientation_row(host, opts, picks, "sw");
             crate::op_auto::component_op_row(host, "sw_op", operation, &mut d.op_auto);
             let operation = *operation;
             enter |= crate::dialogs_new_component::name_row(d, host);
@@ -2983,7 +2996,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::Gusset(k) => enter |= crate::dialogs_gusset::rows(app, host, k),
         Kind::FramePlate(k) => enter |= crate::dialogs_frame_plate::rows(app, host, k),
         Kind::Assembly(k) => enter |= crate::dialogs_assembly::rows(app, host, k, &mut d.inputs, &mut d.active),
-        Kind::Measure { result, of, show, dual_units, part_axes, spacing, enclosed, labels, .. } => {
+        Kind::Measure { result, of, show, dual_units, part_axes, spacing, enclosed, labels, at, .. } => {
             let mut quick = app.preferences.quick_measure;
             render(
                 host,
@@ -2995,7 +3008,13 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                 let _ = app.run("view.quick_measure", json!({"on":quick}));
             }
             let drawn = labels.hovered_axis;
+            let options = (*spacing, *enclosed);
             let kept = measure_rows(app, host, result.as_ref(), of, show, (dual_units, part_axes), (spacing, enclosed), &mut labels.hovered_axis);
+            // The same open chain gives a length or a refusal, depending on the request.
+            if options != (*spacing, *enclosed) {
+                *at = None;
+                host.request_repaint();
+            }
             // The view was painted before these rows: paint it again for the new hover.
             if labels.hovered_axis != drawn {
                 host.request_repaint();
@@ -3337,7 +3356,7 @@ fn area_moment_rows(app: &SolveApp, host: &mut impl ToolBody, moments: &Value, d
 /// offers centre to centre, closest and farthest), its ΔX/Y/Z and the angle between two items;
 /// for three or more round items, their spacing ([`measure_spacing_rows`]); for a circle alone,
 /// its size ([`measure_circle_rows`]); for the edges of a closed flat loop, the area inside and the
-/// perimeter. `picks`: what `r` measured.
+/// perimeter; for an open chain, its total length. `picks`: what `r` measured.
 /// `measurement.add`'s parameters for a Keep button pressed.
 fn measure_rows(
     app: &SolveApp,
@@ -3397,9 +3416,20 @@ fn measure_rows(
     let secondary_mm = |value: &Value| (*dual).then(|| value.as_f64().map(|value| crate::prefs::show_measure_secondary(app, value, 1))).flatten();
     let copy_mm = |value: &Value| value.as_f64().map(|value| crate::prefs::show_measure(app, value, 1, *dual)).unwrap_or_default();
     let mut rows = Vec::new();
+    if let Some(total) = r.get("total_length_mm").filter(|v| v.is_number()) {
+        rows.push((
+            "total_length".to_owned(),
+            tr!("measure.total_length").to_owned(),
+            primary_mm(total),
+            secondary_mm(total),
+            copy_mm(total),
+            None,
+            true,
+        ));
+    }
     // The area inside a loop is what was asked for: it comes before the length of every edge.
     let items_last = r["enclosed"].is_object();
-    let mut kept = if items_last { None } else { measured_item_rows(app, host, &keep, items, *dual, false) };
+    let mut kept = if items_last || items.is_empty() { None } else { measured_item_rows(app, host, &keep, items, *dual, false) };
     area_moment_rows(app, host, &r["area_moments"], *dual);
     let current = distance.as_ref().map(|(now, ..)| *now);
     if let Some((_, distance, a, b)) = distance {
@@ -5210,6 +5240,61 @@ mod tests {
             h.frames(2);
             h.app.run("timeline.delete", json!({"features": [saved]})).unwrap();
         }
+    }
+
+    /// #7272: the Chamfer window offers Keep Edges, off for a new chamfer as the command is, and
+    /// sends it once it is turned on or off. A step 10 x 10 and 5 high on a longer block, chamfered
+    /// 7 along its top edge, is cut into the block below when off (7 x 7 / 2 x 10 = 245 goes), and
+    /// ends on the step's foot when on: 7 x 5 / 2 x 10 = 175. It is greyed for two distances and
+    /// for several edges.
+    #[test]
+    fn a_chamfer_keeps_the_far_edge_when_asked_in_its_window() {
+        const TOGGLE: &str = "dialog:checkbox:Keep edges";
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width":1400,"height":1000}));
+        sample(&mut h);
+        h.app.run("solid.box", json!({"length":10,"width":15,"height":5,"corner":[0,-5,-5],"operation":"join"})).unwrap();
+        let volume = |h: &Harness| crate::open_meshing::session_world(&h.app.session).body("Body1").unwrap().measure().unwrap().volume;
+        let whole = volume(&h);
+        let edge = edge_sel(&h.app.session, Vec3::new(5.0, 0.0, 5.0)).unwrap();
+        h.app.session.selection = vec![edge];
+        h.step(&json!({"start":"solid.chamfer"})).unwrap();
+        h.frames(4);
+        let sent = |h: &Harness| {
+            let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+            commands.first().unwrap().1.clone()
+        };
+        let set = |h: &mut Harness, to: usize, size: &str| {
+            if let Some(Dialog { kind: Kind::Fillet { ctype, radius, .. }, .. }) = h.app.dialog.as_mut() {
+                *ctype = to;
+                *radius = size.into();
+            }
+            h.frames(3);
+        };
+        set(&mut h, 0, "7 mm");
+        assert!(sent(&h).get("overflow").is_none(), "off, as the command is");
+        for overflow in ["keep_edges", "roll_past", "keep_edges"] {
+            h.step(&json!({"click":{"handle": TOGGLE}})).unwrap();
+            h.frames(3);
+            assert_eq!(sent(&h)["overflow"], json!(overflow));
+        }
+        // greyed, a click changes nothing
+        set(&mut h, 1, "7 mm");
+        h.step(&json!({"click":{"handle": TOGGLE}})).ok();
+        h.frames(3);
+        assert_eq!(sent(&h)["overflow"], json!("keep_edges"), "two distances");
+        set(&mut h, 0, "7 mm");
+        let one = h.app.dialog.as_ref().unwrap().inputs[0].items.clone();
+        set_edges(&mut h, 2);
+        h.step(&json!({"click":{"handle": TOGGLE}})).ok();
+        h.frames(3);
+        assert_eq!(sent(&h)["overflow"], json!("keep_edges"), "two edges");
+        h.app.dialog.as_mut().unwrap().inputs[0].items = one;
+        h.frames(3);
+        h.step(&json!({"widget":"OK"})).unwrap();
+        h.frames(4);
+        let taken = whole - volume(&h);
+        assert!((taken - 175.0).abs() < 1e-6, "took {taken}");
     }
 
     /// Setback shows the command's default as an editable length that follows the radius until

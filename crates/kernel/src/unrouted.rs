@@ -270,6 +270,16 @@ pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body
     solidcraft_kernel_solidcore::boundary_surface(u, v)
 }
 
+/// [`solidcraft_kernel_solidcore::boundary_side_seams`]: a measurement, which marks no family.
+pub fn boundary_side_seams(
+    made: &Body,
+    curve: &BoundaryCurve,
+    samples: usize,
+    tolerances: crate::ContinuityTolerances,
+) -> Result<Option<crate::ContinuityReport>> {
+    solidcraft_kernel_solidcore::boundary_side_seams(made, curve, samples, tolerances)
+}
+
 /// [`solidcraft_kernel_solidcore::boundary_surface_noted`], marking the Loft operation's family used.
 pub fn boundary_surface_noted(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<(Body, Vec<crate::BoundaryNote>)> {
     let _ = which(OpKind::Loft);
@@ -291,6 +301,16 @@ pub fn patch_path(path: &PointPath, crown: f64) -> Result<Body> {
     let _ = which(OpKind::Loft);
     crate::held_kernel::only_solidcore(&[], OpKind::Loft.name())?;
     solidcraft_kernel_solidcore::patch_path(path, crown)
+}
+
+/// [`solidcraft_kernel_solidcore::ruled_chain_edge_direction`].
+pub fn ruled_chain_edge_direction(
+    body: &Body,
+    old_edges: &[Vec3],
+    old_chain_side: Option<(Vec3, Vec3)>,
+    new_edges: &[Vec3],
+) -> Result<Option<(Vec3, Vec3)>> {
+    solidcraft_kernel_solidcore::ruled_chain_edge_direction(body, old_edges, old_chain_side, new_edges)
 }
 
 /// [`solidcraft_kernel_solidcore::ruled_surface_noted`], marking the Loft operation's family used.

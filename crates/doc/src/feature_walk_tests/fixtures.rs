@@ -246,6 +246,11 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
                 "orientation": {"direction": [0, 1, 0]}, "twist": "sweep.twist", "scale": "sweep.scale"}),
         ),
         (
+            "sweep_square_to_faces",
+            json!({"type": "sweep", "sketch": 1, "profiles": {"type": "all"}, "path_sketch": 2, "path": ["l1"],
+                "orientation": {"faces": {"body": "B", "faces": [o, o], "angle": "sweep.angle"}}, "twist": "sweep.twist"}),
+        ),
+        (
             "sweep_short_of_path_ends",
             json!({"type": "sweep", "sketch": 1, "profiles": {"type": "all"}, "path_sketch": 2, "path": ["l1"],
                 "start_offset": "sweep.start_offset", "end_offset": "sweep.end_offset"}),
@@ -547,6 +552,7 @@ pub(super) fn with_refs(name: &str, mut v: Value) -> Value {
         | "revolve"
         | "sweep"
         | "sweep_options"
+        | "sweep_square_to_faces"
         | "sweep_short_of_path_ends"
         | "pipe"
         | "coil"
