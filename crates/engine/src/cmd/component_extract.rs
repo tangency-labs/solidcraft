@@ -3016,6 +3016,11 @@ fn history_brought_in(
                 plane.clone_from(saved);
             }
         }
+        for general in &mut d.annotations.general {
+            if let Some(saved) = s.doc.annotations.general.iter().find(|saved| saved.id == general.id) {
+                general.clone_from(saved);
+            }
+        }
         d.assembly.intended_contacts = s.doc.assembly.intended_contacts.clone();
         for side in d.assembly.intended_contacts.iter_mut().flat_map(|c| [&mut c.a, &mut c.b]) {
             if let solidcraft_doc::motion::ContactSide::Body(name) = side

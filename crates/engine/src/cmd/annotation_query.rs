@@ -14,18 +14,23 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
-use solidcraft_doc::annotations::{AnnotationId, AnnotationPlane, ModelControls, ModelDatum, ModelFrame, features_named};
+use solidcraft_doc::annotations::{
+    AnnotationId, AnnotationPlane, Annotations, GeneralSpecification, ModelControls, ModelDatum, ModelFrame, features_named,
+};
 use solidcraft_doc::drawing::dimension::{Reference, ReferencePart, Status};
 use solidcraft_doc::model_ref::{ModelEdge, ModelFace};
 use solidcraft_doc::persistent_name::{EdgeName, FaceName, same_edge};
+use solidcraft_geom::gdt::{Characteristic, DatumReference, Zone};
 use solidcraft_sketch::{Constraint, ConstraintKind, DimensionTolerance};
 
 use super::CommandSpec;
 use super::annotation::{PlaneNow, body_maker, dimension_text, has_component, plane_now, reference_status, references};
 use super::annotation_check::{kind_of, on_plane, plane_finding};
+use super::annotation_general::{Faces, Facts, component_requirement, face_requirement};
 use super::annotation_rules::faces_between;
 use crate::params::bad;
 use crate::schema::annotation::{CheckFinding, CheckKind, KindParam, ReferenceResult};
+use crate::schema::annotation_general::{GeneralRequirement, Source};
 use crate::schema::annotation_query::{
     DatumUse, DimensionResult, Measures, OnParam, QueryParams, QueryResult, RequirementFinding, RequirementResult, StandardFrom, StandardInUse,
     StatusWord, TargetResult, ToleranceResult, Unit,
@@ -45,7 +50,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(QUERY, "Query Annotatio
     .read_only()
     .contract(&CONTRACT)
     .output(output_schema_for::<QueryResult>)
-    .params("on?: {face: a face} | {edge: an edge} | {name: a persistent name, body?, path?}; feature?: id or name of the step that made it; component?: id; plane?: id; kind?: frame|datum|dimension; status?: ok|lost|ambiguous|suppressed|failed|unmeasurable; needs_attention?; members?; limit? (1 to 1000, default 200); offset? → {items: [{id, kind, component, plane, text, standard: {name, from: chosen|units}, status, findings?, …}], total, offset, truncated}: what is required of the model, each requirement once. A wall or a rim of a hole asks about the whole hole: its size, its tolerances and each datum they use, once each (through says which tolerances use it). id (frame/7, datum/5, dimension/4/k1) stays the same when steps move, names change or the design is opened again. A tolerance has characteristic, tolerance_mm, zone, modifiers, filters and datums in order, each with its id; a dimension measures, nominal, upper, lower, unit (mm|deg), fit and role; one on a dimension has of. findings are annotation.check's. One whose face is gone or suppressed stays, and says why; name finds it by the name it was saved with. targets, the faces, edges and corners it is on, has only those not found unless members: true. Dimensions of ordinary sketches are not among the items: annotation.list has them. Read-only.")];
+    .params("on?: {face: a face} | {edge: an edge} | {name: a persistent name, body?, path?}; feature?: id or name of the step that made it; component?: id; plane?: id; kind?: frame|datum|dimension; status?: ok|lost|ambiguous|suppressed|failed|unmeasurable; needs_attention?; members?; include_general?; limit? (1 to 1000, default 200); offset? → {general?, items: [{id, kind, component, plane, text, standard: {name, from: chosen|units}, status, findings?, …}], total, offset, truncated}: what is required of the model, each requirement once. A wall or a rim of a hole asks about the whole hole: its size, its tolerances and each datum they use, once each (through says which tolerances use it). id (frame/7, datum/5, dimension/4/k1) stays the same when steps move, names change or the design is opened again. A tolerance has characteristic, tolerance_mm, zone, modifiers, filters and datums in order, each with its id; a dimension measures, nominal, upper, lower, unit (mm|deg), fit and role; one on a dimension has of. With include_general each dimension has effective, the tolerance that holds for it and where that is from, and general says for each face asked about which surface profile holds: its own, or the one of its component's general tolerance, whose datums are then among the items. Without a face it says what each general tolerance requires. findings are annotation.check's. One whose face is gone or suppressed stays, and says why; name finds it by the name it was saved with. targets, the faces, edges and corners it is on, has only those not found unless members: true. Dimensions of ordinary sketches are not among the items: annotation.list has them. Read-only.")];
 
 /// An annotation plane with its dimensions as the model has them now.
 struct Host<'a> {
@@ -63,8 +68,8 @@ enum Record<'a> {
 struct Row<'a> {
     host: &'a Host<'a>,
     record: Record<'a>,
-    /// The frames that brought a datum in that isn't itself on what was asked about.
-    through: Vec<u64>,
+    /// The tolerances that brought a datum in that isn't itself on what was asked about.
+    through: Vec<AnnotationId>,
 }
 
 impl Host<'_> {
@@ -312,7 +317,7 @@ fn body_component(s: &Session, name: &str) -> Option<u64> {
 }
 
 fn query(s: &mut Session, p: &Value) -> Result<Value> {
-    let request: QueryParams = crate::schema::read(QUERY, p)?;
+    let mut request: QueryParams = crate::schema::read(QUERY, p)?;
     let s: &Session = s;
     let limit = request.limit.unwrap_or(DEFAULT_LIMIT);
     if !(1..=MAX_LIMIT).contains(&limit) {
@@ -332,9 +337,13 @@ fn query(s: &mut Session, p: &Value) -> Result<Value> {
         .filter(|plane| every_plane || request.plane.is_none_or(|id| id == plane.id))
         .map(|plane| Host { plane, now: plane_now(s, plane) })
         .collect();
+    let asked = request.on.take().map(|on| Asked::read(s, on)).transpose()?;
+    // One that was deleted still has what was saved on it, by its id.
+    let known = request.feature.as_ref().map(|feature| super::edit::feature_id(s, Some(&feature.0), QUERY));
+    let made_by_step = (request.feature.as_ref()).map(|feature| known.as_ref().and_then(|id| id.as_ref().ok().copied()).or(feature.0.as_u64()));
+    let general = if request.include_general { General::of(s, request.component, asked.as_ref(), made_by_step) } else { General::default() };
     let mut rows: Vec<Row<'_>> = hosts.iter().flat_map(|host| host.records().map(move |record| Row { host, record, through: Vec::new() })).collect();
-    if let Some(on) = request.on {
-        let asked = Asked::read(s, on)?;
+    if let Some(asked) = &asked {
         // The dimensions that measure it, so what is on one of them is asked once.
         let measured: BTreeSet<(u64, &str)> = hosts
             .iter()
@@ -342,7 +351,7 @@ fn query(s: &mut Session, p: &Value) -> Result<Value> {
             .filter(|(h, c)| asked.is_measured(s, h, c))
             .map(|(h, c)| (h.plane.id, c.id.as_str()))
             .collect();
-        rows = with_their_datums(rows, |row| match (row.record.constraint(), row.record.controls()) {
+        rows = with_their_datums(rows, &general.datums, |row| match (row.record.constraint(), row.record.controls()) {
             (Some(constraint), _) => measured.contains(&(row.host.plane.id, constraint)),
             (None, controls) => controls.is_some_and(|c| references(c).iter().any(|r| asked.is(s, row.host.plane.component, r, saved_maker(c)))),
         });
@@ -351,11 +360,8 @@ fn query(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(QUERY, format!("no face or edge {at} is called `{}`, and no annotation is saved on one{there}", asked.name)));
         }
     }
-    if let Some(feature) = &request.feature {
-        // One that was deleted still has what was saved on it, by its id.
-        let known = super::edit::feature_id(s, Some(&feature.0), QUERY);
-        let id = known.as_ref().ok().copied().or(feature.0.as_u64());
-        rows = with_their_datums(rows, |row| id.is_some_and(|id| row.makers(s).contains(&id)));
+    if let (Some(known), Some(id)) = (known, made_by_step) {
+        rows = with_their_datums(rows, &general.datums, |row| id.is_some_and(|id| row.makers(s).contains(&id)));
         if rows.is_empty() {
             known?;
         }
@@ -373,15 +379,89 @@ fn query(s: &mut Session, p: &Value) -> Result<Value> {
     let total = rows.len();
     let offset = request.offset.map_or(0, |o| usize::try_from(o).unwrap_or(usize::MAX)).min(total);
     let page = usize::try_from(limit).unwrap_or(usize::MAX);
-    let items: Vec<RequirementResult> =
-        rows.into_iter().skip(offset).take(page).map(|row| requirement(s, row, &mut wrong, request.members)).collect::<Result<_>>()?;
+    let mut facts: BTreeMap<u64, Facts> = BTreeMap::new();
+    let items: Vec<RequirementResult> = rows
+        .into_iter()
+        .skip(offset)
+        .take(page)
+        .map(|row| {
+            let (plane, record) = (row.host.plane, row.record);
+            let mut item = requirement(s, row, &mut wrong, &request)?;
+            if let (true, Record::Dimension(c)) = (request.include_general, record) {
+                let facts = facts.entry(plane.component).or_insert_with(|| Facts::of(s, plane.component));
+                item.effective = facts.holds(s, plane.component, plane.id, &c.id);
+            }
+            Ok(item)
+        })
+        .collect::<Result<_>>()?;
     let truncated = offset + items.len() < total;
-    serde_json::to_value(QueryResult { items, total, offset, truncated }).map_err(EngineError::from)
+    serde_json::to_value(QueryResult { items, total, offset, truncated, general: general.required }).map_err(EngineError::from)
+}
+
+/// What the general tolerances require of what is asked about.
+#[derive(Default)]
+struct General {
+    required: Vec<GeneralRequirement>,
+    /// The datums that a surface profile among them names: its component, their letters and its id.
+    datums: Vec<(u64, String, AnnotationId)>,
+}
+
+impl General {
+    /// Of each face among `asked`, or without one of each component with a general tolerance, only as far
+    /// as `made_by_step` made its faces when a step is asked about. `component`: only that one's.
+    fn of(s: &Session, component: Option<u64>, asked: Option<&Asked>, made_by_step: Option<Option<u64>>) -> General {
+        let mut out = General::default();
+        let bodies = s.doc.model_body_components(&s.model.state());
+        let made = |face: (usize, usize)| made_by_step.is_none_or(|step| step.is_some() && face_maker(s, face) == step);
+        let wanted = |of: u64| component.is_none_or(|c| c == of);
+        let surface = |of: u64| s.doc.annotations.general_of(of).and_then(|general| general.surface.as_ref());
+        if let Some(asked) = asked {
+            let mut faces: BTreeMap<u64, Faces> = BTreeMap::new();
+            for face in asked.parts.iter().filter_map(ReferencePart::face).filter(|face| made(*face)) {
+                let Some(of) = bodies.get(face.0).copied().filter(|of| wanted(*of)) else { continue };
+                let faces = faces.entry(of).or_insert_with(|| Faces::of(s, of, surface(of)));
+                let mut required = face_requirement(s, faces, face);
+                if let Some(on) = &mut required.on {
+                    on.path.clone_from(&asked.path);
+                }
+                out.add(s, of, required);
+            }
+        } else {
+            for general in s.doc.annotations.general.iter().filter(|general| wanted(general.component)) {
+                let faces = Faces::of(s, general.component, general.surface.as_ref());
+                if made_by_step.is_none() || faces.all().any(|face| made(*face)) {
+                    let count = faces.taking().filter(|face| made(**face)).count();
+                    out.add(s, general.component, component_requirement(s, general, count));
+                }
+            }
+        }
+        out
+    }
+
+    fn add(&mut self, s: &Session, component: u64, required: GeneralRequirement) {
+        if let (Source::General, Some(general)) = (required.from, s.doc.annotations.general_of(component)) {
+            for datum in general.surface.iter().flat_map(|surface| &surface.datums) {
+                let named = (component, datum.identifier.clone(), AnnotationId::General(general.id));
+                if !self.datums.contains(&named) {
+                    self.datums.push(named);
+                }
+            }
+        }
+        self.required.push(required);
+    }
+}
+
+/// The feature that made face `index` of body `body` of the model.
+fn face_maker(s: &Session, (body, index): (usize, usize)) -> Option<u64> {
+    let state = s.model.state();
+    let body = state.bodies.get(body)?;
+    let names = solidcraft_doc::naming::face_names(body);
+    names.get(index).and_then(|name| made_by(s, name)).or(Some(body.feature))
 }
 
 /// The `rows` that are `asked` about, and the datums that the tolerances among them name, each once
-/// and in its place in the list.
-fn with_their_datums<'a>(rows: Vec<Row<'a>>, asked: impl Fn(&Row<'a>) -> bool) -> Vec<Row<'a>> {
+/// and in its place in the list, with those that `general` tolerances of the asked name.
+fn with_their_datums<'a>(rows: Vec<Row<'a>>, general: &[(u64, String, AnnotationId)], asked: impl Fn(&Row<'a>) -> bool) -> Vec<Row<'a>> {
     let rows: Vec<(Row<'a>, bool)> = rows
         .into_iter()
         .map(|row| {
@@ -389,13 +469,16 @@ fn with_their_datums<'a>(rows: Vec<Row<'a>>, asked: impl Fn(&Row<'a>) -> bool) -
             (row, on)
         })
         .collect();
-    let mut uses: BTreeMap<(u64, &str), Vec<u64>> = BTreeMap::new();
+    let mut uses: BTreeMap<(u64, &str), Vec<AnnotationId>> = BTreeMap::new();
     for (row, _) in rows.iter().filter(|(_, on)| *on) {
         if let Record::Frame(frame) = row.record {
             for datum in &frame.datums {
-                uses.entry((row.host.plane.component, datum.identifier.as_str())).or_default().push(frame.id);
+                uses.entry((row.host.plane.component, datum.identifier.as_str())).or_default().push(AnnotationId::Frame(frame.id));
             }
         }
+    }
+    for (component, letters, id) in general {
+        uses.entry((*component, letters.as_str())).or_default().push(id.clone());
     }
     rows.into_iter()
         .filter_map(|(mut row, on)| {
@@ -416,11 +499,13 @@ struct Findings<'a> {
     gdt: Vec<solidcraft_doc::drawing::gdt::Attention>,
     datums: BTreeMap<u64, Vec<super::annotation_rules::Datum>>,
     planes: BTreeMap<u64, (Option<CheckFinding>, Vec<CheckFinding>)>,
+    /// What is wrong with a dimension of a component with a general tolerance besides.
+    general: Option<Vec<CheckFinding>>,
 }
 
 impl<'a> Findings<'a> {
     fn new(s: &'a Session) -> Self {
-        Findings { s, gdt: s.doc.annotations.findings(&s.doc.units), datums: BTreeMap::new(), planes: BTreeMap::new() }
+        Findings { s, gdt: s.doc.annotations.findings(&s.doc.units), datums: BTreeMap::new(), planes: BTreeMap::new(), general: None }
     }
 
     /// How `row` stands and what is wrong with it, its plane's finding first. On a plane that isn't
@@ -440,11 +525,16 @@ impl<'a> Findings<'a> {
                 new.insert((hosted, on))
             }
         };
+        let general = match &mut self.general {
+            Some(known) => known,
+            none => none.insert(super::annotation_general::findings(self.s, None, None)?.0),
+        };
+        let more = general.iter().filter(|f| hosted.is_none() && f.plane == Some(plane.id) && row.record.is(f));
         let turned = on.iter().filter(|f| f.kind == CheckKind::TurnedPart && row.record.constraint().is_some());
         let own: Vec<&CheckFinding> = on.iter().filter(|f| row.record.is(f)).collect();
         let status = own.iter().copied().chain(hosted.as_ref()).find_map(|f| standing(f.kind)).unwrap_or(StatusWord::Ok);
         let told = |f: &CheckFinding, on_plane: bool| RequirementFinding { kind: f.kind, why: f.why.clone(), fix: f.fix.clone(), on_plane };
-        let findings = hosted.iter().chain(turned).map(|f| told(f, true)).chain(own.into_iter().map(|f| told(f, false))).collect();
+        let findings = hosted.iter().chain(turned).map(|f| told(f, true)).chain(own.into_iter().chain(more).map(|f| told(f, false))).collect();
         Ok((status, findings))
     }
 }
@@ -461,7 +551,7 @@ fn standing(kind: CheckKind) -> Option<StatusWord> {
     }
 }
 
-fn requirement(s: &Session, row: Row<'_>, wrong: &mut Findings<'_>, members: bool) -> Result<RequirementResult> {
+fn requirement(s: &Session, row: Row<'_>, wrong: &mut Findings<'_>, request: &QueryParams) -> Result<RequirementResult> {
     let annotations = &s.doc.annotations;
     let plane = row.host.plane;
     let standard = annotations.standard_in_use(plane.component, &s.doc.units);
@@ -475,7 +565,7 @@ fn requirement(s: &Session, row: Row<'_>, wrong: &mut Findings<'_>, members: boo
             let status = gone.as_ref().and_then(|(kind, _)| standing(*kind)).unwrap_or(StatusWord::Ok);
             TargetResult { made_by: row.maker(s, &reference), reference, status, why: gone.map(|(_, why)| why) }
         })
-        .filter(|target| members || target.status != StatusWord::Ok)
+        .filter(|target| request.members || target.status != StatusWord::Ok)
         .collect();
     let text;
     let (mut tolerance, mut dimension, mut letters, mut used_by) = (None, None, None, Vec::new());
@@ -497,24 +587,14 @@ fn requirement(s: &Session, row: Row<'_>, wrong: &mut Findings<'_>, members: boo
             text = Some(d.letters.clone());
             letters = Some(d.letters.clone());
             used_by = frames(&annotations.frames_naming(plane.component, &d.letters));
+            let general = annotations.general_of(plane.component).filter(|_| request.include_general);
+            let names = |general: &&GeneralSpecification| general.surface.iter().flat_map(|s| &s.datums).any(|r| r.identifier == d.letters);
+            used_by.extend(general.filter(names).map(|general| AnnotationId::General(general.id).to_string()));
         }
         Record::Frame(f) => {
             text = f.frame(standard).text().ok();
-            tolerance = Some(ToleranceResult {
-                characteristic: f.characteristic,
-                tolerance_mm: f.zone.value_mm,
-                zone: f.zone.shape,
-                modifiers: f.zone.material.into_iter().collect(),
-                projected_height_mm: f.zone.projected_height_mm,
-                filters: f.filters.clone(),
-                datums: (f.datums.iter())
-                    .map(|d| DatumUse {
-                        letters: d.identifier.clone(),
-                        id: annotations.datum_lettered(plane.component, &d.identifier).map(|d| AnnotationId::Datum(d.id).to_string()),
-                        modifiers: d.material.into_iter().collect(),
-                    })
-                    .collect(),
-            });
+            let content = tolerance_result(annotations, plane.component, f.characteristic, &f.zone, &f.datums);
+            tolerance = Some(ToleranceResult { filters: f.filters.clone(), ..content });
         }
     }
     Ok(RequirementResult {
@@ -530,14 +610,39 @@ fn requirement(s: &Session, row: Row<'_>, wrong: &mut Findings<'_>, members: boo
         },
         tolerance,
         dimension,
+        effective: None,
         letters,
         of: row.record.controls().and(row.record.constraint()).map(|c| row.host.dimension_id(c)),
         used_by,
-        through: frames(&row.through),
+        through: row.through.iter().map(AnnotationId::to_string).collect(),
         status,
         findings,
         targets,
     })
+}
+
+/// The content of a tolerance of `component`: a frame's, or a general surface profile's.
+pub(super) fn tolerance_result(
+    annotations: &Annotations,
+    component: u64,
+    characteristic: Characteristic,
+    zone: &Zone,
+    datums: &[DatumReference],
+) -> ToleranceResult {
+    let datum = |datum: &DatumReference| DatumUse {
+        letters: datum.identifier.clone(),
+        id: annotations.datum_lettered(component, &datum.identifier).map(|d| AnnotationId::Datum(d.id).to_string()),
+        modifiers: datum.material.into_iter().collect(),
+    };
+    ToleranceResult {
+        characteristic,
+        tolerance_mm: zone.value_mm,
+        zone: zone.shape,
+        modifiers: zone.material.into_iter().collect(),
+        projected_height_mm: zone.projected_height_mm,
+        filters: Vec::new(),
+        datums: datums.iter().map(datum).collect(),
+    }
 }
 
 /// Dimension `c`, which reads `value` (mm, or radians for an angle), with its limits.

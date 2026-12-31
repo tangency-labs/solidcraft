@@ -6987,6 +6987,13 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "file.export_step";
     let asked = crate::schema::file::step_edition(p.get("ap242_edition")).map_err(|e| bad(cmd, e))?;
     let mut reply = export_step_edition(s, cmd, p, asked.unwrap_or_default())?;
+    // With `pmi` the reply's `pmi.not_written` says so.
+    let left = if reply.get("pmi").is_none() { general_not_written(s) } else { Vec::new() };
+    if !left.is_empty()
+        && let Some(warnings) = reply.as_object_mut().and_then(|reply| reply.entry("warnings").or_insert_with(|| json!([])).as_array_mut())
+    {
+        warnings.extend(left.into_iter().map(Value::from));
+    }
     if let Some(edition) = asked {
         reply["ap242_edition"] = json!(edition.number());
     }
@@ -7159,6 +7166,12 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
     delivery.write(s, cmd, path, bytes, warnings, proof_notes)
 }
 
+/// The general tolerances (#36553), which no STEP file is written with yet, each in one line.
+fn general_not_written(s: &Session) -> Vec<String> {
+    let general = super::annotation_general::summaries(s, None);
+    general.into_iter().map(|general| format!("the general tolerance {} ({}): it is not written to STEP", general.id, general.text)).collect()
+}
+
 /// What a STEP export and its dry run say of the PMI: `report`, the dimensions whose geometry is
 /// `gone`, and the notes.
 fn pmi_written(s: &Session, report: solidcraft_io::PmiReport, gone: Vec<String>) -> PmiWritten {
@@ -7171,6 +7184,7 @@ fn pmi_written(s: &Session, report: solidcraft_io::PmiReport, gone: Vec<String>)
         1 => not_written.push("1 note: notes are not written to STEP".to_owned()),
         n => not_written.push(format!("{n} notes: notes are not written to STEP")),
     }
+    not_written.extend(general_not_written(s));
     PmiWritten { datums: report.datums, tolerances: report.tolerances, dimensions: report.dimensions, not_written }
 }
 

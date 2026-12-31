@@ -44,6 +44,7 @@ pub(super) fn items(s: &Session, component: Option<u64>) -> Result<Vec<ItemResul
                 status: status_words(d.on.as_ref().err().cloned().unwrap_or(Status::Ok)).0.into(),
                 attention: attention(&d).map(|(_, why)| why).into_iter().collect(),
                 frames: Vec::new(),
+                effective: None,
                 dry_run: false,
             })
         })
@@ -67,7 +68,7 @@ pub(super) fn findings(s: &Session, component: Option<u64>, mut report: Option<&
                 _ => status_fix(kind, "dimension"),
             };
             let object = CheckedRecord { kind: "dimension".into(), id: d.dimension.id.into() };
-            findings.push(CheckFinding { kind, object, plane: None, sketch: Some(d.sketch), component: d.component, why, fix });
+            findings.push(CheckFinding { kind, object, plane: None, sketch: Some(d.sketch), component: d.component, why, fix, affects: None });
         }
     }
     Ok(findings)

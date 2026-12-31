@@ -315,6 +315,9 @@ pub(in crate::cmd) fn follow_faces(s: &mut Session, anew: &dyn BuiltAnew) {
         }
         plane.sketch.links.iter_mut().for_each(|link| follow_link(anew, link));
     }
+    for face in annotations.general.iter_mut().flat_map(|general| &mut general.surface).flat_map(|surface| &mut surface.except) {
+        follow(&s.doc, anew, (&mut face.body, &mut face.origin_feature, &mut face.name), &mut face.path, None);
+    }
     if selections != s.doc.named_selections || annotations != s.doc.annotations {
         let d = s.doc_mut();
         d.named_selections = selections;

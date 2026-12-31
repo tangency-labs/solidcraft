@@ -192,7 +192,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<DimensionResult>)
         .params(
             "dimension: its id → {dimension, view, record: as saved, status: ok, overridden, ambiguous, suppressed, failed, lost or unmeasurable, \
-             why?, value? (model mm, or degrees for an angle; a chain's overall, a set's farthest target), foreshortened?, first_end, second_end: how its lines end at each end, its own or its sheet's, text? (none for a chain or a set; its text with {value} filled in), measured_text?: its number as it reads with no text of its own, followed?: {tolerance?, role} of the sketch dimension record.tolerance_from names, as saved there, when it has any and this still reads its value: shown unless the record has its own, members?: a chain's [{value, text}] from its first point, or a set's for each target, last_good? (the value it last read, kept when the design is saved, when it has none now), exact, candidates?: [{edge: {body, index}}, {corner: [x, y, z]} or {face: {body, index}}]: \
+             why?, value? (model mm, or degrees for an angle; a chain's overall, a set's farthest target), foreshortened?, first_end, second_end: how its lines end at each end, its own or its sheet's, text? (none for a chain or a set; its text with {value} filled in), measured_text?: its number as it reads with no text of its own, followed?: {tolerance?, role} of the sketch dimension record.tolerance_from names, as saved there, when it has any and this still reads its value: shown unless the record has its own, effective?: which tolerance holds for it and where that is from, once the component it measures has a general tolerance (as annotation.list gives it; none for a chain, a set or a flat pattern's), members?: a chain's [{value, text}] from its first point, or a set's for each target, last_good? (the value it last read, kept when the design is saved, when it has none now), exact, candidates?: [{edge: {body, index}}, {corner: [x, y, z]} or {face: {body, index}}]: \
              what an ambiguous name finds, or a lost one's leads; one of a slot's kind passes back to drawing.dimension.repair as it \
              stands, warnings?: its view edited since to leave out a part it measures, layout?: where it sits on its view's sheet \
              now, in paper mm from the sheet's lower-left corner, its lines before an arrowhead stops one: {extension_lines, \
@@ -2282,6 +2282,7 @@ fn answer_with(s: &mut Session, cmd: &str, id: u64, said: Vec<String>) -> Result
         }
         None => s.dimension_values.get(&(d.id, id)).copied().or(dimension.last_good),
     };
+    let effective = super::drawing_general::on_sheet(crate::drawing_view::ViewSessions::new(s).of_view(&d, dimension.view), &d, dimension, &r);
     // Before `status_words` takes the status: the layout reads the whole reading.
     let (layout, layout_why) = layout_on_sheet(s, &d, dimension, &r);
     let mut warnings = said;
@@ -2307,6 +2308,7 @@ fn answer_with(s: &mut Session, cmd: &str, id: u64, said: Vec<String>) -> Result
             tolerance: theirs.tolerance.and_then(|tolerance| serde_json::to_value(tolerance).ok()),
             role: RoleParam::of(theirs.role),
         }),
+        effective,
         measured_text: r.number,
         members: r.members.into_iter().map(|m| MemberResult { value: m.measured.value, text: m.text }).collect(),
         last_good: last_good.map(shown),
@@ -2328,16 +2330,7 @@ fn short_edge_warning(s: &mut Session, d: &Drawing, dimension: &Dimension, r: &R
     let DimensionKind::Length { edge, direction, .. } = &dimension.kind else { return None };
     let value = r.measured?.value;
     let basis = d.resolve_view(dimension.view).ok()?.basis;
-    let axis = match direction {
-        LinearDirection::Horizontal => basis.x,
-        LinearDirection::Vertical => basis.y,
-        LinearDirection::Along(v) => (basis.x * v.x + basis.y * v.y).normalized()?,
-        LinearDirection::Aligned => {
-            let [a, b] = [*r.points.first()?, *r.points.get(1)?];
-            let run = b - a;
-            (basis.x * run.dot(basis.x) + basis.y * run.dot(basis.y)).normalized()?
-        }
-    };
+    let axis = super::drawing_general::runs_along(direction, &basis, &r.points)?;
     let mut sessions = crate::drawing_view::ViewSessions::new(s);
     let from = sessions.of_view(d, dimension.view);
     let reach = from.doc.body_extent_along(&from.model, &edge.body, &edge.path, axis)?;

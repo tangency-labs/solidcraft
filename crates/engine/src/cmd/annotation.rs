@@ -30,6 +30,7 @@ use solidcraft_geom::gdt::{Characteristic, DatumReference, Feature, Standard, Zo
 use solidcraft_kernel::api::record::{Plane, Vec3};
 
 use super::CommandSpec;
+use super::annotation_general::Facts;
 use super::annotation_rules::{self as rules, Asked, Datum, Element, RULES, Verdict, judge};
 use super::drawing_dimension::status_words;
 use crate::params::bad;
@@ -273,13 +274,11 @@ fn missing_after(
     units: &str,
 ) -> Vec<u64> {
     let missing = |a: &solidcraft_doc::annotations::Annotations| -> Vec<u64> {
-        a.findings(units)
-            .into_iter()
-            .filter_map(|f| match f {
-                Attention::MissingDatum { frame, .. } if a.frame(frame).is_some_and(|(p, _)| p.component == component) => Some(frame),
-                _ => None,
-            })
-            .collect()
+        let frames = a.findings(units).into_iter().filter_map(|f| match f {
+            Attention::MissingDatum { frame, .. } if a.frame(frame).is_some_and(|(p, _)| p.component == component) => Some(frame),
+            _ => None,
+        });
+        frames.chain(a.general_of(component).filter(|general| !general.missing_datums(a).is_empty()).map(|general| general.id)).collect()
     };
     let was = missing(before);
     let mut now = missing(after);
@@ -341,7 +340,7 @@ fn read_controls(s: &Session, placed: &Document, plane: &AnnotationPlane, contro
     Ok(controls)
 }
 
-fn datums(s: &Session, component: u64, given: &[DatumRefParam], cmd: &str) -> Result<Vec<DatumReference>> {
+pub(super) fn datums(s: &Session, component: u64, given: &[DatumRefParam], cmd: &str) -> Result<Vec<DatumReference>> {
     given
         .iter()
         .map(|d| {
@@ -574,6 +573,7 @@ fn frame_item<'n>(
         status,
         attention,
         frames: Vec::new(),
+        effective: None,
         dry_run: false,
     })
 }
@@ -691,6 +691,7 @@ fn datum_item<'n>(
         status,
         attention,
         frames: annotations.frames_naming(plane.component, &datum.letters),
+        effective: None,
         dry_run: false,
     })
 }
@@ -848,6 +849,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
                         .filter(|f| matches!(&f.controls, ModelControls::Dimension { constraint } if *constraint == c.id))
                         .map(|f| f.id)
                         .collect(),
+                    effective: None,
                     dry_run: false,
                 });
             }
@@ -866,7 +868,13 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
     if wants(KindParam::Dimension) && request.plane.is_none() {
         items.extend(super::annotation_sketch::items(s, request.component)?);
     }
-    json(ListResult { items })
+    // Which tolerance holds, where a general one can.
+    let mut facts = BTreeMap::new();
+    for item in items.iter_mut().filter(|item| item.kind == "dimension" && annotations.general_of(item.component).is_some()) {
+        let facts = facts.entry(item.component).or_insert_with(|| Facts::of(s, item.component));
+        item.effective = item.plane.or(item.sketch).zip(item.id.as_str()).and_then(|(on, id)| facts.holds(s, item.component, on, id));
+    }
+    json(ListResult { items, general: super::annotation_general::summaries(s, request.component) })
 }
 
 /// An annotation plane's sketch as the model is now (RFC 0025: worked out when read): its links found

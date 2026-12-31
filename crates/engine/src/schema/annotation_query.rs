@@ -6,6 +6,7 @@ use solidcraft_doc::annotations::FlatnessFilter;
 use solidcraft_geom::gdt::{Characteristic, MaterialModifier, ZoneShape};
 
 use super::annotation::{CheckKind, KindParam, ReferenceResult, filters_schema};
+use super::annotation_general::{EffectiveTolerance, GeneralRequirement};
 use super::drawing_dimension::{EdgeParam, FaceParam};
 use super::edit::FeatureRef;
 
@@ -79,6 +80,10 @@ pub struct QueryParams {
     /// List every face and edge each one is on. Without it `targets` has only those not found.
     #[serde(default)]
     pub members: bool,
+    /// Also say which tolerance holds for each dimension (`effective`), and what the component's general
+    /// tolerance requires of what is asked about (`general`).
+    #[serde(default)]
+    pub include_general: bool,
     /// The most items to return, 1 to 1000 (default 200).
     #[serde(default)]
     pub limit: Option<u64>,
@@ -97,6 +102,10 @@ pub struct QueryResult {
     pub offset: usize,
     /// More follow after these: ask again with a greater `offset`.
     pub truncated: bool,
+    /// With `include_general`: for each face asked about which surface profile holds for it, else what each
+    /// component's general tolerance requires. The dimensions have theirs in `effective`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub general: Vec<GeneralRequirement>,
 }
 
 /// One requirement: a dimension, a datum feature or a tolerance.
@@ -123,6 +132,9 @@ pub struct RequirementResult {
     /// A dimension's.
     #[serde(flatten)]
     pub dimension: Option<DimensionResult>,
+    /// With `include_general`, which tolerance holds for a dimension: its own, or its component's general one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective: Option<EffectiveTolerance>,
     /// A datum feature's letters.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub letters: Option<String>,
@@ -132,7 +144,8 @@ pub struct RequirementResult {
     /// The tolerances that name this datum, or the tolerances and datum features on this dimension.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub used_by: Vec<String>,
-    /// Set on a datum that isn't itself on what was asked about: the tolerances there that use it.
+    /// Set on a datum that isn't itself on what was asked about: the tolerances there that use it, with
+    /// `include_general` the general one too.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub through: Vec<String>,
     pub status: StatusWord,

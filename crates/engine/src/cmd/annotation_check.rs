@@ -13,9 +13,11 @@ use std::collections::BTreeMap;
 use cad_geom::affine::{PARALLEL_ANGLE, directions_parallel};
 use cad_values::Vec3;
 use serde_json::Value;
+use solidcraft_doc::annotations::general::Covers;
 use solidcraft_doc::annotations::{AnnotationPlane, ModelControls, PlaneSource, annotated_face};
 use solidcraft_doc::drawing::dimension::Status;
 use solidcraft_doc::drawing::gdt::Attention;
+use solidcraft_doc::model_ref::ModelFace;
 use solidcraft_doc::{Document, ModelState};
 use solidcraft_geom::PlaneGeom;
 use solidcraft_sketch::{ConstraintKind, Sketch};
@@ -23,7 +25,7 @@ use solidcraft_sketch::{ConstraintKind, Sketch};
 use super::CommandSpec;
 use super::annotation::{PlaneNow, plane_now, reference_status, standard_of};
 use super::annotation_coverage::{COMPARE, Recorder, checked, compare};
-use super::annotation_rules::{Answer, Asked, Datum, End, RULES, datums_of, element, fix, judge_recording, named, shown_on, span};
+use super::annotation_rules::{Answer, Asked, Datum, End, RULES, datums_of, element, faces_between, fix, judge_recording, named, shown_on, span};
 use crate::schema::annotation::{
     CheckCount, CheckFinding, CheckKind, CheckParams, CheckResult, CheckedRecord, CompareChecks, CoverageDiff, UncheckedResult,
 };
@@ -40,7 +42,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CHECK, "Check Annotatio
     .read_only()
     .contract(&CONTRACT)
     .output(output_schema_for::<CheckResult>)
-    .params("component?: id (default: every component), coverage?: bool (default: false) → {coverage?: report for annotation.check.compare, findings: [{kind, object: {kind: plane|frame|datum|dimension|bend_note, id}, plane?, component, why, fix}], counts: [{kind, count}], unchecked?: [{rule, object, plane, component, why}]}: what makes the model annotations wrong, in plane order (on each plane: the plane, its dimensions, datums, frames), then the dimensions of ordinary sketches that have a tolerance or are exact (sketch: the sketch's id, in place of plane), then the bend notes. kind is one of a closed list: lost, ambiguous, suppressed, failed, unmeasurable (a plane, frame, datum, dimension or bend note whose reference isn't found as one thing, depends on a suppressed or failed feature, or can't be worked out yet; a plane's dimensions, frames and datums are not listed again for their plane's status), missing_datum (a frame naming a datum letter no datum feature of its component has), invalid_frame (a frame whose grammar its component's standard or its pick refuses), duplicate_datum (a datum feature whose letters another of its component has too), other_component (a frame or datum feature on a face or edge of a body of another component than its plane's), not_a_size (a frame or datum feature on a plane dimension that measures no feature of size: one end at the centre of a circle or arc, a pattern's spacing, a length along an arc, or two faces that face the same way), turned_part (a plane with dimensions that an older version put on a face of a part standing turned: they can measure wrong lengths until the plane and its dimensions are made again), shape_mismatch (a form tolerance on a shape it is not the form of, such as flatness on a hole's wall), self_datum (a frame naming its own feature as a datum), angle_mismatch (parallelism or perpendicularity whose first datum with a direction isn't at 0° or 90° to its feature), no_datum_axis (a runout with no datum that gives an axis), zone_shape (a diameter zone on the distance between two flat faces). The last five are read off the exact model and are the rules annotation.choices {plane, controls} answers by; unchecked lists each frame they couldn't judge (a free-form face, a datum not found) and why. fix says what fixes it and with which command. Lost records are kept, never deleted. Read-only: the same design always gives the same answer."),
+    .params("component?: id (default: every component), coverage?: bool (default: false) → {coverage?: report for annotation.check.compare, findings: [{kind, object: {kind: plane|frame|datum|dimension|general|bend_note, id}, plane?, component, why, fix, affects?}], counts: [{kind, count}], unchecked?: [{rule, object, plane, component, why}]}: what makes the model annotations wrong, in plane order (on each plane: the plane, its dimensions, datums, frames), then the dimensions of ordinary sketches that have a tolerance or are exact (sketch: the sketch's id, in place of plane), then the general tolerances, each with the dimensions it leaves without one, then the bend notes. kind is one of a closed list: lost, ambiguous, suppressed, failed, unmeasurable (a plane, frame, datum, dimension or bend note whose reference isn't found as one thing, depends on a suppressed or failed feature, or can't be worked out yet; a plane's dimensions, frames and datums are not listed again for their plane's status), missing_datum (a frame naming a datum letter no datum feature of its component has), invalid_frame (a frame whose grammar its component's standard or its pick refuses), duplicate_datum (a datum feature whose letters another of its component has too), other_component (a frame or datum feature on a face or edge of a body of another component than its plane's), not_a_size (a frame or datum feature on a plane dimension that measures no feature of size: one end at the centre of a circle or arc, a pattern's spacing, a length along an arc, or two faces that face the same way), turned_part (a plane with dimensions that an older version put on a face of a part standing turned: they can measure wrong lengths until the plane and its dimensions are made again), shape_mismatch (a form tolerance on a shape it is not the form of, such as flatness on a hole's wall), self_datum (a frame naming its own feature as a datum), angle_mismatch (parallelism or perpendicularity whose first datum with a direction isn't at 0° or 90° to its feature), no_datum_axis (a runout with no datum that gives an axis), zone_shape (a diameter zone on the distance between two flat faces), and only for a component with a general tolerance: no_tolerance (a dimension without a tolerance of its own that the general one gives none, such as a distance), tolerance_conflict (two dimensions of one feature with different tolerances). A general tolerance itself can have missing_datum and invalid_frame, and affects says which faces that is about. shape_mismatch to zone_shape are read off the exact model and are the rules annotation.choices {plane, controls} answers by; unchecked lists each frame they couldn't judge (a free-form face, a datum not found), and each dimension the model doesn't tell to be a size or a distance, and why. fix says what fixes it and with which command. Lost records are kept, never deleted. Read-only: the same design always gives the same answer."),
     CommandSpec::new(COMPARE, "Compare Annotation Checks", crate::checked!("annotation.check.compare", compare))
         .icon("inspect").noundo().read_only().doc_only().contract(&COMPARE_CONTRACT).output(output_schema_for::<CoverageDiff>)
         .params("before, after: two saved coverage objects from annotation.check → {incompatible, lost_coverage, newly_evaluated, changed_findings, unknown}. Compares only the reports. Missing baseline rows are unknown. No standards certification is implied."),
@@ -70,6 +72,9 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
         unchecked.extend(on.1);
     }
     findings.extend(super::annotation_sketch::findings(s, request.component, report.as_mut())?);
+    let general = super::annotation_general::findings(s, request.component, report.as_mut())?;
+    findings.extend(general.0);
+    unchecked.extend(general.1);
     for note in s.doc.bend_notes.iter().filter(|n| wanted(n.component)) {
         let status = s.doc.bend_note_shown(&s.model, note).err().unwrap_or(Status::Ok);
         let issue = kind_of(status, "its bend");
@@ -85,6 +90,7 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
                 component: note.component,
                 why,
                 fix: status_fix(kind, "bend_note"),
+                affects: None,
             });
         }
     }
@@ -144,6 +150,7 @@ fn finding(plane: &AnnotationPlane, kind: CheckKind, record: &str, id: Value, wh
         component: plane.component,
         why,
         fix,
+        affects: None,
     }
 }
 
@@ -362,6 +369,38 @@ pub(super) fn not_a_size(s: &Session, plane: &AnnotationPlane, now: &PlaneNow, c
         Some(Answer::Mismatch(why)) => Some(why),
         _ => None,
     }
+}
+
+/// What dimension `constraint` of `plane` counts as for a general tolerance: an angle, a size, or a
+/// distance, which is any other length. None for a length the model doesn't tell to be either. One
+/// taken along a single edge is a size where flat faces square to it that face opposite ways end it,
+/// as a block's width does.
+pub(super) fn counts_as(s: &Session, plane: &AnnotationPlane, now: &PlaneNow, constraint: &str) -> Option<Covers> {
+    let c = now.sketch.constraints.iter().find(|c| c.id == constraint)?;
+    if c.kind.is_angle() {
+        return Some(Covers::Angles);
+    }
+    let size = match size_answer(s, plane, now, constraint) {
+        Some(answer) => matches!(answer, Answer::Fits),
+        None => {
+            let [one, other] = faces_between(s, plane, now, constraint)?;
+            face_opposite_ways(s, &one, &other)?
+        }
+    };
+    Some(if size { Covers::Sizes } else { Covers::Distances })
+}
+
+/// Whether the flat faces `one`, at one end of a length, and `other`, at its other end, face opposite
+/// ways, as the two sides of a width do and those of a step don't. They are square to the length. None
+/// where a face isn't found or those at one end face both ways.
+pub(super) fn face_opposite_ways(s: &Session, one: &[ModelFace], other: &[ModelFace]) -> Option<bool> {
+    let asked: Vec<(&ModelFace, Vec3)> = one.iter().chain(other).map(|face| (face, Vec3::ZERO)).collect();
+    let normals: Vec<Vec3> = s.doc.points_on_faces(&s.model, &asked).into_iter().map(|end| end?.normal).collect::<Option<_>>()?;
+    let (one, other) = normals.split_at_checked(one.len())?;
+    let (first, second) = (one.first()?, other.first()?);
+    let same = |a: &Vec3, b: &Vec3| solidcraft_kernel::direction_cosine((*a).into(), (*b).into()).map(|cosine| cosine > 0.0);
+    let agree = one.iter().map(|n| same(first, n)).chain(other.iter().map(|n| same(second, n))).all(|same| same == Some(true));
+    if agree { same(first, second).map(|same| !same) } else { None }
 }
 
 /// None when the geometry does not tell us. Keep that distinct from a proven size.

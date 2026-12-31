@@ -1293,6 +1293,11 @@ pub struct DimensionResult {
     /// when that one has any and this still reads its value: shown unless the record has its own.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub followed: Option<FollowedResult>,
+    /// Which tolerance holds for it, once the component it measures has a general tolerance: the one it
+    /// shows, else the general one, which the sheet writes in its title block and not here. None for a
+    /// chain, a set or a dimension of a flat pattern.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective: Option<super::annotation_general::EffectiveTolerance>,
     /// A chain's members, from its first point to its last, or a set's, one for each target in its order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub members: Vec<MemberResult>,

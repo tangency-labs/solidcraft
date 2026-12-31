@@ -196,6 +196,15 @@ pub(super) fn fix(kind: CheckKind) -> String {
 impl Element {
     const UNKNOWN: Element = Element { shape: Shape::Unknown, place: None };
 
+    /// What a dimension measures on the model: a round one's wall or edge, or a width's two faces in one
+    /// order. Empty for what is no dimension, and where that isn't told.
+    pub(super) fn measured(&self) -> &[ReferencePart] {
+        match &self.place {
+            Some(Place::Dimension { measured, .. }) => measured,
+            _ => &[],
+        }
+    }
+
     /// The same face, edge or dimension as `other`, another dimension of the same wall, round edge or
     /// pair of flat faces, on this plane or another, or the wall or round edge the other one is a
     /// dimension of. One of the two faces of a width isn't the width.
@@ -938,10 +947,14 @@ fn model_edge(s: &Session, sketch: &Sketch, link: &Link, body: &str, curve: usiz
 /// The flat faces at `end` that are square to `along`, a direction of the frame [`End::own`] starts
 /// from.
 fn flat_faces_at(s: &Session, end: &End<'_>, along: Vec3) -> Vec<usize> {
+    flat_faces_square_to(s, end.body, end.at, solidcraft_doc::apply_vector(&end.own, along))
+}
+
+/// The flat faces of `body` at `at` that are square to `way`, both where the body itself is.
+pub(super) fn flat_faces_square_to(s: &Session, body: &str, at: Vec3, way: Vec3) -> Vec<usize> {
     let state = s.model.state();
-    let Some(b) = state.body(end.body) else { return Vec::new() };
-    let way = solidcraft_doc::apply_vector(&end.own, along);
+    let Some(b) = state.body(body) else { return Vec::new() };
     let square = |f: &usize| b.body.planar_face(*f).is_some_and(|plane| directions_parallel(plane.normal().into(), way.into(), PARALLEL_ANGLE));
-    let faces = solidcraft_kernel::query::Query::of(&b.body).faces_at(end.at, on_body_tolerance(b.body.size()));
+    let faces = solidcraft_kernel::query::Query::of(&b.body).faces_at(at, on_body_tolerance(b.body.size()));
     faces.into_iter().map(|(_, face)| face).filter(square).collect()
 }

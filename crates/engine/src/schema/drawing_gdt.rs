@@ -149,7 +149,7 @@ pub enum ControlsParam {
 }
 
 /// One datum compartment: its letters and an optional modifier on the datum.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct DatumRefParam {

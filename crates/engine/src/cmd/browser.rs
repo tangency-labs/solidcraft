@@ -2675,7 +2675,7 @@ fn collect_annotation_keys(s: &Session, component: u64, mode: FoldMode, keys: &m
             n.component == component && n.plane.filter(|id| s.doc.annotations.plane(*id).is_some_and(|p| p.component == component)).is_none()
         });
     let has_welds = component == 0 && s.doc.welds.iter().any(|r| r.symbol.is_some() || r.settings.symbol().is_ok());
-    if planes.is_empty() && !has_unattached_notes && !has_welds {
+    if planes.is_empty() && !has_unattached_notes && !has_welds && s.doc.annotations.general_of(component).is_none() {
         return Ok(());
     }
     let visible_only = mode == FoldMode::ExpandVisible;

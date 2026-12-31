@@ -24,6 +24,9 @@ annotation.frame.add              model annotations: no geometry, tested in crat
 annotation.frame.delete           model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.frame.edit             model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.frame.inspect          model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.general.clear          model annotations: no geometry, tested in crates/engine/src/cmd/annotation_general_tests.rs
+annotation.general.inspect        model annotations: no geometry, tested in crates/engine/src/cmd/annotation_general_tests.rs
+annotation.general.set            model annotations: no geometry, tested in crates/engine/src/cmd/annotation_general_tests.rs
 annotation.graphics.read          drawn annotation text: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.list                   model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.plane.add              model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs

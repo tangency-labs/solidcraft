@@ -154,6 +154,48 @@ impl Recorder {
         self.emit(s, key, outcome)
     }
 
+    /// One rule about the general tolerance `id` of `component`. The ones about its surface profile don't
+    /// apply without one.
+    pub(super) fn general(&mut self, s: &Session, component: u64, id: u64, rule: &str, finding: Option<CheckKind>, applies: bool) -> Result<()> {
+        let key = CoverageKey {
+            component,
+            occurrence: vec![],
+            plane: None,
+            sketch: None,
+            kind: "general".into(),
+            id: id.to_string(),
+            target: target("general", id)?,
+            rule: rule.into(),
+        };
+        self.emit(s, key, if applies { checked(finding)? } else { Outcome::NotApplicable })
+    }
+
+    /// Whether a tolerance holds for dimension `id` of a component with a general tolerance, and whether
+    /// another dimension of the same feature has another.
+    pub(super) fn holds(
+        &mut self,
+        s: &Session,
+        component: u64,
+        (plane, sketch): (Option<u64>, Option<u64>),
+        id: &str,
+        [none, conflict]: [Outcome; 2],
+    ) -> Result<()> {
+        for (rule, outcome) in [(CheckKind::NoTolerance, none), (CheckKind::ToleranceConflict, conflict)] {
+            let key = CoverageKey {
+                component,
+                occurrence: vec![],
+                plane,
+                sketch,
+                kind: "dimension".into(),
+                id: id.into(),
+                target: target("constraint", (plane, sketch, id))?,
+                rule: name(rule)?,
+            };
+            self.emit(s, key, outcome)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn bend(&mut self, s: &Session, note: &solidcraft_doc::bend_notes::BendNote, status: Option<CheckKind>) -> Result<()> {
         let key = CoverageKey {
             component: note.component,
@@ -285,7 +327,7 @@ fn design_fingerprint(s: &Session) -> Result<String> {
     Ok(format!("{UNSAVED}{:x}", design.finalize()))
 }
 
-fn blocked() -> Outcome {
+pub(super) fn blocked() -> Outcome {
     Outcome::Unchecked("the annotation plane could not be resolved".into())
 }
 

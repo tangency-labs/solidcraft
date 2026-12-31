@@ -3,7 +3,7 @@
 use super::{CMD, FrozenBodyInfo, Mat, Result, Session, bad, cloned_path};
 use crate::cmd::annotation_check::measures_askew;
 use crate::cmd::notes::MAX_NOTES;
-use solidcraft_doc::annotations::{AnnotationPlane, MAX_PLANES, ModelControls, ModelDatum, ModelFrame, PlaneSource};
+use solidcraft_doc::annotations::{AnnotationPlane, GeneralSpecification, MAX_PLANES, ModelControls, ModelDatum, ModelFrame, PlaneSource};
 use solidcraft_doc::model_ref::{ModelEdge, ModelFace, Status};
 use solidcraft_doc::notes::Note;
 use solidcraft_doc::{Document, FaceMap, FeatureKind, ModelState, PlaneRef};
@@ -162,6 +162,8 @@ impl CopyMaps<'_> {
     }
 }
 
+const LEFT_OUT: &str = "a face that the general tolerance leaves out";
+
 fn stays(what: &str) -> String {
     format!("{what} stays with the original: what it is on could not be copied")
 }
@@ -193,6 +195,7 @@ pub(super) fn copy(scratch: &mut Session, maps: &CopyMaps<'_>) -> Result<Vec<Str
     let copied = |component: u64| maps.new_component(component).is_some();
     if !source.annotations.planes.iter().any(|p| copied(p.component))
         && !source.annotations.standards.keys().any(|c| copied(*c))
+        && !source.annotations.general.iter().any(|general| copied(general.component))
         && !source.notes.iter().any(|n| copied(n.component))
     {
         return Ok(left);
@@ -201,7 +204,7 @@ pub(super) fn copy(scratch: &mut Session, maps: &CopyMaps<'_>) -> Result<Vec<Str
     for (old, new) in maps.components.iter().filter(|(old, _)| copied(**old)) {
         // Without a choice of its own a component reads its design's units, which can be others here.
         let used = source.annotations.standard_in_use(*old, &source.units);
-        let read = source.annotations.planes.iter().any(|p| p.component == *old);
+        let read = source.annotations.planes.iter().any(|p| p.component == *old) || source.annotations.general_of(*old).is_some();
         if source.annotations.standards.contains_key(old) || read && scratch.doc.annotations.standard_in_use(*new, &scratch.doc.units) != used {
             scratch.doc_mut().annotations.standards.insert(*new, used);
         }
@@ -265,6 +268,18 @@ pub(super) fn copy(scratch: &mut Session, maps: &CopyMaps<'_>) -> Result<Vec<Str
         }
         planes.insert(plane.id, copy.id);
         scratch.doc_mut().annotations.planes.push(copy);
+    }
+    for general in &source.annotations.general {
+        let Some(component) = maps.new_component(general.component) else { continue };
+        let mut copy = GeneralSpecification { id: scratch.doc_mut().allocate_id()?, component, ..general.clone() };
+        if let Some(surface) = &mut copy.surface {
+            let faces = surface.except.len();
+            surface.except = surface.except.iter().filter_map(|face| Some(maps.face(&scratch.doc, &places, face)?.0)).collect();
+            if surface.except.len() < faces {
+                left.push(stays(LEFT_OUT));
+            }
+        }
+        scratch.doc_mut().annotations.general.push(copy);
     }
     for note in &source.notes {
         let Some(component) = maps.new_component(note.component) else { continue };
@@ -353,8 +368,29 @@ pub(super) fn drop_lost(scratch: &mut Session, from: usize, source: &Document, c
             note.plane = None;
         }
     }
+    let mut general = scratch.doc.annotations.general.clone();
+    for general in general.iter_mut().filter(|general| components.values().any(|new| *new == general.component)) {
+        if let Some(surface) = &mut general.surface {
+            let faces = surface.except.len();
+            surface.except.retain(|face| matches!(scratch.doc.left_out_face_status(&scratch.model, face), Status::Ok));
+            if surface.except.len() < faces {
+                left.push(stays(LEFT_OUT));
+            }
+        }
+    }
+    if general != scratch.doc.annotations.general {
+        scratch.doc_mut().annotations.general = general;
+    }
     let annotations = &scratch.doc.annotations;
     let mut incomplete = BTreeSet::new();
+    for (original, new) in components {
+        let general = annotations.general_of(*new);
+        for datum in general.map(|general| general.missing_datums(annotations)).unwrap_or_default() {
+            if source.annotations.datum_lettered(*original, &datum).is_some() {
+                incomplete.insert(format!("the general tolerance names datum {datum}, which the copy does not have"));
+            }
+        }
+    }
     for plane in annotations.planes.iter().skip(from) {
         let Some((original, _)) = components.iter().find(|(_, new)| **new == plane.component) else { continue };
         for frame in &plane.frames {

@@ -163,6 +163,33 @@ fn a_templates_note_writes_its_tolerances_with_the_drawings_mark() {
     assert_eq!(note(&mut s), point);
 }
 
+/// #36553: the general tolerance of the part goes before the template's note, each of its lines on a line
+/// of its own and with the drawing's words and decimal mark, never over what a person typed there. A part
+/// without one keeps the note.
+#[test]
+fn a_parts_general_tolerance_goes_before_the_templates_note() {
+    let (mut s, sheet) = drawing();
+    let note = |s: &mut Session| cells(s).into_iter().find(|cell| cell["name"] == "general_tolerances").unwrap()["text"].clone();
+    let (template, printed) = (note(&mut s), runs(&s, sheet));
+    let table = json!({"ranges": [{"up_to": 30, "deviation": 0.2}, {"deviation": 0.3}], "angle_deg": 1});
+    let given = json!({"sizes": table, "applies_to": ["sizes", "distances", "angles"], "text": "company standard 4711"});
+    run(&mut s, "annotation.general.set", given.clone());
+    let lines = ["company standard 4711", "Sizes, Distances: ≤ 30 ±0.2; > 30 ±0.3 mm", "Angles: ±1°"];
+    assert_eq!(note(&mut s), lines.join("\n"));
+    let on_paper = runs(&s, sheet);
+    let at: Vec<f64> = lines.iter().map(|line| find(&on_paper, line).origin.y).collect();
+    assert!(at[0] > at[1] && at[1] > at[2], "one under the other: {at:?}");
+    let said = notes(&mut s, "general_tolerances");
+    assert!(!said.as_array().into_iter().flatten().any(|note| note["fit"] == "too_long" || note["fit"] == "clipped"), "{said}");
+    run(&mut s, "annotation.general.clear", json!({}));
+    assert_eq!((note(&mut s), runs(&s, sheet)), (template, printed), "as before it had one");
+    run(&mut s, "annotation.general.set", given);
+    run(&mut s, "drawing.set", json!({"profile": "iso_129_1"}));
+    assert_eq!(note(&mut s), lines.join("\n").replace("0.", "0,"));
+    typed(&mut s, json!({"general_tolerances": "By hand ±0.4"}));
+    assert_eq!(note(&mut s), "By hand ±0.4");
+}
+
 /// `cells` typed over the sheet's cells.
 fn typed(s: &mut Session, cells: Value) {
     run(s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block_overrides": cells}));

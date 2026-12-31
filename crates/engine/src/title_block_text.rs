@@ -6,6 +6,8 @@
 //!   built-in template's words in the drawing's language, [`crate::paper_words`]), or its content
 //!   with each field read ([`read`], [`Values::text`]). `drawing.inspect` lists it, and the sheet scene
 //!   sets it. A note's text reads its fields by the same [`read`].
+//!   The cell for general tolerances shows the documented component's general tolerance once it has one
+//!   (`annotation.general.set`, #36553), before the template's words and never over what a person typed there.
 //! - [`lay`] measures each label as one line at its place (a built-in one in the drawing's
 //!   language, [`crate::paper_words`]), and each value's lines in its value box,
 //!   broken between words, or between Chinese or Japanese characters, to the box's width when its fit wraps. A label or a line too wide is set
@@ -25,7 +27,8 @@ use solidcraft_doc::bom::{Mass, Tree, Unmade};
 use solidcraft_doc::display_units::legible_mass;
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::fields::{Component, Documented, SHEET_METAL, SheetBody, SheetMetal, Values};
-use solidcraft_geom::cell::{Content, DESCENDER_OF_CAP, HAlign, PADDING_MM, Part, Source, Warning, place_lines, right_to_left};
+use solidcraft_doc::drawing::template::TOLERANCES_CELL;
+use solidcraft_geom::cell::{Content, DESCENDER_OF_CAP, HAlign, PADDING_MM, PaperText, Part, Source, Warning, place_lines, right_to_left};
 use solidcraft_geom::date::DateFormat;
 use solidcraft_geom::drawing_sheet::{LabelAlign, SheetLayout};
 use solidcraft_geom::paper::text::{Font, TextRun, font_in};
@@ -111,10 +114,14 @@ pub fn shown_with(s: &Session, tree: &mut Tree<'_>, d: &Drawing, at: usize, mut 
         })
         .collect();
     let resolved = SheetValues::new(s, tree, d, at, texts.iter().map(|(_, content, _)| *content));
+    let general = texts.iter().any(|(name, ..)| *name == TOLERANCES_CELL).then(|| resolved.general_tolerance()).flatten();
     for &(name, content, mass_unit) in &texts {
         resolved.with(mass_unit, |values| {
-            let value = values.text(content);
-            let cell = match sheet.title_block_overrides.get(name) {
+            // What the component it documents says holds before what the drawing's own template says.
+            let general = general.as_ref().filter(|_| name == TOLERANCES_CELL);
+            let value = general.cloned().unwrap_or_else(|| values.text(content));
+            let typed = |over: &&PaperText| general.is_none() || over.message().is_none();
+            let cell = match sheet.title_block_overrides.get(name).filter(typed) {
                 Some(over) => {
                     let text = crate::paper_words::resolve(&d.language, over);
                     // A built-in template's note writes its tolerances as the dimensions beside it do.
@@ -206,6 +213,16 @@ impl<'a> SheetValues<'a> {
             _ => None,
         };
         Self { drawing: d, at, model_units: &s.doc.units, design, id, grams, material, sheet, file_name: file_name(s, d) }
+    }
+
+    /// The general tolerance of the component the sheet documents (#36553), as the drawing writes it. None
+    /// while that component has none.
+    fn general_tolerance(&self) -> Option<String> {
+        let (design, id) = (self.design.flatten()?, self.id?);
+        let general = design.doc.annotations.general_of(id)?;
+        let lines =
+            crate::cmd::annotation_general::lines(general, design.doc.annotations.standard_in_use(id, &design.doc.units), &self.drawing.language);
+        Some(self.drawing.decimal_marker().written_in(&lines.join("\n")).into_owned())
     }
 
     fn with<R>(&self, unit: MassUnit, answer: impl FnOnce(&Values) -> R) -> R {

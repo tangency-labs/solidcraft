@@ -9,6 +9,7 @@ use serde_json::Value;
 use solidcraft_doc::annotations::FlatnessFilter;
 use solidcraft_geom::gdt::Standard;
 
+use super::annotation_general::{EffectiveTolerance, FacesResult, GeneralSummary};
 use super::drawing_dimension::{EdgeParam, FaceParam};
 use super::drawing_gdt::{CharacteristicParam, DatumRefParam, MaterialParam, StandardParam};
 
@@ -418,6 +419,9 @@ pub struct ItemResult {
     /// A datum's: the frames that name its letters.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub frames: Vec<u64>,
+    /// A dimension's: which tolerance holds for it, in a list of a component with a general tolerance.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective: Option<EffectiveTolerance>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub dry_run: bool,
 }
@@ -438,8 +442,8 @@ pub struct ReferenceResult {
 pub struct ChangeResult {
     pub id: u64,
     pub changed: Vec<String>,
-    /// Frames that now name a letter no datum of their component has: kept, and they need
-    /// attention.
+    /// Frames that now name a letter no datum of their component has, and its general tolerance when it
+    /// does: kept, and they need attention.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub needs_attention: Vec<u64>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -473,6 +477,9 @@ pub enum KindParam {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ListResult {
     pub items: Vec<ItemResult>,
+    /// The general tolerances of the components listed (left out when there is none).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub general: Vec<GeneralSummary>,
 }
 
 /// What `annotation.begin` takes.
@@ -548,6 +555,11 @@ pub enum CheckKind {
     NoDatumAxis,
     /// A diameter zone on a feature with no axis.
     ZoneShape,
+    /// A dimension of a component with a general tolerance that has none of its own, and that the general
+    /// one gives none.
+    NoTolerance,
+    /// Two dimensions of one feature of a component with a general tolerance, whose tolerances differ.
+    ToleranceConflict,
 }
 
 impl CheckKind {
@@ -568,13 +580,15 @@ impl CheckKind {
         CheckKind::AngleMismatch,
         CheckKind::NoDatumAxis,
         CheckKind::ZoneShape,
+        CheckKind::NoTolerance,
+        CheckKind::ToleranceConflict,
     ];
 }
 
 /// The record a finding names.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct CheckedRecord {
-    /// `plane`, `frame`, `datum`, `dimension` or `bend_note`.
+    /// `plane`, `frame`, `datum`, `dimension`, `general` or `bend_note`.
     pub kind: String,
     /// Its id; a dimension's constraint id.
     pub id: Value,
@@ -585,7 +599,8 @@ pub struct CheckedRecord {
 pub struct CheckFinding {
     pub kind: CheckKind,
     pub object: CheckedRecord,
-    /// The plane it is on (none for a bend note on no plane, or a dimension of an ordinary sketch).
+    /// The plane it is on (none for a bend note on no plane, a general tolerance, or a dimension of an
+    /// ordinary sketch).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plane: Option<u64>,
     /// The sketch it is in, for a dimension of an ordinary sketch.
@@ -596,6 +611,9 @@ pub struct CheckFinding {
     pub why: String,
     /// What fixes it, with the command that does it.
     pub fix: String,
+    /// A general tolerance's: the faces its surface profile is for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub affects: Option<FacesResult>,
 }
 
 /// How many findings of one kind.
@@ -605,7 +623,8 @@ pub struct CheckCount {
     pub count: usize,
 }
 
-/// A frame a rule of what fits what couldn't judge: not wrong, and not known to be right.
+/// A frame a rule of what fits what couldn't judge, or a dimension whose tolerance can't be told: not
+/// wrong, and not known to be right.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct UncheckedResult {
     /// The rule, by the kind its finding would have.
