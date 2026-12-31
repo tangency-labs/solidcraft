@@ -1024,7 +1024,7 @@ impl ThicknessJob {
         let done = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let job = ThicknessJob { progress: progress.clone(), done: done.clone(), total: names.len(), finished: finished.clone() };
-        let spawned = std::thread::Builder::new().name("thickness".into()).spawn(move || {
+        let spawned = std::thread::Builder::new().name("thickness".into()).spawn(solidcraft_kernel::held_kernel::carrying(move || {
             let body = |name: &String| st.bodies.iter().find(|b| &b.name == name);
             let shown: Vec<&solidcraft_doc::ModelBody> = all.iter().filter_map(body).collect();
             let shares = thickness_shares(&shown, method, edge_margin);
@@ -1057,12 +1057,13 @@ impl ThicknessJob {
             std::thread::scope(|scope| {
                 // A helper that cannot start leaves its bodies to the others.
                 for _ in 1..workers {
-                    let _ = std::thread::Builder::new().name("thickness".into()).spawn_scoped(scope, measure);
+                    let _ =
+                        std::thread::Builder::new().name("thickness".into()).spawn_scoped(scope, solidcraft_kernel::held_kernel::carrying(measure));
                 }
                 measure();
             });
             finished.store(true, Ordering::Release);
-        });
+        }));
         spawned.ok().map(|_| job)
     }
 
@@ -1813,18 +1814,7 @@ fn continuity(s: &mut Session, p: &Value) -> Result<Value> {
                     feature: body.feature,
                 },
             });
-            rows.push(contract::EdgeReport {
-                edge: seam.edge,
-                length_mm: seam.length,
-                samples: seam.samples,
-                gap_mm: metric(seam.gap_mm),
-                normal_angle_deg: metric(seam.normal_angle_deg),
-                curvature_jump_per_mm: metric(seam.curvature_jump_per_mm),
-                curvature_change_jump_per_mm2: metric(seam.curvature_change_jump_per_mm2),
-                curvature_change_rate_jump_per_mm3: metric(seam.curvature_change_rate_jump_per_mm3),
-                order: seam.order.map(|g| g.as_str().to_string()),
-                verdict: verdict(seam.verdict),
-            });
+            rows.push(edge_report(seam));
         }
         summary.skipped += report.skipped;
         summary.unmeasured += report.unmeasured;
@@ -1867,6 +1857,22 @@ fn continuity(s: &mut Session, p: &Value) -> Result<Value> {
         param_warnings: Vec::new(),
     })
     .map_err(|e| bad(cmd, e.to_string()))
+}
+
+/// One seam as the reply gives it: `inspect.continuity`'s, and a boundary surface's `sides`.
+pub(super) fn edge_report(seam: &kernel::SeamReport) -> contract::EdgeReport {
+    contract::EdgeReport {
+        edge: seam.edge,
+        length_mm: seam.length,
+        samples: seam.samples,
+        gap_mm: metric(seam.gap_mm),
+        normal_angle_deg: metric(seam.normal_angle_deg),
+        curvature_jump_per_mm: metric(seam.curvature_jump_per_mm),
+        curvature_change_jump_per_mm2: metric(seam.curvature_change_jump_per_mm2),
+        curvature_change_rate_jump_per_mm3: metric(seam.curvature_change_rate_jump_per_mm3),
+        order: seam.order.map(|g| g.as_str().to_string()),
+        verdict: verdict(seam.verdict),
+    }
 }
 
 fn verdict(value: kernel::SeamVerdict) -> contract::Verdict {
