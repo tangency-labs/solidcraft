@@ -107,6 +107,57 @@ fn install_kinds_are_told_apart() {
     assert!(!InstallKind::Flatpak(APP_ID.into()).checks(), "the Flatpak has no network permission; Flatpak updates it");
 }
 
+/// A portable copy whose CLI is still under the name an update moved it to gets the portable
+/// package again, which brings the CLI back.
+#[test]
+fn a_portable_copy_whose_cli_was_moved_aside_is_still_portable() {
+    let get = |k: &str| (k == "ProgramFiles").then(|| "C:\\Program Files".to_string());
+    let kind = |beside: &str| {
+        let exists = |p: &Path| p == Path::new("/portable").join(beside);
+        let exe = Some(PathBuf::from("/portable/solidcraft.exe"));
+        detect(&Probe { os: "windows", release_build: true, env: &get, exe, exists: &exists, msi_dir: None, msi_user_dir: None })
+    };
+    assert_eq!(kind("solidcraft-cli.exe.old"), InstallKind::WindowsPortable);
+    assert_eq!(kind("solidcraft.exe.old"), InstallKind::WindowsExe, "a single program keeps its own old copy there");
+}
+
+/// "Nothing was changed" is said only when it is so; else the message names what is left.
+#[test]
+fn a_failed_update_names_the_files_it_could_not_put_back() {
+    let mut h = windows_update_offer("- Faster rebuilds.\n");
+    h.app.updater.open = true;
+    let mut said = |left: &[&str]| {
+        let left = left.iter().map(|f| f.to_string()).collect();
+        h.app.updater.installed = Some(Err(install::Stopped { why: "disk full".into(), left }));
+        h.frames(3);
+        let texts = h.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
+            _ => None,
+        });
+        texts.collect::<Vec<_>>().join("\n")
+    };
+    let whole = said(&[]);
+    assert!(whole.contains("disk full") && whole.contains("Nothing was changed"), "{whole}");
+    let part = said(&["solidcraft-cli.exe.old → solidcraft-cli.exe"]);
+    assert!(part.contains("disk full") && part.contains("solidcraft-cli.exe.old → solidcraft-cli.exe"), "{part}");
+    assert!(!part.contains("Nothing was changed"), "{part}");
+}
+
+/// A folder's name may hold the word: a cancelled update says nothing, one that left files says which.
+#[test]
+fn an_update_that_left_files_is_no_cancelled_one() {
+    let mut h = windows_update_offer("- Faster rebuilds.\n");
+    let mut kept = |why: &str, left: &[&str]| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app.updater.job = Some((rx, Arc::new(install::Progress::default())));
+        tx.send(Err(install::Stopped { why: why.into(), left: left.iter().map(|f| f.to_string()).collect() })).unwrap();
+        h.frames(2);
+        h.app.updater.installed.take().is_some()
+    };
+    assert!(!kept("cancelled", &[]));
+    assert!(kept("putting the new C:\\cancelled\\solidcraft-cli.exe in place: in use", &["solidcraft-cli.exe.old → solidcraft-cli.exe"]));
+}
+
 #[test]
 fn portable_windows_layout_is_recognised() {
     let exe = PathBuf::from("/portable/solidcraft.exe");
@@ -761,7 +812,7 @@ fn the_updater_lets_the_window_rest() {
         for (state, open, installed, status) in [
             ("offered", false, None, Status::Idle),
             ("offer", true, None, Status::Idle),
-            ("failed", true, Some(Err("offline".to_string())), Status::Idle),
+            ("failed", true, Some(Err("offline".into())), Status::Idle),
             ("restart", true, Some(Ok(restart)), Status::Idle),
             ("installer", true, Some(Ok(installer)), Status::Idle),
             ("disk image", true, Some(Ok(install::Outcome::DmgReady(dmg.clone()))), Status::Idle),
@@ -1696,11 +1747,35 @@ fn an_installer_completing_during_graphics_restart_owns_the_pending_launch() {
     poll_install(&mut h.app);
     assert!(!take_graphics_restart(&mut h.app), "the installer must not receive graphics restart options or design paths");
     #[cfg(windows)]
-    let expected = install::relaunch_after(&installer, &arguments, &program, &install::install_result_file(&program));
+    let expected = install::relaunch_after(&installer, &arguments, &program, &install::install_result_file(&program), std::process::id());
     #[cfg(not(windows))]
     let expected = (installer, arguments);
     assert_eq!(take_launch(&mut h.app), Some(expected));
     assert!(h.app.docs.quitting.is_some() && !h.app.quit_requested, "the unsaved-design question still applies");
+}
+
+/// Only the installer's command starts while the window still shows, once. A restart, a disk image
+/// and a graphics restart wait until SolidCraft has gone.
+#[test]
+fn only_the_installer_starts_before_the_window_is_gone() {
+    let mut h = crate::scenario::Harness::new();
+    let launch = (PathBuf::from("next"), vec!["argument".to_string()]);
+    let installer = || install::Outcome::Installer("msiexec".into(), Vec::new());
+    for (installed, graphics_restart, early) in [
+        (installer(), false, true),
+        (installer(), true, false),
+        (install::Outcome::Restart("solidcraft".into()), false, false),
+        (install::Outcome::DmgReady("solidcraft.dmg".into()), false, false),
+    ] {
+        h.app.updater.launch = Some(launch.clone());
+        h.app.updater.graphics_restart = graphics_restart;
+        h.app.updater.installed = Some(Ok(installed.clone()));
+        assert_eq!(take_installer(&mut h.app), early.then(|| launch.clone()), "{installed:?}, graphics restart {graphics_restart}");
+        assert_eq!(take_launch(&mut h.app), (!early).then(|| launch.clone()), "{installed:?}, graphics restart {graphics_restart}");
+    }
+    h.app.updater.launch = Some(launch);
+    h.app.updater.installed = None;
+    assert_eq!(take_installer(&mut h.app), None, "nothing was installed");
 }
 
 #[test]

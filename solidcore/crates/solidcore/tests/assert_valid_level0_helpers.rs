@@ -13,13 +13,17 @@
 use solidcore::boolean::api_brep as sm;
 use solidcore::curve::curve::Curve;
 use solidcore::geom::a_object::BooleanOperation;
+use solidcore::geom::axis2_placement::Axis2Placement;
 use solidcore::geom::extent2d::{Extent2d, SS_NONE, SS_UMAX, SS_UMIN, SS_VMAX, SS_VMIN};
 use solidcore::kernel::Kernel;
 use solidcore::math::Point3;
 use solidcore::nurbs::b_spline_curve::p1::{BSplineCurveForm, CanonicalData, KnotType};
 use solidcore::nurbs::b_spline_curve::p3::assert_no_periodic_jump_of;
 use solidcore::nurbs::b_spline_curve::BSplineCurve;
-use solidcore::primitive::api_primitives::{create_box, create_cylinder, create_sphere};
+use solidcore::primitive::api_primitives::{
+    create_box, create_cylinder, create_sphere, create_torus,
+};
+use solidcore::topology::edge;
 use solidcore::topology::edgeuse::p1 as eu1;
 use solidcore::topology::edgeuse::p2::{has_dog_leg_near_pole, is_edgeuse_side_in_surface};
 use solidcore::topology::face::p4::assert_test_face37;
@@ -155,6 +159,119 @@ fn seam_edgeuses_run_on_a_natural_boundary() {
         on_boundary > 0,
         "no edge use of the cylinder runs on its domain boundary"
     );
+}
+
+/// solidcraft#41231: a cylinder's seam edge that lies a hair to either side of the seam, within its
+/// tolerance, still has the face inside both its uses. Past the seam its points drop at the
+/// domain's other end; the trim curve says which end each use is at.
+#[test]
+fn a_seam_edge_a_hair_off_the_seam_keeps_its_side() {
+    let mut k = Kernel::default();
+    for scale in [0.01, 1.0, 1000.0] {
+        for off in [-3.0e-5, 3.0e-5] {
+            let mut b = create_cylinder(&mut k, Point3::ZERO, 2.0 * scale, 7.0 * scale).unwrap();
+            let e = b
+                .edges()
+                .ids()
+                .collect::<Vec<_>>()
+                .into_iter()
+                .find(|&e| edge::is_seam(&k, &mut b, e).unwrap())
+                .expect("the cylinder's seam");
+            // along the tangent at the seam: off the surface by the square of the step only
+            let at = edge::curve(&b, e)
+                .unwrap()
+                .unwrap()
+                .evaluate_point(&k, 0.0)
+                .unwrap();
+            let r = 2.0 * scale;
+            let by = Point3::new(-at.y / r * off, at.x / r * off, 0.0);
+            let to = Axis2Placement::new(by, Point3::X, Point3::Y);
+            let edge = b.edge_mut(e).unwrap();
+            edge.tolerance = 4.0e-5;
+            edge.curve
+                .as_mut()
+                .unwrap()
+                .transform(&k, &to, None)
+                .unwrap();
+            // and the uses on the face's other side, which run the other way, are outside still
+            let mut uses = 0;
+            for eu in b
+                .edgeuses()
+                .ids()
+                .filter(|&eu| eu1::edge(&b, eu).unwrap() == Some(e))
+            {
+                let side = is_edgeuse_side_in_surface(&k, &b, eu, 6, None, None).unwrap();
+                assert_eq!(
+                    side.in_surface,
+                    on_upward_faceuse(&b, eu),
+                    "scale {scale}, {off} off: {eu:?}"
+                );
+                uses += 1;
+            }
+            assert_eq!(uses, 4, "two uses on each side of the face");
+        }
+    }
+}
+
+/// The same on a ring, whose surface closes on itself both ways: the seam round its tube and the
+/// one round its axis, each moved a hair along the surface square to itself.
+#[test]
+fn a_rings_seam_edges_a_hair_off_either_seam_keep_their_sides() {
+    let mut k = Kernel::default();
+    let ring = |k: &mut Kernel| create_torus(k, Point3::ZERO, 10.0, 3.0).unwrap();
+    // the seam round the axis is flat in z, the one round the tube is not
+    let flat = |k: &Kernel, b: &Brep, e: solidcore::EdgeId| {
+        let curve = edge::curve(b, e).unwrap().unwrap();
+        let within = b.edge(e).unwrap().interval;
+        let z = |t: f64| curve.evaluate_point(k, within.evaluate(t)).unwrap().z;
+        (z(0.25) - z(0.6)).abs() < 1.0e-9
+    };
+    let mut seen = [0, 0];
+    let mut probe = ring(&mut k);
+    let all: Vec<_> = probe.edges().ids().collect();
+    let seams: Vec<_> = all
+        .into_iter()
+        .filter(|&e| edge::is_seam(&k, &mut probe, e).unwrap())
+        .collect();
+    for &e in &seams {
+        let round_the_axis = flat(&k, &probe, e);
+        seen[usize::from(round_the_axis)] += 1;
+        for off in [-3.0e-5, 3.0e-5] {
+            let mut b = ring(&mut k);
+            let by = if round_the_axis {
+                Point3::new(0.0, 0.0, off)
+            } else {
+                let at = edge::curve(&b, e)
+                    .unwrap()
+                    .unwrap()
+                    .evaluate_point(&k, 0.0)
+                    .unwrap();
+                let r = solidcore::math::det::hypot(at.x, at.y);
+                Point3::new(-at.y / r * off, at.x / r * off, 0.0)
+            };
+            let to = Axis2Placement::new(by, Point3::X, Point3::Y);
+            let edge = b.edge_mut(e).unwrap();
+            edge.tolerance = 4.0e-5;
+            edge.curve
+                .as_mut()
+                .unwrap()
+                .transform(&k, &to, None)
+                .unwrap();
+            for eu in b
+                .edgeuses()
+                .ids()
+                .filter(|&eu| eu1::edge(&b, eu).unwrap() == Some(e))
+            {
+                let side = is_edgeuse_side_in_surface(&k, &b, eu, 6, None, None).unwrap();
+                assert_eq!(
+                    side.in_surface,
+                    on_upward_faceuse(&b, eu),
+                    "round the axis {round_the_axis}, {off} off: {eu:?}"
+                );
+            }
+        }
+    }
+    assert!(seen[0] > 0 && seen[1] > 0, "a seam each way: {seen:?}");
 }
 
 #[test]
