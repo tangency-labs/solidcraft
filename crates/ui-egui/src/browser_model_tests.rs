@@ -686,6 +686,34 @@ fn material_and_appearance_stay_closed_when_a_component_has_more_bodies_than_a_s
     }
 }
 
+/// #45672: a configuration can leave out a part's first placement, and then no body shown has the
+/// name the design's menu gives. Physical Material and Appearance take the next placement for it,
+/// and OK reaches the part's own body.
+#[test]
+fn material_and_appearance_open_when_a_parts_first_placement_is_left_out() {
+    use crate::context_menu::{Target, entries, run_item};
+    let (mut h, _, first) = fixture();
+    let own = h.app.session.occurrence_bodies(&[first], true).unwrap().remove(0);
+    let second = h.app.run("occurrence.copy", json!({"occurrence": first, "translate": [0, 30, 0]})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [30, 0, 0], "body_name": "Pin"})).unwrap();
+    h.app.run("config.configure", json!({"occurrences": [first]})).unwrap();
+    let values = json!({format!("suppress_occurrence:{first}"): true});
+    h.app.run("config.row", json!({"name": "Without first", "values": values})).unwrap();
+    h.app.run("config.activate", json!({"row": "Without first"})).unwrap();
+    let placed = h.app.session.occurrence_bodies(&[second], true).unwrap().remove(0);
+    assert_ne!(placed, own, "the second placement's body has a name of its own");
+
+    for id in ["ui.material", "ui.appearance"] {
+        h.app.run("select.set", json!({"items": [{"type": "body", "name": "Pin"}]})).unwrap();
+        let entry = entries(&h.app, &Target::Component { id: 0 }).into_iter().find(|i| i.id == id).unwrap();
+        run_item(&mut h.app, &entry, egui::pos2(0.0, 0.0));
+        assert_eq!(body_names(&h.app), [placed.as_str(), "Pin"], "{id}: {:?}", h.app.status);
+        h.app.dialog = None;
+    }
+    h.app.run("material.assign", json!({"bodies": [placed], "material": "Steel"})).unwrap();
+    assert_eq!(h.app.session.doc.materials.get(&own).map(String::as_str), Some("Steel"));
+}
+
 /// #4771: one click on a component adds every body it owns. The design row does the same.
 #[test]
 fn browser_move_copy_takes_a_component_clicked_in_the_tree() {

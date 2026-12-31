@@ -494,7 +494,15 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
 /// a selection holds): the reason is shown, and the window must not open, since what was selected
 /// before stays selected and it would take that instead.
 fn select_bodies(app: &mut SolveApp, bodies: &[String]) -> bool {
-    let items: Vec<Value> = bodies.iter().map(|b| json!({"type": "body", "name": b})).collect();
+    let world = crate::open_meshing::session_world(&app.session);
+    // A component's menu names bodies as the part does. Where a configuration leaves out the part's
+    // first placement no body shown has that name: the next placement stands for it, and a body
+    // with no placement left has nothing to select.
+    let mut shown = world.bodies_by_name();
+    for body in &world.bodies {
+        shown.entry(body.definition_name()).or_insert(body);
+    }
+    let items: Vec<Value> = bodies.iter().filter_map(|b| shown.get(b.as_str())).map(|b| json!({"type": "body", "name": b.name})).collect();
     if let Err(e) = app.run("select.set", json!({ "items": items })) {
         app.set_status(e, true);
         return false;
