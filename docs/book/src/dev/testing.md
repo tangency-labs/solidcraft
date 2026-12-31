@@ -45,6 +45,23 @@ does: without the heavy tests and the action matrix sample. Without it the tests
 `cargo test`, which runs the heavy tests and the doc tests too and takes much longer: install it
 first (`cargo install --locked cargo-nextest`, https://nexte.st).
 
+`cargo xtask ci --affected` is a shorter `ci` that you ask for. It makes the same checks, but of the
+tests it runs only the ones your change is likely to break:
+
+- every test of the modules whose files changed (`src/cmd/sheet.rs` is `cmd::sheet`), or of the whole
+  package when its tests are few or the change does not name a module (`lib.rs`, its manifest);
+- of the changed packages and all that depend on them, the tests that take under a second.
+
+When no code changed, it runs no clippy, tests or web-offline-test. When only `xtask` can be affected,
+as by a change to a skill in `.agents/`, it checks and tests that package alone. `--list` prints what it would run
+and about how long that takes, and stops. It needs cargo-nextest. It reads each test's time from the
+reports that earlier runs of `ci` and `fast` left in `target/`, in this checkout and its other
+worktrees. Without any, it runs all of those packages' tests once. It builds the workspace's tests as
+`ci` does, so it saves test time, not build time.
+
+It can miss a break. On 341 pull requests whose own CI run had failed, it would have shown a failure
+in 86 % of them, for about a fifth of the test time. The merge batch runs the rest.
+
 CI checks the rest. On the pull request it tests the packages and solidcore crates you changed,
 compiles what depends on them and runs web-offline-test; the merge batch adds the tests of what
 depends on them, the wasm build of the application crates,

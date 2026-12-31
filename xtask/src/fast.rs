@@ -294,10 +294,15 @@ fn split_nul(bytes: &[u8]) -> Vec<String> {
 
 /// The workspace packages the paths change, by CI's own mapping (`scripts/ci/affected.py`).
 fn owners(root: &Path, paths: &[String]) -> Result<(bool, BTreeSet<String>), String> {
+    parse_owners(&affected_py(root, paths, &["--owners"])?)
+}
+
+/// What `scripts/ci/affected.py` prints for the paths, with `flags`.
+pub(crate) fn affected_py(root: &Path, paths: &[String], flags: &[&str]) -> Result<String, String> {
     let python = crate::icons::python()?;
     let (program, prefix) = python.split_first().ok_or("no Python command")?;
     let mut c = Command::new(program);
-    c.args(prefix).args(["-I", "scripts/ci/affected.py", "--paths", "-", "--owners"]).current_dir(root);
+    c.args(prefix).args(["-I", "scripts/ci/affected.py", "--paths", "-"]).args(flags).current_dir(root);
     c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = c.spawn().map_err(|e| format!("affected.py: {e}"))?;
     if let Some(mut stdin) = child.stdin.take() {
@@ -307,10 +312,10 @@ fn owners(root: &Path, paths: &[String]) -> Result<(bool, BTreeSet<String>), Str
     if !out.status.success() {
         return Err(format!("scripts/ci/affected.py failed:\n{}", String::from_utf8_lossy(&out.stderr)));
     }
-    parse_owners(&String::from_utf8_lossy(&out.stdout))
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-fn parse_owners(out: &str) -> Result<(bool, BTreeSet<String>), String> {
+pub(crate) fn parse_owners(out: &str) -> Result<(bool, BTreeSet<String>), String> {
     let field = |key: &str| out.lines().find_map(|l| l.strip_prefix(key)).ok_or_else(|| format!("affected.py printed no `{key}`"));
     let full = field("full=")? == "true";
     Ok((full, field("packages=")?.split_whitespace().map(str::to_string).collect()))
@@ -353,7 +358,7 @@ fn explicit(ws: &[(String, String)], sc: &[(String, String)], names: &[String]) 
 }
 
 /// (directory relative to the workspace root with a trailing `/`, package name) of each package.
-fn package_dirs(meta: &serde_json::Value) -> Result<Vec<(String, String)>, String> {
+pub(crate) fn package_dirs(meta: &serde_json::Value) -> Result<Vec<(String, String)>, String> {
     let root = meta["workspace_root"].as_str().ok_or("cargo metadata: no workspace_root")?.replace('\\', "/");
     let root = format!("{}/", root.trim_end_matches('/'));
     let mut dirs = Vec::new();

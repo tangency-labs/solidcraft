@@ -3,6 +3,10 @@
 //! changes those paths: the files that differ from the merge-base with the base (`origin/main`,
 //! else `main`), committed, uncommitted or untracked. `--all` runs every check whatever changed.
 //!
+//! `--affected` runs the tests the change is likely to break instead of the whole workspace's
+//! (`affected.rs`), and no clippy, tests or web-offline-test when no code changed. `--list` prints
+//! what it would run, and stops.
+//!
 //! [`PATH_GATES`] is the one place that says which paths need which check.
 //!
 //! Each step that runs is numbered as it starts and timed as it ends (`ci: [7/18] clippy -D
@@ -13,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
-const USAGE: &str = "usage: cargo xtask ci [--all] [--base REF] [--status-file PATH]";
+const USAGE: &str = "usage: cargo xtask ci [--all | --affected [--list]] [--base REF] [--status-file PATH]";
 
 /// A check that runs only when the branch changes one of `globs`.
 pub struct Gate {
@@ -80,6 +84,10 @@ mesh-decisions, app-geometry, maths-copies, raw-files, step-records, ui-text-ids
 #[derive(Debug, Default, PartialEq)]
 struct Options {
     all: bool,
+    /// Only the tests the change is likely to break.
+    affected: bool,
+    /// Print what `affected` selects, and stop.
+    list: bool,
     base: Option<String>,
     status_file: Option<PathBuf>,
 }
@@ -90,10 +98,18 @@ fn parse(args: &[&str]) -> Result<Options, String> {
     while let Some(a) = it.next() {
         match *a {
             "--all" => o.all = true,
+            "--affected" => o.affected = true,
+            "--list" => o.list = true,
             "--base" => o.base = Some(it.next().ok_or(USAGE)?.to_string()),
             "--status-file" => o.status_file = Some(PathBuf::from(it.next().ok_or(USAGE)?)),
             other => return Err(format!("unknown argument `{other}`\n{USAGE}")),
         }
+    }
+    if o.all && o.affected {
+        return Err(format!("--all runs everything and --affected does not: give one\n{USAGE}"));
+    }
+    if o.list && !o.affected {
+        return Err(format!("--list goes with --affected\n{USAGE}"));
     }
     Ok(o)
 }
@@ -202,9 +218,14 @@ fn runner(check: &str) -> Option<Runner> {
 /// The steps [`run`] always makes, whatever changed: one for each `p.step(` call there.
 const ALWAYS_STEPS: usize = 20;
 
-/// How many steps a run makes: the ones every run makes and the path gates that are on.
-fn total_steps(plan: &[(&'static Gate, bool, String)]) -> usize {
-    ALWAYS_STEPS + plan.iter().filter(|(_, on, _)| *on).count()
+/// Those of them that only code can change: clippy, the tests and web-offline-test. `--affected`
+/// leaves them out when no code changed.
+const CODE_STEPS: usize = 3;
+
+/// How many steps a run makes: the ones every run makes (without the code ones when `code` is
+/// false) and the path gates that are on.
+fn total_steps(plan: &[(&'static Gate, bool, String)], code: bool) -> usize {
+    ALWAYS_STEPS - if code { 0 } else { CODE_STEPS } + plan.iter().filter(|(_, on, _)| *on).count()
 }
 
 /// A step's time as `42s`, `3m12s` or `1h02m05s`.
@@ -277,13 +298,30 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
             }
         }
     };
+    let affected = if o.affected {
+        let paths = paths.as_deref().ok_or("--affected needs the changed files: name the branch to compare with, --base REF")?;
+        if !o.list && !crate::test_nextest::installed() {
+            return Err("--affected needs cargo-nextest (https://nexte.st/docs/installation/pre-built-binaries/)".into());
+        }
+        let meta = crate::metadata()?;
+        let times = crate::affected::Times::recorded(root, &meta);
+        let choice = crate::affected::choose(root, &meta, paths, &times)?;
+        eprint!("{}", choice.report(&times, std::thread::available_parallelism().map_or(1, |n| n.get())));
+        if o.list {
+            return Ok(());
+        }
+        Some((choice, times))
+    } else {
+        None
+    };
+    let code = affected.as_ref().is_none_or(|(choice, _)| choice.code_changed());
     let plan = plan(paths.as_deref(), o.all);
     eprintln!("ci: always: {ALWAYS}");
     for (g, on, why) in &plan {
         eprintln!("ci: {} {}: {why}", if *on { "run " } else { "skip" }, g.check);
     }
     let on = |name: &str| plan.iter().any(|(g, run, _)| *run && g.check == name);
-    let mut p = Progress { total: total_steps(&plan), done: 0, status_file: o.status_file.clone() };
+    let mut p = Progress { total: total_steps(&plan, code), done: 0, status_file: o.status_file.clone() };
     let gate = |p: &mut Progress, name: &str| -> Result<(), String> {
         if on(name) { p.step(name, || runner(name).map_or_else(|| Err(format!("no check named `{name}`")), |f| f(root))) } else { Ok(()) }
     };
@@ -312,21 +350,45 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     p.step("raw-files", || crate::raw_files::run(root, &[]))?;
     p.step("step-records", || crate::step_records::run(root, &base))?;
     p.step("ui-text-ids", || crate::ui_text_ids::run(root, &base))?;
-    let (c, what) = crate::clippy_workspace();
-    p.step("clippy -D warnings", || crate::run(c, what))?;
-    p.step("tests with the wasm check", || {
-        let (wasm, n) = crate::wasm_check()?;
-        crate::test_nextest::run_selected(vec![(format!("wasm32-unknown-unknown check ({n} crates)"), wasm), crate::test::doc_tests(&[], &[])])
-    })?;
+    if code {
+        // No package depends on xtask, and it has no doc tests and no wasm build: a change that reaches
+        // only it needs no more than its own clippy and tests.
+        let only = affected.as_ref().and_then(|(choice, _)| choice.build_only());
+        p.step("clippy -D warnings", || match only {
+            Some(package) => {
+                crate::run(crate::clippy(&["-p", package]), &format!("cargo clippy -p {package} --all-targets --profile ci -- -D warnings"))
+            }
+            None => {
+                let (c, what) = crate::clippy_workspace();
+                crate::run(c, what)
+            }
+        })?;
+        p.step("tests with the wasm check", || {
+            if let (Some(_), Some((choice, times))) = (only, &affected) {
+                return crate::test_nextest::run_affected(choice, times, Vec::new());
+            }
+            let (wasm, n) = crate::wasm_check()?;
+            let side = vec![(format!("wasm32-unknown-unknown check ({n} crates)"), wasm), crate::test::doc_tests(&[], &[])];
+            match &affected {
+                Some((choice, times)) => crate::test_nextest::run_affected(choice, times, side),
+                None => crate::test_nextest::run_selected(side),
+            }
+        })?;
+    }
     gate(&mut p, "i18n --check")?;
     gate(&mut p, "kernel-cases --coverage")?;
     gate(&mut p, "plugin-examples")?;
-    p.step("web-offline-test", || crate::web_offline_test::run(root, None, false))?;
+    if code {
+        p.step("web-offline-test", || crate::web_offline_test::run(root, None, false))?;
+    }
     let skipped: Vec<&str> = plan.iter().filter(|(_, run, _)| !run).map(|(g, _, _)| g.check).collect();
     if skipped.is_empty() {
         eprintln!("ci: all gates passed");
     } else {
         eprintln!("ci: all gates passed; skipped as this change does not need them: {} (--all runs them)", skipped.join(", "));
+    }
+    if affected.is_some() {
+        eprintln!("ci: --affected ran the tests this change is likely to break, not all of them: the merge batch runs the rest");
     }
     Ok(())
 }
@@ -384,6 +446,9 @@ mod tests {
     fn parse_reads_all_and_base() {
         assert_eq!(parse(&[]).unwrap(), Options::default());
         assert_eq!(parse(&["--all", "--base", "main"]).unwrap(), Options { all: true, base: Some("main".into()), ..Options::default() });
+        assert_eq!(parse(&["--affected", "--list"]).unwrap(), Options { affected: true, list: true, ..Options::default() });
+        assert!(parse(&["--all", "--affected"]).is_err());
+        assert!(parse(&["--list"]).is_err());
         assert!(parse(&["--bogus"]).is_err());
         assert!(parse(&["--base"]).is_err());
     }
@@ -397,9 +462,10 @@ mod tests {
     /// Only the steps that run are counted: the ones every run makes, and the path gates that are on.
     #[test]
     fn the_numbering_counts_only_the_steps_that_run() {
-        assert_eq!(total_steps(&plan(Some(&[]), false)), ALWAYS_STEPS);
-        assert_eq!(total_steps(&plan(Some(&["assets/locales/en.json".to_string()]), false)), ALWAYS_STEPS + 1);
-        assert_eq!(total_steps(&plan(None, true)), ALWAYS_STEPS + PATH_GATES.len());
+        assert_eq!(total_steps(&plan(Some(&[]), false), true), ALWAYS_STEPS);
+        assert_eq!(total_steps(&plan(Some(&[]), false), false), ALWAYS_STEPS - CODE_STEPS);
+        assert_eq!(total_steps(&plan(Some(&["assets/locales/en.json".to_string()]), false), true), ALWAYS_STEPS + 1);
+        assert_eq!(total_steps(&plan(None, true), true), ALWAYS_STEPS + PATH_GATES.len());
         // `ALWAYS_STEPS` is the number of steps `run` makes outside the path gates.
         let source = include_str!("ci.rs").split("#[cfg(test)]").next().unwrap_or_default();
         assert_eq!(source.matches("    p.step(\"").count(), ALWAYS_STEPS, "ALWAYS_STEPS must count the p.step calls in run");

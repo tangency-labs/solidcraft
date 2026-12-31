@@ -6,6 +6,7 @@
 // workspace bans it elsewhere, #13866).
 #![allow(clippy::disallowed_methods)]
 
+mod affected;
 mod app_geometry;
 mod app_icons;
 mod assets;
@@ -300,7 +301,7 @@ commands:
                   units (a kernel change without it prints a hint). -p names the packages to
                   test instead; --list only prints what would run. Every step runs; the failures
                   are listed at the end. CI runs the full gate
-  ci [--all] [--base REF] [--status-file PATH]
+  ci [--all | --affected [--list]] [--base REF] [--status-file PATH]
                   the check before a push: runs what the change needs. Always fmt --check,
                   assets, icons, licences --check, lists, skills, layers, shared, ui-containers, ui-modules,
                   mesh-decisions, app-geometry, maths-copies, raw-files, step-records, ui-text-ids, clippy -D warnings, then the tests with
@@ -309,7 +310,11 @@ commands:
                   paths, i18n --check, kernel-cases --coverage, plugin-examples, the
                   design-format pending check and the kernel result pending check
                   (xtask/src/ci.rs, PATH_GATES). Prints what it runs
-                  and skips and why; --all runs everything (stops at the first failing step)
+                  and skips and why; --all runs everything (stops at the first failing step).
+                  --affected runs, instead of every test, those of the changed modules and the ones
+                  under a second in the packages that depend on them (xtask/src/affected.rs), and no
+                  clippy, tests or web-offline-test when no code changed; it needs cargo-nextest.
+                  --list prints what --affected would run
 ";
 
 fn main() -> ExitCode {
@@ -480,11 +485,16 @@ fn drop_package_env(c: &mut Command, names: impl Iterator<Item = OsString>) {
 /// everything above it, `ureq` to the engine and the UI: about 5 minutes of clippy and 25 of test
 /// build on a run that changed nothing.
 pub fn clippy_workspace() -> (Command, &'static str) {
+    (clippy(&["--workspace"]), "cargo clippy --workspace --all-targets --profile ci -- -D warnings")
+}
+
+/// Clippy over the `packages` (`--workspace`, or `-p` and a name), as CI runs it.
+pub fn clippy(packages: &[&str]) -> Command {
     let mut c = cargo();
     let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(|| root().join("target"));
     c.env("CARGO_TARGET_DIR", target.join("clippy"));
-    c.args(["clippy", "--workspace", "--all-targets", "--profile", "ci", "--", "-D", "warnings"]);
-    (c, "cargo clippy --workspace --all-targets --profile ci -- -D warnings")
+    c.arg("clippy").args(packages).args(["--all-targets", "--profile", "ci", "--", "-D", "warnings"]);
+    c
 }
 
 pub(crate) fn run(mut cmd: Command, what: &str) -> Result<(), String> {
