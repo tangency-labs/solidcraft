@@ -486,11 +486,22 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     let result = add_feature(
         s,
         p,
-        FeatureKind::MeshConvert { body: body.into(), tolerance, method, repair, keep_mesh, named_by_inputs: true, parts_apart: false },
+        FeatureKind::MeshConvert { body: body.clone().into(), tolerance, method, repair, keep_mesh, named_by_inputs: true, parts_apart: false },
     );
     s.active_component = active_component;
     s.active_occurrence_path = active_occurrence_path;
-    result
+    let result = result?;
+    if keep_mesh {
+        carry_to_copy(s, &result, &body);
+    }
+    Ok(result)
+}
+
+/// A solid or a reduced mesh made beside its source is made of what the source is and looks like it.
+fn carry_to_copy(s: &mut Session, reply: &Value, source: &str) {
+    let made = reply.get("created_bodies").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+    let copies: Vec<(String, String)> = made.map(|copy| (copy.to_string(), source.to_string())).collect();
+    super::features::carry_looks(s, &copies);
 }
 
 fn reduce(s: &mut Session, p: &Value) -> Result<Value> {
@@ -535,6 +546,9 @@ fn reduce(s: &mut Session, p: &Value) -> Result<Value> {
     s.active_component = active_component;
     s.active_occurrence_path = active_occurrence_path;
     let mut result = result?;
+    if !replace_source {
+        carry_to_copy(s, &result, &body);
+    }
     // A reduction that replaces its source keeps the source's name and creates no body.
     let name = if replace_source {
         body.as_str()
@@ -601,6 +615,12 @@ pub(crate) fn facet_edges(b: &solidcraft_doc::ModelBody, facet: u32) -> Vec<Vec<
         return Vec::new();
     }
     cad_geom::retained_triangle::mesh_facet_edges(&b.mesh(), facet)
+}
+
+/// A mesh body's own triangles, which are its surface, for comparing it with another body
+/// (`inspect.compare`). `None` for a B-rep body, which the comparison reads on its exact faces.
+pub(crate) fn own_triangles(b: &solidcraft_doc::ModelBody) -> Option<std::sync::Arc<solidcraft_geom::Mesh>> {
+    b.body.is_mesh().then(|| b.mesh())
 }
 
 /// The distance from `p` to the triangle abc (to its nearest side for a degenerate one: infinite).
