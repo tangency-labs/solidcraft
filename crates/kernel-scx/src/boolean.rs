@@ -90,7 +90,7 @@ fn left_out(made: &Brep, operands: [&ScxBody; 2]) -> Vec<Removed> {
 /// go unsaid.
 fn notes(what: &str, warnings: &[Warning], left_out: &[Removed]) -> Result<Vec<Note>, BackendError> {
     let mut notes: Vec<Note> = Vec::new();
-    for (how, text) in REMOVALS {
+    for &(how, text) in REMOVALS {
         let named = warnings.iter().any(|w| w.kind == WarningKind::FeatureRemoved { how });
         let of: Vec<Removed> = left_out.iter().copied().filter(|r| r.how == how).collect();
         if named || !of.is_empty() {
@@ -109,7 +109,7 @@ fn notes(what: &str, warnings: &[Warning], left_out: &[Removed]) -> Result<Vec<N
 
 /// The ways a boolean leaves out what is thinner than the model's resolution, and what that did to
 /// the shape.
-const REMOVALS: [(Removal, &str); 3] = [
+const REMOVALS: &[(Removal, &str)] = &[
     (
         Removal::Opened,
         "a wall or bump too thin for the model's resolution was left out{size}. Where it was a wall, the spaces on either side of it are now one",

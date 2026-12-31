@@ -310,7 +310,15 @@ fn a_boolean_on_scx_traces_solidcores_bodies_as_solidcore_does() {
         let made = made.unwrap_or_else(|e| panic!("{what}: {e}")).unwrap();
         measured(what, &made, &pair);
         assert_eq!(names(&made), names(&own), "{what}");
-        assert_eq!(edges_came_from(&made), edges_came_from(&own), "{what}");
+        let (mut made_edges, mut own_edges) = (edges_came_from(&made), edges_came_from(&own));
+        // solidcore cuts a closed edge at the seam of a round face beside it (the half ball's rim is
+        // two edges, each from the same two faces): then what the edges came from is compared, not
+        // how often. How many scx makes, `measured` has compared with the count by hand.
+        if own.edge_count() != pair.edges {
+            made_edges.dedup();
+            own_edges.dedup();
+        }
+        assert_eq!(made_edges, own_edges, "{what}");
     }
 }
 
