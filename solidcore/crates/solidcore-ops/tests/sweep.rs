@@ -4192,6 +4192,43 @@ fn a_loft_square_end_of_order_two_or_three_keeps_the_straight_loft() {
     );
 }
 
+/// Two squares of side 20, the second turned 0.6 about the line through (0, 0, 2) along y. Its
+/// plane meets the first one's at x = -2 / tan(0.6) = -2.9, inside both, so on the flat walls at
+/// y = -10 and y = 10 the edges of the two sections cross. Square ends leave along the planes'
+/// normals, which have no y, so those walls stay flat with them, and the loft is refused in the
+/// words of the plain one (tangency-labs/solidcraft#38677). 20 further up the planes meet at
+/// x = -32, outside, and the loft builds.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's sections
+fn a_loft_with_square_ends_whose_walls_fold_says_so_as_a_plain_one_does() {
+    let square = |turn: f64, up: f64| -> Vec<Curve> {
+        let (s, c) = turn.sin_cos();
+        let at = |[x, y]: [f64; 2]| [x * c, y, up + x * s];
+        let corners = [[-10.0, -10.0], [10.0, -10.0], [10.0, 10.0], [-10.0, 10.0]];
+        (0..4)
+            .map(|i| line(at(corners[i]), at(corners[(i + 1) % 4])))
+            .collect()
+    };
+    let folded = Some(Error::Refused {
+        operation: "loft",
+        reason: "the loft's walls fold",
+    });
+    let near = [square(0.0, 0.0), square(0.6, 2.0)];
+    assert_eq!(loft(&near, 1, true).err(), folded, "plain");
+    for ends in [
+        [square_end(1.0), LoftEnd::Free],
+        [LoftEnd::Free, square_end(1.0)],
+        [square_end(1.0); 2],
+    ] {
+        assert_eq!(
+            loft_with_ends(&near, true, ends, false).err(),
+            folded,
+            "{ends:?}"
+        );
+    }
+    lofted(&[square(0.0, 0.0), square(0.6, 22.0)], [square_end(1.0); 2]);
+}
+
 /// `loft_sheet_with_ends` is `loft_with_ends`'s skin without its caps (#20545): between two
 /// squares of side 10 stacked 7 apart, square ends of any order keep the four straight walls
 /// (area 4 x 10 x 7 = 280, the skin's spline space holds the straight rows), each traced to its

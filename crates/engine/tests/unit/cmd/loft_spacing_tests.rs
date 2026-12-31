@@ -743,3 +743,26 @@ fn a_loft_whose_wall_passes_through_its_axis_says_so_and_a_sound_one_is_drilled(
     let (got, left) = (size(&mut s, "Sound"), whole - 12.0 * PI);
     assert!((got - left).abs() < 1e-6 * left, "{got} for {left}");
 }
+
+/// Two squares of side 20, the second turned 0.6 about the line through (0, 0, 2) along y: the
+/// planes meet at x = -2.9, inside both, so on the walls at y = -10 and y = 10 the sections' edges
+/// cross. With and without smooth ends the loft is refused in the same words (#38677).
+#[test]
+fn a_loft_whose_walls_fold_says_so_with_smooth_ends_too() {
+    let mut s = crate::session();
+    let (sin, cos) = (0.6_f64.det_sin(), 0.6_f64.det_cos());
+    for (name, origin, x) in [("Flat", [0.0; 3], [1.0, 0.0, 0.0]), ("Leaning", [0.0, 0.0, 2.0], [cos, 0.0, sin])] {
+        run(&mut s, "sketch.create", json!({"plane": {"origin": origin, "x_dir": x, "y_dir": [0, 1, 0]}, "name": name}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-10, -10], "p1": [10, 10]}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let mut refused = |ends: Value| {
+        let loft = json!({"sections": [{"sketch": "Flat"}, {"sketch": "Leaning"}], "continuity": ends, "body_name": "L"});
+        s.execute("solid.loft", &loft).expect_err("the walls fold").to_string()
+    };
+    let plain = refused(json!(["g0", "g0"]));
+    assert!(plain.contains("the loft's walls fold") && !plain.contains("loft: loft"), "{plain}");
+    for ends in [["g1", "g0"], ["g0", "g1"], ["g1", "g1"], ["g2", "g2"]] {
+        assert_eq!(refused(json!(ends)), plain, "{ends:?}");
+    }
+}

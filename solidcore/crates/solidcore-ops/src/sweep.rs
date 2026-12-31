@@ -3599,8 +3599,8 @@ pub const LOFT_END_MOST_ORDER: usize = solidcore::sweep::skin_ends::SQUARE_MOST_
 /// number above 0 and an order outside 1 to [`LOFT_END_MOST_ORDER`]; the kernel's status
 /// (an end section or its neighbour that does not span a unique plane, open sections when
 /// `cap` is true or a drafted end is asked, an end whose next section's centre lies in its
-/// plane, walls that cross or meet in one point between two sections); [`Error::Empty`],
-/// [`Error::NotSolid`].
+/// plane, walls that cross or meet in one point between two sections); [`Error::Refused`] for
+/// walls that fold; [`Error::Empty`], [`Error::NotSolid`].
 pub fn loft_with_ends(
     sections: &[Vec<Curve>],
     cap: bool,
@@ -3623,7 +3623,7 @@ pub fn loft_with_ends(
         match skin_with_ends(k, &counts, &made.refs(), cap, ends, homogeneous_spacing) {
             Ok(Ok(b)) => finish_closed(k, b, if cap { Expect::SOLID } else { Expect::FACES }),
             Ok(Err(e)) => Ok(Err(e)),
-            Err(e) => Ok(Err(status(e))),
+            Err(e) => Ok(Err(leave_refused(&e).unwrap_or_else(|| status(e)))),
         }
     })
 }
