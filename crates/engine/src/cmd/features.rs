@@ -1018,6 +1018,17 @@ pub(super) fn stable_patch_loops(s: &Session, kind: &mut FeatureKind) {
     }
 }
 
+/// The names of a patch's faces on 3D loops ([`solidcraft_doc::patch_facets`]), `old` the feature
+/// before an edit.
+pub(super) fn keep_patch_facets(s: &Session, old: Option<&FeatureKind>, kind: &mut FeatureKind) {
+    let FeatureKind::Patch { sketch: Some(solidcraft_doc::SketchId(sketch)), .. } = *kind else { return };
+    let st = s.model.state();
+    let named = solidcraft_doc::patch_facets(st.sketch(sketch), old, kind);
+    if let FeatureKind::Patch { facets, .. } = kind {
+        *facets = named;
+    }
+}
+
 /// [`stable_profiles`] for one selection of one sketch. A mixed list keeps each entry as that
 /// entry's own form is kept when it is alone in a list: an index or a point by the curves around
 /// its region (and their sides, for twins), a point the sides can't name by the point, a curve pick
@@ -1740,6 +1751,8 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     check_drawn_material(&kind, "profiles")?;
     stable_profiles(s, &mut kind, exact_regions(p))?;
     stable_patch_loops(s, &mut kind);
+    let old = s.redefining.and_then(|id| s.doc.feature(id)).map(|f| f.kind.clone());
+    keep_patch_facets(s, old.as_ref(), &mut kind);
     // Blends remember where their edges sat, to find them again after upstream edits.
     let (refs, names) = match &kind {
         FeatureKind::Fillet { edges, body, .. } | FeatureKind::Chamfer { edges, body, .. } | FeatureKind::Dogbone { edges, body, .. }

@@ -268,7 +268,7 @@ pub(super) fn eval(
     sides: &SeamSides,
 ) -> Result<()> {
     match &f.kind {
-        FeatureKind::Patch { sketch, profiles, profiles_3d, loops_3d, spatial_loops, body, edges, crown, continuity, points, shown_pick } => {
+        FeatureKind::Patch { sketch, profiles, profiles_3d, loops_3d, spatial_loops, facets, body, edges, crown, continuity, points, shown_pick } => {
             let mut made = Vec::new();
             let mut tangent_corners = 0;
             if let Some(sk) = sketch {
@@ -280,7 +280,7 @@ pub(super) fn eval(
                     for r in &regions {
                         let patch = kernel::patch_region(&ss.plane, r)?;
                         let anchor = patch_anchor(&patch, &ss.plane, r, &curves);
-                        made.push((patch, anchor));
+                        made.push((patch, anchor, None));
                     }
                 }
                 for (k, (i, found)) in profiles_3d.iter().zip(crate::patch_loops(ss, profiles_3d, loops_3d)).enumerate() {
@@ -295,9 +295,10 @@ pub(super) fn eval(
                             ),
                         );
                     }
-                    made.push((kernel::patch_region(&p.plane, &p.region)?, None));
+                    made.push((kernel::patch_region(&p.plane, &p.region)?, None, facets.get(k)));
                 }
-                made.extend(loop_3d_patches(doc, ss, f.component, spatial_loops, *crown)?.into_iter().map(|patch| (patch, None)));
+                let spatial = loop_3d_patches(doc, ss, f.component, spatial_loops, *crown)?;
+                made.extend(spatial.into_iter().enumerate().map(|(j, patch)| (patch, None, facets.get(profiles_3d.len() + j))));
             }
             if !edges.is_empty() {
                 // A design may carry an order the fill does not build yet: refused, not built lower.
@@ -330,14 +331,20 @@ pub(super) fn eval(
                 tangent_corners = report.tangent_corners;
                 say_tangent_corners(tangent_corners, warning);
                 note_past_loop(warning, "patch", &report);
-                made.push((patch, None));
+                made.push((patch, None, None));
             }
             if made.is_empty() {
                 return Err(DocError::Invalid("a patch needs a sketch region, a 3D sketch loop, or a loop of edges".into()));
             }
-            for (k, (b, rim_anchor)) in made.into_iter().enumerate() {
+            for (k, (b, rim_anchor, facet)) in made.into_iter().enumerate() {
                 let name = new_name(st, f, k);
-                st.bodies.push(ModelBody { rim_anchor, tangent_corners, ..ModelBody::traced_new(name, numbered(b), f.id) });
+                let traced = match facet {
+                    Some(curves) if b.face_count() == 1 && !curves.is_empty() => {
+                        crate::lineage::Traced::made(b, Some(vec![vec![format!("loop:{}", curves.join("+"))]]))
+                    }
+                    _ => numbered(b),
+                };
+                st.bodies.push(ModelBody { rim_anchor, tangent_corners, ..ModelBody::traced_new(name, traced, f.id) });
             }
             Ok(())
         }

@@ -3727,6 +3727,12 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
+    if matches!(nf.kind, FeatureKind::Patch { .. }) {
+        if !solidcraft_doc::same_patch_picks(&f.kind, &nf.kind) {
+            s.flush_deferred_edits();
+        }
+        super::features::keep_patch_facets(s, Some(&f.kind), &mut nf.kind);
+    }
     if !nf.kind.same_frame_inputs(&f.kind) {
         s.flush_deferred_edits();
         let st = s.model.state_before(id);

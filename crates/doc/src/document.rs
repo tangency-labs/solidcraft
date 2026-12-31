@@ -4375,6 +4375,12 @@ pub enum FeatureKind {
         /// Designs saved before it have none.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         spatial_loops: Vec<Vec<String>>,
+        /// What the face on each 3D loop is named after, those of `profiles_3d` first and then those
+        /// of `spatial_loops`: the curves the loop had when it was first picked. Unlike the lists it
+        /// is found by, these never change while it is the same loop, so its face keeps its name.
+        /// Empty in a patch made before, whose faces are all `face:0`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        facets: Vec<Vec<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         body: Option<BodyName>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
