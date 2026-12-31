@@ -200,13 +200,24 @@ fn in_history_order(design: &[Value], containers: &[Value], scopes: &[Value]) ->
     }
     let rest = design.iter().filter(|f| f.get("id").and_then(Value::as_str).is_none_or(|id| !placed.contains(id)));
     let listed: Vec<&Value> = order.iter().filter_map(|id| features.get(id).copied()).chain(rest).collect();
-    (after_inputs(&listed).into_iter().cloned().collect(), bodies)
+    // A body's step is also made from the body's step before it, which its definition does not
+    // name: a pocket cuts what the pad before it made.
+    let mut last: HashMap<&str, &str> = HashMap::new();
+    let mut previous: HashMap<&str, &str> = HashMap::new();
+    for id in &order {
+        if let Some((_, body)) = bodies.get(*id)
+            && let Some(before) = last.insert(body, id)
+        {
+            previous.insert(id, before);
+        }
+    }
+    (after_inputs(&listed, &previous).into_iter().cloned().collect(), bodies)
 }
 
-/// `steps`, each moved after the steps it is made from where it is listed before them: the file
-/// lists the steps outside every body and group by name (#45429). Steps made from each other in a
+/// `steps`, each moved after the steps it is made from (those its definition names, and the one
+/// `previous` gives for it) where it is listed before them: the file lists the steps outside every body and group by name (#45429). Steps made from each other in a
 /// circle are each listed once, and the rebuild says of one of them that its input is not rebuilt.
-fn after_inputs<'a>(steps: &[&'a Value]) -> Vec<&'a Value> {
+fn after_inputs<'a>(steps: &[&'a Value], previous: &HashMap<&str, &str>) -> Vec<&'a Value> {
     // What a definition names a step by: its id, and for a sketch the sketch's id too.
     let mut named: HashMap<&str, usize> = HashMap::new();
     for (i, step) in steps.iter().enumerate() {
@@ -234,7 +245,8 @@ fn after_inputs<'a>(steps: &[&'a Value]) -> Vec<&'a Value> {
             _ => continue,
         }
         stack.push((i, true));
-        let mut inputs = Vec::new();
+        let before = step.get("id").and_then(Value::as_str).and_then(|id| previous.get(id));
+        let mut inputs: Vec<usize> = before.and_then(|id| named.get(id)).copied().into_iter().collect();
         let mut values: Vec<&Value> = step.get("definition").into_iter().collect();
         while let Some(value) = values.pop() {
             match value {
@@ -375,6 +387,16 @@ mod tests {
         let design = [on("array", "extrude"), extrude("extrude", "s#1"), step("free", "datum", Value::Null), step("sketch", "sketch", "s#1".into())];
         assert_eq!(ids(&design), ["sketch", "extrude", "array", "free"]);
         assert_eq!(ids(&[on("a", "b"), on("b", "a")]), ["b", "a"]);
+        // An earlier body's copy of a later body's pocket: the pad the pocket cuts stays first.
+        let body = |id: &str, members: &[&str]| {
+            let members: Vec<Value> = members.iter().map(|m| serde_json::json!({"kind": "feature", "value": m})).collect();
+            serde_json::json!({"value": {"id": id, "kind": "body", "members": members}})
+        };
+        let design = [on("copy", "pocket"), step("pad", "datum", Value::Null), step("pocket", "datum", Value::Null)];
+        let containers = [body("a", &["copy"]), body("b", &["pad", "pocket"])];
+        let (ordered, _) = in_history_order(&design, &containers, &[serde_json::json!({"roots": ["a", "b"]})]);
+        let ordered: Vec<&str> = ordered.iter().filter_map(|f| f.get("id")?.as_str()).collect();
+        assert_eq!(ordered, ["pad", "pocket", "copy"]);
     }
 
     /// A stored state with a body whose B-rep is not read is an error with the reason: the body
