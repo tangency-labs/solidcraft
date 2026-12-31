@@ -534,10 +534,9 @@ fn a_design_with_a_link_solidcore_saved_opens_on_solidcore() {
 }
 
 /// `path` opened as a window opens it, where designs are to run on the probe.
-fn opened_in_a_window(path: &str) -> Session {
+fn opened_in_a_window(path: &str, kernel: std::sync::Arc<dyn solidcraft_kernel::api::HeldKernel>) -> Session {
     let mut s = Session { open_stale: Some(Box::new(|_| {})), ..Session::default() };
-    let probe = std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel);
-    solidcraft_kernel::held_kernel::with_for_designs(probe, || run(&mut s, "doc.open", json!({"path": path})));
+    solidcraft_kernel::held_kernel::with_for_designs(kernel, || run(&mut s, "doc.open", json!({"path": path})));
     s
 }
 
@@ -556,7 +555,7 @@ fn a_window_shows_a_design_before_it_is_built_on_the_designs_kernel() {
     let mut from = Session::default();
     run(&mut from, "solid.box", a_block());
     run(&mut from, "file.save", json!({"path": path("block.sc")}));
-    let open = || opened_in_a_window(&path("block.sc"));
+    let open = || opened_in_a_window(&path("block.sc"), std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel));
     let on = |s: &Session| (s.doc.runs_on.name(), s.kernel_trial_pending(), s.is_dirty());
     let stamp = |name: &str| solidcraft_io::read_design_kernel(&path(name)).is_some_and(|kernel| kernel.is_first("probe"));
 
@@ -568,7 +567,7 @@ fn a_window_shows_a_design_before_it_is_built_on_the_designs_kernel() {
     assert_eq!((on(&s), not_the_probes(&s), s.doc.runs_on.instead_of()), ((Some("probe"), false, false), vec![], None), "{}", said(&s));
     run(&mut s, "file.save_as", json!({"path": path("moved.sc")}));
     assert!(stamp("moved.sc"));
-    let again = opened_in_a_window(&path("moved.sc"));
+    let again = opened_in_a_window(&path("moved.sc"), std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel));
     assert_eq!((on(&again), not_the_probes(&again)), ((Some("probe"), false, false), vec![]), "saved there, it opens there");
 
     // Edited while it is built: it is built again as it is now, and Undo stays on that kernel.
@@ -584,15 +583,17 @@ fn a_window_shows_a_design_before_it_is_built_on_the_designs_kernel() {
     run(&mut s, "edit.redo", json!({}));
     assert_eq!((on(&s).0, not_the_probes(&s), lengths(&s)), (Some("probe"), vec![], vec![10.0, 5.0]));
 
-    // It gives way to what the person has built, and begins again after.
-    let mut s = open();
+    // It gives way to what the person has built while it runs, and begins again after.
+    let (go, waiting) = solidcraft_kernel_probe::WaitingKernel::new();
+    let mut s = opened_in_a_window(&path("block.sc"), waiting);
     s.tick_kernel_trial(Default::default(), std::sync::Arc::new(|| {}));
     s.rest_kernel_trial(false);
     assert!(s.kernel_trial_progress().is_some());
     s.rest_kernel_trial(true);
     assert_eq!((s.kernel_trial_progress().is_some(), on(&s)), (false, (Some("solidcore"), true, false)));
+    drop(go);
     idle(&mut s);
-    assert_eq!(on(&s), (Some("probe"), false, false));
+    assert_eq!((on(&s), s.doc.runs_on.instead_of().is_some()), ((Some("solidcore"), false, false), true));
 
     let mut s = open();
     s.tick_kernel_trial(Default::default(), std::sync::Arc::new(|| {}));
@@ -602,13 +603,13 @@ fn a_window_shows_a_design_before_it_is_built_on_the_designs_kernel() {
 
     run(&mut from, "solid.cylinder", json!({"base": [50, 0, 0], "radius": 5, "height": 10}));
     run(&mut from, "file.save_as", json!({"path": path("post.sc")}));
-    let mut s = opened_in_a_window(&path("post.sc"));
+    let mut s = opened_in_a_window(&path("post.sc"), std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel));
     assert_eq!((on(&s), s.model.recomputed), ((Some("solidcore"), true, false), 0));
     idle(&mut s);
     let steps = s.doc.runs_on.instead_of().map(|of| (of.known, of.steps.len(), of.bodies.len()));
     assert_eq!((on(&s), steps, s.model.recomputed), ((Some("solidcore"), false, false), Some((false, 1, 0)), 0), "the probe makes no cylinder");
     run(&mut s, "file.save", json!({}));
-    let known = opened_in_a_window(&path("post.sc"));
+    let known = opened_in_a_window(&path("post.sc"), std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel));
     assert_eq!((on(&known), known.doc.runs_on.instead_of().map(|of| of.known)), ((Some("solidcore"), false, false), Some(true)));
 }
 

@@ -5,6 +5,7 @@
 //! not an edit, and not a save, which saves the design as it runs then. The build keeps to one thread
 //! ([`solidcraft_kernel::alone`]) and gives way to what the person has built ([`Session::rest_kernel_trial`]).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 
@@ -34,6 +35,8 @@ struct Build {
     /// The design as last found to be what `of` builds.
     seen: Arc<Document>,
     progress: Arc<Progress>,
+    /// It has ended, and waits to be taken up.
+    over: Arc<AtomicBool>,
     /// Closed without an outcome where the build was stopped or fell over.
     outcome: Mutex<Receiver<Outcome>>,
 }
@@ -69,17 +72,19 @@ impl KernelTrial {
 impl Build {
     fn start(kernel: &WorkKernel, s: &Session, quality: DisplayQuality, wake: Wake) -> Option<Build> {
         /// Wakes the window once the outcome is there, or the build fell over.
-        struct AtEnd(Wake);
+        struct AtEnd(Arc<AtomicBool>, Wake);
         impl Drop for AtEnd {
             fn drop(&mut self) {
-                (self.0)();
+                self.0.store(true, Ordering::Release);
+                (self.1)();
             }
         }
-        let progress = Arc::new(Progress::default());
+        let (progress, over) = (Arc::new(Progress::default()), Arc::new(AtomicBool::new(false)));
         let (send, outcome) = std::sync::mpsc::channel();
         let (watched, kernel, of, here, validation) = (progress.clone(), kernel.clone(), s.doc.clone(), s.model.clone(), s.validation());
+        let at_end = AtEnd(over.clone(), wake);
         let build = move || {
-            let _wake = AtEnd(wake);
+            let _at_end = at_end;
             let running = watched.clone();
             let end = solidcraft_kernel::alone(move || watch(running.clone(), || outcome_of(&kernel, &of, &here, validation, quality, &running)));
             if let Some(end) = end.filter(|_| !watched.is_cancelled()) {
@@ -87,13 +92,17 @@ impl Build {
                 let _ = send.send(end);
             }
         };
-        match std::thread::Builder::new().name("kernel-trial".into()).spawn(build) {
-            Ok(_) => Some(Build { of: s.doc.clone(), seen: s.doc.clone(), progress, outcome: Mutex::new(outcome) }),
+        match solidcraft_kernel::kernel_thread("kernel-trial").spawn(build) {
+            Ok(_) => Some(Build { of: s.doc.clone(), seen: s.doc.clone(), progress, over, outcome: Mutex::new(outcome) }),
             Err(e) => {
                 log::info!("the design is not built on its kernel beside the window: {e}");
                 None
             }
         }
+    }
+
+    fn runs(&self) -> bool {
+        !self.over.load(Ordering::Acquire)
     }
 
     /// Whether `doc` builds as the design being built does.
@@ -160,15 +169,16 @@ impl Session {
 
     /// How far that build is, while it runs.
     pub fn kernel_trial_progress(&self) -> Option<&Arc<Progress>> {
-        self.kernel_trial.as_ref()?.build.as_ref().map(|build| &build.progress)
+        self.kernel_trial.as_ref()?.build.as_ref().filter(|build| build.runs()).map(|build| &build.progress)
     }
 
     /// For each of the window's frames: stops that build where the design was edited since it began, or
-    /// where the person has something else built (`busy`). It begins again once the window is idle.
+    /// while it runs and the person has something else built (`busy`). It begins again once the window
+    /// is idle.
     pub fn rest_kernel_trial(&mut self, busy: bool) {
         let doc = &self.doc;
         if let Some(trial) = &mut self.kernel_trial
-            && trial.build.as_mut().is_some_and(|build| busy || !build.is_of(doc))
+            && trial.build.as_mut().is_some_and(|build| (busy && build.runs()) || !build.is_of(doc))
         {
             trial.build = None;
         }
