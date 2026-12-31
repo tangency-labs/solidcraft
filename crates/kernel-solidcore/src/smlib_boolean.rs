@@ -408,7 +408,8 @@ mod smlib {
         let mut points: Vec<[f64; 3]> = Vec::new();
         for body in [a, b] {
             // (a spacing this small is coarsened to give the most points allowed)
-            points.extend(body.area_samples(1e-3, HELD_AGAINST)?.points.into_iter().map(|p| p.point));
+            let samples = body.area_samples(1e-3, HELD_AGAINST, solidcraft_kernel_api::AreaPart::ALL)?;
+            points.extend(samples.points.into_iter().map(|p| p.point));
         }
         let loosest = |body: &Body| (0..body.edge_count()).filter_map(|e| body.edge_tolerance(e)).fold(0.0, f64::max);
         let moved = MOVED.max(loosest(a)).max(loosest(b));
@@ -530,6 +531,13 @@ mod smlib {
         made.is_none_or(|made| made.material_region_count() <= of.material_region_count().max(1))
     }
 
+    /// Whether the union `made` is in fewer pieces than `bodies` are together. Where it is not and
+    /// a short line was taken as running along an edge, two edges may cross by a hair and be read as
+    /// touching at a point, which joins nothing (#29806).
+    fn joined(made: Option<&Body>, bodies: &[&Body]) -> bool {
+        made.is_none_or(|made| made.material_region_count() < bodies.iter().map(|b| b.material_region_count()).sum())
+    }
+
     /// Whether the answer of a boolean stands, asked where a contact in it was in doubt: a body
     /// the full check accepts, an empty result, or stopped work. A step that leaves its check to
     /// the end of the feature is checked here, while the operation can still be done another way.
@@ -558,7 +566,11 @@ mod smlib {
         if turn.is_some() {
             return boolean_once(a, b, op, turn);
         }
-        solidcore_ops::session::settling_short_lines(|| boolean_once(a, b, op, None), |r| stands(r.as_ref().map(Option::as_ref)))
+        solidcore_ops::session::settling_short_lines_that_join(
+            || boolean_once(a, b, op, None),
+            |r| stands(r.as_ref().map(Option::as_ref)),
+            |r| op != BoolOp::Union || r.as_ref().map_or(true, |made| joined(made.as_ref(), &[a, b])),
+        )
     }
 
     /// One try of [`boolean_as_read`].
@@ -718,7 +730,11 @@ mod smlib {
         if turn.is_some() {
             return union_all_once(bodies, turn);
         }
-        solidcore_ops::session::settling_short_lines(|| union_all_once(bodies, None), |r| stands(r.as_ref().map(Some)))
+        solidcore_ops::session::settling_short_lines_that_join(
+            || union_all_once(bodies, None),
+            |r| stands(r.as_ref().map(Some)),
+            |r| r.as_ref().map_or(true, |made| joined(Some(made), bodies)),
+        )
     }
 
     /// One try of [`union_all_as_read`].
