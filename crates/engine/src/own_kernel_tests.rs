@@ -551,6 +551,7 @@ fn idle(s: &mut Session) {
     s.settle_kernel_trial(true);
 }
 
+#[cfg(feature = "solidcore")]
 /// A window shows a saved design at once, from the model in its file. The designs' kernel builds it once
 /// a change alters its shape, and no save waits for it. The design moves there unless it is changed
 /// meanwhile, the build is cancelled, or it doesn't come out there.
