@@ -4817,3 +4817,39 @@ fn bodies_of_another_design_paste_off_the_window_thread_into_a_group() {
     let groups = &h.app.session.doc.browser_groups;
     assert!(groups.len() == 1 && groups.iter().all(|group| group.has_item("Alpha")), "{groups:?}");
 }
+
+/// A checkpoint taken in saved design A, after opening saved design B in the same tab, stays on
+/// the window thread so restoring it through the control channel gives A back its own file path
+/// instead of keeping B's path (#35941).
+#[test]
+fn cross_document_restore_checkpoint_preserves_design_file_path() {
+    let (mut h, tx) = agent_harness();
+    h.app.preferences.agent_off_thread = true;
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    let path_a = h.dir.join("design_a.sc");
+    let path_b = h.dir.join("design_b.sc");
+
+    // Prepare saved design B on disk so `doc.open` can load it into the same tab.
+    let mut b = solidcraft_engine_app::session();
+    b.execute("solid.box", &json!({"length": 12, "width": 12, "height": 12, "body_name": "BodyB"})).unwrap();
+    b.execute("file.save_as", &json!({"path": path_b})).unwrap();
+
+    // Save design A in the current tab and take a checkpoint.
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 5, "operation": "new", "body_name": "BodyA"})).unwrap();
+    h.app.run("file.save_as", json!({"path": path_a})).unwrap();
+    let path_a_str = h.app.session.path.clone().expect("design A has a saved path");
+    let checkpoint = h.app.run("edit.checkpoint", json!({})).unwrap()["checkpoint"].as_u64().unwrap();
+
+    // Open design B in the same tab: the tab now holds B's document_id and path.
+    h.app.run("doc.open", json!({"path": path_b})).unwrap();
+    assert_eq!(h.app.session.path.as_deref(), path_b.to_str());
+    assert!(!h.app.session.can_restore_checkpoint_off_thread(checkpoint), "cross-document checkpoint must stay on window thread");
+
+    // Restore the checkpoint through the control channel: design A and its path come back intact.
+    let reply = ask(&tx, "engine.execute", json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": checkpoint}}));
+    let got = reply_to(&mut h, &reply);
+    assert_eq!(got["ok"], true, "{got}");
+    assert_eq!(h.app.session.path.as_deref(), Some(path_a_str.as_str()), "restoring design A must restore A's file path, not keep B's");
+    let bodies: Vec<String> = h.app.session.model.state().bodies.iter().map(|body| body.name.to_string()).collect();
+    assert!(bodies.iter().any(|name| name == "BodyA") && !bodies.iter().any(|name| name == "BodyB"), "{bodies:?}");
+}

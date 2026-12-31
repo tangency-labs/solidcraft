@@ -8264,15 +8264,16 @@ impl Session {
         self.evaluations
     }
 
-    /// Whether checkpoint `id` can be restored on a worker thread without touching Form state or
-    /// motion traces (which are skipped on scratch copies).
+    /// Whether checkpoint `id` can be restored on a worker thread without touching Form state,
+    /// cross-document file identity (`DesignFile`), or motion traces (which are skipped on scratch
+    /// copies).
     pub fn can_restore_checkpoint_off_thread(&self, id: u64) -> bool {
         self.forms_prototype.is_none()
-            && self
-                .checkpoints
-                .iter()
-                .find(|c| c.id == id)
-                .is_some_and(|c| c.form.as_ref().is_none_or(|form| form.is_none()) && c.doc.assembly.traces.is_empty())
+            && self.checkpoints.iter().find(|c| c.id == id).is_some_and(|c| {
+                c.document_id == self.document_id
+                    && c.form.as_ref().is_none_or(|form| form.is_none())
+                    && c.doc.assembly.traces.is_empty()
+            })
     }
 
     /// Current checkpoint ids in order, used to detect checkpoint mutations across a worker run.
@@ -8638,11 +8639,14 @@ impl Session {
         copy.section_hidden = self.section_hidden.clone();
         copy.section_folder = self.section_folder.clone();
         copy.section_slices = self.section_slices.clone();
+        copy.section_sources = self.section_sources.clone();
         copy.section_hatch = self.section_hatch;
+        copy.bodies_hidden_together = self.bodies_hidden_together.clone();
         copy.status_order = self.status_order.clone();
         copy.status_activation = self.status_activation.clone();
         copy.latest_analysis = self.latest_analysis;
         copy.control_nets = self.control_nets.clone();
+        copy.comb = self.comb.clone();
         copy.analysis = self.analysis;
         copy.thickness_limits = self.thickness_limits.clone();
         copy.set_command_check(self.command_check());
@@ -9867,6 +9871,9 @@ impl Session {
         if self.forms_prototype.is_some() || computed.forms_prototype.is_some() {
             return Err(EngineError::Other("a Form editor became active while restoring the checkpoint; nothing was applied".into()));
         }
+        if self.document_id != computed.document_id {
+            return Err(EngineError::Other("the design changed to another document while restoring the checkpoint; nothing was applied".into()));
+        }
         let owner = self.historical_sketch_owner(computed.active_sketch, computed.sketching_view);
         if computed.active_sketch.is_some() && owner.is_none() {
             return Err(EngineError::Other("the sketch's view closed while restoring the checkpoint; nothing was applied".into()));
@@ -9889,65 +9896,277 @@ impl Session {
         #[cfg(not(feature = "usage-stats"))]
         let _ = reply;
 
-        self.doc_generation = computed.doc_generation;
-        self.doc = computed.doc;
-        self.document_id = computed.document_id;
-        self.design_revision = computed.design_revision;
+        // Destructure `computed` exhaustively so adding a new field to `Session` forces an
+        // explicit decision here instead of silently dropping state on off-thread restore.
+        let Session {
+            forms_prototype: _,
+            doc,
+            model,
+            undo,
+            redo,
+            redo_watch,
+            redefining: _,
+            construct_only: _,
+            keep_failed_features: _,
+            active_sketch,
+            sketching_view: _,
+            view_context: _,
+            sketch_finish_events: _,
+            numbered_views: _,
+            sketch_finish_sequence: _,
+            sketch_finish_pending,
+            leaves_evaluation: _,
+            sketch_by_person: _,
+            edit_source_sketch: _,
+            prepared_edit_source: _,
+            edit_entry_depth: _,
+            editing: _,
+            sheet_holds: _,
+            edit_start_sequence: _,
+            prepared_edit_intent: _,
+            active_sheet_sketch: _,
+            open_drawing,
+            drawing_files: _,
+            own_file_save: _,
+            saved_to_another_file: _,
+            save_extension: _,
+            model_focus: _,
+            sketch_entry,
+            mode,
+            feature_edit_sketch: _,
+            selection,
+            selection_all_bodies,
+            path: _,
+            source_path: _,
+            ids: _,
+            issued_ids,
+            uid: _,
+            checkpoint_list: _,
+            disk: _,
+            read_only: _,
+            read_only_on_disk: _,
+            provenance_chain: _,
+            provenance: _,
+            signing_allowed: _,
+            screen_pictures: _,
+            user_named: _,
+            open_preview: _,
+            open_stale: _,
+            provisional: _,
+            recheck,
+            kept_watch: _,
+            saved: _,
+            log,
+            revision,
+            visibility_revision,
+            browser_stamp,
+            document_id,
+            design_revision,
+            design_state: _,
+            followed: _,
+            auto_project: _,
+            project_construction: _,
+            disabled_plugins: _,
+            plugin_limits: _,
+            plugin_state: _,
+            generators_dir: _,
+            plugin_forms_interactive: _,
+            libraries: _,
+            library_picks: _,
+            param_check: _,
+            declared_overlaps: _,
+            easyprint_upload: _,
+            keep_print_faces: _,
+            keep_step_evaluations: _,
+            appearance_library: _,
+            linked_bodies: _,
+            live_links: _,
+            live_drag: _,
+            active_component,
+            active_occurrence_path,
+            pending_moves,
+            pending_move_records,
+            pending_joint_bases,
+            last_capture_state,
+            exploded,
+            exploded_view: _,
+            pending_poses: _,
+            config_baseline,
+            study_model_baseline,
+            row_models,
+            row_failures,
+            row_checks: _,
+            kept_sketches: _,
+            drag_preview: _,
+            play_preview: _,
+            stop: _,
+            is_copy: _,
+            copied_at: _,
+            parameter_edits: _,
+            stamp_as: _,
+            background_checks: _,
+            answers_import_checks: _,
+            import_check_wait_limit: _,
+            defer_edit_refresh: _,
+            deferred_edits: _,
+            deferred_dirty: _,
+            world_cache,
+            weld_beads: _,
+            overhang_plate: _,
+            joints_settled,
+            cam_tables_settled: _,
+            joint_issues,
+            joint_issues_known: _,
+            hold_after_body_move,
+            names_pinned: _,
+            names_in_file: _,
+            noted_patterns: _,
+            occurrence_visibility_cache: _,
+            opacity_cache: _,
+            opacity_base: _,
+            disabled_cache: _,
+            swap_memory: _,
+            bodies_hidden_together,
+            design_hidden_cache: _,
+            visibility_index_cache: _,
+            consumed_sketches_cache: _,
+            hardware_holes_cache: _,
+            made_bodies: _,
+            removed_later_cache: _,
+            occurrence_bodies_cache: _,
+            placement_index_cache: _,
+            dirty_cache: _,
+            clearance_cache: _,
+            cut_faces: _,
+            interference_cache: _,
+            measured_cache: _,
+            body_renames: _,
+            body_name_change,
+            contact_meshes: _,
+            doc_generation,
+            history_traversals: _,
+            clipboard: _,
+            copied_profiles: _,
+            clipboard_ups: _,
+            clipboard_picks: _,
+            clipboard_splits: _,
+            clipboard_names: _,
+            clipboard_splits_own: _,
+            clipboard_doc: _,
+            sketch_clipboard: _,
+            appearance_clipboard: _,
+            foreign_copy: _,
+            section,
+            section_hidden,
+            section_folder,
+            section_hatch,
+            section_slices,
+            section_sources,
+            colored_components: _,
+            surface_types: _,
+            analysis,
+            continuity: _,
+            isocurves: _,
+            control_nets,
+            comb,
+            thickness: _,
+            thickness_kept_count: _,
+            thickness_request: _,
+            thickness_limits: _,
+            status_order,
+            status_activation,
+            single_surface_analysis: _,
+            latest_analysis,
+            visibility,
+            camera: _,
+            view_up_axis: _,
+            render_camera: _,
+            render_viewport: _,
+            render_jobs: _,
+            drawing_scenes: _,
+            saved_visibility: _,
+            scratch_visibility: _,
+            scratch_doc: _,
+            opened_import: _,
+            checkpoints,
+            next_checkpoint: _,
+            replacements: _,
+            command_check: _,
+            crash_journal: _,
+            crash_compute: _,
+            #[cfg(feature = "usage-stats")]
+            count_usage: _,
+            dimension_values: _,
+            evaluations: _,
+            #[cfg(test)]
+            body_name_passes: _,
+            refreshed_doc: _,
+            motion_traces: _,
+            last_link_stamps: _,
+        } = computed;
+
+        self.doc_generation = doc_generation;
+        self.doc = doc;
+        self.document_id = document_id;
+        self.design_revision = design_revision;
         self.follow_design_token();
-        self.issued_ids = self.issued_ids.max(computed.issued_ids);
-        self.config_baseline = computed.config_baseline;
-        self.study_model_baseline = computed.study_model_baseline;
-        self.row_models = computed.row_models;
-        self.row_failures = computed.row_failures;
+        self.issued_ids = self.issued_ids.max(issued_ids);
+        self.config_baseline = config_baseline;
+        self.study_model_baseline = study_model_baseline;
+        self.row_models = row_models;
+        self.row_failures = row_failures;
         self.sketching_view = owner;
-        self.active_sketch = computed.active_sketch;
-        self.sketch_entry = computed.sketch_entry.filter(|entry| Some(entry.sketch) == self.active_sketch);
-        self.mode = computed.mode;
+        self.active_sketch = active_sketch;
+        self.sketch_entry = sketch_entry.filter(|entry| Some(entry.sketch) == self.active_sketch);
+        self.mode = mode;
         self.active_sheet_sketch = active_sheet_sketch;
-        self.open_drawing = computed.open_drawing;
-        self.body_name_change = computed.body_name_change;
-        self.active_component = computed.active_component;
-        self.active_occurrence_path = computed.active_occurrence_path;
-        self.pending_moves = computed.pending_moves;
-        self.exploded = computed.exploded;
-        self.pending_move_records = computed.pending_move_records;
-        self.pending_joint_bases = computed.pending_joint_bases;
-        self.last_capture_state = computed.last_capture_state;
-        self.visibility = computed.visibility;
-        self.undo = computed.undo;
-        self.redo = computed.redo;
-        self.redo_watch = computed.redo_watch;
-        self.checkpoints = computed.checkpoints;
-        self.section = computed.section;
-        self.section_hidden = computed.section_hidden;
-        self.section_hatch = computed.section_hatch;
-        self.section_folder = computed.section_folder;
-        self.section_slices = computed.section_slices;
-        self.status_order = computed.status_order;
-        self.status_activation = computed.status_activation;
-        self.latest_analysis = computed.latest_analysis;
-        self.analysis = computed.analysis;
-        self.selection = computed.selection;
-        self.selection_all_bodies = computed.selection_all_bodies;
-        self.control_nets = computed.control_nets;
-        self.model = computed.model;
-        if computed.recheck.is_some() && self.recheck.is_none() {
+        self.open_drawing = open_drawing;
+        self.body_name_change = body_name_change;
+        self.active_component = active_component;
+        self.active_occurrence_path = active_occurrence_path;
+        self.pending_moves = pending_moves;
+        self.exploded = exploded;
+        self.pending_move_records = pending_move_records;
+        self.pending_joint_bases = pending_joint_bases;
+        self.last_capture_state = last_capture_state;
+        self.visibility = visibility;
+        self.bodies_hidden_together = bodies_hidden_together;
+        self.undo = undo;
+        self.redo = redo;
+        self.redo_watch = redo_watch;
+        self.checkpoints = checkpoints;
+        self.section = section;
+        self.section_hidden = section_hidden;
+        self.section_hatch = section_hatch;
+        self.section_folder = section_folder;
+        self.section_slices = section_slices;
+        self.section_sources = section_sources;
+        self.status_order = status_order;
+        self.status_activation = status_activation;
+        self.latest_analysis = latest_analysis;
+        self.analysis = analysis;
+        self.selection = selection;
+        self.selection_all_bodies = selection_all_bodies;
+        self.control_nets = control_nets;
+        self.comb = comb;
+        self.model = model;
+        if recheck.is_some() && self.recheck.is_none() {
             self.recheck = cmd::open_saved_model::Recheck::start(self.doc.clone(), None, self.model.state(), self.validation());
         }
-        let prev_world_cache = std::mem::replace(&mut self.world_cache, computed.world_cache);
-        self.joints_settled = computed.joints_settled;
-        self.joint_issues = computed.joint_issues;
-        self.hold_after_body_move = computed.hold_after_body_move;
-        self.sketch_finish_pending = computed.sketch_finish_pending;
+        let prev_world_cache = std::mem::replace(&mut self.world_cache, world_cache);
+        self.joints_settled = joints_settled;
+        self.joint_issues = joint_issues;
+        self.hold_after_body_move = hold_after_body_move;
+        self.sketch_finish_pending = sketch_finish_pending;
         self.deferred_dirty = false;
         self.deferred_edits.clear();
         self.live_links = None;
         self.live_drag = false;
-        self.browser_stamp = computed.browser_stamp;
+        self.browser_stamp = browser_stamp;
         let previous_revision = self.revision;
         let previous_visibility_revision = self.visibility_revision;
-        self.revision = computed.revision;
-        self.visibility_revision = computed.visibility_revision;
+        self.revision = revision;
+        self.visibility_revision = visibility_revision;
         if self.revision <= previous_revision || self.visibility_revision < previous_visibility_revision {
             self.invalidate_view(previous_revision);
             if self.visibility_revision < previous_visibility_revision {
@@ -9985,7 +10204,7 @@ impl Session {
                 placed.release_superseded(&keep_ids);
             }
         }
-        for message in computed.log {
+        for message in log {
             self.echo(message);
         }
         Ok(())

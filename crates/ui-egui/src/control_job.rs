@@ -742,14 +742,19 @@ pub(crate) fn design_replaced(label: &str) -> Value {
     })
 }
 
+/// The design `work` computes for, when it is bound to a specific document snapshot.
+fn work_doc(work: &Work) -> Option<&Arc<solidcraft_engine::doc::Document>> {
+    match work {
+        Work::Ahead { doc, .. } | Work::BreakLink { doc, .. } => Some(doc),
+        #[cfg(not(target_arch = "wasm32"))]
+        Work::RestoreCheckpoint { doc, .. } => Some(doc),
+        _ => None,
+    }
+}
+
 /// Whether `work` targets a document that has left `session`.
 fn work_left(session: &solidcraft_engine::Session, work: &Work) -> bool {
-    match work {
-        Work::Ahead { doc, .. } | Work::BreakLink { doc, .. } => !shows_design(session, doc),
-        #[cfg(not(target_arch = "wasm32"))]
-        Work::RestoreCheckpoint { doc, .. } => !shows_design(session, doc),
-        _ => false,
-    }
+    work_doc(work).is_some_and(|doc| !shows_design(session, doc))
 }
 
 /// What a request computes off the window thread.
@@ -2780,7 +2785,7 @@ impl SolveApp {
     fn hold_for_its_design(&mut self, job: ControlJob, target: JobTarget) {
         let ControlJob { mut req, work, .. } = job;
         req.started.store(false, Ordering::Relaxed);
-        if let Work::Ahead { doc, .. } | Work::BreakLink { doc, .. } | Work::RestoreCheckpoint { doc, .. } = &work
+        if let Some(doc) = work_doc(&work)
             && target == JobTarget::App
             && req.design.is_none()
             && shows_design(&self.session, doc)

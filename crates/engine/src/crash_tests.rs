@@ -594,8 +594,6 @@ fn a_worker_panic_outside_the_kernel_guard_is_a_command_panic() {
     let _ = fs::remove_dir_all(&d);
 }
 
-/// A worker panic while no command is open (child case `worker_idle`): written at once as a
-/// `panic`, with no command and the journal's base.
 #[test]
 fn accepted_restore_checkpoint_is_recorded_in_crash_journal_and_stopped_one_is_not() {
     let d = fresh_dir("restore-checkpoint-replay");
@@ -604,6 +602,8 @@ fn accepted_restore_checkpoint_is_recorded_in_crash_journal_and_stopped_one_is_n
     let _ = fs::remove_dir_all(&d);
 }
 
+/// A worker panic while no command is open (child case `worker_idle`): written at once as a
+/// `panic`, with no command and the journal's base.
 #[test]
 fn a_worker_panic_outside_a_command_is_reported_at_once() {
     let d = fresh_dir("worker-idle");
