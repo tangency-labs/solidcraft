@@ -8319,7 +8319,8 @@ struct Tail {
     /// with one of them is read by an earlier feature's fingerprint, so the design is walked.
     ids_named: std::collections::BTreeSet<u64>,
     features_named: std::collections::BTreeSet<String>,
-    certify: u64,
+    /// The rigor and the kernel its bodies were made by ([`build_digest`]).
+    build: u64,
     imports: Option<u64>,
     /// Each result's feature, fingerprint and state, as this evaluation left them.
     results: Vec<(u64, u64, Arc<ModelState>)>,
@@ -8381,12 +8382,12 @@ impl Tail {
         true
     }
 
-    /// Whether an evaluation of `doc` in `context` (`certify`, `imports`) may resume after this
+    /// Whether an evaluation of `doc` in `context` (`build`, `imports`) may resume after this
     /// tail, with `results` the model's results now.
     fn fits(
         &self,
         doc: &Document,
-        (context, vals, certify, imports): (u64, &Arc<BTreeMap<String, Value>>, u64, Option<u64>),
+        (context, vals, build, imports): (u64, &Arc<BTreeMap<String, Value>>, u64, Option<u64>),
         results: &[FeatureResult],
         fast_only: bool,
     ) -> bool {
@@ -8399,7 +8400,7 @@ impl Tail {
                 }))
             && self.imports == imports
             && self.context == context
-            && self.certify == certify
+            && self.build == build
             && results.len() == n
             && doc.marker.is_none_or(|m| m >= doc.features.len())
             && (doc.features.shared_with(&self.features) || doc.features.starts_with(&self.features))
@@ -8473,7 +8474,7 @@ struct DesignRest {
     certify_geometry: bool,
     reserved_body_names: std::collections::BTreeSet<String>,
     first_box_picks: std::collections::BTreeSet<u64>,
-    components: Vec<crate::Component>,
+    components: crate::Components,
     occurrences: Vec<crate::Occurrence>,
     assembly: crate::joints::Assembly,
     cable_routes: Vec<crate::routes::CableRoute>,
@@ -15399,7 +15400,7 @@ impl Model {
                 && stepper.is_none()
                 && carried.is_none()
                 && watched.hold_limit() >= t.features.len()
-                && t.fits(doc, (base_ctx, &base_vals, certify, imports_key), &self.results, self.preview == PreviewRigor::FastOnly)
+                && t.fits(doc, (base_ctx, &base_vals, build, imports_key), &self.results, self.preview == PreviewRigor::FastOnly)
         });
         let mut tail_features = crate::Features::default();
         let mut resumed_charged = None;
@@ -16784,7 +16785,7 @@ impl Model {
                 rest: DesignRest::of(doc),
                 context: base_ctx,
                 vals: base_vals.clone(),
-                certify,
+                build,
                 imports: imports_key,
                 results: out.iter().map(|r| (r.id, r.fingerprint, r.state.clone())).collect(),
                 state: state.clone(),
