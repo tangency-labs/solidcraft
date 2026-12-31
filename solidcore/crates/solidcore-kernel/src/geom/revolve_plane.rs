@@ -690,9 +690,10 @@ fn de_casteljau(c: &[f64], t: f64) -> f64 {
     a.first().copied().unwrap_or(0.0)
 }
 
-/// Real roots in `[0, 1]` of a Bernstein polynomial, isolated by Descartes' rule on its
-/// coefficients and bisected to rounding.
-pub(crate) fn bernstein_roots(b: &[f64]) -> Vec<f64> {
+/// Real roots in `[0, 1]` of a Bernstein polynomial, in rising order, isolated by Descartes'
+/// rule on its coefficients and bisected to rounding.
+#[must_use]
+pub fn bernstein_roots(b: &[f64]) -> Vec<f64> {
     if b.is_empty() || !b.iter().all(|x| x.is_finite()) {
         return Vec::new();
     }
