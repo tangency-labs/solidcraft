@@ -9417,6 +9417,13 @@ fn split_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
         }
         _ => true,
     };
+    // An edit of a split by several whole bodies saved before they left the pieces their history past a
+    // surface body's cut goes on naming the faces as it did, for what is picked on them (#45423).
+    let history_past_sheets = !matches!(
+        s.redefining.and_then(|id| s.doc.feature(id)).map(|f| &f.kind),
+        Some(FeatureKind::Split { history_past_sheets: false, tool_bodies, tool_body_features, .. })
+            if !tool_bodies.is_empty() || !tool_body_features.is_empty()
+    );
     let keep_name_at = opt_vec3(cmd, p, "keep_name_at")?.map(Position);
     let trim_piece = p.get("trim_piece").filter(|piece| !piece.is_null());
     if let Some(planes) = p.get("trim_planes").filter(|planes| !planes.is_null()) {
@@ -9495,6 +9502,7 @@ fn split_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
                 extend: true,
                 whole_curves: false,
                 passed_by_once,
+                history_past_sheets,
             },
         );
     }
@@ -9580,6 +9588,7 @@ fn split_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
                 extend,
                 whole_curves,
                 passed_by_once,
+                history_past_sheets,
             },
         );
     }
@@ -9652,6 +9661,7 @@ fn split_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
                 extend: true,
                 whole_curves: false,
                 passed_by_once,
+                history_past_sheets,
             },
         );
     }
@@ -9688,6 +9698,7 @@ fn split_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
                 extend: true,
                 whole_curves: false,
                 passed_by_once,
+                history_past_sheets,
             },
         );
     }
@@ -9715,6 +9726,7 @@ fn split_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
             extend: true,
             whole_curves: false,
             passed_by_once,
+            history_past_sheets,
         },
     )
 }

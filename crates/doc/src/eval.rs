@@ -45256,6 +45256,7 @@ fn eval_feature_kind(
             extend,
             whole_curves,
             passed_by_once,
+            history_past_sheets,
         } => {
             let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Unknown(format!("body `{body}`"))) };
@@ -45328,6 +45329,9 @@ fn eval_feature_kind(
                         let moved = !in_frame && body_world(doc, tool) != body_world(doc, &mb);
                         let tool = if moved { Traced::step(body_in_body_frame(tool)?, &[&own]) } else { own };
                         for piece in pieces {
+                            // Where the solid crosses the cut of a surface body before it, the
+                            // pieces keep their history only if that cut's faces have an origin (#45423).
+                            let piece = if *history_past_sheets { piece.with_cut_faces(&[]) } else { piece };
                             match split_by_solid(&piece, &tool)? {
                                 Some(parts) => {
                                     cut = true;

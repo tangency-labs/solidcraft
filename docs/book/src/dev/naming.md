@@ -139,6 +139,9 @@ longer lies on the face says so: `face ... was found by geometry, not exact hist
 The feature on which a solid loses its history says so too, on its own row in the timeline
 (`note_history_lost` in `crates/doc/src/eval.rs`); surface bodies are left out, as most surface
 features never report one.
+The faces a surface body cuts in a Split Body come from no body, so they are named from geometry; a solid
+that cuts across them later in the same split leaves every other face its history. In a split saved
+before #45423 (no `history_past_sheets`) such a solid leaves none of them one, as it was saved.
 A Boundary Surface through a curve network saved before it named its face from history
 (`Feature::network_face_history`) still names it from geometry: after the face of another body it
 lies on, where it lies on one, as later features' stored names mean. A Stitch from a design saved

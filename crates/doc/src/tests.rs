@@ -5982,6 +5982,7 @@ fn split_body_plane_trim_selects_one_of_two_disconnected_pieces_on_the_same_side
                 extend: true,
                 whole_curves: false,
                 passed_by_once: true,
+                history_past_sheets: true,
             },
             None,
         )

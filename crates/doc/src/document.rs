@@ -2715,6 +2715,11 @@ pub enum FeatureKind {
         /// which have it once for each side of the cut, so what is built on either copy finds it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         passed_by_once: bool,
+        /// With `tool_sheet` `body`: a solid that cuts across the cut of a surface body before it
+        /// leaves the pieces their face history. Missing in older designs, whose pieces' faces are
+        /// all named from geometry there, so what is picked on them finds them (#45423).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        history_past_sheets: bool,
     },
     /// A construction axis (CONSTRUCT axes).
     ConstructionAxis {

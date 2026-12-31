@@ -614,20 +614,26 @@ impl Traced {
     /// body: they take the role `role`, as a cap does. Without one, a later step that has them meet
     /// another face could not be told from the histories, and the whole result lost its own (#43436).
     pub(crate) fn cut_at_surface(&self, part: Body, role: &str) -> Traced {
-        let mut made = Traced::step(part, &[self]);
-        if let Some(lineage) = &mut made.lineage {
+        Traced::step(part, &[self]).with_cut_faces(&[role.to_string()])
+    }
+
+    /// This piece, the faces of it that come from no body (those a cut at a surface made) coming
+    /// from a body of their own, each with `roles` there. With none they are named from geometry,
+    /// as they were, but a later step that has them meet another face can be told from the histories.
+    pub(crate) fn with_cut_faces(mut self, roles: &[String]) -> Traced {
+        if let Some(lineage) = &mut self.lineage {
             let operand = lineage.history.operands;
-            let mut roles = Vec::new();
+            let mut made = Vec::new();
             for face in lineage.history.faces.iter_mut().filter(|face| face.origins.is_empty()) {
-                face.origins.push(FaceOrigin::Face { operand, face: roles.len() });
-                roles.push(vec![role.to_string()]);
+                face.origins.push(FaceOrigin::Face { operand, face: made.len() });
+                made.push(roles.to_vec());
             }
-            if !roles.is_empty() {
+            if !made.is_empty() {
                 lineage.history.operands += 1;
-                lineage.operands.push(Arc::new(Operand::Made(roles)));
+                lineage.operands.push(Arc::new(Operand::Made(made)));
             }
         }
-        made
+        self
     }
 
     /// This body with the pieces its feature split faces into named by their roles there (one per

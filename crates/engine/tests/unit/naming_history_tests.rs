@@ -2484,6 +2484,144 @@ fn an_extrude_to_object_saved_by_0_76_0_has_its_history_once_it_is_picked_anew()
     assert_eq!((exact(&s), names(&s, "Block").len()), (25, 25), "{:?}", names(&s, "Block"));
 }
 
+/// A 100 x 40 x 30 block ("Block") split in one go by a surface body ("Sheet", its line from (60, -10)
+/// to (70, 50)) and a solid ("Tool", x `At` to 80, y 10 to 30, up to z 20) across the surface's cut,
+/// `first` picked first. The surface is at x = 60 + (y + 10) / 6, on average 65 over the block and the solid.
+fn split_by_sheet_and_solid(s: &mut Session, first: &str) {
+    run(s, "parameters.add", json!({"name": "At", "expression": "50 mm"}));
+    run(s, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 40, "height": 30, "body_name": "Block"}));
+    split_sheet(s, "Sheet", json!([[60, -10], [70, 50]]));
+    let tool =
+        json!({"corner": ["At", 10, -5], "length": "80 mm - At", "width": 20, "height": 25, "operation": "new", "body_name": "Tool", "name": "Tool"});
+    run(s, "solid.box", tool);
+    let (point, other) = if first == "Sheet" { ([65, 20, 1], "Tool") } else { ([65, 20, -5], "Sheet") };
+    let tool = json!({"body": first, "point": point});
+    run(s, "solid.split_body", json!({"body": "Block", "tool": tool, "tool_sheet": "body", "tool_bodies": [other], "name": "Split"}));
+}
+
+/// A surface body `name` standing on `line`, 60 to either side of the XY plane.
+fn split_sheet(s: &mut Session, name: &str, line: Value) {
+    run(s, "sketch.create", json!({"plane": "XY", "name": format!("{name} line")}));
+    run(s, "sketch.line", json!({"points": line, "ids": ["l1"]}));
+    run(s, "sketch.finish", json!({}));
+    let sheet = json!({"sketch": format!("{name} line"), "curves": ["l1"], "distance": 120, "direction": "symmetric", "body_name": name});
+    run(s, "surface.extrude", sheet);
+}
+
+/// The pieces of "Block": their volumes, least first, and the faces of them all.
+fn split_pieces_of_block(s: &mut Session) -> (Vec<f64>, Vec<(String, bool, [f64; 3])>) {
+    let pieces: Vec<(String, f64)> = volumes(s).into_iter().filter(|(name, _)| name.starts_with("Block")).collect();
+    let faces = pieces.iter().flat_map(|(name, _)| listed(s, name)).collect();
+    let mut volumes: Vec<f64> = pieces.into_iter().map(|(_, volume)| volume).collect();
+    volumes.sort_by(f64::total_cmp);
+    (volumes, faces)
+}
+
+#[track_caller]
+fn assert_volumes(got: &[f64], want: &[f64], when: &str) {
+    assert!(got.len() == want.len() && got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-6 * w), "{when}: {got:?}, want {want:?}");
+}
+
+/// Split Body keeps the pieces' face history whichever of a surface body and a solid that crosses its
+/// cut is picked first (#45423): only the four faces the surface cut are named from geometry, and the
+/// faces have the same names in either order. A sketch on the wall the solid left in the largest piece
+/// follows that wall, and the design opens again with its history.
+#[test]
+fn a_split_by_a_surface_and_a_solid_keeps_the_face_history_in_either_order() {
+    let mut orders = Vec::new();
+    for first in ["Sheet", "Tool"] {
+        let mut s = crate::session();
+        split_by_sheet_and_solid(&mut s, first);
+        assert_eq!(warning(&s, "Split"), None, "{first} first");
+        let (volumes, faces) = split_pieces_of_block(&mut s);
+        // 15 x 20 x 20 of the solid lies on either side of the surface.
+        assert_volumes(&volumes, &[6000.0, 6000.0, 36_000.0, 72_000.0], first);
+        let on_sheet = |c: &[f64; 3]| (c[0] - (60.0 + (c[1] + 10.0) / 6.0)).abs() < 1e-3;
+        let (cut, others): (Vec<_>, Vec<_>) = faces.iter().partition(|(_, _, c)| on_sheet(c));
+        assert_eq!((cut.len(), others.len()), (4, 28), "{first} first: {faces:?}");
+        assert!(others.iter().all(|(_, exact, _)| *exact), "{first} first: {others:?}");
+        let mut named: Vec<(String, bool)> = faces.iter().map(|(name, exact, _)| (name.clone(), *exact)).collect();
+        named.sort();
+        orders.push(named);
+
+        let largest = body_at(&s, [30.0, 20.0, 10.0]).unwrap();
+        let wall = format!("F{}:-x", id(&s, "Tool"));
+        let index = names(&s, &largest).iter().position(|(name, _)| *name == wall).unwrap_or_else(|| panic!("{:?}", names(&s, &largest)));
+        let made = run(&mut s, "sketch.create", json!({"plane": {"face": [50, 20, 10], "body": largest, "index": index}, "name": "OnWall"}));
+        assert_eq!(made["attachment"], "exact_face", "{first} first: {made}");
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 3}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "OnWall", "distance": 3, "operation": "new", "name": "Pin", "body_name": "Pin"}));
+        let foot = |s: &Session| s.model.state().body("Pin").unwrap().mesh().bounds().min.x;
+        assert!((foot(&s) - 50.0).abs() < 1e-6, "{first} first: {}", foot(&s));
+        change(&mut s, "At", "45 mm");
+        for feature in ["Split", "OnWall", "Pin"] {
+            assert_eq!((error(&s, feature), warning(&s, feature)), (None, None), "{first} first: {feature}");
+        }
+        assert!((foot(&s) - 45.0).abs() < 1e-6, "{first} first: the pin follows the wall: {}", foot(&s));
+        assert_volumes(&split_pieces_of_block(&mut s).0, &[6000.0, 8000.0, 36_000.0, 70_000.0], first);
+
+        let mut cold = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        cold.refresh();
+        let exact = split_pieces_of_block(&mut cold).1.iter().filter(|(_, exact, _)| *exact).count();
+        assert_eq!((exact, error(&cold, "Pin")), (28, None), "{first} first, opened again");
+    }
+    assert_eq!(orders[0], orders[1]);
+}
+
+/// The same with a solid whose side lies in the surface's cut, and with two surface bodies before the
+/// solid (#45423): only faces in the surfaces are without history.
+#[test]
+fn a_solid_flush_with_a_surfaces_cut_or_after_two_surfaces_keeps_the_face_history() {
+    // Beside x = 60: 60 and 40 long, 40 wide, 30 high, and the solid's 20 high part in them.
+    let flush = (json!([60, 10, -5]), vec![], vec![12_000.0, 36_000.0, 72_000.0]);
+    // Quarters of 60 and 40 by 20, each less the solid's 10 or 20 by 10 in it.
+    let crossed = (json!([50, 10, -5]), vec!["Other"], vec![2000.0, 2000.0, 4000.0, 4000.0, 20_000.0, 20_000.0, 34_000.0, 34_000.0]);
+    for (corner, more, want) in [flush, crossed] {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 40, "height": 30, "body_name": "Block"}));
+        split_sheet(&mut s, "Sheet", json!([[60, -10], [60, 50]]));
+        for name in &more {
+            split_sheet(&mut s, name, json!([[-10, 20], [110, 20]]));
+        }
+        run(&mut s, "solid.box", json!({"corner": corner, "length": 30, "width": 20, "height": 25, "operation": "new", "body_name": "Tool"}));
+        let others: Vec<&str> = more.iter().copied().chain(["Tool"]).collect();
+        let tool = json!({"body": "Sheet", "point": [60, 5, 1]});
+        run(&mut s, "solid.split_body", json!({"body": "Block", "tool": tool, "tool_sheet": "body", "tool_bodies": others, "name": "Split"}));
+        assert_eq!(warning(&s, "Split"), None, "{others:?}");
+        let (volumes, faces) = split_pieces_of_block(&mut s);
+        assert_volumes(&volumes, &want, &format!("{others:?}"));
+        let on_sheet = |c: &[f64; 3]| (c[0] - 60.0).abs() < 1e-6 || !more.is_empty() && (c[1] - 20.0).abs() < 1e-6;
+        let lost: Vec<_> = faces.iter().filter(|(_, exact, c)| !*exact && !on_sheet(c)).collect();
+        assert!(lost.is_empty(), "{others:?}: {lost:?}");
+    }
+}
+
+/// A design the SolidCraft 0.78.0 release saved while such a split lost the history (#45423): the block
+/// split by the surface body and then a cylinder of radius 10 about a line in it, and the wall the
+/// cylinder cut in the largest piece pushed out by 1. The push holds the name geometry gave that wall,
+/// `F5:face:7`, so the split goes on naming the faces so, also when it is edited, and the push finds its
+/// wall when the block is made 31 high.
+#[test]
+fn a_push_on_a_split_saved_by_0_78_0_stays_on_its_wall() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/split-sheet-then-solid-0.78.0.sc");
+    let mut s = crate::session();
+    run(&mut s, "doc.open", json!({"path": path}));
+    run(&mut s, "timeline.edit", json!({"feature": 1, "set": {"height": "31"}}));
+    let check = |s: &mut Session, when: &str| {
+        assert_eq!(error(s, "Push"), None, "{when}");
+        // 65 x 40 x 31, less half a cylinder of radius 9, 20 high.
+        let want = 80_600.0 - 810.0 * std::f64::consts::PI;
+        assert!(has_volume(s, "Block (1)", want), "{when}: {}, want {want}", volume_of(s, "Block (1)"));
+        let faces = split_pieces_of_block(s).1;
+        assert!(faces.iter().all(|(_, exact, _)| !*exact), "{when}: {faces:?}");
+    };
+    check(&mut s, "after the edit of the block");
+    let params = json!({"body": "Block", "tool": {"body": "Sheet", "point": [65, 5, 1]}, "tool_sheet": "body", "tool_bodies": ["Tool"]});
+    run(&mut s, "timeline.redefine", json!({"feature": 5, "command": "solid.split_body", "params": params}));
+    check(&mut s, "after an edit of the split");
+}
+
 /// A whole-turn revolve cut drawn in the plane a revolved body has its seam in turns its tool's
 /// seam away from that plane (#18039). Its faces keep the names of the profile lines that made
 /// them: the turn's own history says nothing of the profile, and read as the revolve's it named
