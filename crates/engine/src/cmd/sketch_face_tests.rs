@@ -1934,7 +1934,7 @@ fn a_sketch_on_a_face_stays_when_a_hole_behind_comes_to_touch_the_face() {
 #[test]
 fn a_projected_face_is_followed_when_a_hole_behind_it_touches_it() {
     for command in ["sketch.project", "sketch.include_3d"] {
-        for first in [3, 4] {
+        for first in [4, 3] {
             let mut s = block_with_holes(&[20], first);
             run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
             run(&mut s, command, json!({"refs": [{"face": [5, 0, 5], "body": "Block"}]}));
