@@ -2583,6 +2583,45 @@ fn rib_along_the_sketch_normal_reaches_the_body() {
     assert!(e.is_err_and(|e| e.to_string().contains("unknown direction")));
 }
 
+/// `extend` is for a wall in the sketch plane. One along the normal is built without it, and the reply
+/// says so (#30938). In an open box, 13,632 mm³ with walls and floor of 2, a 1.5 mm rib from z = 20
+/// down to the floor over a 20 mm line adds 20 x 18 x 1.5; one that runs on from wall to wall, 56.
+#[test]
+fn a_rib_along_the_normal_says_extend_is_not_used() {
+    for command in ["solid.rib", "solid.web"] {
+        for (direction, extend, long) in [
+            (Some("normal"), Some(true), 20.0),
+            (Some("normal"), Some(false), 20.0),
+            (Some("normal"), None, 20.0),
+            (Some("in_plane"), Some(true), 56.0),
+            (None, Some(true), 56.0),
+        ] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 25, "center": [0, 0, 12.5], "body_name": "Box"}));
+            run(&mut s, "solid.shell", json!({"faces": [[0, 0, 25]], "thickness": 2, "body": "Box"}));
+            let normal = direction == Some("normal");
+            let (origin, up, line) = if normal { ([0, 0, 20], [0, 1, 0], 8) } else { ([0, 8, 0], [0, 0, 1], 20) };
+            run(&mut s, "sketch.create", json!({"plane": {"origin": origin, "x_dir": [1, 0, 0], "y_dir": up}, "name": "R"}));
+            run(&mut s, "sketch.line", json!({"points": [[-10, line], [10, line]], "ids": ["l1"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            let mut rib = json!({"sketch": "R", "curves": ["l1"], "thickness": 1.5});
+            if let Some(direction) = direction {
+                rib["direction"] = json!(direction);
+            }
+            if let Some(extend) = extend {
+                rib["extend"] = json!(extend);
+            }
+            let reply = run(&mut s, command, rib);
+            let case = format!("{command}, {direction:?}, extend {extend:?}: {reply}");
+            let said = reply["warning"].as_str().unwrap_or_default();
+            assert_eq!(said.contains("`extend` not used"), normal && extend == Some(true), "{case}");
+            assert!(rel(volume(&mut s), 13_632.0 + long * 18.0 * 1.5) < 1e-6, "{} for {case}", volume(&mut s));
+            // The feature itself has no warning: a design saved with it says nothing when it opens.
+            assert!(s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{case}");
+        }
+    }
+}
+
 #[test]
 fn rib_along_the_sketch_normal_stops_at_a_thin_plate() {
     // A 0.5 thick plate 3.8 behind the sketch (y = -6.2..-5.7) and a 300 long block far
