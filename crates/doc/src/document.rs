@@ -13322,7 +13322,9 @@ impl<'a> BodyCreators<'a> {
     /// if an explicit seed might come from a placed occurrence whose liveness cannot be proven
     /// from `self.features` alone, preventing misaligned material inheritance.
     ///
-    /// With `all_on`, as if no feature were suppressed.
+    /// With `all_on`, the bodies of suppressed features are there too, and no suppressed feature takes a body
+    /// away: a Remove that was off when the copies were made would leave the next body in place of the one that was
+    /// copied. One that was on only makes the list longer than the copies, and then none is taken.
     fn move_copy_seeds(&self, move_id: u64, bodies: &'a [BodyName], body_features: &'a [FeatureId], all_on: bool) -> Option<Vec<&'a str>> {
         let mut live: Vec<&'a str> = Vec::new();
         let mut ever_seen: Vec<&'a str> = Vec::new();
@@ -13368,6 +13370,7 @@ impl<'a> BodyCreators<'a> {
                 continue;
             }
             match &g.kind {
+                _ if g.suppressed => {}
                 FeatureKind::Remove { bodies, body_features } => {
                     let gone = resolve(&live, &ever_seen, &feature_bodies, bodies, body_features, false).unwrap_or_default();
                     live.retain(|n| !gone.contains(n));

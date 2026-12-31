@@ -4660,24 +4660,38 @@ fn propagate_copy_appearances_follows_seed_changes_and_preserves_overrides() {
     // A moved copy of what a suppressed feature makes, with no evaluation to tell its bodies.
     let mut doc = Document::new("moved copy of a feature's bodies");
     let made = mirror(&mut doc, "A", "B");
-    let kind = FeatureKind::Move {
+    let shift = |features: &[u64], copy: bool| FeatureKind::Move {
         bodies: Vec::new(),
-        body_features: vec![FeatureId(made)],
+        body_features: features.iter().map(|id| FeatureId(*id)).collect(),
         translate: [Expr::from("0"), Expr::from("40"), Expr::from("0")],
         rotate_axis: None,
         rotate_about: None,
         origin: None,
         angle: None,
-        copy: true,
+        copy,
         carry: Vec::new(),
         leave: Vec::new(),
         follows_bodies: None,
         copy_frames: Vec::new(),
     };
-    let moved = doc.add_feature(kind, None).unwrap();
+    let moved = doc.add_feature(shift(&[made], true), None).unwrap();
     doc.feature_mut(moved).unwrap().body_names = vec!["C".into()];
     doc.feature_mut(made).unwrap().suppressed = true;
     assert_eq!(recolour(&mut doc, "A", &blue), ["B", "C"]);
+
+    // `C` was copied from `A`, moved, while the Remove of `A` and what makes `B` were off. With `B` on and the Moves
+    // off, that Remove would leave `B` as the only body to copy: `B` is not taken for the original.
+    let mut doc = Document::new("a Remove that was off");
+    let (a, b) = (mirror(&mut doc, "S", "A"), mirror(&mut doc, "T", "B"));
+    let gone = doc.add_feature(FeatureKind::Remove { bodies: vec!["A".into()], body_features: Vec::new() }, None).unwrap();
+    let both = doc.add_feature(shift(&[a, b], false), None).unwrap();
+    let copied = doc.add_feature(shift(&[both], true), None).unwrap();
+    doc.feature_mut(copied).unwrap().body_names = vec!["C".into()];
+    for off in [gone, both, copied] {
+        doc.feature_mut(off).unwrap().suppressed = true;
+    }
+    assert!(recolour(&mut doc, "B", &blue).is_empty(), "{:?}", doc.appearances.bodies);
+    assert!(!doc.appearances.bodies.contains_key("C"));
 }
 
 #[test]
