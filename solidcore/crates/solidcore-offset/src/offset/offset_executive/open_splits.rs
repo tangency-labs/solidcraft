@@ -30,9 +30,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::p2::{cone_equation, inset_surface};
 use super::reach::{opening_crossing, smooth_openings, Held};
+use crate::blend::fillet_overflow::plane_of;
 use crate::error::{ignored, Result};
 use crate::kernel::Kernel;
-use crate::math::Vec3;
+use crate::math::{det, Vec3};
 use crate::offset::offset_geometry_creation::OffsetGeometryCreation;
 use crate::offset::shell_seams::sphere_about;
 use crate::query::face::p1::surface_comparison_extent;
@@ -58,6 +59,9 @@ pub(super) enum OpenSplits {
     /// As [`Self::Joined`], the body completed first past the open faces its hollow does not reach
     /// ([`super::closed_short`]).
     Completed,
+    /// Takes them as they were picked, and makes the flat walls that lie on one plane one face
+    /// ([`join_flat_walls`]).
+    FlatWalls,
 }
 
 /// An edge between two open faces on one surface, and the two faces.
@@ -144,6 +148,79 @@ pub(super) fn join(
         }
     }
     Ok(changed)
+}
+
+/// Joins the flat walls of `source` (its plane faces not in `open`) that lie on one plane and
+/// follow each other edge to edge. Whether any were.
+///
+/// A split between two walls on one plane moves straight along with them. An edge of the other
+/// faces that ends on it does not: where a roof's ridge meets an end wall at a slant, its inset
+/// meets the wall's a way to the side of the split's, so the corner of four faces parts in two.
+/// The insets of the two walls then end at the split, one above the other, and leave a triangle
+/// open between the split, the ridge and the roof. On one wall there is no split to miss.
+///
+/// # Errors
+///
+/// Those of listing `source`'s edges and copying it, and of its surfaces' flatness; a
+/// cancellation, or an unported step, of the join, whose other failures leave the walls apart.
+pub(super) fn join_flat_walls(k: &mut Kernel, source: &mut Brep, open: &[FaceId]) -> Result<bool> {
+    let edges = flat_splits(k, source, open)?;
+    if edges.is_empty() {
+        return Ok(false);
+    }
+    let mut ends = BTreeSet::new();
+    for &e in &edges {
+        let (start, end) = edge::start_end_vertices(source, e)?;
+        ends.extend([start, end].into_iter().flatten());
+    }
+    let ends: Vec<_> = ends.into_iter().collect();
+    let mut trial = source.clone_standing_for_self_keeping_definitions()?;
+    let joined = p5::remove_topological_joins(k, &mut trial, &edges, &ends);
+    if ignored(joined)?.is_none() || bp1::num_faces(&trial) >= bp1::num_faces(source) {
+        return Ok(false);
+    }
+    trial.refresh_cached_topology();
+    *source = trial;
+    Ok(true)
+}
+
+/// The edges of `b` between two of its flat faces on one plane, neither of them in `open`. A
+/// flat face can be drawn as a net (one read from a file is).
+///
+/// # Errors
+///
+/// Those of listing `b`'s faces and edges and of its surfaces' flatness; a cancellation.
+pub(super) fn flat_splits(k: &Kernel, b: &Brep, open: &[FaceId]) -> Result<Vec<EdgeId>> {
+    let mut planes = BTreeMap::new();
+    for f in bp1::faces(b, None)? {
+        k.check_cancelled(OP)?;
+        if open.contains(&f) {
+            continue;
+        }
+        if let Some(surface) = b.face(f)?.surface.as_ref() {
+            if let Some(plane) = plane_of(k, surface)? {
+                planes.insert(f, plane);
+            }
+        }
+    }
+    let sine = det::sin(OffsetGeometryCreation::default_tangency_tol_radians());
+    let mut found = Vec::new();
+    for e in bp1::edges(b, None)? {
+        k.check_cancelled(OP)?;
+        let &[f, g] = edge::faces(b, e, None)?.as_slice() else {
+            continue;
+        };
+        let (Some(one), Some(other)) = (planes.get(&f), planes.get(&g)) else {
+            continue;
+        };
+        // (the join itself proves that one face's surface holds the other)
+        let on_one_plane = one.1.cross(other.1).length() <= sine
+            && (other.0 - one.0).dot(one.1).abs() <= b.tolerance();
+        if f != g && on_one_plane {
+            found.push(e);
+        }
+    }
+    Ok(found)
 }
 
 /// Whether the crossings `after` on the faces `pieces` joined are better held than `before`: no

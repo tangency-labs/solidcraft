@@ -1779,6 +1779,20 @@ face. It leaves alone a ring of bosses, insets that just touch, and a body that 
 solid because two bosses only touch along a line (`bosses_whose_insets_part_get_a_hollow_each`,
 `solidcore-ops/src/offset/tests.rs`).
 
+**A flat wall split into pieces beside a slanted edge** (`open_splits::join_flat_walls`,
+solidcraft#45501). A split between two walls on one plane keeps its place as they move in. Where a
+fold of the top ends on it at a slant, the inset fold meets the inset walls to the side of the
+split: for a fold along y = s x in a top flat on one side and rising by k per unit of y on the
+other, and end walls on x = 0, by s t + t (sqrt(1 + k^2 (1 + s^2)) - 1) / k for a wall t. The corner of
+four faces parts in two, and the two walls' insets leave a triangle open between them. Where an
+inward shell is refused, by every way above, and closed flat faces that follow each other edge to
+edge lie on one plane (`flat_splits`; a net that is flat counts), the shell is made again with
+those joined on the private copy the cavity is made from. The input keeps its split, and so does
+the outside of the result. That shell is kept on the terms of the other second tries
+(`whole_or_refused`)
+(`a_block_folded_at_a_slant_over_split_end_walls_shells_to_its_closed_form`,
+`solidcore-ops/src/offset/tests.rs`).
+
 **The parts of an opened flat end** (`offset/flat_ends.rs`, `Body::rest_of_flat_ends`). Two bars
 from one point that still overlap at their far ends each pass through the other's flat end, so each
 end is two flat faces on one plane that meet at two corners only. Opened at the large faces alone,

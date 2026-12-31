@@ -35257,3 +35257,89 @@ fn another_turned_wall_moved_less_than_its_groove_is_deep_keeps_its_crest_or_is_
         0.004,
     );
 }
+
+/// A block 40 x 30 whose top is folded along the slanted line `y = c(x) = 0.4 (x - 20)`: flat at
+/// height 20 before it and sloping by `k` per unit of y past it (up a valley, or down a ridge
+/// where `k < 0`), with its two end walls split upright under the fold's ends.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn block_folded_at_a_slant(k: f64) -> Body {
+    let tilt = (k * 1.16_f64.sqrt()).atan();
+    let half_space = |z: f64| {
+        let b = make_box([-200.0, -200.0, z], [400.0, 400.0, 100.0]).unwrap();
+        b.transform(&crate::affine::rotation([20.0, 0.0, 0.0], [1.0, 0.4, 0.0], tilt).unwrap())
+            .unwrap();
+        b.transform(&[
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 20.0, 1.0],
+        ])
+        .unwrap();
+        b
+    };
+    let tall = |z: f64| make_box([0.0, -15.0, 0.0], [40.0, 30.0, z]).unwrap();
+    let folded = if k > 0.0 {
+        let over = less(
+            make_box([-10.0, -25.0, 20.0], [60.0, 50.0, 40.0]).unwrap(),
+            half_space(-100.0),
+        );
+        less(tall(50.0), over)
+    } else {
+        less(tall(20.0), half_space(0.0))
+    };
+    let upright = |y: f64| ([0.0, y, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    let folded = split_by_plane(&folded, [0.0, -14.0, 5.0], upright(-8.0));
+    split_by_plane(&folded, [40.0, -14.0, 5.0], upright(8.0))
+}
+
+/// solidcraft#45501: a block with a slanted fold in its top and its end walls split under the
+/// fold's ends, shelled open at the bottom. The inset fold meets an end wall's inset to the side
+/// of the split's, so under a valley the two halves' insets left a triangle open between them,
+/// and the shell was refused as no manifold solid. It is built with the halves joined for the
+/// cavity; the outside keeps its split. Under a ridge it was built, and is as it was.
+///
+/// By hand, for `q = sqrt(1 + 1.16 k^2)`: past the fold the body's top is `k (y - c(x))` over the
+/// flat, and the cavity's, whose planes are moved by `t`, `k (y - c(x) - e)` with
+/// `e = t (q - 1) / k`. Over `x` from `t` to `40 - t` and `y` up to `w = 15 - t` that is
+/// `k / 2` times the integral of `(w - e - c(x))^2`, where `c` is odd about the middle: with
+/// `m = 20 - t`, `k (m (w - e)^2 + 0.16 m^3 / 3)`. Below it the cavity is a box.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+#[test]
+fn a_block_folded_at_a_slant_over_split_end_walls_shells_to_its_closed_form() {
+    all_fixes();
+    for (k, t) in [
+        (0.0875, 1.0),
+        (0.0875, 0.2),
+        (0.4, 1.0),
+        (-0.0875, 1.0),
+        (-0.4, 0.5),
+    ] {
+        let b = block_folded_at_a_slant(k);
+        assert_eq!(b.counts().unwrap()[0], 9, "k {k}");
+        let filled = |t: f64| {
+            let (m, w) = (20.0 - t, 15.0 - t);
+            let e = t * ((1.0 + 1.16 * k * k).sqrt() - 1.0) / k;
+            4.0 * m * w * (20.0 - t) + k * (m * (w - e).powi(2) + 0.16 * m.powi(3) / 3.0)
+        };
+        assert!(rel(volume(&b), filled(0.0)) < 1e-9, "k {k}: {}", volume(&b));
+        let o = order(&b);
+        let bottom = through(&b, &o, [20.0, 0.0, 0.0]);
+        shell(&b, &o, &[bottom], -t).unwrap_or_else(|e| panic!("k {k}, t {t}: {e:?}"));
+        let (got, want) = (volume(&b), filled(0.0) - filled(t));
+        assert!(rel(got, want) < 1e-9, "k {k}, t {t}: {got} vs {want}");
+        assert!(b.is_manifold_solid().unwrap(), "k {k}, t {t}");
+        b.check_solid().unwrap();
+        // outside: 9 faces, the bottom now a rim; inside: the top's two, the two sides and the end
+        // walls, whole under the valley (under the ridge the shell is built with them split)
+        let ends = if k > 0.0 { 2 } else { 4 };
+        assert_eq!(b.counts().unwrap()[0], 9 + 4 + ends, "k {k}, t {t}");
+        let o = order(&b);
+        for end in [0.0, 40.0] {
+            assert_ne!(
+                through(&b, &o, [end, -14.0, 5.0]),
+                through(&b, &o, [end, 14.0, 5.0]),
+                "k {k}, t {t}: the split at x {end}"
+            );
+        }
+    }
+}
