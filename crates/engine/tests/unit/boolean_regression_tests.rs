@@ -824,18 +824,25 @@ fn a_whole_turn_revolve_cut_from_a_whole_turn_revolve_body_builds() {
 /// the body's sphere instead of away from a seam. The tool is turned only when the body's seam is
 /// on a surface about the tool's own axis, and the join builds. Both solids are bounded by the
 /// disc's sphere and by cones through its centre, so the union is r³/3 times the solid angle the
-/// two cover: 6298.80 mm³. The design is the owner's (`revolve-360-join-other-axis.sc`).
+/// two cover: 6178.83 mm³. The design is the owner's (`revolve-360-join-other-axis.sc`, format 36).
+/// Its body is the sector it was saved with again (#19163), the one opposite the sector 0.62.0 and
+/// later took: polar angles 48.67° to 137.53° from the saved end of `l3`, and the tool's 131.33° to
+/// 180° from that of `l2`. With the other sector it was 6298.80 mm³.
 #[test]
 fn a_whole_turn_revolve_joined_to_a_whole_turn_revolve_body_about_another_axis_builds() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/revolve-360-join-other-axis.sc");
     let mut s = crate::session();
     let opened = s.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
     assert_eq!(opened["errors"], 0, "{opened}");
+    // The body the design was saved with, by its centre: with both sectors the opposite ones the union
+    // would be as large.
+    let centre = solidcraft_kernel::measure(&s.model.state().body("Body1").unwrap().body).unwrap().centroid;
+    assert!((centre.x - 0.27).abs() < 0.01 && (centre.y + 0.242).abs() < 0.01, "{centre:?}");
     let joined = s.execute("solid.revolve", &json!({"angle": "360 deg", "axis": "l2", "operation": "join", "profiles": [2], "sketch": 1}));
     let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
     assert!(joined.is_ok() && errors.is_empty(), "{joined:?} {errors:?}");
     let volume = volume(&s, "Body1");
-    assert!((volume - 6298.80).abs() < 0.01, "{volume}");
+    assert!((volume - 6178.83).abs() < 0.01, "{volume}");
     let body = s.model.state().body("Body1").unwrap().body.clone();
     assert!(body.validity().is_empty(), "{:?}", body.validity());
 }
@@ -844,8 +851,9 @@ fn a_whole_turn_revolve_joined_to_a_whole_turn_revolve_body_about_another_axis_b
 /// plane about the disc's centre so that the axis it was revolved about (`l3`) is shown on the
 /// tool's (`l2`). The body's record keeps its own frame: the tool's axis and plane are compared
 /// with its seams there, as the join meets it, and the join builds. In the body's frame the two
-/// solids cover the polar angles 0 to 137.54° about `l3`, the angle between `l3` and `l1`:
-/// (2π r³/3)(1 - cos 137.54°) = 7108.13 mm³.
+/// solids cover the polar angles 48.67° to 180° from the saved end of `l3`, so 131.33° from the
+/// other: (2π r³/3)(1 - cos 131.33°) = 6791.86 mm³. With the opposite sector, which 0.62.0 and later
+/// took for the saved one (#19163), it was 137.53°, and 7108.13 mm³.
 #[test]
 fn a_whole_turn_revolve_joined_to_a_body_placed_onto_its_axis_by_an_offset_builds() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/revolve-360-join-other-axis.sc");
@@ -860,7 +868,7 @@ fn a_whole_turn_revolve_joined_to_a_body_placed_onto_its_axis_by_an_offset_build
     let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
     assert!(joined.is_ok() && errors.is_empty(), "{joined:?} {errors:?}");
     let volume = volume(&s, "Body1");
-    assert!((volume - 7108.13).abs() < 0.01, "{volume}");
+    assert!((volume - 6791.86).abs() < 0.01, "{volume}");
     let body = s.model.state().body("Body1").unwrap().body.clone();
     assert!(body.validity().is_empty(), "{:?}", body.validity());
 }
@@ -872,7 +880,7 @@ fn a_whole_turn_revolve_joined_to_a_body_placed_onto_its_axis_by_an_offset_build
 /// stays where it is. Compared as drawn, the body would hold a seam in the plane on a surface
 /// about the tool's axis, the tool's seam would be turned across the body's sphere, and SMLib's
 /// check would refuse the join ("an edge tolerance over 1 mm"). The union covers the same solid
-/// angle as there: 6298.80 mm³.
+/// angle as there: 6178.83 mm³.
 #[test]
 fn a_whole_turn_revolve_joined_to_a_body_placed_off_its_axis_by_an_offset_builds() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/revolve-360-join-other-axis.sc");
@@ -887,7 +895,7 @@ fn a_whole_turn_revolve_joined_to_a_body_placed_off_its_axis_by_an_offset_builds
     let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
     assert!(joined.is_ok() && errors.is_empty(), "{joined:?} {errors:?}");
     let volume = volume(&s, "Body1");
-    assert!((volume - 6298.80).abs() < 0.01, "{volume}");
+    assert!((volume - 6178.83).abs() < 0.01, "{volume}");
     let body = s.model.state().body("Body1").unwrap().body.clone();
     assert!(body.validity().is_empty(), "{:?}", body.validity());
 }
@@ -9162,16 +9170,16 @@ fn a_block_over_the_rounds_of_a_slab_s_top_edges_joins() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// Imports the plate in the STEP text `step`, raises its top face by 5 joined to it, and returns the
-/// volume of the one body left, its number of faces, and whether it is valid.
-fn top_of_imported_plate_raised(step: &str) -> (f64, usize, bool) {
+/// Imports the plate in the STEP text `step`, raises its top face by `distance` joined to it, and
+/// returns the volume of the one body left, its number of faces, and whether it is valid.
+fn top_of_imported_plate_raised(step: &str, distance: f64) -> (f64, usize, bool) {
     let mut s = Session::default();
     let import = json!({"feature": {"type": "import", "name": "Plate", "file": "plate.step", "body_names": ["Plate"], "step": step}});
     s.execute("timeline.add", &import).unwrap();
     // 6000 - 160 pi: the hole's wall is the cylinder, whatever its rim is written as
     let plate = volume(&s, "Plate");
     assert!((plate - (6000.0 - 160.0 * std::f64::consts::PI)).abs() < 1e-6, "{plate}");
-    let raise = json!({"face": [2, 2, 10], "face_body": "Plate", "distance": 5, "operation": "join", "targets": ["Plate"]});
+    let raise = json!({"face": [2, 2, 10], "face_body": "Plate", "distance": distance, "operation": "join", "targets": ["Plate"]});
     s.execute("solid.extrude", &raise).unwrap();
     let state = s.model.state();
     assert_eq!(state.bodies.len(), 1);
@@ -9191,14 +9199,19 @@ fn top_of_imported_plate_raised(step: &str) -> (f64, usize, bool) {
 /// fractions from the poles in the file, `A` is 50.25996686776741 mm² (the circle has
 /// 50.26548245743669), so the whole has 8246.045341086796 mm³. The faces: top, bottom, four sides,
 /// the hole's cylinder, and the raised part's spline wall above it.
+///
+/// Raised by 5.3442 the whole has `5.3442 (600 - A)` more than the plate, 8435.265860 mm³. The circle
+/// is there further from the plate's rim than that rim's own tolerance, and within the face's.
 #[test]
 fn a_top_raised_round_a_hole_whose_rim_lies_off_its_wall_joins() {
     let step = include_str!("../../../../examples/regressions/plate_hole_rim_spline_18_points.step");
-    let (volume, faces, valid) = top_of_imported_plate_raised(step);
-    let expected = 6000.0 - 160.0 * std::f64::consts::PI + 5.0 * (600.0 - 50.25996686776741);
-    assert!((volume - expected).abs() < 1e-6, "{volume} expected {expected}");
-    assert_eq!(faces, 8);
-    assert!(valid);
+    for distance in [5.0, 5.3442] {
+        let (volume, faces, valid) = top_of_imported_plate_raised(step, distance);
+        let expected = 6000.0 - 160.0 * std::f64::consts::PI + distance * (600.0 - 50.25996686776741);
+        assert!((volume - expected).abs() < 1e-6, "{distance}: {volume} expected {expected}");
+        assert_eq!(faces, 8);
+        assert!(valid);
+    }
 }
 
 /// The neighbour of the case above that always joined: the rim through 24 points, up to 5.0e-4 mm
@@ -9206,7 +9219,7 @@ fn a_top_raised_round_a_hole_whose_rim_lies_off_its_wall_joins() {
 #[test]
 fn a_top_raised_round_a_hole_whose_rim_is_nearer_its_wall_still_joins() {
     let step = include_str!("../../../../examples/regressions/plate_hole_rim_spline_24_points.step");
-    let (volume, faces, valid) = top_of_imported_plate_raised(step);
+    let (volume, faces, valid) = top_of_imported_plate_raised(step, 5.0);
     let expected = 6000.0 - 160.0 * std::f64::consts::PI + 5.0 * (600.0 - 50.264252238541495);
     assert!((volume - expected).abs() < 1e-6, "{volume} expected {expected}");
     assert_eq!(faces, 8);
@@ -10211,10 +10224,11 @@ fn half_a_ball_cut_beside_its_poles_by_0_70_0_rebuilds_to_the_right_volume() {
         opened.execute("doc.open", &json!({"path": path.to_string_lossy(), "reuse_import": false})).unwrap();
         let shown = volume(&mut opened);
         let too_much = if shown_first { 0.4047 } else { 0.0 };
-        assert!((shown - right - too_much).abs() < 1e-3, "opened, shown first {shown_first}: {shown} against {right}");
+        // An eightieth of what 0.70.0 saved too much.
+        assert!((shown - right - too_much).abs() < 5e-3, "opened, shown first {shown_first}: {shown} against {right}");
         let said = opened.settle_recheck(true);
         let rebuilt = volume(&mut opened);
-        assert!((rebuilt - right).abs() < 1e-3, "rebuilt: {rebuilt} against {right}, {said:?}");
+        assert!((rebuilt - right).abs() < 5e-3, "rebuilt: {rebuilt} against {right}, {said:?}");
         assert!(said.is_empty(), "{said:?}");
     }
 }

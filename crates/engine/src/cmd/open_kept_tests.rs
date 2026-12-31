@@ -1185,6 +1185,98 @@ fn a_piece_an_edit_splits_off_a_hidden_body_stays_hidden() {
     crate::wait_for_kept_designs();
 }
 
+/// A 30 x 10 x 10 block cut in two by a slit from x = 18 to 20: `A`, 18 long, and `A (1)`, 10 long.
+/// Saved by a build that made `A` otherwise, `A` is kept as saved, and the piece goes by how much of
+/// its material that `A` has (#44181):
+/// - a slit 5 deep left the block whole, 3000 - 100: all of the piece, which goes with nothing said,
+///   also where a Move took the block away and moves only `A` now;
+/// - the block 25 long, the slit 5 deep, 2500 - 100: half of the piece, which is left out, and said;
+/// - the block 12 high, all cut away from x = 18 on, 18 x 10 x 12: nothing of the piece, which is
+///   shown, and said.
+#[test]
+fn a_piece_split_off_a_kept_body_goes_by_what_the_saved_body_has_of_it() {
+    let design = |[length, height]: [i32; 2], [wide, from]: [i32; 2], moved: bool| {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"body_name": "A", "length": length, "width": 10, "height": height, "corner": [0, 0, 0]})).unwrap();
+        let slit = json!({"name": "Slit", "length": wide, "width": 12, "height": 20, "corner": [18, -1, from], "operation": "cut", "targets": ["A"]});
+        s.execute("solid.box", &slit).unwrap();
+        if moved {
+            s.execute("solid.move", &json!({"bodies": ["A"], "translate": [0, 50, 0]})).unwrap();
+        }
+        s
+    };
+    let rounded = |s: &Session| volumes(s).into_iter().map(|(name, v)| (name, v.round() as i64)).collect::<Vec<_>>();
+    let shown = "A (1) (1000.000 mm³) was not in the design when it was saved";
+    let left_out = "This version also builds A (1) (from Slit), which the saved design didn't have. It is left out with A";
+    let dir = tempfile::tempdir().unwrap();
+    for (block, slit, moved, kept, says) in [
+        ([30, 10], [2, 5], false, 2900, None),
+        ([30, 10], [2, 5], true, 2900, None),
+        ([25, 10], [2, 5], false, 2400, Some(left_out)),
+        ([30, 12], [30, -1], false, 2160, Some(shown)),
+        ([30, 12], [30, -1], true, 2160, Some(shown)),
+    ] {
+        let case = format!("{block:?} {slit:?} {moved}");
+        let (now, older) = (design([30, 10], [2, -1], moved), design(block, slit, moved));
+        assert_eq!(rounded(&now), [("A".to_string(), 1800), ("A (1)".to_string(), 1000)], "{case}");
+        assert_eq!(rounded(&older), [("A".to_string(), kept)], "{case}");
+        let path = with_stale_model(dir.path(), "split.sc", &now.doc, &older.model.saved(&older.doc).unwrap());
+        let mut s = Session::default();
+        let said = warnings(&s.execute("doc.open", &json!({"path": path})).unwrap());
+        assert!(said.contains("A came out differently"), "{case}: {said}");
+        for text in [shown, left_out] {
+            assert_eq!(said.matches(text).count(), usize::from(says == Some(text)), "{case}: {said}");
+        }
+        let mut want = vec![("A (1)".to_string(), 1000), ("A".to_string(), kept)];
+        want.retain(|(name, _)| name == "A" || says == Some(shown));
+        let mut bodies = rounded(&s);
+        bodies.sort_by_key(|(_, v)| *v);
+        assert_eq!(bodies, want, "{case}: {said}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(rounded(&s), rounded(&now), "{case}: rebuilt");
+    }
+    crate::wait_for_kept_designs();
+}
+
+/// The piece `A (1)` of the block above, x 20 to 30 and y 0 to 10, that the saved `A` has nothing of,
+/// beside a block `B` around where it is, which is then moved 50 along y. Both saved bodies come out
+/// differently and are kept (`B` 13 high, 12 now). `B` never had the piece: only had its Move taken the
+/// piece along would they meet. So the piece is shown, and said. Where `B` stays, its material is in
+/// `B` already, which takes the piece away with nothing said.
+#[test]
+fn a_piece_goes_with_another_kept_body_only_where_that_one_has_it() {
+    let design = |[a, b]: [i32; 2], [wide, from]: [i32; 2], moved: bool| {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"body_name": "A", "length": 30, "width": 10, "height": a, "corner": [0, 0, 0]})).unwrap();
+        let slit = json!({"name": "Slit", "length": wide, "width": 12, "height": 20, "corner": [18, -1, from], "operation": "cut", "targets": ["A"]});
+        s.execute("solid.box", &slit).unwrap();
+        let around = json!({"body_name": "B", "length": 12, "width": 12, "height": b, "corner": [19, -1, -1], "operation": "new"});
+        s.execute("solid.box", &around).unwrap();
+        if moved {
+            s.execute("solid.move", &json!({"bodies": ["B"], "translate": [0, 50, 0]})).unwrap();
+        }
+        s
+    };
+    let rounded = |s: &Session| {
+        let mut bodies: Vec<_> = volumes(s).into_iter().map(|(name, v)| (name, v.round() as i64)).collect();
+        bodies.sort();
+        bodies
+    };
+    let dir = tempfile::tempdir().unwrap();
+    for moved in [true, false] {
+        let (now, older) = (design([10, 12], [2, -1], moved), design([12, 13], [30, -1], moved));
+        let (a, b, piece) = (("A".to_string(), 2160), ("B".to_string(), 1872), ("A (1)".to_string(), 1000));
+        assert_eq!(rounded(&older), [a.clone(), b.clone()], "{moved}");
+        let path = with_stale_model(dir.path(), "beside.sc", &now.doc, &older.model.saved(&older.doc).unwrap());
+        let mut s = Session::default();
+        let said = warnings(&s.execute("doc.open", &json!({"path": path})).unwrap());
+        assert_eq!(said.contains("A (1) (1000.000 mm³) was not in the design when it was saved"), moved, "{said}");
+        assert!(!said.contains("It is left out with"), "{said}");
+        assert_eq!(rounded(&s), if moved { vec![a, piece, b] } else { vec![a, b] }, "{moved}: {said}");
+    }
+    crate::wait_for_kept_designs();
+}
+
 /// The fixture is an upright bar of radius 5 mm with one of radius 2 mm in its side, saved by
 /// 0.77.0. The inside corner has a chamfer of 4.8 mm, which that version built at another size and
 /// this one refuses, so that piece (`P`) is kept as saved. A slit cuts the bar's far side off: a
@@ -4184,4 +4276,96 @@ fn a_window_shows_a_design_as_saved_while_left_out_features_are_evaluated() {
             opened.execute("solid.box", &json!({"corner": [50, 0, 0], "length": 1, "width": 1, "height": 1})).unwrap();
         }
     }
+}
+
+/// What the features of `s` say on their timeline rows, beside warnings: each feature's name with it.
+fn said_by_features(s: &mut Session) -> Vec<(String, String)> {
+    let reply = s.execute("document.inspect", &json!({"bodies": false, "timeline": "summary"})).unwrap();
+    let rows = reply["timeline"].as_array().or_else(|| reply["timeline"]["features"].as_array()).unwrap_or_else(|| panic!("{reply}"));
+    let texts = |f: &Value| {
+        [&f["note"], &f["notice"]["message"], &f["notice"]["action"]["label"]].map(|v| v.as_str().unwrap_or_default().to_string()).join("|")
+    };
+    rows.iter().map(|f| (f["name"].as_str().unwrap_or_default().to_string(), texts(f))).filter(|(_, said)| said != "||").collect()
+}
+
+/// The design of #44107: a Plate the Slot cuts in two, a Block the Second only touches along an edge, and a
+/// Pad with a Hole that starts 10 mm above it.
+fn design_that_says_three_things() -> Session {
+    let mut s = Session::default();
+    for (command, params) in [
+        ("solid.box", json!({"length": 60, "width": 40, "height": 20, "operation": "new", "body_name": "Plate", "name": "Plate"})),
+        (
+            "solid.box",
+            json!({"length": 5, "width": 60, "height": 40, "corner": [20, -5, -5], "operation": "cut", "targets": ["Plate"], "name": "Slot"}),
+        ),
+        (
+            "solid.box",
+            json!({"length": 20, "width": 20, "height": 20, "corner": [100, 0, 0], "operation": "new", "body_name": "Block", "name": "Block"}),
+        ),
+        (
+            "solid.box",
+            json!({"length": 20, "width": 20, "height": 20, "corner": [120, 20, 0], "operation": "join", "targets": ["Block"], "name": "Second"}),
+        ),
+        ("solid.box", json!({"length": 30, "width": 30, "height": 20, "corner": [200, 0, 0], "operation": "new", "body_name": "Pad", "name": "Pad"})),
+        ("solid.hole", json!({"position": [215, 15, 30], "direction": [0, 0, -1], "diameter": 5, "depth": 4, "name": "Hole"})),
+    ] {
+        s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
+    }
+    s
+}
+
+/// #44107: a design opened with its saved model says what it said before it was saved: that a cut split a
+/// body, that a join kept bodies apart with the action that joins them, and that a hole's start moved. So
+/// does one whose file kept the final state only; Compute All changes none of it. A model saved without the
+/// list opens as before, and one with a damaged list is refused.
+#[test]
+fn an_opened_design_says_what_its_features_said_when_it_was_saved() {
+    let mut s = design_that_says_three_things();
+    let said = said_by_features(&mut s);
+    assert_eq!(said.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["Slot", "Second", "Hole"], "{said:?}");
+    assert!(said[0].1.contains("split `Plate` into 2 bodies") && said[1].1.ends_with("|Make one body") && said[2].1.contains("10 mm"), "{said:?}");
+
+    let saved = s.model.saved(&s.doc).unwrap();
+    let mut opened = Session::opened((*s.doc).clone(), Some(&saved));
+    assert_eq!(opened.model.last_recomputed, 0, "taken from the file");
+    assert_eq!(said_by_features(&mut opened), said);
+    // Saved again without a rebuild between, it is the same model.
+    assert_eq!(opened.model.saved(&opened.doc).unwrap().records["feature_notes"], saved.records["feature_notes"]);
+    opened.execute("timeline.compute_all", &json!({})).unwrap();
+    assert_eq!(said_by_features(&mut opened), said);
+    let mut thinned = Session::opened((*s.doc).clone(), Some(&final_state_only(&saved)));
+    assert_eq!(said_by_features(&mut thinned), said);
+
+    // As a model saved before.
+    let mut older = s.model.saved(&s.doc).unwrap();
+    older.records.as_object_mut().unwrap().remove("feature_notes");
+    for state in older.records["states"].as_array_mut().unwrap() {
+        state.as_object_mut().unwrap().remove("feature_notes");
+    }
+    let mut opened = Session::opened((*s.doc).clone(), Some(&older));
+    assert_eq!((opened.model.last_recomputed, said_by_features(&mut opened)), (0, Vec::new()));
+    // Notes of a list that isn't there, and one feature's twice.
+    let mut lost = s.model.saved(&s.doc).unwrap();
+    lost.records.as_object_mut().unwrap().remove("feature_notes");
+    assert!(solidcraft_doc::Model::adopt(&s.doc, &lost).is_err());
+    let mut twice = s.model.saved(&s.doc).unwrap();
+    let first = twice.records["feature_notes"][0].clone();
+    twice.records["feature_notes"][1] = first;
+    assert!(solidcraft_doc::Model::adopt(&s.doc, &twice).is_err());
+}
+
+/// #44107: a piece of a cut that was renamed stays one in the cut's note, by its new name and with its
+/// volume: at once, in the design opened with its saved model, and after a rebuild, which finds it by the
+/// body it was split off and not by its name.
+#[test]
+fn a_cuts_note_names_a_renamed_piece_now_opened_and_rebuilt() {
+    let mut s = design_that_says_three_things();
+    let piece = s.model.state().bodies.iter().map(|b| b.name.clone()).find(|name| name.starts_with("Plate (")).unwrap();
+    s.execute("body.rename", &json!({"body": piece, "name": "Offcut"})).unwrap();
+    let renamed = said_by_features(&mut s);
+    assert!(renamed[0].1.contains("`Offcut` (") && !renamed[0].1.contains('?') && !renamed[0].1.contains(&piece), "{renamed:?}");
+    let mut opened = Session::opened((*s.doc).clone(), Some(&s.model.saved(&s.doc).unwrap()));
+    assert_eq!(said_by_features(&mut opened), renamed);
+    opened.execute("timeline.compute_all", &json!({})).unwrap();
+    assert_eq!(said_by_features(&mut opened), renamed);
 }

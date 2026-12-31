@@ -190,6 +190,9 @@ pub struct Built {
     /// What a previewed blind hole says when it goes right through ([`solidcraft_engine::doc::FeatureResult::hole_past_body_note`]):
     /// the Hole window shows it.
     pub hole_past_body: Option<String>,
+    /// How a previewed boundary surface meets the faces beside its sides with tangent or curvature
+    /// continuity ([`solidcraft_engine::doc::Model::boundary_sides`]): its window shows each.
+    pub boundary_sides: Vec<solidcraft_engine::doc::BoundarySide>,
     /// Extent of what the preview shows (the view's depth range must cover it).
     pub bounds: Aabb3,
     /// The smallest and largest radius a fillet used when it reduced one too large for its edges
@@ -393,7 +396,8 @@ const ALIGN_EASE_MS: f64 = 200.0;
 pub struct PreviewState {
     #[cfg(target_arch = "wasm32")]
     browser_gear: browser_gear::State,
-    /// Align's eased move in progress, and the move its bodies are shown at now.
+    /// Align or Joint's eased move in progress, and the move its bodies are shown at now.
+    ease_placement: bool,
     align_ease: Option<AlignEase>,
     align_pose: Option<solidcraft_engine::doc::Mat>,
     pub interaction: Option<JointInteraction>,
@@ -475,6 +479,8 @@ pub struct PreviewState {
     pub sealed: Vec<String>,
     /// What the previewed hole says of its depth (see [`Built::hole_past_body`]).
     pub hole_past_body: Option<String>,
+    /// How the previewed boundary surface meets its neighbours (see [`Built::boundary_sides`]).
+    pub boundary_sides: Vec<solidcraft_engine::doc::BoundarySide>,
     /// A preview is being computed.
     pub busy: bool,
     /// Extent of the preview scene.
@@ -771,6 +777,7 @@ impl PreviewState {
         self.warning = None;
         self.sealed.clear();
         self.hole_past_body = None;
+        self.boundary_sides = Vec::new();
         self.applied = None;
         self.stopped = None;
         self.placed = None;
@@ -864,8 +871,9 @@ impl PreviewState {
         if job.is_ok() {
             self.shown_frame_picks = self.frame_picks.clone();
         }
-        // An Align's result is eased to from where its bodies are shown (`step_align`).
-        if let Ok(b) = &job
+        // An enabled placement preview eases from where its bodies are shown (`step_align`).
+        if self.ease_placement
+            && let Ok(b) = &job
             && b.error.is_none()
             && let Some(to) = b.align_motion
             && let Ok(built) = job
@@ -881,6 +889,15 @@ impl PreviewState {
         self.align_ease = None;
         self.align_pose = None;
         self.show(key, job);
+    }
+
+    /// Schedule another frame for either an active placement animation or a pending worker.
+    fn request_frame(&self, ctx: &egui::Context) {
+        if self.align_ease.is_some() {
+            ctx.request_repaint();
+        } else if self.busy {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
     }
 
     /// Whether Align's eased move is under way, and the move in the world its bodies are shown at.
@@ -915,6 +932,7 @@ impl PreviewState {
                 self.warning = b.warning;
                 self.sealed = b.sealed;
                 self.hole_past_body = b.hole_past_body;
+                self.boundary_sides = b.boundary_sides;
                 self.applied = b.applied;
                 self.stopped = b.stopped;
                 self.placed = b.placed;
@@ -972,6 +990,7 @@ impl PreviewState {
                 self.warning = None;
                 self.sealed.clear();
                 self.hole_past_body = None;
+                self.boundary_sides = Vec::new();
                 self.applied = None;
                 self.stopped = None;
                 self.placed = None;
@@ -1041,6 +1060,7 @@ impl PreviewState {
             self.refused = None;
             self.warning = None;
             self.hole_past_body = None;
+            self.boundary_sides = Vec::new();
             self.grown = None;
             // A constraint's reply says how free its part is with the inputs it was for: with other
             // picks it would describe the wrong rule, so the dialog falls back to the saved design.
@@ -1220,7 +1240,7 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
     if cmds.is_empty() || as_new_body(cmds).is_some() {
         return None;
     }
-    let renames_an_edit = cmds.len() > 1;
+    let several = cmds.len() > 1;
     let mut setup = cmds.to_vec();
     for (command, params) in &mut setup {
         let (command, params) = if command == "timeline.redefine" {
@@ -1233,6 +1253,9 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
             "solid.extrude" => &["distance", "distance2", "to_offset", "to_offset2"],
             "solid.offset_face" => &["distance"],
             "solid.transform_face" => &["translate", "angle"],
+            // A component moved until contact: a drag shows each stop found while the next is
+            // looked for, and a distance typed over stops the search for the one before.
+            "occurrence.move" => &["translate"],
             // Each size change can show its result while the next computes. A side
             // swap has its own setup, so the previous side's result is discarded.
             "solid.fillet" => &["radius", "radius2", "mid", "distance", "distance2"],
@@ -1269,10 +1292,20 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
             "solid.sphere" => &["radius", "diameter"],
             "solid.torus" => &["major", "minor"],
             "solid.wedge" => &["length", "width", "height", "top_x_min", "top_x_max", "top_z_min", "top_z_max"],
+            // The size pulled at the arrow in the model (#41260).
+            "solid.shell" => &["thickness"],
+            "solid.dome" => &["height"],
+            "solid.bounding_solid" => &["margin"],
+            // The parameter such a pull sets, before the feature that uses it (#41260, #41262).
+            "parameters.change" if several => &["expression"],
             // Edit Feature adds a rename after the redefine when the name changed. The name is
             // part of the setup (another name is another setup), and the values still stream. A
             // rename on its own has nothing to stream.
-            "timeline.rename" if renames_an_edit => &[],
+            "timeline.rename" if several => &[],
+            // The total angle turned, or the spacing slid along the path (#41262), with the quantity
+            // as it was: each pattern shows while the next computes.
+            "solid.pattern.circular" => &["angle"],
+            "solid.pattern.path" => &["spacing", "distance"],
             _ => return None,
         };
         let params = params.as_object_mut()?;
@@ -1339,6 +1372,11 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
     if app.control_joint_drive.active() || !crate::ui_kit::numeric_preview_ready(ctx) {
         return;
     }
+    app.preview.ease_placement = app.dialog.as_ref().is_some_and(|d| {
+        matches!(d.kind, crate::dialogs::Kind::Align { .. })
+            || matches!(&d.kind, crate::dialogs::Kind::Assembly(crate::dialogs_assembly::Asm::Joint(f))
+                if f.animate_placement && f.editing.is_none() && !f.as_built)
+    });
     step_align(app, ctx);
     #[cfg(target_arch = "wasm32")]
     if browser_gear::update(app, ctx) {
@@ -1515,6 +1553,7 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
         if let Some(job) = job {
             app.preview.apply(key, job);
             app.preview.busy = false;
+            app.preview.request_frame(ctx);
             return;
         }
         let mut scratch = if opens_drawing { Session::default() } else { app.session.scratch() };
@@ -1550,9 +1589,8 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
         let view = app.preview.plugin_view.take();
         crate::plugin_menu::preview_drawn(app, *id, view);
     }
-    if app.preview.busy {
-        ctx.request_repaint_after(std::time::Duration::from_millis(16));
-    }
+    // The web's synchronous spawn may have begun easing without a pending worker.
+    app.preview.request_frame(ctx);
     crate::dialogs_frame::settle_pick(app);
 }
 
@@ -1561,7 +1599,7 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
 /// feature puts them. A move too small to see is shown at once. Without an Align open, nothing is
 /// kept.
 fn step_align(app: &mut SolveApp, ctx: &egui::Context) {
-    if !app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Align { .. })) {
+    if !app.preview.ease_placement {
         app.preview.align_ease = None;
         app.preview.align_pose = None;
         return;
@@ -1735,6 +1773,11 @@ fn spawn(pv: &mut PreviewState, key: u64, scratch: Session, cmds: Vec<(String, V
 fn spawn(pv: &mut PreviewState, key: u64, scratch: Session, cmds: Vec<(String, Value)>, colors: Colors, tool: bool, work: PreviewWork) {
     let (revision, certify) = (work.revision, work.certify);
     let outcome = with_revision(compute_candidate(&scratch, &cmds, colors, tool, &work), revision);
+    finish_synchronous_preview(pv, key, outcome, certify);
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+fn finish_synchronous_preview(pv: &mut PreviewState, key: u64, outcome: WorkerResult, certify: bool) {
     if outcome.unretried && !certify {
         pv.certify_retry = Some(key);
     } else {
@@ -1870,34 +1913,20 @@ fn compute_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Wor
     }) {
         return compute_visible(s, cmds, colors, None);
     }
-    // Joints and drives move occurrences: shown on the placed model. A Mirror of bodies in a
-    // design with components placed away from their frames is shown here too, and still says
-    // whether a copy meets its body: without it the dialog never set its operation, and OK set
-    // it unseen (#34433).
-    // The pieces to keep come from the evaluation, which only the whole preview below hands on;
-    // it draws them where the view shows them.
+    // Joints and drives move occurrences: shown on the placed model. For trim pieces use
+    // the whole preview below, which also draws them where the view shows them.
     if !cmds.iter().any(|(command, params)| offers_trim_pieces(command, params))
         && let Some(job) = crate::dialogs_assembly::world_preview(s, cmds, colors)
     {
-        let job = job.map(|mut b| {
-            if let Some(p) = mirror_of(cmds) {
-                b.mirror_meets = s.mirror_meets(p).ok().flatten().map(|meets| (mirror_key(p), meets));
-            }
-            b
-        });
         return WorkerResult::settled(job);
     }
     if let Some(p) = mirror_of(cmds) {
         // The reflected body alone can look like a second pocket where Join actually
         // fills the first. Evaluate the same union as OK and keep it for OK to reuse.
-        let contact = s.mirror_contact(p).ok().flatten();
-        let mut outcome = if p.get("combine").and_then(Value::as_bool) == Some(true) && contact == Some(MirrorContact::Crossing) {
-            compute_whole_outcome(s, cmds, colors, &[])
-        } else {
-            compute_mirror_copies(s, p, colors)
-        };
+        let mirror = mirror_preview(s, p);
+        let mut outcome = if mirror.crossing_join { compute_whole_outcome(s, cmds, colors, &[]) } else { compute_mirror_copies(s, p, colors) };
         if let Ok(b) = &mut outcome.job {
-            b.mirror_meets = contact.map(|c| (mirror_key(p), c != MirrorContact::Apart));
+            b.mirror_meets = mirror.meets;
         }
         return outcome;
     }
@@ -2010,6 +2039,7 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
     // Read from the result, as a timeline edit's reply carries no warning.
     let past: Vec<&str> = features().filter_map(|id| p.model.result(id)?.hole_past_body_note()).collect();
     b.hole_past_body = (!past.is_empty()).then(|| past.join(" "));
+    b.boundary_sides = boundary_sides(&p);
     b.tapered = features()
         .find_map(|id| Some((id, result(id)?.tapered(id)?)))
         .map(|(id, tapers)| {
@@ -2134,7 +2164,14 @@ fn compute_tool_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors) -
         Err(_) => return WorkerResult::settled(Err("the preview failed".to_string())),
     };
     b.bounds = state_bounds(&tool.after);
+    b.boundary_sides = boundary_sides(&tool);
     WorkerResult::settled(Ok(b))
+}
+
+/// How the boundary surfaces the previewed commands make or edit meet the faces beside them.
+fn boundary_sides(p: &solidcraft_engine::Preview) -> Vec<solidcraft_engine::doc::BoundarySide> {
+    let features = p.replies.iter().filter_map(|r| r.get("feature").and_then(Value::as_u64));
+    features.flat_map(|id| p.model.boundary_sides(&p.doc, id).unwrap_or_default()).collect()
 }
 
 fn extrusion_params<'a>(id: &str, params: &'a Value) -> Option<&'a Value> {
@@ -2196,6 +2233,31 @@ fn mirror_of(cmds: &[(String, Value)]) -> Option<&Value> {
     match cmds {
         [(command, p)] if command == "solid.mirror" && p.get("bodies").is_some() => Some(p),
         _ => None,
+    }
+}
+
+struct MirrorPreview {
+    meets: Option<(u64, bool)>,
+    crossing_join: bool,
+}
+
+/// Touching sets Join too (#34433), but only a plane through the body can fill a cut.
+fn mirror_preview(s: &Session, p: &Value) -> MirrorPreview {
+    let contact = s.mirror_contact(p).ok().flatten();
+    MirrorPreview {
+        meets: contact.map(|c| (mirror_key(p), c != MirrorContact::Apart)),
+        crossing_join: p.get("combine").and_then(Value::as_bool) == Some(true) && contact == Some(MirrorContact::Crossing),
+    }
+}
+
+/// The placed scene already ran the exact Join. Pass its result to Mirror cut and OK
+/// without running it again or changing which occurrences the scene shows.
+pub(crate) fn finish_placed_mirror(s: &Session, cmds: &[(String, Value)], preview: solidcraft_engine::Preview, built: &mut Built) {
+    let Some(p) = mirror_of(cmds) else { return };
+    let mirror = mirror_preview(s, p);
+    built.mirror_meets = mirror.meets;
+    if mirror.crossing_join {
+        built.evaluated = Some(Evaluation { cmds: cmds.to_vec(), revision: 0, model: preview.into_evaluated(), trim_pieces: Vec::new() });
     }
 }
 
@@ -2304,6 +2366,7 @@ fn preview_scene(sc: GpuScene) -> Built {
         warning: None,
         sealed: Vec::new(),
         hole_past_body: None,
+        boundary_sides: Vec::new(),
         bounds: Aabb3::EMPTY,
         applied: None,
         tapered: Vec::new(),
@@ -2608,6 +2671,12 @@ pub fn build(before: &ModelState, after: &ModelState, c: Colors) -> Built {
 /// in their own colours and see-through where they are ([`new_body_looks`]).
 pub(crate) fn build_plugin_run(p: &solidcraft_engine::Preview, c: Colors) -> Built {
     build_as(&p.before, &p.after, c, None, &new_body_looks(p))
+}
+
+/// [`build`], with the body `lit` in the selected colour: the part of a moved component that
+/// limits the move, beside the body that stops it, which the view lights where it stands.
+pub(crate) fn build_lit(before: &ModelState, after: &ModelState, c: Colors, lit: &str) -> Built {
+    build_as(before, after, c, None, &HashMap::from([(lit.to_string(), c.selected)]))
 }
 
 /// [`build`], or as a combine shows its result: in the selected colour (with any piece a cut or
@@ -2949,6 +3018,7 @@ fn build_scene(
         warning: None,
         sealed: Vec::new(),
         hole_past_body: None,
+        boundary_sides: Vec::new(),
         bounds: Aabb3::EMPTY,
         applied: None,
         tapered: Vec::new(),
@@ -3256,18 +3326,9 @@ impl SurfaceIndex {
         cell.iter().filter_map(|i| self.tris.get(*i as usize)).any(|[a, b, c]| {
             #[cfg(test)]
             TRIANGLES_MEASURED.with(|n| n.set(n.get() + 1));
-            point_triangle_dist(p, *a, *b, *c) < self.tol
+            cad_geom::simplify::closest_on_triangle(p, *a, *b, *c).dist(p) < self.tol
         })
     }
-}
-
-pub fn point_triangle_dist(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> f64 {
-    let n = (b - a).cross(c - a);
-    let Some(nn) = n.normalized() else { return f64::INFINITY };
-    let h = (p - a).dot(nn);
-    let q = p - nn * h;
-    let inside = [(a, b), (b, c), (c, a)].iter().all(|(u, v)| (*v - *u).cross(q - *u).dot(n) >= -1e-12);
-    if inside { h.abs() } else { [(a, b), (b, c), (c, a)].iter().map(|(u, v)| p.dist_to_segment(*u, *v)).fold(f64::INFINITY, f64::min) }
 }
 
 /// The same computed sketch preview is drawn over both native GPU and CPU viewports.
@@ -3547,6 +3608,30 @@ mod tests {
     }
 
     #[test]
+    fn synchronous_placement_preview_requests_first_animation_repaint() {
+        let ctx = egui::Context::default();
+        for _ in 0..8 {
+            let _ = ctx.run_ui(Default::default(), |_| {});
+            if !ctx.has_requested_repaint() {
+                break;
+            }
+        }
+        assert!(!ctx.has_requested_repaint());
+        let mut pv = PreviewState { ease_placement: true, ..Default::default() };
+        let mut result = pose();
+        let mut motion = solidcraft_engine::doc::IDENTITY;
+        motion[3][0] = 10.0;
+        result.align_motion = Some(motion);
+        // The web's synchronous spawn applies its result without starting a worker.
+        finish_synchronous_preview(&mut pv, 1, WorkerResult::settled(Ok(result)), false);
+        assert!(pv.align_ease.is_some());
+        assert!(!pv.busy && pv.running.is_none());
+        // This is the same final scheduler reached after synchronous spawn in update().
+        pv.request_frame(&ctx);
+        assert!(ctx.has_requested_repaint());
+    }
+
+    #[test]
     fn align_frame_match_does_not_relabel_an_old_animation_when_picks_change() {
         use crate::dialogs_align::frames::preview_picks;
         let mut h = crate::scenario::Harness::new();
@@ -3729,6 +3814,7 @@ mod tests {
             warning: None,
             sealed: Vec::new(),
             hole_past_body: None,
+            boundary_sides: Vec::new(),
             bounds: Aabb3::EMPTY,
             applied: None,
             tapered: Vec::new(),
@@ -4981,7 +5067,7 @@ mod tests {
     fn brute_force_on_surface(m: &Mesh, p: Vec3) -> bool {
         let bb = m.bounds();
         let tol = (bb.diagonal() * 2e-3).max(1e-4);
-        m.triangles.iter().filter_map(|t| m.tri(t)).any(|[a, b, c]| point_triangle_dist(p, a, b, c) < tol)
+        m.triangles.iter().filter_map(|t| m.tri(t)).any(|[a, b, c]| cad_geom::simplify::closest_on_triangle(p, a, b, c).dist(p) < tol)
     }
 
     /// A flat sheet of `n × n` squares, two triangles and one face each, lifted by `z`.
