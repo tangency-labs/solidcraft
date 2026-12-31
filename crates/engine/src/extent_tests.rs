@@ -3009,13 +3009,87 @@ fn revolve_to_a_plane_refuses_each_option_it_would_ignore() {
     assert_eq!(s.doc.to_json(), before);
 }
 
-/// A plane deleted from under its revolve is reported as deleted, not as an id.
+/// A plane deleted from under its revolve is reported as deleted, by the name it had, not as an id.
 #[test]
 fn a_deleted_revolve_plane_is_reported_by_what_it_was_not_by_id() {
     let (mut s, _) = revolve_with_stop();
     let deleted = run(&mut s, "timeline.delete", json!({"feature": "Stop"}));
     let error = deleted["failing"][0]["error"].as_str().unwrap_or_default().to_string();
-    assert_eq!(error, "revolve to plane: the plane it turns to was deleted; pick another plane", "{deleted}");
+    assert_eq!(error, "the construction plane `Stop` was deleted; pick another plane", "{deleted}");
+}
+
+/// The 20 x 10 rectangle `Base` on XY, extruded To the construction point `End` at z = 25: a
+/// block of 20 x 10 x 25 = 5000 mm³.
+fn post_to_end() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "construct.point.vertex", json!({"point": {"type": "point", "p": [50, 50, 25]}, "name": "End"}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Base", "to": {"construct_point": "End"}, "body_name": "Post", "name": "Post1"}));
+    let volume = body(&mut s, "Post")["volume_mm3"].as_f64().unwrap_or_default();
+    assert!((volume - 5000.0).abs() < 5000.0 * EXACT, "{volume}");
+    s
+}
+
+/// #44700: the construction point an extrude ends on, deleted, is named in the extrude's error,
+/// which asks for another point. Before, the error gave the point's id and asked for the point to
+/// come earlier in the timeline, which can't be done once it is gone. The same point moved after
+/// the extrude is still refused as one that must come first.
+#[test]
+fn a_deleted_to_point_is_named_and_one_moved_later_must_come_first() {
+    let mut s = post_to_end();
+    let deleted = run(&mut s, "timeline.delete", json!({"feature": "End"}));
+    assert_eq!(deleted["failing"], json!([{"feature": "Post1", "error": "the construction point `End` was deleted; pick another point"}]));
+    let mut s = post_to_end();
+    let moved = run(&mut s, "timeline.reorder", json!({"feature": "End", "position": 2, "allow_errors": true}));
+    assert_eq!(moved["broken"], json!([{"feature": "Post1", "error": "`End` must come before the feature that uses it in the timeline"}]));
+}
+
+/// #44700: each To / From Object reference that was deleted is named as deleted, as the To point
+/// above is: a plane an extrude starts from, a point a hole or a revolve ends at, and the sketch
+/// of a point an extrude ends at. Each feature that uses it is called `User`.
+#[test]
+fn each_deleted_to_or_from_object_is_named_as_deleted() {
+    fn base(s: &mut Session) {
+        run(s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}));
+        run(s, "sketch.finish", json!({}));
+    }
+    fn from_plane(s: &mut Session) {
+        base(s);
+        run(s, "construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "Start"}));
+        run(s, "solid.extrude", json!({"sketch": "Base", "distance": 10, "from": {"plane": "Start"}, "name": "User"}));
+    }
+    fn hole_to_point(s: &mut Session) {
+        run(s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
+        run(s, "construct.point.vertex", json!({"point": {"type": "point", "p": [5, 5, 8]}, "name": "Floor"}));
+        run(s, "solid.hole", json!({"position": [20, 15, 20], "diameter": 4, "to": {"construct_point": "Floor"}, "name": "User"}));
+    }
+    fn revolve_to_point(s: &mut Session) {
+        run(s, "construct.point.vertex", json!({"point": {"type": "point", "p": [0, 8, 2]}, "name": "Stop"}));
+        revolve_stop_profile(s);
+        run(s, "solid.revolve", json!({"sketch": "R", "axis": "Z", "operation": "new", "to": {"construct_point": "Stop"}, "name": "User"}));
+    }
+    fn to_sketch_point(s: &mut Session) {
+        base(s);
+        run(s, "sketch.create", json!({"plane": "XZ", "name": "Side"}));
+        run(s, "sketch.point", json!({"point": [50, 25]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"sketch": "Base", "to": {"sketch": "Side", "point": "p1"}, "name": "User"}));
+    }
+    let cases: [(fn(&mut Session), &str, &str); 4] = [
+        (from_plane, "Start", "the construction plane `Start` was deleted; pick another plane"),
+        (hole_to_point, "Floor", "the construction point `Floor` was deleted; pick another point"),
+        (revolve_to_point, "Stop", "the construction point `Stop` was deleted; pick another point"),
+        (to_sketch_point, "Side", "the sketch `Side` was deleted; pick another point"),
+    ];
+    for (make, gone, want) in cases {
+        let mut s = Session::default();
+        make(&mut s);
+        let deleted = run(&mut s, "timeline.delete", json!({"feature": gone}));
+        assert_eq!(deleted["failing"], json!([{"feature": "User", "error": want}]), "{gone}");
+    }
 }
 
 /// #23612: a cut up to a face it splits, patterned about the axis, with the To pick inside the

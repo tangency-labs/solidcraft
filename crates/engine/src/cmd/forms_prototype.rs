@@ -10,7 +10,11 @@ use solidcraft_geom::prelude::*;
 
 mod blend;
 #[cfg(test)]
+mod bridge_edges_tests;
+#[cfg(test)]
 mod cage_check_tests;
+#[cfg(test)]
+mod corner_tests;
 mod edit_curve;
 #[cfg(test)]
 mod edit_curve_tests;
@@ -19,10 +23,13 @@ mod extrude;
 mod freeze_tests;
 #[cfg(test)]
 mod interpolate_tests;
+mod merge_edge;
 mod pipe;
 mod pull;
 mod refined_weld;
 mod revolve;
+#[cfg(test)]
+mod spin_tests;
 mod weld_references;
 
 const CREATE: TypedContract<params::Create> = TypedContract::new();
@@ -54,6 +61,7 @@ const EXTRUDE_DRAG: TypedContract<params::ExtrudeDrag> = TypedContract::new();
 const TRANSFORM: TypedContract<params::Transform> = TypedContract::new();
 const UNWELD: TypedContract<params::Unweld> = TypedContract::new();
 const WELD: TypedContract<params::Weld> = TypedContract::new();
+const MERGE_EDGE: TypedContract<params::MergeEdge> = TypedContract::new();
 const REFINED_WELD: TypedContract<params::RefinedWeld> = TypedContract::new();
 const REMOVE_REFINED_WELD: TypedContract<params::RemoveRefinedWeld> = TypedContract::new();
 const MATCH: TypedContract<params::Match> = TypedContract::new();
@@ -101,7 +109,10 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("edges: one separating interior seam; separate?: true; name?. Refined Unweld retains both source hierarchies and requires separate Forms. Base cages may stay in one disjoint Form. With symmetry on, two separate Forms that each still have it keep it; any other cut turns it off and replies symmetry_off: true. Finish publishes both pieces; Cancel restores the source."),
     CommandSpec::new("form.prototype.weld","Weld Forms",crate::checked!("form.prototype.weld",weld)).icon("edit")
         .noundo().doc_only().contract(&WELD).output(output_schema_for::<params::Reply>)
-        .params("other: {kind:draft,part} or {kind:feature,feature}; first_edge?, second_edge?: one free edge of each of two equal openings; within?: mm, instead of the edges. Openings: identify equal free openings, opposite winding, midpoint controls, maximum sharpness. Within: every rim point of the other Form at most that far from a rim point of this Form joins it, chains of such points as one, at their centroid; refused when nothing is that close, when two points of one face would join or one would land where another point of one of its faces lies, or when the result is not a valid cage. The reply's weld: {points, into} tells what joined. Symmetry stays on when the joined cage has it; otherwise it goes off and the reply has symmetry_off: true. The second object is consumed only on Finish; Cancel and undo restore it."),
+        .params("other: {kind:draft,part} or {kind:feature,feature}; first_edge?, second_edge?: one free edge of each of two equal openings; within?: mm, instead of the edges. Openings: identify equal free openings, opposite winding, midpoint controls, maximum sharpness; a Form with a matched opening is taken only at that opening, and its match goes with it. A saved Form is taken as it is shown now, with second_edge in the point numbers of its saved cage; a Form Surface is refused. Within: every rim point of the other Form at most that far from a rim point of this Form joins it, chains of such points as one, at their centroid; refused when nothing is that close, when two points of one face would join or one would land where another point of one of its faces lies, or when the result is not a valid cage. The reply's weld: {points, into} tells what joined. Symmetry stays on when the joined cage has it; otherwise it goes off and the reply has symmetry_off: true. The second object is consumed only on Finish; Cancel and undo restore it."),
+    CommandSpec::new("form.prototype.merge_edge","Merge Form Edges",crate::checked!("form.prototype.merge_edge",merge_edge::merge_edge)).icon("edit")
+        .noundo().doc_only().contract(&MERGE_EDGE).output(output_schema_for::<params::Reply>)
+        .params("first: the open edges [[a,b],...] of one rim, a whole opening or a stretch of one; second?: the open edges of the other rim, as many; other?: {kind:draft,part} or {kind:feature,feature}, another Form whose rim is merged, with second in its point numbers or left out to take the nearest stretch of its openings; keep?: middle|first|second, where the merged points go (middle). The points pair one to one along the rims; each pair becomes one point that takes the place of the first rim's point in the numbering, the points after a dropped one move up, and a pair of creases keeps the larger sharpness. Rims of separate pieces may pair either way round; the piece of the second rim is turned over when its faces look the other way. With other, all of that Form joins this one and is consumed only on Finish; Cancel and undo restore it. A saved Form is taken as it is shown now, with second in the point numbers of its saved cage; one with a matched opening is taken only when the merge closes all of it, and its match goes with it; a Form Surface is refused. On one Form, with symmetry on, the copies of the two rims merge too; with other, the joined cage must keep the symmetry. Base cages only. A refusal names points by their numbers before the merge, a merged pair by its point on the first rim. The reply's merge_edge gives merged (pairs), gap (largest distance between the two points of a pair, mm), flipped, second and copies. One undoable edit."),
     CommandSpec::new("form.refined_weld", "Weld Refined Forms", crate::checked!("form.refined_weld",refined_weld::author)).icon("edit")
         .doc_only().contract(&REFINED_WELD).output(output_schema_for::<crate::schema::features::FeatureResult>)
         .params("features: two saved independent Form feature IDs; edges?: one directed free logical edge per Form, omit to align the only two openings; name?. Adds one qualified seam retaining both editable sources."),
@@ -142,7 +153,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("face: active logical ID; axis?: 0 (split U) or 1 (split V). Insert a local dyadic seam without changing the limit surface."),
     CommandSpec::new("form.prototype.insert_points", "Insert Form Points", crate::checked!("form.prototype.insert_points", insert_points)).icon("edit")
         .noundo().doc_only().contract(&INSERT_POINTS).output(output_schema_for::<params::Reply>)
-        .params("points: [{edge:[a,b],fraction:0..1}], ordered chain on opposite logical face sides. Fractions start at the lower vertex ID on exact fitted CAD source curves, not arc length. tolerance?: active/saved Finish tolerance (0.01 mm). With mirror symmetry the mirrored chain is inserted too; where both chains cut one edge the point goes midway between the two positions, on an edge across the mirror plane to its middle. One undoable topology edit."),
+        .params("points: [{edge:[a,b],fraction:0..1}], ordered chain of edges, each on one logical face with the edge before it. Between opposite sides the chain splits the face in two by local refinement. A chain that also turns corners, to the edge beside, splits the cage of an unrefined Form instead: a corner makes three faces with a new point inside, the surface moves slightly, and the chain has to run from open border to open border or close into a loop. Fractions start at the lower vertex ID on exact fitted CAD source curves, not arc length; for a chain with a corner they are shares of the cage edges. tolerance?: active/saved Finish tolerance (0.01 mm). With mirror symmetry the mirrored chain is inserted too; where both chains cut one edge the point goes midway between the two positions, on an edge across the mirror plane to its middle. One undoable topology edit."),
     CommandSpec::new("form.prototype.extrude_drag", "Extrude Form by Dragging", crate::checked!("form.prototype.extrude_drag", extrude_drag)).icon("edit")
         .noundo().doc_only().contract(&EXTRUDE_DRAG).output(output_schema_for::<params::Reply>)
         .params("faces? or boundary edges?; displacement:[x,y,z] mm; checkpoint?:true; surface?:false. Surface mode targets the original evaluated cap points plus displacement; the default moves raw cap controls. Later gesture frames use false and displacement from the original source. One undo step."),
@@ -178,7 +189,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("dimensions?: [x,y,z] mm; segments?: [x,y,z]; radii?: [major,minor] or [outer,inner]; path?: [[x,y,z]] mm. Dimension changes preserve sculpted controls and target exact local CAD extents; tolerance?: fitting/qualification mm (Finish tolerance by default). Topology changes currently require an unedited primitive."),
     CommandSpec::new("form.prototype.topology", "Edit Form Topology", crate::checked!("form.prototype.topology", topology)).icon("edit")
         .noundo().doc_only().contract(&TOPOLOGY).output(output_schema_for::<params::Reply>)
-        .params("tool: extrude_faces|extrude_edges|delete_faces|delete_edges|add_face|dissolve|erase_and_fill|fill_hole|bridge|weld|unweld|thicken|subdivide|crease|uncrease; faces?, edges?, vertices?, displacement?, distance?. Crease uses distance as sharpness 0..10. Delete Edges takes edges and vertices: the faces beside each deleted edge merge, the edges between selected vertices go too, and a point left with two edges is removed; every changed face must end with four sides. On a refined Form without dissolved seams it takes only seams that refinement or Insert Edge added inside a face, not edges of the base cage or between extruded faces; the merged faces must make one rectangle, the surface keeps its shape, and a selected point must be left a corner of no face. Add Face takes vertices only: 3 or 4 existing points in order around the new face, on a base cage. The face must share an edge with the Form and runs the way its neighbours do; it may not have its points on one line, give an edge a third face, lie on or fold back over an existing face, or touch the Form only at a point. With symmetry its mirror image or turned copies are added too. Bridge takes free edges of two openings, or one vertex on each, segments?: 1..64 rows of faces (1), offset?: whole points by which the pairing is turned (0) and blend?: 0..1, how far the rings between the rows follow the faces' direction at both openings (1; 0 is straight); the openings may differ in point count when both counts are even or both odd. Refined Fill accepts fill_mode: automatic|single|new_cap. Delete a derived cap by its sole face ID. Refined Fill, Erase and Fill and cap deletion accept tolerance? in mm. Weld joins the picked vertices into one; with within?: mm on a base cage it joins every two points on open rims at most that far apart instead (only the picked vertices when there are any), chains of such points as one, at their centroid, never a point inside the surface nor two points of one face; refused when nothing is that close, when a point would land where another point of one of its faces lies, or when the result is not a valid cage, and the reply's weld: {points, into} tells what joined. Weld with within needs symmetry off. With symmetry on, bridge and weld (points of a base cage) take the copies of their picks along: two boundaries on one side of the mirror plane are bridged with their mirror images, a boundary and its mirror image point to partner, and two boundaries that are their own copies with the shortest symmetric bridge; the copies get the rings at the mirrored or turned places, and an offset that leaves a bridge between boundaries that are their own or each other's copies without the symmetry is refused with the offsets that keep it; welded points that meet their own copies become one point on the plane or axis. Picks on both sides of the mirror plane that are not partners are refused. Atomic validated topology edit."),
+        .params("tool: extrude_faces|extrude_edges|delete_faces|delete_edges|add_face|dissolve|erase_and_fill|fill_hole|bridge|weld|unweld|thicken|spin_edge|subdivide|crease|uncrease; faces?, edges?, vertices?, displacement?, distance?. Crease uses distance as sharpness 0..10. Delete Edges takes edges and vertices: the faces beside each deleted edge merge, the edges between selected vertices go too, and a point left with two edges is removed; every changed face must end with four sides. On a refined Form without dissolved seams it takes only seams that refinement or Insert Edge added inside a face, not edges of the base cage or between extruded faces; the merged faces must make one rectangle, the surface keeps its shape, and a selected point must be left a corner of no face. Spin Edge takes edges between two four-sided faces of a base cage: each turns to the next pair of their six corners, anticlockwise as seen from outside, and its mirror image turns the other way; no point moves, points keep their numbers, three turns bring an edge and its two faces back, and the reply's spun_edges tells where the edges went, in their order. Refused are two edges of one face in one call (copies included), an edge on the open border, one that is its own mirror image, and one that would leave a point inside the Form with two edges. Add Face takes vertices only: 3 or 4 existing points in order around the new face, on a base cage. The face must share an edge with the Form and runs the way its neighbours do; it may not have its points on one line, give an edge a third face, lie on or fold back over an existing face, or touch the Form only at a point. With symmetry its mirror image or turned copies are added too. Bridge takes free edges of two openings, or one vertex on each, segments?: 1..64 rows of faces (1), offset?: whole points by which the pairing is turned (0) and blend?: 0..1, how far the rings between the rows follow the faces' direction at both openings (1; 0 is straight); the openings may differ in point count when both counts are even or both odd. With picked: true a bridge of a base cage joins only the picked free edges, two separate runs of them on one opening or on two, and takes no offset: how the faces run gives the pairing. Refined Fill accepts fill_mode: automatic|single|new_cap. Delete a derived cap by its sole face ID. Refined Fill, Erase and Fill and cap deletion accept tolerance? in mm. Weld joins the picked vertices into one; with within?: mm on a base cage it joins every two points on open rims at most that far apart instead (only the picked vertices when there are any), chains of such points as one, at their centroid, never a point inside the surface nor two points of one face; refused when nothing is that close, when a point would land where another point of one of its faces lies, or when the result is not a valid cage, and the reply's weld: {points, into} tells what joined. Weld with within needs symmetry off. With symmetry on, bridge and weld (points of a base cage) take the copies of their picks along: two boundaries on one side of the mirror plane are bridged with their mirror images, a boundary and its mirror image point to partner, and two boundaries that are their own copies with the shortest symmetric bridge; the copies get the rings at the mirrored or turned places, and an offset that leaves a bridge between boundaries that are their own or each other's copies without the symmetry is refused with the offsets that keep it; welded points that meet their own copies become one point on the plane or axis. Picks on both sides of the mirror plane that are not partners are refused. Atomic validated topology edit."),
     CommandSpec::new("form.prototype.commit","Finish Form",crate::checked!("form.prototype.commit",commit)).icon("finish").contract(&COMMIT).output(output_schema_for::<Value>)
         .params("tolerance?: mm (default: the staged Finish tolerance, else the saved one, else 0.05 mm as the app uses); operation?: new|join|cut|intersect|new_component; new_component?: true makes the Form in its own component, false takes an edited one out of it; component_name?; targets?: body names; name?. Uses staged Finish options when omitted. Fit and sew CAD patches and save the editable Form feature."),
     CommandSpec::new("form.prototype.validate", "Check Form CAD", crate::checked!("form.prototype.validate", validate)).icon("inspect")
@@ -320,6 +331,7 @@ fn tool_preview(s: &mut Session, p: &Value) -> Result<Value> {
         ("make_circular", args.make_circular.is_some(), make_circular),
         ("unweld", args.unweld.is_some(), unweld),
         ("weld", args.weld.is_some(), weld),
+        ("merge_edge", args.merge_edge.is_some(), merge_edge::merge_edge),
     ];
     let mut chosen = operations.iter().copied().filter(|(_, present, _)| *present);
     let Some((key, _, handler)) = chosen.next() else {
@@ -340,9 +352,9 @@ fn tool_preview(s: &mut Session, p: &Value) -> Result<Value> {
     next.symmetry_off = told["symmetry_off"] == true;
     let mut reply = next.inspect();
     // What Pull found (points that stay, the offset kept or not) is part of its preview too, and so
-    // are what Interpolate did, what a Weld within a distance joins and that Weld or Unweld turned
-    // symmetry off.
-    for key in ["pull", "interpolate", "weld", "symmetry_off"] {
+    // are what Interpolate did, what Merge Edge paired, what a Weld within a distance joins and that
+    // Weld or Unweld turned symmetry off.
+    for key in ["pull", "interpolate", "merge_edge", "weld", "symmetry_off"] {
         if let Some(value) = told.get(key) {
             reply[key] = value.clone();
         }
@@ -1171,6 +1183,9 @@ fn topology(s: &mut Session, p: &Value) -> Result<Value> {
     if new_cap && args.tool != "fill_hole" {
         return Err(EngineError::Other("New cap is a Fill Hole mode".into()));
     }
+    if args.picked && args.tool != "bridge" {
+        return Err(crate::params::bad("form.prototype.topology", "`picked` joins only the picked edges in a Bridge; only the bridge tool takes it"));
+    }
     if matches!(args.tool.as_str(), "extrude_faces" | "extrude_edges") && form(s)?.matching.is_some() {
         let state = match_state(s)?;
         let form = form(s)?;
@@ -1233,6 +1248,20 @@ fn topology(s: &mut Session, p: &Value) -> Result<Value> {
         // A new face keeps every point and its number, frozen points too.
         form.replace_cage(cage, None)?;
         return Ok(form.inspect());
+    }
+    if args.tool == "spin_edge" {
+        if form.hierarchy.is_some() {
+            return Err(EngineError::Other("Spin Edge requires a base cage without local refinement or dissolved seams".into()));
+        }
+        if !args.faces.is_empty() || !args.vertices.is_empty() {
+            return Err(EngineError::Other("Spin Edge takes only edges".into()));
+        }
+        // A mirror image turns the other way, so the edges are not mirrored here as the other tools' are.
+        let (cage, spun) = form.cage.spin_edges(&args.edges, form.symmetry.as_ref()).map_err(|e| EngineError::Other(e.to_string()))?;
+        form.replace_cage(cage, None)?;
+        let mut reply = form.inspect();
+        reply["spun_edges"] = json!(spun);
+        return Ok(reply);
     }
     if refined_collapse {
         let [first, second] = args.vertices.as_slice() else {
@@ -1301,7 +1330,22 @@ fn topology(s: &mut Session, p: &Value) -> Result<Value> {
         if !(0.0..=1.0).contains(&args.blend) {
             return Err(crate::params::bad("form.prototype.topology", format!("`blend` must be a number from 0 to 1, not {}", args.blend)));
         }
-        form.bridge_boundaries(&args.edges, &args.vertices, BridgeOptions { segments: args.segments, offset: args.offset, blend: args.blend })?;
+        let options = BridgeOptions { segments: args.segments, offset: args.offset, blend: args.blend };
+        if args.picked {
+            if form.hierarchy.is_some() {
+                return Err(EngineError::Other(
+                    "a bridge between picked edges requires a base cage without local refinement or dissolved seams".into(),
+                ));
+            }
+            if !args.vertices.is_empty() || !args.faces.is_empty() {
+                return Err(EngineError::Other("a bridge between picked edges takes only edges".into()));
+            }
+            let cage = form.cage.bridge_edges(&args.edges, options, form.symmetry.as_ref()).map_err(|e| EngineError::Other(e.to_string()))?;
+            // The new faces and points come last, so every point keeps its number.
+            form.replace_cage(cage, None)?;
+            return Ok(form.inspect());
+        }
+        form.bridge_boundaries(&args.edges, &args.vertices, options)?;
         return Ok(form.inspect());
     }
     // Weld within a distance has no symmetric version: it goes on to the refusal below.
@@ -1428,7 +1472,7 @@ fn topology(s: &mut Session, p: &Value) -> Result<Value> {
             let asked: String = args.tool.chars().take(40).collect();
             return Err(crate::params::bad(
                 "form.prototype.topology",
-                format!("`tool` `{asked}` is not one of extrude_faces, extrude_edges, delete_faces, delete_edges, add_face, dissolve, erase_and_fill, fill_hole, bridge, weld, unweld, thicken, subdivide, crease or uncrease"),
+                format!("`tool` `{asked}` is not one of extrude_faces, extrude_edges, delete_faces, delete_edges, add_face, dissolve, erase_and_fill, fill_hole, bridge, weld, unweld, thicken, spin_edge, subdivide, crease or uncrease"),
             ));
         }
     }
@@ -1675,13 +1719,98 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
 fn set_surface(s: &mut Session, p: &Value) -> Result<Value> {
     set_targets(s, p, crate::forms_prototype::FormTargetSpace::Surface)
 }
-fn standalone(s: &Session) -> Result<()> {
+/// Refuse, with `refusal`, a Form that is edited as a cut or a join of another body: tools that
+/// stage other Forms need a Form of its own.
+fn standalone(s: &Session, refusal: &str) -> Result<()> {
     let f = s.forms_prototype.as_ref().ok_or_else(|| EngineError::Other("no Form is being edited".into()))?;
     if let Some(id) = f.editing_feature
         && let Some(feature) = s.doc.feature(id)
         && !matches!(feature.kind, crate::doc::FeatureKind::Form { operation: crate::doc::Operation::NewBody, .. })
     {
-        return Err(EngineError::Other("Weld and Unweld require standalone Forms".into()));
+        return Err(EngineError::Other(refusal.into()));
+    }
+    Ok(())
+}
+/// The other Form of a Weld or a Merge Edge: a staged part, or a saved standalone Form feature
+/// as it is shown now, which comes with the feature as it is saved, to restore on Cancel.
+/// `purpose` ends the refusal of a Form that cannot be taken ("to weld").
+///
+/// The record of a saved Form keeps the cage of its last Finish. A Form that follows a path or a
+/// profile, or that has an opening matched to a support, is shown as its source is now, so its
+/// cage is rebuilt here as the timeline rebuilds it: from the model before the feature, in the
+/// frame of its component. The edges of the other Form are named by the numbers of the saved cage
+/// and read against the rebuilt one. The two agree, because no generated Form with an open rim
+/// changes its faces with its source: an extrusion with open ends has its segments by its layers
+/// of faces whatever its profile, a pipe is closed at every free end, and a match moves
+/// points and sharpens edges but keeps the faces.
+///
+/// A Form Surface is refused: it reshapes a face of its support and makes no body of its own, so
+/// Finish would have no body to replace with the joined one. A Form with a matched opening is
+/// taken when the join closes that opening, which only the join can tell: `weld_definition` and
+/// `merge_edge_with` refuse it when the match would be gone with its opening still open.
+fn other_form(
+    s: &Session,
+    other: params::FormObject,
+    purpose: &str,
+) -> Result<(crate::doc::forms::Definition, Option<std::sync::Arc<crate::doc::Feature>>)> {
+    fn unbuilt(why: impl std::fmt::Display) -> EngineError {
+        EngineError::Other(format!("the other Form cannot be rebuilt from its source: {why}"))
+    }
+    let current = s.forms_prototype.as_ref().ok_or_else(|| EngineError::Other("no Form is being edited".into()))?;
+    let takeable = |definition: &crate::doc::forms::Definition| {
+        if definition.profile.is_some() {
+            return Err(EngineError::Other(format!(
+                "the other Form is a Form Surface, which reshapes a face of its support and has no body of its own; select a standalone Form {purpose}"
+            )));
+        }
+        Ok(())
+    };
+    match other {
+        params::FormObject::Draft { part } => {
+            let p = current.parts.get(&part).ok_or_else(|| EngineError::Other("no such staged Form".into()))?;
+            takeable(&p.definition)?;
+            Ok((p.definition.as_ref().clone(), None))
+        }
+        params::FormObject::Feature { feature } => {
+            if current.editing_feature == Some(feature) || current.consumes(feature) || current.consumed.len() >= 16 {
+                return Err(EngineError::Other(format!("select a different available Form {purpose}")));
+            }
+            let saved = s.doc.feature(feature).cloned().ok_or_else(|| EngineError::Other("no such Form feature".into()))?;
+            let crate::doc::FeatureKind::Form { definition, tolerance, operation: crate::doc::Operation::NewBody, .. } = &saved.kind else {
+                return Err(EngineError::Other("select another standalone Form feature".into()));
+            };
+            takeable(definition)?;
+            let mut definition = definition.as_ref().clone();
+            if definition.matching.is_some() || definition.pipe.as_ref().is_some_and(|pipe| pipe.follow_path) {
+                let before = s.model.state_before(feature);
+                let state = crate::doc::state_in_frame(&s.doc, &before, saved.component).map_err(unbuilt)?;
+                if let Some(pipe) = &definition.pipe {
+                    let model = crate::doc::forms::SourceModel::new(&s.doc, saved.component, &state, &before);
+                    definition.cage = pipe.recompute(&definition.cage, &model).map_err(unbuilt)?;
+                }
+                if let Some(matching) = &definition.matching {
+                    let tolerance = crate::forms_prototype::finish_tolerance(s, tolerance)?;
+                    definition = matching.recompute(&definition, &state, tolerance).map_err(unbuilt)?.0;
+                }
+            }
+            definition.placement = crate::doc::forms::Placement::from_matrix(&crate::doc::mat_mul(
+                &s.doc.component_transform(saved.component),
+                &definition.placement.matrix(),
+            ))?;
+            Ok((definition, Some(std::sync::Arc::new(saved))))
+        }
+    }
+}
+/// Take the other Form out of what Finish publishes: its cage is part of the edited Form now.
+fn consume(f: &mut crate::forms_prototype::Form, other: params::FormObject, saved: Option<std::sync::Arc<crate::doc::Feature>>) -> Result<()> {
+    match other {
+        params::FormObject::Draft { part } => {
+            f.parts.remove(&part);
+        }
+        params::FormObject::Feature { feature } => {
+            let saved = saved.ok_or_else(|| EngineError::Other("missing original welded Form".into()))?;
+            f.consumed.insert(feature, saved);
+        }
     }
     Ok(())
 }
@@ -1695,7 +1824,7 @@ fn told_symmetry(f: &crate::forms_prototype::Form, symmetric: bool) -> Value {
 }
 fn unweld(s: &mut Session, p: &Value) -> Result<Value> {
     keeps_net(s)?;
-    standalone(s)?;
+    standalone(s, "Weld and Unweld require standalone Forms")?;
     let args: params::Unweld = parse(p)?;
     let current = s.forms_prototype.as_ref().ok_or_else(|| EngineError::Other("no Form is being edited".into()))?;
     if current.editing_feature.is_some_and(|id| refined_weld::attached(&s.doc, id)) {
@@ -1709,30 +1838,9 @@ fn unweld(s: &mut Session, p: &Value) -> Result<Value> {
 }
 fn weld(s: &mut Session, p: &Value) -> Result<Value> {
     keeps_net(s)?;
-    standalone(s)?;
+    standalone(s, "Weld and Unweld require standalone Forms")?;
     let args: params::Weld = parse(p)?;
-    let current = s.forms_prototype.as_ref().ok_or_else(|| EngineError::Other("no Form is being edited".into()))?;
-    let (other, saved) = match args.other {
-        params::FormObject::Draft { part } => {
-            let p = current.parts.get(&part).ok_or_else(|| EngineError::Other("no such staged Form".into()))?;
-            (p.definition.as_ref().clone(), None)
-        }
-        params::FormObject::Feature { feature } => {
-            if current.editing_feature == Some(feature) || current.consumes(feature) || current.consumed.len() >= 16 {
-                return Err(EngineError::Other("select a different available Form to weld".into()));
-            }
-            let saved = s.doc.feature(feature).cloned().ok_or_else(|| EngineError::Other("no such Form feature".into()))?;
-            let crate::doc::FeatureKind::Form { definition, operation: crate::doc::Operation::NewBody, .. } = &saved.kind else {
-                return Err(EngineError::Other("select another standalone Form feature".into()));
-            };
-            let mut definition = definition.as_ref().clone();
-            definition.placement = crate::doc::forms::Placement::from_matrix(&crate::doc::mat_mul(
-                &s.doc.component_transform(saved.component),
-                &definition.placement.matrix(),
-            ))?;
-            (definition, Some(std::sync::Arc::new(saved)))
-        }
-    };
+    let (other, saved) = other_form(s, args.other, "to weld")?;
     let f = form(s)?;
     let symmetric = f.symmetry.is_some();
     let count = match (args.within, args.first_edge, args.second_edge) {
@@ -1748,15 +1856,7 @@ fn weld(s: &mut Session, p: &Value) -> Result<Value> {
             ));
         }
     };
-    match args.other {
-        params::FormObject::Draft { part } => {
-            f.parts.remove(&part);
-        }
-        params::FormObject::Feature { feature } => {
-            let saved = saved.ok_or_else(|| EngineError::Other("missing original welded Form".into()))?;
-            f.consumed.insert(feature, saved);
-        }
-    }
+    consume(f, args.other, saved)?;
     let reply = told_symmetry(f, symmetric);
     Ok(match count {
         Some(count) => welded(reply, count),
@@ -2514,6 +2614,31 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         let _ = std::fs::remove_file(solidcraft_io::backup_path(&path));
     }
+    /// A design holds the name of the .blend a Form came from, not the folders it was in (#44796),
+    /// and one saved with the whole path loses it when it is opened.
+    #[test]
+    fn a_design_keeps_the_name_of_an_imported_blend_but_not_its_folder() {
+        let folder = std::env::temp_dir().join(format!("solidcraft-blend-private-folder-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let source = folder.join("cage.blend");
+        let cage = solidcraft_feature_forms::primitives::Parameters { segments: [1; 3], dimensions: [4.; 3], ..Default::default() }.build().unwrap();
+        let object = solidcraft_io::blend::Object { name: "Handle".into(), cage, levels: 2 };
+        std::fs::write(&source, solidcraft_io::blend::write(&[object]).unwrap()).unwrap();
+        let mut s = Session::default();
+        s.execute("form.blend.import", &json!({"path":source})).unwrap();
+        let record = s.forms_prototype.as_ref().unwrap().imported.clone().unwrap();
+        assert_eq!((record.file.as_str(), record.object.as_str()), ("cage.blend", "Handle"), "before it is finished");
+        s.execute("form.prototype.commit", &json!({})).unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
+        let saved = serde_json::to_string(s.doc.as_ref()).unwrap();
+        let record = |file: &str| format!("{{\"file\":{},\"object\":\"Handle\"}}", json!(file));
+        assert!(saved.contains(&record("cage.blend")) && !saved.contains("private-folder"), "{saved}");
+        for path in ["C:/Users/someone/cage.blend", "C:\\Users\\someone\\cage.blend", "/home/someone/cage.blend", "cage.blend"] {
+            let old = saved.replace(&record("cage.blend"), &record(path));
+            let opened: crate::doc::Document = serde_json::from_str(&old).unwrap();
+            assert_eq!(serde_json::to_string(&opened).unwrap(), saved, "{path}");
+        }
+    }
     #[test]
     fn blender_import_stages_independent_forms_and_export_retains_saved_source_and_world_frame() {
         use solidcraft_feature_forms::primitives::Parameters;
@@ -3157,7 +3282,7 @@ mod tests {
                 }
             }
             let fit = profile.fit(&state, &repaired.cage, &repaired.placement, 0.01).unwrap_or_else(|e| panic!("mapping {bits} fit: {e}"));
-            assert!(fit.report.gap <= 0.01 && fit.report.point_gap <= 0.01);
+            assert!(fit.farthest <= 0.01);
             assert!(
                 !fit.solid.is_surface() && fit.solid.shell_count() == 1 && fit.solid.validity().is_empty(),
                 "mapping {bits} must sew as one valid solid"
