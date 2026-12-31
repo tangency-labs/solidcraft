@@ -499,6 +499,121 @@ fn a_bearing_whose_reference_is_used_outside_it_is_not_saved_to_its_own_file() {
     assert_eq!(serde_json::to_value(&*m.s.doc).unwrap(), before);
 }
 
+/// `Old`, moved by (100, 0, 0) and placed once, with a sketch that an extrusion of the design is
+/// made from, and `New`: the session, the occurrence and the two components.
+fn sketch_used_outside() -> (Session, Value, Value, Value) {
+    let mut s = session();
+    let (old, at) = component(&mut s, "Old", &json!(0));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "operation": "new_body", "body_name": "OldBody"}));
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].clone();
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [20, 0], "p1": [25, 5]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    move_to(&mut s, &at, json!([[1, 0, 0, 100], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]));
+    run(&mut s, "solid.extrude", json!({"sketch": sketch, "distance": 3, "operation": "new", "body_name": "Rib"}));
+    let (new, _) = component(&mut s, "New", &json!(0));
+    run(&mut s, "solid.box", json!({"length": 12, "width": 12, "height": 12, "corner": [0, 0, 0], "operation": "new_body", "body_name": "NewBody"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    (s, at, old, new)
+}
+
+fn shown_bounds(s: &Session, body: &str) -> Option<[i64; 6]> {
+    let world = s.world_state().unwrap();
+    let b = world.bodies.iter().find(|b| b.name == body)?.body.exact_bounds().unwrap();
+    Some([b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z].map(|v| (v * 1e3).round() as i64))
+}
+
+/// The extrusion would be deleted with the old part, or go to where its next placement is.
+#[test]
+fn a_part_that_something_outside_is_built_on_is_not_replaced() {
+    let (mut s, at, old, new) = sketch_used_outside();
+    let rib = shown_bounds(&s, "Rib");
+    assert_eq!(rib, Some([120_000, 0, 0, 125_000, 5_000, 3_000]));
+    let swap = json!({"occurrence": at, "with": new});
+    let seen = run(&mut s, "occurrence.replace_check", swap.clone());
+    assert_eq!((seen["problems"].as_array().unwrap().len(), &seen["problems"][0]["kind"]), (1, &json!("broken")), "{seen}");
+    refused(&mut s, "occurrence.replace", swap.clone(), &["Extrude1 is built on Old"]);
+    // Another placement does not help the extrusion: it is where the first one is.
+    let second = run(&mut s, "occurrence.copy", json!({"component": old, "translate": [0, 300, 0]}))["occurrence"].clone();
+    assert_eq!(shown_bounds(&s, "Rib"), rib);
+    refused(&mut s, "occurrence.replace", swap.clone(), &["Extrude1 is built on Old"]);
+    // Replacing the other placement changes nothing for it.
+    let done = run(&mut s, "occurrence.replace", json!({"occurrence": second, "with": new}));
+    assert_eq!(done["removes_component"], false);
+    assert_eq!(shown_bounds(&s, "Rib"), rib);
+    // With the extrusion gone the part can go too.
+    run(&mut s, "timeline.delete", json!({"feature": "Extrude1"}));
+    assert_eq!(run(&mut s, "occurrence.replace", swap)["removes_component"], true);
+    assert!(!s.doc.components.iter().any(|c| json!(c.id) == old));
+}
+
+/// A sketch on a face of the old part would stay and fail: it is named too, also while the history
+/// is rolled back to before it.
+#[test]
+fn a_part_with_a_sketch_on_its_face_is_not_replaced() {
+    let mut s = session();
+    let (_, at) = component(&mut s, "Old", &json!(0));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "operation": "new_body", "body_name": "OldBody"}));
+    let (new, _) = component(&mut s, "New", &json!(0));
+    run(&mut s, "solid.box", json!({"length": 12, "width": 12, "height": 12, "corner": [30, 0, 0], "operation": "new_body", "body_name": "NewBody"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let before = s.doc.features.len();
+    run(&mut s, "sketch.create", json!({"plane": {"face": [5, 5, 10]}, "name": "OnOld"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [2, 2], "p1": [5, 5]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let swap = json!({"occurrence": at, "with": new});
+    for marker in [None, Some(before)] {
+        let mut trial = s.scratch();
+        trial.doc_mut().marker = marker;
+        trial.refresh();
+        let seen = run(&mut trial, "occurrence.replace_check", swap.clone());
+        let problems = seen["problems"].as_array().unwrap();
+        assert!(problems.len() == 1 && problems[0]["message"].as_str().unwrap().contains("OnOld is built on Old"), "{marker:?}: {seen}");
+    }
+}
+
+#[test]
+fn a_replaced_part_nothing_is_built_on_goes_with_its_last_placement() {
+    let mut m = machine();
+    let heavy = other_bearing(&mut m);
+    let swap = json!({"occurrence": m.first, "with": heavy});
+    run(&mut m.s, "published.delete", json!({"published": "Output"}));
+    let seen = run(&mut m.s, "occurrence.replace", swap.clone());
+    assert_eq!(seen["removes_component"], false, "placed once more: {seen}");
+    let seen = run(&mut m.s, "occurrence.replace", json!({"occurrence": m.second, "with": heavy}));
+    assert_eq!(seen["removes_component"], true, "{seen}");
+    assert!(!m.s.doc.components.iter().any(|c| json!(c.id) == m.bearing));
+}
+
+/// A linked part placed only in the old part goes with it, as when the old part is deleted: it is named.
+#[test]
+fn a_linked_part_that_goes_with_the_replaced_one_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("screw.solidcraft");
+    let mut source = session();
+    component(&mut source, "Head", &json!(0));
+    run(
+        &mut source,
+        "solid.box",
+        json!({"length": 2, "width": 2, "height": 2, "corner": [0, 0, 0], "operation": "new_body", "body_name": "HeadBody"}),
+    );
+    run(&mut source, "component.activate", json!({"component": 0}));
+    run(&mut source, "file.save_as", json!({"path": path}));
+    let mut m = machine();
+    let heavy = other_bearing(&mut m);
+    let (old, at) = component(&mut m.s, "Old", &json!(0));
+    run(&mut m.s, "component.activate", json!({"component": 0}));
+    let screw = run(&mut m.s, "component.insert_design", json!({"path": path, "structure": true}));
+    run(&mut m.s, "occurrence.copy", json!({"component": screw["component"], "parent": old}));
+    let swap = json!({"occurrence": at, "with": heavy});
+    let seen = run(&mut m.s, "occurrence.replace_check", swap.clone());
+    assert_eq!((&seen["removes_component"], &seen["removes_parts"]), (&json!(true), &Value::Null), "placed outside too: {seen}");
+    run(&mut m.s, "selection.delete", json!({"occurrences": [screw["occurrence"]]}));
+    let done = run(&mut m.s, "occurrence.replace", swap);
+    assert_eq!(done["removes_parts"], json!(["screw"]), "{done}");
+    assert!(!m.s.doc.components.iter().any(|c| json!(c.id) == screw["component"]));
+}
+
 #[test]
 fn hostile_references_are_refused() {
     let mut m = joined();

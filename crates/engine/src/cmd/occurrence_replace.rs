@@ -37,7 +37,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
             "as occurrence.replace → what it would do: references: [{from, name, kind, used, to?, to_name?, old_frame?, new_frame?, shift_mm?, \
              z_turn_deg?, x_turn_deg?, old_value_mm?, new_value_mm?, candidates}], consumers: [{label, reference}], problems: [{kind, reference?, \
-             message}] (empty when it can be made), removes_component. Read-only",
+             message}] (empty when it can be made), removes_component, removes_parts?: [name] (linked parts placed only inside it)}. Read-only",
         ),
     CommandSpec::new("occurrence.replace", "Replace Component", crate::checked!("occurrence.replace", replace))
         .icon("component")
@@ -124,7 +124,10 @@ fn change(s: &mut Session, p: &Value, cmd: &str) -> Result<ReplaceReport> {
     let worked = super::working_features(s);
     let joints_before = super::failing_joint_ids(s);
     let conflicts_before: BTreeSet<u64> = solidcraft_doc::joints::solve(&s.doc, &s.model.state()).conflicts.into_iter().map(|c| c.0).collect();
+    let tree = s.doc.components_within(&BTreeSet::from([old.component]));
+    let stood = frames(&s.doc, &tree);
     let name = place(s, &old, new, &from_name, &to_name);
+    let displaced = stood != frames(&s.doc, &tree);
     move_references(s, id, &map);
     s.refresh();
 
@@ -133,6 +136,17 @@ fn change(s: &mut Session, p: &Value, cmd: &str) -> Result<ReplaceReport> {
         references.push(compare(s, id, new, r, before, map.get(&r.id), used.contains(&r.id), &to_name, &mut problems));
     }
     let removes_component = old.component != 0 && !s.doc.occurrences.iter().any(|o| o.component == old.component);
+    let mut removes_parts = Vec::new();
+    if displaced {
+        let needs = needed_outside(s, old.component, &tree, cmd);
+        for what in needs.built_on {
+            let message = format!("{what} is built on {from_name} in this place: it would be lost or move");
+            problems.push(ReplaceProblem { kind: ReplaceProblemKind::Broken, reference: None, message });
+        }
+        if removes_component {
+            removes_parts = needs.parts;
+        }
+    }
     if problems.is_empty() {
         if removes_component {
             component::delete_components(s, &[old.component], cmd)?;
@@ -151,6 +165,7 @@ fn change(s: &mut Session, p: &Value, cmd: &str) -> Result<ReplaceReport> {
         consumers,
         problems,
         removes_component,
+        removes_parts,
         param_warnings: Vec::new(),
     })
 }
@@ -365,6 +380,45 @@ fn compare(
         }
     }
     row
+}
+
+/// Where each of `components` stands: its first placement, which what is built on it outside it
+/// follows. A component without a placement has none.
+fn frames(doc: &solidcraft_doc::Document, components: &BTreeSet<u64>) -> Vec<Option<Mat>> {
+    components.iter().map(|c| doc.occurrence_of(*c).map(|o| solidcraft_doc::joints::occurrence_world(doc, o.id))).collect()
+}
+
+/// What a component gives to the design outside it, by name.
+struct Needed {
+    /// The features made from one of its sketches, or on one of its planes or bodies.
+    built_on: Vec<String>,
+    /// The linked parts that are placed only inside it: they go when it is deleted.
+    parts: Vec<String>,
+}
+
+/// What outside `component` (`tree`: with the components in it) needs it: a feature that deleting
+/// it takes along, which a deletion does with what is made from its sketches, or that works no more
+/// without it. Found by deleting it on a scratch copy.
+fn needed_outside(s: &Session, component: u64, tree: &BTreeSet<u64>, cmd: &str) -> Needed {
+    let worked = super::working_features(s);
+    let mut trial = s.scratch();
+    if let Err(why) = component::delete_components(&mut trial, &[component], cmd) {
+        return Needed { built_on: vec![why.to_string()], parts: Vec::new() };
+    }
+    let left: BTreeSet<u64> = trial.doc.components.iter().map(|c| c.id).collect();
+    // Each with what is in it, which is not named again.
+    let goes = |c: u64| c != 0 && !tree.contains(&c) && !left.contains(&c);
+    let parts = s.doc.components.iter().filter(|c| goes(c.id) && !goes(c.parent)).map(|c| c.name.clone()).collect();
+    let features: BTreeSet<u64> = trial.doc.features.iter().map(|f| f.id).collect();
+    let outside = |f: &&solidcraft_doc::Feature| !tree.contains(&f.component) && (f.component == 0 || left.contains(&f.component));
+    let mut built_on: Vec<String> = s.doc.features.iter().filter(outside).filter(|f| !features.contains(&f.id)).map(|f| f.name.clone()).collect();
+    // With the history rolled back, also what would fail once it is rolled forward.
+    let failing = match s.doc.marker {
+        Some(_) => super::newly_failing_in_history(&trial, &s.doc, &s.model),
+        None => super::newly_failing_features(&trial, &worked),
+    };
+    built_on.extend(failing.into_iter().map(|f| f.feature));
+    Needed { built_on, parts }
 }
 
 /// The features and joints that worked before the change and don't now.

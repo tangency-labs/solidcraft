@@ -200,3 +200,28 @@ fn replace_component_waits_for_a_choice_and_shows_what_moves() {
     let world = solidcraft_engine::doc::joints::occurrence_world(&s.doc, m.spindle_at);
     assert!((world[3][2] - 12.0).abs() < 1e-6, "{world:?}");
 }
+
+#[test]
+fn replace_component_names_what_is_built_on_the_old_part_and_stays_off() {
+    let mut m = machine();
+    let made = run(&mut m.h, "component.create", json!({"name": "Old", "grounded": false}));
+    let (old, at) = (made["component"].as_u64().unwrap(), made["occurrence"].as_u64().unwrap());
+    let sketch = run(&mut m.h, "sketch.create", json!({"plane": "XY"}))["sketch"].clone();
+    run(&mut m.h, "sketch.rectangle.two_point", json!({"p0": [200, 0], "p1": [205, 5]}));
+    run(&mut m.h, "sketch.finish", json!({}));
+    run(&mut m.h, "component.activate", json!({"component": 0}));
+    run(&mut m.h, "solid.extrude", json!({"sketch": sketch, "distance": 3, "operation": "new_body", "body_name": "Rib"}));
+    bearing(&mut m.h, "Heavy", &json!(0), 12.0);
+    run(&mut m.h, "select.set", json!({"items": [{"type": "occurrence", "path": [at]}]}));
+    m.h.app.start("occurrence.replace");
+    m.h.frames(3);
+    choose(&mut m.h, "Replace with", "Heavy");
+    let w = m.h.app.replace_component.as_ref().unwrap();
+    let problems = w.checked.as_ref().unwrap().2.as_ref().unwrap()["problems"].clone();
+    assert!(problems[0]["message"].as_str().unwrap().contains("Extrude1 is built on Old"), "{problems}");
+    assert!(crate::scenario::handle_at("dialog:report:replace_problem_0").is_some());
+    click(&mut m.h, "dialog:ok");
+    assert!(m.h.app.replace_component.is_some(), "Replace is off");
+    let doc = &m.h.app.session.doc;
+    assert_eq!(doc.occurrences.iter().find(|o| o.id == at).unwrap().component, old);
+}

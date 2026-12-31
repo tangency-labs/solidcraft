@@ -315,6 +315,9 @@ pub struct ReplaceReport {
     pub problems: Vec<ReplaceProblem>,
     /// The old component goes when this was its only placement.
     pub removes_component: bool,
+    /// The linked parts that go with it, by name: those placed only inside it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removes_parts: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

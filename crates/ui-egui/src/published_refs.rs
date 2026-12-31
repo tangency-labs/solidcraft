@@ -493,6 +493,9 @@ fn show_replace(app: &mut SolveApp, ctx: &egui::Context) {
                 if report["removes_component"] == true {
                     let old = component_label(&app.session, occurrence.component);
                     ui_kit::text(ui, &tr!("published.removes", component = &old), ui_kit::Text::Hint("replace_removes"));
+                    for (i, part) in report["removes_parts"].as_array().into_iter().flatten().filter_map(Value::as_str).enumerate() {
+                        ui_kit::text(ui, &tr!("published.removes", component = part), ui_kit::Text::Hint(&format!("replace_removes_{i}")));
+                    }
                 }
             });
         });
