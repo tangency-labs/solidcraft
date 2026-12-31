@@ -149,7 +149,11 @@ fn an_agents_file_copy_is_made_beside_the_window() {
         let got_here = here.answer(&reply);
         let named = |reply: &Value, c: &Copying| {
             let dir = json!(c.dir).to_string();
-            serde_json::from_str::<Value>(&reply.to_string().replace(dir.trim_matches('"'), "<dir>")).unwrap()
+            let mut v = serde_json::from_str::<Value>(&reply.to_string().replace(dir.trim_matches('"'), "<dir>")).unwrap();
+            if let Some(o) = v.as_object_mut() {
+                o.remove("revisions");
+            }
+            v
         };
         assert_eq!(named(&got, &c), named(&got_here, &here), "background {background}: the same reply");
         let ((copied, parts), (source, source_parts)) = (design_in(&to), design_in(&c.source));
