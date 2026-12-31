@@ -5309,6 +5309,8 @@ mod tests {
     /// to rule it out, also one at an end that is not cut; a span over the cut or past it is not.
     #[test]
     fn a_refused_span_rules_the_shorter_run_on_out_only_inside_what_it_keeps() {
+        // the trace's stations, the spans that failed, and where it is cut
+        type Case<'a> = (&'a [f64], &'a [[f64; 2]], Option<[f64; 2]>);
         let k = &Kernel::default();
         let (a, b) = surfaces();
         let d = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
@@ -5330,7 +5332,7 @@ mod tests {
         ];
         let both = [-2.0, -1.0, -0.4, -0.2, 0.0, 0.5, 1.0, 1.2, 1.4, 2.0, 3.0];
         let (at_end, at_start) = (&both[4..], &both[..7]);
-        let cases: [(&[f64], &[[f64; 2]], Option<[f64; 2]>); 9] = [
+        let cases: [Case<'_>; 9] = [
             // no span named (a construction), past the cut, and over it on the kept side
             (&both, &[], Some([-0.4, 1.4])),
             (&both, &[[-2.0, -1.0], [2.0, 3.0]], Some([-0.4, 1.4])),
