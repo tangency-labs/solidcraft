@@ -307,8 +307,6 @@ impl AppState {
         }
     }
 
-    /// Discovery must not replace a package path explicitly selected by inspection.
-    #[cfg(not(target_arch = "wasm32"))]
     /// Forget what was kept about the package of plugin `id` once it is replaced or removed: its
     /// last failed run, its listeners' failures and what they returned. None of it is true of what
     /// is installed afterwards.
@@ -322,6 +320,8 @@ impl AppState {
         }
     }
 
+    /// Discovery must not replace a package path explicitly selected by inspection.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn register_discovered(&mut self, id: String, path: String) {
         self.packages.entry(id).or_insert(path);
     }
