@@ -4237,7 +4237,11 @@ fn a_save_in_the_temporary_folder_is_noted_without_a_limit() {
     let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-mcp-temp-note-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let at = |d: &std::path::Path, f: &str| d.join(f).to_string_lossy().to_string();
-    let (addr, _) = scripted_app(|_| json!({"ok": true, "result": {}}));
+    // The scripted app writes nothing; `slow.sc` is a save it has not finished.
+    let (addr, _) = scripted_app(|req| {
+        let slow = req["params"].to_string().contains("slow.sc");
+        json!({"ok": true, "result": if slow { json!({"note": crate::backend::STILL_RUNNING}) } else { json!({}) }})
+    });
     let remote = crate::Remote::connect_with_token(&addr, Some("0123456789abcdef0123456789abcdef")).unwrap();
     for (mut s, bridged) in [(server(), false), (Server::new(Box::new(remote)), true)] {
         let mut noted = |name: &str, args: Value| {
@@ -4252,8 +4256,15 @@ fn a_save_in_the_temporary_folder_is_noted_without_a_limit() {
         assert!(noted("execute", save(at(&dir, "b.sc"))));
         assert!(noted("batch", json!({"commands": [save(at(&dir, "c.sc")), save(at(&dir, "d.sc"))]})));
         assert!(bridged || dir.join("d.sc").is_file(), "a note, not a refusal");
+        // A relative path is the app's to resolve, against a folder this side doesn't know.
+        #[cfg(unix)]
+        {
+            let up = "../".repeat(std::env::current_dir().unwrap().components().count());
+            let relative = format!("{up}{}", at(&dir, "f.sc").trim_start_matches('/'));
+            assert_eq!(noted("save", json!({"path": relative})), !bridged);
+        }
         if bridged {
-            // The scripted app writes nothing.
+            assert!(!noted("save", json!({"path": at(&dir, "slow.sc")})), "not known to be saved");
             assert!(!noted("save", json!({"path": at(std::path::Path::new(env!("CARGO_MANIFEST_DIR")), "e.sc")})));
         } else {
             assert!(!noted("open", json!({"path": at(&dir, "a.sc")})));

@@ -1061,8 +1061,11 @@ impl Tools for Agent {
                 self.scope = self.scope.take().map(|s| s.with_design_file(file));
             }
             // An agent with a limit hears this from the save itself, which knows it by its folders.
+            // Said only of a save that is done, and of a path that means the same file here.
+            let here = |file: &&String| self.backend.in_process() || std::path::Path::new(file).is_absolute();
             if self.scope.is_none()
-                && let Some(temp) = saved_files(name, args).iter().find_map(|file| vfs::path_in_temp_dir(file))
+                && !Self::result_unavailable(&result)
+                && let Some(temp) = saved_files(name, args).iter().filter(here).find_map(|file| vfs::path_in_temp_dir(file))
                 && let Some(content) = result.get_mut("content").and_then(Value::as_array_mut)
             {
                 content.push(json!({"type": "text", "text": solidcraft_engine::recovery::saved_in_temp_dir_warning(&temp)}));
