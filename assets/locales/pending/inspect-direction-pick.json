@@ -87,7 +87,10 @@
     "inspect_pick.prompt": "모서리, 선, 면, 평면 또는 축을 선택하세요. 국소 법선을 사용하려면 면 위의 점을 클릭하세요.",
     "inspect_pick.report": "보고서 복사",
     "inspect_pick.start": "방향 선택",
-    "inspect_pick.use": "사용할 방향"
+    "inspect_pick.use": "사용할 방향",
+    "ui.details_build_direction": "적층 방향",
+    "ui.details_overhang_caption": "수직 방향을 기준으로 각도를 측정합니다. 빌드 플레이트 위에 놓인 표면 영역은 제외됩니다.",
+    "ui.details_overhang_limit": "각도 한계"
   },
   "vi": {
     "inspect_pick.apply": "Áp dụng",

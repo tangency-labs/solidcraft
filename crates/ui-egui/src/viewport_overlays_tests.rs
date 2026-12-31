@@ -4538,23 +4538,45 @@ fn inspect_pick_rejects_misses_and_never_resurrects_a_previous_analysis() {
     assert_eq!(h.app.session.analysis, original);
 }
 
+fn click_inspect_control(h: &mut Harness, name: &str) {
+    use crate::scenario::rect_of;
+    let button = rect_of(name).unwrap();
+    let at = button.center();
+    h.frame_with(vec![egui::Event::PointerMoved(at)]);
+    assert_eq!(rect_of(name), Some(button));
+    assert!(rect_of("viewport_status:card").unwrap().contains_rect(button));
+    let caption = rect_of("details:caption").unwrap();
+    h.frame_with(crate::test_support::pointer(at, true));
+    h.frame_with(crate::test_support::pointer(at, false));
+    assert!(!button.intersects(caption), "{name}: {button:?} overlaps {caption:?}");
+}
+
+fn open_inspect_card(h: &mut Harness, width: u32, height: u32, command: &str, params: serde_json::Value) {
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width":width,"height":height}));
+    h.call("ui.prefs", json!({"viewport_status_details":true,"viewport_analysis_status":true}));
+    h.app.run(command, params).unwrap();
+    h.frames(3);
+    let owner = crate::viewport_status::identity(&h.app.session.status_items()[0]);
+    h.step(&json!({"click":{"handle":format!("viewport_status:{owner}:key")}})).unwrap();
+    h.frames(4);
+    let footer = crate::scenario::rect_of("details:actions").unwrap();
+    for action in ["direction_selection", "direction_reverse"] {
+        assert!(footer.contains_rect(crate::scenario::rect_of(&format!("details:action:{action}")).unwrap()));
+    }
+}
+
 #[test]
 fn inspect_pick_card_preview_and_escape_keep_the_working_direction() {
     use crate::viewport_details::pick;
     for (width, height) in [(1280, 720), (900, 600)] {
         let mut h = Harness::new();
-        h.app.home.open = false;
-        h.call("ui.resize", json!({"width":width,"height":height}));
-        h.call("ui.prefs", json!({"viewport_status_details":true,"viewport_analysis_status":true}));
         h.app.run("construct.plane.offset", json!({"base":"YZ","offset":5,"name":"Bed"})).unwrap();
-        h.app.run("inspect.draft", json!({"pull":[1,2,2],"angle":3})).unwrap();
-        h.frames(3);
+        open_inspect_card(&mut h, width, height, "inspect.draft", json!({"pull":[1,2,2],"angle":3}));
         let original = h.app.session.analysis;
-        let owner = crate::viewport_status::identity(&h.app.session.status_items()[0]);
-        h.step(&json!({"click":{"handle":format!("viewport_status:{owner}:key")}})).unwrap();
+        click_inspect_control(&mut h, "details:action:direction_pick");
         h.frames(3);
-        h.step(&json!({"click":{"handle":"details:action:direction_pick"}})).unwrap();
-        h.frames(2);
+        assert!(pick::active(&h.app));
         // A click in the model normally dismisses the card. While picking it must stay open.
         let outside = h.app.viewport.layout.as_ref().unwrap().viewport.right_bottom() - vec2(60.0, 60.0);
         h.call("ui.click", json!({"x":outside.x,"y":outside.y}));
@@ -4564,13 +4586,80 @@ fn inspect_pick_card_preview_and_escape_keep_the_working_direction() {
         assert!(pick::browser_click(&mut h.app, Some(&Sel::Plane { name: "Bed".into(), feature: None }), None));
         h.frames(3);
         assert_eq!(pick::preview(&h.app).unwrap().1, Vec3::X);
-        h.step(&json!({"click":{"handle":"details:field:pick_reverse"}})).unwrap();
+        click_inspect_control(&mut h, "details:field:pick_reverse");
         h.frames(2);
         assert_eq!(pick::preview(&h.app).unwrap().1, -Vec3::X);
         h.step(&json!({"key":"Escape"})).unwrap();
         h.frames(2);
         assert!(!pick::active(&h.app));
         assert_eq!(h.app.session.analysis, original);
+    }
+}
+
+#[test]
+fn inspect_pick_card_shows_the_complete_vector_and_applied_key() {
+    use crate::scenario::rect_of;
+    use crate::viewport_details::pick;
+    for (width, height) in [(1280, 720), (900, 600)] {
+        let mut h = Harness::new();
+        h.app.run("construct.axis.two_points", json!({"a":{"point":[0,0,0]},"b":{"point":[1,0.001,2]},"name":"Guide"})).unwrap();
+        open_inspect_card(&mut h, width, height, "inspect.draft", json!({"angle":3}));
+        click_inspect_control(&mut h, "details:action:direction_pick");
+        h.frames(3);
+        assert!(pick::browser_click(&mut h.app, Some(&Sel::Axis { name: "Guide".into(), feature: None }), None));
+        h.frames(4);
+        click_inspect_control(&mut h, "details:field:pick_reverse");
+        h.frames(3);
+        let preview = pick::preview(&h.app).unwrap().1;
+        assert!(preview.y < 0.0 && preview.y > -0.005);
+        // A truncated galley still carries its entire source string.
+        let body = rect_of("details:body").unwrap();
+        for expected in [tr!("ui.details_pull"), "(-0.45, 0.00, -0.89)"] {
+            let mut shown = false;
+            for clipped in &h.shapes {
+                crate::test_support::each_shape(&clipped.shape, &mut |shape| {
+                    if let egui::Shape::Text(text) = shape
+                        && text.galley.text() == expected
+                        && !text.galley.elided
+                    {
+                        let rect = text.visual_bounding_rect();
+                        shown |= body.contains_rect(rect) && clipped.clip_rect.contains_rect(rect);
+                    }
+                });
+            }
+            assert!(shown, "{width}: missing or clipped {expected}");
+        }
+        click_inspect_control(&mut h, "details:action:pick_apply");
+        h.frames(4);
+        assert!(!pick::active(&h.app));
+        let Some(solidcraft_engine::SurfaceAnalysis::Draft { pull, .. }) = h.app.session.analysis else { panic!("expected Draft") };
+        assert!((pull - preview).len() < 1e-12);
+        let body = rect_of("details:body").unwrap();
+        let last = || rect_of("details:key:2").unwrap();
+        if height == 600 && last().bottom() > body.bottom() + 1.0 {
+            h.call("ui.scroll", json!({"x":body.center().x,"y":body.center().y,"delta":-1800}));
+            h.frames(6);
+        }
+        assert!(body.expand(1.0).contains_rect(last()), "{width}: {:?} outside {body:?}", last());
+        let bar = h.app.viewport.layout.as_ref().unwrap().navigation;
+        assert!(rect_of("viewport_status:card").unwrap().bottom() <= bar.top());
+    }
+}
+
+#[test]
+fn inspect_pick_card_accessibility_and_overhang_actions_accept_pointer_clicks() {
+    for command in ["inspect.accessibility", "inspect.overhang"] {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+        open_inspect_card(&mut h, 900, 600, command, json!({}));
+        if command == "inspect.overhang" {
+            click_inspect_control(&mut h, "details:action:overhang_report");
+            assert!(h.output.commands.iter().any(|cmd| matches!(cmd, egui::OutputCommand::CopyText(text) if text.contains("angle_deg"))));
+            h.frames(3);
+        }
+        click_inspect_control(&mut h, "details:action:direction_pick");
+        h.frames(3);
+        assert!(crate::viewport_details::pick::active(&h.app));
     }
 }
 

@@ -134,8 +134,11 @@ pub(crate) fn direction(value: [f64; 3]) -> String {
             return format!("−{axis}");
         }
     }
-    let [x, y, z] = value;
-    format!("({x:.2}, {y:.2}, {z:.2})")
+    let [x, y, z] = value.map(|component| {
+        let text = format!("{component:.2}");
+        if text == "-0.00" { "0.00".to_owned() } else { text }
+    });
+    format!("({x}, {y}, {z})")
 }
 
 pub(crate) fn presentation(app: &SolveApp, effect: &Effect) -> Option<StatusItem> {
@@ -367,10 +370,6 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context, viewport: egui::Rect
         }
     }
     let modern = app.preferences.viewport_status_details;
-    let pick_owner = effects
-        .iter()
-        .find(|effect| pick::available(app, effect) && app.viewport.inspect_pick.is_none())
-        .map(|effect| (identity(effect), matches!(effect.setting, StatusSetting::Overhang { .. })));
     let descriptions: Vec<_> = effects
         .iter()
         .filter_map(|effect| {
@@ -400,31 +399,13 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context, viewport: egui::Rect
         if let Some((_, description)) = descriptions.iter().find(|(owner, _)| owner == id) {
             // A list of findings or values can be long and scrolls in part of the view. Settings and a
             // colour key are short, and a key cut off leaves a colour unexplained (#39158): they get
-            // the room below the pill, less the card's lower margin and a gap.
-            let listed = !description.findings.is_empty() || !description.readout.is_empty();
-            let below = floor - ui.cursor().top() - solidcraft_theme::Tokens::get().space_24;
+            // the room below the pill. The kit reserves the card margin and gap once.
+            let listed = !description.findings.is_empty() || description.readout.len() > 1;
+            let below = floor - ui.cursor().top();
             // (in a very low window some of the card shows, over the navigation bar if it must)
             let max_height = if listed { free.height() * 0.6 } else { below.max(free.height() * 0.3) };
             ui.push_id(session_uid, |ui| {
-                let top = ui.cursor().top();
-                if let Some((_, report)) = pick_owner.as_ref().filter(|(owner, _)| owner == id) {
-                    ui.set_width(solidcraft_theme::Tokens::get().form_card_width.min(ui.available_width()));
-                    ui.horizontal_wrapped(|ui| {
-                        let mut action = |name: &str, text: &str| {
-                            let button = ui_kit::button(ui, text, ui_kit::Button::Normal);
-                            crate::scenario::publish_target(&format!("details:action:{name}"), button.rect);
-                            if button.clicked() {
-                                edits.push((id.to_owned(), ui_kit::DetailEvent::Action(name.into())));
-                            }
-                        };
-                        action("direction_pick", tr!("inspect_pick.start"));
-                        if *report {
-                            action("overhang_report", tr!("inspect_pick.report"));
-                        }
-                    });
-                }
-                let remaining = (max_height - (ui.cursor().top() - top)).max(0.0);
-                edits.extend(ui_kit::details(ui, id, description, remaining, focus.as_deref()).into_iter().map(|event| (id.to_owned(), event)));
+                edits.extend(ui_kit::details(ui, id, description, max_height, focus.as_deref()).into_iter().map(|event| (id.to_owned(), event)));
             });
         }
     };

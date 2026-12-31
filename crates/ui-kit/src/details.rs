@@ -108,6 +108,8 @@ pub struct DetailFinding {
 pub struct Details {
     pub caption: Option<String>,
     pub settings: Vec<DetailSetting>,
+    /// Actions in the wrapping settings heading, separate from the fixed footer.
+    pub setting_actions: Vec<(String, String)>,
     pub key: Vec<DetailKey>,
     pub findings_title: String,
     pub findings_count: Option<String>,
@@ -259,6 +261,19 @@ fn setting_row(ui: &mut Ui, field: &DetailSetting, label: &str, focus: bool) -> 
     changed.then(|| DetailEvent::Change(field.id.clone(), value))
 }
 
+fn action_buttons(ui: &mut Ui, actions: &[(String, String)], events: &mut Vec<DetailEvent>) {
+    for (id, label) in actions.iter().take(2) {
+        // A framed button, so it reads as one beside the plain rows above it.
+        let response = super::button(ui, label.as_str(), super::Button::Normal);
+        solidcraft_ui_registry::publish_target(&format!("dialog:action:{label}"), response.rect);
+        remember_control(ui, response.id);
+        solidcraft_ui_registry::publish_target(&format!("details:action:{id}"), response.rect);
+        if response.clicked() {
+            events.push(DetailEvent::Action(id.clone()));
+        }
+    }
+}
+
 /// Fixed caption and actions surround one bounded scrolling body. The six-row findings
 /// preview expands inside that body; it never creates another popup or steals CAD input.
 pub fn details(ui: &mut Ui, id: &str, description: &Details, max_height: f32, focus: Option<&str>) -> Vec<DetailEvent> {
@@ -270,23 +285,34 @@ pub fn details(ui: &mut Ui, id: &str, description: &Details, max_height: f32, fo
     ui.set_width((t.form_card_width + if description.findings.is_empty() { 0.0 } else { t.space_24 * 2.0 }).min(ui.available_width()));
     // A card's area is as tall as it was last frame: allowed `max_height`, a body that grew
     // after the first frame scrolls instead, and its last row was cut off (#10708).
-    ui.set_max_height(max_height);
+    // Reserve the frame and gap once. Set the height before allocating any rows:
+    // egui resets the cursor to the top of the existing content on set_max_height.
+    ui.set_max_height((max_height - t.space_24).max(0.0));
     super::scope(ui, |ui| {
-        let mut caption_height = 0.0;
         if let Some(caption) = &description.caption {
             let response = ui.add(egui::Label::new(RichText::new(caption).size(t.font_label).color(t.text_dim)).wrap());
-            caption_height = response.rect.height() + t.space_8;
             solidcraft_ui_registry::publish_rect("details:caption", response.rect);
         }
-        let footer_height = if description.actions.is_empty() { 0.0 } else { t.control_height + t.space_16 };
+        // The caption has already advanced the cursor. Only the divider, two gaps
+        // and the fixed button row lie outside the remaining scroll area.
+        let footer_height = if description.actions.is_empty() { 0.0 } else { 1.0 + 2.0 * ui.spacing().item_spacing.y + ui.spacing().interact_size.y };
         let body = egui::ScrollArea::vertical()
             .id_salt(("details", id))
-            .max_height((max_height - caption_height - footer_height - t.space_24).max(0.0))
+            .max_height((ui.available_height() - footer_height).max(0.0))
             .min_scrolled_height(0.0)
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 if !description.settings.is_empty() {
-                    heading(ui, solidcraft_ui_text::tr_by_id("ui.details_settings"));
+                    let title = solidcraft_ui_text::tr_by_id("ui.details_settings");
+                    if description.setting_actions.is_empty() {
+                        heading(ui, title);
+                    } else {
+                        super::divider(ui, title);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(title).semibold().size(t.font_small).color(t.text_dim));
+                            action_buttons(ui, &description.setting_actions, &mut events);
+                        });
+                    }
                     let labels: Vec<&str> = description.settings.iter().filter(|field| !field.stacked).map(|field| field.label.as_str()).collect();
                     super::fitted_form(ui, &labels, |ui| {
                         for field in &description.settings {
@@ -363,6 +389,12 @@ pub fn details(ui: &mut Ui, id: &str, description: &Details, max_height: f32, fo
                             ui.data_mut(|data| data.insert_temp(expanded_id, true));
                         }
                     }
+                } else if let [(label, value)] = description.readout.as_slice() {
+                    // A standalone value can use the whole width, including its last component.
+                    heading(ui, solidcraft_ui_text::tr_by_id("ui.details_readout"));
+                    ui.add(egui::Label::new(label).wrap());
+                    ui.add(egui::Label::new(RichText::new(value).monospace()).wrap());
+                    solidcraft_ui_registry::publish_count("details:readout_visible", 1.0);
                 } else if !description.readout.is_empty() {
                     heading(ui, solidcraft_ui_text::tr_by_id("ui.details_readout"));
                     let expanded_id = ui.make_persistent_id((id, "all_readout"));
@@ -399,16 +431,7 @@ pub fn details(ui: &mut Ui, id: &str, description: &Details, max_height: f32, fo
         if !description.actions.is_empty() {
             super::divider(ui, "details_actions");
             let actions = ui.horizontal(|ui| {
-                for (id, label) in description.actions.iter().take(2) {
-                    // A framed button, so it reads as one beside the plain rows above it.
-                    let response = super::button(ui, label.as_str(), super::Button::Normal);
-                    solidcraft_ui_registry::publish_target(&format!("dialog:action:{label}"), response.rect);
-                    remember_control(ui, response.id);
-                    solidcraft_ui_registry::publish_target(&format!("details:action:{id}"), response.rect);
-                    if response.clicked() {
-                        events.push(DetailEvent::Action(id.clone()));
-                    }
-                }
+                action_buttons(ui, &description.actions, &mut events);
             });
             solidcraft_ui_registry::publish_rect("details:actions", actions.response.rect);
         }

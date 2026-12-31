@@ -232,6 +232,12 @@ pub(crate) fn description(app: &SolveApp, effect: &StatusItem) -> Details {
     }
     // The direction taken from the model, or turned round (#38920).
     if direction_params(effect, Vec3::Z).is_some() {
+        if pick::available(app, effect) && app.viewport.inspect_pick.is_none() {
+            details.setting_actions.push(("direction_pick".into(), tr!("inspect_pick.start").into()));
+            if matches!(effect.setting, StatusSetting::Overhang { .. }) {
+                details.setting_actions.push(("overhang_report".into(), tr!("inspect_pick.report").into()));
+            }
+        }
         details.actions.push(("direction_selection".into(), tr!("ui.details_use_selection").to_owned()));
         details.actions.push(("direction_reverse".into(), tr!("Reverse").to_owned()));
     }
