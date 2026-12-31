@@ -1039,6 +1039,11 @@ fn stays_within(s: &Seg2, reach: f64) -> bool {
         // With a weight below zero it runs outside its controls.
         Seg2::Conic { apex, b, w, .. } => w >= 0.0 && near(apex) && near(b),
         Seg2::Bezier { n, p } => p.iter().take(n as usize + 1).all(|c| near(*c)),
+        Seg2::Rational { n, p, w } => p
+            .iter()
+            .zip(&w)
+            .take(n as usize + 1)
+            .all(|(c, k)| *k >= 0.0 && near(*c)),
     }
 }
 
@@ -2159,6 +2164,19 @@ mod tests {
             let got = bare(&from);
             assert_eq!(got.len(), 4);
             assert!(got.iter().all(|s| want.contains(s)), "{turn}: {got:?}");
+        }
+        // the same short step as a weighted piece goes too; one that runs 1 mm out and back stays
+        for (out, count) in [(0.0, 4), (1.0, 5)] {
+            let mut from = square(&[6e-7]);
+            let mut p = [Vec2::ZERO; cad_values::MAX_BEZIER_CTRL];
+            let mut w = [0.0; cad_values::MAX_BEZIER_CTRL];
+            let (a, b) = (v(4.0, 4.0), v(4.0 - 6e-7, 4.0));
+            p[..4].copy_from_slice(&[a, v(4.0, 4.0 + out), v(4.0 - 6e-7, 4.0 + out), b]);
+            w[..4].copy_from_slice(&[1.0, 2.0, 2.0, 1.0]);
+            from[2] = Seg2::Rational { n: 3, p, w };
+            let got = bare(&from);
+            assert_eq!(got.len(), count, "{out}: {got:?}");
+            assert_eq!(got.contains(&from[2]), count == 5, "{out}: {got:?}");
         }
         assert_eq!(bare(&square(&[3e-5])), square(&[3e-5]));
         assert_eq!(bare(&square(&[1.5e-5, 3e-5])).len(), 4);
