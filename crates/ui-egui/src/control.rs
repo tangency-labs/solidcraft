@@ -339,6 +339,8 @@ pub(crate) fn execute(app: &mut SolveApp, id: &str, params: Value) -> Result<Val
             | "view.layout"
             | "view.navigate"
             | "view.level"
+            | "view.roll_left"
+            | "view.roll_right"
             | "view.ambient_occlusion"
             | "view.isolate_others"
             | "view.perspective"
@@ -1673,6 +1675,11 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value, in
                     return err(e);
                 }
             }
+            if let Some(action) = p.get("action").and_then(Value::as_str)
+                && let Err(e) = crate::documents::check_new_or_switch(app, action, p.get("index"))
+            {
+                return err(e);
+            }
             ok(crate::documents::control(app, p))
         }
         "ui.operations" => wrap(crate::operations::control(app, p)),
@@ -2718,6 +2725,11 @@ fn render_model(session: &solidcraft_engine::Session, cam: &Camera, mut scene: s
     if q.transparent == Some(true) && q.labels.is_some() {
         return err("ui.render: `transparent` and `labels` cannot be used together".to_string());
     }
+    if let Some(path) = q.path.as_deref().filter(|p| solidcraft_engine::io::holds_solidcraft_file(p)) {
+        return err(format!(
+            "ui.render: `path`: {path} is a SolidCraft design or drawing file, or cannot be read to tell, and the picture would replace it; give a .png name"
+        ));
+    }
     match q.supersample {
         None | Some(1 | 2) => scene.supersample = q.supersample,
         Some(f) => return err(format!("`supersample` must be 1 or 2, not {f}")),
@@ -3198,7 +3210,7 @@ fn ui_view_background(session: &solidcraft_engine::Session, cam: &mut Camera, bg
 
 /// Commands that require the design tab to be active (window chrome, tab switches, file loaders,
 /// viewport picking, live playback, or foreground GPU render workspace preparation).
-fn background_only_refusal(id: &str) -> Option<String> {
+pub(crate) fn background_only_refusal(id: &str) -> Option<String> {
     let foreground_only = solidcraft_engine::panels::commands::is_command(id)
         || LOADS_A_FILE.contains(&id)
         || SWITCHES_DESIGN.contains(&id)
@@ -4154,6 +4166,30 @@ pub(crate) mod tests {
             assert!(!h.app.quit_requested && h.app.session.is_dirty());
             assert_eq!(h.call("ui.documents", json!({}))["result"]["save_prompt"], prompt);
         }
+    }
+
+    /// A `new` or `switch` that cannot be done is refused, not answered like one that was.
+    #[test]
+    fn document_new_and_switch_refuse_what_they_cannot_do() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("parameters.add", json!({"name": "width", "expression": "12 mm"})).unwrap();
+        let original = h.app.session.document_id.clone();
+        for params in [json!({"action": "switch"}), json!({"action": "switch", "index": 1}), json!({"action": "switch", "index": -1})] {
+            let refused = h.call("ui.documents", params.clone());
+            assert_eq!(refused["ok"], false, "{params}: {refused}");
+            assert_eq!(h.app.session.document_id, original);
+        }
+        while h.app.docs.count() < crate::documents::MAX_OPEN {
+            assert_eq!(h.call("ui.documents", json!({"action": "new"}))["ok"], true);
+            h.app.run("parameters.add", json!({"name": "width", "expression": "12 mm"})).unwrap();
+        }
+        let shown = h.app.session.document_id.clone();
+        let refused = h.call("ui.documents", json!({"action": "new"}));
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert_eq!(h.app.docs.count(), crate::documents::MAX_OPEN);
+        assert_eq!(h.app.session.document_id, shown);
+        assert_eq!(h.call("ui.documents", json!({"action": "switch", "index": 0}))["ok"], true);
+        assert_eq!(h.app.session.document_id, original);
     }
 
     /// A refused cursor update must leave every setting unchanged.
@@ -8147,6 +8183,27 @@ pub(crate) mod tests {
         assert_eq!(v["ok"], false, "a folder the scope may only read takes no render: {v}");
         assert_eq!(std::fs::read_dir(&read_only).unwrap().count(), 0, "nothing written in the read-only folder");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_model_render_never_takes_a_designs_place() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-render-design-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        let json_design = dir.join("saved.json");
+        s.execute("file.save_as", &json!({"path": json_design.to_str().unwrap(), "format": "json"})).unwrap();
+        let mut app = SolveApp::new(s, Services::default());
+        let named = dir.join("part.sc");
+        std::fs::write(&named, b"the design").unwrap();
+        for design in [named, json_design] {
+            let before = std::fs::read(&design).unwrap();
+            let (req, _rx) = ControlRequest::new("ui.render", json!({"path": design.to_string_lossy(), "width": 32, "height": 32}));
+            let Outcome::Done(v) = handle(&mut app, &crate::fonts::test_context(), &req) else { panic!("ui.render took a screenshot") };
+            assert!(v["ok"] == false && v["error"].as_str().is_some_and(|e| e.contains("would replace it")), "{v}");
+            assert_eq!(std::fs::read(&design).unwrap(), before);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Without a `path`, a screenshot goes to `vfs::temp_dir`: in the web app a folder kept in

@@ -161,8 +161,13 @@ pub struct ExportStepParams {
     /// Default: false. A face cannot have two different names.
     #[serde(default)]
     pub named_selections: Option<bool>,
-    /// The file to write.
-    pub path: String,
+    /// The file to write. Required, but with `dry_run`, which writes none.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// True, with `pmi: true`, answers what the export would say of the PMI, what it leaves out
+    /// and why, without writing a file. Default: false.
+    #[serde(default)]
+    pub dry_run: Option<bool>,
     /// Name every exported face that `face_names` leaves out by its persistent name, the one
     /// `model.faces` lists. Default: false.
     #[serde(default)]
@@ -283,6 +288,16 @@ pub(crate) fn curves_alone(value: Option<&Value>, curves: bool, bodies_chosen: b
         Some(Value::Bool(true)) if bodies_chosen => Err("`sketch_curves_only` writes no body: leave out `bodies` and `visible_only`".into()),
         Some(Value::Bool(true)) => Ok(true),
         Some(_) => Err("`sketch_curves_only` must be true or false".into()),
+    }
+}
+
+/// `face_ids` as `file.export` reads it, for a format that takes it or not (`glb`).
+pub(crate) fn face_ids(value: Option<&Value>, glb: bool) -> Result<bool, &'static str> {
+    match value {
+        None | Some(Value::Null | Value::Bool(false)) => Ok(false),
+        Some(Value::Bool(true)) if glb => Ok(true),
+        Some(Value::Bool(true)) => Err("`face_ids` is for GLB; `format: 3mf-tagged` writes the face of each triangle in a 3MF"),
+        Some(_) => Err("`face_ids` must be true or false"),
     }
 }
 
@@ -817,6 +832,11 @@ pub struct ExportParams {
     /// next to the `.urdf` whatever the prefix says.
     #[serde(default)]
     pub place_meshes: Option<bool>,
+    /// GLB only: true gives every vertex the number of the B-rep face it is on, as the vertex
+    /// attribute `_FACE_ID` (0-based, in the body's own face order, as 3mf-tagged has it); refused
+    /// for the other formats. Default: false.
+    #[serde(default)]
+    pub face_ids: Option<bool>,
     /// GLB only: true writes each component occurrence as a node named after it, holding its
     /// part's bodies in the part's frame, so a viewer can move each part on its own; false writes
     /// every body directly under the root in world coordinates, named as the model names it (as
@@ -1145,6 +1165,7 @@ impl<'de> Deserialize<'de> for ExportParams {
             lay_on_print_faces: None,
             flat_faces: None,
             curved_faces: None,
+            face_ids: None,
             hierarchy: None,
             instance_suffix: None,
             solids: None,
@@ -1387,6 +1408,8 @@ impl<'de> Deserialize<'de> for ExportParams {
             }
             Some(v) => return Err(refuse(format!("`flat_faces` must be shaped or compact, not {v}"))),
         };
+        let asked = face_ids(m.get("face_ids"), format.takes("face_ids")).map_err(refuse::<D::Error>)?;
+        out.face_ids = m.get("face_ids").filter(|v| !v.is_null()).map(|_| asked);
         out.hierarchy = match m.get("hierarchy") {
             _ if !format.takes("hierarchy") => None,
             None | Some(Value::Null) => None,
@@ -1444,6 +1467,40 @@ pub struct ExportResult {
     /// record its body).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modelled_threads: Option<usize>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// What `file.export_step` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum StepExportResult {
+    // Boxed: the reply for a file is far larger than a dry run's (clippy::large_enum_variant).
+    /// The file written.
+    Written(Box<ExportResult>),
+    /// With `dry_run`: what the file would hold.
+    DryRun(StepDryRun),
+}
+
+/// What `file.export_step` with `dry_run: true` returns: the export's reply without a file.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct StepDryRun {
+    /// Always true: no file was written.
+    pub dry_run: bool,
+    /// Always Step.
+    pub format: String,
+    /// The semantic PMI the file would hold and what it would leave out, as the export's reply says it.
+    pub pmi: PmiWritten,
+    /// Bodies the file would leave out: mesh bodies.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<String>,
+    /// A line for each body left out, with why. What the export finds while it writes is not here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    /// With `ap242_edition`: the edition the file would declare.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ap242_edition: Option<u8>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1899,6 +1956,11 @@ pub struct OpenParams {
     /// bodies. Refused without `split_to_files`.
     #[serde(default)]
     pub structure: Option<bool>,
+    /// For an imported assembly (a STEP, IGES, glTF file and the like): true leaves its parts free,
+    /// as `component.unlock` does, so each can be moved at once. Ignored for other files and with
+    /// `split_to_files`. Default: false: a rigid group holds them where the file has them.
+    #[serde(default)]
+    pub unlocked: Option<bool>,
     /// For a STEP or IGES file: false recomputes the import without reading or writing the local
     /// saved-model cache. For a design whose file keeps no model this build takes: false rebuilds
     /// it without reading or writing the model this build kept for it. Default: true.

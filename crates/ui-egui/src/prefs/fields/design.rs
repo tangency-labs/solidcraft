@@ -161,6 +161,10 @@ macro_rules! design_preferences {
             step_export_instance_suffix: bool = true, PAGE_DESIGN => check_id_help("ui.step_export_instance_suffix", "ui.step_export_instance_suffix_help");
             /// Up/Down step the focused number. The wheel steps the number under the pointer.
             step_values: bool = false, PAGE_DESIGN => check_id("ui.step_values");
+            /// A STEP, IGES or other CAD assembly a person opens comes in with its parts free, so each
+            /// can be dragged at once (#25335). Off (the default): its parts are locked together until
+            /// Unlock Contents, as before.
+            unlock_opened_assemblies: bool = false, PAGE_DESIGN => check_id_help("prefs.unlock_opened_assemblies", "prefs.unlock_opened_assemblies_tip");
             /// Default modelling orientation: `z` (Z up) or `y` (Y up) (#3).
             up_axis: String = "z".into(), PAGE_DESIGN;
             /// A design coming back to its tab reads again the linked designs whose files changed since
@@ -174,6 +178,9 @@ macro_rules! design_preferences {
             /// view (`canvas::boxes_shown`). Off: it is typed in the command window only, which takes the
             /// keyboard after a pick instead, and nothing covers the model (#9479).
             value_boxes_in_view: bool = true, PAGE_DESIGN => check_id("prefs.value_boxes_in_view");
+            /// Says so when an opened drawing's projection isn't `default_projection` (#32695). Off, as
+            /// before: such a drawing opens without a word.
+            warn_other_projection: bool = false, PAGE_DESIGN => check_id("prefs.warn_other_projection");
             /// Convention for new Weld graphics; existing weld settings keep their convention.
             weld_symbol_standard: String = "iso2553_2019_a".into(), PAGE_DESIGN;
             /// With value stepping on, require keyboard focus as well as hover for the wheel.
