@@ -710,7 +710,7 @@ script_fields! {
     ],
     other: [
         // File, load, naming and allocation state.
-        load_warnings, faces_renumbered, pieces_named_before, rounds_named_before, renamed_faces, pieces_never_asked, tangents_estimated, kept_faces, joins_saved_as_one, body_name_log,
+        load_warnings, faces_renumbered, pieces_named_before, rounds_named_before, renamed_faces, pieces_never_asked, tangents_estimated, threads_as_symbols, kept_faces, joins_saved_as_one, body_name_log,
         param_name_log, remade_log, newer_file, container_generator, weld_touches, kernel, kept_on_solidcore, runs_on, next_id, reserved_body_names, first_box_picks, deleted_feature_names,
         copied_bodies, next_component_color_index, linked_bodies_left_out, plugin_data_omissions,
         // Additional weld and review records.
@@ -741,7 +741,7 @@ script_fields! {
 }
 script_fields! {
     solidcraft_doc::joints::Joint,
-    handled: [id, name, kind, a, b, values, limits, flip, offset, offset_xy, angle, suppressed, exprs, constraint],
+    handled: [id, name, kind, a, b, values, limits, flip, offset, offset_xy, angle, suppressed, exprs, constraint, reverse],
     reported: [captured, dynamics],
     other: [base_values, base_exprs, starts_at, center_faces],
 }
@@ -1398,6 +1398,9 @@ fn timeline_steps(
         }
         if j.flip {
             o.insert("flip".into(), json!(true));
+        }
+        if j.turns_back() {
+            o.insert("reverse".into(), json!(true));
         }
         // The offset and the rest angle travel as they are stored, zero
         // included: a value left out would be re-inferred at creation from
