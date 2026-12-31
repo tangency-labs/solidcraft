@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use solidcraft_doc::Document;
+use solidcraft_doc::construct::GeoRef;
 use solidcraft_doc::joints::cam::CamProfile;
 use solidcraft_doc::joints::{Assembly, AxisRef, AxisTarget, Coupling, JointOrigin, Size};
 use solidcraft_doc::persistent_name::{Base, FaceName, FeatureId, Place};
@@ -271,8 +272,11 @@ fn origin(
                 plane => solidcraft_doc::remap_plane_clone(plane, features, bodies, &BTreeMap::new(), None).ok()?,
             },
             solidcraft_doc::joints::Snap::Axis { axis, .. } => match axis.as_mut() {
-                AxisRef::Target(AxisTarget::Datum { datum }) => remap(datum)?,
-                AxisRef::Target(AxisTarget::Construction { feature }) => feature.0 = *features.get(&feature.0)?,
+                AxisRef::Target(AxisTarget::Datum { datum } | AxisTarget::Geo { geo: GeoRef::Datum { datum } }) => remap(datum)?,
+                AxisRef::Target(AxisTarget::Construction { feature } | AxisTarget::Geo { geo: GeoRef::Axis { feature } }) => {
+                    feature.0 = *features.get(&feature.0)?;
+                }
+                AxisRef::Target(AxisTarget::Geo { geo: GeoRef::SketchCurve { sketch, .. } }) => *sketch = *features.get(sketch)?,
                 _ => {}
             },
             solidcraft_doc::joints::Snap::BetweenFaces { snap: Some(inner), .. } => {

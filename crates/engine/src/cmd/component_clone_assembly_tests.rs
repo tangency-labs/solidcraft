@@ -666,18 +666,30 @@ fn an_edge_origin_is_copied_onto_the_copys_edges() {
 #[test]
 fn an_origin_on_a_construction_plane_or_axis_needs_the_copys_own() {
     use solidcraft_doc::PlaneRef;
-    use solidcraft_doc::joints::AxisRef;
+    use solidcraft_doc::construct::{DatumItem, DatumRef, GeoRef};
     let plane = |plane: PlaneRef| Snap::Plane { plane: Box::new(plane), pick: None, x: None };
     let above = |feature: u64| PlaneRef::Construction { feature: feature.into(), placement: None };
     let flipped = |feature: u64| PlaneRef::Flipped { base: Box::new(above(feature)), about_y: false };
-    let axis = |feature: u64| Snap::Axis { axis: Box::new(AxisRef::construction(feature)), pick: None, x: None };
-    let (occurrences, doc) = (BTreeMap::from([(1, 101)]), Document::default());
-    for (old, new) in [(plane(above(17)), plane(above(117))), (plane(flipped(17)), plane(flipped(117))), (axis(17), axis(117))] {
+    let on = |axis: AxisRef| Snap::Axis { axis: Box::new(axis), pick: None, x: None };
+    let axis = |feature: u64| on(AxisRef::construction(feature));
+    let geo_axis = |feature: u64| on(AxisRef::geo(GeoRef::Axis { feature: feature.into() }));
+    let line = |sketch: u64| on(AxisRef::geo(GeoRef::SketchCurve { sketch, curve: "l1".into() }));
+    let (occurrences, doc) = (BTreeMap::from([(1, 101)]), Document { occurrences: vec![occurrence(101)], ..Document::default() });
+    for (old, new) in [
+        (plane(above(17)), plane(above(117))),
+        (plane(flipped(17)), plane(flipped(117))),
+        (axis(17), axis(117)),
+        (geo_axis(17), geo_axis(117)),
+        (line(17), line(117)),
+    ] {
         let source = JointOrigin::new(1, old);
         let copied = origin(&source, &occurrences, &BTreeMap::from([(17, 117)]), &BTreeMap::new(), &doc);
         assert_eq!(copied, Some(JointOrigin::new(101, new)));
         assert_eq!(origin(&source, &occurrences, &BTreeMap::new(), &BTreeMap::new(), &doc), None, "its plane or axis was not copied");
     }
+    let datum = |occurrence: u64| on(AxisRef::geo(GeoRef::Datum { datum: DatumRef { path: vec![occurrence], item: DatumItem::Z } }));
+    let copied = origin(&JointOrigin::new(1, datum(1)), &occurrences, &BTreeMap::new(), &BTreeMap::new(), &doc);
+    assert_eq!(copied, Some(JointOrigin::new(101, datum(101))));
 }
 
 /// Paste New puts joint origins, and the joints inside a copied subassembly, on the copy's own
