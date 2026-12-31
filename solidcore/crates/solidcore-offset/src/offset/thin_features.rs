@@ -72,7 +72,7 @@ use crate::offset::offset_executive::consumed::{
     beyond_shoulder, has_one_sided_tab, plane, within_width, Plane,
 };
 use crate::offset::offset_executive::p2::{
-    inset_face_collapses, inset_face_folds, shell_brep_simple, ShellOptions,
+    inset_face_collapses, inset_face_folds, shell_brep_simple_reporting, ShellOptions, SimpleShell,
 };
 use crate::offset::wall_room::{feature_wall_room, thicker_under_a_cap, WallRoom};
 use crate::primitive::api_primitives::{create_cylinder_on, create_sphere};
@@ -87,7 +87,20 @@ use crate::topology::face::p3::set_tolerance as face_set_tolerance;
 use crate::topology::topology_traverser::face_edges;
 use crate::topology::{edge, loopuse, vertex, Brep, EdgeId, FaceId};
 
+pub use crate::offset::offset_faces::SharpInside;
 pub use crate::offset::wall_room::ThickWall;
+
+/// What a shell made otherwise than asked, for the caller to say beside the body: nothing for most
+/// shells.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ShellNotes {
+    /// Each place where a feature the shell left solid leaves the wall thicker than asked
+    /// (solidcraft#36479).
+    pub walls: Vec<ThickWall>,
+    /// The outer rounds whose inside corner is sharp, as the round left inside is too small to
+    /// build (solidcraft#30027).
+    pub sharp_inside: Vec<SharpInside>,
+}
 
 /// The most features one shell takes off.
 pub(super) const MAX_FEATURES: usize = 16;
@@ -1015,7 +1028,7 @@ fn shell_taking_off_thin_features(
     options: ShellOptions,
     open: &[FaceId],
     refused: Option<&SolidError>,
-) -> Result<Option<(Brep, Vec<ThickWall>)>> {
+) -> Result<Option<(Brep, ShellNotes)>> {
     match taking_off(k, b, options, open, refused) {
         Err(e) if e.is_unported_or_cancelled() => Err(e),
         Err(_) => Ok(None),
@@ -1030,7 +1043,7 @@ fn taking_off(
     options: ShellOptions,
     open: &[FaceId],
     refused: Option<&SolidError>,
-) -> Result<Option<(Brep, Vec<ThickWall>)>> {
+) -> Result<Option<(Brep, ShellNotes)>> {
     let wall = -options.offset.distance;
     let usable = wall.is_finite() && wall > 0.0 && options.create_offset_solid;
     if !usable {
@@ -1099,9 +1112,9 @@ fn taking_off(
         if unproved && has_one_sided_tab(k, &current, wall)? {
             return Ok(None);
         }
-        match shell_brep_simple(k, &current, options, open) {
+        match shell_brep_simple_reporting(k, &current, options, open) {
             Ok(shelled) => {
-                let mut result = shelled;
+                let mut result = shelled.shell;
                 for f in taken {
                     let Some(joined) = passes(boolean_union(k, result, f).map(Some))? else {
                         return Ok(None);
@@ -1116,7 +1129,12 @@ fn taking_off(
                     result = cut;
                 }
                 result.refresh_cached_topology();
-                return Ok(Some((result, thick)));
+                let notes = ShellNotes {
+                    walls: thick,
+                    // (an open shell may have a round whose inside is left sharp)
+                    sharp_inside: shelled.sharp_inside,
+                };
+                return Ok(Some((result, notes)));
             }
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
             Err(e) if refused_for_a_thin_feature(&e) => {
@@ -1439,7 +1457,7 @@ fn shell_with_parted_columns(
     b: &Brep,
     options: ShellOptions,
     open: &[FaceId],
-) -> Result<Option<(Brep, Vec<ThickWall>)>> {
+) -> Result<Option<(Brep, ShellNotes)>> {
     let wall = -options.offset.distance;
     if !(wall.is_finite() && wall > 0.0 && options.create_offset_solid) {
         return Ok(None);
@@ -1483,7 +1501,7 @@ fn hollow_rows(
     rows: &[PartedRow],
     options: ShellOptions,
     open: &[FaceId],
-) -> Result<Option<(Brep, Vec<ThickWall>)>> {
+) -> Result<Option<(Brep, ShellNotes)>> {
     let wall = -options.offset.distance;
     let mut base = b.clone_standing_for_self_keeping_definitions()?;
     let mut taken = Vec::new();
@@ -1494,7 +1512,7 @@ fn hollow_rows(
         base = left;
         taken.push(bosses);
     }
-    let (mut result, thick) = shell_but_for_parted_rows(k, &base, options, open)?;
+    let (mut result, notes) = shell_but_for_parted_rows(k, &base, options, open)?;
     for bosses in taken {
         result = boolean_union(k, result, bosses)?;
     }
@@ -1508,7 +1526,7 @@ fn hollow_rows(
         }
     }
     result.refresh_cached_topology();
-    Ok(is_manifold_solid(&result)?.then_some((result, thick)))
+    Ok(is_manifold_solid(&result)?.then_some((result, notes)))
 }
 
 /// The cylinder `column` just made at the default tolerance, at the tolerance `tol` of the body
@@ -1527,24 +1545,32 @@ fn at_tolerance(column: &mut Brep, tol: f64) -> Result<()> {
     Ok(())
 }
 
-/// `SmApiShellBrepFull` ([`shell_brep_simple`]) and, for an inward shell refused for a feature narrower than twice the wall ([`refused_for_a_thin_feature`]),
+/// `SmApiShellBrepFull` ([`shell_brep_simple_reporting`]) and, for an inward shell refused for a feature narrower than twice the wall ([`refused_for_a_thin_feature`]),
 /// [`shell_taking_off_thin_features`]: the shell every caller makes, so that each gets the
 /// same hollow. The first refusal stands where the second way builds nothing.
 ///
 /// # Errors
 ///
-/// Those of [`shell_brep_simple`]; a cancellation or an unported step of the second way.
+/// Those of [`shell_brep_simple_reporting`]; a cancellation or an unported step of the second way.
 pub fn shell_brep(
     k: &mut Kernel,
     b: &Brep,
     options: ShellOptions,
     open: &[FaceId],
 ) -> Result<Brep> {
-    shell_brep_with_walls(k, b, options, open).map(|(made, _)| made)
+    shell_brep_noted(k, b, options, open).map(|(made, _)| made)
 }
 
-/// [`shell_brep`], with each place where a feature it left solid leaves the wall thicker than
-/// asked ([`ThickWall`], solidcraft#36479): one for each such feature, none for most shells.
+/// The body of `made` and its notes: no wall of it is thicker than asked.
+fn only_sharp_corners(made: SimpleShell) -> (Brep, ShellNotes) {
+    let notes = ShellNotes {
+        sharp_inside: made.sharp_inside,
+        ..ShellNotes::default()
+    };
+    (made.shell, notes)
+}
+
+/// [`shell_brep`], with what it made otherwise than asked ([`ShellNotes`]).
 ///
 /// Only a feature whose faces were not moved in is told. Where every face is moved in by the
 /// wall, the body is deeper than the wall from the outside behind an edge at which two faces
@@ -1554,12 +1580,12 @@ pub fn shell_brep(
 /// # Errors
 ///
 /// Those of [`shell_brep`].
-pub fn shell_brep_with_walls(
+pub fn shell_brep_noted(
     k: &mut Kernel,
     b: &Brep,
     options: ShellOptions,
     open: &[FaceId],
-) -> Result<(Brep, Vec<ThickWall>)> {
+) -> Result<(Brep, ShellNotes)> {
     let wall = -options.offset.distance;
     let inward = options.offset.distance < 0.0;
     let refused = match shell_but_for_parted_rows(k, b, options, open) {
@@ -1609,14 +1635,14 @@ pub fn shell_brep_with_walls(
     Err(refused)
 }
 
-/// [`shell_brep_with_walls`] without the rows of [`shell_with_parted_columns`]. A failure that
+/// [`shell_brep_noted`] without the rows of [`shell_with_parted_columns`]. A failure that
 /// refuses is the first one met.
 fn shell_but_for_parted_rows(
     k: &mut Kernel,
     b: &Brep,
     options: ShellOptions,
     open: &[FaceId],
-) -> Result<(Brep, Vec<ThickWall>)> {
+) -> Result<(Brep, ShellNotes)> {
     // (solidcraft#22788) a dome whose inset ball is a void of its own is decided up front from
     // the geometry: the shell's own construction keeps the dome's rim edge, which has no image
     // there, and refuses the body as no manifold solid
@@ -1643,7 +1669,7 @@ fn shell_but_for_parted_rows(
         }
     }
     let inward = options.offset.distance < 0.0;
-    let refused = match shell_brep_simple(k, b, options, open) {
+    let refused = match shell_brep_simple_reporting(k, b, options, open) {
         Err(e) if inward && refused_for_a_thin_feature(&e) => {
             match shell_taking_off_thin_features(k, b, options, open, Some(&e))? {
                 Some(made) => return Ok(made),
@@ -1654,24 +1680,24 @@ fn shell_but_for_parted_rows(
         Ok(made) => {
             // (solidcraft#42125) one with a boss over an edge left solid
             let whole = if inward {
-                shell_hollowing_bosses(k, b, options, open, Some(&made))?
+                shell_hollowing_bosses(k, b, options, open, Some(&made.shell))?
             } else {
                 None
             };
-            return Ok((whole.unwrap_or(made), Vec::new()));
+            return Ok(only_sharp_corners(whole.unwrap_or(made)));
         }
     };
     // (solidcraft#42125) a boss over an edge whose hollow is a void of its own
     if inward && !refused.is_unported_or_cancelled() {
         if let Some(made) = shell_hollowing_bosses(k, b, options, open, None)? {
-            return Ok((made, Vec::new()));
+            return Ok(only_sharp_corners(made));
         }
         // (solidcraft#22792) a round pocket that the wall breaks out through the outside. A
         // refusal that names how the offset's loops cross stands, as a hole through a flat side
         // that comes back out past the next one (solidcraft#37123)
         if !loops_cross(&refused) {
             if let Some(made) = shell_growing_pockets(k, b, options, open)? {
-                return Ok((made, Vec::new()));
+                return Ok(only_sharp_corners(made));
             }
         }
     }

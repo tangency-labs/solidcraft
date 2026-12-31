@@ -1556,6 +1556,10 @@ pub struct Caches {
     /// [`Kernel::with_exact_plane_lift`] runs an operation again that was refused; elsewhere
     /// the lift is fitted, as before. A [`Cell`] as [`Self::refit_raising_trims`].
     pub(crate) exact_plane_lift: Cell<bool>,
+    /// Not upstream (tangency-labs/solidcraft#21194): whether a boolean works at a finer zone
+    /// where a cylinder is sunk a hair into a flat face. Set by
+    /// [`Kernel::set_sunk_cylinders_apart`]. A [`Cell`] as [`Self::refit_raising_trims`].
+    pub(crate) sunk_cylinders_apart: Cell<bool>,
     /// Not upstream (#23441): whether two faces on one cone, torus or surface of revolution
     /// with a planar generator cover each other past their own sweeps
     /// (`surface::surface::p3::sweep_turn_window`): a face of the same surface beyond the
@@ -1656,6 +1660,7 @@ impl Default for Caches {
             refit_loose_trims: Cell::new(false),
             trims_meet_at_vertex: false,
             exact_plane_lift: Cell::new(false),
+            sunk_cylinders_apart: Cell::new(false),
             cover_across_sweeps: Cell::new(false),
             cover_spline_by_analytic: Cell::new(false),
             close_trim_proofs_at_largest_gap: Cell::new(false),
@@ -1688,6 +1693,7 @@ impl Caches {
             refit_loose_trims: Cell::new(self.refit_loose_trims.get()),
             trims_meet_at_vertex: self.trims_meet_at_vertex,
             exact_plane_lift: Cell::new(self.exact_plane_lift.get()),
+            sunk_cylinders_apart: Cell::new(self.sunk_cylinders_apart.get()),
             cover_across_sweeps: Cell::new(self.cover_across_sweeps.get()),
             cover_spline_by_analytic: Cell::new(self.cover_spline_by_analytic.get()),
             close_trim_proofs_at_largest_gap: Cell::new(
@@ -4645,6 +4651,11 @@ pub struct Kernel {
     /// count orders nothing between threads; a copy of the kernel (`cache_kernel`) takes its
     /// own count, never this one.
     pub blend_operation_scopes: Arc<AtomicU32>,
+    /// Not upstream: how many blends of a concave knife edge run
+    /// ([`crate::topology::edgeuse::p2::CuspScope`]). While any does, the sector of a knife edge is
+    /// read from how its faces curve away from each other; else as upstream, from their directions
+    /// alone, which are the same there. Shared as [`Self::blend_operation_scopes`] is.
+    pub cusp_scopes: Arc<AtomicU32>,
     /// Not upstream (the SolidCraft fork's `SmWorkCounters`): counts of the work done by
     /// the steps of a boolean or a blend whose cost once grew with the square of the body's
     /// size, for tests and profiling. They change no result.
@@ -4853,6 +4864,7 @@ impl Kernel {
                 // (and trims meet at a vertex as the caller's do)
                 trims_meet_at_vertex: k.caches.trims_meet_at_vertex,
                 exact_plane_lift: Cell::new(k.caches.exact_plane_lift.get()),
+                sunk_cylinders_apart: Cell::new(k.caches.sunk_cylinders_apart.get()),
                 close_trim_proofs_at_largest_gap: Cell::new(
                     k.caches.close_trim_proofs_at_largest_gap.get(),
                 ),
@@ -4904,6 +4916,7 @@ impl Kernel {
             blend_operation_scopes: Arc::new(AtomicU32::new(
                 k.blend_operation_scopes.load(Ordering::Relaxed),
             )),
+            cusp_scopes: Arc::new(AtomicU32::new(k.cusp_scopes.load(Ordering::Relaxed))),
             // (building cache trees does none of the counted work)
             work_counters: WorkCounters::default(),
             // (building cache trees insets no face)
@@ -5114,6 +5127,7 @@ impl Kernel {
             memo_key_text: MemoKeyText::default(),
             certificates: Arc::default(),
             blend_operation_scopes: Arc::default(),
+            cusp_scopes: Arc::default(),
             work_counters: WorkCounters::default(),
             inset_crossings: InsetCrossings::default(),
             short_walls: ShortWalls::default(),
@@ -5389,6 +5403,21 @@ impl Kernel {
     #[must_use]
     pub fn trims_meet_at_vertex(&self) -> bool {
         self.caches.trims_meet_at_vertex
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#21194): with `apart`, a boolean whose operands meet
+    /// where a cylinder lies along a flat face, sunk into it by more than the coincidence
+    /// tolerance and no more than the sum of their zones, works at a finer zone that tells the
+    /// two apart (`boolean::operand_tolerances`). Off by default. A caller sets it for the second
+    /// try at a boolean refused without it, so every boolean that builds keeps its result.
+    pub fn set_sunk_cylinders_apart(&mut self, apart: bool) {
+        self.caches.sunk_cylinders_apart.set(apart);
+    }
+
+    /// Not upstream: what [`Self::set_sunk_cylinders_apart`] set.
+    #[must_use]
+    pub fn sunk_cylinders_apart(&self) -> bool {
+        self.caches.sunk_cylinders_apart.get()
     }
 
     /// Runs `f` with each new UV trim's distance proof closing its pieces at the largest gap

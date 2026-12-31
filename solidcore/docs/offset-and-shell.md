@@ -781,6 +781,18 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   when the offset edges are matched to the input's). The far corner can lie on the curve too,
   where the face between them is a lens whose offset is empty. Where no end stands for the
   shared corner (the offset is a piece of the edge's), it is one that stands for no corner.
+- **Ends that pass one another, or meet.** The two ends of an inset's edge can pass one another
+  (`TrimmedEdge`, `inverted`): its curve is then set the other way round. In a shell with faces
+  opened that is so where neighbours' surfaces cut both ends (a rib thinner than two walls), and
+  the faces that turned inside out are resolved before the merge. In any inset it is so where one
+  of the ends is the own end of a tangent edge already mated, at the shared corner. A wall thicker
+  than the round under an overhang lowers the hollow's ceiling past the round's lower line, which
+  stays where it was: the upright edge between the two runs the other way, and its faces stay.
+  Where such ends are no farther apart than the gap a loop is left with for the merge to close
+  (`close_loop_gaps`; a wall as thick as the round), and the neighbours end the edge nowhere else,
+  it is not mated but squeezed out of both its faces
+  (`squeeze_closed_inset_edges`), and four faces meet in that corner. An edge of an open face is
+  left out of this: where its ends meet, the opening closes.
 - **A collapsed round's end at a tangent edge.** Where a chain of rounds thinner than the wall
   collapses, a curve mated across one round ends past the round's end, across the next
   collapsed round, on the face D beyond it. Where D is tangent to one of the curve's two faces,
@@ -1480,6 +1492,12 @@ round of radius r between two walls inset by t leaves an inside radius r − t. 
 is positive but below the fillet builder's minimum (`is_radius_supported`, eight body
 tolerances), `sharpen_inside_rounds` in `offset/offset_faces.rs` can meet the walls at a
 sharp edge. This changes the inside shape. The outer round keeps its original radius.
+The shell says so: `SimpleShell::sharp_inside` gives each such outer round a point on it (none
+where none is found), r − t and the minimum, for the attempt whose body is returned
+(`ShellNotes` carries it to the caller). A round with r ≤ t, to the rounding of the two
+numbers, is not named: its inside corner is sharp in any shell
+(`a_shell_names_the_rounds_whose_inside_corner_it_left_sharp`,
+`a_shell_made_on_a_retry_names_its_sharp_inside_corner_once`, `solidcore-ops/src/offset/tests.rs`).
 
 The radius comes from a cylinder or an exact round with a line or circle spine. Both
 tangent supports must move and give straight lines in section. A line spine needs
