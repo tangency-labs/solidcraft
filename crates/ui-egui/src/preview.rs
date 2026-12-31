@@ -2270,7 +2270,8 @@ pub(crate) fn finish_placed_mirror(s: &Session, cmds: &[(String, Value)], previe
     let mirror = mirror_preview(s, p);
     built.mirror_meets = mirror.meets;
     if mirror.crossing_join {
-        built.evaluated = Some(Evaluation { cmds: cmds.to_vec(), revision: 0, model: preview.into_evaluated(), trim_pieces: Vec::new() });
+        let model = preview.into_evaluated();
+        built.evaluated = Some(Evaluation { cmds: cmds.to_vec(), revision: 0, model, trim_pieces: Vec::new(), ready: Ready::default() });
     }
 }
 

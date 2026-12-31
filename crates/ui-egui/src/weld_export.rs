@@ -120,7 +120,7 @@ pub(crate) fn save(app: &mut SolveApp, mut params: Value) {
         let Some(path) = path else { return };
         // (a spreadsheet reads the texts' accents and signs only behind the byte order mark)
         params["bom"] = json!(path.to_ascii_lowercase().ends_with(".csv"));
-        crate::file_load::export_command(app, &path, COMMAND, params, true);
+        crate::file_load::export_command(app, &path, COMMAND, params, true, crate::file_load::ExportReport::File);
     });
 }
 
