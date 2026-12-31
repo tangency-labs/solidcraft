@@ -581,8 +581,10 @@ pub struct FlangeParams {
     /// to the other side of the chain. Edge: the flanges bend the other way. Default: false.
     #[serde(default)]
     pub flip: Option<bool>,
-    /// Contour: the open chain's lines and arcs (curve ids), 1 to 1000. An arc is a bend of its
-    /// own radius; it must meet the curves beside it tangentially.
+    /// Contour: the open chain's lines and arcs (curve ids), 1 to 1000. Draw its corners sharp:
+    /// each bends at the rule's radius. An arc between two lines, its inside radius under about
+    /// five thicknesses and turning at most 150 degrees, is read as such a corner, drawn in; any
+    /// other arc is a roll that keeps its radius. An arc must meet the curves beside it tangentially.
     #[serde(default)]
     pub curves: Option<StringList>,
     /// Contour: how far the flange runs from the sketch plane, positive.
