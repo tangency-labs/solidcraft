@@ -16136,6 +16136,28 @@ pub(crate) fn face_sel_on(s: &Session, only: Option<&str>, p0: Vec3) -> Option<S
     (d <= tolerance).then(|| Sel::Face { body: body.name.clone(), index, point })
 }
 
+/// What a link of the sketch being edited was picked on, found again by `find` ([`face_sel_on`] or
+/// [`edge_sel_on`]). The link keeps its point `at` in the frame of the sketch's component, so it is
+/// looked up where the view shows that component (#45515).
+///
+/// The pick keeps the link's own name for the body. A further placement of the sketch's part has
+/// another name in the view (`Bar (Part:2)`), and with that one OK would not send what the link holds.
+pub(crate) fn link_sel(s: &Session, body: &str, at: Vec3, find: fn(&Session, Option<&str>, Vec3) -> Option<Sel>) -> Option<Sel> {
+    let component = s.active_sketch.and_then(|id| s.doc.feature(id)).map_or(s.active_component, |f| f.component);
+    let at = solidcraft_engine::doc::apply_point(&feature_frame(s, component), at);
+    if body.is_empty() {
+        return find(s, None, at);
+    }
+    let st = s.model.state();
+    let in_sketch_part = st.body(body).is_some_and(|b| s.doc.model_body_component(b) == component);
+    let shown = if in_sketch_part { s.doc.world_body_name(&st, body, component, &s.feature_path(component)) } else { body.to_string() };
+    let mut sel = find(s, Some(&shown), at)?;
+    if let Sel::Face { body: name, .. } | Sel::Edge { body: name, .. } = &mut sel {
+        *name = body.to_string();
+    }
+    Some(sel)
+}
+
 /// Resolve a stored name on the current input body before placing its pick in the viewport.
 /// Keep the resolved index: a face point can lie on a boundary shared with another face.
 pub(crate) fn named_refill(s: &Session, body: Option<&str>, name: &str, point: Vec3, edge: bool) -> Option<Sel> {

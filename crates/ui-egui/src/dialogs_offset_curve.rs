@@ -17,7 +17,7 @@ use solidcraft_engine::sketch::LinkSource;
 
 use crate::SolveApp;
 use crate::dialogs::tool_body::{ToolBody, render};
-use crate::dialogs::{Dialog, Kind};
+use crate::dialogs::{Dialog, Kind, edge_sel_on, face_sel_on, link_sel};
 use crate::dialogs_surface::Surf;
 use crate::selection::{EDGES, FACES, SKETCH_LINES, SelInput, items};
 use crate::tool_form::Field;
@@ -106,10 +106,9 @@ pub fn command(app: &SolveApp, o: &OffsetCurveOpts, inputs: &[SelInput]) -> Resu
 pub fn for_link(app: &SolveApp, link: &str, source: &LinkSource) -> Option<(OffsetCurveOpts, Vec<SelInput>)> {
     let LinkSource::FaceOffset { body, at, from, distance, tolerance, flip, .. } = source else { return None };
     let s = &app.session;
-    let only = |b: &str| (!b.is_empty()).then_some(b.to_string());
-    let face = crate::dialogs::face_sel_on(s, only(body).as_deref(), *at);
+    let face = link_sel(s, body, *at, face_sel_on);
     let from = match from.as_ref() {
-        LinkSource::Edge { body: of, at } => crate::dialogs::edge_sel_on(s, only(of).as_deref(), *at),
+        LinkSource::Edge { body: of, at } => link_sel(s, of, *at, edge_sel_on),
         LinkSource::SketchCurve { sketch, curve } => Some(Sel::ExternalSketchCurve { sketch: *sketch, id: curve.clone() }),
         _ => None,
     };
