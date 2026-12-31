@@ -48,8 +48,9 @@ first (`cargo install --locked cargo-nextest`, https://nexte.st).
 `cargo xtask ci --affected` is a shorter `ci` that you ask for. It makes the same checks, but of the
 tests it runs only the ones your change is likely to break:
 
-- every test of the modules whose files changed (`src/cmd/sheet.rs` is `cmd::sheet`), or of the whole
-  package when its tests are few or the change does not name a module (`lib.rs`, its manifest);
+- every test of the modules whose files changed (`src/cmd/sheet.rs` is `cmd::sheet`) and of the test
+  programs (`tests/NAME.rs`), or of the whole package when its tests are few or the change does not
+  name a module (`lib.rs`, its manifest, the helpers in `tests/support/`);
 - of the changed packages and all that depend on them, the tests that take CI under 1.5 seconds.
 
 When no code changed, it runs no clippy, tests or web-offline-test. When only `xtask` can be affected,

@@ -2,7 +2,7 @@
 //! workspace's.
 //!
 //! It runs, of the tests a pull request runs (no heavy tests, `.config/nextest.toml`):
-//! - every test of the modules whose files changed. A package whose tests take under
+//! - every test of the modules whose files changed, and of the test programs (`tests/NAME.rs`). A package whose tests take under
 //!   [`SMALL_PACKAGE`] in all runs whole, and so does one where the change cannot be put down to a
 //!   module (its root file, its manifest, or only data files changed);
 //! - of the changed packages and every package that depends on them, the tests that take under
@@ -41,8 +41,12 @@ const CI_REPOSITORY: &str = "tangency-labs/solidcraft";
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Part {
     Whole,
-    /// The tests whose name contains one of these module paths.
-    Modules(BTreeSet<String>),
+    /// The tests whose name contains one of these module paths, and all those of these test programs
+    /// (`tests/NAME.rs`): the names of their tests don't hold the file's.
+    Some {
+        modules: BTreeSet<String>,
+        programs: BTreeSet<String>,
+    },
 }
 
 /// What a change selects.
@@ -56,6 +60,8 @@ pub struct Choice {
     unread: Vec<String>,
     /// Code in `solidcore/` changed, a workspace of its own that `ci` does not test.
     solidcore: bool,
+    /// Some reached package has tests.
+    has_tests: bool,
 }
 
 /// What each test took in CI, in seconds, by nextest's binary id and the test's name.
@@ -195,6 +201,18 @@ fn no_times(why: &str) -> String {
     )
 }
 
+/// Whether a source file in `dir` declares a test.
+fn has_test(dir: &Path) -> bool {
+    std::fs::read_dir(dir).into_iter().flatten().filter_map(|e| e.ok()).any(|entry| {
+        let path = entry.path();
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            return entry.file_name() != "target" && has_test(&path);
+        }
+        let source = if path.extension().is_some_and(|e| e == "rs") { std::fs::read_to_string(&path).unwrap_or_default() } else { String::new() };
+        source.contains("#[test]") || source.contains("proptest!")
+    })
+}
+
 /// nextest's ids of the workspace's test binaries: `package` for a library, `package::name` for an
 /// integration test and `package::kind/name` for the others.
 fn binary_ids(meta: &serde_json::Value) -> BTreeSet<String> {
@@ -245,15 +263,23 @@ fn junit_times(xml: &str) -> Vec<(String, String, f64)> {
 enum Reach {
     /// The tests whose name contains this module path: `src/cmd/sheet/bend.rs` is `cmd::sheet`.
     Module(String),
+    /// The tests of this test program: `tests/NAME.rs` is `NAME`.
+    Program(String),
     /// The whole package.
     Package,
     /// Data or documentation: it says nothing about which tests, so another file has to.
     Unclear,
 }
 
-fn reach(path: &str) -> Reach {
-    if matches!(path, "Cargo.toml" | "build.rs") {
+/// `programs` are the package's test programs.
+fn reach(path: &str, programs: &BTreeSet<String>) -> Reach {
+    // What the test programs share says nothing about which of them use it.
+    if matches!(path, "Cargo.toml" | "build.rs") || ["tests/support/", "tests/common/"].iter().any(|d| path.starts_with(d)) {
         return Reach::Package;
+    }
+    if let Some(program) = path.strip_prefix("tests/").and_then(|p| p.strip_suffix(".rs")).filter(|p| programs.contains(*p)) {
+        // `integration` holds most test files as modules, and its own file only lists them.
+        return if program == "integration" { Reach::Unclear } else { Reach::Program(program.to_string()) };
     }
     // A UI scenario is a test of its own, named after its file.
     if let Some(name) = path.strip_prefix("tests/scenarios/").and_then(|p| p.strip_suffix(".json")) {
@@ -271,16 +297,18 @@ fn reach(path: &str) -> Reach {
 }
 
 /// What runs of a package, from its changed files (paths in the package) and its tests' times.
-fn part(files: &[&str], package: &str, times: &Times) -> Part {
-    let mut modules = BTreeSet::new();
-    for r in files.iter().map(|f| reach(f)) {
+fn part(files: &[&str], package: &str, all_programs: &BTreeSet<String>, times: &Times) -> Part {
+    let (mut modules, mut programs) = (BTreeSet::new(), BTreeSet::new());
+    for r in files.iter().map(|f| reach(f, all_programs)) {
         match r {
             Reach::Package => return Part::Whole,
             Reach::Module(m) => drop(modules.insert(m)),
+            Reach::Program(p) => drop(programs.insert(p)),
             Reach::Unclear => {}
         }
     }
-    if modules.is_empty() || !times.knows(package) || times.total(package) < SMALL_PACKAGE { Part::Whole } else { Part::Modules(modules) }
+    let unclear = modules.is_empty() && programs.is_empty();
+    if unclear || !times.knows(package) || times.total(package) < SMALL_PACKAGE { Part::Whole } else { Part::Some { modules, programs } }
 }
 
 /// What `affected.py --changed` prints: the packages, the files it found none for, and whether a
@@ -301,6 +329,9 @@ pub struct Reached {
     packages: BTreeSet<String>,
     unread: Vec<String>,
     solidcore: bool,
+    has_tests: bool,
+    /// The test programs of each changed package.
+    programs: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// `xtask`, when it is all that `packages` holds.
@@ -327,22 +358,37 @@ impl Reached {
                 (p, files)
             })
             .collect();
-        Ok(Self { changed, packages, unread, solidcore })
+        let has_tests = dirs.iter().any(|(dir, name)| packages.contains(name) && has_test(&root.join(dir)));
+        let programs = binary_ids(meta).iter().filter_map(|id| id.split_once("::")).filter(|(_, name)| !name.contains('/')).fold(
+            BTreeMap::<String, BTreeSet<String>>::new(),
+            |mut all, (package, name)| {
+                all.entry(package.to_string()).or_default().insert(name.to_string());
+                all
+            },
+        );
+        Ok(Self { changed, packages, unread, solidcore, has_tests, programs })
     }
 
-    /// Whether test times decide what runs: not for a change to no code, nor to xtask alone, which
-    /// runs whole.
+    /// Whether test times decide what runs: not for a change to no code or to packages without tests,
+    /// nor to xtask alone, which runs whole.
     pub fn needs_times(&self) -> bool {
-        !self.packages.is_empty() && only_xtask(&self.packages).is_none()
+        self.has_tests && !self.packages.is_empty() && only_xtask(&self.packages).is_none()
     }
 
     /// The tests to run, by their `times`.
     pub fn choose(self, times: &Times) -> Choice {
         let part = |(p, files): (String, Vec<String>)| {
-            let part = part(&files.iter().map(String::as_str).collect::<Vec<_>>(), &p, times);
+            let programs = self.programs.get(&p).cloned().unwrap_or_default();
+            let part = part(&files.iter().map(String::as_str).collect::<Vec<_>>(), &p, &programs, times);
             (p, part)
         };
-        Choice { changed: self.changed.into_iter().map(part).collect(), reached: self.packages, unread: self.unread, solidcore: self.solidcore }
+        Choice {
+            changed: self.changed.into_iter().map(part).collect(),
+            reached: self.packages,
+            unread: self.unread,
+            solidcore: self.solidcore,
+            has_tests: self.has_tests,
+        }
     }
 }
 
@@ -367,6 +413,11 @@ impl Choice {
         !self.reached.is_empty()
     }
 
+    /// Whether any package it reaches has a test to run.
+    pub fn has_tests(&self) -> bool {
+        self.has_tests
+    }
+
     /// The one package to check, build and test; none for the whole workspace. Only `xtask` is worth
     /// building alone. Nothing depends on it, and it has no doc tests and no wasm build. For the
     /// others, `-p` works out their dependencies' features anew, which builds the kernel a second
@@ -382,10 +433,12 @@ impl Choice {
     }
 
     /// Whether a changed package's own part covers this test.
-    fn by_change(&self, package: &str, test: &str) -> bool {
-        match self.changed.get(package) {
+    fn by_change(&self, binary: &str, test: &str) -> bool {
+        match self.changed.get(package_of(binary)) {
             Some(Part::Whole) => true,
-            Some(Part::Modules(m)) => m.iter().any(|m| test.contains(m.as_str())),
+            Some(Part::Some { modules, programs }) => {
+                modules.iter().any(|m| test.contains(m.as_str())) || binary.split_once("::").is_some_and(|(_, name)| programs.contains(name))
+            }
             None => false,
         }
     }
@@ -396,7 +449,11 @@ impl Choice {
         for (package, part) in &self.changed {
             terms.push(match part {
                 Part::Whole => format!("package(={package})"),
-                Part::Modules(m) => format!("(package(={package}) & {})", any_of(m.iter().map(|m| format!("test(~{})", escaped(m))))),
+                Part::Some { modules, programs } => {
+                    let modules = modules.iter().map(|m| format!("test(~{})", escaped(m)));
+                    let programs = programs.iter().map(|p| format!("binary_id(={package}::{p})"));
+                    format!("(package(={package}) & {})", any_of(modules.chain(programs)))
+                }
             });
         }
         for package in self.reached.iter().filter(|p| self.changed.get(*p) != Some(&Part::Whole)) {
@@ -417,13 +474,29 @@ impl Choice {
     /// What runs and what does not, for the reader.
     pub fn report(&self, times: &Times, cpus: usize) -> String {
         let mut s = String::new();
+        if self.solidcore {
+            s.push_str("ci: --affected: solidcore/ changed: ci does not test that workspace: run `cargo xtask fast` too\n");
+        }
         if !self.code_changed() {
-            return "ci: --affected: no code changed: no clippy, tests or web-offline-test\n".into();
+            let what = if self.solidcore { "no other code" } else { "no code" };
+            let _ = writeln!(s, "ci: --affected: {what} changed: no clippy, tests or web-offline-test");
+            return s;
+        }
+        if !self.has_tests {
+            let _ = writeln!(
+                s,
+                "ci: --affected: only packages without tests are affected: {}",
+                self.reached.iter().cloned().collect::<Vec<_>>().join(", ")
+            );
+            return s;
         }
         for (package, part) in &self.changed {
             let what = match part {
                 Part::Whole => "all its tests".to_string(),
-                Part::Modules(m) => format!("the tests of {}", m.iter().cloned().collect::<Vec<_>>().join(", ")),
+                Part::Some { modules, programs } => {
+                    let programs = programs.iter().map(|p| format!("tests/{p}.rs"));
+                    format!("the tests of {}", modules.iter().cloned().chain(programs).collect::<Vec<_>>().join(", "))
+                }
             };
             let _ = writeln!(s, "ci: --affected: {package} changed: {what}");
         }
@@ -445,13 +518,11 @@ impl Choice {
         for f in &self.unread {
             let _ = writeln!(s, "ci: --affected: no package was found for {f}: only the merge batch tests it");
         }
-        if self.solidcore {
-            s.push_str("ci: --affected: solidcore/ changed: ci does not test that workspace: run `cargo xtask fast` too\n");
-        }
+        // CI's times hold the heavy tests too, which the profile's own filter leaves out: hence "at most".
         let (mut run, mut run_time, mut left, mut left_time) = (0usize, 0.0, 0usize, 0.0);
         for (binary, tests) in times.0.iter().filter(|(b, _)| self.reached.contains(package_of(b))) {
             for (test, time) in tests {
-                if *time < QUICK || self.by_change(package_of(binary), test) {
+                if *time < QUICK || self.by_change(binary, test) {
                     (run, run_time) = (run + 1, run_time + time);
                 } else {
                     (left, left_time) = (left + 1, left_time + time);
@@ -460,9 +531,9 @@ impl Choice {
         }
         let minutes = |t: f64| (t / 60.0 / cpus.max(1) as f64).ceil();
         if run + left > 0 {
-            let _ = write!(s, "ci: --affected: {run} tests, about {} min at CI's speed on {cpus} CPUs", minutes(run_time));
+            let _ = write!(s, "ci: --affected: at most {run} tests, about {} min at CI's speed on {cpus} CPUs", minutes(run_time));
             if left > 0 {
-                let _ = write!(s, "; {left} slower ones (about {} min) are left to the merge batch", minutes(left_time));
+                let _ = write!(s, "; {left} slower ones (about {} min) are left to the merge batch and the nightly run", minutes(left_time));
             }
             s.push('\n');
         }
@@ -474,8 +545,12 @@ impl Choice {
 mod tests {
     use super::*;
 
+    fn set(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|s| s.to_string()).collect()
+    }
+
     fn modules(m: &[&str]) -> Part {
-        Part::Modules(m.iter().map(|s| s.to_string()).collect())
+        Part::Some { modules: set(m), programs: set(&[]) }
     }
 
     fn times(rows: &[(&str, &str, f64)]) -> Times {
@@ -490,6 +565,7 @@ mod tests {
         Choice {
             changed: changed.iter().map(|(p, m)| (p.to_string(), m.clone())).collect(),
             reached: reached.iter().map(|s| s.to_string()).collect(),
+            has_tests: true,
             ..Choice::default()
         }
     }
@@ -497,18 +573,22 @@ mod tests {
     #[test]
     fn a_file_reaches_its_module() {
         let module = |m: &str| Reach::Module(m.to_string());
-        assert_eq!(reach("src/cmd/sheet.rs"), module("cmd::sheet"));
-        assert_eq!(reach("src/cmd/sheet/bend_tests.rs"), module("cmd::sheet"));
-        assert_eq!(reach("src/cmd/sheet_tests.rs"), module("cmd::sheet"));
-        assert_eq!(reach("src/eval/mod.rs"), module("eval"));
-        assert_eq!(reach("src/tests/loft_spacing.rs"), module("loft_spacing"));
-        assert_eq!(reach("tests/unit/cmd/features/sweep.rs"), module("cmd::features"));
-        assert_eq!(reach("tests/shell_regressions.rs"), module("shell_regressions"));
-        assert_eq!(reach("tests/scenarios/forms_add_face.json"), module("forms_add_face"));
-        for whole in ["src/lib.rs", "src/main.rs", "src/tests.rs", "Cargo.toml", "build.rs"] {
-            assert_eq!(reach(whole), Reach::Package, "{whole}");
+        let programs = set(&["integration", "step_export"]);
+        assert_eq!(reach("src/cmd/sheet.rs", &programs), module("cmd::sheet"));
+        assert_eq!(reach("src/cmd/sheet/bend_tests.rs", &programs), module("cmd::sheet"));
+        assert_eq!(reach("src/cmd/sheet_tests.rs", &programs), module("cmd::sheet"));
+        assert_eq!(reach("src/eval/mod.rs", &programs), module("eval"));
+        assert_eq!(reach("src/tests/loft_spacing.rs", &programs), module("loft_spacing"));
+        assert_eq!(reach("tests/unit/cmd/features/sweep.rs", &programs), module("cmd::features"));
+        assert_eq!(reach("tests/shell_regressions.rs", &programs), module("shell_regressions"));
+        assert_eq!(reach("tests/scenarios/forms_add_face.json", &programs), module("forms_add_face"));
+        // A test program's tests don't carry its name, and `integration` only lists the files it holds.
+        assert_eq!(reach("tests/step_export.rs", &programs), Reach::Program("step_export".into()));
+        assert_eq!(reach("tests/integration.rs", &programs), Reach::Unclear);
+        for whole in ["tests/support/session.rs", "tests/common/mod.rs", "src/lib.rs", "src/main.rs", "src/tests.rs", "Cargo.toml", "build.rs"] {
+            assert_eq!(reach(whole, &programs), Reach::Package, "{whole}");
         }
-        assert_eq!(reach("src/tests/fixtures/a.sc"), Reach::Unclear);
+        assert_eq!(reach("src/tests/fixtures/a.sc", &programs), Reach::Unclear);
     }
 
     /// A package runs whole when it is small, when nothing says which of its tests, or when a file
@@ -516,12 +596,15 @@ mod tests {
     #[test]
     fn a_package_runs_whole_unless_its_modules_say_which_tests() {
         let t = times(&[("big", "cmd::a::x", 700.0), ("small", "a::x", 5.0)]);
-        assert_eq!(part(&["src/cmd/a.rs", "src/tests/fixtures/f.sc"], "big", &t), modules(&["cmd::a"]));
-        assert_eq!(part(&["src/cmd/a.rs", "src/lib.rs"], "big", &t), Part::Whole);
-        assert_eq!(part(&["src/tests/fixtures/f.sc"], "big", &t), Part::Whole);
-        assert_eq!(part(&[], "big", &t), Part::Whole);
-        assert_eq!(part(&["src/a.rs"], "small", &t), Part::Whole);
-        assert_eq!(part(&["src/a.rs"], "never-timed", &t), Part::Whole);
+        let programs = set(&["step_export"]);
+        let both = Part::Some { modules: set(&["cmd::a"]), programs: set(&["step_export"]) };
+        assert_eq!(part(&["src/cmd/a.rs", "tests/step_export.rs"], "big", &programs, &t), both);
+        assert_eq!(part(&["src/cmd/a.rs", "src/tests/fixtures/f.sc"], "big", &programs, &t), modules(&["cmd::a"]));
+        assert_eq!(part(&["src/cmd/a.rs", "src/lib.rs"], "big", &programs, &t), Part::Whole);
+        assert_eq!(part(&["src/tests/fixtures/f.sc"], "big", &programs, &t), Part::Whole);
+        assert_eq!(part(&[], "big", &programs, &t), Part::Whole);
+        assert_eq!(part(&["src/a.rs"], "small", &programs, &t), Part::Whole);
+        assert_eq!(part(&["src/a.rs"], "never-timed", &programs, &t), Part::Whole);
     }
 
     #[test]
@@ -543,13 +626,35 @@ mod tests {
         let r = c.report(&t, 1);
         assert!(r.contains("engine changed: the tests of cmd::a\n"), "{r}");
         assert!(r.contains("io changed: all its tests\n"), "{r}");
-        assert!(r.contains("3 tests, about 1 min at CI's speed on 1 CPUs; 2 slower ones"), "{r}");
+        assert!(r.contains("at most 3 tests, about 1 min at CI's speed on 1 CPUs; 2 slower ones"), "{r}");
         assert!(r.contains("(3 in all), the tests that take CI under 1.5 s"), "{r}");
         let r = c.report(&Times::default(), 1);
         assert!(r.contains("without CI's test times, all the tests of the packages that depend on them (3 in all)"), "{r}");
         assert!(!r.contains("under") && !r.contains(" min "), "{r}");
         let whole = choice(&[("ui", Part::Whole)], &["ui"]).report(&t, 1);
-        assert_eq!(whole, "ci: --affected: ui changed: all its tests\nci: --affected: 1 tests, about 1 min at CI's speed on 1 CPUs\n");
+        assert_eq!(whole, "ci: --affected: ui changed: all its tests\nci: --affected: at most 1 tests, about 1 min at CI's speed on 1 CPUs\n");
+    }
+
+    /// A changed test file runs its own slow tests: the program is named, as no test's name holds it.
+    #[test]
+    fn a_changed_test_program_runs_whole() {
+        let t = times(&[("engine::step_export", "a_sphere_cut_exports", 9.0), ("engine::other", "slow", 9.0), ("engine", "slow", 9.0)]);
+        let c = choice(&[("engine", Part::Some { modules: set(&["cmd::a"]), programs: set(&["step_export"]) })], &["engine"]);
+        let f = c.filter("all()", &t);
+        assert!(f.starts_with("(all()) & ((package(=engine) & (test(~cmd::a) | binary_id(=engine::step_export))) | "), "{f}");
+        assert!(c.by_change("engine::step_export", "a_sphere_cut_exports"));
+        assert!(!c.by_change("engine::other", "slow") && !c.by_change("engine", "slow"));
+        let r = c.report(&t, 1);
+        assert!(r.contains("engine changed: the tests of cmd::a, tests/step_export.rs\n"), "{r}");
+        assert!(r.contains("at most 1 tests") && r.contains("; 2 slower ones"), "{r}");
+    }
+
+    /// A change in solidcore/ alone still says that ci does not test it.
+    #[test]
+    fn solidcore_is_named_even_when_nothing_else_changed() {
+        let r = Choice { solidcore: true, ..Choice::default() }.report(&Times::default(), 1);
+        assert!(r.contains("run `cargo xtask fast` too\n") && r.contains("no other code changed"), "{r}");
+        assert_eq!(Choice::default().report(&Times::default(), 1), "ci: --affected: no code changed: no clippy, tests or web-offline-test\n");
     }
 
     #[test]
@@ -597,14 +702,17 @@ mod tests {
     /// Only a change that more than xtask can feel asks CI for its times.
     #[test]
     fn times_are_asked_for_only_when_they_decide_something() {
-        let reached = |p: &[&str]| Reached {
+        let reached = |p: &[&str], has_tests: bool| Reached {
             changed: BTreeMap::new(),
-            packages: p.iter().map(|s| s.to_string()).collect(),
+            packages: set(p),
             unread: Vec::new(),
             solidcore: false,
+            has_tests,
+            programs: BTreeMap::new(),
         };
-        assert!(!reached(&[]).needs_times() && !reached(&["xtask"]).needs_times());
-        assert!(reached(&["solidcraft-ui-egui"]).needs_times() && reached(&["solidcraft-ui-egui", "xtask"]).needs_times());
+        assert!(!reached(&[], true).needs_times() && !reached(&["xtask"], true).needs_times());
+        assert!(reached(&["solidcraft-ui-egui"], true).needs_times() && reached(&["solidcraft-ui-egui", "xtask"], true).needs_times());
+        assert!(!reached(&["solidcraft-quicklook"], false).needs_times());
     }
 
     /// What [`Choice::build_only`] relies on: checking xtask alone leaves nothing out.
@@ -658,7 +766,11 @@ mod tests {
         let choose = |p: &str| Reached::by(&root, &meta, &[p.to_string()]).unwrap().choose(&Times::default());
         assert!(!choose("docs/book/src/dev/testing.md").code_changed());
         assert_eq!(choose(".agents/skills/solidcraft-tests/SKILL.md").build_only(), Some("xtask"));
+        let quicklook = choose("apps/solidcraft-quicklook/src/lib.rs");
+        assert!(quicklook.code_changed() && !quicklook.has_tests(), "{quicklook:?}");
+        assert_eq!(quicklook.report(&Times::default(), 1), "ci: --affected: only packages without tests are affected: solidcraft-quicklook\n");
         let engine = choose("crates/engine/src/cmd/sheet.rs");
+        assert!(engine.has_tests());
         assert!(engine.changed.contains_key("solidcraft-engine") && engine.reached.contains("solidcraft-ui-egui"), "{engine:?}");
         assert!(engine.reached.len() > engine.changed.len());
     }
