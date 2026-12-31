@@ -73,6 +73,20 @@ struct Moved {
     ahead: Option<Model>,
 }
 
+/// Stops `build` at once. What it built and nobody took up is freed beside the window.
+fn end_build(build: Option<Build>) {
+    if let Some(build) = build {
+        build.progress.cancel();
+        free_beside(build);
+    }
+}
+
+/// Drops `what`, which may hold a whole design's bodies, off the window's thread: freeing them there
+/// held it for up to 0.1 s. Where no thread starts, the closure is dropped, and `what` with it.
+pub(super) fn free_beside(what: impl Send + 'static) {
+    let _ = std::thread::Builder::new().name("old bodies".into()).spawn(move || drop(what));
+}
+
 impl Drop for Build {
     /// A build nobody takes any more stops at its next feature.
     fn drop(&mut self) {
@@ -280,7 +294,7 @@ impl Session {
     /// Lets that build go, whether it runs or not: the design stays on solidcore until it is opened
     /// again, which tries again.
     pub fn cancel_kernel_trial(&mut self) {
-        self.kernel_trial = None;
+        self.end_kernel_trial();
         self.moved_to = None;
     }
 
@@ -295,16 +309,24 @@ impl Session {
     ///
     /// Where Redo went to a step the designs' kernel built, there is nothing left to build.
     pub fn rest_kernel_trial(&mut self, busy: bool) {
-        let doc = &self.doc;
-        if self.kernel_trial.as_ref().is_some_and(|trial| doc.runs_on.name() == Some(trial.kernel.name())) {
-            self.kernel_trial = None;
+        if self.kernel_trial.as_ref().is_some_and(|trial| self.doc.runs_on.name() == Some(trial.kernel.name())) {
+            self.end_kernel_trial();
         }
+        let doc = &self.doc;
         if let Some(trial) = &mut self.kernel_trial
             && let Some(build) = &mut trial.build
         {
             if !build.is_of(doc) || (busy && build.runs()) {
-                trial.build = None;
+                end_build(trial.build.take());
             }
+        }
+    }
+
+    /// Stops the build at once, and lets go of it and of the design as it was opened.
+    fn end_kernel_trial(&mut self) {
+        if let Some(mut trial) = self.kernel_trial.take() {
+            end_build(trial.build.take());
+            free_beside(trial);
         }
     }
 
@@ -366,7 +388,7 @@ impl Session {
             (trial.build, trial.too_large) = (None, Some(self.doc.clone()));
             return;
         }
-        self.kernel_trial = None;
+        self.end_kernel_trial();
         match end {
             Some(Outcome::NoRoom) => {}
             None => {

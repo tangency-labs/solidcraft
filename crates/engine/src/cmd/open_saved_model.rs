@@ -4131,9 +4131,7 @@ impl Session {
         }
         self.background_checks = background;
         self.model.unprime_after(offered);
-        // Freeing the old model held the window for up to 0.1 s. Where no thread starts, the
-        // closure is dropped, and the model with it.
-        let _ = std::thread::Builder::new().name("old model".into()).spawn(move || drop(old));
+        super::kernel_trial::free_beside(old);
         #[cfg(test)]
         TAKING.with(|n| n.set(self.model.recomputed - before));
     }
