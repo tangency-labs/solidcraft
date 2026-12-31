@@ -582,15 +582,19 @@ fn settle_unstitch(s: &mut Session, saved: Option<&SavedModel>) -> Vec<String> {
         s.doc.features.iter().enumerate().filter(|(at, f)| feature_active(&s.doc, *at, f) && is_open_unstitch(f)).map(|(at, f)| (at, f.id)).collect();
     let mut notes = Vec::new();
     if !unstitch_ids.is_empty() {
-        // Evaluate fresh so every Unstitch runs in the new deterministic order rather than a
-        // cached pre-change state from the saved model. If cancelled, keep the marker so a later
-        // open settles the names.
-        if !evaluate_afresh(s) {
-            return Vec::new();
-        }
         let states = saved.and_then(|m| m.states_after().ok()).unwrap_or_default();
         let final_saved = saved.and_then(|m| m.final_state().ok());
+        let mut fresh = false;
         for &(at, id) in &unstitch_ids {
+            if !fresh && state_after(s, id).is_some_and(|after| !after.has_face_history()) {
+                // Results taken from a saved model don't say what their faces came from, and what
+                // was made from them may have its pieces in the old order. If cancelled, keep the
+                // marker so a later open settles the names.
+                if !evaluate_afresh(s) {
+                    return Vec::new();
+                }
+                fresh = true;
+            }
             let exact_was = states.get(at).and_then(Option::as_deref);
             let ok = if exact_was.is_some() {
                 reconcile_unstitch(s, id, exact_was)

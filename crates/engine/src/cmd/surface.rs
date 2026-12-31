@@ -9580,27 +9580,36 @@ mod tests {
         assert!((trans_areas[0].1 - trans_areas[1].1).abs() < 1e-6, "translation swapped Body2: {trans_areas:?}");
         assert!((trans_areas[0].2 - trans_areas[1].2).abs() < 1e-6, "translation swapped Body3: {trans_areas:?}");
 
-        // Older design whose Unstitch is suppressed on open: settling preserves `unstitch_named_before`,
-        // and unsuppressing the Unstitch emits a check warning for the dependent Thicken and clears it.
-        let mut sup_json = legacy_json;
-        for feat in sup_json["features"].as_array_mut().unwrap().iter_mut() {
-            if feat["type"] == "unstitch" {
-                feat["suppressed"] = json!(true);
+        // Older design whose Unstitch is suppressed or behind the history marker on open: settling
+        // preserves `unstitch_named_before`, and bringing the Unstitch back (unsuppressing or
+        // rolling the marker forward) emits a check warning for the dependent Thicken and clears it.
+        for rolled_back in [false, true] {
+            let mut deferred_json = legacy_json.clone();
+            let unstitch_at = deferred_json["features"].as_array().unwrap().iter().position(|f| f["type"] == "unstitch").unwrap();
+            if rolled_back {
+                deferred_json["marker"] = json!(unstitch_at);
+            } else {
+                deferred_json["features"][unstitch_at]["suppressed"] = json!(true);
             }
+            let deferred_doc = solidcraft_doc::format::read(&deferred_json.to_string()).unwrap();
+            let mut deferred_s = Session::opened(deferred_doc, None);
+            let said = crate::cmd::piece_names::settle(&mut deferred_s, None);
+            assert!(said.is_empty(), "rolled_back={rolled_back}: deferred Unstitch should not warn on open: {said:?}");
+            assert!(deferred_s.doc.unstitch_named_before, "rolled_back={rolled_back}: deferred Unstitch must keep unstitch_named_before");
+            let reply = if rolled_back {
+                deferred_s.execute("timeline.rollback", &json!({"position": "end"})).unwrap()
+            } else {
+                let unstitch_name =
+                    deferred_s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Unstitch { .. })).unwrap().name.clone();
+                deferred_s.execute("timeline.suppress", &json!({"feature": unstitch_name, "suppressed": false})).unwrap()
+            };
+            let warnings = reply["warnings"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            assert!(
+                warnings.iter().any(|w| w.as_str().is_some_and(|s| s.contains(crate::cmd::piece_names::STEPS_TO_CHECK))),
+                "rolled_back={rolled_back}: bringing back deferred Unstitch must warn about dependent Thicken: {reply}"
+            );
+            assert!(!deferred_s.doc.unstitch_named_before, "rolled_back={rolled_back}: flag clears once no deferred Unstitch remains");
         }
-        let sup_doc = solidcraft_doc::format::read(&sup_json.to_string()).unwrap();
-        let mut sup_s = Session::opened(sup_doc, None);
-        let said = crate::cmd::piece_names::settle(&mut sup_s, None);
-        assert!(said.is_empty(), "suppressed Unstitch should not warn on open: {said:?}");
-        assert!(sup_s.doc.unstitch_named_before, "suppressed Unstitch must keep unstitch_named_before until brought back");
-        let unstitch_name = sup_s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Unstitch { .. })).unwrap().name.clone();
-        let reply = sup_s.execute("timeline.suppress", &json!({"feature": unstitch_name, "suppressed": false})).unwrap();
-        let warnings = reply["warnings"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-        assert!(
-            warnings.iter().any(|w| w.as_str().is_some_and(|s| s.contains(crate::cmd::piece_names::STEPS_TO_CHECK))),
-            "unsuppressing deferred Unstitch must warn about dependent Thicken: {reply}"
-        );
-        assert!(!sup_s.doc.unstitch_named_before, "flag clears once no deferred Unstitch remains");
     }
 
     #[cfg(feature = "solidcore")]
