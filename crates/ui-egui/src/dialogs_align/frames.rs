@@ -158,6 +158,16 @@ pub(crate) fn shown_frames(app: &SolveApp, d: &Dialog, ctx: &egui::Context) -> (
     ([moved, to], marked)
 }
 
+/// Where the letter of an arrow that ends at `end` along `dir` goes: past the letters in `taken`
+/// that are in its way, as after a turn, where arrows of different directions end together.
+fn letter_place(end: egui::Pos2, dir: egui::Vec2, taken: &[egui::Rect]) -> egui::Rect {
+    // The places are far enough apart that a letter covers no more than two of them, so of
+    // two for each letter and one more, one is free.
+    let place = |step: usize| egui::Rect::from_center_size(end + dir * (12. + 26. * step as f32), egui::Vec2::splat(18.));
+    let last = 2 * taken.len();
+    (0..last).map(place).find(|p| !taken.iter().any(|t| t.intersects(*p))).unwrap_or_else(|| place(last))
+}
+
 pub(crate) fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &Dialog) {
     let t = Tokens::get();
     let allowed = axes(d);
@@ -195,11 +205,9 @@ pub(crate) fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &
             }
             if let Some(dir) = cad_values::Vec2::new(delta.x.into(), delta.y.into()).unit_above(14.) {
                 let dir = egui::vec2(dir.x as f32, dir.y as f32);
-                // Past the letter of another direction that ends there too, as after a turn.
-                let place = |steps: usize| egui::Rect::from_center_size(end + dir * (12. + 20. * steps as f32), egui::Vec2::splat(18.));
-                let steps = labels.iter().filter(|taken| taken.intersects(place(0))).count();
-                let center = place(steps).center();
-                labels.push(place(steps));
+                let place = letter_place(end, dir, &labels);
+                let center = place.center();
+                labels.push(place);
                 painter.circle_filled(center, 9., t.panel);
                 painter.circle_stroke(center, 9., egui::Stroke::new(1.5, color));
                 painter.text(center, egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(t.font_small), t.text);

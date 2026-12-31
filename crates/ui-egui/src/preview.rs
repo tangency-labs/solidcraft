@@ -388,6 +388,8 @@ struct AlignEase {
     start: f64,
     from: solidcraft_engine::doc::Mat,
     to: solidcraft_engine::doc::Mat,
+    /// The Match frames picks `built` was computed for: the shown ones from its first step on.
+    picks: Option<Box<crate::dialogs_align::frames::Picks>>,
     built: Built,
 }
 
@@ -887,6 +889,8 @@ impl PreviewState {
     }
 
     fn apply(&mut self, key: u64, job: Job) {
+        // The picks of the result on screen.
+        let before = self.shown_frame_picks.clone();
         self.note_fit(self.stream_now, &job);
         // An Align result is accepted only for its own command key. Its
         // animation can still paint after the user picks a different frame.
@@ -904,7 +908,9 @@ impl PreviewState {
             let same = self.align_ease.as_ref().map_or(&self.replaced, |e| &e.built.replaced) == &built.replaced;
             let from = self.align_pose.filter(|_| same).unwrap_or(solidcraft_engine::doc::IDENTITY);
             self.shown_key = Some(key);
-            self.align_ease = Some(AlignEase { key, start: crate::now_ms(), from, to, built });
+            // This frame still shows the result before it: the new picks go with the ease.
+            let picks = std::mem::replace(&mut self.shown_frame_picks, before);
+            self.align_ease = Some(AlignEase { key, start: crate::now_ms(), from, to, picks, built });
             return;
         }
         // Anything else ends an eased move, and the part is shown where it stands again, unless
@@ -1617,6 +1623,7 @@ fn step_align(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     let Some(ease) = app.preview.align_ease.take() else { return };
+    app.preview.shown_frame_picks = ease.picks.clone();
     let t = (crate::now_ms() - ease.start) / ALIGN_EASE_MS;
     let bodies = ease.built.replaced.clone();
     let centre = {

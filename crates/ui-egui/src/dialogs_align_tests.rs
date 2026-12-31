@@ -1483,6 +1483,72 @@ fn arrows_that_fall_together_are_drawn_once_and_keep_the_marks() {
     assert_eq!((rings(&h), squares(&h)), (marks.0 + 3, marks.1 + 1), "so does the fixed travel along U");
 }
 
+/// A quarter turn on the target, seen so that an arrow of the target and two of the part end
+/// together: each letter has its own place, none covers another.
+#[test]
+fn three_arrows_that_end_together_keep_their_letters_apart() {
+    let mut h = latch_and_tray(false);
+    set_flip(&mut h, true);
+    if let Some(Kind::Align { angle, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        *angle = "90 deg".into();
+    }
+    until_shown(&mut h, |_| {});
+    let ctx = egui::Context::default();
+    let ([from, to], _) = crate::dialogs_align::frames::shown_frames(&h.app, h.app.dialog.as_ref().unwrap(), &ctx);
+    let (from, to) = (from.unwrap(), to.unwrap());
+    let way = |m: &solidcraft_engine::doc::Mat, i: usize| Vec3::new(m[i][0], m[i][1], m[i][2]);
+    let shared = [0, 1].map(|i| way(&from, i)).into_iter().find(|a| [0, 1].iter().any(|&i| way(&to, i).dist(*a) < 1e-9)).unwrap();
+    h.app.cam = h.app.cam.looking_from(Vec3::Z - shared);
+    h.frames(3);
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let end = |way: Vec3| proj.to_screen(way_end(&h, way)).unwrap();
+    assert!(end(shared).distance(end(Vec3::Z)) < 3.0, "W ends with the two arrows along {shared:?}");
+    let placed = ["U", "V", "W"].map(|label| letters(&h, label));
+    assert_eq!(placed.each_ref().map(Vec::len), [2, 2, 1]);
+    let placed = placed.concat();
+    for (i, a) in placed.iter().enumerate() {
+        for b in &placed[i + 1..] {
+            assert!(a.distance(*b) > 17.0, "letters at {a:?} and {b:?} cover each other");
+        }
+    }
+}
+
+/// Where an arrow along `way` ends that starts in the middle of the tray's top.
+fn way_end(h: &Harness, way: Vec3) -> Vec3 {
+    Vec3::new(20.0, 2.0, 2.0) + way * (h.app.cam.half_height() * 0.16)
+}
+
+/// With another part picked as From, its arrows never take the move of the part shown before:
+/// they stay on the new part until the preview moves that one.
+#[test]
+fn the_arrows_of_a_new_from_part_never_take_the_move_of_the_part_before() {
+    let mut h = latch_and_tray(false);
+    let by = Vec3::new(0.0, 12.0, 0.0);
+    h.app.run("solid.box", json!({"length": 10, "width": 4, "height": 2, "corner": [0, 12, 0], "body_name": "Key"})).unwrap();
+    until_shown(&mut h, |_| {});
+    assert_eq!(h.app.preview.effective_replaced(), ["Latch"]);
+    for input in [1, 3] {
+        match &mut h.app.dialog.as_mut().unwrap().inputs[input].items[0] {
+            Sel::Face { body, point, .. } | Sel::Edge { body, point, .. } => {
+                *body = "Key".into();
+                *point += by;
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    let mut taken_in = 0;
+    until_shown(&mut h, |h| {
+        if h.app.preview.effective_replaced().iter().any(|body| body == "Key") {
+            return;
+        }
+        taken_in += usize::from(h.app.preview.align_ease().0);
+        assert!(letter_on(h, "U", Vec3::new(5.0, 2.0, 2.0) + by, Vec3::X), "the arrows are on the Key where it stands");
+    });
+    assert!(taken_in > 0, "seen in the frame that takes the new result in");
+    assert_eq!(h.app.preview.effective_replaced(), ["Key"]);
+    assert!(letter_on(&h, "U", Vec3::new(20.0, 2.0, 2.0), Vec3::Y), "then they go with it");
+}
+
 /// The move given for each body is the one the preview draws: it takes the body's points before to
 /// its points after, for a lone body, a component used twice whose copies go different ways, and
 /// a component moved whole.
