@@ -1164,8 +1164,9 @@ fn a_turn_about_a_construction_axis_is_made_again_when_the_part_it_turns_is_move
     assert!(same_box(live, by_hand) && same_box(opened, by_hand), "live {live:?}, opened again {opened:?}");
     // A turn that also takes another axis along, about an axis of the part, 25 mm along X now and
     // 32 once the part has moved 7 mm: the lid, x 0 to 10, goes to 40 to 50 and then to 54 to 64.
+    // The axis's points are given in the world, though the part it is made in is 5 mm along X.
     run(&mut s, "component.activate", json!({"component": "Part"}));
-    run(&mut s, "construct.axis.two_points", json!({"a": {"point": [20, 0, 0]}, "b": {"point": [20, 0, 10]}, "name": "Pin"}));
+    run(&mut s, "construct.axis.two_points", json!({"a": {"point": [25, 0, 0]}, "b": {"point": [25, 0, 10]}, "name": "Pin"}));
     run(&mut s, "component.activate", json!({"component": "root"}));
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Lid"}));
     let turn = json!({"bodies": ["Lid"], "origin": [25, 0, 0], "axis": [0, 0, 1], "angle": "180 deg", "about": {"axis": "Pin"}, "carry": ["Post"]});
