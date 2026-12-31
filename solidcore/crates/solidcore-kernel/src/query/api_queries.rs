@@ -4239,6 +4239,60 @@ pub fn vertex_match_tolerance(largest_tolerance: f64, size: f64) -> f64 {
     largest_tolerance.max(size * 1e-9) * 10.0
 }
 
+/// [`edgeuse_binormal_away_from`] for a `foot` that is the nearest point of an edge from one of
+/// `ends` to the other, where the direction's lean along that edge is not counted as leading away.
+/// The direction leans where the edge is rounded, whose nearest point lies a little to one side,
+/// and where the point lies beyond an end of the edge, straight or not: that end is then nearest. A
+/// line running straight on from the edge would seem to lead away on one of its sides. The lean is
+/// the part of the direction along the line between the `ends`, laid in the face's tangent plane at
+/// the point; the lesser of the binormal's part with it and without it is given. From inside a
+/// straight edge on a flat face there is none.
+///
+/// A direction that leads more along that line than across it (over 45 degrees) is no lean: the
+/// face has turned since, as round a bent tube. It is taken as it is, and so is one where the
+/// line stands square to the face. Not upstream.
+///
+/// # Errors
+///
+/// Those of [`edgeuse_binormal_away_from`].
+pub fn edgeuse_binormal_away_from_edge(
+    k: &Kernel,
+    brep: &mut Brep,
+    eu: EdgeuseId,
+    fraction: f64,
+    foot: Point3,
+    ends: [Point3; 2],
+) -> Result<Option<f64>> {
+    let Some(part) = edgeuse_binormal_away_from(k, brep, eu, fraction, foot)? else {
+        return Ok(None);
+    };
+    if part <= 0.0 {
+        return Ok(Some(part));
+    }
+    let e = brep
+        .edgeuse(eu)?
+        .edge
+        .ok_or_else(|| SolidError::invalid_input(OP, "edge use without an edge"))?;
+    let t = brep.edge(e)?.interval.evaluate(fraction);
+    let at = evaluate_binormal(k, brep, eu, t, true, &BinormalOptions::default())?;
+    let [from, to] = ends;
+    let (Ok(away), Ok(normal)) = (
+        unit_direction(at.point - foot),
+        unit_direction(at.face_normal),
+    ) else {
+        return Ok(Some(part));
+    };
+    let Ok(across) = unit_direction((to - from).project_to_plane(normal)) else {
+        return Ok(Some(part));
+    };
+    let lean = away.dot(across);
+    if lean * lean > 0.5 {
+        return Ok(Some(part));
+    }
+    let straight = unit_direction(away - across * lean)?;
+    Ok(Some(part.min(at.binormal.dot(straight))))
+}
+
 /// The part of edge use `eu`'s binormal (pointing into its face) that leads away from `foot`, at
 /// the fraction `fraction` of its edge's interval: along the unit direction from `foot` to the
 /// edge's point there ([`evaluate_binormal`], 3D only). `None` where that point is `foot`, so

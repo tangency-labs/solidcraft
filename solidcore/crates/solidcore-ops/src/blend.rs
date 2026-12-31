@@ -5623,11 +5623,14 @@ fn blend_impl_tried(
             made,
         }))
     };
-    // a round over a hole or boss inside its band: refused where it would lose it
-    // ([`band_features`], solidcraft#33635-#33637, #36692)
+    // a round (or concave chamfer, solidcraft#43467) over a hole or boss inside its band:
+    // refused where it would lose a hole, and restores a boss protruding from a fill
+    // ([`band_features`], solidcraft#33635-#33637, #36692, #43467)
     let over = || {
-        if matches!(kind, Blend::Round | Blend::Curvature | Blend::Chord)
-            && setbacks.is_empty()
+        if matches!(
+            kind,
+            Blend::Round | Blend::Curvature | Blend::Chord | Blend::Chamfer
+        ) && setbacks.is_empty()
             && edge_turns.is_empty()
             && sizes.iter().all(|&s| s.is_finite() && s > 0.0)
         {
@@ -5640,7 +5643,20 @@ fn blend_impl_tried(
                 edges,
                 sizes,
                 options,
-                |copy, copy_order| build(copy, Some(copy_order), sizes),
+                |copy, copy_order| {
+                    if kind == Blend::Chamfer {
+                        held_or_one_offset(
+                            kind,
+                            copy,
+                            !options.square_wall_runs,
+                            |size| builds_at(copy, Some(copy_order), sizes, size, build),
+                            || build(copy, Some(copy_order), sizes),
+                            || round_the_rim(copy, Some(copy_order), sizes),
+                        )
+                    } else {
+                        build(copy, Some(copy_order), sizes)
+                    }
+                },
             )
         } else {
             Ok(None)
@@ -15596,6 +15612,8 @@ fn build_run_out(
         Vec::new()
     };
     let mut built = None;
+    // The cuts of a chain made together, and the pieces they take.
+    let mut together: Vec<(solidcore::blend::run_out::RunOut, Vec<Body>)> = Vec::new();
     // The next run is last. A fill that would weld a loose solid is put
     // back once, stopped short of it where it reaches that solid's edge.
     // Each run goes with its extent as planned, which tells its stopped ends.
@@ -15791,7 +15809,7 @@ fn build_run_out(
             && !through_walls
             && which != RunOutPlan::PastOverlappingStrips
         {
-            match leaving_what_stands(out, &blended, &pieces, p, whole.is_some()) {
+            match leaving_what_stands(out, &blended, &pieces, &[p], whole.is_some()) {
                 Ok(Some(standing)) => blended = standing,
                 Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
                 Err(_) if whole.is_some() => return Ok(None),
@@ -15821,10 +15839,30 @@ fn build_run_out(
             }
         }
         built = Some(blended);
+        if p.cut_together {
+            together.push((run, pieces));
+        }
     }
-    let Some(out) = built else {
+    let Some(mut out) = built else {
         return Ok(None);
     };
+    // Cuts made together are judged together: one can leave a thing standing on the strip
+    // held by what the next one takes. What stands is read on the part as it was (#36570).
+    // A strip's part that comes apart all the same is refused below.
+    if !together.is_empty() && out.solid_count()? > snapshot.solid_count()? {
+        let runs: Vec<_> = together.iter().map(|(run, _)| run).collect();
+        let mut pieces = Vec::new();
+        for (_, of_run) in &together {
+            for piece in of_run {
+                pieces.push(piece.copy()?);
+            }
+        }
+        match leaving_what_stands(&snapshot, &out, &pieces, &runs, false) {
+            Ok(Some(standing)) => out = standing,
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+            Ok(None) | Err(_) => {}
+        }
+    }
     // a slot open at the end of the edge, which the fill has covered and partly filled
     for at in beside {
         if out.classify_point(at)? == crate::PointClass::Inside
@@ -17003,8 +17041,9 @@ fn pieces_run_on(
     Ok(on)
 }
 
-/// `out` less run-out `p`'s `pieces` with what stands on the edge's faces within the band left
-/// standing (tangency-labs/solidcraft#36291), for a cut `cut` that has more solids than `out`:
+/// `out` less the run-outs `runs`' `pieces` with what stands on their edges' faces within the
+/// bands left standing (tangency-labs/solidcraft#36291), for a cut `cut` that has more solids
+/// than `out`:
 /// a pin on the face within the band lost all the material under it and hung in the air. The
 /// part's material past each face that holds the band, over the band, is what stands there; its
 /// faces in the face's plane are its footprints
@@ -17025,7 +17064,7 @@ fn leaving_what_stands(
     out: &Body,
     cut: &Body,
     pieces: &[Body],
-    p: &solidcore::blend::run_out::RunOut,
+    runs: &[&solidcore::blend::run_out::RunOut],
     keep_all: bool,
 ) -> Result<Option<Body>> {
     use solidcore::blend::run_out::{leaning_columns, regions_in_plane, stands_leaning};
@@ -17035,7 +17074,10 @@ fn leaving_what_stands(
     }
     let mut found = Vec::new();
     let mut leaning = Vec::new();
-    for f in p.band_faces() {
+    for (p, f) in runs
+        .iter()
+        .flat_map(|&p| p.band_faces().into_iter().map(move |f| (p, f)))
+    {
         let standing = crate::boolean::boolean(
             out.copy()?,
             layer_past(p, &f, [0.0, f.width])?,
@@ -17068,7 +17110,7 @@ fn leaving_what_stands(
         };
         if !footprints.is_empty() {
             leaning.push(columns);
-            found.push((f, footprints));
+            found.push((p, f, footprints));
         }
     }
     if found.is_empty() {
@@ -17078,7 +17120,7 @@ fn leaving_what_stands(
     let holds = |made: &Body| Ok::<_, Error>(keep_all || made.solid_count()? < loose);
     if leaning.iter().any(|columns| !columns.is_empty()) {
         let most = out.solid_count()?;
-        match less_what_stands(out, pieces, p, &found, &leaning) {
+        match less_what_stands(out, pieces, &found, &leaning) {
             // (with `keep_all` too, nothing the leaning columns leave may come loose: the caller
             // refuses such a result, where the square ones can still give one)
             Ok(Some(made)) if holds(&made)? && (!keep_all || made.solid_count()? <= most) => {
@@ -17088,7 +17130,7 @@ fn leaving_what_stands(
             Ok(_) | Err(_) => {}
         }
     }
-    let Some(made) = less_what_stands(out, pieces, p, &found, &[])? else {
+    let Some(made) = less_what_stands(out, pieces, &found, &[])? else {
         return Ok(None);
     };
     Ok(holds(&made)?.then_some(made))
@@ -17124,7 +17166,8 @@ fn layer_past(
     crate::prism::extrude_in_frame(&f.frame, &over, f.outside)
 }
 
-/// `out` less `pieces`, but for what is past the plane of each of the `found` faces and the
+/// `out` less `pieces`, but for what is past the plane of each of the `found` faces, each with
+/// its run-out, and the
 /// material under its footprints: square to the face, or for a footprint one of the face's
 /// `leaning` columns stands on, along that column.
 ///
@@ -17133,8 +17176,8 @@ fn layer_past(
 fn less_what_stands(
     out: &Body,
     pieces: &[Body],
-    p: &solidcore::blend::run_out::RunOut,
     found: &[(
+        &solidcore::blend::run_out::RunOut,
         solidcore::blend::run_out::BandFace,
         Vec<solidcore::prism::profile::Region2>,
     )],
@@ -17142,7 +17185,7 @@ fn less_what_stands(
 ) -> Result<Option<Body>> {
     let mut kept = Vec::new();
     let mut slanted = Vec::new();
-    for (i, (f, footprints)) in found.iter().enumerate() {
+    for (i, (p, f, footprints)) in found.iter().enumerate() {
         // the layer first, so no side of what stands is left for its column's sides to meet
         kept.push(layer_past(p, f, f.across)?);
         let columns = leaning.get(i).map_or(&[][..], Vec::as_slice);
@@ -17156,7 +17199,7 @@ fn less_what_stands(
         for c in columns {
             if footprints.iter().any(|x| c.stands_on(x)) {
                 let column = crate::prism::extrude_in_frame(&c.frame, &c.region, c.levels)?;
-                slanted.push((f, column));
+                slanted.push((f, column, p.tolerance));
             }
         }
     }
@@ -17168,9 +17211,9 @@ fn less_what_stands(
             let Some(t) = taken else { break };
             taken = crate::boolean::boolean(t, k.copy()?, crate::BooleanOp::Subtract)?;
         }
-        for (f, column) in &slanted {
+        for (f, column, tolerance) in &slanted {
             let Some(t) = taken else { break };
-            taken = less_under(t, column, f, p.tolerance)?;
+            taken = less_under(t, column, f, *tolerance)?;
         }
         let Some(taken) = taken else { continue };
         let Some(less) = crate::boolean::boolean(result, taken, crate::BooleanOp::Subtract)? else {
@@ -17997,21 +18040,43 @@ fn chamfer_sides_tried(
     };
     // (not upstream) beside a round face, at the size asked wherever it fits
     let sized = in_turn == InTurn::No && sides_ok(edges, along, distance, second);
+    let run_plain = |body: &Body, order: Option<&crate::Order>| {
+        if sized {
+            let asked = sized_cut::Asked {
+                body,
+                order,
+                edges,
+                along,
+                size: side_size(distance, second),
+                contract,
+            };
+            match sized_cut::at_the_size_asked(asked, executives) {
+                Err(refused) => Err(sized_cut::why_refused(asked, refused)?),
+                made => made,
+            }
+        } else {
+            executives(body, order)
+        }
+    };
     let made = if sized {
-        let asked = sized_cut::Asked {
+        let opts = BlendOptions {
+            contract,
+            ..BlendOptions::default()
+        };
+        match band_features::chamfer_sides_over(
             body,
             order,
             edges,
-            along,
-            size: side_size(distance, second),
-            contract,
-        };
-        match sized_cut::at_the_size_asked(asked, executives) {
-            Err(refused) => Err(sized_cut::why_refused(asked, refused)?),
-            made => made,
+            side_size(distance, second),
+            opts,
+            |copy, copy_order| run_plain(copy, Some(copy_order)),
+        ) {
+            Ok(Some(())) => Ok(()),
+            Err(e) => Err(e),
+            Ok(None) => run_plain(body, order),
         }
     } else {
-        executives(body, order)
+        run_plain(body, order)
     };
     match made {
         Err(refused) if equal && in_turn == InTurn::No => {
