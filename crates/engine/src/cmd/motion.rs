@@ -1731,8 +1731,9 @@ pub(crate) fn drive_can_move_anything(s: &Session, id: u64, index: usize, from: 
     let Some(joint) = s.doc.assembly.joints.iter().find(|j| j.id == id) else { return false };
     let dofs = joint.kind.dofs().len();
     let angle = joint.kind.is_angle(index);
+    let min_probe = if angle { 1.0_f64.to_radians() } else { 1e-3 };
     let base = if step.is_finite() && step.abs() > 1e-9 {
-        step.abs() / 3.0
+        (step.abs() / 3.0).max(min_probe)
     } else if angle {
         5.0_f64.to_radians()
     } else {
