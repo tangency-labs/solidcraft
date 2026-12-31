@@ -1667,17 +1667,14 @@ impl ConstantDistanceFs {
         }
 
         // For equal setbacks the radius is d cot(phi / 2), unbounded as the
-        // normal separation phi decreases to zero. The reference wedge only
-        // seeds the solve, so retain the whole nonnegative finite range.
-        let upper = if self.solver.station_size().is_some() {
-            f64::MAX
-        } else {
-            self.distance * 10.0
-        };
-        *interval_mut(intervals, add(surface2_index, 2, OP)?, OP)? =
-            Extent1d::from_min_max(0.0, upper);
-        periodicities.push(false);
+        // normal separation phi decreases to zero. Where a rail sits on the inner
+        // side of an analytic cylinder or sphere of radius R, no regular rolling
+        // ball can have offset >= R (at R the offset collapses onto the axis/centre
+        // and past R it inverts onto a spurious branch). Keeping the Newton domain
+        // and seed strictly inside R prevents the solver from jumping across the
+        // inversion singularity onto a folded r > R root (SolidCraft #44030).
         let mut approx_radius = self.distance * 2.0_f64.sqrt() / 2.0;
+        let mut max_radius: Option<f64> = None;
         if let Some(size) = self.solver.station_size() {
             let uv0_idx = if rail_index == 0 {
                 surface1_index
@@ -1712,7 +1709,66 @@ impl ConstantDistanceFs {
                     }
                 }
             }
+            for rail in 0..2 {
+                // Only rails whose offset equals `radius` identically (weight 1 for all p:
+                // both rails for equal setbacks, and `radius_support()` for unequal/angle)
+                // impose a p-independent upper bound `radius < R` on the Newton unknown.
+                if !size.one_offset() && rail != size.radius_support() {
+                    continue;
+                }
+                let orient = self.solver.orientation(rail)?;
+                let base = self.solver.rail(rail)?.base_surface();
+                let Some(support) = crate::surface::implicit::AnalyticSupport::of(base) else {
+                    continue;
+                };
+                let Ok(dom) = base.natural_uv_domain_with_nurb(k) else {
+                    continue;
+                };
+                let mid = dom.evaluate(0.5, 0.5);
+                let (Ok(p_mid), Ok(n_mid)) = (
+                    base.evaluate_point(k, mid),
+                    base.evaluate_normal(k, mid, Side::Left, Side::Left),
+                ) else {
+                    continue;
+                };
+                let n_in = orient * n_mid;
+                let enclosing = match support {
+                    crate::surface::implicit::AnalyticSupport::Cylinder { placement, radius }
+                        if radius.is_finite() && radius > 0.0 =>
+                    {
+                        placement.z_axis().unitize().ok().and_then(|axis| {
+                            let d = p_mid - placement.origin();
+                            let radial = d - axis * d.dot(axis);
+                            (radial.dot(n_in) < 0.0).then_some(radius)
+                        })
+                    }
+                    crate::surface::implicit::AnalyticSupport::Sphere { placement, radius }
+                        if radius.is_finite() && radius > 0.0 =>
+                    {
+                        let d = p_mid - placement.origin();
+                        (d.dot(n_in) < 0.0).then_some(radius)
+                    }
+                    _ => None,
+                };
+                if let Some(r_cap) = enclosing {
+                    max_radius = Some(max_radius.map_or(r_cap, |prev| prev.min(r_cap)));
+                }
+            }
         }
+        let upper = if self.solver.station_size().is_some() {
+            match max_radius {
+                Some(limit) => limit * (1.0 - 1e-6),
+                None => f64::MAX,
+            }
+        } else {
+            self.distance * 10.0
+        };
+        if let Some(limit) = max_radius {
+            approx_radius = approx_radius.min(0.85 * limit);
+        }
+        *interval_mut(intervals, add(surface2_index, 2, OP)?, OP)? =
+            Extent1d::from_min_max(0.0, upper);
+        periodicities.push(false);
         self.solver.set_offsets(approx_radius)?;
 
         guess_t.push(approx_radius);
@@ -5351,5 +5407,109 @@ mod tests {
             guess_t[4],
             expected_r
         );
+    }
+
+    /// On the inner side of an enclosing analytic cylinder of radius R, a station-wise chamfer
+    /// whose local edge-wedge radius exceeds R must keep the Newton radius interval and seed
+    /// strictly below R so the solver cannot jump across the r = R singularity onto an inverted
+    /// branch (#44030). On the outer side of the same cylinder, the interval stays unbounded.
+    #[test]
+    fn constant_distance_station_setbacks_cap_radius_inside_enclosing_cylinder() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::surface::cone::Cone;
+        use crate::surface::plane::Plane;
+        use crate::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize};
+
+        let k = Kernel::default();
+        let radius = 20.0;
+        let setback = 3.9;
+        let lean = 6.5_f64.to_radians();
+        let chamfer = ChamferDefinition::new(ChamferSize::Distances([setback; 2]), PI / 2.0)
+            .unwrap()
+            .at_every_station()
+            .unwrap();
+        let distance = chamfer.offsets().unwrap()[0] * std::f64::consts::SQRT_2;
+
+        // Cylinder of radius 20 about +Z with outward normal (+X at u=0).
+        let cyl = Cone::create_canonical_cylinder(
+            &k,
+            &Axis2Placement::new(Vec3::ZERO, Vec3::X, Vec3::Z),
+            radius,
+        )
+        .unwrap();
+        // Plane nearly tangent to the cylinder near (-2.923, -19.785, 42) so edge wedge ~169.4 deg
+        // and d * tan(w/2) ~ 42 > 20.
+        let plane = Plane::new(
+            Vec3::new(0.0, -15.0, 0.0),
+            Vec3::X,
+            Vec3::new(0.0, -det::sin(lean), det::cos(lean)),
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(-30.0, -10.0, 30.0, 60.0),
+        );
+
+        let run_init = |cyl_orient: f64, plane_orient: f64| {
+            let mut solver = FilletSolver::new(1e-7, 0.35, 0.175);
+            solver.chamfer = Some(chamfer);
+            solver.orientations = [cyl_orient, plane_orient];
+            for (i, surf) in [Surface::from(cyl.clone()), Surface::from(plane.clone())]
+                .into_iter()
+                .enumerate()
+            {
+                solver.surfaces[i] = Some(OffsetSurfaceSlot {
+                    key: i as u64,
+                    surface: OffsetSurface::new(
+                        &k,
+                        0.0,
+                        surf,
+                        SurfaceId::Free(i as u32),
+                        SS_UNKNOWN,
+                    )
+                    .unwrap(),
+                });
+            }
+            let mut fs = ConstantDistanceFs { solver, distance };
+            let mut intervals = ExtentNd::new(5);
+            let mut periodicities = vec![false; 4];
+            // Pick cylinder point near (-2.923, -19.785, 42) (~261.6 deg around +Z from +X).
+            let dom = fs
+                .solver
+                .rail(0)
+                .unwrap()
+                .base_surface()
+                .natural_uv_domain_with_nurb(&k)
+                .unwrap();
+            let u_cyl = dom.min().x + (dom.max().x - dom.min().x) * (261.6 / 360.0);
+            let v_cyl = 42.0;
+            let mut guess_t = vec![u_cyl, v_cyl, -2.923, 42.0];
+            fs.load_initial_values(
+                &k,
+                None,
+                false,
+                0,
+                InitialSurface::Rail(0),
+                0,
+                2,
+                &mut intervals,
+                &mut periodicities,
+                &mut guess_t,
+            )
+            .unwrap();
+            (intervals.get(4).unwrap().max(), guess_t[4])
+        };
+
+        // Inner side of cylinder (orient -1 points toward axis): capped strictly below R = 20.
+        let (upper_in, seed_in) = run_init(-1.0, 1.0);
+        assert!(
+            upper_in < radius && upper_in > radius * (1.0 - 1e-4),
+            "enclosing cylinder upper bound {upper_in} must lie just below {radius}"
+        );
+        assert!(
+            seed_in > 0.0 && seed_in < radius,
+            "enclosing cylinder seed {seed_in} must stay strictly below {radius}"
+        );
+
+        // Outer side of cylinder (orient +1 points away from axis): uncapped.
+        let (upper_out, _) = run_init(1.0, -1.0);
+        assert_eq!(upper_out, f64::MAX);
     }
 }
