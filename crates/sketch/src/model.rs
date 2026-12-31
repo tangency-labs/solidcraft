@@ -1100,6 +1100,40 @@ pub struct SketchView {
     pub color: Option<[u8; 3]>,
 }
 
+impl SketchView {
+    /// Returns `true` when every field except `color` matches `other`.
+    /// Exhaustive destructuring ensures any new field must be classified here.
+    pub fn same_except_color(&self, other: &Self) -> bool {
+        let Self {
+            hide_profile,
+            hide_points,
+            hide_dimensions,
+            hide_constraints,
+            hide_projected,
+            hide_construction,
+            hide_control_polygons,
+            hide_grid,
+            no_snap,
+            slice,
+            three_d,
+            no_plane_chosen,
+            color: _,
+        } = self;
+        *hide_profile == other.hide_profile
+            && *hide_points == other.hide_points
+            && *hide_dimensions == other.hide_dimensions
+            && *hide_constraints == other.hide_constraints
+            && *hide_projected == other.hide_projected
+            && *hide_construction == other.hide_construction
+            && *hide_control_polygons == other.hide_control_polygons
+            && *hide_grid == other.hide_grid
+            && *no_snap == other.no_snap
+            && *slice == other.slice
+            && *three_d == other.three_d
+            && *no_plane_chosen == other.no_plane_chosen
+    }
+}
+
 /// Where a sketch's 2D geometry lies for its 3D curves ([`Sketch::frame`]): derived from the
 /// model each time the sketch's links are refreshed, so two sketches compare equal whatever it is.
 #[derive(Clone, Copy, Debug, Default)]
@@ -1274,6 +1308,55 @@ pub struct Sketch {
 }
 
 impl Sketch {
+    /// Returns `true` when every field except `view.color` matches `other`.
+    /// Exhaustive destructuring ensures any new field must be classified here.
+    pub fn same_except_color(&self, other: &Self) -> bool {
+        let Self {
+            points,
+            curves,
+            constraints,
+            patterns,
+            groups,
+            links,
+            earlier_curves,
+            offsets,
+            freeform_offsets,
+            freeform_chain_offsets,
+            wires,
+            wire_constraints,
+            wires_joined,
+            plane_translation,
+            plane_placement,
+            frame,
+            equations,
+            counters,
+            offset_leftovers,
+            diametral_tapers,
+            view,
+        } = self;
+        view.same_except_color(&other.view)
+            && *points == other.points
+            && *curves == other.curves
+            && *constraints == other.constraints
+            && *patterns == other.patterns
+            && *groups == other.groups
+            && *links == other.links
+            && *earlier_curves == other.earlier_curves
+            && *offsets == other.offsets
+            && *freeform_offsets == other.freeform_offsets
+            && *freeform_chain_offsets == other.freeform_chain_offsets
+            && *wires == other.wires
+            && *wire_constraints == other.wire_constraints
+            && *wires_joined == other.wires_joined
+            && *plane_translation == other.plane_translation
+            && *plane_placement == other.plane_placement
+            && *frame == other.frame
+            && *equations == other.equations
+            && *counters == other.counters
+            && *offset_leftovers == other.offset_leftovers
+            && *diametral_tapers == other.diametral_tapers
+    }
+
     /// Everything of the sketch a numerical solve's residuals can read besides its constraints
     /// (which a solve reads through its residual blocks, with the values it is solving for), as
     /// text that tells any two such states apart: for remembering the solver's runs

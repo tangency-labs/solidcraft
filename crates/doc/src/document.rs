@@ -9715,6 +9715,8 @@ pub enum DesignPart {
     Browser,
     /// [`Document::drawings`].
     Drawings,
+    /// [`Document::features`].
+    Features,
 }
 
 /// Every field, by [`Document::same_apart_from`] with nothing left out.
@@ -11079,7 +11081,7 @@ impl Document {
             && *assembly == other.assembly
             && *occurrences == other.occurrences
             && *components == other.components
-            && *features == other.features
+            && (leave(DesignPart::Features) || *features == other.features)
     }
 
     /// A complete structural proof: no non-render field is allowed to differ. Keeping this
@@ -11146,20 +11148,137 @@ impl Document {
     /// fingerprint and display reads them from the design, so the model stays valid. The same
     /// whole-Document proof as [`Document::differs_only_in_render`].
     pub fn differs_only_in_sketch_colors(&self, previous: &Document) -> bool {
-        fn colors(doc: &Document) -> Vec<Option<[u8; 3]>> {
-            doc.features.iter().map(|f| if let FeatureKind::Sketch { sketch, .. } = &f.kind { sketch.view.color } else { None }).collect()
+        fn feature_same_except_sketch_color(a: &Feature, b: &Feature) -> bool {
+            let Feature {
+                id,
+                name,
+                suppressed,
+                body_names,
+                requested_body_names,
+                param_names,
+                component,
+                started_component,
+                edge_refs,
+                edge_names,
+                face_names,
+                plain_face_names,
+                piece_face_names,
+                sheet_by_order,
+                old_cap_names,
+                require_sheet_faces,
+                exact_box_pick,
+                participants,
+                participant_features,
+                shell_piece_order,
+                kernel_piece_order,
+                least_face_piece_order,
+                guessed_side_names,
+                numbered_piece_order,
+                piece_axes,
+                name_kept_by,
+                section_face_order,
+                section_whole_sides,
+                equal_piece_by_place,
+                continuous_pipe_seat,
+                sheet_walls,
+                plate_face_history,
+                network_face_history,
+                geometry_face_names,
+                closed_surface_models,
+                complex_unit_factors,
+                pattern_names_in_order,
+                pattern_names_by_place,
+                copy_places,
+                inactive_pattern_pieces,
+                made_component,
+                link_faces,
+                link_face_numbers,
+                link_threads,
+                touching,
+                keep_removed,
+                kept_names,
+                requested_kept_names,
+                split_names,
+                profile_frame,
+                added_by_open,
+                names_by_pick,
+                scan_mesh_source,
+                kind,
+            } = a;
+            let same_kind = match (kind, &b.kind) {
+                (FeatureKind::Sketch { plane, sketch }, FeatureKind::Sketch { plane: other_plane, sketch: other_sketch }) => {
+                    plane == other_plane && sketch.same_except_color(other_sketch)
+                }
+                _ => *kind == b.kind,
+            };
+            same_kind
+                && *id == b.id
+                && *name == b.name
+                && *suppressed == b.suppressed
+                && *body_names == b.body_names
+                && *requested_body_names == b.requested_body_names
+                && *param_names == b.param_names
+                && *component == b.component
+                && *started_component == b.started_component
+                && *edge_refs == b.edge_refs
+                && *edge_names == b.edge_names
+                && *face_names == b.face_names
+                && *plain_face_names == b.plain_face_names
+                && *piece_face_names == b.piece_face_names
+                && *sheet_by_order == b.sheet_by_order
+                && *old_cap_names == b.old_cap_names
+                && *require_sheet_faces == b.require_sheet_faces
+                && *exact_box_pick == b.exact_box_pick
+                && *participants == b.participants
+                && *participant_features == b.participant_features
+                && *shell_piece_order == b.shell_piece_order
+                && *kernel_piece_order == b.kernel_piece_order
+                && *least_face_piece_order == b.least_face_piece_order
+                && *guessed_side_names == b.guessed_side_names
+                && *numbered_piece_order == b.numbered_piece_order
+                && *piece_axes == b.piece_axes
+                && *name_kept_by == b.name_kept_by
+                && *section_face_order == b.section_face_order
+                && *section_whole_sides == b.section_whole_sides
+                && *equal_piece_by_place == b.equal_piece_by_place
+                && *continuous_pipe_seat == b.continuous_pipe_seat
+                && *sheet_walls == b.sheet_walls
+                && *plate_face_history == b.plate_face_history
+                && *network_face_history == b.network_face_history
+                && *geometry_face_names == b.geometry_face_names
+                && *closed_surface_models == b.closed_surface_models
+                && *complex_unit_factors == b.complex_unit_factors
+                && *pattern_names_in_order == b.pattern_names_in_order
+                && *pattern_names_by_place == b.pattern_names_by_place
+                && *copy_places == b.copy_places
+                && *inactive_pattern_pieces == b.inactive_pattern_pieces
+                && *made_component == b.made_component
+                && *link_faces == b.link_faces
+                && *link_face_numbers == b.link_face_numbers
+                && *link_threads == b.link_threads
+                && *touching == b.touching
+                && *keep_removed == b.keep_removed
+                && *kept_names == b.kept_names
+                && *requested_kept_names == b.requested_kept_names
+                && *split_names == b.split_names
+                && *profile_frame == b.profile_frame
+                && *added_by_open == b.added_by_open
+                && *names_by_pick == b.names_by_pick
+                && *scan_mesh_source == b.scan_mesh_source
         }
-        let now = colors(self);
-        if self.features.len() != previous.features.len() || now == colors(previous) {
+
+        if self.features.len() != previous.features.len() {
             return false;
         }
-        let mut normalized = previous.clone();
-        for (f, color) in normalized.features.iter_mut().zip(now) {
-            if let FeatureKind::Sketch { sketch, .. } = &mut f.kind {
-                sketch.view.color = color;
-            }
+        let color_changed = self.features.iter().zip(&previous.features).any(|(a, b)| match (&a.kind, &b.kind) {
+            (FeatureKind::Sketch { sketch: sa, .. }, FeatureKind::Sketch { sketch: sb, .. }) => sa.view.color != sb.view.color,
+            _ => false,
+        });
+        if !color_changed {
+            return false;
         }
-        *self == normalized
+        self.same_apart_from(previous, &[DesignPart::Features])
+            && self.features.iter().zip(&previous.features).all(|(a, b)| feature_same_except_sketch_color(a, b))
     }
 
     /// Only drawings changed: nothing to evaluate, as a drawing reads the model and never changes
