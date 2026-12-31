@@ -20,8 +20,11 @@ passed already when any of these holds:
     merge-tree` of its two parents, without a conflict, gives HEAD's tree: main changed lines near
     the change's own). Either way nobody resolved a conflict or added anything in the merge.
     Or, for a change to the app only, its own lines are the same: per file the same added and
-    removed lines in the same order, each block in the same function or item (see own_lines); only
-    the lines of main beside them differ. That one also prints `joined=<the change>`: such a head
+    removed lines in the same order, each block in the same function or item (see own_lines); and
+    HEAD is git's own merge everywhere but inside the conflicts git left (see only_in_conflicts),
+    so that a person can have worked nowhere else. What no rule can tell is the order in which main's
+    lines and the change's meet inside one conflict: the quick compile and the merge batch's tests
+    cover that. That one also prints `joined=<the change>`: such a head
     still gets the quick compile;
   - a ci.yml run of this pull request (by number, or for a fork, where GitHub lists no pull
     request on the run, by head repository and branch) for the change before the merge passed
@@ -76,12 +79,17 @@ def automatic_merge(change, merged, head):
     return p.returncode == 0 and p.stdout.split("\n")[0].strip() == git("rev-parse", f"{head}^{{tree}}").strip()
 
 
-# A change that touches any of these carries only with an equal patch id: the kernel, the dependencies, CI itself.
-STRICT = re.compile(r"^(solidcore|scripts|xtask|\.github|\.cargo|\.config)/|(^|/)Cargo\.lock$|^rust-toolchain")
+# A change that touches any of these carries only with an equal patch id: the kernel, the dependencies, what gets
+# built, CI itself.
+STRICT = re.compile(r"^(solidcore|scripts|xtask|\.github|\.cargo|\.config)/|(^|/)(Cargo\.(lock|toml)|build\.rs)$|^rust-toolchain")
 # git's own function patterns for the languages it knows; without them a method's heading is only its `impl`.
 ATTRIBUTES = "*.rs diff=rust\n*.py diff=python\n"
 ITEM = re.compile(r"((pub(\([^)]*\))?|async|const|unsafe|default|extern( \"[^\"]*\")?)\s+)*(fn|impl|mod|trait|struct|enum|union|class|def|macro_rules!)\b")
 MAX_FILES = 300
+# More separate edits than this in one file are not compared: `enclosing` walks up the file for each.
+MAX_BLOCKS = 500
+# What `git merge-tree` writes into a file where the two sides clash.
+CONFLICT = re.compile(r"^<<<<<<< .*?^>>>>>>> [^\n]*\n?", re.S | re.M)
 
 
 def enclosing(lines, at, first):
@@ -118,6 +126,8 @@ def own_lines(a, b, attributes):
         old_mode, new_mode, old_blob, new_blob, status = info.lstrip(":").split(" ")
         patch = run("diff", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv", "-U0", a, b, "--", f":(literal){path}").split("\n")
         starts = [i for i, line in enumerate(patch) if line.startswith("@@ ")]
+        if len(starts) > MAX_BLOCKS:
+            return None
         # No text to compare: the very same file before and after.
         whole = (old_blob, new_blob) if any(line.startswith("Binary files ") for line in patch[:starts[0] if starts else None]) else ()
         sides = {"-": run("show", f"{a}:{path}").split("\n") if starts and status != "A" else [],
@@ -137,14 +147,42 @@ def own_lines(a, b, attributes):
     return files
 
 
+def only_in_conflicts(change, merged, head):
+    """Whether HEAD is git's own merge of its two parents everywhere but inside the conflicts git left. Without this a line of
+    the change could move within its function, or leave an attribute of main without its test."""
+    def run(*args, codes=(0,)):
+        p = subprocess.run(["git", *args], capture_output=True)
+        if p.returncode not in codes:
+            raise subprocess.CalledProcessError(p.returncode, p.args)
+        return p.stdout.decode("utf-8", "surrogateescape")
+
+    tree = run("merge-tree", "--write-tree", "--no-messages", change, merged, codes=(0, 1)).split("\n")[0]
+    for path in run("diff-tree", "-r", "-z", "--name-only", "--no-renames", tree, head).split("\0")[:-1]:
+        # A file that only one of them has raises: nothing is carried.
+        automatic, joined = run("show", f"{tree}:{path}"), run("show", f"{head}:{path}")
+        kept = CONFLICT.split(automatic)
+        if len(kept) < 2 or not joined.startswith(kept[0]) or not joined.endswith(kept[-1]):
+            return False
+        at, end = len(kept[0]), len(joined) - len(kept[-1])
+        if at > end:
+            return False
+        for text in kept[1:-1]:
+            found = joined.find(text, at, end)
+            if found < 0:
+                return False
+            at = found + len(text)
+    return True
+
+
 def same_own_lines(fork_point, change, merged, head):
-    """Whether the change's own lines are the same before (fork_point..change) and after the merge (merged..head)."""
+    """Whether the change's own lines are the same before (fork_point..change) and after the merge (merged..head), and nothing
+    outside the conflicts of the merge was touched."""
     try:
         with tempfile.NamedTemporaryFile("w", suffix=".gitattributes") as f:
             f.write(ATTRIBUTES)
             f.flush()
             before = own_lines(fork_point, change, f.name)
-            return bool(before) and before == own_lines(merged, head, f.name)
+            return bool(before) and before == own_lines(merged, head, f.name) and only_in_conflicts(change, merged, head)
     except (subprocess.CalledProcessError, OSError, ValueError, TypeError, IndexError) as e:
         print(f"own lines not compared ({e})", file=sys.stderr)
         return False

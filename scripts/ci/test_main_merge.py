@@ -266,13 +266,92 @@ impl View {
 
     def test_kernel_dependencies_and_ci_keep_the_strict_rule(self):
         for path in ("solidcore/crates/a/src/lib.rs", "Cargo.lock", "solidcore/Cargo.lock", ".github/workflows/ci.yml", "scripts/ci/x.py", "xtask/src/main.rs",
-                     ".config/nextest.toml", ".cargo/config.toml", "rust-toolchain.toml"):
+                     ".config/nextest.toml", ".cargo/config.toml", "rust-toolchain.toml", "Cargo.toml", "crates/engine/Cargo.toml", "crates/engine/build.rs"):
             self.assertTrue(main_merge.STRICT.search(path), path)
-        for path in ("crates/kernel-solidcore/src/body.rs", "crates/ui-egui/src/navigation.rs", "docs/control-protocol.md", "crates/engine/Cargo.toml"):
+        for path in ("crates/kernel-solidcore/src/body.rs", "crates/ui-egui/src/navigation.rs", "docs/control-protocol.md", "crates/engine/src/rebuild.rs"):
             self.assertFalse(main_merge.STRICT.search(path), path)
         os.makedirs("scripts/ci")
         base, _, head = self.join(path="scripts/ci/view.rs")
         self.assertEqual(main_merge.merge_kind(base, head), (None, False))
+
+    PAD = [f"let p{i} = {i};" for i in range(6)]
+
+    @staticmethod
+    def function(*lines):
+        return "impl View {\n    fn go(&mut self) {\n" + "".join(f"        {line}\n" for line in lines) + "    }\n}\n"
+
+    def by_hand(self, before, changed, main, joined, path="view.rs"):
+        """merge_kind of a join by hand to `joined`, and the change it could carry."""
+        self.r.commit("base", **{path: before})
+        self.r.git("checkout", "-q", "-b", "pr")
+        change = self.r.commit("pr change", **{path: changed})
+        self.r.git("checkout", "-q", "main")
+        base = self.r.commit("main moves", **{path: main})
+        self.r.git("checkout", "-q", "pr")
+        subprocess.run(["git", "merge", "-q", "--no-commit", "main"], cwd=self.tmp.name, capture_output=True)
+        head = self.r.commit("join", **{path: joined})
+        self.assertEqual(self.r.git("rev-parse", f"{head}^2"), base)
+        return main_merge.merge_kind(base, head), change
+
+    def clamped(self, *joined):
+        before = self.function("let mut x = get();", "use_it(x);", *self.PAD, "last(x);")
+        changed = self.function("let mut x = get();", "x = clamp(x);", "use_it(x);", *self.PAD, "last(x);")
+        main = self.function("let mut x = get2();", "use_it(x);", *self.PAD, "last(x);")
+        return self.by_hand(before, changed, main, self.function(*joined))
+
+    def test_the_change_in_its_place_is_carried(self):
+        kind, change = self.clamped("let mut x = get2();", "x = clamp(x);", "use_it(x);", *self.PAD, "last(x);")
+        self.assertEqual(kind, (change, True))
+
+    def test_a_line_moved_below_its_use_in_the_same_function_is_not_carried(self):
+        kind, _ = self.clamped("let mut x = get2();", "use_it(x);", *self.PAD, "x = clamp(x);", "last(x);")
+        self.assertEqual(kind, (None, False))
+
+    def test_a_line_with_another_indent_is_not_carried(self):
+        kind, _ = self.clamped("let mut x = get2();", "    x = clamp(x);", "use_it(x);", *self.PAD, "last(x);")
+        self.assertEqual(kind, (None, False))
+
+    def test_a_line_moved_to_another_match_arm_is_not_carried(self):
+        def arms(first, second):
+            return self.function("match k {", "    A => {", *(f"        {x}" for x in first), "    }", "    B => {", *(f"        {x}" for x in second), "    }", "}")
+        kind, _ = self.by_hand(arms(["f();"], ["g();"]), arms(["f();", "n += 1;"], ["g();"]), arms(["f2();"], ["g();"]), arms(["f2();"], ["g();", "n += 1;"]))
+        self.assertEqual(kind, (None, False))
+
+    def test_removing_the_other_of_two_equal_lines_is_not_carried(self):
+        f = self.function
+        kind, _ = self.by_hand(f("lock();", "a();", *self.PAD, "lock();", "z();"), f("a();", *self.PAD, "lock();", "z();"),
+                               f("lock();", "a2();", *self.PAD, "lock();", "z();"), f("lock();", "a2();", *self.PAD, "z();"))
+        self.assertEqual(kind, (None, False))
+
+    def test_a_json_key_moved_to_another_object_is_not_carried(self):
+        def objects(first, second):
+            return '{\n  "a": {\n' + first + '  },\n  "b": {\n' + second + "  }\n}\n"
+        one, three, added = '    "k": 1\n', '    "k": 3\n', '    "n": 2,\n'
+        kind, _ = self.by_hand(objects(one, one), objects(added + one, one), objects(three, one), objects(three, added + one), path="view.json")
+        self.assertEqual(kind, (None, False))
+
+    def test_a_function_put_between_main_s_attribute_and_its_test_is_not_carried(self):
+        above, test, new = "fn a() {\n    one();\n}\n\n", "fn t() {\n    two();\n}\n", "fn n() {\n    three();\n}\n\n"
+        kind, _ = self.by_hand(above + "#[test]\n" + test, above + new + "#[test]\n" + test, above + "// main\n#[test]\n" + test,
+                               above + "// main\n#[test]\n" + new + test)
+        self.assertEqual(kind, (None, False))
+
+    def test_a_join_edited_by_hand_under_a_clean_merge_stops_the_chain(self):
+        base, _, middle = self.join(lambda t: t.replace("        spin(app);\n", "        spin(app);\n        spin(app);\n"))
+        self.r.git("checkout", "-q", "main")
+        newer = self.r.commit("main moves again", **{"b.txt": LINES + "more\n"})
+        self.r.git("checkout", "-q", "pr")
+        self.r.git("merge", "-q", "--no-edit", "main")
+        self.assertEqual(main_merge.merge_chain(newer, self.r.git("rev-parse", "HEAD")), [middle])
+
+    def test_a_file_with_very_many_edits_is_not_compared(self):
+        real = main_merge.MAX_BLOCKS
+        try:
+            main_merge.MAX_BLOCKS = 1
+            base, _, head = self.join()
+            self.assertEqual(main_merge.merge_kind(base, head), (None, False))
+        finally:
+            main_merge.MAX_BLOCKS = real
 
     def test_a_merge_of_another_branch_is_not_carried(self):
         base, change, head = self.join()
