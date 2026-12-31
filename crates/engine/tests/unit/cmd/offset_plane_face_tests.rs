@@ -465,7 +465,7 @@ fn an_older_offset_plane_from_a_face_keeps_its_origin() {
     let mut s = Session::new(Document::from_json(saved).unwrap());
     assert!(near(plane(&s, "FromFace").origin, Vec3::new(0.0, 0.0, 15.0)), "{:?}", plane(&s, "FromFace"));
     let json = s.doc.to_json();
-    assert!(!json.contains("centred"), "{json}");
+    assert!(!json.contains("\"centred\""), "{json}");
     run(&mut s, "timeline.edit", json!({"feature": "Block", "set": {"height": "12"}}));
     assert!(near(plane(&s, "FromFace").origin, Vec3::new(0.0, 0.0, 17.0)), "{:?}", plane(&s, "FromFace"));
     let reopened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());

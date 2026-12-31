@@ -388,6 +388,10 @@ fn a_pick_the_held_line_cannot_reach_says_why_and_leaves_the_hole() {
     assert!(!solidcraft_ui_text::tr_label(crate::hole_place::HELD_OFF_ITS_LINE).is_ascii(), "the message reads in the user's language");
     drop(_japanese);
     // A typed distance changes what the dialog makes: the message gives way.
+    // The message has scrolled the fields down: Distance 1 is above them until they are scrolled back.
+    let fields = crate::scenario::rect_of("dialog:body:viewport").expect("the dialog's fields").center();
+    h.call("ui.scroll", json!({"x": fields.x, "y": fields.y, "delta": 400}));
+    h.frames(10);
     h.step(&json!({"click": {"handle": "dialog:Distance 1"}})).unwrap();
     h.step(&json!({"key": "A", "cmd": true})).unwrap();
     h.step(&json!({"text": "12"})).unwrap();
