@@ -3482,6 +3482,7 @@ impl SolveApp {
             if !(explicit && sketch_palette::mode(self) == 1) {
                 sketch_palette::apply_mode(self, id, v);
             }
+            sketch_palette::apply_mirror(self, id, params.and_then(|p| p.get("sketch")), v);
             sketch_palette::apply_grid_choice(self, id);
         }
         // Settings profiles live in the app: the engine only checked the parameters.
@@ -3741,6 +3742,7 @@ impl SolveApp {
         if self.session.active_sketch.is_none() && self.ui.tab == "SKETCH" {
             self.tool = None;
         }
+        sketch_palette::end_left_mirror(self);
         workspace::sync_context(self);
     }
 
@@ -6905,6 +6907,7 @@ impl SolveApp {
     pub fn logic(&mut self, ctx: &egui::Context) {
         // The frame starts first: a frame stuck anywhere in its logic is written down (#32464).
         frame_watch::begin(self);
+        sketch_palette::end_left_mirror(self);
         if self.hovered_sketch_plane.is_some()
             && !solidcraft_ui_registry::rect_of("sketch_palette:plane").is_some_and(|rect| ctx.pointer_hover_pos().is_some_and(|p| rect.contains(p)))
         {
