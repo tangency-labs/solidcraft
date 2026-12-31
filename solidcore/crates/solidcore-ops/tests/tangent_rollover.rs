@@ -2122,26 +2122,55 @@ mod recess_rim_beside_a_round {
         assert_rounded(6, &[5, 0], 0.2, 0.8);
     }
 
-    /// The rim of `b`'s square recess is refused at 0.8, and `b` is as it was.
-    fn assert_left_alone(b: &Body) {
+    /// What rounds of 0.8 on the rim of `b`'s square recess take. They build a valid body, one
+    /// solid.
+    fn taken_from(b: &Body) -> f64 {
         let before = b.volume(1e-9).unwrap();
         let edges: Vec<usize> = (0..4).map(|i| edge_at(b, middle(4, i))).collect();
-        blend(b, Blend::Round, &edges, &[0.8; 4], &[], Corners::Filled).unwrap_err();
-        assert_eq!(b.volume(1e-9).unwrap().to_bits(), before.to_bits());
+        blend(b, Blend::Round, &edges, &[0.8; 4], &[], Corners::Filled).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        assert_eq!(b.solid_count().unwrap(), 1);
+        before - b.volume(1e-9).unwrap()
     }
 
-    /// A square recess 0.2 from the plate's outer side, a sharp edge. The rounds beside that side
-    /// end where the plate does, not on another round, and the one along it would pass its edge:
-    /// these are not sides that make up the part, so the refusal stands and the part is left alone.
+    /// A square recess 12 wide, `gap = 0.2` from the plate's outer side, a sharp edge. The rounds
+    /// build, cut off where the plate ends. At `d` from its wall a round lies
+    /// `g(d) = r - sqrt(r^2 - (r - d)^2)` deep, out to `d = r`, and at a corner two of them meet on
+    /// the bisector. So with `flat(a)` the integral of `g` from 0 to `a` and `turn(a)` that of
+    /// `d g(d)`, they take:
+    /// - along three sides `36 flat(r)`, and along the fourth, where the plate ends at `gap`,
+    ///   `12 flat(gap)`;
+    /// - at each of the two corners away from the plate's side `2 turn(r)`;
+    /// - at each of the two beside it `turn(gap)` of the fourth side's round, and of the other's
+    ///   the integral of `min(d, gap) g(d)`, which is `turn(gap) + gap (flat(r) - flat(gap))`.
+    ///
+    /// That is 6.141643.
     #[test]
-    fn a_rim_beside_the_plates_sharp_edge_is_left_alone() {
+    fn a_rim_beside_the_plates_sharp_edge_builds() {
         fixes();
-        let floor = make_box([-20.0, -16.0, -10.0], [20.2, 32.0, 10.0]).unwrap();
+        let (r, gap) = (0.8_f64, 0.2);
+        let floor = make_box([-20.0, -16.0, -10.0], [20.0 + gap, 32.0, 10.0]).unwrap();
         let recess = make_box([-12.0, -6.0, -5.0], [12.0, 12.0, 10.0]).unwrap();
         let b = boolean(floor, recess, BooleanOp::Subtract)
             .unwrap()
             .unwrap();
-        assert_left_alone(&b);
+        // the area under the circle of radius r, from its middle to y
+        let under = |y: f64| 0.5 * (y * (r * r - y * y).sqrt() + r * r * det::asin(y / r));
+        let circle = |a: f64| under(r) - under(r - a);
+        let flat = |a: f64| r * a - circle(a);
+        let turn = |a: f64| {
+            let half = (r * r - (r - a) * (r - a)).sqrt();
+            0.5 * r * a * a - r * circle(a) + half * half * half / 3.0
+        };
+        let want = 36.0 * flat(r)
+            + 12.0 * flat(gap)
+            + 4.0 * turn(r)
+            + 2.0 * (2.0 * turn(gap) + gap * (flat(r) - flat(gap)));
+        let got = taken_from(&b);
+        assert!(
+            (got - want).abs() < 1e-6 * want,
+            "took {got}, by hand {want}"
+        );
     }
 
     /// The recess turned a little against the round, so the strip narrows along its side. That
@@ -2172,15 +2201,19 @@ mod recess_rim_beside_a_round {
         }
     }
 
-    /// A post stands in the recess and rises through the rounds' height beside the rim. It is no
-    /// part of the sides, so the rounds are refused as before and the part is left alone.
+    /// A post stands in the recess and rises through the rounds' height, 5 from the nearest edge of
+    /// the rim. The rounds reach 0.8, so they build and take what they take without the post.
     #[test]
-    fn a_rim_with_a_post_in_its_recess_is_left_alone() {
+    fn a_rim_with_a_post_in_its_recess_builds() {
         fixes();
         let b = plate(4, 0.2);
         let post = make_box([-7.0, -1.0, -6.0], [2.0, 2.0, 8.0]).unwrap();
         let b = boolean(b, post, BooleanOp::Union).unwrap().unwrap();
-        assert_left_alone(&b);
+        let (got, want) = (taken_from(&b), taken(4, &[0, 1, 2, 3], 0.2, 0.8));
+        assert!(
+            (got - want).abs() < 2e-4 * want,
+            "took {got}, the ball leaves {want}"
+        );
     }
 }
 
