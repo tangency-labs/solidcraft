@@ -3202,7 +3202,7 @@ mod tests {
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(s.doc.configs, table, "one undo step");
         // The column of an input that is there has nothing to say.
-        let reply = run(&mut two_sided_table(), "config.column", json!({"param": "d1"}));
+        let reply = run(&mut two_sided_table(), "config.column", json!({"param": "d1", "delete": true}));
         assert!(reply.get("note").is_none(), "{reply}");
     }
 
