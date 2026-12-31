@@ -28,6 +28,52 @@ fn second_frame() -> (Session, u64, u64, u64) {
     (s, component, first, second)
 }
 
+/// Parallel to an origin axis runs along it, and Perpendicular to it runs square to it, for the
+/// design's axes also in a component turned by 90°, whichever of the two is picked first (#39709).
+#[test]
+fn a_3d_line_is_parallel_or_square_to_an_origin_axis() {
+    for (i, axis) in ["X", "Y", "Z"].into_iter().enumerate() {
+        for axis_first in [false, true] {
+            for cmd in ["sketch.constraint.parallel", "sketch.constraint.perpendicular"] {
+                let (mut s, ..) = second_frame();
+                let sketch = s.active_sketch.unwrap();
+                let line = run(&mut s, "sketch.line3d", json!({"points":[[17,32,45],[21,37,52]]}))["curves"][0].as_str().unwrap().to_string();
+                let (a, b) = (json!(line), json!({"axis": axis}));
+                let (a, b) = if axis_first { (b, a) } else { (a, b) };
+                run(&mut s, cmd, json!({"a": a, "b": b}));
+                let world = s.world_state().unwrap();
+                let sk = &world.sketch(sketch).unwrap().sketch;
+                let fit = &sk.wires[sk.wire_index(&line).unwrap()].fit;
+                let d = fit[1] - fit[0];
+                let along = [d.x, d.y, d.z][i].abs() / d.dist(Vec3::ZERO);
+                let expected = if cmd == "sketch.constraint.parallel" { 1.0 } else { 0.0 };
+                assert!((along - expected).abs() < 1e-7, "{cmd} {axis}: {d:?}");
+            }
+        }
+    }
+}
+
+/// In a component turned by 30° about Z, only the Z axis lies along one of the component's own:
+/// X is refused with the reason, and the line stays as it was (#39709).
+#[test]
+fn an_origin_axis_askew_to_the_component_is_refused_with_the_reason() {
+    let mut s = Session::default();
+    let c = run(&mut s, "component.create", json!({"name":"Askew"}));
+    let (component, occurrence) = (c["component"].as_u64().unwrap(), c["occurrence"].as_u64().unwrap());
+    // The first part of a design is grounded when it is made.
+    run(&mut s, "occurrence.ground", json!({"occurrence":occurrence,"grounded":false}));
+    run(&mut s, "occurrence.move", json!({"occurrence":occurrence,"axis":[0,0,1],"angle":"30 deg","translate":[5,6,7]}));
+    run(&mut s, "component.activate", json!({"component":component,"occurrence":occurrence,"path":[occurrence]}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Askew path"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d":true}));
+    let line = run(&mut s, "sketch.line3d", json!({"points":[[17,32,45],[21,37,52]]}))["curves"][0].as_str().unwrap().to_string();
+    let before = s.doc.to_json();
+    let said = s.execute("sketch.constraint.parallel", &json!({"a": line, "b": {"axis": "X"}})).unwrap_err().to_string();
+    assert!(said.contains("none of its own axes"), "{said}");
+    assert_eq!(s.doc.to_json(), before);
+    run(&mut s, "sketch.constraint.parallel", json!({"a": line, "b": {"axis": "Z"}}));
+}
+
 #[test]
 fn wire_frame_second_occurrence_world_inputs_move_and_reopen() {
     let (mut s, component, first, second) = second_frame();
@@ -2708,8 +2754,8 @@ fn a_3d_point_is_held_on_a_planar_face_and_dimensioned_from_it() {
 }
 
 /// A 3D point held on the top face of a further placement of a part (`Block (Part:2)`, the box
-/// 30 up) keeps following that face once the part, then the body, is renamed (`Block (Panel:2)`,
-/// then `Lid (Panel:2)`): a taller box lifts it, in the session and in the reopened design.
+/// 30 up) keeps following that face once the part, then the body, then the placement is renamed
+/// (`Block (Panel:2)`, `Lid (Panel:2)`, then `Lid (Cover)`): a taller box lifts it, in the session and in the reopened design.
 #[test]
 fn a_3d_point_on_a_further_placements_face_follows_renames() {
     let mut s = Session::default();
@@ -2723,11 +2769,12 @@ fn a_3d_point_on_a_further_placements_face_follows_renames() {
     run(&mut s, "sketch.constraint.on_plane", json!({"point": q, "plane": {"face": [5, 5, 40], "body": "Block (Part:2)"}}));
     near(fit(&s, &q, 0), Vec3::new(5.0, 5.0, 40.0));
     run(&mut s, "sketch.finish", json!({}));
-    for (k, (cmd, p)) in
-        [("component.rename", json!({"component": "Part", "name": "Panel"})), ("body.rename", json!({"body": "Block", "name": "Lid"}))]
-            .into_iter()
-            .enumerate()
-    {
+    let renames = [
+        ("component.rename", json!({"component": "Part", "name": "Panel"})),
+        ("body.rename", json!({"body": "Block", "name": "Lid"})),
+        ("occurrence.rename", json!({"occurrence": "Panel:2", "name": "Cover"})),
+    ];
+    for (k, (cmd, p)) in renames.into_iter().enumerate() {
         run(&mut s, cmd, p.clone());
         let h = 15.0 + 5.0 * k as f64;
         run(&mut s, "parameters.change", json!({"name": "h", "expression": format!("{h} mm")}));
@@ -2863,9 +2910,33 @@ fn a_paste_with_its_body_and_plane_is_held_to_the_copies() {
     let (copy, shelf) = (pasted_id(&reply, "Path"), pasted_id(&reply, "Shelf"));
     near(solved_fit(&s, copy, &q, 0), Vec3::new(103.0, 4.0, 40.0));
     near(solved_fit(&s, copy, &r, 0), Vec3::new(106.0, 4.0, 35.0));
-    let planes: Vec<_> = s.doc.sketch(copy).unwrap().wire_constraints.iter().filter_map(|c| c.kind.model_plane()).map(|p| p.source.clone()).collect();
-    assert!(planes.contains(&solidcraft_sketch::LinkSource::ConstructionPlane { feature: shelf }), "{planes:?}");
-    assert!(planes.iter().all(|p| p.bodies() != ["Body1"]), "{planes:?}");
+    let state = s.model.state();
+    let planes: Vec<_> = state.sketch(copy).unwrap().sketch.wire_constraints.iter().filter_map(|c| c.kind.model_plane()).collect();
+    assert_eq!(planes.len(), 2, "{planes:?}");
+    assert!(planes.iter().any(|p| p.source == solidcraft_sketch::LinkSource::ConstructionPlane { feature: shelf }), "{planes:?}");
+    let face = planes.iter().find(|p| matches!(p.source, solidcraft_sketch::LinkSource::Face { .. })).unwrap();
+    let bodies = face.source.bodies();
+    assert!(bodies.len() == 1 && bodies[0] != "Body1" && state.body(bodies[0]).is_some(), "{face:?}");
+    assert!(face.resolved_face.is_some(), "the copied body has the face: {face:?}");
+}
+
+/// The original is deleted and its plane turned before the paste: a move along the plane as it is
+/// now is no distance from it.
+#[test]
+fn a_moved_paste_goes_by_the_plane_as_it_is_now() {
+    let mut s = Session::default();
+    let (_, _, r) = path_on_a_face_and_a_shelf(&mut s);
+    run(&mut s, "timeline.copy", json!({"features": ["Path"]}));
+    run(&mut s, "timeline.delete", json!({"feature": "Path"}));
+    let turned = json!({"feature": "Shelf", "command": "construct.plane.offset", "params": {"base": "XZ", "offset": 0}});
+    run(&mut s, "timeline.redefine", turned);
+    let reply = run(&mut s, "timeline.paste", json!({"translate": [2, 0, 7]}));
+    assert_eq!(reply["errors"], json!([]), "{reply}");
+    assert_eq!(reply["notices"], json!([]), "{reply}");
+    let copy = pasted_id(&reply, "Path");
+    let on = s.doc.sketch(copy).unwrap().wire_constraints[1].kind.clone();
+    assert!(matches!(on, solidcraft_sketch::WireConstraintKind::OnPlane { .. }), "{on:?}");
+    near(solved_fit(&s, copy, &r, 0), Vec3::new(8.0, 0.0, 12.0));
 }
 
 /// A face or plane that is gone when the copy is pasted: the paste names the constraint it leaves out.

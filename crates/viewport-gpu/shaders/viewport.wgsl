@@ -866,19 +866,33 @@ fn analysis(i: TOut, k: f32) -> vec4<f32> {
     if (dot(n, v) < 0.0) { n = -n; }
     let lit = 0.55 + 0.45 * max(dot(n, v), 0.0);
     if (u.ana.x < 1.5) {
-        // Reflections of light bars along `pull` (upright, +Z, standing around the viewer by
-        // default): the stripe follows the reflected ray's direction across the bars.
-        let r = reflect(-v, n);
-        var side = cross(v, u.pull.xyz);
-        if (length(side) < 1e-3) { side = vec3<f32>(1.0, 0.0, 0.0); }
-        let x = dot(r, normalize(side));
-        // White for `ana.z` of each period (half: as `sin(x * stripes * pi) > 0` always drew it).
-        let s = fract(x * u.ana.y * 0.5);
-        // A face whose normal lies in the plane of the bars through the view (every horizontal
-        // face, under upright bars) reflects straight ahead: its sideways part is zero, on the
-        // edge between a black and a white stripe, and rounding picked one or the other from
-        // frame to frame while the view turned (#2153). Straight ahead is white.
-        let c = select(0.08, 0.95, s < u.ana.z || abs(x) < 1e-4);
+        // The stripes are black and white, whichever way they are laid.
+        var white = false;
+        if (u.ana.w > 0.5) {
+            // Isophotes: bands of equal angle between the surface and the light along `pull`. They
+            // follow the normal alone, so they stay where they are as the view turns. Each band
+            // lies evenly about its whole number, so `n` and `-n` (a face seen from behind) read
+            // the same, and with a whole number of stripes a face square to the light or along it
+            // lies in the middle of a band.
+            let x = dot(n, u.pull.xyz) * u.ana.y * 0.5;
+            // On the edge between two bands a flat face is white, whichever way rounding turns (#2153).
+            white = abs(x - round(x)) < 0.5 * u.ana.z + 1e-4;
+        } else {
+            // Reflections of light bars along `pull` (upright, +Z, standing around the viewer by
+            // default): the stripe follows the reflected ray's direction across the bars.
+            let r = reflect(-v, n);
+            var side = cross(v, u.pull.xyz);
+            if (length(side) < 1e-3) { side = vec3<f32>(1.0, 0.0, 0.0); }
+            let x = dot(r, normalize(side));
+            // White for `ana.z` of each period (half: as `sin(x * stripes * pi) > 0` always drew it).
+            let s = fract(x * u.ana.y * 0.5);
+            // A face whose normal lies in the plane of the bars through the view (every horizontal
+            // face, under upright bars) reflects straight ahead: its sideways part is zero, on the
+            // edge between a black and a white stripe, and rounding picked one or the other from
+            // frame to frame while the view turned (#2153). Straight ahead is white.
+            white = s < u.ana.z || abs(x) < 1e-4;
+        }
+        let c = select(0.08, 0.95, white);
         return out_color(vec4<f32>(vec3<f32>(c), 1.0));
     }
     if (u.ana.x > 7.5) {
@@ -1549,13 +1563,10 @@ fn is_sided(wbits: u32) -> bool {
     return (wbits & 0xf0000000u) == 0x70000000u;
 }
 
-/// Whether the body hides its edge from `a` to `b`, with normals `na` and `nb` beside it (zero:
-/// not known): at an inner corner when one of them turns away from the eye, else when both do. Only
-/// where the edge's colour `c` says its body is drawn solid (`Palette::set_solid`), and with no
-/// section, which opens it. A face's normal turns away least at one of the ends, so they tell for
-/// the whole edge.
-fn edge_behind(inner: bool, na: vec3<f32>, nb: vec3<f32>, a: vec3<f32>, b: vec3<f32>, c: u32) -> bool {
-    if (sectioned() || (palette_entry(c).y & 0x80000000u) == 0u) { return false; }
+/// Whether the faces beside an edge (`na`, `nb`; zero: not known) hide it from the eye: at an
+/// inner corner when one turns away, else when both do. A face's normal turns away least at one of
+/// the ends, so `a` and `b` tell for the whole edge.
+fn edge_faces_behind(inner: bool, na: vec3<f32>, nb: vec3<f32>, a: vec3<f32>, b: vec3<f32>) -> bool {
     var ta = normalize(u.back.xyz);
     var tb = ta;
     if (u.eye.w > 0.5) {
@@ -1565,6 +1576,15 @@ fn edge_behind(inner: bool, na: vec3<f32>, nb: vec3<f32>, a: vec3<f32>, b: vec3<
     let first = max(dot(na, ta), dot(na, tb)) < -TURNED_AWAY;
     let second = max(dot(nb, ta), dot(nb, tb)) < -TURNED_AWAY;
     return select(first && second, first || second, inner);
+}
+
+/// Whether the body hides its edge from `a` to `b`, with normals `na` and `nb` beside it (zero:
+/// not known): at an inner corner when one of them turns away from the eye, else when both do. Only
+/// where the edge's colour `c` says its body is drawn solid (`Palette::set_solid`), and with no
+/// section, which opens it.
+fn edge_behind(inner: bool, na: vec3<f32>, nb: vec3<f32>, a: vec3<f32>, b: vec3<f32>, c: u32) -> bool {
+    if (sectioned() || (palette_entry(c).y & 0x80000000u) == 0u) { return false; }
+    return edge_faces_behind(inner, na, nb, a, b);
 }
 
 /// A line's corner that draws nothing.
@@ -1587,9 +1607,6 @@ fn line_vertex_as(vi: u32, local_a: vec3<f32>, local_b: vec3<f32>, c: u32, wbits
     let a = placed_by(m, local_a);
     let b = placed_by(m, local_b);
     let sided = is_sided(wbits);
-    if (sided && edge_behind((wbits & 0x01000000u) != 0u, turned_by(m, octahedral(wbits & 4095u)), turned_by(m, octahedral((wbits >> 12u) & 4095u)), a, b, c)) {
-        return no_line();
-    }
     var pa = a;
     var pb = b;
     var ca = u.vp * vec4<f32>(a, 1.0);
@@ -1617,11 +1634,12 @@ fn line_vertex_as(vi: u32, local_a: vec3<f32>, local_b: vec3<f32>, c: u32, wbits
     // quotients keep the same direction and the fallback for a point.
     if (len < 1e-6) { dir = vec2<f32>(1.0, 0.0); } else { dir = vec2<f32>(dir.x / len, dir.y / len); }
     let nrm = vec2<f32>(-dir.y, dir.x);
-    // Two triangles: corners (t, side).
-    var ts = array<f32, 6>(0.0, 1.0, 1.0, 0.0, 1.0, 0.0);
-    var ss = array<f32, 6>(-1.0, -1.0, 1.0, -1.0, 1.0, 1.0);
-    let t = ts[vi];
-    let s = ss[vi];
+    // Two triangles: corners (t, side) = (0,-1), (1,-1), (1,1), (0,-1), (1,1), (0,1).
+    // Kept as scalar selects instead of local arrays, and octahedral normals decoded once below,
+    // so Intel Ivy Bridge OpenGL 4.0 (`ig7icd64.dll`) does not spill registers or corrupt
+    // subsequent egui draws in the same frame.
+    let t = select(0.0, 1.0, vi == 1u || vi == 2u || vi == 4u);
+    let s = select(-1.0, 1.0, vi == 2u || vi == 4u || vi == 5u);
     let base = select(ca, cb, t > 0.5);
     // A line thinner than a pixel is drawn a pixel wide, faded by the width it lacks: a narrower
     // quad covers no pixel centre when it falls between two rows, so without multisampling thin
@@ -1637,17 +1655,29 @@ fn line_vertex_as(vi: u32, local_a: vec3<f32>, local_b: vec3<f32>, c: u32, wbits
     if (wa == MODEL_EDGE && u.screen.w > 0.5 && in_studio()) { wa *= STUDIO_EDGE; }
     let wd = max(wa, 1.0);
     let off = nrm * s * wd * 0.5 + dir * (t * 2.0 - 1.0) * wd * 0.5;
+    let entry = palette_entry(c);
     var z = base.z;
-    if (lifted && base.w > 1e-6) {
-        let p = select(pa, pb, t > 0.5);
-        let g = grazing(p, turned_by(m, octahedral(wbits & 4095u)), turned_by(m, octahedral((wbits >> 12u) & 4095u)));
-        z = lifted_z(p, base, wd * 0.5 * g + 1.0, half);
+    var hide = false;
+    if (sided || (lifted && base.w > 1e-6)) {
+        let na = turned_by(m, octahedral(wbits & 4095u));
+        let nb = turned_by(m, octahedral((wbits >> 12u) & 4095u));
+        if (sided) {
+            hide = !sectioned() && (entry.y & 0x80000000u) != 0u && edge_faces_behind((wbits & 0x01000000u) != 0u, na, nb, a, b);
+        } else {
+            let p = select(pa, pb, t > 0.5);
+            let g = grazing(p, na, nb);
+            z = lifted_z(p, base, wd * 0.5 * g + 1.0, half);
+        }
     }
     var o: LOut;
-    o.pos = face_pushed(vec4<f32>(base.xy + off / half * base.w, z, base.w));
-    let col = palette(c);
-    o.wp = select(pa, pb, t > 0.5);
-    o.c = vec4<f32>(col.rgb, col.a * (wa / wd) * hatch_fade(own, o.wp, base, len, wd, half));
+    if (hide) {
+        o = no_line();
+    } else {
+        let col = unpack_color(entry.x);
+        o.pos = face_pushed(vec4<f32>(base.xy + off / half * base.w, z, base.w));
+        o.wp = select(pa, pb, t > 0.5);
+        o.c = vec4<f32>(col.rgb, col.a * (wa / wd) * hatch_fade(own, o.wp, base, len, wd, half));
+    }
     return o;
 }
 

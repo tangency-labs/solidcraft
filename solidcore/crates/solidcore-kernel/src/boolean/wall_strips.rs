@@ -250,7 +250,7 @@ struct Boundary {
 /// Whether `b` has at least one non-infinite solid region. An open sheet (such as a cylinder
 /// wall used to split a solid) has none, so "the material just inside the other wall" does not
 /// exist on `opposite` (PR #35423).
-fn has_solid_region(b: &Brep) -> Result<bool> {
+pub(crate) fn has_solid_region(b: &Brep) -> Result<bool> {
     let infinite = b.infinite_region();
     b.any_region(|id, r| Some(id) != infinite && r.is_void() == 0)
 }

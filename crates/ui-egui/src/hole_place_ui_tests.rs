@@ -919,8 +919,8 @@ fn a_new_hole_opens_with_the_last_hole_s_settings_when_its_option_is_on() {
     // nothing picked yet.
     h.step(&json!({"start": "solid.hole"})).unwrap();
     h.frames(2);
-    let at = h.widget("Remember the last hole's settings").expect("a new Hole has the option");
-    h.step(&json!({"click": at})).unwrap();
+    // Scrolled to first: the Options can lie below what the dialog shows.
+    h.step(&json!({"widget": "Remember the last hole's settings"})).unwrap();
     assert!(h.app.preferences.hole_remember, "the option is on");
     h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
     assert!(h.app.preferences.hole_remember, "and stays on after Cancel");
@@ -1100,7 +1100,7 @@ mod face_scan_boxes {
             let m = b.mesh();
             for (t, f) in m.triangles.iter().zip(&m.tri_face) {
                 let Some([a, bb, c]) = m.tri(t) else { continue };
-                let d = crate::preview::point_triangle_dist(p, a, bb, c);
+                let d = cad_geom::simplify::closest_on_triangle(p, a, bb, c).dist(p);
                 if best.as_ref().is_none_or(|(bd, _, _)| d < *bd) {
                     best = Some((d, b, *f as usize));
                 }
