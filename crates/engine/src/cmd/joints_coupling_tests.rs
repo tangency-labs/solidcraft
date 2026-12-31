@@ -705,3 +705,108 @@ fn a_motion_link_offset_follows_a_renamed_parameter() {
     let err = s.execute("parameters.delete", &json!({"name": "Lead"})).unwrap_err().to_string();
     assert!(err.contains("joint FollowerSlide (link offset)"), "{err}");
 }
+
+/// A hand winch: a crank geared 12:30 to a drum on a grounded base.
+fn winch() -> Session {
+    let mut s = Session::default();
+    base(&mut s);
+    disc(&mut s, "Crank", 0.0, "12 mm");
+    disc(&mut s, "Drum", 42.0, "30 mm");
+    run(&mut s, "joint.gear", json!({"a": "Crank", "b": "Drum", "ra": 12, "rb": 30}));
+    s
+}
+
+/// Turn `angle` through each value and back, and check that the crank's own joint has all of it
+/// and the drum has turned 12/30 of it the other way, in its value and where it stands.
+fn check_winch_follows(s: &mut Session, way: f64) {
+    for deg in [50.0, 150.0, 180.0, 185.0, 360.0, 1274.0, 1275.0, 7200.0, -900.0, 0.0] {
+        run(s, "parameters.change", json!({"name": "turn", "expression": format!("{deg} deg")}));
+        let (crank, drum) = (shown(s, "Crank"), shown(s, "Drum"));
+        assert!(close_to(crank, way * deg), "the crank at {deg}: {crank}");
+        assert!(close_to(drum, -way * deg * 0.4), "the drum at {deg}: {drum}");
+        let list = run(s, "joint.list", json!({}));
+        assert_eq!(list["conflicts"].as_array().map(Vec::len), Some(0), "{list}");
+    }
+}
+
+/// A second joint on the crank's axis whose value is an expression turns the crank by all of it
+///: the crank's own joint, which the drum is geared to, took only what was left
+/// after whole turns, so at 1274° the drum stood as if the crank had turned -166°.
+#[test]
+fn a_joint_driven_by_a_second_one_on_its_axis_keeps_whole_turns() {
+    for kind in ["revolute", "cylindrical"] {
+        for (up, way) in [(1.0, 1.0), (-1.0, -1.0)] {
+            let mut s = winch();
+            run(&mut s, "parameters.add", json!({"name": "turn", "expression": "0 deg"}));
+            let side = |o: &str| json!({"occurrence": o, "point": [0, 0, 0], "z": [0, 0, up], "x": [1, 0, 0]});
+            let mut second = json!({"type": kind, "name": "Input", "flip": true, "a": side("Base"), "b": side("Crank"), "values": ["turn"]});
+            if kind == "cylindrical" {
+                second["values"] = json!(["turn", 0]);
+            }
+            run(&mut s, "joint.create", second);
+            check_winch_follows(&mut s, way);
+            // Where the drum stands: a point of its rim, turned by the gear's share.
+            run(&mut s, "parameters.change", json!({"name": "turn", "expression": "1274 deg"}));
+            let at = rim(&s, "Drum", 42.0, 30.0);
+            assert!(near(at, turned(42.0, 30.0, -way * 1274.0 * 0.4)), "{kind}: {at:?}");
+            // The same after a rebuild.
+            run(&mut s, "timeline.compute_all", json!({}));
+            assert!(close_to(shown(&mut s, "Crank"), way * 1274.0), "{}", shown(&mut s, "Crank"));
+        }
+    }
+}
+
+/// The turns kept do not depend on where the crank was before, or on the fixed angle that sets the
+/// two joints apart; the crank's limits still hold it.
+#[test]
+fn whole_turns_come_from_the_expression_and_not_from_the_last_pose() {
+    let build = |deg: &str| {
+        let mut s = winch();
+        run(&mut s, "parameters.add", json!({"name": "turn", "expression": deg}));
+        let side = |o: &str| json!({"occurrence": o, "point": [0, 0, 0], "z": [0, 0, 1], "x": [1, 0, 0]});
+        run(
+            &mut s,
+            "joint.create",
+            json!({"type": "revolute", "name": "Input", "flip": true, "a": side("Base"), "b": side("Crank"), "angle": 100, "values": ["turn"]}),
+        );
+        s
+    };
+    let mut at_once = build("800 deg");
+    let mut in_steps = build("0 deg");
+    for deg in ["-400 deg", "2000 deg", "800 deg"] {
+        run(&mut in_steps, "parameters.change", json!({"name": "turn", "expression": deg}));
+    }
+    for s in [&mut at_once, &mut in_steps] {
+        assert!(close_to(shown(s, "Crank"), 900.0) && close_to(shown(s, "Drum"), -360.0), "{} {}", shown(s, "Crank"), shown(s, "Drum"));
+    }
+    // Within half a turn either way the crank can only stand at the equal angle.
+    let mut s = build("0 deg");
+    run(&mut s, "joint.limits", json!({"joint": "Crank", "min": -180, "max": 180}));
+    run(&mut s, "parameters.change", json!({"name": "turn", "expression": "400 deg"}));
+    assert!(close_to(shown(&mut s, "Crank"), 140.0), "{}", shown(&mut s, "Crank"));
+}
+
+/// The same with the winch in a design of its own, placed as a flexible subassembly: the joint
+/// made in the outer design turns the winch's own crank, and with it the drum.
+#[test]
+fn a_flexible_subassemblys_crank_keeps_the_whole_turns_it_is_given() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-whole-turns-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (file, top) = (dir.join("winch.sc"), dir.join("top.sc"));
+    run(&mut winch(), "file.save", json!({"path": file}));
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "turn", "expression": "0 deg"}));
+    let placed = run(&mut s, "component.insert_design", json!({"path": file, "structure": true, "flexible": true}));
+    run(&mut s, "occurrence.ground", json!({"occurrence": placed["occurrence"], "grounded": true}));
+    let side = |o: u64| json!({"occurrence": o, "point": [0, 0, 0], "z": [0, 0, 1], "x": [1, 0, 0]});
+    let (a, b) = (side(occ(&s, "Base")), side(occ(&s, "Crank")));
+    run(&mut s, "joint.create", json!({"type": "revolute", "name": "Input", "flip": true, "a": a, "b": b, "values": ["turn"]}));
+    check_winch_follows(&mut s, 1.0);
+    run(&mut s, "parameters.change", json!({"name": "turn", "expression": "1274 deg"}));
+    run(&mut s, "file.save", json!({"path": top}));
+    let mut back = Session::default();
+    run(&mut back, "doc.open", json!({"path": top}));
+    assert!(close_to(shown(&mut back, "Crank"), 1274.0) && close_to(shown(&mut back, "Drum"), -509.6), "{}", run(&mut back, "joint.list", json!({})));
+    let _ = std::fs::remove_dir_all(dir);
+}
