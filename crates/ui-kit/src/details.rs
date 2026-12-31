@@ -295,7 +295,7 @@ pub fn details(ui: &mut Ui, id: &str, description: &Details, max_height: f32, fo
         }
         // The caption has already advanced the cursor. Only the divider, two gaps
         // and the fixed button row lie outside the remaining scroll area.
-        let footer_height = if description.actions.is_empty() { 0.0 } else { 1.0 + 2.0 * ui.spacing().item_spacing.y + ui.spacing().interact_size.y };
+        let footer_height = if description.actions.is_empty() { 0.0 } else { 1.0 + 2.0 * t.form_gap_y + super::row_height() };
         let body = egui::ScrollArea::vertical()
             .id_salt(("details", id))
             .max_height((ui.available_height() - footer_height).max(0.0))
