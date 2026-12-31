@@ -1279,11 +1279,11 @@ fn a_design_0_77_0_saved_with_a_round_on_a_closed_splines_corner_keeps_it() {
 /// Two designs with eight drops, 40 mm apart, each with something on its one wall: a sketch that projects
 /// the rim and its extrusion, an open Shell, an Offset Surface, a Split Face, an Unstitch, a colour, a boss
 /// on the end face and a round on the rim. One saved by 0.78.0, the splines drawn clockwise, one by 0.77.0,
-/// drawn counterclockwise. They open as saved, with nothing said, and build the same from the
-/// design alone: the walls stay one (#45052).
+/// drawn counterclockwise. A third has loops where a spline of two spans crosses itself within the first.
+/// They open as saved, with nothing said, and build the same from the design alone: the walls stay one (#45052).
 #[test]
 fn older_designs_with_something_on_a_closed_splines_one_wall_keep_it() {
-    // Volume and faces of each closed body, in the design's order.
+    // Volume and faces of each closed body, then area and faces of each sheet.
     let drops = [
         ("P0", 4500.0, 3),
         ("X0", 2250.0, 3),
@@ -1296,31 +1296,47 @@ fn older_designs_with_something_on_a_closed_splines_one_wall_keep_it() {
         ("P7", 4494.428098, 4),
     ];
     let sheets = [("X2", 1125.767, 1), ("P4", 900.0, 2), ("X4", 1049.041031, 1)];
-    let holds = |what: &str, s: &mut Session| {
+    let loops = [
+        ("P0", 3622.089663, 3),
+        ("X0", 1811.044832, 3),
+        ("P1", 181.104483, 3),
+        ("P1 (1)", 181.104483, 3),
+        ("P2", 3622.089663, 3),
+        ("P3", 3622.089663, 4),
+        ("P5", 3622.089663, 3),
+        ("P6", 3659.788775, 5),
+        ("P7", 3618.375362, 4),
+    ];
+    let loop_sheets = [("X2", 801.398105, 1), ("P4", 724.417933, 2), ("X4", 699.51524, 1)];
+    let holds = |what: &str, s: &mut Session, drops: &[(&str, f64, u64)], sheets: &[(&str, f64, u64)]| {
         for r in &s.model.results {
             assert!(r.error.is_none(), "{what}: {}: {:?}", r.name, r.error);
         }
         let m = run(s, "inspect.measure", json!({}));
         let bodies = m["bodies"].as_array().unwrap();
         assert_eq!(bodies.len(), drops.len() + sheets.len(), "{what}: {m}");
-        for (key, near, wanted) in [("volume_mm3", 1e-3, &drops[..]), ("area_mm2", 2e-3, &sheets[..])] {
+        for (key, near, wanted) in [("volume_mm3", 1e-3, drops), ("area_mm2", 2e-3, sheets)] {
             for (name, size, faces) in wanted {
                 let b = bodies.iter().find(|b| b["name"] == *name).unwrap_or_else(|| panic!("{what}: no {name}"));
                 assert!((b[key].as_f64().unwrap() - size).abs() < near && b["faces"] == *faces, "{what}: {name}: {b}");
             }
         }
     };
-    for file in ["one-wall-spline-0.78.0.sc", "one-wall-spline-0.77.0.sc"] {
+    for (file, solid, sheet) in [
+        ("one-wall-spline-0.78.0.sc", &drops, &sheets),
+        ("one-wall-spline-0.77.0.sc", &drops, &sheets),
+        ("one-wall-spline-of-two-spans-0.78.0.sc", &loops, &loop_sheets),
+    ] {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
         let mut opened = crate::session();
         opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
         run(&mut opened, "doc.open", json!({"path": path}));
         let said = opened.settle_recheck(true).join(" ");
         assert!(!said.contains("differently"), "{file}: {said}");
-        holds(&format!("{file} opened"), &mut opened);
+        holds(&format!("{file} opened"), &mut opened, solid, sheet);
         // Without the saved model, and once more as this version saves it.
         let mut again = crate::session_new(solidcraft_doc::Document::from_json(&opened.doc.to_json()).unwrap());
-        holds(&format!("{file} built"), &mut again);
+        holds(&format!("{file} built"), &mut again, solid, sheet);
         crate::wait_for_kept_designs();
     }
 }

@@ -12,30 +12,17 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use solidcraft_sketch::{CurveKind, Sketch};
+use solidcraft_sketch::CurveKind;
 
 use crate::{Document, Feature, FeatureKind};
 
-/// The splines of `sketch` that are one piece and may close on themselves: their places in its curves.
-fn lone_pieces(sketch: &Sketch) -> impl Iterator<Item = usize> + '_ {
-    let one = |kind: &CurveKind| match kind {
-        CurveKind::Spline { periodic: false, nurbs: Some(_), .. } => true,
-        CurveKind::Spline { pts, control: true, degree, periodic: false, .. } => pts.len() == usize::from(*degree) + 1,
-        CurveKind::Spline { pts, control: false, periodic: false, .. } => pts.len() <= 2,
-        _ => false,
-    };
-    sketch.curves.iter().enumerate().filter(move |(_, c)| !c.construction && one(&c.kind)).map(|(i, _)| i)
-}
-
-/// The names of the splines of `f`, a sketch, that are one piece. None where no loop can come of any: each
-/// is open, doesn't cross itself, and stays as it was drawn.
+/// The names of the splines of `f`, a sketch, of which one piece may make a loop alone. Left out is a spline
+/// that stays as it was drawn and of which no piece closes or crosses itself.
 fn may_loop(f: &Feature) -> Vec<&str> {
     let FeatureKind::Sketch { sketch, .. } = &f.kind else { return Vec::new() };
-    let mut lone = lone_pieces(sketch).peekable();
-    if lone.peek().is_none() || (sketch.stays_as_drawn() && !lone.any(|i| sketch.may_loop_alone(i))) {
-        return Vec::new();
-    }
-    lone_pieces(sketch).filter_map(|i| sketch.curves.get(i)).map(|c| c.id.as_str()).collect()
+    let stays = sketch.stays_as_drawn();
+    let splines = sketch.curves.iter().enumerate().filter(|(_, c)| !c.construction && matches!(c.kind, CurveKind::Spline { .. }));
+    splines.filter(|(i, _)| !stays || sketch.may_loop_alone(*i)).map(|(_, c)| c.id.as_str()).collect()
 }
 
 /// How a part of a design names the wall of a curve.
@@ -121,7 +108,7 @@ fn named<'a>(doc: &Document, sketches: &[(u64, Vec<&'a str>)]) -> Named<'a> {
 }
 
 /// Mark the sketches of `doc`, just read from a design from before, that keep such loops in one wall: each
-/// where a spline of one piece may make one, but for one whose wall the design knows only by the numbers of
+/// where one piece of a spline may make one, but for one whose wall the design knows only by the numbers of
 /// its strips.
 pub(crate) fn mark(doc: &mut Document) {
     for id in keep_one_wall(doc) {
@@ -170,6 +157,7 @@ fn was_strips(sketch: u64, curves: &[&str], named: &Named, made_of: &HashMap<u64
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+    use solidcraft_sketch::Sketch;
 
     /// The search [`Named::read`] took the place of, which went through all of the text for each curve: the
     /// features whose side `curve` is named as one wall, and by the number of a strip.
@@ -409,6 +397,36 @@ mod tests {
         assert_eq!(keep_one_wall(&design("D", &[own.clone(), other.clone(), extrude(4, 1, &strip)])), [2]);
         other["face_names"] = json!(["F4:side:s1"]);
         assert_eq!(keep_one_wall(&design("D", &[own, other, extrude(4, 1, &strip)])), [1, 2]);
+    }
+
+    /// A loop one span of a longer spline makes is kept too. What the design has on the wall of another spline,
+    /// which makes none, doesn't count.
+    #[test]
+    fn a_loop_within_a_spline_of_two_spans_keeps_its_wall() {
+        let two_spans = |first: [(f64, f64); 4]| {
+            // The first span is `first` where the spline of these five points is cut in its middle.
+            let [a, b, c, d] = first;
+            let third = (2.0 * c.0 - b.0, 2.0 * c.1 - b.1);
+            let fourth = (4.0 * d.0 - b.0 - 2.0 * third.0, 4.0 * d.1 - b.1 - 2.0 * third.1);
+            let mut sketch = sketch_of(&["s1"], &[a, b, third, fourth, (500.0, -300.0)]);
+            if let CurveKind::Spline { degree, .. } = &mut sketch.curves[0].kind {
+                *degree = 3;
+            }
+            sketch
+        };
+        let kept = |sk: &Sketch, on: &str| keep_one_wall(&design("D", &[sketch(1, sk), extrude(4, 1, &[on.into()])]));
+        assert_eq!(kept(&two_spans(CROSSING), "F4:side:s1"), [1]);
+        assert_eq!(kept(&two_spans(CROSSING), "F4:side:s1#1"), [0_u64; 0]);
+        assert_eq!(kept(&two_spans([(0.0, 0.0), (10.0, 20.0), (20.0, 20.0), (30.0, 0.0)]), "F4:side:s1"), [0_u64; 0]);
+        let mut beside_open = sketch_of(&["s1"], &DROP);
+        let from = beside_open.points.len();
+        for p in OPEN {
+            beside_open.add_point(cad_values::Vec2::new(p.0, p.1), None).unwrap();
+        }
+        let kind = CurveKind::Spline { pts: (from..from + 4).collect(), control: true, degree: 3, periodic: false, nurbs: None, handles: Vec::new() };
+        beside_open.add_curve(kind, Some("s2")).unwrap();
+        assert_eq!(kept(&beside_open, "F4:side:s1#1|F4:side:s2"), [0_u64; 0]);
+        assert_eq!(kept(&beside_open, "F4:side:s1|F4:side:s2"), [1]);
     }
 
     /// A sketch whose splines are all open and don't cross themselves has no loop to keep in one wall, and is
