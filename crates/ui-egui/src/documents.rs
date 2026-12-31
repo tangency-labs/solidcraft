@@ -828,7 +828,7 @@ fn swap_in_shown(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> Doc
                         }
                     }
                     crate::agent_cursor::ExtractedChatJob::Held(req) => {
-                        app.chat_jobs.held.push_front(req);
+                        app.chat_jobs.held.push_front(*req);
                     }
                 }
             }
