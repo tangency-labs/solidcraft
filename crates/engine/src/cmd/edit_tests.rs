@@ -4663,6 +4663,19 @@ fn a_selected_edge_stays_selected_when_a_feature_renumbers_the_edges() {
     assert!(after["start"][0].as_f64().is_some_and(|x| (x - 2.0).abs() < 1e-6 || (x - 30.0).abs() < 1e-6), "{after}");
     // What reads the edge's number takes the same edge.
     run(&mut s, "select.parallel_edges", json!({}));
+
+    // Picked near the end the round takes away: the point moves onto what is left of the edge.
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "select.set", json!({"items": [{"type": "edge", "body": "A", "point": [0.5, 0, 10]}]}));
+    let (before, picks) = (s.world_state().unwrap(), crate::cmd::edge_picks(&s));
+    run(&mut s, "solid.fillet", json!({"body": "A", "edges": [{"point": [0, 0, 5]}], "radius": 2}));
+    let after = run(&mut s, "selection.get", json!({}))["items"][0].clone();
+    assert_eq!(after["name"], picked, "{after}");
+    assert!(after["point"][0].as_f64().is_some_and(|x| (x - 16.0).abs() < 1e-6), "{after}");
+    // A pick already followed (a plugin's own command does it) is not followed a second time.
+    let once = s.selection.clone();
+    crate::cmd::follow_edge_picks(&mut s, &before, &picks);
+    assert_eq!(s.selection, once);
 }
 
 fn close(v: &Value, want: f64) -> bool {
