@@ -1982,6 +1982,8 @@ pub struct Session {
     /// a drawing step's undo puts them back even when they had no numbers before
     /// ([`solidcraft_doc::bom::renumbered_views`]). Cleared as each outermost command starts.
     pub(crate) numbered_views: Vec<(u64, solidcraft_doc::bom::View)>,
+    /// Where the picked corners stand that are gone, for the first edit to write down.
+    gone_corners: solidcraft_doc::construct::GoneCorners,
     sketch_finish_sequence: u64,
     sketch_finish_pending: bool,
     /// The commands that leave the evaluation of their change to the next command that reads
@@ -3634,6 +3636,7 @@ impl Session {
             view_context: ViewContext::default(),
             sketch_finish_events: Default::default(),
             numbered_views: Vec::new(),
+            gone_corners: Default::default(),
             sketch_finish_sequence: 0,
             sketch_finish_pending: false,
             leaves_evaluation: &[],
@@ -4390,6 +4393,52 @@ impl Session {
         self.forget_dirty_answer();
         self.model.forget_fingerprints();
         self.refreshed_doc = None;
+    }
+
+    /// Before an edit of a design with corners noted ([`Session::gone_corners`]): the design goes on
+    /// with their places written down, and the model, evaluated for it as it was, is the model of that
+    /// one too. So the edit, and whatever compares the design with the one before it, sees only what
+    /// the edit itself changes, and nothing else is evaluated again. Returns the design as it was and
+    /// as it is now; `None`, with nothing changed, when there is nothing to write down or a result
+    /// would change by it (the places are then written down after the edit).
+    fn settle_corners_for_edit(&mut self) -> Option<(Arc<Document>, Arc<Document>)> {
+        let original = self.doc.clone();
+        let mut settled = original.clone();
+        if !self.gone_corners.keeps_results(&original) || !self.gone_corners.settle(&mut settled) || !self.model.is_current(&original) {
+            return None;
+        }
+        self.design_revision();
+        self.put_same_design(settled.clone());
+        self.share_design_revision(Arc::as_ptr(&original));
+        Some((original, settled))
+    }
+
+    /// After a command that left the design as [`Session::settle_corners_for_edit`] gave it: nothing was
+    /// edited, so the design is again the one before, as saved.
+    fn unsettle_corners(&mut self, original: Arc<Document>, settled: &Arc<Document>) {
+        if Arc::ptr_eq(&self.doc, settled) {
+            self.put_same_design(original);
+        }
+    }
+
+    /// Makes `doc`, which evaluates to the same as the design does, the design, with the model and what
+    /// is placed of it kept.
+    fn put_same_design(&mut self, doc: Arc<Document>) {
+        let (token_current, model_current) = (self.design_token_is_current(), self.model.is_current(&self.doc));
+        if let Ok(mut cache) = self.world_cache.lock()
+            && let Some(cache) = cache.as_mut()
+            && Arc::ptr_eq(&cache.doc, &self.doc)
+        {
+            cache.doc = doc.clone();
+        }
+        self.forget_document_caches();
+        self.doc = doc;
+        if model_current {
+            self.model.refingerprint(&self.doc);
+        }
+        if token_current {
+            self.follow_design_token();
+        }
     }
 
     /// Monotonic counter that changes whenever `self.doc` is mutated or replaced, without changing
@@ -7746,6 +7795,23 @@ impl Session {
         }
         let scope = crash::Scope::enter();
         self.refreshed_doc = None;
+        if (spec.undoable || spec.starts_edit(params)) && (outermost || !frames::inner_undoable()) {
+            // Before the edit: a command may evaluate its own, and one that only starts an edit
+            // (`sketch.edit`) rolls the history back, past what was built after it.
+            self.gone_corners.note(&self.doc, &self.model);
+        }
+        let settled = if spec.undoable
+            && live.is_none()
+            && (outermost || !frames::inner_undoable())
+            && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint" | "file.save" | "file.save_as")
+        {
+            self.settle_corners_for_edit()
+        } else {
+            None
+        };
+        if let Some((_, settled)) = &settled {
+            before.doc = settled.clone();
+        }
         let before_inspection_picks = outermost.then(|| (self.control_nets.clone(), self.comb.clone()));
         let track_copy_appearances = outermost
             && live.is_none()
@@ -7958,6 +8024,25 @@ impl Session {
         let result = match r {
             Ok((v, live_edit)) => {
                 let mut v = if changed { self.with_created(spec.id, params, &before, v) } else { v };
+                if changed
+                    && live_edit.is_none()
+                    && (spec.undoable || frames::inner_undoable())
+                    && self.replacements == replacements
+                    && *self.doc != *before.doc
+                {
+                    let mut edited = self.doc.clone();
+                    if self.gone_corners.settle(&mut edited) {
+                        self.forget_document_caches();
+                        self.doc = edited;
+                        // Every point stands where it stood: where no warning changes by it either, the
+                        // results from before the edit are also those of that design with its places
+                        // written down, so what the edit left alone isn't evaluated again.
+                        let mut settled = before.doc.clone();
+                        if self.model.is_current(&before.doc) && self.gone_corners.keeps_results(&settled) && self.gone_corners.settle(&mut settled) {
+                            self.model.refingerprint(&settled);
+                        }
+                    }
+                }
                 if changed && *self.doc != *before.doc && self.replacements == replacements && !matches!(spec.id, "file.save" | "file.save_as") {
                     self.commit_design_token();
                 }
@@ -7992,6 +8077,9 @@ impl Session {
                         // steps still hold, as undo puts back only the part a step changed.
                         let part = before.part;
                         before.active_switch = self.active_switch_since(&active_before);
+                        if let Some((original, _)) = &settled {
+                            before.doc = original.clone();
+                        }
                         self.undo.push(before);
                         self.trim_undo_history();
                         self.redo.retain(|step| step.part != part);
@@ -8232,6 +8320,9 @@ impl Session {
         // What undo or redo offered from its step was for the evaluation just made.
         if matches!(spec.id, "edit.undo" | "edit.redo") {
             self.model.unprime_after(offered_before);
+        }
+        if let Some((original, settled)) = settled {
+            self.unsettle_corners(original, &settled);
         }
         // Refresh/pinning preserve the authored state just committed. A failure
         // restored its immutable snapshot and pre-call token; saves keep their token.
@@ -8671,6 +8762,7 @@ impl Session {
             view_context: self.view_context.clone(),
             sketch_finish_events: Default::default(),
             numbered_views: Vec::new(),
+            gone_corners: self.gone_corners.clone(),
             sketch_finish_sequence: self.sketch_finish_sequence,
             sketch_finish_pending: self.sketch_finish_pending,
             leaves_evaluation: &[],
@@ -8995,6 +9087,7 @@ impl Session {
             view_context: ViewContext::default(),
             sketch_finish_events: Default::default(),
             numbered_views: Vec::new(),
+            gone_corners: self.gone_corners.clone(),
             sketch_finish_sequence: 0,
             sketch_finish_pending: false,
             leaves_evaluation: &[],

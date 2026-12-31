@@ -1473,17 +1473,8 @@ pub(crate) fn recover_split_edge(b: &ModelBody, name: &str, near: Vec3) -> Optio
     if strip_edge_number(name).len() != name.len() {
         return None;
     }
-    let faces = naming::names(b);
     let topology = b.body.topology();
-    // The B-rep's edges between the name's faces, each face answering exactly (see [`exactly`]).
-    let read = WantedEdge::read(name);
-    let mut cands: Vec<usize> = Vec::new();
-    for i in 0..topology.edge_count() {
-        let Some([p, q]) = topology.edge_face_pair(i) else { continue };
-        if read.matches(&faces, p as usize, q as usize).is_some_and(exactly) {
-            cands.push(i);
-        }
-    }
+    let cands = edges_between(b, name, false);
     let reach = pick_reach(b);
     let on_curve = |i: usize| solidcraft_kernel::edge_distance(&b.body, i, near).ok().flatten().is_some_and(|d| d <= reach);
     // Exact face names identify the complete chain even when a parameter edit moves it
@@ -1555,6 +1546,55 @@ pub(crate) fn recover_split_edge(b: &ModelBody, name: &str, near: Vec3) -> Optio
         hits.push(EdgeHit { edge: i, point, verified: false, on_point });
     }
     Some(hits)
+}
+
+/// The B-rep edges that lie between the faces an edge name gives, each face answering exactly: the
+/// edge itself, or the pieces it is in now, joined or not. None for a mesh, a numbered name (it
+/// already names one of several edges) or a name no edge answers. With `own_number`, a face told
+/// apart only by its number (`F3:top#1`) is that face alone ([`crate::history_names::matches_look`]).
+pub(crate) fn edges_between(b: &ModelBody, name: &str, own_number: bool) -> Vec<usize> {
+    if b.body.is_mesh() || strip_edge_number(name).len() != name.len() {
+        return Vec::new();
+    }
+    let faces = naming::names(b);
+    let topology = b.body.topology();
+    let read = WantedEdge::read(name);
+    let face_matches = if own_number { crate::history_names::matches_look } else { crate::history_names::matches_read };
+    (0..topology.edge_count())
+        .filter(|&i| {
+            topology.edge_face_pair(i).is_some_and(|[p, q]| read.matches_by(&faces, p as usize, q as usize, face_matches).is_some_and(exactly))
+        })
+        .collect()
+}
+
+/// Whether `edge`, found by `name`, lies beside another face than the one `name` gives by its number:
+/// beside `F3:top#2` for `F3:top#1`, an extrude's two caps.
+pub(crate) fn beside_another_number(b: &ModelBody, edge: usize, name: &str) -> bool {
+    let Some(pair) = b.body.topology().edge_face_pair(edge) else { return false };
+    let faces = naming::names(b);
+    let other = |n: &str| pair.iter().any(|&f| crate::history_names::is_another_number(&faces, f as usize, n));
+    split_top_level_bars(strip_edge_number(name)).into_iter().any(other)
+}
+
+/// As [`edges_between`] with `own_number`, where a face the name gives may also be one that face was merged into
+/// (see [`crate::history_names::merged_from`]).
+pub(crate) fn edges_between_merged(b: &ModelBody, name: &str) -> Vec<usize> {
+    if b.body.is_mesh() || strip_edge_number(name).len() != name.len() {
+        return Vec::new();
+    }
+    let parts = split_top_level_bars(name);
+    let [x, y] = parts.as_slice() else { return Vec::new() };
+    let faces = naming::names(b);
+    let read = |n: &str| crate::persistent_name::FaceName::parse(n).ok();
+    let (x, y) = ((*x, read(x)), (*y, read(y)));
+    let answers = |f: u32, (n, read): &(&str, Option<crate::persistent_name::FaceName>)| {
+        crate::history_names::matches_look(&faces, f as usize, n, read.as_ref()).is_some_and(exactly)
+            || crate::history_names::merged_from(&faces, f as usize, n)
+    };
+    let topology = b.body.topology();
+    (0..topology.edge_count())
+        .filter(|&i| topology.edge_face_pair(i).is_some_and(|[p, q]| (answers(p, &x) && answers(q, &y)) || (answers(q, &x) && answers(p, &y))))
+        .collect()
 }
 
 /// Where a stored vertex name was found.
@@ -2757,12 +2797,21 @@ impl<'a> WantedEdge<'a> {
     /// How well the name names the edge between faces `a` and `b`: the weaker of its two faces'
     /// matches, the best over its splits.
     fn matches(&self, faces: &Names, a: usize, b: usize) -> Option<Match> {
+        self.matches_by(faces, a, b, crate::history_names::matches_read)
+    }
+
+    /// [`WantedEdge::matches`], each face compared by `face_matches`.
+    fn matches_by(
+        &self,
+        faces: &Names,
+        a: usize,
+        b: usize,
+        face_matches: fn(&Names, usize, &str, Option<&crate::persistent_name::FaceName>) -> Option<Match>,
+    ) -> Option<Match> {
         let mut best = None;
         for [(x, xr), (y, yr)] in &self.splits {
             for (p, q) in [(a, b), (b, a)] {
-                if let (Some(m1), Some(m2)) =
-                    (crate::history_names::matches_read(faces, p, x, xr.as_ref()), crate::history_names::matches_read(faces, q, y, yr.as_ref()))
-                {
+                if let (Some(m1), Some(m2)) = (face_matches(faces, p, x, xr.as_ref()), face_matches(faces, q, y, yr.as_ref())) {
                     best = best.max(Some(m1.min(m2)));
                 }
             }

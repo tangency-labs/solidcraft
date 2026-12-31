@@ -12938,8 +12938,10 @@ fn capture_position_plane_and_axis_joints_do_not_solve_on_unrelated_cuts() {
         if what == "numbers plane, late" {
             (0..6).for_each(|k| cut(&mut doc, k));
         }
-        let on_vertex =
-            || PlaneRef::ThroughPoint { base: Box::new(xy()), point: Box::new(GeoRef::Vertex { at: Vec3::new(50.0, 0.0, 10.0), edges: None }) };
+        let on_vertex = || PlaneRef::ThroughPoint {
+            base: Box::new(xy()),
+            point: Box::new(GeoRef::Vertex { at: Vec3::new(50.0, 0.0, 10.0), edges: None, gone: None }),
+        };
         let definition = if what.starts_with("vertex plane") { on_vertex() } else { PlaneRef::Offset { base: Box::new(xy()), distance: "h".into() } };
         let datum_plane = doc.add_feature(FeatureKind::ConstructionPlane { plane: definition }, Some("Level")).unwrap();
         let plane_feature = doc.feature_mut(datum_plane).unwrap();
@@ -17891,6 +17893,38 @@ fn a_hole_is_not_drilled_again_for_an_edit_of_a_body_off_its_axis() {
     }
 }
 
+/// A point on a corner searches the bodies for it once, whether the design is older (`Nearest`) or
+/// not: its place, its warnings and its source bodies share what was found (#42922). An older design
+/// with hundreds of such points took twice as long to compute.
+#[test]
+fn a_point_on_a_corner_searches_for_it_once() {
+    use crate::construct::{CORNER_SEARCHES, GeoRef, GoneCorner, PointDef};
+    let at = Vec3::new(20.0, 20.0, 20.0);
+    let mut doc = Document::new("corner");
+    block(&mut doc, "Block", Vec3::ZERO, [20.0; 3]);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let state = model.state();
+    let body = &state.body("Block").unwrap().body;
+    let names = crate::naming::edge_names(state.body("Block").unwrap());
+    let meets = |i: usize| {
+        let ends = body.topology().edge_vertices(i).into_iter().flatten();
+        ends.filter_map(|v| body.vertex_point(v as usize)).any(|p| p.dist(at) < 1e-9)
+    };
+    let edges: Vec<String> = names.iter().enumerate().filter(|(i, _)| meets(*i)).map(|(_, name)| name.clone()).collect();
+    assert_eq!(edges.len(), 3, "{names:?}");
+    let point = doc.add_feature(FeatureKind::ConstructionPoint { def: PointDef::At { point: GeoRef::Origin } }, None).unwrap();
+    for gone in [None, Some(GoneCorner::Nearest), Some(GoneCorner::Here)] {
+        let corner = GeoRef::Vertex { at, edges: Some(edges.clone()), gone };
+        doc.feature_mut(point).unwrap().kind = FeatureKind::ConstructionPoint { def: PointDef::At { point: corner } };
+        let before = CORNER_SEARCHES.with(Cell::get);
+        model.evaluate(&doc);
+        assert_eq!(CORNER_SEARCHES.with(Cell::get) - before, 1, "{gone:?}");
+        let result = model.result(point).unwrap();
+        assert!(result.error.is_none() && result.warning.is_none(), "{gone:?}: {:?} {:?}", result.error, result.warning);
+    }
+}
+
 /// A hole placed at a position in a design of several components reads the bodies about its axis,
 /// whichever component they are of, as in a design of one: the holes of one part stand when an
 /// unused construction point of another part goes, or another part's body away from their axes
@@ -17906,7 +17940,8 @@ fn a_hole_is_not_drilled_again_for_an_edit_of_another_part() {
         block(&mut doc, "Block", Vec3::new(200.0, 0.0, 0.0), [20.0; 3]);
         let own = doc.features[0].id;
         of(&mut doc, own, small);
-        let point = crate::construct::PointDef::At { point: crate::construct::GeoRef::Vertex { at: Vec3::new(210.0, 10.0, 20.0), edges: None } };
+        let point =
+            crate::construct::PointDef::At { point: crate::construct::GeoRef::Vertex { at: Vec3::new(210.0, 10.0, 20.0), edges: None, gone: None } };
         let point = add_named(&mut doc, FeatureKind::ConstructionPoint { def: point });
         of(&mut doc, point, small);
         block(&mut doc, "Plate", Vec3::ZERO, [100.0, 100.0, 10.0]);
@@ -22321,7 +22356,9 @@ pub(in crate::eval) mod construction_state {
             let m = &placements[k % parts];
             let kind = if k % 2 == 0 {
                 let at = crate::apply_point(m, Vec3::new(0.0, 6.0, 4.0));
-                FeatureKind::ConstructionPoint { def: crate::construct::PointDef::At { point: crate::construct::GeoRef::Vertex { at, edges: None } } }
+                FeatureKind::ConstructionPoint {
+                    def: crate::construct::PointDef::At { point: crate::construct::GeoRef::Vertex { at, edges: None, gone: None } },
+                }
             } else {
                 let at = crate::apply_point(m, Vec3::new(0.0, 3.0, 0.0));
                 FeatureKind::ConstructionAxis {
@@ -22353,7 +22390,7 @@ pub(in crate::eval) mod construction_state {
             let (cst, placed) = placed_in(|| construction_state_before(&doc, &st, 0));
             before += placed;
             let cst = cst.unwrap();
-            let ctx = crate::construct::Ctx { doc: &doc, vals: &vals, st: &cst, depth: 0, component: 0 };
+            let ctx = crate::construct::Ctx { doc: &doc, vals: &vals, st: &cst, depth: 0, component: 0, found: Default::default() };
             let (geom, bodies) = match &doc.feature(*id).unwrap().kind {
                 FeatureKind::ConstructionPoint { def } => (
                     crate::construct::ConstructGeom::Point(crate::construct::resolve_point(&ctx, def).unwrap()),

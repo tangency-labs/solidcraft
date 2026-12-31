@@ -5,6 +5,7 @@ use cad_geom::det::DetMath;
 use cad_values::{Plane, Vec3};
 use serde_json::Value;
 use solidcraft_derive::json;
+use solidcraft_doc::construct::{GeoRef, GoneCorner, PointDef};
 use solidcraft_geom::prelude::*;
 
 use crate::Session;
@@ -2459,6 +2460,473 @@ fn a_vertex_where_another_bodys_edge_runs_past_stays_its_corner() {
     for p in [Vec3::new(29.0, 22.0, 23.0), Vec3::new(29.0, 22.0, 4.0), Vec3::new(29.0, 19.0, 23.0)] {
         assert!(on_plane(&t, p), "{p:?} is off {t:?}");
     }
+}
+
+/// A vertex whose box is suppressed or deleted is gone: the point and plane on it say to pick
+/// again, instead of moving to the nearest corner of another body.
+#[test]
+fn a_vertex_whose_body_is_gone_does_not_move_to_another_bodys_corner() {
+    for gone in ["timeline.suppress", "timeline.delete"] {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Base"}));
+        run(&mut s, "solid.box", json!({"corner": [50, 0, 0], "length": 10, "width": 10, "height": 20, "body_name": "Post"}));
+        let pin = run(&mut s, "construct.point.vertex", json!({"point": {"vertex": [60, 10, 20]}, "name": "Pin"}))["feature"].as_u64().unwrap();
+        let top = run(&mut s, "construct.plane.offset", json!({"base": "XY", "through": {"vertex": [60, 10, 20]}, "name": "Cap"}))["feature"]
+            .as_u64()
+            .unwrap();
+        run(&mut s, gone, json!({"feature": "Box2"}));
+        for (name, id) in [("Pin", pin), ("Cap", top)] {
+            let error = s.model.result(id).and_then(|r| r.error.clone()).unwrap_or_default();
+            assert!(error.contains("reselect it"), "{gone} {name}: {error:?}");
+        }
+        assert!(construction_points(&s).iter().all(|p| p.1 != "Pin"), "{gone}: the point moved");
+        assert!(construction_planes(&s).iter().all(|p| p.1 != "Cap"), "{gone}: the plane moved");
+    }
+}
+
+/// A 40 × 30 × 10 block extruded from the sketch `S`, its lines `a` (y = 0), `b` (x = 40),
+/// `c` (y = 30) and `d` (x = 0).
+fn drawn_block(s: &mut Session) {
+    run(s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    for (a, b, id) in [([0, 0], [40, 0], "a"), ([40, 0], [40, 30], "b"), ([40, 30], [0, 30], "c"), ([0, 30], [0, 0], "d")] {
+        run(s, "sketch.line", json!({"points": [a, b], "ids": [id]}));
+    }
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": "S", "distance": 10, "body_name": "Base"}));
+}
+
+/// A construction point `P` on the corner at `at`.
+fn pin_corner(s: &mut Session, at: [i32; 3]) -> u64 {
+    run(s, "construct.point.vertex", json!({"point": {"vertex": at}, "name": "P"}))["feature"].as_u64().unwrap()
+}
+
+/// A block with a post beside it and a bar that reaches both, joined into the block.
+fn joined_post(s: &mut Session, tools: [&str; 2]) {
+    run(s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Base"}));
+    run(s, "solid.box", json!({"corner": [60, 0, 0], "length": 10, "width": 10, "height": 20, "body_name": "Post"}));
+    run(s, "solid.box", json!({"corner": [35, 0, 0], "length": 30, "width": 10, "height": 5, "body_name": "Bar"}));
+    run(s, "solid.combine", json!({"target": "Base", "tools": tools, "operation": "join"}));
+}
+
+/// A corner that is still there after a change is found: a face beside it split in two, both
+/// faces split, the body combined with others and then moved, and the sketch sides that made it
+/// deleted and drawn again further out.
+#[test]
+fn a_vertex_that_is_still_there_is_found_after_its_edges_change() {
+    let boxed = |s: &mut Session| {
+        run(s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Base"}));
+    };
+    // The top face, then the top and the y = 30 side, split at x = 20 before the box grows.
+    for faces in [json!([[10, 10, 10]]), json!([[10, 10, 10], [10, 30, 5]])] {
+        let mut s = crate::session();
+        boxed(&mut s);
+        run(&mut s, "solid.split_face", json!({"faces": faces, "plane": {"origin": [20, 0, 0], "normal": [1, 0, 0]}}));
+        run(&mut s, "timeline.suppress", json!({"feature": "SplitFace1", "suppressed": true}));
+        pin_corner(&mut s, [40, 30, 10]);
+        run(&mut s, "timeline.suppress", json!({"feature": "SplitFace1", "suppressed": false}));
+        run(&mut s, "timeline.edit", json!({"feature": "Box1", "set": {"length": 55}}));
+        assert!(near(point(&s, "P"), Vec3::new(55.0, 30.0, 10.0)), "{faces}: {:?}", point(&s, "P"));
+    }
+    // A pocket across the top edge near the corner, then the box made longer.
+    let mut s = crate::session();
+    boxed(&mut s);
+    run(&mut s, "solid.box", json!({"corner": [30, 25, 5], "length": 5, "width": 10, "height": 10, "operation": "cut", "name": "Pocket"}));
+    run(&mut s, "timeline.suppress", json!({"feature": "Pocket", "suppressed": true}));
+    pin_corner(&mut s, [40, 30, 10]);
+    run(&mut s, "timeline.suppress", json!({"feature": "Pocket", "suppressed": false}));
+    run(&mut s, "timeline.edit", json!({"feature": "Box1", "set": {"length": 55}}));
+    assert!(near(point(&s, "P"), Vec3::new(55.0, 30.0, 10.0)), "pocket: {:?}", point(&s, "P"));
+    // The same combined body with its tools named in either order: the join makes one face of the
+    // two in the plane y = 10, which takes the first tool's name.
+    for tools in [["Post", "Bar"], ["Bar", "Post"]] {
+        let mut s = crate::session();
+        joined_post(&mut s, tools);
+        run(&mut s, "timeline.suppress", json!({"feature": "Combine1", "suppressed": true}));
+        pin_corner(&mut s, [70, 10, 20]);
+        run(&mut s, "timeline.suppress", json!({"feature": "Combine1", "suppressed": false}));
+        run(&mut s, "timeline.edit", json!({"feature": "Box2", "set": {"corner": [62, 0, 0]}}));
+        assert!(near(point(&s, "P"), Vec3::new(72.0, 10.0, 20.0)), "{tools:?}: {:?}", point(&s, "P"));
+    }
+    // Three sides drawn again 15 further out, one side 1 further out, three sides shorter and at
+    // twice the length: where another corner is less than twice as far, or just as near, the step
+    // says to check the one taken.
+    let cases = [
+        (json!(["a", "b", "c"]), json!([[0, 0], [55, 0], [55, 30], [0, 30]]), 55.0, false),
+        (json!(["b"]), json!([[40, 0], [41, 0], [41, 30], [40, 30]]), 41.0, false),
+        (json!(["a", "b", "c"]), json!([[0, 0], [15, 0], [15, 30], [0, 30]]), 15.0, true),
+        (json!(["a", "b", "c"]), json!([[0, 0], [80, 0], [80, 30], [0, 30]]), 80.0, true),
+    ];
+    for (gone, drawn, x, warned) in cases {
+        let mut s = crate::session();
+        drawn_block(&mut s);
+        let id = pin_corner(&mut s, [40, 30, 10]);
+        let three = json!({"a": {"vertex": [40, 30, 10]}, "b": {"point": [0, 0, 10]}, "c": {"point": [0, 30, 0]}});
+        let plane = run(&mut s, "construct.plane.three_points", three)["feature"].as_u64().unwrap();
+        run(&mut s, "sketch.edit", json!({"sketch": "S"}));
+        run(&mut s, "sketch.delete", json!({"entities": gone}));
+        run(&mut s, "sketch.line", json!({"points": drawn}));
+        run(&mut s, "sketch.finish", json!({}));
+        assert_eq!(s.model.result(id).and_then(|r| r.error.clone()), None, "{drawn}");
+        assert!(near(point(&s, "P"), Vec3::new(x, 30.0, 10.0)), "{drawn}: {:?}", point(&s, "P"));
+        let warning = s.model.result(id).and_then(|r| r.warning.clone()).unwrap_or_default();
+        assert_eq!(warning.contains(&format!("took the one at ({x}, 30, 10) mm, check it")), warned, "{drawn}: {warning:?}");
+        assert_eq!(warning.is_empty(), !warned, "{drawn}: {warning:?}");
+        let warning = s.model.result(plane).and_then(|r| r.warning.clone()).unwrap_or_default();
+        assert_eq!(warning.contains("check it"), warned, "plane, {drawn}: {warning:?}");
+    }
+    // The corner drawn again as an arc: its two ends are as near, so one is taken and named.
+    let mut s = crate::session();
+    drawn_block(&mut s);
+    let id = pin_corner(&mut s, [40, 30, 10]);
+    run(&mut s, "sketch.edit", json!({"sketch": "S"}));
+    run(&mut s, "sketch.delete", json!({"entities": ["b", "c"]}));
+    run(&mut s, "sketch.line", json!({"points": [[40, 0], [40, 25]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [40, 25], "through": [38.5, 28.5], "end": [35, 30]}));
+    run(&mut s, "sketch.line", json!({"points": [[35, 30], [0, 30]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert!(near(point(&s, "P"), Vec3::new(40.0, 25.0, 10.0)), "drawn round: {:?}", point(&s, "P"));
+    let warning = s.model.result(id).and_then(|r| r.warning.clone()).unwrap_or_default();
+    assert!(warning.contains("took the one at (40, 25, 10) mm, check it"), "drawn round: {warning:?}");
+}
+
+/// #42922: a plate extruded from a start offset has two caps that differ only in their number
+/// (`F3:top#1`, `F3:top#2`). A corner of one that is rounded or cut away asks to be picked again, and
+/// doesn't move to the corner over it on the other cap; the corners of the other cap stay.
+#[test]
+fn a_vertex_gone_from_one_cap_does_not_move_to_the_other_cap() {
+    let plate = |s: &mut Session| {
+        run(s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"sketch": "S", "distance": 4, "start_offset": 8, "body_name": "Plate", "name": "Raised"}));
+    };
+    for (z, other) in [(8.0, 12.0), (12.0, 8.0)] {
+        for cut in ["round", "bevel", "both sides"] {
+            let mut s = crate::session();
+            plate(&mut s);
+            match cut {
+                "round" => run(&mut s, "solid.fillet", json!({"edges": [[20, 0, z]], "radius": 1.5, "name": "Cut"})),
+                "bevel" => run(&mut s, "solid.chamfer", json!({"edges": [[20, 0, z]], "distance": 1.5, "name": "Cut"})),
+                _ => run(&mut s, "solid.fillet", json!({"edges": [[20, 0, z], [0, 15, z]], "radius": 1.5, "name": "Cut"})),
+            };
+            run(&mut s, "timeline.suppress", json!({"feature": "Cut", "suppressed": true}));
+            let gone = pin_corner_at(&mut s, "Gone", [0.0, 0.0, z]);
+            let plane = run(&mut s, "construct.plane.offset", json!({"base": "XY", "through": {"vertex": [0, 0, z]}, "name": "Level"}))["feature"]
+                .as_u64()
+                .unwrap();
+            let kept = pin_corner_at(&mut s, "Kept", [0.0, 0.0, other]);
+            run(&mut s, "timeline.suppress", json!({"feature": "Cut", "suppressed": false}));
+            for id in [gone, plane] {
+                let error = s.model.result(id).and_then(|r| r.error.clone()).unwrap_or_default();
+                assert!(error.contains("reselect it"), "{cut} at z {z}: {error:?}");
+            }
+            assert_eq!(s.model.result(kept).and_then(|r| r.error.clone()), None, "{cut} at z {z}");
+            assert!(near(point(&s, "Kept"), Vec3::new(0.0, 0.0, other)), "{cut} at z {z}: {:?}", point(&s, "Kept"));
+        }
+    }
+    // Every corner of both caps follows a change of the plate's height and place.
+    let mut s = crate::session();
+    plate(&mut s);
+    let corners = [8.0, 12.0].map(|z| [[0.0, 0.0, z], [40.0, 0.0, z], [40.0, 30.0, z], [0.0, 30.0, z]]).concat();
+    for (i, at) in corners.iter().enumerate() {
+        pin_corner_at(&mut s, &format!("C{i}"), *at);
+    }
+    run(&mut s, "timeline.edit", json!({"feature": "Raised", "set": {"extent.distance": 9, "extent.start_offset": 11}}));
+    for (i, [x, y, z]) in corners.into_iter().enumerate() {
+        let want = Vec3::new(x, y, if z < 10.0 { 11.0 } else { 20.0 });
+        assert!(near(point(&s, &format!("C{i}")), want), "corner {i}: {:?}, want {want:?}", point(&s, &format!("C{i}")));
+    }
+}
+
+/// `corner-gone-round-0.75.0.sc` and `corner-gone-chamfer-0.75.0.sc`, saved by SolidCraft 0.75.0, are
+/// that plate with a point `P` and a plane `L` on a corner that the cut took when it was turned on
+/// again. 0.75.0 had them on the nearest corner left. They open there and say so, also saved again;
+/// the first edit writes the place down, and an edit that takes that corner too makes them ask.
+#[test]
+fn points_on_a_corner_gone_in_0_75_0_keep_their_place_until_it_goes() {
+    for (file, place) in [("round", Vec3::new(0.0, 1.5, 12.0)), ("chamfer", Vec3::new(0.0, 0.0, 9.5))] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("src/tests/fixtures/corner-gone-{file}-0.75.0.sc"));
+        let stands = |s: &Session, when: &str| {
+            assert!(near(point(s, "P"), place), "{file}, {when}: {:?}", point(s, "P"));
+            assert!((plane(s, "L").origin.z - place.z).abs() < 1e-6, "{file}, {when}: {:?}", plane(s, "L"));
+            for name in ["P", "L"] {
+                let (warning, error) = feature_notes(s, s.doc.find_feature(name).unwrap().id);
+                assert_eq!(error, None, "{file}, {when}: {name}");
+                let warning = warning.unwrap_or_default();
+                assert!(warning.contains("is gone: it keeps its place at"), "{file}, {when}: {name}: {warning:?}");
+            }
+        };
+        let gone = |s: &Session| {
+            let f = s.doc.find_feature("P").unwrap();
+            let crate::doc::FeatureKind::ConstructionPoint { def: PointDef::At { point: GeoRef::Vertex { at, gone, .. } } } = &f.kind else {
+                panic!("{:?}", f.kind)
+            };
+            (*at, *gone)
+        };
+        let mut s = crate::session();
+        run(&mut s, "doc.open", json!({"path": path}));
+        run(&mut s, "timeline.compute_all", json!({}));
+        stands(&s, "opened");
+        assert_eq!(gone(&s).1, Some(GoneCorner::Nearest), "{file}");
+        // Saved again without an edit.
+        let mut again = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        run(&mut again, "timeline.compute_all", json!({}));
+        stands(&again, "saved again");
+        assert_eq!(gone(&again), gone(&s), "{file}");
+        // The first edit, of something else, in one undo step.
+        let steps = s.undo.len();
+        run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 5, "width": 5, "height": 5, "name": "Far"}));
+        stands(&s, "after an edit elsewhere");
+        let (at, stand_in) = gone(&s);
+        assert!(near(at, place) && stand_in == Some(GoneCorner::Here), "{file}: {at:?} {stand_in:?}");
+        assert_eq!(s.undo.len(), steps + 1, "{file}: one step");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(gone(&s).1, Some(GoneCorner::Nearest), "{file}: undone");
+        stands(&s, "undone");
+        // The plate is raised, and the corner at the place goes with it.
+        run(&mut s, "timeline.edit", json!({"feature": "Plate", "set": {"extent.start_offset": 20}}));
+        for name in ["P", "L"] {
+            let (_, error) = feature_notes(&s, s.doc.find_feature(name).unwrap().id);
+            let error = error.unwrap_or_default();
+            assert!(error.contains(name) && error.contains("reselect it") && error.contains("the corner at ("), "{file}: {name}: {error:?}");
+        }
+        run(&mut s, "edit.undo", json!({}));
+        stands(&s, "the edit undone");
+        // With the cut off the corner is there again, and the points are on it.
+        run(&mut s, "timeline.suppress", json!({"feature": "Cut", "suppressed": true}));
+        let corner = Vec3::new(0.0, 0.0, if file == "round" { 12.0 } else { 8.0 });
+        assert!(near(point(&s, "P"), corner), "{file}, cut off: {:?}", point(&s, "P"));
+        run(&mut s, "timeline.suppress", json!({"feature": "Cut", "suppressed": false}));
+        stands(&s, "cut on again");
+    }
+}
+
+/// A corner that is still there when a design of 0.75.0 is first edited has no mark from then on: once
+/// it goes, the point asks to be picked again.
+#[test]
+fn a_corner_of_an_older_design_that_is_there_asks_once_it_goes() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Box"}));
+    let id = pin_corner_at(&mut s, "Pin", [40.0, 30.0, 20.0]);
+    let doc = s.doc_mut();
+    let crate::doc::FeatureKind::ConstructionPoint { def: PointDef::At { point: GeoRef::Vertex { gone, .. } } } =
+        &mut doc.feature_mut(id).unwrap().kind
+    else {
+        panic!("a point on a vertex")
+    };
+    *gone = Some(GoneCorner::Nearest);
+    s.refresh();
+    assert_eq!(feature_notes(&s, id), (None, None));
+    run(&mut s, "solid.fillet", json!({"edges": [[40, 30, 10]], "radius": 4}));
+    assert_eq!(feature_notes(&s, id), (None, None), "picked before the round, on the corner it had there");
+    run(&mut s, "timeline.reorder", json!({"feature": "Fillet1", "position": 1, "allow_errors": true}));
+    let (_, error) = feature_notes(&s, id);
+    assert!(error.as_deref().is_some_and(|e| e.contains("reselect it")), "{error:?}");
+}
+
+/// The first edit of an older design writes down where its corners stand and evaluates only what it
+/// changed: no point or plane on a corner moves by it, so none is found again. A select notes nothing.
+#[test]
+fn the_first_edit_of_an_older_design_evaluates_no_point_on_a_corner_again() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Box"}));
+    let pins: Vec<u64> = [[40.0, 30.0, 20.0], [0.0, 30.0, 20.0], [40.0, 0.0, 0.0]].map(|at| pin_corner_at(&mut s, "Pin", at)).to_vec();
+    let gone_of = |s: &Session, id: u64| {
+        let crate::doc::FeatureKind::ConstructionPoint { def: PointDef::At { point: GeoRef::Vertex { gone, .. } } } =
+            &s.doc.feature(id).unwrap().kind
+        else {
+            panic!("a point on a vertex")
+        };
+        *gone
+    };
+    for id in &pins {
+        let crate::doc::FeatureKind::ConstructionPoint { def: PointDef::At { point: GeoRef::Vertex { gone, .. } } } =
+            &mut s.doc_mut().feature_mut(*id).unwrap().kind
+        else {
+            panic!("a point on a vertex")
+        };
+        *gone = Some(GoneCorner::Nearest);
+    }
+    s.refresh();
+    let name = s.doc.feature(pins[0]).unwrap().name.clone();
+    run(&mut s, "select.set", json!({"items": [{"type": "construction_point", "name": name}]}));
+    assert_eq!(gone_of(&s, pins[0]), Some(GoneCorner::Nearest), "a select writes nothing down");
+    run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 5, "width": 5, "height": 5, "name": "Far"}));
+    assert_eq!(s.model.last_recomputed, 1, "only the new box");
+    for id in &pins {
+        assert_eq!(gone_of(&s, *id), None);
+        assert_eq!(feature_notes(&s, *id), (None, None));
+    }
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(gone_of(&s, pins[0]), Some(GoneCorner::Nearest), "undone");
+    // What the edit does change is found again, and a corner it takes asks.
+    run(&mut s, "solid.fillet", json!({"edges": [[40, 30, 10]], "radius": 4}));
+    run(&mut s, "timeline.reorder", json!({"feature": "Fillet1", "position": 1, "allow_errors": true}));
+    assert!(feature_notes(&s, pins[0]).1.is_some_and(|e| e.contains("reselect it")));
+    assert_eq!(feature_notes(&s, pins[1]), (None, None));
+}
+
+/// The first edit of an older design is compared with the design as it was with its corners' places
+/// written down: a rename is still only a rename, a command that changes nothing or is refused leaves
+/// the design as saved, and an edit whose command evaluates the design itself evaluates only its own.
+#[test]
+fn the_first_edit_of_an_older_design_is_only_that_edit() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Box"}));
+    let pins = [[40.0, 30.0, 20.0], [0.0, 30.0, 20.0], [40.0, 0.0, 0.0]].map(|at| pin_corner_at(&mut s, "Pin", at));
+    for id in pins {
+        *picked_corner(&mut s, id).1 = Some(GoneCorner::Nearest);
+    }
+    s.refresh();
+    let opened = s.doc.clone();
+    let evaluations = s.evaluations();
+    // Refused, and the name it has: the design is the very one from before.
+    assert!(s.execute("timeline.rename", &json!({"feature": "Nothing", "name": "First"})).is_err());
+    assert!(std::sync::Arc::ptr_eq(&s.doc, &opened), "refused");
+    assert!(s.model.is_current(&s.doc));
+    run(&mut s, "timeline.rename", json!({"feature": pins[0], "name": "First"}));
+    assert_eq!(s.evaluations(), evaluations, "a name builds nothing");
+    assert_eq!(*picked_corner(&mut s, pins[2]).1, None);
+    assert!(s.model.is_current(&s.doc));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(*s.doc == *opened, "undone");
+    // A refusal after the command evaluated the design, and then an edit.
+    assert!(s.execute("solid.fillet", &json!({"edges": [[40, 30, 10]], "radius": 400})).is_err());
+    assert!(*s.doc == *opened, "refused after its evaluation");
+    assert!(s.model.is_current(&s.doc));
+    run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 5, "width": 5, "height": 5, "name": "Far"}));
+    assert_eq!(s.model.last_recomputed, 1, "only the new box");
+}
+
+/// The edge names and the stand-in of the corner that point `id` was picked on.
+fn picked_corner(s: &mut Session, id: u64) -> (&mut Vec<String>, &mut Option<GoneCorner>) {
+    match &mut s.doc_mut().feature_mut(id).unwrap().kind {
+        crate::doc::FeatureKind::ConstructionPoint { def: PointDef::At { point: GeoRef::Vertex { edges: Some(edges), gone, .. } } } => (edges, gone),
+        kind => panic!("{kind:?}"),
+    }
+}
+
+/// A corner of an older design with one of its edges gone, while a vertex still stands at the pick: the
+/// first edit takes its stand-in off, and with it the warning that the corner is gone, as evaluating
+/// the design afresh does.
+#[test]
+fn the_first_edit_of_an_older_design_takes_off_a_warning_that_is_over() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Box"}));
+    let id = pin_corner_at(&mut s, "Pin", [40.0, 30.0, 20.0]);
+    let (edges, gone) = picked_corner(&mut s, id);
+    edges[0] = "F999:gone".into();
+    *gone = Some(GoneCorner::Nearest);
+    s.refresh();
+    let warning = feature_notes(&s, id).0.unwrap_or_default();
+    assert!(warning.contains("is gone: it keeps its place at"), "{warning:?}");
+    run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 5, "width": 5, "height": 5, "name": "Far"}));
+    assert_eq!(*picked_corner(&mut s, id).1, None);
+    let (warning, error) = feature_notes(&s, id);
+    assert_eq!(error, None);
+    assert!(!warning.as_deref().is_some_and(|w| w.contains("is gone")), "{warning:?}");
+    assert!(near(point(&s, "Pin"), Vec3::new(40.0, 30.0, 20.0)), "{:?}", point(&s, "Pin"));
+    let mut afresh = crate::session_new((*s.doc).clone());
+    run(&mut afresh, "timeline.compute_all", json!({}));
+    assert_eq!(feature_notes(&afresh, id), (warning, error));
+}
+
+/// Edit Sketch rolls an older design back to the sketch before its first edit: a corner built after the
+/// sketch is noted before that, so it follows the sketch as one picked today does.
+#[test]
+fn a_corner_of_an_older_design_is_noted_before_its_sketch_is_edited() {
+    let mut s = crate::session();
+    drawn_block(&mut s);
+    let id = pin_corner(&mut s, [40, 30, 10]);
+    *picked_corner(&mut s, id).1 = Some(GoneCorner::Nearest);
+    s.refresh();
+    run(&mut s, "sketch.edit", json!({"sketch": "S"}));
+    run(&mut s, "sketch.delete", json!({"entities": ["a", "b", "c"]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [55, 0], [55, 30], [0, 30]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(*picked_corner(&mut s, id).1, None);
+    assert_eq!(feature_notes(&s, id), (None, None));
+    assert!(near(point(&s, "P"), Vec3::new(55.0, 30.0, 10.0)), "{:?}", point(&s, "P"));
+}
+
+/// A slot moved past another one: every point on its corners goes with it or asks to be picked again,
+/// and none lands on a corner of the other slot or of the bar.
+#[test]
+fn a_corner_of_a_slot_moved_past_another_goes_with_it_or_asks() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 40]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 10, "body_name": "Bar"}));
+    for (name, x) in [("Fixed", 50), ("Moved", 20)] {
+        let slot = json!({"corner": [x, -5, 6], "length": 4, "width": 50, "height": 20, "operation": "cut", "targets": ["Bar"], "name": name});
+        run(&mut s, "solid.box", slot);
+    }
+    let corners = [20.0, 24.0].map(|x| [[x, 0.0, 6.0], [x, 0.0, 10.0], [x, 40.0, 6.0], [x, 40.0, 10.0]]).concat();
+    let pins: Vec<u64> = corners.iter().enumerate().map(|(i, at)| pin_corner_at(&mut s, &format!("C{i}"), *at)).collect();
+    run(&mut s, "timeline.edit", json!({"feature": "Moved", "set": {"corner": [76, -5, 6]}}));
+    let mut asked = 0;
+    for (i, ([x, y, z], id)) in corners.into_iter().zip(pins).enumerate() {
+        if let (_, Some(error)) = feature_notes(&s, id) {
+            assert!(error.contains("reselect it"), "corner {i}: {error}");
+            asked += 1;
+            continue;
+        }
+        let at = point(&s, &format!("C{i}"));
+        assert!(near(at, Vec3::new(x + 56.0, y, z)), "corner {i}: {at:?}");
+    }
+    assert!(asked < 8, "all of them ask");
+}
+
+/// A construction point called `name` on the corner at `at`.
+fn pin_corner_at(s: &mut Session, name: &str, at: [f64; 3]) -> u64 {
+    run(s, "construct.point.vertex", json!({"point": {"vertex": at}, "name": name}))["feature"].as_u64().unwrap()
+}
+
+/// A corner that is gone asks to be picked again: an edge of it rounded, a pocket that takes it,
+/// and the bevel it was on turned off.
+#[test]
+fn a_vertex_that_is_gone_from_its_own_body_still_asks() {
+    // A corner of a joined body cut away with its whole top edge, its face merged into another body's.
+    for tools in [["Post", "Bar"], ["Bar", "Post"]] {
+        let mut s = crate::session();
+        joined_post(&mut s, tools);
+        run(&mut s, "solid.box", json!({"corner": [68, -1, 17], "length": 5, "width": 12, "height": 6, "operation": "cut", "name": "Notch"}));
+        for feature in ["Notch", "Combine1"] {
+            run(&mut s, "timeline.suppress", json!({"feature": feature, "suppressed": true}));
+        }
+        let id = pin_corner(&mut s, [70, 10, 20]);
+        for feature in ["Combine1", "Notch"] {
+            run(&mut s, "timeline.suppress", json!({"feature": feature, "suppressed": false}));
+        }
+        let error = s.model.result(id).and_then(|r| r.error.clone()).unwrap_or_default();
+        assert!(error.contains("reselect it"), "cut away from the joined body, {tools:?}: {error:?}");
+    }
+    let asks = |s: &Session, id: u64, what: &str| {
+        let error = s.model.result(id).and_then(|r| r.error.clone()).unwrap_or_default();
+        assert!(error.contains("reselect it"), "{what}: {error:?}");
+    };
+    let mut s = crate::session();
+    drawn_block(&mut s);
+    run(&mut s, "solid.fillet", json!({"edges": [[40, 30, 5]], "radius": 4}));
+    run(&mut s, "timeline.suppress", json!({"feature": "Fillet1", "suppressed": true}));
+    let id = pin_corner(&mut s, [40, 30, 10]);
+    run(&mut s, "timeline.suppress", json!({"feature": "Fillet1", "suppressed": false}));
+    asks(&s, id, "rounded");
+    // A pocket that takes the corner and the edge down from it.
+    let mut s = crate::session();
+    drawn_block(&mut s);
+    run(&mut s, "solid.box", json!({"corner": [30, 25, -1], "length": 20, "width": 10, "height": 12, "operation": "cut", "name": "Pocket"}));
+    run(&mut s, "timeline.suppress", json!({"feature": "Pocket", "suppressed": true}));
+    let id = pin_corner(&mut s, [40, 30, 10]);
+    run(&mut s, "timeline.suppress", json!({"feature": "Pocket", "suppressed": false}));
+    asks(&s, id, "pocketed");
+    let mut s = crate::session();
+    drawn_block(&mut s);
+    run(&mut s, "solid.chamfer", json!({"edges": [[40, 30, 5]], "distance": 4}));
+    let id = pin_corner(&mut s, [36, 30, 10]);
+    run(&mut s, "timeline.suppress", json!({"feature": "Chamfer1", "suppressed": true}));
+    asks(&s, id, "bevel off");
 }
 
 /// In a component moved 50 mm along X, picks given in the world land on its geometry, and the
