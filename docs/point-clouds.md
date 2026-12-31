@@ -143,7 +143,8 @@ in its order and leaves a point out when it is nearer than 0.5 mm to one already
   the same points in another order are thinned as evenly, but others of them are kept.
 - When more than `max_points` are left the file is refused, asking for a larger spacing.
 - The cloud remembers its spacing, so a reload thins the file the same way. The spacing is in
-  millimetres; changing the cloud's units scales it with the points.
+  millimetres; changing the cloud's units scales it with the points, though a reload may then keep
+  other points far from the first one, where positions round differently.
 - A file's edges and faces are left out when points are, with a warning.
 
 The window has no control for it yet.
@@ -183,8 +184,16 @@ order can differ from the file's. The result gives `mesh` and `mesh_vertices` in
   `within_tolerance_fraction` is `within_tolerance` / `measured`. With no measured point, each is
   `null`, not 0. `worst` lists the farthest points with their closest point on the body, and
   `per_point: true` adds every distance in sampling order.
-- **Filters and visibility** change only what the view shows. Every point of the cloud is a
-  candidate to measure.
+- **Filters and visibility** are ignored by default. For a cloud, set `shown_only: true`
+  to apply visibility and up to four point filters before sampling. This uses the placed
+  points, regardless of camera position or occlusion. A hidden cloud, or one in a hidden Point
+  Clouds folder, gives no measurements. The filters are read as the 3D view reads them: limits
+  as 32-bit floats, ends included, and of a property's named values only those less than 32
+  above the smallest.
+  The command refuses mesh inputs, filters on other elements and more than four filters
+  with this option. `left_out` counts excluded points before sampling. `left_out_by` lists
+  the active filter properties or `visibility`. With `per_point: true`, `sample_indices`
+  maps the distances back to the original cloud.
 
 What the numbers do and do not say:
 
@@ -257,7 +266,7 @@ Scripted `view.pick` calls use the stored point cloud placement, even while the 
 - `pointcloud.reload` — `cloud`; reads its file again (see [Reloading](#reloading)).
 - `pointcloud.delete`.
 - `pointcloud.deviation` — `cloud` or `mesh`, `body`; `faces?`, `tolerance?` (mm, default 0.1),
-  `max_samples?`, `signed?`, `worst?`, `per_point?` (see [Deviation from a body](#deviation-from-a-body)).
+  `max_samples?`, `shown_only?`, `signed?`, `worst?`, `per_point?` (see [Deviation from a body](#deviation-from-a-body)).
 - `pointcloud.list` — each cloud with its `source`, its segment and triangle counts, its properties (name, whole-numbered or not, span, named
   values), its filters and its ramp's range as drawn (`color_range`).
 - `view.pick` — with `clouds: true` (or `cloud_radius`, or `point_px` in the app) picks cloud

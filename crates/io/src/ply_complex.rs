@@ -60,6 +60,15 @@ fn too_many_cells() -> IoError {
     invalid(format!("more than {MAX_CELLS} edges or triangles"))
 }
 
+/// Give back the memory of the edges and faces read so far. Their columns stay, without values.
+fn drop_cells(segments: &mut Vec<u32>, triangles: &mut Vec<u32>, columns: &mut [(On, Vec<f32>, Column)]) {
+    *segments = Vec::new();
+    *triangles = Vec::new();
+    for (_, values, _) in columns.iter_mut().filter(|(on, ..)| *on != On::Point) {
+        *values = Vec::new();
+    }
+}
+
 /// An index into `n` vertices, or `None` for anything else.
 fn index(v: f64, n: usize) -> Option<u32> {
     (v >= 0.0 && v < n as f64 && v.fract() == 0.0).then(|| u32::try_from(v as u64).ok()).flatten()
@@ -91,8 +100,9 @@ pub(crate) fn read_ply_cloud(bytes: &[u8], thin: impl Into<Thin>) -> Result<PlyC
     let (mut segments, mut triangles) = (Vec::new(), Vec::new());
     let mut row = vec![0.0f64; e_max(&h.elements)];
     let mut list: Vec<f64> = Vec::new();
-    // More edges or triangles than fit, before the vertices say whether they stay.
-    let mut over = false;
+    // Why the edges and faces don't fit, before the vertices say whether they stay. Nothing more
+    // of them is stored from then on.
+    let mut over: Option<IoError> = None;
     for e in &h.elements {
         if e.count > body {
             return Err(invalid(format!("the file is too short for its {} {}", e.count, e.name)));
@@ -127,16 +137,17 @@ pub(crate) fn read_ply_cloud(bytes: &[u8], thin: impl Into<Thin>) -> Result<PlyC
             _ => (None, Vec::new(), None, None, None, None),
         };
         let mine: Vec<(usize, Column)> = on.map(|on| columns_of(e, on, &taken)).unwrap_or_default();
-        // With a spacing, those of the edges and faces count once it is known that they stay.
-        let counts = |on: On| thin.spacing.is_none() || on == On::Point;
-        if columns.iter().map(|(on, ..)| *on).chain(on.iter().copied().flat_map(|on| mine.iter().map(move |_| on))).filter(|on| counts(*on)).count()
-            > MAX_COLUMNS
-        {
-            return Err(too_many());
-        }
         let first = columns.len();
         let slots: Vec<usize> = mine.iter().map(|(i, _)| *i).collect();
         columns.extend(mine.into_iter().map(|(_, c)| (c.on, Vec::new(), c)));
+        if columns.len() > MAX_COLUMNS {
+            // With a spacing, those of the edges and faces count only if they stay.
+            if thin.spacing.is_none() || columns.iter().filter(|(on, ..)| *on == On::Point).count() > MAX_COLUMNS {
+                return Err(too_many());
+            }
+            over.get_or_insert_with(too_many);
+            drop_cells(&mut segments, &mut triangles, &mut columns);
+        }
         if rgb.is_some() {
             out.colors = Some(Vec::new());
         }
@@ -161,7 +172,7 @@ pub(crate) fn read_ply_cloud(bytes: &[u8], thin: impl Into<Thin>) -> Result<PlyC
                     }
                 }
             }
-            if over && xyz.is_none() {
+            if over.is_some() && xyz.is_none() {
                 continue;
             }
             let v = |i: usize| row.get(i).copied().unwrap_or(0.0);
@@ -220,25 +231,22 @@ pub(crate) fn read_ply_cloud(bytes: &[u8], thin: impl Into<Thin>) -> Result<PlyC
                 if thin.spacing.is_none() {
                     return Err(too_many_cells());
                 }
-                over = true;
-                segments = Vec::new();
-                triangles = Vec::new();
+                over = Some(too_many_cells());
+                drop_cells(&mut segments, &mut triangles, &mut columns);
             }
         }
     }
-    if whole && over {
-        return Err(too_many_cells());
-    }
-    if !whole {
+    if whole {
+        if let Some(why) = over {
+            return Err(why);
+        }
+    } else {
         // Also those read before the vertices.
         out.cells_left_out = h.elements.iter().filter(|e| is_cell(e)).fold(0, |n, e| n.saturating_add(e.count));
         out.bad_faces = 0;
         segments.clear();
         triangles.clear();
         columns.retain(|(on, ..)| *on == On::Point);
-    }
-    if columns.len() > MAX_COLUMNS {
-        return Err(too_many());
     }
     let columns: Vec<Column> = columns.into_iter().map(|(_, values, c)| Column { values: Floats(values.into()), ..c }).collect();
     // Names only for whole-numbered properties the file has, the first comment for each.
@@ -314,5 +322,29 @@ mod tests {
         let thin = read(0.0).unwrap();
         assert_eq!((thin.positions.len(), thin.cells_left_out, thin.complex.columns.len()), (2, 1, 33));
         assert!(read(0.5).is_err(), "every point stays, and the edge with them: 65 properties");
+    }
+
+    /// Faces with more properties than a cloud has, before the points: left out with a point that
+    /// is thinned out, refused for their properties when every point stays.
+    #[test]
+    fn faces_with_too_many_properties_count_only_if_they_stay() {
+        let read = |x: f64, spacing: Option<f64>| {
+            let properties: String = (0..=MAX_COLUMNS).map(|i| format!("property uchar f{i}\n")).collect();
+            let text = format!(
+                "ply\nformat ascii 1.0\nelement face 2\nproperty list uchar int vertex_indices\n{properties}element vertex 3\n\
+                 property float x\nproperty float y\nproperty float z\nproperty float t\nend_header\n{}0 0 0 5\n{x} 0 0 6\n1 0 0 7\n",
+                format!("3 0 1 2{}\n", " 1".repeat(MAX_COLUMNS + 1)).repeat(2)
+            );
+            let options = crate::formats::ReadOptions { mm_per_unit: 1.0, max_points: 10, spacing, ..Default::default() };
+            read_ply_cloud(text.as_bytes(), &options)
+        };
+        let thin = read(0.1, Some(0.5)).unwrap();
+        assert_eq!((thin.positions.len(), thin.cells_left_out, thin.complex.columns.len()), (2, 2, 1));
+        assert_eq!(&*thin.complex.column("t", On::Point).unwrap().values.0, &[5.0, 7.0]);
+        thin.complex.check(2).unwrap();
+        for spacing in [Some(0.5), None] {
+            let refused = read(0.5, spacing).err().map(|e| e.to_string());
+            assert_eq!(refused, Some(too_many().to_string()), "spacing {spacing:?}");
+        }
     }
 }

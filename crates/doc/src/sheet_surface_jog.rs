@@ -41,6 +41,69 @@ impl JogStep<'_> {
         };
         Ok((self.offset + to_faces, to_faces, name))
     }
+
+    /// The flat sheet the jog takes, in a sheet `t` thick of K-factor `k`.
+    fn span(&self, t: f64, k: f64) -> Result<JogSpan> {
+        let JogStep { offset, angle, radius, position, .. } = *self;
+        if !(angle > 1e-6 && angle <= std::f64::consts::PI - 1e-6) {
+            return err("the fold angle must be between 0 and 180°");
+        }
+        if !(radius >= 0.0) {
+            return err("the bend radius must not be negative");
+        }
+        if !offset.is_finite() || offset < 0.0 {
+            return err("the jog offset must be a number that is not negative");
+        }
+        let (h, to_faces, name) = self.shift(t)?;
+        let min_h = min_shift(angle, radius, t);
+        let wall = (h - min_h) / angle.det_sin();
+        if !(wall > 1e-3) {
+            return err(format!(
+                "the offset is too small for two bends of radius {radius:.3} mm at {:.1}°: measured {name} it must be more than {:.3} mm (it is {offset:.3} mm)",
+                angle.to_degrees(),
+                min_h - to_faces
+            ));
+        }
+        let bend = angle * (radius + k * t);
+        let whole = 2.0 * bend + wall;
+        let back = match position {
+            "start" => 0.0,
+            "middle" | "center" | "centre" => whole / 2.0,
+            "end" => whole,
+            o => return err(format!("unknown jog position `{o}` (start, middle or end)")),
+        };
+        Ok(JogSpan { bend, wall, back, ahead: whole - back })
+    }
+}
+
+/// The flat sheet a jog takes across its line: each bend's width and the straight wall's between
+/// them, and how much of the whole lies `back` from the line, on the side that stays, and
+/// `ahead` of it, on the side that moves.
+#[derive(Clone, Copy, Debug)]
+struct JogSpan {
+    bend: f64,
+    wall: f64,
+    back: f64,
+    ahead: f64,
+}
+
+impl JogSpan {
+    /// Refuses a jog the flat sheet from its line, `stays` on the side that stays and `moves` on
+    /// the side that moves, has no room for: some of the sheet is left past it on both sides.
+    fn fits(&self, [stays, moves]: [f64; 2]) -> Result<()> {
+        let short = |takes: f64, there: f64, side: &str| {
+            err(format!(
+                "the jog doesn't fit: it takes {takes:.3} mm of flat sheet on the side of its line that {side}, and there is {there:.3} mm. Move the line, or use a smaller offset or radius"
+            ))
+        };
+        if moves <= self.ahead + 1e-6 {
+            return short(self.ahead, moves, "moves");
+        }
+        if self.back > 0.0 && stays <= self.back + 1e-6 {
+            return short(self.back, stays, "stays");
+        }
+        Ok(())
+    }
 }
 
 /// The smallest face-to-same-face shift of a jog with bends of `angle` and inside `radius` in a
@@ -52,9 +115,18 @@ fn min_shift(angle: f64, radius: f64, t: f64) -> f64 {
 impl SurfaceSheet {
     /// Which side of a jog's line from `a` to `b` stays put, decided once, when the jog is made,
     /// as a fold decides it ([`Self::fold_side`]): the side `fixed` lies on, else the side with
-    /// more of the sheet joined to it.
+    /// more of the sheet joined to it. Where neither can, for want of room, says how much the jog
+    /// takes.
     pub(crate) fn jog_side(&self, a: Vec3, b: Vec3, step: JogStep<'_>, fixed: Option<Vec3>) -> Result<FoldSide> {
-        self.fold_side(a, b, step.angle, step.radius, "start", step.flip, fixed, false)
+        let JogStep { angle, radius, position, flip, .. } = step;
+        let side = |bend_at: &str| self.fold_side(a, b, angle, radius, bend_at, flip, fixed, false);
+        // A bend past the line needs sheet there that a jog ending at its line doesn't.
+        let found = side("start").or_else(|e| if position == "end" { side("end") } else { Err(e) });
+        if found.is_err() {
+            let span = step.span(self.sheet.thickness, self.sheet.k_factor)?;
+            span.fits(self.fold_toward((a, b), angle, radius, flip, Err(fixed))?.2)?;
+        }
+        found
     }
 
     /// A jog along the line from `a` to `b` (the body's coordinates) on a face of one of the
@@ -86,38 +158,13 @@ impl SurfaceSheet {
         stays: FoldSide,
         made: &mut dyn FnMut(&mut SurfaceSheet, &SurfaceSheet, [Vec3; 2]),
     ) -> Result<usize> {
-        let JogStep { offset, angle, radius, position, flip, .. } = step;
-        if !(angle > 1e-6 && angle <= std::f64::consts::PI - 1e-6) {
-            return err("the fold angle must be between 0 and 180°");
-        }
-        if !(radius >= 0.0) {
-            return err("the bend radius must not be negative");
-        }
-        if !offset.is_finite() || offset < 0.0 {
-            return err("the jog offset must be a number that is not negative");
-        }
-        let t = self.sheet.thickness;
-        let (h, to_faces, name) = step.shift(t)?;
-        let min_h = min_shift(angle, radius, t);
-        let wall = (h - min_h) / angle.det_sin();
-        if !(wall > 1e-3) {
-            return err(format!(
-                "the offset is too small for two bends of radius {radius:.3} mm at {:.1}°: measured {name} it must be more than {:.3} mm (it is {offset:.3} mm)",
-                angle.to_degrees(),
-                min_h - to_faces
-            ));
-        }
-        let ba = angle * (radius + self.sheet.k_factor * t);
-        let span = 2.0 * ba + wall;
-        let back = match position {
-            "start" => 0.0,
-            "middle" | "center" | "centre" => span / 2.0,
-            "end" => span,
-            o => return err(format!("unknown jog position `{o}` (start, middle or end)")),
-        };
+        let JogStep { angle, radius, flip, .. } = step;
+        let span = step.span(self.sheet.thickness, self.sheet.k_factor)?;
+        let JogSpan { bend: ba, wall, back, .. } = span;
         // The panel the line lies on, and `n` across the line toward the side that moves, in the
         // panel's chart.
-        let (place, n) = self.fold_toward(a, b, angle, radius, flip, stays)?;
+        let (place, n, room) = self.fold_toward((a, b), angle, radius, flip, Ok(stays))?;
+        span.fits(room)?;
         let on = |v: Vec2| Vec3::new(v.x, v.y, 0.0);
         let nw = place.vector(on(n));
         // The first bend: its zone starts `back` short of the line, toward the side that stays.
@@ -147,6 +194,11 @@ impl SurfaceSheet {
         // Across the bend into the wall, in the wall's chart: an anchor's `b` panel lies on the
         // right of its line ([`solidcraft_feature_sheet_metal::Anchor`]).
         let into = -along.perp();
+        // The first bend may have taken a tab of the panel only, shorter than the panel is.
+        if let Some(tab) = self.sheet.panels.get(wall_panel) {
+            let past = crate::sheet_surface_features::extent(&tab.region, into).1 - cad_geom::sketch::along(from, into);
+            span.fits([room[0], past + ba - back])?;
+        }
         let start = from + into * wall;
         let (a2, b2) = (at.point(on(start)), at.point(on(start + along * length)));
         // The wall's side stays: a point on it decides, as a fold's fixed point does.

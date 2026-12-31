@@ -579,6 +579,78 @@ fn a_radius_dimension_resizes_an_arc_through_fixed_ends() {
 }
 
 #[test]
+fn a_point_is_dimensioned_from_a_line_it_need_not_be_beside() {
+    // The point is past the line's end, 3 and 4 off it: 5 from the infinite line.
+    let mut sk = Sketch::new();
+    let l = line(&mut sk, v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0));
+    let q = sk.add_drawn_wire_in(&[v(20.0, 3.0, 4.0)], WireSpace::Component).unwrap();
+    fix_all(&mut sk, &format!("{l}.start"));
+    fix_all(&mut sk, &format!("{l}.end"));
+    let mut k = sk.line_distance_kind(&l, &q).unwrap();
+    assert_eq!(sk.line_distance_kind(&q, &l), Some(k.clone()), "either order");
+    assert!((sk.measure_wire_dimension(&k).unwrap() - 5.0).abs() < 1e-12);
+    k.set_value(10.0);
+    sk.add_wire_dimension(k.clone(), None, false).unwrap();
+    let rep = sk.solve_wires(None);
+    // It slides along the line and turns about it.
+    assert!(rep.ok && rep.dof == 2, "{rep:?}");
+    assert!(close(at(&sk, &q), v(20.0, 6.0, 8.0)), "straight away from the line: {:?}", at(&sk, &q));
+    assert!(sk.add_wire_dimension(k, None, false).is_err(), "a second one");
+    let end = sk.wire_point(&format!("{l}.end")).unwrap();
+    assert!(sk.add_wire_dimension(WireConstraintKind::LineDistance { p: end, line: l, value: 5.0 }, None, false).is_err());
+    // A point drawn on the line still finds its way off it.
+    let mut sk = Sketch::new();
+    let l = line(&mut sk, v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0));
+    let q = sk.add_drawn_wire_in(&[v(5.0, 0.0, 0.0)], WireSpace::Component).unwrap();
+    fix_all(&mut sk, &format!("{l}.start"));
+    fix_all(&mut sk, &format!("{l}.end"));
+    let mut k = sk.line_distance_kind(&q, &l).unwrap();
+    k.set_value(2.0);
+    sk.add_wire_dimension(k, None, false).unwrap();
+    let rep = sk.solve_wires(None);
+    let p = at(&sk, &q);
+    assert!(rep.ok && ((p.y * p.y + p.z * p.z).sqrt() - 2.0).abs() < 1e-7, "{rep:?} {p:?}");
+}
+
+#[test]
+fn points_lines_arcs_and_splines_are_held_symmetric_across_a_plane() {
+    let mirrored = |p: Vec3| v(-p.x, p.y, p.z);
+    let plane = PlaneOf::Origin(OriginPlane::Yz);
+    let hold = |sk: &mut Sketch, a: &str, b: &str| {
+        for k in sk.symmetric_kinds(a, b, &plane).unwrap() {
+            sk.add_wire_constraint(k).unwrap();
+        }
+        let rep = sk.solve_wires(None);
+        assert!(rep.ok, "{rep:?}");
+        rep.dof
+    };
+    let fit = |sk: &Sketch, id: &str| sk.wires[sk.wire_index(id).unwrap()].fit.clone();
+    // A line drawn the other way round pairs with the end it is nearest to.
+    let mut sk = Sketch::new();
+    let a = line(&mut sk, v(10.0, 0.0, 0.0), v(40.0, 5.0, 20.0));
+    let b = line(&mut sk, v(-38.0, 6.0, 19.0), v(-11.0, 1.0, 1.0));
+    fix_all(&mut sk, &format!("{a}.start"));
+    fix_all(&mut sk, &format!("{a}.end"));
+    assert_eq!(hold(&mut sk, &a, &b), 0);
+    assert!(close(at(&sk, &format!("{b}.end")), v(-10.0, 0.0, 0.0)) && close(at(&sk, &format!("{b}.start")), v(-40.0, 5.0, 20.0)));
+    // An arc and a spline, neither fixed: either may move, and they end as mirror images.
+    let mut sk = Sketch::new();
+    let a = sk.add_drawn_arc_in(&[v(10.0, 0.0, 0.0), v(20.0, 10.0, 3.0), v(30.0, 0.0, 6.0)], WireSpace::Component).unwrap();
+    let b = sk.add_drawn_arc_in(&[v(-11.0, 0.0, 0.0), v(-20.0, 9.0, 3.0), v(-31.0, 1.0, 6.0)], WireSpace::Component).unwrap();
+    hold(&mut sk, &a, &b);
+    assert!(fit(&sk, &a).iter().zip(fit(&sk, &b)).all(|(p, q)| mirrored(*p).dist(q) < 1e-6));
+    let points = [v(5.0, 0.0, 0.0), v(9.0, 4.0, 2.0), v(15.0, 5.0, 9.0), v(20.0, 0.0, 9.0)];
+    let c = sk.add_drawn_wire_in(&points, WireSpace::Component).unwrap();
+    let d = sk.add_drawn_wire_in(&points.map(|p| mirrored(p) + v(1.0, 1.0, -1.0)), WireSpace::Component).unwrap();
+    hold(&mut sk, &c, &d);
+    assert!(fit(&sk, &c).iter().zip(fit(&sk, &d)).all(|(p, q)| mirrored(*p).dist(q) < 1e-6));
+    // Curves of different kinds do not pair, and a point is no pair with itself.
+    assert!(sk.symmetric_kinds(&a, &c, &plane).is_none());
+    let p = sk.wire_point(&format!("{a}.start")).unwrap();
+    assert!(sk.add_wire_constraint(WireConstraintKind::Symmetric { a: p.clone(), b: p, plane }).is_err());
+}
+
+#[test]
 fn a_diameter_and_an_arc_length_resize_an_arc_through_fixed_ends() {
     // Half a turn of radius 5 between fixed ends 10 apart, so 5π long.
     let half = || {
@@ -1502,6 +1574,23 @@ fn a_filleted_3d_corner_tied_to_moved_anchors_solves_with_zero_dof() {
 }
 
 #[test]
+fn a_filleted_corner_whose_ends_were_symmetric_stays_on_the_plane() {
+    let mut sk = Sketch::new();
+    let l0 = line(&mut sk, v(0.0, 0.0, -20.0), v(0.0, 0.0, -10.0));
+    let l1 = line(&mut sk, v(0.0, 0.0, -10.0), v(20.0, 0.0, -10.0));
+    sk.join_drawn_ends(&[l0.clone(), l1.clone()]).unwrap();
+    let plane = PlaneOf::Origin(OriginPlane::Yz);
+    let ends = [format!("{l0}.end"), format!("{l1}.start")].map(|r| sk.wire_point(&r).unwrap());
+    let [a, b] = ends;
+    let held = sk.add_wire_constraint(WireConstraintKind::Symmetric { a, b, plane: plane.clone() }).unwrap();
+    let done = sk.fillet_drawn_lines(&l0, &l1, 3.0).unwrap();
+    let corner = WirePoint { wire: done.corner.unwrap(), index: 0 };
+    assert_eq!(sk.point_operand_at(&corner), Some(v(0.0, 0.0, -10.0)));
+    let kept = sk.wire_constraints.iter().find(|c| c.id == held).unwrap();
+    assert_eq!(kept.kind, WireConstraintKind::OnPlane { p: corner, plane });
+}
+
+#[test]
 fn a_multi_corner_filleted_chain_tied_to_moved_anchors_solves_with_zero_dof() {
     let mut sk = Sketch::new();
     let pts = [v(0.0, 0.0, -30.0), v(0.0, 0.0, -15.0), v(20.0, 0.0, -15.0), v(20.0, 15.0, -15.0), v(40.0, 15.0, -15.0)];
@@ -1872,4 +1961,91 @@ fn move_towards_turns_a_line_about_its_fixed_start_and_keeps_its_length() {
     assert!(start.len() < 1e-6, "{start:?}");
     assert!((end.dist(start) - 10.0).abs() < 1e-6, "{end:?}");
     assert!(end.dist(v(0.0, 10.0, 0.0)) < 1e-4, "{end:?}");
+}
+
+/// A point held 12 mm along X and 16 mm along Y from a fixed point at `o`, `z` above it, with the
+/// distance `value` between the two when there is one. What is left to it is its height, where a
+/// distance d asks for z² = d² - 12² - 16²: two heights above 20 mm, one at 20 mm, none below.
+fn raised_point(o: Vec3, z: f64, value: Option<f64>) -> (Sketch, WirePoint, WirePoint) {
+    let mut sk = Sketch::new();
+    let [a, b] = [o, o + v(12.0, 16.0, z)].map(|p| {
+        let id = sk.add_drawn_wire_in(&[p], WireSpace::Component).unwrap();
+        sk.wire_point(&id).unwrap()
+    });
+    sk.add_wire_constraint(WireConstraintKind::Fix { p: a.clone(), at: o, exprs: None }).unwrap();
+    for (axis, value) in [(Axis::X, 12.0), (Axis::Y, 16.0)] {
+        sk.add_wire_constraint(WireConstraintKind::AxisDistance { a: a.clone(), b: b.clone(), axis, reversed: false, value }).unwrap();
+    }
+    if let Some(value) = value {
+        sk.add_wire_constraint(WireConstraintKind::Distance { a: a.clone(), b: b.clone(), value }).unwrap();
+    }
+    (sk, a, b)
+}
+
+/// At 20 mm the distance does not change to first order as the point rises, but any height makes it
+/// longer: the point cannot move, and the distance is not one the others settle (#44708).
+#[test]
+fn a_distance_at_its_shortest_takes_the_last_freedom() {
+    for o in [Vec3::ZERO, v(4.0e5, -3.0e5, 2.5e5)] {
+        let (mut sk, a, b) = raised_point(o, 0.0, None);
+        assert_eq!(sk.solve_wires(None).dof, 1);
+        let shortest = WireConstraintKind::Distance { a, b: b.clone(), value: 20.0 };
+        // A reference measures it and holds nothing.
+        let mut measured = sk.clone();
+        measured.add_wire_dimension(shortest.clone(), None, true).unwrap();
+        assert_eq!(measured.solve_wires(None).dof, 1);
+
+        sk.add_wire_constraint(shortest).unwrap();
+        let rep = sk.solve_wires(None);
+        assert!(rep.ok && rep.dof == 0, "{rep:?}");
+        assert_eq!(sk.wire_point_at(&b).unwrap(), o + v(12.0, 16.0, 0.0), "it already was there");
+
+        // A third point 5 mm from it turns about it: 3 - 1 = 2 freedoms, which stay.
+        let c = sk.add_drawn_wire_in(&[o + v(12.0, 21.0, 0.0)], WireSpace::Component).unwrap();
+        let c = sk.wire_point(&c).unwrap();
+        sk.add_wire_constraint(WireConstraintKind::Distance { a: b, b: c, value: 5.0 }).unwrap();
+        let rep = sk.solve_wires(None);
+        assert!(rep.ok && rep.dof == 2, "{rep:?}");
+    }
+}
+
+/// Two distances from one place say the same: the point keeps the sphere's two freedoms.
+#[test]
+fn a_distance_said_twice_takes_one_freedom() {
+    let mut sk = Sketch::new();
+    let [a, b, p] = [Vec3::ZERO, Vec3::ZERO, v(12.0, 16.0, 0.0)].map(|p| {
+        let id = sk.add_drawn_wire_in(&[p], WireSpace::Component).unwrap();
+        sk.wire_point(&id).unwrap()
+    });
+    for q in [a, b] {
+        sk.add_wire_constraint(WireConstraintKind::Fix { p: q.clone(), at: Vec3::ZERO, exprs: None }).unwrap();
+        sk.add_wire_constraint(WireConstraintKind::Distance { a: q, b: p.clone(), value: 20.0 }).unwrap();
+    }
+    let rep = sk.solve_wires(None);
+    assert!(rep.ok && rep.dof == 2, "{rep:?}");
+}
+
+/// From either side and from the middle: 25 mm keeps the side it is on (z² = 625 - 400), 20 mm
+/// ends in the middle with nothing left free, and 19.999 mm cannot be.
+#[test]
+fn a_distance_near_its_shortest_solves_from_both_sides() {
+    for z in [15.0, 3.0, 0.01, 1e-5, 1e-7, 0.0, -1e-7, -1e-5, -0.01, -3.0, -15.0] {
+        let (mut sk, _, b) = raised_point(Vec3::ZERO, z, Some(25.0));
+        let rep = sk.solve_wires(None);
+        let height = sk.wire_point_at(&b).unwrap().z;
+        assert!(rep.ok && rep.dof == 0, "from {z}: {rep:?}");
+        assert!((height.abs() - 15.0).abs() < 1e-6 && (z == 0.0 || height * z > 0.0), "from {z}: {height}");
+
+        let (mut sk, _, b) = raised_point(Vec3::ZERO, z, Some(20.0));
+        let rep = sk.solve_wires(None);
+        assert!(rep.ok && rep.dof == 0, "from {z}: {rep:?}");
+        let end = sk.wire_point_at(&b).unwrap();
+        // 1e-5 mm up the distance is 2.5e-12 mm too long, which holds: the point stays.
+        let off = if z.abs() > 1e-5 { 1e-6 } else { z.abs() };
+        assert!(end.dist(v(12.0, 16.0, 0.0)) <= off, "from {z}: {end:?}");
+
+        let (mut sk, _, b) = raised_point(Vec3::ZERO, z, Some(19.999));
+        assert!(!sk.solve_wires(None).ok, "from {z}");
+        assert_eq!(sk.wire_point_at(&b).unwrap(), v(12.0, 16.0, z), "a refused distance moves nothing");
+    }
 }

@@ -185,6 +185,8 @@ impl HealFailure {
 }
 
 impl core::fmt::Display for HealFailure {
+    #[cold]
+    #[inline(never)]
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::ChangesStillTracked => {
@@ -245,6 +247,8 @@ impl crate::SolidError {
     /// `failure`.
     #[must_use]
     #[track_caller]
+    #[cold]
+    #[inline(never)]
     pub(crate) fn heal(operation: &'static str, failure: HealFailure) -> Self {
         Failure::new(operation, failure).into_error()
     }

@@ -253,7 +253,9 @@ fn record_refs(out: &mut Vec<(String, bool)>, s: &Session, f: &Feature) {
     let explicit_emboss = matches!(&f.kind, FeatureKind::Emboss { face: Some(_), .. });
     if f.face_names.iter().any(|n| !n.is_empty()) {
         let fst = solidcraft_engine::doc::face_point_state(doc, &before, &f.kind, f.component).unwrap();
-        for (k, (p, n)) in f.kind.face_points().into_iter().zip(&f.face_names).enumerate() {
+        let points = f.kind.face_points();
+        let saved = points.len();
+        for (k, (p, n)) in points.into_iter().zip(&f.face_names).enumerate() {
             if n.is_empty() {
                 continue;
             }
@@ -262,10 +264,20 @@ fn record_refs(out: &mut Vec<(String, bool)>, s: &Session, f: &Feature) {
             } else {
                 match naming::locate_face_on_body(&fst, f.kind.face_body(), n, p) {
                     Some(hit) => (format!("{}{}", face_label(&fst, hit.body, hit.face), flags(&[(!hit.verified, "geometric")])), true),
-                    None => ("gone".into(), false),
+                    // Delete Face then takes the one face its saved point lies on (#14206).
+                    None => match solidcraft_engine::doc::deleted_face_at_point(&fst, &f.kind, p) {
+                        Some((body, face)) => (format!("{} [by its point]", face_label(&fst, body, face)), true),
+                        None => ("gone".into(), false),
+                    },
                 }
             };
             out.push((format!("{who} face {k} `{n}` -> {found}"), ok));
+        }
+        // A deleted face's name with no point saved beside it finds nothing.
+        if matches!(f.kind, FeatureKind::DeleteFace { .. }) {
+            for (k, n) in f.face_names.iter().enumerate().skip(saved).filter(|(_, n)| !n.is_empty()) {
+                out.push((format!("{who} face {k} `{n}` -> gone"), false));
+            }
         }
     }
     // Edges a feature picks by point and stores by name.
@@ -770,18 +782,11 @@ const UNSTABLE: [(&str, &str); 1] = [(
 /// printed, not failed on. Any other problem fails the test, of these designs too, and so does a
 /// line here whose problem is gone. It is kept here and not in `tests/KNOWN_FAILING_TESTS`, which
 /// lists whole tests: there, one design that fails hid every design that failed after it.
-const KNOWN: [(&str, &str, &str); 2] = [
-    (
-        "regressions/fuzz_seed_158_shell",
-        "does not load: step 8 (solid.shell): ",
-        "#24551: two cylinders cross under the open face, and the gap in the offset's loops there cannot be bridged (solidcore#3454); never built",
-    ),
-    (
-        "fixtures/delete-face-ring-curved-wall-refused-0.70.0",
-        "stored names that find nothing, in features that build:\n  ref Delete (6) face 1 `F5:blend(F2:+z|F2:-y)` -> gone",
-        "the wall that round ends on was made a cylinder after the round was picked, so the round has another name now; Delete Face finds it by its point (#14206), and `the_floor_rounds_0_70_0_refused_beside_a_curved_wall_come_off_when_rebuilt` checks the volume",
-    ),
-];
+const KNOWN: [(&str, &str, &str); 1] = [(
+    "regressions/fuzz_seed_158_shell",
+    "does not load: step 8 (solid.shell): ",
+    "#24551: two cylinders cross under the open face, and the gap in the offset's loops there cannot be bridged (solidcore#3454); never built",
+)];
 
 /// Of `problems` (design, what is wrong), those `known` does not list, then the lines of `known`
 /// whose design is one of `designs` but whose problem is gone.
@@ -793,6 +798,50 @@ fn not_known(problems: &[(String, String)], designs: &[&str], known: &[(&str, &s
         .filter(|k| designs.contains(&k.0) && !problems.iter().any(|p| is(k, p)))
         .map(|(design, starts, _)| format!("{design}: KNOWN lists a problem it no longer has, remove it: {starts}"));
     new.chain(gone).collect()
+}
+
+/// Of the names that find nothing, only a Delete Face's whose saved point lies on one face counts
+/// as found, as the feature finds it (#14206, #41683). One whose point lies on no face or on an
+/// edge between two, one with no point, and another feature's are each still gone.
+#[test]
+fn only_a_deleted_face_is_found_by_its_point() {
+    let h = 5.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let on_the_round = Vec3::new(35.0 + h, 15.0, 15.0 + h);
+    let refs = |command: &str, params: Value, change: &dyn Fn(&mut Feature)| {
+        let mut s = crate::cli_support::session();
+        s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20, "body_name": "B"})).unwrap();
+        s.execute("solid.fillet", &json!({"edges": [[40, 15, 20]], "radius": 5})).unwrap();
+        s.execute(command, &params).unwrap();
+        let mut f = s.doc.features.last().unwrap().clone();
+        assert!(!f.face_names[0].is_empty(), "{command} saves its face's name");
+        f.face_names[0] = "F99:side:l9".into();
+        change(&mut f);
+        let mut out = Vec::new();
+        record_refs(&mut out, &s, &f);
+        out
+    };
+    let delete = |change: &dyn Fn(&mut Feature)| refs("face.delete", json!({"faces": [[on_the_round.x, on_the_round.y, on_the_round.z]]}), change);
+    let moved = |p: Vec3| {
+        delete(&move |f| {
+            for q in f.kind.face_points_mut() {
+                *q = p;
+            }
+        })
+    };
+    let found = |out: &[(String, bool)]| out.iter().map(|(_, ok)| *ok).collect::<Vec<_>>();
+
+    let by_point = delete(&|_| {});
+    assert_eq!(found(&by_point), [true], "{by_point:?}");
+    assert!(by_point[0].0.contains("B face F2:blend") && by_point[0].0.ends_with("[by its point]"), "{by_point:?}");
+    let in_the_air = moved(Vec3::new(20.0, 15.0, 60.0));
+    assert_eq!(found(&in_the_air), [false], "{in_the_air:?}");
+    let on_an_edge = moved(Vec3::new(35.0, 15.0, 20.0));
+    assert_eq!(found(&on_an_edge), [false], "{on_an_edge:?}");
+    let no_point = delete(&|f| f.face_names.push("F98:side:l9".into()));
+    assert_eq!(found(&no_point), [true, false], "{no_point:?}");
+    // A Shell's open face, its point on the top and nowhere else.
+    let shell = refs("solid.shell", json!({"faces": [[10, 15, 20]], "thickness": 2}), &|_| {});
+    assert_eq!(found(&shell), [false], "{shell:?}");
 }
 
 /// A problem [`KNOWN`] lists hides neither another design's problem nor another one of its own
