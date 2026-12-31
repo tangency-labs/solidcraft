@@ -1116,14 +1116,16 @@ fn a_curvature_round_past_the_flat_beside_a_leaning_wall_is_not_cut_off() {
 }
 
 /// #38792: a pin or a block stands on the wall, in the way of a blend of 5.75 along its foot that rolls
-/// on over the rim of a strip longer than the wall. A chamfer takes away what stands out of it, so it
-/// isn't built between the wall's ends (a pin 20 high was gone, with no message), and neither is a
-/// round. A pin 1 high lies wholly under the blend and goes under it: the blend adds its section less
-/// the pin.
+/// on over the rim of a strip longer than the wall. A pin 20 high was gone, with no message. A chamfer
+/// leaves what stands out of it (#43467): it adds its section less what it buries of the pin, and a round
+/// isn't built. The chamfer's front is flat between the ball's two contacts, `foot` from the corner on the
+/// wall and `deep` below the strip's flat, `high` along it, so 3 from the corner, over the pin's middle, it
+/// buries `(foot - 3) / (foot + deep) * high` of it. A pin 1 high lies wholly under the blend and goes
+/// under it: the blend adds its section less the pin.
 #[test]
 fn a_blend_past_the_flat_takes_no_tall_pin_away() {
     fixes();
-    let (w, r1, r) = (8.0, 3.0, 5.75);
+    let (w, r1, r) = (8.0_f64, 3.0_f64, 5.75_f64);
     let foot = [0.0, 0.0, LENGTH / 2.0];
     let pin = |radius: f64, height: f64| {
         let plane = Plane {
@@ -1138,11 +1140,15 @@ fn a_blend_past_the_flat_takes_no_tall_pin_away() {
         extrude_planar_regions(&plane, &[circle], -1.0, height).unwrap()
     };
     let block = || make_box([-1.0, 2.0, 4.0], [21.0, 2.0, 2.0]).unwrap();
-    for (what, stands, buried) in [
-        ("a pin", pin(1.0, 20.0), None),
-        ("a thin pin", pin(0.3, 20.0), None),
-        ("a block", block(), None),
-        ("a low pin", pin(1.0, 1.0), Some(PI)),
+    let foot_at = ((r + r1) * (r + r1) - (r - (w - r1)) * (r - (w - r1))).sqrt() - r1;
+    let turn = ((r - (w - r1)) / (r + r1)).asin();
+    let (deep, high) = (r1 - r1 * turn.cos(), w - r1 + r1 * turn.sin());
+    let under = (foot_at - 3.0) / (foot_at + deep) * high;
+    for (what, stands, buried, tall) in [
+        ("a pin", pin(1.0, 20.0), PI * under, true),
+        ("a thin pin", pin(0.3, 20.0), 0.09 * PI * under, true),
+        ("a block", block(), 4.0 * under, true),
+        ("a low pin", pin(1.0, 1.0), PI, false),
     ] {
         let b = longer_strip(w, r1, [3.0, 3.0]);
         let b = boolean(b, stands, BooleanOp::Union).unwrap().unwrap();
@@ -1155,24 +1161,20 @@ fn a_blend_past_the_flat_takes_no_tall_pin_away() {
                 Ok(b)
             };
             let found = carried_faces(&b, edge_at(&b, foot), r).unwrap();
-            match (
-                carry_on(&Steps::default(), &b, &found, 30.0, section(kind), build),
-                buried,
-            ) {
-                (Ok(Some(made)), Some(buried)) => {
+            match carry_on(&Steps::default(), &b, &found, 30.0, section(kind), build) {
+                Ok(Some(made)) => {
                     let added = made.body.volume(1e-9).unwrap() - before;
+                    assert!(
+                        kind == Blend::Chamfer || !tall,
+                        "{kind:?}: built over {what}, adding {added}"
+                    );
                     let expected = LENGTH * blend_added_area(kind, 5.0, r1, r) - buried;
                     assert!(
                         (added - expected).abs() < 1e-4,
                         "{kind:?} over {what}: adds {added}, expected {expected}"
                     );
                 }
-                (Ok(Some(made)), None) => {
-                    let added = made.body.volume(1e-9).unwrap() - before;
-                    panic!("{kind:?}: built over {what}, adding {added}");
-                }
-                (_, None) => {}
-                (_, Some(_)) => assert_eq!(kind, Blend::Round, "refused over {what}"),
+                _ => assert_eq!(kind, Blend::Round, "refused over {what}"),
             }
         }
     }
