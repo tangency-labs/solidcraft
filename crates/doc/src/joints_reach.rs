@@ -431,7 +431,10 @@ fn reach_with(doc: &Document, st: &ModelState, r: &Reach, frame: Option<&mut Fra
         carry.damping = if damping.is_finite() { damping.clamp(1e-9, MOST_CARRIED_DAMPING) } else { START_DAMPING };
     }
     let mut out = Reached::default();
-    let point_miss = res.iter().take(3).map(|v| v * v).sum::<f64>().sqrt();
+    // Off a line of sight only: how deep along it the point is counts a little in the solver, so that a
+    // free joint does not run off, but a point on the line is there (#42172 review).
+    let missed = Vec3::from(std::array::from_fn(|i| res.get(i).copied().unwrap_or(0.0)));
+    let point_miss = r.along.map_or_else(|| missed.len(), |v| v.off(missed));
     let turn_miss = (res.iter().skip(3).take(mt - 3).map(|v| v * v).sum::<f64>().sqrt() / scale).to_degrees();
     let mut f = |x: &[f64]| misses(&mut workspace, asm, r, scale, &vars, &closers, &apply_balls(x, &balls), &mut work, &spent, &[], None);
     if explain && (point_miss > REACH_TOL || turn_miss > REACH_TOL) {

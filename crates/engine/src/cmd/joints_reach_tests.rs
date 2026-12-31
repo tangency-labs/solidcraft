@@ -444,6 +444,23 @@ fn a_planar_joint_far_from_the_point_turns_and_slides() {
     assert!((r["values"][0]["values"][2]["value"].as_f64().unwrap_or(f64::NAN) - 90.0).abs() < 1e-6, "{r}");
 }
 
+/// A slider at its limit whose point is on the line of sight is where the pointer asks for it, and no
+/// limit is named: the target stands 20 mm up the line, the slider stops at 10 (#42172 review).
+#[test]
+fn a_part_on_the_line_of_sight_is_not_stopped_by_a_limit() {
+    let mut s = Session::default();
+    part(&mut s, "Base", [-1.0, -1.0, -1.0]);
+    part(&mut s, "Ram", [-1.0, -1.0, 2.0]);
+    let base = occ(&s, "Base");
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    pin(&mut s, "slider", "Rail", "Base", "Ram", Vec3::ZERO, Vec3::Z);
+    run(&mut s, "joint.limits", json!({"joint": "Rail", "min": -10, "max": 10}));
+    let seen = reach(&mut s, "Ram", Vec3::ZERO, json!({"point": [0, 0, 20], "along": [0, 0, 1]}));
+    assert_eq!((&seen["reached"], &seen["stopped_by_limit"]), (&json!(true), &Value::Null), "{seen}");
+    let asked = reach(&mut s, "Ram", Vec3::ZERO, json!({"point": [0, 0, 20]}));
+    assert_eq!(asked["stopped_by_limit"], json!([{"joint": "Rail", "value": "distance", "limit": "max"}]), "{asked}");
+}
+
 /// A slider on its own (a chain with no size) still travels the whole way.
 #[test]
 fn a_lone_slider_travels_all_the_way() {
