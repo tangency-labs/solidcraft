@@ -154,8 +154,8 @@ fn resolved_edges(value: &Value, found: &mut dyn FnMut(&str)) {
 
 /// The design's features in history order: each design scope's containers in order, a
 /// container's members in its order (a nested container in its place), then the features no
-/// container lists, in the arena's order; and each feature's PartDesign body, its name and its
-/// object name.
+/// container lists, in the arena's order, except that a feature comes after those it is made from;
+/// and each feature's PartDesign body, its name and its object name.
 fn in_history_order(design: &[Value], containers: &[Value], scopes: &[Value]) -> (Vec<Value>, HashMap<String, (String, String)>) {
     let short = |id: &str| id.rsplit_once('#').map_or(id, |(_, n)| n).to_string();
     let by_id: HashMap<&str, &Value> = containers.iter().filter_map(|c| Some((c.pointer("/value/id")?.as_str()?, c))).collect();
@@ -199,8 +199,55 @@ fn in_history_order(design: &[Value], containers: &[Value], scopes: &[Value]) ->
         }
     }
     let rest = design.iter().filter(|f| f.get("id").and_then(Value::as_str).is_none_or(|id| !placed.contains(id)));
-    let ordered = order.iter().filter_map(|id| features.get(id).map(|f| (*f).clone())).chain(rest.cloned()).collect();
-    (ordered, bodies)
+    let listed: Vec<&Value> = order.iter().filter_map(|id| features.get(id).copied()).chain(rest).collect();
+    (after_inputs(&listed).into_iter().cloned().collect(), bodies)
+}
+
+/// `steps`, each moved after the steps it is made from where it is listed before them: the file
+/// lists the steps outside every body and group by name (#45429). Steps made from each other in a
+/// circle are each listed once, and the rebuild says of one of them that its input is not rebuilt.
+fn after_inputs<'a>(steps: &[&'a Value]) -> Vec<&'a Value> {
+    // What a definition names a step by: its id, and for a sketch the sketch's id too.
+    let mut named: HashMap<&str, usize> = HashMap::new();
+    for (i, step) in steps.iter().enumerate() {
+        let sketch = step
+            .pointer("/definition/operation")
+            .filter(|op| op.get("kind").and_then(Value::as_str) == Some("sketch"))
+            .and_then(|op| op.get("value"));
+        for id in [step.get("id"), sketch].into_iter().flatten().filter_map(Value::as_str) {
+            named.insert(id, i);
+        }
+    }
+    let mut order = Vec::with_capacity(steps.len());
+    let mut seen = vec![false; steps.len()];
+    // A stack and not recursion, as a file can hold a long chain of steps. A step is met twice:
+    // to push what it is made from, then, those placed, to be placed.
+    let mut stack: Vec<(usize, bool)> = (0..steps.len()).rev().map(|i| (i, false)).collect();
+    while let Some((i, placing)) = stack.pop() {
+        let Some(step) = steps.get(i) else { continue };
+        if placing {
+            order.push(*step);
+            continue;
+        }
+        match seen.get_mut(i) {
+            Some(seen) if !*seen => *seen = true,
+            _ => continue,
+        }
+        stack.push((i, true));
+        let mut inputs = Vec::new();
+        let mut values: Vec<&Value> = step.get("definition").into_iter().collect();
+        while let Some(value) = values.pop() {
+            match value {
+                Value::String(s) => inputs.extend(named.get(s.as_str()).copied()),
+                Value::Array(a) => values.extend(a),
+                Value::Object(o) => values.extend(o.values()),
+                _ => {}
+            }
+        }
+        inputs.sort_unstable_by(|a, b| b.cmp(a));
+        stack.extend(inputs.into_iter().map(|i| (i, false)));
+    }
+    order
 }
 
 fn arenas_of(ir: &CadIr) -> Result<Arenas, String> {
@@ -309,6 +356,26 @@ mod tests {
     use super::*;
 
     const BASED_FCSTD: &[u8] = include_bytes!("../../io/src/native_cad/fixtures/based.FCStd");
+
+    /// #45429: the steps outside every body come by name from the file, so an extrusion can be
+    /// listed before its sketch. Each step is made after what it is made from, and steps made from
+    /// each other in a circle are each listed once.
+    #[test]
+    fn a_step_outside_a_body_comes_after_what_it_is_made_from() {
+        let step = |id: &str, kind: &str, value: Value| serde_json::json!({"id": id, "definition": {"operation": {"kind": kind, "value": value}}});
+        let extrude = |id: &str, sketch: &str| {
+            step(id, "extrude", serde_json::json!({"profile": {"picks": {"value": [{"target": {"kind": "sketch", "value": sketch}}]}}}))
+        };
+        let on = |id: &str, input: &str| {
+            step(id, "pattern", serde_json::json!({"seeds": {"picks": {"value": [{"target": {"kind": "feature", "value": input}}]}}}))
+        };
+        let ids = |design: &[Value]| -> Vec<String> {
+            in_history_order(design, &[], &[]).0.iter().filter_map(|f| f.get("id")?.as_str().map(str::to_string)).collect()
+        };
+        let design = [on("array", "extrude"), extrude("extrude", "s#1"), step("free", "datum", Value::Null), step("sketch", "sketch", "s#1".into())];
+        assert_eq!(ids(&design), ["sketch", "extrude", "array", "free"]);
+        assert_eq!(ids(&[on("a", "b"), on("b", "a")]), ["b", "a"]);
+    }
 
     /// A stored state with a body whose B-rep is not read is an error with the reason: the body
     /// that was read is not given as the whole shape, which a base feature would then be built
