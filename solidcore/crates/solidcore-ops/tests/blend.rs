@@ -27715,6 +27715,63 @@ fn a_slot_rim_round_ends_on_the_upright_s_round_and_then_on_the_wall() {
     }
 }
 
+/// (tangency-labs/solidcraft#45272) The rim of [`rounded_slot_mouth`] chamfered, up to the wall's
+/// foot past the upright's round and short of it: the chamfer ends as a round does, on the
+/// upright's round and then on the wall. It was ended on the upright's round alone, refused, and
+/// built another way that left the upright sharp above it, or not at all.
+///
+/// At `u` from the slot's side the chamfer is `d - u` deep. As in [`slot_rim_round_takes_off`] it
+/// runs from the plate's front to the wall's front run on and into the wall's rounded corner: the
+/// section's area is `d^2 / 2` and its moment about the top `d^3 / 6`.
+#[test]
+fn a_slot_rim_chamfer_ends_on_the_upright_s_round_and_then_on_the_wall() {
+    rig_fixes();
+    for (upright, d) in [(2.0, 1.0), (2.0, 2.1), (2.0, 3.0), (0.5, 0.6), (0.5, 2.0)] {
+        for lean in [-0.75, 0.0, 0.75] {
+            for hand in [-1.0, 1.0] {
+                let what = format!("upright {upright} d {d} lean {lean} hand {hand}");
+                let b = rounded_slot_mouth(upright, lean, hand);
+                let before = volume(&b);
+                let rim = edge_at(&b, [0.0, -10.0, 0.0]);
+                let out = blend(&b, Blend::Chamfer, &[rim], &[d], &[], Corners::Filled);
+                assert_eq!(out.expect(&what).dropped, [false]);
+                assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+                let record = b.to_record().unwrap().0;
+                assert_eq!(record.shells.len(), 1, "{what}");
+                // the chamfer's face, its two rails and two ends for the rim, and four corners for
+                // the rim's two. Past the upright's round the round's foot is gone with its far
+                // corner, and the end has a corner where the round runs into the wall
+                assert_eq!(faces_edges_vertices(&record), (10, 24, 16), "{what}");
+                // Simpson's rule in `s`, `u = s^2`, over the wall's rounded corner
+                let n = 2000;
+                let step = det::sqrt(upright.min(d)) / f64::from(n);
+                let corner: f64 = (0..=n)
+                    .map(|i| {
+                        let s = step * f64::from(i);
+                        let u = s * s;
+                        let weight = match i {
+                            i if i == 0 || i == n => 1.0,
+                            i if i % 2 == 1 => 4.0,
+                            _ => 2.0,
+                        };
+                        let back = upright - det::sqrt((2.0 * upright - u) * u);
+                        weight * (d - u) * back * 2.0 * s
+                    })
+                    .sum::<f64>()
+                    * step
+                    / 3.0;
+                let square = det::sqrt(1.0 + lean * lean);
+                let expected = 10.0 * d * d - lean * d * d * d / 6.0 + corner * square;
+                let removed = before - volume(&b);
+                assert!(
+                    (removed - expected).abs() < 1e-6 * expected,
+                    "{what}: took {removed}, expected {expected}"
+                );
+            }
+        }
+    }
+}
+
 /// tangency-labs/solidcore#3750: the rim's round and the round along the foot of the wall and of the
 /// upright's round, in one step, the rim's wide enough to pass the upright's round. The foot's
 /// round runs over the rim's round along the wall, then along the upright's round, and fades to a
