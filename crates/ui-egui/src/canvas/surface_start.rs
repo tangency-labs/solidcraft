@@ -5,7 +5,6 @@ use super::{ARROW_TIP, ArrowLine, ArrowLook, Dialog, Kind, Proj, SolveApp, Value
 use crate::dialogs::{FROM_OBJECT, object_on, object_place};
 use crate::dialogs_surface::Surf;
 use egui::{Id, Pos2, Rect};
-use solidcraft_engine::geom::Vec3Geom as _;
 
 pub(super) fn id() -> Id {
     Id::unique("sc_surface_start")
@@ -37,7 +36,9 @@ pub(super) fn show(
     let origin = at - n * offset;
     let scale = super::arrow_scale(ui.ctx());
     let height = app.cam.half_height();
-    let side = n.cross(proj.ray(proj.to_screen(origin)?).1).normalized()?;
+    let sight = proj.ray(proj.to_screen(origin)?).1;
+    // No preferred side: keep the same handedness as the view turns and hide the grip end-on.
+    let side = Vec3::from(cad_geom::dimension::outline_side(n.into(), sight.into(), [0.0; 3])?);
     let base = origin + side * super::px_length(proj, height, 2.0 * ARROW_TIP * scale);
     let bs = proj.to_screen(base)?;
     let line = ArrowLine {
@@ -57,7 +58,7 @@ pub(super) fn show(
         wall: None,
     };
     let before = start.clone();
-    let (tip, ..) = super::drag_arrow_to(
+    let drawn = super::drag_arrow_to(
         doc,
         ui,
         painter,
@@ -70,13 +71,15 @@ pub(super) fn show(
         app.preferences.length_decimals,
         start,
         super::second_inks(),
-    )?;
-    let moved = if *start == before { at } else { origin + n * crate::length_input::eval(doc, start, ValueKind::Length).ok()? };
+    );
+    // A pull can snap to the same text or write a value whose tip is behind the camera.
+    // Keep the numeric readout before restoring a parameter name, even without a tip.
+    let shown = start.clone();
+    super::main_size::pulled(ui.ctx(), doc, d, id(), &before);
+    let (tip, ..) = drawn?;
+    let moved = if shown == before { at } else { origin + n * crate::length_input::eval(doc, &shown, ValueKind::Length).ok()? };
     if crate::motion::primary_dragging(ui.ctx(), id()) && !d.drag_undo.rests() {
-        super::note_at(painter, tip, start);
-    }
-    if *start != before {
-        super::main_size::pulled(ui.ctx(), doc, d, id(), &before);
+        super::note_at(painter, tip, &shown);
     }
     d.handle_grip = Some(super::arrow_tip_area(tip, scale));
     Some((moved, proj.to_screen(moved)?, super::arrow_grab(bs, tip, scale)))

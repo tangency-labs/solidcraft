@@ -2397,25 +2397,17 @@ mod surface_start {
         ends(&mut h, 4.0, 14.0);
     }
 
-    #[test]
-    fn escape_restores_the_binding_until_release_and_cancel_discards_a_second_pull() {
-        fn pointer(h: &mut Harness, at: [f64; 2], press: Option<bool>) {
-            let pos = egui::pos2(at[0] as f32, at[1] as f32);
-            let mut events = vec![egui::Event::PointerMoved(pos)];
-            if let Some(pressed) = press {
-                events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
-            }
-            h.frame_with(events);
-            h.frame();
+    fn pointer(h: &mut Harness, at: [f64; 2], press: Option<bool>) {
+        let pos = egui::pos2(at[0] as f32, at[1] as f32);
+        let mut events = vec![egui::Event::PointerMoved(pos)];
+        if let Some(pressed) = press {
+            events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
         }
-        let mut h = sketch();
-        h.app.run("parameters.add", json!({"name":"lift","expression":"3 mm"})).unwrap();
-        edit(&mut h, json!({"start_offset":"lift","distance":"10 mm"}));
-        let (a, b) = points(&mut h, START, 6.0);
-        pointer(&mut h, a, None);
-        pointer(&mut h, a, Some(true));
-        pointer(&mut h, b, None);
-        assert_ne!(start(&mut h).as_str(), "lift");
+        h.frame_with(events);
+        h.frame();
+    }
+
+    fn escape(h: &mut Harness) {
         for pressed in [true, false] {
             h.frame_with(vec![egui::Event::Key {
                 key: egui::Key::Escape,
@@ -2425,6 +2417,77 @@ mod surface_start {
                 modifiers: egui::Modifiers::NONE,
             }]);
         }
+    }
+
+    #[test]
+    fn escape_takes_back_a_stem_pull_within_the_same_snap_step() {
+        let mut h = sketch();
+        edit(&mut h, json!({"start_offset":"3 mm","distance":"10 mm"}));
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        let step = crate::canvas::snap_step(h.app.cam.half_height(), crate::canvas::grid_draw_context(&h.app, &proj));
+        let before = crate::canvas::format_len_drag(&h.app.session.doc, step, step, h.app.preferences.length_decimals);
+        start(&mut h).clone_from(&before);
+        h.settle();
+        // Halfway down the short stem. Move across it and only a tenth of a step along it.
+        let (tip, next) = points(&mut h, START, step * 0.1);
+        let a = [tip[0], tip[1] + 20.0];
+        let b = [next[0] - 8.0, next[1] + 20.0];
+        pointer(&mut h, a, None);
+        pointer(&mut h, a, Some(true));
+        pointer(&mut h, b, None);
+        assert_eq!(*start(&mut h), before);
+        escape(&mut h);
+        assert!(h.app.dialog.as_ref().expect("Escape keeps the window open").drag_undo.rests());
+        pointer(&mut h, tip, None);
+        pointer(&mut h, tip, Some(false));
+        h.settle();
+        assert_eq!(*start(&mut h), before);
+    }
+
+    #[test]
+    fn a_start_pulled_behind_the_camera_keeps_its_parameter() {
+        let mut h = sketch();
+        h.app.run("parameters.add", json!({"name":"lift","expression":"3 mm"})).unwrap();
+        edit(&mut h, json!({"start_offset":"lift","distance":"10 mm"}));
+        h.app.cam.target = cad_values::Vec3::ZERO;
+        h.app.cam.pitch = 75_f64.to_radians();
+        h.app.ui.perspective = true;
+        h.app.ui.auto_ortho_faces = false;
+        h.app.preferences.perspective_fov = 45_f64.to_radians();
+        h.app.cam.roll = 0.0;
+        h.settle();
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        assert!(proj.cam.fov > 0.0);
+        let tip = h.at(&json!({"handle":START})).unwrap();
+        // Jump past the normal's vanishing point in one frame, before any visible drag
+        // could have registered the parameter. The pointer is still inside the viewport.
+        let at = proj.rect.center() + egui::vec2(0.0, proj.rect.height() * 0.4);
+        let past = [f64::from(at.x), f64::from(at.y)];
+        pointer(&mut h, tip, None);
+        pointer(&mut h, tip, Some(true));
+        pointer(&mut h, past, None);
+        let d = h.app.dialog.as_ref().unwrap();
+        let (moved, _) = crate::canvas::anchor(&h.app, d).unwrap();
+        assert!(proj.to_screen(moved).is_none(), "start still projects: {moved:?}");
+        assert!(crate::dialog_pulled_parameter::changes(d));
+        assert_eq!(h.app.session.doc.eval("lift", ValueKind::Length).unwrap(), 3.0);
+        pointer(&mut h, past, Some(false));
+        ok(&mut h);
+        assert_eq!(saved(&h).0.start_offset.as_deref(), Some("lift"));
+        assert!((h.app.session.doc.eval("lift", ValueKind::Length).unwrap() - moved.z).abs() < 1e-6);
+    }
+
+    #[test]
+    fn escape_restores_the_binding_until_release_and_cancel_discards_a_second_pull() {
+        let mut h = sketch();
+        h.app.run("parameters.add", json!({"name":"lift","expression":"3 mm"})).unwrap();
+        edit(&mut h, json!({"start_offset":"lift","distance":"10 mm"}));
+        let (a, b) = points(&mut h, START, 6.0);
+        pointer(&mut h, a, None);
+        pointer(&mut h, a, Some(true));
+        pointer(&mut h, b, None);
+        assert_ne!(start(&mut h).as_str(), "lift");
+        escape(&mut h);
         assert_eq!(start(&mut h).as_str(), "lift");
         pointer(&mut h, a, None);
         pointer(&mut h, a, Some(false));
