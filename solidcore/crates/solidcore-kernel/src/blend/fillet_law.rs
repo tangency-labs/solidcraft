@@ -128,15 +128,36 @@ impl ProofWork {
 /// Not upstream: whether a law omitted a joint, by its smooth-fit construction or as rounding
 /// ([`slope_rounding`]). The laws of one fillet and their clones share it, so a refused fillet
 /// can try the existing split construction (#39682). A smooth fit records the omitted joint
-/// even when evaluating its rounded controls cancels the slope difference.
+/// even when evaluating its rounded controls cancels the slope difference, and apart from a jump
+/// that the fork's limit takes for a corner ([`Self::jump`]).
 #[derive(Debug, Clone, Default)]
-pub struct RoundingLetBy(Arc<AtomicBool>);
+pub struct RoundingLetBy {
+    /// A slope jumped by more than the fork's limit at a joint omitted.
+    jump: Arc<AtomicBool>,
+    /// A joint of a smooth fit was omitted, whatever its slopes.
+    smooth: Arc<AtomicBool>,
+}
 
 impl RoundingLetBy {
     /// Whether some law sharing this omitted such a joint.
     #[must_use]
     pub fn any(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.jump() || self.smooth.load(Ordering::Relaxed)
+    }
+
+    /// Whether the slope jumped at such a joint by more than the fork's limit for a corner. Where
+    /// it did not, the joints omitted are those of a smooth fit alone.
+    #[must_use]
+    pub fn jump(&self) -> bool {
+        self.jump.load(Ordering::Relaxed)
+    }
+
+    fn note_jump(&self) {
+        self.jump.store(true, Ordering::Relaxed);
+    }
+
+    fn note_smooth(&self) {
+        self.smooth.store(true, Ordering::Relaxed);
     }
 }
 
@@ -434,17 +455,21 @@ impl FilletLaw {
             if !wanted(at) {
                 continue;
             }
-            // The defining law is smooth here. Record the omitted joint before skipping
-            // its slopes: reconstructing them can cancel the very rounding being omitted.
+            // The defining law is smooth here. Record the omitted joint before its slopes are
+            // read: reconstructing them can cancel the very rounding being omitted. They only
+            // tell whether the fork's limit takes the joint for a corner.
             // A requested strip build still uses the original classifier below.
-            if self.joins_smoothly && !divides {
-                self.rounding_let_by.0.store(true, Ordering::Relaxed);
-                continue;
+            let omitted = self.joins_smoothly && !divides;
+            if omitted {
+                self.rounding_let_by.note_smooth();
+                if self.rounding_let_by.jump() {
+                    continue;
+                }
             }
             // The strips of a law fitted from one with knots inside meet at those knots. The
             // fit's other joints are its own: next to such a knot they can be so close that
             // rounding alone would cut slivers there.
-            if self.joins_smoothly && !self.divided_at.is_empty() {
+            if self.joins_smoothly && divides && !self.divided_at.is_empty() {
                 if self.divided_at.contains(&law_t) {
                     corners.push((at, law_t));
                 }
@@ -468,9 +493,9 @@ impl FilletLaw {
                 (d_left - d_right).abs(),
                 EFF_ZERO * (1.0 + d_left.abs() + d_right.abs()),
             );
-            if jump <= limit + rounding {
+            if omitted || jump <= limit + rounding {
                 if jump > limit {
-                    self.rounding_let_by.0.store(true, Ordering::Relaxed);
+                    self.rounding_let_by.note_jump();
                 }
                 continue;
             }
@@ -978,5 +1003,35 @@ impl FilletLaw {
         });
         law.edge_map = map;
         Ok(law)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A linear law of radii 1, 2 and `last` turns at its middle by `2 (last - 3)`. Fitted
+    /// smoothly it has no corner there, and says whether the fork's limit (`1e-12` of the slopes)
+    /// would have one: a round refused is divided at such a jump whatever refused it. The laws of
+    /// one fillet share the record, and a jump told once stays told.
+    #[test]
+    fn a_jump_let_by_is_told_from_a_joint_of_a_smooth_fit() {
+        let edge = Extent1d::from_min_max(0.0, 10.0);
+        let law = |last: f64, let_by: &RoundingLetBy| {
+            let knots = [0.0, 0.0, 0.5, 1.0, 1.0];
+            let mut law = FilletLaw::of_radii(1, &knots, &[1.0, 2.0, last], false)
+                .unwrap()
+                .dividing_at_rounding(false, let_by);
+            law.joins_smoothly = true;
+            law
+        };
+        let let_by = RoundingLetBy::default();
+        assert!(!let_by.any() && !let_by.jump());
+        for (last, jumps) in [(3.0, false), (3.0 + 1.0e-11, true), (3.0, true)] {
+            let law = law(last, &let_by);
+            assert!(law.corner_parameters(&edge, false).unwrap().is_empty());
+            assert!(let_by.any(), "to {last}");
+            assert_eq!(let_by.jump(), jumps, "to {last}");
+        }
     }
 }
