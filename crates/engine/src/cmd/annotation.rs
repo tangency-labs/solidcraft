@@ -15,7 +15,9 @@
 use std::cell::LazyCell;
 
 use serde_json::Value;
-use solidcraft_doc::annotations::{AnnotationPlane, ModelControls, ModelDatum, ModelFrame, PlaneSource, check_name, is_size_dimension};
+use solidcraft_doc::annotations::{
+    AnnotationPlane, FilterOwner, FlatnessFilter, ModelControls, ModelDatum, ModelFrame, PlaneSource, check_name, is_size_dimension,
+};
 use solidcraft_doc::drawing::dimension::{EdgePick, Status};
 use solidcraft_doc::drawing::gdt::{Attention, check_letters, choices};
 use solidcraft_doc::expr::Expr;
@@ -28,9 +30,10 @@ use super::annotation_rules::{self as rules, Asked, Datum, Element, RULES, Verdi
 use super::drawing_dimension::status_words;
 use crate::params::bad;
 use crate::schema::annotation::{
-    ChangeResult, CheckKind, ChoicesParams, ChoicesResult, DatumAddParams, DatumEditParams, DatumParams, FrameAddParams, FrameEditParams,
-    FrameParams, ItemResult, KindParam, ListParams, ListResult, ModelChoiceResult, ModelControlsParam, ModelPickKind, PlaneAddParams,
-    PlaneEditParams, PlaneListParams, PlaneListResult, PlaneOnParam, PlaneParams, PlaneResult, ReferenceResult, StandardParams, StandardResult,
+    ChangeResult, CheckApplicability, CheckKind, ChoicesParams, ChoicesResult, DatumAddParams, DatumEditParams, DatumParams, FlatnessInspection,
+    FrameAddParams, FrameEditParams, FrameParams, ItemResult, KindParam, ListParams, ListResult, ModelChoiceResult, ModelControlsParam,
+    ModelPickKind, PlaneAddParams, PlaneEditParams, PlaneListParams, PlaneListResult, PlaneOnParam, PlaneParams, PlaneResult, ReferenceResult,
+    StandardParams, StandardResult,
 };
 use crate::schema::drawing_gdt::{DatumRefParam, standard_word};
 use crate::schema::{TypedContract, output_schema_for};
@@ -38,7 +41,7 @@ use crate::{EngineError, Result, Session};
 
 #[path = "annotation_import.rs"]
 mod import;
-pub(super) use import::add_step_pmi;
+pub(super) use import::{add_step_pmi, settle_step_pmi};
 
 const PLANE_ADD: &str = "annotation.plane.add";
 const PLANE_EDIT: &str = "annotation.plane.edit";
@@ -85,10 +88,10 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("component?: id → planes: [{plane, component, name, on, status (ok|lost), why?, frames, datums, dimensions, hidden}]. Read-only."),
     CommandSpec::new(FRAME_ADD, "Add Model Feature Control Frame", crate::checked!("annotation.frame.add", frame_add))
         .at("SOLID", "INSPECT").icon("drawing_gdt").contract(&FRAME_ADD_CONTRACT).output(output_schema_for::<ItemResult>)
-        .params("plane: id; controls: {face: a face} | {edge: an edge, along?: 0..1} | {dimension: a size dimension's constraint id on the plane}; at: [x, y] the frame's lower-left corner, mm on the plane; characteristic; tolerance_mm; diameter?; material?: none|maximum|least; projected_height_mm?; datums?: [{letters, material?}] letters of the component's datum features; dry_run? → the frame, its text, references and status. As drawing.gdt.frame.add: the component's standard (annotation.standard) and the pick decide what is allowed (annotation.choices). One undo step."),
+        .params("plane: id; controls: {face: a face} | {edge: an edge, along?: 0..1} | {dimension: a size dimension's constraint id on the plane}; at: [x, y] the frame's lower-left corner, mm on the plane; characteristic; tolerance_mm; diameter?; material?: none|maximum|least; projected_height_mm?; datums?: [{letters, material?}] letters of the component's datum features; filters?: [{kind: gaussian, owner: feature|tolerance, parameters: [{mm: length}|{um: length}|{count: integer}]}] cut-off length first, for flatness on a face; dry_run? → the frame, its text, references and status. As drawing.gdt.frame.add: the component's standard (annotation.standard) and the pick decide what is allowed (annotation.choices). One undo step."),
     CommandSpec::new(FRAME_EDIT, "Edit Model Feature Control Frame", crate::checked!("annotation.frame.edit", frame_edit))
         .icon("edit").contract(&FRAME_EDIT_CONTRACT).output(output_schema_for::<ChangeResult>)
-        .params("frame: id; set: {controls?, at?, characteristic?, tolerance_mm?, diameter?, material?, projected_height_mm? (0 removes it), datums?}; dry_run? → what changed. The frame after the change keeps the add rules. One undo step if changed."),
+        .params("frame: id; set: {controls?, at?, characteristic?, tolerance_mm?, diameter?, material?, projected_height_mm? (0 removes it), datums?, filters? ([] removes them)}; dry_run? → what changed. The frame after the change keeps the add rules. One undo step if changed."),
     CommandSpec::new(FRAME_DELETE, "Delete Model Feature Control Frame", crate::checked!("annotation.frame.delete", frame_delete))
         .icon("delete").doc_only().contract(&FRAME_CONTRACT).output(output_schema_for::<ChangeResult>)
         .params("frame: id → removed. One undo step."),
@@ -161,15 +164,15 @@ fn plane_add(s: &mut Session, p: &Value) -> Result<Value> {
             PlaneRef::Offset { base: Box::new(base), distance: Expr::new(format!("{} mm", request.offset_mm)) }
         }
     };
-    let (on, default_name) = match &request.on {
+    let (on, default_name, plane_placement) = match &request.on {
         PlaneOnParam::Plane(name) => {
             let plane = super::features::plane_param(s, Some(&Value::String(name.clone())), PLANE_ADD)?;
-            (PlaneSource::Plane { plane: offset(plane) }, name.clone())
+            (PlaneSource::Plane { plane: offset(plane) }, name.clone(), None)
         }
         PlaneOnParam::View(view) => {
             let (x, y, label) = view_axes(view).ok_or_else(|| bad(PLANE_ADD, "a view is front, back, top, bottom, right or left"))?;
             let plane = Plane { origin: Vec3::new(0.0, 0.0, 0.0), x, y };
-            (PlaneSource::Plane { plane: offset(PlaneRef::Custom { plane }) }, label.to_owned())
+            (PlaneSource::Plane { plane: offset(PlaneRef::Custom { plane }) }, label.to_owned(), None)
         }
         PlaneOnParam::Face(face) => {
             let named = s.doc.face_reference(&s.model, &face.pick, &face.path).map_err(|e| bad(PLANE_ADD, e.to_string()))?;
@@ -177,22 +180,17 @@ fn plane_add(s: &mut Session, p: &Value) -> Result<Value> {
             let plane =
                 <Plane as solidcraft_geom::PlaneGeom>::from_normal(point, normal).ok_or_else(|| bad(PLANE_ADD, "the face's plane is degenerate"))?;
             let name = format!("Face {}", named.name);
-            (PlaneSource::Face { face: named, plane, offset_mm: request.offset_mm }, name)
+            let stands = s.doc.annotated_part_placement(request.component, &named).map_err(|e| bad(PLANE_ADD, e.to_string()))?;
+            let stands = Some(stands).filter(|stands| !solidcraft_doc::is_identity(stands));
+            (PlaneSource::Face { face: named, plane, offset_mm: request.offset_mm }, name, stands)
         }
     };
     let name = request.name.unwrap_or(default_name);
     check_name(&name).map_err(|e| bad(PLANE_ADD, e.to_string()))?;
     let id = s.doc_mut().allocate_id()?;
-    let plane = AnnotationPlane {
-        id,
-        component: request.component,
-        name,
-        on,
-        sketch: solidcraft_sketch::Sketch::new(),
-        frames: Vec::new(),
-        datums: Vec::new(),
-        hidden: false,
-    };
+    let mut sketch = solidcraft_sketch::Sketch::new();
+    sketch.plane_placement = plane_placement;
+    let plane = AnnotationPlane { id, component: request.component, name, on, sketch, frames: Vec::new(), datums: Vec::new(), hidden: false };
     let status = s.doc.annotation_plane_status(&s.model, &plane);
     if let Status::Lost(why, _) = status {
         return Err(bad(PLANE_ADD, why));
@@ -328,7 +326,7 @@ fn read_controls(s: &Session, placed: &Document, plane: &AnnotationPlane, contro
             ModelControls::Dimension { constraint: constraint.clone() }
         }
     };
-    let (status, _) = s.doc.resolve_model_controls(&s.model, plane, &controls);
+    let status = s.doc.model_controls_status(&s.model, plane, &controls);
     if !matches!(status, Status::Ok) {
         let (word, why, _) = status_words(status);
         return Err(bad(cmd, why.unwrap_or_else(|| format!("the reference is {word}"))));
@@ -369,7 +367,16 @@ fn frame_add(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let datums = datums(s, plane.component, &request.datums, FRAME_ADD)?;
     let id = s.doc.next_item_id()?;
-    let frame = ModelFrame { id, controls, at: request.at, characteristic: request.characteristic.0, zone, datums };
+    let frame = ModelFrame {
+        id,
+        controls,
+        at: request.at,
+        characteristic: request.characteristic.0,
+        zone,
+        datums,
+        filters: request.filters,
+        checks: Vec::new(),
+    };
     frame.frame(standard_of(s, plane.component)).validate().map_err(|e| bad(FRAME_ADD, e.0))?;
     let mut probe = s.doc.annotations.clone();
     probe.plane_mut(plane.id).ok_or_else(|| bad(FRAME_ADD, "the plane no longer exists"))?.frames.push(frame.clone());
@@ -415,12 +422,21 @@ fn frame_edit(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(given) = &set.datums {
         new.datums = datums(s, plane.component, given, FRAME_EDIT)?;
     }
+    if let Some(filters) = &set.filters {
+        new.filters.clone_from(filters);
+    } else if let (ModelControls::Face { face: before, .. }, ModelControls::Face { face: after, .. }) = (&old.controls, &new.controls)
+        && before != after
+        && old.filters.iter().any(|f| matches!(f, FlatnessFilter::Gaussian { owner: FilterOwner::Feature, .. }))
+    {
+        return Err(bad(FRAME_EDIT, "supply filters for the new face or clear them with filters: []"));
+    }
     let changed: Vec<String> = [
         ("controls", new.controls != old.controls),
         ("at", new.at != old.at),
         ("characteristic", new.characteristic != old.characteristic),
         ("zone", new.zone != old.zone),
         ("datums", new.datums != old.datums),
+        ("filters", new.filters != old.filters),
     ]
     .into_iter()
     .filter(|(_, differs)| *differs)
@@ -470,7 +486,7 @@ fn references(controls: &ModelControls) -> Vec<ReferenceResult> {
 /// is lost with what the dimension measures: only then is `now`, the plane as [`plane_now`] finds it,
 /// asked for.
 pub(super) fn reference_status<'n>(s: &Session, plane: &AnnotationPlane, now: impl FnOnce() -> &'n PlaneNow, controls: &ModelControls) -> Status {
-    match (s.doc.resolve_model_controls(&s.model, plane, controls).0, controls) {
+    match (s.doc.model_controls_status(&s.model, plane, controls), controls) {
         (Status::Ok, ModelControls::Dimension { constraint }) if now().is_lost(constraint) => {
             Status::Lost("what its dimension measures is gone from the model".into(), Vec::new())
         }
@@ -531,6 +547,20 @@ fn frame_item<'n>(
         sketch: None,
         component: plane.component,
         record: json(frame)?,
+        inspection: (!frame.filters.is_empty() || !frame.checks.is_empty()).then(|| FlatnessInspection {
+            standard,
+            checks: frame
+                .checks
+                .iter()
+                .map(|check| {
+                    if status == "ok" && check.matches_requirement(frame, standard) {
+                        CheckApplicability::MatchesRequirement
+                    } else {
+                        CheckApplicability::Historical
+                    }
+                })
+                .collect(),
+        }),
         text: frame.frame(standard).text().ok(),
         references: references(&frame.controls),
         status,
@@ -647,6 +677,7 @@ fn datum_item<'n>(
         sketch: None,
         component: plane.component,
         record: json(datum)?,
+        inspection: None,
         text: Some(datum.letters.clone()),
         references: references(&datum.controls),
         status,
@@ -797,6 +828,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
                     sketch: None,
                     component: plane.component,
                     record: json(c)?,
+                    inspection: None,
                     text: measured.map(|v| dimension_text(c, v, scale)),
                     references: links.iter().filter_map(|l| link_reference(l)).collect(),
                     status: if gone { "lost".into() } else { plane_status.into() },

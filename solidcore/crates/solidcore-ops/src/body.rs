@@ -65,9 +65,9 @@ pub(crate) struct Held {
     /// its check runs validate-only: the record's tolerances are the ones it states (#19593).
     trusted_record: bool,
     /// The search structure ray fires walk ([`RayCache`]), made by the first ray fire and kept
-    /// for the next while nothing but ray fires has had the B-rep (and used only while the
-    /// B-rep is in the [`RayState`] it was made from): any other mutable access drops it, as
-    /// it drops the proof ([`BodyGuard`]).
+    /// for the next while nothing but ray fires and points asked on a face has had the B-rep
+    /// (and used only while the B-rep is in the [`RayState`] it was made from): any other
+    /// mutable access drops it, as it drops the proof ([`BodyGuard`]).
     rays: Option<RayCache>,
     /// How many times the B-rep has been open to change: every mutable access counts, whether
     /// or not it changed anything ([`BodyGuard`], [`Body::take_from`]). An operation that
@@ -276,7 +276,7 @@ pub struct Outward {
 /// ([`crate::session::set_fixes`], [`crate::session::set_thread_fixes`]), so they can differ
 /// between two operations; a proof made under other settings is not taken.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Settings {
+pub(crate) struct Settings {
     tolerances: solidcore::kernel::Tolerances,
     fixes: solidcore::kernel::UpstreamFixes,
     /// The context's stored model size estimate, size ratio and zone tolerance, by their bits.
@@ -284,7 +284,7 @@ struct Settings {
 }
 
 impl Settings {
-    fn of(k: &Kernel) -> Settings {
+    pub(crate) fn of(k: &Kernel) -> Settings {
         Settings {
             tolerances: k.tolerances,
             fixes: k.fixes,
@@ -384,6 +384,19 @@ impl std::ops::DerefMut for BodyGuard<'_> {
 thread_local! {
     static EXPECT_UNCHANGED: std::cell::Cell<Option<(usize, u64)>> =
         const { std::cell::Cell::new(None) };
+    /// What [`refusing_ends_elsewhere`] keeps no blend of with an end on another edge's ball.
+    static OWN_ENDS_ONLY: std::cell::Cell<Option<OwnEndsOnly>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// A body [`refusing_ends_elsewhere`] watches.
+#[derive(Clone, Copy)]
+struct OwnEndsOnly {
+    key: usize,
+    /// How many times its B-rep had been open to change when the watch began.
+    edits: u64,
+    /// Whether a blend of it was refused.
+    refused: bool,
 }
 
 fn body_key(body: &Body) -> usize {
@@ -415,6 +428,66 @@ pub(crate) fn changed_since_expected(body: &Body, edits: u64) -> bool {
     EXPECT_UNCHANGED.with(|c| {
         c.get()
             .is_some_and(|(key, want)| key == body_key(body) && want != edits)
+    })
+}
+
+/// `f`, a blend of `body`, during which a result with an end on another edge's ball
+/// ([`solidcore::blend::fillet_executive::session::ends_elsewhere`]) is not kept: the body is put
+/// back, the call answers [`Error::ChangedMeanwhile`], and the second answer is true. Then no
+/// other change of the body is kept in `f` either: what a retry in it makes of the refusal is not
+/// what `f` alone would have built. Only while the body is as it was when it had been open to
+/// change `edits` times: once `f` has changed it, all is kept as without this. So is all that has
+/// no such end.
+pub(crate) fn refusing_ends_elsewhere<T>(
+    body: &Body,
+    edits: u64,
+    f: impl FnOnce() -> T,
+) -> (T, bool) {
+    let of = OwnEndsOnly {
+        key: body_key(body),
+        edits,
+        refused: false,
+    };
+    watching_ends(Some(of), f)
+}
+
+/// `f`, with nothing refused that [`refusing_ends_elsewhere`] refuses.
+pub(crate) fn keeping_ends_elsewhere<T>(f: impl FnOnce() -> T) -> T {
+    watching_ends(None, f).0
+}
+
+fn watching_ends<T>(of: Option<OwnEndsOnly>, f: impl FnOnce() -> T) -> (T, bool) {
+    struct Restore(Option<OwnEndsOnly>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            OWN_ENDS_ONLY.with(|c| c.set(before));
+        }
+    }
+    let _restore = Restore(OWN_ENDS_ONLY.with(|c| c.replace(of)));
+    let made =
+        solidcore::blend::fillet_executive::session::watching_ends_elsewhere(of.is_some(), f);
+    let refused = OWN_ENDS_ONLY.with(|c| c.get().is_some_and(|of| of.refused));
+    (made, refused)
+}
+
+/// Whether the change of `body` about to be kept, its lock held with the count `edits` from before
+/// that change, is one [`refusing_ends_elsewhere`] refuses, noted there if so.
+pub(crate) fn refused_for_its_ends(body: &Body, edits: u64) -> bool {
+    OWN_ENDS_ONLY.with(|c| {
+        let Some(of) = c.get() else {
+            return false;
+        };
+        let refused = of.key == body_key(body)
+            && of.edits == edits
+            && (of.refused || solidcore::blend::fillet_executive::session::ends_elsewhere());
+        if refused {
+            c.set(Some(OwnEndsOnly {
+                refused: true,
+                ..of
+            }));
+        }
+        refused
     })
 }
 
@@ -667,7 +740,10 @@ impl Body {
     /// body stays and the result built on the older one is not installed.
     pub(crate) fn take_from_unchanged(&self, other: &Body, seen: u64) -> bool {
         let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if held.edits != seen || changed_since_expected(self, held.edits) {
+        if held.edits != seen
+            || changed_since_expected(self, held.edits)
+            || refused_for_its_ends(self, held.edits)
+        {
             return false;
         }
         expected_change_kept(self);
@@ -1604,7 +1680,9 @@ thread_local! {
 ///
 /// Only `Some(true)` is taken as it is. A result it does not pass goes to the level-2 check
 /// as before, which names the test the result fails (or keeps it), so a judge can only spare
-/// a check, never refuse a result the check passes.
+/// a check, never refuse a result the check passes. Two results it fails are not taken
+/// all the same: a blend at a size a refusal would name, and one built only with a seam turned
+/// after the blend was refused (solidcraft#43145).
 #[derive(Clone, Copy)]
 pub struct FinishJudge(pub fn(Body) -> Option<bool>);
 
@@ -2497,6 +2575,93 @@ mod tests {
         );
     }
 
+    /// A point asked on a face over the B-rep lent copy on write, as [`Body::point_on_face`] and
+    /// [`Body::point_within_face_outline`] lend it, answers as over the B-rep snapshotted first
+    /// ([`Brep::with_rollback`], before #43728) and leaves it as that does, kept and refused.
+    /// Once every face has been asked, asking again writes nothing, so nothing is copied. The
+    /// body's own two questions go that way: they leave the structure its rays walk, which
+    /// [`crate::session::with_body`] drops.
+    #[test]
+    fn a_point_on_a_face_lent_copy_on_write_answers_as_one_snapshotted_first() {
+        use solidcore::query::face::p1::{point_on_face_edit, point_within_face_outline_edit};
+        use solidcore::topology::BrepEdit;
+        // the B-rep's value, its caches left out (a snapshot's start empty)
+        fn value(b: &Brep) -> String {
+            format!("{:?}", b.snapshot().unwrap())
+        }
+        fn ask(
+            k: &Kernel,
+            mut b: BrepEdit<'_>,
+            f: FaceId,
+            p: Vec3,
+            outline: bool,
+        ) -> solidcore::Result<(Option<Vec3>, bool)> {
+            let found = if outline {
+                point_within_face_outline_edit(k, b.reborrow(), f, p, 1e-6)?
+            } else {
+                point_on_face_edit(k, b.reborrow(), f, p, 1e-6)?
+            };
+            Ok((found, b.wrote()))
+        }
+        // a point of a plate with three blind holes, and how many faces it lies on and how many
+        // have it within their outline
+        let points = [
+            ("on the top", [30.0, 4.0, 8.0], 1, 1),
+            ("over the mouth of a hole", [6.0, 10.0, 8.0], 0, 1),
+            ("on the bottom of a hole", [6.0, 10.0, 3.0], 1, 1),
+            ("at a corner", [0.0, 0.0, 0.0], 3, 3),
+            ("beside the top", [70.0, 4.0, 8.0], 0, 0),
+        ];
+        let mut k = Kernel::default();
+        let plate = holed_plate(&mut k, 3);
+        let faces = plate.face_list().to_vec();
+        let mut wrote_some = false;
+        for (outline, keep) in [(false, true), (false, false), (true, true), (true, false)] {
+            let mut cow = plate.clone_standing_for_self().unwrap();
+            let mut snap = plate.clone_standing_for_self().unwrap();
+            let start = value(&cow);
+            for pass in 0..2 {
+                for (place, p, on, within) in points {
+                    let p = Vec3::new(p[0], p[1], p[2]);
+                    let at = format!("{place}, outline {outline}, keep {keep}, pass {pass}");
+                    let mut found = 0;
+                    for &f in &faces {
+                        let (lazy, wrote) = cow
+                            .with_rollback_on_write(|b| ask(&k, b, f, p, outline), |_| keep)
+                            .unwrap();
+                        let (first, _) = snap
+                            .with_rollback(|b| ask(&k, BrepEdit::new(b), f, p, outline), |_| keep)
+                            .unwrap();
+                        assert_eq!(lazy, first, "{at}, {f:?}");
+                        assert!(!(keep && pass == 1 && wrote), "{at}, {f:?}: wrote again");
+                        wrote_some |= wrote;
+                        found += usize::from(lazy.is_some());
+                    }
+                    assert_eq!(found, if outline { within } else { on }, "{at}");
+                    assert_eq!(value(&cow), value(&snap), "{at}: the B-reps differ");
+                    assert!(keep || value(&cow) == start, "{at}: not put back");
+                }
+            }
+        }
+        assert!(
+            wrote_some,
+            "no question made a lazy edit: that way is untested"
+        );
+
+        let body = Body::new(plate);
+        let order = body.own_order();
+        let hit = body.fire_ray(&order, [30.0, 4.0, 20.0], [0.0, 0.0, -1.0]);
+        assert!(hit.unwrap().is_some() && body.keeps_rays());
+        for f in 0..faces.len() {
+            body.point_on_face(&order, f, [6.0, 10.0, 8.0], 1e-6)
+                .unwrap();
+            assert!(body.keeps_rays(), "face {f}: point_on_face");
+            body.point_within_face_outline(&order, f, [6.0, 10.0, 8.0], 1e-6)
+                .unwrap();
+            assert!(body.keeps_rays(), "face {f}: point_within_face_outline");
+        }
+    }
+
     /// A ray whose solve makes trims or raises tolerances keeps the face caches of the faces
     /// whose [`FaceInputs`] it left as they were, and each later ray fire (`fire_ray`'s whole
     /// fire, `ray_fire_kept`) over them answers, and leaves the B-rep, as the same fire over a
@@ -2629,6 +2794,209 @@ mod tests {
         assert!(
             wrote_again.is_empty(),
             "rays meeting a face wrote again: {wrote_again:#?}"
+        );
+    }
+
+    /// `b` with every UV trim curve dropped: the solves of its rays and points make them.
+    fn without_trims(mut b: Brep) -> Brep {
+        let uses: Vec<_> = b.edgeuses().ids().collect();
+        for eu in uses {
+            b.edgeuse_mut(eu).unwrap().uv_trim_curve = None;
+        }
+        b
+    }
+
+    /// The body's B-rep, its caches left out, as a copy of it holds it.
+    fn written_out(body: &Body) -> String {
+        let copy = body.lock().clone_standing_for_self().unwrap();
+        format!("{:?}", copy.snapshot().unwrap())
+    }
+
+    /// A copy of the body as it stands, with nothing kept beside it.
+    fn as_it_stands(body: &Body) -> Body {
+        Body::new(body.lock().clone_standing_for_self().unwrap())
+    }
+
+    /// Hits to the bit: each one's face, point and distance.
+    type HitBits = Vec<(usize, [u64; 3], u64)>;
+
+    /// The hits of a ray by the kernel's one-ray query, which keeps nothing from any other ray,
+    /// in the order [`Body::face_hits_by_ray`] gives them.
+    fn hits_of_one_ray(body: &Body, o: [f64; 3], d: [f64; 3]) -> HitBits {
+        use solidcore::query::brep::{face_hits, Ray};
+        let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
+        let ray = Ray::new(v(o), v(d)).unwrap();
+        let order = body.own_order();
+        let mut hits: Vec<_> = with_body("one ray", body, |k, b| face_hits(k, b, ray))
+            .unwrap()
+            .into_iter()
+            .map(|h| {
+                let face = order.faces.iter().position(|&f| f == h.face).unwrap();
+                (face, [h.point.x, h.point.y, h.point.z], h.distance)
+            })
+            .collect();
+        hits.sort_by(|p, q| p.2.total_cmp(&q.2).then(p.0.cmp(&q.0)));
+        hits.into_iter()
+            .map(|(face, point, distance)| (face, point.map(f64::to_bits), distance.to_bits()))
+            .collect()
+    }
+
+    fn hit_bits(hits: &[crate::measure::FaceHit]) -> HitBits {
+        hits.iter()
+            .map(|h| (h.face, h.point.map(f64::to_bits), h.distance.to_bits()))
+            .collect()
+    }
+
+    /// Rays and points asked of one body in turn through [`BodyQueries`] answer, to the bit, as
+    /// each does alone of a copy of the body as it stands with nothing kept, and leave the same
+    /// B-rep: on a box, a cylinder and a plate with three blind holes, and on the plate without
+    /// its UV trims, which the rays then make. A refused question between two others changes
+    /// neither. The distances and classes are the shapes' own: the plate is 60 x 20 x 8 with
+    /// holes of radius 2 at x = 6, 14 and 22 down to z = 3.
+    #[test]
+    fn queries_of_one_body_answer_as_each_alone_to_the_bit() {
+        use crate::{BodyQueries, PointClass, PointClass::*};
+        type Asked = (
+            Vec<([f64; 3], [f64; 3], Vec<f64>)>,
+            Vec<([f64; 3], PointClass)>,
+        );
+        let mut k = Kernel::default();
+        let (down, along) = ([0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
+        let plate_asked: Asked = (
+            vec![
+                ([6.0, 10.0, 20.0], down, vec![17.0, 20.0]),
+                ([10.0, 10.0, 20.0], down, vec![12.0, 20.0]),
+                (
+                    [-5.0, 10.0, 6.0],
+                    along,
+                    vec![5.0, 9.0, 13.0, 17.0, 21.0, 25.0, 29.0, 65.0],
+                ),
+                ([10.0, 10.0, 6.0], along, vec![2.0, 6.0, 10.0, 14.0, 50.0]),
+                ([30.0, 50.0, 20.0], down, vec![]),
+            ],
+            vec![
+                ([6.0, 10.0, 5.0], Outside),
+                ([6.0, 10.0, 1.0], Inside),
+                ([6.0, 10.0, 3.0], OnBoundary),
+                ([10.0, 10.0, 5.0], Inside),
+                ([8.0, 10.0, 5.0], OnBoundary),
+            ],
+        );
+        let plate = holed_plate(&mut k, 3);
+        let bodies: Vec<(&str, Brep, Asked)> = vec![
+            (
+                "box",
+                primitives::create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap(),
+                (
+                    vec![
+                        ([3.0, 4.0, 20.0], down, vec![10.0, 20.0]),
+                        ([5.0, 5.0, 5.0], along, vec![5.0]),
+                        // down the side x = 10: a stretch along a face is no hit
+                        ([10.0, 4.0, 20.0], down, vec![10.0, 20.0]),
+                        ([50.0, 50.0, 20.0], down, vec![]),
+                    ],
+                    vec![
+                        ([3.0, 4.0, 5.0], Inside),
+                        ([3.0, 4.0, 10.0], OnBoundary),
+                        ([3.0, 4.0, 11.0], Outside),
+                    ],
+                ),
+            ),
+            (
+                "cylinder",
+                primitives::create_cylinder(&mut k, Vec3::ZERO, 5.0, 10.0).unwrap(),
+                (
+                    vec![
+                        ([-20.0, 3.0, 4.0], along, vec![16.0, 24.0]),
+                        ([-20.0, 0.0, 4.0], along, vec![15.0, 25.0]),
+                        ([1.0, 2.0, 20.0], down, vec![10.0, 20.0]),
+                        ([9.0, 9.0, 20.0], down, vec![]),
+                    ],
+                    vec![
+                        ([1.0, 2.0, 5.0], Inside),
+                        ([3.0, 4.0, 5.0], OnBoundary),
+                        ([4.0, 4.0, 5.0], Outside),
+                    ],
+                ),
+            ),
+            (
+                "plate",
+                plate.clone_standing_for_self().unwrap(),
+                plate_asked.clone(),
+            ),
+            ("plate without trims", without_trims(plate), plate_asked),
+        ];
+        for (name, brep, (rays, points)) in bodies {
+            let body = Body::new(brep);
+            let order = body.own_order();
+            let mut queries = BodyQueries::new(&body);
+            for pass in 0..2 {
+                for (i, (o, d, distances)) in rays.iter().enumerate() {
+                    let at = format!("{name}, pass {pass}, ray {i}");
+                    let alone = as_it_stands(&body);
+                    let hits = queries.face_hits_by_ray(&order, *o, *d).unwrap();
+                    assert_eq!(hit_bits(&hits), hits_of_one_ray(&alone, *o, *d), "{at}");
+                    assert_eq!(written_out(&body), written_out(&alone), "{at}: the body");
+                    assert_eq!(hits.len(), distances.len(), "{at}: {hits:?}");
+                    for (hit, want) in hits.iter().zip(distances) {
+                        assert!((hit.distance - want).abs() < 1e-6, "{at}: {hits:?}");
+                    }
+                    // refused, between two that are answered
+                    assert_eq!(
+                        queries.face_hits_by_ray(&order, *o, [0.0; 3]),
+                        Err(Error::Argument)
+                    );
+                    assert_eq!(
+                        queries.classify_point([f64::NAN, 0.0, 0.0]),
+                        Err(Error::Argument)
+                    );
+                    for (p, want) in points.iter().cycle().skip(i).take(2) {
+                        let class = queries.classify_point(*p);
+                        assert_eq!(class, as_it_stands(&body).classify_point(*p), "{at}, {p:?}");
+                        assert_eq!(class, Ok(*want), "{at}, {p:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A question cancelled part way leaves the body as it was, and the questions after it answer
+    /// as if it had not been asked: at doubling numbers of the kernel's checks for a cancel, on a
+    /// plate without its UV trims, which the ray makes.
+    #[test]
+    fn queries_of_one_body_go_on_as_before_after_a_cancelled_one() {
+        use crate::cancel::{within, CancelToken};
+        use crate::{BodyQueries, PointClass};
+        let mut k = Kernel::default();
+        let plate = without_trims(holed_plate(&mut k, 1));
+        let (o, d) = ([-5.0, 10.0, 6.0], [1.0, 0.0, 0.0]);
+        let p = [6.0, 10.0, 1.0];
+        let (mut rays, mut points) = (0, 0);
+        for polls in (0..=14).map(|n| 1_u64 << n) {
+            let body = Body::new(plate.clone_standing_for_self().unwrap());
+            let order = body.own_order();
+            let before = written_out(&body);
+            let mut queries = BodyQueries::new(&body);
+            let stopped = within(&CancelToken::after_polls(polls), || {
+                queries.face_hits_by_ray(&order, o, d)
+            });
+            if stopped == Err(Error::Cancelled) {
+                rays += 1;
+                assert_eq!(written_out(&body), before, "{polls} checks: the body");
+            }
+            let alone = as_it_stands(&body);
+            let hits = queries.face_hits_by_ray(&order, o, d).unwrap();
+            assert_eq!(hit_bits(&hits), hits_of_one_ray(&alone, o, d), "{polls}");
+            assert_eq!(written_out(&body), written_out(&alone), "{polls}: after");
+            let stopped = within(&CancelToken::after_polls(polls), || {
+                queries.classify_point(p)
+            });
+            points += usize::from(stopped == Err(Error::Cancelled));
+            assert_eq!(queries.classify_point(p), Ok(PointClass::Inside), "{polls}");
+        }
+        assert!(
+            rays > 0 && points > 0,
+            "{rays} rays, {points} points cancelled"
         );
     }
 

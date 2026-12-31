@@ -50,6 +50,9 @@
 //!   it (a bottom round's arc on a wall, cut short by an upright round in a pocket's
 //!   corner), instead of the end and tangent faces' fitted intersection, which upstream
 //!   joins to the arc and the port cannot join to a circle.
+//! - **Cylinders continued (not upstream).** [`FilletRemoval::set_continue_cylinders`] (off by
+//!   default) first carries a tangent face's cylinder on round its axis, as the same cylinder,
+//!   to a new corner past the end of its surface (a round that rolls onto the next one).
 //! - **Ring fillets (not upstream).** [`delete_fillet_face`] hands a ring fillet to
 //!   [`ring::RingFilletRemoval`] (WR-605, the SolidCraft fork's tangency-labs/smlib
 //!   52bfef0; formerly `Kernel::fixes.fillet_removal_takes_ring_fillets`); upstream
@@ -137,12 +140,15 @@ use crate::geom::tol;
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::heal::coincident_edges::fold_face_hairpin;
 use crate::kernel::Kernel;
-use crate::math::{Point3, Vec3, EFF_ZERO, EFF_ZERO_SQRT};
+use crate::math::{det, Point3, Vec3, EFF_ZERO, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+use crate::surface::extend::round_the_axis;
+use crate::surface::implicit::{AnalyticSupport, Implicit};
 use crate::surface::plane::Plane;
+use crate::surface::side::BoxSide;
 use crate::surface::surface::p3::set_out_of_bounds_enabled;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p2::{self as brep_p2, NotifyArg};
@@ -157,6 +163,7 @@ use crate::topology::{vertex, vertexuse, Brep, EdgeId, EdgeuseId, FaceId, Loopus
 mod chain;
 mod chain_edit;
 pub mod ring;
+pub(in crate::blend) use chain::{close_tip, Tip};
 
 pub use chain::delete_fillet_faces;
 
@@ -470,6 +477,88 @@ impl FilletCornerInfo {
     }
 }
 
+/// Not upstream (tangency-labs/solidcraft#39065): where a cylinder's surface ends round its
+/// axis.
+#[derive(Clone, Copy, Debug)]
+pub struct CylinderEnd {
+    side: BoxSide,
+    origin: Point3,
+    axis: Vec3,
+    /// From the axis to the middle of the surface.
+    middle: Vec3,
+    /// From the axis to this end.
+    end: Vec3,
+}
+
+/// The turn between two directions (rad).
+fn turn(a: Vec3, b: Vec3) -> f64 {
+    det::atan2(a.cross(b).length(), a.dot(b))
+}
+
+impl CylinderEnd {
+    /// The end of `surface` round its axis that lies nearer `at`. `None` for a surface that is no
+    /// cylinder.
+    ///
+    /// # Errors
+    ///
+    /// Those of the surface's domain and evaluation.
+    pub fn nearest(k: &Kernel, surface: &Surface, at: Point3) -> Result<Option<Self>> {
+        let SurfaceKind::Cone(cone) = surface.kind() else {
+            return Ok(None);
+        };
+        let Some(Implicit::Cone { origin, axis, .. }) =
+            AnalyticSupport::of(surface).map(|s| s.implicit())
+        else {
+            return Ok(None);
+        };
+        if !cone.is_cylinder() {
+            return Ok(None);
+        }
+        let dom = surface.natural_uv_domain_with_nurb(k)?;
+        let mid = dom.mid();
+        let middle = square_to(axis, surface.evaluate_point(k, mid)? - origin);
+        let at = square_to(axis, at - origin);
+        let mut found: Option<Self> = None;
+        for (side, uv) in [
+            (BoxSide::UMin, Point2::new(dom.min().x, mid.y)),
+            (BoxSide::UMax, Point2::new(dom.max().x, mid.y)),
+            (BoxSide::VMin, Point2::new(mid.x, dom.min().y)),
+            (BoxSide::VMax, Point2::new(mid.x, dom.max().y)),
+        ] {
+            if round_the_axis(surface, side) != Some(true) {
+                continue;
+            }
+            let end = square_to(axis, surface.evaluate_point(k, uv)? - origin);
+            if found.is_none_or(|best| turn(end, at) < turn(best.end, at)) {
+                found = Some(Self {
+                    side,
+                    origin,
+                    axis,
+                    middle,
+                    end,
+                });
+            }
+        }
+        Ok(found)
+    }
+
+    /// How far past this end `point` lies, as an arc about the axis: 0 or less for a point the
+    /// surface reaches.
+    #[must_use]
+    pub fn past(&self, point: Point3) -> f64 {
+        let to = square_to(self.axis, point - self.origin);
+        // from the middle, positive towards the end
+        let towards = self.middle.cross(to).dot(self.middle.cross(self.end));
+        let side = if towards < 0.0 { -1.0 } else { 1.0 };
+        (side * turn(self.middle, to) - turn(self.middle, self.end)) * to.length()
+    }
+}
+
+/// The part of `v` square to the unit `axis`.
+fn square_to(axis: Vec3, v: Vec3) -> Vec3 {
+    v - axis * v.dot(axis)
+}
+
 /// The removal of one fillet face (`SmFilletRemoval`): the fillet face must have four
 /// edges, two opposite ones tangent (the sides) and the other two not (the ends); the
 /// surfaces of its four neighbours must be `SmBSplineSurface`s. All intersections are
@@ -514,6 +603,8 @@ pub struct FilletRemoval {
     exact_only: bool,
     /// Not upstream (WR-606, `m_bNotExact`): see [`FilletRemoval::not_exact`].
     not_exact: bool,
+    /// Not upstream: see [`FilletRemoval::set_continue_cylinders`].
+    continue_cylinders: bool,
 }
 
 impl FilletRemoval {
@@ -539,6 +630,7 @@ impl FilletRemoval {
             corners: Default::default(),
             exact_only: false,
             not_exact: false,
+            continue_cylinders: false,
         }
     }
 
@@ -551,6 +643,16 @@ impl FilletRemoval {
     /// default (upstream's removal); [`delete_fillet_face`] never sets it.
     pub fn set_exact_only(&mut self, exact_only: bool) {
         self.exact_only = exact_only;
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#39065): before anything is solved, carry a tangent
+    /// face's cylinder on round its axis, as the same cylinder, to a new corner past the end of
+    /// its surface. A round that rolls onto the next round hides such a corner: the wall it
+    /// stands on, run on under it, meets that round's cylinder further round than the arc its
+    /// face was made with. Off by default; with it on, a removal that fails may leave the wider
+    /// surface (the same face on it).
+    pub fn set_continue_cylinders(&mut self, continue_cylinders: bool) {
+        self.continue_cylinders = continue_cylinders;
     }
 
     /// Not upstream (WR-606, `NotExact`): an exact-only removal failed because a
@@ -579,6 +681,10 @@ impl FilletRemoval {
         // Collect the two tangent edges, two end edges,
         // and the Faces across those edges.
         self.collect_fillet_topology(k, b)?;
+        if self.continue_cylinders && self.continue_tangent_cylinders(k, b)? {
+            // the corners' UV positions on the wider surfaces
+            self.collect_fillet_topology(k, b)?;
+        }
 
         // Not upstream: two planar tangent faces that are parallel (a round of half a turn
         // between two walls, the end of a slot) never meet, so there is no sharp edge to put
@@ -945,6 +1051,61 @@ impl FilletRemoval {
             return Err(refused(R::TangentSurfacesDoNotMeet));
         }
         Ok(())
+    }
+
+    /// Not upstream ([`FilletRemoval::set_continue_cylinders`]): gives each tangent face on a
+    /// cylinder its surface carried on round the axis, past the side the fillet lies on, as far
+    /// as the farther of the two new corners and a sixteenth of that again. The corners are the
+    /// closed form's ([`EndSection`]): an end it does not cover moves nothing. Whether a surface
+    /// was replaced.
+    fn continue_tangent_cylinders(&self, k: &mut Kernel, b: &mut Brep) -> Result<bool> {
+        let mut corners = [Point3::UNDEF; 2];
+        for (which_end, new) in corners.iter_mut().enumerate() {
+            let end = out_of_bounds_copy(b, self.end_face(which_end)?)?;
+            let tangent = [
+                &out_of_bounds_copy(b, self.tan_face(0)?)?,
+                &out_of_bounds_copy(b, self.tan_face(1)?)?,
+            ];
+            let Some(section) = EndSection::of(k, &end, tangent, self.tol_3d)? else {
+                return Ok(false);
+            };
+            let uv = self.corner(which_end, 0)?.uv_end_surf_old
+                + self.corner(which_end, 1)?.uv_end_surf_old;
+            let near = end.evaluate_point(k, uv / 2.0)?;
+            let Some(point) = section.corner(near, self.tol_3d) else {
+                return Ok(false);
+            };
+            *new = point;
+        }
+        let mut wider = Vec::new();
+        for which_side in 0..2 {
+            let face = self.tan_face(which_side)?;
+            let surface = face_surface(b, face)?;
+            // the side the fillet lies on
+            let old = own(
+                self.corner(0, which_side)?.vertex,
+                "every corner's vertex is set when the edges are sorted",
+            )?;
+            let Some(end) = CylinderEnd::nearest(k, surface, b.vertex(old)?.point)? else {
+                continue;
+            };
+            let past = corners.iter().map(|&c| end.past(c)).fold(0.0, f64::max);
+            if past > self.tol_3d {
+                let distance = past * (1.0 + 1.0 / 16.0);
+                let dom = surface.natural_uv_domain_with_nurb(k)?;
+                wider.push((face, surface.continued(k, &dom, end.side, distance)?));
+            }
+        }
+        let any = !wider.is_empty();
+        with_kernel_callbacks(k, b, |k, b, env| {
+            for (face, surface) in wider {
+                let face_ref = (env.key_of)(EntityRef::Face(face));
+                let old = brep_p2::OldSurface::Delete;
+                brep_p2::replace_surface(k, b, env, face, surface, face_ref, old, true)?;
+            }
+            Ok(())
+        })?;
+        Ok(any)
     }
 
     /// `CalcNewCornerVertices(lWhichEnd)`: the srf/srf/srf intersection of the end face
