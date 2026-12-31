@@ -61,14 +61,16 @@ impl KeptMethods {
     }
 
     /// `w`'s values, kept for its method when the window leaves it. A saved reference that a pick
-    /// shows goes with that pick (`Auto::saved`), so it is not kept here.
+    /// shows goes with that pick (`Auto::saved`), so it is not kept here; a fixed one goes with none.
     fn keep(&mut self, w: &Dialog) {
         let Some(method) = w.command() else { return };
         if !matches!(w.kind, Kind::ConstructAuto { .. }) {
             self.0.retain(|(id, ..)| *id != method);
             let mut extra = w.extra.clone();
             for (i, input) in w.inputs.iter().enumerate().filter(|(_, input)| w.editing.is_some() && !input.multi && !input.items.is_empty()) {
-                if let Some(key) = super::stored_input_reference_key(w, i) {
+                if let Some(key) = super::stored_input_reference_key(w, i)
+                    && !extra.get(key).is_some_and(fixed)
+                {
                     extra.remove(key);
                 }
             }
@@ -269,8 +271,10 @@ fn settle_saved(d: &mut Dialog, was: &Dialog, saved: &[(Sel, Value)]) {
             continue;
         };
         if let Some((_, reference)) = saved.iter().find(|(shown, _)| shown == item) {
-            // An Offset Plane's base is a plane, not the reference another method saves: its pick is sent.
-            let other = matches!(d.kind, Kind::OffsetPlane { .. }) && key == "base" && d.extra.get(key) != Some(reference);
+            // The base of an Offset Plane or a Plane at Angle is a plane, not the reference another
+            // method saves: its pick is sent.
+            let base = matches!(d.kind, Kind::OffsetPlane { .. } | Kind::AnglePlane { .. }) && key == "base";
+            let other = base && d.extra.get(key) != Some(reference);
             if other {
                 d.extra.remove(key);
             } else {
@@ -403,6 +407,21 @@ fn for_method(app: &SolveApp, spec: &CommandSpec, picks: &[Sel], was: Option<&Di
         d
     };
     let fits = |d: &Dialog| if edited.is_some() { good(&settled(d)) } else { good(d) };
+    // Asked again with the picks it has: its rows stay, with a fixed point or plane among them.
+    if let Some((w, _)) = edited.filter(|(w, _)| w.command() == Some(spec.id) && w.support_count() == d.support_count()) {
+        let is_fixed = |i: usize| super::stored_input_reference_key(w, i).and_then(|key| w.extra.get(key)).is_some_and(fixed);
+        let rows = w.inputs.iter().take(w.support_count()).enumerate();
+        let held: Vec<&Sel> = rows.filter(|(i, _)| !is_fixed(*i)).flat_map(|(_, input)| &input.items).collect();
+        if held.len() == picks.len() && picks.iter().all(|pick| held.contains(&pick)) {
+            let mut same = d.clone();
+            for (input, row) in same.inputs.iter_mut().zip(w.inputs.iter().take(w.support_count())) {
+                input.items = row.items.clone();
+            }
+            if fits(&same) {
+                return Some(settled(&same));
+            }
+        }
+    }
     place(&app.session, &mut d, picks, &fits).then(|| settled(&d))
 }
 

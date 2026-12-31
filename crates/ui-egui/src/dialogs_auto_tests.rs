@@ -321,6 +321,40 @@ fn a_midplane_changed_to_another_method_and_back_goes_by_its_picks() {
     );
 }
 
+/// #44890: a fixed point refers to nothing, so no pick carries it: changed to another method and
+/// back, the point's own method has it again, and Automatic leaves a plane through one as it is.
+#[test]
+fn a_fixed_point_is_there_again_when_its_method_is() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"body_name":"Box"})).unwrap();
+    let pin = h.app.run("construct.point.vertex", json!({"point":{"point":[5,0,50]},"name":"Pin"})).unwrap()["feature"].as_u64().unwrap();
+    let points = json!({"a":{"point":[5,0,50]},"b":{"vertex":[40,0,20]},"c":{"vertex":[40,30,20]},"name":"Three"});
+    let three = h.app.run("construct.plane.three_points", points).unwrap()["feature"].as_u64().unwrap();
+    let edit = |app: &SolveApp, id: u64| crate::dialogs::for_feature(app, id, None).unwrap();
+    let point = |app: &SolveApp| solidcraft_engine::view::construction_points(&app.session).into_iter().find(|p| p.0 == pin).unwrap().2;
+    let plane = |app: &SolveApp| {
+        let plane = solidcraft_engine::view::construction_planes(&app.session).into_iter().find(|p| p.1 == "Three").unwrap().2;
+        (plane.origin, plane.normal())
+    };
+    let ok = |app: &mut SolveApp, d: &Dialog| {
+        let (command, params) = apply_commands(app, d).expect("it builds").remove(0);
+        app.session.execute(&command, &params).unwrap();
+    };
+    let (point_was, plane_was) = (point(&h.app), plane(&h.app));
+    let mut d = edit(&h.app, pin);
+    set_method(&h.app, &mut d, "construct.point.average");
+    set_method(&h.app, &mut d, "construct.point.vertex");
+    ok(&mut h.app, &d);
+    assert!(point(&h.app).dist(point_was) < 1e-6, "{:?}", point(&h.app));
+    let mut d = edit(&h.app, three);
+    set_automatic(&h.app, &mut d);
+    assert_eq!(d.command(), Some("construct.plane.three_points"));
+    ok(&mut h.app, &d);
+    let now = plane(&h.app);
+    assert!(now.0.dist(plane_was.0) < 1e-6 && now.1.dist(plane_was.1) < 1e-6, "{plane_was:?} -> {now:?}");
+}
+
 /// #30164: Automatic in a construction plane's Edit Feature form hands the method back to the
 /// picks, as in the Plane tool: with its rows cleared, three corners picked make the same
 /// feature a plane through three points.
