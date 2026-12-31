@@ -1212,8 +1212,6 @@ fn a_weld_laid_in_passes_by_itself_lists_its_passes() {
     assert_eq!((&weld["passes"], &weld["layer_count"], &weld["pass_total"]), (&json!([1, 2]), &json!(2), &json!(3)), "{list}");
 }
 
-/// A weld on the other side only is one side and one row, named `other`.
-
 /// Check of w410: an uneven X laid in 8 passes on the arrow side and 1 on the other lists each side's own, in
 /// the JSON and in its CSV row; it listed the arrow side's for both.
 #[test]
