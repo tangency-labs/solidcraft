@@ -168,6 +168,8 @@ struct EdgeData {
     curve: C3,
     acc: CurveAccuracy,
     faces: Vec<usize>,
+    /// The record edge's [`body::Edge::tolerance`].
+    tolerance: f64,
     kind: EdgeKind,
     /// The part of the curve to draw, when limited. Empty means fully omitted.
     ranges: Option<Vec<[f64; 2]>>,
@@ -532,6 +534,13 @@ fn prepare_until(
     if !b.faces.iter().all(|f| f.bound >= 0. && f.bound.is_finite()) {
         return Err(HlrError::Invalid("face bound"));
     }
+    if !b
+        .edges
+        .iter()
+        .all(|e| e.tolerance >= 0. && e.tolerance.is_finite())
+    {
+        return Err(HlrError::Invalid("edge tolerance"));
+    }
     if only.is_some_and(|(face, _)| face >= b.faces.len()) {
         return Err(HlrError::Invalid("face"));
     }
@@ -715,6 +724,7 @@ fn prepare_until(
             curve: c,
             acc,
             faces: list,
+            tolerance: b.edges.get(ei).map_or(0., |e| e.tolerance),
             kind,
             ranges: None,
         });
@@ -1113,6 +1123,9 @@ struct Track<'a> {
     /// chord lies up to its deviation inside the surface, and a ray tangent there leaves it
     /// again after about sqrt(2 * radius * deviation).
     own_eps: f64,
+    /// How far an edge may lie from its own faces' surfaces ([`body::Edge::tolerance`]); 0 for a
+    /// silhouette.
+    own_tol: f64,
     samples: Vec<(f64, [f64; 2])>,
     /// Per sample chord: the distance of the exact projected curve from it at its middle.
     sags: Vec<f64>,
@@ -1645,6 +1658,7 @@ fn lines_of_within(
                     own: e.faces.clone(),
                     bound: 0.,
                     own_eps,
+                    own_tol: e.tolerance,
                     samples: Vec::new(),
                     sags: Vec::new(),
                     splits: Vec::new(),
@@ -1691,6 +1705,7 @@ fn lines_of_within(
                                 .max(2. * (2. * size * dev).sqrt()),
                             _ => (1e-9 * ctx.scale).max(1e-6 * size).max(far),
                         },
+                        own_tol: 0.,
                         samples: Vec::new(),
                         sags: Vec::new(),
                         splits: s.turns.clone(),
@@ -1942,6 +1957,7 @@ pub fn silhouettes_on(
                     own: Vec::new(),
                     bound: *bound,
                     own_eps: 0.,
+                    own_tol: 0.,
                     samples: Vec::new(),
                     sags: Vec::new(),
                     splits: Vec::new(),
@@ -4893,21 +4909,22 @@ fn classify(t: &Track, x: f64, ctx: &Ctx) -> Result<Visibility, HlrError> {
         ctx,
         t.placement,
         &t.own,
-        t.own_eps,
+        [t.own_eps, t.own_tol],
         own.apply(t.c3().at(x)),
     ))
 }
 
-/// Visibility of a world point on placement `placement` lying on its faces `own`.
+/// Visibility of a world point on placement `placement` lying on its faces `own`, within
+/// `own_reach` of them: a track's `own_eps` and `own_tol`.
 fn classify_point(
     ctx: &Ctx,
     placement: usize,
     own: &[usize],
-    own_eps: f64,
+    own_reach: [f64; 2],
     world: Vec3,
 ) -> Visibility {
     let mut tests = RayTests::default();
-    let state = classify_point_counted(ctx, placement, own, own_eps, world, &mut tests);
+    let state = classify_point_counted(ctx, placement, own, own_reach, world, &mut tests);
     ctx.face_box_tests.fetch_add(tests.boxes, Ordering::Relaxed);
     ctx.surface_tests
         .fetch_add(tests.surfaces, Ordering::Relaxed);
@@ -5114,7 +5131,7 @@ fn classify_point_counted(
     ctx: &Ctx,
     placement: usize,
     own: &[usize],
-    own_eps: f64,
+    [own_eps, own_tol]: [f64; 2],
     world: Vec3,
     tests: &mut RayTests,
 ) -> Visibility {
@@ -5181,6 +5198,25 @@ fn classify_point_counted(
                 // Hits nearer the point than `start` are its own surface or rounding.
                 let start = if is_own { own_eps } else { ctx.eps_own };
                 for h in &hits {
+                    // An edge up to its tolerance inside its own face's surface: the ray leaves
+                    // that surface again, which hides nothing. Along the ray, `s` from the point,
+                    // the distance from the surface is -e + b s + k s^2 to second order, and at
+                    // the hit, `lam` away, it is 0 with slope c = |n . d|, so c lam = 2 e - b lam.
+                    // Where that is at most twice the tolerance t, e <= t and the ray has been no
+                    // deeper than t: where it first runs deeper (b < 0), by b^2 / 4k <=
+                    // (t - e) / 2 more. That holds near the edge, as far as a chord t deep in a
+                    // surface as large as the face reaches; a ray that runs along its own wall
+                    // meets it farther on. A face that waves within that reach can rise in front
+                    // of the edge and still leave at so small a slope: halfway it is deeper than t.
+                    let reach = 2. * (2. * (f.hi - f.lo).len() * own_tol).sqrt();
+                    if is_own && h.lam <= reach && !h.grazing {
+                        let slope = f.surface.normal(h.uv).map(|n| n.dot(dl).abs());
+                        if slope.is_some_and(|c| c * h.lam <= 2. * own_tol)
+                            && side(0.5 * h.lam, h).is_some_and(|e| e.abs() <= own_tol)
+                        {
+                            continue;
+                        }
+                    }
                     let p = f.surface.point(h.uv);
                     // Closer than its margin to the face's boundary, or to `start`, the hit
                     // decides nothing: the face itself may pass on either side of the point, or
