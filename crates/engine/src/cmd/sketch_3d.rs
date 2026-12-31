@@ -105,7 +105,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .contract(&MOVE3D_CONTRACT)
         .output(output_schema_for::<Move3dResult>)
-        .params(concat!("wire: drawn 3D curve or point id, index?: fit point, or control point of a control point spline (default 0) | point: a point on the sketch plane (`l1.end`, `p3`: a line's or an arc's end, a fit point of a spline, a lone point; needs 3D Sketch on); to: [x,y,z] | by: [dx,dy,dz] (world); points joined to it move too, and the sketch's 3D constraints are solved with the moved point held where it was put (refused when they cannot hold it there, or when it is fixed). A `point` on the plane first turns the lines, arcs and fit-point splines through it (or the lone point) into drawn 3D curves through the same places (an arc into an exact 3D arc), which `curves` lists (`wire` and `index` say where the point is now); their constraints and dimensions go. Circles, ellipses, conics and control-point or closed splines through it, and an arc's centre, are refused", sketch_target_doc!())),
+        .params(concat!("wire: drawn 3D curve or point id, index?: fit point, or control point of a control point spline (default 0) | point: a point on the sketch plane (`l1.end`, `p3`: a line's or an arc's end, a fit point of a spline, a lone point; needs 3D Sketch on); to: [x,y,z] | by: [dx,dy,dz] (world); points joined to it move too, and the sketch's 3D constraints are solved with the moved point held where it was put (refused when they cannot hold it there, or when it is fixed; with `wire`, nearest: true moves it as near as they allow instead, such as along the line it is held on). A `point` on the plane first turns the lines, arcs and fit-point splines through it (or the lone point) into drawn 3D curves through the same places (an arc into an exact 3D arc), which `curves` lists (`wire` and `index` say where the point is now); their constraints and dimensions go. Circles, ellipses, conics and control-point or closed splines through it, and an arc's centre, are refused", sketch_target_doc!())),
     CommandSpec::new("sketch.constraint.along_axis", "Along Axis", crate::checked!("sketch.constraint.along_axis", along_axis))
         .icon("c_hv")
         .enabled(in_sketch)
@@ -555,6 +555,9 @@ fn move3d(s: &mut Session, p: &Value) -> Result<Value> {
         if p.get("index").is_some() {
             return Err(bad(cmd, "`index` goes with `wire`"));
         }
+        if p.get("nearest").is_some() {
+            return Err(bad(cmd, "`nearest` goes with `wire`"));
+        }
         let point = point.as_str().ok_or_else(|| bad(cmd, "`point` must be a sketch point id"))?.to_string();
         return lift_point(s, p, cmd, &point);
     }
@@ -570,6 +573,10 @@ fn move3d(s: &mut Session, p: &Value) -> Result<Value> {
     let parse = |name| p.get(name).map(|v| vec3(v).ok_or_else(|| bad(cmd, format!("`{name}` must be [x,y,z]")))).transpose();
     let to = parse("to")?;
     let by = parse("by")?;
+    let nearest = match p.get("nearest") {
+        None => false,
+        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`nearest` must be true or false"))?,
+    };
     let inverse = inverse_owner_frame(s, p, cmd)?;
     let (n, info) = edit(s, p, cmd, false, |sk, _| {
         let drawn = sk
@@ -592,15 +599,16 @@ fn move3d(s: &mut Session, p: &Value) -> Result<Value> {
             (None, Some(d)) => from + if drawn.space == WireSpace::Component { solidcraft_doc::apply_vector(&inverse, d) } else { d },
             _ => return Err(bad(cmd, "give `to` or `by`")),
         };
-        move_held(sk, &wire, index, to, cmd)
+        move_held(sk, &wire, index, to, nearest, cmd)
     })?;
     reply(cmd, Move3dResult { moved: n, curves: Vec::new(), wire: None, index: None, sketch: info, param_warnings: Vec::new() })
 }
 
 /// Move fit point `index` of drawn 3D curve `wire` to `to` (the curve's own coordinates), the
 /// points joined to it with it, then solve the sketch's 3D constraints with the moved point held
-/// where it was put. Returns how many points moved.
-fn move_held(sk: &mut solidcraft_sketch::Sketch, wire: &str, index: usize, to: Vec3, cmd: &str) -> Result<usize> {
+/// where it was put. Where they cannot hold it there it is refused, or with `nearest` moved as
+/// near to it as they allow, as Move/Copy does (#45716). Returns how many points moved.
+fn move_held(sk: &mut solidcraft_sketch::Sketch, wire: &str, index: usize, to: Vec3, nearest: bool, cmd: &str) -> Result<usize> {
     let point = WirePoint { wire: wire.to_string(), index };
     if sk.wire_point_fixed(&point) {
         return Err(bad(cmd, format!("`{wire}` point {index} is fixed, or joined to a fixed point (unfix it to move it)")));
@@ -609,6 +617,7 @@ fn move_held(sk: &mut solidcraft_sketch::Sketch, wire: &str, index: usize, to: V
     // it breaks a constraint that held before it (a failure elsewhere does not stop it), or
     // squeezes a curve away.
     let held_before = sk.wire_constraints_holding();
+    let before = nearest.then(|| sk.clone());
     let n = sk.move_drawn_point(wire, index, to)?;
     if !sk.wire_constraints.is_empty() {
         let moved = sk.clone();
@@ -618,7 +627,9 @@ fn move_held(sk: &mut solidcraft_sketch::Sketch, wire: &str, index: usize, to: V
         // them without listing its constraints: check them again.
         let held_after = sk.wire_constraints_holding();
         if !held || rep.failing.iter().any(|id| held_before.contains(id)) || held_before.iter().any(|id| !held_after.contains(id)) {
-            return Err(bad(cmd, "the sketch's 3D constraints cannot hold the point there"));
+            let Some(before) = before else { return Err(bad(cmd, "the sketch's 3D constraints cannot hold the point there")) };
+            *sk = before;
+            sk.move_drawn_points_towards(&[(wire.to_string(), index, to)])?;
         }
         if let Some(why) = super::sketch::wire_collapse(&moved, sk) {
             return Err(bad(cmd, why));
@@ -750,7 +761,7 @@ fn lift_point(s: &mut Session, p: &Value, cmd: &str, point: &str) -> Result<Valu
         // the sketch's 3D constraints follow (#10608).
         join_in(sk, doc, id, &made)?;
         let first = made.first().ok_or_else(|| bad(cmd, "nothing to lift"))?;
-        let n = move_held(sk, first, k, goal, cmd)?;
+        let n = move_held(sk, first, k, goal, false, cmd)?;
         Ok((n, made, k))
     })?;
     let wire = curves.first().cloned();

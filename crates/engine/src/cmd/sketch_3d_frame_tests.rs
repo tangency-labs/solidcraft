@@ -1179,6 +1179,38 @@ fn a_move_that_breaks_a_constraint_in_a_group_too_large_to_solve_is_refused() {
     assert_eq!(s.doc.sketch(sketch).unwrap().wires, before, "nothing moved");
 }
 
+/// #45716: a 3D line's end held on a body's edge and moved to a place off the edge is refused, and
+/// with `nearest` it goes along the edge to the point nearest to that place. A place on the edge
+/// is taken exactly either way, and one straight beside the point is no move.
+#[test]
+fn a_3d_point_held_on_an_edge_moves_along_it_with_nearest() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 12}));
+    let sketch = sketch_3d_on_xy(&mut s);
+    let line = run(&mut s, "sketch.line3d", json!({"points": [[50, 5, 9], [70, 25, 30]]}))["curves"][0].as_str().unwrap().to_string();
+    // The upper right edge, from (40,0,12) to (40,30,12).
+    run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{line}.start"), "b": {"body": "Body1", "edge": [40, 15, 12]}}));
+    let start = |s: &Session| fit(s, &line, 0);
+    let far = fit(&s, &line, 1);
+    let to = |nearest: bool, at: [f64; 3]| json!({"wire": line, "index": 0, "to": at, "nearest": nearest});
+
+    let before = s.doc.sketch(sketch).unwrap().wires.clone();
+    let e = s.execute("sketch.move3d", &to(false, [43.0, 21.0, 16.0])).unwrap_err().to_string();
+    assert!(e.contains("cannot hold the point there"), "{e}");
+    assert_eq!(s.doc.sketch(sketch).unwrap().wires, before, "nothing moved");
+
+    run(&mut s, "sketch.move3d", to(true, [43.0, 21.0, 16.0]));
+    assert!(start(&s).dist(Vec3::new(40.0, 21.0, 12.0)) < 1e-6, "{:?}", start(&s));
+    assert!(fit(&s, &line, 1).dist(far) < 1e-9, "the other end stays");
+    for nearest in [false, true] {
+        run(&mut s, "sketch.move3d", to(nearest, [40.0, 8.0, 12.0]));
+        assert!(start(&s).dist(Vec3::new(40.0, 8.0, 12.0)) < 1e-6, "{:?}", start(&s));
+    }
+    assert!(s.execute("sketch.move3d", &to(true, [44.0, 8.0, 12.0])).is_err(), "straight away from the edge");
+    let e = s.execute("sketch.move3d", &json!({"wire": line, "to": [40, 9, 12], "nearest": 1})).unwrap_err().to_string();
+    assert!(e.contains("nearest"), "{e}");
+}
+
 /// Where a fit point of 3D curve `wire` lands once the model is evaluated (parameters applied).
 fn solved_fit(s: &Session, sketch: u64, wire: &str, index: usize) -> Vec3 {
     let world = s.world_state().unwrap();

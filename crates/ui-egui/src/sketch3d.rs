@@ -1163,12 +1163,28 @@ pub fn dragging() -> bool {
     DRAG.with(|d| d.borrow().is_some())
 }
 
+/// Most moves one pointer position makes of a held point: each brings the point to at least half
+/// the way that is left on a line 45 degrees out of the view plane, and further on others less steep.
+const DRAG_STEPS: usize = 4;
+
+/// The point goes under the pointer, or where its 3D constraints cannot hold it there, as near as
+/// they allow: one held on a line slides along it (#45716). Sliding changes its depth, and with it
+/// the plane the pointer is read in, so a held point is moved again until it stays.
 pub fn drag_to(app: &mut SolveApp, proj: &Proj, pos: Pos2) {
     let Some(Drag { axis, normal, start, grab }) = DRAG.with(|d| d.borrow().clone()) else { return };
-    let Some((w, i, p)) = selected(app) else { return };
-    let Some(to) = target(proj, pos, axis, normal, p).map(|t| t + grab) else { return };
-    if app.session.execute("sketch.move3d", &json!({"wire": w, "index": i, "to": [to.x, to.y, to.z]})).is_ok() {
+    let Some((w, i, mut p)) = selected(app) else { return };
+    for _ in 0..DRAG_STEPS {
+        let Some(to) = target(proj, pos, axis, normal, p).map(|t| t + grab) else { return };
+        if app.session.execute("sketch.move3d", &json!({"wire": w, "index": i, "to": [to.x, to.y, to.z], "nearest": true})).is_err() {
+            return;
+        }
         start.fold(&mut app.session.undo);
+        let Some((_, _, now)) = selected(app) else { return };
+        // Under the pointer, or as near as it gets.
+        if now.dist(to) < 1e-6 || now.dist(p) < 1e-3 * now.dist(to) {
+            return;
+        }
+        p = now;
     }
 }
 
