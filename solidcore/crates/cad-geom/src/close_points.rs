@@ -19,12 +19,16 @@ pub fn joined_within(pairs: impl IntoIterator<Item = [Vec3; 2]>, over: f64, with
     })
 }
 
-/// Whether `a` and `b` are as many points and each point of `a` lies no further than `tol` from
-/// some point of `b`: the same corners as two builds place them, in any order. Two sets of no
-/// points are the same. A point that is not finite lies near nothing.
+/// Whether `a` and `b` are as many points, each point of `a` lies no further than `tol` from some
+/// point of `b`, and each point of `b` from some point of `a`: the same corners as two builds
+/// place them, in any order. Asked one way only, two points of `a` closer together than `tol`
+/// could both take one point of `b` and leave another of `b` without any. Two sets of no points
+/// are the same. A point that is not finite lies near nothing.
 #[must_use]
 pub fn each_within(a: &[Vec3], b: &[Vec3], tol: f64) -> bool {
-    a.len() == b.len() && a.iter().all(|p| b.iter().any(|q| p.dist(*q) <= tol))
+    let near =
+        |from: &[Vec3], to: &[Vec3]| from.iter().all(|p| to.iter().any(|q| p.dist(*q) <= tol));
+    a.len() == b.len() && near(a, b) && near(b, a)
 }
 
 /// The cube `p` lies in, for cubes `width` wide. A coordinate too far out for an `i64` cube number
@@ -137,6 +141,16 @@ mod tests {
         assert!(each_within(&[], &[], 1e-3));
         let nan = [Vec3::new(f64::NAN, 0.0, 0.0)];
         assert!(!each_within(&nan, &nan, 1e-3));
+    }
+
+    #[test]
+    fn a_point_left_without_a_partner_is_another_set_either_way_round() {
+        // A strip half a thousandth wide: two of its corners lie within the distance of one
+        // corner of the wide strip, whose far corner then has none.
+        let narrow = [Vec3::ZERO, Vec3::X * 5e-4, Vec3::Y * 3.0];
+        let wide = [Vec3::ZERO, Vec3::X * 5.0, Vec3::Y * 3.0];
+        assert!(!each_within(&narrow, &wide, 1e-3));
+        assert!(!each_within(&wide, &narrow, 1e-3));
     }
 
     #[test]
