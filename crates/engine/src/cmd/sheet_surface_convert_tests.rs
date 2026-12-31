@@ -228,6 +228,260 @@ fn a_ring_of_bends_is_refused_and_opens_where_a_corner_is_left_unpicked() {
     assert!((v - today).abs() < 1e-9 * today, "{v} vs {today}");
 }
 
+/// The tangent strip and half pipe of #42998, with drills normal to the strip.
+fn drilled_roll(t: f64, thickness: &str, x: i32, r: i32, levels: &[i32]) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "R", "thickness": thickness, "bend_radius": "2 mm", "active": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    let outside = 20.0 + t;
+    for a in [outside, 20.0] {
+        run(&mut s, "sketch.arc.three_point", json!({"start": [0, -a], "through": [a, 0], "end": [0, a]}));
+    }
+    run(&mut s, "sketch.line", json!({"points": [[0, outside], [-30, outside], [-30, 20], [0, 20]]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, -outside], [0, -20]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 60, "body_name": "P"}));
+    for &z in levels {
+        run(&mut s, "solid.cylinder", json!({"radius": r, "height": 20, "base": [x, 10, z], "axis": "Y", "operation": "cut"}));
+    }
+    s
+}
+
+/// A hole splitting the tangent line between a plane and a half pipe interrupts one seam.
+/// Read either face, from either end of that seam. Both stretches must stay joined (#42998).
+#[test]
+fn a_drill_across_a_roll_seam_stays_a_hole() {
+    for (x, r, levels, inside) in [(0, 3, &[30][..], false), (-2, 3, &[15, 45][..], true), (2, 5, &[45, 15][..], false)] {
+        let mut s = drilled_roll(2.0, "2 mm", x, r, levels);
+        let before = volume(&mut s);
+        let pick = if inside { json!({"body": "P", "face": [-20, 20, 10]}) } else { json!({"body": "P"}) };
+        run(&mut s, "sheet.recognize", pick);
+        let after = volume(&mut s);
+        let f = flat(&mut s);
+        assert_eq!(f["outline"].as_array().map(Vec::len), Some(1));
+        assert_eq!(f["outline"][0].as_array().map(Vec::len), Some(4), "{before} vs {after}");
+        assert!(same_size(flat_size(&mut s), (30.0 + 21.0 * PI, 60.0), 1e-6));
+        assert_eq!(f["cutouts"].as_array().map(Vec::len), Some(levels.len()));
+        assert!((after - before).abs() < 1e-6, "drilled at {x}: {before} vs {after}");
+        let circles = flat_circles(&mut s);
+        assert_eq!(circles.len(), levels.len());
+        assert!(circles.iter().all(|(radius, _)| (*radius - f64::from(r)).abs() < 1e-6));
+        let saved = s.doc.to_json();
+        let mut again = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap_or_else(|e| panic!("{e}")));
+        run(&mut again, "sheet.unfold", json!({}));
+        let area = 60.0 * (30.0 + 21.0 * PI) - levels.len() as f64 * PI * f64::from(r * r);
+        assert!((volume(&mut again) - 2.0 * area).abs() < 1e-6);
+        run(&mut again, "sheet.refold", json!({}));
+        assert!((volume(&mut again) - before).abs() < 1e-6);
+    }
+}
+
+/// The L from #40049. With a return at the other end of the 29 mm wall, the drill
+/// crosses that exact quarter round instead. Joining the rounded bend then carries
+/// the whole drilled wall along without changing the drill's place on it.
+fn drilled_l(outer: [f64; 2], inner: [f64; 2], with_return: bool) -> Session {
+    let mut s = Session::default();
+    rule(&mut s, "T", 1.5, 0.44, 12.0, 0.5);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [29, 0]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [29, 0], "through": outer, "end": [42.5, 13.5]}));
+    run(&mut s, "sketch.line", json!({"points": [[42.5, 13.5], [42.5, 83.5], [41, 83.5], [41, 13.5]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [41, 13.5], "through": inner, "end": [29, 1.5]}));
+    run(&mut s, "sketch.line", json!({"points": [[29, 1.5], [0, 1.5]]}));
+    if with_return {
+        run(&mut s, "sketch.arc.three_point", json!({"start": [0, 1.5], "through": [-7.2, 3.9], "end": [-12, 13.5]}));
+        run(&mut s, "sketch.line", json!({"points": [[-12, 13.5], [-12, 43.5], [-13.5, 43.5], [-13.5, 13.5]]}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": [-13.5, 13.5], "through": [-8.1, 2.7], "end": [0, 0]}));
+    } else {
+        run(&mut s, "sketch.line", json!({"points": [[0, 1.5], [0, 0]]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 100, "body_name": "S"}));
+    let x = if with_return { 0 } else { 29 };
+    run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 10, "base": [x, -4, 50], "axis": "Y", "operation": "cut"}));
+    s
+}
+
+// The #40049 bend drawn to three and four decimal places.
+const ROUNDED_L: [([f64; 2], [f64; 2]); 2] = [([38.546, 3.954], [37.485, 5.015]), ([38.5459, 3.9541], [37.4853, 5.0147])];
+
+/// A drill on the off-tangent join itself is still unsupported. Keep the existing
+/// rip from the edge to the opening, including on a translated copy (#40049).
+#[test]
+fn a_drill_on_an_off_tangent_round_keeps_the_rip() {
+    for (outer, inner) in ROUNDED_L {
+        let volumes = [false, true].map(|moved| {
+            let mut s = drilled_l(outer, inner, false);
+            if moved {
+                run(&mut s, "solid.move", json!({"bodies": ["S"], "translate": [80, -55, 12]}));
+            }
+            run(&mut s, "sheet.recognize", json!({"body": "S", "rule": "T"}));
+            let m = run(&mut s, "inspect.measure", json!({}));
+            assert_eq!(m["body_count"], 1);
+            assert_eq!(m["bodies"][0]["closed"].as_bool(), Some(true));
+            assert_eq!(m["bodies"][0]["kernel"]["shells"], 1);
+            let pattern = flat(&mut s);
+            assert_eq!(pattern["outline"].as_array().map(Vec::len), Some(1));
+            assert_eq!(pattern["cutouts"].as_array().map(Vec::len), Some(0));
+            // The opening joins the perimeter halfway down the 100 mm extrusion.
+            let rim = pattern["outline"][0].as_array().expect("flat outline");
+            let y = |p: &Value| p[1].as_f64().expect("ordinate");
+            let bottom = rim.iter().map(y).fold(f64::INFINITY, f64::min);
+            assert!(rim.iter().any(|p| (y(p) - bottom - 50.0).abs() <= 3.0));
+            m["total"]["volume_mm3"].as_f64().expect("folded volume")
+        });
+        assert!((volumes[0] - volumes[1]).abs() < 1e-6, "{outer:?}: {volumes:?}");
+    }
+}
+
+/// #42998: a drill on a tangent seam belongs to the wall as drawn, even
+/// when the other bend moves that wall. The 3-4-5 points give exact tangency.
+#[test]
+fn a_seam_drill_keeps_its_place_when_a_round_moves_the_wall() {
+    let exact = ([39.8, 5.4], [38.6, 6.3]);
+    let nine = ([38.545_941_546, 3.954_058_454], [37.485_281_374, 5.014_718_626]);
+    for ((outer, inner), with_return, moved) in [
+        (exact, false, false),
+        (exact, false, true),
+        (exact, true, false),
+        (nine, false, false),
+        (ROUNDED_L[0], true, false),
+        (ROUNDED_L[1], true, false),
+    ] {
+        let mut s = drilled_l(outer, inner, with_return);
+        if moved {
+            run(&mut s, "solid.move", json!({"bodies": ["S"], "translate": [80, -55, 12]}));
+        }
+        run(&mut s, "sheet.recognize", json!({"body": "S", "rule": "T"}));
+        let pattern = flat(&mut s);
+        assert_eq!(pattern["outline"].as_array().map(Vec::len), Some(1));
+        assert_eq!(pattern["cutouts"].as_array().map(Vec::len), Some(1));
+        let circles = flat_circles(&mut s);
+        let &[(radius, center)] = circles.as_slice() else { panic!("expected a circle at {outer:?}, return {with_return}, moved {moved}") };
+        assert!((radius - 3.0).abs() < 1e-7);
+        let ends = pattern["outline"][0].as_array().expect("flat outline");
+        let offset = |i: usize| ends.iter().map(|p| (p[i].as_f64().expect("coordinate") - center[i]).abs()).fold(f64::INFINITY, f64::min);
+        // To the nearer end, 29 mm of flat or a 30 mm return and a
+        // quarter circle on the middle surface at radius 12 + 1.5 / 2.
+        let distance = if with_return { 30.0 + FRAC_PI_2 * 12.75 } else { 29.0 };
+        assert!((offset(0) - distance).abs() < 1e-7 && (offset(1) - 50.0).abs() < 1e-7, "{outer:?}: {center:?}");
+    }
+}
+
+#[test]
+fn a_roll_seam_drill_follows_its_panel_through_a_fold_and_an_edit() {
+    // The fold replaces a strip at K = 0.44 with an annular sector at mid-thickness.
+    // This change in volume is independent of the drills and of which side stays.
+    for fixed in [-27, -8] {
+        let mut s = drilled_roll(2.0, "2 mm", 2, 5, &[45, 15]);
+        let before = volume(&mut s);
+        let bent = |angle: f64| before + 60.0 * 2.0 * (0.5 - 0.44) * 2.0 * angle.to_radians();
+        run(&mut s, "sheet.recognize", json!({"body": "P"}));
+        run(&mut s, "sheet.fold", json!({"name": "Folded", "points": [[-15, 22, 0], [-15, 22, 60]], "fixed": [fixed, 22, 12], "angle": "45 deg"}));
+        assert!((volume(&mut s) - bent(45.0)).abs() < 1e-6);
+        let saved = s.doc.to_json();
+        let mut again = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap_or_else(|e| panic!("{e}")));
+        run(&mut again, "timeline.edit", json!({"feature": "Folded", "set": {"angle": "60 deg"}}));
+        assert!((volume(&mut again) - bent(60.0)).abs() < 1e-6);
+        run(&mut again, "sheet.unfold", json!({}));
+        assert_eq!(flat_circles(&mut again).len(), 2);
+        assert!((volume(&mut again) - 2.0 * (60.0 * (30.0 + 21.0 * PI) - 50.0 * PI)).abs() < 1e-6);
+        run(&mut again, "sheet.refold", json!({}));
+        assert!((volume(&mut again) - bent(60.0)).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn a_roll_seam_drill_must_clear_the_bend_zone() {
+    let mut s = drilled_roll(2.0, "2 mm", -2, 3, &[30]);
+    run(&mut s, "sheet.recognize", json!({"body": "P"}));
+    let before = volume(&mut s);
+    let fold = |x: f64| json!({"points": [[x, 22, 0], [x, 22, 60]], "position": "end", "fixed": [-27, 22, 12], "angle": "45 deg"});
+    // Across the circle and just touching it, even though its arc starts clear.
+    for x in [-2.0, -5.0] {
+        let e = s.execute("sheet.fold", &fold(x)).unwrap_err().to_string();
+        assert!(e.contains("drilled hole"), "{e}");
+        assert!((volume(&mut s) - before).abs() < 1e-6);
+    }
+    run(&mut s, "sheet.fold", fold(-5.1));
+    assert_eq!(flat_circles(&mut s).len(), 1);
+}
+
+#[test]
+fn a_roll_seam_drill_accepts_rounded_thickness_but_not_a_change_of_gauge() {
+    let mut s = drilled_roll(2.0 / 3.0, "2/3 mm", 0, 3, &[30]);
+    let before = volume(&mut s);
+    run(&mut s, "sheet.recognize", json!({"body": "P"}));
+    assert!((volume(&mut s) - before).abs() < 1e-6);
+    assert_eq!(flat_circles(&mut s).len(), 1);
+    let mut changed = drilled_roll(2.0, "1.5 mm", 0, 3, &[30]);
+    let v = run(&mut changed, "sheet.recognize", json!({"body": "P"}));
+    assert!(v["warning"].as_str().is_some_and(|w| w.contains("1.500 mm")));
+    assert!(flat_circles(&mut changed).is_empty());
+}
+
+#[test]
+fn a_roll_seam_drill_cannot_nick_the_hem_behind_the_strip() {
+    let mut s = drilled_roll(2.0, "2 mm", 2, 5, &[30]);
+    let mut plain = drilled_roll(2.0, "2 mm", 2, 5, &[]);
+    let removed = volume(&mut plain) - volume(&mut s);
+    let hem = |gap: f64| json!({"edges": [[-30, 22, 30]], "length": 30, "gap": gap});
+    run(&mut s, "sheet.recognize", json!({"body": "P"}));
+    let before = volume(&mut s);
+    let e = s.execute("sheet.hem", &hem(0.1)).unwrap_err().to_string();
+    assert!(e.contains("drilled hole"), "{e}");
+    assert!((volume(&mut s) - before).abs() < 1e-6);
+    run(&mut plain, "sheet.recognize", json!({"body": "P"}));
+    for sheet in [&mut s, &mut plain] {
+        run(sheet, "sheet.hem", hem(2.0));
+    }
+    assert!((volume(&mut plain) - volume(&mut s) - removed).abs() < 1e-6);
+}
+
+#[test]
+fn a_roll_seam_drill_lasts_only_while_its_rim_survives() {
+    // Enlarging in the flat replaces the whole drill. A partial overlap or a
+    // separate cut on the strip leaves the drill's curved-side wall intact.
+    for (x, r) in [(0, 4), (-3, 2), (-8, 1)] {
+        let mut s = drilled_roll(2.0, "2 mm", 0, 3, &[30]);
+        let before = volume(&mut s);
+        run(&mut s, "sheet.recognize", json!({"body": "P"}));
+        run(&mut s, "sheet.unfold", json!({}));
+        let flat_before = volume(&mut s);
+        run(&mut s, "solid.cylinder", json!({"radius": r, "height": 20, "base": [x, 10, 30], "axis": "Y", "operation": "cut"}));
+        let after = volume(&mut s);
+        assert!(after < flat_before);
+        run(&mut s, "sheet.refold", json!({}));
+        let want = if x == 0 { after } else { before - (flat_before - after) };
+        assert!((volume(&mut s) - want).abs() < 1e-6);
+    }
+}
+
+/// Two half pipes joined by flats really do close a ring of smooth seams. One seam
+/// still opens by the rule's gap, half on the plane and half on the outer cylinder.
+#[test]
+fn a_closed_ring_of_planes_and_rolls_still_opens() {
+    let mut s = Session::default();
+    rule(&mut s, "R", 2.0, 0.44, 2.0, 2.0);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    for a in [22, 20] {
+        run(&mut s, "sketch.arc.three_point", json!({"start": [0, -a], "through": [a, 0], "end": [0, a]}));
+    }
+    for a in [22, 20] {
+        run(&mut s, "sketch.arc.three_point", json!({"start": [-30, a], "through": [-30 - a, 0], "end": [-30, -a]}));
+    }
+    for y in [22, -22, 20, -20] {
+        run(&mut s, "sketch.line", json!({"points": [[0, y], [-30, y]]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 60, "body_name": "P"}));
+    run(&mut s, "sheet.recognize", json!({"body": "P"}));
+    // The roll develops at its neutral radius, 21 mm. The millimetre removed at 22
+    // therefore takes 21/22 mm off the flat.
+    let width = 60.0 + 42.0 * PI - 1.0 - 21.0 / 22.0;
+    assert!(same_size(flat_size(&mut s), (width, 60.0), 1e-6));
+}
+
 /// Through the commands, as the app runs them: `sheet.recognize` makes the body
 /// its folded sheet, which this channel already is, rolls and all (its corners six thicknesses
 /// inside, past a bend's), so it keeps its volume; and `sheet.flat_pattern` shows its flat, its

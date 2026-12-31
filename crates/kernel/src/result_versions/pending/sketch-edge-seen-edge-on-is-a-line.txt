@@ -1,1 +1,0 @@
-sketch: an edge that lies in a plane square to the sketch is projected as a line, where the rounding of the two planes made it a spline (#6022)
