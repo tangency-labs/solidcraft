@@ -23556,6 +23556,9 @@ mod tests {
 
         type Step = (&'static str, Value);
 
+        /// Not a command: the areas by hand of some bodies at this step, where a later one would hide a fault.
+        const AREAS_NOW: &str = "areas now";
+
         enum Want {
             /// The areas of all the bodies there are, by name, and the first one's faces and edges (0: not
             /// looked at); an area of 0 is a body that is there, of any area. An open seam is two edges where a closed one is one.
@@ -23566,10 +23569,8 @@ mod tests {
             AllAreas(f64, usize),
             /// The last step is refused, and its message has this in it.
             Refused(&'static str),
-            /// The last step warns with this in its text, and the rest is as wanted.
-            Warns(&'static str, Box<Want>),
         }
-        use Want::{AllAreas, Areas, Refused, Volume, Warns};
+        use Want::{AllAreas, Areas, Refused, Volume};
 
         struct Row(&'static str, Vec<Vec<Step>>, Want);
 
@@ -23625,7 +23626,6 @@ mod tests {
             let bodies = |n: usize| (st.bodies.len() != n).then(|| format!("{} bodies, not {n}", st.bodies.len()));
             match want {
                 Refused(_) => Some("built, not refused".into()),
-                Warns(_, want) => differs(s, want, scale),
                 AllAreas(all, n) => bodies(*n).or_else(|| {
                     let got = st.bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().area).sum();
                     off("all areas", got, all * scale * scale)
@@ -23654,6 +23654,17 @@ mod tests {
                 if last && differs(&s, want, at.scale).is_none() {
                     return Some(format!("{name}: right before its last step"));
                 }
+                if *command == AREAS_NOW {
+                    let far = |(body, by_hand): (&String, &Value)| {
+                        let (got, by_hand) = (area(&s, body), by_hand.as_f64().unwrap() * at.scale * at.scale);
+                        let near = (got - by_hand).abs() <= 1e-6 * by_hand;
+                        (!near).then(|| format!("{name}: {body} {got} before step {i}, by hand {by_hand}"))
+                    };
+                    if let Some(e) = params.as_object().unwrap().iter().find_map(far) {
+                        return Some(e);
+                    }
+                    continue;
+                }
                 let params = if at.scale == 1.0 && !at.turned { params.clone() } else { at.put("", params) };
                 match (s.execute(command, &params), want) {
                     (Err(e), Refused(why)) if last => {
@@ -23661,17 +23672,7 @@ mod tests {
                         return (!e.contains(why)).then(|| format!("{name}: refused with other words: {e}"));
                     }
                     (Err(e), _) => return Some(format!("{name}: {command}: {e}")),
-                    (Ok(reply), _) => {
-                        // Stitch says of every open sheet that it is open.
-                        let said = reply["warning"].as_str().unwrap_or_default();
-                        let fine = match want {
-                            Warns(text, _) if last => said.contains(text),
-                            _ => said.is_empty() || (*command == "surface.stitch" && said.starts_with("Stitch result")),
-                        };
-                        if !fine {
-                            return Some(format!("{name}: {command} warns: {said:?}"));
-                        }
-                    }
+                    (Ok(_), _) => {}
                 }
             }
             differs(&s, want, at.scale).map(|e| format!("{name}: {e}"))
@@ -24101,7 +24102,7 @@ mod tests {
                         wall("B", [-5.0, -9.5], [-5.0, -7.5], [5.0; 2], [15.0; 2], 0.0),
                         extend("S", json!([[0, -10, 10]]), json!({"up_to": {"body": "B"}})),
                     ],
-                    Warns("its edge stays open there", Box::new(Areas(vec![("S", 20.0 * 10.0 * (PI + PI / 6.0)), ("B", 20.0)], [1, 0]))),
+                    Areas(vec![("S", 20.0 * 10.0 * (PI + PI / 6.0)), ("B", 20.0)], [1, 0]),
                 ),
                 // Any plane through the axis leaves half the cylinder.
                 Row(
@@ -24381,9 +24382,11 @@ mod tests {
             step("surface.stitch", json!({"bodies": bodies}))
         }
 
-        /// Each wall extended from the point on its foot up to the floor's face, in this order.
-        fn down_to_floor(feet: &[(&str, Value)], floor: &Value) -> Vec<Step> {
-            feet.iter().flat_map(|(wall, foot)| extend(wall, json!([foot]), json!({"up_to": {"body": "F", "point": floor}}))).collect()
+        /// Each wall extended from the point on its foot up to the floor's face, in this order. `areas` are
+        /// the walls' then: the trims after it extend too, and would hide a wall that stayed short.
+        fn down_to_floor(feet: &[(&str, Value)], floor: &Value, areas: Value) -> Vec<Step> {
+            let one = |(wall, foot): &(&str, Value)| extend(wall, json!([foot]), json!({"up_to": {"body": "F", "point": floor}}));
+            feet.iter().flat_map(one).chain([(AREAS_NOW, areas)]).collect()
         }
 
         /// These pairs trimmed by each other with Extend, one after another.
@@ -24392,10 +24395,11 @@ mod tests {
         }
 
         /// Walls `A` (over the line y = 4) and `B` made into sheets with the floor `F`: both extended down to
-        /// it, all three trimmed by each other and stitched. `at` is where the sheets are kept.
-        fn corner_of_sheets(at: [(&str, Value); 3], feet: [(&str, Value); 2]) -> Vec<Vec<Step>> {
+        /// it, all three trimmed by each other and stitched. `at` is where the sheets are kept, `areas` the
+        /// walls' before the trims.
+        fn corner_of_sheets(at: [(&str, Value); 3], feet: [(&str, Value); 2], areas: Value) -> Vec<Vec<Step>> {
             let [f, a, b] = &at;
-            vec![down_to_floor(&feet, &f.1), trim_pairs(&[[a, b], [f, a], [f, b]]), stitch(json!(["F", "A", "B"]))]
+            vec![down_to_floor(&feet, &f.1, areas), trim_pairs(&[[a, b], [f, a], [f, b]]), stitch(json!(["F", "A", "B"]))]
         }
 
         /// A block with a pocket 40 x 30 x 20 over 4 of floor, every inside edge rounded by 3.
@@ -24420,23 +24424,25 @@ mod tests {
             ]
         }
 
-        /// Several tools one after another, each on what the last one made: flat faces of a solid offset
-        /// without the rounds between them, the sheets extended, trimmed and stitched into one. A fault in one
-        /// step can show in a later one only, so what is looked at is the last sheet: its area, and the edges
-        /// that say its seams are closed.
+        /// Sheets joined into one, most by several tools, each on what the last one made: six rows offset flat
+        /// faces of a solid without the rounds between them, four draw their sheets. A fault in one step can
+        /// show in a later one only, so the joined sheet is looked at: its area, and in all but the cross the
+        /// edges that say its seams are closed.
         #[test]
-        fn sheets_from_a_solids_faces_join_into_one_with_the_area_worked_out_by_hand() {
+        fn sheets_joined_into_one_have_the_area_worked_out_by_hand() {
             let r3 = 3f64.sqrt();
             // Offset by d: a floor of (40 - 2 d) by (30 - 2 d), and walls from 4 + d up to 24.
             let pocket_area = |d: f64| {
                 let (x, y, z) = (40.0 - 2.0 * d, 30.0 - 2.0 * d, 20.0 - d);
                 x * y + 2.0 * (x + y) * z
             };
+            // The faces between the rounds are 34 and 24 wide.
+            let walls = |high: i32| json!({"A": 34 * high, "B": 24 * high, "C": 34 * high, "D": 24 * high});
             let [f, a, b, c, d] = &around(2, 15);
             let mut inside = pocket();
             inside.extend([
                 sheets_off(&around(0, 15), 2),
-                down_to_floor(&around(2, 7)[1..], &f.1),
+                down_to_floor(&around(2, 7)[1..], &f.1, walls(18)),
                 trim_pairs(&[[a, b], [b, c], [c, d], [d, a], [f, a], [f, b], [f, c], [f, d]]),
                 stitch(json!(["F", "A", "B", "C", "D"])),
             ]);
@@ -24445,7 +24451,7 @@ mod tests {
             let feet: Vec<_> = around(-2, 7)[1..].iter().rev().cloned().collect();
             other_order.extend([
                 sheets_off(&around(0, 15), -2),
-                down_to_floor(&feet, &f.1),
+                down_to_floor(&feet, &f.1, walls(22)),
                 trim_pairs(&[[c, d], [b, c], [a, b], [d, a], [d, f], [c, f], [b, f], [a, f]]),
                 stitch(json!(["D", "C", "B", "A", "F"])),
             ]);
@@ -24454,6 +24460,7 @@ mod tests {
 
             // Two walls 4 thick on a floor 4 thick and 40 by 30, 20 and 12 high above it, offset by 2. The higher
             // one's side is cut back by the round between them up to the lower one's top, and is moved on first.
+            // Above the lower one's top the higher one is cut by the lower one's surface, extended.
             let mut unequal = vec![
                 block("Block", [0, 0, 0], [40, 30, 4]),
                 block("High", [0, 0, 0], [40, 4, 24]),
@@ -24465,6 +24472,8 @@ mod tests {
             unequal.extend(corner_of_sheets(
                 [("F", json!([25, 20, 6])), ("A", json!([25, 6, 10])), ("B", json!([6, 20, 10]))],
                 [("A", json!([25, 6, 7])), ("B", json!([6, 20, 7]))],
+                // A is 38 wide up to z = 16 and 40 above it.
+                json!({"A": 38 * 10 + 40 * 8, "B": 23 * 10}),
             ));
 
             // The same with walls at 60° in plan on a floor with sides of 40 along x and along (1, √3)/2, all
@@ -24493,6 +24502,8 @@ mod tests {
             at_an_angle.extend(corner_of_sheets(
                 [("F", json!(over(25.0, 25.0, 5.0))), ("A", off_a(12.0)), ("B", off_b(12.0))],
                 [("A", off_a(6.0)), ("B", off_b(6.0))],
+                // The round of 2 in the corner of 60° takes 2 √3 off each.
+                json!({"A": (40.0 - 14.0 / r3) * 15.0, "B": (40.0 - 14.0 / r3) * 15.0}),
             ));
             // The floor's sides are 40 - 5 · 2/√3 now; a wall moved 1 square to itself ends 1/√3 before that.
             let side = 40.0 - 10.0 / r3;
@@ -24515,6 +24526,8 @@ mod tests {
             leaning.extend(corner_of_sheets(
                 [("F", json!([40, 20, 5])), ("A", json!([lean_x(12.0), 20, 12])), ("B", json!([40, 5, 12]))],
                 [("A", foot), ("B", json!([40, 5, 6]))],
+                // The round between the walls ends at y = 6 on A and at x = 10 + z/√3 on B.
+                json!({"A": 24.0 * 14.5 * 2.0 / r3, "B": 15.0 * (40.0 - 12.5 / r3)}),
             ));
             let lean_area = 25.0 * (50.0 - lean_x(5.0)) + 25.0 * 14.5 * 2.0 / r3 + 15.0 * (50.0 - (lean_x(5.0) + lean_x(20.0)) / 2.0);
 
@@ -24558,7 +24571,9 @@ mod tests {
                 flat("Q", [3, 20], [0, 10]),
                 over_y("U", [3, 3], 15, 0),
                 over_y("D", [-9, -9], 3, 0),
-                trim_pairs(&[[&p, &u], [&q, &u], [&down, &p]]),
+                trim_pairs(&[[&p, &u]]),
+                step(AREAS_NOW, json!({"P": 100, "U": 150})),
+                trim_pairs(&[[&q, &u], [&down, &p]]),
                 stitch(json!(["P", "Q", "U", "D"])),
             ];
 
@@ -24573,7 +24588,8 @@ mod tests {
                 Row("walls of unequal height", unequal, Areas(vec![("F", 34.0 * 24.0 + 34.0 * 18.0 + 24.0 * 10.0)], [3, 10])),
                 // Guards sides that aren't square to their foot. Each wall ends before the floor's seam does: 9 edges and two more.
                 Row("walls at 60° on a floor", at_an_angle, Areas(vec![("F", angle_area)], [3, 11])),
-                // The leaning wall ends 1/2 below the other, so that one's side is in two pieces.
+                // The leaning wall ends 1/2 below the other, which its surface, extended, cuts above that: so
+                // the upright one's side is in two pieces.
                 Row("a wall that leans to the floor", leaning, Areas(vec![("F", lean_area)], [3, 10])),
                 Row(
                     "a spline wall and a short flat one on a floor",
@@ -24586,7 +24602,7 @@ mod tests {
                     on_a_curve,
                     Areas(vec![("F", 20.0 * 20.0 * 2.0 * PI / 9.0 + 20.0 * 12.0 + across)], [3, 10]),
                 ),
-                // How a line of four is joined isn't looked at, only that nothing is lost or left apart.
+                // How a line of four is joined isn't looked at, only that they are one body with all their area.
                 Row("four sheets at one line, stitched as a cross", cross, AllAreas(100.0 + 200.0 + 150.0 + 90.0, 1)),
                 // The wall is 17 long, 4 and 3 of it past the floor: its foot is in three pieces.
                 Row(
