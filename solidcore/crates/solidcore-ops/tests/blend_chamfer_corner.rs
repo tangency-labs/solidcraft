@@ -5832,3 +5832,186 @@ fn rounds_over_two_foot_chamfers_and_up_a_rising_arm_in_one_pick_are_both_filled
     let added = b.volume(1e-12).unwrap() - before;
     assert!((added - want).abs() < 1e-6, "{added} vs {want}");
 }
+
+/// A block 110 x 40 x 20 whose top falls away by `fall` a length behind y = 10, right of x = 78,
+/// and a slanted plane that ends that slope, through its triangle's side at x = 78 and
+/// (51, 45, 20). The slope's top and back edges are rounded to `foot`, or left sharp at 0.
+fn slope_with_a_slanted_end(fall: f64, foot: f64) -> Body {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    let low = |y: f64| 20.0 - fall * (y - 10.0);
+    let corners = [[10.0, 20.0], [45.0, low(45.0)], [45.0, 20.0]];
+    let triangle: Vec<Curve> = (0..3)
+        .map(|i| {
+            let ([y0, z0], [y1, z1]) = (corners[i], corners[(i + 1) % 3]);
+            Curve::Line {
+                start: [78.0, y0, z0],
+                end: [78.0, y1, z1],
+            }
+        })
+        .collect();
+    let along = [1.0, 0.0, 0.0];
+    let above = extrude(&triangle, along, 40.0, 0.0, DraftCorner::default(), true).unwrap();
+    let end = loft_to_point(&triangle, [51.0, 45.0, 20.0]).unwrap();
+    let mut part = make_box([0.0; 3], [110.0, 40.0, 20.0]).unwrap();
+    for tool in [above, end] {
+        part = boolean(part, tool, BooleanOp::Subtract).unwrap().unwrap();
+    }
+    if foot > 0.0 {
+        let rim = [[95.0, 10.0, 20.0], [95.0, 40.0, low(40.0)]].map(|p| edge_at(&part, p));
+        blend(&part, Blend::Round, &rim, &[foot], &[], Corners::Filled).unwrap();
+    }
+    part
+}
+
+/// What equal chamfers of `d` along the slanted plane's edges with the top and with the back take
+/// off [`slope_with_a_slanted_end`], without the kernel: what lies past either chamfer's plane,
+/// under the top and the slanted plane, and above the rounded slope run on along x. That is the
+/// chamfers' wedge down to the slope's plane, and what lies of it in the corners the rounds took
+/// off the slope.
+///
+/// With `n` and `m` the unit normals of an edge's faces and `p` on the edge, the chamfer's plane
+/// is square to `n + m` and `d |n x m|` below `p` along it. At one y every bound is a line in x, so
+/// that integral is exact; the one over y is Gauss's rule of three points in `s`, `y = 40 - s^2`,
+/// in which the back round's upright end is smooth.
+fn chamfers_beside_a_rounded_slope(fall: f64, foot: f64, d: f64) -> f64 {
+    let at = Point3::new(78.0, 10.0, 20.0);
+    let n = (Point3::new(78.0, 45.0, 20.0 - 35.0 * fall) - at)
+        .cross(Point3::new(51.0, 45.0, 20.0) - at)
+        .unitize()
+        .unwrap();
+    assert!(n.z > 0.0);
+    // a plane's height over (x, y) as a line in x: its slope, and its height at x = 0
+    let height = |normal: Point3, p: Point3, below: f64, y: f64| {
+        let at_zero = p.z + (normal.x * p.x - normal.y * (y - p.y) - below) / normal.z;
+        (-normal.x / normal.z, at_zero)
+    };
+    let edges = [
+        (Point3::new(0.0, 0.0, 1.0), at),
+        (
+            Point3::new(0.0, 1.0, 0.0),
+            Point3::new(78.0, 40.0, 20.0 - 30.0 * fall),
+        ),
+    ];
+    // the rounded slope: each round's centre, and where its arc meets the slope
+    let slant = (1.0 + fall * fall).sqrt();
+    let half = (slant - 1.0) / fall; // the tangent of half the slope's angle
+    let top = [10.0 - foot * half, 20.0 - foot];
+    let back = 40.0 - foot;
+    let back = [back, 20.0 - fall * (back - 10.0) - foot * slant];
+    let on_slope = foot * fall / slant;
+    let slope = |y: f64| {
+        let arc = |[cy, cz]: [f64; 2]| cz + (foot * foot - (y - cy) * (y - cy)).max(0.0).sqrt();
+        if y <= top[0] {
+            20.0
+        } else if y < top[0] + on_slope {
+            arc(top)
+        } else if y > back[0] + on_slope {
+            arc(back)
+        } else {
+            20.0 - fall * (y - 10.0)
+        }
+    };
+    let across = |y: f64| {
+        let over = [(0.0, 20.0), height(n, at, 0.0, y)];
+        let under = edges.map(|(m, p)| height(n + m, p, d * n.cross(m).length(), y));
+        let floor = slope(y);
+        let value = |x: f64| {
+            let [o, u] = [over, under].map(|two| {
+                two.iter()
+                    .map(|(a, b)| a * x + b)
+                    .fold(f64::INFINITY, f64::min)
+            });
+            (o - u.max(floor)).max(0.0)
+        };
+        let lines = [over[0], over[1], under[0], under[1], (0.0, floor)];
+        let mut stops = vec![0.0, 110.0];
+        for (i, a) in lines.iter().enumerate() {
+            for b in &lines[..i] {
+                let x = (b.1 - a.1) / (a.0 - b.0);
+                if x > 0.0 && x < 110.0 {
+                    stops.push(x);
+                }
+            }
+        }
+        stops.sort_by(f64::total_cmp);
+        stops
+            .windows(2)
+            .map(|s| (value(s[0]) + value(s[1])) / 2.0 * (s[1] - s[0]))
+            .sum::<f64>()
+    };
+    let steps = 6000_u32;
+    let step = (40.0 - top[0]).sqrt() / f64::from(steps);
+    let aside = 0.6_f64.sqrt() * step / 2.0;
+    (0..steps)
+        .map(|i| {
+            let s = (f64::from(i) + 0.5) * step;
+            let f = |s: f64| 2.0 * s * across(40.0 - s * s);
+            step * (5.0 * f(s - aside) + 8.0 * f(s) + 5.0 * f(s + aside)) / 18.0
+        })
+        .sum()
+}
+
+/// (tangency-labs/solidcraft#45272) A slanted face's two edges, on the top and on the back,
+/// chamfered where they run into a slope whose own edges are rounded already. Each chamfer ends on
+/// that round and then on the slope the round runs smoothly into. It was ended on the round's
+/// cylinder alone, run on under the slope: most sizes took off a wrong amount, up to 6.5 percent
+/// out and another one where the part was turned, and many had a second shell. A slope with sharp
+/// edges is the check beside it.
+///
+/// The faces are the block's six, the slope, the slanted face, the two chamfers and the slope's
+/// two rounds: both chamfers' ends lie on the slope and its rounds, and add none.
+#[test]
+fn chamfers_of_a_slanted_end_take_the_corner_a_rounded_slope_left() {
+    use solidcore_ops::affine::{apply_point, rotation};
+
+    all_fixes();
+    let map = rotation([1.0, 2.0, 3.0], [1.0, 2.0, 3.0], 0.6).unwrap();
+    let mut wrong = Vec::new();
+    for (fall, foot, sizes) in [
+        (0.15, 1.0, vec![0.3, 0.7, 1.3, 2.0]),
+        (0.2, 0.5, vec![0.3, 0.7, 1.3, 2.0]),
+        (0.3, 1.0, vec![0.3, 1.0, 2.0]),
+        (0.4, 0.5, vec![0.3, 1.3, 2.0]),
+        (0.58, 1.0, vec![0.3, 1.3, 2.0]),
+        (0.15, 0.0, vec![0.3]),
+        (0.4, 0.0, vec![1.3]),
+    ] {
+        let lying = slope_with_a_slanted_end(fall, foot);
+        let picks = [
+            [78.0 - 6.0 * 27.0 / 35.0, 16.0, 20.0],
+            [75.0, 40.0, 20.0 - 30.0 * fall + 35.0 * fall / 9.0],
+        ];
+        let turned = lying.copy().unwrap();
+        turned.transform(&map).unwrap();
+        let turned_picks = picks.map(|p| apply_point(&map, p));
+        let faces = if foot > 0.0 { 12 } else { 10 };
+        for d in sizes {
+            let want = chamfers_beside_a_rounded_slope(fall, foot, d);
+            for (part, picks, how) in [(&lying, picks, "lying"), (&turned, turned_picks, "turned")]
+            {
+                let what = format!("fall {fall}, foot {foot}, chamfer {d}, {how}");
+                let b = part.copy().unwrap();
+                let picked = picks.map(|p| edge_at(&b, p));
+                if let Err(e) = blend(&b, Blend::Chamfer, &picked, &[d], &[], Corners::Filled) {
+                    wrong.push(format!("{what}: {e:?}"));
+                    continue;
+                }
+                let taken = part.volume(1e-12).unwrap() - b.volume(1e-12).unwrap();
+                let (_, brep) = kernel_copy(&b);
+                let (made, shells) = (brep.face_list().len(), brep.shells().len());
+                let valid = b.check(CheckLevel::All).unwrap().is_valid();
+                if (taken - want).abs() > 1e-5 * want
+                    || made != faces
+                    || shells != 1
+                    || !valid
+                {
+                    wrong.push(format!(
+                        "{what}: {taken:.6} for {want:.6}, {made} faces for {faces}, \
+                         {shells} shells, valid {valid}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+}
