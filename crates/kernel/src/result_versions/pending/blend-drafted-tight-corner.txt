@@ -1,0 +1,1 @@
+blend: a top round larger than a tangent upright round builds across drafted walls, on the exact leaning cylinder; square corners keep their patch (#42253)

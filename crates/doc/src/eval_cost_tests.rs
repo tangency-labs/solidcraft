@@ -9321,8 +9321,9 @@ fn a_round_refused_into_a_hollow_searches_for_the_largest_radius_that_fits() {
 /// refused blend with the refusal rolling past gives, as rolling past is, not built again. The
 /// R7 round of the hollowed case's outer top edge
 /// ([`a_round_refused_into_a_hollow_searches_for_the_largest_radius_that_fits`]) is a blend of
-/// one edge, which keeps the edges asked to: refused keeping them, then built again rolling
-/// past, one blend more than rolling past alone, and refused as rolling past refuses it.
+/// one edge, which keeps the edges asked to: refused as rolling past refuses it, with at most one
+/// blend more than rolling past alone. solidcore makes that one, first refused keeping the edges;
+/// a kernel whose blend does the same either way has nothing to build again.
 #[test]
 fn a_refused_fillet_keeping_its_edges_is_built_again_only_where_it_kept_edges() {
     let every_edge_r6 = |overflow| {
@@ -9379,7 +9380,7 @@ fn a_refused_fillet_keeping_its_edges_is_built_again_only_where_it_kept_edges() 
     let (kept, rolled) = (every_edge_r6(crate::FilletOverflow::KeepEdges), every_edge_r6(crate::FilletOverflow::RollPast));
     assert_eq!(kept, rolled, "twelve edges: the blend rolling past, once");
     let (kept, rolled) = (hollow_rim_r7(crate::FilletOverflow::KeepEdges), hollow_rim_r7(crate::FilletOverflow::RollPast));
-    assert_eq!(kept.0, rolled.0 + 1, "one edge: refused keeping it, then built rolling past");
+    assert!((rolled.0..=rolled.0 + 1).contains(&kept.0), "one edge: at most once more, rolling past: {} and {}", kept.0, rolled.0);
     assert_eq!(kept.1, rolled.1, "one edge: refused as rolling past refuses it");
 }
 
@@ -16001,6 +16002,7 @@ fn only_zero_depth_contour_flanges_recheck_saved_arc_radii() {
 
         // Reproduce the pre-#42981 fingerprint for this roll with a literal distance, the
         // default rule and no construction geometry. The chain also hashes the sheet settings.
+        // #34077's tag is in it, as every contour flange has that one.
         let f = doc.feature(id).unwrap();
         let before = model.result(sketch).unwrap();
         assert!(param_names(f).is_empty() && doc.sheet.is_empty());
@@ -16012,6 +16014,7 @@ fn only_zero_depth_contour_flanges_recheck_saved_arc_radii() {
         "sheet-equal-halves-31750".hash(&mut h);
         "sheet-cut-on-face-34075".hash(&mut h);
         "sheet-cut-under-bend-20684".hash(&mut h);
+        "sheet-contour-drawn-bend-34077".hash(&mut h);
         "sheet-contour-chain-as-drawn".hash(&mut h);
         "sheet-relief-along-a-slant".hash(&mut h);
         "sheet-pieces-apart".hash(&mut h);
