@@ -4796,6 +4796,26 @@ fn cylinder_section(
     Ok(along_line(radical.quadric(), &line).map(|along| (axis, line, along)))
 }
 
+/// Newton's start for a piece of a moved thread flank's edge on a plane ([`EdgeBounds::keep_near`]):
+/// the parameters of the edge's point at the piece's middle, `at`, on the net ([`net::Net::foot`];
+/// `foot` carries them from piece to piece), as [`net::section_quadric_meets`] starts. A flank winds
+/// several turns and meets the plane on each: started from the last piece's meeting, the pieces
+/// after one that found another turn's stayed on that one, the bound was of a meeting far away, and
+/// which it was depended on the order of the pieces.
+///
+/// # Errors
+///
+/// A cancel.
+fn start_at_foot(
+    net: &net::Net,
+    at: Dv,
+    foot: &std::cell::Cell<Option<[f64; 2]>>,
+) -> Result<Option<[f64; 3]>> {
+    let at = Vec3::new(at.x.v.mid(), at.y.v.mid(), at.z.v.mid());
+    foot.set(net.foot(at, foot.get())?);
+    Ok(foot.get().map(|[u, v]| [u, v, 0.0]))
+}
+
 /// The certified upper bound of the reach over a piece where a plane `(o, ν)` and a bare
 /// net meet in the edge's normal sections ([`local_extension_reach`]): the plane's trace
 /// `x0(s) + τ u(s)` there meets the net (or its extension) at a `τ` proved for every section
@@ -7292,9 +7312,13 @@ pub fn local_extension_reach_across(
                 }
                 (&Exact::Plane(plane), Exact::Net(n)) | (Exact::Net(n), &Exact::Plane(plane)) => {
                     let guess = std::cell::Cell::new(None);
+                    let foot = std::cell::Cell::new(None);
                     let followed = n.is_closed() || !not_followed.contains(&e);
                     let farthest = farthest(n);
                     let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
+                        if near {
+                            guess.set(start_at_foot(n, mid.0, &foot)?);
+                        }
                         let found = plane_net_piece(over, mid, dt, plane, n, &guess, followed);
                         near_enough(found, farthest)
                     };
