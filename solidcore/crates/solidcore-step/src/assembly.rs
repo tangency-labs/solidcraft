@@ -708,7 +708,14 @@ impl<'t> Assembly<'t> {
     /// whose producer wrote it the other way round is turned (noted); each vertex then gets its
     /// gap (with margin) as its tolerance, and one too far off refuses the edge, named
     /// `edge #origin`.
+    ///
+    /// Refused where it runs more than once round a closed conic, as in a record
+    /// ([`brep::check_interval`]).
     pub fn add_edge(&mut self, origin: u64, curve: BCurve, interval: [f64; 2], ends: [u32; 2]) -> R<(u32, bool)> {
+        // An end beside a spline's knots and an edge of no length are left to the record's own check.
+        if matches!(curve.natural(), brep::Natural::Periodic) && interval[0] < interval[1] {
+            brep::check_interval(&interval, brep::Natural::Periodic).map_err(|e| format!("edge #{origin}: {e}"))?;
+        }
         // A control polygon that turns back on itself within the tolerance is a wiggle of the
         // file's, taken out before anything is measured on the curve.
         let curve = match crate::topology::unfolded_curve(&curve, self.tol) {
@@ -3026,7 +3033,12 @@ impl<'t> Assembly<'t> {
                             "a face that winds {turns:.1} turns about its axis on a surface that is not a cylinder or a cone"
                         )));
                     }
-                    crate::kernel::form::wound_surface(&label, extent, tol).ok_or_else(|| {
+                    // The form ends where the boundary does to a tenth of the tolerance, as the
+                    // pcurves on it follow their edges ([`wound`]): on one that ends a whole
+                    // tolerance short, the edges past its end lie as far off it, and that is all
+                    // the tolerance they have. (All of it where the form has no quarter left.)
+                    let on_form = |reach: f64| crate::kernel::form::wound_surface(&label, extent, reach);
+                    on_form(wound::LIFT * tol).or_else(|| on_form(tol)).ok_or_else(|| {
                         unsupported(format!(
                             "a face that winds {turns:.1} turns about its axis, past the {} a form takes",
                             crate::kernel::form::MAX_WOUND_QUARTERS / 4

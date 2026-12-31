@@ -26,7 +26,7 @@ use super::sizes::{sizes, sizes_schema};
 use super::surface_boundary::message;
 use super::types::{
     AngleExpr, FeatureCommon, IdOrName, LengthExpr, OperationParam, PlaneParam, Point3, ProfilesParam, RailFitParam, SketchRef, TouchingParam,
-    feature_common, guide_rails_problem, present,
+    edge_rails_problem, feature_common, present,
 };
 use crate::params::{self, MAX_STRING_LIST};
 
@@ -623,7 +623,7 @@ fn up_to_schema(generator: &mut SchemaGenerator) -> Schema {
     });
     let plane = generator.subschema_for::<PlaneParam>();
     json_schema!({
-        "description": "Extend up to this instead of by `distance`: `bounds`, back to the surface's own bounds (natural mode only); `each_other`, two faces extended at each other (`edges` picks exactly two edges, the end edge of each of two faces at a corner they share, such as two law strips off a base's two edges at its corner: each face is continued in its own surface past its edge until it reaches the other's surface, both are cut where they meet and sewn, the joint running from the corner up to the shorter face's top and the taller keeping its part above it; natural, tangent or curvature mode, not law; refused with the reason when they don't meet past their end edges); a face, its surface extended; a whole body, where the surface first runs into any of its faces (natural mode, or an Angle strip (mode `law`), which stops there; where the body is smaller than the extension, the surfaces of the faces it meets first are extended for the cut; where the extension passes a surface body beside its border, the surfaces of the faces it passes; the warning then names the end that stays open past the body, or says that the end could not be checked for it); or a plane.",
+        "description": "Extend up to this instead of by `distance`: `bounds`, each picked edge's face back to its surface's own bounds (natural mode only; on a sheet of several faces each is sewn back to the faces it shared edges with; where its bounds no longer meet theirs, or would lie along an edge it was not sewn to, or where a face is held to the others by a corner alone, one face picked alone is left apart from them, with a warning, and several are refused); `each_other`, two faces extended at each other (`edges` picks exactly two edges, the end edge of each of two faces at a corner they share, such as two Angle strips off a base's two edges at its corner: each face is continued in its own surface past its edge until it reaches the other's surface, both are cut where they meet and sewn, the joint running from the corner up to the shorter face's top and the taller keeping its part above it; natural, tangent or curvature mode, not Angle mode, `law`; refused with the reason when they don't meet past their end edges); a face, its surface extended; a whole body, where the surface first runs into any of its faces (natural mode, or an Angle strip (mode `law`), which stops there; where the body is smaller than the extension, the surfaces of the faces it meets first are extended for the cut; where the extension passes a surface body beside its border, the surfaces of the faces it passes; the warning then names the end that stays open past the body, or says that the end could not be checked for it); or a plane.",
         "anyOf": [{"const": "bounds"}, {"const": "each_other"}, face, whole, plane]
     })
 }
@@ -1014,7 +1014,7 @@ pub struct LoftRails(pub Value);
 impl<'de> Deserialize<'de> for LoftRails {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let v = Value::deserialize(d)?;
-        match guide_rails_problem(&v, None, false) {
+        match edge_rails_problem(&v, None, false) {
             Some(why) => Err(D::Error::custom(why)),
             None => Ok(LoftRails(v)),
         }
@@ -1027,18 +1027,18 @@ impl JsonSchema for LoftRails {
     }
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         let sketch = generator.subschema_for::<SketchRef>();
-        let curves = super::types::rail_curves_schema();
+        let curves = super::types::rail_pieces_schema();
         json_schema!({
-            "description": "Guide rails (the command checks how many a loft takes), each {\"sketch\": the sketch its curves are in, \"curves\": its curve ids in order, 1 to 1000 (one id may be given as text)}. A piece of the rail drawn in another sketch is given as {\"sketch\": <sketch>, \"curve\": <id>}; the pieces must meet end to end. Both ends g0.",
+            "description": "Guide rails (the command checks how many a loft takes), each {\"sketch\": the sketch its curves are in, \"curves\": its curve ids in order, 1 to 1000 (one id may be given as text)}. A piece of the rail drawn in another sketch is given as {\"sketch\": <sketch>, \"curve\": <id>}; the pieces must meet end to end. A piece on a body is {\"edge\": [x, y, z], \"body\"?: <name>}: the edge comes into a new 3D sketch as a linked curve, so the rail follows it; a rail of edges alone needs no sketch. Both ends g0.",
             "type": "array",
             "minItems": 1,
             "items": {
                 "type": "object",
                 "properties": {
-                    "sketch": sketch,
+                    "sketch": {"anyOf": [sketch, {"type": "null"}]},
                     "curves": curves
                 },
-                "required": ["sketch", "curves"],
+                "required": ["curves"],
                 "additionalProperties": false
             }
         })
@@ -1348,13 +1348,16 @@ fn loft_centerline<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::
     let Some(line) = v.as_object() else {
         return Err(D::Error::custom(whole("`centerline` must be one chain of curves: {sketch, curves: [ids]}")));
     };
-    if line.get("sketch").is_none_or(Value::is_null) {
+    let edges = crate::cmd::centerline_of_edges(&v).map_err(|why| D::Error::custom(whole(why)))?;
+    if !edges && line.get("sketch").is_none_or(Value::is_null) {
         return Err(D::Error::custom(whole("the centerline needs the `sketch` its curves are in")));
     }
-    if crate::cmd::sketch_key(line.get("sketch")).is_none() {
+    if line.get("sketch").is_some_and(|v| !v.is_null()) && crate::cmd::sketch_key(line.get("sketch")).is_none() {
         return Err(D::Error::custom(whole("`centerline.sketch` must be a sketch id or name")));
     }
-    crate::cmd::loft_centerline_curves("solid.loft", &v).map_err(|e| D::Error::custom(whole(message(e))))?;
+    if !edges {
+        crate::cmd::loft_centerline_curves("solid.loft", &v).map_err(|e| D::Error::custom(whole(message(e))))?;
+    }
     if let Some(key) = line.keys().find(|k| !matches!(k.as_str(), "sketch" | "curves")) {
         let key = truncate(key, 64);
         return Err(D::Error::custom(whole(format!("unknown key `{key}` in `centerline`"))));
@@ -1364,14 +1367,15 @@ fn loft_centerline<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::
 
 fn loft_centerline_schema(generator: &mut SchemaGenerator) -> Schema {
     let sketch = generator.subschema_for::<SketchRef>();
+    let edge = super::types::rail_edge_schema();
     json_schema!({
-        "description": "One chain of lines and tangent arcs meeting the section planes in order. The sections stay square to the chain. Omit for rails, an apex or sections with holes.",
+        "description": "One chain of lines and tangent arcs meeting the section planes in order. The sections stay square to the chain. Its curves are all of one sketch, or all edges of a body, which come into a new 3D sketch as linked curves and need no `sketch`. Omit for rails, an apex or sections with holes.",
         "type": ["object", "null"],
         "properties": {
-            "sketch": sketch,
-            "curves": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 1000}]}
+            "sketch": {"anyOf": [sketch, {"type": "null"}]},
+            "curves": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"anyOf": [{"type": "string"}, edge]}, "minItems": 1, "maxItems": 1000}]}
         },
-        "required": ["sketch", "curves"],
+        "required": ["curves"],
         "additionalProperties": false
     })
 }
