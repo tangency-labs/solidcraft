@@ -1,7 +1,6 @@
 {
   "eu": {
     "navbar.custom.show_tip": "Nabigazio-barra ikuspegian erakusten du. Desaktibatuta: barra ezkutatuta dago.",
-    "prefs.browser_arrow_keys_tip": "Nabigatzaileko errenkada batean klik egin ondoren, Gora eta Behera hautapena mugitzen dute, Ezkerra eta Eskuina tolesten edo zabaltzen dute, eta geziek ez dute ikuspegia biratzen. Desaktibatuta: geziek beti biratzen dute ikuspegia.",
     "prefs.design_tools.ghost_tip": "Eragin junturak tresnak mugitutako piezak non zeuden erakusten du mamu gisa. Honek Erakutsi mamua aukera finkatzen du.",
     "prefs.dimension_rim_tip": "Gaiaren halo-koloreko ertz bat marrazten du kota-lerroen, haien geziten eta erabat murriztutako bozeto-lerroen azpian, argiztatutako aurpegi batean irakurgarri egon daitezen. Desaktibatuta: ertzik gabe marrazten dira.",
     "prefs.extrude_view_isometric_tip": "Estruitu tresnak ikuspegia isometrikora biratzen du irekitzen den bakoitzean, sakonera ikus dadin. Desaktibatuta: ikuspegia dagoen bezala geratzen da.",
@@ -14,7 +13,6 @@
     "prefs.plugin_effect_tip": "Plugin-efektu hau aktibatuta dago. Desaktibatuta: efektua gelditzen da; plugina instalatuta geratzen da, eta Pluginak atalean duen txartelak efektua berriro aktibatzen du.",
     "prefs.plugins_advanced_limits_tip": "Plugin guztiei aplikatzen zaizkien erregai- eta memoria-mugak erakusten ditu. Desaktibatuta: tolestuta geratzen dira.",
     "prefs.privacy.share_tip": "SolidCraft nola erabiltzen den adierazten duten zenbaketa anonimoak bidaltzen ditu, egunean behin. Azpiko oharrak bidaltzen dena zerrendatzen du. Desaktibatuta: ez da ezer bidaltzen.",
-    "prefs.quick_menu_after_selection_tip": "Menu azkarra bere kasa irekitzen da, ikuspegian egindako klik batek komando batek erabil dezakeen zerbait hautatu eta gutxira. Desaktibatuta: klik batek hautatu baino ez du egiten.",
     "prefs.reopen_designs_tip": "SolidCraft azkenekoz itxi zenean irekita zeuden diseinuekin hasten da. Desaktibatuta: bakar bat ere ez da berrireki.",
     "prefs.sketch.prefer_free_points_tip": "Bozeto-puntu batzuk elkarren gainean daudenean, klik batek oraindik mugi daitekeen bat hartzen du. Desaktibatuta: lehenengo marraztutakoa hartzen du.",
     "prefs.sketch_construction_lines_tip": "Sortu bozetoak eraikuntza-lerroen tresna-familia osoa erakusten du. Desaktibatuta: lehenagoko menu laburragoa.",

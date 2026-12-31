@@ -1,0 +1,42 @@
+{
+  "en": {
+    "ui.drawing_gdt.tolerance_text": "Text beside",
+    "ui.drawing_gdt.tolerance_text_hint": "Example: TBD",
+    "ui.drawing_gdt.why_tolerance_text": "Up to 24 capital letters, digits, spaces and . , - / ( ) *, starting with a letter, a bracket or *."
+  },
+  "ar": {
+    "ui.drawing_gdt.tolerance_text": "نص بجانبه",
+    "ui.drawing_gdt.tolerance_text_hint": "مثال: TBD",
+    "ui.drawing_gdt.why_tolerance_text": "حتى 24 من الحروف اللاتينية الكبيرة والأرقام والمسافات و . , - / ( ) *، ويبدأ بحرف أو قوس أو *."
+  },
+  "de": {
+    "ui.drawing_gdt.tolerance_text": "Text daneben",
+    "ui.drawing_gdt.tolerance_text_hint": "Beispiel: TBD",
+    "ui.drawing_gdt.why_tolerance_text": "Bis zu 24 Großbuchstaben A bis Z, Ziffern, Leerzeichen und . , - / ( ) *, beginnend mit einem Buchstaben, einer Klammer oder *."
+  },
+  "he": {
+    "ui.drawing_gdt.tolerance_text": "טקסט לצד המספר",
+    "ui.drawing_gdt.tolerance_text_hint": "לדוגמה: TBD",
+    "ui.drawing_gdt.why_tolerance_text": "עד 24 אותיות לטיניות גדולות, ספרות, רווחים ו- . , - / ( ) *, בתחילה אות, סוגר או *."
+  },
+  "ja": {
+    "ui.drawing_gdt.tolerance_text": "横の文字",
+    "ui.drawing_gdt.tolerance_text_hint": "例: TBD",
+    "ui.drawing_gdt.why_tolerance_text": "英大文字、数字、空白、. , - / ( ) * を24文字まで。先頭は文字、かっこ、または * です。"
+  },
+  "ko": {
+    "ui.drawing_gdt.tolerance_text": "옆 텍스트",
+    "ui.drawing_gdt.tolerance_text_hint": "예: TBD",
+    "ui.drawing_gdt.why_tolerance_text": "영문 대문자, 숫자, 공백, . , - / ( ) *를 24자까지 쓸 수 있으며 문자, 괄호 또는 *로 시작해야 합니다."
+  },
+  "vi": {
+    "ui.drawing_gdt.tolerance_text": "Chữ bên cạnh",
+    "ui.drawing_gdt.tolerance_text_hint": "Ví dụ: TBD",
+    "ui.drawing_gdt.why_tolerance_text": "Tối đa 24 chữ cái in hoa A đến Z, chữ số, dấu cách và . , - / ( ) *, bắt đầu bằng chữ cái, dấu ngoặc hoặc *."
+  },
+  "zh": {
+    "ui.drawing_gdt.tolerance_text": "旁注文字",
+    "ui.drawing_gdt.tolerance_text_hint": "例如：TBD",
+    "ui.drawing_gdt.why_tolerance_text": "最多 24 个大写字母、数字、空格和 . , - / ( ) *，以字母、括号或 * 开头。"
+  }
+}
