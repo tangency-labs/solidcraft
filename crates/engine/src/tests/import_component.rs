@@ -4209,7 +4209,8 @@ fn packed_files(dir: &std::path::Path, text: &[u8]) -> Vec<String> {
         ("part.stepZ", zipped(&[("notes/", b""), ("notes/readme.txt", b"about the part"), ("part.p21", text)])),
         ("part.step.gz", gzipped(text)),
         ("part.stp.gz", zip.clone()),
-        ("part.stp", zip),
+        ("part.stp", zip.clone()),
+        ("part.stpA", zip),
         ("part.stpz", text.to_vec()),
     ];
     let write = |(at, (name, bytes)): (usize, (&str, Vec<u8>))| {

@@ -478,6 +478,19 @@ mod tests {
         }
     }
 
+    /// A long way of names that is no circle ends too: at the 64th name, not at the 65th.
+    #[test]
+    fn a_link_is_followed_through_64_names_at_most() {
+        for (names, found) in [(64, true), (65, false)] {
+            let mut anchors: String = (1..names).map(|n| format!("<n{n}>=<#n{}>;\n", n + 1)).collect();
+            anchors.push_str(&format!("<n{names}>=#1;\n"));
+            let part = file(&format!("ANCHOR;\n{anchors}ENDSEC;\n"), "#1=PIN();\n");
+            let (_, warnings, _) = read("#2=<part.stp#n1>;\n", &[("top/part.stp", &part)]);
+            assert_eq!(warnings.is_empty(), found, "{names}: {warnings:?}");
+            assert!(found || warnings[0].contains("through too many files"), "{warnings:?}");
+        }
+    }
+
     #[test]
     fn a_file_without_links_is_handed_on_as_it_is() {
         for text in [file("", "#1=A();\n"), file("ANCHOR;\n<x>=#1;\nENDSEC;\n", "#1=A();\n"), "nothing".into()] {

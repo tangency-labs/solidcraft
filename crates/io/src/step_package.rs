@@ -548,6 +548,20 @@ mod tests {
         assert_eq!(error, Error::SeveralRoots(vec!["a.stp".into(), "b.stp".into()]));
     }
 
+    /// A package may hold more files than an archive of one part, and has a limit of its own. What is
+    /// packed twice is not opened in it either.
+    #[test]
+    fn a_package_has_limits_of_its_own() {
+        let names: Vec<_> = (1..=4096).map(|i| format!("note{i}.txt")).collect();
+        let mut files = vec![("part.stp", STEP)];
+        files.extend(names.iter().map(|name| (name.as_str(), b"".as_slice())));
+        assert_eq!(main_of(&files[..4096], None).unwrap(), "part.stp");
+        assert_eq!(main_of(&files, None).unwrap_err(), Error::Zip(safe_zip::Error::TooManyEntries(4096)));
+        for inner in [gz(STEP), zipped(&[("part.stp", STEP)])] {
+            assert_eq!(main_of(&[("part.stp", &inner)], None).unwrap_err(), Error::Nested);
+        }
+    }
+
     #[test]
     fn a_main_file_that_is_not_there_is_refused_by_name() {
         let two: [(&str, &[u8]); 2] = [("a.stp", STEP), ("b.stp", STEP)];

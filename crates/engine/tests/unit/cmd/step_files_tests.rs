@@ -168,11 +168,27 @@ fn an_archive_of_an_assembly_reads_as_its_folder_does() {
     below.push(("right/part.stp", cube(3.0, "pin")));
     let named: Vec<_> = below.iter().cloned().chain([("stpa.ini", b"[root files]\nNames = \"top/main.stp\"\n".to_vec())]).collect();
     // The main file by the index, or as the one no other file names.
-    let dir = folder("packed", &[("named.stpA", packed(&named)), ("plain.stpA", packed(&below))]);
-    for file in ["named.stpA", "plain.stpA"] {
+    let mut files = vec![("named/main.stpA", packed(&named)), ("plain/main.stpA", packed(&below))];
+    // Loose, only what is below the main file's folder is read, so the right part lies there.
+    files.extend(
+        ["loose/main.stp", "loose/left/part.stp", "loose/right/part.stp"].into_iter().zip(cubes(3.0, false).into_iter().map(|(_, bytes)| bytes)),
+    );
+    let dir = folder("packed", &files);
+    // The design without its own identity: units, components, names, placements and attributes.
+    let made = |s: &Session| {
+        let mut doc: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        for own in ["id", "links"] {
+            doc.as_object_mut().unwrap().remove(own);
+        }
+        doc
+    };
+    let (loose, _) = inserted(&dir.path("loose/main.stp"));
+    assert_eq!(shown(&loose), [(0.0, 8.0), (10.0, 27.0)]);
+    for file in ["named/main.stpA", "plain/main.stpA"] {
         let (s, reply) = inserted(&dir.path(file));
         assert_eq!(shown(&s), [(0.0, 8.0), (10.0, 27.0)], "{file}: {reply}");
         assert!(!warnings(&reply).contains("not followed"), "{file}: {reply}");
+        assert_eq!(made(&s), made(&loose), "{file}");
     }
 }
 
@@ -276,17 +292,19 @@ fn a_packed_export_is_packed() {
     let dir = Folder::new("step-files-export");
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5}));
-    for (file, zipped) in [("part.stpZ", true), ("part.stp.gz", false), ("part.step.gz", false)] {
+    for (file, zipped) in [("part.stpZ", true), ("part.STEPZ", true), ("part.stp.gz", false), ("part.Step.GZ", false)] {
         let path = dir.path(file);
         run(&mut s, "file.export_step", json!({"path": path}));
         let bytes = std::fs::read(&path).unwrap();
         if zipped {
             let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes.as_slice())).unwrap();
             assert_eq!(archive.len(), 1, "{file}");
-            assert_eq!(archive.by_index(0).unwrap().name().unwrap(), "part.stp");
+            assert_eq!(archive.by_index(0).unwrap().name().unwrap(), if file == "part.stpZ" { "part.stp" } else { "part.STEP" });
         } else {
             assert_eq!(bytes[..2], [0x1f, 0x8b], "{file}");
         }
+        run(&mut s, "file.export_step", json!({"path": path}));
+        assert!(std::fs::read(&path).unwrap() == bytes, "{file}: the same bytes each time");
         assert_eq!(inserted(&path).1["warnings"], json!([]), "{file}");
         assert_eq!(shown(&inserted(&path).0).iter().map(|(_, v)| *v).collect::<Vec<_>>(), [1000.0], "{file}");
     }
@@ -295,8 +313,11 @@ fn a_packed_export_is_packed() {
     std::fs::rename(dir.path("plain.stp"), dir.path("renamed.stpZ")).unwrap();
     assert_eq!(shown(&inserted(&dir.path("renamed.stpZ")).0).len(), 1);
     assert!(zip::ZipArchive::new(std::fs::File::open(dir.path("renamed.stpZ")).unwrap()).is_err());
-    // What is not written is refused before a file is made.
-    for file in ["part.stpA", "part.stpxZ", "part.stpx"] {
+    // What is not written is refused before a file is made, and before one that is there is replaced.
+    std::fs::write(dir.path("kept.StpA"), "kept").unwrap();
+    assert!(s.execute("file.export_step", &json!({"path": dir.path("kept.StpA")})).is_err());
+    assert_eq!(std::fs::read(dir.path("kept.StpA")).unwrap(), b"kept");
+    for file in ["part.stpA", "part.stpxZ", "part.stpx", "part.STPXZ"] {
         let refused = s.execute("file.export_step", &json!({"path": dir.path(file)})).unwrap_err().to_string();
         assert!(!dir.0.join(file).exists(), "{file}: {refused}");
     }
