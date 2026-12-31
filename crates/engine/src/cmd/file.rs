@@ -2002,7 +2002,7 @@ fn add_feature_check_warnings(
 /// kept for that file (#38967), and what follows the healed parts (joints, mirrored occurrences)
 /// is placed by the refresh that ends the open. A check that evaluation starts is waited for too, as
 /// [`add_import_check_warnings`] does.
-fn settle_opened_imports(opened: &mut Session, stop: &solidcraft_kernel::Stop) -> bool {
+pub(super) fn settle_opened_imports(opened: &mut Session, stop: &solidcraft_kernel::Stop) -> bool {
     loop {
         let running: Vec<_> = opened.model.running_import_checks().map(|(_, checks)| checks).collect();
         let ended = running.iter().all(|checks| {
@@ -4239,13 +4239,28 @@ fn temp_folder_save_warning(temp: &std::path::Path) -> String {
     )
 }
 
-/// A successful save can exceed the opening limit on disk or when its contents are unpacked.
-fn save_limit_warning(bytes: usize, over_expanded_limit: bool) -> Option<String> {
+/// A successful save can exceed the opening limit in force or the default one, on disk or when its
+/// contents are unpacked.
+fn save_limit_warning(
+    bytes: usize,
+    over_expanded_limit: bool,
+    default: solidcraft_io::limits::FileLimits,
+    over_default_expanded: bool,
+) -> Option<String> {
     let limit = solidcraft_io::limits::max_design_bytes();
     let reason = if bytes > limit {
         format!("Saved, but the design is {} MB, over the {} MB design file limit.", bytes >> 20, limit >> 20)
     } else if over_expanded_limit {
         "Design saved. Reopening it requires a higher file-size limit for its unpacked contents.".to_owned()
+    } else if bytes as u64 > default.design {
+        format!(
+            "Saved, but the design is {}, over the {} default design file limit. A SolidCraft at the default limit needs it raised to open this file.",
+            solidcraft_io::limits::describe(bytes as u64),
+            solidcraft_io::limits::describe(default.design)
+        )
+    } else if over_default_expanded {
+        "Saved, but its unpacked contents are over the default limits. A SolidCraft at the default limit needs them raised to open this file."
+            .to_owned()
     } else {
         return None;
     };
@@ -4459,9 +4474,17 @@ fn write_bytes(
     s.disk = disk;
     s.read_only = false;
     s.read_only_on_disk = false;
-    // Inspect the directory once. A save over the opening limit keeps its history for the next save.
+    // A save over the opening limit keeps its history for the next save.
     let reader = if format == "container" { DesignContainerReader::from_written_bytes(&bytes).ok() } else { None };
-    let limit_warning = save_limit_warning(bytes.len(), reader.as_ref().is_some_and(DesignContainerReader::exceeds_expanded_open_limit));
+    let default = solidcraft_io::limits::FileLimits::DEFAULT;
+    let over_default_expanded =
+        format == "container" && solidcraft_io::limits::effective() != default && solidcraft_io::exceeds_expanded_limits(&bytes, default);
+    let limit_warning = save_limit_warning(
+        bytes.len(),
+        reader.as_ref().is_some_and(DesignContainerReader::exceeds_expanded_open_limit),
+        default,
+        over_default_expanded,
+    );
     let cache_not_saved = missing_save_cache(s, cache, skip_reason, reader.as_ref());
     if let Some(note) = partial_save_cache_note(s, cache, reader.as_ref()) {
         notes.push(note);
@@ -7168,7 +7191,15 @@ fn pmi_written(s: &Session, report: solidcraft_io::PmiReport, gone: Vec<String>)
     not_written.extend(gone);
     // Notes are personal documentation (#1631), not PMI, so none is written; the reply says
     // how many were left out, so an instruction kept as a note is never dropped unseen (#34415).
-    match s.doc.notes.len() {
+    // Those that are part of the requirements (#36559) are not written yet either, and counted
+    // on their own line.
+    let required = s.doc.notes.iter().filter(|n| n.requirement).count();
+    match required {
+        0 => {}
+        1 => not_written.push("1 requirement note: requirement notes are not written to STEP".to_owned()),
+        n => not_written.push(format!("{n} requirement notes: requirement notes are not written to STEP")),
+    }
+    match s.doc.notes.len() - required {
         0 => {}
         1 => not_written.push("1 note: notes are not written to STEP".to_owned()),
         n => not_written.push(format!("{n} notes: notes are not written to STEP")),
@@ -9159,6 +9190,87 @@ Shape { geometry Box { size 2 2 2 } }",
                     assert_eq!(body.color, Some([1.0, 0.0, 0.0]));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn updating_a_step_link_distinguishes_a_flattened_copy_from_a_deleted_placement() {
+        use import::{MAX_COMPONENTS, OldStep, Plan};
+        use solidcraft_doc::{Document, IDENTITY, kernel::StepNode};
+        use solidcraft_kernel::{ExportBody, api::record::Vec3, box_solid, step_export_bodies, step_import};
+
+        // The current file has P0, P1 and another placement of P0 at x=100.
+        let solid = box_solid(Vec3::ZERO, Vec3::new(1., 1., 1.)).unwrap();
+        let text = step_export_bodies(&[ExportBody { name: "P".into(), body: &solid, color: None }], &Default::default()).unwrap();
+        let mut imp = step_import(&text).unwrap();
+        let root = StepNode {
+            name: "Assembly".into(),
+            occurrence: None,
+            transform: IDENTITY,
+            metadata: Default::default(),
+            bodies: Vec::new(),
+            items: Vec::new(),
+            left_out: Vec::new(),
+            children: Vec::new(),
+        };
+        let part = |index: usize, product: usize| {
+            let mut transform = IDENTITY;
+            let copy = index != product;
+            if copy {
+                transform[3][0] = 100.;
+            }
+            StepNode {
+                name: format!("P{product}"),
+                occurrence: Some(format!("P{product}:{}", if copy { 2 } else { 1 })),
+                transform,
+                bodies: vec![index],
+                items: vec![product as u64 + 1],
+                ..root.clone()
+            }
+        };
+        imp.bodies = vec![imp.bodies[0].clone(); 3];
+        imp.tree = vec![StepNode { children: vec![part(0, 0), part(1, 1), part(2, 0)], ..root.clone() }];
+        for (body, node) in imp.bodies.iter_mut().zip(&imp.tree[0].children) {
+            body.source_item = node.items[0];
+        }
+        assert_eq!(Plan::of(&imp, false).places.len(), 3);
+        assert_eq!(import::step_skip(&imp), [2]);
+        let built = [(0, "Body0".to_string()), (1, "Body1".to_string())].into_iter().collect();
+
+        // Only the saved tree needs all the products. The design has since deleted P2 onwards.
+        // Just before the limit, the copy was a real occurrence the user deleted. Just after
+        // the limit, it had its own unskipped body in the parent and must still be shown.
+        for (deleted, repeated) in [(true, false), (false, false), (true, true)] {
+            let mut children: Vec<_> = (0..MAX_COMPONENTS).map(|i| part(i, i)).collect();
+            children.push(part(MAX_COMPONENTS, 0));
+            let mut skip: Vec<_> = (2..MAX_COMPONENTS as u64).collect();
+            if deleted {
+                if repeated {
+                    // P1 already has a slot. There were only 4,999 distinct products before the last copy.
+                    children[2] = part(2, 1);
+                } else {
+                    children.swap(MAX_COMPONENTS - 1, MAX_COMPONENTS);
+                }
+                skip.push(MAX_COMPONENTS as u64);
+            }
+            let old = OldStep {
+                tree: vec![StepNode { children, ..root.clone() }],
+                names: (0..=MAX_COMPONENTS).map(|i| format!("Body{i}")).collect(),
+                skip,
+            };
+            let mut doc = Document::default();
+            let top = doc.add_component(Some("Assembly"), 0).unwrap();
+            let p = doc.add_component(Some("P0"), top).unwrap();
+            let other = doc.add_component(Some("P1"), top).unwrap();
+            doc.body_components.insert("Body0".into(), p);
+            doc.body_components.insert("Body1".into(), other);
+            let first = doc.occurrence_of(p).unwrap().id;
+            import::sync_step_structure(&mut doc, top, &old, &imp, false, &built).unwrap();
+            let copies: Vec<_> = doc.occurrences.iter().filter(|o| o.parent == top && o.component == p).collect();
+            let x: Vec<_> = copies.iter().map(|o| o.transform[3][0]).collect();
+            assert_eq!(x, if deleted { vec![0.] } else { vec![0., 100.] }, "deleted={deleted}");
+            assert_eq!(copies[0].id, first);
+            assert_eq!(doc.occurrences.iter().filter(|o| o.parent == top).count(), if deleted { 2 } else { 3 });
         }
     }
 
@@ -14868,15 +14980,43 @@ Shape { geometry Box { size 2 2 2 } }",
 
     #[test]
     fn save_limit_warning_covers_disk_and_expanded_limits() {
+        use solidcraft_io::limits::FileLimits;
         let limit = solidcraft_io::limits::max_design_bytes();
-        assert!(save_limit_warning(limit, false).is_none());
-        let expanded = save_limit_warning(1024, true).unwrap();
+        let default = FileLimits::DEFAULT;
+        assert!(save_limit_warning(limit, false, default, false).is_none());
+        let expanded = save_limit_warning(1024, true, default, false).unwrap();
         assert!(
             expanded.contains("Reopening") && expanded.contains("unpacked") && expanded.contains(solidcraft_io::limits::how_to_raise()),
             "{expanded}"
         );
-        let on_disk = save_limit_warning(limit + 1, false).unwrap();
+        let on_disk = save_limit_warning(limit + 1, false, default, false).unwrap();
         assert!(on_disk.contains("File size limits") && on_disk.contains(solidcraft_io::limits::how_to_raise()), "{on_disk}");
+    }
+
+    #[test]
+    fn save_limit_warning_names_the_default_when_the_limit_is_raised() {
+        use solidcraft_io::limits::{FileLimits, MB, how_to_raise};
+        let default = FileLimits { step: MB, design: 2 * MB };
+        let on_disk = save_limit_warning(3 * MB as usize, false, default, false).unwrap();
+        assert!(
+            on_disk.contains(
+                "the design is 3 MB, over the 2 MB default design file limit. A SolidCraft at the default limit needs it raised to open this file."
+            ) && on_disk.ends_with(how_to_raise()),
+            "{on_disk}"
+        );
+        let just_over = save_limit_warning(2 * MB as usize + 1, false, default, false).unwrap();
+        assert!(just_over.contains("the design is 3 MB, over the 2 MB default design file limit"), "{just_over}");
+        let unpacked = save_limit_warning(1024, false, default, true).unwrap();
+        assert!(
+            unpacked.contains(
+                "Saved, but its unpacked contents are over the default limits. A SolidCraft at the default limit needs them raised to open this file."
+            ) && unpacked.ends_with(how_to_raise()),
+            "{unpacked}"
+        );
+        assert!(save_limit_warning(2 * MB as usize, false, default, false).is_none());
+        assert!(save_limit_warning(1024, false, default, false).is_none());
+        let over = save_limit_warning(solidcraft_io::limits::max_design_bytes() + 1, false, default, true).unwrap();
+        assert!(over.contains("over the") && over.contains("MB design file limit.") && !over.contains("default"), "{over}");
     }
 
     #[test]

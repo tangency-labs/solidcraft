@@ -56,11 +56,17 @@ impl Placement {
     }
 }
 
+/// The Distance as `inspect.section` reads it: a bare number in the design's unit, in a formula too.
+fn depth(s: &Session, offset: &str) -> Option<f64> {
+    let e = crate::length_input::expression(&s.doc, offset, ValueKind::Length);
+    solidcraft_engine::doc::Document::eval_as_features(&s.doc.evaluation_values(), &e, ValueKind::Length).ok()
+}
+
 /// A changed or deleted reference must not silently shift an existing section on Edit.
 pub(super) fn still_matches(s: &Session, d: &Dialog, saved: solidcraft_engine::SectionPlane) -> bool {
     let Kind::Section { offset, flip, slice, .. } = &d.kind else { return false };
     let Ok((cut, _)) = section_cut(s, d) else { return false };
-    let Ok(depth) = crate::length_input::eval(&s.doc, offset, ValueKind::Length) else { return false };
+    let Some(depth) = depth(s, offset) else { return false };
     let normal = if *flip && !*slice { -cut.normal() } else { cut.normal() };
     super::same_cut((cut.offset(-depth).origin, normal), (saved.origin, saved.normal))
 }
@@ -499,7 +505,7 @@ pub(super) fn keep_on(s: &Session, d: &mut Dialog, p: Vec3) {
         let to = cad_geom::affine::distance_along(p.into(), cut.normal().into(), cut.origin.into());
         if let Kind::Section { offset, .. } = &mut d.kind
             && to.is_finite()
-            && crate::length_input::eval(&s.doc, offset, ValueKind::Length).map_or(true, |v| (v - to).abs() > 1e-9)
+            && depth(s, offset).is_none_or(|v| (v - to).abs() > 1e-9)
         {
             *offset = crate::length_input::precise(&s.doc, to);
         }
@@ -518,7 +524,7 @@ pub(crate) fn hover(app: &SolveApp, d: &Dialog) -> Option<Sel> {
 pub(crate) fn ghost(s: &Session, d: &Dialog, item: &Sel) -> Option<(Plane, bool)> {
     let Kind::Section { placement, offset, flip, slice, .. } = &d.kind else { return None };
     let distance = if placement.reattach { follow::replacement_offset(placement).unwrap_or(offset) } else { offset };
-    let depth = crate::length_input::eval(&s.doc, distance, ValueKind::Length).ok()?;
+    let depth = depth(s, distance)?;
     let cut = if placement.reattach {
         super::section_turn(s, d, follow::ghost(s, d, item)?).ok()?.0.offset(-depth)
     } else if placement.target != 0
