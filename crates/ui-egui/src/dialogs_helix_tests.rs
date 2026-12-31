@@ -238,3 +238,151 @@ fn angles_go_to_the_command_in_degrees() {
         }
     }
 }
+
+fn turn(h: &mut Harness, name: &str, to: [f64; 3]) {
+    h.step(&json!({"drag":[{"handle":name},{"world":to}],"steps":12})).unwrap();
+    h.settle();
+}
+
+#[test]
+fn helix_turn_together_crosses_zero_and_keeps_the_link_and_driving_values() {
+    for (width, height) in [(1280, 720), (900, 600)] {
+        let mut h = bar();
+        h.call("ui.resize", json!({"width":width,"height":height}));
+        h.app.start("sketch.helix");
+        h.settle();
+        let f = face(&h, Vec3::new(10.0, 0.0, 20.0));
+        set_pick(&mut h, FACE, f);
+        let o = opts_mut(&mut h);
+        o.input = 2;
+        o.turns = "3".into();
+        o.pitch = "6 mm".into();
+        o.start_angle = "-10 deg".into();
+        o.end_angle = "-10 deg".into();
+        h.step(&json!({"call":"ui.view","params":{"view":"top"}})).unwrap();
+        h.settle();
+        // Looking down the shaft, all three angle handles would coincide.
+        let positions = ["helix_start", "helix_end", "helix_both"].map(|name| h.at(&json!({"handle":name})).unwrap());
+        for (i, p) in positions.iter().enumerate() {
+            for q in &positions[..i] {
+                assert!((p[0] - q[0]).abs().max((p[1] - q[1]).abs()) > 10.0);
+            }
+        }
+        let undo = h.app.session.undo.len();
+        turn(&mut h, "helix_both", [0.0, 10.0, 9.0]);
+        let d = h.app.dialog.as_ref().unwrap();
+        let preview = crate::dialogs::preview_commands(&h.app, d).unwrap();
+        let commands = apply_commands(&h.app, d).unwrap();
+        assert_eq!(preview, commands);
+        let p = &commands[0].1;
+        assert_eq!(p["start"], json!({"angle":90.0}));
+        assert_eq!(p["end"], p["start"]);
+        assert_eq!((&p["turns"], &p["pitch"]), (&json!(3.0), &json!(6.0)));
+        assert!(links(&h).is_empty());
+        h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+        h.settle();
+        let link = links(&h)[0].0.clone();
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+        assert!(edit(&mut h.app, &link));
+        h.settle();
+        turn(&mut h, "helix_end", [-10.0, 0.0, 18.0]);
+        assert_eq!(opts(&h).start_angle, "90 deg");
+        assert_eq!(opts(&h).end_angle, "180 deg");
+        h.step(&json!({"widget":"Cancel"})).unwrap();
+        h.settle();
+        assert!(edit(&mut h.app, &link));
+        h.settle();
+        assert_eq!(opts(&h).end_angle, "90 deg");
+        turn(&mut h, "helix_start", [10.0, 0.0, 0.0]);
+        assert_eq!(opts(&h).end_angle, "90 deg");
+        h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+        h.settle();
+        let after = links(&h);
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].0, link);
+        let LinkSource::Helix { helix, .. } = &after[0].1 else { panic!("helix") };
+        assert_eq!((helix.start, helix.end), (HelixEnd::Angle(0.0), HelixEnd::Angle(90.0)));
+        h.app.run("edit.undo", json!({})).unwrap();
+        let LinkSource::Helix { helix, .. } = &links(&h)[0].1 else { panic!("helix") };
+        assert_eq!(helix.start, HelixEnd::Angle(90.0));
+    }
+}
+
+#[test]
+fn helix_turn_leaves_a_picked_start_and_a_formula_alone() {
+    let mut h = bar();
+    let made = h.app.run("sketch.helix", json!({"face":[10,0,20],"start":{"point":[10,0,5]},"end":{"angle":0},"turns":3})).unwrap();
+    h.settle();
+    assert!(edit(&mut h.app, made["link"].as_str().unwrap()));
+    h.settle();
+    for name in ["helix_start", "helix_both"] {
+        assert!(h.at(&json!({"handle":name})).is_err());
+    }
+    assert!(h.at(&json!({"handle":"helix_end"})).is_ok());
+    opts_mut(&mut h).end_angle = "12.345 deg + 10 deg".into();
+    h.frames(3);
+    assert!(h.at(&json!({"handle":"helix_end"})).is_err());
+    let p = &apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1;
+    assert_eq!(p["start"]["point"], json!([10.0, 0.0, 5.0]));
+    assert!((p["end"]["angle"].as_f64().unwrap() - 22.345).abs() < 1e-10);
+}
+
+#[test]
+fn helix_turn_reopens_stored_points_in_the_turned_sketch_frame() {
+    let mut h = Harness::new();
+    h.app.run("component.create", json!({"name":"Shaft","activate":true,"grounded":false})).unwrap();
+    h.app.run("solid.cylinder", json!({"radius":10,"height":40,"body_name":"Bar"})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence":"Shaft:1","to_matrix":[0,-1,0,30,1,0,0,0,0,0,1,0]})).unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Path"})).unwrap();
+    let made = h.app.run("sketch.helix", json!({"face":[30,10,20],"start":{"point":[30,10,5]},"end":{"angle":0},"turns":3})).unwrap();
+    h.settle();
+    assert!(edit(&mut h.app, made["link"].as_str().unwrap()));
+    h.step(&json!({"call":"ui.view","params":{"view":"iso"}})).unwrap();
+    h.step(&json!({"call":"ui.view","params":{"view":"fit"}})).unwrap();
+    h.settle();
+    let p = &apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1;
+    let point: [f64; 3] = serde_json::from_value(p["start"]["point"].clone()).unwrap();
+    assert!((Vec3::from(point) - Vec3::new(30.0, 10.0, 5.0)).len() < 1e-8);
+    turn(&mut h, "helix_end", [20.0, 0.0, 40.0]);
+    assert_eq!(opts(&h).end_angle, "90 deg");
+    assert_eq!(opts(&h).start, 1);
+}
+
+#[test]
+fn helix_turn_stages_one_shared_angle_only_once_and_preserves_a_difference() {
+    let mut h = Harness::new();
+    h.app.run("parameters.add", json!({"name":"phase","expression":"30 deg"})).unwrap();
+    h.app.run("solid.cylinder", json!({"radius":10,"height":40,"body_name":"Bar"})).unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Path"})).unwrap();
+    h.app.start("sketch.helix");
+    h.settle();
+    let f = face(&h, Vec3::new(10.0, 0.0, 20.0));
+    set_pick(&mut h, FACE, f);
+    let o = opts_mut(&mut h);
+    o.start_angle = "phase".into();
+    o.end_angle = "phase".into();
+    h.call("ui.view", json!({"view":"top"}));
+    h.settle();
+    for key in ["helix_start", "helix_end"] {
+        assert!(h.at(&json!({"handle":key})).is_err());
+    }
+    turn(&mut h, "helix_both", [0.0, 10.0, 20.0]);
+    let d = h.app.dialog.as_ref().unwrap();
+    let preview = crate::dialogs::preview_commands(&h.app, d).unwrap();
+    assert_eq!(preview, apply_commands(&h.app, d).unwrap());
+    assert_eq!(preview.len(), 2);
+    assert_eq!(preview[0].0, "parameters.change");
+    assert_eq!(preview[0].1["expression"], "90 deg");
+    assert_eq!(preview[1].1["start"], json!({"angle":90.0}));
+    assert_eq!(preview[1].1["end"], preview[1].1["start"]);
+    opts_mut(&mut h).end_angle = "120.125 deg".into();
+    h.settle();
+    turn(&mut h, "helix_both", [-10.0, 0.0, 20.0]);
+    let cmds = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(cmds[1].1["start"], json!({"angle":180.0}));
+    assert_eq!(cmds[1].1["end"], json!({"angle":210.125}));
+    h.step(&json!({"widget":"Cancel"})).unwrap();
+    h.settle();
+    assert_eq!(h.app.session.doc.param("phase").unwrap().expr, "30 deg");
+    assert!(links(&h).is_empty());
+}

@@ -78,7 +78,7 @@ fn text_mut(kind: &mut Kind) -> Option<&mut String> {
 }
 
 /// How a pull writes its field.
-enum Field {
+pub(super) enum Field {
     /// The value alone, in place of the number there.
     Number,
     /// `name = value`: the parameter the field names, or defines.
@@ -92,7 +92,7 @@ enum Field {
 impl Field {
     /// How a pull writes the field that reads `text`; `None` for one it must leave alone, a formula
     /// or the name of a parameter that is itself worked out from others.
-    fn of(doc: &Document, text: &str, kind: ValueKind, pulled: Option<&str>) -> Option<Field> {
+    pub(super) fn of(doc: &Document, text: &str, kind: ValueKind, pulled: Option<&str>) -> Option<Field> {
         let text = text.trim();
         if is_literal(text) {
             return Some(Field::Number);

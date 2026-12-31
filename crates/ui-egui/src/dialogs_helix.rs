@@ -205,10 +205,25 @@ pub fn command(app: &SolveApp, o: &HelixOpts, inputs: &[SelInput]) -> Result<(&'
 pub fn for_link(app: &SolveApp, link: &str, source: &LinkSource) -> Option<(HelixOpts, Vec<SelInput>)> {
     let LinkSource::Helix { body, at, helix } = source else { return None };
     let s = &app.session;
+    let frame = s.helix_frame()?;
+    // Link points belong to the sketch, even when the picked face belongs to another part.
+    let world = crate::open_meshing::session_world(s);
+    let shown = |p| solidcraft_engine::doc::apply_point(&frame, p);
+    let at = shown(*at);
     let only = (!body.is_empty()).then_some(body.as_str());
-    let face = crate::dialogs::face_sel_on(s, only, *at);
-    let (start, start_angle, start_pick) = condition_for(app, helix.start, only);
-    let (end, end_angle, end_pick) = condition_for(app, helix.end, only);
+    let face = crate::dialogs::face_sel_on(s, only, at).or_else(|| {
+        let name = only?;
+        if world.body(name).is_some() {
+            return None;
+        }
+        world.bodies.iter().filter(|b| b.definition_name() == name).find_map(|b| crate::dialogs::face_sel_on(s, Some(&b.name), at))
+    });
+    let target = match &face {
+        Some(Sel::Face { body, .. }) => Some(body.as_str()),
+        _ => only,
+    };
+    let (start, start_angle, start_pick) = condition_for(app, helix.start, target, &frame);
+    let (end, end_angle, end_pick) = condition_for(app, helix.end, target, &frame);
     let o = HelixOpts {
         input: match helix.input {
             HelixInput::Turns => 0,
@@ -240,10 +255,10 @@ pub fn for_link(app: &SolveApp, link: &str, source: &LinkSource) -> Option<(Heli
 }
 
 /// A stored condition as the dialog shows it: its choice, its angle text and its point's pick.
-fn condition_for(app: &SolveApp, c: HelixEnd, body: Option<&str>) -> (usize, String, Option<Sel>) {
+fn condition_for(app: &SolveApp, c: HelixEnd, body: Option<&str>, frame: &solidcraft_engine::doc::Mat) -> (usize, String, Option<Sel>) {
     match c {
         HelixEnd::Angle(a) => (0, format!("{a} deg"), None),
-        HelixEnd::Point(p) => (1, "0 deg".into(), crate::dialogs::face_sel_on(&app.session, body, p)),
+        HelixEnd::Point(p) => (1, "0 deg".into(), crate::dialogs::face_sel_on(&app.session, body, solidcraft_engine::doc::apply_point(frame, p))),
     }
 }
 

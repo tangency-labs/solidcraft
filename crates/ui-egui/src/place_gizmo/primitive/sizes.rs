@@ -151,6 +151,24 @@ pub(crate) fn sizes(app: &SolveApp, d: &Dialog, side: Side<'_>) -> Vec<Size> {
     if done.is_some() { shape.sizes } else { Vec::new() }
 }
 
+/// The built-in section starts on the same axis as its size arrows. Return its component
+/// frame too: the zero direction is local to the feature.
+pub(crate) fn coil_start(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3, Mat, f64)> {
+    let Kind::Primitive { cmd: "solid.coil", at, .. } = &d.kind else { return None };
+    if super::coil_with_profile(d) {
+        return None;
+    }
+    let shape = Shape::new(app, d, *at, &|_, _| None);
+    let (base, axis) = shape.coil_line()?;
+    let diameter = shape.coil_diameter()?;
+    let section = shape.value("section_size")?;
+    let wire = shape.wire(section);
+    // The inside fraction places the inner edge. Half a section depth beyond it is the centre.
+    let depth = WireSection { inside: 0.5, ..wire }.least_diameter();
+    let radius = (diameter - wire.least_diameter() + depth) * 0.5;
+    (radius.is_finite() && radius > 0.0).then_some((base, axis, shape.frame, radius))
+}
+
 /// The fields of a box, or of the box a wedge is made in.
 const BLOCK: [&str; 3] = ["length", "width", "height"];
 
@@ -383,13 +401,23 @@ impl<'a> Shape<'a> {
         if text(self.d, "diameter")?.trim().is_empty() { picked() } else { self.value("diameter") }
     }
 
+    fn wire(&self, size: f64) -> WireSection {
+        let option = |key: &str| self.d.extra.get(key).and_then(Value::as_str);
+        let inside = match option("section_position") {
+            Some("inside") => 1.0,
+            Some("outside") => 0.0,
+            _ => 0.5,
+        };
+        WireSection { size, triangle: option("section") == Some("triangle"), inside }
+    }
+
     /// The outside of the wire, and the end of the climb by whichever of the pitch and the height
     /// the window asks for. A sketch's section has no diameter of its own: only the climb.
     fn coil(&mut self) -> Option<()> {
         let (mut base, axis) = self.coil_line()?;
         let turns = self.number("revolutions").filter(|n| *n > 0.0);
         let option = |key: &str| self.d.extra.get(key).and_then(Value::as_str);
-        let (by, position) = (option("size_by"), option("section_position"));
+        let by = option("size_by");
         let drawn = crate::dialogs::sels(self.d, 0).profiles().first().copied();
         let section = if drawn.is_some() { 0.0 } else { self.size("section_size") };
         if let Some((sketch, index)) = drawn {
@@ -399,12 +427,7 @@ impl<'a> Shape<'a> {
             let middle = sketch.plane.to_world(sketch.profiles.get(index)?.centroid);
             base += axis * solidcraft_kernel::affine::distance_along(base.into(), axis.into(), middle.into());
         }
-        let inside = match position {
-            Some("inside") => 1.0,
-            Some("outside") => 0.0,
-            _ => 0.5,
-        };
-        let wire = WireSection { size: section, triangle: option("section") == Some("triangle"), inside };
+        let wire = self.wire(section);
         // What the height counts past the climb of the wire's centre line, as `solid.coil` takes it
         // off; with square ends the command has no such height by the revolutions.
         let past = match by {
