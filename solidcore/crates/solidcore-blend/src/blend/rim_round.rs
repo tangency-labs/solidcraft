@@ -22,6 +22,7 @@ use crate::error::Result;
 use crate::kernel::Kernel;
 use crate::math::{det, Point3, Vec3};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+use crate::query::api_queries::edge_closest_point;
 use crate::query::brep::evaluate_surface_normal;
 use crate::surface::implicit::{AnalyticSupport, Implicit};
 use crate::topology::face::p2::{outer_faceuse, surface};
@@ -49,6 +50,22 @@ pub struct RimRound {
     pub seam: Vec3,
     /// How far apart two surfaces may lie and be one: the part's own tolerance.
     pub zone: f64,
+    /// The picked piece of a boss's rim that reaches the place where the angle between the plane
+    /// and the wall is widest. That place bounds the whole rim's chamfer ([`RimRound::room`]); one
+    /// of pieces that stop short of it can be larger. `None` for a hole's rim, which has no bound.
+    pub blunt: Option<EdgeId>,
+}
+
+/// How much of a boss's room a chamfer all round its rim takes ([`RimRound::room`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Room {
+    /// Less than 0.95 of it. So does any chamfer of a hole's rim, whose wall bounds none.
+    Clear,
+    /// The last of it: the chamfer fits, but may take long to follow or not be followed at all.
+    Last,
+    /// More than there is: the chamfer folds over itself.
+    Folds,
 }
 
 /// Which of a [`RimRound`]'s surfaces a face lies on.
@@ -156,6 +173,7 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId]) -> Result<Option<RimRou
         hole,
         seam: Vec3::ZERO,
         zone: b.tolerance(),
+        blunt: None,
     };
     for e in b.edge_list().to_vec() {
         let held = rim.holds(k, b, e)?;
@@ -167,6 +185,9 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId]) -> Result<Option<RimRou
         return Ok(None);
     };
     rim.seam = seam;
+    if !hole {
+        rim.blunt = rim.bluntest(k, b, picked)?;
+    }
     Ok(Some(rim))
 }
 
@@ -246,6 +267,30 @@ impl RimRound {
         Ok(n)
     }
 
+    /// Which of the edges `picked`, pieces of a boss's rim, comes to its point where the angle
+    /// between the plane and the wall is widest: the one the plane's normal leans towards from
+    /// the axis. The first does where the plane is square to the axis, one angle all round.
+    ///
+    /// # Errors
+    /// The kernel's errors reading the edges and dropping the point on them, and a cancel.
+    fn bluntest(&self, k: &Kernel, b: &Brep, picked: &[EdgeId]) -> Result<Option<EdgeId>> {
+        let up = self.axis.dot(self.normal);
+        let lean = self.normal - self.axis * up;
+        let slope = lean.length();
+        if slope <= SAME_DIRECTION {
+            return Ok(picked.first().copied());
+        }
+        let bluntest = self.centre + (lean.unitize()? - self.axis * (slope / up)) * self.radius;
+        for &e in picked {
+            k.check_cancelled("blend::rim_round::bluntest")?;
+            let near = edge::tolerance(b, e)?.max(self.zone);
+            if edge_closest_point(k, b, e, bluntest)?.closest.distance <= near {
+                return Ok(Some(e));
+            }
+        }
+        Ok(None)
+    }
+
     /// The direction out from the axis opposite the middle of the edges `picked`; `None` for a
     /// rim picked all round.
     ///
@@ -291,22 +336,31 @@ impl RimRound {
         on_plane == on_wall || on_plane.min(on_wall) > sharpest * on_plane.max(on_wall)
     }
 
-    /// The share of a boss's room ([`RimRound::has_room`]) a chamfer is made in. Next under all of
-    /// it the chamfer's line on the wall turns ever tighter and takes ever longer to follow, from
-    /// 2 to 4 seconds at 0.95 to over a minute at 0.998, for a chamfer that is then refused.
+    /// The share of a boss's room ([`RimRound::room`]) that the largest chamfer a refusal names, or
+    /// a search for the largest tries, takes. Next under all of it the chamfer's line on the plane
+    /// turns ever tighter and takes ever longer to follow. A chamfer asked for there is made all
+    /// the same; none is offered.
     const ROOM: f64 = 0.95;
 
-    /// Whether the wall has room for the distances `on_plane` along the plane and `on_wall` along
-    /// it all round the rim. The point the chamfer is measured from, square to the plane above one
+    /// The room the wall has for the distances `on_plane` along the plane and `on_wall` along it
+    /// all round the rim. The point the chamfer is measured from, square to the plane above one
     /// of its lines and to the wall above the other, lies `(p - w cos t) / sin t` from the wall for
     /// the distances p and w and the angle t between the faces. In a boss it may not come to the
     /// axis. That is deepest where t is widest, a right angle and the plane's slope. Round a hole
     /// it lies outside the wall, which bounds nothing.
     #[must_use]
-    pub fn has_room(&self, [on_plane, on_wall]: [f64; 2]) -> bool {
+    pub fn room(&self, [on_plane, on_wall]: [f64; 2]) -> Room {
         let up = self.axis.dot(self.normal);
-        let sharpest = det::sqrt((1.0 - up * up).max(0.0));
-        self.hole || on_plane + on_wall * sharpest < Self::ROOM * self.radius * up
+        // (the sine itself: one less the cosine squared loses a slight lean)
+        let sharpest = self.axis.cross(self.normal).length();
+        let (takes, all) = (on_plane + on_wall * sharpest, self.radius * up);
+        if self.hole || takes < Self::ROOM * all {
+            Room::Clear
+        } else if takes < all {
+            Room::Last
+        } else {
+            Room::Folds
+        }
     }
 
     /// The share of a boss's room in which a chamfer that ends on the rim's ends may still be
@@ -314,7 +368,7 @@ impl RimRound {
     const ENDED_ROOM: f64 = 0.995;
 
     /// What the distances `on_plane` and `on_wall` are both multiplied by for the largest chamfer
-    /// in a boss's room ([`RimRound::has_room`]): of one that ends on the rim's ends, and of one
+    /// in a boss's room ([`RimRound::room`]): of one that ends on the rim's ends, and of one
     /// that goes round. `None` for a hole's rim.
     #[must_use]
     pub fn widest_scales(&self, [on_plane, on_wall]: [f64; 2]) -> Option<[f64; 2]> {
