@@ -5013,12 +5013,13 @@ impl FilletBrep {
     /// [`crate::blend::blend_corner::end::SIDE_EDGE_CHAIN_STEPS`], then `SM_ERR`; the fork
     /// has no bound).
     /// Not upstream (#23834): the face the rail at `rail_index` lies on (its original face),
-    /// where the corner is a convex round's End on its end face: only there does the rail end
+    /// where the corner is a convex blend's End on its end face: only there does the rail end
     /// on the end face's tangent continuation past its side edge
-    /// ([`side_edgeuse_across_end_face_run_on`]). A convex round takes material off up to the
-    /// body's surface, the end face and its continuation; a concave round adds material up to
-    /// its end face's plane, which a face beyond does not bound. A chamfer keeps its End as
-    /// before, and so does a sheet's edge (no material to call it convex). `None` there, and
+    /// ([`side_edgeuse_across_end_face_run_on`]). A convex round or chamfer takes material off up to
+    /// the body's surface, the end face and its continuation (#45272: a chamfer kept to the end
+    /// face alone left or took what lies between the two); a concave one adds material up to
+    /// its end face's plane, which a face beyond does not bound. A sheet's edge keeps its End as
+    /// before (no material to call it convex). `None` there, and
     /// where a lookup fails: the run-on is then not taken, the path before #23834.
     ///
     /// # Errors
@@ -5026,14 +5027,12 @@ impl FilletBrep {
     ///
     /// [`side_edgeuse_across_end_face_run_on`]:
     ///     crate::blend::blend_corner::end::side_edgeuse_across_end_face_run_on
-    #[allow(clippy::too_many_arguments)]
     fn end_face_run_on_rail_face(
         &self,
         k: &Kernel,
         target: &mut Brep,
         corners: CornerLookup<'_>,
         corner: FilletCornerId,
-        solvers: &RailSolvers<'_>,
         g1: FilletGeomId,
         rail_index: usize,
     ) -> Result<Option<FaceId>> {
@@ -5046,10 +5045,6 @@ impl FilletBrep {
                 return Ok(None);
             }
             let geom = self.geom(g1)?;
-            match geom.fillet_solver() {
-                Some(id) if solvers.solver(id)?.chamfer.is_none() => {}
-                _ => return Ok(None),
-            }
             let Some(eu) = the_corner
                 .solver_eus
                 .as_deref()
@@ -5521,7 +5516,7 @@ impl FilletBrep {
                         let tol_deg =
                             crate::math::rad_to_deg(corners.corner(corner)?.tangency_tol_radians);
                         let rail_face = self.end_face_run_on_rail_face(
-                            k, target, corners, corner, solvers, g1, rail_index,
+                            k, target, corners, corner, g1, rail_index,
                         )?;
                         let runs_on = match (far, rail_face) {
                             (Some(far), Some(rail_face)) => {
@@ -5605,7 +5600,7 @@ impl FilletBrep {
                     let mut run_on = None;
                     if next.is_none() {
                         let rail_face = self.end_face_run_on_rail_face(
-                            k, target, corners, corner, solvers, g1, rail_index,
+                            k, target, corners, corner, g1, rail_index,
                         )?;
                         next = match (far, rail_face) {
                             (Some(far), Some(rail_face)) => {
