@@ -8825,6 +8825,46 @@ fn check_every_side(before: &ModelState, after: &ModelState) -> Result<()> {
     Ok(())
 }
 
+/// The tries of a feature whose profile has a curve that turns too tightly beside an end for the
+/// check of a body, as a letter traced from a picture can have (#15301). Such a curve is swept
+/// whole first, as always: a body can pass its check all the same, or lose the tight stretch to a
+/// cut. Only where the feature fails that way is it built once more with the curve cut near that
+/// end ([`kernel::rigor::cutting_end_bends`]), which leaves the shape as it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EndBendTries {
+    /// The first: every curve whole.
+    Whole,
+    /// The second: such curves cut.
+    Cut,
+    /// Every curve whole again, where the second failed too: the feature ends as it did the first
+    /// time, with that refusal and its notes.
+    WholeAgain,
+}
+
+impl EndBendTries {
+    /// What this try's result `r` settles: `Ok` with the feature's result, or `Err` with the try
+    /// that follows. `left_whole` is whether the try swept such a curve whole, and `checked` checks
+    /// the bodies it made.
+    fn after(self, r: Result<()>, left_whole: bool, checked: impl FnOnce() -> Result<()>) -> std::result::Result<Result<()>, Self> {
+        let next = match self {
+            Self::Whole if left_whole => Self::Cut,
+            Self::Cut => Self::WholeAgain,
+            Self::Whole | Self::WholeAgain => return Ok(r),
+        };
+        // A fast run leaves this to the certified run after it, which can build the feature whole.
+        if kernel::rigor::certified_retry_follows() {
+            if r.is_err() {
+                kernel::rigor::worded_by_rigor();
+            }
+            return Ok(r);
+        }
+        let r = r.and_then(|()| checked());
+        let stopped =
+            matches!(r, Err(DocError::Kernel(kernel::KernelError::Stopped(_)))) || kernel::watch::cancelled() || crate::progress::cancelled();
+        if r.is_ok() || stopped { Ok(r) } else { Err(next) }
+    }
+}
+
 /// [`check_kept`] of bodies whose checks were detached from them ([`kernel::detach_kept`]), by
 /// body name, in order: the first that fails is the feature's error, as there. `inputs` are the
 /// bodies the feature replaced ([`replaced`]), for that error.
@@ -15525,31 +15565,44 @@ impl Model {
                                             let meshes = prepared_meshes.as_ref().filter(|(id, _)| *id == f.id).map(|(_, meshes)| meshes);
                                             let (notes, mut again, mut copies) = (warning.clone(), false, Vec::new());
                                             let r = crate::merged_side_names::retried(eval_doc, &state, f, &mut copies, |f| {
-                                                if std::mem::replace(&mut again, true) {
-                                                    next = start_from(&state, &reserved, &self.frame_bodies, &self.import_digests);
-                                                    if let Some(points) = &start_faces {
-                                                        next.named_faces.insert(f.id, points.clone());
+                                                let mut bends = EndBendTries::Whole;
+                                                loop {
+                                                    if std::mem::replace(&mut again, true) {
+                                                        next = start_from(&state, &reserved, &self.frame_bodies, &self.import_digests);
+                                                        if let Some(points) = &start_faces {
+                                                            next.named_faces.insert(f.id, points.clone());
+                                                        }
+                                                        (warning, import_report, repair) = (notes.clone(), None, None);
                                                     }
-                                                    (warning, import_report, repair) = (notes.clone(), None, None);
+                                                    let left_whole = kernel::rigor::end_bends_left_whole();
+                                                    let r = kernel::rigor::cutting_end_bends(bends == EndBendTries::Cut, || {
+                                                        eval_feature(
+                                                            eval_doc,
+                                                            vals,
+                                                            f,
+                                                            &mut next,
+                                                            &mut warning,
+                                                            &mut import_report,
+                                                            &mut repair,
+                                                            heal,
+                                                            meshes,
+                                                            prepared_imports.get(f.id),
+                                                            self.import_layouts
+                                                                .get(&f.id)
+                                                                .filter(|_| !self.no_cache && subset_imports.contains(&f.id))
+                                                                .zip(self.results.get(i).filter(|r| r.id == f.id)),
+                                                            &ReplayHistory { doc, results: &out, empty: &self.empty },
+                                                            Some(&before_states),
+                                                        )
+                                                    });
+                                                    let left_whole = kernel::rigor::end_bends_left_whole() != left_whole;
+                                                    let checked = || kernel::with_rigor(feature_rigor(doc, f), || check_every_side(&state, &next));
+                                                    match bends.after(r, left_whole, checked) {
+                                                        Ok(r) => break r,
+                                                        Err(next_try) => bends = next_try,
+                                                    }
+                                                    kernel::failure::clear();
                                                 }
-                                                eval_feature(
-                                                    eval_doc,
-                                                    vals,
-                                                    f,
-                                                    &mut next,
-                                                    &mut warning,
-                                                    &mut import_report,
-                                                    &mut repair,
-                                                    heal,
-                                                    meshes,
-                                                    prepared_imports.get(f.id),
-                                                    self.import_layouts
-                                                        .get(&f.id)
-                                                        .filter(|_| !self.no_cache && subset_imports.contains(&f.id))
-                                                        .zip(self.results.get(i).filter(|r| r.id == f.id)),
-                                                    &ReplayHistory { doc, results: &out, empty: &self.empty },
-                                                    Some(&before_states),
-                                                )
                                             });
                                             copies.into_iter().for_each(|note| append_warning(&mut warning, note));
                                             IMPORT_HEALS.with(|h| *h.borrow_mut() = None);

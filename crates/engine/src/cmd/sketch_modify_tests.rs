@@ -5085,6 +5085,41 @@ fn a_letter_taken_as_drawn_keeps_its_faces_when_it_is_turned() {
     }
 }
 
+/// Letters with a tight curve cut a block, upright, turned and on a slanted plane (#39440). The
+/// block, 60 x 60 round the letter, stands 5 mm high on the letter's plane, and the letter is cut
+/// 3 mm up into it: it takes its own volume out. A corner stays within a
+/// five-hundredth of the height of a short stretch, so within a thousandth of the letter's area.
+#[test]
+fn letters_with_a_tight_curve_cut_a_block_whatever_way_they_face() {
+    let (a, b, c) = (0.5_f64.sqrt(), 1.0 / 6.0_f64.sqrt(), 2.0 / 6.0_f64.sqrt());
+    let flat = json!({"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+    let slanted = json!({"origin": [0, 0, 0], "x_dir": [a, -a, 0.0], "y_dir": [b, b, -c]});
+    for (letter, font, height, letter_volume) in [
+        ("A", turned_font(), 12.0, turned_volume(TURNED_A, 12.0)),
+        ("J", tight_font(), 5.0, tight_volume(TIGHT_J, 5.0)),
+        ("M", tight_font(), 5.0, tight_volume(TIGHT_M, 5.0)),
+    ] {
+        for (plane, angles) in [(&flat, &[0, 30, 45, 90, 135][..]), (&slanted, &[0, 45][..])] {
+            for angle in angles {
+                let name = format!("{letter} at {angle} on {plane}");
+                let mut s = Session::default();
+                run(&mut s, "sketch.create", json!({ "plane": plane }));
+                run(&mut s, "sketch.line", json!({"closed": true, "points": [[-30, -30], [30, -30], [30, 30], [-30, 30]]}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "solid.extrude", json!({"distance": 5, "operation": "new"}));
+                run(&mut s, "sketch.create", json!({ "plane": plane }));
+                run(&mut s, "sketch.text", json!({"text": letter, "at": [0, 0], "height": height, "angle": angle, "font": font}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "solid.extrude", json!({"distance": 3, "operation": "cut"}));
+                let got = faces_and_volumes(&s);
+                assert_eq!(got.len(), 1, "{name}: {got:?}");
+                let taken = 60.0 * 60.0 * 5.0 - got[0].1;
+                assert!((taken - letter_volume).abs() < 1e-3 * letter_volume, "{name}: {taken} (want {letter_volume})");
+            }
+        }
+    }
+}
+
 /// `text-turned-curves-0.71.0.sc` was saved by SolidCraft 0.71.0: 12 mm letters of
 /// `text-turned-curves.otf`, extruded 3 mm. A stands upright and built; an A and a B at 45 degrees
 /// were refused. All of them build now.
@@ -12154,26 +12189,32 @@ fn closed_control_point_spline_draws_and_extrudes_to_one_profile() {
 /// 4 x 3 x 2 plate (z = -1 to 1) and an outline on z = 0 extruded 2 up and joined to it (`Letter`).
 /// The outline is the 2 x 1 rectangle with the cubic x = 3t - t^3, y = h t^3 for its lower side.
 /// It was drawn with h = 0.5, which builds, and its last control point then moved to h = 0.01,
-/// where the cubic turns tightest just inside its end and 0.69.0 refused the extrude. It is refused
-/// today too: the design opens with its plate and its error as they were saved, and nothing changes.
+/// where the cubic turns tightest just inside its end and 0.69.0 refused the extrude.
+///
+/// Under the cubic lies h/4, so the outline holds 2 - h/4, and the join adds the 1 mm of it above
+/// the plate's 24 mm^3. The design opens as saved, the note says that the plate came out
+/// differently, and Undo shows it with the letter. The bound is the 1e-6 mm modelling tolerance
+/// over the body's area (under 60 mm^2), far below the h/4 taken off.
 #[test]
-fn an_outline_turning_sharply_beside_its_end_refused_by_0_69_0_opens_as_saved() {
-    let plate = 24.0;
+fn an_outline_turning_sharply_beside_its_end_refused_by_0_69_0_extrudes_when_opened() {
+    let (plate, joined) = (24.0, 24.0 + 2.0 - 0.01 / 4.0);
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/extrude-sharp-beside-an-end-refused-0.69.0.sc");
     let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
-    let refused = |s: &Session| s.model.results.iter().any(|r| r.name == "Letter" && r.error.is_some());
     run(&mut opened, "doc.open", json!({"path": path}));
-    assert!((volume(&mut opened) - plate).abs() < 1e-9 && refused(&opened), "shown as 0.69.0 saved it: {}", volume(&mut opened));
+    assert!((volume(&mut opened) - plate).abs() < 1e-9, "shown as 0.69.0 saved it: {}", volume(&mut opened));
+    assert!(opened.model.results.iter().any(|r| r.name == "Letter" && r.error.is_some()), "0.69.0 refused the extrude");
     let said = opened.settle_recheck(true).join(" ");
-    assert!(!said.contains("came out differently"), "{said}");
-    assert!((volume(&mut opened) - plate).abs() < 1e-9 && refused(&opened), "made again the same: {}", volume(&mut opened));
+    assert!(said.contains("Plate came out differently"), "{said}");
+    assert!((volume(&mut opened) - plate).abs() < 1e-9, "kept as saved: {}", volume(&mut opened));
+    run(&mut opened, "edit.undo", json!({}));
+    assert!((volume(&mut opened) - joined).abs() < 6e-5, "rebuilt: {} vs {joined}", volume(&mut opened));
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
 }
 
 /// `extrude-sharp-beside-an-end-built-after-0.72.0.sc` was saved by a development build after 0.72.0
-/// that cut such a curve in two (#36745), which is taken out again (#39440): the outline of the test
-/// above, with h = 0.01, extruded 2 mm. It holds 2 (2 - h/4) mm^3. The extrude is refused now; the
-/// design opens with its saved body, says that it is no longer built and keeps the body.
+/// that cut such a curve in two (#36745, taken out for #39440): the outline of the test above, with
+/// h = 0.01, extruded 2 mm. It holds 2 (2 - h/4) mm^3, as saved and made again.
 #[test]
 fn an_outline_turning_sharply_beside_its_end_saved_built_keeps_its_body() {
     let want = 2.0 * (2.0 - 0.01 / 4.0);
@@ -12183,7 +12224,8 @@ fn an_outline_turning_sharply_beside_its_end_saved_built_keeps_its_body() {
     run(&mut opened, "doc.open", json!({"path": path}));
     assert!((volume(&mut opened) - want).abs() < 1.7e-5, "shown as saved: {}", volume(&mut opened));
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("Letter came out differently") && said.contains("no longer built"), "{said}");
+    assert!(!said.contains("no longer built"), "{said}");
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
     assert!((volume(&mut opened) - want).abs() < 1.7e-5, "kept as saved: {}", volume(&mut opened));
 }
 
@@ -14777,6 +14819,116 @@ fn only_missing_glyphs_path_text_and_whitespace_font_warn_once_through_roundtrip
     let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     let reopened_warn = reopened.model.result(sketch_id).and_then(|res| res.warning.as_deref()).unwrap_or_default();
     assert_eq!(reopened_warn, warn);
+}
+
+/// #15301: a letter traced from an SVG was refused ("Bad CurveCusp") for a cubic whose last
+/// handle is very short: it turns tightest just inside its end. That is no cusp or
+/// self-intersection, and the outline extrudes exactly, whichever way the cubic was drawn and
+/// whichever way the outline faces, and the body can be cut afterwards.
+#[test]
+fn control_cubic_turning_sharply_beside_its_end_extrudes_and_cuts_in_every_direction() {
+    // x(t) = 3t - t^3, y(t) = h t^3 on [0, 1]: x only grows, so the outline never meets itself.
+    // The radius of curvature is 1.5 ((1 - t^2)^2 + h^2 t^4)^1.5 / (h t), smallest near
+    // 1 - t = 5 h^2 / 12, inside the curve, where it is 1.5 h^2: 1.5e-4 mm for h = 0.01 and
+    // 1.5e-6 mm for h = 0.001, below the 2e-4 mm (the curve's 2 mm over 1e4) the check asks.
+    let planes = [
+        json!({"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}),
+        json!({"origin": [0, 0, 0], "x_dir": [1, 1, 0], "y_dir": [-1, 1, 0]}),
+        json!({"origin": [0, 0, 0], "x_dir": [0, 1, -1], "y_dir": [-2, 1, 1]}),
+    ];
+    for (h, reversed) in [(0.01, false), (0.01, true), (0.001, false), (0.001, true)] {
+        for (at, plane) in planes.iter().enumerate() {
+            for cut in [false, true] {
+                let name = format!("h {h}, reversed {reversed}, plane {at}, cut {cut}");
+                let mut s = Session::default();
+                if cut {
+                    // a 4 x 3 x 3 block round the outline, on the same plane and 3 mm up from it
+                    run(&mut s, "sketch.create", json!({ "plane": plane }));
+                    run(&mut s, "sketch.line", json!({"points": [[-1, -1], [3, -1], [3, 2], [-1, 2], [-1, -1]]}));
+                    run(&mut s, "sketch.finish", json!({}));
+                    run(&mut s, "solid.extrude", json!({"distance": 3, "operation": "new"}));
+                }
+                run(&mut s, "sketch.create", json!({ "plane": plane }));
+                let mut cubic = json!([[0, 0], [1, 0], [2, 0], [2, h]]);
+                if reversed {
+                    cubic.as_array_mut().unwrap().reverse();
+                }
+                run(&mut s, "sketch.spline.control_point", json!({ "points": cubic }));
+                run(&mut s, "sketch.line", json!({"points": [[2, h], [2, 1], [0, 1], [0, 0]]}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "solid.extrude", json!({"distance": 2, "operation": if cut { "cut" } else { "new" }}));
+                let measured = run(&mut s, "inspect.measure", json!({}));
+                let bodies = measured["bodies"].as_array().unwrap();
+                assert_eq!(bodies.len(), 1, "{name}: {measured}");
+                assert_eq!(bodies[0]["closed"], true, "{name}: {measured}");
+                // Under the cubic: the integral of y dx = h t^3 (3 - 3t^2) dt = h (3/4 - 3/6) = h/4.
+                // The outline holds the 2 x 1 rectangle less that, 2 mm high. The bound is the 1e-6 mm
+                // modelling tolerance over the solids' area (under 90 mm^2), far below the h/2 taken off.
+                let letter = 2.0 * (2.0 - h / 4.0);
+                let expected = if cut { 36.0 - letter } else { letter };
+                let volume = bodies[0]["volume_mm3"].as_f64().unwrap();
+                assert!((volume - expected).abs() < 9e-5, "{name}: {volume} vs {expected} mm^3");
+            }
+        }
+    }
+}
+
+/// #15301: with "Certify geometry" off, as the app builds by default, the outline is tried whole,
+/// then whole with the proofs, and only then with its curve cut: it extrudes to the same solid
+/// (the volume and its bound are those of the test above).
+#[test]
+fn a_bend_beside_an_end_extrudes_with_certify_geometry_off() {
+    solidcraft_kernel::rigor::following_designs(|| {
+        let h = 0.01;
+        let mut s = new_sketch();
+        run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [1, 0], [2, 0], [2, h]]}));
+        run(&mut s, "sketch.line", json!({"points": [[2, h], [2, 1], [0, 1], [0, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 2, "operation": "new"}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        let volume = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        assert!((volume - 2.0 * (2.0 - h / 4.0)).abs() < 1.7e-5, "{volume}");
+    });
+}
+
+/// #15301: such an outline revolves too, a whole turn and a quarter.
+///
+/// It stands 1 mm off the sketch's y axis: the 2 x 1 rectangle from x = 1 to 3 with the cubic
+/// x = 1 + 3t - t^3, y = h t^3 for its lower side. A whole turn of the rectangle about that axis
+/// holds 2 pi times the integral of x from 1 to 3, 8 pi. Under the cubic the integral of x y dx is
+/// 3h times that of (1 + 3t - t^3) t^3 (1 - t^2) = t^3 + 3t^4 - t^5 - 4t^6 + t^8, so
+/// 3h (1/4 + 3/5 - 1/6 - 4/7 + 1/9) = 281 h / 420. The bound is the 1e-6 mm modelling tolerance
+/// over the solid's area (under 80 mm^2), far below the 0.04 mm^3 taken off.
+#[test]
+fn a_bend_beside_an_end_revolves_to_its_volume() {
+    let h = 0.01;
+    let whole = std::f64::consts::TAU * (4.0 - 281.0 * h / 420.0);
+    for (angle, share) in [("360 deg", 1.0), ("90 deg", 0.25)] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.spline.control_point", json!({"points": [[1, 0], [2, 0], [3, 0], [3, h]]}));
+        run(&mut s, "sketch.line", json!({"points": [[3, h], [3, 1], [1, 1], [1, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.revolve", json!({"axis": "y", "angle": angle, "operation": "new"}));
+        let measured = run(&mut s, "inspect.measure", json!({}));
+        let volume = measured["total"]["volume_mm3"].as_f64().unwrap();
+        assert!((volume - share * whole).abs() < 8e-5, "{angle}: {volume} vs {} mm^3", share * whole);
+    }
+}
+
+/// #15301: such an outline cut across afterwards, through the bend's side, keeps its volume.
+#[test]
+fn a_body_with_a_bend_beside_an_end_is_cut_across() {
+    let h = 0.01;
+    let mut s = new_sketch();
+    run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [1, 0], [2, 0], [2, h]]}));
+    run(&mut s, "sketch.line", json!({"points": [[2, h], [2, 1], [0, 1], [0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 2, "operation": "new"}));
+    // the upper half taken away: every edge of the two pieces' walls is cut
+    run(&mut s, "solid.box", json!({"corner": [-1, -1, 1], "length": 4, "width": 3, "height": 2, "operation": "cut"}));
+    let measured = run(&mut s, "inspect.measure", json!({}));
+    let volume = measured["total"]["volume_mm3"].as_f64().unwrap();
+    assert!((volume - (2.0 - h / 4.0)).abs() < 1.7e-5, "{volume}: {measured}");
 }
 
 /// A coordinate of 1e12 is the right shape for a point, so the refusal names its size, not its

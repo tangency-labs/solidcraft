@@ -1,0 +1,20 @@
+{
+ "description": "An outline whose lower side is one cubic with a very short last handle, as a letter traced from a picture has (#15301). The curve x = 3t - t^3, y = 0.01 t^3 turns tightest just inside its end, with a radius of 1.5e-4 mm, and the extrude was refused as a bad curve cusp. The outline is the 2 x 1 rectangle less 0.01/4 under the curve. The first body is the outline extruded 2 mm: 2 (2 - 0.0025) = 3.995 mm3. The second is a 4 x 3 x 3 block on a slanted plane with the same outline cut 2 mm into it: 36 - 3.995 = 32.005 mm3.",
+ "commands": [
+  {"command": "sketch.create", "params": {"plane": "XY", "name": "Outline"}},
+  {"command": "sketch.spline.control_point", "params": {"points": [[0, 0], [1, 0], [2, 0], [2, 0.01]]}},
+  {"command": "sketch.line", "params": {"points": [[2, 0.01], [2, 1], [0, 1], [0, 0]]}},
+  {"command": "sketch.finish", "params": {}},
+  {"command": "solid.extrude", "params": {"sketch": "Outline", "distance": 2, "operation": "new", "body_name": "Letter"}},
+  {"command": "sketch.create", "params": {"plane": {"origin": [20, 0, 0], "x_dir": [0, 1, -1], "y_dir": [-2, 1, 1]}, "name": "BlockSide"}},
+  {"command": "sketch.line", "params": {"points": [[-1, -1], [3, -1], [3, 2], [-1, 2], [-1, -1]]}},
+  {"command": "sketch.finish", "params": {}},
+  {"command": "solid.extrude", "params": {"sketch": "BlockSide", "distance": 3, "operation": "new", "body_name": "Block"}},
+  {"command": "sketch.create", "params": {"plane": {"origin": [20, 0, 0], "x_dir": [0, 1, -1], "y_dir": [-2, 1, 1]}, "name": "CutOutline"}},
+  {"command": "sketch.spline.control_point", "params": {"points": [[0, 0], [1, 0], [2, 0], [2, 0.01]]}},
+  {"command": "sketch.line", "params": {"points": [[2, 0.01], [2, 1], [0, 1], [0, 0]]}},
+  {"command": "sketch.finish", "params": {}},
+  {"command": "solid.extrude", "params": {"sketch": "CutOutline", "distance": 2, "operation": "cut", "targets": ["Block"]}},
+  {"command": "inspect.measure", "params": {}}
+ ]
+}

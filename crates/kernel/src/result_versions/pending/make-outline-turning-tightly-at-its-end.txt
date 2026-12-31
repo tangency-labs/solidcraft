@@ -1,0 +1,1 @@
+make: an outline whose curve turns very tightly just before its end, as a traced letter has, extrudes and revolves instead of being refused as a bad curve cusp (#15301)

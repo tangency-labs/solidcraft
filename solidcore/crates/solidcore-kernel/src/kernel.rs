@@ -4512,6 +4512,47 @@ pub struct MemoKeyText(
     #[allow(dead_code)] pub(crate) RefCell<Option<(Box<dyn core::any::Any + Send>, String)>>,
 );
 
+/// How a sweep takes a profile curve that turns too tightly at an end or just inside one for the
+/// check of its result, in the direction the curve lies or in another
+/// (`BSplineCurve::split_bends_beside_ends`, tangency-labs/solidcraft#15301).
+///
+/// By default such a curve is swept whole, and the sweep counts it. The bodies that pass their
+/// check that way stay as they are. A caller whose body was refused with the count moved may sweep
+/// again with those curves cut near their ends, exactly, in pieces that pass in every direction.
+#[derive(Debug, Clone, Default)]
+pub struct EndBends {
+    cut: bool,
+    whole: Cell<u64>,
+}
+
+impl EndBends {
+    /// Such curves are cut where `cut`, and otherwise swept whole; none is counted yet.
+    #[must_use]
+    pub const fn cutting(cut: bool) -> Self {
+        Self {
+            cut,
+            whole: Cell::new(0),
+        }
+    }
+
+    /// Whether such curves are cut.
+    #[must_use]
+    pub const fn cuts(&self) -> bool {
+        self.cut
+    }
+
+    /// How many curves were swept whole that could have been cut.
+    #[must_use]
+    pub fn left_whole(&self) -> u64 {
+        self.whole.get()
+    }
+
+    /// Counts one curve swept whole.
+    pub(crate) fn note_whole(&self) {
+        self.whole.set(self.whole.get().saturating_add(1));
+    }
+}
+
 /// Per-session kernel state passed to operations (upstream `SmContext`).
 ///
 /// A `Kernel` is `Send` (it can move between threads) and holds no global state, so
@@ -4556,6 +4597,10 @@ pub struct Kernel {
     /// away (`false` by default). A chamfer's distance and angle held at every station, proved
     /// whatever [`Self::certify_geometry`], is sampled then. A caller sets it per call.
     pub trying_size: bool,
+    /// Not upstream: how a swept profile's curves that turn too tightly for the check of the
+    /// result in some direction are taken ([`EndBends`]; whole by default). A caller sets it per
+    /// call.
+    pub end_bends: EndBends,
     /// Opt-in fixes of upstream defects (all off: upstream behaviour).
     pub fixes: UpstreamFixes,
     /// Optional cooperative cancellation token polled at outer solver, trace, cache,
@@ -4876,6 +4921,7 @@ impl Kernel {
             memoize_curve_caches: k.memoize_curve_caches,
             certify_geometry: k.certify_geometry,
             trying_size: k.trying_size,
+            end_bends: EndBends::cutting(k.end_bends.cuts()),
             fixes: k.fixes,
             cancel: k.cancel.clone(),
             notify_records: crate::topology::topology::NotifyRecords::new(),
@@ -5095,6 +5141,7 @@ impl Kernel {
             memoize_curve_caches: true,
             certify_geometry: true,
             trying_size: false,
+            end_bends: EndBends::default(),
             fixes: UpstreamFixes::default(),
             cancel: None,
             notify_records: crate::topology::topology::NotifyRecords::new(),

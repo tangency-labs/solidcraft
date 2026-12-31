@@ -10334,3 +10334,53 @@ fn a_swept_profile_is_the_same_solid_from_any_start_corner() {
         }
     }
 }
+
+/// A curve that turns too tightly for the body check just inside its end is swept whole and
+/// counted, and with [`solidcore_ops::session::cutting_end_bends`] cut there into the same shape
+/// (tangency-labs/solidcraft#15301).
+///
+/// The outline is the 2 x 1 rectangle with the cubic `x = 3t - t^3`, `y = h t^3` for its lower
+/// side. Its radius of curvature is `1.5 ((1 - t^2)^2 + h^2 t^4)^1.5 / (h t)`, smallest at
+/// `1 - t = 5 h^2 / 12`, where it is `1.5 h^2`: 1.5e-4 for h = 0.01, below the curve's size, 2,
+/// over 1e4. Under the cubic lies the integral of `h t^3 (3 - 3 t^2)`, `h / 4`, so 2 high the solid
+/// holds `2 (2 - h / 4)`. The bound is the 1e-6 zone tolerance over its area, under 17.
+#[test]
+fn a_curve_that_turns_tightly_beside_its_end_is_cut_only_when_asked() {
+    use solidcore_ops::session::{cutting_end_bends, end_bends_left_whole};
+    rig_fixes();
+    let h = 0.01;
+    let outline = |h: f64| {
+        let points = [[0.0, 0.0], [1.0, 0.0], [2.0, 0.0], [2.0, h]].map(|[x, y]| [x, y, 0.0, 1.0]);
+        let cubic = Curve::Nurbs {
+            degree: 3,
+            points: points.to_vec(),
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        };
+        let (a, b, c) = ([2.0, h, 0.0], [2.0, 1.0, 0.0], [0.0, 1.0, 0.0]);
+        vec![cubic, line(a, b), line(b, c), line(c, [0.0; 3])]
+    };
+    let made = |h: f64| extrude(&outline(h), Z, 2.0, 0.0, DraftCorner::default(), true).unwrap();
+
+    let before = end_bends_left_whole();
+    let whole = made(h);
+    let counted = end_bends_left_whole();
+    assert!(counted > before, "the cubic is counted");
+    assert_eq!(whole.to_record().unwrap().0.faces.len(), 6);
+    assert!(!whole.check(CheckLevel::All).unwrap().is_valid());
+
+    let cut = cutting_end_bends(true, || made(h));
+    assert_eq!(end_bends_left_whole(), counted, "nothing is left whole");
+    assert!(cut.to_record().unwrap().0.faces.len() > 6);
+    let report = cut.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report:?}");
+    let (volume, want) = (cut.volume(1e-6).unwrap(), 2.0 * (2.0 - h / 4.0));
+    assert!((volume - want).abs() < 1.7e-5, "{volume}, not {want}");
+
+    // h = 0.5 turns nowhere so tightly (1.5 h^2 = 0.375 is far above 2 sqrt(3) / 1e4): it is
+    // neither counted nor cut
+    for on in [false, true] {
+        let round = cutting_end_bends(on, || made(0.5));
+        assert_eq!(round.to_record().unwrap().0.faces.len(), 6, "{on}");
+    }
+    assert_eq!(end_bends_left_whole(), counted);
+}

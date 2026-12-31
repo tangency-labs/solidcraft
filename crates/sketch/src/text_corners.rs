@@ -141,7 +141,9 @@ pub(crate) fn corner_for(loops: &[Vec<Seg2>], noise: f64, height: f64) -> Result
     }
     #[cfg(test)]
     WORKED_OUT.set(WORKED_OUT.get() + 1);
-    let answer = find_corner(loops, noise, height)?;
+    // Asked of the kernel as it builds first, whatever try of a feature this is part of: the answer
+    // is kept for every later one.
+    let answer = solidcraft_kernel::rigor::cutting_end_bends(false, || find_corner(loops, noise, height))?;
     if let Ok(mut answers) = answers.lock() {
         if answers.len() >= KEPT {
             answers.clear();
