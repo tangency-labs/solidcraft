@@ -170,6 +170,79 @@ impl<'a, T: Bits> Pool<'a, T> {
     }
 }
 
+/// Most values with one hash a [`HeldGeometry`] compares a value with. Values that differ seldom
+/// have the same hash, unless a file was made so that they do: it then shares less, and reading it
+/// takes no longer.
+const SAME_HASH: usize = 8;
+
+/// The spline forms and pcurves of many records, each value held once ([`HeldGeometry::hold`]).
+///
+/// A part placed many times has the same pcurves in every copy, to the bit: a rigid motion moves
+/// its points and leaves its parameters. Records read one by one from a file each have their own.
+#[derive(Debug, Default)]
+pub struct HeldGeometry {
+    surfaces: Held<Surface>,
+    curves: Held<Curve>,
+    traces: Held<Curve2>,
+}
+
+/// The values of one kind held so far, by the hash of their bits.
+#[derive(Debug)]
+struct Held<T>(HashMap<u64, Vec<Shared<T>>>);
+
+impl<T> Default for Held<T> {
+    fn default() -> Self {
+        Held(HashMap::new())
+    }
+}
+
+impl<T: Bits> Held<T> {
+    /// Puts the value held already in the place of an equal one and says so, or holds this one.
+    fn hold(&mut self, value: &mut Shared<T>, scratch: &mut Vec<u64>) -> bool {
+        let Some(hash) = hashed(&**value) else {
+            return false;
+        };
+        let held = self.0.entry(hash).or_default();
+        if held.iter().any(|h| Shared::same(h, value)) {
+            return false;
+        }
+        if let Some(same) = held.iter().find(|h| identical(&***h, &**value, scratch)) {
+            *value = Shared::clone(same);
+            return true;
+        }
+        if held.len() < SAME_HASH {
+            held.push(Shared::clone(value));
+        }
+        false
+    }
+}
+
+impl HeldGeometry {
+    /// Has `brep` hold the spline forms and pcurves it has in common with the records given
+    /// before it, or twice itself, once with them. Returns how many copies of its own it let go.
+    /// The record's value does not change.
+    pub fn hold(&mut self, brep: &mut Brep) -> usize {
+        let mut scratch = Vec::new();
+        let mut let_go = 0;
+        for face in &mut brep.faces {
+            if let Some(form) = &mut face.nurbs {
+                let_go += usize::from(self.surfaces.hold(form, &mut scratch));
+            }
+            for l in &mut face.loops {
+                if let Loop::Edges { edges } = l {
+                    for used in edges {
+                        let_go += usize::from(self.traces.hold(&mut used.pcurve, &mut scratch));
+                    }
+                }
+            }
+        }
+        for form in brep.edges.iter_mut().filter_map(|e| e.nurbs.as_mut()) {
+            let_go += usize::from(self.curves.hold(form, &mut scratch));
+        }
+        let_go
+    }
+}
+
 fn pcurves(brep: &Brep) -> impl Iterator<Item = &Shared<Curve2>> {
     let uses = brep.faces.iter().flat_map(|f| &f.loops);
     uses.filter_map(|l| match l {
@@ -255,6 +328,43 @@ mod tests {
         let values: Vec<_> = [0.5, 0.5, 0.5, 0.25].map(|x| Shared::from(line(x))).into();
         let pool = Pool::new(values.iter());
         assert_eq!(pool.0.values().map(Vec::len).sum::<usize>(), 2);
+    }
+
+    /// Four values, two of them equal to the bit and one equal only to `==`: one copy is let go,
+    /// and a value held already is not counted again.
+    #[test]
+    fn values_of_many_records_are_held_once() {
+        let mut held = Held::default();
+        let mut values = [0.0, 0.5, -0.0, 0.5].map(|x| Shared::from(line(x)));
+        let mut hold = |v: &mut Shared<Curve2>| held.hold(v, &mut Vec::new());
+        assert_eq!(
+            values.each_mut().map(&mut hold),
+            [false, false, false, true]
+        );
+        assert_eq!(values.each_mut().map(&mut hold), [false; 4]);
+        assert!(Shared::same(&values[1], &values[3]));
+        assert!(!Shared::same(&values[0], &values[2]));
+        let Curve2::Spline { points, .. } = &*values[2] else {
+            panic!("a line is a spline");
+        };
+        assert!(points[0][0].is_sign_negative());
+    }
+
+    /// Values a file made to have one hash are compared with [`SAME_HASH`] of them at most.
+    #[test]
+    fn values_with_one_hash_are_held_up_to_a_limit() {
+        let mut held = Held::default();
+        let hash = hashed(&line(0.5)).unwrap();
+        let others = (1_u32..)
+            .take(SAME_HASH)
+            .map(|i| Shared::from(line(f64::from(i))));
+        held.0.insert(hash, others.collect());
+        for _ in 0..2 {
+            let mut value = Shared::from(line(0.5));
+            assert!(!held.hold(&mut value, &mut Vec::new()));
+            assert_eq!(*value, line(0.5));
+        }
+        assert_eq!(held.0[&hash].len(), SAME_HASH);
     }
 
     #[test]

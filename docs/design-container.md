@@ -240,6 +240,12 @@ SHA-256 of their encoding), and a placed copy of a repeated part (an instance fr
 a STEP assembly) records the part and its matrix, so it shows that part's display
 again instead of being meshed on its own.
 
+Each placed copy is a slice of its own, whole. When the bodies are read, what they have in
+common to the bit is held in memory once for all of them: the curves that trim their faces,
+in each face's own parameters, which a placement leaves as they are, their spline forms, their
+history, and the import sources of their faces. Each body keeps its own geometry in space, and
+is written again as it was.
+
 A mesh body (an imported STL or 3MF, or a STEP part shown as a mesh of its faces) has no
 B-rep to encode. Its slice starts `SCMESH01`, then the length of a JSON header (u32) and the
 header (its vertex and triangle counts, colour and paint), then each vertex as three f64

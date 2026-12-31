@@ -68,6 +68,33 @@ pub fn decode_native_body(bytes: &[u8]) -> crate::Result<crate::Body> {
     }
 }
 
+/// What bodies read from a file have in common, held once
+/// ([`solidcraft_kernel_solidcore::HeldParts`]).
+#[cfg(feature = "solidcore")]
+pub use solidcraft_kernel_solidcore::HeldParts;
+
+/// The stub build reads no stored body back ([`decode_native_body`]), so none has anything to share.
+#[cfg(not(feature = "solidcore"))]
+#[derive(Debug, Default)]
+pub struct HeldParts(());
+
+#[cfg(not(feature = "solidcore"))]
+impl HeldParts {
+    /// `body` as it is.
+    #[must_use]
+    #[allow(clippy::unused_self)]
+    pub fn hold(&mut self, body: crate::Body) -> crate::Body {
+        body
+    }
+
+    /// None.
+    #[must_use]
+    #[allow(clippy::unused_self)]
+    pub fn let_go(&self) -> usize {
+        0
+    }
+}
+
 /// The stub build has no kernel to write STEP.
 #[cfg(all(test, not(feature = "solidcore")))]
 mod stub_tests {

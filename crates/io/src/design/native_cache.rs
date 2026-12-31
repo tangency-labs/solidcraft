@@ -1170,6 +1170,8 @@ thread_local! {
     pub(super) static VALIDATED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many unique bodies `Encoded::of` sent through native/mesh encoding (tests count it).
     pub(super) static ENCODED_UNIQUE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many equal parts the bodies of the last model cache read hold once (tests count it).
+    pub(super) static LET_GO: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Who computes the converted STEP imports this build keeps ([`super::ImportCache`]'s
@@ -1277,6 +1279,10 @@ pub(super) fn read_bodies<R: Read + Seek>(reader: &mut PackageReader<R>, payload
     length.and_then(|length| repeats::unpack(&data, length)).ok_or_else(|| invalid("packed model cache bodies"))
 }
 
+/// How many stored bodies are decoded before what they have in common is shared: enough to keep
+/// every thread busy, few enough that their own copies of it do not add up.
+const DECODED_AT_ONCE: usize = 256;
+
 /// The model `manifest` ([`read_manifest`]) describes, its bodies decoded from `reader`'s
 /// payload.
 pub(super) fn decode_geometry<R: Read + Seek>(reader: &mut PackageReader<R>, mut manifest: Value) -> Result<SavedModel> {
@@ -1301,8 +1307,18 @@ pub(super) fn decode_geometry<R: Read + Seek>(reader: &mut PackageReader<R>, mut
     if end != data.len() {
         return Err(invalid("trailing cached data"));
     }
-    let decoded = solidcraft_kernel::map_on_threads(&parts, 16, |bytes| decode_cached_body(bytes));
-    let unique = decoded.into_iter().map(Option::flatten).collect::<Option<Vec<_>>>().ok_or_else(|| invalid("cached body"))?;
+    // The copies of a part are stored whole, each a slice of its own: what they have in common is
+    // held once. A batch at a time, so what a body lets go of is not kept until all are read.
+    let mut held = solidcraft_kernel::HeldParts::default();
+    let mut unique = Vec::with_capacity(parts.len());
+    for batch in parts.chunks(DECODED_AT_ONCE) {
+        for body in solidcraft_kernel::map_on_threads(batch, 16, |bytes| decode_cached_body(bytes)) {
+            unique.push(held.hold(body.flatten().ok_or_else(|| invalid("cached body"))?));
+        }
+    }
+    log::debug!("model cache: {} bodies read, {} equal parts of them held once", unique.len(), held.let_go());
+    #[cfg(test)]
+    LET_GO.with(|n| n.set(held.let_go()));
     let body = |v: Option<&Value>| unique.get(count(v)?).ok_or_else(|| invalid("cached body index"));
     let shares = manifest
         .get("shares")

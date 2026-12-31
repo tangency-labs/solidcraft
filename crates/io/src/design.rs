@@ -4204,6 +4204,46 @@ mod tests {
         }
     }
 
+    /// A block and two placed copies of it, one moved and one turned as well, are three slices. A
+    /// block has 12 edges, each on two faces, so 24 pcurves. A placement leaves them all as they
+    /// are, and gives both copies one history: every face and edge from the same one of the part.
+    /// Opened, each copy lets go of its 24 pcurves, and the second of its history: 2 * 24 + 1 more
+    /// than the block read alone, whose equal faces have equal pcurves too. The bodies stay three,
+    /// each with its own record, no kernel form is made, and each is written again as it was.
+    #[test]
+    fn opened_copies_of_a_part_hold_its_pcurves_and_history_once() {
+        use cad_values::Vec3;
+        use solidcraft_kernel::api::record::brep::{Loop, Shared};
+        let part = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 20., 30.)).unwrap();
+        let placed = |x: f64, angle: f64| solidcraft_kernel::transform(&part, Vec3::new(x, 0., 0.), Vec3::ZERO, Vec3::Z, angle).unwrap();
+        let doc = document();
+        let open = |bodies: Vec<solidcraft_kernel::Body>| {
+            let bytes = write_design_container_with_cache(&doc, DesignCompression::Fast, None, Some(&saved_model(bodies))).unwrap();
+            let read = DesignContainerReader::new(Cursor::new(&bytes)).unwrap().geometry().unwrap();
+            (read.bodies, native_cache::LET_GO.with(std::cell::Cell::get))
+        };
+        let (_, alone) = open(vec![part.clone()]);
+        assert!(alone < 24);
+        let saved = vec![part.clone(), placed(50., 0.), placed(90., 0.7)];
+        let (read, let_go) = open(saved.clone());
+        assert_eq!(let_go, alone + 2 * 24 + 1);
+        let pcurves = |body: &solidcraft_kernel::Body| -> Vec<_> {
+            let uses = body.try_record().unwrap().faces.iter().flat_map(|f| &f.loops);
+            uses.filter_map(|l| if let Loop::Edges { edges } = l { Some(edges) } else { None }).flatten().map(|u| u.pcurve.clone()).collect()
+        };
+        let first = pcurves(&read[0]);
+        assert_eq!(first.len(), 24);
+        for copy in &read[1..] {
+            assert!(pcurves(copy).iter().zip(&first).all(|(a, b)| Shared::same(a, b)));
+            assert_ne!(copy.solid_id(), read[0].solid_id());
+        }
+        assert!(std::ptr::eq(read[1].history().unwrap(), read[2].history().unwrap()));
+        for (a, b) in saved.iter().zip(&read) {
+            assert!(!b.holds_kernel_form());
+            assert_eq!(solidcraft_kernel::encode_native_body(a).unwrap(), solidcraft_kernel::encode_native_body(b).unwrap());
+        }
+    }
+
     #[test]
     fn the_native_cache_carries_a_mesh_bodys_fan_diagonals() {
         use cad_values::Vec3;
