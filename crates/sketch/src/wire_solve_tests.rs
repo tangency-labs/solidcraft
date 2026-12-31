@@ -189,6 +189,49 @@ fn a_closed_3d_equation_curve_that_opens_keeps_a_line_at_its_start() {
     }
 }
 
+/// A closed 3D equation curve with constraints on both of its ends, which are one point, opens
+/// (#45626): each thing they say is kept once, at the start. A joint is kept once whichever end
+/// was joined first, of two dimensions the one that drives stays, and the two ends mirrored
+/// across a plane become the start on that plane.
+#[test]
+fn a_closed_3d_equation_curve_that_opens_keeps_what_held_both_ends_once() {
+    let corner = v(0.0, 0.0, 5.0);
+    let closed = [corner, v(10.0, 0.0, 5.0), v(10.0, 10.0, 5.0), v(0.0, 10.0, 5.0), corner];
+    let opened = |hold: &dyn Fn(&mut Sketch, WirePoint, WirePoint)| {
+        let mut sk = Sketch::new();
+        let c = sk.add_equation_wire(&closed, equation()).unwrap();
+        let (start, end) = (WirePoint { wire: c.clone(), index: 0 }, WirePoint { wire: c.clone(), index: 4 });
+        hold(&mut sk, start.clone(), end);
+        assert!(!sk.wire_constraints.is_empty());
+        sk.replace_equation_wire(&c, &closed[..4], equation()).unwrap();
+        (sk, start)
+    };
+    let (sk, start) = opened(&|sk, start, end| {
+        let l = line(sk, corner, v(0.0, 0.0, 30.0));
+        for b in [end, start] {
+            sk.add_wire_constraint(WireConstraintKind::Coincident { a: WirePoint { wire: l.clone(), index: 0 }, b }).unwrap();
+        }
+    });
+    assert_eq!(sk.wire_constraints.len(), 1);
+    assert!(matches!(&sk.wire_constraints[0].kind, WireConstraintKind::Coincident { b, .. } if *b == start));
+    for driven_first in [true, false] {
+        let (sk, start) = opened(&|sk, start, end| {
+            for (p, driven) in [(start, driven_first), (end, !driven_first)] {
+                let height = WireConstraintKind::PlaneDistance { p, plane: OriginPlane::Xy.into(), reversed: false, value: 5.0 };
+                sk.add_wire_dimension(height, None, driven).unwrap();
+            }
+        });
+        assert_eq!(sk.wire_constraints.len(), 1);
+        assert!(!sk.wire_constraints[0].driven, "the driving one is kept");
+        assert!(matches!(&sk.wire_constraints[0].kind, WireConstraintKind::PlaneDistance { p, .. } if *p == start));
+    }
+    let (sk, start) = opened(&|sk, a, b| {
+        sk.add_wire_constraint(WireConstraintKind::Symmetric { a, b, plane: OriginPlane::Xy.into() }).unwrap();
+    });
+    assert_eq!(sk.wire_constraints.len(), 1);
+    assert_eq!(sk.wire_constraints[0].kind, WireConstraintKind::OnPlane { p: start, plane: OriginPlane::Xy.into() });
+}
+
 /// A Fix on the ends of a 3D equation curve holds them where the edited formulas put them, not
 /// where they were: the curve is not pulled back to its old end (#45626).
 #[test]

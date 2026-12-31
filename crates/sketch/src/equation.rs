@@ -380,12 +380,15 @@ impl Sketch {
         let end = if opens { 0 } else { at.len().saturating_sub(1) };
         let mut kept: Vec<WireConstraint> = Vec::with_capacity(self.wire_constraints.len());
         for mut c in std::mem::take(&mut self.wire_constraints) {
-            let mut on_end = false;
+            let mut names_end = false;
             let holds = c.kind.named_points_mut().into_iter().filter(|p| p.wire == wire).all(|p| match p.index {
-                0 => true,
+                0 => {
+                    names_end = true;
+                    true
+                }
                 i if i == old_end => {
                     p.index = end;
-                    on_end = true;
+                    names_end = true;
                     true
                 }
                 _ => old.len() == at.len(),
@@ -393,26 +396,37 @@ impl Sketch {
             if !holds {
                 continue;
             }
-            if opens && on_end {
-                // On the start now: between the two ends it says nothing any more, and a joint to
-                // both of them would be there twice.
-                let one_point = match &c.kind {
-                    WireConstraintKind::Coincident { a, b }
-                    | WireConstraintKind::Symmetric { a, b, .. }
-                    | WireConstraintKind::Distance { a, b, .. }
-                    | WireConstraintKind::AxisDistance { a, b, .. } => a == b,
-                    _ => false,
-                };
-                if one_point || kept.iter().any(|k| k.kind.same_as(&c.kind) || k.kind.same_dimension(&c.kind)) {
-                    continue;
-                }
-            }
             // A Fix holds the point where the formulas put it, not where they had it.
             if let WireConstraintKind::Fix { p, at: held, .. } = &mut c.kind
                 && p.wire == wire
                 && let Some(now) = at.get(p.index)
             {
                 *held = *now;
+            }
+            if opens && names_end {
+                // Both ends are the start now. A point that is its own mirror image is on the
+                // plane; joined to itself, or at a distance from itself, it says nothing.
+                match &c.kind {
+                    WireConstraintKind::Symmetric { a, b, plane } if a == b => {
+                        c.kind = WireConstraintKind::OnPlane { p: a.clone(), plane: plane.clone() };
+                    }
+                    WireConstraintKind::Coincident { a, b }
+                    | WireConstraintKind::Distance { a, b, .. }
+                    | WireConstraintKind::AxisDistance { a, b, .. }
+                        if a == b =>
+                    {
+                        continue;
+                    }
+                    _ => {}
+                }
+                // What held both ends alike says one thing twice: once is enough, and a
+                // dimension that drives is the one to keep.
+                if let Some(twice) = kept.iter_mut().find(|k| k.kind.same_as(&c.kind) || k.kind.same_dimension(&c.kind)) {
+                    if twice.driven && !c.driven {
+                        *twice = c;
+                    }
+                    continue;
+                }
             }
             kept.push(c);
         }
