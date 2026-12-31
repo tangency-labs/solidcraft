@@ -7310,7 +7310,7 @@ impl OffsetFacesExecutive {
         match b.with_rollback(
             |b| {
                 self.move_past_plain_holes(k, b, faces, distance, tol)?;
-                if cut_edges::corner_left(b, &corners, distance)? {
+                if corners.one_left(k, b, distance, self.followed > 0)? {
                     return Err(self.refuse(OffsetFacesRefusal::NotPutBack, CORNER_LEFT, None));
                 }
                 Ok(())

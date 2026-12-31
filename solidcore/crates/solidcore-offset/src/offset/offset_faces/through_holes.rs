@@ -23,7 +23,7 @@
 //! [`close_openings`] closes the openings of picked faces the same way, for good, by straight lines
 //! only.
 
-use super::cut_edges::{corner_left, cut_corners};
+use super::cut_edges::cut_corners;
 use super::cut_rounds::{facing, touches};
 use super::holes::{cylinder_of, same_cylinder, Cylinder};
 use super::{
@@ -1028,7 +1028,7 @@ fn first_through_hole(k: &Kernel, b: &mut Brep, tol: f64) -> Result<Option<Throu
 /// The first hole or boss across an edge of the faces marked moved.
 fn first_hole_across_an_edge(k: &Kernel, b: &mut Brep, tol: f64) -> Result<Option<ThroughHole>> {
     let moved = marked_moved(b)?;
-    let walls: Vec<FaceId> = cut_corners(k, b, &moved)?.iter().map(|c| c.by).collect();
+    let walls = cut_corners(k, b, &moved)?.walls;
     first_hole_of(k, b, &walls, tol, Across::Edge)
 }
 
@@ -1209,6 +1209,33 @@ impl Drill {
         Ok(true)
     }
 
+    /// How many walls `b` has on the drill's cylinder, the pieces of one that meet counted once. The
+    /// hole or the boss put back is one more. A second one is a hole in something that the move
+    /// brought into the drill's way.
+    fn walls(&self, k: &Kernel, b: &Brep, tol: f64) -> Result<usize> {
+        let mut pieces = Vec::new();
+        for f in all_faces(b, None)? {
+            if cylinder_of(k, b, f, tol)?.is_some_and(|c| same_cylinder(&self.cylinder, &c, tol)) {
+                pieces.push(f);
+            }
+        }
+        let mut walls = 0;
+        while let Some(first) = pieces.pop() {
+            walls += 1;
+            let mut wall = vec![first];
+            while let Some(f) = wall.pop() {
+                for e in face_edges(b, f)? {
+                    if let Some(g) = face_across(b, e, f)? {
+                        if let Some(i) = pieces.iter().position(|&p| p == g) {
+                            wall.extend(take_at(&mut pieces, i));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(walls)
+    }
+
     fn solid(&self, k: &mut Kernel, frame: &Axis2Placement, height: f64) -> Result<Brep> {
         create_cylinder_on(k, frame, self.cylinder.radius(), height)
     }
@@ -1224,7 +1251,7 @@ impl OffsetFacesExecutive {
     /// (not in the fork) The move `how` of the faces marked moved, made with the holes of `across`
     /// filled and drilled again after it. `None` where there is no such hole, one does not
     /// fill, no round follows where the holes are through rounds, a corner of a cut edge stays
-    /// where it was, or a drill does not go through or leaves nothing of the hole.
+    /// where it was, or a drill does not go through, leaves nothing of the hole or makes two of it.
     ///
     /// # Errors
     ///
@@ -1272,12 +1299,14 @@ impl OffsetFacesExecutive {
             return Ok(None);
         }
         let corners = match across {
-            Across::Round => Vec::new(),
-            Across::Edge => cut_corners(k, b, &moved)?,
+            Across::Round => None,
+            Across::Edge => Some(cut_corners(k, b, &moved)?),
         };
         self.follow_with_picked(k, b, &moved, Vec::new(), Move::By { distance, tol }, tol)?;
-        if corner_left(b, &corners, distance)? {
-            return Ok(None);
+        if let Some(corners) = corners {
+            if corners.one_left(k, b, distance, self.followed > 0)? {
+                return Ok(None);
+            }
         }
         // the hole kept a round beside the moved faces from following, and with the hole filled
         // none follows: it would stay behind, beside a step
@@ -1286,13 +1315,15 @@ impl OffsetFacesExecutive {
         }
         for drill in drills.iter_mut().rev() {
             drill.take_end_along(distance);
-            let had = all_faces(b, None)?.len();
+            let (had, walls) = (all_faces(b, None)?.len(), drill.walls(k, b, tol)?);
             if !drill.cut(k, b, drill.past(distance), tol)? {
                 return Ok(None);
             }
             // (a face moved past a hole's floor or a boss's top leaves nothing of it)
             let own = 1 + usize::from(drill.end.is_some());
-            if across == Across::Edge && all_faces(b, None)?.len() < had + own {
+            if across == Across::Edge
+                && (all_faces(b, None)?.len() < had + own || drill.walls(k, b, tol)? != walls + 1)
+            {
                 return Ok(None);
             }
         }
