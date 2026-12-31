@@ -6579,10 +6579,10 @@ fn whole_or_refused(
     let stayed = kernel.short_walls.take_stayed();
     let kept = again.and_then(|made| {
         let shell = &made.shell;
-        let whole = !wall_room::opening_lost(kernel, original, shell, faces, &[], wall)?
-            && !(stayed
-                && wall_room::opening_partly_lost(kernel, original, shell, faces, &[], wall)?)
-            && wall_room::wall_kept(kernel, original, shell, faces, wall)?;
+        let lost = wall_room::opening_lost(kernel, original, shell, faces, &[], wall)?
+            || (stayed
+                && wall_room::opening_partly_lost(kernel, original, shell, faces, &[], wall)?);
+        let whole = !lost && wall_room::wall_kept(kernel, original, shell, faces, wall)?;
         Ok(whole.then_some(made))
     });
     match kept {
