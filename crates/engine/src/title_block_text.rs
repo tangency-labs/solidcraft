@@ -441,7 +441,13 @@ pub fn lay(
             Ok((lines, at))
         });
         let mut value = match (&cell.kind, shown_in(&cell.name)) {
-            (CellKind::Text(text), Some(value)) => Some(value_lines(text, value_box, fonts, value, right_to_left, as_saved, &mut notes)),
+            (CellKind::Text(text), Some(value)) => {
+                let built_in_caption = cell.label.is_none()
+                    && solidcraft_doc::drawing::gost::is_gost_block(Some(block))
+                    && solidcraft_doc::drawing::gost::caption_message(&cell.name).is_some()
+                    && shown.iter().find(|shown| shown.name == cell.name).is_some_and(|shown| shown.replaced.is_none());
+                Some(value_lines(text, value_box, fonts, value, right_to_left, as_saved, built_in_caption, &mut notes))
+            }
             _ => None,
         };
         if let (false, CellKind::Text(text), Some(Ok((lines, at)))) = (as_saved, &cell.kind, &mut value)
@@ -571,6 +577,7 @@ pub(crate) fn value_lines(
     value: &str,
     right_to_left: bool,
     as_saved: bool,
+    built_in_caption: bool,
     notes: &mut Vec<Note>,
 ) -> Result<(PaperLines, Vec2), SketchError> {
     let side = text.align.on_paper(right_to_left);
@@ -579,7 +586,7 @@ pub(crate) fn value_lines(
         return value_as_saved(text, value_box, fonts, value, side, &style, notes);
     }
     notes.extend(text.fit.warn_chars(value).map(Note::Fit));
-    fitted(value_box, fonts, value, text.cap_mm, text.fit.wrap, text.fit.middle, side, &style, notes)
+    fitted(value_box, fonts, value, text.cap_mm, text.fit.wrap, text.fit.middle, side, &style, built_in_caption, notes)
 }
 
 /// `value` whole in `value_box` (#22084), as any text of a title block that is too large for its cell: in the
@@ -589,8 +596,10 @@ pub(crate) fn value_lines(
 /// however few they are; else a single one stands in the middle. Smaller than `cap_mm`, `notes` says so
 /// ([`Warning::Width`]). Where it doesn't fit at [`LEAST_CAP_MM`] either, the letters get smaller until it
 /// does, as a text cut short could be read as all there is, and `notes` says that it is too long
-/// ([`Warning::TooLong`]).
-#[expect(clippy::too_many_arguments, reason = "a text's cell and its style, from its two callers")]
+/// ([`Warning::TooLong`]). A built-in caption already authored at [`LEAST_CAP_MM`] or below
+/// (`small_caption`) may shrink past it with only [`Warning::Width`]: the smallest standard size was
+/// chosen for it, and it stays whole rather than being reported too long.
+#[expect(clippy::too_many_arguments, reason = "a text's cell and its style, from its callers")]
 fn fitted(
     value_box: Aabb2,
     fonts: &PaperFonts,
@@ -600,6 +609,7 @@ fn fitted(
     middle: bool,
     side: HAlign,
     style: &TextStyle,
+    small_caption: bool,
     notes: &mut Vec<Note>,
 ) -> Result<(PaperLines, Vec2), SketchError> {
     let width = value_box.size().x;
@@ -629,10 +639,7 @@ fn fitted(
     // One row, in letters as large as its width lets them be.
     let own = fonts.lines(value, cap_mm, None, style)?;
     let one = (cap_mm * width / widest(&own).max(EPS) * (1.0 - 1e-9)).min(cap_mm);
-    // A caption already authored at or below GOST's smallest lettering size (1.8 mm) keeps only
-    // its width warning when it has to go smaller to stay whole in its cell: the author already
-    // chose the smallest standard size, and it is complete, not too long for the cell.
-    let least = if cap_mm <= LEAST_CAP_MM + EPS { FLOOR_CAP_MM.min(cap_mm) } else { LEAST_CAP_MM.min(cap_mm) };
+    let least = if small_caption && cap_mm <= LEAST_CAP_MM + EPS { FLOOR_CAP_MM.min(cap_mm) } else { LEAST_CAP_MM.min(cap_mm) };
     // The largest between `low`, which may not fit itself, and `high`, which doesn't, with its rows.
     let largest = |mut low: f64, mut high: f64| -> Result<Option<(f64, (PaperLines, Vec2))>, SketchError> {
         let Some(set) = broken(low)? else { return Ok(None) };
@@ -705,10 +712,10 @@ fn label_rows(
     // there only when one of the smallest letters doesn't do.
     let rows = |high: f64| Aabb2 { min: Vec2::ZERO, max: Vec2::new(width, cap_mm + high) };
     let mut said = Vec::new();
-    let mut set = (fitted(rows(0.0), fonts, text, cap_mm, true, false, side, &style, &mut said)?.0, 0.0);
+    let mut set = (fitted(rows(0.0), fonts, text, cap_mm, true, false, side, &style, false, &mut said)?.0, 0.0);
     if said.contains(&Note::Fit(Warning::TooLong)) && below > 0.0 {
         said.clear();
-        let (lines, at) = fitted(rows(below), fonts, text, cap_mm, true, false, side, &style, &mut said)?;
+        let (lines, at) = fitted(rows(below), fonts, text, cap_mm, true, false, side, &style, false, &mut said)?;
         let up = if lines.lines.len() > 1 { at.y - below } else { 0.0 };
         set = (lines, up);
     }
@@ -933,7 +940,7 @@ fn frame_text(field: &FrameField, text: &str, fonts: &PaperFonts) -> Result<(Pap
     let local = cad_geom::drawing_frame::field_box(field.along_mm, field.across_mm, PADDING_MM);
     let (along_room, across_room) = (local.max.x, local.max.y);
     let mut notes = Vec::new();
-    let (mut lines, mut at) = fitted(local, fonts, text, field.cap_mm, true, true, HAlign::Centre, &style, &mut notes)?;
+    let (mut lines, mut at) = fitted(local, fonts, text, field.cap_mm, true, true, HAlign::Centre, &style, false, &mut notes)?;
     let own = fonts.lines("", field.cap_mm, None, &style)?;
     let cap = cad_geom::drawing_frame::pitch_scaled_cap(field.cap_mm, lines.pitch, own.pitch);
     let height = cad_geom::drawing_frame::text_block_height(cap, lines.pitch, lines.lines.len());

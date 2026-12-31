@@ -1651,17 +1651,17 @@ fn the_narrowest_box_and_the_longest_text_are_whole_and_noted() {
     };
     let value_box = Aabb2 { min: Vec2::new(10.0, 10.0), max: Vec2::new(10.2, 14.0) };
     let mut notes = Vec::new();
-    let (lines, _) = value_lines(text, value_box, &fonts, "WWWWW", false, false, &mut notes).unwrap();
+    let (lines, _) = value_lines(text, value_box, &fonts, "WWWWW", false, false, false, &mut notes).unwrap();
     assert_eq!(lines.lines.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(), ["WWWWW"]);
     assert!(notes.contains(&Note::Fit(Warning::Width)) && notes.contains(&Note::Fit(Warning::TooLong)), "{notes:?}");
     // A drawing that prints as an older release saved it draws nothing there, as that release did, and says so.
     let mut as_saved = Vec::new();
-    let (lines, _) = value_lines(text, value_box, &fonts, "WWWWW", false, true, &mut as_saved).unwrap();
+    let (lines, _) = value_lines(text, value_box, &fonts, "WWWWW", false, true, false, &mut as_saved).unwrap();
     assert!(lines.lines.iter().all(|(t, _)| t.is_empty()), "{:?}", lines.lines);
     assert!(as_saved.contains(&Note::Fit(Warning::Width)) && as_saved.contains(&Note::Fit(Warning::Clipped)), "{as_saved:?}");
     let longest = "Wm ".repeat(MAX_TEXT_BYTES / 3);
     let (value_box, mut notes) = (Aabb2 { min: Vec2::ZERO, max: Vec2::new(3.0, 1.8) }, Vec::new());
-    let (lines, at) = value_lines(text, value_box, &fonts, longest.trim(), false, false, &mut notes).unwrap();
+    let (lines, at) = value_lines(text, value_box, &fonts, longest.trim(), false, false, false, &mut notes).unwrap();
     assert_eq!(lines.lines.iter().map(|(t, _)| t.split_whitespace().count()).sum::<usize>(), MAX_TEXT_BYTES / 3);
     assert!(widest(&lines) <= 3.0 + 1e-6 && at.y - lines.pitch * (lines.lines.len() - 1) as f64 >= -1e-6, "{} rows", lines.lines.len());
 }
@@ -1677,7 +1677,7 @@ fn runs_of_spaces_make_no_letters_smaller() {
     for words in [18, 300] {
         let set = |space: &str| {
             let mut notes = Vec::new();
-            let (lines, _) = value_lines(text, value_box, &fonts, &vec!["Wm"; words].join(space), false, false, &mut notes).unwrap();
+            let (lines, _) = value_lines(text, value_box, &fonts, &vec!["Wm"; words].join(space), false, false, false, &mut notes).unwrap();
             (lines.lines, lines.pitch, notes)
         };
         let one = set(" ");
@@ -1704,16 +1704,16 @@ fn japanese_and_chinese_text_takes_the_second_row_of_its_cell() {
     ] {
         let fonts = solidcraft_sketch::PaperFonts::in_dirs(dirs.clone(), "", language, true);
         let mut notes = Vec::new();
-        let (lines, at) = value_lines(text, value_box, &fonts, value, false, false, &mut notes).unwrap();
+        let (lines, at) = value_lines(text, value_box, &fonts, value, false, false, false, &mut notes).unwrap();
         let rows: Vec<&str> = lines.lines.iter().map(|(row, _)| row.as_str()).collect();
         assert_eq!((rows.len(), rows.concat().as_str()), (2, value), "{rows:?}");
         assert!(widest(&lines) <= 65.5 + 1e-6 && at.y - lines.pitch >= -1e-6, "{rows:?} from {at:?}");
         assert_eq!(notes, [Note::Fit(Warning::Width)], "{language}: smaller, and not too long");
-        let (saved, _) = value_lines(text, value_box, &fonts, value, false, true, &mut Vec::new()).unwrap();
+        let (saved, _) = value_lines(text, value_box, &fonts, value, false, true, false, &mut Vec::new()).unwrap();
         assert_eq!(saved.lines.len(), 1, "{language}: {:?}", saved.lines);
 
         let (longest, mut notes) = (value.repeat(MAX_TEXT_BYTES / value.len()), Vec::new());
-        let (lines, _) = value_lines(text, value_box, &fonts, &longest, false, false, &mut notes).unwrap();
+        let (lines, _) = value_lines(text, value_box, &fonts, &longest, false, false, false, &mut notes).unwrap();
         assert_eq!(lines.lines.iter().map(|(row, _)| row.as_str()).collect::<String>(), longest);
         assert!(notes.contains(&Note::Fit(Warning::TooLong)) && widest(&lines) <= 65.5 + 1e-6, "{notes:?}");
     }
@@ -2177,7 +2177,7 @@ fn a_twenty_letter_name_stays_whole_in_the_name_cells() {
         ] {
             assert_eq!(person.chars().count(), 20);
             let mut notes = Vec::new();
-            let (lines, _) = value_lines(text, placed(&s, name).value_box, &fonts, person, false, false, &mut notes).unwrap();
+            let (lines, _) = value_lines(text, placed(&s, name).value_box, &fonts, person, false, false, false, &mut notes).unwrap();
             assert_eq!(lines.lines.len(), 1, "{person} in {name}: on one line");
             assert!(!notes.iter().any(|note| matches!(note, Note::Fit(Warning::Clipped | Warning::TooLong))), "{person} in {name}: {notes:?}");
         }
@@ -2207,6 +2207,19 @@ fn a_gost_drawing_sets_its_russian_captions() {
     assert_eq!(noted.len(), 1, "{noted:?}");
     assert_eq!(noted[0].0, json!("change_number_heading"), "{noted:?}");
     assert!(noted[0].1.to_string().contains("width") && !noted[0].1.to_string().contains("clipped"), "{noted:?}");
+}
+
+/// The smaller threshold belongs to built-in GOST captions only: a long override in the 1.8 mm
+/// heading is reported too long, not silently shrunk below the smallest lettering.
+#[test]
+fn a_long_override_in_the_smallest_gost_heading_is_reported_too_long() {
+    crate::paper_words::install_test_catalogs();
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"}));
+    run(&mut s, "drawing.create", json!({"template": "gost-a3-part"}));
+    typed(&mut s, json!({"change_number_heading": "Изм. ".repeat(20)}));
+    let noted = notes(&mut s, "change_number_heading");
+    assert!(noted.to_string().contains("width") && noted.to_string().contains("too_long"), "{noted}");
 }
 
 /// GOST's rotated captions use the drawing's language. Their cell's length is their width limit,
