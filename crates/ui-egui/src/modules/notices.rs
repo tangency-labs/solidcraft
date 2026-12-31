@@ -168,7 +168,11 @@ impl Notices {
                     } else if *error && crate::issue_report::toast_offers_report(app) {
                         n.respond("report", message("report.report_action"), None, None);
                     }
-                    n.action("messages", message("messages.chip_hint"), ActionRef::Ui(UiAction::OpenPanel { panel: "messages".into() }), None, None);
+                    // Without this action the card takes no click, so one on it reaches the view beneath.
+                    if !tip_over_running_tool(app, *error) {
+                        let open = ActionRef::Ui(UiAction::OpenPanel { panel: "messages".into() });
+                        n.action("messages", message("messages.chip_hint"), open, None, None);
+                    }
                 }
                 n.dismiss();
             });
@@ -227,6 +231,12 @@ impl Notices {
         });
         entries
     }
+}
+
+/// Whether the status is the running tool's own hint. It lies over the view the tool takes its points
+/// in, so a click there is the tool's; only the × is the hint's. Results and errors open Messages.
+fn tip_over_running_tool(app: &SolveApp, error: bool) -> bool {
+    app.status_is_tool_hint && !error && app.tool.is_some()
 }
 
 impl Module<SolveApp> for Notices {

@@ -1183,6 +1183,35 @@ fn status_toast_keeps_the_messages_handle_and_opens_the_message_history() {
     }
 }
 
+/// The running tool's own hint lies over the view it takes points in: a click on it places the
+/// Line's point there instead of opening Messages. Its × still closes it, and once no tool is
+/// running a click on it opens Messages as on any other status.
+#[test]
+fn a_click_on_the_running_tools_hint_goes_to_the_tool() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.settle(); // the turn to the sketch plane
+    h.app.start("sketch.line");
+    h.frames(2);
+    let points = |h: &Harness| h.app.tool.as_ref().map(|tool| tool.pts.len());
+    h.step(&json!({"click": {"handle": "toast:status:close"}})).unwrap();
+    h.frames(2);
+    assert!(h.app.status.is_none(), "the × closes the hint");
+    assert_eq!(points(&h), Some(0), "the × is not the tool's");
+    h.app.set_tool_hint(crate::tools::hint("sketch.line"));
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "status:chip"}})).unwrap();
+    h.frames(2);
+    assert_eq!(points(&h), Some(1), "the click placed the line's first point");
+    assert!(!h.app.messages.open, "the click is not the hint's");
+    h.app.tool = None;
+    h.app.set_tool_hint(crate::tools::hint("sketch.line"));
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "status:chip"}})).unwrap();
+    h.frames(2);
+    assert!(h.app.messages.open, "with no tool running the hint opens Messages");
+}
+
 /// An export refused for a design of a few hundred mesh bodies shows its refusal in the toast
 /// (#25828): the refusal named every mesh, a message too tall for the toast, which then showed
 /// nothing, so the export seemed to end silently.

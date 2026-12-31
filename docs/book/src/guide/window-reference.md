@@ -492,7 +492,8 @@ it is on, the sketch's state no longer shows in the view's top-left corner.
 
 Command messages and errors show for a few seconds in the status chip at the bottom left of the
 view. Click the chip, or choose Help › **Messages…**, for every message of the session: newest
-first, errors in red, each line selectable, with **Copy all** for a bug report.
+first, errors in red, each line selectable, with **Copy all** for a bug report. While a tool is
+running, a click on its own hint goes to the tool, as if the hint were not there; its × closes it.
 
 ## Command search
 
