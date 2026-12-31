@@ -1178,6 +1178,15 @@ fn curves_3d_fills_the_picked_loop_of_a_wire_network() {
     assert!((patched(&mut again).0 - area).abs() < 1e-9);
 }
 
+/// A flat loop named both by its index and by its curves is patched once.
+#[test]
+fn curves_3d_does_not_patch_an_indexed_flat_loop_twice() {
+    let mut s = sketch_3d(&TRIANGLE);
+    let (sides, _) = loop_of_a(&mut s, 0);
+    run(&mut s, "surface.patch", json!({ "sketch": "A", "profiles_3d": [0], "curves_3d": [sides] }));
+    assert_eq!(saved_loops(&s), (vec![0], Vec::new()));
+}
+
 /// Curves that close no loop of their own are refused, and nothing is added.
 #[test]
 fn curves_3d_refuses_curves_that_close_no_loop() {

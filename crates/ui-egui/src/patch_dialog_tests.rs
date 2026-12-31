@@ -260,3 +260,20 @@ fn the_picked_curves_of_a_3d_sketch_fill_their_own_loop() {
     ok(&mut h);
     assert_eq!(shape(&mut h), before);
 }
+
+/// Picking the three sides of one half of a split square fills that half, not also the other one
+/// across the diagonal they share (#45598).
+#[test]
+fn all_the_sides_of_a_listed_loop_fill_it_alone() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create3d", json!({"name": "S"})).unwrap();
+    let half = h.app.run("sketch.line3d", json!({"points": [[0, 0, 0], [20, 0, 0], [20, 20, 0], [0, 0, 0]]})).unwrap();
+    h.app.run("sketch.line3d", json!({"points": [[0, 0, 0], [0, 20, 0], [20, 20, 0]]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let sketch = h.app.session.doc.find_feature("S").unwrap().id;
+    let sides: Vec<String> = serde_json::from_value(half["created"]["wires"].clone()).unwrap();
+    h.app.start("surface.patch");
+    *picks(&mut h) = sides.iter().map(|id| crate::selection::curve_pick(id, sketch, None)).collect();
+    let new = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(new[0].1["profiles_3d"].as_array().map(Vec::len), Some(1), "{new:?}");
+}

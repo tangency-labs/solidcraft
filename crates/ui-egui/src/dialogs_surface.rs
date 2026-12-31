@@ -1637,13 +1637,18 @@ fn patch_3d_loops(app: &SolveApp, picks: &[Sel], kept: &[(u64, usize, Vec<String
         seen
     };
     let mut picked = PickedLoops { sketch: sk, listed: Vec::new(), by_curves: Vec::new() };
+    let listed = ss.closed_3d_loops();
+    // The command puts the loops given by index before those given by curves, so beside an unlisted
+    // loop of the edited patch its other loops in no plane are named by their curves too, in order.
+    let unlisted_kept = kept.iter().any(|(_, i, _)| *i == UNLISTED);
     let take = |picked: &mut PickedLoops, i: usize, curves: &[String]| {
-        if i != UNLISTED {
+        if i != UNLISTED && !(unlisted_kept && matches!(listed.get(i), Some(solidcraft_engine::sketch::ClosedLoop3D::Spatial(_)))) {
             if !picked.listed.contains(&i) {
                 picked.listed.push(i);
             }
         } else {
-            let curves = solidcraft_engine::sketch::distinct_curves(curves);
+            let own = listed.get(i).map_or(curves, |l| l.curves());
+            let curves = solidcraft_engine::sketch::distinct_curves(own);
             if !picked.by_curves.contains(&curves) {
                 picked.by_curves.push(curves);
             }
@@ -1657,10 +1662,19 @@ fn patch_3d_loops(app: &SolveApp, picks: &[Sel], kept: &[(u64, usize, Vec<String
         }
         return Ok(Some(picked));
     }
-    let listed = ss.closed_3d_loops();
     own_curves.sort_unstable();
     if listed.made_of(&own_curves).is_none() && ss.loop_of_curves(&own_curves).is_some() {
         picked.by_curves.push(own_curves);
+        return Ok(Some(picked));
+    }
+    // All the sides of a listed loop are that loop, not also its neighbours that share one of them; a
+    // loop with those very curves round a hole of it is still theirs.
+    if listed.made_of(&own_curves).is_some() && !kept.iter().any(|(sketch, _, curves)| *sketch == sk && curves.iter().any(|c| ids.contains(c))) {
+        for (i, l) in listed.iter().enumerate() {
+            if ids.iter().all(|id| l.bounded_by(id)) {
+                take(&mut picked, i, &[]);
+            }
+        }
         return Ok(Some(picked));
     }
     let mut taken: Vec<&String> = Vec::new();

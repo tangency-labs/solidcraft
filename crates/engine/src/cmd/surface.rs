@@ -225,13 +225,18 @@ fn patch(s: &mut Session, p: &Value) -> Result<Value> {
             super::feature_sketch_profiles(s, p, sketch, cmd)?
         };
         let (profiles_3d, mut spatial_loops) = patch_loops(s, sketch, profiles_3d);
+        // A planar loop already taken by its index is that patch, not a second one.
+        let by_index: Vec<Vec<String>> = s.model.state().sketch(sketch).map_or_else(Vec::new, |ss| {
+            let listed = ss.closed_3d_loops();
+            profiles_3d.iter().filter_map(|&i| listed.get(i)).filter(|l| l.whole()).map(|l| l.outline_ids()).collect()
+        });
         for ids in curves_3d {
             if let Some(ss) = s.model.state().sketch(sketch)
                 && ss.loop_of_curves(&ids).is_none()
             {
                 return Err(bad(cmd, format!("the curves {} close no 3D loop of {}", ids.join(", "), ss.name)));
             }
-            if !spatial_loops.contains(&ids) {
+            if !spatial_loops.contains(&ids) && !by_index.contains(&ids) {
                 spatial_loops.push(ids);
             }
         }
