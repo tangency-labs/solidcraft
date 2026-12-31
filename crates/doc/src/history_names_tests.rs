@@ -195,6 +195,31 @@ fn a_name_in_the_older_form_finds_the_blend_of_a_side_split_since() {
     assert_eq!(matches(&names, 0, "F5:blend:F2:+x|F2:+z"), None);
 }
 
+/// The same where the edge's first side was a piece already when the name was saved, and is the same
+/// piece still (`F5:blend(F2:+x#[F6:-y]|F2:+z)`): only the second side was split since (#45384).
+#[test]
+fn a_blend_beside_the_same_piece_is_found_when_its_other_side_is_split_since() {
+    let saved = "F5:blend(F2:+x#[F6:-y]|F2:+z)";
+    let faces = [
+        "F5:blend(F2:+x#[F6:-y]|F2:+z#[F7:-y])",
+        "F5:blend(F2:+x#[F6:+y]|F2:+z#[F7:-y])",
+        "F5:blend(F2:+x|F2:+z#[F7:-y])",
+        "F5:blend(F2:+x#[F6:-y]|F2:-z#[F7:-y])",
+        "F8:blend(F2:+x#[F6:-y]|F2:+z#[F7:-y])",
+        "F5:blend(F2:+x#[F6:-y]|F2:+z#[F7:-y])@F9.1",
+    ];
+    let names = qualify(named(&faces), &[]);
+    assert_eq!(matches(&names, 0, saved), Some(Match::Piece));
+    // Beside another piece of the first side, beside the whole of it, of another edge, by another
+    // feature, and on a copy: not that face.
+    for (face, name) in faces.iter().enumerate().skip(1) {
+        assert_eq!(matches(&names, face, saved), None, "{name}");
+    }
+    // The face index answers as the comparison does.
+    let lookup = crate::name_lookup::FaceNameLookup::new(&names);
+    assert_eq!(lookup.matching_faces(saved, names.faces.len()), [0]);
+}
+
 /// A shell's inner wall over a piece of a face that an earlier feature split names that piece inside
 /// its parentheses (`F4:inner(F1:side#[F1:top])`); the older form wrote the qualifier at the end
 /// (`F4:inner:F1:side#[F1:top]`), where it made the wall a piece of the wall over the whole face. A

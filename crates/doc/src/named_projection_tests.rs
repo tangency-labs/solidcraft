@@ -1048,6 +1048,80 @@ fn an_edge_saved_with_faces_named_by_index_in_its_qualifiers_is_found_at_its_pic
     assert_eq!(crate::naming::face_names(after), crate::naming::face_names(today));
 }
 
+/// #45384: a round that also takes the corner at its end has two faces of one name, so each is told
+/// apart by the faces around it. 0.78.0 left such a corner out in some designs, and saved the edges
+/// beside the round without that. The edge here lies between two later rounds that run along the
+/// first one, and one of the two runs beside a piece of a chamfer that a notch had split before. The
+/// saved name still finds that edge, and a fillet on it is the one a pick there makes today.
+#[test]
+fn an_edge_saved_before_a_round_took_its_corner_too_is_found() {
+    const PIECE: &str = "#[F3:blend(F1:+y|F1:-x),F4:-x]";
+    const CORNERED: &str = "#[F1:-x,F1:-z,F2:blend(F1:+y|F1:-z),F3:blend(F1:+y|F1:-x)]";
+    let name = |piece: &str, round: &str| {
+        let round = format!("F8:blend(F1:-x|F1:-z){round}");
+        format!("F9:blend(F2:blend(F1:+y|F1:-z){piece}|{round})|F9:blend(F3:blend(F1:+y|F1:-x)|{round})")
+    };
+    let saved = name(PIECE, "");
+    let blend = |id: u64, kind: &str, (size, value): (&str, &str), picks: &[(&str, [f64; 3])]| {
+        let (names, edges): (Vec<_>, Vec<_>) = picks.iter().copied().unzip();
+        let refs = vec![serde_json::json!({"dir": [0., 0., 0.], "min": [0., 0., 0.], "max": [40., 40., 40.]}); picks.len()];
+        let mut f = serde_json::json!({"id": id, "name": format!("B{id}"), "type": kind, "edges": edges, "edge_names": names, "edge_refs": refs});
+        f[size] = value.into();
+        f
+    };
+    // The middle of the short edge of the 2 mm round's corner, and the middle of each edge where that
+    // round's far end meets the two chamfers there.
+    let corner = 2. - std::f64::consts::SQRT_2;
+    let eighth = std::f64::consts::PI / 8.;
+    let (far, near) = (2. - 2. * eighth.det_sin(), 2. - 2. * eighth.det_cos());
+    let design = |last: Option<(&str, Vec3)>| {
+        let mut features = vec![
+            serde_json::json!({"id": 1, "name": "Block", "type": "box", "body_names": ["Body1"], "corner": [0, 0, 0], "length": "40", "width": "40", "height": "40", "operation": "new_body"}),
+            blend(2, "chamfer", ("distance", "10"), &[("", [20., 40., 0.])]),
+            blend(3, "chamfer", ("distance", "10"), &[("", [0., 40., 20.])]),
+            serde_json::json!({"id": 4, "name": "Notch", "type": "box", "corner": [15, 25, -1], "length": "5", "width": "16", "height": "13", "operation": "cut"}),
+            blend(5, "chamfer", ("distance", "10"), &[("", [20., 0., 40.])]),
+            blend(6, "chamfer", ("distance", "10"), &[("", [0., 20., 40.])]),
+            blend(7, "fillet", ("radius", "2"), &[("", [20., 0., 0.])]),
+            blend(8, "fillet", ("radius", "2"), &[("", [0., 0., 20.]), ("", [0., corner, corner]), ("", [0., 20., 0.])]),
+            blend(
+                9,
+                "fillet",
+                ("radius", "1"),
+                &[("", [8., 30., 0.]), ("", [far, 30. + near, near]), ("", [near, 30. + near, far]), ("", [0., 30., 20.])],
+            ),
+        ];
+        features.extend(last.map(|(name, p)| blend(10, "fillet", ("radius", "0.5"), &[(name, [p.x, p.y, p.z])])));
+        let doc = Document { features: serde_json::from_value(features.into()).unwrap(), ..Document::default() };
+        let doc = crate::format::read(&doc.to_json()).unwrap();
+        let mut model = crate::Model::new();
+        model.evaluate(&doc);
+        for f in &doc.features {
+            let result = model.result(f.id).unwrap();
+            assert!(result.error.is_none(), "{last:?}: {result:?}");
+        }
+        model
+    };
+    let before = design(None);
+    let state = before.state();
+    let body = state.body("Body1").unwrap();
+    let names = crate::naming::edge_names(body);
+    let edge = names.iter().position(|n| *n == name(PIECE, CORNERED)).unwrap_or_else(|| panic!("{names:#?}"));
+    assert!(!names.contains(&saved), "today's name says which part of the round it is: {names:#?}");
+    let pick = solidcraft_kernel::edge_middle(&body.body, edge).unwrap().unwrap();
+    let hit = crate::name_lookup::locate_edge(body, &saved, pick).unwrap_or_else(|e| panic!("{saved}: {e}"));
+    assert_eq!((hit.edge, hit.on_point), (edge, true));
+    // The chamfer's piece across the notch is not beside that edge: named with it, nothing is found.
+    let across = name("#[F1:+x,F4:+x]", "");
+    assert!(crate::name_lookup::locate_edge(body, &across, pick).is_err(), "{across}");
+
+    let (found, picked) = (design(Some((&saved, pick))), design(Some(("", pick))));
+    let (found, picked) = (found.state(), picked.state());
+    let (found, picked) = (found.body("Body1").unwrap(), picked.body("Body1").unwrap());
+    assert!(crate::naming::face_names(found).iter().any(|n| n.starts_with("F10:blend(")), "the fillet is there");
+    assert_eq!(crate::naming::face_names(found), crate::naming::face_names(picked));
+}
+
 #[test]
 fn a_face_saved_with_a_neighbour_since_named_by_index_is_found_at_its_pick() {
     // #20027: a sweep along a plate's top edges round a rounded corner. History names the faces

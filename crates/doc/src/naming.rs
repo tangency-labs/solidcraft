@@ -867,9 +867,23 @@ pub fn blend_face_pick(b: &ModelBody, point: Vec3, edge_names: &[String]) -> Opt
 /// The blend face a name names, whole again since: the blend of the edge's sides without their
 /// qualifiers (`F3:blend(side|start)` for `F3:blend(side#[start]|start)`), in the name's own form.
 pub(crate) fn blend_stem(name: &str) -> Option<String> {
-    let (name, _) = split_instance(name);
     let (a, b) = blend_sides(name)?;
-    let sides = format!("{}|{}", strip_piece(a), strip_piece(b));
+    blend_between(name, strip_piece(a), strip_piece(b))
+}
+
+/// The blend face a name names, before the edge's second side was split: the blend of the first side
+/// as it is and the whole second one (`F3:blend(side#[start]|end)` for
+/// `F3:blend(side#[start]|end#[F2:-y])`), in the name's own form.
+pub(crate) fn blend_beside_whole(name: &str) -> Option<String> {
+    let (a, b) = blend_sides(name)?;
+    blend_between(name, a, strip_piece(b))
+}
+
+/// Blend name `name`, without its copy's instance and its own piece, as the blend between faces `a`
+/// and `b`, in the name's own form.
+fn blend_between(name: &str, a: &str, b: &str) -> Option<String> {
+    let (name, _) = split_instance(name);
+    let sides = format!("{a}|{b}");
     let (at, _) = blend_mark(name)?;
     let prefix = name.get(..at)?;
     if name.get(at..)?.starts_with(":blend(") { Some(format!("{prefix}:blend({sides})")) } else { Some(format!("{prefix}:blend:{sides}")) }

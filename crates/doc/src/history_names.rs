@@ -2049,10 +2049,9 @@ fn matches_as(names: &Names, index: usize, name: &str, wanted: Option<&crate::pe
     // The blend of an edge whose second side was split since (`F4:blend(A|B#[…])`): the older
     // form wrote that side's qualifier at the end of the name (`F4:blend:A|B#[…]`), where it made
     // the face a piece of the blend of the whole sides, so a name saved as that blend still finds
-    // it (#14977). A qualifier on the first side never ended the name, and still finds nothing.
-    if crate::naming::blend_sides(current).is_some_and(|(a, _)| crate::naming::strip_piece(a) == a)
-        && crate::naming::blend_stem(current).as_deref() == Some(name)
-    {
+    // it (#14977). A qualifier the first side got since never ended the name, and still finds
+    // nothing; one the saved name has too says which piece of that side it is (#45384).
+    if crate::naming::blend_beside_whole(current).as_deref() == Some(name) {
         return Some(Match::Piece);
     }
     // A shell's inner wall over a piece of a face an earlier feature split (`F4:inner(X#[…])`), or a

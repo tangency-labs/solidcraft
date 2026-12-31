@@ -5120,9 +5120,9 @@ pub(crate) struct FaceNameLookup<'a> {
     /// Faces indexed by `(strip_piece(current_core), instance_suffix)` of `written_now(face)`,
     /// in ascending face order.
     by_core_stem: HashMap<OwnedStemKey<'a>, Vec<usize>>,
-    /// Faces indexed by `(blend_stem(current_core), instance_suffix)` when the blend's first
-    /// side is unqualified, in ascending face order.
-    by_blend_stem: HashMap<OwnedStemKey<'a>, Vec<usize>>,
+    /// Faces indexed by `(blend_beside_whole(current_core), instance_suffix)`: blends by the name
+    /// they had before their edge's second side was split, in ascending face order.
+    by_blend_beside: HashMap<OwnedStemKey<'a>, Vec<usize>>,
     /// Faces indexed by `(inner_stem(strip_piece(current_core)), instance_suffix)`: a shell's inner
     /// walls over a piece of a face, and their pieces, by the wall over the whole face.
     by_inner_stem: HashMap<OwnedStemKey<'a>, Vec<usize>>,
@@ -5138,7 +5138,7 @@ impl<'a> FaceNameLookup<'a> {
         let count = names.faces.len();
         let mut by_exact: HashMap<Cow<'a, str>, Vec<usize>> = HashMap::with_capacity(count);
         let mut by_core_stem: HashMap<OwnedStemKey<'a>, Vec<usize>> = HashMap::with_capacity(count);
-        let mut by_blend_stem: HashMap<OwnedStemKey<'a>, Vec<usize>> = HashMap::new();
+        let mut by_blend_beside: HashMap<OwnedStemKey<'a>, Vec<usize>> = HashMap::new();
         let mut by_inner_stem: HashMap<OwnedStemKey<'a>, Vec<usize>> = HashMap::new();
         let mut by_raw_stem: HashMap<&'a str, Vec<usize>> = HashMap::with_capacity(count);
 
@@ -5168,10 +5168,9 @@ impl<'a> FaceNameLookup<'a> {
                     let current_root = strip_piece(current_core);
                     push_unique(by_core_stem.entry(OwnedStemKey(Cow::Borrowed(current_root), Cow::Borrowed(here))).or_default(), i);
                     if (current_core.contains(":blend(") || current_core.contains(":blend:"))
-                        && naming::blend_sides(current_core).is_some_and(|(a, _)| strip_piece(a) == a)
-                        && let Some(bs) = naming::blend_stem(current_core)
+                        && let Some(bs) = naming::blend_beside_whole(current_core)
                     {
-                        push_unique(by_blend_stem.entry(OwnedStemKey(Cow::Owned(bs), Cow::Borrowed(here))).or_default(), i);
+                        push_unique(by_blend_beside.entry(OwnedStemKey(Cow::Owned(bs), Cow::Borrowed(here))).or_default(), i);
                     }
                     if let Some(is) = naming::inner_stem(current_root) {
                         push_unique(by_inner_stem.entry(OwnedStemKey(Cow::Owned(is), Cow::Borrowed(here))).or_default(), i);
@@ -5182,10 +5181,9 @@ impl<'a> FaceNameLookup<'a> {
                     let current_root = strip_piece(current_core);
                     push_unique(by_core_stem.entry(OwnedStemKey(Cow::Owned(current_root.to_string()), Cow::Owned(here.to_string()))).or_default(), i);
                     if (current_core.contains(":blend(") || current_core.contains(":blend:"))
-                        && naming::blend_sides(current_core).is_some_and(|(a, _)| strip_piece(a) == a)
-                        && let Some(bs) = naming::blend_stem(current_core)
+                        && let Some(bs) = naming::blend_beside_whole(current_core)
                     {
-                        push_unique(by_blend_stem.entry(OwnedStemKey(Cow::Owned(bs), Cow::Owned(here.to_string()))).or_default(), i);
+                        push_unique(by_blend_beside.entry(OwnedStemKey(Cow::Owned(bs), Cow::Owned(here.to_string()))).or_default(), i);
                     }
                     if let Some(is) = naming::inner_stem(current_root) {
                         push_unique(by_inner_stem.entry(OwnedStemKey(Cow::Owned(is), Cow::Owned(here.to_string()))).or_default(), i);
@@ -5207,7 +5205,7 @@ impl<'a> FaceNameLookup<'a> {
             }
         }
 
-        Self { names, by_exact, by_core_stem, by_blend_stem, by_inner_stem, by_raw_stem, may_part: crate::history_names::may_part(names) }
+        Self { names, by_exact, by_core_stem, by_blend_beside, by_inner_stem, by_raw_stem, may_part: crate::history_names::may_part(names) }
     }
 
     fn get_stem<'q>(&'q self, root: &'q str, at: &'q str) -> Option<&'q [usize]> {
@@ -5215,9 +5213,9 @@ impl<'a> FaceNameLookup<'a> {
         self.by_core_stem.get(&key as &(dyn StemKey + 'q)).map(Vec::as_slice)
     }
 
-    fn get_blend_stem<'q>(&'q self, name_core: &'q str, at: &'q str) -> Option<&'q [usize]> {
+    fn get_blend_beside<'q>(&'q self, name_core: &'q str, at: &'q str) -> Option<&'q [usize]> {
         let key = (name_core, at);
-        self.by_blend_stem.get(&key as &(dyn StemKey + 'q)).map(Vec::as_slice)
+        self.by_blend_beside.get(&key as &(dyn StemKey + 'q)).map(Vec::as_slice)
     }
 
     fn get_inner_stem<'q>(&'q self, name_core: &'q str, at: &'q str) -> Option<&'q [usize]> {
@@ -5269,8 +5267,8 @@ impl<'a> FaceNameLookup<'a> {
             }
         }
         extend_opt(&mut candidates, self.get_stem(root, at));
-        if !self.by_blend_stem.is_empty() {
-            extend_opt(&mut candidates, self.get_blend_stem(name_core, at));
+        if !self.by_blend_beside.is_empty() {
+            extend_opt(&mut candidates, self.get_blend_beside(name_core, at));
         }
         if (name_core.contains(":blend(") || name_core.contains(":blend:"))
             && let Some(bs) = naming::blend_stem(name_core)
