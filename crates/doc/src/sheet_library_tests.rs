@@ -355,6 +355,13 @@ fn a_rule_that_unfolds_from_a_90_degree_value_round_trips_through_json_and_csv()
 }
 
 #[test]
+fn a_csv_pack_saved_as_csv_macintosh_reads() {
+    let csv = "name,thickness,k_factor,bend_radius\rShop 16,1.5 mm,0.42,2 mm\rShop 14,2 mm,0.44,2 mm\r";
+    let pack = read(csv.as_bytes()).unwrap_or_else(|e| panic!("{e}")).pack;
+    assert_eq!(pack.rules.iter().map(|r| r.rule.name.as_str()).collect::<Vec<_>>(), ["Shop 16", "Shop 14"]);
+}
+
+#[test]
 fn a_short_csv_pack_takes_the_default_rule_for_what_it_leaves_out() {
     let csv = "\u{feff}Name,Thickness,K_Factor,Bend_Radius,Material\r\nShop CRS 16,1.52 mm,0.42,\"0.8 * Thickness\",CRS\r\n\r\nShop AL 3,3 mm,0.45,3 mm,\r\n";
     let read = read(csv.as_bytes()).unwrap_or_else(|e| panic!("{e}"));
