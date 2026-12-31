@@ -25,9 +25,6 @@ use crate::schema::sketch_modify::LostWithCopy;
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
-/// Parameter values by name, as a design evaluates with them.
-type Values = std::collections::BTreeMap<String, expr::Value>;
-
 const ADD_CONTRACT: TypedContract<ParamAddParams> = TypedContract::new();
 const RENAME_CONTRACT: TypedContract<ParamRenameParams> = TypedContract::new();
 const NAME_CONTRACT: TypedContract<ParamNameParams> = TypedContract::new();
@@ -342,6 +339,7 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
         check_pending_move_delete(s, n.trim(), cmd)?;
         s.doc_mut().remove_param(n.trim())?;
         s.settle_value_edit(&solved)?;
+        let sketch_notes = if e.is_some() { turned_corner_notes(&sketches_before, &s.model.results) } else { Vec::new() };
         let mate_warnings = broken_mates(s, &issues_before);
         return reply(
             cmd,
@@ -439,7 +437,6 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
         keep_lines_at_rounds(s);
     }
     s.settle_value_edit(&solved)?;
-    let sketch_notes = if e.is_some() { turned_corner_notes(&sketches_before, &s.model.results) } else { Vec::new() };
     let live_driven = s.model.state().driven_params();
     let (vals, _) = s.doc.param_values_with(Some(&live_driven));
     // Only a new expression is refused for a text it can't make; a comment or a rename alone
@@ -604,10 +601,7 @@ fn held_for_parameter(sketch: &Sketch, exprs: &HashMap<&str, &str>, name: &str) 
 /// the design evaluates from its stored positions. Where holding them can't solve (a symmetry
 /// moves both ends), evaluation solves as before. A sketch that already has offset curves pins
 /// that dimension's first point and runs the full solve, so a tangent cap does not jump to
-/// another branch (#4823). A corner of two lines that the new value turned over is solved again
-/// from a start that carries what the dimension leaves behind; one that stays turned is stored
-/// as solved and told in `sketch_notes` after the edit settles, unless other values changed with
-/// this one ([`keep_corners_one_by_one`]).
+/// another branch (#4823).
 fn keep_dimension_start(s: &mut Session, name: &str) {
     let exprs = param_exprs(&s.doc);
     let targets: Vec<(u64, Vec<usize>)> = s
@@ -625,136 +619,41 @@ fn keep_dimension_start(s: &mut Session, name: &str) {
     let vals = s.doc.evaluation_values();
     for (id, points) in targets {
         let Ok(stored) = sketch_store::read(&s.doc, id) else { continue };
-        if let Some(trial) = solved_holding(&s.doc, &vals, stored, points) {
-            store_places(s, id, trial);
-        }
-    }
-}
-
-/// `stored` solved for `vals` with `points` held where they are ([`keep_dimension_start`]).
-fn solved_holding(doc: &solidcraft_doc::Document, vals: &Values, stored: &Sketch, points: Vec<usize>) -> Option<Sketch> {
-    let mut trial = stored.clone();
-    doc.apply_dimension_values(vals, &mut trial).ok()?;
-    let reference: Vec<_> = stored.points.iter().map(|p| p.pos).collect();
-    let solved = if trial.offsets.is_empty() && trial.freeform_offsets.is_empty() && trial.freeform_chain_offsets.is_empty() {
-        let hold = Hold { points, radii: Vec::new() };
-        let first = solve_with(&mut trial, &hold, Some(&reference), Analysis::StatusOnly, None);
-        let kept = first.keeps_orientation();
-        if kept {
-            let _ = solidcraft_sketch::solve_carried(&mut trial, stored, &hold.points, |t| {
-                solve_with(t, &hold, Some(&reference), Analysis::StatusOnly, None)
-            });
-        }
-        kept
-    } else {
-        // A solve against stale offset points can stretch an attached cap into a different
-        // tangency branch. Keep the start through the complete solve/refresh sequence.
-        trial.points.get_mut(*points.first()?)?.fixed = true;
-        doc.solve_sketch_with_analysis(vals, &mut trial, &stored.driving_values(), Some(stored), Analysis::StatusOnly)
-            .is_ok_and(|report| report.keeps_orientation())
-    };
-    solved.then_some(trial)
-}
-
-/// Stores the points of sketch `id` where `trial`, that sketch solved for new values, has them.
-fn store_places(s: &mut Session, id: u64, mut trial: Sketch) {
-    let Ok(stored) = sketch_store::read(&s.doc, id) else { return };
-    if stored.points.len() != trial.points.len() {
-        return;
-    }
-    // Only the points move: the stored dimensions keep their own values, and the order of
-    // the points of one this edit drives to zero, which keeps their sides (#15766).
-    let reference: Vec<_> = stored.points.iter().map(|p| p.pos).collect();
-    keep_sides_at_zero(&mut trial, &reference);
-    let mut kept = stored.clone();
-    for (p, q) in kept.points.iter_mut().zip(&trial.points) {
-        p.pos = q.pos;
-    }
-    for (c, t) in kept.constraints.iter_mut().zip(&trial.constraints) {
-        keep_point_order(&mut c.kind, &t.kind);
-    }
-    let _ = sketch_store::write(s.doc_mut(), id, kept);
-}
-
-/// More values changed at once than this are not tried one after another
-/// ([`keep_corners_one_by_one`]).
-const MOST_STEPS: usize = 16;
-
-/// Values changed together can turn a corner of two lines over that each of them, changed alone,
-/// leaves on its side: a bevel at the end of a line whose length and height both change (#34639).
-/// Such a sketch is solved from where it was stored `before` the whole change, with `changes` made
-/// one after another, in their order and else in the reverse one, and stored there when that turns
-/// fewer corners over. Any other sketch is left to the one solve for all the values.
-fn keep_corners_one_by_one(s: &mut Session, before: &solidcraft_doc::Document, changes: &[(String, String)]) {
-    if !(2..=MOST_STEPS).contains(&changes.len()) {
-        return;
-    }
-    let vals = s.doc.evaluation_values();
-    let ids: Vec<u64> = s.doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::Sketch { .. })).map(|f| f.id).collect();
-    let mut orders: Option<Vec<Vec<(&str, Values)>>> = None;
-    for id in ids {
-        let (Ok(was), Ok(stored)) = (sketch_store::read(before, id), sketch_store::read(&s.doc, id)) else { continue };
-        if !(was.offsets.is_empty() && was.freeform_offsets.is_empty() && was.freeform_chain_offsets.is_empty()) {
+        let mut trial = stored.clone();
+        if s.doc.apply_dimension_values(&vals, &mut trial).is_err() {
             continue;
         }
-        let mut asked = stored.clone();
-        if s.doc.apply_dimension_values(&vals, &mut asked).is_err() || solidcraft_sketch::changed_dimensions(&asked, was).len() < 2 {
+        let reference: Vec<_> = stored.points.iter().map(|p| p.pos).collect();
+        let solved = if trial.offsets.is_empty() && trial.freeform_offsets.is_empty() && trial.freeform_chain_offsets.is_empty() {
+            let hold = Hold { points, radii: Vec::new() };
+            solve_with(&mut trial, &hold, Some(&reference), Analysis::StatusOnly, None).keeps_orientation()
+        } else {
+            // A solve against stale offset points can stretch an attached cap into a different
+            // tangency branch. Keep the start through the complete solve/refresh sequence.
+            let Some(&start) = points.first() else { continue };
+            let Some(p) = trial.points.get_mut(start) else { continue };
+            p.fixed = true;
+            s.doc
+                .solve_sketch_with_analysis(&vals, &mut trial, &stored.driving_values(), Some(stored), Analysis::StatusOnly)
+                .is_ok_and(|report| report.keeps_orientation())
+        };
+        if !solved {
             continue;
         }
-        // As the design would evaluate it. A sketch the values can't solve is refused there.
-        let Some(together) = solved_from(&s.doc, &vals, stored) else { continue };
-        let mut turned = solidcraft_sketch::corner_flips(&together, was).len();
-        if turned == 0 {
-            continue;
-        }
-        let sides = solidcraft_sketch::side_flips_from_stored(&together, was);
-        let orders = orders.get_or_insert_with(|| {
-            let reversed: Vec<_> = changes.iter().rev().collect();
-            [changes.iter().collect(), reversed].into_iter().filter_map(|order| values_one_by_one(before, order, &vals)).collect()
-        });
-        let mut best = None;
-        for steps in orders.iter() {
-            let last = steps.iter().try_fold(was.clone(), |at, (name, vals)| {
-                held_for_parameter(&at, &param_exprs(&s.doc), name)
-                    .and_then(|points| solved_holding(&s.doc, vals, &at, points))
-                    .or_else(|| solved_from(&s.doc, vals, &at))
-            });
-            let Some(last) = last else { continue };
-            let now = solidcraft_sketch::corner_flips(&last, was).len();
-            if now < turned && solidcraft_sketch::side_flips_from_stored(&last, was).iter().all(|c| sides.contains(c)) {
-                (turned, best) = (now, Some(last));
+        if stored.points.len() == trial.points.len() {
+            // Only the points move: the stored dimensions keep their own values, and the order of
+            // the points of one this edit drives to zero, which keeps their sides (#15766).
+            keep_sides_at_zero(&mut trial, &reference);
+            let mut kept = stored.clone();
+            for (p, q) in kept.points.iter_mut().zip(&trial.points) {
+                p.pos = q.pos;
             }
-            if turned == 0 {
-                break;
+            for (c, t) in kept.constraints.iter_mut().zip(&trial.constraints) {
+                keep_point_order(&mut c.kind, &t.kind);
             }
-        }
-        if let Some(best) = best {
-            store_places(s, id, best);
+            let _ = sketch_store::write(s.doc_mut(), id, kept);
         }
     }
-}
-
-/// The values after each of the changes in `order`, made one after another to the design `before`
-/// them, each with its parameter's name; the last are `all`, the design's own after every change.
-fn values_one_by_one<'a>(before: &solidcraft_doc::Document, order: Vec<&'a (String, String)>, all: &Values) -> Option<Vec<(&'a str, Values)>> {
-    let mut doc = before.clone();
-    let mut steps = Vec::with_capacity(order.len());
-    for change in order {
-        doc.change_params_atomic(std::slice::from_ref(change)).ok()?;
-        steps.push((change.0.as_str(), doc.evaluation_values()));
-    }
-    if let Some((_, last)) = steps.last_mut() {
-        last.clone_from(all);
-    }
-    Some(steps)
-}
-
-/// `stored` solved for `vals` from where it is, as the design evaluates it, when that solves it and
-/// keeps its sides.
-fn solved_from(doc: &solidcraft_doc::Document, vals: &Values, stored: &Sketch) -> Option<Sketch> {
-    let mut trial = stored.clone();
-    let report = doc.solve_sketch_with_analysis(vals, &mut trial, &stored.driving_values(), Some(stored), Analysis::StatusOnly).ok()?;
-    report.keeps_orientation().then_some(trial)
 }
 
 /// Each sketch solved cleanly before a parameter change, by feature id.
@@ -896,18 +795,12 @@ fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues, i
     let patterned = patterned_sketches(s);
     let live_before = s.model.state().driven_params();
     let before = s.doc.param_values_with(Some(&live_before)).0;
-    let doc_before = std::sync::Arc::clone(&s.doc);
     s.doc_mut().change_params_atomic(&list)?;
     let switched = switch_by_rules(s, &before);
     s.doc.check_edit_limits()?;
-    let mut other_side = false;
     for (name, expr) in &list {
-        other_side |= normalize_negative_dimension(s, name, expr).is_some();
+        normalize_negative_dimension(s, name, expr);
         keep_dimension_start(s, name);
-    }
-    // (a negative value puts its point on the other side, where the corners are to turn)
-    if !other_side {
-        keep_corners_one_by_one(s, &doc_before, &list);
     }
     keep_lines_at_rounds(s);
     s.settle_value_edit(solved)?;
