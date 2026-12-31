@@ -31,6 +31,7 @@ fn select_other_feedback_is_local_when_the_browser_hover_expires() {
             category: super::Category::Bodies,
             hierarchy: Vec::new(),
         }],
+        sheet: None,
         total: 1,
         hovered: Some(0),
         hovered_occurrence: None,

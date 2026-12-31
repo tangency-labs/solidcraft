@@ -260,6 +260,9 @@ pub struct DefinitionIdentity {
     law_knots: std::sync::OnceLock<CurveKnots>,
     /// The first seed's (the seeds share the stations' knots), once read.
     seeds: std::sync::OnceLock<CurveKnots>,
+    /// The digest of what a station's solve reads of the definition, once worked out
+    /// (`blend::fillet_section::station_memo`); None where a support has none.
+    station: std::sync::OnceLock<Option<crate::geom::content::ContentId>>,
 }
 
 /// A curve's distinct knots, their multiplicities and its degree
@@ -292,6 +295,15 @@ impl DefinitionIdentity {
                 &self.leader_knots
             },
         )
+    }
+
+    /// The digest of what a station's solve reads of the definition, worked out by `of` the first
+    /// time and kept.
+    pub(crate) fn station_content(
+        &self,
+        of: impl FnOnce() -> Option<crate::geom::content::ContentId>,
+    ) -> Option<crate::geom::content::ContentId> {
+        *self.station.get_or_init(of)
     }
 
     /// [`DefinitionIdentity::knots`] of the definition's first seed, `curve`.
