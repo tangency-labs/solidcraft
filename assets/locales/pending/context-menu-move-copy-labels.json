@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.menu.move_copy_face": "Move/Copy Face",
+    "ui.menu.move_copy_occurrence": "Move/Copy Occurrence"
+  },
+  "ar": {
+    "ui.menu.move_copy_face": "تحريك/نسخ الوجه",
+    "ui.menu.move_copy_occurrence": "تحريك/نسخ النسخة"
+  },
+  "de": {
+    "ui.menu.move_copy_face": "Fläche verschieben/kopieren",
+    "ui.menu.move_copy_occurrence": "Instanz verschieben/kopieren"
+  },
+  "he": {
+    "ui.menu.move_copy_face": "הזזה/העתקה של פאה",
+    "ui.menu.move_copy_occurrence": "הזזה/העתקה של מופע"
+  },
+  "ja": {
+    "ui.menu.move_copy_face": "面を移動/コピー",
+    "ui.menu.move_copy_occurrence": "オカレンスを移動/コピー"
+  },
+  "ko": {
+    "ui.menu.move_copy_face": "면 이동/복사",
+    "ui.menu.move_copy_occurrence": "인스턴스 이동/복사"
+  },
+  "vi": {
+    "ui.menu.move_copy_face": "Di chuyển/Sao chép mặt",
+    "ui.menu.move_copy_occurrence": "Di chuyển/Sao chép đối tượng"
+  },
+  "zh": {
+    "ui.menu.move_copy_face": "移动/复制面",
+    "ui.menu.move_copy_occurrence": "移动/复制实例"
+  }
+}
