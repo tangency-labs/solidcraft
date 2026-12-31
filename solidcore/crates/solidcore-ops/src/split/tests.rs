@@ -1326,14 +1326,21 @@ fn check_turned_foot_parts([below, above]: &[(&str, Body); 2], up: f64, case: &s
     // 13 corners; the slab's 12 edges, the foot's 5, and 3 from the slab's corners to the foot.
     // Above is the tower, a five-sided prism.
     let want = if up > 0.0 {
-        [(4000.0, [8, 19, 13]), (274.8 + wedge, [12, 23, 14])]
+        [(4000.0, 1, [8, 19, 13]), (274.8 + wedge, 2, [12, 23, 14])]
     } else {
-        [(4000.0 - wedge, [9, 20, 13]), (274.8, [7, 15, 10])]
+        [(4000.0 - wedge, 1, [9, 20, 13]), (274.8, 1, [7, 15, 10])]
     };
-    for ((name, part), (holds, counts)) in [below, above].into_iter().zip(want) {
+    // The face made of two facets lies within 1e-7 of them (Convert Mesh's own bound), over their
+    // area 60 + 29.97. The integration adds a rounding of the volume.
+    let off = 1e-7 * (60.0 + 29.97);
+    for ((name, part), (holds, solids, counts)) in [below, above].into_iter().zip(want) {
         valid(name, part);
         let got = volume(part);
-        assert!(rel(got, holds) < 1e-9, "{case}, {name}: {got} for {holds}");
+        assert!(
+            (got - holds).abs() < off + 1e-12 * holds,
+            "{case}, {name}: {got} for {holds}"
+        );
+        assert_eq!(part.solid_count().unwrap(), solids, "{case}, {name}");
         assert_eq!(part.counts().unwrap(), counts, "{case}, {name}");
     }
 }
@@ -1410,6 +1417,12 @@ fn a_faceted_body_splits_beside_a_foot_that_turns_by_a_hair() {
                     ("cut above", made(BooleanOp::Intersect)),
                 ];
                 check_turned_foot_parts(&parts, up, &case);
+                // and with the block as the first operand
+                let swapped = boolean(block(), body.copy().unwrap(), BooleanOp::Intersect)
+                    .unwrap_or_else(|e| panic!("{case}, swapped: {e}"))
+                    .expect("the tower is in the block");
+                let [below, _] = parts;
+                check_turned_foot_parts(&[below, ("swapped above", swapped)], up, &case);
             }
         }
     }
