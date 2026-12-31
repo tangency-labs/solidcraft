@@ -47898,8 +47898,9 @@ fn placement_on<'a>(doc: &Document, body: &ModelBody, path: &'a [u64]) -> Option
 /// line found now as the saved one is the one to use, as nothing has changed between the two. When
 /// none does, the line has moved by itself.
 ///
-/// Placements at equal distances can give the saved line by chance, once one of them has moved by
-/// just that distance: only the placement picked, which a Move does not save, would tell.
+/// Placements at equal distances can give the saved line by chance, once one of them, or the line,
+/// has moved by just that distance: only the placement picked, which a Move does not save, would
+/// tell.
 fn copied_from(
     doc: &Document,
     source: &ModelBody,
