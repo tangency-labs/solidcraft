@@ -33,6 +33,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use solidcraft_doc::joints::{Coupling, Joint, JointOrigin, MotionLink, Size, SolvedSide};
 use solidcraft_doc::{Document, LinkTree, Mat, Metadata, ModelState};
 
+use crate::cmd::sketch::face;
 use crate::{EngineError, Result, Session};
 
 /// One of the linked design's components, as that design has it.
@@ -587,6 +588,105 @@ pub(super) fn reroute_measurements(
     }
 }
 
+/// A canvas or decal on a face of the bodies a link's Import feature makes, as it was before the
+/// link's components changed ([`pictures_on_link`]).
+struct LinkPicture {
+    id: solidcraft_doc::ids::ObjectId,
+    /// The way to the body's component: down to an occurrence of the linked component, then on from it.
+    above: Vec<u64>,
+    below: Vec<u64>,
+    /// The frame of the body's component in the linked component, and that of the body's shape.
+    component: Mat,
+    body: Mat,
+    /// Where the picture is in its own component's frame. `None` when it has no place, or no model was given.
+    plane: Option<cad_values::Plane>,
+}
+
+/// The canvases and decals on the faces of the bodies linked component `top`'s Import `feature` makes,
+/// for [`keep_link_pictures`]. `shown` is the model those faces were found in.
+fn pictures_on_link(d: &Document, top: u64, feature: u64, shown: Option<&ModelState>) -> Vec<LinkPicture> {
+    if !d.has_canvas_on_linked_face(feature) {
+        return Vec::new();
+    }
+    let values = d.param_values().0;
+    let within = d.placements_within(top);
+    let tops: HashSet<u64> = d.occurrences.iter().filter(|o| o.component == top).map(|o| o.id).collect();
+    let on_link = |c: &solidcraft_doc::canvas::Canvas| {
+        // A body that a later step moved into another component is not where the link has it.
+        let anchor = face::anchor(&c.plane)
+            .filter(|a| a.target.origin_feature == feature && a.component == d.legacy_body_component(&a.target.body, feature))?;
+        let through = anchor.path.iter().position(|id| tops.contains(id))?;
+        let (above, below) = anchor.path.split_at_checked(through + 1)?;
+        let component = within.iter().find(|(id, path, _)| *id == anchor.component && path == below)?.2;
+        Some(LinkPicture {
+            id: c.id,
+            above: above.to_vec(),
+            below: below.to_vec(),
+            component,
+            body: body_frame(d, &component, &anchor.target.body),
+            plane: shown.and_then(|state| d.canvas_plane_local(&values, c, state).ok()),
+        })
+    };
+    d.canvases.iter().filter_map(on_link).collect()
+}
+
+/// The frame of body `name`'s shape, whose component is at `component`.
+fn body_frame(d: &Document, component: &Mat, name: &str) -> Mat {
+    d.body_offsets.get(name).map_or(*component, |offset| solidcraft_doc::mat_mul(component, offset))
+}
+
+/// `pictures` stay on their faces once each body of link `top` is in the component that has it now,
+/// `bodies` being the names of those the link's Import `feature` makes: a picture names the way to its
+/// body, so it is given the way there is to that body in the same place. Where there is none and the
+/// link has started or stopped keeping components (`switched`), the body was one of several placements
+/// of a part that are one body in the other form: the picture keeps its place on a fixed plane. Returns
+/// whether any changed, and the names of those now on a fixed plane.
+fn keep_link_pictures(
+    d: &mut Document,
+    top: u64,
+    feature: u64,
+    pictures: &[LinkPicture],
+    bodies: &BTreeSet<&str>,
+    switched: bool,
+) -> (bool, Vec<String>) {
+    let (mut changed, mut fixed) = (false, Vec::new());
+    if pictures.is_empty() {
+        return (changed, fixed);
+    }
+    let within = d.placements_within(top);
+    for picture in pictures {
+        let Some(at) = d.canvases.iter().position(|c| c.id == picture.id) else { continue };
+        let Some(mut anchor) = d.canvases.get(at).and_then(|c| face::anchor(&c.plane)).cloned() else { continue };
+        let name = anchor.target.body.clone();
+        let owner = d.legacy_body_component(&name, feature);
+        let there = bodies.contains(name.as_str());
+        if there && owner == anchor.component && within.iter().any(|(id, path, _)| *id == owner && *path == picture.below) {
+            continue;
+        }
+        let same = |component: &Mat| face::same_place(&body_frame(d, component, &name), &picture.body);
+        let way = within.iter().find(|(id, _, component)| there && *id == owner && same(component));
+        let attached = way.is_some_and(|(_, below, component)| {
+            anchor.component = owner;
+            anchor.path = picture.above.iter().chain(below).copied().collect();
+            // A picture of a part that is placed on its own holds where that component was from it.
+            let moved = solidcraft_doc::mat_inverse(component).map(|inverse| solidcraft_doc::mat_mul(&inverse, &picture.component));
+            moved.is_some_and(|moved| anchor.reframe_placement(&solidcraft_doc::IDENTITY, &moved).is_ok()) && anchor.validate().is_ok()
+        });
+        let Some(canvas) = d.canvases.get_mut(at) else { continue };
+        if attached {
+            if let Some(held) = face::anchor_mut(&mut canvas.plane) {
+                *held = anchor;
+                changed = true;
+            }
+        } else if switched && let Some(plane) = picture.plane {
+            canvas.plane = solidcraft_doc::PlaneRef::Custom { plane };
+            fixed.push(canvas.name.clone());
+            changed = true;
+        }
+    }
+    (changed, fixed)
+}
+
 /// The way from linked component `top` down to occurrence `inner`: the occurrences from the one
 /// placed in `top` to `inner`, each placed in the component of the one before. A component on
 /// the way is reached through the occurrence of it among `named`, when there is one, else
@@ -681,6 +781,8 @@ fn sync_doc_inner(
         return Ok(SyncedDoc { synced: Synced { changed, ..Synced::default() }, gone_joints: BTreeSet::new(), needs_refresh: false });
     }
     let mut changed = false;
+    let pictures = pictures_on_link(d, top, feature, as_it_was.or(state));
+    let switched = d.links.get(&top).is_some_and(|link| link.tree.is_some() != keep.structure());
     // A link that kept its design in one component and now keeps its components: the bodies
     // leave the linked component for the ones kept inside it. A joint side or a joint origin
     // found on a face or an edge of those bodies stays where it is, as a frame on the linked
@@ -1134,6 +1236,15 @@ fn sync_doc_inner(
         changed = old_bc.iter().any(|(n, prev)| d.body_components.get(*n).copied() != *prev)
             || old_bo.iter().any(|(n, prev)| d.body_offsets.get(*n).copied() != *prev);
     }
+    let bodies: BTreeSet<&str> = by_slot.iter().map(|(name, _)| name.as_str()).collect();
+    let (pictures_changed, fixed_pictures) = keep_link_pictures(d, top, feature, &pictures, &bodies, switched);
+    changed |= pictures_changed;
+    if !fixed_pictures.is_empty() {
+        warnings.push(format!(
+            "{top_name}: {} stay where they are, on fixed planes, and no longer follow the faces they were on: put them on those faces again",
+            fixed_pictures.iter().map(|name| format!("image `{name}`")).collect::<Vec<_>>().join(", ")
+        ));
+    }
 
     // Each flexible occurrence of the linked component has the design's joints for itself. A
     // side is that occurrence and, inside it, the occurrences kept for the design's down to the
@@ -1325,11 +1436,13 @@ fn sync_doc_inner(
 /// written to the link unless `keep` asks for no structure, which drops it. For each occurrence
 /// of the linked component that is flexible once `keep` is done, the design's joints are made,
 /// written again or removed in the same way, each keeping the values it has here; an occurrence
-/// made rigid loses its joints and its pose.
+/// made rigid loses its joints and its pose. A canvas or decal on a face of the link's bodies stays
+/// on it, whichever component has the body now ([`keep_link_pictures`]).
 ///
 /// `as_it_was` is the model as it stood before the link's bodies were replaced, from a caller
 /// that replaced them in the same command: a joint that stays where it is when the link starts
-/// to keep components is found on those bodies. `None`: the model as it is now.
+/// to keep components is found on those bodies, and so is a picture that can't stay on its face.
+/// `None`: the model as it is now.
 pub(super) fn sync(
     s: &mut Session,
     top: u64,

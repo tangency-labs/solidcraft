@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use solidcraft_derive::json;
+use solidcraft_geom::prelude::*;
 
 use crate::Session;
 
@@ -2172,6 +2173,109 @@ fn update_links_keeps_the_placement_and_the_joint_of_a_part_its_design_moves_int
     let driven = run(&mut s, "joint.drive", json!({"joint": "Lift", "value": 10}));
     assert_eq!(driven["moved"], true, "{driven}");
     assert_eq!(boxes(&s), with_block(shifted(&unit_boxes, [100, 0, 10])));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The corners of each picture of the design in the world, by its name; one with no place to be
+/// drawn at has none.
+fn picture_corners(s: &Session) -> std::collections::BTreeMap<String, Option<[cad_values::Vec3; 4]>> {
+    let (values, state) = (s.doc.param_values().0, s.model.state());
+    s.doc.canvases.iter().map(|c| (c.name.clone(), s.doc.canvas_corners(&values, c, &state).ok())).collect()
+}
+
+/// The pictures of the design are where they are in `was`, those named in `moved` `by` mm higher.
+fn pictures_in_place(s: &Session, was: &std::collections::BTreeMap<String, Option<[cad_values::Vec3; 4]>>, (moved, by): (&[&str], f64), when: &str) {
+    let now = picture_corners(s);
+    assert_eq!(now.keys().collect::<Vec<_>>(), was.keys().collect::<Vec<_>>(), "{when}");
+    for (name, was) in was {
+        let (was, now) = (was.unwrap(), now[name].unwrap_or_else(|| panic!("{when}: {name} has no place")));
+        let up = cad_values::Vec3::new(0.0, 0.0, if moved.contains(&name.as_str()) { by } else { 0.0 });
+        assert!(was.iter().zip(&now).all(|(a, b)| (*a + up - *b).length() < 1e-6), "{when}: {name}: {was:?} {now:?}");
+    }
+}
+
+fn save_picture(dir: &Path) -> PathBuf {
+    let picture = dir.join("dot.png");
+    image::RgbImage::from_pixel(4, 4, image::Rgb([200, 0, 0])).save(&picture).unwrap();
+    picture
+}
+
+/// #45422: a link that starts or stops keeping its design's components keeps the pictures on its
+/// bodies' faces: the design's own, and this design's on any placement of it. The unit places a
+/// 40 x 30 x 10 plate twice, 50 mm up and 60 mm apart, and stands here twice, at X 100 and at Y 200.
+/// The second plate is a body of its own only while the link is one component, so this design's
+/// picture on it stays in place on a fixed plane, and is named.
+#[test]
+fn pictures_stay_on_their_faces_when_a_link_starts_or_stops_keeping_components() {
+    for keeps in [false, true] {
+        let dir = scratch(&format!("pictures-{keeps}"));
+        let (picture, unit) = (save_picture(&dir), dir.join("unit.sc"));
+        let mut source = Session::default();
+        let plate = run(&mut source, "component.create", json!({"name": "Plate", "grounded": false}))["occurrence"].as_u64().unwrap();
+        run(&mut source, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Block"}));
+        run(&mut source, "canvas.insert", json!({"path": picture, "plane": {"face": [20, 15, 10]}, "width": 20, "name": "Label"}));
+        run(&mut source, "canvas.decal", json!({"path": picture, "face": [20, 0, 5], "width": 8, "name": "Side"}));
+        run(&mut source, "component.activate", json!({"component": 0}));
+        run(&mut source, "occurrence.move", json!({"occurrence": plate, "translate": [0, 0, 50]}));
+        run(&mut source, "occurrence.copy", json!({"component": "Plate", "translate": [60, 0, 0]}));
+        run(&mut source, "file.save", json!({"path": unit}));
+
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Cover"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let first = run(&mut s, "component.insert_design", json!({"path": unit, "translate": [100, 0, 0], "structure": keeps}));
+        run(&mut s, "component.insert_design", json!({"path": unit, "reuse": true, "translate": [0, 200, 0]}));
+        for (name, at) in [("First", [120, 15, 60]), ("Second unit", [20, 215, 60]), ("Second plate", [180, 15, 60])] {
+            run(&mut s, "canvas.insert", json!({"path": picture, "plane": {"face": at}, "width": 8, "name": name}));
+        }
+        run(&mut s, "component.activate", json!({"component": "Cover"}));
+        run(&mut s, "canvas.insert", json!({"path": picture, "plane": {"face": [120, 15, 60]}, "width": 8, "name": "Cover's"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let was = picture_corners(&s);
+        assert_eq!(was.len(), 6, "{was:?}");
+        let on_faces = |s: &Session| -> Vec<String> { s.doc.canvases.iter().filter(|c| c.on_face()).map(|c| c.name.clone()).collect() };
+        assert_eq!(on_faces(&s).len(), 6);
+
+        let top = first["component"].as_u64().unwrap();
+        let switched = run(&mut s, "component.link_mode", json!({"component": top, "structure": !keeps}));
+        assert_eq!(s.doc.links[&top].tree.is_some(), !keeps);
+        pictures_in_place(&s, &was, (&[], 0.0), &format!("kept {keeps}, then {}", !keeps));
+        assert_eq!(on_faces(&s), ["Label", "Side", "First", "Second unit", "Cover's"]);
+        let warnings = switched["warnings"].to_string();
+        assert!(warnings.contains("image `Second plate` stay where they are") && warnings.matches("image `").count() == 1, "{warnings}");
+
+        // They follow the unit's first placement: all but the one on a fixed plane, and the one of a
+        // component placed on its own, which keeps where the plate was from it.
+        let lifted = ["Label", "Side", "First"];
+        run(&mut s, "occurrence.move", json!({"occurrence": first["occurrence"], "translate": [0, 0, 30]}));
+        pictures_in_place(&s, &was, (&lifted, 30.0), "the first placement moved");
+        let back = run(&mut s, "component.link_mode", json!({"component": top, "structure": keeps}));
+        assert_eq!(back["warnings"], json!([]), "{back}");
+        pictures_in_place(&s, &was, (&lifted, 30.0), "and back");
+        assert_eq!(on_faces(&s).len(), 5);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A picture of this design on a part its linked design moves into another component stays on that
+/// placement of it (the same move as a joint's and a measurement's here): the first pin's top face,
+/// at (107, 8, 15).
+#[test]
+fn a_picture_follows_a_part_its_design_moves_into_another_component() {
+    let dir = scratch("picture-moved-in");
+    let (unit, picture) = (save_unit(&dir), save_picture(&dir));
+    let mut s = Session::default();
+    run(&mut s, "component.insert_design", json!({"path": unit, "translate": [100, 0, 0], "structure": true}));
+    run(&mut s, "canvas.insert", json!({"path": picture, "plane": {"face": [107, 8, 15]}, "width": 2, "name": "Pin's"}));
+    let was = picture_corners(&s);
+    let mut source = open(&unit);
+    run(&mut source, "component.create", json!({"name": "Cell", "activate": false}));
+    run(&mut source, "occurrence.reparent", json!({"occurrence": "pin:1", "parent": "Cell"}));
+    run(&mut source, "file.save", json!({}));
+    let updated = run(&mut s, "component.update_links", json!({}));
+    assert_eq!(updated["updated"], json!(["unit"]), "{updated}");
+    pictures_in_place(&s, &was, (&[], 0.0), "the pin moved into the cell");
+    assert!(s.doc.canvases[0].on_face());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
