@@ -714,7 +714,8 @@ pub struct BodyComponent {
 pub struct FromBodiesResult {
     /// The new components, in the order of `bodies`.
     pub components: Vec<BodyComponent>,
-    /// With `history`: each body that moved without its history, and why.
+    /// With `history`: each body that moved without its history, and why; and the sketches,
+    /// construction geometry and suppressed features that stay while the rest moves.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notices: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
@@ -2904,6 +2905,53 @@ pub struct BodyCollisionParams {
     pub component: Option<IdOrName>,
     /// `auto` (the export decides), `mesh`, `box`, `cylinder`, `sphere` or `none`.
     pub shape: String,
+}
+
+/// A body can follow the view or keep a style of its own. Only the latter is stored.
+fn body_style<'de, D: Deserializer<'de>>(d: D) -> Result<Option<solidcraft_doc::BodyVisualStyle>, D::Error> {
+    use serde::de::IntoDeserializer;
+    let name = String::deserialize(d)?;
+    if name == "inherit" {
+        return Ok(None);
+    }
+    solidcraft_doc::BodyVisualStyle::deserialize(name.into_deserializer()).map(Some)
+}
+
+fn body_style_schema(_: &mut SchemaGenerator) -> Schema {
+    use solidcraft_doc::BodyVisualStyle::{Shaded, ShadedWithEdges, ShadedWithHiddenEdges, Wireframe};
+    json_schema!({"type": "string", "enum": ["inherit", ShadedWithEdges, Shaded, Wireframe, ShadedWithHiddenEdges]})
+}
+
+fn body_or_bodies(schema: &mut Schema) {
+    schema.insert("oneOf".into(), json!([{"required": ["body"]}, {"required": ["bodies"]}]));
+}
+
+/// Save a visual style for one or more bodies, or clear their saved style.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = body_or_bodies)]
+pub struct BodyVisualStyleParams {
+    /// One body, by name. Give this or `bodies`.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub body: Option<String>,
+    /// Several bodies, by name. Give this or `body`.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<String>", length(min = 1))]
+    pub bodies: Option<Vec<String>>,
+    /// The style to save, or `inherit` to follow the view.
+    #[serde(deserialize_with = "body_style")]
+    #[schemars(required, schema_with = "body_style_schema")]
+    pub style: Option<solidcraft_doc::BodyVisualStyle>,
+}
+
+/// What `body.visual_style` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct BodyVisualStyleResult {
+    pub bodies: Vec<String>,
+    #[schemars(schema_with = "body_style_schema")]
+    pub style: &'static str,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
 }
 
 /// Draw bodies with or without their edge lines, whatever the visual style.

@@ -1053,16 +1053,29 @@ fn move_features_turns_a_moves_distance_into_a_turned_component() {
 /// component's Z, not the new one's. A coil's fixed Z is the design's either way.
 #[test]
 fn move_features_keeps_a_revolve_about_a_fixed_axis_where_it_was() {
-    for (command, extra) in [("solid.revolve", json!({})), ("surface.revolve", json!({})), ("solid.coil", json!({"pitch": 15, "revolutions": 2}))] {
+    for (command, extra) in [
+        ("solid.revolve", json!({})),
+        ("surface.revolve", json!({})),
+        ("solid.coil", json!({"pitch": 15, "revolutions": 2})),
+        ("form.revolve", json!({"segments": 12})),
+    ] {
         let mut s = Session::default();
         run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Profile"}));
         run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 0], "p1": [20, 10]}));
         run(&mut s, "sketch.finish", json!({}));
         let mut params = extra;
-        for (key, value) in [("sketch", json!("Profile")), ("axis", json!({"type": "world", "axis": "Z"})), ("name", json!("Turn"))] {
+        for (key, value) in [("sketch", json!("Profile")), ("axis", json!({"type": "world", "axis": "Z"}))] {
             params[key] = value;
         }
-        let turn = run(&mut s, command, params)["feature"].as_u64().unwrap();
+        let made = if command == "form.revolve" {
+            params["sketch"] = json!(s.doc.find_feature("Profile").unwrap().id);
+            run(&mut s, command, params);
+            run(&mut s, "form.prototype.commit", json!({"name": "Turn", "tolerance": 0.01}))
+        } else {
+            params["name"] = json!("Turn");
+            run(&mut s, command, params)
+        };
+        let turn = made["feature"].as_u64().unwrap();
         let bounds = |s: &Session| {
             let state = s.world_state().unwrap();
             let b = state.bodies.iter().find(|b| b.feature == turn).unwrap().body.exact_bounds().unwrap();
@@ -2559,8 +2572,9 @@ fn from_bodies_leaves_history_that_something_else_needs() {
     assert_eq!(owners_of(&s, &["Shared", "Down", "Up", "Cube", "Row"]), [0, of(0), of(1), 0, 0], "{made}");
     assert_eq!(made["components"][2]["feature"], json!(s.doc.features.last().unwrap().id), "the copy is transferred: {made}");
     let notices = made["notices"].as_array().unwrap();
-    assert_eq!(notices.len(), 1, "{made}");
-    let why = notices[0].as_str().unwrap();
+    assert_eq!(notices.len(), 2, "{made}");
+    assert_eq!(notices[0], "Shared stays where it is: Up uses it too", "said once: {made}");
+    let why = notices[1].as_str().unwrap();
     assert!(why.starts_with(&format!("{copy} moved without its history: Row also builds or changes ")), "{why}");
     assert_eq!(placed(&s), corners, "each body is where it was");
     assert!(s.doc.features.iter().all(|f| s.model.result(f.id).is_some_and(|r| r.error.is_none())));
@@ -2596,4 +2610,85 @@ fn from_bodies_with_history_inside_a_turned_component() {
     run(&mut s, "timeline.edit", json!({"feature": "Slab", "set": {"height": "9"}}));
     assert!(s.model.result(s.doc.find_feature("Rise").unwrap().id).is_some_and(|r| r.error.is_none()));
     assert_ne!(placed(&s)["Pole"], at["Pole"]);
+}
+
+/// With `history`, a body that took the name of one used up before is told from it, so neither
+/// one's features count as the other's, and a suppressed cut that stays is named (#37135).
+#[test]
+fn from_bodies_with_history_tells_a_reused_name_apart() {
+    let mut s = Session::default();
+    let post = |s: &mut Session, x: f64, body: &str, name: &str| {
+        run(s, "solid.box", json!({"length": 4, "width": 4, "height": 20, "corner": [x, 2, -5], "body_name": body, "name": name}));
+    };
+    run(&mut s, "solid.box", json!({"length": 40, "width": 10, "height": 6, "body_name": "Plate", "name": "Slab"}));
+    post(&mut s, 2.0, "Tool", "Drill");
+    run(&mut s, "solid.combine", json!({"target": "Plate", "tools": ["Tool"], "operation": "cut", "name": "Window"}));
+    post(&mut s, 60.0, "Tool", "Upright");
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [20, 2], "p1": [24, 6]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Outline", "distance": 9, "operation": "cut", "name": "Slot"}));
+    run(&mut s, "timeline.suppress", json!({"feature": "Slot", "suppressed": true}));
+    let corners = placed(&s);
+
+    let made = run(&mut s, "component.from_bodies", json!({"bodies": ["Plate", "Tool"], "history": true}));
+    assert_eq!(made["components"][0]["history"], json!(["Slab", "Drill", "Window"]), "{made}");
+    assert_eq!(made["components"][1]["history"], json!(["Upright"]), "{made}");
+    assert_eq!(made["notices"], json!(["Slot is suppressed and stays where it is"]), "{made}");
+    assert_eq!(placed(&s), corners, "each body is where it was");
+    // Switched on again outside the new component, the cut finds nothing there, so it is named.
+    run(&mut s, "timeline.suppress", json!({"feature": "Slot", "suppressed": false}));
+    let slot = s.doc.find_feature("Slot").unwrap().id;
+    assert!(s.model.result(slot).unwrap().error.as_ref().is_some_and(|e| e.contains("no body to cut")));
+}
+
+/// A kept measurement (#39287) goes with a body whose history moves, by Create Components from
+/// Bodies or by Move Features to Component: to its new component and placement, with the point picked
+/// where it was in the world.
+#[test]
+fn kept_measurements_go_with_a_bodys_history_into_another_frame() {
+    let into_a_new_one = |s: &mut Session| {
+        let made = run(s, "component.from_bodies", json!({"bodies": ["Post"], "history": true}));
+        assert_eq!(made["components"][0]["history"], json!(["Upright"]), "{made}");
+        made["components"][0]["component"].as_u64().unwrap()
+    };
+    let into_the_root = |s: &mut Session| {
+        run(s, "component.move_features", json!({"features": ["Upright"], "component": 0}));
+        0
+    };
+    let ways: [&dyn Fn(&mut Session) -> u64; 2] = [&into_a_new_one, &into_the_root];
+    for go in ways {
+        let mut s = Session::default();
+        let group = run(&mut s, "component.create", json!({"name": "Group"}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 5, "body_name": "Floor", "name": "Slab"}));
+        let post = json!({"length": 4, "width": 4, "height": 12, "corner": [5, 5, 8], "operation": "new", "body_name": "Post", "name": "Upright"});
+        run(&mut s, "solid.box", post);
+        let items = json!([{"type": "face", "body": "Floor", "at": [10, 10, 0]}, {"type": "face", "body": "Post", "at": [6, 7, 20]}]);
+        run(&mut s, "measurement.add", json!({"value": "distance", "items": items}));
+        let turn = json!({"occurrence": group["occurrence"], "translate": [50, 0, 0], "axis": [1, 0, 0], "angle": "90 deg", "capture": true, "move_grounded": true});
+        run(&mut s, "occurrence.move", turn);
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let stands = |s: &Session| {
+            let item = &s.doc.measurements[0].items[1];
+            solidcraft_doc::apply_point(&s.doc.component_transform(item.component), Vec3::from(item.at.unwrap()))
+        };
+        // The bottom of the floor is at 0 and the top of the post at 8 + 12.
+        let assert_number = |s: &mut Session| {
+            let row = run(s, "measurement.list", json!({}))["measurements"][0].clone();
+            assert!(row["state"] == "ok" && (row["mm"].as_f64().unwrap() - 20.0).abs() < 1e-6, "{row}");
+        };
+        assert_number(&mut s);
+        let (was, at) = (s.doc.measurements.clone(), stands(&s));
+        let component = go(&mut s);
+        let item = s.doc.measurements[0].items[1].clone();
+        assert_eq!((item.component, &item.path), (component, &s.doc.first_path(component)), "{item:?}");
+        let name = s.doc.occurrences.iter().find(|o| Some(&o.id) == item.path.last()).map(|o| o.name.clone());
+        assert_eq!(item.placed, name.unwrap_or_default());
+        assert_ne!(item.at, was[0].items[1].at, "the frames differ");
+        assert!(stands(&s).dist(at) < 1e-9, "{:?} was {at:?}", stands(&s));
+        assert_eq!(s.doc.measurements[0].items[0], was[0].items[0], "the floor stays");
+        assert_number(&mut s);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.measurements, was);
+    }
 }
