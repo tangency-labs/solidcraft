@@ -1780,9 +1780,11 @@ pub(crate) fn vertex_of_face_whole_again(b: &ModelBody, name: &str, near: Vec3) 
 /// The edge of a sketch's projected edge once a face beside it is whole again
 /// ([`faces_whole_again`]): the one edge between its two faces that the saved point lies on, or,
 /// after an edit moved it, their only edge when both are flat and it still ends on a face that
-/// told the piece apart. It can be longer than the edge projected, as a projected face that is
-/// whole again is larger, so only a sketch's own link asks this: a sweep's path or a fillet's edge
-/// would add material unasked.
+/// told the piece apart. An edge the point lies on that ends on no such face can be another stretch
+/// the model moved there: it is refused when another edge between the faces ends on one, and else
+/// found by geometry only ([`EdgeHit::note`]). It can be longer than the edge projected, as a
+/// projected face that is whole again is larger, so only a sketch's own link asks this: a sweep's
+/// path or a fillet's edge would add material unasked.
 pub(crate) fn edge_of_face_whole_again(b: &ModelBody, name: &str, near: Vec3) -> Option<EdgeHit> {
     if strip_edge_number(name).len() != name.len() || legacy_name(name).is_some() || !near.is_finite() {
         return None;
@@ -1799,7 +1801,13 @@ pub(crate) fn edge_of_face_whole_again(b: &ModelBody, name: &str, near: Vec3) ->
     let reach = pick_reach(b);
     let mut on = between.iter().filter(|e| solidcraft_kernel::edge_distance(&b.body, **e, near).ok().flatten().is_some_and(|d| d <= reach));
     if let Some(&edge) = on.next() {
-        return on.next().is_none().then_some(EdgeHit { edge, point: near, verified: false, on_point: true });
+        if on.next().is_some() {
+            return None;
+        }
+        let own = ends_where_the_piece_did(b, &parts, &faces, edge);
+        let another = between.iter().any(|e| *e != edge && ends_where_the_piece_did(b, &parts, &faces, *e));
+        // Where the ends don't tell, the point on it doesn't either: `on_point` would leave out the note.
+        return (own || !another).then_some(EdgeHit { edge, point: near, verified: false, on_point: own && !another });
     }
     let &[edge] = between.as_slice() else { return None };
     if !faces.iter().all(|f| b.body.planar_face(*f as usize).is_some()) || !ends_where_the_piece_did(b, &parts, &faces, edge) {
