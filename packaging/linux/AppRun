@@ -11,8 +11,9 @@
 # installed PNG (panels that skip the theme cache still show the mark; #10673),
 # then launch. Only an entry this script generated (marked X-SolidCraft-Generated)
 # is ever replaced: rewriting the entry during a launch makes GNOME Shell lose the
-# window it is about to map (#9679), so a user-edited entry survives and never
-# triggers a rewrite. Every failure here must leave the launch untouched. Opt out with
+# window it is about to map (#9679), so an entry without the mark is the user's and never
+# triggers a rewrite. In a marked entry what the user added to Exec= is kept
+# (#45867, exec_value). Every failure here must leave the launch untouched. Opt out with
 # SOLIDCRAFT_NO_DESKTOP_INTEGRATION=1, or for good with an empty
 # file $XDG_DATA_HOME/solidcraft/no-desktop-integration. Nothing is installed either
 # when appimaged (go-appimage) already made an entry for this AppImage, or when a
@@ -33,7 +34,7 @@ DESK_ID=io.tangencylabs.solidcraft
 HANDLER_ID=io.tangencylabs.solidcraft.workshop-links
 CLI_MARKER="# solidcraft-cli wrapper written by the SolidCraft AppImage"
 # Marks a .desktop entry this script wrote. An entry without it is the user's
-# (hand-edited, or written by an older release) and is never overwritten (#9679).
+# (the line taken out by hand, or written by an older release) and is never overwritten (#9679).
 DESK_MARKER="X-SolidCraft-Generated=true"
 # Compatibility shim (docs/compatibility.md): the desktop id of earlier releases (0.8 until the
 # move to Tangency Labs).
@@ -63,14 +64,44 @@ install_cli() {
   fi
 }
 
+# Print the Exec= value for the entry file $1: this AppImage and the arguments $2, with what the
+# user added to the line before or after the AppImage's path (`--new-instance`, `env NAME=value`)
+# kept, so an edited line stays as it is and only a new path is put in. A line without $2 is
+# written anew: it is an earlier release's, or could no longer open a file or a link. So is a
+# line without this AppImage in quotes in which the old path can't be told: only one whose single
+# quoted word is a path, with no other word that starts with a slash, is changed. Uses $appimage
+# from integrate.
+exec_value() {
+  was="$(sed -n '/^Exec=/{s///p;q;}' "$1" 2>/dev/null)"
+  case "$was" in
+    *"$2"*)
+      before="${was%%\"*}"
+      rest="${was#*\"}"
+      after="${rest#*\"}"
+      case "$was" in
+        *"\"$appimage\""*)
+          printf '%s' "$was"
+          return 0
+          ;;
+        *\"*\"*\"* | /* | *" /"*) ;;
+        \"/*\"* | *" \"/"*\"*)
+          printf '%s"%s"%s' "$before" "$appimage" "$after"
+          return 0
+          ;;
+      esac
+      ;;
+  esac
+  printf '"%s" %s' "$appimage" "$2"
+}
+
 # Write the desktop entry $1 (an id) from the AppImage's entry $2, with Exec= this AppImage and
-# the arguments $3. Uses $apps, $appimage and $icons from integrate. 1: it could not be written,
-# and integration stops there.
+# the arguments $3 (exec_value). Uses $apps, $appimage and $icons from integrate. 1: it could not
+# be written, and integration stops there.
 write_entry() {
   target="$apps/$1.desktop"
   if [ ! -f "$target" ] || grep -q "^$DESK_MARKER\$" "$target" 2>/dev/null; then
     tmp="$apps/.$1.tmp.$$"
-    esc="$(printf '%s' "$appimage" | sed 's/[\\&|]/\\&/g')"
+    exec_esc="$(exec_value "$target" "$3" | sed 's/[\\&|]/\\&/g')"
     icon_png="$icons/256x256/apps/$DESK_ID.png"
     if [ -f "$icon_png" ]; then
       icon_esc="$(printf '%s' "$icon_png" | sed 's/[\\&|]/\\&/g')"
@@ -78,7 +109,7 @@ write_entry() {
     else
       icon_sed='s|^Icon=.*|Icon='"$DESK_ID"'|'
     fi
-    if { sed -e "s|^Exec=.*|Exec=\"$esc\" $3|" -e '/^TryExec=/d' -e "$icon_sed" "$2" 2>/dev/null; printf '%s\n' "$DESK_MARKER"; } >"$tmp"; then
+    if { sed -e "s|^Exec=.*|Exec=$exec_esc|" -e '/^TryExec=/d' -e "$icon_sed" "$2" 2>/dev/null; printf '%s\n' "$DESK_MARKER"; } >"$tmp"; then
       if cmp -s "$tmp" "$target"; then
         rm -f "$tmp"
       else
@@ -126,7 +157,7 @@ integrate() {
   # this script wrote earlier (it would otherwise come back after the launcher's is removed).
   if [ -n "${DESKTOPINTEGRATION:-}" ]; then
     for mine in "$apps/$DESK_ID.desktop" "$apps/$HANDLER_ID.desktop"; do
-      if [ -f "$mine" ] && grep -q '^Exec="' "$mine"; then
+      if [ -f "$mine" ] && grep -q -e '^Exec="' -e "^$DESK_MARKER\$" "$mine"; then
         rm -f "$mine"
         command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$apps" >/dev/null 2>&1
       fi
@@ -135,13 +166,13 @@ integrate() {
   fi
   # appimaged integrates AppImages itself (appimagekit_<hash>-<name>.desktop, Exec= this file):
   # a second entry from here would show the app twice, so drop an entry this script wrote earlier
-  # (only one it wrote: it points Exec at a path in quotes) and leave the rest to appimaged.
+  # (only one it wrote: marked, or pointing Exec at a path in quotes) and leave the rest to appimaged.
   for other in "$apps"/appimagekit_*.desktop; do
     if ! { [ -f "$other" ] && grep -qF "$appimage" "$other" 2>/dev/null; }; then
       continue
     fi
     for mine in "$apps/$DESK_ID.desktop" "$apps/$HANDLER_ID.desktop"; do
-      if [ -f "$mine" ] && grep -q '^Exec="' "$mine"; then
+      if [ -f "$mine" ] && grep -q -e '^Exec="' -e "^$DESK_MARKER\$" "$mine"; then
         rm -f "$mine"
         command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$apps" >/dev/null 2>&1
       fi
@@ -172,7 +203,7 @@ integrate() {
   # Only an entry carrying DESK_MARKER is replaced: replacing the entry while a
   # launch is in flight makes GNOME Shell never register the window (no dock icon,
   # and the next launch starts a second instance, #9679). An entry without the
-  # marker is the user's (hand-edited, or written by an older release) and is
+  # marker is the user's (the line taken out by hand, or written by an older release) and is
   # left alone for good, so it can never trigger such a rewrite.
   mkdir -p "$apps" 2>/dev/null || return 0
   write_entry "$DESK_ID" "$src_desktop" '%F' || return 0

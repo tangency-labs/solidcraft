@@ -57,6 +57,14 @@ started it (and removes the entry SolidCraft added before). To
 turn it off for good, create an empty file `~/.local/share/solidcraft/no-desktop-integration`, or
 start the AppImage with `SOLIDCRAFT_NO_DESKTOP_INTEGRATION=1`.
 
+You can add options such as `--new-instance` to the `Exec=` line of that menu entry,
+`~/.local/share/applications/io.tangencylabs.solidcraft.desktop`. They stay when you start
+SolidCraft again, as long as the line keeps its `%F` and the AppImage's path stays in quotes.
+They also stay when you move the AppImage, unless the line holds another path or other quoted
+words. Other changes to the file are replaced at the next start; to keep those too, delete the
+line `X-SolidCraft-Generated=true`. SolidCraft then no longer updates the entry, but still removes
+it when one of the launchers above takes over.
+
 If the AppImage doesn't start and prints a FUSE message followed by `execv error: No such file
 or directory`, AppImageLauncher 2.x is intercepting it: it can't start AppImages built on the
 static runtime, as SolidCraft's is. Update AppImageLauncher to 3.0 (so far only published as

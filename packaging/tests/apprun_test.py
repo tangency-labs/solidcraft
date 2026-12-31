@@ -165,6 +165,71 @@ class AppRunCli(unittest.TestCase):
         self.run_apprun()
         self.assertEqual(entry.read_text(), edited)
 
+    def test_options_added_to_a_marked_entry_stay(self):
+        # What the user adds before or after the AppImage's path is kept, at each start and when
+        # the AppImage moves (#45867). The file is not even written again while it stays put.
+        entry = self.home / ".local/share/applications/io.tangencylabs.solidcraft.desktop"
+        self.run_apprun()
+        plain = entry.read_text()
+        here = f'"{self.image}"'
+        moved = self.tmp / "moved & new.AppImage"
+        for before, after in (("", " --new-instance %F"), ("env GDK_BACKEND=x11 ", " %F"), ("env A=b|c&d ", " --new-instance %F --x")):
+            with self.subTest(before=before, after=after):
+                self.env["APPIMAGE"] = str(self.image)
+                edited = plain.replace(f"Exec={here} %F\n", f"Exec={before}{here}{after}\n")
+                self.assertNotEqual(edited, plain)
+                entry.write_text(edited)
+                written = entry.stat().st_ino
+                self.run_apprun()
+                self.assertEqual(entry.read_text(), edited)
+                self.assertEqual(entry.stat().st_ino, written)
+                shutil.copy(self.image, moved)
+                self.env["APPIMAGE"] = str(moved)
+                self.run_apprun()
+                self.assertEqual(entry.read_text(), edited.replace(here, f'"{moved}"'))
+
+    def test_options_added_to_the_link_entry_stay(self):
+        shipped = "[Desktop Entry]\nExec=solidcraft --open-url %u\nNoDisplay=true\n"
+        (self.appdir / "usr/share/applications/io.tangencylabs.solidcraft.workshop-links.desktop").write_text(shipped)
+        self.run_apprun()
+        entry = self.home / ".local/share/applications/io.tangencylabs.solidcraft.workshop-links.desktop"
+        edited = entry.read_text().replace("--open-url", "--new-instance --open-url")
+        entry.write_text(edited)
+        self.run_apprun()
+        self.assertIn(f'Exec="{self.image}" --new-instance --open-url %u\n', edited)
+        self.assertEqual(entry.read_text(), edited)
+
+    def test_a_launcher_that_owns_the_entry_replaces_an_edited_one_too(self):
+        entry = self.home / ".local/share/applications/io.tangencylabs.solidcraft.desktop"
+        self.run_apprun()
+        entry.write_text(entry.read_text().replace("Exec=", "Exec=env GDK_BACKEND=x11 "))
+        self.run_apprun(DESKTOPINTEGRATION="1")
+        self.assertFalse(entry.exists())
+
+    def test_an_exec_line_that_cannot_be_kept_is_written_anew(self):
+        # An earlier release's arguments, a line that no longer opens files, and one for another
+        # path in which that path can't be told from the other words.
+        entry = self.home / ".local/share/applications/io.tangencylabs.solidcraft.desktop"
+        self.run_apprun()
+        plain = entry.read_text()
+        here = f'Exec="{self.image}" %F\n'
+        lines = (
+            f'Exec="{self.image}" %U\n',
+            f'Exec="{self.image}"\n',
+            'Exec=env A="b c" "/old/S.AppImage" %F\n',
+            'Exec=env A="/b" /old/S.AppImage %F\n',
+            'Exec=/old/S.AppImage --theme-file "/home/me/t.json" %F\n',
+            f'Exec="/usr/bin/firejail" {self.image} %F\n',
+            "Exec=\n",
+        )
+        for line in lines:
+            with self.subTest(line=line):
+                edited = plain.replace(here, line)
+                self.assertNotEqual(edited, plain)
+                entry.write_text(edited)
+                self.run_apprun()
+                self.assertEqual(entry.read_text(), plain)
+
     def test_marked_entry_follows_a_moved_appimage(self):
         entry = self.home / ".local/share/applications/io.tangencylabs.solidcraft.desktop"
         self.run_apprun()
