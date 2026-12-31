@@ -2871,10 +2871,11 @@ fn label_marked(k: &ConstraintKind, radius_mark: bool, expr: Option<&str>, drive
         });
     let decimals = if authored_four { decimals.max(4) } else { decimals };
     // A length says its unit, as the value inputs and the pointer's coordinates do (#1155).
+    let minus = solidcraft_engine::doc::display_units::with_minus;
     let num = if k.is_angle() {
-        format!("{:.*}°", usize::from(angle_decimals.min(6)), v.to_degrees())
+        format!("{}°", minus(&format!("{:.*}", usize::from(angle_decimals.min(6)), v.to_degrees())))
     } else {
-        format!("{} {units}", crate::prefs::length_number(v, units, decimals))
+        format!("{} {units}", minus(&crate::prefs::length_number(v, units, decimals)))
     };
     let num = match k {
         ConstraintKind::Radius { .. } if radius_mark => format!("R{num}"),
@@ -5705,6 +5706,13 @@ mod tests {
         let sixty = ConstraintKind::Angle { a: 0, b: 1, value: std::f64::consts::FRAC_PI_3, flip: false };
         assert_eq!(label(&sixty, None, false, "mm", 2, 0), "60°");
         assert_eq!(label(&sixty, None, false, "mm", 2, 3), "60.000°");
+        // A negative one has a minus sign (#40333), and one that reads zero has none.
+        let across = |value: f64| ConstraintKind::DistanceX { p: 0, q: 1, value };
+        assert_eq!(label(&across(-20.0), Some("-20 mm"), false, "mm", 2, 1), "−20.00 mm");
+        assert_eq!(label(&across(-25.4), Some("-width"), true, "in", 2, 1), "(fx: −1.000 in)");
+        assert_eq!(label(&across(-0.001), None, false, "mm", 2, 1), "0.00 mm");
+        let back = ConstraintKind::Angle { a: 0, b: 1, value: -std::f64::consts::FRAC_PI_6, flip: false };
+        assert_eq!(label(&back, None, false, "mm", 2, 1), "−30.0°");
     }
 
     #[test]

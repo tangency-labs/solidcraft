@@ -383,6 +383,16 @@ fn format_display(x: f64, scale: f64, decimals: u8, f: &NumberFormat, step: Opti
     Ok(Shown { text, value })
 }
 
+/// A formatted `number` as people read it: with a minus sign (U+2212) where it is negative, and with
+/// none where it reads zero (`-0.00` is `0.00`).
+pub fn with_minus(number: &str) -> Cow<'_, str> {
+    match number.strip_prefix('-') {
+        Some(zero) if zero.bytes().all(|b| matches!(b, b'0' | b'.')) => Cow::Borrowed(zero),
+        Some(digits) => Cow::Owned(format!("−{digits}")),
+        None => Cow::Borrowed(number),
+    }
+}
+
 /// Apply the number presentation to already-rounded, unsigned decimal digits.
 pub(crate) fn decimal_text(rounded: &str, negative: bool, f: &NumberFormat) -> String {
     let (integer, fraction) = rounded.split_once('.').unwrap_or((rounded, ""));

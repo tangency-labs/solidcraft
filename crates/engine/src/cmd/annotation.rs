@@ -1055,7 +1055,8 @@ pub(super) fn dimension_text(c: &solidcraft_sketch::Constraint, value: f64, scal
     use solidcraft_sketch::ConstraintKind;
     let angle = c.kind.is_angle();
     let deg = move |v: f64| if angle { v.to_degrees() } else { v * scale };
-    let number = format!("{}", (deg(value) * 1e4).round() / 1e4);
+    let number = ((deg(value) * 1e4).round() / 1e4).to_string();
+    let number = solidcraft_doc::display_units::with_minus(&number);
     let prefix = match c.kind {
         ConstraintKind::Diameter { .. } | ConstraintKind::LinearDiameter { .. } => solidcraft_doc::tolerance::DIAMETER_SIGN,
         ConstraintKind::Radius { .. } => "R",

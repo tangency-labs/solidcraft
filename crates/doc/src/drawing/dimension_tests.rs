@@ -903,7 +903,7 @@ fn a_half_way_value_rounds_to_even_whatever_its_conversion_left() {
     }
     assert_eq!(reading_label(LabelKind::Diameter, 9.525, "in", 2), "⌀0.38");
     assert_eq!(reading_label(LabelKind::Radius, 0.375 * 25.4, "inch", 2), "R0.38");
-    assert_eq!(reading_label(LabelKind::Length, -0.375 * 25.4, "in", 2), "-0.38", "a hyphen-minus, as before");
+    assert_eq!(reading_label(LabelKind::Length, -0.375 * 25.4, "in", 2), "−0.38", "a minus sign");
     assert_eq!(reading_label(LabelKind::Length, 1.015, "mm", 2), "1.02");
     assert_eq!(reading_label(LabelKind::Length, 12.345, "mm", 2), "12.34");
     let degrees = |d: f64| d.to_radians();
@@ -968,19 +968,63 @@ fn a_spheres_label_is_sr_or_s_diameter() {
     assert_eq!(reading_label(LabelKind::Diameter, 20.0, "mm", 0), "⌀20", "unchanged");
 }
 
-/// A length reads its sign, with a hyphen-minus as the drawing's other numbers (#15539), but one
-/// that reads zero reads 0, never -0: -0, and a hair below zero, in millimetres and in inches. Past a
+/// A length reads its sign, a minus sign (U+2212) as the drawing's other numbers (#40333), but one
+/// that reads zero reads 0, never −0: -0, and a hair below zero, in millimetres and in inches. Past a
 /// hair it keeps its sign and takes the decimals that show it.
 #[test]
 fn a_length_that_reads_zero_has_no_sign() {
-    assert_eq!(reading_label(LabelKind::Length, -20.0, "mm", 2), "-20.00");
-    assert_eq!(reading_label(LabelKind::Length, -0.006, "mm", 2), "-0.01", "rounds away from zero");
+    assert_eq!(reading_label(LabelKind::Length, -20.0, "mm", 2), "−20.00");
+    assert_eq!(reading_label(LabelKind::Length, -0.006, "mm", 2), "−0.01", "rounds away from zero");
     for (value, units, decimals, zero) in [(-0.0, "mm", 2, "0.00"), (-0.00004, "mm", 2, "0.00"), (-0.00004, "m", 0, "0"), (-1e-6, "in", 2, "0.00")] {
         assert_eq!(reading_label(LabelKind::Length, value, units, decimals), zero, "{value} {units}");
         assert_eq!(reading_label(LabelKind::Length, -value, units, decimals), zero, "{} {units}", -value);
     }
-    assert_eq!(reading_label(LabelKind::Length, -0.004, "mm", 2), "-0.004");
-    assert_eq!(reading_label(LabelKind::Length, -4.0, "m", 2), "-0.004");
+    assert_eq!(reading_label(LabelKind::Length, -0.004, "mm", 2), "−0.004");
+    assert_eq!(reading_label(LabelKind::Length, -4.0, "m", 2), "−0.004");
+}
+
+/// A negative number has a minus sign (U+2212) in every built-in profile (#40333), in millimetres, in
+/// decimal inches and as a fraction, and an angle too. One that reads zero has none.
+#[test]
+fn a_negative_number_has_a_minus_sign_in_every_profile() {
+    use crate::drafting_profile::DraftingProfile;
+    let sixteenths = LengthFormat::FractionalInch { denominator: 16 };
+    let cases = [
+        (LabelKind::Length, -20.0, "mm", LengthFormat::Decimal, ["−20.00", "−20,00", "−20"]),
+        (LabelKind::Length, -20.5, "mm", LengthFormat::Decimal, ["−20.50", "−20,50", "−20.5"]),
+        (LabelKind::Length, -79.375, "in", LengthFormat::Decimal, ["−3.12", "−3,12", "−3.12"]),
+        (LabelKind::Length, -79.375, "in", sixteenths, ["−3 1/8"; 3]),
+        (LabelKind::Length, -9.525, "in", sixteenths, ["−3/8"; 3]),
+        (LabelKind::Angle, -30_f64.to_radians(), "mm", LengthFormat::Decimal, ["−30.00°", "−30,00°", "−30.00°"]),
+        (LabelKind::Length, -0.00004, "mm", LengthFormat::Decimal, ["0.00", "0,00", "0"]),
+        (LabelKind::Length, -0.00004, "in", sixteenths, ["0"; 3]),
+        (LabelKind::Angle, -1e-9, "mm", LengthFormat::Decimal, ["0.00°", "0,00°", "0.00°"]),
+    ];
+    let library = DraftingProfile::library();
+    assert_eq!(library.len(), 3);
+    for (kind, value, units, format, reads) in cases {
+        for (profile, text) in library.iter().zip(reads) {
+            assert_eq!(profiled_label(kind, value, units, 2, format, profile.number), text, "{} {value} {units}", profile.id);
+        }
+    }
+}
+
+/// A number past what the formatter takes is still written, with the profile's decimal mark and a
+/// minus sign where it is negative (#40333), and none where it reads zero.
+#[test]
+fn a_number_the_formatter_refuses_has_a_minus_sign_too() {
+    use crate::display_units::DecimalMarker;
+    let comma = NumberFormat { marker: DecimalMarker::Comma, ..NumberFormat::default() };
+    let read = |converted: f64, number: NumberFormat| rounded_as_asked(f64::NAN, expr::Kind::Length, "mm", 2, converted, number);
+    for (converted, point, with_comma) in [
+        (-20.5, "−20.50", "−20,50"),
+        (20.5, "20.50", "20,50"),
+        (-0.001, "0.00", "0,00"),
+        (f64::NEG_INFINITY, "−inf", "−inf"),
+        (f64::NAN, "NaN", "NaN"),
+    ] {
+        assert_eq!([read(converted, NumberFormat::default()), read(converted, comma)], [point, with_comma], "{converted}");
+    }
 }
 
 /// A length that would read 0 at its decimals takes the ones that show its first digit, in the

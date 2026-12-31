@@ -6,7 +6,7 @@ use solidcraft_geom::paper::NoPictures;
 use solidcraft_io::paper::{PngColour, paper_png};
 
 use super::*;
-use crate::drawing_scene::tests::{front_and_top, in_the_model, milestone_plate_script, nest, reopened};
+use crate::drawing_scene::tests::{front_and_top, front_and_top_of, in_the_model, milestone_plate_script, nest, reopened};
 use crate::schema::output_schema_for;
 use crate::schema::tests::conforms;
 use crate::tests::{Folder, png_size};
@@ -2358,6 +2358,61 @@ fn pdf_text(bytes: &[u8]) -> Vec<String> {
         }
     }
     runs
+}
+
+/// A negative number leaves the sheet with its minus sign (#40333), in every profile and as a fraction of an inch: a
+/// PDF has U+2212 as text to find, and the SVG and the DXF draw the same bar, the sign of the sheet's own font.
+#[test]
+fn every_export_has_the_minus_sign_of_a_negative_number() {
+    use cad_values::Vec2;
+    use solidcraft_io::{DxfShape, read_dxf_file};
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 79.375, "width": 50, "height": 20, "body_name": "Block"}));
+    let (mut s, sheet, [front, _]) = front_and_top_of(s);
+    let sheet = ids::encode(sheet);
+    // From the far corner of a 3 1/8 inch block back to its near one.
+    let kind = json!({"ordinate": {"origin": [79.375, 0, 0], "targets": [[0, 0, 0]], "direction": "horizontal"}});
+    run(&mut s, "drawing.dimension.add", json!({"view": ids::encode(front), "kind": kind}));
+    let set = s.drawing("test").unwrap().dimensions[0].id;
+    // A closed outline's width and height, where it is a bar lying flat, or standing as the text of an ordinate does.
+    let bar = |outline: &[Vec2]| {
+        let span = |of: fn(&Vec2) -> f64| {
+            let ends = outline.iter().map(of).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(v), hi.max(v)));
+            ends.1 - ends.0
+        };
+        let (wide, high) = (span(|p| p.x), span(|p| p.y));
+        let (short, long) = (wide.min(high), wide.max(high));
+        (outline.len() >= 4 && short > 0.1 && long > 4.0 * short).then_some([short, long])
+    };
+    let same = |a: &[f64; 2], b: &[f64; 2]| (a[0] - b[0]).abs() < 1e-4 && (a[1] - b[1]).abs() < 1e-4;
+    for (set_to, reads) in [
+        (json!({"units": "mm"}), "−79.38"),
+        (json!({"profile": "iso_129_1"}), "−79,38"),
+        (json!({"profile": "asme_y14_5"}), "−79.38"),
+        (json!({"units": "in"}), "−3.12"),
+        (json!({"length_format": "fractional_inch"}), "−3 1/8"),
+    ] {
+        run(&mut s, "drawing.set", set_to);
+        let text = pdf_text(&exported(&mut s, json!({"sheet": sheet, "format": "pdf"})));
+        assert!(text.iter().any(|run| run == reads), "{reads}: {text:?}");
+        assert!(!text.iter().any(|run| run.starts_with('-')), "{reads}: {text:?}");
+        let svg = String::from_utf8(exported(&mut s, json!({"sheet": sheet, "format": "svg"}))).unwrap();
+        let drawn = svg.split(&format!("<g data-object=\"{set}\"")).nth(1).unwrap().split("</g>").next().unwrap();
+        let outlines = drawn.split(" d=\"").skip(1).flat_map(|path| path.split('"').next().unwrap().split('M').skip(1));
+        let points = |outline: &str| {
+            let numbers: Vec<f64> = outline.split(|c: char| !matches!(c, '0'..='9' | '.' | '-')).filter_map(|n| n.parse().ok()).collect();
+            numbers.as_chunks::<2>().0.iter().map(|xy| Vec2::new(xy[0], xy[1])).collect::<Vec<_>>()
+        };
+        let bars: Vec<[f64; 2]> = outlines.filter(|o| o.contains('Z') && !o.contains('A')).filter_map(|o| bar(&points(o))).collect();
+        let [sign] = bars.as_slice() else { panic!("{reads}: the SVG draws one minus sign, not {bars:?}") };
+        let dxf = exported(&mut s, json!({"sheet": sheet, "format": "dxf"}));
+        let dxf = read_dxf_file(std::str::from_utf8(&dxf).unwrap()).unwrap();
+        let drawn = dxf.entities().iter().any(|e| {
+            let DxfShape::BulgedPolyline { vertices, closed: true } = e.geometry() else { return false };
+            bar(&vertices.iter().map(|v| v.at).collect::<Vec<_>>()).is_some_and(|b| same(&b, sign))
+        });
+        assert!(drawn, "{reads}: the DXF draws the sign {sign:?}");
+    }
 }
 
 /// A PDF read back: each page's MediaBox in points and its content stream, inflated, in page order.

@@ -48,15 +48,15 @@ impl LengthFormat {
 }
 
 /// `inches` as a whole number and a reduced fraction, rounded to the nearest 1/`denominator`:
-/// `1 3/8`, `3/8`, `2`, `-1/2`. A tie rounds away from zero (`1/32` is `1/16` at sixteenths). A
-/// length that rounds to nothing is `0`, never `-0`. `None` for a denominator that is not one of
+/// `1 3/8`, `3/8`, `2`, `−1/2`. A tie rounds away from zero (`1/32` is `1/16` at sixteenths). A
+/// length that rounds to nothing is `0`, never `−0`. `None` for a denominator that is not one of
 /// [`DENOMINATORS`] and for a length that is not finite or is beyond [`MAX_INCHES`], so a caller can
 /// keep the decimal.
 pub fn fractional_inches(inches: f64, denominator: u8) -> Option<String> {
     let units = fraction_units(inches, denominator)?;
     let denominator = u64::from(denominator);
     let (whole, part) = (units / denominator, units % denominator);
-    let sign = if units > 0 && inches < 0.0 { "-" } else { "" };
+    let sign = if units > 0 && inches < 0.0 { "−" } else { "" };
     if part == 0 {
         return Some(format!("{sign}{whole}"));
     }
@@ -118,7 +118,7 @@ mod tests {
             (0.45, 8, "1/2"),
             (1.0 / 32.0, 16, "1/16"),
             (3.0 / 32.0, 16, "1/8"),
-            (-1.0 / 32.0, 16, "-1/16"),
+            (-1.0 / 32.0, 16, "−1/16"),
             (0.99, 16, "1"),
             (1.99, 4, "2"),
             (10.0 / 25.4, 64, "25/64"),
@@ -129,8 +129,8 @@ mod tests {
 
     #[test]
     fn a_negative_length_keeps_its_sign_and_nothing_reads_as_minus_zero() {
-        assert_eq!(fractional_inches(-1.375, 16).as_deref(), Some("-1 3/8"));
-        assert_eq!(fractional_inches(-0.5, 2).as_deref(), Some("-1/2"));
+        assert_eq!(fractional_inches(-1.375, 16).as_deref(), Some("−1 3/8"));
+        assert_eq!(fractional_inches(-0.5, 2).as_deref(), Some("−1/2"));
         assert_eq!(fractional_inches(-0.001, 16).as_deref(), Some("0"));
         assert_eq!(fractional_inches(-0.0, 16).as_deref(), Some("0"));
     }

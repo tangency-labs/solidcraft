@@ -1705,7 +1705,7 @@ fn an_exact_corner_of_another_body_inside_an_imported_vertex_tolerance_is_that_b
 /// farthest, below the box as a chain from the origin to its last target would be. A target in line with its origin reads 0, as the origin shows. It follows a model
 /// edit: the hole at 30 moved to 40 reads 40. It keeps a set's rules, with 1 to 64 targets, so its
 /// last target can't be taken out. A target before its origin reads negative (#15539): from the
-/// hole at 30, the holes read -20, 0 and 30, and a set wholly before its origin reads negative too;
+/// hole at 30, the holes read −20, 0 and 30, and a set wholly before its origin reads negative too;
 /// a model edit that moves a target across its origin changes its sign.
 #[test]
 fn an_ordinate_set_reads_each_hole_and_follows_a_model_edit() {
@@ -1734,7 +1734,7 @@ fn an_ordinate_set_reads_each_hole_and_follows_a_model_edit() {
     assert_eq!(set["record"]["offset_mm"], json!(-10.0), "{set}");
     // From the middle hole, on the #13052 plate: the one before it reads negative, itself 0.
     let middle = add(&mut s, view, json!({"ordinate": {"origin": h30, "targets": [h10, h30, h60], "direction": "horizontal"}}));
-    assert_eq!((middle["status"].as_str(), read(&middle)), (Some("ok"), vec!["-20.00".to_string(), "0.00".into(), "30.00".into()]), "{middle}");
+    assert_eq!((middle["status"].as_str(), read(&middle)), (Some("ok"), vec!["−20.00".to_string(), "0.00".into(), "30.00".into()]), "{middle}");
     let values = middle["members"].as_array().unwrap().iter().map(|m| m["value"].as_f64().unwrap()).collect::<Vec<_>>();
     assert!(values.iter().zip([-20.0, 0.0, 30.0]).all(|(v, x)| (v - x).abs() < 1e-9) && values.len() == 3, "{values:?}");
     assert!((middle["value"].as_f64().unwrap() - 30.0).abs() < 1e-9, "how far the farthest is: {middle}");
@@ -1773,12 +1773,12 @@ fn an_ordinate_set_reads_each_hole_and_follows_a_model_edit() {
     }
     assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
     // Targets on both sides of its origin, whatever their order: the one before it reads negative.
-    assert_eq!(read(&run(&mut s, ADD, ordinate(&h40, json!([h10, far])))), ["-30.00", "20.00"]);
+    assert_eq!(read(&run(&mut s, ADD, ordinate(&h40, json!([h10, far])))), ["−30.00", "20.00"]);
     // One target is a set: beside its origin's 0.
     assert_eq!(read(&run(&mut s, ADD, ordinate(&corner, json!([h10])))), ["10.00"]);
     // Its line runs right whichever side the target is on: one before its origin reads negative.
     let before_it = run(&mut s, ADD, ordinate(&far, json!([h40])));
-    assert_eq!(read(&before_it), ["-20.00"]);
+    assert_eq!(read(&before_it), ["−20.00"]);
     // The hole at 40 moved past the one at 60 crosses its origin: it reads positive.
     run(&mut s, "drawing.close", json!({}));
     run(&mut s, "timeline.edit", json!({"feature": "H30", "set": {"base": [75, -1, 15]}}));
@@ -1788,7 +1788,7 @@ fn an_ordinate_set_reads_each_hole_and_follows_a_model_edit() {
 }
 
 /// In metres a 4 mm hole reads ⌀0.004, as its callout does, and not ⌀0.00 (#43636): its tolerance has
-/// as many decimals, an ordinate at its origin still reads 0, one 4 mm before it reads -0.004, and a
+/// as many decimals, an ordinate at its origin still reads 0, one 4 mm before it reads −0.004, and a
 /// second unit too coarse for it shows its first digit. In millimetres nothing changes.
 #[test]
 fn a_small_hole_in_metres_reads_its_size_as_its_callout_does() {
@@ -1802,14 +1802,14 @@ fn a_small_hole_in_metres_reads_its_size_as_its_callout_does() {
     let kind = json!({"ordinate": {"origin": {"centre": rim}, "targets": [[0, 0, 30], {"centre": rim}, [80, 0, 30]], "direction": "horizontal"}});
     let set = add(&mut s, view, kind);
     let read = |reply: &Value| reply["members"].as_array().unwrap().iter().map(|m| m["text"].as_str().unwrap().to_string()).collect::<Vec<_>>();
-    assert_eq!(read(&set), ["-4.00", "0.00", "76.00"]);
+    assert_eq!(read(&set), ["−4.00", "0.00", "76.00"]);
 
     run(&mut s, "drawing.set", json!({"units": "m"}));
     let id = hole["dimension"].clone();
     reads(&run(&mut s, INSPECT, json!({"dimension": id})), 4.0, "⌀0.004");
     let callout = run(&mut s, "drawing.hole_callout", json!({"feature": 2}));
     assert_eq!(callout["text"], json!("⌀0.004 THRU"), "{callout}");
-    assert_eq!(read(&run(&mut s, INSPECT, json!({"dimension": set["dimension"]}))), ["-0.004", "0.00", "0.08"]);
+    assert_eq!(read(&run(&mut s, INSPECT, json!({"dimension": set["dimension"]}))), ["−0.004", "0.00", "0.08"]);
 
     edit(&mut s, &id, json!({"tolerance": {"plus": 0.001, "minus": 0.001}}));
     reads(&run(&mut s, INSPECT, json!({"dimension": id})), 4.0, "⌀0.004 ±0.001");

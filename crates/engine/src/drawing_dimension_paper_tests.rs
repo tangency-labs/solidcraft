@@ -1,5 +1,6 @@
 use cad_geom::det::DetMath;
 use cad_values::{Plane, Vec3};
+use solidcraft_doc::display_units::with_minus;
 use solidcraft_doc::drawing::dimension::{AngleArm, Annotated, Member, ModelEdge, ModelFace, ModelPoint, Silhouette, Status};
 use solidcraft_doc::drawing::flat_ref::FlatRef;
 use solidcraft_doc::drawing::measure::{Measured, Reading, SilhouetteSide};
@@ -1639,17 +1640,17 @@ fn ordinate_numbers_that_would_overlap_move_apart_and_their_leaders_jog() {
 
 /// An ordinate set from the hole at x = 30 to holes at 10 and 60 (#15539): the one before its origin
 /// is one more place along the same line, its leader up to y = 25 like the others and its number,
-/// -20.00, first along it, left of the origin's 0. The layout is the one a set on one side gets.
+/// −20.00, first along it, left of the origin's 0. The layout is the one a set on one side gets.
 #[test]
 fn an_ordinate_before_its_origin_is_one_more_place_along_its_line() {
     let kind = DimensionKind::Ordinate { origin: corner(), targets: Vec::new(), direction: LinearDirection::Horizontal };
-    let member = |value: f64| Member { measured: Measured { value, foreshortened: false }, text: format!("{value:.2}") };
+    let member = |value: f64| Member { measured: Measured { value, foreshortened: false }, text: with_minus(&format!("{value:.2}")).into_owned() };
     let mut r = read(&[[30.0, 15.0], [10.0, 15.0], [60.0, 15.0]], "30");
     r.text = None;
     r.members = vec![member(-20.0), member(30.0)];
     let group = laid(&dimension(kind, 10.0, TextPlace::Centred), &r, &view_at("1:1")).unwrap().group;
     let texts = runs(&group);
-    assert_eq!(texts.iter().map(|run| run.text.as_str()).collect::<Vec<_>>(), ["-20.00", "0", "30.00"]);
+    assert_eq!(texts.iter().map(|run| run.text.as_str()).collect::<Vec<_>>(), ["−20.00", "0", "30.00"]);
     for (run, x) in texts.iter().zip([10.0, 30.0, 60.0]) {
         assert!(close(run.origin.x, x + TEXT_MM * 0.5) && close(run.origin.y, 25.0 + SIZES.gap), "{}: {:?} at {x}", run.text, run.origin);
     }
