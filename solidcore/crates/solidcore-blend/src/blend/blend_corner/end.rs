@@ -1327,29 +1327,54 @@ pub(crate) fn ball_touching_on(
             return Ok((false, held < limit, held));
         }
     }
+    ball_off(k, target, p, normal * sign, other_face, radius)?
+        .ok_or_else(|| unbuildable(OP, CornerStep::EndCentreOffOtherFace))
+}
+
+/// The ball touching a face at its point `p`, on the side the unit vector `out` points to, and
+/// the surface of the face `other_face` continued: `(on_g, within, rho)` as
+/// [`ball_touching_at`] says, its radius looked for on `(0, radius]`. `None` where a centre
+/// does not drop on that surface.
+///
+/// # Errors
+/// Those of the drops.
+pub(crate) fn ball_off(
+    k: &Kernel,
+    target: &Brep,
+    p: Point3,
+    out: Vec3,
+    other_face: FaceId,
+    radius: f64,
+) -> Result<Option<(bool, bool, f64)>> {
+    let distance = |rho: f64| -> Result<Option<f64>> {
+        let gap = distance_to_surface(k, target, other_face, p + out * rho)?;
+        Ok((gap < BIG_DOUBLE).then_some(gap - rho))
+    };
     let mut lo = 0.0;
     let mut hi = radius;
-    let at_lo = distance(lo)?;
-    let at_hi = distance(hi)?;
+    let (Some(at_lo), Some(at_hi)) = (distance(lo)?, distance(hi)?) else {
+        return Ok(None);
+    };
     let on_g_tol = zone_tol3d(k, target.face(other_face)?.tolerance).max(target.tolerance());
     let on_g = at_lo <= on_g_tol;
     let within = at_hi < 0.0;
-    let mut rho = if on_g { 0.0 } else { radius };
     if on_g || !within {
-        return Ok((on_g, within, rho));
+        return Ok(Some((on_g, within, if on_g { 0.0 } else { radius })));
     }
     let mut it = 0;
     while it < 100 && hi - lo > EFF_ZERO * (1.0 + radius) {
         let mid = 0.5 * (lo + hi);
-        if distance(mid)? > 0.0 {
+        let Some(off) = distance(mid)? else {
+            return Ok(None);
+        };
+        if off > 0.0 {
             lo = mid;
         } else {
             hi = mid;
         }
         it += 1;
     }
-    rho = 0.5 * (lo + hi);
-    Ok((on_g, within, rho))
+    Ok(Some((on_g, within, 0.5 * (lo + hi))))
 }
 
 /// Samples along a side edge whose far end lies back on G (`other_face`) when

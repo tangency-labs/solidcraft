@@ -40098,14 +40098,14 @@ fn rounds_at_a_pockets_foot_that_cross_at_a_bore_build_together() {
     let together: Vec<usize> = left.iter().chain(&right).copied().collect();
     let the_other_way: Vec<usize> = right.iter().chain(&left).copied().collect();
     // 1.5 built before: the ends do not reach each other
-    for (r, cross) in [(1.5, false), (2.0, true)] {
+    for (r, cross) in [(1.5, false), (1.8, true), (2.0, true)] {
         let (a, b) = (rounded(&left, r), rounded(&right, r));
         let apart = volume(&a) + volume(&b);
         let common = boolean(a.copy().unwrap(), b, BooleanOp::Intersect)
             .unwrap()
             .unwrap();
         let shared = volume(&common) - volume(&plain);
-        assert_eq!(shared > 1e-4, cross, "{r}: {shared}");
+        assert_eq!(shared > 1e-6, cross, "{r}: {shared}");
         assert!(shared < 0.01, "{r}: {shared}");
         let expected = apart - volume(&common);
         for edges in [&together, &the_other_way] {
@@ -40119,6 +40119,42 @@ fn rounds_at_a_pockets_foot_that_cross_at_a_bore_build_together() {
             };
             assert!((past(&both) - past(&a)).abs() < 1e-5, "{r}");
         }
+    }
+}
+
+/// tangency-labs/solidcraft#42849: whether the two rounds cross at the bore is read from the body.
+/// The pocket and its bore are the same on both sides of y = 0, so rounds of one radius meet there
+/// at the bore's lowest point on the end wall, p = (-5, 0, -0.2). The lip's round there is a
+/// cylinder of radius 0.5 along x, touching the floor z = 0 and the bore from inside the part: its
+/// axis is at z = 0.5, 2.5 from the bore's at z = 1.8, so y^2 = 2.5^2 - 1.3^2 = 4.56. The ball that
+/// touches the end wall at p has its centre at y = 0, z = -0.2, sqrt(4.56 + 0.7^2) from that axis,
+/// so its radius is sqrt(5.05) - 0.5 = 1.7472.
+#[test]
+fn whether_rounds_cross_at_a_bore_is_read_from_the_body() {
+    use solidcore::blend::ends_crossing::crossing;
+    let (plain, [left, right]) = pocket_foot_parted_by_a_bore();
+    let (k, mut brep) = kernel_copy(&plain);
+    let picks: Vec<_> = left
+        .iter()
+        .chain(&right)
+        .map(|&i| brep.edge_list()[i])
+        .collect();
+    let meets = 5.05_f64.sqrt() - 0.5;
+    let margin = 1000.0 * brep.tolerance();
+    let mut at = |r: f64| crossing(&k, &mut brep, &picks, &vec![r; picks.len()]).unwrap();
+    for r in [0.5, 1.5, meets - 1e-4] {
+        assert_eq!(at(r), None, "{r}");
+    }
+    for r in [meets + 1e-4, 2.0, 2.2] {
+        let met = at(r).unwrap_or_else(|| panic!("{r}: no crossing"));
+        assert!(
+            (met.at - Vec3::new(-5.0, 0.0, -0.2)).length() < 1e-6,
+            "{r}: {met:?}"
+        );
+        assert!(
+            (met.apart_up_to - (meets - margin)).abs() < 1e-6,
+            "{r}: {met:?}"
+        );
     }
 }
 

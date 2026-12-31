@@ -789,6 +789,21 @@ is asked before anything is built, and a round that leaves any of the strip has 
 `solidcore-ops/tests/tangent_rollover.rs` `a_corner_s_rounds_past_a_flat_strip_build` and its
 neighbours.
 
+Concave rounds on two runs of edges apart from each other, both runs ending at one opening (the foot
+of a pocket on both sides of a bore along its floor), can cross past their ends: the contact lines on
+the face S beside both runs pass each other on S's edge with the opening. Each End is laid out on the
+edges the body has, so neither can end on the other round. Whether they cross is read before anything
+is built (`blend/ends_crossing.rs`): walked from each run's end, a round reaches as far along that
+edge as the ball touching S there and the run's other face is smaller than its own, and they cross
+where the two reaches overlap. Each run is then rounded alone on a copy of the body and the copies
+are united (ops `blend/apart_joined.rs`), as a concave round only adds material; the crease between
+the rounds must run out onto the faces they are rounded against, or the blend is refused. Two runs
+that cross at every opening they share (the feet of a slot narrower than the rounds) are not this
+case, and nor is a request with a convex edge or on a sheet. Not built: rounds asked one after the other, where the
+second meets the first as a face of the body. Tests: `solidcore-ops/tests/blend.rs`
+`rounds_at_a_pockets_foot_that_cross_at_a_bore_build_together` and
+`whether_rounds_cross_at_a_bore_is_read_from_the_body`.
+
 An end that is not planned, whose rail passes the far end of its side edge and rolls over a
 smooth edge there, wholly before the end face, ends on the edge between the face reached and
 the end face; the rollover after the trace finds that point. A straight side edge gives the

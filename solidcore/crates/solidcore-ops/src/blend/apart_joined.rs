@@ -1,33 +1,33 @@
-//! Not upstream (tangency-labs/solidcraft#42849): concave rounds that build one at a time and are
-//! refused together, built apart and joined.
+//! Not upstream (tangency-labs/solidcraft#42849): concave rounds on runs of edges apart from each
+//! other whose ends cross at an opening between the runs, built apart and joined.
 //!
 //! The foot of a pocket with a round end, a bore along the middle of its floor: the foot is in two
 //! runs, one on each side of the bore, and the round of each runs over the bore's lip and ends on
 //! the bore. Wide enough, the two ends cross where the bore meets the pocket's end wall. Each end
 //! is laid out on the edges the part had before the rounds, so neither one can end on the other,
-//! together or in turns.
+//! together or in turns. Whether the ends cross is an event of the geometry, read before anything
+//! is built: the kernel decides it ([`solidcore::blend::ends_crossing`], whose note says how).
 //!
 //! A concave round only adds material, so the rounds together are the union of the part with each
-//! of them. Here each run of picked edges (those joined through common vertices) is rounded on a
-//! copy of the part, with every route a round asked alone has, and the copies are united.
+//! of them. Where the event holds, each run of picked edges (those joined through common vertices)
+//! is rounded on a copy of the part, with every route a round asked alone has, and the copies are
+//! united. Nothing else is tried.
 //!
-//! That is the shape asked for where the rounds are apart, and where they cross only near their
-//! ends: the crease between them then runs out onto the faces they are rounded against, and each
-//! round touches its own faces beyond it. Two rounds too wide for a floor between them cross all
-//! along it, their crease ending on whatever the floor ended on, and nothing is left of the floor:
-//! that is a size too large, and is left refused ([`creases_run_out`]).
+//! That is the shape asked for where the rounds cross only near their ends: the crease between
+//! them runs out onto the faces they are rounded against, and each round touches its own faces
+//! beyond it. The result is held to that ([`creases_run_out`]) and refused otherwise.
 
-use solidcore::blend::fillet_solver::p5::is_concave_edge;
+use solidcore::blend::ends_crossing::{crossing, ends_of, may_apply, runs, EndsCrossing};
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
 use solidcore::topology::{edge, vertex};
-use solidcore::{Brep, EntityRef, FaceId, VertexId};
+use solidcore::{Brep, EdgeId, EntityRef, FaceId, VertexId};
 
 use super::{
-    blend_expect, blend_impl_in, done, ends_the_work, native_places, Blend, BlendOptions, Corners,
-    EdgeOverflow, InTurn, SplitEnds,
+    blend_expect, blend_impl_in, done, native_places, Asked, Blend, BlendOptions, Blended, Corners,
+    EdgeOverflow, InTurn,
 };
 use crate::session::{read_body, with_body};
-use crate::{Body, BooleanOp, Error, Result};
+use crate::{Body, BooleanOp, Error, FitKind, Result, RoomReason};
 
 /// The call's name in the session's records.
 const CALL: &str = "blend_apart_joined";
@@ -66,29 +66,6 @@ fn made_by(b: &Brep, f: FaceId) -> Option<usize> {
         return None;
     }
     on_face::<Made>(b, f, MADE_ID).map(|made| made.0)
-}
-
-/// The places in `ends` of the edges with these end vertices, in runs: two edges with a common
-/// vertex are in one run. In the order of each run's first edge.
-fn runs(ends: &[[Option<VertexId>; 2]]) -> Vec<Vec<usize>> {
-    let mut out: Vec<Vec<usize>> = Vec::new();
-    for (i, own) in ends.iter().enumerate() {
-        let meets = |run: &Vec<usize>| {
-            run.iter()
-                .filter_map(|&j| ends.get(j))
-                .flatten()
-                .flatten()
-                .any(|v| own.contains(&Some(*v)))
-        };
-        let (met, mut apart): (Vec<_>, Vec<_>) = out.into_iter().partition(meets);
-        let mut run: Vec<usize> = met.into_iter().flatten().collect();
-        run.push(i);
-        run.sort_unstable();
-        apart.push(run);
-        out = apart;
-    }
-    out.sort_unstable();
-    out
 }
 
 /// Whether every crease between the rounds of two runs has an end where a face beside each of the
@@ -131,52 +108,70 @@ fn creases_run_out(b: &Brep) -> solidcore::Result<bool> {
     Ok(true)
 }
 
-/// The rounds of `each` on the edges at `edges` of `body` (through `order`), refused together,
-/// built as the module says. `body` takes the result; the faces the rounds made, by index in its
-/// face list. `None`, `body` untouched, where the edges are one run or one of them is not concave,
-/// where a run alone is refused, and where the rounds cross other than near their ends.
+/// The refusal where the ends cross at `at` and the rounds do not build: too large, naming as the
+/// estimate the radius under which rounds of one radius do not reach each other there.
+fn refusal(at: EndsCrossing) -> Error {
+    Error::TooLarge {
+        size: at.apart_up_to,
+        kind: FitKind::Radius,
+        at: Some([at.at.x, at.at.y, at.at.z]),
+        face: None,
+        why: Some(RoomReason::CornerNotBuilt),
+        builds: false,
+        below: None,
+    }
+}
+
+/// The edges of `b` at `places` of its edge list.
+fn edges_at(b: &Brep, places: &[usize]) -> Vec<EdgeId> {
+    let native = b.edge_list();
+    places
+        .iter()
+        .filter_map(|&p| native.get(p).copied())
+        .collect()
+}
+
+/// The rounds `asked` of `body` where the ends of two runs of them cross at an opening, built as
+/// the module says. `body` takes the result. A read of its topology comes first ([`may_apply`]),
+/// so that a round of any other edges costs no copy.
+///
+/// `None`, `body` untouched, only where the ends do not cross: then the blend goes on as before.
 ///
 /// # Errors
-/// A stop of one of the rounds; the kernel's from the unions and the check of the result; and
+/// Once they cross, `body` untouched: the refusal of a run alone; [`Error::TooLarge`]
+/// ([`refusal`]) where the union is not one body as before or its creases do not run out; the
+/// kernel's from the unions and the check of the result; a stop of the work; and
 /// [`Error::ChangedMeanwhile`] where another call changed `body` meanwhile.
-pub(super) fn rounds_apart_joined(
+pub(super) fn rounds_crossing_at_an_opening(
     body: &Body,
-    order: Option<&crate::Order>,
-    edges: &[usize],
-    each: &[f64],
+    asked: Asked<'_>,
     options: BlendOptions,
-    split: SplitEnds,
-) -> Result<Option<Vec<usize>>> {
-    let (snapshot, copied_order, seen) = if let Some(o) = order {
-        let (copy, mapped, seen) = body.copy_counted_with_order(o)?;
-        (copy, Some(mapped), seen)
-    } else {
-        let (copy, seen) = body.copy_counted()?;
-        (copy, None, seen)
-    };
-    let Some(places) = native_places(&snapshot, copied_order.as_ref(), edges)? else {
+) -> Result<Option<Blended>> {
+    let Asked {
+        order,
+        edges,
+        each,
+        edge_turns,
+        split,
+    } = asked;
+    if edges.len() < 2 {
+        return Ok(None);
+    }
+    let Some(places) = native_places(body, order, edges)? else {
         return Ok(None);
     };
+    if !read_body(CALL, body, |k, b| may_apply(k, b, &edges_at(b, &places)))? {
+        return Ok(None);
+    }
+    // the places are in the native edge list, which a copy keeps
+    let (snapshot, seen) = body.copy_counted()?;
     let planned = with_body(CALL, &snapshot, |k, b| {
-        let native = b.edge_list().to_vec();
-        let picked: Vec<_> = places
-            .iter()
-            .filter_map(|&p| native.get(p).copied())
-            .collect();
-        let mut ends = Vec::with_capacity(picked.len());
-        for &e in &picked {
-            ends.push([edge::start_vertex(b, e)?, edge::end_vertex(b, e)?]);
-        }
-        let runs = runs(&ends);
-        if runs.len() < 2 {
+        let picked = edges_at(b, &places);
+        let Some(at) = crossing(k, b, &picked, each)? else {
             return Ok(None);
-        }
-        for &e in &picked {
-            if !is_concave_edge(k, b, e)? {
-                return Ok(None);
-            }
-        }
-        let mut beside = Vec::with_capacity(runs.len());
+        };
+        let runs = runs(&ends_of(b, &picked)?);
+        let mut beside = Vec::new();
         for run in &runs {
             let mut faces = Vec::new();
             for &e in run.iter().filter_map(|&at| picked.get(at)) {
@@ -193,9 +188,9 @@ pub(super) fn rounds_apart_joined(
             )?;
         }
         let expect = blend_expect(k, b, options.contract)?.judged_by(options.judge);
-        Ok(Some((runs, expect)))
+        Ok(Some((at, runs, expect)))
     })?;
-    let Some((runs, expect)) = planned else {
+    let Some((at, runs, expect)) = planned else {
         return Ok(None);
     };
     let inner = BlendOptions {
@@ -208,26 +203,27 @@ pub(super) fn rounds_apart_joined(
     let mut joined: Option<Body> = None;
     for (i, run) in runs.iter().enumerate() {
         let alone = snapshot.copy()?;
-        let at: Vec<usize> = run.iter().filter_map(|&e| places.get(e).copied()).collect();
+        let own: Vec<usize> = run.iter().filter_map(|&e| places.get(e).copied()).collect();
         let sizes: Vec<f64> = run.iter().filter_map(|&e| each.get(e).copied()).collect();
+        let turns: Vec<_> = run
+            .iter()
+            .filter_map(|&e| edge_turns.get(e).copied())
+            .collect();
         // a run is not in runs itself, so this is not reached again from there
-        let made = match blend_impl_in(
+        let made = blend_impl_in(
             &alone,
             None,
             Blend::Round,
-            &at,
+            &own,
             &sizes,
-            &[],
+            &turns,
             &[],
             Corners::Filled,
             inner,
             InTurn::No,
             split,
-        ) {
-            Ok(made) => made.made,
-            Err(e) if ends_the_work(&e) => return Err(e),
-            Err(_) => return Ok(None),
-        };
+        )?
+        .made;
         with_body(CALL, &alone, |_, b| {
             let faces = b.face_list().to_vec();
             for &f in made.iter().filter_map(|&m| faces.get(m)) {
@@ -243,16 +239,16 @@ pub(super) fn rounds_apart_joined(
             Some(so_far) => crate::boolean::boolean(so_far, alone, BooleanOp::Union)?,
         };
         if joined.is_none() {
-            return Ok(None);
+            return Err(refusal(at));
         }
     }
     let Some(out) = joined else {
-        return Ok(None);
+        return Err(refusal(at));
     };
     if out.solid_count()? != snapshot.solid_count()?
         || !read_body(CALL, &out, |_, b| creases_run_out(b))?
     {
-        return Ok(None);
+        return Err(refusal(at));
     }
     let made = with_body(CALL, &out, |k, b| {
         if let Err(e) = done(k, b, expect, options.contract)? {
@@ -279,7 +275,11 @@ pub(super) fn rounds_apart_joined(
     if !body.take_from_unchanged(&out, seen) {
         return Err(Error::ChangedMeanwhile);
     }
-    Ok(Some(made))
+    Ok(Some(Blended {
+        dropped: vec![false; edges.len()],
+        holes: Vec::new(),
+        made,
+    }))
 }
 
 #[cfg(test)]
@@ -290,6 +290,8 @@ mod tests {
         reason = "the tests' own closed forms"
     )]
     use super::*;
+    use crate::blend::SplitEnds;
+    use solidcore::blend::fillet_solver::p5::is_concave_edge;
 
     /// A block 20 x 12 x 10 with a slot `width` wide and 6 deep along x, and the two edges at the
     /// slot's foot, by place.
@@ -315,27 +317,24 @@ mod tests {
         (body, feet)
     }
 
-    fn joined(body: &Body, feet: &[usize]) -> Option<Vec<usize>> {
-        let options = BlendOptions::default();
-        rounds_apart_joined(body, None, feet, &[2.0; 2], options, SplitEnds::No).unwrap()
-    }
-
-    /// Rounds of 2 on both feet of a slot 5 wide leave 1 of its floor. Each adds a square of side 2
-    /// less a quarter disc along the slot's 20.
+    /// A slot's feet are apart, and at 2 leave 1 of a floor 5 wide or cross all along one 3 wide.
+    /// Neither is a crossing at an opening the rounds part again from: the blend goes on as before
+    /// and the part is left as it was.
     #[test]
-    fn rounds_that_stay_apart_each_add_their_own() {
-        let (body, feet) = slotted(5.0);
-        assert_eq!(joined(&body, &feet).unwrap().len(), 2);
-        let expected = 2400.0 - 5.0 * 6.0 * 20.0 + 2.0 * 20.0 * (4.0 - std::f64::consts::PI);
-        assert!((body.volume(1e-12).unwrap() - expected).abs() < 1e-9);
-    }
-
-    /// In a slot 3 wide the same rounds each build alone, but cross all along it: their union has
-    /// a ridge where the floor was. That size is too large, and the part is left as it was.
-    #[test]
-    fn rounds_that_leave_no_floor_between_them_are_not_joined() {
-        let (body, feet) = slotted(3.0);
-        assert!(joined(&body, &feet).is_none());
-        assert!((body.volume(1e-12).unwrap() - (2400.0 - 3.0 * 6.0 * 20.0)).abs() < 1e-9);
+    fn a_slot_s_feet_do_not_cross_at_an_opening() {
+        for width in [5.0, 3.0] {
+            let (body, feet) = slotted(width);
+            let before = body.volume(1e-12).unwrap();
+            let asked = Asked {
+                order: None,
+                edges: &feet,
+                each: &[2.0; 2],
+                edge_turns: &[],
+                split: SplitEnds::No,
+            };
+            let made = rounds_crossing_at_an_opening(&body, asked, BlendOptions::default());
+            assert!(made.unwrap().is_none(), "{width}");
+            assert!((body.volume(1e-12).unwrap() - before).abs() < 1e-12);
+        }
     }
 }

@@ -7749,6 +7749,17 @@ fn blend_routes(
         })? {
             return Ok(made);
         }
+        // (not upstream, #42849) concave rounds on runs of edges apart from each other whose ends
+        // cross at an opening between the runs, an event of the geometry
+        // ([`apart_joined::rounds_crossing_at_an_opening`]: the kernel's decision). The executives
+        // lay each end out on the edges the body has, so neither round can end on the other: each
+        // run is rounded alone and the bodies are united, and nothing else is tried; on any other
+        // edges it does not apply and the blend goes on as before
+        if let Some(made) = crate::attempts::run_opt("ops.blend.ends_crossing", || {
+            apart_joined::rounds_crossing_at_an_opening(body, asked, options)
+        })? {
+            return Ok(made);
+        }
     }
     // (not upstream) an equal chamfer or single inside round ending on a narrow flat face
     // that turns into a curved one: the executives would cap it with a wall in that face's
@@ -9288,51 +9299,6 @@ fn blend_routes(
                     ends: picked_ends.as_ref(),
                 };
                 taken_whole::at_open_limit(body, order, kind, edges, &each, options, asked)
-            }) {
-                Ok(Some(made)) => Ok(Blended {
-                    dropped: vec![false; edges.len()],
-                    holes: Vec::new(),
-                    made,
-                }),
-                Err(e) if ends_the_work(&e) => Err(e),
-                Ok(None) | Err(_) => {
-                    crate::session::note_back(note);
-                    crate::session::failure_back(failed);
-                    Err(refused)
-                }
-            }
-        }
-        other => other,
-    };
-    let blended = match blended {
-        // (not upstream, tangency-labs/solidcraft#42849) concave rounds on runs of edges apart from
-        // each other whose ends cross at an opening between them: each run alone, the bodies united
-        // ([`apart_joined::rounds_apart_joined`]). After every route above, so whatever one of them
-        // builds keeps its result
-        Err(refused)
-            if in_turn == InTurn::No
-                && kind == Blend::Round
-                && edges.len() >= 2
-                && corners == Corners::Filled
-                && setbacks.is_empty()
-                && edge_turns.is_empty()
-                && !any_swept(turn, edge_turns)
-                && matches!(
-                    refused,
-                    Error::FaceClosesToPoint { .. }
-                        | Error::TooLarge {
-                            why: Some(RoomReason::EndOverflowsSideEdge),
-                            ..
-                        }
-                )
-                // a size only tried to see what fits: a build more for each run would make a
-                // refusal wait for its answer
-                && !estimated_sizes() =>
-        {
-            let note = crate::session::note();
-            let failed = crate::session::failed_so_far();
-            match crate::attempts::run_opt("ops.blend.apart_joined", || {
-                apart_joined::rounds_apart_joined(body, order, edges, &each, options, split)
             }) {
                 Ok(Some(made)) => Ok(Blended {
                     dropped: vec![false; edges.len()],
