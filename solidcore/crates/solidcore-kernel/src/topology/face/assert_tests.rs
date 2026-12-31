@@ -42,7 +42,7 @@
 use std::collections::BTreeMap;
 
 use crate::curve::curve::{Curve, CurveKind};
-use crate::error::{Result, SolidError};
+use crate::error::{ignored, Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::solution_array::{ObjectKind, SolutionArray, SolutionObject, SolutionType};
@@ -59,15 +59,6 @@ use crate::topology::{edge, loopuse, vertex};
 use crate::topology::{Brep, EdgeId, FaceId, LoopId, VertexId};
 
 const OP: &str = "topology::face::assert_tests";
-
-/// A failed geometric assertion solve is inconclusive only for an ordinary status.
-pub fn ignored_assert_result<T>(result: Result<T>) -> Result<Option<T>> {
-    match result {
-        Ok(value) => Ok(Some(value)),
-        Err(error) if error.is_unported_or_cancelled() => Err(error),
-        Err(_) => Ok(None),
-    }
-}
 
 fn null(reason: &'static str) -> SolidError {
     SolidError::invalid_input(OP, reason)
@@ -298,7 +289,7 @@ pub fn has_coincident_edges(
                 let xsect_tol = xsect_tol_3d_from_zones(k, survive_zone_tol, delete_zone_tol);
                 let survive_curve = deref(survive_curve)?;
                 let delete_curve = deref(delete_curve)?;
-                let found = ignored_assert_result(survive_curve.global_coincidence_checker(
+                let found = ignored(survive_curve.global_coincidence_checker(
                     k,
                     &survive_ivl,
                     delete_curve,
@@ -537,7 +528,7 @@ fn trim_contacts(
     t2: &UvTrim,
     uv_tol: f64,
 ) -> Result<Option<SolutionArray<CurveHandle>>> {
-    ignored_assert_result(t1.curve.global_curve_intersect::<CurveHandle>(
+    ignored(t1.curve.global_curve_intersect::<CurveHandle>(
         k,
         &t1.interval,
         &t2.curve,
@@ -1116,9 +1107,9 @@ mod tests {
 
     #[test]
     fn cancellation_status_face_assertion_failures_are_not_inconclusive() {
-        assert_eq!(ignored_assert_result(Ok(7)), Ok(Some(7)));
+        assert_eq!(ignored(Ok(7)), Ok(Some(7)));
         assert_eq!(
-            ignored_assert_result::<()>(Err(SolidError::sm_err("ordinary-solve"))),
+            ignored::<()>(Err(SolidError::sm_err("ordinary-solve"))),
             Ok(None)
         );
         for error in [
@@ -1129,7 +1120,7 @@ mod tests {
                 entity: crate::error::EntityRef::Face(FaceId::from_index(0)),
             },
         ] {
-            assert_eq!(ignored_assert_result::<()>(Err(error.clone())), Err(error));
+            assert_eq!(ignored::<()>(Err(error.clone())), Err(error));
         }
     }
     use crate::boolean::api_brep::boolean_difference;

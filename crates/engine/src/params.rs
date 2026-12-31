@@ -48,6 +48,42 @@ pub(crate) fn item_index<'a>(cmd: &str, kind: &str, key: &Value, items: impl Ite
     Ok(unique_reference(cmd, kind, &key, named)?.or(by_id))
 }
 
+/// Why `v` holds a real number a design file cannot hold (more than
+/// [`solidcraft_doc::format::MAX_REAL`] either way), naming where in `v` it is, or `None` when it
+/// holds none. Whole numbers (ids, paths, counters) are not real numbers and are left. For a saved
+/// reference that a command takes whole: a point in it that is far out is taken, saved into the
+/// feature, and the design then does not open again.
+pub(crate) fn real_beyond_the_file(v: &Value) -> Option<String> {
+    fn walk(v: &Value, at: &mut String) -> Option<String> {
+        match v {
+            Value::Number(n) => n.as_f64().filter(|x| n.is_f64() && !(x.is_finite() && x.abs() <= solidcraft_doc::format::MAX_REAL)).map(|x| {
+                format!(
+                    "`{}` is {x:e}, past what a design file holds ({:e} either way); a design with it would not open again",
+                    at.trim_start_matches('.'),
+                    solidcraft_doc::format::MAX_REAL
+                )
+            }),
+            Value::Array(a) => a.iter().enumerate().find_map(|(i, x)| {
+                let n = at.len();
+                at.push_str(&format!("[{i}]"));
+                let found = walk(x, at);
+                at.truncate(n);
+                found
+            }),
+            Value::Object(o) => o.iter().find_map(|(k, x)| {
+                let n = at.len();
+                at.push('.');
+                at.push_str(k);
+                let found = walk(x, at);
+                at.truncate(n);
+                found
+            }),
+            _ => None,
+        }
+    }
+    walk(v, &mut String::new())
+}
+
 pub fn finite(x: f64) -> Option<f64> {
     (x.is_finite() && x.abs() < 1e9).then_some(x)
 }
@@ -108,6 +144,15 @@ pub fn vec3(v: &Value) -> Option<Vec3> {
         Value::Array(a) if a.len() == 3 => Some(Vec3::new(finite(a.first()?.as_f64()?)?, finite(a.get(1)?.as_f64()?)?, finite(a.get(2)?.as_f64()?)?)),
         Value::Object(o) => Some(Vec3::new(finite(o.get("x")?.as_f64()?)?, finite(o.get("y")?.as_f64()?)?, finite(o.get("z")?.as_f64()?)?)),
         _ => None,
+    }
+}
+
+/// The places listed under `k`: none when it is left out (or null), and nothing when it isn't a
+/// list or an entry isn't a place, so a slip is refused rather than skipped or read as "all".
+pub fn listed_points(p: &Value, k: &str) -> Option<Vec<Vec3>> {
+    match p.get(k) {
+        None | Some(Value::Null) => Some(Vec::new()),
+        Some(v) => v.as_array()?.iter().map(vec3).collect(),
     }
 }
 
@@ -358,6 +403,16 @@ pub fn string_list(cmd: &str, p: &Value, k: &str) -> Result<Vec<String>> {
     }
 }
 
+/// The entries of a list of names as [`string_list`] takes it, unread: one name given without a
+/// list is a list of one. Anything else has none.
+pub fn name_entries(v: Option<&Value>) -> &[Value] {
+    match v {
+        Some(one @ Value::String(_)) => std::slice::from_ref(one),
+        Some(Value::Array(list)) => list,
+        _ => &[],
+    }
+}
+
 /// A list of keys, where an entry is a name or an id: a feature can be named or numbered, and
 /// both kinds can sit in one list (#6651). The entries keep their JSON types, so a name that
 /// looks like a number stays a name and resolves before an id (#9748).
@@ -420,9 +475,10 @@ pub fn has_definition(p: &Value) -> bool {
         *budget -= 1;
         match v {
             Value::String(s) => {
-                use solidcraft_doc::expr::{definition, halved_definition};
-                // Also a radius typed as `(name = expression) / 2`, as a diameter is kept (#34233).
-                s.len() <= 4096 && s.contains('=') && (definition(s).is_some() || halved_definition(s).is_some())
+                use solidcraft_doc::expr::{definition, halved_definition, sized_definition};
+                // Also a radius typed as `(name = expression) / 2`, as a diameter is kept (#34233), and a
+                // Scale's factor given as the size it was kept from.
+                s.len() <= 4096 && s.contains('=') && (definition(s).is_some() || halved_definition(s).is_some() || sized_definition(s).is_some())
             }
             Value::Array(a) => a.iter().any(|x| walk(x, budget)),
             Value::Object(o) => o.values().any(|x| walk(x, budget)),

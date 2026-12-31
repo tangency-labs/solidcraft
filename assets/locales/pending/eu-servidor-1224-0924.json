@@ -7,7 +7,7 @@
     "forms.bridge.blend_range": "Nahasketak 0tik 1era bitarteko zenbakia izan behar du.",
     "forms.bridge.help": "Segmentuak zirrikituan zeharreko aurpegi-errenkadak dira. 1eko nahasketak bi irekieretako aurpegiei jarraitzen die; 0koak zuzen doa. Bihurriak parekatzea puntu osotan biratzen du.",
     "forms.bridge.segments_range": "Segmentuek 1etik 64ra bitarteko zenbaki osoa izan behar dute.",
-    "forms.bridge.twist_range": "Bihurriak -256tik 256ra bitarteko zenbaki osoa izan behar du.",
+    "forms.bridge.twist_range": "Bihurriak −256tik 256ra bitarteko zenbaki osoa izan behar du.",
     "ui.agent_chat_delete_notes": "Ezabatu gordetako oharrak ({count})",
     "ui.agent_chat_notes_deleted": "Gordetako oharrak ezabatu dira. Gorde diseinua haien fitxategitik kentzeko.",
     "ui.agent_chat_save_notes": "Gorde oharrak",

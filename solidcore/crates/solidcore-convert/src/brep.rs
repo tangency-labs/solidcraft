@@ -677,7 +677,7 @@ fn data(k: &Kernel, rec: &r::Brep, bare: &[(u32, u32, u32)]) -> R<BrepData> {
             _ => face_surface(
                 k,
                 &crate::surface(&f.surface)?,
-                f.nurbs.as_ref().map(crate::surface).transpose()?.as_ref(),
+                f.nurbs.as_deref().map(crate::surface).transpose()?.as_ref(),
                 f.domain,
                 &boundary(rec, f)?,
             )?,
@@ -961,7 +961,7 @@ fn pcurve_hull(f: &r::Face) -> Option<[[f64; 2]; 2]> {
             return None;
         };
         for e in edges {
-            match &e.pcurve {
+            match &*e.pcurve {
                 r::Curve2::Spline { points, .. } => points.iter().for_each(|p| add(p[0], p[1])),
                 r::Curve2::RationalSpline { homogeneous, .. } => {
                     for p in homogeneous {
@@ -986,7 +986,7 @@ fn boundary(rec: &r::Brep, f: &r::Face) -> R<Vec<solidcore::eval::Curve>> {
         if let r::Loop::Edges { edges } = l {
             for u in edges {
                 let e = at(&rec.edges, u.edge)?;
-                curves.push(crate::curve(e.nurbs.as_ref().unwrap_or(&e.curve))?);
+                curves.push(crate::curve(e.nurbs.as_deref().unwrap_or(&e.curve))?);
             }
         }
     }
