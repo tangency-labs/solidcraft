@@ -1090,6 +1090,84 @@ fn intersect_takes_a_construction_plane_and_an_axis() {
     assert!(ends.iter().all(|p| p[0].abs() < 1e-9 && p[1].abs() < 1e-9), "{ends:?}");
 }
 
+/// #43863: Intersect crosses an axis with the sketch plane; Project projects it. On a sketch on
+/// XY, the axis through (5, 0, 10) and (15, 0, 20) runs along x = z - 5: Intersect gives the one
+/// point where it crosses z = 0, (-5, 0, 0), and Project gives a line along x. An axis parallel
+/// to XY, 10 above it, never crosses it: Intersect refuses it, and Project still gives its line.
+#[test]
+fn intersect_crosses_an_oblique_axis_and_refuses_a_parallel_one() {
+    let mut s = Session::default();
+    run(&mut s, "construct.axis.two_points", json!({"a": {"point": [5, 0, 10]}, "b": {"point": [15, 0, 20]}, "name": "Slant"}));
+    run(&mut s, "construct.axis.two_points", json!({"a": {"point": [0, 0, 10]}, "b": {"point": [10, 0, 10]}, "name": "Above"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let world = |s: &mut Session, id: &Value| -> [f64; 3] {
+        let si = inspect(s);
+        let p = si["points"].as_array().unwrap().iter().find(|p| p["id"] == *id).unwrap();
+        let w = p["world"].as_array().unwrap();
+        [0, 1, 2].map(|i| w[i].as_f64().unwrap())
+    };
+    let r = run(&mut s, "sketch.intersect", json!({"refs": [{"axis": "Slant"}]}));
+    assert!(r["created"]["curves"].as_array().unwrap().is_empty(), "a point, not a line: {r}");
+    let points = r["created"]["points"].as_array().unwrap();
+    assert_eq!(points.len(), 1, "{r}");
+    let at = world(&mut s, &points[0]);
+    assert!((at[0] + 5.0).abs() < 1e-9 && at[1].abs() < 1e-9 && at[2].abs() < 1e-9, "{at:?}");
+    let r = run(&mut s, "sketch.project", json!({"refs": [{"axis": "Slant"}]}));
+    assert_eq!(r["created"]["curves"].as_array().unwrap().len(), 1, "Project still projects the axis: {r}");
+    let err = s.execute("sketch.intersect", &json!({"refs": [{"axis": "Above"}]})).unwrap_err().to_string();
+    assert!(err.contains("Above"), "{err}");
+    let r = run(&mut s, "sketch.project", json!({"refs": [{"axis": "Above"}]}));
+    assert_eq!(r["created"]["curves"].as_array().unwrap().len(), 1, "Project still projects it: {r}");
+}
+
+/// #43863: a design saved before Intersect crossed an axis keeps the line it gave then. These are
+/// the steps from the issue: an axis through (0, 0, 7) and (10, 0, 17), a sketch on XY whose
+/// Intersect link to it gave a line along X, a rectangle from (10, 5) to (20, 10) beside it, and a
+/// full revolve of the rectangle about that line: π (10² − 5²) 10 = 2356.19 mm³. Saved in the
+/// format before the change, the link opens as a Project link with the same line, and the revolve
+/// keeps its volume; a new Intersect link to the axis gives the crossing point.
+#[test]
+fn an_intersect_line_from_a_slanted_axis_saved_before_the_crossing_opens_as_saved() {
+    let mut s = Session::default();
+    run(&mut s, "construct.axis.two_points", json!({"a": {"point": [0, 0, 7]}, "b": {"point": [10, 0, 17]}, "name": "Slant"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    // What sketch.intersect made before #43863: the same line as Project.
+    let r = run(&mut s, "sketch.project", json!({"refs": [{"axis": "Slant"}], "construction": true}));
+    let line = r["created"]["curves"][0].clone();
+    run(&mut s, "sketch.line", json!({"infer": false, "points": [[10, 5], [20, 5], [20, 10], [10, 10]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": {"sketch": "S", "curve": line}, "body_name": "Ring"}));
+    let want = std::f64::consts::PI * (100.0 - 25.0) * 10.0;
+    let volume = |s: &mut Session| {
+        let measured = run(s, "inspect.measure", json!({}));
+        measured["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "Ring").unwrap()["volume_mm3"].as_f64().unwrap()
+    };
+    assert!((volume(&mut s) - want).abs() < 1e-6 * want, "{}", volume(&mut s));
+    // The design as the format before the change saved it: its link to the axis an Intersect link.
+    let mut old: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let format = old["format"].as_str().unwrap().strip_prefix("solidcraft/").unwrap().parse::<u32>().unwrap();
+    old["format"] = json!(format!("solidcraft/{}", format - 1));
+    old.as_object_mut().unwrap().remove("format_pending");
+    let sketch = old["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "S").unwrap();
+    let links = sketch["sketch"]["links"].as_array_mut().unwrap();
+    let [link] = links.as_mut_slice() else { panic!("one link: {links:?}") };
+    assert_eq!(link["kind"], "project", "{link}");
+    link["kind"] = json!("intersect");
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
+    let errors: Vec<&String> = reopened.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    let got = volume(&mut reopened);
+    assert!((got - want).abs() < 1e-6 * want, "{got} mm³, not {want}");
+    let saved: Value = serde_json::from_str(&reopened.doc.to_json()).unwrap();
+    let sketch = saved["features"].as_array().unwrap().iter().find(|f| f["name"] == "S").unwrap();
+    assert_eq!(sketch["sketch"]["links"][0]["kind"], "project", "{sketch}");
+    // A new Intersect link to the same axis gives the point where it crosses z = 0, (-7, 0, 0).
+    run(&mut reopened, "sketch.create", json!({"plane": "XY"}));
+    let r = run(&mut reopened, "sketch.intersect", json!({"refs": [{"axis": "Slant"}]}));
+    assert!(r["created"]["curves"].as_array().unwrap().is_empty(), "a point, not a line: {r}");
+    assert_eq!(r["created"]["points"].as_array().unwrap().len(), 1, "{r}");
+}
+
 /// Four vertical R5 rounds leave four straight sides and four quarter circles at z = 5.
 /// Resolving all record faces together exercises the batched multi-face Intersect path.
 #[test]

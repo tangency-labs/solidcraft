@@ -173,6 +173,33 @@ pub trait PlaneGeom {
     fn shown_turned_part_way(&self, now: &Plane, near: f64) -> bool;
     /// Intersection of the ray `o + t·dir` with the plane (t may be negative).
     fn intersect_ray(&self, o: Vec3, dir: Vec3) -> Option<Vec3>;
+    /// Where the whole line through `o` along `d` meets the plane, in its coordinates: the
+    /// point where it crosses, or the line itself when it lies in the plane. `None` when it runs
+    /// parallel to the plane off it, or `d` is zero.
+    ///
+    /// The line counts as parallel when the sine of its angle to the plane is below
+    /// [`PARALLEL_SINE`], as a plane does in a sketch's section of it. A parallel line lies in the
+    /// plane when its point nearest the plane's origin is within `1e-7` of the plane, relative to
+    /// that point's distance from the origin (at least 1): the answer does not depend on which
+    /// point of the line `o` is.
+    fn line_section(&self, o: Vec3, d: Vec3) -> Option<LineSection>;
+}
+
+/// Below this sine of the angle between them, a line or a plane counts as parallel to a plane.
+pub const PARALLEL_SINE: f64 = 1e-6;
+
+/// Where a line meets a plane ([`PlaneGeom::line_section`]), in the plane's coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LineSection {
+    /// The line crosses the plane at this point.
+    Crossing(Vec2),
+    /// The line lies in the plane.
+    InPlane {
+        /// The line's point nearest the plane's origin.
+        at: Vec2,
+        /// The line's unit direction.
+        dir: Vec2,
+    },
 }
 
 impl PlaneGeom for Plane {
@@ -262,6 +289,24 @@ impl PlaneGeom for Plane {
         }
         let t = (self.origin - o).dot(n) / den;
         t.is_finite().then(|| o + dir * t)
+    }
+    fn line_section(&self, o: Vec3, d: Vec3) -> Option<LineSection> {
+        let u = d.normalized()?;
+        if u.dot(self.normal()).abs() >= PARALLEL_SINE {
+            return self
+                .intersect_ray(o, u)
+                .map(|p| LineSection::Crossing(self.to_local(p)));
+        }
+        // The line's point nearest the plane's origin: the same whichever point `o` is.
+        let near = o + u * (self.origin - o).dot(u);
+        if self.height(near).abs() > near.dist(self.origin).max(1.0) * 1e-7 {
+            return None;
+        }
+        let dir = self.dir_to_local(u).normalized()?;
+        Some(LineSection::InPlane {
+            at: self.to_local(near),
+            dir,
+        })
     }
 }
 
@@ -1852,6 +1897,47 @@ mod gap_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The plane z = 0 (XY): a line at a slant through (5, 0, 10) along (1, 0, 1) crosses it at
+    /// x = -5; a line along x through (0, 3, 0) lies in it, and gives the same line from any of
+    /// its points; the same line 10 above never meets it; a zero direction gives nothing. A line
+    /// tilted by a sine of 1e-9 (noise from a pick) still lies in the plane, from whichever of
+    /// its points it is given, and a tilt of 1e-3 crosses it.
+    #[test]
+    fn a_line_crosses_a_plane_lies_in_it_or_misses_it() {
+        let xy = Plane {
+            origin: Vec3::ZERO,
+            x: Vec3::X,
+            y: Vec3::Y,
+        };
+        let v = Vec3::new;
+        let Some(LineSection::Crossing(at)) = xy.line_section(v(5.0, 0.0, 10.0), v(1.0, 0.0, 1.0))
+        else {
+            panic!("a slanted line crosses the plane");
+        };
+        assert!((at.x + 5.0).abs() < 1e-12 && at.y.abs() < 1e-12, "{at:?}");
+        let along = Some(LineSection::InPlane {
+            at: Vec2::new(0.0, 3.0),
+            dir: Vec2::new(1.0, 0.0),
+        });
+        assert_eq!(xy.line_section(v(0.0, 3.0, 0.0), v(2.0, 0.0, 0.0)), along);
+        assert_eq!(xy.line_section(v(-40.0, 3.0, 0.0), v(2.0, 0.0, 0.0)), along);
+        assert_eq!(xy.line_section(v(0.0, 3.0, 10.0), Vec3::X), None);
+        assert_eq!(xy.line_section(v(1.0, 2.0, 3.0), Vec3::ZERO), None);
+        // One line, given by three of its points: the answer is the same from each.
+        for (tilt, lies) in [(1e-9, true), (1e-3, false)] {
+            let u = v(1.0, 0.0, tilt);
+            for t in [0.0, 1e3, -1e5] {
+                let got = xy.line_section(v(0.0, 3.0, 0.0) + u * t, u);
+                let ok = if lies {
+                    matches!(got, Some(LineSection::InPlane { .. }))
+                } else {
+                    matches!(got, Some(LineSection::Crossing(_)))
+                };
+                assert!(ok, "tilt {tilt}, from t = {t}: {got:?}");
+            }
+        }
+    }
 
     #[test]
     fn normal_towards_keeps_either_side_at_the_grazing_limit() {
