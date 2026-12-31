@@ -1,0 +1,1 @@
+blend: a chamfer beside a flat on a cone that was refused, though it fits, is cut by a tool made of its own lines (#42377, #43332)

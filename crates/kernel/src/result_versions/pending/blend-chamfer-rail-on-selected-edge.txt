@@ -1,0 +1,1 @@
+blend: a chamfer with two distances on either edge of a flat that leans against a shaft has the two distances asked, where one edge came out too large (#42377)

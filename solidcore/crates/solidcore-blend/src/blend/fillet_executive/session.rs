@@ -152,6 +152,8 @@ thread_local! {
     /// Whether [`watching_ends_elsewhere`] is running on this thread, and then whether the
     /// blend built last has an end on another edge's ball.
     static ENDS_ELSEWHERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// [`with_rail_ends_on_the_picked_edge`] is running on this thread.
+    static RAIL_ENDS_ON_THE_PICKED_EDGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// How many chains (or single edges) this thread has chamfered station by station that
     /// may be tried again with one offset ([`open_chains_held_stationwise`]).
     static OPEN_CHAINS_STATIONWISE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -232,6 +234,11 @@ fn note_narrow_rim_chamfer(width: f64, asked: f64) {
     });
 }
 
+/// Why a chamfer of two distances is refused with one offset for the chain
+/// ([`with_open_chains_one_offset`]): its sizes along the edge would be too far from those asked.
+pub const OTHER_SIZES_ON_ONE_PAIR: &str =
+    "one pair of offsets makes a chamfer of other sizes than the two asked along this edge";
+
 /// How many open chains, single edges or creased closed rims without a planar edge this thread
 /// has chamfered station by station (T-7073, #38005), a count that only grows. A caller whose
 /// blend failed with the count moved knows the station solve was in it, and may try the blend
@@ -255,8 +262,35 @@ pub fn with_open_chains_one_offset<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// `f`, with each rail end of a chamfer held station by station looked for on the picked edge
+/// only (solidcraft#42377). Two faces can meet along two edges: a flat cut on a cone's side does.
+/// The equations of a rail's end name the two faces, not the edge, so their root can be the
+/// contact on the other edge. Within `f` such a root is not taken and the search goes on
+/// (`fillet_geom`), and the solve starts from the faces themselves, not from the offsets an
+/// earlier trial left (`fillet_standard_solver`).
+///
+/// For a caller whose blend was refused, or came out wrong, without it. The usual search finds the
+/// right end of most chamfers, and other starting points can lead it to another root of those.
+pub fn with_rail_ends_on_the_picked_edge<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            RAIL_ENDS_ON_THE_PICKED_EDGE.with(|c| c.set(before));
+        }
+    }
+    let _restore = Restore(RAIL_ENDS_ON_THE_PICKED_EDGE.with(|c| c.replace(true)));
+    f()
+}
+
+/// Whether [`with_rail_ends_on_the_picked_edge`] is running on this thread.
+pub(crate) fn rail_ends_on_the_picked_edge() -> bool {
+    RAIL_ENDS_ON_THE_PICKED_EDGE.with(std::cell::Cell::get)
+}
+
 /// Whether [`with_open_chains_one_offset`] is running on this thread.
-fn open_chains_one_offset() -> bool {
+#[must_use]
+pub fn open_chains_one_offset() -> bool {
     OPEN_CHAINS_ONE_OFFSET.with(std::cell::Cell::get)
 }
 
