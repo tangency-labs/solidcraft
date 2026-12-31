@@ -6091,6 +6091,87 @@ fn occurrences_keep_their_usage_names_and_skip_placeholders() {
     assert!(!writer_label("=>[]") && !writer_label("=>[0::1]") && !writer_label("=>[R1]") && !writer_label("R1"));
 }
 
+/// Each instance has a copy of its names, so a very long one is cut, after a thousand letters, not
+/// bytes, and the import says so; a name of just a thousand letters stays whole.
+#[test]
+fn a_very_long_component_name_is_cut_and_said() {
+    let usual = two_instance_assembly();
+    let named = |usage: &str, product: &str| {
+        let text = usual
+            .replace("NEXT_ASSEMBLY_USAGE_OCCURRENCE('0','Block:0'", &format!("NEXT_ASSEMBLY_USAGE_OCCURRENCE('0','{usage}'"))
+            .replace("PRODUCT('Block','Block'", &format!("PRODUCT('Block','{product}'"));
+        assert_ne!(text, usual);
+        step_import(&text).unwrap()
+    };
+    let (whole, longer) = ("\u{e9}".repeat(1_000), "\u{e9}".repeat(1_001));
+    let kept = named(&whole, &whole);
+    assert!(kept.warnings.is_empty(), "{:?}", kept.warnings);
+    let first = &kept.tree[0].children[0];
+    assert_eq!((first.occurrence.as_deref(), first.name.as_str()), (Some(whole.as_str()), whole.as_str()));
+    let cut = named(&longer, &longer);
+    let first = &cut.tree[0].children[0];
+    let expected = format!("{whole}\u{2026}");
+    assert_eq!((first.occurrence.as_deref(), first.name.as_str()), (Some(expected.as_str()), expected.as_str()));
+    assert_eq!(cut.bodies[0].instance.as_deref(), Some(expected.as_str()));
+    let said = |import: &StepImport| import.warnings.iter().any(|w| w.contains("more than 1000 letters"));
+    assert!(said(&cut), "{:?}", cut.warnings);
+    // An id that is no name of anything is neither cut nor said to be.
+    let id = step_import(&usual.replace("PRODUCT('Block','Block'", &format!("PRODUCT('{longer}','Block'"))).unwrap();
+    assert_eq!(id.tree[0].children[0].name, "Block");
+    assert!(!said(&id), "{:?}", id.warnings);
+    // The solid's own name and its layer's, which each instance has too.
+    let solid = usual.replace("#101=MANIFOLD_SOLID_BREP('", &format!("#101=MANIFOLD_SOLID_BREP('{longer}"));
+    assert_ne!(solid, usual);
+    let solid = step_import(&solid.replace(TAIL, &format!("#990=PRESENTATION_LAYER_ASSIGNMENT('{longer}','',(#101));\n{TAIL}"))).unwrap();
+    assert_eq!(solid.bodies.len(), 2);
+    for body in &solid.bodies {
+        assert!(body.name.starts_with(&whole) && body.name.chars().count() == 1_001, "{}", body.name);
+        assert_eq!(body.layer.as_deref(), Some(expected.as_str()));
+    }
+    assert!(said(&solid), "{:?}", solid.warnings);
+    // The name all of a solid's faces have.
+    let faces = |name: &str| {
+        let text = usual.replace("ADVANCED_FACE(''", &format!("ADVANCED_FACE('{name}'"));
+        assert_ne!(text, usual);
+        step_import(&text).unwrap()
+    };
+    let (kept, cut) = (faces(&whole), faces(&longer));
+    assert!(kept.bodies.iter().all(|b| b.common_face_name.as_deref() == Some(whole.as_str())) && !said(&kept), "{:?}", kept.warnings);
+    assert!(cut.bodies.iter().all(|b| b.common_face_name.as_deref() == Some(expected.as_str())) && said(&cut), "{:?}", cut.warnings);
+    assert_eq!((kept.bodies.len(), cut.bodies.len()), (2, 2));
+}
+
+/// The names of the products each body lies in and each component's properties are kept up to a
+/// limit for the whole import. What comes past it comes in without them, and the import says so once.
+#[test]
+fn bodies_past_the_limit_of_kept_text_come_in_without_their_path() {
+    let ex = Arc::new(p21::parse(&two_instance_assembly()).unwrap());
+    // The walk of the assembly's tree with `left` bytes left: whether each part has properties, how
+    // many names each body's path has, how often the limit is said, and the bytes asked for.
+    let walk = |left: usize| {
+        let mut reader = Reader::new(ex.clone(), 1);
+        reader.index();
+        let start = MAX_INSTANCE_TEXT - left;
+        reader.instance_text = start;
+        let tree = reader.node(70, IDENTITY, IDENTITY, &[], None, 0, &mut Vec::new());
+        while reader.convert_next(true) {}
+        assert_eq!((tree.children.len(), reader.bodies.len()), (2, 2));
+        // The shapes themselves come in whole, however little is left.
+        assert!(reader.bodies.iter().all(|b| b.body.face_count() == 6));
+        let given: Vec<bool> = tree.children.iter().map(|part| !part.metadata.is_empty()).collect();
+        let paths: Vec<usize> = reader.bodies.iter().map(|b| b.path.len()).collect();
+        let said: usize = reader.warnings.iter().filter(|(w, _)| w.contains("too much memory")).map(|(_, n)| n.times).sum();
+        (given, paths, said, reader.instance_text - start)
+    };
+    let (given, paths, said, asked) = walk(MAX_INSTANCE_TEXT);
+    assert_eq!((given.as_slice(), paths.as_slice(), said), (&[true, true][..], &[2, 2][..], 0));
+    assert_eq!(walk(asked), (vec![true, true], vec![2, 2], 0, asked));
+    // The last text asked for is the second body's path.
+    assert_eq!(walk(asked - 1), (vec![true, true], vec![2, 0], 1, asked));
+    let (given, paths, said, _) = walk(0);
+    assert_eq!((given.as_slice(), paths.as_slice(), said), (&[false, false][..], &[0, 0][..], 1));
+}
+
 /// A product named by a bare number (Onshape names every product `'0'` and writes the part's
 /// own name on its shape representation) takes its shape representation's name, written as a
 /// simple or a complex instance. A product's own name stays, another placeholder such as
