@@ -110,7 +110,7 @@ impl FillInputs {
         for pr in planes {
             // A construction plane of another component is stored in that component's frame.
             let in_frame = crate::eval::construction_planes_in_frame(doc, st, f.component, pr)?;
-            let pl = doc.resolve_plane_in(vals, &*in_frame, 0, f.component, Some(st))?;
+            let pl = doc.resolve_plane_in(vals, &in_frame, 0, f.component, Some(st))?;
             let from = frames.plane(doc, f.component, pr);
             cut.push(if base == from { pl } else { crate::eval::placed_plane(&crate::mat_mul(&inverse, &from), &pl)? });
         }
