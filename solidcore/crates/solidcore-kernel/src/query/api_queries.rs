@@ -3551,6 +3551,29 @@ pub fn box_max_distance_to_point(a: Point3, b: Point3, point: Point3) -> Result<
         .ok_or_else(|| SolidError::invalid_input(OP, "non-finite point"))
 }
 
+/// Whether the plane through `origin` square to `normal` (any length) never meets the cylinder of
+/// `radius` about the axis through `centre` square to `x_axis` and `y_axis`, with more than
+/// `margin` to spare: the plane parallel to the axis, farther from it than the radius. A plane
+/// that leans off the axis by 1 nm or more over `length` is not counted, nor is a normal or an
+/// axis of no length.
+#[must_use]
+pub fn plane_clear_of_cylinder(
+    origin: Point3,
+    normal: Vec3,
+    centre: Point3,
+    [x_axis, y_axis]: [Vec3; 2],
+    radius: f64,
+    length: f64,
+    margin: f64,
+) -> bool {
+    let unit = |v: Vec3| v.length_and_unit().map(|(_, unit)| unit);
+    let (Some(n), Some(a)) = (unit(normal), unit(x_axis.cross(y_axis))) else {
+        return false;
+    };
+    // written to accept, so that a NaN is not counted
+    n.dot(a).abs() * length < 1e-6 && (centre - origin).dot(n).abs() - radius > margin
+}
+
 /// The farthest of the points `from` from the plane through `origin` square to `normal` (any
 /// length): how long an extension from them must be, at the least, to reach the plane from
 /// each, a path on a surface being never shorter than the straight distance (not upstream).
