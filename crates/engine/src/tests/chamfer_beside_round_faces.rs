@@ -371,6 +371,60 @@ fn a_bore_chamfer_beside_a_concave_round_says_how_narrow_it_is() {
     }
 }
 
+/// #45217: two pins of radius 8 on a round hub of radius 20, 52 degrees apart, and one chamfer of 1 on
+/// both rims. They face each other 1.690 apart, too near for two chamfers 1 wide, so each comes out
+/// narrower than asked there, and the feature says how narrow. The hub falls away from the pin's wall
+/// by `asin(8 / 20)` there, and the one offset, right where the walls are square, leaves
+/// `(1 - 0.4) / sqrt(1 - 0.4^2) = 0.6546`, which the warning cuts to 0.65. On a flat plate the walls
+/// are square all round: two pins as near come out as asked, and nothing is said.
+#[test]
+fn two_chamfers_too_near_for_their_size_say_how_narrow_they_are() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, -20], "axis": [0, 0, 1], "radius": 20, "height": 40, "operation": "new"}));
+    let mut rims = Vec::new();
+    for degrees in [64f64, 116.0] {
+        let (x, y) = (degrees.to_radians().det_cos(), degrees.to_radians().det_sin());
+        run(&mut s, "solid.cylinder", json!({"base": [10.0 * x, 10.0 * y, 0], "axis": [x, y, 0], "radius": 8, "height": 25, "operation": "join"}));
+        rims.push([20.0 * x, 20.0 * y, 8.0]);
+    }
+    run(&mut s, "solid.chamfer", json!({"name": "Feet", "edges": rims, "distance": 1}));
+    let result = s.model.results.iter().find(|r| r.name == "Feet").expect("the chamfer");
+    assert!(result.error.is_none(), "{:?}", result.error);
+    let warning = result.warning.as_deref().unwrap_or_default();
+    assert!(warning.contains("the chamfer is 0.65 mm at its narrowest, 1 mm asked"), "{warning}");
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-20, -20, -5], "length": 60, "width": 40, "height": 5, "operation": "new"}));
+    for x in [0.0, 10.5] {
+        run(&mut s, "solid.cylinder", json!({"base": [x, 0, -2], "axis": [0, 0, 1], "radius": 4, "height": 12, "operation": "join"}));
+    }
+    run(&mut s, "solid.chamfer", json!({"name": "Feet", "edges": [[0, 4, 0], [10.5, 4, 0]], "distance": 1}));
+    let result = s.model.results.iter().find(|r| r.name == "Feet").expect("the chamfer");
+    assert!(result.error.is_none(), "{:?}", result.error);
+    assert!(result.warning.is_none(), "{:?}", result.warning);
+}
+
+/// #45217: two pins of radius 6 through a round bar of radius 15, their rims 3.7 apart, and one chamfer
+/// of 1 on both. There is room for both at their size: each adds 19.49363, the volume between the flats
+/// of a chamfer whose feet are 1 from where the walls' tangent planes meet all round the rim, integrated
+/// from that alone (the ops test of the same shape has the integral). It came out 12.95795 each. Nothing
+/// is said, as both are as wide as asked.
+#[test]
+fn two_pin_rims_near_each_other_are_chamfered_at_their_size_with_no_warning() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [1, 0, 0], "radius": 15, "height": 80, "operation": "new"}));
+    for x in [30.0, 45.7] {
+        run(&mut s, "solid.cylinder", json!({"base": [x, 0, 0], "axis": [0, 0, 1], "radius": 6, "height": 25, "operation": "join"}));
+    }
+    let before = volume(&mut s);
+    let high = 189f64.sqrt();
+    run(&mut s, "solid.chamfer", json!({"name": "Feet", "edges": [[30, 6, high], [45.7, 6, high]], "distance": 1}));
+    let result = s.model.results.iter().find(|r| r.name == "Feet").expect("the chamfer");
+    assert!(result.error.is_none() && result.warning.is_none(), "{:?} {:?}", result.error, result.warning);
+    let added = volume(&mut s) - before;
+    assert!((added - 2.0 * 19.49363).abs() < 1e-2, "{added}");
+}
+
 /// A bar of radius 13.55 between flats at y = 7.07 and y = -3.79, 18.3 long, and the middle of the
 /// edge between the lower flat and the round face that is left on the +x side.
 fn bar_between_flats() -> (Session, [f64; 3]) {

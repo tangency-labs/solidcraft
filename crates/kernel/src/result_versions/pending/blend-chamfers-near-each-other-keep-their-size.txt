@@ -1,0 +1,1 @@
+blend: two closed rims near each other, chamfered in one step, both keep the size asked where they are proved to have room (#45217)

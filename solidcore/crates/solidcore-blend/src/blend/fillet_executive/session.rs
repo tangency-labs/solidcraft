@@ -110,6 +110,7 @@ mod edge_refusals;
 mod end_rib_knees;
 pub(crate) mod finish;
 pub mod fit_size;
+mod held_reach;
 mod keep_features;
 mod law_corners;
 mod original_merge;
@@ -181,8 +182,9 @@ pub(super) fn features_kept_in_fills() -> bool {
     FEATURES_KEPT_IN_FILLS.with(std::cell::Cell::get)
 }
 
-/// Where this thread has chamfered a closed rim with one offset
-/// ([`with_open_chains_one_offset`]) narrower than 9/10 of the size asked: `[width, asked]` of
+/// Where this thread has chamfered a closed rim with one offset (tried again so,
+/// [`with_open_chains_one_offset`], or kept so beside another blend whose band may meet its own)
+/// narrower than 9/10 of the size asked: `[width, asked]` of
 /// the narrowest against its size, forgetting it. `width` is the least setback from the edge
 /// along a face anywhere round the rim, taken at an enclosed upper bound of the wedge between
 /// the faces, so no station of an edge so enclosed is narrower; on an edge that cannot be
@@ -204,9 +206,15 @@ pub fn take_narrow_rim_chamfer() -> Option<[f64; 2]> {
 pub fn noting_narrow_rims<T, E>(
     f: impl FnOnce() -> std::result::Result<T, E>,
 ) -> std::result::Result<T, E> {
+    noting_narrow_rims_where(std::result::Result::is_ok, f)
+}
+
+/// [`noting_narrow_rims`] for a try that says in another way whether its chamfer is in the
+/// result: what `f` notes is kept only where `stands` holds of what it gives.
+pub fn noting_narrow_rims_where<T>(stands: impl FnOnce(&T) -> bool, f: impl FnOnce() -> T) -> T {
     let earlier = take_narrow_rim_chamfer();
     let made = f();
-    if made.is_err() {
+    if !stands(&made) {
         NARROW_RIM_CHAMFER.with(|c| c.set(earlier));
     } else if let Some([width, asked]) = earlier {
         note_narrow_rim_chamfer(width, asked);
@@ -859,6 +867,10 @@ struct SessionObjects<'target> {
     /// (not upstream, #36730) The edges beside a curved face that keep their own offset where
     /// their chain's edges between planes have another (`steady_beside_planes`).
     own_offset_chamfers: Vec<EdgeId>,
+    /// (not upstream, #45217) The `[width, asked]` of each closed rim the preparation kept on one
+    /// offset that comes out narrow, for [`take_narrow_rim_chamfer`] once the fillet body is made:
+    /// a session that stops before it leaves no note of a chamfer that is in no result.
+    narrow_rims: Vec<[f64; 2]>,
     /// (not upstream) How knife edges take a chamfer's distances
     /// ([`FilletSession::set_chamfers_as_before`]).
     measure: ChamferMeasure,
@@ -2791,6 +2803,7 @@ impl<'target> FilletSession<'target> {
                 knife_chamfers: Vec::new(),
                 open_held_chamfers: Vec::new(),
                 own_offset_chamfers: Vec::new(),
+                narrow_rims: Vec::new(),
                 measure: ChamferMeasure::Exact,
                 bands_crossing_past_ends: Vec::new(),
                 run_ons_along_rails: Vec::new(),
@@ -4357,6 +4370,9 @@ impl<'target> FilletSession<'target> {
             .create_fillet_brep(k, &mut self.objects, error_info);
         self.objects.band_cut_cache = None;
         res?;
+        for [width, asked] in self.objects.narrow_rims.drain(..) {
+            note_narrow_rim_chamfer(width, asked);
+        }
         self.note_rolled_chamfer_widths(k)
     }
 

@@ -83,8 +83,8 @@ use solidcore::blend::fillet_executive::p3::{
 };
 pub use solidcore::blend::fillet_executive::session::take_narrow_rim_chamfer;
 use solidcore::blend::fillet_executive::session::{
-    is_lone_round, not_noting_narrow_rims, runs_on_across_seams, FilletObject, FilletSession,
-    BAND_CHAIN_TANGENCY,
+    is_lone_round, not_noting_narrow_rims, noting_narrow_rims_where, runs_on_across_seams,
+    FilletObject, FilletSession, BAND_CHAIN_TANGENCY,
 };
 use solidcore::blend::fillet_executive::FilletLaw;
 use solidcore::blend::fillet_geom::p1::{FilletCornerType, FilletErrorType};
@@ -1791,7 +1791,9 @@ impl ConcaveTrim {
     /// untouched body so the caller gets the pre-trim refusal (a named size, not a bare corner
     /// failure). All of it with the sides at joints as [`with_joint_sides`] says, and once more
     /// at a looser tolerance where that is what is left to try ([`or_at_a_looser_tolerance`]).
+    /// A run that fails leaves no note of a narrow chamfer ([`noting_narrow_rims_where`]).
     fn run_or_retry<T>(f: impl Fn(&Self) -> Result<T>) -> Result<T> {
+        let f = |trim: &Self| noting_narrow_rims_where(Result::is_ok, || f(trim));
         then_at_end_rims(
             || {
                 or_at_a_looser_tolerance(|| {
@@ -2856,8 +2858,25 @@ fn seam_crossing(e: &Error) -> bool {
 
 /// [`pass`] on `b` as it is, with the seams `turned` (none, or [`turn_seams`]'s) put back once
 /// the pass is stitched, and a refusal's entities named by their places in `names` (the body
-/// as [`pass`] was given it), or with none, in the session's body.
+/// as [`pass`] was given it), or with none, in the session's body. A pass refused once its
+/// blends are made (a corner's patch missing, a body that does not close) leaves no note of a
+/// narrow chamfer: it is in no result, and the next try notes its own (solidcraft#45217).
 fn pass_on(
+    k: &mut Kernel,
+    b: &mut Brep,
+    p: Pass<'_>,
+    stopped: &mut Stopped,
+    turned: &[TurnedSeam],
+    names: Option<Names<'_>>,
+) -> solidcore::Result<std::result::Result<Made, Refused>> {
+    noting_narrow_rims_where(
+        |made| matches!(made, Ok(Ok(_))),
+        || pass_in_its_try(k, b, p, stopped, turned, names),
+    )
+}
+
+/// [`pass_on`] as [`tolerance_try`] says.
+fn pass_in_its_try(
     k: &mut Kernel,
     b: &mut Brep,
     p: Pass<'_>,
@@ -2904,7 +2923,7 @@ fn pass_on(
     pass_at_its_tolerance(k, b, p, stopped, turned, names)
 }
 
-/// [`pass_on`] with the tolerances that `b` has.
+/// [`pass_in_its_try`] with the tolerances that `b` has.
 fn pass_at_its_tolerance(
     k: &mut Kernel,
     b: &mut Brep,
@@ -11269,11 +11288,25 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// [`in_turns`]; where a turn is refused, `refused` takes that turn ([`TurnRefused`]).
+/// [`in_turns`]; where a turn is refused, `refused` takes that turn ([`TurnRefused`]). The turns
+/// before it built on a copy that is thrown away then, and so are their notes of narrow chamfers.
 ///
 /// # Errors
 /// As [`in_turns`].
 fn in_turns_noting(
+    body: &Body,
+    turned: Turned<'_>,
+    sequence: &[usize],
+    refused: &mut Option<TurnRefused>,
+) -> Result<Option<(Body, Vec<usize>, u64)>> {
+    noting_narrow_rims_where(
+        |made| matches!(made, Ok(Some(_))),
+        || each_in_turn(body, turned, sequence, refused),
+    )
+}
+
+/// The turns of [`in_turns_noting`].
+fn each_in_turn(
     body: &Body,
     turned: Turned<'_>,
     sequence: &[usize],
@@ -11928,7 +11961,8 @@ fn blend_session(
     // set where a try keeps a side on its own face at a joint (#20018)
     let kept = std::cell::Cell::new(false);
     let run = |crossing: &mut Vec<[usize; 2]>, trim: &ConcaveTrim| {
-        let made = run(crossing, trim);
+        // a run refused leaves no note of a narrow chamfer for the next one's result
+        let made = noting_narrow_rims_where(Result::is_ok, || run(crossing, trim));
         if trim.kept_at_a_joint.get() {
             kept.set(true);
         }

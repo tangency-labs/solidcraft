@@ -54555,9 +54555,658 @@ fn two_pin_rims_chamfered_together_match_each_alone() {
             "{second}: {both} {one}"
         );
     }
-    // 12 apart leaves 2.054: near, so the rims keep one offset each, and still build
+    // 12 apart leaves 2.054: near, but with room for both chamfers (#45217), and they still build
     let near = added([20.0, 32.0], &[20.0, 32.0]);
     assert!(near > one, "{near} {one}");
+}
+
+/// What the chamfer of the rim of a pin of radius `r`, square through the axis of a round bar of
+/// radius `big`, adds between the two walls, where the chamfer at the angle `t` about the pin is
+/// the chord between the feet of the point `rho(t)` outside both walls (#45217).
+///
+/// With the bar along x and the pin along z, that point is `((r + rho) cos t, (r + rho) sin t, h)`
+/// with `h = sqrt((big + rho)^2 - (r + rho)^2 sin^2 t)`. Its foot on the pin is `(r cos t,
+/// r sin t, h)`, and its foot on the bar has its x, and its y and z times `big / (big + rho)`. The
+/// volume is the height of the chords over the bar, `z - sqrt(big^2 - y^2)`, integrated over the
+/// ring of the plane they cover: `v` runs along a chord, by Simpson's rule, and `t` round the rim.
+/// One offset for the whole rim is `rho = d`. The setback `d` held all round is
+/// [`held_pin_offset`]. For the two pins of a saved design it gives 11.03872 held and 7.29643 with
+/// one offset, the numbers the engine's test of that design has.
+#[allow(clippy::disallowed_methods)] // the test's integral, not ops computing geometry
+fn pin_rim_adds(big: f64, r: f64, rho: impl Fn(f64) -> f64) -> f64 {
+    let feet = |t: f64| {
+        let (o, (sin, cos)) = (rho(t), t.sin_cos());
+        let (x, y) = ((r + o) * cos, (r + o) * sin);
+        let (h, k) = (((big + o) * (big + o) - y * y).sqrt(), big / (big + o));
+        ([r * cos, r * sin, h], [x, y * k, h * k])
+    };
+    let (turns, along, step) = (2000, 8, 1e-5);
+    let dt = 2.0 * PI / f64::from(turns);
+    let mut sum = 0.0;
+    for i in 0..turns {
+        let t = (f64::from(i) + 0.5) * dt;
+        let ((a, b), (a1, b1), (a0, b0)) = (feet(t), feet(t + step), feet(t - step));
+        for j in 0..=along {
+            let v = f64::from(j) / f64::from(along);
+            let mix = |p: [f64; 3], q: [f64; 3], i: usize| p[i] + v * (q[i] - p[i]);
+            let turned = |i: usize| (mix(a1, b1, i) - mix(a0, b0, i)) / (2.0 * step);
+            let ring = (turned(0) * (b[1] - a[1]) - turned(1) * (b[0] - a[0])).abs();
+            let (y, z) = (mix(a, b, 1), mix(a, b, 2));
+            let weight = match j {
+                0 => 1.0,
+                j if j == along => 1.0,
+                j if j % 2 == 1 => 4.0,
+                _ => 2.0,
+            };
+            let share = weight / (3.0 * f64::from(along));
+            sum += share * dt * ring * (z - (big * big - y * y).sqrt());
+        }
+    }
+    sum
+}
+
+/// The point outside both walls of [`pin_rim_adds`] whose feet are the setback `d` from where
+/// their tangent planes meet, at the angle `t`: the walls' normals there have the dot
+/// `q = (r + rho) sin^2 t / (big + rho)`, and `rho = d sqrt((1 + q) / (1 - q))`.
+#[allow(clippy::disallowed_methods)] // the test's integral, not ops computing geometry
+fn held_pin_offset(big: f64, r: f64, d: f64) -> impl Fn(f64) -> f64 {
+    move |t| {
+        let across = t.sin() * t.sin();
+        (0..60).fold(d, |rho, _| {
+            let q = (r + rho) * across / (big + rho);
+            d * ((1.0 + q) / (1.0 - q)).sqrt()
+        })
+    }
+}
+
+/// #45217: two pins of radius 8 stand out of a round hub of radius 20, 52 degrees apart, and one
+/// chamfer of 1 takes both rims. Where the rims face each other they are `2 20 sin(26 - asin(8 /
+/// 20)) = 1.690` apart, and a chamfer 1 wide on each would run into the other: each rim keeps one
+/// offset, as before, and its chamfer comes out narrower than asked, which nothing said.
+///
+/// On the side towards the other pin the hub falls away from the wall by `asin(8 / 20)`, so the
+/// walls meet at `w = 90 + asin(0.4)` degrees, and the offset 1 measured at 90 degrees leaves the
+/// setback `cot(w / 2) = (1 - 0.4) / sqrt(1 - 0.4^2) = 0.65465`: that is the width noted. Each rim
+/// adds [`pin_rim_adds`] with the one offset 1, 17.2438 (25.6544 held at 1).
+///
+/// The rims of two pins on a flat plate are as near, 2.5 apart, but there the walls are square
+/// all round and one offset is as wide as asked: nothing is noted. Each adds the triangle of
+/// sides 1 and 1, its middle a third outside the pin, turned about it (Pappus).
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own shape and numbers
+fn two_rims_whose_chamfers_would_touch_stay_narrow_and_say_so() {
+    use solidcore_ops::blend::take_narrow_rim_chamfer;
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+
+    all_fixes();
+    let (big, r) = (20.0, 8.0);
+    let mut hub = make_cylinder([0.0, 0.0, -20.0], big, 40.0).unwrap();
+    let mut picks = Vec::new();
+    for degrees in [64.0_f64, 116.0] {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let pin = make_cylinder([0.0, 0.0, 10.0], r, 25.0).unwrap();
+        // z to the pin's direction, y to z
+        pin.transform(&[
+            [-sin, cos, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [cos, sin, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+        hub = boolean(hub, pin, BooleanOp::Union).unwrap().unwrap();
+        picks.push([big * cos, big * sin, r]);
+    }
+    let rims: Vec<usize> = picks.iter().map(|&p| nearest_edge(&hub, p)).collect();
+    let _ = take_narrow_rim_chamfer();
+    let made = chamfered_copy(&hub, &rims, 1.0).unwrap();
+    assert!(made.check(CheckLevel::All).unwrap().is_valid());
+    let [width, asked] = take_narrow_rim_chamfer().expect("the rims come out narrow");
+    assert!((asked - 1.0).abs() < 1e-9, "{asked}");
+    let least = 0.6 / 0.84_f64.sqrt();
+    assert!((width - least).abs() < 2e-3, "{width} {least}");
+    let added = volume(&made) - volume(&hub);
+    let want = 2.0 * pin_rim_adds(big, r, |_| 1.0);
+    assert!((added - want).abs() < 1e-2, "{added} {want}");
+
+    let mut plate = make_box([-20.0, -20.0, -5.0], [60.0, 40.0, 5.0]).unwrap();
+    let (r, second) = (4.0, 10.5);
+    for x in [0.0, second] {
+        let pin = make_cylinder([x, 0.0, -2.0], r, 12.0).unwrap();
+        plate = boolean(plate, pin, BooleanOp::Union).unwrap().unwrap();
+    }
+    let rims = [0.0, second].map(|x| nearest_edge(&plate, [x, r, 0.0]));
+    let made = chamfered_copy(&plate, &rims, 1.0).unwrap();
+    assert_eq!(take_narrow_rim_chamfer(), None);
+    let added = volume(&made) - volume(&plate);
+    let want = 2.0 * (0.5 * 2.0 * PI * (r + 1.0 / 3.0));
+    assert!((added - want).abs() < 1e-3, "{added} {want}");
+}
+
+/// The volume between a chamfer's flats and the face its rim lies on, each flat a chord from the
+/// foot `feet(t).0` on the wall to the foot `feet(t).1` on that face, `t` going once round the rim
+/// (#45217). Over the ring of the plane z = 0 the chords cover it is `height` integrated, the height
+/// of a chord's point over that face or under it: along a chord by Simpson's rule, round the rim by
+/// its midpoints.
+fn between_the_feet(feet: impl Fn(f64) -> [[f64; 3]; 2], height: impl Fn([f64; 3]) -> f64) -> f64 {
+    let (turns, along, step) = (2000, 8, 1e-5);
+    let dt = 2.0 * PI / f64::from(turns);
+    let mut sum = 0.0;
+    for i in 0..turns {
+        let t = (f64::from(i) + 0.5) * dt;
+        let ([a, b], [a1, b1], [a0, b0]) = (feet(t), feet(t + step), feet(t - step));
+        for j in 0..=along {
+            let v = f64::from(j) / f64::from(along);
+            let mix = |p: [f64; 3], q: [f64; 3], i: usize| p[i] + v * (q[i] - p[i]);
+            let turned = |i: usize| (mix(a1, b1, i) - mix(a0, b0, i)) / (2.0 * step);
+            let ring = (turned(0) * (b[1] - a[1]) - turned(1) * (b[0] - a[0])).abs();
+            let weight = match j {
+                0 => 1.0,
+                j if j == along => 1.0,
+                j if j % 2 == 1 => 4.0,
+                _ => 2.0,
+            };
+            let share = weight / (3.0 * f64::from(along));
+            sum += share * dt * ring * height([mix(a, b, 0), mix(a, b, 1), mix(a, b, 2)]);
+        }
+    }
+    sum
+}
+
+/// What a chamfer of `d`, held all round, adds at the foot of an elliptical post on a round bar of
+/// radius `big` along x: the post stands along z through the bar's axis, its semi-axes `a` along
+/// the bar and `b` across it. As in [`pin_rim_adds`], a station's point lies `rho` outside both
+/// walls, `rho` along the post's normal `m` from its profile, and its feet are straight towards
+/// the post's wall and the bar's axis. The walls' normals there have the dot `q = y m_y / (big +
+/// rho)`, `y` the point's own, and `rho = d sqrt((1 + q) / (1 - q))`. A round post, `a = b`, gives
+/// what [`pin_rim_adds`] gives with [`held_pin_offset`].
+#[allow(clippy::disallowed_methods)] // the test's integral, not ops computing geometry
+fn post_foot_adds(big: f64, [a, b]: [f64; 2], d: f64) -> f64 {
+    let feet = |t: f64| {
+        let (sin, cos) = t.sin_cos();
+        let long = (b * cos).hypot(a * sin);
+        let (x, y, mx, my) = (a * cos, b * sin, b * cos / long, a * sin / long);
+        let rho = (0..80).fold(d, |rho, _| {
+            let q = (y + rho * my) * my / (big + rho);
+            d * ((1.0 + q) / (1.0 - q)).sqrt()
+        });
+        let out = y + rho * my;
+        let (h, k) = (((big + rho).powi(2) - out * out).sqrt(), big / (big + rho));
+        [[x, y, h], [x + rho * mx, out * k, h * k]]
+    };
+    between_the_feet(feet, |[_, y, z]| z - (big * big - y * y).sqrt())
+}
+
+/// What a chamfer of `d`, held all round, takes off the rim where a round wall of radius `r` along
+/// z is cut by the plane `z = slope x`, on the tube's outside or (`bore`) round its bore. A
+/// station's point lies `rho` inside both faces: `r - rho` from the axis (`r + rho` round a bore),
+/// and `rho` under the plane. The faces' outward normals are `(+-cos t, +-sin t, 0)` and `(-slope,
+/// 0, 1) / sqrt(1 + slope^2)`; `q` is their dot and `rho = d sqrt((1 + q) / (1 - q))`. On a tube of
+/// radii 10 and 5 with a slope of 1/2 the two rims come to 47.417 at 1, as the issue has it.
+#[allow(clippy::disallowed_methods)] // the test's integral, not ops computing geometry
+fn slanted_rim_loses(r: f64, slope: f64, d: f64, bore: bool) -> f64 {
+    let lean = slope.hypot(1.0);
+    let side = if bore { -1.0 } else { 1.0 };
+    let feet = |t: f64| {
+        let (sin, cos) = t.sin_cos();
+        let q = -slope * cos * side / lean;
+        let rho = d * ((1.0 + q) / (1.0 - q)).sqrt();
+        let (x, y) = ((r - side * rho) * cos, (r - side * rho) * sin);
+        let z = slope * x - rho * lean;
+        [
+            [r * cos, r * sin, z],
+            [x - rho * slope / lean, y, z + rho / lean],
+        ]
+    };
+    between_the_feet(feet, |[x, _, z]| slope * x - z)
+}
+
+/// `body` with the rims nearest `picks` chamfered by `sizes` in one step, and by one chamfer after
+/// the other: the volume each way less `body`'s. Both are sound, the first's size held with nothing
+/// noted narrow (#45217).
+fn chamfered_together_and_in_turn(body: &Body, picks: &[[f64; 3]], sizes: &[f64]) -> [f64; 2] {
+    use solidcore_ops::blend::take_narrow_rim_chamfer;
+
+    let before = volume(body);
+    let together = body.copy().unwrap();
+    let rims: Vec<usize> = picks.iter().map(|&p| nearest_edge(&together, p)).collect();
+    let _ = take_narrow_rim_chamfer();
+    blend(
+        &together,
+        Blend::Chamfer,
+        &rims,
+        sizes,
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    assert_eq!(take_narrow_rim_chamfer(), None);
+    let in_turn = body.copy().unwrap();
+    for (&pick, &size) in picks.iter().zip(sizes) {
+        let rim = nearest_edge(&in_turn, pick);
+        blend(
+            &in_turn,
+            Blend::Chamfer,
+            &[rim],
+            &[size],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+    }
+    for made in [&together, &in_turn] {
+        let report = made.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{report:?}");
+    }
+    [&together, &in_turn].map(|made| volume(made) - before)
+}
+
+/// #45217: two pins on a round bar of radius 15 along x, their rims nearer than four times the
+/// chamfer, came out with one offset each, a third too small, as if a chamfer of 1 reached 2 from
+/// its rim. It reaches 1.065 at most, so rims 3.7 and even 2.4 apart leave two chamfers of 1 their
+/// room: a pin of radius 6 gains 19.4936 ([`post_foot_adds`]; 12.9579 with one offset). So with a
+/// chamfer of 0.8 on a pin of radius 5 beside one of 1.5 on a pin of radius 6, 3.2 apart, which
+/// gain 10.4573 and 44.9777.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own shape and numbers
+fn two_pin_rims_nearer_than_four_chamfers_are_as_wide_as_asked() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+
+    all_fixes();
+    let big = 15.0_f64;
+    // the two ways round the rim, by the pin's angle and by the ellipse's, come to the same
+    let by_angle = pin_rim_adds(big, 6.0, held_pin_offset(big, 6.0, 1.0));
+    let by_ellipse = post_foot_adds(big, [6.0, 6.0], 1.0);
+    assert!(
+        (by_angle - by_ellipse).abs() < 1e-6,
+        "{by_angle} {by_ellipse}"
+    );
+    for (radii, sizes, gap) in [
+        ([6.0, 6.0], [1.0, 1.0], 3.7),
+        ([6.0, 6.0], [1.0, 1.0], 2.4),
+        ([5.0, 6.0], [0.8, 1.5], 3.2),
+    ] {
+        let mut body = make_cylinder([0.0; 3], big, 80.0).unwrap();
+        // z to x, x to -z
+        body.transform(&[
+            [0.0, 0.0, -1.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+        let at = [30.0, 30.0 + radii[0] + gap + radii[1]];
+        let mut picks = Vec::new();
+        for (x, r) in at.into_iter().zip(radii) {
+            let pin = make_cylinder([x, 0.0, 0.0], r, big + 10.0).unwrap();
+            body = boolean(body, pin, BooleanOp::Union).unwrap().unwrap();
+            picks.push([x, r, (big * big - r * r).sqrt()]);
+        }
+        let want: f64 = radii
+            .iter()
+            .zip(sizes)
+            .map(|(&r, d)| post_foot_adds(big, [r, r], d))
+            .sum();
+        let [together, in_turn] = chamfered_together_and_in_turn(&body, &picks, &sizes);
+        assert!((together - want).abs() < 1e-2, "{gap}: {together} {want}");
+        assert!(
+            (together - in_turn).abs() < 1e-2,
+            "{gap}: {together} {in_turn}"
+        );
+    }
+}
+
+/// #45217: a pin of radius 6 on a round bar of radius 15, its rim 2.5 from the bar's flat end, and
+/// one chamfer of 1 on both rims. The end's chamfer reaches 1 from its rim and the pin's 1.065 at
+/// most, so there is room for both. The pin gains 19.4936 ([`post_foot_adds`]), and the end loses
+/// the triangle of sides 1 and 1, its middle a third inside the bar, turned about it (Pappus).
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own shape and numbers
+fn a_pin_rim_near_the_end_of_its_bar_is_chamfered_as_wide_as_asked() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+
+    all_fixes();
+    let (big, r) = (15.0_f64, 6.0_f64);
+    let bar = make_cylinder([0.0; 3], big, 60.0).unwrap();
+    // z to x, x to -z
+    bar.transform(&[
+        [0.0, 0.0, -1.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ])
+    .unwrap();
+    let pin = make_cylinder([2.5 + r, 0.0, 0.0], r, big + 10.0).unwrap();
+    let body = boolean(bar, pin, BooleanOp::Union).unwrap().unwrap();
+    let picks = [[2.5 + r, r, (big * big - r * r).sqrt()], [0.0, big, 0.0]];
+    let end = 0.5 * 2.0 * PI * (big - 1.0 / 3.0);
+    let want = post_foot_adds(big, [r, r], 1.0) - end;
+    let [together, in_turn] = chamfered_together_and_in_turn(&body, &picks, &[1.0, 1.0]);
+    assert!((together - want).abs() < 1e-2, "{together} {want}");
+    assert!((together - in_turn).abs() < 1e-2, "{together} {in_turn}");
+}
+
+/// #45217: two oval feet on a round hub of radius 18, their directions 34 degrees apart, are less
+/// than four chamfers of 1 from each other round the hub, and came out with one offset each. A foot
+/// is an ellipse of semi-axes 6 along the hub and 3.5 across it; a chamfer of 1 reaches at most
+/// 1.07 from its rim, and gives each foot 16.1943 ([`post_foot_adds`]; 12.0690 with one offset).
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own shape and numbers
+fn two_oval_feet_close_together_on_a_hub_are_chamfered_as_wide_as_asked() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+
+    all_fixes();
+    let (big, a, b) = (18.0_f64, 6.0, 3.5);
+    let mut hub = make_cylinder([0.0, 0.0, -20.0], big, 40.0).unwrap();
+    // the ellipse as nine control points of a rational curve of degree 2, four quarters
+    let half = 0.5_f64.sqrt();
+    let ring = [
+        (1.0, 0.0),
+        (1.0, 1.0),
+        (0.0, 1.0),
+        (-1.0, 1.0),
+        (-1.0, 0.0),
+        (-1.0, -1.0),
+        (0.0, -1.0),
+        (1.0, -1.0),
+        (1.0, 0.0),
+    ];
+    let mut picks = Vec::new();
+    for degrees in [73.0_f64, 107.0] {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let points = ring
+            .iter()
+            .enumerate()
+            .map(|(i, &(along, across))| {
+                // the post's profile stands 8 out from the hub's axis, square to its direction
+                let weight = if i % 2 == 0 { 1.0 } else { half };
+                let (x, y) = (8.0 * cos - across * b * sin, 8.0 * sin + across * b * cos);
+                [x, y, along * a, weight]
+            })
+            .collect();
+        let knots = [0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0].to_vec();
+        let oval = Curve::Nurbs {
+            degree: 2,
+            points,
+            knots,
+        };
+        let out = [cos, sin, 0.0];
+        let foot = extrude(&[oval], out, 22.0, 0.0, DraftCorner::Curvature, true).unwrap();
+        hub = boolean(hub, foot, BooleanOp::Union).unwrap().unwrap();
+        picks.push([big * cos, big * sin, a]);
+    }
+    let want = 2.0 * post_foot_adds(big, [a, b], 1.0);
+    let [together, in_turn] = chamfered_together_and_in_turn(&hub, &picks, &[1.0, 1.0]);
+    assert!((together - want).abs() < 1e-2, "{together} {want}");
+    assert!((together - in_turn).abs() < 1e-2, "{together} {in_turn}");
+}
+
+/// #45217: a tube of radii 10.5 and 6.5 whose top slopes by 0.4, both its rims chamfered 1.2. The
+/// rims lie one inside the other, 4 apart at the nearest. On a slope a chamfer reaches `1.2 sqrt(1 +
+/// 0.4^2) = 1.292` from its rim at most, so there is room for both: they take 45.7518 and 31.3662
+/// ([`slanted_rim_loses`]), where they came out with one offset each.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own shape and numbers
+fn both_rims_of_a_tube_with_a_slanted_top_are_chamfered_as_wide_as_asked() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+
+    all_fixes();
+    let (outer, inner, slope, d) = (10.5, 6.5, 0.4, 1.2);
+    let tube = make_cylinder([0.0, 0.0, -20.0], outer, 40.0).unwrap();
+    let bore = make_cylinder([0.0, 0.0, -25.0], inner, 50.0).unwrap();
+    let tube = boolean(tube, bore, BooleanOp::Subtract).unwrap().unwrap();
+    // all that is over the plane z = slope x
+    let corners = [
+        [-20.0, -20.0, -20.0 * slope],
+        [20.0, -20.0, 20.0 * slope],
+        [20.0, -20.0, 40.0],
+        [-20.0, -20.0, 40.0],
+    ];
+    let sides: Vec<Curve> = (0..4)
+        .map(|i| Curve::Line {
+            start: corners[i],
+            end: corners[(i + 1) % 4],
+        })
+        .collect();
+    let over = extrude(
+        &sides,
+        [0.0, 1.0, 0.0],
+        40.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    let tube = boolean(tube, over, BooleanOp::Subtract).unwrap().unwrap();
+    let picks = [[0.0, outer, 0.0], [0.0, inner, 0.0]];
+    let want = slanted_rim_loses(outer, slope, d, false) + slanted_rim_loses(inner, slope, d, true);
+    let [together, in_turn] = chamfered_together_and_in_turn(&tube, &picks, &[d, d]);
+    assert!((together + want).abs() < 1e-2, "{together} {want}");
+    assert!((together - in_turn).abs() < 1e-2, "{together} {in_turn}");
+}
+
+/// What a chamfer adds at the foot of a round pin of radius `r` that leans on a plate, `wall` along
+/// the pin and `plate` along the plate, held all round (#45217). With the pin along z the plate is
+/// the plane `z = slope x`, its material under it. The walls' outward normals `(cos t, sin t, 0)` and
+/// `(-slope, 0, 1) / sqrt(1 + slope^2)` have the dot `q`, so the walls meet at the wedge `w` with
+/// `cos w = -q`. The point `a = (plate + wall q) / sin w` outside the pin and `b = (wall + plate q) /
+/// sin w` over the plate has its feet those two distances from the line the tangent planes meet in:
+/// along the pin that is `(b + a cos w) / sin w = wall`, and along the plate `(a + b cos w) / sin w =
+/// plate`. With the two equal it gives what [`slanted_rim_loses`] gives round a bore, the same faces
+/// with the material on the other side.
+#[allow(clippy::disallowed_methods)] // the test's integral, not ops computing geometry
+fn leaning_pin_adds(r: f64, slope: f64, wall: f64, plate: f64) -> f64 {
+    let lean = slope.hypot(1.0);
+    let feet = |t: f64| {
+        let (sin, cos) = t.sin_cos();
+        let q = -slope * cos / lean;
+        let across = (1.0 - q * q).sqrt();
+        let (a, b) = ((plate + wall * q) / across, (wall + plate * q) / across);
+        let (x, y) = ((r + a) * cos, (r + a) * sin);
+        let z = slope * x + b * lean;
+        [
+            [r * cos, r * sin, z],
+            [x + b * slope / lean, y, z - b / lean],
+        ]
+    };
+    between_the_feet(feet, |[x, _, z]| z - slope * x)
+}
+
+/// #45217: a pin of radius 4 leans on a plate, its axis `atan(0.4)` from upright, and a pin of
+/// radius 3 stands upright 3.192 beside it. The upright pin's walls are square all round, so its
+/// chamfer is as wide as asked on one offset; the leaning one's is not, and it kept one offset for
+/// the upright pin beside it: 1 on both rims added 7.0058 there where 13.6889 is asked
+/// ([`leaning_pin_adds`]). On the plate a chamfer reaches `sqrt(1 + 0.4^2) = 1.077` of its larger
+/// distance at most, so there is room for both: for 1 each way, and for 1.3 on the plate with 0.7
+/// up the pins, which adds 12.6874. The upright pin adds the triangle between the two feet, its
+/// middle a third of the way out, turned about the pin (Pappus).
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own shape and numbers
+fn a_leaning_pin_beside_an_upright_one_is_chamfered_as_wide_as_asked() {
+    use solidcore_ops::blend::take_narrow_rim_chamfer;
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+
+    all_fixes();
+    let (r, slope, upright, at) = (4.0, 0.4_f64, 3.0, 10.5);
+    let lean = slope.hypot(1.0);
+    let (sin, cos) = (slope / lean, 1.0 / lean);
+    let plate = make_box([-15.0, -12.0, -12.0], [40.0, 24.0, 12.0]).unwrap();
+    let leaning = make_cylinder([0.0, 0.0, -5.0], r, 25.0).unwrap();
+    // turned about y, its top away from the upright pin
+    leaning
+        .transform(&[
+            [cos, 0.0, sin, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [-sin, 0.0, cos, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+    let body = boolean(plate, leaning, BooleanOp::Union).unwrap().unwrap();
+    let pin = make_cylinder([at, 0.0, -2.0], upright, 12.0).unwrap();
+    let body = boolean(body, pin, BooleanOp::Union).unwrap().unwrap();
+    let picks = [[0.0, r, 0.0], [at, upright, 0.0]];
+
+    let square = |wall: f64, plate: f64| PI * wall * plate * (upright + plate / 3.0);
+    let want = leaning_pin_adds(r, slope, 1.0, 1.0) + square(1.0, 1.0);
+    let bore = slanted_rim_loses(r, slope, 1.0, true) + square(1.0, 1.0);
+    assert!((want - bore).abs() < 1e-6, "{want} {bore}");
+    let [together, in_turn] = chamfered_together_and_in_turn(&body, &picks, &[1.0, 1.0]);
+    assert!((together - want).abs() < 1e-2, "{together} {want}");
+    assert!((together - in_turn).abs() < 1e-2, "{together} {in_turn}");
+
+    // 1.3 along the plate, whose face is the one that looks up, and 0.7 along each pin
+    let made = body.copy().unwrap();
+    let rims = picks.map(|p| nearest_edge(&made, p));
+    let _ = take_narrow_rim_chamfer();
+    let second = ChamferSecond::Distance(0.7);
+    chamfer_sides_facing(&made, &rims, 1.3, second, [0.0, 0.0, 1.0]).unwrap();
+    assert_eq!(take_narrow_rim_chamfer(), None);
+    assert!(made.check(CheckLevel::All).unwrap().is_valid());
+    let added = volume(&made) - volume(&body);
+    let want = leaning_pin_adds(r, slope, 0.7, 1.3) + square(0.7, 1.3);
+    assert!((added - want).abs() < 1e-2, "{added} {want}");
+}
+
+/// What a chamfer of `d`, held all round, adds at the foot of a round pin of radius `r` on a ball of
+/// radius `big` about the origin, the pin's axis along z through `(off, 0)` (#45217). A station's
+/// point lies `rho` outside both faces: `r + rho` from the pin's axis and `big + rho` from the
+/// origin, its foot on the ball straight towards the origin. The normals there have the dot `q =
+/// (off cos t + r + rho) / (big + rho)`, and `rho = d sqrt((1 + q) / (1 - q))`.
+#[allow(clippy::disallowed_methods)] // the test's integral, not ops computing geometry
+fn ball_pin_adds(big: f64, r: f64, off: f64, d: f64) -> f64 {
+    let feet = |t: f64| {
+        let (sin, cos) = t.sin_cos();
+        let rho = (0..80).fold(d, |rho, _| {
+            let q = (off * cos + r + rho) / (big + rho);
+            d * ((1.0 + q) / (1.0 - q)).sqrt()
+        });
+        let (x, y) = (off + (r + rho) * cos, (r + rho) * sin);
+        let (h, k) = (
+            ((big + rho).powi(2) - x * x - y * y).sqrt(),
+            big / (big + rho),
+        );
+        [[off + r * cos, r * sin, h], [x * k, y * k, h * k]]
+    };
+    between_the_feet(feet, |[x, y, z]| z - (big * big - x * x - y * y).sqrt())
+}
+
+/// #45217: two pins of radius 5 stand side by side on a ball of radius 20, their axes 7 each side
+/// of its centre and so their rims 4 apart, and one chamfer of 1.5 takes both. It reaches 1.6 on the
+/// ball from the nearest points, so there is room for both, each adding 37.5230 ([`ball_pin_adds`];
+/// 18.3713 with the one offset each was left on).
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own shape and numbers
+fn two_pins_side_by_side_on_a_ball_are_chamfered_as_wide_as_asked() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_ops::make_sphere;
+
+    all_fixes();
+    let (big, r, off, d) = (20.0_f64, 5.0_f64, 7.0_f64, 1.5);
+    let ball = make_sphere([0.0; 3], big).unwrap();
+    // z to y, x to z: the ball's poles and its seam clear of both rims
+    ball.transform(&[
+        [0.0, 0.0, 1.0, 0.0],
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ])
+    .unwrap();
+    let mut body = ball;
+    let side = (big * big - off * off - r * r).sqrt();
+    let mut picks = Vec::new();
+    for x in [-off, off] {
+        let pin = make_cylinder([x, 0.0, 6.0], r, 22.0).unwrap();
+        body = boolean(body, pin, BooleanOp::Union).unwrap().unwrap();
+        picks.push([x, r, side]);
+    }
+    let want = 2.0 * ball_pin_adds(big, r, off, d);
+    let [together, in_turn] = chamfered_together_and_in_turn(&body, &picks, &[d, d]);
+    assert!((together - want).abs() < 1e-2, "{together} {want}");
+    assert!((together - in_turn).abs() < 1e-2, "{together} {in_turn}");
+}
+
+/// What a chamfer of `d`, held all round, adds at the foot of a tapered pin on a round bar of
+/// radius `big` along x (#45217). The pin's axis is z; its radius is `r` at `z = big` and falls by
+/// `taper` for each 1 up, so its outward normal is `(cos t, sin t, taper) / lean`, `lean = sqrt(1 +
+/// taper^2)`. A station's point lies `rho` from both faces, its foot on the pin at the height `z -
+/// rho taper / lean`, and the normals have the dot `q = (y sin t + z taper) / ((big + rho) lean)`.
+///
+/// The pin's wall leans in over the bar, so the chords cover the wall between their upper foot and
+/// the edge too: what lies between that strip of the wall and the bar is the pin's, and is taken off.
+#[allow(clippy::disallowed_methods)] // the test's integral, not ops computing geometry
+fn tapered_pin_adds(big: f64, r: f64, taper: f64, d: f64) -> f64 {
+    let lean = taper.hypot(1.0);
+    let radius = |z: f64| r - taper * (z - big);
+    let feet = |t: f64| {
+        let (sin, cos) = t.sin_cos();
+        let (mut rho, mut foot) = (d, big);
+        for _ in 0..200 {
+            let y = (radius(foot) + rho / lean) * sin;
+            let z = ((big + rho).powi(2) - y * y).sqrt();
+            foot = z - rho * taper / lean;
+            let q = (y * sin + z * taper) / ((big + rho) * lean);
+            rho = d * ((1.0 + q) / (1.0 - q)).sqrt();
+        }
+        let (x, y) = (
+            (radius(foot) + rho / lean) * cos,
+            (radius(foot) + rho / lean) * sin,
+        );
+        let z = ((big + rho).powi(2) - y * y).sqrt();
+        let k = big / (big + rho);
+        let on_pin = [radius(foot) * cos, radius(foot) * sin, foot];
+        [on_pin, [x, y * k, z * k]]
+    };
+    let strip = |t: f64| {
+        let (sin, cos) = t.sin_cos();
+        let edge = (0..100).fold(big, |z, _| (big * big - (radius(z) * sin).powi(2)).sqrt());
+        let [on_pin, _] = feet(t);
+        [on_pin, [radius(edge) * cos, radius(edge) * sin, edge]]
+    };
+    let over_bar = |[_, y, z]: [f64; 3]| z - (big * big - y * y).sqrt();
+    between_the_feet(feet, over_bar) - between_the_feet(strip, over_bar)
+}
+
+/// #45217: two tapered pins on a round bar of radius 16, each of radius 5 at the top of the bar and
+/// 0.15 less for each 1 up, stand with their rims 2.6 apart, and one chamfer of 1 takes both. Each
+/// adds 15.9555 ([`tapered_pin_adds`]; 11.3130 with one offset). A pin with next to no taper adds
+/// what a straight one does ([`post_foot_adds`]).
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own shape and numbers
+fn two_tapered_pins_close_together_are_chamfered_as_wide_as_asked() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+
+    all_fixes();
+    let (big, r, taper) = (16.0_f64, 5.0, 0.15);
+    let (straight, hardly) = (
+        post_foot_adds(big, [r, r], 1.0),
+        tapered_pin_adds(big, r, 1e-9, 1.0),
+    );
+    assert!((straight - hardly).abs() < 1e-5, "{straight} {hardly}");
+    let mut body = make_cylinder([0.0; 3], big, 70.0).unwrap();
+    // z to x, x to -z
+    body.transform(&[
+        [0.0, 0.0, -1.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ])
+    .unwrap();
+    // from 8 under the top of the bar to 10 over it
+    let (foot, top) = (r + 8.0 * taper, r - 10.0 * taper);
+    // the rim a quarter turn round: its height is where the pin's radius is its distance from z
+    let high = (0..100).fold(big, |z, _| {
+        let across: f64 = r - taper * (z - big);
+        (big * big - across * across).sqrt()
+    });
+    let mut picks = Vec::new();
+    for x in [28.0, 28.0 + 2.0 * r + 2.6] {
+        let pin = make_cone([x, 0.0, big - 8.0], foot, top, 18.0).unwrap();
+        body = boolean(body, pin, BooleanOp::Union).unwrap().unwrap();
+        picks.push([x, r - taper * (high - big), high]);
+    }
+    let want = 2.0 * tapered_pin_adds(big, r, taper, 1.0);
+    let [together, in_turn] = chamfered_together_and_in_turn(&body, &picks, &[1.0, 1.0]);
+    assert!((together - want).abs() < 1e-2, "{together} {want}");
+    assert!((together - in_turn).abs() < 1e-2, "{together} {in_turn}");
 }
 
 /// #29648: the command's cone is a half section revolved clockwise about z.
