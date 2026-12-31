@@ -19579,9 +19579,10 @@ mod tests {
                 run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
                 run(&mut s, "sketch.line", json!({"points": line.map(|[x, z]| at(x, z)), "ids": ["a", "b", "c"]}));
                 run(&mut s, "sketch.finish", json!({}));
-                run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["a", "b", "c"], "distance": 80, "body_name": "P"}));
+                run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["a", "b", "c"], "distance": -80, "body_name": "P"}));
+                // the sketch's second axis is -z
                 let ([nx, nz], [x, z1]) = (at(-0.16, 0.0), at(32.5895, -4.8725));
-                run(&mut s, "surface.trim", json!({"body": "P", "plane": {"origin": [0, -32, 0], "normal": [nx, 1, nz]}, "keep": [x, -1, z1]}));
+                run(&mut s, "surface.trim", json!({"body": "P", "plane": {"origin": [0, -32, 0], "normal": [nx, 1, -nz]}, "keep": [x, -1, -z1]}));
                 run(&mut s, "surface.thicken", json!({"bodies": ["P"], "thickness": -side * t, "body_name": "W"}));
                 let got = volume(&s, "W");
                 assert!((got - want).abs() < 1e-4, "{end:?}, side {side}, turned {turn}: {got} against {want}");
