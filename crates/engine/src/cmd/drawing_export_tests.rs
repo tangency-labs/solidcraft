@@ -2593,6 +2593,45 @@ fn dxf_entities(text: &str) -> (Vec<(String, String, Option<i32>)>, Vec<(String,
     (entities, layers)
 }
 
+/// A drawing saved while a hidden letter hid its section's cutting line too (#32740) exports as it
+/// did, SVG, DXF and PDF page alike: neither line nor label, as with the whole label hidden. Showing
+/// the line adds it, as in a drawing made now; an undo takes it back; saved and opened again it is
+/// still hidden. Only a section view has a cutting line to show.
+#[test]
+fn an_older_section_with_its_letter_hidden_exports_as_it_did_until_its_line_is_shown() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let open = s.open_drawing.unwrap();
+    let line = json!({"kind": "full", "points": [[50.0, -10.0], [50.0, 70.0]], "arrows": "right"});
+    let section =
+        run(&mut s, "drawing.view.section", json!({"parent": ids::encode(front), "line": line, "place": {"at": [300.0, 60.0]}}))["view"].clone();
+    let label = |s: &mut Session, set: Value| run(s, "drawing.view.edit", json!({"view": section, "set": {"label": set}}));
+    let drawn = |s: &mut Session| {
+        let mut text = |format: &str| run(s, CMD, json!({"sheet": ids::encode(sheet), "format": format}))[format].as_str().unwrap().to_owned();
+        let texts = (text("svg"), text("dxf"));
+        (texts, pdf_pages(&exported(s, json!({"sheet": ids::encode(sheet), "format": "pdf", "stamp": false}))))
+    };
+    label(&mut s, json!({"shown": false}));
+    let before = drawn(&mut s);
+    label(&mut s, json!({"shown": true, "show_letter": false}));
+    let with_line = drawn(&mut s);
+    assert_ne!(with_line, before, "in a drawing made now the line stays without its letter");
+
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    saved["drawings"][0]["format_pending"] = json!([]);
+    let mut older = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    run(&mut older, "drawing.open", json!({"drawing": ids::encode(open)}));
+    assert_eq!(drawn(&mut older), before, "it opens and exports as it did");
+    assert_eq!(drawn(&mut reopened(&mut older, open, "older.sc")), before, "and again once saved");
+    assert_eq!(label(&mut older, json!({"show_cutting_line": true}))["changed"], json!(["label"]));
+    assert_eq!(drawn(&mut older), with_line, "shown, it is the line a drawing made now has");
+    run(&mut older, "edit.undo", json!({}));
+    assert_eq!(drawn(&mut older), before, "one undo takes it back");
+
+    let on_front = json!({"view": ids::encode(front), "set": {"label": {"show_cutting_line": false}}});
+    let why = s.execute("drawing.view.edit", &on_front).err().map(|e| e.to_string()).expect("refused on a view that isn't a section");
+    assert!(why.contains("a section view's"), "{why}");
+}
+
 /// A sheet's DXF: its views' visible edges on VISIBLE at the wide line's weight (0.5 mm, 50), its
 /// hidden edges on HIDDEN with the HIDDEN linetype at the narrow line's (0.25 mm, 25), the title
 /// block's lines and text on their layers, the borders too. In the reply as text, or written to a
@@ -3355,6 +3394,38 @@ fn the_same_drawing_made_again_exports_the_same_bytes() {
     let first = export();
     // Each build sorts its two views either way round: twelve all agreeing by chance is 1 in 2048.
     for _ in 0..11 {
+        assert_eq!(export(), first);
+    }
+}
+
+/// The same holds for all that is drawn on the views and the sheet: marks, dimensions, labels, notes
+/// and tables have random ids too.
+#[test]
+fn a_dimensioned_drawing_made_again_exports_the_same_bytes() {
+    let export = || {
+        svg_without_ids(|s, sheet| {
+            for x in [-15, 0, 15] {
+                run(s, "solid.cylinder", json!({"diameter": 5, "height": 24, "base": [x, 4, -4], "operation": "cut"}));
+            }
+            let top = run(s, "drawing.view.base", json!({"sheet": sheet, "view": "top", "scale": "1:1", "position_mm": [150, 180]}));
+            let line = json!({"kind": "full", "points": [[-30, 4], [30, 4]], "arrows": "right"});
+            run(s, "drawing.view.section", json!({"parent": top["view"], "line": line, "place": {"at": [150, 80]}}));
+            run(s, "drawing.auto_center_mark.set", json!({"view": top["view"], "enabled": true}));
+            run(s, "drawing.dimension.from_model", json!({"view": top["view"]}));
+            // The last two fill one box: only what they say tells them apart.
+            for (at, content) in [([60, 60], "ONE"), ([90, 60], "TWO"), ([60, 50], "88"), ([60, 50], "00")] {
+                run(s, "drawing.note.add", json!({"anchor": {"sheet": sheet}, "at": at, "content": content}));
+            }
+            for kind in ["parts_list", "revision"] {
+                run(s, "drawing.table.add", json!({"sheet": sheet, "kind": kind}));
+            }
+        })
+    };
+    let first = export();
+    for kind in ["dimension", "centre_mark", "note", "parts_list", "revision_table"] {
+        assert!(first.contains(&format!("data-kind=\"{kind}\"")), "the sheet has a {kind}");
+    }
+    for _ in 0..3 {
         assert_eq!(export(), first);
     }
 }

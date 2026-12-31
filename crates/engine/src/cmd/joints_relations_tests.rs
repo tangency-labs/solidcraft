@@ -266,6 +266,7 @@ fn a_panel_full_of_parts_placed_by_relations_stays_solved() {
                 constraint: None,
                 center_faces: false,
                 dynamics: Vec::new(),
+                reverse: false,
             };
             if let Some(q) = solidcraft_doc::joints::relation_values(&s.doc, &s.model.state(), &j) {
                 j.values = q;
@@ -1459,6 +1460,21 @@ fn plate_and_block_at_one_origin() -> Session {
     let plate = occ(&s, "Plate");
     run(&mut s, "occurrence.ground", json!({"occurrence": plate, "grounded": true}));
     s
+}
+
+/// An axis given by a point on an edge, in the part's own coordinates, is the edge of that part,
+/// also where an edge of another part runs through the same coordinates: the plate's long edge has
+/// its middle where the block's upright edge has its own.
+#[test]
+fn an_axis_from_an_edge_is_found_on_its_own_part() {
+    let mut s = plate_and_block_at_one_origin();
+    let block = occ(&s, "Block");
+    run(&mut s, "occurrence.move", json!({"occurrence": block, "translate": [200, 0, 0], "capture": true}));
+    let upright = json!({"occurrence": "Block", "axis": {"type": "geo", "geo": {"type": "edge", "at": [50, 0, 10]}}});
+    let r = constrain(&mut s, "parallel", json!({"occurrence": "Plate", "axis": "Z"}), upright, json!({}));
+    assert!(clean(&r), "{r}");
+    let up = place(&s, "Block", Vec3::Z) - place(&s, "Block", Vec3::ZERO);
+    assert!(up.z.abs() > 1.0 - 1e-9, "the block's upright edge stays upright: {up:?}");
 }
 
 /// A rule that fixes no facing keeps the way the part faces between two datums (an axis or a plane
