@@ -1459,6 +1459,7 @@ fn tool(app: &SolveApp, id: &str, label: &str, enabled: bool) -> Item {
 /// The sheet's menu in the Drawing workspace, laid out as a sketch's: what the selection takes
 /// (Edit, Delete), the tools, then Undo and Redo.
 fn drawing_items(app: &SolveApp) -> Vec<Item> {
+    use solidcraft_engine::doc::drawing::view::ViewKind;
     use solidcraft_engine::doc::ids::encode;
     let mut v = Vec::new();
     if app.session.sheet_sketching() {
@@ -1494,6 +1495,35 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
             v.push(
                 tool(app, "drawing.view.section.planned", "Section View", drawing.can_section(*one).is_ok()).with(json!({"parent": encode(*one)})),
             );
+            // What a section's menu (and its cutting line's) does to the line stands in one submenu.
+            let mut cutting_line = Vec::new();
+            // It flips as by a double-click on an arrow: one `drawing.view.edit` of the line (#32740).
+            if let Some(ViewKind::Section { line, .. }) = drawing.view(*one).map(|view| &view.kind)
+                && crate::drawing_workspace::kinds::grips(drawing, *one).is_some()
+            {
+                let flipped = line.flipped();
+                let params = flipped.as_ref().map_or(json!({}), |line| crate::drawing_workspace::section::line_edit(*one, line));
+                let mut item = cmd(app, "drawing.view.edit", tr!(app, "ui.drawing_panel.flip_direction")).with(params).on(flipped.is_ok());
+                item.icon = "pattern_flip".into();
+                cutting_line.push(item);
+            }
+            // A full section's straight cutting line lines up on the sheet (#33230), one undo step each.
+            if let Some(ViewKind::Section { line, .. }) = drawing.view(*one).map(|view| &view.kind)
+                && line.points().len() == 2
+            {
+                for (to, key, icon) in [
+                    ("horizontal", "ui.drawing_section.make_horizontal", "c_horizontal"),
+                    ("vertical", "ui.drawing_section.make_vertical", "c_vertical"),
+                    ("parent_centre", "ui.drawing_section.through_view_centre", "c_midpoint"),
+                ] {
+                    let mut item = cmd(app, "drawing.view.edit", app.tr_by_id(key)).with(json!({"view": encode(*one), "set": {"line_align": to}}));
+                    item.icon = icon.into();
+                    cutting_line.push(item);
+                }
+            }
+            if !cutting_line.is_empty() {
+                v.push(Item::submenu("ui.menu.cutting_line", tr!(app, "ui.drawing_panel.cutting_line"), "drawing_section_view", cutting_line));
+            }
             // A right-click on one of the view's model lines leaves that line's body out of it.
             if let Some((view, shown)) = app.menu.drawing_line.as_ref().filter(|(view, _)| view == one) {
                 v.push(
@@ -2561,7 +2591,7 @@ fn open_body_design_items(app: &SolveApp, bodies: &[String]) -> Vec<Item> {
 /// placement, and "Relink Source…" for it alone when the component is placed more than once.
 fn occurrence_items(app: &SolveApp, path: &[u64]) -> Vec<Item> {
     let Ok(placement) = app.session.occurrence_placement(path) else { return Vec::new() };
-    let mut entries = component_items(app, placement.component, Some(placement.occurrence));
+    let mut entries = component_items(app, placement.component, Some(path));
     let shared_child = app.session.occurrence_scope_count(path).is_ok_and(|n| n > 1);
     if shared_child {
         entries.insert(0, Item::heading("Shared child: edits affect all copies of its parent"));
@@ -2817,9 +2847,24 @@ fn group(label: &str, icon: &str, children: Vec<Item>) -> Item {
     item
 }
 
+fn placement_order_items(app: &SolveApp, path: &[u64], organize: &mut Vec<Item>) {
+    use solidcraft_engine::doc::placement_order::Order;
+    let Some(current) = crate::browser::placement_order(app, path) else { return };
+    organize.push(Item::sep());
+    for (label, direction) in [
+        (tr!(app, "browser.name_asc"), Order::Ascending),
+        (tr!(app, "browser.name_desc"), Order::Descending),
+        (tr!(app, "browser.manual_order"), Order::Manual),
+    ] {
+        let params = json!({"path": path, "direction": direction});
+        organize.push(cmd(app, "browser.name_order", label).with(params).checked(current == direction));
+    }
+}
+
 /// The everyday actions stay on the menu; the placement, what concerns the component itself,
 /// export and organising the browser tree open in category flyouts.
-fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item> {
+fn component_items(app: &SolveApp, id: u64, path: Option<&[u64]>) -> Vec<Item> {
+    let occurrence = path.and_then(|p| p.last()).copied();
     let doc = &app.session.doc;
     let occ = doc.occurrence_of(id);
     let active = app.session.active_component == id;
@@ -3053,6 +3098,9 @@ fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item
             )
             .with(json!({ "component": id })),
         );
+    }
+    if let Some(path) = path.or_else(|| (id == 0).then_some(&[][..])) {
+        placement_order_items(app, path, &mut organize);
     }
     organize.push(Item::sep());
     if id == 0 {

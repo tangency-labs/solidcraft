@@ -4,11 +4,13 @@ use solidcraft_engine::doc::drawing::auto_marks::AutoKinds;
 use solidcraft_engine::doc::drawing::view::{MAX_VIEW_NAME_BYTES, SetBy, ViewKind};
 use solidcraft_engine::doc::drawing::{
     Drawing, MAX_DPI, MAX_NAME_BYTES, MIN_DPI, Sheet,
-    dimension::{Annotated, DimensionKind, DimensionRole, DimensionTolerance, SecondUnit},
+    cutting_line::SectionKind,
+    dimension::{Annotated, DimensionKind, DimensionRole, DimensionTolerance, SecondUnit, TextDirection},
     length_format::{DEFAULT_DENOMINATOR, DENOMINATORS, LengthFormat},
     measure::{LinearDirection, Reading},
 };
 use solidcraft_engine::doc::drawing_view::{Exploded, Shows, TangentEdges, ViewDirection};
+use solidcraft_engine::drawing_view::not_cut_yet_kind;
 
 use super::view_bodies::{self, Bodies, ReadFrom, Row};
 use solidcraft_engine::doc::ids;
@@ -39,6 +41,8 @@ pub(super) enum Tool {
     PartsList(Option<u64>),
     Balloon(Option<u64>),
     RevisionTag(Option<u64>),
+    /// The card of a placed symbol.
+    PlacedSymbol(u64),
     CentreMark,
     CentreLine,
     Image,
@@ -55,7 +59,14 @@ impl Tool {
     pub(super) fn carded(self) -> bool {
         matches!(
             self,
-            Self::PartsList(_) | Self::Detail(_) | Self::Balloon(_) | Self::RevisionTag(_) | Self::CentreMark | Self::CentreLine | Self::Image
+            Self::PartsList(_)
+                | Self::Detail(_)
+                | Self::Balloon(_)
+                | Self::RevisionTag(_)
+                | Self::PlacedSymbol(_)
+                | Self::CentreMark
+                | Self::CentreLine
+                | Self::Image
         )
     }
 
@@ -72,6 +83,7 @@ impl Tool {
             | Self::Balloon(object)
             | Self::RevisionTag(object)
             | Self::Detail(object) => object,
+            Self::PlacedSymbol(object) => Some(object),
         }
     }
 
@@ -111,6 +123,7 @@ impl Tool {
             Self::PartsList(_) => tr!("ui.drawing_panel.parts_list"),
             Self::Balloon(_) => tr!("ui.drawing_panel.balloon"),
             Self::RevisionTag(_) => tr!("ui.drawing_panel.revision_tag"),
+            Self::PlacedSymbol(_) => tr!("ui.drawing_panel.placed_symbol"),
             Self::CentreMark => tr!("ui.drawing_panel.center_mark"),
             Self::CentreLine => tr!("ui.drawing_panel.center_line"),
             Self::Image => tr!("ui.drawing_panel.image"),
@@ -193,6 +206,7 @@ pub(super) fn tool_body(app: &SolveApp, ui: &mut egui::Ui, tool: Tool) {
         | Tool::Datum(_)
         | Tool::Balloon(_)
         | Tool::RevisionTag(_)
+        | Tool::PlacedSymbol(_)
         | Tool::CentreMark
         | Tool::CentreLine
         | Tool::Image
@@ -640,6 +654,22 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         .map(|drawing| solidcraft_engine::drawing_hardware_callout::holes(&app.session, drawing, view))
         .unwrap_or_default();
     let mut callout = None;
+    // A section view's cutting line, for Flip direction and Kind: each runs one `drawing.view.edit` of
+    // its `line` at once, as a callout button does (#32740). A kind not cut yet offers neither, and a
+    // section of its cut face alone, whose line is always straight, no Kind (#37702).
+    let cut = app.session.drawing("drawing.inspect").ok().and_then(|drawing| match &drawing.view(view)?.kind {
+        ViewKind::Section { line, .. } if not_cut_yet_kind(line.kind()).is_none() => Some((line.clone(), drawing.cut_only(view).is_none())),
+        _ => None,
+    });
+    let mut recut = None;
+    // Whether that line is drawn on the parent view: set at the click too. A hidden label hides the
+    // line with it, so the tick is offered only while the label shows.
+    let line_shown = app
+        .session
+        .drawing("drawing.inspect")
+        .ok()
+        .and_then(|drawing| drawing.view(view)?.label.as_ref().filter(|label| label.shown).map(|label| label.show_cutting_line));
+    let mut show_line = None;
     let mut orient_apply = false;
     let mut current_direction = base_direction;
     let read = (scale, style, tangent, exploded, base_direction, name.clone(), hatch_thin_faces, marks);
@@ -693,6 +723,27 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
             let pick = super::placement::orientation_picker(ui, "drawing:edit", &mut edit.orientation, &mut edit.angle);
             valid &= pick.valid;
             orient_apply = pick.apply;
+        }
+        if let Some((line, switches)) = &cut {
+            ui_kit::section_heading(ui, tr!("ui.drawing_panel.cutting_line"));
+            if let Some(mut on) = line_shown
+                && ui_kit::checkbox(ui, tr!("ui.drawing_panel.show_cutting_line"), &mut on).changed()
+            {
+                show_line = Some(on);
+            }
+            if ui_kit::button(ui, tr!("ui.drawing_panel.flip_direction"), Button::Normal).clicked() {
+                recut = Some(line.flipped());
+            }
+            // Full and half switch; an offset line keeps its steps.
+            let kinds = [SectionKind::Full, SectionKind::Half];
+            if let Some(mut chosen) = kinds.iter().position(|kind| *switches && *kind == line.kind()) {
+                let labels = [tr!("ui.drawing_section.full"), tr!("ui.drawing_section.half")];
+                let row = ui_kit::choice_row(ui, tr!("ui.drawing_section.kind"), "drawing:edit:cut_kind", &mut chosen, &labels);
+                crate::scenario::publish_handle("drawing:edit:cut_kind", row.rect.right_center() - egui::vec2(12.0, 0.0));
+                if let Some(kind) = kinds.get(chosen).filter(|kind| **kind != line.kind()) {
+                    recut = Some(line.switched(*kind));
+                }
+            }
         }
         ui_kit::section_heading(ui, tr!("ui.drawing_panel.display"));
         let row = ui_kit::choice_row(ui, tr!("ui.drawing_panel.visual_style"), "drawing:edit:style", &mut index, &labels);
@@ -811,6 +862,19 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         app.drawing_workspace.view_edit = Some(edit);
         return false;
     }
+    if let Some(on) = show_line {
+        let set = json!({"label": {"show_cutting_line": on}});
+        if let Err(error) = app.run("drawing.view.edit", json!({"view": ids::encode(view), "set": set})) {
+            super::say_refused(app, "drawing.view.edit", &error);
+        }
+        app.drawing_workspace.view_edit = Some(edit);
+        return false;
+    }
+    if let Some(line) = recut {
+        super::section::recut(app, view, line);
+        app.drawing_workspace.view_edit = Some(edit);
+        return false;
+    }
     let mut settings = serde_json::Map::new();
     if edit.name.trim() != name {
         settings.insert("name".into(), json!(edit.name.trim()));
@@ -898,6 +962,10 @@ pub(super) struct DimensionEdit {
     decimals: usize,
     /// Which of the reading choices is picked: 0 projected, 1 the true model's.
     reading: usize,
+    /// How a diameter is shown: 0 a leader, 1 horizontal, 2 vertical ([`SHOWN_AS`]).
+    shown_as: usize,
+    /// How its text sits: 0 as its drawing sets it, 1 aligned, 2 horizontal ([`TEXT_WAYS`]).
+    text_way: usize,
     text: String,
     /// 0 normal, 1 auxiliary (shown in parentheses), 2 exact (shown boxed).
     role: usize,
@@ -1014,6 +1082,23 @@ fn ends_shown(kind: &DimensionKind) -> usize {
     }
 }
 
+/// The ways a dimension's text sits that its card offers, in order: as its drawing's standard sets
+/// it, aligned with and above its line, or horizontal.
+const TEXT_WAYS: [Option<TextDirection>; 3] = [None, Some(TextDirection::Aligned), Some(TextDirection::Unidirectional)];
+
+/// The ways a diameter is shown that its card offers, in order: a leader, then a linear dimension
+/// horizontal or vertical.
+const SHOWN_AS: [Option<LinearDirection>; 3] = [None, Some(LinearDirection::Horizontal), Some(LinearDirection::Vertical)];
+
+/// A dimension's shown-as choice, where it has one: a diameter shown as a leader, horizontal or
+/// vertical. One along another way (set by command) keeps it, as the card offers no choice for it.
+fn shown_as_choice(kind: &DimensionKind) -> Option<usize> {
+    match kind {
+        DimensionKind::Radial { diameter: true, linear, .. } => SHOWN_AS.iter().position(|way| way == linear),
+        _ => None,
+    }
+}
+
 /// A dimension's reading choice, where it has one: its linear and length dimensions only along
 /// the segment (`aligned`, the one direction that can read the true length), and its angles.
 fn reading_choice(kind: &DimensionKind) -> Option<usize> {
@@ -1048,6 +1133,12 @@ fn picture_dpi(typed: &str) -> Option<f64> {
 /// A length typed in the Offset field: a number of millimetres, with or without its unit.
 pub(super) fn offset_mm(typed: &str) -> Option<f64> {
     parse_number(typed.trim().trim_end_matches("mm"))
+}
+
+/// An offset as the Offset field shows it: a dragged line's, or one measured from a circle's middle,
+/// has more digits than anyone reads.
+fn shown_offset(offset: f64) -> String {
+    crate::dialogs_assembly::num(offset, "mm")
 }
 
 /// A dimension's role, and its tolerance in `suffix` while it is a normal one: whether what is typed
@@ -1107,6 +1198,8 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
             DimensionKind::Angle { .. } => 2,
             _ => 0,
         };
+        let choices = (reading_choice(&item.kind), shown_as_choice(&item.kind));
+        let text_way = TEXT_WAYS.iter().position(|way| *way == item.text_direction).unwrap_or(0);
         let single = !matches!(item.kind, DimensionKind::Chain { .. } | DimensionKind::Baseline { .. } | DimensionKind::Ordinate { .. });
         let units = app.session.doc.drawing_units(drawing);
         let suffix = if kind == 2 { "\u{b0}" } else { solidcraft_engine::doc::display_units::unit_scale(units).1 };
@@ -1122,27 +1215,21 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
         let ends = [item.first_end, item.second_end].map(ends_choice);
         let own_unit = if let Some(SecondUnit::Unit(unit)) = &item.alternate_unit { Some(unit.unit.clone()) } else { None };
         let second = (second_choice(item.alternate_unit.as_ref()), own_unit, drawing.alternate_unit.as_ref().map(|unit| unit.place));
-        let shown = (kind, item.offset_mm, usize::from(item.decimals), reading_choice(&item.kind), item.override_text.clone().unwrap_or_default());
+        let shown = (kind, item.offset_mm, usize::from(item.decimals), choices, text_way, item.override_text.clone().unwrap_or_default());
         let limits = (role, tolerance_fields(shows.tolerance.as_ref(), kind == 2, units), of_sketch);
         Some((shown, single, suffix, limits, ends, ends_shown(&item.kind), second))
     });
-    let Some((
-        (kind, offset, decimals, reading, text),
-        single,
-        suffix,
-        (role, tolerance, of_sketch),
-        ends,
-        ends_shown,
-        (second, own_unit, drawings_place),
-    )) = placed
-    else {
+    let Some((shown, single, suffix, (role, tolerance, of_sketch), ends, ends_shown, (second, own_unit, drawings_place))) = placed else {
         return super::inset(ui, |ui| ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked());
     };
+    let (kind, offset, decimals, (reading, shown_as), text_way, text) = shown;
     let mut edit = kept.unwrap_or_else(|| DimensionEdit {
         dimension: selected,
-        offset: format!("{offset} mm"),
+        offset: shown_offset(offset),
         decimals,
         reading: reading.unwrap_or(0),
+        shown_as: shown_as.unwrap_or(0),
+        text_way,
         text: text.clone(),
         role,
         tolerance: tolerance.clone(),
@@ -1172,6 +1259,13 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
             let readings = [tr!("ui.drawing_panel.reading_projected"), tr!("ui.drawing_panel.reading_true")];
             ui_kit::choice_row(ui, tr!("ui.drawing_panel.reading"), "drawing:dimension:reading", &mut edit.reading, &readings);
         }
+        if shown_as.is_some() {
+            let ways =
+                [tr!("ui.drawing_panel.shown_as_leader"), tr!("ui.drawing_panel.shown_as_horizontal"), tr!("ui.drawing_panel.shown_as_vertical")];
+            ui_kit::choice_row(ui, tr!("ui.drawing_panel.shown_as"), "drawing:dimension:shown_as", &mut edit.shown_as, &ways);
+        }
+        let ways = [tr!("ui.drawing_panel.text_way_drawing"), tr!("ui.drawing_panel.text_way_aligned"), tr!("ui.drawing_panel.text_way_horizontal")];
+        ui_kit::choice_row(ui, tr!("ui.drawing_panel.text_way"), "drawing:dimension:text_way", &mut edit.text_way, &ways);
         let labels = ["0", "1", "2", "3", "4", "5", "6"];
         edit.decimals = edit.decimals.min(labels.len() - 1);
         ui_kit::choice_row(ui, tr!("ui.drawing_panel.decimals"), "drawing:dimension:decimals", &mut edit.decimals, &labels);
@@ -1213,7 +1307,9 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
         return true;
     }
     let mut set = serde_json::Map::new();
-    if let Some(value) = offset_mm(&edit.offset)
+    // Text left as shown keeps the offset's own digits.
+    if edit.offset != shown_offset(offset)
+        && let Some(value) = offset_mm(&edit.offset)
         && (value - offset).abs() > 1e-9
     {
         set.insert("offset_mm".into(), json!(value));
@@ -1223,6 +1319,12 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
     }
     if reading.is_some_and(|now| now != edit.reading) {
         set.insert("reading".into(), json!(if edit.reading == 0 { Reading::Projected } else { Reading::True }));
+    }
+    if let Some(way) = shown_as.filter(|now| *now != edit.shown_as).and(SHOWN_AS.get(edit.shown_as)) {
+        set.insert("linear".into(), json!(way));
+    }
+    if edit.text_way != text_way {
+        set.insert("text_direction".into(), json!(TEXT_WAYS.get(edit.text_way).copied().flatten()));
     }
     let typed = edit.text.trim();
     if typed != text {
@@ -1291,7 +1393,7 @@ fn dimension(ui: &mut egui::Ui, drawing: Option<&Drawing>, sheet: Option<u64>, s
         ui_kit::section_heading(ui, tr!("ui.drawing_panel.references"));
         caption(ui, "ui.drawing_panel.pick_references");
         ui_kit::section_heading(ui, tr!("ui.drawing_panel.layout"));
-        text(ui, tr!("ui.drawing_panel.offset"), &format!("{} mm", selected.map_or(0.0, |item| item.offset_mm)));
+        text(ui, tr!("ui.drawing_panel.offset"), &shown_offset(selected.map_or(0.0, |item| item.offset_mm)));
         let decimals = [tr!("ui.drawing_panel.default"), "0", "1", "2", "3", "4", "5", "6"];
         let precision = selected.map_or(0, |item| usize::from(item.decimals).saturating_add(1).min(decimals.len() - 1));
         choice(ui, tr!("ui.drawing_panel.decimals"), precision, &decimals);

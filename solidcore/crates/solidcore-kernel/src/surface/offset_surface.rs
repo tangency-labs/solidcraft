@@ -5110,11 +5110,48 @@ fn net_collapses(
         domain.v_min(),
         domain.v_max(),
     ];
-    Ok(Some(
-        ignored(collapsed_on_side(k, net, uv_box, side))?
-            .flatten()
-            .is_some(),
-    ))
+    // (solidcraft#41299) the same few questions at every point evaluated on such a side: kept on the
+    // surface, for the kinds that are a value of their own, as its closure is. Not where the test's
+    // polls are counted: a budget must not depend on what was asked before
+    let own_value = matches!(
+        surface.kind(),
+        SurfaceKind::BSpline(_)
+            | SurfaceKind::Plane(_)
+            | SurfaceKind::Cone(_)
+            | SurfaceKind::Sphere(_)
+            | SurfaceKind::Torus(_)
+    );
+    let counted = k
+        .cancel
+        .as_ref()
+        .is_some_and(crate::kernel::CancelToken::requires_work_polls);
+    let kept = own_value && k.memoize_curve_caches && !counted;
+    let key = (uv_box.map(f64::to_bits), side_number(side));
+    let memo = surface.continuity_memo().collapsed_sides();
+    if kept {
+        if let Some(known) = memo.get(&key) {
+            return Ok(Some(known));
+        }
+    }
+    // (a test that failed is no answer: it is not kept)
+    let Some(found) = ignored(collapsed_on_side(k, net, uv_box, side))? else {
+        return Ok(Some(false));
+    };
+    if kept {
+        memo.put(key, found.is_some());
+    }
+    Ok(Some(found.is_some()))
+}
+
+/// The number of `side` in a [`CollapsedSideKey`](crate::surface::surface::p6::CollapsedSideKey).
+const fn side_number(side: crate::offset::construction::sheets::PoleSide) -> u8 {
+    use crate::offset::construction::sheets::PoleSide;
+    match side {
+        PoleSide::U0 => 0,
+        PoleSide::U1 => 1,
+        PoleSide::V0 => 2,
+        PoleSide::V1 => 3,
+    }
 }
 
 impl PoleLimit {
@@ -8475,6 +8512,59 @@ mod tests {
                     "u={u}: O_v {o_v:?}"
                 );
             }
+        }
+    }
+
+    /// solidcraft#41299: whether a side of the base's net is one point is asked once and kept on
+    /// the base: a dome with its pole on each of its four sides answers the same, bit for bit, as
+    /// with the memo off, first and again. An exact copy shares the answers; a clone and an edited
+    /// surface start with none, and neither the memo turned off nor a counted budget keeps any.
+    #[test]
+    fn a_collapsed_side_is_asked_once_and_answers_the_same() {
+        use crate::offset::construction::sheets::PoleSide;
+        let on = Kernel::default();
+        let off = Kernel {
+            memoize_curve_caches: false,
+            ..Kernel::default()
+        };
+        let mut counted = Kernel::default();
+        counted.set_cancel_token(crate::kernel::CancelToken::after_polls(u64::MAX));
+        let sides = [PoleSide::U0, PoleSide::U1, PoleSide::V0, PoleSide::V1];
+        let made = [
+            dome_13610,
+            dome_13610_reversed,
+            dome_13610_transposed,
+            dome_13610_transposed_reversed,
+        ];
+        for (dome, pole) in made.into_iter().zip(sides) {
+            let (plain, counting, mut kept) = (dome(), dome(), dome());
+            for (i, j) in (0..5).flat_map(|i| (0..5).map(move |j| (i, j))) {
+                let uv = Point2::new(f64::from(i) / 4.0, f64::from(j) / 4.0);
+                let bits = |s: &OffsetSurface, k: &Kernel| {
+                    let rows = s.evaluate(k, uv, 1, 1, flags(true, true)).unwrap();
+                    let bits = |p: &Vec3| [p.x, p.y, p.z].map(f64::to_bits);
+                    rows.iter().flatten().map(bits).collect::<Vec<_>>()
+                };
+                let want = bits(&plain, &off);
+                assert_eq!(bits(&kept, &on), want, "{pole:?} at {uv:?}");
+                assert_eq!(bits(&kept, &on), want, "{pole:?} at {uv:?}, again");
+                assert_eq!(bits(&counting, &counted), want, "{pole:?} at {uv:?}");
+            }
+            let answers = |s: &Surface| !s.continuity_memo().collapsed_sides().is_empty();
+            assert!(!answers(plain.base_surface()) && !answers(counting.base_surface()));
+            let base = kept.base_surface();
+            assert!(answers(base), "{pole:?}");
+            let domain = base.natural_uv_domain_with_nurb(&on).unwrap();
+            for side in sides {
+                let is_pole = net_collapses(&on, base, &domain, side).unwrap();
+                assert_eq!(is_pole, Some(side == pole), "{pole:?}, {side:?}");
+                let again = net_collapses(&on, base, &domain, side).unwrap();
+                assert_eq!(again, is_pole, "{pole:?}, {side:?} again");
+            }
+            assert!(answers(&base.clone_for_evaluation().unwrap()));
+            assert!(!answers(&base.clone()));
+            let _ = kept.base_surface_mut().kind_mut();
+            assert!(!answers(kept.base_surface()));
         }
     }
 
