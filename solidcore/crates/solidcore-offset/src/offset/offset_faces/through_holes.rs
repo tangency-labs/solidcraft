@@ -1156,14 +1156,16 @@ impl Drill {
     /// the hole's or the boss's own is not left as a face.
     fn cut(&self, k: &mut Kernel, b: &mut Brep, past: f64, tol: f64) -> Result<bool> {
         let [mut from, mut to] = [self.reach[0] - past, self.reach[1] + past];
-        let mut open = vec![from, to];
+        let open = match &self.end {
+            None => vec![from, to],
+            Some(end) if end.low => vec![to],
+            Some(_) => vec![from],
+        };
         if let Some(end) = &self.end {
             if end.low {
                 from = end.at;
-                open.remove(0);
             } else {
                 to = end.at;
-                open.truncate(1);
             }
         }
         let Some(frame) = self.cylinder.frame_at(from) else {
