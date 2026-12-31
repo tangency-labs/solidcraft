@@ -75,7 +75,7 @@ fn has_the_angle(s: &Session, name: &str, body: &str, pull: Vec3, degrees: f64) 
         let angles: Vec<f64> = (faces.iter())
             .filter_map(|&(face, _)| {
                 let foot = body.point_lies_on_face(face, p, 1e-3).unwrap()?;
-                Some(body.face_normal_at(face, foot).unwrap()?.dot(pull).clamp(-1.0, 1.0).asin().to_degrees())
+                Some(body.face_normal_at(face, foot).unwrap()?.dot(pull).clamp(-1.0, 1.0).det_asin().to_degrees())
             })
             .collect();
         assert!(angles.iter().any(|a| (a - degrees).abs() < 0.01), "{p:?}: {angles:?}, not {degrees}");
@@ -303,7 +303,7 @@ fn the_curve_is_the_border_draft_analysis_shows() {
     let angle_at = |p: Vec3| {
         let (_, face) = body.nearest_face(p).unwrap();
         let foot = body.point_lies_on_face(face, p, 1.0).unwrap().unwrap();
-        body.face_normal_at(face, foot).unwrap().map(|n| n.dot(along).clamp(-1.0, 1.0).asin().to_degrees())
+        body.face_normal_at(face, foot).unwrap().map(|n| n.dot(along).clamp(-1.0, 1.0).det_asin().to_degrees())
     };
     let mut crossed = 0;
     for (p, t) in curves_of(&s, "Lines", 24).into_iter().flatten().flatten() {
