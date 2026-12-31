@@ -7419,6 +7419,79 @@ fn offset_a_spline_revolved_past_a_quarter_turn() {
     }
 }
 
+/// #14377: the walls of a slot swept with a twist, offset by Offset Face. A flat side of the slot
+/// and its round end run smoothly into each other, so there was no crossing to tell how far each
+/// must be continued, and every distance was refused. The space between a wall and its offset holds
+/// area * d + (mean curvature's integral) * d^2 + a term in d^3, so out by d and in by d together
+/// change the volume by twice area * d; the middle term is pi * d^2 a millimetre of height, and
+/// the twist adds under a hundredth of it. With the ends picked too, the part is d longer at each.
+#[test]
+fn offset_the_smooth_walls_of_a_twisted_slot() {
+    let (half, r, height) = (6.0, 3.0, 40.0);
+    let at = |x: f64, y: f64| Vec2::new(x, y);
+    let outer = Loop2 {
+        segs: vec![
+            Seg2::Line { a: at(-half, -r), b: at(half, -r) },
+            Seg2::Arc { center: at(half, 0.0), radius: r, start: -PI / 2.0, sweep: PI },
+            Seg2::Line { a: at(half, r), b: at(-half, r) },
+            Seg2::Arc { center: at(-half, 0.0), radius: r, start: PI / 2.0, sweep: PI },
+        ],
+    };
+    let path = [PathSeg::Line { a: Vec3::ZERO, b: Vec3::new(0.0, 0.0, height) }];
+    let twist = SweepOptions { twist: PI / 6.0, ..SweepOptions::default() };
+    let slot = sweep_with(&Plane::XY, &Region2 { outer, holes: vec![] }, &path, &twist).unwrap();
+    let before = measure(&slot).unwrap();
+    let ends = 2.0 * (4.0 * half * r + PI * r * r);
+    let all: Vec<usize> = (0..slot.face_count()).collect();
+    let walls: Vec<usize> = all.iter().copied().filter(|&f| slot.planar_face(f).is_none()).collect();
+    let moved = |faces: &[usize], d: f64| {
+        let made = crate::offset_faces_numbered(&slot, faces, d).unwrap_or_else(|e| panic!("{faces:?} by {d}: {e}")).unwrap();
+        let m = measure(&made).unwrap();
+        assert_eq!((m.faces, m.edges, m.vertices), (6, 12, 8), "{faces:?} by {d}");
+        (made, m)
+    };
+    let d = 0.5;
+    // Each face of the moved part names the face it was, and lies where that face was moved to: a
+    // point in the middle of the old face is its own distance from the new one, and from no other.
+    let middle: Vec<[f64; 3]> = all
+        .iter()
+        .map(|&f| {
+            let (_, c) = slot.face_centroid(f).unwrap().unwrap();
+            slot.closest_to_point(&[f], &[], [c.x, c.y, c.z]).unwrap().unwrap().to
+        })
+        .collect();
+    let follows = |made: &Body, faces: &[usize], d: f64| {
+        let mut seen: Vec<usize> = Vec::new();
+        for (i, face) in made.history().unwrap().faces.iter().enumerate() {
+            let [crate::history::FaceOrigin::Face { operand: 0, face: old }] = face.origins[..] else { panic!("{:?}", face.origins) };
+            let near = made.closest_to_point(&all, &[], middle[old]).unwrap().unwrap();
+            let far = if faces.contains(&old) { d.abs() } else { 0.0 };
+            assert!((near.distance - far).abs() < 1e-6, "{faces:?} by {d}: face {i} from {old}, {}", near.distance);
+            let own = made.closest_to_point(&[i], &[], middle[old]).unwrap().unwrap();
+            assert!((own.distance - far).abs() < 1e-6, "{faces:?} by {d}: face {i} isn't face {old}, {}", own.distance);
+            seen.push(old);
+        }
+        seen.sort_unstable();
+        assert_eq!(seen, all, "{faces:?} by {d}: each face comes from its own");
+    };
+    let (out, wide) = moved(&walls, d);
+    let (inward, slim) = moved(&walls, -d);
+    let twice = (wide.volume - slim.volume) / (2.0 * d * (before.area - ends));
+    assert!((twice - 1.0).abs() < 1e-4, "{twice}");
+    let bend = (wide.volume + slim.volume - 2.0 * before.volume) / (2.0 * PI * d * d * height);
+    assert!((1.0..1.01).contains(&bend), "{bend}");
+    follows(&out, &walls, d);
+    follows(&inward, &walls, -d);
+    // A cut can leave edges in pieces (by -0.1 already where the walls alone are picked), which are
+    // joined again: `moved` counts the 12.
+    follows(&moved(&walls, -0.1).0, &walls, -0.1);
+    for d in [d, -d, -0.1] {
+        let (made, on_all) = moved(&all, d);
+        assert!((on_all.bbox.max.z - (height + d)).abs() < 1e-6 && (on_all.bbox.min.z + d).abs() < 1e-6, "{:?}", on_all.bbox);
+        follows(&made, &all, d);
+    }
+}
+
 /// #28776: a Bézier turned from a smooth pole on the axis (its first leg square to the axis, the
 /// end on it), offset by Offset Surface. The offset of the B-spline was called collapsed at the
 /// pole and the face left out, an empty body. The face offsets as a surface of revolution, its
