@@ -1,7 +1,7 @@
 //! Where a measured value stands on the model (#44972): the points a view needs to draw it, from
 //! the exact shape it was measured on. The view only chooses line widths and where the label goes.
 
-use cad_geom::reading_marks::{self, AngleSide, ArcMark, Slope};
+use cad_geom::reading_marks::{self, AngleSide, ArcMark, RimArc, Slope};
 use cad_geom::round_reach::Round;
 use solidcraft_doc::{ModelBody, ModelState};
 use solidcraft_kernel::FaceSurface;
@@ -142,13 +142,9 @@ fn sweep(st: &ModelState, sel: &Sel, item: &Item) -> Option<(ArcMark, f64)> {
     let (center, axis, start, angle) = match (&item.exact, sel) {
         (Some(Exact::Arc { center, axis, start, angle, .. }), _) => (*center, *axis, *center + *start, *angle),
         (Some(Exact::Faces { body, faces }), Sel::Face { point, .. }) => {
-            // A round wall turns as far as the arcs that end it: the one nearest the pick.
-            let b = &st.body(body)?.body;
-            let arcs =
-                faces.iter().flat_map(|&face| solidcraft_kernel::face_edge_indices(b, face)).filter_map(|e| solidcraft_kernel::edge_circle(b, e));
-            let same = arcs.filter(|c| (c.radius - radius).abs() <= 1e-6 * (1.0 + radius) && (c.angle - angle).abs() <= ARC_OF_WALL);
-            let arc = same.min_by(|a, b| a.center.dist(*point).total_cmp(&b.center.dist(*point)))?;
-            (arc.center, arc.axis.vec(), arc.start, arc.angle)
+            // A round wall turns as far as the rims that end it: the one nearest the pick.
+            let (_, arcs) = rim_arcs(st.body(body)?, faces);
+            return Some((reading_marks::wall_sweep(&arcs, radius, (angle, ARC_OF_WALL), *point)?, radius));
         }
         (Some(Exact::Edges { body, edges }), _) => {
             let arc = edges.first().and_then(|&edge| solidcraft_kernel::edge_circle(&st.body(body)?.body, edge));
@@ -187,19 +183,26 @@ fn length(st: &ModelState, item: &Item) -> Option<MeasureDrawing> {
     Some(MeasureDrawing::Edges { at, lines: vec![points.clone()] })
 }
 
+/// The arcs among the edges of `faces`, each with its edge, once.
+fn rim_arcs(body: &ModelBody, faces: &[usize]) -> (Vec<usize>, Vec<RimArc>) {
+    let mut edges: Vec<usize> = faces.iter().flat_map(|&face| solidcraft_kernel::face_edge_indices(&body.body, face)).collect();
+    edges.sort_unstable();
+    edges.dedup();
+    let arc = |edge: usize| {
+        let arc = solidcraft_kernel::edge_circle(&body.body, edge)?;
+        Some((edge, RimArc { centre: arc.center, axis: arc.axis.vec(), start: arc.start, angle: arc.angle }))
+    };
+    edges.into_iter().filter_map(arc).unzip()
+}
+
 /// The circumference of a round wall: its rim nearest the pick, or the circle through the pick on
 /// a whole wall that has none.
 fn round_the_wall(body: &ModelBody, faces: &[usize], item: &Item, point: Vec3) -> Option<MeasureDrawing> {
     let Shape::Round { center, axis, radius, lo, hi, .. } = item.shape else { return None };
-    let near = 1e-6 * (1.0 + radius);
-    let of_wall = |edge: usize| Some((edge, solidcraft_kernel::edge_circle(&body.body, edge)?));
-    let circles = faces.iter().flat_map(|&face| solidcraft_kernel::face_edge_indices(&body.body, face)).filter_map(of_wall);
-    let circles: Vec<_> = circles.filter(|(_, c)| (c.radius - radius).abs() <= near).collect();
-    if let Some((_, rim)) = circles.iter().min_by(|a, b| a.1.center.dist(point).total_cmp(&b.1.center.dist(point))) {
-        let mut edges: Vec<usize> = circles.iter().filter(|(_, c)| c.center.dist(rim.center) <= near).map(|(edge, _)| *edge).collect();
-        edges.sort_unstable();
-        edges.dedup();
-        return lit_edges(body, &edges);
+    let (edges, arcs) = rim_arcs(body, faces);
+    let rim: Vec<usize> = reading_marks::nearest_rim(&arcs, radius, point).into_iter().filter_map(|i| edges.get(i).copied()).collect();
+    if !rim.is_empty() {
+        return lit_edges(body, &rim);
     }
     let [far, at] = reading_marks::across_round(&Round { center, axis: axis.vec(), radius, lo, hi }, Some(point)).filter(|_| item.shape.full())?;
     let mark = reading_marks::sweep_mark(far.lerp(at, 0.5), axis.vec(), at, std::f64::consts::TAU)?;

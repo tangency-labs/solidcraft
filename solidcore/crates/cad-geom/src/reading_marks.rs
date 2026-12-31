@@ -1,5 +1,6 @@
 //! Where a measured value is drawn on the model: a diameter or a radius of something round
-//! ([`across_round`], [`tube_centre`]), the arc of an angle ([`angle_mark`], [`sweep_mark`]) and,
+//! ([`across_round`], [`tube_centre`]), the arc of an angle ([`angle_mark`], [`sweep_mark`]) or of
+//! a round wall ([`wall_sweep`]) and,
 //! on the screen, a dimension line beside an edge ([`beside_line`]) and the label past the end of
 //! a line ([`label_past`]).
 //!
@@ -15,6 +16,9 @@ use crate::vec_geom::{EPS, Vec2Geom, Vec3Geom};
 /// How far (mm) two lines may pass each other and still meet, for lines up to a metre away; more
 /// in proportion farther out.
 const MEETS: f64 = 1e-6;
+
+/// How far (mm, for a unit radius) arcs of one rim may be off each other.
+const RIM_SLACK: f64 = 1e-6;
 
 /// How far (radians) a pair of directions may be from the measured angle and still show it.
 const SAME_ANGLE: f64 = 1e-6;
@@ -135,6 +139,115 @@ pub fn sweep_mark(centre: Vec3, axis: Vec3, start: Vec3, angle: f64) -> Option<A
         across: axis.cross(from),
         angle,
     })
+}
+
+/// One arc of the rims that end a round wall.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RimArc {
+    /// The centre of its circle.
+    pub centre: Vec3,
+    /// The unit axis it turns about.
+    pub axis: Vec3,
+    /// Where it begins.
+    pub start: Vec3,
+    /// How far it turns (radians).
+    pub angle: f64,
+}
+
+impl RimArc {
+    fn end(&self) -> Option<Vec3> {
+        let mark = sweep_mark(self.centre, self.axis, self.start, self.angle)?;
+        Some(mark.at(1.0, self.centre.dist(self.start)))
+    }
+
+    /// The same arc turning about `axis`, from its other end where it turned the other way.
+    fn about(self, axis: Vec3) -> Option<RimArc> {
+        if self.axis.dot(axis) >= 0.0 {
+            return Some(self);
+        }
+        Some(RimArc {
+            start: self.end()?,
+            axis: -self.axis,
+            ..self
+        })
+    }
+}
+
+/// The arcs of radius `radius` on the circle whose centre is nearest `near`, by their place in
+/// `arcs`: one rim of a round wall, however many edges it is cut into.
+#[must_use]
+pub fn nearest_rim(arcs: &[RimArc], radius: f64, near: Vec3) -> Vec<usize> {
+    let slack = RIM_SLACK * (1.0 + radius);
+    let of_wall = || {
+        let arcs = arcs.iter().enumerate();
+        arcs.filter(|(_, arc)| (arc.centre.dist(arc.start) - radius).abs() <= slack)
+    };
+    let nearest = of_wall()
+        .min_by(|(_, a), (_, b)| a.centre.dist(near).total_cmp(&b.centre.dist(near)))
+        .map(|(_, arc)| arc.centre);
+    let Some(centre) = nearest else {
+        return Vec::new();
+    };
+    of_wall()
+        .filter(|(_, arc)| arc.centre.dist(centre) <= slack)
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// The arc a round wall of radius `radius` turns through, on its rim nearest `near` that turns
+/// `angle` in all, to within `slack` radians. The rim may be cut into arcs that follow one
+/// another.
+#[must_use]
+pub fn wall_sweep(
+    arcs: &[RimArc],
+    radius: f64,
+    (angle, slack): (f64, f64),
+    near: Vec3,
+) -> Option<ArcMark> {
+    let mut left = arcs.to_vec();
+    // Each turn takes one rim out, so this ends.
+    while !left.is_empty() {
+        let rim = nearest_rim(&left, radius, near);
+        if rim.is_empty() {
+            return None;
+        }
+        let pieces: Vec<RimArc> = rim.iter().filter_map(|i| left.get(*i).copied()).collect();
+        if let Some(whole) =
+            joined_arc(&pieces, radius).filter(|arc| (arc.angle - angle).abs() <= slack)
+        {
+            return sweep_mark(whole.centre, whole.axis, whole.start, whole.angle);
+        }
+        // Not the whole of it, such as a rim with a notch: one piece may still turn as far.
+        if let Some(arc) = pieces.iter().find(|arc| (arc.angle - angle).abs() <= slack) {
+            return sweep_mark(arc.centre, arc.axis, arc.start, arc.angle);
+        }
+        let mut i = 0;
+        left.retain(|_| {
+            i += 1;
+            !rim.contains(&(i - 1))
+        });
+    }
+    None
+}
+
+/// Arcs of one circle that follow one another, as one arc. `None` where there is a gap.
+fn joined_arc(arcs: &[RimArc], radius: f64) -> Option<RimArc> {
+    let slack = RIM_SLACK * (1.0 + radius);
+    let axis = arcs.first()?.axis;
+    let mut left = arcs
+        .iter()
+        .map(|arc| arc.about(axis))
+        .collect::<Option<Vec<_>>>()?;
+    let ends = left.iter().map(RimArc::end).collect::<Option<Vec<_>>>()?;
+    let follows = |arc: &RimArc| ends.iter().any(|end| end.dist(arc.start) <= slack);
+    let first = left.iter().position(|arc| !follows(arc)).unwrap_or(0);
+    let mut whole = left.swap_remove(first);
+    while !left.is_empty() {
+        let end = whole.end()?;
+        let next = left.iter().position(|arc| arc.start.dist(end) <= slack)?;
+        whole.angle += left.swap_remove(next).angle;
+    }
+    Some(whole)
 }
 
 /// What one side of a measured angle is, by its unit direction.
@@ -634,5 +747,55 @@ mod tests {
             label_past(Vec2::new(0.0, 0.0), Vec2::new(-40.0, 40.0), half, 6.0),
             Vec2::new(-76.0, 56.0)
         );
+    }
+
+    /// A 270° wall of radius 5 about z, both rims cut into 90° and 180°, one piece the other way.
+    #[test]
+    fn a_wall_turns_as_far_as_the_pieces_of_its_rim_together() {
+        use std::f64::consts::{FRAC_PI_2, PI};
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let up = |h: f64| Vec3::new(0.0, 0.0, h);
+        let rim = |h: f64| {
+            let quarter = RimArc {
+                centre: up(h),
+                axis: z,
+                start: Vec3::new(5.0, 0.0, h),
+                angle: FRAC_PI_2,
+            };
+            let half = RimArc {
+                centre: up(h),
+                axis: -z,
+                start: Vec3::new(0.0, -5.0, h),
+                angle: PI,
+            };
+            [half, quarter]
+        };
+        let hole = RimArc {
+            centre: up(9.0),
+            axis: z,
+            start: Vec3::new(1.0, 0.0, 9.0),
+            angle: 1.5 * PI,
+        };
+        let arcs = [rim(0.0).as_slice(), &rim(10.0), &[hole]].concat();
+        assert_eq!(nearest_rim(&arcs, 5.0, up(9.0)), [2, 3]);
+        let mark = wall_sweep(&arcs, 5.0, (1.5 * PI, 1e-3), up(9.0)).unwrap();
+        let ends = [mark.at(0.0, 5.0), mark.at(1.0, 5.0)];
+        let wanted = [Vec3::new(5.0, 0.0, 10.0), Vec3::new(0.0, -5.0, 10.0)];
+        let joins = |[a, b]: [Vec3; 2]| a.dist(ends[0]) < 1e-9 && b.dist(ends[1]) < 1e-9;
+        assert!(joins(wanted) || joins([wanted[1], wanted[0]]), "{ends:?}");
+        assert!(
+            mark.at(0.5, 5.0)
+                .dist(Vec3::new(-5.0 * 0.5_f64.sqrt(), 5.0 * 0.5_f64.sqrt(), 10.0))
+                < 1e-9
+        );
+        // A piece left out: the other rim, which is whole.
+        let mark = wall_sweep(&arcs[..3], 5.0, (1.5 * PI, 1e-3), up(9.0)).unwrap();
+        assert!(mark.centre.dist(up(0.0)) < 1e-12, "{mark:?}");
+        assert!(wall_sweep(&arcs, 5.0, (1.0, 1e-3), up(9.0)).is_none());
+        assert!(
+            wall_sweep(&arcs[2..4], 5.0, (PI, 1e-3), up(9.0)).is_some(),
+            "one piece alone"
+        );
+        assert!(wall_sweep(&[], 5.0, (1.0, 1e-3), up(9.0)).is_none());
     }
 }

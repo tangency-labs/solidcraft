@@ -2400,6 +2400,28 @@ fn a_part_walls_sweep_is_drawn_on_the_arc_that_ends_it() {
     }
 }
 
+/// Three quarters of a disc with a block across the rim at both ends: every rim is in pieces.
+#[test]
+fn a_part_walls_sweep_is_drawn_where_its_rims_are_cut_into_pieces() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 10, "body_name": "Disc"}));
+    run(&mut s, "solid.box", json!({"corner": [0, -20, -1], "length": 20, "width": 20, "height": 12, "operation": "cut"}));
+    for z in [-2, 10] {
+        run(&mut s, "solid.box", json!({"corner": [-15, 3, z], "length": 10, "width": 2, "height": 2, "operation": "join"}));
+    }
+    let body = s.model.state().bodies[0].name.clone();
+    for (z, level) in [(9.0, 10.0), (1.0, 0.0)] {
+        let st = s.model.state();
+        let index = solidcraft_doc::appearance::face_index_at(st.body(&body).unwrap(), Vec3::new(0.0, 10.0, z)).unwrap();
+        let wall = json!({"type": "face", "body": body, "index": index, "point": [0.0, 10.0, z]});
+        let made = run(&mut s, "inspect.measure", json!({"items": [wall]}));
+        assert!((made["items"][0]["angle_deg"].as_f64().unwrap() - 270.0).abs() < 0.1, "{made}");
+        let MeasureDrawing::Arc { mark, radius: Some(radius), .. } = drawing(&s, &[&wall], Reading::Angle) else { panic!("an arc") };
+        assert!(near(mark.centre, [0.0, 0.0, level]) && (mark.angle - 1.5 * PI).abs() < 1e-9, "{mark:?}");
+        assert!(joins(mark.at(0.0, radius), mark.at(1.0, radius), [10.0, 0.0, level], [0.0, -10.0, level]), "{mark:?}");
+    }
+}
+
 #[test]
 fn an_angle_stands_where_the_two_picks_meet_or_at_the_first() {
     let mut s = Session::default();
