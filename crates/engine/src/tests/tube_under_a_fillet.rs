@@ -2367,3 +2367,175 @@ fn a_foot_round_beside_a_slot_with_split_wall_stops_at_the_slot_or_refuses() {
         }
     }
 }
+
+/// An opening in the floor beside the wall of [`step`], seen from above: it starts `near` off
+/// the wall and ends `far` off it, `wide[0]` wide and from `widens` off the wall on `wide[1]` wide, its
+/// outer corners rounded `round`. For each mm up its sides along the wall stand `out[0]` further out,
+/// and those across from the wall `out[1]`.
+struct Opening {
+    near: f64,
+    far: f64,
+    wide: [f64; 2],
+    widens: f64,
+    round: f64,
+    out: [f64; 2],
+}
+
+impl Opening {
+    /// Its area nearer to the wall than `to`, with its sides carried on up to `z` over the floor.
+    fn within(&self, to: f64, z: f64) -> f64 {
+        let (aside, back) = (self.out[0] * z, self.out[1] * z);
+        // (the wall beside it stays whole; no round corner gets that far here)
+        let near = (self.near - back).max(0.0);
+        let widens = (self.widens - back).clamp(near, self.far + back);
+        let to = to.clamp(near, self.far + back);
+        let sides = (self.wide[0] + 2.0 * aside) * (to.min(widens) - near) + (self.wide[1] + 2.0 * aside) * (to - widens).max(0.0);
+        // what each of the two round corners by the wall leaves of its square, up to `to`
+        let r = if self.round > 0.0 { self.round + aside } else { 0.0 };
+        let left = (r - (to - near)).max(0.0);
+        let corner =
+            if r > 0.0 { r * (r - left) - 0.5 * (r * r * (0.5 * PI - (left / r).det_asin()) - left * (r * r - left * left).sqrt()) } else { 0.0 };
+        sides - 2.0 * corner
+    }
+
+    /// What it leaves open of a round of `size` at the wall's foot, or of a `chamfer`: its area within
+    /// the blend's reach at each height, summed over the angle the round's arc turns through.
+    fn leaves_open(&self, size: f64, chamfer: bool) -> f64 {
+        let strips = 20_000_u32;
+        (0..strips)
+            .map(|i| {
+                let share = (f64::from(i) + 0.5) / f64::from(strips);
+                let (z, reach, up) = if chamfer {
+                    (size * share, size * (1.0 - share), size)
+                } else {
+                    let (sin, cos) = (0.5 * PI * share).det_sin_cos();
+                    (size * (1.0 - cos), size * (1.0 - sin), size * sin * 0.5 * PI)
+                };
+                self.within(reach, z) * up / f64::from(strips)
+            })
+            .sum()
+    }
+}
+
+/// A floor 30 deep and 10 thick with a wall 12 high and 10 thick on it, 40 long.
+fn step(s: &mut Session) {
+    run(s, "solid.box", json!({"corner": [0, -30, 0], "length": 40, "width": 30, "height": 10, "body_name": "P"}));
+    run(s, "solid.box", json!({"corner": [0, -10, 10], "length": 40, "width": 10, "height": 12, "operation": "join"}));
+}
+
+/// The part of [`step`] with the pocket `outline` cut `deep` into the floor, its walls drafted `taper` degrees. `outline`: its corners, each
+/// rounded `round`.
+fn stepped_over(outline: &[[f64; 2]], round: f64, deep: f64, taper: f64) -> Session {
+    let mut s = Session::default();
+    step(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "S"}));
+    if round > 0.0 {
+        let n = outline.len();
+        let towards = |a: [f64; 2], b: [f64; 2]| {
+            let (x, y) = (b[0] - a[0], b[1] - a[1]);
+            let long = (x * x + y * y).sqrt();
+            [round * x / long, round * y / long]
+        };
+        let corner = |i: usize| {
+            let at = outline[i % n];
+            let (back, on) = (towards(at, outline[(i + n - 1) % n]), towards(at, outline[(i + 1) % n]));
+            let mid = 1.0 - 0.5_f64.sqrt();
+            let point = |a: f64, b: f64| [at[0] + a * back[0] + b * on[0], at[1] + a * back[1] + b * on[1]];
+            [point(1.0, 0.0), point(mid, mid), point(0.0, 1.0)]
+        };
+        for i in 0..n {
+            let [start, through, end] = corner(i);
+            run(&mut s, "sketch.arc.three_point", json!({"start": start, "through": through, "end": end}));
+            run(&mut s, "sketch.line", json!({"points": [end, corner(i + 1)[0]]}));
+        }
+    } else {
+        run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+    }
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "operation": "cut", "distance": -deep, "taper": taper}));
+    s
+}
+
+/// A Fillet or a Chamfer at a step's foot over an opening in the floor whose walls lean: the opening goes
+/// on up through it with its walls at their lean, whatever its shape (#44952). It came out with the
+/// walls carried on upright, and so with the wrong volume, without a message.
+///
+/// By hand: the part before the blend, plus the blend's section times 40, less what the opening leaves
+/// open of it ([`Opening::leaves_open`]). The opening is no new face, and the blend is one.
+#[test]
+fn a_foot_blend_over_an_opening_of_any_shape_ends_on_its_leaning_walls() {
+    let lean = |taper: f64| -(taper.to_radians().det_tan());
+    let bent = [[14.0, -20.0], [24.0, -20.0], [24.0, -15.0], [18.0, -15.0], [18.0, -11.0], [14.0, -11.0]];
+    let square = [[14.0, -20.0], [24.0, -20.0], [24.0, -11.0], [14.0, -11.0]];
+    let under = [[14.0, -14.0], [24.0, -14.0], [24.0, -11.0], [14.0, -11.0]];
+    let narrow = [[8.31, -20.36], [14.14, -20.36], [14.14, -11.18], [8.31, -11.18]];
+    let shape =
+        |near: f64, far: f64, wide: [f64; 2], widens: f64, round: f64, taper: f64| Opening { near, far, wide, widens, round, out: [lean(taper); 2] };
+    let mut parts: Vec<(&str, Session, Opening, f64, &[bool])> = Vec::new();
+    // the slot of the issue, wholly under a fillet: only its sides along the wall lean
+    let mut slot = Session::default();
+    step(&mut slot);
+    run(&mut slot, "sketch.create", json!({"plane": {"origin": [0, -11, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "S"}));
+    run(&mut slot, "sketch.line", json!({"points": [[16, 6], [22, 6], [23, 10], [15, 10]], "closed": true}));
+    run(&mut slot, "solid.extrude", json!({"sketch": "S", "distance": 2, "operation": "cut"}));
+    parts.push((
+        "a slot under the blend",
+        slot,
+        Opening { near: 1.0, far: 3.0, wide: [8.0; 2], widens: 1.0, round: 0.0, out: [0.25, 0.0] },
+        5.0,
+        &[false],
+    ));
+    parts.push(("a pocket under the blend", stepped_over(&under, 0.0, 4.0, -10.0), shape(1.0, 4.0, [10.0; 2], 1.0, 0.0, -10.0), 5.0, &[false]));
+    for (what, deep, taper) in [("a bent pocket", 2.0, -10.0), ("a deep bent pocket", 6.0, -10.0), ("a bent pocket, its walls leaning in", 6.0, 5.0)]
+    {
+        parts.push((what, stepped_over(&bent, 0.0, deep, taper), shape(1.0, 10.0, [4.0, 10.0], 5.0, 0.0, taper), 5.0, &[false, true]));
+    }
+    for (what, deep, taper) in [("round corners", 3.0, -10.0), ("round corners, the walls leaning in", 6.0, 8.0)] {
+        parts.push((what, stepped_over(&square, 1.5, deep, taper), shape(1.0, 10.0, [10.0; 2], 1.0, 1.5, taper), 5.0, &[false, true]));
+    }
+    parts.push((
+        "a pocket shallower than the blend",
+        stepped_over(&narrow, 0.0, 4.83, -12.0),
+        shape(1.18, 10.36, [5.83; 2], 1.18, 0.0, -12.0),
+        6.0,
+        &[false, true],
+    ));
+    let faces = |s: &mut Session| run(s, "inspect.measure", json!({}))["bodies"][0]["faces"].as_u64().unwrap();
+    let mut wrong = Vec::new();
+    for (what, mut s, opening, size, chamfers) in parts {
+        let (before, had) = (volume(&mut s), faces(&mut s));
+        for &chamfer in chamfers {
+            let (command, blend, section) = if chamfer {
+                ("solid.chamfer", json!({"edges": [[3, -10, 10]], "distance": size}), 0.5 * size * size)
+            } else {
+                ("solid.fillet", json!({"edges": [[3, -10, 10]], "radius": size}), size * size * (1.0 - PI / 4.0))
+            };
+            run(&mut s, command, blend);
+            let want = before + 40.0 * section - opening.leaves_open(size, chamfer);
+            let (got, now) = (volume(&mut s), faces(&mut s));
+            if (got - want).abs() > 1e-5 || now != had + 1 {
+                wrong.push(format!("{what}, {command}: {got} mm³ against {want}, {now} faces from {had}"));
+            }
+            run(&mut s, "edit.undo", json!({}));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Over a pocket with straight walls and a chamfer round its mouth the blend stays open straight up
+/// from the mouth, as over a countersink (#40756): it is the chamfer that leans there, not the walls.
+#[test]
+fn a_foot_blend_over_a_pocket_with_a_chamfered_mouth_is_open_straight_over_it() {
+    let bent = [[15.0, -19.0], [23.0, -19.0], [23.0, -16.0], [17.0, -16.0], [17.0, -12.0], [15.0, -12.0]];
+    let mut s = stepped_over(&bent, 0.0, 6.0, 0.0);
+    run(
+        &mut s,
+        "solid.chamfer",
+        json!({"edges": [[19, -19, 10], [23, -17, 10], [20, -16, 10], [17, -14, 10], [16, -12, 10], [15, -14, 10]], "distance": 1}),
+    );
+    let before = volume(&mut s);
+    let mouth = Opening { near: 1.0, far: 10.0, wide: [4.0, 10.0], widens: 5.0, round: 0.0, out: [0.0; 2] };
+    run(&mut s, "solid.fillet", json!({"edges": [[3, -10, 10]], "radius": 5}));
+    let want = before + 1000.0 * (1.0 - PI / 4.0) - mouth.leaves_open(5.0, false);
+    let got = volume(&mut s);
+    assert!((got - want).abs() < 1e-5, "{got} against {want}");
+}
