@@ -2262,6 +2262,29 @@ fn free_move_takes_the_frames_align_takes() {
     }
 }
 
+/// A face of the part that moves is read where the steps made so far show it. The part is a 20 mm
+/// cube, raised by 20 mm, so its bottom face shows at z = 20, where its top face was before
+/// (#39314).
+#[test]
+fn free_move_reads_a_face_where_the_steps_made_so_far_show_it() {
+    use coordinates::*;
+    let (mut h, part) = part_harness();
+    open_on_occurrence(&mut h.app, vec![part], false);
+    let mut d = h.app.dialog.take().unwrap();
+    let Kind::Move { z, .. } = &mut d.kind else { panic!() };
+    *z = "20 mm".into();
+    switch_type(&h.app, &mut d, ROTATE);
+    switch_type(&h.app, &mut d, FREE);
+    assert!(chain(&d).is_some());
+    set(&mut h.app, &mut d, REFERENCE, CUSTOM);
+    let mut bottom = crate::dialogs::face_sel(&h.app.session, Vec3::new(10., 10., 0.)).unwrap();
+    let Sel::Face { point, .. } = &mut bottom else { panic!() };
+    point.z += 20.;
+    let m = picked_frame(&h.app, &d, &bottom).unwrap();
+    near(apply_point(&m, Vec3::ZERO), Vec3::new(10., 10., 20.));
+    near(apply_vector(&m, Vec3::Z), -Vec3::Z);
+}
+
 /// With Free Move's Reference active, a click on a component's row and on a named joint origin's
 /// picks it there and leaves what moves alone (#39314).
 #[test]

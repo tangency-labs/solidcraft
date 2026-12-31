@@ -74,7 +74,14 @@ pub(super) fn picked_frame(app: &SolveApp, d: &Dialog, pick: &Sel) -> Option<Mat
     // A reference on the moving part follows completed steps, including when
     // the Browser names its origin or a nested placement instead of a body.
     let carried = chain(d).filter(|_| goes_along(app, d, pick));
-    let shared = || crate::pick_frame::world(app, &input("Pivot"), pick);
+    // A picked place already includes the earlier steps (from_shown has removed
+    // the active move only), and the model does not. Undo them to read the model.
+    let modelled = |point: Vec3| match carried {
+        Some(c) => Some(Vec3::from(affine::apply_point(&mat_inverse(&c)?, point.into()))),
+        None => Some(point),
+    };
+    let read = |pick: &Sel| crate::pick_frame::world(app, &input("Pivot"), pick);
+    let shared = || read(pick);
     let frame = match pick {
         Sel::Body { .. } => object_frame(app, pick)?,
         Sel::Occurrence { .. } | Sel::JointOrigin { .. } => shared()?,
@@ -96,12 +103,7 @@ pub(super) fn picked_frame(app: &SolveApp, d: &Dialog, pick: &Sel) -> Option<Mat
                 joints::frame_of(circle.center, circle.axis.vec(), Some(Vec3::X))?
             } else {
                 let line = edge.edge_line(*index)?;
-                // from_shown has removed the active move. Undo earlier steps
-                // only for the endpoint comparison against the exact edge.
-                let hit = match carried {
-                    Some(c) => Vec3::from(affine::apply_point(&mat_inverse(&c)?, (*point).into())),
-                    None => *point,
-                };
+                let hit = modelled(*point)?;
                 // A straight analytic edge is exactly one segment. Choose the
                 // end zones here, leaving projection and interpolation to cad-geom.
                 let segment = [line.start, line.end];
@@ -116,8 +118,8 @@ pub(super) fn picked_frame(app: &SolveApp, d: &Dialog, pick: &Sel) -> Option<Mat
                 joints::frame_of(origin, line.direction, Some(Vec3::X))?
             }
         }
-        Sel::Face { .. } => {
-            let [_, _, [x, y, z, _], [ox, oy, oz, _]] = shared()?;
+        Sel::Face { body, index, point } => {
+            let [_, _, [x, y, z, _], [ox, oy, oz, _]] = read(&Sel::Face { body: body.clone(), index: *index, point: modelled(*point)? })?;
             joints::frame_of(Vec3::new(ox, oy, oz), Vec3::new(x, y, z), Some(Vec3::X))?
         }
         Sel::Vertex { point, .. } => {
