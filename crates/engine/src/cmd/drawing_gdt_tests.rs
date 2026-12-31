@@ -1524,8 +1524,9 @@ fn annotation_check_coverage_lists_the_rules_of_surface_textures() {
     let second = run(&mut s, "annotation.texture.add", again);
     let report = run(&mut s, "annotation.check", json!({"coverage": true}))["coverage"].clone();
     let rows = |texture: &Value| -> Vec<(String, Value)> {
+        let id = texture["id"].to_string();
         let rows = report["rows"].as_array().unwrap().iter();
-        let own = rows.filter(|r| r["key"]["kind"] == "texture" && r["key"]["id"] == texture["id"].to_string());
+        let own = rows.filter(|r| r["key"]["kind"] == "texture" && r["key"]["id"] == id);
         own.map(|r| (r["key"]["rule"].as_str().unwrap().to_owned(), r["outcome"].clone())).collect()
     };
     for (texture, conflict) in [(&first, json!("evaluated")), (&second, json!({"finding": "conflicting_texture"}))] {
