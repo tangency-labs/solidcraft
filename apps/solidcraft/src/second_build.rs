@@ -112,9 +112,12 @@ mod tests {
 
     use serde_json::json;
     use solidcraft_engine::Session;
-    use solidcraft_engine::kernel::api::HeldKernel;
+    use solidcraft_engine::io::limits::{self, FileLimits};
+    use solidcraft_engine::io::vfs::{self, NetworkPolicy};
+    use solidcraft_engine::kernel::api::{BackendError, BackendId, HeldBody, HeldKernel, Primitive};
     use solidcraft_engine::kernel::held_kernel::with_for_designs;
     use solidcraft_engine::kernel_trial_apart::build_designs_apart;
+    use solidcraft_engine::sketch::limits::{self as sketch_limits, DEFAULT_POINTS};
     use solidcraft_kernel_probe::{ProbeKernel, WaitingKernel};
 
     use super::*;
@@ -126,6 +129,31 @@ mod tests {
     fn ready() {
         solidcraft_engine_app::install();
         solidcraft_engine::io::set_evaluation_source("second build test");
+    }
+
+    /// A sketch limit, a file limit and a network place as a person may set them.
+    fn set_by_the_person() -> (usize, FileLimits, NetworkPolicy) {
+        let files = FileLimits { design: FileLimits::DEFAULT.design * 2, ..FileLimits::DEFAULT };
+        (DEFAULT_POINTS + 1000, files, NetworkPolicy { allow_all: false, hosts: vec!["second-build-test".into()] })
+    }
+
+    /// The probe, which makes nothing unless the program is set as [`set_by_the_person`] says.
+    #[derive(Debug)]
+    struct AsSet;
+
+    impl HeldKernel for AsSet {
+        fn backend(&self) -> BackendId {
+            ProbeKernel.backend()
+        }
+
+        fn version(&self) -> Option<String> {
+            ProbeKernel.version()
+        }
+
+        fn primitive(&self, p: &Primitive) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+            let set = (sketch_limits::max_points(), limits::preferred(), vfs::network_policy());
+            if set == set_by_the_person() { ProbeKernel.primitive(p) } else { Some(Err(BackendError::Failed(format!("set otherwise: {set:?}")))) }
+        }
     }
 
     /// The process, started by the test below.
@@ -141,7 +169,11 @@ mod tests {
         ready();
         // Held here, the kernel never goes on.
         let (_go, waiting) = WaitingKernel::new();
-        let kernel: Arc<dyn HeldKernel> = if how == "wait" { waiting } else { Arc::new(ProbeKernel) };
+        let kernel: Arc<dyn HeldKernel> = match how.as_str() {
+            "wait" => waiting,
+            "as set" => Arc::new(AsSet),
+            _ => Arc::new(ProbeKernel),
+        };
         std::process::exit(i32::from(!with_for_designs(kernel, answered)));
     }
 
@@ -184,7 +216,7 @@ mod tests {
     }
 
     /// A design is built in the process and comes back with its bodies. One that crashes leaves the design
-    /// as it is and the program running. A build the window lets go ends its process at once, and so does
+    /// as it is and the program running. What the person set for the program holds there too. A build the window lets go ends its process at once, and so does
     /// an input that closes, as it does when the app is killed.
     #[test]
     fn a_second_build_runs_in_a_process_that_ends_with_the_window() {
@@ -226,6 +258,15 @@ mod tests {
         };
         let (mut s, _) = begun("build");
         assert_eq!(taken_up(&mut s, "it is built"), (Some("probe"), 2, 2));
+        let (points, files, network) = set_by_the_person();
+        sketch_limits::set_max_points(points).unwrap();
+        limits::set_preferred(files).unwrap();
+        vfs::set_network_policy(network);
+        let (mut s, _) = begun("as set");
+        assert_eq!(taken_up(&mut s, "it is built"), (Some("probe"), 2, 2), "{:?}", s.doc.runs_on);
+        sketch_limits::set_max_points(DEFAULT_POINTS).unwrap();
+        limits::set_preferred(FileLimits::DEFAULT).unwrap();
+        vfs::set_network_policy(NetworkPolicy::default());
         let (mut s, _) = begun("crash");
         assert_eq!(taken_up(&mut s, "the crash is seen"), (Some("solidcore"), 2, 0));
 

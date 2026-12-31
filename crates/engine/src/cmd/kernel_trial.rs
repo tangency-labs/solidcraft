@@ -191,12 +191,16 @@ impl Build {
 }
 
 /// Whether twice what another build of `model` takes at its most fits into the `free` memory; not where
-/// nobody knows how much is free. Measured on eight designs, a build took at most what the program takes
-/// by itself, and [`TIMES_THE_BODIES`] what the bodies of all its steps do.
-fn room_for(model: &Model, free: Option<u64>) -> bool {
+/// nobody knows how much is free. Measured on eight designs with solidcore's bodies, a build took at most
+/// what the program takes by itself, and [`TIMES_THE_BODIES`] what the bodies of all its steps do. The design
+/// itself, `given` bytes as it is handed over, is held as that message, as the design and in the answer, by
+/// both processes.
+fn room_for(model: &Model, given: usize, free: Option<u64>) -> bool {
     const THE_PROGRAM: u64 = 256 << 20;
     const TIMES_THE_BODIES: u64 = 7;
-    let takes = (model.bodies_bytes() as u64).saturating_mul(TIMES_THE_BODIES).saturating_add(THE_PROGRAM);
+    const TIMES_THE_DESIGN: u64 = 6;
+    let bodies = (model.bodies_bytes() as u64).saturating_mul(TIMES_THE_BODIES);
+    let takes = (given as u64).saturating_mul(TIMES_THE_DESIGN).saturating_add(bodies).saturating_add(THE_PROGRAM);
     free.is_some_and(|free| free >= takes.saturating_mul(2))
 }
 
@@ -241,10 +245,7 @@ fn outcome_of(
     if let Some(instead) = asked.known() {
         return Some(Outcome::Stays(RunsOn::solidcore_instead(instead)));
     }
-    if !room_for(here, free) {
-        return Some(Outcome::NoRoom);
-    }
-    let answer = apart::built(start, kernel, of, here, validation, watched);
+    let answer = apart::built(start, kernel, of, here, validation, |given| room_for(here, given, free), watched);
     if watched.is_cancelled() {
         return None;
     }
@@ -254,6 +255,7 @@ fn outcome_of(
             log::warn!("the design's build on {} beside the window gave no answer: {why}", kernel.name());
             None
         }
+        Ok(Answer::NoRoom) => Some(Outcome::NoRoom),
         Ok(Answer::Cant(steps)) => {
             let instead = InsteadOf { kernel: kernel.name(), version: kernel.version(), known: false, steps, bodies: Vec::new() };
             Some(Outcome::Stays(RunsOn::solidcore_instead(instead)))
