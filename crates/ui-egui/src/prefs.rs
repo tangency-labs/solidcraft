@@ -19,11 +19,167 @@ use solidcraft_viewport::Camera;
 /// The key the apps keep the preferences under in eframe's storage.
 pub const STORAGE_KEY: &str = "solidcraft.prefs";
 
+/// Keys inside `preferences` that hold personal libraries merged entry-by-entry across
+/// concurrent writes from two tabs (#33554).
+pub const PERSONAL_LIBRARY_KEYS: &[&str] = &["hole_presets", "personal_sheet_rules", "thread_sizes"];
+
+/// Most entries kept when merging a personal library array across concurrent writes.
+pub const MAX_MERGED_LIBRARY_ENTRIES: usize = 64;
+
+/// Whether `key` is a retired legacy panel field read only for migration.
+pub(crate) fn is_legacy_panel_field(key: &str) -> bool {
+    LEGACY_PANEL_FIELDS.contains(&key)
+}
+
+/// Merge concurrent saves of the stored preferences JSON (#33554): `base` is what this tab last
+/// loaded or wrote, `ours` is what this tab wants to write, and `stored` is what is currently in
+/// storage (possibly written by another tab before its `storage` event arrived). Returns `ours`
+/// unchanged when `stored` is absent, matches `base`, or cannot be parsed as a JSON object.
+pub fn merge_concurrent_prefs(base: Option<&str>, ours: &str, stored: Option<&str>) -> String {
+    merge_concurrent_prefs_counted(base, ours, stored).0
+}
+
+/// Like [`merge_concurrent_prefs`], and also returns how many personal-library entries were
+/// omitted because a merged library hit [`MAX_MERGED_LIBRARY_ENTRIES`].
+pub fn merge_concurrent_prefs_counted(base: Option<&str>, ours: &str, stored: Option<&str>) -> (String, usize) {
+    let Some(stored) = stored else { return (ours.to_owned(), 0) };
+    if base == Some(stored) {
+        return (ours.to_owned(), 0);
+    }
+    let (Ok(Value::Object(ours_obj)), Ok(Value::Object(stored_obj))) = (serde_json::from_str::<Value>(ours), serde_json::from_str::<Value>(stored))
+    else {
+        return (ours.to_owned(), 0);
+    };
+    let base_obj = base.and_then(|s| serde_json::from_str::<Value>(s).ok()).and_then(|v| v.as_object().cloned());
+    let (merged, dropped) = merge_object(base_obj.as_ref(), &ours_obj, &stored_obj, true);
+    (Value::Object(merged).to_string(), dropped)
+}
+
+fn merge_object(
+    base: Option<&serde_json::Map<String, Value>>,
+    ours: &serde_json::Map<String, Value>,
+    stored: &serde_json::Map<String, Value>,
+    top_level: bool,
+) -> (serde_json::Map<String, Value>, usize) {
+    let mut keys: Vec<String> = Vec::new();
+    for map in [base, Some(stored), Some(ours)].into_iter().flatten() {
+        for k in map.keys() {
+            if !keys.contains(k) {
+                keys.push(k.clone());
+            }
+        }
+    }
+    let mut out = serde_json::Map::new();
+    let mut dropped = 0usize;
+    for k in keys {
+        let bv = base.and_then(|m| m.get(&k));
+        let ov = ours.get(&k);
+        let sv = stored.get(&k);
+        let chosen = if top_level && k == "preferences" {
+            match (ov.and_then(Value::as_object), sv.and_then(Value::as_object)) {
+                (Some(oo), Some(so)) => {
+                    let (inner, inner_dropped) = merge_object(bv.and_then(Value::as_object), oo, so, false);
+                    dropped += inner_dropped;
+                    Some(Value::Object(inner))
+                }
+                _ => pick_value(bv, ov, sv),
+            }
+        } else if !top_level && PERSONAL_LIBRARY_KEYS.contains(&k.as_str()) {
+            match (ov.and_then(Value::as_array), sv.and_then(Value::as_array)) {
+                (Some(oa), Some(sa)) => {
+                    let (rows, row_dropped) = merge_library_array(bv.and_then(Value::as_array), oa, sa);
+                    dropped += row_dropped;
+                    Some(Value::Array(rows))
+                }
+                _ => pick_value(bv, ov, sv),
+            }
+        } else {
+            pick_value(bv, ov, sv)
+        };
+        if let Some(v) = chosen {
+            out.insert(k, v);
+        }
+    }
+    (out, dropped)
+}
+
+fn pick_value(base: Option<&Value>, ours: Option<&Value>, stored: Option<&Value>) -> Option<Value> {
+    match base {
+        // Without a common base, keep what storage has for keys this tab doesn't have, else ours.
+        None => ours.or(stored).cloned(),
+        Some(_) if ours == base => stored.cloned(),
+        Some(_) => ours.cloned(),
+    }
+}
+
+fn entry_key(v: &Value) -> Option<String> {
+    v.get("name").and_then(Value::as_str).map(|s| s.to_lowercase())
+}
+
+fn merge_library_array(base: Option<&Vec<Value>>, ours: &[Value], stored: &[Value]) -> (Vec<Value>, usize) {
+    let to_map = |rows: &[Value]| -> (Vec<String>, BTreeMap<String, Value>) {
+        let mut order = Vec::new();
+        let mut map = BTreeMap::new();
+        for row in rows {
+            if let Some(k) = entry_key(row)
+                && !map.contains_key(&k)
+            {
+                order.push(k.clone());
+                map.insert(k, row.clone());
+            }
+        }
+        (order, map)
+    };
+    let (_, base_map) = base.map_or_else(|| (Vec::new(), BTreeMap::new()), |b| to_map(b));
+    let (stored_order, stored_map) = to_map(stored);
+    let (ours_order, ours_map) = to_map(ours);
+    let mut keys = Vec::new();
+    for k in ours_order.into_iter().chain(stored_order) {
+        if !keys.contains(&k) {
+            keys.push(k);
+        }
+    }
+    let mut out = Vec::new();
+    let mut dropped = 0usize;
+    for k in keys {
+        let bv = base_map.get(&k);
+        let ov = ours_map.get(&k);
+        let sv = stored_map.get(&k);
+        let chosen = match (ov, sv) {
+            (Some(o), Some(s)) => {
+                if bv == Some(o) {
+                    Some(s.clone())
+                } else {
+                    Some(o.clone())
+                }
+            }
+            (Some(o), None) => {
+                // Respect the other tab's deletion when we didn't touch this entry.
+                if bv.is_some() && bv == Some(o) { None } else { Some(o.clone()) }
+            }
+            (None, Some(s)) => {
+                // Respect our deletion when the other tab didn't touch this entry.
+                if bv.is_some() && bv == Some(s) { None } else { Some(s.clone()) }
+            }
+            (None, None) => None,
+        };
+        if let Some(row) = chosen {
+            if out.len() < MAX_MERGED_LIBRARY_ENTRIES {
+                out.push(row);
+            } else {
+                dropped += 1;
+            }
+        }
+    }
+    (out, dropped)
+}
+
 /// The stored preferences.
 pub fn stored(get: impl Fn(&str) -> Option<String>) -> Option<String> {
     get(STORAGE_KEY)
 }
 
+pub(crate) mod axis_orbit;
 #[cfg(test)]
 #[path = "prefs_button_job_lists_tests.rs"]
 mod button_job_lists_tests;
@@ -31,6 +187,9 @@ mod design;
 #[macro_use]
 mod fields;
 pub(crate) mod figures;
+#[cfg(test)]
+#[path = "file_status_tests.rs"]
+mod file_status_tests;
 mod general;
 mod graphics;
 #[cfg(test)]
@@ -375,6 +534,50 @@ impl NavigatorPosition {
     }
 }
 
+/// How large the view navigator is drawn (#38988).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NavigatorSize {
+    Small,
+    /// The size it always had. Also what a value this version doesn't know reads as (`lenient`).
+    #[default]
+    Normal,
+    Large,
+    ExtraLarge,
+}
+
+impl NavigatorSize {
+    pub const ALL: [Self; 4] = [Self::Small, Self::Normal, Self::Large, Self::ExtraLarge];
+
+    /// Times the Normal size.
+    pub fn scale(self) -> f32 {
+        match self {
+            Self::Small => 0.8,
+            Self::Normal => 1.0,
+            Self::Large => 1.5,
+            Self::ExtraLarge => 2.0,
+        }
+    }
+
+    /// The size to try where this one has no room: the next smaller one, down to Normal.
+    pub fn smaller(self) -> Option<Self> {
+        match self {
+            Self::ExtraLarge => Some(Self::Large),
+            Self::Large => Some(Self::Normal),
+            Self::Normal | Self::Small => None,
+        }
+    }
+
+    pub fn label_id(self) -> &'static str {
+        match self {
+            Self::Small => "view_gizmo.size_small",
+            Self::Normal => "view_gizmo.size_normal",
+            Self::Large => "view_gizmo.size_large",
+            Self::ExtraLarge => "view_gizmo.size_extra_large",
+        }
+    }
+}
+
 /// How the History at the left lists sketches (Preferences: "Sketches", #6489). The timeline
 /// along the bottom always keeps the creation order.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -583,6 +786,8 @@ pub const DIMENSION_STEP_DEG: std::ops::RangeInclusive<f64> = 0.001..=180.0;
 
 /// How far a sketch dimension's text may be scaled (Preferences › Sketch › Dimension text size).
 pub const DIMENSION_TEXT_SCALE: std::ops::RangeInclusive<f32> = 0.5..=2.5;
+/// The `sketch_line_scale` values Preferences › Sketch offers and sketch curves honour (#12374).
+pub const SKETCH_LINE_SCALE: std::ops::RangeInclusive<f32> = 1.0..=3.0;
 
 /// The widths Preferences › Appearance offers for the edge under the pointer, in points (#22042).
 pub const HOVER_EDGE_WIDTH: std::ops::RangeInclusive<f32> = 1.0..=6.0;
@@ -674,6 +879,40 @@ fn same_orientation(a: Camera, b: Camera) -> bool {
     let near = 0.5_f64.to_radians().det_cos();
     let ((ar, au, ab), (br, bu, bb)) = (a.basis(), b.basis());
     ar.dot(br) > near && au.dot(bu) > near && ab.dot(bb) > near
+}
+
+/// The key held for fine steps in a value field (Preferences, Design: "Key for fine steps", #37117).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FineStepKey {
+    Shift,
+    Ctrl,
+    /// The default. A saved value this version doesn't know reads as this.
+    #[default]
+    #[serde(other)]
+    Alt,
+}
+
+impl FineStepKey {
+    pub const ALL: [Self; 3] = [Self::Alt, Self::Shift, Self::Ctrl];
+
+    /// The choice as `ui.prefs` and the saved preferences spell it.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Alt => "alt",
+            Self::Shift => "shift",
+            Self::Ctrl => "ctrl",
+        }
+    }
+
+    /// The key's name on this computer's keyboard. `Ctrl` is the Control key on a Mac too.
+    fn label(self) -> String {
+        match self {
+            Self::Alt => crate::ui_kit::chord_label("Alt"),
+            Self::Shift => crate::ui_kit::chord_label("Shift"),
+            Self::Ctrl => if cfg!(target_os = "macos") { "Control" } else { "Ctrl" }.to_owned(),
+        }
+    }
 }
 
 /// How the offer to stand a file up is made when its header names no program known to save Y up
@@ -1054,6 +1293,26 @@ pub fn dimension_text_scale(p: &Prefs) -> f32 {
     if accepted::dimension_text_scale(p) { p.dimension_text_scale } else { 1.0 }
 }
 
+/// The factor sketch curves are drawn thicker by: the preference, or 1 when a saved value is
+/// outside the accepted range (a hand edit).
+fn sketch_line_scale(p: &Prefs) -> f32 {
+    if accepted::sketch_line_scale(p) { p.sketch_line_scale } else { 1.0 }
+}
+
+/// How wide a sketch curve is drawn whose usual width is `usual`.
+pub fn sketch_line_width(p: &Prefs, usual: f32) -> f32 {
+    usual * sketch_line_scale(p)
+}
+
+/// How wide a highlight over a sketch curve is drawn whose usual width is `usual`: as much wider
+/// as the curve beneath it is, so the highlight always covers it.
+pub fn sketch_highlight_width(p: &Prefs, usual: f32) -> f32 {
+    usual + SKETCH_CURVE_WIDTH * (sketch_line_scale(p) - 1.0)
+}
+
+/// The usual width of a sketch's own solid curves, in points.
+pub const SKETCH_CURVE_WIDTH: f32 = 2.0;
+
 /// How wide the edge under the pointer is drawn: the preference, or 2 when a saved value is
 /// outside the accepted range (a hand edit).
 pub fn hover_edge_width(p: &Prefs) -> f32 {
@@ -1272,6 +1531,9 @@ pub struct PrefsWindow {
     /// The window itself: open, the page shown (an index into [`PAGES`]), the search, and
     /// everything as it was when the dialog opened (or at the last Apply), for Cancel.
     pub shell: prefs_window::State<Snapshot>,
+    /// Counts the times the window closed, so a file or folder picker's answer can tell whether
+    /// the settings session that asked for it is over ([`PrefsWindow::session`]).
+    closes: u64,
     /// The up axis preference the view follows now (applied when it changes, and at startup).
     applied_up: Option<String>,
     /// The Profile operations preference the profiler last followed: applied when it changes,
@@ -1322,6 +1584,14 @@ pub struct PrefsWindow {
     /// The worker listing GnuPG keys, while one runs.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) signing_keys_rx: Option<std::sync::mpsc::Receiver<Result<Vec<SigningKey>, SigningKeysError>>>,
+}
+
+impl PrefsWindow {
+    /// The settings session now open. A picker opened from Preferences keeps it, and changes
+    /// nothing once [`PrefsWindow::session`] differs: Cancel or OK ended that session.
+    pub(crate) fn session(&self) -> u64 {
+        self.closes
+    }
 }
 
 /// A GnuPG secret key offered for the signing-key preference.
@@ -1399,10 +1669,12 @@ fn follow_theme_file(app: &mut SolveApp, ctx: &egui::Context) {
         crate::theme_files::FollowChange::None => {}
         crate::theme_files::FollowChange::Loaded(name) => {
             if had_error {
-                app.set_status(format!("Theme file loaded again: {name}"), false);
+                app.set_localized_status(tr!(app, "prefs.theme_follow_loaded", name = &name), false);
             }
         }
-        crate::theme_files::FollowChange::Failed(e) => app.set_status(format!("Theme file not applied: {e} (the last good theme stays on)"), true),
+        crate::theme_files::FollowChange::Failed(e) => {
+            app.set_localized_status(tr!(app, "prefs.theme_follow_failed", error = &crate::i18n::tr_diagnostic(&e)), true)
+        }
     }
     if !path.is_empty() {
         ctx.request_repaint_after(std::time::Duration::from_secs_f64(crate::theme_files::FOLLOW_INTERVAL));
@@ -1583,8 +1855,16 @@ impl Snapshot {
         let thread_sizes = std::mem::take(&mut app.preferences.thread_sizes);
         // The Drawn name Add Drawing Revision remembers is written outside the dialog: Cancel keeps it.
         let revision_drawn_last = std::mem::take(&mut app.preferences.revision_drawn_last);
+        // The user's own finishes are edited in the Finish list, not this dialog.
+        let own_finishes = std::mem::take(&mut app.preferences.own_finishes);
         let library_favorites = std::mem::take(&mut app.preferences.library_favorites);
         let library_recent = std::mem::take(&mut app.preferences.library_recent);
+        // So are saved Hole presets and sheet rules (in their dialogs) and the Render library's
+        // favorites and recent items: Cancel keeps them.
+        let hole_presets = std::mem::take(&mut app.preferences.hole_presets);
+        let personal_sheet_rules = std::mem::take(&mut app.preferences.personal_sheet_rules);
+        let render_library_favorites = std::mem::take(&mut app.preferences.render_library_favorites);
+        let render_library_recent = std::mem::take(&mut app.preferences.render_library_recent);
         app.preferences = self.prefs;
         app.policy.chosen = self.policy_chosen;
         app.policy.untouched = self.policy_untouched;
@@ -1602,8 +1882,13 @@ impl Snapshot {
         app.preferences.my_library_folder = my_library_folder;
         app.preferences.thread_sizes = thread_sizes;
         app.preferences.revision_drawn_last = revision_drawn_last;
+        app.preferences.own_finishes = own_finishes;
         app.preferences.library_favorites = library_favorites;
         app.preferences.library_recent = library_recent;
+        app.preferences.hole_presets = hole_presets;
+        app.preferences.personal_sheet_rules = personal_sheet_rules;
+        app.preferences.render_library_favorites = render_library_favorites;
+        app.preferences.render_library_recent = render_library_recent;
         app.plugin_themes.signature = None;
         crate::plugins::sync_policy(app);
         self.panel_visibility.restore(app);
@@ -1699,8 +1984,13 @@ impl Snapshot {
             held.my_library_folder.clone_from(&app.preferences.my_library_folder);
             held.thread_sizes.clone_from(&app.preferences.thread_sizes);
             held.revision_drawn_last.clone_from(&app.preferences.revision_drawn_last);
+            held.own_finishes.clone_from(&app.preferences.own_finishes);
             held.library_favorites.clone_from(&app.preferences.library_favorites);
             held.library_recent.clone_from(&app.preferences.library_recent);
+            held.hole_presets.clone_from(&app.preferences.hole_presets);
+            held.personal_sheet_rules.clone_from(&app.preferences.personal_sheet_rules);
+            held.render_library_favorites.clone_from(&app.preferences.render_library_favorites);
+            held.render_library_recent.clone_from(&app.preferences.render_library_recent);
             held == app.preferences
         };
         same_prefs
@@ -1727,6 +2017,11 @@ impl Snapshot {
             && *favourites == app.sbox.pinned
             && *profile == app.settings_profiles.active
     }
+}
+
+/// Whether the Preferences dialog currently holds an open snapshot (unapplied edits may exist).
+pub fn dialog_open(app: &SolveApp) -> bool {
+    app.prefs_window.shell.snapshot().is_some()
 }
 
 /// Store a choice the Send to Slicer window remembers for its next Send (the slicer, its format,
@@ -1782,8 +2077,13 @@ pub(crate) fn held_overlay(app: &SolveApp) -> Option<serde_json::Map<String, ser
     prefs.my_library_folder.clone_from(&app.preferences.my_library_folder);
     prefs.thread_sizes.clone_from(&app.preferences.thread_sizes);
     prefs.revision_drawn_last.clone_from(&app.preferences.revision_drawn_last);
+    prefs.own_finishes.clone_from(&app.preferences.own_finishes);
     prefs.library_favorites.clone_from(&app.preferences.library_favorites);
     prefs.library_recent.clone_from(&app.preferences.library_recent);
+    prefs.hole_presets.clone_from(&app.preferences.hole_presets);
+    prefs.personal_sheet_rules.clone_from(&app.preferences.personal_sheet_rules);
+    prefs.render_library_favorites.clone_from(&app.preferences.render_library_favorites);
+    prefs.render_library_recent.clone_from(&app.preferences.render_library_recent);
     let mut shortcut_box = app.sbox.prefs();
     if let Some(o) = shortcut_box.as_object_mut() {
         o.insert("pinned".into(), serde_json::json!(s.favourites));
@@ -1831,8 +2131,12 @@ pub(crate) fn held_panel_layout(app: &SolveApp) -> Option<Option<serde_json::Val
 }
 
 fn theme_action(app: &mut SolveApp, ui: &mut egui::Ui, action: Option<&str>, action_theme: Option<String>) {
+    let session = app.prefs_window.session();
     match action {
-        Some("import") => app.pick_open_for(&["json"], |app, path| {
+        Some("import") => app.pick_open_for(&["json"], move |app, path| {
+            if app.prefs_window.session() != session {
+                return;
+            }
             let Some(path) = path else { return };
             // Through `vfs`, like every other import: in the web app a picked file is there.
             let text = solidcraft_engine::io::vfs::read_to_string(&path, crate::theme_files::MAX_BYTES).map_err(|e| e.to_string());
@@ -1857,7 +2161,7 @@ fn theme_action(app: &mut SolveApp, ui: &mut egui::Ui, action: Option<&str>, act
                 if let Some(path) = path
                     && let Err(e) = solidcraft_engine::io::vfs::write(&path, text.as_bytes())
                 {
-                    app.set_status(format!("Theme export: {e}"), true);
+                    app.set_localized_status(tr!(app, "prefs.theme_export_failed", error = &crate::i18n::tr_diagnostic(&e.to_string())), true);
                 }
             });
         }
@@ -1910,10 +2214,14 @@ fn follow_row(app: &mut SolveApp, ui: &mut egui::Ui) {
         stop_following(app);
     }
     if choose {
-        app.pick_open_for(&["json"], |app, path| {
+        let session = app.prefs_window.session();
+        app.pick_open_for(&["json"], move |app, path| {
+            if app.prefs_window.session() != session {
+                return;
+            }
             let Some(path) = path else { return };
             if let Err(e) = set_theme_follow(app, &serde_json::Value::String(path), FOLLOW_AVAILABLE) {
-                app.set_status(format!("Follow a theme file: {e}"), true);
+                app.set_localized_status(tr!(app, "prefs.theme_follow_refused", error = &crate::i18n::tr_diagnostic(&e)), true);
             }
         });
     }
@@ -1923,15 +2231,22 @@ fn follow_row(app: &mut SolveApp, ui: &mut egui::Ui) {
 /// search box. The choice applies at once, like the other preferences.
 fn ui_font_row(app: &mut SolveApp, ui: &mut egui::Ui) {
     let builtin = tr!("sketch_text.builtin_font", family = "IBM Plex Sans");
-    let current = if app.preferences.ui_font.trim().is_empty() { builtin.clone() } else { app.preferences.ui_font.clone() };
+    let current = if app.preferences.ui_font.trim().is_empty() {
+        builtin.clone()
+    } else {
+        crate::sketch_text::shown_family(&app.preferences.ui_font).to_owned()
+    };
     let families = crate::sketch_text::families(ui.ctx());
     let mut values = vec![(String::new(), builtin.clone(), "prefs:font_builtin".to_string())];
     if let Some(families) = &families {
-        values.extend(families.iter().map(|family| (family.clone(), family.clone(), format!("prefs:font:{family}"))));
+        values.extend(
+            families.iter().map(|family| (family.clone(), crate::sketch_text::shown_family(family).to_owned(), format!("prefs:font:{family}"))),
+        );
     }
     let options: Vec<_> = values.iter().map(|(value, label, handle)| ui_kit::SearchOption { value, label, handle: Some(handle) }).collect();
     let chosen = ui_kit::named_control(ui, app.tr_label("Interface font"), |ui| {
-        let mut preview = crate::font_preview::FontDropdownPreview::new(ui.ctx(), crate::font_preview::BuiltinFont::Interface);
+        let mut preview =
+            crate::font_preview::FontDropdownPreview::new(ui.ctx(), crate::font_preview::BuiltinFont::Interface, app.preferences.ui_font.trim());
         ui_kit::searchable_dropdown_with_painter(
             ui,
             "pref_ui_font",
@@ -1952,7 +2267,7 @@ fn ui_font_row(app: &mut SolveApp, ui: &mut egui::Ui) {
         if name.is_empty() || crate::fonts::ui_font(&name).is_some() {
             app.preferences.ui_font = name;
         } else {
-            app.set_status(format!("The font `{name}` could not be read"), true);
+            app.set_localized_status(tr!(app, "prefs.named_font_unreadable", name = &name), true);
         }
         app.prefs_window.font_filter.clear();
     }
@@ -2271,7 +2586,7 @@ pub(crate) fn apply_new_design_to_session(session: &mut solidcraft_engine::Sessi
 /// template for a drawing of a part or of an assembly, as the design is one
 /// ([`template::is_assembly`]), in the preferred projection and the interface font when that is a
 /// family (drawings name fonts by family, never a file), unless it names them. A template it names
-/// keeps its own projection and font.
+/// keeps its own projection and font. The language is not here: [`drawing_started_in_app`].
 pub fn new_drawing_params(app: &SolveApp, params: Value) -> Value {
     new_drawing_params_for(&app.session.doc, &app.preferences, params)
 }
@@ -2290,6 +2605,21 @@ pub(crate) fn new_drawing_params_for(doc: &solidcraft_engine::doc::Document, p: 
         if solidcraft_engine::sketch::check_family(font).is_ok() {
             given.entry("font").or_insert_with(|| json!(font));
         }
+    }
+    params
+}
+
+/// The `drawing.create` of a drawing the person starts in the app (the first-sheet page's cards,
+/// File › New Drawing): written in the app's language, unless it names a language or a template,
+/// which keeps its own (#19884), so its built-in words print as the app shows its own. A template file
+/// preferred for new drawings keeps its own language too: a company's German template makes German
+/// drawings whatever language the app is in; the built-in templates have none of their own. Only these:
+/// a script sent to the running app reaches [`new_drawing_params`] too, and makes the English
+/// drawing it makes from the command line.
+pub(crate) fn drawing_started_in_app(app: &SolveApp, mut params: Value) -> Value {
+    let own_language = !template::BUILT_INS.contains(&new_drawing_template(&app.session.doc, &app.preferences));
+    if let Some(given) = params.as_object_mut().filter(|given| !own_language && !given.contains_key("template")) {
+        given.entry("language").or_insert_with(|| json!(solidcraft_ui_text::effective_language(&app.preferences.language)));
     }
     params
 }
@@ -2702,6 +3032,10 @@ const WINDOWS_SMOOTH_WINDOW_DRAG_UNAVAILABLE: &str =
 /// - `forms_compact_editor`: Form mode has one layout, the shared environment card (owner, 2026-12-15).
 pub(crate) const RETIRED_PREFERENCES: &[&str] = &["cosmetic_threads", "forms_compact_editor"];
 
+/// Settings of parts of the window that are gone (the classic panels and the documents browser).
+/// An older version saved them; they are read past and not written back.
+pub(crate) const DROPPED_PREFERENCES: &[&str] = &["shared_panel_layout", "show_document_browser", "library_thumbnail_size"];
+
 fn refuse_unavailable_preferences(p: &serde_json::Value, available: bool) -> Result<(), String> {
     if !available && p.get("windows_smooth_window_drag").is_some() {
         return Err(WINDOWS_SMOOTH_WINDOW_DRAG_UNAVAILABLE.into());
@@ -2929,6 +3263,7 @@ impl prefs_window::Host for SolveApp {
         }
     }
     fn closed(&mut self) {
+        self.prefs_window.closes = self.prefs_window.closes.wrapping_add(1);
         self.prefs_window.plugin_limit_inputs = None;
         self.prefs_window.plugin_remove = None;
         self.prefs_window.panel_restore_details = false;
@@ -3017,6 +3352,7 @@ impl solidcraft_ui_kit::prefs_navigation_page::PrefsHost for SolveApp {
     }
     fn orbit_key_rows(&mut self, ui: &mut egui::Ui) {
         level_key::row(self, ui, &Tokens::get());
+        axis_orbit::row(self, ui);
     }
     fn platform_delivers(&self, option: solidcraft_ui_kit::prefs_navigation_page::PlatformOption) -> bool {
         use solidcraft_ui_kit::prefs_navigation_page::PlatformOption;
@@ -3716,7 +4052,12 @@ pub fn control(app: &mut SolveApp, p: &serde_json::Value) -> Result<serde_json::
         Ok(new) => (new, None),
         Err(whole) if whole_only => return Err(whole),
         Err(whole) => {
-            let Some((new, taken, refused)) = without_refused(&rest, prepare) else { return Err(whole) };
+            let Some((mut new, taken, refused)) = without_refused(&rest, prepare) else { return Err(whole) };
+            // A retry without the refused wheel field looks like a legacy step_values request.
+            // Keep the saved wheel choice when the original request explicitly addressed it.
+            if rest.contains_key("step_values_wheel") && !taken.contains_key("step_values_wheel") && taken.contains_key("step_values") {
+                new.step_values_wheel = staged.step_values_wheel;
+            }
             // Picking a theme has stopped the followed one above; a refused pick must not.
             let follows = app.prefs_window.follow.path(&app.preferences.theme_follow);
             if rest.contains_key("theme") && !taken.contains_key("theme") && follow.path(&staged.theme_follow) != follows {
@@ -3968,9 +4309,9 @@ fn import_theme_text(app: &mut SolveApp, text: Result<String, String>) {
     match text.and_then(|text| import_theme(app, &serde_json::Value::String(text))) {
         Ok(id) => {
             let name = crate::theme_files::find(&id, &app.preferences.custom_themes).map(|t| t.name.clone()).unwrap_or(id);
-            app.set_status(format!("Theme imported: {name}"), false);
+            app.set_localized_status(tr!(app, "prefs.theme_imported", name = &name), false);
         }
-        Err(e) => app.set_status(format!("Theme import: {e}"), true),
+        Err(e) => app.set_localized_status(tr!(app, "prefs.theme_import_failed", error = &crate::i18n::tr_diagnostic(&e)), true),
     }
 }
 
@@ -4669,6 +5010,7 @@ pub fn migrate(mut p: Prefs) -> Prefs {
         p.library_favorites = p.library_favorites.into_iter().filter(|id| Picks::keeps(id)).take(MAX_FAVORITES).collect();
         p.library_recent = p.library_recent.into_iter().filter(|id| Picks::keeps(id)).take(MAX_RECENT).collect();
     }
+    p.own_finishes = crate::finish_field::kept(p.own_finishes);
     if !p.joint_rotation_coarse.is_finite() || !(0.001..=180.0).contains(&p.joint_rotation_coarse) {
         p.joint_rotation_coarse = 10.0;
     }
@@ -4684,11 +5026,17 @@ pub fn migrate(mut p: Prefs) -> Prefs {
     if !HOME_FIT_SIZE.contains(&p.navigation.home_fit_size) {
         p.navigation.home_fit_size = Prefs::default().navigation.home_fit_size;
     }
+    if !accepted::drag_arrow_scale(&p) {
+        p.drag_arrow_scale = Prefs::default().drag_arrow_scale;
+    }
     if !accepted::constraint_glyph_scale(&p) {
         p.constraint_glyph_scale = Prefs::default().constraint_glyph_scale;
     }
     if !accepted::dimension_text_scale(&p) {
         p.dimension_text_scale = Prefs::default().dimension_text_scale;
+    }
+    if !accepted::sketch_line_scale(&p) {
+        p.sketch_line_scale = Prefs::default().sketch_line_scale;
     }
     if !accepted::hover_edge_width(&p) {
         p.hover_edge_width = Prefs::default().hover_edge_width;
@@ -4925,6 +5273,12 @@ pub fn lenient(saved: &serde_json::Value) -> Prefs {
     serde_json::from_value(cur).map(migrate).map(limit_disabled_plugins).map(limit_toolbar_tabs).unwrap_or_default()
 }
 
+impl Prefs {
+    pub(crate) fn wheel_steps_values(&self) -> bool {
+        self.step_values_wheel.unwrap_or(self.step_values)
+    }
+}
+
 /// Validate a proposed preference state without applying it or performing writes.
 fn prepare_preferences(
     app: &SolveApp,
@@ -4945,6 +5299,10 @@ fn prepare_preferences(
     // it can't read and cuts a long list, which is right for a file, but a request is refused instead.
     let mut asked_places = None;
     if let (Some(o), Some(src)) = (cur.as_object_mut(), p.as_object()) {
+        // Legacy requests set both inputs. An explicit wheel choice in the same request wins.
+        if src.contains_key("step_values") && !src.contains_key("step_values_wheel") && !app.policy.locks("step_values_wheel") {
+            o.insert("step_values_wheel".into(), serde_json::Value::Null);
+        }
         for (k, v) in src {
             if RETIRED_PREFERENCES.contains(&k.as_str()) {
                 continue;
@@ -5000,6 +5358,19 @@ fn prepare_preferences(
             }
         }
     }
+    if let Some(value) = p.get("own_finishes") {
+        use crate::finish_field::{MAX_OWN, MAX_OWN_CHARS, keeps};
+        let rows = value.as_array().filter(|rows| rows.len() <= MAX_OWN);
+        let rows = rows.ok_or_else(|| format!("`own_finishes` must be an array of at most {MAX_OWN} finishes"))?;
+        for (i, row) in rows.iter().enumerate() {
+            if !row.as_str().is_some_and(keeps) {
+                return Err(format!("`own_finishes[{i}]` must be one line of text, at most {MAX_OWN_CHARS} characters, with no space around it"));
+            }
+            if rows.iter().take(i).any(|before| before == row) {
+                return Err(format!("`own_finishes[{i}]` is in the list twice"));
+            }
+        }
+    }
     // Saved preferences read an unknown mode as the default; asked for here, it is an error.
     if let Some(v) = p.get("color_vision")
         && v.as_str().and_then(solidcraft_theme::ColorVision::from_id).is_none()
@@ -5018,6 +5389,11 @@ fn prepare_preferences(
     }
     if let Some(value) = p.get("navigation_bar") {
         crate::navigation_bar::validate(value)?;
+    }
+    if let Some(v) = p.get("fine_step_key")
+        && !FineStepKey::ALL.iter().any(|c| v.as_str() == Some(c.id()))
+    {
+        return Err("`fine_step_key` must be alt, shift or ctrl".into());
     }
     if let Some(v) = p.get("stand_up_unknown")
         && !StandUpUnknown::ALL.iter().any(|c| v.as_str() == Some(c.id()))
@@ -5103,11 +5479,17 @@ fn prepare_preferences(
     if !HOME_FIT_SIZE.contains(&new.navigation.home_fit_size) {
         return Err("`home_fit_size` must be 0.1…1".into());
     }
+    if !accepted::drag_arrow_scale(&new) {
+        return Err("`drag_arrow_scale` must be 1…2".into());
+    }
     if !accepted::constraint_glyph_scale(&new) {
         return Err("`constraint_glyph_scale` must be 1…3".into());
     }
     if !accepted::dimension_text_scale(&new) {
         return Err("`dimension_text_scale` must be 0.5…2.5".into());
+    }
+    if !accepted::sketch_line_scale(&new) {
+        return Err("`sketch_line_scale` must be 1…3".into());
     }
     if !accepted::hover_edge_width(&new) {
         return Err("`hover_edge_width` must be 1…6".into());
@@ -5675,8 +6057,8 @@ mod tests {
         crate::theme_files::add(&mut app.preferences.custom_themes, file).unwrap();
         let entries = theme_picker::entries(&app);
         let state = theme_picker::State { tone: Some(true), high: Some(false), imported: false, ..Default::default() };
-        assert_eq!((state.count(&entries, "tone", false), state.count(&entries, "tone", true)), (8, 15));
-        assert_eq!((state.count(&entries, "contrast", false), state.count(&entries, "contrast", true)), (15, 4));
+        assert_eq!((state.count(&entries, "tone", false), state.count(&entries, "tone", true)), (9, 16));
+        assert_eq!((state.count(&entries, "contrast", false), state.count(&entries, "contrast", true)), (16, 4));
         assert_eq!(state.count(&entries, "imported", true), 0);
         let state = theme_picker::State { high: Some(true), imported: true, ..state };
         assert_eq!(state.count(&entries, "tone", true), 1);
@@ -5780,6 +6162,8 @@ mod tests {
             ("cosmetic_threads", json!(true)),
             ("forms_compact_editor", json!(false)),
             ("forms_compact_editor", json!(true)),
+            ("press_pull_extrudes_faces", json!(false)),
+            ("press_pull_extrudes_faces", json!(true)),
         ] {
             let saved = json!({"length_decimals": 4, removed: value});
             let p = serde_json::from_value::<super::Prefs>(saved.clone()).unwrap();
@@ -5821,6 +6205,36 @@ mod tests {
         app.preferences.navigator_position = NavigatorPosition::BottomLeft;
         defaults(&mut app, PAGE_NAVIGATION);
         assert_eq!(app.preferences.navigator_position, NavigatorPosition::TopRight);
+    }
+
+    /// #38988: the navigator's size is Normal until its menu sets another one, is kept, and a
+    /// value this version doesn't know reads as Normal.
+    #[test]
+    fn navigator_size_defaults_persists_validates_and_resets() {
+        assert_eq!(Prefs::default().navigator_size, NavigatorSize::Normal);
+        assert_eq!(serde_json::from_value::<Prefs>(json!({})).unwrap().navigator_size, NavigatorSize::Normal);
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        for (id, value) in [
+            ("small", NavigatorSize::Small),
+            ("large", NavigatorSize::Large),
+            ("extra_large", NavigatorSize::ExtraLarge),
+            ("normal", NavigatorSize::Normal),
+        ] {
+            let reply = control(&mut app, &json!({"navigator_size": id})).unwrap();
+            assert_eq!(reply["navigator_size"], id);
+            assert_eq!(app.preferences.navigator_size, value);
+            let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+            restored.load_prefs(&app.prefs());
+            assert_eq!(restored.preferences.navigator_size, value);
+        }
+        for invalid in [json!("huge"), json!(1.5), json!(true)] {
+            assert!(control(&mut app, &json!({"navigator_size": invalid})).is_err());
+            assert_eq!(app.preferences.navigator_size, NavigatorSize::Normal);
+            assert_eq!(lenient(&json!({"navigator_size": invalid, "length_decimals": 4})).navigator_size, NavigatorSize::Normal);
+        }
+        app.preferences.navigator_size = NavigatorSize::Large;
+        defaults(&mut app, PAGE_NAVIGATION);
+        assert_eq!(app.preferences.navigator_size, NavigatorSize::Normal);
     }
 
     #[test]
@@ -6049,6 +6463,30 @@ mod tests {
         assert_eq!(held["preferences"]["revision_drawn_last"], json!("R. Brown"), "a save while it is open writes the name");
         h.call("ui.prefs", json!({"button": "cancel"}));
         assert_eq!(h.app.preferences.revision_drawn_last, "R. Brown");
+    }
+
+    /// Choices and saved lists that other windows write while Preferences is open are not its
+    /// edits: its Cancel keeps them.
+    #[test]
+    fn cancel_keeps_what_other_windows_remembered_while_preferences_is_open() {
+        use serde_json::json;
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.prefs", json!({"open": "Layout"}));
+        h.frames(2);
+        crate::parts_library::control(&mut h.app, &json!({"size": "large", "sort": "modified_descending"})).unwrap();
+        let folder = std::env::temp_dir();
+        crate::parts_library::set_folder(&mut h.app, &folder.to_string_lossy());
+        h.app.preferences.hole_presets = serde_json::from_value(json!([hole_preset_row("M6")])).unwrap();
+        h.app.preferences.render_library_recent.push_front(("appearance".into(), "steel".into()));
+        let stored = |p: &crate::prefs::Prefs| json!([p.library_sort, p.library_size, p.library_folder, p.hole_presets, p.render_library_recent]);
+        let chosen = stored(&h.app.preferences);
+        assert_ne!(chosen, stored(&crate::prefs::Prefs::default()));
+        let held = super::held_overlay(&h.app).expect("Preferences is open");
+        let saved: crate::prefs::Prefs = serde_json::from_value(held["preferences"].clone()).unwrap();
+        assert_eq!(stored(&saved), chosen, "a save while it is open writes them");
+        h.call("ui.prefs", json!({"button": "cancel"}));
+        assert!(!h.app.prefs_window.shell.open, "Cancel closed Preferences");
+        assert_eq!(stored(&h.app.preferences), chosen);
     }
 
     #[test]
@@ -8260,6 +8698,19 @@ mod tests {
         assert_eq!(h.app.preferences.mass_unit, "kg");
     }
 
+    #[test]
+    fn refusing_a_wheel_value_keeps_the_explicit_choice_when_arrows_change() {
+        let mut h = crate::scenario::Harness::new();
+        for wheel in [false, true] {
+            h.call("ui.prefs", json!({"step_values": wheel, "step_values_wheel": wheel}));
+            let out = h.call("ui.prefs", json!({"step_values": !wheel, "step_values_wheel": "invalid"}));
+            let error = out["error"].as_str().unwrap_or_default();
+            assert!(error.contains("step_values_wheel") && error.contains("other settings were applied"), "{out}");
+            assert_eq!(h.app.preferences.step_values, !wheel);
+            assert_eq!(h.app.preferences.step_values_wheel, Some(wheel));
+        }
+    }
+
     /// `ui.prefs` refuses a mass unit that isn't one and more decimals than a mass shows, and the
     /// Design page shows the most it accepts without changing it (#4866).
     #[test]
@@ -8495,10 +8946,13 @@ mod tests {
         let fields = [
             ("default_units", json!("ft"), PAGE_DESIGN),
             ("default_projection", json!("first"), PAGE_DESIGN),
+            ("warn_other_projection", json!(true), PAGE_DESIGN),
             ("length_decimals", json!(5), PAGE_DESIGN),
             ("angle_decimals", json!(4), PAGE_DESIGN),
             ("parameter_list_rows", json!(75), PAGE_DESIGN),
             ("step_values", json!(true), PAGE_DESIGN),
+            ("step_values_wheel", json!(true), PAGE_DESIGN),
+            ("fine_step_key", json!("shift"), PAGE_DESIGN),
             ("value_boxes_in_view", json!(false), PAGE_DESIGN),
             ("up_axis", json!("y"), PAGE_DESIGN),
             ("offer_stand_up", json!(false), PAGE_DESIGN),
@@ -8564,6 +9018,7 @@ mod tests {
             ("browser_eye_left", json!(true), PAGE_LAYOUT),
             ("browser_components_open", json!(true), PAGE_LAYOUT),
             ("browser_fold_other_components", json!(true), PAGE_LAYOUT),
+            ("browser_open_to_pick", json!(false), PAGE_LAYOUT),
             ("browser_rows_start_closed", json!(true), PAGE_LAYOUT),
             ("browser_hide_construction_folder", json!(true), PAGE_LAYOUT),
             ("browser_hide_features_folder", json!(true), PAGE_LAYOUT),
@@ -8590,6 +9045,7 @@ mod tests {
             ("joint_rotation_fine", json!(0.2), PAGE_TOOLS),
             ("drive_joints_ghost", json!(false), PAGE_TOOLS),
             ("measure_axis_distances", json!(false), PAGE_TOOLS),
+            ("drag_arrow_scale", json!(2.0), PAGE_TOOLS),
             ("network_locations", json!(true), PAGE_GENERAL),
             ("network_hosts", json!(["files.studio"]), PAGE_GENERAL),
             ("nav_bridge_enabled", json!(true), PAGE_MOUSE3D),
@@ -8608,6 +9064,7 @@ mod tests {
             ("sketch_conflict_colour", json!(false), PAGE_SKETCH),
             ("hide_constraint_glyphs_zoomed_out", json!(false), PAGE_SKETCH),
             ("constraint_glyph_scale", json!(2.0), PAGE_SKETCH),
+            ("sketch_line_scale", json!(2.0), PAGE_SKETCH),
             ("suppress_sketch_snap", json!(ModifierCombo::NONE), PAGE_SKETCH),
             ("sketch_state_icons", json!(false), PAGE_SKETCH),
             ("sketch_state_marks", json!(true), PAGE_SKETCH),
@@ -9131,6 +9588,28 @@ mod tests {
         super::set(&mut app, &json!({"length_decimals": 3})).unwrap();
     }
 
+    /// #36066: the user's own finishes are saved and read back in their order and survive every page
+    /// reset. An entry the list can't hold is dropped alone on load; `ui.prefs` refuses it instead.
+    #[test]
+    fn own_finishes_survive_a_save_page_resets_and_an_entry_that_does_not_read() {
+        use serde_json::json;
+        let p = super::lenient(&json!({"length_decimals": 4, "own_finishes": ["ZINGAGE", 5, "", "BRUT", "ZINGAGE", null]}));
+        assert_eq!(p.length_decimals, 4);
+        assert_eq!(p.own_finishes, ["ZINGAGE", "BRUT"]);
+
+        let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        super::set(&mut app, &json!({"own_finishes": ["ZINGAGE", "BRUT"]})).unwrap();
+        for bad in [json!("BRUT"), json!([5]), json!([" BRUT"]), json!(["BRUT", "BRUT"]), json!(vec!["x"; 65])] {
+            assert!(super::set(&mut app, &json!({"own_finishes": bad})).unwrap_err().contains("own_finishes"), "{bad}");
+        }
+        for page in 0..super::PAGES.len() {
+            super::reset_preferences(&mut app.preferences, page);
+        }
+        let mut other = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        other.load_prefs(&app.prefs());
+        assert_eq!(other.preferences.own_finishes, ["ZINGAGE", "BRUT"]);
+    }
+
     /// The starred and recent library entries are saved and read back and survive every page reset.
     /// A row that is no entry id (empty, no `/`, upper case, over 64 bytes a part, not a string) is
     /// dropped alone, and each list is cut at its cap on load; `ui.prefs` refuses such a list instead.
@@ -9202,6 +9681,61 @@ mod tests {
         assert_eq!(other.preferences.ui_font, family);
         super::defaults(&mut app, super::PAGE_APPEARANCE);
         assert_eq!(app.preferences.ui_font, "");
+    }
+
+    /// Unknown keys from a newer version survive `SolveApp::load_prefs` and save, and concurrent
+    /// web saves merge personal libraries entry-by-entry (#33554).
+    #[test]
+    fn unknown_keys_survive_load_and_save_and_concurrent_saves_merge_libraries() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        let mut loaded: Value = serde_json::from_str(&app.prefs()).unwrap();
+        loaded["future_top_level"] = json!({"keep": true});
+        loaded["preferences"]["future_library"] = json!([{"name": "Saved"}]);
+        app.load_prefs(&loaded.to_string());
+        let saved: Value = serde_json::from_str(&app.prefs()).unwrap();
+        assert_eq!(saved["future_top_level"], json!({"keep": true}));
+        assert_eq!(saved["preferences"]["future_library"], json!([{"name": "Saved"}]));
+        // Defaults reset leaves unknown keys intact.
+        super::defaults(&mut app, super::PAGE_GENERAL);
+        let after_defaults: Value = serde_json::from_str(&app.prefs()).unwrap();
+        assert_eq!(after_defaults["preferences"]["future_library"], json!([{"name": "Saved"}]));
+
+        // Two tabs start from `base`: tab A saves preset A, tab B saves preset B before receiving A.
+        let base = json!({"dark": true, "preferences": {"ui_scale": 1.0, "hole_presets": [{"name": "Keep", "v": 1}]}}).to_string();
+        let tab_a =
+            json!({"dark": true, "preferences": {"ui_scale": 1.0, "hole_presets": [{"name": "Keep", "v": 1}, {"name": "A", "v": 2}]}}).to_string();
+        let tab_b =
+            json!({"dark": false, "preferences": {"ui_scale": 1.0, "hole_presets": [{"name": "Keep", "v": 1}, {"name": "B", "v": 3}]}}).to_string();
+        let merged: Value = serde_json::from_str(&super::merge_concurrent_prefs(Some(&base), &tab_b, Some(&tab_a))).unwrap();
+        let names: Vec<&str> = merged["preferences"]["hole_presets"].as_array().unwrap().iter().filter_map(|v| v["name"].as_str()).collect();
+        assert_eq!(names, ["Keep", "B", "A"], "{merged}");
+        assert_eq!(merged["dark"], false, "tab B's scalar change is kept");
+
+        // Deleting a record in one tab respects the deletion unless the other tab replaced it.
+        let base2 = json!({"preferences": {"hole_presets": [{"name": "Old", "v": 1}, {"name": "Gone", "v": 1}]}}).to_string();
+        let stored2 = json!({"preferences": {"hole_presets": [{"name": "Old", "v": 2}]}}).to_string();
+        let ours2 =
+            json!({"preferences": {"hole_presets": [{"name": "Old", "v": 1}, {"name": "Gone", "v": 1}, {"name": "New", "v": 1}]}}).to_string();
+        let merged2: Value = serde_json::from_str(&super::merge_concurrent_prefs(Some(&base2), &ours2, Some(&stored2))).unwrap();
+        assert_eq!(
+            merged2["preferences"]["hole_presets"],
+            json!([{"name": "Old", "v": 2}, {"name": "New", "v": 1}]),
+            "respects other tab's deletion and edit while keeping our addition"
+        );
+        // Unknown keys remain present while Preferences holds an open snapshot (`held_overlay`).
+        control(&mut app, &json!({"open": "General"})).unwrap();
+        let while_open: Value = serde_json::from_str(&app.prefs()).unwrap();
+        assert_eq!(while_open["future_top_level"], json!({"keep": true}));
+        assert_eq!(while_open["preferences"]["future_library"], json!([{"name": "Saved"}]));
+        // Merging past MAX_MERGED_LIBRARY_ENTRIES reports how many entries were dropped.
+        let make = |range: std::ops::Range<usize>| {
+            let rows: Vec<Value> = range.map(|i| json!({"name": format!("P{i}")})).collect();
+            json!({"preferences": {"hole_presets": rows}}).to_string()
+        };
+        let (capped, dropped) = super::merge_concurrent_prefs_counted(Some(&make(0..0)), &make(0..60), Some(&make(60..67)));
+        let capped_v: Value = serde_json::from_str(&capped).unwrap();
+        assert_eq!(capped_v["preferences"]["hole_presets"].as_array().unwrap().len(), super::MAX_MERGED_LIBRARY_ENTRIES);
+        assert_eq!(dropped, 3);
     }
 
     /// The web app's open tabs share their settings (#8644): a running tab loads what another
@@ -13905,6 +14439,34 @@ mod tests {
         assert!(crate::scenario::rect_of("dialog:table:space_mouse_buttons:viewport").is_some());
     }
 
+    /// #38987: while the driver's profile turns axes off, a note above the axis table names the
+    /// motions to switch on there, whichever motions the rows read; with every axis on there is no note.
+    #[test]
+    fn mouse3d_axes_name_the_motions_the_drivers_profile_turns_off() {
+        use crate::space_mouse::DriverMapping;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.space_mouse.mapping = Some(DriverMapping::default());
+        h.call("ui.resize", json!({"width":1600,"height":4000}));
+        h.call("ui.prefs", json!({"language":"en","open":"3D mouse"}));
+        h.frames(4);
+        assert!(crate::scenario::rect_of("prefs:space_mouse_axes_off").is_none());
+
+        let mut mapping = DriverMapping::default();
+        mapping.axes[4].enabled = false;
+        mapping.axes[5].enabled = false;
+        h.app.space_mouse.mapping = Some(mapping);
+        // Rows 5 and 6 are off; row 6 reads the motion of row 1, and row 1 that of row 6.
+        h.app.preferences.space_mouse_axis_source = [5, 1, 2, 3, 4, 0];
+        h.frames(4);
+        let note = crate::scenario::rect_of("prefs:space_mouse_axes_off").expect("a note");
+        let table = crate::scenario::rect_of("dialog:table:space_mouse_axes:viewport").expect("the axis table");
+        assert!(note.bottom() <= table.top() + 1.0, "{note:?} is above {table:?}");
+        let nodes = &h.output.accesskit_update.as_ref().unwrap().nodes;
+        let texts: Vec<&str> = nodes.iter().filter_map(|(_, node)| node.value().or(node.label())).collect();
+        assert!(texts.iter().any(|text| text.contains("Rotation Y, Rotation Z.")), "{texts:?}");
+    }
+
     #[test]
     fn navigation_dropdown_escape_retains_live_edits_then_cancels_the_snapshot() {
         for theme in ["light", "dark"] {
@@ -14024,6 +14586,22 @@ mod tests {
         assert_eq!(shown, !cfg!(target_os = "macos"), "hidden on macOS only, in a desktop build");
         h.call("ui.prefs", json!({"button":"apply"}));
         assert!(!h.app.preferences.show_window_controls, "a hidden option keeps its value");
+    }
+
+    #[test]
+    fn freecad_edge_roll_is_independent_and_resets_with_navigation() {
+        let old: Prefs = serde_json::from_value(json!({"nav":"freecad","catia_edge_roll":true})).unwrap();
+        assert!(!old.navigation.freecad_edge_roll && old.navigation.catia_edge_roll);
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.prefs", json!({"open":"Navigation","nav":"freecad"}));
+        scroll_to_and_click(&mut h, "prefs:freecad_edge_roll");
+        assert!(h.app.preferences.navigation.freecad_edge_roll && !h.app.preferences.navigation.catia_edge_roll);
+        h.call("ui.prefs", json!({"button":"apply"}));
+        let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        restored.load_prefs(&h.app.prefs());
+        assert!(restored.preferences.navigation.freecad_edge_roll && !restored.preferences.navigation.catia_edge_roll);
+        h.call("ui.prefs", json!({"button":"defaults"}));
+        assert!(!h.app.preferences.navigation.freecad_edge_roll);
     }
 
     #[test]
@@ -15237,20 +15815,70 @@ mod tests {
         }));
         let file = h.dir.join("Shop A3.scdwgt").to_string_lossy().into_owned();
         let built_in = h.app.preferences.part_drawing_template.clone();
-        for close in [Some("cancel"), Some("ok"), None] {
+        for (close, reopen) in [(Some("cancel"), false), (Some("ok"), false), (Some("cancel"), true), (None, false)] {
             h.call("ui.prefs", json!({"open": "Design"}));
             h.frames(3);
-            h.step(&json!({"widget": "Choose File…"})).unwrap();
+            h.step(&json!({"widget": "Choose File…", "near": "Template for new part drawings"})).unwrap();
             h.frames(2);
             assert!(h.app.file_picker_busy(), "the picker waits");
             if let Some(button) = close {
                 h.call("ui.prefs", json!({"button": button}));
             }
+            if reopen {
+                h.call("ui.prefs", json!({"open": "Design"}));
+                h.frames(2);
+            }
             *answer.borrow_mut() = Some(Some(file.clone()));
             crate::file_picker::tick(&mut h.app, &h.ctx);
             match close {
-                Some(button) => assert_eq!(h.app.preferences.part_drawing_template, built_in, "after {button}"),
+                Some(button) => assert_eq!(h.app.preferences.part_drawing_template, built_in, "after {button}, reopened: {reopen}"),
                 None => assert_eq!(h.app.preferences.part_drawing_template, file, "while open"),
+            }
+        }
+    }
+
+    /// #22440: a folder or picture picked after Cancel or OK changes nothing, also once
+    /// Preferences is opened again; picked while the window is open, it is the setting's.
+    #[test]
+    fn a_folder_or_picture_picked_after_preferences_closed_is_ignored() {
+        type Read = fn(&Prefs) -> &str;
+        let rows: [(&str, &str, &str, Read); 2] = [
+            ("Design", "Designs folder", "prefs:designs_folder:browse", |p| &p.designs_folder),
+            ("Appearance", "Picture", "prefs:background_choose", |p| &p.background_image),
+        ];
+        let answer = std::rc::Rc::new(std::cell::RefCell::new(None::<Option<String>>));
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let waiting = |answer: &std::rc::Rc<std::cell::RefCell<Option<Option<String>>>>| {
+            let response = answer.clone();
+            Box::pin(std::future::poll_fn(move |_| response.borrow_mut().take().map_or(std::task::Poll::Pending, std::task::Poll::Ready)))
+        };
+        let response = answer.clone();
+        h.app.services.pick_open = Some(Box::new(move |_| waiting(&response)));
+        let response = answer.clone();
+        h.app.services.pick_folder = Some(Box::new(move |_| waiting(&response)));
+        let picked = h.dir.join("picked.png").to_string_lossy().into_owned();
+        for (page, search, button, read) in rows {
+            for (close, reopen) in [(Some("cancel"), false), (Some("ok"), false), (Some("cancel"), true), (Some("ok"), true), (None, false)] {
+                h.call("ui.prefs", json!({"language": "en", "open": page}));
+                h.app.prefs_window.shell.filter = search.into();
+                h.frames(5);
+                super::reveal_preference(&mut h, button);
+                h.step(&json!({"click": {"handle": button}})).unwrap();
+                h.frames(2);
+                assert!(h.app.file_picker_busy(), "{button}: the picker waits");
+                if let Some(close) = close {
+                    h.call("ui.prefs", json!({"button": close}));
+                }
+                if reopen {
+                    h.call("ui.prefs", json!({"open": page}));
+                    h.frames(2);
+                }
+                *answer.borrow_mut() = Some(Some(picked.clone()));
+                crate::file_picker::tick(&mut h.app, &h.ctx);
+                let expected = if close.is_some() { "" } else { picked.as_str() };
+                assert_eq!(read(&h.app.preferences), expected, "{button} after {close:?}, reopened: {reopen}");
+                h.call("ui.prefs", json!({"button": "cancel"}));
             }
         }
     }
@@ -15274,6 +15902,71 @@ mod tests {
         let first = solidcraft_engine::geom::cell::Projection::First;
         assert_eq!((family.1, file.1, none.1), (first, first, first), "a font file doesn't cost the projection");
         assert_eq!((family.2, file.2), (none.2, none.2), "the font is no undo step of its own");
+    }
+
+    /// A drawing the person starts in the app is written in the app's language (#19884), so its
+    /// built-in words print as the app shows them: the language chosen, tags with a region too, or
+    /// the system's for System (English in tests). A language it names wins, and a template it
+    /// names keeps its own, as the projection does. The language is no undo step of its own.
+    #[test]
+    fn new_drawings_take_the_apps_language() {
+        crate::i18n::install();
+        let drawn = |language: &str, params: Value| {
+            let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+            app.preferences.language = language.into();
+            app.run("solid.box", json!({"length": 40, "width": 30, "height": 10})).unwrap();
+            // As the first-sheet page's cards and File › New Drawing start one.
+            app.run("drawing.create", drawing_started_in_app(&app, params)).unwrap();
+            (app.session.drawing("test").unwrap().language.clone(), app.session.undo.len())
+        };
+        for language in ["fr", "ar", "zh-TW", "pt-BR", "en"] {
+            assert_eq!(drawn(language, json!({})).0, language);
+        }
+        assert_eq!(drawn(solidcraft_ui_text::SYSTEM, json!({})).0, "en", "the system's, English in tests");
+        assert_eq!(drawn("fr", json!({"language": "de"})).0, "de", "a language named wins");
+        assert_eq!(drawn("fr", json!({"template": "iso-a3-part"})).0, "en", "a template named keeps its own");
+        assert_eq!(drawn("fr", json!({})).1, drawn("en", json!({})).1, "no undo step of its own");
+    }
+
+    /// A template file preferred for new drawings keeps its own language (#22084): a German template's
+    /// drawing is German in a French app, as it was, while the built-in templates take the app's.
+    #[test]
+    fn a_preferred_template_file_keeps_its_language() {
+        crate::i18n::install();
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "fr".into();
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 10})).unwrap();
+        h.app.run("drawing.create", json!({"language": "de"})).unwrap();
+        let file = h.dir.join("Zeichnung A3.scdwgt").to_string_lossy().into_owned();
+        h.app.run("drawing.template.save", json!({"path": file})).unwrap();
+        let mut started = |template: &str| {
+            h.app.run("drawing.close", json!({})).unwrap();
+            set(&mut h.app, &json!({"part_drawing_template": template})).unwrap();
+            let params = drawing_started_in_app(&h.app, json!({}));
+            h.app.run("drawing.create", params).unwrap();
+            h.app.session.drawing("test").unwrap().language.clone()
+        };
+        assert_eq!(started(&file), "de");
+        assert_eq!(started("iso-a3-part"), "fr");
+    }
+
+    /// A script's drawing stays English while the app is French (#19884, scripts stay `en`): run
+    /// through the app as a script runs it, sent over the control channel, in a batch, and by the
+    /// engine alone, as the command line runs it. A language it names is still its own.
+    #[test]
+    fn scripts_sent_to_the_app_make_english_drawings() {
+        crate::i18n::install();
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "fr".into();
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 10})).unwrap();
+        assert_eq!(h.app.run("drawing.create", json!({})).unwrap()["language"], "en", "app.run, as a script");
+        let sent = h.call("engine.execute", json!({"command": "drawing.create", "params": {}}));
+        assert_eq!(sent["result"]["language"], "en", "the control channel: {sent}");
+        let batch = h.call("engine.batch", json!({"commands": [{"command": "drawing.create", "params": {"language": "de"}}]}));
+        assert_eq!(batch["result"]["results"][0]["language"], "de", "a language named: {batch}");
+        let mut engine = solidcraft_engine::Session::default();
+        engine.execute("solid.box", &json!({"length": 40, "width": 30, "height": 10})).unwrap();
+        assert_eq!(engine.execute("drawing.create", &json!({})).unwrap()["language"], "en", "the command line");
     }
 
     /// #6474, #2742: Maya moves the camera with Alt and any button, HFSS with Alt or Shift+Alt and
@@ -15702,6 +16395,38 @@ mod tests {
         }
         assert_eq!(app.preferences.constraint_glyph_scale, 2.0, "a refused value changes nothing");
         assert_eq!(migrate(lenient(&json!({"constraint_glyph_scale": 40.0}))).constraint_glyph_scale, 1.0);
+    }
+
+    /// Drag arrows keep their size unless a larger one is chosen (#38924); `ui.prefs` takes only
+    /// the offered range, and a hand-edited file out of it reads as the default.
+    #[test]
+    fn drag_arrow_size_defaults_to_the_old_size_and_stays_in_range() {
+        assert_eq!(Prefs::default().drag_arrow_scale, 1.0);
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        set(&mut app, &json!({"drag_arrow_scale": 1.5})).unwrap();
+        for bad in [0.5, 2.5, -1.0] {
+            assert!(set(&mut app, &json!({"drag_arrow_scale": bad})).is_err(), "{bad} is refused");
+        }
+        assert_eq!(app.preferences.drag_arrow_scale, 1.5, "a refused value changes nothing");
+        assert_eq!(migrate(lenient(&json!({"drag_arrow_scale": 40.0}))).drag_arrow_scale, 1.0);
+    }
+
+    /// Sketch curves keep their width unless a larger one is chosen (#12374); `ui.prefs` takes only
+    /// the offered range, and a hand-edited file out of it reads as the default.
+    #[test]
+    fn sketch_line_thickness_defaults_to_the_old_width_and_stays_in_range() {
+        assert_eq!(Prefs::default().sketch_line_scale, 1.0);
+        assert_eq!(super::sketch_line_width(&Prefs::default(), 1.2), 1.2);
+        assert_eq!(super::sketch_highlight_width(&Prefs::default(), 3.5), 3.5);
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        set(&mut app, &json!({"sketch_line_scale": 2.0})).unwrap();
+        for bad in [0.5, 3.5, -1.0] {
+            assert!(set(&mut app, &json!({"sketch_line_scale": bad})).is_err(), "{bad} is refused");
+        }
+        assert_eq!(app.preferences.sketch_line_scale, 2.0, "a refused value changes nothing");
+        assert_eq!(migrate(lenient(&json!({"sketch_line_scale": 40.0}))).sketch_line_scale, 1.0);
+        let by_hand = Prefs { sketch_line_scale: f32::NAN, ..Default::default() };
+        assert_eq!(super::sketch_line_width(&by_hand, 2.0), 2.0);
     }
 
     /// A hand-edited view animation speed out of 0.25…4 reads as the default, as the wheel zoom
@@ -16370,7 +17095,7 @@ mod graphics_preset_tests {
             let mut h = crate::scenario::Harness::new();
             h.call("ui.prefs", json!({"theme":theme,"language":"en"}));
             h.call("ui.prefs", json!({"open":"Graphics"}));
-            for (index, (_, label)) in crate::navigation_slots::VISUAL_STYLES.into_iter().enumerate() {
+            for (index, (label, _)) in crate::navigation_slots::visual_style_options().into_iter().enumerate() {
                 click_graphics(&mut h, "Visual style", "prefs:visual_style");
                 h.step(&json!({"click":{"handle":format!("dialog:Visual style:{label}")}})).unwrap();
                 h.frames(3);
@@ -16639,6 +17364,34 @@ mod perspective_fov_tests {
             h.app.preferences.perspective_fov
         );
         h.call("ui.prefs", json!({"button": "ok"}));
+    }
+
+    /// A size shown in percent is typed in percent (#38924): 150 is one and a half times, and a
+    /// value past the end keeps to it, 200 % for the drag arrows and 300 % for the constraint glyphs.
+    #[test]
+    fn sizes_shown_in_percent_are_typed_in_percent() {
+        type Size = fn(&Prefs) -> f32;
+        let sizes: [(&str, &str, Size, f32); 2] = [
+            ("Tools", "prefs:drag_arrow_size", |p| p.drag_arrow_scale, 2.0),
+            ("Sketch", "prefs:constraint_glyph_size", |p| p.constraint_glyph_scale, 3.0),
+        ];
+        let mut h = crate::scenario::Harness::new();
+        for (page, handle, size, largest) in sizes {
+            for (typed, scale) in [("150", 1.5), ("125%", 1.25), ("900", largest), ("1", 1.0)] {
+                h.call("ui.prefs", json!({"open": page}));
+                h.frames(4);
+                reveal_preference(&mut h, handle);
+                let control = crate::scenario::rect_of(handle).expect("the size slider");
+                let value = pos2(control.right() - 10.0, control.center().y);
+                press(&mut h, value, true);
+                press(&mut h, value, false);
+                h.app.synthetic.push(Event::Text(typed.into()));
+                h.app.synthetic.push(Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+                h.frames(3);
+                assert_eq!(size(&h.app.preferences), scale, "{handle}: typed {typed}");
+                h.call("ui.prefs", json!({"button": "ok"}));
+            }
+        }
     }
 
     /// `ui.prefs {perspective_fov}` takes 15° to 90° in radians and refuses anything else, changing
@@ -17022,6 +17775,23 @@ mod settings_search_tests {
             h.app.preferences.language = "en".into();
             // The plugin limits are folded away by default: unfolded, their fields are read too.
             h.app.preferences.plugin_limits_expanded = true;
+            // Complete discovery before opening Assistant so the agent row never depends on installed tools or timing.
+            #[cfg(not(target_arch = "wasm32"))]
+            if page == crate::prefs::PAGE_ASSISTANT {
+                use crate::agent_chat::discover::{Detection, Found, Login};
+                h.app.agent_chat.detection = Some(Detection {
+                    found: vec![Found {
+                        id: "fixture",
+                        name: "Fixture agent",
+                        argv: vec!["solidcraft-fixture-agent".into(), "--acp".into()],
+                        version: None,
+                        login: Login::Unknown,
+                        problem: None,
+                        install: "",
+                    }],
+                    ..Default::default()
+                });
+            }
             crate::prefs::open_at(&mut h.app, page);
             h.frames(6);
             let body = crate::scenario::rect_of("prefs:page_body").unwrap();
@@ -17030,6 +17800,7 @@ mod settings_search_tests {
             let rows = solidcraft_ui_registry::rects("dialog:row:");
             let tree = h.output.accesskit_update.as_ref().unwrap();
             let mut settings = 0;
+            let mut saw_agent_permissions = false;
             for (_, node) in &tree.nodes {
                 let role = node.role();
                 if !matches!(
@@ -17047,6 +17818,9 @@ mod settings_search_tests {
                 settings += 1;
                 let row =
                     rows.iter().find(|(_, rect)| rect.contains(centre)).map(|(name, _)| &name["dialog:row:".len()..]).filter(|name| !name.is_empty());
+                if role == Role::ComboBox && row == Some("Permissions") {
+                    saw_agent_permissions = true;
+                }
                 if node.description().is_some() || row.is_some_and(|row| helped.iter().any(|name| name == row)) {
                     continue;
                 }
@@ -17059,6 +17833,9 @@ mod settings_search_tests {
                 // "Cmd + modifiers": the same control as the listed "Ctrl + modifiers".
                 let name = if name == "Cmd + modifiers" { "Ctrl + modifiers" } else { name };
                 missing.insert((page, name.to_owned()));
+            }
+            if cfg!(not(target_arch = "wasm32")) && page == crate::prefs::PAGE_ASSISTANT {
+                assert!(saw_agent_permissions, "Assistant did not draw the discovered agent's Permissions dropdown");
             }
             // A build without usage statistics has only a note on the Privacy page.
             let none_expected = page == crate::prefs::PAGE_PRIVACY && !cfg!(feature = "usage-stats");
@@ -17705,7 +18482,9 @@ mod settings_search_tests {
             h.app.home.open = false;
             h.call("ui.prefs", serde_json::json!({"language":language,"open":"General"}));
             for (query, id, page, handle) in [
-                ("Step values with the arrow keys and the wheel", "ui.step_values", crate::prefs::PAGE_DESIGN, "prefs:step_values"),
+                ("Step values with the arrow keys and the wheel", "prefs.step_arrows", crate::prefs::PAGE_DESIGN, "prefs:step_values"),
+                ("Spinbox", "prefs.step_arrows", crate::prefs::PAGE_DESIGN, "prefs:step_values"),
+                ("Mouse wheel", "prefs.step_wheel", crate::prefs::PAGE_DESIGN, "prefs:step_values_wheel"),
                 ("For files from unknown programs", "prefs.stand_up_unknown", crate::prefs::PAGE_DESIGN, "prefs:stand_up_unknown"),
                 ("Hide origin by default", "prefs.origin_display", crate::prefs::PAGE_DESIGN, "prefs:hide_origin:automatic"),
                 ("Snap to face and edge centres", "Snap to face and edge centres", crate::prefs::PAGE_TOOLS, "prefs:hole_snaps"),
@@ -18201,7 +18980,7 @@ mod navigation_file_tests {
         "navigator_texture": "modeled", "navigator_arrows": false, "navigator_home": false,
         "radial_context_menu": true, "quick_menu_after_selection": true,
         "mouse_gestures": {"enabled": true, "wheels": {"part": ["undo"]}},
-        "zoom_reverse": true, "catia_edge_roll": true, "maya_horizontal_zoom": false, "orbit_around": "origin",
+        "zoom_reverse": true, "catia_edge_roll": true, "freecad_edge_roll": true, "maya_horizontal_zoom": false, "orbit_around": "origin",
         "orbit_cursor": false,
         "browser_arrow_keys": false, "zoom_to_cursor": false, "wheel_zoom_speed": 2.5, "zoom_stop_at_model": true,
         "smooth_wheel_zoom": false, "keep_hover_while_navigating": false, "trackpad_pan": false,
@@ -18230,7 +19009,7 @@ mod navigation_file_tests {
         assert_eq!((n.navigator_style, n.navigator_texture), (NavigatorStyle::Custom, NavigatorTexture::Modeled));
         assert!(!n.navigator_arrows && !n.navigator_home && n.radial_context_menu && n.quick_menu_after_selection);
         assert_eq!(n.mouse_gestures, MouseGestureSettings { enabled: true, wheels: [("part".to_string(), vec!["undo".to_string()])].into() });
-        assert!(n.zoom_reverse && n.catia_edge_roll && !n.maya_horizontal_zoom);
+        assert!(n.zoom_reverse && n.catia_edge_roll && n.freecad_edge_roll && !n.maya_horizontal_zoom);
         assert_eq!(n.orbit_around, OrbitAround::Origin);
         assert!(!n.orbit_cursor && !n.browser_arrow_keys && !n.zoom_to_cursor);
         assert_eq!(n.wheel_zoom_speed, 2.5);

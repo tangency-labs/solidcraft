@@ -795,6 +795,84 @@ fn revolute_hinge_turns_about_the_knuckle() {
     assert!(near(place(&s, "LeafB", p), Vec3::new(20.0, 29.0, 37.0)));
 }
 
+/// `reverse` turns a hinge the other way for the same value, with its limits along, and Edit Joint
+/// changes it on a joint that is there, in place too (#33564). Swapping the sides of two parts that
+/// meet face to face does not: their axes point at each other, so the turn looks the same.
+#[test]
+fn a_hinge_reversed_turns_the_other_way() {
+    let sides = [json!({"occurrence": "LeafA", "circle": [1, 37, 4]}), json!({"occurrence": "LeafB", "circle": [1, 37, 4]})];
+    let hinge = |p: Value| {
+        let mut s = Session::default();
+        leaf(&mut s, "LeafA");
+        leaf(&mut s, "LeafB");
+        let o = occ(&s, "LeafA");
+        run(&mut s, "occurrence.ground", json!({"occurrence": o, "grounded": true}));
+        let mut j = json!({"type": "revolute", "a": sides[0], "b": sides[1], "flip": true, "name": "Hinge"});
+        for (k, v) in p.as_object().unwrap() {
+            j[k] = v.clone();
+        }
+        run(&mut s, "joint.create", j);
+        s
+    };
+    let p = Vec3::new(20.0, 0.0, 0.0);
+    let mut ahead = hinge(json!({}));
+    let mut back = hinge(json!({"reverse": true, "limits": [[0, 60]]}));
+    assert!(near(place(&back, "LeafB", p), p), "at 0 it is where it was");
+    run(&mut ahead, "joint.drive", json!({"joint": "Hinge", "value": -40}));
+    run(&mut back, "joint.drive", json!({"joint": "Hinge", "value": 40}));
+    let there = place(&ahead, "LeafB", p);
+    assert!(near(place(&back, "LeafB", p), there), "{:?} {there:?}", place(&back, "LeafB", p));
+    let l = run(&mut back, "joint.list", json!({}));
+    assert_eq!(l["joints"][0]["reverse"], true, "{l}");
+    assert!(l["joints"][0]["frame_a"]["z"][0].as_f64().unwrap() < -0.99, "side a's frame is as picked: {l}");
+    let l = run(&mut ahead, "joint.list", json!({}));
+    assert!(l["joints"][0].get("reverse").is_none(), "{l}");
+    // Past its limit it stops at 60 on its own side.
+    run(&mut back, "joint.drive", json!({"joint": "Hinge", "value": 90}));
+    run(&mut ahead, "joint.drive", json!({"joint": "Hinge", "value": -60}));
+    assert!(near(place(&back, "LeafB", p), place(&ahead, "LeafB", p)));
+    // Saved and opened, it is the same joint.
+    let saved = serde_json::to_string(&*back.doc).unwrap();
+    let opened: solidcraft_doc::Document = serde_json::from_str(&saved).unwrap();
+    assert!(opened.assembly.joints[0].reverse, "{saved}");
+    assert!(!serde_json::to_string(&*ahead.doc).unwrap().contains("\"reverse\""), "nothing is saved without it");
+    // Edit Joint turns the one that is there round to the other side, or keeps the parts in place.
+    run(&mut ahead, "joint.edit", json!({"joint": "Hinge", "reverse": true}));
+    run(&mut back, "joint.edit", json!({"joint": "Hinge", "reverse": false}));
+    run(&mut back, "joint.drive", json!({"joint": "Hinge", "value": 60}));
+    assert!(near(place(&ahead, "LeafB", p), place(&hinge_at(&mut hinge(json!({})), 60), "LeafB", p)));
+    let before = world_of(&back, "LeafB");
+    run(&mut back, "joint.edit", json!({"joint": "Hinge", "reverse": true, "keep_in_place": true}));
+    assert!(same_world(&world_of(&back, "LeafB"), &before));
+    assert!(back.doc.assembly.joints[0].reverse && (back.doc.assembly.joints[0].values[0] - 60f64.to_radians()).abs() < 1e-9);
+    // An Insert constraint turns the same way: it keeps its value too, whether the edit says only
+    // `reverse` or sends the rest unchanged as the window does.
+    for rest in [json!({}), json!({"type": "revolute", "offset_x": 0, "offset_y": 0, "offset": 0, "flip": true})] {
+        let mut s = hinge(json!({}));
+        s.doc_mut().assembly.joints[0].constraint = Some(solidcraft_doc::joints::Constraint::Insert);
+        run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 30}));
+        let mut p = rest;
+        (p["joint"], p["reverse"]) = (json!("Hinge"), json!(true));
+        run(&mut s, "joint.edit", p.clone());
+        assert!((s.doc.assembly.joints[0].values[0] - 30f64.to_radians()).abs() < 1e-9, "{p}: {:?}", s.doc.assembly.joints[0].values);
+        assert!(
+            near(place(&s, "LeafB", Vec3::new(20.0, 0.0, 0.0)), place(&hinge_at(&mut hinge(json!({})), -30), "LeafB", Vec3::new(20.0, 0.0, 0.0))),
+            "{p}"
+        );
+    }
+    // Only a revolute joint takes it; another type drops it.
+    let e = back.execute("joint.edit", &json!({"joint": "Hinge", "type": "slider", "reverse": true})).unwrap_err().to_string();
+    assert!(e.contains("`reverse` takes a revolute joint"), "{e}");
+    run(&mut back, "joint.edit", json!({"joint": "Hinge", "type": "cylindrical"}));
+    assert!(!back.doc.assembly.joints[0].reverse);
+}
+
+/// The hinge of `s` driven to `value` degrees.
+fn hinge_at(s: &mut Session, value: i32) -> Session {
+    run(s, "joint.drive", json!({"joint": "Hinge", "value": value}));
+    s.scratch()
+}
+
 /// A joint value too large says so, rather than that it is not a number (#9625).
 #[test]
 fn a_joint_value_out_of_range_says_so() {
@@ -1949,6 +2027,40 @@ fn overlapping_pairs_where_applies_the_limit_after_keep() {
     assert_eq!(super::overlapping_pairs_where(&boxes, 1, |_, _| true), super::overlapping_pairs(&boxes, 1));
 }
 
+/// Plates share X but only touch their neighbours on Y. The upper half starts
+/// first along X, so the seam pair comes before lower-index neighbours.
+#[test]
+fn interference_plate_sweep_preserves_the_capped_filtered_prefix() {
+    use solidcraft_geom::Aabb3;
+    let boxes: Vec<_> = (0..4096)
+        .map(|i| {
+            let x = if i >= 2048 { 0.0 } else { 0.5 };
+            let y = f64::from(i);
+            Aabb3 { min: Vec3::new(x, y, 0.0), max: Vec3::new(x + 1.0, y + 1.0, 1.0) }
+        })
+        .collect();
+    let every: Vec<_> = (0..4095).map(|i| (i, i + 1)).collect();
+    assert_eq!(super::overlapping_pairs(&boxes, usize::MAX), (every, 0));
+    let keep = |i: usize, _: usize| i % 2 == 1;
+    assert_eq!(super::overlapping_pairs_where(&boxes, 2, keep), (vec![(2047, 2048), (2049, 2050)], 2045));
+    assert_eq!(super::overlapping_pairs_where(&boxes, 0, keep), (Vec::new(), 2047));
+}
+
+/// One rail runs past every later part. A full row of candidates must fall
+/// back to the sweep, including the count past the requested limit.
+#[test]
+fn interference_plate_sweep_counts_a_dense_row_in_full() {
+    use solidcraft_geom::Aabb3;
+    let boxes: Vec<_> = (0..4096)
+        .map(|i| {
+            let y = 2.0 * f64::from(i);
+            let end = if i == 1 { 8192.0 } else { y + 1.0 };
+            Aabb3 { min: Vec3::new(0.0, y, 0.0), max: Vec3::new(1.0, end, 1.0) }
+        })
+        .collect();
+    assert_eq!(super::overlapping_pairs(&boxes, 2), (vec![(1, 2), (1, 3)], 4092));
+}
+
 /// A small block in a new component: a part of a linkage, where only its joints matter.
 pub(super) fn part(s: &mut Session, name: &str, corner: [f64; 3]) {
     run(s, "component.activate", json!({"component": "root"}));
@@ -1971,6 +2083,70 @@ pub(super) fn meet(p: Vec3, r: f64, q: Vec3, s: f64) -> [Vec3; 2] {
     let m = p + d * (a / l);
     let n = Vec3::new(-d.y, d.x, 0.0) * ((r * r - a * a).max(0.0).sqrt() / l);
     [m + n, m - n]
+}
+
+/// Three equal wheels (their pins `r` from the axles, at 90°) with axles along X, on one coupling
+/// rod: driven at an end wheel, they pass the pose with the rod and the axles in one line, where
+/// each could turn a little on its own (#40913). Every wheel ends turned as far as the driven one.
+#[test]
+fn wheels_on_one_rod_turn_together_through_their_dead_points() {
+    for (axles, r) in [([0.0, 50.0, 100.0], 20.0), ([0.0, 60.0, 120.0], 20.0), ([0.0, 30.0, 100.0], 25.0)] {
+        let mut s = Session::default();
+        part(&mut s, "Ground", [0.0, 0.0, -5.0]);
+        part(&mut s, "Rod", [0.0, r, -5.0]);
+        let g = occ(&s, "Ground");
+        run(&mut s, "occurrence.ground", json!({"occurrence": g, "grounded": true}));
+        for (k, x) in axles.into_iter().enumerate() {
+            let wheel = format!("Wheel{k}");
+            part(&mut s, &wheel, [x, 0.0, -5.0]);
+            pin(&mut s, "revolute", &format!("Axle{k}"), "Ground", &wheel, Vec3::new(x, 0.0, 0.0), Vec3::Z);
+            pin(&mut s, "revolute", &format!("Pin{k}"), &wheel, "Rod", Vec3::new(x, r, 0.0), Vec3::Z);
+        }
+        // Past a dead point, on from the pose beside it, back through both, on and into one.
+        for v in [180.0f64, 0.0, 89.99, 180.0, -180.0, 90.0, 90.1, 0.0, 360.0, 270.0, 280.0] {
+            let out = run(&mut s, "joint.drive", json!({"joint": "Axle0", "value": v}));
+            assert!(out["stopped_by_loop"].is_null() && out["conflicts"].as_array().map(Vec::len) == Some(0), "{axles:?} to {v}°: {out}");
+            // In the dead point itself the loops hold a wheel only to about a tenth of a degree.
+            let near_dead = (v.rem_euclid(180.0) - 90.0).abs() < 1.0;
+            let off = if near_dead { 0.2f64.to_radians() * r } else { 1e-4 };
+            let th = (90.0 + v).to_radians();
+            for (k, x) in axles.into_iter().enumerate() {
+                let want = Vec3::new(x + r * th.det_cos(), r * th.det_sin(), 0.0);
+                let got = place(&s, &format!("Wheel{k}"), Vec3::new(x, r, 0.0));
+                assert!(got.dist(want) < off, "{axles:?} to {v}°: wheel {k} at {got:?}, wants {want:?}");
+            }
+        }
+    }
+}
+
+/// A four-bar whose rocker has two swings with a gap of 11° between them, where crank and coupler
+/// together (84.9) are a little short of ground and rocker in line (85). Driving the rocker stops
+/// at the gap's near side, although the loop closes again on its far side.
+#[test]
+fn a_rocker_does_not_jump_a_gap_the_loop_cannot_close_in() {
+    let mut s = Session::default();
+    let (o2, o4) = (Vec3::ZERO, Vec3::new(45.0, 0.0, 0.0));
+    let start = 30.0f64;
+    let q0 = o4 + Vec3::new(40.0 * start.to_radians().det_cos(), 40.0 * start.to_radians().det_sin(), 0.0);
+    let [p0, _] = meet(o2, 20.0, q0, 64.9);
+    for (name, c) in [("Ground", o2), ("Crank", p0), ("Coupler", (p0 + q0) * 0.5), ("Rocker", q0)] {
+        part(&mut s, name, [c.x, c.y, -5.0]);
+    }
+    let g = occ(&s, "Ground");
+    run(&mut s, "occurrence.ground", json!({"occurrence": g, "grounded": true}));
+    pin(&mut s, "revolute", "Crank", "Ground", "Crank", o2, Vec3::Z);
+    pin(&mut s, "revolute", "Crank pin", "Crank", "Coupler", p0, Vec3::Z);
+    pin(&mut s, "revolute", "Rocker pin", "Coupler", "Rocker", q0, Vec3::Z);
+    pin(&mut s, "revolute", "Rocker", "Ground", "Rocker", o4, Vec3::Z);
+    // |Q|² = 45² + 40² + 2·45·40·cos φ = 84.9².
+    let limit = ((84.9f64 * 84.9 - 3625.0) / 3600.0).det_acos().to_degrees();
+    for v in [-start - 1.0, -start - 7.0, -start - 20.0] {
+        let r = run(&mut s, "joint.drive", json!({"joint": "Rocker", "value": v}));
+        assert!(r["stopped_by_loop"].is_object(), "{v}: {r}");
+        let at = start + r["values"][0]["value"].as_f64().unwrap_or(f64::NAN);
+        // The loop closes to about 1e-5 mm, which here is a few ten-thousandths of a degree.
+        assert!(at >= limit - 1e-3 && at < limit + 5.0, "stopped at {at}°, the gap starts at {limit}°");
+    }
 }
 
 /// A crank-rocker four-bar about +Z: ground pivots O2 = (0, 0) and O4 = (45, 0), crank 20,
@@ -4548,6 +4724,49 @@ fn associative_trace_ignores_another_mechanism_on_the_same_ground() {
     assert_eq!(s.motion_traces.recomputations, count);
 }
 
+/// A kept trace goes on along the value of the same meaning when its joint changes type, and its
+/// curve stays where it is: a slide's 20 mm became an arc of 20 degrees, and its start at 5 mm a
+/// turn of 5 radians (#44105). With no such value the curve stays as it is, no longer updates, and
+/// the reply says so. Undo brings the trace back.
+#[test]
+fn a_kept_trace_follows_its_joints_type() {
+    let cases = [
+        ("slider", 5, 0, 20, "cylindrical", Some(1)),
+        ("cylindrical", 0, 1, 20, "slider", Some(0)),
+        ("cylindrical", 0, 0, 90, "revolute", Some(0)),
+        ("revolute", 0, 0, 90, "slider", None),
+    ];
+    for (was, start, index, to, kind, after) in cases {
+        let at = format!("{was} to {kind}");
+        let mut s = two_cubes();
+        run(&mut s, "joint.create", json!({"type": was, "name": "Rail", "a": {"face": [10, 5, 5]}, "b": {"face": [20, 5, 5]}}));
+        run(&mut s, "joint.drive", json!({"joint": "Rail", "value": start}));
+        let p = place(&s, "B", Vec3::new(20.0, 0.0, 0.0));
+        let kept = json!({"occurrence": "B", "point": [p.x, p.y, p.z], "joint": "Rail", "index": index, "from": 0, "to": to, "samples": 11});
+        let id = run(&mut s, "motion.trace.keep", kept)["sketch"].as_u64().unwrap();
+        let (fit, traces) = (kept_trace_fit(&s, id), s.doc.assembly.traces.clone());
+        let reply = run(&mut s, "joint.edit", json!({"joint": "Rail", "type": kind}));
+        let now = kept_trace_fit(&s, id);
+        assert!(now.len() == fit.len() && now.iter().zip(&fit).all(|(a, b)| near(*a, *b)), "{at}: {now:?} for {fit:?}");
+        let listed = run(&mut s, "motion.list", json!({}))["traces"].clone();
+        match after {
+            Some(index) => {
+                assert!(reply.get("warnings").is_none(), "{at}: {reply}");
+                assert_eq!((&listed[0]["motion"]["index"], &listed[0]["error"]), (&json!(index), &Value::Null), "{at}: {listed}");
+            }
+            None => {
+                let line =
+                    "motion trace Motion Trace1: the angle of Rail is dropped, as the joint is now slider; its curve stays and no longer updates";
+                assert_eq!(reply["warnings"], json!([line]), "{at}");
+                assert_eq!(listed, json!([]), "{at}");
+            }
+        }
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.assembly.traces, traces, "{at}, undone");
+        assert!(kept_trace_fit(&s, id).iter().zip(&fit).all(|(a, b)| near(*a, *b)), "{at}, undone");
+    }
+}
+
 /// The middle of a slider-crank's rod: halfway between the crank pin on its circle and the wrist
 /// pin at a·cos θ + √(b² − (a·sin θ)²).
 #[test]
@@ -5029,12 +5248,30 @@ fn placement_analysis_preserves_held_loop_constraints_and_diagnostics() {
     }
     // A degenerate origin remains an error even in a placement-only trial.
     let mut broken = (*s.doc).clone();
-    broken.assembly.joints[0].b.snap = solidcraft_doc::joints::Snap::Point { point: Vec3::ZERO, z: Some(Vec3::ZERO), x: None };
+    broken.assembly.joints[0].b.snap = solidcraft_doc::joints::Snap::Point { point: Vec3::ZERO, z: Some(Vec3::ZERO), x: None, slot_faces: None };
     let full = joints::solve(&broken, &s.model.state());
     let placement = joints::solve_holding_with_analysis(&broken, &s.model.state(), &BTreeMap::new(), Analysis::Placement);
     assert!(!full.errors.is_empty());
     assert_eq!(placement.errors, full.errors);
     assert_eq!(placement.conflicts, full.conflicts);
+}
+
+/// Listing or inspecting joints solves them once, and counts the ways the parts can move (the long
+/// part of a solve with loops) only for the reply that gives them.
+#[test]
+fn listing_joints_counts_freedom_only_for_the_reply_that_gives_it() {
+    let (mut s, _, _) = four_bar();
+    super::solve_counts::take();
+    let full = run(&mut s, "joint.list", json!({}));
+    assert_eq!(super::solve_counts::take(), (1, 1), "the list gives the degrees of freedom");
+    let quiet = run(&mut s, "joint.list", json!({"quiet": true}));
+    assert_eq!(super::solve_counts::take(), (1, 0), "a quiet list does not");
+    run(&mut s, "joint.inspect", json!({}));
+    assert_eq!(super::solve_counts::take(), (1, 0), "nor does an inspection");
+    assert!(full["dof"].as_array().is_some_and(|d| !d.is_empty()) && quiet["dof"].is_null(), "{full} {quiet}");
+    for key in ["joints", "links", "origins", "floating", "errors", "conflicts"] {
+        assert_eq!(quiet[key], full[key], "{key}");
+    }
 }
 
 /// Ordinary commands publish one complete report; refresh only updates constraint placements.
@@ -5338,6 +5575,94 @@ fn a_pick_inside_a_sub_assembly_names_the_occurrence_and_path_that_take_it() {
     assert!(!aligned.contains("pass `occurrence:"), "persistent alignment on nested path stays refused without unreachable hint: {aligned}");
     assert_eq!(s.doc, before);
     let r = run(&mut s, "joint.create", joint(json!({"occurrence": bar, "path": [frame, bar], "circle": [104, 0, 20]})));
+    assert_eq!(r["errors"], json!([]), "{r}");
+    assert_eq!(s.doc.assembly.joints.len(), 1);
+}
+
+/// When a mating part with a smaller occurrence id touches a nested hole's rim (or lies closer to
+/// its bore center in air than the bore wall), global `placement_at` picks the mating part rather
+/// than the nested part inside `Sub`. `nested_pick_hint` must fall back to placements strictly
+/// inside `Sub` so `joint.as_built` still names the nested `occurrence` and `path` without mutating
+/// the document.
+#[test]
+fn as_built_nested_pick_hint_ignores_closer_mating_part_outside_subassembly() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Mate", "parent": "root"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 10], "body_name": "MateBody"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Sub", "parent": "root"}));
+    run(&mut s, "component.create", json!({"name": "Part", "parent": "Sub"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 4.2, "height": 14, "base": [10, 10, -2], "operation": "cut", "targets": ["Plate"]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let (mate, sub, part) = (occ(&s, "Mate"), occ(&s, "Sub"), occ(&s, "Part"));
+    assert!(mate < sub && sub < part, "expected mate ({mate}) < sub ({sub}) < part ({part})");
+    run(&mut s, "occurrence.ground", json!({"occurrence": mate, "grounded": true}));
+    let before = s.doc.clone();
+    // Both the rim point (distance tie broken by mate < [sub, part]) and the bore center in air
+    // (mate's face at z = 10 is closer than the bore wall 4.2 mm away) resolve to `mate` globally.
+    for pick in [[14.2, 10.0, 10.0], [10.0, 10.0, 10.0]] {
+        let error = s
+            .execute("joint.as_built", &json!({"type": "rigid", "a": mate, "b": sub, "at": {"occurrence": sub, "circle": pick}}))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(&format!("is on occurrence {part} (")), "pick {pick:?}: {error}");
+        assert!(error.contains(&format!("inside occurrence {sub}")), "pick {pick:?}: {error}");
+        assert!(error.contains(&format!("pass `occurrence: {part}, path: [{sub}, {part}]`")), "pick {pick:?}: {error}");
+        assert_eq!(s.doc, before);
+    }
+    let r = run(
+        &mut s,
+        "joint.as_built",
+        json!({"type": "rigid", "a": mate, "b": sub, "at": {"occurrence": part, "path": [sub, part], "circle": [14.2, 10, 10]}}),
+    );
+    assert_eq!(r["errors"], json!([]), "{r}");
+    assert_eq!(s.doc.assembly.joints.len(), 1);
+}
+
+/// Multi-level nesting reports the full path strictly inside the requested occurrence, while
+/// existing behavior is preserved when the cylindrical face belongs to `given` itself or when no
+/// cylindrical face exists inside `given`.
+#[test]
+fn as_built_nested_pick_hint_handles_multi_level_and_preserves_direct_and_missing_cases() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Mate", "parent": "root"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 10], "body_name": "MateBody"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Outer", "parent": "root"}));
+    run(&mut s, "component.create", json!({"name": "Mid", "parent": "Outer"}));
+    run(&mut s, "component.create", json!({"name": "Leaf", "parent": "Mid"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 4.2, "height": 14, "base": [10, 10, -2], "operation": "cut", "targets": ["Plate"]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "PlainSub", "parent": "root"}));
+    run(&mut s, "component.create", json!({"name": "PlainChild", "parent": "PlainSub"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [100, 0, 0], "body_name": "PlainBox"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "OwnCyl", "parent": "root", "grounded": false}));
+    run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 10, "base": [200, 0, 0], "axis": [0, 0, 1], "body_name": "OwnRod"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let (mate, outer, mid, leaf) = (occ(&s, "Mate"), occ(&s, "Outer"), occ(&s, "Mid"), occ(&s, "Leaf"));
+    let (plain_sub, own_cyl) = (occ(&s, "PlainSub"), occ(&s, "OwnCyl"));
+    assert!(mate < outer && outer < mid && mid < leaf);
+    run(&mut s, "occurrence.ground", json!({"occurrence": mate, "grounded": true}));
+    let before = s.doc.clone();
+    let error = s
+        .execute("joint.as_built", &json!({"type": "rigid", "a": mate, "b": outer, "at": {"occurrence": outer, "circle": [14.2, 10, 10]}}))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains(&format!("pass `occurrence: {leaf}, path: [{outer}, {mid}, {leaf}]`")), "{error}");
+    assert_eq!(s.doc, before);
+    // No cylindrical face exists inside `PlainSub` (nor on `PlainSub` itself).
+    let missing = s
+        .execute("joint.as_built", &json!({"type": "rigid", "a": mate, "b": plain_sub, "at": {"occurrence": plain_sub, "circle": [110, 10, 10]}}))
+        .unwrap_err()
+        .to_string();
+    assert!(missing.contains("no cylindrical face there"), "{missing}");
+    assert!(!missing.contains("pass `occurrence:"), "{missing}");
+    assert_eq!(s.doc, before);
+    // A cylindrical face truly on `given` itself keeps working directly.
+    let r = run(&mut s, "joint.as_built", json!({"type": "rigid", "a": mate, "b": own_cyl, "at": {"occurrence": own_cyl, "circle": [204, 0, 10]}}));
     assert_eq!(r["errors"], json!([]), "{r}");
     assert_eq!(s.doc.assembly.joints.len(), 1);
 }
@@ -6989,6 +7314,63 @@ fn editing_a_captured_distance_or_angle_keeps_the_joint_drivable() {
     }
 }
 
+/// #43120: features before and after Capture Position see a jointed part where it stands, also when
+/// its joint's formula has a number without a unit (a millimetre for the joint) in a design in other
+/// units, or in one whose units change later. So do they with the step suppressed. Capturing again
+/// adds no step, and the joint follows `Gap`.
+#[test]
+fn features_around_capture_position_see_a_joint_formula_as_the_joint_reads_it() {
+    // A block of 20 x 20 x 50 mm from the top of A up, less B: all of B is in it, up to a travel of 40 mm.
+    fn block_less_b(s: &mut Session, name: &str) {
+        run(
+            s,
+            "solid.box",
+            json!({"length": "20 mm", "width": "20 mm", "height": "50 mm", "corner": ["0 mm", "0 mm", "10 mm"], "operation": "new", "body_name": name}),
+        );
+        let tool = s.occurrence_bodies(&[occ(s, "B")], true).unwrap().remove(0);
+        run(s, "solid.combine", json!({"target": name, "tools": [tool], "operation": "cut", "keep_tools": true}));
+    }
+    fn check(s: &Session, travel: f64, what: &str) {
+        let at = place(s, "B", Vec3::new(25.0, 5.0, 0.0));
+        assert!(near(at, Vec3::new(5.0, 5.0, 10.0 + travel)), "{what}: B at {at:?}");
+        for name in ["Before", "After"] {
+            let left = solidcraft_kernel::measure(&s.model.state().body(name).unwrap().body).unwrap().volume;
+            assert!((left - 19_000.0).abs() < 1e-6, "{what}: {left} mm3 of {name} left");
+        }
+    }
+    for (units, later) in [("in", "in"), ("cm", "cm"), ("mm", "in")] {
+        for (typed, stands, at_wider_gap) in [("Gap + 1", 26.4, 31.48), ("max(Gap / 5, 6)", 6.0, 6.096), ("Gap + 1 mm", 26.4, 31.48)] {
+            let what = format!("{typed} in {units}, then {later}");
+            let mut s = two_cubes();
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            run(&mut s, "document.units", json!({"units": units}));
+            run(&mut s, "parameters.add", json!({"name": "Gap", "expression": "1 in"}));
+            run(
+                &mut s,
+                "joint.create",
+                json!({"type": "slider", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}, "values": [typed], "name": "Rail"}),
+            );
+            block_less_b(&mut s, "Before");
+            let step = run(&mut s, "component.capture_position", json!({}))["feature"].as_u64().unwrap();
+            assert_eq!(run(&mut s, "component.capture_position", json!({}))["joints"], json!(0), "{what}: captured again");
+            block_less_b(&mut s, "After");
+            run(&mut s, "document.units", json!({"units": later}));
+            for (gap, travel) in [("1 in", stands), ("1.2 in", at_wider_gap)] {
+                run(&mut s, "parameters.change", json!({"name": "Gap", "expression": gap}));
+                for suppressed in [false, true] {
+                    run(&mut s, "timeline.suppress", json!({"feature": step, "suppressed": suppressed}));
+                    let what = format!("{what}, Gap = {gap}, suppressed: {suppressed}");
+                    check(&s, travel, &what);
+                    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+                    reopened.refresh();
+                    check(&reopened, travel, &format!("{what}, reopened"));
+                }
+                run(&mut s, "timeline.suppress", json!({"feature": step, "suppressed": false}));
+            }
+        }
+    }
+}
+
 #[test]
 fn capture_position_joint_exprs_sync_redefine_revert_and_legacy_captured() {
     let mut s = two_cubes();
@@ -8330,6 +8712,8 @@ fn an_over_constrained_loop_of_three_parts_names_its_joints_and_occurrences() {
     check(&r);
     check(&run(&mut s, "joint.solve", json!({})));
     check(&run(&mut s, "joint.list", json!({})));
+    // A quiet list leaves the degrees of freedom out, not the loop.
+    check(&run(&mut s, "joint.list", json!({"quiet": true})));
     let closing = r["conflicts"][0]["joint"].clone();
     let inspected = run(&mut s, "joint.inspect", json!({"joint": closing}));
     let joint = &inspected["joints"][0];
@@ -8843,6 +9227,7 @@ fn hinged_to_root(n: u64, joints: u64) -> Session {
         constraint: None,
         center_faces: false,
         dynamics: Vec::new(),
+        reverse: false,
     };
     let mut s = Session::default();
     let doc = s.doc_mut();
@@ -8947,6 +9332,7 @@ fn a_body_move_holds_the_most_joints_with_one_look_at_the_design() {
         constraint: None,
         center_faces: false,
         dynamics: Vec::new(),
+        reverse: false,
     };
     let n = 100_000u64;
     let mut s = Session::default();
@@ -8954,7 +9340,8 @@ fn a_body_move_holds_the_most_joints_with_one_look_at_the_design() {
     doc.components = vec![
         Component { id: part, name: "Part".into(), parent: 0, ..Default::default() },
         Component { id: moved, name: "Moved".into(), parent: 0, ..Default::default() },
-    ];
+    ]
+    .into();
     // Each pair of placements shares a place, and the odd one is turned about Z by an angle of
     // its own.
     doc.occurrences = (1..=n)
@@ -9340,6 +9727,7 @@ fn a_solve_of_the_most_conflicts_names_their_parts_from_one_look() {
         constraint: None,
         center_faces: false,
         dynamics: Vec::new(),
+        reverse: false,
     };
     let mut s = Session::default();
     let doc = s.doc_mut();
@@ -9403,6 +9791,7 @@ fn listing_the_most_joints_looks_their_parts_up_once() {
         constraint: None,
         center_faces: false,
         dynamics: Vec::new(),
+        reverse: false,
     };
     let mut s = Session::default();
     let doc = s.doc_mut();
@@ -9567,6 +9956,598 @@ fn a_huge_joint_index_or_link_number_names_nothing_and_is_refused() {
     assert_eq!(s.doc.to_json(), before, "nothing changed");
 }
 
+/// The reaches of a drag lay the joint graph out once: each reach takes up the layout the reach
+/// before it carried on (every solve and reach on it is checked against one laid out afresh, as in
+/// every test). Anything else run in between drops it, as do a command that fails and a change made
+/// to the document directly: the reach after lays the graph out again and carries that on.
+#[test]
+fn a_reach_takes_up_the_layout_the_reach_before_carried_on() {
+    let (mut s, p0, _) = four_bar();
+    // Three places of the crank's pin, 20 from its pivot, in turn: each reach moves the linkage, also
+    // the one after an undo.
+    let places = [[-12.0, 16.0], [-16.0, 12.0], [-20.0, 0.0]];
+    let reach = |s: &mut Session, k: usize| {
+        super::solve_counts::take_shared();
+        let [x, y] = places[k % places.len()];
+        run(s, "joint.reach", json!({"occurrence": "Coupler", "at": [p0.x, p0.y, p0.z], "point": [x, y, p0.z]}));
+        super::solve_counts::take_shared()
+    };
+    assert!(reach(&mut s, 0).0 >= 1, "the first reach lays the graph out");
+    for k in 1..5 {
+        let (laid, served) = reach(&mut s, k);
+        assert_eq!((laid, served > 0), (0, true), "reach {k}: served the layout carried on");
+    }
+    type Between = fn(&mut Session);
+    let between: [(&str, Between); 9] = [
+        ("a command that reads", |s| {
+            run(s, "joint.list", json!({}));
+        }),
+        ("undo", |s| {
+            run(s, "edit.undo", json!({}));
+        }),
+        ("undo and redo", |s| {
+            run(s, "edit.undo", json!({}));
+            run(s, "edit.redo", json!({}));
+        }),
+        ("a joint suppressed", |s| {
+            run(s, "joint.edit", json!({"joint": "Rocker pin", "suppressed": true}));
+        }),
+        ("a joint no longer suppressed", |s| {
+            run(s, "joint.edit", json!({"joint": "Rocker pin", "suppressed": false}));
+        }),
+        ("an occurrence grounded", |s| {
+            let rocker = occ(s, "Rocker");
+            run(s, "occurrence.ground", json!({"occurrence": rocker, "grounded": true}));
+        }),
+        ("an occurrence no longer grounded", |s| {
+            let rocker = occ(s, "Rocker");
+            run(s, "occurrence.ground", json!({"occurrence": rocker, "grounded": false}));
+        }),
+        ("a command that fails", |s| {
+            assert!(s.execute("joint.reach", &json!({"occurrence": "Coupler", "point": "nowhere"})).is_err());
+        }),
+        ("a change made to the document", |s| {
+            s.doc_mut();
+        }),
+    ];
+    for (k, (what, between)) in between.into_iter().enumerate() {
+        between(&mut s);
+        let k = 5 + 2 * k;
+        assert!(reach(&mut s, k).0 >= 1, "{what}: laid out again");
+        let (laid, served) = reach(&mut s, k + 1);
+        assert_eq!((laid, served > 0), (0, true), "{what}: then carried on again");
+    }
+}
+
+/// A layout carried on from a reach is not taken up once the document is written through the
+/// session's own field, which goes through none of its commands: an arm on a hinge at the middle of
+/// a base's top face, whose body is then moved by its offset, in place or in a new document. The
+/// reach after lays the graph out on the document as it is, and the one after that is served.
+#[test]
+fn a_reach_lays_out_again_after_a_write_to_the_document_itself() {
+    let mut s = Session::default();
+    part(&mut s, "Base", [0.0, 0.0, 0.0]);
+    part(&mut s, "Arm", [0.0, 0.0, 2.0]);
+    let base = occ(&s, "Base");
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    let (a, b) = (json!({"occurrence": "Base", "face": [1, 1, 2]}), json!({"occurrence": "Arm", "face": [1, 1, 2]}));
+    run(&mut s, "joint.create", json!({"type": "revolute", "a": a, "b": b, "flip": true, "name": "Hinge"}));
+    let body = s.model.state().bodies.first().map(|b| b.name.clone()).expect("the base's body");
+    let reach = |s: &mut Session, to: [f64; 3]| {
+        super::solve_counts::take_shared();
+        run(s, "joint.reach", json!({"occurrence": "Arm", "at": [2, 1, 3], "point": to}));
+        super::solve_counts::take_shared()
+    };
+    assert!(reach(&mut s, [1.0, 2.0, 3.0]).0 >= 1, "the first reach lays the graph out");
+    let (laid, served) = reach(&mut s, [0.0, 1.0, 3.0]);
+    assert_eq!((laid, served > 0), (0, true), "served the layout carried on");
+    type Write = fn(&mut Session, &str, solidcraft_doc::Mat);
+    let writes: [(&str, Write); 2] = [
+        ("in place", |s, body, offset| {
+            std::sync::Arc::make_mut(&mut s.doc).body_offsets.insert(body.into(), offset);
+        }),
+        ("a new document", |s, body, offset| {
+            let mut doc = (*s.doc).clone();
+            doc.body_offsets.insert(body.into(), offset);
+            s.doc = std::sync::Arc::new(doc);
+        }),
+    ];
+    for (k, (what, write)) in writes.into_iter().enumerate() {
+        let x = 4.0 * (k + 1) as f64;
+        let revision = s.doc_revision();
+        write(&mut s, &body, solidcraft_doc::rigid(Vec3::new(x, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
+        assert_eq!(s.doc_revision(), revision, "{what}: the session is not told");
+        assert!(reach(&mut s, [x + 1.0, 2.0, 3.0]).0 >= 1, "{what}: laid out again");
+        let (laid, served) = reach(&mut s, [x, 1.0, 3.0]);
+        assert_eq!((laid, served > 0), (0, true), "{what}: then carried on again");
+    }
+}
+
+/// `s` saved, with what the save says, and opened again from its design alone.
+fn saved_and_reopened(s: &mut Session, name: &str) -> (Value, Session) {
+    let dir = std::env::temp_dir().join(format!("solidcraft-capture-cache-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("design.sc").to_string_lossy().to_string();
+    let saved = run(s, "file.save_as", json!({"path": path}));
+    let _ = std::fs::remove_dir_all(&dir);
+    (saved, Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()))
+}
+
+fn boxed_component(s: &mut Session, name: &str, parent: &str, grounded: bool, y: f64) {
+    run(s, "component.create", json!({"name": name, "parent": parent, "grounded": grounded, "activate": true}));
+    run(s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, y, 0], "body_name": format!("{name}b")}));
+}
+
+/// Two parts joined after a Capture Position moved one of them by the parameter `d`, neither held
+/// by anything fixed: `B` is captured, `E` is carried along.
+fn carried_pair() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "d", "expression": "40.3 mm"}));
+    boxed_component(&mut s, "B", "root", false, 30.0);
+    boxed_component(&mut s, "E", "root", false, 120.0);
+    let face = |body: &str, y: f64, occurrence: &str| json!({"face": [5.0, y, 10.0], "body": body, "occurrence": occurrence});
+    run(&mut s, "joint.create", json!({"type": "planar", "a": face("Eb", 125.0, "E:1"), "b": face("Bb", 35.0, "B:1"), "name": "Flat"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "B:1", "translate": [0, "d", 0], "capture": false}));
+    run(&mut s, "component.capture_position", json!({}));
+    run(&mut s, "joint.as_built", json!({"type": "rigid", "a": "B:1", "b": "E:1", "name": "Weld"}));
+    s
+}
+
+/// A Capture Position moves a part, and a joint made after it carries another part along, with
+/// neither held by anything fixed (#32931). The carried part kept no start of its own, so each
+/// evaluation replayed the captured move from where the last one left the two: they went 40.3 mm
+/// further every time the design was opened, and no save kept the model cache.
+#[test]
+fn a_part_carried_by_a_captured_one_stays_put_across_opens_and_its_cache_is_saved_32931() {
+    let mut s = carried_pair();
+    let y = |s: &Session, name: &str| place(s, name, Vec3::ZERO).y;
+    let (b, e) = (y(&s, "B"), y(&s, "E"));
+    for open in 0..3 {
+        let (saved, again) = saved_and_reopened(&mut s, "carried");
+        assert!(saved.get("cache_not_saved").is_none(), "open {open}: {saved}");
+        s = again;
+        assert!((y(&s, "B") - b).abs() < 1e-6 && (y(&s, "E") - e).abs() < 1e-6, "open {open}: B {} from {b}, E {} from {e}", y(&s, "B"), y(&s, "E"));
+    }
+    // The captured move still follows its parameter, by as much as the parameter changes.
+    run(&mut s, "parameters.change", json!({"name": "d", "expression": "50.3 mm"}));
+    assert!((y(&s, "B") - b - 10.0).abs() < 1e-6 && (y(&s, "E") - e - 10.0).abs() < 1e-6, "B {}, E {}", y(&s, "B"), y(&s, "E"));
+    assert!(s.model.is_current(&s.doc));
+}
+
+/// Three parts in a row, the first captured 5 mm along and carrying the others by rigid joints.
+fn three_carried() -> Session {
+    let mut s = Session::default();
+    for (name, y) in [("X", 0.0), ("Y", 30.0), ("Z", 60.0)] {
+        boxed_component(&mut s, name, "root", false, y);
+    }
+    run(&mut s, "joint.as_built", json!({"type": "rigid", "a": "X:1", "b": "Y:1", "name": "W1"}));
+    run(&mut s, "joint.as_built", json!({"type": "rigid", "a": "Y:1", "b": "Z:1", "name": "W2"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "X:1", "translate": [0, 5, 0], "capture": false}));
+    run(&mut s, "component.capture_position", json!({}));
+    s
+}
+
+fn stand_at(s: &Session, y: [f64; 3], what: &str) {
+    let again = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    for (s, how) in [(s, "live"), (&again, "opened again")] {
+        let got = ["X", "Y", "Z"].map(|n| place(s, n, Vec3::ZERO).y);
+        assert!(got.iter().zip(y).all(|(g, y)| (g - y).abs() < 1e-6), "{what}, {how}: {got:?}, not {y:?}");
+        assert!(s.model.is_current(&s.doc), "{what}, {how}");
+    }
+}
+
+/// A Capture Position suppressed, deleted or brought back takes the parts its part carries with
+/// it, once and by its own move (#32931). They went the captured move further each time.
+#[test]
+fn a_capture_suppressed_deleted_or_undone_takes_the_carried_parts_with_it_32931() {
+    let mut s = carried_pair();
+    let y = |s: &Session| ["B", "E"].map(|n| place(s, n, Vec3::ZERO).y);
+    let at = y(&s);
+    let moved = |s: &Session, by: f64, what: &str| {
+        let again = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        for (s, how) in [(s, "live"), (&again, "opened again")] {
+            let now = y(s);
+            assert!(now.iter().zip(&at).all(|(n, a)| (n - a - by).abs() < 1e-6), "{what}, {how}: {now:?}, not {by} from {at:?}");
+            assert!(s.model.is_current(&s.doc), "{what}, {how}");
+        }
+    };
+    let first = s.doc.features.last().unwrap().id;
+    run(&mut s, "timeline.suppress", json!({"feature": first, "suppressed": true}));
+    moved(&s, -40.3, "suppressed");
+    run(&mut s, "timeline.suppress", json!({"feature": first, "suppressed": false}));
+    moved(&s, 0.0, "unsuppressed");
+    run(&mut s, "occurrence.move", json!({"occurrence": "B:1", "translate": [0, 10, 0], "capture": false}));
+    run(&mut s, "component.capture_position", json!({}));
+    moved(&s, 10.0, "captured twice");
+    run(&mut s, "timeline.delete", json!({"feature": first}));
+    moved(&s, -30.3, "the first deleted");
+    run(&mut s, "edit.undo", json!({}));
+    moved(&s, 10.0, "undone");
+    let second = s.doc.features.last().unwrap().id;
+    run(&mut s, "timeline.delete", json!({"features": [first, second]}));
+    moved(&s, -40.3, "both deleted");
+    assert!(s.doc.occurrences.iter().all(|o| o.base_transform.is_none()));
+}
+
+/// Parts no longer carried by a captured one stay where they are shown: its joint deleted or
+/// suppressed, or one of them grounded (#32931).
+#[test]
+fn a_carried_part_let_go_or_grounded_stays_where_it_is_32931() {
+    for (what, command, p) in [
+        ("joint deleted", "joint.delete", json!({"joint": "W1"})),
+        ("joint suppressed", "joint.edit", json!({"joint": "W1", "suppressed": true})),
+        ("grounded", "occurrence.ground", json!({"occurrence": "Y:1", "grounded": true})),
+    ] {
+        let mut s = three_carried();
+        run(&mut s, command, p);
+        stand_at(&s, [5.0; 3], what);
+        run(&mut s, "timeline.compute_all", json!({}));
+        stand_at(&s, [5.0; 3], what);
+        run(&mut s, "edit.undo", json!({}));
+        stand_at(&s, [5.0; 3], &format!("{what}, undone"));
+    }
+}
+
+/// A part grounded inside a component that a Capture Position moves stands where it is grounded
+/// each time the design is opened (#32931). It went back by the captured move every time.
+#[test]
+fn a_part_grounded_inside_a_captured_component_stays_across_opens_32931() {
+    for grounded_first in [true, false] {
+        let mut s = Session::default();
+        boxed_component(&mut s, "A", "root", true, 0.0);
+        boxed_component(&mut s, "C", "root", false, 60.0);
+        boxed_component(&mut s, "E", "C", false, 90.0);
+        let ground = json!({"occurrence": "E:1", "grounded": true});
+        if grounded_first {
+            run(&mut s, "occurrence.ground", ground.clone());
+        }
+        run(&mut s, "joint.as_built", json!({"type": "slider", "a": "C:1", "b": "A:1", "name": "Rail"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "C:1", "translate": [0, 0, 4], "capture": false}));
+        run(&mut s, "component.capture_position", json!({}));
+        if !grounded_first {
+            run(&mut s, "occurrence.ground", ground);
+        }
+        let at = |s: &Session| ["C", "E"].map(|n| place(s, n, Vec3::ZERO));
+        let first = at(&s);
+        for open in 0..3 {
+            s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            let now = at(&s);
+            assert!(now.iter().zip(&first).all(|(a, b)| near(*a, *b)), "open {open}, grounded first {grounded_first}: {now:?} from {first:?}");
+            assert!(s.model.is_current(&s.doc));
+        }
+    }
+}
+
+/// Two parts of a group nothing fixed holds, one captured, and a joint to a grounded part held
+/// from a later Capture Position (`Joint::starts_at`). Rolled back to between the two captures,
+/// both stand where they did before that joint, at each opening, and the save keeps the model
+/// cache (#32931): the joint was taken to place them already, and the carried part lost its start.
+#[test]
+fn a_carried_part_keeps_its_start_before_a_joint_held_from_a_later_capture_32931() {
+    for held in ["E:1", "B:1"] {
+        let mut s = carried_pair();
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        boxed_component(&mut s, "A", "root", true, 0.0);
+        boxed_component(&mut s, "D", "root", false, 300.0);
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let between = s.doc.features.len();
+        run(&mut s, "occurrence.move", json!({"occurrence": "D:1", "translate": [0, 40, 0], "capture": false}));
+        run(&mut s, "component.capture_position", json!({}));
+        let at = |s: &Session| ["B", "E"].map(|n| place(s, n, Vec3::ZERO));
+        let stood = at(&s);
+        // The joint holds the parts where they are, so it moves nothing and is put on the later
+        // marker by hand, in the design as it was before the joint.
+        let mut doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+        let marker = doc.features.last().unwrap().id;
+        run(&mut s, "joint.as_built", json!({"type": "rigid", "a": held, "b": "A:1", "name": "Hold"}));
+        let mut hold = s.doc.assembly.joints.iter().find(|j| j.name == "Hold").unwrap().clone();
+        hold.starts_at = Some(marker);
+        doc.assembly.joints.push(hold);
+        let mut s = Session::new(doc);
+        let stands = |s: &Session, when: &str| {
+            let now = at(s);
+            assert!(now.iter().zip(&stood).all(|(a, b)| near(*a, *b)), "{held}, {when}: {now:?}, not {stood:?}");
+            assert!(s.model.is_current(&s.doc), "{held}, {when}");
+        };
+        stands(&s, "opened");
+        run(&mut s, "timeline.rollback", json!({"position": between}));
+        stands(&s, "rolled back");
+        for open in 1..=3 {
+            let (saved, again) = saved_and_reopened(&mut s, "held-later");
+            assert!(saved.get("cache_not_saved").is_none(), "{held}, opening {open}: {saved}");
+            s = again;
+            stands(&s, &format!("rolled back, opening {open}"));
+        }
+        run(&mut s, "timeline.rollback", json!({"position": "end"}));
+        stands(&s, "at the end again");
+        let (saved, again) = saved_and_reopened(&mut s, "held-later-end");
+        assert!(saved.get("cache_not_saved").is_none(), "{held}, at the end: {saved}");
+        stands(&again, "at the end, opened again");
+    }
+}
+
+/// A joint of a group nothing fixed holds, driven after the capture and not captured itself
+/// (#32931): the refresh swung between the driven and the captured places and ended with a model
+/// of neither, so the save left its cache out and the drive was lost.
+#[test]
+fn a_joint_driven_after_a_capture_in_a_loose_group_holds_and_its_cache_is_saved_32931() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "d", "expression": "40.3 mm"}));
+    boxed_component(&mut s, "D", "root", false, 90.0);
+    boxed_component(&mut s, "E", "D", false, 120.0);
+    let face = |body: &str, y: f64, occurrence: &str| json!({"face": [5.0, y, 10.0], "body": body, "occurrence": occurrence});
+    run(&mut s, "joint.create", json!({"type": "revolute", "a": face("Eb", 125.0, "E:1"), "b": face("Db", 95.0, "D:1"), "name": "Turn"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "D:1", "translate": [0, "d", 0], "axis": [0, 0, 1], "angle": "31 deg", "capture": false}));
+    run(&mut s, "component.capture_position", json!({}));
+    let turned = |s: &Session| s.doc.assembly.joints.iter().find(|j| j.name == "Turn").unwrap().values[0];
+    run(&mut s, "joint.drive", json!({"joint": "Turn", "value": 3.1}));
+    assert!((turned(&s) - 3.1_f64.to_radians()).abs() < 1e-9, "driven to {}", turned(&s));
+    assert!(s.model.is_current(&s.doc), "the model is the design's after the drive");
+    let (saved, again) = saved_and_reopened(&mut s, "driven");
+    assert!((turned(&s) - 3.1_f64.to_radians()).abs() < 1e-9, "{} once saved", turned(&s));
+    assert!(saved.get("cache_not_saved").is_none(), "{saved}");
+    assert!(again.model.is_current(&again.doc));
+}
+
+/// A joint driven away from its captured value, and the design saved so (#32931): opening puts the
+/// parts back where the capture has them, and the model is the design's as it then stands.
+#[test]
+fn a_design_saved_with_a_joint_driven_off_its_capture_opens_current_32931() {
+    let mut s = Session::default();
+    for (name, parent) in [("A", "root"), ("B", "A"), ("C", "B"), ("D", "A"), ("E", "C")] {
+        run(&mut s, "component.create", json!({"name": name, "parent": parent, "grounded": name == "A", "activate": true}));
+    }
+    run(&mut s, "joint.as_built", json!({"type": "revolute", "a": "E:1", "b": "A:1", "name": "Turn"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "C:1", "translate": [9.99, 0, 0], "capture": false}));
+    run(&mut s, "joint.as_built", json!({"type": "cylindrical", "a": "C:1", "b": "D:1", "name": "Rod"}));
+    run(&mut s, "joint.as_built", json!({"type": "planar", "a": "E:1", "b": "B:1", "name": "Flat"}));
+    run(&mut s, "component.capture_position", json!({}));
+    run(&mut s, "joint.drive", json!({"joint": "Flat", "value": 1.55}));
+    let (_, mut again) = saved_and_reopened(&mut s, "off");
+    assert!(again.model.is_current(&again.doc), "the model is the design's once it is open");
+    let (saved, _) = saved_and_reopened(&mut again, "off-again");
+    assert!(saved.get("cache_not_saved").is_none(), "{saved}");
+}
+
+/// The box of the body `solid.box` made in `part`, in the world (`shown_box` has the parts inside
+/// `part` too).
+fn own_box(s: &mut Session, part: &str) -> [Vec3; 2] {
+    let world = s.world_state().unwrap();
+    let b = world.bodies.iter().find(|b| b.name == format!("{part}Box")).unwrap().body.exact_bounds().unwrap();
+    [b.min, b.max]
+}
+
+fn own_box_at(s: &mut Session, part: &str, min: [f64; 3], max: [f64; 3]) -> bool {
+    let [lo, hi] = own_box(s, part);
+    near(lo, Vec3::from(min)) && near(hi, Vec3::from(max))
+}
+
+/// `Gate` with `Bolt` inside it and `Latch` inside that, a box each, nothing of them grounded or
+/// joined to the grounded `Frame`; the joints of `joints` (first part, second part) in order.
+fn gate(kind: &str, joints: &[(&str, &str)]) -> Session {
+    gate_in("root", kind, joints)
+}
+
+/// `gate`, with the gate inside `parent` (the root or the frame).
+fn gate_in(parent: &str, kind: &str, joints: &[(&str, &str)]) -> Session {
+    let mut s = Session::default();
+    for (name, parent) in [("Frame", "root"), ("Gate", parent), ("Bolt", "Gate"), ("Latch", "Bolt")] {
+        run(&mut s, "component.create", json!({"name": name, "parent": parent}));
+    }
+    for (name, corner, size) in [("Gate", [0, 0, 0], [60, 30, 8]), ("Bolt", [20, 12, 8], [25, 6, 6]), ("Latch", [30, 13, 14], [4, 4, 4])] {
+        run(&mut s, "component.activate", json!({"component": name}));
+        let params =
+            json!({"length": size[0], "width": size[1], "height": size[2], "corner": corner, "operation": "new", "body_name": format!("{name}Box")});
+        run(&mut s, "solid.box", params);
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    for (i, (a, b)) in joints.iter().enumerate() {
+        // The same point and axes on both parts, so the joints hold the parts as they are drawn.
+        let side = |part: &str| json!({"occurrence": occ(&s, part), "point": [32, 15, 8], "z": [0, 0, 1], "x": [1, 0, 0]});
+        let params = json!({"type": kind, "name": format!("J{i}"), "flip": true, "a": side(a), "b": side(b)});
+        let r = run(&mut s, "joint.create", params);
+        assert_eq!((r["errors"].clone(), r["conflicts"].clone()), (json!([]), json!([])), "{r}");
+    }
+    s
+}
+
+/// A part jointed to the component it sits in, moved and captured, is put back on its joint and
+/// leaves the component where it is, whichever was picked first: rebuilding and opening the design
+/// move nothing. Held inside its container, the part pushed the container away, further at every
+/// rebuild and opening (#39892).
+#[test]
+fn a_captured_part_jointed_to_its_container_leaves_the_container_where_it_is() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-39892-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let at_home = |s: &mut Session, when: &str| {
+        for (part, min, max) in [("Gate", [0.0, 0.0, 0.0], [60.0, 30.0, 8.0]), ("Bolt", [20.0, 12.0, 8.0], [45.0, 18.0, 14.0])] {
+            assert!(own_box_at(s, part, min, max), "{when}: {part} at {:?}", own_box(s, part));
+        }
+    };
+    for (kind, pair) in [("slider", ("Bolt", "Gate")), ("slider", ("Gate", "Bolt")), ("revolute", ("Bolt", "Gate"))] {
+        let what = format!("{kind} {pair:?}");
+        let mut s = gate(kind, &[pair]);
+        at_home(&mut s, &format!("{what}, joined"));
+        let bolt = occ(&s, "Bolt");
+        run(&mut s, "occurrence.move", json!({"occurrence": bolt, "translate": [10, 0, 0], "capture": false}));
+        let captured = run(&mut s, "component.capture_position", json!({}));
+        assert_eq!(captured["captured"], 1, "{what}: {captured}");
+        at_home(&mut s, &format!("{what}, captured"));
+        // A sketch after the capture that reads where the gate is.
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+        run(&mut s, "sketch.project", json!({"refs": [{"body": "GateBox"}]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "timeline.compute_all", json!({}));
+        at_home(&mut s, &format!("{what}, rebuilt"));
+        let path = dir.join("gate.sc");
+        let mut saved = run(&mut s, "file.save_as", json!({"path": path}));
+        for opening in 1..=2 {
+            assert!(saved.get("cache_not_saved").is_none(), "{what}, opening {opening}: {saved}");
+            let mut opened = Session::default();
+            run(&mut opened, "doc.open", json!({"path": path}));
+            at_home(&mut opened, &format!("{what}, opening {opening}"));
+            run(&mut opened, "timeline.compute_all", json!({}));
+            at_home(&mut opened, &format!("{what}, opening {opening}, rebuilt"));
+            saved = run(&mut opened, "file.save", json!({}));
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A design an earlier build saved with the container already pushed away opens where it was
+/// saved, and stays there (#39892).
+#[test]
+fn a_container_pushed_away_before_opens_where_it_was_saved() {
+    let mut s = gate("slider", &[("Bolt", "Gate")]);
+    let (bolt, gate) = (occ(&s, "Bolt"), occ(&s, "Gate"));
+    run(&mut s, "occurrence.move", json!({"occurrence": bolt, "translate": [10, 0, 0], "capture": false}));
+    run(&mut s, "component.capture_position", json!({}));
+    let mut doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    doc.occurrences.iter_mut().find(|o| o.id == gate).unwrap().transform[3][0] = -50.0;
+    let mut opened = Session::new(doc);
+    for when in ["opened", "rebuilt", "rebuilt again"] {
+        assert!(own_box_at(&mut opened, "Gate", [-50.0, 0.0, 0.0], [10.0, 30.0, 8.0]), "{when}: {:?}", own_box(&mut opened, "Gate"));
+        assert!(own_box_at(&mut opened, "Bolt", [-30.0, 12.0, 8.0], [-5.0, 18.0, 14.0]), "{when}: {:?}", own_box(&mut opened, "Bolt"));
+        run(&mut opened, "timeline.compute_all", json!({}));
+    }
+}
+
+/// With joints down a chain of parts inside each other, the outermost one of the joined parts is
+/// held, whichever joint and side comes first (#39892).
+#[test]
+fn joints_down_nested_parts_hold_the_outermost_one() {
+    for joints in [[("Latch", "Bolt"), ("Bolt", "Gate")], [("Bolt", "Gate"), ("Latch", "Bolt")], [("Latch", "Gate"), ("Bolt", "Latch")]] {
+        let mut s = gate("slider", &joints);
+        let latch = occ(&s, "Latch");
+        run(&mut s, "occurrence.move", json!({"occurrence": latch, "translate": [0, 7, 0], "capture": false}));
+        run(&mut s, "component.capture_position", json!({}));
+        for when in ["captured", "rebuilt"] {
+            for (part, min, max) in [
+                ("Gate", [0.0, 0.0, 0.0], [60.0, 30.0, 8.0]),
+                ("Bolt", [20.0, 12.0, 8.0], [45.0, 18.0, 14.0]),
+                ("Latch", [30.0, 13.0, 14.0], [34.0, 17.0, 18.0]),
+            ] {
+                assert!(own_box_at(&mut s, part, min, max), "{joints:?}, {when}: {part} at {:?}", own_box(&mut s, part));
+            }
+            run(&mut s, "timeline.compute_all", json!({}));
+        }
+    }
+}
+
+/// `keep_joints` takes the part the solver holds as held: the gate the first joint's bolt sits
+/// in, so the arm between them moves with the bolt on it and the gate stays. A grounded frame the
+/// gate is inside, which no joint reaches, is not that part (#39892).
+#[test]
+fn keep_joints_leaves_the_container_of_the_first_joints_part() {
+    for parent in ["root", "Frame"] {
+        let mut s = gate_in(parent, "rigid", &[]);
+        let frame = occ(&s, "Frame");
+        run(&mut s, "occurrence.ground", json!({"occurrence": frame, "grounded": true}));
+        run(&mut s, "component.create", json!({"name": "Arm", "parent": "root", "grounded": false}));
+        run(&mut s, "component.activate", json!({"component": "Arm"}));
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [30, 40, 0], "operation": "new", "body_name": "ArmBox"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        for (name, a, b) in [("First", "Bolt", "Arm"), ("Second", "Arm", "Gate")] {
+            let side = |part: &str| json!({"occurrence": occ(&s, part), "point": [32, 15, 8], "z": [0, 0, 1], "x": [1, 0, 0]});
+            let params = json!({"type": "rigid", "name": name, "flip": true, "a": side(a), "b": side(b)});
+            run(&mut s, "joint.create", params);
+        }
+        let arm = occ(&s, "Arm");
+        run(&mut s, "occurrence.move", json!({"occurrence": arm, "translate": [10, 0, 0], "keep_joints": true}));
+        for (part, min, max) in [
+            ("Gate", [0.0, 0.0, 0.0], [60.0, 30.0, 8.0]),
+            ("Arm", [40.0, 40.0, 0.0], [45.0, 45.0, 5.0]),
+            ("Bolt", [30.0, 12.0, 8.0], [55.0, 18.0, 14.0]),
+        ] {
+            assert!(own_box_at(&mut s, part, min, max), "gate in {parent}: {part} at {:?}", own_box(&mut s, part));
+        }
+    }
+}
+
+/// A joint to the container that lost its origin joins nothing: the part the first joint holds is
+/// held itself, so what is joined to it is still placed (#39892).
+#[test]
+fn a_lost_joint_to_the_container_does_not_choose_the_part_to_hold() {
+    let mut s = gate("revolute", &[]);
+    part(&mut s, "Arm", [100.0, 0.0, 0.0]);
+    run(&mut s, "component.create", json!({"name": "Pin", "parent": "Gate"}));
+    run(&mut s, "component.activate", json!({"component": "Pin"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "PinSketch"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [80, 0], "radius": 5, "id": "c1"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 20}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let at = |part: &str| json!({"occurrence": part, "point": [80, 0, 30], "z": [0, 1, 0], "x": [1, 0, 0]});
+    run(&mut s, "joint.create", json!({"type": "revolute", "name": "Turn", "flip": false, "a": at("Pin"), "b": at("Arm")}));
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type": "revolute", "name": "Seat", "a": {"occurrence": "Pin", "circle": [85, 0, 20]}, "b": {"occurrence": "Gate", "face": [30, 5, 8]}}),
+    );
+    // The circle the second joint is made from goes.
+    run(&mut s, "sketch.edit", json!({"sketch": "PinSketch"}));
+    run(&mut s, "sketch.delete", json!({"entities": ["c1"]}));
+    run(&mut s, "sketch.circle.center", json!({"center": [80, 0], "radius": 5, "id": "c2"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let seat = run(&mut s, "joint.inspect", json!({"joint": "Seat"}))["joints"][0].clone();
+    assert!(!seat["errors"].as_array().is_none_or(Vec::is_empty), "{seat}");
+    let (gate, pin, arm) = (shown_box(&mut s, "Gate"), shown_box(&mut s, "Pin"), shown_box(&mut s, "Arm"));
+    let r = run(&mut s, "joint.drive", json!({"joint": "Turn", "value": 40}));
+    assert_eq!(r["moved"], true, "{r}");
+    let same = |a: [Vec3; 2], b: [Vec3; 2]| near(a[0], b[0]) && near(a[1], b[1]);
+    assert!(same(shown_box(&mut s, "Gate"), gate) && same(shown_box(&mut s, "Pin"), pin), "the pin and the gate stay");
+    assert!(!same(shown_box(&mut s, "Arm"), arm), "the arm turns");
+}
+
+/// The same joint in a linked design made flexible: driven here the inner part moves as it does
+/// in its own design, the container stays, and saving and opening move nothing (#39892).
+#[test]
+fn a_flexible_subassembly_holds_the_container_of_its_first_joints_part() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-39892-flexible-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (unit, host) = (dir.join("unit.sc"), dir.join("host.sc"));
+    let boxes = |s: &Session, up: f64| -> Vec<[i64; 6]> {
+        let mut out: Vec<[i64; 6]> = s
+            .world_state()
+            .unwrap()
+            .bodies
+            .iter()
+            .map(|b| {
+                let x = b.body.exact_bounds().unwrap();
+                [x.min.x, x.min.y, x.min.z - up, x.max.x, x.max.y, x.max.z - up].map(|v| (v * 1e3).round() as i64)
+            })
+            .collect();
+        out.sort_unstable();
+        out
+    };
+    let mut source = gate("slider", &[("Bolt", "Gate")]);
+    run(&mut source, "file.save_as", json!({"path": unit}));
+    let home = boxes(&source, 0.0);
+    let gate_box = [0, 0, 0, 60_000, 30_000, 8_000];
+    assert!(home.contains(&gate_box), "{home:?}");
+    run(&mut source, "joint.drive", json!({"joint": "J0", "value": 10}));
+    let driven = boxes(&source, 0.0);
+    assert!(driven != home && driven.contains(&gate_box), "the bolt moves on the gate: {driven:?}");
+
+    let mut s = Session::default();
+    let top = run(&mut s, "component.insert_design", json!({"path": unit, "translate": [0, 0, 50], "structure": true}))["component"].clone();
+    run(&mut s, "component.link_mode", json!({"component": top, "flexible": true}));
+    assert_eq!(boxes(&s, 50.0), home, "made flexible, nothing moves");
+    let r = run(&mut s, "joint.drive", json!({"joint": "J0", "value": 10}));
+    assert_eq!(r["moved"], true, "{r}");
+    assert_eq!(boxes(&s, 50.0), driven, "driven as in its own design");
+    run(&mut s, "file.save_as", json!({"path": host}));
+    for opening in 1..=2 {
+        let mut opened = Session::default();
+        run(&mut opened, "doc.open", json!({"path": host}));
+        assert_eq!(boxes(&opened, 50.0), driven, "opening {opening}");
+        run(&mut opened, "timeline.compute_all", json!({}));
+        assert_eq!(boxes(&opened, 50.0), driven, "opening {opening}, rebuilt");
+        run(&mut opened, "file.save", json!({}));
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// The bodies of one imported STEP file have the same edge names. A joint on an edge of the second
 /// or third body sits on that edge; it used to sit, without an error, on the first body's.
 #[test]
@@ -9594,4 +10575,487 @@ fn a_joint_on_an_edge_of_an_imported_body_sits_on_that_body() {
         assert!((at[0] - x).abs() < 1e-6 && at[1].abs() < 1e-6 && (at[2] - 10.0).abs() < 1e-6, "{name} sits at {at:?}, not on its edge at x = {x}");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A planar joint between two faces that look the same way needs B turned over. Joints made
+/// before may not allow that: the conflict says that Flip is what makes the joints fit, and with
+/// Flip on they do (#15317). A conflict that Flip does not solve names no Flip.
+#[test]
+fn a_conflict_that_flip_would_solve_says_so() {
+    let mut s = Session::default();
+    for (name, x, grounded) in [("A", 0, true), ("B", 20, false)] {
+        run(&mut s, "component.create", json!({"name": name, "parent": "root", "grounded": grounded}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "operation": "new", "body_name": name}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+    }
+    // The first joint pulls B onto A: from then on B's faces are where A's are.
+    let planar = |face: [f64; 3], b_at: f64, flip: bool| {
+        let b = [face[0] + b_at, face[1], face[2]];
+        json!({"type": "planar", "flip": flip, "a": {"occurrence": "A:1", "face": face}, "b": {"occurrence": "B:1", "face": b}})
+    };
+    // Tops level, backs level: B can only slide along x.
+    for (face, b_at) in [([5.0, 5.0, 10.0], 20.0), ([5.0, 10.0, 5.0], 0.0)] {
+        let r = run(&mut s, "joint.create", planar(face, b_at, true));
+        assert_eq!(r["conflicts"], json!([]), "{r}");
+    }
+    let r = run(&mut s, "joint.create", planar([10.0, 5.0, 5.0], 0.0, false));
+    let conflicts = r["conflicts"].as_array().unwrap();
+    assert_eq!(conflicts.len(), 1, "{r}");
+    assert!(conflicts[0]["why"].as_str().unwrap().contains("180.000°"), "{r}");
+    for key in ["why", "message"] {
+        let text = conflicts[0][key].as_str().unwrap();
+        assert!(text.ends_with("the joints fit with this joint's Flip turned on"), "{key}: {text}");
+    }
+    // The Browser's mark says it too, whose placement-only solve names no loop.
+    run(&mut s, "component.create", json!({"name": "C", "parent": "root"}));
+    let marked: Vec<&String> = s.joint_issues().conflicts.values().collect();
+    assert!(matches!(marked[..], [why] if why.ends_with("this joint's Flip turned on")), "{marked:?}");
+    let r = run(&mut s, "joint.edit", json!({"joint": r["joint"], "flip": true}));
+    assert_eq!(r["conflicts"], json!([]), "{r}");
+
+    // A left face against a right one, 3 further on: as far off with Flip either way.
+    let left = json!({"type": "planar", "flip": true, "offset": 3, "a": {"occurrence": "A:1", "face": [0, 5, 5]}, "b": {"occurrence": "B:1", "face": [0, 5, 5]}});
+    let r = run(&mut s, "joint.create", left);
+    let conflicts = r["conflicts"].as_array().unwrap();
+    assert_eq!(conflicts.len(), 1, "{r}");
+    assert!(!conflicts[0]["why"].as_str().unwrap().contains("Flip"), "{r}");
+}
+
+/// A joint driven after a Capture Position opens where it was saved, not at its captured value, and
+/// can still be captured or put back there (#44017).
+#[test]
+fn a_joint_driven_after_a_capture_opens_where_it_was_saved() {
+    let b = Vec3::new(25.0, 5.0, 0.0);
+    for (kind, first) in [("slider", Some(3.0)), ("slider", None), ("revolute", Some(30.0)), ("revolute", None)] {
+        let mut s = two_cubes();
+        run(&mut s, "joint.create", json!({"type": kind, "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}, "name": "Rail"}));
+        if let Some(first) = first {
+            run(&mut s, "joint.drive", json!({"joint": "Rail", "value": first}));
+        }
+        run(&mut s, "component.capture_position", json!({}));
+        let captured = (s.doc.assembly.joints[0].values.clone(), place(&s, "B", b), place(&s, "B", Vec3::ZERO));
+        run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 50}));
+        let saved = (s.doc.assembly.joints[0].values.clone(), place(&s, "B", b), place(&s, "B", Vec3::ZERO));
+        assert_ne!(captured.0, saved.0);
+
+        let open = |s: &Session| Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        let is_at = |s: &Session, at: &(Vec<f64>, Vec3, Vec3), when: &str| {
+            assert!((s.doc.assembly.joints[0].values[0] - at.0[0]).abs() < 1e-9, "{kind} {first:?} {when}: {:?}", s.doc.assembly.joints[0].values);
+            assert!(near(place(s, "B", b), at.1) && near(place(s, "B", Vec3::ZERO), at.2), "{kind} {first:?} {when}: B has moved");
+        };
+        let mut opened = open(&s);
+        is_at(&opened, &saved, "opened");
+        assert!(opened.model.is_current(&opened.doc), "the model is the design's");
+        assert_eq!(opened.uncaptured_joint_count(), 1, "the drive is still not captured");
+        opened.refresh();
+        is_at(&opened, &saved, "computed again");
+        run(&mut opened, "parameters.add", json!({"name": "other", "expression": "5 mm"}));
+        is_at(&opened, &saved, "after another command");
+        is_at(&open(&opened), &saved, "opened twice");
+
+        let mut back = open(&s);
+        run(&mut back, "component.revert_position", json!({}));
+        is_at(&back, &captured, "reverted");
+        run(&mut opened, "component.capture_position", json!({}));
+        assert_eq!(opened.uncaptured_joint_count(), 0);
+        is_at(&open(&opened), &saved, "captured and opened");
+    }
+}
+
+/// Where the timeline no longer comes to the captured value, opening the design places the joint by
+/// the timeline, as before (#44017).
+#[test]
+fn a_captured_joint_opens_by_a_timeline_that_changed() {
+    let mut s = two_cubes();
+    run(&mut s, "joint.create", json!({"type": "slider", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}, "name": "Rail"}));
+    run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 3}));
+    run(&mut s, "component.capture_position", json!({}));
+    run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 5}));
+    let mut doc = (*s.doc).clone();
+    for f in &mut doc.features {
+        if let solidcraft_doc::FeatureKind::CapturePosition { joints, .. } = &mut f.kind {
+            joints[0].values = vec![8.0];
+        }
+    }
+    let opened = Session::new(solidcraft_doc::Document::from_json(&doc.to_json()).unwrap());
+    assert_eq!(opened.doc.assembly.joints[0].values, vec![8.0]);
+    assert_eq!(opened.uncaptured_joint_count(), 0);
+}
+
+/// A typed value that an older file keeps on a joint standing at its captured value is let go on
+/// opening, also beside another joint that was driven on and stays where it is (#44017).
+#[test]
+fn a_driven_joint_opens_beside_one_with_a_typed_value_of_an_older_file() {
+    let mut s = two_cubes();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "C", "parent": "root", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "center": [0, 60, 0], "body_name": "CubeC"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "joint.create", json!({"type": "slider", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}, "name": "Rail"}));
+    run(&mut s, "joint.as_built", json!({"type": "slider", "a": "A:1", "b": "C:1", "name": "Other"}));
+    for joint in ["Rail", "Other"] {
+        run(&mut s, "joint.drive", json!({"joint": joint, "value": 3}));
+    }
+    run(&mut s, "component.capture_position", json!({}));
+    run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 5}));
+    let mut doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    doc.assembly.joints[1].exprs.set_value(0, Some("3 mm".into()));
+    let mut opened = Session::new(doc);
+    let values = |s: &Session| (s.doc.assembly.joints[0].values[0], s.doc.assembly.joints[1].values[0]);
+    assert_eq!(values(&opened), (5.0, 3.0));
+    assert_eq!(opened.doc.assembly.joints[1].exprs.value(0), None);
+    run(&mut opened, "joint.drive", json!({"joint": "Other", "value": 9}));
+    assert_eq!(values(&opened), (5.0, 9.0));
+}
+
+/// A joint captured by an old version, without a start value or a Capture Position step, does not
+/// put another joint, driven after its own capture, back on opening (#44017).
+#[test]
+fn a_driven_joint_opens_beside_one_captured_without_a_step() {
+    let mut s = two_cubes();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "C", "parent": "root", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "center": [0, 60, 0], "body_name": "CubeC"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "joint.create", json!({"type": "slider", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}, "name": "Rail"}));
+    run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 3}));
+    run(&mut s, "component.capture_position", json!({}));
+    run(&mut s, "joint.as_built", json!({"type": "slider", "a": "A:1", "b": "C:1", "name": "Old"}));
+    run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 5}));
+    let mut doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    let old = doc.assembly.joints.iter_mut().find(|j| j.name == "Old").unwrap();
+    (old.captured, old.base_values) = (Some(vec![0.0]), None);
+    let opened = Session::new(doc);
+    assert_eq!(opened.doc.assembly.joints[0].values, vec![5.0]);
+}
+
+/// Of a joint with several values, the driven one opens where it was saved and a typed value that an
+/// older file keeps on another is let go (#44017).
+#[test]
+fn a_joint_driven_along_opens_free_to_turn() {
+    let mut s = two_cubes();
+    run(&mut s, "joint.create", json!({"type": "cylindrical", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}, "name": "Rod"}));
+    let kind = s.doc.assembly.joints[0].kind;
+    let (turn, along) = if kind.is_angle(0) { (0, 1) } else { (1, 0) };
+    run(&mut s, "joint.drive", json!({"joint": "Rod", "index": turn, "value": 30}));
+    run(&mut s, "joint.drive", json!({"joint": "Rod", "index": along, "value": 3}));
+    run(&mut s, "component.capture_position", json!({}));
+    run(&mut s, "joint.drive", json!({"joint": "Rod", "index": along, "value": 5}));
+    let mut doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    doc.assembly.joints[0].exprs.set_value(turn, Some("30 deg".into()));
+    let opened = Session::new(doc);
+    let rod = &opened.doc.assembly.joints[0];
+    assert!((rod.values[along] - 5.0).abs() < 1e-9 && (rod.values[turn] - 30_f64.to_radians()).abs() < 1e-9, "{:?}", rod.values);
+    assert_eq!(rod.exprs.value(turn), None);
+}
+
+/// A grounded base, a bar 70 long hinged to it at the origin, about z, and a rib (20 to 250 along x)
+/// on top of the bar that `hold` ties to it (`weld`, `joint`: a rigid joint, `group`: a rigid group).
+/// The bar and the rib are each made inside the components named, outermost first; the hinge is on `hinged`.
+fn rib_on_a_nested_bar(bar_in: &[&str], rib_in: &[&str], hinged: &str, hold: &str) -> Session {
+    let mut s = Session::default();
+    let parts: [(&str, &[&str], [f64; 3], [i32; 3]); 3] = [
+        ("Base", &[], [-150.0, -150.0, -5.0], [300, 300, 5]),
+        ("Bar", bar_in, [-5.0, -5.0, 0.0], [70, 10, 8]),
+        ("Rib", rib_in, [20.0, -1.0, 8.0], [230, 2, 20]),
+    ];
+    for (name, inside, corner, [length, width, height]) in parts {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        for component in inside.iter().chain([&name]) {
+            if s.doc.find_component(component).is_none() {
+                run(&mut s, "component.create", json!({"name": component, "grounded": false}));
+            }
+            run(&mut s, "component.activate", json!({"component": component}));
+        }
+        run(&mut s, "solid.box", json!({"length": length, "width": width, "height": height, "corner": corner, "body_name": name}));
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.ground", json!({"occurrence": "Base:1", "grounded": true}));
+    hinge(&mut s, hinged, [0, 0, 0], "Hinge");
+    match hold {
+        "weld" => {
+            let world = s.world_state().unwrap();
+            let face = |name: &str, n: [f64; 3], p: [f64; 3]| {
+                let body = &world.body(name).unwrap_or_else(|| panic!("no {name}")).body;
+                let square = |f: &usize| body.face_square_level(*f, n.into(), p.into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9);
+                json!({"face": p, "body": name, "index": (0..body.face_count()).find(square).unwrap()})
+            };
+            let line = [face("Bar", [0.0, 0.0, 1.0], [35.0, -3.0, 8.0]), face("Rib", [0.0, -1.0, 0.0], [35.0, -1.0, 18.0])];
+            run(&mut s, "weld.create", json!({"weld_type": "fillet", "size": {"a": 1}, "picks": {"line": line}}));
+        }
+        "joint" => {
+            let at = json!({"occurrence": "Rib:1", "point": [35, 0, 8], "z": [0, 0, 1]});
+            run(&mut s, "joint.as_built", json!({"type": "rigid", "a": "Bar:1", "b": "Rib:1", "at": at, "name": "Fix"}));
+        }
+        _ => {
+            run(&mut s, "joint.rigid_group", json!({"occurrences": ["Bar:1", "Rib:1"]}));
+        }
+    }
+    s
+}
+
+/// A hinge from the base to `part` about z through `at`.
+fn hinge(s: &mut Session, part: &str, at: [i32; 3], name: &str) {
+    let at = json!({"occurrence": "Base:1", "point": at, "z": [0, 0, 1]});
+    run(s, "joint.as_built", json!({"type": "revolute", "a": "Base:1", "b": part, "at": at, "name": name}));
+}
+
+/// The joints that hold parts in their components, as (component, part).
+fn component_ties(s: &Session) -> Vec<(u64, u64)> {
+    let mut held = s.doc.rigid_group_joints();
+    held.extend(s.doc.weld_joints(&s.model.state(), &held));
+    s.doc.component_ties(&held).iter().map(|j| (j.a.occurrence, j.b.occurrence)).collect()
+}
+
+/// The far ends of the rib and of the bar of [`rib_on_a_nested_bar`], as built.
+fn rib_and_bar_ends() -> (Vec3, Vec3) {
+    (Vec3::new(250.0, 0.0, 18.0), Vec3::new(65.0, 0.0, 4.0))
+}
+
+/// #44377: a part tied to one inside a component goes with the component, whatever ties them and
+/// however deep the part is; it went only where a joint named the part inside.
+#[test]
+fn a_part_tied_to_one_inside_a_driven_component_goes_with_it() {
+    let (rib, bar) = rib_and_bar_ends();
+    let rows: [(&[&str], &[&str], &str, &str, Option<&str>); 9] = [
+        (&["Frame"], &[], "Frame:1", "weld", Some("Frame")),
+        (&["Frame"], &[], "Frame:1", "joint", Some("Frame")),
+        (&["Frame"], &[], "Frame:1", "group", Some("Frame")),
+        (&["Frame", "Sub"], &[], "Frame:1", "weld", Some("Frame")),
+        (&["Frame", "Sub"], &[], "Sub:1", "weld", Some("Sub")),
+        (&["Frame"], &["Cage"], "Frame:1", "weld", Some("Frame")),
+        // The joints alone say what moves here: nothing is added.
+        (&[], &[], "Bar:1", "weld", None),
+        (&[], &["Cage"], "Bar:1", "weld", None),
+        (&["Frame"], &["Frame"], "Frame:1", "weld", None),
+    ];
+    for (bar_in, rib_in, hinged, hold, tie) in rows {
+        let row = format!("bar in {bar_in:?}, rib in {rib_in:?}, hinge on {hinged}, {hold}");
+        let mut s = rib_on_a_nested_bar(bar_in, rib_in, hinged, hold);
+        let want: Vec<(u64, u64)> = tie.iter().map(|c| (occ(&s, c), occ(&s, "Bar"))).collect();
+        assert_eq!(component_ties(&s), want, "{row}");
+        assert!(near(place(&s, "Rib", rib), rib), "{row}: nothing moves before the drive");
+        // Saved and opened again, and with contact sets on, it answers the same.
+        let mut opened = Session::new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+        assert_eq!(opened.doc.to_json(), s.doc.to_json(), "{row}");
+        let mut checked = Session::new((*s.doc).clone());
+        run(&mut checked, "contact.enable_sets", json!({"enabled": true}));
+        for s in [&mut s, &mut opened, &mut checked] {
+            let r = run(s, "joint.drive", json!({"joint": "Hinge", "value": 90}));
+            assert_eq!(r["conflicts"], json!([]), "{row}: {r}");
+            assert!(near(place(s, "Rib", rib), Vec3::new(0.0, 250.0, 18.0)), "{row}: {:?}", place(s, "Rib", rib));
+            assert!(near(place(s, "Bar", bar), Vec3::new(0.0, 65.0, 4.0)), "{row}: {:?}", place(s, "Bar", bar));
+        }
+    }
+}
+
+/// A drag of the bar inside the component, or of the rib tied to it, turns the hinge as in the design
+/// without the component; as a free move, the rib is held by the hinge.
+#[test]
+fn a_part_tied_to_one_inside_a_component_drags_it() {
+    let (rib, bar) = rib_and_bar_ends();
+    for (bar_in, hinged) in [(&[][..], "Bar:1"), (&["Frame"][..], "Frame:1")] {
+        for (part, at) in [("Bar", bar), ("Rib", rib)] {
+            let mut s = rib_on_a_nested_bar(bar_in, &[], hinged, "weld");
+            let (at, to) = ([at.x, at.y, at.z], [0.0, at.x, at.z]);
+            let r = run(&mut s, "joint.reach", json!({"occurrence": format!("{part}:1"), "at": at, "point": to}));
+            assert!(r["error_mm"].as_f64().unwrap() < 1e-6, "{hinged}, {part}: {r}");
+            assert!((place(&s, "Rib", rib) - Vec3::new(0.0, 250.0, 18.0)).len() < 1e-6, "{hinged}, {part}");
+        }
+        let s = rib_on_a_nested_bar(bar_in, &[], hinged, "weld");
+        let why = s.drag_group(&[occ(&s, "Rib")]).unwrap_err().to_string();
+        assert!(why.contains("Hinge"), "{hinged}: {why}");
+    }
+}
+
+/// A grounded component stays, and so does what is tied to a part inside it, also when a joint names
+/// the component.
+#[test]
+fn a_part_tied_to_one_inside_a_grounded_component_stays() {
+    let (rib, bar) = rib_and_bar_ends();
+    let mut s = rib_on_a_nested_bar(&["Frame"], &[], "Frame:1", "weld");
+    run(&mut s, "occurrence.ground", json!({"occurrence": "Frame:1", "grounded": true}));
+    run(&mut s, "occurrence.ground", json!({"occurrence": "Base:1", "grounded": false}));
+    assert_eq!(component_ties(&s), []);
+    run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 90}));
+    let base = Vec3::new(150.0, 0.0, 0.0);
+    assert!(!near(place(&s, "Base", base), base), "the base turns against the frame");
+    assert!(near(place(&s, "Bar", bar), bar) && near(place(&s, "Rib", rib), rib));
+}
+
+/// A part inside a component tied to one that is grounded, or hinged to the base on another axis, holds
+/// the component: a drive of its hinge answers as it does with the part hinged itself, and moves nothing.
+#[test]
+fn a_component_is_held_by_a_part_inside_it_tied_to_a_held_one() {
+    let (rib, bar) = rib_and_bar_ends();
+    for (grounded, contact) in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut told = Vec::new();
+        for (bar_in, hinged) in [(&[][..], "Bar:1"), (&["Frame"][..], "Frame:1")] {
+            let mut s = rib_on_a_nested_bar(bar_in, &[], hinged, "weld");
+            if grounded {
+                run(&mut s, "occurrence.ground", json!({"occurrence": "Rib:1", "grounded": true}));
+            } else {
+                hinge(&mut s, "Rib:1", [100, 0, 0], "Pin");
+            }
+            run(&mut s, "contact.enable_sets", json!({"enabled": contact}));
+            let r = s.execute("joint.drive", &json!({"joint": "Hinge", "value": 90})).map_err(|e| e.to_string());
+            let hinged = occ(&s, hinged.trim_end_matches(":1"));
+            let turned = solidcraft_doc::joints::occurrence_world(&s.doc, hinged);
+            assert!((solidcraft_doc::apply_point(&turned, bar) - bar).len() < 1e-2, "{r:?}");
+            assert!((place(&s, "Bar", bar) - bar).len() < 1e-2 && (place(&s, "Rib", rib) - rib).len() < 1e-2, "{r:?}");
+            told.push(r.map(|r| (r["moved"].clone(), r["values"].clone())));
+        }
+        assert_eq!(told[0], told[1], "rib grounded: {grounded}, contact sets: {contact}");
+    }
+}
+
+/// A part inside a component with a hinge of its own to the base turns on it, whatever holds the
+/// component: rigid to the base, or hinged to it on the same axis or another. Each is driven, and the
+/// other stays. So it is where the hinge is on a post that is rigid to the base.
+#[test]
+fn a_part_inside_a_component_hinged_to_the_base_itself() {
+    let (rib, bar) = rib_and_bar_ends();
+    let rigid = |s: &mut Session, part: &str| {
+        let at = json!({"occurrence": "Base:1", "point": [0, 0, 0], "z": [0, 0, 1]});
+        run(s, "joint.as_built", json!({"type": "rigid", "a": "Base:1", "b": part, "at": at, "name": format!("Hold {part}")}));
+    };
+    let turned = |p: Vec3, x: f64| Vec3::new(x - p.y, p.x - x, p.z);
+    for (axis, post) in [(None, false), (Some(0), false), (Some(100), false), (Some(100), true)] {
+        for contact in [false, true] {
+            let row = format!("frame hinged at {axis:?}, post {post}, contact sets {contact}");
+            let mut s = rib_on_a_nested_bar(&["Frame"], &[], if post { "Frame:1" } else { "Bar:1" }, "weld");
+            let mut own = "Hinge";
+            if post {
+                run(&mut s, "joint.delete", json!({"joint": "Hinge"}));
+                run(&mut s, "component.create", json!({"name": "Post", "grounded": false}));
+                run(&mut s, "component.activate", json!({"component": "Post"}));
+                run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 5, "corner": [-2, -2, -5], "body_name": "Post"}));
+                run(&mut s, "component.activate", json!({"component": "root"}));
+                rigid(&mut s, "Post:1");
+                let at = json!({"occurrence": "Post:1", "point": [0, 0, 0], "z": [0, 0, 1]});
+                run(&mut s, "joint.as_built", json!({"type": "revolute", "a": "Post:1", "b": "Bar:1", "at": at, "name": "Own"}));
+                own = "Own";
+            }
+            match axis {
+                Some(x) => hinge(&mut s, "Frame:1", [x, 0, 0], "Other"),
+                None => rigid(&mut s, "Frame:1"),
+            }
+            run(&mut s, "contact.enable_sets", json!({"enabled": contact}));
+            assert_eq!(component_ties(&s), [], "{row}");
+            let frame = |s: &Session| solidcraft_doc::apply_point(&solidcraft_doc::joints::occurrence_world(&s.doc, occ(s, "Frame")), bar);
+            let is_at = |s: &Session, parts: (Vec3, Vec3), at: Vec3, when: &str| {
+                assert!((place(s, "Bar", bar) - parts.0).len() < 1e-6 && (place(s, "Rib", rib) - parts.1).len() < 1e-6, "{row}, {when}");
+                assert!((frame(s) - at).len() < 1e-6, "{row}, {when}: {:?}", frame(s));
+            };
+            run(&mut s, "joint.drive", json!({"joint": own, "value": 90}));
+            let parts = (turned(bar, 0.0), turned(rib, 0.0));
+            is_at(&s, parts, bar, "the part driven");
+            if let Some(x) = axis {
+                run(&mut s, "joint.drive", json!({"joint": "Other", "value": 90}));
+                is_at(&s, parts, turned(bar, f64::from(x)), "the component driven");
+                // Suppressed, its hinge says nothing: the part goes with the component.
+                let mut doc = (*s.doc).clone();
+                doc.assembly.joints.iter_mut().find(|j| j.name == own).unwrap().suppressed = true;
+                let welds = doc.weld_joints(&s.model.state(), &[]);
+                assert_eq!(doc.component_ties(&welds).len(), 1, "{row}, suppressed");
+            }
+        }
+    }
+}
+
+/// A crank whose rod is pinned to a lug inside the driven component: the lug goes with the component and
+/// the rod pushes its block along the slider, as where the pin names the component.
+#[test]
+fn a_crank_drives_through_a_lug_inside_it() {
+    for (lug_in, contact) in [(&[][..], false), (&["Frame"][..], false), (&["Frame"][..], true)] {
+        let mut s = Session::default();
+        let parts: [(&str, &[&str], [i32; 3], [i32; 3]); 4] = [
+            ("Base", &[], [-150, -150, -5], [600, 300, 5]),
+            ("Lug", lug_in, [95, -5, 0], [10, 10, 8]),
+            ("Rod", &[], [95, -3, 8], [206, 6, 4]),
+            ("Block", &[], [295, -5, 0], [10, 10, 8]),
+        ];
+        for (name, inside, corner, [length, width, height]) in parts {
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            for component in inside.iter().chain([&name]) {
+                run(&mut s, "component.create", json!({"name": component, "grounded": false}));
+                run(&mut s, "component.activate", json!({"component": component}));
+            }
+            run(&mut s, "solid.box", json!({"length": length, "width": width, "height": height, "corner": corner, "body_name": name}));
+        }
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.ground", json!({"occurrence": "Base:1", "grounded": true}));
+        hinge(&mut s, if lug_in.is_empty() { "Lug:1" } else { "Frame:1" }, [0, 0, 0], "Hinge");
+        for (a, b, x) in [("Lug:1", "Rod:1", 100), ("Rod:1", "Block:1", 300)] {
+            let at = json!({"occurrence": a, "point": [x, 0, 8], "z": [0, 0, 1]});
+            run(&mut s, "joint.as_built", json!({"type": "revolute", "a": a, "b": b, "at": at, "name": format!("Pin {x}")}));
+        }
+        let at = json!({"occurrence": "Base:1", "point": [0, 0, 0], "z": [1, 0, 0]});
+        run(&mut s, "joint.as_built", json!({"type": "slider", "a": "Base:1", "b": "Block:1", "at": at, "name": "Slide"}));
+        run(&mut s, "contact.enable_sets", json!({"enabled": contact}));
+        run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 30}));
+        let (sin, cos) = 30f64.to_radians().det_sin_cos();
+        let pin = Vec3::new(100.0 * cos, 100.0 * sin, 8.0);
+        let block = Vec3::new(100.0 * cos + (200.0 * 200.0 - 100.0 * sin * 100.0 * sin).sqrt(), 0.0, 8.0);
+        let (from, to) = (Vec3::new(100.0, 0.0, 8.0), Vec3::new(300.0, 0.0, 8.0));
+        for (part, was, want) in [("Lug", from, pin), ("Rod", from, pin), ("Rod", to, block), ("Block", to, block)] {
+            assert!((place(&s, part, was) - want).len() < 1e-4, "{lug_in:?}, {part}: {:?}, not {want:?}", place(&s, part, was));
+        }
+    }
+}
+
+/// Two hinged components whose inner parts are welded to each other: on one axis they turn together,
+/// on two they hold each other, as the parts themselves do.
+#[test]
+fn two_components_with_inner_parts_tied_turn_together_or_not_at_all() {
+    let (rib, _) = rib_and_bar_ends();
+    for (at, turns) in [([0, 0, 0], true), ([100, 0, 0], false)] {
+        for (bar_in, rib_in, a, b) in [(&[][..], &[][..], "Bar:1", "Rib:1"), (&["Frame"][..], &["Cage"][..], "Frame:1", "Cage:1")] {
+            let mut s = rib_on_a_nested_bar(bar_in, rib_in, a, "weld");
+            hinge(&mut s, b, at, "Other");
+            run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 90}));
+            let end = place(&s, "Rib", rib);
+            let want = if turns { Vec3::new(0.0, 250.0, 18.0) } else { rib };
+            assert!((end - want).len() < 1e-2, "{a}, {b}, second hinge at {at:?}: {end:?}");
+        }
+    }
+}
+
+/// Two parts sliding on each other inside a component, one of them welded to a part outside: only the
+/// first is held in the component, so the slider still moves. A part on a slider to its component gets
+/// nothing, and neither do the two where the first has a hinge of its own to the base.
+#[test]
+fn parts_joined_inside_a_component_still_move_against_each_other() {
+    let (rib, _) = rib_and_bar_ends();
+    let slide = |s: &mut Session, on: &str| {
+        let at = json!({"occurrence": on, "point": [0, 0, -8], "z": [1, 0, 0]});
+        run(s, "joint.as_built", json!({"type": "slider", "a": on, "b": "Bar:1", "at": at, "name": "Slide"}));
+    };
+    for rail in [true, false] {
+        let mut s = rib_on_a_nested_bar(&["Frame"], &[], "Frame:1", "weld");
+        if rail {
+            run(&mut s, "component.activate", json!({"component": "Frame"}));
+            run(&mut s, "component.create", json!({"name": "Rail", "grounded": false}));
+            run(&mut s, "solid.box", json!({"length": 70, "width": 10, "height": 2, "corner": [-5, -5, -10], "body_name": "Rail"}));
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            slide(&mut s, "Rail:1");
+            assert_eq!(component_ties(&s), [(occ(&s, "Frame"), occ(&s, "Rail"))]);
+        } else {
+            slide(&mut s, "Frame:1");
+            assert_eq!(component_ties(&s), []);
+        }
+        if rail {
+            let mut hinged = Session::new((*s.doc).clone());
+            hinge(&mut hinged, "Rail:1", [0, 0, 0], "Own");
+            assert_eq!(component_ties(&hinged), []);
+            run(&mut hinged, "joint.drive", json!({"joint": "Own", "value": 90}));
+            assert!(near(place(&hinged, "Rib", rib), Vec3::new(0.0, 250.0, 18.0)), "{:?}", place(&hinged, "Rib", rib));
+        }
+        run(&mut s, "joint.drive", json!({"joint": "Slide", "value": 10}));
+        let slid = place(&s, "Rib", rib) - rib;
+        assert!((slid.len() - 10.0).abs() < 1e-6 && (slid.x.abs() - 10.0).abs() < 1e-6, "{slid:?}");
+        run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 90}));
+        let end = place(&s, "Rib", rib);
+        assert!(near(end, Vec3::new(0.0, 250.0 + slid.x, 18.0)), "{end:?}");
+    }
 }

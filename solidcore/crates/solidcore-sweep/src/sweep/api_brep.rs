@@ -104,6 +104,7 @@ use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::primitive::primitive_creation::model::PrimitiveModel;
 use crate::primitive::primitive_creation::p1::PrimitiveCreation;
+pub use crate::primitive::primitive_creation::p2::EdgeMatching;
 use crate::primitive::primitive_creation::p3::RepeatedSweepOptions;
 use crate::primitive::primitive_creation::SweepOptions;
 use crate::surface::surface::{Surface, SurfaceKind};
@@ -957,6 +958,34 @@ pub fn create_taper_extrude_along(
     end_caps: i32,
     corner: OffsetCornerType,
 ) -> Result<TaperExtrude> {
+    create_taper_extrude_matching(
+        k,
+        curves,
+        normal,
+        height,
+        draft_angle_deg,
+        end_caps,
+        corner,
+        EdgeMatching::Wide,
+    )
+}
+
+/// [`create_taper_extrude_along`] with the way the edges of exact walls are matched as an
+/// argument (not upstream, #32256; [`EdgeMatching`]).
+///
+/// # Errors
+///
+/// As [`create_taper_extrude_along`].
+pub fn create_taper_extrude_matching(
+    k: &mut Kernel,
+    curves: &[Option<&Curve>],
+    normal: Vec3,
+    height: f64,
+    draft_angle_deg: f64,
+    end_caps: i32,
+    corner: OffsetCornerType,
+    matching: EdgeMatching,
+) -> Result<TaperExtrude> {
     if curves.is_empty() {
         return Err(SolidError::invalid_input(OP_TAPER, "no curves"));
     }
@@ -994,7 +1023,7 @@ pub fn create_taper_extrude_along(
             Squared::Moved(curves, frame) => {
                 let mut z = Vec3::new(0.0, 0.0, 1.0);
                 let (brep, refusal) = PrimitiveModel::build_new(k, |pc, model| {
-                    pc.create_taper_extrude_with_refusal(
+                    pc.create_taper_extrude_matching(
                         model,
                         PrimitiveModel::MAIN,
                         curves,
@@ -1003,6 +1032,7 @@ pub fn create_taper_extrude_along(
                         end_caps,
                         &mut z,
                         corner,
+                        matching,
                     )
                 })?;
                 if let Some(mut refusal) = refusal {
@@ -1020,7 +1050,7 @@ pub fn create_taper_extrude_along(
         curve_copies
     };
     let (mut brep, refusal) = PrimitiveModel::build_new(k, |pc, model| {
-        pc.create_taper_extrude_with_refusal(
+        pc.create_taper_extrude_matching(
             model,
             PrimitiveModel::MAIN,
             curve_copies,
@@ -1029,6 +1059,7 @@ pub fn create_taper_extrude_along(
             end_caps,
             &mut normal,
             corner,
+            matching,
         )
     })?;
     if let Some(refusal) = refusal {
