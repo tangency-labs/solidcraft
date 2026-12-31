@@ -1339,6 +1339,15 @@ pub fn measure_dimension(sk: &Sketch, k: &ConstraintKind) -> Option<f64> {
     measure(&State { sk, lay: &lay, x: &[] }, k).filter(|v| v.is_finite())
 }
 
+/// Measures an `AnglePoints` sweep directly from stored sketch points without allocating a solver
+/// layout; returns `None` when a point is missing, non-finite, or either arm is collapsed.
+pub(crate) fn measure_angle_points(sk: &Sketch, a: usize, vertex: usize, b: usize) -> Option<f64> {
+    let (pa, pv, pb) = (sk.point(a)?, sk.point(vertex)?, sk.point(b)?);
+    let da = cad_geom::sketch::line_direction(pv, pa)?;
+    let db = cad_geom::sketch::line_direction(pv, pb)?;
+    Some((cad_geom::label_place::direction(db) - cad_geom::label_place::direction(da)).rem_euclid(std::f64::consts::TAU)).filter(|v| v.is_finite())
+}
+
 /// Where the point at share `at` (0 to 1) of curve `c`'s length lies on the sketch as it stands,
 /// measured from the curve's start as [`ConstraintKind::PointAlong`] measures it; `None` for an
 /// unknown curve, a share out of range or a curve with no length to share.
