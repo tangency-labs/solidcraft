@@ -3016,6 +3016,60 @@ impl KeptSeparate {
     }
 }
 
+/// A previous input whose body names were all distinct. A weak reference lets the
+/// timeline release it normally, including on rollback or a failed check.
+#[derive(Default)]
+struct StampNames(std::sync::Weak<ModelState>);
+
+struct StampIndex<'a> {
+    first: Option<std::collections::HashMap<&'a str, usize>>,
+    next: Vec<usize>,
+}
+
+impl StampNames {
+    fn index<'a>(&mut self, before: &'a Arc<ModelState>, after: &[ModelBody]) -> StampIndex<'a> {
+        // Transfers, sketches and in-place edits often leave all names in place.
+        // Compare the actual names on both sides, even after cache hits or a retry.
+        if before.bodies.len() == after.len()
+            && let Some(known) = self.0.upgrade()
+            && known.bodies.len() == after.len()
+            && known.bodies.iter().zip(&before.bodies).zip(after).all(|((k, b), a)| k.name == b.name && b.name == a.name)
+        {
+            self.0 = Arc::downgrade(before);
+            return StampIndex { first: None, next: Vec::new() };
+        }
+        // The bodies before the feature by name, in their order (names repeat only in damaged
+        // states): every lookup below is the first match of a linear search, without walking
+        // every earlier body for every body, after every feature. Chained, so a feature costs
+        // two allocations rather than one per body: the first place of each name, and from each
+        // place the next one with that name.
+        let mut first: std::collections::HashMap<&str, usize> = std::collections::HashMap::with_capacity(before.bodies.len());
+        let mut next = vec![usize::MAX; before.bodies.len()];
+        for (i, old) in before.bodies.iter().enumerate().rev() {
+            if let Some(later) = first.insert(old.name.as_str(), i)
+                && let Some(slot) = next.get_mut(i)
+            {
+                *slot = later;
+            }
+        }
+        self.0 = if first.len() == before.bodies.len() { Arc::downgrade(before) } else { std::sync::Weak::new() };
+        StampIndex { first: Some(first), next }
+    }
+}
+
+impl StampIndex<'_> {
+    fn first_slot(&self, slot: usize, name: &str) -> Option<usize> {
+        match &self.first {
+            None => Some(slot),
+            Some(first) => first.get(name).copied(),
+        }
+    }
+
+    fn slots(&self, start: Option<usize>) -> impl Iterator<Item = usize> + '_ {
+        std::iter::successors(start, |&i| self.next.get(i).copied().filter(|&j| j != usize::MAX))
+    }
+}
+
 impl ModelState {
     /// Measured values of every named driven sketch dimension solved up to this state (#14426).
     pub fn driven_params(&self) -> BTreeMap<String, Value> {
@@ -3280,7 +3334,7 @@ impl ModelState {
     /// made or changed take that key, sketches it made a digest of their solved geometry (see
     /// [`quantize`]); the rest keep theirs.
     /// `f` must have gone through [`naming_feature`]: face naming reads no parameter values.
-    fn stamp(&mut self, doc: &Document, before: &Arc<ModelState>, f: &Feature, key: u64, mats: Vec<Mat>) {
+    fn stamp(&mut self, doc: &Document, before: &Arc<ModelState>, f: &Feature, key: u64, mats: Vec<Mat>, stamp_names: &mut StampNames) {
         let feature = f.id;
         let depth = crate::naming::depth_after(before);
         let origin = Arc::new(crate::naming::NamingOrigin { feature: f.clone(), before: before.clone(), depth, mats });
@@ -3327,24 +3381,11 @@ impl ModelState {
             0 => self.legacy_picks.remove(&f.id),
             d => self.legacy_picks.insert(f.id, d),
         };
-        // The bodies before the feature by name, in their order (names repeat only in damaged
-        // states): every lookup below is the first match of a linear search, without walking
-        // every earlier body for every body, after every feature. Chained, so a feature costs
-        // two allocations rather than one per body: the first place of each name, and from each
-        // place the next one with that name.
-        let mut first: std::collections::HashMap<&str, usize> = std::collections::HashMap::with_capacity(before.bodies.len());
-        let mut next = vec![usize::MAX; before.bodies.len()];
-        for (i, old) in before.bodies.iter().enumerate().rev() {
-            if let Some(later) = first.insert(old.name.as_str(), i)
-                && let Some(slot) = next.get_mut(i)
-            {
-                *slot = later;
-            }
-        }
+        let index = stamp_names.index(before, &self.bodies);
         let mut touched: Vec<String> = Vec::new();
-        for b in &mut self.bodies {
-            let start = first.get(b.name.as_str()).copied();
-            let olds = || std::iter::successors(start, |&i| next.get(i).copied().filter(|&j| j != usize::MAX)).filter_map(|i| before.bodies.get(i));
+        for (slot, b) in self.bodies.iter_mut().enumerate() {
+            let start = index.first_slot(slot, &b.name);
+            let olds = || index.slots(start).filter_map(|i| before.bodies.get(i));
             if !matches!(f.kind, FeatureKind::BodyTransfer { .. })
                 && let Some(old) = olds().find(|old| old.transferred)
             {
@@ -14780,6 +14821,7 @@ impl Model {
         let mut resolved_joints: BTreeMap<u64, crate::CapturedJoint> = BTreeMap::new();
         let mut start = 0;
         let mut back: Option<overlap::Refused> = None;
+        let mut stamp_names = StampNames::default();
         // The model as it was before each feature ran, for the features a pattern copies.
         let mut before_states: SourceStates = SourceStates::new();
         // A feature index whose check was stopped: the results from there on must be checked
@@ -15817,7 +15859,7 @@ impl Model {
                         };
                         // A revolve axis origin that follows parameters names its faces from its values.
                         let named = naming_feature(vals, f);
-                        next.stamp(eval_doc, &state, &named, stamp_key, mats);
+                        next.stamp(eval_doc, &state, &named, stamp_key, mats, &mut stamp_names);
                         // Evaluated again only for what came before it (a mirror moved by a drag).
                         if let Some(old) = self.results.get(i).filter(|old| old.id == f.id) {
                             let made = old.state.bodies.iter().filter(|b| b.feature == f.id).map(|b| (b.name.as_str(), b));
@@ -50752,6 +50794,44 @@ mod import_fingerprint_tests;
 #[cfg(test)]
 mod body_name_tests {
     use super::*;
+
+    #[test]
+    fn stamp_slots_match_linear_search_across_transfers_reorders_and_duplicate_names() {
+        let block = kernel::box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap();
+        let state = |names: &[&str]| {
+            let bodies = names.iter().map(|name| ModelBody::new((*name).into(), block.clone(), 1)).collect();
+            Arc::new(ModelState { bodies, ..ModelState::default() })
+        };
+        let mut retained = Vec::new();
+        let mut names = StampNames::default();
+        let mut before = state(&["A", "B", "C"]);
+        for (order, direct) in [
+            (&["A", "B", "C"][..], false),
+            (&["A", "B", "C"], true),
+            (&["C", "A", "B"], false),
+            (&["C", "A", "B"], false),
+            (&["C", "A", "B"], true),
+            (&["C", "A", "C"], false),
+            (&["C", "A", "C"], false),
+            (&["C", "A", "C"], false),
+            (&["D", "C"], false),
+        ] {
+            let mut after = state(order);
+            let bodies = &mut Arc::make_mut(&mut after).bodies;
+            bodies[0].transferred = true;
+            bodies[0].component = 42;
+            let index = names.index(&before, bodies);
+            assert_eq!(index.first.is_none(), direct);
+            for (slot, b) in bodies.iter().enumerate() {
+                let found = index.slots(index.first_slot(slot, &b.name));
+                let expected = before.bodies.iter().enumerate().filter(|(_, old)| old.name == b.name).map(|(i, _)| i);
+                assert!(found.eq(expected));
+            }
+            // Keep the previous state alive just as the timeline does.
+            let previous = std::mem::replace(&mut before, after);
+            retained.push(previous);
+        }
+    }
 
     #[test]
     fn fallback_base_requires_the_allocators_canonical_spelling() {

@@ -756,7 +756,7 @@ fn stamp_local(
         _ => mats,
     };
     let named = naming_feature(vals, f);
-    next.stamp(doc, before, &named, stamp_key, mats);
+    next.stamp(doc, before, &named, stamp_key, mats, &mut super::StampNames::default());
     for b in &mut next.bodies {
         b.envelope = envelopes.contains(&b.feature);
         if !b.transferred {
