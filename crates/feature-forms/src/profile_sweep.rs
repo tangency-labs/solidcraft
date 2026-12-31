@@ -213,8 +213,7 @@ mod tests {
             }
         };
         for ring in 0..8 {
-            for column in 0..4 {
-                let drawn = cage.points[column];
+            for (column, drawn) in cage.points[..4].iter().enumerate() {
                 let expected = carried(ring, drawn.x, drawn.y);
                 let index = ring * 4 + column;
                 assert!(limit[index].dist(expected) < 1e-9, "{ring} {column}: {:?}, expected {expected:?}", limit[index]);
