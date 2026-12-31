@@ -35,7 +35,6 @@ use std::hash::{Hash, Hasher};
 /// geometry is not.
 #[derive(Clone, Copy)]
 pub struct Digest {
-    keys: [u64; 2],
     acc: [u64; 2],
     /// Bytes not yet taken as a coefficient, little-endian, and their count (under 4).
     pending: u64,
@@ -52,8 +51,8 @@ const P: u64 = (1 << 61) - 1;
 
 /// `a * b` mod `P` for `a, b <= P`, possibly `P` itself for a product of `0` mod `P`.
 #[inline]
-fn mul_mod(a: u64, b: u64) -> u64 {
-    let z = u128::from(a) * u128::from(b);
+const fn mul_mod(a: u64, b: u64) -> u64 {
+    let z = (a as u128) * (b as u128);
     // z < 2^122: z = hi * 2^61 + lo, and 2^61 = 1 mod P
     let lo = (z as u64) & P;
     let hi = (z >> 61) as u64;
@@ -65,9 +64,24 @@ fn mul_mod(a: u64, b: u64) -> u64 {
     }
 }
 
+/// `z` mod `P` in `0..P` for `z < 2^123`: `hi = z >> 61 < 2^62`, `lo = z & P <= P`, so
+/// `t = lo + hi < 3 * 2^61 < 2^63` never overflows `u64`, and one fold puts it below `P + 3`.
+#[inline]
+const fn fold123(z: u128) -> u64 {
+    let lo = (z as u64) & P;
+    let hi = (z >> 61) as u64;
+    let t = lo + hi;
+    let u = (t & P) + (t >> 61);
+    if u >= P {
+        u - P
+    } else {
+        u
+    }
+}
+
 /// `x` mod `P`: `2^61 = 1` mod `P`, so the high bits fold onto the low ones.
 #[inline]
-fn reduce(x: u64) -> u64 {
+const fn reduce(x: u64) -> u64 {
     let s = (x & P) + (x >> 61);
     if s >= P {
         s - P
@@ -79,7 +93,18 @@ fn reduce(x: u64) -> u64 {
 /// The two keys: fixed, so a digest is the same in every run, every thread and every kernel
 /// (a digest is still never kept outside the process). Each is in `1..P`: the first two
 /// 64-bit words of the fractional part of pi, reduced mod `P`.
-const KEYS: [u64; 2] = [0x043f_6a88_85a3_08d4, 0x1319_8a2e_0370_7344];
+const K0: u64 = 0x043f_6a88_85a3_08d4;
+const K1: u64 = 0x1319_8a2e_0370_7344;
+#[cfg(test)]
+const KEYS: [u64; 2] = [K0, K1];
+
+/// Powers `K^2`, `K^3`, `K^4` mod `P` for fused 2-word and 4-word Horner evaluation.
+const K0_2: u64 = mul_mod(K0, K0);
+const K1_2: u64 = mul_mod(K1, K1);
+const K0_3: u64 = mul_mod(K0_2, K0);
+const K1_3: u64 = mul_mod(K1_2, K1);
+const K0_4: u64 = mul_mod(K0_2, K0_2);
+const K1_4: u64 = mul_mod(K1_2, K1_2);
 
 impl Default for Digest {
     fn default() -> Self {
@@ -89,9 +114,9 @@ impl Default for Digest {
 
 impl Digest {
     /// An empty digest.
+    #[inline]
     pub fn new() -> Self {
         Self {
-            keys: KEYS,
             acc: [0; 2],
             pending: 0,
             held: 0,
@@ -102,50 +127,169 @@ impl Digest {
     /// Takes one coefficient (below `2^32`, or the byte count).
     #[inline]
     fn coefficient(&mut self, m: u64) {
-        for (acc, &key) in self.acc.iter_mut().zip(&self.keys) {
-            let a = mul_mod(*acc, key) + m;
-            *acc = if a >= P { a - P } else { a };
-        }
+        let [a0, a1] = self.acc;
+        let b0 = mul_mod(a0, K0) + m;
+        let b1 = mul_mod(a1, K1) + m;
+        self.acc = [
+            if b0 >= P { b0 - P } else { b0 },
+            if b1 >= P { b1 - P } else { b1 },
+        ];
+    }
+
+    /// Takes two coefficients `m0, m1 < 2^32` in one fused Horner step:
+    /// `((acc * K + m0) * K + m1) mod P = (acc * K^2 + m0 * K + m1) mod P`.
+    #[inline]
+    fn two_coefficients(&mut self, m0: u64, m1: u64) {
+        let [a0, a1] = self.acc;
+        let m0 = u128::from(m0);
+        let m1 = u128::from(m1);
+        let z0 = u128::from(a0) * u128::from(K0_2) + m0 * u128::from(K0) + m1;
+        let z1 = u128::from(a1) * u128::from(K1_2) + m0 * u128::from(K1) + m1;
+        self.acc = [fold123(z0), fold123(z1)];
+    }
+
+    /// Takes four coefficients `m0..=m3 < 2^32` in one fused Horner step:
+    /// `(acc * K^4 + m0 * K^3 + m1 * K^2 + m2 * K + m3) mod P`.
+    #[inline]
+    fn four_coefficients(&mut self, m0: u64, m1: u64, m2: u64, m3: u64) {
+        let [a0, a1] = self.acc;
+        let m0 = u128::from(m0);
+        let m1 = u128::from(m1);
+        let m2 = u128::from(m2);
+        let m3 = u128::from(m3);
+        let z0 = u128::from(a0) * u128::from(K0_4)
+            + m0 * u128::from(K0_3)
+            + m1 * u128::from(K0_2)
+            + m2 * u128::from(K0)
+            + m3;
+        let z1 = u128::from(a1) * u128::from(K1_4)
+            + m0 * u128::from(K1_3)
+            + m1 * u128::from(K1_2)
+            + m2 * u128::from(K1)
+            + m3;
+        self.acc = [fold123(z0), fold123(z1)];
     }
 
     /// Writes bytes.
-    fn bytes(&mut self, bytes: &[u8]) {
+    fn bytes(&mut self, mut bytes: &[u8]) {
         self.len = self.len.wrapping_add(bytes.len() as u64);
-        for &x in bytes {
+        if self.held > 0 {
+            while let Some((&first, rest)) = bytes.split_first() {
+                bytes = rest;
+                self.pending |= u64::from(first) << (8 * self.held);
+                self.held += 1;
+                if self.held == 4 {
+                    let m = self.pending;
+                    self.coefficient(m);
+                    self.pending = 0;
+                    self.held = 0;
+                    break;
+                }
+            }
+        }
+        if bytes.is_empty() {
+            return;
+        }
+        let mut chunks16 = bytes.chunks_exact(16);
+        for c in &mut chunks16 {
+            let &[b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] = c else {
+                continue;
+            };
+            let m0 = u64::from(u32::from_le_bytes([b0, b1, b2, b3]));
+            let m1 = u64::from(u32::from_le_bytes([b4, b5, b6, b7]));
+            let m2 = u64::from(u32::from_le_bytes([b8, b9, b10, b11]));
+            let m3 = u64::from(u32::from_le_bytes([b12, b13, b14, b15]));
+            self.four_coefficients(m0, m1, m2, m3);
+        }
+        let mut chunks8 = chunks16.remainder().chunks_exact(8);
+        for c in &mut chunks8 {
+            let &[b0, b1, b2, b3, b4, b5, b6, b7] = c else {
+                continue;
+            };
+            let m0 = u64::from(u32::from_le_bytes([b0, b1, b2, b3]));
+            let m1 = u64::from(u32::from_le_bytes([b4, b5, b6, b7]));
+            self.two_coefficients(m0, m1);
+        }
+        let mut chunks4 = chunks8.remainder().chunks_exact(4);
+        for c in &mut chunks4 {
+            let &[b0, b1, b2, b3] = c else {
+                continue;
+            };
+            self.coefficient(u64::from(u32::from_le_bytes([b0, b1, b2, b3])));
+        }
+        for &x in chunks4.remainder() {
             self.pending |= u64::from(x) << (8 * self.held);
             self.held += 1;
-            if self.held == 4 {
-                let m = self.pending;
-                self.coefficient(m);
-                self.pending = 0;
-                self.held = 0;
-            }
         }
     }
 
-    /// Writes a word.
-    pub(crate) fn u64(&mut self, x: u64) {
+    /// Writes a 32-bit word (little-endian bytes, whatever alignment `held` is in).
+    #[inline]
+    pub(crate) fn u32(&mut self, x: u32) {
+        self.len = self.len.wrapping_add(4);
+        let w = u64::from(x);
         if self.held == 0 {
-            // the same coefficients as its eight little-endian bytes
-            self.len = self.len.wrapping_add(8);
-            self.coefficient(x & 0xffff_ffff);
-            self.coefficient(x >> 32);
+            self.coefficient(w);
         } else {
-            self.bytes(&x.to_le_bytes());
+            let shift = 8 * self.held;
+            let rem = 32 - shift;
+            let m = self.pending | ((w << shift) & 0xffff_ffff);
+            self.pending = w >> rem;
+            self.coefficient(m);
+        }
+    }
+
+    /// Writes a 64-bit word (little-endian bytes, whatever alignment `held` is in).
+    #[inline]
+    pub(crate) fn u64(&mut self, x: u64) {
+        self.len = self.len.wrapping_add(8);
+        if self.held == 0 {
+            self.two_coefficients(x & 0xffff_ffff, x >> 32);
+        } else {
+            let shift = 8 * self.held;
+            let rem = 32 - shift;
+            let m0 = self.pending | ((x << shift) & 0xffff_ffff);
+            let m1 = (x >> rem) & 0xffff_ffff;
+            self.pending = x >> (rem + 32);
+            self.two_coefficients(m0, m1);
+        }
+    }
+
+    /// Writes a 128-bit word (little-endian bytes, whatever alignment `held` is in).
+    #[inline]
+    pub(crate) fn u128(&mut self, x: u128) {
+        self.len = self.len.wrapping_add(16);
+        let lo = x as u64;
+        let hi = (x >> 64) as u64;
+        if self.held == 0 {
+            self.four_coefficients(lo & 0xffff_ffff, lo >> 32, hi & 0xffff_ffff, hi >> 32);
+        } else {
+            let shift = 8 * self.held;
+            let rem = 32 - shift;
+            let m0 = self.pending | ((lo << shift) & 0xffff_ffff);
+            let m1 = (lo >> rem) & 0xffff_ffff;
+            let p1 = lo >> (rem + 32);
+            let m2 = p1 | ((hi << shift) & 0xffff_ffff);
+            let m3 = (hi >> rem) & 0xffff_ffff;
+            self.pending = hi >> (rem + 32);
+            self.four_coefficients(m0, m1, m2, m3);
         }
     }
 
     /// Writes a count or an index.
+    #[inline]
     pub(crate) fn usize(&mut self, x: usize) {
         self.u64(x as u64);
     }
 
     /// Writes a flag.
+    #[inline]
     pub(crate) fn bool(&mut self, x: bool) {
         self.u64(u64::from(x));
     }
 
     /// Writes a float, bit for bit.
+    #[inline]
     pub(crate) fn f64(&mut self, x: f64) {
         self.u64(x.to_bits());
     }
@@ -153,22 +297,34 @@ impl Digest {
     /// Writes floats, their count first.
     pub(crate) fn f64s(&mut self, xs: &[f64]) {
         self.usize(xs.len());
-        for &x in xs {
+        let mut pairs = xs.chunks_exact(2);
+        for pair in &mut pairs {
+            let &[a, b] = pair else {
+                continue;
+            };
+            let lo = u128::from(a.to_bits());
+            let hi = u128::from(b.to_bits());
+            self.u128(lo | (hi << 64));
+        }
+        for &x in pairs.remainder() {
             self.f64(x);
         }
     }
 
     /// Writes a tag naming what follows, so two kinds with the same fields differ.
+    #[inline]
     pub(crate) fn tag(&mut self, t: u64) {
         self.u64(t);
     }
 
     /// Writes any value whose `Hash` writes all of it (a field-less enum, an integer).
+    #[inline]
     pub(crate) fn hashed(&mut self, v: &impl Hash) {
         v.hash(self);
     }
 
     /// The digest.
+    #[inline]
     pub(crate) fn finish(&self) -> ContentId {
         let mut d = *self;
         if d.held > 0 {
@@ -184,12 +340,59 @@ impl Digest {
 
 /// The digest takes what a value's `Hash` writes as bytes ([`Digest::hashed`]).
 impl Hasher for Digest {
+    #[inline]
     fn write(&mut self, bytes: &[u8]) {
         self.bytes(bytes);
     }
 
+    #[inline]
+    fn write_u8(&mut self, x: u8) {
+        self.len = self.len.wrapping_add(1);
+        self.pending |= u64::from(x) << (8 * self.held);
+        self.held += 1;
+        if self.held == 4 {
+            let m = self.pending;
+            self.coefficient(m);
+            self.pending = 0;
+            self.held = 0;
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, x: u32) {
+        #[cfg(target_endian = "little")]
+        self.u32(x);
+        #[cfg(target_endian = "big")]
+        self.bytes(&x.to_ne_bytes());
+    }
+
+    #[inline]
     fn write_u64(&mut self, x: u64) {
+        #[cfg(target_endian = "little")]
         self.u64(x);
+        #[cfg(target_endian = "big")]
+        self.bytes(&x.to_ne_bytes());
+    }
+
+    #[inline]
+    fn write_u128(&mut self, x: u128) {
+        #[cfg(target_endian = "little")]
+        self.u128(x);
+        #[cfg(target_endian = "big")]
+        self.bytes(&x.to_ne_bytes());
+    }
+
+    #[inline]
+    fn write_usize(&mut self, x: usize) {
+        #[cfg(all(target_endian = "little", target_pointer_width = "64"))]
+        self.u64(x as u64);
+        #[cfg(all(target_endian = "little", target_pointer_width = "32"))]
+        self.u32(x as u32);
+        #[cfg(not(all(
+            target_endian = "little",
+            any(target_pointer_width = "64", target_pointer_width = "32")
+        )))]
+        self.bytes(&x.to_ne_bytes());
     }
 
     /// Not a digest: the low half of one, for the `Hasher` contract.
@@ -424,5 +627,97 @@ mod tests {
         assert_ne!(id(0.0), id(-0.0));
         assert_ne!(id(1.0), id(1.0 + f64::EPSILON));
         assert_eq!(id(0.5), id(0.5));
+    }
+
+    #[test]
+    fn fused_word_and_chunk_paths_match_byte_by_byte_reference() {
+        // Pure reference polynomial over F_{2^61 - 1} matching the original byte-by-byte stream.
+        fn reference_digest(stream: &[u8]) -> ContentId {
+            let mut acc = [0u64; 2];
+            let mut pending = 0u64;
+            let mut held = 0u32;
+            let step = |acc: &mut [u64; 2], m: u64| {
+                for (a, &k) in acc.iter_mut().zip(&KEYS) {
+                    let v = mul_mod(*a, k) + m;
+                    *a = if v >= P { v - P } else { v };
+                }
+            };
+            for &b in stream {
+                pending |= u64::from(b) << (8 * held);
+                held += 1;
+                if held == 4 {
+                    step(&mut acc, pending);
+                    pending = 0;
+                    held = 0;
+                }
+            }
+            if held > 0 {
+                step(&mut acc, pending);
+            }
+            step(&mut acc, reduce(stream.len() as u64));
+            let [a, b] = acc.map(|x| if x >= P { x - P } else { x });
+            (u128::from(a) << 64) | u128::from(b)
+        }
+
+        // Check every starting alignment held in 0..4 across u8, u32, u64, u128, f64s, and bytes.
+        for lead_len in 0..=4usize {
+            let lead: Vec<u8> = (0..lead_len)
+                .map(|i| 0xA1u8.wrapping_add(i as u8))
+                .collect();
+            let mut raw = Vec::new();
+            let mut d = Digest::new();
+            for &b in &lead {
+                d.write_u8(b);
+                raw.push(b);
+            }
+            let x32 = 0xDEAD_BEEFu32;
+            d.u32(x32);
+            raw.extend_from_slice(&x32.to_le_bytes());
+
+            let x64 = 0x0123_4567_89AB_CDEFu64;
+            d.u64(x64);
+            raw.extend_from_slice(&x64.to_le_bytes());
+
+            let x128 = 0xFEDC_BA98_7654_3210_1122_3344_5566_7788u128;
+            d.u128(x128);
+            raw.extend_from_slice(&x128.to_le_bytes());
+
+            let fs = [1.25f64, -0.0, f64::MAX, 3.5, -7.125];
+            d.f64s(&fs);
+            raw.extend_from_slice(&(fs.len() as u64).to_le_bytes());
+            for &f in &fs {
+                raw.extend_from_slice(&f.to_bits().to_le_bytes());
+            }
+
+            let blob: Vec<u8> = (0..37u8).map(|i| i.wrapping_mul(29)).collect();
+            d.bytes(&blob);
+            raw.extend_from_slice(&blob);
+
+            assert_eq!(d.finish(), reference_digest(&raw), "lead_len={lead_len}");
+        }
+
+        // Check Hasher::write_* matches native-endian byte stream for all alignments.
+        for lead_len in 0..=3usize {
+            let lead: Vec<u8> = (0..lead_len).map(|i| 0x33 + i as u8).collect();
+            let mut d = Digest::new();
+            let mut raw = Vec::new();
+            d.write(&lead);
+            raw.extend_from_slice(&lead);
+            d.write_u8(0x7F);
+            raw.push(0x7F);
+            d.write_u32(0x1357_9BDF);
+            raw.extend_from_slice(&0x1357_9BDFu32.to_ne_bytes());
+            d.write_u64(0xCAFE_BABE_1234_5678);
+            raw.extend_from_slice(&0xCAFE_BABE_1234_5678u64.to_ne_bytes());
+            d.write_u128(0x0102_0304_0506_0708_090A_0B0C_0D0E_0F10);
+            raw.extend_from_slice(&0x0102_0304_0506_0708_090A_0B0C_0D0E_0F10u128.to_ne_bytes());
+            d.write_usize(0x4242);
+            raw.extend_from_slice(&0x4242usize.to_ne_bytes());
+            assert_eq!(
+                d.finish(),
+                reference_digest(&raw),
+                "hasher lead_len={lead_len}"
+            );
+        }
     }
 }

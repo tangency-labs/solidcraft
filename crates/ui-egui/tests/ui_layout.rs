@@ -103,6 +103,15 @@ fn the_harness_takes_english_as_the_system_language() {
     assert_eq!(solidcraft_ui_text::effective_language(&h.app.preferences.language), "en");
 }
 
+/// A window finds the commands of the families that live in crates of their own (`solid.cam` is in
+/// crates/engine-cam). The UI crate doesn't install them, so this fails when the binary that
+/// opens the window didn't.
+#[test]
+fn a_window_finds_a_command_of_a_family_in_its_own_crate() {
+    let _h = harness();
+    assert!(solidcraft_engine::find_command("solid.cam").is_some(), "solid.cam is not registered: the command families were not installed");
+}
+
 #[test]
 fn every_dialog_opens_at_the_right_within_its_width_limits() {
     let mut bad = Vec::new();
@@ -366,7 +375,11 @@ fn docked_ribbon_geometry_and_search() {
             });
             // Two outer paddings, two item gaps, and total keycap padding: the shared pill
             // padding (`space_10`) applies closed too, as in every other search field (#22642).
-            assert_eq!(search.width(), (hint_width + key_width + t.space_16 + t.space_4 * 4.0 + t.space_10 + t.space_2).ceil());
+            // In a window smaller than the full layout (960) the tabs need the field's room, and it
+            // folds to its magnifier.
+            let whole = (hint_width + key_width + t.space_16 + t.space_4 * 4.0 + t.space_10 + t.space_2).ceil();
+            let folded = solidcraft_ui_kit::CommandSearch::compact_width(search.height());
+            assert_eq!(search.width(), if width < 960.0 { folded } else { whole }, "{width}");
             assert!(ribbon.contains_rect(search));
             assert!(search.left() > workspace.right());
             assert!(h.app.viewport.rect.unwrap().top() < ribbon.bottom(), "the ribbon overlays the viewport");

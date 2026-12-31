@@ -173,3 +173,42 @@ fn a_corner_whose_other_edge_is_gone_asks_again() {
     let origin = solidcraft_doc::joints::JointOrigin::new(0, stale);
     assert!(solidcraft_doc::joints::resolve_origin(&s.doc, &st, &origin).is_err());
 }
+
+/// An edge picked on the second copy of an assembly, the part given by its occurrence alone, is
+/// found as the same edge of the part as on the first copy (#31387).
+#[test]
+fn an_edge_on_the_second_copy_of_an_assembly_is_found() {
+    // Frame holds Post and is copied 300 along y; Plate is a part of the root. Frame, its copy and
+    // Post are grounded, so the joint moves the Plate, not the picked Post. The Post's edge is
+    // picked on the copy at `dy`.
+    let joined = |dy: f64| {
+        let mut s = Session::default();
+        let frame = run(&mut s, "component.create", json!({"name": "Frame", "grounded": true}))["component"].as_u64().unwrap();
+        let post = run(&mut s, "component.create", json!({"name": "Post", "grounded": true}))["component"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 50, "corner": [100, 0, 0]}));
+        let post_occ = s.doc.occurrence_of(post).unwrap().id;
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let plate = run(&mut s, "component.create", json!({"name": "Plate", "grounded": false}))["component"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "corner": [0, 0, 0]}));
+        let plate_occ = s.doc.occurrence_of(plate).unwrap().id;
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.copy", json!({"component": frame, "translate": [0, 300, 0]}));
+        // The copy is grounded too, so neither Frame moves and the picked Post stays put.
+        let copy = s.doc.occurrences.iter().filter(|o| o.component == frame).map(|o| o.id).max().unwrap();
+        run(&mut s, "occurrence.ground", json!({"occurrence": copy, "grounded": true}));
+        let side = |edge: [f64; 3], on: [f64; 3], occurrence: u64| json!({"edge": edge, "on": on, "occurrence": occurrence});
+        let a = side([30.0, 0.0, 10.0], [30.0, 20.0, 10.0], plate_occ);
+        let b = side([105.0, dy, 50.0], [105.0, dy + 5.0, 50.0], post_occ);
+        s.execute("joint.create", &json!({"type": "rigid", "a": a, "b": b})).unwrap_or_else(|e| panic!("copy at y = {dy}: {e}"));
+        let joint = s.doc.assembly.joints.last().unwrap().clone();
+        let st = s.model.state();
+        let world = solidcraft_doc::joints::OriginResolver::new(&s.doc, &st).world(&joint.b).unwrap();
+        (joint, solidcraft_doc::apply_point(&world, cad_values::Vec3::ZERO))
+    };
+    // The joint acts where the edge was picked: on the second copy at y = 300, and on the first
+    // copy (the control) at y = 0. The origin `b` lies on the picked edge, at its middle.
+    for dy in [300.0, 0.0] {
+        let (joint, at) = joined(dy);
+        assert!(at.dist(cad_values::Vec3::new(105.0, dy, 50.0)) < 1e-6, "copy at y = {dy}: b at {at:?} ({:?})", joint.b);
+    }
+}

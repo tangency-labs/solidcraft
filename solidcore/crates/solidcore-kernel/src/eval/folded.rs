@@ -281,7 +281,13 @@ pub fn folded_pcurve(
         let mut worst = 0.0f64;
         for w in breaks.windows(2) {
             let (&(a, aa), &(e, ea)) = (w.first()?, w.get(1)?);
-            let q = (0.5 * (aa + ea) / FRAC_PI_2).floor();
+            // The quarter the piece lies in, read from its mean angle: between two breaks no angle
+            // crosses a quarter, but a piece may start and end on one (a hole that only just
+            // crosses the line a bend starts at), where the mean of its ends alone is that quarter
+            // to rounding, on either side of it.
+            let along = ts.iter().zip(&angles).filter(|(t, _)| (a..=e).contains(*t));
+            let (sum, n) = along.fold((aa + ea, 2.0), |(sum, n), (_, x)| (sum + x, n + 1.0));
+            let q = (sum / n / FRAC_PI_2).floor();
             let mut last = aa;
             for k in 0..pieces {
                 let (s0, s1) = (
@@ -442,6 +448,52 @@ mod tests {
                     got[k]
                 );
             }
+        }
+    }
+
+    /// An edge that starts and ends on the line a bend starts at, a quarter of its form, and goes
+    /// `δ` of a turn's radians into the bend between (a hole in the flat that only just crosses the
+    /// line), has its pcurve whichever side of the line rounding puts its ends. The angle is θ(t) =
+    /// 4δt(1 − t), on the cylinder of radius r = 2 about z, rising 1 along it: x = r(1 − θ²/2) and
+    /// y = r(θ − θ³/6), polynomials of degree 4 and 6, off the cylinder by at most
+    /// r(θ⁴/24 + θ⁵/120) < 1.4e-8 at δ = 0.02.
+    #[test]
+    fn an_edge_that_starts_and_ends_on_a_quarter_has_its_pcurve() {
+        let frame = Frame {
+            origin: [0.0; 3],
+            x_axis: [1.0, 0.0, 0.0],
+            y_axis: [0.0, 1.0, 0.0],
+        };
+        let cylinder = Surface::Cylinder { frame, radius: 2.0 };
+        let (form, _) =
+            super::super::form::surface(&cylinder, [[0.0, FRAC_PI_2], [0.0, 1.0]]).unwrap();
+        let (r, d) = (2.0, 4.0 * 0.02);
+        // The powers of t: θ = d(t − t²), θ² = d²(t² − 2t³ + t⁴), θ³ = d³(t³ − 3t⁴ + 3t⁵ − t⁶).
+        let (d2, d3) = (r * d * d / 2.0, r * d * d * d / 6.0);
+        let x = [r, 0.0, -d2, 2.0 * d2, -d2, 0.0, 0.0];
+        let y = [0.0, r * d, -r * d, -d3, 3.0 * d3, -3.0 * d3, d3];
+        let choose =
+            |n: usize, k: usize| (0..k).fold(1.0, |c, i| c * (n - i) as f64 / (i + 1) as f64);
+        let bezier = |a: [f64; 7], i: usize| {
+            (0..=i)
+                .map(|k| choose(i, k) / choose(6, k) * a[k])
+                .sum::<f64>()
+        };
+        for off in [0.0, 1e-16, -1e-16] {
+            let points = (0..=6)
+                .map(|i| [bezier(x, i), bezier(y, i) + off, i as f64 / 6.0])
+                .collect();
+            let knots = [[0.0; 7], [1.0; 7]].concat();
+            let edge = Curve::Spline { knots, points };
+            let pcurve = folded_pcurve(&cylinder, Some(&form), &edge, [0.0, 1.0]);
+            let Some(Curve2::Spline { points, .. }) = pcurve else {
+                panic!("no pcurve with the ends {off} off the quarter")
+            };
+            // Between its ends it lies in the first quarter, whose parameter runs from 0 to 1.
+            assert!(
+                points.iter().all(|p| (-1e-9..0.1).contains(&p[0])),
+                "{points:?}"
+            );
         }
     }
 }

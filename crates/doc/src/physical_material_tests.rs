@@ -303,7 +303,256 @@ fn the_version_is_the_lowest_that_holds_the_card() {
     assert_eq!(validate_card(&plain).unwrap().schema_version, 1);
     assert_eq!(admit_card(&plain).unwrap().needed_version(), 1);
     assert!(refusal(&with(&plain, "schema_version", json!(2))).contains("fits schema_version 1"));
-    assert!(refusal(&with(&plain, "schema_version", json!(0))).contains("expected 1 or 2"));
+    assert!(refusal(&with(&plain, "schema_version", json!(0))).contains("expected 1, 2, 3 or 4"));
+}
+
+/// Schema 3 holds the design values of wrought metal: grain directions across the rolling
+/// direction, compressive yield, bearing strength at an edge distance, compression modulus, and
+/// the product form and thickness range a value holds for (#27576).
+#[test]
+fn schema_3_holds_aerospace_design_values() {
+    let fcy = json!({"kind":"compressive_yield_strength","pa":2.4e8});
+    let bearing = |kind: &str, e_d: f64| json!({"kind":kind,"pa":4.6e8,"edge_distance_ratio":e_d});
+    let mut form = property(tensile(), None, None);
+    form["conditions"] = json!({"product_form":"sheet"});
+    let mut thin = property(tensile(), None, None);
+    thin["conditions"] = json!({"thickness_max_m":0.0063});
+    let uses: Vec<(Value, &str)> = vec![
+        (property(fcy.clone(), None, None), "compressive_yield_strength"),
+        (property(bearing("bearing_ultimate_strength", 1.5), None, None), "bearing_ultimate_strength"),
+        (property(bearing("bearing_yield_strength", 2.), None, None), "bearing_yield_strength"),
+        (property(json!({"kind":"compression_modulus","pa":7e10}), None, None), "compression_modulus"),
+        (property(json!({"kind":"shear_modulus","pa":2.7e10}), None, None), "shear_modulus"),
+        (property(tensile(), Some("long_transverse"), None), "a grain direction"),
+        (property(tensile(), Some("short_transverse"), None), "a grain direction"),
+        (form, "a product form"),
+        (thin, "a thickness range"),
+    ];
+    for (p, what) in uses {
+        // Schemas 1 and 2 refuse each, naming it and schema 3; schema 3 holds it and round-trips.
+        for older in [1, 2] {
+            let message = refusal(&card_of(older, vec![p.clone()]));
+            assert!(message.contains(what) && message.contains("schema_version 3"), "{older}: {message}");
+        }
+        let v3 = card_of(3, vec![p]);
+        assert_eq!(validate_card(&v3).unwrap().schema_version, 3, "{what}");
+        let parsed = admit_card(&v3).unwrap();
+        assert_eq!(parsed.needed_version(), 3, "{what}");
+        assert_eq!(admit_card(&serde_json::to_value(&parsed).unwrap()).unwrap(), parsed, "{what} round-trips");
+    }
+    // Schema 3 holds only what schema 2 can't: a schema 2 card stays schema 2.
+    let v2 = card_of(3, vec![property(tensile(), Some("longitudinal"), Some("a_basis"))]);
+    assert!(refusal(&v2).contains("fits schema_version 2"), "{}", refusal(&v2));
+    assert!(refusal(&card_of(5, vec![property(fcy.clone(), None, None)])).contains("expected 1, 2, 3 or 4"));
+
+    // A bearing value repeats by its edge distance; each strength repeats by grain direction and basis.
+    let ok = |properties: Vec<Value>| validate_card(&card_of(3, properties)).map(|_| ()).map_err(|e| e.to_string());
+    let labels =
+        |properties: Vec<Value>| -> Vec<String> { admit_card(&card_of(3, properties)).unwrap().properties.iter().map(Property::label).collect() };
+    let bru = vec![
+        property(bearing("bearing_ultimate_strength", 1.5), None, Some("a_basis")),
+        property(bearing("bearing_ultimate_strength", 2.), None, Some("a_basis")),
+        property(bearing("bearing_ultimate_strength", 2.), None, Some("b_basis")),
+    ];
+    assert_eq!(ok(bru.clone()), Ok(()));
+    assert_eq!(
+        labels(bru),
+        ["bearing_ultimate_strength:e_d_1.5:a_basis", "bearing_ultimate_strength:e_d_2:a_basis", "bearing_ultimate_strength:e_d_2:b_basis"]
+    );
+    let twice = ok(vec![property(bearing("bearing_yield_strength", 1.5), None, None), property(bearing("bearing_yield_strength", 1.5), None, None)]);
+    assert!(twice.unwrap_err().contains("edge distance"));
+    let grain = vec![
+        property(fcy.clone(), Some("longitudinal"), Some("b_basis")),
+        property(fcy.clone(), Some("long_transverse"), Some("b_basis")),
+        property(fcy, Some("short_transverse"), Some("b_basis")),
+    ];
+    assert_eq!(
+        labels(grain.clone()),
+        [
+            "compressive_yield_strength:longitudinal:b_basis",
+            "compressive_yield_strength:long_transverse:b_basis",
+            "compressive_yield_strength:short_transverse:b_basis"
+        ]
+    );
+    assert_eq!(ok(grain), Ok(()));
+
+    // Bounds: a positive edge distance ratio up to 100, and thicknesses from above 0 to 10 m, the least first.
+    for (e_d, valid) in [(0., false), (1.5, true), (100., true), (101., false)] {
+        assert_eq!(ok(vec![property(bearing("bearing_yield_strength", e_d), None, None)]).is_ok(), valid, "e/D {e_d}");
+    }
+    let range = |min: Value, max: Value| {
+        let mut p = property(tensile(), None, None);
+        p["conditions"] = json!({"product_form":"plate","thickness_min_m":min,"thickness_max_m":max});
+        ok(vec![p])
+    };
+    assert_eq!(range(json!(0.00025), json!(0.0063)), Ok(()));
+    assert_eq!(range(json!(0.0063), json!(0.0063)), Ok(()));
+    assert!(range(json!(0.0063), json!(0.00025)).unwrap_err().contains("thickness_min_m is above thickness_max_m"));
+    for (min, max) in [(json!(0.), json!(0.001)), (json!(-0.001), json!(0.001)), (json!(0.001), json!(10.5)), (json!(null), json!(0.))] {
+        assert!(range(min.clone(), max.clone()).is_err(), "{min} to {max}");
+    }
+    let mut unknown = property(tensile(), None, None);
+    unknown["conditions"] = json!({"product_form":"foam"});
+    assert!(ok(vec![unknown]).unwrap_err().contains("unknown variant"), "a later build's form reads as newer");
+}
+
+/// Schema 4 adds the conditions and values a metals handbook prints and schema 3 can't hold: each alone
+/// is refused before it, naming it, and round-trips in it.
+#[test]
+fn schema_4_holds_size_temperature_casting_and_transverse_conditions() {
+    let under = |conditions: Value| {
+        let mut p = property(tensile(), None, None);
+        p["conditions"] = conditions;
+        p
+    };
+    let kind = |data: Value| property(data, None, None);
+    let uses: Vec<(Value, &str)> = vec![
+        (kind(json!({"kind":"reduction_of_area","ratio":0.25})), "reduction_of_area"),
+        (kind(json!({"kind":"poisson_ratio","ratio":0.34})), "poisson_ratio"),
+        (kind(json!({"kind":"secondary_modulus","pa":6.55e10})), "secondary_modulus"),
+        (kind(json!({"kind":"secondary_compression_modulus","pa":6.7e10})), "secondary_compression_modulus"),
+        (property(tensile(), Some("transverse"), None), "transverse or diagonal"),
+        (property(tensile(), Some("diagonal"), None), "transverse or diagonal"),
+        (under(json!({"temperature_k":293.15,"temperature_max_k":373.15})), "a temperature range"),
+        (under(json!({"diameter_max_m":0.0762})), "a diameter range"),
+        (under(json!({"area_min_m2":0.0161,"area_max_m2":0.0206})), "a cross-section area range"),
+        (under(json!({"product_form":"casting","casting_class":"10"})), "a casting class"),
+        (under(json!({"product_form":"casting","casting_location":"other_area"})), "a casting location"),
+    ];
+    for (p, what) in uses {
+        for older in [1, 2, 3] {
+            let message = refusal(&card_of(older, vec![p.clone()]));
+            assert!(message.contains(what) && message.contains("schema_version 4"), "{older}: {message}");
+        }
+        let v4 = card_of(4, vec![p]);
+        assert_eq!(validate_card(&v4).unwrap().schema_version, 4, "{what}");
+        let parsed = admit_card(&v4).unwrap();
+        assert_eq!(admit_card(&serde_json::to_value(&parsed).unwrap()).unwrap(), parsed, "{what} round-trips");
+    }
+    // A card that fits an older schema stays there.
+    let v3 = card_of(4, vec![under(json!({"thickness_max_m":0.0063}))]);
+    assert!(refusal(&v3).contains("fits schema_version 3"), "{}", refusal(&v3));
+
+    // Bounds, and conditions that contradict each other.
+    let ok = |conditions: Value| validate_card(&card_of(4, vec![under(conditions)])).map(|_| ()).map_err(|e| e.to_string());
+    assert_eq!(ok(json!({"diameter_min_m":0.05,"diameter_max_m":0.05})), Ok(()));
+    assert_eq!(ok(json!({"casting_class":"2","casting_location":"designated_area"})), Ok(()), "the product form may be left out");
+    for (conditions, why) in [
+        (json!({"diameter_min_m":0.2,"diameter_max_m":0.1}), "diameter_min_m is above diameter_max_m"),
+        (json!({"area_min_m2":0.2,"area_max_m2":0.1}), "area_min_m2 is above area_max_m2"),
+        (json!({"diameter_max_m":0.}), "diameter_max_m"),
+        (json!({"diameter_max_m":10.5}), "diameter_max_m"),
+        (json!({"area_max_m2":101.}), "area_max_m2"),
+        (json!({"temperature_max_k":373.15}), "needs a temperature_k"),
+        (json!({"temperature_k":400.,"temperature_max_k":373.15}), "needs a temperature_k"),
+        (json!({"product_form":"plate","casting_class":"2"}), "product form casting"),
+        (json!({"product_form":"forging","casting_location":"any_area"}), "product form casting"),
+        (json!({"casting_class":" "}), "casting_class"),
+    ] {
+        assert!(ok(conditions.clone()).unwrap_err().contains(why), "{conditions}");
+    }
+    for (ratio, valid) in [(0., false), (0.001, true), (1., true), (1.01, false)] {
+        let card = card_of(4, vec![kind(json!({"kind":"reduction_of_area","ratio":ratio}))]);
+        assert_eq!(validate_card(&card).is_ok(), valid, "a reduction of area of {ratio}");
+    }
+}
+
+/// From schema 4 a value repeats for another thickness or test method, and each repeat keeps a label
+/// of its own, which the reports use as a key.
+#[test]
+fn a_value_repeats_for_a_thickness_apart_or_another_test_method() {
+    let elongation = |ratio: f64, conditions: Value| {
+        let mut p = property(json!({"kind":"elongation_break","ratio":ratio}), None, Some("minimum"));
+        p["conditions"] = conditions;
+        p
+    };
+    let thin = elongation(0.08, json!({"direction":"long_transverse","thickness_min_m":0.0002,"thickness_max_m":0.0005}));
+    let thick = elongation(0.1, json!({"direction":"long_transverse","thickness_min_m":0.0005}));
+    let card = card_of(4, vec![thin.clone(), thick.clone()]);
+    let report = validate_card(&card).unwrap();
+    let labels = ["elongation_break:long_transverse:minimum:t_0.0002-0.0005", "elongation_break:long_transverse:minimum:t_0.0005-"];
+    assert_eq!(admit_card(&card).unwrap().labels(), labels);
+    assert_eq!(report.missing_condition_fields.keys().map(String::as_str).collect::<Vec<_>>(), labels);
+    let message = refusal(&card_of(3, vec![thin.clone(), thick.clone()]));
+    assert!(message.contains("repeats by its thickness or test method") && message.contains("schema_version 4"), "{message}");
+    // A value that doesn't repeat keeps the label it had.
+    assert_eq!(admit_card(&card_of(3, vec![thin.clone()])).unwrap().labels(), ["elongation_break:long_transverse:minimum"]);
+
+    // Ranges that overlap, and a value for every thickness beside one for some, could both hold.
+    for other in [json!({"direction":"long_transverse","thickness_min_m":0.0004}), json!({"direction":"long_transverse"})] {
+        let pair = vec![thin.clone(), elongation(0.1, other.clone())];
+        // The same beside a value that needs schema 4.
+        let beside = [pair.clone(), vec![property(json!({"kind":"poisson_ratio","ratio":0.34}), None, None)]].concat();
+        for card in [card_of(3, pair), card_of(4, beside)] {
+            let message = refusal(&card);
+            assert!(message.contains("two elongation_break:long_transverse:minimum values"), "{message}");
+        }
+    }
+    // Two test methods, but not the same one twice, nor one that isn't named.
+    let gauge = |method: &str| elongation(0.06, json!({"method":method}));
+    let card = card_of(4, vec![gauge("Gauge length 2 in."), gauge("Gauge length 1 in.")]);
+    assert!(validate_card(&card).is_ok());
+    assert_eq!(admit_card(&card).unwrap().labels()[1], "elongation_break:minimum:method_Gauge length 1 in.");
+    assert!(validate_card(&card_of(4, vec![gauge("ISO 6892-1"), gauge("ISO 6892-1")])).is_err());
+    assert!(validate_card(&card_of(4, vec![gauge("ISO 6892-1"), elongation(0.06, json!({}))])).is_err());
+    // One exact thickness twice is no repeat apart, unless the test methods differ.
+    let exact = |ratio: f64, method: Option<&str>| {
+        let mut conditions = json!({"thickness_min_m":0.001,"thickness_max_m":0.001});
+        if let Some(method) = method {
+            conditions["method"] = json!(method);
+        }
+        elongation(ratio, conditions)
+    };
+    for version in [3, 4] {
+        let extra = (version == 4).then(|| property(json!({"kind":"poisson_ratio","ratio":0.34}), None, None));
+        let card = card_of(version, [exact(0.08, None), exact(0.12, None)].into_iter().chain(extra).collect());
+        assert!(refusal(&card).contains("two elongation_break:minimum values"), "{version}: {}", refusal(&card));
+    }
+    let methods = card_of(4, vec![exact(0.08, Some("Gauge length 2 in.")), exact(0.12, Some("Gauge length 1 in."))]);
+    assert_eq!(validate_card(&methods).unwrap().missing_condition_fields.len(), 2, "each has a label of its own");
+    // Two exact thicknesses, and an exact one at the end of a range, are apart.
+    let at = |min: f64, max: f64| elongation(0.1, json!({"thickness_min_m":min,"thickness_max_m":max}));
+    assert!(validate_card(&card_of(4, vec![at(0.001, 0.001), at(0.002, 0.002), at(0.002, 0.003)])).is_ok());
+    // A method whose text reads like a thickness still gets another label.
+    let mut thick = gauge("ISO 6892-1");
+    thick["conditions"]["thickness_min_m"] = json!(0.001);
+    thick["conditions"]["thickness_max_m"] = json!(0.002);
+    let alike = card_of(4, vec![thick, gauge("t_0.001-0.002:method_ISO 6892-1")]);
+    assert_eq!(validate_card(&alike).unwrap().missing_condition_fields.len(), 2);
+
+    // A kind a card holds once stays single, whatever its conditions.
+    let mut density = property(json!({"kind":"density","kg_m3":2700.0}), None, None);
+    density["conditions"] = json!({"thickness_max_m":0.001});
+    let mut other = density.clone();
+    other["conditions"] = json!({"thickness_min_m":0.001});
+    assert!(refusal(&card_of(3, vec![density, other])).contains("a card holds one"));
+}
+
+/// Thick plate prints up to 37 values. A schema 2 reader refuses a card past 32, so one with more
+/// is schema 3 even when it holds nothing else that is new.
+#[test]
+fn a_card_with_more_than_32_properties_is_schema_3() {
+    // Schema 2 values only: one strength by direction and basis, each label once.
+    let directions = ["axis1", "axis2", "axis3", "longitudinal", "radial", "tangential", "xy", "xz", "z"];
+    let bases = ["minimum", "typical", "nominal", "characteristic", "a_basis", "b_basis", "maximum"];
+    let values = |n: usize| -> Vec<Value> {
+        directions
+            .iter()
+            .flat_map(|d| bases.iter().map(|b| property(tensile(), Some(d), Some(b))))
+            .chain([property(tensile(), None, None)])
+            .chain([property(tensile(), None, Some("typical"))])
+            .take(n)
+            .collect()
+    };
+    assert_eq!(values(65).len(), 65);
+    assert_eq!(validate_card(&card_of(2, values(32))).unwrap().schema_version, 2);
+    assert!(refusal(&card_of(3, values(32))).contains("fits schema_version 2"));
+    for n in [33, 64] {
+        let message = refusal(&card_of(2, values(n)));
+        assert!(message.contains("more than 32 properties") && message.contains("schema_version 3"), "{n}: {message}");
+        assert_eq!(validate_card(&card_of(3, values(n))).unwrap().schema_version, 3, "{n}");
+    }
+    assert!(validate_card(&card_of(3, values(65))).is_err(), "64 is the most");
 }
 
 fn with(value: &Value, field: &str, x: Value) -> Value {

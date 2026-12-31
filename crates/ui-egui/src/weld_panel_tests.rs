@@ -55,6 +55,26 @@ fn weld_panel_fillet_board_section_heights_and_order() {
     close(m.card.expect("card").height(), 3600.0, 0.5);
 }
 
+/// W107: a long pick list scrolls after four rows, and a "Will create" row's label (the card
+/// widens to fit it) never holds the picks.
+#[test]
+fn weld_panel_keeps_its_size_with_many_picks() {
+    let ctx = context();
+    let mut state = WeldPanelState::specimen(WeldType::Fillet, false);
+    let picks: Vec<String> = (0..40).map(|k| format!("Body{k} edge {k}")).collect();
+    let row = format!("W1 Fillet · {}", picks.join(", "));
+    *state.pick_list() = picks;
+    state.pick_roles = vec![0; 40];
+    let _ = render(&ctx, &mut state, false, vec![]);
+    let listed = |k: usize| solidcraft_ui_registry::rect_of(&format!("dialog:list:Geometry:{k}")).is_some();
+    assert!(listed(0) && listed(3), "the first picks are listed");
+    assert!(!listed(8), "the rest are scrolled to");
+    let (weld, shown) = sections::named_and_picks(&row);
+    assert_eq!(weld, "W1 Fillet");
+    assert!(shown.starts_with("Body0 edge 0, ") && shown.chars().count() == 61, "{shown}");
+    assert_eq!(sections::named_and_picks("W2 Spot"), ("W2 Spot", String::new()));
+}
+
 #[test]
 fn weld_panel_size_sketch_sits_on_top_and_its_boxes_line_up() {
     for typ in [WeldType::Fillet, WeldType::Butt, WeldType::Spot, WeldType::Plug, WeldType::Stud, WeldType::Surfacing] {
@@ -698,6 +718,7 @@ fn weld_panel_type_defaults_and_filtered_process_tables() {
         assert!(sections::look::named(typ).iter().all(|(_, name)| !name.starts_with("ui.")));
         assert_ne!(tr(&format!("{}.desc", typ.info().label)), format!("{}.desc", typ.info().label));
     }
+    state.pick_type(WeldType::Tack);
     state.tack_mode = 2;
     assert_eq!(state.where_kind(), WhereKind::Point);
     state.tack_mode = 0;
@@ -767,6 +788,20 @@ fn weld_symbol_spans_use_length_count_and_centre_pitch_only_when_supported() {
     // every weld laid in lengths writes them n × l (e), not only a fillet (ISO 2553:2019 5.3.2)
     (state.span_count, state.span_length, state.span_pitch, state.weld_type) = ("3".into(), "10".into(), "40".into(), WeldType::Butt);
     assert_eq!(symbol::record(&state).unwrap().arrow_side.unwrap().intermittent.and_then(|i| i.count), Some(3));
+}
+
+/// B9-U3: From/To ticked while the chain of a bent sheet's foot was still being built (38 + a quarter
+/// turn at radius 4 + 38) takes the whole path once that is told; one typed shorter stays.
+#[test]
+fn weld_from_to_over_the_whole_path_follows_the_chain() {
+    let mut state = WeldPanelState { extent: true, path_length: Some(38.0), ..Default::default() };
+    state.cover_length(38.0, 38.0);
+    let chain = 76.0 + 4.0 * std::f64::consts::FRAC_PI_2;
+    state.path_told(Some(chain));
+    assert_eq!((state.extent_start.as_str(), state.extent_length.as_str()), ("0", "82.283185"));
+    state.extent_length = "20".into();
+    state.path_told(Some(38.0));
+    assert_eq!((state.path_length, state.extent_length.as_str()), (Some(38.0), "20"));
 }
 
 /// 6b: with no count typed, intermittent lengths are as many whole ones as fit along the path told
@@ -1190,6 +1225,12 @@ fn weld_fillet_all_around_is_offered_and_keeps_its_side_with_no_ends() {
     state.spans = true;
     assert!(has(&shown(&mut state), "ends_hint"));
     state.spans = false;
+    // nothing to go round: All around is not offered, unless it is on (W116)
+    state.no_way_around = true;
+    assert!(!has(&shown(&mut state), "all_around"));
+    state.all_around = true;
+    assert!(has(&shown(&mut state), "all_around"));
+    (state.no_way_around, state.all_around) = (false, false);
     // a ring round a tube is all around by itself, with no ends; it keeps its side (12 Dec: other
     // side = the tube's inside, both = inside and outside) (Test change: the side was hidden)
     state.closed_run = true;
@@ -1253,21 +1294,22 @@ fn weld_fillet_all_around_is_offered_and_keeps_its_side_with_no_ends() {
 }
 
 /// pg2 W2: where the parts give the weld no other side (as read with the preview), the side
-/// choice is greyed with the reason as its hover text and as its hint; elsewhere it is offered
-/// with the usual hint. A butt weld on a T cut from one face (14 Dec, the side follows the model)
+/// choice is not shown (W116), nor its hint; elsewhere it is offered with the usual hint. Corners
+/// is not shown for a bead that turns none. A butt weld on a T cut from one face (14 Dec, the side follows the model)
 /// offers its side with Both alone greyed, its hover text saying why.
 #[test]
-fn weld_side_is_greyed_with_why_where_the_parts_have_no_other_side() {
+fn weld_side_and_corners_are_shown_only_where_the_parts_have_them() {
     use crate::dialogs::tool_body::{Picks, ToolBody};
     use crate::tool_form::{Control, Element, Field};
 
     type Side = (bool, Option<String>, Option<(usize, String)>);
     #[derive(Default)]
-    struct Host(Option<Side>, Option<String>);
+    struct Host(Option<Side>, Option<String>, bool);
     impl ToolBody for Host {
         fn picks(&mut self, _: Picks<'_>) {}
         fn fields(&mut self, fields: Vec<Field<'_>>) {
             for field in fields {
+                self.2 |= matches!(field.id, "corners" | "fillet_corners");
                 match (field.id, &field.element) {
                     ("side", Element::Control(Control::Icons { off, .. })) => {
                         self.0 = Some((field.enabled, field.help.map(str::to_owned), off.map(|(at, why)| (at, why.to_owned()))));
@@ -1283,24 +1325,27 @@ fn weld_side_is_greyed_with_why_where_the_parts_have_no_other_side() {
     let shown = |state: &mut WeldPanelState| {
         let mut host = Host::default();
         let _event = show_body(&mut host, state);
-        (host.0, host.1)
+        (host.0, host.1, host.2)
     };
     let mut state = WeldPanelState::default();
-    let (side, hint) = shown(&mut state);
+    let (side, hint, corners) = shown(&mut state);
+    assert!(corners, "Corners is offered until a bead is read");
     assert_eq!(side, Some((true, None, None)));
     assert!(hint.as_deref().is_some_and(|h| h.starts_with("Other side")), "{hint:?}");
-    let why = "No other side here: there is no corner behind the standing part.";
-    state.no_other_side = Some(why);
-    let (side, hint) = shown(&mut state);
-    assert_eq!(side, Some((false, Some(why.to_owned()), None)));
-    assert_eq!(hint.as_deref(), Some(why));
+    state.no_other_side = Some("No other side here: there is no corner behind the standing part.");
+    state.no_corners = true;
+    assert_eq!(shown(&mut state), (None, None, false));
+    state.pick_type(WeldType::Edge);
+    assert_eq!(shown(&mut state), (None, None, false));
+    state.no_corners = false;
+    assert!(shown(&mut state).2, "an edge weld that turns a corner");
     // a single-bevel T: no side offered until read as one; then Both greyed, set off if it was on
     state.no_other_side = None;
     state.pick_type(WeldType::Butt);
     assert_eq!(shown(&mut state).0, None, "a single groove: no side");
     state.t_one_face = true;
     state.both_sides = true;
-    let (side, _) = shown(&mut state);
+    let (side, ..) = shown(&mut state);
     assert_eq!(side, Some((true, None, Some((2, solidcraft_engine::doc::weld_build::NO_BOTH_T.to_owned())))));
     assert!(!state.both_sides, "Both is off on a T cut from one face");
 }

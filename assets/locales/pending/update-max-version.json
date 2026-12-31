@@ -4,8 +4,8 @@
     "update.exceeds_approval": "هذا الإصدار أحدث من الإصدار الذي وافقت عليه مؤسستك. لم يُثبَّت شيء."
   },
   "en": {
-    "update.approved_up_to": "Your organisation has approved updates up to {version}.",
-    "update.exceeds_approval": "This release is newer than your organisation’s approved version. Nothing was installed."
+    "update.approved_up_to": "Your organization has approved updates up to {version}.",
+    "update.exceeds_approval": "This release is newer than your organization’s approved version. Nothing was installed."
   },
   "he": {
     "update.approved_up_to": "הארגון שלך אישר עדכונים עד גרסה {version}.",
@@ -22,5 +22,9 @@
   "zh": {
     "update.approved_up_to": "你的组织已批准更新到 {version} 版本。",
     "update.exceeds_approval": "此版本高于你的组织批准的版本，未安装任何内容。"
+  },
+  "de": {
+    "update.approved_up_to": "Ihre Organisation hat Updates bis Version {version} freigegeben.",
+    "update.exceeds_approval": "Diese Version ist neuer als die von Ihrer Organisation freigegebene Version. Es wurde nichts installiert."
   }
 }

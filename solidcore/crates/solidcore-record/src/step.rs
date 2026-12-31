@@ -10,6 +10,9 @@ pub mod p21;
 pub mod product;
 pub mod protocol;
 pub mod read;
+mod short_names;
+pub mod tables;
+pub mod uncertainty;
 pub mod units;
 
 pub use model::Model;

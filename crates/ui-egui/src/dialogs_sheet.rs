@@ -330,6 +330,23 @@ impl Default for DxfExportOptions {
     }
 }
 
+impl DxfExportOptions {
+    /// The choices as `sheet.export_dxf` takes them.
+    fn write(self, params: &mut Value) {
+        params["units"] = json!(if self.units == 1 { "inches" } else { "mm" });
+        params["bend_lines"] = json!(self.bend_lines);
+        params["markings"] = json!(self.markings);
+        if self.hardware_notes {
+            params["hardware_notes"] = json!(true);
+        }
+    }
+}
+
+/// The junction reliefs a segment offers (`sheet.flange`'s `segments[].relief.shape`) and their
+/// labels. Index 0 is no relief, which the dialog writes as no `relief` key at all.
+const SEGMENT_RELIEFS: [&str; 6] = ["", "notch", "straight", "rectangular", "obround", "tear"];
+const SEGMENT_RELIEF_LABELS: [&str; 5] = ["None", "Straight", "Rectangular", "Obround", "Tear"];
+
 /// One stretch of a picked edge in the Flange dialog: `from`…`to` as fractions of the stretch the
 /// sheet still has of the edge, and the stretch's own angle, height and side (text, as typed).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -348,6 +365,10 @@ pub struct SegmentRow {
     /// Whether its `from` and `to` are the dialog's own equal stretches rather than the design's:
     /// adding another stretch redistributes these, and a restored list never does.
     pub equal: bool,
+    /// The relief this stretch asks for at the junction after it: the shape's index into
+    /// `SEGMENT_RELIEFS` (0: none, written as no `relief` at all), and its own width and depth (as
+    /// typed; empty follows the rule). Kept on the segment whose end is the junction.
+    pub relief: Option<(usize, String, String)>,
 }
 
 /// An edge flange's corner controls, identified by source rims rather than viewport picks.
@@ -386,7 +407,7 @@ pub(crate) fn flange_corner_sources(before: &ModelState, after: &ModelState, edi
 crate::dialog_descriptor::dialog_descriptors! {
     #[derive(Clone, Debug)]
     pub enum Sm {
-        Perforate("sheet.perforate", "ui.perforate_title", [("Body (last if none)", BODIES | FACES, false)],
+        Perforate("sheet.perforate", "ui.perforate_title", [("Body", BODIES | FACES, false)],
             FeatureKind::SheetPerforate { diameter, pitch, margin, pattern, cut, .. }) {
             diameter: String = "3 mm".into() => diameter.to_string(),
             pitch: String = "6 mm".into() => pitch.to_string(),
@@ -531,6 +552,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 rule: usize,
                 /// The name of a new rule made from the body (empty: the rule chosen).
                 new_rule: String,
+                /// Each bend modelled with its radius keeps it, in place of the rule's.
+                keep_radii: bool,
                 /// The body last measured with the Surface Face and Skip Faces picks it was read
                 /// with, and what was read of it or why it is no sheet.
                 measured: Option<((String, Option<Vec3>, Vec<Vec3>), Result<String, String>)>,
@@ -575,6 +598,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             },
             ExportDxf {
                 body: String,
+                /// Every sheet metal body, a file each in one folder, rather than `body` (#43406).
+                every: bool,
                 options: DxfExportOptions,
             },
         }
@@ -691,10 +716,10 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     let (sm, inputs) = match id {
         "sheet.flange" => (new_flange(app, 0), vec![SelInput::new("Profile / Edges", PROFILES | EDGES | CURVES, true)]),
         "sheet.corner_join" => (Sm::CornerJoin { kind: 0, overlap: String::new(), gap: String::new(), saved: None, flipped: false }, corner_inputs()),
-        "sheet.unfold" => (Sm::Unfold { refold: false }, vec![SelInput::new("Body (last if none)", BODIES, false)]),
-        "sheet.refold" => (Sm::Unfold { refold: true }, vec![SelInput::new("Body (last if none)", BODIES, false)]),
+        "sheet.unfold" => (Sm::Unfold { refold: false }, vec![SelInput::new("Body", BODIES, false)]),
+        "sheet.refold" => (Sm::Unfold { refold: true }, vec![SelInput::new("Body", BODIES, false)]),
         "sheet.convert" => (Sm::Convert { rule: 0, side: 0, thin: None, keep_body: false }, convert_inputs()),
-        "sheet.recognize" => (Sm::Recognize { rule: 0, new_rule: String::new(), measured: None }, recognize_inputs()),
+        "sheet.recognize" => (Sm::Recognize { rule: 0, new_rule: String::new(), keep_radii: false, measured: None }, recognize_inputs()),
         "sheet.manage_rules" => {
             let active = app.session.doc.sheet.active.clone();
             let rules = rule_list(app);
@@ -813,7 +838,7 @@ fn own_thickness(app: &SolveApp, name: &str) -> Option<f64> {
 fn measure_text(app: &SolveApp, name: &str, face: Option<Vec3>, skip: &[Vec3]) -> Result<String, String> {
     let state = crate::open_meshing::session_world(&app.session);
     let mb = state.body(name).ok_or_else(|| format!("no body `{name}`"))?;
-    let m = solidcraft_engine::doc::measure_sheet_body(mb, face, skip, &solidcraft_engine::doc::IDENTITY).map_err(|e| e.to_string())?;
+    let m = solidcraft_engine::doc::measure_sheet_to_recognize(mb, face, skip, &solidcraft_engine::doc::IDENTITY).map_err(|e| e.to_string())?;
     let radii: Vec<String> = m.radii.iter().map(|r| format!("R {r:.3}")).collect();
     let bends = if radii.is_empty() { "-".to_string() } else { radii.join(", ") };
     Ok(tr!("sheet.recognize_measured", thickness = &format!("{:.3}", m.thickness), bends = &bends))
@@ -915,7 +940,7 @@ fn corner_fields<'a>(
         Control::Icons {
             label: "ui.surface_corner_type",
             selected: kind,
-            labels: &["ui.surface_corner_butt", "ui.surface_corner_overlap"],
+            labels: &["ui.surface_corner_rip", "ui.surface_corner_overlap"],
             icons,
             off: None,
             leading: can_swap.then_some(solidcraft_ui_intent::form::IconAction {
@@ -977,7 +1002,9 @@ pub(crate) fn discover_flange_corners(app: &SolveApp, dialog: &mut Dialog) {
     }
     if let Ok(preview) = app.session.preview(&query.1) {
         *corner_pairs = flange_corner_sources(&preview.before, &preview.after, dialog.editing.map(|(id, _)| id));
-        corners.retain(|corner| corner_pairs.iter().any(|pair| same_corner(pair, &corner.sources)));
+        if dialog.editing.is_none() || changed_picks {
+            corners.retain(|corner| corner_pairs.iter().any(|pair| same_corner(pair, &corner.sources)));
+        }
     } else if changed_picks {
         corners.clear();
     }
@@ -1136,12 +1163,13 @@ impl FlangeReferences {
 }
 
 struct StretchFields {
-    ids: [String; 5],
+    ids: [String; 8],
     handles: [String; 5],
     title: String,
     from: String,
     to: String,
     way: usize,
+    relief: (usize, String, String),
     remove: bool,
 }
 
@@ -1149,7 +1177,8 @@ impl StretchFields {
     fn new(index: usize, row: &SegmentRow, flip: bool) -> Self {
         let part = index + 1;
         Self {
-            ids: ["heading", "range", "angle", "height", "way"].map(|role| format!("stretch_{}_{role}", row.id)),
+            ids: ["heading", "range", "angle", "height", "way", "relief", "relief_width", "relief_depth"]
+                .map(|role| format!("stretch_{}_{role}", row.id)),
             handles: [
                 format!("dialog:button:Segment {part}:Delete"),
                 format!("Segment {part} from"),
@@ -1161,31 +1190,50 @@ impl StretchFields {
             from: row.from.clone(),
             to: row.to.clone(),
             way: usize::from(row.flip.is_some_and(|side| side != flip)),
+            relief: row.relief.clone().map(|(shape, width, depth)| (shape.saturating_sub(1), width, depth)).unwrap_or_default(),
             remove: false,
         }
     }
 
-    fn field<'a>(&'a mut self, row: &'a mut SegmentRow) -> Field<'a> {
-        let [heading, range, angle, height, way] = &self.ids;
+    fn field<'a>(&'a mut self, row: &'a mut SegmentRow, has_junction: bool) -> Field<'a> {
+        let [heading, range, angle, height, way, relief, relief_width, relief_depth] = &self.ids;
         let [delete, from_name, to_name, angle_name, height_name] = &self.handles;
+        let has_relief = has_junction && self.relief.0 != 0;
+        let has_width = has_relief && self.relief.0 != 4;
+        let mut fields = vec![
+            Field::control(
+                range,
+                Control::TextPair {
+                    label: "sheet.flange.segment_range",
+                    captions: ["From", "To"],
+                    values: [&mut row.from, &mut row.to],
+                    names: [from_name, to_name],
+                    hints: ["0", "1"],
+                },
+            ),
+            Field::expr(angle, "Angle", &mut row.angle, "").with_quantity(Quantity::Angle).target(angle_name),
+            Field::expr(height, "Height", &mut row.height, "").with_quantity(Quantity::Length).target(height_name),
+            Field::choice(way, "sheet.flange.turn_direction", &mut self.way, &BEND_WAY_LABELS),
+        ];
+        if has_junction {
+            fields.push(Field::choice(relief, "Relief", &mut self.relief.0, &SEGMENT_RELIEF_LABELS));
+        }
+        if has_width {
+            fields.push(
+                Field::expr(relief_width, "Relief Width", &mut self.relief.1, solidcraft_ui_text::tr_label("from the rule"))
+                    .with_quantity(Quantity::Length),
+            );
+        }
+        if has_relief {
+            fields.push(
+                Field::expr(relief_depth, "Relief Depth", &mut self.relief.2, solidcraft_ui_text::tr_label("from the rule"))
+                    .with_quantity(Quantity::Length),
+            );
+        }
         Field::removable_group(
             heading,
             &self.title,
-            vec![
-                Field::control(
-                    range,
-                    Control::TextPair {
-                        label: "sheet.flange.segment_range",
-                        captions: ["From", "To"],
-                        values: [&mut row.from, &mut row.to],
-                        names: [from_name, to_name],
-                        hints: ["0", "1"],
-                    },
-                ),
-                Field::expr(angle, "Angle", &mut row.angle, "").with_quantity(Quantity::Angle).target(angle_name),
-                Field::expr(height, "Height", &mut row.height, "").with_quantity(Quantity::Length).target(height_name),
-                Field::choice(way, "sheet.flange.turn_direction", &mut self.way, &BEND_WAY_LABELS),
-            ],
+            fields,
             CardDelete { tooltip: solidcraft_ui_text::tr_label("Remove this segment"), target: delete, clicked: &mut self.remove },
         )
     }
@@ -1222,7 +1270,8 @@ impl EdgeRow<'_> {
             Field::labeled_action("split", "Segments", "Split Edge", self.list.len() < 64, &mut self.split)
                 .with_help(solidcraft_ui_text::tr_label("One more stretch of the picked edge, each with its own angle, height and turns")),
         ];
-        children.extend(self.stretches.iter_mut().zip(&mut self.list).map(|(fields, row)| fields.field(row)));
+        let count = self.list.len();
+        children.extend(self.stretches.iter_mut().zip(&mut self.list).enumerate().map(|(i, (fields, row))| fields.field(row, i + 1 < count)));
         Field::reference(self.key, &self.label, children)
             .with_reference_icon("flange")
             .with_reference_attention(customized)
@@ -1232,6 +1281,7 @@ impl EdgeRow<'_> {
 
     fn finish(&mut self, flip: bool) {
         let mut remove = None;
+        let count = self.list.len();
         for (i, (fields, row)) in self.stretches.iter().zip(&mut self.list).enumerate() {
             row.equal &= row.from == fields.from && row.to == fields.to;
             if fields.way == 1 {
@@ -1239,6 +1289,20 @@ impl EdgeRow<'_> {
             } else if row.flip == Some(!flip) {
                 row.flip = None;
             }
+            // A saved "notch" (it cuts nothing, so the dialog no longer offers it) shows as None
+            // and is kept as saved while the choice stays None, so editing the flange keeps its input.
+            let saved_notch = row.relief.as_ref().is_some_and(|(shape, _, _)| *shape == 1);
+            // Unlike a cut, a legacy notch is harmless even on the last stretch.
+            row.relief = if saved_notch && fields.relief.0 == 0 {
+                row.relief.take()
+            } else if i + 1 >= count {
+                None
+            } else if fields.relief.0 != 0 {
+                let (shape, width, depth) = fields.relief.clone();
+                Some((shape + 1, width, depth))
+            } else {
+                None
+            };
             if fields.remove {
                 remove = Some(i);
             }
@@ -1619,7 +1683,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Sm, inputs: &m
                 render(host, [Field::hint("sm_convert_thin_hint", &hint)]);
             }
         }
-        Sm::Recognize { rule, new_rule, measured } => {
+        Sm::Recognize { rule, new_rule, keep_radii, measured } => {
             // Read again when the body, the Surface Face or the Skip Faces change.
             let key = picked_body(inputs).map(|name| (name, items(inputs, 1).face_points().first().copied(), items(inputs, 2).face_points()));
             if let Some(key) = key
@@ -1637,6 +1701,11 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Sm, inputs: &m
                 }
                 None => {}
             }
+            // Under the modeled radii it keeps, so it stays in view in a low window.
+            render(
+                host,
+                [Field::toggle("sm_rec_keep_radii", "sheet.recognize.keep_radii", keep_radii).with_help(tr!("sheet.recognize.keep_radii_hint"))],
+            );
             rule_combo(app, host, "sm_rec_rule", rule);
             enter |= render(host, [Field::expr("sm_rec_new_rule", "New Rule", new_rule, solidcraft_ui_text::tr_label("none: the rule above"))]);
         }
@@ -1717,7 +1786,10 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Sm, inputs: &m
                 }
             }
         }
-        Sm::ExportDxf { options, .. } => dxf_options_rows(host, options),
+        Sm::ExportDxf { body, every, options } => {
+            dxf_body_row(app, host, body, every);
+            dxf_options_rows(host, options);
+        }
         Sm::FlatPattern { data, key, status, export, hardware_notes, profile } => {
             let body = inputs.first().and_then(|i| i.items.first()).and_then(|x| if let Sel::Body { name } = x { Some(name.clone()) } else { None });
             let want = (app.session.revision, body.clone());
@@ -1868,6 +1940,30 @@ fn export_button(host: &mut impl ToolBody, handle: &str) -> bool {
     clicked
 }
 
+/// Which sheet metal body Export DXF writes, in a design with several: one of them, or every one.
+/// Every one goes to a folder, so it is offered only where a folder can be picked.
+fn dxf_body_row(app: &SolveApp, host: &mut impl ToolBody, body: &mut String, every: &mut bool) {
+    let sheets = sheet_bodies(app);
+    if sheets.len() < 2 {
+        *every = false;
+        return;
+    }
+    let all = tr!("sheet.dxf.every_body");
+    let folder = !cfg!(target_arch = "wasm32") && app.services.pick_folder.is_some();
+    let names: Vec<&str> = sheets.iter().map(String::as_str).chain(folder.then_some(all)).collect();
+    let mut at = if *every && folder { sheets.len() } else { sheets.iter().position(|name| name == body).unwrap_or(sheets.len() - 1) };
+    render(host, [Field::choice("sheet_dxf_body", "Body", &mut at, &names).target("dialog:sheet_dxf:body")]);
+    *every = at >= sheets.len();
+    if let Some(name) = sheets.get(at).filter(|name| *name != body) {
+        name.clone_into(body);
+    }
+}
+
+/// The design's sheet metal bodies, in the order the commands list them.
+fn sheet_bodies(app: &SolveApp) -> Vec<String> {
+    app.session.model.state().surface_sheets.iter().map(|sheet| sheet.body.clone()).collect()
+}
+
 fn dxf_options_rows(host: &mut impl ToolBody, options: &mut DxfExportOptions) {
     let units = [tr!("unit.mm.short"), tr!("unit.inch.short")];
     render(
@@ -1897,7 +1993,7 @@ pub fn start_export(app: &mut SolveApp, id: &str) -> bool {
                 crate::dialogs::cancel(app);
             }
             app.view_windows.start_tool_panel(app.docs.current_tab());
-            app.dialog = Some(Dialog::new(Kind::Sheet(Sm::ExportDxf { body, options: DxfExportOptions::default() }), vec![]));
+            app.dialog = Some(Dialog::new(Kind::Sheet(Sm::ExportDxf { body, every: false, options: DxfExportOptions::default() }), vec![]));
         } else {
             export_flat(app, &body, None);
         }
@@ -1909,6 +2005,12 @@ pub fn start_export(app: &mut SolveApp, id: &str) -> bool {
         }
     }
     true
+}
+
+/// The status line once a flat pattern's DXF or bend table is written.
+pub(crate) fn report_flat(app: &mut SolveApp, path: &str, _result: &Value) {
+    let shown = crate::display_user_path(path);
+    app.set_localized_status(format!("Exported {shown}"), false);
 }
 
 /// `dxf`: the DXF's choices (with `hardware_notes`, a note beside each press-in hardware hole);
@@ -1928,12 +2030,7 @@ fn export_flat_with_profile(app: &mut SolveApp, body: &str, dxf: Option<DxfExpor
         let message = if let Some(path) = path {
             let mut params = json!({"body": body, "path": path});
             if let Some(options) = dxf {
-                params["units"] = json!(if options.units == 1 { "inches" } else { "mm" });
-                params["bend_lines"] = json!(options.bend_lines);
-                params["markings"] = json!(options.markings);
-                if options.hardware_notes {
-                    params["hardware_notes"] = json!(true);
-                }
+                options.write(&mut params);
             }
             if let Some(profile) = &profile {
                 params["profile"] = json!(profile);
@@ -1942,9 +2039,14 @@ fn export_flat_with_profile(app: &mut SolveApp, body: &str, dxf: Option<DxfExpor
                 params["profile"] = json!(profile);
             }
             match app.run(command, params) {
-                Ok(_) => {
+                // Waiting for the rebuild: the status line says so, and it is said when written.
+                Ok(r) if crate::file_load::waits_for_rebuild(&r) => {
+                    let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
+                    tr!(language, "file_load.export_waiting", path = &crate::display_user_path(&path))
+                }
+                Ok(r) => {
                     let shown = crate::display_user_path(&path);
-                    app.set_localized_status(format!("Exported {shown}"), false);
+                    report_flat(app, &path, &r);
                     format!("Saved {shown}")
                 }
                 Err(e) => e,
@@ -1959,6 +2061,36 @@ fn export_flat_with_profile(app: &mut SolveApp, body: &str, dxf: Option<DxfExpor
         }
     });
     "Choose an export file…".into()
+}
+
+/// Asks for a folder, then writes every sheet metal body's flat pattern there, a file each named
+/// after the design and the body. A file that is already there is never replaced: then nothing is
+/// written, as with the selected sheets of a drawing.
+pub(crate) fn export_every_flat(app: &mut SolveApp, options: DxfExportOptions) {
+    let design = app.session.uid;
+    app.pick_folder("", move |app, folder| {
+        let Some(folder) = folder else { return };
+        if app.session.uid != design {
+            app.set_status(tr!("sheet.dxf.design_changed"), true);
+            return;
+        }
+        let name = crate::file_picker::offered_file_name(&format!("{}.dxf", app.session.doc.name), cfg!(windows));
+        let path = std::path::Path::new(&folder).join(name).to_string_lossy().into_owned();
+        let files = solidcraft_engine::cmd::flat_pattern_files(&path, &sheet_bodies(app)).unwrap_or_default();
+        if let Some(taken) = files.iter().find(|file| std::fs::symlink_metadata(file).is_ok()) {
+            app.set_status(tr!("sheet.dxf.file_exists", path = &crate::display_user_path(taken)), true);
+            return;
+        }
+        let mut params = json!({"per_body": true, "path": path});
+        options.write(&mut params);
+        match app.run("sheet.export_dxf", params) {
+            Ok(reply) => {
+                let count = reply["files"].as_array().map_or(0, Vec::len).to_string();
+                app.set_localized_status(tr!("sheet.dxf.saved_files", count = &count, folder = &crate::display_user_path(&folder)), false);
+            }
+            Err(error) => app.set_status(error, true),
+        }
+    });
 }
 
 // ---- commands ----
@@ -2089,8 +2221,8 @@ fn flange_edges_segmented(inputs: &[SelInput], own: &[(Vec3, String, String)], s
             let mut segs = Vec::with_capacity(list.len());
             for (m, row) in list.iter().enumerate() {
                 let fraction = |k: &str, text: &str| -> Result<f64, String> {
-                    let x =
-                        text.trim().parse::<f64>().map_err(|_| format!("edge {} segment {}: {k} must be a fraction of the edge", n + 1, m + 1))?;
+                    let x = crate::ui_kit::parse_number(text)
+                        .ok_or_else(|| format!("edge {} segment {}: {k} must be a fraction of the edge", n + 1, m + 1))?;
                     if !(0.0..=1.0).contains(&x) {
                         return Err(format!("edge {} segment {}: {k} must be a fraction from 0 to 1", n + 1, m + 1));
                     }
@@ -2105,6 +2237,19 @@ fn flange_edges_segmented(inputs: &[SelInput], own: &[(Vec3, String, String)], s
                 }
                 if let Some(f) = row.flip {
                     seg["flip"] = json!(f);
+                }
+                // A relief only where the shape is not None: no key, no relief.
+                if let Some((shape, width, depth)) = &row.relief
+                    && let Some(name) = SEGMENT_RELIEFS.get(*shape).filter(|s| !s.is_empty())
+                {
+                    let mut r = json!({"shape": name});
+                    if !width.trim().is_empty() {
+                        r["width"] = json!(width.trim());
+                    }
+                    if !depth.trim().is_empty() {
+                        r["depth"] = json!(depth.trim());
+                    }
+                    seg["relief"] = r;
                 }
                 segs.push(seg);
             }
@@ -2164,7 +2309,7 @@ fn add_segment(list: &mut Vec<SegmentRow>) {
         return;
     }
     let i = list.len() - 1;
-    let (Some(from), Some(to)) = (list[i - 1].from.trim().parse::<f64>().ok(), list[i - 1].to.trim().parse::<f64>().ok()) else {
+    let (Some(from), Some(to)) = (crate::ui_kit::parse_number(&list[i - 1].from), crate::ui_kit::parse_number(&list[i - 1].to)) else {
         return;
     };
     let mid = from + (to - from) / 2.0;
@@ -2172,6 +2317,9 @@ fn add_segment(list: &mut Vec<SegmentRow>) {
     list[i].from = format!("{mid}");
     list[i].to = format!("{to}");
     list[i].equal = false;
+    // A relief the split stretch carried stays at its outer end: the new last part, past the
+    // junction the split made.
+    list[i].relief = list[i - 1].relief.take();
 }
 
 /// Take one stretch out of an edge's list and keep the list a partition of the edge: the gap the
@@ -2190,7 +2338,11 @@ fn remove_segment(list: &mut Vec<SegmentRow>, m: usize) {
         list.clear();
         return;
     }
-    let fraction = |text: &str| text.trim().parse::<f64>().ok().filter(|x| x.is_finite() && (0.0..=1.0).contains(x));
+    let fraction = |text: &str| crate::ui_kit::parse_number(text).filter(|x| (0.0..=1.0).contains(x));
+    // The relief of the row removed describes the junction at its own end; the row before it takes
+    // that end, so it takes the relief too, as it is: `None` clears the stale one it carried.
+    // Removing the first stretch leaves no row that ends where it did, so its relief goes.
+    let kept_relief = if m > 0 { list.get(m).and_then(|row| row.relief.clone()) } else { None };
     list.remove(m);
     for row in list.iter_mut() {
         row.equal = false;
@@ -2223,6 +2375,18 @@ fn remove_segment(list: &mut Vec<SegmentRow>, m: usize) {
             row.from = format!("{}", i as f64 / n as f64);
             row.to = format!("{}", (i + 1) as f64 / n as f64);
         }
+    }
+    // The row that took the removed end takes the removed row's relief as it is: `None` included,
+    // so a row that asked for no relief no longer leaves the predecessor's stale one behind.
+    if m > 0
+        && let Some(took) = list.get_mut(m - 1)
+    {
+        took.relief = kept_relief;
+    }
+    // The last stretch ends at the edge's end, where there is no junction to relieve: a relief
+    // there would ask the command for a cut it refuses (R5), so it never stays.
+    if let Some(last) = list.last_mut() {
+        last.relief = None;
     }
     // The stretches cover the whole edge, ends included.
     if let Some(first) = list.first_mut() {
@@ -2544,8 +2708,12 @@ pub fn commands(app: &SolveApp, k: &Sm, inputs: &[SelInput], extra: &Map<String,
                 _ => return Err("select the bend line (a sketch line) first".into()),
             }
             put(&mut p, &[("radius", radius)]);
-            if let Some(Sel::Face { point, .. }) = items(inputs, 1).first() {
+            if let Some(Sel::Face { point, body, .. }) = items(inputs, 1).first() {
                 p["fixed"] = pt(*point);
+                // The face says which sheet as well, where there are several.
+                if !body.is_empty() && (s.model.state().surface_sheets.len() > 1 || extra.contains_key("body")) {
+                    p["body"] = json!(body);
+                }
             } else {
                 // No face picked: the fold's or jog's own side, where it has one.
                 match *stays {
@@ -2606,7 +2774,7 @@ pub fn commands(app: &SolveApp, k: &Sm, inputs: &[SelInput], extra: &Map<String,
             }
             (if *refold { "sheet.refold" } else { "sheet.unfold" }, p)
         }
-        Sm::Recognize { rule, new_rule, .. } => {
+        Sm::Recognize { rule, new_rule, keep_radii, .. } => {
             let Some(body) = picked_body(inputs) else {
                 return Err("select the body to recognize first".into());
             };
@@ -2629,6 +2797,9 @@ pub fn commands(app: &SolveApp, k: &Sm, inputs: &[SelInput], extra: &Map<String,
                     }
                 }
                 name => p["new_rule"] = json!(name),
+            }
+            if *keep_radii {
+                p["keep_radii"] = json!(true);
             }
             ("sheet.recognize", p)
         }
@@ -2777,6 +2948,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
             end_extension,
             k_factor,
             bend_allowance,
+            open_picks: _,
         } => {
             if let Some(b) = body {
                 extra.insert("body".into(), json!(b));
@@ -2819,6 +2991,14 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
                             height: x.height.as_deref().map(str::to_string).unwrap_or_default(),
                             flip: x.flip,
                             equal: false,
+                            relief: x.relief.as_ref().map(|r| {
+                                let at = SEGMENT_RELIEFS.iter().position(|s| s.eq_ignore_ascii_case(r.shape.trim())).unwrap_or(0);
+                                (
+                                    at,
+                                    r.width.as_deref().map(str::to_string).unwrap_or_default(),
+                                    r.depth.as_deref().map(str::to_string).unwrap_or_default(),
+                                )
+                            }),
                         })
                         .collect();
                     segments.push((*point, rows));
@@ -3042,7 +3222,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
             let k = Sm::Convert { rule: rule_index(rule), side, thin: None, keep_body: *keep_body };
             return Some((Kind::Sheet(k), ins, extra));
         }
-        FeatureKind::SheetRecognize { body, face, skip, bends, rule } => {
+        FeatureKind::SheetRecognize { body, face, skip, bends, rule, keep_radii } => {
             let mut ins = recognize_inputs();
             if let Some(i) = ins.first_mut() {
                 i.items = vec![Sel::Body { name: body.to_string() }];
@@ -3056,7 +3236,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
             if let Some(i) = ins.get_mut(3) {
                 i.items = bends.iter().filter_map(|p| edge_sel(s, p.0)).collect();
             }
-            let k = Sm::Recognize { rule: rule_index(rule), new_rule: String::new(), measured: None };
+            let k = Sm::Recognize { rule: rule_index(rule), new_rule: String::new(), keep_radii: *keep_radii, measured: None };
             return Some((Kind::Sheet(k), ins, extra));
         }
         FeatureKind::SheetSurfaceConvert { body, rule, bends, skip, engrave, direction, keep_body } => {
@@ -3325,9 +3505,10 @@ pub fn overlay(app: &mut SolveApp, painter: &egui::Painter, rect: Rect, d: &Dial
     for (label, col) in [("Bend up", up_col), ("Bend down", down_col)] {
         y += 20.0;
         painter.line_segment([pos2(rect.left() + 14.0, y + 7.0), pos2(rect.left() + 38.0, y + 7.0)], Stroke::new(2.0, col));
+        // Each label is centred on its sample line, whatever the font's line gap.
         painter.text(
-            pos2(rect.left() + 44.0, y),
-            Align2::LEFT_TOP,
+            pos2(rect.left() + 44.0, y + 7.0),
+            Align2::LEFT_CENTER,
             label,
             FontId::proportional(solidcraft_theme::Tokens::get().font_body),
             t.text_dim,
@@ -3342,8 +3523,8 @@ pub fn overlay(app: &mut SolveApp, painter: &egui::Painter, rect: Rect, d: &Dial
             3.0,
         ));
         painter.text(
-            pos2(rect.left() + 44.0, y),
-            Align2::LEFT_TOP,
+            pos2(rect.left() + 44.0, y + 7.0),
+            Align2::LEFT_CENTER,
             "Roll start and end (middle dashed)",
             FontId::proportional(solidcraft_theme::Tokens::get().font_body),
             t.text_dim,
@@ -3358,8 +3539,8 @@ pub fn overlay(app: &mut SolveApp, painter: &egui::Painter, rect: Rect, d: &Dial
             3.0,
         ));
         painter.text(
-            pos2(rect.left() + 44.0, y),
-            Align2::LEFT_TOP,
+            pos2(rect.left() + 44.0, y + 7.0),
+            Align2::LEFT_CENTER,
             "Pocket boundary (material remains)",
             FontId::proportional(solidcraft_theme::Tokens::get().font_body),
             t.text_dim,
