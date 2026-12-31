@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Let Cargo reuse a target directory that a Blacksmith sticky disk carries from main.
 
-    python3 -I scripts/ci/warm_target.py prepare --target DIR [--writer] [--incremental-limit GIB]
+    python3 -I scripts/ci/warm_target.py prepare --target DIR [--writer] [--incremental-limit GIB] [--usage-limit SHARE]
     python3 -I scripts/ci/warm_target.py seal --target DIR
 
 A fresh checkout gives every file the checkout's time, so Cargo, which compares a source's mtime
@@ -21,7 +21,7 @@ fails half-way needs no care: what it did not build is older than the files that
 Only a writer (main) records times. With no .warm-times it can trust on the disk (see read_times)
 nothing is touched: the files keep their checkout times and the workspace crates are rebuilt, as
 without the disk.
-A writer whose disk is more than USAGE_LIMIT full empties it first (one cold build). With
+A writer whose disk is more than USAGE_LIMIT full (--usage-limit) empties it first (one cold build). With
 --incremental-limit it first drops rustc's incremental state once that is bigger: Cargo never removes
 what it kept for an older version number or toolchain. Nothing is built again for that; the next
 change of a crate checks it in full once.
@@ -72,12 +72,12 @@ def set_time(path, t):
         pass
 
 
-def disk_full(target):
+def disk_full(target, limit):
     try:
         u = shutil.disk_usage(target)
     except OSError:
         return False
-    return u.total > 0 and u.used / u.total > USAGE_LIMIT
+    return u.total > 0 and u.used / u.total > limit
 
 
 def empty_dir(target):
@@ -113,15 +113,15 @@ def output(warm):
             f.write(f"warm={'true' if warm else 'false'}\n")
 
 
-def prepare(target, writer, incremental_limit=None):
+def prepare(target, writer, incremental_limit=None, usage_limit=USAGE_LIMIT):
     os.makedirs(target, exist_ok=True)
     try:
         u = shutil.disk_usage(target)
         print(f"warm-target: {target}: {u.used / 2**30:.1f} of {u.total / 2**30:.1f} GiB used")
     except OSError:
         pass
-    if writer and disk_full(target):
-        print(f"warm-target: {target} is over {USAGE_LIMIT:.0%} full; emptying it for a cold build")
+    if writer and disk_full(target, usage_limit):
+        print(f"warm-target: {target} is over {usage_limit:.0%} full; emptying it for a cold build")
         empty_dir(target)
     elif writer and incremental_limit is not None:
         drop_incremental(target, incremental_limit)
@@ -228,10 +228,11 @@ def main():
     ap.add_argument("--target", required=True)
     ap.add_argument("--writer", action="store_true")
     ap.add_argument("--incremental-limit", type=float, metavar="GIB")
+    ap.add_argument("--usage-limit", type=float, metavar="SHARE", default=USAGE_LIMIT, help="how full the disk may be, 0 to 1")
     a = ap.parse_args()
     try:
         if a.action == "prepare":
-            prepare(a.target, a.writer, a.incremental_limit)
+            prepare(a.target, a.writer, a.incremental_limit, a.usage_limit)
         else:
             seal(a.target)
     except (subprocess.CalledProcessError, OSError, ValueError) as e:
