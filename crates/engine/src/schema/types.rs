@@ -1026,6 +1026,15 @@ keyword_param!(
     "Which way the wall grows: in_plane (the default; plane is an alias), normal to the sketch, or custom along the given growth vector or reference. Matching ignores case."
 );
 keyword_param!(
+    /// `solid.rib`'s and `solid.web`'s `thickness_side`.
+    RibThicknessSideParam,
+    "thickness side",
+    &["center", "centre", "centered", "centred", "symmetric", "side1", "side_1", "one_side", "side2", "side_2", "other_side"],
+    "center, side1 or side2",
+    "Which side of the sketch curve (with direction: normal) or sketch plane (with direction: in_plane) the wall places its thickness on: center (the default; centre, centered, centred, symmetric), side1 (side_1, one_side: whole thickness on side 1), or side2 (side_2, other_side: whole thickness on side 2). Matching ignores case."
+);
+
+keyword_param!(
     /// Operation for a rib or web.
     RibOperationParam,
     "operation",
@@ -1913,7 +1922,7 @@ impl JsonSchema for SweepOrientationParam {
 }
 
 /// A sweep's `twist`: an expression as [`AngleExpr`] reads one, with the handler's message for
-/// anything else. Whether it evaluates, and to within four turns, is the handler's to check.
+/// anything else. Whether it evaluates, and to within 50 turns, is the handler's to check.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SweepTwist(pub Expr);
 
