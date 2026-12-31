@@ -1,1 +1,0 @@
-exchange: a STEP face or inner loop that encloses no area is read the way the file has it, not turned over by the rounding of its area (#17740)
