@@ -275,6 +275,8 @@ pub struct Evaluation {
 pub(crate) struct TrimPiece {
     pub name: String,
     pub piece: solidcraft_engine::doc::PlaneTrimPiece,
+    /// The edited split keeps this piece if its choice is left as it is.
+    pub kept: bool,
     bodies: Vec<TrimPieceBody>,
 }
 
@@ -591,11 +593,11 @@ impl PreviewState {
         self.evaluated.as_ref().filter(|e| e.cmds == cmds && e.revision == revision).map(|e| e.trim_pieces.as_slice())
     }
 
-    pub(crate) fn trim_piece_at_body(&self, cmds: &[(String, Value)], revision: u64, name: &str) -> Option<&solidcraft_engine::doc::PlaneTrimPiece> {
+    pub(crate) fn trim_piece_at_body(&self, cmds: &[(String, Value)], revision: u64, name: &str) -> Option<&TrimPiece> {
         if !self.active || self.rolled_back || self.error.is_some() {
             return None;
         }
-        self.trim_pieces_for(cmds, revision)?.iter().find(|piece| piece.bodies.iter().any(|body| body.name == name)).map(|piece| &piece.piece)
+        self.trim_pieces_for(cmds, revision)?.iter().find(|piece| piece.bodies.iter().any(|body| body.name == name))
     }
 
     /// A plugin dialog's preview run has been under way for `ms` or longer (#29076): its dialog
@@ -2063,15 +2065,18 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
         }
         if offers_trim_pieces(command, params)
             && let Some(evaluation) = evaluated.as_mut()
-            && let Some(pieces) = editing.into_iter().chain(features()).find_map(|id| result(id)?.plane_trim_pieces.get(&id))
+            && let Some((id, all)) = editing
+                .into_iter()
+                .chain(features())
+                .find_map(|id| Some((id, result(id)?)).filter(|(_, all)| all.plane_trim_pieces.contains_key(&id)))
         {
             // Each exact piece is listed once by definition name, but the preview draws its
             // mesh where every occurrence stands. Keep the world names for hover and picking.
+            let (pieces, kept) = crate::dialogs::split_trim::offered(s, cmds, all, id);
             evaluation.trim_pieces = pieces
-                .iter()
-                .map(|(name, piece)| TrimPiece {
-                    name: name.clone(),
-                    piece: piece.clone(),
+                .into_iter()
+                .enumerate()
+                .map(|(at, (name, piece))| TrimPiece {
                     bodies: p
                         .after
                         .bodies
@@ -2083,6 +2088,9 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
                             TrimPieceBody { name: body.name.clone(), mesh, bounds }
                         })
                         .collect(),
+                    kept: kept == Some(at),
+                    name,
+                    piece,
                 })
                 .collect();
         }
@@ -3503,6 +3511,139 @@ mod tests {
         let edit = dialogs::apply_commands(app, &edit).unwrap();
         assert_eq!(edit[0].1["params"]["trim_planes"], apply[0].1["trim_planes"]);
         assert_eq!(edit[0].1["params"]["trim_piece"], apply[0].1["trim_piece"]);
+    }
+
+    /// A comb with three fins 4 mm wide and `L` long, `P` apart from y = 10 on, cut at x = 16 with the fin at y = `kept`
+    /// left alone, as Keep One Piece saves it. Past y = `R` the fins are cut off.
+    fn split_comb(kept: i32) -> (crate::scenario::Harness, u64) {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        for (name, value) in [("L", "32 mm"), ("P", "10 mm"), ("R", "70 mm")] {
+            h.app.run("parameters.add", json!({"name": name, "expression": value})).unwrap();
+        }
+        h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 80, "height": 10, "body_name": "Comb"})).unwrap();
+        for y in ["10", "10+P", "10+2*P"] {
+            let fin = json!({"corner": [8, y, 0], "length": "L", "width": 4, "height": 10, "operation": "join", "targets": ["Comb"]});
+            h.app.run("solid.box", fin).unwrap();
+        }
+        let off = json!({"corner": [8, "R", -5], "length": 60, "width": 60, "height": 40, "operation": "cut", "targets": ["Comb"]});
+        h.app.run("solid.box", off).unwrap();
+        h.app.run("construct.plane.offset", json!({"base": "YZ", "offset": 16, "name": "Cut"})).unwrap();
+        let mut params = json!({"body": "Comb", "trim_planes": ["Cut"], "keep_name_at": null});
+        let all = [("solid.split_body".to_string(), params.clone())];
+        let (_, _, piece) = fins(&h.app, &all).into_iter().find(|(y, ..)| *y == kept).unwrap();
+        params["trim_piece"] = piece;
+        let id = h.app.run("solid.split_body", params).unwrap()["feature"].as_u64().unwrap();
+        (h, id)
+    }
+
+    /// The fins that the window offers for `commands`: the least y of each in mm, its name and its selector.
+    fn fins(app: &SolveApp, commands: &[(String, Value)]) -> Vec<(i32, String, Value)> {
+        let pieces = compute(&app.session, commands, super::colors(app)).unwrap().evaluated.unwrap().trim_pieces;
+        let fins = pieces.iter().filter(|p| p.piece.sides == [true]);
+        fins.map(|p| (p.bodies[0].bounds.min.y.round() as i32, p.name.clone(), json!(p.piece))).collect()
+    }
+
+    /// Open the split for editing. Returns the name of the fin at each y.
+    fn edit_comb(h: &mut crate::scenario::Harness, id: u64) -> HashMap<i32, String> {
+        h.app.edit_feature(id);
+        let commands = crate::dialogs::preview_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        let names = fins(&h.app, &commands).into_iter().map(|(y, name, _)| (y, name)).collect();
+        h.frames_after_preview(6);
+        names
+    }
+
+    /// What the row Piece to Keep shows as chosen.
+    fn shown_piece(h: &crate::scenario::Harness) -> String {
+        let nodes = &h.output.accesskit_update.as_ref().unwrap().nodes;
+        nodes.iter().filter(|(_, node)| node.label() == Some("Piece to Keep")).find_map(|(_, node)| node.value()).unwrap().to_string()
+    }
+
+    fn choose_piece(h: &mut crate::scenario::Harness, option: &str) {
+        h.step(&json!({"click": {"handle": "dialog:Piece to Keep"}})).unwrap();
+        h.step(&json!({"click": {"handle": format!("dialog:Piece to Keep:{option}")}})).unwrap();
+        h.frames_after_preview(6);
+        assert_eq!(shown_piece(h), option);
+    }
+
+    /// OK. Returns the least y of the fin that is left then.
+    fn finish_comb(h: &mut crate::scenario::Harness) -> i32 {
+        h.step(&json!({"widget": "OK"})).unwrap();
+        // An edit is applied off the UI thread.
+        let began = std::time::Instant::now();
+        while h.app.applying.is_some() && began.elapsed().as_secs() < 60 {
+            h.frame();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        h.frames(2);
+        assert!(h.app.dialog.is_none(), "{:?} {:?}", h.app.preview.error, h.app.dialog.as_ref().map(|d| &d.error));
+        kept_fin(h)
+    }
+
+    /// The least y of the fin that is left, where nothing in the design fails.
+    fn kept_fin(h: &crate::scenario::Harness) -> i32 {
+        let failed: Vec<_> = h.app.session.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(failed.is_empty(), "{failed:?}");
+        let state = h.app.session.model.state();
+        assert_eq!(state.bodies.len(), 1);
+        state.body("Comb").unwrap().body.exact_bounds().unwrap().min.y.round() as i32
+    }
+
+    /// The third fin is kept. At L = 40 the point it was picked by is no longer its middle, at P = 12 it is in no fin,
+    /// and at P = 20 it is the middle of the second one.
+    #[test]
+    fn split_body_edit_shows_the_piece_the_split_keeps() {
+        let (mut h, id) = split_comb(30);
+        for (name, value, third) in [("L", 40, 30), ("L", 32, 30), ("P", 12, 34), ("P", 20, 50), ("P", 10, 30)] {
+            h.app.run("parameters.change", json!({"name": name, "expression": format!("{value} mm")})).unwrap();
+            assert_eq!(kept_fin(&h), third, "{name} = {value}");
+            let saved = h.app.session.doc.feature(id).unwrap().kind.clone();
+            let names = edit_comb(&mut h, id);
+            assert_eq!(names.len(), 3);
+            assert_eq!(shown_piece(&h), names[&third], "{name} = {value}");
+            assert_eq!(finish_comb(&mut h), third, "{name} = {value}, OK");
+            assert_eq!(h.app.session.doc.feature(id).unwrap().kind, saved, "OK alone changes nothing");
+        }
+    }
+
+    /// At P = 20 the second fin is where the third one was when it was picked. Each of the two can be chosen, from the
+    /// list and in the view, after the other one or before it.
+    #[test]
+    fn split_body_edit_takes_the_piece_at_the_saved_point() {
+        for (in_view, order) in [(false, [30, 50]), (false, [50, 30]), (true, [30, 50]), (true, [50, 30])] {
+            let (mut h, id) = split_comb(30);
+            h.app.run("parameters.change", json!({"name": "P", "expression": "20 mm"})).unwrap();
+            for y in order {
+                let names = edit_comb(&mut h, id);
+                choose_piece(&mut h, "Select a piece");
+                if in_view {
+                    assert!(crate::dialogs::split_trim::pick_piece(&mut h.app, &names[&y]));
+                    h.frames_after_preview(6);
+                    assert_eq!(shown_piece(&h), names[&y]);
+                } else {
+                    choose_piece(&mut h, &names[&y]);
+                }
+                assert_eq!(finish_comb(&mut h), y, "in the view: {in_view}, {order:?}");
+            }
+        }
+    }
+
+    /// The kept fin is cut away, and one fin is left on its side of the plane. The split fails, and its window shows no
+    /// piece as chosen, so the one that is left can be picked.
+    #[test]
+    fn split_body_edit_shows_no_piece_where_the_kept_one_is_gone() {
+        let (mut h, id) = split_comb(20);
+        h.app.run("parameters.change", json!({"name": "R", "expression": "20 mm"})).unwrap();
+        assert!(h.app.session.model.result(id).unwrap().error.is_some());
+        let names = edit_comb(&mut h, id);
+        assert_eq!(names.keys().collect::<Vec<_>>(), [&10]);
+        assert_eq!(shown_piece(&h), "Select a piece");
+        let refused = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
+        assert_eq!(refused, "Select the piece to keep.");
+        assert!(crate::dialogs::split_trim::pick_piece(&mut h.app, &names[&10]));
+        h.frames_after_preview(6);
+        assert_eq!(shown_piece(&h), names[&10]);
+        assert_eq!(finish_comb(&mut h), 10);
     }
 
     #[test]
