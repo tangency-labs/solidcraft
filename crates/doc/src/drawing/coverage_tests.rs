@@ -1,9 +1,10 @@
-use cad_values::Vec3;
+use cad_values::{Vec2, Vec3};
+use solidcraft_sketch::{ConstraintKind, CurveKind, Sketch};
 
 use super::*;
-use crate::drawing::dimension::{BodyPoint, DimensionKind, ModelEdge, ModelFace, Silhouette};
-use crate::drawing::measure::{LinearDirection, SilhouetteSide};
-use crate::{FeatureKind, Operation, point_expr};
+use crate::drawing::dimension::{BodyPoint, ModelEdge, ModelFace, ModelPoint, Silhouette};
+use crate::drawing::measure::{LinearDirection, Reading, SilhouetteSide};
+use crate::{FeatureKind, Operation, PlaneRef, ProfileSel, SketchId, point_expr};
 
 /// A design of four boxes, F1 to F4, with F4 moved before F3 in the timeline.
 fn design() -> Document {
@@ -125,6 +126,99 @@ fn a_cap_is_a_whole_start_end_top_or_bottom_face_of_the_feature() {
     for not in ["F3:side:l1", "F3:+z", "F3:top@F4.1", "F3:top#[F1:side:l2]", "F3:face:2", "", "F3:"] {
         assert!(!is_cap(not, 3), "{not}");
     }
+}
+
+/// Sketch F1 of a circle `hole` round (30, 20) and a line `side` from (0, 40), extruded as F2, and the
+/// ids of the sketch's dimensions: the circle's diameter, and how far across its centre is from the
+/// sketch's origin and from the line's start.
+fn sketched() -> (Document, [String; 3]) {
+    let mut sketch = Sketch::new();
+    let hole = sketch.add_circle(Vec2::new(30.0, 20.0), 10.0, None, Some("hole")).unwrap();
+    let side = sketch.add_line(Vec2::new(0.0, 40.0), Vec2::new(60.0, 40.0), None, None, Some("side")).unwrap();
+    let CurveKind::Circle { c: centre, .. } = sketch.curves[hole].kind else { panic!("not a circle") };
+    let CurveKind::Line { a: start, .. } = sketch.curves[side].kind else { panic!("not a line") };
+    let dimensions = [
+        ConstraintKind::Diameter { c: hole, value: 20.0 },
+        ConstraintKind::DistanceX { p: 0, q: centre, value: 30.0 },
+        ConstraintKind::DistanceX { p: start, q: centre, value: 30.0 },
+    ]
+    .map(|kind| sketch.add_constraint(kind, None).unwrap());
+    let mut doc = Document::new("sketched");
+    let sketch = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch }, None).unwrap();
+    let extrude = FeatureKind::Extrude {
+        thin: None,
+        sketch: SketchId(sketch),
+        profiles: ProfileSel::All,
+        extent: serde_json::from_value(serde_json::json!({"distance": "5"})).unwrap(),
+        operation: Operation::NewBody,
+        targets: Vec::new(),
+        target_features: Vec::new(),
+    };
+    assert_eq!((sketch, doc.add_feature(extrude, None).unwrap()), (1, 2));
+    (doc, dimensions)
+}
+
+/// What a sketch made is told by the names alone (#39134): a face swept from it, as it is, copied, in a
+/// shell's inner wall or in the round along one of its edges. Not a cap, which another feature's hole may
+/// go through, a round across a corner of the profile, whose size is its own, nor another feature's face.
+#[test]
+fn a_reference_is_a_sketchs_by_the_faces_it_names() {
+    let (doc, _) = sketched();
+    let made = [
+        "F2:side:hole|F2:start",
+        "F2:start|F5:blend(F2:side:hole|F2:start)",
+        "F2:side:hole|F5:blend(F2:side:hole|F2:start)",
+        "F2:top|F5:inner(F2:side:hole)",
+        "F2:side:hole@F5.1|F2:top@F5.1",
+        "F2:side:hole|F4:+z",
+    ];
+    let other = [
+        "F2:top|F5:side",
+        "F2:start|F5:blend(F2:side:side|F2:side:hole)",
+        "F2:top|F6:blend(F2:top|F5:side)",
+        "F4:+x|F4:-y",
+        "Body1:face:3|F2:top",
+        "F9:side:hole|F9:start",
+        "",
+    ];
+    for (names, from_it) in [(&made[..], true), (&other[..], false)] {
+        for &name in names {
+            assert_eq!(made_from_sketch(&doc, Reference::Edge(&edge(name)), 1), from_it, "{name}");
+            assert_eq!(made_from_sketch(&doc, Reference::Point(&corner(&["F4:+x|F4:-y", name])), 1), from_it, "a corner on {name}");
+        }
+    }
+    assert!(!made_from_sketch(&doc, Reference::Edge(&edge(made[0])), 7), "of another sketch");
+    assert!(made_from_sketch(&doc, Reference::Face(&face("F2:side:hole")), 1));
+    assert!(!made_from_sketch(&doc, Reference::Face(&face("F2:top")), 1));
+}
+
+/// A dimension measures what one of the sketch's defines when its ends are the sketch's. An end the
+/// sketch only refers to, its origin or a construction line, may be another feature's.
+#[test]
+fn a_dimension_measures_a_sketchs_where_the_sketch_drew_its_ends() {
+    let (mut doc, [diameter, from_origin, from_side]) = sketched();
+    let round = |name: &str| DimensionKind::Radial { edge: edge(name), diameter: true };
+    let across = |a: &str, b: &str| {
+        let [a, b] = [a, b].map(|name| ModelPoint::Body(corner(&[name])));
+        DimensionKind::Linear { a, b, direction: LinearDirection::Horizontal, reading: Reading::Projected }
+    };
+    let (own, other) = ("F2:side:hole|F2:start", "F4:+x|F4:-y");
+    assert!(measures_sketched(&doc, &round(own), 1, &diameter));
+    assert!(!measures_sketched(&doc, &round("F2:top|F5:side"), 1, &diameter));
+    for (constraint, a, b, measures) in [
+        (&from_origin, own, own, true),
+        (&from_origin, other, own, true),
+        (&from_origin, own, other, false),
+        (&from_origin, other, other, false),
+        (&from_side, own, own, true),
+        (&from_side, other, own, false),
+    ] {
+        assert_eq!(measures_sketched(&doc, &across(a, b), 1, constraint), measures, "{constraint} from {a} to {b}");
+    }
+    let sketch = doc.sketch_mut(1).unwrap();
+    sketch.curves.iter_mut().filter(|curve| curve.id == "side").for_each(|curve| curve.construction = true);
+    assert!(measures_sketched(&doc, &across(other, own), 1, &from_side), "from a construction line");
+    assert!(!measures_sketched(&doc, &round(own), 1, "gone") && !measures_sketched(&doc, &round(own), 2, &diameter));
 }
 
 /// Each feature's state, by the module's order of rules: suppressed and rolled back first, then

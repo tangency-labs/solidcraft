@@ -866,7 +866,7 @@ pub(super) fn extend_analytic_surface(
         return Ok(base.clone());
     }
     if AnalyticSupport::check(k, base).is_err() {
-        return match reach::extended_by_margin(k, base, reach_dist) {
+        return match reach::extended_by_margin(k, base, reach_dist, &[]) {
             Ok(ext) => Ok(ext),
             Err(SolidError::ExtendRefused { .. }) => Ok(base.clone()),
             Err(e) => Err(e),
@@ -889,7 +889,7 @@ pub(super) fn extend_analytic_surface(
             }
             Err(SolidError::ExtendRefused { .. } | SolidError::InvalidInput { .. }) => {}
             Err(SolidError::Unsupported { .. }) => {
-                return match reach::extended_by_margin(k, base, reach_dist) {
+                return match reach::extended_by_margin(k, base, reach_dist, &[]) {
                     Ok(ext) => Ok(ext),
                     Err(SolidError::ExtendRefused { .. }) => Ok(base.clone()),
                     Err(e) => Err(e),
@@ -1081,7 +1081,7 @@ pub fn build_offset_sheets(
                 // keeps its face's own domain (`kept_if_unmoved`), the failure kept for the
                 // closedness check to name.
                 let (extended, final_tol) = if reach_dist > 0.0 {
-                    let extended = match reach::extended_by_margin(k, &def_base, reach_dist) {
+                    let extended = match reach::extended_by_margin(k, &def_base, reach_dist, &[]) {
                         Ok(ext_base) => certify_general_offset(k, face, &ext_base, total_d, tol)
                             .map(|(ext_off, ext_bound)| (ext_off, base_bound.max(ext_bound))),
                         Err(SolidError::ExtendRefused { .. }) => Ok((base.clone(), base_bound)),

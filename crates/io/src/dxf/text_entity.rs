@@ -212,7 +212,7 @@ mod tests {
     fn raw_text_uses_real_decoder_and_second_alignment_point_without_trimming() {
         assert_eq!(
             read(&basic("  %%d %%p %%c \\U+4E2D  ")).unwrap(),
-            DxfShape::Text { at: Vec2::new(1.0, 2.0), height: 3.0, angle_deg: 0.0, text: "  ° ± \u{2205} 中  ".into() }
+            DxfShape::Text { at: Vec2::new(1.0, 2.0), height: 3.0, angle_deg: 0.0, text: "  ° ± ⌀ 中  ".into() }
         );
         for value in ["", "   ", "ASCII braces {}"] {
             assert!(matches!(read(&basic(value)).unwrap(), DxfShape::Text { text, .. } if text == value));

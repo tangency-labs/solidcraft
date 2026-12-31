@@ -397,6 +397,167 @@ pub(crate) fn segment_distance(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> f64 {
         .min(to(d, a, b))
 }
 
+/// Whether `p` is in the material that closed loops of lines and arcs bound, for a point that is not
+/// on them: how often their segments, given in any order, wind round it. An arc winds as its chord
+/// does, and once more round a point between the two.
+#[must_use]
+pub fn winds_round<'a>(p: Vec2, segs: impl IntoIterator<Item = &'a Seg2>) -> bool {
+    let wound = |s: &Seg2| {
+        let (a, b) = (s.start() - p, s.end() - p);
+        let chord = det::atan2(a.cross(b), a.dot(b));
+        match *s {
+            Seg2::Arc {
+                center,
+                radius,
+                sweep,
+                ..
+            } if p.dist(center) < radius => {
+                // The side of the chord `p` is on.
+                let right = chord < 0.0;
+                if sweep.abs() >= TAU {
+                    TAU.copysign(sweep)
+                } else if sweep > 0.0 && right {
+                    chord + TAU
+                } else if sweep < 0.0 && !right {
+                    chord - TAU
+                } else {
+                    chord
+                }
+            }
+            _ => chord,
+        }
+    };
+    (segs.into_iter().map(wound).sum::<f64>() / TAU).abs() > 0.5
+}
+
+/// The edge index and parameter on each side of a crossing, and its point.
+type Crossing = (usize, f64, usize, f64, Vec2);
+
+/// Measure the overlap of planar profiles using the caller's exact boundary
+/// queries, without constructing the intersection loops.
+pub struct RegionClip {
+    /// How far apart two ends may be and still close a loop.
+    pub close: f64,
+    /// The grid spacing for coincident edges and vanishing intervals.
+    pub on_grid: f64,
+    /// Each crossing's edge index and parameter on each path, then its point.
+    /// Parameters are in `0..=1` on the original segments.
+    pub crossings: fn(&[Seg2], &[Seg2]) -> Vec<Crossing>,
+    /// Whether a point is inside the outline and outside all holes.
+    pub contains: fn(&Region2, Vec2) -> bool,
+}
+
+impl RegionClip {
+    /// One box around the material common to the hole-free `clip` and any of
+    /// `regions`, or [`Aabb2::EMPTY`] for no overlap or mere contact. Each loop
+    /// must run with material to its left, including the holes.
+    pub fn bounds(&self, clip: &Region2, regions: &[Region2]) -> Aabb2 {
+        let reach = clip.bounds();
+        let mut bounds = Aabb2::EMPTY;
+        for region in regions {
+            let outer = region
+                .outer
+                .segs
+                .iter()
+                .fold(Aabb2::EMPTY, |b, s| b.union(&s.bounds()));
+            if !reach.overlaps(&outer) {
+                continue;
+            }
+            // Either boundary can supply an extreme. Once the box covers the
+            // entire possible overlap, skip the remaining holes.
+            let possible = reach.intersection(&outer);
+            for lp in region.loops() {
+                if bounds.contains(possible.min) && bounds.contains(possible.max) {
+                    break;
+                }
+                for s in &lp.segs {
+                    self.include_inside(&mut bounds, s, clip, reach);
+                }
+            }
+            for s in &clip.outer.segs {
+                self.include_inside(&mut bounds, s, region, outer);
+            }
+        }
+        bounds
+    }
+
+    /// Include the parts of an edge bounding material common to both.
+    /// Between consecutive crossings the whole open interval is on the same side.
+    /// An isolated touch supplies no interval, and hence no point to the box.
+    fn include_inside(&self, bounds: &mut Aabb2, s: &Seg2, other: &Region2, other_box: Aabb2) {
+        let reach = s.bounds();
+        let possible = reach.intersection(&other_box);
+        if reach.min == reach.max
+            || possible.is_empty()
+            || (bounds.contains(possible.min) && bounds.contains(possible.max))
+        {
+            return;
+        }
+        let near = reach.inflated(self.close);
+        let mut edges = Vec::new();
+        let mut cuts = vec![0.0, 1.0];
+        for e in other
+            .loops()
+            .flat_map(|l| &l.segs)
+            .filter(|e| near.meets(&e.bounds()))
+        {
+            if s == e {
+                *bounds = bounds.union(&reach);
+                return;
+            }
+            if *s == e.reversed() {
+                return;
+            }
+            edges.push(e);
+            // Query one pair at a time so crossings shared by adjacent edges
+            // stay distinct. Parallel edges have no isolated crossing. Also
+            // split at a shared stretch's ends if only one side has a vertex.
+            cuts.extend(
+                (self.crossings)(std::slice::from_ref(s), std::slice::from_ref(e))
+                    .into_iter()
+                    .map(|c| c.1),
+            );
+            for p in [e.start(), e.end()] {
+                let t = s.closest_param(p);
+                if s.point_at(t).dist(p) <= self.close {
+                    cuts.push(t);
+                }
+            }
+        }
+        cuts.sort_by(f64::total_cmp);
+        cuts.dedup();
+        for pair in cuts.windows(2) {
+            let &[a, b] = pair else { continue };
+            let (start, mid, end) = (s.point_at(a), s.point_at(a.midpoint(b)), s.point_at(b));
+            if start.dist(end) <= self.on_grid && start.dist(mid) <= self.on_grid {
+                continue;
+            }
+            // Measure to the crossings themselves, including any turns between them.
+            // Making a separate piece would move splits very close to either end.
+            let span = s.bounds_between(a, b);
+            if bounds.contains(span.min) && bounds.contains(span.max) {
+                continue;
+            }
+            // Loops run with material on the left (also around holes). Where
+            // they coincide, opposite travel means contact only. A ray cast right
+            // on such an edge would pick an arbitrary side.
+            let shared = edges.iter().find_map(|e| {
+                if e.distance_to(mid) > self.on_grid {
+                    return None;
+                }
+                let (u, v) = (e.closest_param(start), e.closest_param(end));
+                (u != v
+                    && e.point_at(u).dist(start) <= self.close
+                    && e.point_at(v).dist(end) <= self.close)
+                    .then_some(u < v)
+            });
+            if shared.unwrap_or_else(|| (self.contains)(other, mid)) {
+                *bounds = bounds.union(&span);
+            }
+        }
+    }
+}
+
 /// The geometry of a profile segment ([`Seg2`]): evaluation, derivatives, lengths, splits and
 /// closest points.
 pub trait Seg2Geom {
@@ -453,6 +614,10 @@ pub trait Seg2Geom {
     /// a billionth of its largest coordinate: the union of its parts' control boxes, halved until
     /// each lies within the box of the points reached on the curve grown by that much.
     fn bounds(&self) -> Aabb2;
+    /// As [`Seg2Geom::bounds`] on the parameter interval `0 <= t0 < t1 <= 1`.
+    /// Measuring a span keeps both parameters, even closer to an end than
+    /// [`Seg2Geom::MIN_SPLIT`] permits when making separate pieces.
+    fn bounds_between(&self, t0: f64, t1: f64) -> Aabb2;
     /// Its length along the curve.
     fn length(&self) -> f64;
     /// The nearest to either end, in parameter, that [`Seg2Geom::split_at`] splits a segment.
@@ -510,6 +675,12 @@ pub trait Seg2Geom {
         }
         pieces
     }
+    /// The stretch of this line that lies on the line `other`, which may run on past either end of
+    /// it: a cover for [`Seg2Geom::uncovered_by`], which takes only one that lies on the segment all
+    /// along. It runs this line's way between the closest points to the ends of `other`, each within
+    /// `tol` of `other` as drawn, and is longer than `tol`: lines that only cross or touch share
+    /// nothing. `None` unless both are lines.
+    fn shared_with(&self, other: &Seg2, tol: f64) -> Option<Seg2>;
     /// The two halves of the segment (same kind, exact).
     fn split_half(&self) -> (Seg2, Seg2);
     /// Contribution to the loop's signed area (shoelace integral ½∮(x dy − y dx)).
@@ -762,27 +933,47 @@ impl Seg2Geom for Seg2 {
         }
     }
     fn bounds(&self) -> Aabb2 {
+        self.bounds_between(0.0, 1.0)
+    }
+    fn bounds_between(&self, t0: f64, t1: f64) -> Aabb2 {
+        let interval = [t0, t1];
         match *self {
-            Seg2::Line { a, b } => [a, b].into_iter().collect(),
+            Seg2::Line { .. } => end_box(self, interval),
             Seg2::Arc {
                 center,
                 radius,
                 start,
                 sweep,
-            } => crate::sketch::arc_bounds(center, radius, start, sweep),
+            } => crate::sketch::arc_bounds(center, radius, start + sweep * t0, sweep * (t1 - t0)),
             Seg2::Cubic { p0, p1, p2, p3 } => {
                 // A third of the derivative: d0 (1 - t)² + 2 d1 (1 - t) t + d2 t².
                 let (d0, d1, d2) = (p1 - p0, p2 - p1, p3 - p2);
-                turning_box(self, d0 - d1 * 2.0 + d2, (d1 - d0) * 2.0, d0)
+                turning_box(self, interval, d0 - d1 * 2.0 + d2, (d1 - d0) * 2.0, d0)
             }
             Seg2::Conic { a, apex, b, w } => {
                 // The conic is N(t) / d(t) in the power basis ([`Seg2Geom::derivatives`]); the
                 // numerator of its derivative, N' d - N d', loses its cubic terms.
                 let (n0, n1, n2) = (a, apex * (2.0 * w) - a * 2.0, a - apex * (2.0 * w) + b);
                 let (e1, e2) = (2.0 * (w - 1.0), 2.0 * (1.0 - w));
-                turning_box(self, n2 * e1 - n1 * e2, (n2 - n0 * e2) * 2.0, n1 - n0 * e1)
+                turning_box(
+                    self,
+                    interval,
+                    n2 * e1 - n1 * e2,
+                    (n2 - n0 * e2) * 2.0,
+                    n1 - n0 * e1,
+                )
             }
-            Seg2::Bezier { n, ref p } => halved_box(bez(n, p)),
+            Seg2::Bezier { n, ref p } => {
+                // Restrict the control polygon to [0, t1], then keep its tail from t0.
+                let controls = bez(n, p);
+                let head = (t1 < 1.0).then(|| casteljau(controls, t1).1);
+                let controls = head.as_deref().unwrap_or(controls);
+                if t0 > 0.0 {
+                    halved_box(&casteljau(controls, t0 / t1).2)
+                } else {
+                    halved_box(controls)
+                }
+            }
         }
     }
     fn length(&self) -> f64 {
@@ -840,32 +1031,7 @@ impl Seg2Geom for Seg2 {
                     },
                 )
             }
-            Seg2::Conic { a, apex, b, w } => {
-                // Homogeneous de Casteljau: (a, 1), (w·apex, w), (b, 1).
-                let h = |p: Vec2, wt: f64| (p * wt, wt);
-                let lerp = |x: (Vec2, f64), y: (Vec2, f64)| {
-                    (x.0 * (1.0 - t) + y.0 * t, x.1 * (1.0 - t) + y.1 * t)
-                };
-                let (p0, p1, p2) = (h(a, 1.0), h(apex, w), h(b, 1.0));
-                let (q0, q1) = (lerp(p0, p1), lerp(p1, p2));
-                let r = lerp(q0, q1);
-                let pt = |x: (Vec2, f64)| x.0 / x.1.max(1e-300);
-                let m = pt(r);
-                (
-                    Seg2::Conic {
-                        a,
-                        apex: pt(q0),
-                        b: m,
-                        w: q0.1 / r.1.max(1e-300).sqrt(),
-                    },
-                    Seg2::Conic {
-                        a: m,
-                        apex: pt(q1),
-                        b,
-                        w: q1.1 / r.1.max(1e-300).sqrt(),
-                    },
-                )
-            }
+            Seg2::Conic { a, apex, b, w } => split_conic(a, apex, b, w, t),
             Seg2::Bezier { n, ref p } => {
                 let (_, l, r) = casteljau(bez(n, p), t);
                 let mk = |c: &[Vec2]| bezier(c).unwrap_or(*self);
@@ -952,6 +1118,18 @@ impl Seg2Geom for Seg2 {
             }
         }
         t
+    }
+    fn shared_with(&self, other: &Seg2, tol: f64) -> Option<Seg2> {
+        let (Seg2::Line { .. }, Seg2::Line { .. }) = (self, other) else {
+            return None;
+        };
+        let (s, e) = (
+            self.closest_param(other.start()),
+            self.closest_param(other.end()),
+        );
+        let (a, b) = (self.point_at(s.min(e)), self.point_at(s.max(e)));
+        let on_other = other.distance_to(a) <= tol && other.distance_to(b) <= tol;
+        (on_other && a.dist(b) > tol).then_some(Seg2::Line { a, b })
     }
     fn split_half(&self) -> (Seg2, Seg2) {
         match *self {
@@ -1329,13 +1507,25 @@ impl Region2Geom for Region2 {
 }
 
 // Helpers of Seg2Geom.
-/// The box round a curve's ends and the points where its x or its y turns: the roots inside
-/// (0, 1) of `a t² + b t + c`, taken per coordinate, which has the sign of the curve's derivative.
-fn turning_box(seg: &Seg2, a: Vec2, b: Vec2, c: Vec2) -> Aabb2 {
-    let mut bounds: Aabb2 = [seg.start(), seg.end()].into_iter().collect();
-    for t in roots_inside(a.x, b.x, c.x)
+/// Keep the stored endpoints at the ends of the full segment.
+fn end_box(seg: &Seg2, interval: [f64; 2]) -> Aabb2 {
+    interval
         .into_iter()
-        .chain(roots_inside(a.y, b.y, c.y))
+        .map(|t| match t {
+            0.0 => seg.start(),
+            1.0 => seg.end(),
+            _ => seg.point_at(t),
+        })
+        .collect()
+}
+
+/// Include each turn of x or y inside the interval. Solve on the original curve
+/// so even a rational piece keeps its parameter.
+fn turning_box(seg: &Seg2, interval: [f64; 2], a: Vec2, b: Vec2, c: Vec2) -> Aabb2 {
+    let mut bounds = end_box(seg, interval);
+    for t in roots_inside(interval, a.x, b.x, c.x)
+        .into_iter()
+        .chain(roots_inside(interval, a.y, b.y, c.y))
         .flatten()
     {
         bounds.add(seg.point_at(t));
@@ -1343,16 +1533,16 @@ fn turning_box(seg: &Seg2, a: Vec2, b: Vec2, c: Vec2) -> Aabb2 {
     bounds
 }
 
-/// The roots of `a t² + b t + c` strictly inside (0, 1), by the form that loses no digits to
+/// The roots of `a t² + b t + c` strictly inside `(lo, hi)`, by the form that loses no digits to
 /// cancellation (`q = -(b + sign(b) √disc) / 2`, roots `q / a` and `c / q`); a linear or a
 /// constant one has its root, or none, as `q / a` or `c / q` is not finite.
-fn roots_inside(a: f64, b: f64, c: f64) -> [Option<f64>; 2] {
+fn roots_inside([lo, hi]: [f64; 2], a: f64, b: f64, c: f64) -> [Option<f64>; 2] {
     let disc = b * b - 4.0 * a * c;
     if disc.is_nan() || disc < 0.0 {
         return [None, None];
     }
     let q = -0.5 * (b + det::sqrt(disc).copysign(b));
-    let inside = |t: f64| (t > 0.0 && t < 1.0).then_some(t);
+    let inside = |t: f64| (t > lo && t < hi).then_some(t);
     [inside(q / a), inside(c / q)]
 }
 
@@ -1515,6 +1705,24 @@ pub fn cubic_cleanup_chord(points: [Vec2; 4], tolerance: f64, others: &[Vec<Seg2
             || max_y < a.y.min(b.y) - tolerance
             || min_y > a.y.max(b.y) + tolerance
     })
+}
+
+/// [`cubic_cleanup_chord`] for a quadratic Bezier (its start, apex and end), as the same curve one
+/// degree up. Only a curve that turns back past one of its ends qualifies; a short or flat one that
+/// runs forward all the way never does.
+pub fn quadratic_cleanup_chord(points: [Vec2; 3], tolerance: f64, others: &[Vec<Seg2>]) -> bool {
+    let [a, apex, b] = points;
+    let chord = b - a;
+    if (apex - a).dot(chord) >= 0.0 && (b - apex).dot(chord) >= 0.0 {
+        return false;
+    }
+    let raised = [
+        a,
+        a + (apex - a) * (2.0 / 3.0),
+        b + (apex - b) * (2.0 / 3.0),
+        b,
+    ];
+    cubic_cleanup_chord(raised, tolerance, others)
 }
 
 // A pair of outward-rounded coordinates. Every subdivision below encloses the
@@ -1706,6 +1914,135 @@ pub enum TextCorner {
     Flat,
 }
 
+/// Where a text cubic's bounding box is largest, of all the ways its plane can lie in space.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WidestPlacement {
+    /// The box's diagonal there, never less than it is, and a thousandth for the directions the
+    /// search leaves out between its steps. It says how much of a curve to cut; whether the cut
+    /// letter is sound is the kernel's check to say.
+    pub diagonal: f64,
+    /// The direction of the cubic's x axis there, a unit vector.
+    pub x: cad_values::Vec3,
+    /// The direction of its y axis, square to `x`.
+    pub y: cad_values::Vec3,
+}
+
+/// The images of the x and y axes under a turn by `turn` about z, then by `tilt` about x, then by
+/// `about` about z again.
+fn text_plane_axes([turn, tilt, about]: [f64; 3]) -> (cad_values::Vec3, cad_values::Vec3) {
+    let (turn_sin, turn_cos) = det::sin_cos(turn);
+    let (tilt_sin, tilt_cos) = det::sin_cos(tilt);
+    let (about_sin, about_cos) = det::sin_cos(about);
+    let place = |u: f64, v: f64| {
+        let flat = tilt_cos * v;
+        cad_values::Vec3::new(
+            about_cos * u - about_sin * flat,
+            about_sin * u + about_cos * flat,
+            tilt_sin * v,
+        )
+    };
+    (place(turn_cos, turn_sin), place(-turn_sin, turn_cos))
+}
+
+/// The squared diagonal of the box round `samples` in the plane with the axes `x` and `y`.
+fn text_box_diagonal2(samples: &[Vec2], (x, y): (cad_values::Vec3, cad_values::Vec3)) -> f64 {
+    let width = |along_x: f64, along_y: f64| {
+        let (mut least, mut most) = (f64::INFINITY, f64::NEG_INFINITY);
+        for p in samples {
+            let at = p.x * along_x + p.y * along_y;
+            least = least.min(at);
+            most = most.max(at);
+        }
+        let width = most - least;
+        width * width
+    };
+    width(x.x, y.x) + width(x.y, y.y) + width(x.z, y.z)
+}
+
+/// Where the box of the cubic `points` is largest, for a cubic that may turn too tightly for the
+/// kernel there; `None` for one that turns widely enough wherever it lies.
+///
+/// The kernel's smallest radius is a share of the diagonal of the curve's box along the world's
+/// axes. That box changes when the text is turned, or its sketch plane leans, and the curve's own
+/// radius does not, so a letter it takes in one direction can be refused in another.
+pub fn cubic_widest_placement(points: [Vec2; 4]) -> Option<WidestPlacement> {
+    use crate::interval::Interval as I;
+    if !points.iter().all(|p| p.x.is_finite() && p.y.is_finite()) {
+        return None;
+    }
+    let original = points.map(TextHullPoint::point);
+    // The width along an axis is at most the curve's diameter times the length of the axis's
+    // shadow on the plane, and the squares of the three shadows add up to 2. So no box has a
+    // diagonal above the root of 2 times that of any box the curve fits in.
+    let hull = text_hull_box(original);
+    let width = |i: I| I::point(i.hi).sub(I::point(i.lo)).square();
+    let most = width(hull.0).add(width(hull.1)).scale(2.0);
+    if !most.is_finite() || most.lo <= 0.0 {
+        return None;
+    }
+    let threshold = most.scale(1e-8);
+    if text_tight_ranges(original, threshold).is_some_and(|ranges| ranges.is_empty()) {
+        return None;
+    }
+    let [origin, ..] = points;
+    let [p0, p1, p2, p3] = points.map(|p| p - origin);
+    let samples: Vec<Vec2> = (0..=64_u8)
+        .map(|i| {
+            let t = f64::from(i) / 64.0;
+            let s = 1.0 - t;
+            p0 * (s * s * s) + p1 * (3.0 * s * s * t) + p2 * (3.0 * s * t * t) + p3 * (t * t * t)
+        })
+        .collect();
+    // Every 15 degrees, then downhill from the best in halved steps.
+    let mut step = TAU / 24.0;
+    let mut best = [0.0; 3];
+    let mut largest = text_box_diagonal2(&samples, text_plane_axes(best));
+    for turn in 0..12_u8 {
+        for tilt in 0..=6_u8 {
+            for about in 0..6_u8 {
+                let angles = [turn, tilt, about].map(|n| f64::from(n) * step);
+                let size = text_box_diagonal2(&samples, text_plane_axes(angles));
+                if size > largest {
+                    (largest, best) = (size, angles);
+                }
+            }
+        }
+    }
+    for _ in 0..10 {
+        step *= 0.5;
+        // Each step is taken at most a few times: the next one is half as long.
+        for _ in 0..4 {
+            let [turn, tilt, about] = best;
+            let before = largest;
+            for angles in [
+                [turn + step, tilt, about],
+                [turn - step, tilt, about],
+                [turn, tilt + step, about],
+                [turn, tilt - step, about],
+                [turn, tilt, about + step],
+                [turn, tilt, about - step],
+            ] {
+                let size = text_box_diagonal2(&samples, text_plane_axes(angles));
+                if size > largest {
+                    (largest, best) = (size, angles);
+                }
+            }
+            if largest <= before {
+                break;
+            }
+        }
+    }
+    let (x, y) = text_plane_axes(best);
+    // Between two samples the curve leaves their chord by at most an eighth of the step squared
+    // times its second derivative, which is at most 6 times the larger second difference of its
+    // control points. A box can be wider by that at both sides, along each axis times the length
+    // of the axis's shadow, and those shadows' squares add up to 2.
+    let bend = (p2 - p1 * 2.0 + p0).len().max((p3 - p2 * 2.0 + p1).len());
+    let past = 6.0 * bend / (8.0 * 64.0 * 64.0);
+    let diagonal = (det::sqrt(largest) + 2.0 * std::f64::consts::SQRT_2 * past) * 1.001;
+    (diagonal.is_finite() && diagonal > 0.0).then_some(WidestPlacement { diagonal, x, y })
+}
+
 /// Replace certified enclosures of sub-minimum-radius portions of a text cubic
 /// by sharp corners. `tolerance` is the caller's text height / 500, in model units.
 /// Points within `join` of each other are one point to the caller: every piece made here has its
@@ -1723,21 +2060,32 @@ pub fn cubic_cleanup_corners(
     others: &[Vec<Seg2>],
     corner: TextCorner,
 ) -> Option<Vec<Seg2>> {
+    let threshold = text_radius_threshold(points.map(TextHullPoint::point));
+    text_cleanup_corners(points, threshold, tolerance, join, others, corner)
+}
+
+/// [`cubic_cleanup_corners`] with the kernel's smallest radius for a box of the given `diagonal`
+/// in place of the cubic's own, as [`cubic_widest_placement`] finds it.
+pub fn cubic_cleanup_corners_for_diagonal(
+    points: [Vec2; 4],
+    diagonal: f64,
+    tolerance: f64,
+    join: f64,
+    others: &[Vec<Seg2>],
+    corner: TextCorner,
+) -> Option<Vec<Seg2>> {
     use crate::interval::Interval as I;
-    if !tolerance.is_finite()
-        || tolerance <= 0.0
-        || !join.is_finite()
-        || join < 0.0
-        || !points.iter().all(|p| p.x.is_finite() && p.y.is_finite())
-    {
-        return None;
-    }
-    let [first_point, _, _, last_point] = points;
-    let original = points.map(TextHullPoint::point);
-    let threshold = text_radius_threshold(original).square();
-    if !threshold.is_finite() || threshold.lo <= 0.0 {
-        return None;
-    }
+    let threshold = I::point(diagonal).div(I::point(10_000.0));
+    text_cleanup_corners(points, threshold, tolerance, join, others, corner)
+}
+
+/// The stretches of the cubic, by parameter, that turn within the root of `threshold`: each with
+/// whether some of it is proved to. `None` when the work ran out.
+fn text_tight_ranges(
+    original: [TextHullPoint; 4],
+    threshold: crate::interval::Interval,
+) -> Option<Vec<(f64, f64, bool)>> {
+    use crate::interval::Interval as I;
     let mut stack = vec![(0.0, 1.0, 0_u8)];
     let mut ranges: Vec<(f64, f64, bool)> = Vec::new();
     let mut visits = 0;
@@ -1769,6 +2117,34 @@ pub fn cubic_cleanup_corners(
             stack.push((lo, mid, depth + 1));
         }
     }
+    Some(ranges)
+}
+
+/// The work of [`cubic_cleanup_corners`], for the smallest radius `threshold`.
+fn text_cleanup_corners(
+    points: [Vec2; 4],
+    threshold: crate::interval::Interval,
+    tolerance: f64,
+    join: f64,
+    others: &[Vec<Seg2>],
+    corner: TextCorner,
+) -> Option<Vec<Seg2>> {
+    use crate::interval::Interval as I;
+    if !tolerance.is_finite()
+        || tolerance <= 0.0
+        || !join.is_finite()
+        || join < 0.0
+        || !points.iter().all(|p| p.x.is_finite() && p.y.is_finite())
+    {
+        return None;
+    }
+    let [first_point, _, _, last_point] = points;
+    let original = points.map(TextHullPoint::point);
+    let threshold = threshold.square();
+    if !threshold.is_finite() || threshold.lo <= 0.0 {
+        return None;
+    }
+    let ranges = text_tight_ranges(original, threshold)?;
     if ranges.is_empty() || ranges.iter().any(|r| !r.2) {
         return None;
     }
@@ -1989,9 +2365,391 @@ pub fn boundary_area_and_probes(
     (area.abs() * 0.5, probes)
 }
 
+/// The outward tangent at an open path end, in space. The segments run in
+/// traversal order. The second item of each pair identifies the source curve.
+pub fn path_end_ray(
+    plane: &cad_values::Plane,
+    path: &[(Seg2, usize)],
+    start: bool,
+) -> Option<(cad_values::Vec3, cad_values::Vec3)> {
+    let (point, direction) = if start {
+        let segment = path.first()?.0;
+        (segment.start(), -segment.start_tangent())
+    } else {
+        let segment = path.last()?.0;
+        (segment.end(), segment.end_tangent())
+    };
+    Some((plane.to_world(point), plane.dir_to_world(direction)))
+}
+
+// The generic splitter guards its parameter against the endpoints. A physical
+// trim instead guards the retained length, which can span a much smaller parameter.
+fn split_conic(a: Vec2, apex: Vec2, b: Vec2, w: f64, t: f64) -> (Seg2, Seg2) {
+    // Homogeneous de Casteljau: (a, 1), (w·apex, w), (b, 1).
+    let h = |p: Vec2, wt: f64| (p * wt, wt);
+    let lerp =
+        |x: (Vec2, f64), y: (Vec2, f64)| (x.0 * (1.0 - t) + y.0 * t, x.1 * (1.0 - t) + y.1 * t);
+    let (p0, p1, p2) = (h(a, 1.0), h(apex, w), h(b, 1.0));
+    let (q0, q1) = (lerp(p0, p1), lerp(p1, p2));
+    let r = lerp(q0, q1);
+    let pt = |x: (Vec2, f64)| x.0 / x.1.max(1e-300);
+    let m = pt(r);
+    (
+        Seg2::Conic {
+            a,
+            apex: pt(q0),
+            b: m,
+            w: q0.1 / r.1.max(1e-300).sqrt(),
+        },
+        Seg2::Conic {
+            a: m,
+            apex: pt(q1),
+            b,
+            w: q1.1 / r.1.max(1e-300).sqrt(),
+        },
+    )
+}
+
+/// A large weight concentrates motion near the ends, and a tight turn can
+/// nearly stop between quadrature nodes. Bound the quadrature error before
+/// accepting each span. Two successive estimates can miss the same turn.
+fn trim_length(segment: &Seg2) -> Option<f64> {
+    fn refine(s: &Seg2, depth: u8, budget: &mut usize) -> Option<f64> {
+        let Seg2::Conic { a, apex, b, w } = *s else {
+            return Some(s.length());
+        };
+        let (p, q) = (apex - a, b - apex);
+        let chord = a.dist(b);
+        let polygon = p.len() + q.len();
+        if !(w.is_finite() && w > 0. && polygon.is_finite() && chord.is_finite()) {
+            return None;
+        }
+        // The chord and the control polygon enclose the length for positive weights.
+        if polygon - chord <= 1e-13 {
+            return Some((polygon + chord) * 0.5);
+        }
+        // u = 2t-1, d = (1+w)/2. The velocity is
+        // [d(p+q) + w(q-p)u + (w-1)(p+q)u²/2] / [d - (w-1)u²/2]².
+        // On |u| <= 4, limit each perturbation to 1/3 of the constant term.
+        // The squared numerator then varies by at most 2/3 + 1/9, so speed
+        // has an analytic square root branch and magnitude <= 3 chord/d.
+        // In integrate(), each GL5 panel has half-width 1/16 in u and is
+        // exact to degree 9. Cauchy's bound on the disk of radius 3 about
+        // its centre gives total truncation error <= 6 chord/d / (48^10 * (1-1/48)).
+        // Rebase each span so small controls keep their precision far from the origin.
+        let local = Seg2::Conic {
+            a: Vec2::ZERO,
+            apex: p,
+            b: b - a,
+            w,
+        };
+        let d = (1. + w) * 0.5;
+        if 4. * w * (q - p).len() + 8. * (w - 1.).abs() * chord <= d * chord / 3. {
+            return Some(local.length().clamp(chord, polygon.max(chord)));
+        }
+        let next = depth.checked_sub(1)?;
+        *budget = budget.checked_sub(1)?;
+        let (left, right) = local.split_at(0.5);
+        Some(refine(&left, next, budget)? + refine(&right, next, budget)?)
+    }
+    refine(segment, 40, &mut 2048)
+}
+
+/// Invert from the nearer end in parameter space. On an asymmetric conic
+/// half the length can be very close to t = 1, where bisection loses digits.
+fn trim_conic_start(s: &Seg2, length: f64, distance: f64) -> Option<Seg2> {
+    if distance <= 0. {
+        return Some(*s);
+    }
+    let from_end = distance > trim_length(&s.split_at(0.5).0)?;
+    let target = if from_end {
+        length - distance
+    } else {
+        distance
+    };
+    let oriented = if from_end { s.reversed() } else { *s };
+    let Seg2::Conic { a, apex, b, w } = oriented else {
+        return None;
+    };
+    let (mut lo, mut hi) = (0., 0.5);
+    for _ in 0..96 {
+        let mid = 0.5 * (lo + hi);
+        let prefix = split_conic(Vec2::ZERO, apex - a, b - a, w, mid).0;
+        let measured = trim_length(&prefix)?;
+        if (measured - target).abs() <= 1e-12 || mid == lo || mid == hi {
+            let (left, right) = split_conic(a, apex, b, w, mid);
+            return Some(if from_end { left.reversed() } else { right });
+        }
+        if measured < target {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    None
+}
+
+/// Trim an open path by arc length at its two ends. A negative distance adds
+/// a straight tangent. The retained pieces keep their curve index. No path
+/// remains when the two inward trims consume its length.
+pub fn trim_open_path(
+    path: &[(Seg2, usize)],
+    [start, end]: [f64; 2],
+) -> Option<Vec<(Seg2, usize)>> {
+    // Speed is constant along a line or an arc. For the other spans invert the
+    // integral of the speed by bisection, retaining the curve itself via part().
+    let parameter = |s: &Seg2, length: f64, distance: f64| {
+        if distance <= 0. {
+            return 0.;
+        }
+        if distance >= length {
+            return 1.;
+        }
+        if matches!(s, Seg2::Line { .. } | Seg2::Arc { .. }) {
+            return distance / length;
+        }
+        let (mut lo, mut hi) = (0., 1.);
+        for _ in 0..52 {
+            let mid = 0.5 * (lo + hi);
+            if s.part(0., mid).length() < distance {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        0.5 * (lo + hi)
+    };
+    let &(first, first_id) = path.first()?;
+    let &(last, last_id) = path.last()?;
+    let (a, b) = (first.start(), last.end());
+    if !start.is_finite() || !end.is_finite() || a.dist(b) <= 1e-6 {
+        return None;
+    }
+    let lengths = path
+        .iter()
+        .map(|(seg, _)| trim_length(seg))
+        .collect::<Option<Vec<_>>>()?;
+    let total: f64 = lengths.iter().sum();
+    let (from, to) = (start.max(0.), total - end.max(0.));
+    if !total.is_finite() || to - from <= crate::sketch::DIRECTION_EPS {
+        return None;
+    }
+    let mut kept = Vec::new();
+    let mut at = 0.;
+    for ((segment, id), length) in path.iter().zip(lengths) {
+        let next = at + length;
+        if next.min(to) > at.max(from) && matches!(segment, Seg2::Conic { .. }) {
+            let left = (from - at).max(0.);
+            let right = (next - to).max(0.);
+            let part = trim_conic_start(segment, length, left)?;
+            let kept_part = trim_conic_start(&part.reversed(), length - left, right)?.reversed();
+            kept.push((kept_part, *id));
+        } else if next.min(to) > at.max(from) {
+            let lo = if from <= at {
+                0.
+            } else {
+                parameter(segment, length, from - at)
+            };
+            let hi = if to >= next {
+                1.
+            } else {
+                parameter(segment, length, to - at)
+            };
+            kept.push((segment.part(lo, hi), *id));
+        }
+        at = next;
+    }
+    // Lengthen an existing straight span directly, leaving one face along its side.
+    // A curved end gets a separate straight tangent.
+    if start < 0. {
+        let tip = a + first.start_tangent() * start;
+        if let Some((Seg2::Line { a, .. }, _)) = kept.first_mut() {
+            *a = tip;
+        } else {
+            kept.insert(0, (Seg2::Line { a: tip, b: a }, first_id));
+        }
+    }
+    if end < 0. {
+        let tip = b - last.end_tangent() * end;
+        if let Some((Seg2::Line { b, .. }, _)) = kept.last_mut() {
+            *b = tip;
+        } else {
+            kept.push((Seg2::Line { a: b, b: tip }, last_id));
+        }
+    }
+    Some(kept)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Our own arch, 720 units high: its curve is tightest at its top, where v = (24, 0) and
+    /// a = (0, -5760), so the radius is 0.1. Upright its box is 600 by 720, a diagonal of 937.23,
+    /// and the smallest radius allowed is 0.0937: the curve stays. Turned 45 degrees the box is
+    /// 1020 across and the radius is too small.
+    #[test]
+    fn a_text_curve_is_measured_where_its_box_is_largest() {
+        let arch = [
+            Vec2::ZERO,
+            Vec2::new(584.0, 960.0),
+            Vec2::new(16.0, 960.0),
+            Vec2::new(600.0, 0.0),
+        ];
+        let widest = cubic_widest_placement(arch).unwrap();
+        assert!((1020.0..1030.0).contains(&widest.diagonal), "{widest:?}");
+        assert!((widest.x.dot(widest.x) - 1.0).abs() < 1e-12, "{widest:?}");
+        assert!((widest.y.dot(widest.y) - 1.0).abs() < 1e-12, "{widest:?}");
+        assert!(widest.x.dot(widest.y).abs() < 1e-12, "{widest:?}");
+        for kind in [TextCorner::Pointed, TextCorner::Flat] {
+            assert_eq!(cubic_cleanup_corners(arch, 1.44, 0.01, &[], kind), None);
+            let cut =
+                cubic_cleanup_corners_for_diagonal(arch, widest.diagonal, 1.44, 0.01, &[], kind)
+                    .unwrap();
+            assert_eq!(cut.first().unwrap().start(), arch[0]);
+            assert_eq!(cut.last().unwrap().end(), arch[3]);
+        }
+        // The answer is the same however the letter is turned.
+        for degrees in [15.0_f64, 45.0, 90.0, 200.0] {
+            let (sin, cos) = det::sin_cos(degrees.to_radians());
+            let turned = arch.map(|p| Vec2::new(p.x * cos - p.y * sin, p.x * sin + p.y * cos));
+            let again = cubic_widest_placement(turned).unwrap();
+            assert!(
+                (again.diagonal - widest.diagonal).abs() < 1e-3 * widest.diagonal,
+                "{degrees}: {again:?}"
+            );
+        }
+        // A curve that runs out and back along a line turns at t = 0.2109 and 0.7891, between the
+        // samples. x = 8181 t - 24576 t^2 + 16384 t^3 is 1582.90625 apart there.
+        let back = [0.0, 2727.0, -2738.0, -11.0].map(|x| Vec2::new(x, 0.0));
+        let widest = cubic_widest_placement(back).unwrap();
+        assert!(
+            (1582.90625..1590.0).contains(&widest.diagonal),
+            "{widest:?}"
+        );
+        // A quarter of a circle, near enough, turns nowhere near that tightly.
+        let round = [
+            Vec2::new(1.0, 0.0),
+            Vec2::new(1.0, 0.55),
+            Vec2::new(0.55, 1.0),
+            Vec2::new(0.0, 1.0),
+        ];
+        assert_eq!(cubic_widest_placement(round), None);
+    }
+
+    #[test]
+    fn trim_open_path_inverts_a_translated_asymmetric_conic() {
+        // A straight run with a highly nonuniform parameter. Even at a
+        // quarter of its length the parameter is almost 1.
+        let run = Seg2::Conic {
+            a: Vec2::new(1e6, 0.),
+            apex: Vec2::new(1e6 + 1., 0.),
+            b: Vec2::new(1e6 + 1001., 0.),
+            w: 1e8,
+        };
+        let kept = trim_open_path(&[(run, 0)], [251., 0.]).unwrap();
+        let at = kept[0].0.start();
+        assert!((at.x - (1e6 + 251.)).abs() < 1e-9, "{at:?}");
+    }
+
+    #[test]
+    fn trim_open_path_preserves_a_short_conic_remainder() {
+        let quarter = Seg2::Conic {
+            a: Vec2::new(1000., 0.),
+            apex: Vec2::new(1000., 1000.),
+            b: Vec2::new(0., 1000.),
+            w: std::f64::consts::FRAC_1_SQRT_2,
+        };
+        let path = [(quarter, 0)];
+        let length = 1000. * FRAC_PI_2;
+        // The last 1e-7 mm of the circle lies inside the
+        // generic split's parameter guard, but exceeds the geometric cutoff.
+        let rem = 1e-7;
+        for cuts in [[length - rem, 0.], [0., length - rem]] {
+            let kept = trim_open_path(&path, cuts).unwrap();
+            let chord = kept[0].0.start().dist(kept[0].0.end());
+            assert!((chord - rem).abs() < 1e-9, "{chord}");
+        }
+        assert!(trim_open_path(&path, [length, 0.]).is_none());
+    }
+
+    #[test]
+    fn trim_open_path_preserves_a_nearly_stationary_turn() {
+        let turn = Seg2::Conic {
+            a: Vec2::ZERO,
+            apex: Vec2::new(10., 1e-6),
+            b: Vec2::new(1., 0.),
+            w: 1.,
+        };
+        // x(t) = 20 t - 19 t². Its total variation is a strict lower bound.
+        // |y'| <= 2e-6, so the excess speed is <= min(2e-6, 2e-12 / |x'|).
+        // Integrating on either side of |x'| = 1e-6 gives less than 2e-12.
+        let lower = 200. / 19. - 1.;
+        let kept = trim_open_path(&[(turn, 0)], [lower - 1e-8, 0.]).unwrap();
+        let rem = kept[0].0.start().dist(kept[0].0.end());
+        assert!((rem - 1e-8).abs() < 1e-9, "{rem}");
+    }
+
+    #[test]
+    fn trim_open_path_resolves_a_heavily_weighted_conic() {
+        let curve = Seg2::Conic {
+            a: Vec2::ZERO,
+            apex: Vec2::new(0., 10.),
+            b: Vec2::new(10., 10.),
+            w: 1000.,
+        };
+        let path = [(curve, 0)];
+        // Each coordinate increases. Up to the midpoint (d, 10-d) the length
+        // lies between its vertical rise 10-d and its Manhattan distance 10.
+        // After 10 mm we have passed that point by at most d.
+        let d = 5. / 1001.;
+        let kept = trim_open_path(&path, [10., 0.]).unwrap();
+        let p = kept[0].0.start();
+        assert!((d..=2. * d).contains(&p.x) && p.y >= 10. - d, "{p:?}");
+        assert!(trim_open_path(&path, [9.99, 9.99]).is_some());
+        assert!(trim_open_path(&path, [10., 10.]).is_none());
+    }
+
+    #[test]
+    fn trim_open_path_crosses_spans_and_keeps_the_arc() {
+        let path = [
+            (
+                Seg2::Line {
+                    a: Vec2::new(10., -4.),
+                    b: Vec2::new(10., 0.),
+                },
+                7,
+            ),
+            (
+                Seg2::Arc {
+                    center: Vec2::ZERO,
+                    radius: 10.,
+                    start: 0.,
+                    sweep: FRAC_PI_2,
+                },
+                9,
+            ),
+        ];
+        let kept = trim_open_path(&path, [6., 3.]).unwrap();
+        assert!(matches!(kept.as_slice(), [(Seg2::Arc { .. }, 9)]));
+        assert!((kept[0].0.length() - (10. * FRAC_PI_2 - 5.)).abs() < 1e-10);
+        assert!(trim_open_path(&path, [10., 10.]).is_none());
+        let extended = trim_open_path(&path, [-2., 0.]).unwrap();
+        assert_eq!(extended.len(), 2);
+        assert_eq!(extended[0].0.start(), Vec2::new(10., -6.));
+
+        // The same quarter circle as a rational quadratic has nonuniform speed.
+        // Both distances are arc lengths even when they trim the same span.
+        let quarter = Seg2::Conic {
+            a: Vec2::new(10., 0.),
+            apex: Vec2::new(10., 10.),
+            b: Vec2::new(0., 10.),
+            w: std::f64::consts::FRAC_1_SQRT_2,
+        };
+        let conic = trim_open_path(&[(quarter, 9)], [2., 3.]).unwrap();
+        assert!(conic[0].0.start().dist(kept[0].0.start()) < 1e-10);
+        assert!(conic[0].0.end().dist(kept[0].0.end()) < 1e-10);
+    }
 
     #[test]
     fn text_curvature_corners_have_a_certified_height_bound() {
@@ -2306,6 +3064,28 @@ mod tests {
         }
     }
 
+    /// A quadratic is replaced by its chord only when it turns back past an end by less than the
+    /// tolerance: not when it runs forward, however short its handle, and not by a longer hook.
+    #[test]
+    fn a_quadratic_is_its_chord_only_where_it_turns_back_a_little() {
+        let (a, b) = (Vec2::ZERO, Vec2::new(10.0, 0.0));
+        let near = |x, y| quadratic_cleanup_chord([a, Vec2::new(x, y), b], 0.02, &[]);
+        assert!(near(10.02, 0.001) && near(-0.02, 0.001));
+        assert!(!near(5.0, 0.001) && !near(9.999, 0.001) && !near(0.001, 0.0));
+        assert!(!near(14.0, 0.001) && !near(10.02, 1.0));
+        assert!(!near(f64::NAN, 0.0));
+        let beside = Seg2::Line {
+            a: Vec2::new(4.0, 0.01),
+            b: Vec2::new(5.0, 0.01),
+        };
+        let apex = Vec2::new(10.02, 0.001);
+        assert!(!quadratic_cleanup_chord(
+            [a, apex, b],
+            0.02,
+            &[vec![beside]]
+        ));
+    }
+
     /// #1602: the largest circle inside a region, which bounds how far a taper can go.
     /// A line's box is its ends'; an arc's takes each quarter point it passes, whichever way it runs
     /// and wherever its angles start; a curve's follows it, not its control points.
@@ -2432,6 +3212,57 @@ mod tests {
         );
     }
 
+    /// Each arch runs left to right and is monotone in y near either end. In the
+    /// middle half its height peaks at t = 1/2 (Bernstein weights 1:2:1 before
+    /// the conic weight, 1:3:3:1 and 1:4:6:4:1 respectively).
+    #[test]
+    fn interval_bounds_keep_short_ends_and_interior_turns() {
+        let v = Vec2::new;
+        let (a, b) = (v(0.0, 0.0), v(4.0, 0.0));
+        let line = Seg2::Line { a, b };
+        let arc = Seg2::Arc {
+            center: v(2.0, 0.0),
+            radius: 2.0,
+            start: PI,
+            sweep: -PI,
+        };
+        let conic = Seg2::Conic {
+            a,
+            apex: v(2.0, 2.0),
+            b,
+            w: 0.5,
+        };
+        let cubic = bezier(&[a, v(1.0, 4.0), v(3.0, 4.0), b]).unwrap();
+        let quartic = bezier(&[a, v(1.0, 2.0), v(2.0, 4.0), v(3.0, 2.0), b]).unwrap();
+        let d = Seg2::MIN_SPLIT / 4.0;
+        for (s, peak) in [
+            (line, 0.0),
+            (arc, 2.0),
+            (conic, 2.0 / 3.0),
+            (cubic, 3.0),
+            (quartic, 2.5),
+        ] {
+            for (lo, hi) in [(0.0, d), (1.0 - d, 1.0)] {
+                let ends: Aabb2 = [s.point_at(lo), s.point_at(hi)].into_iter().collect();
+                let span = s.bounds_between(lo, hi);
+                assert!(
+                    span.min.dist(ends.min) < 1e-12 && span.max.dist(ends.max) < 1e-12,
+                    "{s:?} {span:?}"
+                );
+            }
+            let middle = s.bounds_between(0.25, 0.75);
+            assert!(
+                (middle.min.x - s.point_at(0.25).x).abs() < 1e-12,
+                "{s:?} {middle:?}"
+            );
+            assert!(
+                (middle.max.x - s.point_at(0.75).x).abs() < 1e-12,
+                "{s:?} {middle:?}"
+            );
+            assert!((middle.max.y - peak).abs() < 1e-12, "{s:?} {middle:?}");
+        }
+    }
+
     /// #34336: a region's box is its pieces' boxes together, so it follows a curve, not its
     /// controls. The cubic (2,5), (14,5), (14,15), (2,15) reaches x = 2/8 + 3·14/8 + 3·14/8 + 2/8
     /// = 11 at t = 1/2, its farthest; its controls reach 14. Closed by a line, the region is 9
@@ -2470,6 +3301,117 @@ mod tests {
             holes: vec![],
         };
         assert!(empty.bounds().is_empty());
+    }
+
+    // For straight boundaries the line intersection and polygon ray test are exact.
+    const POLYGON_CLIP: RegionClip = RegionClip {
+        close: 1e-7,
+        on_grid: 1e-9,
+        crossings: |a, b| {
+            let ([s], [e]) = (a, b) else {
+                panic!("expected one edge pair")
+            };
+            crate::plate_layout::lines_meet(
+                s.start(),
+                s.end() - s.start(),
+                e.start(),
+                e.end() - e.start(),
+            )
+            .filter(|&p| s.bounds().contains(p) && e.bounds().contains(p))
+            .map(|p| (0, s.closest_param(p), 0, e.closest_param(p), p))
+            .into_iter()
+            .collect()
+        },
+        contains: Region2::contains,
+    };
+
+    #[test]
+    fn clipped_bounds_span_separate_pieces_but_exclude_a_point_touch() {
+        let v = Vec2::new;
+        let clip = solid(square(0.0, 0.0, 10.0));
+        // The triangle lies beyond x - y = 10, except at the square's corner.
+        let touch = solid(Loop2::polygon(&[v(10.0, 0.0), v(9.0, -2.0), v(12.0, 1.0)]));
+        assert!(
+            POLYGON_CLIP
+                .bounds(&clip, std::slice::from_ref(&touch))
+                .is_empty()
+        );
+        // The two remaining squares cross the left and top sides respectively.
+        let pieces = [
+            solid(square(-2.0, 1.0, 4.0)),
+            touch,
+            solid(square(5.0, 8.0, 4.0)),
+        ];
+        assert_eq!(
+            POLYGON_CLIP.bounds(&clip, &pieces),
+            Aabb2 {
+                min: v(0.0, 1.0),
+                max: v(9.0, 10.0)
+            }
+        );
+    }
+
+    #[test]
+    fn clipped_bounds_keep_shared_material_and_exclude_hole_edges() {
+        let clip = solid(square(0.0, 0.0, 4.0));
+        let bounds = |r: &Region2| POLYGON_CLIP.bounds(&clip, std::slice::from_ref(r));
+        assert_eq!(bounds(&clip), clip.bounds());
+        let mut material = solid(square(-2.0, -2.0, 10.0));
+        assert_eq!(bounds(&material), clip.bounds());
+        // The hole runs along half of each horizontal edge, leaving only x = 0..2.
+        material.holes.push(square(2.0, 0.0, 4.0).reversed());
+        assert_eq!(
+            bounds(&material),
+            Aabb2 {
+                min: Vec2::ZERO,
+                max: Vec2::new(2.0, 4.0)
+            }
+        );
+        material.holes = vec![clip.outer.reversed()];
+        assert!(bounds(&material).is_empty());
+    }
+
+    #[test]
+    fn clipped_bounds_include_arc_turns_and_stop_at_short_crossings() {
+        // Clip the upper semicircle against straight sides. Supply its crossings
+        // from the circle and line, independently of how the spans are measured.
+        let clip = RegionClip {
+            crossings: |a, b| {
+                let ([s], [e]) = (a, b) else {
+                    panic!("expected one edge pair")
+                };
+                let Seg2::Arc { center, radius, .. } = *s else {
+                    panic!("expected an arc")
+                };
+                let d = (e.end() - e.start()).normalized().unwrap();
+                crate::sketch::line_meets_circle(e.start(), d, center, radius)
+                    .into_iter()
+                    .flatten()
+                    .filter(|&p| p.y >= 0.0 && e.bounds().contains(p))
+                    .map(|p| (0, s.closest_param(p), 0, e.closest_param(p), p))
+                    .collect()
+            },
+            ..POLYGON_CLIP
+        };
+        let bounds = |radius, region: Region2| {
+            let arc = Seg2::Arc {
+                center: Vec2::ZERO,
+                radius,
+                start: 0.0,
+                sweep: PI,
+            };
+            let mut b = Aabb2::EMPTY;
+            clip.include_inside(&mut b, &arc, &region, region.bounds());
+            b
+        };
+        // The chord at y = 4 runs from -3 to 3. The arc reaches y = 5 between them.
+        let cap = bounds(5.0, solid(square(-6.0, 4.0, 12.0)));
+        assert!(cap.min.dist(Vec2::new(-3.0, 4.0)) < 1e-12, "{cap:?}");
+        assert!(cap.max.dist(Vec2::new(3.0, 5.0)) < 1e-12, "{cap:?}");
+        // asin(2e-9) / π is less than MIN_SPLIT. The span ends at the crossing.
+        let tip = bounds(1000.0, solid(square(995.0, 2e-6 - 6.0, 6.0)));
+        assert!(tip.min.dist(Vec2::new(1000.0, 0.0)) < 1e-12, "{tip:?}");
+        assert!(tip.max.dist(Vec2::new(1000.0, 2e-6)) < 1e-12, "{tip:?}");
     }
 
     #[test]
@@ -2710,6 +3652,59 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The stretch 0 … 10 of the x axis shares with a line on it what the two overlap in, whichever
+    /// way that line runs and however far past either end; with one that crosses or touches it, runs
+    /// beside it or on its line past its end, or with an arc, nothing. What is shared is covered.
+    #[test]
+    fn shared_with_is_the_overlap_of_two_lines() {
+        let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line {
+            a: Vec2::new(a.0, a.1),
+            b: Vec2::new(b.0, b.1),
+        };
+        let base = line((0.0, 0.0), (10.0, 0.0));
+        let tol = 1e-3;
+        for (from, to, want) in [
+            (4.0, 20.0, (4.0, 10.0)),
+            (20.0, 4.0, (4.0, 10.0)),
+            (-5.0, 3.0, (0.0, 3.0)),
+            (-5.0, 20.0, (0.0, 10.0)),
+            (6.0, 2.0, (2.0, 6.0)),
+        ] {
+            // On the axis, and off it by less than the tolerance.
+            for y in [0.0, 5e-4] {
+                let shared = base.shared_with(&line((from, y), (to, y)), tol);
+                let near = shared.is_some_and(|s| {
+                    s.start().dist(Vec2::new(want.0, 0.0)) < 1e-9
+                        && s.end().dist(Vec2::new(want.1, 0.0)) < 1e-9
+                });
+                assert!(near, "{from} to {to} at {y}: {shared:?}");
+                let left: f64 = base
+                    .uncovered_by(&shared.into_iter().collect::<Vec<_>>(), tol)
+                    .iter()
+                    .map(Seg2::length)
+                    .sum();
+                assert!((left - (10.0 - want.1 + want.0)).abs() < 1e-9, "{left}");
+            }
+        }
+        let arc = Seg2::Arc {
+            center: Vec2::new(5.0, 0.0),
+            radius: 5.0,
+            start: 0.0,
+            sweep: PI,
+        };
+        for other in [
+            line((5.0, -3.0), (5.0, 3.0)),
+            line((5.0, 0.0), (5.0, 3.0)),
+            line((0.0, 1.0), (10.0, 1.0)),
+            line((10.0, 0.0), (20.0, 0.0)),
+            line((12.0, 0.0), (20.0, 0.0)),
+            arc,
+        ] {
+            assert_eq!(base.shared_with(&other, tol), None, "{other:?}");
+        }
+        assert_eq!(arc.shared_with(&base, tol), None);
     }
 
     /// The parts of a segment that no cover runs along: a line half covered leaves its other half,

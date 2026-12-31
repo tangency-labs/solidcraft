@@ -561,6 +561,113 @@ fn escape_leaves_the_sketch_and_the_history_untouched() {
     assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), before);
 }
 
+/// #38923: the first picked corner has a drag arrow into the corner, halfway between its sides,
+/// whether its point or its two lines were picked. Dragging it sets the one size that all picked
+/// corners take, and an edge that runs straight on has none.
+#[test]
+fn a_corners_arrow_points_into_it_and_drags_the_shared_size() {
+    for command in ["sketch.fillet", "sketch.chamfer.equal_distance"] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[20,30]})).unwrap();
+        // The sketch left of the tool's window, which would cover the second corner.
+        h.step(&json!({"call":"ui.camera","params":{"target":[40,40,0],"distance":150}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"start":command})).unwrap();
+        h.frames(2);
+        // The arrow leaves the picked corner's point free: another click lets the corner go.
+        for left in [1, 0] {
+            h.step(&json!({"click":{"world":[0,0,0]}})).unwrap();
+            h.frames(2);
+            assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items.len(), left, "{command}");
+        }
+        for corner in [[0, 0, 0], [20, 30, 0]] {
+            h.step(&json!({"click":{"world":corner}})).unwrap();
+            h.frames(2);
+        }
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items.len(), 2, "{command}: two corners");
+        set_size(&mut h.app, "3");
+        h.settle();
+        h.frames(3);
+        let (at, into) = crate::canvas::anchor(&h.app, h.app.dialog.as_ref().unwrap()).expect("an anchor");
+        let into = into.expect("a direction");
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        assert!(at.dist(Vec3::ZERO) < 1e-6 && into.dist(Vec3::new(half, half, 0.0)) < 1e-6, "{command}: {at:?} {into:?}");
+        let to = into * 6.0;
+        h.step(&json!({"drag": [{"handle": "arrow"}, {"world": [to.x, to.y, to.z]}], "ctrl": true})).unwrap();
+        let Some(crate::dialogs::Kind::SketchModify(crate::sketch_modify_ui::Mod::Corner { size, .. })) = h.app.dialog.as_ref().map(|d| &d.kind)
+        else {
+            panic!("the corner window")
+        };
+        let dragged = h.app.session.doc.eval(size, solidcraft_engine::doc::expr::Kind::Length).unwrap();
+        assert!((dragged - 6.0).abs() < 0.5, "{command}: dragged to {dragged}");
+        apply(&mut h);
+        assert!(h.app.dialog.is_none(), "{command}: {:?}", h.app.status);
+        for at in [Vec2::new(dragged, 0.0), Vec2::new(20.0 - dragged, 30.0)] {
+            assert!(has_point(&h, at), "{command}: both corners took the size, no point at {at:?}");
+        }
+    }
+
+    // Two lines that meet are the corner between them; two that run straight on are none.
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,0],[20,0],[20,15],[20,40]],"ids":["a","b","c"]})).unwrap();
+    h.step(&json!({"start":"sketch.fillet"})).unwrap();
+    h.frames(2);
+    let handle = |h: &mut crate::scenario::Harness, ids: [&str; 2]| {
+        let d = h.app.dialog.as_mut().unwrap();
+        d.inputs[0].items = ids.map(|id| solidcraft_engine::Sel::SketchCurve { id: id.into(), sketch: None }).to_vec();
+        crate::sketch_modify_ui::corner_handle(&h.app, h.app.dialog.as_ref().unwrap())
+    };
+    let (at, into) = handle(&mut h, ["a", "b"]).expect("the corner of two lines");
+    assert!(at.dist(Vec3::new(20.0, 0.0, 0.0)) < 1e-6 && into.x < -0.7 && into.y > 0.7, "{at:?} {into:?}");
+    assert!(handle(&mut h, ["b", "c"]).is_none(), "lines that run straight on make no corner to point into");
+
+    // An arc and a line that meet at both ends: the arrow is at the corner the command rounds, which
+    // depends on the one picked first. Away from the origin, whose own point would hold an end there.
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    let arc = h.app.run("sketch.arc.three_point", json!({"start":[5,10],"through":[15,15],"end":[25,10]})).unwrap();
+    let arc = arc["curves"][0].as_str().unwrap().to_string();
+    h.app.run("sketch.line", json!({"points":[[5,10],[25,10]],"ids":["chord"]})).unwrap();
+    h.step(&json!({"start":"sketch.fillet"})).unwrap();
+    h.frames(2);
+    let corners = [[arc.as_str(), "chord"], ["chord", arc.as_str()]].map(|ids| {
+        let (at, _) = handle(&mut h, ids).expect("the corner of an arc and a line");
+        h.app.session.execute("sketch.fillet", &json!({"a":ids[0],"b":ids[1],"radius":0.5})).unwrap();
+        let world = crate::open_meshing::session_world(&h.app.session);
+        let sk = &world.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+        let (a, b) = sk.curves[sk.curve_index("chord").unwrap()].kind.ends().unwrap();
+        let cut = |x: f64| [a, b].iter().all(|p| (sk.point(*p).unwrap().x - x).abs() > 1e-3);
+        assert!(cut(at.x) && (at.y - 10.0).abs() < 1e-6, "{ids:?}: {at:?}");
+        drop(world);
+        h.app.session.execute("edit.undo", &json!({})).unwrap();
+        at.x
+    });
+    assert!((corners[0] - corners[1]).abs() > 19.0, "{corners:?}");
+}
+
+/// #38923: the arrow leaves the corner's point free in a slanted view too, where its shortest length
+/// looks shorter: another click on the point still lets the corner go.
+#[test]
+fn a_corners_arrow_leaves_its_point_free_in_a_slanted_view() {
+    for turn in [0.25, 0.75, 1.25, 1.75] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[20,30]})).unwrap();
+        let yaw = turn * std::f64::consts::PI;
+        h.step(&json!({"call":"ui.camera","params":{"target":[5,5,0],"distance":150,"yaw":yaw,"pitch":0.25}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"start":"sketch.fillet"})).unwrap();
+        h.frames(2);
+        for left in [1, 0] {
+            h.step(&json!({"click":{"world":[0,0,0]}})).unwrap();
+            h.frames(2);
+            assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items.len(), left, "seen from {turn} half turns");
+        }
+    }
+}
+
 /// #9316: the refusal of a size being typed (`4 m` on the way to `4 mm`) goes once the size fits.
 #[test]
 fn a_refused_size_gives_way_to_one_that_fits() {
@@ -1152,6 +1259,27 @@ fn trim_and_extend_hovers_follow_the_cursor_and_a_changed_sketch() {
     h.step(&json!({"move":{"world":[7,20,0]}})).unwrap();
     let piece = extend_preview_piece(&h.app, sid, &short).unwrap();
     assert!(near([piece[0].x, piece[1].x], [8.0, 13.0]), "the new line stops it: {piece:?}");
+}
+
+/// #39342: clicking a line made by Offset with Extend lengthens it, and the status line says that
+/// the offset was released, with Undo.
+#[test]
+fn extending_an_offset_line_says_that_the_offset_was_released() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[0,0],[30,0]], "ids": ["l1"]})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[40,-10],[40,20]], "connect": false, "infer": false})).unwrap();
+    h.app.run("sketch.offset", json!({"curves": ["l1"], "distance": "5 mm", "side": [10,10]})).unwrap();
+    h.settle();
+    h.step(&json!({"start":"sketch.extend"})).unwrap();
+    h.step(&json!({"click":{"world":[26,5,0]}})).unwrap();
+    h.frames(2);
+    let sid = h.app.session.active_sketch.unwrap();
+    let state = h.app.session.world_state().unwrap();
+    assert!(state.sketch(sid).unwrap().sketch.offsets.is_empty(), "{:?}", h.app.status);
+    let status = h.app.status.as_ref().map(|s| format!("{s:?}")).unwrap_or_default();
+    assert!(status.contains("The offset was released"), "{status}");
+    assert!(h.app.status_undo, "the message offers Undo");
 }
 
 /// #3141: the 2-tangent circle tool, clicked on two sides of a rectangle drawn away from the

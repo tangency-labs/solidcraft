@@ -288,6 +288,23 @@ pub fn line_point_distance(line_point: Vec3, line_dir: Vec3, point: Vec3) -> f64
     foot.distance(point)
 }
 
+/// How far `point` lies at most from the point at the parameters `uv` of a surface that is carried
+/// on straight past its ends: `at` is its point at the parameters `held` on it, and `along` its
+/// first derivatives there. The distance to `at`, and the way from there to `uv`, each parameter on
+/// its own.
+#[must_use]
+pub fn distance_carried_on(
+    point: Vec3,
+    at: Vec3,
+    along: [Vec3; 2],
+    uv: [f64; 2],
+    held: [f64; 2],
+) -> f64 {
+    at.distance(point)
+        + (uv[0] - held[0]).abs() * along[0].length()
+        + (uv[1] - held[1]).abs() * along[1].length()
+}
+
 /// The point of the line through `through` along `axis` nearest the line of the ray from
 /// `origin` along `direction`, no farther than `reach` from `through`: where a pointer's ray
 /// through the view crosses an axis line drawn through a point. `axis` and `direction` need not
@@ -538,6 +555,14 @@ pub fn end_directions(points: &[Vec2], chord: Vec2) -> (Vec2, Vec2) {
     (first.unwrap_or(chord * -1.0), last.unwrap_or(chord))
 }
 
+/// The middle of a label set out from `anchor` along the unit `out`, each axis of `out` scaled by
+/// the label's half size on that axis (`half`: half its width, half its height). Along an axis,
+/// the middle of its nearest side sits on `anchor`: a detail or section letter past its mark.
+#[must_use]
+pub fn label_beyond(anchor: Vec2, out: Vec2, half: Vec2) -> Vec2 {
+    anchor + Vec2::new(out.x * half.x, out.y * half.y)
+}
+
 /// `dir`, or its reverse when `to` lies behind `from` along it (by more than [`EPS`]): the way of
 /// `dir` that points from `from` toward `to`. A `to` level with `from` keeps `dir`.
 #[must_use]
@@ -574,6 +599,30 @@ pub fn run_along(start: Vec3, end: Vec3, points: &[Vec3]) -> Option<f64> {
 mod tests {
     use super::*;
 
+    /// A plane that ends at u = 2 and starts at v = 1, with 3 mm to a unit of u and 0.5 to one of
+    /// v. The place (3, 1) is 3 mm past its end, and a point 4 mm above that end is 7 mm from it
+    /// by way of the end. On the surface it is the distance alone.
+    #[test]
+    fn a_place_past_a_surfaces_end_is_reached_by_way_of_the_end() {
+        let v = Vec3::new;
+        let along = [v(3., 0., 0.), v(0., 0.5, 0.)];
+        let (at, point) = (v(6., 0.5, 0.), v(6., 0.5, 4.));
+        assert_eq!(
+            distance_carried_on(point, at, along, [3., 1.], [2., 1.]),
+            7.
+        );
+        assert_eq!(
+            distance_carried_on(point, at, along, [2., 1.], [2., 1.]),
+            4.
+        );
+        // Two units of v before its start, 0.5 mm each, come on top.
+        assert_eq!(
+            distance_carried_on(point, at, along, [3., -1.], [2., 1.]),
+            8.
+        );
+        assert!(distance_carried_on(point, at, along, [f64::NAN, 1.], [2., 1.]).is_nan());
+    }
+
     /// The Z line through (1, 2, 3), seen by a ray along -Y from (5, 10, 7): the nearest point
     /// of the line is level with the ray, (1, 2, 7). Held to a reach of 2 it stops at (1, 2, 5).
     /// A ray along Z sees the line end on; so does one within the cosine limit of it.
@@ -594,6 +643,24 @@ mod tests {
         assert_eq!(near(v(5., 10., 7.), v(0.01, 0., 1.), 1e6), None);
         assert_eq!(near(v(5., 10., 7.), v(0., 0., 0.), 1e6), None);
         assert_eq!(near(v(f64::NAN, 10., 7.), v(0., -1., 0.), 1e6), None);
+    }
+
+    #[test]
+    fn a_label_sits_out_past_its_anchor() {
+        let half = Vec2::new(2.0, 1.0);
+        let anchor = Vec2::new(10.0, 10.0);
+        // Out to the right: the middle of its left side on the anchor.
+        assert_eq!(
+            label_beyond(anchor, Vec2::new(1.0, 0.0), half),
+            Vec2::new(12.0, 10.0)
+        );
+        // Down: the middle of its top side on the anchor.
+        assert_eq!(
+            label_beyond(anchor, Vec2::new(0.0, -1.0), half),
+            Vec2::new(10.0, 9.0)
+        );
+        // No way out: the label on the anchor.
+        assert_eq!(label_beyond(anchor, Vec2::ZERO, half), anchor);
     }
 
     #[test]
@@ -944,6 +1011,97 @@ mod off_unrolled_chord_tests {
         );
         assert!(off_unrolled_chord(&helix[..1], 150.0).is_none());
         assert!(off_unrolled_chord(&[helix[0], helix[0]], 150.0).is_none());
+    }
+}
+
+/// How far inside the straight edge from `a` to `b` a segment parallel to it lies: the segment
+/// from `origin`, `length` along the unit `dir` (either way along the edge). Inside is the edge's
+/// left, seen from `a` toward `b`. The segment has a side of its own, its left along `dir` where
+/// `faces_left`, else its right: that side must face the edge. `None` unless it does, and unless
+/// the segment is parallel to the edge (the sine of the angle between them at most 1e-6), lies more
+/// than [`EPS`] inside it, and runs beside more than [`EPS`] of it, measured along the edge.
+/// SolidCraft's sheet metal measures with it how much flat a panel keeps between an edge and a bend
+/// parallel to it, whose flat is on that side.
+#[must_use]
+pub fn parallel_inside(
+    a: Vec2,
+    b: Vec2,
+    origin: Vec2,
+    dir: Vec2,
+    length: f64,
+    faces_left: bool,
+) -> Option<f64> {
+    let d = (b - a).normalized()?;
+    if !(dir.cross(d).abs() <= 1e-6 && length.is_finite()) {
+        return None;
+    }
+    // The segment lies left of the edge, so its left faces the edge where the two run opposite ways.
+    if (dir.dot(d) < 0.0) != faces_left {
+        return None;
+    }
+    let inside = d.cross(origin - a);
+    let (s0, s1) = ((origin - a).dot(d), (origin + dir * length - a).dot(d));
+    let beside = s0.max(s1).min(a.dist(b)) - s0.min(s1).max(0.0);
+    (inside > EPS && beside > EPS).then_some(inside)
+}
+
+#[cfg(test)]
+mod parallel_inside_tests {
+    use super::*;
+
+    /// An edge along x from 0 to 10, its inside up (+y). A line 3 up beside part of it is 3 inside,
+    /// whichever way it runs; one below, one past its end, one slanted and one on it are not.
+    #[test]
+    fn a_parallel_line_beside_the_edge_is_measured_inside_it() {
+        let p = Vec2::new;
+        let (a, b) = (p(0.0, 0.0), p(10.0, 0.0));
+        assert_eq!(
+            parallel_inside(a, b, p(-5.0, 3.0), p(1.0, 0.0), 8.0, false),
+            Some(3.0)
+        );
+        assert_eq!(
+            parallel_inside(a, b, p(12.0, 3.0), p(-1.0, 0.0), 4.0, true),
+            Some(3.0)
+        );
+        assert_eq!(
+            parallel_inside(a, b, p(2.0, -3.0), p(1.0, 0.0), 4.0, false),
+            None
+        );
+        assert_eq!(
+            parallel_inside(a, b, p(11.0, 3.0), p(1.0, 0.0), 4.0, false),
+            None
+        );
+        assert_eq!(
+            parallel_inside(a, b, p(-4.0, 3.0), p(1.0, 0.0), 4.0, false),
+            None
+        );
+        let slant = p(1.0, 1e-3).normalized().unwrap_or_else(|| p(1.0, 0.0));
+        assert_eq!(parallel_inside(a, b, p(2.0, 3.0), slant, 4.0, false), None);
+        assert_eq!(
+            parallel_inside(a, b, p(2.0, 0.0), p(1.0, 0.0), 4.0, false),
+            None
+        );
+        assert_eq!(
+            parallel_inside(a, a, p(2.0, 3.0), p(1.0, 0.0), 4.0, false),
+            None
+        );
+        assert_eq!(
+            parallel_inside(a, b, p(2.0, 3.0), p(1.0, 0.0), f64::NAN, false),
+            None
+        );
+    }
+
+    /// The same line 3 inside, by the side that faces the edge: its right where it runs the edge's
+    /// way, its left where it runs back. Turned away from the edge, it is not measured.
+    #[test]
+    fn a_parallel_line_counts_only_by_the_side_that_faces_the_edge() {
+        let p = Vec2::new;
+        let (a, b) = (p(0.0, 0.0), p(10.0, 0.0));
+        let inside = |origin, dir, left| parallel_inside(a, b, origin, dir, 4.0, left);
+        assert_eq!(inside(p(2.0, 3.0), p(1.0, 0.0), false), Some(3.0));
+        assert_eq!(inside(p(2.0, 3.0), p(1.0, 0.0), true), None);
+        assert_eq!(inside(p(6.0, 3.0), p(-1.0, 0.0), true), Some(3.0));
+        assert_eq!(inside(p(6.0, 3.0), p(-1.0, 0.0), false), None);
     }
 }
 

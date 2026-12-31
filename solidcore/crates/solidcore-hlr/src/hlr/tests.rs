@@ -9473,3 +9473,189 @@ fn the_face_grid_finds_what_testing_every_face_finds_under_a_rotation_at_its_tol
     assert!(hidden > 100 && visible > 100, "{hidden}, {visible}");
     assert!(met.boxes * 4 < all.boxes, "{} of {}", met.boxes, all.boxes);
 }
+
+/// A strip 100 wide and 4 thick wound `turns` times round a 600 column, 2600 high, smooth: each of
+/// its four sides one cubic spline face on `n` control points along it, ruled across.
+fn smooth_strip(n: usize, turns: f64, start: f64) -> Brep {
+    let pt = |k: usize, j: usize| {
+        let t = k as f64 / (n - 1) as f64;
+        let (sin, cos) = det::sin_cos(start + t * turns * std::f64::consts::TAU);
+        let (r, w) = [(300., -50.), (300., 50.), (296., 50.), (296., -50.)][j];
+        [r * cos, r * sin, 50. + 2500. * t + w]
+    };
+    let mut knots = vec![0.; 4];
+    knots.extend((1..n - 3).map(|i| i as f64));
+    knots.extend([(n - 3) as f64; 4]);
+    let vertices: Vec<[f64; 3]> = [0, n - 1]
+        .iter()
+        .flat_map(|&k| (0..4).map(move |j| pt(k, j)))
+        .collect();
+    let line = |a: usize, b: usize| Edge {
+        vertices: [a as u32, b as u32],
+        curve: Curve::Line {
+            start: vertices[a],
+            end: vertices[b],
+        },
+    };
+    let mut edges: Vec<Edge> = (0..4).map(|j| line(j, (j + 1) % 4)).collect();
+    edges.extend((0..4).map(|j| line(4 + j, 4 + (j + 1) % 4)));
+    edges.extend((0..4).map(|j| Edge {
+        vertices: [j as u32, 4 + j as u32],
+        curve: Curve::Spline {
+            knots: knots.clone(),
+            points: (0..n).map(|k| pt(k, j)).collect(),
+        },
+    }));
+    let u = |edge: usize, forward: bool| EdgeUse {
+        edge: edge as u32,
+        forward,
+    };
+    let plane = |a: usize, b: usize, c: usize| {
+        let (o, p, q) = (vertices[a], vertices[b], vertices[c]);
+        Surface::Plane {
+            origin: o,
+            u_axis: [p[0] - o[0], p[1] - o[1], p[2] - o[2]],
+            v_axis: [q[0] - o[0], q[1] - o[1], q[2] - o[2]],
+        }
+    };
+    let mut faces = vec![
+        Face {
+            loops: vec![(0..4).rev().map(|j| u(j, false)).collect()],
+            surface: plane(3, 2, 1),
+            forward: true,
+        },
+        Face {
+            loops: vec![(0..4).map(|j| u(4 + j, true)).collect()],
+            surface: plane(4, 5, 6),
+            forward: true,
+        },
+    ];
+    for j in 0..4 {
+        let m = (j + 1) % 4;
+        faces.push(Face {
+            loops: vec![vec![
+                u(j, true),
+                u(8 + m, true),
+                u(4 + j, false),
+                u(8 + j, false),
+            ]],
+            surface: Surface::Spline {
+                u_knots: vec![0., 0., 1., 1.],
+                v_knots: knots.clone(),
+                points: [j, m]
+                    .iter()
+                    .map(|&c| (0..n).map(|k| pt(k, c)).collect())
+                    .collect(),
+            },
+            forward: true,
+        });
+    }
+    Brep {
+        shells: vec![Shell {
+            vertices,
+            edges,
+            faces,
+        }],
+    }
+}
+
+/// A ray looks for a crossing of a spline face only in the cells of its sample grid that the face
+/// may cross it in, and finds what a search of every cell finds. On a strip wound round a column
+/// a ray is left with a few of a side's 4096 cells, more where the side is seen edge-on. Before
+/// the cells had bounds every ray looked at all of them, and searched in those near it.
+#[test]
+fn a_ray_finds_on_a_spline_face_what_a_search_of_every_cell_finds() {
+    let mut surfaces: Vec<Surface> = smooth_strip(24, 1.5, 0.3).shells[0].faces[2..]
+        .iter()
+        .map(|f| f.surface.clone())
+        .collect();
+    // A rational patch with a crease along it, where its slope jumps inside a cell; and the same
+    // patch far from the origin, where a coordinate rounds a hundred thousand times coarser.
+    let height = [[0., 9., -4., 2.], [6., -8., 5., 0.], [-3., 7., 8., -6.]];
+    surfaces.extend([0., 1e6].map(|x| {
+        Surface::RationalSpline {
+            u_knots: vec![0., 0., 0.37, 1., 1.],
+            v_knots: vec![0., 0., 0., 0.53, 1., 1., 1.],
+            homogeneous: (0..3)
+                .map(|i| {
+                    (0..4)
+                        .map(|j| {
+                            let w = 1. + 0.8 * ((i + 2 * j) % 3) as f64;
+                            [
+                                (x + 40. * i as f64) * w,
+                                30. * j as f64 * w,
+                                height[i][j] * w,
+                                w,
+                            ]
+                        })
+                        .collect()
+                })
+                .collect(),
+        }
+    }));
+    let directions = [
+        Vec3::new(0., 1., 0.),
+        Vec3::new(1., 1., -1.),
+        Vec3::new(0., 0., -1.),
+        Vec3::new(0.3, -0.2, 0.9),
+        Vec3::new(1., 0.02, 0.01),
+    ];
+    let (mut found, mut near, mut rays) = (0, 0, 0);
+    for surface in &surfaces {
+        let domain = surface.bounds();
+        let face = body::Face {
+            surface: surface.label(),
+            nurbs: None,
+            domain,
+            loops: Vec::new(),
+            bound: 0.,
+        };
+        let S3::Nurbs(n) = S3::of_face(&face).unwrap() else {
+            panic!("a spline face");
+        };
+        let all: Vec<_> = (0..n.g * n.g).map(|k| (k % n.g, k / n.g)).collect();
+        for d in directions.map(|d| d.normalized().unwrap()) {
+            for k in 0..40 {
+                // Through a point of the face, on it, just beside it, and well beside it.
+                let at = |x: usize| ((k * x) % 41) as f64 / 40.;
+                let [u, v] = [0, 1].map(|c| {
+                    let [lo, hi] = domain[c];
+                    lo + (hi - lo) * at([17, 23][c])
+                });
+                let side = d.any_perp() * [0., 1e-9, 1e-3, 5.][k % 4];
+                let p = S3::Nurbs(n.clone()).point([u, v]) + side - d * 4000.;
+                let (mut hits, mut every) = (Vec::new(), Vec::new());
+                S3::Nurbs(n.clone()).ray(p, d, [0., 8000.], &mut hits);
+                n.ray_in(&all, p, d, [0., 8000.], &mut every);
+                let bits = |h: &[Hit]| -> Vec<_> {
+                    h.iter()
+                        .map(|h| (h.lam.to_bits(), h.uv.map(f64::to_bits), h.grazing))
+                        .collect()
+                };
+                assert_eq!(bits(&hits), bits(&every), "{d:?} through {u}, {v}");
+                let ep = d.any_perp();
+                near += n.cells_near(p, [ep, d.cross(ep)], 1e-6).len();
+                found += every.len();
+                rays += 1;
+            }
+        }
+    }
+    assert!(found > rays / 2, "{found} hits of {rays} rays");
+    assert!(near < 50 * rays, "{near} cells for {rays} rays");
+}
+
+/// A cell whose corners' hull has a side too short to square is kept while the ray is within its
+/// reach. The side's length came out 0, and the reach with it, so the cell was dropped.
+#[test]
+fn a_cell_with_a_side_too_short_to_square_is_kept_within_its_reach() {
+    let up = 6.25e-172;
+    let cell = [[1.4e-4, 0.], [9.2e-4, 0.], [9.2e-4, up], [1.4e-4, up]];
+    let turned = cell.map(|[x, y]| [y, -x]);
+    for pts in [cell, turned] {
+        assert!(!surface::apart(pts, 1e-3), "{pts:?} is within 1e-3");
+        assert!(surface::apart(pts, 1e-4), "{pts:?} is farther than 1e-4");
+    }
+    // A hull that is one point.
+    assert!(!surface::apart([[3., 4.]; 4], 5.1));
+    assert!(surface::apart([[3., 4.]; 4], 4.9));
+}

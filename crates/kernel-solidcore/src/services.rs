@@ -8,8 +8,8 @@
 //! - `tess`, the display-format exception: the display plan and meshes
 //!   (`docs/design/kernel-layer.md` §10 and §13, question 2).
 //! - `p21`, the bounded ISO 10303-21 text parser used by exchange readers.
-//! - `Error`, `face_pair`, `mid_joint` and `mid_sheet`: the midsurface feature's helpers, until a
-//!   Midsurface family takes them.
+//! - `Error`, `face_pair`, `mid_joint`, `mid_outline`, and `mid_sheet`: the midsurface feature's
+//!   helpers, until a Midsurface family takes them.
 //!
 //! They read records and data; none makes a body, so none is routed (§2). The rest of SolidCraft
 //! takes them from here, never from solidcore's crates directly: this crate is solidcore's adapter,
@@ -27,6 +27,7 @@ pub use solidcore_ops::form_guide_curves;
 pub use solidcore_ops::form_transform;
 pub use solidcore_ops::mesh_edit;
 pub use solidcore_ops::mid_joint;
+pub use solidcore_ops::mid_outline;
 pub use solidcore_ops::mid_sheet;
 pub use solidcore_ops::morph;
 pub use solidcore_record::step::p21;
