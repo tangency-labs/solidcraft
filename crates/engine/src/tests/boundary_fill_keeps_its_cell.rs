@@ -137,7 +137,7 @@ fn a_tool_added_to_a_fill_is_asked_by_the_point_and_one_taken_away_is_dropped() 
     assert_fill(&s, post_outside(52.0) - 250.0, "and then not");
     run(&mut s, "timeline.edit", json!({"feature": "F", "set": {"tools": ["Post"]}}));
     assert_fill(&s, 10_000.0, "the post alone");
-    assert_eq!(kept(&s)[0].outside, Vec::new());
+    assert!(kept(&s)[0].outside.is_empty());
 
     let s = with_end(52.0);
     let (error, warning) = said(&s);
