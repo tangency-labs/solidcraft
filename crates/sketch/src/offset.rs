@@ -153,10 +153,14 @@ impl DrivenOffset {
 
     pub(crate) fn rows(&self, p: At, round: Round, out: &mut Vec<f64>) {
         let (Some(first), n) = (self.pieces.first(), self.pieces.len()) else { return };
+        let measured = || first.signed(p(first.start), p, round);
+        // A lone circle has no ends to place: the distance is all there is to hold.
         if first.along == Along::Circle {
+            if let Some(held) = self.held {
+                out.push(measured() - held);
+            }
             return;
         }
-        let measured = || first.signed(p(first.start), p, round);
         // One piece's rows compare with the held distance itself, not with the first piece's
         // reading of it, which the first piece's own row holds to it.
         let (d, mine) = match (self.only, self.held) {
@@ -216,7 +220,9 @@ impl DrivenPiece {
                 let (c, r) = round(self.source);
                 if self.forward { r - q.dist(c) } else { q.dist(c) - r }
             }
-            Along::Circle => round(self.source).1 - round(self.output).1,
+            // The solver keeps the size of a radius it takes below zero (`write_back`), so that is
+            // the radius to measure: a ring of 4 can't lie 5 outside a circle of -1 (#6335).
+            Along::Circle => round(self.source).1.abs() - round(self.output).1.abs(),
         }
     }
 
@@ -320,8 +326,8 @@ impl Sketch {
     }
 
     /// Open offsets with free ends and offsets dimensioned on their own geometry
-    /// (such as the length of a side, #32863) need the solver to position their outputs
-    /// while holding the offset distance.
+    /// (such as the length of a side, #32863, or the size of a circle, #6335) need the solver
+    /// to position their outputs while holding the offset distance.
     fn offset_needs_held_distance(&self, index: usize) -> bool {
         let Some(offset) = self.offsets.get(index).filter(|o| o.topology.is_none()) else { return false };
         // The dimension is the offset's own: it reads an output, and everything it reads is an
@@ -348,7 +354,7 @@ impl Sketch {
                     && !matches!(c.kind, ConstraintKind::OffsetDistance { .. } | ConstraintKind::PatternSpacing { .. })
                     && reads(c)
             });
-        needs_solve && self.offset_as_solved(index).is_some_and(|o| o.pieces.iter().all(|p| p.along != Along::Circle))
+        needs_solve && self.offset_as_solved(index).is_some()
     }
 
     /// Frees the ends of the open offsets that never come to rest in this solved sketch, and
@@ -570,11 +576,12 @@ impl Sketch {
     }
 
     /// A circle an offset made (#9264). The offset sets its radius from the source's after the
-    /// solve, so the solve holds that radius instead of counting it as a free unknown.
+    /// solve, so the solve holds that radius instead of counting it as a free unknown, unless it
+    /// solves the offset too: its distance is driven, or a dimension sizes this circle (#6335).
     pub(crate) fn offset_circle_follows_source(&self, curve: usize) -> bool {
         let Some(circle) = self.curves.get(curve) else { return false };
         matches!(circle.kind, CurveKind::Circle { .. })
-            && self.offsets.iter().position(|o| o.owns_output(&circle.id)).is_some_and(|i| !self.offset_is_driven(i))
+            && self.offsets.iter().position(|o| o.owns_output(&circle.id)).is_some_and(|i| !self.offset_is_solved(i))
     }
 
     /// The offset output curve that pins `point` in place (`point.fixed = true` on every
@@ -1135,8 +1142,10 @@ impl Sketch {
                     }
                     CurveKind::Circle { c, r } => {
                         let c = self.point(c).ok_or_else(bad)?;
+                        // Solved for, the source can shrink to nothing too.
+                        let gone = !pinned && r <= 1e-6;
                         let r = r - offset.distance;
-                        if r <= 1e-9 {
+                        if gone || r <= 1e-9 {
                             return Err(SketchError::Invalid("the offset collapses a circle".into()));
                         }
                         let out = offset.outputs.first().and_then(|id| find(id.as_str())).ok_or_else(bad)?;

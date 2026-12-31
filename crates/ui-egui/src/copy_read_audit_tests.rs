@@ -43,6 +43,7 @@ const ON_THE_WINDOW: &[(&str, &str)] = &[
     ("component.links", "resolves linked files against the design's file path, which a copy has not"),
     ("doc.info", "reads the design's file, which a copy has not"),
     ("inspect.section.list", "lists the section views shown, which a copy has not"),
+    ("view.camera", "reads the window camera, which a copy has not"),
     ("view.status_items", "reads the status bar's items, which a copy has not"),
     ("inspect.overhang.report", "at most 64 bodies and 10 000 faces; fills the build plate cache the overhang view reuses"),
     ("inspect.compare_picture", "writes an overlay picture when given `overlay`"),
@@ -69,6 +70,7 @@ const ON_THE_WINDOW: &[(&str, &str)] = &[
     ("annotation.frame.inspect", "one annotation's record"),
     ("form.prototype.inspect", "the form prototype's record"),
     // Lists of records, catalogs and settings: nothing computed.
+    ("annotation.datum_system.list", "groups saved datum references and lists their frames without reading geometry"),
     ("annotation.list", "lists records"),
     ("annotation.plane.list", "lists records"),
     ("appearance.list", "lists records"),
