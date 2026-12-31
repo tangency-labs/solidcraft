@@ -10670,6 +10670,9 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
     for length in crate::length_input::fields(&app.session.doc, &mut next) {
         crate::length_input::carried(&app.session.doc, &last.unit, length);
     }
+    for length in crate::length_input::remembered_only(&mut next) {
+        crate::length_input::carried(&app.session.doc, &last.unit, length);
+    }
     match (&mut next, &dialog.kind) {
         (Kind::Extrude { smart, to_offset, start, offset_start, .. }, Kind::Extrude { smart: fresh, to_offset: fresh_offset, .. }) => {
             *smart = fresh.clone();

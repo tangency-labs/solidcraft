@@ -2240,6 +2240,47 @@ fn the_last_fillet_radius_typed_without_a_unit_keeps_its_size_in_an_inch_design(
     assert_eq!(radius, "3 mm");
 }
 
+/// The dialogs whose lengths only a remembered value carries to another design's unit (Dome,
+/// Perforate, End Cap, Helix, Offset Curve and Frame Member).
+#[test]
+fn remembered_dome_perforate_frame_and_curve_lengths_keep_their_size() {
+    use crate::dialogs::Dialog;
+    use crate::dialogs_sheet::Sm;
+    use crate::dialogs_surface::Surf;
+    use solidcraft_engine::doc::expr::Kind as K;
+    fn lengths(kind: &mut Kind) -> Vec<&mut String> {
+        match kind {
+            Kind::Dome { height, .. } => vec![height],
+            Kind::Sheet(Sm::Perforate { diameter, pitch, margin, .. }) => vec![diameter, pitch, margin],
+            Kind::EndCap(c) => vec![&mut c.thickness, &mut c.offset, &mut c.chamfer],
+            Kind::Surface(Surf::Helix(o)) => vec![&mut o.pitch],
+            Kind::Surface(Surf::OffsetCurve(o)) => vec![&mut o.distance, &mut o.tolerance],
+            Kind::Frame(m) => {
+                let [a, b] = &mut m.offset;
+                let size = m.dims.get_mut(m.kind).and_then(|values| values.first_mut()).expect("a profile dimension");
+                vec![a, b, &mut m.gap, size]
+            }
+            other => panic!("unexpected dialog {other:?}"),
+        }
+    }
+    let commands = ["solid.dome", "sheet.perforate", "frame.end_cap", "sketch.helix", "surface.offset_curve", "frame.member"];
+    let mut h = design("mm");
+    h.app.preferences.remember_dialog_values = true;
+    for id in commands {
+        let mut d = Dialog::for_command(&h.app, id).unwrap();
+        lengths(&mut d.kind).into_iter().for_each(|text| *text = "3".into());
+        crate::dialogs::remember(&mut h.app, &d);
+    }
+    h.app.run("document.units", json!({"units": "in"})).unwrap();
+    for id in commands {
+        let mut next = Dialog::for_command(&h.app, id).unwrap();
+        for text in lengths(&mut next.kind) {
+            let mm = crate::length_input::eval(&h.app.session.doc, text, K::Length).unwrap();
+            assert!((mm - 3.0).abs() < 1e-6, "{id}: {text} is {mm} mm");
+        }
+    }
+}
+
 /// Remember command dialog values: a length typed without a unit comes back as the same length
 /// in the other design's unit, and as typed where the unit is the same.
 #[test]
