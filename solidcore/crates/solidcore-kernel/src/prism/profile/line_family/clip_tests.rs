@@ -3010,3 +3010,64 @@ fn analytic_circle_edge_cases_cover_ulp_clearance_sweep_y_concave_pockets_and_da
         }
     }
 }
+
+#[test]
+fn mixed_filleted_plate_with_2000_aligned_holes_validates_in_budget() {
+    // Filleted rectangle outer (mixes straight segments with a corner arc) plus
+    // 2,000 vertically aligned circular holes, then 2,000 horizontally aligned holes.
+    // Regression for O(N^2) unbudgeted validation when holes share one axis.
+    let filleted_outer = |w: f64, h: f64, r: f64| Loop2 {
+        segs: vec![
+            Seg2::Line {
+                a: p(0.0, 0.0),
+                b: p(w - r, 0.0),
+            },
+            Seg2::Arc {
+                center: p(w - r, r),
+                radius: r,
+                start: -FRAC_PI_2,
+                sweep: FRAC_PI_2,
+            },
+            Seg2::Line {
+                a: p(w, r),
+                b: p(w, h),
+            },
+            Seg2::Line {
+                a: p(w, h),
+                b: p(0.0, h),
+            },
+            Seg2::Line {
+                a: p(0.0, h),
+                b: p(0.0, 0.0),
+            },
+        ],
+    };
+
+    let vertical_holes: Vec<Loop2> = (0..2000)
+        .map(|i| single_turn_circle(p(10.0, 5.0 + f64::from(i) * 3.0), 1.0))
+        .collect();
+    let vertical_plate = Region2 {
+        outer: filleted_outer(20.0, 6010.0, 2.0),
+        holes: vertical_holes,
+    };
+    let mut vb = Budget::default();
+    let v_prep = PreparedRegion::new(&vertical_plate, &mut vb).unwrap();
+    let v_line = v_prep
+        .clip(&Frame::new(Vec2::ZERO, p(1.0, 0.0)).unwrap(), 5.0, &mut vb)
+        .unwrap();
+    assert_spans(&v_line, &[(0.0, 9.0), (11.0, 20.0)]);
+
+    let horizontal_holes: Vec<Loop2> = (0..2000)
+        .map(|i| single_turn_circle(p(5.0 + f64::from(i) * 3.0, 10.0), 1.0))
+        .collect();
+    let horizontal_plate = Region2 {
+        outer: filleted_outer(6010.0, 20.0, 2.0),
+        holes: horizontal_holes,
+    };
+    let mut hb = Budget::default();
+    let h_prep = PreparedRegion::new(&horizontal_plate, &mut hb).unwrap();
+    let h_line = h_prep
+        .clip(&Frame::new(Vec2::ZERO, p(0.0, 1.0)).unwrap(), -5.0, &mut hb)
+        .unwrap();
+    assert_spans(&h_line, &[(0.0, 9.0), (11.0, 20.0)]);
+}

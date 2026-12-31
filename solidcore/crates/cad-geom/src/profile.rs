@@ -1256,6 +1256,9 @@ pub trait Loop2Geom {
     fn centroid(&self) -> Vec2;
     /// Closed within `tol`?
     fn is_closed(&self, tol: f64) -> bool;
+    /// A full turn or one ordered partition of it, keeping the exact stored centre and radius
+    /// while ruling out reversals and extra turns.
+    fn full_circle(&self, join_tol: f64) -> Option<(Vec2, f64)>;
 }
 
 impl Loop2Geom for Loop2 {
@@ -1333,6 +1336,55 @@ impl Loop2Geom for Loop2 {
                 _ => false,
             })
     }
+    fn full_circle(&self, join_tol: f64) -> Option<(Vec2, f64)> {
+        let &Seg2::Arc {
+            center,
+            radius,
+            start,
+            sweep,
+        } = self.segs.first()?
+        else {
+            return None;
+        };
+        if !center.is_finite() || !radius.is_finite() || radius <= 0.0 || !start.is_finite() {
+            return None;
+        }
+        if self.segs.len() == 1 {
+            return (sweep.abs() == TAU).then_some((center, radius));
+        }
+        // Match closed_arc_circle's input cap before allocating its endpoint list.
+        if self.segs.len() > 512 || !self.is_closed(join_tol) {
+            return None;
+        }
+        let mut arcs = Vec::with_capacity(self.segs.len());
+        for seg in &self.segs {
+            let &Seg2::Arc {
+                center: c,
+                radius: r,
+                sweep: turn,
+                ..
+            } = seg
+            else {
+                return None;
+            };
+            if c != center
+                || r != radius
+                || !turn.is_finite()
+                || turn == 0.0
+                || turn.abs() >= TAU
+                || turn.is_sign_positive() != sweep.is_sign_positive()
+            {
+                return None;
+            }
+            arcs.push(if turn > 0.0 {
+                (center, seg.start(), seg.end())
+            } else {
+                (center, seg.end(), seg.start())
+            });
+        }
+        crate::sketch::closed_arc_circle(&arcs)?;
+        Some((center, radius))
+    }
 }
 
 /// The geometry of a profile region ([`Region2`]): area, containment, inradius and triangles.
@@ -1360,6 +1412,26 @@ pub trait Region2Geom {
     /// it follows a curve, not its control points (holes included, though they lie inside). Empty
     /// for a region with no pieces.
     fn bounds(&self) -> Aabb2;
+    /// `self` with only spline and higher-order curve segments (`Cubic`, `Conic`, `Bezier`)
+    /// flattened to within `flatten_mm` by straight sides. Straight `Seg2::Line` segments,
+    /// partial `Seg2::Arc` segments, and canonical full-circle loops are kept exact, snapping
+    /// adjacent line endpoints within `join_tol`, unless a hole's box meets a flattened
+    /// higher-order segment on `self.outer` (in which case the hole is also flattened so a
+    /// flattened outer chord cannot cross a retained hole arc).
+    fn flatten_higher_order(&self, flatten_mm: f64, join_tol: f64) -> Region2;
+}
+
+/// Maximum trig-rounding gap accepted when closing an arc endpoint against an adjacent
+/// segment endpoint, scaled by `1 + max_coord + radius`.
+#[must_use]
+pub fn arc_closure_tol(a: Vec2, b: Vec2, radius: f64) -> f64 {
+    let scale = 1.0_f64
+        .max(a.x.abs())
+        .max(a.y.abs())
+        .max(b.x.abs())
+        .max(b.y.abs())
+        .max(radius);
+    32.0 * f64::EPSILON * scale
 }
 
 /// The chord error of the polylines a point is tested against.
@@ -1516,6 +1588,154 @@ impl Region2Geom for Region2 {
         self.loops()
             .flat_map(|l| &l.segs)
             .fold(Aabb2::EMPTY, |b, s| b.union(&s.bounds()))
+    }
+    fn flatten_higher_order(&self, flatten_mm: f64, join_tol: f64) -> Region2 {
+        let flatten_ring = |l: &Loop2| {
+            let mut points: Vec<Vec2> = l.polyline(flatten_mm).into_vec();
+            points.dedup();
+            if points.len() > 1 && points.first() == points.last() {
+                points.pop();
+            }
+            Loop2::polygon(&points)
+        };
+        let is_higher_order = |seg: &Seg2| !matches!(seg, Seg2::Line { .. } | Seg2::Arc { .. });
+        let keep_arcs_ring = |l: &Loop2, is_hole: bool| -> Loop2 {
+            if let Some((center, radius)) = l.full_circle(join_tol) {
+                let c = Loop2::circle(center, radius);
+                return if is_hole { c.reversed() } else { c };
+            }
+            let has_arc = l.segs.iter().any(|s| matches!(s, Seg2::Arc { .. }));
+            if !has_arc && !l.segs.iter().any(is_higher_order) {
+                return flatten_ring(l);
+            }
+            let mut out = Vec::with_capacity(l.segs.len());
+            for seg in &l.segs {
+                match *seg {
+                    Seg2::Line { a, b } => {
+                        if a != b {
+                            out.push(Seg2::Line { a, b });
+                        }
+                    }
+                    Seg2::Arc {
+                        center,
+                        radius,
+                        start,
+                        sweep,
+                    } => {
+                        if sweep.abs() < TAU {
+                            out.push(Seg2::Arc {
+                                center,
+                                radius,
+                                start,
+                                sweep,
+                            });
+                        } else {
+                            return flatten_ring(l);
+                        }
+                    }
+                    _ => {
+                        let pts = seg.polyline(flatten_mm);
+                        for w in pts.windows(2) {
+                            if let [a, b] = *w
+                                && a != b
+                            {
+                                out.push(Seg2::Line { a, b });
+                            }
+                        }
+                    }
+                }
+            }
+            let n = out.len();
+            if n < 2 {
+                return flatten_ring(l);
+            }
+            for i in 0..n {
+                let prev_i = if i == 0 { n - 1 } else { i - 1 };
+                let (Some(&prev_seg), Some(&cur_seg)) = (out.get(prev_i), out.get(i)) else {
+                    return flatten_ring(l);
+                };
+                match (prev_seg, cur_seg) {
+                    (Seg2::Line { a, b }, Seg2::Arc { .. }) => {
+                        let target = cur_seg.start();
+                        if b.dist(target) > join_tol || a == target {
+                            return flatten_ring(l);
+                        }
+                        if let Some(slot) = out.get_mut(prev_i) {
+                            *slot = Seg2::Line { a, b: target };
+                        }
+                    }
+                    (Seg2::Arc { .. }, Seg2::Line { a, b }) => {
+                        let target = prev_seg.end();
+                        if a.dist(target) > join_tol || target == b {
+                            return flatten_ring(l);
+                        }
+                        if let Some(slot) = out.get_mut(i) {
+                            *slot = Seg2::Line { a: target, b };
+                        }
+                    }
+                    (Seg2::Line { a, b }, Seg2::Line { a: next_a, .. }) => {
+                        if b != next_a {
+                            if b.dist(next_a) > join_tol || a == next_a {
+                                return flatten_ring(l);
+                            }
+                            if let Some(slot) = out.get_mut(prev_i) {
+                                *slot = Seg2::Line { a, b: next_a };
+                            }
+                        }
+                    }
+                    (Seg2::Arc { radius: r1, .. }, Seg2::Arc { radius: r2, .. }) => {
+                        let p0 = prev_seg.end();
+                        let p1 = cur_seg.start();
+                        if p0.dist(p1) > arc_closure_tol(p0, p1, r1.max(r2)) {
+                            return flatten_ring(l);
+                        }
+                    }
+                    _ => return flatten_ring(l),
+                }
+            }
+            Loop2 { segs: out }
+        };
+        let flattened_outer_boxes: Vec<Aabb2> = self
+            .outer
+            .segs
+            .iter()
+            .filter(|seg| is_higher_order(seg))
+            .map(|seg| {
+                let b = seg.bounds();
+                Aabb2 {
+                    min: Vec2::new(b.min.x - flatten_mm, b.min.y - flatten_mm),
+                    max: Vec2::new(b.max.x + flatten_mm, b.max.y + flatten_mm),
+                }
+            })
+            .collect();
+        let hole = |l: &Loop2| {
+            if let Some((center, radius)) = l.full_circle(join_tol) {
+                let hb = Aabb2 {
+                    min: Vec2::new(center.x - radius, center.y - radius),
+                    max: Vec2::new(center.x + radius, center.y + radius),
+                };
+                if !flattened_outer_boxes.iter().any(|cb| cb.meets(&hb)) {
+                    return Loop2::circle(center, radius).reversed();
+                }
+                return flatten_ring(l);
+            }
+            if !flattened_outer_boxes.is_empty()
+                && l.segs.iter().any(|s| matches!(s, Seg2::Arc { .. }))
+            {
+                let hb = l
+                    .segs
+                    .iter()
+                    .fold(Aabb2::EMPTY, |b, s| b.union(&s.bounds()));
+                if flattened_outer_boxes.iter().any(|cb| cb.meets(&hb)) {
+                    return flatten_ring(l);
+                }
+            }
+            keep_arcs_ring(l, true)
+        };
+        Region2 {
+            outer: keep_arcs_ring(&self.outer, false),
+            holes: self.holes.iter().map(hole).collect(),
+        }
     }
 }
 

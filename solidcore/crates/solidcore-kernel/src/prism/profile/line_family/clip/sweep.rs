@@ -12,7 +12,7 @@ use std::cmp::Ordering;
 use super::arc::{self, ArcEdge};
 use super::circle::{self, Circle};
 use super::{
-    in_box, intersect, orient, point_strictly_inside_loop, push, Bound, Budget, Invalid, LineEdge,
+    in_box, intersect, orient, point_strictly_inside_prims, push, Bound, Budget, Invalid, LineEdge,
     Result, Vec2, UNCERTAIN,
 };
 
@@ -1093,7 +1093,7 @@ fn validate_circles(
 }
 
 #[derive(Clone, Copy)]
-enum MixedPrim {
+pub(super) enum MixedPrim {
     Line(usize),
     Arc(usize),
     Circle(usize),
@@ -1109,9 +1109,79 @@ struct MixedBox {
     y_hi: f64,
 }
 
+#[derive(Clone, Copy)]
+struct HoleBox {
+    loop_idx: usize,
+    x_lo: f64,
+    x_hi: f64,
+    y_lo: f64,
+    y_hi: f64,
+}
+
+/// Compact CSR index mapping each `loop_idx` in `0..loop_count` to its exact slice of
+/// primitives, so point-in-loop tests never scan unrelated loops.
+struct LoopPrims {
+    offsets: Vec<usize>,
+    prims: Vec<MixedPrim>,
+}
+
+impl LoopPrims {
+    fn build(boxes: &[MixedBox], loop_count: usize, budget: &mut Budget) -> Result<Self> {
+        let mut counts = Vec::new();
+        counts
+            .try_reserve_exact(loop_count)
+            .map_err(|_| Invalid("clipping allocation failed"))?;
+        counts.resize(loop_count, 0usize);
+        for b in boxes {
+            budget.work(1)?;
+            let slot = counts.get_mut(b.loop_idx).ok_or(UNCERTAIN)?;
+            *slot = slot.checked_add(1).ok_or(UNCERTAIN)?;
+        }
+        let mut offsets = Vec::new();
+        offsets
+            .try_reserve_exact(loop_count.checked_add(1).ok_or(UNCERTAIN)?)
+            .map_err(|_| Invalid("clipping allocation failed"))?;
+        let mut total = 0usize;
+        offsets.push(0);
+        for &c in &counts {
+            budget.work(1)?;
+            total = total.checked_add(c).ok_or(UNCERTAIN)?;
+            offsets.push(total);
+        }
+        let mut cursor = Vec::new();
+        cursor
+            .try_reserve_exact(loop_count)
+            .map_err(|_| Invalid("clipping allocation failed"))?;
+        for i in 0..loop_count {
+            cursor.push(*offsets.get(i).ok_or(UNCERTAIN)?);
+        }
+        let mut prims = Vec::new();
+        prims
+            .try_reserve_exact(total)
+            .map_err(|_| Invalid("clipping allocation failed"))?;
+        prims.resize(total, MixedPrim::Line(0));
+        for b in boxes {
+            budget.work(1)?;
+            let pos = cursor.get_mut(b.loop_idx).ok_or(UNCERTAIN)?;
+            *prims.get_mut(*pos).ok_or(UNCERTAIN)? = b.prim;
+            *pos = pos.checked_add(1).ok_or(UNCERTAIN)?;
+        }
+        Ok(Self { offsets, prims })
+    }
+
+    fn of(&self, loop_idx: usize) -> Result<&[MixedPrim]> {
+        let start = *self.offsets.get(loop_idx).ok_or(UNCERTAIN)?;
+        let end = *self
+            .offsets
+            .get(loop_idx.checked_add(1).ok_or(UNCERTAIN)?)
+            .ok_or(UNCERTAIN)?;
+        self.prims.get(start..end).ok_or(UNCERTAIN)
+    }
+}
+
 /// Validates a mixed region containing straight edges, minor circular arcs, and/or
-/// full circles via certified-AABB sweep-and-prune and exact horizontal ray-cast
-/// hole containment.
+/// full circles via budgeted certified-AABB sweep-and-prune and swept exact horizontal
+/// ray-cast hole containment.
 pub(super) fn validate_mixed_loops(
     lines: &[LineEdge],
     arcs: &[ArcEdge],
@@ -1121,23 +1191,48 @@ pub(super) fn validate_mixed_loops(
 ) -> Result<()> {
     let loop_count = loop_reps.len();
     let mut boxes = Vec::new();
-    let mut loop_boxes = vec![
+    let mut loop_boxes = Vec::new();
+    loop_boxes
+        .try_reserve_exact(loop_count)
+        .map_err(|_| Invalid("clipping allocation failed"))?;
+    loop_boxes.resize(
+        loop_count,
         [
             f64::INFINITY,
             f64::NEG_INFINITY,
             f64::INFINITY,
-            f64::NEG_INFINITY
-        ];
-        loop_count
-    ];
+            f64::NEG_INFINITY,
+        ],
+    );
 
-    let mut expand_loop = |loop_idx: usize, b: [f64; 4]| -> Result<()> {
+    let mut min_mx = f64::INFINITY;
+    let mut max_mx = f64::NEG_INFINITY;
+    let mut min_my = f64::INFINITY;
+    let mut max_my = f64::NEG_INFINITY;
+
+    let mut record_box = |prim: MixedPrim, loop_idx: usize, b: [f64; 4]| -> Result<()> {
         let lb = loop_boxes.get_mut(loop_idx).ok_or(UNCERTAIN)?;
         lb[0] = lb[0].min(b[0]);
         lb[1] = lb[1].max(b[1]);
         lb[2] = lb[2].min(b[2]);
         lb[3] = lb[3].max(b[3]);
-        Ok(())
+        let mx = 0.5 * (b[0] + b[1]);
+        let my = 0.5 * (b[2] + b[3]);
+        min_mx = min_mx.min(mx);
+        max_mx = max_mx.max(mx);
+        min_my = min_my.min(my);
+        max_my = max_my.max(my);
+        push(
+            &mut boxes,
+            MixedBox {
+                prim,
+                loop_idx,
+                x_lo: b[0],
+                x_hi: b[1],
+                y_lo: b[2],
+                y_hi: b[3],
+            },
+        )
     };
 
     for (idx, line) in lines.iter().enumerate() {
@@ -1148,33 +1243,11 @@ pub(super) fn validate_mixed_loops(
             line.a.y.min(line.b.y),
             line.a.y.max(line.b.y),
         ];
-        expand_loop(line.loop_idx, b)?;
-        push(
-            &mut boxes,
-            MixedBox {
-                prim: MixedPrim::Line(idx),
-                loop_idx: line.loop_idx,
-                x_lo: b[0],
-                x_hi: b[1],
-                y_lo: b[2],
-                y_hi: b[3],
-            },
-        )?;
+        record_box(MixedPrim::Line(idx), line.loop_idx, b)?;
     }
     for (idx, a) in arcs.iter().enumerate() {
         let b = a.xy_bounds(budget)?;
-        expand_loop(a.loop_idx, b)?;
-        push(
-            &mut boxes,
-            MixedBox {
-                prim: MixedPrim::Arc(idx),
-                loop_idx: a.loop_idx,
-                x_lo: b[0],
-                x_hi: b[1],
-                y_lo: b[2],
-                y_hi: b[3],
-            },
-        )?;
+        record_box(MixedPrim::Arc(idx), a.loop_idx, b)?;
     }
     for (idx, &(loop_idx, c)) in circles.iter().enumerate() {
         budget.work(1)?;
@@ -1182,76 +1255,235 @@ pub(super) fn validate_mixed_loops(
         let cy = Bound::point(c.center.y)?;
         let r = Bound::point(c.radius)?;
         let b = [cx.sub(r)?.lo, cx.add(r)?.hi, cy.sub(r)?.lo, cy.add(r)?.hi];
-        expand_loop(loop_idx, b)?;
-        push(
-            &mut boxes,
-            MixedBox {
-                prim: MixedPrim::Circle(idx),
-                loop_idx,
-                x_lo: b[0],
-                x_hi: b[1],
-                y_lo: b[2],
-                y_hi: b[3],
-            },
-        )?;
+        record_box(MixedPrim::Circle(idx), loop_idx, b)?;
     }
 
-    // 1. Sweep-and-prune over all primitive AABBs to prove simplicity and pairwise disjointness.
+    let loop_prims = LoopPrims::build(&boxes, loop_count, budget)?;
+
+    // 1. Sweep-and-prune over all primitive AABBs along the wider spread axis to prove
+    // simplicity and pairwise disjointness. Every candidate pair inspected is budgeted.
+    let sweep_y = (max_my - min_my) > (max_mx - min_mx);
     merge_sort(&mut boxes, budget, |a, b| {
-        let ord = a.x_lo.partial_cmp(&b.x_lo).ok_or(UNCERTAIN)?;
+        let (a_lo, b_lo) = if sweep_y {
+            (a.y_lo, b.y_lo)
+        } else {
+            (a.x_lo, b.x_lo)
+        };
+        let ord = a_lo.partial_cmp(&b_lo).ok_or(UNCERTAIN)?;
         Ok(ord.then_with(|| a.loop_idx.cmp(&b.loop_idx)).is_lt())
     })?;
     for i in 0..boxes.len() {
         let bi = *boxes.get(i).ok_or(UNCERTAIN)?;
+        let i_hi = if sweep_y { bi.y_hi } else { bi.x_hi };
         for j in (i + 1)..boxes.len() {
             let bj = *boxes.get(j).ok_or(UNCERTAIN)?;
-            if bj.x_lo > bi.x_hi {
+            let j_lo = if sweep_y { bj.y_lo } else { bj.x_lo };
+            if j_lo > i_hi {
                 break;
             }
-            if bj.y_lo > bi.y_hi || bj.y_hi < bi.y_lo {
-                continue;
-            }
             budget.work(1)?;
-            check_mixed_pair(bi.prim, bj.prim, lines, arcs, circles, budget)?;
+            let ortho_overlap = if sweep_y {
+                bj.x_lo <= bi.x_hi && bj.x_hi >= bi.x_lo
+            } else {
+                bj.y_lo <= bi.y_hi && bj.y_hi >= bi.y_lo
+            };
+            if ortho_overlap {
+                check_mixed_pair(bi.prim, bj.prim, lines, arcs, circles, budget)?;
+            }
         }
     }
 
-    // 2. Hole containment and non-nesting via exact horizontal ray-cast.
+    // 2. Hole containment in the outer boundary and outer non-nesting inside holes.
     if loop_count > 1 {
-        let outer_box = *loop_boxes.first().ok_or(UNCERTAIN)?;
+        let outer_prims = loop_prims.of(0)?;
+        if let [MixedPrim::Circle(ci)] = *outer_prims {
+            let &(_, outer_circle) = circles.get(ci).ok_or(UNCERTAIN)?;
+            for h in 1..loop_count {
+                budget.work(1)?;
+                let rep = *loop_reps.get(h).ok_or(UNCERTAIN)?;
+                if !circle::point_strictly_inside(rep, outer_circle, budget)? {
+                    return Err(Invalid("hole is not strictly inside outer boundary"));
+                }
+            }
+        } else {
+            // Sweep hole representative points in Y against Y-sorted outer primitive boxes
+            // so each hole ray-cast only inspects outer primitives straddling `rep.y`.
+            let mut outer_boxes = Vec::new();
+            for &b in &boxes {
+                if b.loop_idx == 0 {
+                    budget.work(1)?;
+                    push(&mut outer_boxes, b)?;
+                }
+            }
+            merge_sort(&mut outer_boxes, budget, |a, b| {
+                let ord = a.y_lo.partial_cmp(&b.y_lo).ok_or(UNCERTAIN)?;
+                Ok(ord.is_lt())
+            })?;
+            let mut hole_y_queries = Vec::new();
+            for h in 1..loop_count {
+                budget.work(1)?;
+                let rep = *loop_reps.get(h).ok_or(UNCERTAIN)?;
+                push(&mut hole_y_queries, (h, rep))?;
+            }
+            merge_sort(&mut hole_y_queries, budget, |a, b| {
+                let ord = a.1.y.partial_cmp(&b.1.y).ok_or(UNCERTAIN)?;
+                Ok(ord.then_with(|| a.0.cmp(&b.0)).is_lt())
+            })?;
+            let mut active_outer: Vec<usize> = Vec::new();
+            let mut active_prims: Vec<MixedPrim> = Vec::new();
+            let mut next_outer = 0usize;
+            for &(_, rep) in &hole_y_queries {
+                while let Some(&ob) = outer_boxes.get(next_outer) {
+                    if ob.y_lo > rep.y {
+                        break;
+                    }
+                    budget.work(1)?;
+                    push(&mut active_outer, next_outer)?;
+                    next_outer = next_outer.checked_add(1).ok_or(UNCERTAIN)?;
+                }
+                active_prims.clear();
+                let mut write = 0usize;
+                for read in 0..active_outer.len() {
+                    budget.work(1)?;
+                    let ob_idx = *active_outer.get(read).ok_or(UNCERTAIN)?;
+                    let ob = *outer_boxes.get(ob_idx).ok_or(UNCERTAIN)?;
+                    if ob.y_hi < rep.y {
+                        continue;
+                    }
+                    *active_outer.get_mut(write).ok_or(UNCERTAIN)? = ob_idx;
+                    write += 1;
+                    push(&mut active_prims, ob.prim)?;
+                }
+                active_outer.truncate(write);
+                if !point_strictly_inside_prims(rep, &active_prims, lines, arcs, circles, budget)? {
+                    return Err(Invalid("hole is not strictly inside outer boundary"));
+                }
+            }
+        }
+
+        // Ensure the outer loop is not nested inside any hole.
         let outer_rep = *loop_reps.first().ok_or(UNCERTAIN)?;
         for h in 1..loop_count {
-            let rep = *loop_reps.get(h).ok_or(UNCERTAIN)?;
-            if rep.x < outer_box[0]
-                || rep.x > outer_box[1]
-                || rep.y < outer_box[2]
-                || rep.y > outer_box[3]
-                || !point_strictly_inside_loop(rep, 0, lines, arcs, circles, budget)?
-            {
-                return Err(Invalid("hole is not strictly inside outer boundary"));
-            }
+            budget.work(1)?;
             let h_box = *loop_boxes.get(h).ok_or(UNCERTAIN)?;
             if outer_rep.x >= h_box[0]
                 && outer_rep.x <= h_box[1]
                 && outer_rep.y >= h_box[2]
                 && outer_rep.y <= h_box[3]
-                && point_strictly_inside_loop(outer_rep, h, lines, arcs, circles, budget)?
+                && point_strictly_inside_prims(
+                    outer_rep,
+                    loop_prims.of(h)?,
+                    lines,
+                    arcs,
+                    circles,
+                    budget,
+                )?
             {
                 return Err(Invalid("hole is not strictly inside outer boundary"));
             }
-            for other in 1..loop_count {
-                if other == h {
-                    continue;
+        }
+
+        // 3. Ensure no hole is nested inside another hole via sweep-and-prune along the
+        // wider hole-center spread axis.
+        if loop_count > 2 {
+            let mut hole_boxes = Vec::new();
+            let mut hole_queries = Vec::new();
+            let mut h_min_x = f64::INFINITY;
+            let mut h_max_x = f64::NEG_INFINITY;
+            let mut h_min_y = f64::INFINITY;
+            let mut h_max_y = f64::NEG_INFINITY;
+            for h in 1..loop_count {
+                budget.work(1)?;
+                let lb = *loop_boxes.get(h).ok_or(UNCERTAIN)?;
+                let mx = 0.5 * (lb[0] + lb[1]);
+                let my = 0.5 * (lb[2] + lb[3]);
+                h_min_x = h_min_x.min(mx);
+                h_max_x = h_max_x.max(mx);
+                h_min_y = h_min_y.min(my);
+                h_max_y = h_max_y.max(my);
+                push(
+                    &mut hole_boxes,
+                    HoleBox {
+                        loop_idx: h,
+                        x_lo: lb[0],
+                        x_hi: lb[1],
+                        y_lo: lb[2],
+                        y_hi: lb[3],
+                    },
+                )?;
+                let rep = *loop_reps.get(h).ok_or(UNCERTAIN)?;
+                push(&mut hole_queries, (h, rep))?;
+            }
+            let hole_sweep_y = (h_max_y - h_min_y) > (h_max_x - h_min_x);
+            merge_sort(&mut hole_boxes, budget, |a, b| {
+                let (a_lo, b_lo) = if hole_sweep_y {
+                    (a.y_lo, b.y_lo)
+                } else {
+                    (a.x_lo, b.x_lo)
+                };
+                let ord = a_lo.partial_cmp(&b_lo).ok_or(UNCERTAIN)?;
+                Ok(ord.then_with(|| a.loop_idx.cmp(&b.loop_idx)).is_lt())
+            })?;
+            merge_sort(&mut hole_queries, budget, |a, b| {
+                let (a_c, b_c) = if hole_sweep_y {
+                    (a.1.y, b.1.y)
+                } else {
+                    (a.1.x, b.1.x)
+                };
+                let ord = a_c.partial_cmp(&b_c).ok_or(UNCERTAIN)?;
+                Ok(ord.then_with(|| a.0.cmp(&b.0)).is_lt())
+            })?;
+            let mut active_holes: Vec<usize> = Vec::new();
+            let mut next_hole = 0usize;
+            for &(h, rep) in &hole_queries {
+                let (q_primary, q_ortho) = if hole_sweep_y {
+                    (rep.y, rep.x)
+                } else {
+                    (rep.x, rep.y)
+                };
+                while let Some(&hb) = hole_boxes.get(next_hole) {
+                    let hb_lo = if hole_sweep_y { hb.y_lo } else { hb.x_lo };
+                    if hb_lo > q_primary {
+                        break;
+                    }
+                    budget.work(1)?;
+                    push(&mut active_holes, next_hole)?;
+                    next_hole = next_hole.checked_add(1).ok_or(UNCERTAIN)?;
                 }
-                let ob = *loop_boxes.get(other).ok_or(UNCERTAIN)?;
-                if rep.x >= ob[0]
-                    && rep.x <= ob[1]
-                    && rep.y >= ob[2]
-                    && rep.y <= ob[3]
-                    && point_strictly_inside_loop(rep, other, lines, arcs, circles, budget)?
-                {
-                    return Err(Invalid("holes must not overlap or nest"));
+                let mut write = 0usize;
+                for read in 0..active_holes.len() {
+                    budget.work(1)?;
+                    let hb_idx = *active_holes.get(read).ok_or(UNCERTAIN)?;
+                    let hb = *hole_boxes.get(hb_idx).ok_or(UNCERTAIN)?;
+                    let hb_hi = if hole_sweep_y { hb.y_hi } else { hb.x_hi };
+                    if hb_hi < q_primary {
+                        continue;
+                    }
+                    *active_holes.get_mut(write).ok_or(UNCERTAIN)? = hb_idx;
+                    write += 1;
+                    if hb.loop_idx == h {
+                        continue;
+                    }
+                    let (hb_ortho_lo, hb_ortho_hi) = if hole_sweep_y {
+                        (hb.x_lo, hb.x_hi)
+                    } else {
+                        (hb.y_lo, hb.y_hi)
+                    };
+                    if q_ortho >= hb_ortho_lo
+                        && q_ortho <= hb_ortho_hi
+                        && point_strictly_inside_prims(
+                            rep,
+                            loop_prims.of(hb.loop_idx)?,
+                            lines,
+                            arcs,
+                            circles,
+                            budget,
+                        )?
+                    {
+                        return Err(Invalid("holes must not overlap or nest"));
+                    }
                 }
+                active_holes.truncate(write);
             }
         }
     }

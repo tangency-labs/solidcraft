@@ -740,7 +740,7 @@ impl PreparedRegion {
                 lines,
                 arcs,
                 circles,
-            } => return clip_mixed_line(lines, arcs, circles, None, line, budget),
+            } => return clip_mixed_line(lines, arcs, circles, line, budget),
         };
         let mut events = Vec::new();
         let mut base = 0usize;
@@ -1005,21 +1005,17 @@ fn emit_projected_line_events(
     Ok(())
 }
 
-/// Clips `line` against all primitives of a mixed region (or only those in `only_loop`
-/// when `Some(loop_idx)` is supplied for exact point-in-loop testing).
+/// Clips `line` against all primitives of a mixed region (test helper).
+#[cfg(test)]
 fn clip_mixed_line(
     lines: &[LineEdge],
     arcs: &[arc::ArcEdge],
     circles: &[(usize, circle::Circle)],
-    only_loop: Option<usize>,
     line: &Line<'_>,
     budget: &mut Budget,
 ) -> Result<ClippedLine> {
     let mut events = Vec::new();
     for l in lines {
-        if only_loop.is_some_and(|target| l.loop_idx != target) {
-            continue;
-        }
         budget.work(1)?;
         let (a_t, a_h) = line.frame.project(l.a)?;
         let (b_t, b_h) = line.frame.project(l.b)?;
@@ -1038,18 +1034,12 @@ fn clip_mixed_line(
         )?;
     }
     for a in arcs {
-        if only_loop.is_some_and(|target| a.loop_idx != target) {
-            continue;
-        }
         budget.work(1)?;
         let (a_t, a_h) = line.frame.project(a.a)?;
         let (b_t, b_h) = line.frame.project(a.b)?;
         a.events(line, a_t, b_t, a_h, b_h, true, &mut events, budget)?;
     }
-    for (ci, &(loop_idx, c)) in circles.iter().enumerate() {
-        if only_loop.is_some_and(|target| loop_idx != target) {
-            continue;
-        }
+    for (ci, &(_, c)) in circles.iter().enumerate() {
         c.events_with_site(
             line,
             ci,
@@ -1062,19 +1052,68 @@ fn clip_mixed_line(
     sweep(events, line.frame.tangent, budget)
 }
 
-/// Exact horizontal ray-cast test for whether `pt` lies strictly inside `target_loop`
-/// of a validated mixed region, reusing the exact line+arc+circle clipping engine.
-fn point_strictly_inside_loop(
+/// Exact horizontal ray-cast test for whether `pt` lies strictly inside the loop
+/// represented by `prims` (the subset of a single loop's primitives whose Y intervals
+/// straddle `pt.y`), reusing the exact line+arc+circle clipping engine.
+fn point_strictly_inside_prims(
     pt: Vec2,
-    target_loop: usize,
+    prims: &[sweep::MixedPrim],
     lines: &[LineEdge],
     arcs: &[arc::ArcEdge],
     circles: &[(usize, circle::Circle)],
     budget: &mut Budget,
 ) -> Result<bool> {
+    if let [sweep::MixedPrim::Circle(ci)] = *prims {
+        let &(_, c) = circles.get(ci).ok_or(UNCERTAIN)?;
+        return circle::point_strictly_inside(pt, c, budget);
+    }
+    if prims.is_empty() {
+        return Ok(false);
+    }
     let frame = Frame::new(pt, Vec2::new(1.0, 0.0))?;
     let line = Line::new(&frame, Exact::sum(&[0.0])?)?;
-    let clipped = clip_mixed_line(lines, arcs, circles, Some(target_loop), &line, budget)?;
+    let mut events = Vec::new();
+    for &prim in prims {
+        budget.work(1)?;
+        match prim {
+            sweep::MixedPrim::Line(i) => {
+                let l = *lines.get(i).ok_or(UNCERTAIN)?;
+                let (a_t, a_h) = line.frame.project(l.a)?;
+                let (b_t, b_h) = line.frame.project(l.b)?;
+                emit_projected_line_events(
+                    l.a,
+                    l.b,
+                    a_t,
+                    b_t,
+                    a_h,
+                    b_h,
+                    l.a_key,
+                    l.b_key,
+                    &line,
+                    &mut events,
+                    budget,
+                )?;
+            }
+            sweep::MixedPrim::Arc(i) => {
+                let a = *arcs.get(i).ok_or(UNCERTAIN)?;
+                let (a_t, a_h) = line.frame.project(a.a)?;
+                let (b_t, b_h) = line.frame.project(a.b)?;
+                a.events(&line, a_t, b_t, a_h, b_h, true, &mut events, budget)?;
+            }
+            sweep::MixedPrim::Circle(ci) => {
+                let &(_, c) = circles.get(ci).ok_or(UNCERTAIN)?;
+                c.events_with_site(
+                    &line,
+                    ci,
+                    Site::Enclosed,
+                    Site::Enclosed,
+                    &mut events,
+                    budget,
+                )?;
+            }
+        }
+    }
+    let clipped = sweep(events, line.frame.tangent, budget)?;
     for &(start, end) in &clipped.ends {
         budget.work(1)?;
         if start.hi < 0.0 && 0.0 < end.lo {

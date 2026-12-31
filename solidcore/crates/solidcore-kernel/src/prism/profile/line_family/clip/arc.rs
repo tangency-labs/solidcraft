@@ -15,15 +15,13 @@ use super::{
 use crate::prism::profile::line_family::support::HatchVec;
 
 /// Maximum trig-rounding gap accepted when closing an arc endpoint against an
-/// adjacent segment endpoint, scaled by `1 + max_coord`.
+/// adjacent segment endpoint, delegated to `cad_geom::profile::arc_closure_tol`.
 pub(super) fn arc_closure_tol(a: Vec2, b: Vec2, radius: f64) -> f64 {
-    let scale = 1.0_f64
-        .max(a.x.abs())
-        .max(a.y.abs())
-        .max(b.x.abs())
-        .max(b.y.abs())
-        .max(radius);
-    32.0 * f64::EPSILON * scale
+    cad_geom::profile::arc_closure_tol(
+        cad_values::Vec2::new(a.x, a.y),
+        cad_values::Vec2::new(b.x, b.y),
+        radius,
+    )
 }
 
 /// One minor circular arc (`0 < |sweep| <= PI`) between exact shared loop vertices `a` and `b`.
