@@ -282,7 +282,9 @@ pub static COMMANDS: &[CommandSpec] = &[
          pick_names?: {edge_names?, edge_refs?, face_names?} (the names the feature follows its picked edges and faces by, \
          as the design file stores them and timeline.export_script writes them; left out when it stores none), \
          inputs: [{label, param, expression, unit}] (named inputs parameters.change can also set), error, warning, \
-         report? (what the last build counted, for features that keep it: Living Hinge's slots to band_width_mm); \
+         report? (what the last build counted, for features that keep it: Living Hinge's slots to band_width_mm), \
+         created_bodies?, changed_bodies?, removed_bodies? (the bodies the feature made, changed and removed, from the model just before and \
+         just after it; left out when the feature is rolled back, suppressed or fails); \
          or features: \"all\" (every feature, in timeline order) or [ids] (up to 10000; ids only, not names), without feature and group \
          → document_id, revision (both as document.revision gives them, read in the same call), features: [what feature gives for each, plus component: \
          its component's id, 0 for the root], missing: [the ids that name no feature]",
@@ -2746,6 +2748,16 @@ fn feature_info(s: &Session, f: &Feature, rolled_back: bool) -> Result<FeatureIn
         })
         .collect();
     let r = s.model.result(f.id);
+    // What the feature did to the bodies, from the model just before it and just after it. A
+    // feature that built nothing (rolled back, suppressed, failed) gives none. The bodies are
+    // compared by content: on a reopened design the two states can come from different builds.
+    let changes = r
+        .filter(|r| !rolled_back && !f.suppressed && !r.skipped && r.error.is_none())
+        .map(|r| Session::body_changes_read(f.id, &s.model.state_before(f.id), &r.state));
+    let (created_bodies, changed_bodies, removed_bodies) = match changes {
+        Some(c) => (Some(c.created), Some(c.changed), Some(c.removed)),
+        None => (None, None, None),
+    };
     // A hole that follows parameters or a sketch point is drilled where they put it now; its
     // stored `position` is the point it was made at.
     let position_now = s.doc.hole_position_now(&s.model.state(), f).map(|p| [p.x, p.y, p.z]);
@@ -2767,6 +2779,9 @@ fn feature_info(s: &Session, f: &Feature, rolled_back: bool) -> Result<FeatureIn
         warning: r.and_then(|r| r.warning.clone()),
         note: r.and_then(|r| r.info_note(&s.doc)),
         report: feature_report(s, &f.kind, f.id),
+        created_bodies,
+        changed_bodies,
+        removed_bodies,
     })
 }
 
