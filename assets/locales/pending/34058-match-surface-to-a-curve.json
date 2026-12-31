@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.match_edges_or_curves": "Pick either edges of the target or sketch curves, not both.",
+    "ui.match_target_edges_tip": "Edges of the target the surface's side moves to, or sketch curves that meet end to end.\nWith curves, leave Target empty to only meet them, or pick the surface they lie on to run on from it smoothly."
+  },
+  "ar": {
+    "ui.match_edges_or_curves": "اختر إما حواف الهدف أو منحنيات الرسم، وليس كليهما.",
+    "ui.match_target_edges_tip": "حواف الهدف التي ينتقل إليها جانب السطح، أو منحنيات رسم متصلة طرفًا بطرف.\nمع المنحنيات، اترك «الهدف» فارغًا لملامستها فقط، أو اختر السطح الذي تقع عليه ليتابعه السطح بسلاسة."
+  },
+  "de": {
+    "ui.match_edges_or_curves": "Entweder Kanten des Ziels oder Skizzenkurven wählen, nicht beides.",
+    "ui.match_target_edges_tip": "Kanten des Ziels, zu denen die Seite der Fläche wandert, oder Skizzenkurven, die aneinander anschließen.\nBei Kurven: Ziel leer lassen, um sie nur zu treffen, oder die Fläche wählen, auf der sie liegen, um glatt an sie anzuschließen."
+  },
+  "he": {
+    "ui.match_edges_or_curves": "בחרו מקצועות של היעד או עקומות סקיצה, לא את שניהם.",
+    "ui.match_target_edges_tip": "מקצועות היעד שאליהם עוברת צלע המשטח, או עקומות סקיצה הנפגשות קצה אל קצה.\nעם עקומות, השאירו את היעד ריק כדי רק לפגוש אותן, או בחרו את המשטח שעליו הן מונחות כדי להמשיך ממנו בצורה חלקה."
+  },
+  "ja": {
+    "ui.match_edges_or_curves": "ターゲットのエッジかスケッチ曲線のどちらか一方を選択してください。",
+    "ui.match_target_edges_tip": "サーフェスの辺を移す先となるターゲットのエッジ、または端どうしがつながるスケッチ曲線です。\n曲線の場合、ターゲットを空にすると曲線に合わせるだけになり、曲線が載っているサーフェスを選ぶとそこから滑らかに続きます。"
+  },
+  "ko": {
+    "ui.match_edges_or_curves": "대상 모서리와 스케치 곡선 중 하나만 선택하세요.",
+    "ui.match_target_edges_tip": "곡면의 변이 옮겨 갈 대상 모서리 또는 끝과 끝이 이어지는 스케치 곡선입니다.\n곡선을 선택한 경우 대상을 비워 두면 곡선에 닿기만 하고, 곡선이 놓인 곡면을 선택하면 그 곡면에서 매끄럽게 이어집니다."
+  },
+  "vi": {
+    "ui.match_edges_or_curves": "Chọn các cạnh của đích hoặc các đường cong phác thảo, không chọn cả hai.",
+    "ui.match_target_edges_tip": "Các cạnh của đích mà cạnh bên của bề mặt chuyển tới, hoặc các đường cong phác thảo nối tiếp nhau.\nVới đường cong, để trống Đích để chỉ chạm vào chúng, hoặc chọn bề mặt chứa chúng để nối tiếp trơn tru từ bề mặt đó."
+  },
+  "zh": {
+    "ui.match_edges_or_curves": "请选择目标的边或草图曲线，不能同时选择两者。",
+    "ui.match_target_edges_tip": "曲面的一侧要移到的目标边，或首尾相接的草图曲线。\n使用曲线时，目标留空则只与曲线相接；选择曲线所在的曲面，则与该曲面平滑相接。"
+  }
+}

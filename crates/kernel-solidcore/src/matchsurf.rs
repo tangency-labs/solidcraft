@@ -32,7 +32,10 @@
 //! them ([`crate::match_sheet`], #36287). A match saved before that asks for the rebuilt face alone,
 //! as it was made (`keep_others` of [`match_surface_with_warning`]).
 
+use cad_geom::axis_geom::{direction_square_to, normal_holding, sine_between};
 use cad_geom::det::DetMath;
+use cad_geom::facing::opposed;
+use cad_geom::values::UnitVec3;
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::eval_surface::{ExactSurface, faces_oppose};
 use solidcore_record::Vec3;
@@ -45,6 +48,9 @@ use crate::bridge::{self, Continuity, Frame};
 use crate::history::{Change, EdgeProv, History};
 use crate::surfaces::Chain;
 use crate::{KernelError, Result};
+
+/// How a face matched to a curve on its own leaves that curve, over this kernel's body.
+pub type CurveMeets<'a> = solidcraft_kernel_api::op_values::CurveMeets<'a, Body>;
 
 /// Stations a match reads along the seam and along the boundary it keeps.
 const STATIONS: usize = 33;
@@ -122,23 +128,8 @@ pub fn match_surface_with_warning(
     let original = Patch::of(record, face)?;
     let chain = bridge::chain(target, target_pick)?;
     let line = chain_polyline(target_record, &chain)?;
-    let near = nearest_side(&original, &line)?;
-    let far = near.opposite();
-    let tol = body.size() * 1e-6 + 1e-9;
-    // The kept side's own edges, and the runs of the outer loop the match carries (#34302):
-    // read before anything is built, since they say which way the kept side is read. A run main
-    // carried (a notch in a lateral side, #34649) is kept or refused as there, with one
-    // exception: beside a cut that reads the kept side whole, its side is rebuilt from the kept
-    // side's corner, not from the cut's end as main rebuilt it, so a notch main refused for that
-    // is kept. The other runs are kept where they can be, and otherwise named in the warning of
-    // main's own result.
-    let far_pool = outer_side_pool(record, face, &original, far, tol)?;
-    let runs = side_trims(record, face, &original, near, &far_pool, tol);
-    let fresh = runs.carried.iter().any(|r| r.kind != Kind::Lateral);
-    // Main's kept side, its edges chained: as main, a kept side whose edges break is refused
-    // here unless a carried run reads it whole.
-    let far_edges = if fresh { None } else { Some(side_edges(record, face, &original, far, tol)?) };
-    let (mid_near, mid_far) = (chain_mid(&line)?, original.at(far, 0.5)?);
+    let sides = Sides::read(body, face, &original, &line)?;
+    let (mid_near, mid_far) = (sides.mid_near, sides.mid_far);
     // Which face of the target the match continues from, and how much of the requested order the
     // target itself holds along that chain, for a match that leaves the chain's middle towards a
     // point.
@@ -157,7 +148,7 @@ pub fn match_surface_with_warning(
     // one face of the target holds that direction, the kept side's middle decides, as it did for
     // every rim.
     let found = if bridge::chain_closes(target, &chain) {
-        let nearest_kept = match body.closest_to_point(&[], &far_pool, mid_near.into()) {
+        let nearest_kept = match body.closest_to_point(&[], &sides.far_pool, mid_near.into()) {
             Err(e) if stops(&e) => return Err(e),
             found => found.ok().flatten().map_or(mid_far, |c| c.to.into()),
         };
@@ -196,71 +187,378 @@ pub fn match_surface_with_warning(
     // The seam, whose stations read what the target does there along the direction the match
     // leaves in.
     let seam = Seam {
-        near: (target, target_face, &chain),
-        hold: if keep_others { crate::match_sheet::kept_side_shared(record, face, &far_pool) } else { None },
+        near: Near::Chain(target, target_face, &chain),
+        hold: if keep_others { crate::match_sheet::kept_side_shared(record, face, &sides.far_pool) } else { None },
         leave,
         order,
         original: &original,
         mid: mid_near,
         opposes: &opposes,
     };
-    let at = Kept { body, face, original: &original, far, tol, far_pool: &far_pool, mid_far };
-    // Every carried run kept; where one main did not carry cannot be (a stop aside), main's own
-    // result, its loss named in the warning: the match is never refused where main built it.
-    let (sheet, warning) = if !fresh {
-        (at.carry(&seam, &runs, far_edges.as_ref())?, None)
-    } else {
-        match at.carry(&seam, &runs, None) {
-            Ok(sheet) => (sheet, None),
-            Err(e) if stops(&e) => return Err(e),
-            Err(e) => {
-                let lateral = Runs { carried: runs.carried.iter().filter(|r| r.kind == Kind::Lateral).cloned().collect(), kept_side_rebuilt: false };
-                (at.carry(&seam, &lateral, None)?, Some(format!("{} could not be kept: {}", lost(&runs.carried), reason(&e))))
-            }
-        }
-    };
+    let (sheet, warning) = sides.carry(body, face, &original, &seam)?;
     if keep_others && record.faces.len() > 1 {
-        // Whether the rebuilt face, which has the target's sense, faces against the one it takes
-        // the place of among the sheet's other faces, which are then turned to it: read at the
-        // middle of the kept side, where the two share their tangent plane.
-        let used = |r: &b::Brep, f: usize| Some((Patch::of(r, f).ok()?.surface, crate::surfaces::face_sides(r).get(f) != Some(&false)));
-        let oppose = |at: Vec3, a: (&b::Brep, usize), b: (&b::Brep, usize)| {
-            let (a, b) = (used(a.0, a.1)?, used(b.0, b.1)?);
-            faces_oppose(at, (&a.0, a.1), (&b.0, b.1))
-        };
-        let turn = oppose(mid_far, (sheet.record(), 0), (record, face)) == Some(true);
-        let (out, mut notes) = crate::match_sheet::put_back(body, target, face, &sheet, turn)?;
-        // The faces joined to the rebuilt one turn together, so one of them tells it, read at the
-        // middle of an edge it shares with it.
-        let o = out.record();
-        let origins = crate::match_sheet::origins(&out).unwrap_or_default();
-        let now = origins.iter().position(|f| *f == face);
-        let turned = now.and_then(|now| {
-            crate::surface_extend::neighbours(o, now).into_iter().find_map(|g| {
-                let e = o.edges.get(*crate::surface_extend::shared_edges(o, now, g).first()?)?;
-                let (at, _) = ExactCurve::read(e.parameters()).ok()?.at(e.interval, 0.5)?;
-                oppose(at, (o, g), (record, *origins.get(g)?))
-            })
-        });
-        if turned == Some(true) {
-            notes.push(crate::match_sheet::TURNED.into());
-        }
-        // The rebuilt face against the target as the target is used, at the middle of the seam: the
-        // sheet may have closed, and a closed shell's faces all face outwards, or the target may be
-        // used against its surface, whose own normal the rebuilt face takes without `turned_side`,
-        // as in 0.74.0.
-        if now.and_then(|now| oppose(mid_near, (o, now), (target_record, target_face))) == Some(true) {
-            notes.push(crate::match_sheet::AGAINST.into());
-        }
-        let said: Vec<String> = unsure.into_iter().chain(warning).chain(notes).collect();
-        return Ok((out, (!said.is_empty()).then(|| said.join("; "))));
+        let (out, notes) = among_others(body, Some((target, target_face)), face, &sheet, &sides)?;
+        return Ok((out, said(unsure, warning, notes)));
     }
-    let history = History {
-        operands: 2,
+    let history = rebuilt_history(&[body, target], face, &sheet);
+    Ok((sheet.with_history(history, &[body, target])?, warning))
+}
+
+/// All a match says of its result, in one warning.
+fn said(unsure: Option<String>, warning: Option<String>, notes: Vec<String>) -> Option<String> {
+    let said: Vec<String> = unsure.into_iter().chain(warning).chain(notes).collect();
+    (!said.is_empty()).then(|| said.join("; "))
+}
+
+/// `sheet`, face `face` of `body` rebuilt between `sides`, put back among the body's other faces
+/// ([`crate::match_sheet::put_back`]), and what the user should know of it. `target` is the body
+/// matched to and the face of it the match continues from; a match to a curve has none.
+fn among_others(body: &Body, target: Option<(&Body, usize)>, face: usize, sheet: &Body, sides: &Sides) -> Result<(Body, Vec<String>)> {
+    let record = body.record();
+    // Whether the rebuilt face, which has the target's sense, faces against the one it takes
+    // the place of among the sheet's other faces, which are then turned to it: read at the
+    // middle of the kept side, where the two share their tangent plane.
+    let used = |r: &b::Brep, f: usize| Some((Patch::of(r, f).ok()?.surface, crate::surfaces::face_sides(r).get(f) != Some(&false)));
+    let oppose = |at: Vec3, a: (&b::Brep, usize), b: (&b::Brep, usize)| {
+        let (a, b) = (used(a.0, a.1)?, used(b.0, b.1)?);
+        faces_oppose(at, (&a.0, a.1), (&b.0, b.1))
+    };
+    let turn = oppose(sides.mid_far, (sheet.record(), 0), (record, face)) == Some(true);
+    let (out, mut notes) = crate::match_sheet::put_back(body, target.map(|(t, _)| t), face, sheet, turn)?;
+    // The faces joined to the rebuilt one turn together, so one of them tells it, read at the
+    // middle of an edge it shares with it.
+    let o = out.record();
+    let origins = crate::match_sheet::origins(&out).unwrap_or_default();
+    let now = origins.iter().position(|f| *f == face);
+    let turned = now.and_then(|now| {
+        crate::surface_extend::neighbours(o, now).into_iter().find_map(|g| {
+            let e = o.edges.get(*crate::surface_extend::shared_edges(o, now, g).first()?)?;
+            let (at, _) = ExactCurve::read(e.parameters()).ok()?.at(e.interval, 0.5)?;
+            oppose(at, (o, g), (record, *origins.get(g)?))
+        })
+    });
+    if turned == Some(true) {
+        notes.push(crate::match_sheet::TURNED.into());
+    }
+    // The rebuilt face against the target as the target is used, at the middle of the seam: the
+    // sheet may have closed, and a closed shell's faces all face outwards, or the target may be
+    // used against its surface, whose own normal the rebuilt face takes without `turned_side`,
+    // as in 0.74.0.
+    if let (Some(now), Some((target, target_face))) = (now, target)
+        && oppose(sides.mid_near, (o, now), (target.record(), target_face)) == Some(true)
+    {
+        notes.push(crate::match_sheet::AGAINST.into());
+    }
+    Ok((out, notes))
+}
+
+/// The history of a rebuilt face `sheet` over `operands`, the first of them the body whose face
+/// `face` it is: that face, modified, its edges new.
+fn rebuilt_history(operands: &[&Body], face: usize, sheet: &Body) -> History {
+    History {
+        operands: operands.len(),
         faces: vec![crate::record::from_face(0, face, Change::Modified)],
         edges: (0..sheet.edge_count()).map(|_| EdgeProv { faces: vec![0], origins: Vec::new() }).collect(),
+    }
+}
+
+/// Rebuild the face of `body` picked by `faces` as [`match_surface_with_warning`] does, but so
+/// that its boundary nearest `curve` (a sketch's curves, planar or in space, end to end) runs
+/// along that curve, `meets` saying what the face does as it leaves it (#34058): the direction it
+/// had at the boundary it moves (the seam is met in position), or the tangent plane of a
+/// direction or of a surface the curve lies on. The rebuilt boundary passes through stations on
+/// the curve itself, as many as keep it on the curve between them ([`bridge::CurveLine`]); a
+/// curve with a corner, which no smooth boundary runs along, is refused. The body's other faces
+/// stay with `keep_others`, as there. Its history is over `[body]`.
+pub fn match_surface_to_curve(
+    body: &Body,
+    faces: &[Vec3],
+    curve: crate::CurveSource<'_>,
+    meets: CurveMeets<'_>,
+    keep_others: bool,
+) -> Result<(Body, Option<String>)> {
+    body.require_brep("match")?;
+    if !body.is_surface() {
+        return Err(KernelError::Invalid("match rebuilds a surface body: this one is closed".into()));
+    }
+    let supports = match meets {
+        CurveMeets::Surface(surface, picked) => Some(Supports::read(surface, picked)?),
+        CurveMeets::Position | CurveMeets::Direction(_) => None,
     };
-    Ok((sheet.with_history(history, &[body, target])?, warning))
+    if matches!(meets, CurveMeets::Direction(d) if UnitVec3::new(d).is_none_or(|d| !d.vec().is_finite())) {
+        return Err(KernelError::Invalid("the direction the match meets the curve in has no length".into()));
+    }
+    let record = body.record();
+    let reach = body.size() * 0.05 + 1e-6;
+    let trimmed: Trimmed = &|p| body.faces_within(p, reach);
+    let (face, unsure) = face_near(body, faces, reach, keep_others.then_some(trimmed))?;
+    let original = Patch::of(record, face)?;
+    let line = bridge::CurveLine::of(crate::boundary_network::source_curves("the target curve", curve)?)?;
+    let sides = Sides::read(body, face, &original, &line.polyline())?;
+    // The rebuilt face keeps the sense it had, turned over by Reverse Normal or not: a curve has
+    // none of its own to give it.
+    let sense = if crate::surfaces::face_sides(record).get(face).copied().unwrap_or(true) { 1.0 } else { -1.0 };
+    let normal = original.normal_near(sides.mid_near).map(|(n, _)| n * sense);
+    let opposes = |m: Vec3| normal.is_some_and(|n| opposed(m, n));
+    let leave = UnitVec3::new(sides.mid_far - sides.mid_near)
+        .map(UnitVec3::vec)
+        .filter(|l| l.is_finite())
+        .ok_or_else(|| KernelError::Invalid("the far boundary sits on the target curve: there is nothing to match".into()))?;
+    let near = CurveEnd { line: &line, side: sides.near, meets, supports };
+    let seam = Seam {
+        near: Near::Curve(&near),
+        hold: if keep_others { crate::match_sheet::kept_side_shared(record, face, &sides.far_pool) } else { None },
+        leave,
+        order: Continuity::G1,
+        original: &original,
+        mid: sides.mid_near,
+        opposes: &opposes,
+    };
+    let (sheet, warning) = sides.carry(body, face, &original, &seam)?;
+    if keep_others && record.faces.len() > 1 {
+        let (out, notes) = among_others(body, None, face, &sheet, &sides)?;
+        return Ok((out, said(unsure, warning, notes)));
+    }
+    let history = rebuilt_history(&[body], face, &sheet);
+    Ok((sheet.with_history(history, &[body])?, warning))
+}
+
+/// What a match's moved side takes the place of: a chain of edges of a target's face, or a curve.
+#[derive(Clone, Copy)]
+enum Near<'a> {
+    /// The target, its face the match continues from, and the chain of its edges.
+    Chain(&'a Body, usize, &'a Chain),
+    /// A curve on its own.
+    Curve(&'a CurveEnd<'a>),
+}
+
+/// The curve a match's moved side runs along: its line, the side of the original face it takes
+/// the place of, and what the rebuilt face does as it leaves it.
+struct CurveEnd<'a> {
+    line: &'a bridge::CurveLine,
+    side: Side,
+    meets: CurveMeets<'a>,
+    /// The faces of the surface it meets, where it meets one.
+    supports: Option<Supports<'a>>,
+}
+
+impl CurveEnd<'_> {
+    /// The stations along the curve and along the kept side `far`, at least `count`, paired one to
+    /// one ([`bridge::CurveLine::frames`]).
+    fn frames(&self, seam: &Seam<'_>, far: (&Body, usize, &Chain), count: usize) -> Result<[Vec<Frame>; 2]> {
+        self.line.frames(far, seam.leave, count, |stations| self.leaves(seam.original, stations))
+    }
+
+    /// The unit direction the rebuilt face leaves the curve in at each of `stations`: into the
+    /// original face as that face ran from the side that moves, or the way across laid in the
+    /// tangent plane the match is given.
+    fn leaves(&self, original: &Patch, stations: &[bridge::CurveStation]) -> Result<Vec<Vec3>> {
+        let normals = match (self.meets, &self.supports) {
+            (CurveMeets::Direction(d), _) => stations
+                .iter()
+                .map(|s| {
+                    normal_holding(s.tangent, d, ALONG_CURVE).ok_or_else(|| {
+                        KernelError::Invalid("the direction given runs along the target curve: the two hold no tangent plane there".into())
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?,
+            (CurveMeets::Surface(..), Some(supports)) => supports.normals(stations)?,
+            (CurveMeets::Position | CurveMeets::Surface(..), _) => return stations.iter().map(|s| self.left(original, s.p)).collect(),
+        };
+        stations
+            .iter()
+            .zip(normals)
+            .map(|(s, normal)| {
+                direction_square_to(s.towards, normal).ok_or_else(|| {
+                    KernelError::Invalid(
+                        "the face would leave the target curve square to the tangent plane it is given: there is no direction there".into(),
+                    )
+                })
+            })
+            .collect()
+    }
+
+    /// The unit direction the original face leaves the side that moves in, beside `p`.
+    fn left(&self, original: &Patch, p: Vec3) -> Result<Vec3> {
+        let uv = original.parameters(p).ok_or_else(|| KernelError::Failed("match: the face has no point nearest the curve".into()))?;
+        let (along, at) = if self.side.is_u() { (original.ranges[1], uv[1]) } else { (original.ranges[0], uv[0]) };
+        let span = along.1 - along.0;
+        let t = if span.abs() > 0.0 { ((at - along.0) / span).clamp(0.0, 1.0) } else { 0.0 };
+        // The way the parameter grows: into the face from the side it starts at.
+        let (_, tangent, ..) = original.seam_shape(self.side, t)?;
+        Ok(if matches!(self.side, Side::U0 | Side::V0) { tangent } else { tangent * -1.0 })
+    }
+}
+
+/// The faces of a surface a curve may lie on, each read once for all the curve's stations.
+struct Supports<'a> {
+    surface: &'a Body,
+    faces: Vec<(usize, Patch)>,
+}
+
+impl Supports<'_> {
+    /// Every face of `surface` that can be read, or the one at `picked` alone.
+    fn read(surface: &Body, picked: Option<Vec3>) -> Result<Supports<'_>> {
+        surface.require_brep("match")?;
+        let r = surface.record();
+        let only = match picked {
+            None => None,
+            Some(p) if !p.is_finite() => return Err(KernelError::Invalid("the point on the face to be tangent to is not finite".into())),
+            Some(p) => {
+                // As trimmed: a face's surface runs on past it.
+                let at: Vec<(usize, [f64; 3])> = (0..r.faces.len()).map(|f| (f, p.into())).collect();
+                let near = surface.closest_on_faces(&at)?.into_iter().enumerate().filter_map(|(f, c)| Some((f, c?.distance)));
+                let reach = surface.size() * 0.05 + 1e-6;
+                Some(
+                    near.min_by(|a, b| a.1.total_cmp(&b.1))
+                        .filter(|(_, d)| *d <= reach)
+                        .map(|(f, _)| f)
+                        .ok_or_else(|| KernelError::Invalid(format!("no face of the surface to be tangent to passes through {p}")))?,
+                )
+            }
+        };
+        let faces = (0..r.faces.len()).filter(|f| only.is_none_or(|x| x == *f)).filter_map(|f| Some((f, Patch::of(r, f).ok()?))).collect();
+        Ok(Supports { surface, faces })
+    }
+
+    /// The normal of the surface at each of `stations`, all of them on it. Where the curve runs
+    /// along an edge, the faces beside it hold it alike: the curve keeps to the face whose tangent
+    /// planes hold the ways across best over the whole of it, and passes to another only as
+    /// smoothly as that one carries it on, or where the face ends.
+    fn normals(&self, stations: &[bridge::CurveStation]) -> Result<Vec<Vec3>> {
+        let reach = self.surface.size() * 1e-6 + 1e-6;
+        let off = || KernelError::Invalid("the target curve does not lie on the surface it is to be met along".into());
+        // At each face and station the surface's normal and how much of the way across its tangent
+        // plane holds; `None` where the station is not on the face, as trimmed.
+        let mut held: Vec<Vec<Option<(Vec3, f64)>>> = Vec::new();
+        for (face, patch) in &self.faces {
+            let near: Vec<Option<(Vec3, f64)>> = stations
+                .iter()
+                .map(|s| {
+                    let (n, _) = patch.normal_near(s.p).filter(|(_, d)| *d <= reach)?;
+                    Some((n, sine_between(s.towards, n)?))
+                })
+                .collect();
+            let there: Vec<(usize, [f64; 3])> = stations.iter().zip(&near).filter(|(_, n)| n.is_some()).map(|(s, _)| (*face, s.p.into())).collect();
+            if there.is_empty() {
+                continue;
+            }
+            let mut within = self.surface.closest_on_faces(&there)?.into_iter().map(|c| c.is_some_and(|c| c.distance <= reach));
+            held.push(near.into_iter().map(|n| n.filter(|_| within.next().unwrap_or(false))).collect());
+        }
+        // The best way through the faces: what each holds summed over the stations, less, for each
+        // change of face, the kink of its normal weighed against the whole of the curve.
+        let kink = stations.len() as f64;
+        let mut best: Vec<Option<f64>> = held.iter().map(|_| Some(0.0)).collect();
+        let mut came: Vec<Vec<usize>> = Vec::new();
+        for i in 0..stations.len() {
+            let mut next: Vec<Option<f64>> = Vec::new();
+            let mut from: Vec<usize> = Vec::new();
+            for (f, at) in held.iter().enumerate() {
+                let here = at.get(i).copied().flatten();
+                let way = here.and_then(|(n, score)| {
+                    let mut way: Option<(f64, usize)> = None;
+                    for (g, (total, before)) in best.iter().zip(&held).enumerate() {
+                        let Some(total) = *total else { continue };
+                        let turned = match i.checked_sub(1).and_then(|i| before.get(i).copied().flatten()) {
+                            Some((m, _)) if g != f => sine_between(m, n)?,
+                            _ => 0.0,
+                        };
+                        let total = total + score - kink * turned;
+                        // Where two are as good, the face the curve is on already.
+                        if way.is_none_or(|(w, _)| total > w + 1e-9 || (g == f && total >= w - 1e-9)) {
+                            way = Some((total, g));
+                        }
+                    }
+                    way
+                });
+                next.push(way.map(|(total, _)| total));
+                from.push(way.map_or(f, |(_, g)| g));
+            }
+            best = next;
+            came.push(from);
+        }
+        let last = best.iter().enumerate().filter_map(|(f, total)| Some((f, (*total)?))).reduce(|a, b| if b.1 > a.1 + 1e-9 { b } else { a });
+        let (mut face, _) = last.ok_or_else(off)?;
+        let mut out: Vec<Vec3> = Vec::new();
+        for (i, from) in came.iter().enumerate().rev() {
+            out.push(held.get(face).and_then(|at| at.get(i).copied().flatten()).map(|(n, _)| n).ok_or_else(off)?);
+            face = from.get(face).copied().ok_or_else(off)?;
+        }
+        out.reverse();
+        Ok(out)
+    }
+}
+
+/// How far (the sine of the angle) a direction must stand off a curve for the two to hold a
+/// tangent plane ([`CurveEnd::leaves`]).
+const ALONG_CURVE: f64 = 1e-3;
+
+/// The two sides of a face a match works between, read before anything is built: the side it moves
+/// (`near`) and the one it keeps (`far`), the body's accuracy, the edges of the outer loop along
+/// the kept side, the runs of that loop it carries, and the middles of what the moved side takes
+/// the place of and of the kept side.
+struct Sides {
+    near: Side,
+    far: Side,
+    tol: f64,
+    far_pool: Vec<usize>,
+    runs: Runs,
+    /// Whether a carried run is one main did not carry (#34302).
+    fresh: bool,
+    far_edges: Option<Chain>,
+    mid_near: Vec3,
+    mid_far: Vec3,
+}
+
+impl Sides {
+    /// The sides of `face` of `body` (`original` its patch) for a match whose moved side takes the
+    /// place of `line`, a polyline.
+    fn read(body: &Body, face: usize, original: &Patch, line: &[Vec3]) -> Result<Sides> {
+        let record = body.record();
+        let near = nearest_side(original, line)?;
+        let far = near.opposite();
+        let tol = body.size() * 1e-6 + 1e-9;
+        // The kept side's own edges, and the runs of the outer loop the match carries (#34302):
+        // read before anything is built, since they say which way the kept side is read. A run main
+        // carried (a notch in a lateral side, #34649) is kept or refused as there, with one
+        // exception: beside a cut that reads the kept side whole, its side is rebuilt from the kept
+        // side's corner, not from the cut's end as main rebuilt it, so a notch main refused for that
+        // is kept. The other runs are kept where they can be, and otherwise named in the warning of
+        // main's own result.
+        let far_pool = outer_side_pool(record, face, original, far, tol)?;
+        let runs = side_trims(record, face, original, near, &far_pool, tol);
+        let fresh = runs.carried.iter().any(|r| r.kind != Kind::Lateral);
+        // Main's kept side, its edges chained: as main, a kept side whose edges break is refused
+        // here unless a carried run reads it whole.
+        let far_edges = if fresh { None } else { Some(side_edges(record, face, original, far, tol)?) };
+        let (mid_near, mid_far) = (chain_mid(line)?, original.at(far, 0.5)?);
+
+        Ok(Sides { near, far, tol, far_pool, runs, fresh, far_edges, mid_near, mid_far })
+    }
+
+    /// The face rebuilt from `seam` to the kept side, its holes and carried runs cut again, and
+    /// the warning that names what could not be kept.
+    fn carry(&self, body: &Body, face: usize, original: &Patch, seam: &Seam<'_>) -> Result<(Body, Option<String>)> {
+        let at = Kept { body, face, original, far: self.far, tol: self.tol, far_pool: &self.far_pool, mid_far: self.mid_far };
+        // Every carried run kept; where one main did not carry cannot be (a stop aside), main's own
+        // result, its loss named in the warning: the match is never refused where main built it.
+        let (sheet, warning) = if !self.fresh {
+            (at.carry(seam, &self.runs, self.far_edges.as_ref())?, None)
+        } else {
+            match at.carry(seam, &self.runs, None) {
+                Ok(sheet) => (sheet, None),
+                Err(e) if stops(&e) => return Err(e),
+                Err(e) => {
+                    let lateral =
+                        Runs { carried: self.runs.carried.iter().filter(|r| r.kind == Kind::Lateral).cloned().collect(), kept_side_rebuilt: false };
+                    (at.carry(seam, &lateral, None)?, Some(format!("{} could not be kept: {}", lost(&self.runs.carried), reason(&e))))
+                }
+            }
+        };
+
+        Ok((sheet, warning))
+    }
 }
 
 /// Whether failure `e` is a stop rather than the match's answer: the kernel failed inside, or
@@ -366,7 +664,7 @@ impl Kept<'_> {
 /// picked chain, and whether a normal there opposes the target's (the rebuilt face then turns, to
 /// take the target's sense).
 struct Seam<'a> {
-    near: (&'a Body, usize, &'a Chain),
+    near: Near<'a>,
     /// How near the kept side's edges the rebuilt one must run to be sewn to the faces that share
     /// them ([`crate::match_sheet::kept_side_shared`]); `None` where no other face does.
     hold: Option<f64>,
@@ -385,12 +683,15 @@ impl Seam<'_> {
     /// the picked chain, and what the kept side `far` (a body, its face and a chain of its edges)
     /// does coming back the other way. Two closed rims pair and leave towards each other wherever
     /// they start ([`bridge::frames_round`]), which the flag says; otherwise each is read from its
-    /// own start.
+    /// own start. A curve as the target is read at more where it needs more to stay on it.
     fn stations(&self, far: (&Body, usize, &Chain), count: usize) -> Result<(bool, [Vec<Frame>; 2])> {
-        if let Some(round) = bridge::frames_round(self.near, far, count)? {
+        let (target, target_face, chain) = match self.near {
+            Near::Chain(target, face, chain) => (target, face, chain),
+            Near::Curve(curve) => return Ok((false, curve.frames(self, far, count)?)),
+        };
+        if let Some(round) = bridge::frames_round((target, target_face, chain), far, count)? {
             return Ok((true, round));
         }
-        let (target, target_face, chain) = self.near;
         let (far_body, far_face, far_edges) = far;
         let mut near_frames = bridge::frames(target, target_face, chain, self.leave, count)?;
         let far_frames = bridge::frames(far_body, far_face, far_edges, self.leave * -1.0, count)?;

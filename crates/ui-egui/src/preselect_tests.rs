@@ -4336,7 +4336,7 @@ fn match_surface_dialog_defaults_picks_and_edit_values() {
     assert_eq!(d.inputs.len(), 3);
     assert_eq!(d.inputs[0].accept, crate::selection::BODIES | crate::selection::FACES);
     assert_eq!(d.inputs[1].accept, crate::selection::BODIES | crate::selection::FACES);
-    assert_eq!(d.inputs[2].accept, crate::selection::EDGES);
+    assert_eq!(d.inputs[2].accept, crate::selection::EDGES | crate::selection::CURVES);
     assert!(apply_commands(&app, &d).is_err());
     d.inputs[1].items = vec![Sel::Body { name: "Target".into() }];
     assert!(apply_commands(&app, &d).is_err());
@@ -4360,9 +4360,10 @@ fn match_surface_dialog_defaults_picks_and_edit_values() {
     let feature = FeatureKind::SurfaceMatch {
         body: BodyName::from("Sheet"),
         faces: vec![],
-        target: BodyName::from("Target"),
+        target: Some(BodyName::from("Target")),
         edges: vec![Position(point)],
         order: Continuity::G3,
+        curve: None,
         turned_side: true,
         keep_other_faces: true,
     };
@@ -4373,6 +4374,65 @@ fn match_surface_dialog_defaults_picks_and_edit_values() {
         panic!("expected a surface dialog")
     };
     assert_eq!(cmds[0].1, json!({"body":"Sheet", "faces":[], "target":"Target", "edges":[[5.0,0.0,0.0]], "order":"g3"}));
+}
+
+/// Match Surface to a sketch's curve (#34058): alone the face ends on it, with a target surface
+/// tangent to that. Continuity isn't sent, Edit Feature shows the same picks, and OK leaves the
+/// feature as it was, a direction set by command included.
+#[test]
+fn match_surface_dialog_takes_sketch_curves() {
+    let design = json!([
+        {"command":"sketch.create","params":{"plane":"XY","name":"S"}},
+        {"command":"sketch.rectangle.two_point","params":{"p0":[0,0],"p1":[20,20]}},
+        {"command":"sketch.finish","params":{}},
+        {"command":"surface.patch","params":{"sketch":"S","body_name":"Sheet"}},
+        {"command":"sketch.create","params":{"plane":"XZ","name":"T"}},
+        {"command":"sketch.line","params":{"points":[[25,0],[35,-10]]}},
+        {"command":"sketch.finish","params":{}},
+        {"command":"surface.extrude","params":{"sketch":"T","curves":["l1"],"distance":20,"body_name":"Slant"}},
+        {"command":"sketch.create","params":{"plane":"XY","name":"C"}},
+        {"command":"sketch.line","params":{"points":[[25,0],[25,20]]}},
+        {"command":"sketch.finish","params":{}}
+    ]);
+    let mut app = app_with(design.clone());
+    let sketch = app.session.doc.features.last().unwrap().id;
+    let mut d = start(&mut app, vec![Sel::Body { name: "Sheet".into() }], "surface.match");
+    d.inputs[2].items = vec![crate::selection::curve_pick("l1", sketch, None)];
+    let (id, alone) = apply_commands(&app, &d).unwrap().remove(0);
+    assert_eq!((id.as_str(), &alone["target"]["curves"]), ("surface.match", &json!(["l1"])), "{alone}");
+    assert!(alone["target"].get("surface").is_none() && alone.get("order").is_none() && alone.get("edges").is_none(), "{alone}");
+    d.inputs[1].items = vec![Sel::Body { name: "Slant".into() }];
+    let (_, tangent) = apply_commands(&app, &d).unwrap().remove(0);
+    assert_eq!(tangent["target"]["surface"], json!("Slant"), "{tangent}");
+    assert!(tangent["target"].get("surface_face").is_none(), "{tangent}");
+    d.inputs[1].items = vec![crate::dialogs::face_sel(&app.session, Vec3::new(30.0, 10.0, 5.0)).unwrap()];
+    let (_, on_face) = apply_commands(&app, &d).unwrap().remove(0);
+    assert_eq!(on_face["target"]["surface"], json!("Slant"), "{on_face}");
+    assert!(on_face["target"]["surface_face"].is_array(), "{on_face}");
+    d.inputs[2].items.push(crate::dialogs::edge_sel(&app.session, Vec3::new(20.0, 10.0, 0.0)).unwrap());
+    assert!(apply_commands(&app, &d).is_err(), "curves and edges together");
+
+    let mut by_direction = alone.clone();
+    by_direction["target"]["direction"] = json!([1, 0, -1]);
+    for (params, shown) in [(alone, 0), (tangent, 1), (on_face, 1), (by_direction, 0)] {
+        let mut app = app_with(design.clone());
+        app.session.execute("surface.match", &params).unwrap();
+        let feature = app.session.doc.features.last().unwrap().clone();
+        let d = crate::dialogs::for_feature(&app, feature.id, None).unwrap();
+        assert_eq!((d.inputs[1].items.len(), d.inputs[2].items.len()), (shown, 1), "{params}");
+        let picked = params["target"].get("surface_face").is_some();
+        assert_eq!(matches!(d.inputs[1].items.as_slice(), [Sel::Face { .. }]), picked, "{params}");
+        // Edges in place of the curves: the order is one a body's edges take, not the curves' g0.
+        let mut edges = crate::dialogs::for_feature(&app, feature.id, None).unwrap();
+        edges.inputs[1].items = vec![Sel::Body { name: "Slant".into() }];
+        edges.inputs[2].items = vec![crate::dialogs::edge_sel(&app.session, Vec3::new(35.0, 10.0, 10.0)).unwrap()];
+        let (_, to_edges) = apply_commands(&app, &edges).unwrap().remove(0);
+        let p = &to_edges["params"];
+        assert_eq!((&p["target"], &p["order"]), (&json!("Slant"), &json!("g2")), "{to_edges}");
+        let (command, again) = apply_commands(&app, &d).unwrap().remove(0);
+        app.session.execute(&command, &again).unwrap();
+        assert_eq!(app.session.doc.feature(feature.id).unwrap().kind, feature.kind, "{params}");
+    }
 }
 
 /// A Fair tolerance is a length: a bare value follows the design unit on OK, like Stitch's.
@@ -4610,9 +4670,10 @@ fn fair_and_match_picks_reopen_on_their_saved_bodies() {
     let matched = FeatureKind::SurfaceMatch {
         body: BodyName::from("Target"),
         faces: vec![wall],
-        target: BodyName::from("Target"),
+        target: Some(BodyName::from("Target")),
         edges: vec![edge],
         order: Continuity::G2,
+        curve: None,
         turned_side: true,
         keep_other_faces: true,
     };

@@ -1176,13 +1176,9 @@ pub(super) fn eval(
             }
             Ok(())
         }
-        FeatureKind::SurfaceMatch { body, faces, target, edges, order, turned_side, keep_other_faces } => {
+        FeatureKind::SurfaceMatch { body, faces, target, edges, order, curve, turned_side, keep_other_faces } => {
             let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
-            let own = st.body(target).cloned().ok_or_else(|| DocError::Unknown(format!("body `{target}`")))?;
-            if edges.is_empty() {
-                return Err(DocError::Invalid("a match needs a chain of the target's edges".into()));
-            }
             // Picked by a point on the face; without picks, the body's first face.
             let picked: Vec<cad_values::Vec3> = if faces.is_empty() {
                 let faces = mb.body.faces(mb.body.size() * 1e-2)?;
@@ -1198,17 +1194,30 @@ pub(super) fn eval(
             } else {
                 crate::plain(faces)
             };
-            // Read the target where it is shown from `body`, taking its saved edge picks with it
-            // (#36313).
-            let placed = shown_from(doc, &mb, &own, false)?;
-            let (tb, edge_points) = match &placed {
-                Some(m) => (st.body_in_frame(&own, m)?.body, edges.iter().map(|p| crate::apply_point(m, p.0)).collect::<Vec<_>>()),
-                None => (own.body.clone(), crate::plain(edges)),
-            };
             // A trim at the kept side the match could not keep is named in the warning: the face
             // is rebuilt without it, as before such trims were carried (#34302). So is a face of
             // the sheet no longer joined to the rebuilt one, or crossed by it (#36287).
-            let (made, lost) = kernel::match_surface(&mb.body, &picked, &tb, &edge_points, *order, *turned_side, *keep_other_faces)?;
+            let (made, lost) = match (target, curve) {
+                (Some(target), None) => {
+                    let own = st.body(target).cloned().ok_or_else(|| DocError::Unknown(format!("body `{target}`")))?;
+                    if edges.is_empty() {
+                        return Err(DocError::Invalid("a match needs a chain of the target's edges".into()));
+                    }
+                    // Read the target where it is shown from `body`, taking its saved edge picks
+                    // with it (#36313).
+                    let placed = shown_from(doc, &mb, &own, false)?;
+                    let (tb, edge_points) = match &placed {
+                        Some(m) => (st.body_in_frame(&own, m)?.body, edges.iter().map(|p| crate::apply_point(m, p.0)).collect::<Vec<_>>()),
+                        None => (own.body.clone(), crate::plain(edges)),
+                    };
+                    kernel::match_surface(&mb.body, &picked, &tb, &edge_points, *order, *turned_side, *keep_other_faces)?
+                }
+                (None, Some(_)) if !edges.is_empty() => {
+                    return Err(DocError::Invalid("a match to a sketch's curves takes no edges of a body: its `edges` must be empty".into()));
+                }
+                (None, Some(curve)) => match_to_curve(doc, st, f, &mb, &picked, curve, *order, *keep_other_faces)?,
+                _ => return Err(DocError::Invalid("a match needs a target: a body's edges or a sketch's curves, one of them".into())),
+            };
             if let Some(lost) = lost {
                 append_warning(warning, lost);
             }
@@ -2888,23 +2897,7 @@ fn network_sources(
             NetSource::Edges(b.body.clone(), followed(&[b], held, &c.edges, doubts)?)
         } else {
             let sk = c.sketch.ok_or_else(|| DocError::Invalid(format!("{label} needs the sketch its curves are in")))?;
-            if c.curves.is_empty() || c.curves.len() > MAX_CHAIN_CURVES {
-                return Err(DocError::Invalid(format!("{label} needs 1 to {MAX_CHAIN_CURVES} curves of its sketch")));
-            }
-            let raw = super::require_sketch(doc, st, sk.0, "sketch")?;
-            // 3D sketch curves are followed through their points; planar ones exactly.
-            let mapped = path_in_frame(doc, raw, f.component)?;
-            match path_points(&curves_in(mapped.as_ref(), &c.curves), Vec3::new(f64::NAN, f64::NAN, f64::NAN))? {
-                Some(path) => NetSource::Path(path),
-                None => {
-                    let ss = sketch_in_feature_frame(doc, raw, f.component)?;
-                    let mut chains = curve_chains(&ss, &c.curves)?.into_iter();
-                    let (Some(chain), None) = (chains.next(), chains.next()) else {
-                        return Err(DocError::Invalid(format!("{label}: its curves must meet end to end in one chain")));
-                    };
-                    NetSource::Sketch(ss.plane, chain)
-                }
-            }
+            sketch_chain(doc, st, f, sk, &c.curves, &label)?
         };
         let strength = match &c.strength {
             Some(e) => val(vals, e, Kind::Unitless).map_err(|err| DocError::Invalid(format!("{label}: tangent strength: {err}")))?,
@@ -2913,6 +2906,90 @@ fn network_sources(
         out.push((label, source, c.continuity, strength));
     }
     Ok(out)
+}
+
+/// The one chain the curves `curves` of `sketch` make in feature `f`'s frame, `label` naming it in
+/// a refusal.
+fn sketch_chain(doc: &Document, st: &ModelState, f: &Feature, sketch: crate::SketchId, curves: &[String], label: &str) -> Result<NetSource> {
+    if curves.is_empty() || curves.len() > MAX_CHAIN_CURVES {
+        return Err(DocError::Invalid(format!("{label} needs 1 to {MAX_CHAIN_CURVES} curves of its sketch")));
+    }
+    let raw = super::require_sketch(doc, st, sketch.0, "sketch")?;
+    // 3D sketch curves are followed through their points; planar ones exactly.
+    let mapped = path_in_frame(doc, raw, f.component)?;
+    match path_points(&curves_in(mapped.as_ref(), curves), Vec3::new(f64::NAN, f64::NAN, f64::NAN))? {
+        Some(path) => Ok(NetSource::Path(path)),
+        None => {
+            let ss = sketch_in_feature_frame(doc, raw, f.component)?;
+            let mut chains = curve_chains(&ss, curves)?.into_iter();
+            let (Some(chain), None) = (chains.next(), chains.next()) else {
+                return Err(DocError::Invalid(format!("{label}: its curves must meet end to end in one chain")));
+            };
+            Ok(NetSource::Sketch(ss.plane, chain))
+        }
+    }
+}
+
+/// The face of `mb` picked by `picked` rebuilt so that its boundary runs along `curve`, and what
+/// the match could not keep of it ([`kernel::match_surface_to_curve`]). The curve is read where it
+/// is shown from feature `f`'s component, so the body is rebuilt there and put back in the frame
+/// it is kept in. The order is what the target can hold: G0 for a curve alone, G1 with a direction
+/// or a surface.
+fn match_to_curve(
+    doc: &Document,
+    st: &ModelState,
+    f: &Feature,
+    mb: &ModelBody,
+    picked: &[Vec3],
+    curve: &crate::MatchCurve,
+    order: kernel::Continuity,
+    keep_others: bool,
+) -> Result<(kernel::Body, Option<String>)> {
+    let chain = sketch_chain(doc, st, f, curve.sketch, &curve.curves, "the target curve")?;
+    let holds = if curve.direction.is_some() || curve.surface.is_some() { kernel::Continuity::G1 } else { kernel::Continuity::G0 };
+    if order != holds {
+        return Err(DocError::Invalid(match holds {
+            kernel::Continuity::G0 => "a curve alone is met in position only (g0): give a direction or a surface to be tangent to (g1)".into(),
+            _ => "a curve with a direction or a surface is met tangent to it (g1)".to_string(),
+        }));
+    }
+    let frame = doc.component_transform(f.component);
+    let inverse = crate::mat_inverse(&frame).ok_or_else(|| DocError::Invalid(format!("component {}'s frame cannot be inverted", f.component)))?;
+    // A body as it is shown from the feature's component, and the matrix that put it there.
+    let shown = |b: &ModelBody| -> Result<(kernel::Body, Option<crate::Mat>)> {
+        let m = crate::eval::body_frame_in(doc, f.component, &frame, &inverse, &[], b);
+        if crate::is_identity(&m) { Ok((b.body.clone(), None)) } else { Ok((kernel::transform_matrix(&b.body, m)?, Some(m))) }
+    };
+    let surface = match &curve.surface {
+        Some(name) if *name == mb.name => return Err(DocError::Invalid("the surface to be tangent to must be another body".into())),
+        Some(name) => Some(shown(st.body(name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?)?),
+        None if curve.surface_face.is_some() => {
+            return Err(DocError::Invalid("a face to be tangent to needs the surface it is on".into()));
+        }
+        None => None,
+    };
+    let meets = match (&curve.direction, &surface) {
+        (Some(_), Some(_)) => return Err(DocError::Invalid("give a direction or a surface to be tangent to, not both".into())),
+        (Some(d), None) => kernel::CurveMeets::Direction(d.0),
+        (None, Some((surface, placed))) => {
+            let face = curve.surface_face.map(|p| placed.as_ref().map_or(p.0, |m| crate::apply_point(m, p.0)));
+            kernel::CurveMeets::Surface(surface, face)
+        }
+        (None, None) => kernel::CurveMeets::Position,
+    };
+    let (sheet, placed) = shown(mb)?;
+    let picked: Vec<Vec3> = match &placed {
+        Some(m) => picked.iter().map(|p| crate::apply_point(m, *p)).collect(),
+        None => picked.to_vec(),
+    };
+    let (made, lost) = kernel::match_surface_to_curve(&sheet, &picked, curve_source(&chain), meets, keep_others)?;
+    match placed {
+        Some(m) => {
+            let back = crate::mat_inverse(&m).ok_or_else(|| DocError::Invalid(format!("body `{}`'s placement cannot be inverted", mb.name)))?;
+            Ok((kernel::transform_matrix(&made, back)?, lost))
+        }
+        None => Ok((made, lost)),
+    }
 }
 
 /// What Boundary Surface says of a side whose tangent, at its full length, turns the surface back
@@ -2987,18 +3064,23 @@ impl Model {
     }
 }
 
+/// The kernel's curve over a resolved source (borrowing its body or path).
+fn curve_source(src: &NetSource) -> kernel::CurveSource<'_> {
+    match src {
+        NetSource::Sketch(plane, segs) => kernel::CurveSource::Sketch { plane: *plane, segs: segs.clone() },
+        NetSource::Path(path) => kernel::CurveSource::Path(path),
+        NetSource::Edges(body, at) => kernel::CurveSource::Edges { body, at: at.clone() },
+        NetSource::Point(p) => kernel::CurveSource::Point(*p),
+    }
+}
+
 /// The kernel's curves over resolved sources (borrowing their bodies).
 fn network_curves(sources: &[Resolved]) -> Vec<kernel::BoundaryCurve<'_>> {
     sources
         .iter()
         .map(|(label, src, g, strength)| kernel::BoundaryCurve {
             label: label.clone(),
-            source: match src {
-                NetSource::Sketch(plane, segs) => kernel::CurveSource::Sketch { plane: *plane, segs: segs.clone() },
-                NetSource::Path(path) => kernel::CurveSource::Path(path),
-                NetSource::Edges(body, at) => kernel::CurveSource::Edges { body, at: at.clone() },
-                NetSource::Point(p) => kernel::CurveSource::Point(*p),
-            },
+            source: curve_source(src),
             continuity: *g,
             strength: *strength,
         })

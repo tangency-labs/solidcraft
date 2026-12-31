@@ -1,18 +1,19 @@
 //! `surface.match`: rebuild a surface body's face so that one of its boundaries takes the place of
 //! a picked edge chain of another body, repeating that body's shape along the seam up to a
-//! requested continuity, while the boundary opposite it keeps its place. The body keeps its name:
-//! a match is a modify, like Trim, Extend and Fair.
+//! requested continuity, while the boundary opposite it keeps its place. The target may also be a
+//! sketch's curves, planar or 3D, which the boundary then runs along (#34058). The body keeps its
+//! name: a match is a modify, like Trim, Extend and Fair.
 
 use serde_json::Value;
-use solidcraft_doc::{BodyName, FacePick, FeatureKind, Position};
+use solidcraft_doc::{BodyName, Dir, FacePick, FeatureKind, MatchCurve, Position, SketchId};
 use solidcraft_kernel::{Construction, Continuity};
 
 use super::CommandSpec;
-use super::features::add_feature;
+use super::features::{add_feature, sketch_id};
 use super::surface::pick_on_body;
 use crate::params::{bad, listed_points, str_};
 use crate::schema::features::FeatureResult;
-use crate::schema::surface_match::MatchSurfaceParams;
+use crate::schema::surface_match::{MatchCurveTarget, MatchSurfaceParams, MatchTarget};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
 
@@ -26,26 +27,33 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(
-            "body: surface name (the body whose face is rebuilt); faces?: [[x,y,z]] (points on that face, default: the body's first); target: body name (the body the seam must meet); edges: [[x,y,z]] (points on one edge chain of the target: the rebuilt boundary takes its place); order?: g1|g2|g3 (default g2: position and tangent plane, the curvature too, or how that curvature changes along the seam). The far boundary stays where it was, the face's holes, and notches cut into the two sides rebuilt between the ends, are cut again where they were (one that no longer fits is refused), so is a corner cut or notch at the far boundary (one that cannot be kept is left out, as before, and named in the reply's warning), the body's other faces stay as they are, joined to the rebuilt face wherever it still runs along the edge they shared (the reply's warning says where one no longer is, or where the rebuilt face crosses one; the rebuilt face faces as the target's surface does, and where that is against the sheet the faces joined to it are turned over with it, which the warning says: an Offset or a Thicken made on one of them goes to its other side; where the match closes the sheet, all its faces face outwards instead, the rebuilt one too, and a target turned over by surface.reverse_normal is not followed: where the rebuilt face so faces the other way than the target, the warning says it; a match saved before they were kept leaves the rebuilt face alone, also when it is edited, until an edit gives keep_other_faces: true), and the body keeps its name; keep_other_faces?: bool (default true; timeline.redefine without it keeps what the match has; false leaves the rebuilt face alone in the body, and of several faces on one surface rebuilds the first, not the picked one; with the others kept, a face whose curved far side one of them shares can have more control points, so giving true to a saved match can change the net an Edit Face was made on: that Edit Face then keeps its shape on the new net and its warning says so, or it is refused and asks to be edited again)",
+            "body: surface name (the body whose face is rebuilt); faces?: [[x,y,z]] (points on that face, default: the body's first); target: body name (the body the seam must meet) | {sketch: id|name, curves: [curve ids], direction?: [x,y,z], surface?: body name, surface_face?: [x,y,z]} (planar or 3D sketch curves meeting end to end without corners: the rebuilt boundary runs along them, the face leaving them as it left the boundary it moves, or tangent to the direction, as if to the curves extruded along it, or to the surface body the curves lie on: to its face at surface_face, by default the one the rebuilt face runs on from best); edges: [[x,y,z]] (with a body as the target only: points on one edge chain of it, whose place the rebuilt boundary takes); order?: g1|g2|g3 (default g2: position and tangent plane, the curvature too, or how that curvature changes along the seam; a curve as the target sets it: g0, position, or g1 with a direction or a surface). The far boundary stays where it was, the face's holes, and notches cut into the two sides rebuilt between the ends, are cut again where they were (one that no longer fits is refused), so is a corner cut or notch at the far boundary (one that cannot be kept is left out, as before, and named in the reply's warning), the body's other faces stay as they are, joined to the rebuilt face wherever it still runs along the edge they shared (the reply's warning says where one no longer is, or where the rebuilt face crosses one; the rebuilt face faces as the target's surface does, or, with a curve as the target, as it did before, and where that is against the sheet the faces joined to it are turned over with it, which the warning says: an Offset or a Thicken made on one of them goes to its other side; where the match closes the sheet, all its faces face outwards instead, the rebuilt one too, and a target turned over by surface.reverse_normal is not followed: where the rebuilt face so faces the other way than the target, the warning says it; a match saved before they were kept leaves the rebuilt face alone, also when it is edited, until an edit gives keep_other_faces: true), and the body keeps its name; keep_other_faces?: bool (default true; timeline.redefine without it keeps what the match has; false leaves the rebuilt face alone in the body, and of several faces on one surface rebuilds the first, not the picked one; with the others kept, a face whose curved far side one of them shares can have more control points, so giving true to a saved match can change the net an Edit Face was made on: that Edit Face then keeps its shape on the new net and its warning says so, or it is refused and asks to be edited again)",
         ),
 ];
 
 /// `surface.match`: one face of `body` is rebuilt so that its boundary nearest the picked chain of
-/// `target` lies on that chain and repeats the target's own shape there up to `order`.
+/// `target` lies on that chain and repeats the target's own shape there up to `order`, or runs
+/// along the target's curves.
 fn match_surface(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.match";
     let body = str_(p, "body").ok_or_else(|| bad(cmd, "`body` is required"))?.to_string();
     if s.model.state().body(&body).is_none() {
         return Err(bad(cmd, format!("no body `{body}`")));
     }
-    let target = str_(p, "target").ok_or_else(|| bad(cmd, "`target` is required"))?.to_string();
-    if s.model.state().body(&target).is_none() {
+    let target = MatchTarget::read(p.get("target").unwrap_or(&Value::Null)).map_err(|why| bad(cmd, why))?;
+    if let MatchTarget::Body(target) = &target
+        && s.model.state().body(target).is_none()
+    {
         return Err(bad(cmd, format!("no body `{target}`")));
     }
     let mut faces = listed_points(p, "faces").ok_or_else(|| bad(cmd, "`faces` must list points [x, y, z] on the face to rebuild"))?;
     if faces.len() > 64 {
         return Err(bad(cmd, "too many points on the face to rebuild"));
     }
+    let target = match target {
+        MatchTarget::Body(target) => target,
+        MatchTarget::Curve(curve) => return match_to_curve(s, p, body, faces, curve),
+    };
     let Some(mut edges) = listed_points(p, "edges").filter(|edges| (1..=10_000).contains(&edges.len())) else {
         return Err(bad(cmd, "`edges` must list 1 to 10000 points on the target's edge chain"));
     };
@@ -71,9 +79,84 @@ fn match_surface(s: &mut Session, p: &Value) -> Result<Value> {
         FeatureKind::SurfaceMatch {
             body: BodyName::from(body),
             faces: faces.into_iter().map(FacePick).collect(),
-            target: BodyName::from(target),
+            target: Some(BodyName::from(target)),
             edges: edges.into_iter().map(Position).collect(),
             order,
+            curve: None,
+            turned_side: true,
+            keep_other_faces: keep_other_faces(p, cmd)?,
+        },
+    )
+}
+
+/// [`match_surface`] with a sketch's curves as the target: the face of `body` at `faces` is rebuilt
+/// so that its boundary nearest them runs along them, in position (g0), or tangent to the target's
+/// direction or surface (g1).
+fn match_to_curve(
+    s: &mut Session,
+    p: &Value,
+    body: String,
+    mut faces: Vec<solidcraft_kernel::api::record::Vec3>,
+    target: MatchCurveTarget,
+) -> Result<Value> {
+    let cmd = "surface.match";
+    if p.get("edges").is_some_and(|v| !v.is_null()) {
+        return Err(bad(cmd, "`edges` are a target body's: a curve as the target has none"));
+    }
+    let order = if target.direction.is_some() || target.surface.is_some() { Continuity::G1 } else { Continuity::G0 };
+    if let Some(given) = p.get("order")
+        && given.as_str().and_then(Continuity::parse) != Some(order)
+    {
+        return Err(bad(
+            cmd,
+            match order {
+                Continuity::G0 => "`order`: a curve alone is met in position (g0); give `target.direction` or `target.surface` for g1",
+                _ => "`order`: a curve with a direction or a surface is met tangent to it (g1)",
+            },
+        ));
+    }
+    let sketch = sketch_id(s, Some(&target.sketch), cmd, "target.sketch")?;
+    let state = s.model.state();
+    let solved = state.sketch(sketch).ok_or_else(|| bad(cmd, "the sketch has not been solved"))?;
+    if let Some(id) = target.curves.iter().find(|id| solved.sketch.curve_index(id).is_none() && solved.sketch.wire_index(id).is_none()) {
+        return Err(bad(cmd, format!("no sketch curve `{id}`")));
+    }
+    if let Some(surface) = &target.surface {
+        match state.body(surface) {
+            None => return Err(bad(cmd, format!("no body `{surface}`"))),
+            Some(_) if *surface == body => return Err(bad(cmd, "`target.surface` must be another body")),
+            Some(_) => {}
+        }
+    }
+    let mut surface_face = target.surface_face;
+    if let (Some(surface), Some(point)) = (&target.surface, &mut surface_face)
+        && let Some(m) = pick_on_body(s, surface, cmd)?
+    {
+        *point = solidcraft_doc::apply_point(&m, *point);
+    }
+    // The body is rebuilt where it is shown, and its picks are kept on it as it is modelled.
+    if let Some(m) = pick_on_body(s, &body, cmd)? {
+        for point in &mut faces {
+            *point = solidcraft_doc::apply_point(&m, *point);
+        }
+    }
+    let curve = MatchCurve {
+        sketch: SketchId(sketch),
+        curves: target.curves,
+        direction: target.direction.map(Dir),
+        surface: target.surface.map(BodyName::from),
+        surface_face: surface_face.map(FacePick),
+    };
+    add_feature(
+        s,
+        p,
+        FeatureKind::SurfaceMatch {
+            body: BodyName::from(body),
+            faces: faces.into_iter().map(FacePick).collect(),
+            target: None,
+            edges: Vec::new(),
+            order,
+            curve: Some(curve),
             turned_side: true,
             keep_other_faces: keep_other_faces(p, cmd)?,
         },
@@ -1156,6 +1239,224 @@ mod tests {
         let (_, said) = broken_by(true, "surface.trim", trim);
         assert!(said.contains("it is now trimmed") && said.ends_with("(trimmed)"), "{said}");
         assert!(!said.contains("Untrim") && !said.contains("reversed"), "{said}");
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// The issue's 20 × 20 sheet `A` and a sketch `T` with the straight line from (25, 0) to
+    /// (25, 20) in its plane.
+    fn sheet_and_line(s: &mut Session) {
+        run(s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 20]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.patch", json!({"sketch": "S", "body_name": "A"}));
+        run(s, "sketch.create", json!({"plane": "XY", "name": "T"}));
+        run(s, "sketch.line", json!({"points": [[25, 0], [25, 20]]}));
+        run(s, "sketch.finish", json!({}));
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// #34058: the target is a sketch's curve. The sheet runs flat out to the line, 25 × 20 mm²,
+    /// in position and tangent to a direction in its plane; undo gives back the 20 × 20 sheet, and
+    /// a reopened design builds the same.
+    #[test]
+    fn surface_match_takes_a_sketch_curve_as_its_target() {
+        for (target, order) in
+            [(json!({"sketch": "T", "curves": ["l1"]}), "g0"), (json!({"sketch": "T", "curves": "l1", "direction": [1, 0, 0]}), "g1")]
+        {
+            let mut s = Session::default();
+            sheet_and_line(&mut s);
+            let r = run(&mut s, "surface.match", json!({"body": "A", "target": target}));
+            assert!(r["warning"].is_null(), "{r}");
+            let (area, edges) = area_and_edges(&mut s);
+            assert!((area - 500.0).abs() < 1e-4 && edges == 4, "{target}: {area} mm², {edges} edges");
+            let kind = |s: &Session| s.doc.features.last().map(|f| serde_json::to_value(&f.kind).unwrap()).unwrap();
+            assert_eq!(kind(&s)["order"], json!(order));
+            assert!(kind(&s).get("target").is_none() && kind(&s).get("edges").is_none(), "{}", kind(&s));
+            let saved = kind(&s);
+            let mut again = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            assert_eq!(kind(&again), saved);
+            assert!((area_and_edges(&mut again).0 - 500.0).abs() < 1e-4, "reopened");
+            run(&mut s, "edit.undo", json!({}));
+            assert!((area_and_edges(&mut s).0 - 400.0).abs() < 1e-6, "undone");
+        }
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// [`floor_and_upright`]'s floor matched to a sketch's line at x = 15 (#34058) keeps the upright as
+    /// a match to a body does (#36287): 150 + 100 mm², 7 kernel edges, both names, the same once
+    /// reopened. With `keep_other_faces` off the floor is alone, and the warning says so.
+    #[test]
+    fn a_match_to_a_curve_keeps_the_sheets_other_faces() {
+        for (keep, wanted) in [(Value::Null, (250.0, 7)), (json!(false), (150.0, 4))] {
+            let mut s = Session::default();
+            floor_and_upright(&mut s, 0.0);
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "T"}));
+            run(&mut s, "sketch.line", json!({"points": [[15, 0], [15, 10]]}));
+            run(&mut s, "sketch.finish", json!({}));
+            let before = named_faces(&s);
+            let target = json!({"sketch": "T", "curves": ["l1"]});
+            let r = run(&mut s, "surface.match", json!({"body": "A", "faces": [[5, 5, 0]], "target": target, "keep_other_faces": keep}));
+            assert_eq!(r["warning"].as_str().is_some_and(|w| w.contains("loses its other faces (1)")), !keep.is_null(), "{r}");
+            assert!(!keep.is_null() || r["warning"].is_null(), "{r}");
+            let (area, edges) = area_and_edges(&mut s);
+            assert!((area - wanted.0).abs() < 1e-4 && edges == wanted.1, "{area} mm², {edges} edges");
+            let after = named_faces(&s);
+            if keep.is_null() {
+                assert_eq!(before.iter().map(|f| &f.0).collect::<Vec<_>>(), after.iter().map(|f| &f.0).collect::<Vec<_>>(), "both names");
+            }
+            let again = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            assert_eq!(named_faces(&again), after, "reopened");
+        }
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// A sheet turned over by Reverse Normal stays turned over when it is matched to a curve: the
+    /// sheet lies at z = 0 facing up, so 1 mm of Thicken fills z from 0 to 1, and from -1 to 0
+    /// once it is turned.
+    #[test]
+    fn a_turned_over_sheet_matched_to_a_curve_stays_turned_over() {
+        for target in [json!({"sketch": "T", "curves": ["l1"]}), json!({"sketch": "T", "curves": ["l1"], "direction": [1, 0, 0]})] {
+            for (turned, low, high) in [(false, 0.0, 1.0), (true, -1.0, 0.0)] {
+                let mut s = Session::default();
+                sheet_and_line(&mut s);
+                if turned {
+                    run(&mut s, "surface.reverse_normal", json!({"body": "A"}));
+                }
+                run(&mut s, "surface.match", json!({"body": "A", "target": target}));
+                run(&mut s, "surface.thicken", json!({"bodies": ["A"], "thickness": 1, "body_name": "Slab"}));
+                let measured = run(&mut s, "inspect.measure", json!({}));
+                let slab = measured["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "Slab").unwrap();
+                let z = |end: &str| slab["bbox"][end][2].as_f64().unwrap();
+                assert!((z("min") - low).abs() < 1e-3 && (z("max") - high).abs() < 1e-3, "{target}, turned {turned}: {}", slab["bbox"]);
+            }
+        }
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// The matched face follows its curve: the line moved out to x = 30 gives 30 × 20 mm². A
+    /// curve of a 3D sketch is a target too: straight from (25, 0, 0) to (25, 20, 0), 25 × 20.
+    #[test]
+    fn a_match_follows_its_curve_and_takes_a_3d_sketchs() {
+        let mut s = Session::default();
+        sheet_and_line(&mut s);
+        run(&mut s, "surface.match", json!({"body": "A", "target": {"sketch": "T", "curves": ["l1"]}}));
+        run(&mut s, "sketch.edit", json!({"sketch": "T"}));
+        run(&mut s, "sketch.move", json!({"entities": ["l1"], "translate": [5, 0]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let (area, _) = area_and_edges(&mut s);
+        assert!((area - 600.0).abs() < 1e-4, "{area} mm²");
+
+        let mut s = Session::default();
+        sheet_and_line(&mut s);
+        run(&mut s, "sketch.create3d", json!({"name": "W"}));
+        let made = run(&mut s, "sketch.line3d", json!({"points": [[25, 0, 0], [25, 20, 0]]}));
+        let id = made["curves"][0].clone();
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.match", json!({"body": "A", "target": {"sketch": "W", "curves": [id]}}));
+        let (area, _) = area_and_edges(&mut s);
+        assert!((area - 500.0).abs() < 1e-4, "{area} mm²");
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// A part that has been moved is matched where it is shown: the sheet's component stands 5 mm
+    /// further along x, and the line at x = 25, drawn in the root, is 20 mm from its kept side.
+    #[test]
+    fn a_match_to_a_curve_is_made_where_the_body_is_shown() {
+        let mut s = Session::default();
+        let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}))["occurrence"].clone();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [15, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": "S", "body_name": "A"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "occurrence.move", json!({"occurrence": part, "translate": [5, 0, 0]}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "T"}));
+        run(&mut s, "sketch.line", json!({"points": [[25, 0], [25, 20]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.match", json!({"body": "A", "target": {"sketch": "T", "curves": ["l1"]}}));
+        let m = run(&mut s, "inspect.measure", json!({}))["bodies"][0].clone();
+        assert!((m["area_mm2"].as_f64().unwrap() - 400.0).abs() < 1e-4, "{m}");
+        let (low, high) = (m["bbox"]["min"][0].as_f64().unwrap(), m["bbox"]["max"][0].as_f64().unwrap());
+        assert!((low - 5.0).abs() < 1e-3 && (high - 25.0).abs() < 1e-3, "x from {low} to {high}");
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// The line drawn on a block's top edge, the block as the surface: the level sheet meets it
+    /// tangent to the top, flat, 25 × 20 mm². The face picked in its place is the one used, saved
+    /// on the block as modelled and read where the block is shown, 5 mm further along y: the wall
+    /// is square to the sheet, so it has no direction to leave the line in.
+    #[test]
+    fn a_match_takes_the_picked_face_of_its_target_surface() {
+        let mut s = Session::default();
+        sheet_and_line(&mut s);
+        let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}))["occurrence"].clone();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "B"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [25, -10], "p1": [45, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "B", "distance": -10, "body_name": "Block"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "occurrence.move", json!({"occurrence": part, "translate": [0, 5, 0]}));
+        let target = |face: Value| json!({"sketch": "T", "curves": ["l1"], "surface": "Block", "surface_face": face});
+        for face in [json!([35, 22, 0]), Value::Null] {
+            run(&mut s, "surface.match", json!({"body": "A", "target": target(face.clone())}));
+            let saved = serde_json::to_value(&s.doc.features.last().unwrap().kind).unwrap()["curve"]["surface_face"].clone();
+            assert_eq!(saved, if face.is_null() { Value::Null } else { json!([35.0, 17.0, 0.0]) });
+            let sheet = |s: &mut Session| {
+                let m = run(s, "inspect.measure", json!({}));
+                m["bodies"].as_array().unwrap().iter().find(|b| b["name"] == json!("A")).unwrap()["area_mm2"].as_f64().unwrap()
+            };
+            assert!((sheet(&mut s) - 500.0).abs() < 1e-4, "{face}: {} mm²", sheet(&mut s));
+            run(&mut s, "edit.undo", json!({}));
+        }
+        let error = s.execute("surface.match", &json!({"body": "A", "target": target(json!([25, 10, -5]))})).unwrap_err().to_string();
+        assert!(error.contains("square to the tangent plane"), "{error}");
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// A design file whose match to curves holds edges of a body too, which no command makes, says
+    /// so instead of leaving them unread.
+    #[test]
+    fn a_saved_match_to_a_curve_with_edges_is_refused() {
+        let mut s = Session::default();
+        sheet_and_line(&mut s);
+        run(&mut s, "surface.match", json!({"body": "A", "target": {"sketch": "T", "curves": ["l1"]}}));
+        let mut doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+        let solidcraft_doc::FeatureKind::SurfaceMatch { edges, .. } = &mut doc.features.last_mut().unwrap().kind else { panic!("a match") };
+        edges.push(Position(solidcraft_kernel::api::record::Vec3::new(20.0, 10.0, 0.0)));
+        let mut again = Session::new(doc);
+        assert!((area_and_edges(&mut again).0 - 400.0).abs() < 1e-6, "not matched");
+        let id = again.doc.features.last().unwrap().id;
+        let said = again.model.result(id).unwrap().error.clone().unwrap_or_default();
+        assert!(said.contains("takes no edges of a body"), "{said}");
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// What a curve target does not take is refused with its reason, and changes nothing.
+    #[test]
+    fn a_match_to_a_curve_refuses_what_does_not_fit_it() {
+        let mut s = Session::default();
+        sheet_and_line(&mut s);
+        let before = s.doc.features.len();
+        let line = json!({"sketch": "T", "curves": ["l1"]});
+        for (p, why) in [
+            (json!({"body": "A", "target": line, "edges": [[25, 10, 0]]}), "a curve as the target has none"),
+            (json!({"body": "A", "target": line, "order": "g2"}), "met in position (g0)"),
+            (json!({"body": "A", "target": {"sketch": "T", "curves": ["l1"], "direction": [1, 0, 0]}, "order": "g0"}), "tangent to it (g1)"),
+            (json!({"body": "A", "target": {"sketch": "T", "curves": ["l1"], "direction": [0, 0, 0]}}), "non-zero"),
+            (json!({"body": "A", "target": {"sketch": "T", "curves": ["l1"], "surface": "A"}}), "another body"),
+            (json!({"body": "A", "target": {"sketch": "T", "curves": ["l1"], "surface": "Nope"}}), "no body `Nope`"),
+            (json!({"body": "A", "target": {"sketch": "T", "curves": ["l1"], "surface": "A", "direction": [1, 0, 0]}}), "not both"),
+            (json!({"body": "A", "target": {"sketch": "T", "curves": ["l1"], "surface_face": [25, 0, 0]}}), "needs `target.surface`"),
+            (json!({"body": "A", "target": {"sketch": "T", "curves": ["l9"]}}), "no sketch curve `l9`"),
+            (json!({"body": "A", "target": {"sketch": "T", "curves": []}}), "must list 1 to"),
+            (json!({"body": "A", "target": {"sketch": "Nope", "curves": ["l1"]}}), "no sketch `Nope`"),
+            (json!({"body": "A", "target": {"curves": ["l1"]}}), "sketch id or name"),
+            (json!({"body": "A", "target": {"sketch": "T", "curves": ["l1"], "along": 1}}), "no `along`"),
+        ] {
+            let error = s.execute("surface.match", &p).expect_err(&p.to_string()).to_string();
+            assert!(error.contains(why), "{p}: {error}");
+            assert_eq!(s.doc.features.len(), before, "{p}");
+        }
     }
 
     #[cfg(feature = "solidcore")]

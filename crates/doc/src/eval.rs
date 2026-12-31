@@ -12248,6 +12248,14 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
         FeatureKind::SurfaceBoundary { sketch, .. } => {
             read_mapped_sketch(&mut reads, sketch.0);
         }
+        // A match to curves rebuilds its face where the body and the curves are shown (#34058).
+        FeatureKind::SurfaceMatch { body, curve: Some(c), .. } => {
+            reads.placed_body(st, body);
+            if let Some(surface) = &c.surface {
+                reads.placed_body(st, surface);
+            }
+            read_mapped_sketch(&mut reads, c.sketch.0);
+        }
         // A trim by a tool face, a cutting sheet or curves cuts its sheet where the sheet and the
         // tool are shown (#31859): moving either one's part cuts it again.
         FeatureKind::SurfaceTrim { body, tool, tool_body, curves, with, .. } => {
@@ -12533,7 +12541,7 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
             }
         }
         // A match reads its target where it is shown from the sheet's frame (#36313).
-        FeatureKind::SurfaceMatch { body, target, .. } => {
+        FeatureKind::SurfaceMatch { body, target: Some(target), .. } => {
             frame = st.and_then(|st| st.body(body)).map(|b| body_world(doc, b));
             reads.placed_body(st, body);
             reads.placed_body(st, target);

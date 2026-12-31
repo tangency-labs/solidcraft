@@ -52,12 +52,12 @@ pub(crate) fn ends(e: &KernelError) -> bool {
 /// refused, every piece is put side by side and a note gives the reason; only a stop ([`ends`]), or
 /// pieces that make no body at all, is an error.
 ///
-/// The history is over `[body, target]`: the rebuilt face is the body's face, modified, and every
+/// The history is over `[body, target]`, or `[body]` where a curve was the target: the rebuilt face is the body's face, modified, and every
 /// other one the face it was, kept. A face `body` holds unproved ([`Body::unchecked_faces`]) is as
 /// unproved in the result.
-pub(crate) fn put_back(body: &Body, target: &Body, face: usize, sheet: &Body, turn: bool) -> Result<(Body, Vec<String>)> {
+pub(crate) fn put_back(body: &Body, target: Option<&Body>, face: usize, sheet: &Body, turn: bool) -> Result<(Body, Vec<String>)> {
     let r = body.record();
-    let operands = [body, target];
+    let operands: Vec<&Body> = std::iter::once(body).chain(target).collect();
     let made = |turn: bool| -> Result<Marked> {
         let c = Parts::of_body(sheet, sheet.record(), &[(0, turn)])?.canonical()?;
         Ok(((c.brep, vec![crate::record::from_face(0, face, Change::Modified)]), c.unchecked))

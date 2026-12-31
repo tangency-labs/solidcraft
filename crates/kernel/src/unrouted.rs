@@ -809,6 +809,20 @@ pub fn match_surface(
     solidcraft_kernel_solidcore::match_surface_with_warning(body, faces, target, target_pick, order, turned_side, keep_others)
 }
 
+/// [`solidcraft_kernel_solidcore::match_surface_to_curve`], marking the families [`match_surface`]
+/// marks: a match to a curve cuts the face's holes and trims again the same way (#34058).
+pub fn match_surface_to_curve(
+    body: &Body,
+    faces: &[Vec3],
+    curve: CurveSource<'_>,
+    meets: CurveMeets<'_>,
+    keep_others: bool,
+) -> Result<(Body, Option<String>)> {
+    let _ = which(OpKind::OffsetFaces);
+    crate::result_versions::mark_family(crate::result_versions::Family::Split);
+    solidcraft_kernel_solidcore::match_surface_to_curve(body, faces, curve, meets, keep_others)
+}
+
 /// [`solidcraft_kernel_solidcore::thicken_opposite_sides`], marking the Thicken operation's family used.
 /// For bodies another kernel holds, that kernel makes each step ([`by_its_kernel`]).
 #[allow(clippy::too_many_arguments)]

@@ -1348,7 +1348,7 @@ fn a_kernel_failure_in_a_closer_build_leaves_the_face_as_built() {
             Err(fails())
         };
         let seam = Seam {
-            near: (&sheet, 0, &far),
+            near: Near::Chain(&sheet, 0, &far),
             hold: Some(-1.0),
             leave: (far_mid - near_mid).normalized().unwrap(),
             order: Continuity::G1,
@@ -1556,4 +1556,287 @@ fn a_round_wall_is_matched_to_a_solids_rim_wherever_it_starts() {
             assert!(lean < 0.01, "the solid turned {degrees}, {order:?}: a section leans {lean} mm");
         }
     }
+}
+
+/// The plane x = 25 with y and z as its axes.
+fn plane_x25() -> Plane {
+    Plane::new(Vec3::new(25.0, 0.0, 0.0), Vec3::Y, Vec3::Z).unwrap()
+}
+
+/// The arc of radius 26 from (0, 0) to (20, 0) whose middle is `rise` = 2 above the chord.
+fn shallow_arc() -> Seg2 {
+    let half = (10.0f64 / 26.0).det_asin();
+    Seg2::Arc { center: Vec2::new(10.0, -24.0), radius: 26.0, start: std::f64::consts::FRAC_PI_2 + half, sweep: -2.0 * half }
+}
+
+/// [`match_surface_to_curve`] of the 20 × 20 plate to `segs` on `plane`, with no warning.
+fn to_segs(sheet: &Body, plane: Plane, segs: &[Seg2], meets: CurveMeets<'_>) -> Result<Body> {
+    let curve = crate::CurveSource::Sketch { plane, segs: segs.to_vec() };
+    match_surface_to_curve(sheet, &[Vec3::new(2.0, 2.0, 0.0)], curve, meets, true).map(|(made, warning)| {
+        assert!(warning.is_none(), "{warning:?}");
+        made
+    })
+}
+
+/// How far the points of `line` lie from the boundary of `made`'s face, at most, by the exact
+/// distance to its edges.
+fn off_boundary(made: &Body, line: &[Vec3]) -> f64 {
+    let edges: Vec<usize> = (0..made.edge_count()).collect();
+    line.iter().map(|p| made.closest_to_point(&[], &edges, (*p).into()).unwrap().unwrap().distance).fold(0.0, f64::max)
+}
+
+/// A 20 × 20 plate matched to a sketch's curve in its own plane (#34058) is the flat face out to
+/// that curve: to a line at x = 25, 25 × 20 mm²; to an arc of radius 26 bulging 2 mm past that
+/// line, that and the arc's segment, r²·asin(10/26) − 10·24. The arc is followed to 1e-7 of its
+/// length (2e-6 mm), over 20 mm: 4e-5 mm². A hole of the plate is kept, π·3² less. The same with
+/// the plate's own plane given as a direction or as a surface the curve lies on.
+#[test]
+fn a_match_to_a_curve_in_the_plates_plane_is_flat_out_to_it() {
+    let line = [Seg2::Line { a: Vec2::new(25.0, 0.0), b: Vec2::new(25.0, 20.0) }];
+    let half = (10.0f64 / 26.0).det_asin();
+    let arc = [Seg2::Arc { center: Vec2::new(1.0, 10.0), radius: 26.0, start: -half, sweep: 2.0 * half }];
+    let segment = 26.0 * 26.0 * half - 240.0;
+    let hole = Loop2 { segs: vec![Seg2::Arc { center: Vec2::new(10.0, 10.0), radius: 3.0, start: 0.0, sweep: std::f64::consts::TAU }] };
+    let ground = plate(rect(20.0, -5.0, 40.0, 25.0), Vec::new());
+    for (holes, less) in [(Vec::new(), 0.0), (vec![hole], 9.0 * std::f64::consts::PI)] {
+        let sheet = plate(rect(0.0, 0.0, 20.0, 20.0), holes);
+        for (name, segs, more) in [("line", &line, 0.0), ("arc", &arc, segment)] {
+            for meets in [CurveMeets::Position, CurveMeets::Direction(Vec3::new(3.0, 1.0, 0.0)), CurveMeets::Surface(&ground, None)] {
+                let made = to_segs(&sheet, Plane::XY, segs, meets).unwrap_or_else(|e| panic!("{name}, {meets:?}: {e}"));
+                let (area, expected) = (the_area(&made), 500.0 + more - less);
+                assert!((area - expected).abs() < 2e-3, "{name}, {meets:?}: {area} mm², not {expected}");
+                assert!(made.edge_count() == 4 + usize::from(less > 0.0), "{name}: {} edges", made.edge_count());
+            }
+        }
+    }
+}
+
+/// A match to an arc standing on x = 25, tangent to a direction, is the G1 match to the sheet that
+/// arc sweeps along that direction, point for point: a swept sheet's tangent plane holds its curve
+/// and its direction, and nothing else of it is read at G1. Tangent to that sheet as a surface it
+/// is the same again.
+#[test]
+fn a_match_tangent_to_a_direction_is_the_match_to_the_curve_swept_along_it() {
+    let sheet = plate(rect(0.0, 0.0, 20.0, 20.0), Vec::new());
+    let plane = plane_x25();
+    let normal = plane.normal();
+    let swept = crate::extrude_sheet(&plane, &[vec![shallow_arc()]], 0.0, 10.0).unwrap();
+    let top = Vec3::new(25.0, 10.0, 2.0);
+    let expected = match_surface(&sheet, &[Vec3::new(2.0, 2.0, 0.0)], &swept, &[top], Continuity::G1).unwrap();
+    let expected = Patch::of(expected.record(), 0).unwrap();
+    for meets in [CurveMeets::Direction(normal * 4.0), CurveMeets::Surface(&swept, None)] {
+        let made = to_segs(&sheet, plane, &[shallow_arc()], meets).unwrap();
+        // The stations are the same 33 only where they are as many: compared off them the two
+        // cubics differ by what 33 stations stray from the arc, under a micron.
+        let made = Patch::of(made.record(), 0).unwrap();
+        let stray = deviation(&made, &expected).unwrap().max(deviation(&expected, &made).unwrap());
+        assert!(stray < 1e-3, "{meets:?}: {stray} mm off the match to the swept sheet");
+        // Along the curve the face leaves in the arc's own plane of tangents: its normal there is
+        // square to the direction and to the arc.
+        for (y, z) in [(0.0f64, 0.0f64), (10.0, 2.0), (20.0, 0.0)] {
+            let (n, off) = made.normal_near(Vec3::new(25.0, y, z)).unwrap();
+            assert!(off < 1e-5, "{meets:?}: the arc is {off} mm off the face");
+            assert!(n.dot(normal).abs() < 1e-6, "{meets:?}: at y {y} the face leans {} off the direction", n.dot(normal));
+        }
+    }
+}
+
+/// A match in position leaves the curve the way the face left the side it moves: matched to the
+/// very line a sheet's side runs along, it is the G1 match to a sheet that carries on past that
+/// side with the same tangent, point for point. Moved off that line it runs along the curve, and
+/// its other side stays where it was.
+#[test]
+fn a_match_in_position_leaves_as_the_side_did() {
+    let sheet = cylinder_sheet(R_SHEET, 0.0, SPAN, 9);
+    let before = cylinder_sheet(R_SHEET, -SPAN, 0.0, 9);
+    let pick = at(SPAN * 0.5, R_SHEET, HEIGHT * 0.5);
+    let to_line = |r: f64| {
+        let line = [at(0.0, r, 0.0), at(0.0, r, HEIGHT)];
+        let path = crate::PointPath { pieces: vec![crate::PointPiece::Polyline(line.to_vec())] };
+        let (made, warning) = match_surface_to_curve(&sheet, &[pick], crate::CurveSource::Path(&path), CurveMeets::Position, true).unwrap();
+        assert!(warning.is_none(), "{warning:?}");
+        assert!(off_boundary(&made, &line) < 1e-6, "off the line at {r}");
+        assert!(off_boundary(&made, &[at(SPAN, R_SHEET, HEIGHT * 0.5)]) < 1e-6, "the other side moved, line at {r}");
+        Patch::of(made.record(), 0).unwrap()
+    };
+    let there = to_line(R_SHEET);
+    let expected = match_surface(&sheet, &[pick], &before, &[at(0.0, R_SHEET, HEIGHT * 0.5)], Continuity::G1).unwrap();
+    let stray = deviation(&there, &Patch::of(expected.record(), 0).unwrap()).unwrap();
+    assert!(stray < 1e-6, "{stray} mm off the match to the sheet that carries on");
+    to_line(R_SHEET + 0.5);
+}
+
+/// A curve in space, a drawn spline that rises and falls beside the plate's edge, is the rebuilt
+/// face's boundary all along, whichever way it is drawn.
+#[test]
+fn a_match_runs_along_a_curve_in_space() {
+    let sheet = plate(rect(0.0, 0.0, 20.0, 20.0), Vec::new());
+    let fit: Vec<Vec3> =
+        [(24.0, 0.0, 1.0), (26.0, 6.0, 4.0), (25.0, 13.0, -2.0), (27.0, 20.0, 3.0)].into_iter().map(|(x, y, z)| Vec3::new(x, y, z)).collect();
+    for reversed in [false, true] {
+        let path = crate::PointPath { pieces: vec![crate::PointPiece::Spline { fit: fit.clone(), reversed }] };
+        for meets in [CurveMeets::Position, CurveMeets::Direction(Vec3::X)] {
+            let (made, warning) = match_surface_to_curve(&sheet, &[Vec3::new(2.0, 2.0, 0.0)], crate::CurveSource::Path(&path), meets, true).unwrap();
+            assert!(warning.is_none(), "{warning:?}");
+            let off = off_boundary(&made, &crate::point_path_points(&path));
+            // Twice what the stations may stray from the curve (2e-5 of its ~25 mm).
+            assert!(off < 1e-3, "reversed {reversed}, {meets:?}: the curve is {off} mm off the boundary");
+            assert!(off_boundary(&made, &[Vec3::ZERO, Vec3::new(0.0, 20.0, 0.0)]) < 1e-6, "the kept side moved");
+        }
+    }
+}
+
+/// The rim of a tube matched to a wider circle above it runs along that circle, and the wall is
+/// not twisted: every section stays in its own half plane through the axis.
+#[test]
+fn a_tubes_rim_is_matched_to_a_circle() {
+    let around = |radius: f64, start: f64| Seg2::Arc { center: Vec2::ZERO, radius, start, sweep: std::f64::consts::TAU };
+    let wall = crate::extrude_sheet(&Plane::XY, &[vec![around(R_TARGET, 0.0)]], 0.0, 20.0).unwrap();
+    for start in [0.0, 1.0, 3.0] {
+        let curve = crate::CurveSource::Sketch { plane: Plane::XY.offset(25.0), segs: vec![around(12.0, start)] };
+        let (made, _) = match_surface_to_curve(&wall, &[at(1.0, R_TARGET, 10.0)], curve, CurveMeets::Position, true)
+            .unwrap_or_else(|e| panic!("a circle from {start}: {e}"));
+        let ring: Vec<Vec3> = (0..24).map(|k| at(std::f64::consts::TAU * f64::from(k) / 24.0, 12.0, 25.0)).collect();
+        assert!(off_boundary(&made, &ring) < 1e-3, "from {start}");
+        let patch = Patch::of(made.record(), 0).unwrap();
+        for k in 0..=16 {
+            let t = f64::from(k) / 16.0;
+            let (p, q) = (patch.at(Side::V0, t).unwrap(), patch.at(Side::V1, t).unwrap());
+            let twist = (p.x * q.y - p.y * q.x) / (R_TARGET * 12.0);
+            assert!(twist.abs() < 1e-3, "from {start}: a section twists by {twist}");
+        }
+    }
+}
+
+/// What a curve cannot be matched to is refused with its reason, never built off the curve.
+#[test]
+fn a_match_to_a_curve_refuses_what_it_cannot_hold() {
+    let sheet = plate(rect(0.0, 0.0, 20.0, 20.0), Vec::new());
+    let line = |x: f64, z: f64| {
+        let plane = Plane::new(Vec3::new(x, 0.0, z), Vec3::Y, Vec3::Z).unwrap();
+        (plane, vec![Seg2::Line { a: Vec2::ZERO, b: Vec2::new(20.0, 0.0) }])
+    };
+    let refused = |(plane, segs): (Plane, Vec<Seg2>), meets: CurveMeets<'_>| to_segs(&sheet, plane, &segs, meets).unwrap_err().to_string();
+    // A corner in the middle of the curve.
+    let (a, b, c) = (Vec2::new(25.0, 0.0), Vec2::new(28.0, 10.0), Vec2::new(25.0, 20.0));
+    let bent = (Plane::XY, vec![Seg2::Line { a, b }, Seg2::Line { a: b, b: c }]);
+    assert!(refused(bent, CurveMeets::Position).contains("corner"));
+    // A slight one, 2·atan(0.05/10) = 0.57°, which a cubic through many points rounds off.
+    let b = Vec2::new(25.05, 10.0);
+    let bent = (Plane::XY, vec![Seg2::Line { a, b }, Seg2::Line { a: b, b: c }]);
+    assert!(refused(bent, CurveMeets::Position).contains("corner"));
+    // A direction along the curve, and one of no length.
+    assert!(refused(line(25.0, 0.0), CurveMeets::Direction(Vec3::Y)).contains("runs along the target curve"));
+    assert!(refused(line(25.0, 0.0), CurveMeets::Direction(Vec3::ZERO)).contains("no length"));
+    assert!(refused(line(25.0, 0.0), CurveMeets::Direction(Vec3::new(f64::NAN, 0.0, 0.0))).contains("no length"));
+    // A surface the curve does not lie on.
+    let ground = plate(rect(20.0, -5.0, 40.0, 25.0), Vec::new());
+    assert!(refused(line(25.0, 1.0), CurveMeets::Surface(&ground, None)).contains("does not lie on the surface"));
+    // Nor one it leaves halfway, though it stays in that face's plane; and a point off every face.
+    let short = plate(rect(20.0, -5.0, 40.0, 10.0), Vec::new());
+    assert!(refused(line(25.0, 0.0), CurveMeets::Surface(&short, None)).contains("does not lie on the surface"));
+    let off = Some(Vec3::new(30.0, 0.0, 9.0));
+    assert!(refused(line(25.0, 0.0), CurveMeets::Surface(&ground, off)).contains("no face of the surface"));
+    // A closed curve beside an open side, a curve along the kept side, and no curve at all.
+    let ring = vec![Seg2::Arc { center: Vec2::new(30.0, 10.0), radius: 10.0, start: 0.0, sweep: std::f64::consts::TAU }];
+    refused((Plane::XY, ring), CurveMeets::Position);
+    refused(line(10.0, 0.0), CurveMeets::Position);
+    refused((Plane::XY, Vec::new()), CurveMeets::Position);
+}
+
+/// A corner is found inside one spline too, at its knot, and where a closed line meets itself; a
+/// line that runs smoothly into an arc has none, whichever way its curves are walked.
+#[test]
+fn a_curves_corners_are_found_at_knots_and_joins() {
+    use solidcore_record::brep::Curve as C;
+    let bent = |x: f64| C::Spline { knots: vec![0.0, 0.0, 0.5, 1.0, 1.0], points: vec![[25.0, 0.0, 0.0], [x, 10.0, 0.0], [25.0, 20.0, 0.0]] };
+    let corner = |curves: Vec<(C, [f64; 2])>| bridge::CurveLine::of(curves).err().is_some_and(|e| e.to_string().contains("corner"));
+    for way in [[0.0, 1.0], [1.0, 0.0]] {
+        assert!(corner(vec![(bent(25.05), way)]) && !corner(vec![(bent(25.0), way)]), "{way:?}");
+    }
+    // A drop: an arc of radius 10 a quarter short of a full turn, and the square corner of its two
+    // tangents, where the line starts and ends.
+    let line = |a: [f64; 3], b: [f64; 3]| (C::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![a, b] }, [0.0, 1.0]);
+    let arc = |start: f64, sweep: f64| {
+        let source = crate::CurveSource::Sketch { plane: Plane::XY, segs: vec![Seg2::Arc { center: Vec2::ZERO, radius: 10.0, start, sweep }] };
+        crate::boundary_network::source_curves("arc", source).unwrap()
+    };
+    let quarter = std::f64::consts::FRAC_PI_2;
+    let (tip, right, up) = ([10.0, 10.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]);
+    let mut drop = vec![line(up, tip), line(tip, right)];
+    drop.extend(arc(0.0, -3.0 * quarter));
+    assert!(corner(drop));
+    let round = arc(quarter, 3.0 * quarter);
+    let mut drop = vec![line(tip, up)];
+    drop.extend(round.clone());
+    assert!(!corner(drop.clone()), "open at the tip's other side");
+    drop.push(line(right, tip));
+    assert!(corner(drop), "closed at the tip");
+    let mut open = vec![line(tip, up)];
+    open.extend(round);
+    let back: Vec<(C, [f64; 2])> = open.into_iter().rev().map(|(c, [a, z])| (c, [z, a])).collect();
+    assert!(!corner(back));
+}
+
+/// A 20 × 20 × 10 block and a line on one of its top edges, x = 25 at z = 0, where the top and a
+/// wall hold it alike. A sheet level with the top meets the line tangent to the top and comes out
+/// flat, 25 × 20 mm²; one standing in line with the wall stays in the wall's plane, 25 × 20 mm² as
+/// well. A sheet that comes down at 30° leaves the line level, tangent to the top it runs along
+/// best, or, with the wall picked, upright, tangent to that. The same with everything turned by
+/// 30° about z, where the line is on neither face exactly.
+#[test]
+fn a_match_on_a_blocks_edge_is_tangent_to_one_face_of_it() {
+    for degrees in [0.0f64, 30.0] {
+        let turned = |b: &Body| crate::transform(b, Vec3::ZERO, Vec3::ZERO, Vec3::Z, degrees.to_radians()).unwrap();
+        let turn = |v: Vec3| {
+            let (sin, cos) = degrees.to_radians().det_sin_cos();
+            Vec3::new(v.x * cos - v.y * sin, v.x * sin + v.y * cos, v.z)
+        };
+        let block = turned(&crate::box_solid(Vec3::new(25.0, 0.0, -10.0), Vec3::new(45.0, 20.0, 0.0)).unwrap());
+        // A flat sheet 20 long across, from `foot` (its middle there) along `up`, 20 deep in y.
+        let sheet = |foot: Vec3, up: Vec3| {
+            let plane = Plane::new(Vec3::new(foot.x, 0.0, foot.z), up, Vec3::Y).unwrap();
+            turned(&crate::patch_region(&plane, &Region2 { outer: rect(0.0, 0.0, 20.0, 20.0), holes: Vec::new() }).unwrap())
+        };
+        let to_edge = |sheet: &Body, on: Vec3, face: Option<Vec3>| {
+            let plane = Plane::new(turn(Vec3::new(25.0, 0.0, 0.0)), turn(Vec3::Y), Vec3::Z).unwrap();
+            let curve = crate::CurveSource::Sketch { plane, segs: vec![Seg2::Line { a: Vec2::ZERO, b: Vec2::new(20.0, 0.0) }] };
+            let meets = CurveMeets::Surface(&block, face.map(turn));
+            let (made, warning) = match_surface_to_curve(sheet, &[turn(on)], curve, meets, true).unwrap_or_else(|e| panic!("turned {degrees}: {e}"));
+            assert!(warning.is_none(), "{warning:?}");
+            made
+        };
+        let normals = |made: &Body| {
+            let patch = Patch::of(made.record(), 0).unwrap();
+            (0..=40).map(|k| patch.normal_near(turn(Vec3::new(25.0, f64::from(k) * 0.5, 0.0))).unwrap().0).collect::<Vec<_>>()
+        };
+        for (name, foot, up, normal) in [("level", Vec3::ZERO, Vec3::X, Vec3::Z), ("standing", Vec3::new(25.0, 0.0, 5.0), Vec3::Z, turn(Vec3::X))] {
+            let made = to_edge(&sheet(foot, up), foot + up * 10.0 + Vec3::Y * 10.0, None);
+            let area = the_area(&made);
+            assert!((area - 500.0).abs() < 1e-6, "{name}, turned {degrees}: {area} mm²");
+            assert!(normals(&made).iter().all(|n| n.dot(normal).abs() > 1.0 - 1e-12), "{name}, turned {degrees}");
+        }
+        let half = 3.0f64.sqrt() / 2.0;
+        let (foot, up) = (Vec3::new(25.0 - 25.0 * half, 0.0, 12.5), Vec3::new(half, 0.0, -0.5));
+        for (face, normal) in [(None, Vec3::Z), (Some(Vec3::new(25.0, 5.0, -4.0)), turn(Vec3::X)), (Some(Vec3::new(35.0, 5.0, 0.0)), Vec3::Z)] {
+            let made = to_edge(&sheet(foot, up), foot + up * 10.0 + Vec3::Y * 10.0, face);
+            assert!(normals(&made).iter().all(|n| n.dot(normal).abs() > 1.0 - 1e-9), "{face:?}, turned {degrees}");
+        }
+    }
+}
+
+/// A curve that runs from one face of its surface onto the next, which carries the first on, is
+/// met along both: a wall drawn as two lines in a row, and a line across their join. The sheet
+/// that stands above it in the wall's plane comes down to it flat, 25 × 20 mm².
+#[test]
+fn a_match_runs_on_from_face_to_face_of_its_surface() {
+    let leg = |a: f64, b: f64| Seg2::Line { a: Vec2::new(25.0, a), b: Vec2::new(25.0, b) };
+    let wall = |a: f64, b: f64| crate::extrude_sheet(&Plane::XY, &[vec![leg(a, b)]], -10.0, 5.0).unwrap();
+    let split = stitch(&[&wall(-5.0, 8.0), &wall(8.0, 25.0)], 1e-6).unwrap();
+    assert_eq!(split.face_count(), 2);
+    let sheet = crate::extrude_sheet(&Plane::XY, &[vec![leg(0.0, 20.0)]], 5.0, 25.0).unwrap();
+    let curve = crate::CurveSource::Sketch { plane: Plane::XY, segs: vec![leg(0.0, 20.0)] };
+    let (made, _) = match_surface_to_curve(&sheet, &[Vec3::new(25.0, 10.0, 15.0)], curve, CurveMeets::Surface(&split, None), true).unwrap();
+    let area = the_area(&made);
+    assert!((area - 500.0).abs() < 1e-6, "{area} mm²");
 }

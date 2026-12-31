@@ -6,7 +6,7 @@ use solidcraft_geom::Vec3Geom;
 
 use super::*;
 use crate::bridge::Continuity;
-use crate::matchsurf::match_surface_with_warning;
+use crate::matchsurf::{CurveMeets, match_surface_to_curve, match_surface_with_warning};
 use crate::rigor::{Rigor, with_rigor};
 use crate::surfaces::sheet_of;
 
@@ -375,10 +375,45 @@ fn a_face_that_cannot_be_sewn_back_is_kept_beside_and_said() {
     let upright = face(Vec3::ZERO, Y, Z, 10.0, 10.0);
     let sheet = sewn_up(&[&floor(), &upright], 1);
     let f = sheet.face_at(v(5.0, 5.0, 0.0), 1e-6).unwrap();
-    let (out, notes) = put_back(&sheet, &target_from(15.0), f, &upright, false).unwrap();
+    let (out, notes) = put_back(&sheet, Some(&target_from(15.0)), f, &upright, false).unwrap();
     println!("{} faces, {} shared, {notes:?}", out.face_count(), shared_count(&out));
     assert_eq!((out.face_count(), shared_count(&out)), (2, 0));
     assert!(notes.first().is_some_and(|n| n.starts_with("the rebuilt face could not be joined to the faces next to it (")), "{notes:?}");
+}
+
+/// A match to a sketch's curve (#34058) keeps the other faces as one to a body's edges does, nothing
+/// said: the floor out to the line x = 15, met in position or tangent to X, is 150 mm² and its upright
+/// 100, joined on x = 0; without `keep_others` the floor is alone. The round wall on its disc, matched
+/// to the circle of radius 10 at z = 15, is 2π·10·15 and stays joined to the disc, π·10², its kept
+/// side built through as many stations as that takes, within the sewing distance d: to d of the
+/// wall's and the disc's area for each mm of the edge between them, 2π·10, and d·15 for each radian
+/// the edge turns, 2π.
+#[test]
+fn a_match_to_a_curve_keeps_the_other_faces_too() {
+    let sheet = sewn_up(&[&floor(), &face(Vec3::ZERO, Y, Z, 10.0, 10.0)], 1);
+    let line = || crate::CurveSource::Sketch { plane: Plane::XY, segs: vec![Seg2::Line { a: Vec2::new(15.0, 0.0), b: Vec2::new(15.0, 10.0) }] };
+    let on_floor = v(5.0, 5.0, 0.0);
+    for meets in [CurveMeets::Position, CurveMeets::Direction(X)] {
+        let (out, warning) = match_surface_to_curve(&sheet, &[on_floor], line(), meets, true).unwrap();
+        assert_eq!((out.face_count(), shared_count(&out), warning), (2, 1, None));
+        assert!((area(&out) - 250.0).abs() < 1e-6, "{}", area(&out));
+        let history = out.history().unwrap();
+        assert_eq!((history.operands, history.faces.iter().filter(|f| f.change == Change::Kept).count()), (1, 1));
+        let (lone, _) = match_surface_to_curve(&sheet, &[on_floor], line(), meets, false).unwrap();
+        assert!(lone.face_count() == 1 && (area(&lone) - 150.0).abs() < 1e-6, "{}", area(&lone));
+    }
+
+    let circle = Loop2::circle(Vec2::new(0.0, 0.0), 10.0);
+    let wall = crate::extrude_sheet(&Plane::XY, std::slice::from_ref(&circle.segs), 0.0, 10.0).unwrap();
+    let disc = crate::patch_region(&Plane::XY, &Region2 { outer: circle.clone(), holes: vec![] }).unwrap();
+    let sheet = crate::stitch(&[&disc, &wall], 1e-6).unwrap();
+    let d = 10.0 * sheet.tolerance();
+    let rim = crate::CurveSource::Sketch { plane: Plane { origin: v(0.0, 0.0, 15.0), x: X, y: Y }, segs: circle.segs };
+    let (out, warning) = match_surface_to_curve(&sheet, &[v(-10.0, 0.0, 5.0)], rim, CurveMeets::Position, true).unwrap();
+    assert_eq!((out.face_count(), warning), (2, None));
+    assert_eq!(shared_count(&out), shared_count(&sheet), "still joined");
+    let (want, turn) = (400.0 * std::f64::consts::PI, std::f64::consts::TAU);
+    assert!((area(&out) - want).abs() < d * (2.0 * 10.0 + 15.0) * turn, "{} for {want}", area(&out));
 }
 
 /// Two faces apart in one body (as Surface Offset keeps them): the one the match does not touch
