@@ -837,8 +837,8 @@ pub(super) fn quarter_turn_x() -> solidcraft_doc::Mat {
 }
 
 /// The design state a rebuilt-history insert may change: the document, its evaluated model, what
-/// is hidden, and the counters and editor state that go with them. When the insert fails they are put back, so
-/// the file's solids import into the design exactly as it was.
+/// is hidden, and the counters and editor state that go with them. When the insert fails they are
+/// put back, so the file's solids import into the design exactly as it was.
 struct DesignSnapshot {
     doc: std::sync::Arc<Document>,
     model: solidcraft_doc::Model,
