@@ -2240,7 +2240,7 @@ mod tests {
             assert!(label.chars().count() <= 13, "{id}: {label}");
             assert!(english.values().any(|value| value == label), "untranslated ribbon label {label}");
         }
-        assert_eq!(ribbon_button_label(solidcraft_engine_app::find_command("sketch.create").unwrap()), "2D Sketch");
+        assert_eq!(ribbon_button_label(solidcraft_engine_app::find_command("sketch.create").unwrap()), "New Sketch");
         assert_eq!(solidcraft_engine_app::find_command("sketch.create").unwrap().label, "Create Sketch");
         let construction = crate::sketch_families::family("sketch.construction_line").unwrap();
         assert_eq!(ribbon_family_label(construction), "X-Lines");

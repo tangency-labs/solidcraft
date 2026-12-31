@@ -94,6 +94,69 @@ fn a_command_computed_off_the_thread_is_not_evaluated_again() {
     assert!((v - (12500.0 - hole)).abs() < 1.0, "{v}");
 }
 
+/// #13480: a feature's value changed on the model computes off the window thread too, typed in its
+/// box or dragged by its arrowhead, and an expression that can't be read says so.
+#[test]
+fn a_value_changed_on_the_model_computes_off_the_window_thread() {
+    let mut h = block_boss_hole();
+    let volume = |h: &mut Harness| h.app.run("inspect.measure", json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+    let before = volume(&mut h);
+    let rows = h.app.run("parameters.list", json!({})).unwrap();
+    let length = rows["parameters"].as_array().unwrap().iter().find(|r| r["value"] == 60.0).unwrap()["name"].as_str().unwrap().to_string();
+    crate::feature_dims::change(&mut h.app, &length, "70 mm".into());
+    assert!(h.app.computing_since().is_some(), "computing");
+    assert_eq!(volume(&mut h), before, "the design is as it was while it computes");
+    until_settled(&mut h);
+    let v = volume(&mut h);
+    assert!((v - before - 2000.0).abs() < 1.0, "{v}");
+    crate::feature_dims::change(&mut h.app, &length, "70 mm +".into());
+    until_settled(&mut h);
+    assert_eq!(volume(&mut h), v);
+}
+
+/// A value changed on the model is not lost to a save (#13480): one started while the change still
+/// computes writes the design with it, and a change that is done while a save runs waits for its end.
+#[test]
+fn a_value_changed_on_the_model_is_not_lost_to_a_save() {
+    let mut h = block_boss_hole();
+    // Asked of the session: the window refuses commands while a save runs.
+    let volume = |h: &mut Harness| h.app.session.execute("inspect.measure", &json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+    let before = volume(&mut h);
+    let rows = h.app.run("parameters.list", json!({})).unwrap();
+    let length = rows["parameters"].as_array().unwrap().iter().find(|r| r["value"] == 60.0).unwrap()["name"].as_str().unwrap().to_string();
+    let path = std::env::temp_dir().join(format!("solidcraft-value-and-save-{}.scraft", std::process::id()));
+    // Two changes: the second waits its turn, and both are in the file.
+    crate::feature_dims::change(&mut h.app, &length, "65 mm".into());
+    crate::feature_dims::change(&mut h.app, &length, "70 mm".into());
+    assert!(h.app.computing_since().is_some(), "computing");
+    crate::save_job::start(&mut h.app, "file.save_as", json!({"path": path.to_string_lossy()}));
+    assert!((volume(&mut h) - before - 2000.0).abs() < 1.0, "in before the save");
+    for _ in 0..500 {
+        if h.app.saving.is_none() {
+            break;
+        }
+        h.frames(1);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut saved = solidcraft_engine_app::session();
+    saved.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
+    let v = saved.execute("inspect.measure", &json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert!((v - before - 2000.0).abs() < 1.0, "{v}");
+    // A save under way when the change is done.
+    crate::feature_dims::change(&mut h.app, &length, "80 mm".into());
+    let (_held, done) = std::sync::mpsc::channel();
+    h.app.saving = Some(crate::save_job::Saving::single("file.save", done, Default::default()));
+    for _ in 0..30 {
+        h.frames(1);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(h.app.computing_since().is_some(), "waits for the save");
+    h.app.saving = None;
+    until_settled(&mut h);
+    assert!((volume(&mut h) - before - 4000.0).abs() < 1.0);
+}
+
 /// A parameter change computed off the window thread runs here without computing a feature
 /// again, even with the evaluation cache emptied meanwhile (a design whose states pass its
 /// budget): it evaluates once before its sketch stores the new solution and once after, and the
@@ -243,6 +306,81 @@ fn cancel_on_the_computing_toast_gives_up_on_the_move() {
     h.app.run_heavy("timeline.roll_to", json!({"position": 1})).unwrap();
     until_settled(&mut h);
     assert_eq!(marker(&h), Some(1));
+}
+
+/// A sketch being edited with three loose lines in it (12 degrees of freedom), and an Auto
+/// Constrain started from the ribbon that is held computing until the returned sender is used.
+fn auto_constraining() -> (Harness, std::sync::mpsc::Sender<()>) {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.operations_panel = false;
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    for (a, b) in [([5, 5], [30, 5]), ([40, 8], [40, 25]), ([10, 30], [25, 42])] {
+        h.app.run("sketch.line", json!({"points": [a, b]})).unwrap();
+    }
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    let (go, gate) = std::sync::mpsc::channel();
+    h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
+    h.step(&json!({"start": "sketch.auto_constrain"})).unwrap();
+    assert!(h.app.auto_constraining(), "it computes beside the window");
+    (h, go)
+}
+
+/// The constraints and dimensions of the design's only sketch.
+fn constraints(h: &Harness) -> usize {
+    let id = h.app.session.doc.features.first().map(|f| f.id).unwrap();
+    solidcraft_engine::cmd::family_support::read_sketch(&h.app.session.doc, id).unwrap().constraints.len()
+}
+
+/// Auto Constrain solves the sketch up to thousands of times: the window goes on meanwhile, with
+/// the "Computing" toast and its Cancel, and the sketch being edited is no reason to wait (#40053).
+#[test]
+fn auto_constrain_computes_off_the_window_thread_and_lands_in_the_open_sketch() {
+    let (mut h, go) = auto_constraining();
+    h.frames(2);
+    assert_eq!(constraints(&h), 0, "the sketch is as it was while it computes");
+    assert!(crate::scenario::handle_at("toast:computing:cancel").is_some(), "the toast has a Cancel");
+    go.send(()).unwrap();
+    until_settled(&mut h);
+    // One horizontal and one vertical line, then a dimension for each of the 10 freedoms left.
+    assert_eq!(constraints(&h), 12);
+    assert!(h.app.session.active_sketch.is_some(), "the sketch stays open");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(constraints(&h), 0, "one step to undo");
+}
+
+#[test]
+fn cancel_on_the_computing_toast_gives_up_on_auto_constrain() {
+    let (mut h, go) = auto_constraining();
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "toast:computing:cancel"}})).unwrap();
+    go.send(()).unwrap();
+    until_settled(&mut h);
+    assert!(!h.app.auto_constraining());
+    assert_eq!(constraints(&h), 0);
+    assert!(h.app.session.active_sketch.is_some(), "the sketch stays open");
+}
+
+/// Finish Sketch waits for the Auto Constrain it was asked after; Cancel Sketch gives it up.
+#[test]
+fn leaving_the_sketch_while_auto_constrain_computes() {
+    let (mut h, go) = auto_constraining();
+    h.app.finish_sketch();
+    assert!(h.app.session.active_sketch.is_some(), "Finish waits its turn");
+    // For the Auto Constrain, and for the Finish behind it.
+    go.send(()).unwrap();
+    go.send(()).unwrap();
+    until_settled(&mut h);
+    assert!(h.app.session.active_sketch.is_none());
+    assert_eq!(constraints(&h), 12);
+
+    let (mut h, go) = auto_constraining();
+    h.app.cancel_sketch();
+    drop(go);
+    until_settled(&mut h);
+    assert!(h.app.session.active_sketch.is_none() && !h.app.auto_constraining());
+    assert!(h.app.session.doc.features.is_empty(), "the new sketch is gone");
+    assert!(!h.app.status.as_ref().is_some_and(|(_, _, error)| *error), "{:?}", h.app.status);
 }
 
 /// A feature edit applying has the dialog's own Cancel, so its toast has none.
@@ -4324,6 +4462,43 @@ fn paste_new_computes_off_the_window_thread_and_then_selects_the_copies() {
     assert!(h.app.pastes.is_empty());
 }
 
+/// A paste waits for the sketch opened while it computed, and an Auto Constrain of that sketch goes
+/// past it: it lands in the open sketch, and after Finish Sketch the copies are in, once.
+#[test]
+fn auto_constrain_goes_past_a_paste_that_waits_for_the_sketch() {
+    let mut h = two_copied_parts();
+    let (before, features) = (component_names(&h), h.app.session.doc.features.len());
+    let release = hold_work(&mut h);
+    assert!(crate::edit_clipboard::paste_as(&mut h.app, None, true));
+    h.app.run("select.clear", json!({})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    let sketch = h.app.session.active_sketch.unwrap();
+    for (a, b) in [([5, 5], [30, 5]), ([40, 8], [40, 25]), ([10, 30], [25, 42])] {
+        h.app.run("sketch.line", json!({"points": [a, b]})).unwrap();
+    }
+    h.step(&json!({"start": "sketch.auto_constrain"})).unwrap();
+    assert!(h.app.auto_constraining(), "it waits its turn behind the paste that computes");
+    let constraints = |h: &Harness| solidcraft_engine::cmd::family_support::read_sketch(&h.app.session.doc, sketch).unwrap().constraints.len();
+    assert_eq!(constraints(&h), 0);
+    drop(release);
+    for _ in 0..500 {
+        if !h.app.auto_constraining() {
+            break;
+        }
+        h.frames(1);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(constraints(&h), 12, "{:?}", status(&h));
+    assert_eq!(h.app.session.active_sketch, Some(sketch), "the sketch stays open");
+    assert_eq!(component_names(&h), before, "the paste waits for the sketch to close");
+    h.app.finish_sketch();
+    until_settled(&mut h);
+    assert!(h.app.session.active_sketch.is_none());
+    assert_eq!(constraints(&h), 12);
+    assert_eq!(component_names(&h).len(), before.len() + 2, "both copies are in, once: {:?}", status(&h));
+    assert_eq!(h.app.session.doc.features.len(), 2 * features + 1, "their histories, and the sketch");
+}
+
 /// Cancel leaves the design as it was and drops the copies still waiting; the same paste can be
 /// asked for again.
 #[test]
@@ -4699,4 +4874,121 @@ fn bodies_of_another_design_paste_off_the_window_thread_into_a_group() {
     assert!(said.0.starts_with("Pasted Alpha as imported bodies (without their history)") && !said.1, "{said:?}");
     let groups = &h.app.session.doc.browser_groups;
     assert!(groups.len() == 1 && groups.iter().all(|group| group.has_item("Alpha")), "{groups:?}");
+}
+
+/// A 40 x 30 x 20 block and a pin beside it, the block's feature copied.
+fn copied_block() -> (Harness, u64) {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "name": "Block"})).unwrap();
+    h.app.run("solid.cylinder", json!({"base": [100, 0, 0], "axis": [0, 0, 1], "radius": 2, "height": 30, "name": "Pin"})).unwrap();
+    copy_feature(&mut h, "Block");
+    let pin = h.app.session.doc.find_feature("Pin").unwrap().id;
+    h.app.status = None;
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    (h, pin)
+}
+
+fn copy_feature(h: &mut Harness, name: &str) {
+    let id = h.app.session.doc.find_feature(name).unwrap().id;
+    h.app.run("select.set", json!({"items": [{"type": "feature", "id": id}]})).unwrap();
+    assert!(crate::edit_clipboard::copy(&mut h.app));
+}
+
+fn feature_names(h: &Harness) -> Vec<String> {
+    h.app.session.doc.features.iter().map(|f| f.name.clone()).collect()
+}
+
+/// Paste of copied features held the window until each was built and checked (#43814). They come in
+/// whole, in one undo step; what is picked meanwhile stays picked, and what is copied meanwhile is
+/// what the next Paste pastes, not this one.
+#[test]
+fn copied_features_paste_off_the_window_thread() {
+    let (mut h, pin) = copied_block();
+    let undo = h.app.session.undo.len();
+    let release = hold_work(&mut h);
+    assert!(crate::edit_clipboard::paste(&mut h.app, None));
+    h.frames(3);
+    assert!(h.app.computing_since().is_some() && h.app.can_cancel_computing(), "it computes beside the window");
+    assert_eq!(feature_names(&h), ["Block", "Pin"], "nothing half pasted");
+    copy_feature(&mut h, "Pin");
+    drop(release);
+    let window = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
+    solidcraft_engine::doc::progress::watch(window.clone(), || until_settled(&mut h));
+    assert_eq!(window.features(), (0, 0), "nothing is evaluated on the window thread");
+    assert_eq!(feature_names(&h), ["Block", "Pin", "Block (2)"], "{:?}", status(&h));
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    assert_eq!(h.app.session.selection, [Sel::Feature { id: pin }]);
+    assert!(h.app.pastes.is_empty());
+    h.app.apply_gate = None;
+    assert!(crate::edit_clipboard::paste(&mut h.app, None));
+    until_settled(&mut h);
+    assert_eq!(feature_names(&h).last().map(String::as_str), Some("Pin (2)"), "{:?}", status(&h));
+}
+
+/// The design changed while the paste computed: it is computed again, still from what was copied
+/// when it was asked for.
+#[test]
+fn a_feature_paste_computed_again_pastes_what_was_copied_then() {
+    let (mut h, _) = copied_block();
+    let release = hold_work(&mut h);
+    assert!(crate::edit_clipboard::paste(&mut h.app, None));
+    copy_feature(&mut h, "Pin");
+    h.app.run("parameters.change", json!({"name": "gap", "expression": "5 mm"})).unwrap();
+    drop(release);
+    until_settled(&mut h);
+    assert_eq!(feature_names(&h), ["Block", "Pin", "Block (2)"], "{:?}", status(&h));
+    assert_eq!(h.app.session.clipboard.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["Pin"], "the later copy stays copied");
+}
+
+/// Cancel leaves the design as it was, and the timeline menu's Paste can be asked for again.
+#[test]
+fn a_cancelled_feature_paste_changes_nothing() {
+    let (mut h, _) = copied_block();
+    let (doc, undo) = (h.app.session.doc.clone(), h.app.session.undo.len());
+    let menu = crate::ui_kit::Item::action("timeline.paste", "Paste", "paste").with(json!({}));
+    let release = hold_work(&mut h);
+    crate::context_menu::run_item(&mut h.app, &menu, egui::Pos2::ZERO);
+    assert!(h.app.can_cancel_computing(), "the menu's Paste computes beside the window too");
+    h.app.cancel_computing();
+    drop(release);
+    h.frames(5);
+    assert!(std::sync::Arc::ptr_eq(&doc, &h.app.session.doc));
+    assert_eq!((h.app.session.undo.len(), h.app.pastes.len(), status(&h)), (undo, 0, None));
+    h.app.apply_gate = None;
+    crate::context_menu::run_item(&mut h.app, &menu, egui::Pos2::ZERO);
+    until_settled(&mut h);
+    assert_eq!(feature_names(&h), ["Block", "Pin", "Block (2)"], "{:?}", status(&h));
+}
+
+/// A sketch copied in another design comes in beside the window and goes into the group whose menu
+/// pasted it. Copying another there meanwhile changes nothing.
+#[test]
+fn sketches_of_another_design_paste_off_the_window_thread_into_a_group() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let copied = |name: &str| {
+        let mut other = solidcraft_engine_app::session();
+        other.execute("sketch.create", &json!({"plane": "XY", "name": name})).unwrap();
+        other.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": [20, 10]})).unwrap();
+        other.execute("sketch.finish", &json!({})).unwrap();
+        let id = other.doc.features[0].id;
+        other.execute("timeline.copy", &json!({"features": [id]})).unwrap();
+        other.foreign_copy.clone().unwrap()
+    };
+    let group = h.app.run("browser.group", json!({"component": 0, "folder": "sketches", "name": "Copies"})).unwrap()["group"].clone();
+    let group = solidcraft_engine::doc::ids::ObjectId::from_json(&group).unwrap();
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    let release = hold_work(&mut h);
+    h.app.foreign_copy = Some(copied("Outline"));
+    h.app.clipboard_stamp += 1;
+    assert!(crate::edit_clipboard::paste_into_group(&mut h.app, None, Some((0, Vec::new())), Some(group), "sketches"));
+    h.app.foreign_copy = Some(copied("Other"));
+    h.app.session.foreign_copy = Some(copied("Other"));
+    assert!(feature_names(&h).is_empty() && h.app.can_cancel_computing(), "it computes beside the window");
+    drop(release);
+    until_settled(&mut h);
+    assert_eq!(feature_names(&h), ["Outline"], "{:?}", status(&h));
+    let id = h.app.session.doc.features[0].id.to_string();
+    assert!(h.app.session.doc.browser_groups.iter().any(|g| g.id == group && g.has_item(&id)));
 }

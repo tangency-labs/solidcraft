@@ -10,7 +10,7 @@ SKETCH appears during sketch editing; with Preferences › Interface › **Keep 
 
 | Tab | Section | Command ids, in menu order |
 |---|---|---|
-| MODEL | SKETCH | **`sketch.create`**, **`sketch.create3d`** |
+| MODEL | SKETCH | **`sketch.create`**, **`sketch.create3d`**, `sketch.edit` |
 | MODEL | CREATE | **`solid.extrude`**, **`solid.revolve`**, **`solid.hole`**, `solid.sweep`, `solid.loft`, `solid.box`, `solid.cylinder`, `solid.sphere`, `solid.torus`, `solid.cone`, `solid.pipe`, `solid.bounding_solid`, `solid.thread`, `solid.boundary_fill`, `solid.coil`, `solid.rib`, `solid.web`, `solid.emboss`, `plastic.boss`, `plastic.lip`, `plastic.snap_fit`, `plastic.rest` |
 | MODEL | MODIFY | **`solid.fillet`**, **`solid.chamfer`**, `solid.vertex_chamfer`, **`solid.shell`**, **`solid.press_pull`**, `sheet.convert`, `solid.combine`, `solid.scale`, `solid.offset_face`, `solid.draft`, `solid.split_face`, `solid.split_body`, `solid.replace_face`, `solid.remove`, `timeline.delete`, `face.delete` |
 | MODEL | ARRANGE | **`solid.move`**, **`solid.mirror`**, **`solid.pattern.rectangular`**, `solid.align`, `solid.pattern.circular`, `solid.pattern.path` |
@@ -132,7 +132,7 @@ Explicit command-id lists override the default placement mapping. Shared command
 - Save As Mesh (`file.save_mesh`), previously MESH / MODIFY, is in INSERT / FILES. The existing File menu continues to offer it.
 - The selection filter, previously in SELECT on multiple tabs including UTILITIES, is in VIEW / SELECT. This is a populated control group, although it has no command ids.
 - MODEL’s Pattern button uses the existing `solid.pattern.rectangular` command; Circular and Path stay in its menu. No generic pattern command is registered.
-- MODEL / SKETCH and SURFACE / SKETCH hold only the two commands that start a sketch, 2D Sketch (`sketch.create`) and 3D Sketch (`sketch.create3d`, #19426). 3D Sketch starts a 3D sketch with no plane to choose and opens 3D Line in it. Edit Sketch (`sketch.edit`) is on no panel: double-click the sketch, use its right-click menu, or search. Infinite Line (`sketch.infinite`) is in SKETCH / CREATE.
+- MODEL / SKETCH and SURFACE / SKETCH have two buttons that start a sketch, New Sketch (`sketch.create`) and 3D Sketch (`sketch.create3d`, #19426). 3D Sketch starts a 3D sketch with no plane to choose and opens 3D Line in it. Edit Sketch (`sketch.edit`) is in the menu of MODEL / SKETCH. Infinite Line (`sketch.infinite`) is in SKETCH / CREATE.
 - 3D SKETCH (#44209) is the contextual tab of a 3D sketch: the 3D drawing tools, and of the tools SKETCH has, those that take 3D curves. SKETCH stays the home of the shared tools. In a sketch started with 3D Sketch it shows in place of SKETCH, and the tools that draw only on a sketch plane do not start; on a plane that was picked, with 3D Sketch turned on in the Sketch Palette, both tabs show and 3D SKETCH is selected.
 - Extending a surface by a law (a strip leaving the edges at an angle, #22415) is the Law type of the existing Extend window (`surface.extend`, SURFACE / EDIT), not a command of its own; a law extension's History row shows its own icon, `surface_extend_law`.
 - Physical Properties maps to the existing `component.properties` command. Material data checks map to `material.properties.validate`. Calibrate maps to the existing canvas editor (`canvas.edit`).

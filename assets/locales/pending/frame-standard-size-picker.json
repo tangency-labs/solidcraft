@@ -1,0 +1,65 @@
+{
+  "en": {
+    "ui.frame_member.profile_standard": "Standard Size",
+    "ui.frame_member.section_summary": "Dimensions",
+    "ui.frame_member.size_family": "Family",
+    "ui.frame_member.standard_ref": "Standard",
+    "ui.frame_member.standard_size": "Size"
+  },
+  "ar": {
+    "ui.frame_member.profile_standard": "مقاس قياسي",
+    "ui.frame_member.section_summary": "الأبعاد",
+    "ui.frame_member.size_family": "الفئة",
+    "ui.frame_member.standard_ref": "المعيار",
+    "ui.frame_member.standard_size": "المقاس"
+  },
+  "de": {
+    "ui.frame_member.profile_standard": "Normprofil",
+    "ui.frame_member.section_summary": "Abmessungen",
+    "ui.frame_member.size_family": "Profilreihe",
+    "ui.frame_member.standard_ref": "Norm",
+    "ui.frame_member.standard_size": "Größe"
+  },
+  "fr": {
+    "ui.frame_member.profile_standard": "Taille standard",
+    "ui.frame_member.section_summary": "Dimensions",
+    "ui.frame_member.size_family": "Famille",
+    "ui.frame_member.standard_ref": "Norme",
+    "ui.frame_member.standard_size": "Taille"
+  },
+  "he": {
+    "ui.frame_member.profile_standard": "מידה תקנית",
+    "ui.frame_member.section_summary": "מידות",
+    "ui.frame_member.size_family": "סדרה",
+    "ui.frame_member.standard_ref": "תקן",
+    "ui.frame_member.standard_size": "מידה"
+  },
+  "ja": {
+    "ui.frame_member.profile_standard": "規格サイズ",
+    "ui.frame_member.section_summary": "寸法",
+    "ui.frame_member.size_family": "規格シリーズ",
+    "ui.frame_member.standard_ref": "規格",
+    "ui.frame_member.standard_size": "サイズ"
+  },
+  "ko": {
+    "ui.frame_member.profile_standard": "규격 치수",
+    "ui.frame_member.section_summary": "치수",
+    "ui.frame_member.size_family": "시리즈",
+    "ui.frame_member.standard_ref": "규격",
+    "ui.frame_member.standard_size": "치수"
+  },
+  "vi": {
+    "ui.frame_member.profile_standard": "Kích thước tiêu chuẩn",
+    "ui.frame_member.section_summary": "Kích thước mặt cắt",
+    "ui.frame_member.size_family": "Dòng thép",
+    "ui.frame_member.standard_ref": "Tiêu chuẩn",
+    "ui.frame_member.standard_size": "Kích thước"
+  },
+  "zh": {
+    "ui.frame_member.profile_standard": "标准规格",
+    "ui.frame_member.section_summary": "尺寸",
+    "ui.frame_member.size_family": "系列",
+    "ui.frame_member.standard_ref": "标准",
+    "ui.frame_member.standard_size": "规格"
+  }
+}

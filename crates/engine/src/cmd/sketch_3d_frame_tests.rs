@@ -2754,8 +2754,8 @@ fn a_3d_point_is_held_on_a_planar_face_and_dimensioned_from_it() {
 }
 
 /// A 3D point held on the top face of a further placement of a part (`Block (Part:2)`, the box
-/// 30 up) keeps following that face once the part, then the body, is renamed (`Block (Panel:2)`,
-/// then `Lid (Panel:2)`): a taller box lifts it, in the session and in the reopened design.
+/// 30 up) keeps following that face once the part, then the body, then the placement is renamed
+/// (`Block (Panel:2)`, `Lid (Panel:2)`, then `Lid (Cover)`): a taller box lifts it, in the session and in the reopened design.
 #[test]
 fn a_3d_point_on_a_further_placements_face_follows_renames() {
     let mut s = Session::default();
@@ -2769,11 +2769,12 @@ fn a_3d_point_on_a_further_placements_face_follows_renames() {
     run(&mut s, "sketch.constraint.on_plane", json!({"point": q, "plane": {"face": [5, 5, 40], "body": "Block (Part:2)"}}));
     near(fit(&s, &q, 0), Vec3::new(5.0, 5.0, 40.0));
     run(&mut s, "sketch.finish", json!({}));
-    for (k, (cmd, p)) in
-        [("component.rename", json!({"component": "Part", "name": "Panel"})), ("body.rename", json!({"body": "Block", "name": "Lid"}))]
-            .into_iter()
-            .enumerate()
-    {
+    let renames = [
+        ("component.rename", json!({"component": "Part", "name": "Panel"})),
+        ("body.rename", json!({"body": "Block", "name": "Lid"})),
+        ("occurrence.rename", json!({"occurrence": "Panel:2", "name": "Cover"})),
+    ];
+    for (k, (cmd, p)) in renames.into_iter().enumerate() {
         run(&mut s, cmd, p.clone());
         let h = 15.0 + 5.0 * k as f64;
         run(&mut s, "parameters.change", json!({"name": "h", "expression": format!("{h} mm")}));
@@ -2909,9 +2910,33 @@ fn a_paste_with_its_body_and_plane_is_held_to_the_copies() {
     let (copy, shelf) = (pasted_id(&reply, "Path"), pasted_id(&reply, "Shelf"));
     near(solved_fit(&s, copy, &q, 0), Vec3::new(103.0, 4.0, 40.0));
     near(solved_fit(&s, copy, &r, 0), Vec3::new(106.0, 4.0, 35.0));
-    let planes: Vec<_> = s.doc.sketch(copy).unwrap().wire_constraints.iter().filter_map(|c| c.kind.model_plane()).map(|p| p.source.clone()).collect();
-    assert!(planes.contains(&solidcraft_sketch::LinkSource::ConstructionPlane { feature: shelf }), "{planes:?}");
-    assert!(planes.iter().all(|p| p.bodies() != ["Body1"]), "{planes:?}");
+    let state = s.model.state();
+    let planes: Vec<_> = state.sketch(copy).unwrap().sketch.wire_constraints.iter().filter_map(|c| c.kind.model_plane()).collect();
+    assert_eq!(planes.len(), 2, "{planes:?}");
+    assert!(planes.iter().any(|p| p.source == solidcraft_sketch::LinkSource::ConstructionPlane { feature: shelf }), "{planes:?}");
+    let face = planes.iter().find(|p| matches!(p.source, solidcraft_sketch::LinkSource::Face { .. })).unwrap();
+    let bodies = face.source.bodies();
+    assert!(bodies.len() == 1 && bodies[0] != "Body1" && state.body(bodies[0]).is_some(), "{face:?}");
+    assert!(face.resolved_face.is_some(), "the copied body has the face: {face:?}");
+}
+
+/// The original is deleted and its plane turned before the paste: a move along the plane as it is
+/// now is no distance from it.
+#[test]
+fn a_moved_paste_goes_by_the_plane_as_it_is_now() {
+    let mut s = Session::default();
+    let (_, _, r) = path_on_a_face_and_a_shelf(&mut s);
+    run(&mut s, "timeline.copy", json!({"features": ["Path"]}));
+    run(&mut s, "timeline.delete", json!({"feature": "Path"}));
+    let turned = json!({"feature": "Shelf", "command": "construct.plane.offset", "params": {"base": "XZ", "offset": 0}});
+    run(&mut s, "timeline.redefine", turned);
+    let reply = run(&mut s, "timeline.paste", json!({"translate": [2, 0, 7]}));
+    assert_eq!(reply["errors"], json!([]), "{reply}");
+    assert_eq!(reply["notices"], json!([]), "{reply}");
+    let copy = pasted_id(&reply, "Path");
+    let on = s.doc.sketch(copy).unwrap().wire_constraints[1].kind.clone();
+    assert!(matches!(on, solidcraft_sketch::WireConstraintKind::OnPlane { .. }), "{on:?}");
+    near(solved_fit(&s, copy, &r, 0), Vec3::new(8.0, 0.0, 12.0));
 }
 
 /// A face or plane that is gone when the copy is pasted: the paste names the constraint it leaves out.

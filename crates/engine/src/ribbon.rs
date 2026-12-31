@@ -21,10 +21,6 @@ pub struct Section {
 /// MANAGE, their canonical home.
 const CONFIGURE: &[&str] = &["parameters.change", "config.table", "config.configure"];
 
-/// What MODEL and SURFACE offer for sketches: starting a 2D or a 3D one. The drawing tools are on
-/// the tab the sketch opens, SKETCH or [`SKETCH_3D_TAB`].
-const START_SKETCH: &[&str] = &["sketch.create", "sketch.create3d"];
-
 /// Commands that stay for agents, MCP and scripts but are not offered to people: the sketch solves
 /// itself after every edit, so a Solve button (and the search hit for it) only confuses; drawn 3D
 /// points are moved with the triad that appears when one is clicked, not a Move button. People
@@ -104,7 +100,9 @@ pub const SECTIONS: &[Section] = &[
         ids: &["drawing.revision", "drawing.revise.planned", "drawing.revision.tag.add.planned"],
     },
     Section { tab: "DRAWING REVIEW", panel: "OUTPUT", promoted: 2, ids: &["drawing.export", "drawing.print"] },
-    Section { tab: "MODEL", panel: "SKETCH", promoted: 2, ids: START_SKETCH },
+    // New Sketch and 3D Sketch, with Edit Sketch in the menu. The drawing tools are on the tab the
+    // sketch opens, SKETCH or [`SKETCH_3D_TAB`].
+    Section { tab: "MODEL", panel: "SKETCH", promoted: 2, ids: &["sketch.create", "sketch.create3d", "sketch.edit"] },
     // Cell Grid cuts a sketch's area into a part, as Hole and Emboss do: it follows Hole in the menu.
     Section {
         tab: "MODEL",
@@ -146,7 +144,7 @@ pub const SECTIONS: &[Section] = &[
     // Only while a linked design is edited in place, pinned at the right as FINISH SKETCH is.
     Section { tab: "MODEL", panel: "FINISH EDITING", promoted: 1, ids: &["component.finish_edit"] },
     // Sketches drive surfaces too: the two sketch buttons lead the tab, as on MODEL.
-    Section { tab: "SURFACE", panel: "SKETCH", promoted: 2, ids: START_SKETCH },
+    Section { tab: "SURFACE", panel: "SKETCH", promoted: 2, ids: &["sketch.create", "sketch.create3d"] },
     Section {
         tab: "SURFACE",
         panel: "FORMS",
@@ -237,7 +235,7 @@ pub const SECTIONS: &[Section] = &[
     Section { tab: ASSEMBLE_MODE_TAB, panel: "POSITION", promoted: 3, ids: &["occurrence.align", "occurrence.ground", "occurrence.move"] },
     Section { tab: ASSEMBLE_MODE_TAB, panel: "MOTION", promoted: 2, ids: &["explode.create", "joint.drive"] },
     // What a drag on a part moves (`drag_scope`), as the Navigation Bar's Drag menu: one button
-    // opening the four choices, its icon the one chosen.
+    // opening the choices, its icon the one chosen.
     Section { tab: ASSEMBLE_MODE_TAB, panel: "DRAG", promoted: 1, ids: &["assembly.drag_scope"] },
     Section { tab: ASSEMBLE_MODE_TAB, panel: "FINISH ASSEMBLE", promoted: 2, ids: &["assemble.finish", "assemble.cancel"] },
     // The tab a Form opens while it is edited (`environment::Form`): the cage tools, and Finish
@@ -691,7 +689,7 @@ pub const RIBBON_LABELS: &[(&str, &str)] = &[
     ("sketch.constraint.coincident", "Coincident"),
     ("sketch.constraint.horizontal_vertical", "Horiz./Vert."),
     ("sketch.construction_line", "X-Lines"),
-    ("sketch.create", "2D Sketch"),
+    ("sketch.create", "New Sketch"),
     ("sketch.dimension", "Dimension"),
     ("sketch.finish", "Finish Sketch"),
     ("sketch.brush_3d", "3D Brush"),

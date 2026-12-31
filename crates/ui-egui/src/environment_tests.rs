@@ -46,11 +46,12 @@ fn a_3d_sketch_opens_its_own_tab_without_the_flat_tools() {
         assert!(!crate::workspace::visible_tabs(&h.app).contains(&"SKETCH"), "{start}");
         for flat in ["sketch.circle.center", "sketch.rectangle.two_point", "sketch.ellipse", "sketch.slot.center_point", "sketch.circle.two_tangent"]
         {
-            h.app.tool = None;
             h.app.status = None;
+            let last = h.app.last_command.clone();
             h.app.start(flat);
             h.frames(1);
-            assert!(h.app.tool.is_none(), "{flat} needs a sketch plane");
+            assert_eq!(h.app.tool.as_ref().map(|t| t.cmd), Some("sketch.line3d"), "{flat} leaves 3D Line running");
+            assert_eq!(h.app.last_command, last, "{flat}");
             let label = solidcraft_engine_app::find_command(flat).unwrap().label;
             let why = tr!(h.app, "sketch.needs_plane_in_3d", tool = h.app.tr_command(flat, label)).to_string();
             assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some(why.as_str()), "{flat}");
