@@ -1,4 +1,5 @@
 use serde_json::{Value, json};
+use solidcraft_geom::Vec3Geom as _;
 
 use super::{ScanStanding, ScanVertex};
 use crate::{Session, SurfaceAnalysis};
@@ -13,7 +14,9 @@ fn close(a: f64, b: f64) -> bool {
 /// The box and the triangle of #36509: 20 x 10 x 5 mm, its base centred at the origin, and one
 /// triangle whose corners lie 0.25 mm below, on and 0.25 mm above its top.
 fn box_and_scan(obj: &str) -> Session {
-    let dir = crate::tests::Folder::new("scan-map");
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    // One folder a scan: the tests run beside one another.
+    let dir = crate::tests::Folder::new(&format!("scan-map-{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     let path = dir.path("scan.obj");
     std::fs::write(&path, obj).unwrap();
     let mut s = Session::default();
@@ -176,9 +179,9 @@ fn a_probe_reads_the_nearest_vertex_and_the_closest_point() {
     for (x, y, z) in [(-2.0, -1.0, 4.75), (0.0, 1.0, 5.0), (2.0, -1.0, 5.25)] {
         // Just inside the corner, toward the middle of the triangle.
         let (at, vertex) = down(0.9 * x, 0.9 * y - 0.03).unwrap();
-        assert!((at - Vec3::new(x, y, z)).len() < 1e-9, "{at:?}");
+        assert!((at - Vec3::new(x, y, z)).length() < 1e-9, "{at:?}");
         let ScanVertex::Measured { distance, closest } = vertex else { panic!("{vertex:?}") };
-        assert!(close(distance, z - 5.0) && (closest - Vec3::new(x, y, 5.0)).len() < 1e-9, "{vertex:?}");
+        assert!(close(distance, z - 5.0) && (closest - Vec3::new(x, y, 5.0)).length() < 1e-9, "{vertex:?}");
     }
     assert_eq!(down(5.0, 0.0), None);
 }

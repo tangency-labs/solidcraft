@@ -1,5 +1,6 @@
 use cad_values::Vec3;
 use serde_json::{Value, json};
+use solidcraft_engine::geom::Vec3Geom as _;
 use solidcraft_engine::{ScanVertex, Sel, SurfaceAnalysis};
 
 use super::{COMMAND, Probe};
@@ -19,7 +20,7 @@ fn with_scan(obj: &str) -> Harness {
     std::fs::write(&path, obj).unwrap();
     h.app.run("solid.box", json!({"length": 20, "width": 10, "height": 5, "corner": [-10, -5, 0], "body_name": "Box"})).unwrap();
     h.app.run("file.insert_mesh", json!({"path": path, "units": "mm"})).unwrap();
-    h.run(&json!([{"call": "view.set", "params": {"view": "top"}}, {"frames": 2}])).unwrap();
+    h.run(&json!([{"call": "ui.view", "params": {"view": "top"}}, {"frames": 2}])).unwrap();
     h
 }
 
@@ -106,7 +107,7 @@ fn the_pointer_reads_the_distance_and_the_closest_point() {
     show(&mut h, json!({}));
     let line = |h: &Harness, at: [f64; 3]| super::probe(&h.app, (Vec3::new(at[0], at[1], 50.0), Vec3::new(0.0, 0.0, -1.0)));
     let found = line(&h, [-1.8, -0.95, 0.0]).expect("the corner under the box's top");
-    assert!((found.at - Vec3::new(-2.0, -1.0, 4.75)).len() < 1e-9);
+    assert!((found.at - Vec3::new(-2.0, -1.0, 4.75)).length() < 1e-9);
     let mm = |v: f64| crate::prefs::show_mm(&h.app, v, 1);
     let bare = |v: f64| crate::prefs::show_mm_bare(&h.app, v);
     let point = |p: [f64; 3]| p.map(bare).join(", ");

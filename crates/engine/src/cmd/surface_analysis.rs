@@ -2090,9 +2090,17 @@ mod tests {
         use crate::cmd::state::{COMPONENT_COLORS, CommandState, PERSISTENT_COMMANDS, SURFACE_TYPES, StateOverlay, command_state, ribbon_pressed};
         let mut s = Session::default();
         boxed(&mut s, 10.0);
+        let folder = crate::tests::Folder::new("command-state-scan");
+        let path = folder.path("scan.obj");
+        std::fs::write(&path, "v 1 1 10\nv 9 1 10\nv 1 9 10\nf 1 2 3\n").unwrap();
+        s.execute("file.insert_mesh", &json!({"path": path, "units": "mm"})).unwrap();
+        let state = s.world_state().unwrap();
+        let named = |mesh: bool| state.bodies.iter().find(|b| b.body.is_mesh() == mesh).unwrap().name.clone();
+        let (scan, body) = (named(true), named(false));
         let overlay = StateOverlay::default();
         for &id in PERSISTENT_COMMANDS.iter().chain([&COMPONENT_COLORS, &SURFACE_TYPES]) {
             let (on, off) = match id {
+                "inspect.scan_deviation" => (json!({"mesh": scan, "body": body}), json!({"clear": true})),
                 "inspect.section" => (json!({"plane": "XY"}), json!({"clear": true})),
                 "inspect.continuity" => (json!({"edges": [[5, 0, 0]]}), json!({"clear": true})),
                 COMPONENT_COLORS | SURFACE_TYPES => (json!({"enabled": true}), json!({"enabled": false})),

@@ -59,7 +59,7 @@ const THREADS: usize = 16;
 const CHUNK: usize = 1024;
 /// How opaque the body is drawn while the scan is coloured, so that a scan under its surface shows.
 const BODY_OPACITY: f64 = 0.25;
-/// The most measurements kept.
+/// The most measurements kept: the one shown, and the one before a change, for an undo of it.
 const KEPT: usize = 2;
 
 /// A point of the body measured to the scan.
@@ -383,7 +383,7 @@ impl ScanMapView {
 
     fn keep(&self, map: Arc<ScanMap>) {
         let mut kept = self.lock();
-        kept.maps.retain(|m| m.asked != map.asked);
+        kept.maps.retain(|m| !m.is_of(&map.asked, &map.stood));
         if kept.maps.len() >= KEPT {
             kept.maps.remove(0);
         }
