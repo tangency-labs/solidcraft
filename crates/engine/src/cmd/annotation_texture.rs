@@ -121,6 +121,7 @@ pub(super) fn texture_reply(s: &Session, annotations: &Annotations, id: u64) -> 
         sketch: None,
         component: plane.component,
         record: json(texture)?,
+        inspection: None,
         text: texture.indication.text().ok(),
         references: references(&texture.controls),
         status,
