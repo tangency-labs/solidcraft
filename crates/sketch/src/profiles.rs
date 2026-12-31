@@ -3231,9 +3231,6 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
     // linked (a projected edge, an included curve).
     let mut whole_loops: Vec<(Vec2, f64, bool)> = Vec::new();
     let mut edges: Vec<Edge> = Vec::new();
-    // The hairs: what a cut leaves at an end of a line or arc, no longer than the ends joined into
-    // one corner can lie apart.
-    let mut hairs: HashSet<usize> = HashSet::new();
     for (k, (ci, sh)) in shapes.iter().enumerate() {
         let mut ts = cuts.get(k).cloned().unwrap_or_default();
         ts.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -3309,9 +3306,6 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
                         let last = piece + 2 == ps.len();
                         let u = node(p, first.then(|| endpoints.map(|(a, _)| a)).flatten());
                         let v = node(q, last.then(|| endpoints.map(|(_, b)| b)).flatten());
-                        if analytic && !ts.is_empty() && (first || last) && p.dist(q) <= 2.0 * ENDPOINT_JOIN_TOL {
-                            hairs.insert(edges.len());
-                        }
                         edges.push(Edge {
                             seg: Seg2::Line { a: p, b: q },
                             u,
@@ -3364,9 +3358,6 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
                     let last = !full && piece + 2 == bounds.len();
                     let u = node(seg.start(), first.then(|| endpoints.map(|(a, _)| a)).flatten());
                     let v = node(seg.end(), last.then(|| endpoints.map(|(_, b)| b)).flatten());
-                    if !ts.is_empty() && (first || last) && (t1 - t0) * r <= 2.0 * ENDPOINT_JOIN_TOL {
-                        hairs.insert(edges.len());
-                    }
                     edges.push(Edge { seg, u, v, id: id.clone(), tag: None, coverage: coverage(piece), analytic, cut: !ts.is_empty(), curve: *ci });
                 }
             }
@@ -3374,11 +3365,17 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
     }
     let edge_count = edges.len();
     let mut short: Vec<usize> = (0..nodes.len()).collect();
-    // Beside a side drawn twice, a hair is a point: its ends become one node. It would leave its
-    // corner on one side of a line there and come back on the other, and the walk that takes it runs
-    // the areas on both sides into one. A second hair undid that where the two happened to be on one
-    // walk, so all of an island's go, at whichever corner. With no side drawn twice a hair is a gap
-    // the sketch keeps open, so it stays.
+    // A hair is what a cut leaves at an end of a line or arc, no longer than the ends joined into one
+    // corner can lie apart. Beside a side drawn twice it is a point: its ends become one node. It
+    // would leave its corner on one side of a line there and come back on the other, and the walk
+    // that takes it runs the areas on both sides into one. A second hair undid that where the two
+    // happened to be on one walk, so all of an island's go, at whichever corner. With no side drawn
+    // twice a hair is a gap the sketch keeps open, so it stays.
+    let hair = |e: &Edge| {
+        let (from, to) = (e.seg.start(), e.seg.end());
+        let at_end = |own: &Vec<Vec2>| own.iter().any(|p| p.dist(from) <= MERGE_TOL || p.dist(to) <= MERGE_TOL);
+        e.cut && e.analytic && e.seg.length() <= 2.0 * ENDPOINT_JOIN_TOL && by_curve.get(&e.curve).is_some_and(at_end)
+    };
     let drawn_twice = || {
         let side = |i: usize| match shapes.get(i).filter(|(ci, _)| analytic(*ci)).map(|s| s.1)? {
             Shape::Line { a, b } => Some(Seg2::Line { a, b }),
@@ -3394,11 +3391,9 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
             near.iter().any(|&j| overlap(i, j) && side(i).zip(side(j)).is_some_and(|(x, y)| one_path(&x, &y) && share_a_stretch(&x, &y, tol)))
         })
     };
-    if !hairs.is_empty() && drawn_twice() {
-        let mut k = 0;
+    if edges.iter().any(hair) && drawn_twice() {
         edges.retain(|e| {
-            k += 1;
-            if !hairs.contains(&(k - 1)) {
+            if !hair(e) {
                 return true;
             }
             union(&mut short, e.u, e.v);
