@@ -1755,16 +1755,26 @@ impl ConstantDistanceFs {
                 }
             }
         }
+        // On the inner side of an enclosing cylinder or sphere of radius R, the offset
+        // surface radius is R - r: every regular rolling ball lies strictly in [0, R),
+        // while r = R collapses onto the axis/centre and r > R inverts onto a spurious
+        // branch. Stepping one ULP below positive finite R via `from_bits(R.to_bits() - 1)`
+        // (exact IEEE-754 `next_down`, MSRV 1.85) keeps every representable root r < R
+        // reachable while preventing Newton clamping from entering the inverted branch
+        // r >= R. When the planar edge-wedge seed already overshoots `upper` (at or past
+        // the singularity), re-centering it at the midpoint `0.5 * upper` of [0, upper]
+        // keeps Newton on the regular branch while leaving seeds already below `upper`
+        // untouched.
         let upper = if self.solver.station_size().is_some() {
             match max_radius {
-                Some(limit) => limit * (1.0 - 1e-6),
+                Some(limit) => f64::from_bits(limit.to_bits().saturating_sub(1)),
                 None => f64::MAX,
             }
         } else {
             self.distance * 10.0
         };
-        if let Some(limit) = max_radius {
-            approx_radius = approx_radius.min(0.85 * limit);
+        if max_radius.is_some() && approx_radius >= upper {
+            approx_radius = 0.5 * upper;
         }
         *interval_mut(intervals, add(surface2_index, 2, OP)?, OP)? =
             Extent1d::from_min_max(0.0, upper);
@@ -5433,12 +5443,13 @@ mod tests {
         // Cylinder of radius 20 about +Z with outward normal (+X at u=0).
         let cyl = Cone::create_canonical_cylinder(
             &k,
-            &Axis2Placement::new(Vec3::ZERO, Vec3::X, Vec3::Z),
+            &Axis2Placement::new(Vec3::ZERO, Vec3::X, Vec3::Y),
             radius,
         )
         .unwrap();
         // Plane nearly tangent to the cylinder near (-2.923, -19.785, 42) so edge wedge ~169.4 deg
-        // and d * tan(w/2) ~ 42 > 20.
+        // and d * tan(w/2) ~ 42 > 20. Its raw normal X x (0, -sin(lean), cos(lean)) points along
+        // (0, -cos(lean), -sin(lean)), so plane_orient = -1 points into the shaft (+Y).
         let plane = Plane::new(
             Vec3::new(0.0, -15.0, 0.0),
             Vec3::X,
@@ -5447,7 +5458,7 @@ mod tests {
             &Extent2d::from_bounds(-30.0, -10.0, 30.0, 60.0),
         );
 
-        let run_init = |cyl_orient: f64, plane_orient: f64| {
+        let run_init = |cyl_orient: f64, plane_orient: f64, angle_deg: f64, z: f64, x: f64| {
             let mut solver = FilletSolver::new(1e-7, 0.35, 0.175);
             solver.chamfer = Some(chamfer);
             solver.orientations = [cyl_orient, plane_orient];
@@ -5470,7 +5481,6 @@ mod tests {
             let mut fs = ConstantDistanceFs { solver, distance };
             let mut intervals = ExtentNd::new(5);
             let mut periodicities = vec![false; 4];
-            // Pick cylinder point near (-2.923, -19.785, 42) (~261.6 deg around +Z from +X).
             let dom = fs
                 .solver
                 .rail(0)
@@ -5478,9 +5488,8 @@ mod tests {
                 .base_surface()
                 .natural_uv_domain_with_nurb(&k)
                 .unwrap();
-            let u_cyl = dom.min().x + (dom.max().x - dom.min().x) * (261.6 / 360.0);
-            let v_cyl = 42.0;
-            let mut guess_t = vec![u_cyl, v_cyl, -2.923, 42.0];
+            let u_cyl = dom.min().x + (dom.max().x - dom.min().x) * (angle_deg / 360.0);
+            let mut guess_t = vec![u_cyl, z, x, z];
             fs.load_initial_values(
                 &k,
                 None,
@@ -5497,19 +5506,130 @@ mod tests {
             (intervals.get(4).unwrap().max(), guess_t[4])
         };
 
-        // Inner side of cylinder (orient -1 points toward axis): capped strictly below R = 20.
-        let (upper_in, seed_in) = run_init(-1.0, 1.0);
+        let expected_upper = f64::from_bits(radius.to_bits() - 1);
+        // Inner side at narrow end (~261.6 deg, wedge ~169.4 deg): raw seed ~42 >= R = 20, so
+        // upper is one ULP below R and seed is re-centered at the interval midpoint 0.5 * upper.
+        let (upper_in, seed_in) = run_init(-1.0, -1.0, 261.6, 42.0, -2.923);
+        assert_eq!(upper_in, expected_upper);
         assert!(
-            upper_in < radius && upper_in > radius * (1.0 - 1e-4),
-            "enclosing cylinder upper bound {upper_in} must lie just below {radius}"
+            (seed_in - 0.5 * upper_in).abs() < 1e-12,
+            "overshooting seed {seed_in} must be re-centered at 0.5 * {upper_in}"
         );
+
+        // Inner side at 225 deg (exact third-quadrant midpoint of the rational NURBS cylinder,
+        // where raw seed ~9.48 < R): upper is still one ULP below R, and the in-range seed keeps
+        // its exact local edge-wedge value.
+        let (upper_wide, seed_wide) = run_init(-1.0, -1.0, 225.0, 0.0, -14.142_135_62);
+        assert_eq!(upper_wide, expected_upper);
+        let expected_wide = chamfer
+            .station_size()
+            .unwrap()
+            .scale(std::f64::consts::FRAC_1_SQRT_2 * det::cos(lean))
+            .unwrap()
+            .radius;
         assert!(
-            seed_in > 0.0 && seed_in < radius,
-            "enclosing cylinder seed {seed_in} must stay strictly below {radius}"
+            (seed_wide - expected_wide).abs() < 1e-12,
+            "in-range seed {seed_wide} must keep local edge-wedge value {expected_wide}"
         );
 
         // Outer side of cylinder (orient +1 points away from axis): uncapped.
-        let (upper_out, _) = run_init(1.0, -1.0);
+        let (upper_out, _) = run_init(1.0, 1.0, 261.6, 42.0, -2.923);
         assert_eq!(upper_out, f64::MAX);
+    }
+
+    /// A valid station whose exact rolling-ball radius lies strictly inside `(R * (1 - 1e-6), R)`
+    /// on the inner side of an enclosing cylinder of radius `R` remains reachable and solves to
+    /// its exact radius under the `R.next_down()` upper bound (#44030).
+    #[test]
+    fn constant_distance_station_setbacks_solve_just_below_enclosing_cylinder_radius() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::surface::cone::Cone;
+        use crate::surface::plane::Plane;
+        use crate::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize};
+
+        let k = Kernel::default();
+        let radius = 20.0;
+        let r_exact = 19.999_99; // R - r = 1e-5 => 1 - r/R = 5e-7 < 1e-6
+        let gap = radius - r_exact;
+        // Centre C = (-gap * sqrt(3)/2, -gap/2, 0) inside cylinder x^2 + y^2 = R^2,
+        // touching plane y = y0 = -gap/2 - r_exact from the +Y side (phi = 60 deg).
+        let y0 = -0.5 * gap - r_exact;
+        let setback = r_exact / 3.0_f64.sqrt();
+        let chamfer = ChamferDefinition::new(ChamferSize::Distances([setback; 2]), PI / 2.0)
+            .unwrap()
+            .at_every_station()
+            .unwrap();
+        let distance = chamfer.offsets().unwrap()[0] * std::f64::consts::SQRT_2;
+
+        let cyl = Cone::create_canonical_cylinder(
+            &k,
+            &Axis2Placement::new(Vec3::ZERO, Vec3::X, Vec3::Y),
+            radius,
+        )
+        .unwrap();
+        // Plane y = y0 with normal (-X x +Z) = +Y (pointing into the cylinder, orient +1).
+        let plane = Plane::new(
+            Vec3::new(0.0, y0, 0.0),
+            -Vec3::X,
+            Vec3::Z,
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(-30.0, -10.0, 30.0, 10.0),
+        );
+
+        let mut solver = FilletSolver::new(1e-7, 0.35, 0.175);
+        solver.chamfer = Some(chamfer);
+        solver.orientations = [-1.0, 1.0];
+        for (i, surf) in [Surface::from(cyl), Surface::from(plane)]
+            .into_iter()
+            .enumerate()
+        {
+            solver.surfaces[i] = Some(OffsetSurfaceSlot {
+                key: i as u64,
+                surface: OffsetSurface::new(&k, 0.0, surf, SurfaceId::Free(i as u32), SS_UNKNOWN)
+                    .unwrap(),
+            });
+        }
+        let dom0 = solver
+            .rail(0)
+            .unwrap()
+            .base_surface()
+            .natural_uv_domain_with_nurb(&k)
+            .unwrap();
+        let dom1 = solver
+            .rail(1)
+            .unwrap()
+            .base_surface()
+            .natural_uv_domain_with_nurb(&k)
+            .unwrap();
+        let mut fs = ConstantDistanceFs { solver, distance };
+
+        // Start near the exact contacts: cylinder at 210 deg (P_cyl = (-10*sqrt(3), -10, 0)),
+        // plane near u = 0, v = 0.
+        let u_cyl = dom0.min().x + (dom0.max().x - dom0.min().x) * (210.0 / 360.0);
+        let uv0 = Point2::new(u_cyl, 0.0);
+        let uv1 = Point2::new(0.0, 0.0);
+        let mut tsect = TsectPnt::new();
+        let found = FilletSolver::point_on_plane_solve(
+            &mut fs,
+            &k,
+            None,
+            Point3::ZERO,
+            Vec3::Z,
+            &dom0,
+            &dom1,
+            uv0,
+            uv1,
+            &mut tsect,
+        )
+        .unwrap();
+        assert!(
+            found,
+            "station at r = {r_exact} just below R = {radius} must solve"
+        );
+        let got_r = tsect.user_doubles[0];
+        assert!(
+            (got_r - r_exact).abs() < 1e-6,
+            "solved radius {got_r} != exact {r_exact}"
+        );
     }
 }
