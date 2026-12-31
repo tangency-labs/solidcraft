@@ -153,7 +153,7 @@ pub struct BodyDistance {
     pub face: String,
 }
 
-/// Read the exact draft and curvature of a body's surface at one point.
+/// Read selected measurements on a body's surface at one point.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ValueAtParams {
@@ -171,6 +171,21 @@ pub struct ValueAtParams {
     #[serde(default, deserialize_with = "super::features_more::rib_pull")]
     #[schemars(with = "Option<super::types::AxisDir>")]
     pub pull: Option<super::types::AxisDir>,
+    /// Wall measurement method. Defaults to the active Thickness method, otherwise ray.
+    pub method: Option<crate::ThicknessMethod>,
+    /// Exclude points this close to sharp convex edges, in design units or as a length expression.
+    /// From 0 to less than 1e6 mm. Defaults to the active Thickness margin, otherwise 0.
+    pub edge_margin: Option<super::types::LengthExpr>,
+    /// Build direction for overhang. Defaults to the active Overhang direction, otherwise +Z.
+    #[serde(default, deserialize_with = "super::present")]
+    #[schemars(with = "super::types::AxisDir")]
+    pub direction: Option<super::types::AxisDir>,
+    /// Overhang limit from vertical in degrees. Defaults to the active limit, otherwise 45.
+    #[schemars(range(min = 0.0, max = 90.0))]
+    pub angle: Option<f64>,
+    /// Extra degrees allowed above the limit. Defaults to the active allowance, otherwise 0.
+    #[schemars(range(min = 0.0, max = 90.0))]
+    pub angle_tolerance_deg: Option<f64>,
 }
 
 /// A value `inspect.value_at` reads.
@@ -179,6 +194,8 @@ pub struct ValueAtParams {
 pub enum SurfaceValue {
     Draft,
     Curvature,
+    Thickness,
+    Overhang,
 }
 
 /// The exact values at one point of a body's surface.
@@ -201,6 +218,18 @@ pub struct ValueAtResult {
     /// Left out when not asked for, and where the face has no curvature (`note` says so).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub curvature: Option<SurfaceCurvature>,
+    /// Wall thickness in mm. Zero is a measurement. Omitted if unavailable or not requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thickness_mm: Option<f64>,
+    /// Signed angle from vertical in degrees. A downward face reads +90, an upward one −90.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overhang_deg: Option<f64>,
+    /// Whether this point is beyond the effective overhang limit and off the build plate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overhang: Option<bool>,
+    /// Contact with the build plate defined by the visible scene along the build direction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_build_plate: Option<bool>,
     /// Whether the values are the exact face's. Always true: a mesh body is refused.
     pub exact: bool,
     /// Why a value asked for is left out.
