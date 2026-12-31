@@ -23,9 +23,18 @@ mod occurrence_gizmo_tests;
 mod model;
 
 mod features;
+mod placement_order;
 mod point_clouds;
 pub use point_clouds::CloudPanel;
 pub(crate) use point_clouds::point_cloud_tracks;
+
+/// Offer the order if any one list in this assembly can change.
+pub(crate) fn placement_order(app: &SolveApp, path: &[u64]) -> Option<solidcraft_engine::doc::placement_order::Order> {
+    let cache = app.tree.cache.as_ref()?;
+    let node = if path.is_empty() { &cache.root } else { cache.occurrences.get(path)? };
+    let order = app.session.visibility.placement_orders.get(path);
+    (order != solidcraft_engine::doc::placement_order::Order::Manual || placement_order::sortable(&node.component_rows)).then_some(order)
+}
 
 /// Find for a feature shows the whole tree, so it ends a search (#1413).
 pub(crate) fn reveal_feature(app: &mut SolveApp, id: u64, body: &str) {
@@ -2794,6 +2803,7 @@ fn set_tab_color(rows: &mut Rows<'_>, colour: Option<Color32>) -> Option<Color32
 
 fn component_rows(app: &mut SolveApp, rows: &mut Rows<'_>, id: u64, depth: usize, acts: &mut Actions, cache: &mut cache::Cache) {
     let mut root = std::mem::take(&mut cache.root);
+    cache.prepare_order(app, &[], &mut root);
     let prev = set_tab_color(rows, component_tab_color(app, cache, id));
     component_rows_inner(app, rows, id, depth, acts, cache, &mut root);
     set_tab_color(rows, prev);
@@ -2813,7 +2823,7 @@ fn component_rows_inner(
         let Some(slot) = root.folders.first_mut() else { return };
         let data = slot.get_or_insert_with(|| cache.folder(app, id, None, "bodies"));
         folder_rows_at(app, rows, id, None, "bodies", depth.saturating_sub(1), acts, data);
-        component_level(app, rows, id, None, &root.key, &root.component_rows, None, depth, &root.component_top_order, false, acts, cache);
+        component_level(app, rows, id, None, root, None, depth, false, acts, cache);
         return;
     }
     let key = &root.key;
@@ -2997,7 +3007,65 @@ fn component_rows_inner(
         }
         light_hovered_weld(app, acts);
     }
-    component_level(app, rows, id, None, key, &root.component_rows, None, d, &root.component_top_order, false, acts, cache);
+    component_level(app, rows, id, None, root, None, d, false, acts, cache);
+}
+
+/// Placements in one folder, or the loose placements at this level of the assembly.
+#[derive(Clone, Copy)]
+struct PlacementList {
+    comp: u64,
+    group: Option<ObjectId>,
+    by_name: bool,
+}
+
+impl PlacementList {
+    fn contains(self, doc: &solidcraft_engine::doc::Document, key: &str) -> bool {
+        doc.group_of_item(self.comp, "components", key).map(|g| g.id) == self.group
+    }
+
+    /// Called after checking the drag is from this component. The panel tries Into
+    /// if Before is refused. A refused reorder must not reparent the part instead.
+    /// This guard lives for one row hit test, so a direct drop in the middle still works.
+    fn drop_guard(self) -> impl Fn(&solidcraft_engine::doc::Document, &Dragged, Zone) -> bool {
+        let blocked = std::cell::Cell::new(false);
+        move |doc, d, zone| {
+            if self.by_name
+                && zone == Zone::Before
+                && let Some(d) = placement_drag(d)
+                && d.paths.iter().all(|p| p.last().is_some_and(|id| self.contains(doc, &id.to_string())))
+            {
+                blocked.set(true);
+            }
+            !blocked.get()
+        }
+    }
+
+    fn drop_parts(
+        self,
+        doc: &solidcraft_engine::doc::Document,
+        ids: &[u64],
+        top: &[BrowserEntry],
+        before: Option<BrowserEntry>,
+    ) -> Option<DropAction> {
+        let mut keys = displayed_placement_keys(doc, self.comp, ids, top);
+        let before = if self.by_name {
+            // In a mixed selection only move parts that actually change lists.
+            keys.retain(|key| !self.contains(doc, key));
+            if keys.is_empty() {
+                return None;
+            }
+            None
+        } else {
+            before
+        };
+        if self.group.is_none() && before.is_some() {
+            let dragged: Vec<_> = keys.iter().map(|k| BrowserEntry::item(k)).collect();
+            let order = order_before(top, &dragged, before.as_ref());
+            Some(DropAction::Order { comp: self.comp, folder: "components", keys, groups: Vec::new(), order })
+        } else {
+            Some(DropAction::Move { comp: self.comp, folder: "components", keys, groups: Vec::new(), group: self.group, before })
+        }
+    }
 }
 
 /// Draw a component's placed children and `"components"` browser groups at `depth`, recursing
@@ -3008,11 +3076,9 @@ fn component_level(
     rows: &mut Rows<'_>,
     parent_comp: u64,
     parent_path: Option<&[u64]>,
-    prefix: &str,
-    level: &[cache::ComponentRow],
-    holder: Option<ObjectId>,
+    node: &cache::Node,
+    folder: Option<&cache::ComponentGroup>,
     depth: usize,
-    top: &[BrowserEntry],
     faded: bool,
     acts: &mut Actions,
     cache: &mut cache::Cache,
@@ -3020,10 +3086,15 @@ fn component_level(
     let start_open = rows_start_open(app);
     let searching = app.tree.search.on();
     let at = parent_path.unwrap_or(&[]);
-    for row in level {
+    let prefix = node.key.as_str();
+    let top = node.component_top_order.as_slice();
+    let holder = folder.map(|g| g.id);
+    let list = PlacementList { comp: parent_comp, group: holder, by_name: node.view.by_name() };
+    let manual = folder.map_or(&node.component_rows, |g| &g.rows);
+    for (row, slot) in node.display_rows(folder).zip(manual) {
         let group = match row {
             cache::ComponentRow::Placement(child_path) => {
-                occurrence_rows(app, rows, parent_comp, child_path, depth, holder, top, acts, cache);
+                occurrence_rows(app, rows, list, child_path, depth, top, slot, acts, cache);
                 continue;
             }
             cache::ComponentRow::Group(g) => g,
@@ -3046,11 +3117,13 @@ fn component_level(
             let doc = &app.session.doc;
             d.groups.iter().all(|g| !doc.group_within(id, *g) && parent_level + doc.group_height(*g) <= solidcraft_engine::doc::MAX_GROUP_NESTING)
         };
+        let guard = list.drop_guard();
         let accept = |d: &Dragged, zone: Zone| {
             same_document(app, d)
                 && (item_drag(d).is_some_and(|d| {
                     d.comp == parent_comp && d.folder == "components" && fits(d, if zone == Zone::Before { level_of - 1 } else { level_of })
                 }) || placement_drag(d).is_some_and(|d| placements_of_parent(app, d, parent_comp).is_some()))
+                && guard(&app.session.doc, d, zone)
         };
         let branch_lit =
             (acts.lit.any() || !acts.lit.paths.is_empty()) && group.any_placement(&|p| acts.lit.paths.iter().any(|lp| lp.starts_with(p)));
@@ -3155,29 +3228,16 @@ fn component_level(
         } else if let Some((d, zone, source)) = r.dropped_as::<PlacementDrag>()
             && let Some(ids) = placements_of_parent(app, d, parent_comp)
         {
-            let keys = displayed_placement_keys(&app.session.doc, parent_comp, &ids, top);
-            let dragged: Vec<BrowserEntry> = keys.iter().map(|k| BrowserEntry::item(k)).collect();
-            acts.drop_from(
-                source,
-                match (zone, holder) {
-                    (Zone::Into, _) => {
-                        DropAction::Move { comp: parent_comp, folder: "components", keys, groups: Vec::new(), group: Some(id), before: None }
-                    }
-                    (Zone::Before, Some(h)) => {
-                        DropAction::Move { comp: parent_comp, folder: "components", keys, groups: Vec::new(), group: Some(h), before: Some(before) }
-                    }
-                    (Zone::Before, None) => DropAction::Order {
-                        comp: parent_comp,
-                        folder: "components",
-                        order: order_before(top, &dragged, Some(&before)),
-                        keys,
-                        groups: Vec::new(),
-                    },
-                },
-            );
+            let (destination, anchor) = match zone {
+                Zone::Into => (PlacementList { group: Some(id), ..list }, None),
+                Zone::Before => (list, Some(before)),
+            };
+            if let Some(action) = destination.drop_parts(&app.session.doc, &ids, top, anchor) {
+                acts.drop_from(source, action);
+            }
         }
         if gopen && (!searching || has_match_inside) {
-            component_level(app, rows, parent_comp, parent_path, prefix, &group.rows, Some(id), depth + 1, top, group_faded, acts, cache);
+            component_level(app, rows, parent_comp, parent_path, node, Some(group), depth + 1, group_faded, acts, cache);
         }
     }
 }
@@ -3206,11 +3266,11 @@ pub(crate) fn close_placement(app: &mut SolveApp, path: &[u64]) {
 fn occurrence_rows(
     app: &mut SolveApp,
     rows: &mut Rows<'_>,
-    parent_comp: u64,
+    list: PlacementList,
     path: &[u64],
     depth: usize,
-    holder: Option<ObjectId>,
     top: &[BrowserEntry],
+    slot: &cache::ComponentRow,
     acts: &mut Actions,
     cache: &mut cache::Cache,
 ) {
@@ -3220,7 +3280,7 @@ fn occurrence_rows(
         && app.tree.search.hits().is_none_or(|h| h.lists(&path))
         && (rows.next_visible() || is_open(app, &placement.key, true)))
     .then(|| set_tab_color(rows, component_tab_color(app, cache, placement.component)));
-    occurrence_rows_inner(app, rows, parent_comp, &path, depth, holder, top, acts, cache, &mut placement);
+    occurrence_rows_inner(app, rows, list, &path, depth, top, slot, acts, cache, &mut placement);
     if let Some(prev) = prev {
         set_tab_color(rows, prev);
     }
@@ -3305,11 +3365,11 @@ fn count_placement_row(add: impl FnOnce(&mut PlacementRowWork)) {
 fn occurrence_rows_inner(
     app: &mut SolveApp,
     rows: &mut Rows<'_>,
-    parent_comp: u64,
+    list: PlacementList,
     path: &[u64],
     depth: usize,
-    holder: Option<ObjectId>,
     top: &[BrowserEntry],
+    slot: &cache::ComponentRow,
     acts: &mut Actions,
     cache: &mut cache::Cache,
     placement: &mut cache::Node,
@@ -3391,6 +3451,8 @@ fn occurrence_rows_inner(
     // any other row, moves the placement into this row's component. Bodies and sketches dropped on
     // it move into its component.
     let (component, occurrence) = (placement.component, placement.occurrence);
+    let (parent_comp, holder) = (list.comp, list.group);
+    let guard = list.drop_guard();
     let holder_level = holder.map_or(0, |h| app.session.doc.group_level(h));
     let accept = |d: &Dragged, zone: Zone| {
         same_document(app, d)
@@ -3415,6 +3477,7 @@ fn occurrence_rows_inner(
                         .is_some_and(|d| occurrence_can_land(app, d, component) || grouped_children_of(app, d, component).is_some())
                 }
             }
+            && guard(&app.session.doc, d, zone)
     };
     let r = node_row(
         rows,
@@ -3483,9 +3546,7 @@ fn occurrence_rows_inner(
             let _ = app.run("browser.visibility", json!({"visible": show, "paths": paths}));
         }
     }
-    let takes_components = app.dialog.as_ref().is_some_and(|d| {
-        d.takes_components() || crate::dialogs_align::frames::picking(d) && matches!(d.kind, crate::dialogs::Kind::Align { components: true, .. })
-    });
+    let takes_components = app.dialog.as_ref().is_some_and(|d| d.takes_components() || crate::pick_frame::takes(d, crate::selection::OCCURRENCES));
     let params = json!({"component": placement.component, "occurrence": placement.occurrence, "path": path});
     let takes_components = takes_components || app.dialog.as_ref().is_some_and(crate::dialogs_align::cumulative::picking_frame);
     if r.radio {
@@ -3523,13 +3584,16 @@ fn occurrence_rows_inner(
     if let Some(p) = r.secondary {
         if !selected {
             let_go_of_picks(app);
+            app.tree.picked_components.clear();
             let _ = app.run("select.set", json!({"items": [Sel::Occurrence { path: path.to_vec() }]}));
         }
         acts.menu = Some((p, Target::Occurrence { path: path.to_vec() }));
     }
     if let Some((d, zone, source)) = r.dropped_as::<ItemDrag>() {
         if d.folder == "components" {
-            let before = BrowserEntry::item(&occurrence.to_string());
+            // A folder dropped above this row belongs before its visible slot.
+            // Keep the underlying manual order for the other placements and copies.
+            let before = BrowserEntry::item(&placement_order::drop_target(slot, occurrence).to_string());
             acts.drop_from(
                 source,
                 match (zone, holder) {
@@ -3565,26 +3629,10 @@ fn occurrence_rows_inner(
         }
     } else if let Some((d, zone, source)) = r.dropped_as::<PlacementDrag>() {
         match (zone, occurrence_sibling(app, d, placement.occurrence)) {
-            (Zone::Before, Some((parent, dragged))) => {
-                let keys = displayed_placement_keys(&app.session.doc, parent, &dragged, top);
+            (Zone::Before, Some((_, dragged))) => {
                 let before = BrowserEntry::item(&placement.occurrence.to_string());
-                if let Some(h) = holder {
-                    acts.drop_from(
-                        source,
-                        DropAction::Move { comp: parent, folder: "components", keys, groups: Vec::new(), group: Some(h), before: Some(before) },
-                    );
-                } else {
-                    let entries: Vec<BrowserEntry> = keys.iter().map(|k| BrowserEntry::item(k)).collect();
-                    acts.drop_from(
-                        source,
-                        DropAction::Order {
-                            comp: parent,
-                            folder: "components",
-                            keys,
-                            groups: Vec::new(),
-                            order: order_before(top, &entries, Some(&before)),
-                        },
-                    );
+                if let Some(action) = list.drop_parts(&app.session.doc, &dragged, top, Some(before)) {
+                    acts.drop_from(source, action);
                 }
             }
             (Zone::Into, _) => {
@@ -3627,21 +3675,9 @@ fn occurrence_rows_inner(
         features::rows(app, rows, placement.component, path, depth + 1, acts);
     }
     if path.len() < 64 {
+        cache.prepare_order(app, path, placement);
         let child_faded = !visible;
-        component_level(
-            app,
-            rows,
-            placement.component,
-            Some(path),
-            key,
-            &placement.component_rows,
-            None,
-            depth + 1,
-            &placement.component_top_order,
-            child_faded,
-            acts,
-            cache,
-        );
+        component_level(app, rows, placement.component, Some(path), placement, None, depth + 1, child_faded, acts, cache);
     }
 }
 
@@ -3927,7 +3963,7 @@ pub(crate) fn joint_origin_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: 
         if r.eye {
             let _ = app.run("browser.visibility", json!({"joints":[{"origin":name}], "visible":!visible}));
         } else if r.clicked
-            && let Some(d) = app.dialog.as_mut().filter(|d| crate::dialogs_align::frames::picking(d))
+            && let Some(d) = app.dialog.as_mut().filter(|d| crate::pick_frame::takes(d, crate::selection::JOINT_ORIGINS))
         {
             d.pick(&app.session, sel);
         } else if r.clicked || (r.secondary.is_some() && !selected) {
@@ -5423,6 +5459,18 @@ pub(crate) fn pick_sketch_into_dialog(app: &mut SolveApp, id: u64) -> bool {
     taken
 }
 
+/// Offer a plain click on a sketch pattern's row to the open dialog, whose Profiles take the
+/// profiles of its sources and copies. Otherwise the click selects as usual.
+pub(crate) fn pick_pattern_into_dialog(app: &mut SolveApp, sketch: u64, pattern: &str) -> bool {
+    if app.applying.is_some() {
+        return false;
+    }
+    let Some(mut d) = app.dialog.take() else { return false };
+    let taken = d.pick_sketch_pattern(&app.session, sketch, pattern);
+    app.dialog = Some(d);
+    taken
+}
+
 /// Selecting an item in the Browser while a dialog is open gives the keyboard back from any
 /// dialog value field so shortcuts such as Show/Hide (`V`) act on the selection instead of
 /// typing into that field (#35034).
@@ -6293,11 +6341,16 @@ fn entry_row(
         app.tree.reveal_construction = None;
     }
     if r.eye {
-        // Ctrl-click (Command on macOS) isolates this body. The engine's isolate
-        // command keeps this body and hides other bodies in one undo step (#17864).
-        let isolate = folder == "bodies" && rows.ui().input(|i| i.modifiers.ctrl || i.modifiers.command);
-        if isolate && !e.bodies.is_empty() {
-            let _ = app.run("browser.visibility", json!({"items": e.bodies, "visible": true, "isolate": true}));
+        // Ctrl-click (Command on macOS) isolates this body, sketch or construction item. The
+        // engine's isolate command keeps it and hides the others of its kind in one undo step
+        // (#17864). A sketch and a construction item go by their feature id, as in `set_visible`.
+        let isolate = rows.ui().input(|i| i.modifiers.ctrl || i.modifiers.command);
+        let kept = match folder {
+            "bodies" => json!(e.bodies),
+            _ => e.key.parse::<u64>().map_or_else(|_| json!([]), |id| json!([id])),
+        };
+        if isolate && kept.as_array().is_some_and(|kept| !kept.is_empty()) {
+            let _ = app.run("browser.visibility", json!({"items": kept, "visible": true, "isolate": true}));
         } else {
             set_visible(app, folder, &[e], !visible);
         }
@@ -6388,6 +6441,7 @@ fn entry_row(
     {
         if !selected && let Some(s) = &e.sel {
             let_go_of_picks(app);
+            app.tree.picked_components.clear();
             let _ = app.run("select.set", json!({ "items": [s] }));
         }
         acts.menu = Some((p, t));
@@ -6740,6 +6794,10 @@ pub(crate) fn sketch_dims(
         for line in &lay.lines {
             painter.add(egui::Shape::line(line.iter().filter_map(|q| to(*q)).collect(), Stroke::new(crate::dim_view::MODEL_LINE_PX, col)));
         }
+        if annotation {
+            // A datum feature on this dimension puts its triangle on these.
+            crate::model_annotations::keep_dimension_lines(rect, id, &c.id, lay.lines.get(lay.extensions..).unwrap_or_default(), to);
+        }
         for (tip, dir) in &lay.arrows {
             if let (Some(t), Some(back)) = (to(*tip), to(*tip - *dir * px)) {
                 crate::icons::markers::dimension_arrow(painter, t, back, col);
@@ -6834,7 +6892,7 @@ pub(crate) fn asks_capture(app: &mut SolveApp, what: &str) -> bool {
 }
 
 fn changes_or_writes(what: &str) -> bool {
-    let reads = solidcraft_engine_app::find_command(what).is_some_and(|spec| {
+    let reads = solidcraft_engine::find_command(what).is_some_and(|spec| {
         spec.effect == solidcraft_engine::plugin::Effect::Read
             || (!spec.undoable && (spec.id.starts_with("inspect.") || matches!(spec.id, "component.properties" | "contact.check")))
     });
