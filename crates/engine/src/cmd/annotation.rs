@@ -20,8 +20,8 @@ use solidcraft_doc::drawing::dimension::{EdgePick, Status};
 use solidcraft_doc::drawing::gdt::{Attention, check_letters, choices};
 use solidcraft_doc::expr::Expr;
 use solidcraft_doc::{Document, PlaneRef};
-use solidcraft_geom::PlaneGeom;
 use solidcraft_geom::gdt::{Characteristic, DatumReference, Feature, Standard, Zone, ZoneShape};
+use solidcraft_geom::{PlaneGeom, Vec3Geom};
 use solidcraft_kernel::api::record::{Plane, Vec2, Vec3};
 
 use super::CommandSpec;
@@ -287,20 +287,24 @@ fn plane_edit(s: &mut Session, p: &Value) -> Result<Value> {
         .filter(|(_, differs)| *differs)
         .map(|(field, _)| field.to_owned())
         .collect();
-    if !request.dry_run && !changed.is_empty() {
+    if !changed.is_empty() {
         let mut probe = s.doc.annotations.clone();
         if let Some(slot) = probe.plane_mut(id) {
             *slot = new;
         }
         probe.validate().map_err(|e| bad(PLANE_EDIT, e.to_string()))?;
-        s.doc_mut().annotations = probe;
+        if !request.dry_run {
+            s.doc_mut().annotations = probe;
+        }
     }
     json(ChangeResult { id, changed, needs_attention: Vec::new(), dry_run: request.dry_run })
 }
 
 /// Lay `new`, a copy of `old`, on `on`, with all that is on it: each frame and datum goes to the
 /// nearest place on the plane there, and each dimension is measured again. Refused when a dimension
-/// would read another value there or lose what it measures: a value never changes unasked.
+/// would read another value there or lose what it measures: a value never changes unasked. One that is
+/// lost now can't be compared, so it is kept as saved where the plane is only set back, and the plane is
+/// not turned meanwhile.
 fn put_on(s: &Session, old: &AnnotationPlane, new: &mut AnnotationPlane, on: PlaneSource) -> Result<()> {
     new.on = on;
     if let Status::Lost(why, _) = s.doc.annotation_plane_status(&s.model, new) {
@@ -308,17 +312,37 @@ fn put_on(s: &Session, old: &AnnotationPlane, new: &mut AnnotationPlane, on: Pla
     }
     let (vals, state) = (s.doc.evaluation_values(), s.model.state());
     let to = s.doc.annotation_plane_frame(&vals, &state, new).map_err(|e| bad(PLANE_EDIT, e.to_string()))?;
+    let before = plane_now(s, old);
+    let text = |sketch: &solidcraft_sketch::Sketch, c| plane_dimension_text(sketch, c, &s.doc.units);
     // A plane whose own place is lost keeps what is on it where it was on the plane.
     if let Ok(from) = s.doc.annotation_plane_frame(&vals, &state, old) {
         for at in new.frames.iter_mut().map(|f| &mut f.at).chain(new.datums.iter_mut().map(|d| &mut d.at)) {
             *at = moved_to(&from, &to, *at);
         }
+        if from.x.dist(to.x).max(from.y.dist(to.y)) <= SAME_DIRECTION {
+            // What is kept of a lost dimension stays where it was in the model.
+            for p in &mut new.sketch.points {
+                let [x, y] = moved_to(&from, &to, [p.pos.x, p.pos.y]);
+                p.pos = Vec2::new(x, y);
+            }
+        } else if !before.lost.is_empty() {
+            let lost = old.sketch.constraints.iter().filter(|c| before.is_lost(&c.id));
+            let lost: Vec<String> = lost.map(|c| text(&old.sketch, c)).collect();
+            return Err(bad(
+                PLANE_EDIT,
+                format!(
+                    "{} can't be measured now, so what it would read there can't be told: bring its geometry back first, or change only the offset",
+                    lost.join(", ")
+                ),
+            ));
+        }
     }
+    let saved = new.sketch.clone();
     let mut doc = (*s.doc).clone();
     if let Some(slot) = doc.annotations.plane_mut(new.id) {
         *slot = new.clone();
     }
-    let (before, after) = (plane_now(s, old), plane_now_in(s, &doc, new));
+    let after = plane_now_in(s, &doc, new);
     let changed: Vec<String> = old
         .sketch
         .constraints
@@ -331,7 +355,6 @@ fn put_on(s: &Session, old: &AnnotationPlane, new: &mut AnnotationPlane, on: Pla
                 (Some(a), Some(b)) => (a - b).abs() <= SAME_VALUE,
                 (a, b) => a == b,
             });
-            let text = |sketch: &solidcraft_sketch::Sketch, c| plane_dimension_text(sketch, c, &s.doc.units);
             (!same).then(|| match now {
                 Some(n) => format!("{} would read {}", text(&before.sketch, was), text(&after.sketch, n)),
                 None => format!("{} can't be measured there", text(&before.sketch, was)),
@@ -344,13 +367,18 @@ fn put_on(s: &Session, old: &AnnotationPlane, new: &mut AnnotationPlane, on: Pla
             format!("a dimension on the plane reads what the plane sees, and the new place changes it: {}", changed.join(", ")),
         ));
     }
+    // As found now it is without a dimension whose geometry is missing: that one stays saved.
     new.sketch = after.sketch;
+    new.sketch.keep_dimensions(&saved);
     Ok(())
 }
 
 /// How far apart two measurements of one dimension may be and still be the same value, in mm (or
 /// radians): what reading the same edges on two planes may differ by.
 const SAME_VALUE: f64 = 1e-6;
+
+/// How far apart two unit vectors may be and still be the same direction.
+const SAME_DIRECTION: f64 = 1e-9;
 
 /// Where `at` on plane `from` lies on plane `to`: the nearest point there.
 fn moved_to(from: &Plane, to: &Plane, at: [f64; 2]) -> [f64; 2] {

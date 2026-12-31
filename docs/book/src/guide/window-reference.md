@@ -171,7 +171,8 @@ PMI that no view shows is listed under **Not in a View**, below the views.
 
 To set an annotation plane back or lay it on another plane or face, right-click it in the Annotations folder
 and choose **Edit Plane**. Everything on it goes with it. A dimension reads what its plane sees, so a place
-where one would change its value is refused, and the message names the dimension. To put one datum or frame on
+where one would change its value is refused, and the message names the dimension. While the geometry of a
+dimension is missing, as when its hole is suppressed, you can change the plane's offset, but not turn it. To put one datum or frame on
 another plane, right-click it and choose **Move to Plane**.
 
 A view only points at its PMI. Two views can show the same dimension, a change to it shows in both,

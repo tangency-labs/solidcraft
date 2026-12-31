@@ -948,6 +948,84 @@ fn a_plane_moves_with_its_annotations_and_is_not_tilted_when_a_dimension_would_c
     assert_eq!(edit(&mut s, json!({"offset_mm": 0})), json!([]));
 }
 
+/// #36554: a dimension whose hole is suppressed stays saved when its plane is set back or laid on a
+/// face, with its tolerance, its views and the frame and the datum on it, and reads again with the hole
+/// back. The plane isn't tilted meanwhile: what the dimension would read there can't be told.
+#[test]
+fn a_plane_moves_with_a_dimension_that_is_lost_now() {
+    for whole in [true, false] {
+        for controlled in [false, true] {
+            let row = format!("face projected whole: {whole}, controlled: {controlled}");
+            let (mut s, plane, frames) = two_diameters_on_a_face_projected_whole();
+            for frame in frames.iter().filter(|_| !whole || !controlled) {
+                run(&mut s, "annotation.frame.delete", json!({"frame": frame}));
+            }
+            if !whole {
+                // Each diameter on its rim, picked by itself.
+                run(&mut s, "sketch.delete", json!({"sketch": plane, "entities": ["k1", "k2"]}));
+                for (x, at) in [(26, 20), (65, 60)] {
+                    let rim = json!([{"edge": [x, 0, 15], "body": "Box"}]);
+                    run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": rim, "type": "diameter", "text_at": [at, 40]}));
+                }
+            }
+            let sizes: Vec<Value> = listed(&mut s).into_iter().filter(|(_, text, _)| text.starts_with('\u{2300}')).map(|(id, ..)| id).collect();
+            assert_eq!(sizes.len(), 2, "{row}");
+            if controlled {
+                let datum = json!({"plane": plane, "controls": {"dimension": sizes[0]}, "at": [20, 60]});
+                run(&mut s, "annotation.datum.add", datum);
+                if !whole {
+                    let straight = json!({"plane": plane, "controls": {"dimension": sizes[0]}, "at": [20, 50], "characteristic": "straightness", "tolerance_mm": 0.05});
+                    run(&mut s, "annotation.frame.add", straight);
+                }
+            }
+            run(&mut s, "sketch.dimension_tolerance", json!({"sketch": plane, "dimension": sizes[0], "tolerance": {"plus": 0.1, "minus": 0.1}}));
+            let camera = json!({"target": [40, 20, 15], "yaw": 0.4, "pitch": 0.3, "distance": 200});
+            run(&mut s, "view.save", json!({"name": "Bores", "camera": camera, "pmi": "shown"}));
+            let (before, views) = (listed(&mut s), s.doc.named_views.clone());
+            assert!(before.iter().all(|(.., status)| status == "ok"), "{row}: {before:?}");
+            let tolerances = |s: &Session| {
+                let sketch = &s.doc.annotations.planes[0].sketch;
+                sketch.constraints.iter().filter(|c| c.kind.is_dimension()).map(|c| (c.id.clone(), c.tolerance.clone())).collect::<Vec<_>>()
+            };
+            let kept = tolerances(&s);
+
+            for place in [json!({"offset_mm": 20}), json!({"on": {"face": [40, 0, 25]}, "offset_mm": 5})] {
+                run(&mut s, "timeline.suppress", json!({"features": ["Left"], "suppressed": true}));
+                let lost = listed(&mut s);
+                assert!(lost.iter().any(|(id, _, status)| *id == sizes[0] && status != "ok"), "{row}: {lost:?}");
+                let annotations = s.doc.annotations.clone();
+                let why = refused(&mut s, "annotation.plane.edit", json!({"plane": plane, "set": {"on": {"view": "right"}}}));
+                assert!(why.contains("\u{2300}12"), "{row}: {why}");
+                assert_eq!(s.doc.annotations, annotations, "{row}");
+                let edit = json!({"plane": plane, "set": place, "dry_run": true});
+                assert_eq!(run(&mut s, "annotation.plane.edit", edit)["changed"], json!(["on"]), "{row}, {place}");
+                assert_eq!(run(&mut s, "annotation.plane.edit", json!({"plane": plane, "set": place}))["changed"], json!(["on"]), "{row}, {place}");
+                assert_eq!((listed(&mut s), tolerances(&s)), (lost, kept.clone()), "{row}, {place}");
+                run(&mut s, "timeline.suppress", json!({"features": ["Left"], "suppressed": false}));
+                assert_eq!((listed(&mut s), tolerances(&s)), (before.clone(), kept.clone()), "{row}, {place}");
+                assert_eq!(s.doc.named_views, views, "{row}, {place}");
+            }
+        }
+    }
+}
+
+/// #36554: trying a plane's new place says what doing it says, also where a place on it would go
+/// farther out than one can be saved.
+#[test]
+fn a_dry_run_of_a_planes_new_place_is_refused_as_the_edit_is() {
+    let mut s = model_fixture();
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "back"}}))["plane"].clone();
+    for far in [-999_999_999.0, 999_999_999.0] {
+        run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": [40, 20, 0]}, "at": [far, far]}));
+    }
+    let before = s.doc.annotations.clone();
+    let said = [true, false]
+        .map(|dry_run| refused(&mut s, "annotation.plane.edit", json!({"plane": plane, "set": {"on": {"face": [10, 40, 25]}}, "dry_run": dry_run})));
+    assert!(said[0].contains("its place is at most"), "{said:?}");
+    assert_eq!(said[0], said[1]);
+    assert_eq!(s.doc.annotations, before);
+}
+
 /// #36554: a datum and a frame moved to another plane stay the same annotations, in the views that
 /// show them and in the frames that name them; what can't move is refused with nothing moved.
 #[test]
@@ -990,6 +1068,7 @@ fn a_datum_and_a_frame_move_to_another_plane_and_stay_what_they_are() {
     let on = s.doc.annotations.plane(front).unwrap();
     // Straight along the front plane's normal: the same x, and at height 0, where the top plane lies.
     assert!((on.datums[0].at[0] - 10.0).abs() < 1e-9 && on.datums[0].at[1].abs() < 1e-9, "{:?}", on.datums[0].at);
+    assert_eq!((on.datums[0].id, on.frames[0].id), (a.as_u64().unwrap(), frame.as_u64().unwrap()));
     assert_eq!((on.datums[0].letters.as_str(), on.frames[0].datums[0].identifier.as_str()), ("A", "A"));
     assert_eq!(s.doc.named_views, views);
     let list = run(&mut s, "annotation.list", json!({"plane": front}));
