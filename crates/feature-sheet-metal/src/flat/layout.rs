@@ -35,6 +35,10 @@ const REACH_TOL: f64 = 1e-3;
 /// A panel's edge this close (mm) to a bend zone's end ends with it.
 const EDGE_TOL: f64 = 1e-6;
 
+/// How near (mm) its slot's side an obround bend relief's half round may cross the panel's
+/// tangent line before the relief is cut as deep as the half round (see [`round_depth`]).
+const ROUND_AT_LINE: f64 = 1e-4;
+
 /// Two bends less than twice this apart (mm) are too close to sew apart: well over the kernel's own
 /// tolerance, and far less than any set-back made to part them.
 const CONTACT_GAP: f64 = 1e-4;
@@ -1701,6 +1705,7 @@ fn add_zone(
                 Relief::Lean { width, depth: reach_in, round } if depth > 0.0 && width > 0.0 => (width, reach_in, round),
                 _ => continue,
             };
+            let d = if round { round_depth(w, d) } else { d };
             let runs_on = supported(&relief, u, out_dir) && if out_dir < 0.0 { lo < u - w - EDGE_TOL } else { hi > u + w + EDGE_TOL };
             if !runs_on {
                 continue;
@@ -1772,6 +1777,16 @@ fn add_zone(
         }
     }
     Ok(())
+}
+
+/// How deep an obround bend relief `width` wide and `depth` deep is cut. One a hair less deep
+/// than half its width has its half round cross the panel's tangent line just inside the
+/// slot's sides, leaving slivers that the planar booleans and the body cannot take (#45081):
+/// where it would cross within [`ROUND_AT_LINE`] of them, it is cut as deep as the half round.
+fn round_depth(width: f64, depth: f64) -> f64 {
+    let r = width / 2.0;
+    let short = r - depth;
+    if short > 0.0 && depth > 0.0 && r - ((r - short) * (r + short)).sqrt() <= ROUND_AT_LINE { r } else { depth }
 }
 
 /// An obround bend relief's outline: the slot `s0`…`s1` along the joint and `l0`…`l1` across
