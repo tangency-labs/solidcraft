@@ -14262,7 +14262,10 @@ fn a_new_hole_goes_into_the_part_it_cuts_under_the_place_picked() {
             let block = &st.body("Block").unwrap().body;
             let inside = |x: f64, z: f64| block.classify_point(back(cut, Vec3::new(at.x + x, at.y, z))).unwrap() == PointClass::Inside;
             let found = [inside(2.9, 9.0), inside(-2.9, 3.1), inside(3.1, 9.0), inside(-3.1, 3.1), inside(2.0, 2.0)];
-            assert_eq!(found, [false, false, true, true, true], "{what}");
+            // Over an opening in a Lid that stands as the Block does, the depth counts from the
+            // Block's own top, as in a design where nothing is moved: 12 mm go through its 10 mm.
+            let through = opening && lid == Some(cut);
+            assert_eq!(found, [false, false, true, true, !through], "{what}");
         };
         run(&mut s, "solid.hole", hole.clone());
         holds(&s, "new");

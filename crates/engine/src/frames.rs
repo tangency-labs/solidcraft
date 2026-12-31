@@ -667,8 +667,11 @@ fn hole_cut_body(s: &Session, world: &solidcraft_doc::ModelState, f: &Frames, ho
         }
         // An opening: of the active component's own body first.
         let mut open: Vec<&solidcraft_doc::ModelBody> = world.bodies.iter().filter(|b| s.body_visible(&b.name)).filter(over).collect();
-        open.sort_by_key(|b| s.doc.model_body_component(b) != s.active_component);
-        return open.first().map(|b| b.name.clone());
+        let own = |b: &solidcraft_doc::ModelBody| s.doc.model_body_component(b) == s.active_component;
+        open.sort_by_key(|b| !own(b));
+        // Through another part's opening the hole goes on into the active component's own body.
+        let has_own = world.bodies.iter().any(|b| own(b) && s.body_visible(&b.name));
+        return open.first().filter(|b| own(b) || !has_own).map(|b| b.name.clone());
     }
     if under.is_none() && !world.bodies.iter().any(|b| over(&b)) {
         return None;

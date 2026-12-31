@@ -13885,6 +13885,18 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                             params["targets"] = json!([]);
                         }
                     }
+                    // Still at the saved place over an opening, and still cutting that body.
+                    if params.get("position").is_some()
+                        && let [Sel::Face { body, point, .. }] = sels(d, 0)
+                        && body.is_empty()
+                        && let Some(place) = d.extra.get("place_body").filter(|place| place["point"] == pt3(*point))
+                    {
+                        let cut = resolve_sel_body_names(&s.doc, &s.model.state(), &targets_input.items);
+                        let all = params.get("participants").is_some_and(|names| *names == json!(["*"]));
+                        if all || cut.iter().any(|name| place["body"] == json!(name) || place["definition"] == json!(name)) {
+                            params["body"] = place["body"].clone();
+                        }
+                    }
                 }
                 out.push(("solid.hole".to_string(), params));
             }
@@ -15033,7 +15045,7 @@ fn hole_place_sel(s: &Session, f: &solidcraft_engine::doc::Feature, p: Vec3) -> 
     if let Some(Sel::Face { body, index, point }) = found {
         return (Sel::Face { body, index, point }, point);
     }
-    let point = own.first().map_or(p, |&name| stored_on(&stored_frames(s), name, p));
+    let point = hole_cut_body(s, f, p).map_or(p, |(name, _)| stored_on(&stored_frames(s), &name, p));
     let bare = (Sel::Face { body: String::new(), index: 0, point }, point);
     if own.is_empty() {
         return bare;
@@ -15042,6 +15054,37 @@ fn hole_place_sel(s: &Session, f: &solidcraft_engine::doc::Feature, p: Vec3) -> 
         Some(Sel::Face { body, index, point }) => (Sel::Face { body, index, point }, point),
         _ => bare,
     }
+}
+
+/// The body hole `f` cuts whose frame its saved place `p` is shown and sent in where no face tells:
+/// the one with `p` on a face or over an opening, else the first. Its names in the model shown and in
+/// its own part.
+fn hole_cut_body(s: &Session, f: &solidcraft_engine::doc::Feature, p: Vec3) -> Option<(String, String)> {
+    let st = s.model.state();
+    let cut = solidcraft_engine::doc::hole_target_names(&st, f);
+    let world = crate::open_meshing::session_world(s);
+    let own: Vec<_> = world.bodies.iter().filter(|b| cut.iter().any(|name| name == b.definition_name())).collect();
+    let at = |name: &str| {
+        st.body(name).is_some_and(|body| {
+            let mut alone = solidcraft_engine::doc::ModelState::default();
+            alone.bodies.push(body.clone());
+            solidcraft_engine::doc::on_a_face_exactly(&alone, p)
+        })
+    };
+    let body = own.iter().find(|b| at(b.definition_name())).or(own.first())?;
+    Some((body.name.clone(), body.definition_name().to_string()))
+}
+
+/// For a hole shown at its place alone (`pick`, the saved place `p`; no face says which body it is
+/// on), the body it cuts there: sent along while that place stays, so OK reads the place in that
+/// body's frame, not in the one of the component the hole was made in. `None` when it names no body.
+fn hole_place_body(s: &Session, f: &solidcraft_engine::doc::Feature, pick: &Sel, p: Vec3) -> Option<Value> {
+    let Sel::Face { body, point, .. } = pick else { return None };
+    if !body.is_empty() || (f.participants.is_empty() && f.participant_features.is_empty()) {
+        return None;
+    }
+    let (body, definition) = hole_cut_body(s, f, p)?;
+    Some(json!({"point": pt3(*point), "body": body, "definition": definition}))
 }
 
 /// Where the model shows the sketch point the Single hole `f` follows, while its sketch has it.
@@ -16606,6 +16649,10 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             // Placed by its saved position: one point picked, or a sketch point that is gone.
             if points.as_ref().is_none_or(|sp| sp.single) && hole_sketch_point(s, &f).is_none() {
                 let (pick, at) = hole_place_sel(s, &f, position.0);
+                // The window has no targets: only a hole in one body can name it without losing another.
+                if points.is_none() && solidcraft_engine::doc::hole_target_names(&s.model.state(), &f).len() == 1 {
+                    extra.extend(hole_place_body(s, &f, &pick, position.0).map(|body| ("place_body".to_string(), body)));
+                }
                 if let Some(input) = inputs.first_mut() {
                     input.items = vec![pick];
                 }
@@ -16861,7 +16908,9 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                             position.0,
                             axis_now(s, &pt_expr(direction)).unwrap_or(-Vec3::Z),
                         );
-                        hole_place_sel(s, &f, on_face).0
+                        let pick = hole_place_sel(s, &f, on_face).0;
+                        d.extra.extend(hole_place_body(s, &f, &pick, on_face).map(|body| ("place_body".to_string(), body)));
+                        pick
                     };
                     if let Some(inp) = d.inputs.first_mut() {
                         // Editing a Single hole places it at exactly one point: a pick replaces.
