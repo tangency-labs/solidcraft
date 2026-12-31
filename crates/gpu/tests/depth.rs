@@ -182,7 +182,7 @@ fn front(mesh: Mesh, lines: Vec<SceneLine>, radius: f64, fov: f64, section: bool
 }
 
 fn red_line(a: Vec3, b: Vec3, on_top: bool) -> SceneLine {
-    SceneLine { points: vec![a, b], color: Rgb(255, 0, 0), alpha: 1.0, width: 1.2, on_top, motion_slot: 0 }
+    SceneLine { points: vec![a, b], color: Rgb(255, 0, 0), alpha: 1.0, width: 1.2, on_top, motion_slot: 0, sides: None }
 }
 
 fn red_pixels(c: &Capturer, scene: &Scene, cam: &Camera) -> usize {
@@ -230,8 +230,9 @@ fn highlight(a: Vec3, b: Vec3, n: Vec3) -> solidcraft_viewport_gpu::view::GpuSce
 /// band 5 mm behind a face seen square, beside faces seen square, stays hidden.
 #[test]
 fn a_selected_edge_on_a_grazing_face_draws_whole() {
-    let reference =
-        |a: Vec3, b: Vec3| vec![SceneLine { points: vec![a, b], color: Rgb(255, 0, 0), alpha: 1.0, width: 6.0, on_top: true, motion_slot: 0 }];
+    let reference = |a: Vec3, b: Vec3| {
+        vec![SceneLine { points: vec![a, b], color: Rgb(255, 0, 0), alpha: 1.0, width: 6.0, on_top: true, motion_slot: 0, sides: None }]
+    };
     for (mode, c) in capturers() {
         for tilt in [60.0_f64, 80.0, 85.0, 88.0] {
             let tr = tilt.to_radians();
@@ -287,13 +288,16 @@ fn a_picture_without_a_highlight_shows_none_of_the_one_before() {
 #[test]
 fn an_edge_just_behind_a_face_stays_hidden_on_a_large_design() {
     for (mode, c) in capturers() {
-        for radius in [30.0, 17_000.0] {
-            for (fov, section) in [0.0, 0.6].into_iter().flat_map(|fov| [(fov, false), (fov, true)]) {
-                // The sheet is at y = 0; the camera looks along +y, so behind is +y.
-                let (a, b) = (Vec3::new(-12.0, 0.5, 5.0), Vec3::new(12.0, 0.5, 5.0));
-                let (scene, cam) = front(sheet(0.0), vec![red_line(a, b, false)], radius, fov, section);
-                let n = red_pixels(c, &scene, &cam);
-                assert_eq!(n, 0, "{mode} depth, radius {radius}, fov {fov}, section {section}: the edge behind shows in {n} px");
+        for ssaa in [1, 2] {
+            for radius in [30.0, 17_000.0] {
+                for (fov, section) in [0.0, 0.6].into_iter().flat_map(|fov| [(fov, false), (fov, true)]) {
+                    // The sheet is at y = 0; the camera looks along +y, so behind is +y.
+                    let (a, b) = (Vec3::new(-12.0, 0.5, 5.0), Vec3::new(12.0, 0.5, 5.0));
+                    let (mut scene, cam) = front(sheet(0.0), vec![red_line(a, b, false)], radius, fov, section);
+                    scene.supersample = Some(ssaa);
+                    let n = red_pixels(c, &scene, &cam);
+                    assert_eq!(n, 0, "{mode} depth, SSAA {ssaa}, radius {radius}, fov {fov}, section {section}: the edge behind shows in {n} px");
+                }
             }
         }
     }
@@ -320,19 +324,22 @@ fn an_edge_on_the_cut_face_draws_over_the_cap() {
     // Cut away the front (y < 15), so the iso camera looks at the cut face at y = 15.
     s.execute("inspect.section", &json!({"plane": {"origin": [0, 15, 0], "normal": [0, -1, 0]}})).unwrap();
     for (mode, c) in capturers() {
-        for fov in [0.0, 0.6] {
-            let mut cam = view::home_camera(&s).unwrap();
-            cam.fov = fov;
-            let count = |on_top: bool| {
-                // The session's section (`scene_with_guides` takes its own). The line is 2 µm on
-                // the kept side: exactly on the plane, rounding cuts parts of it away with the rest.
-                let mut sc = view::scene(&s, &cam).unwrap();
-                sc.lines.push(red_line(Vec3::new(5.0, 15.002, 10.0), Vec3::new(35.0, 15.002, 10.0), on_top));
-                pixels(&c.rgba(&sc, &cam, 300, 220).unwrap()).filter(|p| red(*p)).count()
-            };
-            let (shown, all) = (count(false), count(true));
-            assert!(all > 50, "{mode}: the line itself ({all} px)");
-            assert!(shown * 10 >= all * 9, "{mode} depth, fov {fov}: {shown} of {all} px drawn over the cap");
+        for ssaa in [1, 2] {
+            for fov in [0.0, 0.6] {
+                let mut cam = view::home_camera(&s).unwrap();
+                cam.fov = fov;
+                let count = |on_top: bool| {
+                    // The session's section (`scene_with_guides` takes its own). The line is 2 µm on
+                    // the kept side: exactly on the plane, rounding cuts parts of it away with the rest.
+                    let mut sc = view::scene(&s, &cam).unwrap();
+                    sc.supersample = Some(ssaa);
+                    sc.lines.push(red_line(Vec3::new(5.0, 15.002, 10.0), Vec3::new(35.0, 15.002, 10.0), on_top));
+                    pixels(&c.rgba(&sc, &cam, 300, 220).unwrap()).filter(|p| red(*p)).count()
+                };
+                let (shown, all) = (count(false), count(true));
+                assert!(all > 50, "{mode}, SSAA {ssaa}: the line itself ({all} px)");
+                assert!(shown * 10 >= all * 9, "{mode} depth, SSAA {ssaa}, fov {fov}: {shown} of {all} px drawn over the cap");
+            }
         }
     }
 }
@@ -676,39 +683,47 @@ fn a_visible_edge_beside_a_face_seen_edge_on_has_no_hidden_copy() {
     let (mesh, edges) = shaded_box();
     let (w, h) = (400, 300);
     for (mode, c) in capturers() {
-        for fov in [0.0, 0.6] {
-            for yaw in [1.565_f64, 0.35] {
-                let cam = Camera { yaw, distance: 120.0, fov, ..Default::default() };
-                let toward = |p: Vec3| if fov > 0.0 { cam.eye() - p } else { cam.back() };
-                let back = |(a, b, n): &(Vec3, Vec3, [Vec3; 2])| n.iter().all(|n| n.dot(toward((*a + *b) * 0.5)) < 0.0);
-                let lines = edges
-                    .iter()
-                    .map(|(a, b, _)| SceneLine {
-                        points: vec![*a, *b],
-                        color: Rgb(20, 20, 20),
-                        alpha: 1.0,
-                        width: 1.3,
-                        on_top: false,
-                        motion_slot: 0,
-                    })
-                    .collect();
-                let scene =
-                    Scene { meshes: vec![SceneMesh::solid(Arc::new(mesh.clone()), Rgb(160, 165, 175))], lines, radius: 40.0, ..Default::default() };
-                let hidden = |keep: &dyn Fn(&(Vec3, Vec3, [Vec3; 2])) -> bool| {
-                    let mut sc = solidcraft_viewport_gpu::view::GpuScene::default();
-                    let col = sc.color([0, 255, 0, 255]);
-                    for e in edges.iter().filter(|e| keep(e)) {
-                        sc.hidden_line(e.0.to_f32(), e.1.to_f32(), col, 1.0);
-                    }
-                    c.rgba_highlighted(&scene, Some(sc), &cam, w, h).unwrap()
-                };
-                let green = |p: [u8; 4]| p[1] > 150 && p[0] < 120 && p[2] < 120;
-                let (all, back_only, none) = (hidden(&|_| true), hidden(&back), hidden(&|_| false));
-                let doubled = differing(&all, &back_only);
-                assert_eq!(doubled, 0, "{mode} depth, fov {fov}, yaw {yaw}: a visible edge's hidden copy shows in {doubled} px");
-                let behind = pixels(&back_only).filter(|p| green(*p)).count();
-                assert!(behind > 100, "{mode} depth, fov {fov}, yaw {yaw}: the back edges show in {behind} px");
-                assert_eq!(pixels(&none).filter(|p| green(*p)).count(), 0);
+        for ssaa in [1, 2] {
+            for fov in [0.0, 0.6] {
+                for yaw in [1.565_f64, 0.35] {
+                    let cam = Camera { yaw, distance: 120.0, fov, ..Default::default() };
+                    let toward = |p: Vec3| if fov > 0.0 { cam.eye() - p } else { cam.back() };
+                    let back = |(a, b, n): &(Vec3, Vec3, [Vec3; 2])| n.iter().all(|n| n.dot(toward((*a + *b) * 0.5)) < 0.0);
+                    let lines = edges
+                        .iter()
+                        .map(|(a, b, _)| SceneLine {
+                            points: vec![*a, *b],
+                            color: Rgb(20, 20, 20),
+                            alpha: 1.0,
+                            width: 1.3,
+                            on_top: false,
+                            motion_slot: 0,
+                            sides: None,
+                        })
+                        .collect();
+                    let scene = Scene {
+                        meshes: vec![SceneMesh::solid(Arc::new(mesh.clone()), Rgb(160, 165, 175))],
+                        lines,
+                        radius: 40.0,
+                        supersample: Some(ssaa),
+                        ..Default::default()
+                    };
+                    let hidden = |keep: &dyn Fn(&(Vec3, Vec3, [Vec3; 2])) -> bool| {
+                        let mut sc = solidcraft_viewport_gpu::view::GpuScene::default();
+                        let col = sc.color([0, 255, 0, 255]);
+                        for e in edges.iter().filter(|e| keep(e)) {
+                            sc.hidden_line(e.0.to_f32(), e.1.to_f32(), col, 1.0);
+                        }
+                        c.rgba_highlighted(&scene, Some(sc), &cam, w, h).unwrap()
+                    };
+                    let green = |p: [u8; 4]| p[1] > 150 && p[0] < 120 && p[2] < 120;
+                    let (all, back_only, none) = (hidden(&|_| true), hidden(&back), hidden(&|_| false));
+                    let doubled = differing(&all, &back_only);
+                    assert_eq!(doubled, 0, "{mode} depth, SSAA {ssaa}, fov {fov}, yaw {yaw}: a visible edge's hidden copy shows in {doubled} px");
+                    let behind = pixels(&back_only).filter(|p| green(*p)).count();
+                    assert!(behind > 100, "{mode} depth, SSAA {ssaa}, fov {fov}, yaw {yaw}: the back edges show in {behind} px");
+                    assert_eq!(pixels(&none).filter(|p| green(*p)).count(), 0);
+                }
             }
         }
     }
@@ -895,6 +910,39 @@ fn a_body_standing_on_another_keeps_its_own_cap_seen_at_an_angle() {
                     );
                 }
             }
+        }
+    }
+}
+
+/// #25519: a 1 m plate 0.5 mm thick with a boss of the same body on its underside, seen from above,
+/// near square on and at a slant. The rim where the boss meets the plate lies 0.5 mm behind the
+/// plate's top, less than a pixel, and stays hidden: the picture is the plate's alone. From below
+/// it shows, and so it does through a see-through plate.
+#[test]
+fn a_bodys_own_edges_do_not_show_through_its_thin_wall() {
+    let plate = ("solid.box", json!({"length": 1000, "width": 1000, "height": 0.5, "corner": [-500, -500, 0], "body_name": "plate"}));
+    let boss = ("solid.cylinder", json!({"radius": 200, "height": 60, "base": [0, 0, -60], "axis": "Z", "operation": "join"}));
+    let glass = ("appearance.assign", json!({"bodies": ["plate"], "color": [120, 140, 160], "opacity": 0.4}));
+    let without = session(std::slice::from_ref(&plate));
+    let with = session(&[plate.clone(), boss.clone()]);
+    let see_through = session(&[plate.clone(), boss, glass.clone()]);
+    let see_through_without = session(&[plate, glass]);
+    for (mode, c) in capturers() {
+        for fov in [0.0, 0.6] {
+            let cam =
+                |pitch: f64| Camera { target: Vec3::new(0.0, 0.0, 0.25), yaw: 0.0, pitch, roll: 0.0, distance: 1500.0, fov, ..Default::default() };
+            // Within the plate: its own border is another design's, whose depth range differs.
+            let middle = |s: &Session, pitch: f64| -> Vec<u8> {
+                let img = picture(c, s, &cam(pitch), 400, 400);
+                img.as_chunks::<{ 4 * 400 }>().0.iter().skip(100).take(200).flat_map(|row| row[4 * 100..4 * 300].to_vec()).collect()
+            };
+            let between = |a: &Session, b: &Session, pitch: f64| differing(&middle(a, pitch), &middle(b, pitch));
+            for pitch in [1.0, 1.5] {
+                let n = between(&with, &without, pitch);
+                assert_eq!(n, 0, "{mode} depth, fov {fov}, pitch {pitch}: the rim shows through the plate in {n} pixels");
+            }
+            assert!(between(&with, &without, -1.0) > 100, "{mode} depth, fov {fov}: the boss from below");
+            assert!(between(&see_through, &see_through_without, 1.5) > 100, "{mode} depth, fov {fov}: the boss through a see-through plate");
         }
     }
 }

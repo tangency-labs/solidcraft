@@ -1,0 +1,33 @@
+{
+  "eu": {
+    "Replace source mesh": "Ordezkatu iturburuko sarea",
+    "cmd.drawing.auto_center_mark.defaults": "Ezarri zentro-marka automatikoaren lehenespenak",
+    "cmd.drawing.auto_center_mark.hide": "Ezkutatu zentro-marka automatikoa",
+    "cmd.drawing.center_line.between": "Gehitu erdiko lerroa ertzen artean",
+    "cmd.drawing.center_mark.align": "Lerrokatu zentro-markak ertzarekin",
+    "cmd.drawing.center_style.set": "Ezarri zentro-markaren estiloa",
+    "cmd.material_contact": "Materialaren kontaktua",
+    "ui.drawing_centre_line_tool.edges": "{count} ertz",
+    "ui.drawing_centre_line_tool.mixed_edges": "Multzo hau ertz bat da: aukeratu beste ertz zuzen bat, edo sakatu Amaitu lehenago beste zerbait aukeratzeko.",
+    "ui.drawing_centre_line_tool.mixed_holes": "Multzo hau zuloak dira: aukeratu beste zulo bat, edo sakatu Amaitu lehenago beste zerbait aukeratzeko.",
+    "ui.drawing_centre_line_tool.not_a_pick": "Aukeratu zulo bat, ertz zuzen bat edo zilindro baten ingerada.",
+    "ui.drawing_centre_line_tool.not_axis": "Aukeratu albotik ikusitako zilindro oso baten ingerada, bere ardatzeko erdiko lerrorako.",
+    "ui.drawing_centre_line_tool.one_edge": "Ertz 1: aukeratu beste ertz zuzen bat bien arteko erdiko lerrorako.",
+    "ui.drawing_centre_line_tool.pick_any": "Egin klik marrazkiaren ikuspegi bateko zuloetan: 2 zulok zentro-marka bana eta haien arteko erdiko lerroa egiten dituzte, 3 edo gehiagok zirkulu primitiboa. Edo egin klik 2 ertz zuzenetan haien arteko erdiko lerrorako, edo zilindro baten ingeradan bere ardatzerako.",
+    "ui.drawing_centre_mark_tool.align_pick": "Egin klik ikuspegiko ertz zuzen batean markak harekin lerrokatzeko.",
+    "ui.drawing_centre_mark_tool.align_to_edge": "Lerrokatu ertzarekin",
+    "ui.drawing_centre_mark_tool.align_to_sheet": "Lerrokatu orriarekin",
+    "ui.drawing_panel.auto_axes": "Albotik ikusitako erdiko lerroak",
+    "ui.drawing_panel.auto_bolt_circles": "Torloju-zirkuluak",
+    "ui.drawing_panel.auto_follow": "Jarraitu bista gurasoari edo marrazkiari",
+    "ui.drawing_panel.auto_follows": "Bere bista gurasoari edo marrazkiari jarraitzen dio",
+    "ui.drawing_panel.auto_holes": "Zuloak",
+    "ui.drawing_panel.auto_limits_unread": "Erradioak 0 eta 1000000 mm artekoak dira, handiena 0 baino gehiago eta txikiena baino ez txikiagoa; arku-angelua 0 eta 360 artekoa da.",
+    "ui.drawing_panel.auto_marks": "Zentro-marka automatikoak",
+    "ui.drawing_panel.auto_max_radius": "Erradio handiena (hutsik: bat ere ez)",
+    "ui.drawing_panel.auto_min_arc": "Arku-angelu txikiena",
+    "ui.drawing_panel.auto_min_radius": "Erradio txikiena",
+    "ui.drawing_panel.auto_patterns": "Zulo-ereduak (ilarak eta sareta)",
+    "ui.drawing_panel.auto_rounds": "Ertz biribilduak"
+  }
+}

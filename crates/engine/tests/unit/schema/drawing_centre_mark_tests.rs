@@ -33,8 +33,8 @@ fn centre_line_contracts_describe_references_and_reject_malformed_input() {
 #[test]
 fn centre_circle_contracts_list_their_fields_and_reject_malformed_input() {
     use super::super::drawing_centre_circle::{AddParams as CircleAdd, CircleParams, EditParams as CircleEdit};
-    assert_keys(input_schema_for::<CircleAdd>(), &["holes", "overshoot_mm", "view"]);
-    assert_keys(input_schema_for::<CircleEdit>(), &["circle", "overshoot_mm"]);
+    assert_keys(input_schema_for::<CircleAdd>(), &["from_centre", "holes", "overshoot_mm", "view"]);
+    assert_keys(input_schema_for::<CircleEdit>(), &["circle", "from_centre", "overshoot_mm"]);
     assert_keys(input_schema_for::<CircleParams>(), &["circle"]);
     assert!(serde_json::from_value::<CircleParams>(json!({"circle": "not-an-id"})).is_err());
     assert!(serde_json::from_value::<CircleParams>(json!({"circle": "0000000000001", "extra": true})).is_err());
