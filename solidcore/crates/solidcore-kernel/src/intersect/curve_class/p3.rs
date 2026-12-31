@@ -2123,8 +2123,10 @@ impl<O: ClassObject> CurveClassification<O> {
                     };
                     // Not upstream (tangency-labs/solidcore#3700): a piece whose ends are two
                     // points is kept when it lies inside both objects
-                    // (`interval_ends_are_two_points`)
-                    let kept = two_points == Some(true)
+                    // (`interval_ends_are_two_points`), and so is one that crosses a face from
+                    // one edge to another, one place or two
+                    let crosses = self.at(ii)?.crosses_a_face() || other.at(ii)?.crosses_a_face();
+                    let kept = two_points.is_some_and(|two| two || crosses)
                         && contained_mid(self.at(ii)?.mid.point_class())
                         && contained_mid(other.at(ii)?.mid.point_class());
                     if two_points.is_some() && !kept {

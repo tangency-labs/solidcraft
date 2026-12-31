@@ -301,7 +301,9 @@ fn curve_conservative_box(k: &Kernel, curve: &Curve, dom: &Extent1d) -> Result<O
 /// vertex in either (the source faces meet at a single vertex), or the interval is
 /// degenerate within `tol` ([B488]). Not upstream (#29866): or the whole interval lies on a
 /// pole of either face ([`CurveClassification::lies_on_pole`]), so the faces meet at that
-/// one vertex too. Such an interval makes no proto edge.
+/// one vertex too. Such an interval makes no proto edge. Not upstream
+/// (tangency-labs/solidcore#3700): one that crosses a face from one edge to another makes its proto
+/// edge however short it is ([`CurveInterval::crosses_a_face`]).
 fn interval_makes_no_edge<O: ClassObject>(
     k: &Kernel,
     geometry: &impl ClassGeometry<O>,
@@ -318,8 +320,10 @@ fn interval_makes_no_edge<O: ClassObject>(
     {
         return Ok(true);
     }
+    let crosses = ci1.crosses_a_face() || ci2.crosses_a_face();
+    let curve = curve_of(geometry, classification1.curve())?;
     Ok(
-        curve_of(geometry, classification1.curve())?.is_degenerate(k, tol, Some(&ci1.interval))?
+        !crosses && curve.is_degenerate(k, tol, Some(&ci1.interval))?
             || classification1.lies_on_pole(k, geometry, ci1)?
             || classification2.lies_on_pole(k, geometry, ci2)?,
     )

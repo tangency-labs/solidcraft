@@ -3641,6 +3641,64 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         Ok(Some((vd0, hull)))
     }
 
+    /// Not upstream (tangency-labs/solidcore#3700): whether one of the definitions `eds` of a proto
+    /// edge from `start` back to itself crosses a face from one edge of it to another: of the
+    /// definitions of `start` on edges of that face, those nearest its two ends are on two edges.
+    /// A plane that cuts a wall of narrow facets near the corner they fan out from crosses each of
+    /// them so, over less than the tolerance.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::InvalidInput`] for a deleted object; [`SolidError::Cancelled`]; those of the
+    /// definitions' ends.
+    fn self_loop_crosses_a_face(
+        &self,
+        k: &Kernel,
+        brep: &impl ProtoBrep<O>,
+        start: Option<ProtoVertexId>,
+        eds: &[EdgeDefId],
+    ) -> Result<bool> {
+        let Some(v) = start.and_then(|pv| self.proto_vertex(pv)) else {
+            return Ok(false);
+        };
+        for &ed in eds {
+            let d = self.ed_ref(ed)?;
+            let ends = [
+                d.end_position(k, brep, true)?,
+                d.end_position(k, brep, false)?,
+            ];
+            for which in [1, 2] {
+                let Some(face) = as_kind(d.src_topo(which), ClassObjectKind::Face) else {
+                    continue;
+                };
+                // the edge of the face nearest each end, and how far
+                let mut near: [Option<(f64, O)>; 2] = [None, None];
+                for &vd in v.vertex_definitions() {
+                    k.check_cancelled(OP_RESOLVE_PE)?;
+                    let at = self.vd_ref(vd)?;
+                    let Some(edge) = as_kind(at.src_topo(which), ClassObjectKind::Edge) else {
+                        continue;
+                    };
+                    if !brep.edge_faces(edge)?.contains(&face) {
+                        continue;
+                    }
+                    for (slot, end) in near.iter_mut().zip(ends) {
+                        let off = at.position().distance(end);
+                        if slot.is_none_or(|(least, _)| off < least) {
+                            *slot = Some((off, edge));
+                        }
+                    }
+                }
+                if let [Some((_, from)), Some((_, to))] = near {
+                    if from != to {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// Not upstream (#29332): whether a self-loop proto edge `pe` at `pv` that would otherwise
     /// split `vd0` (`add_vtx_def`) into two definitions at `pt0` and `pt1` is a grazing-contact
     /// stretch that must be absorbed into `vd0` to avoid a dangling degree-1 spur on a face,
@@ -4067,7 +4125,11 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             // test (twice our own tolerance), which stays as it is. Only a curve inside
             // the vertex's tolerance marks the vertex for ImprintIntersections' fit; a
             // short curve outside it is dropped as upstream drops it, unmarked.
-            let short = len < 2.0 * pe_tol;
+            // Not upstream (tangency-labs/solidcore#3700): nor is a short curve dropped that
+            // crosses a face from one edge to another. It joins two vertices of that face,
+            // which are glued along it after the imprint.
+            let short =
+                len < 2.0 * pe_tol && !self.self_loop_crosses_a_face(k, &*brep, start, &eds)?;
             let inside = self.curve_inside_one_vertex(k, &*brep, start, int_curve, &eds)?;
 
             if short || inside.is_some() {
