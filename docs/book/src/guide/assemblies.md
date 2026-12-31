@@ -197,8 +197,8 @@ worked out once, when the move is made.
 Paste New copies nested component definitions, sketches, feature histories and generated
 dimension parameters. Repeated child instances remain shared within the new copy. Materials,
 appearances and wholly internal joints/motion records receive copied references. The copy has its
-own annotation planes, datums, tolerance frames and notes. Dimensions on an annotation plane stay
-with the original. Design-wide user parameters remain shared; retained external links, omitted
+own annotation planes, dimensions, datums, tolerance frames and notes. A dimension to something
+outside the component stays with the original. Design-wide user parameters remain shared; retained external links, omitted
 cross-boundary motion records and annotations that stay are reported. Unsupported destructive links refuse the entire copy. See
 [individual-instance and copy details](https://github.com/tangency-labs/solidcraft/blob/main/docs/occurrence-workflows.md).
 
@@ -1347,6 +1347,8 @@ it never treats display-mesh volume drift as material removal.
 
 One **Invert alignment** checkbox reverses the relative secondary orientation. The authored **Angle**
 expression, component **Flip**, motion values, limits and degrees of freedom keep their meaning.
+The **+90°** button under **Angle** turns it a quarter turn further: a plain angle stays under a
+full turn, and an expression gains `+ 90 deg`.
 After choosing the primary origins, picking and highlighting continue on the solved placement.
 An incomplete or invalid secondary input keeps the last valid pose while explaining the error.
 Once its counterpart is confirmed, hovering a valid reference previews that candidate

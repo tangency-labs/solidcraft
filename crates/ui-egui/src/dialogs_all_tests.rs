@@ -1793,6 +1793,30 @@ fn a_size_typed_for_a_scale_stays_when_a_picked_body_has_it() {
     assert_eq!(sent[0].1["size"], json!(["100 mm", null, null]), "{sent:?}");
 }
 
+/// The sizes shown follow the design while the window is open: the box grown from 40 to 80 by its
+/// parameter shows 80, so 40 typed then is sent and not taken for the size it has.
+#[test]
+fn scale_to_size_follows_a_change_of_the_body() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("parameters.add", json!({"name": "w", "expression": "40 mm"})).unwrap();
+    h.app.run("solid.box", json!({"length": "w", "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "B"})).unwrap();
+    let mut d = Dialog::for_command(&h.app, "solid.scale").unwrap();
+    d.inputs[0].items = vec![Sel::Body { name: "B".into() }];
+    let Kind::Scale { by, .. } = &mut d.kind else { panic!("not the Scale dialog") };
+    *by = SCALE_TO_SIZE;
+    h.app.dialog = Some(d);
+    h.frames(3);
+    h.app.run("parameters.change", json!({"name": "w", "expression": "80 mm"})).unwrap();
+    h.frames(3);
+    let Some(Kind::Scale { size, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("no Scale") };
+    assert_eq!(*size, ["80 mm", "20 mm", "10 mm"]);
+    size[0] = "40 mm".into();
+    h.frames(3);
+    let sent = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(sent[0].1["size"], json!(["40 mm", null, null]), "{sent:?}");
+}
+
 /// A Scale by the factor (100 mm) / (40 mm) = 2.5 whose box has grown from 40 to 80 opens with that
 /// factor, not as the size 100: OK leaves the box at 80 x 2.5 = 200.
 #[test]

@@ -986,6 +986,92 @@ fn searchable_dropdown_empty_match_keeps_enter_and_escape_in_the_popup() {
 }
 
 #[test]
+fn searchable_dropdown_keeps_the_current_of_two_options_shown_by_one_name() {
+    /// Knows the option in use by its value.
+    struct InUse;
+    impl SearchRowPainter for InUse {
+        fn is_current(&self, option: &SearchOption<'_>) -> Option<bool> {
+            Some(option.value == "second")
+        }
+        fn paint_row(&mut self, _ui: &mut Ui, _rect: egui::Rect, _option: &SearchOption<'_>, _ink: egui::Color32) -> SearchRowPaint {
+            SearchRowPaint::Fallback
+        }
+    }
+    let options = ["first", "second"].map(|value| SearchOption { value, label: "Same", handle: None });
+    for (known, wanted) in [(true, "second"), (false, "first")] {
+        let ctx = crate::test_support::context();
+        let mut filter = String::new();
+        let picked = std::cell::RefCell::new(None);
+        let mut draw = |ui: &mut Ui| {
+            row(ui, "Font", |ui| {
+                let value = if known {
+                    searchable_dropdown_fitting_with_painter(ui, "same_names", "Same", &mut filter, &options, None, true, &mut InUse)
+                } else {
+                    searchable_dropdown_fitting(ui, "same_names", "Same", &mut filter, &options, None, true)
+                };
+                if value.is_some() {
+                    *picked.borrow_mut() = value;
+                }
+            });
+        };
+        frame(&ctx, vec![], &mut draw);
+        let at = registry::handle_at("dialog:Font").unwrap();
+        frame(&ctx, pointer(at, true), &mut draw);
+        frame(&ctx, pointer(at, false), &mut draw);
+        frame(&ctx, vec![], &mut draw);
+        frame(&ctx, key(egui::Key::Enter), &mut draw);
+        assert_eq!(picked.borrow().as_deref(), Some(wanted), "Enter keeps the option in use, known by value: {known}");
+    }
+}
+
+#[test]
+fn searchable_dropdown_finds_an_option_by_what_its_painter_knows_it_as() {
+    /// Knows the option by its value as well, as the font lists know a family's other names.
+    struct Known;
+    impl SearchRowPainter for Known {
+        fn also_found(&self, option: &SearchOption<'_>, query: &str) -> bool {
+            option.value.to_lowercase().contains(query)
+        }
+        fn paint_row(&mut self, _ui: &mut Ui, _rect: egui::Rect, _option: &SearchOption<'_>, _ink: egui::Color32) -> SearchRowPaint {
+            SearchRowPaint::Fallback
+        }
+    }
+    let options = [
+        SearchOption { value: "Arial", label: "Arial", handle: Some("other:arial") },
+        SearchOption { value: "SimSun", label: "宋体", handle: Some("other:simsun") },
+    ];
+    for (fitting, query, known, listed) in [
+        (false, "simsun", true, [false, true]),
+        (true, "SimSun", true, [false, true]),
+        (true, "宋", true, [false, true]),
+        (true, "arial", true, [true, false]),
+        // Without a painter an option is known by its label alone.
+        (true, "simsun", false, [false, false]),
+    ] {
+        let ctx = crate::test_support::context();
+        let mut filter = String::new();
+        let mut draw = |ui: &mut Ui| {
+            row(ui, "Font", |ui| match (fitting, known) {
+                (_, false) => searchable_dropdown_fitting(ui, "other_names", "", &mut filter, &options, None, true),
+                (true, true) => searchable_dropdown_fitting_with_painter(ui, "other_names", "", &mut filter, &options, None, true, &mut Known),
+                (false, true) => searchable_dropdown_with_painter(ui, "other_names", "", &mut filter, &options, None, None, &mut Known),
+            });
+        };
+        frame(&ctx, vec![], &mut draw);
+        let at = registry::handle_at("dialog:Font").unwrap();
+        frame(&ctx, pointer(at, true), &mut draw);
+        frame(&ctx, pointer(at, false), &mut draw);
+        frame(&ctx, vec![], &mut draw);
+        frame(&ctx, vec![egui::Event::Text(query.into())], &mut draw);
+        for _ in 0..3 {
+            frame(&ctx, vec![], &mut draw);
+        }
+        let shown = ["other:arial", "other:simsun"].map(|handle| registry::handle_at(handle).is_some());
+        assert_eq!(shown, listed, "{query}, fitting {fitting}, painter {known}");
+    }
+}
+
+#[test]
 fn searchable_dropdown_with_painter_visits_only_visible_and_overscan_rows_and_falls_back_on_false() {
     struct CountingPainter {
         painted: Vec<String>,

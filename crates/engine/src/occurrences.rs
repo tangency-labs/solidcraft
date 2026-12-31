@@ -2176,7 +2176,14 @@ impl Session {
         let opacity = self.visibility.opacity.clone();
         let disabled = std::mem::take(&mut self.visibility.disabled_occurrences);
         let mut copies = std::mem::take(&mut self.visibility.hidden_sketch_copies);
-        if hidden.is_empty() && shown.is_empty() && opacity.placements().next().is_none() && disabled.is_empty() && copies.is_empty() {
+        let mut orders = std::mem::take(&mut self.visibility.placement_orders);
+        if hidden.is_empty()
+            && shown.is_empty()
+            && opacity.placements().next().is_none()
+            && disabled.is_empty()
+            && copies.is_empty()
+            && !orders.has_tracked_paths()
+        {
             return;
         }
         let inactive = self.doc.inactive_pattern_occurrences();
@@ -2195,7 +2202,9 @@ impl Session {
             !paths.is_empty() && self.doc.feature(*id).is_some()
         });
         let mut pruned = (*opacity).clone();
+        orders.retain(kept);
         pruned.retain_placements(kept);
+        self.visibility.placement_orders = orders;
         self.visibility.hidden_occurrences = hidden;
         self.visibility.hidden_sketch_copies = copies;
         self.visibility.shown_component_origins = shown;

@@ -52,6 +52,12 @@ macro_rules! unpaged_preferences {
             /// the bar. Set by dropping a dialog by its title next to the bar, removed by dragging it
             /// away; no Preferences page shows or resets it, like a panel's place.
             dialog_dock: std::collections::BTreeMap<String, String> = Default::default();
+            /// The Dimension tool puts each new value halfway between the ends of its dimension line, at
+            /// the pointer's distance, however far along the line the pointer is (#26661). A mode of the
+            /// Dimension tool, set in the Sketch Palette and kept for the next time; no Preferences page
+            /// shows or resets it. Values already placed, and a value dragged afterwards, stay where they
+            /// are. Off (the default): the value goes where the pointer is, as before.
+            dimension_values_centred: bool = false;
             /// The user has agreed to Open with EasyPrint uploading a model to Printables' servers.
             easyprint_consent: bool = false;
             /// Read with double Esc no longer finishing a sketch by default. Missing (false) only in

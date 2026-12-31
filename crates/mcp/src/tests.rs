@@ -3670,8 +3670,22 @@ fn a_folder_named_anywhere_in_a_calls_arguments_is_found() {
 /// A picture the app is still drawing when its call returns keeps its folder: the app saves it
 /// there when it finishes, and `pending` gives that result (#40683). It goes with the next picture
 /// that succeeds; one whose call failed for good goes at once.
+///
+/// Run in a child process of its own: every test in one process shares the list of late pictures, and
+/// a picture that succeeds in another test would clear it.
 #[test]
 fn a_picture_still_being_drawn_keeps_its_folder_until_a_later_one_succeeds() {
+    const CHILD: &str = "SOLIDCRAFT_MCP_LATE_PICTURE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::a_picture_still_being_drawn_keeps_its_folder_until_a_later_one_succeeds", "--test-threads=1"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
+        return;
+    }
     solidcraft_engine_app::install();
     use crate::backend::STILL_RUNNING;
     use solidcraft_engine::io::vfs;
