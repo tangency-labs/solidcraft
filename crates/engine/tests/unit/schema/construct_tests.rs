@@ -31,7 +31,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<PlaneThreePointsParams>(), &["a", "attachment", "b", "c", "name", "participants", "reverse"]);
     assert_keys(
         input_schema_for::<PlaneTangentParams>(),
-        &["angle", "at", "attachment", "face", "name", "participants", "point", "reference", "reverse"],
+        &["angle", "at", "attachment", "face", "name", "other_tangent", "participants", "point", "reference", "reverse", "through"],
     );
     assert_keys(input_schema_for::<PlaneAlongPathParams>(), &["attachment", "chain", "name", "orientation", "participants", "path", "reverse", "t"]);
     assert_keys(input_schema_for::<PlaneSquareToLineParams>(), &["attachment", "line", "name", "participants", "point", "reverse"]);

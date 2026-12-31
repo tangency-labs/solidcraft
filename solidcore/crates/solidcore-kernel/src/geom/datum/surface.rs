@@ -10,6 +10,7 @@
 //! | [`centre_of`]        | (none)   |
 //! | [`foot_and_normal`]  | (none)   |
 //! | [`facing_point`]     | (none)   |
+//! | [`tangents_through_point`] | (none) |
 //!
 //! Deviations: no upstream counterpart. No recursion.
 
@@ -275,6 +276,42 @@ pub fn foot_and_normal(a: &Analytic, p: Point3, tol: &Tolerances) -> Result<(Poi
             Ok((tube + normal * minor, normal))
         }
     }
+}
+
+/// Where the two planes through `p` that touch the cylinder of radius `radius` about `axis` touch
+/// it: the point of each line of contact at `p`'s height along the axis, with the unit normal
+/// there, away from the axis. Seen from `p`'s side of the axis, the first lies anticlockwise about
+/// the axis's direction and the second clockwise. On the cylinder, or inside it by no more than
+/// `tol.linear`, both are the one plane that touches at `p`. Refuses `InsideCylinder` nearer the
+/// axis than that, and `invalid_input` for a non-finite `p` or a radius that is not positive.
+pub fn tangents_through_point(
+    axis: &Line,
+    radius: f64,
+    p: Point3,
+    tol: &Tolerances,
+) -> Result<[(Point3, Vec3); 2]> {
+    ensure_finite(&[p])?;
+    ensure_positive(radius)?;
+    let z = axis.direction;
+    let w = p - axis.origin;
+    let height = w.dot(z);
+    let out = w - z * height;
+    let away = out.length();
+    if away < radius - tol.linear || away <= tol.linear {
+        return Err(SolidError::datum(OP, DatumFailure::InsideCylinder));
+    }
+    // The radius to a line of contact is square to the plane, which holds `p`: the angle between
+    // it and the direction to `p` has the cosine radius / away.
+    let u = unit(out)?;
+    let v = z.cross(u);
+    let cos = (radius / away).min(1.0);
+    let sin = ((away - radius).max(0.0) * (away + radius)).sqrt() / away;
+    let centre = axis.origin + z * height;
+    let touch = |sin: f64| {
+        let normal = unit(u * cos + v * sin)?;
+        Ok((centre + normal * radius, normal))
+    };
+    Ok([touch(sin)?, touch(-sin)?])
 }
 
 /// The point over the surface where it turns towards `towards` (its normal projected square to

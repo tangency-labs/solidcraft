@@ -160,6 +160,7 @@ impl DatumRefusalExt for DatumRefusal {
             kd::DatumFailure::PastEnd { fraction } => Self::PastEnd { fraction },
             kd::DatumFailure::ReferenceAlongAxis => Self::ReferenceAlongAxis,
             kd::DatumFailure::BehindApex => Self::BehindApex,
+            kd::DatumFailure::InsideCylinder => Self::InsideCylinder,
             kd::DatumFailure::ArcLengthNotSolved => Self::ArcLengthNotSolved,
             kd::DatumFailure::LengthBelowFloor { asked, floor } => {
                 Self::LengthBelowFloor { asked, floor }
@@ -193,6 +194,7 @@ impl DatumRefusalExt for DatumRefusal {
             | Self::NotCoplanar
             | Self::ReferenceAlongAxis
             | Self::BehindApex
+            | Self::InsideCylinder
             | Self::ArcLengthNotSolved
             | Self::LengthBelowFloor { .. }
             | Self::NoDirection => ErrorKind::Degenerate,
@@ -212,6 +214,7 @@ impl Answer for Analytic {}
 impl Answer for Along {}
 impl Answer for (Point, f64) {}
 impl Answer for (Point, [f64; 3]) {}
+impl Answer for [(Point, [f64; 3]); 2] {}
 
 /// Refuses a number that is not finite: a datum is built from finite numbers only.
 fn finite(points: &[Point]) -> Result<()> {
@@ -730,6 +733,29 @@ pub fn facing_point(s: &Analytic, at: Point, towards: [f64; 3], angle: f64) -> R
             angle,
             &tol,
         )?))
+    })
+}
+
+/// Where the two planes through `p` that touch the cylinder of radius `radius` about `axis` touch
+/// it, each with the unit normal there, away from the axis: first the one anticlockwise of `p`
+/// about the axis's direction, then the other. For a point on the cylinder both are the one plane
+/// that touches there.
+///
+/// # Errors
+/// [`DatumRefusal::InsideCylinder`] for a point nearer the axis than the radius.
+pub fn tangents_through_point(
+    axis: &Line,
+    radius: f64,
+    p: Point,
+) -> Result<[(Point, [f64; 3]); 2]> {
+    finite(&[axis.origin, axis.direction, p])?;
+    finite_scalar(radius)?;
+    run("datum::tangents_through_point", |k| {
+        let tol = kd::Tolerances::of_model(k);
+        Ok(
+            kd::surface::tangents_through_point(&kline(axis)?, radius, v(p), &tol)?
+                .map(|(touch, normal)| (arr(touch), arr(normal))),
+        )
     })
 }
 

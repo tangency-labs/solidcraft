@@ -37,6 +37,8 @@ pub enum DatumRefusal {
     ReferenceAlongAxis,
     /// A point lies behind a cone's apex: the cone has no surface at its height.
     BehindApex,
+    /// A point lies inside a cylinder: no plane through it touches the cylinder.
+    InsideCylinder,
     /// An arc-length solve did not converge.
     ArcLengthNotSolved,
     /// The tolerance needs a curve's length narrower than it is certified: its brackets are no
@@ -98,6 +100,7 @@ impl std::fmt::Display for DatumRefusal {
                 f.write_str("the reference direction is parallel to the axis")
             }
             Self::BehindApex => f.write_str("the point is behind the cone's apex"),
+            Self::InsideCylinder => f.write_str("the point is inside the cylinder"),
             Self::ArcLengthNotSolved => f.write_str("the arc-length solve did not converge"),
             Self::LengthBelowFloor { asked, floor } => write!(
                 f,

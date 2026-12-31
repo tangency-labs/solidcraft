@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.tangent_plane_other_tip": "Two planes pass through the point and touch the cylinder, one on each side. Tick this for the other one."
+  },
+  "ar": {
+    "ui.tangent_plane_other_tip": "يمر بالنقطة مستويان يمسّان الأسطوانة، واحد على كل جانب. فعّل هذا الخيار لاختيار الآخر."
+  },
+  "de": {
+    "ui.tangent_plane_other_tip": "Durch den Punkt gehen zwei Ebenen, die den Zylinder berühren, eine auf jeder Seite. Aktivieren wählt die andere."
+  },
+  "he": {
+    "ui.tangent_plane_other_tip": "שני מישורים עוברים דרך הנקודה ומשיקים לגליל, אחד בכל צד. סמנו כדי לבחור את האחר."
+  },
+  "ja": {
+    "ui.tangent_plane_other_tip": "点を通り円柱に接する平面は両側に1つずつ、2つあります。オンにするともう一方を選びます。"
+  },
+  "ko": {
+    "ui.tangent_plane_other_tip": "점을 지나 원통에 접하는 평면은 양쪽에 하나씩 두 개입니다. 켜면 다른 쪽을 선택합니다."
+  },
+  "vi": {
+    "ui.tangent_plane_other_tip": "Có hai mặt phẳng đi qua điểm và tiếp xúc với hình trụ, mỗi phía một mặt. Chọn để lấy mặt còn lại."
+  },
+  "zh": {
+    "ui.tangent_plane_other_tip": "过该点且与圆柱相切的平面有两个，每侧各一个。勾选后使用另一个。"
+  }
+}

@@ -30,6 +30,7 @@ fn every_datum_refusal_keeps_its_words() {
             "the reference direction is parallel to the axis",
         ),
         (R::BehindApex, "the point is behind the cone's apex"),
+        (R::InsideCylinder, "the point is inside the cylinder"),
         (
             R::ArcLengthNotSolved,
             "the arc-length solve did not converge",

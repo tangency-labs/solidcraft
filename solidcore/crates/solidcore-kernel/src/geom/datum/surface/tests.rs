@@ -244,6 +244,53 @@ fn facing_on_a_cylinder() {
     );
 }
 
+/// The planes through (25, 0, 5) that touch a cylinder of radius 15 about Z: the line of contact is
+/// where the radius is square to the way to the point, at x = 15² / 25 = 9 and y = ±√(15² - 9²).
+#[test]
+fn the_two_tangents_of_a_cylinder_through_a_point() {
+    let up = Line::new(v([0.0, 0.0, 0.0]), v([0.0, 0.0, 1.0])).unwrap();
+    let [(a, na), (b, nb)] =
+        tangents_through_point(&up, 15.0, v([25.0, 0.0, 5.0]), &tol()).unwrap();
+    assert_point(a, [9.0, 12.0, 5.0]);
+    assert_unit(na, [0.6, 0.8, 0.0]);
+    assert_point(b, [9.0, -12.0, 5.0]);
+    assert_unit(nb, [0.6, -0.8, 0.0]);
+    // About the other direction of the axis they change places.
+    let down = Line::new(v([0.0, 0.0, 9.0]), v([0.0, 0.0, -1.0])).unwrap();
+    let [(first, _), _] = tangents_through_point(&down, 15.0, v([25.0, 0.0, 5.0]), &tol()).unwrap();
+    assert_point(first, [9.0, -12.0, 5.0]);
+    // A cylinder lying along X about (y, z) = (100, 50), radius 5: the point 13 off its axis along Z.
+    let lying = Line::new(v([0.0, 100.0, 50.0]), v([1.0, 0.0, 0.0])).unwrap();
+    let [(a, na), (b, _)] =
+        tangents_through_point(&lying, 5.0, v([-7.0, 100.0, 63.0]), &tol()).unwrap();
+    // 25 / 13 up and 60 / 13 to a side; X × Z = -Y comes first.
+    assert_point(a, [-7.0, 100.0 - 60.0 / 13.0, 50.0 + 25.0 / 13.0]);
+    assert_unit(na, [0.0, -12.0 / 13.0, 5.0 / 13.0]);
+    assert_point(b, [-7.0, 100.0 + 60.0 / 13.0, 50.0 + 25.0 / 13.0]);
+}
+
+#[test]
+fn a_point_on_a_cylinder_has_one_tangent_and_one_inside_it_none() {
+    let up = Line::new(v([0.0, 0.0, 0.0]), v([0.0, 0.0, 1.0])).unwrap();
+    for (a, n) in tangents_through_point(&up, 15.0, v([15.0, 0.0, 5.0]), &tol()).unwrap() {
+        assert_point(a, [15.0, 0.0, 5.0]);
+        assert_unit(n, [1.0, 0.0, 0.0]);
+    }
+    // A point a rounding error inside the cylinder is on it.
+    let hair = 15.0 - 0.5 * tol().linear;
+    for (_, n) in tangents_through_point(&up, 15.0, v([0.0, hair, 5.0]), &tol()).unwrap() {
+        assert_unit(n, [0.0, 1.0, 0.0]);
+    }
+    for inside in [[14.0, 0.0, 5.0], [0.0, 0.0, 5.0]] {
+        assert_eq!(
+            refused(tangents_through_point(&up, 15.0, v(inside), &tol())),
+            Some(DatumFailure::InsideCylinder)
+        );
+    }
+    assert!(tangents_through_point(&up, 15.0, v([f64::NAN, 0.0, 5.0]), &tol()).is_err());
+    assert!(tangents_through_point(&up, f64::NAN, v([25.0, 0.0, 5.0]), &tol()).is_err());
+}
+
 #[test]
 fn facing_on_a_sphere() {
     let a = Analytic::Sphere {

@@ -324,10 +324,12 @@ crate::dialog_descriptor::dialog_descriptors! {
             through_axis: bool = false => *through_axis,
         } => json!({"angle": angle, "direction_only": direction_only});
         // With a reference plane, the plane touches where the face turns towards it (#8822); with
-        // a point, where the point is, following it round a smooth side (#26900).
-        TangentPlane("construct.plane.tangent", "TANGENT PLANE", [("Face", FACES, false), ("Reference plane", PLANES | PLANAR_FACES, false), ("At point", selection::VERTICES | selection::POINTS | selection::CONSTRUCTION_POINTS | selection::SNAP_POINTS, false)],
-            FeatureKind::ConstructionPlane { plane: PlaneRef::Tangent { angle, .. } }) {
+        // a point, where the point is, following it round a smooth side (#26900), or through a
+        // point beside a cylinder, touching the cylinder on one side or the other (#36621).
+        TangentPlane("construct.plane.tangent", "TANGENT PLANE", [("Face", FACES, false), ("Reference plane", PLANES | PLANAR_FACES, false), ("At point", selection::VERTICES | selection::POINTS | selection::CONSTRUCTION_POINTS | selection::SNAP_POINTS, false), (SelInput::point("Through point"))],
+            FeatureKind::ConstructionPlane { plane: PlaneRef::Tangent { angle, other_tangent, .. } }) {
             angle: String = "0 deg".into() => angle.as_ref().map_or_else(|| "0 deg".to_string(), ToString::to_string),
+            other_tangent: bool = false => *other_tangent,
         } => json!({"angle": angle});
         // Uniform and per-axis scaling keep independent drafts (#10782). The bodies
         // scale about the picked base point (a hole's or shaft's face: its round end's centre), else
@@ -2893,7 +2895,7 @@ impl Dialog {
     /// Cylinder's Reference 2 is hidden while Reference 1 is a circle, so another face click
     /// moves the place again; a Hole's optional Target Bodies (#25466) is not visited then
     /// either, so the Face pick stays active. Align's Bodies is optional too (what the From pick
-    /// is on moves): it is not visited, nor is a Tangent Plane's At point. A Joint side's snap between two faces is optional
+    /// is on moves): it is not visited, nor are a Tangent Plane's At point and Through point. A Joint side's snap between two faces is optional
     /// too, so a face pick goes on to the next face, not to the snap (#29708).
     fn advance(&mut self) {
         let count = self.visible_input_count();
@@ -2902,7 +2904,7 @@ impl Dialog {
             (index == 1 && matches!(self.kind, Kind::Primitive { cmd: "solid.coil", .. }))
                 || ((index == 0 || index >= 3) && matches!(self.kind, Kind::Align { .. }))
                 || (index == 1 && self.attachment.is_some() && matches!(self.kind, Kind::OffsetPlane { .. }))
-                || (index == 2 && matches!(self.kind, Kind::TangentPlane { .. }))
+                || ((index == 2 || index == 3) && matches!(self.kind, Kind::TangentPlane { .. }))
                 || matches!(self.inputs[index].label, "joint.side_1_snap" | "joint.side_2_snap")
                 || crate::dialogs_move::optional_pivot(&self.kind, index)
                 || crate::hole_refs::hidden_input(self, index)
@@ -6886,8 +6888,12 @@ fn stored_input_reference_key(d: &Dialog, index: usize) -> Option<&'static str> 
             _ => None,
         };
     }
-    if matches!(d.kind, Kind::TangentPlane { .. }) && index == 2 {
-        return Some("point");
+    if matches!(d.kind, Kind::TangentPlane { .. }) {
+        return match index {
+            2 => Some("point"),
+            3 => Some("through"),
+            _ => None,
+        };
     }
     // An edited Plane at Angle's saved fixed plane goes once another Plane is picked (#29494).
     if matches!(d.kind, Kind::AnglePlane { .. }) && index == 0 {
@@ -14178,7 +14184,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             ("construct.plane.along_path", p)
         }
         Kind::AnglePlane { direction_only, .. } if one_line_angle_plane(s, d) => angle_plane_from_line(app, d, *direction_only)?,
-        Kind::TangentPlane { .. } => {
+        Kind::TangentPlane { other_tangent, .. } => {
             need(0, "a curved face")?;
             let face = construct_ref(app, sels(d, 0).first().ok_or("pick a curved face")?)?;
             let mut p = match sels(d, 1).first() {
@@ -14187,10 +14193,15 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 None => json!({"face": face, "angle": null}),
             };
             // A reopened plane keeps its saved point until another is picked.
-            match (d.extra.get("point"), sels(d, 2).first()) {
-                (Some(saved), _) => p["point"] = saved.clone(),
-                (None, Some(at)) => p["point"] = construct_ref(app, at)?,
-                (None, None) => {}
+            for (key, input) in [("point", 2), ("through", 3)] {
+                match (d.extra.get(key), sels(d, input).first()) {
+                    (Some(saved), _) => p[key] = saved.clone(),
+                    (None, Some(at)) => p[key] = construct_ref(app, at)?,
+                    (None, None) => {}
+                }
+            }
+            if *other_tangent && p.get("through").is_some() {
+                p["other_tangent"] = json!(true);
             }
             ("construct.plane.tangent", p)
         }
@@ -18923,18 +18934,19 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             // The saved point, placed in the world as the command reads it, is what is sent until
             // another is picked; its pick shows it. What is selected fills none in.
-            if let Some(inp) = d.inputs.get_mut(2) {
+            for inp in d.inputs.iter_mut().skip(2) {
                 inp.items.clear();
             }
             let mut world = f.kind.clone();
             world.transform_geometry(&feature_frame(s, f.component));
-            if let FeatureKind::ConstructionPlane { plane: PlaneRef::Tangent { point: Some(point), .. } } = &world
+            if let FeatureKind::ConstructionPlane { plane: PlaneRef::Tangent { point: Some(point), through, .. } } = &world
                 && let Ok(saved) = serde_json::to_value(point)
-                && let Some(inp) = d.inputs.get_mut(2)
+                && let (key, input) = if *through { ("through", 3) } else { ("point", 2) }
+                && let Some(inp) = d.inputs.get_mut(input)
             {
                 let _world = WorldRefill::start();
                 inp.items = vec![point_pick(s, point)];
-                d.extra.insert("point".into(), saved);
+                d.extra.insert(key.into(), saved);
             }
             d
         }
@@ -21966,9 +21978,9 @@ mod construct_ask_tests {
         h.step(&json!({"start": "construct.plane.tangent"})).unwrap();
         h.frames(2);
         let d = h.app.dialog.as_mut().expect("the dialog opens");
-        assert_eq!(d.inputs.iter().map(|i| i.label).collect::<Vec<_>>(), ["Face", "Reference plane", "At point"]);
+        assert_eq!(d.inputs.iter().map(|i| i.label).collect::<Vec<_>>(), ["Face", "Reference plane", "At point", "Through point"]);
         d.inputs[1].items = vec![Sel::Plane { name: "XZ".into(), feature: None }];
-        if let Kind::TangentPlane { angle } = &mut d.kind {
+        if let Kind::TangentPlane { angle, .. } = &mut d.kind {
             *angle = "30 deg".into();
         }
         h.step(&json!({"key": "Enter"})).unwrap();
@@ -21980,7 +21992,7 @@ mod construct_ask_tests {
         let n = Vec3::new(0.5, -(3f64.sqrt()) / 2.0, 0.0);
         assert!(pl.normal().cross(n).len() < 1e-6 && (pl.origin - n * 10.0).dot(n).abs() < 1e-6, "{pl:?}");
         let reopened = for_feature(&h.app, *id, None).expect("the plane opens for editing");
-        assert!(matches!(&reopened.kind, Kind::TangentPlane { angle } if angle == "30 deg"), "{:?}", reopened.kind);
+        assert!(matches!(&reopened.kind, Kind::TangentPlane { angle, .. } if angle == "30 deg"), "{:?}", reopened.kind);
         assert_eq!(reopened.inputs[1].items, vec![Sel::Plane { name: "XZ".into(), feature: None }]);
         assert_eq!(reopened.inputs[0].items.len(), 1, "the face is picked again");
     }
@@ -22018,6 +22030,73 @@ mod construct_ask_tests {
         reopened.active = 2;
         reopened.pick(&h.app.session, Sel::ConstructionPoint { name: "Q".into(), feature: None });
         let commands = preview_commands(&h.app, &reopened).expect("the edit forms a command");
+        assert!(commands[0].1.to_string().contains("\"Q\""), "{commands:?}");
+    }
+
+    /// #36621: a point in Through point puts the plane through it, touching the cylinder elsewhere,
+    /// and Other side takes the second of the two planes: the preview shows the one that is ticked,
+    /// and Edit Feature opens with the point and the side. Through (12.5, 0, 10) the lines of contact
+    /// of a radius of 10 are at x = 100 / 12.5 = 8 and y = ±√(100 - 64) = ±6.
+    #[test]
+    fn tangent_plane_through_a_point_takes_either_side() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        cylinder(&mut h);
+        h.app.run("construct.point.vertex", json!({"point": {"point": [12.5, 0, 10]}, "name": "P"})).unwrap();
+        let pid = solidcraft_engine::view::construction_points(&h.app.session)[0].0;
+        h.step(&json!({"start": "construct.plane.tangent"})).unwrap();
+        h.frames(2);
+        let post = h.app.session.model.state().bodies[0].clone();
+        let side = |i: &usize| {
+            matches!(solidcraft_engine::kernel::face_surface(&post.body, *i), Some(solidcraft_engine::kernel::FaceSurface::Cylinder { .. }))
+        };
+        let index = (0..post.body.face_count()).find(side).expect("the cylinder's side");
+        let face = Sel::Face { body: post.name.to_string(), index, point: Vec3::new(0.0, 10.0, 10.0) };
+        let d = h.app.dialog.as_mut().expect("the dialog opens");
+        d.inputs[0].items = vec![face];
+        d.inputs[3].items = vec![Sel::ConstructionPoint { name: "P".into(), feature: None }];
+        h.settle();
+        h.frames(3);
+        let touches = |(origin, normal): (Vec3, Vec3), y: f64| {
+            let on = Vec3::new(8.0, y, 10.0);
+            assert!(origin.dist(on) < 1e-6 && normal.dist(Vec3::new(0.8, y / 10.0, 0.0)) < 1e-6, "{origin:?} {normal:?}, not {on:?}");
+        };
+        touches(h.app.preview.directions[0], 6.0);
+        h.step(&json!({"click": {"handle": "dialog:checkbox:Other side"}})).unwrap();
+        h.settle();
+        h.frames(3);
+        touches(h.app.preview.directions[0], -6.0);
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.settle();
+        assert!(h.app.dialog.is_none(), "Create closes the dialog: {:?}", status_error(&h.app));
+        let built = |h: &Harness| {
+            solidcraft_engine::view::construction_planes(&h.app.session).last().map(|(id, _, pl)| (*id, (pl.origin, pl.normal()))).unwrap()
+        };
+        let (id, pl) = built(&h);
+        touches(pl, -6.0);
+
+        h.app.edit_feature(id);
+        h.settle();
+        h.frames(3);
+        let d = h.app.dialog.as_ref().expect("the plane opens for editing");
+        assert!(matches!(d.kind, Kind::TangentPlane { other_tangent: true, .. }), "{:?}", d.kind);
+        assert_eq!(d.inputs[3].items, vec![Sel::ConstructionPoint { name: "P".into(), feature: Some(pid) }]);
+        assert_eq!(d.inputs[2].items, vec![], "it is not a point to touch at");
+        // Unticked, the edit sends the point it was saved with and takes the first plane again.
+        h.step(&json!({"click": {"handle": "dialog:checkbox:Other side"}})).unwrap();
+        h.settle();
+        h.frames(3);
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.settle();
+        let (again, pl) = built(&h);
+        assert_eq!(again, id);
+        touches(pl, 6.0);
+        // Another point picked there is sent in place of the saved one.
+        h.app.run("construct.point.vertex", json!({"point": {"point": [0, 25, 5]}, "name": "Q"})).unwrap();
+        let mut d = for_feature(&h.app, id, None).expect("the plane opens for editing");
+        d.active = 3;
+        d.pick(&h.app.session, Sel::ConstructionPoint { name: "Q".into(), feature: None });
+        let commands = preview_commands(&h.app, &d).expect("the edit forms a command");
         assert!(commands[0].1.to_string().contains("\"Q\""), "{commands:?}");
     }
 
