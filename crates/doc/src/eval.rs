@@ -1926,7 +1926,9 @@ fn with_largest_fit(
             kernel::KernelError::TooLarge(kernel::with_fit_note(&why, size, largest))
         }
         Ok(kernel::FitSearch { found: Some((largest, _)), .. }) => {
-            kernel::KernelError::TooLarge(format!("{why}; {}", kernel::largest_fit_note(size, largest)))
+            let note =
+                if size == "distance" { kernel::api::fit::chamfer_distance_note(&why, largest) } else { kernel::largest_fit_note(size, largest) };
+            kernel::KernelError::TooLarge(format!("{why}; {note}"))
         }
         Ok(kernel::FitSearch {
             found: None,
@@ -17434,7 +17436,7 @@ mod largest_fit_tests {
         assert!(failed.to_string().contains("the blend failed (status 1001): "), "{failed}");
         let sixteen = Some(crate::Expr::new("16 mm"));
         let refused = chamfer_with(&BTreeMap::new(), &body, &[edge], 5.0, &sixteen, &None, false).unwrap_err().to_string();
-        let words = "the operation failed: the chamfer is larger than the faces beside its edges allow; the largest that fits is ";
+        let words = "the operation failed: the chamfer is larger than the faces beside its edges allow; it builds at ";
         assert!(refused.starts_with(words) && refused.ends_with(" times the distances given"), "{refused}");
     }
 
@@ -42666,7 +42668,7 @@ fn chamfer_with(
                     Ok(kernel::FitSearch { found: Some((scale, _)), .. }) => {
                         // By an angle only the distance scales: it is named in mm.
                         let fits = match s {
-                            kernel::ChamferSide::Distance(_) => kernel::scale_fit_note(scale),
+                            kernel::ChamferSide::Distance(_) => kernel::api::fit::built_scale_note(scale),
                             kernel::ChamferSide::Angle(_) => kernel::largest_fit_note("distance", d * scale),
                         };
                         return Err(
@@ -42691,7 +42693,7 @@ fn chamfer_with(
                 let why = if kernel::names_largest_fit(&why) { kernel::without_fit_note(&why).to_string() } else { why };
                 let why = match chamfer_fit_search(|| kernel::chamfer_sides_max_why(b, edges, d, s, first)) {
                     Ok(kernel::FitSearch { found: Some((scale, _)), .. }) => match s {
-                        kernel::ChamferSide::Distance(_) => format!("{why}; {}", kernel::scale_fit_note(scale)),
+                        kernel::ChamferSide::Distance(_) => format!("{why}; {}", kernel::api::fit::built_scale_note(scale)),
                         kernel::ChamferSide::Angle(_) => format!("{why}; {}", kernel::api::fit::chamfer_distance_note(&why, d * scale)),
                     },
                     Ok(kernel::FitSearch {

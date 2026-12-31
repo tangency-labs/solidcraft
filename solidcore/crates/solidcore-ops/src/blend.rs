@@ -5619,18 +5619,41 @@ fn blend_impl_tried(
             let each: Vec<f64> = (0..edges.len())
                 .filter_map(|i| sizes.get(i).or_else(|| sizes.first()).copied())
                 .collect();
-            cut_where_refused(
-                body,
-                order,
-                edges,
-                &each,
-                options.contract,
-                options.judge,
-                corners == Corners::Filled
-                    && edge_turns.is_empty()
-                    && options.chamfer_corner == ChamferCorner::Mitre,
-                refused,
-            )
+            let size = each.first().copied().unwrap_or_default();
+            let too_large = matches!(refused, Error::TooLarge { .. }) || refused.is_no_room();
+            let (sized, refused) =
+                if too_large && each.iter().all(|other| other.to_bits() == size.to_bits()) {
+                    let asked = sized_cut::Asked {
+                        body,
+                        order,
+                        edges,
+                        // (one distance on both faces: either is the first)
+                        along: Along::Facing([1.0, 0.0, 0.0]),
+                        size: ChamferSize::Distances([size; 2]),
+                        contract: options.contract,
+                    };
+                    (
+                        sized_cut::where_refused(asked)?,
+                        sized_cut::why_refused(asked, refused)?,
+                    )
+                } else {
+                    (None, refused)
+                };
+            match sized {
+                Some(made) => Ok(made),
+                None => cut_where_refused(
+                    body,
+                    order,
+                    edges,
+                    &each,
+                    options.contract,
+                    options.judge,
+                    corners == Corners::Filled
+                        && edge_turns.is_empty()
+                        && options.chamfer_corner == ChamferCorner::Mitre,
+                    refused,
+                ),
+            }
             .map(|made| Blended {
                 dropped: vec![false; edges.len()],
                 holes: Vec::new(),
@@ -17359,7 +17382,10 @@ fn chamfer_sides_tried(
             size: side_size(distance, second),
             contract,
         };
-        sized_cut::at_the_size_asked(asked, executives)
+        match sized_cut::at_the_size_asked(asked, executives) {
+            Err(refused) => Err(sized_cut::why_refused(asked, refused)?),
+            made => made,
+        }
     } else {
         executives(body, order)
     };
