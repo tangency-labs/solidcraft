@@ -1329,11 +1329,11 @@ fn feature_row_body(
         // The folder entries come with the other selection actions below, which also act on the
         // folders picked with the features; the remaining feature actions reuse the same
         // definitions as the bottom History and Browser.
-        menu.retain(|item| match item.id.as_str() {
-            "ui.groupFeatures" | "ui.moveToFolder" | "timeline.move_to_group" | "ui.deleteAfterMarker" | "ui.editDimensions" => false,
-            // Body transfers share this action id for finding their source component.
-            "ui.findBrowser" => item.params.as_ref().is_none_or(|params| params.get("component").is_none()),
-            _ => true,
+        menu.retain(|item| {
+            !matches!(
+                item.id.as_str(),
+                "ui.groupFeatures" | "ui.moveToFolder" | "timeline.move_to_group" | "ui.deleteAfterMarker" | "ui.editDimensions"
+            )
         });
         for item in &mut menu {
             if item.id == "timeline.suppress" && item.params.as_ref().is_some_and(|p| p.get("feature").is_some()) {
@@ -1465,6 +1465,31 @@ mod tests {
 
         assert!(handle_at("row:Plate").is_some(), "Find in Browser reveals the body row");
         assert_eq!(h.app.session.selection, [solidcraft_engine::Sel::Body { name: "Plate".into() }]);
+    }
+
+    /// Bodies moved to another component: the menu also leads to the component they came from, as
+    /// the bottom History's does.
+    #[test]
+    fn a_body_transfer_in_the_vertical_history_leads_to_its_source_component() {
+        use solidcraft_engine::Sel;
+        let mut h = Harness::new();
+        h.app.run("view.history_layout", json!({"dock": "left"})).unwrap();
+        let housing = h.app.run("component.create", json!({"name": "Housing"})).unwrap()["component"].as_u64().unwrap();
+        h.app.run("solid.box", json!({"length": 20, "width": 15, "height": 10, "name": "Base", "body_name": "Plate"})).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        let lid = h.app.run("component.create", json!({"name": "Lid"})).unwrap()["component"].as_u64().unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.app.run("component.move_bodies", json!({"bodies": ["Plate"], "component": lid})).unwrap();
+        h.settle();
+        let is_transfer = |f: &&solidcraft_engine::doc::Feature| matches!(f.kind, solidcraft_engine::doc::FeatureKind::BodyTransfer { .. });
+        let transfer = h.app.session.doc.features.iter().find(is_transfer).unwrap().name.clone();
+
+        h.step(&json!({"click": {"handle": format!("timeline:{transfer}")}, "button": "right"})).unwrap();
+        assert!(h.widget("Find in Browser").is_some(), "the feature's own item stays beside it");
+        let [x, y] = h.widget("Find Source Component in Browser").expect("the menu leads to the source component");
+        h.step(&json!({"click": [x, y]})).unwrap();
+        h.settle();
+        assert_eq!(h.app.session.selection, [Sel::Occurrence { path: h.app.session.doc.first_path(housing) }], "Housing is selected");
     }
 
     /// The handle `name` drawn inside the vertical history (the browser publishes the same names).
