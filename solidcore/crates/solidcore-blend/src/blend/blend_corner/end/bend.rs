@@ -23,6 +23,18 @@ pub const SMOOTH_BEND: f64 = 2.0 * (PI / 180.0);
 /// The solver that blends an edge use, if any.
 type SolverOf<'a, 's> = &'a dyn Fn(EdgeuseId) -> Option<&'s FilletSolver>;
 
+/// What [`ends_on_the_face_past_a_bend`] finds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PastBend {
+    /// The End fits on the face C past the bend. How far from the vertex on C it reaches beside
+    /// C's own edges (0 where it stays on them): C's surface is continued as far.
+    Ends(f64),
+    /// It would, but for an edge past the bend that ends before the blend's rail meets it.
+    TooShort,
+    /// The End stays at the vertex: no such corner, or something else is in its way.
+    Blocked,
+}
+
 /// One of the blended edge's two faces F at the vertex.
 struct Side {
     /// F.
@@ -49,8 +61,9 @@ struct Side {
 /// the band of the blend over that stretch of E. Else the blend ends square to E at the vertex, as
 /// at a smooth one.
 ///
-/// Gives how far from the vertex on C the End reaches beside C's own edges (0 where it stays on
-/// them): C's surface is continued as far. `None` where the End stays at the vertex.
+/// Where only an edge past the bend is too short for the End, with no other blend on it, that is
+/// told apart ([`PastBend::TooShort`]), also where the face on its other side is narrower than the
+/// blend: the blend may run out over that edge's far end (#41815).
 ///
 /// # Errors
 /// `SM_ERR_NULL_POINTER` for an edge use without face, radial or edge; those of the evaluations.
@@ -61,7 +74,7 @@ pub fn ends_on_the_face_past_a_bend(
     fil_eu: EdgeuseId,
     all_eus: &[EdgeuseId],
     solver_of: SolverOf<'_, '_>,
-) -> Result<Option<f64>> {
+) -> Result<PastBend> {
     let e = edge_of(target, fil_eu)?;
     let at = vertex::point(target, vertex)?;
     let mut others: Vec<EdgeId> = Vec::new();
@@ -72,19 +85,21 @@ pub fn ends_on_the_face_past_a_bend(
         }
     }
     let &[o0, o1] = others.as_slice() else {
-        return Ok(None);
+        return Ok(PastBend::Blocked);
     };
     let Some((far, along, length)) = straight_from(k, target, e, vertex)? else {
-        return Ok(None);
+        return Ok(PastBend::Blocked);
     };
     let Some(fs) = solver_of(fil_eu) else {
-        return Ok(None);
+        return Ok(PastBend::Blocked);
     };
     let Some(sides) = blend_sides(k, target, vertex, fil_eu, along, fs)? else {
-        return Ok(None);
+        return Ok(PastBend::Blocked);
     };
     let mut past: Option<(FaceId, FaceId)> = None;
     let mut reached = 0.0_f64;
+    // whether an edge E runs on into ends before the rail meets it, and one it does not
+    let (mut short, mut narrow) = (false, false);
     // how much of E the End takes
     let mut back = 0.0_f64;
     // where the End meets the two edges, if on them
@@ -92,29 +107,37 @@ pub fn ends_on_the_face_past_a_bend(
     for o in [o0, o1] {
         let on = edge::faces(target, o, None)?;
         let Some(side) = sides.iter().find(|s| on.contains(&s.face)) else {
-            return Ok(None);
+            return Ok(PastBend::Blocked);
         };
         let Some(&c) = on.iter().find(|&&f| f != side.face) else {
-            return Ok(None);
+            return Ok(PastBend::Blocked);
         };
         // one other edge on each side, both on C
         if sides.iter().any(|s| s.face == c)
             || past.is_some_and(|(first, seen)| first == side.face || seen != c)
         {
-            return Ok(None);
+            return Ok(PastBend::Blocked);
         }
         past = Some((side.face, c));
         let Some((end, leave, reach)) = straight_from(k, target, o, vertex)? else {
-            return Ok(None);
+            return Ok(PastBend::Blocked);
         };
         // how far the edge goes along E and into F
         let (run, rise) = (leave.dot(along), leave.dot(side.into));
         if run < 0.0 && rise.abs() < det::sin(SMOOTH_BEND) {
-            return Ok(None);
+            return Ok(PastBend::Blocked);
         }
         if rise > 0.0 {
             let hit = at + leave * (side.rail / rise);
             let taken = taken_along(k, target, o, end, leave, [side.face, c], solver_of)?;
+            if side.rail / rise > reach && taken <= 0.0 {
+                if run < 0.0 {
+                    short = true;
+                } else {
+                    narrow = true;
+                }
+                continue;
+            }
             if side.rail / rise + taken > reach
                 || (run < 0.0
                     && !is_clear(
@@ -125,7 +148,7 @@ pub fn ends_on_the_face_past_a_bend(
                         &[at, at + side.into * side.rail, hit],
                     )?)
             {
-                return Ok(None);
+                return Ok(PastBend::Blocked);
             }
             met.push(hit);
         } else {
@@ -133,19 +156,19 @@ pub fn ends_on_the_face_past_a_bend(
             let taken = taken_at_end(k, target, e, far, along, side, solver_of)?;
             let stretch = side.rail * run / rise;
             if run >= 0.0 || stretch + taken > length {
-                return Ok(None);
+                return Ok(PastBend::Blocked);
             }
             back = back.max(stretch);
             reached = reached.max(side.rail / -rise);
         }
     }
     let Some((_, c)) = past else {
-        return Ok(None);
+        return Ok(PastBend::Blocked);
     };
     let face = target.face(c)?;
     let tol = zone_tol3d(k, face.tolerance);
     let Some(surface) = face.surface.as_ref() else {
-        return Ok(None);
+        return Ok(PastBend::Blocked);
     };
     let plane = surface.is_planar(k, tol)?;
     // (a face that E runs on into at a smooth bend continues it, however far the edges bend within it)
@@ -155,11 +178,18 @@ pub fn ends_on_the_face_past_a_bend(
             .unitize()
             .is_ok_and(|n| along.dot(n).abs() >= det::sin(SMOOTH_BEND))
     {
-        return Ok(None);
+        return Ok(PastBend::Blocked);
+    }
+    if short || narrow {
+        return Ok(if short && back <= 0.0 {
+            PastBend::TooShort
+        } else {
+            PastBend::Blocked
+        });
     }
     if let &[h0, h1] = met.as_slice() {
         if !is_clear(k, target, c, &[o0, o1], &[at, h0, h1])? {
-            return Ok(None);
+            return Ok(PastBend::Blocked);
         }
     }
     if back > 0.0 {
@@ -167,11 +197,11 @@ pub fn ends_on_the_face_past_a_bend(
             let (along, into) = (along * back, side.into * side.rail);
             let band = [at, at + along, at + along + into, at + into];
             if !is_clear(k, target, side.face, &[e, o0, o1], &band)? {
-                return Ok(None);
+                return Ok(PastBend::Blocked);
             }
         }
     }
-    Ok(Some(reached))
+    Ok(PastBend::Ends(reached))
 }
 
 /// The straight edge `e` seen from its end `from`: its other end, its unit direction and its

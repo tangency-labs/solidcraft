@@ -44,6 +44,17 @@ impl FilletSession<'_> {
         ));
     }
 
+    /// Not upstream (#41815): `edge` is scheduled for a later pass of the same blend command
+    /// (e.g. a non-overflowing edge waiting for the second pass of `overflow_first`). A round
+    /// in this pass keeps its smooth-vertex cap rather than running on over `edge`. Call it
+    /// before [`Self::create_corners`].
+    pub fn add_later_pass_edge(&mut self, edge: EdgeId) {
+        self.executive.add_later_pass_edge(FilletObject::Topology(
+            FilletBody::Target,
+            EntityRef::Edge(edge),
+        ));
+    }
+
     /// `SetOverflowFirst` (the fork's, tangency-labs/smlib `241f7ba`, WR-634; off by
     /// default): when blends of several edges overflow their faces across cliffs (and no
     /// refusal of the cliff overflow applies: none adds material, none rounds into the

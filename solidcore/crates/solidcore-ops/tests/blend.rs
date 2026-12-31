@@ -13446,9 +13446,9 @@ fn a_ledge_rounded_concave_first_rounds_its_convex_chain_up_the_rib() {
 }
 
 /// A block 40 x 20 x 25 whose side at x = 0 is 4 wide and runs on, 2 back over 16, to the far
-/// side y = 20. Below z = 20 both of these faces lean in by 1 in 10, so its edge at the front
+/// side y = 20. Below z = 20 both of these faces lean in by `lean`, so its edge at the front
 /// leans too.
-fn block_with_a_narrow_side_over_a_leaning_one() -> Body {
+fn block_with_a_narrow_side_over_a_leaning_one(lean: f64) -> Body {
     use solidcore_ops::{boolean::boolean, BooleanOp};
     let prism = |corners: &[[f64; 3]], along: [f64; 3], length: f64| {
         let sides: Vec<Curve> = (0..corners.len())
@@ -13471,7 +13471,7 @@ fn block_with_a_narrow_side_over_a_leaning_one() -> Body {
     let wedge = |y: f64| {
         [
             [0.0, y, 20.0],
-            [2.2, y, -2.0],
+            [22.0 * lean, y, -2.0],
             [-3.0, y, -2.0],
             [-3.0, y, 20.0],
         ]
@@ -13487,14 +13487,14 @@ fn block_with_a_narrow_side_over_a_leaning_one() -> Body {
 }
 
 /// A round wider than the narrow face beside its edge, which runs on into an edge that is not
-/// picked and turns by less than 6 degrees there. The kernel does not build it, and the refusal
+/// picked and turns by less than 2 degrees there. The kernel does not build it, and the refusal
 /// names both edges.
 #[test]
 fn a_round_whose_edge_runs_on_into_an_unpicked_one_is_refused_naming_both() {
     all_fixes();
-    let b = block_with_a_narrow_side_over_a_leaning_one();
+    let b = block_with_a_narrow_side_over_a_leaning_one(0.025);
     let upright = nearest_edge(&b, [0.0, 0.0, 22.5]);
-    let leaning = nearest_edge(&b, [1.0, 0.0, 10.0]);
+    let leaning = nearest_edge(&b, [0.25, 0.0, 10.0]);
     let got = blend(&b, Blend::Round, &[upright], &[4.5], &[], Corners::Filled);
     match got {
         Err(Error::ContinuesInto {
@@ -13503,6 +13503,44 @@ fn a_round_whose_edge_runs_on_into_an_unpicked_one_is_refused_naming_both() {
         }) => assert_eq!((edge, continues_into), (upright, leaning)),
         other => panic!("not refused as running on: {other:?}"),
     }
+}
+
+/// The same round where the edge below turns by 5.7 degrees: it runs on past it to the block's bottom
+/// (SolidCraft #41815). Its ball touches the front y = 0 and the side's second face, which goes
+/// 1 back over 8 from y = 4: its axis is at y = r, x = (r sqrt 65 + r - 4) / 8, and it touches
+/// that face at y = r + r / sqrt 65. At the depth z the block's side is `s` farther in, 0 above
+/// z = 20 and (20 - z) / 10 below, and the round takes what lies between that side and its circle.
+#[test]
+fn a_round_wider_than_a_narrow_side_runs_on_down_the_leaning_one() {
+    all_fixes();
+    let r: f64 = 4.5;
+    let mut b = block_with_a_narrow_side_over_a_leaning_one(0.1);
+    let before = b.volume(1e-12).unwrap();
+    let upright = nearest_edge(&b, [0.0, 0.0, 22.5]);
+    b = {
+        blend(&b, Blend::Round, &[upright], &[r], &[], Corners::Filled).unwrap();
+        b
+    };
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let took = before - b.volume(1e-12).unwrap();
+    let root = 65f64.sqrt();
+    let (x, touch) = ((r * root + r - 4.0) / 8.0, r + r / root);
+    let steps = 1500;
+    let section = |s: f64| -> f64 {
+        let h = touch / f64::from(steps);
+        (0..steps)
+            .map(|i| {
+                let y = (f64::from(i) + 0.5) * h;
+                let circle = x - (r * r - (y - r) * (y - r)).sqrt();
+                (circle - s - ((y - 4.0) / 8.0).max(0.0)).max(0.0) * h
+            })
+            .sum()
+    };
+    let below: f64 = (0..steps)
+        .map(|i| section(2.0 * (f64::from(i) + 0.5) / f64::from(steps)) * 20.0 / f64::from(steps))
+        .sum();
+    let want = 5.0 * section(0.0) + below;
+    assert!((took - want).abs() < 2e-2, "took {took}, want {want}");
 }
 
 /// `int_a^b sqrt(r^2 - x^2) dx`, in closed form.
@@ -33466,20 +33504,41 @@ fn a_blend_ends_on_the_wall_past_a_slight_bend() {
 
 /// SolidCraft #43530: the blend still ends square to the edge at a bend that its tangent chain runs
 /// on over (1.5 degrees, where the end on the wall past it would fit), and where the ends on the walls past the bends do not fit: together they
-/// would take `2.5 (1 / tan 4 + 1 / tan 4.5) = 67.5` of an edge 60 long, though each fits alone, or
-/// meet the wall past the bend `2.5 / sin 2.2 = 65.1` along it, which is 60 long.
+/// would take `2.5 (1 / tan 4 + 1 / tan 4.5) = 67.5` of an edge 60 long, though each fits alone.
 #[test]
 fn a_blend_ends_square_at_a_smooth_bend_and_where_the_other_end_does_not_fit() {
     for (length, bends, r) in [
         (80.0, [1.5, 90.0], 1.0),
         (80.0, [-1.5, 90.0], 1.0),
         (60.0, [-4.0, -4.5], 2.5),
-        (80.0, [2.2, 2.2], 2.5),
     ] {
         let want = (1.0 - PI / 4.0) * r * r * length;
         let got = taken_between_bends(length, bends, Blend::Round, r);
         assert!(rel(got, want) < 1e-9, "{bends:?}: {got}, want {want}");
     }
+}
+
+/// SolidCraft #41815: a round of 2.5 past a bend of 2.2 degrees would meet the wall `2.5 / sin 2.2 =
+/// 65.1` along it, and the wall is 60 long. The round runs on over all of it, out through the end
+/// of the bar, which is square to the rounded edge.
+///
+/// At the depth v behind the edge it takes `h = r - sqrt(r^2 - (r - v)^2)` off the top, over
+/// `v / tan b` past the bend up to `v = 60 sin b`, and over `60 cos b` from there on. With
+/// `u = r - v`, the integral of h from u = 0 is `r u - (u sqrt(r^2 - u^2) + r^2 asin(u / r)) / 2`, that
+/// of `u h` is `r u^2 / 2 + ((r^2 - u^2)^1.5 - r^3) / 3`.
+#[test]
+fn a_blend_runs_out_over_a_wall_past_a_slight_bend_that_is_too_short() {
+    let (r, bend) = (2.5_f64, 2.2_f64);
+    let (sin, cos) = bend.to_radians().sin_cos();
+    let root = |u: f64| (r * r - u * u).sqrt();
+    let area = |u: f64| r * u - (u * root(u) + r * r * (u / r).asin()) / 2.0;
+    let moment = |u: f64| r * u * u / 2.0 + (root(u).powi(3) - r.powi(3)) / 3.0;
+    let u = r - 60.0 * sin;
+    let slope = (r * (area(r) - area(u)) - (moment(r) - moment(u))) * cos / sin;
+    let past = slope + 60.0 * cos * area(u);
+    let want = (1.0 - PI / 4.0) * r * r * 80.0 + 2.0 * past;
+    let got = taken_between_bends(80.0, [bend, bend], Blend::Round, r);
+    assert!(rel(got, want) < 1e-7, "{got}, want {want}");
 }
 
 /// SolidCraft #43530: beside another blend or a hole that the longer end on the wall past a slight

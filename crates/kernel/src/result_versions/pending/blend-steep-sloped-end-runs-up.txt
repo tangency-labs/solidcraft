@@ -1,0 +1,1 @@
+blend: a chamfer or fillet runs up a steep sloped end face instead of capping level at the vertex (#41815)

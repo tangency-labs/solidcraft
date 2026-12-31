@@ -5832,3 +5832,203 @@ fn rounds_over_two_foot_chamfers_and_up_a_rising_arm_in_one_pick_are_both_filled
     let added = b.volume(1e-12).unwrap() - before;
     assert!((added - want).abs() < 1e-6, "{added} vs {want}");
 }
+
+/// #41815: a chamfer or fillet on an upright edge whose end lies under a steep sloped face
+/// (80+ degrees from horizontal, within the 10-degree tangency tolerance of the edge) must
+/// run up the sloped face rather than capping level at the vertex and leaving an overhang.
+#[test]
+fn blend_under_steep_sloped_end_face_runs_up_the_slope() {
+    all_fixes();
+
+    // 1. Reported 40 x 40 block: top rises from y = 20 at x = 0 to y = 20 + 2*rise at x = 2,
+    // flat after that; 5 mm chamfer on the upright edge (x = 0, z = 0).
+    // For x in [0, 2], roof is 20 + rise*x; for x in [2, 5], roof is 20 + 2*rise.
+    // The 5 mm chamfer takes (5 - x) in z at each x in [0, 5], so the volume is:
+    //   20 * 12.5 + rise * (integral_0^2 x*(5-x) dx + 2 * integral_2^5 (5-x) dx)
+    // = 250 + rise * (22/3 + 9) = 250 + (49/3) * rise.
+    let block_40 = |rise: f64| -> Body {
+        let h_top = 20.0 + 2.0 * rise;
+        prism(
+            &[
+                [0.0, 0.0],
+                [40.0, 0.0],
+                [40.0, h_top],
+                [2.0, h_top],
+                [0.0, 20.0],
+            ],
+            40.0,
+        )
+    };
+    for rise in [3.0_f64, 5.0, 8.0, 12.0, 20.0] {
+        let b = block_40(rise);
+        let before = common::volume(&b);
+        let e = edge_at(&b, [0.0, 8.0, 0.0]);
+        blend(&b, Blend::Chamfer, &[e], &[5.0], &[], Corners::Filled).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "rise={rise}");
+        let took = before - common::volume(&b);
+        let want = 250.0 + (49.0 / 3.0) * rise;
+        assert!(
+            (took - want).abs() < 1e-2,
+            "chamfer rise={rise}: took {took:.3}, want {want:.3}"
+        );
+    }
+
+    // 2. Same 40 x 40 block at rise = 8 with a 5 mm fillet (reported expected: 149.620 mm^3).
+    {
+        let b = block_40(8.0);
+        let before = common::volume(&b);
+        let e = edge_at(&b, [0.0, 8.0, 0.0]);
+        blend(&b, Blend::Round, &[e], &[5.0], &[], Corners::Filled).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        let took = before - common::volume(&b);
+        assert!(
+            (took - 149.620).abs() < 1e-2,
+            "fillet rise=8: took {took:.3}, want 149.620"
+        );
+    }
+
+    // 3. Reproduced 30 x 30 block (h = 15 at x = 0, rising over dx = 2, 4 mm chamfer/fillet).
+    for (rise, kind, want) in [
+        (4.0_f64, Blend::Chamfer, 157.333),
+        (10.0, Blend::Chamfer, 213.333),
+        (4.0, Blend::Round, 63.091),
+        (10.0, Blend::Round, 80.472),
+    ] {
+        let h_top = 15.0 + 2.0 * rise;
+        let b = prism(
+            &[
+                [0.0, 0.0],
+                [30.0, 0.0],
+                [30.0, h_top],
+                [2.0, h_top],
+                [0.0, 15.0],
+            ],
+            30.0,
+        );
+        let before = common::volume(&b);
+        let e = edge_at(&b, [0.0, 5.0, 0.0]);
+        blend(&b, kind, &[e], &[4.0], &[], Corners::Filled).unwrap();
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "{kind:?} rise={rise}"
+        );
+        let took = before - common::volume(&b);
+        assert!(
+            (took - want).abs() < 1e-2,
+            "{kind:?} rise={rise}: took {took:.3}, want {want:.3}"
+        );
+    }
+
+    // 4. Steep slope within the 2-degree tangent chain followed by a second roof, large radius
+    // (PR #41847 review): both edges are picked together, the slope overflows first, and its
+    // first pass must not run on over the upright edge that is waiting for the second pass.
+    {
+        let b = prism(
+            &[
+                [0.0, 0.0],
+                [40.0, 0.0],
+                [40.0, 103.787_607],
+                [4.2923, 144.251_246],
+                [0.2923, 139.872_216],
+                [0.0, 19.8544],
+            ],
+            40.0,
+        );
+        let before = common::volume(&b);
+        let e = [
+            edge_at(&b, [0.0, 7.941_76, 0.0]),
+            edge_at(&b, [0.146_15, 79.863_308, 0.0]),
+        ];
+        let made = blend(&b, Blend::Round, &e, &[4.6667], &[], Corners::Filled).unwrap();
+        assert_eq!(made.dropped, [false, false], "dropped: {:?}", made.dropped);
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        let took = before - common::volume(&b);
+        assert!(
+            (took - 659.05).abs() < 0.2,
+            "tangent chain steep slope: took {took:.3}, want ~659.05"
+        );
+    }
+}
+
+/// A plate 30 by 30 and 10 high whose front edge runs from x = -30 to 0 and on from there at a
+/// bend of `degrees` for 40, by way of the points `past` (along that line and back into the plate).
+fn plate_with_a_slight_bend(degrees: f64, past: &[[f64; 2]]) -> Body {
+    let (sin, cos) = (degrees.to_radians().sin(), degrees.to_radians().cos());
+    let mut outline = vec![[-30.0, 0.0], [0.0, 0.0]];
+    outline.extend(
+        past.iter()
+            .map(|&[x, y]| [x * cos - y * sin, x * sin + y * cos]),
+    );
+    outline.extend([[40.0 * cos, 40.0 * sin], [40.0 * cos, 30.0], [-30.0, 30.0]]);
+    prism(&outline, 10.0)
+}
+
+/// What a round of `r` takes off the plate's front edge at the top: `(1 - pi/4) r^2` over its 30, and
+/// where it runs on past the bend, `h u / tan(bend)` over its section too (`u` in from the edge, `h`
+/// down): `(5/6 - pi/4) r^3 / tan(bend)`.
+fn round_at_a_slight_bend(degrees: f64, r: f64) -> [f64; 2] {
+    let quarter = std::f64::consts::FRAC_PI_4;
+    let stops = (1.0 - quarter) * r * r * 30.0;
+    let fades = (5.0 / 6.0 - quarter) * r * r * r / degrees.to_radians().tan();
+    [stops, stops + fades]
+}
+
+/// (#41815) A blend runs on past a bend of 2 degrees or more up the face beyond and fades out there; under
+/// 2 degrees, where a tangent chain takes the next edge along, it stops at the bend.
+#[test]
+fn a_round_runs_on_past_a_bend_of_two_degrees_and_stops_at_less() {
+    all_fixes();
+    for (degrees, runs_on) in [(0.1, 0), (1.0, 0), (1.9, 0), (2.2, 1), (5.0, 1), (9.5, 1)] {
+        let b = plate_with_a_slight_bend(degrees, &[]);
+        let before = common::volume(&b);
+        let e = edge_at(&b, [-15.0, 0.0, 10.0]);
+        blend(&b, Blend::Round, &[e], &[1.0], &[], Corners::Filled).unwrap();
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "{degrees} degrees"
+        );
+        let took = before - common::volume(&b);
+        let want = round_at_a_slight_bend(degrees, 1.0)[runs_on];
+        assert!(
+            (took - want).abs() < 1e-4,
+            "{degrees} degrees: took {took}, want {want}"
+        );
+    }
+}
+
+/// (#41815) Where the plate's side comes back out past the bend before the round has faded, as a bump
+/// on it does, the round would cut into the bump: it stops at the bend. A bump behind the place where it has
+/// faded changes nothing, and nor does a notch: the round runs out into it.
+#[test]
+fn a_round_stops_at_a_bend_before_a_bump_on_the_next_side() {
+    all_fixes();
+    let bump = |x: f64, out: f64| [[x, 0.0], [x, -out], [x + 2.0, -out], [x + 2.0, 0.0]];
+    // it fades 1 / tan(5 degrees) = 11.4 past the bend
+    for (x, out, runs_on) in [(4.0, 0.3, 0), (4.0, 3.0, 0), (8.0, 1.0, 0), (20.0, 3.0, 1)] {
+        let b = plate_with_a_slight_bend(5.0, &bump(x, out));
+        let before = common::volume(&b);
+        let e = edge_at(&b, [-15.0, 0.0, 10.0]);
+        blend(&b, Blend::Round, &[e], &[1.0], &[], Corners::Filled).unwrap();
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "bump at {x}, {out} out"
+        );
+        let took = before - common::volume(&b);
+        let want = round_at_a_slight_bend(5.0, 1.0)[runs_on];
+        assert!(
+            (took - want).abs() < 1e-4,
+            "bump at {x}, {out} out: took {took}, want {want}"
+        );
+    }
+    let b = plate_with_a_slight_bend(5.0, &bump(4.0, -3.0));
+    let before = common::volume(&b);
+    let e = edge_at(&b, [-15.0, 0.0, 10.0]);
+    blend(&b, Blend::Round, &[e], &[1.0], &[], Corners::Filled).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid(), "notch");
+    let took = before - common::volume(&b);
+    let [stops, on] = round_at_a_slight_bend(5.0, 1.0);
+    assert!(
+        took > stops + 0.05 && took < on - 0.02,
+        "notch: took {took}, between {stops} and {on}"
+    );
+}

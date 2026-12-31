@@ -1588,6 +1588,8 @@ struct Pass<'a> {
     setbacks: &'a [(VertexId, f64)],
     /// Faces an earlier pass of the same blend made ([`FilletSession::add_earlier_pass_face`]).
     earlier: &'a [FaceId],
+    /// Edges scheduled for a later pass of the same blend ([`FilletSession::add_later_pass_edge`]).
+    later: &'a [EdgeId],
     /// Mark the set-back corners' patches and return them.
     patches: bool,
     overflow: Option<Overflow>,
@@ -1790,32 +1792,39 @@ impl ConcaveTrim {
     /// (other than cancellation or fuel exhaustion), runs `f` again with the trim off on the
     /// untouched body so the caller gets the pre-trim refusal (a named size, not a bare corner
     /// failure). All of it with the sides at joints as [`with_joint_sides`] says, and once more
-    /// at a looser tolerance where that is what is left to try ([`or_at_a_looser_tolerance`]).
+    /// at a looser tolerance where that is what is left to try ([`or_at_a_looser_tolerance`]). Where
+    /// all of it is refused after a blend ran on up a steep end face, all of it with that blend
+    /// stopping at the bend ([`or_stopped_at_the_bend`]).
     fn run_or_retry<T>(f: impl Fn(&Self) -> Result<T>) -> Result<T> {
-        then_at_end_rims(
-            || {
-                or_at_a_looser_tolerance(|| {
-                    with_joint_sides(|sides| {
-                        let trim = Self::on().joining(sides);
-                        let mut kept = false;
-                        let made = match f(&trim) {
-                            Err(e)
-                                if trim.taken.get()
-                                    && !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) =>
-                            {
-                                let untrimmed = Self::with(false).joining(sides);
-                                let made = f(&untrimmed);
-                                kept = untrimmed.kept_at_a_joint.get();
-                                made
-                            }
-                            other => other,
-                        };
-                        (made, kept || trim.kept_at_a_joint.get())
+        or_stopped_at_the_bend(|| {
+            then_at_end_rims(
+                || {
+                    or_at_a_looser_tolerance(|| {
+                        with_joint_sides(|sides| {
+                            let trim = Self::on().joining(sides);
+                            let mut kept = false;
+                            let made = match f(&trim) {
+                                Err(e)
+                                    if trim.taken.get()
+                                        && !matches!(
+                                            e,
+                                            Error::Cancelled | Error::OutOfFuel { .. }
+                                        ) =>
+                                {
+                                    let untrimmed = Self::with(false).joining(sides);
+                                    let made = f(&untrimmed);
+                                    kept = untrimmed.kept_at_a_joint.get();
+                                    made
+                                }
+                                other => other,
+                            };
+                            (made, kept || trim.kept_at_a_joint.get())
+                        })
                     })
-                })
-            },
-            ends_the_work,
-        )
+                },
+                ends_the_work,
+            )
+        })
     }
 }
 
@@ -2937,6 +2946,10 @@ fn pass_at_its_tolerance(
         if wall_rolls() == WallRolls::Withheld {
             s.withhold_rolls_past_walls();
         }
+        // read as the corners are made
+        if steep_ends() == SteepEnds::Withheld {
+            s.withhold_steep_ends();
+        }
         // read as the faces are trimmed
         for &f in &barred {
             s.bar_rolls_onto(f);
@@ -2990,6 +3003,9 @@ fn pass_at_its_tolerance(
         for &f in p.earlier {
             s.add_earlier_pass_face(f);
         }
+        for &e in p.later {
+            s.add_later_pass_edge(e);
+        }
         s.set_roll_over_classify(p.roll_over == RollOverStep::Classify);
         s.set_roll_over_pass(match p.roll_over {
             RollOverStep::Concave(ends) => ends.to_vec(),
@@ -3002,6 +3018,9 @@ fn pass_at_its_tolerance(
             .map(|()| Ok(Vec::new()));
         if s.rolled_past_a_wall() {
             note_wall_roll();
+        }
+        if s.ran_up_a_steep_end() {
+            note_steep_end();
         }
         // a swept turn the corners step refused, with the kernel's reason
         let pass_has_swept =
@@ -3222,6 +3241,7 @@ fn together<'a>(
         laws: Vec::new(),
         setbacks: &[],
         earlier,
+        later: &[],
         patches: false,
         overflow: None,
         turn,
@@ -3406,6 +3426,7 @@ fn crossing_end_passes(
             laws: Vec::new(),
             setbacks: &[],
             earlier: &[],
+            later: &[],
             patches: false,
             overflow: None,
             turn,
@@ -3932,6 +3953,7 @@ fn overflow_first_split(
             laws: Vec::new(),
             setbacks: &[],
             earlier: &[],
+            later: &[],
             patches: false,
             overflow: Some(Overflow {
                 classify_only: true,
@@ -4053,15 +4075,19 @@ fn overflow_first_split(
             copy => copy.ok().map(|copy| (copy, k.blend_face_log.clone())),
         }
     };
-    let lead_pass = together(
-        &lead,
-        section(&lead_sizes),
-        turn,
-        &lead_turns,
-        &[],
-        contract,
-        trim,
-    );
+    let later: Vec<EdgeId> = rest.iter().filter_map(|&i| again.get(i).copied()).collect();
+    let lead_pass = Pass {
+        later: &later,
+        ..together(
+            &lead,
+            section(&lead_sizes),
+            turn,
+            &lead_turns,
+            &[],
+            contract,
+            trim,
+        )
+    };
     let mut first = match pass_or_refuse(k, &mut fresh, lead_pass)? {
         Ok(made) => made.faces,
         // carried on straight past its end, the round going first can miss the face it is to end
@@ -5071,19 +5097,21 @@ fn blend_impl(
             },
         )
     };
-    let made = if kind == Blend::Chamfer {
-        // a chamfer beside a sliver of a spline face's knots, refused in all these ways: some build
-        // only with that face's derivatives from the basis functions there too
-        // (tangency-labs/solidcraft#40024)
-        or_differenced_otherwise(
-            body,
-            DifferencedSpans::None,
-            |_, sliver| sliver,
-            || then_at_end_rims(tried, ends_the_work),
-        )
-    } else {
-        then_at_end_rims(tried, ends_the_work)
-    };
+    let made = or_stopped_at_the_bend(|| {
+        if kind == Blend::Chamfer {
+            // a chamfer beside a sliver of a spline face's knots, refused in all these ways: some build
+            // only with that face's derivatives from the basis functions there too
+            // (tangency-labs/solidcraft#40024)
+            or_differenced_otherwise(
+                body,
+                DifferencedSpans::None,
+                |_, sliver| sliver,
+                || then_at_end_rims(tried, ends_the_work),
+            )
+        } else {
+            then_at_end_rims(tried, ends_the_work)
+        }
+    });
     if wider && made.is_ok() && FAR_EDGES_KEPT.with(std::cell::Cell::get) == kept_at.get() {
         CHAMFERS_CUT_PAST.with(|n| n.set(n.get().wrapping_add(1)));
     }
@@ -7091,6 +7119,80 @@ fn or_refused_at_the_wall<T>(run: impl Fn() -> Result<T>) -> Result<T> {
             crate::session::failure_back(failed);
             with_wall_rolls(WallRolls::Withheld, || {
                 crate::attempts::run("ops.blend.without_wall_rolls", &run)
+            })
+            .0
+        }
+        (made, _) => made,
+    }
+}
+
+/// Which try at a blend this thread is in, as to the blends that run on past a slight bend up a
+/// steep end face ([`FilletSession::withhold_steep_ends`], [`or_stopped_at_the_bend`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SteepEnds {
+    /// Outside [`or_stopped_at_the_bend`]: they may.
+    Outside,
+    /// The first try: they may; `true` once one has.
+    Watching(bool),
+    /// The second try: each stops at the bend.
+    Withheld,
+}
+
+thread_local! {
+    static STEEP_ENDS: std::cell::Cell<SteepEnds> =
+        const { std::cell::Cell::new(SteepEnds::Outside) };
+}
+
+fn steep_ends() -> SteepEnds {
+    STEEP_ENDS
+        .try_with(std::cell::Cell::get)
+        .unwrap_or(SteepEnds::Outside)
+}
+
+/// Notes that a session of this try ran a blend on up a steep end face.
+fn note_steep_end() {
+    if steep_ends() == SteepEnds::Watching(false) {
+        let _ = STEEP_ENDS.try_with(|c| c.set(SteepEnds::Watching(true)));
+    }
+}
+
+/// `run` with the state `state`, put back as it was afterwards; the state `run` left.
+fn with_steep_ends<T>(state: SteepEnds, run: impl FnOnce() -> T) -> (T, SteepEnds) {
+    let was = STEEP_ENDS
+        .try_with(|c| c.replace(state))
+        .unwrap_or(SteepEnds::Outside);
+    let made = run();
+    let left = STEEP_ENDS
+        .try_with(|c| c.replace(was))
+        .unwrap_or(SteepEnds::Outside);
+    (made, left)
+}
+
+/// (SolidCraft #41815) `run`, a whole blend; where it fails after a blend ran on past a slight bend
+/// up a steep end face, `run` again with each stopping at the bend, as releases up to 0.75.0 built
+/// them, and that result. What the blend meets past the bend (a boss, a round of an earlier
+/// feature) can fail any later step, so only building it tells. One blend more for such a
+/// failure, none otherwise, and none inside another blend's second try.
+fn or_stopped_at_the_bend<T>(run: impl Fn() -> Result<T>) -> Result<T> {
+    if steep_ends() != SteepEnds::Outside
+        || wall_rolls() != WallRolls::Outside
+        || tolerance_try() != ToleranceTry::Outside
+        || trimming_at_end_rims()
+    {
+        return run();
+    }
+    let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
+    match with_steep_ends(SteepEnds::Watching(false), &run) {
+        (Err(e), SteepEnds::Watching(true))
+            if !matches!(
+                e,
+                Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
+            ) =>
+        {
+            crate::session::note_back(note);
+            crate::session::failure_back(failed);
+            with_steep_ends(SteepEnds::Withheld, || {
+                crate::attempts::run("ops.blend.stopped_at_the_bend", &run)
             })
             .0
         }
@@ -12453,6 +12555,7 @@ fn blend_on_body_inner(
                 laws: Vec::new(),
                 setbacks: &[],
                 earlier: &[],
+                later: &[],
                 patches: false,
                 overflow: None,
                 turn,
@@ -12655,6 +12758,7 @@ fn blend_on_body_inner(
         laws: Vec::new(),
         setbacks: &back,
         earlier: &[],
+        later: &[],
         patches: corners == Corners::Open,
         overflow: may_go_first.then_some(Overflow {
             classify_only: false,
@@ -18033,6 +18137,7 @@ fn chamfer_sides_session(
                 laws: Vec::new(),
                 setbacks: &[],
                 earlier: &[],
+                later: &[],
                 patches: false,
                 overflow: None,
                 // a swept turn is a round's: these are chamfers
@@ -18592,6 +18697,7 @@ fn fillet_variable_chains_once(
                         laws,
                         setbacks: &[],
                         earlier: &[],
+                        later: &[],
                         patches: false,
                         overflow: None,
                         // a chain's rounds run on into each other; two chains' meet as a constant round's
@@ -19446,6 +19552,7 @@ fn fillet_variable_once(
                         laws: Vec::new(),
                         setbacks: &[],
                         earlier: &[],
+                        later: &[],
                         patches: false,
                         overflow: None,
                         // one edge: no two rounds meet to turn
