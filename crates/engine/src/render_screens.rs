@@ -43,13 +43,14 @@ pub(crate) fn apply(
     s: &Session,
     scene: &mut ProductScene,
     textures: Option<Arc<RuntimeTextures>>,
+    filtering: bool,
     command: &str,
 ) -> Result<Option<Arc<RuntimeTextures>>> {
     if s.screen_pictures.is_empty() {
         return Ok(textures);
     }
     let mut bindings: Vec<TextureBinding> = textures.as_ref().map(|t| t.bindings().to_vec()).unwrap_or_default();
-    let filtering = textures.as_ref().is_some_and(|t| t.filtering());
+    let filtering = filtering || textures.as_ref().is_some_and(|t| t.filtering());
     let mut added = false;
     for picture in s.screen_pictures.iter() {
         if bindings.len() >= MAX_TEXTURE_BINDINGS || scene.meshes.len() >= solidcraft_render::job::MAX_GPU_PATH_BODIES {
@@ -154,10 +155,10 @@ mod tests {
         s.execute("solid.box", &serde_json::json!({"length": 40, "width": 20, "height": 20, "corner": [0, 0, 0]})).unwrap();
         let mut scene = crate::product_scene::extract(&s).unwrap();
         let bodies = scene.meshes.len();
-        assert!(apply(&s, &mut scene, None, "test").unwrap().is_none(), "no screens, no textures");
+        assert!(apply(&s, &mut scene, None, false, "test").unwrap().is_none(), "no screens, no textures");
         assert_eq!(scene.meshes.len(), bodies);
         s.screen_pictures = Arc::new(vec![picture()]);
-        let textures = apply(&s, &mut scene, None, "test").unwrap().unwrap();
+        let textures = apply(&s, &mut scene, None, false, "test").unwrap().unwrap();
         assert_eq!(scene.meshes.len(), bodies + 1);
         assert_eq!(textures.bindings().len(), 1);
         assert_eq!(textures.bindings()[0].body_index, bodies);
