@@ -6889,7 +6889,7 @@ mod tests {
             let (mut s, _) = ring_sector(150.0, 280.0, 50.0, 240.0, 0.0, "top_and_ends");
             let result = s.execute("surface.thicken", &json!({"bodies": ["A"], "thickness": thickness, "body_name": "T"}));
             let error = result.unwrap_err().to_string();
-            assert!(error.contains("not a closed solid"), "{thickness}: {error}");
+            assert!(error.contains("Thicken can't close the wall where the stitched faces meet."), "{thickness}: {error}");
             assert!(s.world_state().unwrap().body("T").is_none());
         }
     }
