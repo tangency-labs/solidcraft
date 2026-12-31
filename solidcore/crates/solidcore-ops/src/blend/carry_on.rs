@@ -792,6 +792,114 @@ fn opened<O: CarryOnOps>(
     }
 }
 
+/// A concave round on one straight edge where a flat face beside it ends so far before the round's
+/// contact line that the round rolls on over that end, and a boss or a pin stands on one of those
+/// faces: the round of the body without them, joined to the body. Carried on under the boss
+/// ([`carry_on`]) the round would lose it, and carried on along the short face it is cut off square
+/// at that face's end, in a ledge the round without the boss does not have (solidcraft#42637).
+///
+/// The holes in the faces and the bores through the bosses are closed with thin lids under the faces,
+/// the bosses cut off at their feet, `round` made on that body, and what it adds, less the columns of
+/// the holes and the bores, joined to `body`. So the round ends where it does without them, and nothing
+/// of a boss can be lost. `found`: the edge's faces, as [`super::carried_faces`] gives them; `size`:
+/// the body's size.
+///
+/// `Ok(None)` where it does not apply: no such end or nothing standing there, a face that leans over
+/// the other, so that what stands on one may meet the other, a hole whose column can't be read
+/// ([`Raised::unopened`]), or a column over a foot that holds more than its boss; where `round` makes
+/// none; and where the round fills a pocket in a boss ([`CarryOnOps::keeps_features`]).
+///
+/// # Errors
+/// The step that failed before or after the round.
+pub fn round_without_bosses<O: CarryOnOps>(
+    ops: &O,
+    body: &O::Body,
+    found: &[CarriedFace],
+    size: f64,
+    round: impl Fn(&O::Body) -> Option<O::Body>,
+) -> Result<Option<Carried<O::Body>>, StepFailure<O::Error>> {
+    let mut faces = found
+        .iter()
+        .filter(|c| !c.on_planes && !c.squared)
+        .map(|c| ops.raised(c).map(|r| (c, r)))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(failed("reading what stands on the flat faces"))?;
+    let leans_over = |c: &CarriedFace| {
+        c.other
+            .is_none_or(|[_, up]| up < -crate::prism::EXTRUDE_TOLERANCE)
+    };
+    if !faces.iter().any(|(_, r)| r.ledge)
+        || faces.iter().all(|(_, r)| r.feet.is_empty())
+        || faces.iter().any(|&(c, ref r)| r.unopened || leans_over(c))
+    {
+        return Ok(None);
+    }
+    let what = "taking the bosses off the flat faces";
+    let mut bare: Option<O::Body> = None;
+    for (c, raised) in &mut faces {
+        let plane = Plane {
+            origin: v(c.origin),
+            x: v(c.along),
+            y: v(c.across),
+        };
+        let mut lids = raised.lids.clone();
+        // under a whole foot: a lid as wide as the bore would have its wall in the bore's
+        if !raised.bores.is_empty() {
+            lids.extend(raised.feet.iter().cloned());
+        }
+        let [from, to] = raised.lid_depth;
+        for lid in &lids {
+            for lid in &ops
+                .extrude(&plane, std::slice::from_ref(lid), from, to)
+                .map_err(failed(what))?
+            {
+                let so_far = bare.as_ref().unwrap_or(body);
+                let closed = ops
+                    .boolean(so_far, lid, CarryOnBool::Union)
+                    .map_err(failed(what))?
+                    .ok_or_else(nothing(what))?;
+                bare = Some(closed);
+            }
+        }
+        for foot in &raised.feet {
+            for column in &ops
+                .extrude(&plane, std::slice::from_ref(foot), 0.0, size)
+                .map_err(failed(what))?
+            {
+                let so_far = bare.as_ref().unwrap_or(body);
+                let boss = ops
+                    .boolean(so_far, column, CarryOnBool::Intersect)
+                    .map_err(failed(what))?
+                    .ok_or_else(nothing(what))?;
+                // something else of the body over the foot
+                if ops.pieces(&boss).map_err(failed(what))?.len() != 1 {
+                    return Ok(None);
+                }
+                let less = ops
+                    .boolean(so_far, column, CarryOnBool::Cut)
+                    .map_err(failed(what))?
+                    .ok_or_else(nothing(what))?;
+                bare = Some(less);
+            }
+        }
+        let bores = std::mem::take(&mut raised.bores);
+        raised.open.extend(bores);
+    }
+    let bare = bare.ok_or_else(nothing(what))?;
+    let Some(rounded) = round(&bare) else {
+        return Ok(None);
+    };
+    let what = "taking the material the round adds without the bosses";
+    let added = ops
+        .boolean(&rounded, &bare, CarryOnBool::Cut)
+        .map_err(failed(what))?
+        .ok_or_else(nothing(what))?;
+    Ok(match opened(ops, body, &faces, size, added, false)? {
+        OverHoles::Built(made) => Some(made),
+        OverHoles::No | OverHoles::Refused => None,
+    })
+}
+
 /// A concave blend on one straight edge whose contact line runs off the flat face it rolls on,
 /// built with that face carried on, for each of `found` (the edge's carried faces, as
 /// [`super::carried_faces`] gives them) in turn until one builds: `blend` of the edge on `body`
