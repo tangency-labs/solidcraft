@@ -8,7 +8,7 @@ use crate::params::bad;
 use crate::schema::component::PasteNewResult;
 use crate::{Result, Sel, Session};
 use serde_json::Value;
-use solidcraft_doc::{Document, Feature, FeatureKind, Mat, Occurrence};
+use solidcraft_doc::{Document, Feature, FeatureKind, Mat, Occurrence, UnmetBodies, body_makers};
 use solidcraft_kernel::{Body, BodyDistance, Members, PointClass};
 
 #[path = "component_clone_annotations.rs"]
@@ -1708,8 +1708,8 @@ fn build_to(
             pending_anchor_rebinds.push((f.id, feat_index));
         }
         transfer_into_copy(&mut f.kind, &components, &occurrences)?;
-        if let FeatureKind::Rib { unmet_components, .. } = &mut f.kind {
-            *unmet_components = unmet_by_copied_rib(s, origin, old, &components);
+        if let FeatureKind::Rib { unmet, .. } = &mut f.kind {
+            *unmet = unmet_by_copied_rib(s, origin, old, &components, &features, &frozen_body_imports);
         }
         if let FeatureKind::Emboss { face: Some(face), .. } = &mut f.kind
             && !face.path.is_empty()
@@ -2761,22 +2761,39 @@ fn transfer_into_copy(kind: &mut FeatureKind, components: &BTreeMap<u64, u64>, o
     Ok(())
 }
 
-/// The components whose bodies the copy of rib `old` leaves alone (`unmet_components`). A rib is
-/// built against every body there is, and its copy comes later in the timeline: it would also meet
-/// the originals of the bodies copied with it, and whatever was made after the original. The copy
-/// meets what the original met: the copied bodies, and those outside that came before the original.
-fn unmet_by_copied_rib(s: &Session, origin: &Source<'_>, old: &Feature, components: &BTreeMap<u64, u64>) -> Vec<u64> {
-    let mut unmet: BTreeSet<u64> = s.doc.body_owners(&s.model.state()).into_iter().collect();
+/// The bodies the copy of rib `old` leaves alone. A rib is built against every body there is, and its
+/// copy comes later in the timeline: it would also meet the originals of the bodies copied with it,
+/// and whatever was made after the original. The copy meets what the original met: the copied bodies,
+/// and those outside that came before the original. What the original leaves alone, itself a copy,
+/// its copy does too, and the copies of that.
+fn unmet_by_copied_rib(
+    s: &Session,
+    origin: &Source<'_>,
+    old: &Feature,
+    components: &BTreeMap<u64, u64>,
+    features: &BTreeMap<u64, u64>,
+    frozen: &BTreeMap<String, u64>,
+) -> UnmetBodies {
+    let FeatureKind::Rib { unmet: was, .. } = &old.kind else { return UnmetBodies::default() };
+    let before = origin.model.state_before(old.id);
+    let left_alone = was.left_alone(origin.doc, &before, old.component);
+    let left_alone = |i: usize| left_alone.get(i) == Some(&true);
+    let mut unmet = body_makers(&s.doc, &s.model.state(), |_| true);
+    let mut left = BTreeSet::new();
     if !origin.other_design {
-        let mut met = origin.doc.body_owners(&origin.model.state_before(old.id));
-        if let FeatureKind::Rib { unmet_components, .. } = &old.kind {
-            met.retain(|id| *id == old.component || !unmet_components.contains(id));
+        for met in body_makers(origin.doc, &before, |i| !left_alone(i)) {
+            unmet.remove(&met);
         }
-        unmet.retain(|id| !met.contains(id));
-        unmet.extend(components.keys());
+        left.extend(was.components.iter().chain(components.keys()));
+        // A feature of another component can be copied too, for a body that is.
+        unmet.extend(features.keys().filter(|id| s.doc.feature(**id).is_some_and(|f| !left.contains(&f.component))));
     }
-    unmet.retain(|id| !components.values().any(|copy| copy == id));
-    unmet.into_iter().collect()
+    left.extend(was.components.iter().filter_map(|id| components.get(id)));
+    unmet.extend(was.features.iter().filter_map(|id| features.get(id)));
+    unmet.extend(before.bodies.iter().enumerate().filter(|(i, _)| left_alone(*i)).filter_map(|(_, b)| frozen.get(&b.name)));
+    // The original's own component says it for its features.
+    unmet.retain(|id| origin.other_design || s.doc.feature(*id).is_none_or(|f| !left.contains(&f.component)));
+    UnmetBodies { components: left.into_iter().collect(), features: unmet.into_iter().collect() }
 }
 
 /// What copied features point at outside the copy, in words: the external references Paste New

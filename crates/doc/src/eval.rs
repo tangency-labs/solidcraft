@@ -38290,11 +38290,10 @@ fn replay_planned(
             let shown = more::bodies_rib_meets(doc, st, src)?;
             // The join can consume the edge defining the seed's direction. Resolve
             // that vector once before the join, but stop each copy on today's bodies.
-            let direction = if let Some(growth @ crate::RibGrowth::Reference { .. }) = growth {
+            let direction = if let Some(crate::RibGrowth::Reference { .. }) = growth {
                 let before = inputs.before(sources, src)?;
                 let _frames = ToolFrames::install(doc, src, before);
-                let original = more::bodies_rib_meets(doc, before, src)?;
-                Some(more::rib_direction(doc, vals, &original, src.component, growth)?)
+                more::rib_own_direction(doc, vals, before, src)?
             } else {
                 None
             };

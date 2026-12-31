@@ -1377,7 +1377,8 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     let mut property_bodies = bodies.clone();
     let mut removed_owners = BTreeMap::new();
     for f in &mut part.features {
-        f.component = to_root(f.component);
+        let component = f.component;
+        f.component = to_root(component);
         // An insert that made the extracted component (now the new design itself) made nothing.
         f.made_component = f.made_component.map(to_root).filter(|made| *made != 0);
         // Bodies numbered or suffixed after the other bodies here (Body2, `X (2)`) keep those
@@ -1408,10 +1409,16 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
                 *from = to_root(*from);
                 *to = to_root(*to);
             }
-            // Only the components that come along: the new design's own root is not this one's.
-            FeatureKind::Rib { unmet_components, .. } => {
-                unmet_components.retain(goes);
-                unmet_components.iter_mut().for_each(|id| *id = to_root(*id));
+            // By their features, as the component they were left alone with can be the root now, the
+            // rib's own. Only what comes along.
+            FeatureKind::Rib { unmet, .. } if !unmet.is_empty() => {
+                let before = s.model.state_before(f.id);
+                let left_alone = unmet.left_alone(source, &before, component);
+                unmet.features.extend(solidcraft_doc::body_makers(source, &before, |i| left_alone.get(i) == Some(&true)));
+                unmet.features.retain(|id| sc.inside.contains(id));
+                unmet.features.sort_unstable();
+                unmet.features.dedup();
+                unmet.components.retain(|id| goes(id) && *id != comp);
             }
             FeatureKind::Mirror { placements, .. } => {
                 for path in placements {

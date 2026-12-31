@@ -434,9 +434,9 @@ fn rib_like(s: &mut Session, p: &Value, cmd: &str, web: bool) -> Result<Value> {
     };
     // An edited rib goes on leaving the bodies alone that it was copied to leave alone. The edit's
     // temporary feature needs that too, or it is built against them.
-    let unmet_components = match s.redefining.and_then(|id| s.doc.feature(id)).map(|f| &f.kind) {
-        Some(FeatureKind::Rib { unmet_components, .. }) => unmet_components.clone(),
-        _ => Vec::new(),
+    let unmet = match s.redefining.and_then(|id| s.doc.feature(id)).map(|f| &f.kind) {
+        Some(FeatureKind::Rib { unmet, .. }) => unmet.clone(),
+        _ => Default::default(),
     };
     add_feature(
         s,
@@ -462,7 +462,7 @@ fn rib_like(s: &mut Session, p: &Value, cmd: &str, web: bool) -> Result<Value> {
             whole_curves,
             symmetric,
             copies_keep_side,
-            unmet_components,
+            unmet,
         },
     )
 }

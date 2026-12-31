@@ -219,7 +219,7 @@ pub(super) fn eval(
             // moved component is met where it is shown (#17655), whether it takes part or only
             // stops the wall.
             let shown = bodies_rib_meets(doc, st, f)?;
-            let tools = rib_tools(doc, vals, &shown, f)?;
+            let tools = rib_tools(doc, vals, &shown, f, rib_own_direction(doc, vals, st, f)?)?;
             if growth.is_some() {
                 let mut bounds = Aabb3::EMPTY;
                 for tool in &tools {
@@ -607,23 +607,26 @@ fn fitted_rib_tool(st: &ModelState, walls: Vec<Traced>, curves: &[String]) -> Re
 }
 
 /// The model as rib `f` meets it: every body where the rib's sketch shows it
-/// ([`targets_as_shown`]), but for those of the components it was saved to leave alone
-/// (`unmet_components`). A body of its own component is always met, wherever the rib was moved.
+/// ([`targets_as_shown`]), but for those it was copied to leave alone (`unmet`).
 pub(super) fn bodies_rib_meets<'a>(doc: &Document, st: &'a ModelState, f: &Feature) -> Result<std::borrow::Cow<'a, ModelState>> {
     let all = ["*".to_string()];
-    let FeatureKind::Rib { unmet_components, .. } = &f.kind else { return targets_as_shown(st, f, &all) };
-    if unmet_components.is_empty() {
-        return targets_as_shown(st, f, &all);
-    }
-    let owners = doc.model_body_components(st);
-    let left_alone = |owner: &u64| *owner != f.component && unmet_components.contains(owner);
-    if !owners.iter().any(left_alone) {
+    let FeatureKind::Rib { unmet, .. } = &f.kind else { return targets_as_shown(st, f, &all) };
+    let left_alone = unmet.left_alone(doc, st, f.component);
+    if !left_alone.contains(&true) {
         return targets_as_shown(st, f, &all);
     }
     let mut met = st.clone();
-    let mut owners = owners.iter();
-    met.bodies.retain(|_| !owners.next().is_some_and(left_alone));
+    let mut left_alone = left_alone.into_iter();
+    met.bodies.retain(|_| left_alone.next() != Some(true));
     Ok(std::borrow::Cow::Owned(targets_as_shown(&met, f, &all)?.into_owned()))
+}
+
+/// The direction rib `f` grows in where it is selected, resolved among all bodies: an edge
+/// of one that the rib leaves alone can give it, though the wall doesn't meet that body.
+pub(super) fn rib_own_direction(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Result<Option<Vec3>> {
+    let FeatureKind::Rib { growth: Some(growth @ crate::RibGrowth::Reference { .. }), .. } = &f.kind else { return Ok(None) };
+    let all = targets_as_shown(st, f, &["*".to_string()])?;
+    rib_direction(doc, vals, &all, f.component, growth).map(Some)
 }
 
 /// Pattern markers, member keys and path bounds rebuild the seed in the model *after*
@@ -634,12 +637,18 @@ pub(super) fn rib_source_tools(doc: &Document, vals: &BTreeMap<String, Value>, s
     if matches!(src.kind, FeatureKind::Rib { new_body: true, .. }) && shown.bodies.iter().any(|b| b.feature == src.id) {
         shown.to_mut().bodies.retain(|b| b.feature != src.id);
     }
-    rib_tools(doc, vals, &shown, src)
+    rib_tools(doc, vals, &shown, src, rib_own_direction(doc, vals, st, src)?)
 }
 
-/// The walls of rib `f` where it is drawn ([`rib_walls`]).
-pub(super) fn rib_tools(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Result<Vec<Traced>> {
-    rib_walls(doc, vals, st, f, None, &[], None)?
+/// The walls of rib `f` where it is drawn ([`rib_walls`]), along `direction` where one is selected.
+pub(super) fn rib_tools(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    f: &Feature,
+    direction: Option<Vec3>,
+) -> Result<Vec<Traced>> {
+    rib_walls(doc, vals, st, f, None, &[], direction)?
 }
 
 /// What a copy keeps of one wall of a rib, whichever way the bodies lie at the copy.
@@ -885,13 +894,7 @@ fn walls_before_fitting(
 
 /// A picked direction in the wall's frame. An oriented axis keeps its sense,
 /// while an unoriented edge uses a stable sense independent of the order of its vertices.
-pub(super) fn rib_direction(
-    doc: &Document,
-    vals: &BTreeMap<String, Value>,
-    st: &ModelState,
-    component: u64,
-    growth: &crate::RibGrowth,
-) -> Result<Vec3> {
+fn rib_direction(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, component: u64, growth: &crate::RibGrowth) -> Result<Vec3> {
     use crate::construct::{GeoRef, straight_direction};
     let line = match growth {
         crate::RibGrowth::Vector { dir } => {

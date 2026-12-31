@@ -3654,18 +3654,22 @@ enum Drawn {
 fn ribbed_plate(cmd: &str, wall: &Value, drawn: Drawn) -> (Session, u64) {
     let mut s = Session::default();
     let part = component(&mut s, "Part");
-    run(&mut s, "solid.box", json!({"corner":[0,0,-5],"length":40,"width":40,"height":5,"body_name":"Base"}));
+    plate_and_wall(&mut s, cmd, wall, drawn);
+    run(&mut s, "component.activate", json!({"component":0}));
+    (s, part)
+}
+
+fn plate_and_wall(s: &mut Session, cmd: &str, wall: &Value, drawn: Drawn) {
+    run(s, "solid.box", json!({"corner":[0,0,-5],"length":40,"width":40,"height":5,"body_name":"Base"}));
     let (z, y1, y2) = match drawn {
         Drawn::Above => (0.5, 10, 20),
         Drawn::Beside => (-2.5, 50, 45),
     };
-    run(&mut s, "sketch.create", json!({"plane":{"origin":[0,0,z],"x_dir":[1,0,0],"y_dir":[0,1,0]},"name":"Lines"}));
-    run(&mut s, "sketch.line", json!({"points":[[10,y1],[30,y1]],"ids":["l1"]}));
-    run(&mut s, "sketch.line", json!({"points":[[10,y2],[30,y2]],"ids":["l2"]}));
-    run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, cmd, wall_params("Lines", wall));
-    run(&mut s, "component.activate", json!({"component":0}));
-    (s, part)
+    run(s, "sketch.create", json!({"plane":{"origin":[0,0,z],"x_dir":[1,0,0],"y_dir":[0,1,0]},"name":"Lines"}));
+    run(s, "sketch.line", json!({"points":[[10,y1],[30,y1]],"ids":["l1"]}));
+    run(s, "sketch.line", json!({"points":[[10,y2],[30,y2]],"ids":["l2"]}));
+    run(s, "sketch.finish", json!({}));
+    run(s, cmd, wall_params("Lines", wall));
 }
 
 fn wall_params(sketch: &str, wall: &Value) -> Value {
@@ -3770,11 +3774,12 @@ fn a_copied_rib_and_its_original_change_apart() {
             grown.push(volume(&mut s, changed));
             near(volume(&mut s, other), built);
             let unmet = |s: &Session| match &s.doc.feature(id).unwrap().kind {
-                solidcraft_doc::FeatureKind::Rib { unmet_components, .. } => unmet_components.clone(),
+                solidcraft_doc::FeatureKind::Rib { unmet, .. } => unmet.clone(),
                 _ => panic!("not a rib"),
             };
             let before = unmet(&s);
-            assert_eq!(before, if changed == new { vec![part] } else { Vec::new() }, "{what}");
+            assert_eq!(before.components, if changed == new { vec![part] } else { Vec::new() }, "{what}");
+            assert!(before.features.is_empty(), "{what}: {before:?}");
             let edit = json!({"feature":id,"command":cmd,"params":wall_params(&sketch, &wall)});
             s.execute("timeline.redefine", &edit).unwrap_or_else(|e| panic!("{what}: {e}"));
             assert_eq!(unmet(&s), before, "{what}");
@@ -3786,28 +3791,6 @@ fn a_copied_rib_and_its_original_change_apart() {
         if matches!(drawn, Drawn::Beside) {
             near(grown[0], 8000.0 + 600.0);
         }
-    }
-}
-
-/// A wall that ends at a body outside its component: the copy beside the original ends there too,
-/// as that body was there before the wall (#45002).
-#[test]
-fn a_copied_rib_still_meets_what_its_original_met_outside() {
-    let mut s = Session::default();
-    run(&mut s, "solid.box", json!({"corner":[0,55,-5],"length":200,"width":5,"height":30,"body_name":"Fence"}));
-    let part = component(&mut s, "Part");
-    run(&mut s, "solid.box", json!({"corner":[0,0,-5],"length":40,"width":40,"height":5,"body_name":"Base"}));
-    run(&mut s, "sketch.create", json!({"plane":{"origin":[0,0,-2.5],"x_dir":[1,0,0],"y_dir":[0,1,0]},"name":"Lines"}));
-    run(&mut s, "sketch.line", json!({"points":[[10,50],[30,50]],"ids":["l1"]}));
-    run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "solid.rib", json!({"sketch":"Lines","curves":["l1"],"thickness":2,"operation":"new"}));
-    run(&mut s, "component.activate", json!({"component":0}));
-    // From y = 50 to the fence at y = 55, which is nearer than the plate.
-    let built = 8000.0 + 20.0 * 5.0 * 2.0;
-    near(volume(&mut s, part), built);
-    for x in [0, 50] {
-        let new = run(&mut s, "component.paste_new", json!({"component":part,"translate":[x,0,0]}))["component"].as_u64().unwrap();
-        near(volume(&mut s, new), built);
     }
 }
 
@@ -3834,10 +3817,177 @@ fn a_copied_rib_keeps_its_pattern_and_goes_into_its_own_design() {
         run(&mut own, "doc.open", json!({"path":file}));
         near(volume(&mut own, 0), built);
         for f in &own.doc.features {
-            if let solidcraft_doc::FeatureKind::Rib { unmet_components, .. } = &f.kind {
-                assert!(unmet_components.is_empty(), "{unmet_components:?}");
+            if let solidcraft_doc::FeatureKind::Rib { unmet, .. } = &f.kind {
+                assert!(unmet.is_empty(), "{unmet:?}");
             }
         }
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A plate and a rib that ends at the fence in the root component, made before it: the rib runs 20
+/// long and 2 thick from y = 50 to the fence at y = 55, which is nearer than the plate.
+fn fenced_rib() -> (Session, u64) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner":[0,55,-5],"length":200,"width":5,"height":30,"body_name":"Fence"}));
+    let part = component(&mut s, "Part");
+    run(&mut s, "solid.box", json!({"corner":[0,0,-5],"length":40,"width":40,"height":5,"body_name":"Base"}));
+    run(&mut s, "sketch.create", json!({"plane":{"origin":[0,0,-2.5],"x_dir":[1,0,0],"y_dir":[0,1,0]},"name":"Lines"}));
+    run(&mut s, "sketch.line", json!({"points":[[10,50],[30,50]],"ids":["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.rib", json!({"sketch":"Lines","curves":["l1"],"thickness":2,"operation":"new"}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    near(volume(&mut s, part), FENCED);
+    (s, part)
+}
+
+const FENCED: f64 = 8000.0 + 20.0 * 5.0 * 2.0;
+
+fn paste(s: &mut Session, part: u64, by: [i32; 3], what: &str) -> u64 {
+    let copied = s.execute("component.paste_new", &json!({"component":part,"translate":by})).unwrap_or_else(|e| panic!("{what}: {e}"));
+    copied["component"].as_u64().unwrap()
+}
+
+/// The part of the design that `name`, an occurrence's component as Paste New named it, is.
+fn component_named(s: &Session, name: &str) -> u64 {
+    s.doc.components.iter().find(|c| c.name == name).unwrap_or_else(|| panic!("no {name}")).id
+}
+
+/// A wall that ends at a body outside its component: the copy beside the original ends there too,
+/// as that body was there before the wall (#45002).
+#[test]
+fn a_copied_rib_still_meets_what_its_original_met_outside() {
+    let (mut s, part) = fenced_rib();
+    for x in [0, 50] {
+        let new = paste(&mut s, part, [x, 0, 0], "beside the fence");
+        near(volume(&mut s, new), FENCED);
+    }
+}
+
+/// What decides whether a copied rib meets a body is when the body was made, not who owns it: a
+/// component can own one from before the original and one from after it (#45002).
+#[test]
+fn a_copied_rib_leaves_a_later_body_of_the_same_component_alone() {
+    let (mut s, part) = fenced_rib();
+    // Between the rib and the fence, in the root component as the fence is.
+    run(&mut s, "solid.box", json!({"corner":[0,52,-5],"length":200,"width":1,"height":10,"body_name":"Block"}));
+    for x in [0, 50] {
+        let new = paste(&mut s, part, [x, 0, 0], "a later body beside the fence");
+        near(volume(&mut s, new), FENCED);
+    }
+    // One of its own component is after the original too.
+    run(&mut s, "component.activate", json!({"component":part}));
+    run(&mut s, "solid.box", json!({"corner":[0,51,20],"length":5,"width":1,"height":1,"body_name":"Tag"}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    let new = paste(&mut s, part, [100, 0, 0], "a later body of the part");
+    near(volume(&mut s, new), FENCED + 5.0);
+}
+
+/// The fence stays what the rib ends at when it moves to another component, and when it is cut in
+/// two (#45002).
+#[test]
+fn a_copied_rib_meets_a_body_that_moved_or_was_split() {
+    let (mut s, part) = fenced_rib();
+    let other = component(&mut s, "Fences");
+    run(&mut s, "component.move_bodies", json!({"bodies":["Fence"],"component":other}));
+    let new = paste(&mut s, part, [50, 0, 0], "the fence in another component");
+    near(volume(&mut s, new), FENCED);
+
+    // A copy ends at each piece. Split Body and a cut keep their pieces apart in different ways.
+    let slot = json!({"corner":[99.9,50,-10],"length":0.2,"width":20,"height":50,"operation":"cut","targets":["Fence"]});
+    let half = json!({"body":"Fence","plane":{"origin":[100,0,0],"normal":[1,0,0]}});
+    for (cmd, params) in [("solid.split_body", half), ("solid.box", slot)] {
+        let (mut s, part) = fenced_rib();
+        run(&mut s, cmd, params);
+        assert_eq!(s.model.state().bodies.len(), 4, "{cmd}");
+        for x in [0, 150] {
+            let new = paste(&mut s, part, [x, 0, 0], cmd);
+            near(volume(&mut s, new), FENCED);
+        }
+    }
+}
+
+/// A copy of an assembly with a rib and its copy keeps the two apart as they were, in this design and
+/// in another one (#45002).
+#[test]
+fn an_assembly_with_a_rib_and_its_copy_is_copied() {
+    for (cmd, wall, drawn) in walls() {
+        let what = format!("{cmd} {wall} {drawn:?}");
+        let mut s = Session::default();
+        let assembly = component(&mut s, "Assembly");
+        let part = run(&mut s, "component.create", json!({"name":"Part","parent":assembly}))["component"].as_u64().unwrap();
+        run(&mut s, "component.activate", json!({"component":part}));
+        plate_and_wall(&mut s, cmd, &wall, drawn);
+        run(&mut s, "component.activate", json!({"component":assembly}));
+        let built = ribbed_volume(&mut s, part, drawn, &what);
+        let copied = paste(&mut s, part, [0, 0, 0], &what);
+        assert_eq!(component_named(&s, "Part (2)"), copied);
+        run(&mut s, "component.activate", json!({"component":0}));
+        let before: Vec<u64> = s.doc.components.iter().map(|c| c.id).collect();
+        let new = paste(&mut s, assembly, [0, 0, 0], &what);
+        let made: Vec<u64> = s.doc.components.iter().map(|c| c.id).filter(|id| !before.contains(id) && *id != new).collect();
+        assert_eq!(made.len(), 2, "{what}");
+        for id in &made {
+            near(volume(&mut s, *id), built);
+        }
+        // Each thickness still changes its own part alone.
+        let (_, _, thickness) = wall_of(&s, made[0]);
+        run(&mut s, "parameters.change", json!({"name":thickness,"expression":"3"}));
+        assert!(volume(&mut s, made[0]) > built + 1.0, "{what}");
+        for id in [part, copied, made[1]] {
+            near(volume(&mut s, id), built);
+        }
+        run(&mut s, "edit.undo", json!({}));
+
+        let occurrence = s.doc.occurrence_of(assembly).unwrap().id;
+        let foreign = crate::ForeignCopy::of(&s, Vec::new(), vec![vec![occurrence]]).unwrap();
+        let mut other = Session { foreign_copy: Some(std::sync::Arc::new(foreign)), ..Session::default() };
+        // In the other design's rib plane, within its reach.
+        run(&mut other, "solid.box", json!({"corner":[8,15,0.1],"length":24,"width":1,"height":1,"body_name":"Block"}));
+        run(&mut other, "solid.box", json!({"corner":[8,46,-4],"length":24,"width":1,"height":3,"body_name":"Block 46"}));
+        other.execute("component.paste_from_design", &json!({})).unwrap_or_else(|e| panic!("{what}, another design: {e}"));
+        for name in ["Part", "Part (2)"] {
+            let id = component_named(&other, name);
+            near(volume(&mut other, id), built);
+        }
+    }
+}
+
+/// A copied rib can take its direction from an edge of a body that it leaves alone, and a pattern of it
+/// too (#45002).
+#[test]
+fn a_copied_rib_can_run_along_an_edge_of_a_later_body() {
+    let (mut s, part) = ribbed_plate("solid.rib", &json!({"depth":5,"operation":"new"}), Drawn::Above);
+    run(&mut s, "solid.box", json!({"corner":[60,0,0],"length":5,"width":5,"height":5,"body_name":"Block"}));
+    let new = paste(&mut s, part, [0, 0, 0], "in place");
+    let (id, sketch, _) = wall_of(&s, new);
+    let wall = json!({"operation":"new","depth":5,"direction":"custom","growth":{"edge":[60,2.5,0]}});
+    let edit = json!({"feature":id,"command":"solid.rib","params":wall_params(&sketch, &wall)});
+    s.execute("timeline.redefine", &edit).unwrap();
+    let one = volume(&mut s, new) - 8000.0;
+    assert!(one > 1.0, "{one}");
+    run(&mut s, "component.activate", json!({"component":new}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features":[id],"dir1":[0,1,0],"count1":2,"spacing1":15}));
+    near(volume(&mut s, new), 8000.0 + 2.0 * one);
+}
+
+/// The copy's bodies moved into the original's component: that one can be taken out into a design of
+/// its own, where all of them are the root's (#45002).
+#[test]
+fn a_component_that_took_a_copied_ribs_bodies_goes_into_its_own_design() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-rib-taken-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (mut s, part) = ribbed_plate("solid.rib", &json!({"depth":5,"operation":"new"}), Drawn::Above);
+    let built = volume(&mut s, part);
+    let new = paste(&mut s, part, [0, 0, 0], "in place");
+    let state = s.model.state();
+    let bodies: Vec<String> = state.bodies.iter().filter(|b| s.doc.model_body_component(b) == new).map(|b| b.name.clone()).collect();
+    run(&mut s, "component.move_bodies", json!({"bodies":bodies,"component":part}));
+    near(volume(&mut s, part), 2.0 * built);
+    let file = dir.join("taken.sc");
+    s.execute("component.extract", &json!({"component":part,"path":file})).unwrap();
+    let mut own = Session::default();
+    run(&mut own, "doc.open", json!({"path":file}));
+    near(volume(&mut own, 0), 2.0 * built);
     let _ = std::fs::remove_dir_all(&dir);
 }

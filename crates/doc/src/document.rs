@@ -3210,11 +3210,10 @@ pub enum FeatureKind {
         /// decide again at each copy (#37240).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         copies_keep_side: bool,
-        /// Components, by id, whose bodies neither support nor stop the wall: on a rib that Paste
-        /// New copied, the original's and those the original was built before. Never the rib's own
-        /// component. Empty on any other rib, which meets every body (#45002).
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        unmet_components: Vec<u64>,
+        /// The bodies neither supporting nor stopping the wall, on a rib that Paste New copied: the
+        /// original's, and those the original was built before (#45002).
+        #[serde(default, skip_serializing_if = "crate::UnmetBodies::is_empty")]
+        unmet: crate::UnmetBodies,
     },
     /// Move planar faces (at the given points) onto a target plane parallel to them.
     ReplaceFace {
