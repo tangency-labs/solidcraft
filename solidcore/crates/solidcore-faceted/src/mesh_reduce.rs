@@ -651,10 +651,10 @@ fn queue_vertex(
 ///
 /// # Errors
 /// Returns an error for malformed indices, non-finite data, numerically uncertain triangles, an all-degenerate mesh,
-/// oppositely wound or attribute-conflicting duplicate faces, edges shared by more
+/// oppositely wound duplicate faces, edges shared by more
 /// than two distinct faces or with inconsistent winding, or zero-area facets whose
 /// removal would open a sealed edge and that no facet with area can absorb.
-/// Exact redundant facets are removed.
+/// Redundant facets are removed; the first copy keeps its corner normals.
 pub fn reduce_mesh(
     positions: &[[f64; 3]],
     indices: &[u32],
@@ -1986,14 +1986,44 @@ mod tests {
         assert_eq!(area(&actual.positions, &actual.indices), 4.);
     }
 
+    /// One triangle given twice, the second copy with another normal at one corner. The two
+    /// copies are one piece of surface, so the mesh is the first copy with its own normals,
+    /// as it is where the copies agree
+    /// (`cyclic_duplicate_facets_keep_the_first_winding_and_vertex_associated_normals`).
     #[test]
-    fn duplicate_facets_with_conflicting_corner_normals_are_refused() {
+    fn a_duplicate_facet_with_other_corner_normals_is_dropped_and_the_first_keeps_its_own() {
         let positions = [[0., 0., 0.], [2., 0., 0.], [0., 2., 0.]];
         let indices = [0, 1, 2, 1, 2, 0];
         let mut normals = [[0., 0., 1.]; 6];
         normals[3] = [1., 0., 1.];
-        let error = reduce_mesh(&positions, &indices, Some(&normals), 1).unwrap_err();
-        assert!(error.to_string().contains("conflicting corner normals"));
+        let reduced = reduce_mesh(&positions, &indices, Some(&normals), 1).unwrap();
+        assert_eq!(reduced.original_triangles, 2);
+        assert_eq!(reduced.reduced_triangles, 1);
+        assert_eq!(reduced.removed_duplicate_triangles, 1);
+        assert_eq!(reduced.positions, positions);
+        assert_eq!(reduced.indices, [0, 1, 2]);
+        assert_eq!(reduced.corner_normals, Some(normals[..3].to_vec()));
+    }
+
+    /// A 2 x 2 grid of squares whose first triangle is given twice, the copy with other corner
+    /// normals: it reduces to the triangles and normals the grid gives without the copy.
+    #[test]
+    fn a_duplicate_facet_with_other_corner_normals_reduces_as_the_mesh_without_it() {
+        let (positions, unique) = grid(2);
+        let normals = vec![[0., 0., 1.]; unique.len()];
+        let mut duplicated = unique.clone();
+        duplicated.extend_from_slice(&unique[..3]);
+        let mut doubled_normals = normals.clone();
+        doubled_normals.extend([[1., 0., 1.], [0., 1., 1.], [0., 0., 2.]]);
+        let expected = reduce_mesh(&positions, &unique, Some(&normals), 4).unwrap();
+        assert!(expected.reduced_triangles < expected.original_triangles);
+        let actual = reduce_mesh(&positions, &duplicated, Some(&doubled_normals), 4).unwrap();
+        assert_eq!(actual.original_triangles, 9);
+        assert_eq!(actual.removed_duplicate_triangles, 1);
+        assert_eq!(actual.reduced_triangles, expected.reduced_triangles);
+        assert_eq!(actual.positions, expected.positions);
+        assert_eq!(actual.indices, expected.indices);
+        assert_eq!(actual.corner_normals, expected.corner_normals);
     }
 
     #[test]
