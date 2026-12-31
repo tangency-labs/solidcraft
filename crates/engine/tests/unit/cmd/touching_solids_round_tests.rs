@@ -257,7 +257,8 @@ fn a_face_moved_on_one_of_two_stitched_halves_keeps_the_other_half() {
     let chamfered = [39.48144231467866, 19.196146040039437, 10.422752756941884];
     // the chamfer's two legs `c` shorten by `d` times the root of two: a prism between two triangles
     let (c, d) = (h / 10.0, 0.22312208136792497);
-    let cut_back = h / 2.0 * (c * c - (c - d * std::f64::consts::SQRT_2).powi(2));
+    let inner = c - d * std::f64::consts::SQRT_2;
+    let cut_back = h / 2.0 * (c * c - inner * inner);
 
     let (a, b, t) = (100.0, 65.99633263509823, 56.75179680579075);
     let rounded = vec![

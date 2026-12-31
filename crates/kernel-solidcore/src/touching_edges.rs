@@ -2,6 +2,7 @@
 //! block are stitched to one body, each half has its own edge along the cut's rim. A pick there
 //! means the edge of both, and a blend is made on each solid by itself.
 
+use cad_geom::det::DetMath;
 use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
 
@@ -327,7 +328,7 @@ fn runs_on(solid: &Body, a: usize, b: usize) -> bool {
         Some([(curve.point(t0)?, curve.tangent(t0)?), (curve.point(t1)?, -curve.tangent(t1)?)])
     };
     let (Some(of_a), Some(of_b)) = (leaving(a), leaving(b)) else { return false };
-    let on = -solidcraft_geom::TANGENT_CHAIN.cos();
+    let on = -solidcraft_geom::TANGENT_CHAIN.det_cos();
     of_a.into_iter().any(|(p, way)| of_b.into_iter().any(|(q, other)| p.dist(q) <= tolerance && way.dot(other) <= on))
 }
 
@@ -356,7 +357,7 @@ mod tests {
     fn pillars() -> Body {
         let corner = |k: usize| {
             let a = std::f64::consts::TAU * k as f64 / 12.0;
-            Vec2::new(10.0 * a.cos(), 10.0 * a.sin())
+            Vec2::new(10.0 * a.det_cos(), 10.0 * a.det_sin())
         };
         let outer = Loop2 { segs: (0..12).map(|k| Seg2::Line { a: corner(k), b: corner(k + 1) }).collect() };
         let regions = [Region2 { outer, holes: vec![] }];
