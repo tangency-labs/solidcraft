@@ -22,7 +22,7 @@ use crate::SolveApp;
 use crate::dialogs::{FROM_OBJECT, Kind, OPS, object_on, object_point, op_index};
 use crate::loft_sections::SurfaceSection;
 use crate::selection::{
-    AXES, BODIES, CURVES, EDGES, FACES, PLANES, POINTS, PROFILES, SKETCH_LINES, SNAP_POINTS, SelInput, SelectionExt as _, VERTICES, items,
+    BODIES, CURVES, EDGES, FACES, PLANES, POINTS, PROFILES, SKETCH_LINES, SNAP_POINTS, SelInput, SelectionExt as _, VERTICES, items,
     point_value as pt,
 };
 
@@ -829,11 +829,7 @@ fn inputs(k: &Surf) -> Vec<SelInput> {
         Surf::Unstitch => vec![SelInput::new("ui.unstitch_picks", BODIES | FACES | EDGES, true).tip("ui.unstitch_picks_tip")],
         Surf::ReverseNormal => vec![SelInput::new("Surface, or faces to turn over", BODIES | FACES, true)],
         Surf::Ruled { .. } => {
-            vec![
-                SelInput::new("Edges", EDGES, true).chains(),
-                SelInput::new("Reference face", FACES, false),
-                SelInput::new("Direction", AXES | EDGES, false),
-            ]
+            vec![SelInput::new("Edges", EDGES, true).chains(), SelInput::new("Reference face", FACES, false), SelInput::direction("Direction")]
         }
         Surf::Trim { .. } => vec![
             SelInput::new("Surface", BODIES, false),
@@ -851,7 +847,7 @@ fn inputs(k: &Surf) -> Vec<SelInput> {
             // its picks are 3D curves of one sketch does it take several ([`sync_split_tool`]).
             SelInput::new("Splitting tool", PLANES | FACES | SKETCH_LINES, false).tip("ui.split_face_tool_tip"),
             // The direction the sketch's curves are swept along (optional).
-            SelInput::new("Direction", AXES | EDGES, false).tip("ui.split_face_direction_tip"),
+            SelInput::direction("Direction").tip("ui.split_face_direction_tip"),
         ],
         _ => k.simple_inputs(),
     }
