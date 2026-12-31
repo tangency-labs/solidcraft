@@ -7267,14 +7267,12 @@ fn by_wall(mut built: Built, patches: &[Patch]) -> Result<Built> {
 fn facing_together(body: &Body) -> Vec<Vec<usize>> {
     let faces = body.face_count();
     let mut beside: Vec<Vec<usize>> = vec![Vec::new(); faces];
-    if let Ok(record) = body.try_record() {
-        let q = Query::new(record);
-        for e in 0..body.edge_count() {
-            if let [fa, fb] = q.edge_faces(e).as_slice() {
-                for (f, g) in [(*fa, *fb), (*fb, *fa)] {
-                    if let Some(list) = beside.get_mut(f) {
-                        list.push(g);
-                    }
+    let q = Query::of(body);
+    for e in 0..body.edge_count() {
+        if let [fa, fb] = q.edge_faces(e).as_slice() {
+            for (f, g) in [(*fa, *fb), (*fb, *fa)] {
+                if let Some(list) = beside.get_mut(f) {
+                    list.push(g);
                 }
             }
         }
