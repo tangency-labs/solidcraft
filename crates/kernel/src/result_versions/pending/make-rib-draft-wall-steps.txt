@@ -1,0 +1,1 @@
+make: a drafted rib whose wall slopes down to the part now builds in one piece, giving other bodies for some designs that built before (#40833)
