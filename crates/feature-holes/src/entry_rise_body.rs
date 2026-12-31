@@ -1,11 +1,11 @@
 //! Entry-face rise and run-on column re-entry queries on a body.
 
 use crate::entry_rise as k;
+use cad_geom::stepped_lines::same_direction;
 use cad_values::Vec3;
 use solidcraft_geom::PlaneGeom;
 
 use solidcraft_kernel::{Body, FaceLabel, FaceSurface, PointClass, probe};
-use solidcraft_math::prelude::*;
 
 fn arr(v: Vec3) -> [f64; 3] {
     [v.x, v.y, v.z]
@@ -181,8 +181,9 @@ pub fn enters_square(body: &Body, position: Vec3, normal: Vec3, tol: f64) -> boo
     let near = body.faces_near(position, tol);
     (0..body.face_count()).filter(|&face| near.as_ref().and_then(|n| n.get(face)).is_none_or(|near| *near)).any(|face| {
         body.planar_face(face).is_some_and(|plane| {
-            let facing = plane.normal();
-            facing.dot(normal) > 0.0 && facing.cross(normal).length() <= 1e-9
+            let (facing, along) = (arr(plane.normal()), arr(normal));
+            // `same_direction` takes either way round, so the side the face looks to is asked too.
+            k::dot_greater(facing, along, 0.0) && same_direction(facing, along)
         }) && matches!(body.point_lies_on_face(face, position, tol), Ok(Some(_)))
     })
 }
