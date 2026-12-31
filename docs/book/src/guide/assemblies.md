@@ -64,7 +64,9 @@ component, and **Paste New** creates an independent copy. Move an occurrence wit
 triad, then **Capture Position** to keep it or **Revert** to put it back. **Capture Position**
 also saves every joint's current values, and **Revert Position** puts the joints back to them,
 clamped to their limits, together with the parts, as one undo step. SolidCraft asks before the
-next command if a move wasn't captured. **Ground** fixes an occurrence in place, and
+next command if a move wasn't captured. Editing a **Capture Position** in the History shows the
+move triad on the part again. When the feature moves several parts, **Handles on** chooses which
+one; a part that joints hold has no triad, because its joints place it. **Ground** fixes an occurrence in place, and
 **Unground** (the same row of **Placement** in the browser's context menu) frees it again.
 A joint solve that moves a part drops the part's move not captured, so the part is shown where
 its joints put it; an exploded view stays shown.
@@ -138,6 +140,8 @@ the faces behind it. A flat face of the dragged part that comes within a few pix
 of another part that it faces and overlaps lands flush on it: both faces light up and the part goes
 on until the two lie in one plane. The **Snap** rows in the mode's options panel turn Centers,
 Middles, Corners, Axes and Faces on or off.
+
+To choose between Move/Copy, Align and a joint, see [Move/Copy, Align or a joint?](features.md#movecopy-align-or-a-joint).
 
 **Align on the Assemble Mode tab.** **Align** opens the Align dialog for components, ready for
 From: pick a flat face on the part to move, then a flat face on another part, and the part holding
