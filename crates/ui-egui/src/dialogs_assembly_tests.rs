@@ -8143,6 +8143,7 @@ fn interference_lists_a_mesh_it_could_not_check_when_nothing_was_checked() {
         color: None,
         corner_normals: Default::default(),
         fan_diagonals: Default::default(),
+        placement: None,
     };
     for picked in [&["Plate", "Scan"][..], &[]] {
         let mut doc = Document::default();

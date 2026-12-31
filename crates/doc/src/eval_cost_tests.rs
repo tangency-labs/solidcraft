@@ -16732,6 +16732,7 @@ fn a_mesh_is_converted_and_reduced_again_only_when_it_changes() {
             color: None,
             corner_normals: Default::default(),
             fan_diagonals: Default::default(),
+            placement: None,
         }
     };
     for (method, keep_mesh) in
