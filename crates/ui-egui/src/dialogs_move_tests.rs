@@ -6481,13 +6481,15 @@ fn translate_stops_a_component_at_first_contact_or_at_the_clearance() {
         ];
         solidcraft_ui_text::format(id, &args)
     };
-    for (x, clearance, far, says) in [
-        ("100 mm", "0 mm", 30.0, text("move.stop_touches", "30.00 mm")),
-        ("100 mm", "2 mm", 28.0, text("move.stop_clear_of", "28.00 mm")),
-        ("20 mm", "0 mm", 20.0, text("move.stop_free", "20.00 mm")),
+    for (x, clearance, far, id, travel) in [
+        ("100 mm", "0 mm", 30.0, "move.stop_touches", "30.00 mm"),
+        ("100 mm", "2 mm", 28.0, "move.stop_clear_of", "28.00 mm"),
+        ("20 mm", "0 mm", 20.0, "move.stop_free", "20.00 mm"),
     ] {
         let stopped = x == "100 mm";
         let (mut h, slider, _) = slider_and_stop();
+        // Only once the app is made is there a language to look the text up in.
+        let says = text(id, travel);
         type_x(&mut h, x);
         stop_at_contact(&mut h, clearance);
         h.frames_after_preview(3);
