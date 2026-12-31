@@ -27,6 +27,7 @@ pub mod face_surface;
 pub mod from_parameters;
 pub mod implicit;
 pub mod mid_joint;
+pub mod mid_outline;
 pub mod mid_sheet;
 pub mod normal_cone;
 pub mod offset_definition;

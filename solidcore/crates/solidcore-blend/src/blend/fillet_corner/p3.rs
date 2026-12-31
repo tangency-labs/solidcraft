@@ -261,6 +261,9 @@ pub struct FilletCorner {
     pub approx_tol_3d: f64,
     /// `m_dTangencyTolRadians`.
     pub tangency_tol_radians: f64,
+    /// Not upstream (tangency-labs/solidcraft#43530): how far from the vertex the End on the face
+    /// past a slight bend reaches beside that face's own edges; 0 elsewhere.
+    pub(crate) bend_reach: f64,
     /// `m_eStatus` (not initialised upstream).
     pub status: FilStatus,
     /// `m_bG1Case` of `SmFilletNx2Corner`.
@@ -360,6 +363,8 @@ pub struct FilletCorner {
     /// ([`crate::blend::blend_corner::rollover::seam_end`]), set by its topology: the end rib is
     /// two fillet edges, on the end face and on the wall, meeting at the seam, and the cap is
     /// two faces, one on each, split along the seam's line ([`FilletCorner::wide_cap`]).
+    /// Also a round's End whose end face runs on smoothly into the next face before the rail
+    /// ends (`fillet_corner::topology::nx1_end::run_on`).
     pub(crate) seam_cap: Option<SeamCap>,
     /// Not upstream (#17605): the face of the target an Nx1 End ends on, set by its topology
     /// (`finish_nx1_end`). The executive's extended surfaces are shared by all its corners, so
@@ -690,7 +695,8 @@ impl FilletCorner {
         if !self.extended_surface_patch {
             let shape = if self.seam_cap.is_some() {
                 Some(CornerShape::SeamCapEndFaceNotExtended)
-            } else if self.wide_cap() {
+            } else if self.wide_cap() || !self.foot_ribs.is_empty() {
+                // (a turned-back cap that stops where the foot edge starts has three edges)
                 Some(CornerShape::WideCapEndFaceNotExtended)
             } else {
                 None
@@ -739,6 +745,7 @@ impl FilletCorner {
             ease_dist: 0.0,
             approx_tol_3d,
             tangency_tol_radians,
+            bend_reach: 0.0,
             status: FilStatus::Unprocessed,
             // SmFilletNx2Corner: m_bG1Case = FALSE until MakeCornerTopology
             g1_case: false,
@@ -1172,7 +1179,11 @@ impl FilletCorner {
                     // The fork's (WR-697, 53c47b8): one blend ending at the vertex is the
                     // blend corner's End, its kind chosen here; the three kinds are the
                     // degenerate, open and Nx1 corners' constructions, moved unchanged
-                    if check_nx1_degeneracy(k, b, vertex, eu0)? {
+                    // Not upstream (#16948): so is a round that rides an edge running
+                    // tangentially into its own at the vertex (`FilletSolver::point_ride`)
+                    if crate::blend::ride_to_point::fades_out_at(solver_of(eu0)?, vertex)
+                        || check_nx1_degeneracy(k, b, vertex, eu0)?
+                    {
                         Some(blend_corner(
                             FilletCornerKind::Degenerate,
                             BlendCornerEvent::End,
@@ -1193,15 +1204,42 @@ impl FilletCorner {
                         tan_tol_deg,
                         earlier_pass_faces,
                     )? {
-                        // The fork's (41a39ec): a blended edge running on tangentially into
-                        // an edge of its convexity not blended ends at the smooth vertex,
-                        // cut square to its edge there (MakeEndAtSmoothVertex: its own
-                        // construction, a blend corner of type SM_FCR_BLEND)
-                        Some(blend_corner(
-                            FilletCornerKind::NByTwo,
-                            BlendCornerEvent::End,
-                            BlendEnd::AtSmooth,
-                        ))
+                        let past = if constant_offsets(eu0) {
+                            crate::blend::blend_corner::end::bend::ends_on_the_face_past_a_bend(
+                                k,
+                                b,
+                                vertex,
+                                eu0,
+                                &all_eus,
+                                &|eu| solver_of(eu).ok(),
+                            )?
+                        } else {
+                            None
+                        };
+                        if let Some(reach) = past {
+                            // Not the fork's (tangency-labs/solidcraft#43530): the edge bends at
+                            // the vertex, a corner of the part: the End is on the face past it,
+                            // and every later step of this corner takes the bend as one
+                            let mut corner = blend_corner(
+                                FilletCornerKind::NByOne,
+                                BlendCornerEvent::End,
+                                BlendEnd::OnEndFace,
+                            );
+                            corner.tangency_tol_radians = tangency_tol_radians
+                                .min(crate::blend::blend_corner::end::bend::SMOOTH_BEND);
+                            corner.bend_reach = reach;
+                            Some(corner)
+                        } else {
+                            // The fork's (41a39ec): a blended edge running on tangentially into
+                            // an edge of its convexity not blended ends at the smooth vertex,
+                            // cut square to its edge there (MakeEndAtSmoothVertex: its own
+                            // construction, a blend corner of type SM_FCR_BLEND)
+                            Some(blend_corner(
+                                FilletCornerKind::NByTwo,
+                                BlendCornerEvent::End,
+                                BlendEnd::AtSmooth,
+                            ))
+                        }
                     } else {
                         // Not the fork's (#29842): a blended edge continuing tangentially into
                         // an edge of the opposite convexity where its other side meets a knife
@@ -3873,13 +3911,13 @@ mod tests {
         let fil = add_eu(&mut b, e_fil, OrientType::Same, v);
         let fil_radial = add_eu(&mut b, e_fil, OrientType::Opposite, w);
         let side1 = add_eu(&mut b, e_side, OrientType::Same, v);
-        let _side1_mate = add_eu(&mut b, e_side, OrientType::Opposite, w);
+        let side1_mate = add_eu(&mut b, e_side, OrientType::Opposite, w);
         // the clockwise neighbour of the filleted edge use and the counter-clockwise
         // neighbour of its radial coincide: the 2x1 case, the second side is its mate
         b.edgeuse_mut(fil).unwrap().cw = Some(side1);
         b.edgeuse_mut(fil_radial).unwrap().ccw = Some(side1);
         // Create's walk closes through the mate's clockwise neighbour
-        b.edgeuse_mut(_side1_mate).unwrap().cw = Some(fil_radial);
+        b.edgeuse_mut(side1_mate).unwrap().cw = Some(fil_radial);
 
         let raw = p1::check_nx1_degeneracy(&k, &mut b, v, fil);
         assert!(
@@ -3989,7 +4027,7 @@ mod tests {
             v,
             EdgeuseOwner::Loopuse(None),
         );
-        let _side1_mate = add_eu(
+        let side1_mate = add_eu(
             &mut b,
             e_side,
             OrientType::Opposite,
@@ -3998,7 +4036,7 @@ mod tests {
         );
         b.edgeuse_mut(fil).unwrap().cw = Some(side1);
         b.edgeuse_mut(fil_radial).unwrap().ccw = Some(side1);
-        b.edgeuse_mut(_side1_mate).unwrap().cw = Some(fil_radial);
+        b.edgeuse_mut(side1_mate).unwrap().cw = Some(fil_radial);
 
         let raw = p1::check_nx1_degeneracy(&k, &mut b, v, fil);
         assert!(
@@ -4186,6 +4224,28 @@ mod tests {
         }
         assert!(corner.surfaces.is_empty());
         assert!(corner.surface_faces.is_empty());
+    }
+
+    /// A cap that stops at the end face's corner has three edges, as a plain cap has, and
+    /// the rib's piece past the corner beside them. It needs its end patch all the same;
+    /// a plain cap of three edges does not.
+    #[test]
+    fn a_cap_that_stops_at_the_corner_needs_its_end_patch() {
+        let mut corner = FilletCorner::new(FilletCornerKind::NByOne, None, None, None, 1e-3, 0.1);
+        corner.edges = (0..3).map(EdgeId::from_index).collect();
+        corner.extended_surface_patch = false;
+        assert!(corner.cap_needs_its_end_patch().is_ok());
+        corner.foot_ribs = vec![EdgeId::from_index(3)];
+        assert!(!corner.wide_cap());
+        let e = corner.cap_needs_its_end_patch().unwrap_err();
+        assert_eq!(
+            e.blend_failure(),
+            Some(&BlendFailure::CornerShapeNotBuilt(
+                CornerShape::WideCapEndFaceNotExtended,
+            ))
+        );
+        corner.extended_surface_patch = true;
+        assert!(corner.cap_needs_its_end_patch().is_ok());
     }
 
     #[test]
