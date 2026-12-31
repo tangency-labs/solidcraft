@@ -1148,7 +1148,9 @@ pub(crate) fn run_for(app: &mut SolveApp, k: &SaveMesh, inputs: &[SelInput], row
         &crate::open_meshing::session_world(&app.session),
         crate::selection::items(inputs, 0),
     );
-    let row = row.filter(|(_, held)| *held == bodies).map(|(name, _)| name.as_str());
+    // The same bodies in any order: picked again in the window, they come in another one.
+    let set = |names: &[String]| names.iter().cloned().collect::<std::collections::HashSet<_>>();
+    let row = row.filter(|(_, held)| set(held) == set(&bodies)).map(|(name, _)| name.as_str());
     let default_name = crate::export_name::default_for_row(app, row, &bodies);
     let name = crate::export_name::offered(app, bodies.first().map(String::as_str), &default_name);
     if !app.policy.locks("save_mesh_format") {

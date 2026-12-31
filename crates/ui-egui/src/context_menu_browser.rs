@@ -5,6 +5,7 @@ use crate::context_menu::{RenameWhat, Target, id_of, open_for, remove_history_re
 use crate::ui_kit::Item;
 use egui::Pos2;
 use serde_json::{Value, json};
+use solidcraft_engine::Sel;
 use solidcraft_engine::doc::FeatureKind;
 use solidcraft_engine::doc::ids::ObjectId;
 
@@ -402,11 +403,23 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
             app.start("material.assign");
         }
         "ui.saveMesh" | "ui.sendToSlicer" => {
+            // The row's bodies, never what was selected or picked before. A selection holds only so
+            // many (`select.set` refuses more, here no error to report), so the window is given
+            // them itself.
             let items: Vec<Value> = bodies.iter().map(|b| json!({"type": "body", "name": b})).collect();
-            let _ = app.run("select.set", json!({ "items": items }));
+            if app.session.execute("select.set", &json!({ "items": items })).is_err() {
+                let _ = app.session.execute("select.clear", &json!({}));
+            }
             app.start(if item.id == "ui.saveMesh" { "file.save_mesh" } else { "file.send_to_slicer" });
-            if let (Some(name), Some(dialog)) = (p.get("name").and_then(Value::as_str), app.dialog.as_mut()) {
-                dialog.opened_on = Some((name.to_owned(), bodies.to_vec()));
+            match app.dialog.as_mut().filter(|d| matches!(d.kind, crate::dialogs::Kind::SaveMesh(_))) {
+                Some(dialog) => {
+                    if let Some(input) = dialog.inputs.first_mut() {
+                        input.items = bodies.iter().map(|name| Sel::Body { name: name.clone() }).collect();
+                    }
+                    dialog.opened_on = p.get("name").and_then(Value::as_str).map(|name| (name.to_owned(), bodies.to_vec()));
+                }
+                // It opens later, from the selection: an editor was still being prepared.
+                None => app.tree.picked_components.clear(),
             }
         }
         "ui.exportDxf" => {

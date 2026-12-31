@@ -3986,8 +3986,7 @@ mod export_rows {
         assert!(!context_menu::entries(&d.h.app, &sketches).iter().any(|i| i.id == "ui.export"));
     }
 
-    /// Save As Mesh and Send to Slicer open with the bodies Export… writes, on every kind of row,
-    /// and Save As Mesh offers the row's name too while they are the bodies in its window.
+    /// Save As Mesh and Send to Slicer open with the bodies Export… writes, on every kind of row.
     #[test]
     fn the_mesh_rows_take_what_export_takes() {
         let mut d = design();
@@ -4033,24 +4032,66 @@ mod export_rows {
         for target in [Target::Body { name: "Pin".into() }, Target::Occurrence { path: first }, Target::Viewport] {
             check(&mut d, &target, 3);
         }
+    }
 
-        let save = |d: &mut Design, drop_one: bool| {
+    /// Save As Mesh offers the row's name while the row's bodies are the ones in its window, in
+    /// whatever order they were picked there, and the first body's name once they are others.
+    #[test]
+    fn save_as_mesh_offers_the_rows_name_for_the_rows_bodies() {
+        let mut d = design();
+        let items = [body("Pin"), Sel::Occurrence { path: d.placed[1].clone() }];
+        d.h.app.run("named_selection.save", json!({"name": "Picked", "items": items})).unwrap();
+        let row = row(&d, &Target::NamedSelection { name: "Picked".into() }, "ui.saveMesh");
+        let pick: [(&str, fn(&mut Vec<Sel>)); 3] = [("Picked.", |_| {}), ("Picked.", |items| items.reverse()), ("Pin.", |items| items.truncate(2))];
+        for (name, change) in pick {
             d.offered.borrow_mut().clear();
-            let item = row(d, &Target::NamedSelection { name: "Picked".into() }, "ui.saveMesh");
-            context_menu::run_item(&mut d.h.app, &item, egui::Pos2::ZERO);
+            context_menu::run_item(&mut d.h.app, &row, egui::Pos2::ZERO);
             let mut dialog = d.h.app.dialog.take().unwrap();
-            if drop_one {
-                dialog.inputs[0].items.pop();
-            }
+            change(&mut dialog.inputs[0].items);
             crate::dialogs::run_dialog(&mut d.h.app, &dialog).unwrap();
             d.h.frames(3);
             d.h.settle();
-            d.offered.borrow().concat()
-        };
-        let named = save(&mut d, false);
-        assert!(named.starts_with("Picked."), "{named}");
-        let other = save(&mut d, true);
-        assert!(other.starts_with("Pin."), "other bodies than the row's: {other}");
+            let offered = d.offered.borrow().concat();
+            assert!(offered.starts_with(name), "{offered} for {:?}", dialog.inputs[0].items);
+        }
+    }
+
+    /// The bodies in the window that the row `id` of `target`'s menu opens.
+    fn in_window(d: &mut Design, target: &Target, id: &str) -> Vec<Sel> {
+        let item = row(d, target, id);
+        context_menu::run_item(&mut d.h.app, &item, egui::Pos2::ZERO);
+        let dialog = d.h.app.dialog.take().unwrap_or_else(|| panic!("{id} opens its window on {target:?}"));
+        dialog.inputs[0].items.clone()
+    }
+
+    /// For more bodies than a selection can hold, Save As Mesh and Send to Slicer still open with
+    /// the row's, not with the ones selected before.
+    #[test]
+    fn the_mesh_rows_take_more_bodies_than_a_selection_holds() {
+        let mut d = design();
+        let first = d.h.app.session.doc.occurrences.iter().find(|o| o.id == d.placed[0][0]).unwrap().clone();
+        let more = (0..5_000).map(|k| solidcraft_engine::doc::Occurrence { id: 1_000_000 + k, ..first.clone() });
+        d.h.app.session.doc_mut().occurrences.extend(more);
+        let all: Vec<Sel> = d.h.app.session.world_state().unwrap().bodies.iter().map(|b| body(&b.name)).collect();
+        assert_eq!(all.len(), 10_007);
+        for id in ["ui.saveMesh", "ui.sendToSlicer"] {
+            d.select(&[body("Pin")]);
+            d.h.app.status = None;
+            let taken = in_window(&mut d, &Target::Component { id: 0 }, id);
+            assert!(taken == all, "{id}: {} bodies, first {:?}", taken.len(), taken.first());
+            assert!(d.h.app.status.is_none(), "{id}: {:?}", d.h.app.status);
+        }
+    }
+
+    /// The design's own row, still picked from before, adds nothing to a group's mesh rows.
+    #[test]
+    fn the_mesh_rows_leave_out_a_component_picked_before() {
+        let mut d = design();
+        let loose = Target::Group { id: d.group("Loose"), scope: "c0".into() };
+        for id in ["ui.saveMesh", "ui.sendToSlicer"] {
+            d.h.app.tree.picked_components = vec![0];
+            assert_eq!(in_window(&mut d, &loose, id), [body("Base"), body("Lid")], "{id}");
+        }
     }
 }
 
