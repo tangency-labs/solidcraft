@@ -801,7 +801,7 @@ fn measures_of(held: &dyn solidcraft_kernel_api::HeldBody) -> Result<Option<soli
             log::info!("a kept body is not measured: {e}");
             Ok(None)
         }
-        measured => measured,
+        measured => Ok(measured?.map(solidcraft_kernel_api::FormMeasures::sound)),
     }
 }
 
@@ -838,7 +838,7 @@ fn read_own_form(form: &KernelForm) -> std::result::Result<Body, String> {
 fn own_part_of(r: &RecordBody, form: &KernelForm) -> std::result::Result<Part, String> {
     let body = read_own_form(form)?;
     let body = match otherwise_than_saved(form, &body)? {
-        Some(note) => body.with_import_note(format!("{} ({}) reads it with {note}", short(&form.kernel), short(&form.version))),
+        Some(note) => body.with_import_note(format!("kept by {} ({}), it now reads with {note}", short(&form.kernel), short(&form.version))),
         None => body,
     };
     let faces = body.face_count();

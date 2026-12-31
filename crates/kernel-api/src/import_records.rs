@@ -289,6 +289,16 @@ pub struct MeasuredBox {
 }
 
 impl FormMeasures {
+    /// These without what says nothing: a value or an error that is not finite, which the file could not
+    /// hold either, or an error below zero.
+    #[must_use]
+    pub fn sound(self) -> FormMeasures {
+        let bound = |error: f64| error.is_finite() && error >= 0.0;
+        let value = |m: Option<Measured>| m.filter(|m| m.value.is_finite() && bound(m.error));
+        let bounds = self.bounds.filter(|b| b.min.iter().chain(&b.max).all(|x| x.is_finite()) && bound(b.error));
+        FormMeasures { volume: value(self.volume), area: value(self.area), bounds }
+    }
+
     /// What `now` says otherwise than these, by more than both can be off: `None` where nothing does.
     /// What one of the two lacks is not compared.
     pub fn otherwise_than(&self, now: &FormMeasures) -> Option<String> {

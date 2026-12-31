@@ -1307,3 +1307,65 @@ fn a_body_is_kept_in_its_kernels_form_only_in_that_kernels_work() {
     let refused = its.run(keep).err().map(|e| e.to_string());
     assert!(refused.as_ref().is_some_and(|why| why.contains("Block") && why.contains("keep a body")), "{refused:?}");
 }
+
+/// A body of a kernel that measures it, but can't say how well.
+#[derive(Debug)]
+struct Unbounded(Brep);
+
+impl solidcraft_kernel_api::HeldBody for Unbounded {
+    fn backend(&self) -> solidcraft_kernel_api::BackendId {
+        solidcraft_kernel_api::BackendId("unbounded")
+    }
+    fn export(&self) -> Result<solidcraft_kernel_api::Exported, solidcraft_kernel_api::BackendError> {
+        Ok(solidcraft_kernel_api::Exported { record: self.0.clone(), history: None })
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn write_form(&self) -> Option<Result<solidcraft_kernel_api::KernelForm, solidcraft_kernel_api::BackendError>> {
+        let form = solidcraft_kernel_api::KernelForm { kernel: "unbounded".into(), version: "1".into(), text: String::new(), measured: None };
+        Some(Ok(form))
+    }
+    fn measures(&self) -> Option<Result<solidcraft_kernel_api::FormMeasures, solidcraft_kernel_api::BackendError>> {
+        use solidcraft_kernel_api::{FormMeasures, Measured, MeasuredBox};
+        Some(Ok(FormMeasures {
+            volume: Some(Measured { value: 6.0, error: 0.0 }),
+            area: Some(Measured { value: 22.0, error: f64::INFINITY }),
+            bounds: Some(MeasuredBox { min: [0.0; 3], max: [1.0, 2.0, f64::NAN], error: 0.0 }),
+        }))
+    }
+}
+
+#[derive(Debug)]
+struct UnboundedKernel(Brep);
+
+impl solidcraft_kernel_api::HeldKernel for UnboundedKernel {
+    fn backend(&self) -> solidcraft_kernel_api::BackendId {
+        solidcraft_kernel_api::BackendId("unbounded")
+    }
+    fn read_form(
+        &self,
+        _form: &solidcraft_kernel_api::KernelForm,
+    ) -> Option<Result<std::sync::Arc<dyn solidcraft_kernel_api::HeldBody>, solidcraft_kernel_api::BackendError>> {
+        Some(Ok(std::sync::Arc::new(Unbounded(self.0.clone()))))
+    }
+}
+
+/// A measure without a finite value and error is not kept: the file could not hold it, and the body
+/// would not come back.
+#[test]
+fn a_measure_without_a_bound_is_not_kept_with_the_body() {
+    let block = crate::box_solid(solidcore_record::Vec3::new(0.0, 0.0, 0.0), solidcore_record::Vec3::new(1.0, 2.0, 3.0)).unwrap();
+    let body = crate::Body::held(std::sync::Arc::new(Unbounded(block.record().clone())));
+    let kernel = std::sync::Arc::new(UnboundedKernel(block.record().clone()));
+    solidcraft_kernel_api::asked::WorkKernel::only(kernel).run(|| {
+        let entry = [super::NativeRecordBody { name: "Block".into(), body: &body, issues: Vec::new() }];
+        let (kept, _) = super::records_from_bodies("Part", &entry).unwrap();
+        let text = serde_json::to_string(&*kept).unwrap();
+        let saved: ImportRecords = serde_json::from_str(&text).unwrap();
+        let measured = saved.bodies[0].own_form.as_ref().unwrap().measured.unwrap();
+        assert_eq!((measured.volume.map(|m| m.value), measured.area, measured.bounds), (Some(6.0), None, None));
+        let read = records_import(&saved).unwrap();
+        assert_eq!((read.bodies.len(), read.warnings.len()), (1, 0), "{:?}", read.warnings);
+    });
+}

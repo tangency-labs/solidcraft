@@ -490,7 +490,7 @@ fn a_kept_body_that_reads_back_otherwise_warns() {
         let words = warned(&kept);
         assert_eq!(
             words,
-            ["Block: probe (probe 1) reads it with volume 150 mm³, saved with 125 mm³; area 170 mm², saved with 150 mm²; another extent than it was saved with"]
+            ["Block: kept by probe (probe 1), it now reads with volume 150 mm³, saved with 125 mm³; area 170 mm², saved with 150 mm²; another extent than it was saved with"]
         );
         kept.bodies[0].own_form.as_mut().unwrap().measured = None;
         assert_eq!(warned(&kept), Vec::<String>::new());
