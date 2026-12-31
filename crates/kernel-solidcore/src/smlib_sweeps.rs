@@ -3033,7 +3033,8 @@ mod imp {
         // A profile drawn away from the path's start is carried there as it is: it is the start
         // section, and the twist and the scale run from there.
         let parallel = ctl.orientation == crate::SweepOrientation::Parallel;
-        // Over faces the sweep's own stations place it, at a corner of the path too.
+        // Over faces the sweep's own stations place it. A profile on a corner of a closed path is
+        // read from the path's start there, not from the side it was drawn across.
         let plane = &match ctl.orientation {
             crate::SweepOrientation::Stations(_) => placed_at_path_start(plane, pieces.iter().map(|x| &x.seg), path, ctl)?,
             _ => leaned(&profile_at_path_start(plane, &pieces, path, parallel)?, path, ctl.lean)?,
