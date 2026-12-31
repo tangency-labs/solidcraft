@@ -1074,6 +1074,17 @@ mod tests {
         });
     }
 
+    /// A note is said once, and a body whose name ends in another's does not hide the other's.
+    #[test]
+    fn a_note_inside_another_note_is_still_said() {
+        let has = super::super::has_note;
+        let mut warning = Some("OtherPlate: left alone".to_owned());
+        assert!(!has(warning.as_deref().unwrap(), "Plate: left alone"));
+        super::super::append_warning(&mut warning, "Plate: left alone".into());
+        assert!(has(warning.as_deref().unwrap(), "Plate: left alone") && has(warning.as_deref().unwrap(), "OtherPlate: left alone"));
+        assert!(!has("Plate: left alone here", "Plate: left alone"));
+    }
+
     /// An imported plate, 40 x 20 x 5 mm, with a slot in its side narrower than the tolerance of
     /// the slot's edges: SMLib's check finds coincident edges in it.
     fn plate_with_coincident_edges() -> crate::Document {

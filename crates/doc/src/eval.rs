@@ -2229,6 +2229,15 @@ pub(crate) fn append_warning(warning: &mut Option<String>, note: String) {
     });
 }
 
+/// Whether `warning` has `note` as a note of its own ([`append_warning`]), not as the end or the
+/// start of another: `Plate: …` is no part of what `OtherPlate: …` says.
+fn has_note(warning: &str, note: &str) -> bool {
+    warning.match_indices(note).any(|(at, _)| {
+        let before = warning.get(..at).is_some_and(|w| w.is_empty() || w.ends_with("; "));
+        before && at.checked_add(note.len()).and_then(|end| warning.get(end..)).is_some_and(|w| w.is_empty() || w.starts_with("; "))
+    })
+}
+
 /// Say in `warning` how far `what` ("patch", "surface"), filled over a loop, leaves the heights of
 /// that loop, where the fill's `report` tells it ([`kernel::PatchReport::past`]).
 fn note_past_loop(warning: &mut Option<String>, what: &str, report: &kernel::PatchReport) {
@@ -18550,7 +18559,7 @@ impl Model {
                 let Some(b) = r.state.bodies.iter().find(|b| b.name == name) else { continue };
                 let Some(note) = kernel::left_alone_note(&b.body) else { continue };
                 let note = format!("{name}: {note}");
-                let has = |w: &Option<String>| w.as_deref().is_some_and(|w| w.contains(&note));
+                let has = |w: &Option<String>| w.as_deref().is_some_and(|w| has_note(w, &note));
                 if !has(&r.warning) {
                     append_warning(&mut r.warning, note.clone());
                 }

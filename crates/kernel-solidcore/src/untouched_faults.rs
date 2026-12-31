@@ -11,7 +11,6 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use cad_geom::det::DetMath;
 use solidcore_record::Vec3;
 use solidcraft_geom::Aabb3;
 use solidcraft_smlib::CheckReport;
@@ -366,13 +365,6 @@ fn same_edge(body: &Body, edge: usize, operand: &Body, was: usize) -> bool {
     same && ends(now, e.vertices) == ends(before, w.vertices) && ends(now, e.vertices)[0].is_some()
 }
 
-/// The gap between two boxes: no point of one is nearer the other.
-fn gap(a: &Aabb3, b: &Aabb3) -> f64 {
-    let off = |a: [f64; 2], b: [f64; 2]| (b[0] - a[1]).max(a[0] - b[1]).max(0.0);
-    let (x, y) = (off([a.min.x, a.max.x], [b.min.x, b.max.x]), off([a.min.y, a.max.y], [b.min.y, b.max.y]));
-    x.det_hypot(y).det_hypot(off([a.min.z, a.max.z], [b.min.z, b.max.z]))
-}
-
 fn all(boxes: &[Aabb3]) -> Aabb3 {
     boxes.iter().fold(Aabb3::EMPTY, |all, b| all.union(b))
 }
@@ -393,7 +385,7 @@ fn clear_of_operands(left: &[Left], operands: &[&Body], boxes: &[Vec<Aabb3>], ke
             let whole = all(theirs);
             for &face in &left.faces {
                 let own = boxes.get(i)?.get(face)?;
-                if gap(own, &whole) > margin {
+                if own.distance_to_box(&whole) > margin {
                     (kept_where == PointClass::Outside).then_some(())?;
                     continue;
                 }
@@ -425,7 +417,7 @@ fn clear_of_operands(left: &[Left], operands: &[&Body], boxes: &[Vec<Aabb3>], ke
 /// Whether edge `edge` may come within `margin` of `whole`, by the boxes of the faces it bounds.
 fn beside(body: &Body, edge: usize, boxes: Option<&Vec<Aabb3>>, whole: &Aabb3, margin: f64) -> bool {
     let Some(e) = body.record().edges.get(edge) else { return true };
-    let clear = |face: u32| boxes.and_then(|b| b.get(face as usize)).is_some_and(|b| gap(b, whole) > margin);
+    let clear = |face: u32| boxes.and_then(|b| b.get(face as usize)).is_some_and(|b| b.distance_to_box(whole) > margin);
     !e.uses.iter().any(|u| clear(u.face))
 }
 
@@ -438,7 +430,7 @@ fn end_of(body: &Body, edge: usize) -> Option<Vec3> {
 /// Shows face `face` of `body`, whose box is `own`, further than `margin` from each of `faces` of
 /// `other`: by their boxes, and by the faces themselves where the boxes do not tell.
 fn faces_clear<'a>(body: &Body, face: usize, own: &Aabb3, other: &Body, faces: impl Iterator<Item = (usize, &'a Aabb3)>, margin: f64) -> Option<()> {
-    let near: Vec<usize> = faces.filter(|(_, b)| gap(own, b) <= margin).map(|(i, _)| i).collect();
+    let near: Vec<usize> = faces.filter(|(_, b)| own.distance_to_box(b) <= margin).map(|(i, _)| i).collect();
     if near.is_empty() {
         return Some(());
     }
@@ -497,7 +489,7 @@ fn faces_accounted_for(history: &History, boxes: &[Vec<Aabb3>], op: BoolOp) -> O
     for (i, own) in boxes.iter().enumerate() {
         let want = if i == 0 || tools_stay { (1, 1) } else { (0, 0) };
         for (face, b) in own.iter().enumerate() {
-            if wholes.iter().enumerate().any(|(j, w)| j != i && gap(b, w) <= CLEARANCE) {
+            if wholes.iter().enumerate().any(|(j, w)| j != i && b.distance_to_box(w) <= CLEARANCE) {
                 near.get_mut(i)?.push(face);
                 continue;
             }
@@ -517,7 +509,9 @@ fn faces_shared(history: &History, operands: &[&Body], boxes: &[Vec<Aabb3>]) -> 
         let mut clear = Vec::new();
         for (face, b) in own.iter().enumerate() {
             let meets = |(j, w): (usize, &Aabb3)| {
-                j != i && gap(b, w) <= CLEARANCE && boxes.get(j).is_none_or(|theirs| theirs.iter().any(|t| gap(b, t) <= CLEARANCE))
+                j != i
+                    && b.distance_to_box(w) <= CLEARANCE
+                    && boxes.get(j).is_none_or(|theirs| theirs.iter().any(|t| b.distance_to_box(t) <= CLEARANCE))
             };
             if wholes.iter().enumerate().any(meets) {
                 near.get_mut(i)?.push(face);
@@ -593,7 +587,7 @@ fn faces_where_asked(body: &Body, operands: &[&Body], boxes: &[Vec<Aabb3>], near
         // Where each point lies in each other operand.
         let mut lies = vec![Vec::new(); on.len()];
         for (j, (other, whole)) in operands.iter().zip(&wholes).enumerate().filter(|(j, _)| *j != i) {
-            let within = |p: &Vec3| gap(&Aabb3 { min: *p, max: *p }, whole) <= CLEARANCE;
+            let within = |p: &Vec3| Aabb3 { min: *p, max: *p }.distance_to_box(whole) <= CLEARANCE;
             let asked: Vec<usize> = on.iter().enumerate().filter(|(_, p)| within(p)).map(|(k, _)| k).collect();
             let at: Vec<Vec3> = asked.iter().filter_map(|k| on.get(*k).copied()).collect();
             for (k, class) in asked.into_iter().zip(other.classify_points(&at).ok()?) {

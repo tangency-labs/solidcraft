@@ -302,7 +302,8 @@ impl BrepCheck {
                 .filter(|r| is_failure(r))
                 .map(|r| (FailureClass::of(r), Some(r))),
         );
-        if pointer_failures {
+        // (run past tolerances alone, `AssertValid` has its own reports: they follow)
+        if pointer_failures && self.assert_valid.is_none() {
             out.push((FailureClass::AssertValidSkipped, None));
             return out;
         }
@@ -2455,8 +2456,15 @@ mod tests {
         b.vertex_mut(v).unwrap().tolerance = wide;
         let plain = check_brep_scoped(&mut k, &mut b, level, ValidityScope::Body).unwrap();
         assert_eq!((tests(&plain), plain.assert_valid), (vec![82], None));
+        let skipped = |c: &BrepCheck| {
+            c.lines()
+                .iter()
+                .any(|l| l.starts_with("AssertValid skipped"))
+        };
+        assert_eq!((plain.failure_count(), skipped(&plain)), (2, true));
         let full = past(&mut k, &mut b);
         assert_eq!((tests(&full), full.assert_valid), (vec![82], Some(true)));
+        assert_eq!((full.failure_count(), skipped(&full)), (1, false));
     }
 
     /// Step 6 validation fast paths (planar Test 12, planar vertexuse Test 5, lazy `edge_ends`,
