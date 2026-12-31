@@ -7,10 +7,12 @@
 // becomes `Argument` or a named cause when the status goes)
 #![allow(deprecated)]
 
+use solidcore::curve::curve::Curve;
 use solidcore::curve::from_parameters;
 use solidcore::error::query::QueryFailure;
 use solidcore::error::{EntityRef, Failure, Site, TargetEdge};
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
+use solidcore::geom::extent1d::Extent1d;
 use solidcore::geom::extent3d::Extent3d;
 use solidcore::geom::object::Shape;
 use solidcore::geom::tol::{
@@ -85,6 +87,7 @@ impl Answer for Vec<Option<bool>> {}
 impl Answer for Vec<Option<DistanceAndSide>> {}
 impl Answer for Vec<Option<Result<FaceCentroid>>> {}
 impl Answer for Vec<Vec<Option<f64>>> {}
+impl Answer for Vec<Option<(f64, usize)>> {}
 impl Answer for Vec<Result<PointClass>> {}
 impl Answer for Vec<Result<PointLocation>> {}
 impl Answer for Vec<f64> {}
@@ -193,11 +196,7 @@ impl TrimmedFace<'_> {
 
 /// The curve of edge `e` of the caller's body `b`; without one, `operation`'s refusal of that
 /// input, naming the edge.
-fn curve_of<'b>(
-    b: &'b Brep,
-    e: EdgeId,
-    operation: &'static str,
-) -> solidcore::Result<&'b solidcore::curve::curve::Curve> {
+fn curve_of<'b>(b: &'b Brep, e: EdgeId, operation: &'static str) -> solidcore::Result<&'b Curve> {
     edge::curve(b, e)?.ok_or_else(|| {
         Failure::new(operation, QueryFailure::EdgeWithoutCurve)
             .at(EntityRef::Edge(e))
@@ -771,6 +770,10 @@ pub struct GapSample {
     pub surface_bound: Option<f64>,
 }
 
+/// An edge as [`Body::curve_on_edges`] reads it: its curve, its interval and whether it is closed
+/// (one vertex at both ends).
+type EdgeSpan<'a> = (&'a Curve, &'a Extent1d, bool);
+
 /// The point of an edge nearest a point ([`Body::edge_closest_point`]), or where it meets a curve
 /// ([`Body::edge_meets_curve`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -865,8 +868,8 @@ pub struct FaceLineHit {
 /// be measured against faces and edges of any body ([`Body::closest_to_curve`]).
 #[derive(Debug)]
 pub struct EdgeCurve {
-    curve: solidcore::curve::curve::Curve,
-    interval: solidcore::geom::extent1d::Extent1d,
+    curve: Curve,
+    interval: Extent1d,
 }
 
 impl Answer for EdgeCurve {}
@@ -996,6 +999,39 @@ pub struct Normal {
     pub value: [f64; 3],
     /// The proved bound on its distance from the exact one.
     pub bound: f64,
+}
+
+/// What [`Body::faces_in_balls`] is asked: a face, one of its points, and a ball about it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FaceBall {
+    /// The record face.
+    pub face: usize,
+    /// A point on it, in the ball.
+    pub on: [f64; 3],
+    /// The middle of the ball.
+    pub centre: [f64; 3],
+    /// Its radius; 0 to ask for the normal alone.
+    pub radius: f64,
+    /// A line through its middle, as how far it runs either way of it ([`FaceInBall::beside`]).
+    pub line: [f64; 3],
+}
+
+/// What a face is like in a ball ([`Body::faces_in_balls`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FaceInBall {
+    /// Its outward unit normal at the ball's [`FaceBall::on`], as [`Body::face_normal_at_point`]
+    /// gives it.
+    pub normal: Normal,
+    /// No border of the face is nearer the ball's middle than this; infinite for a face without
+    /// one (a seam is none), and 0 where that is not known.
+    pub room: f64,
+    /// No point of the ball's line ([`FaceBall::line`]) is further from the face's borders than
+    /// this; infinite where they do not run beside it within the ball's radius.
+    pub beside: f64,
+    /// A proved bound of how much the normal turns (radians) between any two points of the face's
+    /// surface in the ball that are joined to [`FaceBall::on`] inside it; `None` where the kernel
+    /// has none (a blend's surface and offsets of one, a pole).
+    pub turn: Option<f64>,
 }
 
 /// The distance between two points, with its proved rounding bound
@@ -1346,6 +1382,18 @@ pub fn coaxial_overlap(
 #[must_use]
 pub fn angle_between_deg(a: [f64; 3], b: [f64; 3]) -> f64 {
     solidcore::query::edge_turn::angle_between_deg(Vec3::from(a), Vec3::from(b))
+}
+
+/// How far two round bars that join have to be lengthened, both by as much, for their flat ends to
+/// stand a wall apart, where the edge the ends share lies in a hollow's `wall` alone; `None` for any
+/// other two ends. Each end is its centre, the unit axis out of the bar and the bar's radius
+/// (`query::edge_turn::bar_ends_part_after`).
+#[must_use]
+pub fn bar_ends_part_after(ends: [([f64; 3], [f64; 3], f64); 2], wall: f64) -> Option<f64> {
+    let end = |(centre, axis, radius): ([f64; 3], [f64; 3], f64)| {
+        (Vec3::from(centre), Vec3::from(axis), radius)
+    };
+    solidcore::query::edge_turn::bar_ends_part_after(ends.map(end), wall)
 }
 
 /// How far point `p` lies from the line through `origin` along the direction `dir`
@@ -1884,8 +1932,61 @@ impl Body {
         interval: [f64; 2],
         tol: f64,
     ) -> Result<bool> {
-        use solidcore::curve::from_parameters::from_parameters;
         use solidcore::intersect::curve_class::p3::curve_within_edge;
+
+        self.curve_against_edges(
+            "curve_on_edges",
+            (order, edges),
+            (curve, interval),
+            tol,
+            |k, curve, edges| {
+                for &(target, span, closed) in edges {
+                    k.check_cancelled("curve_on_edges")?;
+                    if curve_within_edge(k, curve, (target, span), closed, tol)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            },
+        )
+    }
+
+    /// Whether a trimmed curve lies within `tol` of the given record edges taken together: each
+    /// stretch of it between two of the edges' ends on one of them, so that edges end to end
+    /// cover a curve none of them covers alone, and a gap between them is found.
+    ///
+    /// # Errors
+    ///
+    /// As [`Body::curve_on_edges`].
+    pub fn curve_on_edges_together(
+        &self,
+        order: &Order,
+        edges: &[usize],
+        curve: &solidcore_record::brep::Curve,
+        interval: [f64; 2],
+        tol: f64,
+    ) -> Result<bool> {
+        use solidcore::intersect::curve_class::p3::curve_within_edges;
+
+        self.curve_against_edges(
+            "curve_on_edges_together",
+            (order, edges),
+            (curve, interval),
+            tol,
+            |k, curve, edges| curve_within_edges(k, curve, edges, tol),
+        )
+    }
+
+    /// The kernel's answer `on` for a trimmed record curve and record edges.
+    fn curve_against_edges(
+        &self,
+        call: &'static str,
+        (order, edges): (&Order, &[usize]),
+        (curve, interval): (&solidcore_record::brep::Curve, [f64; 2]),
+        tol: f64,
+        on: impl FnOnce(&Kernel, (&Curve, &Extent1d), &[EdgeSpan<'_>]) -> solidcore::Result<bool>,
+    ) -> Result<bool> {
+        use solidcore::curve::from_parameters::from_parameters;
         use solidcore_record::brep::{check_curve, check_interval, Budget};
 
         if !(tol.is_finite() && tol > 0.0)
@@ -1899,27 +2000,19 @@ impl Body {
             .iter()
             .map(|&i| order::edge(order, i))
             .collect::<Result<Vec<_>>>()?;
-        read_body("curve_on_edges", self, |k, b| {
+        read_body(call, self, |k, b| {
             let curve = from_parameters(k, &curve, interval)?;
+            let mut targets = Vec::new();
             for id in ids {
-                k.check_cancelled("curve_on_edges")?;
                 let e = b.edge(id)?;
                 let Some(target) = e.curve.as_ref() else {
                     continue;
                 };
                 let start = edge::start_vertex(b, id)?;
                 let closed = start.is_some() && start == edge::end_vertex(b, id)?;
-                if curve_within_edge(
-                    k,
-                    (&curve.curve, &curve.interval),
-                    (target, &e.interval),
-                    closed,
-                    tol,
-                )? {
-                    return Ok(true);
-                }
+                targets.push((target, &e.interval, closed));
             }
-            Ok(false)
+            on(k, (&curve.curve, &curve.interval), &targets)
         })
     }
 
@@ -2233,7 +2326,7 @@ impl Body {
         let line =
             solidcore::primitive::api_curves::create_line_segment(point(start)?, point(end)?)
                 .map_err(status)?;
-        let curve = solidcore::curve::curve::Curve::from(line);
+        let curve = Curve::from(line);
         let segment = EdgeCurve {
             interval: curve.natural_interval(),
             curve,
@@ -2565,6 +2658,34 @@ impl Body {
             .collect::<Result<Vec<_>>>()?;
         with_body("face_distances_within", self, |k, b| {
             q::faces_closest_distances_within(k, b, BrepId::from_index(0), &faces, &points, reach)
+        })
+    }
+
+    /// For each of `points`, the record face nearest it and its distance (the first face of
+    /// equals), by the exact distance to each face as it is trimmed, looked for as far as
+    /// `farthest`, or however far the point is with `None`. `None` for a point no face answers.
+    /// Only the faces near a point are measured
+    /// ([`solidcore::query::api_queries::nearest_faces`]).
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for a coordinate that is not finite; the kernel's refusal of a
+    /// `farthest` that is not finite and at least zero; any other kernel error. One point the
+    /// kernel fails on fails the call.
+    pub fn nearest_faces(
+        &self,
+        order: &Order,
+        points: &[[f64; 3]],
+        farthest: Option<f64>,
+    ) -> Result<Vec<Option<(f64, usize)>>> {
+        let faces = (0..order.faces.len())
+            .map(|f| order::face(order, f))
+            .collect::<Result<Vec<_>>>()?;
+        let points = points
+            .iter()
+            .map(|p| point(*p))
+            .collect::<Result<Vec<_>>>()?;
+        with_body("nearest_faces", self, |k, b| {
+            q::nearest_faces(k, b, BrepId::from_index(0), &faces, &points, farthest)
         })
     }
 
@@ -3173,6 +3294,72 @@ impl Body {
                     Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Ok(Err(e)),
                     Err(_) => out.push(None),
                 }
+            }
+            Ok(Ok(out))
+        })?
+    }
+
+    /// What the face of each of `balls` is like in it ([`FaceInBall`]), in their order, under one
+    /// lock and one rollback snapshot of the body: the kernel's `query::face_ball`, with each
+    /// face's borders and net made once for all its balls. `None` where the point is off its face
+    /// or has no normal, as in [`Body::face_normals_at_points`].
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for an invalid face index, a coordinate that is not finite or a radius
+    /// that is not finite or negative; the kernel's error reading a face; a cancel, or the work
+    /// budget spent (the body is rolled back).
+    pub fn faces_in_balls(
+        &self,
+        order: &Order,
+        balls: &[FaceBall],
+    ) -> Result<Vec<Option<FaceInBall>>> {
+        let asked = balls
+            .iter()
+            .map(|b| {
+                if !(b.radius.is_finite() && b.radius >= 0.0) {
+                    return Err(Error::Argument);
+                }
+                let line = point(b.line)? - Point3::ZERO;
+                Ok((
+                    order::face(order, b.face)?,
+                    point(b.on)?,
+                    point(b.centre)?,
+                    line,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        with_body("faces_in_balls", self, |k, b| {
+            let tol = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
+            let mut faces = std::collections::BTreeMap::new();
+            let mut out = Vec::with_capacity(balls.len());
+            for (ball, &(f, on, centre, line)) in balls.iter().zip(&asked) {
+                k.check_cancelled("faces_in_balls")?;
+                let (uv, normal) = match face_uv_normal_in_body(k, b, f, on, tol) {
+                    Ok(Some(found)) => found,
+                    Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Ok(Err(e)),
+                    Ok(None) | Err(_) => {
+                        out.push(None);
+                        continue;
+                    }
+                };
+                let (mut room, mut beside, mut turn) = (f64::INFINITY, f64::INFINITY, Some(0.0));
+                if ball.radius > 0.0 {
+                    let face = match faces.entry(ball.face) {
+                        std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                        std::collections::btree_map::Entry::Vacant(e) => {
+                            e.insert(solidcore::query::face_ball::FaceBall::of(k, b, f)?)
+                        }
+                    };
+                    room = face.room(k, centre)?;
+                    beside = face.beside(k, centre, line, ball.radius)?;
+                    turn = face.turn(centre, uv, ball.radius)?;
+                }
+                out.push(Some(FaceInBall {
+                    normal,
+                    room,
+                    beside,
+                    turn,
+                }));
             }
             Ok(Ok(out))
         })?
@@ -4546,16 +4733,28 @@ pub(crate) fn face_normal_in_body(
     p: Point3,
     tol: f64,
 ) -> Result<Option<Normal>> {
+    Ok(face_uv_normal_in_body(k, b, f, p, tol)?.map(|(_, normal)| normal))
+}
+
+/// [`face_normal_in_body`] with the point's surface parameters.
+fn face_uv_normal_in_body(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    p: Point3,
+    tol: f64,
+) -> Result<Option<(solidcore::Point2, Normal)>> {
     let within = face_point_tol(k, b, f, tol)?;
     let Some(uv) = q::face_parameters_at_point(k, b, f, p, within).map_err(status)? else {
         return Ok(None);
     };
     let fu = outer_faceuse(b, f).map_err(status)??;
     let n = q::face_normal_at_uv(k, b, f, uv, fu).map_err(status)?;
-    Ok(Some(Normal {
+    let normal = Normal {
         value: array(n.value),
         bound: n.bound,
-    }))
+    };
+    Ok(Some((uv, normal)))
 }
 
 /// First exact containing face, after rejecting points outside the faces' kernel boxes
@@ -5291,6 +5490,75 @@ pub(crate) mod tests {
     use crate::{make_box, session};
     use solidcore::surface::surface::SurfaceKind;
 
+    /// Forty 8 x 8 tiles on z = 0, 10 apart along x, answered as measuring every face answers:
+    /// 0.5 above each tile's middle that tile is 0.5 away. In the middle of the 2 mm gap two tiles
+    /// are 1 away and the first is taken. Far past the last tile's edge at x = 398, at x = 100398,
+    /// that tile is 100000 away, unless the farthest reach stops short of it.
+    #[test]
+    fn the_nearest_faces_are_those_every_face_measured_gives() {
+        use crate::sweep::{planar_faces, Curve};
+        let tiles: Vec<Curve> = (0..40)
+            .flat_map(|i| {
+                let x = 10.0 * f64::from(i);
+                let c = [
+                    [x, 0.0, 0.0],
+                    [x + 8.0, 0.0, 0.0],
+                    [x + 8.0, 8.0, 0.0],
+                    [x, 8.0, 0.0],
+                ];
+                (0..4).map(move |k| Curve::Line {
+                    start: c[k],
+                    end: c[(k + 1) % 4],
+                })
+            })
+            .collect();
+        let b = planar_faces(&tiles).unwrap();
+        let (_, order) = b.to_record().unwrap();
+        assert_eq!(order.faces.len(), 40);
+        let every = |points: &[[f64; 3]]| -> Vec<Option<(f64, usize)>> {
+            let rows = b.face_distances_within(&order, points, 1e6).unwrap();
+            (0..points.len())
+                .map(|j| {
+                    let of = |(f, r): (usize, &Vec<Option<f64>>)| Some((r[j]?, f));
+                    rows.iter()
+                        .enumerate()
+                        .filter_map(of)
+                        .min_by(|a, b| a.0.total_cmp(&b.0))
+                })
+                .collect()
+        };
+        let above: Vec<[f64; 3]> = (0..40)
+            .map(|i| [10.0 * f64::from(i) + 4.0, 4.0, 0.5])
+            .collect();
+        let found = b.nearest_faces(&order, &above, None).unwrap();
+        assert_eq!(found, every(&above));
+        assert!(
+            found
+                .iter()
+                .all(|f| f.is_some_and(|(d, _)| (d - 0.5).abs() < 1e-9)),
+            "{found:?}"
+        );
+        let odd = [[9.0, 4.0, 0.0], [100_398.0, 4.0, 0.0], [4.0, 4.0, 30.0]];
+        let found = b.nearest_faces(&order, &odd, None).unwrap();
+        assert_eq!(found, every(&odd));
+        for (f, want) in found.iter().zip([1.0, 100_000.0, 30.0]) {
+            assert!(
+                f.is_some_and(|(d, _)| (d - want).abs() < 1e-6),
+                "{f:?} vs {want}"
+            );
+        }
+        assert_eq!(
+            b.nearest_faces(&order, &odd[1..2], Some(50.0)).unwrap(),
+            [None]
+        );
+        assert_eq!(b.nearest_faces(&order, &[], None).unwrap(), []);
+        assert_eq!(
+            b.nearest_faces(&order, &[[f64::NAN, 0.0, 0.0]], None),
+            Err(Error::Argument)
+        );
+        assert!(b.nearest_faces(&order, &odd, Some(f64::INFINITY)).is_err());
+    }
+
     /// Many points, located in lots beside each other: each has the answer it has in one pass, in
     /// the points' order, whether it is inside, outside or on the boundary.
     #[test]
@@ -5501,6 +5769,39 @@ pub(crate) mod tests {
         );
     }
 
+    /// A line along a unit box's edge at y = 0, z = 1 is on that edge from x = 0 to 1, and past
+    /// it on neither the edge nor the edge taken together with those it ends at, which stand
+    /// square to it; an edge the body has not is refused.
+    #[test]
+    fn a_curve_past_the_edges_is_not_on_them_together() {
+        use solidcore_record::brep::Curve;
+
+        all_fixes();
+        let body = make_box([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]).unwrap();
+        let order = kernel_order(&body);
+        let all: Vec<usize> = (0..order.edges.len()).collect();
+        let line = |to: f64| Curve::Line {
+            start: [0.0, 0.0, 1.0],
+            end: [to, 0.0, 1.0],
+        };
+        for (to, on) in [(1.0, true), (0.5, true), (1.5, false)] {
+            assert_eq!(
+                body.curve_on_edges(&order, &all, &line(to), [0.0, 1.0], 1e-5),
+                Ok(on),
+                "to {to}"
+            );
+            assert_eq!(
+                body.curve_on_edges_together(&order, &all, &line(to), [0.0, 1.0], 1e-5),
+                Ok(on),
+                "to {to}"
+            );
+        }
+        assert_eq!(
+            body.curve_on_edges_together(&order, &[all.len()], &line(1.0), [0.0, 1.0], 1e-5),
+            Err(Error::Argument)
+        );
+    }
+
     /// The top rim of a cylinder of radius 5 about z, 4 high, and a box over x 3…20, y −10…10,
     /// z 0…4: the box's top edge along x = 3 crosses the rim at y = ±√(25 − 9) = ±4, 6 and 14
     /// along the 20 long edge, both found from either side. Between them, its ends and the middles
@@ -5687,6 +5988,90 @@ pub(crate) mod tests {
             for (got, want) in c.from.iter().chain(&c.to).zip(from.iter().chain(&to)) {
                 assert!((got - want).abs() <= 1e-6, "{c:?}");
             }
+        }
+    }
+
+    /// The side of a cylinder of radius 10 from z = 0 to 40, in a ball of radius 2 about (10, 0, 15):
+    /// its borders are the circles, the lower 15 away, and its seam is none. The normals in the
+    /// ball are at most asin(2 / 10) round the axis from the middle's, so 2 asin 0.2 =
+    /// 0.40271584158 apart, which they are at the ball's rim. Off the face there is no answer, and
+    /// a hostile ball is refused.
+    #[test]
+    fn a_face_in_a_ball_tells_its_borders_and_its_turn() {
+        all_fixes();
+        let drum = crate::make_cylinder([0.0; 3], 10.0, 40.0).unwrap();
+        let order = kernel_order(&drum);
+        let side = faces_at(&drum, &order, |p| p[2] > 1.0 && p[2] < 39.0);
+        let [side] = side[..] else { panic!("{side:?}") };
+        for on in [[10.0, 0.0, 15.0], [-10.0, 0.0, 15.0], [0.0, 10.0, 15.0]] {
+            let ball = FaceBall {
+                face: side,
+                on,
+                centre: on,
+                radius: 2.0,
+                line: [0.0; 3],
+            };
+            let point = FaceBall {
+                radius: 0.0,
+                ..ball
+            };
+            let off = FaceBall {
+                on: [on[0], on[1], 45.0],
+                ..ball
+            };
+            let found = drum.faces_in_balls(&order, &[ball, point, off]).unwrap();
+            let [Some(ball), Some(point), None] = found[..] else {
+                panic!("{found:?}")
+            };
+            assert!(ball.room <= 15.0 && ball.room > 14.99, "{ball:?} at {on:?}");
+            let turn = ball.turn.unwrap();
+            assert!((turn - 0.402_715_841_580_661_5).abs() < 1e-9, "{turn}");
+            for i in 0..3 {
+                assert!((ball.normal.value[i] - [on[0] / 10.0, on[1] / 10.0, 0.0][i]).abs() < 1e-9);
+            }
+            assert_eq!((point.normal, point.turn), (ball.normal, Some(0.0)));
+        }
+        // Along the lower circle, 0.1 either way: the tangent's ends are 0.1² / 20 off it.
+        let rim = FaceBall {
+            face: side,
+            on: [10.0, 0.0, 0.0],
+            centre: [10.0, 0.0, 0.0],
+            radius: 0.11,
+            line: [0.0, 0.1, 0.0],
+        };
+        let across = FaceBall {
+            line: [0.0, 0.0, 0.1],
+            radius: 0.05,
+            ..rim
+        };
+        let found = drum.faces_in_balls(&order, &[rim, across]).unwrap();
+        let [Some(rim), Some(across)] = found[..] else {
+            panic!("{found:?}")
+        };
+        assert!(
+            rim.room == 0.0 && rim.beside >= 0.0005 && rim.beside < 0.0025,
+            "{rim:?}"
+        );
+        assert_eq!(across.beside, f64::INFINITY);
+        let bad = |face: usize, on: [f64; 3], radius: f64| {
+            drum.faces_in_balls(
+                &order,
+                &[FaceBall {
+                    face,
+                    on,
+                    centre: on,
+                    radius,
+                    line: [0.0; 3],
+                }],
+            )
+        };
+        for refused in [
+            bad(9, [0.0; 3], 1.0),
+            bad(side, [f64::NAN; 3], 1.0),
+            bad(side, [0.0; 3], -1.0),
+            bad(side, [0.0; 3], f64::INFINITY),
+        ] {
+            assert!(matches!(refused, Err(Error::Argument)), "{refused:?}");
         }
     }
 

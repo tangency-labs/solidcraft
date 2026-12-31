@@ -1,6 +1,7 @@
-//! Contracts and result types for the selection commands in `cmd/edit.rs`: `select.set`,
-//! `select.filter`, `select.clear`, `select.same_look`, `select.edge_loop`, `select.sharp_edges` and
-//! `select.parallel_edges`.
+//! Contracts and result types for the selection commands in `cmd/edit.rs` (`select.set`,
+//! `select.filter`, `select.clear`, `select.same_look`, `select.same_surface`, `select.edge_loop`,
+//! `select.sharp_edges` and `select.parallel_edges`) and for `select.components` in
+//! `cmd/component_select.rs`.
 //!
 //! `select.set` reads `items` and `add` from the raw JSON. Each item reads as the handler reads
 //! it ([`read_item`] is the handler's own first step, so a call the handler takes is a call the
@@ -19,6 +20,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use super::check::whole;
+use super::types::IdOrName;
 use crate::Sel;
 
 /// A face or edge picked by an index or a point only, which the handler completes.
@@ -156,6 +158,73 @@ pub struct SameLookParams {
     /// Which face of that body to take the appearance from. Default: the face of the current
     /// selection, when the call doesn't name another body.
     pub face: Option<usize>,
+}
+
+/// Select every placement of the same part as a component: of the component itself, and of each
+/// other one inserted from the same configuration of the same linked file, or as the same standard
+/// part. Placements inside subassemblies and hidden ones are taken too. `component` defaults to the
+/// selected components, or the ones the selected bodies, faces and edges are in; a call with none is
+/// refused, as is the design itself and more than 10,000 placements. What it selects is
+/// `select.set`'s own reply. Not an undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct SelectComponentsParams {
+    /// A component's id or name. Default: the components of the current selection.
+    #[serde(default)]
+    pub component: Option<IdOrName>,
+    /// What the components have in common. Default: `definition`.
+    #[serde(default)]
+    pub by: Option<ComponentsBy>,
+}
+
+/// What the components `select.components` selects have in common.
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ComponentsBy {
+    /// They are the same part.
+    Definition,
+}
+
+/// Select every face of a body that lies on the same kind of surface as one of its faces (that face
+/// included), whatever its size, place or radius: all the cylinders of a plate with holes, say. The
+/// kind is the one the kernel holds the face on, never read off the mesh. `body` and `face` name the
+/// face together, or `kind` names the kind. Without `face` and `kind` the selected faces give them:
+/// several selected faces each add their own kind on their own body. Without `body`, `kind` searches
+/// the bodies selected, or whose faces are. When nothing is of that kind, nothing is selected. A mesh
+/// body is refused, as is more than 10,000 faces. What it selects is `select.set`'s own reply. Not an
+/// undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct SameSurfaceParams {
+    /// The name of a solid or surface body in the design. Default: the bodies of the selection.
+    #[serde(default)]
+    pub body: Option<String>,
+    /// The index of a face of `body`, which must be named too. Default: the selected faces.
+    #[serde(default)]
+    pub face: Option<usize>,
+    /// The kind of surface to select, instead of a `face` that shows it.
+    #[serde(default)]
+    pub kind: Option<SurfaceType>,
+}
+
+/// A kind of surface, as Select Same Surface Type tells faces apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfaceType {
+    /// A flat face.
+    Plane,
+    /// A round face of one radius: a hole, a shaft, a fillet along a straight edge.
+    Cylinder,
+    /// A face that narrows evenly round an axis: a countersink, a chamfer round a hole.
+    Cone,
+    /// Part of a ball.
+    Sphere,
+    /// Part of a ring: a fillet round a hole or a shaft.
+    Torus,
+    /// Any other surface, such as a loft's walls or a flat face the kernel holds as a spline.
+    Freeform,
 }
 
 /// Select every straight edge of a solid body that runs parallel to one straight edge of it (the

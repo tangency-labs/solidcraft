@@ -4815,7 +4815,7 @@ fn section_of(
 /// A section view lists and inspects as a section of its parent, follows its parent's settings and
 /// keeps its own editable, copies alone as a section of the same parent, and its sheet draws it with
 /// its other views. A dimension on a drawn full section view inspects with its layout and drags; on
-/// a section view not drawn yet (shaded, or an aligned section), it has no layout and isn't dragged.
+/// an unsupported aligned section it has no layout and cannot be dragged.
 #[test]
 fn a_section_view_inspects_copies_and_draws() {
     let (mut s, [front, ..]) = three_views();
@@ -4872,7 +4872,7 @@ fn a_section_view_inspects_copies_and_draws() {
     let text_centre = (point(&text_box[0]) + point(&text_box[2])) * 0.5;
     assert!((text_centre - Vec2::new(150.0, 40.0)).len() < EPS, "{read}");
     assert!((point(&text_box[0]).y - 38.25).abs() < EPS && (point(&text_box[2]).y - 41.75).abs() < EPS, "{read}");
-    // On an undrawn section view (shaded, or an aligned section), it has no layout and isn't dragged.
+    // Shading without edges leaves no outline to carry the dimension extension lines.
     let aligned = section_of(
         &mut s,
         front,
@@ -4881,21 +4881,31 @@ fn a_section_view_inspects_copies_and_draws() {
         solidcraft_doc::drawing::cutting_line::ArrowSide::Right,
     );
     edit_view(&mut s, cut, json!({"visual_style": "shaded"}));
-    for undrawn in [cut, aligned] {
-        s.edit_drawing(EDIT, |d| {
-            let at = d.dimensions.iter().position(|r| r.id == id).unwrap();
-            Arc::make_mut(&mut d.dimensions[at]).view = undrawn;
-            Ok(())
-        })
-        .unwrap();
-        let read = run(&mut s, "drawing.dimension.inspect", json!({"dimension": dimension["dimension"]}));
-        assert_eq!((read.get("layout"), &read["layout_why"]), (None, &json!(crate::drawing_scene::NOT_DRAWN)), "{read}");
-        let (record, steps) = (s.drawing("test").unwrap().clone(), s.undo.len());
-        let dragged = json!({"dimension": dimension["dimension"], "set": {"text_to_mm": [150, 30]}});
-        let e = s.execute("drawing.dimension.edit", &dragged).unwrap_err().to_string();
-        assert!(e.contains(crate::drawing_scene::NOT_DRAWN), "{e}");
-        assert_eq!((s.drawing("test").unwrap().clone(), s.undo.len()), (record, steps));
+    let shaded = run(&mut s, "drawing.dimension.inspect", json!({"dimension": dimension["dimension"]}));
+    let mut expected = read["layout"].clone();
+    assert_eq!(expected["extension_lines"], json!([]));
+    expected["extension_lines"] = json!([[[100.0, 36.0], [100.0, 39.25]], [[200.0, 36.0], [200.0, 39.25]]]);
+    assert_eq!(shaded["layout"], expected);
+    // Restoring the edges covers both extensions again. No other part of the layout moves.
+    for style in ["shaded_visible", "shaded_visible_hidden", "visible"] {
+        edit_view(&mut s, cut, json!({"visual_style": style}));
+        let edged = run(&mut s, "drawing.dimension.inspect", json!({"dimension": dimension["dimension"]}));
+        assert_eq!(edged["layout"], read["layout"], "{style}");
     }
+    // An unsupported aligned section still has no layout.
+    s.edit_drawing(EDIT, |d| {
+        let at = d.dimensions.iter().position(|r| r.id == id).unwrap();
+        Arc::make_mut(&mut d.dimensions[at]).view = aligned;
+        Ok(())
+    })
+    .unwrap();
+    let read = run(&mut s, "drawing.dimension.inspect", json!({"dimension": dimension["dimension"]}));
+    assert_eq!((read.get("layout"), &read["layout_why"]), (None, &json!(crate::drawing_scene::NOT_DRAWN)), "{read}");
+    let (record, steps) = (s.drawing("test").unwrap().clone(), s.undo.len());
+    let dragged = json!({"dimension": dimension["dimension"], "set": {"text_to_mm": [150, 30]}});
+    let e = s.execute("drawing.dimension.edit", &dragged).unwrap_err().to_string();
+    assert!(e.contains(crate::drawing_scene::NOT_DRAWN), "{e}");
+    assert_eq!((s.drawing("test").unwrap().clone(), s.undo.len()), (record, steps));
 }
 
 /// Saved view `id` as its sheet draws it: what it shows, its extents and its lines at its scale,
@@ -5011,6 +5021,64 @@ fn a_mesh_body_is_drawn_uncut_and_said_so() {
     let cut = section_of(&mut s, front, SectionKind::Full, &[[50.0, -10.0], [50.0, 70.0]], ArrowSide::Right);
     let (set, ..) = drawn_lines(&s, cut);
     assert_eq!((set.bodies.len(), set.uncut.as_deref()), (2, Some("1 mesh body is drawn uncut: a mesh has no faces to cut")));
+    let mesh = set.bodies.iter().find(|part| set.body(part).unwrap().body.is_mesh()).unwrap();
+    let drawing = s.drawing("test").unwrap();
+    let scene = crate::drawing_scene::build(&s, drawing, drawing.sheets[0].id).unwrap();
+    let view = scene.views.iter().find(|v| v.view == cut).unwrap();
+    let parts = view.uncut_bodies.as_deref().unwrap();
+    assert_eq!((parts.count, &parts.names), (1, &mesh.body));
+    let why = view.why.as_deref().unwrap();
+    assert!(why.contains("a mesh has no faces to cut") && why.contains(&mesh.body), "{why}");
+    assert!(scene.views.iter().filter(|v| v.view != cut).all(|v| v.uncut_bodies.is_none()));
+}
+
+/// A section showing only the cut faces leaves the mesh out. It explains that
+/// omission without warning that the mesh is visible on the sheet.
+#[test]
+fn a_cut_only_section_does_not_report_an_omitted_mesh_as_shown_uncut() {
+    for only in ["removed", "revolved"] {
+        let mut s = block();
+        with_mesh_cube(&mut s, [60.0, 10.0, 30.0], "uncut-faces-only");
+        let (mut s, [front, ..]) = three_views_of(s);
+        let line = cutting("full", json!([[50.0, -10.0], [50.0, 70.0]]), "right");
+        let (_, cut) = create(&mut s, SECTION, json!({"parent": ids::encode(front), "line": line, "cut_only": only}));
+        let drawing = s.drawing("test").unwrap();
+        let scene = crate::drawing_scene::build(&s, drawing, drawing.sheets[0].id).unwrap();
+        let view = scene.views.iter().find(|v| v.view == cut).unwrap();
+        assert_eq!(view.status, crate::drawing_scene::Status::Drawn);
+        assert_eq!(view.why.as_deref(), Some("1 mesh body is left out: a mesh has no faces to cut"));
+        assert!(view.uncut_bodies.is_none());
+    }
+}
+
+/// A detail round the cut block leaves out the uncut mesh above it. A detail
+/// around the mesh corner keeps the warning, counting the two edges only once.
+#[test]
+fn a_section_detail_reports_only_the_uncut_parts_in_its_window() {
+    use solidcraft_doc::drawing::cutting_line::{ArrowSide, SectionKind};
+    use solidcraft_geom::PlaneGeom;
+    let mut s = block();
+    with_mesh_cube(&mut s, [60.0, 10.0, 30.0], "section-detail");
+    let (mut s, [front, ..]) = three_views_of(s);
+    let cut = section_of(&mut s, front, SectionKind::Full, &[[50.0, -10.0], [50.0, 70.0]], ArrowSide::Right);
+    let basis = s.drawing("test").unwrap().resolve_view(cut).unwrap().basis;
+    let mut detail = |corner: Vec3, x: f64| {
+        let centre = basis.to_local(corner);
+        let boundary = json!({"circle": {"centre": [centre.x, centre.y], "radius": 6.0}});
+        let params = json!({"parent": ids::encode(cut), "boundary": boundary, "place": {"at": [x, 100.0]}});
+        ids::decode(run(&mut s, "drawing.view.detail", params)["view"].as_str().unwrap()).unwrap()
+    };
+    let block = detail(Vec3::new(50.0, 0.0, 20.0), 260.0);
+    let mesh = detail(Vec3::new(60.0, 10.0, 30.0), 320.0);
+    let drawing = s.drawing("test").unwrap();
+    let scene = crate::drawing_scene::build(&s, drawing, drawing.sheets[0].id).unwrap();
+    let view = |id| scene.views.iter().find(|v| v.view == id).unwrap();
+    assert_eq!(view(block).status, crate::drawing_scene::Status::Drawn);
+    assert!(view(block).uncut_bodies.is_none() && !view(block).why.as_deref().unwrap_or_default().contains("uncut"));
+    let parent = view(cut).uncut_bodies.as_deref().unwrap();
+    assert_eq!(parent.count, 1);
+    assert_eq!(view(mesh).uncut_bodies.as_deref(), Some(parent));
+    assert!(view(mesh).why.as_deref().unwrap().contains("1 mesh body is drawn uncut"));
 }
 
 /// A line that keeps none of the parts gives the placeholder, and says why.
@@ -5025,10 +5093,9 @@ fn a_line_that_keeps_none_of_the_parts_shows_the_placeholder() {
     assert_eq!(reply["extents"]["provenance"], json!("cut_away"), "{reply}");
 }
 
-/// An aligned section and a shaded full section aren't drawn yet: they say so, and their sheet
-/// draws its other views.
+/// A saved aligned section is still refused alongside a drawable shaded full section.
 #[test]
-fn other_sections_and_shaded_ones_wait() {
+fn a_shaded_section_draws_beside_an_aligned_section() {
     use solidcraft_doc::drawing::cutting_line::{ArrowSide, SectionKind};
     let (mut s, [front, ..]) = three_views();
     let aligned = section_of(&mut s, front, SectionKind::Aligned, &[[-40.0, 10.0], [50.0, 10.0], [50.0, 30.0]], ArrowSide::Right);
@@ -5038,7 +5105,7 @@ fn other_sections_and_shaded_ones_wait() {
     let scene = run(&mut s, "drawing.scene", json!({"sheet": ids::encode(sheet)}));
     let state = |id: u64| scene["views"].as_array().unwrap().iter().find(|v| v["view"] == json!(ids::encode(id))).unwrap().clone();
     assert_eq!(state(aligned)["reason"], json!("not supported yet: an aligned section"), "{scene}");
-    assert_eq!(state(full)["reason"], json!("not supported yet: a shaded section view"), "{scene}");
+    assert_eq!(state(full)["status"], json!("drawn"), "{scene}");
     assert_eq!(state(front)["status"], json!("drawn"), "{scene}");
 }
 
@@ -6227,6 +6294,59 @@ fn a_flat_view_of_a_body_that_isnt_sheet_metal_is_refused() {
     });
     let (strokes, status) = flat_strokes(&s, id);
     assert!(strokes.is_empty() && status.reason().is_some_and(|why| why.contains("`Plate` is not a sheet metal body")), "{status:?}");
+}
+
+/// Editing a flat view's `body` shows that body's flat where the view was, at its scale, in one undo step
+/// (#37216). It is how a view of a body renamed since is mended, too. Refused with nothing changed: a body
+/// that isn't sheet metal, a view that isn't a flat pattern's, and a view whose dimension measures the flat
+/// it shows now.
+#[test]
+fn a_flat_view_changes_the_body_it_shows() {
+    let mut s = sheet_plate();
+    with_the_model(&mut s, |s| {
+        run(s, "sketch.create", json!({"plane": "XY", "name": "Second"}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": [200, 0], "p1": [230, 45]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "sheet.flange", json!({"type": "base", "sketch": "Second", "body_name": "Lid"}));
+        run(s, "solid.box", json!({"name": "Block", "length": 10, "width": 10, "height": 10, "center": [400, 0, 0]}));
+    });
+    let (id, _) = flat_view(&mut s, json!({"sheet": "Sheet 1", "body": "Plate", "scale": "1:1", "position_mm": [200, 150]}));
+    let view = ids::encode(id);
+    let size = |s: &mut Session| boundary(&inspect_view(s, id)).0;
+    let plate = size(&mut s);
+
+    let steps = s.undo.len();
+    let reply = run(&mut s, EDIT, json!({"view": view, "set": {"body": "Lid"}}));
+    assert_eq!((reply["changed"].clone(), s.undo.len()), (json!(["body"]), steps + 1), "{reply}");
+    // The lid is a 30 x 45 mm plate with no bend, so that is its flat, and its size at 1:1.
+    assert!((size(&mut s) - Vec2::new(30.0, 45.0)).len() < 1e-6, "{:?}", size(&mut s));
+    assert_eq!(s.drawing("test").unwrap().view_centre(id).unwrap(), Vec2::new(200.0, 150.0), "it stays where it was");
+
+    for (body, why) in [("Block", "`Block` is not a sheet metal body"), ("Nothing", "`Nothing` is not a sheet metal body")] {
+        let error = s.execute(EDIT, &json!({"view": view, "set": {"body": body}})).unwrap_err().to_string();
+        assert!(error.contains(why), "{error}");
+    }
+    let base = run(&mut s, BASE, json!({"sheet": "Sheet 1", "scale": "1:1", "position_mm": [60, 60]}));
+    let error = s.execute(EDIT, &json!({"view": base["view"], "set": {"body": "Lid"}})).unwrap_err().to_string();
+    assert!(error.contains("only a flat pattern view"), "{error}");
+
+    // A renamed body leaves its view with nothing to draw until the body is chosen again.
+    with_the_model(&mut s, |s| {
+        run(s, "body.rename", json!({"body": "Lid", "name": "Cover"}));
+    });
+    assert!(flat_strokes(&s, id).0.is_empty());
+    run(&mut s, EDIT, json!({"view": view, "set": {"body": "Cover"}}));
+    assert!((size(&mut s) - Vec2::new(30.0, 45.0)).len() < 1e-6, "{:?}", size(&mut s));
+
+    // A dimension of this flat has no place on another body's.
+    run(&mut s, EDIT, json!({"view": view, "set": {"body": "Plate"}}));
+    assert!((size(&mut s) - plate).len() < 1e-6);
+    run(&mut s, "drawing.dimension.add", json!({"view": view, "kind": {"flat_length": {"line": {"bend": 1}}}}));
+    let before = s.drawing("test").unwrap().clone();
+    let error = s.execute(EDIT, &json!({"view": view, "set": {"body": "Cover"}})).unwrap_err().to_string();
+    assert!(error.contains("the dimensions on this view read the flat of `Plate`"), "{error}");
+    assert_eq!(*s.drawing("test").unwrap(), before, "nothing changes");
+    run(&mut s, EDIT, json!({"view": view, "set": {"body": "Plate", "scale": "1:2"}}));
 }
 
 /// A flat view follows the model: a taller flange and a smaller K-factor each change its size by what
@@ -7558,9 +7678,8 @@ fn a_bad_cutting_line_is_refused() {
     }
 }
 
-/// A section kind that can't be cut yet (`aligned`) and a section of a shaded
-/// parent are refused by `drawing.view.section` before anything is saved, so they never leave a
-/// failed view on the sheet that stops `drawing.export` (#19879).
+/// Refusing an aligned cut must leave the sheet exportable, both before and after
+/// the parent is shaded. Its shaded full section can be exported too (#19879).
 #[test]
 fn unsupported_section_views_are_refused_and_keep_the_sheet_exportable() {
     let mut s = block_drawing();
@@ -7570,23 +7689,26 @@ fn unsupported_section_views_are_refused_and_keep_the_sheet_exportable() {
         "line": {"kind": "aligned", "points": [[-10.0, 10.0], [50.0, 10.0], [80.0, 30.0]], "arrows": "right"},
         "place": {"at": [300.0, 60.0]},
     });
-    let why = create_refused(&mut s, SECTION, params);
+    let why = create_refused(&mut s, SECTION, params.clone());
     assert!(why.contains(SECTION) && why.contains("not supported yet: an aligned section"), "{why}");
     let exported = run(&mut s, "drawing.export", json!({"sheet": "Sheet 1"}));
     assert_eq!(exported["views"].as_array().map(Vec::len), Some(1), "{exported}");
     assert_eq!(exported["views"][0]["status"], json!("drawn"), "{exported}");
 
-    // A full section of a shaded parent would inherit the shaded style, which isn't cut yet either.
     edit_view(&mut s, front, json!({"visual_style": "shaded"}));
-    let shaded = create_refused(
+    let why = create_refused(&mut s, SECTION, params);
+    assert!(why.contains("not supported yet: an aligned section"), "{why}");
+    let (_, cut) = create(
         &mut s,
         SECTION,
         json!({"parent": ids::encode(front), "line": {"kind": "full", "points": [[-10.0, 10.0], [110.0, 10.0]], "arrows": "right"}}),
     );
-    assert!(shaded.contains(SECTION) && shaded.contains("not supported yet: a shaded section view"), "{shaded}");
+    assert_eq!(scene_entry(&mut s, cut).0, json!("drawn"));
     let exported = run(&mut s, "drawing.export", json!({"sheet": "Sheet 1"}));
-    assert_eq!(exported["views"].as_array().map(Vec::len), Some(1), "{exported}");
-    assert_eq!(exported["views"][0]["status"], json!("drawn"), "{exported}");
+    let views = exported["views"].as_array().unwrap();
+    assert_eq!(views.len(), 2);
+    assert!(views.iter().all(|v| v["status"] == "drawn"));
+    assert_eq!(exported["svg"].as_str().unwrap().matches("<image").count(), 2);
 }
 
 /// A section view takes its letter as it is made, the next one free: A for the first, then B.

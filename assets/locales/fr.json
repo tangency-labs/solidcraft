@@ -1222,7 +1222,7 @@
   "ai.prefs.allowed_folders_add": "Ajouter un dossier…",
   "ai.prefs.allowed_folders_clear": "Tout effacer",
   "ai.prefs.allowed_folders_none": "Aucun dossier supplémentaire ajouté.",
-  "ai.prefs.allowed_folders_note": "Dossiers supplémentaires dans lesquels l’Assistant peut ouvrir, enregistrer et lire des conceptions liées (en plus du dossier du fichier ouvert). Reconnectez ou démarrez un nouveau chat pour que les outils CLI prennent en compte les changements.",
+  "ai.prefs.allowed_folders_note": "Dossiers dans lesquels un modèle utilisé via une API peut ouvrir et enregistrer des conceptions et lire des conceptions liées, en plus du dossier de la conception ouverte. Les agents installés sur cet ordinateur peuvent ouvrir et enregistrer des conceptions dans tous les dossiers auxquels vous avez accès ; les dossiers de cette liste sont aussi ceux que Claude Code peut lire avec ses propres outils.",
   "ai.prefs.allowed_folders_remove": "Retirer le dossier",
   "ai.prefs.availability": "Disponibilité",
   "ai.prefs.background_commands": "Exécuter les commandes lentes en arrière-plan",
