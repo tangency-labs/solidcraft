@@ -46,6 +46,7 @@ pub mod generator;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod gpg;
 pub mod kernel_case;
+mod later_names;
 pub mod licences;
 mod mesh_lines;
 pub mod occurrences;
@@ -7075,6 +7076,7 @@ impl Session {
             }
         }
         self.kept_sketches = kept_why;
+        self.number_pieces_past_later_bodies();
         // Checked first: storing makes the document unique (a copy when the undo step shares it).
         let refreshed_before = Arc::as_ptr(&self.doc) as usize;
         let adopted = self.model.edited_sketches(&self.doc).any(|s| !kept.contains(&s.feature));
@@ -7238,6 +7240,7 @@ impl Session {
         if spec.id != "timeline.edit" {
             if self.deferred_dirty {
                 self.flush_deferred_edits();
+                self.number_pieces_past_later_bodies();
                 self.settle_pattern_names();
             }
             self.deferred_edits.clear();
@@ -7348,6 +7351,7 @@ impl Session {
                 let background = std::mem::replace(&mut self.background_checks, false);
                 let finished = self.sketch_finish_pending && !self.model.is_stale();
                 self.refresh();
+                self.number_pieces_past_later_bodies();
                 if finished {
                     self.settle_pattern_names();
                 } else {
@@ -7494,6 +7498,9 @@ impl Session {
         // Only hold a strong handle when tracking copy appearances on non-live edits: live drag
         // frames rely on `Arc::make_mut` updating `ModelState` in place (strong=1, weak=0).
         let before_state = track_copy_appearances.then(|| self.model.state());
+        if track_copy_appearances {
+            self.note_made_bodies();
+        }
         // The open sketch, and the design and model from before it was opened: what Finish Sketch
         // compares with, as the change was made in the commands before it.
         let opened = self.sketch_entry.as_ref().filter(|entry| Some(entry.sketch) == self.active_sketch);
@@ -7769,6 +7776,7 @@ impl Session {
                     if matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint") || self.replacements != replacements {
                         self.renote_patterns();
                     } else if !render_only && !display_only && !is_save {
+                        self.number_pieces_past_later_bodies();
                         self.settle_pattern_names();
                     }
                     // Now that `self.model` holds its new states, drop any kept step evaluation

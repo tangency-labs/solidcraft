@@ -3928,6 +3928,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         );
     }
     s.refresh();
+    s.number_pieces_past_later_bodies();
     // The edits of its run before it are evaluated with it: one of them failing fails the run.
     if let Some(e) = s.take_deferred_edit_error() {
         return Err(EngineError::Other(e));
@@ -8016,6 +8017,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.model.keep(Some(shared));
     s.refresh();
+    s.number_pieces_past_later_bodies();
     s.model.keep(kept);
     let failure = s.model.result(id).and_then(|r| r.error.clone());
     if let Some(e) = failure.clone().filter(|_| !s.keep_failed_features) {
