@@ -115,6 +115,7 @@
 //! tangency-labs/smlib 66b02de passes on (`SER`) are returned (WR-661); upstream drops them.
 //!
 
+use crate::blend::chamfer_section::AskedFeet;
 use crate::blend::edge_support::FanParameter;
 use crate::blend::fillet_classification::{FilletClassObject, LegacyClassificationObjects};
 use crate::blend::fillet_corner::p3::FilletCorner;
@@ -760,6 +761,12 @@ pub struct FilletSolver {
     /// into the face and square to it towards the other face. These identify the intended
     /// offset-intersection component even where it is farther from the picked edge.
     pub(crate) chamfer_section_feet: Option<[[f64; 2]; 2]>,
+    /// Not upstream: where a chamfer beside a round face is asked to end, on the faces' curves
+    /// carried on. Where no offsets from the faces hold it, [`FilletSolver::chamfer`] is the
+    /// straight section's, whose feet lie elsewhere. The flat between these feet can still
+    /// run on over a round side shorter than itself
+    /// ([`crate::blend::fillet_tangent_rollover::flat_past_round_sides`]).
+    pub(crate) chamfer_asked_feet: Option<AskedFeet>,
     /// Not upstream (#36730): whether the chamfer keeps its edge's own offset beside a curved face
     /// where its chain's edges between planes have another. Where that face is flat under the
     /// chamfer it is then built on the flat's plane, as between two planes: the chain's next
@@ -1016,6 +1023,7 @@ impl FilletSolver {
             chamfer_kept_flat: false,
             chamfer_on_curves: false,
             chamfer_section_feet: None,
+            chamfer_asked_feet: None,
             chamfer_keeps_own_offset: false,
             station_weights: [1.0, 1.0],
             station_rates: None,
