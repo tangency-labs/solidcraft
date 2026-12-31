@@ -1483,10 +1483,12 @@ fn current_entry<'a>(s: &'a Session, d: &Drawing, id: u64, view: &DrawnView) -> 
     (cache.fresh(id, &state, view) && ViewSessions::new(s).choice(view).is_placed()).then_some(entry)
 }
 
-/// The frame the page drew view `id` of `d` through, if it would draw it through the same one now: what
+/// The frame the page drew view `id` of `d` through, and the middle of what it drew
+/// ([`crate::drawing_view::ViewOnSheet::middle`]), if it would draw it through the same one now: what
 /// [`crate::drawing_view::view_on_sheet`] works out by measuring every body the view shows.
-pub(crate) fn page_frame(s: &Session, d: &Drawing, id: u64, view: &ResolvedView) -> Option<ViewFrame> {
-    current_entry(s, d, id, &DrawnView::of(s, d, view.clone()))?.drawn.frame
+pub(crate) fn page_frame(s: &Session, d: &Drawing, id: u64, view: &ResolvedView) -> Option<(ViewFrame, Vec2)> {
+    let drawn = &current_entry(s, d, id, &DrawnView::of(s, d, view.clone()))?.drawn;
+    Some((drawn.frame?, drawn.middle))
 }
 
 /// View `id` of `d`'s box, lines and centre-mark strokes as [`view_shape_now`] reads them.
@@ -2152,6 +2154,8 @@ struct Drawn {
     unbroken: Option<Arc<Group>>,
     /// The frame its lines were drawn through, for its dimensions.
     frame: Option<ViewFrame>,
+    /// The middle of what it draws, on that frame's plane ([`crate::drawing_view::ViewOnSheet::middle`]).
+    middle: Vec2,
     /// What drew each item of `group`, for [`line_at`].
     owners: Option<Arc<Owners>>,
     /// What it says beside its lines ([`ViewState::why`]).
@@ -2558,6 +2562,7 @@ fn draw(
         plane_box: None,
         unbroken: None,
         frame: None,
+        middle: Vec2::ZERO,
         owners: None,
         why: why.clone(),
         tessellation_failure: tessellation_failure.clone(),
@@ -2598,8 +2603,8 @@ fn draw(
     let reference_hides_model = view.reference_hides_model.value;
     let (hidden, reference_hidden) = (view.visual_style.value.draws_hidden(), view.reference_style.value.draws_hidden());
     let request = LineRequest { shows: around, hidden, reference_hidden, reference_hides_model, tangent_edges, chord_mm };
-    let frame = match placement {
-        Ok((_, frame)) => frame,
+    let (middle, frame) = match placement {
+        Ok((placed, frame)) => (placed.extents.model.center(), frame),
         Err(e) => return none(Status::Failed(reason(e))),
     };
     // An overlay's lines are its visible ones, each from the session its position draws from.
@@ -2756,6 +2761,7 @@ fn draw(
                 plane_box: Some(around),
                 unbroken,
                 frame: Some(frame),
+                middle,
                 owners,
                 why: says,
                 tessellation_failure,
@@ -3099,6 +3105,7 @@ fn draw_flat(s: &Session, id: u64, view: &DrawnView, of: &FlatOf) -> Drawn {
         plane_box: None,
         unbroken: None,
         frame: None,
+        middle: Vec2::ZERO,
         owners: None,
         why: None,
         tessellation_failure: None,
@@ -3149,6 +3156,7 @@ fn draw_flat(s: &Session, id: u64, view: &DrawnView, of: &FlatOf) -> Drawn {
         plane_box: None,
         unbroken: None,
         frame: Some(frame),
+        middle: flat.model.center(),
         owners: None,
         why: None,
         tessellation_failure: None,

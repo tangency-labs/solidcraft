@@ -1588,13 +1588,13 @@ pub(crate) fn view_on_sheet(s: &Session, d: &Drawing, id: u64, points_at_model: 
         return Err(NOT_DRAWN);
     }
     // The page measured the view to draw it: measured again only if it would draw it otherwise now.
-    let through = match crate::drawing_scene::page_frame(s, d, id, &view) {
-        Some(frame) => frame,
+    let (through, middle) = match crate::drawing_scene::page_frame(s, d, id, &view) {
+        Some(drawn) => drawn,
         None => {
             #[cfg(test)]
             VIEWS_MEASURED.set(VIEWS_MEASURED.get() + 1);
             let on = on_sheet(s, d, id, cmd).ok().filter(|on| on.unmeasured.is_none()).ok_or(NOT_DRAWN)?;
-            view_frame(&view, &on.extents, Vec2::ZERO, cmd).map_err(|_| NOT_DRAWN)?
+            (view_frame(&view, &on.extents, Vec2::ZERO, cmd).map_err(|_| NOT_DRAWN)?, on.extents.model.center())
         }
     };
     let sheet = d.views.iter().find(|v| v.id == id).and_then(|v| d.sheets.iter().find(|sheet| sheet.id == v.sheet));
@@ -1602,7 +1602,7 @@ pub(crate) fn view_on_sheet(s: &Session, d: &Drawing, id: u64, points_at_model: 
         return Err(NOT_DRAWN);
     };
     let breaks = d.view(id).ok_or(NOT_DRAWN)?.break_map(view.scale.value).map_err(|_| NOT_DRAWN)?;
-    Ok(ViewOnSheet { frame: through, middle: on.extents.model.center(), centre, size, line_group: view.pens(), rotation: view.rotation, breaks })
+    Ok(ViewOnSheet { frame: through, middle, centre, size, line_group: view.pens(), rotation: view.rotation, breaks })
 }
 
 #[cfg(test)]
