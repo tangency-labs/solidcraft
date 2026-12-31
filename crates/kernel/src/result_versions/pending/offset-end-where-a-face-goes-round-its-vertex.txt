@@ -1,1 +1,0 @@
-offset: a chamfer or round that ends where one of its faces goes all the way round the vertex (a plate's inside edge at a post in its corner) is cut square there, so both inside edges build in one feature (tangency-labs/solidcore#3796)

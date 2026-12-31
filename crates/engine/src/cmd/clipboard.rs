@@ -584,7 +584,6 @@ fn held_planes(
     use solidcraft_sketch::{LinkSource, PlaneOf};
     let FeatureKind::Sketch { sketch, .. } = &f.kind else { return Default::default() };
     let state = s.model.state();
-    let built = state.sketch(f.id);
     // A further placement's body (`Block (Part:2)`) is in the placed model only.
     let world = std::cell::OnceCell::new();
     let placed = |name: &str| world.get_or_init(|| s.world_state().ok()).as_ref().and_then(|w| w.body(name));
@@ -624,10 +623,26 @@ fn held_planes(
         let shift = match translate.filter(|&t| !copied && t != Vec3::ZERO) {
             None => 0.0,
             Some(by) => {
-                // Where the plane is: as the original is built, else as it was when it was copied.
-                let live = built.and_then(|b| b.sketch.wire_constraints.iter().find(|x| x.id == c.id)).and_then(|x| x.kind.model_plane());
-                let at = live.filter(|p| *p == original && p.resolved.is_some()).unwrap_or(original);
-                let (_, normal) = PlaneOf::Model(Box::new(at.clone())).frame()?;
+                // Where the plane is now: it may have moved since the copy.
+                let mut at = original.clone();
+                let home = s.doc.component_transform(f.component);
+                let to_home = match &at.source {
+                    LinkSource::Face { body, at: point } => {
+                        let target = placed(renames.get(body).unwrap_or(body))?;
+                        let point = solidcraft_doc::apply_point(&home, *point);
+                        let (face, _) = solidcraft_doc::naming::face_on_body(target, at.face_name.as_ref()?, point)?;
+                        at.resolved = target.body.planar_face(face);
+                        solidcraft_doc::mat_inverse(&home)?
+                    }
+                    _ => {
+                        let values = s.doc.param_values().0;
+                        solidcraft_doc::project::resolve_model_plane(&s.design_document(), &values, &state, &mut at, Some(&(f.component, home)))
+                            .ok()?;
+                        solidcraft_doc::IDENTITY
+                    }
+                };
+                let (_, normal) = PlaneOf::Model(Box::new(at)).frame()?;
+                let normal = solidcraft_doc::apply_vector(&to_home, normal);
                 solidcraft_kernel::affine::distance_along([0.0; 3], solidcraft_doc::apply_vector(frame, normal).into(), by.into())
             }
         };

@@ -962,7 +962,7 @@ fn straight_over_mouths_of(
         let on_carried = |carried: &Body| straight_over_mouths_of(carried, blend(carried)?, picks, (contact, beside), blend, left);
         let traced = |carried: &Traced| carried.blended(&[*pick], &[e], on_carried);
         for c in &found {
-            if let Some(b) = carried_on_found(body, (&[*c], &rec, e), (contact.reach(), PastTurn::SameSection, beside), traced)?
+            if let Some(b) = carried_on_found(body, (&[*c], &rec, e), (contact.reach(), PastTurn::SameSection, beside, false), traced)?
                 && mouths_run_on(body, *pick, contact, &b)?.is_none()
             {
                 return Ok(Some(b));
@@ -1001,7 +1001,7 @@ fn mouths_run_on(body: &Body, pick: Vec3, contact: Reaches, made: &Body) -> Resu
         return Ok(None);
     }
     let rec = Faces::of(body)?;
-    let steps = CarryOn { body, faces: Some((&rec, e)), beside: None };
+    let steps = CarryOn { body, faces: Some((&rec, e)), beside: None, rolls: false };
     let mut whole = Vec::new();
     for c in found {
         if !solidcore_ops::CarryOnOps::raised(&steps, &c)?.short {
@@ -1038,11 +1038,12 @@ fn carried_on_round(
     let blend = |carried: &Traced| carried.blended(&[pick], &[e], &blend);
     // A face that ends before the round does, with a hole in it or beside it: the round as it is
     // without the hole, less the hole (solidcraft#39498).
+    let mut keep_found = found;
     if rolls {
         let lost = std::cell::Cell::new(None);
         let bosses = (beside != Beside::Unread).then_some(BossesBeside { edge: e, reach, lost: &lost });
-        let steps = CarryOn { body, faces: Some((&rec, e)), beside: bosses };
-        match solidcore_ops::blend_over_holes(&steps, &Traced::asked(body), &found, body.size(), &blend) {
+        let steps = CarryOn { body, faces: Some((&rec, e)), beside: bosses, rolls: true };
+        match solidcore_ops::blend_over_holes(&steps, &Traced::asked(body), &keep_found, body.size(), &blend) {
             Ok(solidcore_ops::OverHoles::Built(c)) => {
                 return Ok(Some(carried_over_body(c, body, e)));
             }
@@ -1050,19 +1051,34 @@ fn carried_on_round(
             Ok(solidcore_ops::OverHoles::No) => {}
             Err(f) => return Err(carried_on_failure(failed_step(f))),
         }
+        // Try faces that hold the round without cutting it off square into a flat ledge first (so
+        // carrying a split floor lets the round roll over a low wall), and fall back to
+        // `wholly_past_ledge` faces (e.g. a low rib on a split floor where the rolled round stops
+        // before the slot, or a curved/notched top #39163); `carry_on` rejects any straight-ledge
+        // face whose outline actually clips the built round (#41569).
+        let (mut no_ledge, mut past_ledge) = (Vec::with_capacity(keep_found.len()), Vec::new());
+        for c in keep_found {
+            if c.other.is_some() && c.turn.is_none() && c.other_turns.is_none() && solidcore_ops::CarryOnOps::raised(&steps, &c)?.wholly_past_ledge {
+                past_ledge.push(c);
+                continue;
+            }
+            no_ledge.push(c);
+        }
+        no_ledge.extend(past_ledge);
+        keep_found = no_ledge;
     }
     // A ball that needs the ends of both faces: the face to carry on is the one that leaves no ledge,
     // and with none the round is refused before anything is built (solidcraft#43591).
-    let found = if rolls {
-        solidcore_ops::carried_without_ledge(ops, order, e, reach, found)
+    let keep_found = if rolls {
+        solidcore_ops::carried_without_ledge(ops, order, e, reach, keep_found)
             .map_err(|err| crate::body::ops_failure("measuring the ends of the two faces", err))?
     } else {
-        found
+        keep_found
     };
-    if found.is_empty() {
+    if keep_found.is_empty() {
         return Ok(None);
     }
-    carried_on_found(body, (&found, &rec, e), (reach, past_turn, beside), blend)
+    carried_on_found(body, (&keep_found, &rec, e), (reach, past_turn, beside, rolls), blend)
 }
 
 thread_local! {
@@ -1234,13 +1250,13 @@ fn builds_without<T>(body: &Body, holes: &[solidcore_ops::OpenHole], blend: impl
 fn carried_on_found(
     body: &Body,
     (found, rec, e): (&[solidcore_ops::CarriedFace], &Faces, usize),
-    (reach, past_turn, beside): (f64, PastTurn, Beside),
+    (reach, past_turn, beside, rolls): (f64, PastTurn, Beside, bool),
     blend: impl Fn(&Traced) -> Result<Traced>,
 ) -> Result<Option<Body>> {
     let asked = Traced::asked(body);
     let lost = std::cell::Cell::new(None);
     let bosses = (beside != Beside::Unread).then_some(BossesBeside { edge: e, reach, lost: &lost });
-    let steps = CarryOn { body, faces: Some((rec, e)), beside: bosses };
+    let steps = CarryOn { body, faces: Some((rec, e)), beside: bosses, rolls };
     let refused = std::cell::RefCell::new(None);
     let keeping = std::cell::Cell::new(beside == Beside::Unread);
     // whether a face was passed over because the round on it would remove a boss or a hole
@@ -1325,7 +1341,7 @@ fn carried_on_loop(body: &Body, picks: &[Vec3], reach: f64, blend: impl Fn(&Body
     let (ops, order) = &*form;
     let Ok(Some(plan)) = solidcore_ops::carried_loop_ordered(ops, order, &picked, reach) else { return Ok(None) };
     let rec = Faces::of(body)?;
-    let steps = CarryOn { body, faces: Some((&rec, first)), beside: None };
+    let steps = CarryOn { body, faces: Some((&rec, first)), beside: None, rolls: false };
     let blend = |carried: &Traced| carried.blended(picks, &at, &blend);
     match solidcore_ops::carry_on_loop(&steps, &Traced::asked(body), &plan, body.size(), blend) {
         Ok(Some(b)) => Ok(Some(over_body_alone(b.body, b.from, body, &picked))),
@@ -1402,6 +1418,7 @@ struct CarryOn<'a> {
     body: &'a Body,
     faces: Option<(&'a Faces, usize)>,
     beside: Option<BossesBeside<'a>>,
+    rolls: bool,
 }
 
 /// The picked edge, how far its round reaches, and the first hole or boss the result lost.
@@ -1476,7 +1493,12 @@ impl solidcore_ops::CarryOnOps for CarryOn<'_> {
             None => Ok(solidcore_ops::Raised::default()),
         };
         match raised {
-            Ok(raised) => Ok(raised),
+            Ok(mut raised) => {
+                if !self.rolls {
+                    raised.straight_ledge_edge = false;
+                }
+                Ok(raised)
+            }
             Err(solidcore_ops::Error::Cancelled) => Err(crate::watch::cancelled_error("blend")),
             Err(e @ (solidcore_ops::Error::Reentered | solidcore_ops::Error::OutOfFuel { .. })) => {
                 Err(crate::body::ops_failure("taking the flat face's sheet", e))
@@ -1568,10 +1590,15 @@ impl solidcore_ops::CarryOnOps for CarryOn<'_> {
 
     fn carried_face_survives(&self, c: &solidcore_ops::CarriedFace, joined: &Traced, history: bool) -> Result<bool> {
         if history {
-            return Ok(joined
-                .body
-                .history()
-                .is_some_and(|h| h.faces.iter().any(|f| f.origins.contains(&crate::history::FaceOrigin::Face { operand: 0, face: c.face }))));
+            let Some(h) = joined.body.history() else { return Ok(false) };
+            if h.faces.iter().any(|f| f.origins.contains(&crate::history::FaceOrigin::Face { operand: 0, face: c.face })) {
+                return Ok(true);
+            }
+            let raised = solidcore_ops::CarryOnOps::raised(self, c)?;
+            return Ok(h
+                .faces
+                .iter()
+                .any(|f| raised.faces.iter().any(|&face| f.origins.contains(&crate::history::FaceOrigin::Face { operand: 0, face }))));
         }
         let what = "checking the carried face";
         let jform = joined.body.ops_body_result(what, || KernelError::Invalid("a mesh body has no faces".into()))?;
@@ -1637,7 +1664,7 @@ fn filled_past_rim_steps(body: &Body, picks: &[Vec3], reach: f64, blend: impl Fn
     let (ops, order) = &*form;
     let plan = solidcore_ops::fill_past_rim_ordered(ops, order, &picked, reach);
     let Ok(Some(plan)) = plan else { return Ok(None) };
-    let steps = CarryOn { body, faces: None, beside: None };
+    let steps = CarryOn { body, faces: None, beside: None, rolls: false };
     let blend = |carried: &Traced| carried.blended(picks, &picked, &blend);
     solidcore_ops::fill_past_rim(&steps, &Traced::asked(body), &plan, blend)
         .map(|joined| joined.map(|b| over_body_alone(b.body, b.from, body, &picked)))
