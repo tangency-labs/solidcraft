@@ -1650,6 +1650,41 @@ mod tests {
         }
     }
 
+    /// Two splines are one edge only where they are proved to be nowhere farther apart than the
+    /// tolerance: how far apart weights and knots put them counts, not how small the numbers are.
+    #[test]
+    fn splines_lie_along_each_other_only_where_proved() {
+        let model = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap().record().edges[0].clone();
+        let long = 90_000.0;
+        let edge = |scale: f64, knot: f64, weights: [f64; 4]| {
+            let points = [[0.0, 0.0], [0.3, 0.2], [0.7, 0.1], [1.0, 0.0]].map(|p| p.map(|x| x * scale));
+            let homogeneous = points.iter().zip(weights).map(|([x, y], w)| [x * w, y * w, 0.0, w]).collect();
+            let curve = b::Curve::RationalSpline { knots: vec![0.0, 0.0, 0.0, knot, 1.0, 1.0, 1.0], homogeneous };
+            b::Edge { curve, nurbs: None, interval: [0.0, 1.0], ..model.clone() }
+        };
+        let turned = |e: &b::Edge| {
+            let b::Curve::RationalSpline { knots, homogeneous } = &e.curve else { panic!("a rational spline") };
+            let (knots, homogeneous) = (knots.iter().rev().map(|k| 1.0 - k).collect(), homogeneous.iter().rev().copied().collect());
+            b::Edge { curve: b::Curve::RationalSpline { knots, homogeneous }, ..e.clone() }
+        };
+        let along = |scale: f64, p: &b::Edge, q: &b::Edge| {
+            let ends = [[0.0; 3], [scale, 0.0, 0.0]];
+            crate::closed_slits::along(p, q, (ends, ends), false, 1e-5)
+        };
+        let one = [1.0; 4];
+        // weights falling away along the curve: the last two hold its end, small as they are
+        let falling = [1.0, 0.5, 1e-13, 1e-13];
+        let p = edge(12.0, 0.5, falling);
+        assert_eq!(along(12.0, &p, &p), Some(true));
+        assert_eq!(along(12.0, &p, &edge(12.0, 0.5, falling.map(|w| 3.0 * w))), Some(true));
+        assert_eq!(along(12.0, &p, &turned(&p)), Some(false));
+        assert_eq!(along(12.0, &p, &edge(12.0, 0.5, [1.0, 0.5, 1e-13, 9e-13])), None);
+        // a knot off by 8e-10 moves the curve of 12 mm by 4.5e-9 mm and that of 90 m by 3.4e-5 mm, past
+        // the tolerance
+        assert_eq!(along(12.0, &edge(12.0, 0.5, one), &edge(12.0, 0.5 + 8e-10, one)), Some(true));
+        assert_eq!(along(long, &edge(long, 0.5, one), &edge(long, 0.5 + 8e-10, one)), None);
+    }
+
     /// A real slot is never closed, however narrow: held to its own width it has nothing to
     /// repair, and where its edges or the whole part are held more loosely than it is wide, only
     /// those tolerances change.

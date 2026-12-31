@@ -23,7 +23,6 @@
 
 use std::collections::BTreeMap;
 
-use cad_geom::vec_geom::Vec3Geom;
 use solidcore::heal::bad_gaps::{heal_bad_gaps, BadGapHealed, GapRefusal};
 use solidcore::heal::curve_cusps::{
     heal_curve_cusps as kernel_heal_curve_cusps, CurveCuspHealed, CuspRefusal,
@@ -36,16 +35,16 @@ pub use solidcore::heal::tolerance_defects::Most;
 use solidcore::heal::tolerance_defects::{
     heal_short_edges_and_slivers_within, tighten_alone, Healed, Refusal,
 };
+use solidcore::query::flush_contact::faces_turn_back;
 use solidcore::topology::brep::p3::{brep_copy_mapped, edit_brep};
 use solidcore::topology::Brep;
 use solidcore::EntityRef;
-use solidcore_record::brep::{Brep as Record, Loop};
-use solidcore_record::Vec3;
+use solidcore_record::brep::Brep as Record;
 
 use crate::body::{finish, Body, Expect};
 use crate::check::{CheckLevel, CheckReport};
 use crate::order::Order;
-use crate::session::run_on;
+use crate::session::{run_on, with_body};
 use crate::split::copies_of;
 use crate::{Error, Result};
 
@@ -493,46 +492,10 @@ fn tolerance_defects_healed(
     )
 }
 
-/// Whether two faces of `body` turn back on each other at an edge between them, their outward
-/// normals there opposite: the walls of a slot, or the sides of a fin, with no width left between
-/// them. A face whose normal is not known there is not counted.
+/// Whether two faces of `body` turn back on each other at an edge between them
+/// ([`faces_turn_back`]): the walls of a slot with no width left between them.
 fn walls_together(body: &Body) -> Result<bool> {
-    // (opposite to within a hundredth of a radian)
-    const OPPOSITE: f64 = -0.99995;
-    let (record, order) = body.to_record()?;
-    let mut faces = vec![Vec::new(); record.edges.len()];
-    for (f, face) in record.faces.iter().enumerate() {
-        for l in &face.loops {
-            let Loop::Edges { edges: uses } = l else {
-                continue;
-            };
-            for u in uses {
-                if let Some(at) = faces.get_mut(u.edge as usize) {
-                    at.push(f);
-                }
-            }
-        }
-    }
-    let normal = |e: usize, f: usize| match body.face_normal_at_edge(&order, e, f) {
-        Ok(n) => {
-            let [x, y, z] = n.value;
-            Ok(Some(Vec3::new(x, y, z)))
-        }
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
-        Err(_) => Ok(None),
-    };
-    for (e, at) in faces.iter().enumerate() {
-        let &[f, g] = at.as_slice() else { continue };
-        if f == g {
-            continue;
-        }
-        if let (Some(a), Some(b)) = (normal(e, f)?, normal(e, g)?) {
-            if a.dot(b) < OPPOSITE {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
+    with_body("walls_together", body, |k, b| faces_turn_back(k, b))
 }
 
 /// Which heal [`healed_by`] runs.

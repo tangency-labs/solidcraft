@@ -454,6 +454,33 @@ fn edge_pcurve_gap(b: &Brep, edge: usize, most: f64) -> Result<Option<f64>> {
     Ok(Some(largest))
 }
 
+/// Whether each trim of edge `edge` of `b`, lifted onto its face's surface, is proved within the
+/// zone of the edge's tolerance ([`zone_tolerance`]) of the edge's curve at every parameter
+/// ([`GapFace::holds`]). A use on a face whose trims the kernel builds itself from the edge
+/// ([`GapFace::new`] is `None`) has no trim of the record's to prove and is passed over.
+///
+/// # Errors
+/// [`Error::Argument`] for an edge, face or trim that is not in `b`; those of [`GapFace::new`] and
+/// [`GapFace::holds`].
+pub fn edge_trims_hold(b: &Brep, edge: usize) -> Result<bool> {
+    let e = b.edges.get(edge).ok_or(Error::Argument)?;
+    let zone = zone_tolerance(e.tolerance);
+    for u in &e.uses {
+        let f = b.faces.get(u.face as usize).ok_or(Error::Argument)?;
+        let Some(Loop::Edges { edges }) = f.loops.get(u.r#loop as usize) else {
+            return Err(Error::Argument);
+        };
+        let trim = edges.get(u.position as usize).ok_or(Error::Argument)?;
+        let Some(face) = GapFace::new(f.parameters(), f.domain)? else {
+            continue;
+        };
+        if !face.holds(e.parameters(), e.interval, &trim.pcurve, zone)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 impl Body {
     /// A proved upper bound on the distance from `curve` over `interval` to the surface of record
     /// face `face` ([`solidcore::query::curve_surface_gap::curve_closed_face_gap_bound`]: a piece

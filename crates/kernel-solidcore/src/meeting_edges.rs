@@ -23,7 +23,10 @@ use crate::{CheckFailure, HealFailure, KernelError, Result};
 
 /// Samples in each span of a curve, enough to see a cusp or a stop between its knots.
 const SPAN_SAMPLES: usize = 16;
-/// The most samples along an edge: a longer spline is sampled more coarsely.
+/// The fewest samples in each span: with fewer, a turn back inside a span falls between them.
+const LEAST_SPAN_SAMPLES: usize = 4;
+/// About the most samples along an edge: a spline of more spans is sampled more coarsely, though
+/// never with fewer than [`LEAST_SPAN_SAMPLES`] in a span.
 const MAX_SAMPLES: usize = 4096;
 /// A curve slower than this share of its mean speed has stopped.
 const STOPPED: f64 = 1e-4;
@@ -43,7 +46,7 @@ struct Rebuilt {
     interval: [f64; 2],
     /// The tolerance the new curve is made to.
     tolerance: f64,
-    /// The farthest the old curve was from the new one.
+    /// The farthest the old curve was from the new one, at the places it was sampled at.
     moved: f64,
     /// The length of the old curve.
     length: f64,
@@ -128,7 +131,8 @@ fn with_edges(body: &Body, rebuilt: &[&Rebuilt], own: Option<&CheckFailure>) -> 
     }))
 }
 
-/// `r` with the curves `rebuilt` on their edges, and their trims made anew on the faces they bound.
+/// `r` with the curves `rebuilt` on their edges, and their trims made anew on the faces they bound,
+/// each proved to run along its edge all the way to within the edge's own tolerance.
 fn replaced(r: &Brep, rebuilt: &[&Rebuilt]) -> std::result::Result<Brep, String> {
     let mut out = r.clone();
     let mut fresh = vec![false; r.edges.len()];
@@ -158,6 +162,14 @@ fn replaced(r: &Brep, rebuilt: &[&Rebuilt]) -> std::result::Result<Brep, String>
         let loops = loops.map(Iterator::collect).collect();
         let face = with_loops(&out, f, loops)?;
         *out.faces.get_mut(f).ok_or("no such face")? = face;
+    }
+    // The curve was placed by samples; that it and its trims are one all along is proved.
+    for new in rebuilt {
+        match solidcore_ops::curve_gap::edge_trims_hold(&out, new.edge) {
+            Ok(true) => {}
+            Ok(false) => return Err("its new curve is not proved to lie on its faces all along".into()),
+            Err(e) => return Err(format!("whether its new curve lies on its faces could not be worked out: {e}")),
+        }
     }
     tightened(&mut out, &corners)?;
     Ok(out)
@@ -276,7 +288,7 @@ fn sampled(knots: &[f64], [t0, t1]: [f64; 2]) -> Vec<f64> {
     stops.insert(0, t0);
     stops.push(t1);
     stops.dedup();
-    let each = (MAX_SAMPLES / stops.len()).clamp(1, SPAN_SAMPLES);
+    let each = (MAX_SAMPLES / stops.len()).clamp(LEAST_SPAN_SAMPLES, SPAN_SAMPLES);
     let mut out = vec![t0];
     for pair in stops.windows(2) {
         if let [a, b] = *pair {

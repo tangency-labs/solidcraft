@@ -147,7 +147,7 @@ fn reach(e: &b::Edge) -> f64 {
 /// Whether edges `p` and `q`, whose ends are the same places, run the same way (`true`) or
 /// against each other (`false`), when all of one lies within `tol` of the other. `None` when that
 /// is not proved: they are then two edges.
-fn along(p: &b::Edge, q: &b::Edge, ends: ([[f64; 3]; 2], [[f64; 3]; 2]), closed: bool, tol: f64) -> Option<bool> {
+pub(crate) fn along(p: &b::Edge, q: &b::Edge, ends: ([[f64; 3]; 2], [[f64; 3]; 2]), closed: bool, tol: f64) -> Option<bool> {
     let ([p0, p1], [q0, q1]) = ends;
     let straight = |same: bool| {
         let (a, z) = if same { (q0, q1) } else { (q1, q0) };
@@ -171,24 +171,71 @@ fn along(p: &b::Edge, q: &b::Edge, ends: ([[f64; 3]; 2], [[f64; 3]; 2]), closed:
             (straight(same) && distance(mid(p)?, mid(q)?) <= 4.0 * tol.max(1e-9) + 1e-3 * r).then_some(same)
         }
         _ => {
-            let (kp, cp) = net(p)?;
-            let (kq, cq) = net(q)?;
-            [true, false].into_iter().find(|&same| {
-                let (kq, cq): (Vec<f64>, Vec<[f64; 4]>) =
-                    if same { (kq.clone(), cq.clone()) } else { (kq.iter().rev().map(|k| 1.0 - k).collect(), cq.iter().rev().copied().collect()) };
-                kp.len() == kq.len()
-                    && cp.len() == cq.len()
-                    && kp.iter().zip(&kq).all(|(a, b)| (a - b).abs() <= 1e-9)
-                    && cp.iter().zip(&cq).all(|(a, b)| (a[3] - b[3]).abs() <= 1e-12 && distance([a[0], a[1], a[2]], [b[0], b[1], b[2]]) <= tol)
-            })
+            let (p, q) = (net(p)?, net(q)?);
+            [true, false].into_iter().find(|&same| if same { apart_at_most(&p, &q) <= tol } else { apart_at_most(&p, &turned(&q)) <= tol })
         }
     }
 }
 
+/// A spline run the other way.
+fn turned((knots, points): &Net) -> Net {
+    (knots.iter().rev().map(|k| 1.0 - k).collect(), points.iter().rev().copied().collect())
+}
+
+/// A bound on how far apart two splines are at any one parameter, infinite where they have not as
+/// many knots and points. One becomes the other in three steps:
+/// - Its knots move. A curve moves with one knot by no more than the longest leg between two
+///   control points next to each other over the knots that leg spans, times how far the knot moves.
+///   A rational curve is taken with its weights as a fourth coordinate.
+/// - Its weights change. With each by a share of at most `s` (beside one share common to all, which
+///   changes nothing), the points' shares in the curve change by `2 s / (1 - s)` in all, each over
+///   no more than the net's reach.
+/// - Its points move: the curve by no more than the farthest of them.
+fn apart_at_most((kp, cp): &Net, (kq, cq): &Net) -> f64 {
+    let (Some(first), Some(other)) = (cp.first(), cq.first()) else { return f64::INFINITY };
+    if kp.len() != kq.len() || cp.len() != cq.len() || cp.iter().chain(cq).any(|c| !(c[3] > 0.0)) {
+        return f64::INFINITY;
+    }
+    let at = |c: &[f64; 4]| [c[0], c[1], c[2]];
+    let reach = cp.iter().map(|c| distance(at(c), at(first))).fold(0.0, f64::max);
+    let mut apart = cp.iter().zip(cq).map(|(a, b)| distance(at(a), at(b))).fold(0.0, f64::max);
+
+    let share = cp.iter().zip(cq).map(|(a, b)| ((b[3] / a[3]) / (other[3] / first[3]) - 1.0).abs()).fold(0.0, f64::max);
+    if share > 0.0 {
+        apart += if share < 1.0 { 2.0 * share / (1.0 - share) * reach } else { f64::INFINITY };
+    }
+
+    let moved: f64 = kp.iter().zip(kq).map(|(a, b)| (a - b).abs()).sum();
+    if moved > 0.0 {
+        let Some(degree) = kp.len().checked_sub(cp.len() + 1) else { return f64::INFINITY };
+        let least = cp.iter().map(|c| c[3]).fold(f64::INFINITY, f64::min);
+        // each leg over the narrower of what it spans before and after
+        let steepest = cp.windows(2).enumerate().map(|(i, w)| {
+            let [a, b] = w else { return 0.0 };
+            let span = |k: &[f64]| Some(k.get(i + 1 + degree)? - k.get(i + 1)?);
+            let (Some(before), Some(after)) = (span(kp), span(kq)) else { return f64::INFINITY };
+            let lifted = |c: &[f64; 4]| sub(at(c), at(first)).map(|x| c[3] * x);
+            let leg = (distance(lifted(a), lifted(b)) + reach * (a[3] - b[3]).abs()) / least;
+            let narrow = before.min(after);
+            if leg == 0.0 {
+                0.0
+            } else if narrow > 0.0 {
+                leg / narrow
+            } else {
+                f64::INFINITY
+            }
+        });
+        apart += moved * steepest.fold(0.0, f64::max);
+    }
+    if apart.is_nan() { f64::INFINITY } else { apart }
+}
+
+/// A spline's knots on 0..1 and its control points with their weights.
+type Net = (Vec<f64>, Vec<[f64; 4]>);
+
 /// A spline edge's knots on 0..1 and its control points with their weights, when the edge is all
-/// of the spline: two with the same knots and weights are nowhere farther apart than their
-/// control points are.
-fn net(e: &b::Edge) -> Option<(Vec<f64>, Vec<[f64; 4]>)> {
+/// of the spline.
+fn net(e: &b::Edge) -> Option<Net> {
     let (knots, points): (&[f64], Vec<[f64; 4]>) = match e.parameters() {
         b::Curve::Spline { knots, points } => (knots, points.iter().map(|p| [p[0], p[1], p[2], 1.0]).collect()),
         b::Curve::RationalSpline { knots, homogeneous } => {
