@@ -200,6 +200,11 @@ impl SheetDistances {
         self.to.get(&face).copied().unwrap_or(self.side)
     }
 
+    /// Whether two faces have different distances.
+    pub(super) fn differ(&self) -> bool {
+        self.to.values().any(|d| *d != self.side)
+    }
+
     /// The one-sided thicken of each face from `0` to its distance.
     pub fn spec(&self) -> OffsetSpec {
         OffsetSpec::ThickenEach {

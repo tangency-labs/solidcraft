@@ -710,6 +710,65 @@ mod tests {
         assert!((m.bbox.min.y + 4.0 * s).abs() < 1e-6, "{:?}", m.bbox);
     }
 
+    /// With a distance per face (#34044), an offset can come through a neighbour's shorter one and out
+    /// past it: a round of radius 10 about the origin from 40° the long way round to 135°, 265° in all,
+    /// and a line from there to x = 40 at y = 10 sin 45° = 7.071, 10 deep. The round by 8 and the line by 1,
+    /// outward and up, meet at x = -16.089, where their edge goes, and again at x = 16.089, short of
+    /// the round's end at (13.79, 11.57). Between, the round runs into what the line sweeps at 23.1°, the
+    /// line into what the round sweeps at x = 9.62: only the two ends past the second meeting, 4.20 and
+    /// 23.91 long, were kept, with nothing said. Which part is the offset is not decided, so the two move
+    /// apart: 18 (265° in radians) + 40 + 7.071 long. The same mirrored, and drawn the other way.
+    ///
+    /// The round by 0.5 stays under the line: the two are joined at x = -√(10.5² - 8.071²) = -6.716.
+    #[test]
+    fn a_far_moved_face_that_comes_through_its_neighbours_offset_is_not_cut_to_its_ends() {
+        use solidcore_record::{Seg2, Vec2};
+        let h = 10.0 * std::f64::consts::FRAC_1_SQRT_2;
+        let round =
+            |from: f64, turn: f64| Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: from.to_radians(), sweep: turn.to_radians() };
+        let line = |a: f64, b: f64| Seg2::Line { a: Vec2::new(a, h), b: Vec2::new(b, h) };
+        for (what, chain, end, sign) in [
+            ("as drawn", vec![round(40.0, -265.0), line(-h, 40.0)], 1.0, -1.0),
+            ("mirrored", vec![line(-40.0, h), round(45.0, -265.0)], -1.0, -1.0),
+            ("the other way", vec![line(40.0, -h), round(135.0, 265.0)], 1.0, 1.0),
+        ] {
+            let sheet = wall_of(chain);
+            let faces = [face_at(&sheet, Vec3::new(0.0, -10.0, 5.0)), face_at(&sheet, Vec3::new(20.0 * end, h, 5.0))];
+            let by = |of_round: f64| offset_surface_each(&sheet, &faces, &[sign * of_round, sign], 0.01, OffsetCorners::Extended).unwrap();
+            let (out, notes) = by(8.0);
+            let [note] = notes.as_slice() else { panic!("{what}: {notes:?}") };
+            assert!(note.to_string().contains("runs through another face's offset and out past that face"), "{what}: {note}");
+            let want = 10.0 * (18.0 * 265f64.to_radians() + 40.0 + h);
+            let got = measure(&out).unwrap().area;
+            assert!(rel(got, want) < 1e-9 && out.face_count() == 2, "{what}: {got} against {want}");
+
+            let (out, notes) = by(0.5);
+            assert!(notes.is_empty(), "{what}: {notes:?}");
+            let x = f64::sqrt(10.5 * 10.5 - (h + 1.0) * (h + 1.0));
+            // the round ends where it meets the line, at atan2(h + 1, -x)
+            let turn = 2.0 * std::f64::consts::PI + 40f64.to_radians() - (h + 1.0).det_atan2(-x);
+            let want = 10.0 * (10.5 * turn + 40.0 + x);
+            let got = measure(&out).unwrap().area;
+            assert!(rel(got, want) < 1e-9 && out.face_count() == 2 && out.shell_count() == 1, "{what}: {got} against {want}");
+        }
+    }
+
+    /// The vase of `a_sheet_that_falls_in_two_at_its_waist_keeps_both` with one wall by 8.5 and the rest by 9
+    /// (#34044): the corners at the waist, images of edges the walls share, come out past the walls opposite.
+    /// At one distance they are past them; at two that isn't told from the case above, so the five faces
+    /// move apart, 40 + 4 L long in all, and the note says why.
+    #[test]
+    fn a_shared_edge_past_a_crossing_is_not_left_out_where_the_distances_differ() {
+        let vase = extruded(&[vec![(20.0, 60.0), (3.0, 30.0), (20.0, 0.0), (-20.0, 0.0), (-3.0, 30.0), (-20.0, 60.0)]]);
+        let faces = [(11.5, 45.0), (11.5, 15.0), (0.0, 0.0), (-11.5, 15.0), (-11.5, 45.0)].map(|(x, y)| face_at(&vase, Vec3::new(x, y, 20.0)));
+        let (out, notes) = offset_surface_each(&vase, &faces, &[8.5, 9.0, 9.0, 9.0, 9.0], 0.01, OffsetCorners::Extended).unwrap();
+        let [note] = notes.as_slice() else { panic!("{notes:?}") };
+        assert!(note.to_string().contains("runs through another face's offset and out past that face"), "{note}");
+        let want = 40.0 * (40.0 + 4.0 * f64::sqrt(17.0 * 17.0 + 30.0 * 30.0));
+        let got = measure(&out).unwrap().area;
+        assert!(rel(got, want) < 1e-9 && out.face_count() == 5, "{got} against {want}");
+    }
+
     /// Curved and closed (#40106): an outline of two rounds of radius 10 and, between them, two
     /// arcs of radius 15 bowed in, all tangent, 4 across at the waist, so the centres are 17 off
     /// the long axis and √(25² - 17²) off the short. Moved in by 3 the waist's arcs have radius 18

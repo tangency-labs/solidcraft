@@ -34,6 +34,14 @@
 //! wall that crosses a less deep one and goes round it), what belongs to `O` is not decided, and
 //! the faces are not joined.
 //!
+//! At one distance a point of an offset inside what another face sweeps is nearer to that face
+//! than the distance, so past such a border it is past that face. A longer distance reaches into
+//! a neighbour's shorter sweep, and through it, without being past it, so where the distances
+//! differ (tangency-labs/solidcraft#34044) the border alone does not say which side of it is `O`.
+//! The image of an edge two of the faces share does: `O` is joined there. A rest is left out then
+//! only where it holds no such image and each of its faces keeps a piece that does; else the
+//! faces are not joined.
+//!
 //! **Not joined.** Where Stage S2 cannot build or certify `Σ` closed (a gap its closedness
 //! check finds, or a step of its own failing as the kernel's fault), or S3, S4 or the
 //! extraction fail as the kernel's fault, the faces are not joined:
@@ -856,18 +864,47 @@ fn d_side_pieces(
 /// no other offset, and that [`loose_pieces`] cannot leave out.
 const RUNS_PAST: &str = "a face's offset runs on past the end of one it meets";
 
+/// The pairs of sheets of `raw` that share an edge of it, each both ways round: two `d`-side
+/// sheets share the image of an edge their faces share.
+///
+/// # Errors
+///
+/// A cancellation (polled per sheet).
+fn sheets_sharing_an_edge(
+    k: &Kernel,
+    raw: &RawOffsetSurface,
+) -> Result<BTreeSet<(SheetId, SheetId)>> {
+    let mut by_edge: BTreeMap<MitreEdgeId, BTreeSet<SheetId>> = BTreeMap::new();
+    for sheet in &raw.sheets {
+        k.check_cancelled(OP)?;
+        for oe in sheet.loops.iter().flat_map(|l| &l.edges) {
+            by_edge.entry(oe.edge).or_default().insert(sheet.id);
+        }
+    }
+    let mut pairs = BTreeSet::new();
+    for sheets in by_edge.values() {
+        for &a in sheets {
+            pairs.extend(sheets.iter().filter(|&&b| b != a).map(|&b| (a, b)));
+        }
+    }
+    Ok(pairs)
+}
+
 /// The pieces of `kept` past a crossing (module docs, "What lies past a crossing"): those joined,
 /// across the edges the kept pieces share, to a border where a piece's sheet runs on into the
 /// material and no other kept piece ends, when each of their source faces also keeps a piece
-/// joined to no such border.
+/// joined to no such border. Where the `distances` differ, the piece kept must hold the image of
+/// an edge its face shares, and those left out none.
 ///
 /// # Errors
 ///
 /// [`OffsetFailure::SheetNotJoined`] naming the first face (in `kept`'s order) that has such a
-/// piece and no other; a cancellation (polled per edge); kernel topology errors.
+/// piece and none it may keep for it; a cancellation (polled per edge); kernel topology errors.
 fn loose_pieces(
     k: &Kernel,
+    raw: &RawOffsetSurface,
     arrangement: &Arrangement,
+    distances: &SheetDistances,
     kept: &BTreeMap<FaceId, KeptPiece>,
 ) -> Result<BTreeSet<FaceId>> {
     let pieces: BTreeMap<FaceId, usize> = arrangement
@@ -880,6 +917,18 @@ fn loose_pieces(
         let piece = pieces.get(&f).and_then(|&i| arrangement.pieces.get(i));
         piece.is_some_and(|p| p.sheet_winding(sheet) == 1)
     };
+    let own_runs_on = |f: FaceId, on: &[FaceId]| {
+        let own = kept.get(&f);
+        own.is_some_and(|own| on.iter().any(|&o| o != f && covers(o, own.sheet)))
+    };
+    let differ = distances.differ();
+    let shared = if differ {
+        sheets_sharing_an_edge(k, raw)?
+    } else {
+        BTreeSet::new()
+    };
+    // the pieces with the image of a shared edge on them: two sheets that share it end there
+    let mut at_shared: BTreeSet<FaceId> = BTreeSet::new();
     let mut loose: BTreeSet<FaceId> = BTreeSet::new();
     let mut beside: BTreeMap<FaceId, BTreeSet<FaceId>> = BTreeMap::new();
     for e in bp1::edges(&arrangement.complex, None)? {
@@ -892,14 +941,20 @@ fn loose_pieces(
             .collect();
         for &f in ends.iter().filter(|_| ends.len() > 1) {
             beside.entry(f).or_default().extend(ends.iter().copied());
+            let image = |o: FaceId| {
+                let sheets = kept.get(&f).zip(kept.get(&o));
+                sheets.is_some_and(|(a, b)| shared.contains(&(a.sheet, b.sheet)))
+                    && !own_runs_on(f, &on)
+                    && !own_runs_on(o, &on)
+            };
+            if differ && ends.iter().any(|&o| image(o)) {
+                at_shared.insert(f);
+            }
         }
         let (Some(&f), 1) = (ends.first(), ends.len()) else {
             continue;
         };
-        let runs_on = kept
-            .get(&f)
-            .is_some_and(|own| on.iter().any(|&o| o != f && covers(o, own.sheet)));
-        if runs_on {
+        if own_runs_on(f, &on) {
             loose.insert(f);
         }
     }
@@ -914,11 +969,14 @@ fn loose_pieces(
     }
     let stays: BTreeSet<FaceId> = kept
         .iter()
-        .filter(|(f, _)| !loose.contains(f))
+        .filter(|(f, _)| !loose.contains(f) && (!differ || at_shared.contains(f)))
         .map(|(_, p)| p.source)
         .collect();
-    let mut sources = loose.iter().filter_map(|f| kept.get(f)).map(|p| p.source);
-    if let Some(face) = sources.find(|f| !stays.contains(f)) {
+    let undecided = loose.iter().find_map(|f| {
+        let source = kept.get(f)?.source;
+        (at_shared.contains(f) || !stays.contains(&source)).then_some(source)
+    });
+    if let Some(face) = undecided {
         return Err(failed(OffsetFailure::SheetNotJoined {
             defect: RUNS_PAST,
             stage: EXTRACTION,
@@ -979,7 +1037,7 @@ pub fn extract_sheet(
     }
 
     // Every face still keeps a piece: a face's pieces are left out only beside one that stays.
-    let loose = loose_pieces(k, arrangement, &kept)?;
+    let loose = loose_pieces(k, raw, arrangement, distances, &kept)?;
     kept.retain(|f, _| !loose.contains(f));
 
     let (mut brep, copy_map) = extract_material_mapped(k, arrangement, labelled)?;
