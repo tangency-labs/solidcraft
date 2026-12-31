@@ -18,7 +18,7 @@
     "ui.drawing_select_other.centre_circle": "Erdiko zirkulua",
     "ui.drawing_select_other.symbol": "Ikurra",
     "ui.drawing_settings.layer_centre": "Erdiko lerroak",
-    "ui.drawing_settings.layer_dimension": "Kotak eta oharrak",
+    "ui.drawing_settings.layer_dimensions": "Kotak",
     "ui.drawing_settings.layer_hatching": "Itzaldura",
     "ui.drawing_settings.layer_hidden": "Ertz ezkutuak",
     "ui.drawing_settings.layer_section_line": "Sekzio-lerroak",
@@ -27,7 +27,6 @@
     "ui.drawing_settings.layer_tangent": "Ertz ukitzaileak",
     "ui.drawing_settings.layer_visible": "Ertz ikusgaiak",
     "ui.drawing_settings.line_weight_hint": "{width} (lerro-taldea)",
-    "ui.drawing_settings.line_weights": "Lerro-lodierak",
     "ui.drawing_settings.line_weights_help": "Lerro mota bakoitzerako zabalera bat, mm-tan edo hazbetetan (0.014 in), orrian eta esportazio guztietan marraztua. Utzi bat hutsik lerro-taldearena erabiltzeko. Ebakiaren ingeruneak beren zabalera propioarekin soilik marrazten dira. Txantiloi batek mantentzen ditu.",
     "ui.end_plate.flip": "Biratu 180°"
   }

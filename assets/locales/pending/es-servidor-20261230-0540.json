@@ -16,7 +16,7 @@
     "ui.drawing_select_other.centre_circle": "Círculo central",
     "ui.drawing_select_other.symbol": "Símbolo",
     "ui.drawing_settings.layer_centre": "Líneas de centro",
-    "ui.drawing_settings.layer_dimension": "Cotas y notas",
+    "ui.drawing_settings.layer_dimensions": "Cotas",
     "ui.drawing_settings.layer_hatching": "Sombreado de corte",
     "ui.drawing_settings.layer_hidden": "Aristas ocultas",
     "ui.drawing_settings.layer_section_line": "Líneas de sección",
@@ -25,7 +25,6 @@
     "ui.drawing_settings.layer_tangent": "Aristas tangentes",
     "ui.drawing_settings.layer_visible": "Aristas visibles",
     "ui.drawing_settings.line_weight_hint": "{width} (grupo de línea)",
-    "ui.drawing_settings.line_weights": "Grosores de línea",
     "ui.drawing_settings.line_weights_help": "Un grosor para cada tipo de línea, en mm o pulgadas (0.014 in), dibujado en la hoja y en toda exportación. Deja uno vacío para usar el del grupo de línea. Los contornos de corte solo se dibujan con un grosor propio. Una plantilla los conserva.",
     "ui.end_plate.flip": "Girar 180°"
   }
