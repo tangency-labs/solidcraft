@@ -2815,8 +2815,8 @@ impl OffsetExecutive {
                     marked.insert(input_edgeuse_mate(original, across, OP_EXTENDED)?);
                 }
             }
-            // On an inset shell with selected open faces (`shell_faces`), a tangent
-            // edge between an open shell face (offset 0) and a kept face (offset inward
+            // On a shell with selected open faces (`shell_faces`), a tangent
+            // edge between an open shell face (offset 0) and a kept face (offset
             // by `d`) becomes a `d`-wide step rather than a tangent intersection. Skip
             // those pairs in the convex-tangent extension pass and defer them until
             // after non-shell-tangent mapped edges run so adjacent wall mitres settle
@@ -2827,7 +2827,6 @@ impl OffsetExecutive {
             // the edge is mated with the others.
             let shell_faces_list = self.shell_faces().to_vec();
             let tan_tol = self.tangency_tol_degrees();
-            let is_inset = self.inset();
             let crossing: BTreeSet<EdgeuseId> = mapped
                 .iter()
                 .copied()
@@ -2835,7 +2834,7 @@ impl OffsetExecutive {
                 .collect();
             let is_shell_tangent =
                 |k: &Kernel, orig: &mut Brep, eu: EdgeuseId, rad: EdgeuseId| -> Result<bool> {
-                    if !is_inset || shell_faces_list.is_empty() {
+                    if shell_faces_list.is_empty() {
                         return Ok(false);
                     }
                     if crossing.contains(&eu) || crossing.contains(&rad) {

@@ -6,6 +6,7 @@
 //! The picture also carries the model's footprint, for the shadow the app draws on its grid: the
 //! model dropped onto its lowest level, as a small grey mask in a private PNG chunk. Other
 //! readers skip the chunk, and a picture without one simply casts no shadow.
+mod coarse;
 use crate::Session;
 use cad_values::Vec3;
 use solidcraft_geom::{Mesh, Vec3Geom};
@@ -72,6 +73,69 @@ pub fn try_render(s: &Session) -> Result<Option<Picture>, DrawFailed> {
     let Some((scene, camera)) = scene(s, SIZE, None) else { return Ok(None) };
     let shadow = solidcraft_viewport::footprint(&scene, &camera, FOOTPRINT);
     Ok(draw(scene, &camera, SIZE)?.map(|rgba| Picture { rgba, shadow }))
+}
+
+/// Generate a library picture at one detail level. Decide before creating the scene or
+/// rasterizing anything. A cold assembly too large to place for a thumbnail is reduced
+/// directly from its definitions instead.
+pub fn library_picture(s: &Session, placed: usize, fits: impl FnOnce(&Scene, &Camera) -> bool) -> Option<Picture> {
+    if !s.pending_moves.is_empty() || !s.drag_moves().is_empty() {
+        return None;
+    }
+    let world = match s.cached_world_state() {
+        // With the world already available, count only visible bodies as the full renderer does.
+        Some(world) => world,
+        None if placed > MAX_BODIES || s.doc.occurrences.len() > MAX_UNPLACED => return coarse::library_picture(s, fits),
+        None => s.world_state().ok()?,
+    };
+    if over_budget(s, &world, MAX_TRIANGLES) { coarse::library_picture(s, fits) } else { render(s) }
+}
+
+fn over_budget(s: &Session, world: &solidcraft_doc::ModelState, limit: usize) -> bool {
+    let mut bodies = 0;
+    let mut triangles = 0usize;
+    let mut cold = Vec::new();
+    let mut faces = 0usize;
+    for body in &world.bodies {
+        if !s.body_visible(&body.name) {
+            continue;
+        }
+        bodies += 1;
+        if bodies > MAX_BODIES {
+            return true;
+        }
+        if s.display_opacity(&body.name) <= 0.0 {
+            continue;
+        }
+        let count = body
+            .reference_body()
+            .triangle_mesh()
+            .map(|(_, triangles)| triangles.len())
+            .or_else(|| body.mesh_in_place_made().then(|| body.mesh_in_place().0.triangle_count()));
+        if let Some(count) = count {
+            triangles = triangles.saturating_add(count);
+            if triangles > limit {
+                return true;
+            }
+        } else {
+            // Avoid building full edit meshes for detailed, unmeshed STEP parts.
+            faces = faces.saturating_add(body.body.face_count());
+            if faces > 8192 {
+                return true;
+            }
+            cold.push(body);
+        }
+    }
+    // Only materialize an unknown mesh if the available counts didn't decide the route.
+    // The ordinary scene reuses these meshes. Never build a transformed copy to count it.
+    let began = Instant::now();
+    for body in cold {
+        triangles = triangles.saturating_add(body.mesh_in_place().0.triangle_count());
+        if triangles > limit || began.elapsed() > MESHING {
+            return true;
+        }
+    }
+    false
 }
 
 /// The same picture of `meshes` that are not a session's: a file previewed while it loads, from
@@ -361,6 +425,34 @@ mod tests {
             }
         }
         b
+    }
+
+    #[test]
+    fn library_checks_known_triangles_before_rendering() {
+        let s = boxed(20, 10, 5);
+        let world = s.world_state().unwrap();
+        let body = &world.bodies[0];
+        assert!(body.cached_mesh().is_none());
+        assert!(over_budget(&s, &world, 0), "unknown counts are included before choosing the renderer");
+        let count = body.cached_mesh().unwrap().triangles.len();
+        assert!(over_budget(&s, &world, count - 1));
+        assert!(!over_budget(&s, &world, count));
+    }
+
+    #[test]
+    fn simplified_library_picture_only_draws_shown_bodies() {
+        let mut s = boxed(20, 10, 5);
+        s.execute("solid.box", &json!({"length":100,"width":100,"height":100,"body_name":"Hidden"})).unwrap();
+        s.execute("browser.visibility", &json!({"items":["Hidden"],"visible":false})).unwrap();
+        let mut checked = false;
+        coarse::library_picture(&s, |scene, _| {
+            assert_eq!(scene.meshes.len(), 1);
+            assert_eq!(scene.meshes[0].mesh.triangles.len(), 12);
+            checked = true;
+            false
+        });
+        assert!(checked);
+        assert!(library_picture(&Session::default(), 0, |_, _| true).is_none());
     }
 
     /// (#36829 review) A renderer that gives an error, or panics, is told from a picture with nothing in it: only
