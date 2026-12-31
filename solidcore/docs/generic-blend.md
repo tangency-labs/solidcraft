@@ -1592,6 +1592,15 @@ the crease's turn. Where the flat meets the plane of the face beyond before the 
 near a straight angle), it is built as before. Test: `blend_room.rs`
 `an_added_chamfer_wider_than_a_short_side_keeps_its_flat_past_a_slight_crease`.
 
+A chamfer longer than a short round face beside its edge keeps its flat by the same rule, on an
+outside and an inside edge, where that face runs smoothly into a cylinder or a plane. Each foot is
+where it was asked for, on its own face carried on, and the flat runs on to the face beyond
+(`fillet_tangent_rollover::flat_past_round_sides`). From a certain size on, the foot on the other
+face lies past the centre of the short face, and no offsets from the two faces hold the chamfer; the
+offsets of a straight section, which it is sized by there, are never rolled onto the face beyond. Where
+the flat isn't proved to end on that face, such a chamfer is refused as too large. Tests:
+`tangent_rollover.rs` `round_consumes_small_arc`.
+
 A round on the two parallel concave edges of a flat strip between flat faces (the floor of a V
 groove), so large that the ball touching both sides clears the strip, uses the strip up: it is
 the round of the part with the strip taken out and the sides extended to meet behind it, where

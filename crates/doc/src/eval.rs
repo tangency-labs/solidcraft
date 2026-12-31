@@ -1710,10 +1710,11 @@ fn fillet_as_fitted(
             Err(kernel::KernelError::TooLarge(without_unusable_fit(&why, r)))
         }
         Err(kernel::KernelError::TooLarge(why)) if fit == crate::FilletFit::Reduce => {
-            match kernel::fillet_max_each_removing(body, edges, r, turn, kernel::named_fit(&why))? {
+            match kernel::fillet_max_each_removing(body, edges, r, turn, kernel::named_fit(&why)) {
                 // Built at the radius asked for after all (the groups apart): nothing reduced.
-                Some((used, b, gone)) => Ok((b, used.iter().any(|u| *u < r).then_some(used), gone)),
-                None => Err(kernel::KernelError::TooLarge(why)),
+                Ok(Some((used, b, gone))) => Ok((b, used.iter().any(|u| *u < r).then_some(used), gone)),
+                Ok(None) => Err(kernel::KernelError::TooLarge(why)),
+                Err(e) => Err(e),
             }
         }
         // A round can fail for its size without being refused as too large (it would swallow a boss
@@ -1926,7 +1927,9 @@ fn with_largest_fit(
             kernel::KernelError::TooLarge(kernel::with_fit_note(&why, size, largest))
         }
         Ok(kernel::FitSearch { found: Some((largest, _)), .. }) => {
-            kernel::KernelError::TooLarge(format!("{why}; {}", kernel::largest_fit_note(size, largest)))
+            let note =
+                if size == "distance" { kernel::api::fit::chamfer_distance_note(&why, largest) } else { kernel::largest_fit_note(size, largest) };
+            kernel::KernelError::TooLarge(format!("{why}; {note}"))
         }
         Ok(kernel::FitSearch {
             found: None,
@@ -6273,6 +6276,12 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // A plane split saved before #33859 can have bevelled walls on a sheet. Rebuild once
         // so the square cut and both blanks reach the normal comparison with the saved bodies.
         "sheet-square-split-33859".hash(&mut h);
+    }
+    if matches!(f.kind, FeatureKind::SheetFlange { .. } | FeatureKind::SheetPath { .. }) {
+        // Saved flanges predating a wall that runs on over the end of a flange standing far off its
+        // own angle, a 90° one beside a 45° one (#34869), rebuild once, so a design that comes out
+        // differently says so.
+        "sheet-corner-wall-covers-34869".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::SheetFlange { .. }) {
         // Saved flanges predating a return turned outward keeping the rule's gap off the wall
@@ -17434,8 +17443,49 @@ mod largest_fit_tests {
         assert!(failed.to_string().contains("the blend failed (status 1001): "), "{failed}");
         let sixteen = Some(crate::Expr::new("16 mm"));
         let refused = chamfer_with(&BTreeMap::new(), &body, &[edge], 5.0, &sixteen, &None, false).unwrap_err().to_string();
-        let words = "the operation failed: the chamfer is larger than the faces beside its edges allow; the largest that fits is ";
+        let words = "the operation failed: the chamfer is larger than the faces beside its edges allow; it builds at ";
         assert!(refused.starts_with(words) && refused.ends_with(" times the distances given"), "{refused}");
+    }
+
+    /// A chamfer that the kernel which holds the body refuses as too large, naming 2.5 as the largest
+    /// that builds, keeps that size in its words, equal, by two distances or by an angle: solidcore,
+    /// whose search would name a size it built, is not asked about another kernel's body.
+    #[test]
+    fn a_chamfer_too_large_for_the_designs_kernel_keeps_the_size_it_names() {
+        use kernel::api::{BackendError, BackendId, ChamferSide, FirstFace, HeldBody, HeldKernel, Primitive};
+        use std::sync::Arc;
+        type Made = Option<std::result::Result<Arc<dyn HeldBody>, BackendError>>;
+        /// The probe, refusing every chamfer as too large with 2.5 as the largest that builds.
+        #[derive(Debug)]
+        struct NarrowChamfers;
+        fn too_large() -> Made {
+            Some(Err(BackendError::TooLarge { why: "the chamfer leaves its face".into(), largest: Some(2.5) }))
+        }
+        impl HeldKernel for NarrowChamfers {
+            fn backend(&self) -> BackendId {
+                BackendId(solidcraft_kernel_probe::NAME)
+            }
+            fn primitive(&self, p: &Primitive) -> Made {
+                solidcraft_kernel_probe::ProbeKernel.primitive(p)
+            }
+            fn chamfer_carrying_face(&self, _: &dyn HeldBody, _: &[Vec3], _: f64) -> Made {
+                too_large()
+            }
+            fn chamfer_sides_carrying_face(&self, _: &dyn HeldBody, _: &[Vec3], _: f64, _: ChamferSide, _: FirstFace) -> Made {
+                too_large()
+            }
+        }
+        let refused = |distance2: Option<&str>, angle: Option<&str>| {
+            kernel::held_kernel::WorkKernel::only(Arc::new(NarrowChamfers)).run(|| {
+                let block = kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+                assert!(held_elsewhere(&block));
+                let [distance2, angle] = [distance2, angle].map(|e| e.map(crate::Expr::new));
+                chamfer_with(&BTreeMap::new(), &block, &[Vec3::new(5.0, 0.0, 30.0)], 5.0, &distance2, &angle, false).unwrap_err().to_string()
+            })
+        };
+        for refused in [refused(None, None), refused(Some("4 mm"), None), refused(None, Some("45 deg"))] {
+            assert_eq!(refused, "the operation failed: the chamfer leaves its face; the largest distance that fits is 2.5 mm");
+        }
     }
 
     /// A refusal naming 0 mm as the largest radius that fits names no size at all: the clause is
@@ -18218,6 +18268,27 @@ fn copy_body_name(state: &ModelState, f: &Feature, k: usize, source: &str) -> St
 /// body built again from the sheet in place (#6748, see `sheet_surface_cuts`). Checking each
 /// step, the body built again is weighed against the body cut.
 fn absorb_sheet_cuts(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    before: &ModelState,
+    after: &mut ModelState,
+    f: &Feature,
+    validation: kernel::Validation,
+    warning: &mut Option<String>,
+) -> Result<()> {
+    let (made, notes) = kernel::held_kernel::noting(|| absorb_sheet_cuts_unnoted(doc, vals, before, after, f, validation, warning));
+    made?;
+    // What the cut itself noted already is not said again of the body built from the sheet.
+    for note in notes {
+        if !warning.as_ref().is_some_and(|said| said.contains(&note.text)) {
+            append_warning(warning, note.text);
+        }
+    }
+    Ok(())
+}
+
+/// [`absorb_sheet_cuts`], without what the kernel notes on the bodies it makes.
+fn absorb_sheet_cuts_unnoted(
     doc: &Document,
     vals: &BTreeMap<String, Value>,
     before: &ModelState,
@@ -20465,10 +20536,17 @@ struct PendingJoin {
     all_missed: bool,
 }
 
+/// Whether the bodies meet, for a feature that joins, cuts or leaves them by the answer: refused,
+/// in a design that runs on one kernel, where they are of two.
+pub(crate) fn meets_on_one_kernel(target: &Body, tool: &Body) -> kernel::Result<bool> {
+    kernel::held_kernel::one_kernel(&[target, tool], "contact test")?;
+    target.meets(tool)
+}
+
 /// Keep undecided pairs as candidates for modelling operations. The boolean still decides
 /// which material to keep.
 fn meets_for_modelling(target: &Body, tool: &Body) -> kernel::Result<bool> {
-    match target.meets(tool) {
+    match meets_on_one_kernel(target, tool) {
         Err(kernel::KernelError::ContactUndecided(_)) => Ok(true),
         result => result,
     }
@@ -20477,7 +20555,7 @@ fn meets_for_modelling(target: &Body, tool: &Body) -> kernel::Result<bool> {
 /// Contact for picking join targets: `Some(true)` proved, `Some(false)` proved apart, `None`
 /// undecided. Only proved contact may merge one target into another.
 fn meets_for_join(target: &Body, tool: &Body) -> kernel::Result<Option<bool>> {
-    match target.meets(tool) {
+    match meets_on_one_kernel(target, tool) {
         Err(kernel::KernelError::ContactUndecided(_)) => Ok(None),
         result => result.map(Some),
     }
@@ -31734,7 +31812,8 @@ fn grown_cut_tools(
 /// copy is named as a copy of what `f` built ([`crate::lineage::Operand::CopiedTool`]).
 fn surface_sheet_tools(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &ModelState) -> Result<Vec<Traced>> {
     let mut scratch = st.clone();
-    surface::eval(doc, vals, f, &mut scratch, &mut None, &surface::SeamSides::new(kernel::ShortSides::Every))?;
+    // What its kernel notes on the sheet is said by `f`, which built it first.
+    kernel::held_kernel::noting(|| surface::eval(doc, vals, f, &mut scratch, &mut None, &surface::SeamSides::new(kernel::ShortSides::Every))).0?;
     let made = scratch.bodies.split_off(st.bodies.len().min(scratch.bodies.len()));
     Ok(made
         .into_iter()
@@ -40764,6 +40843,7 @@ pub use surface::BoundarySide;
 mod sweep_faces;
 #[path = "eval_sweep_tools.rs"]
 mod sweep_tools;
+pub(crate) use surface::blended_loft_wall_turned;
 pub use surface::boundary_notice;
 pub use surface::keep_ruled_chain_side;
 pub use surface::{patch_picks_kept, surface_edge_picks};
@@ -42635,6 +42715,18 @@ fn fit_left_to_certified_run() -> bool {
     kernel::rigor::certified_retry_follows()
 }
 
+/// Whether a kernel other than solidcore holds `body`: solidcore builds no size to compare with there.
+fn held_elsewhere(body: &kernel::Body) -> bool {
+    body.held_body().is_some_and(|held| held.backend().0 != kernel::api::route::SOLIDCORE)
+}
+
+/// The refusal of a chamfer as too large by the kernel that holds the body ([`held_elsewhere`]), with
+/// the size it names. The size comes without its kind, and is worded as a radius on the way here
+/// ([`kernel::api::BackendError::TooLarge`]): a chamfer has a distance.
+fn too_large_elsewhere(why: &str) -> kernel::KernelError {
+    kernel::KernelError::TooLarge(why.replace("the largest radius that fits is ", "the largest distance that fits is "))
+}
+
 /// A chamfer, equal or by its second distance or angle, its first distance along the face `first`
 /// says.
 fn chamfer_with(
@@ -42654,6 +42746,7 @@ fn chamfer_with(
     };
     Ok(match side {
         Some(s) => match kernel::chamfer_sides_carrying_face(b, edges, d, s, first) {
+            Err(kernel::KernelError::TooLarge(why)) if held_elsewhere(b) => return Err(too_large_elsewhere(&why).into()),
             // SMLib can fail a two-sided chamfer too large for the faces beside its edges inside
             // the blend as an operation instead of refusing it as too large (#18545): where a
             // smaller scale of its sizes builds, it is refused naming that scale. The cause is
@@ -42666,7 +42759,7 @@ fn chamfer_with(
                     Ok(kernel::FitSearch { found: Some((scale, _)), .. }) => {
                         // By an angle only the distance scales: it is named in mm.
                         let fits = match s {
-                            kernel::ChamferSide::Distance(_) => kernel::scale_fit_note(scale),
+                            kernel::ChamferSide::Distance(_) => kernel::api::fit::built_scale_note(scale),
                             kernel::ChamferSide::Angle(_) => kernel::largest_fit_note("distance", d * scale),
                         };
                         return Err(
@@ -42691,7 +42784,7 @@ fn chamfer_with(
                 let why = if kernel::names_largest_fit(&why) { kernel::without_fit_note(&why).to_string() } else { why };
                 let why = match chamfer_fit_search(|| kernel::chamfer_sides_max_why(b, edges, d, s, first)) {
                     Ok(kernel::FitSearch { found: Some((scale, _)), .. }) => match s {
-                        kernel::ChamferSide::Distance(_) => format!("{why}; {}", kernel::scale_fit_note(scale)),
+                        kernel::ChamferSide::Distance(_) => format!("{why}; {}", kernel::api::fit::built_scale_note(scale)),
                         kernel::ChamferSide::Angle(_) => format!("{why}; {}", kernel::api::fit::chamfer_distance_note(&why, d * scale)),
                     },
                     Ok(kernel::FitSearch {
@@ -42715,6 +42808,7 @@ fn chamfer_with(
             other => other?,
         },
         None => match kernel::chamfer_carrying_face(b, edges, d) {
+            Err(kernel::KernelError::TooLarge(why)) if held_elsewhere(b) => return Err(too_large_elsewhere(&why).into()),
             Err(kernel::KernelError::TooLarge(why)) if !REFUSAL_UNREAD.get() => {
                 let hint = kernel::named_fit(&why);
                 return Err(with_largest_fit(why, "distance", || chamfer_fit_search(|| kernel::chamfer_max_why(b, edges, d, hint))).into());
@@ -42886,7 +42980,8 @@ fn eval_finger_joint(
     let anchor = bodies.first().ok_or_else(|| DocError::Invalid("a finger joint needs at least two bodies".into()))?;
     for second in bodies.iter().skip(1) {
         let pair = [anchor.clone(), second.clone()];
-        let result = (|| -> Result<Option<ModelState>> {
+        // The notes of a pair that is not applied go with it.
+        let (result, notes) = kernel::held_kernel::noting(|| -> Result<Option<ModelState>> {
             let a = st.body(&anchor.0).ok_or_else(|| DocError::Unknown(format!("body `{anchor}`")))?;
             let b = st.body(&second.0).ok_or_else(|| DocError::Unknown(format!("body `{second}`")))?;
             let a = kernel::transform_matrix(&a.body, crate::mat_mul(&inverse, &body_world(doc, a)))?;
@@ -42901,9 +42996,10 @@ fn eval_finger_joint(
                 return Err(DocError::Invalid(why));
             }
             Ok(Some(trial))
-        })();
+        });
         match result {
             Ok(Some(trial)) => {
+                kernel::held_kernel::noted(notes);
                 *st = trial;
                 applied += 1;
             }
@@ -43383,7 +43479,26 @@ fn eval_feature(
     sources: Option<&SourceStates>,
 ) -> Result<()> {
     let before = crate::kernel_stamp::BodiesBefore::of(&st.bodies);
-    eval_feature_on_any(doc, vals, f, st, warning, import_report, repair, heal, prepared_meshes, prepared_import, previous_import, history, sources)?;
+    let (made, notes) = kernel::held_kernel::noting(|| {
+        eval_feature_on_any(
+            doc,
+            vals,
+            f,
+            st,
+            warning,
+            import_report,
+            repair,
+            heal,
+            prepared_meshes,
+            prepared_import,
+            previous_import,
+            history,
+            sources,
+        )
+    });
+    made?;
+    // Kept as the feature's own warning is, so they come back with a result from the model cache.
+    notes.into_iter().for_each(|note| append_warning(warning, note.text));
     before.none_changed_hands(f, &st.bodies)
 }
 
@@ -44695,15 +44810,15 @@ fn eval_feature_kind(
                 picks
             };
             let input = mb.traced();
-            // The shell, the operands of the operation that made it, and what to say of its walls:
-            // left thicker than asked, or running out thin.
+            // The shell, the operands of the operation that made it, and what to say of it: a wall left
+            // thicker than asked or running out thin, an inside corner left sharp.
             let build = || -> Result<_> {
                 shell_picks_have_faces(&mb, &crate::plain(faces))?;
                 Ok(match direction.as_str() {
                     "" | "inside" => {
                         let (mb, open, note) = form_offset::for_offset(doc, vals, mb.clone(), open)?;
-                        let (made, thick) = kernel::shell_with_walls(&mb.body, &open, t).map_err(|e| kernel::failure::and_said(e, &note))?;
-                        (made, vec![mb.traced()], thick.iter().map(ToString::to_string).collect::<Vec<_>>())
+                        let (made, notes) = kernel::shell_noted(&mb.body, &open, t).map_err(|e| kernel::failure::and_said(e, &note))?;
+                        (made, vec![mb.traced()], notes.said())
                     }
                     "outside" | "both" => {
                         // Walls grown out of the faces (or half out, half in): an offset body less a
@@ -44859,9 +44974,9 @@ fn eval_feature_kind(
                             let Some((grown, mut thick)) = kernel::shell_outward(&mb.body, &open, out)? else { return Ok(None) };
                             let (made, operands) = if inn > 0.0 {
                                 let grown = Traced::step(grown, &[&input, &inner]);
-                                let (sunk, under) = kernel::shell_with_walls(&mb.body, &open, inn)?;
+                                let (sunk, under) = kernel::shell_noted(&mb.body, &open, inn)?;
                                 let sunk = Traced::step(sunk, &[&input]);
-                                thick = thick.into_iter().map(|w| w.grown_by(inn)).chain(under.into_iter().map(|w| w.grown_by(out))).collect();
+                                thick = thick.into_iter().map(|w| w.grown_by(inn)).chain(under.walls.into_iter().map(|w| w.grown_by(out))).collect();
                                 let Some(both) = kernel::boolean(&grown.body, &sunk.body, BoolOp::Union)? else { return Ok(None) };
                                 (both, vec![grown, sunk])
                             } else {
@@ -44883,20 +44998,29 @@ fn eval_feature_kind(
                                 };
                             }
                         };
-                        // (what can't be asked of it is no reason to refuse it)
+                        // (what can't be asked of it is no reason to refuse it, but on a kernel without the
+                        // stepped shell, where nobody would be told)
+                        let untold = kernel::held_kernel::held_to().is_some_and(|work| work.name() != kernel::api::route::SOLIDCORE);
                         let thin = match crate::shell_outward::thin_beside(&mb.body, &cut, &open_whole, out, inn) {
                             Err(stop) if rebuild_stopped(&stop) => return Err(stop),
+                            Err(_) if untold => return Err(crate::shell_outward::not_whole_yet(None, None)),
                             asked => asked.unwrap_or_default(),
                         };
                         // On a small part the flats beside an opened round can run on over it instead.
                         let over = match crate::shell_outward::runs_over(&mb.body, &cut, &open_whole, out) {
                             Err(stop) if rebuild_stopped(&stop) => return Err(stop),
+                            Err(_) if untold => return Err(crate::shell_outward::not_whole_yet(None, None)),
                             asked => asked.unwrap_or_default(),
                         };
                         if thin.is_some() || over.is_some() {
                             match stepped() {
                                 Ok(Some(made)) => return Ok(made),
                                 Err(stop) if rebuild_stopped(&stop) => return Err(stop),
+                                // The design's own kernel has no such shell, so nobody can say whether this
+                                // wall could have been whole: refused rather than kept as it is.
+                                Err(DocError::Kernel(kernel::KernelError::Refused { .. })) => {
+                                    return Err(crate::shell_outward::not_whole_yet(thin, over));
+                                }
                                 _ => {}
                             }
                         }
@@ -44928,9 +45052,10 @@ fn eval_feature_kind(
             let mut taken = st.bodies.iter().map(|b| b.name.clone()).collect();
             let bodies = newly_separated_pieces(doc, remade, had, &mut taken, f, &mut 0)?;
             st.bodies.splice(i..i + 1, bodies);
-            // a wall left thicker than asked (#36479) or running out thin (#42230): never silently
-            for wall in said {
-                append_warning(warning, wall);
+            // a wall left thicker than asked (#36479) or running out thin (#42230), an inside corner left
+            // sharp (#30027): never silently
+            for note in said {
+                append_warning(warning, note);
             }
             Ok(())
         }
@@ -45011,6 +45136,9 @@ fn eval_feature_kind(
                     }
                     let pl = doc.resolve_plane_in(vals, &framed, 0, f.component, Some(&cst))?;
                     if let Some(note) = crate::construct::whole_again_note(&cst, &framed) {
+                        append_warning(warning, note);
+                    }
+                    if let Some(note) = crate::construct::wall_side_note(doc, &cst, f.component, &framed) {
                         append_warning(warning, note);
                     }
                     pl
