@@ -64,7 +64,12 @@ pub fn plane_along_at(normal: Vec3, offset: f64, y: f64, z: f64) -> Option<f64> 
 ///
 /// Returns `None` when the tangent lines are parallel or a normal has zero length.
 #[must_use]
-pub fn corner_halving_plane(first: (Vec2, Vec2), first_out: Vec2, second: (Vec2, Vec2), second_out: Vec2) -> Option<(Vec2, Vec2)> {
+pub fn corner_halving_plane(
+    first: (Vec2, Vec2),
+    first_out: Vec2,
+    second: (Vec2, Vec2),
+    second_out: Vec2,
+) -> Option<(Vec2, Vec2)> {
     let ((p, u), (q, w)) = (first, second);
     let cross = u.cross(w);
     if cross.abs() <= 1e-12 {
@@ -151,7 +156,13 @@ mod tests {
         // Two tangent lines of a 60 x 60 plate's corner: x = 58 (its bend out toward +X) and
         // y = 56 (out toward +Y). They cross at (58, 56); the plane halves the corner between
         // them, its normal toward the first bend along (1, -1) / √2.
-        let (c, n) = corner_halving_plane((Vec2::new(58.0, 0.0), Vec2::Y), Vec2::X, (Vec2::new(0.0, 56.0), Vec2::X), Vec2::Y).unwrap();
+        let (c, n) = corner_halving_plane(
+            (Vec2::new(58.0, 0.0), Vec2::Y),
+            Vec2::X,
+            (Vec2::new(0.0, 56.0), Vec2::X),
+            Vec2::Y,
+        )
+        .unwrap();
         assert!((c - Vec2::new(58.0, 56.0)).length() < 1e-12, "{c:?}");
         let half = std::f64::consts::FRAC_1_SQRT_2;
         assert!((n - Vec2::new(half, -half)).length() < 1e-12, "{n:?}");
@@ -159,6 +170,14 @@ mod tests {
         let p = c + n.perp() * (2.0 * std::f64::consts::SQRT_2);
         assert!(((p.x - 58.0) - (p.y - 56.0)).abs() < 1e-12, "{p:?}");
         // Parallel lines meet nowhere.
-        assert_eq!(corner_halving_plane((Vec2::ZERO, Vec2::X), Vec2::Y, (Vec2::new(0.0, 5.0), Vec2::X), -Vec2::Y), None);
+        assert_eq!(
+            corner_halving_plane(
+                (Vec2::ZERO, Vec2::X),
+                Vec2::Y,
+                (Vec2::new(0.0, 5.0), Vec2::X),
+                -Vec2::Y
+            ),
+            None
+        );
     }
 }

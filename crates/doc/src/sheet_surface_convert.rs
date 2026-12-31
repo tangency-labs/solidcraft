@@ -4320,7 +4320,9 @@ fn torn_short(dev: &Development, regions: &[Region2], crossings: &[(usize, Vec2,
             let clear = regions.iter().flat_map(|r| r.loops()).flat_map(|l| l.segs.iter()).all(|s| s.distance_to(p) > tol);
             clear && regions.iter().any(|r| r.contains(p))
         })
-        .map(|(_, _, v)| format!("the corner at {} is torn, but its bends stay joined in the flat short of where they start: a larger gap parts them", at(*v)))
+        .map(|(_, _, v)| {
+            format!("the corner at {} is torn, but its bends stay joined in the flat short of where they start: a larger gap parts them", at(*v))
+        })
         .collect()
 }
 
