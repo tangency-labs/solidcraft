@@ -165,8 +165,9 @@ fn quarter_and_past(
 }
 
 /// Two lines answer the search for a cylinder's axis equally well: the axis, and one at
-/// infinity. Rounding alone says which comes first, so a cylinder is met at many sizes and
-/// places, along the world's axes and off them.
+/// infinity. Rounding alone says which comes first, and it leaves the fitted numbers further off
+/// than the form's own rounding, so a cylinder is met at many sizes and places, along the world's
+/// axes and off them, and is exact at each.
 #[test]
 fn a_cylinder_form_is_its_cylinder_whichever_line_the_search_meets_first() {
     let k = Kernel::default();

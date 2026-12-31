@@ -22,7 +22,8 @@
 //! with numbers within [`NUMBERS_REL`] of the form's size names the kind. Where the form has
 //! that kind's standard structure (rational quadratic circles), [`AnalyticSupport::derive`]
 //! reads the exact numbers and frame off its control
-//! points; otherwise the fitted numbers stand. Either is then proved on the form: [`lies_on`]
+//! points; otherwise the fitted numbers stand, a cylinder's refined once where they are not
+//! proved as they are. Either is then proved on the form: [`lies_on`]
 //! (the form is the shape to the rounding of its stored points, `exact`), or, failing that,
 //! every point of a grid of at least four samples per control point and direction within the
 //! caller's tolerance of it.
@@ -183,6 +184,17 @@ pub fn analytic_of_form(k: &Kernel, form: &BSplineSurface, tol: f64) -> Result<O
             exact: true,
             support: None,
         }));
+    }
+    // the axis is an eigenvector of squared numbers, so the fit can miss an exact form by more
+    // than the form's own rounding: a cylinder's numbers are refined once and proved again
+    if let Some(refined) = samples.refined_cylinder(&implicit)? {
+        if lies_on(form, &refined)? {
+            return Ok(Some(Recognised {
+                implicit: refined,
+                exact: true,
+                support: None,
+            }));
+        }
     }
     if tol > 0.0 && within(form, &implicit, tol)? {
         return Ok(Some(Recognised {
@@ -738,6 +750,78 @@ impl Samples {
             }
         }
         Ok(out)
+    }
+
+    /// The cylinder `a` moved to where it fits the samples best to first order: one Gauss-Newton
+    /// step on the distances left over, in its axis's place and direction and its radius. What is
+    /// left over is known to the rounding of the samples and the step is small, so the rounding of
+    /// the step's own equations no longer counts. `None` for another shape, or where the samples
+    /// do not fix the step.
+    fn refined_cylinder(&self, a: &Implicit) -> Result<Option<Implicit>> {
+        let Implicit::Cone {
+            origin,
+            axis,
+            radius,
+            tan_angle,
+        } = *a
+        else {
+            return Ok(None);
+        };
+        if tan_angle != 0.0 {
+            return Ok(None);
+        }
+        // two directions square to the axis, off the world axis it leans on least
+        let least = [axis.x, axis.y, axis.z]
+            .iter()
+            .fold(f64::MAX, |m, c| m.min(c.abs()));
+        let off = if axis.x.abs() <= least {
+            Vec3::new(1.0, 0.0, 0.0)
+        } else if axis.y.abs() <= least {
+            Vec3::new(0.0, 1.0, 0.0)
+        } else {
+            Vec3::new(0.0, 0.0, 1.0)
+        };
+        let Some((_, x)) = axis.cross(off).length_and_unit() else {
+            return Ok(None);
+        };
+        let y = axis.cross(x);
+        // with `u` a sample's direction from the axis, `h` its height along it, the distance from
+        // the axis less the radius is `u . move + (h / size) u . turn + change` to first order
+        let mut m = [0.0_f64; 25];
+        let mut rhs = [0.0_f64; 5];
+        for p in &self.points {
+            let d = *p - origin;
+            let h = d.dot(axis);
+            let Some((rho, u)) = (d - axis * h).length_and_unit() else {
+                return Ok(None);
+            };
+            let (ux, uy, s) = (u.dot(x), u.dot(y), h / self.size);
+            let row = [ux, uy, s * ux, s * uy, 1.0];
+            for r in 0..5 {
+                for c in 0..5 {
+                    if let Some(e) = m.get_mut(r * 5 + c) {
+                        *e += at(&row, r) * at(&row, c);
+                    }
+                }
+                if let Some(e) = rhs.get_mut(r) {
+                    *e += at(&row, r) * (rho - radius);
+                }
+            }
+        }
+        let Some(step) = solve(5, &m, &rhs)? else {
+            return Ok(None);
+        };
+        let turn = (x * at(&step, 2) + y * at(&step, 3)) * (1.0 / self.size);
+        let Some((_, axis)) = (axis + turn).length_and_unit() else {
+            return Ok(None);
+        };
+        let refined = Implicit::Cone {
+            origin: origin + x * at(&step, 0) + y * at(&step, 1),
+            axis,
+            radius: radius + at(&step, 4),
+            tan_angle,
+        };
+        Ok(self.sane(&refined).then_some(refined))
     }
 
     /// The circle that fits the samples' meridian points about the axis through `origin` along the

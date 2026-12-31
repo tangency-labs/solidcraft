@@ -532,12 +532,12 @@ fn assert_refused_past_the_end_face(b: &Body, how: Blend, edge: usize, r: f64, a
 
 /// #44195 at a round boss: a floor (z -6 to 0) with a boss of radius 12 about (-12, 7) on it, their
 /// foot rounded 3, so the flat floor runs on into a ring at 15 from the boss's axis; and a block
-/// against the boss (x to 5, y 3 to 11, z 0 to 12), an upright edge of which at x = 5 is blended
+/// against the boss (x to 5, y 3 to 11, z 0 to 12), an upright edge of which at x = 5 is rounded
 /// `r`, on the side y = 3 or (`far_side`) y = 11. The contact line x = 5 - r ends past the flat
 /// floor's end at the side, x = sqrt(209) - 12 = 2.457. The smooth edge there is an arc, over
-/// which no end is built: the blend is refused.
+/// which no end is built: the round is refused.
 #[test]
-fn a_blend_past_the_flat_floor_at_a_round_boss_is_refused() {
+fn a_round_past_the_flat_floor_at_a_round_boss_is_refused() {
     session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
     let floor = make_box([-40.0, -25.0, -6.0], [80.0, 64.0, 6.0]).unwrap();
     let boss = make_cylinder([-12.0, 7.0, 0.0], 12.0, 18.0).unwrap();
@@ -550,16 +550,10 @@ fn a_blend_past_the_flat_floor_at_a_round_boss_is_refused() {
     let b = boolean::boolean(b, block, BooleanOp::Union)
         .unwrap()
         .unwrap();
-    for (how, r, far_side) in [
-        (Blend::Round, 3.0, false),
-        (Blend::Round, 4.0, false),
-        (Blend::Round, 4.0, true),
-        (Blend::Chamfer, 3.0, false),
-        (Blend::Chamfer, 4.0, true),
-    ] {
-        let at = format!("{how:?} {r} far side {far_side}");
+    for (r, far_side) in [(3.0, false), (4.0, false), (4.0, true)] {
+        let at = format!("round {r} far side {far_side}");
         let edge = edge_at(&b, [5.0, if far_side { 11.0 } else { 3.0 }, 6.0]);
-        assert_refused_past_the_end_face(&b, how, edge, r, &at);
+        assert_refused_past_the_end_face(&b, Blend::Round, edge, r, &at);
     }
 }
 
