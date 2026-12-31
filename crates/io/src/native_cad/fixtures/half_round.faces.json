@@ -1,0 +1,11 @@
+{
+  "about": "Lengths in mm, colours as sRGB bytes. Worked out by hand from the script's numbers, not read from an import. No colours are set. The round face is one face, 180 degrees about x = +10, y = 0, where the cylinder's angle closes.",
+  "bodies": [
+    {"volume": 3141.59265359, "by_hand": "π·10²/2·20", "faces": [
+      {"surface": "cylinder", "radius": 10, "axis_through": [0, 0, 0], "axis": [0, 0, 1], "points": [[10, 0, 0], [10, 0, 10], [8, 6, 3], [8, -6, 17]], "area": 628.318530718, "centre": [6.366197724, 0.0, 10.0], "by_hand": "half of 2π·10·20; centre x 2r/π"},
+      {"surface": "plane", "normal": [-1, 0, 0], "area": 400, "centre": [0.0, 0.0, 10.0]},
+      {"surface": "plane", "normal": [0, 0, -1], "area": 157.079632679, "centre": [4.244131816, 0.0, 0.0], "by_hand": "π·10²/2; centre x 4r/(3π)"},
+      {"surface": "plane", "normal": [0, 0, 1], "area": 157.079632679, "centre": [4.244131816, 0.0, 20.0], "by_hand": "as the other end"}
+    ]}
+  ]
+}

@@ -231,8 +231,8 @@ fn a_lug_s_tip_follows_its_side_however_it_was_made() {
 /// `offset-flanged-plate-hole-0.70.0.sc`, saved by SolidCraft 0.70.0: a 3 mm sheet drawn bent with
 /// 3 mm inside, a 3 mm hole drilled down through the bend where the flat top meets it, and the top
 /// moved in by 2 mm, which was refused ("its contact line in pieces"). It opens as saved, without
-/// the move, and says that it now comes out differently. Undo shows the rebuild: the hole lies
-/// within the 57 mm from the far edge to the flange's inside, so the move takes off
+/// the move, then with it, the note naming the step that builds now, and Undo shows it as saved. In
+/// the rebuild the hole lies within the 57 mm from the far edge to the flange's inside, so the move takes off
 /// `(50 * 57 - pi 1.5^2) d`. Another distance builds too, and so does a hole drilled sideways
 /// through the bend, as if it were drilled after the move. A fillet on the hole's rim finds it
 /// there, also once the distance is edited.
@@ -244,9 +244,9 @@ fn the_top_of_a_flanged_plate_with_a_hole_through_its_bend_moves() {
     let (saved, faces) = sheet(&mut s);
     assert_eq!(faces, 11);
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("differently"), "{said}");
+    super::rebuilt_then_undone(&mut s, &said, "B");
     assert!(rel(sheet(&mut s).0, saved) < 1e-9, "kept as saved");
-    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
     let at = |s: &mut Session, d: f64| {
         let (volume, faces) = sheet(s);
         let want = saved - (50.0 * 57.0 - std::f64::consts::PI * 2.25) * d;

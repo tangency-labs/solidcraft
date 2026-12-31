@@ -203,16 +203,21 @@ fn a_part_stays_when_a_loose_one_it_stands_on_is_used_up() {
 /// `Base` and `Arm` as loose parts, `Arm` drawn at `corner`, with its underside, side a of the joint `Hold`, on the
 /// top of `Base`. Nothing is grounded: the solve keeps `Arm`, and moves `Base` to it.
 fn loose_arm_on_base(corner: [i32; 3]) -> Session {
+    loose_arm_in("root", corner)
+}
+
+/// [`loose_arm_on_base`], with `Arm` a part of `parent`.
+fn loose_arm_in(parent: &str, corner: [i32; 3]) -> Session {
     let mut s = Session::default();
-    let part = |name| ("component.create", json!({"name": name, "activate": true, "grounded": false}));
+    let part = |name, parent: &str| ("component.create", json!({"name": name, "parent": parent, "activate": true, "grounded": false}));
     let root = || ("component.activate", json!({"component": 0}));
     let [x, y, z] = corner;
     let steps = [
         block("Frame", [0, 0, 0], [60, 60, 10]),
-        part("Base"),
+        part("Base", "root"),
         block("Base", [0, 100, 0], [30, 30, 10]),
         root(),
-        part("Arm"),
+        part("Arm", parent),
         block("Arm", corner, [20, 20, 10]),
         root(),
         (
@@ -251,6 +256,21 @@ fn the_part_a_solve_keeps_still_keeps_its_joint_when_it_is_used_up() {
         stays(&mut s, want, &format!("Arm kept at {corner:?}"));
         assert_eq!(base_heights(&mut s), ([bottom - 8.0, bottom], 0), "Arm at {corner:?}, after the edits");
     }
+}
+
+/// A part joined to the component it sits in is not the one kept, though it is the joint's side a: its component
+/// is. Used up, it loses its joint, and neither of them moves for that.
+#[test]
+fn a_used_up_part_inside_the_part_that_is_kept_loses_its_joint_and_moves_nothing() {
+    let mut s = loose_arm_in("Base", [100, 0, 0]);
+    assert_eq!((extent(&s, "Arm"), base_heights(&mut s)), (ARM, ([0.0, 10.0], 0)));
+    combine(&mut s, "Arm", "join", false);
+    for height in [10, 14, 8] {
+        set_height(&mut s, height);
+        assert_eq!(base_heights(&mut s), ([0.0, f64::from(height)], 1), "{height} mm high");
+    }
+    stays(&mut s, FRAME_AND_ARM, "Arm inside Base");
+    assert_eq!(base_heights(&mut s), ([0.0, 8.0], 1), "after the edits");
 }
 
 /// Which part is kept changes with what is grounded and which joints there are. The joint finds its face while the
