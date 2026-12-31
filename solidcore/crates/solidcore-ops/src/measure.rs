@@ -2579,9 +2579,7 @@ impl Body {
     /// distances within `reach` therefore reads what [`Body::face_distances`] gives face by face,
     /// including each point's nearest face whenever that distance is within `reach`.
     ///
-    /// The whole pass is one kernel call, where [`Body::face_distances`] is one call per face. The
-    /// body keeps its faces' boxes for the next pass, so asking point after point works each out
-    /// once, not once a point (solidcraft#44782).
+    /// The whole pass is one kernel call, where [`Body::face_distances`] is one call per face.
     ///
     /// # Errors
     /// [`Error::Argument`] for a coordinate that is not finite; the kernel's refusal of a `reach`
@@ -2599,11 +2597,8 @@ impl Body {
             .iter()
             .map(|p| point(*p))
             .collect::<Result<Vec<_>>>()?;
-        let id = BrepId::from_index(0);
-        self.with_face_boxes(|boxes| {
-            with_body("face_distances_within", self, |k, b| {
-                q::faces_closest_distances_kept(k, b, id, &faces, &points, reach, boxes)
-            })
+        with_body("face_distances_within", self, |k, b| {
+            q::faces_closest_distances_within(k, b, BrepId::from_index(0), &faces, &points, reach)
         })
     }
 
@@ -2611,8 +2606,7 @@ impl Body {
     /// equals), by the exact distance to each face as it is trimmed, looked for as far as
     /// `farthest`, or however far the point is with `None`. `None` for a point no face answers.
     /// Only the faces near a point are measured
-    /// ([`solidcore::query::api_queries::nearest_faces`]), and the body keeps its faces' boxes for
-    /// the next call, as in [`Body::face_distances_within`].
+    /// ([`solidcore::query::api_queries::nearest_faces`]).
     ///
     /// # Errors
     /// [`Error::Argument`] for a coordinate that is not finite; the kernel's refusal of a
@@ -2631,11 +2625,8 @@ impl Body {
             .iter()
             .map(|p| point(*p))
             .collect::<Result<Vec<_>>>()?;
-        let id = BrepId::from_index(0);
-        self.with_face_boxes(|boxes| {
-            with_body("nearest_faces", self, |k, b| {
-                q::nearest_faces(k, b, id, &faces, &points, farthest, boxes)
-            })
+        with_body("nearest_faces", self, |k, b| {
+            q::nearest_faces(k, b, BrepId::from_index(0), &faces, &points, farthest)
         })
     }
 

@@ -3069,13 +3069,6 @@ impl Body {
         self.nearest_faces(points, Some(self.full_reach())).unwrap_or_else(|_| vec![None; points.len()])
     }
 
-    /// How many boxes of its faces the kernel has worked out to answer which face is near a point,
-    /// on the form of the body kept now: what a test counts that work by.
-    #[doc(hidden)]
-    pub fn face_boxes_made(&self) -> u64 {
-        self.ops_body().map_or(0, |form| form.0.face_boxes_made())
-    }
-
     /// [`Body::nearest_face`]'s distance for each of `points`, the kernel asked for all of them
     /// together (a call per point was most of a pipe groove's read). Infinite where none is
     /// answered: a mesh or empty body, or a point the kernel can't measure.
@@ -5610,6 +5603,54 @@ impl Body {
         boxes.iter().any(|b| solidcore_ops::affine::point_may_reach_box(corner(b.min), corner(b.max), corner(p), reach))
     }
 
+    /// Whether a circular edge of the body, or the centre of one, may lie within `reach` of `p`,
+    /// as [`crate::circle_edge_at`] measures them: `false` only when none does. Read from the
+    /// record, so asking neither moves a placed copy nor makes its kernel form.
+    ///
+    /// The boxes of [`Body::edges_may_reach`] take a circle or an arc of one by its whole circle,
+    /// so they hold its centre too. The centre of an arc held as a rational spline may lie outside
+    /// its control points, so it is asked for on its own
+    /// ([`solidcore_ops::pick::circle_centres_may_reach`]).
+    #[must_use]
+    pub fn circle_edges_may_reach(&self, p: Vec3, reach: f64) -> bool {
+        if self.edges_may_reach(p, reach) {
+            return true;
+        }
+        let p = [p.x, p.y, p.z];
+        let (record, placed) = self.record_as_held();
+        let Some(matrix) = placed else {
+            return solidcore_ops::pick::circle_centres_may_reach(record, &[p], reach);
+        };
+        // Where the copy is placed or, should the move fail, where its part is.
+        let Ok(back) = solidcore_ops::affine::inverse(matrix) else { return true };
+        solidcore_ops::pick::circle_centres_may_reach(record, &[solidcore_ops::affine::apply_point(&back, p), p], reach)
+    }
+
+    /// Whether a cylindrical wall of the body may lie within `reach` of `p`: `false` only when none
+    /// does. Read from the record, as [`Body::circle_edges_may_reach`].
+    ///
+    /// Each straight line of such a wall ends on its face's edges, so the wall is in the box that
+    /// holds them, but for how far they lie off it: an edge or a vertex of an imported part may lie
+    /// its own tolerance off its faces.
+    #[must_use]
+    pub fn cylinder_walls_may_reach(&self, p: Vec3, reach: f64) -> bool {
+        if self.edges_may_reach(p, reach) {
+            return true;
+        }
+        let (record, _) = self.record_as_held();
+        let loosest = record.edges.iter().map(|e| e.tolerance).chain(record.vertices.iter().map(|v| v.tolerance)).fold(record.tolerance, f64::max);
+        self.edges_may_reach(p, reach + loosest)
+    }
+
+    /// The record without moving a copy placed lazily: for one not moved yet its part's, and the
+    /// rigid move that places it.
+    fn record_as_held(&self) -> (&Brep, Option<&[[f64; 4]; 4]>) {
+        match &self.record {
+            RecordCell::Moved(lazy) if lazy.made.get().is_none() => (lazy.source(), Some(&lazy.matrix)),
+            _ => (self.record(), None),
+        }
+    }
+
     /// Where `p` lies against the body, decided exactly on its faces' surfaces and edges' curves
     /// (SMLib's point classification at the body's own tolerance, no mesh): on the boundary when
     /// within that tolerance of a face, an edge or a vertex, else inside its material or outside
@@ -5667,13 +5708,18 @@ impl Body {
                             curve.point(interval[1]).ok_or_else(|| KernelError::Invalid("rim edge".into()))?,
                         )
                     }
-                    brep::Curve::Ellipse { .. } => return Err(solidcraft_kernel_api::LipRefusal::RimCurve("an ellipse").into()),
-                    brep::Curve::Polyline { .. } => return Err(solidcraft_kernel_api::LipRefusal::RimCurve("a polyline").into()),
-                    brep::Curve::Spline { .. } | brep::Curve::RationalSpline { .. } => {
-                        return Err(solidcraft_kernel_api::LipRefusal::RimCurve("a spline").into());
-                    }
-                    brep::Curve::SurfaceIntersection { .. } => {
-                        return Err(solidcraft_kernel_api::LipRefusal::RimCurve("a curve where two surfaces meet").into());
+                    // Any other curve as the pieces it is in the plane, read exactly.
+                    other => {
+                        let refused = || match other {
+                            brep::Curve::Ellipse { .. } => "an ellipse",
+                            brep::Curve::Polyline { .. } => "a polyline",
+                            brep::Curve::SurfaceIntersection { .. } => "a curve where two surfaces meet",
+                            _ => "a spline",
+                        };
+                        let pieces = rim_pieces(other, interval, plane, self.record.tolerance)
+                            .ok_or_else(|| KernelError::from(solidcraft_kernel_api::LipRefusal::RimCurve(refused())))?;
+                        curves.extend(pieces.into_iter().map(BoundaryCurve::Piece));
+                        continue;
                     }
                 };
                 curves.push(curve);
@@ -8224,6 +8270,17 @@ fn section_nearest(n: solidcore_ops::section_nearest::SectionNearest) -> Section
         Ops::OffSection => SectionNearest::OffSection,
         Ops::Unsettled => SectionNearest::Unsettled,
     }
+}
+
+/// The rim edge `curve`, run over `interval` in its own parameter (from its first value to its
+/// second), as the pieces it is in `plane` ([`crate::prism_curve::projected`]). `None` where it
+/// isn't read exactly there.
+fn rim_pieces(curve: &brep::Curve, interval: [f64; 2], plane: &solidcore_record::Plane, tolerance: f64) -> Option<Vec<solidcore_record::Seg2>> {
+    let exact = solidcore_ops::eval_curve::ExactCurve::read(curve).ok()?;
+    let [from, to] = interval;
+    let run =
+        crate::prism_curve::Run { curve, interval: [from.min(to), from.max(to)], forward: from <= to, ends: [exact.point(from)?, exact.point(to)?] };
+    crate::prism_curve::projected(&run, plane, tolerance, &mut 2_000_000)
 }
 
 /// Whether solidcore's error `e` is work that was stopped (cancelled, or out of fuel) rather than

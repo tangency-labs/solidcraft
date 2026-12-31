@@ -483,13 +483,6 @@ impl Body {
         unanswered("Body::nearest_face_each", vec![None; points.len()])
     }
 
-    /// How many face boxes the kernel worked out: none in the stub build, which has no kernel.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn face_boxes_made(&self) -> u64 {
-        0
-    }
-
     /// [`Body::nearest_face`]'s distance for each of `points`: infinite (counted) in the stub
     /// build, as the solidcore build's where none is answered.
     #[must_use]
@@ -739,6 +732,20 @@ impl Body {
     /// answers for a body another kernel holds.
     #[must_use]
     pub fn edges_may_reach(&self, _p: Vec3, _reach: f64) -> bool {
+        true
+    }
+
+    /// Whether a circular edge of the body, or the centre of one, may lie within `reach` of `p`:
+    /// always `true`, as [`Body::edges_may_reach`].
+    #[must_use]
+    pub fn circle_edges_may_reach(&self, _p: Vec3, _reach: f64) -> bool {
+        true
+    }
+
+    /// Whether a cylindrical wall of the body may lie within `reach` of `p`: always `true`, as
+    /// [`Body::edges_may_reach`].
+    #[must_use]
+    pub fn cylinder_walls_may_reach(&self, _p: Vec3, _reach: f64) -> bool {
         true
     }
 

@@ -2057,6 +2057,9 @@ fn appearance_look_kept(cmd: &str, p: &Value, kept: Option<&str>) -> Result<Opti
 // Bodies `appearance.assign` tests for a face at a picked point, to prove its cost in tests.
 #[cfg(test)]
 thread_local!(static FACE_TESTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
+// How often it asks a body for the faces under points, one or many of them together.
+#[cfg(test)]
+thread_local!(static FACE_QUESTIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
 
 /// The faces under one call's points ([`solidcraft_doc::appearance::face_index_at`]), each asked
 /// once. The first question about a body asks the kernel for every point the call may ask of it
@@ -2083,8 +2086,13 @@ impl FacesUnder {
     /// The face of `b` at `p`, as a pick takes it.
     fn index(&mut self, b: &solidcraft_doc::ModelBody, p: Vec3) -> Option<usize> {
         let bits = |p: Vec3| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()];
+        let alone = || {
+            #[cfg(test)]
+            FACE_QUESTIONS.with(|n| n.set(n.get() + 1));
+            solidcraft_doc::appearance::face_index_at(b, p)
+        };
         if let Some(found) = self.found.get_mut(&b.name) {
-            return *found.entry(bits(p)).or_insert_with(|| solidcraft_doc::appearance::face_index_at(b, p));
+            return *found.entry(bits(p)).or_insert_with(alone);
         }
         let mut points = vec![p];
         points.extend(self.on.remove(&b.name).unwrap_or_default());
@@ -2098,10 +2106,12 @@ impl FacesUnder {
         let mut seen = std::collections::HashSet::new();
         // (one the kernel would refuse is asked only if the call comes to it)
         points.retain(|q| q.is_finite() && seen.insert(bits(*q)));
+        #[cfg(test)]
+        FACE_QUESTIONS.with(|n| n.set(n.get() + 1));
         let faces = solidcraft_doc::appearance::face_indices_at(b, &points);
         let found = self.found.entry(b.name.clone()).or_default();
         found.extend(points.into_iter().map(bits).zip(faces));
-        *found.entry(bits(p)).or_insert_with(|| solidcraft_doc::appearance::face_index_at(b, p))
+        *found.entry(bits(p)).or_insert_with(alone)
     }
 
     /// Whether `b` has a face at `p`, as a pick takes it.
@@ -2721,24 +2731,21 @@ mod appearance_pick_tests {
         shown
     }
 
-    /// #44782: coloring every hole wall of a plate in one call works each face's box out a few
-    /// times at most, however many walls are picked, and not once a pick: with 6 and with 24
-    /// walls. The faces colored are those one call per wall colors, whether the picks name the
+    /// #44782: coloring every hole wall of a plate in one call asks for the faces under all its
+    /// picks together: as many questions for 24 walls as for 6, not one a pick. The faces colored are those one call per wall colors, whether the picks name the
     /// plate or not, and clearing them in one call clears them all.
     #[test]
-    fn coloring_many_walls_in_one_call_boxes_each_face_once() {
+    fn coloring_many_walls_in_one_call_asks_for_their_faces_together() {
+        let mut questions = Vec::new();
         for (cols, rows) in [(3, 2), (6, 4)] {
             let (mut one, walls) = drilled(cols, rows);
             let (mut each, _) = drilled(cols, rows);
             let st = one.model.state();
             let plate = &st.body("Plate").unwrap().body;
             assert_eq!(plate.face_count(), walls.len() + 6);
-            plate.release_kernel_form();
-            let before = plate.face_boxes_made();
+            FACE_QUESTIONS.with(|n| n.set(0));
             run(&mut one, "appearance.assign", json!({"faces": walls, "color": "#3070c0"}));
-            let (after, every) = (plate.face_boxes_made(), plate.face_count() as u64);
-            assert!(after >= every, "the picks were asked of this body: {after} boxes");
-            assert!(after <= before + 3 * every, "{before}, then {after} boxes of {every} faces for {} picks", walls.len());
+            questions.push(FACE_QUESTIONS.with(std::cell::Cell::get));
             for wall in &walls {
                 run(&mut each, "appearance.assign", json!({"faces": [wall], "body": "Plate", "color": "#3070c0"}));
             }
@@ -2753,6 +2760,8 @@ mod appearance_pick_tests {
             run(&mut one, "appearance.assign", json!({"faces": walls, "body": "Plate"}));
             assert!(plate_colors(&one).is_empty());
         }
+        assert!(questions[0] > 0 && questions[0] < 6, "{questions:?}");
+        assert_eq!(questions[0], questions[1]);
     }
 
     /// Faces asked together are those asked alone: on walls, the top, an edge and a corner, near

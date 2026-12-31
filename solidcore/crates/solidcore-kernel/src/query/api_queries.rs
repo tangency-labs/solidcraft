@@ -86,7 +86,6 @@ use crate::nurbs::knots::Side;
 use crate::nurbs::math::MODEL_TOL;
 use crate::query::brep::BrepClassifier;
 use crate::query::brep::{self as qbrep, BoundingBoxOptions, LazyBrep};
-use crate::query::face_boxes::FaceBoxes;
 use crate::query::normal::{certify as certify_normal, Sense, UnitVector};
 use crate::surface::surface::p1::zone_tol_3d;
 use crate::surface::surface::p4::NoObject;
@@ -2137,35 +2136,14 @@ pub fn faces_closest_distances_within(
     points: &[Point3],
     reach: f64,
 ) -> Result<Vec<Vec<Option<f64>>>> {
-    faces_closest_distances_kept(k, brep, id, faces, points, reach, &mut FaceBoxes::new())
-}
-
-/// [`faces_closest_distances_within`] for a caller that asks more than once about one B-rep: the
-/// faces' boxes come from `boxes` where it holds them for the B-rep as it is now, and those worked
-/// out here stay in it for the next call ([`FaceBoxes`]). The answers, and the errors, are those
-/// of the call without it.
-///
-/// # Errors
-///
-/// Those of [`faces_closest_distances_within`].
-pub fn faces_closest_distances_kept(
-    k: &mut Kernel,
-    brep: &mut Brep,
-    id: BrepId,
-    faces: &[FaceId],
-    points: &[Point3],
-    reach: f64,
-    boxes: &mut FaceBoxes,
-) -> Result<Vec<Vec<Option<f64>>>> {
     if !reach.is_finite() || reach < 0.0 {
         return Err(SolidError::query(OP, QueryFailure::InvalidReach));
     }
     // The points each face can reach, and that face's shape, while the B-rep is still readable:
     // the solver's objects below hold it for the rest of the pass.
-    boxes.stand_on(k, brep);
     let mut work = Vec::new();
     for (fi, face) in faces.iter().enumerate() {
-        let box3 = boxes.of_face(k, brep, *face)?;
+        let box3 = face_bounding_box(&*k, brep, *face, false)?;
         let near: Vec<usize> = points
             .iter()
             .enumerate()
@@ -2205,9 +2183,6 @@ pub fn faces_closest_distances_kept(
         }
         out.push(row);
     }
-    // all that was written to the B-rep here is the solves' lazy edits
-    drop(objects);
-    boxes.after_solves(k, brep);
     Ok(out)
 }
 
@@ -2224,9 +2199,6 @@ const NEAREST_TABLE: usize = 65_536;
 /// those is the nearest of all. The last reach is `farthest`, and whatever it answers is taken;
 /// `None` covers the whole B-rep however far the points are.
 ///
-/// The faces' boxes come from `boxes` and stay in it for the next call
-/// ([`faces_closest_distances_kept`]).
-///
 /// # Errors
 ///
 /// [`QueryFailure::InvalidReach`] for a `farthest` that is not finite and at least zero;
@@ -2239,7 +2211,6 @@ pub fn nearest_faces(
     faces: &[FaceId],
     points: &[Point3],
     farthest: Option<f64>,
-    boxes: &mut FaceBoxes,
 ) -> Result<Vec<Option<(f64, usize)>>> {
     if farthest.is_some_and(|f| !f.is_finite() || f < 0.0) {
         return Err(SolidError::query(OP, QueryFailure::InvalidReach));
@@ -2280,7 +2251,7 @@ pub fn nearest_faces(
                 }
             }
             let at: Vec<Point3> = open.iter().map(|(_, p)| *p).collect();
-            let rows = faces_closest_distances_kept(k, brep, id, faces, &at, reach, boxes)?;
+            let rows = faces_closest_distances_within(k, brep, id, faces, &at, reach)?;
             let mut best: Vec<Option<(f64, usize)>> = vec![None; at.len()];
             for (face, row) in rows.into_iter().enumerate() {
                 for (best, d) in best.iter_mut().zip(row) {
@@ -4733,16 +4704,7 @@ mod tests {
         ];
         for farthest in [None, Some(1e4)] {
             forced::take_solves();
-            let found = nearest_faces(
-                &mut k,
-                &mut b,
-                id,
-                &faces,
-                &points,
-                farthest,
-                &mut FaceBoxes::new(),
-            )
-            .unwrap();
+            let found = nearest_faces(&mut k, &mut b, id, &faces, &points, farthest).unwrap();
             assert_eq!(forced::take_solves(), 6);
             let mut on: Vec<usize> = found
                 .iter()
@@ -4756,59 +4718,23 @@ mod tests {
             assert_eq!(on, [0, 1, 2, 3, 4, 5]);
         }
         let far = [Point3::new(1100.0, 50.0, 50.0)];
-        let found = nearest_faces(
-            &mut k,
-            &mut b,
-            id,
-            &faces,
-            &far,
-            None,
-            &mut FaceBoxes::new(),
-        )
-        .unwrap();
+        let found = nearest_faces(&mut k, &mut b, id, &faces, &far, None).unwrap();
         assert!(
             found[0].is_some_and(|(d, _)| (d - 1000.0).abs() < 1e-6),
             "{found:?}"
         );
-        let near = nearest_faces(
-            &mut k,
-            &mut b,
-            id,
-            &faces,
-            &far,
-            Some(50.0),
-            &mut FaceBoxes::new(),
-        )
-        .unwrap();
+        let near = nearest_faces(&mut k, &mut b, id, &faces, &far, Some(50.0)).unwrap();
         assert_eq!(near, [None]);
         // a wrong limit is refused whether or not there are points to ask for
         for points in [&far[..], &[]] {
             for limit in [-1.0, f64::NAN, f64::INFINITY] {
-                let e = nearest_faces(
-                    &mut k,
-                    &mut b,
-                    id,
-                    &faces,
-                    points,
-                    Some(limit),
-                    &mut FaceBoxes::new(),
-                )
-                .unwrap_err();
+                let e = nearest_faces(&mut k, &mut b, id, &faces, points, Some(limit)).unwrap_err();
                 assert_eq!(e.query_failure(), Some(&QueryFailure::InvalidReach));
             }
         }
         for limit in [None, Some(50.0)] {
             assert_eq!(
-                nearest_faces(
-                    &mut k,
-                    &mut b,
-                    id,
-                    &faces,
-                    &[],
-                    limit,
-                    &mut FaceBoxes::new()
-                )
-                .unwrap(),
+                nearest_faces(&mut k, &mut b, id, &faces, &[], limit).unwrap(),
                 []
             );
         }
