@@ -2406,6 +2406,46 @@ fn a_wall_level_with_the_plates_underside_is_sewn_at_every_piece_of_its_foot() {
     ] {
         assert_joined_in_every_turn(|| plate_with_walls([90.0, 90.0], slots, &[wall(x1)]), what, want);
     }
+    // A slot 10 x 18 up to the wall's far face alone: the near half and the wall's foot run past it in
+    // one piece, and the far half, which goes 2 further to the wall's halfway plane beside it, ends in two.
+    let beside = ([40.0, 32.0, -1.0], [10.0, 18.0, 6.0]);
+    let want = 90.0 * 30.0 + 90.0 * 60.0 - 10.0 * 20.0 + 110.0 * 24.0 - 90.0 * 2.0;
+    assert_joined_in_every_turn(|| plate_with_walls([90.0, 90.0], &[beside], &[wall(100.0)]), "beside a slot", want);
+}
+
+/// A tab 3 thick hangs 20 down from part of the plate's end x = 0, its outer face one with that end, and
+/// a wall on the plate's top crosses above it, past both ends. The plate's sheet starts at x = 1.5 along
+/// the tab and at 0 beside it, and the wall steps down where the sheet under it starts, though the
+/// plate's top runs to x = 0 all along: at 1.5 with the tab under the wall and past it on both sides, or
+/// on one. With the tab up to the wall's near face alone, the sheet's near half starts at 1.5 and its far
+/// half at 0: the wall comes down at 0, joined to the far half all along, and the near half is joined
+/// from 1.5 on. Each in a mirror (y to 90 - y) too, which changes the wall's faces about, and turned.
+#[test]
+fn a_wall_over_a_tab_under_the_plates_end_steps_down_where_the_sheet_under_it_starts() {
+    let cases: [(&str, [f64; 2], f64, f64); 3] = [
+        ("past the wall on both sides", [10.0, 50.0], 8_100.0 - 40.0 * 1.5, 1.5),
+        ("past the wall on one side", [0.0, 50.0], 8_100.0 - 50.0 * 1.5, 1.5),
+        // (the near half goes 2 further, to y = 30)
+        ("up to the wall", [0.0, 28.0], 8_100.0 - 30.0 * 1.5, 0.0),
+    ];
+    for (what, [y0, y1], plate, start) in cases {
+        let want = plate + (y1 - y0) * 22.0 + 110.0 * 20.0 + (90.0 - start) * 2.0;
+        for mirrored in [false, true] {
+            let (tab, wall) = if mirrored { (90.0 - y1, 58.0) } else { (y0, 28.0) };
+            let walls = [([0.0, tab, -20.0], [3.0, y1 - y0, 20.0]), ([-10.0, wall, 4.0], [110.0, 4.0, 20.0])];
+            let part = || plate_with_walls([90.0, 90.0], &[], &walls);
+            assert_joined_in_every_turn(part, &format!("{what}, mirrored {mirrored}"), want);
+        }
+    }
+}
+
+/// The plate's top runs on over a block 30 thick beside it, which has no sheet: a wall from x = 40 past
+/// the block's end at 120 to 140 is on the plate's sheet up to that one's end at x = 60, and there it
+/// steps back up: 60 x 90, 100 x 20, and 2 more over 20.
+#[test]
+fn a_wall_that_runs_from_a_plate_onto_a_block_steps_up_where_the_plates_sheet_ends() {
+    let walls = [([60.0, 0.0, -26.0], [60.0, 90.0, 30.0]), ([40.0, 28.0, 4.0], [100.0, 4.0, 20.0])];
+    assert_joined_whole(&mut plate_with_walls([60.0, 90.0], &[], &walls), "onto a block", json!({}), 5_400.0 + 2_000.0 + 40.0);
 }
 
 /// Such a wall that also lies on another along part of a side. Ending on the face x = 60 of a wall 14
