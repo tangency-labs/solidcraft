@@ -762,6 +762,50 @@ fn an_old_wall_name_finds_the_one_edge_it_can_mean() {
     }
 }
 
+/// #2657: two joined extrudes, 80 x 20 x 10, whose lower faces are one now (`F2:start`, once
+/// `F4:start` beside it), a hole of radius 4 through the second, and a chamfer of 1 on the hole's
+/// lower rim. Older builds split the hole's wall in two, so the chamfer was saved with both halves of
+/// the rim beside `F4:start`. Both together are the whole rim; one alone still asks again.
+#[test]
+fn a_rim_saved_in_two_halves_is_found_beside_a_face_that_was_merged_since() {
+    let chamfered = |names: &[&str]| {
+        let mut s = Session::default();
+        for x in [0, 40] {
+            run(&mut s, "sketch.create", json!({"plane": "XY"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [x, 0], "p1": [x + 40, 20]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"distance": 10, "operation": if x == 0 { "new" } else { "join" }}));
+        }
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [60, 10], "radius": 4}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 10, "operation": "cut"}));
+        run(&mut s, "solid.chamfer", json!({"edges": [[60, 14, 0]], "distance": 1}));
+        if !names.is_empty() {
+            let last = std::sync::Arc::make_mut(&mut s.doc).features.last_mut().unwrap();
+            assert_eq!(last.edge_names, ["F2:start|F6:side:c1"]);
+            let FeatureKind::Chamfer { edges, body, .. } = &mut last.kind else { panic!("no chamfer: {:?}", last.kind) };
+            *edges = [14.0, 6.0].iter().take(names.len()).map(|y| Vec3::new(60.0, *y, 0.0).into()).collect();
+            *body = None;
+            last.edge_names = names.iter().map(|n| (*n).into()).collect();
+        }
+        s.refresh();
+        (failures(&s), total_volume(&mut s))
+    };
+    let halves = ["F4:start|F6:side:c1#1", "F4:start|F6:side:c1#2"];
+    // The plate less the hole and the cone frustum's ring round its rim: pi (r a^2 + a^3 / 3).
+    let expected = 16000.0 - std::f64::consts::PI * (160.0 + 4.0 + 1.0 / 3.0);
+    for names in [&[][..], &halves] {
+        let (failed, volume) = chamfered(names);
+        assert_eq!(failed, Vec::<String>::new(), "{names:?}");
+        assert!((volume - expected).abs() < 1e-6 * expected, "{names:?}: {volume} against {expected}");
+    }
+    for lost in [&halves[..1], &["F6:side:c1#1|F9:start", "F6:side:c1#2|F9:start"]] {
+        let (failed, _) = chamfered(lost);
+        assert!(failed.len() == 1 && failed[0].contains("no longer exists as it was picked"), "{lost:?}: {failed:?}");
+    }
+}
+
 /// The round asks for its edge again where the old name could mean two edges (the disc cut right
 /// across), and where the edge has moved off the point it was picked at. It never takes another.
 #[test]
@@ -1188,6 +1232,51 @@ fn replace_face_moves_the_named_body_of_a_flush_face_and_warns_for_an_unnamed_on
     run(&mut s, "solid.replace_face", json!({"faces": [[15, 0, 7.5]], "target": target, "body": "Small"}));
     assert!((body_volume(&mut s, "Small") - 350.0).abs() < 1e-6, "{}", body_volume(&mut s, "Small"));
     assert!((body_volume(&mut s, "Big") - 24000.0).abs() < 1e-6);
+}
+
+/// #39338: a flat target face is taken though another body touches it there, flush or with a round
+/// wall, shown or hidden, and with no body named. Where the touching body has a flat face at another
+/// angle the point could mean either, and the refusal names both bodies.
+#[test]
+fn replace_face_takes_a_target_face_that_another_body_touches() {
+    let turned = json!({"length": 10, "width": 10, "height": 10, "operation": "new", "body_name": "Other"});
+    let flush = json!({"length": 10, "width": 20, "height": 10, "corner": [40, 0, 0], "operation": "new", "body_name": "Other"});
+    let round = json!({"base": [50, 10, 0], "axis": [0, 0, 1], "radius": 10, "height": 10, "operation": "new", "body_name": "Other"});
+    for (what, command, other) in
+        [("flush", "solid.box", &flush), ("hidden", "solid.box", &flush), ("round", "solid.cylinder", &round), ("turned", "solid.box", &turned)]
+    {
+        for body in [Some("Step"), None] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "operation": "new", "body_name": "Step"}));
+            run(
+                &mut s,
+                "solid.box",
+                json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 10], "operation": "join", "targets": ["Step"]}),
+            );
+            run(&mut s, command, other.clone());
+            match what {
+                "hidden" => drop(run(&mut s, "browser.visibility", json!({"items": ["Other"], "visible": false}))),
+                // One upright edge on the target face, its two walls at 45 degrees to it.
+                "turned" => {
+                    drop(run(&mut s, "solid.move", json!({"bodies": ["Other"], "axis": [0, 0, 1], "angle": "-45 deg", "translate": [40, 10, 0]})))
+                }
+                _ => {}
+            }
+            let mut params = json!({"faces": [[20, 10, 15]], "target_face": [40, 10, 5]});
+            if let Some(body) = body {
+                params["body"] = json!(body);
+            }
+            let r = s.execute("solid.replace_face", &params);
+            if what == "turned" {
+                let said = r.unwrap_err().to_string();
+                assert!(said.contains("the target point [40, 10, 5] is on faces of Step and Other in different planes"), "{said}");
+                continue;
+            }
+            r.unwrap_or_else(|e| panic!("{what} {body:?}: {e}"));
+            let v = body_volume(&mut s, "Step");
+            assert!((v - 16000.0).abs() < 1e-6, "{what} {body:?}: {v}");
+        }
+    }
 }
 
 /// Replace Face on a named body takes the named body's face, though another body has a face a

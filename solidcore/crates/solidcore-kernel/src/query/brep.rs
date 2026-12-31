@@ -106,7 +106,7 @@ pub use ray::{
     LiveBrepObjects, SideObject, SidedFaceServices,
 };
 
-use core::cell::OnceCell;
+use core::cell::{Cell, OnceCell};
 
 use crate::curve::curve::Curve;
 use crate::error::intersect::IntersectFailure;
@@ -132,6 +132,7 @@ use crate::query::api_queries::surface_closest_point;
 use crate::query::edge as qe;
 use crate::query::face::{p1 as qf1, p3 as qf3};
 use crate::query::faces_continue::void_side_orientation;
+use crate::surface::procedural_blend::exact::circle_round_crossings;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::{p1 as bp1, p2 as bp2};
 use crate::topology::brep_cache::{
@@ -928,6 +929,16 @@ const CLASSIFY_RAYS: [(Vec3, Vec3); 3] = [
     (Vec3::new(0.0, 0.0, 1.0), Vec3::new(0.0, 0.0, -1.0)),
 ];
 
+/// Oblique lines after the axes: a symmetric solid can put every axial hit on an edge
+/// or vertex. [`BrepQuery::point_3d_classify`] fires along their unit directions.
+/// Together with the axes these bound classification to fourteen ray fires.
+const CLASSIFY_OBLIQUE_RAYS: [Vec3; 4] = [
+    Vec3::new(1.0, 2.0, 3.0),
+    Vec3::new(2.0, 3.0, 1.0),
+    Vec3::new(3.0, 1.0, 2.0),
+    Vec3::new(1.0, -3.0, 2.0),
+];
+
 /// The cylinders among `b`'s faces' surfaces, each as its axis's origin, its direction and its
 /// radius, read once for a query ([`BrepQuery::point_3d_classify`] keeps them).
 ///
@@ -952,6 +963,57 @@ fn body_cylinders(b: &Brep) -> Result<Vec<(Point3, Vec3, f64)>> {
     Ok(cylinders)
 }
 
+/// Face crossings of one classification ray. With a zero zone tolerance,
+/// rounding alone can put one bank of a tear just behind the other. Observe
+/// both before the nearest-hit solve discards the farther one. The usual
+/// one-face crossing allocates nothing.
+#[derive(Default)]
+struct RayFaces {
+    first: Cell<Option<(FaceId, f64)>>,
+    rest: Cell<Vec<(FaceId, f64)>>,
+}
+
+impl RayFaces {
+    fn record(&self, face: FaceId, distance: f64) {
+        if self.first.get().is_none() {
+            self.first.set(Some((face, distance)));
+        } else {
+            let mut rest = self.rest.take();
+            rest.push((face, distance));
+            self.rest.set(rest);
+        }
+    }
+
+    /// Only a tie on the chosen face of the same solid makes its side
+    /// uncertain. Edge and vertex hits are classified by their sectors.
+    fn same_region_contact(
+        self,
+        b: &Brep,
+        start: Point3,
+        hit: FaceId,
+        distance: f64,
+    ) -> Result<bool> {
+        let rest = self.rest.into_inner();
+        if rest.is_empty() {
+            return Ok(false);
+        }
+        // Numerical zero of the ray fire, independent of the query tolerance.
+        let zero = EFF_ZERO * (1.0 + start.max_dimension());
+        for (other, t) in self.first.into_inner().into_iter().chain(rest) {
+            if other == hit || (t - distance).abs() > zero {
+                continue;
+            }
+            let sides = face::p2::face_side_regions(b, hit)?;
+            for r in face::p2::face_side_regions(b, other)?.into_iter().flatten() {
+                if sides.contains(&Some(r)) && b.region(r)?.is_void() == 0 {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
 /// [`CLASSIFY_RAYS`] in the order [`BrepQuery::point_3d_classify`] fires them from `point`
 /// (not upstream): upstream's order, but an axis whose line through `point` runs tangent to
 /// one of `cylinders` ([`body_cylinders`]), or along its wall, within ten times `tol` goes after the others.
@@ -960,6 +1022,7 @@ fn body_cylinders(b: &Brep) -> Result<Vec<(Point3, Vec3, f64)>> {
 /// its graze costs 16 to 43 ms where a clean crossing costs under 0.2 ms. A point whose first
 /// axis grazes nothing fires exactly upstream's rays; where every axis grazes, the order is
 /// upstream's.
+/// The four oblique lines follow the axes in either case.
 fn classify_rays(cylinders: &[(Point3, Vec3, f64)], point: Point3, tol: f64) -> Vec<(Vec3, Vec3)> {
     let band = 10.0 * tol;
     let grazes = |d: Vec3| {
@@ -980,7 +1043,61 @@ fn classify_rays(cylinders: &[(Point3, Vec3, f64)], point: Point3, tol: f64) -> 
     let (clean, grazing): (Vec<_>, Vec<_>) = CLASSIFY_RAYS
         .into_iter()
         .partition(|&(forward, _)| !grazes(forward));
-    clean.into_iter().chain(grazing).collect()
+    clean
+        .into_iter()
+        .chain(grazing)
+        .chain(CLASSIFY_OBLIQUE_RAYS.into_iter().map(|d| (d, -d)))
+        .collect()
+}
+
+/// How far a ray's hit settles the region of its start.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum RayGrade {
+    /// The hit settles it.
+    Settled,
+    /// The ray meets nothing and passes no edge: its start is outside, unless an edge or vertex
+    /// hit before it says otherwise ([`region_from_rays`]).
+    Missed,
+    /// A hit on an edge or a vertex, with no edge passed before it.
+    Boundary,
+    /// Any other hit.
+    Uncertain,
+}
+
+/// The region the first ray that settles it finds. A hit on an edge or a vertex does not
+/// ([`BrepQuery::ray_hit_is_certain`]), so the next ray is fired; for a point that no ray
+/// settles the first such hit that passed no other edge answers, and without one the first
+/// uncertain hit, so that no body that could be classified is refused.
+///
+/// A ray that meets nothing settles it too, except where that first edge or vertex hit found
+/// another region: one of the two is then wrong, and it can be the miss (solidcraft#42727: from
+/// inside a hollowed cone, just under the seam of its rim's round). The next ray that settles it
+/// answers then, or a second miss.
+fn region_from_rays(
+    rays: impl IntoIterator<Item = (Vec3, Vec3)>,
+    mut fire: impl FnMut(Vec3) -> Result<Option<(Option<RegionId>, RayGrade)>>,
+) -> Result<RegionId> {
+    let (mut boundary, mut uncertain) = (None, None);
+    let mut missed = false;
+    for (forward, backward) in rays {
+        for direction in [forward, backward] {
+            match fire(direction)? {
+                Some((Some(region), RayGrade::Settled)) => return Ok(region),
+                Some((Some(region), RayGrade::Missed)) => {
+                    if missed || boundary.is_none_or(|b| b == region) {
+                        return Ok(region);
+                    }
+                    missed = true;
+                }
+                Some((found, RayGrade::Boundary)) => boundary = boundary.or(found),
+                Some((found, _)) => uncertain = uncertain.or(found),
+                None => {}
+            }
+        }
+    }
+    boundary
+        .or(uncertain)
+        .ok_or_else(|| SolidError::query(OP_CLASSIFY, QueryFailure::RegionNotFound))
 }
 
 /// The most pieces of one edge [`passes_edge`] looks at: a ray that runs along an edge meets the
@@ -1327,8 +1444,9 @@ pub fn face_hits_lent(
     let far = 2.0 * reach;
     let segment: Curve = create_line_segment(ray.origin, ray.origin + ray.direction * far)?.into();
     let along_ray = |p: Point3| (p - ray.origin).dot(ray.direction);
-    // each point found, with the face it was found on and whether in closed form (a plane's)
-    let mut points: Vec<(FaceId, Point3, bool)> = Vec::new();
+    // each point found, with the face it was found on, whether in closed form (a plane's), and
+    // the face's class of it where that is told already
+    let mut points: Vec<(FaceId, Point3, bool, FaceClass)> = Vec::new();
     // each stretch the ray lies along a face: the face and its range along the ray
     let mut stretches: Vec<(FaceId, f64, f64)> = Vec::new();
     let mut ends: Vec<(FaceId, Point3)> = Vec::new();
@@ -1350,12 +1468,31 @@ pub fn face_hits_lent(
             PlaneCrossing::Solve => {}
             PlaneCrossing::Clear => continue,
             PlaneCrossing::At(at) => {
-                points.extend(at.into_iter().map(|p| (f, p, true)));
+                points.extend(at.into_iter().map(|p| (f, p, true, None)));
                 continue;
             }
             PlaneCrossing::OnSphere(at) => {
-                points.extend(at.into_iter().map(|p| (f, p, false)));
+                points.extend(at.into_iter().map(|p| (f, p, false, None)));
                 continue;
+            }
+            PlaneCrossing::OnWhole(at) => {
+                let query = kept.query.get_or_insert_with(|| BrepQuery::of_brep(b));
+                let mut on = Vec::new();
+                let mut told = true;
+                for p in at {
+                    match round_place(k, b, query, f, p, (tolerance, solve_reach))? {
+                        RoundPlace::On(class) => on.push((f, p, true, class)),
+                        RoundPlace::Off => {}
+                        RoundPlace::NearItsEnd => {
+                            told = false;
+                            break;
+                        }
+                    }
+                }
+                if told {
+                    points.extend(on);
+                    continue;
+                }
             }
         }
         // each solve passed over where the segment is clear of a cylinder by its tolerance
@@ -1387,13 +1524,13 @@ pub fn face_hits_lent(
                     }
                 }
             }
-            points.extend(found.points.into_iter().map(|p| (f, p, false)));
+            points.extend(found.points.into_iter().map(|p| (f, p, false, None)));
         }
         // the 0.001 solve finds the shallow crossings the zone-tolerance one misses; its
         // points off the body fail the boundary check below
         if plain {
             if let Some(found) = solve(CURVE_TOLERANCE)? {
-                points.extend(found.points.into_iter().map(|p| (f, p, false)));
+                points.extend(found.points.into_iter().map(|p| (f, p, false, None)));
             }
         }
     }
@@ -1440,10 +1577,14 @@ pub fn face_hits_lent(
             add_hit(&mut hits, &faces, (f, None), end, at, tolerance);
         }
     }
-    for (found_on, point, closed_form) in points {
+    for (found_on, point, closed_form, class) in points {
         let distance = hit_distance(along_ray(point))?;
         let mut enters = None;
-        let entity = match face_class(k, b, found_on, point, tolerance)? {
+        let class = match class {
+            Some(class) => Some(class),
+            None => face_class(k, b, found_on, point, tolerance)?,
+        };
+        let entity = match class {
             Some((PointClassType::Face, uv)) => {
                 enters = goes_in(k, b, found_on, uv, ray)?;
                 Some(EntityRef::Face(found_on))
@@ -1528,6 +1669,69 @@ fn face_class(
     Ok(classified.map(|()| (pc.point_class(), uv)))
 }
 
+/// The class of a point by a face's own classifier, with the point's parameters on the face's
+/// surface ([`face_class`]); `None` where that is not told.
+type FaceClass = Option<(PointClassType, Point2)>;
+
+/// Where a crossing of a whole torus or cone lies against the face on it ([`round_place`]).
+enum RoundPlace {
+    /// On the face, away from its ends, with its class there.
+    On(FaceClass),
+    /// Off the face: none of its hits.
+    Off,
+    /// At an end of the face or a little beyond it: the solves, which keep to the face, decide.
+    NearItsEnd,
+}
+
+/// Where `point`, a crossing of the whole torus or cone that face `f` is part of, lies against
+/// the face. A round runs into its neighbours without a corner, so a little past its end the
+/// torus is still within `tolerance` of the face beside it: taken as a hit, a crossing there
+/// would be a second one a hair from that face's own. `tolerance` is the B-rep's and `reach` that
+/// of the solves; a point within ten times `reach` of the face's surface, but not on it, counts
+/// as near its end.
+///
+/// # Errors
+///
+/// A cancellation, and a failure of the B-rep's boundary solve.
+fn round_place(
+    k: &Kernel,
+    b: &mut BrepEdit<'_>,
+    query: &BrepQuery<'static>,
+    f: FaceId,
+    point: Point3,
+    (tolerance, reach): (f64, f64),
+) -> Result<RoundPlace> {
+    let class = face_class(k, b, f, point, tolerance)?;
+    match class {
+        Some((PointClassType::Face, _)) => return Ok(RoundPlace::On(class)),
+        Some((PointClassType::Unknown, _)) => return Ok(RoundPlace::Off),
+        // the seam of a round that goes all the way round is no end of it
+        Some(_) => {
+            if let Some(EntityRef::Edge(e)) = query.entity_at(k, b, point, tolerance)? {
+                if edge::face_on_both_sides(b, e, f)? {
+                    return Ok(RoundPlace::On(class));
+                }
+            }
+            return Ok(RoundPlace::NearItsEnd);
+        }
+        None => {}
+    }
+    // the surface a round is held on ends with the round, so a point past its end is off it
+    let Some(Some(surface)) = qf1::probe(face::p2::surface(b, f))? else {
+        return Ok(RoundPlace::NearItsEnd);
+    };
+    let nearest = qf1::probe(surface_closest_point(k, surface, point))?;
+    let Some(&uv) = nearest.as_ref().and_then(|n| n.uvs.first()) else {
+        return Ok(RoundPlace::NearItsEnd);
+    };
+    let on_surface = qf1::probe(surface.evaluate_point(k, uv))?;
+    if on_surface.is_some_and(|p| p.distance(point) > 10.0 * reach) {
+        Ok(RoundPlace::Off)
+    } else {
+        Ok(RoundPlace::NearItsEnd)
+    }
+}
+
 /// Whether `ray` goes into the material (`true`) or out of it where it crosses face `f` at the
 /// parameters `uv` ([`FaceHit::enters`]): the ray against the face's normal on its void side.
 /// `None` for a face with material on both sides or on neither, a crossing at less than about 3°
@@ -1561,12 +1765,16 @@ enum PlaneCrossing {
     Solve,
     /// The ray's segment passes the plane farther off than the reach: no point.
     Clear,
-    /// The segment crosses the surface at these points (a plane once, a cylinder's side at
-    /// most twice), none of them within the reach of the segment's ends.
+    /// The segment crosses the surface at these points (a plane once, a cylinder's or a cone's
+    /// side at most twice, a torus at most four times), none of them within the reach of the
+    /// segment's ends.
     At(Vec<Point3>),
     /// As [`Self::At`], on a sphere. At a pole the face's own classifier may not place a point,
     /// so one it does not know is the B-rep's boundary solve to place, as a solve's is.
     OnSphere(Vec<Point3>),
+    /// As [`Self::At`], on the whole of a torus or of a cone that leans, which the face may be a
+    /// part of: each point still has to be placed against the face ([`round_place`]).
+    OnWhole(Vec<Point3>),
 }
 
 /// The crossings `at`, distances along `ray`, of a round side in closed form, as
@@ -1601,14 +1809,17 @@ fn round_crossing(
     }
 }
 
-/// Where `ray`, over `0..far`, crosses the surface face `f` lies on, in closed form, for a
-/// plane, a cylinder or a sphere: [`PlaneCrossing::Clear`] when it does not come within `reach` of it
-/// there, [`PlaneCrossing::At`] the crossings. [`PlaneCrossing::Solve`] (the solves decide) for a
-/// face on any other surface; a ray lying within about 3° of a plane (`|n·d| < 0.05`) or of a
-/// cylinder's axis, or passing within `reach` of a cylinder's side without crossing it clearly,
-/// where the solves find stretches and grazes ([`crate::surface::cone::Cone::line_crossings`]);
-/// and a crossing within `reach` of either end of the segment. Whether a crossing is on the face
-/// is the face's to say ([`face_class`]).
+/// Where `ray`, over `0..far`, crosses the surface face `f` lies on, without a solve, for a
+/// plane, a cylinder, a cone, a sphere, a torus or the round of a circular edge
+/// ([`circle_round_crossings`]): [`PlaneCrossing::Clear`] when it does not come within `reach`
+/// of it there, [`PlaneCrossing::At`] the crossings ([`PlaneCrossing::OnWhole`] on a torus, a
+/// cone that leans, or such a round).
+/// [`PlaneCrossing::Solve`] (the solves decide) for a face on any other surface; a ray lying
+/// within about 3° of a plane (`|n·d| < 0.05`), of a cylinder's axis or of a cone's side, or
+/// passing within `reach` of a round side without crossing it clearly, where the solves find
+/// stretches and grazes ([`crate::surface::cone::Cone::line_crossings`]); and a crossing within
+/// `reach` of either end of the segment. Whether a crossing is on the face is the face's to say
+/// ([`face_class`]).
 ///
 /// # Errors
 ///
@@ -1621,13 +1832,32 @@ fn plane_crossing(b: &Brep, f: FaceId, ray: Ray, far: f64, reach: f64) -> Result
         SurfaceKind::Plane(plane) => plane,
         SurfaceKind::Cone(cone) => {
             let at = cone.line_crossings(ray.origin, ray.direction, reach);
-            return Ok(round_crossing(at, ray, far, reach, PlaneCrossing::At));
+            let found = if cone.is_cylinder() {
+                PlaneCrossing::At
+            } else {
+                PlaneCrossing::OnWhole
+            };
+            return Ok(round_crossing(at, ray, far, reach, found));
         }
         SurfaceKind::Sphere(sphere) => {
             let at = sphere.line_crossings(ray.origin, ray.direction, reach);
             return Ok(round_crossing(at, ray, far, reach, PlaneCrossing::OnSphere));
         }
-        _ => return Ok(PlaneCrossing::Solve),
+        SurfaceKind::Torus(torus) => {
+            let at = torus.line_crossings(ray.origin, ray.direction, reach);
+            return Ok(round_crossing(at, ray, far, reach, PlaneCrossing::OnWhole));
+        }
+        // a fillet round a circular edge is the revolved arc it was made as, with its torus
+        _ => {
+            let at = qf1::probe(circle_round_crossings(
+                surface,
+                ray.origin,
+                ray.direction,
+                reach,
+            ))?
+            .flatten();
+            return Ok(round_crossing(at, ray, far, reach, PlaneCrossing::OnWhole));
+        }
     };
     let (origin, normal, _) = plane.is_planar();
     let across = normal.dot(ray.direction);
@@ -1814,6 +2044,8 @@ pub struct BrepQuery<'a> {
     /// as upstream keeps them on the surfaces (`smsurf_GetSurfaceCache`).
     face_caches: KeptFaceCaches,
     bbox: OnceCell<Extent3d>,
+    /// The box [`Self::is_clear_of`] tests by, `None` where a face has no certified one.
+    holding_box: OnceCell<Option<Extent3d>>,
     /// The body's cylinders ([`body_cylinders`]), read at the first classification that fires
     /// rays and kept for the next (not upstream).
     cylinders: OnceCell<Vec<(Point3, Vec3, f64)>>,
@@ -1866,6 +2098,7 @@ impl<'a> BrepQuery<'a> {
     pub const fn from_proven(identity: ProvenBrepIdentity<'a>) -> Self {
         Self {
             identity,
+            holding_box: OnceCell::new(),
             cache: OnceCell::new(),
             face_caches: KeptFaceCaches::new(),
             bbox: OnceCell::new(),
@@ -1888,6 +2121,7 @@ impl<'a> BrepQuery<'a> {
         Self {
             identity: ProvenBrepIdentity::plain(identity),
             cache: OnceCell::from(cache),
+            holding_box: OnceCell::new(),
             face_caches: KeptFaceCaches::new(),
             bbox: OnceCell::new(),
             cylinders: OnceCell::new(),
@@ -1912,6 +2146,57 @@ impl<'a> BrepQuery<'a> {
         }
         let bbox = calculate_bounding_box(k, b, BoundingBoxOptions::default())?;
         Ok(*self.bbox.get_or_init(|| bbox))
+    }
+
+    /// (Not upstream) Whether `point` lies further than `tolerance` from a box that holds the whole
+    /// of `b`, made once for the query. A point that does is in `b`'s infinite region, whatever a
+    /// ray from it would meet. The box is [`Self::bounding_box`] widened by each face's certified
+    /// box ([`face_ray_box`]) grown by the face's tolerance: the loose one holds a face linear in one direction by its edges
+    /// alone, past which it can bulge (#30729), and an offset face by the normals at the corners of
+    /// their range alone. `false` where a face has no certified box.
+    ///
+    /// # Errors
+    ///
+    /// A cancellation.
+    pub(crate) fn is_clear_of(
+        &self,
+        k: &Kernel,
+        b: &mut Brep,
+        point: Point3,
+        tolerance: f64,
+    ) -> Result<bool> {
+        let holding = if let Some(&kept) = self.holding_box.get() {
+            kept
+        } else {
+            let made = self.make_holding_box(k, b)?;
+            *self.holding_box.get_or_init(|| made)
+        };
+        Ok(holding.is_some_and(|x| !x.contains_point(point, tolerance)))
+    }
+
+    /// The box of [`Self::is_clear_of`].
+    ///
+    /// # Errors
+    ///
+    /// A cancellation.
+    fn make_holding_box(&self, k: &Kernel, b: &mut Brep) -> Result<Option<Extent3d>> {
+        let Some(mut held) = qf1::probe(self.bounding_box(k, b))? else {
+            return Ok(None);
+        };
+        let Some(faces) = qf1::probe(bp1::faces(b, None))? else {
+            return Ok(None);
+        };
+        for f in faces {
+            k.check_cancelled(OP_CLASSIFY)?;
+            let certified = face_ray_box(k, b, f)?.filter(|x| !x.has_negative_volume());
+            let tolerance = qf1::probe(face::p2::tolerance(b, f))?;
+            let (Some(mut face_box), Some(tolerance)) = (certified, tolerance) else {
+                return Ok(None);
+            };
+            face_box.expand_absolute(tolerance.max(0.0));
+            held = held.union(&face_box);
+        }
+        Ok(Some(held))
     }
 
     /// The base identities (without proven overrides).
@@ -2175,10 +2460,15 @@ impl<'a> BrepQuery<'a> {
     /// lies on (`BrepPointSolve`, `SM_SO_INTERSECT`, single solution) is the answer when
     /// there is one. Otherwise the region: the only one when there is one, else the
     /// region a ray fire ([`bp2::ray_fire`]) from the point finds along `+x` (then `-x`
-    /// when that fails), then `+y`/`-y`, then `+z`/`-z` while none was found. A ray whose
-    /// hit is on one face alone, on that face's boundary within tolerance, or that passes an edge
-    /// within its tolerance before its hit, is passed over for the next, and its region answers
-    /// only where no other ray does. The ray
+    /// when that fails), then `+y`/`-y`, then `+z`/`-z`, then four oblique lines in both
+    /// directions. Only a transverse hit in a face's interior, or a ray with no hit,
+    /// settles a region, and only where the ray passes no edge within its tolerance before
+    /// that hit. A ray with no hit that contradicts an edge or vertex hit before it waits for
+    /// one more. A boundary hit can be a near miss snapped onto an edge or vertex, whose
+    /// sectors need not contain the original ray. Ambiguous rays are passed over; the first
+    /// one's region answers only where none of the fourteen rays settles it. The point's
+    /// tolerance is used for the boundary test at the origin; remote ray solves use the
+    /// body's zone tolerance. The ray
     /// fires may make missing UV trim curves on `b` (upstream's `const` method makes them
     /// too); a caller holding the B-rep shared classifies on a copy.
     ///
@@ -2314,16 +2604,21 @@ impl<'a> BrepQuery<'a> {
             let c = body_cylinders(target.shared())?;
             self.cylinders.get_or_init(|| c)
         };
-        let rays = classify_rays(cylinders, point, point_zone_tol_3d);
+        let ray_tol = brep_zone_tol_3d(k, target.shared(), SmallTopoType::NormalSize);
+        let rays = classify_rays(cylinders, point, ray_tol);
         let edges = if let Some(edges) = self.edge_boxes.get() {
             edges
         } else {
             let edges = edge_boxes(k, target.shared())?;
             self.edge_boxes.get_or_init(|| edges)
         };
-        // the region a ray finds, and whether its hit is certain; `None` where the ray fails
-        let mut fire = |direction: Vec3| -> Result<Option<(Option<RegionId>, bool)>> {
+        // the region a ray finds, and how far its hit settles it; `None` where the ray fails
+        let fire = |direction: Vec3| -> Result<Option<(Option<RegionId>, RayGrade)>> {
+            // a hit's parameter is a length along the unit direction: the edges the ray passes
+            // are measured along the same one
+            let direction = direction.unitize()?;
             let b = target.mutable()?;
+            let faces = RayFaces::default();
             let fired = self.cache(k, b).and_then(|cache| {
                 let bbox = self.bounding_box(k, b)?;
                 bp2::ray_fire_with_bbox_and_solver(
@@ -2332,10 +2627,10 @@ impl<'a> BrepQuery<'a> {
                     bbox,
                     point,
                     direction,
-                    point_zone_tol_3d,
+                    ray_tol,
                     None,
                     |b, point, options| {
-                        solve_mutable_brep_point_kept(
+                        ray::solve_with_ray_faces(
                             k,
                             b,
                             &identity,
@@ -2343,6 +2638,7 @@ impl<'a> BrepQuery<'a> {
                             &self.face_caches,
                             point,
                             options,
+                            Some(&faces),
                         )
                     },
                 )
@@ -2351,51 +2647,46 @@ impl<'a> BrepQuery<'a> {
                 return Ok(None);
             };
             let hit = &fired.intersection;
-            let certain = match (hit.point_class(), hit.object()) {
-                (PointClassType::Face, Some(EntityRef::Face(face))) => {
-                    let b = target.mutable()?;
-                    !self.on_face_boundary(k, b, face, hit.uv_param(), point_zone_tol_3d)?
-                }
-                _ => true,
-            };
             // the distance to what the ray meets, without end where it meets nothing
             let reach = hit.object().map_or(f64::INFINITY, |_| hit.pre_snap_param());
             let met = match hit.object() {
                 Some(EntityRef::Edge(e)) => Some(e),
                 _ => None,
             };
-            let certain = certain
-                && !passes_an_edge(k, target.shared(), edges, point, direction, reach, met)?;
-            Ok(Some((fired.region, certain)))
-        };
-        // Not upstream (solidcraft#36483): a face takes hits a tolerance beyond its edges, so a
-        // ray whose hit is on one face alone, on that face's boundary, may only pass by the
-        // face, and the side of that face says nothing certain about the start. The next ray is
-        // fired, and the first such answer is kept for a point no ray settles. A hit that two
-        // faces share is an edge or a vertex by now, and classified by it.
-        // A ray that passes an edge before its hit is no more certain (solidcraft#29727): it can
-        // slip between the edge's faces, and miss the body's boundary there.
-        let mut region = None;
-        let mut uncertain = None;
-        for (forward, backward) in rays {
-            for direction in [forward, backward] {
-                match fire(direction)? {
-                    Some((found, true)) => {
-                        region = found;
-                        break;
+            // A ray that passes an edge before its hit is not certain (solidcraft#29727): it can
+            // slip between the edge's faces, and miss the body's boundary there.
+            // Nor is one whose hit lies in two face interiors of one solid (solidcraft#42329).
+            let settles = self.ray_hit_is_certain(k, target.mutable()?, hit, direction, ray_tol)?
+                && match (hit.point_class(), hit.object()) {
+                    (PointClassType::Face, Some(EntityRef::Face(face))) => {
+                        !faces.same_region_contact(target.shared(), point, face, hit.deviation())?
                     }
-                    Some((found, false)) => uncertain = uncertain.or(found),
-                    None => {}
+                    _ => true,
+                };
+            let grade = if settles {
+                if hit.object().is_none() {
+                    RayGrade::Missed
+                } else {
+                    RayGrade::Settled
                 }
-            }
-            if region.is_some() {
-                break;
-            }
-        }
-
-        let region = region
-            .or(uncertain)
-            .ok_or_else(|| SolidError::query(OP_CLASSIFY, QueryFailure::RegionNotFound))?;
+            } else if matches!(
+                hit.object(),
+                Some(EntityRef::Edge(_) | EntityRef::Vertex(_))
+            ) {
+                RayGrade::Boundary
+            } else {
+                RayGrade::Uncertain
+            };
+            let grade = if grade != RayGrade::Uncertain
+                && passes_an_edge(k, target.shared(), edges, point, direction, reach, met)?
+            {
+                RayGrade::Uncertain
+            } else {
+                grade
+            };
+            Ok(Some((fired.region, grade)))
+        };
+        let region = region_from_rays(rays, fire)?;
 
         // load output
         pc.set_class_object(PointClassType::Region, Some(EntityRef::Region(region)));
@@ -2404,8 +2695,47 @@ impl<'a> BrepQuery<'a> {
         Ok(pc)
     }
 
-    /// Whether `uv` of face `f` is on one of the face's edges or vertices, within the tolerances
-    /// a ray's hits on the face are taken at. A classification the kernel cannot make says no.
+    /// Whether the hit settles the start's region. Remote boundary hits are not certified
+    /// crossings: local tolerances can promote a near miss to an edge or vertex. A face hit
+    /// must be in the trim's interior and transverse to the ray, including on a periodic
+    /// surface (a seam is still a boundary for this test).
+    fn ray_hit_is_certain(
+        &self,
+        k: &Kernel,
+        b: &mut Brep,
+        hit: &PointClassification<EntityRef>,
+        direction: Vec3,
+        zone_tol_3d: f64,
+    ) -> Result<bool> {
+        match (hit.point_class(), hit.object()) {
+            (PointClassType::Unknown, None) => Ok(true), // the ray missed the body
+            (PointClassType::Face, Some(EntityRef::Face(f))) => {
+                if self.on_face_boundary(k, b, f, hit.uv_param(), zone_tol_3d)? {
+                    return Ok(false);
+                }
+                let Some(surface) = b.face(f)?.surface.as_ref() else {
+                    return Ok(false);
+                };
+                let normal = native_failure(surface.evaluate_normal(
+                    k,
+                    hit.uv_param(),
+                    Side::Left,
+                    Side::Left,
+                ))?;
+                Ok(normal.is_some_and(|n| {
+                    n.x.is_finite()
+                        && n.y.is_finite()
+                        && n.z.is_finite()
+                        && n.length_squared() > crate::math::EFF_ZERO_SQ
+                        && !n.is_perpendicular_to(direction, crate::math::EFF_ZERO_DEG)
+                }))
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Whether `uv` of face `f` is outside the unambiguous interior, within the tolerances
+    /// a ray's hits on the face are taken at. An unavailable classification is ambiguous.
     ///
     /// # Errors
     ///
@@ -2429,11 +2759,7 @@ impl<'a> BrepQuery<'a> {
             self.face_caches
                 .point_classify(k, b, f, uv, &mut pc, options),
         )?;
-        Ok(classified.is_some()
-            && matches!(
-                pc.point_class(),
-                PointClassType::Edge | PointClassType::Vertex
-            ))
+        Ok(classified.is_none() || pc.point_class() != PointClassType::Face)
     }
 }
 
@@ -3148,6 +3474,45 @@ mod tests {
         assert!(trim_count(&b) > 0, "the trims are made on the box itself");
     }
 
+    #[test]
+    fn only_a_second_face_of_the_hit_solid_at_the_hit_distance_is_a_contact() {
+        use crate::boolean::api_brep::combine_disjoint_breps;
+        use crate::primitive::api_primitives::create_box;
+
+        let mut k = Kernel::default();
+        let a = create_box(&mut k, Point3::ZERO, 1., 1., 1.).unwrap();
+        let b = create_box(&mut k, Point3::new(1., 0., 0.), 1., 1., 1.).unwrap();
+        let mut both = combine_disjoint_breps(&mut k, vec![a, b]).unwrap();
+        let query = BrepQuery::of_brep(&both);
+        let mut face_at = |origin, direction| {
+            let ray = Ray::new(origin, direction).unwrap();
+            query
+                .first_face_hit(&k, &mut both, ray)
+                .unwrap()
+                .unwrap()
+                .face
+        };
+        let x = Vec3::new(1., 0., 0.);
+        let left = face_at(Point3::new(-1., 0.5, 0.5), x);
+        let right = face_at(Point3::new(3., 0.5, 0.5), -x);
+        let bottom = face_at(Point3::new(0.5, 0.5, -1.), Vec3::new(0., 0., 1.));
+
+        // Feed the two solves in both orders. A duplicate of one face, a
+        // second solid across a common void, and a real gap are not ties.
+        let contact = |a, b, delta| {
+            let hits = RayFaces::default();
+            hits.record(a, 1.0 + delta);
+            hits.record(b, 1.0);
+            hits.same_region_contact(&both, Point3::ZERO, left, 1.0)
+                .unwrap()
+        };
+        assert!(contact(bottom, left, f64::EPSILON));
+        assert!(contact(left, bottom, 0.0));
+        assert!(!contact(left, left, 0.0));
+        assert!(!contact(right, left, 0.0));
+        assert!(!contact(bottom, left, 1e-8));
+    }
+
     /// A ray that enters a 100 mm cube 0.001 mm from a vertical edge and leaves 0.001 mm from
     /// the same edge: the entry point is not on the edge (it is 0.001 mm off it, far outside
     /// the edge's tolerance), so the hit is a hit on the face it enters, and the ray start is
@@ -3174,6 +3539,485 @@ mod tests {
             "{:?}",
             hit.intersection
         );
+    }
+
+    /// Two disjoint exact boxes: [0, 1] x [-1, 1] x [0, 1], and a unit box with local
+    /// axes (0.6, -0.8, 0) and (0.8, 0.6, 0), its leftmost edge at (1.0001, 0, z),
+    /// starting at z = 0.5002. From (0.5, 0, 0.75)
+    /// the +x ray exits the first at distance 0.5 and enters the second at 0.5001.
+    /// The scale-based tie band exceeds 0.0001. With a point tolerance of 0.0005 both
+    /// survive, and the old selection prefers the later edge to the earlier face. The
+    /// edge's backward sector is void, although the start is inside the first box.
+    #[test]
+    fn a_nearby_later_edge_does_not_put_an_interior_point_in_the_void() {
+        use crate::primitive::api_primitives::create_box;
+        use crate::topology::brep::mirror::transform_matrix;
+
+        // Repeat with wide local edge zones: even the body's ray tolerance then retains
+        // the later edge. That ambiguous hit must yield to another ray, rather than to
+        // the sector of an edge that the first ray reaches after leaving the material.
+        for (wide_edges, short_ends) in [(false, false), (true, false), (false, true)] {
+            let mut k = Kernel::default();
+            let first = create_box(&mut k, Point3::new(0.0, -1.0, 0.0), 1.0, 2.0, 1.0).unwrap();
+            let mut second = create_box(&mut k, Point3::ZERO, 1.0, 1.0, 1.0).unwrap();
+            transform_matrix(
+                &mut k,
+                &mut second,
+                &[
+                    [0.6, -0.8, 0.0, 0.0],
+                    [0.8, 0.6, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                    [1.0001, 0.0, 0.5002, 1.0],
+                ],
+                false,
+            )
+            .unwrap();
+            let mut b = crate::boolean::api_brep::boolean_union(&mut k, first, second).unwrap();
+            if wide_edges {
+                let edges: Vec<_> = b.edges().ids().collect();
+                for e in edges {
+                    edge::set_tolerance(&mut b, e, 5e-4, true, true).unwrap();
+                }
+            }
+            if short_ends {
+                // Every edge is a line of length 1 or 2. Remove exactly 4e-4 at each
+                // end, leaving the exact face planes and corner positions unchanged.
+                // From (0.5, 0, 0.5), +x then passes 2e-4 below the second box's
+                // corner, inside its vertex zone but off every shortened edge.
+                let edges: Vec<_> = b.edges().ids().collect();
+                for e in edges {
+                    let record = b.edge(e).unwrap();
+                    let ivl = record.interval;
+                    let curve = record.curve.as_ref().unwrap();
+                    let length = curve
+                        .evaluate_point(&k, ivl.min())
+                        .unwrap()
+                        .distance(curve.evaluate_point(&k, ivl.max()).unwrap());
+                    let step = ivl.length() * 4e-4 / length;
+                    edge::set_interval(
+                        &mut b,
+                        e,
+                        &Extent1d::from_min_max(ivl.min() + step, ivl.max() - step),
+                    )
+                    .unwrap();
+                }
+                let vertices: Vec<_> = b.vertices().ids().collect();
+                for v in vertices {
+                    vertex::set_tolerance(&mut b, v, 5e-4, true, false).unwrap();
+                }
+            }
+            let mut classifier = BrepClassifier::of_brep(&b);
+            for tol in [2e-5, 5e-4] {
+                for (p, material) in [
+                    (Point3::new(0.5, 0.0, 0.75), true),
+                    (Point3::new(0.5, 0.0, 0.5), true),
+                    (Point3::new(0.5, 0.01, 0.5), true),
+                    (Point3::new(-0.01, 0.0, 0.5), false),
+                    (Point3::new(1.1, 0.0, 0.75), true),
+                    (Point3::new(1.1, 0.2, 0.75), false),
+                ] {
+                    let pc = classifier.point_3d_classify(&k, p, tol, true).unwrap();
+                    let Some(EntityRef::Region(r)) = pc.object() else {
+                        panic!("expected a region at {p:?}: {pc:?}");
+                    };
+                    assert_eq!(
+                        crate::mass::integrator::properties::region_material(classifier.brep(), r)
+                            .unwrap(),
+                        material,
+                        "{p:?}, tolerance {tol}, wide edges {wide_edges}, short ends {short_ends}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The rotation's columns are orthonormal (their entries are 1/3 and +/-2/3).
+    /// Each axial ray from the centre of [-1, 1]^3 then hits an edge: in local
+    /// coordinates two components tie at +/-1. The oblique (1, 2, 3) ray has local
+    /// components (11, -2, -1)/3 and reaches a face interior instead.
+    #[test]
+    fn oblique_rays_settle_a_box_whose_axial_hits_are_all_edges() {
+        let mut k = Kernel::default();
+        let mut b = crate::primitive::api_primitives::create_box(
+            &mut k,
+            Point3::new(-1.0, -1.0, -1.0),
+            2.0,
+            2.0,
+            2.0,
+        )
+        .unwrap();
+        let a = 1.0 / 3.0;
+        let c = 2.0 / 3.0;
+        crate::topology::brep::mirror::transform_matrix(
+            &mut k,
+            &mut b,
+            &[
+                [a, c, c, 0.0],
+                [c, a, -c, 0.0],
+                [-c, c, -a, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            false,
+        )
+        .unwrap();
+        let query = BrepQuery::of_brep(&b);
+        let tol = brep_zone_tol_3d(&k, &b, SmallTopoType::NormalSize);
+        for (forward, backward) in CLASSIFY_RAYS {
+            for d in [forward, backward] {
+                let hit = query.ray_fire_live(&k, &mut b, Point3::ZERO, d, tol, None);
+                // A sector solve can itself refuse; it must never turn a boundary hit
+                // into a certified crossing just because its votes happen to agree.
+                if let Ok(hit) = hit {
+                    assert!(!query
+                        .ray_hit_is_certain(&k, &mut b, &hit.intersection, d, tol)
+                        .unwrap());
+                }
+            }
+        }
+        // (1, 2, 3) itself settles the centre: a certain hit, on a face
+        let d = CLASSIFY_OBLIQUE_RAYS[0];
+        let hit = query
+            .ray_fire_live(&k, &mut b, Point3::ZERO, d, tol, None)
+            .unwrap()
+            .intersection;
+        assert_eq!(hit.point_class(), PointClassType::Face);
+        assert!(query.ray_hit_is_certain(&k, &mut b, &hit, d, tol).unwrap());
+        for p in [Point3::ZERO, Point3::new(0.01, -0.02, 0.03)] {
+            let pc = query.point_3d_classify(&k, &mut b, p, tol, true).unwrap();
+            let Some(EntityRef::Region(r)) = pc.object() else {
+                panic!("expected an interior region: {pc:?}");
+            };
+            assert!(crate::mass::integrator::properties::region_material(&b, r).unwrap());
+        }
+    }
+
+    /// The unit cube, with x = 1 split along y = z into two coplanar triangles.
+    /// From its centre the +x ray meets both triangles at (1, 0.5, 0.5), one
+    /// geometric crossing. Points just to either side of that diagonal stay inside.
+    #[test]
+    fn a_coplanar_face_split_is_an_ambiguous_ray_and_not_a_double_crossing() {
+        use crate::geom::tol::USE_DEFAULT;
+        use crate::topology::brep::{p3, p5, p8};
+        use crate::topology::loopuse::notify_ref;
+
+        let mut k = Kernel::default();
+        let mut b = p3::new_brep(&mut k, USE_DEFAULT, USE_DEFAULT).unwrap();
+        let outside = b.infinite_region();
+        let p = Point3::new;
+        let polygons = [
+            vec![
+                p(0.0, 0.0, 0.0),
+                p(0.0, 1.0, 0.0),
+                p(1.0, 1.0, 0.0),
+                p(1.0, 0.0, 0.0),
+            ],
+            vec![
+                p(0.0, 0.0, 1.0),
+                p(1.0, 0.0, 1.0),
+                p(1.0, 1.0, 1.0),
+                p(0.0, 1.0, 1.0),
+            ],
+            vec![
+                p(0.0, 0.0, 0.0),
+                p(1.0, 0.0, 0.0),
+                p(1.0, 0.0, 1.0),
+                p(0.0, 0.0, 1.0),
+            ],
+            vec![
+                p(0.0, 1.0, 0.0),
+                p(0.0, 1.0, 1.0),
+                p(1.0, 1.0, 1.0),
+                p(1.0, 1.0, 0.0),
+            ],
+            vec![
+                p(0.0, 0.0, 0.0),
+                p(0.0, 0.0, 1.0),
+                p(0.0, 1.0, 1.0),
+                p(0.0, 1.0, 0.0),
+            ],
+            vec![p(1.0, 0.0, 0.0), p(1.0, 1.0, 0.0), p(1.0, 1.0, 1.0)],
+            vec![p(1.0, 0.0, 0.0), p(1.0, 1.0, 1.0), p(1.0, 0.0, 1.0)],
+        ];
+        let mut state = bp2::ArenaNotifyState::new(&b);
+        let mut env = state.env(None);
+        let mut marks = crate::topology::topology_traverser::Marks::default();
+        let this_face = |f| notify_ref(EntityRef::Face(f));
+        for polygon in polygons {
+            let curves: Vec<Curve> = polygon
+                .iter()
+                .zip(polygon.iter().cycle().skip(1))
+                .map(|(&a, &b)| Curve::from(create_line_segment(a, b).unwrap()))
+                .collect();
+            p8::create_planar_face_with_3d_curves(
+                &mut k,
+                &mut b,
+                outside,
+                &curves,
+                1e-5,
+                &mut p8::FaceBuildEnv {
+                    env: &mut env,
+                    marks: &mut marks,
+                    this_face: &this_face,
+                },
+            )
+            .unwrap();
+        }
+        let keys = |object| bp2::caller_cache_key(env.key_of, object);
+        p5::stitch_and_orient_with_identity(
+            &mut k,
+            &mut b,
+            &p5::StitchAndOrientOptions::default(),
+            Some(BrepIdentity {
+                keys: &keys,
+                ..BrepIdentity::default()
+            }),
+        )
+        .unwrap();
+        b.refresh_cached_topology();
+        let query = BrepQuery::of_brep(&b);
+        let direction = Vec3::new(1.0, 0.0, 0.0);
+        let hit = query
+            .ray_fire_live(&k, &mut b, p(0.5, 0.5, 0.5), direction, 1e-5, None)
+            .unwrap();
+        assert!(!query
+            .ray_hit_is_certain(&k, &mut b, &hit.intersection, direction, 1e-5)
+            .unwrap());
+        for (point, material) in [
+            (p(0.5, 0.5, 0.5), true),
+            (p(0.5, 0.5, 0.49), true),
+            (p(0.5, 0.5, 0.51), true),
+            (p(1.1, 0.5, 0.5), false),
+        ] {
+            let pc = query
+                .point_3d_classify(&k, &mut b, point, 1e-5, true)
+                .unwrap();
+            let Some(EntityRef::Region(r)) = pc.object() else {
+                panic!("expected a region: {pc:?}");
+            };
+            assert_eq!(
+                crate::mass::integrator::properties::region_material(&b, r).unwrap(),
+                material
+            );
+        }
+    }
+
+    /// The wall is thinner than the point's tolerance, but the start is a full unit
+    /// away: x = 0 and x = 1e-4 are distinct crossings, not a boundary at the origin.
+    /// At the wall's middle the same wide origin tolerance does mean boundary.
+    #[test]
+    fn a_wide_point_zone_does_not_merge_remote_thin_wall_crossings() {
+        let mut k = Kernel::default();
+        let b = crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 1e-4, 1.0, 1.0)
+            .unwrap();
+        let mut classifier = BrepClassifier::of_brep(&b);
+        for x in [-1.0, 1.0] {
+            let pc = classifier
+                .point_3d_classify(&k, Point3::new(x, 0.5, 0.5), 5e-4, true)
+                .unwrap();
+            assert_eq!(pc.object(), b.infinite_region().map(EntityRef::Region));
+        }
+        let boundary = classifier
+            .point_3d_classify(&k, Point3::new(5e-5, 0.5, 0.5), 5e-4, true)
+            .unwrap();
+        assert_eq!(boundary.point_class(), PointClassType::Face);
+        let inside = classifier
+            .point_3d_classify(&k, Point3::new(5e-5, 0.5, 0.5), 1e-6, true)
+            .unwrap();
+        let Some(EntityRef::Region(r)) = inside.object() else {
+            panic!("expected an interior region: {inside:?}");
+        };
+        assert!(
+            crate::mass::integrator::properties::region_material(classifier.brep(), r).unwrap()
+        );
+    }
+
+    /// On the unit cylinder the +x exit from the axis is its periodic seam. The
+    /// line (-2, 1, 0.5) + t(1, 0, 0) is tangent at (0, 1, 0.5), in the side's
+    /// interior. Neither hit is a transverse face-interior crossing.
+    #[test]
+    fn a_seam_or_tangent_hit_does_not_settle_a_region() {
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_cylinder(&mut k, Point3::ZERO, 1.0, 1.0)
+                .unwrap();
+        let query = BrepQuery::of_brep(&b);
+        let direction = Vec3::new(1.0, 0.0, 0.0);
+        for origin in [Point3::new(0.0, 0.0, 0.5), Point3::new(-2.0, 1.0, 0.5)] {
+            let face_hit = query
+                .first_face_hit(&k, &mut b, Ray::new(origin, direction).unwrap())
+                .unwrap()
+                .unwrap();
+            let mut hit = PointClassification::new(1e-5);
+            hit.set_class_object(PointClassType::Face, Some(EntityRef::Face(face_hit.face)));
+            hit.set_uv_param(face_hit.uv);
+            assert!(!query
+                .ray_hit_is_certain(&k, &mut b, &hit, direction, 1e-5)
+                .unwrap());
+        }
+        for (p, material) in [
+            (Point3::new(0.0, 0.0, 0.5), true),
+            (Point3::new(-2.0, 1.0, 0.5), false),
+            (Point3::new(0.0, 0.99, 0.5), true),
+            (Point3::new(0.0, 1.01, 0.5), false),
+        ] {
+            let pc = query.point_3d_classify(&k, &mut b, p, 1e-5, true).unwrap();
+            let Some(EntityRef::Region(r)) = pc.object() else {
+                panic!("expected a region: {pc:?}");
+            };
+            assert_eq!(
+                crate::mass::integrator::properties::region_material(&b, r).unwrap(),
+                material
+            );
+        }
+    }
+
+    /// The production directions with the stopping rule: a certain ray answers over every
+    /// uncertain one before it, the first uncertain region answers where no ray is certain, and
+    /// rays that find no region at all are an error.
+    #[test]
+    fn a_certain_ray_answers_over_uncertain_ones() {
+        let (first, other) = (RegionId::from_index(1), RegionId::from_index(2));
+        let rays = || classify_rays(&[], Point3::ZERO, 1e-5);
+        let mut fired = 0;
+        let settled = region_from_rays(rays(), |_| {
+            fired += 1;
+            Ok(Some(if fired == 14 {
+                (Some(other), RayGrade::Settled)
+            } else {
+                (Some(first), RayGrade::Uncertain)
+            }))
+        });
+        assert_eq!((settled.unwrap(), fired), (other, 14));
+        fired = 0;
+        let unsettled = region_from_rays(rays(), |_| {
+            fired += 1;
+            let found = if fired == 1 { first } else { other };
+            Ok(Some((Some(found), RayGrade::Uncertain)))
+        });
+        assert_eq!((unsettled.unwrap(), fired), (first, 14));
+        // an edge hit that passed no other edge answers over an uncertain one before it
+        fired = 0;
+        let boundary = region_from_rays(rays(), |_| {
+            fired += 1;
+            Ok(Some(if fired == 2 {
+                (Some(other), RayGrade::Boundary)
+            } else {
+                (Some(first), RayGrade::Uncertain)
+            }))
+        });
+        assert_eq!((boundary.unwrap(), fired), (other, 14));
+        for found in [None, Some((None, RayGrade::Settled))] {
+            let none = region_from_rays(rays(), |_| Ok(found));
+            assert_eq!(
+                none.unwrap_err().query_failure(),
+                Some(&QueryFailure::RegionNotFound)
+            );
+        }
+    }
+
+    /// A miss after an edge or vertex hit that found another region waits for one more ray that
+    /// settles it, or a second miss; any other miss answers at once.
+    #[test]
+    fn a_miss_after_an_edge_hit_that_disagrees_waits_for_another_ray() {
+        use RayGrade::{Boundary, Missed, Settled, Uncertain};
+        type Hits<'a> = &'a [(RegionId, RayGrade)];
+        let (outside, inside) = (RegionId::from_index(0), RegionId::from_index(1));
+        // the hits in the order of the rays, the last one repeated; the answer and the rays fired
+        let cases: [(Hits<'_>, RegionId, usize); 5] = [
+            (
+                &[(inside, Boundary), (outside, Missed), (inside, Settled)],
+                inside,
+                3,
+            ),
+            (&[(inside, Boundary), (outside, Missed)], outside, 3),
+            (
+                &[(inside, Boundary), (outside, Missed), (outside, Uncertain)],
+                inside,
+                14,
+            ),
+            (&[(outside, Boundary), (outside, Missed)], outside, 2),
+            (&[(outside, Missed)], outside, 1),
+        ];
+        for (hits, answer, rays) in cases {
+            let mut fired = 0;
+            let region = region_from_rays(classify_rays(&[], Point3::ZERO, 1e-5), |_| {
+                let (region, grade) = hits[fired.min(hits.len() - 1)];
+                fired += 1;
+                Ok(Some((Some(region), grade)))
+            });
+            assert_eq!((region.unwrap(), fired), (answer, rays), "{hits:?}");
+        }
+    }
+
+    /// Rays at 45 degrees past each edge of a 10 mm cube, from outside: entering through the face
+    /// with normal `into` and leaving through the one with normal `out` in the same place, on the
+    /// edge and 1e-7 to either side. Moved out along `into`, the ray meets the plane of `out` 1e-7
+    /// beyond the edge and that of `into` 1.4e-7 further on: both within the edge's tolerance
+    /// (1e-5), the edge 7e-8 off the ray. At a ray tolerance of 1e-12 the hit on `out` can be left
+    /// alone, met from inside. Every start is outside.
+    #[test]
+    fn a_ray_that_meets_one_face_at_its_edge_is_classed_by_the_edge_k360() {
+        let mut k = Kernel::default();
+        let half = Vec3::new(5.0, 5.0, 5.0);
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, -half, 10.0, 10.0, 10.0).unwrap();
+        let query = BrepQuery::of_brep(&b);
+        let outside = b.infinite_region();
+        let normals = [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z];
+        for out in normals {
+            for into in normals {
+                if out.dot(into) != 0.0 {
+                    continue;
+                }
+                for off in [-1e-7, 0.0, 1e-7] {
+                    let direction = (out - into).unitize().unwrap();
+                    let start = 5.0 * out + (5.0 + off) * into - 7.0 * direction;
+                    let hit = query
+                        .ray_fire_live(&k, &mut b, start, direction, EFF_ZERO, None)
+                        .unwrap();
+                    let seen = &hit.intersection;
+                    assert_eq!(hit.region, outside, "{out:?} {into:?} {off}: {seen:?}");
+                }
+            }
+        }
+    }
+
+    /// A pick's ray (`ray_fire_kept`) straight down on a 10 mm cube whose edges and vertices have a
+    /// tolerance of 0.1, as an imported body can, 0.05 from the edge of its top: it answers the top,
+    /// 10 below its start, not the edge, along whose other face it runs.
+    #[test]
+    fn a_pick_beside_an_edge_of_wide_tolerance_answers_the_face_k360() {
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0)
+                .unwrap();
+        for e in bp1::edges(&b, None).unwrap() {
+            b.edge_mut(e).unwrap().tolerance = 0.1;
+        }
+        for v in bp1::vertices(&b, None).unwrap() {
+            b.vertex_mut(v).unwrap().tolerance = 0.1;
+        }
+        let query = BrepQuery::of_brep(&b);
+        let identity = query.effective_identity();
+        let cache = query.cache(&k, &b).unwrap();
+        let hit = bp2::ray_fire_kept(
+            &k,
+            &mut b,
+            identity.brep_id,
+            cache,
+            query.face_caches(),
+            identity.keys,
+            identity.owner_of,
+            Point3::new(5.0, 0.05, 20.0),
+            -Vec3::Z,
+            1e-5,
+            None,
+        )
+        .unwrap();
+        let seen = &hit.intersection;
+        assert_eq!(seen.point_class(), PointClassType::Face, "{seen:?}");
+        assert!((seen.deviation() - 10.0).abs() < 1e-9, "{seen:?}");
+        assert_eq!(hit.region, b.infinite_region());
     }
 
     /// A ray along +x at y = 3, z = 10 crosses the side of the radius-5 cylinder about z at
@@ -3463,6 +4307,113 @@ mod tests {
             }
         }
         assert!(told > 60, "{told}");
+    }
+
+    /// A leaning side is crossed in closed form too: rays through the frustum of radii 6 at z = 0
+    /// and 2 at z = 8 go in and out where its circles say, level ones at `±√(R² - y²)` with
+    /// `R = 6 - z / 2`, and ones along the axis from the side to the base or the other way.
+    #[test]
+    fn rays_enter_and_leave_a_leaning_side_where_its_circles_say() {
+        let mut k = Kernel::default();
+        let mut frustum =
+            crate::primitive::api_primitives::create_cone(&mut k, Point3::ZERO, 6.0, 2.0, 8.0)
+                .unwrap();
+        for i in 1..=15 {
+            let z = 0.5 * f64::from(i);
+            let r = 6.0 - 0.5 * z;
+            let half = (r * r - 1.21).sqrt();
+            for (o, d, want) in [
+                (
+                    Point3::new(-30.0, 1.1, z),
+                    Vec3::X,
+                    [30.0 - half, 30.0 + half],
+                ),
+                (
+                    Point3::new(1.1, 30.0, z),
+                    Vec3::Y * -1.0,
+                    [30.0 - half, 30.0 + half],
+                ),
+                (Point3::new(0.0, r, 20.0), Vec3::Z * -1.0, [20.0 - z, 20.0]),
+                (Point3::new(-r, 0.0, -20.0), Vec3::Z, [20.0, 20.0 + z]),
+            ] {
+                let hits = face_hits(&k, &mut frustum, Ray::new(o, d).unwrap()).unwrap();
+                assert_eq!(hits.len(), 2, "{o:?} {d:?}: {hits:?}");
+                for (hit, want) in hits.iter().zip(want) {
+                    assert!((hit.distance - want).abs() < 1e-9, "{o:?} {d:?}: {hits:?}");
+                }
+                assert_eq!((hits[0].enters, hits[1].enters), (Some(true), Some(false)));
+            }
+        }
+        // level with the cone's missing tip, where the side carried on is crossed: nothing
+        let over = Ray::new(Point3::new(-30.0, 0.0, 9.0), Vec3::X).unwrap();
+        assert!(face_hits(&k, &mut frustum, over).unwrap().is_empty());
+    }
+
+    /// A torus is crossed without a solve (`Torus::line_crossings`): rays through a ring of radii
+    /// 10 and 3 enter and leave it where its section's circle says, across it at `10 ± √(9 - z²)`
+    /// on both sides of the axis (its seam among them) and along the axis at `±√(9 - (x - 10)²)`.
+    #[test]
+    fn rays_enter_and_leave_a_ring_where_its_section_says() {
+        let mut k = Kernel::default();
+        let mut ring =
+            crate::primitive::api_primitives::create_torus(&mut k, Point3::ZERO, 10.0, 3.0)
+                .unwrap();
+        let mut told = 0;
+        for i in -11..=11 {
+            let z = f64::from(i) * 0.25;
+            let half = (9.0 - z * z).sqrt();
+            let across = [20.0 - half, 20.0 + half, 40.0 - half, 40.0 + half];
+            let along = [20.0 - half, 20.0 + half];
+            for (o, d, want) in [
+                (
+                    Point3::new(-30.0, 0.0, z),
+                    Vec3::new(1.0, 0.0, 0.0),
+                    across.as_slice(),
+                ),
+                (
+                    Point3::new(0.0, 30.0, z),
+                    Vec3::new(0.0, -1.0, 0.0),
+                    across.as_slice(),
+                ),
+                (
+                    Point3::new(10.0 + z, 0.0, 20.0),
+                    Vec3::new(0.0, 0.0, -1.0),
+                    along.as_slice(),
+                ),
+                (
+                    Point3::new(0.0, -10.0 + z, -20.0),
+                    Vec3::new(0.0, 0.0, 1.0),
+                    along.as_slice(),
+                ),
+            ] {
+                let ray = Ray::new(o, d).unwrap();
+                let face = bp1::faces(&ring, None).unwrap()[0];
+                assert!(matches!(
+                    plane_crossing(&ring, face, ray, 80.0, 1e-3).unwrap(),
+                    PlaneCrossing::OnWhole(at) if at.len() == want.len()
+                ));
+                let hits = face_hits(&k, &mut ring, ray).unwrap();
+                assert_eq!(hits.len(), want.len(), "{o:?} {d:?}: {hits:?}");
+                for (n, (hit, want)) in hits.iter().zip(want).enumerate() {
+                    assert!((hit.distance - want).abs() < 1e-9, "{o:?} {d:?}: {hits:?}");
+                    assert!(
+                        hit.enters.is_none_or(|e| e == (n % 2 == 0)),
+                        "{o:?} {d:?}: {hits:?}"
+                    );
+                    told += usize::from(hit.enters.is_some());
+                }
+            }
+        }
+        assert!(told > 60, "{told}");
+        // beside the ring, over it and through its hole: nothing
+        for (o, d) in [
+            (Point3::new(-30.0, 13.5, 0.0), Vec3::new(1.0, 0.0, 0.0)),
+            (Point3::new(-30.0, 0.0, 3.5), Vec3::new(1.0, 0.0, 0.0)),
+            (Point3::new(2.0, 1.0, 30.0), Vec3::new(0.0, 0.0, -1.0)),
+        ] {
+            let hits = face_hits(&k, &mut ring, Ray::new(o, d).unwrap()).unwrap();
+            assert!(hits.is_empty(), "{o:?} {d:?}: {hits:?}");
+        }
     }
 
     /// A hit placed inside its face by the face's own classifier ([`face_class`]) is one the

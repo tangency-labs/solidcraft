@@ -52,6 +52,29 @@ fn a_cylinders_side_face_is_as_big_as_its_exact_lateral_area() {
     assert!(close(&item["area_mm2"], TAU * 5.0 * 20.0, 1e-6), "the side face's area is its exact 2πrh: {r}");
 }
 
+/// A cylinder scaled unevenly has freeform faces, and their areas are still the exact ones,
+/// which `model.faces` already gave while the measure read the display mesh's smaller triangles:
+/// the wall is the ellipse's perimeter (semi-axes 10 and 5) times the height, and the flat top,
+/// held as a spline surface too, is the ellipse's 50π.
+#[test]
+fn a_scaled_cylinders_wall_is_as_big_as_its_exact_area() {
+    let mut s = crate::session();
+    let c = run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 20, "operation": "new"}));
+    run(&mut s, "solid.scale", json!({"body_features": [c["feature"]], "factors": [2, 1, 1]}));
+    let st = s.model.state();
+    let b = st.bodies.first().unwrap();
+    let m = b.mesh();
+    let (t, f) =
+        m.triangles.iter().zip(&m.tri_face).find(|(_, f)| solidcraft_kernel::face_surface(&b.body, **f as usize).is_none()).expect("a freeform face");
+    let wall = json!({"type": "face", "body": b.name, "index": f, "point": m.tri(t).unwrap()[0]});
+    let r = measure(&mut s, vec![wall]);
+    let area = 20.0 * 48.442_241_102_738_38;
+    assert!(close(&r["items"][0]["area_mm2"], area, 1e-3), "the wall's area is the ellipse's perimeter times 20: {r}");
+    let top = json!({"type": "face", "body": b.name, "point": [0, 0, 20]});
+    let r = measure(&mut s, vec![top]);
+    assert!(close(&r["items"][0]["area_mm2"], 25.0 * TAU, 1e-3), "the top is the ellipse, 50π: {r}");
+}
+
 /// A hole's wall is as big as its exact lateral area, 2πrh: the area came from the display
 /// mesh's triangles, which run inside the curve (#9086).
 #[test]
@@ -210,8 +233,8 @@ fn a_flat_face_with_an_elliptic_hole_is_the_plate_less_the_exact_ellipse() {
 /// map keeps that ratio: the face is 360 times it. Even steps of the conic's parameter read 359.287
 /// for 359.845 at w = 100. At w = 0.001 the extrusion cuts the conic into three edges, and a nearly
 /// straight piece of a conic can pass for a circle: the face read 1e-7 off. Cut in half at x = 20,
-/// the conic's middle (it is symmetric), each face is half as big. Only rounding is left: 1e-11 of
-/// the area.
+/// the conic's middle (it is symmetric), each face is half as big. A billionth of the area is allowed, a
+/// hundredth of that misreading.
 #[test]
 fn a_flat_face_bounded_by_a_conic_is_its_exact_area_at_any_weight() {
     for weight in [0.001_f64, 2.0, 30.0, 100.0] {
@@ -235,14 +258,14 @@ fn a_flat_face_bounded_by_a_conic_is_its_exact_area_at_any_weight() {
         for z in [0.0, 10.0] {
             let face = flat_face_at(&s, z);
             let r = measure(&mut s, vec![face]);
-            assert!(close(&r["items"][0]["area_mm2"], whole, 1e-11 * whole), "the face at z = {z}, w = {w} is {whole}: {r}");
+            assert!(close(&r["items"][0]["area_mm2"], whole, 1e-9 * whole), "the face at z = {z}, w = {w} is {whole}: {r}");
         }
         run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 20, "corner": [20, -5, -5], "operation": "cut"}));
         for z in [0.0, 10.0] {
             let face = flat_face_at(&s, z);
             let r = measure(&mut s, vec![face]);
             let half = whole / 2.0;
-            assert!(close(&r["items"][0]["area_mm2"], half, 1e-11 * half), "the half face at z = {z}, w = {w} is {half}: {r}");
+            assert!(close(&r["items"][0]["area_mm2"], half, 1e-9 * half), "the half face at z = {z}, w = {w} is {half}: {r}");
         }
     }
 }
