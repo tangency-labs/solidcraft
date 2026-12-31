@@ -2917,22 +2917,109 @@ fn a_wall_on_a_face_with_no_sheet_under_it_stays_as_high_as_it_was() {
     }
 }
 
-/// With two of the plate's corners rounded (radius 10), its sheets have curved outlines, which
-/// joints do not move (#38546), so the wall past the plate's straight end does not come down to
-/// them alone: the plate without the rounds' corners and the strip under the wall, and the wall
-/// 100 x 20: 9697.08, as in 0.72.0.
+/// With two of the plate's corners rounded (radius 10), the wall past the plate's straight end comes
+/// down to its sheet as it does without them: the plate without the rounds' corners, and the wall
+/// 100 x 20 and 90 x 2.
 #[test]
-fn a_wall_past_a_plate_with_rounded_corners_stays_as_it_was() {
-    use std::f64::consts::PI;
+fn a_wall_past_a_plate_with_rounded_corners_comes_down_to_it() {
     let mut s = plate_with_walls([90.0, 90.0], &[], &[]);
-    let fillet = json!({"edges": [[90, 90, 2], [90, 0, 2]], "radius": 10, "body": "Part"});
-    s.execute("solid.fillet", &fillet).unwrap_or_else(|e| panic!("{e}"));
-    let wall = json!({"corner": [-10, 28, 4], "length": 100, "width": 4, "height": 20, "operation": "join", "targets": ["Part"]});
-    s.execute("solid.box", &wall).unwrap_or_else(|e| panic!("{e}"));
-    let (area, warning) = midsurface_area(&mut s, "Part", json!({}));
-    let want = 90.0 * 86.0 - 2.0 * (100.0 - 25.0 * PI) + 2_000.0;
-    assert!((area - want).abs() < 1e-3, "{area}, not {want}: {warning}");
-    assert!(warning.contains("curved outlines"), "{warning}");
+    round_off(&mut s, &[[90.0, 90.0, 2.0], [90.0, 0.0, 2.0]], 10.0);
+    join_block(&mut s, wall_on(-10.0, 90.0));
+    assert_joined_whole(&mut s, "two corners rounded", json!({}), 8_100.0 - 2.0 * cut_off(10.0) + 2_180.0);
+}
+
+/// `edges` of `Part`, each picked by a point on it, rounded with `radius`.
+fn round_off(s: &mut Session, edges: &[[f64; 3]], radius: f64) {
+    s.execute("solid.fillet", &json!({"edges": edges, "radius": radius, "body": "Part"})).unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// What rounding one square corner with `radius` takes off a sheet: the square less a quarter disc.
+fn cut_off(radius: f64) -> f64 {
+    radius * radius * (1.0 - std::f64::consts::FRAC_PI_4)
+}
+
+/// `block` joined to `Part`.
+fn join_block(s: &mut Session, (corner, [l, w, h]): Block) {
+    let block = json!({"corner": corner, "length": l, "width": w, "height": h, "operation": "join", "targets": ["Part"]});
+    s.execute("solid.box", &block).unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// The four corners of the 90 x 90 plate.
+const PLATE_CORNERS: [[f64; 3]; 4] = [[0.0, 0.0, 2.0], [90.0, 0.0, 2.0], [90.0, 90.0, 2.0], [0.0, 90.0, 2.0]];
+
+/// A rounded corner stays on its curve, and the straight sides beside it are moved in parts as they
+/// are without it. The plate 90 x 90, its corners rounded by 10 or not, and the wall on y = 30, its
+/// two top corners rounded by 5 or not: past the plate's both ends (110 x 20 and 90 x 2), and from
+/// end to end over a slot 10 x 20 (90 x 20 and 80 x 2, the plate 200 less). Turned in space too.
+#[test]
+fn a_rounded_wall_or_plate_is_joined_in_part_with_its_rounds_kept() {
+    let cases: [(&str, &[Block], [f64; 2], f64); 2] = [
+        ("past both ends", &[], [-10.0, 100.0], 8_100.0 + 110.0 * 20.0 + 90.0 * 2.0),
+        ("over a slot", &[slot_at(40.0)], [0.0, 90.0], 7_900.0 + 90.0 * 20.0 + 80.0 * 2.0),
+    ];
+    for (what, cuts, [x0, x1], want) in cases {
+        for (plate, wall) in [(true, false), (false, true), (true, true)] {
+            let part = || {
+                let mut s = plate_with_walls([90.0, 90.0], cuts, &[]);
+                if plate {
+                    round_off(&mut s, &PLATE_CORNERS, 10.0);
+                }
+                join_block(&mut s, wall_on(x0, x1));
+                if wall {
+                    round_off(&mut s, &[[x0, 30.0, 24.0], [x1, 30.0, 24.0]], 5.0);
+                }
+                s
+            };
+            let off = if plate { 4.0 * cut_off(10.0) } else { 0.0 } + if wall { 2.0 * cut_off(5.0) } else { 0.0 };
+            let what = format!("{what}, plate rounded: {plate}, wall rounded: {wall}");
+            assert_joined_whole(&mut part(), &what, json!({}), want - off);
+            let (axis, angle) = TURNS[0];
+            assert_joined_whole(&mut turned(part(), axis, angle), &format!("{what}, turned"), json!({}), want - off);
+        }
+    }
+}
+
+/// A wall from the end of a plate with rounded corners over a slot, stopping on the plate: the slot is a
+/// hole in the plate's sheet, whole under the wall. The slot is 10 x 20, square or with its own four
+/// corners rounded by 3, which stay round in the hole. The wall is 70 x 20, and 60 x 2 either side of
+/// the slot.
+#[test]
+fn a_slot_under_a_wall_on_a_rounded_plate_is_a_hole_with_its_own_rounds() {
+    let slot_corners = [[40.0, 20.0, 2.0], [50.0, 20.0, 2.0], [50.0, 40.0, 2.0], [40.0, 40.0, 2.0]];
+    for rounded in [false, true] {
+        let mut s = plate_with_walls([90.0, 90.0], &[slot_at(40.0)], &[]);
+        round_off(&mut s, &PLATE_CORNERS, 10.0);
+        if rounded {
+            round_off(&mut s, &slot_corners, 3.0);
+        }
+        join_block(&mut s, wall_on(0.0, 70.0));
+        let slot = 200.0 - if rounded { 4.0 * cut_off(3.0) } else { 0.0 };
+        let want = 8_100.0 - 4.0 * cut_off(10.0) - slot + 70.0 * 20.0 + 60.0 * 2.0;
+        let (area, warning) = midsurface_area(&mut s, "Part", json!({}));
+        assert!((area - want).abs() < want * 1e-9, "slot rounded: {rounded}: {area}, not {want}: {warning}");
+        assert!(!warning.contains("was not made"), "{warning}");
+    }
+}
+
+/// The plate's own side between two rounded corners (radius 10), with a wall 40 wide at it: from
+/// y = 20 to 60 the plate's sheet goes 2 further over the wall's width and the rounds stay. From y = 10,
+/// where a round ends, the side's corner would have to slide along the curve: the side stays whole, as
+/// before, and the warning says why. The wall's sheet is 40 x 22 both times.
+#[test]
+fn a_side_between_rounds_is_stepped_but_not_up_to_a_round() {
+    for (start, further) in [(20.0, 80.0), (10.0, 0.0)] {
+        let mut s = plate_with_walls([90.0, 90.0], &[], &[]);
+        round_off(&mut s, &[[90.0, 90.0, 2.0], [90.0, 0.0, 2.0]], 10.0);
+        join_block(&mut s, ([90.0, start, 0.0], [4.0, 40.0, 24.0]));
+        let want = 8_100.0 - 2.0 * cut_off(10.0) + further + 40.0 * 22.0;
+        if further > 0.0 {
+            assert_joined_whole(&mut s, "between the rounds", json!({}), want);
+        } else {
+            let (area, warning) = midsurface_area(&mut s, "Part", json!({}));
+            assert!((area - want).abs() < want * 1e-9, "{area}, not {want}: {warning}");
+            assert!(warning.contains("was not made") && warning.contains("a rounded corner"), "{warning}");
+        }
+    }
 }
 
 /// The other way round, the plate's side meets a wall narrower than it: the wall 40 wide at the
@@ -3086,8 +3173,9 @@ fn a_wall_past_its_plate_is_joined_wherever_it_is_and_at_any_size() {
     }
 }
 
-/// A round plate has no straight end for the wall's sheet to step along, and its own sheets have
-/// curved outlines, which joints do not move: everything stays as it was, and the warning says so.
+/// A round plate has no straight end for the wall's sheet to step along, and the straight side of
+/// each of its own two sheets has the round at both ends, along which no corner slides: everything
+/// stays as it was, and the warning says so for both.
 /// The disc, of radius 45, without the strip 4 wide the wall stands on, and the wall 110 x 20.
 #[test]
 fn a_wall_past_a_round_plate_keeps_its_side_whole() {
@@ -3101,7 +3189,7 @@ fn a_wall_past_a_round_plate_keeps_its_side_whole() {
     let strip = 2.0 * (half * (2025.0 - half * half).sqrt() + 2025.0 * (half / 45.0).det_asin());
     let want = 2025.0 * PI - strip + 2_200.0;
     assert!((area - want).abs() < 1e-3, "{area}, not {want}");
-    assert!(warning.contains("curved outlines"), "{warning}");
+    assert!(warning.contains("the face where that part ends is not flat") && warning.contains("a rounded corner"), "{warning}");
 }
 
 /// Where one wall ends partway past another it crosses, or is lower than the one it crosses, both

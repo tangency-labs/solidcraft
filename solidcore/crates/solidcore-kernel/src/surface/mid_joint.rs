@@ -17,8 +17,8 @@
 //! that ends on a lower one), [`step_side`] moves those parts and steps the outline between.
 //! An outline may have curved sides among its straight ones ([`CurvedSide`]: a wall's rounded
 //! corner). They stay where they are, and the straight sides are moved, checked and read beside
-//! the curves themselves, not their chords ([`move_side_onto_line`], [`without_slits_beside`],
-//! [`joint_lines`]).
+//! the curves themselves, not their chords ([`move_side_onto_line`], [`step_side_beside`],
+//! [`without_slits_beside`], [`whole_outline_beside`], [`joint_lines`]).
 //!
 //! Where a flat wall meets a round one the joint is curved: the halfway plane meets the halfway
 //! cylinder in a circle (the plane square to the axis: a tube standing on a plate, a ring round a
@@ -104,6 +104,23 @@ pub struct CurvedSide {
 /// Whether side `side` is one of `curves`.
 fn is_curved(curves: &[CurvedSide], side: usize) -> bool {
     curves.iter().any(|c| c.side == side)
+}
+
+/// Twice the area between `curved` and its chord, along the normal it turns left about: what the
+/// curve adds to an outline read by its corners. Nothing for a malformed curve.
+fn bulge(curved: &CurvedSide) -> Vec3 {
+    let CurvedSide { curve, frame, .. } = curved;
+    let between = Loop2 {
+        segs: vec![
+            *curve,
+            Seg2::Line {
+                a: curve.end(),
+                b: curve.start(),
+            },
+        ],
+    };
+    let area = between.signed_area().map_or(0.0, |area| area.value);
+    frame.x.cross(frame.y) * (2.0 * area)
 }
 
 /// Where a point lies beside a line, by its signed distance from it.
@@ -691,6 +708,24 @@ pub fn step_side(
     edge: usize,
     contacts: &[Contact],
 ) -> Result<Option<Stepped>> {
+    step_side_beside(kernel, polygon, &[], edge, contacts)
+}
+
+/// [`step_side`] for an outline with curved sides: `polygon` holds its corners, `curves` the sides
+/// that do not run straight between them, each between the same two corners after. Only a straight
+/// side is stepped, and no curve moves: a part that runs to a corner the side shares with a curved
+/// one would have to slide that corner along the curve, so there is `None`, unless the corner is on
+/// the part's line already. A step that crosses a curve ([`curve_crosses`]) makes no outline either.
+///
+/// # Errors
+/// As [`step_side`], and [`SolidError::InvalidInput`] for a curved side past the corners.
+pub fn step_side_beside(
+    kernel: &Kernel,
+    polygon: &[Point3],
+    curves: &[CurvedSide],
+    edge: usize,
+    contacts: &[Contact],
+) -> Result<Option<Stepped>> {
     let bad = |reason| SolidError::InvalidInput {
         operation: STEP,
         reason,
@@ -702,8 +737,11 @@ pub fn step_side(
         return Err(bad("corners must be finite"));
     }
     // Before `next(edge, n)`, whose `edge + 1` would overflow at `usize::MAX`.
-    if edge >= n {
+    if edge >= n || curves.iter().any(|c| c.side >= n) {
         return Err(bad("an edge past the corners"));
+    }
+    if is_curved(curves, edge) {
+        return Ok(None);
     }
     let corner = |i: usize| {
         polygon
@@ -731,7 +769,19 @@ pub fn step_side(
     };
     let k1 = next(edge, n);
     let (a, b) = (corner(edge)?, corner(k1)?);
-    let (p, q) = (corner(before(edge, n))?, corner(next(k1, n))?);
+    // The far corners of the sides either side of it. Along a curved one nothing slides: read as a
+    // side of no length.
+    let kp = before(edge, n);
+    let p = if is_curved(curves, kp) {
+        a
+    } else {
+        corner(kp)?
+    };
+    let q = if is_curved(curves, k1) {
+        b
+    } else {
+        corner(next(k1, n))?
+    };
     let Some(u) = longer(b - a).filter(|_| !contacts.is_empty()) else {
         return Ok(None);
     };
@@ -766,7 +816,8 @@ pub fn step_side(
     // The parts' sides and their steps in the new outline, each with whether the part went into
     // the sheet: the inside is to the left along the side where the outline turns to `across`.
     let mut new: Vec<(usize, bool)> = Vec::new();
-    let turned = doubled_area(polygon, (a, u, across)) < 0.0;
+    let bulges: f64 = curves.iter().map(|c| bulge(c).dot(normal)).sum();
+    let turned = doubled_area(polygon, (a, u, across)) + bulges < 0.0;
     // How far along the side the outline has been cut, and whether a part ran to its far corner.
     let (mut reached, mut ended) = (0.0, false);
     for (i, contact) in contacts.iter().enumerate() {
@@ -872,7 +923,19 @@ pub fn step_side(
     }
     let next = edge + 1;
     corners.splice(next..next, stand);
-    // The side's parts and steps, and the sides either end of it, must cross no other.
+    // The curves leave the corners they left, past the ones put in.
+    let curves: Vec<CurvedSide> = curves
+        .iter()
+        .map(|c| CurvedSide {
+            side: if c.side > edge {
+                c.side + cuts.len()
+            } else {
+                c.side
+            },
+            ..*c
+        })
+        .collect();
+    // The side's parts and steps, and the straight sides either end of it, must cross no other.
     let (m, first) = (corners.len(), before(edge, n));
     let changed: Vec<usize> = std::iter::once(if first > edge {
         first + cuts.len()
@@ -880,10 +943,11 @@ pub fn step_side(
         first
     })
     .chain((edge..=edge + cuts.len() + 1).map(|i| if i >= m { i - m } else { i }))
+    .filter(|i| !is_curved(&curves, *i))
     .collect();
     let frame = (a, u, across);
-    if crossed(kernel, STEP, &corners, &[], &changed, frame)?.is_some()
-        || closed_up(kernel, STEP, &corners, &new, frame)?
+    if crossed(kernel, STEP, &corners, &curves, &changed, frame)?.is_some()
+        || closed_up(kernel, STEP, &corners, &curves, &new, frame)?
     {
         return Ok(None);
     }
@@ -1083,14 +1147,48 @@ pub struct Whole {
 /// # Errors
 /// As [`without_slits`]; [`SolidError::Cancelled`] when the kernel's cancel token is set.
 pub fn whole_outline(kernel: &Kernel, polygon: &[Point3]) -> Result<Option<Whole>> {
-    let open = without_slits(kernel, polygon)?;
-    let slits_only = open.clone().map(|outline| Whole {
+    let corners = |ring: Vec<OutlineCorner>| ring.into_iter().map(|(corner, _)| corner).collect();
+    let whole = whole_outline_beside(kernel, polygon, &[])?;
+    Ok(whole.map(|whole| Whole {
+        outline: corners(whole.outline),
+        holes: whole.holes.into_iter().map(corners).collect(),
+    }))
+}
+
+/// [`Whole`] for an outline with curved sides ([`whole_outline_beside`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WholeBeside {
+    /// The outline's corners, in the order they had.
+    pub outline: Vec<OutlineCorner>,
+    /// The holes, each its corners in the order they had.
+    pub holes: Vec<Vec<OutlineCorner>>,
+}
+
+/// [`whole_outline`] for an outline some of whose sides are curved (`curves`): only straight sides
+/// make a slit, or run in to a ring and back out, so every curved side is kept, in the outline or
+/// in the hole it is a side of. Which way round each loop goes is read along the curves.
+///
+/// # Errors
+/// As [`whole_outline`].
+pub fn whole_outline_beside(
+    kernel: &Kernel,
+    polygon: &[Point3],
+    curves: &[CurvedSide],
+) -> Result<Option<WholeBeside>> {
+    let curved: Vec<usize> = curves.iter().map(|c| c.side).collect();
+    let open = without_slits_beside(kernel, polygon, &curved)?;
+    let slits_only = open.clone().map(|outline| WholeBeside {
         outline,
         holes: Vec::new(),
     });
     let zone = kernel.tolerances.zone_tol_3d;
-    let mut waiting = vec![open.unwrap_or_else(|| polygon.to_vec())];
-    let mut loops: Vec<Vec<Point3>> = Vec::new();
+    let given: Vec<OutlineCorner> = polygon
+        .iter()
+        .enumerate()
+        .map(|(i, corner)| (*corner, curved.contains(&i).then_some(i)))
+        .collect();
+    let mut waiting = vec![open.unwrap_or_else(|| given.clone())];
+    let mut loops: Vec<Vec<OutlineCorner>> = Vec::new();
     let mut parted = false;
     // Each stretch closed leaves out more than the zone tolerance of two sides, and each loop is of
     // the corners of the one it came from and the two the stretch ended at.
@@ -1101,11 +1199,14 @@ pub fn whole_outline(kernel: &Kernel, polygon: &[Point3]) -> Result<Option<Whole
         };
         parted = true;
         for ring in two {
-            // Nothing but a slit: two corners, or no width.
+            // Nothing but a slit: two corners, or no width. (Two with a curve are a half disc.)
             if ring.len() < 3 {
+                if has_width(&ring, zone) {
+                    waiting.push(ring);
+                }
                 continue;
             }
-            let ring = without_slits(kernel, &ring)?.unwrap_or(ring);
+            let ring = without_its_slits(kernel, ring)?;
             if has_width(&ring, zone) {
                 waiting.push(ring);
             }
@@ -1114,14 +1215,41 @@ pub fn whole_outline(kernel: &Kernel, polygon: &[Point3]) -> Result<Option<Whole
     if !parted {
         return Ok(slits_only);
     }
-    let whole = turned_about(polygon);
+    let turned = |ring: &[OutlineCorner]| {
+        let corners: Vec<Point3> = ring.iter().map(|(corner, _)| *corner).collect();
+        let of_ring = |c: &&CurvedSide| ring.iter().any(|(_, curve)| *curve == Some(c.side));
+        let mut turn = turned_about(&corners);
+        for curved in curves.iter().filter(of_ring) {
+            turn += bulge(curved);
+        }
+        turn
+    };
+    let whole = turned(&given);
     let (mut outlines, holes): (Vec<_>, Vec<_>) = loops
         .into_iter()
-        .partition(|ring| turned_about(ring).dot(whole) > 0.0);
+        .partition(|ring| turned(ring).dot(whole) > 0.0);
     Ok(match (outlines.pop(), outlines.is_empty()) {
-        (Some(outline), true) => Some(Whole { outline, holes }),
+        (Some(outline), true) => Some(WholeBeside { outline, holes }),
         _ => slits_only,
     })
+}
+
+/// `ring` as [`without_slits_beside`] leaves it, each curved side by the index it has in `ring`'s
+/// own corners.
+fn without_its_slits(kernel: &Kernel, ring: Vec<OutlineCorner>) -> Result<Vec<OutlineCorner>> {
+    let corners: Vec<Point3> = ring.iter().map(|(corner, _)| *corner).collect();
+    let sides = ring.iter().enumerate();
+    let curved: Vec<usize> = sides
+        .filter_map(|(i, (_, curve))| curve.map(|_| i))
+        .collect();
+    let Some(open) = without_slits_beside(kernel, &corners, &curved)? else {
+        return Ok(ring);
+    };
+    let of_ring = |at: usize| ring.get(at).and_then(|(_, curve)| *curve);
+    Ok(open
+        .into_iter()
+        .map(|(corner, at)| (corner, at.and_then(of_ring)))
+        .collect())
 }
 
 /// The sides of `ring`, each its two corners.
@@ -1130,14 +1258,18 @@ fn sides_of(ring: &[Point3]) -> impl Iterator<Item = (Point3, Point3)> + '_ {
     ring.iter().zip(ends).map(|(a, b)| (*a, *b))
 }
 
-/// Whether a corner of `ring` lies further than `zone` from the line its longest side is on. Its
-/// area is no measure of that: a hole 10 x 0.000015 has less than the zone tolerance times its
-/// length round, and is a hole.
-fn has_width(ring: &[Point3], zone: f64) -> bool {
-    let longest = sides_of(ring)
+/// Whether `ring` has a curved side, or a corner of it lies further than `zone` from the line its
+/// longest side is on. Its area is no measure of that: a hole 10 x 0.000015 has less than the zone
+/// tolerance times its length round, and is a hole.
+fn has_width(ring: &[OutlineCorner], zone: f64) -> bool {
+    if ring.iter().any(|(_, curve)| curve.is_some()) {
+        return true;
+    }
+    let corners: Vec<Point3> = ring.iter().map(|(corner, _)| *corner).collect();
+    let longest = sides_of(&corners)
         .filter_map(|(a, b)| (b - a).length_and_unit().map(|(length, u)| (length, a, u)))
         .max_by(|x, y| x.0.total_cmp(&y.0));
-    longest.is_some_and(|(_, on, u)| ring.iter().any(|p| (*p - on).cross(u).length() > zone))
+    longest.is_some_and(|(_, on, u)| corners.iter().any(|p| (*p - on).cross(u).length() > zone))
 }
 
 /// Twice the area of `ring`, along the normal it turns left about: summed about its first corner,
@@ -1152,18 +1284,21 @@ fn turned_about(ring: &[Point3]) -> Vec3 {
     turn
 }
 
-/// `ring` parted in two at the first stretch two of its sides run along opposite ways, without the
-/// stretch ([`whole_outline`]); `None` where no two do.
+/// `ring` parted in two at the first stretch two of its straight sides run along opposite ways,
+/// without the stretch ([`whole_outline`]); `None` where no two do.
 ///
 /// # Errors
 /// [`SolidError::Cancelled`] when the kernel's cancel token is set, polled before each side.
-fn parted_at_a_slit(kernel: &Kernel, ring: &[Point3]) -> Result<Option<[Vec<Point3>; 2]>> {
+fn parted_at_a_slit(
+    kernel: &Kernel,
+    ring: &[OutlineCorner],
+) -> Result<Option<[Vec<OutlineCorner>; 2]>> {
     let zone = kernel.tolerances.zone_tol_3d;
     let sine = det::sin(kernel.tolerances.ang_tol_rad());
     // The sides in the order they begin along the axis the ring is longest in: two that share a
     // stretch overlap there, so each is held against the few that begin before it ends.
     let spread = |axis: fn(&Point3) -> f64| {
-        let (lo, hi) = ring.iter().map(axis).fold(
+        let (lo, hi) = ring.iter().map(|(corner, _)| axis(corner)).fold(
             (f64::INFINITY, f64::NEG_INFINITY),
             |(lo, hi): (f64, f64), x| (lo.min(x), hi.max(x)),
         );
@@ -1176,9 +1311,10 @@ fn parted_at_a_slit(kernel: &Kernel, ring: &[Point3]) -> Result<Option<[Vec<Poin
     else {
         return Ok(None);
     };
-    let mut sides: Vec<(f64, f64, usize, Point3, Point3)> = sides_of(ring)
-        .enumerate()
-        .map(|(i, (a, b))| (axis(&a).min(axis(&b)), axis(&a).max(axis(&b)), i, a, b))
+    let ends = ring.iter().zip(ring.iter().cycle().skip(1)).enumerate();
+    let mut sides: Vec<(f64, f64, usize, Point3, Point3)> = ends
+        .filter(|(_, ((_, curve), _))| curve.is_none())
+        .map(|(i, ((a, _), (b, _)))| (axis(a).min(axis(b)), axis(a).max(axis(b)), i, *a, *b))
         .collect();
     sides.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.2.cmp(&y.2)));
     for (at, (_, end, i, a, b)) in sides.iter().enumerate() {
@@ -1209,7 +1345,7 @@ fn parted_at_a_slit(kernel: &Kernel, ring: &[Point3]) -> Result<Option<[Vec<Poin
             let near = if to > 0.0 { *d } else { *a };
             let far = if from < length { *c } else { *b };
             let round = |at: Point3, first: usize, last: usize| {
-                let mut out = vec![at];
+                let mut out = vec![(at, None)];
                 let n = ring.len();
                 let count = if last >= first {
                     last - first
@@ -1231,21 +1367,26 @@ fn parted_at_a_slit(kernel: &Kernel, ring: &[Point3]) -> Result<Option<[Vec<Poin
 
 /// `ring` with each corner once, and without the one at `at` where the side runs straight on
 /// through it.
-fn without_corner(kernel: &Kernel, ring: Vec<Point3>, at: Point3) -> Vec<Point3> {
+fn without_corner(kernel: &Kernel, ring: Vec<OutlineCorner>, at: Point3) -> Vec<OutlineCorner> {
     let zone = kernel.tolerances.zone_tol_3d;
     let same = |a: &Point3, b: &Point3| (*b - *a).length() <= zone;
-    let mut out: Vec<Point3> = Vec::new();
+    // Two corners are one where the straight side between them has no length.
+    let one = |a: &OutlineCorner, b: &OutlineCorner| a.1.is_none() && same(&a.0, &b.0);
+    let mut out: Vec<OutlineCorner> = Vec::new();
     for corner in ring {
-        if !out.last().is_some_and(|last| same(last, &corner)) {
-            out.push(corner);
+        match out.last_mut().filter(|last| one(last, &corner)) {
+            // The side that left `corner` leaves the one kept in its place.
+            Some(last) => last.1 = corner.1,
+            None => out.push(corner),
         }
     }
-    while out.len() > 1 && out.first().zip(out.last()).is_some_and(|(a, b)| same(a, b)) {
+    while out.len() > 1 && out.first().zip(out.last()).is_some_and(|(a, b)| one(b, a)) {
         out.pop();
     }
     let n = out.len();
     let straight = |i: usize| {
-        let (Some(a), Some(b), Some(c)) = (out.get(before(i, n)), out.get(i), out.get(next(i, n)))
+        let (Some((a, None)), Some((b, None)), Some((c, _))) =
+            (out.get(before(i, n)), out.get(i), out.get(next(i, n)))
         else {
             return false;
         };
@@ -1502,7 +1643,7 @@ fn doubled_area(polygon: &[Point3], (origin, u, w): (Point3, Vec3, Vec3)) -> f64
 /// The sides that follow one another from either end of a new side on its own line are not held
 /// against it: there the outline turns straight back or runs straight on, and [`without_slits`]
 /// takes it back to where it leaves the line (a side beside the new one that has no length is on
-/// that line too).
+/// that line too). Nor is a side in `curves`, whose chord is no part of the outline.
 ///
 /// The kernel's cancel token is polled before each new side.
 ///
@@ -1512,6 +1653,7 @@ fn closed_up(
     kernel: &Kernel,
     operation: &'static str,
     polygon: &[Point3],
+    curves: &[CurvedSide],
     new: &[(usize, bool)],
     (origin, u, w): (Point3, Vec3, Vec3),
 ) -> Result<bool> {
@@ -1543,8 +1685,10 @@ fn closed_up(
             };
             seen(i).zip(seen(next(i, n)))
         };
-        let on_line =
-            |i: usize| side(i).is_some_and(|(p, q)| p.1.abs() <= zone && q.1.abs() <= zone);
+        let on_line = |i: usize| {
+            !is_curved(curves, i)
+                && side(i).is_some_and(|(p, q)| p.1.abs() <= zone && q.1.abs() <= zone)
+        };
         // The sides on this one's line that follow one another to it and from it.
         let (mut first, mut last) = (c, c);
         while before(first, n) != c && on_line(before(first, n)) {
@@ -1555,7 +1699,7 @@ fn closed_up(
         }
         let mut j = next(last, n);
         while j != first {
-            let beside = side(j).filter(|(p, q)| inward || q.0 > p.0);
+            let beside = side(j).filter(|(p, q)| !is_curved(curves, j) && (inward || q.0 > p.0));
             if let Some((p, q)) = beside {
                 // The stretch of `j` beside this side, and how far off its line it is at either end.
                 let from = p.0.min(q.0).max(0.0);
@@ -4029,7 +4173,7 @@ mod tests {
         ));
         k.set_cancel_token(CancelToken::after_polls(3));
         assert!(matches!(
-            parted_at_a_slit(&k, &far),
+            parted_at_a_slit(&k, &far.iter().map(|c| (*c, None)).collect::<Vec<_>>()),
             Err(SolidError::Cancelled { .. })
         ));
     }
@@ -5056,6 +5200,140 @@ mod tests {
                 assert_eq!(kept.map(|(_, curve)| *curve), Some(Some(leaves)), "{start}");
             }
             assert_eq!(got.iter().filter(|(_, curve)| curve.is_some()).count(), 2);
+        }
+    }
+
+    #[test]
+    fn a_straight_side_is_stepped_beside_the_rounds_and_they_stay() {
+        // The rounded plate's bottom, moved to y = -2 from x = 10 to 30: four corners more, and the
+        // six it had where they were. Its top lies between the two rounds: from x = 30 to 10 it goes
+        // up to y = 25 as the bottom does, but not where the part runs to a round, whose corner would
+        // slide along the curve. A round itself is no side to step.
+        let k = kernel();
+        let (sheet, rounds) = rounded_plate();
+        let level = |y: f64| Line3 {
+            point: v(0.0, y, 0.0),
+            direction: v(1.0, 0.0, 0.0),
+        };
+        let at = |x: f64| {
+            Some(Line3 {
+                point: v(x, 0.0, 0.0),
+                direction: v(0.0, 1.0, 0.0),
+            })
+        };
+        let step = |edge: usize, y: f64, ends: [Option<Line3>; 2]| {
+            let line = level(y);
+            step_side_beside(&k, &sheet, &rounds, edge, &[Contact { line, ends }]).unwrap()
+        };
+        for (edge, from, y, [x0, x1]) in
+            [(0, 0.0, -2.0, [10.0, 30.0]), (3, 20.0, 25.0, [30.0, 10.0])]
+        {
+            let s = step(edge, y, [at(x0), at(x1)]).unwrap();
+            assert_eq!((s.corners.len(), s.parts.as_slice()), (10, &[edge + 2][..]));
+            let want = [(x0, from), (x0, y), (x1, y), (x1, from)];
+            for (got, (x, y)) in s.corners[edge + 1..edge + 5].iter().zip(want) {
+                assert!((*got - v(x, y, 0.0)).length() < 1e-12, "{s:?}");
+            }
+            assert_eq!(s.corners[..=edge], sheet[..=edge]);
+            assert_eq!(s.corners[edge + 5..], sheet[edge + 1..]);
+        }
+        assert_eq!(step(3, 25.0, [None, at(10.0)]), None);
+        assert_eq!(step(3, 25.0, [at(30.0), None]), None);
+        assert_eq!(step(2, 25.0, [at(38.0), at(36.0)]), None);
+        // At the bottom's own end there is a straight side to slide along.
+        let s = step(0, -2.0, [None, at(30.0)]).unwrap();
+        assert!((s.corners[0] - v(0.0, -2.0, 0.0)).length() < 1e-12, "{s:?}");
+        let past = [round(6, (0.0, 0.0), 1.0, 0.0, 1.0)];
+        assert!(step_side_beside(&k, &sheet, &past, 0, &[]).is_err());
+    }
+
+    #[test]
+    fn a_step_is_held_against_the_curve_and_not_its_chord() {
+        // A 20 x 10 sheet whose top has a half circle of radius 4 about (10, 10) from x = 14 to 6: a
+        // dip down to y = 6, or a dome up to y = 14. Its chord is y = 10 either way. The bottom goes
+        // up from x = 9 to 11. Under the dip to y = 5 it clears it, and to y = 7 it crosses it, below
+        // the chord. Under the dome to y = 10 it lies on the chord, and there is sheet above it.
+        let k = kernel();
+        let half = TAU / 2.0;
+        let sheet = [
+            v(0.0, 0.0, 0.0),
+            v(20.0, 0.0, 0.0),
+            v(20.0, 10.0, 0.0),
+            v(14.0, 10.0, 0.0),
+            v(6.0, 10.0, 0.0),
+            v(0.0, 10.0, 0.0),
+        ];
+        let up_to = |sweep: f64, y: f64| {
+            let line = Line3 {
+                point: v(0.0, y, 0.0),
+                direction: v(1.0, 0.0, 0.0),
+            };
+            let ends = [9.0, 11.0].map(|x| {
+                Some(Line3 {
+                    point: v(x, 0.0, 0.0),
+                    direction: v(0.0, 1.0, 0.0),
+                })
+            });
+            let curve = [round(3, (10.0, 10.0), 4.0, 0.0, sweep)];
+            step_side_beside(&k, &sheet, &curve, 0, &[Contact { line, ends }]).unwrap()
+        };
+        assert!(up_to(-half, 5.0).is_some());
+        assert_eq!(up_to(-half, 7.0), None);
+        assert!(up_to(half, 10.0).is_some());
+        assert_eq!(up_to(half, 15.0), None);
+    }
+
+    #[test]
+    fn a_slot_in_a_rounded_plate_is_a_hole_and_every_curve_is_kept() {
+        // The rounded plate with a slit from (20, 0) up to a slot 10 wide from y = 4 to 10, whose far
+        // end is the half circle of radius 5 about (20, 10): the plate's six corners and its two
+        // rounds, and the slot, four corners and its curve. Whichever corner the outline starts at.
+        let k = kernel();
+        let (plate, rounds) = rounded_plate();
+        let at = |x: f64, y: f64| v(x, y, 0.0);
+        let run = [
+            at(20.0, 0.0),
+            at(20.0, 4.0),
+            at(15.0, 4.0),
+            at(15.0, 10.0),
+            at(25.0, 10.0),
+            at(25.0, 4.0),
+            at(20.0, 4.0),
+            at(20.0, 0.0),
+        ];
+        let half = TAU / 2.0;
+        let ring = [&plate[..1], &run[..], &plate[1..]].concat();
+        let n = ring.len();
+        assert_eq!(whole_outline_beside(&k, &plate, &rounds).unwrap(), None);
+        for start in 0..n {
+            let mut turned = ring.clone();
+            turned.rotate_left(start);
+            let side = |side: usize| (side + n - start) % n;
+            let curves = [
+                CurvedSide {
+                    side: side(10),
+                    ..rounds[0]
+                },
+                CurvedSide {
+                    side: side(12),
+                    ..rounds[1]
+                },
+                round(side(4), (20.0, 10.0), 5.0, half, -half),
+            ];
+            let whole = whole_outline_beside(&k, &turned, &curves).unwrap().unwrap();
+            assert_eq!(whole.outline.len(), 6, "from {start}: {whole:?}");
+            let leaves = [None, None, Some(side(10)), None, Some(side(12)), None];
+            for corner in plate.into_iter().zip(leaves) {
+                assert!(whole.outline.contains(&corner), "from {start}: {whole:?}");
+            }
+            let [slot] = whole.holes.as_slice() else {
+                panic!("from {start}: {whole:?}")
+            };
+            assert_eq!(slot.len(), 4, "from {start}: {whole:?}");
+            let corners = [run[2], run[3], run[4], run[5]];
+            for corner in corners.into_iter().zip([None, Some(side(4)), None, None]) {
+                assert!(slot.contains(&corner), "from {start}: {whole:?}");
+            }
         }
     }
 

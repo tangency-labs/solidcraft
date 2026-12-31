@@ -21,8 +21,8 @@ use solidcore::surface::mid_joint::{
     planes_angle as kernel_planes_angle, planes_meeting as kernel_planes_meeting,
     root_fillet as kernel_root_fillet, sewn_first as kernel_sewn_first,
     sharp_edge_meets_joint as kernel_sharp_edge_meets_joint, sides_along as kernel_sides_along,
-    sides_on_line as kernel_sides_on_line, step_side as kernel_step_side,
-    whole_outline as kernel_whole_outline, without_slits_beside as kernel_without_slits,
+    sides_on_line as kernel_sides_on_line, step_side_beside as kernel_step_side,
+    whole_outline_beside as kernel_whole_outline, without_slits_beside as kernel_without_slits,
     Along as KernelAlong, Contact as KernelContact, Coverage, CurvedSide as KernelCurvedSide,
     EdgeMove as KernelEdgeMove, Ellipse3, FilletWedge as KernelFilletWedge,
     JointCircle as KernelJointCircle, Line3, Meeting as KernelMeeting,
@@ -312,6 +312,22 @@ pub fn step_side(
     edge: usize,
     contacts: &[Contact],
 ) -> Result<Option<Stepped>> {
+    step_side_beside(polygon, &[], edge, contacts)
+}
+
+/// [`step_side`] for an outline with curved sides: `polygon` holds its corners, `curves` the sides
+/// that do not run straight between them
+/// ([`solidcore::surface::mid_joint::step_side_beside`]). Only a straight side is stepped, and the
+/// curves stay as they are.
+///
+/// # Errors
+/// As [`step_side`], and for a curved side past the corners.
+pub fn step_side_beside(
+    polygon: &[[f64; 3]],
+    curves: &[CurvedSide],
+    edge: usize,
+    contacts: &[Contact],
+) -> Result<Option<Stepped>> {
     run("mid_joint::step_side", |k| {
         // The counts first: nothing too large is copied before the kernel would refuse it.
         corner_count(STEP, polygon.len())?;
@@ -328,9 +344,10 @@ pub fn step_side(
                 ends: [c.ends[0].as_ref().map(line), c.ends[1].as_ref().map(line)],
             })
             .collect();
+        let curves = curved_sides(STEP, corners.len(), curves)?;
         let arrays = |points: Vec<Vec3>| points.into_iter().map(array).collect();
         Ok(
-            kernel_step_side(k, &corners, edge, &contacts)?.map(|s| Stepped {
+            kernel_step_side(k, &corners, &curves, edge, &contacts)?.map(|s| Stepped {
                 corners: arrays(s.corners),
                 cuts: arrays(s.cuts),
                 parts: s.parts,
@@ -357,16 +374,50 @@ pub struct Whole {
 /// [`crate::Error::Refused`], the kernel's refusal of fewer than three or too many corners, or a
 /// corner that is not finite; [`crate::Error::Cancelled`] when the work is stopped.
 pub fn whole_outline(polygon: &[[f64; 3]]) -> Result<Option<Whole>> {
+    let corners = |ring: Vec<OutlineCorner>| ring.into_iter().map(|(corner, _)| corner).collect();
+    let whole = whole_outline_beside(polygon, &[])?;
+    Ok(whole.map(|whole| Whole {
+        outline: corners(whole.outline),
+        holes: whole.holes.into_iter().map(corners).collect(),
+    }))
+}
+
+/// [`Whole`] for an outline with curved sides ([`whole_outline_beside`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct WholeBeside {
+    /// The outline's corners, in order.
+    pub outline: Vec<OutlineCorner>,
+    /// The holes its slits led in to, each its corners in order.
+    pub holes: Vec<Vec<OutlineCorner>>,
+}
+
+/// [`whole_outline`] for an outline whose sides `curves` are curved
+/// ([`solidcore::surface::mid_joint::whole_outline_beside`]): every curved side is kept, in the
+/// outline or in the hole it is a side of.
+///
+/// # Errors
+/// As [`whole_outline`].
+pub fn whole_outline_beside(
+    polygon: &[[f64; 3]],
+    curves: &[CurvedSide],
+) -> Result<Option<WholeBeside>> {
     run("mid_joint::whole_outline", |k| {
         // The count first: nothing too large is copied before the kernel would refuse it.
         corner_count(WHOLE, polygon.len())?;
         let corners: Vec<Vec3> = polygon.iter().copied().map(vec).collect();
-        let arrays =
-            |points: Vec<Vec3>| -> Vec<[f64; 3]> { points.into_iter().map(array).collect() };
-        Ok(kernel_whole_outline(k, &corners)?.map(|whole| Whole {
-            outline: arrays(whole.outline),
-            holes: whole.holes.into_iter().map(arrays).collect(),
-        }))
+        let curves = curved_sides(WHOLE, corners.len(), curves)?;
+        let arrays = |ring: Vec<(Vec3, Option<usize>)>| -> Vec<OutlineCorner> {
+            let corners = ring.into_iter();
+            corners
+                .map(|(corner, curve)| (array(corner), curve))
+                .collect()
+        };
+        Ok(
+            kernel_whole_outline(k, &corners, &curves)?.map(|whole| WholeBeside {
+                outline: arrays(whole.outline),
+                holes: whole.holes.into_iter().map(arrays).collect(),
+            }),
+        )
     })
 }
 
