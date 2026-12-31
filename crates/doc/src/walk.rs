@@ -866,6 +866,7 @@ impl PlaneRef {
                 a.walk_names(f, depth + 1);
                 b.walk_names(f, depth + 1);
             }
+            Self::BestFit { points } => points.iter().for_each(|g| g.walk_names(f, depth + 1)),
             Self::ThreePoints { a, b, c } => {
                 for g in [a, b, c] {
                     g.walk_names(f, depth + 1);
@@ -902,6 +903,7 @@ impl GeoRef {
             Self::Plane { plane } => plane.walk_names(f, depth + 1),
             Self::Snap { of, .. } => of.walk_names(f, depth + 1),
             Self::Point { .. }
+            | Self::CloudPoint { .. }
             | Self::Datum { .. }
             | Self::Origin
             | Self::World { .. }
