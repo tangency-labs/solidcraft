@@ -1101,6 +1101,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             // counted them, and the copy's features name them by those numbers. A body left behind
             // is cut into other pieces here, which are counted as in a design made now.
             nf.kernel_piece_order = f.kernel_piece_order;
+            nf.wall_pieces_in_order = f.wall_pieces_in_order;
             nf.shell_piece_order = f.shell_piece_order && !anew && splits_own;
             nf.least_face_piece_order = f.least_face_piece_order && !anew && splits_own && sort_alike(&sketches);
             // It keeps its own settings: a cut keeps the material it removes, a join its touching

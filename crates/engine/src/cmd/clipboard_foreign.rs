@@ -448,6 +448,8 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             added.network_face_history = feature.network_face_history;
             // A copied Stitch keeps its original's face naming mode (#44858).
             added.geometry_face_names = feature.geometry_face_names;
+            // A copy counts the pieces of a round wall as its original does (#45240).
+            added.wall_pieces_in_order = feature.wall_pieces_in_order;
             // A copied Import keeps its original's closed-surface-model reading (#35269).
             added.closed_surface_models = feature.closed_surface_models;
             // And its reading of units (#33773).

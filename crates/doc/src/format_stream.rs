@@ -4328,6 +4328,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         kernel_piece_order: bool,
         #[serde(default)]
+        wall_pieces_in_order: bool,
+        #[serde(default)]
         least_face_piece_order: bool,
         #[serde(default)]
         guessed_side_names: bool,
@@ -4389,6 +4391,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 plate_face_history: false,
                 network_face_history: false,
                 geometry_face_names: false,
+                wall_pieces_in_order: w.wall_pieces_in_order,
                 sheet_walls: Vec::new(),
                 closed_surface_models: false,
                 complex_unit_factors: false,
@@ -4451,6 +4454,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         shell_piece_order: bool,
         #[serde(default)]
         kernel_piece_order: bool,
+        #[serde(default)]
+        wall_pieces_in_order: bool,
         #[serde(default)]
         least_face_piece_order: bool,
         #[serde(default)]
@@ -4525,6 +4530,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 plate_face_history: false,
                 network_face_history: false,
                 geometry_face_names: false,
+                wall_pieces_in_order: w.wall_pieces_in_order,
                 sheet_walls: Vec::new(),
                 closed_surface_models: w.closed_surface_models,
                 complex_unit_factors: w.complex_unit_factors,
@@ -4595,6 +4601,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         kernel_piece_order: bool,
         #[serde(default)]
+        wall_pieces_in_order: bool,
+        #[serde(default)]
         least_face_piece_order: bool,
         #[serde(default)]
         guessed_side_names: bool,
@@ -4656,6 +4664,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 plate_face_history: false,
                 network_face_history: false,
                 geometry_face_names: false,
+                wall_pieces_in_order: w.wall_pieces_in_order,
                 sheet_walls: Vec::new(),
                 closed_surface_models: false,
                 complex_unit_factors: false,

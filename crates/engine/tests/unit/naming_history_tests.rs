@@ -4557,3 +4557,67 @@ fn a_coil_keeps_a_moved_components_split_edge_that_moved_past_its_pick() {
         .unwrap();
     assert!((plate - (18_000.0 - 360.0 - 180.0)).abs() < 1e-3, "{plate}");
 }
+
+/// A disc of radius 20, 10 high, with a boss of radius `r` and height 6 joined on its rim at `at` degrees
+/// (the parameters "r" and "a"), and a 0.5 mm fillet on the upright edge at the boss's `side`: 1 going round
+/// the disc counterclockwise, -1 clockwise.
+fn rim_boss_filleted(at: f64, r: f64, side: f64) -> Session {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "a", "expression": format!("{at} deg")}));
+    run(&mut s, "parameters.add", json!({"name": "r", "expression": format!("{r} mm")}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 20, "height": 10, "axis": "Z", "operation": "new", "name": "Disc"}));
+    let base = json!(["20 mm * cos(a)", "20 mm * sin(a)", 0]);
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": base, "radius": "r", "height": 6, "axis": "Z", "operation": "join", "targets": ["Body1"], "name": "Boss"}),
+    );
+    let [x, y] = rim_corner(at, r, side);
+    run(&mut s, "solid.fillet", json!({"body": "Body1", "edges": [[x, y, 3]], "radius": 0.5, "tangent_chain": false, "name": "Round"}));
+    assert_eq!((error(&s, "Round"), warning(&s, "Round")), (None, None), "{at} {r} {side}");
+    s
+}
+
+/// Where the boss of [`rim_boss_filleted`] meets the disc's side: both circles are 20 and `r` from there, so
+/// it is 2 asin(r / 40) round the disc from the boss's middle.
+fn rim_corner(at: f64, r: f64, side: f64) -> [f64; 2] {
+    let angle = at.to_radians() + side * 2.0 * (r / 40.0).det_asin();
+    [20.0 * angle.det_cos(), 20.0 * angle.det_sin()]
+}
+
+/// Which corners of the boss hold the fillet's material, counterclockwise then clockwise. The fillet's centre is
+/// 20.5 from the disc's axis and r + 0.5 from the boss's; a point 0.1 from the corner towards it is more than 0.5
+/// from it, so it is in the fillet, and outside both circles.
+fn rim_boss_rounds(s: &Session, at: f64, r: f64) -> [bool; 2] {
+    [1.0, -1.0].map(|side: f64| {
+        let [x, y] = rim_corner(at, r, side);
+        let cos = (20.0 * 20.0 + 20.5 * 20.5 - (r + 0.5) * (r + 0.5)) / (2.0 * 20.0 * 20.5);
+        let angle = at.to_radians() + side * cos.det_acos();
+        let (dx, dy) = (20.5 * angle.det_cos() - x, 20.5 * angle.det_sin() - y);
+        let d = dx.hypot(dy);
+        solid_at(s, [x + 0.1 * dx / d, y + 0.1 * dy / d, 3.0])
+    })
+}
+
+/// #45240: the kernel parts a boss's wall in two at a seam, and nothing around the pieces tells them apart. They
+/// were numbered along the world axis they spread furthest on, so a boss moved round a disc took its fillet to
+/// its other side, with a warning that also came where the fillet stayed.
+#[test]
+fn a_fillet_beside_a_boss_stays_on_its_side_when_the_boss_moves_round_a_disc() {
+    for side in [1.0, -1.0] {
+        let here = [side > 0.0, side < 0.0];
+        for to in [90.0, 80.0, 60.0, 40.0, 20.0, 0.0, -45.0] {
+            let mut s = rim_boss_filleted(90.0, 2.0, side);
+            assert_eq!(rim_boss_rounds(&s, 90.0, 2.0), here);
+            run(&mut s, "parameters.change", json!({"name": "a", "expression": format!("{to} deg")}));
+            assert_eq!((error(&s, "Round"), warning(&s, "Round")), (None, None), "side {side}, to {to}");
+            assert_eq!(rim_boss_rounds(&s, to, 2.0), here, "side {side}, to {to}");
+        }
+        for r in [1.2, 1.5, 3.0] {
+            let mut s = rim_boss_filleted(90.0, 2.0, side);
+            run(&mut s, "parameters.change", json!({"name": "r", "expression": format!("{r} mm")}));
+            assert_eq!((error(&s, "Round"), warning(&s, "Round")), (None, None), "side {side}, r {r}");
+            assert_eq!(rim_boss_rounds(&s, 90.0, r), here, "side {side}, r {r}");
+        }
+    }
+}
