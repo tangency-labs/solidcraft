@@ -4136,8 +4136,9 @@ fn a_design_opened_by_a_relative_path_is_kept_by_its_whole_path() {
 /// another one.
 #[test]
 fn a_design_moves_to_the_designs_kernel_once_idle_with_nothing_selected() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("block.sc").to_string_lossy().into_owned();
+    let dir = std::env::temp_dir().join(format!("solidcraft-moves-once-idle-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("block.sc").to_string_lossy().into_owned();
     let mut from = Session::default();
     from.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30, "body_name": "Block"})).unwrap();
     from.execute("file.save", &json!({"path": path})).unwrap();
@@ -4159,4 +4160,5 @@ fn a_design_moves_to_the_designs_kernel_once_idle_with_nothing_selected() {
     frames_until(&mut w, "the design moves", |app| !app.session.kernel_trial_pending());
     assert_eq!(w.app.session.doc.runs_on.name(), Some("probe"));
     assert!(!w.app.session.is_dirty());
+    let _ = std::fs::remove_dir_all(&dir);
 }
