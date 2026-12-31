@@ -8197,7 +8197,7 @@ mod tests {
                 if let egui::Shape::Text(text) = &clipped.shape {
                     labels += 1;
                     let ink = text.galley.mesh_bounds.translate(text.pos.to_vec2());
-                    if ink.left() < clipped.clip_rect.left() || ink.right() > clipped.clip_rect.right() {
+                    if !clipped.clip_rect.contains_rect(ink) {
                         cut.push(format!("{} \"{}\" {ink:?} in {:?}", catalog.id, text.galley.job.text, clipped.clip_rect));
                     }
                 }
