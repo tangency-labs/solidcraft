@@ -7632,7 +7632,7 @@ impl Session {
         }
         let scope = crash::Scope::enter();
         self.refreshed_doc = None;
-        if outermost {
+        if spec.undoable && (outermost || !frames::inner_undoable()) {
             // Before the edit: a command may evaluate its own.
             self.gone_corners.note(&self.doc, &self.model);
         }
@@ -7858,6 +7858,13 @@ impl Session {
                     if self.gone_corners.settle(&mut edited) {
                         self.forget_document_caches();
                         self.doc = edited;
+                        // Every point stands where it stood: the results from before the edit are also
+                        // those of that design with its places written down, so what the edit left
+                        // alone isn't evaluated again.
+                        let mut settled = before.doc.clone();
+                        if self.model.is_current(&before.doc) && self.gone_corners.settle(&mut settled) {
+                            self.model.refingerprint(&settled);
+                        }
                     }
                 }
                 if changed && *self.doc != *before.doc && self.replacements == replacements && !matches!(spec.id, "file.save" | "file.save_as") {

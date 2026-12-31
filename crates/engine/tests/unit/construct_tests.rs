@@ -2724,6 +2724,48 @@ fn a_corner_of_an_older_design_that_is_there_asks_once_it_goes() {
     assert!(error.as_deref().is_some_and(|e| e.contains("reselect it")), "{error:?}");
 }
 
+/// The first edit of an older design writes down where its corners stand and evaluates only what it
+/// changed: no point or plane on a corner moves by it, so none is found again. A select notes nothing.
+#[test]
+fn the_first_edit_of_an_older_design_evaluates_no_point_on_a_corner_again() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Box"}));
+    let pins: Vec<u64> = [[40.0, 30.0, 20.0], [0.0, 30.0, 20.0], [40.0, 0.0, 0.0]].map(|at| pin_corner_at(&mut s, "Pin", at)).to_vec();
+    let gone_of = |s: &Session, id: u64| {
+        let crate::doc::FeatureKind::ConstructionPoint { def: PointDef::At { point: GeoRef::Vertex { gone, .. } } } =
+            &s.doc.feature(id).unwrap().kind
+        else {
+            panic!("a point on a vertex")
+        };
+        *gone
+    };
+    for id in &pins {
+        let crate::doc::FeatureKind::ConstructionPoint { def: PointDef::At { point: GeoRef::Vertex { gone, .. } } } =
+            &mut s.doc_mut().feature_mut(*id).unwrap().kind
+        else {
+            panic!("a point on a vertex")
+        };
+        *gone = Some(GoneCorner::Nearest);
+    }
+    s.refresh();
+    let name = s.doc.feature(pins[0]).unwrap().name.clone();
+    run(&mut s, "select.set", json!({"items": [{"type": "construction_point", "name": name}]}));
+    assert_eq!(gone_of(&s, pins[0]), Some(GoneCorner::Nearest), "a select writes nothing down");
+    run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 5, "width": 5, "height": 5, "name": "Far"}));
+    assert_eq!(s.model.last_recomputed, 1, "only the new box");
+    for id in &pins {
+        assert_eq!(gone_of(&s, *id), None);
+        assert_eq!(feature_notes(&s, *id), (None, None));
+    }
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(gone_of(&s, pins[0]), Some(GoneCorner::Nearest), "undone");
+    // What the edit does change is found again, and a corner it takes asks.
+    run(&mut s, "solid.fillet", json!({"edges": [[40, 30, 10]], "radius": 4}));
+    run(&mut s, "timeline.reorder", json!({"feature": "Fillet1", "position": 1, "allow_errors": true}));
+    assert!(feature_notes(&s, pins[0]).1.is_some_and(|e| e.contains("reselect it")));
+    assert_eq!(feature_notes(&s, pins[1]), (None, None));
+}
+
 /// A slot moved past another one: every point on its corners goes with it or asks to be picked again,
 /// and none lands on a corner of the other slot or of the bar.
 #[test]

@@ -1251,6 +1251,9 @@ fn shown_point(p: Vec3) -> String {
     format!("({}, {}, {}) mm", mm(p.x), mm(p.y), mm(p.z))
 }
 
+/// How [`gone_corner_note`] begins, by which [`GoneCorners`] finds it in a result's warning.
+const CORNER_GONE: &str = "a corner this was picked on is gone";
+
 /// What a step says of a corner of an older design that is gone, while another place stands in for it
 /// ([`GoneCorner`]).
 pub(crate) fn gone_corner_note(ctx: &Ctx, refs: &[&GeoRef]) -> Option<String> {
@@ -1259,7 +1262,7 @@ pub(crate) fn gone_corner_note(ctx: &Ctx, refs: &[&GeoRef]) -> Option<String> {
         let found = named_vertex(ctx.st, at, names);
         found.is_none_or(|v| v.dist(stands) > point_tolerance(stands)).then_some(stands)
     })?;
-    Some(format!("a corner this was picked on is gone: it keeps its place at {} for now, pick the corner again", shown_point(place)))
+    Some(format!("{CORNER_GONE}: it keeps its place at {} for now, pick the corner again", shown_point(place)))
 }
 
 /// [`gone_corner_note`] for the corners a construction plane picks, its base planes' too.
@@ -1306,6 +1309,7 @@ impl GoneCorners {
     /// Notes the places of the features of `doc` not noted yet that `model`, `doc` evaluated, has a
     /// result for.
     pub fn note(&mut self, doc: &Document, model: &crate::Model) {
+        let mut current = None;
         for f in doc.features.iter().filter(|f| f.kind.is_construction()) {
             let mut kind = f.kind.clone();
             let mut refs = construction_refs_mut(&mut kind);
@@ -1314,11 +1318,22 @@ impl GoneCorners {
                 continue;
             }
             let Some(r) = model.result(f.id).filter(|r| r.error.is_none() && !(r.skipped || r.stale || r.is_unkept())) else { continue };
-            let Ok(st) = crate::eval::construction_state(doc, &r.state, f.component) else { continue };
-            let vals = BTreeMap::new();
-            let ctx = Ctx { doc, vals: &vals, st: &st, depth: 0, component: f.component };
-            for g in refs {
-                settle_corner(&ctx, g);
+            // A result of these very inputs says so when a corner is gone. Without that every corner is
+            // where its edges meet, as `settle_corner` would find by searching all bodies for them.
+            let says_gone = r.whole_warning().as_deref().is_some_and(|w| w.contains(CORNER_GONE));
+            if !says_gone && *current.get_or_insert_with(|| model.is_current(doc)) {
+                for g in refs {
+                    if let GeoRef::Vertex { edges: Some(_), gone, .. } = g {
+                        *gone = None;
+                    }
+                }
+            } else {
+                let Ok(st) = crate::eval::construction_state(doc, &r.state, f.component) else { continue };
+                let vals = BTreeMap::new();
+                let ctx = Ctx { doc, vals: &vals, st: &st, depth: 0, component: f.component };
+                for g in refs {
+                    settle_corner(&ctx, g);
+                }
             }
             self.settled.insert(f.id, (f.kind.clone(), kind));
         }
