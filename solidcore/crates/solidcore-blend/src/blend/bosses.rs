@@ -21,6 +21,10 @@ use crate::topology::{edge, Brep, EdgeId, FaceId};
 /// The part of a boss's volume under its wall that may be missing: a boolean's own rounding.
 const MISSING: f64 = 1e-6;
 
+/// The thickest a gap under a boss's end may be, in parts of the round's size, to be left as the round
+/// made it where the booleans can't fill it.
+const THIN: f64 = 1e-3;
+
 /// How far from square to a wall's normal the sides beside a boss's end may look (the cosine) for
 /// the boss to be carried on straight: rounding only. One that leans or tapers ever so little goes
 /// on along its own sides, with no crease in them at the old wall.
@@ -241,6 +245,39 @@ impl WallEnd {
                     .iter()
                     .all(|hole| hole.holds(at) == Some(false))
         })
+    }
+
+    /// Points a little under the end, to tell by whether a gap there is too small to count: where they
+    /// all lie in the body's material, any gap above them is thinner than a [`THIN`] part of the
+    /// round's `size`, and holds no more of the boss's `part` under the wall than may be missing
+    /// ([`is_missing`]). They lie by each corner and each side of the outline, where a gap is thickest,
+    /// and under the middle. None where the outline can't be read.
+    #[must_use]
+    pub fn just_under(&self, part: f64, size: f64) -> Vec<Point3> {
+        let mut area = 0.0;
+        for region in &self.outline {
+            let Ok(own) = region.signed_area() else {
+                return Vec::new();
+            };
+            area += own.value.abs();
+        }
+        // (half of it: beside the points a gap can be a little thicker)
+        let depth = 0.5 * (part * MISSING / area).min(size * THIN);
+        if !(depth > 0.0 && depth.is_finite()) {
+            return Vec::new();
+        }
+        let middle = profile::to_local(&self.frame, self.on.at);
+        let sides = self.outline.iter().flat_map(|region| &region.outer.segs);
+        let by_the_outline = sides
+            .flat_map(|side| [side.start(), side.point_at(0.5)])
+            .map(|p| middle + (p - middle) * 0.95)
+            .map(|p| profile::to_world(&self.frame, p, 0.0))
+            .filter(|&p| self.holds(p));
+        let mut points: Vec<Point3> = by_the_outline.collect();
+        if !points.is_empty() {
+            points.push(self.on.at);
+        }
+        points.iter().map(|&p| p - self.on.out * depth).collect()
     }
 }
 

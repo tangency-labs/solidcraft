@@ -3347,6 +3347,59 @@ fn a_leaning_boss_that_the_inside_round_runs_through_stands_on_the_rounds() {
     assert!((got - want).abs() < 1e-5 && (got - 6693.436458).abs() < 1e-5, "{got}, not {want}");
 }
 
+/// #40639: the rim of a flat rounded beside a post that stands out over the round, its foot where the
+/// flat is but for a rounding: a pin 0.001 mm past the round's edge on a ball, and a square bar with a
+/// corner 0.7 mm past it on a rod. Each stands on the round without a gap: the same part as with the
+/// post, its foot sunk in, joined to the round. The booleans can't cut out what is missing under it,
+/// and that was refused as a gap.
+#[test]
+fn a_round_that_leaves_no_gap_under_a_post_is_not_refused_for_one() {
+    let ball = [
+        ("solid.sphere", json!({"center": [0, 0, 0], "radius": 21.78561504314391, "operation": "new", "body_name": "P"})),
+        (
+            "solid.box",
+            json!({"corner": [-44, -44, 10.042311415308387], "length": 88, "width": 88, "height": 66, "operation": "cut", "targets": ["P"]}),
+        ),
+    ];
+    let rod = [(
+        "solid.cylinder",
+        json!({"base": [0, 0, 0], "radius": 26.32160157313568, "height": 21.934667977613067, "operation": "new", "body_name": "P"}),
+    )];
+    let pin = |sunk: f64| {
+        let base = [14.1663731, 0.0, 10.0423114 - sunk];
+        vec![("solid.cylinder", json!({"base": base, "radius": 3.5768212, "height": 8.1696056 + sunk, "operation": "join", "targets": ["P"]}))]
+    };
+    let bar = |sunk: f64| {
+        let foot = json!({"origin": [0.0, 0.0, 21.934668 - sunk], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+        let square = json!([[23.8812906, 0], [12.3900222, -5.5101436], [6.8798785, 5.9811248], [18.371147, 11.4912684]]);
+        vec![
+            ("sketch.create", json!({"plane": foot, "name": "T"})),
+            ("sketch.line", json!({"points": square, "closed": true})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"sketch": "T", "distance": 13.1608008 + sunk, "operation": "join", "targets": ["P"]})),
+        ]
+    };
+    type Post<'a> = &'a dyn Fn(f64) -> Vec<(&'static str, serde_json::Value)>;
+    let parts: [(&[(&str, serde_json::Value)], Post<'_>, [f64; 3], f64); 2] = [
+        (&ball, &pin, [-19.333002980551807, 0.0, 10.042311415308387], 2.5115332),
+        (&rod, &bar, [-26.32160157313568, 0.0, 21.934667977613067], 3.1747257),
+    ];
+    for (plain, post, rim, r) in parts {
+        let round = [("solid.fillet", json!({"body": "P", "edges": [rim], "radius": r}))];
+        let made = |after: &[(&str, serde_json::Value)]| {
+            let mut s = Session::default();
+            for (command, params) in plain.iter().chain(after) {
+                run(&mut s, command, params.clone());
+            }
+            assert_eq!(s.model.state().body("P").unwrap().body.material_region_count(), 1, "{r}");
+            volume(&mut s)
+        };
+        let got = made(&[post(0.0), round.to_vec()].concat());
+        let want = made(&[round.to_vec(), post(2.0 * r)].concat());
+        assert!((got - want).abs() < 1e-4, "{r}: {got}, not {want}");
+    }
+}
+
 /// `fillet-boss-on-low-step-0.73.0.sc` was saved by SolidCraft 0.73.0 (#40639): the part of
 /// [`boss_on_a_low_step`] with its top edge alone rounded, the boss loose beside the round. Opened
 /// now, P is said to have come out differently and is kept as saved, in two pieces; Undo shows the

@@ -286,11 +286,19 @@ impl Hanging {
         let mut joined: Option<Body> = None;
         for part in self.under(depth)? {
             let on = joined.as_ref().unwrap_or(made);
-            let missing = crate::boolean::boolean(part.copy()?, on.copy()?, BooleanOp::Subtract)?;
+            let size = part.volume(1e-6)?;
+            let missing =
+                match crate::boolean::boolean(part.copy()?, on.copy()?, BooleanOp::Subtract) {
+                    Ok(missing) => missing,
+                    Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+                    // under a boss a little past a round's edge nothing may be missing, or a gap thinner
+                    // than the booleans can cut out
+                    Err(_) if self.stands_on(on, size)? => None,
+                    Err(e) => return Err(e),
+                };
             let Some(missing) = missing else {
                 continue;
             };
-            let size = part.volume(1e-6)?;
             if !is_missing(missing.volume(1e-6)?, size) {
                 continue;
             }
@@ -317,6 +325,29 @@ impl Hanging {
             return Ok(Tried::StillOpen);
         }
         Ok(Tried::Joined(Box::new(joined)))
+    }
+
+    /// Whether `made` has its material right under this end: all but a gap too small to count of the
+    /// boss's part under it, of volume `part`.
+    fn stands_on(&self, made: &Body, part: f64) -> Result<bool> {
+        let ends = flats(made, &[self.on], Looks::Behind)?;
+        let Some(end) = ends.iter().find(|end| end.holds(self.on.at)) else {
+            return Ok(false);
+        };
+        let points: Vec<[f64; 3]> = end
+            .just_under(part, self.reach)
+            .iter()
+            .map(|p| [p.x, p.y, p.z])
+            .collect();
+        if points.is_empty() {
+            return Ok(false);
+        }
+        for class in made.classify_points(&points)? {
+            if class? != PointClass::Inside {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// The boss alone, no further than `reach` out from its wall, with its end there. `None` where
