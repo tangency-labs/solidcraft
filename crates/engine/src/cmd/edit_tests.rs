@@ -9196,6 +9196,11 @@ fn bodies_keep_their_material_when_other_profiles_are_picked() {
         edit_feet(&mut s, &[0, 40], json!({}));
         assert_eq!(made_of(&s), rows(&[(third, 0, "Default"), (second, 40, "Default")]));
     }
+    // One body whose profile is taken out for two others is gone: neither of them is it.
+    let mut s = feet(&[0], json!({"body_name": "Foot"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Foot"], "material": "Steel"}));
+    edit_feet(&mut s, &[40, 80], json!({}));
+    assert_eq!(made_of(&s), rows(&[("Foot (2)", 40, "Default"), ("Foot (3)", 80, "Default")]));
     // Taking every profile of the sketch and then some of them tells the bodies apart as well.
     let every = |s: &mut Session| {
         let mut params = foot_params(&[], json!({"body_name": "Foot"}));
@@ -9212,6 +9217,73 @@ fn bodies_keep_their_material_when_other_profiles_are_picked() {
     run(&mut s, "material.assign", json!({"bodies": ["Foot"], "material": "Steel"}));
     every(&mut s);
     assert_eq!(made_of(&s), rows(&[("Foot", 0, "Default"), ("Foot (2)", 40, "Steel"), ("Foot (3)", 80, "Default")]));
+}
+
+/// #42775: an Extrude of every profile of a sketch on a face takes the drawn ones, not the face's outline
+/// around them: its bodies are told apart too when some are picked, or in another order.
+#[test]
+fn bodies_of_every_profile_on_a_face_keep_their_material_when_some_are_picked() {
+    for names in [json!({}), json!({"body_name": "Foot"})] {
+        for picks in [&[18, 6][..], &[18][..]] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 5, "operation": "new", "body_name": "Plate"}));
+            let sketch = run(&mut s, "sketch.create", json!({"plane": {"face": [50, 20, 5]}, "name": "Feet"}))["sketch"].as_u64().unwrap();
+            for x in [2, 14] {
+                run(&mut s, "sketch.rectangle.two_point", json!({"p0": [x, 2], "p1": [x + 8, 10]}));
+            }
+            run(&mut s, "sketch.finish", json!({}));
+            let params = |more: &Value| {
+                let mut params = json!({"sketch": "Feet", "distance": 10, "operation": "new"});
+                params.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+                params
+            };
+            run(&mut s, "solid.extrude", params(&json!({"name": "F", "body_name": "Foot"})));
+            assert!(s.model.state().sketch(sketch).unwrap().profiles.len() > 2, "the face's outline is a profile too");
+            run(&mut s, "material.assign", json!({"bodies": ["Foot"], "material": "Steel"}));
+            run(&mut s, "material.assign", json!({"bodies": ["Foot (2)"], "material": "Brass"}));
+            let mut want = placed(&s);
+            if picks.len() == 1 {
+                want.retain(|(.., material)| material != "Steel");
+            }
+            let mut edit = params(&names);
+            edit["profiles"] = picks.iter().map(|x| json!({"point": [x, 6]})).collect();
+            let reply = run(&mut s, "timeline.redefine", json!({"feature": "F", "command": "solid.extrude", "params": edit}));
+            assert_eq!(placed(&s), want, "{picks:?} {names}");
+            assert!(reply.get("note").is_none(), "{picks:?} {names}: {reply}");
+        }
+    }
+}
+
+/// #42775: the names go along with the profiles as well where the edit doesn't build the bodies: with the
+/// history rolled back to before them, and when the edit is kept though it fails. One that gives names
+/// while rolled back says what it leaves behind.
+#[test]
+fn bodies_keep_their_material_when_the_edit_does_not_build_them() {
+    let steel_and_brass = || {
+        let mut s = feet(&[0, 40], json!({"body_name": "Foot"}));
+        run(&mut s, "material.assign", json!({"bodies": ["Foot"], "material": "Steel"}));
+        run(&mut s, "material.assign", json!({"bodies": ["Foot (2)"], "material": "Brass"}));
+        s
+    };
+    let want = rows(&[("Foot (2)", 40, "Brass"), ("Foot", 0, "Steel")]);
+    let mut s = steel_and_brass();
+    run(&mut s, "timeline.roll_to", json!({"position": 1}));
+    edit_feet(&mut s, &[40, 0], json!({}));
+    run(&mut s, "timeline.roll_to", json!({"position": "end"}));
+    assert_eq!(made_of(&s), want, "rolled back");
+
+    let mut s = steel_and_brass();
+    s.set_keep_failed_features(true);
+    let reply = edit_feet(&mut s, &[40, 0], json!({"distance": 0}));
+    assert!(reply["error"].is_string(), "{reply}");
+    edit_feet(&mut s, &[40, 0], json!({}));
+    assert_eq!(made_of(&s), want, "failed, then mended");
+
+    let mut s = steel_and_brass();
+    run(&mut s, "timeline.roll_to", json!({"position": 1}));
+    let reply = edit_feet(&mut s, &[40, 0], json!({"body_name": "Foot"}));
+    let note = reply["note"].as_str().unwrap();
+    assert!(note.contains("what was set on `Foot`, `Foot (2)`"), "{note}");
 }
 
 /// #42775: the pieces a cut leaves are not its profiles' bodies: picking the same profiles in another
