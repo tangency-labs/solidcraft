@@ -40,7 +40,7 @@ pub(crate) use solidcraft_kernel_api::heal_preference::{held_current, within_hel
 pub use solidcraft_kernel_api::HealFailure;
 
 /// What each heal did: the interface's.
-pub use solidcraft_kernel_api::op_values::{CurveCuspHeal, GapRepair, LoopHeal, SeamHeal, ToleranceHeal};
+pub use solidcraft_kernel_api::op_values::{CurveCuspHeal, EdgeRebuild, GapRepair, LoopHeal, SeamHeal, SlitHeal, ToleranceHeal};
 
 /// `body` healed of its tolerance-scale defects (module docs) and what was done, or `None`
 /// when there is nothing the heal can prove or its result would not be better (the body as it
@@ -1086,8 +1086,76 @@ fn face_loop_heal_of(body: &Body, own: Option<&CheckFailure>) -> Result<Option<(
     Ok(Some((out, heal)))
 }
 
+/// The body of `record`, a repair of `body` that `what` names, when it is better: SMLib takes it,
+/// its check fails fewer tests than `own` (the check of `body`, run here when not given) and no
+/// kind of test more often, no edge or corner is held more loosely than the loosest was, and its
+/// volume (an open body's area) is the body's within the first (second) of what `slack` allows for
+/// the body's own measures. Given with the failed tests before and after, and the check after;
+/// otherwise why it is not kept.
+///
+/// # Errors
+/// SMLib's check stopped or broken.
+pub(crate) fn kept_if_better(
+    body: &Body,
+    own: Option<&CheckFailure>,
+    record: solidcore_record::brep::Brep,
+    what: &str,
+    slack: impl FnOnce(&crate::BodyMeasure) -> [f64; 2],
+) -> Result<std::result::Result<(Body, [usize; 2], Option<CheckFailure>), String>> {
+    let not_kept = |why: String| {
+        log::debug!(target: "repair", "{what} not kept: {why}");
+        Ok(Err(why))
+    };
+    let could_not = |of: &str, e: KernelError| match e {
+        e @ KernelError::Internal(_) => e,
+        _ if stopped() => KernelError::Heal(HealFailure::Stopped),
+        e => KernelError::Heal(HealFailure::CouldNotRun(format!("SMLib's check of {of}: {e}"))),
+    };
+    let checked;
+    let own = match own {
+        Some(own) => own,
+        None => {
+            checked = crate::validation::failing_check(body).map(crate::validation::Checked::into_failure).map_err(|e| could_not("the body", e))?;
+            match checked.as_ref() {
+                Some(own) => own,
+                None => return not_kept("the part passes the check as it is".into()),
+            }
+        }
+    };
+    let loosest = |r: &solidcore_record::brep::Brep| {
+        let edges = r.edges.iter().map(|e| e.tolerance).fold(r.tolerance, f64::max);
+        r.vertices.iter().map(|v| v.tolerance).fold(edges, f64::max)
+    };
+    if loosest(&record) > loosest(body.record()) {
+        return not_kept("it holds an edge or a corner more loosely".into());
+    }
+    let out = match Body::from_record(record) {
+        Ok(out) => out.with_color(body.color()).inherit_regularization_protection(body),
+        Err(e) => return not_kept(format!("not a body: {e}")),
+    };
+    if let Some(refused) = out.smlib_refusal() {
+        return not_kept(format!("SMLib refuses it: {}", refused.why));
+    }
+    let check = crate::validation::failing_check(&out).and_then(crate::validation::Checked::gate).map_err(|e| could_not("the repaired body", e))?;
+    if let Some(why) = worse_than(own, check.as_ref()) {
+        return not_kept(why);
+    }
+    let (was, now) = match (crate::measure(body), crate::measure(&out)) {
+        (Ok(was), Ok(now)) => (was, now),
+        (Err(e), _) | (_, Err(e)) => return not_kept(format!("its size could not be measured: {e}")),
+    };
+    let [volume, area] = slack(&was);
+    let (size, was, now, slack) = if body.is_surface() { ("area", was.area, now.area, area) } else { ("volume", was.volume, now.volume, volume) };
+    // a size that is no number is not the same
+    if !matches!((was - now).abs().partial_cmp(&(slack + 1e-9 * was.abs())), Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)) {
+        return not_kept(format!("the part's {size} would change from {was:.6} to {now:.6}"));
+    }
+    let failed = [own.failures, check.as_ref().map_or(0, |c| c.failures)];
+    Ok(Ok((out, failed, check)))
+}
+
 /// Whether the token over this thread's work is stopped.
-fn stopped() -> bool {
+pub(crate) fn stopped() -> bool {
     solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped())
 }
 

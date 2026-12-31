@@ -126,6 +126,13 @@ pub enum RepairRefusal {
         .refused.join("; ")
     )]
     GapRepairRefused { check: CheckFailure, refused: Vec<String> },
+    /// The check fails the part, and edges whose own curve is at fault could not be put back where
+    /// their faces meet, or slits of no width not closed: where each is, and why.
+    #[error(
+        "SMLib's check fails the part ({check}), and these faults could not be repaired: {}",
+        .left.join("; ")
+    )]
+    EdgesLeft { check: CheckFailure, left: Vec<String> },
 }
 
 /// Why a heal of a part's tolerance-scale defects gave no answer (the application error's `Heal`). Either way the body

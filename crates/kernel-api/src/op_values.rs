@@ -1645,6 +1645,70 @@ impl LoopHeal {
     }
 }
 
+/// What `heal_closed_slits` did: edges doubled on each other, or lying partly on each other,
+/// made one, and the walls and slivers of no width between them removed.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SlitHeal {
+    /// Edges that lay on another and are now one with it.
+    pub joined_edges: usize,
+    /// Faces removed: walls facing each other on the same place, and slivers of no area.
+    pub dropped_faces: usize,
+    /// The farthest apart two corners now one were (mm): within the kernel's finest tolerance.
+    pub widest: f64,
+    /// Failed tests of SMLib's check before and after the heal.
+    pub failed: [usize; 2],
+    /// For each face of the healed body, the face index of the input body it came from.
+    pub face_source: Vec<usize>,
+    /// SMLib's check of the healed body as kept (`failing_check`): what
+    /// it fails, `None` when it passes.
+    pub check: Option<crate::CheckFailure>,
+}
+
+impl SlitHeal {
+    /// The heal in a line, for a repair report.
+    pub fn summary(&self) -> String {
+        format!(
+            "{} edge{} lying on another joined with it, {} face{} of no width removed, corners up to {:.2e} mm apart (check fails {} tests now, was {})",
+            self.joined_edges,
+            if self.joined_edges == 1 { "" } else { "s" },
+            self.dropped_faces,
+            if self.dropped_faces == 1 { "" } else { "s" },
+            self.widest,
+            self.failed[1],
+            self.failed[0],
+        )
+    }
+}
+
+/// What `rebuild_edges` did: edges whose own curve stopped, turned back or lay off a face, given
+/// the curve their two faces meet in.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EdgeRebuild {
+    /// Edges given a new curve.
+    pub edges: usize,
+    /// The farthest an old curve was from the new one (mm).
+    pub farthest: f64,
+    /// Failed tests of SMLib's check before and after.
+    pub failed: [usize; 2],
+    /// SMLib's check of the body as kept (`failing_check`): what it fails, `None` when it passes.
+    pub check: Option<crate::CheckFailure>,
+}
+
+impl EdgeRebuild {
+    /// The heal in a line, for a repair report.
+    pub fn summary(&self) -> String {
+        format!(
+            "{} edge{} put back where {} faces meet, {:.2e} mm away at most (check fails {} tests now, was {})",
+            self.edges,
+            if self.edges == 1 { "" } else { "s" },
+            if self.edges == 1 { "its" } else { "their" },
+            self.farthest,
+            self.failed[1],
+            self.failed[0],
+        )
+    }
+}
+
 /// A face rebuilt so SMLib takes it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RebuiltFace {
@@ -1704,6 +1768,14 @@ pub struct RepairReport {
     pub closed: bool,
     /// Whether SMLib takes the result as it is.
     pub modelling: bool,
+    /// Edges doubled on each other, or lying partly on each other (`SmFace::Test #33`, `#34`,
+    /// `SmLoop::Test #2`), made one, and the walls and slivers of no width between them removed.
+    pub slits_closed: Option<SlitHeal>,
+    /// Edges at fault given the curve their faces meet in.
+    pub edges_rebuilt: Option<EdgeRebuild>,
+    /// Edges at fault and slits of no width left as they were, by where they are, and why, where
+    /// the part still fails its check.
+    pub edges_left: Vec<String>,
     /// The tolerance-scale defects SMLib's check fails that were healed first
     /// (`heal_tolerance_defects`); face indices after it are the healed part's.
     pub healed: Option<ToleranceHeal>,
@@ -1735,6 +1807,8 @@ impl RepairReport {
     /// Whether the repair changed anything.
     pub fn changed(&self) -> bool {
         self.reoriented
+            || self.slits_closed.is_some()
+            || self.edges_rebuilt.is_some()
             || self.healed.is_some()
             || self.gap_repaired.is_some()
             || self.cusp_healed.is_some()

@@ -115,6 +115,17 @@ pub struct RepairDone {
     /// fixed without moving geometry, in a line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loop_healed: Option<String>,
+    /// Edges doubled on each other, or lying partly on each other, made one, and the walls and
+    /// slivers of no width between them removed, in a line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slits_closed: Option<String>,
+    /// Edges whose own curve stopped, turned back or lay off a face, given the curve their faces
+    /// meet in, in a line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edges_rebuilt: Option<String>,
+    /// Edges with such a fault and slits of no width left as they were, by where they are, and why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edges_left: Vec<String>,
     /// That heal failed inside the kernel, and why: the repair went on from the part as it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heal_failed: Option<String>,

@@ -78,6 +78,7 @@ pub use swept_volume::{swept_parts, swept_volume, swept_volume_along, swept_volu
 pub use thicken_taper::thicken_tapered;
 #[cfg(test)]
 mod chamfer_sides_curved_tests;
+mod closed_slits;
 #[cfg(test)]
 mod closing_groups_tests;
 mod continuity;
@@ -188,6 +189,7 @@ pub mod loopback;
 mod match_sheet;
 mod matchsurf;
 mod measure;
+mod meeting_edges;
 mod memory;
 mod mesh_cache;
 mod mesh_centres;
@@ -243,6 +245,7 @@ pub mod record;
 mod record_eval_tests;
 pub mod record_geometry;
 mod repair;
+mod retrim;
 mod seam_ends;
 #[cfg(test)]
 mod seam_ends_tests;
@@ -1017,6 +1020,7 @@ pub use tolerance_heal::heal_preference_for_tests;
 pub use tolerance_heal::heal_tolerance_defects;
 pub use tolerance_heal::heals_tolerance_defects;
 pub use tolerance_heal::set_heals_tolerance_defects;
+pub use tolerance_heal::{EdgeRebuild, SlitHeal};
 pub use topo::CylinderFace;
 pub use topo::CylinderStart;
 pub use topo::RunningOn;

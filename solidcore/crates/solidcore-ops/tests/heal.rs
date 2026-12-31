@@ -5887,6 +5887,37 @@ fn a_few_edges_looser_than_the_slot_they_bound_tighten() {
     }
 }
 
+/// A slot narrower than its edges' tolerances, at 3e-4 to 1e-3 mm: the tolerances go down before
+/// anything is squeezed, so the slot stays as wide as it is and the check passes.
+#[test]
+fn a_very_narrow_slot_stays_when_its_loose_edges_tighten() {
+    for width in [3.0e-4, 5.0e-4, 7.0e-4, 1.0e-3] {
+        for (z, deep) in [([1.0, 4.0], 3.0), ([-1.0, 6.0], 5.0)] {
+            for share in [3.0, 5.0, 10.0] {
+                let name = format!("{width} x {deep}, held to {share} times that");
+                let rec = block_with_a_loose_slot(width, z, share * width);
+                let (body, order) = Body::from_record(&rec, true).unwrap();
+                assert!(body.check(CheckLevel::All).unwrap().failures > 0, "{name}");
+                let (healed, report) =
+                    solidcore_ops::heal::heal_tolerance_defects(&body, &order).unwrap();
+                assert!(report.kept, "{name}: {report:?}");
+                assert_eq!(report.after.as_ref().map(|a| a.failures), Some(0), "{name}");
+                let healed = healed.unwrap().body;
+                healed.check_solid().unwrap();
+                let (after, _) = healed.to_record().unwrap();
+                no_tolerance_grew(&rec, &after, 0.0);
+                let counts = |r: &Record| (r.faces.len(), r.edges.len(), r.vertices.len());
+                assert_eq!(counts(&after), counts(&rec), "{name}");
+                let volume = healed.volume(1e-6).unwrap();
+                assert!(
+                    (volume - (4000.0 - 4.0 * width * deep)).abs() < 1e-6,
+                    "{name}: {volume}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn oversized_sub_centi_tolerances_tighten_for_partial_and_loop() {
     // Same geometry pattern as `oversized_tolerances_on_stepped_body_tighten_for_partial_and_loop`

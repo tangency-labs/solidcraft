@@ -1,0 +1,1 @@
+exchange: edges held looser than a slot 0.0003 to 0.001 mm wide that they bound get their tolerances lowered to what the slot's width allows on import and in repair, where 2 faults were left before; the slot stays and no geometry moves

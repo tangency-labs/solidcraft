@@ -3617,6 +3617,9 @@ fn repair_body(s: &mut Session, p: &Value) -> Result<Value> {
         cusp_healed: report.cusp_healed.as_ref().map(solidcraft_kernel::CurveCuspHeal::summary),
         seam_healed: report.seam_healed.as_ref().map(solidcraft_kernel::SeamHeal::summary),
         loop_healed: report.loop_healed.as_ref().map(solidcraft_kernel::LoopHeal::summary),
+        slits_closed: report.slits_closed.as_ref().map(solidcraft_kernel::SlitHeal::summary),
+        edges_rebuilt: report.edges_rebuilt.as_ref().map(solidcraft_kernel::EdgeRebuild::summary),
+        edges_left: report.edges_left.clone(),
         heal_failed: report.heal_failed.clone(),
         reoriented: report.reoriented,
     };
@@ -5503,9 +5506,10 @@ mod tests {
 
     #[cfg(feature = "solidcore")]
     /// #17689: a STEP part SMLib takes but whose check fails. The import says so, naming it; a
-    /// join on it is refused saying the part already failed the check; and Repair runs the same
-    /// check, saying what fails rather than that there is nothing to repair. The block's edge
-    /// curve lies 2 µm off its face (tests/step-regressions/README.md).
+    /// join on it is refused saying the part already failed the check; and Repair puts the edge back
+    /// where its faces meet, after which the same join is taken. The block's edge curve lies 2 µm
+    /// off its face (tests/step-regressions/README.md). A part Repair can't mend is refused, saying
+    /// what fails rather than that there is nothing to repair.
     #[test]
     fn a_step_part_the_check_fails_is_named_at_import_at_the_join_and_by_repair() {
         let dir = std::env::temp_dir().join(format!("solidcraft-17689-{}", std::process::id()));
@@ -5541,10 +5545,23 @@ mod tests {
             .to_string();
         assert!(err.contains("body `Bloco` (SMLib's check fails it as it was before this feature): "), "{err}");
         assert!(err.contains("SMLib's check refuses the result"), "{err}");
-        // Repair: refused with the check's failures, nothing added.
+        // Repair: the edge put back, on the 20 × 30 × 10 block the file is written as, and the join
+        // refused before is taken: 5³ more, less the 2³ of the box inside the block's corner.
+        let volume = |s: &Session| s.model.state().body("Bloco").and_then(|b| solidcraft_kernel::measure(&b.body).ok()).map(|m| m.volume).unwrap();
+        let r = run(&mut s, "body.repair", json!({"body": "Bloco"}));
+        assert!(r["repair"]["edges_rebuilt"].is_string() && r["repair"].get("edges_left").is_none(), "{r}");
+        assert!((volume(&s) - 6000.0).abs() < 1e-6, "{r}");
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [18, 28, 8], "operation": "join", "targets": ["Bloco"]}));
+        assert!((volume(&s) - (6000.0 + 125.0 - 8.0)).abs() < 1e-6, "{}", volume(&s));
+        // A block two of whose faces touch along the edge at fault, so they do not say where it
+        // runs: refused with the check's failures and why, nothing added.
+        let left = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/step-regressions/curve_warnings_block.step");
+        let mut s = Session::default();
+        let r = run(&mut s, "file.insert_step", json!({"path": left}));
         let n = s.doc.features.len();
-        let err = s.execute("body.repair", &json!({"body": "Bloco"})).unwrap_err().to_string();
+        let err = s.execute("body.repair", &json!({"body": r["created_bodies"][0]})).unwrap_err().to_string();
         assert!(err.contains("SMLib's check fails the part") && !err.contains("nothing to repair"), "{err}");
+        assert!(err.contains("could not be repaired: the edge at (") && err.contains("touch along it"), "{err}");
         assert_eq!(s.doc.features.len(), n);
         let _ = std::fs::remove_dir_all(&dir);
     }
