@@ -8055,7 +8055,7 @@ impl OffsetGeometryCreation {
                 if on_kept.is_none()
                     && executive.exact_blunt_ends()
                     && !brep.edge_is_closed(base_edge)?
-                    && !matches!(off_adj_eus.as_slice(), [a, b]
+                    && !matches!(off_adj_eus.as_slice(), [(a, _), (b, _)]
                         if brep.edgeuse_face(*a)? != brep.edgeuse_face(*b)?)
                 {
                     on_kept = match self.end_on_kept_tangent_edge(
