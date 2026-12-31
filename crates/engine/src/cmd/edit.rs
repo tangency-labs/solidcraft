@@ -3919,6 +3919,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
+    // An edited Patch of an older design names its edges by their curves from now on, where nothing
+    // holds one by its number (#37049).
+    nf.edges_along |= s.doc.can_name_patch_edges(&nf);
     let worked = super::working_features(s);
     let old_pattern_occurrences = match &f.kind {
         FeatureKind::Pattern { occurrences, .. } if !occurrences.is_empty() => occurrences.clone(),
@@ -7910,6 +7913,13 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         if params.get("touching").is_some_and(|v| !v.is_null()) {
             slot.touching = new.touching;
         }
+    }
+    // A Patch of an older design names its edges by their curves from now on, where nothing holds one
+    // by its number (#37049).
+    if trial.doc.feature(id).is_some_and(|patch| trial.doc.can_name_patch_edges(patch))
+        && let Some(patch) = trial.doc_mut().feature_mut(id)
+    {
+        patch.edges_along = true;
     }
     super::piece_names::touching_chosen(trial.doc_mut(), &old);
     if let (FeatureKind::CapturePosition { joints: old_joints, .. }, Some(FeatureKind::CapturePosition { joints: new_joints, .. })) =

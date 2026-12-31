@@ -7402,8 +7402,8 @@ mod tests {
             let mut doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
             let mut s = if legacy {
                 // At -1 the old X-first loop began at the top left and ran down the left edge.
-                let pick = &mut doc.features.last_mut().unwrap().edge_names[0];
-                *pick = format!("{}#[rim:4]~1", pick.split_once("#[rim:").unwrap().0);
+                doc.features.last_mut().unwrap().edge_names[0] = "F2:face:0#[rim:4]~1".into();
+                doc.feature_mut(2).unwrap().edges_along = false;
                 Session::new(doc)
             } else {
                 let saved = s.model.saved(&s.doc).unwrap();
@@ -7413,7 +7413,8 @@ mod tests {
                 assert_eq!(solidcraft_doc::surface_edge_picks(&doc, &before, f.component, &f.kind, f.exact_box_pick, None).1, f.edge_names);
                 Session::with_model(doc.into(), Default::default(), adopted)
             };
-            assert!(s.doc.features.last().unwrap().edge_names[0].contains("#[rim:4:l1]"));
+            let name = s.doc.features.last().unwrap().edge_names[0].clone();
+            assert!(if legacy { name.contains("#[rim:4:l1]") } else { name == "F2:along:l4|F2:face:0" }, "{name}");
             resize_sheet(&mut s, "Shift", -shear);
             let bb = bbox(&s, "S");
             // Only the left boundary moves. Both horizontal edges stay at y = 0 and 60.

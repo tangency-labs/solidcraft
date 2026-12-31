@@ -357,10 +357,10 @@ impl ModelBody {
         crate::naming::edge_name_index(self).names.get(index).filter(|name| !name.is_empty()).map(|name| named_by_line_at(self, name, p))
     }
 
-    /// The name a pick at `p` of edge `index` keeps: by the edge's place around the rim of a sheet
-    /// (#40131), else [`picked_edge_name`](Self::picked_edge_name).
+    /// The name a pick at `p` of edge `index` keeps: by the curve the edge of a patch runs along (#37049)
+    /// or its place around the rim of a sheet (#40131), else [`picked_edge_name`](Self::picked_edge_name).
     pub(crate) fn edge_pick_name(&self, index: usize, p: Vec3) -> Option<String> {
-        crate::naming::edge_name_index(self).rim_name(index).cloned().or_else(|| self.picked_edge_name(index, p))
+        crate::naming::edge_name_index(self).lasting_name(index).cloned().or_else(|| self.picked_edge_name(index, p))
     }
 }
 

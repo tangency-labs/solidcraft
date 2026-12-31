@@ -278,9 +278,15 @@ pub(super) fn eval(
                     let regions = solidcraft_sketch::merge_regions(&select_profiles(ss, profiles)?);
                     let curves = crate::config::ExactSketchCurves::new(ss);
                     for r in &regions {
-                        let patch = kernel::patch_region(&ss.plane, r)?;
+                        let (patch, from) = kernel::patch_region_from(&ss.plane, r)?;
                         let anchor = patch_anchor(&patch, &ss.plane, r, &curves);
-                        made.push((patch, anchor));
+                        let along = f.edges_along.then(|| {
+                            let segment = |[on, at]: [usize; 2]| r.loops().nth(on)?.segs.get(at);
+                            // As an extrusion's wall is named: of several curves, by the first.
+                            let curve = |s: &Seg2| curves.find_all_along(s).into_iter().next().or_else(|| curves.find_free_form(s));
+                            crate::patch_edges::along_curves(f.id, from.into_iter().map(|at| segment(at).and_then(curve)))
+                        });
+                        made.push((patch, anchor, along.flatten()));
                     }
                 }
                 for (k, (i, found)) in profiles_3d.iter().zip(crate::patch_loops(ss, profiles_3d, loops_3d)).enumerate() {
@@ -295,9 +301,15 @@ pub(super) fn eval(
                             ),
                         );
                     }
-                    made.push((kernel::patch_region(&p.plane, &p.region)?, None));
+                    let (patch, from) = kernel::patch_region_from(&p.plane, &p.region)?;
+                    let curve = |[on, at]: [usize; 2]| p.segment_curves.get(on)?.get(at).cloned();
+                    let along = f.edges_along.then(|| crate::patch_edges::along_curves(f.id, from.into_iter().map(curve)));
+                    made.push((patch, None, along.flatten()));
                 }
-                made.extend(loop_3d_patches(doc, ss, f.component, spatial_loops, *crown)?.into_iter().map(|patch| (patch, None)));
+                for (patch, curves) in loop_3d_patches(doc, ss, f.component, spatial_loops, *crown)? {
+                    let along = f.edges_along.then(|| crate::patch_edges::along_curves(f.id, curves));
+                    made.push((patch, None, along.flatten()));
+                }
             }
             if !edges.is_empty() {
                 // A design may carry an order the fill does not build yet: refused, not built lower.
@@ -330,14 +342,16 @@ pub(super) fn eval(
                 tangent_corners = report.tangent_corners;
                 say_tangent_corners(tangent_corners, warning);
                 note_past_loop(warning, "patch", &report);
-                made.push((patch, None));
+                made.push((patch, None, None));
             }
             if made.is_empty() {
                 return Err(DocError::Invalid("a patch needs a sketch region, a 3D sketch loop, or a loop of edges".into()));
             }
-            for (k, (b, rim_anchor)) in made.into_iter().enumerate() {
+            for (k, (b, rim_anchor, along)) in made.into_iter().enumerate() {
                 let name = new_name(st, f, k);
-                st.bodies.push(ModelBody { rim_anchor, tangent_corners, ..ModelBody::traced_new(name, numbered(b), f.id) });
+                let mut patch = ModelBody { rim_anchor, tangent_corners, ..ModelBody::traced_new(name, numbered(b), f.id) };
+                patch.names = patch.names.running_along(along);
+                st.bodies.push(patch);
             }
             Ok(())
         }
@@ -2612,8 +2626,15 @@ fn no_planar_loop(ss: &SolvedSketch, i: usize, named: Option<&crate::Loop3d>) ->
 /// component `component`, each exact as a path through 3D sketch curves reads it, its middle filled
 /// by `crown` as a fitted patch on edges is (a loop moved into a plane since it was picked gives
 /// that plane). Refused by name when a loop's curves no longer close a loop of their own, or
-/// close one that uses only part of them (two that cross in a plane).
-fn loop_3d_patches(doc: &Document, ss: &SolvedSketch, component: u64, loops: &[Vec<String>], crown: f64) -> Result<Vec<kernel::Body>> {
+/// close one that uses only part of them (two that cross in a plane). With each, by its edges, the
+/// curve the edge is.
+fn loop_3d_patches(
+    doc: &Document,
+    ss: &SolvedSketch,
+    component: u64,
+    loops: &[Vec<String>],
+    crown: f64,
+) -> Result<Vec<(kernel::Body, Vec<Option<String>>)>> {
     if loops.is_empty() {
         return Ok(Vec::new());
     }
@@ -2633,9 +2654,11 @@ fn loop_3d_patches(doc: &Document, ss: &SolvedSketch, component: u64, loops: &[V
             if !found.whole() {
                 return Err(refused("they cross"));
             }
-            let path = path_points(&curves_in(&mapped, found.curves()), Vec3::new(f64::NAN, f64::NAN, f64::NAN))?
+            let (path, order) = path_points_from(&curves_in(&mapped, found.curves()), Vec3::new(f64::NAN, f64::NAN, f64::NAN))?
                 .ok_or_else(|| DocError::Invalid("a 3D loop needs a 3D sketch curve".into()))?;
-            Ok(kernel::patch_path(&path, crown)?)
+            let (patch, from) = kernel::patch_path_from(&path, crown)?;
+            let curve = |piece: usize| found.curves().get(order.get(piece)?.0).cloned();
+            Ok((patch, from.into_iter().map(|piece| piece.and_then(curve)).collect()))
         })
         .collect()
 }

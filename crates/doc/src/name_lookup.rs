@@ -2193,6 +2193,11 @@ fn renamed_edge(b: &ModelBody, faces: &Names, wanted: &str, near: Vec3) -> Optio
         hits.next().filter(|_| hits.next().is_none())
     };
     let lost = |y: &str| {
+        // What a patch's edge ran along is no face: with the curve gone the edge is gone, and
+        // the one at the point is another (#37049).
+        if crate::patch_edges::is_along(y) {
+            return None;
+        }
         let id = crate::persistent_name::made_by(y)?;
         let has_feature = faces.faces.iter().any(|f| crate::persistent_name::made_by(f) == Some(id));
         if !has_feature {

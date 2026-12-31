@@ -132,6 +132,8 @@ pub mod old_cap_names;
 pub mod old_profile_places;
 mod params;
 pub mod parting_draft;
+mod patch_edges;
+pub use patch_edges::names_edges_along;
 mod pattern_pieces;
 pub use pattern_pieces::{PatternPieces, names_follow_copies, pattern_pieces, pattern_with_names_followed};
 pub mod persistent_name;

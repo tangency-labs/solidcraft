@@ -5,7 +5,9 @@
 //! The free edges of a sheet with one face share a name and are numbered along the axis their
 //! middles spread widest on, so each case works out which edge has the picked one's number. A sheet
 //! built from a sketch names them by their place around its rim (#40131), which finds the edge
-//! picked where a number doesn't: `numbered` gives a design the names it had before.
+//! picked where a number doesn't: `numbered` gives a design the names it had before. A patch of a
+//! sketch names its edges by the sketch curves they run along (#37049), and so are named the walls
+//! Thicken makes on them.
 
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -75,11 +77,21 @@ fn extended() -> Session {
 /// names (0.77.0) save it, and opened.
 fn numbered(s: &Session, k: usize) -> Session {
     saved_and_opened(s, |doc| {
+        without_the_mark(doc);
         let f = doc["features"].as_array_mut().unwrap().last_mut().unwrap();
-        let name = f["edge_names"][0].as_str().and_then(|n| n.split_once("#[rim:4:").or_else(|| n.split_once("#[rim:6:"))).unwrap().0.to_string();
+        let name = f["edge_names"][0].as_str().unwrap();
+        let name =
+            name.split_once("#[rim:").map_or_else(|| name.split('|').find(|part| !part.contains(":along:")).unwrap(), |(face, _)| face).to_string();
         f["edge_names"] = json!([format!("{name}~{k}")]);
         f.as_object_mut().unwrap().remove("numbered_edges");
     })
+}
+
+/// `doc` with its patches numbering their edges by where they lie, as releases up to 0.78.0 saved them.
+fn without_the_mark(doc: &mut Value) {
+    for feature in doc["features"].as_array_mut().unwrap() {
+        feature.as_object_mut().unwrap().remove("edges_along");
+    }
 }
 
 const FLIPPED: &str = "may be on a different edge than was picked: [50, 0, 60] (now the edge through [100, 0, 70]); check it, or pick it again";
@@ -323,10 +335,9 @@ fn redrawn(outline: &Value, pick: Value, gone: Value, points: &Value) -> Session
     s
 }
 
-/// A corner added gives the rim another count, so the name finds nothing. With the corner in the right-hand
-/// side the pick is still on the top edge, which is extended, silently. With it in the top edge
-/// itself, that edge is gone and the pick is on none: refused, saying so, where its number would
-/// take the bottom edge.
+/// A corner added in the right-hand side leaves the top edge the line it was made from, and that edge is
+/// extended, silently. With the corner in the top edge itself, that line is gone and the pick is on
+/// no edge: refused, saying so, where its number would take the bottom edge.
 #[test]
 fn a_corner_added_to_the_rim_is_never_silent_on_another_side() {
     let outline = json!([[0, 0], [100, 0], [100, 60], [0, 60]]);
@@ -339,20 +350,22 @@ fn a_corner_added_to_the_rim_is_never_silent_on_another_side() {
     assert!(r["error"].as_str().is_some_and(|e| e.contains(gone)), "{r}");
 }
 
-/// One corner cut off less and another more leaves the rim's count: fourth from the bottom edge was the
-/// top edge, and is now the cut beside it, which runs much as the top edge does. The pick is still on
-/// the top edge, so the extension says that this may not be it. So it does with the top edge moved up
-/// by 20 in the same edit, which leaves the pick on no edge: the box carries it to (40, 80), on the new
-/// top edge, and the cut is 10 away.
+/// All sides but the bottom drawn again, with one corner cut off less and another more: as many sides as
+/// before, and the fourth from the bottom edge, the top edge before, is now the cut beside it. The line
+/// of the top edge is gone, so no other edge has its name. A new top edge at the same place is
+/// extended, as the pick lies on it and the sheet's box is the same. With the top 20 higher the pick is
+/// on no edge: refused, saying so.
 #[test]
-fn a_side_removed_and_another_added_says_so() {
+fn a_side_drawn_again_is_not_taken_for_another() {
     let outline = json!([[0, 0], [100, 0], [100, 50], [70, 60], [0, 60]]);
-    for top in [60, 80] {
-        let sides = json!([[100, 0], [100, top], [30, top], [0, top - 10], [0, 0]]);
-        let mut s = redrawn(&outline, json!([40, 60, 0]), json!(["l2", "l3", "l4", "l5"]), &sides);
-        let said = said(&mut s, "Extend1");
-        assert!(said.starts_with("may be on a different edge than was picked: [40, 60, 0]"), "top at {top}: {said}");
-    }
+    let sides = |top: i32| json!([[100, 0], [100, top], [30, top], [0, top - 10], [0, 0]]);
+    let gone = || json!(["l2", "l3", "l4", "l5"]);
+    let mut s = redrawn(&outline, json!([40, 60, 0]), gone(), &sides(60));
+    assert_eq!(said(&mut s, "Extend1"), "");
+    assert_eq!(bounds(&mut s, "Sheet")[4].round(), 70.0);
+    let mut s = redrawn(&outline, json!([40, 60, 0]), gone(), &sides(80));
+    let r = run(&mut s, "timeline.inspect", json!({"feature": "Extend1"}));
+    assert!(r["error"].as_str().is_some_and(|e| e.contains("the edge picked at [40, 60, 0] no longer exists")), "{r}");
 }
 
 /// A sheet moved keeps its edges' places around the rim. A pipe of radius 1 along the top edge stays on
@@ -1130,4 +1143,237 @@ fn a_design_saved_with_the_picked_side_gone_stays_as_it_was_saved() {
     assert_eq!(said(&mut s, "Extend1"), "");
     assert_bounds(&mut s, "Sheet", [0.0, 0.0, 0.0, 100.0, 70.0, 0.0]);
     assert!((area(&mut s) - 7000.0).abs() < 1e-6, "{}", area(&mut s));
+}
+
+/// The faces of body `T` that `Fillet1` made: their names and centroids.
+fn rounds(s: &mut Session) -> Vec<(String, [f64; 3])> {
+    let r = run(s, "model.faces", json!({"body": "T"}));
+    let own = format!("F{}:blend(", s.doc.features.iter().find(|f| f.name == "Fillet1").unwrap().id);
+    let faces = r["faces"].as_array().unwrap().iter();
+    let made = faces.filter(|f| f["name"].as_str().is_some_and(|n| n.starts_with(&own)));
+    made.map(|f| (f["name"].as_str().unwrap().to_string(), std::array::from_fn(|i| f["centroid"][i].as_f64().unwrap()))).collect()
+}
+
+/// A flat plate 40 by 40 about the origin with a hole of radius 5 made of two arcs, one flat loop of a 3D
+/// sketch, thickened by 2, and the top edge of side `w<side>` (from the bottom one, counter-clockwise)
+/// rounded by 0.5.
+fn plate_with_a_round(side: usize) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create3d", json!({"name": "S"}));
+    for points in [[[-20, -20, 0], [20, -20, 0]], [[20, -20, 0], [20, 20, 0]], [[20, 20, 0], [-20, 20, 0]], [[-20, 20, 0], [-20, -20, 0]]] {
+        run(&mut s, "sketch.line3d", json!({"points": points}));
+    }
+    run(&mut s, "sketch.arc3d", json!({"start": [5, 0, 0], "through": [0, 5, 0], "end": [-5, 0, 0]}));
+    run(&mut s, "sketch.arc3d", json!({"start": [-5, 0, 0], "through": [0, -5, 0], "end": [5, 0, 0]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.patch", json!({"sketch": "S", "profiles_3d": [0], "body_name": "P"}));
+    run(&mut s, "surface.thicken", json!({"bodies": ["P"], "thickness": 2, "body_name": "T"}));
+    let [x, y] = OUT[side - 1];
+    run(&mut s, "solid.fillet", json!({"body": "T", "edges": [[x * 20, y * 20, 2]], "radius": 0.5}));
+    s
+}
+
+/// The way out of the plate at each of its sides.
+const OUT: [[i32; 2]; 4] = [[0, -1], [1, 0], [0, 1], [-1, 0]];
+
+/// Side `w<side>` of the plate moved 3 mm outward.
+fn side_moved_out(s: &mut Session, side: usize) {
+    let [x, y] = OUT[side - 1];
+    run(s, "sketch.edit", json!({"sketch": "S"}));
+    run(s, "sketch.move3d", json!({"wire": format!("w{side}"), "by": [x * 3, y * 3, 0]}));
+    run(s, "sketch.finish", json!({}));
+}
+
+/// Whether the plate has one round, along side `side`: 19.8 mm or more out from the middle, where the
+/// other sides' and the hole's are not. It takes about 40 times 0.5²(1 - π/4) = 2.146 mm³, the
+/// hole's rim would give 1.723.
+fn round_is_on(s: &mut Session, side: usize) -> Result<(), String> {
+    let made = rounds(s);
+    let m = run(s, "inspect.measure", json!({}));
+    let of = |name: &str, what: &str| m["bodies"].as_array().unwrap().iter().find(|b| b["name"] == name).unwrap()[what].as_f64().unwrap();
+    let taken = 2.0 * of("P", "area_mm2") - of("T", "volume_mm3");
+    let [(_, at)] = made.as_slice() else { return Err(format!("{made:?}")) };
+    let [x, y] = OUT[side - 1].map(f64::from);
+    if at[0] * x + at[1] * y > 19.7 && (2.1..2.4).contains(&taken) { Ok(()) } else { Err(format!("{made:?}, {taken} mm³")) }
+}
+
+/// #37049: with any side of the plate rounded, and any side moved outward afterwards, the round stays on
+/// its side. By the edges' numbers 12 of the 16 went to the hole's rim or to another side, with nothing said.
+/// So too in a design saved and opened before the edit, with its saved model and without.
+#[test]
+fn a_round_on_a_side_of_a_thickened_patch_stays_there_whichever_side_moves() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut wrong = Vec::new();
+    for side in 1..=4 {
+        let made = plate_with_a_round(side);
+        let path = dir.path().join(format!("plate{side}.sc"));
+        let mut s = saved_and_opened(&made, |_| {});
+        run(&mut s, "file.save_as", json!({"path": path}));
+        for moved in 1..=4 {
+            let mut opened = window(&path);
+            opened.settle_recheck(true);
+            for (how, mut s) in
+                [("as made", plate_with_a_round(side)), ("opened", saved_and_opened(&made, |_| {})), ("opened with its model", opened)]
+            {
+                side_moved_out(&mut s, moved);
+                if let Err(why) = round_is_on(&mut s, side) {
+                    wrong.push(format!("w{side} rounded, w{moved} moved, {how}: {why}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A design without the mark, as releases up to 0.78.0 made it, keeps its names and what they find: the
+/// round of `w1` goes to the opposite side when `w4` moves. The patch edited keeps its numbers, as the
+/// round holds one of them.
+#[test]
+fn a_patch_saved_by_0_78_0_keeps_its_numbers_while_a_round_holds_one() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/patch-round-0.78.0.sc");
+    let mut s = window(&fixture);
+    let told = s.settle_recheck(true).join(" ");
+    assert!(!told.contains("came out differently"), "{told}");
+    round_is_on(&mut s, 1).unwrap();
+    let held = ["F3:blend(F2:face:0~2)|F3:inner(F2:face:0)"];
+    assert_eq!(kept(&s, "Fillet1").1, held);
+    run(&mut s, "timeline.edit", json!({"feature": "Patch1", "set": {"crown": 0.1}}));
+    assert!(!s.doc.features.iter().any(|f| f.edges_along));
+    round_is_on(&mut s, 1).unwrap();
+    side_moved_out(&mut s, 4);
+    let made = rounds(&mut s);
+    assert!(made.len() == 1 && made[0].1[1] > 19.7, "{made:?}");
+    assert_eq!(kept(&s, "Fillet1").1, held);
+}
+
+/// A flat plate `W` (40) by 30 with a round hole, from a sketch on the plane.
+fn plate_on_the_plane(s: &mut Session) {
+    run(s, "parameters.add", json!({"name": "W", "expression": "40 mm"}));
+    run(s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(s, "sketch.line", json!({"points": [[0, 0], ["W", 0], ["W", 30], [0, 30]], "closed": true}));
+    run(s, "sketch.circle.center", json!({"center": [8, 15], "radius": 3}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "surface.patch", json!({"sketch": "S", "profiles": [0], "body_name": "P"}));
+}
+
+/// The names of the faces of body `T`, sorted.
+fn walls(s: &mut Session) -> Vec<String> {
+    let r = run(s, "model.faces", json!({"body": "T"}));
+    let mut names: Vec<String> = r["faces"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap().to_string()).collect();
+    names.sort();
+    names
+}
+
+/// Each wall of a thickened patch is named by the curve its edge runs along, the hole's too: of a sketch on
+/// the plane, of a loop of a 3D sketch that lies in no plane, and of a sheet moved before it is
+/// thickened. So is the edge an extension holds.
+#[test]
+fn the_walls_of_a_thickened_patch_are_named_by_its_curves() {
+    let named = |maker: u64, curves: &[&str]| {
+        let mut want: Vec<String> = curves.iter().map(|c| format!("F{maker}:blend(F2:along:{c}|F2:face:0)")).collect();
+        want.extend(["F2:face:0".to_string(), format!("F{maker}:inner(F2:face:0)")]);
+        want.sort();
+        want
+    };
+    let thicken = |s: &mut Session| run(s, "surface.thicken", json!({"bodies": ["P"], "thickness": 2, "body_name": "T"}));
+    let mut s = Session::default();
+    plate_on_the_plane(&mut s);
+    thicken(&mut s);
+    assert_eq!(walls(&mut s), named(3, &["l1", "l2", "l3", "l4", "c1"]));
+    let mut s = Session::default();
+    plate_on_the_plane(&mut s);
+    run(&mut s, "solid.move", json!({"bodies": ["P"], "axis": [0, 0, 1], "angle": "90 deg", "translate": [5, 0, 0]}));
+    thicken(&mut s);
+    assert_eq!(walls(&mut s), named(4, &["l1", "l2", "l3", "l4", "c1"]));
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [40, 30], [0, 30]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.patch", json!({"sketch": "S", "body_name": "P"}));
+    run(&mut s, "surface.extend", json!({"body": "P", "edges": [[40, 15, 0]], "distance": 5}));
+    assert_eq!(kept(&s, "Extend1").1, ["F2:along:l2|F2:face:0"]);
+    let mut s = Session::default();
+    run(&mut s, "sketch.create3d", json!({"name": "S"}));
+    run(&mut s, "sketch.line3d", json!({"points": [[-20, -20, 0], [20, -20, 6], [20, 20, 0], [-20, 20, 6], [-20, -20, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.patch", json!({"sketch": "S", "profiles_3d": [0], "body_name": "P"}));
+    thicken(&mut s);
+    assert_eq!(walls(&mut s), named(3, &["w1", "w2", "w3", "w4"]));
+}
+
+/// The plate narrowed from 40 to 20, less than it is deep, with the bottom side rounded: the round stays at y = 0.
+/// By its number it went to the left side. At 40 again, with the bottom line deleted and drawn anew, the round
+/// asks for its edge, as one on an extrusion does, and takes no other.
+#[test]
+fn a_round_on_a_thickened_patch_of_a_plane_sketch_follows_its_line() {
+    let mut s = Session::default();
+    plate_on_the_plane(&mut s);
+    run(&mut s, "surface.thicken", json!({"bodies": ["P"], "thickness": 2, "body_name": "T"}));
+    run(&mut s, "solid.fillet", json!({"body": "T", "edges": [[20, 0, 2]], "radius": 0.5}));
+    set(&mut s, "W", "20 mm");
+    let made = rounds(&mut s);
+    assert!(made.len() == 1 && (made[0].1[0] - 10.0).abs() < 1e-3 && made[0].1[1] < 0.5, "{made:?}");
+    set(&mut s, "W", "40 mm");
+    run(&mut s, "sketch.edit", json!({"sketch": "S"}));
+    run(&mut s, "sketch.delete", json!({"entities": ["l1"]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0]], "closed": false, "ids": ["m1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let r = run(&mut s, "timeline.inspect", json!({"feature": "Fillet1"}));
+    assert!(r["error"].as_str().is_some_and(|e| e.contains("no longer exists as it was picked")), "{r}");
+}
+
+/// A patch saved before, with nothing on it that holds a number of its edges, names them by their curves once
+/// it is edited, by a field or by OK in its window: a round made after that stays on its line.
+#[test]
+fn an_older_patch_names_its_edges_once_edited_where_nothing_holds_a_number() {
+    let mut old = Session::default();
+    plate_on_the_plane(&mut old);
+    for by_window in [false, true] {
+        let mut s = saved_and_opened(&old, without_the_mark);
+        let marked = |s: &Session| s.doc.features.iter().find(|f| f.name == "Patch1").unwrap().edges_along;
+        assert!(!marked(&s));
+        if by_window {
+            redefine(&mut s, "Patch1", "surface.patch", &json!({"sketch": "S", "profiles": [0], "body_name": "P"}));
+        } else {
+            run(&mut s, "timeline.edit", json!({"feature": "Patch1", "set": {"crown": 0.1}}));
+        }
+        assert!(marked(&s), "window {by_window}");
+        run(&mut s, "surface.thicken", json!({"bodies": ["P"], "thickness": 2, "body_name": "T"}));
+        run(&mut s, "solid.fillet", json!({"body": "T", "edges": [[20, 0, 2]], "radius": 0.5}));
+        set(&mut s, "W", "20 mm");
+        let made = rounds(&mut s);
+        assert!(made.len() == 1 && made[0].1[1] < 0.5, "window {by_window}: {made:?}");
+    }
+}
+
+/// A rectangle `w` by `h` with its far side extended by `more`, the corner of the lines `corner` then rounded in the
+/// sketch by 3 mm, and `name` changed to `value`.
+fn corner_rounded_then_resized([w, h]: [f64; 2], more: f64, corner: [&str; 2], (name, value): (&str, &str)) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "W", "expression": format!("{w} mm")}));
+    run(&mut s, "parameters.add", json!({"name": "H", "expression": format!("{h} mm")}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], ["W", 0], ["W", "H"], [0, "H"]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.patch", json!({"sketch": "Outline", "body_name": "Sheet"}));
+    run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[w / 2.0, h, 0]], "distance": more}));
+    run(&mut s, "sketch.edit", json!({"sketch": "Outline"}));
+    run(&mut s, "sketch.fillet", json!({"a": corner[0], "b": corner[1], "radius": "3 mm"}));
+    run(&mut s, "sketch.finish", json!({}));
+    set(&mut s, name, value);
+    s
+}
+
+/// The two examples of a corner added in #40636, on a patch. 46.4 by 22.47 with the far side extended by 5, a near corner
+/// rounded and the depth changed to 25.24: the far side is still extended, to 30.24, where 0.78.0 says
+/// that the edge is gone. And 40.52 by 27.14 extended by 6.89, narrowed to 20.04, where the pick is 0.22 from the
+/// right-hand side: to 34.03, where 0.78.0 extends that side.
+#[test]
+fn a_corner_rounded_and_a_resize_leave_the_extended_side_of_a_patch() {
+    let mut s = corner_rounded_then_resized([46.4, 22.47], 5.0, ["l1", "l2"], ("H", "25.24 mm"));
+    assert_bounds(&mut s, "Sheet", [0.0, 0.0, 0.0, 46.4, 30.24, 0.0]);
+    assert_eq!(said(&mut s, "Extend1"), "");
+    let mut s = corner_rounded_then_resized([40.52, 27.14], 6.89, ["l4", "l1"], ("W", "20.04 mm"));
+    assert_bounds(&mut s, "Sheet", [0.0, 0.0, 0.0, 20.04, 34.03, 0.0]);
+    assert_eq!(said(&mut s, "Extend1"), "");
 }

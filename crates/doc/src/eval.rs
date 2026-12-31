@@ -3390,7 +3390,14 @@ impl ModelState {
                         b.names.saved_at(depth);
                     }
                     if !saved && !matches!(f.kind, FeatureKind::BodyTransfer { .. }) {
-                        let mut cell = crate::naming::NameCell::traced(Some(origin.clone()), b.lineage());
+                        let lineage = b.lineage();
+                        // A patch says what its edges run along; any other step hands it on.
+                        let along = if f.id == b.feature && matches!(f.kind, FeatureKind::Patch { .. }) {
+                            crate::naming::runs_along(b)
+                        } else {
+                            crate::patch_edges::carried(before, lineage.as_deref(), &b.body)
+                        };
+                        let mut cell = crate::naming::NameCell::traced(Some(origin.clone()), lineage).running_along(along);
                         if f.id == b.feature && crate::naming::makes_body_alone(&f.kind) && start.is_none() {
                             cell.cached_construction = Some(f.id);
                         }
@@ -7519,6 +7526,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         added_by_open,
         plate_face_history,
         network_face_history,
+        edges_along,
         geometry_face_names,
         sheet_walls,
         closed_surface_models,
@@ -7575,6 +7583,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *added_by_open == b.added_by_open
         && *plate_face_history == b.plate_face_history
         && *network_face_history == b.network_face_history
+        && *edges_along == b.edges_along
         && *geometry_face_names == b.geometry_face_names
         && *sheet_walls == b.sheet_walls
         && *closed_surface_models == b.closed_surface_models

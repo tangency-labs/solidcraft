@@ -426,6 +426,24 @@ fn square_sides(h: f64) -> [[[f64; 2]; 2]; 4] {
 const EIGHT: [[[f64; 2]; 5]; 2] =
     [[[-20.0, 0.0], [-8.0, 8.0], [4.0, 0.0], [8.0, -4.0], [12.0, 0.0]], [[-20.0, 0.0], [-8.0, -8.0], [4.0, 0.0], [8.0, 4.0], [12.0, 0.0]]];
 
+/// Each segment of a loop, the hole's too, names the wire it lies on: the middles are the same.
+#[test]
+fn each_segment_of_a_loop_has_its_curve() {
+    let (outer, inner) = (square_sides(10.0), square_sides(4.0));
+    let curves: Vec<&[[f64; 2]]> = outer.iter().chain(&inner).map(<[[f64; 2]; 2]>::as_slice).collect();
+    let sk = drawn_flat(&curves);
+    let ps = find_planar_3d_profiles(&sk, Plane::XY);
+    let plate = ps.iter().find(|p| p.hole_curves.len() == 1).unwrap();
+    assert_eq!(plate.segment_curves.iter().map(Vec::len).collect::<Vec<_>>(), [4, 4]);
+    for (ids, lp) in plate.segment_curves.iter().zip(plate.region.loops()) {
+        for (id, segment) in ids.iter().zip(&lp.segs) {
+            let wire = sk.wires.iter().find(|w| w.id == *id).unwrap();
+            let (at, middle) = (plate.plane.to_world(segment.point_at(0.5)), (wire.pts[0] + wire.pts[1]) * 0.5);
+            assert!(at.dist(middle) < 1e-9, "{id}: {at:?}, not {middle:?}");
+        }
+    }
+}
+
 /// A loop says whether it runs along the whole of each of its curves (#32026: a solid loft takes
 /// the whole curves). Drawn curves that meet only at their ends do: lines, splines, arcs met
 /// tangentially, one closed spline.

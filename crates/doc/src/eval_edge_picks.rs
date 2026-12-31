@@ -5,7 +5,7 @@
 //! share a name and differ only by a number, counted along the axis their middles spread widest
 //! on, so a change of the sheet's proportions or of its outline can give an edge another's number.
 //! The number alone can't tell. An edge of a sheet built from a sketch is named by its place around
-//! the sheet's rim instead (#40131), which no change of proportions moves. Either way a pick also keeps where it was ([`Feature::edge_refs`]): the
+//! the sheet's rim instead (#40131), or by the sketch curve it runs along (#37049), which no change of proportions moves. Either way a pick also keeps where it was ([`Feature::edge_refs`]): the
 //! way its edge ran and its body's box. Name and place agreeing is an edge found again; where they
 //! disagree the edge the name gives is used, as it always was, and the feature says it may be
 //! another edge.
@@ -324,14 +324,14 @@ pub(super) fn kept_at(bodies: &[&ModelBody], picks: &[Position]) -> Vec<(EdgeRef
     let kept = |b: &PickBody, at: Vec3| {
         let name = edge_names_at(b.b, &[at]).pop().filter(|n| !n.is_empty())?;
         let hit = locate_edge(b.b, &name, at).ok().filter(|hit| hit.on_point)?;
-        let rim = edge_name_index(b.b).rim_name(hit.edge).cloned();
-        Some((b.held(hit.edge), rim.unwrap_or(name)))
+        let lasting = edge_name_index(b.b).lasting_name(hit.edge).cloned();
+        Some((b.held(hit.edge), lasting.unwrap_or(name)))
     };
     picks.iter().map(|p| on.iter().find_map(|b| kept(b, p.0)).unwrap_or((EdgeRef::NONE, String::new()))).collect()
 }
 
-/// The rim names of the edges of `sheet` that the names of the extension `f` for which `old` holds
-/// find now, one slot a name. `None` for every other name, for an edge with no rim name, and for a
+/// The lasting names (`EdgeNameIndex::lasting_name`) of the edges of `sheet` that the names of the extension `f` for which `old` holds
+/// find now, one slot a name. `None` for every other name, for an edge with no lasting name, and for a
 /// pick that may not be on that edge any more ([`PickBody::is_the_picked`]).
 pub(super) fn lasting_names(sheet: &ModelBody, f: &Feature, old: impl Fn(&str) -> bool) -> Vec<Option<String>> {
     let on = PickBody { b: sheet, bounds: OnceCell::new() };
@@ -339,7 +339,7 @@ pub(super) fn lasting_names(sheet: &ModelBody, f: &Feature, old: impl Fn(&str) -
     let picks = edge_picks(&f.kind);
     let lasting = |i: usize, name: &String| {
         let edge = Some(name).filter(|n| old(n)).and_then(|n| index.find_exact(n).or_else(|| legacy_rim_edge(sheet, n)))?;
-        let new = index.rim_name(edge)?;
+        let new = index.lasting_name(edge)?;
         let (_, p) = *picks.get(i)?;
         let hit = locate_edge(sheet, name, p).ok().filter(|hit| hit.edge == edge)?;
         on.is_the_picked(name, &hit, p, f.edge_places().get(i)).then(|| new.clone())
