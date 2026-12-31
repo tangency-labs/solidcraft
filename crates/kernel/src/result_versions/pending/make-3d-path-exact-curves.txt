@@ -1,1 +1,0 @@
-make: a pattern along 3D sketch arcs and splines follows the curves themselves, not the chords between their display points

@@ -146,7 +146,7 @@ fn plain_motion_pans_orbits_and_zooms_without_touching_the_design() {
 fn zoom_mode_follows_the_zoom_tool_drag_direction() {
     for reverse in [false, true] {
         let (mut h, at) = setup();
-        h.app.preferences.zoom_reverse = reverse;
+        h.app.preferences.navigation.zoom_reverse = reverse;
         // The Zoom tool's left drag, from the same point.
         h.app.run("view.tool", json!({"tool": "zoom"})).unwrap();
         let before = h.app.cam;

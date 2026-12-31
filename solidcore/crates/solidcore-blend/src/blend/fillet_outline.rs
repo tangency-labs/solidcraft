@@ -21,7 +21,8 @@
 //! tall as its wall: its rail is the rim. Where the ball touching one rim would land on the
 //! kept face past that face's own rim (the kept face too narrow as well: on the plate past
 //! r = (L² + t²) / 2t = 505), this construction does not apply and the round is trimmed at
-//! its crease as before; a ball through both rims is not built yet (#30466).
+//! its crease as before; a ball through both rims is not built yet (#30466). The round's
+//! caller is told so ([`RoundEnd::PastRim`]).
 //!
 //! The ball is decided in the round's section ([`outline_supports`]), where it is exact: a
 //! round along a straight edge between two planes, or along a circular edge between a plane
@@ -309,6 +310,27 @@ fn tangent_through_rim(
     best
 }
 
+/// How a lone convex round ends at the far rims of its faces ([`outline_supports`]).
+#[derive(Debug)]
+pub enum RoundEnd {
+    /// It takes nothing past a rim, or its configuration is not one the section decides.
+    WithinRims,
+    /// It would take material past a rim, and ends on the body's outline instead: for each
+    /// side, the surface the ball rolls on in place of the face (`None`: the face itself).
+    OnOutline(Box<[Option<Surface>; 2]>),
+    /// It takes material past a rim, moving that far edge: no ball the construction gives
+    /// ends on the outline.
+    PastRim,
+}
+
+/// [`RoundEnd`] in the section ([`decide`]).
+#[derive(Debug, Clone, Copy)]
+enum SectionEnd {
+    WithinRims,
+    OnOutline(Outline),
+    PastRim,
+}
+
 /// The ball the round ends on the outline with ([`decide`]): its centre in the section, and
 /// for each side the rim it touches there (`None`: it stays tangent to that face).
 #[derive(Debug, Clone, Copy)]
@@ -317,7 +339,7 @@ struct Outline {
     touches: [Option<P2>; 2],
 }
 
-/// The ball of `radius` the round ends on the outline with, if it does: `lines` the faces'
+/// Where the round of `radius` ends, and the ball it ends on the outline with: `lines` the faces'
 /// lines in the section, `c2` the centre of the ball on the faces' continuations, `rims[i]`
 /// the rims of face `i` in the section.
 ///
@@ -325,13 +347,14 @@ struct Outline {
 /// continuation passes inside it by more than `tol`: the round then takes material past
 /// the rim, beyond the face it leaves. The ball then touches that rim and stays tangent to
 /// the other face, if its foot there lies on that face (up to that face's own nearest rim)
-/// and it cuts neither face. Otherwise (no rim passed, or no such ball, or two) `None`.
-fn decide(lines: [Line2; 2], c2: P2, radius: f64, rims: [&[P2]; 2], tol: f64) -> Option<Outline> {
+/// and it cuts neither face. With no such ball, or two, the round stays
+/// [`SectionEnd::PastRim`]; with no rim passed it is [`SectionEnd::WithinRims`].
+fn decide(lines: [Line2; 2], c2: P2, radius: f64, rims: [&[P2]; 2], tol: f64) -> SectionEnd {
     let [l0, l1] = lines;
     // the filleted edge: where the faces' lines meet
     let det = l0.n.x * l1.n.y - l0.n.y * l1.n.x;
     if det.is_nan() || det.abs() <= DIR_TOL {
-        return None;
+        return SectionEnd::WithinRims;
     }
     let e = P2::new(
         (l0.c * l1.n.y - l0.n.y * l1.c) / det,
@@ -343,7 +366,7 @@ fn decide(lines: [Line2; 2], c2: P2, radius: f64, rims: [&[P2]; 2], tol: f64) ->
         let rail = line.foot(c2);
         let reach = rail.distance(e);
         if reach.is_nan() || reach <= tol {
-            return None;
+            return SectionEnd::WithinRims;
         }
         let along = rail.sub(e).scale(1.0 / reach);
         let mut rim: Option<(P2, f64)> = None;
@@ -360,10 +383,11 @@ fn decide(lines: [Line2; 2], c2: P2, radius: f64, rims: [&[P2]; 2], tol: f64) ->
         passed.push(rim.is_some_and(|(p, s)| s < reach - tol && p.distance(c2) - radius > tol));
         sides.push(Side { line, along, rim });
     }
-    let [s0, s1] = <[Side; 2]>::try_from(sides).ok()?;
-    let [p0, p1] = <[bool; 2]>::try_from(passed).ok()?;
+    let (&[s0, s1], &[p0, p1]) = (sides.as_slice(), passed.as_slice()) else {
+        return SectionEnd::WithinRims;
+    };
     if !p0 && !p1 {
-        return None;
+        return SectionEnd::WithinRims;
     }
     let mut found = Vec::with_capacity(2);
     for (keep, leave, leaving, first) in [(&s1, &s0, p0, true), (&s0, &s1, p1, false)] {
@@ -384,8 +408,8 @@ fn decide(lines: [Line2; 2], c2: P2, radius: f64, rims: [&[P2]; 2], tol: f64) ->
     // (no such ball, where the kept face is too narrow as well, or two: the round stays on
     // the faces continued, trimmed at its crease)
     match found.as_slice() {
-        [one] => Some(*one),
-        _ => None,
+        [one] => SectionEnd::OnOutline(*one),
+        _ => SectionEnd::PastRim,
     }
 }
 
@@ -393,7 +417,9 @@ fn decide(lines: [Line2; 2], c2: P2, radius: f64, rims: [&[P2]; 2], tol: f64) ->
 /// edge of the face where the body's outline turns away from the material at an angle (a
 /// convex edge, not concave and not tangent within `tangency_tol_rad`) and that runs the
 /// filleted edge's whole length: for a straight filleted edge, a straight edge parallel to
-/// it whose span along it covers the filleted edge's; for a circular one, a whole circle
+/// it whose span along it covers the filleted edge's, alone or with the others on its line (a
+/// line drawn across the faces cuts the rim in pieces, tangency-labs/solidcraft#39728); for a
+/// circular one, a whole circle
 /// about the same axis. Each is given as a [`QuadricKind::Line`] (a point of it and its unit
 /// direction) or a [`QuadricKind::Circle`] (its centre, unit axis and radius). Empty for a
 /// filleted edge that is neither straight nor circular.
@@ -428,6 +454,7 @@ pub fn rims_of_face(
         return Ok(rims);
     }
     let tol = target.tolerance();
+    let mut runs: Vec<StraightRim> = Vec::new();
     for e in face_p4::edges(target, face, None, false, None)? {
         if e == filleted {
             continue;
@@ -449,26 +476,34 @@ pub fn rims_of_face(
             if !parallel(d, rd) {
                 continue;
             }
-            // its span along the filleted edge covers the filleted edge's
+            // its span along the filleted edge, where that runs beside the filleted edge's
             let along = |p: Point3| (p - point).dot(d);
             let rim_ends = [
                 along(rim_curve.evaluate_point(k, rim_ivl.min())?),
                 along(rim_curve.evaluate_point(k, rim_ivl.max())?),
             ];
-            let [a0, a1] = ends.map(along);
-            let lo = a0.min(a1);
-            let hi = a0.max(a1);
             let [r0, r1] = rim_ends;
-            let covers = r0.min(r1) <= lo + tol && r0.max(r1) >= hi - tol;
-            if !covers {
+            let span = [r0.min(r1), r0.max(r1)];
+            let [a0, a1] = ends.map(along);
+            if span[1] <= a0.min(a1) + tol || span[0] >= a0.max(a1) - tol {
                 continue;
             }
-            BlendQuadric {
-                kind: QuadricKind::Line,
-                point,
-                dir: d,
-                ..BlendQuadric::default()
+            let same = |r: &&mut StraightRim| across(point - r.line.point, d).length() <= tol;
+            if let Some(run) = runs.iter_mut().find(same) {
+                let by = (point - run.line.point).dot(d);
+                run.pieces.push((e, span.map(|s| s + by)));
+            } else {
+                runs.push(StraightRim {
+                    line: BlendQuadric {
+                        kind: QuadricKind::Line,
+                        point,
+                        dir: d,
+                        ..BlendQuadric::default()
+                    },
+                    pieces: vec![(e, span)],
+                });
             }
+            continue;
         } else if let Some((frame, _, _, _)) = circular {
             let axis = frame.z_axis();
             let Ok(axis) = axis.unitize() else {
@@ -498,22 +533,63 @@ pub fn rims_of_face(
         } else {
             continue;
         };
-        // where the outline turns away at an angle: convex and not tangent
-        if is_concave_edge(k, target, e)? {
+        if turns_away(k, target, e, tangency_tol_rad)? {
+            rims.push(quadric);
+        }
+    }
+    for run in runs {
+        let span = ends.map(|p| (p - run.line.point).dot(run.line.dir));
+        if !run.covers([span[0].min(span[1]), span[0].max(span[1])], tol) {
             continue;
         }
-        let (tangent, _) = test_manifold_tangent_rollover(k, target, e, tangency_tol_rad)?;
-        if tangent {
-            continue;
+        let mut away = true;
+        for &(e, _) in &run.pieces {
+            away = away && turns_away(k, target, e, tangency_tol_rad)?;
         }
-        rims.push(quadric);
+        if away {
+            rims.push(run.line);
+        }
     }
     Ok(rims)
 }
 
-/// The surfaces a lone constant round's ball rolls on so that it ends on the body's outline
-/// (the rolling ball solver's supports in place of the faces), or `None` where the round
-/// does not end there ([`decide`]).
+/// The edges of a face on one straight line, each with its span along that line from `line`'s
+/// point.
+struct StraightRim {
+    line: BlendQuadric,
+    pieces: Vec<(EdgeId, [f64; 2])>,
+}
+
+impl StraightRim {
+    /// Whether the pieces run from one end of `span` to the other with no gap over `tol`.
+    fn covers(&self, span: [f64; 2], tol: f64) -> bool {
+        let mut spans: Vec<[f64; 2]> = self.pieces.iter().map(|&(_, s)| s).collect();
+        spans.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        let mut reached = span[0];
+        for [from, to] in spans {
+            if from > reached + tol {
+                return false;
+            }
+            reached = reached.max(to);
+        }
+        reached >= span[1] - tol
+    }
+}
+
+/// Whether the body's outline turns away at an angle at `e`: convex and not tangent.
+///
+/// # Errors
+/// Those of the convexity and tangency tests.
+fn turns_away(k: &Kernel, target: &mut Brep, e: EdgeId, tangency_tol_rad: f64) -> Result<bool> {
+    if is_concave_edge(k, target, e)? {
+        return Ok(false);
+    }
+    Ok(!test_manifold_tangent_rollover(k, target, e, tangency_tol_rad)?.0)
+}
+
+/// Whether a lone constant round takes material past a far rim of its faces, and the surfaces
+/// its ball rolls on so that it ends on the body's outline instead (the rolling ball solver's
+/// supports in place of the faces), where it can ([`decide`]).
 ///
 /// `filleted` is the round's edge, `faces[i]` the face of its rail `i` and `offsets[i]` the
 /// solver's signed offset of that face's surface (the ball's centre lies at the face's
@@ -521,14 +597,16 @@ pub fn rims_of_face(
 /// straight edge, between two planes, or through a circular edge's start, between a plane
 /// square to its axis and a coaxial cylinder. The round's ends are cut by planes: every
 /// other face at the edge's ends is planar, as the cliff overflow needs its end faces
-/// (WR-631's `CliffEndFaceNotPlanar`).
+/// (WR-631's `CliffEndFaceNotPlanar`); a round cut there by a curved face is told past its
+/// rims or not, and never put on the outline.
 ///
 /// A ball touching a rim rolls on the surface tangent to it along that rim: the face's plane
 /// turned about a straight rim, or the wall's cylinder leaned into the cone through a
 /// circular rim. Each such side's entry is that surface, whose normal at the rim the same
 /// offset takes to the ball's centre; a side where the ball stays tangent to its face is
 /// `None`. A support the configuration does not give (a rim on a plane about the axis, a
-/// normal turned by a right angle or more) leaves the round to the cliff overflow (`None`).
+/// normal turned by a right angle or more) leaves the round to the cliff overflow
+/// ([`RoundEnd::PastRim`]).
 ///
 /// # Errors
 ///
@@ -542,14 +620,33 @@ pub fn outline_supports(
     faces: [FaceId; 2],
     offsets: [f64; 2],
     tangency_tol_rad: f64,
-) -> Result<Option<[Option<Surface>; 2]>> {
+) -> Result<RoundEnd> {
     // the outline is a solid's: its rims bound material on one side
     if !crate::topology::brep::p2::is_manifold_solid(target)? {
-        return Ok(None);
+        return Ok(RoundEnd::WithinRims);
     }
     let tol = target.tolerance();
-    // the round's ends are cut by planes, as the cliff overflow's are (WR-631): every other
-    // face at the filleted edge's ends is planar
+    if ends_on_planes(k, target, filleted, faces, tol)? {
+        return outline_in_section(k, target, filleted, faces, offsets, tangency_tol_rad);
+    }
+    // cut by a curved face the round is not built on the outline: past a rim it stays there.
+    // Read only to be told, so what cannot be read changes nothing; a stop is passed on
+    match outline_in_section(k, target, filleted, faces, offsets, tangency_tol_rad) {
+        Ok(RoundEnd::OnOutline(_) | RoundEnd::PastRim) => Ok(RoundEnd::PastRim),
+        Err(e) if e.is_cancelled() => Err(e),
+        Ok(RoundEnd::WithinRims) | Err(_) => Ok(RoundEnd::WithinRims),
+    }
+}
+
+/// Whether the round's ends are cut by planes, as the cliff overflow's are (WR-631): every
+/// other face than `faces` at the ends of `filleted` is planar.
+fn ends_on_planes(
+    k: &Kernel,
+    target: &mut Brep,
+    filleted: EdgeId,
+    faces: [FaceId; 2],
+    tol: f64,
+) -> Result<bool> {
     for v in [
         edge::start_vertex(target, filleted)?,
         edge::end_vertex(target, filleted)?,
@@ -565,12 +662,25 @@ pub fn outline_supports(
                 SolidError::blend_null_defect(OP, "every face of a body has a surface")
             })?;
             if !surface.is_planar(k, tol)?.is_planar {
-                return Ok(None);
+                return Ok(false);
             }
         }
     }
+    Ok(true)
+}
+
+/// [`outline_supports`], wherever the round's ends are cut.
+fn outline_in_section(
+    k: &Kernel,
+    target: &mut Brep,
+    filleted: EdgeId,
+    faces: [FaceId; 2],
+    offsets: [f64; 2],
+    tangency_tol_rad: f64,
+) -> Result<RoundEnd> {
+    let tol = target.tolerance();
     let Some(curve) = edge::curve(target, filleted)? else {
-        return Ok(None);
+        return Ok(RoundEnd::WithinRims);
     };
     let ivl = edge::interval(target, filleted)?;
     let straight = curve.is_line(k, 3, CURVE_TOL)?;
@@ -598,13 +708,13 @@ pub fn outline_supports(
         // a plane or a cylinder, the only faces the section takes
         if !matches!(surface.kind(), SurfaceKind::Cone(_)) && !surface.is_planar(k, tol)?.is_planar
         {
-            return Ok(None);
+            return Ok(RoundEnd::WithinRims);
         }
         let domain = surface.natural_uv_domain_with_nurb(k)?;
         let dropped =
             surface.drop_point::<NoObject>(k, m, &domain, &DropPointOptions::default())?;
         if !dropped.success {
-            return Ok(None);
+            return Ok(RoundEnd::WithinRims);
         }
         let uv = dropped.result_uv;
         let normal = surface.evaluate_normal(k, uv, KnotSide::Left, KnotSide::Left)?;
@@ -621,7 +731,7 @@ pub fn outline_supports(
     let section = if let Some((_, vector)) = straight {
         let d = vector.unitize()?;
         let Ok(x) = across(n0, d).unitize() else {
-            return Ok(None);
+            return Ok(RoundEnd::WithinRims);
         };
         Section::Straight {
             origin: m,
@@ -637,10 +747,10 @@ pub fn outline_supports(
             radial: across(m - origin, axis).unitize()?,
         }
     } else {
-        return Ok(None);
+        return Ok(RoundEnd::WithinRims);
     };
     let (Some(l0), Some(l1)) = (section.face_line(&q0, tol), section.face_line(&q1, tol)) else {
-        return Ok(None);
+        return Ok(RoundEnd::WithinRims);
     };
     // the ball's centre on the faces' continuations: where their offsets' lines meet
     let [d0, d1] = offsets;
@@ -652,7 +762,7 @@ pub fn outline_supports(
     // (the sine of the faces' angle)
     let det = o0.n.x * o1.n.y - o0.n.y * o1.n.x;
     if det.is_nan() || det.abs() <= DIR_TOL {
-        return Ok(None);
+        return Ok(RoundEnd::WithinRims);
     }
     let c2 = P2::new(
         (o0.c * o1.n.y - o0.n.y * o1.c) / det,
@@ -660,7 +770,7 @@ pub fn outline_supports(
     );
     let radius = d0.abs();
     if !near(d1.abs(), radius, tol) {
-        return Ok(None);
+        return Ok(RoundEnd::WithinRims);
     }
     let mut rims = [Vec::new(), Vec::new()];
     for (slot, face) in rims.iter_mut().zip(faces) {
@@ -671,8 +781,10 @@ pub fn outline_supports(
         }
     }
     let [r0, r1] = &rims;
-    let Some(outline) = decide([l0, l1], c2, radius, [r0, r1], tol) else {
-        return Ok(None);
+    let outline = match decide([l0, l1], c2, radius, [r0, r1], tol) {
+        SectionEnd::WithinRims => return Ok(RoundEnd::WithinRims),
+        SectionEnd::PastRim => return Ok(RoundEnd::PastRim),
+        SectionEnd::OnOutline(outline) => outline,
     };
     // along a straight edge, the ball's contact line on the face it keeps stays on that face
     // over the whole edge (a face that narrows across it, as a wedge's top does, leaves the
@@ -688,14 +800,14 @@ pub fn outline_supports(
             };
             let contact = section.to3(line.foot(outline.centre));
             if !contact_on_face(k, target, face, filleted, contact, x.cross(y), tol)? {
-                return Ok(None);
+                return Ok(RoundEnd::PastRim);
             }
         }
     }
     // a turned ball clear of the axis (its round a ring torus)
     let clear = outline.centre.x - radius;
     if matches!(section, Section::Turned { .. }) && (clear.is_nan() || clear <= tol) {
-        return Ok(None);
+        return Ok(RoundEnd::PastRim);
     }
     let mut supports = [None, None];
     for (((((support, touch), surface), normal), d), face) in supports
@@ -713,18 +825,18 @@ pub fn outline_supports(
         let to = outline.centre.sub(rim).scale(1.0 / d);
         let wall = (&mut *target, face);
         let Some(tangent) = tangent_along_rim(k, &section, wall, surface, normal, rim, to)? else {
-            return Ok(None);
+            return Ok(RoundEnd::PastRim);
         };
         // the support turns the face's normal by less than a right angle, and its own normal
         // at the rim is `to`
         let want = section.direction(to);
         let turn = normal.dot(want);
         if turn.is_nan() || turn <= 0.0 || !normal_at(k, &tangent, section.to3(rim), want)? {
-            return Ok(None);
+            return Ok(RoundEnd::PastRim);
         }
         *support = Some(tangent);
     }
-    Ok(Some(supports))
+    Ok(RoundEnd::OnOutline(Box::new(supports)))
 }
 
 /// The surface tangent to the ball along a rim at `rim` (in the section), whose normal there
