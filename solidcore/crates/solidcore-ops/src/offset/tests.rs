@@ -33189,8 +33189,7 @@ impl HoledCone {
             };
             PI * disc * disc - (below(y + half) - below(y - half))
         };
-        let mut ends = vec![from, to, z - r - t, z + r + t, (low - in_from_side) / slope];
-        ends.iter_mut().for_each(|e| *e = e.clamp(from, to));
+        let mut ends = [from, to, z - r - t, z + r + t, (low - in_from_side) / slope].map(|e| e.clamp(from, to));
         ends.sort_by(f64::total_cmp);
         let steps = 4000_u32;
         ends.windows(2)
