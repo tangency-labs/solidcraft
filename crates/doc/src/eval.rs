@@ -2869,8 +2869,8 @@ pub struct ModelState {
     /// Live non-envelope body names created or modified by each feature in this evaluation (by
     /// feature id), in model order. Populated by [`ModelState::stamp`] so dynamic feature-body
     /// selection works for every body-creating or body-modifying feature (Combine, Shell, Fillet,
-    /// Move, Pattern, etc.).
-    pub(crate) feature_bodies: BTreeMap<u64, Vec<String>>,
+    /// Move, Pattern, etc.). Later states share each list until a body in it is renamed.
+    pub(crate) feature_bodies: BTreeMap<u64, Arc<[String]>>,
     /// How far each Hole feature moved its start along the axis onto the first face ahead of the
     /// position it was given (by feature id): absent when the start stayed.
     hole_start_moved: BTreeMap<u64, f64>,
@@ -3433,7 +3433,7 @@ impl ModelState {
         if touched.is_empty() {
             self.feature_bodies.remove(&feature);
         } else {
-            self.feature_bodies.insert(feature, touched);
+            self.feature_bodies.insert(feature, touched.into());
         }
         // A join of an older design has no record: which piece has the name of each body it splits is
         // told now, while the faces' history is here (a cached result has none), for the session to
@@ -16908,8 +16908,10 @@ impl Model {
                         *b = new.to_string();
                     }
                     // A feature's touched-body record names the bodies it changed (#39643).
-                    for b in st.feature_bodies.values_mut().flatten().filter(|b| b.as_str() == old) {
-                        *b = new.to_string();
+                    for names in st.feature_bodies.values_mut().filter(|names| names.iter().any(|b| b == old)) {
+                        for b in Arc::make_mut(names).iter_mut().filter(|b| b.as_str() == old) {
+                            *b = new.to_string();
+                        }
                     }
                     // A cut's note names the pieces it made, by which it reads their volumes.
                     st.cut_splits.values_mut().for_each(|split| split.rename(old, new));
