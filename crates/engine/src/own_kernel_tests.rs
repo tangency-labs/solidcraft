@@ -58,7 +58,7 @@ fn an_inserted_step_file_is_read_by_the_designs_kernel() {
     let state = from.model.state();
     let bodies: Vec<_> = state.bodies.iter().map(|b| &b.body).collect();
     std::fs::write(&path, solidcraft_kernel::step_export(&bodies, "box").unwrap()).unwrap();
-    solidcraft_kernel_probe::ProbeKernel::that_reads_step();
+    let _ = solidcraft_kernel_probe::ProbeKernel::that_reads_step();
     let mut s = on_the_probe();
     run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
     assert_eq!((not_the_probes(&s), lengths(&s)), (vec![], vec![10.0]));
@@ -68,7 +68,7 @@ fn an_inserted_step_file_is_read_by_the_designs_kernel() {
 /// still stands at the step that brings it in, as it does where the file is read in the step.
 #[test]
 fn an_import_read_ahead_says_what_its_kernel_notes() {
-    solidcraft_kernel_probe::ProbeKernel::that_reads_step();
+    let _ = solidcraft_kernel_probe::ProbeKernel::that_reads_step();
     let dir = tempfile::tempdir().unwrap();
     let mut s = on_the_probe();
     for width in [31, 32] {
