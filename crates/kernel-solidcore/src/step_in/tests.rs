@@ -17413,20 +17413,21 @@ fn a_shallow_cone_stays_a_cone_whatever_accuracy_its_file_states() {
 }
 
 /// A torus (major radius 10, minor 2) written as one rational B-spline surface closed on
-/// itself both ways, as Open CASCADE writes one (periodic knots, three spans a circle): its
+/// itself both ways, as Open CASCADE writes one (periodic knots, three spans a circle, twelve
+/// decimals): its
 /// only face either without bounds (as SolidWorks writes it) or between its two seams used
 /// both ways.
 fn bspline_torus_step(bounded: bool) -> String {
     let s = 3.0_f64.sqrt();
     let circle = [(1., 0.), (1., s), (-0.5, s / 2.), (-2., 0.), (-0.5, -s / 2.), (1., -s), (1., 0.)];
-    let weight = |k: usize| if k % 2 == 0 { 1. } else { 0.5 };
+    let weight = |k: usize| if k.is_multiple_of(2) { 1. } else { 0.5 };
     let (mut entities, mut points, mut weights) = (String::new(), Vec::new(), Vec::new());
     for (i, (x, y)) in circle.iter().enumerate() {
         let (mut row, mut row_weights) = (Vec::new(), Vec::new());
         for (j, (a, b)) in circle.iter().enumerate() {
             let id = 100 + 7 * i + j;
             let r = 10. + 2. * a;
-            entities += &format!("#{id}=CARTESIAN_POINT('',({:.16},{:.16},{:.16}));\n", r * x, r * y, 2. * b);
+            entities += &format!("#{id}=CARTESIAN_POINT('',({:.12},{:.12},{:.12}));\n", r * x, r * y, 2. * b);
             row.push(format!("#{id}"));
             row_weights.push(format!("{:.16}", weight(i) * weight(j)));
         }
@@ -17434,7 +17435,7 @@ fn bspline_torus_step(bounded: bool) -> String {
         weights.push(format!("({})", row_weights.join(",")));
     }
     let t = std::f64::consts::TAU / 3.;
-    let knots = format!("({:.16},0.,{t:.16},{:.16},{:.16},{:.16})", -t, 2. * t, 3. * t, 4. * t);
+    let knots = format!("({:.12},0.,{t:.12},{:.12},{:.12},{:.12})", -t, 2. * t, 3. * t, 4. * t);
     entities += &format!(
         "#1=(BOUNDED_SURFACE() B_SPLINE_SURFACE(2,2,({}),.UNSPECIFIED.,.T.,.T.,.F.) B_SPLINE_SURFACE_WITH_KNOTS((1,2,2,2,2,1),(1,2,2,2,2,1),{knots},{knots},.UNSPECIFIED.) GEOMETRIC_REPRESENTATION_ITEM() RATIONAL_B_SPLINE_SURFACE(({})) REPRESENTATION_ITEM('') SURFACE());\n",
         points.join(","),
