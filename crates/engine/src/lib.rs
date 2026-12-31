@@ -3491,6 +3491,7 @@ impl Session {
     /// by its pick, has those settled first ([`Self::with_sheet_choices`]), and one from before
     /// patterns kept their copies' places stores them, before a count changes ([`Self::keep_copy_places`]).
     pub(crate) fn with_model(doc: Arc<Document>, visibility: Visibility, model: Model) -> Self {
+        cmd::measurements::install();
         let (mut doc, mut model) = Self::with_sheet_choices(doc, model);
         let places = pattern_names::places_to_keep(&doc, &model);
         if !places.is_empty() {
@@ -5414,6 +5415,7 @@ impl Session {
         } else {
             self.model.evaluate_shared(&self.doc)
         };
+        self.model.measure_used(&self.doc);
         self.model.set_background_checks(false);
         if evaluated {
             self.evaluations = self.evaluations.saturating_add(1);
@@ -7204,6 +7206,7 @@ impl Session {
             return Err(refusal);
         }
         self.check_command(spec, params)?;
+        cmd::measurements::ready(self, params);
         // Only edits run on a design deferred edits left unevaluated.
         if spec.id != "timeline.edit" {
             if self.deferred_dirty {
@@ -10657,6 +10660,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         weld_touches: _,
         copied_bodies: _,
         body_name_log: _,
+        measured_now: _,
         param_name_log: _,
         remade_log: _,
         newer_file: _,

@@ -281,7 +281,7 @@ fn read_rows(app: &mut SolveApp, include_groups: bool) -> (Vec<Row>, Vec<solidcr
             let name = s(r, "name");
             let source = s(r, "source");
             let group = match source.as_str() {
-                "feature" | "driven" => s(r, "feature"),
+                "feature" | "driven" | "measured" => s(r, "feature"),
                 "sketch" => owner.get(&name).cloned().unwrap_or_else(|| "Sketch".into()),
                 _ => String::new(),
             };

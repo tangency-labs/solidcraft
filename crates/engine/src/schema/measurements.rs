@@ -179,7 +179,31 @@ pub struct MeasurementRow {
     /// Why there is no number, in words that name no id.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
+    /// The measurement as a read-only parameter. Its value can be another one than the row's own
+    /// number, which is of the design as it is shown now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parameter: Option<MeasurementParameter>,
     pub items: Vec<MeasurementItem>,
+}
+
+/// A kept measurement as a read-only parameter: expressions of the steps after `after` can use it.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MeasurementParameter {
+    /// Its name in expressions. Absent when it is no parameter: `why` says so.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The step of the timeline it is measured after, by name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    /// That step's feature id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub feature: Option<u64>,
+    /// What it is there: mm, degrees, mm² or mm³, as the row's own number.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<f64>,
+    /// Why it has no value, or can't be a parameter. What uses it stops with this reason.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
 }
 
 /// The result of `measurement.list`.

@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use solidcraft_doc::{FeatureKind, IDENTITY, Mat, ModelBody, ModelState};
+use solidcraft_doc::{Document, FeatureKind, IDENTITY, Mat, ModelBody, ModelState};
 use solidcraft_kernel::api::record::Vec3;
 
 use crate::Session;
@@ -52,19 +52,25 @@ impl BodyNow {
 
 impl Timeline {
     pub(super) fn of(s: &Session) -> Timeline {
+        let steps = s.model.results.iter().filter(|r| !r.skipped).map(|r| (r.id, &r.state));
+        Self::through(&s.doc, steps)
+    }
+
+    /// The timeline of the features `results` of `doc`, each with the model just after it.
+    pub(super) fn through<'a>(doc: &Document, results: impl Iterator<Item = (u64, &'a Arc<ModelState>)>) -> Timeline {
         let (mut made, mut steps) = (HashMap::new(), Vec::new());
         let mut before: Option<&Arc<ModelState>> = None;
-        for (at, r) in s.model.results.iter().filter(|r| !r.skipped).enumerate() {
-            let converts = match s.doc.feature(r.id).map(|f| &f.kind) {
+        for (at, (id, state)) in results.enumerate() {
+            let converts = match doc.feature(id).map(|f| &f.kind) {
                 Some(FeatureKind::BodyTransfer { .. } | FeatureKind::Move { copy: false, .. }) => Some(None),
                 Some(FeatureKind::SheetConvert { body, .. } | FeatureKind::SheetSurfaceConvert { body, .. }) => Some(Some(body.to_string())),
                 _ => None,
             };
             if let (Some(converts), Some(before)) = (converts, before) {
-                steps.push(Step { at, feature: r.id, converts, before: before.clone(), after: r.state.clone() });
+                steps.push(Step { at, feature: id, converts, before: before.clone(), after: state.clone() });
             }
-            made.insert(r.id, (at, r.state.clone()));
-            before = Some(&r.state);
+            made.insert(id, (at, state.clone()));
+            before = Some(state);
         }
         Timeline { made, steps }
     }

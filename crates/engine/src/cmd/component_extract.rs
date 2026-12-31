@@ -1511,7 +1511,16 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     part.named_views.clear();
     part.home_view = None;
     part.saved_sections.clear();
-    part.measurements.clear();
+    // A measurement the part's own features use in expressions goes with them, when it is measured
+    // after one of them. The others stay with the design.
+    let used: BTreeSet<_> = part.measured_in_use().into_iter().filter(|m| m.after.is_some_and(|f| sc.inside.contains(&f))).map(|m| m.id).collect();
+    part.measurements.retain(|m| used.contains(&m.id));
+    for item in part.measurements.iter_mut().flat_map(|m| m.items.iter_mut()) {
+        let top = item.path.iter().rposition(|o| sc.own.contains(o)).map_or(0, |i| i + 1);
+        item.path = item.path.split_off(top);
+        item.component = to_root(item.component);
+        item.config = None;
+    }
     part.configs = Default::default();
     part.assembly = Default::default();
     // Routes belong to the host root, even when all their anchors are inside the extracted component.

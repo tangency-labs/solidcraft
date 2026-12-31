@@ -543,6 +543,7 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
                 user_parameter_groups: _,
                 // Design notes record changes; they draw nothing. Nor do kept measurements.
                 design_notes: _,
+                measured_now: _,
                 measurements: _,
                 weld_symbol_look: _,
                 next_id,

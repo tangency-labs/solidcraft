@@ -484,16 +484,16 @@ thread_local! {
 }
 
 /// `sel` in the placed model `st`.
-fn describe(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<Item> {
+fn describe(s: Option<&Session>, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<Item> {
     describe_as(s, st, sel, true)
 }
 
 /// [`describe`], with an edge's length, a face's area, perimeter and the slot it ends only when
 /// `measure`: finding the slot reads the surface of every face of the body.
-fn describe_as(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel, measure: bool) -> Option<Item> {
+fn describe_as(s: Option<&Session>, st: &solidcraft_doc::ModelState, sel: &Sel, measure: bool) -> Option<Item> {
     match sel {
         Sel::Plane { name, feature } => {
-            let (point, normal) = plane_named(s, name, *feature)?;
+            let (point, normal) = plane_named(s?, name, *feature)?;
             Some(Item {
                 geo: Geo::Points(vec![point]),
                 dir: Some(normal),
@@ -505,7 +505,7 @@ fn describe_as(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel, measure:
             })
         }
         Sel::Axis { name, feature } => {
-            let (origin, dir) = axis_named(s, name, *feature)?;
+            let (origin, dir) = axis_named(s?, name, *feature)?;
             let (a, b) = (origin - dir * 1e6, origin + dir * 1e6);
             Some(Item {
                 geo: Geo::Points(vec![origin, a, b]),
@@ -518,7 +518,7 @@ fn describe_as(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel, measure:
             })
         }
         Sel::ConstructionPoint { name, feature } => {
-            let p = construction_point_at(s, name, *feature)?;
+            let p = construction_point_at(s?, name, *feature)?;
             Some(Item {
                 geo: Geo::Points(vec![p]),
                 dir: None,
@@ -646,13 +646,15 @@ fn describe_as(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel, measure:
             let closed = body.is_closed();
             let m = body.mesh();
             let tris: Vec<[Vec3; 3]> = m.triangles.iter().filter_map(|t| m.tri(t)).collect();
-            let definitions = s.model.state();
+            // Without a session `st` is the model before anything is placed: its own definitions.
+            let own = s.map(|s| s.model.state());
+            let definitions = own.as_deref().unwrap_or(st);
             let perforated = definitions.surface_sheets.iter().any(|sheet| sheet.body == body.definition_name() && !sheet.perforations.is_empty());
             // The body's exact volume, as the body list of `inspect.measure` gives it (#9086), not
             // the display mesh's, which runs inside every curved face. A perforated sheet has no
             // other volume; any other body the kernel cannot measure keeps its mesh's, so a
             // selection of it is still described.
-            let (v, drawn) = match super::inspect::measure_body(body, Some(&definitions)) {
+            let (v, drawn) = match super::inspect::measure_body(body, Some(definitions)) {
                 Ok(measured) => (measured.volume, false),
                 Err(_) if !perforated => (m.measure().volume, !body.body.is_mesh()),
                 Err(_) => return None,
@@ -669,9 +671,9 @@ fn describe_as(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel, measure:
             })
         }
         Sel::SketchCurve { id, sketch } => {
-            sketch_curve(sketch_of(s, st, *sketch, |sk| sk.curve_index(id).is_some() || sk.wire_index(id).is_some())?, id, measure)
+            sketch_curve(sketch_of(s?, st, *sketch, |sk| sk.curve_index(id).is_some() || sk.wire_index(id).is_some())?, id, measure)
         }
-        Sel::ExternalSketchCurve { sketch, id } => sketch_curve(sketch_of(s, st, Some(*sketch), |_| true)?, id, measure),
+        Sel::ExternalSketchCurve { sketch, id } => sketch_curve(sketch_of(s?, st, Some(*sketch), |_| true)?, id, measure),
         Sel::SketchPoint { id } | Sel::ExternalSketchPoint { id, .. } => {
             let given = match sel {
                 Sel::ExternalSketchPoint { sketch, .. } => Some(*sketch),
@@ -682,7 +684,7 @@ fn describe_as(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel, measure:
                 Some((k, p)) if given.is_none() => (Some(k), p),
                 _ => (given, id.as_str()),
             };
-            let ss = sketch_of(s, st, given, |sk| sk.point_index(id).is_some())?;
+            let ss = sketch_of(s?, st, given, |sk| sk.point_index(id).is_some())?;
             let p = ss.plane.to_world(ss.sketch.points.get(ss.sketch.point_index(id)?)?.pos);
             Some(Item {
                 geo: Geo::Points(vec![p]),
@@ -704,7 +706,7 @@ fn describe_as(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel, measure:
 /// hover asks for it, so nothing is measured on the item (#30787).
 pub(crate) fn shape_of(s: &Session, sel: &Sel) -> Option<(Shape, Vec<Vec3>, Vec<[Vec3; 3]>)> {
     let world = s.world_state().ok()?;
-    let item = describe_as(s, &world, sel, false)?;
+    let item = describe_as(Some(s), &world, sel, false)?;
     Some(match item.geo {
         Geo::Points(p) => (item.shape, p, Vec::new()),
         Geo::Tris(t) => (item.shape, Vec::new(), t),
@@ -722,7 +724,7 @@ pub(crate) fn surfaces_read() -> usize {
 #[cfg(test)]
 pub(crate) fn measured_shape(s: &Session, sel: &Sel) -> Option<(Shape, Vec<Vec3>, Vec<[Vec3; 3]>)> {
     let world = s.world_state().ok()?;
-    let item = describe(s, &world, sel)?;
+    let item = describe(Some(s), &world, sel)?;
     Some(match item.geo {
         Geo::Points(p) => (item.shape, p, Vec::new()),
         Geo::Tris(t) => (item.shape, Vec::new(), t),
@@ -739,7 +741,7 @@ pub(super) fn resolve(s: &Session, st: &std::sync::Arc<solidcraft_doc::ModelStat
         let face = cuts.stand_in(s, sel.clone()).ok()?;
         return resolve(s, &cuts.world(), &face);
     }
-    let item = describe(s, st, sel)?;
+    let item = describe(Some(s), st, sel)?;
     let mut json = item.json;
     if matches!(sel, Sel::Edge { .. }) {
         json["curve"] = match item.shape {
@@ -1415,16 +1417,17 @@ fn spacing(cmd: &str, items: &[Item]) -> Result<Spacing> {
 /// spacing, or the edges of a closed flat loop for the area inside.
 pub(crate) fn measure_selections(s: &Session, items: &Value) -> Result<Value> {
     let st = s.world_state()?;
-    let (out, _) = measure_items(s, &st, items, true)?;
+    let (out, _) = measure_items(Some(s), &st, items, true)?;
     serde_json::to_value(MeasureResult { measured: Measured::Items(Box::new(out)), param_warnings: Vec::new() })
         .map_err(|e| bad("inspect.measure", e.to_string()))
 }
 
 /// What [`measure_selections`] answers, measured in the placed model `st`, and which of its figures
-/// were read off the display mesh: `measurement.list` measures many in one model. `area_moments`:
-/// with a flat face's second moments of area, which no kept measurement gives.
+/// were read off the display mesh: `measurement.list` measures many in one model. Without a session
+/// `st` is a step of the history, as the parameters read it, and only faces, edges and bodies are
+/// measured. `area_moments`: with a flat face's second moments of area, which no kept measurement gives.
 pub(super) fn measure_items(
-    s: &Session,
+    s: Option<&Session>,
     st: &std::sync::Arc<solidcraft_doc::ModelState>,
     items: &Value,
     area_moments: bool,
@@ -1446,7 +1449,10 @@ pub(super) fn measure_items(
             Some(kind @ ("face" | "edge")) => resolve_pick(st, kind == "face", value).map_err(|e| bad(cmd, e))?,
             _ => {
                 let sel = serde_json::from_value::<Sel>(value.clone()).map_err(|e| bad(cmd, e.to_string()))?;
-                cuts.stand_in(s, sel).map_err(|e| bad(cmd, e))?
+                match s {
+                    Some(s) => cuts.stand_in(s, sel).map_err(|e| bad(cmd, e))?,
+                    None => sel,
+                }
             }
         };
         let duplicate = sels.iter().any(|x| match (x, &sel) {
@@ -1470,7 +1476,7 @@ pub(super) fn measure_items(
     let st = &cuts.world();
     let mut described = Vec::new();
     for x in &sels {
-        described.push(describe(s, st, x).ok_or_else(|| match (missing_point(st, x), freeform_curve(s, st, x)) {
+        described.push(describe(s, st, x).ok_or_else(|| match (missing_point(st, x), s.and_then(|s| freeform_curve(s, st, x))) {
             (Some(why), _) => bad(cmd, why),
             (None, Some(kind)) => bad(cmd, format!("this sketch {kind} can't be measured: its exact length can't be found")),
             (None, None) => match x {
@@ -1756,7 +1762,7 @@ pub(super) fn measure_items(
             out.center_delta = Some((c.to - c.from).into());
         }
         out.measure = Some(if c.is_some() { MeasureKind::Center } else { MeasureKind::Min });
-        out.part_offsets = part_offsets(s, st, &sels, &out);
+        out.part_offsets = s.and_then(|s| part_offsets(s, st, &sels, &out));
         if let (Some(da), Some(db)) = (a.dir, b.dir) {
             let both_faces = matches!(sels.as_slice(), [Sel::Face { .. }, Sel::Face { .. }]);
             let cos = if both_faces { da.dot(db) } else { corner_cos(a.shape, b.shape).unwrap_or_else(|| da.dot(db).abs()) };
