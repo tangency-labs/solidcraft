@@ -1318,10 +1318,13 @@ fn a_standard_part_replays_with_its_bodys_name() {
     run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5}));
     run(&mut s, "parts.insert", json!({"family": "hex_nut", "size": "M6", "point": [10, 10, 5], "body_name": "Lock nut"}));
     run(&mut s, "parts.insert", json!({"family": "washer", "size": "M6", "point": [30, 10, 5]}));
+    // Asked for, a name that looks counted, and one that another body has.
+    run(&mut s, "parts.insert", json!({"family": "washer", "size": "M6", "point": [10, 30, 5], "body_name": "Body42"}));
+    run(&mut s, "parts.insert", json!({"family": "hex_nut", "size": "M6", "point": [30, 30, 5], "body_name": "Lock nut"}));
     let script = script(&mut s);
     let inserts: Vec<&Value> = script["commands"].as_array().unwrap().iter().filter(|c| c["command"] == "parts.insert").collect();
     let names: Vec<Option<&str>> = inserts.iter().map(|c| c["params"]["body_name"].as_str()).collect();
-    assert_eq!(names, [Some("Lock nut"), None], "{script:#}");
+    assert_eq!(names, [Some("Lock nut"), None, Some("Body42"), Some("Lock nut")], "{script:#}");
     let mut t = replay(&script);
     same(&mut s, &mut t);
 }

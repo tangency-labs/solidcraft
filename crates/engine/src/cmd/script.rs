@@ -1875,10 +1875,15 @@ fn place_occurrence(doc: &Document, id: u64, name: &str, out: &mut Vec<Value>) {
 }
 
 /// The name a standard part's body was given (`parts.insert`'s `body_name`); `None` for one the
-/// design's counter named, which the replay counts again.
+/// design's counter named, which the replay counts again. The name asked for comes first: it can
+/// look like a counted one, or have been taken, and then the body's own differs.
 fn part_body_name(doc: &Document, comp: u64) -> Option<&str> {
-    let mut names = doc.features.iter().filter(|f| f.component == comp).flat_map(|f| &f.body_names);
-    names.find(|name| !name.trim().is_empty()).map(String::as_str).filter(|name| !solidcraft_doc::is_counted_body_name(name))
+    fn given(names: &[String]) -> Option<&str> {
+        names.iter().map(String::as_str).find(|name| !name.trim().is_empty())
+    }
+    let mut features = doc.features.iter().filter(|f| f.component == comp);
+    let (asked, name) = features.find_map(|f| given(&f.body_names).map(|name| (given(&f.requested_body_names), name)))?;
+    asked.or_else(|| Some(name).filter(|name| !solidcraft_doc::is_counted_body_name(name)))
 }
 
 /// A standard part rebuilt at the part's own ids by `parts.insert`, in a
@@ -1919,10 +1924,16 @@ fn rebuilt_part(doc: &Document, comp: u64, part: &solidcraft_doc::StandardPart, 
     // body names; the replay's parts.insert is outermost and pins them, as the
     // design's own insert did.
     scratch.pin_body_names();
-    let fresh: Vec<Feature> = scratch.doc.features.iter().filter(|f| f.id > comp.saturating_add(1)).cloned().collect();
-    for f in &fresh {
-        match doc.features.iter().find(|g| g.id == f.id) {
-            Some(g) if g == f => {}
+    let mut fresh: Vec<Feature> = scratch.doc.features.iter().filter(|f| f.id > comp.saturating_add(1)).cloned().collect();
+    for f in &mut fresh {
+        let own = doc.features.iter().find(|g| g.id == f.id);
+        // A name asked for is numbered beside a body that has it (`Nut (2)`). The scratch session
+        // has no other bodies; the replay has them, and numbers it again.
+        if let Some(own) = own.filter(|own| !own.requested_body_names.is_empty() && own.requested_body_names == f.requested_body_names) {
+            f.body_names.clone_from(&own.body_names);
+        }
+        match own {
+            Some(g) if *g == *f => {}
             Some(g) if g.suppressed => return Err(what("suppressed")),
             Some(_) => return Err(what("hand-edited")),
             None => return Err(what("deleted")),
