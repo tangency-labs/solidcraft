@@ -127,16 +127,53 @@ fn each_export_replaces_the_file_atomically() {
     let mut s = plate();
     save(&mut s, "file.save_as", json!({"path": design}));
     // A writer `file.export` refuses: the export fails before anything replaces the file.
-    let failed = super::export_beside(&mut s, &design, &["step"], Some("no-such-writer"));
+    let failed = super::export_beside(&mut s, &design, &["step"], Some("no-such-writer"), None);
     assert_eq!(failed.len(), 1);
     assert!(failed[0].error.is_some(), "{failed:?}");
     assert_eq!(std::fs::read(&step).unwrap_or_default(), b"a good STEP file from before");
     assert_eq!(names(&dir), ["part.sc", "part.step"]);
-    let written = super::export_beside(&mut s, &design, &["step"], None);
+    let written = super::export_beside(&mut s, &design, &["step"], None, None);
     assert_eq!(written[0].error, None);
     let text = std::fs::read_to_string(&step).unwrap_or_default();
     assert!(text.starts_with("ISO-10303-21;") && text.trim_end().ends_with("END-ISO-10303-21;"), "{text}");
     assert_eq!(names(&dir), ["part.sc", "part.step"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The triangle count in a binary STL's header.
+fn stl_triangles(path: &Path) -> u32 {
+    let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("{e}"));
+    bytes.get(80..84).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes).unwrap_or_default()
+}
+
+/// The triangles of a 3MF, read back as a mesh.
+fn triangles_3mf(path: &Path) -> usize {
+    let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("{e}"));
+    let (objects, _) = solidcraft_io::read_3mf(&bytes).unwrap_or_else(|e| panic!("{e}"));
+    objects.iter().map(|o| o.triangles.len()).sum()
+}
+
+/// `compact` flat faces reach the STL and the 3MF, a box as 12 triangles in each; left out, both
+/// are shaped, as `file.export` writes them. STEP has no such choice and is written either way.
+#[test]
+fn compact_flat_faces_reach_the_meshes_and_not_step() {
+    let dir = folder("flat-faces");
+    let design = dir.join("part.sc").to_string_lossy().into_owned();
+    let mut s = plate();
+    save(&mut s, "file.save_as", json!({"path": design}));
+    let mut write = |flat_faces: Option<&str>| {
+        let written = super::export_beside(&mut s, &design, &["stl", "3mf", "step"], None, flat_faces);
+        assert_eq!(written.len(), 3, "{written:?}");
+        assert!(written.iter().all(|w| w.error.is_none()), "{written:?}");
+        let step = std::fs::read_to_string(dir.join("part.step")).unwrap_or_default();
+        assert!(step.starts_with("ISO-10303-21;"), "{flat_faces:?}");
+        (stl_triangles(&dir.join("part.stl")), triangles_3mf(&dir.join("part.3mf")))
+    };
+    let shaped = write(None);
+    assert!(shaped.0 > 12 && shaped.1 > 12, "{shaped:?}");
+    assert_eq!(write(Some("shaped")), shaped, "shaped is the default");
+    // Six rectangles, two triangles each.
+    assert_eq!(write(Some("compact")), (12, 12));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

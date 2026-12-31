@@ -7,15 +7,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::chain_edit::{remove_chain, Junction, Section};
+use super::chain_edit::{hold_as_support_circle, remove_chain, Junction, Section};
 use super::ring::install_extended_surface;
 use super::{
     bspline_part_with_nurb, defect, delete_fillet_face, edge_curve, editing_disabled, face_surface,
-    null, own, refused,
+    null, own, refused, refused_for,
 };
 use crate::blend::fillet_exact::{
     circle_spine_station, classify_blend_spine, BlendQuadric, BlendSpine, ExactBlend, QuadricKind,
 };
+use crate::blend::round_room::rounds_cross;
 use crate::curve::curve::Curve;
 use crate::curve::ellipse::{Ellipse, EllipseOptions};
 use crate::curve::line::Line;
@@ -86,6 +87,88 @@ pub fn delete_fillet_faces(
         )
     };
     Context::with_committed_notifications(k, edit)
+}
+
+/// A face between two rails that meet at one end and are joined by the edge `cross` at the other
+/// ([`close_tip`]).
+pub(in crate::blend) struct Tip {
+    /// The face.
+    pub(in crate::blend) face: FaceId,
+    /// The rails, each shared with the neighbour that is carried on.
+    pub(in crate::blend) rails: [EdgeId; 2],
+    /// The edge between the rails' far ends, and those ends.
+    pub(in crate::blend) cross: (EdgeId, [VertexId; 2]),
+    /// The edge carried on to `point`, and the neighbour it bounds.
+    pub(in crate::blend) onward: (EdgeId, FaceId),
+    /// The vertex the rails meet at.
+    pub(in crate::blend) apex: VertexId,
+    /// Where the far ends close to.
+    pub(in crate::blend) point: Point3,
+    /// Where the two neighbours meet, from the apex to `point`.
+    pub(in crate::blend) sharp: Curve,
+    /// The neighbours whose surfaces end short of `sharp`, each with its surface continued at the
+    /// same parameters.
+    pub(in crate::blend) longer: Vec<(FaceId, Surface)>,
+}
+
+/// Takes the face of `tip` off `b`: its two neighbours across the rails are carried on to `sharp`,
+/// and the edges that run on from the rails' far ends are carried on, or cut back, to `point`.
+/// The result is checked against `b` as it stood, which a failure leaves as it was.
+///
+/// # Errors
+/// Those of the edit ([`remove_chain`]); a check the result fails and `b` passed; those of
+/// [`rounds_cross`], for a longer face, or one beside it, whose boundary crosses itself.
+pub(in crate::blend) fn close_tip(k: &mut Kernel, b: &mut Brep, tip: Tip) -> Result<()> {
+    let [first, second] = tip.rails;
+    let from_apex =
+        |b: &Brep, e: EdgeId| -> Result<bool> { Ok(edge::start_vertex(b, e)? == Some(tip.apex)) };
+    let (one, two) = (from_apex(b, first)?, from_apex(b, second)?);
+    let mut sharp = tip.sharp;
+    if !one {
+        let ivl = sharp.natural_interval();
+        sharp.reverse_parameterization(k, &ivl)?;
+    }
+    let budget = edge::tolerance(b, first)?.min(edge::tolerance(b, second)?);
+    let section = Section {
+        face: tip.face,
+        rails: tip.rails,
+        rail_tolerance: budget,
+        sharp,
+        rail_orientation: if one == two {
+            OrientType::Same
+        } else {
+            OrientType::Opposite
+        },
+    };
+    let junction = Junction {
+        cross_edge: tip.cross.0,
+        vertices: tip.cross.1,
+        point: tip.point,
+    };
+    let editing = b.editing_enabled();
+    b.set_editing_enabled(true);
+    let edit = |k: &mut Kernel| {
+        b.with_rollback_untouched(
+            |b| {
+                let input = validation::standing(k, &mut b.clone_standing_for_self()?)?;
+                for (f, surface) in tip.longer {
+                    install_extended_surface(k, b, f, surface)?;
+                }
+                let (e, f) = tip.onward;
+                hold_as_support_circle(k, b, e, f)?;
+                remove_chain(k, b, &[section], &[junction], &[], budget)?;
+                b.refresh_cached_topology();
+                let found = validation::standing(k, &mut b.clone_standing_for_self()?)?;
+                validate_chain(&input, &found)?;
+                // the check reads topology and gaps only: a boundary may still cross itself
+                rounds_cross(k, b, &[tip.onward.1])
+            },
+            Result::is_ok,
+        )
+    };
+    let closed = Context::with_committed_notifications(k, edit);
+    b.set_editing_enabled(editing);
+    closed
 }
 
 /// The selected faces in groups joined by shared edges, each group in face order and the
@@ -887,32 +970,42 @@ impl Band {
             orientation = sense;
             let near = (vertex::point(b, vertices[0])? + vertex::point(b, vertices[1])?) * 0.5;
             let corner = next.filter(|n| corner_faces.contains_key(n));
-            let (origin, normal) = if let Some(c) = corner {
+            let point = if let Some(c) = corner {
                 // At a corner the sharp edge runs on to the third support, where the three
-                // meet: a plane, the place it crosses.
+                // meet: a plane, or for a straight sharp edge a cylinder.
                 let face = *third
                     .get(&(id, c))
                     .ok_or_else(|| defect("each band at a corner has its third support"))?;
-                let plane = face_surface(b, face)?.is_planar(k, tol)?;
-                if !plane.is_planar {
-                    return Err(refused(R::CornerNeedsFittedIntersection));
+                let surface = face_surface(b, face)?;
+                let plane = surface.is_planar(k, tol)?;
+                if plane.is_planar {
+                    sharp_corner(&spine, near, plane.point, plane.normal.unitize()?)?
+                } else {
+                    // a support that stands off its quadric is no exact kind, so the corner is
+                    // refused for that; a stop asked for is passed on
+                    let support = match quadric(surface) {
+                        Err(e) if !e.is_cancelled() => {
+                            return Err(refused_for(R::CornerNeedsFittedIntersection, e));
+                        }
+                        read => read?,
+                    };
+                    straight_corner(&spine, near, &support)
+                        .ok_or_else(|| refused(R::CornerNeedsFittedIntersection))?
                 }
-                (plane.point, plane.normal.unitize()?)
             } else if next.is_some() {
                 // A shared circular section lies in the rolling ball's normal plane.
                 let curve = edge_curve(b, eid)?;
                 let arc = Ellipse::is_nurb_curve_circle(k, curve, None)?
                     .ok_or_else(|| refused(R::CornerNeedsFittedIntersection))?;
                 let placement = arc.canonical().position;
-                (placement.origin(), placement.z_axis())
+                sharp_corner(&spine, near, placement.origin(), placement.z_axis())?
             } else {
                 let end = face_surface(b, end_face)?.is_planar(k, tol)?;
                 if !end.is_planar {
                     return Err(refused(R::CornerNeedsFittedIntersection));
                 }
-                (end.point, end.normal.unitize()?)
+                sharp_corner(&spine, near, end.point, end.normal.unitize()?)?
             };
-            let point = sharp_corner(&spine, near, origin, normal)?;
             let joint = junctions.entry(eid).or_insert(Junction {
                 cross_edge: eid,
                 vertices,
@@ -973,6 +1066,34 @@ impl Band {
             rail_orientation: orientation,
         })
     }
+}
+
+/// Where the straight sharp edge of two flat supports crosses a corner's third support `q`, a
+/// cylinder: the crossing nearest `near`. `None` where the edge is no line, runs along the
+/// cylinder or misses it, or `q` is of another kind.
+fn straight_corner(spine: &ExactBlend, near: Point3, q: &BlendQuadric) -> Option<Point3> {
+    if spine.spine != BlendSpine::Line || q.kind != QuadricKind::Cylinder {
+        return None;
+    }
+    // Square to the axis the cylinder is a circle about it.
+    let across = |w: Vec3| w - q.dir * w.dot(q.dir);
+    // The line from its point beside `near`, so that the crossing is worked out from close by.
+    let start = spine.point + spine.dir * (near - spine.point).dot(spine.dir);
+    let (d, w) = (across(spine.dir), across(start - q.point));
+    let square = d.dot(d);
+    if square <= EFF_ZERO {
+        return None;
+    }
+    let half = d.dot(w);
+    let inside = half * half - square * (w.dot(w) - q.radius * q.radius);
+    if inside <= 0.0 {
+        return None;
+    }
+    let root = inside.sqrt();
+    [(root - half) / square, (-root - half) / square]
+        .into_iter()
+        .min_by(|s, t| s.abs().total_cmp(&t.abs()))
+        .map(|t| start + spine.dir * t)
 }
 
 /// Intersect the sharp support curve with the section or the real terminal face.

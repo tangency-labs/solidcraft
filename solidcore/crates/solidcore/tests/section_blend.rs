@@ -6,9 +6,11 @@
     clippy::indexing_slicing
 )]
 
+use solidcore::curve::curve::Curve;
 use solidcore::geom::axis2_placement::Axis2Placement;
 use solidcore::math::det;
 use solidcore::math::{Point2, Point3, Vec3};
+use solidcore::nurbs::b_spline_curve::BSplineCurve;
 use solidcore::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use solidcore::surface::procedural_blend::convert::{
     section_blend_from_record, section_blend_rebuild, section_blend_to_record,
@@ -16,7 +18,8 @@ use solidcore::surface::procedural_blend::convert::{
 use solidcore::surface::procedural_blend::record::SectionBlendRecord;
 use solidcore::surface::surface::Surface;
 use solidcore::sweep::section_blend::{
-    section_blend, section_blend_surface, EndOrder, SectionFrame,
+    closed_section_blend_surface, section_blend, section_blend_surface, ClosedSection, EndOrder,
+    SectionFrame,
 };
 use solidcore::Kernel;
 
@@ -520,6 +523,87 @@ fn a_record_round_trip_keeps_and_recertifies_the_blend() {
             [b.x, b.y, b.z].map(f64::to_bits)
         );
     }
+}
+
+/// Two closed sections of eight points, neither flat nor even, the last station the first again.
+fn closed_sections() -> Vec<Vec<SectionFrame>> {
+    [0.0, 5.0]
+        .iter()
+        .map(|&z| {
+            (0..=8)
+                .map(|j| {
+                    let i = f64::from(j % 8);
+                    let a = i * std::f64::consts::FRAC_PI_4;
+                    let r = 10.0 + z + i;
+                    frame(Point3::new(r * det::cos(a), r * det::sin(a), z + 0.2 * i))
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// Through closed sections the surface runs over its seam with its tangent and curvature along v:
+/// the periodic cubic has them there as at any knot. The open fit of the same stations does not.
+/// The definition and its record say which of the two made the net.
+#[test]
+fn closed_sections_run_smoothly_over_the_seam() {
+    let k = Kernel::default();
+    let ends = [EndOrder::G0, EndOrder::G0];
+    let round = closed_section_blend_surface(closed_sections(), ends, [0.0, 0.0]).unwrap();
+    let open = section_blend_surface(closed_sections(), ends, [0.0, 0.0]).unwrap();
+    // how far the derivative of order `n` along v at the seam's end is from the one at its start
+    let step = |s: &Surface, u: f64, n: usize| {
+        let (a, b) = (derivs(&k, s, u, 0.0, 0, n), derivs(&k, s, u, 1.0, 0, n));
+        a[0][n].distance(b[0][n]) / (1.0 + a[0][n].length())
+    };
+    for u in [0.0, 0.4, 1.0] {
+        for n in 0..=2 {
+            let off = step(&round, u, n);
+            assert!(off <= 1e-9, "u {u}, order {n}: {off}");
+        }
+        assert!(step(&open, u, 1) > 1e-3, "u {u}: the open fit has a crease");
+    }
+
+    let blend = round.procedural_blend().unwrap();
+    assert!(blend.section_blend().unwrap().closed());
+    assert_eq!(blend.recertify(&k).unwrap(), 0.0);
+    let rec = section_blend_to_record(&round).unwrap();
+    let json = serde_json::to_string(&rec).unwrap();
+    let back: SectionBlendRecord = serde_json::from_str(&json).unwrap();
+    assert!(back.closed);
+    assert!(section_blend_rebuild(&back).is_ok());
+    // an open blend's record is written as it was before there were closed ones
+    let rec = section_blend_to_record(&open).unwrap();
+    assert!(!serde_json::to_string(&rec).unwrap().contains("closed"));
+
+    let mut ajar = closed_sections();
+    ajar[1][8].p.x += 1e-3;
+    assert!(closed_section_blend_surface(ajar, ends, [0.0, 0.0]).is_err());
+}
+
+/// A square drawn as four lines, one of them the other way round, is a closed section. With its
+/// second line set 1 off the first, its two outer ends still meet, but it is refused.
+#[test]
+fn a_closed_section_with_a_gap_inside_is_refused() {
+    let k = Kernel::default();
+    let square = |gap: f64| {
+        let lines = [
+            [(0.0, 0.0), (10.0, 0.0)],
+            [(10.0, gap), (10.0, 10.0)],
+            [(0.0, 10.0), (10.0, 10.0)],
+            [(0.0, 10.0), (0.0, 0.0)],
+        ];
+        let curves = lines
+            .map(|[a, b]| {
+                let [a, b] = [a, b].map(|(x, y)| Point3::new(x, y, 0.0));
+                Curve::from(BSplineCurve::create_line_segment(3, a, b).unwrap())
+            })
+            .to_vec();
+        ClosedSection::of_curves(&k, curves, &[])
+    };
+    assert!(square(0.0).is_ok());
+    let refusal = square(1.0).err().unwrap().to_string();
+    assert!(refusal.contains("do not meet"), "{refusal}");
 }
 
 /// A net one ulp off its definition's is refused, as is a record that drops a motion or moves
