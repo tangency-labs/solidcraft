@@ -1259,7 +1259,21 @@ pub(crate) fn with_check_refused<T>(f: impl FnOnce() -> T) -> T {
 /// The check runs on a copy of the body's SMLib form, which it owns, so the token over this
 /// thread's work stops it ([`solidcraft_smlib::Brep::check_owned`]), as it stops a feature's
 /// detached check ([`KeptCheck`]): an import stopped part way stops in the check too.
+///
+/// A body its design's own kernel holds is checked by that kernel, where it has a check
+/// ([`Body::its_kernels_alone`]).
 pub fn failing_check(body: &Body) -> Result<Checked> {
+    if body.its_kernels_alone()
+        && let Some(given) = held_check(body)
+    {
+        return given.map(|check| match check {
+            DecodedCheck::Refused(why) => {
+                let test = FailedTest { name: why, number: None, owners: Vec::new(), edges: Vec::new(), times: 1 };
+                Checked::Failed(CheckFailure { failures: 1, tests: vec![test] })
+            }
+            DecodedCheck::Valid => Checked::Passed,
+        });
+    }
     if let Some(not_run) = not_run(body) {
         return Ok(not_run);
     }

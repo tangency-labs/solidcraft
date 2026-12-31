@@ -68,9 +68,9 @@ use solidcraft_kernel_solidcore::{
     face_split_extended_with, fillet_g2_with_g2_corners, fillet_max, fillet_max_each, fillet_max_each_by, fillet_max_why, foot_blend_body,
     half_space_body_sized_with, half_space_part_with, half_space_with, heal_curve_cusps, heal_tolerance_defects, intersect_prism_with,
     loft_regions_joined, loft_sheet_space_with_rails, loft_sheet_with_rails_joined, loft_sheet_with_rails_legacy_sides, loft_with_rails_joined,
-    match_surface_with_warning, native, neutral, offset_solid, patch_edges_crowned, patch_edges_with, plain_blend, point_path,
-    replace_matched_face_with, ruled_surface, sew_blend, sew_touching, stitch_split_with, sweep_path, sweep_path_with, thicken_opposite_sides_with,
-    trim, trim_sheet_keep_with, tspline_sheet, walls_of_loft,
+    match_surface_with_warning, native, neutral, offset_solid, patch_edges_crowned, patch_edges_with, patch_loops_across_with, plain_blend,
+    point_path, replace_matched_face_with, ruled_surface, sew_blend, sew_touching, stitch_split_with, sweep_path, sweep_path_with,
+    thicken_opposite_sides_with, trim, trim_sheet_keep_with, tspline_sheet, walls_of_loft,
 };
 /// Bodies through the exact exchange and back, for measuring it (the CLI's `exact_corpus` example).
 #[cfg(feature = "solidcore")]
@@ -224,10 +224,10 @@ pub use modelling::{
     extrude_whole_sides, face_set_tool, fillet, fillet_each, fillet_removing, fillet_setback, further_ends, kept_ends_to_meet, loft, loft_regions,
     loft_sections_to_point, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, loft_with_rails, mirror_symmetric, mutual_trim,
     mutual_trim_extending_first, mutual_trim_noted, mutual_trim_part, offset_faces, offset_faces_numbered, revolve, revolve_joining_arcs,
-    revolve_joining_arcs_and_curves, revolve_whole, revolve_whole_sides, rounds_left_on_edges, shell, shell_outward, shell_with_walls, sphere,
-    split_body, split_body_by_faces, split_body_by_sheet_where_it_cuts, split_faces, split_faces_where_crossed, split_faces_with_map, sweep,
-    sweep_helix, sweep_helix_radial, sweep_point_path_with, sweep_whole_sides, sweep_with, swept_parts, swept_volume, swept_volume_along,
-    swept_volume_direct, thicken, torus, transform_face, trim_keep, union_all, wedge,
+    revolve_joining_arcs_and_curves, revolve_whole, revolve_whole_sides, rounds_left_on_edges, shell, shell_noted, shell_outward, sphere, split_body,
+    split_body_by_faces, split_body_by_sheet_where_it_cuts, split_faces, split_faces_where_crossed, split_faces_with_map, sweep, sweep_helix,
+    sweep_helix_radial, sweep_point_path_with, sweep_whole_sides, sweep_with, swept_parts, swept_volume, swept_volume_along, swept_volume_direct,
+    thicken, torus, transform_face, trim_keep, union_all, wedge,
 };
 
 /// The solid a set of faces stands for ([`face_set_tool`]).
@@ -317,7 +317,8 @@ pub use solidcraft_kernel_api::watch;
 /// solidcore adapter re-exports, so the stub build has them too.
 pub use solidcraft_kernel_api::{
     ChamferCorner, ChamferSide, Construction, Continuity, DraftCorner, EndChamfer, ErrorCode, FilletOverflow, FilletTurn, FirstFace, FurtherSide,
-    OffsetCause, OffsetCorners, OffsetKeptApart, OffsetsCross, OtherThere, RailFit, ShortSides, SweepOrientation, ThickWall, TrimKeep,
+    OffsetCause, OffsetCorners, OffsetKeptApart, OffsetsCross, OtherThere, RailFit, SharpInside, ShellNotes, ShortSides, SweepOrientation, ThickWall,
+    TrimKeep,
 };
 /// What a body's check found, kernel-api's, in every build.
 pub use solidcraft_kernel_api::{Checked, NotChecked};
@@ -552,8 +553,9 @@ mod surface_ops;
 #[cfg(feature = "solidcore")]
 pub use surface_ops::{
     as_surface, blend_between, copy_faces, extend, extend_surface, extend_surface_growing_target, extend_surface_noted, extension_crossings,
-    fill_closed_shells, morph_surface, patch_edges, patch_edges_across, patch_edges_on_face, patch_edges_report, remove_faces, reverse_faces, stitch,
-    stitch_at_requested_tolerance, stitch_order, stitch_ranked, stitch_sheets, stitch_sheets_at_requested_tolerance, unstitch, unstitch_edges,
+    fill_closed_shells, morph_surface, patch_edges, patch_edges_across, patch_edges_on_face, patch_edges_report, patch_loops_across, remove_faces,
+    reverse_faces, stitch, stitch_at_requested_tolerance, stitch_order, stitch_ranked, stitch_sheets, stitch_sheets_at_requested_tolerance, unstitch,
+    unstitch_edges,
 };
 #[cfg(feature = "solidcore")]
 pub mod surfaces;

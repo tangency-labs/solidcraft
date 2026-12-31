@@ -6150,6 +6150,8 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // rebuild once, with the features after them: their cached sheets keep those edges in a
         // list beside the joints, which this build does not read.
         "sheet-rips-keep-their-edge-34192".hash(&mut h);
+        // Re-read interrupted tangent seams that were cut open as rings (#42998).
+        "sheet-interrupted-roll-seams-42998".hash(&mut h);
     }
     if matches!(
         f.kind,
@@ -6280,6 +6282,12 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // A plane split saved before #33859 can have bevelled walls on a sheet. Rebuild once
         // so the square cut and both blanks reach the normal comparison with the saved bodies.
         "sheet-square-split-33859".hash(&mut h);
+    }
+    if matches!(f.kind, FeatureKind::SheetFlange { .. } | FeatureKind::SheetPath { .. }) {
+        // Saved flanges predating a wall that runs on over the end of a flange standing far off its
+        // own angle, a 90° one beside a 45° one (#34869), rebuild once, so a design that comes out
+        // differently says so.
+        "sheet-corner-wall-covers-34869".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::SheetFlange { .. }) {
         // Saved flanges predating a return turned outward keeping the rule's gap off the wall
@@ -40841,6 +40849,7 @@ pub use surface::BoundarySide;
 mod sweep_faces;
 #[path = "eval_sweep_tools.rs"]
 mod sweep_tools;
+pub(crate) use surface::blended_loft_wall_turned;
 pub use surface::boundary_notice;
 pub use surface::keep_ruled_chain_side;
 pub use surface::{patch_picks_kept, surface_edge_picks};
@@ -44807,15 +44816,15 @@ fn eval_feature_kind(
                 picks
             };
             let input = mb.traced();
-            // The shell, the operands of the operation that made it, and what to say of its walls:
-            // left thicker than asked, or running out thin.
+            // The shell, the operands of the operation that made it, and what to say of it: a wall left
+            // thicker than asked or running out thin, an inside corner left sharp.
             let build = || -> Result<_> {
                 shell_picks_have_faces(&mb, &crate::plain(faces))?;
                 Ok(match direction.as_str() {
                     "" | "inside" => {
                         let (mb, open, note) = form_offset::for_offset(doc, vals, mb.clone(), open)?;
-                        let (made, thick) = kernel::shell_with_walls(&mb.body, &open, t).map_err(|e| kernel::failure::and_said(e, &note))?;
-                        (made, vec![mb.traced()], thick.iter().map(ToString::to_string).collect::<Vec<_>>())
+                        let (made, notes) = kernel::shell_noted(&mb.body, &open, t).map_err(|e| kernel::failure::and_said(e, &note))?;
+                        (made, vec![mb.traced()], notes.said())
                     }
                     "outside" | "both" => {
                         // Walls grown out of the faces (or half out, half in): an offset body less a
@@ -44971,9 +44980,9 @@ fn eval_feature_kind(
                             let Some((grown, mut thick)) = kernel::shell_outward(&mb.body, &open, out)? else { return Ok(None) };
                             let (made, operands) = if inn > 0.0 {
                                 let grown = Traced::step(grown, &[&input, &inner]);
-                                let (sunk, under) = kernel::shell_with_walls(&mb.body, &open, inn)?;
+                                let (sunk, under) = kernel::shell_noted(&mb.body, &open, inn)?;
                                 let sunk = Traced::step(sunk, &[&input]);
-                                thick = thick.into_iter().map(|w| w.grown_by(inn)).chain(under.into_iter().map(|w| w.grown_by(out))).collect();
+                                thick = thick.into_iter().map(|w| w.grown_by(inn)).chain(under.walls.into_iter().map(|w| w.grown_by(out))).collect();
                                 let Some(both) = kernel::boolean(&grown.body, &sunk.body, BoolOp::Union)? else { return Ok(None) };
                                 (both, vec![grown, sunk])
                             } else {
@@ -45049,9 +45058,10 @@ fn eval_feature_kind(
             let mut taken = st.bodies.iter().map(|b| b.name.clone()).collect();
             let bodies = newly_separated_pieces(doc, remade, had, &mut taken, f, &mut 0)?;
             st.bodies.splice(i..i + 1, bodies);
-            // a wall left thicker than asked (#36479) or running out thin (#42230): never silently
-            for wall in said {
-                append_warning(warning, wall);
+            // a wall left thicker than asked (#36479) or running out thin (#42230), an inside corner left
+            // sharp (#30027): never silently
+            for note in said {
+                append_warning(warning, note);
             }
             Ok(())
         }
@@ -45132,6 +45142,9 @@ fn eval_feature_kind(
                     }
                     let pl = doc.resolve_plane_in(vals, &framed, 0, f.component, Some(&cst))?;
                     if let Some(note) = crate::construct::whole_again_note(&cst, &framed) {
+                        append_warning(warning, note);
+                    }
+                    if let Some(note) = crate::construct::wall_side_note(doc, &cst, f.component, &framed) {
                         append_warning(warning, note);
                     }
                     pl
