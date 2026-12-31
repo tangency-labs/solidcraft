@@ -1462,6 +1462,14 @@ stitch:
    on, `spaces_the_sheet_grows_into` names the wall: the regions on the sheet's thickened side and
    such corner spaces. Where any other space is closed (walls that meet over a hollow), the sheet
    is refused.
+   Where a side of a face's surface is drawn together into a point on the sheet's rim (a cone's
+   apex, a spline net whose last row is one point) and the normal turns round that tip, the offset
+   opens the tip into an arc. The tip has no edge to rule a wall from, so `side_walls_at_tips`
+   rules one from that arc to the tip, on the side the offset moves away to. On the other side the
+   radius of curvature falls to nothing at the tip, so a spline face's offset folds there at every
+   wall and is refused (§4) (`a_spline_face_with_one_side_a_point_thickens`,
+   `a_spline_face_with_one_side_a_point_is_refused_on_its_inner_side`,
+   `solidcore-ops/tests/offset_surface.rs`).
 5. **A solid** goes to `shell_difference`: an inset is the input minus the offset, an outset the
    offset minus the input, by the manifold boolean configured with the input's tolerance and 20°
    (`configure_operands`).
@@ -1941,6 +1949,10 @@ local operation.
   own distance (§5.2) hide the touch, so the second builds, and the first with "Certify geometry"
   off. But then a Form Quadball is refused at 1.0 to 1.5, and with "Certify geometry" off a Form Box
   of 3 x 3 x 3 faces at 2.1 comes out with a wrong volume.
+- Spline faces that share a tip on the sheet's rim and join smoothly along a side (one face with a
+  point side split in two) are refused with `OffsetFailure::TrimPastExtension` on the side their
+  normals part on: the extended offset's trims reach past the pole. One such face alone thickens
+  (§7).
 - A symmetric thicken of an open sheet leaves the skin behind on implicit offsets, as a sheet
   offset does. The app's export writes the certified net of such a face (`certified_offset_net`),
   except one with a `C0` knot not proved smooth, which a later offset can refuse as a crease:

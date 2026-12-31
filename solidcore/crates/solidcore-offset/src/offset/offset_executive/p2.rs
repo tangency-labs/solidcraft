@@ -3188,7 +3188,7 @@ impl OffsetExecutive {
                     }
                 }
                 self.side_walls_to_apexes(kernel, original, &mapped, notifications)?;
-                self.side_walls_at_cone_tips(kernel, original, notifications)?;
+                self.side_walls_at_tips(kernel, original, notifications)?;
             }
 
             // cpp:1613–1703: retain owning-list order and the active face mark.
@@ -3742,22 +3742,26 @@ impl OffsetExecutive {
         Ok(())
     }
 
-    /// Not upstream (solidcraft#36969): the side wall at a cone's tip on a sheet's rim. The
-    /// tip has no edge, but its offset is one: the arc its normals sweep out, which the
-    /// offset face holds as the image of the line closing its UV loop at the pole. The
+    /// Not upstream (solidcraft#36969): the side wall at a tip on a sheet's rim, where one side
+    /// of a face's surface is drawn together into a point: a cone's apex, or a spline surface
+    /// whose last row of control points is one point. The tip has no edge, but where the
+    /// surface's normal turns round it its offset is one: the arc the normals sweep out, which
+    /// the offset face holds as the image of the line closing its UV loop at the pole. The
     /// wall is ruled from that arc to the tip, so it shares the arc with the offset face
     /// and its two straight ends with the side walls of the rim edges beside the tip.
     ///
-    /// Only where the offset moves the cone's apex away from the face; the other way the
-    /// offset folds, and nothing is added. Nor at a tip with no open edge (a whole turn's,
-    /// which is capped with a sphere), nor where the offset face has no such arc.
+    /// Only where the offset moves away from the face at the tip. The other way it folds:
+    /// a cone's offset is a cone there too, so its apex says which way it moved and nothing
+    /// is added; any other face's fold was refused before (`refuse_singular_or_folding_offset`).
+    /// Nor is anything added at a tip with no open edge (a whole turn's, which is capped with
+    /// a sphere), nor where the offset face has no such arc (a tip with one normal).
     ///
     /// # Errors
     ///
-    /// Those of the topology queries, the cones' apexes and a wall that is a defect;
+    /// Those of the topology queries, the surfaces' evaluation and a wall that is a defect;
     /// cancellation.
-    #[allow(clippy::too_many_lines)] // one walk round each cone face, then its walls
-    fn side_walls_at_cone_tips(
+    #[allow(clippy::too_many_lines)] // one walk round each face, then its walls
+    fn side_walls_at_tips(
         &mut self,
         kernel: &mut Kernel,
         original: &Brep,
@@ -3775,19 +3779,28 @@ impl OffsetExecutive {
             let Some(source) = original.faceuse(faceuse)?.face else {
                 continue;
             };
-            let Some((apex, far)) = cone_tip_on_rim(kernel, original, source)? else {
-                continue;
+            let cone = cone_tip_on_rim(kernel, original, source)?;
+            let is_cone = |f: &Brep, id: FaceId| -> Result<bool> {
+                Ok(matches!(
+                    face::surface(f, id)?.map(crate::surface::surface::Surface::kind),
+                    Some(SurfaceKind::Cone(_))
+                ))
             };
+            if cone.is_none() && is_cone(original, source)? {
+                continue;
+            }
             let mut arcs = Vec::new();
             for made in self.faceuse_to_faces.seconds(faceuse) {
                 let offset = self.required_offset_brep()?;
-                let Some(SurfaceKind::Cone(moved)) =
-                    face::surface(offset, made)?.map(crate::surface::surface::Surface::kind)
-                else {
-                    continue;
-                };
-                if (moved.apex(kernel)?.point - apex).dot(far - apex) >= 0.0 {
-                    continue;
+                if let Some((apex, far)) = cone {
+                    let Some(SurfaceKind::Cone(moved)) =
+                        face::surface(offset, made)?.map(crate::surface::surface::Surface::kind)
+                    else {
+                        continue;
+                    };
+                    if (moved.apex(kernel)?.point - apex).dot(far - apex) >= 0.0 {
+                        continue;
+                    }
                 }
                 for e in crate::topology::face::p4::edges(offset, made, None, false, None)? {
                     if !eu::edge_is_lamina(offset, e)? {
@@ -3804,23 +3817,27 @@ impl OffsetExecutive {
                             .point;
                             Ok(Point2::new(uv.x, uv.y))
                         };
-                        if face::uv_line_at_pole(
-                            kernel,
-                            original,
-                            source,
-                            end(0.0)?,
-                            end(1.0)?,
-                            tol,
-                        ) {
-                            if let Some(curve) = edge::curve(offset, e)? {
-                                arcs.push((curve.clone(), edge::interval(offset, e)?));
-                            }
+                        let (from, to) = (end(0.0)?, end(1.0)?);
+                        let Some(surface) = face::surface(original, source)? else {
                             break;
+                        };
+                        // (the ends first: the proof builds the curve between them)
+                        let pole = surface.evaluate_point(kernel, from)?;
+                        if surface.evaluate_point(kernel, to)?.distance(pole) > tol
+                            || !face::uv_line_at_pole(kernel, original, source, from, to, tol)
+                        {
+                            continue;
                         }
+                        if let Some(tip) = rim_vertex_at(original, source, pole, tol)? {
+                            if let Some(curve) = edge::curve(offset, e)? {
+                                arcs.push((curve.clone(), edge::interval(offset, e)?, tip));
+                            }
+                        }
+                        break;
                     }
                 }
             }
-            for (curve, interval) in arcs {
+            for (curve, interval, tip) in arcs {
                 // As for the rim walls, only a defect is passed on: without this wall the
                 // arc stays open, and a caller that needs a closed solid refuses the result.
                 let mut stores = NotificationStores {
@@ -3832,7 +3849,7 @@ impl OffsetExecutive {
                     kernel,
                     &curve,
                     interval,
-                    apex,
+                    tip,
                     Some(&mut NotifyState::from_kernel_stores(&mut stores)),
                 ))?;
             }
@@ -6038,6 +6055,38 @@ pub fn cone_tip_on_rim(
         }
     }
     Ok(tip)
+}
+
+/// Not upstream: where `face` has a vertex within `tol` of `point` on the rim of the sheet
+/// `brep` (an open edge ends there), that vertex's point.
+///
+/// # Errors
+///
+/// Those of the topology queries.
+fn rim_vertex_at(
+    brep: &Brep,
+    face: FaceId,
+    point: crate::math::Point3,
+    tol: f64,
+) -> Result<Option<crate::math::Point3>> {
+    use crate::topology::{edge, vertex};
+    for e in crate::topology::face::p4::edges(brep, face, None, false, None)? {
+        for v in [edge::start_vertex(brep, e)?, edge::end_vertex(brep, e)?]
+            .into_iter()
+            .flatten()
+        {
+            let at = brep.vertex(v)?.point;
+            if at.distance(point) > tol {
+                continue;
+            }
+            for beside in vertex::edges(brep, v, None)? {
+                if eu::edge_is_lamina(brep, beside)? {
+                    return Ok(Some(at));
+                }
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// (not upstream) [`api_offset_brep_full`] with notification identities of its own:
