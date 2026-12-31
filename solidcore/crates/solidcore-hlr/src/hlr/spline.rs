@@ -216,4 +216,8 @@ impl NurbsSurface {
     pub(crate) fn eval(&self, u: f64, v: f64) -> Option<Vec3> {
         self.eval.point([u, v])
     }
+    /// The derivatives along u and v at `(u, v)`.
+    pub(crate) fn partials(&self, u: f64, v: f64) -> Option<(Vec3, Vec3)> {
+        self.eval.derivs(u, v).map(|(_, su, sv)| (su, sv))
+    }
 }
