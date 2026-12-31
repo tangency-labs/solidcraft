@@ -3250,3 +3250,19 @@ fn whole_spline_requires_all_sides_to_be_accounted_for() {
     assert!(asm.whole_spline(&surface(false, true, true), &[]).is_ok());
     assert_eq!((asm.edges.len(), asm.vertices.len()), (1, 2));
 }
+
+/// A wall is swept by its own coordinates' rounding (#8721): one row 0.001 mm off the other's
+/// vector is no swept wall, at the origin or 1e12 mm out along another axis, and a true one far out
+/// stays one.
+#[test]
+fn a_coordinate_far_out_along_one_axis_does_not_make_a_wall_swept() {
+    let wall = |x: f64, slant: f64| BSurface::RationalSpline {
+        u_knots: vec![0.0, 0.0, 1.0, 1.0],
+        v_knots: vec![0.0, 0.0, 1.0, 1.0],
+        homogeneous: vec![vec![[x, 0.0, 0.0, 1.0], [x, 0.0, 1.0, 1.0]], vec![[x + 1.0, 0.0, 0.0, 1.0], [x + 1.0, slant, 1.0, 1.0]]],
+    };
+    for x in [0.0, 1e12] {
+        assert!(is_swept_wall(&wall(x, 0.0)), "{x}");
+        assert!(!is_swept_wall(&wall(x, 1e-3)), "{x}");
+    }
+}

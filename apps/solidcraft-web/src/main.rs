@@ -238,9 +238,42 @@ fn suppress_recovery_after_leave(prefs: &solidcraft_ui_egui::prefs::Prefs) -> bo
 /// at once: a page closed soon after Save must not offer to recover it. Only a removal that failed
 /// waits, from when it was tried.
 #[cfg(any(target_arch = "wasm32", test))]
-fn autosave_wait(every: f64, now: f64, written_at: f64, removal_failed_at: Option<f64>, remove: bool) -> f64 {
-    let last = if remove { removal_failed_at } else { Some(written_at) };
+fn autosave_wait(took: Option<f64>, now: f64, written_at: f64, removal_failed_at: Option<f64>, remove: bool) -> f64 {
+    let (last, every) = if remove { (removal_failed_at, AUTOSAVE_S) } else { (Some(written_at), autosave_every(took)) };
     last.map_or(0.0, |at| every - (now - at))
+}
+
+/// Seconds until work that waits is written, `spacing` ([`autosave_wait`]) being left since the
+/// last write that took `took`. While the page is being hidden (`hidden`) there may be no later
+/// moment, so only a store that just refused a write is left alone until its next try.
+#[cfg(any(target_arch = "wasm32", test))]
+fn autosave_writes_in(took: Option<f64>, spacing: f64, settles_in: f64, hidden: bool) -> f64 {
+    match (hidden, took) {
+        (false, _) => spacing.max(settles_in),
+        (true, None) => spacing,
+        (true, Some(_)) => 0.0,
+    }
+}
+
+/// The most seconds between autosaves of work that keeps changing.
+#[cfg(any(target_arch = "wasm32", test))]
+const AUTOSAVE_S: f64 = 30.0;
+
+/// Seconds to leave between autosaves when making the last one held the page up for `took`
+/// seconds. A small design follows each change closely, so little is lost when the tab closes
+/// (#9621); a large one is written at most a fiftieth of the time, and at least every
+/// [`AUTOSAVE_S`]. `None`: the last one failed, so a full or denied store isn't tried on every change.
+#[cfg(any(target_arch = "wasm32", test))]
+fn autosave_every(took: Option<f64>) -> f64 {
+    took.filter(|t| t.is_finite()).map_or(AUTOSAVE_S, |t| (t * 50.0).clamp(keep::QUIET_MS / 1000.0, AUTOSAVE_S))
+}
+
+/// Seconds until work last changed at `last_change` has been still long enough to autosave, or
+/// has waited long enough since `first_change`, the first change the autosave lacks. Writing at
+/// the first change itself kept a design as it was before anything was drawn in it (#9621).
+#[cfg(any(target_arch = "wasm32", test))]
+fn autosave_settles_in(now: f64, first_change: f64, last_change: f64) -> f64 {
+    (last_change + keep::QUIET_MS / 1000.0).min(first_change + keep::MAX_WAIT_MS / 1000.0) - now
 }
 
 /// Whether the autosave this `meta` describes was written by a page other than `page`: tabs share
@@ -466,9 +499,6 @@ mod web {
         }
     }
 
-    /// Seconds between autosaves of unsaved work.
-    const AUTOSAVE_S: f64 = 30.0;
-
     thread_local! {
         /// An open design has unsaved changes: leaving the page asks first.
         static UNSAVED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -521,10 +551,10 @@ mod web {
         on_hide.forget();
     }
 
-    /// With "keep unsaved work in this browser" on, the page brings every unsaved design's copy up
-    /// to date when it is hidden or goes (`pagehide`, `visibilitychange`): the browser may not
-    /// wait for that write, so the copies are written shortly after each change as well
-    /// (`Shell::keep_tick`, #10220). With "Reopen a design's views next time it opens" on, the
+    /// The page brings the autosave, or with "keep unsaved work in this browser" on every unsaved
+    /// design's copy, up to date when it is hidden or goes (`pagehide`, `visibilitychange`): the
+    /// browser may not wait for that write, so they are written shortly after each change as well
+    /// (`Shell::autosave_tick`, #9621; `Shell::keep_tick`, #10220). With "Reopen a design's views next time it opens" on, the
     /// open designs' views are remembered then too: a page closed or reloaded never quits the app,
     /// which is where the desktop app remembers them (#23271).
     fn keep_when_hidden(window: &web_sys::Window, runner: &eframe::WebRunner) {
@@ -532,12 +562,16 @@ mod web {
             let runner = runner.clone();
             move || {
                 if let Some(mut shell) = runner.app_mut::<Shell>() {
-                    shell.keep_tick(None, true);
+                    shell.all_kept = shell.keep_tick(None, true);
+                    shell.autosave_tick(None);
                     solidcraft_ui_egui::documents::remember_all_views(&mut shell.app);
                     shell.store_view_memory();
                 }
             }
         };
+        if let Some(shell) = runner.app_mut::<Shell>() {
+            *shell.files.autosave_again.borrow_mut() = Some(Rc::new(keep_now.clone()));
+        }
         let on_hide = {
             let keep_now = keep_now.clone();
             wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::Event)>::new(move |_: web_sys::Event| keep_now())
@@ -569,10 +603,22 @@ mod web {
         first_unwritten: Option<f64>,
     }
 
+    /// Seconds since the page started, by a clock that never goes back.
+    fn page_seconds() -> f64 {
+        web_sys::window().and_then(|w| w.performance()).map_or(0.0, |p| p.now() / 1000.0)
+    }
+
     type AutosaveRevision = (u64, files::KeptRevision, Option<String>);
 
     fn autosave_revision(session: &Session) -> AutosaveRevision {
         (session.uid, (session.revision, solidcraft_engine::recovery::form_revision(session)), session.path.clone())
+    }
+
+    /// Unsaved work the autosave doesn't hold yet (times in seconds).
+    struct Unwritten {
+        revision: AutosaveRevision,
+        first_change: f64,
+        last_change: f64,
     }
 
     struct PendingAutosave {
@@ -645,6 +691,10 @@ mod web {
         files: Rc<Files>,
         /// When the autosave was last written, or tried (seconds).
         autosaved_at: f64,
+        /// How long making the last autosave held the page up (seconds; `None`: it failed).
+        autosave_took: Option<f64>,
+        /// The change the autosave waits to write.
+        autosave_unwritten: Option<Unwritten>,
         /// When taking the autosave away was tried, if the last try failed (seconds).
         autosave_removal_failed_at: Option<f64>,
         autosaved: Option<AutosaveRevision>,
@@ -954,7 +1004,7 @@ mod web {
                 files::let_go_of_passing(&self.files);
             }
             self.all_kept = self.keep_tick(Some(ctx), false);
-            self.autosave_tick(ctx);
+            self.autosave_tick(Some(ctx));
             self.rename_tick();
         }
 
@@ -999,15 +1049,21 @@ mod web {
             }
         }
 
-        fn autosave_tick(&mut self, ctx: &egui::Context) {
-            if !self.files.ready.get() {
+        /// Keep the autosave current: written once the design has been still a moment
+        /// ([`crate::autosave_settles_in`]), or at once without `ctx` (the page is being hidden).
+        fn autosave_tick(&mut self, ctx: Option<&egui::Context>) {
+            if !self.launch.persists() || !self.files.ready.get() {
                 return;
             }
-            let now = ctx.input(|i| i.time);
+            let now = page_seconds();
             if let Some(pending) = &mut self.autosave_pending {
                 let result = match pending.done.try_recv() {
                     Ok(result) => result,
-                    Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        // A hidden page runs no frames that would write what changed meanwhile.
+                        self.files.autosave_stale.set(ctx.is_none());
+                        return;
+                    }
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => false,
                 };
                 if pending.revision.is_none() {
@@ -1019,28 +1075,47 @@ mod web {
                     self.autosave_discard = false;
                 } else {
                     self.autosaved = None;
+                    if let Some(revision) = pending.revision.take() {
+                        self.autosave_took = None;
+                        // It still waits, also when the user has gone to another design meanwhile.
+                        let at = pending.started;
+                        self.autosave_unwritten = Some(Unwritten { revision, first_change: at, last_change: at });
+                    }
                 }
                 self.autosave_pending = None;
             }
             if self.files.recovery.borrow().is_some() {
                 return;
             }
-            // A clean active tab leaves the previous owner's dirty design recoverable.
-            let owner =
-                self.autosaved.as_ref().filter(|_| !self.app.session.is_dirty()).and_then(|(uid, _, _)| {
-                    solidcraft_ui_egui::documents::open_sessions(&self.app).into_iter().find(|s| s.uid == *uid && s.is_dirty())
-                });
+            // A clean active tab leaves the design worked on before it recoverable: the one whose
+            // change still waits to be written, else the one the autosave holds.
+            let owner = [self.autosave_unwritten.as_ref().map(|u| &u.revision), self.autosaved.as_ref()]
+                .into_iter()
+                .flatten()
+                .filter(|_| !self.app.session.is_dirty())
+                .find_map(|(uid, _, _)| solidcraft_ui_egui::documents::open_sessions(&self.app).into_iter().find(|s| s.uid == *uid && s.is_dirty()));
             let session = owner.unwrap_or(&self.app.session);
             let per_design = self.app.preferences.keep_unsaved_in_browser;
             let desired = (!per_design && !self.autosave_discard && session.is_dirty()).then(|| autosave_revision(session));
             // Wait until the per-design copy is current before giving up the single archive.
             let remove = self.autosave_discard || (self.autosave_exists && desired.is_none() && (!per_design || self.all_kept));
-            if !remove && (desired.is_none() || self.autosaved == desired) {
+            let unwritten = desired.clone().filter(|_| self.autosaved != desired);
+            if !remove && unwritten.is_none() {
+                self.autosave_unwritten = None;
                 return;
             }
-            let wait = crate::autosave_wait(AUTOSAVE_S, now, self.autosaved_at, self.autosave_removal_failed_at, remove);
+            let mut wait = crate::autosave_wait(self.autosave_took, now, self.autosaved_at, self.autosave_removal_failed_at, remove);
+            if let Some(revision) = unwritten.filter(|_| !remove) {
+                let first_change = self.autosave_unwritten.as_ref().map_or(now, |u| u.first_change);
+                let last_change = self.autosave_unwritten.as_ref().filter(|u| u.revision == revision).map_or(now, |u| u.last_change);
+                self.autosave_unwritten = Some(Unwritten { revision, first_change, last_change });
+                let settles_in = crate::autosave_settles_in(now, first_change, last_change);
+                wait = crate::autosave_writes_in(self.autosave_took, wait, settles_in, ctx.is_none());
+            }
             if wait > 0.0 {
-                ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
+                if let Some(ctx) = ctx {
+                    ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
+                }
             } else {
                 let (finished, done) = std::sync::mpsc::channel();
                 files::autosave(&self.files, desired.as_ref().map(|_| session), finished);
@@ -1048,9 +1123,13 @@ mod web {
                 if desired.is_some() {
                     self.autosave_exists = true;
                     self.autosaved_at = now;
+                    self.autosave_took = Some(page_seconds() - now);
+                    self.autosave_unwritten = None;
                 }
                 self.autosave_pending = Some(PendingAutosave { revision: desired, started: now, done });
-                ctx.request_repaint();
+                if let Some(ctx) = ctx {
+                    ctx.request_repaint();
+                }
             }
         }
 
@@ -1098,7 +1177,7 @@ mod web {
                         continue;
                     }
                     if now || keep::due(time, first, t.last_change) {
-                        match solidcraft_engine::recovery::capture_bytes(s) {
+                        match files::recovery_copy(files, s) {
                             Ok(bytes) => {
                                 let entry = keep::Entry {
                                     id,
@@ -2088,7 +2167,7 @@ mod web {
                         let (sender, receiver) = std::sync::mpsc::channel();
                         let form_check_worker = Rc::new(crate::form_check_worker::FormCheckWorker::default());
                         let ahead_worker = Rc::new(crate::ahead_worker::AheadWorker::new(&cc.egui_ctx));
-                        let mut app = SolveApp::new(Session::default(), services)
+                        let mut app = SolveApp::new(Session::new_design("Untitled"), services)
                             .with_control(receiver)
                             .with_browser_form_check(form_check_worker.clone())
                             .with_browser_ahead(ahead_worker.clone());
@@ -2158,6 +2237,8 @@ mod web {
                             ahead_worker,
                             files,
                             autosaved_at: f64::NEG_INFINITY,
+                            autosave_took: Some(0.0),
+                            autosave_unwritten: None,
                             autosave_removal_failed_at: None,
                             autosaved: None,
                             autosave_pending: None,
@@ -2544,13 +2625,66 @@ mod tests {
     #[test]
     fn a_saved_designs_autosave_is_removed_without_waiting() {
         let (written, failed) = (100.0, Some(110.0));
-        assert_eq!(autosave_wait(30.0, 104.0, written, None, true), 0.0, "soon after a write");
-        assert_eq!(autosave_wait(30.0, 114.0, written, failed, true), 26.0, "a removal that failed");
-        assert!(autosave_wait(30.0, 141.0, written, failed, true) <= 0.0);
+        // A failed removal is tried again after 30 s however quick the writes are.
+        for took in [None, Some(0.0), Some(1.0)] {
+            assert_eq!(autosave_wait(took, 104.0, written, None, true), 0.0, "soon after a write");
+            assert_eq!(autosave_wait(took, 114.0, written, failed, true), 26.0, "a removal that failed");
+            assert!(autosave_wait(took, 141.0, written, failed, true) <= 0.0);
+        }
         // The next write is due by the last one, also when the archive went meanwhile.
-        assert_eq!(autosave_wait(30.0, 129.5, written, None, false), 0.5);
-        assert_eq!(autosave_wait(30.0, 129.5, written, failed, false), 0.5);
-        assert!(autosave_wait(30.0, 0.0, f64::NEG_INFINITY, None, false) <= 0.0, "nothing written yet");
+        assert_eq!(autosave_wait(Some(1.0), 129.5, written, None, false), 0.5);
+        assert_eq!(autosave_wait(Some(1.0), 129.5, written, failed, false), 0.5);
+        assert!(autosave_wait(Some(0.0), 0.0, f64::NEG_INFINITY, None, false) <= 0.0, "nothing written yet");
+    }
+
+    /// Hiding the page writes at once what waits only for the design to be still or for the last
+    /// write's cost; a store that refused the last write keeps its 30 s.
+    #[test]
+    fn a_hidden_page_writes_at_once_except_after_a_refused_write() {
+        let wait = |took, hidden| autosave_writes_in(took, autosave_wait(took, 101.0, 100.0, None, false), 0.7, hidden);
+        assert_eq!((wait(Some(0.0), false), wait(Some(1.0), false)), (0.7, 29.0));
+        assert_eq!((wait(Some(0.0), true), wait(Some(1.0), true)), (0.0, 0.0));
+        assert_eq!((wait(None, false), wait(None, true)), (29.0, 29.0));
+    }
+
+    /// A quick sketch came back empty (#9621): the autosave was written at the design's first
+    /// change and not again for 30 s. Follow edits second by second and see what a tab closed
+    /// at the end would leave.
+    #[test]
+    fn quick_work_is_in_the_autosave_soon_after_it_is_done() {
+        // The last change the autosave holds at `end`, with changes at `changes`; writing takes `took`.
+        let held = |changes: &[f64], end: f64, took: f64| {
+            let (mut held, mut written_at, mut first, mut writes) = (None, f64::NEG_INFINITY, None, 0);
+            for tick in 0..=(end * 100.0) as u32 {
+                let now = f64::from(tick) / 100.0;
+                let Some(last) = changes.iter().copied().rfind(|c| *c <= now).filter(|c| held != Some(*c)) else { continue };
+                let first_change = *first.get_or_insert(now);
+                let spacing = autosave_wait(Some(took), now, written_at, None, false);
+                if autosave_writes_in(Some(took), spacing, autosave_settles_in(now, first_change, last), false) <= 0.0 {
+                    (held, written_at, first, writes) = (Some(last), now, None, writes + 1);
+                }
+            }
+            (held, writes)
+        };
+        // New sketch, a rectangle, a dimension, an extrude; the tab closes two seconds later.
+        assert_eq!(held(&[1.0, 4.0, 9.0, 14.0], 16.0, 0.005), (Some(14.0), 4));
+        // Changing all the time: still written every few seconds.
+        let busy: Vec<f64> = (0..200).map(|i| f64::from(i) * 0.1).collect();
+        let (last, writes) = held(&busy, 20.0, 0.005);
+        assert!(last.is_some_and(|l| l > 15.0) && writes <= 6, "{last:?}, {writes} writes");
+        // A design that takes a second to write is written no more often than before.
+        assert_eq!(held(&[1.0, 4.0, 9.0, 14.0], 16.0, 1.0), (Some(1.0), 1));
+        assert_eq!(held(&[1.0, 4.0, 9.0, 14.0], 33.0, 1.0), (Some(14.0), 2));
+    }
+
+    #[test]
+    fn autosaves_are_spaced_by_what_one_costs_and_after_a_failure() {
+        assert_eq!(autosave_every(Some(0.0)), keep::QUIET_MS / 1000.0);
+        assert_eq!(autosave_every(Some(0.2)), 10.0);
+        assert_eq!(autosave_every(Some(5.0)), AUTOSAVE_S);
+        for failed in [None, Some(f64::NAN), Some(f64::INFINITY)] {
+            assert_eq!(autosave_every(failed), AUTOSAVE_S, "{failed:?}");
+        }
     }
 
     #[test]
