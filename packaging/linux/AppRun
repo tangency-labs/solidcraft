@@ -69,8 +69,9 @@ install_cli() {
 # kept, so an edited line stays as it is and only a new path is put in. A line without $2 is
 # written anew: it is an earlier release's, or could no longer open a file or a link. So is a
 # line without this AppImage in quotes in which the old path can't be told: only one whose single
-# quoted word is a path, with no other word that starts with a slash, is changed. Uses $appimage
-# from integrate.
+# quoted word is a path, with no other word that starts with a slash, is changed. Nor may an
+# option or the program's own name come before it: the path is then that option's or a file's.
+# Uses $appimage from integrate.
 exec_value() {
   was="$(sed -n '/^Exec=/{s///p;q;}' "$1" 2>/dev/null)"
   case "$was" in
@@ -85,8 +86,13 @@ exec_value() {
           ;;
         *\"*\"*\"* | /* | *" /"*) ;;
         \"/*\"* | *" \"/"*\"*)
-          printf '%s"%s"%s' "$before" "$appimage" "$after"
-          return 0
+          case "$before" in
+            *" -"* | "solidcraft "* | *" solidcraft "*) ;;
+            *)
+              printf '%s"%s"%s' "$before" "$appimage" "$after"
+              return 0
+              ;;
+          esac
           ;;
       esac
       ;;

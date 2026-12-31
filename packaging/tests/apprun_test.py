@@ -220,6 +220,10 @@ class AppRunCli(unittest.TestCase):
             'Exec=env A="/b" /old/S.AppImage %F\n',
             'Exec=/old/S.AppImage --theme-file "/home/me/t.json" %F\n',
             f'Exec="/usr/bin/firejail" {self.image} %F\n',
+            'Exec=solidcraft --theme-file "/home/me/t.json" --new-instance %F\n',
+            'Exec=env A=b solidcraft --theme-file "/home/me/t.json" %F\n',
+            'Exec=solidcraft "/home/me/part.sc" %F\n',
+            'Exec=env A=b solidcraft "/home/me/part.sc" %F\n',
             "Exec=\n",
         )
         for line in lines:
