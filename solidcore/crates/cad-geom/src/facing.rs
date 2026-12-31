@@ -271,6 +271,15 @@ pub fn normals_agree(a: Vec3, b: Vec3, least_cos: f64) -> bool {
     a.dot(b) >= least_cos
 }
 
+/// Whether a path turns a corner where one piece of it ends and the next begins: their tangents
+/// there, `a` and `b` (of any length, both the way the path runs), are at least `angle` radians
+/// apart. `false` where a tangent has no length or is not finite.
+#[must_use]
+pub fn turns_a_corner(a: Vec3, b: Vec3, angle: f64) -> bool {
+    let cosine = crate::affine::direction_cosine([a.x, a.y, a.z], [b.x, b.y, b.z]);
+    cosine.is_some_and(|c| c <= crate::det::cos(angle))
+}
+
 /// Whether two directions point against each other, more than a right angle apart.
 #[must_use]
 pub fn opposed(a: Vec3, b: Vec3) -> bool {
@@ -502,6 +511,20 @@ mod tests {
         assert!(same_way_round(v(0.0, 0.0, 1.0), v(0.1, 0.0, 0.0), gap));
         assert!(!same_way_round(v(0.0, 0.0, -1.0), v(0.1, 0.0, 0.0), gap));
         assert!(!same_way_round(v(1.0, 1.0, 1.0), v(1.0, 1.0, 1.0), gap));
+    }
+
+    #[test]
+    fn a_path_turns_a_corner_from_the_angle_on() {
+        let x = v(3.0, 0.0, 0.0);
+        // Straight on, whatever the lengths, and 1e-4 rad off it: no corner.
+        assert!(!turns_a_corner(x, v(0.5, 0.0, 0.0), 1e-3));
+        assert!(!turns_a_corner(x, v(1.0, 1e-4, 0.0), 1e-3));
+        // 1e-2 rad off, square to it, and straight back: a corner.
+        assert!(turns_a_corner(x, v(1.0, 1e-2, 0.0), 1e-3));
+        assert!(turns_a_corner(x, v(0.0, 0.0, 2.0), 1e-3));
+        assert!(turns_a_corner(x, v(-1.0, 0.0, 0.0), 1e-3));
+        // No tangent, no corner.
+        assert!(!turns_a_corner(x, v(0.0, 0.0, 0.0), 1e-3));
     }
 
     #[test]

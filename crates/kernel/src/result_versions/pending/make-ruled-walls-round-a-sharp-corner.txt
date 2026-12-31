@@ -1,0 +1,1 @@
+make: Ruled Surface: strips off the walls of a part keep to the walls round a corner where the next wall's normal is farther off than the flat top's (#45482)
