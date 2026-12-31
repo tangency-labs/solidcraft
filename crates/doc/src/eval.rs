@@ -2035,9 +2035,11 @@ fn tapered_note(tapers: &[Option<kernel::Taper>]) -> Option<String> {
 /// ([`law_in_one_blend`]). A blend that ends on another pick's edge, a rim's at the notch cut
 /// through it, can fail at the corner where a blend of both joins the two rounds, as a constant
 /// fillet does. One blend is tried too where one at a time built, but left the rest of a pick's
-/// chain sharp with a warning, and is taken where it builds: it leaves nothing out. When neither
-/// builds, the failure is the first one's, with its own code. Work that was stopped
-/// ([`surface::stopped`]) and a kernel panic, in either, are passed on as they are.
+/// chain sharp with a warning, and is taken where it builds: it leaves nothing out. Where picks
+/// join end to end and neither builds, each pick takes the whole law, all in one blend, as
+/// before such picks were one run, last, with a warning that says so. When none builds, the
+/// failure is the first one's, with its own code. Work that was stopped ([`surface::stopped`])
+/// and a kernel panic, in any, are passed on as they are.
 fn law_by_law(
     input: Traced,
     edges: &[Vec3],
@@ -2067,6 +2069,26 @@ fn law_by_law(
         Err(e) if passed_on(&e) => return Err(e),
         Ok(None) | Err(_) => {}
     }
+    // Last, where picks join end to end: each with the whole law, in one blend.
+    let run_at = kernel::joined_runs(&input.body, &law_units(&input.body, edges, tangent_chain)?)
+        .ok()
+        .and_then(|groups| groups.into_iter().find_map(|(_, run)| run.first().copied()));
+    if let Some(p) = run_at {
+        match law_of_each_in_one_blend(&input.body, edges, start, law, tangent_chain) {
+            Ok(Some(made)) => {
+                append_warning(
+                    warning,
+                    format!(
+                        "the radius could not run once along the picked edges joined end to end at ({:.3}, {:.3}, {:.3}), so each pick takes it, all in one blend",
+                        p.x, p.y, p.z
+                    ),
+                );
+                return Ok((made, input));
+            }
+            Err(e) if passed_on(&e) => return Err(e),
+            Ok(None) | Err(_) => {}
+        }
+    }
     if code.is_none() {
         kernel::failure::clear();
     }
@@ -2082,9 +2104,30 @@ fn law_by_law(
 /// each pick's open tangent chain with `tangent_chain`, or along the picked edge. `None` where
 /// the picks are all of one chain or one run.
 fn law_in_one_blend(body: &Body, edges: &[Vec3], start: Vec3, law: &kernel::RadiusSpline, tangent_chain: bool) -> Result<Option<Body>> {
+    let groups = kernel::joined_runs(body, &law_units(body, edges, tangent_chain)?)?;
+    law_in_one_blend_of(body, edges, start, law, tangent_chain, groups)
+}
+
+/// [`law_in_one_blend`] with each pick on its own, picks joined end to end too: each takes the
+/// whole `law` along its open tangent chain with `tangent_chain`, or along the picked edge, as
+/// before such picks were one run.
+fn law_of_each_in_one_blend(body: &Body, edges: &[Vec3], start: Vec3, law: &kernel::RadiusSpline, tangent_chain: bool) -> Result<Option<Body>> {
+    let groups = (0..edges.len()).map(|i| (vec![i], Vec::new())).collect();
+    law_in_one_blend_of(body, edges, start, law, tangent_chain, groups)
+}
+
+/// The round of [`law_in_one_blend`] of `groups`, as [`kernel::joined_runs`] gives them.
+fn law_in_one_blend_of(
+    body: &Body,
+    edges: &[Vec3],
+    start: Vec3,
+    law: &kernel::RadiusSpline,
+    tangent_chain: bool,
+    groups: Vec<(Vec<usize>, Vec<Vec3>)>,
+) -> Result<Option<Body>> {
     let mut chains = Vec::with_capacity(edges.len());
     let mut taken: Vec<usize> = Vec::new();
-    for (members, run) in kernel::joined_runs(body, &law_units(body, edges, tangent_chain)?)? {
+    for (members, run) in groups {
         if !run.is_empty() {
             chains.push(run);
             continue;

@@ -11414,6 +11414,46 @@ fn a_variable_fillet_of_a_pocket_floor_runs_one_law_whatever_the_pick_order() {
     }
 }
 
+/// #44398: the six top edges of an L plate 200 deep (its outline (0, 0), (460.7, 0), (460.7, 296),
+/// (120, 296), (120, 436), (0, 436)) with a variable fillet: 20 at (120, 436, 0), 28 at 0.3 and 26
+/// at the end. At this size and at 1/100 of it the kernel refuses the radius run once round the
+/// loop, at the inside corner (120, 296, 0), and each edge in turn too: each edge then takes the
+/// whole law, all in one blend, as before picks joined end to end were one run, and the warning
+/// says so. At 1/10 of the size the law runs once round, with no warning. The radius stays
+/// between 20 and 28, so each part lies between the constant rounds of those two (a larger round
+/// takes more off each convex edge), and the part at 1/100 of the size is the large one scaled
+/// by 1/100 in each direction, 1e-6 of its volume.
+#[test]
+fn a_variable_fillet_round_an_l_plates_top_builds_at_each_size() {
+    let part = |k: f64, mut fillet: Value| {
+        let outline = [(0.0, 0.0), (460.7, 0.0), (460.7, 296.0), (120.0, 296.0), (120.0, 436.0), (0.0, 436.0)];
+        let points: Vec<[f64; 2]> = outline.iter().chain(outline.first()).map(|&(x, y)| [x * k, y * k]).collect();
+        let middles: Vec<[f64; 3]> = points.iter().zip(points.iter().skip(1)).map(|(a, b)| [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, 0.0]).collect();
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.line", json!({ "points": points }));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 200.0 * k, "direction": "negative", "operation": "new", "body_name": "P"}));
+        fillet["edges"] = json!(middles);
+        let out = run(&mut s, "solid.fillet", fillet);
+        let warning = out["feature"].as_u64().and_then(|id| s.model.result(id)).and_then(|r| r.warning.clone());
+        (run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap(), warning)
+    };
+    let mut volumes = Vec::new();
+    for k in [1.0, 0.1, 0.01] {
+        let law =
+            json!({"type": "variable", "radius": 20.0 * k, "radius2": 26.0 * k, "mid": [[0.3, 28.0 * k]], "start": [120.0 * k, 436.0 * k, 0.0]});
+        let (v, warning) = part(k, law);
+        let (least, _) = part(k, json!({"radius": 28.0 * k}));
+        let (most, _) = part(k, json!({"radius": 20.0 * k}));
+        assert!(least < v && v < most, "{k}: {v} not between {least} and {most}");
+        let each = warning.as_deref().is_some_and(|w| w.contains("so each pick takes it, all in one blend"));
+        assert_eq!(each, k != 0.1, "{k}: {warning:?}");
+        volumes.push(v);
+    }
+    assert!(rel(volumes[2] * 1e6, volumes[0]) < 1e-9, "{volumes:?}");
+}
+
 /// The volume of the cone frustum 25 to 15 in radius and 30 high whose top rim has a variable fillet
 /// of 1 mm at the rim's start, 2 mm halfway round and 1 mm back at the start, the radius straight
 /// between them. The frustum has pi 30 (25^2 + 25 15 + 15^2) / 3 = 12250 pi. Its wall leaves the top
