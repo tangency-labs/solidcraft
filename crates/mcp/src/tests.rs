@@ -11973,6 +11973,48 @@ fn conjure_auto_rollback_and_silent_noop_warning() {
     assert!(miss_body["conjure_warning"].as_str().is_some_and(|w| w.contains("No body geometry changed")), "{miss_body}");
 }
 
+/// Outside Conjure mode the options work when they are given, and nothing else is added to the
+/// reply (#45283).
+#[test]
+fn set_parameter_undo_and_redo_keep_to_their_options_in_every_mode() {
+    let has_gpu = renders();
+    let mut s = server();
+    let _ = call(&mut s, 1, "tools/list", json!({}));
+    tool(&mut s, "call_command", json!({"id": "parameters.add", "params": {"name": "hdepth", "expression": "8 mm"}}));
+    tool(&mut s, "call_command", json!({"id": "solid.box", "params": {"length": 40, "width": 30, "height": 10}}));
+    tool(&mut s, "call_command", json!({"id": "solid.hole", "params": {"position": [20, 15, 10], "diameter": 6, "depth": "hdepth"}}));
+    let volume = |s: &mut Server| tool(s, "measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    let good = volume(&mut s);
+
+    let r = raw_tool(&mut s, "set_parameter", json!({"name": "hdepth", "value": "0 mm", "auto_rollback": true}));
+    assert_eq!(r["result"]["isError"], true, "{r}");
+    let body: Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body["rolled_back"], true, "{body}");
+    assert!((volume(&mut s) - good).abs() < 1e-3);
+    assert!(!has_image_block(&r), "no picture was asked for");
+
+    // Asked for, a picture comes with it; a change that works stays, and has no `delta`.
+    for (name, args) in [
+        ("set_parameter", json!({"name": "hdepth", "value": "7 mm", "auto_rollback": true, "screenshot": true})),
+        ("undo", json!({"screenshot": true})),
+        ("redo", json!({"screenshot": true})),
+    ] {
+        let r = raw_tool(&mut s, name, args);
+        assert_ne!(r["result"]["isError"], true, "{name}: {r}");
+        assert_eq!(has_image_block(&r), has_gpu, "{name}");
+        let body: Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(body.get("delta").is_none(), "{name}: {body}");
+    }
+    assert!(volume(&mut s) > good, "a shallower hole");
+
+    // Without the options the change stays, broken as it is, and the reply says so.
+    let r = raw_tool(&mut s, "set_parameter", json!({"name": "hdepth", "value": "0 mm"}));
+    assert_ne!(r["result"]["isError"], true, "{r}");
+    let body: Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body["errors"][0]["feature"], "Hole1", "{body}");
+    assert!(body.get("delta").is_none() && !has_image_block(&r), "{body}");
+}
+
 #[test]
 fn conjure_capture_views_cross_section_and_checkpoints() {
     let has_gpu = renders();

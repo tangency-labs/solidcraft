@@ -1728,10 +1728,10 @@ fn call_tool_inner(b: &mut dyn Backend, name: &str, args: &Value, a: &Map<String
         "execute" => return execute(b, a, opts, ctx),
         "find_commands" => crate::find::find_commands(&solidcraft_engine::command_specs(), a),
         "call_command" => return call_command(b, a, opts, ctx),
-        "undo" if opts.conjure => return conjure_simple_mutation(b, "undo", "edit.undo", a, opts),
-        "redo" if opts.conjure => return conjure_simple_mutation(b, "redo", "edit.redo", a, opts),
-        "open" if opts.conjure => return conjure_open(b, a, opts),
-        "set_parameter" if opts.conjure => return conjure_set_parameter(b, a, opts),
+        "undo" => return simple_mutation(b, "undo", "edit.undo", a, opts),
+        "redo" => return simple_mutation(b, "redo", "edit.redo", a, opts),
+        "open" => return open_file(b, a, opts),
+        "set_parameter" => return set_parameter(b, a, opts),
         "inspect_design" if opts.compact => inspect_design_compact(b, a),
         _ => dispatch(b, name, a),
     };
@@ -1741,19 +1741,21 @@ fn call_tool_inner(b: &mut dyn Backend, name: &str, args: &Value, a: &Map<String
     }
 }
 
-/// Conjure wrapper for `undo` and `redo`: attaches a `delta` and automatic isometric screenshot.
-fn conjure_simple_mutation(b: &mut dyn Backend, tool_name: &str, command: &str, a: &Map<String, Value>, opts: Options) -> Value {
+/// `undo` and `redo`, with an isometric screenshot when it is wanted; in Conjure mode with a `delta`.
+fn simple_mutation(b: &mut dyn Backend, tool_name: &str, command: &str, a: &Map<String, Value>, opts: Options) -> Value {
     let want_shot = match crate::conjure::auto_screenshot_wanted(a, opts) {
         Ok(w) => w,
         Err(e) => return text_result(&Value::String(format!("{tool_name}: {e}")), true, opts),
     };
-    let before = crate::step_delta::Snapshot::take(b);
+    let before = opts.conjure.then(|| crate::step_delta::Snapshot::take(b));
     match dispatch(b, tool_name, a) {
         Ok(mut v) => {
-            if !v.is_object() {
-                v = json!({"result": v});
+            if let Some(before) = &before {
+                if !v.is_object() {
+                    v = json!({"result": v});
+                }
+                v["delta"] = crate::step_delta::delta(b, command, before, &v);
             }
-            v["delta"] = crate::step_delta::delta(b, command, &before, &v);
             let mut out = text_result(&v, false, opts);
             crate::conjure::attach_auto_screenshot(b, &mut out, want_shot);
             out
@@ -1762,20 +1764,22 @@ fn conjure_simple_mutation(b: &mut dyn Backend, tool_name: &str, command: &str, 
     }
 }
 
-/// Conjure wrapper for `open`: attaches compact model measurements and an automatic isometric
-/// screenshot of the opened STEP/design file.
-fn conjure_open(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -> Value {
+/// `open`, with an isometric screenshot of the opened file when it is wanted; in Conjure mode with
+/// compact model measurements.
+fn open_file(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -> Value {
     let want_shot = match crate::conjure::auto_screenshot_wanted(a, opts) {
         Ok(w) => w,
         Err(e) => return text_result(&Value::String(format!("open: {e}")), true, opts),
     };
     match dispatch(b, "open", a) {
         Ok(mut v) => {
-            if !v.is_object() {
-                v = json!({"result": v});
-            }
-            if let Ok(m) = exec(b, "inspect.measure", json!({})) {
-                v["measurements"] = measure_summary(m);
+            if opts.conjure {
+                if !v.is_object() {
+                    v = json!({"result": v});
+                }
+                if let Ok(m) = exec(b, "inspect.measure", json!({})) {
+                    v["measurements"] = measure_summary(m);
+                }
             }
             let mut out = text_result(&v, false, opts);
             crate::conjure::attach_auto_screenshot(b, &mut out, want_shot);
@@ -1785,9 +1789,9 @@ fn conjure_open(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -> V
     }
 }
 
-/// Conjure wrapper for `set_parameter`: runs with pre-call checkpoint, `delta`, automatic rollback
-/// if a parameter edit breaks a feature, and automatic isometric screenshot.
-fn conjure_set_parameter(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -> Value {
+/// `set_parameter`: when wanted, rolled back if the change breaks a feature, and with an isometric
+/// screenshot (#45283). Both are on in Conjure mode, which also adds a `delta`.
+fn set_parameter(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -> Value {
     let want_shot = match crate::conjure::auto_screenshot_wanted(a, opts) {
         Ok(w) => w,
         Err(e) => return text_result(&Value::String(format!("set_parameter: {e}")), true, opts),
@@ -1796,24 +1800,26 @@ fn conjure_set_parameter(b: &mut dyn Backend, a: &Map<String, Value>, opts: Opti
         Ok(w) => w,
         Err(e) => return text_result(&Value::String(format!("set_parameter: {e}")), true, opts),
     };
-    let before = crate::step_delta::Snapshot::take(b);
+    let before = (opts.conjure || want_rollback).then(|| crate::step_delta::Snapshot::take(b));
     let mut cp = want_rollback.then(|| crate::conjure::take_rollback_point(b)).flatten();
     match dispatch(b, "set_parameter", a) {
         Ok(mut v) => {
             if let Some(ref mut rp) = cp {
                 rp.mark_after_command(b);
             }
-            let d = crate::step_delta::delta(b, "parameters.change", &before, &v);
-            if want_rollback && let Some(mut rolled) = crate::conjure::validate_or_rollback(b, "parameters.change", cp.take(), &d, opts) {
-                crate::conjure::attach_auto_screenshot(b, &mut rolled, want_shot);
-                return rolled;
-            } else if !want_rollback && let Some(rp) = cp.take() {
-                crate::conjure::forget_internal_checkpoint(b, rp.checkpoint);
+            if let Some(before) = &before {
+                let d = crate::step_delta::delta(b, "parameters.change", before, &v);
+                if want_rollback && let Some(mut rolled) = crate::conjure::validate_or_rollback(b, "parameters.change", cp.take(), &d, opts) {
+                    crate::conjure::attach_auto_screenshot(b, &mut rolled, want_shot);
+                    return rolled;
+                }
+                if opts.conjure {
+                    if !v.is_object() {
+                        v = json!({"result": v});
+                    }
+                    v["delta"] = d;
+                }
             }
-            if !v.is_object() {
-                v = json!({"result": v});
-            }
-            v["delta"] = d;
             let mut out = text_result(&v, false, opts);
             crate::conjure::attach_auto_screenshot(b, &mut out, want_shot);
             out
@@ -1821,6 +1827,9 @@ fn conjure_set_parameter(b: &mut dyn Backend, a: &Map<String, Value>, opts: Opti
         Err(e) => {
             if let Some(rp) = cp {
                 crate::conjure::forget_internal_checkpoint(b, rp.checkpoint);
+            }
+            if !opts.conjure {
+                return text_result(&Value::String(e), true, opts);
             }
             let mut out = crate::conjure::error_with_suggestion(b, "parameters.change", &e, opts);
             crate::conjure::attach_auto_screenshot(b, &mut out, want_shot);
