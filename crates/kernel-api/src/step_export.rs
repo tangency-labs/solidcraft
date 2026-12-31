@@ -8,6 +8,7 @@
 
 pub use solidcore_record::curve_set::{CurveSet, SetCurve};
 pub use solidcore_record::step::protocol::Ap242Edition;
+pub use solidcore_record::step::tables::TableSource;
 use std::collections::BTreeSet;
 
 /// A whole round hole or boss of a body, as a PMI size of several like features (`4X Ø6`) counts
@@ -294,6 +295,8 @@ pub struct ReadPmi {
     pub pmi: StepPmi,
     /// Which of the file's datums the records of `pmi` establish and name.
     pub datum_ids: PmiDatumIds,
+    /// Table evidence from this exchange, independent of the annotations brought in.
+    pub table_sources: Vec<TableSource>,
     /// One line for each record left out, saying which and why.
     pub not_read: Vec<String>,
 }

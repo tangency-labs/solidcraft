@@ -36,7 +36,7 @@ use crate::kernel::Kernel;
 use crate::math::{Point2, Point3, Vec3};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::offset::offset_geometry_creation::{
-    EdgeuseOffset, MateSsiAhead, OffsetBrep, OffsetExecutive as CreatorExecutive,
+    EdgeuseOffset, MatchedEnds, MateSsiAhead, OffsetBrep, OffsetExecutive as CreatorExecutive,
     OffsetGeometryCreation,
 };
 use crate::query::edge::ClosestPoint;
@@ -1489,6 +1489,10 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         self.inner.refined_rounded_thread_corners()
     }
 
+    fn moves_open_sheet(&self) -> bool {
+        self.inner.moves_open_sheet()
+    }
+
     fn exact_blunt_ends(&self) -> bool {
         self.inner.exact_blunt_ends()
     }
@@ -1603,6 +1607,13 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         }
     }
 
+    fn matched_ends(&self, original: Handle) -> Option<MatchedEnds> {
+        match original.object {
+            Object::Topology(Arena::Original, EntityRef::Edgeuse(u)) => self.inner.matched_ends(u),
+            _ => None,
+        }
+    }
+
     fn note_unmated_edgeuse(&mut self, original: Handle) {
         if let Object::Topology(Arena::Original, EntityRef::Edgeuse(u)) = original.object {
             self.inner.unmated_edgeuses.insert(u);
@@ -1634,6 +1645,35 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         {
             if !self.inner.pending_periodic_mates.contains(&(u, v)) {
                 self.inner.pending_periodic_mates.push((u, v));
+            }
+        }
+    }
+
+    fn is_dropped_end(&self, original: Handle, vertex: Handle) -> bool {
+        matches!(
+            (original.object, vertex.object),
+            (
+                Object::Topology(Arena::Original, EntityRef::Edgeuse(u)),
+                Object::Topology(Arena::Original, EntityRef::Vertex(v)),
+            ) if self.inner.dropped_ends.contains(&(u, v))
+        )
+    }
+
+    fn closes_in_inset(&self, original: Handle) -> Option<Point3> {
+        match original.object {
+            Object::Topology(Arena::Original, EntityRef::Edgeuse(u))
+                if !self.is_local_operation() =>
+            {
+                self.inner.closed_edgeuses.get(&u).copied()
+            }
+            _ => None,
+        }
+    }
+
+    fn forget_closed_in_inset(&mut self, original: Handle) {
+        if let Object::Topology(Arena::Original, EntityRef::Edgeuse(u)) = original.object {
+            if !self.is_local_operation() {
+                self.inner.closed_edgeuses.remove(&u);
             }
         }
     }
@@ -2610,6 +2650,93 @@ mod tests {
                     }
                     let t = r.trimmed.unwrap();
                     assert!(t.length() < 1.0, "{case}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Which ends of an edge's offset may meet a corner of the edge
+    /// (tangency-labs/solidcore#3411): the one matched to that corner, whichever way the
+    /// offset use runs and from either face's use of the edge. Both, where the corner is no
+    /// vertex of the edge, or the uses were related but not matched.
+    #[test]
+    fn an_offset_meets_a_corner_at_its_matched_end() -> Result<()> {
+        use crate::offset::offset_geometry_creation::ends_at_corner;
+
+        let mut k = Kernel::default();
+        let mut original = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0)?;
+        let mut offset = original.clone_standing_for_self()?;
+        let e = crate::topology::brep::p1::edges(&original, None)?[0];
+        let v0 = edge::vertex(&original, e)?.unwrap();
+        let v1 = edge::other_vertex(&original, e, Some(v0))?.unwrap();
+        let apart = crate::topology::brep::p1::vertices(&original, None)?
+            .into_iter()
+            .find(|&v| v != v0 && v != v1)
+            .unwrap();
+        let uses = edge::edgeuses(&original, e, None, None)?;
+        assert_eq!(uses.len(), 4);
+        let unmarked = BTreeSet::new();
+
+        for reversed in [false, true] {
+            let mut inner = OffsetExecutive::new(OffsetOperation::SolidOffset, 1.0, 1e-5);
+            for &u in &uses {
+                let made = if reversed {
+                    eu::mate(&original, u)?.unwrap()
+                } else {
+                    u
+                };
+                inner.relate_edgeuses(u, made);
+                inner.matched_ends.insert(
+                    (u, made),
+                    MatchedEnds([[!reversed, reversed], [reversed, !reversed]]),
+                );
+            }
+            for known in [true, false] {
+                if !known {
+                    inner.matched_ends.clear();
+                }
+                let executive = Executive {
+                    inner: &mut inner,
+                    original_key_of: &dummy_key,
+                    offset_key_of: &dummy_key,
+                    made: BTreeMap::new(),
+                };
+                let (mut records, mut attributes) =
+                    (NotifyRecords::new(), AttributeStore::default());
+                let backend = EdgeBrep {
+                    kernel: &k,
+                    original: &mut original,
+                    offset: &mut offset,
+                    curves: Vec::new(),
+                    surfaces: Vec::new(),
+                    records: &mut records,
+                    attributes: &mut attributes,
+                    context: None,
+                    original_key_of: &dummy_key,
+                    offset_key_of: &dummy_key,
+                    marks: MarkSource::Set(&unmarked),
+                };
+                for &u in &uses {
+                    let handle = Handle::topology(Arena::Original, EntityRef::Edgeuse(u));
+                    let starts_at = |v| -> Result<bool> {
+                        let start = backend.edgeuse_vertex(handle)?;
+                        Ok(start == Some(Handle::topology(Arena::Original, EntityRef::Vertex(v))))
+                    };
+                    for corner in [v0, v1, apart] {
+                        let at = Handle::topology(Arena::Original, EntityRef::Vertex(corner));
+                        let want = if corner == apart || !known {
+                            [true; 2]
+                        } else {
+                            let start = starts_at(corner)? != reversed;
+                            [start, !start]
+                        };
+                        assert_eq!(
+                            ends_at_corner(&backend, &executive, handle, Some(at))?,
+                            want,
+                            "{u:?} at {corner:?}, reversed {reversed}, known {known}"
+                        );
+                    }
                 }
             }
         }

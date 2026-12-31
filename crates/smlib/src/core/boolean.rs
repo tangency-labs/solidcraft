@@ -80,6 +80,12 @@ pub(crate) fn refuting_point_of_union(bodies: &[&Body], result: &Body, points: &
     call::ops_on("classify_points", &operands(bodies), || ops::refuting_point_of_union(bodies, result, points))
 }
 
+/// Whether a cylinder of one of `a` and `b` is sunk a hair into a flat face of the other
+/// ([`ops::has_sunk_cylinder`]).
+pub(crate) fn has_sunk_cylinder(a: &Body, b: &Body) -> Result<bool> {
+    call::ops_on("has_sunk_cylinder", &operands(&[a, b]), || ops::has_sunk_cylinder(a, b))
+}
+
 /// [`boolean`] of `a` and `b` tagged as operands 0 and 1 ([`super::history::tag`]): the tagged
 /// copies are the operation's to consume, so they are not copied again. A boolean of tagged
 /// copies made them and then copied them both, the larger operand's copy as dear as the
