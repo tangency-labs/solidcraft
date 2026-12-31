@@ -69,6 +69,7 @@ fn schemas_and_the_key_check_agree() {
             "body",
             "body_name",
             "body_names",
+            "close_ends",
             "component_name",
             "convention",
             "corner",

@@ -2054,6 +2054,45 @@ fn the_bridge_is_started_with_the_chat_working_folder() {
     assert_eq!(bridge_allow_paths(&[work]), vec![working_dir()], "listed once");
 }
 
+/// A model behind an API starts its MCP server limited to the chat's working folder. A picture the
+/// server takes for itself needs no question and lies in the request's folders, a configured folder
+/// counts for as long as it is listed, and any other folder is refused.
+#[test]
+fn an_api_models_server_keeps_its_folders() {
+    let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("sc-agent-chat-api-folders-{}", std::process::id()));
+    let (listed, outside, scratch) = (dir.join("listed"), dir.join("outside"), dir.join("solidcraft-mcp-41-a3"));
+    for d in [&listed, &outside, &scratch] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let text = |p: &std::path::Path| p.to_string_lossy().into_owned();
+    let allowed = vec![text(&listed)];
+    for kind in [agents::Kind::Api, agents::Kind::Anthropic] {
+        assert_eq!(server_folders(kind, &allowed), vec![working_dir()], "{kind:?}");
+    }
+    assert_eq!(server_folders(agents::Kind::Acp, &allowed), vec![working_dir(), listed.clone()]);
+
+    // The folders its server sends with a request: its scratch folder and those it was started with.
+    let sent = json!([text(&scratch), text(&working_dir())]);
+    let shot = json!({"path": text(&scratch.join("shot-1.png")), "allow_paths": sent});
+    for (request, asks) in [(shot.clone(), false), (json!({"path": text(&outside.join("shot-1.png")), "allow_paths": sent}), true)] {
+        let (mut app, tx) = app_in_a_turn();
+        app.agent_chat.running_kind = Some(agents::Kind::Api);
+        let _reply = ask(&tx, "ui.screenshot", request.clone());
+        pump_tools(&mut app);
+        assert_eq!(!app.agent_chat.held.is_empty(), asks, "{request}");
+    }
+    let app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    for (folders, listed_ok) in [(&allowed[..], true), (&[][..], false)] {
+        let mut request = shot.clone();
+        add_chat_folders(&mut request, &working_dir(), folders);
+        let scope = crate::control::request_scope(&app, &request).unwrap().unwrap();
+        assert!(scope.check_new(&text(&scratch.join("shot-1.png"))).is_ok());
+        assert_eq!(scope.check_new(&text(&listed.join("part.sc"))).is_ok(), listed_ok);
+        assert!(scope.check_new(&text(&outside.join("part.sc"))).is_err());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Crash reports and app methods never run for the agent, requests outside a message don't
 /// either, and a message stops taking changes at the limit.
 #[test]
