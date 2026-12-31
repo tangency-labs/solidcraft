@@ -2713,8 +2713,8 @@ fn a_slot_rim_round_wider_than_the_strip_to_the_bore_floor_ends_on_the_floor() {
 /// The two shapes above, saved by SolidCraft 0.69.0 (`solidcraft-cli run --save --allow-errors`):
 /// each round built narrow and was then widened past the face beside it, which that release
 /// refused, so the file keeps the edge sharp. Opening shows it as saved. The rebuild now makes
-/// the round, says the body came out differently, and keeps the saved one; Undo shows it rounded,
-/// with the volume taken off that the tests above derive.
+/// the round and shows the body rounded, which is said, with the volume taken off that the tests
+/// above derive; Undo shows it as saved.
 #[test]
 fn rounds_wider_than_the_face_beside_them_refused_by_0_69_0_build_when_opened() {
     let error = |s: &Session| s.model.results.iter().find_map(|r| r.error.clone());
@@ -2728,10 +2728,10 @@ fn rounds_wider_than_the_face_beside_them_refused_by_0_69_0_build_when_opened() 
         assert!(error(&s).is_some(), "{name}: 0.69.0 refused the round");
         let saved = valid_volume(&mut s, "Part");
         let said = s.settle_recheck(true).join(" ");
-        assert!(said.contains("Part came out differently"), "{name}: {said}");
+        crate::tests::rebuilt_then_undone(&mut s, &said, "Part");
         assert_eq!(error(&s), None, "{name}: the round builds now");
-        assert!((valid_volume(&mut s, "Part") - saved).abs() < 1e-6, "{name}: kept as saved");
-        run(&mut s, "edit.undo", json!({}));
+        assert!((valid_volume(&mut s, "Part") - saved).abs() < 1e-6, "{name}: Undo: as saved");
+        run(&mut s, "edit.redo", json!({}));
         assert_eq!(error(&s), None, "{name}");
         let off = saved - valid_volume(&mut s, "Part");
         assert!((off - taken).abs() < within, "{name}: {off}");
