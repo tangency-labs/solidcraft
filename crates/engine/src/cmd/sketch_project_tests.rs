@@ -10484,6 +10484,268 @@ fn lids_on_a_slotted_ring_with_a_round_hole_build_in_a_0_18_2_design() {
     assert_volumes(lid_and_plug("slotted-ring-hole-outline-0.18.2.sc"), [4.0 * ring, 1600.0 * std::f64::consts::PI]);
 }
 
+/// What fails in the design, the corners of the projection of sketch `id` where it is not lost, and
+/// the volume of the bodies "Skin" extruded from it.
+fn top_and_skin(s: &mut Session, id: u64) -> (Option<String>, Vec<[i64; 2]>, i64) {
+    let error = s.model.results.iter().find_map(|r| r.error.clone());
+    let mut at: Vec<[i64; 2]> = Vec::new();
+    if let Some(solved) = s.model.state().sketch(id)
+        && !solved.sketch.links[0].lost
+    {
+        let sk = &solved.sketch;
+        at = sk.link_points(&sk.links[0].id).into_iter().map(|i| [sk.points[i].pos.x, sk.points[i].pos.y].map(|v| v.round() as i64)).collect();
+        at.sort_unstable();
+        at.dedup();
+    }
+    let bodies = run(s, "inspect.measure", json!({}))["bodies"].as_array().unwrap().clone();
+    let skin = bodies.iter().filter(|b| b["name"].as_str().is_some_and(|n| n.starts_with("Skin")));
+    (error, at, skin.map(|b| b["volume_mm3"].as_f64().unwrap()).sum::<f64>().round() as i64)
+}
+
+/// The sketch "S" on the top of a plate 10 mm thick, with that face projected.
+fn project_top(s: &mut Session) -> u64 {
+    run(s, "sketch.create", json!({"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "S"}));
+    run(s, "sketch.project", json!({"refs": [{"face": [1, 1, 10]}]}));
+    run(s, "sketch.finish", json!({}));
+    s.doc.find_feature("S").unwrap().id
+}
+
+fn extrude_skin(s: &mut Session) {
+    run(s, "solid.extrude", json!({"sketch": "S", "distance": "1 mm", "operation": "new_body", "body_name": "Skin", "name": "Skin"}));
+}
+
+/// #44656: a pocket made as wide as the plate cuts its top face in two. The projection of that face
+/// is both pieces then, whatever the plate was built by, and the whole face again when the pocket is
+/// narrow again. What is extruded from it follows: it covers the plate's top and nothing over the
+/// pocket. Where the sketch holds a curve of the outline, the sketch fails, as it did: it never keeps
+/// the outline of before the cut.
+#[test]
+fn a_projected_face_a_wider_pocket_cuts_in_two_is_projected_as_its_pieces() {
+    let narrow = vec![[0, 0], [0, 40], [10, 10], [10, 30], [30, 10], [30, 30], [40, 0], [40, 40]];
+    let two = vec![[0, 0], [0, 10], [0, 30], [0, 40], [40, 0], [40, 10], [40, 30], [40, 40]];
+    // Every step of every case is read before any is judged.
+    let (mut got, mut expected) = (Vec::new(), Vec::new());
+    for (extruded, held) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "W", "expression": "20 mm"}));
+        if extruded {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Plan"}));
+            run(&mut s, "sketch.line", json!({"infer": false, "points": [[0, 0], [40, 0], [40, 40], [0, 40], [0, 0]]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"distance": "10 mm", "body_name": "Plate"}));
+        } else {
+            run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+        }
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": "W", "width": 20, "height": 5, "corner": ["20 mm - W/2", "10 mm", "5 mm"], "operation": "cut", "targets": ["Plate"]}),
+        );
+        let id = project_top(&mut s);
+        if held {
+            // A curve of the outline made construction is a choice made on that very curve.
+            s.doc_mut().sketch_mut(id).unwrap().curves[0].construction = true;
+            let doc = s.doc.clone();
+            s.model.evaluate(&doc);
+        } else {
+            extrude_skin(&mut s);
+        }
+        for (width, corners, volume) in [("20 mm", &narrow, 1200), ("40 mm", &two, 800), ("20 mm", &narrow, 1200)] {
+            run(&mut s, "parameters.change", json!({"name": "W", "expression": width}));
+            let case = format!("extruded {extruded}, held {held}, W {width}");
+            let (error, at, skin) = top_and_skin(&mut s, id);
+            if held && width == "40 mm" {
+                got.push((case.clone(), error.is_some_and(|e| e.contains("is lost")), Vec::new(), 0));
+                expected.push((case, true, Vec::new(), 0));
+            } else {
+                got.push((case.clone(), error.is_some(), at, skin));
+                expected.push((case, false, corners.clone(), if held { 0 } else { volume }));
+            }
+        }
+    }
+    assert_eq!(got, expected);
+}
+
+/// #44656: a sketch edited while its projected face is in pieces holds the outline of the pieces.
+/// With the pocket narrow again it takes the whole face again, not the pieces of before.
+#[test]
+fn a_sketch_edited_while_its_projected_face_is_in_pieces_follows_the_face_whole_again() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "W", "expression": "20 mm"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": "W", "width": 20, "height": 5, "corner": ["20 mm - W/2", "10 mm", "5 mm"], "operation": "cut", "targets": ["Plate"]}),
+    );
+    let id = project_top(&mut s);
+    extrude_skin(&mut s);
+    run(&mut s, "parameters.change", json!({"name": "W", "expression": "40 mm"}));
+    run(&mut s, "sketch.edit", json!({"sketch": "S"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [70, 20], "radius": 5}));
+    run(&mut s, "sketch.finish", json!({}));
+    let two = vec![[0, 0], [0, 10], [0, 30], [0, 40], [40, 0], [40, 10], [40, 30], [40, 40]];
+    assert_eq!(top_and_skin(&mut s, id), (None, two, 800));
+    let held = s.doc.sketch(id).unwrap();
+    let on_side = |i: usize| held.points[i].pos.x.round() == 0.0 && held.points[i].pos.y.round() == 10.0;
+    assert!(held.link_points(&held.links[0].id).into_iter().any(on_side), "the edited sketch holds the pieces");
+    run(&mut s, "parameters.change", json!({"name": "W", "expression": "20 mm"}));
+    let narrow = vec![[0, 0], [0, 40], [10, 10], [10, 30], [30, 10], [30, 30], [40, 0], [40, 40]];
+    assert_eq!(top_and_skin(&mut s, id), (None, narrow, 1200));
+}
+
+/// #44656: a slot right across a plain plate gives its top more edges. What takes the whole outline
+/// follows; where a curve of it is picked, or was made construction, the sketch fails: no piece is
+/// taken for the face in silence.
+#[test]
+fn a_projected_face_a_slot_cuts_right_across_is_both_pieces_or_lost() {
+    for held in ["nothing", "a construction curve", "a profile picked by its curves"] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+        let slot = json!({"length": 60, "width": 20, "height": 10, "corner": [-10, 10, 5], "operation": "cut", "targets": ["Plate"], "name": "Slot"});
+        run(&mut s, "solid.box", slot);
+        run(&mut s, "timeline.suppress", json!({"feature": "Slot", "suppressed": true}));
+        let id = project_top(&mut s);
+        if held == "a construction curve" {
+            s.doc_mut().sketch_mut(id).unwrap().curves[0].construction = true;
+        } else {
+            extrude_skin(&mut s);
+        }
+        if held == "a profile picked by its curves" {
+            let curves = s.doc.sketch(id).unwrap().curves.iter().map(|c| c.id.clone()).collect();
+            let skin = s.doc.find_feature("Skin").unwrap().id;
+            let solidcraft_doc::FeatureKind::Extrude { profiles, .. } = &mut s.doc_mut().feature_mut(skin).unwrap().kind else {
+                panic!("an extrude")
+            };
+            *profiles = solidcraft_doc::ProfileSel::Curves { loops: vec![curves], sides: Vec::new(), holes: Vec::new(), beside: Vec::new() };
+        }
+        let doc = s.doc.clone();
+        s.model.evaluate(&doc);
+        let whole = (None, vec![[0, 0], [0, 40], [40, 0], [40, 40]], if held == "a construction curve" { 0 } else { 1600 });
+        assert_eq!(top_and_skin(&mut s, id), whole, "{held}");
+        run(&mut s, "timeline.suppress", json!({"feature": "Slot", "suppressed": false}));
+        let got = top_and_skin(&mut s, id);
+        if held == "nothing" {
+            let two = vec![[0, 0], [0, 10], [0, 30], [0, 40], [40, 0], [40, 10], [40, 30], [40, 40]];
+            assert_eq!(got, (None, two, 800));
+        } else {
+            assert!(got.0.as_ref().is_some_and(|e| e.contains("is lost")), "{held}: {got:?}");
+        }
+        run(&mut s, "timeline.suppress", json!({"feature": "Slot", "suppressed": true}));
+        assert_eq!(top_and_skin(&mut s, id), whole, "{held}, without the slot again");
+    }
+}
+
+/// #44656, #44698: the top of two boxes joined flush is one face, named after the first box, and it
+/// is picked on the second one's part. The first box made 2 mm higher parts it again, and a slot then
+/// cuts right across the first box. The projection takes both pieces of the first box's top, as its
+/// name says, and still says that the pick lies on the other box now.
+#[test]
+fn a_projected_face_in_pieces_says_that_its_pick_lies_on_another_box() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "H", "expression": "10 mm"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": "H", "corner": [0, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [40, 0, 0], "operation": "join", "targets": ["Plate"]}));
+    let slot = json!({"length": 50, "width": 20, "height": 10, "corner": [-10, 10, 5], "operation": "cut", "targets": ["Plate"], "name": "Slot"});
+    run(&mut s, "solid.box", slot);
+    run(&mut s, "timeline.suppress", json!({"feature": "Slot", "suppressed": true}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "S"}));
+    run(&mut s, "sketch.project", json!({"refs": [{"face": [60, 20, 10]}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let id = s.doc.find_feature("S").unwrap().id;
+    extrude_skin(&mut s);
+    let warned = |s: &Session| s.model.result(id).and_then(|r| r.warning.clone()).unwrap_or_default();
+    let moved_off = "is no longer where it was picked";
+    assert_eq!(top_and_skin(&mut s, id), (None, vec![[0, 0], [0, 40], [80, 0], [80, 40]], 3200));
+    assert!(!warned(&s).contains(moved_off), "{}", warned(&s));
+    run(&mut s, "parameters.change", json!({"name": "H", "expression": "12 mm"}));
+    assert_eq!(top_and_skin(&mut s, id), (None, vec![[0, 0], [0, 40], [40, 0], [40, 40]], 1600));
+    assert!(warned(&s).contains(moved_off), "{}", warned(&s));
+    run(&mut s, "timeline.suppress", json!({"feature": "Slot", "suppressed": false}));
+    let two = vec![[0, 0], [0, 10], [0, 30], [0, 40], [40, 0], [40, 10], [40, 30], [40, 40]];
+    assert_eq!(top_and_skin(&mut s, id), (None, two, 800));
+    assert!(warned(&s).contains(moved_off) && warned(&s).contains("is in 2 pieces now"), "{}", warned(&s));
+}
+
+/// #44656: a plate joined to its mirror image has one top. Slots across both leave it in three
+/// pieces, one of them only the copy's: the two the plate's own name finds are not the whole face.
+#[test]
+fn a_projected_face_joined_to_its_copy_is_not_taken_for_some_of_its_pieces() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "L", "expression": "20 mm"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": "L", "height": 10, "corner": [30, 0, 5], "operation": "cut", "targets": ["Plate"]}));
+    run(&mut s, "solid.mirror", json!({"bodies": ["Plate"], "plane": {"origin": [40, 0, 0], "normal": [1, 0, 0]}, "combine": true}));
+    let id = project_top(&mut s);
+    let (error, corners, _) = top_and_skin(&mut s, id);
+    assert!(error.is_none() && corners.contains(&[80, 40]), "{error:?} {corners:?}");
+    run(&mut s, "parameters.change", json!({"name": "L", "expression": "40 mm"}));
+    let (error, corners, _) = top_and_skin(&mut s, id);
+    assert!(error.as_ref().is_some_and(|e| e.contains("is lost")), "{error:?} {corners:?}");
+}
+
+/// A projected face whose outer edges were deleted on purpose holds only its holes: outlines side by
+/// side, though the face is in one piece (#44656). One hole more adds a circle, and the others stay
+/// the curves they were, one of them made construction here.
+#[test]
+fn holes_kept_of_a_projected_face_stay_the_same_curves_when_it_gets_another() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+    for (name, x, y) in [("A", 10, 20), ("B", 30, 20), ("C", 20, 32)] {
+        run(&mut s, "solid.hole", json!({"position": [x, y, 10], "diameter": 6, "depth": 10, "name": name}));
+    }
+    run(&mut s, "timeline.suppress", json!({"feature": "C", "suppressed": true}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "S"}));
+    run(&mut s, "sketch.project", json!({"refs": [{"face": [1, 1, 10]}]}));
+    let id = s.doc.find_feature("S").unwrap().id;
+    let curves = |sk: &solidcraft_sketch::Sketch, line: bool| -> Vec<String> {
+        let kind = |c: &&solidcraft_sketch::Curve| matches!(c.kind, solidcraft_sketch::CurveKind::Line { .. }) == line;
+        sk.curves.iter().filter(kind).map(|c| c.id.clone()).collect()
+    };
+    let outer = curves(s.doc.sketch(id).unwrap(), true);
+    assert_eq!(outer.len(), 4);
+    run(&mut s, "sketch.delete", json!({"preserve_projection_link": true, "entities": outer}));
+    run(&mut s, "sketch.finish", json!({}));
+    let holes = curves(s.doc.sketch(id).unwrap(), false);
+    assert_eq!(holes.len(), 2);
+    let sk = s.doc_mut().sketch_mut(id).unwrap();
+    sk.curves.iter_mut().find(|c| c.id == holes[0]).unwrap().construction = true;
+    let doc = s.doc.clone();
+    s.model.evaluate(&doc);
+    run(&mut s, "timeline.suppress", json!({"feature": "C", "suppressed": false}));
+    assert_eq!(s.model.results.iter().find_map(|r| r.error.clone()), None);
+    let now = curves(&s.model.state().sketch(id).unwrap().sketch, false);
+    assert!(now.len() == 3 && holes.iter().all(|id| now.contains(id)), "{holes:?} are in {now:?}");
+}
+
+/// #44656: a hole of the projected face was deleted from the sketch on purpose. The wider pocket
+/// takes that hole away as it cuts the face in two: the sketch fails, and does not keep the outline
+/// of before the cut because the hole's edge is gone.
+#[test]
+fn a_projected_face_in_pieces_without_the_hole_left_out_of_it_keeps_no_old_outline() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "W", "expression": "20 mm"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [5, 20, 10], "diameter": 4, "depth": 10}));
+    let pocket =
+        json!({"length": "W", "width": 20, "height": 5, "corner": ["20 mm - W/2", "10 mm", "5 mm"], "operation": "cut", "targets": ["Plate"]});
+    run(&mut s, "solid.box", pocket);
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "S"}));
+    run(&mut s, "sketch.project", json!({"refs": [{"face": [1, 1, 10]}]}));
+    let id = s.doc.find_feature("S").unwrap().id;
+    let hole = s.doc.sketch(id).unwrap().curves.iter().find(|c| !matches!(c.kind, solidcraft_sketch::CurveKind::Line { .. })).unwrap().id.clone();
+    run(&mut s, "sketch.delete", json!({"preserve_projection_link": true, "entities": [hole]}));
+    run(&mut s, "sketch.finish", json!({}));
+    extrude_skin(&mut s);
+    let (error, corners, skin) = top_and_skin(&mut s, id);
+    assert_eq!((error, corners.len()), (None, 8), "the face without its hole");
+    run(&mut s, "parameters.change", json!({"name": "W", "expression": "40 mm"}));
+    let (error, ..) = top_and_skin(&mut s, id);
+    assert!(error.as_ref().is_some_and(|e| e.contains("is lost")), "{error:?}");
+    run(&mut s, "parameters.change", json!({"name": "W", "expression": "20 mm"}));
+    assert_eq!(top_and_skin(&mut s, id), (None, corners, skin));
+}
+
 /// #41430: an offset of an Intersect section (both a tilted cylinder whose exact section is two
 /// splines on one face, and an airfoil loft whose section is a closed spline whose span count
 /// changes) must follow body size changes. So must one in a saved design whose Intersect link

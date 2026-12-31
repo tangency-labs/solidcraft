@@ -6671,6 +6671,13 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     {
         "sketch-curves-unnamed".hash(&mut h);
     }
+    // So does a sketch that projects a face by name, once a cut leaves the face in pieces. Such saved
+    // sketches rebuild once (#44656).
+    if let FeatureKind::Sketch { sketch, .. } = &f.kind
+        && crate::project::face_pieces_may_be_read(doc, f.id, sketch)
+    {
+        "projected-face-pieces-44656".hash(&mut h);
+    }
     // A plane's offset or origin like `1 - w` reads its bare number in the design's unit, where
     // it read millimetres before #31221: in a design in other units, a saved feature holding such
     // a plane rebuilds once, so a design saved before opens showing its saved model and says what

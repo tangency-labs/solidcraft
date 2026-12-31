@@ -441,6 +441,13 @@ fn one_chain(curves: &[LCurve], points: usize) -> bool {
 pub(super) fn valid(curves: &[LCurve], points: &[Vec2]) -> bool {
     boundaries(curves, points).is_some()
 }
+
+/// How many of the loops lie in no other: a face has one, pieces of a face have one each. `None`
+/// for curves that are no closed loops, or that this module does not read.
+pub(super) fn outlines(curves: &[LCurve], points: &[Vec2]) -> Option<usize> {
+    Some(boundaries(curves, points)?.iter().filter(|b| b.depth == 0).count())
+}
+
 pub(super) fn roles(old_curves: &[LCurve], a: &[Vec2], fresh_curves: &[LCurve], b: &[Vec2], named_order: bool) -> Option<Roles> {
     let (previous, incoming) = (boundaries(old_curves, a)?, boundaries(fresh_curves, b)?);
     if previous.len() != incoming.len() {
