@@ -147,7 +147,7 @@ impl ModelBody {
     /// pattern copy) the body it copies, else this body and the identity. A link keeps the copies
     /// of a mesh body as one set of triangles and each copy's placement (#24539).
     pub fn drawn_source(&self) -> (usize, &Body, crate::Mat) {
-        let key = std::ptr::from_ref(self.reference_cell()) as usize;
+        let key = Arc::as_ptr(self.reference_cell()) as usize;
         match self.mesh_placement.as_deref() {
             Some(placed) => (key, &placed.body, placed.transform),
             None => (key, &self.body, crate::IDENTITY),
