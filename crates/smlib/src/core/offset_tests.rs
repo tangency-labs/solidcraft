@@ -382,7 +382,7 @@ fn case(name: &str) -> Case {
         // The top is square to the pull, not along it.
         "draft_a_face_across_the_pull" => c(
             Op::Draft(BLOCK, vec![TOP], [0.0; 3], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], 0.1),
-            Expect::Fails(draft_refused("a drafted plane is not parallel to the pull")),
+            Expect::Fails(draft_refused("a drafted plane is square to the pull: a top or floor has no side to lean")),
         ),
         // A sphere is neither a plane nor a cone or cylinder (#18541).
         "draft_a_sphere" => c(
