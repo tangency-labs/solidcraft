@@ -379,7 +379,7 @@ fn a_low_quarter_cone_is_hollowed_lofted_or_revolved() {
 /// turn (Turn) of a profile from radius 50 at z = 0 to 50.6 at z = 2, hollowed with a wall of 0.1
 /// (Hollow). 0.69.0 refused the hollowing and saved the part solid,
 /// `π 2 / 12 (50² + 50 50.6 + 50.6²) = 3974.303202` mm³. Opened, the design is shown as saved, the
-/// rebuild says the part came out differently and keeps it, and Undo shows it hollow.
+/// rebuild shows the part hollow and says so, and Undo shows it as it was saved.
 #[test]
 fn a_low_cone_whose_hollowing_0_69_0_refused_is_hollowed_when_opened() {
     let saved = PI / 6.0 * (2500.0 + 2530.0 + 2560.36);
@@ -390,12 +390,12 @@ fn a_low_cone_whose_hollowing_0_69_0_refused_is_hollowed_when_opened() {
     assert!(refused(&opened), "0.69.0 refused it");
     assert!(rel(volume(&mut opened), saved) < 1e-9, "shown as saved: {}", volume(&mut opened));
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("W came out differently"), "{said}");
+    assert!(said.contains("Hollow failed when this design was saved") && said.contains("W is shown as rebuilt"), "{said}");
     assert!(!refused(&opened), "it is hollowed now");
-    assert!(rel(volume(&mut opened), saved) < 1e-9, "kept as saved: {}", volume(&mut opened));
-    run(&mut opened, "edit.undo", json!({}));
     let want = hollowed_quarter_cone(50.0, 0.3, 2.0);
     assert!(rel(volume(&mut opened), want) < 1e-9, "rebuilt: {} vs {want}", volume(&mut opened));
+    run(&mut opened, "edit.undo", json!({}));
+    assert!(rel(volume(&mut opened), saved) < 1e-9, "as it was saved: {}", volume(&mut opened));
 }
 
 /// #38008: `loft-round-wall-cyl-0.70.0.sc` and `loft-round-wall-cone-free-0.70.0.sc`, saved by the
