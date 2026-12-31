@@ -354,3 +354,31 @@ fn cancel_keeps_a_parameter_added_while_the_sketch_was_open() {
         assert_eq!(h.app.session.doc.params.len(), 1, "{when}: the parameter is there, at once or by Undo");
     }
 }
+
+#[test]
+fn cancel_keeps_a_design_setting_changed_while_the_sketch_was_open() {
+    for command in ["material.assign", "appearance.assign", "document.units"] {
+        let mut h = extrude_open();
+        let body = h.app.session.world_state().unwrap().bodies[0].name.clone();
+        let params = match command {
+            "material.assign" => json!({"bodies": [body], "material": "Steel"}),
+            "appearance.assign" => json!({"bodies": [body], "color": "#3366cc"}),
+            _ => json!({"units": "in"}),
+        };
+        click(&mut h, "dialog:new_sketch");
+        crate::viewport::dialog_pick(&mut h.app, &xy(), Sel::Plane { name: "XY".into(), feature: None });
+        h.frames(3);
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]})).unwrap();
+        let before = h.app.session.doc.clone();
+        h.app.run(command, params).unwrap();
+        h.frames(2);
+        h.app.start("sketch.finish");
+        h.frames(3);
+        let set = h.app.session.doc.clone();
+        assert!(set.units != before.units || set.materials != before.materials || set.appearances != before.appearances, "{command}");
+        h.step(&json!({"widget": "Cancel"})).unwrap();
+        h.frames(2);
+        let now = &h.app.session.doc;
+        assert!(now.units == set.units && now.materials == set.materials && now.appearances == set.appearances, "{command}: the change stays");
+    }
+}
