@@ -3899,6 +3899,7 @@ mod cut_a_hair_off_two_ways;
 mod cut_join_copies;
 mod cut_round_press_pull_saved;
 mod cylinder_join_lost_saved;
+mod cylinder_parts_saved;
 mod delete_face_cone_saved;
 mod dogbone_corner_off_square_saved;
 mod drafted_octagon_shell_saved;
