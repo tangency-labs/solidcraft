@@ -1,0 +1,1 @@
+blend: a chamfer along a corner whose two faces run smoothly into each other at an end (a loft's corner up to a circle) keeps its distances straight from the edge all the way, where one offset for the whole edge made it a third too wide at the foot and next to nothing at the circle (#41179)

@@ -51929,6 +51929,139 @@ fn a_loft_s_whole_foot_chamfered_keeps_its_setback_on_every_edge() {
     }
 }
 
+/// #41179: the least and the most distance from the line through `p` and `q` of each edge of
+/// `made` that runs along nine tenths of it or more, nowhere farther from it than `within`: the
+/// contact lines of a chamfer of the edge that was there, the one farthest off it toward `first`
+/// before the others.
+fn contact_lines(
+    made: &Body,
+    [p, q]: [[f64; 3]; 2],
+    first: [f64; 3],
+    within: f64,
+) -> Vec<[f64; 2]> {
+    let [p, q, first] = [p, q, first].map(|[x, y, z]| Vec3::new(x, y, z));
+    let length = (q - p).length();
+    let along = (q - p) * (1.0 / length);
+    let stations: Vec<f64> = (0..=100).map(|i| f64::from(i) / 100.0).collect();
+    let samples = made.edge_samples(&made.own_order(), &stations).unwrap();
+    let mut lines = Vec::new();
+    for edge in samples {
+        let mut run = [f64::INFINITY, f64::NEG_INFINITY];
+        let mut off = [f64::INFINITY, 0.0];
+        let mut toward = 0.0;
+        for [x, y, z] in edge {
+            let from = Vec3::new(x, y, z) - p;
+            let (at, far) = (from.dot(along), from.cross(along).length());
+            run = [run[0].min(at), run[1].max(at)];
+            off = [off[0].min(far), off[1].max(far)];
+            toward += (from - along * at).dot(first);
+        }
+        if run[1] - run[0] > 0.9 * length && off[1] < within {
+            lines.push((toward, off));
+        }
+    }
+    lines.sort_by(|a, b| b.0.total_cmp(&a.0));
+    lines.into_iter().map(|(_, off)| off).collect()
+}
+
+/// #41179: the corner edge of a loft from a rectangle up to a circle, whose two walls meet at 98
+/// degrees at the foot and are one smooth wall at the circle, keeps its chamfer's distances all
+/// the way: each contact line stays its distance straight from the corner. With one offset for the
+/// edge a chamfer of 0.5 was 0.68 wide at the foot and next to nothing at the circle.
+///
+/// So alone, with the other corners, with the foot's edges, by two distances, and where the loft
+/// stands on a plate or carries one, on which the chamfer ends.
+#[test]
+fn a_loft_s_corner_chamfer_keeps_its_size_up_to_the_circle() {
+    all_fixes();
+    let foot = [[20.0, 15.0], [-20.0, 15.0], [-20.0, -15.0], [20.0, -15.0]];
+    let (loft, tops) = loft_to_circle(&foot, [0.0, 0.0, 35.0], 6.0);
+    let line = |i: usize| ([foot[i][0], foot[i][1], 0.0], tops[i]);
+    let corner = |i: usize| {
+        let (p, q) = line(i);
+        [0, 1, 2].map(|c| f64::midpoint(p[c], q[c]))
+    };
+    // `d` along the wall to the corner before, `e` along the one to the corner after
+    let holds = |what: &str, made: &Body, corners: &[usize], [d, e]: [f64; 2]| {
+        assert!(
+            made.check(CheckLevel::All).unwrap().is_valid(),
+            "{what} {d}"
+        );
+        for &i in corners {
+            let (p, q) = line(i);
+            let before = foot[(i + 3) % 4];
+            let first = [before[0] - p[0], before[1] - p[1], 0.0];
+            let lines = contact_lines(made, [p, q], first, 2.0 * d.max(e));
+            assert_eq!(lines.len(), 2, "{what} {d}, corner {i}: {lines:?}");
+            for ([low, high], want) in lines.iter().zip([d, e]) {
+                assert!(
+                    (low - want).abs() < 1e-5 && (high - want).abs() < 1e-5,
+                    "{what}, corner {i}: {low} to {high} for {want}"
+                );
+            }
+        }
+    };
+    let on = |body: &Body, picks: &[[f64; 3]]| -> Vec<usize> {
+        picks.iter().map(|&p| edge_at(body, p)).collect()
+    };
+
+    for d in [0.1, 0.5, 2.0] {
+        let made = chamfered_copy(&loft, &on(&loft, &[corner(3)]), d).unwrap();
+        holds("alone", &made, &[3], [d, d]);
+    }
+    let all = [0, 1, 2, 3].map(corner);
+    let made = chamfered_copy(&loft, &on(&loft, &all), 0.5).unwrap();
+    holds("all four", &made, &[0, 1, 2, 3], [0.5, 0.5]);
+
+    // the foot's contact line on z = 0 is straight, as in the tests of #41144 above
+    let picks = [corner(3), [20.0, 0.0, 0.0], [0.0, -15.0, 0.0]];
+    let made = chamfered_copy(&loft, &on(&loft, &picks), 0.5).unwrap();
+    holds("with the foot", &made, &[3], [0.5, 0.5]);
+    let [low, high] = foot_setbacks(&made, foot[3], foot[0], &[0.1, 0.5, 0.9]);
+    let twist = 6.0 * 1.29 / 30.0 / 35.0;
+    assert!(
+        (low - 0.5).abs() < twist && (high - 0.5).abs() < twist,
+        "the foot beside the corner: {low} to {high}"
+    );
+
+    // the front wall runs from this corner to the one before, the right wall to the one after
+    let picked = on(&loft, &[corner(3)]);
+    let second = ChamferSecond::Distance(0.9);
+    for (facing, sizes) in [
+        ([0.0, -1.0, 0.0], [0.4, 0.9]),
+        ([1.0, 0.0, 0.0], [0.9, 0.4]),
+    ] {
+        let made = loft.copy().unwrap();
+        chamfer_sides_facing(&made, &picked, 0.4, second, facing).unwrap();
+        holds("two distances", &made, &[3], sizes);
+    }
+    // no distance is along a face the edge isn't on
+    let beside = edge_faces_along(&loft, picked[0], [0.0, 0.0, 1.0]).unwrap();
+    let off = (0..loft.counts().unwrap()[0]).find(|&f| beside.iter().all(|b| b.0 != f));
+    let made = loft.copy().unwrap();
+    assert!(chamfer_sides(&made, &picked, &[off.unwrap()], 0.4, second).is_err());
+
+    for (what, z) in [("on a plate", -3.0), ("under a plate", 35.0)] {
+        let plate = make_box([-30.0, -30.0, z], [60.0, 60.0, 3.0]).unwrap();
+        let body = solidcore_ops::boolean::boolean(
+            loft.copy().unwrap(),
+            plate,
+            solidcore_ops::BooleanOp::Union,
+        )
+        .unwrap()
+        .unwrap();
+        let made = chamfered_copy(&body, &on(&body, &[corner(3)]), 0.5).unwrap();
+        holds(what, &made, &[3], [0.5, 0.5]);
+        // the plate is whole: the chamfer takes what it takes off the loft alone
+        let alone = chamfered_copy(&loft, &on(&loft, &[corner(3)]), 0.5).unwrap();
+        let (took, want) = (
+            volume(&body) - volume(&made),
+            volume(&loft) - volume(&alone),
+        );
+        assert!((took - want).abs() < 1e-5, "{what}: {took}, not {want}");
+    }
+}
+
 /// A curved blade that leans, lofted through four corners at y = 10, 14 and 18, standing in the
 /// plane z = 0 (#41144).
 fn leaning_blade() -> Body {

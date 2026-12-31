@@ -76,6 +76,7 @@ pub mod seam_pieces;
 pub mod short_piece;
 pub mod straight_wedge;
 pub mod strip_under_round;
+pub mod tangent_end;
 mod tangent_seam;
 pub mod touching_faces;
 pub mod wall_carried_down;

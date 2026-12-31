@@ -4106,10 +4106,19 @@ fn largest_clear(hi: f64, tol: f64) -> Option<f64> {
 ///
 /// A cancellation or an unported routine while reading it; those of reading the edge.
 pub(crate) fn edge_nurbs(b: &Brep, e: EdgeId) -> Result<Option<NurbsCurve>> {
+    match edge::curve(b, e)? {
+        Some(curve) => curve_nurbs(curve),
+        None => Ok(None),
+    }
+}
+
+/// [`edge_nurbs`] of a curve.
+///
+/// # Errors
+///
+/// A cancellation or an unported routine while reading it.
+pub(crate) fn curve_nurbs(curve: &crate::curve::curve::Curve) -> Result<Option<NurbsCurve>> {
     use crate::curve::curve::CurveKind;
-    let Some(curve) = edge::curve(b, e)? else {
-        return Ok(None);
-    };
     let line;
     let base = match curve.kind() {
         CurveKind::BSpline(c) => c,
