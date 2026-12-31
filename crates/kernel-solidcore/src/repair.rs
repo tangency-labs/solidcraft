@@ -972,13 +972,15 @@ fn patch_holes(
                 along.push(edges.get(k).cloned().unwrap_or_default());
                 h.patched = true;
             }
+            // A cancel is no reason of the hole's: it ends the repair.
+            Err(e @ KernelError::Stopped(_)) => return Err(e),
             Err(e) => h.why = Some(e.to_string()),
         }
     }
     if patches.is_empty() {
         return Ok((body, None));
     }
-    refuse_doubled_sheet(&body, &along, source)?;
+    refuse_doubled_sheet(&body, &along, &patches, source)?;
     let mut all: Vec<&Body> = vec![&body];
     all.extend(patches.iter());
     // A patch's edges are the hole's own: they meet within those edges' tolerances.
@@ -990,11 +992,12 @@ fn patch_holes(
 /// before they are sewn in: SMLib cannot sew a sheet and a patch lying on it when they are all
 /// there is, and beside another shell the closed pair hides behind that shell's volume. `source`
 /// is, for each face of `body`, the face of the part given to the repair it is.
-fn refuse_doubled_sheet(body: &Body, along: &[Vec<usize>], source: &[Option<usize>]) -> Result<()> {
+fn refuse_doubled_sheet(body: &Body, along: &[Vec<usize>], patches: &[Body], source: &[Option<usize>]) -> Result<()> {
     let at = body.outline_bounds();
     let (min, max) = ([at.min.x, at.min.y, at.min.z], [at.max.x, at.max.y, at.max.z]);
-    let doubled =
-        solidcore_ops::record_check::sheet_doubled_by(body.record(), along, min, max).map_err(|e| crate::body::ops_failure("patch holes", e))?;
+    let fills: Vec<_> = patches.iter().map(Body::record).collect();
+    let doubled = solidcore_ops::record_check::sheet_doubled_by(body.record(), along, &fills, min, max)
+        .map_err(|e| crate::body::ops_failure("patch holes", e))?;
     let Some(doubled) = doubled else { return Ok(()) };
     let mut faces: Vec<usize> = doubled.iter().filter_map(|&f| source.get(f).copied().flatten()).collect();
     faces.sort_unstable();
@@ -1897,7 +1900,7 @@ mod tests {
         let open = crate::surfaces::remove_faces(&hollow, &[face_at_height(hollow.record(), 8.0)]).unwrap();
         let loops = free_loops(&open);
         assert_eq!(loops.len(), 1);
-        refuse_doubled_sheet(&open, &loops, &[]).unwrap();
+        refuse_doubled_sheet(&open, &loops, &[], &[]).unwrap();
         assert!((measure(&hollow).unwrap().volume - 3400.0).abs() < 1e-6);
     }
 
@@ -1905,6 +1908,29 @@ mod tests {
     fn free_loops(body: &Body) -> Vec<Vec<usize>> {
         let r = body.record();
         loops_of(r, &free_edges(r).unwrap()).iter().map(|l| l.iter().map(|&e| e as usize).collect()).collect()
+    }
+
+    /// Converting the loose sheet to a spline keeps its two trims. Their common patch
+    /// duplicates 10 × 10 − 4 × 4 mm² without enclosing any volume, even beside a real box.
+    #[test]
+    fn a_loose_spline_sheet_with_a_hole_is_not_its_own_lid() {
+        let block = box_solid(Vec3::new(5.0, 5.0, 0.0), Vec3::new(15.0, 15.0, 10.5)).unwrap();
+        let plate = cut(&block, &box_solid(Vec3::new(8.0, 8.0, -1.0), Vec3::new(12.0, 12.0, 11.0)).unwrap());
+        let sheet = copy_faces(&plate, &[Vec3::new(6.0, 6.0, 10.5)]).unwrap();
+        let solid = box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 10.0)).unwrap();
+        let open = crate::surfaces::remove_faces(&solid, &[face_at_height(solid.record(), 10.0)]).unwrap();
+        let part = stitch(&[&open, &sheet], 0.001).unwrap();
+        let opts = RepairOptions { gap: 0.2, patch_holes: true, heal_first: true };
+        for input in [&sheet, &part] {
+            let loose = face_at_height(input.record(), 10.5);
+            let (record, _) = solidcore_ops::surface_cvs::convert_faces(input.record(), &[loose]).unwrap();
+            assert!(matches!(record.faces[loose].surface, b::Surface::Spline { .. }));
+            assert_eq!(record.faces[loose].loops.len(), 2);
+            let converted = Body::from_record(record.clone()).unwrap();
+            let err = repair(&converted, &opts).unwrap_err();
+            assert!(matches!(&err, KernelError::Repair(RepairRefusal::LooseFaces { faces }) if *faces == [loose]), "{err}");
+            assert_eq!(converted.record(), &record);
+        }
     }
 
     /// A loose sheet with a hole in it: patches that close both its loops only double it, a patch on
@@ -1917,11 +1943,11 @@ mod tests {
         let loops = free_loops(&sheet);
         assert_eq!((sheet.face_count(), loops.len()), (1, 2));
         for alone in &loops {
-            refuse_doubled_sheet(&sheet, std::slice::from_ref(alone), &[Some(0)]).unwrap();
+            refuse_doubled_sheet(&sheet, std::slice::from_ref(alone), &[], &[Some(0)]).unwrap();
         }
         let opts = RepairOptions { gap: 0.2, patch_holes: true, heal_first: true };
         // A patch on each loop, and the one patch with the hole in it that the repair makes.
-        for err in [refuse_doubled_sheet(&sheet, &loops, &[Some(0)]).unwrap_err(), repair(&sheet, &opts).unwrap_err()] {
+        for err in [refuse_doubled_sheet(&sheet, &loops, &[], &[Some(0)]).unwrap_err(), repair(&sheet, &opts).unwrap_err()] {
             assert!(matches!(&err, KernelError::Repair(RepairRefusal::LooseFaces { faces }) if *faces == [0]), "{err}");
         }
 

@@ -6,6 +6,7 @@ use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::Mesh;
 pub mod cage_check;
+pub mod chain_curve;
 pub mod edit;
 pub mod fitting;
 pub mod hierarchy;
