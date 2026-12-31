@@ -451,6 +451,55 @@ fn a_large_base_flange_keeps_a_small_corner_round_in_the_body_and_flat() {
     assert_eq!(dxf_entities(&mut s), (4, 1, 0));
 }
 
+/// #42313: a round on a corner far from any bend takes only the corner, also where an edge flange
+/// along the sheet stops a few thousandths of a millimetre short of its edge's ends, a tear relief
+/// beside each end. No wall of the round reaches or ends the flange's bend, and the bend stays. It
+/// was taken out whole and the round refused: at 0.01 mm the sheet's panels showed the bend's
+/// 2π mm² × 166.98 mm less than the body (at 0.02 mm the round built). The parts are the issue's
+/// (an L of legs 65 and 100 long, 1000 deep, 2 thick, a 70 × 90 tab on the end of its bottom leg,
+/// a 60 mm flange along that end, a 20 mm round on the tab's far corner) and one with no tab,
+/// rounded at the bottom leg's other end. Each corner loses the part of an r × r square outside
+/// the quarter circle, through the sheet: t r² (1 - π/4).
+#[test]
+fn a_round_far_from_a_bend_that_stops_a_hair_short_of_its_ends_keeps_the_bend() {
+    // (thickness, bend radius, bottom leg, tab, flange position, setbacks, corner picked, round)
+    let parts = [
+        (2.0, 1.0, 100.0, true, "inside", 0.005, [170.0, 1.0, 410.0], 20.0),
+        (2.0, 1.0, 100.0, true, "inside", 0.01, [170.0, 1.0, 410.0], 20.0),
+        (2.0, 1.0, 100.0, true, "inside", 0.02, [170.0, 1.0, 410.0], 20.0),
+        (1.0, 0.5, 150.0, false, "middle", 0.002, [150.0, 0.5, -500.0], 5.0),
+    ];
+    for (t, radius, leg, tab, position, setback, corner, r) in parts {
+        let mut s = session();
+        let mm = |v: f64| format!("{v} mm");
+        run(&mut s, "sheet.manage_rules", json!({"name": "R1", "thickness": mm(t), "k_factor": 0.3, "bend_radius": mm(radius), "active": true}));
+        run(&mut s, "sketch.create", json!({"name": "S1", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 65], [0, 0], [leg, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let base = json!({"type": "contour", "sketch": "S1", "curves": ["l1", "l2"], "distance": 500, "symmetric": true, "orientation": "side2", "body_name": "Plate"});
+        run(&mut s, "sheet.flange", base);
+        let mut end = leg;
+        if tab {
+            run(&mut s, "sketch.create", json!({"name": "T1", "plane": {"origin": [leg, t, 500], "x_dir": [1, 0, 0], "y_dir": [0, 0, -1]}}));
+            run(&mut s, "sketch.line", json!({"points": [[0, 0], [70, 0], [70, 90], [0, 90]], "closed": true}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "sheet.tab", json!({"sketch": "T1"}));
+            end += 70.0;
+        }
+        let flange = json!({
+            "type": "edge", "edges": [[end / 2.0, t, 500]], "height": 60, "height_from": "inner", "position": position,
+            "bend_relief_shape": "tear", "start_setback": mm(setback), "end_setback": mm(setback)
+        });
+        run(&mut s, "sheet.flange", flange);
+        let before = exact_volume(&s);
+        run(&mut s, "solid.fillet", json!({"edges": [corner], "radius": r}));
+
+        let removed = before - exact_volume(&s);
+        let want = t * r * r * (1.0 - PI / 4.0);
+        assert!((removed - want).abs() < 1e-6, "setback {setback}, tab {tab}: removed {removed} mm³, expected {want}");
+    }
+}
+
 /// A round in an inside corner of a cut-out through the sheet (#20612) gives the corner some of
 /// its material back: it is an arc of the cut-out in the flat, as a round on a corner of the
 /// sheet's outline is, and the sheet unfolds and folds again with it.
@@ -4492,6 +4541,39 @@ fn a_small_hole_through_a_bend_takes_no_more_than_itself() {
             json!({"radius": r, "height": radius + t + 40.0, "base": [at[0], at[1], -10], "axis": "Z", "operation": "cut"}),
         );
         assert!((exact_volume(&s) - want).abs() < 0.01, "{} vs {want}", exact_volume(&s));
+    }
+}
+
+/// Holes straight down through a bend that meet older cuts there (#41632). The first: the last of
+/// three holes runs from the bend onto the flat, where both edges of its rim show the one place at
+/// which its wall stops leaning. The second: a hole across the strip, 0.189 wide, between two
+/// slots, whose walls the slots part, so that no part's outline closes alone. The hole takes every
+/// fibre of the sheet (a line square to it through its thickness) that it meets. The volumes are
+/// what is left of those fibres, integrated over the bend and the flats apart from the kernel.
+#[test]
+fn a_hole_through_a_bend_that_meets_older_cuts_there_is_cut() {
+    let hole = |x: f64, y: f64, r: f64| ("solid.cylinder", json!({"radius": r, "height": 70, "base": [x, y, -10], "axis": "Z", "operation": "cut"}));
+    let slot = |x: f64, length: f64, width: f64| {
+        ("solid.box", json!({"corner": [x, -5, -10], "length": length, "width": width, "height": 16, "operation": "cut"}))
+    };
+    let holes = [hole(253.947, 3.11, 4.102), hole(239.558, 8.302, 5.91), hole(245.548, 8.95, 3.988)];
+    let slots = [slot(6.173, 3.661, 18.0), slot(16.971, 5.088, 18.0), slot(8.53, 8.252, 17.5), hole(15.861, 2.393, 2.059)];
+    for (size, (t, k, radius), cuts, want) in
+        [([400.0, 240.0], (1.0, 0.44, 10.0), &holes[..], 105_410.991), ([100.0, 60.0], (2.0, 0.33, 3.0), &slots[..], 16_587.250)]
+    {
+        let mut s = session();
+        rule(&mut s, "Q", t, k, radius, 0.5);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": size}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+        run(&mut s, "sheet.flange", json!({"edges": [[size[0] / 2.0, 0, t]], "height": 30}));
+        for (command, params) in cuts {
+            run(&mut s, command, params.clone());
+        }
+        // The outlines' curves in the bend are fitted through points, not held exactly.
+        assert!((exact_volume(&s) - want).abs() < 0.05, "{} vs {want}", exact_volume(&s));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     }
 }
 
