@@ -43201,16 +43201,17 @@ fn repaired_mesh(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<(Vec<Vec3
 }
 
 /// Whether Repair mesh would close this mesh: the refusal of an open mesh names the option only
-/// when following that advice converts it (a lone flat sheet stays open after the repair).
+/// when following that advice converts it (a lone flat sheet stays open after the repair). Asked
+/// with a small part of the repair's work limit: `None` where a mesh needs more to tell.
 #[cfg(feature = "mesh-convert")]
-fn repair_closes(positions: &[Vec3], triangles: &[[u32; 3]]) -> bool {
-    repair_mesh(positions, triangles).is_ok_and(|repair| repair.report.closed())
+fn repair_closes(positions: &[Vec3], triangles: &[[u32; 3]]) -> Option<bool> {
+    solidcraft_feature_mesh_fit::ops::mesh::repair_closes(positions, triangles).unwrap_or(Some(false))
 }
 
 /// A build without `mesh-convert` (the kernel stub build) has no mesh repair.
 #[cfg(not(feature = "mesh-convert"))]
-fn repair_closes(_: &[Vec3], _: &[[u32; 3]]) -> bool {
-    false
+fn repair_closes(_: &[Vec3], _: &[[u32; 3]]) -> Option<bool> {
+    Some(false)
 }
 
 /// A build without `mesh-convert` (the kernel stub build) has no mesh repair.
@@ -47009,12 +47010,18 @@ fn eval_feature_kind(
                 // The repair is shown to close the mesh (`repair_closes`); whether the closed mesh then
                 // converts is not promised, so the hint names only what the repair does.
                 const HINT: &str = "; Repair mesh first (under Options) closes this mesh, filling its holes and dropping repeated facets: turn it on and convert again";
+                // Where finding out would take most of the repair's own work, nothing is promised.
+                const MAYBE: &str = "; Repair mesh first (under Options) may close this mesh: turn it on and convert again";
                 let about_edges = |why: &str| why.contains("must be closed") || why.contains("is not closed") || why.contains("is not manifold");
-                let closes = || repair_closes(positions, triangles);
+                let hint = || match repair_closes(positions, triangles) {
+                    Some(true) => HINT,
+                    Some(false) => "",
+                    None => MAYBE,
+                };
                 match error {
-                    DocError::Invalid(why) if about_edges(&why) && closes() => DocError::Invalid(why + HINT),
-                    DocError::Kernel(kernel::KernelError::Invalid(why)) if about_edges(&why) && closes() => {
-                        DocError::Kernel(kernel::KernelError::Invalid(why + HINT))
+                    DocError::Invalid(why) if about_edges(&why) => DocError::Invalid(why + hint()),
+                    DocError::Kernel(kernel::KernelError::Invalid(why)) if about_edges(&why) => {
+                        DocError::Kernel(kernel::KernelError::Invalid(why + hint()))
                     }
                     other => other,
                 }
