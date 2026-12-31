@@ -478,7 +478,7 @@ pub(crate) fn unique_surface_foot(
     let v_periodic = periodic[1] != 0 && dv.is_finite() && dv > 0.0;
     let u_tol = crate::math::EFF_ZERO * (1.0 + du.abs());
     let v_tol = crate::math::EFF_ZERO * (1.0 + dv.abs());
-    let mut kept = Vec::with_capacity(sols.len());
+    let mut kept = Vec::new();
     for &s in sols {
         if !is_periodic_seam_clamp(
             k, surface, domain, u_periodic, v_periodic, u_tol, v_tol, s, target,
