@@ -1325,10 +1325,21 @@ fn check_turned_foot_parts([below, above]: &[(&str, Body); 2], up: f64, case: &s
     // Down: below are the bottom, four sides, the two facets, the flat top and the cap; the same
     // 13 corners; the slab's 12 edges, the foot's 5, and 3 from the slab's corners to the foot.
     // Above is the tower, a five-sided prism.
+    //
+    // A split keeps the caps apart from the flat top. A cut makes one face of what lies in one
+    // plane: up, that leaves a plain block; down, the bottom, four sides, the two facets and one
+    // top, with the slab's 8 corners and the 2 where the facets meet the foot, the slab's 12 edges,
+    // the foot's edge between those 2, and the 3 from the slab's corners.
+    let below_counts = match (up > 0.0, below.0 == "cut below") {
+        (true, false) => [8, 19, 13],
+        (true, true) => [6, 12, 8],
+        (false, false) => [9, 20, 13],
+        (false, true) => [8, 16, 10],
+    };
     let want = if up > 0.0 {
-        [(4000.0, 1, [8, 19, 13]), (274.8 + wedge, 2, [12, 23, 14])]
+        [(4000.0, 1, below_counts), (274.8 + wedge, 2, [12, 23, 14])]
     } else {
-        [(4000.0 - wedge, 1, [9, 20, 13]), (274.8, 1, [7, 15, 10])]
+        [(4000.0 - wedge, 1, below_counts), (274.8, 1, [7, 15, 10])]
     };
     // The face made of two facets lies within 1e-7 of them (Convert Mesh's own bound), over their
     // area 60 + 29.97. The integration adds a rounding of the volume.
