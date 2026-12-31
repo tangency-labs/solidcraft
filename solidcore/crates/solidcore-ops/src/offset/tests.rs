@@ -10940,6 +10940,55 @@ fn a_top_under_a_rib_bored_sideways_over_its_round_does_not_fill_the_hole() {
     }
 }
 
+/// solidcraft#43175: [`block_with_a_rib_bored_sideways_over_its_round`] with the hole at z 25
+/// (from 23.8) moves the same turned 45 degrees about X as it does along the axes. A rigid
+/// turn changes no volume and no height above the top, so each move gives what it gives
+/// unturned:
+/// - by 3.5: the top at 23.5 is 0.3 under the hole. Built:
+///   56400 - 115.884 992 + 405 - 14.4 pi = 56 643.876 074. Turned, the hole's axis still runs
+///   along X and its round section fills a square of 2.4 square to Y and Z; the lowest corner
+///   of that square lies 1.2 sqrt(2) = 1.697 under the axis along the top's normal, 3.303 over
+///   the top, where the hole itself comes down to 3.8: read from the box, the move was refused.
+/// - by 4: the top at 24 would fill the hole's lowest 0.2. Refused, the part as it was.
+#[test]
+fn a_top_under_a_bored_rib_turned_off_the_axes_moves_as_it_does_along_them() {
+    all_fixes();
+    let part =
+        |top: f64| 2400.0 * top - (1.0 - PI / 4.0) * 9.0 * 60.0 + 90.0 * (28.0 - top) - PI * 14.4;
+    let turn = turned_by([1.0, 0.0, 0.0], 45.0);
+    let on_top = [5.0, 30.0, 20.0];
+    for (d, builds) in [(3.5, true), (4.0, false)] {
+        let want = if builds { part(20.0 + d) } else { part(20.0) };
+        let mut volumes = Vec::new();
+        for turned in [false, true] {
+            let b = block_with_a_rib_bored_sideways_over_its_round(25.0);
+            let at = if turned {
+                b.transform(&turn).unwrap();
+                turned_point(&turn, on_top)
+            } else {
+                on_top
+            };
+            assert!(rel(volume(&b), part(20.0)) < 1e-9, "turned {turned}");
+            let o = order(&b);
+            let top = through(&b, &o, at);
+            let moved = offset_faces(&b, &o, &[top], d);
+            assert_eq!(moved.is_ok(), builds, "turned {turned} by {d}: {moved:?}");
+            let got = volume(&b);
+            assert!(
+                rel(got, want) < 1e-9,
+                "turned {turned} by {d}: {got} against {want}"
+            );
+            assert!(b.is_manifold_solid().unwrap());
+            b.check_solid().unwrap();
+            volumes.push(got);
+        }
+        assert!(
+            rel(volumes[0], volumes[1]) < 1e-6,
+            "by {d}: {volumes:?} along the axes and turned"
+        );
+    }
+}
+
 /// A picked blend that is no clean round moves as a face, as it did before rounds were
 /// recognised (solidcraft#23043): Offset Face refuses no face it moved before. The step
 /// z = 20 of [`l_prism_with_a_concave_fillet`] split by the plane x = 50 leaves the fillet's

@@ -2371,6 +2371,11 @@ fn edge_curves(b: &Brep, edges: &[EdgeId]) -> Result<Vec<LoopCurve>> {
 /// Not upstream (solidcraft#43175): upstream takes the edges' curves whole. An edge cut by a
 /// boolean keeps the curve it was cut from, and a straight one's curve is a line without ends,
 /// so the curves did not join up and no cap was made. A closed edge's curve is taken as it is.
+///
+/// # Errors
+/// [`DefeatureFailure::LoopNotPlanar`] with the cut's refusal as its cause, where an edge's
+/// curve cannot be cut to the edge (a Hermite, conic, iso or composite curve has no cut of its
+/// own): no cap is made from a curve that runs past its edge.
 fn cap_curves(k: &Kernel, b: &Brep, edges: &[EdgeId]) -> Result<Vec<LoopCurve>> {
     let mut out = edge_curves(b, edges)?;
     for (&e, (curve, interval)) in edges.iter().zip(&mut out) {
@@ -2379,15 +2384,13 @@ fn cap_curves(k: &Kernel, b: &Brep, edges: &[EdgeId]) -> Result<Vec<LoopCurve>> 
         }
         // (a line stays a line and an arc an arc, so that later steps still know the edge)
         let (mut cut, mut part) = (curve.clone(), *interval);
-        match cut.trim(k, &mut part, TrimMode::Notify) {
-            Ok(()) => {}
-            Err(e) if e.is_unported_or_cancelled() => return Err(e),
-            // a kind of curve that cannot be cut itself
-            Err(_) => match edge::create_trimmed_nurbs_curve(k, b, e)? {
-                Some(piece) => cut = piece,
-                None => continue,
-            },
-        }
+        cut.trim(k, &mut part, TrimMode::Notify).map_err(|e| {
+            if e.is_unported_or_cancelled() {
+                e
+            } else {
+                limit_error(DefeatureFailure::LoopNotPlanar, Some(e))
+            }
+        })?;
         *interval = cut.natural_interval();
         *curve = cut;
     }
@@ -3402,6 +3405,44 @@ mod tests {
             limit_of(&error),
             Some(DefeatureFailure::PatchFaceNotCopied { face: sources[0] })
         );
+    }
+
+    /// A Hermite curve has no cut of its own (`SmCurve::Trim` of the base class refuses), so an
+    /// edge on a part of one gives no curve for a cap: the loop's limit with the cut's refusal
+    /// as its cause, and not the whole curve. The same curve over its whole interval is taken
+    /// as it is.
+    #[test]
+    fn a_cap_over_an_edge_whose_curve_cannot_be_cut_is_refused() {
+        use crate::curve::hermite_curve::HermiteCurve;
+
+        let k = &mut Kernel::default();
+        let mut b = create_box(k, Point3::ZERO, 1.0, 2.0, 3.0).unwrap();
+        let e = bp1::edges(&b, None)
+            .unwrap()
+            .into_iter()
+            .find(|&e| !edge::is_closed(&b, e).unwrap())
+            .unwrap();
+        let curve = Curve::from(HermiteCurve::new(
+            Point3::ZERO,
+            Vec3::X,
+            Point3::new(1.0, 0.0, 0.0),
+            Vec3::X,
+            3,
+        ));
+        let whole = curve.natural_interval();
+        let half = Extent1d::from_min_max(whole.min(), whole.mid());
+        b.edge_mut(e).unwrap().curve = Some(curve);
+
+        b.edge_mut(e).unwrap().interval = whole;
+        let kept = cap_curves(k, &b, &[e]).unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].1, whole);
+
+        b.edge_mut(e).unwrap().interval = half;
+        let error = cap_curves(k, &b, &[e]).unwrap_err();
+        assert_eq!(limit_of(&error), Some(DefeatureFailure::LoopNotPlanar));
+        assert!(error.cause().is_some(), "the cut's refusal is kept");
+        assert!(!error.is_unported_or_cancelled());
     }
 
     fn shares_vertex(b: &Brep, a: EdgeId, z: EdgeId) -> bool {

@@ -8074,20 +8074,22 @@ fn plane_reaches_inside(
 ///
 /// - A flat face bounded by lines has it at a vertex: the least of its vertices' heights
 ///   ([`height`], with that vertex's tolerance and the rounding), exact however the body lies.
+/// - Any other flat face, and a face of a cylinder or a cone, has it on its boundary
+///   ([`lowest_on_boundary`]): exact however the body lies, where every edge's curve can be
+///   measured along the normal.
 /// - Any other face has it from its tight box (`SmFace::CalculateTightBoundingBox`: the
-///   vertices, each edge's own tight box, and, for a surface that is no plane, the surface's
-///   own lowest and highest points inside the face's trim), as far as that box reaches down
-///   along the normal (`Extent3d::span_along`). A circle's or an ellipse's lowest point comes
-///   from the edge's box; a cylinder or a cone has its lowest point on an edge (a ruling ends on
-///   two), so the edges would do; a sphere, a torus, a surface of revolution or a spline can
-///   have it inside the face, and need the face's own part of the box. The box is square to
-///   the axes: along a normal that runs with an axis this is the face's lowest point, and
-///   along any other it is a corner of the box, at the face's lowest point or under it, so a
-///   face is never passed that the plane reaches.
+///   vertices, each edge's own tight box, and the surface's own lowest and highest points
+///   inside the face's trim), as far as that box reaches down along the normal
+///   (`Extent3d::span_along`). A sphere, a torus, a surface of revolution, an extrusion, a
+///   blend or a spline can have its lowest point inside the face, and needs the face's own
+///   part of the box. The box is square to the axes: along a normal that runs with an axis
+///   this is the face's lowest point, and along any other it is a corner of the box, at the
+///   face's lowest point or under it, so a face is never passed that the plane reaches.
 ///
 /// # Errors
 ///
-/// Those of the topology queries and of the face's tight box.
+/// Those of the topology queries, of the edges' reach along the normal and of the face's
+/// tight box.
 fn lowest_above(k: &Kernel, b: &Brep, f: FaceId, p: consumed::Plane) -> Result<(f64, f64)> {
     if consumed::plane(b, f)?.is_some() {
         let mut lines = true;
@@ -8107,9 +8109,56 @@ fn lowest_above(k: &Kernel, b: &Brep, f: FaceId, p: consumed::Plane) -> Result<(
             return Ok(least);
         }
     }
+    if let Some(low) = lowest_on_boundary(k, b, f, p)? {
+        return Ok((low, 0.0));
+    }
     let tight = crate::query::api_queries::face_bounding_box(k, b, f, true)?;
     let [low, _] = tight.span_along(p.origin, p.normal);
     Ok((low, 0.0))
+}
+
+/// (not in the fork, solidcraft#43175) The height above the plane `p` of the lowest point of
+/// face `f` where that point lies on the face's boundary: the least of its vertices' heights
+/// and of how far down each of its edges reaches along the normal
+/// ([`crate::query::edge::span_along`]: the edge's curve measured in the plane's own frame, so
+/// a circle's lowest point is the circle's however the body lies).
+///
+/// A plane, a cylinder and a cone are made of straight lines (any line of a plane, the
+/// rulings of the other two), and the height changes evenly along a line. Each point of the
+/// face lies on such a line, and the piece of the line inside the face ends on the face's
+/// boundary both ways, so no point of the face is lower than the lower of those two ends.
+///
+/// `None` for a face on any other surface (as the kernel holds it: a cylinder kept as a
+/// surface of revolution, an extrusion or a spline is one), for a face without edges, and
+/// where an edge cannot be measured (no curve, or a curve that is not a line, a conic
+/// section or a B-spline).
+///
+/// # Errors
+///
+/// Those of the topology queries and of the edges' reach along the normal.
+fn lowest_on_boundary(k: &Kernel, b: &Brep, f: FaceId, p: consumed::Plane) -> Result<Option<f64>> {
+    if !matches!(
+        b.face(f)?.surface.as_ref().map(Surface::kind),
+        Some(SurfaceKind::Plane(_) | SurfaceKind::Cone(_))
+    ) {
+        return Ok(None);
+    }
+    let edges = face_edges(b, f)?;
+    if edges.is_empty() {
+        return Ok(None);
+    }
+    let mut least = f64::INFINITY;
+    for e in edges {
+        let Some([low, _]) = crate::query::edge::span_along(k, b, e, p.origin, p.normal)? else {
+            return Ok(None);
+        };
+        least = least.min(low);
+    }
+    // (a cone's tip is a vertex on no edge that has a curve to measure)
+    for v in crate::topology::face::p4::vertices(b, f, None, false, None)? {
+        least = least.min(p.normal.dot(vertex::point(b, v)? - p.origin));
+    }
+    Ok(least.is_finite().then_some(least))
 }
 
 impl OffsetFacesExecutive {
