@@ -27637,8 +27637,8 @@ fn rounded_slot_mouth(upright: f64, lean: f64, hand: f64) -> Body {
     b
 }
 
-/// What a round of `r` on the rim of [`rounded_slot_mouth`] takes off, `r` past `upright`. At `u`
-/// from the slot's side its section is `r - sqrt(r^2 - (r - u)^2)` deep. It runs from the plate's
+/// What a round of `r` on the rim of [`rounded_slot_mouth`] takes off. At `u` from the slot's side,
+/// up to `r`, its section is `r - sqrt(r^2 - (r - u)^2)` deep. It runs from the plate's
 /// front, 20 before the wall's foot, to the wall's front run on below the plate's top, `lean` z
 /// further at the depth z, and to the wall's rounded corner, which stands
 /// `upright - sqrt(upright^2 - (upright - u)^2)` further back square to the front. The section's
@@ -27647,7 +27647,7 @@ fn rounded_slot_mouth(upright: f64, lean: f64, hand: f64) -> Body {
 fn slot_rim_round_takes_off(upright: f64, lean: f64, r: f64) -> f64 {
     let arc = |radius: f64, u: f64| radius - det::sqrt((2.0 * radius - u) * u);
     let n = 2000;
-    let step = det::sqrt(upright) / f64::from(n);
+    let step = det::sqrt(upright.min(r)) / f64::from(n);
     let corner: f64 = (0..=n)
         .map(|i| {
             let s = step * f64::from(i);
@@ -27767,21 +27767,18 @@ fn a_foot_round_follows_a_slot_rim_round_that_ends_on_the_wall() {
 }
 
 /// [`rounded_slot_mouth`] with a narrow slot: the slot's side x = 0 stops at y = `inner`, and the
-/// slot's next wall, the plane y = `inner`, goes on from there square to it, as high as the wall.
-fn narrow_slot_mouth(upright: f64, lean: f64, hand: f64, inner: f64) -> Body {
+/// slot's next wall goes on from there, as high as the wall. It is the plane y = `inner` at `turn` 0,
+/// and at another `turn` y = `inner` + `turn` u, u the distance from the slot's side into the part.
+fn narrow_slot_mouth(upright: f64, lean: f64, hand: f64, inner: f64, turn: f64) -> Body {
     use solidcore_ops::{boolean::boolean, BooleanOp};
 
-    let prism = |corners: &[[f64; 2]], along: f64, length: f64| {
+    let prism = |corners: &[[f64; 3]], along: [f64; 3], length: f64| {
         let profile: Vec<Curve> = (0..corners.len())
-            .map(|i| {
-                let [a, b] = [corners[i], corners[(i + 1) % corners.len()]];
-                Curve::Line {
-                    start: [0.0, a[0], a[1]],
-                    end: [0.0, b[0], b[1]],
-                }
+            .map(|i| Curve::Line {
+                start: corners[i],
+                end: corners[(i + 1) % corners.len()],
             })
             .collect();
-        let along = [along, 0.0, 0.0];
         extrude(&profile, along, length, 0.0, DraftCorner::default(), true).unwrap()
     };
     let beside = [
@@ -27791,11 +27788,17 @@ fn narrow_slot_mouth(upright: f64, lean: f64, hand: f64, inner: f64) -> Body {
         [10.0 * lean, 10.0],
         [0.0, 0.0],
         [-20.0, 0.0],
+    ]
+    .map(|[y, z]| [0.0, y, z]);
+    let behind = [
+        [0.0, inner, -10.0],
+        [0.0, 20.0, -10.0],
+        [-10.0 * hand, 20.0, -10.0],
+        [-10.0 * hand, inner - 10.0 * turn, -10.0],
     ];
-    let behind = [[inner, -10.0], [20.0, -10.0], [20.0, 10.0], [inner, 10.0]];
     let b = boolean(
-        prism(&beside, hand, 20.0),
-        prism(&behind, -hand, 10.0),
+        prism(&beside, [hand, 0.0, 0.0], 20.0),
+        prism(&behind, [0.0, 0.0, 1.0], 20.0),
         BooleanOp::Union,
     );
     let b = b.unwrap().unwrap();
@@ -27806,11 +27809,16 @@ fn narrow_slot_mouth(upright: f64, lean: f64, hand: f64, inner: f64) -> Body {
 
 /// What a round of `r` on the rim of [`narrow_slot_mouth`] takes off: what it takes off beside a
 /// wide slot ([`slot_rim_round_takes_off`]) less what of that lies behind the slot's next wall run
-/// on, y > `inner`. At the depth `t` and `u` from the slot's side the round ends at
-/// `-lean t + square arc(upright, u)`, `arc(a, u) = a - sqrt((2 a - u) u)` up to `u = a` and none
-/// past it, and `u` runs to `arc(r, t)`. Over `u` the integral is in closed form, over `t`
-/// Simpson's rule.
-fn narrow_slot_rim_round_takes_off(upright: f64, lean: f64, inner: f64, r: f64) -> f64 {
+/// on. At the depth `t` and `u` from the slot's side the round ends at `-lean t + square
+/// arc(upright, u)`, `arc(a, u) = a - sqrt((2 a - u) u)` up to `u = a` and none past it, and `u` runs
+/// to `arc(r, t)`. It is behind that wall up to one `u`, found by halving. Over `u` the integral is
+/// in closed form, over `t` Simpson's rule.
+fn narrow_slot_rim_round_takes_off(
+    upright: f64,
+    lean: f64,
+    [inner, turn]: [f64; 2],
+    r: f64,
+) -> f64 {
     let arc = |radius: f64, u: f64| radius - det::sqrt((2.0 * radius - u) * u);
     // the integral of `arc(upright, .)` from 0 to `u`
     let under_arc = |u: f64| {
@@ -27833,15 +27841,21 @@ fn narrow_slot_rim_round_takes_off(upright: f64, lean: f64, inner: f64, r: f64) 
                 i if i % 2 == 1 => 4.0,
                 _ => 2.0,
             };
-            // up to where the end reaches the wall behind, or all of the round's width
-            let short = (inner + lean * t) / square;
-            let width = arc(r, t.min(r));
-            let u = if short > 0.0 {
-                width.min(arc(upright, short.min(upright))).max(0.0)
-            } else {
-                width
-            };
-            weight * ((-lean * t - inner) * u + square * under_arc(u))
+            let past =
+                |u: f64| -lean * t - inner - turn * u + square * arc(upright, u.min(upright));
+            let (mut low, mut high) = (0.0, arc(r, t.min(r)).max(0.0));
+            if past(high) < 0.0 {
+                for _ in 0..60 {
+                    let middle = 0.5 * (low + high);
+                    if past(middle) > 0.0 {
+                        low = middle;
+                    } else {
+                        high = middle;
+                    }
+                }
+            }
+            let u = high;
+            weight * ((-lean * t - inner - 0.5 * turn * u) * u + square * under_arc(u))
         })
         .sum::<f64>()
         * step
@@ -27858,18 +27872,26 @@ fn narrow_slot_rim_round_takes_off(upright: f64, lean: f64, inner: f64, r: f64) 
 fn a_slot_rim_round_past_the_slot_s_inner_corner_ends_on_the_next_wall() {
     rig_fixes();
     let lean = -0.75;
-    for (upright, inner, r) in [
+    for (upright, inner, turn, r) in [
         // on the upright's round and the next wall
-        (2.0, 3.0, 1.0),
-        (0.5, 0.7, 0.3),
+        (2.0, 3.0, 0.0, 1.0),
+        (0.5, 0.7, 0.0, 0.3),
         // on the wall's front too
-        (2.0, 3.0, 3.0),
-        (0.5, 0.7, 0.6),
-        (0.5, 1.0, 2.0),
+        (2.0, 3.0, 0.0, 3.0),
+        (0.5, 0.7, 0.0, 0.6),
+        (0.5, 1.0, 0.0, 2.0),
+        // the round's line on the slot's side ends where the upright's round and the front meet
+        (2.0, 3.0, 0.0, 2.0),
+        (0.5, 0.7, 0.0, 0.5),
+        // the next wall not square to the slot's side, turned either way
+        (2.0, 3.0, 0.5, 1.0),
+        (2.0, 3.0, -0.25, 1.0),
+        (2.0, 3.0, 0.5, 3.0),
+        (2.0, 3.0, -0.25, 3.0),
     ] {
         for hand in [-1.0, 1.0] {
-            let what = format!("upright {upright} inner {inner} r {r} hand {hand}");
-            let b = narrow_slot_mouth(upright, lean, hand, inner);
+            let what = format!("upright {upright} inner {inner} turn {turn} r {r} hand {hand}");
+            let b = narrow_slot_mouth(upright, lean, hand, inner, turn);
             let before = volume(&b);
             assert_eq!(
                 faces_edges_vertices(&b.to_record().unwrap().0),
@@ -27881,10 +27903,13 @@ fn a_slot_rim_round_past_the_slot_s_inner_corner_ends_on_the_next_wall() {
             assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
             let record = b.to_record().unwrap().0;
             assert_eq!(record.shells.len(), 1, "{what}");
-            assert_eq!(faces_edges_vertices(&record), (13, 33, 22), "{what}");
+            // (there the end has no edge on the front, nor the corner between that and its others)
+            let through = usize::from((r - upright).abs() < 1e-9);
+            let expected = (13, 33 - through, 22 - through);
+            assert_eq!(faces_edges_vertices(&record), expected, "{what}");
             assert_eq!(faces_on_cylinders_of(&record, r), 1, "{what}");
             let removed = before - volume(&b);
-            let expected = narrow_slot_rim_round_takes_off(upright, lean, inner, r);
+            let expected = narrow_slot_rim_round_takes_off(upright, lean, [inner, turn], r);
             assert!(
                 (removed - expected).abs() < 1e-7 * expected,
                 "{what}: took {removed}, expected {expected}"
@@ -27912,7 +27937,7 @@ fn a_foot_round_at_a_narrow_slot_ends_on_the_slot_s_next_wall() {
     ] {
         for hand in [-1.0, 1.0] {
             let what = format!("upright {upright} inner {inner} r {r} hand {hand}");
-            let b = narrow_slot_mouth(upright, lean, hand, inner);
+            let b = narrow_slot_mouth(upright, lean, hand, inner, 0.0);
             let before = volume(&b);
             let on_foot = upright * (1.0 - half);
             let picked = [
@@ -27926,7 +27951,9 @@ fn a_foot_round_at_a_narrow_slot_ends_on_the_slot_s_next_wall() {
             let record = b.to_record().unwrap().0;
             assert_eq!(record.shells.len(), 1, "{what}");
             assert_eq!(faces_edges_vertices(&record), (16, 40, 26), "{what}");
-            let removed = narrow_slot_rim_round_takes_off(upright, lean, inner, r);
+            // the rim's round and the foot's straight run are cylinders
+            assert_eq!(faces_on_cylinders_of(&record, r), 2, "{what}");
+            let removed = narrow_slot_rim_round_takes_off(upright, lean, [inner, 0.0], r);
             let filled = volume(&b) - before + removed;
             assert!(
                 (filled - fill).abs() < 2e-5 * fill,

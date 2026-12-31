@@ -112,7 +112,8 @@ impl Round {
 ///
 /// With `w` and `a` the parts of `from - centre` and `along` square to the axis, the line's
 /// point at `t` is on the cylinder where `|w + t a| = radius`. `from` is outside it, so the
-/// first root ahead is the nearer one, taken in the form without cancellation.
+/// first root ahead is the nearer one, taken in the form without cancellation. The discriminant is
+/// `|a|^2 radius^2 - |w x a|^2`, which does not grow with the way to the cylinder.
 fn entry([centre, from]: [Point3; 2], axis: Vec3, along: Vec3, radius: f64) -> Option<f64> {
     let across = |v: Vec3| v - axis * v.dot(axis);
     let (w, a) = (across(from - centre), across(along));
@@ -125,7 +126,8 @@ fn entry([centre, from]: [Point3; 2], axis: Vec3, along: Vec3, radius: f64) -> O
     if !closing {
         return None;
     }
-    let disc = half_b * half_b - aa * c;
+    let beside = w.cross(a);
+    let disc = aa * radius * radius - beside.dot(beside);
     if disc.is_nan() || disc <= 0.0 {
         return None;
     }
@@ -350,12 +352,14 @@ fn rail_end(
         return Ok(RailEnd::Unproved);
     }
     for &e in &near {
+        k.check_cancelled(OP)?;
         let Some([at, rail]) = crossed_by(target, e, [from, from + to_rail], end, normal, tol)?
         else {
             continue;
         };
         let mut clear = true;
         for &other in near.iter().filter(|&&other| other != e) {
+            k.check_cancelled(OP)?;
             clear = clear
                 && edge_keeps_off(target, other, [from, at], normal, tol)?
                 && edge_keeps_off(target, other, [from + to_rail, rail], normal, tol)?;
@@ -365,6 +369,29 @@ fn rail_end(
         }
     }
     Ok(RailEnd::Unproved)
+}
+
+/// The ends of the edge `e` where it is proved to lie within `tol` of the line through them, by the
+/// points whose hull holds its curve ([`crate::curve::curve::Curve::piece_hull_points`], each with
+/// its error); `None` where it is not, for a closed edge and for a curve without such a hull.
+///
+/// # Errors
+/// Those of the topology queries.
+fn straight_edge(target: &Brep, e: EdgeId, tol: f64) -> Result<Option<[Point3; 2]>> {
+    let (Some(v0), Some(v1)) = edge::start_end_vertices(target, e)? else {
+        return Ok(None);
+    };
+    let (a, b) = (target.vertex(v0)?.point, target.vertex(v1)?.point);
+    let Ok(along) = (b - a).unitize() else {
+        return Ok(None);
+    };
+    let straight = edge::curve(target, e)?
+        .and_then(|c| c.piece_hull_points(&edge::interval(target, e).ok()?))
+        .is_some_and(|hull| {
+            hull.iter()
+                .all(|&(p, error)| (p - a).cross(along).length() + error <= tol)
+        });
+    Ok(straight.then_some([a, b]))
 }
 
 /// Where the straight edge `e` of a plane face of unit normal `normal` crosses the segments of that
@@ -382,23 +409,13 @@ fn crossed_by(
     normal: Vec3,
     tol: f64,
 ) -> Result<Option<[Point3; 2]>> {
-    let (Some(v0), Some(v1)) = edge::start_end_vertices(target, e)? else {
+    let Some([a, b]) = straight_edge(target, e, tol)? else {
         return Ok(None);
     };
-    let (a, b) = (target.vertex(v0)?.point, target.vertex(v1)?.point);
     let length = a.distance(b);
     let Ok(along) = (b - a).unitize() else {
         return Ok(None);
     };
-    let straight = edge::curve(target, e)?
-        .and_then(|c| c.piece_hull_points(&edge::interval(target, e).ok()?))
-        .is_some_and(|hull| {
-            hull.iter()
-                .all(|&(p, error)| (p - a).cross(along).length() + error <= tol)
-        });
-    if !straight {
-        return Ok(None);
-    }
     let across = normal.cross(along);
     let mut found = [a; 2];
     for (at, start) in found.iter_mut().zip(starts) {
@@ -478,7 +495,8 @@ fn past_inner_corner(
     let Ok(square) = outward.cross(along).unitize() else {
         return Ok(None);
     };
-    let into = if square.dot(round.centre - rail) > 0.0 {
+    // (the round's axis is the slot's rim, along which its centre lies anywhere)
+    let into = if square.dot(round.across(round.centre - rail)) > 0.0 {
         square
     } else {
         -square
@@ -647,8 +665,8 @@ fn end_round(
 /// holds:
 /// - the rail on S passes W, the far end of the side edge, and ends on the foot of the face H that
 ///   F runs on into ([`run_on_seam`]). Where W is on the strip of S the round takes off, by more
-///   than `tol`, and that is not proved, nothing is; within `tol` of the rail, the rail ends at W
-///   and the End is on F alone.
+///   than `tol`, and that is not proved, nothing is; within `tol` of the rail, the rail ends at W,
+///   and beyond, on the side edge, and the End does not reach H.
 /// - the rail on G ends on an inner corner of G ([`past_inner_corner`]) and not on the tangent
 ///   seam run on ([`rail_end`]). Where neither is proved, nothing is.
 ///
@@ -678,19 +696,17 @@ pub(super) fn end_past(
         _ => return Ok(alone),
     };
     let far_point = target.vertex(far)?.point;
-    let mut reached = Vec::new();
+    let mut reached = Some(Vec::new());
     let run_on = if at.round.takes_off(far_point, at.on_edge, tol) {
         let Some((run_on, rail)) =
             run_on_seam(k, target, &at, end_face, side, far, tangency_tol_deg, tol)?
         else {
             return Ok(alone);
         };
-        reached.extend([run_on.seam.split, rail]);
+        reached = rail.map(|rail| vec![run_on.seam.split, rail]);
         Some(run_on)
-    } else if at.round.leaves(far_point, at.on_edge, tol) {
-        None
     } else {
-        return Ok(alone);
+        None
     };
     let [_, other] = at.faces;
     let faces = [other, end_face];
@@ -703,8 +719,12 @@ pub(super) fn end_past(
         RailEnd::OnEdge { edge, at: on, rail } => {
             let (round, foot) = (&at.round, at.side_edge);
             let ends = [on, rail];
-            let inner =
-                past_inner_corner(k, target, round, faces, edge, ends, &reached, foot, tol)?;
+            let inner = match reached {
+                Some(reached) => {
+                    past_inner_corner(k, target, round, faces, edge, ends, &reached, foot, tol)?
+                }
+                None => None,
+            };
             Ok(if inner.is_some() {
                 EndPast { run_on, inner }
             } else {
@@ -717,8 +737,8 @@ pub(super) fn end_past(
 
 /// Where the End of the round `at` is split, its rail on S (the first of its faces) passing W
 /// (`far`), the far end of the side edge between S and the end face F ([`RunOn`], the seam's wall
-/// the face H that F runs on into), and where that rail ends on H's foot. `None` wherever the End
-/// is not that one:
+/// the face H that F runs on into), and where that rail ends on H's foot, where that foot is
+/// proved straight ([`straight_edge`]). `None` wherever the End is not that one:
 /// - three edges meet at W, F runs on smoothly into H across one, the seam, and S meets H at a
 ///   sharp edge ([`side_edgeuse_across_end_face_run_on`], which the rail's search follows), whose
 ///   other end the round leaves on S, so the rail ends on it;
@@ -736,7 +756,7 @@ fn run_on_seam(
     far: VertexId,
     tangency_tol_deg: f64,
     tol: f64,
-) -> Result<Option<(RunOn, Point3)>> {
+) -> Result<Option<(RunOn, Option<Point3>)>> {
     let (round, [rail_face, _]) = (&at.round, at.faces);
     let Some(foot) =
         side_edgeuse_across_end_face_run_on(k, target, side, far, rail_face, tangency_tol_deg)?
@@ -782,7 +802,8 @@ fn run_on_seam(
     ) else {
         return Ok(None);
     };
-    let rail = from + (to - from) * (inside / (inside - outside));
+    let rail = straight_edge(target, foot_edge, tol)?
+        .map(|_| from + (to - from) * (inside / (inside - outside)));
     let Some(split) = round.first_crossing(from, past, tol) else {
         return Ok(None);
     };
@@ -855,6 +876,9 @@ mod tests {
         // 10 in front of the axis: through it at 10 - 5, and 3 beside it at 10 - 4
         assert!((enters(2.0, along).unwrap() - 5.0).abs() < 1e-14);
         assert!((enters(5.0, along).unwrap() - 6.0).abs() < 1e-14);
+        // from as far as a coordinate goes with the cylinder's size still in it
+        let far = entry([origin, Point3::new(1.0 - 1e9, 2.0, 0.0)], axis, along, 5.0);
+        assert!((far.unwrap() - 999_999_995.0).abs() < 1e-6);
         // past it, away from it, and from inside it
         assert!(enters(8.0, along).is_none());
         assert!(enters(2.0, -along).is_none());
