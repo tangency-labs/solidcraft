@@ -1782,7 +1782,7 @@ pub(crate) fn vertex_of_face_whole_again(b: &ModelBody, name: &str, near: Vec3) 
 /// after an edit moved it, their only edge when both are flat and it still ends on a face that
 /// told the piece apart. An edge the point lies on that ends on no such face can be another stretch
 /// the model moved there: it is refused when another edge between the faces ends on one. The edge is
-/// always found by geometry only ([`EdgeHit::note`]): a piece cut twice still lists a face that only
+/// always found by geometry only ([`EdgeHit::note`]): a piece cut twice can still list a face that only
 /// the larger piece it came from reached, so no name proves where it ended. It can be longer than
 /// the edge projected, as a projected face that is whole again is larger, so only a sketch's own
 /// link asks this: a sweep's path or a fillet's edge would add material unasked.

@@ -10886,6 +10886,7 @@ fn a_projected_edge_does_not_jump_to_a_stretch_moved_over_its_saved_point() {
     assert_eq!(projected_points(&s), [[20.0, 0.0], [20.0, 20.0]]);
     set_suppressed(&mut s, "Slot", true);
     assert_eq!(projected_points(&s), [[20.0, 0.0], [20.0, 60.0]]);
+    assert!(later_asks_to_check(&s));
     run(&mut s, "parameters.change", json!({"name": "drop", "expression": "100 mm"}));
     let error = later_error(&s);
     assert!(error.contains("projected edge"), "{error}");
