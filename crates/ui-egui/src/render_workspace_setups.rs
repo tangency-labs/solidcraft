@@ -526,6 +526,7 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
                 faces_renumbered: _,
                 pieces_named_before: _,
                 rounds_named_before: _,
+                unstitch_names_unsettled: _,
                 renamed_faces: _,
                 pieces_never_asked: _,
                 tangents_estimated: _,
@@ -543,6 +544,8 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
                 deleted_feature_names: _,
                 // Which rebuilt face a kept body's face is: only Use Rebuilt Body reads it.
                 kept_faces: _,
+                // Which bodies a kept body holds, for when their feature comes back: draws nothing now.
+                kept_pieces: _,
                 user_parameter_groups: _,
                 // Design notes record changes; they draw nothing. Nor do kept measurements.
                 design_notes: _,

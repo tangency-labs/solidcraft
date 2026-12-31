@@ -42,10 +42,29 @@ pub use weld_seam::RefinedWeldSeam;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Imported {
+    /// The name of the file, without its folders: a design that is passed on tells nobody where
+    /// its author keeps their files. Designs saved before that hold the whole path, and lose it
+    /// when they are read.
+    #[serde(deserialize_with = "name_of_file")]
     pub file: String,
     pub object: String,
 }
+
+/// The last part of `path`, whichever system wrote it.
+fn file_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).find(|part| !part.is_empty()).unwrap_or(path)
+}
+
+fn name_of_file<'de, D: serde::Deserializer<'de>>(from: D) -> std::result::Result<String, D::Error> {
+    String::deserialize(from).map(|path| file_name(&path).to_owned())
+}
+
 impl Imported {
+    /// The record of an import of `object` from the file at `path`.
+    pub fn new(path: &str, object: &str) -> Self {
+        Self { file: file_name(path).into(), object: object.into() }
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.file.is_empty()
             || self.file.len() > 4096
@@ -127,6 +146,13 @@ pub struct ConversionReport {
     pub solid: bool,
 }
 impl Definition {
+    /// The opening that the Form's match holds at its support, as its points in order along the
+    /// rim. None without a match. For a base cage: on a refined Form the match names an opening of
+    /// what the refinement shows, which its cage alone does not tell.
+    pub fn matched_opening(&self) -> Result<Option<Vec<usize>>> {
+        let opening = |matching: &Matching| solidcraft_feature_forms::matching::opening(&self.cage, matching.config.edge);
+        self.matching.as_deref().map(opening).transpose().map_err(|e| DocError::Invalid(e.to_string()))
+    }
     /// Turns off a saved circular symmetry that is not the cage's own: partners that are not each
     /// other's turned copies, or faces or creases that do not follow them. Says what was turned
     /// off, for the design's load warnings. A record no command writes. A mirror record is left
