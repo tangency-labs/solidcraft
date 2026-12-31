@@ -12792,11 +12792,13 @@ fn batch_delta_lists_newly_failing_feature_once() {
             ]
         }),
     );
-    let r = tool(&mut s, "batch", json!({"commands": [{"command": "parameters.change", "params": {"name": "W", "expression": "2 mm"}}]}));
-    assert_eq!(r["delta"]["valid"], false, "{r}");
-    let problems = r["delta"]["problems"].as_array().expect("delta problems");
-    assert_eq!(problems.len(), 1, "expected exactly one problem entry without fallback duplicate: {r}");
-    assert!(problems[0].as_str().is_some_and(|p| p.starts_with("Hollow fails: ")), "{r}");
+    let r = raw_tool(&mut s, "batch", json!({"commands": [{"command": "parameters.change", "params": {"name": "W", "expression": "2 mm"}}]}));
+    assert_eq!(r["result"]["isError"], true, "{r}");
+    let broken: Value = serde_json::from_str(r["result"]["content"][1]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(broken["delta"]["valid"], false, "{broken}");
+    let problems = broken["delta"]["problems"].as_array().expect("delta problems");
+    assert_eq!(problems.len(), 1, "expected exactly one problem entry without fallback duplicate: {broken}");
+    assert!(problems[0].as_str().is_some_and(|p| p.starts_with("Hollow fails: ")), "{broken}");
 }
 
 /// #40563: a parameter change that puts a joint in conflict only warns, and `steps: false` keeps
