@@ -1877,7 +1877,11 @@ fn block_with_holes(xs: &[i32], y: i32) -> Session {
 
 /// A sketch `S` on the front face of [`block_with_holes`].
 fn sketch_on_front(s: &mut Session) {
-    let pick = face_at(s, "Block", -Vec3::Y, Vec3::ZERO);
+    let world = s.world_state().unwrap();
+    let faces = world.body("Block").unwrap().body.faces(0.01).unwrap();
+    let front = faces.into_iter().find(|f| f.plane_normal.is_some_and(|n| n.dot(-Vec3::Y) > 0.999)).unwrap();
+    let pick = json!({"body": "Block", "index": front.index, "face": [5, 0, 5]});
+    drop(world);
     run(s, "sketch.create", json!({"plane": pick, "name": "S"}));
     run(s, "sketch.finish", json!({}));
 }
