@@ -272,7 +272,9 @@ pub fn stitch_whole(
         let whole = unless_stopped(whole)?;
         note_back(noted);
         failure_back(failed);
-        let whole = whole.and_then(|r| r.ok()).map(|(whole, _)| whole);
+        let whole = whole
+            .and_then(std::result::Result::ok)
+            .map(|(whole, _)| whole);
         Ok((true, whole))
     })
 }
@@ -867,7 +869,7 @@ fn cavities_of(
     }
     let mut cavities: BTreeMap<usize, Vec<FaceId>> = BTreeMap::new();
     for (at, held) in holders.iter().enumerate() {
-        if held.len() % 2 == 0 {
+        if held.len().is_multiple_of(2) {
             continue;
         }
         let round = held
