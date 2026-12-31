@@ -257,8 +257,9 @@ mod tests {
             "HoleRef.point PatternMemberIdentity.SketchPoint.point PatternMemberKey.Stable",
         ),
         (
-            "names no sketch point: another name or an option, a face's fixed plane, a drawing's own sketch (it has no projections)",
+            "names no sketch point: another name, a curve or an option, a face's fixed plane, a drawing's own sketch (it has no projections)",
             "AnnotationPlane.name ModelDimension.Sketch.constraint Loop3d.last LinkSource.OnSurface.body \
+             LinkSource.ProfileOnSurface.body LinkSource.ProfileOnSurface.boundary \
              BoundCurve.endpoint_vertices LinkedCanvasFace.plane SheetSketch.name SheetSketch.sketch FeatureKind.Split.line \
              FeatureKind.FrameMember.body_name FeatureKind.FrameMember.names FeatureKind.FrameMember.turns \
              FeatureKind.SheetBase.rule FeatureKind.SheetBead.shape FeatureKind.SheetContour.orientation \
