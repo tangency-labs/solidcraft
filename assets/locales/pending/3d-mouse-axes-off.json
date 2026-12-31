@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.3d_mouse_axes_off_note": "The 3D mouse driver's profile turns these motions off: {motions}. To use these rows, switch the motions on in the driver's settings (for example 3Dconnexion Settings) while SolidCraft is the active application."
+  },
+  "ar": {
+    "ui.3d_mouse_axes_off_note": "يوقف ملف تعريف مشغّل الفأرة ثلاثية الأبعاد هذه الحركات: {motions}. لاستخدام هذه الصفوف، شغّل الحركات في إعدادات المشغّل (مثل 3Dconnexion Settings) بينما يكون SolidCraft هو التطبيق النشط."
+  },
+  "de": {
+    "ui.3d_mouse_axes_off_note": "Das Profil des 3D-Maus-Treibers schaltet diese Bewegungen ab: {motions}. Um diese Zeilen zu nutzen, schalten Sie die Bewegungen in den Einstellungen des Treibers ein (zum Beispiel 3Dconnexion Settings), während SolidCraft die aktive Anwendung ist."
+  },
+  "he": {
+    "ui.3d_mouse_axes_off_note": "הפרופיל של מנהל ההתקן לעכבר התלת־ממדי מכבה את התנועות האלה: {motions}. כדי להשתמש בשורות האלה, הפעילו את התנועות בהגדרות של מנהל ההתקן (למשל 3Dconnexion Settings) בזמן ש־SolidCraft הוא היישום הפעיל."
+  },
+  "ja": {
+    "ui.3d_mouse_axes_off_note": "3D マウスのドライバーのプロファイルが次の動きをオフにしています: {motions}。これらの行を使用するには、SolidCraft をアクティブなアプリケーションにした状態で、ドライバーの設定 (3Dconnexion Settings など) でオンにしてください。"
+  },
+  "ko": {
+    "ui.3d_mouse_axes_off_note": "3D 마우스 드라이버 프로필이 다음 동작을 껐습니다: {motions}. 이 행을 사용하려면 SolidCraft가 활성 응용 프로그램인 상태에서 드라이버 설정(예: 3Dconnexion Settings)에서 켜세요."
+  },
+  "vi": {
+    "ui.3d_mouse_axes_off_note": "Hồ sơ của trình điều khiển chuột 3D tắt các chuyển động này: {motions}. Để dùng các hàng này, hãy bật các chuyển động đó trong phần cài đặt của trình điều khiển (ví dụ 3Dconnexion Settings) khi SolidCraft là ứng dụng đang hoạt động."
+  },
+  "zh": {
+    "ui.3d_mouse_axes_off_note": "3D 鼠标驱动程序的配置文件关闭了以下动作：{motions}。要使用这些行，请在 SolidCraft 为活动应用程序时，在驱动程序的设置（例如 3Dconnexion Settings）中将其打开。"
+  }
+}

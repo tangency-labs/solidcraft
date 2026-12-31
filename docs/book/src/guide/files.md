@@ -143,6 +143,10 @@ A STEP export by SolidCraft's own writer warns about each body with edges shorte
 holds the exact shape, but a slicer that meshes it may leave gaps beside edges that short. For 3D
 printing, export the body as 3MF.
 
+With the PMI included, STEP options shows before the export how many datums, tolerances and dimensions
+the file will hold, and lists each item it will leave out with the reason. To ask the same from a script,
+call `file.export_step` with `{"pmi": true, "dry_run": true}`: it answers without writing a file.
+
 A STEP or IGES file can also hold the curves of your sketches, such as a rim line or a cable path.
 Check **Sketch curves** under File › Export › CAD & 2D › STEP options or IGES options, or pass
 `"sketch_curves": true` to `file.export`; a list such as `["Rim line"]` writes only those sketches.
@@ -259,6 +263,12 @@ occurrence for each place. The imported assembly is rigid: moving its component 
 and its parts don't move on their own. Right-click the component and choose **Placement → Unlock Contents** to
 joint the parts one by one. Undo removes a whole import in one step.
 
+To look inside assemblies by pulling their parts aside, turn on Preferences › Design › **Open
+assemblies with their parts unlocked**. An assembly you open then starts in
+[Assemble mode](assemblies.md) with nothing holding its parts: drag a part or a sub-assembly, and
+press **Ctrl+Z** to put it back. **Finish Assemble** goes back to modelling. It is off by default,
+and a file you insert into a design still comes in locked.
+
 Body folders travel through STEP as presentation layers. A STEP export puts each body in a folder
 on a layer named after the folder's path: a body in the folder Rails inside the folder Frame is
 on the layer `Frame/Rails`. A body in no folder is on no layer. When you insert or open a STEP
@@ -319,6 +329,12 @@ negative volumes come in as ordinary solid geometry.
 panel, and under **Export** in the right-click menu of a body) open the same dialog with that format chosen; it saves
 the selected bodies as STL, 3MF or 3MF with face tags (below) to a file you name, and you can change
 the format there.
+
+**Quality** sets how closely the mesh follows curved faces. **Standard**, **Fine** and **Finest**
+follow each body's size. **Custom** shows two more rows: **Tolerance**, the farthest the mesh may
+lie from a curved face (0.001 mm to 1000 mm, the same for every body), and **Curved faces**, where
+**Compact** uses only as many triangles as the tolerance needs. That makes a smaller file, with long,
+thin triangles. SolidCraft keeps the choices for the next time.
 
 If a body cannot be meshed, STL, OBJ and 3MF exports still write the other bodies. The toast
 names each body that was left out and stays until you dismiss it, and the command's reply lists
@@ -554,7 +570,8 @@ assembly's joints, so the parts move in the simulator as they do in SolidCraft. 
 written as STL files next to the `.urdf`. See [`docs/urdf.md`](https://github.com/tangency-labs/solidcraft/blob/main/docs/urdf.md).
 
 Saves are atomic: a crash at any moment leaves either the old file or the new one, and the
-replaced version is kept as `<file>.bak`. A save keeps the file's permissions, and a design
+replaced version is kept as `<file>.bak`. If the file on disk is empty, or is a `.sc` cut short, for example after
+a power cut, a save over it leaves a good `<file>.bak` as it is. A save keeps the file's permissions, and a design
 opened through a symbolic link (a synced folder linked into a project) is saved into the file the
 link points to, so the link stays. Unsaved changes in every open tab are autosaved to separate
 entries in a recovery folder, and the next launch offers to recover each design. Saving or
@@ -1059,10 +1076,12 @@ stay in the browser's private storage in every browser. Exports such as STEP and
 downloaded.
 
 By default, closing or reloading the tab while a design has unsaved changes shows your browser's
-own "Leave site?" box. To keep your work instead, turn on **Preferences → General → Saving →
-Keep unsaved work in this browser**. SolidCraft then keeps a copy of each open design's unsaved
-changes in this browser's private storage, updated about a second after each change and again
-when the tab is hidden. Turning it on alone doesn't skip the box: it is skipped only when **Still
+own "Leave site?" box. SolidCraft also keeps one backup of the design you are working on, written
+about a second after you pause, and offers it on your next visit. After a large design's backup, or
+one the browser refused, it waits up to 30 seconds before it starts the next. To keep every open
+design instead, turn on **Preferences → General → Saving → Keep unsaved work in this browser**.
+SolidCraft then keeps a copy of each open design's unsaved changes in this browser's private
+storage, updated about a second after each change and again when the tab is hidden. Turning it on alone doesn't skip the box: it is skipped only when **Still
 ask when the tab closes** is also off and every kept copy is current. A change made in the last
 moment before closing can still bring the box up while its copy is written. On your next visit,
 SolidCraft asks **Restore unsaved design: <name>, changed <time>?** (one window lists them all when
