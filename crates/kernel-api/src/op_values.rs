@@ -76,24 +76,13 @@ pub struct FaceOffset {
     pub side: Option<CurveSide>,
 }
 
-/// A side of a curve lying on a face, seen along the curve's direction with the normal of the
-/// face's surface (`S_u x S_v`) pointing up.
+/// A side of a curve lying on a face, seen along the curve's direction with the face's front up: its
+/// normal out of the material, or on a sheet the side Reverse Normal turns. Not the normal of the
+/// face's surface (`S_u x S_v`), which can run either way behind the same face.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CurveSide {
     Left,
     Right,
-}
-
-impl CurveSide {
-    /// The same side of the curve seen with the other normal up: left is right from behind. `turned`
-    /// says whether the two normals point opposite ways; where they don't, it is this side.
-    #[must_use]
-    pub fn seen(self, turned: bool) -> Self {
-        match (self, turned) {
-            (Self::Left, true) | (Self::Right, false) => Self::Right,
-            (Self::Right, true) | (Self::Left, false) => Self::Left,
-        }
-    }
 }
 
 /// The side of curves lying on a face that their offset goes to.
@@ -103,17 +92,6 @@ pub enum OffsetToward {
     Point(Vec3),
     /// This side of every curve, which stays the same side however the curves move.
     Side(CurveSide),
-}
-
-impl OffsetToward {
-    /// The same place seen with the other normal up where `turned` ([`CurveSide::seen`]).
-    #[must_use]
-    pub fn seen(self, turned: bool) -> Self {
-        match self {
-            Self::Point(point) => Self::Point(point),
-            Self::Side(side) => Self::Side(side.seen(turned)),
-        }
-    }
 }
 
 impl From<Vec3> for OffsetToward {

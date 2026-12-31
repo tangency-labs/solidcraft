@@ -716,11 +716,8 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         tolerance: f64,
         flip: bool,
     ) -> Option<Result<crate::FaceOffset, BackendError>> {
-        let (own, face) = (Self::own(body)?, usize::try_from(face).ok()?);
-        // solidcore sees the sides with the normal of the face's own parameters up.
-        let turned = !own.front_along_parameters(face)?;
-        let made = crate::offset_on_face_to(own, face, from, distance, toward.seen(turned), tolerance, flip);
-        Some(made.map(|made| crate::FaceOffset { side: made.side.map(|side| side.seen(turned)), ..made }).map_err(BackendError::from))
+        let face = usize::try_from(face).ok()?;
+        Some(crate::offset_on_face_to(Self::own(body)?, face, from, distance, toward, tolerance, flip).map_err(BackendError::from))
     }
 
     fn offset_surface_joined(

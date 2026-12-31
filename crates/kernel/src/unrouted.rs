@@ -683,10 +683,6 @@ pub fn offset_on_face(body: &Body, face: usize, from: OffsetFrom<'_>, distance: 
 /// [`solidcraft_kernel_solidcore::offset_on_face_to`], the form a linked sketch uses. It marks no
 /// family, as before: a sketch's curves are no feature's result. Asked first of the kernel holding
 /// the body; else solidcore's.
-///
-/// A side is left or right here with the normal of the face's own parameters up, in the kernel that
-/// holds the body, as sketches save it. The kernel is asked for it as the face's front shows it. Where
-/// that can't be read, it isn't asked for curves lying on the face: it could take the wrong side.
 pub fn offset_on_face_to(
     body: &Body,
     face: usize,
@@ -700,10 +696,7 @@ pub fn offset_on_face_to(
     let check = || solidcraft_kernel_solidcore::checks::offset_on_face(body.face_count(), face, from, distance, tolerance, flip);
     let ask = |k: &dyn HeldKernel, held: &[&dyn HeldBody]| {
         let id = adopt::face_ids(body, k.backend().0, &[face])?.first().copied()?;
-        // An edge's offset goes into the face: no side is asked for or answered.
-        let turned = !matches!(from, OffsetFrom::Edge(_)) && !body.front_along_parameters(face)?;
-        let made = k.offset_on_face(*held.first()?, id, from, distance, toward.seen(turned), tolerance, flip)?;
-        Some(made.map(|made| FaceOffset { side: made.side.map(|side| side.seen(turned)), ..made }))
+        k.offset_on_face(*held.first()?, id, from, distance, toward, tolerance, flip)
     };
     if let Some(made) = crate::surface_ops::held_as(&[body], what, check, ask, Ok) {
         return made;
@@ -1570,120 +1563,72 @@ mod tests {
         }
     }
 
-    /// The loopback, noting the side it is asked for and the one it answers.
-    #[cfg(feature = "backend-loopback")]
-    #[derive(Debug, Default)]
-    struct Notes(std::sync::Mutex<Vec<(solidcraft_kernel_api::op_values::OffsetToward, Option<solidcraft_kernel_api::op_values::CurveSide>)>>);
-
-    #[cfg(feature = "backend-loopback")]
-    impl HeldKernel for Notes {
-        fn backend(&self) -> solidcraft_kernel_api::BackendId {
-            solidcraft_kernel_api::BackendId(solidcraft_kernel_solidcore::loopback::NAME)
-        }
-        fn offset_on_face(
-            &self,
-            body: &dyn HeldBody,
-            face: u64,
-            from: OffsetFrom<'_>,
-            distance: f64,
-            toward: solidcraft_kernel_api::op_values::OffsetToward,
-            tolerance: f64,
-            flip: bool,
-        ) -> Option<std::result::Result<FaceOffset, BackendError>> {
-            let made = solidcraft_kernel_solidcore::loopback::LoopbackKernel.offset_on_face(body, face, from, distance, toward, tolerance, flip)?;
-            self.0.lock().unwrap().push((toward, made.as_ref().ok().and_then(|made| made.side)));
-            Some(made)
-        }
-    }
-
-    /// A kernel is asked for a side as the face's front shows it: on a sheet turned over (Reverse
-    /// Normal), where the front looks against the surface, for the other one than on the sheet as it
-    /// was. The curve is the same. On the 20 x 10 sheet, the line x = 10 up y, 4 to its right is
-    /// x = 14; seen from below that is the line's left.
-    #[cfg(feature = "backend-loopback")]
+    /// Left and right of a curve on a face are seen with the face's front up, whichever way its surface
+    /// runs behind it: on a flat and a curved sheet and both turned over (Reverse Normal), a round bar, a
+    /// hole, the mirror image of each, a cone and a ball. Worked out on the result: left is the
+    /// front's normal x the curve's tangent, and the offset went to it or away from it. So a side saved
+    /// in a sketch means the same to every kernel, and changes over when the face is turned over.
     #[test]
-    fn a_kernel_is_asked_for_the_side_the_faces_front_shows() {
-        use solidcraft_kernel_api::op_values::{CurveSide, OffsetToward};
-        use solidcraft_kernel_api::record::brep::Curve;
-        use solidcraft_kernel_solidcore::loopback::hold;
-        use std::sync::Arc;
-        let v = solidcraft_kernel_api::record::Vec3::new;
-        let line = [(Curve::Line { start: [10.0, 0.0, 0.0], end: [10.0, 10.0, 0.0] }, [0.0, 1.0])];
-        let sheet = flat([0.0, 0.0], [20.0, 10.0], 0.0);
-        let below = crate::reverse_faces(&sheet, &[]).expect("turned over");
-        let up = |body: &Body| body.face_normal_at(0, v(5.0, 5.0, 0.0)).expect("asked").expect("a normal").z;
-        assert_eq!((up(&sheet), up(&below)), (1.0, -1.0));
-        let kernel = Arc::new(Notes::default());
-        for (body, front) in [(&sheet, CurveSide::Right), (&below, CurveSide::Left)] {
-            let held = hold(body.clone());
-            for toward in [OffsetToward::Side(CurveSide::Right), OffsetToward::Point(v(19.0, 5.0, 0.0))] {
-                let run = |body: &Body| offset_on_face_to(body, 0, OffsetFrom::Curves(&line), 4.0, toward, 1e-5, false).expect("offset");
-                let (want, got) = (run(body), crate::held_kernel::with(kernel.clone(), || run(&held)));
-                assert_eq!(got, want);
-                assert_eq!(got.side, Some(CurveSide::Right), "saved as the surface shows it, on either sheet");
-                let [(curve, [from, to])] = &got.curves[..] else { panic!("{got:?}") };
-                for t in [*from, *to] {
-                    let p = crate::curves::curve_point(curve, t).expect("a point");
-                    assert!((p.x - 14.0).abs() < 1e-9, "{p}");
-                }
-                let (asked, answered) = kernel.0.lock().unwrap().pop().expect("the kernel was asked");
-                assert_eq!(answered, Some(front));
-                assert_eq!(asked, if matches!(toward, OffsetToward::Side(_)) { OffsetToward::Side(front) } else { toward });
-            }
-        }
-    }
-
-    /// The side a kernel is asked for is the one the front shows on curved walls too, whichever way the
-    /// surface or its spline form runs: a round bar and its mirror image, a hole and its mirror image,
-    /// and a cone. Worked out on the result: the ring of radius 5 half way up a wall runs
-    /// counter-clockwise from above, so with the front's normal up its left is the normal x its tangent,
-    /// and the offset went up or down. The curve is solidcore's to the bit.
-    #[cfg(feature = "backend-loopback")]
-    #[test]
-    fn a_kernel_is_asked_for_the_side_the_front_shows_on_curved_walls() {
+    fn the_sides_of_a_curve_are_seen_with_the_faces_front_up() {
         use solidcraft_kernel_api::op_values::{CurveSide, OffsetToward};
         use solidcraft_kernel_api::record::Vec2;
         use solidcraft_kernel_api::record::brep::{Curve, Frame};
-        use solidcraft_kernel_solidcore::loopback::hold;
         let v = solidcraft_kernel_api::record::Vec3::new;
-        let up = v(0.0, 0.0, 1.0);
-        let bar = crate::cylinder(Vec3::ZERO, up, 5.0, 20.0).expect("a bar");
-        let block = crate::box_solid(v(-10.0, -10.0, 0.0), v(10.0, 10.0, 20.0)).expect("a block");
-        let hole = crate::boolean(&block, &bar, BoolOp::Cut).expect("cut").expect("something left");
+        let over = |body: &Body| crate::reverse_faces(body, &[]).expect("turned over");
         let mirror = [[-1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
         let mirrored = |body: &Body| crate::transform_matrix(body, mirror).expect("mirrored");
+        // An arch over y from 0 to 20, its profile a spline along x.
+        let row = |y: f64| [v(-10.0, y, 0.0), v(-4.0, y, 8.0), v(4.0, y, 8.0), v(10.0, y, 0.0)];
+        let knots = [[vec![0.0; 4], vec![1.0; 4]].concat(), vec![0.0, 0.0, 1.0, 1.0]];
+        let arch = TensorSurface::new([3, 1], knots, &[row(0.0), row(20.0)].concat(), &[1.0; 8]).expect("a net");
+        let arch = nurbs_sheet(&arch).expect("an arch");
+        let sheet = flat([-10.0, 0.0], [10.0, 20.0], 0.0);
+        let bar = crate::cylinder(Vec3::ZERO, v(0.0, 0.0, 1.0), 5.0, 20.0).expect("a bar");
+        let block = crate::box_solid(v(-10.0, -10.0, 0.0), v(10.0, 10.0, 20.0)).expect("a block");
+        let hole = crate::boolean(&block, &bar, BoolOp::Cut).expect("cut").expect("something left");
         // Radius 7 at the bottom to 3 at the top, 5 half way up.
         let half = [Vec2::new(0.0, 0.0), Vec2::new(7.0, 0.0), Vec2::new(3.0, 20.0), Vec2::new(0.0, 20.0)];
         let half = Region2 { outer: Loop2::polygon(&half), holes: vec![] };
         let cone = crate::revolve(&Plane::XZ, &[half], Vec2::new(0.0, 0.0), Vec2::new(0.0, 1.0), std::f64::consts::TAU).expect("a cone").remove(0);
+        let ball = crate::sphere(v(0.0, 0.0, 10.0), 5.0).expect("a ball");
+        // Lines up y at x = 0, on the flat sheet and along the arch's top (z = 0.75 x 8).
+        let line = |z: f64| (Curve::Line { start: [0.0, 0.0, z], end: [0.0, 20.0, z] }, [0.0, 1.0], v(0.0, 10.0, z), v(0.0, 1.0, 0.0));
+        // The ring of radius 5 at z = 10, counter-clockwise from above.
         let frame = Frame { origin: [0.0, 0.0, 10.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] };
-        let ring = [(Curve::Circle { frame, radius: 5.0 }, [0.0, std::f64::consts::TAU])];
-        let kernel = std::sync::Arc::new(Notes::default());
-        let mut turned_forms = 0;
-        for (what, body) in
-            [("bar", &bar), ("its mirror image", &mirrored(&bar)), ("hole", &hole), ("the hole mirrored", &mirrored(&hole)), ("cone", &cone)]
-        {
-            let wall = (0..body.face_count()).find(|&f| body.planar_face(f).is_none()).expect("a curved wall");
-            turned_forms += usize::from(crate::query::face_form_turns(body.record(), wall) == Some(true));
-            let at = v(5.0, 0.0, 10.0);
-            let front = body.face_normal_at(wall, at).expect("asked").expect("a normal");
-            let left_goes_up = front.cross(v(0.0, 1.0, 0.0)).z > 0.0;
-            let held = hold(body.clone());
+        let ring = (Curve::Circle { frame, radius: 5.0 }, [0.0, std::f64::consts::TAU], v(5.0, 0.0, 10.0), v(0.0, 1.0, 0.0));
+        let mut wrong = Vec::new();
+        for (what, body, (curve, range, at, tangent)) in [
+            ("a flat sheet", sheet.clone(), line(0.0)),
+            ("a flat sheet turned over", over(&sheet), line(0.0)),
+            ("a flat sheet mirrored", mirrored(&sheet), line(0.0)),
+            ("an arch", arch.clone(), line(6.0)),
+            ("an arch turned over", over(&arch), line(6.0)),
+            ("an arch mirrored", mirrored(&arch), line(6.0)),
+            ("a bar", bar.clone(), ring.clone()),
+            ("a bar mirrored", mirrored(&bar), ring.clone()),
+            ("a hole", hole.clone(), ring.clone()),
+            ("a hole mirrored", mirrored(&hole), ring.clone()),
+            ("a cone", cone.clone(), ring.clone()),
+            ("a cone mirrored", mirrored(&cone), ring.clone()),
+            ("a ball", ball.clone(), ring),
+        ] {
+            let face = (0..body.face_count()).find(|&f| body.face_count() == 1 || body.planar_face(f).is_none()).expect("its face");
+            let left = body.face_normal_at(face, at).expect("asked").expect("a normal").cross(tangent);
             for side in [CurveSide::Left, CurveSide::Right] {
-                let run = |body: &Body| {
-                    let toward = OffsetToward::Side(side);
-                    offset_on_face_to(body, wall, OffsetFrom::Curves(&ring), 1.0, toward, 1e-5, false).unwrap_or_else(|e| panic!("{what}: {e}"))
-                };
-                let (want, got) = (run(body), crate::held_kernel::with(kernel.clone(), || run(&held)));
-                assert_eq!(got, want, "{what}, {side:?}");
-                let (curve, [from, _]) = got.curves.first().expect("a curve");
-                let went_up = crate::curves::curve_point(curve, *from).expect("a point").z > 10.0;
-                let (asked, answered) = kernel.0.lock().unwrap().pop().expect("the kernel was asked");
-                let shown = if went_up == left_goes_up { CurveSide::Left } else { CurveSide::Right };
-                assert_eq!((asked, answered), (OffsetToward::Side(shown), Some(shown)), "{what}, {side:?}");
+                let from = [(curve.clone(), range)];
+                let made = offset_on_face_to(&body, face, OffsetFrom::Curves(&from), 1.0, OffsetToward::Side(side), 1e-5, false)
+                    .unwrap_or_else(|e| panic!("{what}, {side:?}: {e}"));
+                let (curve, [start, end]) = made.curves.first().expect("a curve");
+                // A point of the offset beside `at`: of a line's its middle, of a ring's its start.
+                let t = if range[1] > 1.0 { *start } else { 0.5 * (start + end) };
+                let moved = crate::curves::curve_point(curve, t).expect("a point") - at;
+                let went = if moved.dot(left) > 0.0 { CurveSide::Left } else { CurveSide::Right };
+                if went != side || made.side != Some(side) {
+                    wrong.push(format!("{what}: asked for {side:?}, went {went:?}, answered {:?}", made.side));
+                }
             }
         }
-        assert!(turned_forms > 0, "no wall here has a form that runs against its surface");
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// Inputs solidcore refuses are refused in its words before another kernel is asked for an offset
