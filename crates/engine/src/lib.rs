@@ -101,6 +101,7 @@ use solidcraft_doc::{Document, Model, ModelState};
 pub use cmd::Addition;
 pub use cmd::CommandInfo;
 pub use cmd::CommandSpec;
+pub use cmd::CopiedFeatures;
 pub use cmd::FromSelection;
 pub use cmd::LinkProblem;
 pub use cmd::LinkState;
@@ -2293,6 +2294,8 @@ pub struct Session {
     /// The bodies each feature made, by name, with the state they were read from
     /// ([`Session::pin_body_names`]).
     made_bodies: MadeBodies,
+    /// The numbered face pieces whose counting was looked up ([`Session::piece_axes_to_keep`]).
+    piece_axes_asked: cmd::piece_axes::PieceAxesAsked,
     removed_later_cache: std::sync::Mutex<Option<occurrences::RemovedLaterCache>>,
     occurrence_bodies_cache: std::sync::Mutex<Option<occurrences::OccurrenceBodiesCache>>,
     placement_index_cache: std::sync::Mutex<Option<occurrences::PlacementIndex>>,
@@ -3295,6 +3298,15 @@ impl Default for Session {
 }
 
 impl Session {
+    /// A new, empty design called `name`, on the kernel designs run on
+    /// ([`solidcraft_doc::kernel_stamp::RunsOn::for_new_designs`]). [`Session::default`] is for work of
+    /// the program's own, such as a conversion, and stays on the program's kernel.
+    #[must_use]
+    pub fn new_design(name: &str) -> Self {
+        let runs_on = solidcraft_doc::kernel_stamp::RunsOn::for_new_designs();
+        Session::new(Document { runs_on, ..Document::new(name) })
+    }
+
     /// A session on an in-memory document. For a document read from a file, use
     /// [`Self::opened_at`] so relative component links are resolved against that file.
     pub fn new(doc: Document) -> Self {
@@ -3312,6 +3324,12 @@ impl Session {
     /// [`Self::opened`], its features evaluated under `validation` ([`Session::set_validation`]).
     pub fn opened_validating(doc: Document, saved: Option<&solidcraft_doc::SavedModel>, validation: solidcraft_kernel::Validation) -> Self {
         Self::opened_healing_mode(doc, saved, validation, None, false, None)
+    }
+
+    /// A design given as text, on the kernel it is to run on. No file it names is read: a linked
+    /// design kept without its bodies has none here.
+    pub fn opened_from_text(doc: Document, validation: solidcraft_kernel::Validation) -> Self {
+        cmd::opened_from_text(doc, validation)
     }
 
     /// [`Self::opened_validating`] for read-only linked-design loads: adopts a thinned cache's
@@ -3354,8 +3372,10 @@ impl Session {
         // Likewise the choice to save without linked bodies: the session keeps it.
         let linked_bodies = !std::mem::take(&mut doc.linked_bodies_left_out);
         let mut doc = Arc::new(doc);
+        // On the design's own kernel, its imports' reads too.
+        let runs_on = doc.runs_on.clone();
         // A model saved under another check mode holds that mode's results: evaluated again.
-        let model = match Self::saved_model_with_mode(&doc, saved, final_only).filter(|model| model.validation() == validation) {
+        let model = runs_on.run(|| match Self::saved_model_with_mode(&doc, saved, final_only).filter(|model| model.validation() == validation) {
             Some(model) => model,
             None => {
                 // Stored body names follow the numbering of the STEP reader that inserted each
@@ -3373,7 +3393,7 @@ impl Session {
                 model.evaluate_shared(&doc);
                 model
             }
-        };
+        });
         Session { linked_bodies, ..Self::with_model(doc, visibility, model) }
     }
 
@@ -3526,6 +3546,7 @@ impl Session {
             let keep = model.pinned_prefix(&doc, &[]);
             pattern_names::store_places(&mut doc, &mut model, places, keep);
         }
+        cmd::old_sections::keep_faces(&mut doc, &mut model);
         let document_id = solidcraft_doc::ids::new_document_id();
         let design_state = Arc::downgrade(&doc);
         let issued_ids = doc.next_id;
@@ -3663,6 +3684,7 @@ impl Session {
             consumed_sketches_cache: Default::default(),
             hardware_holes_cache: Default::default(),
             made_bodies: MadeBodies::new(),
+            piece_axes_asked: Default::default(),
             removed_later_cache: Default::default(),
             occurrence_bodies_cache: Default::default(),
             placement_index_cache: Default::default(),
@@ -3737,7 +3759,13 @@ impl Session {
             count_usage: false,
         };
         session.keep_uncaptured_drives_on_open();
-        session.sync_capture_position_state();
+        // A design saved with a joint driven away from its captured value opens with its parts
+        // there. Put back, they are where the timeline starts from: evaluated again, the model is
+        // the design's, and its cache can be saved (#32931).
+        if session.sync_capture_position_state() {
+            session.model.evaluate_shared(&session.doc);
+            session.sync_capture_position_state();
+        }
         session.refresh_section_attachments();
         session.saved = session.doc.clone();
         session.assume_rows_checked();
@@ -4480,6 +4508,22 @@ impl Session {
 
     fn follow_design_token(&mut self) {
         self.design_state = Arc::downgrade(&self.doc);
+    }
+
+    /// The design just opened runs on `runs_on`: no change of it, so it stays saved and the revision
+    /// it was.
+    pub(crate) fn opened_on(&mut self, runs_on: solidcraft_doc::kernel_stamp::RunsOn) {
+        let (current, was) = (self.design_token_is_current(), self.doc.clone());
+        Arc::make_mut(&mut self.doc).runs_on = runs_on;
+        if Arc::ptr_eq(&self.saved, &was) {
+            self.saved = self.doc.clone();
+        }
+        if let Some((_, named)) = self.names_in_file.as_mut().filter(|(_, named)| Arc::ptr_eq(named, &was)) {
+            *named = self.doc.clone();
+        }
+        if current {
+            self.follow_design_token();
+        }
     }
 
     fn commit_design_token(&mut self) {
@@ -5305,18 +5349,21 @@ impl Session {
     }
 
     /// Synchronizes occurrence transforms and joint snapshots from `Model::resolved_occurrences()`
-    /// and `Model::resolved_joints()` when timeline `CapturePosition` features are active.
-    pub(crate) fn sync_capture_position_state(&mut self) {
+    /// and `Model::resolved_joints()` when timeline `CapturePosition` features are active. Whether
+    /// it moved an occurrence that keeps no start of its own (`base_transform`): the timeline
+    /// then starts from another place than the one the model was evaluated from.
+    pub(crate) fn sync_capture_position_state(&mut self) -> bool {
         if !self.doc.has_capture_position_timeline() {
             self.last_capture_state = None;
-            return;
+            return false;
         }
         let resolved_occs = self.model.resolved_occurrences().clone();
         let resolved_joints = self.model.resolved_joints().clone();
         let capture_changed = self.last_capture_state.as_ref().is_none_or(|(o, j)| *o != resolved_occs || *j != resolved_joints);
         if !capture_changed {
-            return;
+            return false;
         }
+        let mut start_moved = false;
         let need_occ_sync =
             self.doc.occurrences.iter().any(|o| resolved_occs.get(&o.id).is_some_and(|t| solidcraft_doc::joints::placement_moved(&o.transform, t)));
         let prev_joints = self.last_capture_state.take().map(|(_, j)| j);
@@ -5341,13 +5388,18 @@ impl Session {
                     })
                     .flatten()
                     .collect();
+                // A part the joints carry along with a captured one, in a group nothing fixed
+                // holds, keeps where it started too: replayed from where the captures left it, it
+                // took the parts it is joined to further on each evaluation (#32931).
+                let carried = doc.carried_by_captures();
                 for o in &mut doc.occurrences {
                     if let Some(&t) = resolved_occs.get(&o.id)
                         && solidcraft_doc::joints::placement_moved(&o.transform, &t)
                     {
-                        if in_capture_moves.contains(&o.id) {
+                        if in_capture_moves.contains(&o.id) || carried.contains(&o.id) {
                             o.base_transform.get_or_insert(o.transform);
                         }
+                        start_moved |= o.base_transform.is_none();
                         o.transform = t;
                     }
                 }
@@ -5412,6 +5464,7 @@ impl Session {
             self.pending_joint_bases = pending_bases;
         }
         self.last_capture_state = Some((resolved_occs, resolved_joints));
+        start_moved
     }
 
     /// A removed occurrence can take its named origins with it. Their names may be reused.
@@ -5427,6 +5480,13 @@ impl Session {
     /// Refresh normally, retaining the last joint solve for commands that report its outcome.
     fn refresh_with_joint_report(&mut self, want_joint_report: bool) -> Option<solidcraft_doc::joints::Solution> {
         let mut solved = None;
+        // A part whose joint was deleted, or that was grounded, stays where it is shown.
+        let done = self.doc.starts_no_longer_needed();
+        if !done.is_empty() {
+            for o in self.doc_mut().occurrences.iter_mut().filter(|o| done.contains(&o.id)) {
+                o.base_transform = None;
+            }
+        }
         // The sketches this evaluation may leave out (rolled back, suppressed) are looked at first.
         self.doc.find_sheet_holds(&self.model, &mut self.sheet_holds);
         // Welds sized by expressions take the parameters' values before their beads are laid.
@@ -6296,8 +6356,9 @@ impl Session {
                 pins.push((f.id, names));
             }
         }
+        let axis_pins = self.piece_axes_to_keep();
         self.made_bodies = made_bodies;
-        let names_stand = pins.is_empty() && kept_pins.is_empty() && split_pins.is_empty();
+        let names_stand = pins.is_empty() && kept_pins.is_empty() && split_pins.is_empty() && axis_pins.is_empty();
         if names_stand && by_place.is_empty() && piece_pins.is_empty() && sheet_pins.is_empty() && reserve.is_empty() {
             return;
         }
@@ -6309,6 +6370,7 @@ impl Session {
             .map(|(id, _)| *id)
             .chain(by_place.iter().map(|(id, _)| *id))
             .chain(piece_pins.iter().map(|(id, _)| *id))
+            .chain(axis_pins.iter().map(|(id, _)| *id))
             .chain(sheet_pins.iter().map(|(id, _)| *id))
             .collect();
         let keep = self.model.pinned_prefix(&self.doc, &renamed);
@@ -6344,6 +6406,11 @@ impl Session {
             if let Some(f) = doc.feature_mut(id) {
                 // Nothing kept: the face order, as older cuts have it.
                 f.name_kept_by = (!kept_by.is_empty()).then_some(kept_by);
+            }
+        }
+        for (id, axis) in axis_pins {
+            if let Some(f) = doc.feature_mut(id) {
+                f.piece_axes.push(axis);
             }
         }
         for (id, walls) in sheet_pins {
@@ -7234,6 +7301,8 @@ impl Session {
             return Err(refusal);
         }
         self.check_command(spec, params)?;
+        // Before anything is evaluated or written.
+        cmd::export_guard::refuse(self, spec.id, params)?;
         // Only edits run on a design deferred edits left unevaluated.
         if spec.id != "timeline.edit" {
             if self.deferred_dirty {
@@ -8502,6 +8571,7 @@ impl Session {
             // Read again by the copy: handing it these references measured more peak memory on a
             // large design (the rover, evaluated ahead) for no change in what it pins.
             made_bodies: MadeBodies::new(),
+            piece_axes_asked: Default::default(),
             names_pinned: None,
             names_in_file: None,
             noted_patterns: self.noted_patterns.clone(),
@@ -8814,6 +8884,7 @@ impl Session {
             joint_issues_known: false,
             hold_after_body_move: std::collections::BTreeSet::new(),
             made_bodies: MadeBodies::new(),
+            piece_axes_asked: Default::default(),
             names_pinned: None,
             names_in_file: None,
             noted_patterns: Default::default(),
@@ -10692,6 +10763,8 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         renamed_faces: _,
         pieces_never_asked: _,
         tangents_estimated: _,
+        unsure_picks: _,
+        threads_as_symbols,
         joins_saved_as_one: _,
         weld_touches: _,
         copied_bodies: _,
@@ -10777,6 +10850,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         linked_bodies_left_out,
         container_generator,
         kernel,
+        kept_on_solidcore,
         // The names of deleted features change only with the features.
         deleted_feature_names: _,
     } = a;
@@ -10786,12 +10860,14 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *linked_bodies_left_out == b.linked_bodies_left_out
         && *container_generator == b.container_generator
         && *kernel == b.kernel
+        && *kept_on_solidcore == b.kept_on_solidcore
         && *render == b.render
         && *format == b.format
         && *format_pending == b.format_pending
         && *name == b.name
         && *units == b.units
         && *certify_geometry == b.certify_geometry
+        && *threads_as_symbols == b.threads_as_symbols
         && *runs_on == b.runs_on
         && *metadata == b.metadata
         && *params == b.params

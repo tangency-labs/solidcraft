@@ -1493,6 +1493,10 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         self.inner.explicit_thread_ends()
     }
 
+    fn moves_open_sheet(&self) -> bool {
+        self.inner.moves_open_sheet()
+    }
+
     fn exact_blunt_ends(&self) -> bool {
         self.inner.exact_blunt_ends()
     }
