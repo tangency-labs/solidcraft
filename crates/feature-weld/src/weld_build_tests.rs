@@ -40146,7 +40146,7 @@ fn weld_timing_probe() {
         let mut walls = [0.0; 2];
         let mut bodies = Vec::new();
         let mut outcomes: Vec<String> = Vec::new();
-        for run in 0..2 {
+        for (run, spent) in walls.iter_mut().enumerate() {
             pooled(&mut Scopes::new());
             solidcraft_profile::reset();
             solidcraft_profile::set_enabled(true);
@@ -40167,12 +40167,12 @@ fn weld_timing_probe() {
                     row.2 += e.self_ns.unwrap_or(0);
                 }
             }
-            walls[run] = wall.as_secs_f64() * 1e3;
+            *spent = wall.as_secs_f64() * 1e3;
             let outcome = match &built {
                 Ok(b) => format!("{} bodies", b.bodies.len()),
                 Err(e) => format!("REFUSED: {e}"),
             };
-            println!("WT   build #{} {:10.1} ms   {outcome}", run + 1, walls[run]);
+            println!("WT   build #{} {:10.1} ms   {outcome}", run + 1, *spent);
             outcomes.push(outcome);
             for r in report.sorted().iter().take(14) {
                 println!(
