@@ -3216,40 +3216,72 @@ fn a_post_through_a_plate_is_united_with_it() {
     }
 }
 
-/// A 20 x 20 x 2 plate (800 mm³) with a 6 x 6 x 5 box from half its height, which leaves
-/// 36 · 4 = 144 mm³ above it, and one more box that meets one of them along an edge alone:
-/// - 6 x 6 x 4.5 from z = 0.5, its corner on the first box's: 36 · 3 = 108 mm³ above the plate.
-///   The plate joins the two, so they are one solid with four faces on the edge x = y = 0 from
-///   z = 2 to 5.
-/// - 3 x 6 x 3 (54 mm³) below and beside the plate, on its lower edge x = 10 only: a solid of
-///   its own.
+/// The same plate and posts kept apart, as they were built before facets were united: a post out
+/// of both sides counts the 2 mm it shares with the plate twice, and only that is said to overlap.
+/// A post that ends 1 mm above the plate's underside is a boss, which the certified planes hold as
+/// one solid, before and since: it counts the 1 mm they share once.
 #[test]
-fn united_parts_may_touch_along_an_edge() {
+fn a_post_through_a_plate_stays_its_own_shell_when_asked() {
+    let plate = prism(&[&rectangle(-10., -10., 20., 20.)], 2.);
+    let outline = circular_points(Vec2::ZERO, 6., 12, 0.);
+    for (what, lift, counted, shared) in [
+        ("out of both sides", -1., 8., true),
+        ("ending inside the plate", 1., 7., false),
+        ("clear of the plate", 3., 8., false),
+    ] {
+        let mut mesh = plate.clone();
+        add_shell(&mut mesh, &prism(&[&outline], 8.), lift);
+        let mut k = Kernel::default();
+        let result = super::convert(
+            &mut k,
+            &mesh.positions,
+            &mesh.triangles,
+            0.05,
+            Strips::Close,
+            Overlaps::Keep,
+        )
+        .unwrap();
+        assert_eq!(result.overlapping, shared, "{what}");
+        let mut body = result.body;
+        let volume = native::volume(&mut k, &mut body).unwrap().unwrap();
+        let expected = 800. + 108. * counted;
+        assert!((volume - expected).abs() < 1e-6, "{what}: {volume}");
+    }
+}
+
+/// A 20 x 20 x 2 plate (800 mm³) with a 6 x 6 x 5 box (180 mm³) from half its height, and one more
+/// box that meets one of them along an edge alone. The three stay the shells the mesh has, 18 faces,
+/// the material they share counted for each, and are said to overlap: designs saved by 0.72.0 name
+/// their faces so.
+/// - 6 x 6 x 4.5 (162 mm³) from z = 0.5, its corner on the first box's: 800 + 180 + 162 = 1142 mm³.
+/// - 3 x 6 x 3 (54 mm³) below and beside the plate, on its lower edge x = 10 only:
+///   800 + 180 + 54 = 1034 mm³.
+#[test]
+fn parts_that_meet_along_an_edge_alone_stay_shells() {
     let mut boxed = prism(&[&rectangle(-10., -10., 20., 20.)], 2.);
     add_shell(&mut boxed, &prism(&[&rectangle(-6., -6., 6., 6.)], 5.), 1.);
-    for (what, part, lift, regions, volume) in [
+    for (what, part, lift, volume) in [
         (
             "two boxes corner to corner",
             prism(&[&rectangle(0., 0., 6., 6.)], 4.5),
             0.5,
-            2,
-            800. + 144. + 108.,
+            800. + 180. + 162.,
         ),
         (
             "a box on the plate's edge",
             prism(&[&rectangle(10., -3., 3., 6.)], 3.),
             -3.,
-            3,
-            800. + 144. + 54.,
+            800. + 180. + 54.,
         ),
     ] {
         let mut mesh = boxed.clone();
         add_shell(&mut mesh, &part, lift);
         let mut k = Kernel::default();
         let result = reconstruct(&mut k, &mesh.positions, &mesh.triangles, 0.05).unwrap();
-        assert!(!result.overlapping, "{what}");
+        assert!(result.overlapping, "{what}");
+        assert_eq!(result.kind, ReconstructionKind::Faceted, "{what}");
         let mut body = result.body;
-        assert_eq!(regions_and_shells(&mut k, &body).0, regions, "{what}");
+        assert_eq!(body.face_list().len(), 18, "{what}");
         let got = native::volume(&mut k, &mut body).unwrap().unwrap();
         assert!((got - volume).abs() < 1e-6, "{what}: {got} of {volume}");
     }

@@ -12,6 +12,8 @@ workspace = true
 # The CRC-32 a part copied from another container must carry.
 crc32fast = { workspace = true }
 serde_json = { workspace = true }
-# The container: content-addressed blobs (SHA-256) in a ZIP package.
-sha2 = { workspace = true }
+# The container: content-addressed blobs (SHA-256) in a ZIP package. 0.11 hashes with the
+# processor's SHA instructions on ARM too (Apple silicon, Windows and Linux on ARM), about six
+# times as fast as 0.10; a save and an open each hash every body of the saved model.
+sha2 = "0.11"
 zip = { workspace = true }

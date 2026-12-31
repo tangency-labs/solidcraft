@@ -19,6 +19,16 @@
 //! G2 to both the round and the plane at that point. The patch passes from one to the other
 //! within 15% of each side from the corner (`solidcraft_geom::fill_matched::FADE_SHARE`) and
 //! is G2 along the rest of every seam.
+//!
+//! Between curvature-continuous rounds ([`crate::fillet_g2_with_g2_corners`]) the rounds are G2
+//! to the planes, so nothing disagrees at the hole's corners either, and solidcore's own setback
+//! corner fills the hole: its patches take the rounds' end sections' derivatives as their own
+//! rows and an interior map of least bending energy held to the faces, so they are G2 to every
+//! neighbour exactly (solidcore's `blend_setback`, tangency-labs/smlib#104). The patch fitted
+//! here is that corner's fallback only: a least-squares fit, it meets curvature only as closely
+//! as its rows' weights against its fairness let it, and between curvature rounds no grid it
+//! searched did (tangency-labs/solidcraft#34121: 1.61e-3 against 1e-3 at 64 spans, where the
+//! station cap stops a nine-sided hole).
 
 use solidcraft_geom::fill_matched::MatchedFill;
 
