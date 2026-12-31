@@ -1984,41 +1984,6 @@ pub(crate) fn curve_operands(cmd: &str, hits: Vec<Hit>) -> Vec<Hit> {
     hits.into_iter().filter(|h| !matches!(h, Hit::Vertex { .. }) && (points || !matches!(h, Hit::SketchPoint { .. }))).collect()
 }
 
-/// The Dimension tool measures a body's full circle wherever on it the click is: the point where
-/// the circle starts and ends is no corner of the body, so there the circle is picked, not a
-/// vertex. A vertex another edge ends at stays one.
-pub(crate) fn circles_whole(app: &SolveApp, tool: Option<&Tool>, mut hits: Vec<Hit>) -> Vec<Hit> {
-    if tool.is_none_or(|t| t.cmd != "sketch.dimension") || !hits.iter().any(|h| matches!(h, Hit::Vertex { .. })) {
-        return hits;
-    }
-    let st = crate::open_meshing::session_world(&app.session);
-    // Where the cursor is on each edge under it: the side of the circle that was clicked.
-    let on_edges: Vec<(String, usize, cad_values::Vec3)> = hits
-        .iter()
-        .filter_map(|h| match h {
-            Hit::Edge { body, index, point, .. } => Some((body.clone(), *index, *point)),
-            _ => None,
-        })
-        .collect();
-    for h in &mut hits {
-        let Hit::Vertex { body, point } = h else { continue };
-        let Some(b) = st.body(body) else { continue };
-        let mesh = b.mesh();
-        let mut ending = mesh
-            .edges
-            .iter()
-            .enumerate()
-            .filter(|(i, e)| mesh.edge_pickable(*i) && [e.first(), e.last()].into_iter().flatten().any(|p| p.dist(*point) < 1e-6));
-        let (Some((index, e)), None) = (ending.next(), ending.next()) else { continue };
-        let whole = solidcraft_engine::kernel::edge_circle(&b.body, index).is_some_and(|c| c.angle >= std::f64::consts::TAU - 1e-9);
-        if whole {
-            let at = on_edges.iter().find(|(b, i, _)| b == body && *i == index).map_or(*point, |(_, _, at)| *at);
-            *h = Hit::Edge { body: body.clone(), index, mid: crate::viewport::polyline_mid(e), point: at };
-        }
-    }
-    hits
-}
-
 /// Take back a pending spline point before undo or Backspace reaches the sketch.
 pub fn undo_spline_point(app: &mut SolveApp) -> bool {
     if let Some(t) = app.tool.as_mut()

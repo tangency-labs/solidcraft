@@ -6001,6 +6001,105 @@ fn the_vertices_inside_a_balls_split_arcs_are_where_the_pieces_meet() {
     assert!(!ends.at(record.edges.len(), 0));
 }
 
+/// A whole circle is one closed edge that starts and ends at one vertex: on a round hole's rim,
+/// where the hole's side has its seam. That vertex is no corner of the part, so the rim runs on
+/// into itself there: [`RunningOn`] marks both ends of the rim and the seam's end, and a pick
+/// finds no vertex (#45268: a click on the rim took that point instead of the hole's centre).
+/// The plate of the report, 70 by 10 by 4 from (-5, -45, 0), drilled through with radius 3 at
+/// (0, -40) and (60, -40): every vertex on a rim (3 from its axis, at z = 0 or 4) runs on, and
+/// the eight corners do not. So do a pin's rims (5 from its axis) and a cone's base rim (its
+/// start at (0, 10, 0)); the cone's tip (0, 0, 20), where only the seam ends, stays a vertex.
+/// Where the pieces of a rim meet is no vertex either, as before (one piece runs on into the
+/// next): the elliptical rims of a hole drilled at a slant along (1, 0, 2), 2 from its axis, and
+/// a hole drawn as two half circles. Real corners stay vertices: where a hole breaking out through the plate's side
+/// at x = -5 meets that side, and where a curve drawn with a corner closes (a cubic from the
+/// origin back to it, leaving along (2, -1) and arriving along (-2, -1)).
+#[test]
+fn a_closed_edge_runs_on_into_itself_where_it_starts_unless_it_turns_there() {
+    let points = |b: &Body| -> (Vec<Vec3>, Vec<Vec3>) {
+        let record = b.record();
+        let inside = running_on_vertices(b);
+        let all = (0u32..).zip(&record.vertices).map(|(i, v)| (inside.contains(&i), Vec3::from(v.point)));
+        let (on, off): (Vec<_>, Vec<_>) = all.partition(|(x, _)| *x);
+        (on.into_iter().map(|(_, p)| p).collect(), off.into_iter().map(|(_, p)| p).collect())
+    };
+    // Distance from `p` to the line through `a` along the unit `d`.
+    let from_axis = |p: Vec3, a: Vec3, d: Vec3| {
+        let v = p - a;
+        (v - d * v.dot(d)).len()
+    };
+    let plate = || box_solid(Vec3::new(-5.0, -45.0, 0.0), Vec3::new(65.0, -35.0, 4.0)).unwrap();
+    let level = |p: Vec3| p.z.abs() < 1e-6 || (p.z - 4.0).abs() < 1e-6;
+    let corners: Vec<Vec3> =
+        [-5.0, 65.0].into_iter().flat_map(|x| [-45.0, -35.0].into_iter().flat_map(move |y| [0.0, 4.0].map(|z| Vec3::new(x, y, z)))).collect();
+
+    let mut drilled = plate();
+    for x in [0.0, 60.0] {
+        drilled = boolean(&drilled, &cylinder(Vec3::new(x, -40.0, -1.0), Vec3::Z, 3.0, 6.0).unwrap(), BoolOp::Cut).unwrap().unwrap();
+    }
+    let on_rim = |p: Vec3| level(p) && [0.0, 60.0].iter().any(|x| (from_axis(p, Vec3::new(*x, -40.0, 0.0), Vec3::Z) - 3.0).abs() < 1e-6);
+    let (on, off) = points(&drilled);
+    assert_eq!(on.len(), 4, "a vertex on each rim: {on:?}");
+    assert!(on.iter().all(|p| on_rim(*p)), "{on:?}");
+    assert!(off.len() == 8 && off.iter().all(|p| corners.iter().any(|c| c.dist(*p) < 1e-9)), "the corners stay: {off:?}");
+    // Every rim is one closed edge, both its ends running on; no edge of the box runs on.
+    let (record, table) = (drilled.record(), RunningOn::of(&drilled));
+    let rims: Vec<usize> = (0..record.edges.len()).filter(|e| record.edges[*e].vertices[0] == record.edges[*e].vertices[1]).collect();
+    assert_eq!(rims.len(), 4, "{rims:?}");
+    for e in 0..record.edges.len() {
+        let ends = record.edges[e].vertices.map(|v| Vec3::from(record.vertices[v as usize].point));
+        assert_eq!([table.at(e, 0), table.at(e, 1)], ends.map(on_rim), "edge {e}: {ends:?}");
+    }
+
+    let pin = cylinder(Vec3::ZERO, Vec3::Z, 5.0, 10.0).unwrap();
+    let (on, off) = points(&pin);
+    assert!(on.len() == 2 && off.is_empty(), "{on:?} {off:?}");
+    assert!(on.iter().all(|p| (from_axis(*p, Vec3::ZERO, Vec3::Z) - 5.0).abs() < 1e-6), "{on:?}");
+
+    let slant = Vec3::new(1.0, 0.0, 2.0) * (1.0 / 5f64.sqrt());
+    let through = Vec3::new(30.0, -40.0, 2.0);
+    let tilted = boolean(&plate(), &cylinder(through - slant * 7.0, slant, 2.0, 14.0).unwrap(), BoolOp::Cut).unwrap().unwrap();
+    let (on, off) = points(&tilted);
+    assert!(!on.is_empty() && on.iter().all(|p| level(*p) && (from_axis(*p, through, slant) - 2.0).abs() < 1e-6), "{on:?}");
+    assert!(off.len() == 8 && off.iter().all(|p| corners.iter().any(|c| c.dist(*p) < 1e-9)), "{off:?}");
+
+    let side = Plane { origin: Vec3::ZERO, x: Vec3::Y, y: Vec3::Z };
+    let triangle = Region2 { outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), Vec2::new(0.0, 20.0)]), holes: vec![] };
+    let cone = revolve(&side, &[triangle], Vec2::ZERO, Vec2::Y, 2.0 * PI).unwrap().pop().unwrap();
+    let (on, off) = points(&cone);
+    assert!(on.len() == 1 && on[0].dist(Vec3::new(0.0, 10.0, 0.0)) < 1e-6, "the base rim's start: {on:?}");
+    assert!(off.iter().any(|p| p.dist(Vec3::new(0.0, 0.0, 20.0)) < 1e-6), "the tip: {off:?}");
+
+    let halves = Loop2 {
+        segs: vec![
+            Seg2::Arc { center: Vec2::new(0.0, -40.0), radius: 3.0, start: 0.0, sweep: PI },
+            Seg2::Arc { center: Vec2::new(0.0, -40.0), radius: 3.0, start: PI, sweep: PI },
+        ],
+    };
+    let drawn = extrude(&Plane::XY, &[Region2 { outer: halves, holes: vec![] }], -1.0, 5.0).unwrap().pop().unwrap();
+    let two = boolean(&plate(), &drawn, BoolOp::Cut).unwrap().unwrap();
+    let (on, off) = points(&two);
+    assert!(!on.is_empty() && on.iter().all(|p| on_rim(*p)), "{on:?}");
+    assert!(off.len() == 8 && off.iter().all(|p| corners.iter().any(|c| c.dist(*p) < 1e-9)), "{off:?}");
+
+    let broken = boolean(&plate(), &cylinder(Vec3::new(-5.0, -40.0, -1.0), Vec3::Z, 3.0, 6.0).unwrap(), BoolOp::Cut).unwrap().unwrap();
+    let (on, off) = points(&broken);
+    for y in [-43.0, -37.0] {
+        for z in [0.0, 4.0] {
+            assert!(off.iter().any(|p| p.dist(Vec3::new(-5.0, y, z)) < 1e-6), "the arc's end at y = {y}, z = {z}: {off:?}");
+        }
+    }
+    assert!(on.iter().all(|p| p.x > -5.0 + 1e-6), "{on:?}");
+
+    let tear = Loop2 { segs: vec![Seg2::Cubic { p0: Vec2::ZERO, p1: Vec2::new(20.0, -10.0), p2: Vec2::new(20.0, 10.0), p3: Vec2::ZERO }] };
+    let drop = extrude(&Plane::XY, &[Region2 { outer: tear, holes: vec![] }], 0.0, 5.0).unwrap().pop().unwrap();
+    let (on, off) = points(&drop);
+    assert!(on.is_empty(), "{on:?}");
+    for z in [0.0, 5.0] {
+        assert!(off.iter().any(|p| p.dist(Vec3::new(0.0, 0.0, z)) < 1e-6), "the corner at z = {z}: {off:?}");
+    }
+}
+
 /// A real corner, two tangent arcs of different radii, and an authored split keep their edges
 /// apart, each stopped by the edge that is not a seam at their vertex (the arcs' by the line
 /// between their two sides); a cylinder's rim, split by the side's seams, is gathered whole and
@@ -6147,9 +6246,13 @@ fn a_mitred_elbows_seam_is_two_edges_where_its_tubes_are_tangent() {
         let pts: Vec<Vec3> = chain.iter().flat_map(|w| crate::heal::edge_points(r, *w as u32)).collect();
         assert!(pts.iter().all(|p| p.x >= -1e-6) || pts.iter().all(|p| p.x <= 1e-6), "the chain from {pick:?} is {chain:?}");
     }
-    // The tangent points stay vertices.
+    // The tangent points stay vertices. (The upright's rim at z = 0 is one closed circle that
+    // starts and ends at (0, 40, 0), where its seam ends: no corner, so no vertex either.)
     let joins: Vec<Vec3> = running_on_vertices(&elbow).into_iter().map(|v| Vec3::from(r.vertices[v as usize].point)).collect();
-    assert!(joins.iter().all(|p| p.x.abs() > 1e-6), "{joins:?}");
+    for tangent in [Vec3::new(0.0, 40.0, 80.0), Vec3::new(0.0, -40.0, 80.0)] {
+        assert!(joins.iter().all(|p| p.dist(tangent) > 1e-6), "{joins:?}");
+    }
+    assert!(joins.iter().any(|p| p.dist(Vec3::new(0.0, 40.0, 0.0)) < 1e-6), "{joins:?}");
 }
 
 /// A boolean looks for creases that turn over ([`crate::blend::split_crease_flips`]) only on

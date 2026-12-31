@@ -4043,9 +4043,10 @@ const TRIANGLE_LINES_MAX: usize = 400_000;
 const VERTEX_MARKER_PX: f32 = 4.0;
 
 /// Where `mesh`'s vertices are: the ends of the edges a vertex can be picked from, each once,
-/// but not where one piece of an edge runs on into the next (`running_on`), as a pick finds no
-/// vertex there. A mesh body's outlines (no B-rep edges) have none; ends of tangent edges the
-/// shaded view leaves out are kept, as they can still be picked, and so are the ends of an open seam.
+/// but not where one piece of an edge runs on into the next, or a closed edge into itself
+/// (`running_on`), as a pick finds no vertex there. A mesh body's outlines (no B-rep edges) have
+/// none; ends of tangent edges the shaded view leaves out are kept, as they can still be picked,
+/// and so are the ends of an open seam.
 fn vertex_markers(mesh: &solidcraft_engine::geom::Mesh, running_on: &solidcraft_engine::kernel::RunningOn) -> Vec<Vec3> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
@@ -4071,8 +4072,8 @@ pub(crate) fn seam_ends_are_vertices(mesh: &solidcraft_engine::geom::Mesh, ei: u
 }
 
 /// The ends of display edge `ei` (polyline `e`) that are vertices: not one where it runs on into
-/// another piece of one edge (`running_on`). Picks, `view.pick` and the vertex markers all take
-/// a body's vertices from here.
+/// another piece of one edge, or into itself (`running_on`). Picks, `view.pick` and the vertex
+/// markers all take a body's vertices from here.
 pub(crate) fn vertex_ends<'a>(e: &'a [Vec3], ei: usize, running_on: &solidcraft_engine::kernel::RunningOn) -> impl Iterator<Item = &'a Vec3> {
     [e.first(), e.last()].into_iter().enumerate().filter(move |(end, _)| !running_on.at(ei, *end)).filter_map(|(_, p)| p)
 }
@@ -8775,7 +8776,7 @@ impl Iterator for BodyIndices {
 /// pick goes through here, so clicks, tool picks, snaps, the hover and Select Other all follow it.
 fn scoped_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -> Option<Vec<Hit>> {
     let tool = options.tool.or(app.tool.as_ref());
-    pick_hits(app, proj, pos, options).map(|hits| crate::sketch_pick_scope::keep_inside(app, tool, crate::tools::circles_whole(app, tool, hits)))
+    pick_hits(app, proj, pos, options).map(|hits| crate::sketch_pick_scope::keep_inside(app, tool, hits))
 }
 
 fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -> Option<Vec<Hit>> {

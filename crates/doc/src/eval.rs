@@ -1056,10 +1056,11 @@ impl ModelBody {
         out
     }
 
-    /// The display edges' ends where one piece of an edge runs on into the next
-    /// ([`kernel::running_on_vertices`]): no vertex to the user, as where a sphere's seam ends on
-    /// a slot's rim (#18508). Hover, click, `view.pick`, the vertex markers and an edge's snap
-    /// points leave them out, as [`ModelBody::whole_edge`] takes those pieces for one edge.
+    /// The display edges' ends where one piece of an edge runs on into the next, or a closed edge
+    /// into itself ([`kernel::running_on_vertices`]): no vertex to the user, as where a sphere's
+    /// seam ends on a slot's rim (#18508) or where a hole's rim starts and ends. Hover, click,
+    /// `view.pick`, the vertex markers and an edge's snap points leave them out, as
+    /// [`ModelBody::whole_edge`] takes those pieces for one edge.
     ///
     /// Kept for the geometry: a body that replaced this one's (a configuration clone) keeps its
     /// own table in the old one's place, so asking again reuses it, and proper rigid placements

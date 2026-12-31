@@ -257,6 +257,17 @@ impl<'a> Faces<'a> {
         }
     }
 
+    /// The unit tangents of edge `e`'s exact curve at the start and at the end of its interval,
+    /// both pointing along the curve, from its start vertex to its end vertex
+    /// ([`crate::blend::curve_tangent`]).
+    fn end_tangents(&self, e: usize) -> Option<[Vec3; 2]> {
+        let (curve, [t0, t1]) = match &self.shape {
+            Shape::Record(r) => r.edges.get(e).map(|edge| (edge.parameters(), edge.interval))?,
+            Shape::Held(h) => h.curve(e).map(|c| (c.parameters(), c.interval))?,
+        };
+        Some([crate::blend::curve_tangent(curve, t0)?, crate::blend::curve_tangent(curve, t1)?])
+    }
+
     /// Whether a crease closes at vertex `v` ([`crate::blend::crease_closings_read`]). When the
     /// query was refused or interrupted, the crease counts as closing so the pieces stay apart;
     /// only a transient interruption leaves [`Self::complete`] false so the next pick asks again.
@@ -483,10 +494,11 @@ pub(crate) fn whole_rim(b: &Body, edge: usize) -> Vec<usize> {
 }
 
 /// The record vertices, sorted, where one piece of an edge runs on into the next as
-/// [`whole_edge`] joins them: inside the one edge the user sees, no corner of it, as where a
-/// ball's seam ends on a slot's arc (#18508). Picks, vertex markers and an edge's snap points
-/// leave them out ([`RunningOn`]), so a point is a vertex everywhere or nowhere. Reads exact
-/// geometry only; each vertex is asked about the edges that end on it.
+/// [`whole_edge`] joins them, or a closed edge runs on into itself: inside the one edge the user
+/// sees, no corner of it, as where a ball's seam ends on a slot's arc (#18508) or where a hole's
+/// rim starts and ends. Picks, vertex markers and an edge's snap points leave them out
+/// ([`RunningOn`]), so a point is a vertex everywhere or nowhere. Reads exact geometry only; each
+/// vertex is asked about the edges that end on it.
 pub fn running_on_vertices(b: &Body) -> Vec<u32> {
     Joins::of(b).inside
 }
@@ -537,14 +549,17 @@ impl Joins {
                 _ => [None, None],
             })
             .collect();
-        let mut joins = Self { gathers, ends, next, inside: Vec::new(), complete: faces.complete() };
+        let mut joins = Self { gathers, ends, next, inside: Vec::new(), complete: false };
         joins.inside = (0u32..)
             .zip(&at)
             .filter(|(v, edges)| {
-                edges.len() >= 2 && edges.iter().any(|&a| joins.gathers.get(a).copied().unwrap_or(false) && joins.next_at(a, *v).is_some())
+                (edges.len() >= 2 && edges.iter().any(|&a| joins.gathers.get(a).copied().unwrap_or(false) && joins.next_at(a, *v).is_some()))
+                    || edges.iter().any(|&a| runs_round(&faces, keep, a, *v, edges.iter().copied()))
             })
             .map(|(v, _)| v)
             .collect();
+        // after the closed edges' surfaces and curves were read
+        joins.complete = faces.complete();
         joins
     }
 
@@ -564,8 +579,8 @@ impl Joins {
 
 /// Per record edge, which of its ends (`[start, end]`, as `Edge::vertices`) are
 /// [`running_on_vertices`]: where a pick or a vertex marker finds no vertex, though two pieces
-/// of one edge end there. A display edge is the record's edge of its index, its polyline from
-/// start to end.
+/// of one edge, or both ends of a closed one, end there. A display edge is the record's edge of
+/// its index, its polyline from start to end.
 #[derive(Clone, Debug, Default)]
 pub struct RunningOn {
     ends: Vec<[bool; 2]>,
@@ -598,8 +613,9 @@ impl RunningOn {
         self.joins.complete
     }
 
-    /// Does edge `edge` run on into another piece of one edge at its start (`end` 0, its
-    /// polyline's first point) or its end (1, the last)? No for an edge the body does not have.
+    /// Does edge `edge` run on into another piece of one edge, or into itself, at its start
+    /// (`end` 0, its polyline's first point) or its end (1, the last)? No for an edge the body
+    /// does not have.
     pub fn at(&self, edge: usize, end: usize) -> bool {
         self.ends.get(edge).and_then(|ends| ends.get(end)).copied().unwrap_or(false)
     }
@@ -672,6 +688,32 @@ fn runs_on(faces: &Faces, keep: &[Vec<Vec3>], a: usize, v: u32, at_v: impl IntoI
     // Only two curved faces can touch so; a plane's pieces are not asked about.
     let curved = fa.iter().all(|&f| !faces.planar(f));
     (rim || !(curved && faces.closes(v))).then_some(b)
+}
+
+/// Does closed edge `a`, both of whose ends are vertex `v`, run on into itself there, as
+/// [`runs_on`] runs one piece of an edge on into the next? It is no seam, it lies between two
+/// faces (or is a free edge of a sheet), every other edge at `v` is a seam, and its exact curve
+/// arrives at `v` going the way it left, within [`crate::smooth_edges::ANGLE`]. Then `v` is only
+/// where the curve starts, no corner: on a hole's rim, where the side's seam ends. A closed edge
+/// another edge ends on, or one with a corner where it closes, keeps `v` as a vertex. Where the
+/// faces touch at `v` ([`Faces::closes`]), two pieces stay apart so a blend can take each on its
+/// own; a closed edge is one edge either way, so that is not asked. `at_v` holds the edges that
+/// end on `v` (more do no harm).
+fn runs_round(faces: &Faces, keep: &[Vec<Vec3>], a: usize, v: u32, at_v: impl IntoIterator<Item = usize>) -> bool {
+    let fa = faces.edge_faces(a);
+    let closed_here = faces.edge_vertices(a) == Some([v, v]);
+    // between two faces, or a free edge of a sheet, as a piece of a longer edge lies
+    let bounds = fa.len() == 2 || faces.edge_use_count(a) == 1;
+    if !(closed_here && bounds) || is_seam(faces, a, &fa) {
+        return false;
+    }
+    let seam = |i: usize| is_seam(faces, i, &faces.edge_faces(i)) && (keep.is_empty() || !on_split_line(&faces.edge_points(i), keep));
+    if at_v.into_iter().any(|i| i != a && faces.edge_vertices(i).is_some_and(|ends| ends.contains(&v)) && !seam(i)) {
+        return false;
+    }
+    faces
+        .end_tangents(a)
+        .is_some_and(|[start, end]| cad_geom::vector::directions_aligned(start.into(), end.into(), crate::smooth_edges::ANGLE.det_cos(), false))
 }
 
 /// Do two edges' faces (two each) lie on the same two faces: each the same face, or a piece of
