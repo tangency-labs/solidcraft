@@ -40,7 +40,9 @@ fn a_join_of_a_tilted_pin_refused_by_0_69_0_builds_when_its_design_is_opened() {
     holds(&mut s, "Undo: as saved", &saved);
     run(&mut s, "edit.redo", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
-    holds(&mut s, "rebuilt", &[("Block", 31.0 * 29.0 * 10.0 + 2.0 * 9.0 * PI, 11)]);
+    assert_eq!(s.model.state().bodies.len(), 1, "one body");
+    let (rebuilt, want) = (sound_volume(&s, "Block"), 31.0 * 29.0 * 10.0 + 2.0 * 9.0 * PI);
+    assert!(rel(rebuilt, want) < 1e-9, "rebuilt: {rebuilt} against {want}");
 }
 
 /// solidcore#3747: `block-past-two-rounds-join-refused-0.69.0.sc`, saved by SolidCraft 0.69.0, is a

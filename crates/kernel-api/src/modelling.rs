@@ -54,7 +54,8 @@ pub enum FilletOverflow {
     RollPast,
     /// As [`FilletOverflow::KeepEdges`], and a round filling an inner corner whose contact line
     /// leaves its face partway across a sharp edge and comes back across it rolls on that edge
-    /// between the two crossings. Only to build again a round that was refused (#16948).
+    /// between the two crossings, or up to the point where its face closes at the end of the
+    /// picked edges. Only to build again a round that was refused (#16948).
     RideEdges,
 }
 
@@ -345,17 +346,27 @@ pub struct ThickWall {
     pub thickness: f64,
     /// The wall asked for.
     pub asked: f64,
+    /// How far in the face had to move for it: the whole wall, or the part of it on that side.
+    pub moved: f64,
+}
+
+impl ThickWall {
+    /// This wall with `more` grown on its other side, as asked: a shell to both sides.
+    #[must_use]
+    pub fn grown_by(self, more: f64) -> Self {
+        Self { thickness: self.thickness + more, asked: self.asked + more, ..self }
+    }
 }
 
 impl std::fmt::Display for ThickWall {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // to a hundredth: a place to look at, not a number to model with
         let place = |v: f64| crate::fit::trimmed_mm((v * 100.0).round() / 100.0 + 0.0);
-        let asked = crate::fit::trimmed_mm(self.asked);
+        let (asked, moved) = (crate::fit::trimmed_mm(self.asked), crate::fit::trimmed_mm(self.moved));
         let face = self.face.map_or_else(|| "a face".to_owned(), |i| format!("face {i}"));
         write!(
             f,
-            "the wall under {face} is {:.2} mm thick at ({}, {}, {}), not {asked} mm: that face cannot be moved in by {asked} mm, so the body stays solid under it",
+            "the wall under {face} is {:.2} mm thick at ({}, {}, {}), not {asked} mm: that face cannot be moved in by {moved} mm, so the body stays solid under it",
             self.thickness,
             place(self.at.x),
             place(self.at.y),
@@ -478,6 +489,9 @@ impl std::fmt::Display for OffsetKeptApart {
             "EndpointMismatch" => Some("an edge does not reach its corner"),
             defect if defect.contains("collapsed") => Some("a face closes to nothing there"),
             defect if defect.contains("turns over") => Some("the neighbouring faces' offsets meet past that edge"),
+            defect if defect.contains("runs on past") => {
+                Some("its offset runs through another face's offset and out past that face, so where it ends is not decided")
+            }
             defect if defect.contains("lamina convention") => Some("a corner at a free edge could not be solved"),
             _ => None,
         };
@@ -754,6 +768,15 @@ pub trait Modelling: Backend {
     fn shell_with_walls(&self, body: &Self::Form, open: &[Vec3], thickness: f64) -> Result<(Self::Form, Vec<ThickWall>), Self::Error> {
         self.shell(body, open, thickness).map(|made| (made, Vec::new()))
     }
+    /// The body hollowed with walls of `thickness` grown out of its faces, open at the faces nearest
+    /// `open`. Its history is over the body twice: the walls' outside and what is left of the opened
+    /// faces from the first, the walls' inside, where the faces were, from the second. With each
+    /// place where it left the wall thicker than asked, in a hollow of the body. A kernel without
+    /// such a shell gives none.
+    #[allow(clippy::type_complexity)]
+    fn shell_outward(&self, _body: &Self::Form, _open: &[Vec3], _thickness: f64) -> Result<Option<(Self::Form, Vec<ThickWall>)>, Self::Error> {
+        Ok(None)
+    }
     /// A sheet thickened to `thickness`, to both sides when `symmetric`.
     fn thicken(&self, sheet: &Self::Form, thickness: f64, symmetric: bool) -> Result<Self::Form, Self::Error>;
     /// The faces nearest `at` moved `distance` along their normals.
@@ -835,6 +858,15 @@ pub trait Modelling: Backend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A shell of 6 to both sides is 3 each way: a wall one half left 5.5 thick is 8.5 with the other
+    /// half, not 6, and its face had to move by 3.
+    #[test]
+    fn a_thick_wall_of_a_shell_to_both_sides_counts_both_halves() {
+        let half = ThickWall { face: Some(4), at: Vec3::new(0.0, 1.0, -3.0), thickness: 5.5, asked: 3.0, moved: 3.0 };
+        let said = half.grown_by(3.0).to_string();
+        assert!(said.starts_with("the wall under face 4 is 8.50 mm thick at (0, 1, -3), not 6 mm: that face cannot be moved in by 3 mm"), "{said}");
+    }
 
     /// The notes for faces the joined offset cannot take as they are (#32959: kept apart, never
     /// refused) say why in the user's words, naming the face or edge, and point at nothing the
