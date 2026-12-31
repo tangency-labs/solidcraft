@@ -117,7 +117,7 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
                         app.drawing_workspace.options = made["view"].as_str().and_then(ids::decode).map(|view| Tool::Detail(Some(view)));
                         return;
                     }
-                    Err(error) => app.set_status(error, true),
+                    Err(error) => super::say_refused(app, "drawing.view.detail", &error),
                 }
             }
         }
@@ -186,7 +186,7 @@ fn editing(app: &mut SolveApp, ctx: &egui::Context, view: u64) {
         && let Some(set) = edit.set()
         && let Err(error) = app.run("drawing.view.edit", json!({"view": ids::encode(view), "set": set}))
     {
-        app.set_status(error, true);
+        super::say_refused(app, "drawing.view.edit", &error);
         app.drawing_workspace.detail_edit = Some(edit);
         return;
     }

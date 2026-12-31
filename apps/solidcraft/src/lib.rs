@@ -55,6 +55,7 @@ mod open_with;
 mod openaxis;
 mod own_runner;
 mod settings_file;
+mod settings_writer;
 mod single_instance;
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 mod space_mouse;
@@ -403,9 +404,9 @@ impl eframe::App for App {
         self.window_move.follow(self.solve.preferences.windows_smooth_window_drag);
         // The file chooser that opened is not the desktop's own: the user has to be told (#10159).
         #[cfg(target_os = "linux")]
-        if let Some(reason) = desktop_chooser::take_reason() {
+        if let Some((reason, failed)) = desktop_chooser::take_reason() {
             let text = self.solve.tr_by_id(reason).to_string();
-            self.solve.set_status(text, false);
+            self.solve.set_status(text, failed);
         }
         self.dialog_folder.design(self.solve.session.path.as_deref());
         self.dialog_folder.settings(&self.solve.preferences.designs_folder, &self.solve.preferences.exports_folder);
@@ -574,6 +575,8 @@ impl eframe::App for App {
             // The minute that proves full graphics runs from here (`prove_full_graphics`).
             if self.safe_graphics_record.is_some() {
                 self.full_graphics_up = Some(std::time::Instant::now());
+            } else {
+                startup::launch_over();
             }
         }
         solidcraft_ui_egui::view_windows::prepare(&mut self.solve, ui.ctx());
@@ -706,6 +709,7 @@ impl App {
         // A successor started below with design files would otherwise hand them back to this
         // closing window and end (#19340).
         single_instance::stop();
+        startup::launch_over();
         if let Some(gpu) = &self.gpu
             && let Some(lost_at) = gpu.lost_at
         {
@@ -887,6 +891,12 @@ impl App {
     /// unsaved changes for recovery as a forced quit does (the window can't ask about them), and
     /// start again once closed ([`device_lost::restart`]).
     fn watch_device(&mut self) {
+        // Its window buffers can't be filled any more, though wgpu keeps it (#42766).
+        if let Some(gpu) = &self.gpu
+            && self.recovery.reset.as_ref().is_some_and(|reset| reset.take_unusable())
+        {
+            gpu.lost.mark(device_lost::unusable(self.up));
+        }
         let Some(gpu) = self.gpu.as_mut().filter(|g| g.lost_at.is_none() && g.lost.is_lost()) else { return };
         let reason = gpu.lost.reason().unwrap_or_default();
         let oom = device_lost::is_out_of_memory(Some(&reason));
@@ -908,6 +918,7 @@ impl App {
                     log::warn!("graphics: safe graphics record not saved: {reason}");
                 }
             }
+            startup::launch_over();
             gpu.reason = reason;
             self.recovery.lost = self.gpu.take();
             self.recovery.setup = None;
@@ -1016,6 +1027,7 @@ impl App {
             {
                 log::warn!("graphics: safe graphics record not saved: {reason}");
             }
+            startup::launch_over();
             return;
         };
         ctx.request_repaint_after(left);
@@ -1352,12 +1364,6 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
     };
     #[cfg(not(windows))]
     let _ = native_window;
-    // The file chooser that opens may not be the desktop's own: the user is told when it does
-    // not (#10159).
-    #[cfg(target_os = "linux")]
-    let chooser_ctx = cc.egui_ctx.clone();
-    #[cfg(target_os = "linux")]
-    let chooser_many = chooser_ctx.clone();
     let open_parent = parent.clone();
     let many_parent = parent.clone();
     let program_parent = parent.clone();
@@ -1374,9 +1380,7 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
     let any_folder = folder.clone();
     Services {
         pick_open: Some(Box::new(move |filters: &[OpenFilter]| {
-            // The chooser that opens may not be the desktop's own (#10159).
-            #[cfg(target_os = "linux")]
-            desktop_chooser::note_opening(&chooser_ctx);
+            note_file_window();
             // The groups the command names come first, so the picker opens on the first of them (#1801, #26309).
             let dialog = with_open_filters(open_folder.start(DialogKind::Open, open_parent.clone()), filters);
             let future = dialog.pick_file();
@@ -1385,8 +1389,7 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
         })),
         // Insert Mesh: the same dialog, with several files allowed.
         pick_open_many: Some(Box::new(move |filters: &[solidcraft_ui_egui::OpenFilter]| {
-            #[cfg(target_os = "linux")]
-            desktop_chooser::note_opening(&chooser_many);
+            note_file_window();
             let dialog = with_open_filters(many_folder.start(DialogKind::Open, many_parent.clone()), filters);
             let future = dialog.pick_files();
             let folder = many_folder.clone();
@@ -1396,6 +1399,7 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
         // lower and upper case (Linux dialogs match case; macOS allows just the listed types, unless
         // they hold Creo versions: see `dialog_filters`).
         pick_file: Some(Box::new(move |label: &str, exts: &[&str]| {
+            note_file_window();
             // Any other file attaches by reference, so the list is not the only choice.
             let filters = vec![(label.to_string(), any_case(exts)), ("All files".to_string(), vec!["*".to_string()])];
             let future = add_dialog_filters(file_folder.start(DialogKind::Open, file_parent.clone()), filters).pick_file();
@@ -1406,6 +1410,7 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
         // named, as `pick_file` lists them (for an endpoint, which is refused any other); with none
         // named (for a coding agent, which reads any file itself), any file.
         pick_files: Some(Box::new(move |label: &str, exts: &[&str]| {
+            note_file_window();
             let mut dialog = files_folder.start(DialogKind::Open, files_parent.clone());
             if !exts.is_empty() {
                 dialog = add_dialog_filters(dialog, vec![(label.to_string(), any_case(exts))]);
@@ -1416,6 +1421,7 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
         })),
         // Several folders at once (the agent chat attaches them by path).
         pick_folders: Some(Box::new(move || {
+            note_file_window();
             let future = folders_folder.start(DialogKind::Open, folders_parent.clone()).pick_folders();
             let folder = folders_folder.clone();
             Box::pin(async move { folder.answer_all(future.await) })
@@ -1431,6 +1437,7 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
         #[cfg(not(target_os = "macos"))]
         pick_files_or_folders: None,
         pick_program: Some(Box::new(move |title: &str| {
+            note_file_window();
             let dialog = program_parent.clone().set_title(title);
             let dialog = if cfg!(target_os = "windows") { dialog.add_filter("Programs", &["exe"]) } else { dialog };
             let future = dialog.pick_file();
@@ -1439,6 +1446,7 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
         // A folder: the library's root, a plugin's folder field, or a folder setting (Settings ›
         // Design › Designs folder), opening in the one it names, else in the folder last used.
         pick_folder: Some(Box::new(move |current: &str| {
+            note_file_window();
             let dialog = folder_parent.clone().set_title("Choose a folder");
             let dialog = match folder_setting(current).filter(|f| f.is_dir()) {
                 Some(folder) => dialog.set_directory(folder),
@@ -1449,6 +1457,7 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
             Box::pin(async move { folder.answer_folder(future.await) })
         })),
         pick_save: Some(Box::new(move |name: &str, exts: &[&str]| {
+            note_file_window();
             // A design's Save As offers each type a design is saved as (`.sc`, `.scprt`, `.scasm`,
             // plain JSON), the name's own first; a drawing file's, `.scdwg`.
             let design = exts == io::formats::DESIGN_SAVE_EXTS;
@@ -2252,9 +2261,16 @@ pub fn run() -> eframe::Result {
     // and after a few in a row this one starts in safe mode (docs/book/src/guide/troubleshooting.md).
     let mut notes: Vec<String> = Vec::new();
     let mut failed_starts = 0;
+    // Another launch is still starting: its marker and its records are not this one's to change.
+    let mut beside = false;
     if let Some(dir) = &settings {
         notes.extend(startup::check_settings(dir, &[solidcraft_ui_egui::prefs::STORAGE_KEY]));
-        failed_starts = startup::begin(dir);
+        let mut launch = startup::begin_launch(dir, restart.is_some());
+        launch.hold();
+        (failed_starts, beside) = (launch.failed_starts, launch.beside);
+    }
+    if beside {
+        log::info!("startup: another SolidCraft is still starting; this launch leaves its start records alone");
     }
     if failed_starts >= startup::FAILED_STARTS_FOR_SAFE_MODE && !safe_mode {
         safe_mode = true;
@@ -2269,8 +2285,11 @@ pub fn run() -> eframe::Result {
     // Recovery launches and explicit overrides must not consume a pending UI choice.
     let backend_override = std::env::var(startup::WGPU_BACKEND_ENV).is_ok_and(|v| !v.trim().is_empty());
     let backend_path = settings.as_ref().map(|dir| dir.join("graphics.json"));
-    let backend_launch = match backend_path.as_ref().map(|path| startup::prepare_backend_start(path, !cpu_renderer && !backend_override)).transpose()
-    {
+    let may_try = !cpu_renderer && !backend_override;
+    let prepare = |path: &std::path::PathBuf| {
+        if beside && may_try { startup::backend_beside(path) } else { startup::prepare_backend_start(path, may_try) }
+    };
+    let backend_launch = match backend_path.as_ref().map(prepare).transpose() {
         Ok(launch) => launch.unwrap_or_default(),
         Err(reason) => {
             // A choice that could not be guarded must not load the requested driver.
@@ -2279,6 +2298,8 @@ pub fn run() -> eframe::Result {
             startup::BackendLaunch::default()
         }
     };
+    // The choice before the one on trial can be the software renderer too.
+    cpu_renderer |= startup::cpu_renderer_env(backend_launch.backend.as_deref());
     let backend_path_for_safe = backend_path.clone();
     let backend_attempt = backend_path.zip(backend_launch.attempt);
     let backend_note = backend_launch.note;
@@ -2305,10 +2326,33 @@ pub fn run() -> eframe::Result {
     // loss does not force safe graphics / software rendering (#23651).
     // Failures are counted per app build and graphics drivers: an update of either tries the
     // graphics driver again (#24655).
-    let tracked = control_port.is_none();
+    let tracked = control_port.is_none() && !beside;
     let previous_failed = failed_starts > 0 || after_driver_loss;
+    // A launch beside another one is judged as that one is, though it is not tracked itself.
+    let judged = control_port.is_none();
     let safe_build = format!("{} {}|{}", solidcraft_ui_egui::help::VERSION, solidcraft_ui_egui::help::commit(), gpu_probe::drivers_fingerprint());
     let safe_graphics = match backend_path_for_safe.as_ref() {
+        Some(path) if beside => match startup::read_safe_graphics(path) {
+            Ok(mut record) => {
+                record.for_build(&safe_build);
+                let reason = record.beside(previous_failed, judged, safe_mode);
+                if reason == Some(startup::SafeGraphicsReason::Failed) && !previous_failed {
+                    log::warn!(
+                        "graphics: safe graphics mode, as the launch still starting beside this one after a failure; drawing on the software renderer"
+                    );
+                } else if let Some(reason) = reason {
+                    log::warn!(
+                        "graphics: {}; drawing on the software renderer",
+                        startup::safe_graphics_why(reason, record.failures, failed_starts, after_driver_loss)
+                    );
+                }
+                reason
+            }
+            Err(reason) => {
+                log::warn!("graphics: safe graphics record not read: {reason}");
+                (safe_mode || (judged && previous_failed)).then_some(startup::SafeGraphicsReason::Failed)
+            }
+        },
         Some(path) => match startup::update_safe_graphics(path, |record| {
             if let Some((failures, sticky)) = record.for_build(&safe_build) {
                 log::info!(
@@ -2426,7 +2470,7 @@ pub fn run() -> eframe::Result {
     if startup::PROGRAM_32_BIT && cpu_renderer && !backend_override {
         start = match start.after_software_test(gpu_probe::run_software()) {
             Ok(start) => start,
-            Err(why) => return no_window(eframe::Error::AppCreation(why.into()), true, settings.as_deref(), None),
+            Err(why) => return no_window(eframe::Error::AppCreation(why.into()), true, settings.as_deref(), beside, None),
         };
     }
     let cpu_renderer = start.software;
@@ -2541,7 +2585,7 @@ pub fn run() -> eframe::Result {
     open_documents::install();
     let created = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let created_in_app = created.clone();
-    let starting = settings.clone();
+    let starting = settings.clone().filter(|_| !beside);
     let instance_dir = settings.clone();
     let attempt_in_app = backend_attempt.clone();
     // A tracked full-graphics launch reports how it went (`startup::SafeGraphics`).
@@ -2587,7 +2631,7 @@ pub fn run() -> eframe::Result {
         // now, so the answer is there when a file is opened (#10159).
         #[cfg(target_os = "linux")]
         desktop_chooser::start(&cc.egui_ctx);
-        let mut app = SolveApp::new(Session::default(), services(cc, native_window.as_deref(), &dialog_folder));
+        let mut app = SolveApp::new(Session::new_design("Untitled"), services(cc, native_window.as_deref(), &dialog_folder));
         app.apply_off_thread = Some(solidcraft_ui_egui::dialogs::APPLY_AT_ONCE);
         // Windows with OpenGL when the child surface host could not attach: fall back to the system title bar (#22530, #2063).
         #[cfg(target_os = "windows")]
@@ -2924,6 +2968,7 @@ pub fn run() -> eframe::Result {
     let result = own_runner::run(options, make, &own_wake, surface_host, &mut kept);
     control_server::remove_token_file();
     single_instance::stop();
+    startup::launch_over();
     if result.is_ok()
         && let Some(app) = &mut kept
     {
@@ -2931,7 +2976,7 @@ pub fn run() -> eframe::Result {
     }
     match result {
         Err(e) if !created.load(std::sync::atomic::Ordering::SeqCst) => {
-            no_window(e, start.tried_software, settings.as_deref(), backend_attempt.as_ref())
+            no_window(e, start.tried_software, settings.as_deref(), beside, backend_attempt.as_ref())
         }
         r => r,
     }
@@ -2952,6 +2997,7 @@ fn spawn_recovery_scan(folder: std::path::PathBuf, ctx: egui::Context, wake: con
 
 #[test]
 fn recovery_scan_wakes_logic_with_the_result_ready_without_a_frame() {
+    solidcraft_engine_app::install();
     let h = solidcraft_ui_egui::scenario::Harness::new();
     let wake = control_server::Wake::default();
     let (tx, woken) = std::sync::mpsc::channel();
@@ -3164,19 +3210,23 @@ fn wgpu_options(cpu: bool, preference: Option<&str>) -> eframe::egui_wgpu::WgpuC
 /// A failed renderer returns here before app creation. A fresh process avoids reusing winit's
 /// event loop or a failed device: a rejected Preferences choice goes back to the API before it,
 /// else the launch starts once more on the software renderer (`tried_cpu`: this one was it).
+/// `beside`: another launch is still starting, and the start marker is that one's.
 fn no_window(
     error: eframe::Error,
     tried_cpu: bool,
     settings: Option<&std::path::Path>,
+    beside: bool,
     backend_attempt: Option<&(std::path::PathBuf, startup::BackendAttempt)>,
 ) -> eframe::Result {
     log::error!("the window could not open: {error}");
     solidcraft_engine::note!("SolidCraft: the window could not open: {error}");
     // This failure was handled, so neither the marker nor the journal should call it a crash.
-    if let Some(dir) = settings {
+    if let Some(dir) = settings.filter(|_| !beside) {
         startup::started(dir);
     }
     solidcraft_engine::crash::end_session();
+    // The launches below follow this one; it is not still starting beside them.
+    startup::launch_over();
     // A rejected UI choice goes back to its previous API before the software renderer.
     // This is separate from startup::started: a handled failure is not confirmation.
     if let Some((path, attempt)) = backend_attempt {
@@ -3300,6 +3350,29 @@ const CHOOSER_NO_PORTAL_SERVICE: &str = "file.open.portal_fallback.no_portal_ser
 #[cfg(all(unix, not(target_os = "macos")))]
 const CHOOSER_XWAYLAND: &str = "file.open.portal_fallback.xwayland";
 
+/// No file chooser can open at all: neither the portal nor zenity is there (#34098).
+#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const CHOOSER_NONE: &str = "file.open.no_chooser";
+
+/// A file or folder chooser is about to open: on Linux it may not be the desktop's own, or there
+/// may be none, and the user is told (#10159, #34098).
+fn note_file_window() {
+    #[cfg(target_os = "linux")]
+    desktop_chooser::note_opening();
+}
+
+/// What the status line says when the chooser is not the desktop's own for `reason`, and whether
+/// that is an error: without the portal `rfd` runs `zenity`, and without that too nothing opens.
+#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn chooser_message(reason: &'static str, zenity: bool) -> (&'static str, bool) {
+    match reason {
+        CHOOSER_NO_SESSION_BUS | CHOOSER_NO_PORTAL_SERVICE if !zenity => (CHOOSER_NONE, true),
+        _ => (reason, false),
+    }
+}
+
 /// Whether the chooser that opens is NOT the desktop's own, and why.
 ///
 /// `rfd` opens the file chooser through the XDG desktop portal; when the portal is not there it
@@ -3395,6 +3468,20 @@ mod backend_tests {
             desktop_chooser_fallback(true, true, true, true).is_some(),
             "under XWayland the portal rejects the parent window: the user has to be told"
         );
+    }
+
+    /// Without the portal and without zenity no file window opens: that is an error that says what
+    /// is missing, never "the file chooser that opened" (#34098).
+    #[test]
+    fn a_file_picker_that_cannot_open_is_an_error() {
+        use super::{CHOOSER_NONE, CHOOSER_XWAYLAND, chooser_message, desktop_chooser_fallback};
+        for (bus, portal) in [(false, false), (true, false)] {
+            let reason = desktop_chooser_fallback(bus, portal, false, true).unwrap();
+            assert_eq!(chooser_message(reason, true), (reason, false));
+            assert_eq!(chooser_message(reason, false), (CHOOSER_NONE, true));
+        }
+        // The portal answers: nothing says that its window fails to open.
+        assert_eq!(chooser_message(CHOOSER_XWAYLAND, false), (CHOOSER_XWAYLAND, false));
     }
 
     #[test]
@@ -3532,6 +3619,7 @@ mod prefs_writer_tests {
     #[test]
     fn app_management_mcp_tools_reach_the_real_ui_without_dialogs() {
         use serde_json::{Value, json};
+        solidcraft_engine_app::install();
         struct Desktop(solidcraft_ui_egui::scenario::Harness);
         impl solidcraft_mcp::Backend for Desktop {
             fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
@@ -3610,6 +3698,7 @@ mod prefs_writer_tests {
     #[test]
     fn assistant_mcp_tools_reach_the_real_ui_and_leave_the_composer_alone() {
         use serde_json::{Value, json};
+        solidcraft_engine_app::install();
         struct Desktop(solidcraft_ui_egui::scenario::Harness);
         impl solidcraft_mcp::Backend for Desktop {
             fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
@@ -3714,7 +3803,7 @@ mod prefs_writer_tests {
     }
 
     fn new_app() -> solidcraft_ui_egui::SolveApp {
-        solidcraft_ui_egui::SolveApp::new(solidcraft_engine::Session::default(), solidcraft_ui_egui::Services::default())
+        solidcraft_ui_egui::SolveApp::new(solidcraft_engine_app::session(), solidcraft_ui_egui::Services::default())
     }
 
     #[test]
@@ -4095,7 +4184,7 @@ mod viewport_tests {
             let ctx = egui::Context::default();
             solidcraft_ui_egui::fonts::setup_bundled_fonts(&ctx);
             ctx.set_zoom_factor(zoom);
-            let mut app = super::SolveApp::new(super::Session::default(), Default::default());
+            let mut app = super::SolveApp::new(solidcraft_engine_app::session(), Default::default());
             app.integrated_titlebar = true;
             app.preferences.language = "en".into();
             for (command, params) in [
@@ -4213,6 +4302,7 @@ mod msaa_tests {
         use serde_json::{Value, json};
         use solidcraft_ui_egui::scenario::Harness;
 
+        solidcraft_engine_app::install();
         for choice in ["wayland", "x11"] {
             let mut h = Harness::new();
             let path = h.dir.join("graphics.json");
@@ -4252,6 +4342,7 @@ mod msaa_tests {
         use serde_json::json;
         use solidcraft_ui_egui::scenario::Harness;
 
+        solidcraft_engine_app::install();
         let mut h = Harness::new();
         let path = h.dir.join("graphics.json");
         std::fs::write(&path, json!({"msaa": 4}).to_string()).unwrap();
@@ -4271,7 +4362,7 @@ mod msaa_tests {
         use serde_json::json;
 
         for saved in [None, Some(json!(null)), Some(json!({})), Some(json!({"window_system": 7})), Some(json!({"window_system": "unknown"}))] {
-            let mut app = super::SolveApp::new(super::Session::default(), super::Services::default());
+            let mut app = super::SolveApp::new(solidcraft_engine_app::session(), super::Services::default());
             app.preferences.window_system = "wayland".into();
             super::restore_graphics_preferences(&mut app, saved.as_ref());
             assert_eq!(app.preferences.window_system, "auto", "{saved:?}");
@@ -4285,6 +4376,7 @@ mod msaa_tests {
         use serde_json::{Value, json};
         use solidcraft_ui_egui::scenario::Harness;
 
+        solidcraft_engine_app::install();
         for choice in ["wayland", "x11", "auto", " wayland ", " x11 "] {
             for stale in [None, Some("auto"), Some("wayland"), Some("x11")] {
                 let mut h = Harness::new();

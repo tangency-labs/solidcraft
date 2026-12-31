@@ -34,14 +34,14 @@ fn a_chamfer_0_72_0_made_a_hair_larger_than_the_step_beside_it_still_builds() {
 }
 
 /// Saved by SolidCraft 0.73.0 with the chamfer refused (its size is the parameter `c`, made larger
-/// after the chamfer): it opens as saved, the note says that it came out differently, and Undo
-/// shows it with its chamfer.
+/// after the chamfer): it opens as saved, then shows it with its chamfer, the note naming the step that
+/// builds now, and Undo shows it as saved.
 #[test]
 fn a_chamfer_0_73_0_refused_as_larger_than_the_step_builds_on_opening() {
     let mut s = opened("chamfer-hair-past-step-refused-0.73.0.sc");
     assert!((volume(&mut s) - BLOCK).abs() < 2e-6, "as saved: {}", volume(&mut s));
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("A came out differently") && said.contains("Undo"), "{said}");
-    run(&mut s, "edit.undo", json!({}));
+    crate::tests::rebuilt_then_undone(&mut s, &said, "A");
+    run(&mut s, "edit.redo", json!({}));
     is_chamfered(&mut s, "rebuilt");
 }
