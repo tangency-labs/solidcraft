@@ -198,8 +198,12 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
         }
         "ui.designProperties" => app.start("document.metadata"),
         "ui.export" => {
+            // No bodies means the whole design, which only the design's own row asks for.
+            if bodies.is_empty() && id_of(p, "component") != Some(0) {
+                return true;
+            }
             let body = bodies.first().map(String::as_str);
-            let default_name = crate::export_name::default_for_bodies(app, bodies);
+            let default_name = crate::export_name::default_for_row(app, p.get("name").and_then(Value::as_str), bodies);
             let name = crate::export_name::offered_for_component(app, body, id_of(p, "component"), &default_name);
             // cadmpeg's Rhino writer needs a temporary file, which the browser has not.
             let formats: Vec<&str> = ["step", "stp", "igs", "stl", "3mf", "obj", "osd", "glb", "usd", "usda", "usdc", "usdz", "3dm"]
@@ -401,6 +405,9 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
             let items: Vec<Value> = bodies.iter().map(|b| json!({"type": "body", "name": b})).collect();
             let _ = app.run("select.set", json!({ "items": items }));
             app.start(if item.id == "ui.saveMesh" { "file.save_mesh" } else { "file.send_to_slicer" });
+            if let (Some(name), Some(dialog)) = (p.get("name").and_then(Value::as_str), app.dialog.as_mut()) {
+                dialog.opened_on = Some((name.to_owned(), bodies.to_vec()));
+            }
         }
         "ui.exportDxf" => {
             if let Some(id) = id_of(p, "sketch") {

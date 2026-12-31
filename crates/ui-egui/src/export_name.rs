@@ -30,6 +30,15 @@ pub(crate) fn default_for_bodies(app: &crate::SolveApp, bodies: &[String]) -> St
     bodies.first().cloned().unwrap_or_else(|| safe_design_name(app))
 }
 
+/// [`default_for_bodies`] for the export of a menu row that stands for `bodies` under a name of its
+/// own (`row`), such as a group or a saved selection: that name, safe as a file name.
+pub(crate) fn default_for_row(app: &crate::SolveApp, row: Option<&str>, bodies: &[String]) -> String {
+    match row {
+        Some(name) => solidcraft_engine::export_name::file_name(name).unwrap_or_else(|| "Untitled".into()),
+        None => default_for_bodies(app, bodies),
+    }
+}
+
 /// The name of the body group that holds exactly `bodies`, counting the groups inside it; the
 /// outermost one when a group holds nothing but another.
 fn group_of<'a>(groups: &'a [BrowserGroup], bodies: &[String]) -> Option<&'a str> {

@@ -405,6 +405,7 @@ use solidcraft_engine::doc::ids::ObjectId;
 use solidcraft_engine::doc::{BrowserEntry, Document, FeatureKind};
 
 use crate::browser_search::Placed;
+use crate::context_menu::export_rows::Taken;
 use crate::context_menu::{Target, isolate_bodies_item};
 use crate::ui_kit::Item;
 use solidcraft_theme::Tokens;
@@ -970,6 +971,24 @@ pub(crate) fn bodies_folder_shown(app: &SolveApp, component: u64, scope: &str) -
     })
 }
 
+/// The bodies a component's Bodies folder lists, its groups' too, by the names they have in the
+/// placement `scope` names.
+fn folder_bodies(app: &SolveApp, component: u64, scope: &str) -> Vec<String> {
+    let path = scope_path(scope);
+    let state = app.session.model.state();
+    let names = (!path.is_empty()).then(|| solidcraft_engine::doc::WorldNames::new(&app.session.doc, &state));
+    // Only bodies the placed world holds, as in [`group_bodies`].
+    let world = crate::open_meshing::session_world(&app.session);
+    let placed = world.bodies_by_name();
+    model_body_indices(app, component)
+        .into_iter()
+        .filter_map(|i| state.bodies.get(i))
+        .filter(|b| !app.session.body_removed_later(&b.name))
+        .map(|b| names.as_ref().map_or_else(|| b.name.clone(), |names| names.name(&b.name, component, &path)))
+        .filter(|name| placed.contains_key(name.as_str()))
+        .collect()
+}
+
 /// Show every body in a Bodies folder, or hide them all when all of them show, as one undo step
 /// (#29120).
 pub fn toggle_bodies_folder(app: &mut SolveApp, component: u64, scope: &str) {
@@ -1074,6 +1093,12 @@ pub fn group_items(app: &SolveApp, id: ObjectId, scope: &str) -> Vec<Item> {
         Item::action("ui.rename", "Rename", "rename").key("F2").with(json!({ "group": id })),
         Item::action("ui.ungroup", "Ungroup", "folder").with(json!({ "group": id })),
     ]);
+    let placements = if g.folder == "components" { crate::browser_search::component_group_paths(&app.session, id, &path) } else { Vec::new() };
+    let inside = placements.iter().flat_map(|p| app.session.occurrence_bodies(p, true).unwrap_or_default());
+    let exported = Taken::named(&g.name, bodies.iter().cloned().chain(inside));
+    if g.folder == "bodies" || g.folder == "components" {
+        v.push(exported.flyout(app));
+    }
     // a weld group shows and hides by its row's eye, which is its welds' own (W41)
     if g.folder == "welds" || g.folder == "weld_symbols" {
         return v;
@@ -1091,18 +1116,12 @@ pub fn group_items(app: &SolveApp, id: ObjectId, scope: &str) -> Vec<Item> {
     v.push(contents);
     if g.folder == "bodies" {
         v.push(isolate_bodies_item(app, &bodies));
-    } else if g.folder == "components" {
-        let paths = crate::browser_search::component_group_paths(&app.session, id, &path);
-        if let Some(first) = paths.first() {
-            let has_bodies = paths.iter().any(|p| !app.session.occurrence_bodies(p, true).unwrap_or_default().is_empty());
-            if has_bodies {
-                let mut iso = crate::context_menu::isolate_occurrence_item(app, first);
-                if paths.len() > 1 {
-                    iso.params = Some(json!({ "paths": paths }));
-                }
-                v.push(iso);
-            }
+    } else if let Some(first) = placements.first().filter(|_| !exported.is_empty()) {
+        let mut iso = crate::context_menu::isolate_occurrence_item(app, first);
+        if placements.len() > 1 {
+            iso.params = Some(json!({ "paths": placements }));
         }
+        v.push(iso);
     }
     let fold_params = if path.is_empty() { json!({ "group": id }) } else { json!({ "path": path, "group": id }) };
     v.push(Item::sep());
@@ -1166,6 +1185,9 @@ pub fn folder_items(app: &SolveApp, component: u64, folder: &str, scope: &str) -
             Item::action("ui.groupSelected", "Group Selected", "folder")
                 .with(json!({ "component": component, "folder": folder, "items": sel, "path": path })),
         );
+    }
+    if folder == "bodies" {
+        v.push(Taken::folder(app, component, folder_bodies(app, component, scope)).flyout(app));
     }
     v.push(Item::sep());
     v.push(Item::action("ui.folderVisible", "Show/Hide", "eye").key("V").with(json!({ "key": format!("{scope}/{folder}") })));
@@ -4258,6 +4280,7 @@ pub fn named_selection_items(app: &SolveApp, name: &str) -> Vec<Item> {
         Item::action("named_selection.update", solidcraft_ui_text::tr("ui.named_selection_update"), "refresh")
             .with(json!({ "selection": name }))
             .on_if(something),
+        Taken::saved_selection(app, name).flyout(app),
         Item::sep(),
         Item::action("ui.rename", "Rename", "rename").key("F2").with(json!({ "selection": name })),
         Item::action("named_selection.delete", "Delete", "delete").with(json!({ "selection": name })),

@@ -1084,6 +1084,9 @@ pub struct Dialog {
     pub(crate) preselection: Option<std::sync::Arc<Preselection>>,
     /// Selection inputs, in order; clicks in the viewport go to the active one.
     pub inputs: Vec<SelInput>,
+    /// Save As Mesh opened on a menu row with a name of its own: that name and the row's bodies.
+    /// The file is offered under it while these are the bodies to save.
+    pub(crate) opened_on: Option<(String, Vec<String>)>,
     pub active: usize,
     pub error: Option<String>,
     /// Editing an existing feature (its id, and the timeline marker to restore afterwards).
@@ -1727,6 +1730,7 @@ impl Dialog {
             preview_enabled: true,
             repeat_after_apply: false,
             preselection: None,
+            opened_on: None,
             extra: serde_json::Map::new(),
             split_trim: Default::default(),
             projection_alternate: None,
@@ -12100,7 +12104,7 @@ pub(crate) fn run_dialog(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
     }
     // Saving asks for a file name first; `Err("")` is the user backing out of that.
     if let Kind::SaveMesh(k) = &d.kind {
-        return crate::dialogs_save_mesh::run(app, k, &d.inputs);
+        return crate::dialogs_save_mesh::run_for(app, k, &d.inputs, d.opened_on.as_ref());
     }
     if computes_on_ok(d) {
         let prepared = DialogComputation::new(app, d)?.compute()?;

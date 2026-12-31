@@ -1117,9 +1117,15 @@ pub(crate) fn remember_choices(app: &mut SolveApp, k: &SaveMesh) {
     }
 }
 
-/// Save: ask for a file name and write the file. Send: write it to the slicer folder and start the
-/// slicer with it, with no file dialog.
+#[cfg(test)]
 pub fn run(app: &mut SolveApp, k: &SaveMesh, inputs: &[SelInput]) -> Result<(), String> {
+    run_for(app, k, inputs, None)
+}
+
+/// Save: ask for a file name and write the file. Send: write it to the slicer folder and start the
+/// slicer with it, with no file dialog. `row` is the menu row the dialog was opened on, by its name
+/// and bodies ([`crate::dialogs::Dialog::opened_on`]).
+pub(crate) fn run_for(app: &mut SolveApp, k: &SaveMesh, inputs: &[SelInput], row: Option<&(String, Vec<String>)>) -> Result<(), String> {
     let (_, params) = commands_in(app, k, inputs)?.into_iter().next().ok_or("nothing to save")?;
     if k.open {
         // Before the send is tried: what was picked here is kept for the next Send window also
@@ -1142,7 +1148,8 @@ pub fn run(app: &mut SolveApp, k: &SaveMesh, inputs: &[SelInput]) -> Result<(), 
         &crate::open_meshing::session_world(&app.session),
         crate::selection::items(inputs, 0),
     );
-    let default_name = crate::export_name::default_for_bodies(app, &bodies);
+    let row = row.filter(|(_, held)| *held == bodies).map(|(name, _)| name.as_str());
+    let default_name = crate::export_name::default_for_row(app, row, &bodies);
     let name = crate::export_name::offered(app, bodies.first().map(String::as_str), &default_name);
     if !app.policy.locks("save_mesh_format") {
         app.preferences.save_mesh_format = format.into();

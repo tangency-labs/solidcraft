@@ -150,6 +150,13 @@ call `file.export_step` with `{"pmi": true, "dry_run": true}`: it answers withou
 A STEP or IGES file can also hold the curves of your sketches, such as a rim line or a cable path.
 Check **Sketch curves** under File › Export › CAD & 2D › STEP options or IGES options, or pass
 `"sketch_curves": true` to `file.export`; a list such as `["Rim line"]` writes only those sketches.
+To export only part of a design, right-click it in the **Browser** and choose **Export › Export…**. This
+works for a body, a component, the **Bodies** folder, a group of bodies or components, and a named
+selection. With several bodies and components selected, a right-click on any of them exports all of
+them, each body once; a row that isn't selected exports only itself. Hidden bodies are exported as well,
+and components stay components in a STEP file. The entry is greyed out when there is no body in what you
+clicked. **Save As Mesh** and **Send to Slicer** beside it take the same bodies.
+
 To send one sketch without the bodies, right-click it in the **Browser** and choose
 **Export STEP or IGES…** (`"sketch_curves_only": true` in a script).
 Each sketch is one named set of curves where the design has it, and a design with no bodies exports
@@ -776,7 +783,9 @@ With `{part_number}_rev{revision}`, a design with part number RV-102 and revisio
 name that Windows keeps for a device, such as `CON` or `NUL`, gets a `_` in front. A long name is
 cut to 200 characters and 240 bytes, so it fits with its extension. Left empty, File → Export
 offers the design's name, and Save As Mesh and a body's Export… offer the body's name; when what
-is exported is exactly the bodies of one browser group, they offer the group's name. The control
+is exported is exactly the bodies of one browser group, they offer the group's name. Opened on a group
+or a named selection, they offer its name; on a **Bodies** folder with several bodies, the name of its
+component or of the design; and for bodies and components selected together, the design's name. The control
 channel sets it with `ui.prefs {"export_name": "{design}-{body}"}`.
 
 **Preferences → Design → Send to Slicer file name** names the file that **Send to Slicer** writes,
