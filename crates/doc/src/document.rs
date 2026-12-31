@@ -8099,10 +8099,11 @@ pub struct Feature {
     /// A Split Body made since #39553 records its piece too, its largest the first time: the place of
     /// the piece among those the tool gives (`piece:1`), or a face name the body had that only that
     /// piece holds (`lineage::kept_split_piece`). A whole solid as the tool goes before it: its inside keeps the
-    /// name. A split whose piece is picked by a point (`keep_name_at`, or the `at` of the one piece it keeps)
-    /// records the piece at the point when it was picked (#45358, `lineage::split_pick`): its side of the tool,
-    /// `[id, "picked"]`, which way each plane that cuts looked then, and of several pieces on that side the
-    /// faces only it has. Without the second entry the point decides.
+    /// name. A split by planes whose piece is picked by a point (`keep_name_at`, or the `at` of the one piece it
+    /// keeps) records the piece at the point when it was picked (#45358, `lineage::split_pick`): `[id, "picked"]`,
+    /// its side of the planes, which way each plane looked then, and of several pieces on that side the faces only
+    /// it has. What it had recorded without a point stays before that. Without the `picked` entry, and by any
+    /// other tool, the point decides.
     /// A join an older build made has it stored as its design opens, where the saved bodies tell
     /// which piece kept the name (#37253).
     #[serde(default, skip_serializing_if = "Option::is_none")]

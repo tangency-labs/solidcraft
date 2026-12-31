@@ -1,8 +1,8 @@
 //! Which piece of a Split Body was picked by its point, in a design that doesn't say it yet (#45358).
 //!
-//! A split made now stores the piece at the point ([`solidcraft_doc::split_pick_unrecorded`]), and that piece is
-//! the picked one from then on. A design an older build saved has the point alone. Its first edit can move the
-//! point into another piece, so the piece is stored before it, by the design as it is.
+//! A split by planes made now stores the piece at the point ([`solidcraft_doc::split_pick_unrecorded`]), and that
+//! piece is the picked one from then on. A design an older build saved has the point alone. Its first edit can
+//! move the point into another piece, so the piece is stored before it, by the design as it is.
 
 use std::collections::BTreeSet;
 
@@ -101,7 +101,7 @@ pub(super) fn after_edit(s: &mut Session, old: &Feature, new: &mut Feature) {
     let same_pick = was == now && kept(had) == kept(has);
     let by_point = now.is_some() || kept(has).is_some_and(|piece| piece.at.is_some());
     if !same_pick || (by_point && !keeps_sides(s, old, &new.kind)) {
-        new.name_kept_by = Some(Vec::new());
+        solidcraft_doc::forget_split_pick(new);
     }
 }
 

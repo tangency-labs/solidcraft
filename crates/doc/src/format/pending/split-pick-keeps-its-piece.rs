@@ -1,17 +1,23 @@
-//! A Split Body whose piece is picked by a point (`keep_name_at`, or the `at` of the one piece it keeps)
-//! saves in `name_kept_by` which piece was at the point when it was picked (#45358), in this order:
+//! A Split Body by one or more planes whose piece is picked by a point (`keep_name_at`, or the `at` of the one
+//! piece it keeps) saves in `name_kept_by` which piece was at the point when it was picked (#45358), in this
+//! order:
 //!
-//! - its side of the tool: `[1, "piece:0"]` as a split without a point saves it, or in a plane trim its
-//!   side of each plane, `[1, "sides:+-"]`;
+//! - what it had saved without a point, if anything;
 //! - `[1, "picked"]`;
-//! - which way each plane that cuts looked, in hundredths of its normal in the frame of the body:
+//! - its side of the plane, `[1, "piece:0"]` where the normal points and `[1, "piece:1"]` behind, or in a plane
+//!   trim its side of each plane, `[1, "sides:+-"]`;
+//! - which way each plane looked, in hundredths of its normal in the frame of the body:
 //!   `[1, "looks:100,0,0"]`;
 //! - where several pieces are on that side, up to eight faces of the body that only this one of them has:
 //!   `[1, "F1:+x"]`.
 //!
 //! That piece is the picked one on every later rebuild, wherever the point lies by then: in it, in another
 //! piece, or in none, which fails only where no piece is saved. The point decides while a plane looks the
-//! other way than it is saved, and where the faces are not all on one piece. What is saved stays then.
+//! other way than it is saved, and where the faces are not all on one piece. What is saved stays then. When the
+//! point is taken away, what is before the `picked` entry holds again.
+//!
+//! A split by a face (other than by its plane, `tool_plane`), a surface, a solid or sketch curves (other than one
+//! line continued past the body) saves nothing of its point: the point decides on every rebuild, as before.
 //!
 //! An older design doesn't have the `picked` entry: its point decides, as in the build that saved it, and the
 //! piece is stored before the design is first edited, so no step is needed. The last release opens a design that

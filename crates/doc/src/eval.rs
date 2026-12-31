@@ -45519,11 +45519,8 @@ fn eval_feature_kind(
             if parts.len() < 2 {
                 return Err(DocError::Invalid("the tool does not split the body".into()));
             }
-            // Several bodies in turn can leave more pieces than two, and what cuts a surface body into its
-            // regions gives them in the kernel's order: neither has two fixed sides.
-            let two_sides = parts.len() == 2 && (!mb.is_surface() || !looks.is_empty());
             let (mut parts, sides) = if split_sheets.is_some() { (parts, vec![0, 1]) } else { split_side_lumps(&mb.body, parts) };
-            let cut = crate::lineage::SplitCut::two_sides(if two_sides { sides.as_slice() } else { &[] }, looks);
+            let cut = crate::lineage::SplitCut::by_tool(&sides, looks);
             let as_ordered = by_solid.get() && keep_name_at.is_none();
             if !as_ordered
                 && put_name_keeping_piece_first(st, f, &mb, &mut parts, keep_name_at.as_ref(), &cut)? != 0
