@@ -7884,6 +7884,35 @@ fn blend_routes(
             }
         }
     }
+    // (not upstream, tangency-labs/solidcraft#34350) a convex chamfer or round on open circular
+    // end arc(s) of a rod where the blend reaches or runs past a flat cut at the arc ends: decided
+    // from the input geometry before the session runs and built as a revolved run-out cutter.
+    if matches!(kind, Blend::Chamfer | Blend::Round) && in_turn == InTurn::No && setbacks.is_empty()
+    {
+        match crate::attempts::run_opt("ops.blend.running_out_revolved", || {
+            blend_revolved_running_out(
+                body,
+                order,
+                kind,
+                edges,
+                &each,
+                options.contract,
+                options.judge,
+            )
+        }) {
+            Ok(Some(made)) => {
+                return Ok(Blended {
+                    dropped: vec![false; edges.len()],
+                    holes: Vec::new(),
+                    made,
+                });
+            }
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                return Err(e);
+            }
+            Ok(None) | Err(_) => {}
+        }
+    }
     let mut crossing = Vec::new();
     // whether a session built an Auto turn other than as the Mitre: where none did, the blend
     // with Auto's turns mitred is the one already refused, and is not built again (T-5606)
@@ -8830,7 +8859,20 @@ fn blend_routes(
                             }
                     ));
             if square_runs && !options.square_wall_runs {
-                SQUARE_WALL_REFUSALS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                // counted only where such walls are planned: where none is, the caller's last
+                // try would only repeat every answer above
+                let note = crate::session::note();
+                let failed = crate::session::failed_so_far();
+                match round_into_wall::plans_square_runs(body, order, edges, &each) {
+                    Ok(true) => {
+                        SQUARE_WALL_REFUSALS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+                    Ok(false) | Err(_) => {
+                        crate::session::note_back(note);
+                        crate::session::failure_back(failed);
+                    }
+                }
             } else if square_runs {
                 let note = crate::session::note();
                 let failed = crate::session::failed_so_far();
@@ -9173,12 +9215,15 @@ fn blend_routes(
         // (not upstream, tangency-labs/solidcraft#42477) rounds of one side whose edges end at one
         // corner opposite each other, with no face between them, where the corner of the two
         // could not be solved: they share no wall there, so one after the other, each ending as
-        // it does alone. Two chamfers there are not turned: which goes first moves the other's
-        // bevel. Tried after every route above, so whatever one of them builds keeps its result.
+        // it does alone. Two chamfers of one side are not turned: which goes first moves the
+        // other's bevel. Tried after every route above, so whatever one of them builds keeps its result.
         // (tangency-labs/solidcraft#43494) The same for an inside edge opposite an outside one,
         // which the corner refuses by name before it is solved: the outside one goes first
+        // (tangency-labs/solidcraft#12925) and for an inside and an outside chamfer, where both
+        // orders make the same part ([`crossing_in_turns`])
         Err(refused)
-            if kind == Blend::Round
+            if (kind == Blend::Round
+                || (kind == Blend::Chamfer && refused_as_mixed_corner(&refused)))
                 && in_turn == InTurn::No
                 && corners == Corners::Filled
                 && setbacks.is_empty()
@@ -9200,7 +9245,7 @@ fn blend_routes(
             let failed = crate::session::failed_so_far();
             match crate::attempts::run_opt("ops.blend.touching_in_turns", || {
                 let mixed = refused_as_mixed_corner(&refused);
-                match touching_at_corners(body, order, edges, mixed)? {
+                match touching_at_corners(body, order, edges, kind, mixed)? {
                     Some((CornerTouches { pairs, group }, inside)) => {
                         let touching = Touching { group, inside };
                         crossing_in_turns(body, asked, kind, options, &pairs, Some(touching))
@@ -9376,6 +9421,7 @@ fn touching_at_corners(
     body: &Body,
     order: Option<&crate::Order>,
     edges: &[usize],
+    kind: Blend,
     mixed: bool,
 ) -> Result<Option<(CornerTouches, Vec<bool>)>> {
     let Some(places) = native_places(body, order, edges)? else {
@@ -9387,11 +9433,18 @@ fn touching_at_corners(
         let Some(picked) = picked else {
             return Ok(None);
         };
-        let touches = corner_touches(k, b, &picked, BAND_CHAIN_TANGENCY)?;
         let mut inside = Vec::with_capacity(picked.len());
         for &e in &picked {
             inside.push(is_concave_edge(k, b, e)?);
         }
+        // (tangency-labs/solidcraft#12925) an inside and an outside chamfer are apart even with a
+        // wall in common: the other order must make the same part ([`crossing_in_turns`])
+        let sides = if kind == Blend::Chamfer {
+            &inside[..]
+        } else {
+            &[]
+        };
+        let touches = corner_touches(k, b, &picked, BAND_CHAIN_TANGENCY, sides)?;
         if !mixed
             && touches
                 .pairs
@@ -9410,7 +9463,7 @@ const HIDDEN_ID: u64 = ids::USER_1 - 12;
 
 /// The rounds of `asked` whose bands the kernel found crossing only past free ends of their edges
 /// (`crossing`, each pair by its places in `asked.edges`; #22798), or the chamfers whose bands meet
-/// near them (#19967: [`Turned::whole`], a tangent chain in one turn), or the rounds whose edges
+/// near them (#19967: [`Turned::whole`], a tangent chain in one turn), or the blends whose edges
 /// only touch at a corner ([`touching_at_corners`]: `touching`, each of its groups in one turn),
 /// built in turns on a copy of
 /// `body`: no two that cross in one turn, each turn a blend of its own on what the earlier ones
@@ -9430,6 +9483,10 @@ const HIDDEN_ID: u64 = ids::USER_1 - 12;
 /// `body` takes the result. `None`, `body` untouched, where an asked edge is not found again,
 /// fewer than two turns are needed, or a turn is refused in both orders
 /// of the turns (the body's, then the other way round: [`in_turns`]).
+///
+/// Chamfers of `touching` are answered only where both orders build and leave the same volume
+/// (tangency-labs/solidcraft#12925): where the first one's bevel takes a piece of a wall the
+/// second one is measured on, the second one's bevel moves, and neither order is the one asked.
 ///
 /// # Errors
 /// The kernel's errors from tagging and reading the copies; a turn's cancellation.
@@ -9464,6 +9521,7 @@ fn crossing_in_turns(
     };
     // (#19967) a chamfer's tangent chain is one turn: an edge of it alone cannot end its
     // chamfer where the chain runs on
+    let both_orders = kind == Blend::Chamfer && touching.is_some();
     let (group, inside) = touching.map_or((None, Vec::new()), |t| (Some(t.group), t.inside));
     let chain_of = if group.is_some() {
         group
@@ -9572,12 +9630,26 @@ fn crossing_in_turns(
         };
         let built = match in_turns(&snapshot, turned, &sequence) {
             // the other order is only a comparison: out of work, the one already built stands
-            Err(Error::OutOfFuel { .. }) if held.is_some() => break,
+            Err(Error::OutOfFuel { .. }) if held.is_some() && !both_orders => break,
             built => built?,
         };
         let Some((out, made, _)) = built else {
+            if both_orders {
+                return Ok(None);
+            }
             continue;
         };
+        if both_orders {
+            if let Some((first, _)) = &held {
+                let volumes = [first.volume(1e-12)?, out.volume(1e-12)?];
+                if !solidcore::blend::run_out::same_volume(volumes[0], volumes[1]) {
+                    return Ok(None);
+                }
+            } else {
+                held = Some((out, made));
+            }
+            continue;
+        }
         if let Some((first, _)) = &held {
             if out.counts()?[1] < first.counts()?[1] {
                 held = Some((out, made));
@@ -15173,6 +15245,194 @@ fn build_run_out(
         return Err(Error::ChangedMeanwhile);
     }
     Ok(Some(made))
+}
+
+/// Geometry-first revolved run-out for convex open circular end arc(s) of a rod where the blend
+/// reaches or runs past a flat cut at the arc ends (`solidcore::blend::run_out::plan_revolved`).
+fn blend_revolved_running_out(
+    body: &Body,
+    order: Option<&crate::Order>,
+    kind: Blend,
+    edges: &[usize],
+    each: &[f64],
+    contract: Contract,
+    judge: Option<FinishJudge>,
+) -> Result<Option<Vec<usize>>> {
+    use solidcore::blend::run_out::{plan_revolved, RunOutKind};
+    let kind = match kind {
+        Blend::Chamfer => RunOutKind::Chamfer,
+        Blend::Round => RunOutKind::Round,
+        _ => return Ok(None),
+    };
+    let (snapshot, copied_order, seen) = if let Some(o) = order {
+        let (copy, mapped, seen) = body.copy_counted_with_order(o)?;
+        (copy, Some(mapped), seen)
+    } else {
+        let (copy, seen) = body.copy_counted()?;
+        (copy, None, seen)
+    };
+    let planned = with_body("blend_revolved_running_out", &snapshot, |k, b| {
+        let edge_order = copied_order
+            .as_ref()
+            .map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
+        let mut picked = Vec::new();
+        for &i in edges {
+            match edge_order.get(i) {
+                Some(&e) if b.edge_list().contains(&e) => picked.push(e),
+                _ => return Ok(Ok(None)),
+            }
+        }
+        let Some(plans) = plan_revolved(k, b, &picked, kind, each)? else {
+            return Ok(Ok(None));
+        };
+        let expect = blend_expect(k, b, contract)?.judged_by(judge);
+        Ok(Ok::<_, Error>(Some((plans, expect))))
+    })??;
+    let Some((plans, expect)) = planned else {
+        return Ok(None);
+    };
+    let mut out = snapshot;
+    let mut face_checks: Vec<(solidcore::Point3, f64)> = Vec::new();
+    for p in &plans {
+        let Some(blended) = cut_revolved_running_out(&out, p)? else {
+            return Ok(None);
+        };
+        out = blended;
+        for &fp in &p.face_points {
+            face_checks.push((fp, p.tolerance));
+        }
+    }
+    finish_revolved_running_out(body, &out, seen, expect, contract, &face_checks)
+}
+
+/// Validates a revolved run-out result under `contract`, identifies the created blend faces by
+/// their kernel-computed `face_checks`, and commits `out` to `body` if unchanged since `seen`.
+fn finish_revolved_running_out(
+    body: &Body,
+    out: &Body,
+    seen: u64,
+    expect: Expect,
+    contract: Contract,
+    face_checks: &[(solidcore::Point3, f64)],
+) -> Result<Option<Vec<usize>>> {
+    let made: Vec<usize> = with_body("blend_revolved_running_out", out, |k, b| {
+        let made_faces =
+            |k: &mut Kernel, b: &mut Brep| -> solidcore::Result<Vec<(usize, FaceId)>> {
+                let mut made = Vec::new();
+                for (i, &f) in b.face_list().to_vec().iter().enumerate() {
+                    for &(face_point, tol) in face_checks {
+                        if solidcore::query::face::p1::point_on_face(k, b, f, face_point, tol)?
+                            .is_some()
+                        {
+                            made.push((i, f));
+                            break;
+                        }
+                    }
+                }
+                Ok(made)
+            };
+        if contract == Contract::Proved {
+            let faces: Vec<FaceId> = made_faces(k, b)?.into_iter().map(|(_, f)| f).collect();
+            match rounds_cross(k, b, &faces) {
+                Ok(()) => {}
+                Err(e @ SolidError::RoundRefused { .. }) => {
+                    return Ok(Err(room::refusal(b, e, false)));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if let Err(e) = done(k, b, expect, contract)? {
+            return Ok(Err(e));
+        }
+        Ok(Ok(made_faces(k, b)?.into_iter().map(|(i, _)| i).collect()))
+    })??;
+    if !body.take_from_unchanged(out, seen) {
+        return Err(Error::ChangedMeanwhile);
+    }
+    Ok(Some(made))
+}
+
+/// Builds the 360-degree revolved cutter body from the kernel-placed profile in `p` and
+/// subtracts the connected material piece(s) of `out ∩ cutter` holding `p.insides`.
+fn cut_revolved_running_out(
+    out: &Body,
+    p: &solidcore::blend::run_out::RevolvedRunOut,
+) -> Result<Option<Body>> {
+    use crate::sweep::Curve;
+    use solidcore::blend::run_out::RevolvedRunOutSection;
+    use std::f64::consts::TAU;
+
+    let pt = |q: solidcore::Point3| [q.x, q.y, q.z];
+    let vec = |v: Vec3| [v.x, v.y, v.z];
+    let profile: Vec<Curve> = match p.section {
+        RevolvedRunOutSection::Triangle([a, b, c]) => {
+            let (pa, pb, pc) = (pt(a), pt(b), pt(c));
+            vec![
+                Curve::Line { start: pa, end: pb },
+                Curve::Line { start: pb, end: pc },
+                Curve::Line { start: pc, end: pa },
+            ]
+        }
+        RevolvedRunOutSection::Round {
+            arc_centre,
+            arc_axis,
+            arc_reference,
+            arc_radius,
+            arc_start,
+            arc_end,
+            a,
+            c,
+            collar: [c0, c1, c2],
+        } => {
+            let (pa, pc, p0, p1, p2) = (pt(a), pt(c), pt(c0), pt(c1), pt(c2));
+            vec![
+                Curve::Arc {
+                    center: pt(arc_centre),
+                    axis: vec(arc_axis),
+                    reference: vec(arc_reference),
+                    radius: arc_radius,
+                    start: arc_start,
+                    end: arc_end,
+                },
+                Curve::Line { start: pc, end: p0 },
+                Curve::Line { start: p0, end: p1 },
+                Curve::Line { start: p1, end: p2 },
+                Curve::Line { start: p2, end: pa },
+            ]
+        }
+    };
+    let cutter = crate::sweep::revolve(&profile, pt(p.centre), vec(p.axis), TAU, true)?;
+    let Some(within) = crate::boolean::boolean(out.copy()?, cutter, crate::BooleanOp::Intersect)?
+    else {
+        return Ok(None);
+    };
+    let (record, _) = within.to_record()?;
+    let mut pieces = Vec::new();
+    for region in record.material_regions() {
+        let part = record.part(&[region]).map_err(|_| Error::Exception)?;
+        let (piece, _) = Body::from_record(&part.brep, true)?;
+        let mut holds = false;
+        for &inside in &p.insides {
+            if piece.classify_point([inside.x, inside.y, inside.z])? == crate::PointClass::Inside {
+                holds = true;
+                break;
+            }
+        }
+        if holds {
+            pieces.push(piece);
+        }
+    }
+    if pieces.is_empty() {
+        return Ok(None);
+    }
+    let mut result = out.copy()?;
+    for piece in pieces {
+        let Some(cut) = crate::boolean::boolean(result, piece, crate::BooleanOp::Subtract)? else {
+            return Ok(None);
+        };
+        result = cut;
+    }
+    Ok(Some(result))
 }
 
 /// The blends of narrow flat strips' two long edges that swallow them, where what they take off is
