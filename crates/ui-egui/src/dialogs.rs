@@ -7853,7 +7853,7 @@ fn context_refusal(app: &SolveApp, d: &Dialog, error: &str) -> bool {
         || crate::dialogs_frame::refused_pick(error)
         || feature_pick_refusal(error)
         || crate::op_auto::no_shown_body(error)
-        || crate::dialogs_generator::none_installed(app, error)
+        || (matches!(d.kind, Kind::Generator(_)) && crate::dialogs_generator::none_installed(app, error))
 }
 
 /// A body-or-feature input's refusal of a feature that produces no bodies or comes at or after the

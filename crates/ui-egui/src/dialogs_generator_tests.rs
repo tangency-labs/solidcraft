@@ -124,6 +124,9 @@ fn ok_with_no_generator_installed_says_so_and_offers_nothing_to_report() {
     h.settle();
     let error = h.app.dialog.as_ref().and_then(|d| d.error.clone());
     assert_eq!(error.as_deref(), Some("No part generators are installed."));
+    let shown: Vec<&str> = h.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some(t.galley.text()) } else { None }).collect();
+    assert!(shown.contains(&"No part generators are installed."), "{shown:?}");
+    assert!(shown.iter().any(|t| t.contains("from the Parts Library")), "how to get one: {shown:?}");
     assert!(crate::scenario::handle_at("dialog:create_issue").is_none(), "nothing went wrong that could be reported");
 }
 
