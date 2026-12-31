@@ -17,7 +17,7 @@ use solidcraft_engine::{
         FeatureKind, apply_point, apply_vector,
         end_cap::{Member, member_axis, member_pivot},
         expr::{Expr, Kind as ValueKind, references},
-        frame::{member_line_ids, member_moves, member_turns},
+        frame::{member_moves, member_of_body, member_turns, members_of_bodies},
     },
     geom::prelude::*,
 };
@@ -344,15 +344,12 @@ fn shown_move(e: Option<&Expr>) -> String {
     e.map_or_else(|| "0 mm".into(), |e| shown_expr(e, ValueKind::Length))
 }
 
-/// The member a body is: the Frame Member feature that made it, and its line. Its bodies are made
-/// one per line, in line order.
+/// The member a body is: the Frame Member feature that made it, and its line (or a cut line's piece).
 fn member_of(app: &SolveApp, body: &str) -> Option<Member> {
     let feature = app.session.model.state().body(body)?.feature;
-    let kind = &app.session.doc.feature(feature)?.kind;
     let made = &app.session.model.result(feature)?.state;
-    let lines = member_line_ids(made, kind).ok()?;
-    let i = made.bodies.iter().filter(|b| b.feature == feature).position(|b| b.name == body)?;
-    Some(Member { feature: feature.into(), line: lines.get(i)?.clone() })
+    let line = member_of_body(&app.session.doc, made, app.session.doc.feature(feature)?, body).ok()??;
+    Some(Member { feature: feature.into(), line })
 }
 
 /// The design the command runs in: the session's or, for an edited step, the design as
@@ -380,9 +377,10 @@ fn design(app: &SolveApp, step: Option<u64>) -> Session {
 fn side_pick(app: &SolveApp, step: Option<u64>, member: &Member) -> Option<Sel> {
     let s = design(app, step);
     let made = &s.model.result(member.feature.0)?.state;
-    let lines = member_line_ids(made, &s.doc.feature(member.feature.0)?.kind).ok()?;
-    let i = lines.iter().position(|l| *l == member.line)?;
-    let name = made.bodies.iter().filter(|b| b.feature == member.feature.0).nth(i)?.name.clone();
+    let names: Vec<&str> = made.bodies.iter().filter(|b| b.feature == member.feature.0).map(|b| b.name.as_str()).collect();
+    let lines = members_of_bodies(&s.doc, made, s.doc.feature(member.feature.0)?, &names).ok()?;
+    let i = lines.iter().position(|l| l.as_ref() == Some(&member.line))?;
+    let name = names.get(i)?.to_string();
     let state = s.model.state();
     let body = state.body(&name)?;
     let axis = member_axis(&s.doc, &state, member).ok()?;

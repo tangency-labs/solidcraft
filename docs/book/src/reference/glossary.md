@@ -427,6 +427,13 @@ A file in which SolidCraft saves one design, with the `.sc` extension (`.solidcr
 - **For translators:** "file" is only for what is on disk: opening, saving, importing and
   exporting.
 
+### diametral taper
+
+The change in diameter divided by the distance along the axis of a turned part.
+A 1:10 taper changes the diameter by 1 mm and the radius by 0.5 mm over 10 mm.
+
+- **In SolidCraft:** Sketch Dimension (`sketch.dimension`) between a profile line and its axis.
+
 ### dimension
 
 A constraint that sets a size, such as a length, a distance, an angle or a radius, by its value.
@@ -484,6 +491,24 @@ edge.
 - **For translators:** not an edge loop and not a ring-shaped body or sketch; a different word from
   the edge loop's.
 
+### Edit by Curve
+
+A Form edit that lays a smooth curve with a few handles through a chain of cage edges; dragging a
+handle moves the curve, and the chain's points move with it.
+
+The curve passes through its handles. Each point of the chain keeps its place along the curve (its
+share of the chain's length, measured when the tool opens) and its offset from the curve, so
+nothing moves before a handle does; on request the points go onto the curve instead. Compare
+*Smooth, Even out*, which step points toward their neighbours with no curve to steer them.
+
+- **In SolidCraft:** `form.prototype.edit_curve` with `edges`, `handles` or `positions`, `points`
+  and `on_curve`; **Handles**, **Put the points on the curve** and **Reset curve** in its panel.
+- **Don't use:** curve deform, lattice; control point for a handle (a control point is a point of
+  the cage).
+- **Elsewhere:** edit by curve, curve editing of an edge loop, deform along a curve.
+- **For translators:** a handle is the point on the curve that is dragged, the word used for the
+  handles of a spline; a chain is a run of edges joined end to end, not a chain drive.
+
 ### end cap
 
 A plate that closes the open end of a frame member, shaped like the member profile's outer outline
@@ -534,7 +559,8 @@ A compartmented indication of a geometrical characteristic, tolerance and any da
   and `drawing.gdt.frame.add` place one on a view, controlling an edge, a face's outline or a size
   dimension (`solidcraft_doc::drawing::gdt::FeatureFrame`). A position or concentricity frame picked
   by a rim or the wall of a whole round hole or boss controls that hole's or boss's axis, as it
-  would on its size dimension.
+  would on its size dimension. On the model the tool controls a face, an edge or a size dimension on
+  an annotation plane, which position, concentricity and symmetry need.
 - **Elsewhere:** feature control frame; geometrical tolerance indicator in ISO terminology.
 - **For translators:** not a dimension's size tolerance or a border around a drawing sheet.
 
@@ -726,6 +752,21 @@ cage whose surface passes through them, and tells the largest deviation that rem
 - **For translators:** the mathematical term, as in "the curve interpolates its points": the
   surface passes through them. Not a blend between two shapes or two values.
 
+### isophote
+
+A line on a surface along which the angle between the surface and a light direction is the same.
+
+It follows the surface alone, so it stays where it is on the model as the view turns. Where two
+faces meet, a line broken at the edge shows that only their positions fit, a line with a corner
+that their directions fit too, and a smooth line that their curvature fits as well.
+
+- **In SolidCraft:** the Isophotes stripe pattern in Zebra Analysis's details; `inspect.zebra`
+  takes it as `pattern: isophote`, with the light's direction as `light.direction`.
+- **Don't use:** contour, light line.
+- **Elsewhere:** line of equal brightness.
+- **For translators:** a line of equal lighting, not an isocurve (a curve along which one of a
+  face's own parameters is constant) and not a contour at one height.
+
 ### item number
 
 The number that names a row of a bill of materials, the one a parts list and a balloon show.
@@ -741,6 +782,17 @@ a new row takes the next number at its level. A row listed under another reads a
 - **Don't use:** position, balloon number, find number; index.
 - **Elsewhere:** item number, item, find number, balloon number.
 - **For translators:** a label, not a quantity or a count; not a part number.
+
+### kept measurement
+
+A measurement saved with the design by what it measures, not by its number, and measured again
+each time it is read. It is lost when a face, an edge or a body it measures is deleted.
+
+- **In SolidCraft:** `measurement.add`, `measurement.list`, `measurement.edit`,
+  `measurement.delete`; the `measurements` design-file key.
+- **Don't use:** dimension (that drives a sketch or stands on a drawing).
+- **Elsewhere:** saved measurement, persistent measurement.
+- **For translators:** "kept" in the sense of remembered, not of held to a value.
 
 ### key parameter
 
@@ -1393,7 +1445,7 @@ One section plane hides its normal's side, and the view keeps what every plane k
 to each other keep a quarter, three an eighth. A section has at most six. A saved plane can stay
 fixed in the world or follow a reference on a specific part or occurrence.
 
-- **In SolidCraft:** `inspect.section` (`plane`, `add`, `replace`, `remove`, `hide`, `show`, `folder`, `clear`); the
+- **In SolidCraft:** `inspect.section` (`plane`, `box`, `add`, `replace`, `remove`, `hide`, `show`, `folder`, `clear`); the
   `section_plane` of a `view.pick` hit on a cut face; the viewport menu's Section View, Edit Section View
   and Turn Off Section View; the Analysis folder's Section 1, Section 2 rows.
 - **Don't use:** cutting plane, clip plane, section view (for the plane).
@@ -1536,9 +1588,10 @@ The place near the cursor that a drawing tool puts the next point on: a sketch p
 of two curves, the midpoint of a line, or the nearest place on a curve.
 
 The tool takes one by itself. Next Snap and Previous Snap choose another, which is then *held*: the
-point stays on it while the cursor moves.
+point stays on it while the cursor moves. Hold Snap does the same to the one taken,
+until its key comes up or you click.
 
-- **In SolidCraft:** `sketch.snap`, `sketch.snap.next`, `sketch.snap.previous`.
+- **In SolidCraft:** `sketch.snap`, `sketch.snap.next`, `sketch.snap.previous`, `sketch.snap.hold`.
 - **Don't use:** magnet, osnap.
 - **Elsewhere:** object snap, inference, quick snap.
 - **For translators:** not a snap fit, which is a plastic part's catch.
@@ -1556,8 +1609,9 @@ a standard size.
 
 ### standard steel size
 
-A named steel section from a published standard, such as the channel `RSC 203x89` or the hollow
-section `SHS 100x100x5`, that a frame member can be made of without typing its dimensions.
+A named steel section from a published standard, such as the channel `RSC 203x89`, the beam
+`IPE 200` or the hollow section `SHS 100x100x5`, that a frame member can be made of without typing
+its dimensions.
 
 Its frame profile carries the standard's dimensions; a taper flange channel's flanges slope by its
 flange slope.

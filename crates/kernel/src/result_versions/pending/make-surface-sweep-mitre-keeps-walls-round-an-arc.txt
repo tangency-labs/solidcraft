@@ -1,1 +1,0 @@
-make: a surface sweep's mitre at a sharp corner cuts away only the walls behind its plane that are joined to the corner, keeping those further on where the path curves back across that plane, and a corner into an arc that turns back toward that plane before the whole profile is past it is refused, where it lost walls round the whole arc without a message (#42844)

@@ -14,7 +14,11 @@ use crate::nurbs::b_spline_curve::p1::{BSplineCurveForm, KnotType};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::p1::{BSplineSurfaceForm, CanonicalSurfaceData};
 use crate::nurbs::b_spline_surface::{BSplineSurface, SurfParamType};
+use crate::nurbs::math::NOW;
+use crate::nurbs::srf_basic::{WEIGHT_MAX, WEIGHT_MIN};
+use crate::query::curve_folds::bernstein_product;
 use crate::surface::implicit::{lies_on, AnalyticSupport, Implicit};
+use crate::surface::surface::assert_valid::fails_net_fold_test;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::Surface;
 use core::f64::consts::FRAC_1_SQRT_2;
@@ -33,6 +37,25 @@ const MIN_TURN_DROP: f64 = 1.0e-10;
 
 /// Relative tolerance for certifying the lifted rational cubic UV curve on a flanking cylinder.
 const UV_LIFT_REL_TOL: f64 = 1.0e-12;
+
+/// How far, relative to the corner's own size, a net may lie from the one
+/// [`TightCornerSpec::ball_patch_from_points`] makes and still be that surface: the rounding of
+/// scaling a body, storing it and reading it back.
+const SAME_NET_REL_TOL: f64 = 1.0e-10;
+
+/// `cos(76 degrees)`: half the turn between walls 28 degrees apart
+/// ([`TightCornerSpec::keeps_biquadratic_patch`]).
+const SHARP_CORNER_HALF_TURN_COS: f64 = 0.241_921_895_599_667_7;
+
+/// `cos(0.625 degrees)`: half the turn between walls 178.75 degrees apart
+/// ([`TightCornerSpec::keeps_biquadratic_patch`]).
+const FLAT_CORNER_HALF_TURN_COS: f64 = 0.999_940_505_000_149_7;
+
+/// The rounding of a net's coordinates, relative to their distance from the origin, that
+/// [`corner_of_ball_patch`] allows on top of [`SAME_NET_REL_TOL`]: some roundings of moving and
+/// turning the body and of reading the corner off its points. It is no allowance for another
+/// surface: 6e-8 a million away.
+const SAME_NET_ROUNDOFF: f64 = 256.0 * f64::EPSILON;
 
 /// Rounding allowance for recognizing the exact parallel-axis class of the curved
 /// construction. A geometric tilt within `ORTHO_TOL` is not this class: projecting
@@ -850,8 +873,8 @@ impl TightCornerSpec {
         Ok((self.round_radius - self.corner_radius) * (sh / ch))
     }
 
-    /// Builds the canonical exact `3 x 3` rational biquadratic Bézier surface (`u` from `V_1` to
-    /// `V_2`, `v = 0` at top arc `U_1 -> U_2`, `v = 1` at degenerate floor pole `P`).
+    /// Builds the canonical `3 x 3` rational biquadratic Bézier surface tight corners were built
+    /// with before #42251 (`u` from `V_1` to `V_2`, `v = 0` at top arc `U_1 -> U_2`, `v = 1` at degenerate floor pole `P`).
     ///
     /// # Errors
     ///
@@ -874,9 +897,14 @@ impl TightCornerSpec {
         self.patch_from_points(base_is_rail0, v_sharp, p_apex)
     }
 
-    /// Builds the exact `3 x 3` rational biquadratic Bézier surface from explicit virtual sharp
+    /// Builds the `3 x 3` rational biquadratic Bézier surface from explicit virtual sharp
     /// corner `v_sharp` (`F ∩ W1 ∩ W2`) and floor apex `p_apex` (`F ∩ (W1 + R n1) ∩ (W2 + R n2)`),
     /// derived directly from the actual support faces.
+    ///
+    /// Bodies saved before #42251 hold this patch. It has the sides and the tangent planes along
+    /// them of [`Self::ball_patch_from_points`], but between them it leaves the ball's surface
+    /// and bends tighter than `r`, so new corners are built with it only where the ball's net
+    /// would not do ([`Self::build_fillet_geom_parts`]).
     ///
     /// # Errors
     ///
@@ -933,6 +961,181 @@ impl TightCornerSpec {
         })
     }
 
+    /// Builds the surface the ball rolls out in the corner (#42251), exactly, as a rational Bézier
+    /// patch of degree `(2, 8)`, from the same points as [`Self::patch_from_points`]: `u` runs
+    /// from `V_1` to `V_2` and `v` between the arc on `Cr` and the apex `P`.
+    ///
+    /// The flanking rounds' axes lie `R` off the base and `R` off their walls. The ball of radius
+    /// `r` that touches both rounds from inside has its centre `R - r` from both axes, on the
+    /// quarter ellipse `C = O + (P - O) (1 - c) + n_F (R - (R - r) s)`, with `(c, s)` the cosine
+    /// and sine of an angle from 0 (the ball in `Cr`) to 90 degrees (the ball on the base at
+    /// `P`). It touches round `i` at `C - r m_i`, `m_i = c n_i + s n_F`, and the patch's section
+    /// there is the ball's arc between the two contacts. Every principal radius of such a canal
+    /// surface is at least `r`, so an offset by less than `r` never folds.
+    ///
+    /// With `w = [1, 1/sqrt 2, 1]` the seams' weights, `c = c_w / w` and `s = s_w / w` are
+    /// quadratics over `w`. The half angle `a` of a section has `cos^2 a = (1 + m_1 . m_2) / 2 =
+    /// 1 - (c s_h)^2`, `s_h = sin(theta_0 / 2)`, which is `f g / w^2` with `f = w - s_h c_w` and
+    /// `g = w + s_h c_w`. So the arc is the conic of weights `f w^2, f g t, g t^2`, polynomial in
+    /// `v` with no square root, for any quadratic `t`, which only moves the points of a section
+    /// along it. `t / w` runs from `c_h / (1 + s_h)`, level there, to 1: both ends' weights are
+    /// equal at `v = 0` (the arc on `Cr` keeps its weights `[1, c_h, 1]`) and at the apex and
+    /// nearly so between, so a section's points are spread evenly, and the lines of constant `u`
+    /// leave the arc along `Cr`'s rulings. The sides `u = 0` and `u = 1` are the seams'
+    /// quadratics times a common factor, so [`Self::patch_seam_uv_curve`] holds pointwise.
+    ///
+    /// The apex weighs `1 / (1 - s_h)`, which grows as the walls close in on each other. Past
+    /// about 163 degrees of turn all weights are halved until they are within what a net holds;
+    /// past about 176 degrees none of that is enough, and there is no such patch: `None`.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` if `half_turn_cos` is degenerate; those of
+    /// [`BSplineSurface::create_canonical`].
+    pub fn ball_patch_from_points(
+        &self,
+        base_is_rail0: bool,
+        v_sharp: Point3,
+        p_apex: Point3,
+    ) -> Result<Option<BSplineSurface>> {
+        let ch = self.half_turn_cos();
+        if ch <= MIN_HALF_TURN_COS {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "degenerate half-turn cosine",
+            ));
+        }
+        let sh = (1.0 - ch * ch).max(0.0).sqrt();
+        let [v0, v1] = self.wall_contacts();
+        let up = self.base_normal * self.round_radius;
+        let h = FRAC_1_SQRT_2;
+        let w = [1.0, h, 1.0];
+        let c_w = [1.0, h, 0.0];
+        let s_w = [0.0, h, 1.0];
+        // `f = w - s_h c_w`, its `1 - s_h` without cancellation
+        let drop = ch * ch / (1.0 + sh);
+        let f = [drop, h * drop, 1.0];
+        let g = [1.0 + sh, h * (1.0 + sh), 1.0];
+        let even = ch / (1.0 + sh);
+        let t = [even, h * even, 1.0];
+        // each section's weights, one common factor `1 / (1 - s_h)` bringing the arc's to
+        // `[1, c_h, 1]`
+        let over = |q: [f64; 3]| q.map(|x| x / drop);
+        let ww = bernstein_product(&w, &w);
+        let side0 = bernstein_product(&ww, &over(f));
+        let side1 = bernstein_product(&bernstein_product(&t, &t), &over(g));
+        let fgt = bernstein_product(&bernstein_product(&f, &over(g)), &t);
+
+        // the sides' rows: a seam's homogeneous quadratic times that side's factor. The middle
+        // row: `(f g C + r w^2 (m_1 + m_2) / 2) t`, homogeneous
+        let (n_f, radius) = (self.base_normal, self.corner_radius);
+        let [n0, n1] = self.wall_normals;
+        let axis = self.axis_origin;
+        let along = p_apex - axis;
+        let lift = self.round_radius - radius;
+        let half = (n0 + n1) * (0.5 * radius / drop);
+        let wwt = bernstein_product(&ww, &t);
+        let mut rows: [[Vec<f64>; 4]; 3] = Default::default();
+        let [row0, row1, row2] = &mut rows;
+        for (dir, unit) in [
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // relative to the ball's first centre's foot, so far from the origin nothing is lost
+            let at = |p: Point3| (p - axis).dot(unit);
+            let seam = |v: Point3| [at(v + up), h * at(v), at(p_apex)];
+            let mut centre = [0.0; 3];
+            let mut touch = [0.0; 3];
+            for (((c_slot, t_slot), &wk), (&ck, &sk)) in centre
+                .iter_mut()
+                .zip(&mut touch)
+                .zip(&w)
+                .zip(c_w.iter().zip(&s_w))
+            {
+                *c_slot =
+                    (along * (wk - ck) + n_f * (self.round_radius * wk - lift * sk)).dot(unit);
+                *t_slot = -(half * ck + n_f * (radius / drop * sk)).dot(unit);
+            }
+            let middle = bernstein_product(&fgt, &centre)
+                .iter()
+                .zip(&bernstein_product(&wwt, &touch))
+                .map(|(x, y)| x + y)
+                .collect();
+            for (row, value) in [
+                (&mut *row0, bernstein_product(&side0, &seam(v0))),
+                (&mut *row1, middle),
+                (&mut *row2, bernstein_product(&side1, &seam(v1))),
+            ] {
+                if let Some(slot) = row.get_mut(dir) {
+                    *slot = value;
+                }
+            }
+        }
+        for (row, factor) in [(row0, &side0), (row1, &fgt), (row2, &side1)] {
+            row[3] = bernstein_product(factor, &w);
+        }
+        let (lightest, heaviest) = rows
+            .iter()
+            .flat_map(|[_, _, _, wts]| wts)
+            .fold((ch, 1.0_f64), |(least, most), &wt| {
+                (least.min(wt), most.max(wt))
+            });
+        let mut fit = 1.0;
+        while heaviest * fit > WEIGHT_MAX {
+            fit *= 0.5;
+        }
+        if lightest * fit < WEIGHT_MIN {
+            return Ok(None);
+        }
+
+        // Control points in u-major order: index = i * 9 + j. The ends of the rows, the arc on
+        // `Cr` and the apex, are the given points themselves.
+        let tops = [v0 + up, v_sharp + up, v1 + up];
+        let mut points = Vec::with_capacity(27);
+        let mut weights = Vec::with_capacity(27);
+        for (([xs, ys, zs, wts], top), top_w) in rows.iter().zip(tops).zip([1.0, ch, 1.0]) {
+            let last = wts.len().saturating_sub(1);
+            let mut row: Vec<(Point3, f64)> = xs
+                .iter()
+                .zip(ys)
+                .zip(zs)
+                .zip(wts)
+                .enumerate()
+                .map(|(j, (((x, y), z), wt))| match j {
+                    0 => (top, top_w),
+                    _ if j == last => (p_apex, *wt),
+                    _ => (axis + Vec3::new(x / wt, y / wt, z / wt), *wt),
+                })
+                .collect();
+            if base_is_rail0 {
+                row.reverse();
+            }
+            for (point, weight) in row {
+                points.push(point);
+                weights.push(weight * fit);
+            }
+        }
+        let knots = [0.0, 1.0];
+        BSplineSurface::create_canonical(&CanonicalSurfaceData {
+            u_degree: 2,
+            v_degree: 8,
+            control_points: &points,
+            form: BSplineSurfaceForm::Unspecified,
+            u_multiplicities: &[3, 3],
+            v_multiplicities: &[9, 9],
+            u_knots: &knots,
+            v_knots: &knots,
+            knot_type: KnotType::PiecewiseBezierKnots,
+            weights: Some(&weights),
+            uv_domain: None,
+        })
+        .map(Some)
+    }
+
     /// Exact 3D rational quadratic elliptical seam curve along `side` (`0` = `V_1`, `1` = `V_2`)
     /// over `[0, 1]`.
     ///
@@ -973,7 +1176,7 @@ impl TightCornerSpec {
     }
 
     /// Exact 2D UV trim curve of the seam along `side` (`0` -> `u = 0`, `1` -> `u = 1`) on
-    /// [`Self::patch_for_rails`], parameterized on `[0, 1]` to match [`Self::seam_curve`]
+    /// [`Self::ball_patch_from_points`] and [`Self::patch_for_rails`], parameterized on `[0, 1]` to match [`Self::seam_curve`]
     /// pointwise identically (`S(uv(s)) == C(s)` for all `s in [0, 1]`).
     ///
     /// # Errors
@@ -1124,6 +1327,22 @@ impl TightCornerSpec {
         Ok(None)
     }
 
+    /// Whether the corner keeps the patch of [`Self::patch_from_points`] for the angle between its
+    /// walls, as before #42251:
+    ///
+    /// * under 28 degrees, where the control points of the ball's surface can turn back on
+    ///   themselves by more than the 170 degrees the validity check allows, though the surface
+    ///   does not fold. From 28 degrees up they stay under it as the round comes down to the
+    ///   upright one's size, so the corner's outward offsets, which tend there, pass too;
+    /// * over 178.75 degrees, where the patch is a sliver some hundredths of `r` wide and the two
+    ///   surfaces are one: the bend is that of `r` within 1 part in 10000 and the volume
+    ///   within 1 in 10^9. With fewer control points to crowd, the patch is refused less often
+    ///   when it is offset and extended.
+    fn keeps_biquadratic_patch(&self) -> bool {
+        let ch = self.half_turn_cos();
+        ch < SHARP_CORNER_HALF_TURN_COS || ch > FLAT_CORNER_HALF_TURN_COS
+    }
+
     /// Builds [`FilletGeomParts`] for the tight-corner patch derived directly from its four
     /// actual support surfaces (`base`, `cylinder`, `walls`), attaching its certified
     /// [`crate::surface::procedural_blend::corner::CornerDefinition`] (`TightCorner`, bound `0`).
@@ -1153,8 +1372,19 @@ impl TightCornerSpec {
             self.wall_normals,
             tol,
         )?;
-        let net = derived.patch_from_points(base_is_rail0, v_sharp, p_apex)?;
-        let mut surface = Surface::from(net);
+        let ball = if derived.keeps_biquadratic_patch() {
+            None
+        } else {
+            derived
+                .ball_patch_from_points(base_is_rail0, v_sharp, p_apex)?
+                .map(Surface::from)
+        };
+        // A round some hundred times the upright one crowds the control points of the ball's
+        // surface too, until they turn back on themselves at any angle
+        let mut surface = match ball {
+            Some(ball) if !fails_net_fold_test(k, &ball)? => ball,
+            _ => Surface::from(derived.patch_from_points(base_is_rail0, v_sharp, p_apex)?),
+        };
         let definition = CornerDefinition::tight_corner(k, base, cylinder, walls, derived, tol)?;
         surface.set_corner_definition(definition);
 
@@ -1388,7 +1618,7 @@ impl TightCornerSpec {
         })
     }
 
-    /// Exact closed-form solid volume directly under this corner patch (bounded laterally by the
+    /// Exact closed-form solid volume directly under [`Self::patch`] (bounded laterally by the
     /// vertical planes through `(P, V_1)` and `(P, V_2)` and the cylinder `Cr`):
     /// `(1 / 3) R (r (R - r) tan(theta_0 / 2) + (1 / 2) r^2 theta_0)`.
     ///
@@ -1432,4 +1662,199 @@ impl TightCornerSpec {
         let big_r = self.round_radius;
         Ok(big_r * ((big_r * big_r - r * r) * (sh / ch) + 0.5 * r * r * theta_0) / 3.0)
     }
+}
+
+/// A rational Bezier patch's control points and weights, `[iu][iv]`.
+type Net = Vec<Vec<(Point3, f64)>>;
+
+/// The control points and weights of `s` over its one span on `[0, 1] x [0, 1]`; `None` for any
+/// other surface.
+fn unit_net(s: &BSplineSurface) -> Option<Net> {
+    let form = s.gw_nurb()?;
+    let one_span = |knots: &[f64], degree: usize| {
+        knots.len() == 2 * (degree + 1)
+            && knots.iter().take(degree + 1).all(|&t| t == 0.0)
+            && knots.iter().skip(degree + 1).all(|&t| t == 1.0)
+    };
+    if !one_span(form.u_knots(), form.p()) || !one_span(form.v_knots(), form.q()) {
+        return None;
+    }
+    form.rows()
+        .map(|row| {
+            row.iter()
+                .map(|c| {
+                    let w = if c.w == NOW { 1.0 } else { c.w };
+                    (w.is_finite() && w > 0.0).then(|| (Point3::new(c.x / w, c.y / w, c.z / w), w))
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// `net` with `u` and `v` swapped, then `u` reversed, then `v` reversed, each where asked.
+fn turned(net: &Net, [swap, reverse_u, reverse_v]: [bool; 3]) -> Net {
+    let mut rows = net.clone();
+    if swap {
+        let columns = net.first().map_or(0, Vec::len);
+        rows = (0..columns)
+            .map(|j| net.iter().filter_map(|row| row.get(j).copied()).collect())
+            .collect();
+    }
+    if reverse_u {
+        rows.reverse();
+    }
+    if reverse_v {
+        for row in &mut rows {
+            row.reverse();
+        }
+    }
+    rows
+}
+
+/// The corner whose ball's surface ([`TightCornerSpec::ball_patch_from_points`], `v = 0` on the
+/// arc) has the net `net`, read off the arc's three points and the apex and then proved: the net
+/// made again from it agrees in every point and weight, to the rounding of its coordinates where
+/// it lies and [`SAME_NET_REL_TOL`] of the corner's size. `None` for any other net.
+fn corner_of_ball_patch(net: &Net) -> Option<TightCornerSpec> {
+    let [first, middle, last] = net.as_slice() else {
+        return None;
+    };
+    if net.iter().any(|row| row.len() != 9) {
+        return None;
+    }
+    let (&(from, scale), &(sharp, middle_w), &(to, _)) =
+        (first.first()?, middle.first()?, last.first()?);
+    let &(apex, _) = first.last()?;
+    // the arc of weights `[1, c_h, 1]`: its tangents' length is `r s_h / c_h`
+    let ch = middle_w / scale;
+    if ch.is_nan() || ch <= MIN_HALF_TURN_COS || ch >= 1.0 - MIN_TURN_DROP {
+        return None;
+    }
+    let sh = (1.0 - ch * ch).sqrt();
+    let radius = (from - sharp).length() * ch / sh;
+    let inward = ((from - sharp) + (to - sharp)).unitize().ok()?;
+    let centre = sharp + inward * (radius / ch);
+    let axis = (from - sharp).cross(to - sharp).unitize().ok()?;
+    // the base's normal points from the apex's side to the arc's, `R` up the axis
+    let rise = (centre - apex).dot(axis);
+    let (normal, round_radius) = if rise > 0.0 {
+        (axis, rise)
+    } else {
+        (-axis, -rise)
+    };
+    let walls = [
+        (centre - from).unitize().ok()?,
+        (centre - to).unitize().ok()?,
+    ];
+    let spec = TightCornerSpec::new(
+        centre - normal * round_radius,
+        normal,
+        walls,
+        radius,
+        round_radius,
+    )
+    .ok()?;
+    let made = spec
+        .ball_patch_from_points(false, spec.sharp_corner().ok()?, spec.base_apex().ok()?)
+        .ok()??;
+    // a rounding of the points it is read from grows by up to `1 / (s_h c_h)` in the corner's
+    // centre and radii
+    let away = net
+        .iter()
+        .flatten()
+        .fold(0.0_f64, |m, (p, _)| m.max(p.max_dimension()));
+    let allowed = SAME_NET_REL_TOL * (round_radius / ch) + SAME_NET_ROUNDOFF * away / (sh * ch);
+    let made = unit_net(&made)?;
+    let &(_, made_scale) = made.first()?.first()?;
+    let same = made
+        .iter()
+        .flatten()
+        .zip(net.iter().flatten())
+        .all(|((p, w), (q, v))| {
+            (v / scale - w / made_scale).abs() <= SAME_NET_REL_TOL * (w / made_scale)
+                && p.distance(*q) <= allowed
+        });
+    same.then_some(spec)
+}
+
+/// The offset by `distance` along its normal `S_u x S_v` of `surface`, where that is the surface
+/// a ball of radius `r` rolls out at a tight corner ([`TightCornerSpec::ball_patch_from_points`],
+/// in any of the parameter square's turns; #42251): the surface of the ball of radius `r'` that
+/// keeps the same centres, exactly, in the same parameters. The rounds beside it and the base
+/// offset with it, so it is the ball's surface for the corner of radii `r'` and `R + r' - r` on
+/// the base moved as far. It is read off the net, since a body made from its record holds no
+/// more. `None` for any other surface, and where the ball shrinks to `tol` or under: such an
+/// offset folds or collapses, which the face's own offset names.
+///
+/// # Errors
+///
+/// Those of making the patch.
+pub fn offset_ball_patch(
+    surface: &BSplineSurface,
+    distance: f64,
+    tol: f64,
+) -> Result<Option<BSplineSurface>> {
+    let degrees = surface.gw_nurb().map(|form| (form.p(), form.q()));
+    if !matches!(degrees, Some((2, 8) | (8, 2))) {
+        return Ok(None);
+    }
+    let Some(net) = unit_net(surface) else {
+        return Ok(None);
+    };
+    let swap = degrees == Some((8, 2));
+    let found = [[false, false], [true, false], [false, true], [true, true]]
+        .into_iter()
+        .map(|[u, v]| [swap, u, v])
+        .find_map(|turn| corner_of_ball_patch(&turned(&net, turn)).map(|spec| (turn, spec)));
+    let Some((turn, spec)) = found else {
+        return Ok(None);
+    };
+    // The patch's own normal along its arc: `S_u` runs from wall 0 to wall 1 and `S_v` down to
+    // the base, and the ball lies on the walls' side. Each swap and each reversal turns it over
+    let [n0, n1] = spec.wall_normals;
+    let inward = n0 + n1;
+    let normal = (n0 - n1).cross(-spec.base_normal);
+    let turned_over = turn.iter().filter(|&&t| t).count() % 2 == 1;
+    let towards_ball = (normal.dot(inward) > 0.0) != turned_over;
+    let towards = if towards_ball { distance } else { -distance };
+    let radius = spec.corner_radius - towards;
+    if radius.is_nan() || radius <= tol {
+        return Ok(None);
+    }
+    let moved = TightCornerSpec::new(
+        spec.axis_origin + spec.base_normal * towards,
+        spec.base_normal,
+        spec.wall_normals,
+        radius,
+        spec.round_radius - towards,
+    )?;
+    let made = moved.ball_patch_from_points(false, moved.sharp_corner()?, moved.base_apex()?)?;
+    let Some(net) = made.as_ref().and_then(unit_net) else {
+        return Ok(None);
+    };
+    // the turn back: the reversals first, then the swap, which hands each to the other parameter
+    let [_, reverse_u, reverse_v] = turn;
+    let back = if swap {
+        [swap, reverse_v, reverse_u]
+    } else {
+        turn
+    };
+    let net = turned(&net, back);
+    let (points, weights): (Vec<_>, Vec<_>) = net.iter().flatten().copied().unzip();
+    let (u_degree, v_degree) = if swap { (8, 2) } else { (2, 8) };
+    let knots = [0.0, 1.0];
+    BSplineSurface::create_canonical(&CanonicalSurfaceData {
+        u_degree,
+        v_degree,
+        control_points: &points,
+        form: BSplineSurfaceForm::Unspecified,
+        u_multiplicities: &[u_degree + 1, u_degree + 1],
+        v_multiplicities: &[v_degree + 1, v_degree + 1],
+        u_knots: &knots,
+        v_knots: &knots,
+        knot_type: KnotType::PiecewiseBezierKnots,
+        weights: Some(&weights),
+        uv_domain: None,
+    })
+    .map(Some)
 }

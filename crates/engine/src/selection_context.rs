@@ -95,9 +95,11 @@ pub struct Entry {
     /// What it stands for in the model (one selection item, or the pieces of a rim): to light it up
     /// and to tell later whether it is still there.
     pub sels: Vec<Sel>,
-    /// The persistent names of its faces or edges: they survive an edit, so an item whose names are
+    /// The persistent names of its faces, edges or vertex: they survive an edit, so an item whose names are
     /// all gone was changed away or deleted.
     pub names: Vec<String>,
+    /// Vertex names identify corners only within the design that supplied the pick.
+    pub vertex_document: Option<String>,
     /// The pill in the message it was picked for (`«n: …»`), 0 for what is not placed in the text
     /// (Attach selection).
     pub group: u32,
@@ -116,12 +118,28 @@ impl Entry {
         // `detail`) does not count.
         self.kind == other.kind
             && self.label == other.label
+            && self.vertex_document == other.vertex_document
+            && (!matches!(self.sels.first(), Some(Sel::Vertex { .. })) || self.names == other.names)
             && self.sels.len() == other.sels.len()
             && self.sels.iter().zip(&other.sels).all(|(a, b)| same_item(a, b))
     }
 
+    /// Update a copy for an outgoing prompt or control reply, leaving the
+    /// original coordinates in the conversation even if the vertex moved.
+    pub fn resolve_vertex_for_agent(&mut self, session: &Session) {
+        if !matches!(self.sels.first(), Some(Sel::Vertex { .. })) {
+            return;
+        }
+        if let Some(Sel::Vertex { point, .. }) = current_vertex(session, self) {
+            self.detail = format!("at {}", point3(&json!(point)));
+        } else {
+            self.names.clear();
+            self.detail.push_str(" (historical point only). Ask for a fresh pick before using this vertex.");
+        }
+    }
+
     fn new(kind: Kind, label: String, detail: String) -> Entry {
-        Entry { kind, label, detail, sels: Vec::new(), names: Vec::new(), group: 0, cut: None, attached: false }
+        Entry { kind, label, detail, sels: Vec::new(), names: Vec::new(), vertex_document: None, group: 0, cut: None, attached: false }
     }
 }
 
@@ -349,19 +367,39 @@ impl NameCache {
     }
 }
 
+/// Keep the same named corner at its saved point. Only verified history can move it.
+/// In particular, a legacy entry containing coordinates alone is historical.
+fn current_vertex(session: &Session, entry: &Entry) -> Option<Sel> {
+    let [Sel::Vertex { body, point }] = entry.sels.as_slice() else { return None };
+    if entry.vertex_document.as_ref() != Some(&session.document_id) {
+        return None;
+    }
+    let [name] = entry.names.as_slice() else { return None };
+    let state = session.world_state().ok()?;
+    let model = state.body(body)?;
+    if crate::doc::naming::vertex_has_name_at(model, name, *point) {
+        return entry.sels.first().cloned();
+    }
+    let hit = crate::doc::naming::locate_vertex(model, name, *point).ok()?;
+    hit.verified.then(|| Sel::Vertex { body: body.clone(), point: hit.point })
+}
+
 /// Whether what `entry` stands for has left the design: its body or feature is gone, or none of its
 /// faces or edges has its persistent name any more (they survive edits, so the item was changed
-/// away or deleted). Items that cannot tell, and ones with no names, count as there.
+/// away or deleted). A vertex needs positive evidence even when the model cannot be placed.
 pub fn is_gone(session: &Session, entry: &Entry, names: &mut NameCache) -> bool {
     let Some(sel) = entry.sels.first() else { return false };
-    // A model that cannot be placed right now cannot tell either: the item counts as there.
+    if matches!(sel, Sel::Vertex { .. }) {
+        return current_vertex(session, entry).is_none();
+    }
+    // For other selections an unavailable model does not imply removal.
     let Ok(state) = session.world_state() else { return false };
     match sel {
         Sel::Body { name } => state.body(name).is_none(),
         Sel::Feature { id } => session.doc.feature(*id).is_none(),
         Sel::JointOrigin { name } => !session.doc.assembly.origins.iter().any(|origin| &origin.name == name),
         Sel::CutFace { .. } | Sel::CutEdge { .. } | Sel::CutVertex { .. } => cut_is_gone(session, entry),
-        Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } => {
+        Sel::Face { body, .. } | Sel::Edge { body, .. } => {
             let Some(model_body) = state.body(body) else { return true };
             if entry.names.is_empty() {
                 return false;
@@ -389,6 +427,9 @@ pub fn cut_is_gone(session: &Session, entry: &Entry) -> bool {
 /// name: its number shifts when the design is edited, and the number it was picked with would light
 /// another face. What has gone from the design (see [`is_gone`]) stands for nothing.
 pub fn current_sels(session: &Session, entry: &Entry, names: &mut NameCache) -> Vec<Sel> {
+    if matches!(entry.sels.first(), Some(Sel::Vertex { .. })) {
+        return current_vertex(session, entry).into_iter().collect();
+    }
     if is_gone(session, entry, names) {
         return Vec::new();
     }
@@ -595,7 +636,17 @@ fn entry(session: &mut Session, sel: &Sel, listings: &mut HashMap<(&'static str,
             entry.names = edge.as_ref().and_then(|e| e["name"].as_str()).filter(|n| !n.is_empty()).map(str::to_string).into_iter().collect();
             entry
         }
-        Sel::Vertex { body, point } => Entry::new(Kind::Element, format!("Vertex of {body}"), format!("at {}", point3(&json!(point)))),
+        Sel::Vertex { body, point } => {
+            let mut item = Entry::new(Kind::Element, format!("Vertex of {body}"), format!("at {}", point3(&json!(point))));
+            if let Ok(state) = session.world_state()
+                && let Some(model) = state.body(body)
+                && let Some(name) = crate::doc::naming::exact_vertex_name_at(model, *point)
+            {
+                item.vertex_document = Some(session.document_id.clone());
+                item.names.push(name);
+            }
+            item
+        }
         Sel::CutFace { body, plane, point } | Sel::CutEdge { body, plane, point } | Sel::CutVertex { body, plane, point } => {
             let (what, not) = match sel {
                 Sel::CutEdge { .. } => ("Edge of a cut face", "an edge"),

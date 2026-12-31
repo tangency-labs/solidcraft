@@ -8,11 +8,23 @@
 use crate::piece_names::strip_qualifiers;
 use crate::{Document, Feature, FeatureKind};
 
+/// Which of a face and a fillet's round beside it was there first, as the History tells it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum First {
+    /// The face, where it is now.
+    Face,
+    /// The round, or it can't be told: the face may have cut into it.
+    Round,
+    /// The face is older, but a feature after the fillet may have brought it there. The body as the
+    /// feature `fillet` left it tells: whether the round, by the name `round` there, rested on an
+    /// edge of the face `face`.
+    AsOf { fillet: u64, face: String, round: String },
+}
+
 /// Whether the face named `face` was there, where it is now, when the fillet that made the round
 /// named `round` was made. `by` is the feature that asks: the features between the fillet and it
-/// are the ones that could have brought an older face to the fillet. `false` where that can't be
-/// told from the History, for then the face may have cut into the fillet.
-pub(crate) fn was_there_first(doc: &Document, by: &Feature, face: &str, round: &str) -> bool {
+/// are the ones that could have brought an older face to the fillet.
+pub(crate) fn first_there(doc: &Document, by: &Feature, face: &str, round: &str) -> First {
     let (face, round) = (strip_qualifiers(face), strip_qualifiers(round));
     let (mut face, mut round) = (face.as_str(), round.as_str());
     // A pattern's or a mirror's copy of both is as the originals are.
@@ -25,20 +37,21 @@ pub(crate) fn was_there_first(doc: &Document, by: &Feature, face: &str, round: &
         (face, round) = (f, r);
     }
     if !crate::naming::split_instance(round).1.is_empty() {
-        return false;
+        return First::Round;
     }
     let at = |id: u64| doc.features.iter().position(|f| f.id == id);
-    let Some(fillet) = crate::parting_draft::feature_id(round).and_then(at) else { return false };
-    let Some(now) = at(by.id) else { return false };
+    let Some(id) = crate::parting_draft::feature_id(round) else { return First::Round };
+    let Some(fillet) = at(id) else { return First::Round };
+    let Some(now) = at(by.id) else { return First::Round };
     let mut rest = face;
     loop {
         let (inner, copy) = crate::naming::split_instance(rest);
         // `@F<feature>.<instance>`, and in the end `F<feature>:<role>`. A face of an imported body
         // has no feature in its name: it came with the body.
         let maker = if copy.is_empty() { rest } else { copy.trim_start_matches('@') };
-        let id = crate::parting_draft::feature_id(maker);
-        if id.is_some_and(|id| at(id).is_none_or(|made| made > fillet)) {
-            return false;
+        let made_by = crate::parting_draft::feature_id(maker);
+        if made_by.is_some_and(|id| at(id).is_none_or(|made| made > fillet)) {
+            return First::Round;
         }
         if copy.is_empty() {
             break;
@@ -46,7 +59,11 @@ pub(crate) fn was_there_first(doc: &Document, by: &Feature, face: &str, round: &
         rest = inner;
     }
     let between = doc.features.get(fillet + 1..now).unwrap_or_default();
-    !between.iter().filter(|g| !g.suppressed).any(|g| may_bring(doc, g, face))
+    if between.iter().filter(|g| !g.suppressed).any(|g| may_bring(doc, g, face)) {
+        First::AsOf { fillet: id, face: face.to_owned(), round: round.to_owned() }
+    } else {
+        First::Face
+    }
 }
 
 /// Whether the face named `face` is a round a pattern or a mirror made by repeating a fillet. Such

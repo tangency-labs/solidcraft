@@ -19,7 +19,8 @@ use crate::{make_box, make_cylinder, session, Body, BooleanOp};
 use WallVerdict::{Behind, CornerRadius, Flat, Off, Open, Proud, RootRadius};
 
 fn fixes() {
-    session::set_fixes(crate::test_corpus::solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    session::set_thread_fixes(crate::test_corpus::solidcraft_fixes::solidcraft_fix_names())
+        .unwrap();
 }
 
 fn union(a: Body, b: Body) -> Body {
