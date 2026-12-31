@@ -41,6 +41,25 @@ pub(crate) fn binomial(n: usize, k: usize) -> f64 {
     crate::blend::fillet_section::form::binom(n, k)
 }
 
+/// A spline to take many parts of: its net and knots are copied once, and each part copies only
+/// its own points.
+pub(crate) struct Cut(NlCurve);
+
+impl Cut {
+    /// The degree-`p` spline on `knots` and `ctrl`.
+    pub(crate) fn new(p: usize, knots: &[f64], ctrl: &[Hom]) -> Option<Cut> {
+        NlCurve::new(ctrl.iter().map(cpoint).collect(), p, knots.to_vec())
+            .ok()
+            .map(Cut)
+    }
+
+    /// The control points of its part over `[a, b]`, within its domain ([`NlCurve::extract_seg`]).
+    pub(crate) fn part(&self, a: f64, b: f64) -> Option<Vec<Hom>> {
+        let part = self.0.extract_seg(a, b).ok()?;
+        Some(part.cpts().iter().map(hom).collect())
+    }
+}
+
 /// The part of the degree-`p` spline on `knots` and `ctrl` over `[a, b]`, within its domain: its
 /// knots and control points ([`NlCurve::extract_seg`]).
 pub(crate) fn segment(

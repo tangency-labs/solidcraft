@@ -118,5 +118,25 @@
     "thread.saved_sizes.size": "已保存尺寸",
     "thread.saved_sizes.title": "已保存尺寸",
     "thread.saved_sizes.unsupported": "此尺寸包含当前版本无法使用的值。"
+  },
+  "de": {
+    "thread.saved_sizes.confirm_delete": "Löschen bestätigen",
+    "thread.saved_sizes.delete": "Löschen",
+    "thread.saved_sizes.delete_prompt": "Diese gespeicherte Größe löschen? Bereits in Konstruktionen verwendete Gewinde bleiben unverändert.",
+    "thread.saved_sizes.full": "Es wurden bereits 64 Größen gespeichert.",
+    "thread.saved_sizes.invalid_name": "Geben Sie einen kurzen Namen ohne Zeilenumbrüche oder Steuerzeichen ein.",
+    "thread.saved_sizes.invalid_values": "Vervollständigen Sie zuerst die Zeilen „Profil“, „Durchmesser“ und „Steigung“: sie müssen ein benutzerdefiniertes Gewinde ergeben, das die Gewindefunktion einlesen kann.",
+    "thread.saved_sizes.missing": "Die ausgewählte gespeicherte Größe ist nicht mehr verfügbar.",
+    "thread.saved_sizes.name": "Größenbezeichnung",
+    "thread.saved_sizes.name_exists": "Eine gespeicherte Größe mit diesem Namen ist bereits vorhanden. Verwenden Sie einen anderen Namen.",
+    "thread.saved_sizes.name_hint": "Ein eindeutiger Name",
+    "thread.saved_sizes.overwrite": "Änderungen an der ausgewählten Größe speichern",
+    "thread.saved_sizes.rename": "Umbenennen",
+    "thread.saved_sizes.save": "Neu speichern",
+    "thread.saved_sizes.scope": "Als Zahlenwerte in Ihrem Profil für alle Konstruktionen gespeichert.",
+    "thread.saved_sizes.select": "Größe auswählen",
+    "thread.saved_sizes.size": "Gespeicherte Größe",
+    "thread.saved_sizes.title": "Gespeicherte Größen",
+    "thread.saved_sizes.unsupported": "Diese Größe enthält Werte, die von dieser Version nicht verwendet werden können."
   }
 }

@@ -13,6 +13,13 @@ use std::collections::BTreeMap;
 
 use crate::DocError;
 
+pub mod scad;
+mod spread;
+pub use spread::Spread;
+
+/// What reading an expression gives.
+type Result2<T> = Result<T, DocError>;
+
 const MAX_LEN: usize = 4096;
 const MAX_DEPTH: usize = 64;
 const MAX_ARGS: usize = 64;
@@ -405,7 +412,7 @@ impl Value {
     }
 }
 
-fn kind_word(k: Kind) -> &'static str {
+pub(crate) fn kind_word(k: Kind) -> &'static str {
     match k {
         Kind::Length => "a length",
         Kind::Angle => "an angle",
@@ -445,7 +452,9 @@ pub fn round_reported(v: f64) -> f64 {
     }
     // `:.11e` keeps 12 significant digits; parsing back gives the f64 nearest that decimal,
     // which serializes as the shortest form that reads back to it.
-    format!("{v:.11e}").parse().unwrap_or(v)
+    // `+ 0.0` turns a negative zero (`-0`, `0 * -3`, the negative of a zero parameter) into a plain zero, which a
+    // reply would otherwise print as `-0.0`.
+    format!("{v:.11e}").parse().unwrap_or(v) + 0.0
 }
 
 fn unit(name: &str) -> Option<Value> {
@@ -521,8 +530,8 @@ fn lex_spans(s: &str) -> Result<Vec<(Tok, usize, usize)>, DocError> {
         i = cs.iter().position(|(b, _)| *b > eq).unwrap_or(cs.len());
     }
     // So is one kept halved, `(name = expression) / 2` (a diameter kept as a radius, #34233):
-    // the bytes from the name to its `=` are left out.
-    let named = halved_definition(s).and_then(|_| {
+    // the bytes from the name to its `=` are left out. And one kept as a factor ([`sized_definition`]).
+    let named = halved_definition(s).or_else(|| sized_definition(s).map(|(name, rhs, _)| (name, rhs))).and_then(|_| {
         let open = s.len() - s.trim_start().len();
         let eq = s.get(open + 1..)?.find('=')? + open + 1;
         Some(open + 1..=eq)
@@ -895,7 +904,7 @@ pub fn rename_references<'a>(s: &str, lookup: &dyn Fn(&str) -> Option<&'a str>) 
 /// Render a diagnostic formula with its parameter names replaced. A definition or point
 /// member has additional user text, and an unknown function name is not safe to share.
 pub fn share_formula(s: &str, mut replace: impl FnMut(&str) -> String) -> Option<String> {
-    if definition(s).is_some() || halved_definition(s).is_some() {
+    if definition(s).is_some() || halved_definition(s).is_some() || sized_definition(s).is_some() {
         return None;
     }
     let spans = lex_spans(s).ok()?;
@@ -989,6 +998,25 @@ pub fn is_literal(s: &str) -> bool {
     }
 }
 
+/// `e`'s value when it means the same whatever unit the design is in, `None` when a number in it
+/// is read as a length, an area or a volume without a unit of its own (`max(w, 1)`, `n + 1 mm`
+/// with `n` a count). This is so for every value of the parameters: both branches of an `if`
+/// count, and so does a number that makes no difference now. A result without a unit is the
+/// caller's to read.
+pub fn eval_with_units_given(e: &str, lookup: &dyn Fn(&str) -> Result<Value, DocError>) -> Option<Value> {
+    let unknown = Defaults { len: f64::NAN, area: f64::NAN, vol: f64::NAN, ..Defaults::default() };
+    // A count that is 0 now, and so 0 in every unit, can be another number later: the first of
+    // these that `e` works out with (`w / (n - 1)` has no value at 1, whatever its units).
+    for count in [1.0, 0.5, 2.0] {
+        let counted = |name: &str| lookup(name).map(|v| if v.unitless() && v.v == 0.0 { Value::num(count) } else { v });
+        if eval_with(e, &counted).is_ok() {
+            eval_with_defaults(e, &counted, unknown).ok()?;
+            break;
+        }
+    }
+    eval_with_defaults(e, lookup, unknown).ok()
+}
+
 /// Is the expression a bare number without a unit, like `20`, `-1.5` or `2,5`? A leading `=` only marks
 /// a formula (#4681), so `=20` is the same bare number.
 /// Whether `e` reads a bare number as a length (`w - 0.15`, not `0.5 * Thickness`): its value
@@ -1009,6 +1037,14 @@ pub fn is_bare_number(s: &str) -> bool {
 
 /// The millimetres a bare length is in each unit a design can be in (`document.units`).
 const DESIGN_UNIT_SCALES: [f64; 5] = [1.0, 10.0, 1000.0, INCH_MM, FOOT_MM];
+
+/// Whether the value of `e` depends on which of the units a design can be in reads its bare
+/// numbers (`w / max(h, 1)` with lengths `w` and `h`), or has no value in one of them.
+pub fn differs_between_design_units(e: &str, lookup: &dyn Fn(&str) -> Result<Value, DocError>) -> bool {
+    let at = |len: f64| eval_with_defaults(e, lookup, Defaults { len, ..Defaults::default() }).ok().map(|v| v.v);
+    let first = at(1.0);
+    first.is_none() || DESIGN_UNIT_SCALES.iter().any(|len| at(*len) != first)
+}
 
 /// `s` with `unit` written after each bare number that is added to or taken from something
 /// (`w + 1` as `w + 1 mm`), so that it keeps the length it has when a design's units read a bare
@@ -1066,6 +1102,35 @@ pub fn with_unit_on_added_numbers(s: &str, unit: &str, scale: f64, lookup: &dyn 
     DESIGN_UNIT_SCALES.iter().all(|len| read(&out, *len).is_some_and(same)).then_some(out)
 }
 
+/// Length `s` with `unit` (`scale` mm) written after as few of its bare numbers as it takes for it to mean the
+/// same in every unit a design can be in, whatever its parameters are ([`eval_with_units_given`]): `max(w, 1)`
+/// as `max(w, 1 in)`, `w + 2 * 3` as `w + 2 in * 3`. `None` when no choice of them does (`w % n`), and for
+/// more than six bare numbers, as every choice is tried.
+pub fn with_unit_on_bare_lengths(s: &str, unit: &str, scale: f64, lookup: &dyn Fn(&str) -> Result<Value, DocError>) -> Option<String> {
+    let spans = lex_spans(s).ok()?;
+    let has_unit = |i: usize| matches!(spans.get(i + 1), Some((Tok::Id(id), ..)) if unit_info(id).is_some());
+    let bare: Vec<usize> = spans.iter().enumerate().filter(|(i, (t, ..))| matches!(t, Tok::Num(_)) && !has_unit(*i)).map(|(_, x)| x.2).collect();
+    if bare.len() > 6 {
+        return None;
+    }
+    let read = Defaults { len: scale, area: scale * scale, vol: scale * scale * scale, ..Defaults::default() };
+    let was = eval_with_defaults(s, lookup, read).and_then(|v| v.to_kind_in(Kind::Length, read)).ok()?;
+    let mut choices: Vec<u32> = (1..1 << bare.len()).collect();
+    choices.sort_by_key(|choice| choice.count_ones());
+    choices.into_iter().find_map(|choice| {
+        let (mut out, mut last) = (String::with_capacity(s.len() + 24), 0);
+        for (_, end) in bare.iter().enumerate().filter(|(i, _)| (choice >> i) & 1 == 1) {
+            out.push_str(s.get(last..*end)?);
+            out.push(' ');
+            out.push_str(unit);
+            last = *end;
+        }
+        out.push_str(s.get(last..)?);
+        let now = eval_with_units_given(&out, lookup).filter(|v| v.kind() == Some(Kind::Length))?.v;
+        ((now - was).abs() <= 1e-9 * was.abs().max(1.0)).then_some(out)
+    })
+}
+
 /// Is `s` shaped like a parameter name: a letter or `_`, then letters, digits and `_`? The shape
 /// only; whether the name is free or reserved is `Document::param_name_problem`'s business.
 pub(crate) fn is_name_shaped(s: &str) -> bool {
@@ -1093,12 +1158,64 @@ pub fn definition(s: &str) -> Option<(&str, &str)> {
     (parameter_path(name) && !rhs.starts_with('=')).then_some((name, rhs))
 }
 
+/// A sketch diameter taper is the change in diameter over the axial run. Store it as an
+/// ordinary angle expression, so older versions also solve it with the correct half-slope.
+/// Keep the two numbers separate so the editor can show the ratio as entered.
+pub fn diametral_taper_expression(text: &str) -> Option<String> {
+    if text.len() > MAX_LEN {
+        return None;
+    }
+    let (diameter, run) = text.split_once(':')?;
+    let (diameter, run) = (diameter.trim().replace('−', "-"), run.trim());
+    let number = |text: &str| {
+        if text.contains(',') {
+            // Use the lexer's decimal comma rules, including a leading comma but not a trailing one.
+            is_bare_number(text).then_some(())?;
+            text.replace(',', ".").parse::<f64>().ok()
+        } else {
+            text.parse::<f64>().ok()
+        }
+    };
+    let change = number(&diameter)?;
+    let length = number(run)?;
+    let slope = (change / 2.0) / length;
+    if !length.is_finite() || length <= 0.0 || !slope.is_finite() || slope == 0.0 {
+        return None;
+    }
+    let expression = format!("atan2(({diameter}) / 2; ({run}))");
+    (expression.len() <= MAX_LEN).then_some(expression)
+}
+
+/// Only the literal form written by [`diametral_taper_expression`] is a ratio. Leave general
+/// angle formulas, including those with references, editable as formulas.
+pub fn diametral_taper_ratio(expression: &str) -> Option<String> {
+    let (diameter, run) = expression.strip_prefix("atan2((")?.strip_suffix("))")?.split_once(") / 2; (")?;
+    let ratio = format!("{diameter}:{run}");
+    (diametral_taper_expression(&ratio)? == expression).then_some(ratio)
+}
+
 /// A diameter typed as a definition and kept as a radius, `(name = expression) / 2` (#34233):
 /// the definition's name and expression, as [`definition`] gives them. Until
 /// `Document::define_inline` stores the parameter, the text evaluates as `(expression) / 2`, and
 /// is then kept as `(name) / 2`. `None` for anything else.
 pub fn halved_definition(s: &str) -> Option<(&str, &str)> {
-    let inner = s.trim().strip_prefix('(')?.strip_suffix(") / 2")?;
+    definition_inside(s.trim().strip_prefix('(')?.strip_suffix(") / 2")?)
+}
+
+/// A size typed as a definition and kept as the factor that reaches it from a size in mm,
+/// `(name = expression) / (40 mm)`, as a Scale to a size keeps it: the definition's name and
+/// expression, and the size in mm as written. The expression has its units written out. Until
+/// `Document::define_inline` stores the parameter, the text evaluates as `(expression) / (40 mm)`,
+/// and is then kept as `(name) / (40 mm)`. `None` for anything else.
+pub fn sized_definition(s: &str) -> Option<(&str, &str, &str)> {
+    let (inner, over) = s.trim().strip_prefix('(')?.strip_suffix(" mm)")?.rsplit_once(") / (")?;
+    over.parse::<f64>().ok()?;
+    let (name, rhs) = definition_inside(inner)?;
+    Some((name, rhs, over))
+}
+
+/// The definition `inner` is, as [`definition`] gives it, where every parenthesis in it closes.
+fn definition_inside(inner: &str) -> Option<(&str, &str)> {
     // The parenthesis the text starts with is the one `) / 2` closes. SolidCraft writes that
     // wrapper in ASCII; the typed text inside may use full-width parentheses, which the lexer
     // reads as ASCII ones (`ascii_form`), so they count here too.
@@ -1144,20 +1261,61 @@ pub fn unit_for_design(k: Kind, units: &str) -> String {
     if unit_info(&unit).is_some_and(|(kind, _)| kind == k) { unit } else { k.default_unit().into() }
 }
 
-struct Parser<'a> {
+/// What the parser works with: one value ([`Value`]), or all the values an expression takes
+/// over a range of a variable ([`Spread`]). The grammar and the rules for units are the same.
+trait Number: Copy + From<Value> {
+    fn dims(&self) -> Dims;
+    fn neg(self) -> Self;
+    /// Feet and the inches written after them.
+    fn plus_inches(self, inches: Self) -> Self;
+    fn add(self, b: Self, sub: bool, d: Defaults) -> Result<Self, DocError>;
+    fn mul(self, b: Self, div: bool) -> Result<Self, DocError>;
+    fn modulo(self, b: Self, d: Defaults) -> Result<Self, DocError>;
+    fn pow(self, e: Self) -> Result<Self, DocError>;
+    fn call(f: &str, args: &[Self], d: Defaults) -> Result<Self, DocError>;
+}
+
+impl Number for Value {
+    fn dims(&self) -> Dims {
+        Value::dims(self)
+    }
+    fn neg(self) -> Self {
+        Value { v: -self.v, ..self }
+    }
+    fn plus_inches(self, inches: Self) -> Self {
+        Value { v: self.v + inches.v, ..self }
+    }
+    fn add(self, b: Self, sub: bool, d: Defaults) -> Result<Self, DocError> {
+        add(self, b, sub, d)
+    }
+    fn mul(self, b: Self, div: bool) -> Result<Self, DocError> {
+        mul(self, b, div)
+    }
+    fn modulo(self, b: Self, d: Defaults) -> Result<Self, DocError> {
+        modulo(self, b, d)
+    }
+    fn pow(self, e: Self) -> Result<Self, DocError> {
+        pow(self, e)
+    }
+    fn call(f: &str, args: &[Self], d: Defaults) -> Result<Self, DocError> {
+        call(f, args, d)
+    }
+}
+
+struct Parser<'a, N> {
     toks: Vec<Tok>,
     /// Each token's byte range in the source: whether a fraction is written closed up.
     spans: Vec<(usize, usize)>,
     pos: usize,
-    lookup: &'a dyn Fn(&str) -> Result<Value, DocError>,
+    lookup: &'a dyn Fn(&str) -> Result<N, DocError>,
     /// The coordinates of points a name with dots reads (`p1.x`), when the expression may
     /// read them (a sketch point's expression may; a parameter's may not).
-    members: Option<&'a dyn Fn(&str, &str) -> Result<Value, DocError>>,
+    members: Option<&'a dyn Fn(&str, &str) -> Result<N, DocError>>,
     depth: usize,
     defaults: Defaults,
 }
 
-impl Parser<'_> {
+impl<N: Number> Parser<'_, N> {
     fn peek(&self) -> Option<&Tok> {
         self.toks.get(self.pos)
     }
@@ -1170,57 +1328,57 @@ impl Parser<'_> {
         self.depth += 1;
         if self.depth > MAX_DEPTH { Err(DocError::Expr("expression nested too deeply".into())) } else { Ok(()) }
     }
-    fn expr(&mut self) -> Result<Value, DocError> {
+    fn expr(&mut self) -> Result<N, DocError> {
         self.enter()?;
         let mut a = self.term()?;
         while let Some(Tok::Op(c @ ('+' | '-'))) = self.peek().cloned() {
             self.pos += 1;
             let b = self.term()?;
-            a = add(a, b, c == '-', self.defaults)?;
+            a = a.add(b, c == '-', self.defaults)?;
         }
         self.depth -= 1;
         Ok(a)
     }
-    fn term(&mut self) -> Result<Value, DocError> {
+    fn term(&mut self) -> Result<N, DocError> {
         let mut a = self.unary()?;
         loop {
             match self.peek().cloned() {
                 Some(Tok::Op('*')) => {
                     self.pos += 1;
                     let b = self.unary()?;
-                    a = mul(a, b, false)?;
+                    a = a.mul(b, false)?;
                 }
                 Some(Tok::Op('/')) => {
                     self.pos += 1;
                     let b = self.unary()?;
-                    a = mul(a, b, true)?;
+                    a = a.mul(b, true)?;
                 }
                 Some(Tok::Op('%')) => {
                     self.pos += 1;
                     let b = self.unary()?;
-                    a = modulo(a, b, self.defaults)?;
+                    a = a.modulo(b, self.defaults)?;
                 }
                 // Juxtaposition: `10 mm`, `2 width`.
                 Some(Tok::Id(_) | Tok::Num(_)) | Some(Tok::Op('(')) => {
                     let b = self.unary()?;
-                    a = mul(a, b, false)?;
+                    a = a.mul(b, false)?;
                 }
                 _ => return Ok(a),
             }
         }
     }
-    fn unary(&mut self) -> Result<Value, DocError> {
+    fn unary(&mut self) -> Result<N, DocError> {
         self.signed(true)
     }
     /// A signed operand. `glue`: a number takes the unit written after it (not in an exponent).
-    fn signed(&mut self, glue: bool) -> Result<Value, DocError> {
+    fn signed(&mut self, glue: bool) -> Result<N, DocError> {
         match self.peek() {
             Some(Tok::Op('-')) => {
                 self.pos += 1;
                 self.enter()?;
                 let v = self.signed(glue)?;
                 self.depth -= 1;
-                Ok(Value { v: -v.v, ..v })
+                Ok(v.neg())
             }
             Some(Tok::Op('+')) => {
                 self.pos += 1;
@@ -1232,7 +1390,7 @@ impl Parser<'_> {
             _ => self.power(glue),
         }
     }
-    fn power(&mut self, glue: bool) -> Result<Value, DocError> {
+    fn power(&mut self, glue: bool) -> Result<N, DocError> {
         let number = matches!(self.peek(), Some(Tok::Num(_)));
         let at = self.pos;
         let mut base = self.atom()?;
@@ -1248,14 +1406,14 @@ impl Parser<'_> {
                 && self.unit_at(self.pos + 2)
                 && (!self.after_division(at) || self.closed_up(at, self.pos + 1))
             {
-                let d = Value::num(*d);
+                let d = N::from(Value::num(*d));
                 self.pos += 2;
-                base = mul(base, d, true)?;
+                base = base.mul(d, true)?;
             }
             if self.unit_at(self.pos) {
                 let feet = matches!(self.peek(), Some(Tok::Id(id)) if is_length_unit(id, FOOT_MM));
                 let u = self.power(false)?;
-                let whole = mul(base, u, false)?;
+                let whole = base.mul(u, false)?;
                 return if feet { self.with_inches(whole) } else { Ok(whole) };
             }
         }
@@ -1265,15 +1423,15 @@ impl Parser<'_> {
             // The exponent is a plain number: `2^3 mm` stays 8 mm.
             let e = self.signed(false)?;
             self.depth -= 1;
-            return pow(base, e);
+            return base.pow(e);
         }
         Ok(base)
     }
     /// Feet written with inches after them (`5' 3"`, `5 ft 3 1/2 in`) are one length, as sizes are
     /// said: 5 ft and 3 in, not their product. Anything else after the feet is left to the caller.
-    fn with_inches(&mut self, feet: Value) -> Result<Value, DocError> {
+    fn with_inches(&mut self, feet: N) -> Result<N, DocError> {
         let start = self.pos;
-        if feet.len != 1 || feet.ang != 0 || !matches!(self.toks.get(start), Some(Tok::Num(_))) {
+        if !matches!(feet.dims(), [1, 0, _]) || !matches!(self.toks.get(start), Some(Tok::Num(_))) {
             return Ok(feet);
         }
         let fraction = matches!((self.toks.get(start + 1), self.toks.get(start + 2)), (Some(Tok::Op('/')), Some(Tok::Num(_))));
@@ -1281,12 +1439,12 @@ impl Parser<'_> {
             return Ok(feet);
         }
         let inches = self.power(true)?;
-        if inches.len != 1 || inches.ang != 0 {
+        if !matches!(inches.dims(), [1, 0, _]) {
             // `3 in^2` and the like: not inches to add.
             self.pos = start;
             return Ok(feet);
         }
-        Ok(Value { v: feet.v + inches.v, ..feet })
+        Ok(feet.plus_inches(inches))
     }
     /// Whether the operand starting at token `i` is divided by: a `/` before it, past any signs.
     fn after_division(&self, i: usize) -> bool {
@@ -1304,9 +1462,9 @@ impl Parser<'_> {
     fn unit_at(&self, i: usize) -> bool {
         matches!(self.toks.get(i), Some(Tok::Id(id)) if unit(id).is_some()) && !matches!(self.toks.get(i + 1), Some(Tok::Op('(')))
     }
-    fn atom(&mut self) -> Result<Value, DocError> {
+    fn atom(&mut self) -> Result<N, DocError> {
         match self.next() {
-            Some(Tok::Num(v)) => Ok(Value::num(v)),
+            Some(Tok::Num(v)) => Ok(Value::num(v).into()),
             Some(Tok::Op('(')) => {
                 let v = self.expr()?;
                 match self.next() {
@@ -1333,7 +1491,7 @@ impl Parser<'_> {
                     } else {
                         self.pos += 1;
                     }
-                    return call(&id, &args, self.defaults);
+                    return N::call(&id, &args, self.defaults);
                 }
                 // A name with dots: the coordinate of a point (`p1.x`). It is read as that
                 // whatever the name is, so a point named `pi` is read like any other.
@@ -1341,11 +1499,11 @@ impl Parser<'_> {
                     return self.coordinate(id);
                 }
                 match id.as_str() {
-                    "pi" | "PI" => return Ok(Value::num(std::f64::consts::PI)),
+                    "pi" | "PI" => return Ok(Value::num(std::f64::consts::PI).into()),
                     _ => {}
                 }
                 if let Some(u) = unit(&id) {
-                    return Ok(u);
+                    return Ok(u.into());
                 }
                 (self.lookup)(&id)
             }
@@ -1355,7 +1513,7 @@ impl Parser<'_> {
     }
     /// The coordinate of a point: a name with dots (`p1.x`, `l1.start.x`). The name before the
     /// last dot is the point; the one after it is the coordinate (`x` or `y`).
-    fn coordinate(&mut self, first: String) -> Result<Value, DocError> {
+    fn coordinate(&mut self, first: String) -> Result<N, DocError> {
         let Some(members) = self.members else {
             return Err(DocError::Expr("a point's coordinate is only available in a sketch point's expression".into()));
         };
@@ -1374,11 +1532,15 @@ impl Parser<'_> {
     }
 }
 
-/// A unit-less number next to a value with these powers, in that value's default unit.
-fn scale_bare(x: Value, dims: Dims, d: Defaults) -> f64 {
+/// A unit-less number next to a value with these powers, in that value's default unit. 0 is 0 in
+/// every unit. A default that is NaN refuses the number ([`eval_with_units_given`]).
+fn scale_bare(x: Value, dims: Dims, d: Defaults) -> Result<f64, DocError> {
     match Kind::of_dims(dims) {
-        Some(k) if x.unitless() => x.v * d.scale(k),
-        _ => x.v,
+        Some(k) if x.unitless() && x.v != 0.0 => {
+            let scale = d.scale(k);
+            if scale.is_nan() { Err(DocError::Expr("a number needs a unit".into())) } else { Ok(x.v * scale) }
+        }
+        _ => Ok(x.v),
     }
 }
 
@@ -1390,7 +1552,7 @@ fn add(a: Value, b: Value, sub: bool, d: Defaults) -> Result<Value, DocError> {
     } else {
         return Err(DocError::Expr(format!("cannot {} {} and {}", if sub { "subtract" } else { "add" }, a.describe(), b.describe())));
     };
-    let (x, y) = (scale_bare(a, dims, d), scale_bare(b, dims, d));
+    let (x, y) = (scale_bare(a, dims, d)?, scale_bare(b, dims, d)?);
     Ok(Value::with_dims(if sub { x - y } else { x + y }, dims))
 }
 
@@ -1417,7 +1579,7 @@ fn modulo(a: Value, b: Value, d: Defaults) -> Result<Value, DocError> {
     if !(a.unitless() || b.unitless() || a.same_dims(&b)) {
         return Err(DocError::Expr(format!("cannot take {} modulo {}", a.describe(), b.describe())));
     }
-    let (x, y) = (scale_bare(a, dims, d), scale_bare(b, dims, d));
+    let (x, y) = (scale_bare(a, dims, d)?, scale_bare(b, dims, d)?);
     if y == 0.0 {
         return Err(DocError::Expr("modulo by zero".into()));
     }
@@ -1546,7 +1708,7 @@ fn call(f: &str, args: &[Value], d: Defaults) -> Result<Value, DocError> {
         "floor" | "ceil" | "round" | "trunc" => {
             let a = one()?;
             // Round in the value's own default unit (round(2.4 in) = 2 in for an inch parameter).
-            let scale = scale_bare(Value::num(1.0), a.dims(), d);
+            let scale = scale_bare(Value::num(1.0), a.dims(), d)?;
             let x = if scale != 0.0 { a.v / scale } else { a.v };
             // Unit conversions leave a rounding error of an ulp or two (`3 in / 1 in` is
             // 2.9999999999999996): a value that close to a whole number is that number, so `floor`
@@ -1703,6 +1865,25 @@ pub fn eval_with_defaults_members(
     members: Option<&dyn Fn(&str, &str) -> Result<Value, DocError>>,
     defaults: Defaults,
 ) -> Result<Value, DocError> {
+    let v: Value = parse(s, lookup, members, defaults)?;
+    if !v.v.is_finite() {
+        return Err(DocError::Expr(format!("`{s}` is not a finite number")));
+    }
+    Ok(v)
+}
+
+/// Every value an expression takes while the names `lookup` resolves are in their ranges, read
+/// as [`eval_with_defaults`] reads it.
+pub fn eval_spread(s: &str, lookup: &dyn Fn(&str) -> Result<Spread, DocError>, defaults: Defaults) -> Result<Spread, DocError> {
+    parse(s, lookup, None, defaults)
+}
+
+fn parse<N: Number>(
+    s: &str,
+    lookup: &dyn Fn(&str) -> Result<N, DocError>,
+    members: Option<&dyn Fn(&str, &str) -> Result<N, DocError>>,
+    defaults: Defaults,
+) -> Result<N, DocError> {
     let (toks, spans): (Vec<Tok>, Vec<(usize, usize)>) = lex_spans(s)?.into_iter().map(|(t, a, b)| (t, (a, b))).unzip();
     if toks.is_empty() {
         if let Some((name, _)) = definition(s) {
@@ -1714,9 +1895,6 @@ pub fn eval_with_defaults_members(
     let v = p.expr()?;
     if p.pos < p.toks.len() {
         return Err(DocError::Expr(format!("unexpected input in `{s}`")));
-    }
-    if !v.v.is_finite() {
-        return Err(DocError::Expr(format!("`{s}` is not a finite number")));
     }
     Ok(v)
 }
@@ -1978,7 +2156,8 @@ fn circular(names: &[&str]) -> DocError {
     } else {
         names.iter().copied().chain([first]).collect::<Vec<_>>().join(" → ")
     };
-    DocError::Expr(format!("circular reference: {path}"))
+    let itself = if names.len() == 1 { " (a parameter can't use itself)" } else { "" };
+    DocError::Expr(format!("circular reference: {path}{itself}"))
 }
 
 /// One parameter's value: its expression in its unit, with the values of the parameters it
@@ -2045,6 +2224,68 @@ mod tests {
 
     fn def(n: &str, e: &str, u: &str) -> ParamDef {
         ParamDef { name: n.into(), expr: e.into(), unit: u.into() }
+    }
+
+    /// What an expression means without the design's unit, whatever the values are: a number that
+    /// makes no difference now (`max(w, 1)`, the branch not taken, two lengths compared first)
+    /// still needs its unit, and a count, a factor and a 0 don't.
+    #[test]
+    fn units_are_given_or_not_whatever_the_values_are() {
+        let look = |name: &str| match name {
+            "w" => Ok(Value::length(10.0)),
+            "v" => Ok(Value::length(5.0)),
+            "n" => Ok(Value::num(0.0)),
+            _ => Err(DocError::Expr(format!("unknown parameter `{name}`"))),
+        };
+        for (e, want) in [("w + 1 mm", 11.0), ("2 * w", 20.0), ("max(w, 0)", 10.0), ("if(gt(w, 0), w, 0)", 10.0), ("pow(w / 1 mm, 2) * 1 mm", 100.0)]
+        {
+            assert_eq!(eval_with_units_given(e, &look), Some(Value::length(want)), "{e}");
+        }
+        assert_eq!(eval_with_units_given("n + 1", &look), Some(Value::num(1.0)));
+        // No value where the count is 1: that says nothing of the units (#39398).
+        assert_eq!(eval_with_units_given("w / (n - 1)^2", &look), Some(Value::length(10.0)));
+        for e in [
+            "w / (n - 1)^2 + 1",
+            "w + 1",
+            "max(w, 1)",
+            "if(gt(w, 3), w, 0)",
+            "if(gt(w, v), w, if(gt(v, 3), 0, w))",
+            "if(1, w, 7)",
+            "w + n",
+            "sqrt(w * w + 1)",
+            "w % 3",
+            "round(w)",
+        ] {
+            assert_eq!(eval_with_units_given(e, &look), None, "{e}");
+        }
+    }
+
+    /// The unit goes where a bare number is a length: into an argument, a product and a branch, and nowhere when
+    /// no place makes it mean the same in every unit.
+    #[test]
+    fn a_unit_is_written_on_the_bare_numbers_that_are_lengths() {
+        let look = |name: &str| match name {
+            "w" => Ok(Value::length(10.0)),
+            "n" => Ok(Value::num(3.0)),
+            _ => Err(DocError::Expr(format!("unknown parameter `{name}`"))),
+        };
+        for (e, want) in [
+            ("max(w, 1)", Some("max(w, 1 in)")),
+            ("w + 2*3", Some("w + 2 in*3")),
+            ("w*2+1/2", Some("w*2+1 in/2")),
+            ("w + 1/4/2", Some("w + 1 in/4/2")),
+            ("if(gt(w, 1), w, 2)", Some("if(gt(w, 1 in), w, 2 in)")),
+            ("if(gt(n, 2), 4, w)", Some("if(gt(n, 2), 4 in, w)")),
+            ("max(w, 3 mm) + 1", Some("max(w, 3 mm) + 1 in")),
+            ("w + n", None),
+            ("round(w)", None),
+            ("sqrt(w * w + 1)", None),
+            ("w * w + 1", None),
+            ("(1/4)", Some("(1 in/4)")),
+            ("w + 1*1*1*1*1*1*1", None),
+        ] {
+            assert_eq!(with_unit_on_bare_lengths(e, "in", INCH_MM, &look).as_deref(), want, "{e}");
+        }
     }
 
     /// `Kind::ALL` lists every kind once: a new kind fails to build in this match, which counts
@@ -3016,6 +3257,14 @@ mod tests {
         assert_eq!(ev("(D = \u{FF08}a + 4\u{FF09}) / 2").ok(), Some(4.0));
         assert_eq!(references("(D = a * 2) / 2"), ["a"]);
         assert_eq!(rename_reference("(a = a * 2) / 2", "a", "len"), "(a = len * 2) / 2");
+        // A size kept as a factor, with its units written out: 100 mm over 40 mm is 2.5.
+        let factor = |s: &str| eval_with(s, &look).and_then(|v| v.to_kind(Kind::Unitless));
+        assert_eq!(factor("(D = 100 mm) / (40 mm)").ok(), Some(2.5));
+        assert_eq!(sized_definition("(D = (a + 4) * 1 mm) / (40 mm)"), Some(("D", "(a + 4) * 1 mm", "40")));
+        assert_eq!(references("(D = a * 2) / (40 mm)"), ["a"]);
+        for bad in ["(D = 100 mm) / (a mm)", "(D = 100 mm) / (40 in)", "(D = 1) + (2 mm) / (40 mm)", "(2 = 8 mm) / (40 mm)"] {
+            assert!(sized_definition(bad).is_none() && factor(bad).is_err(), "{bad}");
+        }
         for bad in ["(D = 8) / 3", "(D = 8) + (1) / 2", "2 * (D = 8) / 2", "(2 = 8) / 2", "(D == 8) / 2"] {
             assert!(halved_definition(bad).is_none() && ev(bad).is_err(), "{bad}");
         }
@@ -3105,6 +3354,8 @@ mod tests {
         assert_eq!(round_reported(1.0000000000001), 1.0);
         // Zero and non-finite values pass through.
         assert_eq!(round_reported(0.0), 0.0);
+        // A negative zero is reported as a plain zero.
+        assert!(round_reported(-0.0).is_sign_positive());
         assert!(round_reported(f64::INFINITY).is_infinite());
         assert!(round_reported(f64::NAN).is_nan());
     }
