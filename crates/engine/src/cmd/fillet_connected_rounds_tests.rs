@@ -290,6 +290,36 @@ fn rounding_the_upright_between_unequal_rims_matches_its_mirror() {
     }
 }
 
+/// #43664. A 30 x 20 x 12 block with a 4 mm hole, its top rim rounded 5 and its bottom rim 2.5, and
+/// then its uprights rounded 5 one Fillet after another, each of which blends the earlier rounds
+/// again. The rims take what the closed form at solidcore-ops' `uprights_between_rims` gives, and
+/// every upright the same 52.881904 mm3 more, whichever comes first and however many stand already.
+#[test]
+fn uprights_between_unequal_rims_one_fillet_after_another() {
+    use std::f64::consts::PI;
+    let (k, t) = (1.0 - PI / 4.0, 5.0 / 3.0 - PI / 2.0);
+    let rims = |a: f64, b: f64| 12.0 * (600.0 - 4.0 * PI) - 100.0 * k * (a * a + b * b) + 4.0 * t * (a * a * a + b * b * b);
+    let zone = |r: f64| 25.0 * r - 10.0 * k * r * r + t * r * r * r;
+    let corner = k * (zone(5.0) + zone(2.5) + 25.0 * 4.5);
+    assert!((corner - 52.881904).abs() < 1e-6, "{corner}");
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":30,"width":20,"height":12,"body_name":"P"}));
+    run(&mut s, "solid.cylinder", json!({"base":[15,10,-1],"radius":2,"height":14,"operation":"cut","targets":["P"]}));
+    for (z, radius) in [(12.0, 5.0), (0.0, 2.5)] {
+        let edges = [[15.0, 0.0, z], [30.0, 10.0, z], [15.0, 20.0, z], [0.0, 10.0, z]];
+        run(&mut s, "solid.fillet", json!({"body":"P","edges":edges,"radius":radius,"tangent_chain":false}));
+    }
+    let mut want = rims(5.0, 2.5);
+    let got = valid_volume(&mut s, "P");
+    assert!((got - want).abs() < 1e-6, "{got} against {want}");
+    for [x, y] in [[30, 20], [0, 0], [0, 20], [30, 0]] {
+        run(&mut s, "solid.fillet", json!({"body":"P","edges":[[x,y,4.75]],"radius":5,"tangent_chain":true}));
+        want -= corner;
+        let got = valid_volume(&mut s, "P");
+        assert!((got - want).abs() < 1e-6, "{x} {y}: {got} against {want}");
+    }
+}
+
 /// The equal-area G2 section has a 2 mm footprint but a minimum curvature radius
 /// about 1.2072 mm. The top loop's rolling ball cannot fit at r2; its refusal
 /// must retain that bound without offering it as a size that builds.
@@ -953,11 +983,11 @@ fn bottom_notch_edges_fillet_at_matching_radius_between_outline_fillets() {
 }
 
 /// #26082: cutting a target with a tab whose rounded rod tongue carries an exact-round cylinder
-/// support rotated 90° from the recogniser's x-axis must certify on boolean re-import (`12` faces,
-/// closed) and match its `solid.mirror` image's volume.
+/// support rotated 90° from the recogniser's x-axis must certify on boolean re-import (one closed
+/// body) and match its `solid.mirror` image's volume.
 #[test]
 fn combine_cut_with_rounded_rod_tongue_tab_certifies_and_matches_mirror() {
-    let build_and_cut = |use_mirror: bool| -> (f64, u64, bool) {
+    let build_and_cut = |use_mirror: bool| -> (f64, [f64; 3]) {
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"length": 4.6, "width": 6.4, "height": 3.0, "corner": [16.5, 5.55, 0.0], "body_name": "Tab"}));
         run(
@@ -1001,20 +1031,32 @@ fn combine_cut_with_rounded_rod_tongue_tab_certifies_and_matches_mirror() {
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "solid.extrude", json!({"sketch": "Ear", "profiles": [0], "operation": "join", "targets": ["Disc"], "distance": "4 mm"}));
         run(&mut s, "solid.combine", json!({"target": "Disc", "tools": [tool_name], "operation": "cut", "keep_tools": true}));
-        let m = run(&mut s, "inspect.measure", json!({"bodies": ["Disc"]}));
-        let body = &m["bodies"][0];
-        (body["volume_mm3"].as_f64().unwrap(), body["faces"].as_u64().unwrap(), body["closed"].as_bool().unwrap())
+        let measured = run(&mut s, "inspect.measure", json!({"bodies": ["Disc"]}))["bodies"][0].clone();
+        assert!(measured["closed"] == true, "the cut result must be closed, mirrored: {use_mirror}");
+        let center = [0, 1, 2].map(|i| measured["center_of_mass"][i].as_f64().unwrap());
+        (valid_volume(&mut s, "Disc"), center)
     };
 
     solidcraft_kernel::rigor::following_designs(|| {
-        let (vol, faces, closed) = build_and_cut(false);
-        let (mir_vol, mir_faces, mir_closed) = build_and_cut(true);
-        assert!(closed, "cut result must be closed");
-        assert!(mir_closed, "mirrored cut result must be closed");
-        assert_eq!(faces, 12, "cut result face count");
-        assert_eq!(mir_faces, 9, "mirrored cut result face count");
-        assert!((vol - 2858.306).abs() < 1e-2, "expected ~2858.306 mm³, got {vol}");
+        let ((vol, center), (mir_vol, mir_center)) = (build_and_cut(false), build_and_cut(true));
+        // The disc and the ear, 4 high, less what the tab takes. The ear's slanted edges touch the disc
+        // at (x, y), so the two share the disc's segment beyond that chord. The tab's box only
+        // touches the ear; the tongue, 1.7 x 1.7 x 0.85 with every edge rounded 0.85, is half a ball.
+        use std::f64::consts::PI;
+        let (x, y) = (8.018_636_363_540_313_f64, 11.476_126_126_411_692_f64);
+        let ear = (16.5 - x) * (y + 5.55) + 4.6 * 11.1;
+        let shared = 14.0 * 14.0 * y.det_atan2(x) - x * y;
+        let half_ball = 2.0 / 3.0 * PI * 0.85 * 0.85 * 0.85;
+        let want = 4.0 * (14.0 * 14.0 * PI - shared + ear) - half_ball;
+        // a thousandth of the half ball, 1.2862
+        assert!((vol - want).abs() < 1e-3 * half_ball, "expected {want} mm³, got {vol}");
         assert!((vol - mir_vol).abs() < 1e-4, "original volume {vol} must match mirrored volume {mir_vol}");
+        // The disc and its ear are the same on both sides of y = 0. The half ball's own centre lies 3/8
+        // of its radius inside the ear, so the first cut moves the centre off y = 0 by -0.002354 mm and
+        // the mirrored one by as much the other way.
+        let off = half_ball * (5.55 - 0.375 * 0.85) / want;
+        assert!((center[1] + off).abs() < 1e-6 && (mir_center[1] - off).abs() < 1e-6, "{center:?} and {mir_center:?}, {off} off y = 0");
+        assert!((center[0] - mir_center[0]).abs() < 1e-6 && (center[2] - mir_center[2]).abs() < 1e-6, "{center:?} and {mir_center:?}");
     });
 }
 
@@ -2869,6 +2911,29 @@ fn rounded_pocket_plate() -> Session {
 
 /// The mitre seam where the Rim's two rounds meet, at the pocket's inside corner.
 const POCKET_SEAM: [f64; 3] = [9.121320343559642, 9.121320343559642, 19.121320343559642];
+
+/// #11335: the reported steps. A 100 x 60 plate, 20 mm high, its four top edges rounded 10 mm, then
+/// its four bottom ones, then the corner 2 mm at the three places picked in the report: on its
+/// upper mitre, just below where the mitres meet, and on its lower mitre. The corner is rounded all
+/// the way up (10.942129 mm³ less, worked out in the kernel's test of it).
+#[test]
+fn the_corner_of_a_plate_with_fully_rounded_sides_takes_a_round() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-10, -450, 0], "length": 100, "width": 60, "height": 20, "body_name": "Block"}));
+    let rim = |z: f64| json!([[40, -450, z], [90, -420, z], [40, -390, z], [-10, -420, z]]);
+    for (z, name) in [(20.0, "Top"), (0.0, "Bottom")] {
+        run(&mut s, "solid.fillet", json!({"edges": rim(z), "radius": "10 mm", "body": "Block", "name": name}));
+    }
+    let before = volume(&mut s);
+    let picks = json!([
+        [-6.417231970900403, -446.41723197090045, 17.500542662473794],
+        [-10.0, -450.0, 9.95],
+        [-6.453059651191413, -446.4530596511914, 2.474462764150937]
+    ]);
+    run(&mut s, "solid.fillet", json!({"edges": picks, "radius": "2 mm", "body": "Block", "name": "Corner"}));
+    let taken = before - volume(&mut s);
+    assert!((taken - 10.942129).abs() < 2e-5, "{taken}");
+}
 
 /// #34474 review: the pocket's mitre seam picked alone, rounded 1 mm without its tangent chain.
 /// On the plate the Rim made it is refused, as in 0.69.0 and main (it has no round of its own).

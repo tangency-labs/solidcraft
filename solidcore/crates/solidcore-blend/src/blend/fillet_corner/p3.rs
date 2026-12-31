@@ -360,6 +360,8 @@ pub struct FilletCorner {
     /// ([`crate::blend::blend_corner::rollover::seam_end`]), set by its topology: the end rib is
     /// two fillet edges, on the end face and on the wall, meeting at the seam, and the cap is
     /// two faces, one on each, split along the seam's line ([`FilletCorner::wide_cap`]).
+    /// Also a round's End whose end face runs on smoothly into the next face before the rail
+    /// ends (`fillet_corner::topology::nx1_end::run_on`).
     pub(crate) seam_cap: Option<SeamCap>,
     /// Not upstream (#17605): the face of the target an Nx1 End ends on, set by its topology
     /// (`finish_nx1_end`). The executive's extended surfaces are shared by all its corners, so
@@ -1173,7 +1175,11 @@ impl FilletCorner {
                     // The fork's (WR-697, 53c47b8): one blend ending at the vertex is the
                     // blend corner's End, its kind chosen here; the three kinds are the
                     // degenerate, open and Nx1 corners' constructions, moved unchanged
-                    if check_nx1_degeneracy(k, b, vertex, eu0)? {
+                    // Not upstream (#16948): so is a round that rides an edge running
+                    // tangentially into its own at the vertex (`FilletSolver::point_ride`)
+                    if crate::blend::ride_to_point::fades_out_at(solver_of(eu0)?, vertex)
+                        || check_nx1_degeneracy(k, b, vertex, eu0)?
+                    {
                         Some(blend_corner(
                             FilletCornerKind::Degenerate,
                             BlendCornerEvent::End,

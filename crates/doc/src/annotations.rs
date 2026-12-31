@@ -27,7 +27,8 @@
 //! without I, O and Q; a frame names at most three datums; at most [`MAX_PLANES`] planes, and at
 //! most [`MAX_PER_PLANE`] frames and as many datums on each.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use cad_values::{Plane, Vec3};
 use serde::{Deserialize, Serialize};
@@ -275,9 +276,135 @@ impl ModelFrame {
             characteristic: self.characteristic,
             feature: self.controls.feature(),
             zone: self.zone.clone(),
+            tolerance_text: String::new(),
             datums: self.datums.clone(),
         }
     }
+}
+
+/// Where the leader of an annotation on the model ends, in the design's frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LeaderEnd {
+    pub at: Vec3,
+    /// On a face: its unit normal there, out of the material (a surface body's: to the side the face
+    /// faces). None on an edge, on a face not found, and where a face has none, as at a cone's tip.
+    pub normal: Option<Vec3>,
+    /// On a face that is found: its index in its body.
+    pub face: Option<usize>,
+}
+
+impl LeaderEnd {
+    /// The end on face `index` of `body` of a leader put at `near`, in the body's frame: the kernel's
+    /// closest point on the face as it is trimmed, and the face's normal there, both exact. None when
+    /// the kernel finds no closest point, as on a mesh body.
+    pub fn on_face(body: &solidcraft_kernel::Body, index: usize, near: Vec3) -> Option<LeaderEnd> {
+        Self::on_faces(body, &[(index, near)]).pop().flatten()
+    }
+
+    /// [`LeaderEnd::on_face`] of each face and point of `asked`, in order.
+    ///
+    /// The kernel reads the whole body for each call, and the view asks for every annotation after any
+    /// change to the design. So the ends found are kept ([`LeaderEnds`]), and the others are asked for
+    /// in one call: again only for another body, face or point.
+    pub fn on_faces(body: &solidcraft_kernel::Body, asked: &[(usize, Vec3)]) -> Vec<Option<LeaderEnd>> {
+        let known: Vec<_> = LEADER_ENDS.with(|ends| {
+            let mut ends = ends.borrow_mut();
+            asked.iter().map(|&(index, near)| ends.find(body, index, near)).collect()
+        });
+        let new: Vec<_> = asked.iter().zip(&known).filter(|(_, end)| end.is_none()).map(|(of, _)| *of).collect();
+        let mut found = if new.is_empty() { Vec::new() } else { Self::ask(body, &new) }.into_iter();
+        known.into_iter().map(|end| end.unwrap_or_else(|| found.next().flatten())).collect()
+    }
+
+    /// [`LeaderEnd::on_faces`], asked of the kernel and kept.
+    fn ask(body: &solidcraft_kernel::Body, asked: &[(usize, Vec3)]) -> Vec<Option<LeaderEnd>> {
+        let found = body.closest_on_faces_with_normals(asked);
+        // Work told to stop has found nothing for that alone.
+        let stopped = matches!(found, Err(solidcraft_kernel::KernelError::Stopped(_)));
+        let mut found = found.unwrap_or_default().into_iter();
+        LEADER_ENDS.with(|ends| {
+            let mut ends = ends.borrow_mut();
+            ends.calls += 1;
+            let kept = |&(index, near): &(usize, Vec3)| {
+                let end = found.next().flatten().map(|(at, normal)| LeaderEnd { at, normal, face: Some(index) });
+                if !stopped {
+                    ends.keep(body, index, near, end);
+                }
+                end
+            };
+            asked.iter().map(kept).collect()
+        })
+    }
+}
+
+/// The status of an annotation on `face` when its name finds no face, or several.
+fn not_one_face(face: &ModelFace) -> Status {
+    Status::lost(format!("face `{}` is not found as one face", face.name))
+}
+
+/// How many answers [`LeaderEnds`] takes before it lets go of the ones not asked for since it last did:
+/// more than the annotations of a large design, and it holds at most twice as many.
+pub(crate) const KEPT_ENDS: usize = 4096;
+
+/// A face's index in its body and the exact point a leader was put at.
+type EndAsked = (usize, [u64; 3]);
+/// The answers to the same question on different bodies.
+type EndsFound = HashMap<EndAsked, Vec<(solidcraft_kernel::WeakBodyIdentity, Option<LeaderEnd>)>>;
+
+/// What the kernel answered [`LeaderEnd::on_faces`], each for the very body it was asked on: a body
+/// changed in any way is another one. The bodies are held weakly, so none is kept alive.
+#[derive(Default)]
+struct LeaderEnds {
+    /// The answers given or used since `older` was let go, and how many.
+    recent: EndsFound,
+    count: usize,
+    /// The ones before them: used again, one moves to `recent`.
+    older: EndsFound,
+    /// How often the kernel was called.
+    calls: usize,
+}
+
+thread_local! {
+    /// Kept per thread: the window's thread asks for the annotations it draws, and never waits for another.
+    static LEADER_ENDS: RefCell<LeaderEnds> = RefCell::default();
+}
+
+impl LeaderEnds {
+    fn key(index: usize, near: Vec3) -> EndAsked {
+        (index, [near.x, near.y, near.z].map(f64::to_bits))
+    }
+
+    fn find(&mut self, body: &solidcraft_kernel::Body, index: usize, near: Vec3) -> Option<Option<LeaderEnd>> {
+        let key = Self::key(index, near);
+        let known = |ends: &EndsFound| ends.get(&key)?.iter().find(|(of, _)| of.matches(body)).map(|(_, end)| *end);
+        if let Some(end) = known(&self.recent) {
+            return Some(end);
+        }
+        let end = known(&self.older)?;
+        self.keep(body, index, near, end);
+        Some(end)
+    }
+
+    fn keep(&mut self, body: &solidcraft_kernel::Body, index: usize, near: Vec3, end: Option<LeaderEnd>) {
+        if self.count >= KEPT_ENDS {
+            self.older = std::mem::take(&mut self.recent);
+            self.count = 0;
+        }
+        self.count += 1;
+        let same = self.recent.entry(Self::key(index, near)).or_default();
+        // The body this one replaced, once nothing else has it.
+        let before = same.len();
+        same.retain(|(of, _)| of.is_alive());
+        self.count -= before - same.len();
+        same.push((body.weak_identity(), end));
+    }
+}
+
+/// How often this thread has called the kernel for where leaders end on a body's faces
+/// ([`LeaderEnd::on_faces`]): for tests.
+#[doc(hidden)]
+pub fn leader_end_calls() -> usize {
+    LEADER_ENDS.with(|ends| ends.borrow().calls)
 }
 
 /// A datum feature on the model: the drawing datum's content, hosted on a plane.
@@ -334,6 +461,40 @@ impl Annotations {
         } else {
             Standard::Iso1101_2017Iso5459_2024
         })
+    }
+
+    /// Follow simultaneous body renames (old name to new) in what frames and datums are on, in the
+    /// faces planes lie on, in the faces of a frame's saved flatness checks, and in the model
+    /// geometry a plane's dimensions are on, as a drawing's references do (#44672).
+    pub(crate) fn rename_bodies(&mut self, renames: &std::collections::HashMap<&str, &str>) {
+        if renames.is_empty() {
+            return;
+        }
+        let follow = |body: &mut String| {
+            if let Some(&new) = renames.get(body.as_str()) {
+                *body = new.to_string();
+            }
+        };
+        let links: BTreeMap<String, String> = renames.iter().map(|(old, new)| ((*old).to_string(), (*new).to_string())).collect();
+        for plane in &mut self.planes {
+            if let PlaneSource::Face { face, .. } = &mut plane.on {
+                follow(&mut face.body);
+            }
+            for frame in &mut plane.frames {
+                frame.checks.iter_mut().for_each(|check| follow(&mut check.face.body));
+            }
+            let frames = plane.frames.iter_mut().map(|f| &mut f.controls);
+            for controls in frames.chain(plane.datums.iter_mut().map(|d| &mut d.controls)) {
+                match controls {
+                    ModelControls::Face { face, .. } => follow(&mut face.body),
+                    ModelControls::Edge { edge, .. } => follow(&mut edge.body),
+                    ModelControls::Dimension { .. } => {}
+                }
+            }
+            for link in &mut plane.sketch.links {
+                crate::clipboard::remap_link(&mut link.source, &BTreeMap::new(), &links, 0);
+            }
+        }
     }
 
     /// Every id the annotations use: planes, frames and datums.
@@ -419,6 +580,9 @@ impl Annotations {
         for plane in &self.planes {
             require(plane.id != 0 && ids.insert(plane.id), || format!("annotation plane {} repeats an id", plane.id))?;
             check_name(&plane.name)?;
+            require(plane.sketch.plane_placement.as_ref().is_none_or(crate::is_placement), || {
+                format!("where the part of annotation plane {} stood is not a placement", plane.id)
+            })?;
             match &plane.on {
                 PlaneSource::Plane { .. } => {}
                 PlaneSource::Face { face, plane: at, offset_mm } => {
@@ -566,25 +730,88 @@ impl Document {
         }
     }
 
-    /// Where what `controls` names on `plane` stands with the model now, and the model point its
-    /// leader ends on when it ends on one: an edge's middle (or `along` it), a face's picked point.
-    pub fn resolve_model_controls(&self, model: &Model, plane: &AnnotationPlane, controls: &ModelControls) -> (Status, Option<Vec3>) {
-        match controls {
-            ModelControls::Edge { edge, along } => self.edge_along(model, edge, *along),
-            ModelControls::Face { face, at } => {
-                if self.finds_one(model, Reference::Face(face)) {
-                    (Status::Ok, Some(*at))
-                } else {
-                    (Status::lost(format!("face `{}` is not found as one face", face.name)), Some(*at))
-                }
-            }
-            ModelControls::Dimension { constraint } => {
-                if plane.sketch.constraints.iter().any(|c| &c.id == constraint) {
-                    (Status::Ok, None)
-                } else {
-                    (Status::lost(format!("dimension `{constraint}` is gone")), None)
-                }
-            }
+    /// The plane that the sketch of annotation plane `plane` is on, in the frame of the plane's component, which it is
+    /// projected in: [`Self::annotation_plane_frame`], and of a plane on a face, that one as the component had it when
+    /// the plane was put there. It stays so when the part is moved or turned afterwards.
+    pub fn annotation_sketch_plane(
+        &self,
+        vals: &BTreeMap<String, crate::expr::Value>,
+        st: &crate::ModelState,
+        plane: &AnnotationPlane,
+    ) -> Result<Plane> {
+        let frame = self.annotation_plane_frame(vals, st, plane)?;
+        let (PlaneSource::Face { .. }, Some(stood)) = (&plane.on, &plane.sketch.plane_placement) else { return Ok(frame) };
+        crate::mat_inverse(stood)
+            .and_then(|into| crate::map_plane(&into, &frame))
+            .ok_or_else(|| DocError::Invalid(format!("where the part of annotation plane {} stood is not a placement", plane.name)))
+    }
+
+    /// Where component `component` stands in the design as `face`, on it or inside it, is placed: at the placement that
+    /// the face's path goes through, else at its first.
+    pub fn annotated_part_placement(&self, component: u64, face: &ModelFace) -> Result<crate::Mat> {
+        if component == 0 {
+            return Ok(crate::IDENTITY);
         }
+        let path = if face.path.is_empty() { self.first_path(self.body_component(&face.body, face.origin_feature)) } else { face.path.clone() };
+        let of_component = |id: &u64| self.occurrences.iter().any(|o| o.id == *id && o.component == component);
+        let (stands, placements) = match path.iter().position(of_component).and_then(|end| path.get(..=end)) {
+            Some(path) => (self.placement_frame(path)?, path.len()),
+            None => (self.component_transform(component), self.first_path(component).len()),
+        };
+        // Placements that are each within the tolerance can go beyond it together: saved, it is made exact.
+        crate::exact_placement(&stands)
+            .filter(|_| crate::is_composed_placement(&stands, placements))
+            .ok_or_else(|| DocError::Invalid(format!("component {component} has no valid placement")))
+    }
+
+    /// Where what `controls` names on `plane` stands with the model now, without where its leader ends
+    /// ([`Document::resolve_annotations`]).
+    pub fn model_controls_status(&self, model: &Model, plane: &AnnotationPlane, controls: &ModelControls) -> Status {
+        match controls {
+            ModelControls::Edge { edge, along } => self.edge_along(model, edge, *along).0,
+            ModelControls::Face { face, .. } if self.finds_one(model, Reference::Face(face)) => Status::Ok,
+            ModelControls::Face { face, .. } => not_one_face(face),
+            ModelControls::Dimension { constraint } if plane.sketch.constraints.iter().any(|c| &c.id == constraint) => Status::Ok,
+            ModelControls::Dimension { constraint } => Status::lost(format!("dimension `{constraint}` is gone")),
+        }
+    }
+
+    /// Every frame and datum by its id: where what it controls stands with the model now, and where
+    /// its leader ends on the model when it ends on it: an edge's middle (or `along` it), the point of
+    /// a face nearest the picked one. A face not found keeps the picked point.
+    pub fn resolve_annotations(&self, model: &Model) -> BTreeMap<u64, (Status, Option<LeaderEnd>)> {
+        let all: Vec<(u64, &AnnotationPlane, &ModelControls)> = self
+            .annotations
+            .planes
+            .iter()
+            .flat_map(|plane| {
+                let datums = plane.datums.iter().map(|d| (d.id, &d.controls));
+                datums.chain(plane.frames.iter().map(|f| (f.id, &f.controls))).map(move |(id, controls)| (id, plane, controls))
+            })
+            .collect();
+        // Together, so that the kernel is asked once a body.
+        let faces: Vec<(&ModelFace, Vec3)> = all
+            .iter()
+            .filter_map(|(_, _, controls)| match controls {
+                ModelControls::Face { face, at } => Some((face, *at)),
+                _ => None,
+            })
+            .collect();
+        let mut on_faces = self.points_on_faces(model, &faces).into_iter();
+        let resolved = |(id, plane, controls): (u64, &AnnotationPlane, &ModelControls)| {
+            let found = match controls {
+                ModelControls::Edge { edge, along } => {
+                    let (status, at) = self.edge_along(model, edge, *along);
+                    (status, at.map(|at| LeaderEnd { at, normal: None, face: None }))
+                }
+                ModelControls::Face { face, at } => match on_faces.next().flatten() {
+                    Some(end) => (Status::Ok, Some(end)),
+                    None => (not_one_face(face), Some(LeaderEnd { at: *at, normal: None, face: None })),
+                },
+                ModelControls::Dimension { .. } => (self.model_controls_status(model, plane, controls), None),
+            };
+            (id, found)
+        };
+        all.into_iter().map(resolved).collect()
     }
 }
