@@ -838,7 +838,8 @@ fn block_with_bosses(s: &mut Session, radius: f64, middles: &[[f64; 2]], holes: 
 /// and the hole was filled below the boss without a word: 31.416 mm^3 of it in the issue's part.
 ///
 /// The draft takes the same off whatever holes there are ([`leaned_off`]). One under a boss with
-/// such a hole may be refused, and then the part stays as it was. The others were right in 0.76.0.
+/// such a hole may be refused, and then the part stays as it was and the draft says that the hole
+/// would be filled. The others were right in 0.76.0.
 #[test]
 fn a_draft_under_a_bored_boss_does_not_fill_the_hole() {
     let up = [0.0, 0.0, 1.0];
@@ -876,6 +877,18 @@ fn a_draft_under_a_bored_boss_does_not_fill_the_hole() {
             );
             let got = volume_of(&mut s, "B");
             assert!(made.is_ok() || may_refuse, "{what}, tilted {tilt}: volume {got}, {made:?}");
+            // the refusal says what would happen to the hole and what to do (not Shell's "the wall may be too thick")
+            if let (Err(e), "the issue's part") = (&made, what) {
+                let e = e.to_string();
+                assert!(
+                    e.contains("draft: the round beside the moved face would reach a boss whose hole goes on into the body"),
+                    "tilted {tilt}: {e}"
+                );
+                assert!(
+                    e.contains("the hole would be filled; move the face less (a smaller draft angle), or make the hole after the move"),
+                    "tilted {tilt}: {e}"
+                );
+            }
             let want = if made.is_ok() { before - leaned_off(angle) } else { before };
             assert!((got - want).abs() < 1e-4, "{what}, tilted {tilt}: volume {got}, want {want}, before {before}, {made:?}");
         }

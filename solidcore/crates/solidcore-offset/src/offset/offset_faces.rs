@@ -6620,6 +6620,10 @@ impl OffsetFacesExecutive {
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
             Err(_) => Vec::new(),
         };
+        // (#43428) a reached feature whose hole the body would fill: that refusal stands if
+        // the move as without them is refused too (its blend then no longer fits, which says
+        // nothing of the hole)
+        let mut filled = None;
         if !reached.is_empty() {
             let mut all = features.clone();
             all.extend(reached);
@@ -6630,15 +6634,49 @@ impl OffsetFacesExecutive {
             match tried {
                 Ok(()) => return Ok(()),
                 Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                Err(_) => {
+                Err(e) => {
+                    if self.refusal == OffsetFacesRefusal::Unsupported && self.reason == FILLED_HOLE
+                    {
+                        filled = Some((e, self.followed));
+                    }
                     self.refusal = OffsetFacesRefusal::None;
                     self.reason.clear();
                     self.followed = 0;
                 }
             }
         }
+        match (
+            self.move_onto_standing(k, b, faces, surfaces, &features, tol),
+            filled,
+        ) {
+            (Err(e), Some((first, followed))) if !e.is_unported_or_cancelled() => self.stand_by(
+                first,
+                OffsetFacesRefusal::Unsupported,
+                REACHED_FILLED_HOLE.to_owned(),
+                followed,
+            ),
+            (made, _) => made,
+        }
+    }
+
+    /// [`Self::move_onto`] from where the features the move passes or its blends reach are
+    /// dealt with: `features`, standing on a plane that stays across a blend that follows,
+    /// off first and back on after, and the blends that follow taken off and put back.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::move_onto`].
+    fn move_onto_standing(
+        &mut self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        faces: &[FaceId],
+        surfaces: Vec<Surface>,
+        features: &[(Vec<FaceId>, Standing)],
+        tol: f64,
+    ) -> Result<()> {
         if !features.is_empty() {
-            return self.move_onto_without(k, b, faces, &surfaces, &features, tol);
+            return self.move_onto_without(k, b, faces, &surfaces, features, tol);
         }
         // 1. The blends that follow.
         let blends = self.collect(k, b, faces, tol)?;
@@ -7908,6 +7946,15 @@ impl OffsetFacesExecutive {
 /// The accuracy of the volumes and the area compared where a feature is joined back on.
 const VOLUME_ACCURACY: f64 = 1e-10;
 
+/// Why a feature with a hole that the body would fill is not joined back on
+/// ([`OffsetFacesExecutive::move_without_features`]).
+const FILLED_HOLE: &str = "a feature standing on a blend on a moved face has a hole that reaches down to the face it stands on: joined back on, the hole would be filled";
+
+/// [`FILLED_HOLE`] for a feature that only the blend put back beside the moved face reaches
+/// ([`OffsetFacesExecutive::move_onto`]): it comes off for that blend alone, so a face moved
+/// less leaves it standing, and so does a hole made after the move.
+const REACHED_FILLED_HOLE: &str = "the round beside the moved face would reach a boss whose hole goes on into the body, and the hole would be filled; move the face less (a smaller draft angle), or make the hole after the move";
+
 /// (not in the fork, #22810) What a feature standing on a followed blend needs to come off
 /// and go back on: the plane of the face it stands on (with its outward normal).
 #[derive(Clone, Copy)]
@@ -8434,11 +8481,7 @@ impl OffsetFacesExecutive {
             // alone: the body, capped right across the footprint, fills it when they are joined.
             let joined = brep_volume_default(k, b, VOLUME_ACCURACY)?;
             if joined - apart > film + 1e-9 * apart.abs() {
-                return Err(self.refuse(
-                    OffsetFacesRefusal::Unsupported,
-                    "a feature standing on a blend on a moved face has a hole that reaches down to the face it stands on: joined back on, the hole would be filled",
-                    None,
-                ));
+                return Err(self.refuse(OffsetFacesRefusal::Unsupported, FILLED_HOLE, None));
             }
         }
         Ok(())
