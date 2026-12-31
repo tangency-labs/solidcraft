@@ -56,6 +56,15 @@ fn by_its_kernel(bodies: &[&Body], op: OpKind) -> Result<bool> {
     Ok(false)
 }
 
+/// [`solidcraft_kernel_solidcore::stand_torus`], marking the Torus operation's family used. The
+/// kernel that holds the ring moves it.
+pub fn stand_torus(ring: &Body, frame: &Plane) -> Result<Body> {
+    let op = OpKind::Torus;
+    let _ = which(op);
+    by_its_kernel(&[ring], op)?;
+    solidcraft_kernel_solidcore::stand_torus(ring, frame)
+}
+
 /// [`solidcraft_kernel_solidcore::loft_along_centerline`], marking the Loft operation's family used.
 #[allow(clippy::too_many_arguments)]
 pub fn loft_along_centerline(sections: &[(Plane, Loop2)], centerline: &[PathSeg], homogeneous_spacing: bool) -> Result<Body> {

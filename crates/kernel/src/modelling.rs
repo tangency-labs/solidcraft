@@ -73,7 +73,7 @@ pub fn torus_along(center: Vec3, axis: Vec3, major: f64, minor: f64) -> Result<B
     if n.x.abs() <= 1e-12 && n.y.abs() <= 1e-12 {
         return torus(center, major, minor);
     }
-    solidcraft_kernel_solidcore::stand_torus(&torus(Vec3::ZERO, major, minor)?, &frame)
+    crate::stand_torus(&torus(Vec3::ZERO, major, minor)?, &frame)
 }
 
 /// The wedge of the axis-aligned box `size` from `corner`. Its face at y = `size.y` spans x in

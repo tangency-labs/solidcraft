@@ -167,8 +167,8 @@ pub use unrouted::{
     offset_on_face, offset_on_face_to, offset_surface, offset_surface_with, offset_tool, paired_riser_rounds, patch_path, patch_region,
     planar_regions_boolean_with_history, reduce_mesh, reduce_mesh_with_cleanup, repair, replace_matched_face, revolve_about_axis, rounded_parts,
     ruled_chain_edge_direction, ruled_surface_noted, seam_ends_rejoined, seam_ends_set_apart, sew, sew_touching_traced, solid_from_faces,
-    split_at_facing_side, split_body_not_continued, split_by_plane, split_sheet_where_it_cuts, stitch_split, stop_at_bodies, sweep_smooth,
-    thicken_opposite_sides, thicken_tapered, touch_on_plane, trim_dropped_keep, trim_sheet_keep, untrim, wall_to_next,
+    split_at_facing_side, split_body_not_continued, split_by_plane, split_sheet_where_it_cuts, stand_torus, stitch_split, stop_at_bodies,
+    sweep_smooth, thicken_opposite_sides, thicken_tapered, touch_on_plane, trim_dropped_keep, trim_sheet_keep, untrim, wall_to_next,
 };
 
 pub mod affine;
