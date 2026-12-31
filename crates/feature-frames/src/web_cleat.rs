@@ -414,12 +414,10 @@ pub fn plan(input: &WebCleatInput) -> Result<WebCleatPlan> {
     let support_holes = cleat_layout::support_leg_holes(input.sides, input.beam_web_thickness, input.angle_thickness, input.g_sup, &row_z)
         .ok_or_else(|| invalid("support leg hole positions could not be computed"))?;
 
-    let root_clearance_web =
-        cleat_layout::root_bearing_clearance(input.g_web, input.angle_thickness, input.angle_root_radius, input.web_bolt_radius)
-            .ok_or_else(|| invalid("web leg root-fillet clearance could not be computed"))?;
-    let root_clearance_sup =
-        cleat_layout::root_bearing_clearance(input.g_sup, input.angle_thickness, input.angle_root_radius, input.sup_bolt_radius)
-            .ok_or_else(|| invalid("support leg root-fillet clearance could not be computed"))?;
+    let root_clearance_web = cleat_layout::root_bearing_clearance(input.g_web, input.angle_thickness, input.angle_root_radius, input.web_bolt_radius)
+        .ok_or_else(|| invalid("web leg root-fillet clearance could not be computed"))?;
+    let root_clearance_sup = cleat_layout::root_bearing_clearance(input.g_sup, input.angle_thickness, input.angle_root_radius, input.sup_bolt_radius)
+        .ok_or_else(|| invalid("support leg root-fillet clearance could not be computed"))?;
 
     let clash_input = BoltClashInput {
         angle_thickness: input.angle_thickness,

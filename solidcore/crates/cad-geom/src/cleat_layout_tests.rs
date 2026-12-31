@@ -138,7 +138,11 @@ fn hole_centres_on_web_and_support_legs() {
 
     // Single cleat on +y produces 3 support holes and only positive_face on web holes.
     let web_one = web_leg_holes(CleatSides::Positive, 7.1, 55.0, &rows).unwrap();
-    assert!(web_one.iter().all(|h| h.positive_face.is_some() && h.negative_face.is_none()));
+    assert!(
+        web_one
+            .iter()
+            .all(|h| h.positive_face.is_some() && h.negative_face.is_none())
+    );
     let sup_one = support_leg_holes(CleatSides::Positive, 7.1, 10.0, 55.0, &rows).unwrap();
     assert_eq!(sup_one.len(), 3);
     assert!(sup_one.iter().all(|h| h.side == CleatSide::Positive));
@@ -354,7 +358,7 @@ fn cleat_frame_refuses_parallel_skew_and_degenerate_planes() {
             &Plane::XZ,
             &Plane::YZ,
             Some(Vec3::new(f64::NAN, 0.0, 0.0)),
-            None
+            None,
         ),
         None
     );
