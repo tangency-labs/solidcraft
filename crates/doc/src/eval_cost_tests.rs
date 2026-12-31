@@ -12949,7 +12949,7 @@ fn capture_position_plane_and_axis_joints_do_not_solve_on_unrelated_cuts() {
         let side = match what {
             "origin plane" | "origin plane, on the part" => plane(xy()),
             "origin axis" => axis(AxisRef::origin("Z")),
-            "own datum" => plane(PlaneRef::Datum { datum: DatumRef { path: vec![part_occ], item: DatumItem::XY } }),
+            "own datum" => plane(PlaneRef::Datum { datum: DatumRef::origin(vec![part_occ], DatumItem::XY) }),
             "vertex plane, no feature" => plane(on_vertex()),
             "offset plane, on the part" => {
                 let base = Box::new(PlaneRef::Construction { feature: datum_plane.into(), placement: None });

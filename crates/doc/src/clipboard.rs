@@ -1591,7 +1591,7 @@ mod clone_tests {
         let (same, other) = (copy(true), copy(false));
         let remap = |source, placements| {
             let mut plane = datum(source);
-            remap_plane(&mut plane, &ids, &BTreeMap::new(), 0, placements, &BTreeMap::new(), &BTreeMap::new()).map(|()| plane)
+            remap_plane(&mut plane, &ids, &BTreeMap::new(), 0, placements, &BTreeMap::new(), FrozenFaces::none()).map(|()| plane)
         };
         for placements in [PlacementRemap::InPlace, PlacementRemap::Clone(Some(&same))] {
             assert_eq!(remap(DatumSource::Frame(7), placements).unwrap(), datum(DatumSource::Frame(17)));
