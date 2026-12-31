@@ -67,7 +67,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_stitch")
         .contract(&STITCH_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("bodies: [names] (surfaces sewn into the first; a solid when they close; solids that overlap by more than a hair are refused: join those with solid.combine); tolerance?: expr (default: tight); allow_open?: bool (default false; suppress the open-boundary warning for an intentionally open sheet); stays_surface?: bool (default false: a result whose shells close is a solid; true keeps it a closed surface body until a Stitch without it); faces_one_way?: bool (default true: two sheets that run on into each other across a seam a third ends on are joined there, so they face the same way whatever the order; false: sewn in the order they come, as features saved before it keep)", feature_common_doc!())),
+        .params(concat!("bodies: [names] (surfaces sewn into the first; a solid when they close; solids that overlap by more than a hair are refused: join those with solid.combine); tolerance?: expr (default: tight); allow_open?: bool (default false; suppress the open-boundary warning for an intentionally open sheet); stays_surface?: bool (default false: a result whose shells close is a solid; true keeps it a closed surface body until a Stitch without it); join_solids?: bool (default false: solids that touch keep their faces and stay apart inside the one body; true: solids that meet over whole flat faces, as the two halves of a cut body do, become one solid without those faces; refused where they meet over a part of a face or not at all); faces_one_way?: bool (default true: two sheets that run on into each other across a seam a third ends on are joined there, so they face the same way whatever the order; false: sewn in the order they come, as features saved before it keep)", feature_common_doc!())),
     CommandSpec::new("surface.thicken", "Thicken", crate::checked!("surface.thicken", thicken)).begins_edit()
         .at("SURFACE", "CREATE")
         .icon("surface_thicken")
@@ -1772,6 +1772,10 @@ fn stitch(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => false,
         Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`stays_surface` must be true or false"))?,
     };
+    let join_solids = match p.get("join_solids").filter(|v| !v.is_null()) {
+        None => false,
+        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`join_solids` must be true or false"))?,
+    };
     add_feature(
         s,
         p,
@@ -1783,6 +1787,7 @@ fn stitch(s: &mut Session, p: &Value) -> Result<Value> {
             stays_surface,
             form_seam: None,
             faces_one_way,
+            join_solids,
         },
     )
 }
@@ -8763,6 +8768,70 @@ mod tests {
             assert_eq!((st.bodies.len(), body.is_surface(), body.shell_count()), (1, false, shells), "touching at {what}");
             let got = volume(&s, "A");
             assert!((got - want).abs() < 1e-6 * want, "touching at {what}: {got} against {want}");
+        }
+    }
+
+    /// With `join_solids` the two halves of a bored block cut by a plane become the one solid they
+    /// were: one shell of its 6 sides and the bore, 6000 - 250π mm³, whichever half comes first. A
+    /// face picked beyond the cut keeps its name, an edit that leaves the option out keeps it, and one that
+    /// turns it off leaves two skins. The design saves it, and one without it saves nothing new.
+    #[test]
+    fn stitch_joins_the_halves_of_a_cut_body() {
+        let want = 6000.0 - 250.0 * std::f64::consts::PI;
+        for flip in [false, true] {
+            let mut s = Session::default();
+            let (command, params) = block_a();
+            run(&mut s, command, params);
+            run(&mut s, "solid.cylinder", json!({"base": [15, 10, -1], "radius": 5, "height": 12, "operation": "cut", "targets": ["A"]}));
+            run(&mut s, "solid.split_body", json!({"body": "A", "plane": {"origin": [15, 0, 0], "normal": [1, 0, 0]}}));
+            let mut names: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+            assert_eq!(names.len(), 2, "cut in two");
+            if flip {
+                names.reverse();
+            }
+            let feature = run(&mut s, "surface.stitch", json!({"bodies": names, "join_solids": true, "body_name": "Whole"}))["feature"].clone();
+            let shape = |s: &Session| {
+                let st = s.world_state().unwrap();
+                let body = &st.body("Whole").unwrap().body;
+                (st.bodies.len(), body.is_surface(), body.shell_count(), body.open_edge_count().unwrap())
+            };
+            assert_eq!(shape(&s), (1, false, 1, 0), "one solid, flip {flip}");
+            let got = volume(&s, "Whole");
+            assert!((got - want).abs() < 1e-6 * want, "flip {flip}: {got} against {want}");
+            assert!(serde_json::to_string(&s.doc).unwrap().contains("\"join_solids\":true"));
+            run(
+                &mut s,
+                "timeline.redefine",
+                json!({"feature": feature, "command": "surface.stitch", "params": {"bodies": names, "body_name": "Whole"}}),
+            );
+            assert_eq!(shape(&s), (1, false, 1, 0), "kept by an edit that leaves it out, flip {flip}");
+            run(
+                &mut s,
+                "timeline.redefine",
+                json!({"feature": feature, "command": "surface.stitch", "params": {"bodies": names, "body_name": "Whole", "join_solids": false}}),
+            );
+            assert_eq!(shape(&s), (1, false, 2, 0), "two skins without it, flip {flip}");
+            assert!(!serde_json::to_string(&s.doc).unwrap().contains("join_solids"));
+        }
+    }
+
+    /// `join_solids` refuses solids with no whole face in common, saying why, and leaves them as
+    /// they were; it refuses an option that isn't true or false.
+    #[test]
+    fn stitch_joins_no_solids_without_a_whole_face_in_common() {
+        for (what, b, said) in [
+            ("part of a face", block("B", [30.0, 5.0, 2.0], [30.0, 10.0, 6.0]), "meet over only a part of a face"),
+            ("an edge", block("B", [30.0, 20.0, 0.0], [30.0, 20.0, 10.0]), "no whole flat face in common"),
+            ("nothing", block("B", [40.0, 0.0, 0.0], [30.0, 20.0, 10.0]), "no whole flat face in common"),
+        ] {
+            let mut s = Session::default();
+            for (command, params) in [block_a(), b] {
+                run(&mut s, command, params);
+            }
+            let e = s.execute("surface.stitch", &json!({"bodies": ["A", "B"], "join_solids": true})).expect_err(what).to_string();
+            assert!(e.contains(said), "{what}: {e}");
+            assert_eq!(s.world_state().unwrap().bodies.len(), 2, "{what}: left as it was");
+            s.execute("surface.stitch", &json!({"bodies": ["A", "B"], "join_solids": "yes"})).expect_err("not a choice");
         }
     }
 

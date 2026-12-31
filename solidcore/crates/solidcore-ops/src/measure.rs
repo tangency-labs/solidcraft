@@ -3959,14 +3959,44 @@ impl Body {
     /// a cylinder's), an edge use in no loop, no usable tangent or binormal, or an edge interval
     /// that is not finite.
     pub fn edge_inward(&self, order: &Order, edge: usize, face: usize) -> Result<[f64; 3]> {
-        let (e, f) = (order::edge(order, edge)?, order::face(order, face)?);
-        let v = with_body("edge_inward", self, |k, b| {
-            if edge::edgeuse_of_face(b, e, Some(f))?.is_none() {
-                return Ok(Err(Error::Argument));
+        let [v] = self.edges_inward(order, &[(edge, [face])])?[..] else {
+            return Err(Error::Internal("edge_inward: no direction".into()));
+        };
+        Ok(v[0])
+    }
+
+    /// [`Body::edge_inward`] for each edge of `pairs` into each of the faces beside it, read
+    /// under one lock: one by one, each reading costs as much as the whole body is large.
+    ///
+    /// # Errors
+    /// As [`Body::edge_inward`], for the first edge and face that has no direction.
+    pub fn edges_inward<const N: usize>(
+        &self,
+        order: &Order,
+        pairs: &[(usize, [usize; N])],
+    ) -> Result<Vec<[[f64; 3]; N]>> {
+        let mut asked = Vec::with_capacity(pairs.len() * N);
+        for (edge, faces) in pairs {
+            for face in faces {
+                asked.push((order::edge(order, *edge)?, order::face(order, *face)?));
             }
-            q::edge_inward(k, b, e, f).map(Ok)
+        }
+        let read = with_body("edge_inward", self, |k, b| {
+            let mut out = Vec::with_capacity(asked.len());
+            for &(e, f) in &asked {
+                k.check_cancelled("edge_inward")?;
+                if edge::edgeuse_of_face(b, e, Some(f))?.is_none() {
+                    return Ok(Err(Error::Argument));
+                }
+                out.push(array(q::edge_inward(k, b, e, f)?));
+            }
+            Ok(Ok(out))
         })??;
-        Ok(array(v))
+        let mut read = read.into_iter();
+        Ok(pairs
+            .iter()
+            .map(|_| std::array::from_fn(|_| read.next().unwrap_or_default()))
+            .collect())
     }
 
     /// Read a single record face's surface and trims under one lock of the B-rep. The callback

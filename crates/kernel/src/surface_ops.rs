@@ -315,6 +315,18 @@ pub fn stitch_as_surface(bodies: &[&Body], tol: f64, requested: bool, one_way: b
     crate::held_kernel::reran("stitch", || adapter::surfaces::stitch_as_surface(bodies, tol, requested, one_way))
 }
 
+/// Bodies sewn as [`stitch_at_requested_tolerance`] sews them, except that two solids meeting over
+/// whole flat faces become one, without those faces ([`adapter::stitch_joining_solids`]).
+///
+/// # Errors
+/// The kernel's refusal: solids that meet over a part of a face or not at all, or bodies that
+/// cannot be sewn.
+pub fn stitch_joining_solids(bodies: &[&Body], tol: f64, stays_surface: bool, one_way: bool) -> Result<Body> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Loft);
+    checks::stitch(bodies.len())?;
+    crate::held_kernel::reran("stitch", || adapter::stitch_joining_solids(bodies, tol, stays_surface, one_way))
+}
+
 /// A planar surface's picked straight edges moved outward by `distance` ([`adapter::extend`]).
 ///
 /// # Errors

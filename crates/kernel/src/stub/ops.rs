@@ -755,6 +755,14 @@ pub fn stitch_as_surface(_bodies: &[&Body], _tol: f64, _requested: bool, _one_wa
     refused("stitch")
 }
 
+/// Bodies sewn into one, solids that meet over whole flat faces joined there.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn stitch_joining_solids(_bodies: &[&Body], _tol: f64, _stays_surface: bool, _one_way: bool) -> Result<Body> {
+    refused("stitch")
+}
+
 /// A body's faces taken apart: each picked face its own surface body, and the faces left, if
 /// any, one surface body.
 ///

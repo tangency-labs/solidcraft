@@ -45,6 +45,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use solidcore::heal::stitch::parted::{
     face_pair, joined_smoothly, parted_seams, shared_edges, JoinFirst, PartedSeam, SharedEdge,
 };
+use solidcore::heal::tolerance_defects::grow_planes_to_edges;
 use solidcore::kernel::Kernel;
 use solidcore::mass::integrator::properties::region_material;
 use solidcore::query::brep::BrepQuery;
@@ -127,6 +128,23 @@ pub fn stitch_sheets_at_requested_tolerance(body: Body, tolerance: f64) -> Resul
     stitch_with(body, how)
 }
 
+/// [`stitch_at_requested_tolerance`], or with `sheets` [`stitch_sheets_at_requested_tolerance`],
+/// for solids opened where they meet: a flat wall joined across a gap is taken on to the edge it
+/// was joined at, which its own bounds stop short of and the check of a solid refuses. The other
+/// sewings leave each face the bounds, and so the area, it came with.
+///
+/// # Errors
+/// Those of [`stitch`].
+pub fn stitch_opened_solids(body: Body, tolerance: f64, sheets: bool) -> Result<(Body, bool)> {
+    let how = How {
+        requested: true,
+        reach: true,
+        sheets,
+        ..How::construction(tolerance)
+    };
+    stitch_with(body, how)
+}
+
 /// [`stitch`] for sheets a user sees each side of. Where more than two sheets end on one seam the
 /// sewing joins two at a time, in the order they are stored; two that run on into each other
 /// there (one flat sheet cut by the seam a wall stands on) can be joined to the wall alone, and
@@ -188,6 +206,9 @@ struct How {
     cover: bool,
     /// Explicit Sew: the gap limit rather than entity uncertainty in both passes.
     requested: bool,
+    /// Take each plane of a closed result on to the edge it was joined at
+    /// ([`grow_planes_to_edges`]).
+    reach: bool,
     /// Sew seams again whose sheets run on into each other facing opposite ways
     /// ([`with_smooth_seams_joined`]).
     sheets: bool,
@@ -202,6 +223,7 @@ impl How {
             tolerance,
             cover: true,
             requested: false,
+            reach: false,
             sheets: false,
             imported: false,
         }
@@ -278,6 +300,7 @@ fn sewn(
         tolerance,
         cover,
         requested,
+        reach,
         imported,
         ..
     } = how;
@@ -314,6 +337,23 @@ fn sewn(
             return Err(e);
         }
         return Ok(Err(status(e)));
+    }
+    // Sheets left open keep the areas they came with.
+    if reach && lamina == 0 {
+        match grow_planes_to_edges(k, &mut b) {
+            // Tolerances only grow; a failed update leaves the test of the result to judge.
+            Ok(true) => {
+                let level = CheckLevel::Level2 as u8;
+                if let Err(e) = validate_and_update_tolerances(k, &mut b, false, None, level) {
+                    if e.is_cancelled() {
+                        return Err(e);
+                    }
+                }
+            }
+            Ok(false) => {}
+            Err(e) if e.is_cancelled() => return Err(e),
+            Err(e) => return Ok(Err(status(e))),
+        }
     }
     if imported {
         give_missing_trims(k, &mut b)?;

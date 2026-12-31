@@ -3,7 +3,7 @@
 
 use solidcore_ops::boolean::union_all;
 use solidcore_ops::stitch::{
-    edges_on_shared_edges, gather, open_edges, sew, stitch, stitch_sheets,
+    edges_on_shared_edges, gather, open_edges, sew, stitch, stitch_opened_solids, stitch_sheets,
 };
 use solidcore_ops::sweep::{extrude, planar_faces, Curve, DraftCorner};
 use solidcore_ops::{make_box, session, Body, Error};
@@ -707,6 +707,50 @@ fn two_solids_keep_their_spaces_when_the_floors_are_joined_again() {
     assert!((made.volume(1e-6).unwrap() - 16_000.0).abs() < 1e-6);
     let check = made.check(solidcore_ops::check::CheckLevel::All).unwrap();
     assert!(check.is_valid(), "{check}");
+}
+
+/// The box between `low` and `high` without its face at x = `off`: an open box of five faces.
+fn open_box(low: [f64; 3], high: [f64; 3], off: f64) -> Body {
+    let size = [high[0] - low[0], high[1] - low[1], high[2] - low[2]];
+    let solid = make_box(low, size).unwrap();
+    let (record, order) = solid.to_record().unwrap();
+    let at_x = |v: u32| record.vertices.get(v as usize).unwrap().point[0];
+    let on: Vec<u32> = record
+        .edges
+        .iter()
+        .filter(|e| e.vertices.iter().all(|&v| (at_x(v) - off).abs() < 1e-9))
+        .flat_map(|e| e.uses.iter().map(|u| u.face))
+        .collect();
+    let lid = on
+        .iter()
+        .find(|f| on.iter().filter(|g| g == f).count() == 4)
+        .unwrap();
+    solidcore_ops::trim::remove_faces(&solid, &order, &[*lid as usize]).unwrap()
+}
+
+/// Two boxes of side 10, open towards each other, 0.001 apart: sewn within 0.002, the four walls
+/// of one end at the other's rim, past where their own planes were bounded. The result is one
+/// valid closed solid, whose volume lies between the two boxes' and that with the gap filled.
+#[test]
+fn two_open_boxes_a_small_gap_apart_sew_into_one_valid_solid() {
+    all_fixes();
+    let gap = 1e-3;
+    let a = open_box([-10.0, 0.0, 0.0], [0.0, 10.0, 10.0], 0.0);
+    let b = open_box([gap, 0.0, 0.0], [10.0 + gap, 10.0, 10.0], gap);
+    for pair in [[&a, &b], [&b, &a]] {
+        let sewn = |tol| stitch_opened_solids(gather(&pair).unwrap(), tol, false).unwrap();
+        let (body, closed) = sewn(2.0 * gap);
+        assert!(closed);
+        assert_eq!(body.counts().unwrap(), [10, 20, 12]);
+        let volume = body.volume(1e-6).unwrap();
+        assert!(
+            (2000.0 - 1e-6..=2000.0 + 100.0 * gap + 1e-6).contains(&volume),
+            "{volume}"
+        );
+        let check = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "{check}");
+        assert!(!sewn(gap / 2.0).1);
+    }
 }
 
 /// The six outward faces of the box between `low` and `high`, as separate sheets.

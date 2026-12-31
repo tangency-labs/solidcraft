@@ -6137,8 +6137,9 @@ fn stitch_dialog_keeps_a_surface_and_takes_open_edges_as_intended() {
     d.inputs[0].items = sheets;
     let (_, p) = apply_commands(&app, &d).unwrap().remove(0);
     assert_eq!((&p["allow_open"], &p["stays_surface"], p.get("tolerance")), (&json!(false), &json!(false), None), "{p}");
-    if let Kind::Surface(Surf::Stitch { allow_open, stays_surface, .. }) = &mut d.kind {
-        (*allow_open, *stays_surface) = (true, true);
+    assert_eq!(p["join_solids"], json!(false), "{p}");
+    if let Kind::Surface(Surf::Stitch { allow_open, stays_surface, join_solids, .. }) = &mut d.kind {
+        (*allow_open, *stays_surface, *join_solids) = (true, true, true);
     }
     let (id, p) = apply_commands(&app, &d).unwrap().remove(0);
     app.session.execute(&id, &p).unwrap();
@@ -6148,13 +6149,16 @@ fn stitch_dialog_keeps_a_surface_and_takes_open_edges_as_intended() {
     let (command, params) = apply_commands(&app, &back).unwrap().remove(0);
     app.session.execute(&command, &params).unwrap();
     assert_eq!(app.session.doc.feature(saved.id).unwrap().kind, saved.kind, "OK without a change");
-    if let Kind::Surface(Surf::Stitch { allow_open, stays_surface, .. }) = &mut back.kind {
-        assert!(*allow_open && *stays_surface, "both are shown on");
-        (*allow_open, *stays_surface) = (false, false);
+    if let Kind::Surface(Surf::Stitch { allow_open, stays_surface, join_solids, .. }) = &mut back.kind {
+        assert!(*allow_open && *stays_surface && *join_solids, "all are shown on");
+        (*allow_open, *stays_surface, *join_solids) = (false, false, false);
     }
     let (command, params) = apply_commands(&app, &back).unwrap().remove(0);
     app.session.execute(&command, &params).unwrap();
-    assert!(matches!(app.session.doc.feature(saved.id).unwrap().kind, FeatureKind::Stitch { allow_open: false, stays_surface: false, .. }));
+    assert!(matches!(
+        app.session.doc.feature(saved.id).unwrap().kind,
+        FeatureKind::Stitch { allow_open: false, stays_surface: false, join_solids: false, .. }
+    ));
     assert!(!app.session.model.state().bodies.last().unwrap().body.is_surface(), "the closed result is a solid again");
     let again = crate::dialogs::for_feature(&app, saved.id, None).unwrap();
     assert!(matches!(again.kind, Kind::Surface(Surf::Stitch { allow_open: false, stays_surface: false, .. })));

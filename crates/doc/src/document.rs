@@ -4388,6 +4388,10 @@ pub enum FeatureKind {
         /// so that what a later feature picked on them is still there.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         faces_one_way: bool,
+        /// Solids that meet over whole flat faces, as the two halves of a cut body do, become one
+        /// solid without those faces. Unset (and in designs saved before it), each keeps its faces.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        join_solids: bool,
     },
     /// Surface bodies thickened into solids along their normals (by half each way when
     /// `symmetric`).

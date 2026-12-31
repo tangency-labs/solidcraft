@@ -275,6 +275,7 @@ const ANSWERING: &[&str] = &[
     "stitch_sheets",
     "stitch_at_requested_tolerance",
     "stitch_sheets_at_requested_tolerance",
+    "stitch_opened_solids",
     "stitch_uncovered",
     "stitch_imported",
     "sheet_from_net",
@@ -513,6 +514,7 @@ fn every_entry_point_answers() {
     says("stitch_sheets", sheet.stitch_sheets(0.1));
     says("stitch_at_requested_tolerance", sheet.stitch_at_requested_tolerance(0.1));
     says("stitch_sheets_at_requested_tolerance", sheet.stitch_sheets_at_requested_tolerance(0.1));
+    says("stitch_opened_solids", sheet.stitch_opened_solids(0.1, true));
     says("stitch_uncovered", sheet.stitch_uncovered(0.1));
     says("stitch_imported", sheet.stitch_imported(0.1));
     says("sheet_from_net", Brep::sheet_from_net([1, 1], None, &[vec![[0.0; 3], [1.0, 0.0, 0.0]], vec![[0.0, 1.0, 0.0], [1.0, 1.0, 0.0]]], None));

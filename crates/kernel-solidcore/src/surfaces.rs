@@ -2283,7 +2283,7 @@ pub(crate) fn stitch_as_read(bodies: &[&Body], tol: f64) -> Result<(Body, Option
 
 /// Which of the kernel's sewings a stitch runs.
 #[derive(Clone, Copy)]
-enum Sew {
+pub(crate) enum Sew {
     /// Pieces an operation made, joined in their order.
     Construction,
     /// [`Sew::Construction`] with the body's tolerance left as the stitch gives it.
@@ -2295,6 +2295,9 @@ enum Sew {
     /// The Sew command's, for sheets a user sees each side of
     /// ([`stitch_sheets_at_requested_tolerance`]).
     RequestedSheets,
+    /// Solids opened where they meet ([`crate::stitch_joining_solids`]), within a distance the
+    /// caller always gives; `sheets` as [`Sew::RequestedSheets`].
+    OpenedSolids { sheets: bool },
     /// [`Sew::Construction`] for the faces a file's import read ([`stitch_as_read`]), which judges the
     /// check itself.
     Imported,
@@ -2385,7 +2388,7 @@ fn joined_for_stitch(bodies: &[&Body], tol: f64) -> Result<(Canonical, Offsets, 
     Ok((c, offsets, tol))
 }
 
-fn stitch_using(bodies: &[&Body], tol: f64, sew: Sew, stays_surface: bool, rank: Option<&[usize]>) -> Result<Body> {
+pub(crate) fn stitch_using(bodies: &[&Body], tol: f64, sew: Sew, stays_surface: bool, rank: Option<&[usize]>) -> Result<Body> {
     stitch_judged(bodies, tol, sew, stays_surface, rank).map(|(body, _)| body)
 }
 
@@ -2398,7 +2401,7 @@ fn stitch_judged(
     stays_surface: bool,
     rank: Option<&[usize]>,
 ) -> Result<(Body, Option<solidcraft_smlib::CheckReport>)> {
-    let command = matches!(sew, Sew::Requested | Sew::RequestedSheets);
+    let command = matches!(sew, Sew::Requested | Sew::RequestedSheets | Sew::OpenedSolids { .. });
     // Only a limit someone gave is a hard one (#38961).
     let given = tol.is_finite() && tol > 0.0;
     let sew = match sew {
@@ -6404,6 +6407,7 @@ mod imp {
             Sew::Sheets => tagged.stitch_sheets(tol),
             Sew::Requested => tagged.stitch_at_requested_tolerance(tol),
             Sew::RequestedSheets => tagged.stitch_sheets_at_requested_tolerance(tol),
+            Sew::OpenedSolids { sheets } => tagged.stitch_opened_solids(tol, sheets),
             Sew::Imported => tagged.stitch_imported(tol),
         }
         .map_err(sm("stitch"))?;

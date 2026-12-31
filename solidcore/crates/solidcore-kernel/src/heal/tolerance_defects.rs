@@ -1404,8 +1404,16 @@ pub(super) fn grow_plane_domain_for_trim(b: &mut Brep, f: FaceId, trim: &Curve) 
     if trim_box.is_contained_by(&cur, 0.0) {
         return Ok(());
     }
-    let grown = cur.union(&trim_box);
-    face2::set_uv_domain(b, f, &grown)?;
+    set_plane_domain(b, f, &cur, &cur.union(&trim_box))
+}
+
+/// Sets the `uv_domain` of plane face `f`, now `cur`, to `grown` where that is larger, and the
+/// plane's own domain to hold it.
+fn set_plane_domain(b: &mut Brep, f: FaceId, cur: &Extent2d, grown: &Extent2d) -> Result<()> {
+    if grown.is_contained_by(cur, 0.0) {
+        return Ok(());
+    }
+    face2::set_uv_domain(b, f, grown)?;
     if let Some(surface) = b.face_mut(f)?.surface.as_mut() {
         if let SurfaceKind::Plane(plane) = surface.kind_mut() {
             let basis = plane.natural_uv_domain();
@@ -1415,6 +1423,87 @@ pub(super) fn grow_plane_domain_for_trim(b: &mut Brep, f: FaceId, trim: &Curve) 
         }
     }
     Ok(())
+}
+
+/// How far past a face's `uv_domain` the pointer check lets a trim's point lie (its tests 70-72).
+const PAST_DOMAIN: f64 = 0.0001;
+
+/// The equal steps of an edge's interval [`grow_planes_to_edges`] reads its curve at the ends of:
+/// even, so that the middle, which the pointer check reads, is one of them.
+const DOMAIN_STEPS: u32 = 8;
+
+/// Grows the `uv_domain` of each plane face that an edge of it runs out of, to hold that edge
+/// (the plane's origin, axes and UV scale stay).
+///
+/// Gluing two edges a gap apart leaves both faces on one of the two curves, so a face whose own
+/// edge was the other one is now bounded up to that gap past its old edge, where its domain
+/// ended. An edge that leaves the domain by no more than its own tolerance, and by no more than
+/// [`PAST_DOMAIN`] in UV, changes nothing: the check finds both on the face.
+///
+/// The gaps kept on a grown face's edges and vertices were measured to its old domain, so they
+/// are forgotten. Whether any face grew.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id, and those of the evaluations.
+pub fn grow_planes_to_edges(k: &Kernel, b: &mut Brep) -> Result<bool> {
+    let mut maps = BTreeMap::new();
+    let mut grew = BTreeSet::new();
+    for eu in crate::topology::brep::p2::edgeuses(b, None)? {
+        let (Some(f), Some(e)) = (eu1::face(b, eu)?, b.edgeuse(eu)?.edge) else {
+            continue;
+        };
+        let map = if let Some(map) = maps.get(&f) {
+            *map
+        } else {
+            let face = b.face(f)?;
+            let map = match face.surface.as_ref() {
+                Some(surface) => plane_map(k, surface, &face.uv_domain)?,
+                None => None,
+            };
+            *maps.entry(f).or_insert(map)
+        };
+        let (Some((o, su, sv, corner)), Some(curve)) = (map, edge::curve(b, e)?) else {
+            continue;
+        };
+        let (uu, uv, vv) = (su.dot(su), su.dot(sv), sv.dot(sv));
+        let det = uu * vv - uv * uv;
+        if !positive(det) {
+            continue;
+        }
+        let ivl = edge::interval(b, e)?;
+        let tol = edge::tolerance(b, e)?;
+        let cur = b.face(f)?.uv_domain;
+        let mut grown = cur;
+        for step in 0..=DOMAIN_STEPS {
+            let t = ivl.evaluate(f64::from(step) / f64::from(DOMAIN_STEPS));
+            let d = curve.evaluate_point(k, t)? - o;
+            let (du, dv) = (d.dot(su), d.dot(sv));
+            let at = Point2::new(
+                corner.x + (du * vv - dv * uv) / det,
+                corner.y + (dv * uu - du * uv) / det,
+            );
+            let inside = cur.clamp_point(at);
+            let past = su * (at.x - inside.x) + sv * (at.y - inside.y);
+            if !cur.contains_point(at, PAST_DOMAIN) || past.dot(past) > tol * tol {
+                grown.add_point(at);
+            }
+        }
+        if !grown.is_contained_by(&cur, 0.0) {
+            set_plane_domain(b, f, &cur, &grown)?;
+            grew.insert(f);
+        }
+    }
+    let grew: Vec<FaceId> = grew.into_iter().collect();
+    for e in face_incident_edges(b, &grew)? {
+        for eu in edge::edgeuses(b, e, None, None)? {
+            b.edgeuse_mut(eu)?.max_edge_face_gap.reset();
+        }
+        for v in edge::vertices(b, e, None)?.into_iter().flatten() {
+            reset_vertex_gap_caches(b, v)?;
+        }
+    }
+    Ok(!grew.is_empty())
 }
 
 /// Makes the trims of edge `e`'s uses again from its curve, after its old ones are deleted:

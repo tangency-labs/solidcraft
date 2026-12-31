@@ -6543,6 +6543,17 @@ impl Body {
         body.edge_inward(order, edge, face).map_err(|e| ops_failure("direction into a face", e))
     }
 
+    /// [`Body::edge_inward`] for each edge into both faces beside it, asked of the kernel in one
+    /// go: asked one by one, each answer costs as much as the whole body is large.
+    ///
+    /// # Errors
+    /// As [`Body::edge_inward`], for the first edge and face that has no direction.
+    pub(crate) fn edges_inward(&self, pairs: &[(usize, [usize; 2])]) -> Result<Vec<[[f64; 3]; 2]>> {
+        let form = self.exact_form("direction into a face")?;
+        let (body, order) = &*form;
+        body.edges_inward(order, pairs).map_err(|e| ops_failure("direction into a face", e))
+    }
+
     /// The largest normal angle and curvature jump along each seam between two faces, at
     /// `stations` even steps of its curve's parameter, its ends included, as solidcore measures
     /// them ([`solidcore_ops::Body::continuity_report`] on every such edge, between the faces'

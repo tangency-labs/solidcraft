@@ -133,6 +133,11 @@ pub struct StitchParams {
     /// as features saved before it keep.
     #[serde(default)]
     pub faces_one_way: Option<bool>,
+    /// Solids that meet over whole flat faces, as the two halves of a cut body do, become one solid
+    /// without those faces. Refused where they meet over a part of a face or not at all: use
+    /// solid.combine there. Default: false, solids that touch keep their faces.
+    #[serde(default)]
+    pub join_solids: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
