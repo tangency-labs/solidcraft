@@ -15,7 +15,7 @@ use super::{
     solids_and_shells, stops_the_work, without_run_out_marks, Along, InTurn, RimChamfers,
     RunOutMade, RUN_OUT_MADE_ID,
 };
-use crate::body::{make_box, Body, Contract, FinishJudge};
+use crate::body::{make_box, Body, Contract, Expect, FinishJudge};
 use crate::boolean::boolean;
 use crate::session::with_body;
 use crate::sweep::{revolve, Curve};
@@ -235,22 +235,57 @@ pub(super) fn chamfer_round_the_rim(
     if room == Room::Folds || asked == RimChamfers::Never {
         return Ok(folds.map_or(RimChamfer::Left, RimChamfer::Refused));
     }
-    let taken = match (taken(&rim, on), folds) {
-        (Ok(Some(taken)), _) => taken,
-        (Err(e), folds) if folds.is_none() || stops_the_work(&e) => return Err(e),
-        (Ok(None) | Err(_), Some(folds)) => return Ok(RimChamfer::Refused(folds)),
-        (Ok(None) | Err(_), None) => return Ok(RimChamfer::Left),
+    let taken = match or_refused(taken(&rim, on), folds.as_ref())? {
+        RimChamfer::Made(Some(taken)) => taken,
+        RimChamfer::Made(None) => return Ok(folds.map_or(RimChamfer::Left, RimChamfer::Refused)),
+        RimChamfer::Left => return Ok(RimChamfer::Left),
+        RimChamfer::Refused(e) => return Ok(RimChamfer::Refused(e)),
     };
-    match boolean(snapshot.copy()?, taken.copy()?, BooleanOp::Intersect)? {
-        Some(within) if solids_and_shells(&within)?.0 == 1 => {}
-        _ => return Ok(RimChamfer::Left),
+    let cut = less(snapshot, &rim, taken, (expect, contract, turned_over));
+    let (out, made) = match or_refused(cut, folds.as_ref())? {
+        RimChamfer::Made(Some(made)) => made,
+        RimChamfer::Made(None) | RimChamfer::Left => return Ok(RimChamfer::Left),
+        RimChamfer::Refused(e) => return Ok(RimChamfer::Refused(e)),
+    };
+    if !body.take_from_unchanged(&out, seen) {
+        return Err(Error::ChangedMeanwhile);
     }
-    let whole = solids_and_shells(&snapshot)?;
-    let Some(out) = boolean(snapshot, taken, BooleanOp::Subtract)? else {
-        return Ok(RimChamfer::Left);
+    Ok(RimChamfer::Made(made))
+}
+
+/// `step` of a chamfer round a rim, refused with `folds` where it fails and the chamfer is so near
+/// to folding that this is its refusal: left an error, another size would stand in for it. A stop is
+/// an error all the same.
+fn or_refused<T>(step: Result<T>, folds: Option<&Error>) -> Result<RimChamfer<T>> {
+    match (step, folds) {
+        (Ok(made), _) => Ok(RimChamfer::Made(made)),
+        (Err(e), Some(folds)) if !stops_the_work(&e) => Ok(RimChamfer::Refused(folds.clone())),
+        (Err(e), _) => Err(e),
+    }
+}
+
+/// `part` less `taken`, what the chamfer of the whole of `rim` takes off its ring, and the faces
+/// made by index in its native face list. `None` where that is not the chamfer asked for
+/// ([`chamfer_round_the_rim`]). `turned_over` is [`RimRound::turned_over`] of `part`.
+///
+/// # Errors
+/// The kernel's errors from the booleans and the reads; the contract's refusals.
+fn less(
+    part: Body,
+    rim: &RimRound,
+    taken: Body,
+    (expect, contract, turned_over): (Expect, Contract, usize),
+) -> Result<Option<(Body, Vec<usize>)>> {
+    match boolean(part.copy()?, taken.copy()?, BooleanOp::Intersect)? {
+        Some(within) if solids_and_shells(&within)?.0 == 1 => {}
+        _ => return Ok(None),
+    }
+    let whole = solids_and_shells(&part)?;
+    let Some(out) = boolean(part, taken, BooleanOp::Subtract)? else {
+        return Ok(None);
     };
     if solids_and_shells(&out)? != whole {
-        return Ok(RimChamfer::Left);
+        return Ok(None);
     }
     let made = with_body("rim_round", &out, |k, b| {
         if rim.turned_over(k, b)? != turned_over {
@@ -267,13 +302,7 @@ pub(super) fn chamfer_round_the_rim(
         without_run_out_marks(b)?;
         Ok(Ok::<_, Error>(Some(made)))
     })??;
-    let Some(made) = made.filter(|made| !made.is_empty()) else {
-        return Ok(RimChamfer::Left);
-    };
-    if !body.take_from_unchanged(&out, seen) {
-        return Err(Error::ChangedMeanwhile);
-    }
-    Ok(RimChamfer::Made(made))
+    Ok(made.filter(|made| !made.is_empty()).map(|made| (out, made)))
 }
 
 #[cfg(test)]
@@ -426,6 +455,28 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(matches!(round_it(&high, &picked, 0.83), RimChamfer::Left));
+    }
+
+    /// Whatever step of a chamfer nearly folding fails, it is refused as that, so that no other
+    /// size stands in for it; a stop, or a chamfer with room, keeps its error.
+    #[test]
+    fn a_failed_step_of_a_chamfer_nearly_folding_is_its_refusal() {
+        let folds = Error::NoRoom;
+        let step = |e: Error| -> Result<()> { Err(e) };
+        let near = or_refused(step(Error::NotSolid), Some(&folds));
+        assert!(matches!(near, Ok(RimChamfer::Refused(Error::NoRoom))));
+        assert!(matches!(
+            or_refused(step(Error::NotSolid), None),
+            Err(Error::NotSolid)
+        ));
+        for stop in [Error::Cancelled, Error::ChangedMeanwhile] {
+            let made = or_refused(step(stop.clone()), Some(&folds));
+            assert!(matches!(made, Err(e) if e == stop));
+        }
+        assert!(matches!(
+            or_refused(Ok(()), Some(&folds)),
+            Ok(RimChamfer::Made(()))
+        ));
     }
 
     /// `body`'s rim is not chamfered as a whole one.
