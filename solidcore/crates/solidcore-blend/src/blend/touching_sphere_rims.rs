@@ -22,7 +22,7 @@ use crate::kernel::Kernel;
 use crate::math::{det, Point3, Vec3};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::brep::evaluate_surface_normal;
-use crate::query::face::p1::point_within_face_outline;
+use crate::query::face::p1::calculate_bounding_box;
 use crate::surface::implicit::{AnalyticSupport, Implicit};
 use crate::surface::surface::SurfaceKind;
 use crate::topology::face::p2::{outer_faceuse, surface};
@@ -180,67 +180,173 @@ fn point_within_bounds(
     true
 }
 
-/// Whether `face` stays inside `sphere` and every plane half-space in `planes` within `tol`,
-/// checking both its boundary edges (quarter/mid points) and interior UV samples verified to lie
-/// on `face`.
+/// Certified full-surface containment of a torus inside `sphere` and every plane half-space in
+/// `planes` within `tol`: the exact maximum distance from `sphere.center` and maximum projection
+/// along each plane normal over the entire torus surface.
+fn torus_within_bounds(
+    centre: Point3,
+    axis: Vec3,
+    major: f64,
+    minor: f64,
+    sphere: ConvexSphere,
+    planes: &[PlaneData],
+    tol: f64,
+) -> bool {
+    let Ok(axis) = axis.unitize() else {
+        return false;
+    };
+    if !(major.is_finite() && minor.is_finite() && major >= 0.0 && minor >= 0.0) {
+        return false;
+    }
+    let d = centre - sphere.center;
+    let axial = d.dot(axis);
+    let radial = (d - axis * axial).length();
+    let max_r = det::hypot(axial, radial + major) + minor;
+    if !max_r.is_finite() || max_r > sphere.radius + tol {
+        return false;
+    }
+    for pl in planes {
+        let an = pl.normal.dot(axis);
+        let sin_n = (1.0 - an * an).max(0.0).sqrt();
+        let max_h = d.dot(pl.normal) + major * sin_n + minor;
+        if !max_h.is_finite() || max_h > pl.height + tol {
+            return false;
+        }
+    }
+    true
+}
+
+/// Certified convex-hull containment of a positive-weight NURBS surface inside `sphere` and every
+/// plane half-space in `planes` within `tol`.
+fn bspline_within_bounds(
+    bs: &crate::nurbs::b_spline_surface::BSplineSurface,
+    sphere: ConvexSphere,
+    planes: &[PlaneData],
+    tol: f64,
+) -> bool {
+    if !(tol.is_finite() && tol >= 0.0) {
+        return false;
+    }
+    let Ok(net) = bs.control_point_net() else {
+        return false;
+    };
+    if net.points.is_empty() {
+        return false;
+    }
+    if !net.weights.iter().all(|&w| w.is_finite() && w > 0.0) {
+        return false;
+    }
+    for &cp in &net.points {
+        if !point_within_bounds(cp, sphere, planes, tol) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `face` is provably contained inside `sphere` and every plane half-space in `planes`
+/// within `tol`, using certified full-face enclosures (never sampling):
+/// - `Sphere`, `Torus`, and `Cone`/`Cylinder` (axial frustum from the face's bounding box):
+///   exact closed-form bounds over the surface.
+/// - `BSpline` / certified `ProceduralBlend`: positive-weight NURBS convex-hull property.
+/// - Any other surface kind: fails closed (`Ok(false)`) so uncertified curved faces are never
+///   clipped.
 fn face_within_bounds(
     k: &Kernel,
-    b: &mut Brep,
+    b: &Brep,
     face: FaceId,
     sphere: ConvexSphere,
     planes: &[PlaneData],
     tol: f64,
 ) -> Result<bool> {
-    // 1. Check edge midpoints and quarter points (guaranteed on the face boundary).
-    for e in face4::edges(b, face, None, false, None)? {
-        if let Some(c) = edge::curve(b, e)? {
-            let ivl = edge::interval(b, e)?;
-            let (t0, t1) = (ivl.min(), ivl.max());
-            for frac in [0.25_f64, 0.5, 0.75] {
-                let t = t0 + (t1 - t0) * frac;
-                if let Ok(p) = c.evaluate_point(k, t) {
-                    if !point_within_bounds(p, sphere, planes, tol) {
+    let Some(s) = surface(b, face)? else {
+        return Ok(false);
+    };
+    if let Some(imp) = AnalyticSupport::of(s).map(|a| a.implicit()) {
+        match imp {
+            Implicit::Plane { .. } => {
+                // Planar faces are enclosed by the convex hull of their vertices (checked in Step 7).
+                return Ok(true);
+            }
+            Implicit::Sphere { centre, radius } => {
+                let d = centre - sphere.center;
+                if !(radius.is_finite()
+                    && radius >= 0.0
+                    && d.length().is_finite()
+                    && d.length() + radius <= sphere.radius + tol)
+                {
+                    return Ok(false);
+                }
+                for pl in planes {
+                    if d.dot(pl.normal) + radius > pl.height + tol {
                         return Ok(false);
                     }
                 }
+                return Ok(true);
+            }
+            Implicit::Torus {
+                centre,
+                axis,
+                major,
+                minor,
+            } => {
+                return Ok(torus_within_bounds(
+                    centre, axis, major, minor, sphere, planes, tol,
+                ));
+            }
+            Implicit::Cone {
+                origin,
+                axis,
+                radius,
+                tan_angle,
+            } => {
+                let Ok(axis) = axis.unitize() else {
+                    return Ok(false);
+                };
+                if !(radius.is_finite() && tan_angle.is_finite()) {
+                    return Ok(false);
+                }
+                let bbox = calculate_bounding_box(k, b, face, false)?;
+                let (lo, hi) = (bbox.min, bbox.max);
+                let mut z_min = f64::INFINITY;
+                let mut z_max = f64::NEG_INFINITY;
+                for x in [lo.x, hi.x] {
+                    for y in [lo.y, hi.y] {
+                        for z in [lo.z, hi.z] {
+                            let h = (Point3::new(x, y, z) - origin).dot(axis);
+                            z_min = z_min.min(h);
+                            z_max = z_max.max(h);
+                        }
+                    }
+                }
+                if !(z_min.is_finite() && z_max.is_finite()) {
+                    return Ok(false);
+                }
+                for z in [z_min, z_max] {
+                    let r_z = (radius + tan_angle * z).abs();
+                    let c_z = origin + axis * z;
+                    if !torus_within_bounds(c_z, axis, r_z, 0.0, sphere, planes, tol) {
+                        return Ok(false);
+                    }
+                }
+                return Ok(true);
             }
         }
     }
-    // 2. Sample a 7x7 interior grid over the surface's natural UV domain; only invoke
-    //    `point_within_face_outline` (on a rollback copy) when a sample actually violates bounds.
-    let Some(s) = surface(b, face)? else {
-        return Ok(true);
-    };
-    let dom = s.natural_uv_domain_with_nurb(k)?;
-    let mut outside_candidates = Vec::new();
-    for iu in 0..7_u32 {
-        let u = (2.0 * f64::from(iu) + 1.0) / 14.0;
-        for iv in 0..7_u32 {
-            let v = (2.0 * f64::from(iv) + 1.0) / 14.0;
-            let uv = dom.evaluate(u, v);
-            if let Ok(p) = s.evaluate_point(k, uv) {
-                if !point_within_bounds(p, sphere, planes, tol) {
-                    outside_candidates.push(p);
-                }
+    match s.kind() {
+        SurfaceKind::BSpline(bs) => Ok(bspline_within_bounds(bs, sphere, planes, tol)),
+        SurfaceKind::ProceduralBlend(pb) => {
+            if pb.is_uncertified() {
+                return Ok(false);
             }
+            let bound = pb.bound();
+            if !(bound.is_finite() && bound >= 0.0 && bound < tol) {
+                return Ok(false);
+            }
+            Ok(bspline_within_bounds(pb.net(), sphere, planes, tol - bound))
         }
+        _ => Ok(false),
     }
-    if outside_candidates.is_empty() {
-        return Ok(true);
-    }
-    let tol_check = tol.max(b.tolerance() * 10.0);
-    let any_on_face = b.with_rollback_untouched(
-        |copy| {
-            for &p in &outside_candidates {
-                if point_within_face_outline(k, copy, face, p, tol_check)?.is_some() {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
-        },
-        |_| false,
-    )?;
-    Ok(!any_on_face)
 }
 
 /// Whether the line `(origin, axis)` passes through `point` within `tol`.
@@ -275,12 +381,12 @@ fn borders_sphere(
     Ok(false)
 }
 
-/// Whether `face` is a round face (torus / surface of revolution / procedural blend, NEVER a
-/// cone/chamfer or protruding bead) belonging to an earlier round of `sphere` and lying wholly
-/// within `sphere`.
+/// Whether `face` is a certified earlier round face (analytic torus, revolved circular arc, or
+/// rolling-ball procedural blend between `sphere` and a plane) belonging to `sphere` and provably
+/// contained within `sphere`.
 fn is_earlier_sphere_round(
     k: &Kernel,
-    b: &mut Brep,
+    b: &Brep,
     face: FaceId,
     sphere: ConvexSphere,
     tol: f64,
@@ -288,45 +394,61 @@ fn is_earlier_sphere_round(
     let Some(s) = surface(b, face)? else {
         return Ok(false);
     };
-    let kind_ok = match s.kind() {
-        SurfaceKind::SurfOfRevolution(sr) => {
-            line_passes_through(
-                sr.position.origin(),
-                sr.position.z_axis(),
-                sphere.center,
-                tol,
-            ) && !matches!(
-                AnalyticSupport::of(s).map(|a| a.implicit()),
-                Some(Implicit::Plane { .. } | Implicit::Sphere { .. } | Implicit::Cone { .. })
-            )
-        }
-        SurfaceKind::Torus(_) => {
-            let Some(Implicit::Torus {
-                centre,
-                axis,
-                major,
-                minor,
-            }) = AnalyticSupport::of(s).map(|a| a.implicit())
-            else {
-                return Ok(false);
-            };
-            if !line_passes_through(centre, axis, sphere.center, tol) {
-                return Ok(false);
-            }
-            let axial = (centre - sphere.center).dot(axis);
-            let max_radius = det::hypot(axial, major) + minor;
-            if !max_radius.is_finite() || max_radius > sphere.radius + tol {
-                return Ok(false);
-            }
-            true
-        }
-        SurfaceKind::ProceduralBlend(_) => true,
-        _ => false,
-    };
-    if !kind_ok || !borders_sphere(k, b, face, sphere, tol)? {
+    if !borders_sphere(k, b, face, sphere, tol)? {
         return Ok(false);
     }
-    face_within_bounds(k, b, face, sphere, &[], tol)
+    if let Some(Implicit::Torus {
+        centre,
+        axis,
+        major,
+        minor,
+    }) = AnalyticSupport::of(s).map(|a| a.implicit())
+    {
+        return Ok(line_passes_through(centre, axis, sphere.center, tol)
+            && torus_within_bounds(centre, axis, major, minor, sphere, &[], tol));
+    }
+    if let SurfaceKind::ProceduralBlend(pb) = s.kind() {
+        let def = pb.definition();
+        if pb.order() < 1 || def.chamfer.is_some() {
+            return Ok(false);
+        }
+        // A rolling-ball round between `sphere` and a plane lies wholly inside `sphere`.
+        let mut has_sphere = false;
+        let mut has_plane = false;
+        for sup in &def.supports {
+            match AnalyticSupport::of(sup).map(|a| a.implicit()) {
+                Some(Implicit::Sphere { centre, radius })
+                    if (centre - sphere.center).length() <= tol
+                        && (radius - sphere.radius).abs() <= tol =>
+                {
+                    has_sphere = true;
+                }
+                Some(Implicit::Plane { .. }) => {
+                    has_plane = true;
+                }
+                _ => {}
+            }
+        }
+        if has_sphere
+            && has_plane
+            && pb.order() == 1
+            && def.law.is_none()
+            && def.offsets[0].is_finite()
+            && def.offsets[0] > 0.0
+            && (def.offsets[0] - def.offsets[1]).abs() <= tol
+        {
+            return Ok(true);
+        }
+        if !pb.is_uncertified() && pb.bound().is_finite() && pb.bound() >= 0.0 && pb.bound() < tol {
+            return Ok(bspline_within_bounds(
+                pb.net(),
+                sphere,
+                &[],
+                tol - pb.bound(),
+            ));
+        }
+    }
+    Ok(false)
 }
 
 /// Maximum of `other.normal · (p - O)` over the circle of `plane` on `sphere`, and over the
@@ -538,6 +660,7 @@ pub fn plan(
     let mut groups: Vec<PickedGroup> = Vec::new();
     let mut deferred: Vec<(usize, EdgeId, FaceId, FaceId)> = Vec::new();
 
+    let body_tol = b.tolerance();
     for (idx, &e) in picked.iter().enumerate() {
         k.check_cancelled(OP)?;
         let Some(r) = size_of(idx) else {
@@ -581,7 +704,7 @@ pub fn plan(
         }
         if let Some(g) = groups
             .iter_mut()
-            .find(|g| same_plane(g.plane, pd, sp.radius, geom_tol))
+            .find(|g| same_plane(g.plane, pd, sp.radius, body_tol))
         {
             if (g.radius - r).abs() > geom_tol {
                 return Ok(None);
@@ -626,7 +749,7 @@ pub fn plan(
         };
         let Some(g) = groups
             .iter()
-            .find(|g| same_plane(g.plane, pd, sphere.radius, geom_tol))
+            .find(|g| same_plane(g.plane, pd, sphere.radius, body_tol))
         else {
             return Ok(None);
         };
@@ -678,7 +801,7 @@ pub fn plan(
     // Collect any additional coplanar faces for each picked group.
     for g in &mut groups {
         for (&f, &pd) in &plane_faces_map {
-            if same_plane(g.plane, pd, sphere.radius, geom_tol) {
+            if same_plane(g.plane, pd, sphere.radius, body_tol) {
                 g.plane_faces.insert(f);
             }
         }
@@ -734,7 +857,7 @@ pub fn plan(
         }
         if let Some((_, list)) = sphere_planes
             .iter_mut()
-            .find(|(existing, _)| same_plane(*existing, pd, sphere.radius, geom_tol))
+            .find(|(existing, _)| same_plane(*existing, pd, sphere.radius, body_tol))
         {
             list.push(f);
         } else {
@@ -806,7 +929,7 @@ pub fn plan(
 
         // Check against all other planes on `sphere`.
         for (other_pd, other_faces) in &sphere_planes {
-            if same_plane(g.plane, *other_pd, sphere.radius, geom_tol) {
+            if same_plane(g.plane, *other_pd, sphere.radius, body_tol) {
                 continue;
             }
             let Some((circle_max, rail_max)) =
@@ -852,7 +975,8 @@ pub fn plan(
     }
     let picked_planes: Vec<PlaneData> = groups.iter().map(|g| g.plane).collect();
     for &f in &all_faces {
-        if sphere_faces.contains(&f) || plane_faces_map.contains_key(&f) {
+        if sphere_faces.contains(&f) || plane_faces_map.contains_key(&f) || round_faces.contains(&f)
+        {
             continue;
         }
         if !face_within_bounds(k, b, f, sphere, &picked_planes, touch_tol)? {
@@ -866,7 +990,7 @@ pub fn plan(
     for g in &groups {
         let avoid: Vec<Vec3> = sphere_planes
             .iter()
-            .filter(|(pd, _)| !same_plane(*pd, g.plane, sphere.radius, geom_tol))
+            .filter(|(pd, _)| !same_plane(*pd, g.plane, sphere.radius, body_tol))
             .map(|(pd, _)| pd.normal)
             .collect();
         let Some(rim) = build_rim(sphere, g.plane, g.radius, &avoid, geom_tol) else {
@@ -884,4 +1008,83 @@ pub fn plan(
         rims,
         protected_faces,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_plane_distinguishes_planes_between_body_tol_and_ten_times_body_tol() {
+        let radius = 10.0 * std::f64::consts::SQRT_2;
+        let body_tol = 1e-6;
+        let a = PlaneData {
+            normal: Vec3::new(0.0, 1.0, 0.0),
+            height: 10.0,
+        };
+        // Parallel shift of 5 * body_tol (between body_tol and 10 * body_tol): distinct planes.
+        let shifted = PlaneData {
+            normal: Vec3::new(0.0, 1.0, 0.0),
+            height: 10.0 + 5.0 * body_tol,
+        };
+        assert!(!same_plane(a, shifted, radius, body_tol));
+
+        // Tiny tilt whose edge displacement on the sphere is 5 * body_tol: distinct planes.
+        let angle = 5.0 * body_tol / radius;
+        let tilted = PlaneData {
+            normal: Vec3::new(det::sin(angle), det::cos(angle), 0.0),
+            height: 10.0,
+        };
+        assert!(!same_plane(a, tilted, radius, body_tol));
+
+        // Within body_tol: treated as the same plane.
+        let close = PlaneData {
+            normal: Vec3::new(0.0, 1.0, 0.0),
+            height: 10.0 + 0.5 * body_tol,
+        };
+        assert!(same_plane(a, close, radius, body_tol));
+    }
+
+    #[test]
+    fn torus_within_bounds_certifies_round_and_rejects_protruding_bead() {
+        let radius = 10.0 * std::f64::consts::SQRT_2;
+        let sphere = ConvexSphere {
+            center: Point3::ZERO,
+            radius,
+        };
+        let tol = 1e-5;
+        let r = 2.0;
+        let major = ((radius - r) * (radius - r) - (10.0 - r) * (10.0 - r)).sqrt();
+        // Exact tangent round torus on y = 10 lies wholly inside the sphere.
+        assert!(torus_within_bounds(
+            Point3::new(0.0, 10.0 - r, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            major,
+            r,
+            sphere,
+            &[],
+            tol,
+        ));
+        // Protruding toroidal bead at x = -12 with z-axis (max radius 12 + 2 + 1 = 15 > 14.142)
+        // and coaxial protruding bead at x = -13 (max radius sqrt(13^2 + 3^2) + 1.5 = 14.84 > 14.142)
+        // are both rejected.
+        assert!(!torus_within_bounds(
+            Point3::new(-12.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            2.0,
+            1.0,
+            sphere,
+            &[],
+            tol,
+        ));
+        assert!(!torus_within_bounds(
+            Point3::new(-13.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            3.0,
+            1.5,
+            sphere,
+            &[],
+            tol,
+        ));
+    }
 }

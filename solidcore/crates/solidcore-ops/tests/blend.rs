@@ -57913,7 +57913,7 @@ fn two_touching_round_rims_on_a_sphere_keep_their_exact_volume() {
 
     // 1. All 3 axis placements (yz, xz, xy) + arbitrary 3D rotation for R = 10*sqrt(2), h = 10.
     let r_ball = 10.0 * 2.0_f64.sqrt();
-    let placements = [
+    let placements = vec![
         (
             "yz",
             make_box([-30.0, 10.0, -30.0], [60.0, 30.0, 60.0]).unwrap(),
@@ -58140,11 +58140,11 @@ fn two_touching_round_rims_on_a_sphere_keep_their_exact_volume() {
 
     // 2. Remaining table rows from #44267 and @dudedagger42's comment.
     for (h, rad, want) in [
-        (25.0, 3.0, 163_559.9255),
-        (100.0, 5.0, 10_471_287.4308),
-        (12.0, 0.5, 18_094.7518),
-        (12.0, 2.0, 18_081.3192),
-        (30.0, 4.0, 282_604.0794),
+        (25.0, 3.0, 163_559.925_5),
+        (100.0, 5.0, 10_471_287.430_8),
+        (12.0, 0.5, 18_094.751_8),
+        (12.0, 2.0, 18_081.319_2),
+        (30.0, 4.0, 282_604.079_4),
     ] {
         let rb = h * 2.0_f64.sqrt();
         let big = 3.0 * h;
