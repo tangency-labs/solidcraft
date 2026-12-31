@@ -126,15 +126,15 @@ pub use foot_blend::FootBlends;
 pub use handover::{DefinitionKind, HandedOver, Item, NeutralBody, NotKept, NotKeptReason, neutral};
 pub use held::{Certainty, Rigor};
 pub use held::{
-    ChainAngles, EdgeDatum, EdgeExact, EdgeTaper, FaceExact, HeldBody, HeldCurve, HeldCurveKind, HeldEdge, HeldFace, HeldHistory, HeldKernel,
-    HeldLoop, HeldMass, HeldMesh, HeldMorph, HeldPlane, HeldQueries, HeldRayPick, HeldRegion, HeldShell, HeldSplitTool, HeldSurface, HeldTopology,
-    Imported, RadiusLaw, RunOnColumn, StoredBody, Validity,
+    ChainAngles, EdgeDatum, EdgeExact, EdgeTaper, FaceExact, HeldBody, HeldClosedLoftSection, HeldCurve, HeldCurveKind, HeldEdge, HeldFace,
+    HeldHistory, HeldKernel, HeldLoop, HeldMass, HeldMesh, HeldMorph, HeldPlane, HeldPrismEnds, HeldQueries, HeldRayPick, HeldRegion, HeldShell,
+    HeldSplitTool, HeldSurface, HeldToNextEnd, HeldTopology, HeldWall, Imported, RadiusLaw, RunOnColumn, StoredBody, Validity,
 };
 pub use import::{
     FileMaterial, HealedBody, ImportCheckProgress, ImportCheckRun, ImportCheckStage, ImportCheckWait, ImportHeals, ImportIssue, ImportReport,
     ImportedBody, IssueKind, LeftOut, PartShape, StepImport, StepMetadata, StepNode,
 };
-pub use import_records::{ImportRecords, NativeRecordBody, RecordBody, RecordMesh, RecordsDigest, SharedRecords};
+pub use import_records::{ImportRecords, NativeRecordBody, RecordBody, RecordMesh, RecordsDigest, SharedRecords, StepReadMode};
 pub use kernel_case::KernelCase;
 pub use lines::Lines;
 pub use measure::{BodyMeasure, MassMeasure, Measures, TopoCounts};
@@ -152,8 +152,8 @@ pub use probe::{BodyProbe, PointMaterial, ProbeHit, Probes, SplineNet, WallQuery
 pub use profiles::{ProfileCurve, ProfileRefused, Profiles};
 pub use projection::{ProjectionRefused, Projections};
 pub use query::{
-    AreaSample, AreaSamples, BodyQueries, FaceHit, FaceSurfaceSample, MembersClosest, OffsetWall, OutlineStretch, Queries, QueryRefused,
-    SurfacePoint, TouchingFace, TrimmedFace, WallLimits, WallRelation, WallSide,
+    AreaPart, AreaPlace, AreaSample, AreaSamples, BodyQueries, FaceHit, FaceSurfaceSample, MembersClosest, OffsetWall, OutlineStretch, Queries,
+    QueryRefused, SurfacePoint, TouchingFace, TrimmedFace, WallLimits, WallRelation, WallSide,
 };
 pub use refusals::{
     CallError, CheckFailure, Checked, DomeRefusal, DomeShape, FailedTest, HealFailure, LipRefusal, NotChecked, OffsetCause, RepairRefusal,
@@ -161,7 +161,7 @@ pub use refusals::{
 pub use regions::{ParallelFace, ParallelFaces, PlanarFaceOn, PlaneDirection, RegionPlace, Regions, SectionRegion};
 pub use runtime::{ErrorClass, ErrorCode, FailureCode, Runtime};
 pub use sections::{BlendFrame, FramesRefused, Sections, TurnRefusal};
-pub use sweep::{Helix, PATH_JOIN, PathSpan, PointPath, PointPiece, RailFit, SpaceBezier, SweepOptions, SweepOrientation};
+pub use sweep::{Helix, PATH_JOIN, PathSpan, PointPath, PointPiece, RailFit, SpaceBezier, SweepOptions, SweepOrientation, SweepStation};
 pub use tessellate::{PlanarFill, TessRefused, Tessellate};
 pub use threads::Threads;
 pub use topology::{FaceLoop, Topologies, TopologyCounts};

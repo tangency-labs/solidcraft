@@ -167,7 +167,8 @@ fn reach_with(doc: &Document, st: &ModelState, r: &Reach, frame: Option<&mut Fra
         stood = Reach { occurrence, point: crate::apply_point(&carried, r.point), axis, path: Vec::new(), ..r.clone() };
         &stood
     };
-    let asm = expanded.as_ref().map_or(&doc.assembly, |x| &x.assembly);
+    let carried_sides = if expanded.is_none() { super::carried::assembly(doc, st) } else { None };
+    let asm = expanded.as_ref().map(|x| &x.assembly).or(carried_sides.as_ref()).unwrap_or(&doc.assembly);
     let start = expanded.as_ref().map(|x| x.start()).unwrap_or_default();
     let held_contents = doc.held_joints(st);
     // As the solve takes them: two occurrences several joints lock together are one rigid joint,
