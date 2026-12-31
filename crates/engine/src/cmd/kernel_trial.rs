@@ -5,9 +5,10 @@
 //! not an edit, and not a save, which saves the design as it runs then. The build keeps to one thread
 //! ([`solidcraft_kernel::alone`]) and gives way to what the person has built ([`Session::rest_kernel_trial`]).
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use solidcraft_doc::display_quality::DisplayQuality;
 use solidcraft_doc::kernel_stamp::RunsOn;
@@ -85,20 +86,21 @@ impl Build {
         let at_end = AtEnd(over.clone(), wake);
         let build = move || {
             let _at_end = at_end;
+            if watched.is_cancelled() {
+                return;
+            }
             let running = watched.clone();
-            let end = solidcraft_kernel::alone(move || watch(running.clone(), || outcome_of(&kernel, &of, &here, validation, quality, &running)));
+            let end = watch(running, || outcome_of(&kernel, &of, &here, validation, quality, &watched));
             if let Some(end) = end.filter(|_| !watched.is_cancelled()) {
                 // The window let the build go: nobody asks.
                 let _ = send.send(end);
             }
         };
-        match solidcraft_kernel::kernel_thread("kernel-trial").spawn(build) {
-            Ok(_) => Some(Build { of: s.doc.clone(), seen: s.doc.clone(), progress, over, outcome: Mutex::new(outcome) }),
-            Err(e) => {
-                log::info!("the design is not built on its kernel beside the window: {e}");
-                None
-            }
+        if let Err(why) = beside(Box::new(build)) {
+            log::info!("the design is not built on its kernel beside the window: {why}");
+            return None;
         }
+        Some(Build { of: s.doc.clone(), seen: s.doc.clone(), progress, over, outcome: Mutex::new(outcome) })
     }
 
     fn runs(&self) -> bool {
@@ -126,6 +128,28 @@ impl Build {
             Err(TryRecvError::Disconnected) => Ok(None),
         }
     }
+}
+
+type Job = Box<dyn FnOnce() + Send>;
+
+/// Runs `job` on the one thread these builds share, after those asked for before it: two windows never
+/// have two at once, and a thread for each would leave its memory with the allocator.
+fn beside(job: Job) -> Result<(), String> {
+    static WORKER: OnceLock<Result<Mutex<Sender<Job>>, String>> = OnceLock::new();
+    let worker = WORKER.get_or_init(|| {
+        let (send, jobs) = std::sync::mpsc::channel::<Job>();
+        let work = move || {
+            solidcraft_kernel::alone(move || {
+                for job in jobs {
+                    // A build that falls over says so by leaving no outcome.
+                    let _ = catch_unwind(AssertUnwindSafe(job));
+                }
+            });
+        };
+        solidcraft_kernel::kernel_thread("kernel-trial").spawn(work).map(|_| Mutex::new(send)).map_err(|e| e.to_string())
+    });
+    let worker = worker.as_ref().map_err(Clone::clone)?;
+    worker.lock().unwrap_or_else(PoisonError::into_inner).send(job).map_err(|e| e.to_string())
 }
 
 /// What becomes of `of`, which the window shows on solidcore as `here`, built on `kernel`; `None` where
