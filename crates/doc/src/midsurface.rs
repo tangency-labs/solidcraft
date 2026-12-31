@@ -9455,7 +9455,8 @@ pub(crate) mod tests {
         let floor = pairs.iter().position(|p| p.points.iter().all(|at| at[1] < 2.0 + 1e-6)).unwrap();
         let (bodies, patches) = bodies_and_patches(&sheets(&ell, &pairs).unwrap(), Some(Sew::InOrder)).unwrap();
         let [sewn] = bodies.as_slice() else { panic!("one body, not {}", bodies.len()) };
-        assert_eq!((pairs.len(), patches.len(), sewn.face_count()), (2, 2, 2));
+        // Two sheets of four edges each, one of them shared.
+        assert_eq!((pairs.len(), patches.len(), sewn.face_count(), sewn.edge_count()), (2, 2, 2, 7));
         let read = |body: &Body| -> Vec<(usize, Vec3, bool)> {
             sewn_sheets(body, &patches).unwrap().expect("each face is one sheet").iter().map(|s| (s.sheet, s.at, s.turned)).collect()
         };
@@ -9491,6 +9492,7 @@ pub(crate) mod tests {
         let sewn = surface_body(&sheets(&ell, &analyze(&ell, &opts(5.0)).unwrap().pairs).unwrap()).unwrap();
         let halves =
             solidcraft_kernel::boolean(&block(40.0, 30.0, 2.0), &cuboid([10.0, -1.0, -1.0], [20.0, 31.0, 3.0]), BoolOp::Cut).unwrap().unwrap();
+        assert_eq!((sewn.edge_count(), halves.edge_count()), (7, 24));
         for (body, sizes) in [(&sewn, vec![2]), (&halves, vec![6, 6])] {
             let groups = facing_together(body);
             assert_eq!(groups.iter().map(Vec::len).collect::<Vec<_>>(), sizes, "{groups:?}");

@@ -9593,6 +9593,7 @@ mod projection_cache_tests {
             let held = hold_giving(body, Gives { record: false, ..Gives::ALL });
             let read = named(&held);
             let before = held.held_record_reads();
+            let q = solidcraft_kernel::query::Query::of(body);
             for e in 0..body.edge_count() {
                 let curves = edge_curves(Some(&own), e);
                 assert_eq!(edge_curves(Some(&read), e), curves, "{what}, edge {e}");
@@ -9616,6 +9617,12 @@ mod projection_cache_tests {
                 for (t, end) in interval.iter().zip(ends) {
                     let at = solidcraft_kernel::curves::curve_point(curve, *t).unwrap();
                     assert!(at.dist(end) < 1e-6, "{what}, edge {e} at {t}: {at:?}, not {end:?}");
+                }
+                // Between them it runs along the edge.
+                for part in [0.2, 0.5, 0.7] {
+                    let at = solidcraft_kernel::curves::curve_point(curve, interval[0] + part * (interval[1] - interval[0])).unwrap();
+                    let off = q.edge_distance(e, at, 1e-3);
+                    assert!(off.is_some_and(|d| d < 1e-6), "{what}, edge {e} at {part}: {off:?}");
                 }
             }
             assert!(edge_curves(Some(&read), body.edge_count()).is_empty(), "{what}: past the last edge");
