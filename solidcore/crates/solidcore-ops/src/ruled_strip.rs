@@ -84,12 +84,12 @@ pub fn in_one_plane(dirs: [[f64; 3]; 4]) -> bool {
 }
 
 /// Where the curve `first`, followed back from its end, meets `second`, followed on from its start:
-/// both parameters (from 0 to 1) and the point ([`kernel::meeting`]). `None` where they don't.
+/// both parameters (from 0 to 1) and the point ([`kernel::curves_meeting`]). `None` where they don't.
 pub fn meeting(
     mut first: impl FnMut(f64) -> Option<[f64; 3]>,
     mut second: impl FnMut(f64) -> Option<[f64; 3]>,
 ) -> Option<([f64; 2], [f64; 3])> {
-    let (s, t, p) = kernel::meeting(|f| first(f).map(vec), |f| second(f).map(vec))?;
+    let (s, t, p) = kernel::curves_meeting(|f| first(f).map(vec), |f| second(f).map(vec))?;
     Some(([s, t], [p.x, p.y, p.z]))
 }
 

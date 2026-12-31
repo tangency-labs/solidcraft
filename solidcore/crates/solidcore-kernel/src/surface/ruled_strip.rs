@@ -19,7 +19,7 @@
 //!   flat one runs into itself further along ([`flat_strip_crosses`]).
 //! - A straight strip whose corners leave no length along its edge ([`cut_away`]).
 //! - Two strips that overlap at a corner ([`overlap`]) may both end where their rulings' ends meet
-//!   ([`meeting`]): exactly the strips cut there when they lie in one plane ([`in_one_plane`]), and
+//!   ([`curves_meeting`]): exactly the strips cut there when they lie in one plane ([`in_one_plane`]), and
 //!   otherwise as far off the strips their rulings sweep as [`tilt`] measures.
 //!
 //! Not upstream: no counterpart in SMLib. Deviations: none. No recursion.
@@ -503,9 +503,9 @@ pub fn in_one_plane(dirs: [Vec3; 4]) -> bool {
         .is_ok_and(|n| n.dot(c).abs() <= 1e-9 && n.dot(d).abs() <= 1e-9)
 }
 
-/// Most steps [`meeting`] takes.
+/// Most steps [`curves_meeting`] takes.
 pub const MEETING_STEPS: usize = 50;
-/// The step of a curve's parameter its slope is read over ([`meeting`]).
+/// The step of a curve's parameter its slope is read over ([`curves_meeting`]).
 const SLOPE_STEP: f64 = 1e-4;
 
 /// Where the curve `first` (its parameter from 0 to 1), followed back from its end, meets
@@ -515,7 +515,7 @@ const SLOPE_STEP: f64 = 1e-4;
 /// another meet as sharply as any, since nothing is held to a distance.
 ///
 /// `None` where they don't meet so within their ends, run parallel, or can't be evaluated.
-pub fn meeting(
+pub fn curves_meeting(
     mut first: impl FnMut(f64) -> Option<Vec3>,
     mut second: impl FnMut(f64) -> Option<Vec3>,
 ) -> Option<(f64, f64, Vec3)> {
@@ -1101,7 +1101,7 @@ mod tests {
             let (c, s) = (det::cos(turn), det::sin(turn));
             let second = |f: f64| Some(Vec3::new(10.0 * f * c - s, 10.0 * f * s + c, 0.0));
             let back = det::tan(turn / 2.0);
-            let (f, g, p) = meeting(first, second).unwrap();
+            let (f, g, p) = curves_meeting(first, second).unwrap();
             assert!(
                 (p - Vec3::new(-back, 1.0, 0.0)).length() < 1e-8,
                 "{turn}: {p:?}"
@@ -1110,10 +1110,10 @@ mod tests {
             assert!((10.0 * g - back).abs() < 1e-8, "{turn}: {g}");
         }
         let beside = |f: f64| Some(Vec3::new(10.0 * f, 2.0, 0.0));
-        assert_eq!(meeting(first, beside), None);
+        assert_eq!(curves_meeting(first, beside), None);
         let past = |f: f64| Some(Vec3::new(1.0 + f, 1.0 + f, 0.0));
-        assert_eq!(meeting(first, past), None);
-        assert_eq!(meeting(first, |_| None), None);
+        assert_eq!(curves_meeting(first, past), None);
+        assert_eq!(curves_meeting(first, |_| None), None);
     }
 
     /// The edge (t, 0, 0) with rulings to (t, 1, t) sweeps z = x y. With its far edge over the first
