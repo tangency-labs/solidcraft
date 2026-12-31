@@ -18,7 +18,7 @@ use crate::{Body, KernelError, Result};
 
 /// The records, their bodies and the cache of their digest are kernel-api's values; making the
 /// bodies and computing the digest are this kernel's.
-pub use solidcraft_kernel_api::import_records::{ImportRecords, RecordBody, RecordMesh, RecordsDigest, SharedRecords};
+pub use solidcraft_kernel_api::import_records::{ImportRecords, KernelForm, RecordBody, RecordMesh, RecordsDigest, SharedRecords};
 
 /// One evaluated body packaged directly as an import record, over this kernel's body.
 pub type NativeRecordBody<'a> = solidcraft_kernel_api::import_records::NativeRecordBody<'a, crate::Body>;
@@ -94,7 +94,11 @@ pub(crate) fn records_import_with_workers(records: &ImportRecords, workers: usiz
     // warnings and the tree) as SolidCraft writes it again. Measured here, never a size a file
     // states. It is not the length of the text read, which can be shorter.
     let bytes = u64::try_from(records_digest(records)?.bytes).unwrap_or(u64::MAX);
-    let build_part = |r: &RecordBody| if native { native_part_of(r, bytes) } else { part_of(r, bytes) };
+    let build_part = |r: &RecordBody| match &r.own_form {
+        Some(form) => own_part_of(r, form),
+        None if native => native_part_of(r, bytes),
+        None => part_of(r, bytes),
+    };
     let original_jobs: Vec<(usize, &RecordBody)> = records.bodies.iter().enumerate().filter(|(_, r)| r.copy_of.is_none()).collect();
     let built_originals: Vec<std::result::Result<Part, String>> = if original_jobs.len() > 1 && workers > 1 {
         let made = crate::par::map_on_threads(&original_jobs, workers.min(original_jobs.len()), |(_, r)| {
@@ -357,7 +361,7 @@ pub fn records_import_shared(records: &ImportRecords) -> Result<Arc<StepImport>>
 /// parallelism when multiple independent imports decode concurrently.
 pub fn records_import_shared_with_workers(records: &ImportRecords, workers: usize) -> Result<Arc<StepImport>> {
     let digest = records_digest(records)?;
-    let key = (digest.hash, digest.bytes, None);
+    let key = recent_key(records, digest);
     // Records are made into bodies as they are, whatever the heal preference
     // ([`crate::heals_tolerance_defects`]): never healed, so cached as a read that does not heal.
     if let Some(imp) = super::recent(key, false) {
@@ -366,6 +370,18 @@ pub fn records_import_shared_with_workers(records: &ImportRecords, workers: usiz
     let imp = Arc::new(records_import_with_workers(records, workers)?);
     super::remember(key, false, &imp, digest.bytes <= super::KEEP_SMALL_BYTES);
     Ok(imp)
+}
+
+/// The recent imports' key of `records`. Bodies in a kernel's own form come out as the kernel this
+/// thread asks reads them, or not at all, so the key of such records names it.
+fn recent_key(records: &ImportRecords, digest: &RecordsDigest) -> super::ImportKey {
+    use std::hash::{Hash, Hasher};
+    if records.bodies.iter().all(|b| b.own_form.is_none()) {
+        return (digest.hash, digest.bytes, None);
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (digest.hash, solidcraft_kernel_api::asked::route_for_a_cache()).hash(&mut h);
+    (h.finish(), digest.bytes, None)
 }
 
 /// Build [`SharedRecords`] and its ready [`StepImport`] directly from SolidCraft's own evaluated
@@ -388,13 +404,25 @@ pub fn records_from_bodies(root_name: &str, bodies: &[NativeRecordBody<'_>]) -> 
     let mut issues = Vec::new();
     let mut solids = 0usize;
     for (k, entry) in bodies.iter().enumerate() {
-        entry.body.require_brep("linked design body")?;
+        let named = |why: String| KernelError::Invalid(format!("{}: {why}", entry.name));
+        let own_form = write_own_form(entry.body).map_err(|e| match e {
+            // The person's own Cancel is no fault of the body.
+            KernelError::Stopped(_) => e,
+            e => named(e.to_string()),
+        })?;
+        if own_form.is_none() {
+            entry.body.require_brep("linked design body")?;
+        }
         // One copy for the record, one for the body: two owners, and the body is checked only where
-        // its own record was not ([`crate::Body::own_record_and_body`]).
-        let (brep, imported) = entry.body.own_record_and_body()?;
-        let face_count = brep.faces.len();
+        // its own record was not ([`crate::Body::own_record_and_body`]). A body kept in its
+        // kernel's own form is the one that form gives back.
+        let (brep, imported) = match &own_form {
+            Some(form) => (None, read_own_form(form).map_err(named)?),
+            None => entry.body.own_record_and_body().map(|(brep, body)| (Some(brep), body))?,
+        };
+        let face_count = brep.as_ref().map_or_else(|| imported.face_count(), |brep| brep.faces.len());
         let face_origin: Vec<u64> = (0..face_count as u64).collect();
-        let sheet = brep.regions.len() <= 1 || entry.body.is_surface();
+        let sheet = brep.as_ref().is_some_and(|brep| brep.regions.len() <= 1) || entry.body.is_surface();
         let color = entry.body.color().map(|c| c.map(unit));
         let paint = entry.body.paint().cloned();
         let item = k as u64 + 1;
@@ -437,12 +465,13 @@ pub fn records_from_bodies(root_name: &str, bodies: &[NativeRecordBody<'_>]) -> 
             paint,
             hidden: false,
             placement: None,
-            brep: Some(brep),
+            brep,
             face_origin: face_origin.clone(),
             mesh: None,
             copy_of: None,
             sheet,
             unchecked_faces: unchecked,
+            own_form,
         });
         imported_bodies.push(ImportedBody {
             source_item: k as u64,
@@ -477,7 +506,7 @@ pub fn records_from_bodies(root_name: &str, bodies: &[NativeRecordBody<'_>]) -> 
     records.native = true;
     let records = SharedRecords::new(records);
     let digest = records_digest(&records)?;
-    let key = (digest.hash, digest.bytes, None);
+    let key = recent_key(&records, digest);
     let imp = Arc::new(StepImport {
         tree,
         bodies: imported_bodies,
@@ -531,7 +560,7 @@ pub fn records_noted(mut records: ImportRecords, imp: &StepImport, notes: Vec<St
     records.invalidate_digest();
     let digest = records_digest(&records)?;
     let noted = Arc::new(noted);
-    super::remember((digest.hash, digest.bytes, None), false, &noted, digest.bytes <= super::KEEP_SMALL_BYTES);
+    super::remember(recent_key(&records, digest), false, &noted, digest.bytes <= super::KEEP_SMALL_BYTES);
     Ok((records, noted))
 }
 
@@ -733,6 +762,53 @@ fn native_part_of(r: &RecordBody, bytes: u64) -> std::result::Result<Part, Strin
         body,
         closed: !sheet,
         file_faces: r.face_origin.len(),
+        face_origin: r.face_origin.clone(),
+        face_numbers: None,
+        refused: None,
+        split_edges: 0,
+    })
+}
+
+/// `body` in the form of the kernel holding it, in work held to that kernel. `None` for any other: on
+/// the program's route the design has no kernel of its own, and a build without this one could not
+/// read the body back.
+fn write_own_form(body: &Body) -> Result<Option<KernelForm>> {
+    let Some(held) = body.held_body().filter(|_| body.its_kernels_alone()) else { return Ok(None) };
+    crate::guard("keep a body", || Ok(solidcraft_kernel_api::asked::bypassed(|| held.write_form()).transpose()?))
+}
+
+/// The body another kernel wrote as `form`, held by that kernel again. Only the kernel this thread
+/// asks is asked: a design never gets a body its own kernel can't take.
+fn read_own_form(form: &KernelForm) -> std::result::Result<Body, String> {
+    let KernelForm { kernel, version, .. } = form;
+    // Both are from a file, which may name anything.
+    let short = |name: &str| name.chars().take(40).collect::<String>();
+    let kept = format!("it is kept in the form of the kernel {} ({})", short(kernel), short(version));
+    let Some(asked) = solidcraft_kernel_api::asked::active().filter(|k| k.backend().0 == *kernel) else {
+        return Err(format!("{kept}, which this design does not run on"));
+    };
+    let read = crate::guard("read a kept body", || Ok(solidcraft_kernel_api::asked::bypassed(|| asked.read_form(form)).transpose()?));
+    match read {
+        Ok(Some(held)) => Ok(Body::held(held)),
+        Ok(None) => Err(format!("{kept}, which it does not read")),
+        Err(e) => Err(format!("{kept}, which can't be read: {e}")),
+    }
+}
+
+/// The part of a body kept in its kernel's own form. The faces it names in the file are that
+/// kernel's, so there are as many.
+fn own_part_of(r: &RecordBody, form: &KernelForm) -> std::result::Result<Part, String> {
+    let body = read_own_form(form)?;
+    let faces = body.face_count();
+    if r.face_origin.len() != faces {
+        return Err(format!("a body of {faces} faces that names {}", r.face_origin.len()));
+    }
+    let unchecked = r.unchecked_faces.iter().copied().filter(|f| *f < faces).collect();
+    let closed = !r.sheet && !body.is_surface();
+    Ok(Part {
+        body: body.with_unchecked_faces(unchecked),
+        closed,
+        file_faces: faces,
         face_origin: r.face_origin.clone(),
         face_numbers: None,
         refused: None,

@@ -11213,6 +11213,67 @@ fn perforation_omissions_are_localised_on_the_sheet() {
     assert!(words(&Status::Drawn, Some(&invalid), false)[0].contains("ungültig"));
 }
 
+/// The section is current even though two pins stayed whole. Its warning is painted
+/// on screen, stays beside Needs update, and never replaces a drawing failure.
+#[test]
+fn uncut_section_warning_is_painted_beside_the_view_without_hiding_failures() {
+    use solidcraft_engine::drawing_view::UncutBodies;
+    // This test can be the first UI call in a fresh process.
+    crate::i18n::install();
+    let ctx = egui::Context::default();
+    let bounds_mm = Aabb2 { min: Vec2::new(200.0, -150.0), max: Vec2::new(400.0, 50.0) };
+    let objects = [SheetObject { object: 7, kind: ObjectKind::View, bounds_mm, boundary_mm: None }];
+    let mut view = drawing_scene::ViewState {
+        view: 7,
+        status: Status::Drawn,
+        stats: None,
+        why: None,
+        uncut_bodies: Some(Arc::new(UncutBodies { count: 2, names: "Pin ×2".into() })),
+        cuts_nothing: false,
+        label: None,
+        hatches: Vec::new(),
+        unhatched: Vec::new(),
+        records: None,
+        left_out: None,
+    };
+    let paint = |state: &drawing_scene::ViewState, stale: &[u64]| {
+        let canvas = Rect::from_min_size(Pos2::ZERO, vec2(300.0, 180.0));
+        let input = egui::RawInput { screen_rect: Some(canvas), ..Default::default() };
+        let out = frame_on(&ctx, input, |ui| {
+            let (_, labels) = view_states(ui.painter(), &OnScreen::for_test(), std::slice::from_ref(state), stale, &objects);
+            for (rect, text, colour, id) in labels {
+                say(ui.painter(), rect, text, colour, id);
+            }
+        });
+        for shape in &out.shapes {
+            if let egui::Shape::Text(text) = &shape.shape {
+                let bounds = text.visual_bounding_rect();
+                assert!(canvas.contains_rect(bounds), "the whole label must be visible: {bounds:?} in {canvas:?}");
+            }
+        }
+        texts(&out.shapes).join(" ")
+    };
+    let current = paint(&view, &[]);
+    let stale = paint(&view, &[7]);
+    for label in [&current, &stale] {
+        assert!(label.contains("Warning — parts shown uncut"), "{label}");
+        assert!(label.contains("(2)"), "{label}");
+        assert!(label.contains("Pin ×2"), "{label}");
+    }
+    assert!(!current.contains("Needs update"), "{current}");
+    assert!(stale.contains("Needs update"), "{stale}");
+    view.status = Status::Failed("too many lines".into());
+    let failed = paint(&view, &[]);
+    assert!(failed.contains("too many lines") && !failed.contains("Pin"), "{failed}");
+    view.status = Status::Drawn;
+    let long = "W".repeat(32);
+    view.uncut_bodies = Some(Arc::new(UncutBodies { count: 1, names: long.clone() }));
+    let wrapped = paint(&view, &[]);
+    assert!(wrapped.contains("(1)") && wrapped.contains(&long), "{wrapped}");
+    view.uncut_bodies = None;
+    assert!(paint(&view, &[]).is_empty());
+}
+
 /// Without a drawing open the page shows the first-sheet start (#18159), and the control channel's
 /// sheet page is empty; outside Drawing there is none either.
 #[test]
@@ -12084,12 +12145,25 @@ fn a_selected_view_that_cant_be_drawn_shows_its_accent_box_over_its_state() {
     let front = front["view"].as_str().unwrap().to_owned();
     let line = json!({"kind": "full", "points": [[50, -10], [50, 30]], "arrows": "left"});
     let section = h.app.run("drawing.view.section", json!({"parent": front, "line": line})).unwrap();
-    // A shaded section can't be drawn yet: the section follows its parent's new style.
+    // A file can hold an aligned section, which cannot yet be drawn. A full section
+    // now follows its parent's shading without failing.
+    use solidcraft_engine::doc::drawing::cutting_line::{ArrowSide, CuttingLine, SectionKind};
+    use solidcraft_engine::doc::drawing::view::ViewKind;
+    let object = solidcraft_engine::doc::ids::decode(section["view"].as_str().unwrap()).unwrap();
+    h.app
+        .session
+        .edit_drawing("drawing.view.edit", |d| {
+            let points = vec![Vec2::new(50.0, -10.0), Vec2::new(50.0, 10.0), Vec2::new(70.0, 30.0)];
+            let v = d.views.iter_mut().find(|v| v.id == object).unwrap();
+            let ViewKind::Section { line, .. } = &mut std::sync::Arc::make_mut(v).kind else { panic!("expected a section") };
+            *line = CuttingLine::new(SectionKind::Aligned, points, ArrowSide::Left).unwrap();
+            Ok(())
+        })
+        .unwrap();
     h.app.run("drawing.view.edit", json!({"view": front, "set": {"visual_style": "shaded"}})).unwrap();
     crate::drawing_workspace::enter(&mut h.app, true).unwrap();
     settle(&mut h);
     let drawing = h.app.session.drawing("drawing.inspect").unwrap().id;
-    let object = solidcraft_engine::doc::ids::decode(section["view"].as_str().unwrap()).unwrap();
     h.app.run("select.set", json!({"items": [Sel::Drawing { drawing, object }]})).unwrap();
     h.frames(2);
     let t = Tokens::get();
