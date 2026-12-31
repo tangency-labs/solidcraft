@@ -4618,8 +4618,8 @@ struct HeldUnit {
 }
 
 impl HeldUnit {
-    fn new(unit: &placed_mesh::DisplayUnit) -> Self {
-        HeldUnit { unit: unit.clone(), holders: Vec::new(), payer: None, bytes: 0, cells: Vec::new() }
+    fn new(unit: placed_mesh::UnitOf<'_>) -> Self {
+        HeldUnit { unit: unit.held(), holders: Vec::new(), payer: None, bytes: 0, cells: Vec::new() }
     }
 
     /// Whether the design holds the unit: `live` gives whether it holds a unit or a cell by id.
@@ -4692,6 +4692,11 @@ impl<V: Clone> Store<V> {
     /// [`Store::put`], for a value that holds the display units `display` and pays for them
     /// once they are filled ([`Store::charge_display`]).
     fn put_with_display(&mut self, key: u64, value: V, bytes: usize, ms: f64, display: &[placed_mesh::DisplayUnit]) {
+        self.put_units(key, value, bytes, ms, display.iter().map(placed_mesh::UnitOf::Held));
+    }
+
+    /// Only the first value holding a unit needs to take ownership of its display cells.
+    fn put_units<'a>(&mut self, key: u64, value: V, bytes: usize, ms: f64, display: impl Iterator<Item = placed_mesh::UnitOf<'a>>) {
         let ms = cost_ms(ms);
         self.remove(key);
         let worth = self.worth(ms, bytes);
@@ -4757,7 +4762,7 @@ impl<V: Clone> Store<V> {
         for key in held.holders.clone() {
             for (unit, _) in &hands {
                 let Some(e) = self.map.get_mut(&key) else { break };
-                let hand = self.units.entry(unit.id()).or_insert_with(|| HeldUnit::new(unit));
+                let hand = self.units.entry(unit.id()).or_insert_with(|| HeldUnit::new(placed_mesh::UnitOf::Held(unit)));
                 if !hand.holders.contains(&key) {
                     hand.holders.push(key);
                     e.units.push(unit.id());
@@ -5022,10 +5027,13 @@ impl CacheEntry {
         if !self.cache_whole {
             return;
         }
-        let whole = self.whole.with(detach_state_for_cache(&self.whole.state));
+        let state = detach_state_for_cache(&self.whole.state);
+        let whole = self.whole.with(state.clone());
         // The whole result holds every body of its state, those earlier features made too: it
         // pays for one once no other kept result that holds it does.
-        let display = whole.state.display_units();
+        // Gather before locking the cache. Borrow from the snapshot so carrying a body
+        // through another feature does not clone every display cell just to look it up.
+        let display = placed_mesh::borrowed_display_units(&state.bodies);
         if let Ok(mut m) = cache.lock() {
             let ms = whole.ms;
             let pinned_bytes = m.ancestry.pinned(&whole.state);
@@ -5043,7 +5051,7 @@ impl CacheEntry {
             // `Store::put` keeps at least one entry, which would otherwise retain an entire
             // superseded timeline through `NamingOrigin::before`.
             if pinned_bytes == 0 || total_bytes <= m.states.budget {
-                m.states.put_with_display(self.key, whole, total_bytes, ms, &display);
+                m.states.put_units(self.key, whole, total_bytes, ms, display.iter().copied());
             }
         }
     }
@@ -52677,6 +52685,26 @@ mod cache_retention_tests {
         let mut units = Vec::new();
         body.display_units(&mut units);
         units
+    }
+
+    #[test]
+    fn borrowed_display_units_take_one_hold_across_multiple_cache_entries() {
+        let body = ModelBody::new("Block".into(), kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap(), 1);
+        let bodies = [body.clone(), body];
+        let counts = || (Arc::strong_count(&bodies[0].mesh), Arc::strong_count(&bodies[0].edge_lines));
+        let original = counts();
+        let display = placed_mesh::borrowed_display_units(&bodies);
+        assert_eq!(counts(), original);
+        let mut store: Store<u32> = Store::new(usize::MAX);
+        for key in [1, 2] {
+            store.put_units(key, 1, 100, 1.0, display.iter().copied());
+            assert_eq!(counts(), (original.0 + 1, original.1 + 1));
+            assert_eq!(store.map[&key].units, units_of(&bodies[0]).iter().map(|u| u.id()).collect::<Vec<_>>());
+        }
+        store.remove(1);
+        assert_eq!(counts(), (original.0 + 1, original.1 + 1));
+        store.remove(2);
+        assert_eq!(counts(), original);
     }
 
     /// A mesh two kept results share is charged once, and not at all while the design holds it;
