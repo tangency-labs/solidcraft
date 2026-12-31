@@ -206,8 +206,14 @@ mod tests {
     /// that lie in the planes named: y = 10, and x = 10 + [`GAP`] too with `pair`. Unsewn, so the
     /// added faces' upright edge at (10 + [`GAP`], 10) stays an edge of its own.
     fn block_and_fins(k: &mut Kernel, pair: bool) -> Brep {
+        block_and_longer_fins(k, pair, 0.0)
+    }
+
+    /// [`block_and_fins`], the added faces higher than the block by `over`.
+    fn block_and_longer_fins(k: &mut Kernel, pair: bool, over: f64) -> Brep {
         let mut block = create_box(k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
-        let mut second = create_box(k, Point3::new(10.0 + GAP, 10.0, 0.0), 5.0, 5.0, 10.0).unwrap();
+        let mut second =
+            create_box(k, Point3::new(10.0 + GAP, 10.0, 0.0), 5.0, 5.0, 10.0 + over).unwrap();
         let mut fins = Vec::new();
         for f in get_faces(&second).unwrap() {
             let holds = face_bounding_box(k, &second, f, true).unwrap();
@@ -252,6 +258,20 @@ mod tests {
         assert!(edges_on_shared_edges(&k, &b, &edges, 1e-2)
             .unwrap()
             .is_empty());
+    }
+
+    /// An edge that goes on past the end of the shared one by less than the reach lies whole within
+    /// it (solidcraft#44799): 5e-3 at a reach of 1e-2, not at 4e-3, and one that goes on by 2e-2
+    /// is not listed at 1e-2.
+    #[test]
+    fn a_free_edge_a_little_longer_than_the_shared_one_lies_along_it_within_the_reach() {
+        let mut k = Kernel::default();
+        for (over, reach, listed) in [(5e-3, 1e-2, 1), (5e-3, 4e-3, 0), (2e-2, 1e-2, 0)] {
+            let b = block_and_longer_fins(&mut k, false, over);
+            let edges = get_edges(&b).unwrap();
+            let on = edges_on_shared_edges(&k, &b, &edges, reach).unwrap();
+            assert_eq!(on.len(), listed, "{over} at {reach}: {on:?}");
+        }
     }
 
     /// A stop is a stop, never "none found", and a reach that is no distance is refused.

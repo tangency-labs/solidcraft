@@ -72,6 +72,9 @@
 //! there, not where the longer one does. So where an end's foot is the other curve's end and
 //! that end's own foot lies inside this curve, the first is left out and the second bounds the
 //! run. Of the two, one at most lands inside the other curve on an end, so one always stays.
+//! [`Curve::certified_overlap`] asks something else, whether a whole curve lies within the radius
+//! of the other, and there an end is judged by its distance alone: its run goes on to it, and a
+//! curve about as short as the radius may lean from the other as it likes.
 //!
 //! **A crossing.** A curve about as short as the radius that crosses the other has both its
 //! ends within the radius of it, as one running along it does. The run's two chords tell: past
@@ -153,6 +156,16 @@ pub const MAX_PIECES: usize = 4096;
 /// The most control points of two B-splines together that [`Curve::certified_overlap`] bounds
 /// whole: as many as the pieces tried for one tube bound.
 const SPLINE_POINTS: usize = MAX_PIECES;
+
+/// What bounds the run [`Curve::run_with`] finds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunEnds {
+    /// Where the curves run along each other: up to the end of the shorter one, and no run where
+    /// they cross (module docs, "Where a run ends", "A crossing").
+    Along,
+    /// Every end within the radius, however it lies.
+    Within,
+}
 
 /// The most work [`Curve::certified_overlap`] gives the proof of one run about a circle.
 const CIRCLE_WORK: usize = 2_000_000;
@@ -2252,7 +2265,8 @@ impl Curve {
         other_interval: &Extent1d,
         radius: f64,
     ) -> Result<Overlap> {
-        let Some(run) = self.run_with(k, interval, other, other_interval, radius)? else {
+        let pair = [(self, interval), (other, other_interval)];
+        let Some(run) = Self::run_with(k, pair, radius, RunEnds::Along)? else {
             return Ok(Overlap::Apart);
         };
         let [mine, theirs] = &run.intervals;
@@ -2281,7 +2295,8 @@ impl Curve {
         other_interval: &Extent1d,
         radius: f64,
     ) -> Result<Overlap> {
-        let Some(run) = self.run_with(k, interval, other, other_interval, radius)? else {
+        let pair = [(self, interval), (other, other_interval)];
+        let Some(run) = Self::run_with(k, pair, radius, RunEnds::Within)? else {
             return Ok(Overlap::Apart);
         };
         let [mine, theirs] = &run.intervals;
@@ -2320,18 +2335,17 @@ impl Curve {
         )
     }
 
-    /// The run of [`Curve::proved_overlap`], found and not proved; `None` for curves apart.
+    /// The run of [`Curve::proved_overlap`], found and not proved, its ends
+    /// chosen as `bounded` says; `None` for curves apart.
     ///
     /// # Errors
     ///
     /// Those of [`Curve::proved_overlap`] but for the proof's.
     fn run_with(
-        &self,
         k: &Kernel,
-        interval: &Extent1d,
-        other: &Self,
-        other_interval: &Extent1d,
+        [(curve, interval), (other, other_interval)]: [(&Self, &Extent1d); 2],
         radius: f64,
+        bounded: RunEnds,
     ) -> Result<Option<Run>> {
         let bounds = [
             interval.min(),
@@ -2354,10 +2368,11 @@ impl Curve {
         // other's, the point)
         let mut ends: Vec<(f64, f64, Vec3)> = Vec::new();
         for t in [interval.min(), interval.max()] {
-            let p = self.evaluate_point(k, t)?;
+            let p = curve.evaluate_point(k, t)?;
             if let Some((s, d)) = foot_on(k, other, other_interval, p)? {
                 if d <= radius
-                    && !Self::goes_on_past(k, (self, interval), (other, other_interval), s)?
+                    && !(bounded == RunEnds::Along
+                        && Self::goes_on_past(k, (curve, interval), (other, other_interval), s)?)
                 {
                     ends.push((t, s, p));
                 }
@@ -2365,9 +2380,10 @@ impl Curve {
         }
         for s in [other_interval.min(), other_interval.max()] {
             let q = other.evaluate_point(k, s)?;
-            if let Some((t, d)) = foot_on(k, self, interval, q)? {
+            if let Some((t, d)) = foot_on(k, curve, interval, q)? {
                 if d <= radius
-                    && !Self::goes_on_past(k, (other, other_interval), (self, interval), t)?
+                    && !(bounded == RunEnds::Along
+                        && Self::goes_on_past(k, (other, other_interval), (curve, interval), t)?)
                 {
                     ends.push((t, s, q));
                 }
@@ -2379,7 +2395,7 @@ impl Curve {
             return Ok(None);
         };
         let (mine, theirs, same_sense) = if (p1 - p0).length() > radius {
-            if self.crosses(k, [t0, t1], other, [s0, s1], radius)? {
+            if bounded == RunEnds::Along && curve.crosses(k, [t0, t1], other, [s0, s1], radius)? {
                 return Ok(None);
             }
             // the run lies between its two ends
@@ -2401,7 +2417,7 @@ impl Curve {
             let (s_lo, s_hi) = span(|e| e.1);
             let mine = Extent1d::from_min_max(t_lo, t_hi);
             let theirs = Extent1d::from_min_max(s_lo, s_hi);
-            match self.loop_along(k, &mine, other, &theirs, p0, radius)? {
+            match curve.loop_along(k, &mine, other, &theirs, p0, radius)? {
                 Some(same_sense) => (mine, theirs, same_sense),
                 None => return Ok(None),
             }
@@ -3328,7 +3344,8 @@ mod tests {
         };
         // the polls of finding the run, which come before the bound's
         let (k, token) = with(u64::MAX);
-        let found = a.run_with(&k, &whole, &b, &whole, 1e-6).unwrap();
+        let found =
+            Curve::run_with(&k, [(&a, &whole), (&b, &whole)], 1e-6, RunEnds::Within).unwrap();
         assert!(found.is_some());
         let before = token.polls().unwrap();
         let (k, token) = with(u64::MAX);
