@@ -1,7 +1,7 @@
 //! Joins, cuts and intersections of two solids.
 
 use scx_boolean::{BooleanError, BooleanOp};
-use scx_brep::op::{Cx, Removal, Warning, WarningKind};
+use scx_brep::op::{Cx, Removal, Removed, Warning, WarningKind};
 use scx_brep::{Brep, Document, Region};
 use solidcraft_kernel_api::{BackendError, BoolOp, Note, Place, PlaceOn, Vec3};
 
@@ -22,7 +22,7 @@ pub(crate) fn make(a: &ScxBody, b: &ScxBody, op: BoolOp) -> Result<Option<ScxBod
         let (a, b) = squeezed(a.brep(), b.brep(), cx).map_err(|e| failed(what, e))?;
         scx_boolean::boolean(&a, &b, by, cx).map_err(|e| refusal(what, &e))
     })?;
-    let notes = notes(what, &done.report.warnings)?;
+    let notes = notes(what, &done.report.warnings, &left_out(&done.body, [a, b]))?;
     if done.body.faces().len() == 0 {
         // No body is left to carry a note.
         return match notes.first() {
@@ -71,11 +71,34 @@ fn quiet(kind: &WarningKind) -> bool {
     )
 }
 
-/// What scx's `warnings` say to the user of the body made. One there are no words for here refuses
-/// the body by the warning's name: a wall left out must not go unsaid.
-fn notes(what: &str, warnings: &[Warning]) -> Result<Vec<Note>, BackendError> {
+/// What `made` has left out that its operands had not already: a body carries the records of those
+/// it was made from.
+fn left_out(made: &Brep, operands: [&ScxBody; 2]) -> Vec<Removed> {
+    let mut before: Vec<Removed> = operands.iter().flat_map(|body| body.brep().removed()).copied().collect();
+    let new = |r: &Removed| match before.iter().position(|b| b == r) {
+        Some(at) => {
+            before.swap_remove(at);
+            false
+        }
+        None => true,
+    };
+    made.removed().iter().copied().filter(new).collect()
+}
+
+/// What scx's `warnings` say to the user of the body made, and what was `left_out` of it with its
+/// size. A warning there are no words for here refuses the body by the warning's name: it must not
+/// go unsaid.
+fn notes(what: &str, warnings: &[Warning], left_out: &[Removed]) -> Result<Vec<Note>, BackendError> {
     let mut notes: Vec<Note> = Vec::new();
-    for w in warnings.iter().filter(|w| !quiet(&w.kind)) {
+    for (how, text) in REMOVALS {
+        let named = warnings.iter().any(|w| w.kind == WarningKind::FeatureRemoved { how });
+        let of: Vec<Removed> = left_out.iter().copied().filter(|r| r.how == how).collect();
+        if named || !of.is_empty() {
+            notes.push(Note { text: text.replace("{size}", &size(&of)), at: Vec::new() });
+        }
+    }
+    let said = |kind: &WarningKind| REMOVALS.iter().any(|&(how, _)| *kind == WarningKind::FeatureRemoved { how });
+    for w in warnings.iter().filter(|w| !quiet(&w.kind) && !said(&w.kind)) {
         let note = note(&w.kind).ok_or_else(|| unsaid(what, w))?;
         if !notes.contains(&note) {
             notes.push(note);
@@ -84,26 +107,56 @@ fn notes(what: &str, warnings: &[Warning]) -> Result<Vec<Note>, BackendError> {
     Ok(notes)
 }
 
+/// The ways a boolean leaves out what is thinner than the model's resolution, and what that did to
+/// the shape.
+const REMOVALS: [(Removal, &str); 3] = [
+    (
+        Removal::Opened,
+        "a wall or bump too thin for the model's resolution was left out{size}. Where it was a wall, the spaces on either side of it are now one",
+    ),
+    (
+        Removal::Closed,
+        "a gap or dent too thin for the model's resolution was filled{size}. Where it was a gap, the parts on either side of it are now joined",
+    ),
+    (
+        Removal::Collapsed,
+        "a face or neck too narrow for the model's resolution was left out{size}. What it lay between now meets there directly, and two parts it joined may no longer be joined",
+    ),
+];
+
+/// The size of what was left out, as scx recorded it: how thick at most, and over how much area.
+/// Empty where it recorded none.
+fn size(of: &[Removed]) -> String {
+    let thick = of.iter().filter(|r| r.area > 0.0).map(|r| r.bound / r.area).fold(0.0, f64::max);
+    if thick <= 0.0 || !thick.is_finite() {
+        return String::new();
+    }
+    // Rounded up, as both are upper bounds, but for the rounding they were worked out with.
+    let up = |x: f64, steps: f64| (x * steps - 1e-6).ceil().max(1.0) / steps;
+    let most = if of.iter().any(|r| r.owed.is_some()) { "about" } else { "at most" };
+    let places = if of.len() == 1 { String::new() } else { format!(" in {} places", of.len()) };
+    let area = up(of.iter().map(|r| r.area).sum(), 1e3);
+    format!("{places} ({most} {} mm thick, over {area} mm²)", up(thick, 1e6))
+}
+
 fn note(kind: &WarningKind) -> Option<Note> {
     let (text, at) = match *kind {
-        WarningKind::Pinched { at } => {
-            let text = "the result touches itself at a single point, {at}: what lies on either side of that point is joined there by nothing else";
+        WarningKind::Pinched { at } => (
+            "the result touches itself at a single point, {at}: nothing else joins what lies on either side of that point, so the shape may come apart there and a later feature may fail on it. Make the parts overlap, or move them apart",
+            Some(at),
+        ),
+        WarningKind::TouchNotJoined { at, proved, .. } => {
+            let text = if proved {
+                "the bodies touch along a line at {at} and are not joined there: the result stays in separate parts at that line. Make them overlap to join them"
+            } else {
+                "the bodies may touch along a line at {at} and are not joined there: the result stays in separate parts at that line. Make them overlap to join them"
+            };
             (text, Some(at))
         }
-        WarningKind::TouchNotJoined { at, proved: true, .. } => {
-            ("the bodies touch along a line at {at} and are not joined there: make them overlap to join them", Some(at))
-        }
-        WarningKind::TouchNotJoined { at, .. } => {
-            ("the bodies may touch along a line at {at} and are not joined there: make them overlap to join them", Some(at))
-        }
-        WarningKind::LineContactKept => {
-            ("two parts of the body touch each other along a line, which a later feature may refuse: move the cut a little to avoid it", None)
-        }
-        WarningKind::FeatureRemoved { how: Removal::Opened } => ("a wall thinner than the model's resolution was opened", None),
-        WarningKind::FeatureRemoved { how: Removal::Closed } => ("a gap thinner than the model's resolution was closed", None),
-        WarningKind::FeatureRemoved { how: Removal::Collapsed } => {
-            ("a face narrower than the model's resolution was merged into the faces beside it", None)
-        }
+        WarningKind::LineContactKept => (
+            "two parts of the result touch each other along a line with no thickness: the shape may come apart there and a later feature may fail on it. Move the cut a little to avoid it",
+            None,
+        ),
         _ => return None,
     };
     let Some(at) = at else { return Some(Note { text: text.to_owned(), at: Vec::new() }) };

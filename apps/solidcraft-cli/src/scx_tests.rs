@@ -313,3 +313,19 @@ fn a_boolean_on_scx_traces_solidcores_bodies_as_solidcore_does() {
         assert_eq!(edges_came_from(&made), edges_came_from(&own), "{what}");
     }
 }
+
+/// What scx says of a join comes through the router to the work that asked for it, where a feature
+/// takes it as its warning: two cubes that share one corner, and nothing of two that overlap.
+#[test]
+fn what_scx_says_of_a_join_reaches_the_feature() {
+    let joined = |from: f64| {
+        let (made, notes) = asked::noting(|| {
+            by_scx(|| boolean(&box_solid(Vec3::ZERO, v(10.0, 10.0, 10.0))?, &box_solid(v(from, from, from), v(20.0, 20.0, 20.0))?, BoolOp::Union))
+        });
+        made.unwrap().unwrap();
+        notes.into_iter().map(|note| note.text).collect::<Vec<_>>()
+    };
+    let said = joined(10.0);
+    assert!(matches!(said.as_slice(), [one] if one.contains("may come apart")), "{said:?}");
+    assert_eq!(joined(5.0), Vec::<String>::new());
+}

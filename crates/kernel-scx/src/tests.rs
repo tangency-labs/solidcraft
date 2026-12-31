@@ -465,6 +465,22 @@ fn a_join_at_a_single_point_comes_with_a_note() {
     assert_eq!(combined(one, next(5.0), BoolOp::Union).unwrap().unwrap().notes(), []);
 }
 
+/// Two boxes 0.000005 mm apart are joined as if they touched, and the note gives the gap's size: it
+/// lies over a face of 100 mm² and is thinner than the resolution, 0.00001 mm. A join of that body
+/// with a third doesn't say it again.
+#[test]
+fn a_gap_that_is_filled_is_noted_with_its_size() {
+    let one = Primitive::Box { a: Vec3::ZERO, b: v(10.0, 10.0, 10.0) };
+    let next = Primitive::Box { a: v(10.000005, 0.0, 0.0), b: v(20.0, 10.0, 10.0) };
+    let joined = combined(one, next, BoolOp::Union).unwrap().unwrap();
+    let notes = joined.notes();
+    let [note] = notes.as_slice() else { panic!("{notes:?}") };
+    assert!(note.text.contains("was filled (at most 0.00001 mm thick, over 100 mm²)"), "{note:?}");
+    let third = made(Primitive::Box { a: v(5.0, 5.0, 5.0), b: v(8.0, 8.0, 15.0) });
+    let more = ScxKernel.boolean(&*joined, &*third, BoolOp::Union).unwrap().unwrap().unwrap();
+    assert_eq!(more.notes(), []);
+}
+
 #[test]
 fn a_sheet_is_no_operand_yet() {
     let sheet = read(&open_box()).unwrap().body;
