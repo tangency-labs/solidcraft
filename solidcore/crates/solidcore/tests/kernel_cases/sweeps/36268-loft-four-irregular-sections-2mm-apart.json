@@ -1,0 +1,430 @@
+{
+  "area": "sweeps",
+  "bodies": {},
+  "calls": [
+    {
+      "inputs": [],
+      "op": "loft",
+      "outputs": [
+        "b1"
+      ],
+      "params": {
+        "cap": true,
+        "degree": 3,
+        "sections": [
+          [
+            {
+              "nurbs": {
+                "degree": 3,
+                "knots": [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.22437141370144753,
+                  0.30851864892930675,
+                  0.391641444842224,
+                  0.5584383112831116,
+                  0.621509330627781,
+                  0.8803311547133826,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                "points": [
+                  [
+                    0.0,
+                    0.0,
+                    0.0,
+                    1.0
+                  ],
+                  [
+                    12.704381670443423,
+                    -25.822786299875894,
+                    0.0,
+                    1.0
+                  ],
+                  [
+                    30.173356901231305,
+                    -61.330033009248126,
+                    0.0,
+                    1.0
+                  ],
+                  [
+                    83.27906491667984,
+                    -100.4794522852137,
+                    0.0,
+                    1.0
+                  ],
+                  [
+                    117.38751270839123,
+                    -42.47275906581325,
+                    0.0,
+                    1.0
+                  ],
+                  [
+                    151.10636902494028,
+                    -123.95995760882016,
+                    0.0,
+                    1.0
+                  ],
+                  [
+                    210.6948182767206,
+                    -77.70996448344113,
+                    0.0,
+                    1.0
+                  ],
+                  [
+                    270.7568674712657,
+                    -63.21925183529672,
+                    0.0,
+                    1.0
+                  ],
+                  [
+                    292.9751579578405,
+                    -15.186651352418625,
+                    0.0,
+                    1.0
+                  ],
+                  [
+                    300.0,
+                    0.0,
+                    0.0,
+                    1.0
+                  ]
+                ]
+              }
+            },
+            {
+              "line": {
+                "end": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "start": [
+                  300.0,
+                  0.0,
+                  0.0
+                ]
+              }
+            }
+          ],
+          [
+            {
+              "nurbs": {
+                "degree": 3,
+                "knots": [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.26757555213214906,
+                  0.36831343686435686,
+                  0.4416926557252234,
+                  0.533717885692649,
+                  0.6140501257139701,
+                  0.8336090504035991,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                "points": [
+                  [
+                    30.0,
+                    0.0,
+                    2.0,
+                    1.0
+                  ],
+                  [
+                    44.18644140256144,
+                    -26.68945403845617,
+                    2.0,
+                    1.0
+                  ],
+                  [
+                    63.713849449435905,
+                    -63.427057554947254,
+                    2.0,
+                    1.0
+                  ],
+                  [
+                    110.85492209333609,
+                    -73.24570670721494,
+                    2.0,
+                    1.0
+                  ],
+                  [
+                    140.28787212660663,
+                    -66.13011745755651,
+                    2.0,
+                    1.0
+                  ],
+                  [
+                    158.21103800977835,
+                    -92.55810920488389,
+                    2.0,
+                    1.0
+                  ],
+                  [
+                    202.23937510694984,
+                    -80.34249366309422,
+                    2.0,
+                    1.0
+                  ],
+                  [
+                    241.65355340997561,
+                    -51.030047650892655,
+                    2.0,
+                    1.0
+                  ],
+                  [
+                    261.46072142079834,
+                    -15.37264261384555,
+                    2.0,
+                    1.0
+                  ],
+                  [
+                    270.0,
+                    0.0,
+                    2.0,
+                    1.0
+                  ]
+                ]
+              }
+            },
+            {
+              "line": {
+                "end": [
+                  30.0,
+                  0.0,
+                  2.0
+                ],
+                "start": [
+                  270.0,
+                  0.0,
+                  2.0
+                ]
+              }
+            }
+          ],
+          [
+            {
+              "nurbs": {
+                "degree": 3,
+                "knots": [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.20318367242409976,
+                  0.3394572195296009,
+                  0.42349965610422813,
+                  0.6670451947957445,
+                  0.7573685764754503,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                "points": [
+                  [
+                    60.0,
+                    0.0,
+                    4.0,
+                    1.0
+                  ],
+                  [
+                    66.60315606403141,
+                    -15.12459167909965,
+                    4.0,
+                    1.0
+                  ],
+                  [
+                    77.634992288241,
+                    -40.393117327121836,
+                    4.0,
+                    1.0
+                  ],
+                  [
+                    105.99057609239637,
+                    -70.61601635028032,
+                    4.0,
+                    1.0
+                  ],
+                  [
+                    145.37084872047862,
+                    -57.803967560662436,
+                    4.0,
+                    1.0
+                  ],
+                  [
+                    184.153400749411,
+                    -80.96566250566553,
+                    4.0,
+                    1.0
+                  ],
+                  [
+                    220.21919121350726,
+                    -43.28670352617631,
+                    4.0,
+                    1.0
+                  ],
+                  [
+                    231.6616389434241,
+                    -18.24698710988409,
+                    4.0,
+                    1.0
+                  ],
+                  [
+                    240.0,
+                    0.0,
+                    4.0,
+                    1.0
+                  ]
+                ]
+              }
+            },
+            {
+              "line": {
+                "end": [
+                  60.0,
+                  0.0,
+                  4.0
+                ],
+                "start": [
+                  240.0,
+                  0.0,
+                  4.0
+                ]
+              }
+            }
+          ],
+          [
+            {
+              "nurbs": {
+                "degree": 3,
+                "knots": [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.36071690328304007,
+                  0.436038909046013,
+                  0.5456551751666812,
+                  0.6725549389130118,
+                  0.8017762322655181,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                "points": [
+                  [
+                    90.0,
+                    0.0,
+                    6.0,
+                    1.0
+                  ],
+                  [
+                    96.60662930604694,
+                    -29.481221166408417,
+                    6.0,
+                    1.0
+                  ],
+                  [
+                    104.59280186647094,
+                    -65.11847408620903,
+                    6.0,
+                    1.0
+                  ],
+                  [
+                    140.5158910367571,
+                    -65.01777121340133,
+                    6.0,
+                    1.0
+                  ],
+                  [
+                    168.58681088313165,
+                    -74.88034849413613,
+                    6.0,
+                    1.0
+                  ],
+                  [
+                    158.09174147576175,
+                    -33.65123409933253,
+                    6.0,
+                    1.0
+                  ],
+                  [
+                    201.71919097261267,
+                    -40.87214023299741,
+                    6.0,
+                    1.0
+                  ],
+                  [
+                    206.87740060794837,
+                    -15.412421639154164,
+                    6.0,
+                    1.0
+                  ],
+                  [
+                    210.0,
+                    0.0,
+                    6.0,
+                    1.0
+                  ]
+                ]
+              }
+            },
+            {
+              "line": {
+                "end": [
+                  90.0,
+                  0.0,
+                  6.0
+                ],
+                "start": [
+                  210.0,
+                  0.0,
+                  6.0
+                ]
+              }
+            }
+          ]
+        ]
+      }
+    }
+  ],
+  "case": "36268-loft-four-irregular-sections-2mm-apart",
+  "expected": {
+    "body_count": 1,
+    "edges": 6,
+    "faces": 4,
+    "method": "#36268: four irregular closed spline sections 2 mm apart loft into one solid. Each section is the natural cubic spline through its sketch points at their chord lengths, closed by its line. The sections are written on the union of their knots, and the wall is the cubic in u through them at u = 0, 0.38285523, 0.67991324, 1 (the chord lengths between the control points of each closed section, the line raised to degree 3, averaged). V is the integral over u of the section's area (Green's theorem) times dz/du, by an 8-point Gauss rule on each span. Faces: the two walls and two end caps; edges: two on each cap and two rails.",
+    "source": "analytic",
+    "sources": [],
+    "tolerance": {
+      "rel": 1e-06
+    },
+    "vertices": 4,
+    "volume_mm3": 73836.7810526168,
+    "what": "#36268: four irregular closed spline sections 2 mm apart loft into one solid"
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "result": [
+    {
+      "body": "Body1",
+      "made": "b1"
+    }
+  ],
+  "sources": [
+    "tangency-labs/solidcraft#36268"
+  ],
+  "ungraded": [],
+  "what": "#36268: four irregular closed spline sections 2 mm apart loft into one solid. Each section is the natural cubic spline through its sketch points at their chord lengths, closed by its line. The sections are written on the union of their knots, and the wall is the cubic in u through them at u = 0, 0.38285523, 0.67991324, 1 (the chord lengths between the control points of each closed section, the line raised to degree 3, averaged). V is the integral over u of the section's area (Green's theorem) times dz/du, by an 8-point Gauss rule on each span. Faces: the two walls and two end caps; edges: two on each cap and two rails.",
+  "why_not": []
+}
