@@ -1889,34 +1889,20 @@ fn compute_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Wor
     }) {
         return compute_visible(s, cmds, colors, None);
     }
-    // Joints and drives move occurrences: shown on the placed model. A Mirror of bodies in a
-    // design with components placed away from their frames is shown here too, and still says
-    // whether a copy meets its body: without it the dialog never set its operation, and OK set
-    // it unseen (#34433).
-    // The pieces to keep come from the evaluation, which only the whole preview below hands on;
-    // it draws them where the view shows them.
+    // Joints and drives move occurrences: shown on the placed model. For trim pieces use
+    // the whole preview below, which also draws them where the view shows them.
     if !cmds.iter().any(|(command, params)| offers_trim_pieces(command, params))
         && let Some(job) = crate::dialogs_assembly::world_preview(s, cmds, colors)
     {
-        let job = job.map(|mut b| {
-            if let Some(p) = mirror_of(cmds) {
-                b.mirror_meets = s.mirror_meets(p).ok().flatten().map(|meets| (mirror_key(p), meets));
-            }
-            b
-        });
         return WorkerResult::settled(job);
     }
     if let Some(p) = mirror_of(cmds) {
         // The reflected body alone can look like a second pocket where Join actually
         // fills the first. Evaluate the same union as OK and keep it for OK to reuse.
-        let contact = s.mirror_contact(p).ok().flatten();
-        let mut outcome = if p.get("combine").and_then(Value::as_bool) == Some(true) && contact == Some(MirrorContact::Crossing) {
-            compute_whole_outcome(s, cmds, colors, &[])
-        } else {
-            compute_mirror_copies(s, p, colors)
-        };
+        let mirror = mirror_preview(s, p);
+        let mut outcome = if mirror.crossing_join { compute_whole_outcome(s, cmds, colors, &[]) } else { compute_mirror_copies(s, p, colors) };
         if let Ok(b) = &mut outcome.job {
-            b.mirror_meets = contact.map(|c| (mirror_key(p), c != MirrorContact::Apart));
+            b.mirror_meets = mirror.meets;
         }
         return outcome;
     }
@@ -2223,6 +2209,31 @@ fn mirror_of(cmds: &[(String, Value)]) -> Option<&Value> {
     match cmds {
         [(command, p)] if command == "solid.mirror" && p.get("bodies").is_some() => Some(p),
         _ => None,
+    }
+}
+
+struct MirrorPreview {
+    meets: Option<(u64, bool)>,
+    crossing_join: bool,
+}
+
+/// Touching sets Join too (#34433), but only a plane through the body can fill a cut.
+fn mirror_preview(s: &Session, p: &Value) -> MirrorPreview {
+    let contact = s.mirror_contact(p).ok().flatten();
+    MirrorPreview {
+        meets: contact.map(|c| (mirror_key(p), c != MirrorContact::Apart)),
+        crossing_join: p.get("combine").and_then(Value::as_bool) == Some(true) && contact == Some(MirrorContact::Crossing),
+    }
+}
+
+/// The placed scene already ran the exact Join. Pass its result to Mirror cut and OK
+/// without running it again or changing which occurrences the scene shows.
+pub(crate) fn finish_placed_mirror(s: &Session, cmds: &[(String, Value)], preview: solidcraft_engine::Preview, built: &mut Built) {
+    let Some(p) = mirror_of(cmds) else { return };
+    let mirror = mirror_preview(s, p);
+    built.mirror_meets = mirror.meets;
+    if mirror.crossing_join {
+        built.evaluated = Some(Evaluation { cmds: cmds.to_vec(), revision: 0, model: preview.into_evaluated(), trim_pieces: Vec::new() });
     }
 }
 
@@ -3285,18 +3296,9 @@ impl SurfaceIndex {
         cell.iter().filter_map(|i| self.tris.get(*i as usize)).any(|[a, b, c]| {
             #[cfg(test)]
             TRIANGLES_MEASURED.with(|n| n.set(n.get() + 1));
-            point_triangle_dist(p, *a, *b, *c) < self.tol
+            cad_geom::simplify::closest_on_triangle(p, *a, *b, *c).dist(p) < self.tol
         })
     }
-}
-
-pub fn point_triangle_dist(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> f64 {
-    let n = (b - a).cross(c - a);
-    let Some(nn) = n.normalized() else { return f64::INFINITY };
-    let h = (p - a).dot(nn);
-    let q = p - nn * h;
-    let inside = [(a, b), (b, c), (c, a)].iter().all(|(u, v)| (*v - *u).cross(q - *u).dot(n) >= -1e-12);
-    if inside { h.abs() } else { [(a, b), (b, c), (c, a)].iter().map(|(u, v)| p.dist_to_segment(*u, *v)).fold(f64::INFINITY, f64::min) }
 }
 
 /// The same computed sketch preview is drawn over both native GPU and CPU viewports.
@@ -5011,7 +5013,7 @@ mod tests {
     fn brute_force_on_surface(m: &Mesh, p: Vec3) -> bool {
         let bb = m.bounds();
         let tol = (bb.diagonal() * 2e-3).max(1e-4);
-        m.triangles.iter().filter_map(|t| m.tri(t)).any(|[a, b, c]| point_triangle_dist(p, a, b, c) < tol)
+        m.triangles.iter().filter_map(|t| m.tri(t)).any(|[a, b, c]| cad_geom::simplify::closest_on_triangle(p, a, b, c).dist(p) < tol)
     }
 
     /// A flat sheet of `n × n` squares, two triangles and one face each, lifted by `z`.

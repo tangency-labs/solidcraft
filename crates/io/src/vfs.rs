@@ -433,7 +433,7 @@ pub struct PathScope {
     /// folder of the scope that is not one of these.
     read_only: Vec<std::path::PathBuf>,
     /// Whether the scope serves the in-app Assistant ([`PathScope::for_assistant`]): its user
-    /// adds folders in Preferences rather than with `--allow-path`, so a refusal names both (#34299).
+    /// adds folders in Preferences rather than with `--allow-path`, so a refusal names those (#34299).
     assistant: bool,
     /// Whether the scope holds a plugin's approved folders in a run no agent asked for
     /// ([`PathScope::for_plugin`]): a refusal then speaks of the plugin (#43666).
@@ -900,8 +900,8 @@ impl PathScope {
         self.follow_open_design
     }
 
-    /// The same scope, serving the in-app Assistant: a refusal also names Preferences >
-    /// Assistant > Allowed folders, where the Assistant's user adds a folder (#34299). It
+    /// The same scope, serving the in-app Assistant: a refusal names Preferences > Assistant >
+    /// Allowed folders, where the Assistant's user adds a folder (#34299), not a server's flag. It
     /// changes nothing about which folders count.
     pub fn for_assistant(mut self) -> PathScope {
         self.assistant = true;
@@ -911,9 +911,9 @@ impl PathScope {
     /// How the user of this scope lets the agent into another folder, in words for a refusal.
     pub fn how_to_allow(&self) -> &'static str {
         if self.assistant {
-            "add the folder in Preferences > Assistant > Allowed folders, or with `--allow-path DIR` for a server you start yourself"
+            "add the folder in Preferences > Assistant > Allowed folders"
         } else {
-            "allow another folder with `--allow-path DIR`"
+            "allow another folder with `--allow-path DIR` (a server started without any `--allow-path` has no limit)"
         }
     }
 
@@ -1119,8 +1119,7 @@ impl PathScope {
             };
             let roots = if roots.is_empty() { "none".into() } else { roots.join(", ") };
             if let Some(r) = self.rejected.iter().find(|r| names_root(r)) {
-                let named =
-                    if self.assistant { "in Preferences > Assistant > Allowed folders (or with `--allow-path`)" } else { "with `--allow-path`" };
+                let named = if self.assistant { "in Preferences > Assistant > Allowed folders" } else { "with `--allow-path`" };
                 return Error::new(
                     ErrorKind::PermissionDenied,
                     format!(
@@ -2460,13 +2459,13 @@ mod tests {
         assert!(scope.check(&s(root.join("sub/a.txt"))).is_ok());
         let err = scope.check(&s(missing.join("x.txt"))).unwrap_err().to_string();
         assert!(err.contains("--allow-path") && err.contains("doesn't exist") && err.contains("nonexistent"), "{err}");
-        // #34299: the in-app Assistant's scope also names the Preferences setting, and reaches the same folders.
+        // #34299: the in-app Assistant's scope names the Preferences setting instead, and reaches the same folders.
         let assistant = scope.clone().for_assistant();
         assert!(assistant.check(&s(root.join("sub/a.txt"))).is_ok());
         let err = assistant.check(&s(missing.join("x.txt"))).unwrap_err().to_string();
-        assert!(err.contains("Preferences > Assistant > Allowed folders") && err.contains("--allow-path") && err.contains("doesn't exist"), "{err}");
+        assert!(err.contains("Preferences > Assistant > Allowed folders") && !err.contains("--allow-path") && err.contains("doesn't exist"), "{err}");
         let err = assistant.check(&s(out.join("secret.txt"))).unwrap_err().to_string();
-        assert!(err.contains("Preferences > Assistant > Allowed folders") && err.contains("--allow-path DIR"), "{err}");
+        assert!(err.contains("Preferences > Assistant > Allowed folders") && !err.contains("--allow-path"), "{err}");
         assert!(!scope.check(&s(out.join("secret.txt"))).unwrap_err().to_string().contains("Preferences"));
         // #43666: a plugin's scope reaches the same folders and speaks of the plugin.
         let plugin = scope.clone().for_plugin();
