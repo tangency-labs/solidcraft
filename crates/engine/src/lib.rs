@@ -5967,12 +5967,19 @@ impl Session {
                 copied.insert(f.id, f.body_names.iter().map(|name| from.get(name.as_str()).copied().unwrap_or_default().to_string()).collect());
             }
         }
-        if copied == *self.doc.copied_bodies {
+        let due = self.doc.copy_looks_due;
+        if copied == *self.doc.copied_bodies && !due {
             return;
         }
         // No result reads it, so none is evaluated again.
         let keep = self.model.pinned_prefix(&self.doc, &[]);
-        self.doc_mut().copied_bodies = Arc::new(copied);
+        let doc = self.doc_mut();
+        doc.copied_bodies = Arc::new(copied);
+        // Once, now that each copy's source is known (#45079).
+        if due {
+            doc.copy_looks_due = false;
+            doc.give_older_copies_looks();
+        }
         self.model.refingerprint_shared(&self.doc, keep);
     }
 
@@ -10691,6 +10698,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         renamed_faces: _,
         pieces_never_asked: _,
         tangents_estimated: _,
+        copy_looks_due: _,
         joins_saved_as_one: _,
         weld_touches: _,
         copied_bodies: _,

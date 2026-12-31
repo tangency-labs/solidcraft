@@ -523,3 +523,106 @@ fn joined_copies_of_a_feature_are_what_its_body_is() {
     run(&mut opened, "timeline.suppress", json!({"feature": "Row", "suppressed": false}));
     assert_eq!(weighed(&mut opened), apart, "apart again");
 }
+
+/// #45079: the fixture, saved by 0.76.0, holds boxes with a colour and the copies patterns made of
+/// their features, which have none but for `Block (3)`: a pattern, a pattern of that pattern
+/// (`Again`), a colour and an identification colour set after their pattern (`Later`), one pattern of
+/// two features (`Pair`), a suppressed pattern (`Quiet`) and a component (`Inner`).
+const WITHOUT_COLOUR: &str = "src/tests/fixtures/copies-without-colour-0.76.0.sc";
+
+/// Each copy in that design and the body whose colour it takes. `Block (3)` has its own, which the
+/// copy of it takes too.
+const COPIES_AND_SOURCES: [(&str, &str); 9] = [
+    ("Block (2)", "Block"),
+    ("Block (4)", "Block"),
+    ("Block (5)", "Block (3)"),
+    ("Later (2)", "Later"),
+    ("Left (2)", "Left"),
+    ("Right (2)", "Right"),
+    ("Quiet (2)", "Quiet"),
+    ("Inner (2)", "Inner"),
+    ("Block (3)", "Block (3)"),
+];
+
+fn open(path: &std::path::Path) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    s.settle_recheck(true);
+    s
+}
+
+fn colour(s: &Session, body: &str) -> Option<[u8; 3]> {
+    s.doc.appearances.bodies.get(body).map(|look| look.color)
+}
+
+fn each_copy_has_its_sources_colour(s: &Session, what: &str) {
+    for (copy, source) in COPIES_AND_SOURCES {
+        assert!(colour(s, source).is_some(), "{what}: {source}");
+        assert_eq!(colour(s, copy), colour(s, source), "{what}: {copy}");
+    }
+}
+
+#[test]
+fn an_older_designs_copies_take_their_sources_colours_as_it_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = open(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(WITHOUT_COLOUR));
+    assert!(!s.document_differs(), "opening is no change");
+    assert_eq!(colour(&s, "Block (2)"), Some([0x11, 0x22, 0x33]));
+    assert_eq!(colour(&s, "Block (3)"), Some([0, 0xff, 0]), "a copy's own colour stays");
+    each_copy_has_its_sources_colour(&s, "opened");
+    assert_eq!(s.doc.identification_body("Later (2)").map(|t| t.color), Some([0xaa, 0, 0xaa]));
+    assert!(s.doc.identification_body("Block (2)").is_none());
+
+    // Later changes of the source reach them, and a suppressed pattern comes back coloured.
+    run(&mut s, "appearance.assign", json!({"bodies": ["Block", "Quiet"], "color": "#abcdef"}));
+    run(&mut s, "timeline.suppress", json!({"features": ["QuietRow"], "suppressed": false}));
+    for copy in ["Block (2)", "Block (4)", "Quiet (2)"] {
+        assert_eq!(colour(&s, copy), Some([0xab, 0xcd, 0xef]), "{copy}");
+    }
+    assert_eq!(colour(&s, "Block (3)"), Some([0, 0xff, 0]));
+
+    // A colour taken off a copy stays off, also saved and opened again.
+    run(&mut s, "appearance.assign", json!({"bodies": ["Later (2)"], "clear": true}));
+    run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1, "corner": [0, 500, 0]}));
+    assert_eq!(colour(&s, "Later (2)"), None);
+    let path = dir.path().join("saved.sc");
+    run(&mut s, "file.save_as", json!({"path": path}));
+    let s = open(&path);
+    assert_eq!(colour(&s, "Later (2)"), None, "saved since: opens as it was saved");
+    assert_eq!(colour(&s, "Block (2)"), Some([0xab, 0xcd, 0xef]));
+}
+
+/// A design saved by a build whose copies already took their source's material and colour (format 108)
+/// opens as it was saved: a copy without a colour has had it taken off.
+#[test]
+fn a_design_saved_since_copies_took_colours_opens_as_saved() {
+    let mut s = Session::default();
+    other(&mut s);
+    run(&mut s, "appearance.assign", json!({"bodies": ["Extra"], "color": "#d01c1c"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Other"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 20}));
+    run(&mut s, "appearance.assign", json!({"bodies": ["Extra (2)"], "clear": true}));
+    for (format, opened) in [("solidcraft/108", None), ("solidcraft/107", Some([0xd0, 0x1c, 0x1c]))] {
+        let mut file: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        file["format"] = json!(format);
+        file.as_object_mut().unwrap().remove("format_pending");
+        let read = Session::opened(solidcraft_doc::Document::from_json(&file.to_string()).unwrap(), None).located(None);
+        assert_eq!(colour(&read, "Extra (2)"), opened, "{format}");
+    }
+}
+
+/// An active configuration that sets a copy's appearance says what it is: the source's colour is not
+/// put over it.
+#[test]
+fn a_configuration_that_sets_a_copys_appearance_keeps_it() {
+    let mut s = Session::default();
+    other(&mut s);
+    run(&mut s, "appearance.assign", json!({"bodies": ["Extra"], "color": "#d01c1c"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Other"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 20}));
+    run(&mut s, "appearance.assign", json!({"bodies": ["Extra (2)"], "clear": true}));
+    run(&mut s, "config.column", json!({"appearance": "Extra (2)"}));
+    run(&mut s, "config.row", json!({"name": "Bare"}));
+    run(&mut s, "config.activate", json!({"row": "Bare"}));
+    let mut doc = (*s.doc).clone();
+    doc.give_older_copies_looks();
+    assert_eq!(doc.appearances.bodies.get("Extra (2)"), None);
+}

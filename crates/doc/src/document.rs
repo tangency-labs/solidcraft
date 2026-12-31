@@ -9037,6 +9037,11 @@ pub struct Document {
     /// Never saved; ignored by equality.
     #[serde(skip)]
     pub tangents_estimated: bool,
+    /// An older build saved this design and gave no look to the bodies its Patterns and Mirrors of
+    /// features made (#45079): the open gives them their source's ([`Document::give_older_copies_looks`]).
+    /// Never saved; ignored by equality.
+    #[serde(skip)]
+    pub copy_looks_due: bool,
     /// The joins that keep pieces which only touch in one body because an older build saved them so
     /// (#37253), by feature id: set with their [`Feature::touching`] as the design opens, and
     /// taken out when that is changed. One the user asked for one body is not among them. It changes no
@@ -9956,6 +9961,7 @@ impl Document {
             renamed_faces: Vec::new(),
             pieces_never_asked: false,
             tangents_estimated: false,
+            copy_looks_due: false,
             joins_saved_as_one: Default::default(),
             body_name_log: NameLog::default(),
             param_name_log: NameLog::default(),
@@ -10504,6 +10510,7 @@ impl Document {
             renamed_faces: _,
             pieces_never_asked: _,
             tangents_estimated: _,
+            copy_looks_due: _,
             // Set with the joins' `touching`, which `features` compares.
             joins_saved_as_one: _,
             // which parts the built beads touch: read from the beads, never an edit
@@ -10909,6 +10916,38 @@ impl Document {
                 looks.iter().all(|look| look.as_ref() == Some(first)).then(|| first.clone())
             },
         )
+    }
+
+    /// Give each body a Pattern or Mirror of features made the appearance and identification colour
+    /// of the body it is a copy of, where it has none of its own: what a design saved since those
+    /// copies take their source's material holds (#41598, #45079). The source is the one the material
+    /// is inherited from, and copies are taken in timeline order, so a copy of a copy follows.
+    pub fn give_older_copies_looks(&mut self) {
+        let mut looks: std::collections::BTreeMap<String, crate::appearance::Look> = Default::default();
+        let mut tints = Vec::new();
+        let creators = BodyCreators::with_inactive(self);
+        let mut tint_of: std::collections::HashMap<&str, crate::component_color::Tint> = Default::default();
+        for f in self.features.iter().filter(|f| f.repeats_features()) {
+            for name in &f.body_names {
+                let CopyMaterialSources::Single(source) = creators.copy_material_sources(name) else { continue };
+                let governed = self.configs.active.is_some()
+                    && self.configs.columns.iter().any(|c| matches!(c, crate::config::Column::Appearance(b) if b == name));
+                if !governed
+                    && !self.appearances.bodies.contains_key(name)
+                    && let Some(look) = self.appearances.bodies.get(source).or_else(|| looks.get(source))
+                {
+                    looks.insert(name.clone(), look.clone());
+                }
+                if self.identification_body(name).is_none()
+                    && let Some(tint) = self.identification_body(source).or_else(|| tint_of.get(source).copied())
+                {
+                    tint_of.insert(name.as_str(), tint);
+                    tints.push((name.clone(), tint));
+                }
+            }
+        }
+        self.appearances.bodies.extend(looks);
+        self.identification.bodies.extend(tints);
     }
 
     /// What `body.mass` says of `body`: left out of the mass, or given one.
