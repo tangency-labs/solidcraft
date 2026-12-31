@@ -704,9 +704,12 @@ pub fn patch_region_from(plane: &Plane, region: &Region2) -> Result<(Body, Vec<[
     let loops = laid.iter().map(|lp| sketch_loop(&mut parts, plane, &lp.segs)).collect::<Result<Vec<_>>>()?;
     // The parts' edges are the loops' segments one after another, a turned loop's from its last.
     let mut segments = Vec::with_capacity(parts.edges.len());
-    for (on, (lp, given)) in laid.iter().zip(region.loops()).enumerate() {
+    // (By the way each loop runs: one turned over twice has its segments in their order, but an arc's
+    // start may be moved by a rounding.)
+    let turned = std::iter::once(!region.outer.is_ccw()).chain(region.holes.iter().map(|h| h.is_ccw()));
+    for (on, (lp, turned)) in laid.iter().zip(turned).enumerate() {
         let places = (0..lp.segs.len()).map(|at| [on, at]);
-        if lp == given { segments.extend(places) } else { segments.extend(places.rev()) }
+        if turned { segments.extend(places.rev()) } else { segments.extend(places) }
     }
     let domain = uv_box(&loops).ok_or_else(|| invalid("the region has no area"))?;
     parts.faces.push((b::Face { nurbs: None, surface: crate::freeform::plane_surface(plane), domain, loops }, true));
@@ -11326,7 +11329,14 @@ mod tests {
     fn a_planar_patch_says_which_segment_each_edge_is() {
         let square = |low: f64, high: f64| Loop2::polygon(&[Vec2::new(low, low), Vec2::new(high, low), Vec2::new(high, high), Vec2::new(low, high)]);
         let (outer, hole) = (square(0.0, 10.0), square(2.0, 5.0));
+        // A clockwise hole of half a circle and its chord: turned over twice, the arc starts a rounding
+        // further on.
+        let arc = Seg2::Arc { center: Vec2::new(5.0, 5.0), radius: 2.0, start: 0.1, sweep: -std::f64::consts::PI };
+        let half = Loop2 { segs: vec![arc, Seg2::Line { a: arc.end(), b: arc.start() }] };
+        assert!(!half.is_ccw());
+        assert_ne!(half.reversed().reversed(), half);
         for region in [
+            Region2 { outer: outer.clone(), holes: vec![half] },
             Region2 { outer: outer.clone(), holes: vec![hole.reversed()] },
             Region2 { outer: outer.reversed(), holes: vec![hole.clone()] },
             Region2 { outer, holes: vec![hole, Loop2::circle(Vec2::new(7.5, 7.5), 1.0)] },
