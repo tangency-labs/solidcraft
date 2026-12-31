@@ -12192,8 +12192,8 @@ fn closed_control_point_spline_draws_and_extrudes_to_one_profile() {
 /// where the cubic turns tightest just inside its end and 0.69.0 refused the extrude.
 ///
 /// Under the cubic lies h/4, so the outline holds 2 - h/4, and the join adds the 1 mm of it above
-/// the plate's 24 mm^3. The design opens as saved, the note says that the plate came out
-/// differently, and Undo shows it with the letter. The bound is the 1e-6 mm modelling tolerance
+/// the plate's 24 mm^3. A step that failed when the design was saved can be built now, so the design
+/// is shown with the letter once it is worked out again, and Undo shows it as saved. The bound is the 1e-6 mm modelling tolerance
 /// over the body's area (under 60 mm^2), far below the h/4 taken off.
 #[test]
 fn an_outline_turning_sharply_beside_its_end_refused_by_0_69_0_extrudes_when_opened() {
@@ -12205,11 +12205,11 @@ fn an_outline_turning_sharply_beside_its_end_refused_by_0_69_0_extrudes_when_ope
     assert!((volume(&mut opened) - plate).abs() < 1e-9, "shown as 0.69.0 saved it: {}", volume(&mut opened));
     assert!(opened.model.results.iter().any(|r| r.name == "Letter" && r.error.is_some()), "0.69.0 refused the extrude");
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("Plate came out differently"), "{said}");
-    assert!((volume(&mut opened) - plate).abs() < 1e-9, "kept as saved: {}", volume(&mut opened));
-    run(&mut opened, "edit.undo", json!({}));
+    assert!(said.contains("Letter failed when this design was saved"), "{said}");
     assert!((volume(&mut opened) - joined).abs() < 6e-5, "rebuilt: {} vs {joined}", volume(&mut opened));
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    run(&mut opened, "edit.undo", json!({}));
+    assert!((volume(&mut opened) - plate).abs() < 1e-9, "as saved: {}", volume(&mut opened));
 }
 
 /// `extrude-sharp-beside-an-end-built-after-0.72.0.sc` was saved by a development build after 0.72.0
