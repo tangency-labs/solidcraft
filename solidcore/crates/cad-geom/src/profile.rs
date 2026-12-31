@@ -648,6 +648,15 @@ pub trait Seg2Geom {
     /// refined from every dip in the sampled distance, since the lowest sample can sit on the wrong
     /// part of the curve; the ends count, so a closed segment is searched from both.
     fn closest_param(&self, p: Vec2) -> f64;
+    /// Whether `p` lies on the outer side of the segment's bend at parameter `t`: across the
+    /// segment from the side it curves toward. False for a straight segment. The bend is taken
+    /// just inside the segment, so it is defined at both ends.
+    fn bends_away_from(&self, t: f64, p: Vec2) -> bool {
+        const STEP: f64 = 1e-3;
+        let m = t.max(STEP).min(1.0 - STEP);
+        let chord_middle = (self.point_at(m - STEP) + self.point_at(m + STEP)) * 0.5;
+        (chord_middle - self.point_at(m)).dot(p - self.point_at(t)) < 0.0
+    }
     /// How far `p` is from the segment as drawn, not from the rest of its line or circle: the
     /// distance to its closest point ([`Seg2Geom::closest_param`]).
     fn distance_to(&self, p: Vec2) -> f64 {
@@ -3935,6 +3944,38 @@ mod tests {
             (0.0, 1.0)
         );
         assert_eq!(quarter.reversed().closest_param(v(3.0, -0.1)), 1.0);
+    }
+
+    #[test]
+    fn bends_away_from_tells_the_two_sides_of_a_bend_apart() {
+        let v = Vec2::new;
+        let arc = Seg2::Arc {
+            center: v(0.0, 0.0),
+            radius: 2.0,
+            start: 0.0,
+            sweep: 3.0,
+        };
+        // An ellipse's quarter, from the end of one half axis to the end of the other.
+        let conic = Seg2::Conic {
+            a: v(5.0, 0.0),
+            apex: v(5.0, 4.0),
+            b: v(0.0, 4.0),
+            w: std::f64::consts::FRAC_1_SQRT_2,
+        };
+        for seg in [arc, conic] {
+            for t in [0.0, 0.3, 1.0] {
+                let on = seg.point_at(t);
+                assert!(seg.bends_away_from(t, on * 1.5), "{seg:?} at {t}");
+                assert!(!seg.bends_away_from(t, on * 0.5), "{seg:?} at {t}");
+            }
+        }
+        let line = Seg2::Line {
+            a: v(0.0, 0.0),
+            b: v(4.0, 0.0),
+        };
+        for side in [1.0, -1.0] {
+            assert!(!line.bends_away_from(0.5, v(2.0, side)));
+        }
     }
 
     /// Two parts of a curve the same distance away: the answer stays the one found first, whatever
