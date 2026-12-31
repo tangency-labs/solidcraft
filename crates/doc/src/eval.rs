@@ -856,7 +856,8 @@ impl ModelBody {
     }
 
     /// Exact measurements of only the planar faces requested by an edge origin.
-    /// Snapshots share these; replacing the geometry invalidates both maps.
+    /// Snapshots share these; replacing the geometry invalidates both maps. A measurement that was
+    /// stopped can be tried again.
     pub(crate) fn planar_joint_face(&self, face: usize, area: bool) -> kernel::Result<(Option<Vec3>, Option<f64>)> {
         let normal = || {
             let inside = self.body.point_inside_face(face)?;
@@ -870,8 +871,29 @@ impl ModelBody {
             #[cfg(test)]
             cost_tests::count(|c| c.joint_faces += 1);
         }
-        let n = cache.normals.entry(face).or_insert_with(normal).clone()?;
-        let a = if area { cache.areas.entry(face).or_insert_with(|| self.body.face_area(face)).clone()? } else { None };
+        let n = match cache.normals.get(&face) {
+            Some(known) => known.clone(),
+            None => {
+                let found = normal();
+                if !matches!(&found, Err(kernel::KernelError::Stopped(_))) {
+                    cache.normals.insert(face, found.clone());
+                }
+                found
+            }
+        }?;
+        if !area {
+            return Ok((n, None));
+        }
+        let a = match cache.areas.get(&face) {
+            Some(known) => known.clone(),
+            None => {
+                let found = self.body.face_area(face);
+                if !matches!(&found, Err(kernel::KernelError::Stopped(_))) {
+                    cache.areas.insert(face, found.clone());
+                }
+                found
+            }
+        }?;
         Ok((n, a))
     }
 
