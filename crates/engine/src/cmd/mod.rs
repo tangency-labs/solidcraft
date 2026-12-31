@@ -367,6 +367,7 @@ mod file;
 pub use file::check_export_path;
 #[cfg(test)]
 pub(crate) use file::split_step::{test_fail_after_saves, test_fail_clear};
+mod file_copy_links;
 pub use file::{save_all_failure, save_all_skip_reason};
 mod file_library;
 pub(crate) use file_library::uses_file as file_library_uses_file;
@@ -1197,6 +1198,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(parameters::COMMANDS.iter());
     v.extend(parameter_sweep::COMMANDS.iter());
     v.extend(file::COMMANDS.iter());
+    v.extend(file_copy_links::COMMANDS.iter());
     v.extend(file_library::COMMANDS.iter());
     v.extend(file_locks::COMMANDS.iter());
     v.extend(board_import::COMMANDS.iter());

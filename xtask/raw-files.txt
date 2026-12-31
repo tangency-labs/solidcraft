@@ -8,6 +8,7 @@ crates/engine/src/agent_setup.rs settings files of the AI apps it sets up, and i
 crates/engine/src/cmd/also_export.rs its own staging folder, and whether the target is a link
 crates/engine/src/cmd/design_link.rs where a link's file really is, to compare two paths
 crates/engine/src/cmd/file.rs installed KiCad versions, and where a path given to a command leads
+crates/engine/src/cmd/file_copy_links.rs the designs beside the one being copied, after vfs::check, and the copies it just made
 crates/engine/src/cmd/file_send.rs whether two paths are the same file
 crates/engine/src/cmd/file_split_step.rs the names already in the output folder, and whether one is a link
 crates/engine/src/cmd/link_reads_cache.rs the app's own cache of linked designs

@@ -143,6 +143,18 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "file.copy_with_links",
+            reason: "copies files; its window lists files and picks nothing in the viewport",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "file.copy_with_links.list",
+            reason: "only reads which files the design links",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "timeline.inspect_pick",
             reason: "it only reads a checkpoint, called with its parameters; its window is a report",
         })

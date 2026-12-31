@@ -32,6 +32,7 @@ const READ_METHODS: &[&str] = &[
 /// files.
 const FILE_COMMANDS: &[&str] = &[
     "assembly.propagate",
+    "file.copy_with_links",
     "file.export",
     "file.save",
     "file.save_all",
@@ -225,6 +226,7 @@ mod tests {
             ("engine.execute", json!({"command": "file.save", "params": {}})),
             ("engine.execute", json!({"command": "file.save_as", "params": {"path": "/tmp/a.solidcraft"}})),
             ("engine.execute", json!({"command": "file.save_mesh", "params": {"path": "/tmp/a.stl"}})),
+            ("engine.execute", json!({"command": "file.copy_with_links", "params": {"folder": "/tmp/copies", "copy": []}})),
             ("engine.execute", json!({"command": "sketch.export_dxf", "params": {"path": "/tmp/a.dxf"}})),
             ("engine.execute", json!({"command": "library.create", "params": {"place": "/tmp/shop", "name": "Shop"}})),
             ("engine.execute", json!({"command": "library.entry.add", "params": {"library": "user.shop"}})),
@@ -238,6 +240,8 @@ mod tests {
             assert_eq!(effect(m, &p), Effect::WritesFile, "{m} {p}");
             assert!(!reads_only(m, &p), "{m} {p}");
         }
+        // Listing what Copy Design with Links would copy only reads.
+        assert_eq!(effect("engine.execute", &json!({"command": "file.copy_with_links.list", "params": {}})), Effect::ReadsOnly);
         // A simulation given no output path writes no file.
         for params in [json!({"duration": 1}), json!({"duration": 1, "output_path": null})] {
             let p = json!({"command": "motion.simulate", "params": params});
