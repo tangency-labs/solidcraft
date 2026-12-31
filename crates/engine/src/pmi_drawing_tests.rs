@@ -378,6 +378,41 @@ fn a_drawing_lies_on_its_plane_and_its_leader_ends_on_the_face() {
     assert!(left.abs() < 1e-5 && (right - 80.0).abs() < 1e-5, "{left} {right}");
 }
 
+/// #36564: a datum box close to its face leaves room for no more of its leader than the triangle,
+/// which is a filled area without a line. Off the plane that is all its set holds, and it is drawn.
+#[test]
+fn a_datum_whose_leader_is_only_its_triangle_is_drawn() {
+    let (mut s, plane) = block();
+    // 1 mm behind the front plane, the box 0.4 mm below the face's edge: the triangle is 1.3 mm high.
+    run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": [60, 1, 0]}, "at": [60, -4], "letters": "D"}));
+    for (form, linked) in [("both", Some(11)), ("drawings", None)] {
+        let (reply, text) = export(&mut s, json!({"pmi": true, "pmi_form": form}));
+        let pmi = &reply["pmi"];
+        assert_eq!((pmi["drawings"].as_u64(), pmi["linked"].as_u64(), pmi["text_height_mm"].as_f64()), (Some(11), linked, Some(1.8)), "{reply}");
+        assert!(pmi["not_written"].is_null(), "{reply}");
+        let marks = drawn_at(&text, "datum D");
+        assert_eq!(marks.len(), 2, "the box, and the triangle off its plane");
+        let triangle = marks.iter().find(|set| set.len() == 3).unwrap();
+        assert!(triangle.iter().any(|p| (p.y - 1.0).abs() < 1.0 && p.z < 0.0), "{triangle:?}");
+    }
+}
+
+/// #36564: a mesh body is not written to STEP, so it does not set the size of the lettering.
+#[test]
+fn a_mesh_left_out_does_not_set_the_lettering_height() {
+    let dir = tempfile::tempdir().unwrap();
+    let stl = dir.path().join("Long.stl");
+    let mut long = Session::default();
+    run(&mut long, "solid.box", json!({"length": 4000, "width": 10, "height": 10, "body_name": "Long"}));
+    run(&mut long, "file.export", json!({"path": stl.to_string_lossy()}));
+    let (mut s, _) = block();
+    run(&mut s, "file.insert_mesh", json!({"path": stl.to_string_lossy()}));
+    let bodies: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(bodies.len(), 2, "{bodies:?}");
+    let (reply, _) = export(&mut s, json!({"pmi": true, "bodies": bodies}));
+    assert_eq!(reply["pmi"]["text_height_mm"].as_f64(), Some(1.8), "{reply}");
+}
+
 /// #36564: a drawing of a component is where the component is. Moved and turned with it, its box is
 /// moved and turned the same way, and its leader ends on the face or edge where that is now, not
 /// where it was picked.
@@ -441,11 +476,11 @@ fn a_sketchs_toleranced_dimension_is_drawn_on_its_sketch() {
 /// The lettering follows the part's size in the usual steps, and stays in what a file may ask for.
 #[test]
 fn the_lettering_height_follows_the_part() {
-    for (side, height) in [(80.0, 1.8), (140.0, 3.5), (143.9, 3.5), (40.0, 1.0), (4000.0, 100.0), (8.0, 0.18)] {
+    for (side, height) in [(80.0, 1.8), (140.0, 3.5), (143.9, 3.5), (40.0, 1.0), (4000.0, 100.0), (8.0, 0.18), (1.0, 0.05)] {
         let given = text_height(side);
         assert!((given - height).abs() < 1e-9, "{side}: {given}");
     }
-    for side in [0.0, 1e-6, 1e12, f64::NAN, f64::INFINITY] {
+    for side in [0.0, 1e-6, 0.4, 1.9, 1e12, f64::NAN, f64::INFINITY] {
         assert!(TEXT_HEIGHTS.contains(&text_height(side)), "{side}: {}", text_height(side));
     }
 }

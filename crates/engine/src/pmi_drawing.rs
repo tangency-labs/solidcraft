@@ -48,8 +48,12 @@ const DIMENSION: DimSizes = DimSizes { arrow: ARROW_MM, gap: 1.0, overshoot: 2.0
 /// The lettering height for annotations on a part whose longest side is `side` mm.
 pub(crate) fn text_height(side: f64) -> f64 {
     let most = side * HEIGHT_PER_SIDE;
+    if !most.is_finite() {
+        return TEXT_HEIGHT_MM;
+    }
+    let (least, highest) = (*TEXT_HEIGHTS.start(), *TEXT_HEIGHTS.end());
     let series = [0.01, 0.1, 1.0, 10.0, 100.0].into_iter().flat_map(|decade| HEIGHTS.map(|h| h * decade));
-    series.take_while(|h| *h <= most).last().unwrap_or_else(|| if most.is_finite() { *TEXT_HEIGHTS.start() } else { TEXT_HEIGHT_MM })
+    series.take_while(|h| *h <= most).last().unwrap_or(least).clamp(least, highest)
 }
 
 /// What ends a leader on what it points at.
@@ -353,14 +357,16 @@ pub(crate) fn drawings(s: &Session, written: &ModelState, now: &Annotations, ske
     out.into_iter().map(|(key, drawn)| (key, drawn.and_then(|c| if sound(&c) { Ok(c) } else { Err("it has no drawing here".to_owned()) }))).collect()
 }
 
-/// Whether every point of `callout` is a place, and it has something to show.
+/// Whether every point of `callout` is a place, and each set of its marks has something to show: a line,
+/// or a filled area alone, as the triangle of a short datum leader is.
 fn sound(callout: &PmiCallout) -> bool {
     let finite = |p: &Vec2| p.x.is_finite() && p.y.is_finite();
     !callout.marks.is_empty()
         && callout.marks.iter().all(|m| {
             let run = |p: &[Vec2]| p[1] - p[0];
-            let length = |line: &Vec<Vec2>| line.windows(2).map(run).any(|d| d.x.abs().max(d.y.abs()) > 1e-5);
-            m.lines.iter().flatten().all(finite) && m.areas.iter().flatten().all(finite) && m.lines.iter().any(length)
+            let length = |line: &[Vec2]| line.windows(2).map(run).any(|d| d.x.abs().max(d.y.abs()) > 1e-5);
+            let shows = m.lines.iter().any(|line| length(line)) || m.areas.iter().any(|area| length(area));
+            m.lines.iter().flatten().all(finite) && m.areas.iter().flatten().all(finite) && shows
         })
 }
 

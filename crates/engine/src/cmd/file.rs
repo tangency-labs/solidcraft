@@ -6832,9 +6832,10 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(reply)
 }
 
-/// The longest side of the box round the bodies an export writes, `bodies` by name or all of them, mm.
+/// The longest side of the box round the bodies a STEP export writes, `bodies` by name or all of them, mm.
+/// It leaves mesh bodies out.
 fn longest_side(state: &solidcraft_doc::ModelState, bodies: &[String]) -> f64 {
-    let written = state.bodies.iter().filter(|b| bodies.is_empty() || bodies.contains(&b.name));
+    let written = state.bodies.iter().filter(|b| !b.body.is_mesh() && (bodies.is_empty() || bodies.contains(&b.name)));
     let bounds = written.map(|b| b.body.outline_bounds()).reduce(|all, one| all.union(&one));
     bounds.map(|b| b.size()).map_or(0.0, |side| side.x.max(side.y).max(side.z))
 }
