@@ -261,16 +261,15 @@ impl<'a> Faces<'a> {
     /// both pointing along the curve, from its start vertex to its end vertex: the way it leaves
     /// its start ([`crate::blend::curve_tangent`]) and the way it arrives at its end. An interval
     /// can end at a knot inside a spline where the curve turns, so the end's tangent is the one
-    /// of the span that ends there
-    /// ([`solidcore_ops::eval_curve::ExactCurve::derivatives`] from below).
+    /// of the span that ends there ([`solidcore_ops::eval_curve::ExactCurve::jet_from`] from
+    /// below), or where solidcore gives no jet there, [`crate::blend::curve_tangent`]'s.
     fn end_tangents(&self, e: usize) -> Option<[Vec3; 2]> {
         let (curve, [t0, t1]) = match &self.shape {
             Shape::Record(r) => r.edges.get(e).map(|edge| (edge.parameters(), edge.interval))?,
             Shape::Held(h) => h.curve(e).map(|c| (c.parameters(), c.interval))?,
         };
-        let arriving = solidcore_ops::eval_curve::ExactCurve::new(curve).ok()?.derivatives(t1, 1, true)?;
-        let end = arriving.get(1).copied()?.normalized().filter(|d| d.is_finite())?;
-        Some([crate::blend::curve_tangent(curve, t0)?, end])
+        let arriving = solidcore_ops::eval_curve::ExactCurve::new(curve).ok().and_then(|c| c.jet_from(t1, true)).map(|j| j.tangent);
+        Some([crate::blend::curve_tangent(curve, t0)?, arriving.or_else(|| crate::blend::curve_tangent(curve, t1))?])
     }
 
     /// Whether a crease closes at vertex `v` ([`crate::blend::crease_closings_read`]). When the
