@@ -1757,7 +1757,9 @@ fn a_contour_flange_refuses_an_arc_too_small_for_the_sheet_on_either_face() {
     }
 }
 
-/// With the metal outside the same arc, two straight walls and a quarter annulus span 30 mm.
+/// With the metal outside the same arc, two straight walls and a quarter annulus span 30 mm. The
+/// arc is a bend drawn in (#34077), at the rule's radius, its thickness of 2.5: the inner faces
+/// meet at (32, 0) and stop 2.5 short of it.
 #[test]
 fn a_contour_flange_fits_outside_an_arc_smaller_than_the_sheet_thickness() {
     let (mut s, mut flange) = tight_contour();
@@ -1767,7 +1769,7 @@ fn a_contour_flange_fits_outside_an_arc_smaller_than_the_sheet_thickness() {
     assert_eq!(s.model.state().surface_sheets.len(), 1);
     let checked = run(&mut s, "inspect.check_body", json!({}));
     assert_eq!(checked["verdict"], "sound", "{checked}");
-    let want = 30.0 * (2.5 * (30.0 + 28.0) + PI / 4.0 * (4.5 * 4.5 - 2.0 * 2.0));
+    let want = 30.0 * (2.5 * (29.5 + 27.5) + PI / 4.0 * (5.0 * 5.0 - 2.5 * 2.5));
     let got = exact_volume(&s);
     assert!(rel(got, want) < 1e-9, "{got} vs {want}");
     let saved = s.model.saved(&s.doc).unwrap();
