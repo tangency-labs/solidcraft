@@ -3482,6 +3482,34 @@ fn the_limits_of_a_saved_check_open_again() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A review with no intended contacts must follow the placements on delete too.
+#[test]
+fn deleted_placement_keeps_its_review_without_intended_contacts() {
+    let mut s = Session::default();
+    let first = run(&mut s, "component.create", json!({"name": "K"}))["occurrence"].as_u64().unwrap();
+    cube(&mut s, "KB", 10.0, [0.0, 0.0, 5.0]);
+    run(&mut s, "occurrence.copy", json!({"component": "K", "translate": [40, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "corner": [0, 0, 0], "operation": "new", "body_name": "Plate"}));
+    set(&mut s, "KB", "Plate", "to_fix", "too deep");
+    set(&mut s, "KB (K:2)", "Plate", "open", "check fit");
+    save_check(&mut s);
+    let before = run(&mut s, "assembly.clash_review.list", json!({}));
+
+    run(&mut s, "selection.delete", json!({"occurrences": [first]}));
+    let r = reviewed(&mut s);
+    let gone = &r["review"]["fixed"][0];
+    assert_eq!((&gone["gone"], &gone["decision"], &gone["reason"]), (&json!(["KB"]), &json!("to_fix"), &json!("too deep")), "{r}");
+    let (is, left) = state_of(&r, "KB", "Plate");
+    assert_eq!((is.as_str(), &left["reason"]), ("open", &json!("check fit")), "{r}");
+    let list = run(&mut s, "assembly.clash_review.list", json!({}));
+    let rows = &list["decisions"];
+    assert_eq!((&rows[0]["a"]["body"], &rows[0]["a"]["found"]), (&json!("KB"), &json!(false)), "{list}");
+    assert_eq!((&rows[1]["a"]["body"], &rows[1]["a"]["found"]), (&json!("KB"), &json!(true)), "{list}");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(run(&mut s, "assembly.clash_review.list", json!({})), before);
+}
+
 /// Two copies of one part keep separate decisions, also when the first is deleted and its name
 /// goes to the second. A decision for the two bodies counts over one for the whole part.
 #[test]

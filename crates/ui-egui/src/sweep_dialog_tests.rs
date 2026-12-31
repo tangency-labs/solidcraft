@@ -352,6 +352,51 @@ fn a_sweep_takes_a_body_edge_as_its_path() {
     assert!(matches!(f.kind, FeatureKind::Sweep { .. }), "{:?}", f.kind);
 }
 
+/// #14313: with Surface Sweep's Profiles or curves box active, a click on a body's edge takes it as
+/// the profile, and OK sweeps it along the path: the 60 edge of a 9 x 60 x 40 wall, 10 out along a
+/// line. Edit Feature opens on the curve that follows the edge. Edges selected before the tool
+/// starts still go to the path, and an edge beside a sketch's curve is refused in the dialog.
+#[test]
+fn a_surface_sweep_takes_a_clicked_edge_as_its_profile() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 9, "width": 60, "height": 40, "corner": [0, 0, 0], "body_name": "Wall"})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XZ", "name": "Out"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[9, -40], [9, -50]], "ids": ["up"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let path = h.app.session.doc.find_feature("Out").unwrap().id;
+    h.app.session.selection.clear();
+    h.step(&json!({"call":"ui.start","params":{"command":"surface.sweep"}})).unwrap();
+    h.frames(3);
+    h.app.dialog.as_mut().unwrap().active = 0;
+    h.frames(2);
+    let at = h.at(&json!({"world": [9.0, 30.0, 40.0]})).unwrap();
+    h.step(&json!({"move": at})).unwrap();
+    h.step(&json!({"click": at})).unwrap();
+    let d = h.app.dialog.as_mut().unwrap();
+    let edge = d.inputs[0].items.clone();
+    assert!(matches!(edge.as_slice(), [Sel::Edge { .. }]), "the profile took the edge: {edge:?}");
+    d.inputs[1].items = vec![Sel::SketchCurve { id: "up".into(), sketch: Some(path) }];
+    d.inputs[0].items.push(Sel::SketchCurve { id: "up".into(), sketch: Some(path) });
+    let refused = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
+    assert!(refused.contains("the edges of a body"), "{refused}");
+    h.app.dialog.as_mut().unwrap().inputs[0].items.pop();
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    let f = h.app.session.doc.features.last().unwrap();
+    let id = f.id;
+    assert!(matches!(&f.kind, FeatureKind::SurfaceSweep { curves, .. } if curves.len() == 1), "{:?}", f.kind);
+    let area = h.app.session.model.state().bodies.last().unwrap().measure().unwrap().area;
+    assert!((area - 600.0).abs() < 1e-6, "{area}");
+    let back = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+    assert!(matches!(back.inputs[0].items.as_slice(), [Sel::SketchCurve { .. }]), "{:?}", back.inputs[0].items);
+
+    h.app.session.selection = edge.clone();
+    h.app.start("surface.sweep");
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(d.inputs[0].items.is_empty(), "{:?}", d.inputs[0].items);
+    assert_eq!(d.inputs[1].items, edge);
+}
+
 /// #35212: editing a Pipe, Sweep or Surface Sweep whose path is a body's edge opens on that edge,
 /// and OK keeps it, when an earlier feature has moved the edge. The 40 x 20 x 10 block stands at
 /// y = dy and each path is its bottom front edge, picked at (20, 0, 0) while dy = 0. At dy = -20

@@ -1,0 +1,1 @@
+offset: Delete Face on faces of several gaps apart from each other closes each gap on the faces beside it alone, so two rounds on either side of a slanted wall leave the right volume (#38574)

@@ -979,12 +979,13 @@ pub fn delete_faces_grown(body: &Body, faces: &[usize]) -> Result<Grown> {
 /// The ways a refused selection may still heal, asked after every other,
 /// [`delete_faces_grown`]'s larger selections included, so none that heals without them changes:
 /// the outline of a flat face made anew ([`heal_rebounding`]), the openings closed on the faces
-/// they lie in ([`heal_openings`]), and a chamfer all the way round
-/// ([`heal_ring_of_chamfers`]). `None` where none heals; a stop is passed on, and so is
+/// they lie in ([`heal_openings`]), a chamfer all the way round
+/// ([`heal_ring_of_chamfers`]) and a step between two parallel tops levelled
+/// ([`heal_level_step`]). `None` where none heals; a stop is passed on, and so is
 /// the refusal of a pick whose gap would close over a hole ([`clear_of_the_rest`], #39189), which the
-/// two last ways check too.
+/// later ways check too.
 fn heal_last(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
-    let ways: [fn(&Body, &[usize]) -> Result<Option<Body>>; 3] = [heal_rebounding, heal_openings, heal_ring_of_chamfers];
+    let ways: [fn(&Body, &[usize]) -> Result<Option<Body>>; 4] = [heal_rebounding, heal_openings, heal_ring_of_chamfers, heal_level_step];
     if stopped() {
         // the refusal is the stop
         return Ok(None);
@@ -1056,6 +1057,57 @@ fn heal_ring_of_chamfers(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
         Some(healed) => without_slits(body, clear_of_the_rest(body, healed)?),
         None => Ok(None),
     }
+}
+
+/// The riser of a step between two parallel flat tops, picked alone (#44293). Neither top can
+/// run on across the gap, as both are beside it at different heights, so no loop of the gap lies
+/// on a neighbour's plane. The lower top moves out to the higher one's plane, which levels the
+/// step as the planar healer does where the riser is picked with other faces. `None` where the
+/// selection is not such a riser, or the move does not take off exactly the picked faces.
+fn heal_level_step(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
+    let rec = crate::native::shared_brep_record(body)?;
+    let del: BTreeSet<usize> = faces.iter().copied().collect();
+    let Some(neighbours) = neighbours_of(&rec, &del) else { return Ok(None) };
+    let plane = |f: usize| match surf_of(&rec, f) {
+        Some(Surf::Plane { n, d }) => Some((n, d)),
+        _ => None,
+    };
+    let tol = body.size().max(1e-9) * 1e-7;
+    let array = |v: Vec3| [v.x, v.y, v.z];
+    let Some(risers) = del.iter().map(|&f| plane(f).map(|(n, d)| (array(n), d))).collect::<Option<Vec<_>>>() else { return Ok(None) };
+    let beside: Vec<_> = neighbours.iter().filter_map(|&f| plane(f).map(|(m, e)| (f, array(m), e))).collect();
+    let corners: Vec<[f64; 3]> = del
+        .iter()
+        .flat_map(|&f| crate::offset::face_edges(&rec, f))
+        .filter_map(|e| rec.edges.get(e as usize))
+        .flat_map(|e| e.vertices)
+        .filter_map(|v| rec.vertices.get(v as usize))
+        .map(|v| v.point)
+        .collect();
+    let Some((low, rise)) = solidcore_ops::level_step::level_step(&risers, &beside, &corners, tol) else { return Ok(None) };
+    // A face across one of the lower top's edges on its plane is more of that top, as Split Face
+    // leaves it: raising only this piece would stand a new step along the line.
+    let at = |f: usize| plane(f).map(|(m, e)| (array(m), e));
+    let Some(across) = neighbours_of(&rec, &BTreeSet::from([low])) else { return Ok(None) };
+    let across: Vec<_> = across.into_iter().filter_map(at).collect();
+    if at(low).is_none_or(|top| solidcore_ops::level_step::any_level(top, &across, tol)) {
+        return Ok(None);
+    }
+    let Some(healed) = crate::offset_faces_numbered(body, &[low], rise)? else { return Ok(None) };
+    let Some(history) = healed.history() else { return Ok(None) };
+    let kept: BTreeSet<usize> = history
+        .faces
+        .iter()
+        .flat_map(|f| &f.origins)
+        .filter_map(|o| match *o {
+            FaceOrigin::Face { operand: 0, face } => Some(face),
+            _ => None,
+        })
+        .collect();
+    if !(0..rec.faces.len()).all(|f| del.contains(&f) != kept.contains(&f)) {
+        return Ok(None);
+    }
+    clear_of_the_rest(body, healed).map(Some)
 }
 
 /// The heal of a selection that takes every edge round a flat face it keeps (the six cones of a
@@ -3035,13 +3087,13 @@ fn hold_end_vertices(asm: &mut Assembly) {
 
 /// Where gap vertex `v` (at `p`) of planar neighbour `f` goes when it ends a free straight edge
 /// of `f` (an edge of no other face, so only on a sheet): the nearest point near the gap where
-/// that edge's line meets the plane of another neighbour.
+/// that edge's line meets the plane of another of the faces `beside` its gap.
 #[allow(clippy::too_many_arguments)]
 fn free_end(
     asm: &Assembly,
     efaces: &HashMap<u32, Vec<usize>>,
     planes: &HashMap<usize, (Vec3, f64)>,
-    neighbours: &BTreeSet<usize>,
+    beside: &BTreeSet<usize>,
     f: usize,
     v: u32,
     p: Vec3,
@@ -3050,7 +3102,7 @@ fn free_end(
 ) -> Option<Vec3> {
     planes.get(&f)?;
     let face = asm.faces.get(f)?.as_ref()?;
-    let others: Vec<([f64; 3], f64)> = neighbours.iter().filter(|g| **g != f).filter_map(|g| planes.get(g)).map(|&(n, d)| (arr(n), d)).collect();
+    let others: Vec<([f64; 3], f64)> = beside.iter().filter(|g| **g != f).filter_map(|g| planes.get(g)).map(|&(n, d)| (arr(n), d)).collect();
     let mut best: Option<(f64, Vec3)> = None;
     for u in face.loops.iter().flatten() {
         let free = efaces.get(&u.edge).is_some_and(|fs| fs.len() == 1);
@@ -3080,6 +3132,31 @@ fn free_end(
 
 fn on_gap(efaces: &HashMap<u32, Vec<usize>>, del: &BTreeSet<usize>, e: u32) -> bool {
     efaces.get(&e).is_some_and(|fs| fs.iter().any(|x| del.contains(x)))
+}
+
+/// Per vertex of a deleted face, the faces that stay beside its gap: the deleted faces of `del`
+/// that hang together at their corners make one gap, and every other face at one of those corners
+/// is beside it. The corners of one gap share its set. `vfaces` are the faces at each vertex, `n`
+/// the number of faces.
+fn beside_gaps(n: usize, vfaces: &HashMap<u32, Vec<usize>>, del: &BTreeSet<usize>) -> HashMap<u32, std::rc::Rc<BTreeSet<usize>>> {
+    let mut gaps: Vec<usize> = (0..n).collect();
+    let deleted = |fs: &[usize]| fs.iter().copied().filter(|f| del.contains(f)).collect::<Vec<_>>();
+    for fs in vfaces.values() {
+        for pair in deleted(fs).windows(2) {
+            let [a, b] = pair[..] else { continue };
+            let (a, b) = (crate::heal::find(&mut gaps, a), crate::heal::find(&mut gaps, b));
+            if let Some(root) = gaps.get_mut(a) {
+                *root = b;
+            }
+        }
+    }
+    let of: HashMap<u32, usize> = vfaces.iter().filter_map(|(v, fs)| Some((*v, crate::heal::find(&mut gaps, *deleted(fs).first()?)))).collect();
+    let mut beside: HashMap<usize, BTreeSet<usize>> = HashMap::new();
+    for (v, gap) in &of {
+        beside.entry(*gap).or_default().extend(vfaces.get(v).into_iter().flatten().filter(|f| !del.contains(f)));
+    }
+    let beside: HashMap<usize, std::rc::Rc<BTreeSet<usize>>> = beside.into_iter().map(|(gap, faces)| (gap, std::rc::Rc::new(faces))).collect();
+    of.into_iter().filter_map(|(v, gap)| Some((v, std::rc::Rc::clone(beside.get(&gap)?)))).collect()
 }
 
 /// The straight edges [`heal`] closes mover loop `l`'s gap stretches with, between the moved
@@ -3162,7 +3239,8 @@ struct Gap {
     /// round goes they stretch past the mitre to the planes it ran along, which cut them at a
     /// slant: their closing edges there are those planes' sections of them.
     mitred: BTreeMap<usize, Wrap>,
-    /// Where each gap vertex goes: the nearest corner on all of its remaining planes.
+    /// Where each gap vertex goes: the nearest corner on all of its remaining planes, of those the
+    /// faces beside its own gap make ([`beside_gaps`]).
     moved: HashMap<u32, Vec3>,
     /// For a gap corner that stays, where the corners at the other end of its gap edges along a
     /// stretching cone go: a plane's closing edge from it reaches up to them.
@@ -3316,15 +3394,16 @@ impl Gap {
                 || movers.get(&f).is_some_and(|w| w.on_wall(arr(p), size * 1e-6))
                 || cones.get(&f).is_some_and(|k| k.on_wall(p, size * 1e-6))
         };
-        let nb: Vec<(Vec3, f64)> = neighbours.iter().filter_map(|f| planes.get(f).copied()).collect();
-        let mut corners: Vec<Vec3> = Vec::new();
-        for (i, a) in nb.iter().enumerate() {
-            for (j, b) in nb.iter().enumerate().skip(i + 1) {
-                for c in nb.iter().skip(j + 1) {
+        let nb: Vec<(usize, (Vec3, f64))> = neighbours.iter().filter_map(|f| Some((*f, *planes.get(f)?))).collect();
+        // Each with the three faces that meet there.
+        let mut corners: Vec<(Vec3, [usize; 3])> = Vec::new();
+        for (i, (fa, a)) in nb.iter().enumerate() {
+            for (j, (fb, b)) in nb.iter().enumerate().skip(i + 1) {
+                for (fc, c) in nb.iter().skip(j + 1) {
                     if let Some(x) = corner_of(*a, *b, *c)
                         && near_gap.contains(x)
                     {
-                        corners.push(x);
+                        corners.push((x, [*fa, *fb, *fc]));
                     }
                 }
                 if movers.is_empty() && cones.is_empty() {
@@ -3335,17 +3414,17 @@ impl Gap {
                     continue;
                 };
                 let (p0, u) = (Vec3::from(p0), Vec3::from(u));
-                for w in movers.values() {
+                for (m, w) in &movers {
                     for x in w.line_hits(arr(p0), arr(u), size * 1e-6).into_iter().map(Vec3::from) {
                         if x.is_finite() && near_gap.contains(x) {
-                            corners.push(x);
+                            corners.push((x, [*fa, *fb, *m]));
                         }
                     }
                 }
-                for k in cones.values() {
+                for (m, k) in &cones {
                     for x in k.line_hits(p0, u, size * 1e-6) {
                         if near_gap.contains(x) {
-                            corners.push(x);
+                            corners.push((x, [*fa, *fb, *m]));
                         }
                     }
                 }
@@ -3353,20 +3432,31 @@ impl Gap {
             // Two cones stretching towards each other across a short gap (a short slot's
             // countersink, its ends wider than the slot is long) meet before the planes beyond
             // them: where each plane crosses the plane of their meeting.
-            for (i, (_, k)) in cones.iter().enumerate() {
-                for (_, o) in cones.iter().skip(i + 1) {
+            for (i, (fk, k)) in cones.iter().enumerate() {
+                for (fo, o) in cones.iter().skip(i + 1) {
                     let Some(mid) = k.meeting(o, size * 1e-6) else { continue };
                     let Some((p0, u)) = solidcore_ops::cylinder_circle::plane_pair_line(arr(a.0), a.1, arr(mid.0), mid.1, 1e-6) else {
                         continue;
                     };
                     for x in k.line_hits(Vec3::from(p0), Vec3::from(u), size * 1e-6) {
                         if near_gap.contains(x) && o.on_wall(x, size * 1e-6) {
-                            corners.push(x);
+                            corners.push((x, [*fa, *fk, *fo]));
                         }
                     }
                 }
             }
         }
+        // The corners (those `on_all` takes) of the gap vertex `v` is on. A pick can leave several
+        // gaps apart from each other (the floor rounds of two pockets, or of the four corners where
+        // walls cross). Each closes on its own, as when picked alone: a corner made by a face of
+        // another gap is no corner of this one, however near it lies (the next pocket's floor, 1 mm
+        // higher on the same wall planes, #38573; the next corner's wall, a wall's thickness away,
+        // or the end of a round on the same cylinder, #38574).
+        let beside = beside_gaps(rec.faces.len(), &vfaces, del);
+        let corners_at = |v: u32, on_all: &dyn Fn(Vec3) -> bool| -> Vec<Vec3> {
+            let Some(own) = beside.get(&v) else { return Vec::new() };
+            corners.iter().filter(|(c, by)| by.iter().all(|f| own.contains(f)) && on_all(*c)).map(|(c, _)| *c).collect()
+        };
         let mut moved: HashMap<u32, Vec3> = HashMap::new();
         let mut dropped: HashSet<u32> = HashSet::new();
         let mut untaken: HashSet<usize> = HashSet::new();
@@ -3400,8 +3490,8 @@ impl Gap {
                 }
                 let p = asm.point(*v).ok_or_else(|| fail("vertex"))?;
                 let on_all = |c: Vec3| kp.iter().all(|plane| on_plane(c, *plane, size * 1e-6));
-                if let Some(c) = corners.iter().filter(|c| on_all(**c)).min_by(|a, b| a.dist(p).total_cmp(&b.dist(p))) {
-                    moved.insert(*v, *c);
+                if let Some(c) = corners_at(*v, &on_all).into_iter().min_by(|a, b| a.dist(p).total_cmp(&b.dist(p))) {
+                    moved.insert(*v, c);
                 }
                 continue;
             }
@@ -3431,12 +3521,12 @@ impl Gap {
             // two sheets, open at its ends, #26563): it slides along that edge to where the edge
             // meets another neighbour's plane, not to a corner elsewhere on its plane.
             if let [f] = keep[..]
-                && let Some(c) = free_end(&asm, &efaces, &planes, &neighbours, f, *v, p, near_gap, size)
+                && let Some(c) = beside.get(v).and_then(|own| free_end(&asm, &efaces, &planes, own, f, *v, p, near_gap, size))
             {
                 moved.insert(*v, c);
                 continue;
             }
-            let mut fits: Vec<Vec3> = corners.iter().copied().filter(|c| keep.iter().all(|x| on(*c, *x))).collect();
+            let mut fits = corners_at(*v, &|c| keep.iter().all(|x| on(c, *x)));
             // A line can cross a cone twice as far either way from a corner on it (a countersink's
             // corner between them): the corner goes the way the deleted face lay.
             if keep.iter().any(|x| cones.contains_key(x)) {
@@ -3490,13 +3580,11 @@ impl Gap {
                 let met: Vec<&Cone> = cones.values().filter(|k| k.on_wall(c, tol)).collect();
                 let stay_planes: Vec<(Vec3, f64)> = vfaces.get(&stay).into_iter().flatten().filter_map(|f| planes.get(f).copied()).collect();
                 let by = match met[..] {
-                    [k, o] => corners
-                        .iter()
-                        .copied()
-                        .filter(|x| {
-                            x.dist(c) > tol && k.on_wall(*x, tol) && o.on_wall(*x, tol) && stay_planes.iter().any(|pl| on_plane(*x, *pl, tol))
-                        })
-                        .min_by(|x, y| x.dist(c).total_cmp(&y.dist(c))),
+                    [k, o] => corners_at(stay, &|x| {
+                        x.dist(c) > tol && k.on_wall(x, tol) && o.on_wall(x, tol) && stay_planes.iter().any(|pl| on_plane(x, *pl, tol))
+                    })
+                    .into_iter()
+                    .min_by(|x, y| x.dist(c).total_cmp(&y.dist(c))),
                     _ => None,
                 };
                 slides.entry(stay).or_default().extend(by.into_iter().chain(std::iter::once(c)));
@@ -7776,5 +7864,59 @@ mod tests {
             assert_eq!(upper_y.len(), 1, "{what}: {upper_y:?}");
             assert_eq!(crate::with_same_surface(&after, &upper_y), upper_y, "{what}: the +Y side's upper piece alone");
         }
+    }
+
+    /// #44293: the riser of a 0.05 mm step between two flat tops, picked alone on an imported
+    /// part, levels the step at the higher top: the 60 × 40 block is 20.05 high. Picked from
+    /// either side, and with growing on, which adds no face to the pick.
+    #[test]
+    fn a_step_between_two_flat_tops_is_levelled_by_its_riser_alone() {
+        for high_side in [30.0, 0.0] {
+            let block = box_solid(Vec3::ZERO, Vec3::new(60.0, 40.0, 20.0)).unwrap();
+            let pad = box_solid(Vec3::new(high_side, 0.0, 0.0), Vec3::new(high_side + 30.0, 40.0, 20.05)).unwrap();
+            let stepped = step_roundtrip(&boolean(&block, &pad, BoolOp::Union).unwrap().unwrap());
+            let riser = picked_faces(&stepped, &[Vec3::new(30.0, 20.0, 20.025)]);
+
+            let healed = delete_faces(&stepped, &riser).unwrap();
+            assert_eq!((healed.face_count(), healed.edge_count()), (6, 12));
+            assert!(crate::failing_check(&healed).unwrap().passed());
+            let measured = healed.volume_at(1e-8).unwrap();
+            assert!((measured - 48_120.0).abs() < 1e-6, "{measured}");
+
+            let grown = super::delete_faces_grown(&stepped, &riser).unwrap();
+            assert!(grown.added.is_empty(), "{:?}", grown.added);
+            assert_eq!(grown.body.face_count(), 6);
+        }
+    }
+
+    /// A lower top split across the step's direction (Split Face): raising the piece beside the
+    /// riser alone would stand a new step along the split line, so the pick is refused.
+    #[test]
+    fn a_step_whose_lower_top_is_split_across_is_refused() {
+        let block = box_solid(Vec3::ZERO, Vec3::new(60.0, 40.0, 20.0)).unwrap();
+        let pad = box_solid(Vec3::new(30.0, 0.0, 0.0), Vec3::new(60.0, 40.0, 21.0)).unwrap();
+        let stepped = boolean(&block, &pad, BoolOp::Union).unwrap().unwrap();
+        let top = picked_faces(&stepped, &[Vec3::new(15.0, 20.0, 20.0)]);
+        let across = crate::splitface::SplitTool::Plane(solidcore_record::Plane { origin: Vec3::new(15.0, 0.0, 0.0), ..solidcore_record::Plane::YZ });
+        let split = crate::split_faces(&stepped, &top, &across).unwrap();
+        let riser = picked_faces(&split, &[Vec3::new(30.0, 20.0, 20.5)]);
+
+        assert!(delete_faces(&split, &riser).is_err());
+    }
+
+    /// A rib raised across a block leaves two low tops on one plane: levelling the step on one
+    /// side of it takes that side's riser and leaves the other side's step as it was.
+    #[test]
+    fn levelling_one_step_of_a_rib_leaves_the_other() {
+        let block = box_solid(Vec3::ZERO, Vec3::new(90.0, 40.0, 20.0)).unwrap();
+        let rib = box_solid(Vec3::new(30.0, 0.0, 0.0), Vec3::new(60.0, 40.0, 20.05)).unwrap();
+        let ribbed = boolean(&block, &rib, BoolOp::Union).unwrap().unwrap();
+        let riser = picked_faces(&ribbed, &[Vec3::new(30.0, 20.0, 20.025)]);
+
+        let healed = delete_faces(&ribbed, &riser).unwrap();
+        assert_eq!(healed.face_count(), 8);
+        assert!(crate::failing_check(&healed).unwrap().passed());
+        let measured = healed.volume_at(1e-8).unwrap();
+        assert!((measured - 72_120.0).abs() < 1e-6, "{measured}");
     }
 }
