@@ -2918,8 +2918,10 @@ pub fn adopt(app: &mut SolveApp, session: Session) -> bool {
 }
 
 /// The design rebuilt from a [`Session::provisional`] one that the active tab shows takes its
-/// place there: the tab, its views and its camera stay as the person left them.
-pub(crate) fn replace_provisional(app: &mut SolveApp, session: Session) -> bool {
+/// place there: the tab, its views, its camera and which named view was restored last stay as the
+/// person left them.
+pub(crate) fn replace_provisional(app: &mut SolveApp, mut session: Session) -> bool {
+    session.shown_view = app.session.shown_view.clone();
     app.session.provisional && take_in_active(app, session, false)
 }
 
@@ -2932,6 +2934,7 @@ pub(crate) fn replace_provisional_behind(app: &mut SolveApp, tab: u64, mut sessi
         return false;
     }
     let rev = slot.session.revision;
+    session.shown_view = slot.session.shown_view.take();
     slot.session.replace_design(session);
     slot.session.invalidate_view(rev);
     slot.link_stamps.clear();

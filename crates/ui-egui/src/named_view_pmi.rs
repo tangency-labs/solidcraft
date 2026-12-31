@@ -120,6 +120,8 @@ pub(crate) fn set(app: &mut SolveApp, params: &Value) {
     let command = if show { "view.pmi.add" } else { "view.pmi.remove" };
     match app.run(command, json!({"views": [view], "items": params["items"]})) {
         Err(why) => app.set_status(why, true),
+        // It runs once the design is rebuilt, and the status line says so.
+        Ok(reply) if reply["waiting_for_rebuild"] == true => {}
         Ok(_) => {
             let said = match (show, first) {
                 (true, true) => tr!("ui.view_pmi_first", view = view),

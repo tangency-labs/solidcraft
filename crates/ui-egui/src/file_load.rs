@@ -2570,14 +2570,15 @@ pub(crate) fn run_after_rebuild(app: &mut SolveApp) {
     let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut app.rebuild_queue).into_iter().partition(|(t, _, _)| *t == tab);
     app.rebuild_queue = rest;
     for (_, id, params) in mine {
-        let camera = app.session.camera;
+        let (camera, shown_view) = (app.session.camera, app.session.shown_view.clone());
         if let Err(e) = app.run(&id, params) {
             app.set_status(crate::friendly_error(&id, &e), true);
         }
         // Only for the view's PMI ([`show_pmi_after_rebuild`]): the view turned when it was restored,
-        // and stays where the person took it since.
+        // and stays where the person took it since. A view without PMI may have been restored after it.
         if id == "view.apply" {
             app.session.camera = camera;
+            app.session.shown_view = shown_view;
         }
     }
 }
@@ -6006,6 +6007,7 @@ M30
             for (name, id) in [("First", datums[0]), ("Second", datums[1])] {
                 part.execute("view.save", &json!({"name": name, "camera": camera, "pmi": [{"kind": "datum", "id": id}]})).unwrap();
             }
+            part.execute("view.save", &json!({"name": "Camera", "camera": camera})).unwrap();
             (part, datums)
         };
         let shows =
@@ -6036,6 +6038,29 @@ M30
         assert_eq!(app.cam, turned, "the view the person turned stays");
         app.run("edit.undo", json!({})).unwrap();
         assert_eq!(shows(&app, ids), [true, true], "one undo step, as in any design");
+
+        // After a view with PMI, one that keeps its camera only or a standard one: the PMI stays as the
+        // first shows it, and new PMI joins none. What is added to a view meanwhile waits for the design.
+        for last in ["Camera", "Top"] {
+            let mut app = SolveApp::new(Session::default(), Default::default());
+            let (mut saved, shown) = part();
+            saved.provisional = true;
+            saved.read_only = true;
+            assert!(crate::documents::adopt(&mut app, saved));
+            let added = json!({"view": "Second", "items": [{"kind": "datum", "id": shown[0]}], "show": true});
+            crate::named_view_pmi::set(&mut app, &added);
+            assert_eq!(app.rebuild_queue.len(), 1, "it waits");
+            assert_eq!(app.status.as_ref().map(|s| s.0.contains("Added to view")), Some(false), "{:?}", app.status);
+            crate::browser::restore_view(&mut app, "First");
+            crate::browser::restore_view(&mut app, last);
+            assert_eq!(crate::named_view_pmi::joined(&app), None);
+            let (rebuilt, ids) = part();
+            assert!(crate::documents::replace_provisional(&mut app, rebuilt));
+            run_after_rebuild(&mut app);
+            assert_eq!((shows(&app, ids), crate::named_view_pmi::joined(&app)), ([true, false], None), "{last}");
+            let second = app.session.doc.named_views.iter().find(|v| v.name == "Second").unwrap();
+            assert_eq!(second.pmi.as_ref().map(Vec::len), Some(2), "{last}");
+        }
     }
 
     #[test]

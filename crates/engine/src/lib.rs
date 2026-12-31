@@ -2855,9 +2855,9 @@ pub fn thickness_far(min: f64, max: Option<f64>) -> f64 {
 /// Whether the command `id` waits for the rebuild of a [`Session::provisional`] design (it is
 /// refused there with [`PROVISIONAL_REFUSAL`], and the app runs it once the rebuild is in): every
 /// command but the view's, what the document says of itself, and those that put another design
-/// in its place.
+/// in its place. Which PMI a named view shows is an edit of the design, so it waits.
 pub fn waits_for_rebuild(id: &str) -> bool {
-    !(id.starts_with("view.")
+    !((id.starts_with("view.") && !matches!(id, "view.pmi.add" | "view.pmi.remove"))
         || matches!(id, "doc.info" | "document.inspect" | "document.revision" | "engine.commands" | "file.new" | "doc.open" | "doc.recover"))
 }
 
