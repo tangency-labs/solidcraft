@@ -462,13 +462,21 @@ fn a_g3_limit_in_the_details_moves_the_order_as_the_command_does() {
 }
 
 /// The gap limit is shown to its own size (#44727), not as 0.00 with the two decimals lengths have
-/// at first, also in inches; a limit those decimals show keeps them.
+/// at first, also in inches and past the eight places lengths have at most; a limit those decimals
+/// show keeps them.
 #[test]
 fn a_small_gap_limit_is_shown_as_it_is() {
     let mut h = side_and_hood(true);
     h.app.viewport_status.open_key = Some(crate::viewport_status::identity(&h.app.session.status_items()[0]));
     assert_eq!(h.app.preferences.length_decimals, 2);
-    for (units, limit, shown) in [("mm", 1e-3, "0.001"), ("mm", 0.0125, "0.0125"), ("mm", 0.5, "0.50"), ("in", 1e-3, "0.0000394")] {
+    for (units, limit, shown) in [
+        ("mm", 1e-3, "0.001"),
+        ("mm", 0.0125, "0.0125"),
+        ("mm", 0.5, "0.50"),
+        ("in", 1e-3, "0.0000394"),
+        ("m", 1e-6, "0.000000001"),
+        ("m", 1e-10, "1.00e-13"),
+    ] {
         h.app.session.doc_mut().units = units.into();
         set_detail(&mut h, "gap", limit);
         h.settle();
