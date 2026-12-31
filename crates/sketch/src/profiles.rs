@@ -288,21 +288,28 @@ fn same_circle(c: Vec2, r: f64, c2: Vec2, r2: f64, tol: f64) -> bool {
 }
 
 /// Whether a line piece and an arc piece between the same two nodes are one path: they stay within
-/// twice `tol` of each other, and the turns at their two ends disagree on which side of the line
-/// the arc runs.
+/// twice `tol` of each other, and either what lies between them is thinner than [`MERGE_TOL`] or
+/// the turns at their two ends disagree on which side of the line the arc runs.
+///
+/// A circle half a millionth above a line crosses it twice, some thousandths apart, with nothing
+/// between the two that is wide enough to be a region.
 ///
 /// A circle a few millionths above a line crosses it twice, some hundredths apart. The end of a
 /// curve drawn to the touch between the two crossings lies on both and cuts both there. At that
 /// node the arc runs along the line or down towards it, and at the crossing it lies above it, so
 /// the turns at the two nodes disagree and the walk around the circle's region finds no way
-/// through. Where both ends agree the arc bounds a region with the line, however thin: it leaves
-/// the line at both, or is so flat that it runs along it at both.
+/// through. Where both ends agree a wider arc bounds a region with the line: it leaves the line at
+/// both, or is so flat that it runs along it at both.
 fn touches_along(line: &Edge, arc: &Edge, tol: f64) -> bool {
     let Seg2::Line { a, b } = line.seg else { return false };
     let along = if line.u == arc.u { arc.seg } else { arc.seg.reversed() };
     let beside = |p: Vec2| side_of(&Shape::Line { a, b }, p).abs() <= 2.0 * tol;
     if line.u == line.v || ![along.start(), along.mid(), along.end()].into_iter().all(beside) {
         return false;
+    }
+    let (between, around) = (area_about_start(&[line.seg, along.reversed()]).abs(), chord(&line.seg) + along.length());
+    if 2.0 * between <= MERGE_TOL * around {
+        return true;
     }
     // How far the arc turns off the line at either end, towards the side it bows to.
     let bend = curvature(&along);
@@ -7576,7 +7583,9 @@ mod tests {
     fn hairline_slivers_between_picked_regions_are_taken_along() {
         let sk: Sketch = serde_json::from_str(r#"{"constraints":[{"c":0,"id":"k6","param":"d43","type":"diameter","value":1.5},{"c":1,"id":"k10","param":"d41","text":[0.7198819140348505,0.8702222874704866],"type":"diameter","value":1.5},{"id":"k11","l":2,"type":"horizontal"},{"id":"k12","l":4,"type":"horizontal"},{"id":"k13","l":3,"type":"vertical"},{"id":"k14","l":5,"type":"vertical"},{"id":"k15","l":6,"p":7,"type":"midpoint"},{"id":"k16","l":2,"param":"d42","type":"length","value":5.0},{"id":"k19","l":8,"type":"vertical"},{"id":"k20","l":8,"param":"d44","type":"length","value":1.0},{"c":0,"id":"k21","p":10,"type":"point_on_curve"},{"c":9,"id":"k22","p":10,"type":"point_on_curve"},{"c":1,"id":"k23","p":12,"type":"point_on_curve"},{"c":10,"id":"k24","p":12,"type":"point_on_curve"}],"counters":{"a":2,"c":2,"k":24,"l":11,"p":7},"curves":[{"c":1,"construction":false,"id":"c1","r":0.75,"type":"circle"},{"c":2,"construction":false,"id":"c2","r":0.75,"type":"circle"},{"a":3,"b":4,"construction":false,"id":"l4","type":"line"},{"a":4,"b":5,"construction":false,"id":"l5","type":"line"},{"a":5,"b":6,"construction":false,"id":"l6","type":"line"},{"a":6,"b":3,"construction":false,"id":"l7","type":"line"},{"a":3,"b":5,"construction":true,"id":"l8","type":"line"},{"a":4,"b":6,"construction":true,"id":"l9","type":"line"},{"a":8,"b":9,"construction":false,"id":"l11","type":"line"},{"a":3,"b":6,"c":11,"construction":false,"id":"a1","reversed":true,"type":"arc"},{"a":5,"b":4,"c":13,"construction":false,"id":"a2","type":"arc"}],"points":[{"fixed":true,"id":"origin","pos":[0.0,0.0]},{"fixed":false,"id":"c1.center","pos":[32.45,7.698628719231746]},{"fixed":false,"id":"c2.center","pos":[37.45,7.698628719231746]},{"fixed":false,"id":"p1","pos":[32.45,6.95]},{"fixed":false,"id":"p2","pos":[37.45,6.95]},{"fixed":false,"id":"p3","pos":[37.45,8.447257438463492]},{"fixed":false,"id":"p4","pos":[32.45,8.447257438463492]},{"fixed":false,"id":"p5","pos":[34.95,7.698628719231746]},{"fixed":false,"id":"l11.start","pos":[34.95,5.95]},{"fixed":false,"id":"l11.end","pos":[34.95,6.95]},{"fixed":false,"id":"p6","pos":[33.19982864156647,7.682597241240228]},{"fixed":false,"id":"a1.center","pos":[32.451370340253256,7.6986287192317295]},{"fixed":false,"id":"p7","pos":[36.7006805684385,7.6666851833544944]},{"fixed":false,"id":"a2.center","pos":[37.44862872851365,7.69862871923171]}]}"#).unwrap();
         let all: Vec<Region2> = find_profiles(&sk).into_iter().map(|p| p.region).collect();
-        assert_eq!(all.len(), 15);
+        // Not among them: the four caps where a circle passes less than the merge tolerance over a
+        // short side, 2.3e-9 mm² each and 8.4e-7 mm wide.
+        assert_eq!(all.len(), 11);
         let near = |r: &Region2, x: f64| (r.centroid().x - x).abs() < 1e-3 && (r.area() - 0.883).abs() < 1e-3;
         let halves: Vec<Region2> = [37.768, 37.132].iter().map(|&x| all.iter().find(|r| near(r, x)).unwrap().clone()).collect();
         let with = with_slivers_between(&all, &halves);
