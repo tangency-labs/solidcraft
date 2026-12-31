@@ -31,8 +31,8 @@ use super::agents;
 use super::backend::ToolStatus;
 use super::context::Context as Chips;
 use super::{
-    AgentChat, Item, MAX_PENDING, MAX_PROMPT, Pending, State, bridge_allow_paths, cancel, cancel_on, decline_all, decline_all_on, end_turn,
-    end_turn_on, shown, start_turn_with_on, typed_request,
+    AgentChat, Item, MAX_PENDING, MAX_PROMPT, Pending, State, cancel, cancel_on, decline_all, decline_all_on, end_turn, end_turn_on, shown,
+    start_turn_with_on, take_back_running_call, take_back_running_call_on, typed_request,
 };
 use crate::SolveApp;
 use crate::control::{ControlRequest, ControlResponse};
@@ -528,10 +528,10 @@ fn place(chat: &mut AgentChat, session: &Session, target_tab: Option<u64>, plan:
     chat.chips_version += 1;
     let at = chat.items.len().checked_sub(1);
     if matches!(plan, Plan::Start) {
-        start_turn_with_on(chat, session, target_tab, text, false, at, Vec::new(), None, None, None);
+        start_turn_with_on(chat, session, target_tab, text.into(), false, at, Vec::new(), None, None, None);
     } else {
         let request = typed_request(&text);
-        chat.queued = Some((text, false, at, Vec::new(), request));
+        chat.queued = Some((text.into(), false, at, Vec::new(), request));
     }
     at
 }
@@ -697,14 +697,7 @@ fn resolve_agent<'a>(entries: &'a [agents::Entry], wanted: &str) -> Result<&'a a
 /// Clear conversation history and state on `chat` (leaving the person's unsent composer draft,
 /// picks and attachments untouched) and either switch to `switch_agent` or start a fresh session
 /// on the live backend.
-fn clear_conversation(
-    chat: &mut AgentChat,
-    session: &mut Session,
-    running: bool,
-    allow_paths: &[std::path::PathBuf],
-    instructions: &str,
-    switch_agent: Option<String>,
-) {
+fn clear_conversation(chat: &mut AgentChat, session: &mut Session, running: bool, instructions: &str, switch_agent: Option<String>) {
     chat.confirm_new = false;
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -754,7 +747,6 @@ fn clear_conversation(
         if let Some(b) = chat.backend.as_mut() {
             b.set_instructions(instructions);
             chat.synced_instructions = Some(instructions.to_owned());
-            b.set_allow_paths(allow_paths);
             b.new_session();
         }
     } else if chat.backend.is_none() && matches!(chat.state(), State::Failed | State::Exited) {
@@ -765,7 +757,8 @@ fn clear_conversation(
 
 /// `assistant.reset {document?, agent?}` (#24085): stop any running turn cleanly, clear the tab's
 /// conversation to a fresh zero-context session (leaving the person's unsent composer text, picks,
-/// attachments and the design geometry untouched), and optionally switch the tab's selected agent
+/// attachments and the design geometry untouched, except that a script or batch stopped halfway is
+/// undone as New chat does it), and optionally switch the tab's selected agent
 /// profile.
 pub(crate) fn reset(app: &mut SolveApp, q: AssistantReset) -> Result<Value, String> {
     require_shown(app)?;
@@ -779,7 +772,6 @@ pub(crate) fn reset(app: &mut SolveApp, q: AssistantReset) -> Result<Value, Stri
         Some(wanted) => Some(resolve_agent(&entries, wanted)?.id.clone()),
         None => None,
     };
-    let allow_paths = bridge_allow_paths(&app.preferences.agent_allowed_paths);
     let instructions = app.preferences.agent_instructions.clone();
     let default_agent = app.preferences.agent_default.clone();
     if tab.active || shared {
@@ -788,19 +780,23 @@ pub(crate) fn reset(app: &mut SolveApp, q: AssistantReset) -> Result<Value, Stri
             cancel(app);
         }
         decline_all(app, "the chat was reset");
-        end_turn(app);
         app.chat_jobs.cancel_all();
         if shared {
             for slot in app.docs.background_mut() {
                 slot.jobs.chat_jobs.cancel_all();
             }
         }
+        let taken_back = take_back_running_call(app);
+        end_turn(app);
         if tab.active {
-            clear_conversation(&mut app.agent_chat, &mut app.session, running, &allow_paths, &instructions, switch_agent);
+            clear_conversation(&mut app.agent_chat, &mut app.session, running, &instructions, switch_agent);
         } else {
             let SolveApp { agent_chat, docs, .. } = app;
             let Some(slot) = docs.slot_mut(tab.index) else { return Err(gone()) };
-            clear_conversation(agent_chat, &mut slot.session, running, &allow_paths, &instructions, switch_agent);
+            clear_conversation(agent_chat, &mut slot.session, running, &instructions, switch_agent);
+        }
+        if let Some(text) = taken_back {
+            app.agent_chat.notice(text, false);
         }
         if shared {
             crate::documents::release_idle_background_forms(app);
@@ -812,11 +808,22 @@ pub(crate) fn reset(app: &mut SolveApp, q: AssistantReset) -> Result<Value, Stri
             cancel_on(&mut slot.agent_chat);
         }
         decline_all_on(&mut slot.agent_chat, "the chat was reset");
-        end_turn_on(&mut slot.agent_chat, &mut slot.session);
         slot.jobs.chat_jobs.cancel_all();
-        clear_conversation(&mut slot.agent_chat, &mut slot.session, running, &allow_paths, &instructions, switch_agent);
+        let (taken_back, form_restored) = take_back_running_call_on(&mut slot.agent_chat, &mut slot.session);
+        if form_restored {
+            slot.clear_forms();
+        }
+        end_turn_on(&mut slot.agent_chat, &mut slot.session);
+        clear_conversation(&mut slot.agent_chat, &mut slot.session, running, &instructions, switch_agent);
+        if let Some(text) = taken_back {
+            slot.agent_chat.notice(text, false);
+        }
         crate::documents::release_idle_background_forms(app);
     }
+    // Going back over a new or opened design brings back the one before, with its own id, title
+    // and path.
+    let open = tabs(app);
+    let tab = open.iter().find(|t| t.tab_id == tab.tab_id).unwrap_or(tab);
     let effective_agent = with_chat(app, tab, shared, |chat, _| {
         agents::pick_entry(&entries, chat.agent_id.as_deref(), &default_agent).map(|e| e.id).or_else(|| chat.agent_id.clone())
     })
@@ -1311,7 +1318,7 @@ mod tests {
         let held = send_to(&mut app, &ctx, None, "when ready").expect("held");
         assert_eq!(held["status"], "waiting_for_agent", "{held}");
         assert!(probe.calls().is_empty());
-        assert!(matches!(&app.agent_chat.queued, Some((text, ..)) if text == "when ready"));
+        assert!(matches!(&app.agent_chat.queued, Some((prompt, ..)) if prompt.words == "when ready"));
         let error = send_to(&mut app, &ctx, None, "another").expect_err("one message waits already");
         assert!(error.contains("already waits"), "{error}");
         // Stop takes the waiting prompt back: nothing runs when the agent is ready.
