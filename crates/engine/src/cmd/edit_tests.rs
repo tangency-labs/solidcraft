@@ -9354,7 +9354,7 @@ fn a_sketch_on_a_plane_on_a_face_that_comes_later_still_builds() {
     run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Base"}));
     let plane = run(&mut s, "construct.plane.offset", json!({"base": {"face": [30, 10, 10]}, "offset": 5, "name": "P"}))["feature"].clone();
     run(&mut s, "sketch.create", json!({"plane": "P", "name": "S"}));
-    run(&mut s, "sketch.circle", json!({"center": [0, 0], "radius": 2}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 2}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 3, "operation": "new", "body_name": "Pin"}));
     let pin = |s: &Session| {
@@ -9377,7 +9377,7 @@ fn a_sketch_redefined_onto_a_later_plane_on_a_face_moves_after_it() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Base"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
-    run(&mut s, "sketch.circle", json!({"center": [0, 0], "radius": 2}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 2}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "construct.plane.offset", json!({"base": {"face": [30, 10, 10]}, "offset": 5, "name": "P"}));
     let reply = run(&mut s, "sketch.redefine", json!({"sketch": "S", "plane": "P"}));
