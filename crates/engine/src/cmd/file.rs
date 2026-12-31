@@ -23,6 +23,7 @@ use std::io::Cursor;
 
 use serde_json::{Value, json};
 use solidcraft_doc::Document;
+use solidcraft_doc::kernel_stamp::RunsOn;
 use solidcraft_io::formats::{self, BrepRead, ImportTarget, MeshRead, ReadOptions};
 use solidcraft_io::{DesignContainerReader, Format, StepAssemblyOptions, StepAssemblyRoot};
 
@@ -553,7 +554,7 @@ fn new_doc(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let name = str_(p, "name").unwrap_or("Untitled");
     let lost = s.is_dirty();
-    s.replace_design(Session::new(Document::new(name)));
+    s.replace_design(Session::new_design(name));
     // A name given here is the user's own, so Save As keeps it (#4907); "Untitled" is none.
     s.user_named = !name.trim().is_empty() && name.trim() != DEFAULT_NAME;
     let reply = NewDesignResult {
@@ -1192,6 +1193,7 @@ fn open_step(
     if let Some((doc, saved, mut reply)) = cache.and_then(|cache| cache.read(&key)) {
         // The cache holds an import template. A fresh session owns its tracking
         // identity without changing the cached authored design.
+        let doc = Document { runs_on: RunsOn::for_new_designs(), ..doc };
         let mut fresh = Session::opened_validating(doc, Some(&saved), validation);
         // An import is still an unsaved design, with the same dirty state as a cold import.
         fresh.saved = std::sync::Arc::new(Document::new(&stem));
@@ -1207,7 +1209,7 @@ fn open_step(
         }
         return Ok((fresh, with_memory_warning(reply, warning)));
     }
-    let mut fresh = Session::new(Document::new(&stem));
+    let mut fresh = Session::new_design(&stem);
     fresh.set_validation(validation);
     let mut reply = add_step_bytes(&mut fresh, path, None, &options, &bytes, profiled, &mut None)?;
     reply["import_reused"] = json!(false);
@@ -2794,7 +2796,13 @@ fn take_units(fresh: &mut Session, units: Option<&Value>) -> Result<()> {
     Ok(())
 }
 
+/// `doc.open`. The design in the file is not the one open now: it, its saved model and what was kept
+/// of it are read on the program's kernels, also where the open one runs on a kernel of its own.
 fn open(s: &mut Session, p: &Value) -> Result<Value> {
+    solidcraft_kernel::held_kernel::on_the_programs(|| open_on_the_programs(s, p))
+}
+
+fn open_on_the_programs(s: &mut Session, p: &Value) -> Result<Value> {
     // The window opens the tab and takes the option off before this runs (see `new_doc`).
     if p.get("new_tab").and_then(Value::as_bool) == Some(true) {
         return Err(bad("doc.open", NEW_TAB_NEEDS_TABS));
@@ -2848,7 +2856,7 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let Some(command) = drawing {
         let stem = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| "Untitled".into());
-        let mut fresh = Session::new(Document::new(&stem));
+        let mut fresh = Session::new_design(&stem);
         fresh.set_validation(s.validation());
         let mut params = json!({"path": path});
         if let Some(placement) = svg_placement {
@@ -2879,7 +2887,7 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     if solidcraft_io::is_point_cloud_path(path) {
         // A new, unsaved design holding the points.
         let stem = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| "Untitled".into());
-        let mut fresh = Session::new(Document::new(&stem));
+        let mut fresh = Session::new_design(&stem);
         let mut q = serde_json::Map::new();
         q.insert("path".into(), json!(path));
         for k in ["units", "max_points"] {
@@ -2926,49 +2934,53 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
         }
         // A new, unsaved design holding the file's bodies.
         let stem = import::file_stem_name(std::path::Path::new(path)).unwrap_or_else(|| "Untitled".into());
-        let (mut fresh, mut r) = if solidcraft_io::is_kicad_path(path) {
-            // KiCad is read into a fresh design here, as a mesh file is.
-            let mut fresh = Session::new(Document::new(&stem));
-            fresh.set_validation(s.validation());
-            let r = add_kicad(&mut fresh, path, None, &kicad_options(p, "doc.open")?, true)?;
-            // The caller named this board: Update Links may read it again in this session.
-            if let Some(board) = r["board_path"].as_str() {
-                super::component_link::allow_linked_file(s, std::path::Path::new(board));
-            }
-            (fresh, r)
-        } else if solidcraft_io::is_step_path(path) {
-            open_step(path, p, import_cache().as_ref(), s.validation())?
-        } else {
-            let mut fresh = Session::new(Document::new(&stem));
-            fresh.set_validation(s.validation());
-            // `units` is checked on either route: an OpenUSD file states its own.
-            let file_units = mesh_units(p, path, "doc.open")?;
-            let r = if geometry == solidcraft_io::UsdGeometry::Exact {
-                add_usd_exact(&mut fresh, path, None, mesh_up(p, path, "doc.open")?, mesh_origin(p, "doc.open")?)?
-            } else {
-                add_mesh(&mut fresh, path, None, mesh_up(p, path, "doc.open")?, file_units, mesh_origin(p, "doc.open")?, None)?
-            };
-            (fresh, r)
-        };
-        // A script's next command works on the parts as their check left them, whether the file was
-        // read now or its import was kept (#38276). Before the design is replaced: that stops the
-        // session's token, which the wait polls.
-        if s.answers_import_checks() {
-            add_import_check_warnings(&mut fresh, &s.stop_token(), &mut r);
-        }
-        // The design is the file: its component is the one being worked in.
-        if let Some(c) = r["component"].as_u64() {
-            if unlocked {
-                import::release_contents(&mut fresh, c);
-                if let Some(reply) = r.as_object_mut() {
-                    reply.remove("rigid_members");
+        // Read and built on that design's kernel, as an insert into it is.
+        let (fresh, r) = RunsOn::for_new_designs().run(|| -> Result<_> {
+            let (mut fresh, mut r) = if solidcraft_io::is_kicad_path(path) {
+                // KiCad is read into a fresh design here, as a mesh file is.
+                let mut fresh = Session::new_design(&stem);
+                fresh.set_validation(s.validation());
+                let r = add_kicad(&mut fresh, path, None, &kicad_options(p, "doc.open")?, true)?;
+                // The caller named this board: Update Links may read it again in this session.
+                if let Some(board) = r["board_path"].as_str() {
+                    super::component_link::allow_linked_file(s, std::path::Path::new(board));
                 }
+                (fresh, r)
+            } else if solidcraft_io::is_step_path(path) {
+                open_step(path, p, import_cache().as_ref(), s.validation())?
+            } else {
+                let mut fresh = Session::new_design(&stem);
+                fresh.set_validation(s.validation());
+                // `units` is checked on either route: an OpenUSD file states its own.
+                let file_units = mesh_units(p, path, "doc.open")?;
+                let r = if geometry == solidcraft_io::UsdGeometry::Exact {
+                    add_usd_exact(&mut fresh, path, None, mesh_up(p, path, "doc.open")?, mesh_origin(p, "doc.open")?)?
+                } else {
+                    add_mesh(&mut fresh, path, None, mesh_up(p, path, "doc.open")?, file_units, mesh_origin(p, "doc.open")?, None)?
+                };
+                (fresh, r)
+            };
+            // A script's next command works on the parts as their check left them, whether the file was
+            // read now or its import was kept (#38276). Before the design is replaced: that stops the
+            // session's token, which the wait polls.
+            if s.answers_import_checks() {
+                add_import_check_warnings(&mut fresh, &s.stop_token(), &mut r);
             }
-            fresh.active_component = c;
-            fresh.active_occurrence_path = Some(fresh.doc.first_path(c));
-        }
-        take_units(&mut fresh, units)?;
-        fresh.opened_from_import();
+            // The design is the file: its component is the one being worked in.
+            if let Some(c) = r["component"].as_u64() {
+                if unlocked {
+                    import::release_contents(&mut fresh, c);
+                    if let Some(reply) = r.as_object_mut() {
+                        reply.remove("rigid_members");
+                    }
+                }
+                fresh.active_component = c;
+                fresh.active_occurrence_path = Some(fresh.doc.first_path(c));
+            }
+            take_units(&mut fresh, units)?;
+            fresh.opened_from_import();
+            Ok((fresh, r))
+        })?;
         s.replace_design(fresh);
         let errors = s.model.results.iter().filter(|r| r.error.is_some()).count();
         let r: ImportedFile = reply_from(r, "the import")?;
@@ -3001,75 +3013,114 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
         }));
     }
     let read_only = bool_(p, "read_only").unwrap_or(false);
-    let verify = bool_(p, "verify").unwrap_or(false);
-    // One reading of the file gives the document, the model (none for a signed file: it is
-    // evaluated from its timeline, never from a cache the signature does not cover), the
-    // provenance records and the signature check.
-    // A window (which is given a stale model to show) opens another build's model at once, and
-    // is shown a signed file's.
-    let windowed = s.open_stale.is_some();
-    let (mut file, mut unread) = read_design(s, path, verify, windowed)?;
-    let disk = file.disk;
-    let mut doc = file.doc;
-    // The model this build kept the last time it had to rebuild this design, when the file keeps
-    // none it can take ([`OpenedEvaluation`]).
-    let has_model = file.model.is_some() || file.signed || !reuse_kept(p)?;
-    let checked = OpenChecks {
-        report: if verify { file.report } else { None },
-        chain: file.chain,
-        link_warning: super::design_link::component_link_open_warning(&doc, path),
-    };
-    let which = super::component_link::LinkedRead::read(p, "doc.open")?;
-    let mut linked = restore_linked_inputs(&mut doc, Some(path), s.validation(), which);
-    let kept = OpenedEvaluation::find(path, file.content.as_deref(), has_model, windowed, &mut doc, s.validation());
-    let kept_current = kept.as_ref().is_some_and(|k| k.model.is_some() && k.current);
-    // The file's cache from another build is used below only when this build kept no model for
-    // the design, or did not take it: it is read then (#29815).
-    if !kept_current {
-        read_stale(&mut file.stale, &mut unread);
-    }
-    // Leap before you look: in a window, the model another build computed for this design (its
-    // file's cache, else one an earlier build kept here) is the design's model at once, and this
-    // build rebuilds it beside the window when the window is idle ([`stale_model_taken`]).
-    let leap = windowed && file.model.is_none() && !kept_current && stale_model_taken();
-    let another = file.stale.as_ref().or_else(|| kept.as_ref().and_then(|k| k.model.as_ref())).filter(|_| leap);
-    let from_file = another.is_some() && file.stale.is_some();
-    // A model too large for its file has states left out (#3220), whose features are evaluated again
-    // before it is the design's, whichever build saved it. Where that takes long, a window shows the
-    // design as saved meanwhile, view-only (#41291).
-    let long = file.model.as_ref().or(another).filter(|model| windowed && model.left_out_ms() >= SHOWN_MEANWHILE_MS);
-    if let Some(provisional) = long.and_then(|model| Session::provisional_showing(doc.clone(), model)) {
-        show_meanwhile(s, provisional, path, &checked, disk);
-    }
-    let (leapt, doc) = match another {
-        Some(model) => match Session::opened_from_another_build(doc, model, s.validation()) {
-            Ok(session) => (Some(session), None),
-            Err(doc) => (None, Some(*doc)),
-        },
-        None => (None, Some(doc)),
-    };
-    let rebuild = leapt.is_some();
-    let mut opened = match (leapt, doc) {
-        (Some(session), _) => session,
-        (None, Some(doc)) => {
-            // Otherwise another build's model is shown view-only while this build evaluates the
-            // design, when the caller asked to be given it. Not when this build kept its own. A
-            // signed file's final state likewise: its signature does not cover it, so it is only
-            // shown.
-            let provisional = match (file.stale.as_ref(), file.shown.as_ref()) {
-                _ if kept_current => None,
-                (Some(stale), _) => Session::provisional_from(doc.clone(), stale),
-                (None, Some(shown)) => Session::provisional_showing(doc.clone(), shown),
-                (None, None) => None,
-            };
-            if let Some(provisional) = provisional {
-                show_meanwhile(s, provisional, path, &checked, disk);
-            }
-            let saved = file.model.as_ref().or_else(|| kept.as_ref().filter(|k| k.current).and_then(|k| k.model.as_ref()));
-            Session::opened_validating(doc, saved, s.validation())
+    let read = super::open_on_kernel::on_its_kernel(
+        || solidcraft_io::read_kept_on_solidcore(path),
+        || super::open_on_kernel::kept_in(path),
+        |on| ReadDesign::read(s, p, path, on),
+    )?;
+    let (opened, file) = read;
+    // What the open keeps and compares is of the design's own kernel too.
+    let runs_on = opened.doc.runs_on.clone();
+    runs_on.run(|| place_design(s, opened, file, path, read_only))
+}
+
+/// What an open read beside the design it built ([`ReadDesign::read`]).
+struct ReadDesign {
+    disk: Option<solidcraft_io::design_lock::FileStamp>,
+    /// Another build's model in the file, where it was read, else what reads it.
+    stale: Option<solidcraft_doc::SavedModel>,
+    unread: Option<solidcraft_io::UnreadStale>,
+    checked: OpenChecks,
+    /// What reading the bodies of linked designs said.
+    linked: Vec<String>,
+    kept: Option<OpenedEvaluation>,
+    kept_current: bool,
+    /// The design is as another build's model has it: this build rebuilds it beside the window.
+    rebuild: bool,
+    /// That model is the file's, not one kept here.
+    from_file: bool,
+}
+
+impl ReadDesign {
+    /// The design in the file at `path`, built to run on `on`, whose work this is.
+    fn read(s: &mut Session, p: &Value, path: &str, on: RunsOn) -> Result<(Session, ReadDesign)> {
+        let verify = bool_(p, "verify").unwrap_or(false);
+        // One reading of the file gives the document, the model (none for a signed file: it is
+        // evaluated from its timeline, never from a cache the signature does not cover), the
+        // provenance records and the signature check.
+        // A window (which is given a stale model to show) opens another build's model at once, and
+        // is shown a signed file's.
+        let windowed = s.open_stale.is_some();
+        let (mut file, mut unread) = read_design(s, path, verify, windowed)?;
+        let disk = file.disk;
+        let mut doc = file.doc;
+        doc.runs_on = on;
+        // The model this build kept the last time it had to rebuild this design, when the file keeps
+        // none it can take ([`OpenedEvaluation`]).
+        let has_model = file.model.is_some() || file.signed || !reuse_kept(p)?;
+        let checked = OpenChecks {
+            report: if verify { file.report } else { None },
+            chain: file.chain,
+            link_warning: super::design_link::component_link_open_warning(&doc, path),
+        };
+        let which = super::component_link::LinkedRead::read(p, "doc.open")?;
+        let linked = restore_linked_inputs(&mut doc, Some(path), s.validation(), which);
+        let kept = OpenedEvaluation::find(path, file.content.as_deref(), has_model, windowed, &mut doc, s.validation());
+        let kept_current = kept.as_ref().is_some_and(|k| k.model.is_some() && k.current);
+        // The file's cache from another build is used below only when this build kept no model for
+        // the design, or did not take it: it is read then (#29815).
+        if !kept_current {
+            read_stale(&mut file.stale, &mut unread);
         }
-        (None, None) => return Err(EngineError::Other(format!("{path}: the design could not be opened"))),
-    };
+        // Leap before you look: in a window, the model another build computed for this design (its
+        // file's cache, else one an earlier build kept here) is the design's model at once, and this
+        // build rebuilds it beside the window when the window is idle ([`stale_model_taken`]).
+        let leap = windowed && file.model.is_none() && !kept_current && stale_model_taken();
+        let another = file.stale.as_ref().or_else(|| kept.as_ref().and_then(|k| k.model.as_ref())).filter(|_| leap);
+        let from_file = another.is_some() && file.stale.is_some();
+        // A model too large for its file has states left out (#3220), whose features are evaluated again
+        // before it is the design's, whichever build saved it. Where that takes long, a window shows the
+        // design as saved meanwhile, view-only (#41291).
+        let long = file.model.as_ref().or(another).filter(|model| windowed && model.left_out_ms() >= SHOWN_MEANWHILE_MS);
+        if let Some(provisional) = long.and_then(|model| Session::provisional_showing(doc.clone(), model)) {
+            show_meanwhile(s, provisional, path, &checked, disk);
+        }
+        let (leapt, doc) = match another {
+            Some(model) => match Session::opened_from_another_build(doc, model, s.validation()) {
+                Ok(session) => (Some(session), None),
+                Err(doc) => (None, Some(*doc)),
+            },
+            None => (None, Some(doc)),
+        };
+        let rebuild = leapt.is_some();
+        let opened = match (leapt, doc) {
+            (Some(session), _) => session,
+            (None, Some(doc)) => {
+                // Otherwise another build's model is shown view-only while this build evaluates the
+                // design, when the caller asked to be given it. Not when this build kept its own. A
+                // signed file's final state likewise: its signature does not cover it, so it is only
+                // shown.
+                let provisional = match (file.stale.as_ref(), file.shown.as_ref()) {
+                    _ if kept_current => None,
+                    (Some(stale), _) => Session::provisional_from(doc.clone(), stale),
+                    (None, Some(shown)) => Session::provisional_showing(doc.clone(), shown),
+                    (None, None) => None,
+                };
+                if let Some(provisional) = provisional {
+                    show_meanwhile(s, provisional, path, &checked, disk);
+                }
+                let saved = file.model.as_ref().or_else(|| kept.as_ref().filter(|k| k.current).and_then(|k| k.model.as_ref()));
+                Session::opened_validating(doc, saved, s.validation())
+            }
+            (None, None) => return Err(EngineError::Other(format!("{path}: the design could not be opened"))),
+        };
+        Ok((opened, ReadDesign { disk, stale: file.stale, unread, checked, linked, kept, kept_current, rebuild, from_file }))
+    }
+}
+
+/// [`open`]'s design, read and built, put in `s`'s place.
+fn place_design(s: &mut Session, mut opened: Session, file: ReadDesign, path: &str, read_only: bool) -> Result<Value> {
+    let ReadDesign { disk, mut stale, mut unread, checked, mut linked, kept, kept_current, rebuild, from_file } = file;
     // A kept model this open did not take (one kept under another check mode) is no reason to
     // leave the file's model uncompared: the design was evaluated here.
     let kept_taken = kept_current && opened.model.recomputed == 0;
@@ -3082,13 +3133,13 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     let keep = if rebuild { None } else { OpenedEvaluation::settle(&mut opened, kept) };
     let mut opened = opened.located_with(Some(path), checked.chain.clone());
     if !kept_taken {
-        read_stale(&mut file.stale, &mut unread);
+        read_stale(&mut stale, &mut unread);
     }
     // The pieces a join of an older design split a body into, named as that design has them, and the
     // faces of its rounds, named as today. One taken as saved is looked at when its rebuild ends.
     if !rebuild && (opened.doc.pieces_named_before || opened.doc.rounds_named_before) {
-        read_stale(&mut file.stale, &mut unread);
-        linked.extend(super::piece_names::settle_pieces(&mut opened, file.stale.as_ref()));
+        read_stale(&mut stale, &mut unread);
+        linked.extend(super::piece_names::settle_pieces(&mut opened, stale.as_ref()));
     }
     // A kept model was kept only where the rebuild matched the file's stale model: nothing to
     // compare again. A model taken as it is is compared when its rebuild ends
@@ -3099,15 +3150,15 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     // Which steps the file's model says enough of is asked of that model also where it is compared
     // beside the window, or was before this build kept its own.
     if !opened.doc.unsure_picks.is_empty() {
-        read_stale(&mut file.stale, &mut unread);
+        read_stale(&mut stale, &mut unread);
     }
-    let saved = file.stale.as_ref().filter(|m| compare && !m.is_unchecked());
+    let saved = stale.as_ref().filter(|m| compare && !m.is_unchecked());
     // Without one, the sketches are compared with those the file stores; not before the rebuild, which
     // compares them itself.
     if saved.is_none() && !rebuild {
         linked.extend(super::open_saved_model::stored_sketches_differing(&opened));
     }
-    linked.extend(super::open_saved_model::picks_to_check(&opened, file.stale.as_ref()));
+    linked.extend(super::open_saved_model::picks_to_check(&opened, stale.as_ref()));
     let (mut reply, as_saved) = opened_design(s, opened, path, read_only, disk, checked, linked, saved)?;
     if let Some(warning) = super::component_link::settle_old_links(s) {
         match reply.get_mut("warnings").and_then(Value::as_array_mut) {
@@ -3119,7 +3170,7 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
         keep.write(s);
     }
     if rebuild {
-        s.recheck = match file.stale {
+        s.recheck = match stale {
             Some(saved) if from_file && !saved.is_unchecked() => {
                 super::open_saved_model::Recheck::start(s.doc.clone(), Some(saved), s.model.state(), s.validation())
             }
@@ -4659,8 +4710,25 @@ impl Session {
         validation: solidcraft_kernel::Validation,
         reuse: bool,
     ) -> solidcraft_io::Result<(Self, Vec<String>)> {
+        let saved = || solidcraft_io::read_kept_model(bytes);
+        super::open_on_kernel::on_its_kernel(
+            || solidcraft_io::read_kept_on_solidcore_bytes(bytes),
+            saved,
+            |on| Self::opened_container_on(bytes, path, validation, reuse, on),
+        )
+    }
+
+    /// [`Self::opened_container_at`], built to run on `on`, whose work this is.
+    fn opened_container_on(
+        bytes: &[u8],
+        path: &str,
+        validation: solidcraft_kernel::Validation,
+        reuse: bool,
+        on: RunsOn,
+    ) -> solidcraft_io::Result<(Self, Vec<String>)> {
         let reuse = reuse && solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_none();
         let (mut doc, saved, key) = solidcraft_io::read_design_for_rebuild(bytes, reuse)?;
+        doc.runs_on = on;
         let mut warnings: Vec<String> = super::design_link::component_link_open_warning(&doc, path)
             .into_iter()
             .chain(doc.newer_file.iter().flat_map(|file| file.warnings()))
@@ -4731,6 +4799,19 @@ impl Session {
     }
 
     fn opened_at_validating_inner(
+        doc: Document,
+        saved: Option<&solidcraft_doc::SavedModel>,
+        path: Option<&str>,
+        validation: solidcraft_kernel::Validation,
+        final_only: bool,
+        read_provenance: bool,
+    ) -> (Self, Vec<String>) {
+        super::open_on_kernel::already_read(doc, saved, |doc, saved| {
+            Self::opened_at_validating_there(doc, saved, path, validation, final_only, read_provenance)
+        })
+    }
+
+    fn opened_at_validating_there(
         mut doc: Document,
         saved: Option<&solidcraft_doc::SavedModel>,
         path: Option<&str>,
@@ -4789,14 +4870,16 @@ impl Session {
     /// design saved without linked bodies reads as it opens (`which`), with what to tell the
     /// user of the links not read.
     pub(crate) fn opened_at_reading(
-        mut doc: Document,
+        doc: Document,
         saved: Option<&solidcraft_doc::SavedModel>,
         path: Option<&str>,
         validation: solidcraft_kernel::Validation,
         which: super::component_link::LinkedRead,
     ) -> (Self, Vec<String>) {
-        let warnings = restore_linked_inputs(&mut doc, path, validation, which);
-        (Self::opened_validating(doc, saved, validation).located(path), warnings)
+        super::open_on_kernel::already_read(doc, saved, |mut doc, saved| {
+            let warnings = restore_linked_inputs(&mut doc, path, validation, which);
+            (Self::opened_validating(doc, saved, validation).located(path), warnings)
+        })
     }
 
     /// This session, just opened, as the design in the file at `path`.
@@ -5078,6 +5161,10 @@ impl Session {
         let kernel = self.doc.runs_on.run(|| solidcraft_doc::kernel_stamp::stamp(&self.model));
         if design.kernel != kernel {
             design.to_mut().kernel = kernel;
+        }
+        let kept = if design.kernel.is_none() { solidcraft_doc::kernel_stamp::KeptOnSolidcore::of(&self.doc) } else { None };
+        if design.kept_on_solidcore != kept {
+            design.to_mut().kept_on_solidcore = kept;
         }
         design
     }
@@ -8231,7 +8318,12 @@ fn recovery_list(_s: &mut Session, p: &Value) -> Result<Value> {
         .map_err(|e| EngineError::Other(format!("doc.recovery_list: {e}")))
 }
 
+/// `doc.recover`, on the program's kernels as [`open`].
 fn recover(s: &mut Session, p: &Value) -> Result<Value> {
+    solidcraft_kernel::held_kernel::on_the_programs(|| recover_on_the_programs(s, p))
+}
+
+fn recover_on_the_programs(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "doc.recover";
     let dir = recovery_dir(p, cmd)?;
     let id = str_(p, "id").ok_or_else(|| bad(cmd, "`id` is required (see doc.recovery_list)"))?;

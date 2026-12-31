@@ -309,6 +309,7 @@ pub use joints::reach_preview;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use motion::drives_solved;
+pub(crate) use open_on_kernel::opened_from_text;
 pub use parameters::{completion_catalog, completion_rank, completion_word, is_taper_dimension, parameter_completions};
 pub use parts::{part_diameter_mm, part_length_label};
 pub use section::BOX_SPACE_MM;
@@ -423,6 +424,7 @@ mod notes;
 pub(crate) mod old_sections;
 #[cfg(test)]
 mod open_kept_tests;
+mod open_on_kernel;
 pub(crate) mod open_saved_model;
 #[cfg(test)]
 mod open_saved_model_pass_tests;
