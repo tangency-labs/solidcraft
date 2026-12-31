@@ -9399,6 +9399,15 @@ fn split_body(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(reply)
 }
 
+/// Whether `split`, a Split Body, has or may have a solid after a surface body among the whole bodies it
+/// cuts with, in the order they cut. A body not in the model (a further placement's) may be either.
+fn may_cut_past_a_sheet(st: &solidcraft_doc::ModelState, split: &FeatureKind) -> bool {
+    let FeatureKind::Split { tool, tool_bodies, tool_body_features, .. } = split else { return false };
+    let is_sheet = |name: &BodyName| st.body(&name.0).map(|b| b.body.is_surface());
+    let mut from_first_sheet = tool.iter().map(|t| &t.body).chain(tool_bodies).map(is_sheet).skip_while(|sheet| *sheet == Some(false));
+    !tool_body_features.is_empty() || from_first_sheet.any(|sheet| sheet != Some(true))
+}
+
 /// The Split Body feature `p` asks for, added to the timeline.
 fn split_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.split_body";
@@ -9417,13 +9426,12 @@ fn split_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
         }
         _ => true,
     };
-    // An edit of a split by several whole bodies saved before they left the pieces their history past a
-    // surface body's cut goes on naming the faces as it did, for what is picked on them (#45423).
-    let history_past_sheets = !matches!(
-        s.redefining.and_then(|id| s.doc.feature(id)).map(|f| &f.kind),
-        Some(FeatureKind::Split { history_past_sheets: false, tool_bodies, tool_body_features, .. })
-            if !tool_bodies.is_empty() || !tool_body_features.is_empty()
-    );
+    // An edit of a split saved while its pieces lost their history goes on naming the faces as it did, for
+    // what is picked on them (#45423).
+    let history_past_sheets = match s.redefining.and_then(|id| s.doc.feature(id)).map(|f| &f.kind) {
+        Some(kind @ FeatureKind::Split { history_past_sheets: false, .. }) => !may_cut_past_a_sheet(&s.model.state(), kind),
+        _ => true,
+    };
     let keep_name_at = opt_vec3(cmd, p, "keep_name_at")?.map(Position);
     let trim_piece = p.get("trim_piece").filter(|piece| !piece.is_null());
     if let Some(planes) = p.get("trim_planes").filter(|planes| !planes.is_null()) {

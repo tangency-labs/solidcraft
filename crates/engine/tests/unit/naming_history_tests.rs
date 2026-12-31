@@ -2569,32 +2569,52 @@ fn a_split_by_a_surface_and_a_solid_keeps_the_face_history_in_either_order() {
     assert_eq!(orders[0], orders[1]);
 }
 
-/// The same with a solid whose side lies in the surface's cut, and with two surface bodies before the
-/// solid (#45423): only faces in the surfaces are without history.
+/// The same with a solid whose side lies in the surface's cut, with two surface bodies before the solid,
+/// and with a solid before the surface and one after it that misses some pieces (#45423): only faces in
+/// the surfaces are without history.
 #[test]
-fn a_solid_flush_with_a_surfaces_cut_or_after_two_surfaces_keeps_the_face_history() {
+fn a_solid_after_a_surface_in_a_split_keeps_the_face_history_of_every_piece() {
     // Beside x = 60: 60 and 40 long, 40 wide, 30 high, and the solid's 20 high part in them.
-    let flush = (json!([60, 10, -5]), vec![], vec![12_000.0, 36_000.0, 72_000.0]);
-    // Quarters of 60 and 40 by 20, each less the solid's 10 or 20 by 10 in it.
-    let crossed = (json!([50, 10, -5]), vec!["Other"], vec![2000.0, 2000.0, 4000.0, 4000.0, 20_000.0, 20_000.0, 34_000.0, 34_000.0]);
-    for (corner, more, want) in [flush, crossed] {
+    let flush = (vec!["Sheet", "Flush"], vec![12_000.0, 36_000.0, 72_000.0]);
+    // Quarters of 60 and 40 by 22 and 18, each less the solid's 10 or 20 by 12 or 8 in it.
+    let crossed = (vec!["Sheet", "Other", "Tool"], vec![1600.0, 2400.0, 3200.0, 4800.0, 18_400.0, 21_600.0, 30_800.0, 37_200.0]);
+    // The tool's 10 and 20 by 20 and what is left beside x = 60, each less the post's 5 by 5 or 10 in it.
+    let between = (vec!["Tool", "Sheet", "Post"], vec![500.0, 500.0, 1000.0, 1000.0, 3500.0, 7500.0, 39_000.0, 67_000.0]);
+    for (tools, want) in [flush, crossed, between] {
         let mut s = crate::session();
         run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 40, "height": 30, "body_name": "Block"}));
         split_sheet(&mut s, "Sheet", json!([[60, -10], [60, 50]]));
-        for name in &more {
-            split_sheet(&mut s, name, json!([[-10, 20], [110, 20]]));
+        split_sheet(&mut s, "Other", json!([[-10, 22], [110, 22]]));
+        for (name, corner, length) in [("Flush", [60, 10, -5], 30), ("Tool", [50, 10, -5], 30), ("Post", [55, -5, -5], 10)] {
+            let solid = json!({"corner": corner, "length": length, "width": 20, "height": 25, "operation": "new", "body_name": name});
+            run(&mut s, "solid.box", solid);
         }
-        run(&mut s, "solid.box", json!({"corner": corner, "length": 30, "width": 20, "height": 25, "operation": "new", "body_name": "Tool"}));
-        let others: Vec<&str> = more.iter().copied().chain(["Tool"]).collect();
-        let tool = json!({"body": "Sheet", "point": [60, 5, 1]});
-        run(&mut s, "solid.split_body", json!({"body": "Block", "tool": tool, "tool_sheet": "body", "tool_bodies": others, "name": "Split"}));
-        assert_eq!(warning(&s, "Split"), None, "{others:?}");
+        let point = if tools[0] == "Sheet" { [60, 5, 1] } else { [65, 20, -5] };
+        let tool = json!({"body": tools[0], "point": point});
+        run(&mut s, "solid.split_body", json!({"body": "Block", "tool": tool, "tool_sheet": "body", "tool_bodies": &tools[1..], "name": "Split"}));
+        assert_eq!(warning(&s, "Split"), None, "{tools:?}");
         let (volumes, faces) = split_pieces_of_block(&mut s);
-        assert_volumes(&volumes, &want, &format!("{others:?}"));
-        let on_sheet = |c: &[f64; 3]| (c[0] - 60.0).abs() < 1e-6 || !more.is_empty() && (c[1] - 20.0).abs() < 1e-6;
+        assert_volumes(&volumes, &want, &format!("{tools:?}"));
+        let on_sheet = |c: &[f64; 3]| (c[0] - 60.0).abs() < 1e-6 || tools.contains(&"Other") && (c[1] - 22.0).abs() < 1e-6;
         let lost: Vec<_> = faces.iter().filter(|(_, exact, c)| !*exact && !on_sheet(c)).collect();
-        assert!(lost.is_empty(), "{others:?}: {lost:?}");
+        assert!(lost.is_empty(), "{tools:?}: {lost:?}");
     }
+}
+
+/// A split saved before by the solid first had its history, so nothing picked on it has a name geometry
+/// gave: edited to cut by the surface body first, it is as a new one (#45423).
+#[test]
+fn an_older_split_with_its_history_keeps_it_when_the_surface_is_put_first() {
+    let mut s = crate::session();
+    split_by_sheet_and_solid(&mut s, "Tool");
+    let split = id(&s, "Split");
+    let solidcraft_doc::FeatureKind::Split { history_past_sheets, .. } = &mut s.doc_mut().feature_mut(split).unwrap().kind else { panic!("a split") };
+    *history_past_sheets = false;
+    let params = json!({"body": "Block", "tool": {"body": "Sheet", "point": [65, 20, 1]}, "tool_sheet": "body", "tool_bodies": ["Tool"]});
+    run(&mut s, "timeline.redefine", json!({"feature": split, "command": "solid.split_body", "params": params}));
+    assert_eq!(s.model.result(split).and_then(|r| r.warning.clone()), None);
+    let exact = split_pieces_of_block(&mut s).1.iter().filter(|(_, exact, _)| *exact).count();
+    assert_eq!(exact, 28);
 }
 
 /// A design the SolidCraft 0.78.0 release saved while such a split lost the history (#45423): the block
