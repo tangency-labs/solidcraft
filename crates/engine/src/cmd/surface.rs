@@ -7272,10 +7272,23 @@ mod tests {
             assert!((got - area).abs() < 1e-9 * area, "{name}: {got}, not {area}");
         }
 
+        // The square leaves x = 20 square to it and the slot x = 40, each by an edge of its own: both
+        // stay flat, with the areas above.
+        let mirrored = |edge: serde_json::Value, x: f64| json!({"edge": edge, "g": "mirror", "plane": {"origin": [x, 0, 0], "normal": [1, 0, 0]}});
+        let sides = json!([mirrored(json!([20, 15, 0]), 20.0), mirrored(json!([40, 12, 0]), 40.0)]);
+        run(&mut s, "surface.patch", json!({"body": "Plate", "edges": edges, "continuity": sides, "body_names": ["Square 2", "Slot 2", "Round 2"]}));
+        for ((name, got), (want, area)) in
+            areas(&mut s).into_iter().skip(3).zip([("Square 2", 80.0), ("Slot 2", 48.0), ("Round 2", 25.0 * std::f64::consts::PI)])
+        {
+            assert_eq!(name, want);
+            assert!((got - area).abs() < 1e-6 * area, "{name}: {got}, not {area}");
+        }
+        assert_eq!(areas(&mut s).len(), 6);
+
         edges.as_array_mut().unwrap().pop();
         let said = s.execute("surface.patch", &json!({"body": "Plate", "edges": edges})).unwrap_err().to_string();
         assert!(said.contains("do not form a closed loop"), "{said}");
-        assert_eq!(areas(&mut s).len(), 3);
+        assert_eq!(areas(&mut s).len(), 6);
     }
 
     /// Halfway along the wide plate's side over x's crown, clear of the capped corner, the patch
