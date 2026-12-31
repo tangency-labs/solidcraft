@@ -234,6 +234,203 @@ fn a_rail_lost_partway_or_short_beside_a_straight_path_is_refused() {
     assert!(e.contains("guide rail"), "{e}");
 }
 
+/// Draws a straight path 40 long on XZ, leaning `deg` off Z toward +x, with its copies moved 10
+/// to either side (`left`, at the circle's edge x = -10, and `right`) as rails.
+fn slanted(s: &mut Session, name: &str, deg: f64) {
+    let (sin, cos) = deg.to_radians().det_sin_cos();
+    run(s, "sketch.create", json!({"plane": "XZ", "name": name}));
+    for (id, dx) in [("mid", 0.0), ("left", -10.0), ("right", 10.0)] {
+        run(s, "sketch.line", json!({"points": [[dx, 0], [dx + 40.0 * sin, -40.0 * cos]], "ids": [id]}));
+    }
+    run(s, "sketch.finish", json!({}));
+}
+
+/// A rail that is a moved copy of the path runs beside all of it, whichever way the path leans
+/// where it leaves the profile (#38330). The circle `C` swept along a straight path that leans
+/// from a hair to 15 deg off its axis, toward the rail (whose start then lies past the plane
+/// square to the path's start) or away from it (whose end then lies short of the last plane), is
+/// carried unchanged: a slanted cylinder, V = pi 10^2 * 40 cos(lean), over z from 0 to
+/// 40 cos(lean). With a copy on each side as two rails, in either order, it is the same body.
+#[test]
+fn a_moved_copy_of_a_leaning_path_is_followed_both_ways() {
+    for lean in [0.0, 0.001, 0.01, 0.1, 1.0, 5.0, 15.0] {
+        for deg in [lean, -lean] {
+            let mut s = setup();
+            slanted(&mut s, "Slant", deg);
+            let height = 40.0 * deg.to_radians().det_cos();
+            let volume = PI * 100.0 * height;
+            for (k, rails) in [&["left"][..], &["right"], &["left", "right"], &["right", "left"]].iter().enumerate() {
+                let rails: Vec<Value> = rails.iter().map(|r| json!({"sketch": "Slant", "curves": [r]})).collect();
+                let body = format!("Slanted{k}");
+                sweep(&mut s, &body, json!({"path_sketch": "Slant", "path": ["mid"], "rails": rails}))
+                    .unwrap_or_else(|e| panic!("{deg} deg, {k}: {e}"));
+                let m = measure(&s, &body);
+                assert!((m.volume - volume).abs() < 2e-3 * volume, "{deg} deg, {k}: volume {} vs {volume}", m.volume);
+                assert!(m.bbox.min.z.abs() < 2e-3 && (m.bbox.max.z - height).abs() < 2e-3, "{deg} deg, {k}: {:?}", m.bbox);
+            }
+        }
+    }
+}
+
+/// Two rails that are copies of a bending path moved to either side carry the circle between them,
+/// whichever is picked first (#38330). The path bends toward +x and starts leaning a hair toward
+/// the left rail, or 0.8 deg toward the right one, so one rail starts past the first plane while
+/// the left one ends short of the last. Both rails' points stay on the section either way, so the
+/// two orders make one body.
+#[test]
+fn two_moved_copies_of_a_leaning_spline_give_one_body_in_either_order() {
+    for a in [-0.01, 0.5] {
+        let mut s = setup();
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Bend"}));
+        let mut spline = |dx: f64| {
+            let points = json!([[dx, 0], [a + dx, -36.476], [3.879 + dx, -72.952], [18.685 + dx, -109.428]]);
+            run(&mut s, "sketch.spline.control_point", json!({ "points": points }))["curves"][0].clone()
+        };
+        let (path, left, right) = (spline(0.0), spline(-10.0), spline(10.0));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut swept = |body: &str, first: &Value, second: &Value| {
+            let rails = json!([{"sketch": "Bend", "curves": [first]}, {"sketch": "Bend", "curves": [second]}]);
+            sweep(&mut s, body, json!({"path_sketch": "Bend", "path": [path], "rails": rails})).unwrap_or_else(|e| panic!("{a} {body}: {e}"));
+            measure(&s, body)
+        };
+        let (l, r) = (swept("LeftFirst", &left, &right), swept("RightFirst", &right, &left));
+        assert!((l.volume - r.volume).abs() < 1e-4 * r.volume, "{a}: {} vs {}", l.volume, r.volume);
+        assert!((l.bbox.max.z - r.bbox.max.z).abs() < 2e-3, "{a}: {:?} vs {:?}", l.bbox, r.bbox);
+    }
+}
+
+/// The issue's shape (#38330): a circle of radius 8.26 swept up a control-point spline that bends
+/// away from its rail or toward it, the rail its copy moved 8.26 to the circle's edge, with the
+/// path's start or its end leaning from a hair to a few degrees either way. By Pappus the volume
+/// is the integral along the path of pi 8.26^2 cos(a) (w / w0)^2: `a` the path's lean at the
+/// start (the circle seen along the path), `w` the rail's distance from the path square to it and
+/// `w0` that at the start. `volume` is that integral over the exact curves, by Simpson's rule, the
+/// rail's first (last) point standing in where the rail starts past (ends short of) the plane
+/// square to the path; the sweep reads its rail as a polyline, which moves it by about 0.1%.
+#[test]
+fn a_moved_copy_of_a_spline_is_followed_from_a_leaning_start_and_to_a_leaning_end() {
+    let start = |a: f64, side: f64| [[0.0, 0.0], [a, 36.476], [side * 3.879, 72.952], [side * 18.685, 109.428]];
+    let end = |b: f64, side: f64| [[0.0, 0.0], [side * 14.8, 36.476], [side * 18.7, 72.952], [side * 18.7 + b, 109.428]];
+    for (what, path, volume) in [
+        ("start -3.0 bending away", start(-3.0, 1.0), 22966.6),
+        ("start -0.3 bending away", start(-0.3, 1.0), 22948.0),
+        ("start -0.01 bending away", start(-0.01, 1.0), 22952.5),
+        ("start 0.01 bending away", start(0.01, 1.0), 22952.8),
+        ("start 1.0 bending away", start(1.0, 1.0), 22978.1),
+        ("start -3.0 bending toward", start(-3.0, -1.0), 23133.9),
+        ("start -0.3 bending toward", start(-0.3, -1.0), 23019.4),
+        ("start -0.01 bending toward", start(-0.01, -1.0), 23013.6),
+        ("start 0.01 bending toward", start(0.01, -1.0), 23013.3),
+        ("start 1.0 bending toward", start(1.0, -1.0), 23003.0),
+        ("end -0.01", end(-0.01, 1.0), 24700.0),
+        ("end 0.01", end(0.01, 1.0), 24699.6),
+        ("end 0.3", end(0.3, 1.0), 24694.8),
+        ("end 3.0", end(3.0, 1.0), 24634.6),
+        ("start toward, end -0.01", end(-0.01, -1.0), 24769.5),
+        ("start toward, end 0.01", end(0.01, -1.0), 24769.8),
+    ] {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "C"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 8.26, "id": "c"}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "P"}));
+        let mut spline = |dx: f64| {
+            let points: Vec<[f64; 2]> = path.iter().map(|[x, z]| [x + dx, -z]).collect();
+            run(&mut s, "sketch.spline.control_point", json!({ "points": points }))["curves"][0].clone()
+        };
+        let (path, rail) = (spline(0.0), spline(-8.26));
+        run(&mut s, "sketch.finish", json!({}));
+        sweep(&mut s, "Swept", json!({"path": [path], "rails": [{"curves": [rail]}]})).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let m = measure(&s, "Swept");
+        assert!((m.volume - volume).abs() < 3e-3 * volume, "{what}: volume {} vs {volume}", m.volume);
+    }
+}
+
+/// A half-round handle whose path starts leaning a hair toward its rail, and so meets the plane
+/// square to its start again at its far end (#38330): the circle `C` swept round an arc of radius
+/// 30, the rail 10 outside it running on a little past the path's end. Half a torus,
+/// V = pi 10^2 * 30 pi.
+#[test]
+fn a_half_round_path_leaning_a_hair_toward_its_rail_is_followed_round() {
+    let mut s = setup();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Handle"}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [0, 0], "through": [30, -30.01], "end": [60, 0], "id": "grip"}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [-10, 0], "through": [30, -40], "end": [70, 0.02], "id": "outer"}));
+    run(&mut s, "sketch.finish", json!({}));
+    sweep(&mut s, "Handle", json!({"path_sketch": "Handle", "path": ["grip"], "rails": [{"sketch": "Handle", "curves": ["outer"]}]})).unwrap();
+    let volume = 3000.0 * PI * PI;
+    let m = measure(&s, "Handle");
+    assert!((m.volume - volume).abs() < 3e-3 * volume, "volume {} vs {volume}", m.volume);
+}
+
+/// A rail that starts or stops partway along the path is still refused where a moved copy is
+/// followed (#38330): beside a path leaning 5 deg toward the rail, or a hair, one whose start is
+/// moved on along the path by 0.01, 0.5 or 5 mm (off the circle's plane) stays refused at 0.0% of
+/// the way, and one whose end stops short by as much, beside a path leaning away, says how far.
+/// So does one that starts with the path that leans toward it and stops 5 mm early.
+#[test]
+fn a_rail_starting_or_stopping_partway_beside_a_leaning_path_is_refused() {
+    for lean in [0.01f64, 5.0] {
+        let (sin, cos) = lean.to_radians().det_sin_cos();
+        for gap in [0.01, 0.5, 5.0] {
+            let mut s = setup();
+            slanted(&mut s, "Toward", -lean);
+            slanted(&mut s, "Away", lean);
+            run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Part"}));
+            let from = |d: f64, sin: f64| json!([-10.0 + d * sin, -d * cos]);
+            run(&mut s, "sketch.line", json!({"points": [from(gap, -sin), from(40.0, -sin)], "ids": ["late"]}));
+            run(&mut s, "sketch.line", json!({"points": [from(0.0, sin), from(40.0 - gap, sin)], "ids": ["short"]}));
+            run(&mut s, "sketch.line", json!({"points": [from(0.0, -sin), from(35.0, -sin)], "ids": ["early"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            let mut refusal = |path: &str, rail: &str| {
+                let rails = json!([{"sketch": "Part", "curves": [rail]}]);
+                sweep(&mut s, "Partway", json!({"path_sketch": path, "path": ["mid"], "rails": rails})).unwrap_err()
+            };
+            let e = refusal("Toward", "late");
+            assert!(e.contains("only 0.0% of the way along it: the rail has to run the whole length"), "{lean} {gap}: {e}");
+            for (path, rail) in [("Away", "short"), ("Toward", "early")] {
+                let e = refusal(path, rail);
+                assert!(e.contains("mm short of the path's end"), "{path} {lean} {gap}: {e}");
+            }
+        }
+    }
+}
+
+/// A sweep along a moved copy of a path leaning toward it (#38330), drawn in a part of its own:
+/// it opens again from the saved design as it was, is as large with the part turned and moved,
+/// and mirrors.
+#[test]
+fn a_sweep_along_a_moved_copy_is_saved_moved_and_mirrored() {
+    let mut s = crate::session();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "C"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10, "id": "c"}));
+    run(&mut s, "sketch.finish", json!({}));
+    slanted(&mut s, "Slant", -5.0);
+    sweep(&mut s, "Slanted", json!({"path_sketch": "Slant", "path": ["mid"], "rails": [{"sketch": "Slant", "curves": ["left"]}], "name": "Railed"}))
+        .unwrap();
+    let volume = PI * 100.0 * 40.0 * 5f64.to_radians().det_cos();
+    let close = |s: &Session, what: &str| {
+        let v = measure(s, "Slanted").volume;
+        assert!((v - volume).abs() < 2e-3 * volume, "{what}: {v} vs {volume}");
+    };
+    close(&s, "drawn");
+    let reopen = |s: &Session| crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    close(&reopen(&s), "reopened");
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "axis": [1, 0, 0], "angle": "90 deg"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 20, 0]}));
+    close(&s, "moved");
+    // The sweep made again where the part now stands; on a straight path a stretch is the same.
+    run(&mut s, "timeline.edit", json!({"feature": "Railed", "set": {"rail_fit": "stretch"}}));
+    close(&s, "edited where it stands");
+    let mirrored = run(&mut s, "solid.mirror", json!({"bodies": ["Slanted"], "plane": "YZ"}));
+    assert!(mirrored.is_object(), "{mirrored}");
+    let reopened = reopen(&s);
+    close(&reopened, "moved and reopened");
+    let volumes: Vec<f64> = reopened.world_state().unwrap().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).collect();
+    assert!(volumes.len() == 2 && volumes.iter().all(|v| (v - volume).abs() < 2e-3 * volume), "{volumes:?} vs {volume}");
+}
+
 /// A rail that ends just short of the path's end (#33928): a square on YZ swept 100 along X
 /// with a cubic rail from its edge at y = 5 ending at x = `end`. The refusal names how far short
 /// the rail stops, along the path, and never rounds its share of the path up to 100%.

@@ -270,12 +270,16 @@ pub fn spline_point(p: &[Vec2], control: bool, degree: u8, t: f64) -> Vec2 {
 }
 
 /// Curvature vector (towards the centre of curvature, magnitude 1/radius) of a parametric
-/// curve at an end (`at_end`), by one-sided second-order differences.
+/// curve at an end (`at_end`), by one-sided differences.
 pub fn end_curvature(f: &dyn Fn(f64) -> Vec2, at_end: bool) -> Vec2 {
     let h = 1e-3;
     let (t0, sgn) = if at_end { (1.0, -1.0) } else { (0.0, 1.0) };
     let (f0, f1, f2, f3) = (f(t0), f(t0 + sgn * h), f(t0 + sgn * 2.0 * h), f(t0 + sgn * 3.0 * h));
-    let d1 = (f0 * -3.0 + f1 * 4.0 - f2) / (2.0 * h) * sgn;
+    // Four points give a cubic's first derivative exactly (#43035). Where the first two control
+    // points coincide there is none: the error of the three-point formula is then what gives the
+    // end a direction.
+    let exact = (f0 * -11.0 + f1 * 18.0 - f2 * 9.0 + f3 * 2.0) / (6.0 * h) * sgn;
+    let d1 = if exact.len() * h > 0.1 * (f1 - f0).len() { exact } else { (f0 * -3.0 + f1 * 4.0 - f2) / (2.0 * h) * sgn };
     let d2 = (f0 * 2.0 - f1 * 5.0 + f2 * 4.0 - f3) / (h * h);
     let l2 = d1.len2();
     if l2 < 1e-24 {

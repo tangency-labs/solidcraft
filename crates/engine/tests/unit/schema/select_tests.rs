@@ -290,6 +290,13 @@ fn same_look_selects_the_objects_with_that_appearance() {
 /// a `Sel`, is read by the item type, matches the item schema, and is accepted in strict.
 #[test]
 fn every_selection_kind_is_taken() {
+    let mut s = crate::schema::tests::session_at(ParamCheck::Strict);
+    s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "A"})).unwrap();
+    s.execute("inspect.section", &json!({"plane": "XY", "at": 3})).unwrap();
+    let cut_edge = json!({"type": "cut_edge", "body": "A", "plane": 1, "point": [5, 0, 3]});
+    let cut_vertex = json!({"type": "cut_vertex", "body": "A", "plane": 1, "point": [0, 0, 3]});
+    assert_eq!(s.execute("select.set", &json!({"items": [cut_edge, cut_vertex]})).unwrap(), json!({"selected": 2}));
+
     let items = [
         json!({"type": "occurrence", "path": [1, 2]}),
         json!({"type": "joint_origin", "name": "Seat"}),
@@ -312,6 +319,9 @@ fn every_selection_kind_is_taken() {
         json!({"type": "construction_point", "name": "P"}),
         json!({"type": "axis", "name": "X"}),
         json!({"type": "vertex", "body": "A", "point": [0, 0, 0]}),
+        json!({"type": "cut_face", "body": "A", "plane": 1, "point": [1, 2, 3]}),
+        cut_edge,
+        cut_vertex,
     ];
     let schema = input_schema_for::<SelectSetParams>();
     let schema = schema.as_value();

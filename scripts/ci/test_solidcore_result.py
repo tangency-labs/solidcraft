@@ -27,7 +27,7 @@ class SolidcoreResult(unittest.TestCase):
         script = result_check()
         self.assertIn("$BUILD", script)
         for event in ("pull_request", "push", "merge_group", "schedule"):
-            # A pull request leaves the doctests and the solids report to its batch.
+            # A pull request leaves the profile feature's tests to its batch.
             extras_due = "skipped" if event == "pull_request" else "success"
             for build, shards, extras in itertools.product(RESULTS, repeat=3):
                 env = {"PATH": os.environ["PATH"], "GITHUB_EVENT_NAME": event, "BUILD": build, "SHARDS": shards, "EXTRAS": extras}
