@@ -4886,7 +4886,7 @@ pub(super) fn redundancy(
     // The planar sketch's freedoms, as `before` counts them (not its 3D curves', #10608).
     let after = info.get("planar_dof").or_else(|| info.get("dof")).and_then(Value::as_u64).map(|d| d as usize);
     let (Some(b), Some(a)) = (before, after) else { return Ok(None) };
-    if a < b || dof_without(s, p, cmd, cid).is_some_and(|b| a < b) {
+    if a < b || dof_without(s, p, cmd, cid).is_some_and(|b| a < b) || firms_a_touch(s, p, cmd, cid) {
         return Ok(None);
     }
     if !residual.is_some_and(|r| r <= solidcraft_sketch::CONSISTENT) {
@@ -4902,6 +4902,16 @@ fn dof_without(s: &Session, p: &Value, cmd: &str, cid: &str) -> Option<usize> {
     let mut sk = sketch_store::read_for_command(s, p, cmd).ok().filter(|sk| sk.offsets.iter().any(|o| o.free_ends))?;
     sk.constraints.retain(|c| c.id != cid);
     Some(dof_now(&sk))
+}
+
+/// Whether constraint `cid` of the target sketch holds firmly what the others hold only by a touch:
+/// the tangent at a line's end that just touches a circle takes away no degree of freedom, but
+/// without it the end drifts along the circle when a size changes (#43692).
+fn firms_a_touch(s: &Session, p: &Value, cmd: &str, cid: &str) -> bool {
+    let Ok(mut sk) = sketch_store::read_for_command(s, p, cmd) else { return false };
+    let with = solve(&mut sk.clone());
+    sk.constraints.retain(|c| c.id != cid);
+    with.ok() && with.unheld() < solve(&mut sk).unheld()
 }
 
 /// The constraints that already determine constraint `cid` of the target sketch, as

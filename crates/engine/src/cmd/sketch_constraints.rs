@@ -398,8 +398,7 @@ fn run_auto(
     let n0 = sk.constraints.len();
     // A freedom that only a touch takes away still wants a relation: without the tangent, the end
     // of a line that touches an arc drifts along it when a size changes (#43692).
-    let unheld = |rep: &SolveReport| rep.dof + rep.touching;
-    let (mut dof, mut loose) = (solved.dof, unheld(solved));
+    let (mut dof, mut loose) = (solved.dof, solved.unheld());
     // Relations are found as the search goes, so only the dimensions are counted ahead.
     let mut search = Search { trials: 0, max_trials, judged: 0, total: if dims { sk.curves.len() + 2 * sk.points.len() } else { 0 }, stopped: false };
     // A group keeps its shape: a relation among its members, or with its axis, would only lock
@@ -421,9 +420,9 @@ fn run_auto(
         if loose == 0 || left_out(&k) || sk.constraints.iter().any(|c| c.kind == k) || !search.take_trial() {
             return;
         }
-        if let Some((solved, rep)) = solved_with(sk, [&k]).filter(|(_, rep)| unheld(rep) < loose) {
+        if let Some((solved, rep)) = solved_with(sk, [&k]).filter(|(_, rep)| rep.unheld() < loose) {
             *sk = solved;
-            (dof, loose) = (rep.dof, unheld(&rep));
+            (dof, loose) = (rep.dof, rep.unheld());
         }
     };
     // Coincident points.

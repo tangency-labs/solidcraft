@@ -448,6 +448,34 @@ fn auto_constrain_makes_a_line_tangent_to_the_arc_it_only_touches() {
     assert_eq!(sketch(&s).constraints.len(), before);
 }
 
+/// A tangent added by hand where a line's end only touches a circle is worth its place, so it is
+/// not called redundant, and a caller that refuses redundant constraints gets it too. A constraint
+/// that adds nothing firm is still redundant (#43751).
+#[test]
+fn a_tangent_by_hand_where_a_line_only_touches_a_circle_is_not_redundant() {
+    for refuse in [false, true] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5, "id": "c1"}));
+        run(&mut s, "sketch.constraint.fix", json!({"entities": ["c1"]}));
+        run(&mut s, "sketch.line", json!({"points": [[5, 0], [5, 10]], "infer": false}));
+        run(&mut s, "sketch.constraint.coincident", json!({"a": "l1.start", "b": "c1"}));
+        run(&mut s, "sketch.constraint.vertical", json!({"a": "l1"}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["origin", "l1.start"], "type": "distance_x", "value": 5}));
+        let r = run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "type": "length", "value": 10}));
+        assert_eq!(r["sketch"]["dof"], 0, "{r}");
+        let mut p = json!({"a": "l1", "b": "c1"});
+        if refuse {
+            p["if_redundant"] = json!("refuse");
+        }
+        let r = run(&mut s, "sketch.constraint.tangent", p);
+        assert!(r["redundant"].is_null() || r["redundant"] == false, "{r}");
+        assert_eq!(r["sketch"]["dof"], 0, "{r}");
+        let r =
+            run(&mut s, "sketch.dimension", json!({"entities": ["origin", "l1.start"], "type": "distance_y", "value": 0, "if_redundant": "driven"}));
+        assert_eq!(r["driven"], true, "the tangent holds the end, so its height says nothing more: {r}");
+    }
+}
+
 /// #43692: a freedom that only touching curves take away, and that Auto Constrain finds nothing
 /// for, is not one it reports: the reply's degrees of freedom are the sketch's.
 #[test]
