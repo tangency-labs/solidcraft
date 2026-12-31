@@ -262,6 +262,7 @@ fn reads_only(id: &str) -> bool {
                 | "plugin.check"
                 | "plugin.tools"
                 | "doc.info"
+                | "inspect.section.curves"
                 | "drawing.dimension.compare"
                 | "library.entry.status"
                 | "library.entry.picks"

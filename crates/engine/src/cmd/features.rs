@@ -2173,7 +2173,7 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
         .reduce(|a, b| format!("{a}; {b}"));
     // A join that split pieces touching along an edge, along a line or at a point into bodies of
     // their own says so, with the edit that makes them one body instead.
-    let notice = r.as_ref().and_then(|r| r.state.kept_separate(id)).map(|kept| kept_separate_notice(id, kept));
+    let notice = kept_separate_notice(s, id);
     // A new fillet or chamfer says which edge each pick took and how far off the pick was, and
     // warns of a pick that is not on its edge: a point written for an edge an earlier feature
     // removed lands on a neighbour, and a script sees that here, at the step that did it (#31962).
@@ -2212,9 +2212,11 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
 }
 
 /// The notice for a join feature `id` that kept touching bodies separate, with the edit that
-/// makes them one body instead.
-pub(crate) fn kept_separate_notice(id: u64, kept: solidcraft_doc::KeptSeparate) -> FeatureNotice {
-    FeatureNotice {
+/// makes them one body instead. `None` for a feature that kept none separate or isn't built. A new
+/// feature's reply, an edit's and the reads of the timeline all say it from here (#39880).
+pub(crate) fn kept_separate_notice(s: &Session, id: u64) -> Option<FeatureNotice> {
+    let kept = s.model.result(id)?.state.kept_separate(id)?;
+    Some(FeatureNotice {
         message: kept.notice().to_string(),
         contact: kept.id().to_string(),
         action: NoticeAction {
@@ -2222,7 +2224,7 @@ pub(crate) fn kept_separate_notice(id: u64, kept: solidcraft_doc::KeptSeparate) 
             command: "timeline.edit".into(),
             params: json!({"feature": id, "set": {"touching": "one_body"}}),
         },
-    }
+    })
 }
 
 /// The edge each edge pick of fillet or chamfer `id` took in the model before it, with the
@@ -8589,8 +8591,14 @@ impl Session {
             };
             let Some(n) = pl.normal().normalized() else { return Ok(contact) };
             let level = pl.origin.dot(n);
-            // The normal as an axis, when it is one: the exact box reads the reach along it as it is.
-            let axis = [(0, n.x), (1, n.y), (2, n.z)].into_iter().find(|(_, c)| (c.abs() - 1.0).abs() < 1e-12).map(|(i, c)| (i, c.signum()));
+            // Use the box directly only for an axis normal. Even a tiny tilt can
+            // contribute to the plane level far from the origin.
+            let axis = match (n.x, n.y, n.z) {
+                (x, 0.0, 0.0) => Some((0, x)),
+                (0.0, y, 0.0) => Some((1, y)),
+                (0.0, 0.0, z) => Some((2, z)),
+                _ => None,
+            };
             let (low, high) = match axis {
                 Some((i, sign)) => {
                     let bb = b.body.exact_bounds()?;
