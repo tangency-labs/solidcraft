@@ -719,10 +719,10 @@ impl FilletBrep {
 
     /// Whether the two fillet surfaces meet nearly tangentially (normals within `sin_tol`)
     /// at both end points `[start_pnt, end_pnt]`. In that geometric regime the surface/surface
-    /// marching direction `n1 x n2` is singular along the whole seam, so the edge is built
-    /// directly via [`Self::line_on_both_fillets`] (and proved on both surfaces by
-    /// [`crate::blend::blend_corner::proved_trim::lifted_trim`]) rather than traced by the
-    /// transversal surface/surface intersector.
+    /// marching direction `n1 x n2` is singular along the whole seam, so the edge is tried
+    /// first via [`Self::line_on_both_fillets`] (and proved on both surfaces by
+    /// [`crate::blend::blend_corner::proved_trim::lifted_trim`]), proceeding to
+    /// `srf_srf_intersection` if that finds no proved curve.
     fn fillets_nearly_tangent_at_ends(
         k: &Kernel,
         ends: [Point3; 2],
@@ -1013,22 +1013,21 @@ impl FilletBrep {
             )
             .min(crate::geom::tol::ANG_TOL_RAD);
             let sin_tol = crate::math::det::sin(tan_tol);
+            let surfaces = [fillet_surface1, fillet_surface2];
             let near_tangent = Self::fillets_nearly_tangent_at_ends(
                 k,
                 [start_pnt, end_pnt],
-                [fillet_surface1, fillet_surface2],
+                surfaces,
                 approx_tol,
                 sin_tol,
             )?;
-            let xsect = if near_tangent {
-                let surfaces = [fillet_surface1, fillet_surface2];
+            let line_first = if near_tangent {
                 self.line_on_both_fillets(k, [start_fv, end_fv], surfaces, approx_tol)?
-                    .ok_or_else(|| {
-                        SolidError::blend(
-                            OP_FIF,
-                            BlendFailure::SrfSrfNoCurveThroughEnds { candidates: 0 },
-                        )
-                    })
+            } else {
+                None
+            };
+            let xsect = if let Some(found) = line_first {
+                Ok(found)
             } else {
                 let traced = srf_srf_intersection(
                     k,
@@ -1049,12 +1048,12 @@ impl FilletBrep {
                 );
                 match traced {
                     Err(err)
-                        if matches!(
-                            err.blend_failure(),
-                            Some(BlendFailure::SrfSrfNoCurveThroughEnds { .. })
-                        ) =>
+                        if !near_tangent
+                            && matches!(
+                                err.blend_failure(),
+                                Some(BlendFailure::SrfSrfNoCurveThroughEnds { .. })
+                            ) =>
                     {
-                        let surfaces = [fillet_surface1, fillet_surface2];
                         self.line_on_both_fillets(k, [start_fv, end_fv], surfaces, approx_tol)?
                             .ok_or(err)
                     }

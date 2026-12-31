@@ -27178,16 +27178,12 @@ fn a_round_along_a_chamfer_round_a_drafted_rounded_tray_builds() {
                 for (u, v) in [(along, across), (across, along)] {
                     for (sx, sy) in [(1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)] {
                         let p = Vec3::new(sx * (50.0 + u), sy * (35.0 + v), z);
-                        // At an unsplit smooth-seam join, the straight and corner rails land
-                        // O(dx^2 / 2R) (~2.1e-5 at r = 0.5, within approx_tol_3d = 4 * tol)
-                        // apart on the vertical chamfer seam, so the merged vertex sits within
-                        // 4 * tol of the straight-run crossing `p`.
                         let corner = brep
                             .vertex_list()
                             .iter()
                             .copied()
                             .find(|&id| {
-                                brep.vertex(id).unwrap().point.distance(p) <= 4.0 * brep.tolerance()
+                                brep.vertex(id).unwrap().point.distance(p) <= brep.tolerance()
                             })
                             .unwrap_or_else(|| panic!("{case}: missing chamfer joint at {p:?}"));
                         let edges =
