@@ -6,10 +6,11 @@
 //! other, and saving it records the route it was saved under.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use solidcraft_kernel::held_kernel::{WorkKernel, held_to, on_the_programs, work};
+use solidcraft_kernel::held_kernel::{WorkKernel, for_designs, held_to, on_the_programs, work};
 
 use crate::eval::{Model, ModelBody};
 use crate::{Feature, FeatureKind};
@@ -18,20 +19,158 @@ use crate::{Feature, FeatureKind};
 /// and its saved model ([`RunsOn::run`]). By default the program's. Two open designs can each run
 /// on their own.
 #[derive(Clone, Debug, Default)]
-pub struct RunsOn(Option<WorkKernel>);
+pub struct RunsOn(Option<WorkKernel>, Option<Arc<InsteadOf>>);
+
+/// The kernel a design would run on and does not, as it can't build the design as it was saved: the
+/// design runs on solidcore ([`RunsOn::solidcore_instead`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InsteadOf {
+    /// The kernel's name.
+    pub kernel: &'static str,
+    /// The kernel's version ([`WorkKernel::version`]).
+    pub version: Option<String>,
+    /// It was found at an earlier opening and read from the design ([`KeptOnSolidcore`]).
+    pub known: bool,
+    /// The steps it can't build and solidcore builds, in the design's order.
+    pub steps: Vec<Finding>,
+    /// The bodies it gives another shape than they were saved with, each with the feature that made
+    /// it. Looked for only where there is no such step.
+    pub bodies: Vec<Finding>,
+}
+
+/// A step a kernel can't build, or a body it gives another shape.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Finding {
+    pub feature: u64,
+    pub name: String,
+    /// The kernel's refusal, or how the shape differs. Empty where an earlier opening found it
+    /// ([`InsteadOf::known`]).
+    pub why: String,
+}
+
+/// What a design saves of the kernel that can't build it ([`InsteadOf`],
+/// `format/pending/kept-on-solidcore.rs`), so that opening it again does not try that kernel first.
+/// The reasons are not saved: they are in the words of the program that found them, and can name a file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptOnSolidcore {
+    pub kernel: String,
+    pub kernel_version: String,
+    pub app_version: String,
+    /// The features of [`InsteadOf::steps`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bodies: Vec<KeptBody>,
+}
+
+/// A body of [`InsteadOf::bodies`], with the feature that makes it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptBody {
+    pub feature: u64,
+    pub name: String,
+}
+
+impl KeptOnSolidcore {
+    /// What a save of `doc` records of the kernel it does not run on. A step or body whose feature is
+    /// deleted or suppressed by now is left out; where none is left there is nothing to record, and the
+    /// next opening tries the kernel. Nothing is recorded of a kernel that gives no version: a later one
+    /// could not be told from it. A design that runs on the program's kernel, as in a build that names
+    /// none for designs, keeps what it was opened with.
+    #[must_use]
+    pub fn of(doc: &crate::Document) -> Option<KeptOnSolidcore> {
+        let mut kept = match (doc.runs_on.name(), doc.runs_on.instead_of()) {
+            (None, _) => doc.kept_on_solidcore.clone()?,
+            (Some(_), of) => {
+                let of = of?;
+                KeptOnSolidcore {
+                    kernel: of.kernel.to_owned(),
+                    kernel_version: of.version.clone()?,
+                    app_version: APP_VERSION.to_owned(),
+                    steps: of.steps.iter().map(|step| step.feature).collect(),
+                    bodies: of.bodies.iter().map(|body| KeptBody { feature: body.feature, name: body.name.clone() }).collect(),
+                }
+            }
+        };
+        let there = |feature: u64| doc.feature(feature).is_some_and(|f| !f.suppressed);
+        kept.steps.retain(|step| there(*step));
+        kept.bodies.retain(|body| there(body.feature));
+        (!kept.steps.is_empty() || !kept.bodies.is_empty()).then_some(kept)
+    }
+
+    /// What this says of `kernel`, for a design to open on solidcore at once; `None` where it says
+    /// nothing of it: it is of another kernel, or of another version of it or of the program, which may
+    /// build the design. The steps have no name yet ([`RunsOn::naming_the_steps_of`]).
+    #[must_use]
+    pub fn of_kernel(self, kernel: &WorkKernel) -> Option<InsteadOf> {
+        let version = kernel.version().filter(|version| *version == self.kernel_version)?;
+        if self.kernel != kernel.name() || self.app_version != APP_VERSION {
+            return None;
+        }
+        let finding = |feature, name| Finding { feature, name, why: String::new() };
+        Some(InsteadOf {
+            kernel: kernel.name(),
+            version: Some(version),
+            known: true,
+            steps: self.steps.into_iter().map(|step| finding(step, String::new())).collect(),
+            bodies: self.bodies.into_iter().map(|body| finding(body.feature, body.name)).collect(),
+        })
+    }
+
+    /// Read from a design. It only saves a try, so one of a shape this build does not know is no reason
+    /// to refuse the design: it is left out.
+    ///
+    /// # Errors
+    /// What the design's own text is refused for.
+    pub fn if_readable<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<KeptOnSolidcore>, D::Error> {
+        Ok(serde_json::from_value(serde_json::Value::deserialize(from)?).ok())
+    }
+}
+
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 impl RunsOn {
     /// `kernel`, whatever the program is set to.
     #[must_use]
     pub fn only(kernel: WorkKernel) -> RunsOn {
-        RunsOn(Some(kernel))
+        RunsOn(Some(kernel), None)
+    }
+
+    /// The kernel new designs run on, and what an import makes: the one named for designs, with no
+    /// other in its place; the program's where none is named.
+    #[must_use]
+    pub fn for_new_designs() -> RunsOn {
+        RunsOn(for_designs(), None)
+    }
+
+    /// Solidcore alone, in the place of a kernel that can't build the design.
+    #[must_use]
+    pub fn solidcore_instead(of: InsteadOf) -> RunsOn {
+        RunsOn(Some(WorkKernel::solidcore()), Some(Arc::new(of)))
+    }
+
+    /// The kernel this design would run on and what it can't build; `None` where the design runs on
+    /// the kernel it is meant for.
+    #[must_use]
+    pub fn instead_of(&self) -> Option<&InsteadOf> {
+        self.1.as_deref()
+    }
+
+    /// This, with the steps an earlier opening found named as they are in `doc`, just opened.
+    #[must_use]
+    pub fn naming_the_steps_of(&self, doc: &crate::Document) -> RunsOn {
+        let Some(of) = self.instead_of().filter(|of| of.known) else { return self.clone() };
+        let mut of = of.clone();
+        for step in &mut of.steps {
+            step.name = doc.feature(step.feature).map(|f| f.name.clone()).unwrap_or_default();
+        }
+        RunsOn(self.0.clone(), Some(Arc::new(of)))
     }
 
     /// The kernel of the work this is called in ([`RunsOn::run`]): a design read for another one,
     /// as a linked design is, is built on the kernel of the design that asks for it.
     #[must_use]
     pub fn as_here() -> RunsOn {
-        RunsOn(work())
+        RunsOn(work(), None)
     }
 
     /// The kernel's name; `None` for the program's.
@@ -63,6 +202,14 @@ impl PartialEq for RunsOn {
 pub struct KernelKey {
     route: BTreeMap<String, String>,
     alone: bool,
+}
+
+impl DesignKernel {
+    /// Whether the design was built on `kernel` for everything the route names no other for.
+    #[must_use]
+    pub fn is_first(&self, kernel: &str) -> bool {
+        self.route.get("*").is_some_and(|first| first == kernel)
+    }
 }
 
 impl KernelKey {
@@ -159,6 +306,19 @@ pub fn stamp(model: &Model) -> Option<DesignKernel> {
         return None;
     }
     Some(DesignKernel { route, versions: solidcraft_kernel::kernel_route().versions, names: name_digests(model) })
+}
+
+/// What a recovery copy of `doc` records of the kernel it runs on, for the copy to open on it again;
+/// `None` for a design that runs on the program's, whose copy records what the design holds. The
+/// copy is written without the model, so it says nothing of the names.
+pub fn of_a_copy(doc: &crate::Document) -> Option<(Option<DesignKernel>, Option<KeptOnSolidcore>)> {
+    doc.runs_on.name()?;
+    let kernel = doc.runs_on.run(|| {
+        let route = solidcraft_kernel::route_spelling();
+        (!route.is_empty()).then(|| DesignKernel { route, versions: solidcraft_kernel::kernel_route().versions, names: BTreeMap::new() })
+    });
+    let kept = if kernel.is_none() { KeptOnSolidcore::of(doc) } else { None };
+    Some((kernel, kept))
 }
 
 /// Per feature that built (`F<id>`), a digest of the face and edge names of the bodies it made
@@ -357,6 +517,26 @@ mod tests {
         assert_ne!(probe, doc, "but not the same open design");
     }
 
+    /// What a kernel says about a body it made is the feature's warning, also when the result
+    /// comes back from the model's cache.
+    #[test]
+    fn a_kernels_note_on_a_body_is_its_features_warning() {
+        use solidcraft_kernel_probe::NotingKernel;
+        let mut doc = Document::new("notes");
+        let kind = |length: &str| serde_json::json!({"type": "box", "corner": [0.0, 0.0, 0.0], "length": length, "width": "20", "height": "5", "operation": "new_body"});
+        let id = feature(&mut doc, kind("10"));
+        doc.runs_on = RunsOn::only(WorkKernel::only(std::sync::Arc::new(NotingKernel("one corner is sharp"))));
+        let mut longer = doc.clone();
+        longer.features.iter_mut().find(|f| f.id == id).unwrap().kind = serde_json::from_value(kind("12")).unwrap();
+        let mut model = Model::new();
+        for (doc, made) in [(&doc, 1), (&longer, 1), (&doc, 0)] {
+            model.evaluate(doc);
+            let result = model.results.iter().find(|r| r.id == id).unwrap();
+            assert_eq!((result.error.as_deref(), result.warning.as_deref()), (None, Some("one corner is sharp")));
+            assert_eq!(model.last_recomputed, made);
+        }
+    }
+
     /// In a design on the probe a body solidcore holds may be worked on by solidcore, and stays
     /// its own; one that comes from nowhere does not enter, nor in a design on solidcore one of
     /// the probe's.
@@ -388,6 +568,25 @@ mod tests {
         });
         assert!(WorkKernel::solidcore().run(|| BodiesBefore::of(&[]).none_changed_hands(f, &probes)).is_err());
         assert!(BodiesBefore::of(&[]).none_changed_hands(f, &probes).is_ok(), "no kernel of its own: the program's route decides");
+    }
+
+    /// Whether two bodies meet decides what a Join or a pattern of faces makes: in a design that
+    /// runs on one kernel it is not asked of bodies of two. Two of one kernel's are asked.
+    #[test]
+    fn bodies_of_two_kernels_are_not_asked_whether_they_meet() {
+        use solidcraft_kernel::KernelError;
+        let corner = cad_values::Vec3 { x: 10.0, y: 20.0, z: 5.0 };
+        let probe = WorkKernel::only(std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel));
+        let make = || solidcraft_kernel::box_solid(cad_values::Vec3 { x: 0.0, y: 0.0, z: 0.0 }, corner).unwrap();
+        let (ours, probes) = (WorkKernel::solidcore().run(make), probe.run(make));
+        assert!(ours.held_body().is_none() && probes.held_body().is_some());
+        for work in [probe, WorkKernel::solidcore()] {
+            for (a, b) in [(&ours, &probes), (&probes, &ours)] {
+                let refused = work.run(|| crate::eval::meets_on_one_kernel(a, b));
+                assert!(matches!(refused, Err(KernelError::Refused { .. })), "{}: {refused:?}", work.name());
+            }
+            assert!(work.run(|| crate::eval::meets_on_one_kernel(&ours, &ours)).unwrap());
+        }
     }
 
     /// The field reads back as saved, and a design without it saves none.
