@@ -7555,6 +7555,7 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
         let mut points = Vec::new();
         let mut cons = Vec::new();
         let mut removed_patterns: Vec<String> = Vec::new();
+        let mut copy_points = Vec::new();
         // 3D constraints and curves (#10608) go after the loop, so a curve and its own
         // constraint can be deleted together.
         let (mut wire_cons, mut wires) = (Vec::new(), Vec::new());
@@ -7590,7 +7591,7 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
                 removed_patterns.push(id.clone());
                 for instance in &pattern.instances {
                     curves.extend(instance.curves.iter().filter_map(|c| sk.curve_index(c)));
-                    points.extend(instance.points.iter().filter_map(|(_, q)| sk.point_index(q)));
+                    copy_points.extend(instance.points.iter().filter_map(|(_, q)| sk.point_index(q)));
                     cons.extend(instance.constraints.iter().cloned());
                 }
                 // Its spacing dimension names the pattern, not a copy.
@@ -7600,6 +7601,11 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(bad(cmd, format!("unknown sketch entity `{id}`")));
             }
         }
+        // A copy's point that a curve which stays is drawn from stays with it: removing the point
+        // would take that curve along.
+        let kept_points: std::collections::BTreeSet<usize> =
+            sk.curves.iter().enumerate().filter(|(i, _)| !curves.contains(i)).flat_map(|(_, c)| c.kind.point_ids()).collect();
+        points.extend(copy_points.into_iter().filter(|q| !kept_points.contains(q)));
         super::sketch_group::refuse_open_axis(sk, &curves, &points, cmd)?;
         // A group whose axis goes is ungrouped first, while its axis still gives its size.
         let ungrouping: Vec<String> = sk

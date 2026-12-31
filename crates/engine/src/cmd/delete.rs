@@ -2657,6 +2657,20 @@ mod tests {
         run(&mut s, "edit.undo", json!({}));
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(sketch(&s), before, "undo brings both patterns back");
+
+        // A line drawn from a copy's end point uses that point: it stays, with the point.
+        let end = format!("{}.end", curves(&s, sk).last().unwrap());
+        run(&mut s, "sketch.line", json!({"points": [end, [35, 15]]}));
+        let mine = curves(&s, sk).last().unwrap().clone();
+        run(&mut s, "selection.delete", json!({"items": [{"type": "sketch_pattern", "id": triple}]}));
+        assert_eq!(curves(&s, sk), vec!["source".to_string(), mine.clone()]);
+        run(&mut s, "edit.undo", json!({}));
+        // Deleted along with the pattern, it leaves no point of the copy behind.
+        let points = |s: &Session| s.doc.sketch(sk).unwrap().points.len();
+        let all = points(&s);
+        run(&mut s, "selection.delete", json!({"items": [{"type": "sketch_pattern", "id": triple}, {"type": "sketch_curve", "id": mine}]}));
+        assert_eq!(curves(&s, sk), vec!["source".to_string()]);
+        assert!(points(&s) + 5 <= all, "the line's two points and the copies' points go: {} of {all}", points(&s));
         let err = s.execute("sketch.delete", &json!({"entities": ["pat404"]})).unwrap_err().to_string();
         assert!(err.contains("unknown sketch entity"), "{err}");
     }
