@@ -13,11 +13,16 @@ pub fn largest_fit_note(size: &str, largest: f64) -> String {
 
 /// A fixed-angle chamfer with both feet on the faces but no usable pair of offsets.
 pub const CHAMFER_BUILD_LIMIT: &str = "SolidCraft can't build a chamfer of this size here";
+/// Why a chamfer of one distance is not built that ends on a round face beside its edge: one that ends
+/// past that face can build again, so the size named with it is not the largest.
+pub const CHAMFER_ENDS_ON_ROUND: &str = "it ends on a round face, where no offset from that face holds it";
 const BUILD_DISTANCE: &str = "the largest distance it can build is ";
 
 /// Keep the original distinction when a search supplies or replaces a distance.
 pub fn chamfer_distance_note(why: &str, distance: f64) -> String {
-    if why.contains(CHAMFER_BUILD_LIMIT) || why.contains(BUILD_DISTANCE) {
+    if why.contains(CHAMFER_ENDS_ON_ROUND) {
+        built_fit_note("distance", distance)
+    } else if why.contains(CHAMFER_BUILD_LIMIT) || why.contains(BUILD_DISTANCE) {
         format!("{BUILD_DISTANCE}{} mm", trimmed_mm(distance))
     } else {
         largest_fit_note("distance", distance)
@@ -185,6 +190,17 @@ mod tests {
         assert_eq!(named_fit(&refusal), Some(0.432813));
         assert_eq!(named_blend_fit(&refusal), Some(BlendFit::Distance(0.432813)));
         assert_eq!(with_fit_note(&refusal, "distance", 0.4), format!("{why}; the largest distance it can build is 0.4 mm"));
+        assert_eq!(without_fit_note(&refusal), why);
+    }
+
+    #[test]
+    fn a_chamfer_that_ends_on_a_round_face_names_a_distance_it_builds_at_and_no_largest() {
+        let why = format!("{CHAMFER_BUILD_LIMIT}: {CHAMFER_ENDS_ON_ROUND}");
+        assert!(blend_too_large(&why) && !names_largest_fit(&why));
+        let refusal = format!("{why}; {}", chamfer_distance_note(&why, 3.0081));
+        assert_eq!(refusal, format!("{why}; it builds at a distance of 3.0081 mm"));
+        assert_eq!(named_fit(&refusal), Some(3.0081));
+        assert_eq!(with_fit_note(&refusal, "distance", 3.008), format!("{why}; it builds at a distance of 3.008 mm"));
         assert_eq!(without_fit_note(&refusal), why);
     }
 

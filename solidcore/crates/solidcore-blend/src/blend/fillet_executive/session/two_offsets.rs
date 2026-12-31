@@ -20,7 +20,7 @@
 use super::own_sections::{own_sections, Member, OffsetLaws, OwnOffsets};
 use super::{FilletBody, FilletObject, FilletSession, FilletSurfaceGenerator};
 use crate::blend::blend_refusal::{chains_among, setback_below_resolution, BlendRefusal};
-use crate::blend::chamfer_section;
+use crate::blend::chamfer_section::{self, AskedFeet};
 use crate::blend::chamfer_side::{
     narrowest_wedge_station, widest_wedge_at_points, widest_wedge_bound, widest_wedge_station,
     MAX_WEDGE_PIECES,
@@ -159,7 +159,7 @@ struct Prepared {
     straight: ChamferDefinition,
     curved: Option<(ChamferDefinition, [f64; 2])>,
     section_feet: Option<[[f64; 2]; 2]>,
-    asked_feet: Option<[[f64; 2]; 2]>,
+    asked_feet: Option<AskedFeet>,
     held: Option<ChamferDefinition>,
 }
 
@@ -1492,7 +1492,7 @@ impl FilletSession<'_> {
         on_curves: &[bool],
         laws: &[Option<OffsetLaws>],
         section_feet: &[Option<[[f64; 2]; 2]>],
-        asked_feet: &[Option<[[f64; 2]; 2]>],
+        asked_feet: &[Option<AskedFeet>],
     ) -> Result<()> {
         check_lists(
             OP,
@@ -2833,10 +2833,11 @@ impl FilletSession<'_> {
                             chamfer_section::Section::Fits(along_first) => {
                                 section_feet =
                                     chamfer_section::contact_coordinates(wedge, bends, size);
-                                asked_feet = chamfer_section::feet_coordinates(wedge, bends, size);
+                                asked_feet = Some(chamfer_section::asked_feet(
+                                    wedge, bends, size, on_second,
+                                ));
                                 if on_second {
                                     section_feet = section_feet.map(|[a, b]| [b, a]);
-                                    asked_feet = asked_feet.map(|[a, b]| [b, a]);
                                 }
                                 let r = if on_second {
                                     [along_first[1], along_first[0]]
@@ -2896,10 +2897,9 @@ impl FilletSession<'_> {
                                         return Err(self.larger_than_face(id, Some(face)));
                                     }
                                 }
-                                asked_feet = chamfer_section::feet_coordinates(wedge, bends, size);
-                                if on_second {
-                                    asked_feet = asked_feet.map(|[a, b]| [b, a]);
-                                }
+                                asked_feet = Some(chamfer_section::asked_feet(
+                                    wedge, bends, size, on_second,
+                                ));
                                 None
                             }
                         }

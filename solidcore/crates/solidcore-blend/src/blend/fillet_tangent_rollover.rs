@@ -41,6 +41,7 @@
 //! [`FilletSolver::process_full_roll_over`]: crate::blend::fillet_solver::p1::FilletSolver::process_full_roll_over
 
 use crate::blend::blend_corner::tight_corner::{edge_convexity_readonly, EdgeConvexity};
+use crate::blend::chamfer_section::AskedFeet;
 use crate::blend::chamfer_side::outward;
 use crate::blend::fillet_solver::p1::{test_manifold_tangent_rollover, FilletSolver};
 use crate::blend::fillet_solver::p5::is_concave_edge;
@@ -423,8 +424,7 @@ fn flat_on_feet(
     })
 }
 
-/// The chamfer whose flat ends at `asked` (in the section's frame of each face:
-/// [`FilletSolver::chamfer_asked_feet`]) along the straight edge `filleted`, between faces each a
+/// The chamfer whose flat ends at `asked` ([`FilletSolver::chamfer_asked_feet`]) along the straight edge `filleted`, between faces each a
 /// plane or a circular cylinder parallel to it, where a face beside the edge is shorter than
 /// the chamfer is long: the flat between its two feet, each on its own face carried on, run on until
 /// it meets the face beyond that one's smooth far edge. With the sides that roll over, the
@@ -450,7 +450,7 @@ pub(crate) fn flat_past_round_sides(
     target: &mut Brep,
     (filleted, faces): (EdgeId, [FaceId; 2]),
     offsets: [f64; 2],
-    asked: [[f64; 2]; 2],
+    asked: AskedFeet,
     decided: [Option<Rollover>; 2],
     tangency_tol_rad: f64,
 ) -> Result<([Option<Rollover>; 2], Option<CarriedFlat>)> {
@@ -476,17 +476,20 @@ pub(crate) fn flat_past_round_sides(
         y,
         tol,
     };
-    let run_on = run_on_past_far_edges(
-        k,
-        target,
-        &section,
-        t_mid,
-        faces,
-        profiles,
-        offsets,
-        asked,
-        tangency_tol_rad,
-    )?;
+    let run_on = match asked {
+        AskedFeet::At(asked) => run_on_past_far_edges(
+            k,
+            target,
+            &section,
+            t_mid,
+            faces,
+            profiles,
+            offsets,
+            asked,
+            tangency_tol_rad,
+        )?,
+        AskedFeet::Nowhere => None,
+    };
     if let Some((rollovers, flat)) = run_on {
         return Ok((rollovers, Some(flat)));
     }

@@ -8,7 +8,7 @@
 //! answer stands.
 
 use solidcore::blend::run_out::{
-    beside_a_round_face, plan_sized_chamfer_cut, AcrossChamfer, SizedChamferCut,
+    beside_a_round_face, held_by_no_offsets, plan_sized_chamfer_cut, AcrossChamfer, SizedChamferCut,
 };
 use solidcore::geom::vector3d::Point3;
 use solidcore::kernel::Kernel;
@@ -167,6 +167,56 @@ pub(super) fn where_refused(asked: Asked<'_>) -> Result<Option<Vec<usize>>> {
     };
     install(asked.body, &out, planned.seen)?;
     Ok(Some(made))
+}
+
+/// `refused`, the refusal of the equal chamfer `asked` as too large: where an edge's chamfer has both
+/// ends on the faces and no offsets hold it, that is why ([`RoomReason::ChamferOffsetsUnavailable`]),
+/// and the size named is one it builds at, not the largest.
+pub(super) fn why_refused(asked: Asked<'_>, refused: Error) -> Error {
+    let Error::TooLarge {
+        size,
+        kind,
+        at,
+        face,
+        why: Some(RoomReason::BallDoesNotFit),
+        below,
+        ..
+    } = refused
+    else {
+        return refused;
+    };
+    let (noted, code) = (note(), code_now());
+    let unheld = copied(asked).and_then(|(copy, order, _)| {
+        with_body("chamfer_at_size", &copy, |k, b| {
+            let list = order
+                .as_ref()
+                .map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
+            let Ok(edges) = each_once(&list, asked.edges) else {
+                return Ok(Ok(false));
+            };
+            let faces = first_faces(k, b, order.as_ref(), &edges, asked.along)?;
+            for (&e, &first) in edges.iter().zip(faces.iter().flatten()) {
+                if held_by_no_offsets(k, b, e, first, asked.size)? {
+                    return Ok(Ok(true));
+                }
+            }
+            Ok(Ok::<_, Error>(false))
+        })?
+    });
+    note_back(noted);
+    code_back(code);
+    if !matches!(unheld, Ok(true)) {
+        return refused;
+    }
+    Error::TooLarge {
+        size,
+        kind,
+        at,
+        face,
+        why: Some(RoomReason::ChamferOffsetsUnavailable),
+        builds: true,
+        below,
+    }
 }
 
 /// `tried`, any failure but a cancel, a spent budget or a changed body as `None`.
