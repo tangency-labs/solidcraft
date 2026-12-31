@@ -113,7 +113,8 @@ lists attachments by name and skips the draft, thoughts, plans and approval card
   a compact inline strip below it shows the agent's model, reasoning effort, mode, and any other
   supported select options, each shown as **name · value**, wrapping when space is tight. Hover a selector for its full label and
   description. Their names and choices come from the agent: not every model offers adjustable
-  reasoning effort. Changing the model can change or remove the effort choices. A selection is
+  reasoning effort. The model list shows every model the agent reports, up to 2,000. Changing the
+  model can change or remove the effort choices. A selection is
   shown as applied only after the agent reports it; a rejected change leaves the confirmed
   selection in place and shows an error.
 - **Service tier** shows the speed choices reported by the ACP agent. For endpoints configured
@@ -227,8 +228,9 @@ file and folder by its path, up to 200 on one message, whatever their type:
 - Each path is a line in the message's text, which stops at 100,000 characters. A file or folder
   whose line falls past that isn't named to the agent and doesn't count as sent: shorten the
   message, or send the rest in another message.
-- Claude Code reads what you sent by path without asking (and without a line in the chat), and
-  the chat declines any other read of its own (see [What it can't do](#what-it-cant-do)). Another
+- Claude Code reads what you sent by path, and what is in a folder listed under **Preferences →
+  Assistant → Allowed folders**, without asking (and without a line in the chat), and the chat
+  declines any other read of its own (see [What it can't do](#what-it-cant-do)). Another
   coding agent reads with its own tools and asks as its own mode says.
 
 ## Typing while the agent works
@@ -637,22 +639,29 @@ and one text applies to every design.
 Preferences → AI → **Permissions** decides what the agent may do without asking, for every agent;
 each agent can have its own setting in its row.
 
-- **Ask every time:** every change to the design and every file action waits for **Allow**,
+- **Ask first:** every change to the design and every file action waits for **Allow**,
   **Always allow** or **Deny** in the panel.
-- **Auto-allow model edits** (the default): modelling commands run at once; saving, opening, exporting,
-  importing, starting a new design, any command given a file name, and undoing past the start of
-  your message still ask.
-- **Allow everything:** nothing asks. The page warns you: the agent can then save, overwrite and
-  replace your design.
+- **Make edits** (the default): modelling commands run at once. Throwing away unsaved changes and
+  undoing past the start of your message still ask. The rest depends on the agent:
+  - An agent installed on your computer (Claude Code, Codex and others) saves, opens, exports,
+    imports and runs plugins without asking. It can reach your files without SolidCraft too, so a
+    question would protect nothing.
+  - A model used through an API reaches your files only through SolidCraft. Saving, opening,
+    exporting, importing, starting a new design and any command given a file name still ask.
+- **Do everything:** nothing asks, except before a model used through an API runs a plugin. The page
+  warns you: the agent can then save, overwrite and replace your design.
+
+An installed agent's pictures never ask, in any of the three.
 
 **Always allow** remembers that command for that agent. The page lists what you allowed this way,
 per agent, with **Reset**.
 
 Installed plugins are tools too (`<plugin>.<entry>`, see [Plugins as tools for
-agents](plugins.md#plugins-as-tools-for-agents)). A call to one always waits for **Allow** or
-**Deny**, in every mode and after **Always allow**: running a plugin's code needs your go each
-time. So does opening a file with an importer plugin (`file.import`, or `doc.open` of a file an
-installed importer opens), alone or in a batch. The plugin opens none of its own dialogs.
+agents](plugins.md#plugins-as-tools-for-agents)). When a model used through an API calls one, the
+call always waits for **Allow** or **Deny**, in every mode and after **Always allow**: running a
+plugin's code needs your go each time. So does opening a file with an importer plugin
+(`file.import`, or `doc.open` of a file an installed importer opens), alone or in a batch. For an
+installed agent only **Ask first** asks. The plugin opens none of its own dialogs.
 
 Two of the agent's own modes change what SolidCraft's tools may do:
 
@@ -663,7 +672,7 @@ Two of the agent's own modes change what SolidCraft's tools may do:
   read the design, measure it and take pictures of it. Only an answer to the plan's question
   while its message is in progress approves it.
 - **Yes, manually approve edits.** When you approve a plan with this answer, every change to the
-  design waits for **Allow** or **Deny**, as with **Ask every time**; a command you allowed with
+  design waits for **Allow** or **Deny**, as with **Ask first**; a command you allowed with
   **Always allow** still runs. That lasts until the agent's mode changes again (you pick another
   mode, or it plans again) or **New chat**. Approved with another yes (auto-accept edits, auto
   mode), changes follow the setting above.
@@ -673,14 +682,14 @@ follow the agent's own mode, which you pick in the panel's header. When an agent
 using one of the chat's own SolidCraft tools and names it exactly as the Claude adapter does
 (`mcp__solidcraft-app__batch`), SolidCraft answers for you, since its own gate checks the call;
 nothing shows in the chat for it. So it does when Claude Code reads something you sent
-by path in this conversation, or writes its plan or reads it back, and it declines any other
+by path in this conversation or something in a listed folder, or writes its plan or reads it back, and it declines any other
 read or write of Claude Code's whatever the mode (see below). Any other question appears in the
 panel, including a SolidCraft tool an agent words differently and a SolidCraft MCP server you
-added to an agent other than Claude Code yourself. With **Allow everything**, or after
+added to an agent other than Claude Code yourself. With **Do everything**, or after
 **Always allow**, those questions are answered the
 same way, also without a line in the chat.
 
-What counts as "a command given a file name": a parameter that holds a file or folder (`file`,
+What counts as "a command given a file name", which a model used through an API asks about: a parameter that holds a file or folder (`file`,
 `dir`, `output`, …), or `path` and `source` when the value reads like a file name (a separator, `~`,
 a leading dot or a known extension), or any value of those in a command that exports, imports,
 saves, opens or inserts. A sweep's or pattern's `path` (curve ids) and an occurrence's `path`
@@ -688,14 +697,18 @@ saves, opens or inserts. A sweep's or pattern's `path` (curve ids) and an occurr
 
 ## What it can't do
 
-- **Files wait for you** unless you chose **Allow everything**. **Cancel** or **Stop** declines
-  everything that's waiting, and a question nobody answers is declined after four minutes. The
-  [MCP server's folder limits](mcp.md) still apply after you allow: the design's folder, the
-  recovery folder, the server's own scratch folder, the Assistant's own working folder
-  (`<data folder>/agent-chat/work`, subfolders included), and any extra folders you add under
-  **Preferences → Assistant → Allowed folders**. The working folder and these extra folders are
-  passed as `--allow-path` to the bridged server.
-  A file refused as outside these folders names that setting.
+- **Files wait for you** with **Ask first**, and for a model used through an API with **Make edits**
+  too (see [Permissions](#permissions)). **Cancel** or **Stop** declines everything that's waiting,
+  and a question nobody answers is declined after four minutes.
+- **A model used through an API stays in its folders,** also after you allow: the design's folder,
+  the recovery folder, the Assistant's own working folder (`<data folder>/agent-chat/work`,
+  subfolders included), and any extra folders you add under **Preferences → Assistant → Allowed
+  folders**. A file refused as outside these folders names that setting. A `batch` script given by its
+  path is the exception: it can't be read from a folder listed there.
+- **An agent installed on your computer has no folder limit** (Claude Code, Codex and others). It
+  saves and opens files in every folder you can, even when folders are listed there. SolidCraft
+  writes these files itself, so the agent's own sandbox does not limit where its SolidCraft tools
+  save. To see each save before it happens, choose **Ask first**.
 - **An optional limit per message.** There's none by default. Untick **Unlimited** on the AI
   page to cap the changes the agent may make per message (it starts at 24). Reading the design
   doesn't count. At the limit, it's told to stop and report what's left; send another message to
@@ -720,20 +733,22 @@ saves, opens or inserts. A sweep's or pattern's `path` (curve ids) and an occurr
   tools and the file-writing tools it writes only its plan with (below), and with SolidCraft's
   MCP server as its only one. Your claude.ai connectors, your own MCP servers, and Claude Code's
   shell, web, scheduling and messaging tools aren't there.
-- **Claude Code reads only what you sent.** Its read tools (Read, Glob, Grep) are on, but they ask
+- **Claude Code reads only what you sent or listed.** Its read tools (Read, Glob, Grep) are on, but they ask
   before every read. The chat allows a read inside a file or folder you sent by path in this
-  conversation, and of its own plan (below), and declines any other without asking you, whatever
+  conversation or a folder listed under **Preferences → Assistant → Allowed folders**, and of its own
+  plan (below), and declines any other without asking you, whatever
   the mode and even after **Always allow**: a file you didn't send, a search whose pattern starts
   at a root or your home folder or steps up with `..`, or a link in a folder you sent that leads
-  out of it (a path counts once links are followed). To let it read another file, attach it.
+  out of it (a path counts once links are followed). To let it read another file, attach it or list
+  its folder.
   **New chat** starts with nothing sent.
 - **Claude Code writes only its plan.** In plan mode (the **Plan** choice in the panel's header)
   Claude Code writes its plan to a file, then asks you to approve it: the plan is shown in that
   question, so you see what you approve, and again after you ask for a change. That question
-  always waits for you, even with **Allow everything**. Its Write and Edit
+  always waits for you, even with **Do everything**. Its Write and Edit
   tools are on for that and ask before every write. The chat allows a Markdown file right in
   Claude Code's plan folder (`plans` in the chat's working folder, not `~/.claude/plans`) and
-  declines any other write without asking you, even with **Allow everything**. Plans not changed
+  declines any other write without asking you, even with **Do everything**. Plans not changed
   for a week are deleted when the agent next starts.
 - Its read and write tools are on only when the agent's command names the Claude Code adapter
   (`claude-agent-acp`, or the older `claude-code-acp`); started any other way, through a script
@@ -758,7 +773,7 @@ through the agent.
 
 - **An installed agent is missing or marked *does not start*.** Run the agent's own `--version` command in a terminal to verify its installation finished cleanly, then click **Refresh** under **Preferences → Assistant → Agents**. If a Node-based adapter fails with `SyntaxError: Unexpected token 'with'`, install a newer Node (for example via nvm) and click **Refresh**. On Linux Flatpak, apply the `flatpak override` permissions under [Flatpak](#flatpak) and restart SolidCraft completely.
 - **The agent reports it is not signed in.** A cached login file can expire. Click **Test** in **Preferences → Assistant → Agents** or follow the **Sign in to the agent** card in the panel (run the shown CLI command in a terminal or complete browser sign-in), then press **I've signed in: connect again**.
-- **Saving, exporting, or opening a linked design is refused.** File actions wait for approval unless permissions are set to **Allow everything**, and the [MCP folder limits](mcp.md#which-files-the-agent-can-reach) still apply after approval. Add extra directories under **Preferences → Assistant → Allowed folders**, then reconnect or start a **New chat** so the bridged CLI server picks up the new `--allow-path` list.
+- **Saving, exporting, or opening a linked design is refused.** With **Ask first**, and for a model used through an API with **Make edits** too, file actions wait for your **Allow** in the panel. A model used through an API also stays in its folders after approval. Add extra directories under **Preferences → Assistant → Allowed folders**; they count from the next request on. An agent installed on your computer has no such limit.
 - **The chat says SolidCraft could not find its own program to start as the agent's tools.**
   Releases before the chat started the app itself looked for a `solidcraft-cli` file beside the
   app and said "solidcraft-cli was not found next to the app" without one. Every package of 0.58.3

@@ -398,7 +398,7 @@ impl Checks {
         // The worker does not inherit this thread's rigor, and a kernel outside `with_rigor`
         // certifies. A fast feature's deferred check has to stay fast.
         let rigor = kernel::rigor::rigor();
-        let started = kernel::kernel_thread("feature-check").spawn(move || {
+        let started = kernel::kernel_thread("feature-check").spawn(kernel::held_kernel::carrying(move || {
             let _hold = hold;
             kernel::with_rigor(rigor, || {
                 stop.within(|| {
@@ -411,7 +411,7 @@ impl Checks {
                     })
                 })
             })
-        });
+        }));
         match started {
             Ok(done) => {
                 self.running.push_back(Running { index, id, key, saved, failure, done });
@@ -638,7 +638,7 @@ impl Pending {
             Arc::new(Pending { state: Mutex::new(PendingState::Settling), settled: std::sync::Condvar::new(), retry: true, cancel: cancel.clone() });
         let ended = pending.clone();
         kernel::kernel_thread("feature-retry")
-            .spawn(move || {
+            .spawn(kernel::held_kernel::carrying(move || {
                 let made = kernel::guard("the second try", || Ok(cancel.stop.within(made)));
                 cancel.finished();
                 let outcome = match made {
@@ -647,7 +647,7 @@ impl Pending {
                 };
                 *ended.state.lock().unwrap_or_else(|e| e.into_inner()) = PendingState::Ended(outcome);
                 ended.settled.notify_all();
-            })
+            }))
             .ok()?;
         Some(pending)
     }
