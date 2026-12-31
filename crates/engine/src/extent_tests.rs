@@ -1245,8 +1245,9 @@ fn auto_to_a_slanted_face_goes_by_where_the_profile_meets_it() {
 
 /// #45707 changes only faces reached from the open. An extrude To Object that goes into the body to
 /// get to its face still cuts: from inside a shaft to its far side, and from under a 20 mm high
-/// block with a Ø8 bore across it to either side of the bore and, beside the bore, to the block's
-/// flat top.
+/// block with a Ø8 bore across it to either side of the bore, beside the bore to the block's flat
+/// top, and through the 0.04 mm floor of a second bore to that bore's far side. So does one whose
+/// halfway point, 85 mm up at z = -55, is in a plate it goes through on its way to a shaft.
 #[test]
 fn auto_to_a_face_reached_through_the_material_still_cuts() {
     let mut s = Session::default();
@@ -1255,16 +1256,23 @@ fn auto_to_a_face_reached_through_the_material_still_cuts() {
     run(&mut s, "sketch.circle.center", json!({"center": [100, 0], "radius": 10}));
     run(&mut s, "sketch.finish", json!({}));
     assert_eq!(crate::auto_operation(&s, &json!({"sketch": "Inside", "to": [100, 40, 30]})).unwrap(), Some("cut"));
+    run(&mut s, "solid.box", json!({"corner": [50, -50, -60], "length": 100, "width": 100, "height": 8, "operation": "new", "body_name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, -140], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Below"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [100, 0], "radius": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    let drilled = json!({"sketch": "Below", "to": [100, 40, 30], "participants": ["Plate"]});
+    assert_eq!(crate::auto_operation(&s, &drilled).unwrap(), Some("cut"), "a plate on the way");
 
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"corner": [-20, -20, 0], "length": 40, "width": 40, "height": 20, "body_name": "Block"}));
     run(&mut s, "sketch.create", json!({"plane": {"origin": [0, -20, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Bore"}));
     run(&mut s, "sketch.circle.center", json!({"center": [0, 10], "radius": 4}));
+    run(&mut s, "sketch.circle.center", json!({"center": [-12, 2.04], "radius": 2}));
     run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "solid.extrude", json!({"sketch": "Bore", "distance": -40, "operation": "cut"}));
-    for (x, to) in [(0, [0, 0, 6]), (0, [0, 0, 14]), (12, [12, 0, 20])] {
+    run(&mut s, "solid.extrude", json!({"sketch": "Bore", "profiles": "all", "distance": -40, "operation": "cut"}));
+    for (z, x, to) in [(-3, 0, [0.0, 0.0, 6.0]), (-3, 0, [0.0, 0.0, 14.0]), (-3, 12, [12.0, 0.0, 20.0]), (-4, -12, [-12.0, 0.0, 4.04])] {
         let mut t = s.scratch();
-        run(&mut t, "sketch.create", json!({"plane": {"origin": [0, 0, -3], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Under"}));
+        run(&mut t, "sketch.create", json!({"plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Under"}));
         run(&mut t, "sketch.circle.center", json!({"center": [x, 0], "radius": 1}));
         run(&mut t, "sketch.finish", json!({}));
         assert_eq!(crate::auto_operation(&t, &json!({"sketch": "Under", "to": to})).unwrap(), Some("cut"), "to {to:?}");

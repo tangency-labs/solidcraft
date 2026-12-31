@@ -864,9 +864,11 @@ fn auto_operation_in(s: &Session, p: &Value, st: &solidcraft_doc::ModelState, fr
     }
     // Halfway to a To pick can lie inside a body the extrude only comes up to: it is then asked
     // halfway to where it meets the picked face.
+    let half = base + n * (d * 0.5);
     let d = match p.get("to").and_then(vec3) {
-        Some(to) if !inside(base + n * near(d)) && inside(base + n * (d * 0.5)) => {
-            reach_from_the_open(s, st, grouped.is_none().then_some(frame), base, n * d.signum(), to).map_or(d, |reach| reach * d.signum())
+        Some(to) if !inside(base + n * near(d)) && inside(half) => {
+            let frame = grouped.is_none().then_some(frame);
+            reach_from_the_open(s, st, frame, (base, half), n * d.signum(), to).map_or(d, |reach| reach * d.signum())
         }
         _ => d,
     };
@@ -918,18 +920,26 @@ pub(crate) fn auto_operation_point_tests() -> usize {
 ///
 /// `None` when the pick's height stands: on no face, on a mesh body, on an edge whose level is the
 /// end, on a face the line from `base` misses, or on one it meets from inside the material (a
-/// bore's wall, a part's far side), where the extrude goes through the body to get there.
+/// bore's wall, a part's far side), where the extrude goes through the body to get there. Also
+/// when `half`, the point halfway to the pick, is not in the picked body: another one is there.
 ///
 /// `st` is seen from the component `frame`, as the evaluator finds the face; `None` for the
 /// placed model, where grouped faces are picked.
-fn reach_from_the_open(s: &Session, st: &solidcraft_doc::ModelState, frame: Option<u64>, base: Vec3, travel: Vec3, to: Vec3) -> Option<f64> {
+fn reach_from_the_open(
+    s: &Session,
+    st: &solidcraft_doc::ModelState,
+    frame: Option<u64>,
+    (base, half): (Vec3, Vec3),
+    travel: Vec3,
+    to: Vec3,
+) -> Option<f64> {
     let seen = match frame {
         Some(component) => solidcraft_doc::state_in_frame(&s.doc, st, component).ok()?,
         None => std::borrow::Cow::Borrowed(st),
     };
     let hit = super::face::face_at_state(&seen, to, None).ok().flatten().filter(super::face::FaceHit::near)?;
     let body = &seen.body(&hit.body)?.body;
-    if body.is_mesh() {
+    if body.is_mesh() || !matches!(body.classify_point(half), Ok(solidcraft_kernel::PointClass::Inside)) {
         return None;
     }
     let plane = cad_values::Plane::from_normal(base, travel)?;
@@ -948,7 +958,9 @@ fn reach_from_the_open(s: &Session, st: &solidcraft_doc::ModelState, frame: Opti
     };
     let hits = body.face_hits_by_ray(base.into(), travel.into()).ok()?;
     let reach = hits.iter().find(|h| h.distance > body.tolerance() && is_picked(h.face))?.distance;
-    let before = base + travel * (reach - (reach * 0.5).min(START_PROBE_MM));
+    // Asked midway from the face before it, or from the start: a wall between the two may be thin.
+    let passed = hits.iter().map(|h| h.distance).filter(|at| reach - at > body.tolerance()).fold(0.0, f64::max);
+    let before = base + travel * ((passed + reach) * 0.5);
     matches!(body.classify_point(before), Ok(solidcraft_kernel::PointClass::Outside)).then_some(reach)
 }
 
