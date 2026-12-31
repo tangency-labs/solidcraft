@@ -15295,3 +15295,65 @@ fn projections_of_a_cut_curve_take_in_every_piece() {
         assert!((drawn_length(&reopened, c) - left).abs() < 0.1, "{name}: reopened {}", drawn_length(&reopened, c));
     }
 }
+
+/// A dimension that Trim or Break takes away takes its parameter along, as Delete does: it stayed
+/// in the parameter list, used by nothing, and kept its name from the next dimension.
+#[test]
+fn trim_and_break_drop_the_parameter_of_a_dimension_they_remove() {
+    let names = |s: &Session| s.doc.params.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+    let line = json!({"points": [[0, 0], [20, 0]], "infer": false});
+    let crossing = json!({"points": [[10, -5], [10, 5]], "infer": false});
+    let circle = json!({"center": [20, 0], "radius": 2});
+    let arc = json!({"center": [0, 0], "start": [5, 0], "end": [0, 5]});
+    let cases = [
+        ("sketch.circle.center", circle.clone(), json!({"value": 4}), "sketch.trim", json!({"at": [22, 0]})),
+        ("sketch.circle.center", circle, json!({"value": 4}), "sketch.trim.path", json!({"points": [[21, 0], [25, 0]]})),
+        ("sketch.line", line, json!({"value": 20}), "sketch.trim", json!({"at": [15, 0]})),
+        ("sketch.arc.center_point", arc, json!({"value": 8, "type": "arc_length"}), "sketch.break", json!({"points": [[3.6, 3.6]]})),
+    ];
+    for (draw, shape, dimension, command, mut params) in cases {
+        let mut s = new_sketch();
+        let curve = ids(&run(&mut s, draw, shape)["curves"])[0].clone();
+        run(&mut s, "sketch.line", crossing.clone());
+        let mut size = dimension;
+        size["entities"] = json!([curve]);
+        run(&mut s, "sketch.dimension", size);
+        // A parameter the user made stays, used or not.
+        run(&mut s, "parameters.add", json!({"name": "Mine", "expression": "7 mm"}));
+        assert_eq!(names(&s), ["d1", "Mine"], "{command} of {draw}");
+        let before = s.doc.to_json();
+        if command != "sketch.trim.path" {
+            params["curve"] = json!(curve);
+        }
+        run(&mut s, command, params);
+        assert_eq!(names(&s), ["Mine"], "{command} of {draw}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.to_json(), before, "{command} of {draw}: Undo brings both back");
+    }
+}
+
+/// A dimension that Trim leaves in place, or whose parameter another one uses, keeps its parameter.
+#[test]
+fn trim_keeps_the_parameters_that_are_still_used() {
+    let mut s = new_sketch();
+    let cut = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]], "infer": false}))["curves"])[0].clone();
+    let other = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 30], [20, 30]], "infer": false}))["curves"])[0].clone();
+    run(&mut s, "sketch.line", json!({"points": [[10, -5], [10, 5]], "infer": false}));
+    run(&mut s, "sketch.dimension", json!({"entities": [cut], "value": "20"}));
+    run(&mut s, "sketch.dimension", json!({"entities": [other], "value": "d1"}));
+    run(&mut s, "sketch.trim", json!({"curve": cut, "at": [15, 0]}));
+    let names: Vec<_> = s.doc.params.iter().map(|p| p.name.clone()).collect();
+    assert_eq!(names, ["d1", "d2"]);
+}
+
+/// The same for a line of a 3D sketch.
+#[test]
+fn trimming_a_3d_line_away_drops_the_parameter_of_its_length() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create3d", json!({}));
+    run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 0], [20, 0, 0]]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["w1"], "value": "20"}));
+    assert_eq!(s.doc.params.len(), 1);
+    run(&mut s, "sketch.trim", json!({"curve": "w1", "at": [10, 0]}));
+    assert!(s.doc.params.is_empty(), "{:?}", s.doc.params);
+}
