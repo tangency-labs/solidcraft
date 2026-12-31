@@ -715,55 +715,80 @@ fn overlapping(x: &Shape, y: &Shape, tol: f64) -> bool {
 }
 
 /// Whether the chord joint at the start (or, `at_far_end`, the end) of free-form chord `from` runs
-/// into `on`, a line or an arc: every chord joint of its curve from there to one of the curve's own ends lies within
-/// `tol` of `on`, and that curve end is an end of `on` too. A curve that meets another
-/// tangentially at a corner they share (a curvature-continuous round's edge ending on a wall's
-/// edge, its contact of order four) stays within the tolerance of it for a stretch before the
-/// corner, and a fit of it may wander across it there by less than that: such a joint is the
-/// corner, not a point the curves touch at of their own. An interior joint that only touches
-/// `on` (the curve leaves it again before its end) still cuts it.
+/// into `on`, a line or an arc: its curve, exactly and not only at the chord joints, stays within
+/// `tol` of `on` from there to one of the curve's own ends, and that curve end is an end of `on`
+/// too. A curve that meets another tangentially at a corner they share (a curvature-continuous
+/// round's edge ending on a wall's edge, its contact of order four) stays within the tolerance of
+/// it for a stretch before the corner, and a fit of it may wander across it there by less than
+/// that: such a joint is the corner, not a point the curves touch at of their own. An interior
+/// joint that only touches `on` (the curve leaves it again before its end, between two joints
+/// too: a chord strays from its curve by up to [`SAMPLE_TOL`]) still cuts it.
+///
+/// `runs` keeps, for the one `on` the caller asks about, which chords (and which way) already ran
+/// or did not run into the end, so each run of chords is walked once.
+#[allow(clippy::too_many_arguments)]
 fn runs_into_shared_end(
     shapes: &[(usize, Shape)],
     tags: &[Option<Piece>],
+    (exact, places): (&std::collections::HashMap<usize, Vec<Seg2>>, &Places),
     curve_ends: &[Vec2],
     from: usize,
     at_far_end: bool,
     on: &Shape,
     tol: f64,
+    runs: &mut std::collections::HashMap<(usize, bool), bool>,
 ) -> bool {
     let chord = |t: usize| match (shapes.get(t), tags.get(t)) {
-        (Some(&(ci, Shape::Line { a, b })), Some(Some(_))) => Some((ci, a, b)),
+        (Some(&(ci, Shape::Line { a, b })), Some(&Some(piece))) => Some((ci, a, b, piece)),
         _ => None,
     };
-    let Some((curve, a, b)) = chord(from) else { return false };
+    let Some((curve, a, b, _)) = chord(from) else { return false };
     let joint = if at_far_end { b } else { a };
     if curve_ends.iter().any(|q| q.dist(joint) <= tol) {
         return false;
     }
     let on_end = |p: Vec2| end_param(on, p, tol).is_some();
-    let along = |mut t: usize, forward: bool| -> bool {
-        loop {
-            let Some((ci, a, b)) = chord(t) else { return false };
-            if ci != curve {
-                return false;
+    // The curve between the ends of the chord, sampled inside the span it was sampled at.
+    let span_on = |(ci, k, j, _): Piece| -> bool {
+        let (Some(seg), Some(at)) = (exact.get(&ci).and_then(|ex| ex.get(k)), places.get(&(ci, k))) else { return false };
+        let (Some(&u0), Some(&u1)) = (at.get(j), at.get(j + 1)) else { return false };
+        (1..SPAN_CHECKS).all(|s| on.dist(seg.point_at(u0 + (u1 - u0) * s as f64 / SPAN_CHECKS as f64)) <= tol)
+    };
+    let mut along = |start: usize, forward: bool| -> bool {
+        // Past `start` the walk keeps to one curve, so what it finds holds for each chord alone.
+        if !chord(start).is_some_and(|(c, ..)| c == curve) {
+            return false;
+        }
+        let mut seen = Vec::new();
+        let mut t = start;
+        let result = loop {
+            if let Some(&known) = runs.get(&(t, forward)) {
+                break known;
             }
+            seen.push(t);
+            let Some((ci, a, b, piece)) = chord(t) else { break false };
             let far = if forward { b } else { a };
-            if on.dist(far) > tol {
-                return false;
+            if ci != curve || on.dist(far) > tol || !span_on(piece) {
+                break false;
             }
             let next = if forward { t.checked_add(1) } else { t.checked_sub(1) };
-            if !next.and_then(chord).is_some_and(|(c, ..)| c == curve) {
-                return curve_ends.iter().any(|q| q.dist(far) <= tol) && on_end(far);
-            }
-            match next {
+            match next.filter(|&n| chord(n).is_some_and(|(c, ..)| c == curve)) {
                 Some(n) => t = n,
-                None => return false,
+                None => break curve_ends.iter().any(|q| q.dist(far) <= tol) && on_end(far),
             }
+        };
+        // Every chord walked reaches the place the walk ended at, so it ends the same way.
+        for t in seen {
+            runs.insert((t, forward), result);
         }
+        result
     };
     let (ahead, behind) = if at_far_end { (from.checked_add(1), Some(from)) } else { (Some(from), from.checked_sub(1)) };
     ahead.is_some_and(|t| along(t, true)) || behind.is_some_and(|t| along(t, false))
 }
+
+/// How many parts [`runs_into_shared_end`] checks the curve of each chord at, inside its span.
+const SPAN_CHECKS: usize = 8;
 
 /// Parameter of `p` at an end of the shape (lines: 0 or 1), for intersections at end points.
 fn end_param(sh: &Shape, p: Vec2, tol: f64) -> Option<f64> {
@@ -3347,6 +3372,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
             None => all_ends.clone(),
         };
         let own = own_corners.get(i).copied().unwrap_or([None, None]);
+        let mut runs = std::collections::HashMap::new();
         for k in cand {
             // An end joined with an end of this curve where the two touch (an arc ending
             // tangentially a hair short of a line's end) meets it at that end: cut there too, the
@@ -3361,7 +3387,9 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
             // curve meets it there tangentially: their corner, not a touch of its own (#43053).
             // Two free-form curves along each other (one drawn twice) keep their joints' cuts.
             if tags.get(i).is_some_and(Option::is_none)
-                && end_shapes.get(k).is_some_and(|&from| runs_into_shared_end(&shapes, &tags, &curve_ends, from, k % 2 == 1, sh, tol))
+                && end_shapes
+                    .get(k)
+                    .is_some_and(|&from| runs_into_shared_end(&shapes, &tags, (&exact, &places), &curve_ends, from, k % 2 == 1, sh, tol, &mut runs))
             {
                 continue;
             }
@@ -9041,5 +9069,27 @@ mod tests {
         }
         let tip = pieces.iter().filter(|p| p.start.dist(Vec2::new(0.0, 4.0)) < 1e-9 || p.end.dist(Vec2::new(0.0, 4.0)) < 1e-9).count();
         assert_eq!(tip, 2, "the round and the wall's edge meet at (0, 4): {pieces:?}");
+    }
+
+    #[test]
+    fn a_curve_crossing_a_line_at_a_chord_joint_on_the_way_to_their_shared_end_still_cuts_it() {
+        // Within the sampling tolerance of the line all along, and on it at its chord joints, but
+        // crossing it at (5, 0): half a thousandth above it before, below it after.
+        let mut sk = Sketch::new();
+        let mut at = |x: f64, y: f64| sk.add_point(Vec2::new(x, y), None).unwrap();
+        let pts = vec![at(0.0, 0.0), at(10.0 / 3.0, 1.0 / 600.0), at(20.0 / 3.0, -1.0 / 600.0), at(10.0, 0.0)];
+        let (start, end) = (pts[0], pts[3]);
+        sk.add_curve(CurveKind::Line { a: start, b: end }, None).unwrap();
+        sk.add_curve(CurveKind::Spline { pts, control: true, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None).unwrap();
+        let profiles = find_profiles(&sk);
+        assert_eq!(profiles.len(), 2, "one region on each side of the crossing");
+        for p in &profiles {
+            let pieces = p.outer_pieces(&sk).unwrap();
+            assert_eq!(pieces.len(), 2, "{pieces:?}");
+            assert!(
+                pieces.iter().all(|q| q.start.dist(Vec2::new(5.0, 0.0)) < 1e-9 || q.end.dist(Vec2::new(5.0, 0.0)) < 1e-9),
+                "cut at (5, 0): {pieces:?}"
+            );
+        }
     }
 }
