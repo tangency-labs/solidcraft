@@ -654,6 +654,23 @@ case `booleans/3665-join-extrude-column-on-floor-and-curved-walls`: the seam of 
 wall lies on the line where a column standing in the channel is tangent to the wall, and the
 column's top circle touches the seam in one point, where the piece ends).
 
+**A crossing beside edges of its own face.** A flat face can have edges that lie on the other body's
+plane within the tolerance and turn by a hair from one to the next: a converted mesh makes one face
+of facets that are flat to 1e-7, and the face keeps their corners. The two planes cross in one
+straight line. It follows the first of those edges, goes on straight past the corner into the face,
+and ends inside the edge beyond, a hair from where the turned edge ends (0.0037 beside the corner
+and 2.6e-8 from the plane, at a tolerance of 5e-7). The edges are imprinted whole, and the line,
+imprinted beside them, ended where nothing else did: "no radial sector of the edge takes the new
+edge use". Such a crossing is dropped after `ResolveOverlappingProtoEdges`
+(`drop_crossings_beside_own_edges`, `proto_topology/p3.rs`) when one end of it at least is loose on
+an edge of the flat face with another face beyond it, edges of that face imprinted on the other
+plane lead from the crossing's one end to its other, or to the vertex at the end of the edge it is
+loose on, and all of them are lines whose ends lie within the two faces' tolerances of the other
+plane. The piece of the flat face between the line and the edges lies in the hull of those ends, so
+the two are one crossing within the tolerance, whatever the width of that piece. This holds for a
+sheet too: the loose end is inside its face, not on its boundary (`solidcore-ops` `split/tests.rs`,
+`a_faceted_body_splits_beside_a_foot_that_turns_by_a_hair`).
+
 Two edges that coincide, one of each body, are one proto edge. The crossing of the one's face with
 the face beside the other runs there too, off the one by up to its tolerance. Where the gaps come
 near the tolerance (a tool swept along a pocket's curved rim) a stretch of that crossing leaves the

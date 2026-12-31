@@ -3983,6 +3983,232 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         Ok(inside)
     }
 
+    /// Not upstream (tangency-labs/solidcore#3700): deletes every crossing of two flat faces that
+    /// says once more what edges of one of them say already, and ends loose beside them
+    /// ([`Self::is_crossing_beside_own_edges`]). Returns the curves deleted.
+    ///
+    /// A flat face can have edges that lie on the other face's plane within the tolerance and turn
+    /// by a hair from one to the next: a mesh converted facet for facet makes one face of facets
+    /// that are flat to 1e-7, and its foot keeps their corners. The two planes cross in one
+    /// straight line. It follows the first of those edges, and at the corner it goes on straight,
+    /// into the face, and ends on the edge beyond, a hair from where the turned edge ends. The
+    /// strip of the face between them is nowhere farther from the other plane than the edges are,
+    /// so within the tolerance the line and the edges are one crossing. The edges are imprinted
+    /// whole; the line, imprinted too, ends where nothing else does, and the merge finds no sector
+    /// for the second use of its edge (a tower on a slab, the foot turning by 0.06° at a corner:
+    /// the line ended 0.0037 beside the next corner, 2.6e-8 from the plane, at a tolerance of
+    /// 5e-7).
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::InvalidInput`] for a deleted object; [`SolidError::Cancelled`]; those of the
+    /// topology walks and the evaluations.
+    pub(crate) fn drop_crossings_beside_own_edges(
+        &mut self,
+        k: &Kernel,
+        geometry: &impl ProtoBrep<O>,
+    ) -> Result<Vec<O>> {
+        let mut beside = Vec::new();
+        for &pe in self.proto_edges() {
+            k.check_cancelled("topology::proto_topology::p3::drop_crossings_beside_own_edges")?;
+            if self.is_crossing_beside_own_edges(k, geometry, pe)? {
+                beside.push(pe);
+            }
+        }
+        let mut deleted_curves = Vec::new();
+        if !beside.is_empty() {
+            self.take_out_proto_edges(&beside, &mut deleted_curves)?;
+        }
+        Ok(deleted_curves)
+    }
+
+    /// Whether `pe` is a crossing of two flat faces beside edges of one of them
+    /// ([`Self::drop_crossings_beside_own_edges`]): every definition of it is in the same face of
+    /// each B-rep; an end of it is loose; proto edges on edges of the one face and in the other
+    /// lead from its one end to its other ([`Self::own_edge_corner`] for a loose end); all are
+    /// lines, and every end of theirs and of `pe` lies within the two faces' tolerances of the
+    /// other face's plane. The piece of the flat face between them lies in the hull of those ends,
+    /// so all of it does.
+    fn is_crossing_beside_own_edges(
+        &self,
+        k: &Kernel,
+        geometry: &impl ProtoBrep<O>,
+        pe: ProtoEdgeId,
+    ) -> Result<bool> {
+        let e = self
+            .proto_edge(pe)
+            .ok_or(dangling("proto edge is deleted"))?;
+        let (Some(start), Some(end)) = (e.start_proto_vertex(), e.end_proto_vertex()) else {
+            return Ok(false);
+        };
+        let loose = |pv: ProtoVertexId| -> Result<bool> {
+            let v = self
+                .proto_vertex(pv)
+                .ok_or(dangling("proto vertex is deleted"))?;
+            Ok(v.num_proto_edges() == 1)
+        };
+        if start == end || !(loose(start)? || loose(end)?) {
+            return Ok(false);
+        }
+        let mut faces = None;
+        for &ed in e.edge_definitions() {
+            let d = self
+                .edge_def(ed)
+                .ok_or(dangling("edge definition is deleted"))?;
+            let of = as_kind(d.src_topo(1), ClassObjectKind::Face)
+                .zip(as_kind(d.src_topo(2), ClassObjectKind::Face));
+            if of.is_none() || faces.is_some() && faces != of {
+                return Ok(false);
+            }
+            faces = of;
+        }
+        let Some((first, second)) = faces else {
+            return Ok(false);
+        };
+        for (which, own, other) in [(1, first, second), (2, second, first)] {
+            let Some((at, normal)) = geometry.face_outward_plane(k, other)? else {
+                return Ok(false);
+            };
+            let reach = xsect_tol(geometry, own, other)?;
+            // whether a definition is a line with both ends in the band about the other plane
+            let in_band = |ed: EdgeDefId| -> Result<bool> {
+                let d = self
+                    .edge_def(ed)
+                    .ok_or(dangling("edge definition is deleted"))?;
+                let line = matches!(
+                    curve_of(geometry, d.xsect_curve_3d())?.kind(),
+                    CurveKind::Line(_)
+                );
+                Ok(line
+                    && [true, false].into_iter().try_fold(true, |all, at_start| {
+                        let p = d.end_position(k, geometry, at_start)?;
+                        Ok::<_, SolidError>(all && (p - at).dot(normal).abs() <= reach)
+                    })?)
+            };
+            if !e
+                .edge_definitions()
+                .iter()
+                .try_fold(true, |all, &ed| Ok::<_, SolidError>(all && in_band(ed)?))?
+            {
+                continue;
+            }
+            let along = self.along_own_edges(geometry, (which, own, other), in_band)?;
+            let corner = |pv: ProtoVertexId| -> Result<Option<ProtoVertexId>> {
+                if loose(pv)? {
+                    self.own_edge_corner(geometry, pv, (which, own, other), &along)
+                } else {
+                    Ok(Some(pv))
+                }
+            };
+            if let (Some(a), Some(b)) = (corner(start)?, corner(end)?) {
+                if a != b && leads_to(&along, a, b) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// The ends of every proto edge that has a definition on an edge of the face `own` of B-rep
+    /// `which` and in the face `other` of the other B-rep, and all whose definitions are
+    /// `in_band`.
+    fn along_own_edges(
+        &self,
+        geometry: &impl ProtoBrep<O>,
+        (which, own, other): (i32, O, O),
+        in_band: impl Fn(EdgeDefId) -> Result<bool>,
+    ) -> Result<Vec<[ProtoVertexId; 2]>> {
+        let mut along = Vec::new();
+        for &pe in self.proto_edges() {
+            let e = self
+                .proto_edge(pe)
+                .ok_or(dangling("proto edge is deleted"))?;
+            let mut on_own = false;
+            for &ed in e.edge_definitions() {
+                let d = self
+                    .edge_def(ed)
+                    .ok_or(dangling("edge definition is deleted"))?;
+                if let Some(edge) = as_kind(d.src_topo(which), ClassObjectKind::Edge) {
+                    on_own = on_own
+                        || as_topology(d.src_topo(3 - which)) == Some(other)
+                            && geometry.edge_faces(edge)?.contains(&own);
+                }
+            }
+            let (true, Some(start), Some(end)) =
+                (on_own, e.start_proto_vertex(), e.end_proto_vertex())
+            else {
+                continue;
+            };
+            if e.edge_definitions()
+                .iter()
+                .try_fold(true, |all, &ed| Ok::<_, SolidError>(all && in_band(ed)?))?
+            {
+                along.push([start, end]);
+            }
+        }
+        Ok(along)
+    }
+
+    /// The proto vertex of `along` at the corner a loose end `pv` of a crossing stands beside: every
+    /// definition of `pv` is on one edge of the face `own` of B-rep `which`, with another face on
+    /// its other side, and in the face `other`; the corner is an end of that edge. The edge between
+    /// them is a line whose two ends lie in the band, so it does too. `None` where there is none.
+    fn own_edge_corner(
+        &self,
+        geometry: &impl ProtoBrep<O>,
+        pv: ProtoVertexId,
+        (which, own, other): (i32, O, O),
+        along: &[[ProtoVertexId; 2]],
+    ) -> Result<Option<ProtoVertexId>> {
+        let v = self
+            .proto_vertex(pv)
+            .ok_or(dangling("proto vertex is deleted"))?;
+        let mut on = None;
+        for &vd in v.vertex_definitions() {
+            let d = self
+                .vertex_def(vd)
+                .ok_or(dangling("vertex definition is deleted"))?;
+            let edge = as_kind(d.src_topo(which), ClassObjectKind::Edge);
+            if edge.is_none()
+                || as_topology(d.src_topo(3 - which)) != Some(other)
+                || on.is_some_and(|on| Some(on) != edge)
+            {
+                return Ok(None);
+            }
+            on = edge;
+        }
+        let Some(edge) = on else {
+            return Ok(None);
+        };
+        // (on an open boundary a curve can end)
+        let faces = geometry.edge_faces(edge)?;
+        let line = geometry
+            .edge_curve(edge)
+            .flatten()
+            .and_then(|c| geometry.curve(c))
+            .is_some_and(|c| matches!(c.kind(), CurveKind::Line(_)));
+        if !line || !faces.contains(&own) || faces.iter().all(|&f| f == own) {
+            return Ok(None);
+        }
+        let start = geometry.edge_start_vertex(edge)?;
+        let ends = [start, geometry.edge_other_vertex(edge, start)?];
+        for &corner in along.iter().flatten() {
+            let c = self
+                .proto_vertex(corner)
+                .ok_or(dangling("proto vertex is deleted"))?;
+            for &vd in c.vertex_definitions() {
+                let d = self
+                    .vertex_def(vd)
+                    .ok_or(dangling("vertex definition is deleted"))?;
+                let vertex = as_kind(d.src_topo(which), ClassObjectKind::Vertex);
+                if vertex.is_some() && ends.contains(&vertex) {
+                    return Ok(Some(corner));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// Not upstream (tangency-labs/solidcraft#41733): deletes every proto edge that says once
     /// more, as a curve of the faces beside them, what two edges that coincide say already
     /// ([`Self::is_beside_coincident_edges`]). Returns the curves deleted. Where the kernel's
@@ -4198,6 +4424,25 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         }
         Ok(false)
     }
+}
+
+/// Whether pieces with the ends `pieces` lead from `from` to `to`.
+fn leads_to(pieces: &[[ProtoVertexId; 2]], from: ProtoVertexId, to: ProtoVertexId) -> bool {
+    let mut reached = BTreeSet::from([from]);
+    let mut pending = vec![from];
+    while let Some(at) = pending.pop() {
+        if at == to {
+            return true;
+        }
+        for &[a, b] in pieces {
+            for (near, far) in [(a, b), (b, a)] {
+                if near == at && reached.insert(far) {
+                    pending.push(far);
+                }
+            }
+        }
+    }
+    false
 }
 
 /// The two edges `a` and `b` name, one of each B-rep; `None` unless both are edges.
