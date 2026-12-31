@@ -6517,7 +6517,8 @@ fn move_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
     if let (Some(about), None, Some(axis)) = (&rotate_about, &origin, p.get("axis").and_then(direction3)) {
         s.flush_deferred_edits();
         let names: Vec<BodyName> = resolved_body_names(s, &bodies, &body_features).into_iter().map(BodyName).collect();
-        origin = solidcraft_doc::move_turn_point(&s.doc, &s.model.state(), s.active_component, &names, about, axis).map(point_expr);
+        origin =
+            solidcraft_doc::move_turn_point(&s.doc, &s.model.state(), s.active_component, &names, copy_frames.first(), about, axis).map(point_expr);
     }
     // The joints on the parts whose bodies move keep them where they are moved (#26624): the
     // refresh that adds the feature solves them.
