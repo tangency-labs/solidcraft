@@ -35,6 +35,7 @@
 //! | [`plane_through_point`] | (none) |
 //! | [`plane_at_angle`] | (none)   |
 //! | [`plane_along_path`] | (none) |
+//! | [`curve::section_at_fraction`] | (none) |
 //! | [`centroid`]       | (none)   |
 //! | [`nearest_point`]  | (none)   |
 //!

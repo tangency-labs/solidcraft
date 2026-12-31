@@ -2498,7 +2498,7 @@ pub(crate) fn no_closed_profiles(ss: &SolvedSketch) -> DocError {
 
 /// A length of `v` mm for a message, in the design's own length unit: `25.4` reads `1 in` in an inch design. A
 /// millimetre design keeps the text `as_mm` gives.
-fn length_shown(doc: &Document, v: f64, as_mm: impl FnOnce() -> String) -> String {
+pub(crate) fn length_shown(doc: &Document, v: f64, as_mm: impl FnOnce() -> String) -> String {
     match doc.design_length(v) {
         (unit, text) if unit != "mm" => text,
         _ => as_mm(),
@@ -11695,7 +11695,12 @@ fn plane_datum_paths(p: &PlaneRef, out: &mut Vec<Vec<u64>>) {
                 geo_datum_paths(r, out);
             }
         }
-        PlaneRef::AlongPath { path, .. } => geo_datum_paths(path, out),
+        PlaneRef::AlongPath { path, at, .. } => {
+            geo_datum_paths(path, out);
+            if let Some(at) = at {
+                geo_datum_paths(at, out);
+            }
+        }
         PlaneRef::Sketch { .. } => {}
     }
 }
@@ -11756,7 +11761,12 @@ fn plane_construction_owners(doc: &Document, comp: u64, p: &PlaneRef, out: &mut 
                 geo_construction_owners(doc, comp, r, out);
             }
         }
-        PlaneRef::AlongPath { path, .. } => geo_construction_owners(doc, comp, path, out),
+        PlaneRef::AlongPath { path, at, .. } => {
+            geo_construction_owners(doc, comp, path, out);
+            if let Some(at) = at {
+                geo_construction_owners(doc, comp, at, out);
+            }
+        }
         PlaneRef::Sketch { .. } => {}
     }
 }

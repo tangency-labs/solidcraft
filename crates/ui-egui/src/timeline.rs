@@ -618,7 +618,7 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
             AxisDef::NormalToFace { .. } => "axis_normal_to_face",
             AxisDef::TwoPlanes { .. } => "axis_two_planes",
             AxisDef::TwoPoints { .. } => "axis_two_points",
-            AxisDef::Edge { .. } => "axis_edge",
+            AxisDef::Edge { .. } | AxisDef::AlongPath { .. } => "axis_edge",
         },
         FeatureKind::ConstructionPoint { def } => match def {
             PointDef::At { .. } => "point_vertex",
@@ -2784,6 +2784,7 @@ mod tests {
             ("two_planes", AxisDef::TwoPlanes { a: point(), b: point() }),
             ("two_points", AxisDef::TwoPoints { a: point(), b: point() }),
             ("edge", AxisDef::Edge { edge: point() }),
+            ("edge", AxisDef::AlongPath { path: point(), t: "0.5".into(), by_distance: false, chain: false, at: None }),
         ] {
             cases.push((format!("construct.axis.{id}"), FeatureKind::ConstructionAxis { def, reverse: false }));
         }
@@ -2793,7 +2794,7 @@ mod tests {
             ("three_planes", PointDef::ThreePlanes { a: point(), b: point(), c: point() }),
             ("center", PointDef::Center { of: point() }),
             ("edge_plane", PointDef::EdgeAndPlane { edge: point(), plane: point(), other_side: false }),
-            ("along_path", PointDef::AlongPath { path: point(), t: "0.5".into(), chain: false }),
+            ("along_path", PointDef::AlongPath { path: point(), t: "0.5".into(), by_distance: false, chain: false, at: None, centre: false }),
             ("average", PointDef::Average { points: vec![point(), point()] }),
         ] {
             cases.push((format!("construct.point.{id}"), FeatureKind::ConstructionPoint { def }));
@@ -2804,7 +2805,18 @@ mod tests {
             ("two_edges", PlaneRef::TwoEdges { a: reference(), b: reference() }),
             ("three_points", PlaneRef::ThreePoints { a: reference(), b: reference(), c: reference() }),
             ("tangent", PlaneRef::Tangent { face: reference(), at: Vec3::ZERO, reference: None, angle: None, point: None }),
-            ("along_path", PlaneRef::AlongPath { path: reference(), t: "0.5".into(), chain: false, lie_along: false }),
+            (
+                "along_path",
+                PlaneRef::AlongPath {
+                    path: reference(),
+                    t: "0.5".into(),
+                    by_distance: false,
+                    chain: false,
+                    lie_along: false,
+                    with_curve: false,
+                    at: None,
+                },
+            ),
             ("perpendicular", PlaneRef::Perpendicular { plane: reference(), line: reference() }),
         ] {
             cases.push((format!("construct.plane.{id}"), FeatureKind::ConstructionPlane { plane }));

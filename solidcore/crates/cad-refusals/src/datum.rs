@@ -49,6 +49,8 @@ pub enum DatumRefusal {
     },
     /// A direction has no length.
     NoDirection,
+    /// A curve does not bend where it is read, so it has no one normal there.
+    NoCurvature,
     /// The body has no vertex to choose from.
     NoVertex,
     /// A face has no axis: it is not a cylinder, cone or torus. `face` is the record's face index.
@@ -104,6 +106,7 @@ impl std::fmt::Display for DatumRefusal {
                 "the tolerance needs the length to {asked}, but it is certified no closer than {floor}"
             ),
             Self::NoDirection => f.write_str("the direction has no length"),
+            Self::NoCurvature => f.write_str("the curve does not bend there"),
             Self::NoVertex => f.write_str("the body has no vertex"),
             Self::NoAxis { face: Some(face) } => {
                 write!(f, "the face {face} is not a cylinder, cone or torus")

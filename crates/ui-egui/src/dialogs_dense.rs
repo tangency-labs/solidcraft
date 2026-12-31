@@ -2384,6 +2384,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
     if matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::Patch { .. } | crate::dialogs_surface::Surf::Boundary { .. })) {
         d.mode_drafts.kept_shape = crate::dialogs_surface::KeptShape::of(&d.extra, selection::items(&d.inputs, 0).len());
     }
+    super::place_axis_rows(app, d);
     let scale_was = if let Kind::Scale { by, .. } = &d.kind { *by } else { 0 };
     show_scale_size(app, d);
     if let Some(fields) = super::tool_definitions::fields(d) {

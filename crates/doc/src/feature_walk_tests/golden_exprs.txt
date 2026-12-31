@@ -426,6 +426,13 @@ construction_point_along
   inputs:
     Distance (0 to 1) = pt.t (Unitless)
   expressions: pt.t
+construction_axis_along
+  inputs:
+    Distance = axis.t (Length)
+  expressions: axis.t
+construction_point_at
+construction_axis_at
+construction_plane_at
 split_face
   inputs:
     Angle = split_face.angle (Angle)
