@@ -1055,14 +1055,16 @@ fn editor_expression(app: &SolveApp, sketch: Option<u64>, param: &str) -> Option
 /// A length saved with no unit is in its parameter's unit, but Enter reads the box in the design's
 /// unit: where that could change the value, the box says which unit it is.
 fn saved_reading(doc: &solidcraft_engine::doc::Document, param: &str, expr: &str) -> String {
-    use solidcraft_engine::doc::expr::{Kind, is_literal, unit_info};
+    use solidcraft_engine::doc::expr::{Kind, is_bare_number, unit_info};
     let saved = doc.param(param).map(|p| p.unit.trim()).filter(|u| unit_info(u).is_some_and(|(k, _)| k == Kind::Length));
+    // A leading `=` is saved with the value, and can't go into the brackets.
+    let value = without_formula_marker(expr).trim();
     match saved {
-        Some(unit) if crate::length_input::expression(doc, expr, Kind::Length) != expr.trim() => {
-            if is_literal(expr) {
-                format!("{} {unit}", expr.trim())
+        Some(unit) if crate::length_input::expression(doc, value, Kind::Length) != value => {
+            if is_bare_number(value) {
+                format!("{value} {unit}")
             } else {
-                format!("({}) * 1 {unit}", expr.trim())
+                format!("({value}) * 1 {unit}")
             }
         }
         _ => expr.to_string(),
