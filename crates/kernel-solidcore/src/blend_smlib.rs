@@ -1187,6 +1187,15 @@ mod imp {
                     KernelError::Invalid(format!("the {what}'s swept corner{at} is not built: {why}"))
                 }
                 SmError::TooLarge { size, kind, at, face, why, builds, below } => {
+                    if why == Some(solidcraft_smlib::RoomReason::ChamferOffsetsUnavailable) {
+                        use solidcraft_kernel_api::fit::{CHAMFER_BUILD_LIMIT, chamfer_distance_note};
+                        let mut message = format!("{CHAMFER_BUILD_LIMIT}{}", room_beside(at, None, None));
+                        if size > 0.0 {
+                            let note = chamfer_distance_note(&message, size);
+                            message.push_str(&format!("; {note}"));
+                        }
+                        return KernelError::TooLarge(message);
+                    }
                     let beside = room_beside(at, face, why.map(|why| why.words_for(kind)));
                     // A refused estimate is only a geometric bound. Keep it out of the fit
                     // wording parsed by the app, which offers named fits as usable sizes.
