@@ -291,7 +291,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&DIMENSION_CONTRACT)
         .output(output_schema_for::<DimensionResult>)
         .params(concat!(
-        "entities: [refs] (3D sketch geometry too, #10608: a drawn 3D line for its length, two 3D points such as \"w1.start\" for their distance, with type distance_x / distance_y / distance_z for the run along an axis, two drawn 3D lines for the angle between them, a drawn 3D arc for its radius, or with type diameter or arc_length for that, two points one of them an included model point or a 2D point, a 3D point and a plane (xy / yz / xz, a construction plane's name, or {face: [x,y,z], body?} on a planar model face) for its distance from the plane (keeping the side it is on), a drawn 3D line and a plane for its angle to the plane (0 to 90°); driven and value work as below; a line midpoint is \"mid:line_id\"; a model edge or vertex, {edge: [x,y,z], body?} or {vertex: [x,y,z], body?}, is projected into the sketch first and measured there: a point against the projected edge measures the distance to it), type?: auto|distance|aligned|offset|horizontal|distance_x|vertical|distance_y|length|radius|diameter|major|minor|angle|sweep|arc_length|overall_length (aligned and offset are distance; sweep: an arc's angle; overall_length: two arc caps, their centre distance plus both radii), orientation?: aligned|horizontal|vertical (with type auto or distance: measure that way wherever text_at is), value?: number or expression (default: current; a bare number is in the design's units, e.g. 2 means 2 in in an inch design; give a unit such as \"50 mm\" to override), or `name = expression` (e.g. \"width = 40\"; also `#name = expression`), which adds the user parameter `name` with that expression and dimensions with `name` (refused when the name is taken or reserved; the reply's `defined` names it); text_at?: [x, y]; text_offset?: [x, y], where the text goes in the form the dimension stores it (relative to the dimension, as the Dimension tool's automatic placement sends it): kept as given, where text_at's place would be converted against the sketch as the command leaves it, so it holds when a first dimension scales the sketch; text_at still chooses what is measured. driven?: bool (default false; true places a driven (reference) dimension, which measures, constrains nothing and takes no value); name?: with driven, a read-only parameter that holds the measured value (trimmed; refused when the name is taken or not valid); tolerance?: {plus, minus} or {upper, lower} in the design's units (degrees for an angle), or {fit: \"H7\"}; refused in a 3D sketch. Two points or a line off the axes: with auto, text_at across from them (between the perpendiculars through them, or a tenth of their distance past) is the distance between them; pulled further past an end, up or down from it horizontal, sideways vertical. Two midpoints: placing text above or below their bounding box measures horizontally, beside it vertically, anywhere else (inside it or past its corners) the distance between them. Two 2D lines: value can also be a signed diameter taper ratio such as 1:10 or -1:10 (diameter change : axial run). An axis, centerline or construction line is the reference in that order, otherwise pick the reference first. Positive turns counterclockwise. For ordinary angles, the angle between them (acute, or 180° − it when the value is nearer that) unless text_at picks a sector. A line and a circle or arc: the distance from the line to its edge (the gap, or how far the edge reaches past a line that cuts it; 0 is tangent); dimension the centre point for the distance to the centre. far?: [refs] of circles or arcs among the entities (an id, or a model edge as entities names it) to measure to their far edge, the side facing away from the other entity (#26202): from a line, the distance to the far edge; from a point, the distance to the far edge, across the centre; between two circles, the far edge of each one named (both: the overall extent, centre distance plus both radii); a slot's two caps both named: its overall length. A point and a circle or arc: the distance from the point to its edge (or how far within it a point inside lies), along the radius through the point, or along x or y with type horizontal or vertical (to its leftmost or rightmost point, or its lowest or highest: the one on the point's side of the centre, with far the other one); with auto, text_at chooses as for two points. Two circles or arcs: the gap between their edges (or how far they overlap when they cross, or the narrowest gap between them when one lies inside the other), or the centre-to-centre distance when they are the two caps of a slot; along the line through their centres, or along x or y with type horizontal or vertical (between their leftmost and rightmost points, or their lowest and highest, with the same edges); with auto, text_at chooses as for two points, the circles' reach (their centres and measured edges) standing for the points: across from it aligned, pulled past an end up or down horizontal, sideways vertical. An ellipse: a half-axis, the distance from the centre to an axis end (major or minor; with auto, text_at pulled across the major axis gives the major half-axis, pulled out past an end of it the minor one, the minor without text_at; previous_axis?: major|minor, the half-axis an earlier placement chose, kept while text_at is near the boundary between them; the reply's axis names the one chosen; with auto, when a driving dimension already holds one half-axis (or its whole axis), the other one, wherever text_at is; without its major axis line the major half-axis goes to the ellipse's own major end, without its minor axis line the minor half-axis is the minor radius); any other type, radius among them, the minor radius; an ellipse's axis line with auto: its length, the whole axis, wherever text_at is; half_axes?: bool (default true; false: with auto, the minor radius wherever text_at is, as before half-axes, which the Dimension tool sends with Draw ellipses with their axes off). An arc and one of its end points: the arc's length (type arc_length does it from the arc alone). A dimension the sketch already determines is refused (naming what determines it); if_redundant?: \"driven\" places it as a driven (reference) dimension instead. scale_sketch?: bool (the dimension tool sends the Sketch preference, on by default): when this is the sketch's first length dimension and nothing in the sketch fixes a size (no other driving length dimension, nothing fixed or projected), the whole sketch scales to the value instead of distorting: about the origin when the drawing is tied to it (joined to the origin, or constrained to a sketch axis), otherwise about the middle of the drawing, so it stays where it was drawn (#11043); scale_about_origin?: bool (default false; the dimension tool sends the Sketch preference) scales about the origin always, as before #11043. Returns measured in unit (mm or deg); param: the parameter that holds the value (for a driven dimension, its name, or null); driven: true for a driven dimension; type; expression: a driving dimension's value as stored; scaled: the factor when the sketch was scaled; axis: an ellipse's half-axis; defined; redundant: true when if_redundant placed it as driven, and in a 2D sketch determined_by: the constraints that determine it, as \"id (Name)\"; constraint: a 3D sketch dimension's id",
+        "entities: [refs] (3D sketch geometry too, #10608: a drawn 3D line for its length, two 3D points such as \"w1.start\" for their distance, with type distance_x / distance_y / distance_z for the run along an axis, a point and a straight line for the distance from the line (either one may be 2D or an included model point or edge), two drawn 3D lines for the angle between them, a drawn 3D arc for its radius, or with type diameter or arc_length for that, two points one of them an included model point or a 2D point, a 3D point and a plane (xy / yz / xz, a construction plane's name, or {face: [x,y,z], body?} on a planar model face) for its distance from the plane (keeping the side it is on), a drawn 3D line and a plane for its angle to the plane (0 to 90°); driven and value work as below; a line midpoint is \"mid:line_id\"; a model edge or vertex, {edge: [x,y,z], body?} or {vertex: [x,y,z], body?}, is projected into the sketch first and measured there: a point against the projected edge measures the distance to it), type?: auto|distance|aligned|offset|horizontal|distance_x|vertical|distance_y|length|radius|diameter|major|minor|angle|sweep|arc_length|overall_length (aligned and offset are distance; sweep: an arc's angle; overall_length: two arc caps, their centre distance plus both radii), orientation?: aligned|horizontal|vertical (with type auto or distance: measure that way wherever text_at is), value?: number or expression (default: current; a bare number is in the design's units, e.g. 2 means 2 in in an inch design; give a unit such as \"50 mm\" to override), or `name = expression` (e.g. \"width = 40\"; also `#name = expression`), which adds the user parameter `name` with that expression and dimensions with `name` (refused when the name is taken or reserved; the reply's `defined` names it); text_at?: [x, y]; text_offset?: [x, y], where the text goes in the form the dimension stores it (relative to the dimension, as the Dimension tool's automatic placement sends it): kept as given, where text_at's place would be converted against the sketch as the command leaves it, so it holds when a first dimension scales the sketch; text_at still chooses what is measured. driven?: bool (default false; true places a driven (reference) dimension, which measures, constrains nothing and takes no value); name?: with driven, a read-only parameter that holds the measured value (trimmed; refused when the name is taken or not valid); tolerance?: {plus, minus} or {upper, lower} in the design's units (degrees for an angle), or {fit: \"H7\"}; refused in a 3D sketch. Two points or a line off the axes: with auto, text_at across from them (between the perpendiculars through them, or a tenth of their distance past) is the distance between them; pulled further past an end, up or down from it horizontal, sideways vertical. Two midpoints: placing text above or below their bounding box measures horizontally, beside it vertically, anywhere else (inside it or past its corners) the distance between them. Two 2D lines: value can also be a signed diameter taper ratio such as 1:10 or -1:10 (diameter change : axial run). An axis, centerline or construction line is the reference in that order, otherwise pick the reference first. Positive turns counterclockwise. For ordinary angles, the angle between them (acute, or 180° − it when the value is nearer that) unless text_at picks a sector. A line and a circle or arc: the distance from the line to its edge (the gap, or how far the edge reaches past a line that cuts it; 0 is tangent); dimension the centre point for the distance to the centre. far?: [refs] of circles or arcs among the entities (an id, or a model edge as entities names it) to measure to their far edge, the side facing away from the other entity (#26202): from a line, the distance to the far edge; from a point, the distance to the far edge, across the centre; between two circles, the far edge of each one named (both: the overall extent, centre distance plus both radii); a slot's two caps both named: its overall length. A point and a circle or arc: the distance from the point to its edge (or how far within it a point inside lies), along the radius through the point, or along x or y with type horizontal or vertical (to its leftmost or rightmost point, or its lowest or highest: the one on the point's side of the centre, with far the other one); with auto, text_at chooses as for two points. Two circles or arcs: the gap between their edges (or how far they overlap when they cross, or the narrowest gap between them when one lies inside the other), or the centre-to-centre distance when they are the two caps of a slot; along the line through their centres, or along x or y with type horizontal or vertical (between their leftmost and rightmost points, or their lowest and highest, with the same edges); with auto, text_at chooses as for two points, the circles' reach (their centres and measured edges) standing for the points: across from it aligned, pulled past an end up or down horizontal, sideways vertical. An ellipse: a half-axis, the distance from the centre to an axis end (major or minor; with auto, text_at pulled across the major axis gives the major half-axis, pulled out past an end of it the minor one, the minor without text_at; previous_axis?: major|minor, the half-axis an earlier placement chose, kept while text_at is near the boundary between them; the reply's axis names the one chosen; with auto, when a driving dimension already holds one half-axis (or its whole axis), the other one, wherever text_at is; without its major axis line the major half-axis goes to the ellipse's own major end, without its minor axis line the minor half-axis is the minor radius); any other type, radius among them, the minor radius; an ellipse's axis line with auto: its length, the whole axis, wherever text_at is; half_axes?: bool (default true; false: with auto, the minor radius wherever text_at is, as before half-axes, which the Dimension tool sends with Draw ellipses with their axes off). An arc and one of its end points: the arc's length (type arc_length does it from the arc alone). A dimension the sketch already determines is refused (naming what determines it); if_redundant?: \"driven\" places it as a driven (reference) dimension instead. scale_sketch?: bool (the dimension tool sends the Sketch preference, on by default): when this is the sketch's first length dimension and nothing in the sketch fixes a size (no other driving length dimension, nothing fixed or projected), the whole sketch scales to the value instead of distorting: about the origin when the drawing is tied to it (joined to the origin, or constrained to a sketch axis), otherwise about the middle of the drawing, so it stays where it was drawn (#11043); scale_about_origin?: bool (default false; the dimension tool sends the Sketch preference) scales about the origin always, as before #11043. Returns measured in unit (mm or deg); param: the parameter that holds the value (for a driven dimension, its name, or null); driven: true for a driven dimension; type; expression: a driving dimension's value as stored; scaled: the factor when the sketch was scaled; axis: an ellipse's half-axis; defined; redundant: true when if_redundant placed it as driven, and in a 2D sketch determined_by: the constraints that determine it, as \"id (Name)\"; constraint: a 3D sketch dimension's id",
         sketch_target_doc!(),
     )),
     CommandSpec::new("sketch.constraint.horizontal_vertical", "Horizontal/Vertical", crate::checked!("sketch.constraint.horizontal_vertical", c_horizontal_vertical))
@@ -536,6 +536,24 @@ pub fn edit<T>(
     Ok((out, info.and_then(|info| serde_json::to_value(info).ok()).unwrap_or(Value::Null)))
 }
 
+/// [`edit`] with a last check of the sketch it is about to store, as the edit's own solve left it
+/// (`check` gets what `f` returned and that sketch): for a command that promises something about
+/// the stored geometry, which a solve inside `f` cannot vouch for. Nothing changes on a refusal.
+/// For a sketch of the design: its commands are not offered on a drawing sheet's sketch.
+pub(super) fn edit_checked<T>(
+    s: &mut Session,
+    p: &Value,
+    cmd: &str,
+    strict: bool,
+    f: impl FnOnce(&mut Sketch, &mut solidcraft_doc::Document) -> Result<T>,
+    check: impl FnOnce(&T, &Sketch) -> Result<()>,
+) -> Result<(T, Value)> {
+    let id = sketch_store::target(s, p, cmd)?;
+    let read = |out: T, sk: &Sketch| check(&out, sk).map(|()| out);
+    let (out, rep) = edit_solved_reading(s, id, strict, Analysis::Freedom, |sk, doc| Ok((f(sk, doc)?, Left::Unsolved)), read)?;
+    Ok((out, rep.as_ref().map(solve_info).and_then(|info| serde_json::to_value(info).ok()).unwrap_or(Value::Null)))
+}
+
 /// [`edit`] with the solve as its typed value (`None`: the edit did not solve the sketch again).
 pub(super) fn edit_solve<T>(
     s: &mut Session,
@@ -605,18 +623,19 @@ pub(super) fn edit_solved<T>(
     analysis: Analysis,
     f: impl FnOnce(&mut Sketch, &mut solidcraft_doc::Document) -> Result<(T, Left)>,
 ) -> Result<(T, Option<SolveReport>)> {
-    edit_solved_reading(s, id, strict, analysis, f, |out, _| out)
+    edit_solved_reading(s, id, strict, analysis, f, |out, _| Ok(out))
 }
 
 /// [`edit_solved`], with `read` making the reply from what `f` returned and the solved sketch: the
 /// place for whatever holds a point by its index, since points a rebuilt offset left go after it.
+/// Nothing is stored when it refuses ([`edit_checked`]).
 fn edit_solved_reading<T, U>(
     s: &mut Session,
     id: u64,
     strict: bool,
     analysis: Analysis,
     f: impl FnOnce(&mut Sketch, &mut solidcraft_doc::Document) -> Result<(T, Left)>,
-    read: impl FnOnce(T, &Sketch) -> U,
+    read: impl FnOnce(T, &Sketch) -> Result<U>,
 ) -> Result<(U, Option<SolveReport>)> {
     #[cfg(test)]
     design_copies::record();
@@ -634,7 +653,7 @@ fn edit_solved_reading<T, U>(
         sk.diametral_tapers.retain(|id| ids.contains(id.as_str()));
     }
     let mut rep = steps.finish(&doc, &mut sk, left, analysis)?;
-    let out = read(out, &sk);
+    let out = read(out, &sk)?;
     let gone = sk.drop_offset_leftovers();
     if let Some(rep) = rep.as_mut() {
         rep.forget_points(&gone);
@@ -853,6 +872,18 @@ fn shown_if_shrunk(
 ) -> Option<Sketch> {
     // The evaluated sketch says whether a curve shrank, so any other sketch costs no solve here.
     shrunk(sk, &s.model.state().sketch(id)?.sketch)?;
+    solved_now(doc, live_driven, sk).filter(|solved| shrunk(sk, solved).is_some())
+}
+
+/// The stored sketch `sk` solved for the values it has now (`live_driven`: what the evaluated
+/// model's driven dimensions measure, as the edit's own solve reads them), which is the sketch as
+/// it shows: the stored one is solved for the values of its last edit, and a measurement another
+/// sketch takes may have changed since. `None` when that does not solve or throws points far away.
+fn solved_now(
+    doc: &solidcraft_doc::Document,
+    live_driven: Option<&std::collections::BTreeMap<String, solidcraft_doc::expr::Value>>,
+    sk: &Sketch,
+) -> Option<Sketch> {
     let mut solved = sk.clone();
     solved.refresh_offsets().ok()?;
     #[cfg(test)]
@@ -861,7 +892,22 @@ fn shown_if_shrunk(
     let rep = doc.solve_sketch_with_analysis(&values, &mut solved, &sk.driving_values(), None, Analysis::StatusOnly).ok()?;
     // Its 3D curves are checked against the stored ones here: the edit's own check compares with
     // the sketch it starts from, so a 3D curve this solve moved too far would pass it.
-    (rep.keeps_orientation() && shrunk(sk, &solved).is_some() && !flung(sk, &solved) && wire_collapse(sk, &solved).is_none()).then_some(solved)
+    (rep.keeps_orientation() && !flung(sk, &solved) && wire_collapse(sk, &solved).is_none()).then_some(solved)
+}
+
+/// [`solved_now`] for a command that works on the geometry as it shows, inside its `edit`: `None`
+/// also when the solve shrinks a curve to a point, which the edit's own solve is left to judge.
+/// The 3D curves are left as they are stored: such a command changes none, and a strict edit
+/// judges the ones that changed.
+pub(super) fn as_shown(
+    doc: &solidcraft_doc::Document,
+    live_driven: Option<&std::collections::BTreeMap<String, solidcraft_doc::expr::Value>>,
+    sk: &Sketch,
+) -> Option<Sketch> {
+    let mut solved = solved_now(doc, live_driven, sk).filter(|solved| shrunk(sk, solved).is_none())?;
+    solved.wires.clone_from(&sk.wires);
+    solved.wire_constraints.clone_from(&sk.wire_constraints);
+    Some(solved)
 }
 
 /// An edit's solve outcome: with `strict`, a solve that fails or turns the sketch over is an
@@ -3367,16 +3413,26 @@ pub(super) fn drawn_unit(doc: &solidcraft_doc::Document, e: &str) -> String {
     if solidcraft_doc::expr::references(e).is_empty() { "mm".into() } else { solidcraft_doc::expr::length_unit_or_mm(&doc.units).to_string() }
 }
 
+/// The size `e` of a shape as its dimension keeps it: when it names a parameter, so that the shape
+/// follows it, or defines one (`r = 5 mm`, #4071), which the design then stores. Any other text is
+/// just the number it comes to. A drawing sheet (`paper`) defines no parameters of the design.
+fn driving_size(e: String, cmd: &str, paper: bool) -> Result<Option<String>> {
+    let defines = solidcraft_doc::expr::definition(&e).is_some();
+    if defines && paper {
+        return Err(bad(cmd, "a sheet dimension cannot define source parameters; use a paper expression or a read-only source parameter"));
+    }
+    Ok((defines || !solidcraft_doc::expr::references(&e).is_empty()).then_some(e))
+}
+
 /// A length `key` typed as an expression over the design's parameters: what it comes to, and
-/// the expression when it names a parameter (then a dimension driven by them). A bare number
-/// reads in the design's unit, and an expression naming no parameter is just the number.
+/// the expression when a dimension is to keep it ([`driving_size`]). A bare number reads in the
+/// design's unit.
 pub(super) fn length_expr(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<(f64, Option<String>)> {
     let given = req_expr(cmd, p, key)?;
     crate::cmd::features::typed(given.as_str()).map_err(|e| bad(cmd, format!("{key}: {e}")))?;
     let e = s.doc.with_design_unit(given.as_str(), Kind::Length);
     let v = drawn_value(&s.doc, &e, Kind::Length, s.sheet_sketching()).map_err(|e| bad(cmd, format!("{key}: {e}")))?;
-    let driven = !solidcraft_doc::expr::references(&e).is_empty();
-    Ok((v, driven.then_some(e)))
+    Ok((v, driving_size(e, cmd, s.sheet_sketching())?))
 }
 
 /// A slot's `width`, read as [`circle_size`] reads a circle's radius (#15857): a number, or an
@@ -3391,8 +3447,7 @@ pub(super) fn slot_width(s: &Session, p: &Value, cmd: &str) -> Result<(f64, Opti
             crate::cmd::features::typed(given.as_str()).map_err(|e| bad(cmd, format!("width: {e}")))?;
             let e = s.doc.with_design_unit(given.as_str(), Kind::Length);
             let w = drawn_value(&s.doc, &e, Kind::Length, s.sheet_sketching()).map_err(|e| bad(cmd, format!("width: {e}")))?;
-            let driven = !solidcraft_doc::expr::references(&e).is_empty();
-            (w, driven.then_some(e))
+            (w, driving_size(e, cmd, s.sheet_sketching())?)
         }
         // A value that is there but is no number is not a missing one.
         Some(v) if !v.is_null() && num(p, "width").is_none() => return Err(bad(cmd, format!("`width` {}", number_problem(Some(v))))),
@@ -8080,6 +8135,26 @@ fn unlink_curve_group(s: &mut Session, p: &Value) -> Result<Value> {
     reply(cmd, UnlinkCurveGroupResult { removed, added, sketch: info, param_warnings: Vec::new() })
 }
 
+/// Before a move of sketch `id`'s points in a run a batch evaluates once
+/// (`Session::set_defer_edit_refreshes`): evaluates the moves before it when this sketch may read
+/// what they changed, through its links or the value of a driven dimension.
+fn evaluate_moves_read_by(s: &mut Session, id: u64) -> Result<()> {
+    if s.doc.has_driven_params() || super::sketch_project::refresh_reads_model(sketch_store::read(&s.doc, id)?) {
+        s.flush_deferred_edits();
+    }
+    Ok(())
+}
+
+/// After such a move: leaves the design to the next move of the run, or evaluates the run. A move
+/// on its own is evaluated once the command is done, as any edit is.
+fn moved_in_run(s: &mut Session) {
+    if s.defers_edit_refresh() && !s.sheet_sketching() {
+        s.defer_sketch_move();
+    } else {
+        s.flush_deferred_edits();
+    }
+}
+
 fn move_point(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.move_point";
     let to = req_vec2(cmd, p, "to")?;
@@ -8094,12 +8169,14 @@ fn move_point(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(json!({"sketch": report}));
     }
     let id = sketch_store::target(s, p, cmd)?;
+    evaluate_moves_read_by(s, id)?;
     let state = s.model.result(id).map(|r| r.state.clone());
     let last = state.as_ref().and_then(|state| state.sketch(id));
     let (_, rep) = edit_solved(s, id, false, Analysis::Freedom, |sk, _| {
         let q = point_ref(sk, p.get("point"), cmd, "point")?;
         Ok(((), drag_entity(sk, Ent::Point(q), &[], to, to, false, last).1.solve_again()))
     })?;
+    moved_in_run(s);
     reply(cmd, MovePointResult { sketch: rep.as_ref().map(solve_info), param_warnings: Vec::new() })
 }
 
@@ -8114,6 +8191,7 @@ fn move_points(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => num(p, "tolerance").filter(|t| *t > 0.0).ok_or_else(|| bad(cmd, "`tolerance` must be a positive length (mm)"))?,
     };
     let id = sketch_store::target(s, p, cmd)?;
+    evaluate_moves_read_by(s, id)?;
     let state = s.model.result(id).map(|r| r.state.clone());
     let last = state.as_ref().and_then(|state| state.sketch(id));
     let picks = |sk: &mut Sketch, _: &mut solidcraft_doc::Document| {
@@ -8187,7 +8265,7 @@ fn move_points(s: &mut Session, p: &Value) -> Result<Value> {
         };
         picked.into_iter().map(moved).collect()
     };
-    let (mut moved, rep) = edit_solved_reading(s, id, false, Analysis::Freedom, picks, moved)?;
+    let (mut moved, rep) = edit_solved_reading(s, id, false, Analysis::Freedom, picks, |out, sk| Ok(moved(out, sk)))?;
     // A point of a rebuilt offset that the offset no longer needs is gone from the sketch.
     let kept = sketch_store::read(&s.doc, id)?;
     for row in &mut moved {
@@ -8195,6 +8273,7 @@ fn move_points(s: &mut Session, p: &Value) -> Result<Value> {
             *row = MovedPoint { point: None, to: row.to, at: None, reached: false };
         }
     }
+    moved_in_run(s);
     reply(cmd, MovePointsResult { moved, sketch: rep.as_ref().map(solve_info), param_warnings: Vec::new() })
 }
 
@@ -8285,7 +8364,7 @@ fn drag_frame(s: &mut Session, p: &Value, live: bool) -> Result<(Value, Option<c
     // Lines retain the grabbed material point through rotation. Other entities report how the
     // moving point that got furthest toward `to` moved (`Dragged::at`).
     let grabbed = |d: drag::Dragged, sk: &Sketch| (d.at(sk, from, to), d);
-    let ((at, d), rep) = edit_solved_reading(s, id, false, analysis, step, grabbed)?;
+    let ((at, d), rep) = edit_solved_reading(s, id, false, analysis, step, |out, sk| Ok(grabbed(out, sk)))?;
     let rep = rep.or_else(|| last.map(|ss| SolveReport { status: solidcraft_sketch::SolveStatus::Solved, failing: Vec::new(), ..ss.report.clone() }));
     let out = reply(
         cmd,

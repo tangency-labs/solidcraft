@@ -1,1 +1,0 @@
-offset: rounds or chamfers millimetres apart, put back together after a face move or offset, keep their size where a free end meets a curved side wall; they were taken for crossing and refused or reduced (#44252)
