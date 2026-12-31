@@ -3255,6 +3255,98 @@ fn a_saved_slotted_edge_keeps_its_arc_ids_beside_a_hole_saved_in_halves() {
     assert!((areas[0] - std::f64::consts::PI).abs() < 1e-9 && (areas[1] - (whole - std::f64::consts::PI)).abs() < 1e-9, "{areas:?}");
 }
 
+/// #26530: a projected edge held in pieces, cut where a curve's points run out, comes back moved and
+/// in other pieces. The new curves keep their own ids, and each stands for all those of the same edge
+/// that are gone, also over several readings. A curve that stays, and one of another edge, stands for
+/// none; the pieces of one face in a section are no pieces of one edge.
+#[test]
+fn a_projected_edge_laid_out_anew_stands_for_the_curves_that_held_it() {
+    let v = Vec2::new;
+    // A half circle of radius `r` as `n` arcs, closed by a line on another edge.
+    let read = |r: f64, n: usize| {
+        let at = |k: usize| {
+            let t = std::f64::consts::PI * k as f64 / n as f64;
+            v(r * t.det_cos(), r * t.det_sin())
+        };
+        let mut geom: Vec<LinkGeom> = (0..n).map(|k| LinkGeom::Arc { c: Vec2::ZERO, a: at(k), b: at(k + 1) }).collect();
+        geom.push(LinkGeom::Line(at(n), at(0)));
+        let mut names = vec!["top|round".to_string(); n];
+        names.push("top|flat".to_string());
+        (geom, names)
+    };
+    let ids = |sk: &Sketch, link: &str| -> Vec<String> { sk.link_curves(link).iter().map(|c| sk.curves[*c].id.clone()).collect() };
+    let earlier = |sk: &Sketch, id: &str| -> BTreeSet<String> { sk.earlier_curves.get(id).into_iter().flatten().cloned().collect() };
+    let set = |ids: &[String]| -> BTreeSet<String> { ids.iter().cloned().collect() };
+
+    let (geom, names) = read(10.0, 3);
+    let mut sk = Sketch::new();
+    let link = sk.add_link(LinkKind::Project, face(), &geom).unwrap();
+    sk.set_link_curve_edges(&link, &geom, &names);
+    let first = ids(&sk, &link);
+    assert_eq!(first.len(), 4);
+    // The same reading again.
+    sk.update_link_named(&link, &geom, &names).unwrap();
+    assert_eq!(ids(&sk, &link), first);
+    assert!(sk.earlier_curves.is_empty());
+
+    // Three pieces, then one, then two.
+    let (geom, names) = read(4.0, 1);
+    sk.update_link_named(&link, &geom, &names).unwrap();
+    let one = ids(&sk, &link);
+    assert!(!first.contains(&one[0]), "{one:?}");
+    assert_eq!(one[1], first[3], "the line is the one edge of its name");
+    assert_eq!(earlier(&sk, &one[0]), set(&first[..3]));
+    assert!(!sk.earlier_curves.contains_key(&one[1]));
+    let (geom, names) = read(7.0, 2);
+    sk.update_link_named(&link, &geom, &names).unwrap();
+    let two = ids(&sk, &link);
+    let gone = set(&[&first[..3], &one[..1]].concat());
+    assert_eq!((earlier(&sk, &two[0]), earlier(&sk, &two[1])), (gone.clone(), gone.clone()));
+    // Kept with the sketch.
+    let saved: Sketch = serde_json::from_str(&serde_json::to_string(&sk).unwrap()).unwrap();
+    assert_eq!(earlier(&saved, &two[1]), gone);
+    // The latest come first: past the most that are kept, the oldest go.
+    assert_eq!(sk.earlier_curves[&two[0]][0], one[0]);
+    // A broken link leaves its curves, and what they stand for.
+    sk.break_link(&link).unwrap();
+    assert_eq!((earlier(&sk, &two[0]), ids(&sk, &link).len()), (gone.clone(), 0));
+
+    // One of the two deleted, the other still took only a part of their place, also after another
+    // projection was laid out anew.
+    let (geom, names) = read(30.0, 2);
+    let other = sk.add_link(LinkKind::Project, face(), &geom).unwrap();
+    sk.set_link_curve_edges(&other, &geom, &names);
+    let deleted = sk.curve_index(&two[1]).unwrap();
+    sk.remove_curves(&[deleted]);
+    let (geom, names) = read(35.0, 3);
+    sk.update_link_named(&other, &geom, &names).unwrap();
+    assert_eq!(sk.earlier_curves.len(), 5, "{:?}", sk.earlier_curves);
+    assert_eq!((earlier(&sk, &two[0]), earlier(&sk, &two[1])), (gone.clone(), gone));
+
+    // The curves of a link to one edge are all that edge, though such a link names no pieces.
+    let edge = LinkSource::Edge { body: "Case".into(), at: Vec3::ZERO };
+    let arcs = |n: usize| read(10.0 / n as f64, n).0[..n].to_vec();
+    let mut sk = Sketch::new();
+    let link = sk.add_link(LinkKind::Project, edge, &arcs(2)).unwrap();
+    let first = ids(&sk, &link);
+    sk.update_link_named(&link, &arcs(3), &[]).unwrap();
+    let three = ids(&sk, &link);
+    assert!(three.iter().all(|c| !first.contains(c)), "{first:?} {three:?}");
+    assert!(three.iter().all(|c| earlier(&sk, c) == set(&first)), "{:?}", sk.earlier_curves);
+    // Another edge picked for the link is not the one its curves were made from.
+    sk.relink(&link, &arcs(2), &[]).unwrap();
+    assert!(ids(&sk, &link).iter().all(|c| !sk.earlier_curves.contains_key(c)), "{:?}", sk.earlier_curves);
+
+    // A section's curves are named after the faces they lie on.
+    let (geom, names) = read(10.0, 3);
+    let mut sk = Sketch::new();
+    let link = sk.add_link(LinkKind::Intersect, face(), &geom).unwrap();
+    sk.set_link_curve_edges(&link, &geom, &names);
+    let (geom, names) = read(4.0, 1);
+    sk.update_link_named(&link, &geom, &names).unwrap();
+    assert!(sk.earlier_curves.is_empty());
+}
+
 /// #41430: an Intersect link holding splines whose control-point counts change when the body
 /// resizes keeps their curve ids, construction flag, and offset direction where face names pair them
 /// or only one is left to match, not where two without names could be either, and a
@@ -3600,6 +3692,181 @@ fn nameless_section_curves_between_the_same_walls_are_not_guessed() {
     let was = spline_middles(&sk);
     sk.update_link_named(&link, &read([-9.0, 9.0], 4), &names).unwrap();
     assert!(spline_middles(&sk).keys().all(|id| !was.contains_key(id)), "{:?}", spline_middles(&sk));
+}
+
+/// A plate of 100 x 30 mm whose top is three shallow arcs, the middle one's centre `deep` below its
+/// ends, with a hole: the outer edges and the hole's rim in the order a face was once read, with the
+/// rim in halves, or in another order, with the rim whole.
+fn arched_plate(deep: f64, once: bool) -> Vec<LinkGeom> {
+    let p = Vec2::new;
+    let arch = |from: f64, to: f64, deep: f64| LinkGeom::Arc { c: p((from + to) * 0.5, 30.0 - deep), a: p(from, 30.0), b: p(to, 30.0) };
+    let (bottom, right, left) =
+        (LinkGeom::Line(p(0.0, 0.0), p(100.0, 0.0)), LinkGeom::Line(p(100.0, 0.0), p(100.0, 30.0)), LinkGeom::Line(p(0.0, 30.0), p(0.0, 0.0)));
+    let (east, middle, west) = (arch(100.0, 70.0, 100.0), arch(70.0, 30.0, deep), arch(30.0, 0.0, 100.0));
+    if once {
+        let hole = p(50.0, 12.0);
+        let half = |r: f64| LinkGeom::Arc { c: hole, a: hole + p(r, 0.0), b: hole - p(r, 0.0) };
+        vec![bottom, right, east, middle, west, left, half(3.0), half(-3.0)]
+    } else {
+        vec![LinkGeom::Circle(p(50.0, 12.0), 3.0), west, middle, east, right, bottom, left]
+    }
+}
+
+/// #15447: the centre of a shallow arc moves far when the arc changes a little, here by 30 mm for
+/// an arch 0.45 mm lower. The projected outline was then taken for another one, and the offset
+/// made from it lost its sources ("offset source vanished").
+#[test]
+fn a_shallow_arc_whose_centre_moves_far_keeps_its_outline_and_the_offset_on_it() {
+    let mut sk = Sketch::new();
+    let link = sk.add_link(LinkKind::Project, face(), &arched_plate(100.0, true)).unwrap();
+    let ids = |sk: &Sketch| sk.link_curves(&link).iter().map(|c| sk.curves[*c].id.clone()).collect::<Vec<_>>();
+    let before = ids(&sk);
+    assert_eq!(before.len(), 8);
+    // The outline offset by 2 mm to the inside: its curves take their places in the refresh.
+    let copies: Vec<usize> = before[..6]
+        .iter()
+        .map(|id| match sk.curves[sk.curve_index(id).unwrap()].kind {
+            CurveKind::Line { a, b } => (None, sk.points[a].pos, sk.points[b].pos),
+            CurveKind::Arc { c, a, b } => (Some(c), sk.points[a].pos, sk.points[b].pos),
+            ref other => panic!("{other:?}"),
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(|(c, a, b)| match c {
+            Some(c) => sk.add_arc(sk.points[c].pos, a, b, [Some(c), None, None], None).unwrap(),
+            None => sk.add_line(a, b, None, None, None).unwrap(),
+        })
+        .collect();
+    let outputs: Vec<String> = copies.iter().map(|c| sk.curves[*c].id.clone()).collect();
+    sk.offsets.push(crate::offset::OffsetChain {
+        sources: before[..6].iter().map(|id| (id.clone(), true)).collect(),
+        outputs: outputs.clone(),
+        distance: 2.0,
+        closed: true,
+        free_ends: false,
+        topology: None,
+        left_out: Vec::new(),
+    });
+    sk.refresh_offsets().unwrap();
+
+    for deep in [130.0, 100.0, 60.0, 400.0] {
+        let update = sk.update_link_detail(&link, &arched_plate(deep, false)).unwrap();
+        assert!(!update.rebuilt && update.dropped.is_empty(), "{deep}");
+        assert_eq!(ids(&sk), before, "{deep}");
+        sk.refresh_offsets().unwrap();
+        for (id, inset) in [(&before[3], 0.0), (&outputs[3], 2.0)] {
+            let CurveKind::Arc { c, a, .. } = sk.curves[sk.curve_index(id).unwrap()].kind else { panic!("an arc") };
+            let radius = sk.points[c].pos.dist(sk.points[a].pos);
+            assert!((radius - ((400.0 + deep * deep).sqrt() - inset)).abs() < 1e-9, "{deep}: {radius}");
+        }
+    }
+}
+
+/// #15447: only the centre is looked up by the arc's ends. Where two arcs share both ends, as the two
+/// sides of a lens do, each is told by the way it turns.
+#[test]
+fn the_two_arcs_of_a_lens_keep_their_sides_when_their_centres_move_far() {
+    let lens = |deep: f64, swap: bool| {
+        let (a, b) = (Vec2::new(20.0, 0.0), Vec2::new(-20.0, 0.0));
+        let mut sides = vec![LinkGeom::Arc { c: Vec2::new(0.0, -deep), a, b }, LinkGeom::Arc { c: Vec2::new(0.0, deep), a: b, b: a }];
+        if swap {
+            sides.reverse();
+        }
+        sides
+    };
+    let mut sk = Sketch::new();
+    let link = sk.add_link(LinkKind::Project, face(), &lens(100.0, false)).unwrap();
+    let before: Vec<String> = sk.link_curves(&link).iter().map(|c| sk.curves[*c].id.clone()).collect();
+    for deep in [130.0, 90.0] {
+        sk.update_link(&link, &lens(deep, true)).unwrap();
+        for (id, y) in before.iter().zip([-deep, deep]) {
+            let CurveKind::Arc { c, .. } = sk.curves[sk.curve_index(id).unwrap()].kind else { panic!("an arc") };
+            assert!((sk.points[c].pos.y - y).abs() < 1e-12, "{deep}");
+        }
+    }
+}
+
+/// #15447: a plate with two holes of the same size, each saved as its halves. When both moved, neither
+/// was the only circle of that size, so each was read as one circle with a new id.
+#[test]
+fn two_equal_holes_that_both_move_keep_their_halves() {
+    let holes = [Vec2::new(-22.0, 8.0), Vec2::new(22.0, 8.0)];
+    let half = |c: Vec2, r: f64| LinkGeom::Arc { c, a: c + Vec2::new(r, 0.0), b: c - Vec2::new(r, 0.0) };
+    let mut saved = square(50.0);
+    saved.extend(holes.iter().flat_map(|c| [half(*c, 3.5), half(*c, -3.5)]));
+    let mut sk = Sketch::new();
+    let link = sk.add_link(LinkKind::Project, face(), &saved).unwrap();
+    let ids = |sk: &Sketch| sk.link_curves(&link).iter().map(|c| sk.curves[*c].id.clone()).collect::<Vec<_>>();
+    let before = ids(&sk);
+    assert_eq!(before.len(), 8);
+    for by in [Vec2::new(1.0, 0.5), Vec2::new(4.0, -3.0), Vec2::ZERO] {
+        // The right-hand hole comes first now.
+        let now = [holes[0] - by, holes[1] + by];
+        let mut fresh = vec![LinkGeom::Circle(now[1], 3.5), LinkGeom::Circle(now[0], 3.5)];
+        fresh.extend(square(50.0));
+        sk.update_link(&link, &fresh).unwrap();
+        assert_eq!(ids(&sk), before);
+        for (k, id) in before[4..].iter().enumerate() {
+            let CurveKind::Arc { c, a, b } = sk.curves[sk.curve_index(id).unwrap()].kind else { panic!("an arc") };
+            let side = Vec2::new(if k % 2 == 0 { 3.5 } else { -3.5 }, 0.0);
+            assert!(sk.points[c].pos.dist(now[k / 2]) < 1e-12 && sk.points[a].pos.dist(now[k / 2] + side) < 1e-12);
+            assert!(sk.points[b].pos.dist(now[k / 2] - side) < 1e-12);
+        }
+    }
+}
+
+/// #15447: a moved hole is only told from others of its size when it is clearly the nearest, and
+/// no other hole is about as near to where it is now.
+#[test]
+fn a_moved_hole_is_not_guessed_among_equal_ones() {
+    let p = Vec2::new;
+    let circles = [(7, p(5.0, 1.0)), (9, p(15.0, 1.0))];
+    assert_eq!(clearly_nearest(p(4.0, 1.0), &circles, &[p(14.0, 1.0)]), Some(7));
+    // The holes at 0 and 10 moved half their distance to the right: 5 is as near to the second.
+    assert_eq!(clearly_nearest(p(0.0, 1.0), &circles, &[p(10.0, 1.0)]), None);
+    assert_eq!(clearly_nearest(p(10.0, 1.0), &circles, &[p(0.0, 1.0)]), None);
+    assert_eq!(clearly_nearest(p(400.0, 0.0), &circles[..1], &[]), Some(7), "the only one of its size");
+    assert_eq!(clearly_nearest(Vec2::ZERO, &[], &[]), None);
+    // The only circle left is not the hole's from 10 when one from 20 is as near to it.
+    assert_eq!(clearly_nearest(p(10.0, 1.0), &circles[1..], &[p(20.0, 1.0)]), None);
+}
+
+/// #15447: of three equal holes, each saved as two halves, the middle one is taken away and the
+/// other two move. Each of the two circles is cut where the halves of the hole it was met, in
+/// whatever order the holes were saved: the middle hole claims neither.
+#[test]
+fn a_hole_taken_away_does_not_claim_an_equal_one_that_moved() {
+    let half = |c: Vec2, r: Vec2| LinkGeom::Arc { c, a: c + r, b: c - r };
+    // The halves of each hole meet at another angle, so that a mix-up shows.
+    let turn = [Vec2::new(3.0, 0.0), Vec2::new(0.0, 3.0), Vec2::new(1.8, 2.4)];
+    for (order, now) in [([0, 1, 2], [Some(1.0), None, Some(19.0)]), ([2, 1, 0], [Some(1.0), None, Some(19.0)])]
+        .into_iter()
+        // Two of the three taken away: the one circle left goes to the nearest hole.
+        .chain([([0, 1, 2], [None, None, Some(16.0)]), ([2, 0, 1], [None, None, Some(16.0)])])
+    {
+        let saved: Vec<LinkGeom> = order
+            .iter()
+            .flat_map(|&k| {
+                let at = Vec2::new(10.0 * k as f64, 0.0);
+                [half(at, turn[k]), half(at, -turn[k])]
+            })
+            .collect();
+        let mut sk = Sketch::new();
+        let link = sk.add_link(LinkKind::Project, face(), &saved).unwrap();
+        let fresh: Vec<LinkGeom> = now.iter().flatten().map(|x| LinkGeom::Circle(Vec2::new(*x, 0.0), 3.0)).collect();
+        let cut = sk.saved_halves(&link, &fresh).unwrap();
+        let expected: Vec<(Vec2, Vec2)> = now
+            .iter()
+            .zip(turn)
+            .filter_map(|(x, turn)| Some((Vec2::new((*x)?, 0.0), turn)))
+            .flat_map(|(at, turn)| [(at, at + turn), (at, at - turn)])
+            .collect();
+        assert_eq!(cut.len(), expected.len(), "{order:?} {now:?}: {cut:?}");
+        for (arc, (centre, start)) in cut.iter().zip(expected) {
+            let LinkGeom::Arc { c, a, .. } = arc else { panic!("{order:?} {now:?}: {arc:?}") };
+            assert!(c.dist(centre) < 1e-12 && a.dist(start) < 1e-12, "{order:?} {now:?}: {arc:?}, not from {start:?}");
+        }
+    }
 }
 
 /// A round wall seen along its axis projects both of its rims to one circle (#29732): the link
