@@ -29,7 +29,7 @@ const MAX_PATH: usize = 64;
 /// A traced point is read only while smaller than this in size (mm).
 const MAX_POINT: f64 = 1e7;
 
-fn occurrence_and_point_required(schema: &mut Schema) {
+pub(super) fn occurrence_and_point_required(schema: &mut Schema) {
     require(schema, "occurrence");
     require(schema, "point");
 }

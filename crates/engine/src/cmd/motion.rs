@@ -192,11 +192,13 @@ pub static COMMANDS: &[CommandSpec] = &[
          driven joints that can move nothing, as motion.play lists them) (the design is not changed)"
         )),
     CommandSpec::new("motion.fit_linkage", "Fit Linkage to Points", crate::checked!("motion.fit_linkage", fit::fit_linkage))
+        .icon("trace")
         .noundo()
         .contract(&TypedContract::<crate::schema::motion_fit::FitLinkageParams>::new())
         .output(output_schema_for::<crate::schema::motion_fit::LinkageFit>)
         .params(fit::FIT_DOC),
     CommandSpec::new("motion.set_linkage", "Set Linkage Dimensions", crate::checked!("motion.set_linkage", fit::set_linkage))
+        .icon("trace")
         .contract(&TypedContract::<crate::schema::motion_fit::SetLinkageParams>::new())
         .output(output_schema_for::<crate::schema::motion_fit::LinkageSetReply>)
         .params(fit::SET_DOC),

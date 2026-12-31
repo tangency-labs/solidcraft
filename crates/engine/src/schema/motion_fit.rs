@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use super::joints::JointOriginParam;
 use super::motion::{JointRef, PartRef};
-use super::motion_trace::{occurrence_schema, point_schema, some_occurrence, some_point};
+use super::motion_trace::{occurrence_and_point_required, occurrence_schema, point_schema, some_occurrence, some_point};
 
 /// A dimension of a four-bar that moves a joint's place on one of its links. The part's shape
 /// stays as it is.
@@ -70,15 +70,17 @@ pub struct LinkageTarget {
 /// only the linkage as it is.
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(transform = occurrence_and_point_required)]
 pub struct FitLinkageParams {
     /// The joint that drives the crank: a revolute joint between the ground and the crank.
     #[schemars(with = "JointRef")]
     pub joint: Value,
+    // Required in the schema, optional in the type, as Motion Trace's.
     /// The marker's part, on the coupler.
-    #[serde(default, deserialize_with = "some_occurrence")]
+    #[serde(default, deserialize_with = "some_occurrence", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "occurrence_schema")]
     pub occurrence: Option<Value>,
-    #[serde(default, deserialize_with = "some_point")]
+    #[serde(default, deserialize_with = "some_point", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "point_schema")]
     pub point: Option<Value>,
     /// The marker as a joint origin snap on `occurrence`, which follows the part's geometry when a

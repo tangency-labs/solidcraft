@@ -351,7 +351,7 @@ impl FitForm {
     fn take_picks(&mut self, s: &Session, inputs: &mut [SelInput]) {
         let Some(at) = self.linkage().map(|(_, d)| {
             let picks = inputs.get(1).into_iter().flat_map(|i| &i.items);
-            picks.filter_map(|x| snap_of(s, x)).map(|p| d.in_frame(p.at)).collect::<Vec<Vec3>>()
+            picks.filter_map(|x| snap_of(s, x)).filter_map(|p| d.in_frame(p.at)).collect::<Vec<Vec3>>()
         }) else {
             return;
         };

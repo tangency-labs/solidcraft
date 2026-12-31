@@ -10,6 +10,7 @@ use solidcraft_geom::prelude::*;
 use super::{four_bar, meet, near, occ, part, pin, place, run};
 use crate::Session;
 use crate::cmd::motion::fit;
+use crate::schema::motion_fit::LinkageVerdict;
 
 /// Ground pivots at (0, 0) and (`ground`, 0), the crank pin at `p`, the rocker pin at `q`.
 fn linkage(ground: f64, p: Vec3, q: Vec3) -> Session {
@@ -373,4 +374,24 @@ fn a_result_can_be_drawn_at_any_pose() {
     assert!(pose.pins.iter().zip(want).all(|(a, b)| a.dist(b) < 2e-3), "{pose:?}");
     let now = drawn.pose(None, 0.0).expect("a pose");
     assert!(near(now.marker, Vec3::new(30.0, 17.0, 0.0)) && drawn.pose(Some(99), 0.0).is_none());
+}
+
+/// A fixture at (100, 50), turned a quarter about Z: a point p of the design is (y − 50, 100 − x)
+/// in it. The issue's targets given there are the same places.
+#[test]
+fn targets_can_be_given_in_a_fixed_parts_coordinates() {
+    let mut s = arms(17.0);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Fixture", "grounded": true}));
+    let turned = json!([[0, -1, 0, 100], [1, 0, 0, 50], [0, 0, 1, 0], [0, 0, 0, 1]]);
+    run(&mut s, "occurrence.move", json!({"occurrence": "Fixture", "matrix": turned, "capture": true, "move_grounded": true}));
+    let there = json!([{"point": [-30, 70], "angle": 0}, {"point": [-32.679492, 80], "angle": 30}, {"point": [-40, 87.320508], "angle": 60}]);
+    let p = json!({"joint": "Crank", "occurrence": "Coupler", "point": [30, 17, 0], "frame": "Fixture", "targets": there, "vary": tied(15.0, 25.0)});
+    let (r, drawn) = fit::fit(&s, &p).expect("fits");
+    let c = &r.candidates[0];
+    assert!(c.verdict == LinkageVerdict::Fits && (c.set[0].value - 20.0).abs() < 2e-3, "{c:?}");
+    assert!(drawn.is_flat());
+    assert!(near(drawn.target(Vec3::new(-30.0, 70.0, 0.0)), Vec3::new(30.0, 20.0, 0.0)));
+    // A point above the plane of motion is brought into it.
+    assert!(drawn.in_frame(Vec3::new(20.0, 10.0, 7.0)).is_some_and(|q| near(q, Vec3::new(-40.0, 80.0, 0.0))));
 }

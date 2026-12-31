@@ -257,8 +257,13 @@ fn hinges(s: &Session, bar: &Bar, cmd: &str) -> Result<[Hinge; 4]> {
     <[Hinge; 4]>::try_from(out).map_err(|_| bad(cmd, "a joint of the linkage is gone"))
 }
 
+/// Where the frame the targets are given in is in the world.
+fn placed(s: &Session, frame: u64) -> Mat {
+    if frame == 0 { solidcraft_doc::IDENTITY } else { joints::occurrence_world(&s.doc, frame) }
+}
+
 fn axes(s: &Session, frame: u64) -> Axes {
-    let m = if frame == 0 { solidcraft_doc::IDENTITY } else { joints::occurrence_world(&s.doc, frame) };
+    let m = placed(s, frame);
     Axes { origin: row(&m, 3), x: row(&m, 0), y: row(&m, 1), z: row(&m, 2) }
 }
 
@@ -621,6 +626,7 @@ pub struct DrawnPose {
 #[derive(Clone, Debug)]
 pub struct DrawnFit {
     axes: Axes,
+    frame: Mat,
     now: Seen,
     found: Vec<Seen>,
 }
@@ -635,15 +641,17 @@ impl DrawnFit {
     /// The point of the marker's plane nearest to the one at `p` in the frame, in the world.
     #[must_use]
     pub fn target(&self, p: Vec3) -> Vec3 {
-        let a = &self.axes;
-        self.now.world(self.now.in_plane(a.origin + a.x * p.x + a.y * p.y + a.z * p.z).0, self.now.marker_height)
+        self.beside(apply_point(&self.frame, p))
     }
 
     /// Where world point `p`, moved into the marker's plane, is in the frame.
     #[must_use]
-    pub fn in_frame(&self, p: Vec3) -> Vec3 {
-        let d = self.now.world(self.now.in_plane(p).0, self.now.marker_height) - self.axes.origin;
-        Vec3::new(d.dot(self.axes.x), d.dot(self.axes.y), d.dot(self.axes.z))
+    pub fn in_frame(&self, p: Vec3) -> Option<Vec3> {
+        Some(apply_point(&mat_inverse(&self.frame)?, self.beside(p)))
+    }
+
+    fn beside(&self, p: Vec3) -> Vec3 {
+        self.now.world(self.now.in_plane(p).0, self.now.marker_height)
     }
 
     /// Result `k` with the driving joint at `angle` degrees; without `k`, the linkage as it is.
@@ -683,7 +691,7 @@ pub fn fit(s: &Session, p: &Value) -> Result<(LinkageFit, DrawnFit)> {
     let seen = ask.seen(s, None, FIT)?;
     let linkage = describe(s, &ask, &seen);
     let mut out = LinkageFit { linkage, targets: Vec::new(), candidates: Vec::new(), search: None, notes: Vec::new() };
-    let mut drawn = DrawnFit { axes: axes(s, ask.frame), now: seen.clone(), found: Vec::new() };
+    let mut drawn = DrawnFit { axes: axes(s, ask.frame), frame: placed(s, ask.frame), now: seen.clone(), found: Vec::new() };
     if given.targets.is_empty() && given.vary.is_empty() {
         return Ok((out, drawn));
     }
@@ -1108,7 +1116,7 @@ fn check_range(v: &LinkageVary, k: &Knob) -> Result<()> {
 
 /// The targets in the plane of motion and in the world.
 fn places(s: &Session, ask: &Ask, seen: &Seen, targets: &[LinkageTarget], angles: &[Option<f64>]) -> Result<(Vec<Target>, Vec<Vec3>)> {
-    let axes = axes(s, ask.frame);
+    let (axes, frame) = (axes(s, ask.frame), placed(s, ask.frame));
     let (mut out, mut world) = (Vec::new(), Vec::new());
     for (k, (t, input)) in targets.iter().zip(angles).enumerate() {
         if t.point.iter().any(|v| !v.is_finite() || v.abs() >= 1e7) {
@@ -1119,10 +1127,10 @@ fn places(s: &Session, ask: &Ask, seen: &Seen, targets: &[LinkageTarget], angles
                 if seen.holds(axes.z) || !seen.holds(axes.x) || !seen.holds(axes.y) {
                     return Err(bad(FIT, "the linkage does not move in the frame's XY plane: give each target as [x, y, z]"));
                 }
-                seen.in_plane(axes.origin + axes.x * *x + axes.y * *y).0
+                seen.in_plane(apply_point(&frame, Vec3::new(*x, *y, 0.0))).0
             }
             [x, y, z] => {
-                let (flat, off) = seen.in_plane(axes.origin + axes.x * *x + axes.y * *y + axes.z * *z);
+                let (flat, off) = seen.in_plane(apply_point(&frame, Vec3::new(*x, *y, *z)));
                 if off.abs() > 1e-4 {
                     return Err(bad(
                         FIT,
