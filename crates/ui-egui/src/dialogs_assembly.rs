@@ -27,8 +27,8 @@ use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
 use crate::preview::{Built, Colors};
 use crate::selection::{
-    AXES, BODIES, CONSTRUCTION_POINTS, EDGES, FACES, ORIGIN, PLANAR_FACES, PLANES, POINTS, SelInput, SelectionExt as _, VERTICES, items as sel_items,
-    point_value as pt, polyline_mid, same_item,
+    AXES, BODIES, CONSTRUCTION_POINTS, EDGES, FACES, ORIGIN, Objects, PLANAR_FACES, PLANES, POINTS, SelInput, SelectionExt as _, VERTICES,
+    items as sel_items, point_value as pt, polyline_mid, same_item,
 };
 use solidcraft_theme::Tokens;
 
@@ -649,8 +649,8 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
                 vec![
                     SelInput::frame("Component 1"),
                     SelInput::frame("Component 2"),
-                    SelInput::new("dialog.alignment_1_optional", ALIGNMENTS, false),
-                    SelInput::new("dialog.alignment_2_optional", ALIGNMENTS, false),
+                    SelInput::alignment("dialog.alignment_1_optional"),
+                    SelInput::alignment("dialog.alignment_2_optional"),
                 ],
             )
         }
@@ -929,7 +929,7 @@ fn sync_joint_side_inputs(app: &SolveApp, was: [bool; 2], f: &JointForm, inputs:
     let align: Vec<SelInput> = if inputs.len() >= old_base {
         inputs[old_base..].to_vec()
     } else {
-        vec![SelInput::new("dialog.alignment_1_optional", ALIGNMENTS, false), SelInput::new("dialog.alignment_2_optional", ALIGNMENTS, false)]
+        vec![SelInput::alignment("dialog.alignment_1_optional"), SelInput::alignment("dialog.alignment_2_optional")]
     };
     let mut rebuilt = Vec::new();
     let mut cursor = 0;
@@ -952,7 +952,7 @@ fn sync_joint_side_inputs(app: &SolveApp, was: [bool; 2], f: &JointForm, inputs:
                 }
                 rebuilt.push(f1);
                 rebuilt.push(SelInput::new(l2, PLANAR_FACES, false));
-                rebuilt.push(SelInput::new(ls, SNAPS, false));
+                rebuilt.push(SelInput::joint_origin(ls));
             }
         } else {
             let label = if row == 0 { "Component 1" } else { "Component 2" };
@@ -1210,8 +1210,8 @@ pub fn edit_joint(app: &SolveApp, id: u64) -> Option<Dialog> {
             } else {
                 ("joint.side_2_face_1", "joint.side_2_face_2", "joint.side_2_snap")
             };
-            for (label, accept, pick) in [(l1, PLANAR_FACES, picks[0].clone()), (l2, PLANAR_FACES, picks[1].clone()), (ls, SNAPS, picks[2].clone())] {
-                let mut inp = SelInput::new(label, accept, false);
+            let wall = |label| SelInput::new(label, PLANAR_FACES, false);
+            for (mut inp, pick) in [wall(l1), wall(l2), SelInput::joint_origin(ls)].into_iter().zip(picks.clone()) {
                 inp.items = pick.into_iter().collect();
                 inputs.push(inp);
             }
@@ -1221,7 +1221,7 @@ pub fn edit_joint(app: &SolveApp, id: u64) -> Option<Dialog> {
             inputs.push(inp);
         }
     }
-    inputs.extend([SelInput::new("dialog.alignment_1_optional", ALIGNMENTS, false), SelInput::new("dialog.alignment_2_optional", ALIGNMENTS, false)]);
+    inputs.extend([SelInput::alignment("dialog.alignment_1_optional"), SelInput::alignment("dialog.alignment_2_optional")]);
     f.kind = TYPES.iter().position(|t| JointKind::parse(t) == Some(j.kind)).unwrap_or(0);
     f.flip = j.flip;
     f.reverse = j.reverse;
@@ -1969,10 +1969,10 @@ pub(crate) fn takes_snaps(d: &Dialog) -> bool {
     d.active_input().is_some_and(|i| input_takes_snaps(&d.kind, i))
 }
 
-/// Whether an input of this dialog is a joint origin: one that takes [`SNAPS`], or a joint's own
+/// Whether an input of this dialog is a joint origin ([`SelInput::joint_origin`]), or a joint's own
 /// side. Align's fields for a frame are not: they take the face or edge itself, not a snap on it.
 fn input_takes_snaps(kind: &Kind, input: &SelInput) -> bool {
-    input.accept == SNAPS || (input.is_frame() && input.accept & crate::selection::SNAP_POINTS != 0 && matches!(kind, Kind::Assembly(_)))
+    input.is_joint_origin() || (input.is_frame() && input.accept & crate::selection::SNAP_POINTS != 0 && matches!(kind, Kind::Assembly(_)))
 }
 
 /// The flat face or round edge of `body` whose centre is at `at`, if one is.
@@ -4776,7 +4776,8 @@ pub fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &mut Dia
         _ => [false, false],
     };
     let planar_pair = center || between_origin || joint_between.iter().any(|b| *b);
-    let accepting = d.inputs.get(d.active).is_some_and(|i| input_takes_snaps(&d.kind, i) || planar_pair && i.accept == PLANAR_FACES) || aligning;
+    let accepting =
+        d.inputs.get(d.active).is_some_and(|i| input_takes_snaps(&d.kind, i) || planar_pair && i.objects() == Some(Objects::FlatFaces)) || aligning;
     let under = app.viewport.hover.as_ref().and_then(|h| d.candidate(&app.session, h)).filter(|_| accepting);
     let center_frame = under
         .as_ref()
@@ -4845,7 +4846,7 @@ pub fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &mut Dia
         .inputs
         .iter()
         .enumerate()
-        .filter(|(_, i)| i.accept == SNAPS || i.is_frame() || planar_pair && i.accept == PLANAR_FACES)
+        .filter(|(_, i)| i.is_joint_origin() || i.is_frame() || planar_pair && i.objects() == Some(Objects::FlatFaces))
         .filter_map(|(n, i)| {
             let color = if between_origin || n < side_0_end { t.accent } else { t.warning };
             saved_sides

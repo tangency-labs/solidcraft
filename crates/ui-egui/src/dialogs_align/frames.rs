@@ -2,7 +2,7 @@
 //! frame from a component or datum needs no more clicks than ordinary Align.
 use super::{Dialog, Kind, Mat, Sel, SolveApp, Value, Vec3, json, sels};
 use crate::dialogs_assembly as assembly;
-use crate::selection::{AXES, EDGES, JOINT_ORIGINS, OCCURRENCES, SKETCH_LINES, SelInput};
+use crate::selection::{AXES, JOINT_ORIGINS, OCCURRENCES, SelInput};
 use crate::viewport::Proj;
 use cad_geom::vec_geom::Vec2Geom as _;
 use solidcraft_theme::Tokens;
@@ -18,7 +18,7 @@ pub(crate) fn axes(d: &Dialog) -> [bool; 6] {
 pub(crate) fn configure(d: &mut Dialog, on: bool) {
     if on && d.inputs.len() == 3 {
         for label in ["align.from_u", "align.to_u"] {
-            d.inputs.push(SelInput::new(label, EDGES | AXES | SKETCH_LINES, false).tip("align.u_tip"));
+            d.inputs.push(SelInput::direction(label).tip("align.u_tip"));
         }
     }
     if !on && enabled(d) {

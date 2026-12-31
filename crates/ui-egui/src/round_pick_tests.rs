@@ -639,29 +639,15 @@ fn offset_plane_through_a_round_edge_goes_through_its_centre() {
     assert!((plane.origin.z - 20.0).abs() < 1e-6, "{p}: {:?}", plane.origin);
 }
 
-/// #39314: a field takes a pick or leaves it whichever way the pick comes: under the pointer (the
-/// hover and the click), selected before the dialog opened, or in a box. The picks the ways still
-/// treat differently stand in `DIFFER`, with who takes them. The list only gets shorter.
+/// #39314: a field takes a pick or leaves it whichever way the pick comes, and holds the same for
+/// it: under the pointer (the hover and the click), selected before the dialog opened, or in a box.
+/// One pick differs for a reason: over a face a sketch point stands for its place on that face, and
+/// selected before it is the point itself, which Insert Hardware builds on. With no face under the
+/// pointer, as here, there is no place.
 #[test]
 fn every_way_into_a_field_takes_the_same_picks() {
-    use crate::dialogs::Dialog;
-    use crate::dialogs::field_takes::{Way, takes};
+    use crate::dialogs::{Dialog, field_takes};
     use crate::selection::SelInput;
-    const DIFFER: [&str; 6] = [
-        // A box takes the first edge it finds, with or without an axis. It collects no faces for a
-        // field that takes edges or flat faces, so the two with a face do not come up in the view.
-        "axis, flat face: box",
-        "axis, elliptic edge: box",
-        "plane, round face: box",
-        // Under the pointer the edge stands for its centre.
-        "point, circular edge: pointer",
-        // Under the pointer the point is taken only where it lies on the face there. Selected
-        // before, only a 3D sketch's point comes as this pick (a flat sketch's point comes as an
-        // external one, which the field leaves), and a box collects no sketch points for it.
-        "place on a face, sketch point: selected and box",
-        // The view offers a point on another copy to a joint origin's field only.
-        "place on a face, sketch point on another copy: pointer",
-    ];
     let mut h = shaft();
     let sketch = h.app.run("sketch.create", json!({"plane": "XY", "name": "Oval"})).unwrap()["sketch"].as_u64().unwrap();
     h.app.run("sketch.point", json!({"point": [12, 7], "id": "mark"})).unwrap();
@@ -708,25 +694,88 @@ fn every_way_into_a_field_takes_the_same_picks() {
         ("place on a face", SelInput::face_place("Face")),
         ("round face", SelInput::round_face("Face")),
         ("joint origin", SelInput::joint_origin("Snap")),
+        ("frame", SelInput::frame("From")),
     ];
     let s = &h.app.session;
     let mut differ = Vec::new();
     for (field, input) in fields {
         let d = Dialog::new(Kind::Mirror, vec![input]);
         for (name, hit, sel) in &samples {
-            let mut by = vec![];
-            if d.candidate(s, hit).is_some() {
-                by.push("pointer");
-            }
-            for (way, word) in [(Way::Selected, "selected"), (Way::Boxed, "box")] {
-                if takes(s, &d.kind, &d.inputs[0], sel, way) {
-                    by.push(word);
-                }
-            }
-            if !by.is_empty() && by.len() < 3 {
-                differ.push(format!("{field}, {name}: {}", by.join(" and ")));
+            let pointer = d.candidate(s, hit);
+            let given = field_takes::pick(s, &d.kind, &d.inputs[0], sel);
+            if pointer != given {
+                differ.push(format!("{field}, {name}: {pointer:?} under the pointer, {given:?} selected or boxed"));
             }
         }
     }
-    assert_eq!(differ, DIFFER, "picks that some ways take and others leave");
+    let point = format!(
+        "place on a face, sketch point: None under the pointer, {:?} selected or boxed",
+        Some(Sel::SketchPoint { id: format!("{sketch}:mark") })
+    );
+    assert_eq!(differ, [point], "picks that one way takes and another leaves");
+}
+
+/// A post with an elliptic rim, which has no axis, as an edge pick.
+fn oval_rim(h: &mut Harness) -> Sel {
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "Oval"})).unwrap();
+    h.app.run("sketch.ellipse", json!({"center": [0, 80], "major": [10, 80], "minor_radius": 5})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.extrude", json!({"sketch": "Oval", "distance": 10, "operation": "new", "body_name": "Post"})).unwrap();
+    h.frames(2);
+    let st = h.app.session.world_state().unwrap();
+    let edges = &st.body("Post").unwrap().mesh().edges;
+    let index = edges.iter().position(|e| e.len() > 2 && e.iter().all(|p| p.z > 9.0)).unwrap();
+    Sel::Edge { body: "Post".into(), index, point: crate::viewport::polyline_mid(&edges[index]) }
+}
+
+/// #39314: a box over an axis field takes the first edge that has an axis, as a click takes only
+/// such an edge. A box with none leaves the axis that is picked.
+#[test]
+fn a_box_over_an_axis_field_passes_over_edges_without_an_axis() {
+    let mut h = shaft();
+    let oval = oval_rim(&mut h);
+    let (_, rim, cap) = picks(&h);
+    for cmd in ["solid.revolve", "solid.pattern.circular", "construct.plane.at_angle", "surface.revolve"] {
+        h.app.start(cmd);
+        let mut d = h.app.dialog.clone().unwrap();
+        d.active = 1;
+        assert_eq!(d.candidate(&h.app.session, &hit(&oval)), None, "{cmd}: a click leaves the elliptic rim");
+        d.take_box(&h.app.session, vec![oval.clone(), rim.clone()], false);
+        assert_eq!(d.inputs[1].items, vec![rim.clone()], "{cmd}: the box takes the round rim");
+        for nothing in [&oval, &cap] {
+            d.take_box(&h.app.session, vec![nothing.clone()], false);
+            assert_eq!(d.inputs[1].items, vec![rim.clone()], "{cmd}: a box with no axis in it keeps the pick");
+        }
+        h.app.dialog = None;
+    }
+}
+
+/// #39314: a round edge selected before Offset Plane opens is the centre of its circle in Through
+/// point, as a click on it is: the shaft's top rim is centred on (40, 0, 10). A straight edge is no
+/// point. In Cell Grid and Living Hinge a selected edge still picks the body it is on.
+#[test]
+fn a_round_edge_selected_first_is_its_centre_in_a_point_field() {
+    let mut h = shaft();
+    h.app.run("solid.box", json!({"length": 20, "width": 10, "height": 6, "corner": [60, 0, 0], "body_name": "Block"})).unwrap();
+    h.frames(2);
+    let (_, rim, _) = picks(&h);
+    let straight = crate::dialogs::edge_sel(&h.app.session, Vec3::new(70.0, 0.0, 6.0)).unwrap();
+    let mut opened = |cmd: &str, label: &str, selected: &Sel| {
+        h.app.dialog = None;
+        h.app.session.selection = vec![selected.clone()];
+        let field = point_field(&mut h, cmd, label);
+        let d = h.app.dialog.as_ref().unwrap();
+        let at = |sel| crate::dialogs_cell_grid::anchor_point(&h.app, sel);
+        let clicked = d.candidate(&h.app.session, &hit(selected));
+        (d.inputs[field].items.clone(), clicked, d.inputs[field].items.first().and_then(at), d.items())
+    };
+    let (taken, clicked, centre, _) = opened("construct.plane.offset", "Through point", &rim);
+    assert_eq!(taken, Vec::from_iter(clicked), "as a click there");
+    assert!(centre.unwrap().dist(Vec3::new(40.0, 0.0, 10.0)) < 1e-6, "{centre:?}");
+    let (taken, clicked, ..) = opened("construct.plane.offset", "Through point", &straight);
+    assert_eq!((taken, clicked), (vec![], None));
+    for cmd in ["solid.cell_grid", "solid.living_hinge"] {
+        let (taken, _, _, all) = opened(cmd, "Anchor", &rim);
+        assert_eq!((taken, all), (vec![], vec![Sel::Body { name: "Shaft".into() }]), "{cmd}");
+    }
 }

@@ -3,7 +3,7 @@ use serde_json::json;
 use solidcraft_engine::Sel;
 use solidcraft_engine::geom::prelude::*;
 
-use crate::dialogs::{Kind, Vec3, apply_commands, edge_sel};
+use crate::dialogs::{Dialog, Kind, Vec3, apply_commands, edge_sel};
 use crate::scenario::Harness;
 use crate::viewport::Hit;
 
@@ -1271,6 +1271,28 @@ fn a_component_and_a_joint_origin_are_frames_with_a_position_and_a_direction() {
         assert!(v(m[3]).dist(at) < 1e-9, "{pick:?}: {:?}", m[3]);
         assert!(v(m[2]).dist(z) < 1e-9 && v(m[0]).dist(Vec3::new(1., 0., 0.)) < 1e-9, "{pick:?}: {m:?}");
         assert_eq!(crate::pick_frame::owner(s, &pick), path, "{pick:?}");
+    }
+}
+
+/// A sketch line has no place on it that Align could read, for components and for bodies alike, so
+/// From and To leave it as a joint's sides do (#39314). The design's axis stays a pick.
+#[test]
+fn frames_leave_a_sketch_line_for_bodies_too() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":10,"width":8,"height":6})).unwrap();
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.line", json!({"points":[[20,0],[30,0]]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let line = Hit::SketchCurve { sketch, id: "l1".into(), straight: true, point: Vec3::new(25., 0., 0.), ink_frame: None };
+    for command in ["solid.align", "occurrence.align"] {
+        let mut d = Dialog::for_command(&h.app, command).unwrap();
+        crate::dialogs_align::frames::configure(&mut d, true);
+        for i in [1, 2] {
+            d.active = i;
+            assert_eq!(d.candidate(&h.app.session, &line), None, "{command}: {}", d.inputs[i].label);
+            let axis = Hit::Axis { name: "X".into(), feature: None };
+            assert!(d.candidate(&h.app.session, &axis).is_some(), "{command}: {}", d.inputs[i].label);
+        }
     }
 }
 

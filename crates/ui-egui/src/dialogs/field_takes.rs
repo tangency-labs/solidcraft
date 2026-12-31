@@ -7,68 +7,71 @@
 //! stays with the caller. Which kinds the open environment and the running tool let through is
 //! asked before any field is.
 //!
+//! Under the pointer a pick can stand for another one first: a sketch point or a round edge's
+//! centre for its place on the face there. Only the pointer has that face. So a field for a place
+//! on a face holds a sketch point selected before as the point, which its window builds on.
+//!
 //! Section Analysis does not ask here: what a pick means for its cut, and so whether it takes it,
 //! `section::reference` says for every way.
 
-use super::{FACES, Kind, SelInput, axis_input_takes, coil_takes_as_axis, fits, planar_face, sketch_plane_face};
+use super::{FACES, Kind, SelInput, axis_input_takes, coil_takes_as_axis, edge_circle, fits, planar_face, sketch_plane_face};
+use crate::selection::{EDGES, POINTS, Purpose};
 use solidcraft_engine::{Sel, Session};
 
-/// How a pick reaches a field.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Way {
-    /// Under the pointer, for a hover and for the click there: `SelInput::accepts` made the pick
-    /// from the hit.
-    Pointer,
-    /// Selected before the dialog opened, or kept while Plane, Axis or Point changes its method.
-    Selected,
-    /// Inside a box or a lasso.
-    Boxed,
+/// What `input`, a field of a `kind` dialog, holds when it is given `sel`: a round edge's centre in
+/// a field for one point ([`centre`]), else the pick itself. `None` where it does not take it.
+pub(crate) fn pick(s: &Session, kind: &Kind, input: &SelInput, sel: &Sel) -> Option<Sel> {
+    centre(s, kind, input, sel).or_else(|| takes(s, kind, input, sel).then(|| sel.clone()))
 }
 
-/// What a field asks of a pick.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Ask {
-    /// The pick is of one of the field's kinds.
-    Kind,
-    /// The purpose has a use for it ([`SelInput::rejects`]).
-    Use,
-    /// A face is flat, where the field takes flat ones only.
-    Flat,
-    /// An axis field's pick has an axis.
-    Axis,
+/// Can `input`, a field of a `kind` dialog, take `sel` as it is?
+pub(crate) fn takes(s: &Session, kind: &Kind, input: &SelInput, sel: &Sel) -> bool {
+    takes_with(s, kind, input, sel, |body, face| flat_face(s, kind, body, face))
 }
 
-/// What a way does not ask. This list only gets shorter: a way that asks less takes picks which
-/// the others refuse.
-/// - A pointer's pick has its kind and its flat face from `SelInput::accepts`, which reads the hit.
-///   That takes the origin and a point on another copy of a part in fields where [`fits`] does not.
-/// - A box takes an edge without an axis into an axis field. It collects no faces for a field that
-///   takes flat ones only.
-pub(crate) const NOT_ASKED: [(Way, Ask); 4] =
-    [(Way::Pointer, Ask::Kind), (Way::Pointer, Ask::Flat), (Way::Boxed, Ask::Flat), (Way::Boxed, Ask::Axis)];
-
-/// Can `input`, a field of a `kind` dialog, take `sel`, which reaches it by `way`?
-pub(crate) fn takes(s: &Session, kind: &Kind, input: &SelInput, sel: &Sel, way: Way) -> bool {
-    [Ask::Kind, Ask::Use, Ask::Flat, Ask::Axis].into_iter().all(|ask| NOT_ASKED.contains(&(way, ask)) || answers(s, kind, input, sel, ask))
-}
-
-/// Does `sel` answer what `input` asks of it?
-fn answers(s: &Session, kind: &Kind, input: &SelInput, sel: &Sel, ask: Ask) -> bool {
-    match ask {
-        Ask::Kind => fits(input.accept, sel),
-        Ask::Use => !input.rejects(sel),
-        Ask::Flat => match sel {
-            Sel::Face { body, index, .. } => input.accept & FACES != 0 || flat_face(s, kind, body, *index),
+/// [`takes`], where the caller may know already whether a face is `flat`.
+pub(crate) fn takes_with(s: &Session, kind: &Kind, input: &SelInput, sel: &Sel, flat: impl Fn(&str, usize) -> bool) -> bool {
+    of_a_kind(kind, input, sel)
+        && !input.rejects(sel)
+        && match sel {
+            Sel::Face { body, index, .. } => input.accept & FACES != 0 || flat(body, *index),
             _ => true,
-        },
-        Ask::Axis if !input.is_axis() => true,
+        }
+        && has_an_axis(s, kind, input, sel)
+}
+
+/// Is `sel` of one of the kinds `input` takes?
+fn of_a_kind(kind: &Kind, input: &SelInput, sel: &Sel) -> bool {
+    fits(input.accept, sel)
+        // Align's From and To take a point on another copy where the tab offers no snap points, too.
+        || (matches!(kind, Kind::Align { .. }) && input.accept & POINTS != 0 && matches!(sel, Sel::PlacedSketchPoint { .. }))
+}
+
+/// Has `sel` the axis `input` needs, if it is an axis field?
+fn has_an_axis(s: &Session, kind: &Kind, input: &SelInput, sel: &Sel) -> bool {
+    match kind {
+        _ if !input.is_axis() => true,
         // The Coil's Axis takes a flat end face too.
-        Ask::Axis if matches!(kind, Kind::Primitive { cmd: "solid.coil", .. }) => coil_takes_as_axis(s, sel),
-        Ask::Axis => axis_input_takes(s, input, sel),
+        Kind::Primitive { cmd: "solid.coil", .. } => coil_takes_as_axis(s, sel),
+        _ => axis_input_takes(s, input, sel),
     }
 }
 
 /// Is this face flat, for a `kind` dialog? Create Sketch also takes one a sketch can lie on.
 pub(crate) fn flat_face(s: &Session, kind: &Kind, body: &str, face: usize) -> bool {
     if matches!(kind, Kind::Sketch) { sketch_plane_face(s, body, face) } else { planar_face(s, body, face) }.is_some()
+}
+
+/// The centre a round edge stands for in `input`, a field for one point of the model
+/// ([`SelInput::point`]). `None` for any other pick or field.
+pub(crate) fn centre(s: &Session, kind: &Kind, input: &SelInput, sel: &Sel) -> Option<Sel> {
+    (input.purpose == Purpose::Point && input.accept & EDGES == 0).then(|| circle_centre(s, kind, sel)).flatten()
+}
+
+/// A round edge as its centre: a window that builds on the point keeps the edge (its centre is
+/// found again as the model changes), any other takes the centre as a point.
+pub(super) fn circle_centre(s: &Session, kind: &Kind, sel: &Sel) -> Option<Sel> {
+    let Sel::Edge { body, index, .. } = sel else { return None };
+    let (point, ..) = edge_circle(s, body, *index)?;
+    Some(if matches!(kind, Kind::Construct { .. } | Kind::OffsetPlane { .. }) { sel.clone() } else { Sel::Vertex { body: body.clone(), point } })
 }

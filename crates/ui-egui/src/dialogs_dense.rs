@@ -1919,7 +1919,7 @@ pub(super) fn names_when_new(d: &Dialog) -> bool {
         return false;
     }
     // Mirrored components are placements, with no feature to name.
-    if matches!(d.kind, Kind::Mirror) && d.inputs.first().is_some_and(|i| i.accept == selection::OCCURRENCES) {
+    if matches!(d.kind, Kind::Mirror) && d.inputs.first().is_some_and(|i| i.objects() == Some(selection::Objects::Components)) {
         return false;
     }
     matches!(d.kind, Kind::Fillet { .. } | Kind::Shell { .. } | Kind::Mirror | Kind::OffsetFaces { .. } | Kind::Rib { .. }) || names_construction(d)
@@ -2480,7 +2480,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         }
         Kind::Mirror => {
             // Feature replay retains the source operation; Join is for body copies.
-            if d.inputs.first().is_some_and(|i| i.accept == selection::OCCURRENCES) {
+            if d.inputs.first().is_some_and(|i| i.objects() == Some(selection::Objects::Components)) {
                 let current = usize::from(d.extra.get("as").and_then(Value::as_str) == Some("opposite_hand"));
                 let mut selected = current;
                 render(
@@ -2505,7 +2505,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                 if follow != before {
                     d.extra.insert("follow".into(), json!(follow));
                 }
-            } else if !d.inputs.first().is_some_and(|i| i.accept == selection::FEATURES) {
+            } else if d.inputs.first().is_none_or(|i| i.objects() != Some(selection::Objects::Features)) {
                 let mut selected = usize::from(d.extra.get("combine").and_then(Value::as_bool).unwrap_or(false));
                 let mut picked = false;
                 render(host, [Field::segments_picked("mirror_operation", "Operation", &mut selected, &["New Body", "Join"], &mut picked)]);

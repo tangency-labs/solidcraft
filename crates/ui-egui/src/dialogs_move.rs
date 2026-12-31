@@ -61,23 +61,29 @@ pub fn kind(mode: usize, doc: &solidcraft_engine::doc::Document) -> Kind {
     Kind::Move { mode, x: z(), y: z(), z: z(), rx: a(), ry: a(), rz: a(), angle: a() }
 }
 
+/// Free Move's and Rotate's Pivot. It takes no component and no joint origin by their rows in the
+/// Browser: a pivot may stay empty, and a component's row picks what moves.
+fn pivot_field() -> SelInput {
+    SelInput { accept: PLACEMENT_POINTS, ..SelInput::move_point("Pivot") }
+}
+
 /// The selection inputs of a move type (what moves first: bodies or components, see [`object`]).
 pub fn inputs(mode: usize) -> Vec<SelInput> {
     let mut v = vec![SelInput::new("Selection", crate::selection::BODY_OR_FEATURE, true)];
     match mode {
-        FREE => v.push(SelInput::new("Pivot", PLACEMENT_POINTS, false)),
+        FREE => v.push(pivot_field()),
         ROTATE => {
             v.push(SelInput::axis("Axis"));
             // Optional: the axis then runs through this point, as the axis of a circle runs
             // through its centre. Without it the axis stays where it was picked.
-            v.push(SelInput::new("Pivot", PLACEMENT_POINTS, false));
+            v.push(pivot_field());
         }
         POINT_TO_POINT => {
-            v.push(SelInput::new("From", ORIGIN_POINTS, false));
+            v.push(SelInput::move_point("From"));
             // Several To points make a copy at each (#22900), several on one face too.
-            v.push(SelInput::new("To", ORIGIN_POINTS, true).places());
+            v.push(SelInput { multi: true, ..SelInput::move_point("To") }.places());
         }
-        POINT_TO_POSITION => v.push(SelInput::new("Point", ORIGIN_POINTS, false)),
+        POINT_TO_POSITION => v.push(SelInput::move_point("Point")),
         _ => {}
     }
     v

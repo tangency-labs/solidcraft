@@ -114,6 +114,8 @@ pub const FEATURES: Accept = 1024;
 /// Bodies (viewport or browser) and/or upstream timeline features whose live created bodies are
 /// resolved dynamically on rebuild.
 pub const BODY_OR_FEATURE: Accept = BODIES | FEATURES;
+/// What Boundary Fill's Tools take: bodies, upstream features, and planes that close them.
+pub const FILL_TOOLS: Accept = BODIES | PLANES | FEATURES;
 /// Points of the sketch being modified; unlike POINTS these never enable cross-sketch picking.
 pub const SKETCH_POINTS: Accept = 2048;
 /// The origin point, picked as a vertex of no body (in the viewport or the browser's Origin).
@@ -202,6 +204,41 @@ pub enum Purpose {
     RoundFace,
     /// A place a joint can start at, with its direction ([`SelInput::joint_origin`]).
     JointOrigin,
+    /// The direction a joint's side is turned to ([`SelInput::alignment`]).
+    Alignment,
+    /// A point Move/Copy moves from, to or by ([`SelInput::move_point`]).
+    MovePoint,
+}
+
+/// The whole objects a field takes and nothing else, where a tool asks which ones it works on: a
+/// pattern's Object Type is what its first field takes. A field for one place or direction has a
+/// [`Purpose`] instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Objects {
+    Bodies,
+    BodiesOrFeatures,
+    /// Boundary Fill's Tools ([`FILL_TOOLS`]).
+    FillTools,
+    Features,
+    Components,
+    Faces,
+    FlatFaces,
+}
+
+impl Objects {
+    /// The objects a set of kinds stands for. This is the one place that compares a whole set.
+    pub(crate) fn of(accept: Accept) -> Option<Objects> {
+        Some(match accept {
+            BODIES => Objects::Bodies,
+            BODY_OR_FEATURE => Objects::BodiesOrFeatures,
+            FILL_TOOLS => Objects::FillTools,
+            FEATURES => Objects::Features,
+            OCCURRENCES => Objects::Components,
+            FACES => Objects::Faces,
+            PLANAR_FACES => Objects::FlatFaces,
+            _ => return None,
+        })
+    }
 }
 
 /// One selection input of a command dialog ("Profiles", "Edges", "Plane", ...).
@@ -342,18 +379,33 @@ impl SelInput {
         SelInput { purpose: Purpose::JointOrigin, ..SelInput::new(label, crate::dialogs_assembly::SNAPS, false) }
     }
 
-    /// Is this a field for a joint's origin ([`SelInput::joint_origin`])? The Joint dialog's own
-    /// fields (Component 1, Component 2, Position) are still built by hand, so their kinds tell for
-    /// them.
+    /// Is this a field for a joint's origin ([`SelInput::joint_origin`])?
     pub(crate) fn is_joint_origin(&self) -> bool {
-        self.purpose == Purpose::JointOrigin || self.accept == crate::dialogs_assembly::SNAPS
+        self.purpose == Purpose::JointOrigin
     }
 
-    /// Is this one of Move/Copy's point fields that take sketch and construction points besides
-    /// faces and edges (Rotate's Pivot, From, To, Point)? They are still built by hand, so their
-    /// kinds tell.
+    /// A field for the direction a joint's side is turned to (Joint's and Joint Origin's
+    /// alignments): it takes `dialogs_assembly::ALIGNMENTS`, and `dialogs_assembly::alignment_pick`
+    /// says which direction a pick means.
+    pub(crate) fn alignment(label: &'static str) -> SelInput {
+        SelInput { purpose: Purpose::Alignment, ..SelInput::new(label, crate::dialogs_assembly::ALIGNMENTS, false) }
+    }
+
+    /// A field for a point Move/Copy moves from, to or by: it takes `dialogs_move::ORIGIN_POINTS`,
+    /// and `dialogs_move::sel_point` says which point a pick means (a face's place, a round edge's
+    /// centre, a component's origin).
+    pub(crate) fn move_point(label: &'static str) -> SelInput {
+        SelInput { purpose: Purpose::MovePoint, ..SelInput::new(label, crate::dialogs_move::ORIGIN_POINTS, false) }
+    }
+
+    /// Is this one of Move/Copy's point fields ([`SelInput::move_point`])?
     pub(crate) fn is_move_point(&self) -> bool {
-        matches!(self.accept, crate::dialogs_move::PLACEMENT_POINTS | crate::dialogs_move::ORIGIN_POINTS)
+        self.purpose == Purpose::MovePoint
+    }
+
+    /// The whole objects this field takes and nothing else ([`Objects`]).
+    pub(crate) fn objects(&self) -> Option<Objects> {
+        Objects::of(self.accept)
     }
 
     /// Give this field the role of `role`, its label, purpose and kinds together, and keep its
@@ -425,17 +477,19 @@ impl SelInput {
         true
     }
 
-    /// Joint-origin inputs, and a joint's own sides (`FRAME_PICKS`), have no snap for a sketch
-    /// curve: `fits`/`accepts` let `Sel::SketchCurve` through via its `AXES` bit, but `snap_of`
-    /// can't resolve it. Reject it here so every path into such an input shares one definition. An
-    /// input that takes more or fewer kinds (Measure's items take sketch curves too, as Align's
-    /// frames do) is none, and handles them itself.
+    /// A joint's origin and a frame have no position on a sketch curve: `fits`/`accepts` let
+    /// `Sel::SketchCurve` through via its `AXES` bit, but `snap_of` can't resolve it. Reject it here
+    /// so every path into such an input shares one definition. Free Move's Pivot and Reference,
+    /// which take a body too, read a sketch line as the axis it is. A field of another purpose
+    /// (Measure's items take sketch curves too) handles them itself.
     ///
     /// A field for one point of the model ([`SelInput::point`]) has no reference to a sketch point
     /// on another copy of its part, which `fits` lets through with the snap points: OK would fail
     /// on it.
     pub fn rejects(&self, sel: &Sel) -> bool {
-        ((self.is_joint_origin() || self.accept == FRAME_PICKS) && matches!(sel, Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. }))
+        ((self.is_joint_origin() || self.is_frame() && self.accept & BODIES == 0)
+            && matches!(sel, Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. }))
+            || (self.vertices_only && matches!(sel, Sel::ConstructionPoint { .. }))
             || (self.purpose == Purpose::Point && matches!(sel, Sel::PlacedSketchPoint { .. }))
             // A curve or point of the open sketch itself, as a pre-selection or a marquee has it.
             || (self.other_sketches
@@ -464,11 +518,7 @@ impl SelInput {
             Hit::ConstructionPoint { name, feature } if a & CONSTRUCTION_POINTS != 0 => {
                 Some(Sel::ConstructionPoint { name: name.clone(), feature: *feature })
             }
-            Hit::ConstructionPoint { name, feature }
-                if solidcraft_engine::origins::item(name).is_some_and(|(_, item)| item == "O")
-                    && a & (ORIGIN | SNAP_POINTS) != 0
-                    && !self.vertices_only =>
-            {
+            Hit::ConstructionPoint { name, feature } if is_origin(name) && a & (ORIGIN | SNAP_POINTS) != 0 && !self.vertices_only => {
                 Some(Sel::ConstructionPoint { name: name.clone(), feature: *feature })
             }
             Hit::SketchPoint3d { sketch, id, .. } if a & POINTS != 0 => Some(Sel::SketchPoint { id: format!("{sketch}:{id}") }),
@@ -534,6 +584,11 @@ pub(crate) fn same_pick(places: bool, a: &Sel, b: &Sel) -> bool {
         (Sel::Face { point: p, .. }, Sel::Face { point: q, .. }) if places => same_item(a, b) && p.dist(*q) <= 1e-9,
         _ => same_item(a, b),
     }
+}
+
+/// Is this construction point the origin of the design or of a component, by its name?
+pub(crate) fn is_origin(name: &str) -> bool {
+    solidcraft_engine::origins::item(name).is_some_and(|(_, item)| item == "O")
 }
 
 /// A pick that stands for one point: a vertex (or the origin, or a woken snap point), a sketch
