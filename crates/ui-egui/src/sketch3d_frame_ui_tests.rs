@@ -1665,24 +1665,37 @@ fn parallel_takes_one_preselected_3d_line_then_a_planar_line() {
     assert!(cross.dist(Vec3::ZERO) <= 1e-6, "{cross:?}");
 }
 
-/// #45724: the MidPoint tool takes a 3D line's end and then a line of the sketch or a body's edge by
-/// clicks, and the constraint shows its mark.
+/// #45724: the MidPoint tool takes a 3D line's end, clicked or selected before, and then a line of
+/// the sketch or a body's edge by a click, and the constraint shows its mark. Coincident keeps an end
+/// selected before as well.
 #[test]
 fn the_midpoint_tool_puts_a_3d_line_end_on_a_line_and_on_a_body_edge() {
-    for (click, middle) in [([6.0, -30.0, 0.0], Vec3::new(10.0, -30.0, 0.0)), ([8.0, 0.0, 10.0], Vec3::new(13.0, 0.0, 10.0))] {
+    let on_line = ([6.0, -30.0, 0.0], Vec3::new(10.0, -30.0, 0.0));
+    let on_edge = ([8.0, 0.0, 10.0], Vec3::new(13.0, 0.0, 10.0));
+    for ((click, middle), selected) in [(on_line, false), (on_edge, false), (on_line, true), (on_edge, true)] {
         let mut h = crate::scenario::Harness::new();
         h.app.run("solid.box", json!({"length":26,"width":18,"height":10,"corner":[0,0,0],"body_name":"Slab"})).unwrap();
         let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
         h.app.run("sketch.options", json!({"sketch_3d":true})).unwrap();
         h.app.set_origin_shown(false);
         h.app.run("sketch.line", json!({"points":[[0,-30],[20,-30]]})).unwrap();
-        h.app.run("sketch.line3d", json!({"points":[[40,-30,12],[60,-40,25]]})).unwrap();
+        let line = h.app.run("sketch.line3d", json!({"points":[[40,-30,12],[60,-40,25]]})).unwrap()["curves"][0].as_str().unwrap().to_string();
         h.call("ui.view", json!({"view":"home"}));
         h.call("ui.view", json!({"view":"fit"}));
         h.frames(3);
-        h.app.start("sketch.constraint.midpoint");
-        h.frames(2);
-        h.step(&json!({"click":{"world":[40,-30,12]}})).unwrap();
+        if selected {
+            let end = vec![solidcraft_engine::Sel::SketchPoint { id: format!("{sketch}:{line}:0") }];
+            for cmd in ["sketch.constraint.coincident", "sketch.constraint.midpoint"] {
+                h.app.session.selection = end.clone();
+                h.app.start(cmd);
+                h.frames(3);
+                assert_eq!(h.app.tool.as_ref().map(|t| t.picks.len()), Some(1), "{cmd} keeps the selected end: {:?}", h.app.status);
+            }
+        } else {
+            h.app.start("sketch.constraint.midpoint");
+            h.frames(2);
+            h.step(&json!({"click":{"world":[40,-30,12]}})).unwrap();
+        }
         h.step(&json!({"click":{"world":click}})).unwrap();
         h.step(&json!({"key":"Escape"})).unwrap();
         h.frames(3);

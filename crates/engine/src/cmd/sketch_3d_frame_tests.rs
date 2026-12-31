@@ -3714,6 +3714,28 @@ fn midpoint_3d_takes_a_model_edge_and_vertex_in_space() {
     }
 }
 
+/// #45724: a round edge has no middle for 3D MidPoint, and two lines are no point and line: refused
+/// with nothing left behind of the edge that was taken in.
+#[test]
+fn midpoint_3d_refuses_a_round_edge_and_two_lines_and_changes_nothing() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 26, "width": 18, "height": 10}));
+    run(&mut s, "solid.fillet", json!({"body": "Body1", "edges": [[26, 18, 5]], "radius": 6}));
+    sketch_3d_on_xy(&mut s);
+    let line = run(&mut s, "sketch.line3d", json!({"points": [[40, 3, 4], [55, 9, 12]]}))["curves"][0].as_str().unwrap().to_string();
+    let (doc, history) = (s.doc.to_json(), (s.undo.len(), s.redo.len()));
+    // On the rounded corner's top edge, a quarter circle about (20, 12).
+    let r = 6.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let round = json!({"body": "Body1", "edge": [20.0 + r, 12.0 + r, 10.0]});
+    let straight = json!({"body": "Body1", "edge": [10, 0, 10]});
+    for p in [json!({"a": format!("{line}.start"), "b": round}), json!({"a": line, "b": straight})] {
+        let e = s.execute("sketch.constraint.midpoint", &p).unwrap_err().to_string();
+        assert!(e.contains("midpoint needs a point and a straight line"), "{p}: {e}");
+        assert_eq!(s.doc.to_json(), doc, "{p}");
+        assert_eq!((s.undo.len(), s.redo.len()), history, "{p}");
+    }
+}
+
 #[test]
 fn midpoint_3d_rejects_own_end_without_collapsing_the_line() {
     let mut s = Session::default();
