@@ -126,6 +126,7 @@ fn schemas_and_the_key_check_agree() {
             "start_offset",
             "symmetric",
             "thickness",
+            "thickness_side",
             "touching",
             "whole_curves",
         ],
@@ -383,6 +384,7 @@ fn strict_keeps_todays_errors() {
             ("solid.rib", with(&rib(), "draft", json!("2 mm"))),
             ("solid.web", with(&with(&rib(), "draft", json!("2 deg")), "pull", json!([0, 0, 0]))),
             ("solid.rib", with(&rib(), "direction", json!("sideways"))),
+            ("solid.rib", with(&rib(), "thickness_side", json!("sideways"))),
             ("solid.web", with(&rib(), "direction", json!("SIDEWAYS"))),
         ],
     );
@@ -400,16 +402,15 @@ fn strict_keeps_todays_errors() {
     );
 }
 
-/// #12655: keys of the wrong type that the handlers ignore today (an item of `cells` that isn't a
-/// point is skipped; a `flip` or `remove_tools` that isn't true or false is read as false) are
-/// refused by the contracts: in Warn the call still works, with a warning naming the key.
+/// #12655: keys of the wrong type that the handlers ignore today (a `flip` or `remove_tools` that
+/// isn't true or false is read as false) are refused by the contracts: in Warn the call still
+/// works, with a warning naming the key.
 #[test]
 fn the_contracts_refuse_what_the_handlers_ignore() {
     let fill = json!({"tools": ["A", "B"], "cells": [[15, 10, 10]]});
     let cases: Vec<(fn(ParamCheck) -> Session, &str, Value, &str)> = vec![
         (bracket, "solid.rib", with(&rib(), "flip", json!("yes")), "flip"),
         (bracket, "solid.web", with(&rib(), "direction", json!(5)), "direction"),
-        (boxes, "solid.boundary_fill", with(&fill, "cells", json!([[15, 10, 10], "x"])), "cells"),
         (boxes, "solid.boundary_fill", with(&fill, "remove_tools", json!("yes")), "remove_tools"),
         (boxes, "solid.boundary_fill", with(&fill, "operation", json!(5)), "operation"),
     ];

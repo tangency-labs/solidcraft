@@ -378,6 +378,52 @@ fn a_surface_offset_keeps_its_extended_corners_through_a_script() {
 }
 
 #[test]
+fn placement_order_survives_rebuild_and_is_reported_once_when_exporting_a_script() {
+    use solidcraft_doc::placement_order::Order;
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Block"}));
+    for name in ["Washer", "Bolt"] {
+        run(&mut s, "component.create", json!({"name":name,"activate":false}));
+    }
+    let baseline = run(&mut s, "timeline.export_script", json!({}));
+    let report = |r: &Value| r["omitted"].as_array().unwrap().iter().filter(|v| v.as_str() == Some("Browser folders and order")).count();
+    assert_eq!(report(&baseline), 0);
+    run(&mut s, "browser.name_order", json!({"path":[],"direction":"ascending"}));
+    run(&mut s, "timeline.compute_all", json!({}));
+    assert_eq!(s.visibility.placement_orders.get(&[]), Order::Ascending);
+    let exported = run(&mut s, "timeline.export_script", json!({}));
+    assert_eq!(report(&exported), 1);
+    assert_eq!(exported["script"]["commands"], baseline["script"]["commands"]);
+    assert_eq!(s.visibility.placement_orders.get(&[]), Order::Ascending);
+    let saved = crate::as_saved(&s.doc, &s.visibility, &s.dimension_values).into_owned();
+    let (_, omitted) = super::script::script_steps(&saved, &Default::default(), &|_| true, None).unwrap();
+    assert_eq!(omitted.iter().filter(|v| v.as_str() == "Browser folders and order").count(), 1);
+    let opened = Session::new(saved);
+    assert_eq!(opened.visibility.placement_orders.get(&[]), Order::Ascending);
+    let mut rebuilt = replay(&exported["script"]);
+    assert!(rebuilt.visibility.placement_orders.is_empty());
+    same(&mut s, &mut rebuilt);
+    run(&mut s, "browser.name_order", json!({"path":[],"direction":"manual"}));
+    assert_eq!(report(&run(&mut s, "timeline.export_script", json!({}))), 0);
+}
+
+#[test]
+fn export_reports_kept_measurements_alongside_mass_and_contact_properties() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "body_name": "Block"}));
+    run(&mut s, "body.mass", json!({"body": "Block", "mass": 0.25}));
+    run(&mut s, "material.contact", json!({"material": "Steel", "static_friction": 0.8, "dynamic_friction": 0.6}));
+    run(&mut s, "measurement.add", json!({"value": "volume", "items": [{"type": "body", "body": "Block"}]}));
+    let before = s.doc.clone();
+    let export = run(&mut s, "timeline.export_script", json!({}));
+    for what in ["masses given to bodies (body.mass)", "material contact properties (material.contact)", "kept measurements (measurement.add)"] {
+        assert!(export["omitted"].as_array().unwrap().iter().any(|entry| entry == what), "{export}");
+    }
+    assert_eq!(s.doc, before);
+    assert!(replay(&export["script"]).doc.measurements.is_empty());
+}
+
+#[test]
 fn omitted_print_faces_are_reported_without_changing_the_design() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "body_name": "Block"}));
@@ -538,6 +584,7 @@ fn what_no_step_makes_is_listed_as_left_out_for_parts_and_joints() {
     assert_eq!(run(&mut s, "timeline.export_script", json!({}))["omitted"], json!([]));
     for (command, params, what) in [
         ("appearance.identification_color", json!({"body": "Block", "color": "#ff0000"}), "identification colours"),
+        ("body.visual_style", json!({"body": "Block", "style": "wireframe"}), "body visual styles"),
         ("body.mass", json!({"body": "Block", "include": false}), "bodies excluded from mass"),
         ("body.mass", json!({"body": "Block", "mass": 0.25}), "masses given to bodies"),
         ("component.physical_override", json!({"component": "Arm", "mass": 2.5}), "component mass overrides"),
@@ -2022,8 +2069,8 @@ fn design_in(units: &str) -> Session {
 
 /// The size of the design's first body, along x, y and z.
 fn size(s: &Session) -> [f64; 3] {
-    let b = s.model.state().bodies[0].body.exact_bounds().unwrap();
-    [b.max.x - b.min.x, b.max.y - b.min.y, b.max.z - b.min.z]
+    let size = s.model.state().bodies[0].body.exact_bounds().unwrap().size();
+    [size.x, size.y, size.z]
 }
 
 fn near(got: [f64; 3], want: [f64; 3]) -> bool {
@@ -2042,6 +2089,8 @@ fn a_feature_copied_to_a_design_with_other_units_keeps_its_size() {
         ("in", "in", ["1/4", "0.5", "1 in"], [6.35, 12.7, 25.4]),
         ("mm", "in", ["10/2", "3", "=1+1"], [5.0, 3.0, 2.0]),
         ("in", "mm", ["w+1", "2*w", "w/2"], [35.4, 20.0, 5.0]),
+        // A number that is a length inside a product, a function or a branch.
+        ("in", "mm", ["w + 2*3", "max(w, 1)", "if(gt(w, 1), w, 2)"], [162.4, 25.4, 50.8]),
     ] {
         let mut source = design_in(from);
         let [length, width, height] = typed;
@@ -2063,6 +2112,42 @@ fn a_feature_copied_to_a_design_with_other_units_keeps_its_size() {
             assert!(target.doc.features.is_empty(), "one undo step");
         }
     }
+}
+
+/// #43131: a length that no unit can be written into is added as it is, and the reply names it: here one that rounds
+/// a length to the design's unit.
+#[test]
+fn a_length_that_cannot_keep_its_size_is_named_in_the_reply() {
+    let mut source = design_in("in");
+    run(&mut source, "solid.box", json!({"length": "round(3*w)", "width": "1/4", "height": "1 in", "name": "Box", "body_name": "B"}));
+    let feature = run(&mut source, "timeline.inspect", json!({"feature": "Box"}));
+    let mut target = design_in("mm");
+    let r = run(&mut target, "timeline.add", json!({"feature": feature}));
+    assert_eq!(r["error"], Value::Null, "{r}");
+    assert!(
+        r["warning"].as_str().is_some_and(|w| w.starts_with("`round(3*w)` was typed in a design whose unit is in, and is read in mm here")),
+        "{r}"
+    );
+    assert!(near(size(&target), [30.0, 6.35, 25.4]), "the other lengths keep their size: {:?}", size(&target));
+    // In the same units there is nothing to say.
+    let mut target = design_in("in");
+    let r = run(&mut target, "timeline.add", json!({"feature": feature}));
+    assert_eq!((&r["error"], &r["warning"]), (&Value::Null, &Value::Null), "{r}");
+}
+
+/// #43131: a length nested as deeply as an expression may be keeps its size, with no parentheses written around it.
+#[test]
+fn a_length_nested_to_the_limit_keeps_its_size() {
+    let nested = |n: usize| format!("{}1/4{}", "(".repeat(n), ")".repeat(n));
+    let none = |name: &str| Err(solidcraft_doc::DocError::Expr(format!("unknown parameter {name}")));
+    let deepest = (1..200).take_while(|n| solidcraft_doc::expr::eval_with(&nested(*n), &none).is_ok()).last().unwrap();
+    let mut source = design_in("in");
+    run(&mut source, "solid.box", json!({"length": nested(deepest), "width": "1 in", "height": "1 in", "name": "Box", "body_name": "B"}));
+    let feature = run(&mut source, "timeline.inspect", json!({"feature": "Box"}));
+    let mut target = design_in("mm");
+    let r = run(&mut target, "timeline.add", json!({"feature": feature}));
+    assert_eq!((&r["error"], &r["warning"]), (&Value::Null, &Value::Null), "{r}");
+    assert!(near(size(&target), [6.35, 25.4, 25.4]), "{:?}", size(&target));
 }
 
 /// #43131: only lengths keep their unit: a count and an angle typed as arithmetic are the same in every design.

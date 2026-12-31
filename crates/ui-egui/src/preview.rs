@@ -39,6 +39,7 @@ use solidcraft_engine::kernel::history::Change;
 
 use crate::SolveApp;
 use crate::gpu::{GpuScene, SceneSlot};
+use crate::viewport::ShadedEdges;
 use solidcraft_theme::Tokens;
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -83,8 +84,9 @@ pub struct Colors {
     /// (Ghost Frame Members: this Frame Member's own new members, #15705).
     pub glass_new: bool,
     /// The view's display style (`app.ui.visual_style`: 0 shaded with edges, 1 shaded, 2
-    /// wireframe, 3 shaded with hidden edges). In wireframe, what a Move moves is drawn by its
-    /// edges alone (`move_preview`), with no faces (where it has edges) and no ghost, so what is
+    /// wireframe, 3 shaded with hidden edges, 4 shaded with sharp edges, 5 shaded with faint tangents).
+    /// In wireframe, a Move draws the moving body by its edges alone (`move_preview`),
+    /// with no faces (where it has edges) and no ghost, so what is
     /// behind it stays in sight to align with. A part a joint poses is drawn in the style
     /// whatever it is ([`build_motion`]), as the view draws it before and after (#32861).
     pub style: u8,
@@ -129,6 +131,11 @@ impl Colors {
     /// The view style is wireframe: bodies are drawn by their edges alone.
     pub fn wireframe(&self) -> bool {
         self.style == 2
+    }
+
+    /// A preview keeps its outlines, but omits tangent joins when the view shows only sharp edges.
+    pub(crate) fn shaded_edges(&self) -> ShadedEdges {
+        ShadedEdges::from_style(self.style)
     }
 
     fn for_tool(t: &Tokens, tab: &str, active: bool) -> Colors {
@@ -183,6 +190,9 @@ pub struct Built {
     /// What a previewed blind hole says when it goes right through ([`solidcraft_engine::doc::FeatureResult::hole_past_body_note`]):
     /// the Hole window shows it.
     pub hole_past_body: Option<String>,
+    /// How a previewed boundary surface meets the faces beside its sides with tangent or curvature
+    /// continuity ([`solidcraft_engine::doc::Model::boundary_sides`]): its window shows each.
+    pub boundary_sides: Vec<solidcraft_engine::doc::BoundarySide>,
     /// Extent of what the preview shows (the view's depth range must cover it).
     pub bounds: Aabb3,
     /// The smallest and largest radius a fillet used when it reduced one too large for its edges
@@ -468,6 +478,8 @@ pub struct PreviewState {
     pub sealed: Vec<String>,
     /// What the previewed hole says of its depth (see [`Built::hole_past_body`]).
     pub hole_past_body: Option<String>,
+    /// How the previewed boundary surface meets its neighbours (see [`Built::boundary_sides`]).
+    pub boundary_sides: Vec<solidcraft_engine::doc::BoundarySide>,
     /// A preview is being computed.
     pub busy: bool,
     /// Extent of the preview scene.
@@ -764,6 +776,7 @@ impl PreviewState {
         self.warning = None;
         self.sealed.clear();
         self.hole_past_body = None;
+        self.boundary_sides = Vec::new();
         self.applied = None;
         self.stopped = None;
         self.placed = None;
@@ -908,6 +921,7 @@ impl PreviewState {
                 self.warning = b.warning;
                 self.sealed = b.sealed;
                 self.hole_past_body = b.hole_past_body;
+                self.boundary_sides = b.boundary_sides;
                 self.applied = b.applied;
                 self.stopped = b.stopped;
                 self.placed = b.placed;
@@ -965,6 +979,7 @@ impl PreviewState {
                 self.warning = None;
                 self.sealed.clear();
                 self.hole_past_body = None;
+                self.boundary_sides = Vec::new();
                 self.applied = None;
                 self.stopped = None;
                 self.placed = None;
@@ -1034,6 +1049,7 @@ impl PreviewState {
             self.refused = None;
             self.warning = None;
             self.hole_past_body = None;
+            self.boundary_sides = Vec::new();
             self.grown = None;
             // A constraint's reply says how free its part is with the inputs it was for: with other
             // picks it would describe the wrong rule, so the dialog falls back to the saved design.
@@ -1213,7 +1229,7 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
     if cmds.is_empty() || as_new_body(cmds).is_some() {
         return None;
     }
-    let renames_an_edit = cmds.len() > 1;
+    let several = cmds.len() > 1;
     let mut setup = cmds.to_vec();
     for (command, params) in &mut setup {
         let (command, params) = if command == "timeline.redefine" {
@@ -1262,10 +1278,20 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
             "solid.sphere" => &["radius", "diameter"],
             "solid.torus" => &["major", "minor"],
             "solid.wedge" => &["length", "width", "height", "top_x_min", "top_x_max", "top_z_min", "top_z_max"],
+            // The size pulled at the arrow in the model (#41260).
+            "solid.shell" => &["thickness"],
+            "solid.dome" => &["height"],
+            "solid.bounding_solid" => &["margin"],
+            // The parameter such a pull sets, before the feature that uses it (#41260, #41262).
+            "parameters.change" if several => &["expression"],
             // Edit Feature adds a rename after the redefine when the name changed. The name is
             // part of the setup (another name is another setup), and the values still stream. A
             // rename on its own has nothing to stream.
-            "timeline.rename" if renames_an_edit => &[],
+            "timeline.rename" if several => &[],
+            // The total angle turned, or the spacing slid along the path (#41262), with the quantity
+            // as it was: each pattern shows while the next computes.
+            "solid.pattern.circular" => &["angle"],
+            "solid.pattern.path" => &["spacing", "distance"],
             _ => return None,
         };
         let params = params.as_object_mut()?;
@@ -1863,34 +1889,20 @@ fn compute_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Wor
     }) {
         return compute_visible(s, cmds, colors, None);
     }
-    // Joints and drives move occurrences: shown on the placed model. A Mirror of bodies in a
-    // design with components placed away from their frames is shown here too, and still says
-    // whether a copy meets its body: without it the dialog never set its operation, and OK set
-    // it unseen (#34433).
-    // The pieces to keep come from the evaluation, which only the whole preview below hands on;
-    // it draws them where the view shows them.
+    // Joints and drives move occurrences: shown on the placed model. For trim pieces use
+    // the whole preview below, which also draws them where the view shows them.
     if !cmds.iter().any(|(command, params)| offers_trim_pieces(command, params))
         && let Some(job) = crate::dialogs_assembly::world_preview(s, cmds, colors)
     {
-        let job = job.map(|mut b| {
-            if let Some(p) = mirror_of(cmds) {
-                b.mirror_meets = s.mirror_meets(p).ok().flatten().map(|meets| (mirror_key(p), meets));
-            }
-            b
-        });
         return WorkerResult::settled(job);
     }
     if let Some(p) = mirror_of(cmds) {
         // The reflected body alone can look like a second pocket where Join actually
         // fills the first. Evaluate the same union as OK and keep it for OK to reuse.
-        let contact = s.mirror_contact(p).ok().flatten();
-        let mut outcome = if p.get("combine").and_then(Value::as_bool) == Some(true) && contact == Some(MirrorContact::Crossing) {
-            compute_whole_outcome(s, cmds, colors, &[])
-        } else {
-            compute_mirror_copies(s, p, colors)
-        };
+        let mirror = mirror_preview(s, p);
+        let mut outcome = if mirror.crossing_join { compute_whole_outcome(s, cmds, colors, &[]) } else { compute_mirror_copies(s, p, colors) };
         if let Ok(b) = &mut outcome.job {
-            b.mirror_meets = contact.map(|c| (mirror_key(p), c != MirrorContact::Apart));
+            b.mirror_meets = mirror.meets;
         }
         return outcome;
     }
@@ -2003,6 +2015,7 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
     // Read from the result, as a timeline edit's reply carries no warning.
     let past: Vec<&str> = features().filter_map(|id| p.model.result(id)?.hole_past_body_note()).collect();
     b.hole_past_body = (!past.is_empty()).then(|| past.join(" "));
+    b.boundary_sides = boundary_sides(&p);
     b.tapered = features()
         .find_map(|id| Some((id, result(id)?.tapered(id)?)))
         .map(|(id, tapers)| {
@@ -2127,7 +2140,14 @@ fn compute_tool_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors) -
         Err(_) => return WorkerResult::settled(Err("the preview failed".to_string())),
     };
     b.bounds = state_bounds(&tool.after);
+    b.boundary_sides = boundary_sides(&tool);
     WorkerResult::settled(Ok(b))
+}
+
+/// How the boundary surfaces the previewed commands make or edit meet the faces beside them.
+fn boundary_sides(p: &solidcraft_engine::Preview) -> Vec<solidcraft_engine::doc::BoundarySide> {
+    let features = p.replies.iter().filter_map(|r| r.get("feature").and_then(Value::as_u64));
+    features.flat_map(|id| p.model.boundary_sides(&p.doc, id).unwrap_or_default()).collect()
 }
 
 fn extrusion_params<'a>(id: &str, params: &'a Value) -> Option<&'a Value> {
@@ -2189,6 +2209,31 @@ fn mirror_of(cmds: &[(String, Value)]) -> Option<&Value> {
     match cmds {
         [(command, p)] if command == "solid.mirror" && p.get("bodies").is_some() => Some(p),
         _ => None,
+    }
+}
+
+struct MirrorPreview {
+    meets: Option<(u64, bool)>,
+    crossing_join: bool,
+}
+
+/// Touching sets Join too (#34433), but only a plane through the body can fill a cut.
+fn mirror_preview(s: &Session, p: &Value) -> MirrorPreview {
+    let contact = s.mirror_contact(p).ok().flatten();
+    MirrorPreview {
+        meets: contact.map(|c| (mirror_key(p), c != MirrorContact::Apart)),
+        crossing_join: p.get("combine").and_then(Value::as_bool) == Some(true) && contact == Some(MirrorContact::Crossing),
+    }
+}
+
+/// The placed scene already ran the exact Join. Pass its result to Mirror cut and OK
+/// without running it again or changing which occurrences the scene shows.
+pub(crate) fn finish_placed_mirror(s: &Session, cmds: &[(String, Value)], preview: solidcraft_engine::Preview, built: &mut Built) {
+    let Some(p) = mirror_of(cmds) else { return };
+    let mirror = mirror_preview(s, p);
+    built.mirror_meets = mirror.meets;
+    if mirror.crossing_join {
+        built.evaluated = Some(Evaluation { cmds: cmds.to_vec(), revision: 0, model: preview.into_evaluated(), trim_pieces: Vec::new() });
     }
 }
 
@@ -2297,6 +2342,7 @@ fn preview_scene(sc: GpuScene) -> Built {
         warning: None,
         sealed: Vec::new(),
         hole_past_body: None,
+        boundary_sides: Vec::new(),
         bounds: Aabb3::EMPTY,
         applied: None,
         tapered: Vec::new(),
@@ -2338,7 +2384,7 @@ fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: 
             Ok(mesh) => mesh,
             Err(e) => return failed_mesh(a, &e),
         };
-        ghost_mesh(&mut sc, &m, fill, edge, |corners| !kept.iter().any(|k| on_surface(k, corners)));
+        ghost_mesh(&mut sc, &m, fill, edge, c.shaded_edges(), |corners| !kept.iter().any(|k| on_surface(k, corners)));
     }
     preview_scene(sc)
 }
@@ -2346,7 +2392,14 @@ fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: 
 /// Draws `m` as a see-through ghost in `fill`, its triangles `keep` passes, with its edges in
 /// `edge`: depth-tested, as a body's own edges, since the renderer draws no on-top line of a
 /// preview.
-fn ghost_mesh(sc: &mut GpuScene, m: &Mesh, fill: crate::gpu::PaletteIndex, edge: crate::gpu::PaletteIndex, keep: impl Fn([Vec3; 3]) -> bool) {
+fn ghost_mesh(
+    sc: &mut GpuScene,
+    m: &Mesh,
+    fill: crate::gpu::PaletteIndex,
+    edge: crate::gpu::PaletteIndex,
+    edges: ShadedEdges,
+    keep: impl Fn([Vec3; 3]) -> bool,
+) {
     for t in &m.triangles {
         let Some(corners) = m.tri(t) else { continue };
         if !keep(corners) {
@@ -2360,9 +2413,9 @@ fn ghost_mesh(sc: &mut GpuScene, m: &Mesh, fill: crate::gpu::PaletteIndex, edge:
         }
     }
     for (ei, e) in m.edges.iter().enumerate() {
-        if m.shaded_edge_visible(ei) {
+        if let Some((ink, width)) = edges.preview_line(sc, m, ei, edge) {
             for w in e.windows(2) {
-                sc.line(w[0].to_f32(), w[1].to_f32(), edge, 1.3, false);
+                sc.line(w[0].to_f32(), w[1].to_f32(), ink, width, false);
             }
         }
     }
@@ -2408,9 +2461,9 @@ fn build_tool(before: &ModelState, after: &ModelState, c: Colors, op: &str) -> B
             }
         }
         for (ei, e) in m.edges.iter().enumerate() {
-            if m.shaded_edge_visible(ei) {
+            if let Some((ink, width)) = c.shaded_edges().preview_line(&mut sc, &m, ei, edge) {
                 for w in e.windows(2) {
-                    sc.line(w[0].to_f32(), w[1].to_f32(), edge, 1.3, op != "join");
+                    sc.line(w[0].to_f32(), w[1].to_f32(), ink, width, op != "join");
                 }
             }
         }
@@ -2566,7 +2619,7 @@ fn ghost_kept(b: &mut Built, before: &ModelState, after: &ModelState, name: &str
     let m = kept.mesh();
     let fill = b.scene.color([c.body[0], c.body[1], c.body[2], c.removed[3]]);
     let edge = b.scene.color(c.edge);
-    ghost_mesh(&mut b.scene, &m, fill, edge, |_| true);
+    ghost_mesh(&mut b.scene, &m, fill, edge, c.shaded_edges(), |_| true);
     // Hovered, the ghost is outlined by its own shape.
     b.outlines.push((name.to_string(), m.clone()));
     b.replaced.push(name.to_string());
@@ -2816,11 +2869,16 @@ fn build_scene(
         }
         let line = if style.faces { edge } else { wire_edge };
         for (ei, e) in am.edges.iter().enumerate() {
-            if !style.edges || !(if style.faces { am.shaded_edge_visible(ei) } else { am.edge_visible(ei) }) {
+            if !style.edges {
                 continue;
             }
+            let Some((ink, width)) =
+                (if style.faces { c.shaded_edges().preview_line(&mut sc, &am, ei, line) } else { am.edge_visible(ei).then_some((line, 1.3)) })
+            else {
+                continue;
+            };
             for w in e.windows(2) {
-                sc.line(w[0].to_f32(), w[1].to_f32(), line, 1.3, false);
+                sc.line(w[0].to_f32(), w[1].to_f32(), ink, width, false);
                 if style.hidden_edges {
                     sc.hidden_line(w[0].to_f32(), w[1].to_f32(), hidden_edge, 1.0);
                 }
@@ -2901,9 +2959,9 @@ fn build_scene(
                 // edges (the renderer draws no on-top line of a preview).
                 let edge = sc.color([colour[0], colour[1], colour[2], 255]);
                 for (ei, e) in m.edges.iter().enumerate() {
-                    if m.shaded_edge_visible(ei) {
+                    if let Some((ink, width)) = c.shaded_edges().preview_line(&mut sc, &m, ei, edge) {
                         for w in e.windows(2) {
-                            sc.line(w[0].to_f32(), w[1].to_f32(), edge, 1.3, false);
+                            sc.line(w[0].to_f32(), w[1].to_f32(), ink, width, false);
                         }
                     }
                 }
@@ -2930,6 +2988,7 @@ fn build_scene(
         warning: None,
         sealed: Vec::new(),
         hole_past_body: None,
+        boundary_sides: Vec::new(),
         bounds: Aabb3::EMPTY,
         applied: None,
         tapered: Vec::new(),
@@ -3237,18 +3296,9 @@ impl SurfaceIndex {
         cell.iter().filter_map(|i| self.tris.get(*i as usize)).any(|[a, b, c]| {
             #[cfg(test)]
             TRIANGLES_MEASURED.with(|n| n.set(n.get() + 1));
-            point_triangle_dist(p, *a, *b, *c) < self.tol
+            cad_geom::simplify::closest_on_triangle(p, *a, *b, *c).dist(p) < self.tol
         })
     }
-}
-
-pub fn point_triangle_dist(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> f64 {
-    let n = (b - a).cross(c - a);
-    let Some(nn) = n.normalized() else { return f64::INFINITY };
-    let h = (p - a).dot(nn);
-    let q = p - nn * h;
-    let inside = [(a, b), (b, c), (c, a)].iter().all(|(u, v)| (*v - *u).cross(q - *u).dot(n) >= -1e-12);
-    if inside { h.abs() } else { [(a, b), (b, c), (c, a)].iter().map(|(u, v)| p.dist_to_segment(*u, *v)).fold(f64::INFINITY, f64::min) }
 }
 
 /// The same computed sketch preview is drawn over both native GPU and CPU viewports.
@@ -3710,6 +3760,7 @@ mod tests {
             warning: None,
             sealed: Vec::new(),
             hole_past_body: None,
+            boundary_sides: Vec::new(),
             bounds: Aabb3::EMPTY,
             applied: None,
             tapered: Vec::new(),
@@ -4929,13 +4980,18 @@ mod tests {
             )
         };
         // (faces, edges, wireframe edges, hidden edges) for each style.
-        for (style, expected) in
-            [(0, (true, true, false, false)), (1, (true, false, false, false)), (2, (false, false, true, false)), (3, (true, true, false, true))]
-        {
+        for (style, expected) in [
+            (0, (true, true, false, false)),
+            (1, (true, false, false, false)),
+            (2, (false, false, true, false)),
+            (3, (true, true, false, true)),
+            (4, (true, true, false, false)),
+            (5, (true, true, false, false)),
+        ] {
             let posed = build_motion(&before, &after, Colors { style, ..c });
             assert_eq!(drawn(&posed), expected, "style {style}");
         }
-        for style in 0..4 {
+        for style in 0..=5 {
             assert_eq!(drawn(&build(&before, &after, Colors { style, ..c })), (true, true, false, false), "a feature's preview in style {style}");
         }
     }
@@ -4957,7 +5013,7 @@ mod tests {
     fn brute_force_on_surface(m: &Mesh, p: Vec3) -> bool {
         let bb = m.bounds();
         let tol = (bb.diagonal() * 2e-3).max(1e-4);
-        m.triangles.iter().filter_map(|t| m.tri(t)).any(|[a, b, c]| point_triangle_dist(p, a, b, c) < tol)
+        m.triangles.iter().filter_map(|t| m.tri(t)).any(|[a, b, c]| cad_geom::simplify::closest_on_triangle(p, a, b, c).dist(p) < tol)
     }
 
     /// A flat sheet of `n × n` squares, two triangles and one face each, lifted by `z`.
@@ -5034,6 +5090,21 @@ mod tests {
         assert!(b.scene.ghost.is_empty() && b.scene.xray.is_empty());
         assert_eq!(s.revision, rev);
         assert_eq!(s.undo.len(), undo);
+    }
+
+    #[test]
+    fn sharp_edges_hide_the_tangent_joins_in_a_fillet_preview() {
+        let s = plate();
+        let cmds = [("solid.fillet".to_string(), json!({"edges": [[0, 0, 10]], "radius": 3}))];
+        let p = s.preview(&cmds).unwrap();
+        let ordinary = build(&p.before, &p.after, colors()).scene;
+        let sharp = build(&p.before, &p.after, Colors { style: 4, ..colors() }).scene;
+        assert_eq!(sharp.tris, ordinary.tris, "the round is shaded as before");
+        assert!(!sharp.lines.is_empty(), "the plate's corners and the ends of the round remain");
+        assert!(sharp.lines.len() < ordinary.lines.len(), "the two tangent sides of the round disappear");
+        let faint = build(&p.before, &p.after, Colors { style: 5, ..colors() }).scene;
+        assert_eq!(faint.lines.len(), ordinary.lines.len());
+        assert_ne!(faint.lines, ordinary.lines, "the preview draws the tangent sides with the faint line");
     }
 
     /// Scale's preview hides the old body and draws no ghost of it, so a body scaled down is not

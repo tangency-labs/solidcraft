@@ -1217,6 +1217,26 @@ fn a_3d_line_placed_by_expressions_follows_the_parameters() {
 }
 
 #[test]
+fn a_3d_point_is_dimensioned_from_3d_and_2d_lines() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d":true}));
+    let flat = run(&mut s, "sketch.line", json!({"points": [[0, 0], [50, 0]]}))["curves"][0].as_str().unwrap().to_string();
+    let line = run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 40], [50, 0, 40]]}))["curves"][0].as_str().unwrap().to_string();
+    let point = run(&mut s, "sketch.point3d", json!({"point": [80, 6, 8]}))["point"].as_str().unwrap().to_string();
+    let d = run(&mut s, "sketch.dimension", json!({"entities": [point, flat], "value": 20}));
+    assert_eq!(d["type"], "distance", "{d}");
+    near(fit(&s, &point, 0), Vec3::new(80.0, 12.0, 16.0));
+    let d = run(&mut s, "sketch.dimension", json!({"entities": [line, point], "type": "distance", "driven": true}));
+    // 12 across and 24 down.
+    assert!((d["measured"].as_f64().unwrap() - 720.0_f64.sqrt()).abs() < 1e-6, "{d}");
+    // A point that starts on the line goes to the distance asked for.
+    let on = run(&mut s, "sketch.point3d", json!({"point": [5, 0, 40]}))["point"].as_str().unwrap().to_string();
+    let d = run(&mut s, "sketch.dimension", json!({"entities": [on, line], "value": 2}));
+    assert!((d["measured"].as_f64().unwrap() - 2.0).abs() < 1e-6, "{d}");
+}
+
+#[test]
 fn symmetry_holds_3d_lines_across_an_origin_plane_and_a_model_face() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 20, "width": 20, "height": 20}));
@@ -2910,9 +2930,33 @@ fn a_paste_with_its_body_and_plane_is_held_to_the_copies() {
     let (copy, shelf) = (pasted_id(&reply, "Path"), pasted_id(&reply, "Shelf"));
     near(solved_fit(&s, copy, &q, 0), Vec3::new(103.0, 4.0, 40.0));
     near(solved_fit(&s, copy, &r, 0), Vec3::new(106.0, 4.0, 35.0));
-    let planes: Vec<_> = s.doc.sketch(copy).unwrap().wire_constraints.iter().filter_map(|c| c.kind.model_plane()).map(|p| p.source.clone()).collect();
-    assert!(planes.contains(&solidcraft_sketch::LinkSource::ConstructionPlane { feature: shelf }), "{planes:?}");
-    assert!(planes.iter().all(|p| p.bodies() != ["Body1"]), "{planes:?}");
+    let state = s.model.state();
+    let planes: Vec<_> = state.sketch(copy).unwrap().sketch.wire_constraints.iter().filter_map(|c| c.kind.model_plane()).collect();
+    assert_eq!(planes.len(), 2, "{planes:?}");
+    assert!(planes.iter().any(|p| p.source == solidcraft_sketch::LinkSource::ConstructionPlane { feature: shelf }), "{planes:?}");
+    let face = planes.iter().find(|p| matches!(p.source, solidcraft_sketch::LinkSource::Face { .. })).unwrap();
+    let bodies = face.source.bodies();
+    assert!(bodies.len() == 1 && bodies[0] != "Body1" && state.body(bodies[0]).is_some(), "{face:?}");
+    assert!(face.resolved_face.is_some(), "the copied body has the face: {face:?}");
+}
+
+/// The original is deleted and its plane turned before the paste: a move along the plane as it is
+/// now is no distance from it.
+#[test]
+fn a_moved_paste_goes_by_the_plane_as_it_is_now() {
+    let mut s = Session::default();
+    let (_, _, r) = path_on_a_face_and_a_shelf(&mut s);
+    run(&mut s, "timeline.copy", json!({"features": ["Path"]}));
+    run(&mut s, "timeline.delete", json!({"feature": "Path"}));
+    let turned = json!({"feature": "Shelf", "command": "construct.plane.offset", "params": {"base": "XZ", "offset": 0}});
+    run(&mut s, "timeline.redefine", turned);
+    let reply = run(&mut s, "timeline.paste", json!({"translate": [2, 0, 7]}));
+    assert_eq!(reply["errors"], json!([]), "{reply}");
+    assert_eq!(reply["notices"], json!([]), "{reply}");
+    let copy = pasted_id(&reply, "Path");
+    let on = s.doc.sketch(copy).unwrap().wire_constraints[1].kind.clone();
+    assert!(matches!(on, solidcraft_sketch::WireConstraintKind::OnPlane { .. }), "{on:?}");
+    near(solved_fit(&s, copy, &r, 0), Vec3::new(8.0, 0.0, 12.0));
 }
 
 /// A face or plane that is gone when the copy is pasted: the paste names the constraint it leaves out.
