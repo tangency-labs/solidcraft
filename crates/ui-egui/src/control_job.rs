@@ -4232,7 +4232,10 @@ mod tests {
         };
         let state = |h: &crate::scenario::Harness| {
             let panels = h.app.session.plugin_panels();
-            panels.iter().find(|p| p.plugin == "own-undo").and_then(|p| p.data.get("/jobs/0/state").cloned())
+            let mut data = panels.iter().find(|p| p.plugin == "own-undo")?.data.clone();
+            // The window shows what a run wrote from its next frame on; no frame is drawn here.
+            data.merge_frame();
+            data.get("/jobs/0/state").cloned()
         };
         let dims = json!({"length":10,"width":10,"height":10});
         let empty = h.app.session.doc.clone();
