@@ -1492,12 +1492,13 @@ mod tests {
         h.call("ui.click", json!({"x":more.x,"y":more.y}));
         let undo = h.app.session.undo.len();
         for on in [true, false] {
-            let at = crate::scenario::handle_at(ROW).expect("palette option");
+            // Further down than the palette's visible part shows: scrolled to, as a person would.
+            let at = scroll_into_options(&mut h, ROW);
             h.call("ui.click", json!({"x":at.x,"y":at.y}));
             assert_eq!(h.app.ui.sketch_grid_on_faces, on);
             assert_eq!(h.app.session.undo.len(), undo);
         }
-        let grid = crate::scenario::handle_at("sketch_palette:toggle:grid").expect("Sketch Grid");
+        let grid = scroll_into_options(&mut h, "sketch_palette:toggle:grid");
         h.call("ui.click", json!({"x":grid.x,"y":grid.y}));
         assert!(crate::scenario::handle_at(ROW).is_none(), "no row for a grid that isn't shown");
     }
