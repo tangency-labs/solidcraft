@@ -285,7 +285,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&EXPORT_STEP_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::file::StepExportResult>)
-        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly); visible_only?: bool (default false: true writes only the bodies the view shows, leaving hidden bodies out, and a design with components keeps the components of the bodies shown, unless structure is products; refused with bodies, and when no body is visible); structure?: products (one product per placed body under one assembly, without instance_suffix: false) or component (use the sole top-level occurrence as the root, with no root bodies, translation, rotation, bodies selection or body hidden under visible_only); both omit face names, named selections and PMI; face_names?: {body: {persistent_face_name: export_name}}; persistent_face_names?: bool (default false; true: every face not in face_names is named by its persistent name, the one model.faces lists); named_selections?: bool (default false; true: use saved face-only selections as names and write a flat STEP file, refusing missing faces or conflicting names); for other named-face exports, a design with components and several bodies lists the placed bodies for flat export; stamp?: bool (default false: the header as before; true: the design's provenance stamp as extra FILE_DESCRIPTION strings, solidcraft:design-hash=<hex> and the like, for file.verify_export, and stamp in the reply); sketch_curves?: bool or [sketches by name or id] (default false: no curves; true: also the curves of every sketch the view shows, beside the given bodies only of sketches placed with them; named sketches are written shown or not; each sketch is one GEOMETRIC_CURVE_SET with its name at its place in the assembly, without construction curves and points, exact but for the curves that warnings name with their deviation; a design without bodies then exports too); instance_suffix?: bool (default true: keep :1, :2 occurrence index suffixes in STEP assembly exports; false: omit the :n suffix to preserve clean base names); check_uncertainty?: bool (default false: check for repeated uncertainty names in each AP242 context before replacing the file); ap242_edition?: 1|2|3|4 (default 1: the edition of AP242 the file declares, for a receiver that asks for Edition 2 (2020), 3 (2022) or 4 (2025); the model and PMI records are the same); dry_run?: bool (default false; true, with pmi: true: answers which PMI the file would leave out and why, writes no file and needs no path) → {path, bytes, format, ap242_edition?, warnings?, skipped?, pmi?}, or with dry_run {dry_run, format, pmi, ap242_edition?, warnings?, skipped?}: STEP, whatever the path's extension, but .stpx is refused: it names STEP as XML, which is not written"),
+        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly); visible_only?: bool (default false: true writes only the bodies the view shows, leaving hidden bodies out, and a design with components keeps the components of the bodies shown, unless structure is products; refused with bodies, and when no body is visible); structure?: products (one product per placed body under one assembly, without instance_suffix: false) or component (use the sole top-level occurrence as the root, with no root bodies, translation, rotation, bodies selection or body hidden under visible_only); both omit face names, named selections and PMI; face_names?: {body: {persistent_face_name: export_name}}; persistent_face_names?: bool (default false; true: every face not in face_names is named by its persistent name, the one model.faces lists); named_selections?: bool (default false; true: use saved face-only selections as names and write a flat STEP file, refusing missing faces or conflicting names); for other named-face exports, a design with components and several bodies lists the placed bodies for flat export; stamp?: bool (default false: the header as before; true: the design's provenance stamp as extra FILE_DESCRIPTION strings, solidcraft:design-hash=<hex> and the like, for file.verify_export, and stamp in the reply); sketch_curves?: bool or [sketches by name or id] (default false: no curves; true: also the curves of every sketch the view shows, beside the given bodies only of sketches placed with them; named sketches are written shown or not; each sketch is one GEOMETRIC_CURVE_SET with its name at its place in the assembly, without construction curves and points, exact but for the curves that warnings name with their deviation; a design without bodies then exports too); instance_suffix?: bool (default true: keep :1, :2 occurrence index suffixes in STEP assembly exports; false: omit the :n suffix to preserve clean base names); check_uncertainty?: bool (default false: check for repeated uncertainty names in each AP242 context before replacing the file); ap242_edition?: 1|2|3|4 (default 1: the edition of AP242 the file declares, for a receiver that asks for Edition 2 (2020), 3 (2022) or 4 (2025); the model and PMI records are the same); units?: mm|cm|m|in|ft (default mm, whatever the design's units: the unit the file states its lengths in; the model is the same size); dry_run?: bool (default false; true, with pmi: true: answers which PMI the file would leave out and why, writes no file and needs no path) → {path, bytes, format, ap242_edition?, units?, warnings?, skipped?, pmi?}, or with dry_run {dry_run, format, pmi, ap242_edition?, warnings?, skipped?}: STEP, whatever the path's extension, but .stpx is refused: it names STEP as XML, which is not written"),
     CommandSpec::new("file.stl_to_step", "Convert STL to STEP", crate::checked!("file.stl_to_step", stl_to_step))
         .any_part()
         .icon("export")
@@ -2002,7 +2002,7 @@ fn add_feature_check_warnings(
 /// kept for that file (#38967), and what follows the healed parts (joints, mirrored occurrences)
 /// is placed by the refresh that ends the open. A check that evaluation starts is waited for too, as
 /// [`add_import_check_warnings`] does.
-fn settle_opened_imports(opened: &mut Session, stop: &solidcraft_kernel::Stop) -> bool {
+pub(super) fn settle_opened_imports(opened: &mut Session, stop: &solidcraft_kernel::Stop) -> bool {
     loop {
         let running: Vec<_> = opened.model.running_import_checks().map(|(_, checks)| checks).collect();
         let ended = running.iter().all(|checks| {
@@ -4239,13 +4239,28 @@ fn temp_folder_save_warning(temp: &std::path::Path) -> String {
     )
 }
 
-/// A successful save can exceed the opening limit on disk or when its contents are unpacked.
-fn save_limit_warning(bytes: usize, over_expanded_limit: bool) -> Option<String> {
+/// A successful save can exceed the opening limit in force or the default one, on disk or when its
+/// contents are unpacked.
+fn save_limit_warning(
+    bytes: usize,
+    over_expanded_limit: bool,
+    default: solidcraft_io::limits::FileLimits,
+    over_default_expanded: bool,
+) -> Option<String> {
     let limit = solidcraft_io::limits::max_design_bytes();
     let reason = if bytes > limit {
         format!("Saved, but the design is {} MB, over the {} MB design file limit.", bytes >> 20, limit >> 20)
     } else if over_expanded_limit {
         "Design saved. Reopening it requires a higher file-size limit for its unpacked contents.".to_owned()
+    } else if bytes as u64 > default.design {
+        format!(
+            "Saved, but the design is {}, over the {} default design file limit. A SolidCraft at the default limit needs it raised to open this file.",
+            solidcraft_io::limits::describe(bytes as u64),
+            solidcraft_io::limits::describe(default.design)
+        )
+    } else if over_default_expanded {
+        "Saved, but its unpacked contents are over the default limits. A SolidCraft at the default limit needs them raised to open this file."
+            .to_owned()
     } else {
         return None;
     };
@@ -4459,9 +4474,17 @@ fn write_bytes(
     s.disk = disk;
     s.read_only = false;
     s.read_only_on_disk = false;
-    // Inspect the directory once. A save over the opening limit keeps its history for the next save.
+    // A save over the opening limit keeps its history for the next save.
     let reader = if format == "container" { DesignContainerReader::from_written_bytes(&bytes).ok() } else { None };
-    let limit_warning = save_limit_warning(bytes.len(), reader.as_ref().is_some_and(DesignContainerReader::exceeds_expanded_open_limit));
+    let default = solidcraft_io::limits::FileLimits::DEFAULT;
+    let over_default_expanded =
+        format == "container" && solidcraft_io::limits::effective() != default && solidcraft_io::exceeds_expanded_limits(&bytes, default);
+    let limit_warning = save_limit_warning(
+        bytes.len(),
+        reader.as_ref().is_some_and(DesignContainerReader::exceeds_expanded_open_limit),
+        default,
+        over_default_expanded,
+    );
     let cache_not_saved = missing_save_cache(s, cache, skip_reason, reader.as_ref());
     if let Some(note) = partial_save_cache_note(s, cache, reader.as_ref()) {
         notes.push(note);
@@ -5116,6 +5139,11 @@ impl Session {
         let kept_faces = self.kept_faces_to_save();
         if !kept_faces.is_empty() {
             design.to_mut().kept_faces.extend(kept_faces);
+        }
+        // Nor is which bodies behind it were hidden, once they are not built.
+        let kept_pieces = self.kept_pieces_to_save();
+        if kept_pieces != design.kept_pieces {
+            design.to_mut().kept_pieces = kept_pieces;
         }
         // A sketch edited with the timeline rolled to it: the file holds the position the edit
         // returns to, not the temporary rollback (#14010).
@@ -6988,15 +7016,20 @@ fn export_with_plugin(s: &mut Session, cmd: &str, path: &str, exporter: &crate::
 fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "file.export_step";
     let asked = crate::schema::file::step_edition(p.get("ap242_edition")).map_err(|e| bad(cmd, e))?;
-    let mut reply = export_step_edition(s, cmd, p, asked.unwrap_or_default())?;
+    let units = crate::schema::file::step_units(p.get("units")).map_err(|e| bad(cmd, e))?;
+    let form = solidcraft_io::StepForm { edition: asked.unwrap_or_default(), length_unit: units.unwrap_or_default() };
+    let mut reply = export_step_form(s, cmd, p, form)?;
     if let Some(edition) = asked {
         reply["ap242_edition"] = json!(edition.number());
+    }
+    if let Some(unit) = units {
+        reply["units"] = json!(unit.symbol());
     }
     Ok(reply)
 }
 
-/// [`export_step`], the file declaring `edition`.
-fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraft_kernel::Ap242Edition) -> Result<Value> {
+/// [`export_step`], the file written as `form` says.
+fn export_step_form(s: &mut Session, cmd: &str, p: &Value, form: solidcraft_io::StepForm) -> Result<Value> {
     let dry_run = match p.get("dry_run") {
         None | Some(Value::Null) => false,
         Some(value) => value.as_bool().ok_or_else(|| bad(cmd, "`dry_run` must be true or false"))?,
@@ -7021,7 +7054,7 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
     let stamp = crate::schema::file::step_stamp(p.get("stamp"), Format::STEP, None).map_err(|e| bad(cmd, e))?.unwrap_or(false);
     let check_uncertainty = match p.get("check_uncertainty") {
         None | Some(Value::Null | Value::Bool(false)) => None,
-        Some(Value::Bool(true)) => Some(edition),
+        Some(Value::Bool(true)) => Some(form.edition),
         Some(_) => return Err(bad(cmd, "`check_uncertainty` must be true or false")),
     };
     let delivery = StepDelivery { stamp, check_uncertainty };
@@ -7065,7 +7098,7 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
                 ));
             }
             let instance_suffix = step_instance_suffix(p, cmd, Format::STEP)?;
-            let options = StepAssemblyOptions { instance_suffix, edition };
+            let options = StepAssemblyOptions { instance_suffix, form };
             return export_step_assembly(s, cmd, path, delivery, StepAssemblyRoot::Component, options, written.curves.as_ref());
         }
         Some(v) => return Err(bad(cmd, format!("`structure` must be products or component, not {v}"))),
@@ -7099,6 +7132,7 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
                 skipped: skipped_from_warnings(&warnings),
                 warnings,
                 ap242_edition: None,
+                units: None,
                 pmi: pmi_written(s, report, gone),
                 param_warnings: Vec::new(),
             };
@@ -7114,7 +7148,7 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
             persistent,
             &name,
             &s.doc.metadata,
-            edition,
+            form,
             &now,
             &sketches,
             &s.doc.units,
@@ -7126,7 +7160,7 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
     }
     // Nothing here needs a flat file: a design with components exports as a STEP assembly.
     if !products && names.is_empty() && !persistent && !only_curves && !s.doc.occurrences.is_empty() {
-        let options = StepAssemblyOptions { instance_suffix, edition };
+        let options = StepAssemblyOptions { instance_suffix, form };
         if !bodies.is_empty() {
             return export_chosen_step(s, cmd, path, delivery, &bodies, options, written.curves.as_ref());
         }
@@ -7153,9 +7187,9 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
     let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
     let proof_notes = if only_curves { Vec::new() } else { prove_for_export(s, &bodies)? };
     let (bytes, mut warnings) = if products {
-        solidcraft_io::export_step_products_with_curves(&state, &bodies, &sets, &name, &s.doc.metadata, edition)?
+        solidcraft_io::export_step_products_with_curves(&state, &bodies, &sets, &name, &s.doc.metadata, form)?
     } else {
-        solidcraft_io::export_named_step_with_curves(&state, &bodies, &sets, &names, persistent, &name, &s.doc.metadata, edition)?
+        solidcraft_io::export_named_step_with_curves(&state, &bodies, &sets, &names, persistent, &name, &s.doc.metadata, form)?
     };
     warnings.extend(said);
     delivery.write(s, cmd, path, bytes, warnings, proof_notes)
@@ -7168,7 +7202,15 @@ fn pmi_written(s: &Session, report: solidcraft_io::PmiReport, gone: Vec<String>)
     not_written.extend(gone);
     // Notes are personal documentation (#1631), not PMI, so none is written; the reply says
     // how many were left out, so an instruction kept as a note is never dropped unseen (#34415).
-    match s.doc.notes.len() {
+    // Those that are part of the requirements (#36559) are not written yet either, and counted
+    // on their own line.
+    let required = s.doc.notes.iter().filter(|n| n.requirement).count();
+    match required {
+        0 => {}
+        1 => not_written.push("1 requirement note: requirement notes are not written to STEP".to_owned()),
+        n => not_written.push(format!("{n} requirement notes: requirement notes are not written to STEP")),
+    }
+    match s.doc.notes.len() - required {
         0 => {}
         1 => not_written.push("1 note: notes are not written to STEP".to_owned()),
         n => not_written.push(format!("{n} notes: notes are not written to STEP")),
@@ -7645,6 +7687,7 @@ fn export_sdf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
     for t in std::iter::once(&dir).chain(&subfolders).chain(targets.iter().map(|(t, _)| t)) {
         solidcraft_io::vfs::check_new(t).map_err(|e| EngineError::Other(solidcraft_io::vfs::named(t, &e)))?;
     }
+    refuse_cancelled_export()?;
     // Missing folders above the model folder are made too: checked as a new destination, as the
     // files were above, so an allowed folder's new subfolders are in scope.
     for d in std::iter::once(&dir).chain(&subfolders) {
@@ -9162,6 +9205,87 @@ Shape { geometry Box { size 2 2 2 } }",
     }
 
     #[test]
+    fn updating_a_step_link_distinguishes_a_flattened_copy_from_a_deleted_placement() {
+        use import::{MAX_COMPONENTS, OldStep, Plan};
+        use solidcraft_doc::{Document, IDENTITY, kernel::StepNode};
+        use solidcraft_kernel::{ExportBody, api::record::Vec3, box_solid, step_export_bodies, step_import};
+
+        // The current file has P0, P1 and another placement of P0 at x=100.
+        let solid = box_solid(Vec3::ZERO, Vec3::new(1., 1., 1.)).unwrap();
+        let text = step_export_bodies(&[ExportBody { name: "P".into(), body: &solid, color: None }], &Default::default()).unwrap();
+        let mut imp = step_import(&text).unwrap();
+        let root = StepNode {
+            name: "Assembly".into(),
+            occurrence: None,
+            transform: IDENTITY,
+            metadata: Default::default(),
+            bodies: Vec::new(),
+            items: Vec::new(),
+            left_out: Vec::new(),
+            children: Vec::new(),
+        };
+        let part = |index: usize, product: usize| {
+            let mut transform = IDENTITY;
+            let copy = index != product;
+            if copy {
+                transform[3][0] = 100.;
+            }
+            StepNode {
+                name: format!("P{product}"),
+                occurrence: Some(format!("P{product}:{}", if copy { 2 } else { 1 })),
+                transform,
+                bodies: vec![index],
+                items: vec![product as u64 + 1],
+                ..root.clone()
+            }
+        };
+        imp.bodies = vec![imp.bodies[0].clone(); 3];
+        imp.tree = vec![StepNode { children: vec![part(0, 0), part(1, 1), part(2, 0)], ..root.clone() }];
+        for (body, node) in imp.bodies.iter_mut().zip(&imp.tree[0].children) {
+            body.source_item = node.items[0];
+        }
+        assert_eq!(Plan::of(&imp, false).places.len(), 3);
+        assert_eq!(import::step_skip(&imp), [2]);
+        let built = [(0, "Body0".to_string()), (1, "Body1".to_string())].into_iter().collect();
+
+        // Only the saved tree needs all the products. The design has since deleted P2 onwards.
+        // Just before the limit, the copy was a real occurrence the user deleted. Just after
+        // the limit, it had its own unskipped body in the parent and must still be shown.
+        for (deleted, repeated) in [(true, false), (false, false), (true, true)] {
+            let mut children: Vec<_> = (0..MAX_COMPONENTS).map(|i| part(i, i)).collect();
+            children.push(part(MAX_COMPONENTS, 0));
+            let mut skip: Vec<_> = (2..MAX_COMPONENTS as u64).collect();
+            if deleted {
+                if repeated {
+                    // P1 already has a slot. There were only 4,999 distinct products before the last copy.
+                    children[2] = part(2, 1);
+                } else {
+                    children.swap(MAX_COMPONENTS - 1, MAX_COMPONENTS);
+                }
+                skip.push(MAX_COMPONENTS as u64);
+            }
+            let old = OldStep {
+                tree: vec![StepNode { children, ..root.clone() }],
+                names: (0..=MAX_COMPONENTS).map(|i| format!("Body{i}")).collect(),
+                skip,
+            };
+            let mut doc = Document::default();
+            let top = doc.add_component(Some("Assembly"), 0).unwrap();
+            let p = doc.add_component(Some("P0"), top).unwrap();
+            let other = doc.add_component(Some("P1"), top).unwrap();
+            doc.body_components.insert("Body0".into(), p);
+            doc.body_components.insert("Body1".into(), other);
+            let first = doc.occurrence_of(p).unwrap().id;
+            import::sync_step_structure(&mut doc, top, &old, &imp, false, &built).unwrap();
+            let copies: Vec<_> = doc.occurrences.iter().filter(|o| o.parent == top && o.component == p).collect();
+            let x: Vec<_> = copies.iter().map(|o| o.transform[3][0]).collect();
+            assert_eq!(x, if deleted { vec![0.] } else { vec![0., 100.] }, "deleted={deleted}");
+            assert_eq!(copies[0].id, first);
+            assert_eq!(doc.occurrences.iter().filter(|o| o.parent == top).count(), if deleted { 2 } else { 3 });
+        }
+    }
+
+    #[test]
     fn step_products_use_the_placed_body_beside_a_root_body() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("placed.step");
@@ -10519,6 +10643,29 @@ Shape { geometry Box { size 2 2 2 } }",
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// An SDF export cancelled while its files are made makes no model folder, with the links and
+    /// joints (as File › Export SDF Model writes it) or as one link.
+    #[test]
+    fn a_cancelled_sdf_export_leaves_no_folder() {
+        use solidcraft_doc::progress::{Progress, watch};
+        let dir = std::env::temp_dir().join(format!("solidcraft-cancelled-sdf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::default();
+        s.execute("component.create", &json!({"name": "Part", "grounded": false})).unwrap();
+        s.execute("solid.box", &json!({"length": 2, "width": 3, "height": 4})).unwrap();
+        for kinematics in [true, false] {
+            let path = dir.join("Robot").to_string_lossy().to_string();
+            let progress = std::sync::Arc::new(Progress::default());
+            progress.cancel();
+            let r = watch(progress, || s.execute("file.export", &json!({"path": path, "format": "sdf", "kinematics": kinematics})));
+            assert!(matches!(r, Err(EngineError::Cancelled(_))), "kinematics {kinematics}: {r:?}");
+            let left: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name()).collect();
+            assert!(left.is_empty(), "kinematics {kinematics}: {left:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn reopening_import_reuses_only_unchanged_untouched_results() {
         let dir = std::env::temp_dir().join(format!("solidcraft-reuse-import-{}", std::process::id()));
@@ -10796,6 +10943,71 @@ Shape { geometry Box { size 2 2 2 } }",
         for edition in [json!(0), json!(5), json!("3"), json!(3.5), json!(true)] {
             let error = flat.execute("file.export_step", &json!({"path": path, "ap242_edition": edition})).unwrap_err().to_string();
             assert!(error.contains("`ap242_edition` must be 1, 2, 3 or 4"), "{edition}: {error}");
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    /// #34015: `units` is the unit the file states its lengths in, in every kind of STEP file the
+    /// command writes, and each opens as the same model. The block is the issue's: 60 x 40 x 25 less
+    /// a hole of radius 5 through it, 60000 - 625 pi mm3. Left out, the file is in millimetres, also
+    /// when the design is in inches.
+    #[test]
+    fn step_export_writes_the_length_unit_asked_for_and_keeps_the_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("part.step");
+        let block = |s: &mut Session| {
+            s.execute("solid.box", &json!({"length": 60, "width": 40, "height": 25, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+            s.execute("solid.cylinder", &json!({"base": [30, 20, 0], "diameter": 10, "height": 25, "operation": "cut"})).unwrap();
+        };
+        let mut flat = Session::default();
+        block(&mut flat);
+        let plane = flat.execute("annotation.plane.add", &json!({"on": {"view": "front"}})).unwrap()["plane"].clone();
+        flat.execute("annotation.datum.add", &json!({"plane": plane, "controls": {"face": [40, 20, 0]}, "at": [0, -10]})).unwrap();
+        let mut placed = Session::default();
+        placed.execute("component.create", &json!({"name": "Arm"})).unwrap();
+        block(&mut placed);
+        let want = 60_000.0 - 625.0 * std::f64::consts::PI;
+        for (assembly, params) in [
+            (false, json!({})),
+            (false, json!({"persistent_face_names": true})),
+            (false, json!({"structure": "products"})),
+            (false, json!({"pmi": true, "ap242_edition": 3})),
+            (true, json!({})),
+            (true, json!({"structure": "component"})),
+            (true, json!({"bodies": ["Block"]})),
+        ] {
+            let s = if assembly { &mut placed } else { &mut flat };
+            let mut write = |units: Value| {
+                let mut p = params.clone();
+                p["path"] = json!(path);
+                if !units.is_null() {
+                    p["units"] = units.clone();
+                }
+                let reply = s.execute("file.export_step", &p).unwrap();
+                assert_eq!(reply.get("units"), Some(&units).filter(|u| !u.is_null()), "{p}: {reply}");
+                std::fs::read_to_string(&path).unwrap()
+            };
+            let default = write(Value::Null);
+            assert!(default == write(json!("mm")), "{params}: millimetres are what is written unless asked otherwise");
+            for units in ["mm", "cm", "m", "in", "ft"] {
+                let text = write(json!(units));
+                assert_eq!(text == default, units == "mm", "{params} {units}");
+                assert_eq!(text.contains("CONVERSION_BASED_UNIT('INCH'"), units == "in", "{params} {units}");
+                assert_eq!(text.contains("CONVERSION_BASED_UNIT('FOOT'"), units == "ft", "{params} {units}");
+                let read = solidcraft_kernel::step_import(&text).unwrap();
+                assert!(read.warnings.is_empty() && read.bodies.len() == 1, "{params} {units}: {:?}", read.warnings);
+                let volume = solidcraft_kernel::measure(&read.bodies[0].body).unwrap().volume;
+                assert!((volume - want).abs() < 1e-6 * want, "{params} {units}: {volume} for {want}");
+            }
+        }
+        flat.execute("document.units", &json!({"units": "in"})).unwrap();
+        flat.execute("file.export_step", &json!({"path": path})).unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("CONVERSION_BASED_UNIT('INCH'"));
+        // Any other unit is refused and leaves the file there as it was.
+        let before = std::fs::read(&path).unwrap();
+        for units in [json!("inch"), json!("IN"), json!("um"), json!(25.4), json!(true)] {
+            let error = flat.execute("file.export_step", &json!({"path": path, "units": units})).unwrap_err().to_string();
+            assert!(error.contains("`units` must be mm, cm, m, in or ft"), "{units}: {error}");
         }
         assert_eq!(std::fs::read(&path).unwrap(), before);
     }
@@ -14844,15 +15056,43 @@ Shape { geometry Box { size 2 2 2 } }",
 
     #[test]
     fn save_limit_warning_covers_disk_and_expanded_limits() {
+        use solidcraft_io::limits::FileLimits;
         let limit = solidcraft_io::limits::max_design_bytes();
-        assert!(save_limit_warning(limit, false).is_none());
-        let expanded = save_limit_warning(1024, true).unwrap();
+        let default = FileLimits::DEFAULT;
+        assert!(save_limit_warning(limit, false, default, false).is_none());
+        let expanded = save_limit_warning(1024, true, default, false).unwrap();
         assert!(
             expanded.contains("Reopening") && expanded.contains("unpacked") && expanded.contains(solidcraft_io::limits::how_to_raise()),
             "{expanded}"
         );
-        let on_disk = save_limit_warning(limit + 1, false).unwrap();
+        let on_disk = save_limit_warning(limit + 1, false, default, false).unwrap();
         assert!(on_disk.contains("File size limits") && on_disk.contains(solidcraft_io::limits::how_to_raise()), "{on_disk}");
+    }
+
+    #[test]
+    fn save_limit_warning_names_the_default_when_the_limit_is_raised() {
+        use solidcraft_io::limits::{FileLimits, MB, how_to_raise};
+        let default = FileLimits { step: MB, design: 2 * MB };
+        let on_disk = save_limit_warning(3 * MB as usize, false, default, false).unwrap();
+        assert!(
+            on_disk.contains(
+                "the design is 3 MB, over the 2 MB default design file limit. A SolidCraft at the default limit needs it raised to open this file."
+            ) && on_disk.ends_with(how_to_raise()),
+            "{on_disk}"
+        );
+        let just_over = save_limit_warning(2 * MB as usize + 1, false, default, false).unwrap();
+        assert!(just_over.contains("the design is 3 MB, over the 2 MB default design file limit"), "{just_over}");
+        let unpacked = save_limit_warning(1024, false, default, true).unwrap();
+        assert!(
+            unpacked.contains(
+                "Saved, but its unpacked contents are over the default limits. A SolidCraft at the default limit needs them raised to open this file."
+            ) && unpacked.ends_with(how_to_raise()),
+            "{unpacked}"
+        );
+        assert!(save_limit_warning(2 * MB as usize, false, default, false).is_none());
+        assert!(save_limit_warning(1024, false, default, false).is_none());
+        let over = save_limit_warning(solidcraft_io::limits::max_design_bytes() + 1, false, default, true).unwrap();
+        assert!(over.contains("over the") && over.contains("MB design file limit.") && !over.contains("default"), "{over}");
     }
 
     #[test]

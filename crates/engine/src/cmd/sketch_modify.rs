@@ -3159,7 +3159,8 @@ fn support(sk: &Sketch, ci: usize, cmd: &str) -> Result<Support> {
     }
 }
 
-/// Where two supports meet: the crossings of two lines, a line and a circle, or two circles.
+/// Where two supports meet: the crossings of two lines, a line and a circle, or two circles. A line
+/// or a circle that touches a circle to within rounding meets it at the touching point, as in Trim.
 fn support_meets(a: Support, b: Support, cmd: &str) -> Result<Vec<Vec2>> {
     let mut out = Vec::new();
     match (a, b) {
@@ -3174,36 +3175,27 @@ fn support_meets(a: Support, b: Support, cmd: &str) -> Result<Vec<Vec2>> {
             }
             out.push(p1 + d1 * ((p2 - p1).cross(d2) / den));
         }
-        (Support::Line { p, d }, Support::Circle { c, r }) | (Support::Circle { c, r }, Support::Line { p, d }) => {
-            // |p + s d - c| = r, a quadratic in s.
-            let f = p - c;
-            let (qa, qb, qc) = (d.dot(d), 2.0 * d.dot(f), f.dot(f) - r * r);
-            let disc = qb * qb - 4.0 * qa * qc;
-            if disc >= -1e-9 {
-                let root = disc.max(0.0).sqrt();
-                out.push(p + d * ((-qb - root) / (2.0 * qa)));
-                out.push(p + d * ((-qb + root) / (2.0 * qa)));
+        _ => {
+            if let (Support::Circle { c: c1, r: r1 }, Support::Circle { c: c2, r: r2 }) = (a, b)
+                && c1.dist(c2) <= TOL
+                && (r1 - r2).abs() <= TOL * 10.0
+            {
+                return Err(bad(cmd, "these arcs lie on one circle: they do not meet at a point"));
             }
-        }
-        (Support::Circle { c: c1, r: r1 }, Support::Circle { c: c2, r: r2 }) => {
-            let dv = c2 - c1;
-            let d = dv.len();
-            if d <= TOL {
-                if (r1 - r2).abs() <= TOL * 10.0 {
-                    return Err(bad(cmd, "these arcs lie on one circle: they do not meet at a point"));
+            let shape = |s: Support| match s {
+                Support::Line { p, d } => Shape::Line { a: p, b: p + d },
+                Support::Circle { c, r } => Shape::Round { c, r, start: 0.0, sweep: TAU },
+            };
+            out = intersections_within(&shape(a), &shape(b), TOL * 10.0);
+            // Curves that touch meet at one point, but rounding can leave two crossings a little
+            // apart, equally far for both curves. Where the middle of the two lies on both curves,
+            // it is the touching point.
+            if let [x, y] = out[..] {
+                let middle = (x + y) * 0.5;
+                if [a, b].into_iter().all(|s| shape(s).dist(middle) <= TOL * 10.0 || matches!(s, Support::Line { .. })) {
+                    out = vec![middle];
                 }
-                return Ok(out);
             }
-            if d > r1 + r2 + TOL * 10.0 || d < (r1 - r2).abs() - TOL * 10.0 {
-                return Ok(out);
-            }
-            let along = (r1 * r1 - r2 * r2 + d * d) / (2.0 * d);
-            let h = (r1 * r1 - along * along).max(0.0).sqrt();
-            let u = dv * (1.0 / d);
-            let m = c1 + u * along;
-            let perp = Vec2::new(-u.y, u.x);
-            out.push(m + perp * h);
-            out.push(m - perp * h);
         }
     }
     Ok(out)
@@ -3442,6 +3434,46 @@ fn refuse_group_corner(sk: &Sketch, p: &Value, cmd: &str) -> Result<()> {
         .map(|(_, c)| c.id.clone())
         .collect();
     super::sketch_group::refuse_members(sk, &curves, cmd)
+}
+
+/// A linked curve (a projection or a text) is made again from its source at every solve, so a
+/// fillet or chamfer cut into it came back whole, with the new arc or line left beside it. For a
+/// projected side given as `a` or `b`, its link is broken first, as `sketch.break_link` does, so
+/// the corner stays. Returns the curves that no longer follow their source. A text would stop
+/// being a text and a sketch axis would leave its place, so those are refused. Circles have their
+/// own refusals, and a corner given by its point never counts a linked line.
+fn break_linked_sides(sk: &mut Sketch, p: &Value, cmd: &str) -> Result<Vec<String>> {
+    let mut freed = Vec::new();
+    for key in ["a", "b"] {
+        let Some(c) = str_(p, key).and_then(|i| sk.curve_index(i)) else { continue };
+        let Some(curve) = sk.curves.get(c).filter(|c| !matches!(c.kind, CurveKind::Circle { .. })) else { continue };
+        let Some(link) = curve.link.clone() else { continue };
+        let id = curve.id.clone();
+        if sk.is_text_curve(c) {
+            return Err(bad(cmd, format!("`{id}` is text from a link: use Break Link on it first")));
+        }
+        if sk.cut_source_of(c) || sk.link(&link).is_some_and(|l| matches!(l.source, solidcraft_sketch::LinkSource::SketchAxis { .. })) {
+            let again = if cmd == "sketch.fillet" { "Fillet" } else { "Chamfer" };
+            return Err(bad(cmd, format!("`{id}` is projected from the model — use Break Link on it, then {again} again")));
+        }
+        super::sketch_project::refuse_break_link(sk, &link, cmd)?;
+        // The hidden sources of cut pieces go with the link, so they are not named.
+        let cut = sk.cut_sources();
+        let curves = sk.link_curves(&link);
+        freed.extend(curves.iter().filter(|c| !cut.get(**c).copied().unwrap_or(false)).filter_map(|c| sk.curves.get(*c).map(|c| c.id.clone())));
+        sk.break_link(&link)?;
+    }
+    Ok(freed)
+}
+
+/// What a fillet's or chamfer's reply says of the projected curves whose link it broke.
+fn freed_warning(freed: &[String]) -> Option<String> {
+    let names = freed.iter().map(|id| format!("`{id}`")).collect::<Vec<_>>().join(", ");
+    match freed.len() {
+        0 => None,
+        1 => Some(format!("{names} no longer follows the model: its link was broken so that the corner stays")),
+        _ => Some(format!("{names} no longer follow the model: their link was broken so that the corner stays")),
+    }
 }
 
 fn refuse_offset_corner(sk: &Sketch, p: &Value, cmd: &str) -> Result<()> {
@@ -4526,12 +4558,14 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
             let (arc, cons) = fillet_semicircle(sk, la, lb, far_end, cmd)?;
             let arc_id = sk.curves.get(arc).map(|c| c.id.clone()).unwrap_or_default();
             follow_corners(doc, design_sketch, &drawn, sk, std::slice::from_ref(&arc_id));
-            return Ok((vec![arc_id], cons, String::new(), kept_json(Vec::new()), Vec::new(), UsedUp::default()));
+            return Ok((vec![arc_id], cons, String::new(), kept_json(Vec::new()), Vec::new(), UsedUp::default(), Vec::new()));
         }
         // A corner symmetric to another is rounded with it (#18075).
         let corners = symmetric_corners(sk, &corners, cmd);
+        let mut freed = Vec::new();
         for q in &corners {
             refuse_group_corner(sk, q, cmd)?;
+            freed.extend(break_linked_sides(sk, q, cmd)?);
         }
         let released = release_corner_offsets(sk, doc, live_driven.as_ref(), design_sketch, &corners, cmd)?;
         let corners = cut_crossing_circles(sk, corners, cmd)?;
@@ -4565,9 +4599,10 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         // A later corner that uses up a line takes the tangency an earlier one put on it.
         cons.retain(|id| sk.constraints.iter().any(|c| c.id == *id));
         let used_up = UsedUp::of(&mut kept, &held);
-        Ok((arcs, cons, pname, kept_json(kept), released, used_up))
+        Ok((arcs, cons, pname, kept_json(kept), released, used_up, freed))
     })?;
-    let (curves, constraints, param, (virtual_corners, moved_to_virtual_corner), offset_released, used_up) = out;
+    let (curves, constraints, param, (virtual_corners, moved_to_virtual_corner), offset_released, used_up, freed) = out;
+    let warning = [used_up.warning(), freed_warning(&freed)].into_iter().flatten().collect::<Vec<_>>();
     reply(
         cmd,
         FilletResult {
@@ -4578,7 +4613,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
             virtual_corners,
             moved_to_virtual_corner,
             offset_released,
-            warning: used_up.warning(),
+            warning: (!warning.is_empty()).then(|| warning.join("; ")),
             used_up_lines: used_up.lines,
             released: used_up.released,
             sketch: info,
@@ -5270,8 +5305,9 @@ fn chamfer(s: &mut Session, p: &Value, cmd: &str, distance: f64, second: Chamfer
         // the first cut left a new corner, so it is refused. Two lines that share no end are
         // brought to where they meet first, so that corner is found by its point too.
         let mut seen = std::collections::BTreeSet::new();
+        let mut freed = Vec::new();
         for q in &corners {
-            prepare_corner(sk, q, cmd)?;
+            freed.extend(prepare_corner(sk, q, cmd)?);
             if let Ok((la, lb, c, _, _)) = corner(sk, q, cmd)
                 && !seen.insert((c, la.min(lb), la.max(lb)))
             {
@@ -5320,12 +5356,21 @@ fn chamfer(s: &mut Session, p: &Value, cmd: &str, distance: f64, second: Chamfer
             lines.push(l);
             kept.push(k);
         }
-        Ok((ids_of(sk, &lines), kept_json(kept), released))
+        Ok((ids_of(sk, &lines), kept_json(kept), released, freed))
     })?;
-    let (curves, (virtual_corners, moved_to_virtual_corner), offset_released) = out;
+    let (curves, (virtual_corners, moved_to_virtual_corner), offset_released, freed) = out;
     reply(
         cmd,
-        ChamferResult { curves, virtual_corners, moved_to_virtual_corner, offset_released, sketch: info, created: None, param_warnings: Vec::new() },
+        ChamferResult {
+            curves,
+            virtual_corners,
+            moved_to_virtual_corner,
+            offset_released,
+            warning: freed_warning(&freed),
+            sketch: info,
+            created: None,
+            param_warnings: Vec::new(),
+        },
     )
 }
 
@@ -5377,13 +5422,15 @@ fn chamfer_corner(sk: &mut Sketch, p: &Value, cmd: &str, distance: f64, second: 
 }
 
 /// The checks and joins before a chamfer cuts a corner. Running them again on a corner already
-/// prepared changes nothing.
-fn prepare_corner(sk: &mut Sketch, p: &Value, cmd: &str) -> Result<()> {
+/// prepared changes nothing. Returns the projected curves whose link was broken.
+fn prepare_corner(sk: &mut Sketch, p: &Value, cmd: &str) -> Result<Vec<String>> {
     refuse_spatial_corner(sk, p, cmd)?;
     refuse_infinite_corner(sk, p, cmd)?;
     refuse_offset_corner(sk, p, cmd)?;
+    let freed = break_linked_sides(sk, p, cmd)?;
     weld_corner(sk, p);
-    meet_lines(sk, p, cmd)
+    meet_lines(sk, p, cmd)?;
+    Ok(freed)
 }
 
 fn chamfer_equal(s: &mut Session, p: &Value) -> Result<Value> {
