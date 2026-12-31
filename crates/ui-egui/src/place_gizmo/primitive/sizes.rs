@@ -50,6 +50,9 @@ impl Range {
     /// Zero too.
     pub(crate) const FROM_ZERO: Range = Range { ends: [true; 2], ..Range::ABOVE_ZERO };
 
+    /// Either side of the sketch outline, including zero.
+    pub(crate) const SIGNED: Range = Range { low: f64::NEG_INFINITY, ..Range::FROM_ZERO };
+
     /// Longer than `low`, along the axis or, where `way` is below zero, against it.
     fn beyond(low: f64, way: f64) -> Range {
         if way < 0.0 { Range { low: f64::NEG_INFINITY, high: -low, ..Range::ABOVE_ZERO } } else { Range { low, ..Range::ABOVE_ZERO } }

@@ -1239,7 +1239,7 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
             (command.clone(), params)
         };
         let fields: &[&str] = match command.as_str() {
-            "solid.extrude" => &["distance", "distance2", "to_offset", "to_offset2"],
+            "solid.extrude" => &["distance", "distance2", "to_offset", "to_offset2", "profile_offset"],
             "solid.offset_face" => &["distance"],
             "solid.transform_face" => &["translate", "angle"],
             // Each size change can show its result while the next computes. A side

@@ -1947,6 +1947,150 @@ fn taper_angle_2_starts_from_the_first_sides_taper() {
     assert_eq!(extent(&h).taper2.as_deref(), Some("5 deg"));
 }
 
+/// A top view leaves the offset in the screen plane. Measure the drag from
+/// the actual tip: the arrow may stand on any of the four accessible sides.
+fn offset_drag(h: &mut Harness, by: f64) -> ([f64; 2], [f64; 2]) {
+    let tip = h.at(&json!({"handle":"size:profile_offset"})).unwrap();
+    let centre = h.at(&json!({"world":[5,5,0]})).unwrap();
+    let unit = h.at(&json!({"world":[6,5,0]})).unwrap();
+    let dx = tip[0] - centre[0];
+    let dy = tip[1] - centre[1];
+    let scale = by * (unit[0] - centre[0]).det_hypot(unit[1] - centre[1]) / dx.det_hypot(dy);
+    (tip, [tip[0] + dx * scale, tip[1] + dy * scale])
+}
+
+fn pull_offset(h: &mut Harness, by: f64) {
+    let (from, to) = offset_drag(h, by);
+    h.step(&json!({"drag":[from,to],"steps":12,"alt":true})).unwrap();
+    h.settle();
+}
+
+fn offset_view(h: &mut Harness) {
+    h.call("ui.prefs", json!({"look_at_anim":false}));
+    h.call("ui.view", json!({"view":"top"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h.settle();
+}
+
+fn offset_text(h: &Harness) -> &str {
+    let crate::dialogs::Kind::Extrude { profile_offset, .. } = &h.app.dialog.as_ref().unwrap().kind else { panic!("Extrude") };
+    profile_offset
+}
+
+#[test]
+fn profile_offset_pulls_through_zero_and_keeps_start_and_depth() {
+    let mut h = make(json!({"profile_offset":"1 mm","start_offset":"3 mm"}));
+    let before = extent(&h);
+    h.call("ui.resize", json!({"width":960,"height":600}));
+    offset_view(&mut h);
+    open(&mut h);
+    pull_offset(&mut h, -2.0);
+    let read = |h: &Harness| h.app.session.doc.eval(offset_text(h), solidcraft_engine::doc::expr::Kind::Length).unwrap();
+    assert!((read(&h) + 1.0).abs() < 0.01, "{}", offset_text(&h));
+    assert_eq!(dialog_distance(&h), 10.0);
+    let area = egui::Id::unique("sc_size_arrow").with("profile_offset").with("area");
+    let rect = h.ctx.memory(|m| m.area_rect(area)).expect("the exact entry box");
+    assert!(!rect.intersects(h.app.viewport.dialog_rect.unwrap()));
+    assert!(!rect.contains(crate::scenario::handle_at("size:profile_offset").unwrap()));
+    h.step(&json!({"key":"Z","cmd":true})).unwrap();
+    h.settle();
+    assert_eq!(read(&h), 1.0);
+    pull_offset(&mut h, -2.0);
+    h.step(&json!({"text":"-0.75 mm"})).unwrap();
+    h.frames_after_preview(4);
+    assert_eq!(read(&h), -0.75);
+    let commands = crate::dialogs::preview_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    let preview = h.app.session.preview(&commands).unwrap();
+    let volume = solidcraft_engine::doc::kernel::measure(&preview.after.body("Main").unwrap().body).unwrap().volume;
+    assert!((volume - 8.5 * 8.5 * 10.0).abs() < 1e-6);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    let mut wanted = before.clone();
+    wanted.profile_offset = Some("-0.75 mm".into());
+    assert_eq!(extent(&h), wanted);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(extent(&h), before);
+}
+
+#[test]
+fn profile_offset_is_available_from_blank_and_escape_reverts_just_the_pull() {
+    let mut h = make(json!({}));
+    h.app.run("timeline.delete", json!({"feature":"Depth"})).unwrap();
+    offset_view(&mut h);
+    let sketch = h.app.session.doc.find_feature("Base").unwrap().id;
+    h.app.session.selection = vec![solidcraft_engine::Sel::Profile { sketch, index: 0 }];
+    h.app.start("solid.extrude");
+    h.settle();
+    let (tip, to) = offset_drag(&mut h, 2.0);
+    let pos = |p: [f64; 2]| egui::pos2(p[0] as f32, p[1] as f32);
+    let button =
+        |at, pressed| egui::Event::PointerButton { pos: pos(at), button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.frame_with(vec![egui::Event::PointerMoved(pos(tip))]);
+    h.frame_with(vec![button(tip, true)]);
+    h.frame_with(vec![egui::Event::PointerMoved(pos(to))]);
+    h.frame();
+    assert!(!offset_text(&h).is_empty());
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.frame_with(vec![button(to, false)]);
+    h.settle();
+    assert!(offset_text(&h).is_empty());
+    pull_offset(&mut h, 1.0);
+    let cmds = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(cmds[0].0, "solid.extrude");
+    let offset = cmds[0].1["profile_offset"].as_str().unwrap();
+    assert!((h.app.session.doc.eval(offset, solidcraft_engine::doc::expr::Kind::Length).unwrap() - 1.0).abs() < 0.01);
+    h.step(&json!({"click":{"handle":"dialog:Thin Extrude"}})).unwrap();
+    h.settle();
+    assert!(crate::scenario::handle_at("size:profile_offset").is_none());
+}
+
+#[test]
+fn profile_offset_keeps_a_parameter_and_leaves_a_formula_alone() {
+    let mut h = Harness::new();
+    h.app.run("parameters.add", json!({"name":"gap","expression":"1 mm"})).unwrap();
+    let mut h = make_in(h, json!({"profile_offset":"gap"}));
+    offset_view(&mut h);
+    open(&mut h);
+    pull_offset(&mut h, -2.0);
+    let value = |h: &Harness| h.app.session.doc.eval("gap", solidcraft_engine::doc::expr::Kind::Length).unwrap();
+    assert_eq!(value(&h), 1.0);
+    let cmds = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(cmds[0].0, "parameters.change");
+    assert_eq!(cmds[1].1["params"]["profile_offset"], "gap");
+    h.step(&json!({"widget":"OK"})).unwrap();
+    h.settle();
+    assert_eq!(extent(&h).profile_offset.as_deref(), Some("gap"));
+    assert!((value(&h) + 1.0).abs() < 0.01);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(value(&h), 1.0);
+    open(&mut h);
+    let crate::dialogs::Kind::Extrude { profile_offset, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("Extrude") };
+    *profile_offset = "gap / 2".into();
+    h.settle();
+    assert!(crate::scenario::handle_at("size:profile_offset").is_none());
+    assert_eq!(offset_text(&h), "gap / 2");
+}
+
+#[test]
+fn profile_offset_collapse_is_refused_like_the_same_typed_value() {
+    let mut h = make(json!({}));
+    offset_view(&mut h);
+    open(&mut h);
+    pull_offset(&mut h, -6.0);
+    let pulled = offset_text(&h).to_owned();
+    let refuse = |h: &mut Harness| {
+        let commands = crate::dialogs::preview_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        h.app.session.preview(&commands).expect_err("profile collapsed").to_string()
+    };
+    let error = refuse(&mut h);
+    assert!(error.contains("leaves nothing of the profile"), "{error}");
+    h.step(&json!({"widget":"Cancel"})).unwrap();
+    assert_eq!(extent(&h).profile_offset, None);
+    open(&mut h);
+    let crate::dialogs::Kind::Extrude { profile_offset, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("Extrude") };
+    *profile_offset = pulled;
+    assert_eq!(refuse(&mut h), error);
+}
+
 /// Profile Offset (#36512) is typed in the Extrude window, moves every wall of the part by it, and
 /// is there again when the part is edited: kept by an OK that changes nothing else, and as drawn
 /// again once cleared. A thin wall shows no such field and is sent none, whatever was typed.

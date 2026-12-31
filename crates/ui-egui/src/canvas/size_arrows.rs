@@ -23,6 +23,7 @@ use crate::place_gizmo::primitive::sizes::{Size, sizes, text_mut};
 use crate::viewport::Proj;
 
 pub(crate) mod hole;
+pub(super) mod profile_offset;
 
 /// An arrow shorter than this on screen (logical points) points at the viewer, or nearly.
 pub(super) const SHORTEST: f32 = 10.0;
@@ -76,6 +77,7 @@ const HANDLES: &[(&str, &str)] = &[
     ("cb_diameter", "size:cb_diameter"),
     ("cb_depth", "size:cb_depth"),
     ("cs_diameter", "size:cs_diameter"),
+    ("profile_offset", "size:profile_offset"),
 ];
 
 fn handle_name(key: &str) -> &'static str {
@@ -94,7 +96,7 @@ fn arrow_id(key: &str) -> Id {
 /// A click on an arrow is the view's (`view` is its response), which picks what lies under it: only
 /// a pull is the arrow's. egui gives no click to what is under a widget that takes drags.
 pub(crate) fn pass_click(app: &SolveApp, view: &mut egui::Response) {
-    if !matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Primitive { .. } | Kind::Hole { .. })) {
+    if !matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Primitive { .. } | Kind::Hole { .. } | Kind::Extrude { thin: false, .. })) {
         return;
     }
     let Some(id) = view.ctx.drag_stopped_id() else { return };
@@ -266,7 +268,12 @@ fn pull(
     let id = arrow_id(size.key);
     let half_height = app.cam.half_height();
     let rests = d.drag_undo.rests();
-    let text = text_mut(d, size.key)?;
+    let text = if size.key == "profile_offset" {
+        let Kind::Extrude { profile_offset, .. } = &mut d.kind else { return None };
+        profile_offset
+    } else {
+        text_mut(d, size.key)?
+    };
     let before = text.clone();
     let line = ArrowLine {
         base: size.wall.base,

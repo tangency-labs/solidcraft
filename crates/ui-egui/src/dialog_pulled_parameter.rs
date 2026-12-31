@@ -12,7 +12,7 @@ use solidcraft_engine::Sel;
 use solidcraft_engine::doc::expr::{self, Kind as ValueKind};
 use solidcraft_engine::doc::{Document, ModelState, naming};
 
-use crate::dialogs::Dialog;
+use crate::dialogs::{Dialog, Kind};
 
 /// Where the dialog keeps the parameter an arrow was pulled on: the field's own text and the
 /// parameter the pull changes.
@@ -59,13 +59,25 @@ fn bare_name(text: &str) -> Option<String> {
     }
 }
 
-/// An arrow has just written a number over the dialog's main value, which was `before`: put it
+/// The size that can drive a parameter. Extrude's main field is its axial distance.
+/// A switch to Thin omits the offset, including any pending parameter change.
+fn size_text(d: &mut Dialog) -> Option<&mut String> {
+    if !matches!(d.kind, Kind::Extrude { .. }) {
+        return d.primary().map(|(_, _, text)| text);
+    }
+    match &mut d.kind {
+        Kind::Extrude { profile_offset, thin: false, .. } => Some(profile_offset),
+        _ => None,
+    }
+}
+
+/// An arrow has just written a number over the dialog's size, which was `before`: put it
 /// where it belongs when `before` names a parameter.
 pub(crate) fn pulled(doc: &Document, d: &mut Dialog, before: &str) {
     let defined = expr::definition(before).map(|(name, _)| name.to_string());
     let named = if defined.is_none() { parameter(doc, before) } else { None };
     let Some(name) = defined.or_else(|| named.clone()) else { return };
-    let Some((_, _, text)) = d.primary() else { return };
+    let Some(text) = size_text(d) else { return };
     if text == before || expr::definition(text).is_some() {
         return;
     }
@@ -81,7 +93,7 @@ fn pull_of(d: &mut Dialog) -> Option<(String, String, String)> {
     let pulled = d.extra.get(PULLED)?;
     let word = |key: &str| pulled.get(key).and_then(Value::as_str).map(str::to_owned);
     let (field, parameter) = (word("field")?, word("parameter")?);
-    let (_, _, text) = d.primary()?;
+    let text = size_text(d)?;
     let (name, value) = expr::definition(text)?;
     (name == parameter).then(|| (field, parameter, value.to_string()))
 }
@@ -91,7 +103,7 @@ fn pull_of(d: &mut Dialog) -> Option<(String, String, String)> {
 pub(crate) fn settle(d: &mut Dialog) {
     let pull = pull_of(d);
     d.extra.remove(PULLED);
-    if let (Some((field, ..)), Some((_, _, text))) = (pull, d.primary()) {
+    if let (Some((field, ..)), Some(text)) = (pull, size_text(d)) {
         *text = field;
     }
 }

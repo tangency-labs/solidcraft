@@ -359,7 +359,11 @@ moves every side of the profile by a distance before it is extruded: outward whe
 the material when negative, and the holes of the profile the other way. The sketch, the start and
 the depth stay as they are, so one sketch makes a part and the pocket it goes into: draw a Ø10 mm
 circle, extrude it as the pin, and cut with a Profile Offset of `0.2 mm` for a Ø10.4 mm hole. The
-distance is per side; for a clearance given on the diameter, type `fitGap / 2`. Corners stay sharp
+distance is per side. In the model, pull the arrow on the outline across the original sketch
+to change the sign. On a circle the arrow points along a radius. Type the exact offset in the
+box after pulling, or in Advanced. Pulling a named length changes that parameter on OK.
+For a clearance given on the diameter, type `fitGap / 2`. A formula hides the arrow so a pull
+cannot replace it. Corners stay sharp
 (a very acute one is cut off square). A hole that closes is filled, and the feature says so. An
 offset that leaves nothing of a profile is refused with the most it can shrink by, and so is one
 larger than the radius a spline of the profile bends with on the side it moves to. It is not for a
