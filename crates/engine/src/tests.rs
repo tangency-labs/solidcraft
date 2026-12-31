@@ -3640,6 +3640,7 @@ mod drafted_round_shell_saved;
 mod ellipse_rim_chamfer_saved;
 mod elliptic_shell_far_out_saved;
 mod extend_beside;
+mod extend_up_to_bodies_saved;
 mod extend_up_to_longer_saved;
 mod extended_split_thicken_saved;
 mod fillet_cone_run_out_saved;
@@ -5020,6 +5021,7 @@ fn hostile_params_never_panic() {
         "terminator",
         "text",
         "thickness",
+        "thread_symbols",
         "through",
         "through_all",
         "tip_corner",

@@ -913,7 +913,7 @@ impl PathScope {
         if self.assistant {
             "add the folder in Preferences > Assistant > Allowed folders, or with `--allow-path DIR` for a server you start yourself"
         } else {
-            "allow another folder with `--allow-path DIR`"
+            "allow another folder with `--allow-path DIR` (a server started without any `--allow-path` has no limit)"
         }
     }
 

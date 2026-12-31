@@ -69,6 +69,7 @@ fn schemas_and_the_key_check_agree() {
             "body",
             "body_name",
             "body_names",
+            "close_ends",
             "component_name",
             "convention",
             "corner",
@@ -1132,6 +1133,7 @@ fn feature_result_serializes_like_the_old_reply() {
             notice: None,
             note: None,
             picks: vec![],
+            sides: vec![],
             broken: None,
             error: None,
         };
@@ -2145,6 +2147,23 @@ fn move_contract_accepts_transforms_and_reports_unknown_keys() {
     // The schema states the tolerance's bounds, as `occurrence.move`'s does.
     let schema = input_schema_for::<MoveParams>().as_value().to_string();
     assert!(schema.contains(r#""exclusiveMinimum":0"#) && schema.contains(r#""maximum":0.001"#), "{schema}");
+}
+
+/// Copies asked for in a second direction with no `dir2` are left out, and the reply says so.
+#[test]
+fn a_second_count_without_its_direction_is_named() {
+    let pattern = |extra: serde_json::Value| {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "B"})).unwrap();
+        let mut p = json!({"bodies": ["B"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 20});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let reply = s.execute("solid.pattern.rectangular", &p).unwrap();
+        (reply["warning"].as_str().unwrap_or_default().contains("`count2` not used"), s.model.state().bodies.len())
+    };
+    assert_eq!(pattern(json!({"count2": "1 + 2", "spacing2": 20})), (true, 2));
+    assert_eq!(pattern(json!({"dir2": "y", "count2": 3, "spacing2": 20})), (true, 2));
+    assert_eq!(pattern(json!({"count2": 1, "spacing2": 20})), (false, 2));
+    assert_eq!(pattern(json!({"dir2": [0, 1, 0], "count2": 2, "spacing2": 20})), (false, 4));
 }
 
 /// Component copies, alone or with bodies split across frames, pass the strict contract and reply
