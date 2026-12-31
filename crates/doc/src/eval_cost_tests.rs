@@ -20551,6 +20551,37 @@ fn copies_of_a_round_on_one_shared_face_blended_together_give_the_one_by_one_bod
     }
 }
 
+/// #10810: rounds of rims on one shared face so near each other that a copy cannot be told to stay
+/// apart from the next are left to the one-by-one path, though one call gives each the volume the
+/// first has: an equal volume alone does not show that no copy met another.
+#[test]
+fn copies_of_a_round_on_one_shared_face_near_each_other_are_blended_one_by_one() {
+    for (spacing, expected) in [("12", (2, 0)), ("8.5", (0, 1))] {
+        let mut doc = plate_of_rounded_holes(4);
+        for id in doc.features.iter().map(|f| f.id).collect::<Vec<_>>() {
+            match &mut doc.feature_mut(id).unwrap().kind {
+                FeatureKind::Fillet { edges, radius, .. } => {
+                    *edges = vec![Position(Vec3::new(13.0, 10.0, 10.0))];
+                    *radius = "1".into();
+                }
+                FeatureKind::Pattern { pattern, .. } => {
+                    *pattern =
+                        serde_json::from_value(serde_json::json!({"type": "rectangular", "dir1": [1, 0, 0], "count1": "4", "spacing1": spacing}))
+                            .unwrap();
+                }
+                _ => {}
+            }
+        }
+        super::FILLET_COPIES_BLENDED_TOGETHER.with(|c| c.set(0));
+        super::FILLET_FIRST_COPIES_REDONE.with(|c| c.set(0));
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{spacing}: {:?}", model.results);
+        let tried = (super::FILLET_COPIES_BLENDED_TOGETHER.with(Cell::get), super::FILLET_FIRST_COPIES_REDONE.with(Cell::get));
+        assert_eq!(tried, expected, "{spacing} mm apart: copies in one call, first copies blended twice");
+    }
+}
+
 /// #34783: two copies of a round that land on one tangent chain, as on the two long sides of a
 /// slot, count as one, and the chains are blended in one call though they differ in length. Here
 /// three square pockets have the round on one side (one edge each) and a slot with rounded corners
@@ -20642,6 +20673,107 @@ fn copies_of_a_chamfer_that_meet_are_chamfered_one_by_one_without_a_search_for_a
     assert_eq!(searches, 0, "the failed try looks for no size that fits");
     assert_eq!(faces, faces_one);
     assert!((volume - volume_one).abs() <= 1e-9 * volume_one, "{volume} mm³ together, {volume_one} mm³ one by one");
+}
+
+/// A cylinder of `radius` mm, 20 mm high.
+fn cylinder_rod(doc: &mut Document, radius: f64) {
+    let rod = serde_json::json!({"type": "cylinder", "base": [0, 0, 0], "axis": [0, 0, 1], "radius": radius.to_string(), "height": "20"});
+    doc.add_feature(serde_json::from_value(rod).unwrap(), None).unwrap();
+}
+
+/// A circle of `radius` mm extruded by 20 mm.
+fn extruded_rod(doc: &mut Document, radius: f64) {
+    let circle = add_circle_sketch(doc, 0, PlaneRef::Origin { name: "XY".into() }, Vec2::ZERO, radius, "c");
+    let rod = serde_json::json!({"type": "extrude", "sketch": circle, "profiles": {"type": "all"}, "extent": {"distance": "20"}});
+    doc.add_feature(serde_json::from_value(rod).unwrap(), None).unwrap();
+}
+
+/// A `rod` of `radius` mm with 4 radial holes of `size` (radius and depth), `apart`°
+/// from one to the next and the first `start`° round from X, each countersunk by a chamfer of
+/// `distance`, its rim picked at the top and at the bottom: a pattern of one hole and its chamfer.
+/// Checks that the body is the one the copy-by-copy chamfers of an older pattern give, and answers
+/// its faces, how many copies were chamfered in one call and how many first copies were chamfered
+/// twice.
+fn copies_of_a_countersunk_radial_hole(
+    rod: fn(&mut Document, f64),
+    radius: f64,
+    [start, apart]: [f64; 2],
+    size: [f64; 2],
+    distance: f64,
+) -> (usize, usize, usize) {
+    let json = |v: serde_json::Value| -> FeatureKind { serde_json::from_value(v).unwrap() };
+    let (sin, cos) = start.to_radians().det_sin_cos();
+    let made = |together: bool| {
+        let mut doc = Document::new("rod with countersunk holes");
+        rod(&mut doc, radius);
+        let out = radius + 1.0;
+        let hole = serde_json::json!({
+            "type": "cylinder", "base": [out * cos, out * sin, 10], "axis": [-cos, -sin, 0],
+            "radius": size[0].to_string(), "height": (size[1] + 1.0).to_string(), "operation": "cut",
+        });
+        let hole = doc.add_feature(json(hole), Some("Hole")).unwrap();
+        let rim = [size[0], -size[0]].map(|z| [radius * cos, radius * sin, 10.0 + z]);
+        let sink = serde_json::json!({"type": "chamfer", "edges": rim, "distance": distance.to_string()});
+        let sink = doc.add_feature(json(sink), Some("Countersink")).unwrap();
+        let ring = serde_json::json!({
+            "type": "pattern", "features": [hole, sink],
+            "pattern": {"type": "circular", "origin": [0, 0, 0], "axis": [0, 0, 1], "count": "4", "angle": format!("{} deg", 3.0 * apart)},
+            "blend_copies_together": together,
+        });
+        doc.add_feature(json(ring), Some("Holes")).unwrap();
+        super::FILLET_COPIES_BLENDED_TOGETHER.with(|c| c.set(0));
+        super::FILLET_FIRST_COPIES_REDONE.with(|c| c.set(0));
+        let mut m = Model::new();
+        m.evaluate(&doc);
+        assert!(m.results.iter().all(|r| r.error.is_none()), "together {together}: {:?}", m.results);
+        let b = &m.state().bodies[0];
+        let tried = (super::FILLET_COPIES_BLENDED_TOGETHER.with(Cell::get), super::FILLET_FIRST_COPIES_REDONE.with(Cell::get));
+        (b.body.face_count(), kernel::measure(&b.body).unwrap().volume, tried)
+    };
+    let (faces_one, volume_one, tried_one) = made(false);
+    let (faces, volume, tried) = made(true);
+    assert_eq!(tried_one, (0, 0), "an older pattern goes one by one from the start");
+    assert_eq!(faces, faces_one, "the same faces");
+    assert!((volume - volume_one).abs() <= 1e-9 * volume_one, "{volume} mm³ together, {volume_one} mm³ one by one");
+    (faces, tried.0, tried.1)
+}
+
+/// #10810: 88 countersinks round a tube took 180 blends: chamfered in one call, then dropped and
+/// chamfered again one by one. One reason: the faces a copy adds were worked out from its picks,
+/// and two picks can name one edge. The hole at 30° has a rim of three edges and its chamfer three
+/// faces, the others have one of each: from 0° that is the second hole, from -30° the third.
+#[test]
+fn copies_of_a_countersunk_radial_hole_picked_twice_on_one_edge_are_chamfered_together() {
+    for start in [0.0, -30.0] {
+        let (faces, together, redone) = copies_of_a_countersunk_radial_hole(cylinder_rod, 10.0, [start, 30.0], [1.0, 2.0], 0.5);
+        assert_eq!(faces, 3 + 4 * 3 + 2, "the rod's faces, each hole's 3 and 2 more pieces");
+        assert_eq!((together, redone), (2, 0), "from {start}°: copies in one call, first copies chamfered twice");
+    }
+}
+
+/// #10810, the other reason: the box of a face takes in the tolerances of its edges, and that of an
+/// extruded rod's wall grew with the looser rims of the new chamfers, here by 2.2e-5 mm. That is
+/// more than the body's own tolerance, so the wall read as a face all the copies had changed.
+#[test]
+fn copies_of_a_countersunk_radial_hole_with_looser_rims_are_chamfered_together() {
+    let (faces, together, redone) = copies_of_a_countersunk_radial_hole(extruded_rod, 50.0, [30.0, 30.0], [1.0, 2.0], 0.5);
+    assert_eq!(faces, 3 + 4 * 3, "the rod's faces and each hole's 3");
+    assert_eq!((together, redone), (2, 0), "copies in one call, first copies chamfered twice");
+}
+
+/// #10810: holes so near each other that one call gives their chamfers one offset all round
+/// (#37481), which cuts off less in all than each alone: 0.33 mm³ in the extruded rod, 0.17 mm³ in
+/// the cylinder. Their faces are apart and as many as their edges ask for, so only the volume shows
+/// it: the copies are chamfered one by one. The extruded rod's wall reads as changed for its looser
+/// rims. The cylinder's does not, but there the rim at 3° has three edges and the others one, so
+/// only the edges add up, not the picks.
+#[test]
+fn copies_of_a_countersunk_radial_hole_that_come_out_smaller_together_are_chamfered_one_by_one() {
+    for (rod, start, pieces) in [(extruded_rod as fn(&mut Document, f64), 126.0, 0), (cylinder_rod, -13.0, 2)] {
+        let (faces, together, redone) = copies_of_a_countersunk_radial_hole(rod, 20.0, [start, 16.0], [1.6, 3.0], 1.0);
+        assert_eq!(faces, 3 + 4 * 3 + pieces, "from {start}°: the rod's faces, each hole's 3 and the pieces");
+        assert_eq!((together, redone), (0, 1), "from {start}°: copies in one call, first copies chamfered twice");
+    }
 }
 
 /// #27889: copies whose joint call would pass the kernel more picks than one blend call takes

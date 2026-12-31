@@ -3267,6 +3267,12 @@ impl Body {
         Some(boxes.into_iter().map(|[lo, hi]| Aabb3 { min: v3(lo), max: v3(hi) }).collect())
     }
 
+    /// The largest of the body's tolerance and those of its edges and vertices.
+    fn widest_band(&self) -> f64 {
+        let r = &*self.record;
+        r.vertices.iter().map(|v| v.tolerance).chain(r.edges.iter().map(|e| e.tolerance)).fold(r.tolerance, f64::max)
+    }
+
     /// For each face, in face order, whether its box ([`Body::face_boxes`]) lies within `tol`
     /// plus the body's largest vertex or edge band of `p`. [`Body::point_lies_on_face`] also
     /// takes a surface foot within a vertex's or an edge's band (the larger of `tol`, the
@@ -3276,9 +3282,7 @@ impl Body {
     /// mesh body, or one the kernel can't take or box.
     #[must_use]
     pub fn faces_near(&self, p: Vec3, tol: f64) -> Option<Vec<bool>> {
-        let r = &*self.record;
-        let band = r.vertices.iter().map(|v| v.tolerance).chain(r.edges.iter().map(|e| e.tolerance)).fold(r.tolerance.max(tol), f64::max);
-        let reach = tol + band;
+        let reach = tol + self.widest_band().max(tol);
         Some(self.face_boxes()?.iter().map(|b| b.distance_to(p) <= reach).collect())
     }
 
@@ -3286,14 +3290,18 @@ impl Body {
     /// (#6478): every group of faces they added or changed lies near the picks of exactly one
     /// copy (`copies`, each copy's pick points on the edges it blends), judged from both bodies'
     /// face boxes within the larger tolerance ([`cad_geom::blend_groups::blends_kept_apart`]).
+    /// A box takes in the tolerances of its face's edges. With `loose_rims` the larger tolerance
+    /// is the largest of these too: the wall round the holes is not changed where a new rim is
+    /// only less exact (#10810).
     /// Where the loose boxes of [`Body::face_boxes`] do not show the copies apart and the blend's
     /// size is given (`reach`), this body's faces that meet by them are judged again by their tight
     /// boxes, each widened by `reach`: the faces must stay well clear of each other, not merely
     /// miss. Without `reach` the loose boxes decide.
     /// `false` when either body gives no face boxes (a mesh, or one the kernel can't box).
-    pub fn blends_kept_apart_from(&self, before: &Body, copies: &[Vec<Vec3>], reach: Option<f64>) -> bool {
+    pub fn blends_kept_apart_from(&self, before: &Body, copies: &[Vec<Vec3>], reach: Option<f64>, loose_rims: bool) -> bool {
         let (Some(old), Some(new)) = (before.face_boxes(), self.face_boxes()) else { return false };
-        let tol = self.tolerance().max(before.tolerance());
+        let of = |b: &Body| if loose_rims { b.widest_band() } else { b.tolerance() };
+        let tol = of(self).max(of(before));
         let form = self.ops_body();
         cad_geom::blend_groups::blends_kept_apart(&old, &new, copies, tol, |f| {
             let reach = reach?;

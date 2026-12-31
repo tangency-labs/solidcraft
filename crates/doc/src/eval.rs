@@ -37214,8 +37214,19 @@ fn copies_apart(body: &kernel::Body, copies: &[Vec<Vec3>]) -> bool {
 /// faces the blends changed lies near the picks of exactly one copy, `copies` holding each copy's
 /// pick points. `reach` is the size of a blend whose copies may be told apart more closely than by
 /// their loose face boxes (an equal-distance chamfer's distance), `None` for any other blend.
-fn blends_kept_apart(before: &kernel::Body, after: &kernel::Body, copies: &[Vec<Vec3>], reach: Option<f64>) -> bool {
-    after.blends_kept_apart_from(before, copies, reach)
+/// `loose_rims` leaves alone a face whose box only grew with the tolerances of its edges.
+fn blends_kept_apart(before: &kernel::Body, after: &kernel::Body, copies: &[Vec<Vec3>], reach: Option<f64>, loose_rims: bool) -> bool {
+    after.blends_kept_apart_from(before, copies, reach, loose_rims)
+}
+
+/// Whether `copies` copies of a blend, `after`, together changed the volume of `before` that many
+/// times as much as the first of them, `first`, did alone: chamfers near each other on one face
+/// can be made of one offset all round in one call, and cut off less than each alone (#37481).
+fn blended_as_the_first(before: &ModelBody, first: &ModelBody, after: &ModelBody, copies: usize) -> bool {
+    let (Some(before), Some(first), Some(after)) = (before.volume(), first.volume(), after.volume()) else { return false };
+    let each = (first - before) * copies as f64;
+    // Of the blends' own volume; the body's share is what rounding leaves in the difference.
+    ((after - before) - each).abs() <= 1e-6 * each.abs() + 1e-12 * before.abs()
 }
 
 /// A pattern's copies of a fillet or chamfer blended in one call when no two copies can meet, as
@@ -37234,7 +37245,11 @@ fn blends_kept_apart(before: &kernel::Body, after: &kernel::Body, copies: &[Vec<
 /// - the other copies' edges are picked on that result, and must fall in separate groups of
 ///   [`kernel::blend_edge_groups`]: no edge of one copy shares a face or a vertex with an edge of
 ///   another, directly or through other picked edges;
-/// - the result must have the first copy's added faces once more for each other copy.
+/// - the result must have the first copy's added faces once more for each other copy;
+/// - copies on one face must have kept to themselves ([`blends_kept_apart`]);
+/// - where the picks do not add up but the edges they name do, or a face between the copies only
+///   reads as changed for its looser rims, the volume must have changed as the first copy changed
+///   it, once for each ([`blended_as_the_first`]).
 ///
 /// `Ok(false)` (nothing changed) whenever one of these does not hold or the blend of the other
 /// copies fails: the caller then blends one copy after the other, as it always did. An error of
@@ -37407,10 +37422,30 @@ fn fillet_copies_together(
             blend(&one, &pts, &rs).ok()??
         };
         // A copy adds the first's faces for each of its edges: its chain can be longer or shorter.
-        let per_copy = |edges: usize| added.checked_mul(edges).filter(|n| n.is_multiple_of(first.len())).and_then(|n| n.checked_div(first.len()));
-        let expected = rest_now.iter().try_fold(one.body.face_count(), |sum, copy| sum.checked_add(per_copy(copy.len())?));
-        (expected == Some(together.body.face_count()) && (apart || blends_kept_apart(&before.body, &together.body, &copies, reach)))
-            .then(|| one.remade(together))
+        let adds_up = |first: usize, others: &[usize]| {
+            let per_copy = |edges: usize| added.checked_mul(edges).filter(|n| n.is_multiple_of(first)).and_then(|n| n.checked_div(first));
+            let expected = others.iter().try_fold(one.body.face_count(), |sum, &edges| sum.checked_add(per_copy(edges)?));
+            expected == Some(together.body.face_count())
+        };
+        let kept_apart = |loose_rims| apart || blends_kept_apart(&before.body, &together.body, &copies, reach, loose_rims);
+        let picks: Vec<usize> = rest_now.iter().map(Vec::len).collect();
+        let by_picks = adds_up(first.len(), &picks);
+        if by_picks && kept_apart(false) {
+            return Some(one.remade(together));
+        }
+        // Two picks on one rim can name one edge, and the new rims can be so loose that the wall
+        // round the holes reads as changed (#10810). The volume then shows whether the copies came
+        // out as the first did.
+        let by_edges = || {
+            let (Some(of_first), Some((_, _, of_rest))) = (copy_edges.first(), &expanded_on_one) else { return false };
+            let edges: Vec<usize> = of_rest.iter().map(std::collections::BTreeSet::len).collect();
+            adds_up(of_first.len(), &edges)
+        };
+        if !((by_picks || by_edges()) && kept_apart(true)) {
+            return None;
+        }
+        let made = one.remade(together);
+        blended_as_the_first(&before, &one, &made, copies.len()).then_some(made)
     };
     let (Some(made), Some(slot)) = (all(), st.bodies.get_mut(ti)) else {
         // The first copy's blend is redone one by one: work done twice, counted for the tests.
