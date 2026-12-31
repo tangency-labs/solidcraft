@@ -87,7 +87,7 @@ fn nearest_in_one_pass(b: &crate::ModelBody, at: Vec3) -> Option<(f64, usize)> {
 /// fit-point spline's wall is one face per span, and a pick on any span means the whole wall; a
 /// plane, a fillet or any other analytic face is the face alone, as are faces whose seams cannot
 /// be measured.
-fn smooth_patch(body: &crate::kernel::Body, face: usize) -> Vec<usize> {
+pub(crate) fn smooth_patch(body: &crate::kernel::Body, face: usize) -> Vec<usize> {
     // The kernel's own label: no surface is read or copied to tell a spline face.
     let freeform = |f: usize| crate::kernel::face_label(body, f) == crate::kernel::FaceLabel::Spline;
     if !freeform(face) {

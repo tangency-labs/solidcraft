@@ -176,6 +176,7 @@ fn a_curve_saved_without_names_builds_by_its_point_and_gets_them_by_an_edit() {
     assert!(hi - lo > 59.0, "by its point it is on the bore's wall, as before: z from {lo} to {hi}");
     thick(&mut s, 12.0);
     run(&mut s, "sketch.edit", json!({"sketch": "S"}));
+    run(&mut s, "sketch.point", json!({"point": [1, 1]}));
     run(&mut s, "sketch.finish", json!({}));
     assert_eq!(kept(&s), [true, false]);
     thick(&mut s, 60.0);

@@ -701,7 +701,10 @@ impl Link {
     /// Keep the faces named `names` for the sides of an intersection curve, each with the point its
     /// side has now; no name leaves that side to its point. Any other link keeps none.
     pub fn keep_sides(&mut self, names: [Option<String>; 2]) {
-        let Some(sides) = self.source.sides() else { return };
+        let Some(sides) = self.source.sides() else {
+            self.side_faces = SideFaces::default();
+            return;
+        };
         let at = sides.map(|side| if let LinkSource::Face { at, .. } = side { Some(*at) } else { None });
         let ([a, b], [at_a, at_b]) = (names, at);
         let kept = |name: Option<String>, at: Option<Vec3>| name.zip(at).map(|(name, at)| SideFace { name, at });

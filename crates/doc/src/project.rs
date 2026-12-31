@@ -5229,10 +5229,18 @@ fn named_sides(
             can_be[k] = vec![(Some(index), None)];
             continue;
         }
-        let Some(target) = target.filter(|b| crate::name_lookup::refound_at_saved_point(name, *at, Some(b))) else {
+        let Some(target) = target.filter(|b| crate::name_lookup::refound_at_saved_point(name, *at, Some(*b))) else {
             return Err(name.to_string());
         };
-        can_be[k] = crate::name_lookup::faces_at_saved_point(target, *at).into_iter().map(|(index, p)| (Some(index), Some(p))).collect();
+        // Faces of one freeform surface stand for the same side: the first of them is tried.
+        let mut tried = std::collections::BTreeSet::new();
+        can_be[k].clear();
+        for (index, p) in crate::name_lookup::faces_at_saved_point(target, *at) {
+            if !tried.contains(&index) {
+                tried.extend(crate::project3d::smooth_patch(&target.body, index));
+                can_be[k].push((Some(index), Some(p)));
+            }
+        }
         missing = Some((name, missing.map_or(0.0, |(_, size)| size).max(target.body.size())));
         found.notes.push(format!(
             "the face `{name}` an intersection curve was picked on has a new name; it was found again at its saved point, with the same curve"
