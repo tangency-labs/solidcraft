@@ -1409,6 +1409,33 @@ mod tests {
         assert!(crate::validation::failing_check(&repaired2).unwrap().passed(), "check passes after vertex repair");
     }
 
+    /// A slot 1 µm wide whose edges alone carry a 2 µm tolerance: they read as coincident, and the
+    /// body's own tolerance is fine. Repair takes them to the widths they need, moving nothing.
+    #[test]
+    fn repairs_edges_looser_than_the_narrow_slot_they_bound() {
+        for (z, volume) in [([1.0, 4.0], 3999.988), ([-1.0, 6.0], 3999.98)] {
+            let plate = box_solid(Vec3::ZERO, Vec3::new(40.0, 20.0, 5.0)).unwrap();
+            let slot = box_solid(Vec3::new(-1.0, 10.0, z[0]), Vec3::new(4.0, 10.001, z[1])).unwrap();
+            let mut record = crate::boolean(&plate, &slot, crate::BoolOp::Cut).unwrap().unwrap().record().clone();
+            let at_slot: Vec<bool> = record.vertices.iter().map(|v| v.point[0] < 5.0 && (v.point[1] - 10.0).abs() < 0.1).collect();
+            for e in record.edges.iter_mut().filter(|e| e.vertices.iter().all(|&v| at_slot[v as usize])) {
+                e.tolerance = 2.0e-3;
+            }
+            for (v, _) in record.vertices.iter_mut().zip(&at_slot).filter(|(_, at)| **at) {
+                v.tolerance = 2.0e-3;
+            }
+            let bad = Body::from_record(record).unwrap();
+            let failure = crate::validation::failing_check(&bad).unwrap().into_failure().expect("a fault").to_string();
+            assert!(failure.contains("artially Coincident Edges"), "{failure}");
+
+            let (repaired, report) = repair(&bad, &RepairOptions { gap: 0.2, patch_holes: false, heal_first: true }).unwrap();
+            assert!(report.closed && report.modelling && report.check.is_none(), "{report:?}");
+            assert!(crate::validation::failing_check(&repaired).unwrap().passed(), "check passes after repair");
+            assert_eq!(repaired.face_count(), bad.face_count());
+            assert!((measure(&repaired).unwrap().volume - volume).abs() < 1e-6);
+        }
+    }
+
     #[test]
     fn partial_repair_populates_remaining_check_failures_on_report() {
         let step = crate::STEP_BLOCK_EDGE_OFF_ITS_FACE

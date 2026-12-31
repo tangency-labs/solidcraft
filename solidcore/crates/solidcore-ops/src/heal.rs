@@ -237,6 +237,11 @@ fn refusal_text(r: &Refusal) -> String {
         Refusal::NeighbourKind(_) => {
             "an edge at one of its vertices has no curve that can be re-ended".into()
         }
+        // (the bound is only sought up to the limit, and reads infinite past it)
+        Refusal::NeighbourOffFace(_, _, Some(g)) if g.is_infinite() => {
+            "an edge re-ended at the new vertex lies further off its face than half its tolerance"
+                .into()
+        }
         Refusal::NeighbourOffFace(_, _, Some(g)) => {
             format!(
                 "an edge re-ended at the new vertex lies up to {g:e} mm off its face, past half its tolerance"
