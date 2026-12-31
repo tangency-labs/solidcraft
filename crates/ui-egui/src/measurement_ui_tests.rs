@@ -367,10 +367,8 @@ fn check_plate_readout(h: &mut Harness, name: &str, local: bool) {
         return;
     }
     let body = rect_of("dialog:body:viewport").unwrap();
-    // The results scroll under the options; what shows of them is inside the panel's own viewport too.
-    let list = || rect_of("dialog:scroll:measured").unwrap().intersect(body);
     let scroll = |h: &mut Harness, delta: f32| {
-        let at = list().center();
+        let at = body.center();
         h.call("ui.scroll", json!({"x":at.x,"y":at.y,"delta":delta}));
         h.frames(28);
         h.call("ui.move", json!({"x":5,"y":5}));
@@ -385,17 +383,17 @@ fn check_plate_readout(h: &mut Harness, name: &str, local: bool) {
         ("part_z", "Part ΔZ", "-4.000 mm", "-part-z"),
     ] {
         let at = rect_of(&format!("dialog:report:{key}")).unwrap();
-        scroll(h, list().center().y - at.center().y);
+        scroll(h, body.center().y - at.center().y);
         save(h, suffix);
         // Check the text inside the actual scroll viewport at this window size.
         let visible = |text: &str| {
             h.shapes.iter().any(|s| {
                 matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == text
-                && s.clip_rect.intersect(list()).contains(t.pos + t.galley.size() * 0.5))
+                && s.clip_rect.intersect(body).contains(t.pos + t.galley.size() * 0.5))
             })
         };
         for text in [label, value] {
-            assert!(visible(text), "{name} {suffix}: {text} in {:?}", list());
+            assert!(visible(text), "{name} {suffix}: {text} in {body:?}");
         }
         assert!(!visible("-0.000 mm"));
     }
@@ -812,6 +810,7 @@ fn a_circles_label_follows_the_units() {
     measure_only(&mut h, items);
     h.call("ui.view", json!({"view":"fit"}));
     choose(&mut h, "diameter");
+    open_options(&mut h);
     h.step(&json!({"click":{"handle":"measure:dual_units"}})).unwrap();
     h.frames(3);
     let text = painted_text(&mut h);
@@ -930,9 +929,9 @@ fn every_measured_value_has_a_copy_button_and_a_tooltip_with_what_it_copies() {
     }
 }
 
-/// A list longer than the panel scrolls by itself: the options above it and Close below it stay.
+/// A list longer than the panel scrolls with everything above it, over Close, which stays.
 #[test]
-fn a_long_measurement_scrolls_under_the_options() {
+fn a_long_measurement_scrolls_with_the_whole_panel() {
     let mut h = Harness::new();
     h.app.home.open = false;
     h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
@@ -942,35 +941,49 @@ fn a_long_measurement_scrolls_under_the_options() {
     };
     h.app.session.selection = (0..20).map(|x| circle(&mut h, x)).collect();
     h.app.start("inspect.measure");
-    h.frames(4);
     // Until the panel has the height it keeps.
-    h.frames(60);
+    h.frames(64);
     let kind = |h: &Harness| match &h.app.dialog.as_ref().unwrap().kind {
         Kind::Measure { spacing, enclosed, .. } => (*spacing, *enclosed),
         _ => panic!("expected the Measure dialog"),
     };
     assert_eq!(kind(&h), (true, false), "circles selected before open in Hole spacing, which measures them");
-    let rect = |key: &str| crate::scenario::rect_of(key).unwrap_or_else(|| panic!("{key} is drawn"));
-    let (body, list) = (rect("dialog:body:viewport"), rect("dialog:scroll:measured"));
-    assert!(list.bottom() <= body.bottom() && list.height() > 100.0, "{list:?} in {body:?}");
-    let content = solidcraft_ui_registry::count_of("dialog:body:content_height").unwrap();
-    assert!(content <= f64::from(body.height()) + 0.5, "only the list scrolls: {content} in {} high", body.height());
-    let (mode, last) = (rect("measure:spacing"), "dialog:report:measure_item_19_0");
-    assert!(rect(last).top() > list.bottom(), "the last pick starts out of sight");
-    let at = list.center();
-    // The wheel scrolls smoothly, over several frames.
+    let last = "measure:copy:measure_item_19_0";
+    let body = crate::scenario::rect_of("dialog:body:viewport").unwrap();
+    assert!(crate::scenario::handle_at(last).unwrap().y > body.bottom(), "the last pick starts out of sight");
+    scroll_to(&mut h, last);
+    assert_eq!(crate::scenario::rect_of("dialog:body:viewport").unwrap(), body, "the panel keeps its place");
+    // The mode can still be left with those picks in.
     for _ in 0..20 {
-        h.call("ui.scroll", json!({"x": at.x, "y": at.y, "delta": -1000}));
+        h.call("ui.scroll", json!({"x": body.center().x, "y": body.center().y, "delta": 1000}));
         h.frames(10);
     }
-    let list = rect("dialog:scroll:measured");
-    assert!(list.contains_rect(rect(last)), "{:?} scrolled into {list:?}", rect(last));
-    assert!(list.bottom() <= rect("dialog:body:viewport").bottom(), "{list:?} stays in the panel");
-    assert_eq!(rect("measure:spacing"), mode, "the options stay where they are");
-    // The mode can still be left with those picks in.
     h.step(&json!({"click": {"handle": "measure:items"}})).unwrap();
     h.frames(3);
     assert_eq!(kind(&h), (false, false));
+}
+
+/// The settings for picking and units are folded, so that the results come right under the modes.
+#[test]
+fn the_settings_are_folded_under_options() {
+    let mut h = vertex_measurement([0., 0., 0.], [3., 4., 0.]);
+    h.frames(4);
+    let settings = ["measure:dual_units", "dialog:Snap points", "dialog:Pick through bodies with Shift"];
+    let shown = || settings.map(|handle| crate::scenario::handle_at(handle).is_some());
+    assert_eq!(shown(), [false; 3], "folded at first");
+    let top = |key: &str| crate::scenario::rect_of(key).unwrap().top();
+    let folded = top("dialog:report:distance");
+    open_options(&mut h);
+    assert_eq!(shown(), [true; 3]);
+    // Each says what it does.
+    let key = crate::tool_modifiers::ModifierCombo::SHIFT.shown_label();
+    let help = [tr!("measure.dual_units_help").to_owned(), tr!("pick_snap.filter_help").to_owned(), tr!("pick_snap.through_help", key = &key)];
+    let row = |name: &str| crate::scenario::rect_of(&format!("dialog:row:{name}")).unwrap().left_center() + egui::vec2(20.0, 0.0);
+    for (name, help) in ["Dual units", "Snap points", "Pick through bodies with Shift"].into_iter().zip(help) {
+        assert_eq!(tooltip(&mut h, row(name)), [help], "{name}");
+    }
+    assert!(top("measure:items") < top("measure:dual_units") && top("measure:dual_units") < top("dialog:report:distance"));
+    assert!(top("dialog:report:distance") > folded);
 }
 
 /// The panel has room for the name of a distance beside its value.
@@ -1143,7 +1156,12 @@ fn measure_folds_a_flat_faces_second_moments_of_area() {
     assert!(!painted_text(&mut h).iter().any(|s| s.contains("mm⁴")), "folded at first");
     h.step(&json!({"click": {"handle": HEADER}})).unwrap();
     h.frames(3);
-    let text = painted_text(&mut h);
+    let mut text = painted_text(&mut h);
+    // Below the Snap points rows the opened section is longer than the window: its end scrolls in.
+    let body = crate::scenario::rect_of("dialog:body:viewport").unwrap().center();
+    h.call("ui.scroll", json!({"x":body.x,"y":body.y,"delta":-1000}));
+    h.frames(12);
+    text.extend(painted_text(&mut h));
     for want in ["1654.10 mm⁴", "6654.10 mm⁴", "0.00 mm⁴", "Centroid X", "10.00 mm", "1.000, 0.000, 0.000"] {
         assert!(text.iter().any(|s| s == want), "{want}: {text:?}");
     }
@@ -1279,6 +1297,7 @@ fn dual_measure_toggle_updates_panel_and_viewport_and_can_be_turned_off() {
     let units = h.app.session.doc.units.clone();
     let before = result(&h).clone();
     assert!(matches!(&h.app.dialog.as_ref().unwrap().kind, Kind::Measure { dual_units: false, .. }));
+    open_options(&mut h);
     h.step(&json!({"click":{"handle":"measure:dual_units"}})).unwrap();
     h.frames(3);
     let text = painted_text(&mut h);
@@ -1332,6 +1351,7 @@ fn dual_measure_shows_a_selected_edges_length_in_both_units() {
     h.app.session.selection = vec![Sel::Edge { body: "Box".into(), index, point }];
     h.app.start("inspect.measure");
     h.call("ui.view", json!({"view":"fit"}));
+    open_options(&mut h);
     h.step(&json!({"click":{"handle":"measure:dual_units"}})).unwrap();
     h.frames(3);
     let text = painted_text(&mut h);
@@ -1740,6 +1760,14 @@ fn pick_face(h: &mut Harness, body: &str, at: [f64; 3]) {
 
 #[track_caller]
 fn press(h: &mut Harness, handle: &str) {
+    // Below the Snap points rows the last results are out of view: scroll there, as a user does.
+    let body = crate::scenario::rect_of("dialog:body:viewport").expect("the window's fields");
+    if handle.starts_with("measure:keep:")
+        && let Some(at) = crate::scenario::handle_at(handle).filter(|at| !body.contains(*at))
+    {
+        h.call("ui.scroll", json!({"x": body.center().x, "y": body.center().y, "delta": body.center().y - at.y}));
+        h.frames(30);
+    }
     if let Err(e) = h.step(&json!({"click": {"handle": handle}})) {
         panic!("{handle}: {e}");
     }
@@ -1747,14 +1775,20 @@ fn press(h: &mut Harness, handle: &str) {
     h.frames(30);
 }
 
-/// Turn the wheel over the panel's list until `handle` is in the part that shows.
+/// Unfold the panel's Options.
+fn open_options(h: &mut Harness) {
+    h.step(&json!({"click": {"handle": "dialog:section:Options"}})).unwrap();
+    h.frames(30);
+}
+
+/// Turn the wheel over the panel until `handle` is in the part that shows.
 #[track_caller]
 fn scroll_to(h: &mut Harness, handle: &str) {
-    let list = crate::scenario::rect_of("dialog:scroll:measured").unwrap();
-    h.step(&json!({"move": [list.center().x, list.center().y]})).unwrap();
-    let inside = list.shrink(24.0).y_range();
+    let body = crate::scenario::rect_of("dialog:body:viewport").unwrap();
+    h.step(&json!({"move": [body.center().x, body.center().y]})).unwrap();
+    let inside = body.shrink(24.0).y_range();
     for _ in 0..40 {
-        let y = crate::scenario::handle_at(handle).unwrap_or_else(|| panic!("{handle} is in the list")).y;
+        let y = crate::scenario::handle_at(handle).unwrap_or_else(|| panic!("{handle} is in the panel")).y;
         if inside.contains(y) {
             return;
         }
@@ -2155,4 +2189,48 @@ fn measure_area_option_gives_the_area_inside_an_opening() {
     h.step(&json!({"click":{"handle":"measure:spacing"}})).unwrap();
     h.frames(3);
     assert!(matches!(&h.app.dialog.as_ref().unwrap().kind, Kind::Measure { spacing: true, enclosed: false, .. }));
+}
+
+/// A Measure user only needs the hold key once there are points to keep.
+#[test]
+fn measure_explains_holding_snap_points_and_the_held_state() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length":30,"width":20,"height":10})).unwrap();
+    h.step(&json!({"call":"ui.view","params":{"view":"home"}})).unwrap();
+    h.app.start("inspect.measure");
+    h.frames(3);
+    open_options(&mut h);
+    let shown = |h: &Harness, text: &str| h.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains(text)));
+    let shift = crate::tool_modifiers::ModifierCombo::SHIFT.shown_label();
+    let hint = crate::tr!("pick_snap.hold", key = &shift);
+    let held = crate::tr!("pick_snap.held");
+    assert!(!shown(&h, &hint));
+    h.step(&json!({"move":{"world":[8,6,10]}})).unwrap();
+    h.frames(3);
+    assert!(shown(&h, &hint) && !shown(&h, held));
+    for _ in 0..3 {
+        h.frame_with_modifiers(Vec::new(), egui::Modifiers::SHIFT);
+    }
+    assert!(shown(&h, held) && !shown(&h, &hint));
+    crate::prefs::set(&mut h.app, &json!({"snap_points":false})).unwrap();
+    h.frames(3);
+    assert!(!shown(&h, held) && !shown(&h, &hint));
+    assert!(!shown(&h, crate::tr!("pick_snap.filter")));
+}
+
+#[test]
+fn measure_picks_a_covered_center_only_with_pick_through_enabled() {
+    for through in [false, true] {
+        let h = crate::test_support::pick_covered_plate_center("inspect.measure", through);
+        let picked = &h.app.dialog.as_ref().unwrap().inputs[0].items;
+        if through {
+            assert!(
+                matches!(picked.as_slice(), [Sel::Vertex { body, point }] if body == "Plate" && point.dist(cad_values::Vec3::new(30., 20., 10.)) < 1e-6),
+                "{picked:?}"
+            );
+        } else {
+            assert!(matches!(picked.as_slice(), [Sel::Face { body, .. }] if body == "Cap"), "{picked:?}");
+        }
+    }
 }

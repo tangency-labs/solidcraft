@@ -8,7 +8,7 @@ Every result in **Measure** that a design can keep has a **Keep** button: a pair
 
 The button is off where the design has no lasting way back to what was picked, and says why: a point, sketch geometry, a plane, an axis, a construction point, a face or edge of a mesh body, or the cut face of a section, which goes with the section. Offsets in X, Y and Z, perimeters, the area inside several edges, slot sizes, second moments of area and positions are no kept values and have no button.
 
-Under the results, and scrolling with them, **Kept** lists every kept measurement of the design with its value in the design's units, rounded as the results are. A tooltip shows the value in full, and Copy gives the same text:
+Under the results, **Kept** lists every kept measurement of the design with its value in the design's units, rounded as the results are. A tooltip shows the value in full, and Copy gives the same text:
 
 - **Updating** while it is measured. The list measures after the rebuild, beside the window's thread, and only while it is open. An old number never shows in the meantime.
 - **About** before a number that was read off the display mesh (`exact` is `false`).

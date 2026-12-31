@@ -1168,6 +1168,11 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         }
         crate::command_sketch::offer_row(app, d, host);
     }
+    crate::dialogs_assembly::joint_error_rows(app, d, host);
+    // Measure has them under its Options.
+    if !matches!(d.kind, Kind::Measure { .. }) {
+        crate::snap_wake::rows(app, d, host);
+    }
     // A loft's sections, as its picks make them, to move about or reverse (#34781).
     crate::loft_sections::rows(app, d, host);
     host.advance_focus(d);
@@ -3391,62 +3396,57 @@ impl MeasureOptions {
     }
 }
 
-/// The Measure panel under its picks: the options stay in place, over one list that scrolls, of what is
-/// measured and of what the design keeps.
+/// The Measure panel under its picks: the modes, the settings, then everything measured and what the design
+/// keeps. The settings are changed now and then, and folded so that the results have the room.
 fn measure_panel(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
-    let Kind::Measure { result, show, dual_units, part_axes, spacing, enclosed, at, .. } = &mut d.kind else { return };
-    let mut options = MeasureOptions { dual: *dual_units, part_axes: *part_axes, spacing: *spacing, enclosed: *enclosed };
-    let mode = options.mode();
-    measure_options(host, result.as_ref(), *show, &mut options);
-    (*dual_units, *part_axes, *spacing, *enclosed) = (options.dual, options.part_axes, options.spacing, options.enclosed);
-    // The same open chain gives a length or a refusal, depending on the request.
-    if mode != options.mode() {
-        *at = None;
-        host.request_repaint();
-    }
-    host.scrolled("measured", 3, |host| {
-        let Kind::Measure { result, of, show, labels, .. } = &mut d.kind else { return };
-        let (names, drawn) = (measured_names(app, of), labels.hovered_axis);
-        let kept = measure_results(app, host, result.as_ref(), (of, &names), show, options, &mut labels.hovered_axis);
-        // The view was painted before these rows: paint it again for the new hover.
-        if labels.hovered_axis != drawn {
+    if let Kind::Measure { spacing, enclosed, at, .. } = &mut d.kind {
+        let before = (*spacing, *enclosed);
+        measure_modes(host, spacing, enclosed);
+        // The same open chain gives a length or a refusal, depending on the request.
+        if before != (*spacing, *enclosed) {
+            *at = None;
             host.request_repaint();
         }
-        if let Some(params) = kept {
-            crate::kept_measurements::keep(app, d, params);
+    }
+    if host.expanded("measure_options", solidcraft_ui_text::tr_label("Options"), false) {
+        if let Kind::Measure { dual_units, .. } = &mut d.kind {
+            let dual = Field::toggle("dual_units", tr!("measure.dual_units"), dual_units);
+            render(host, [dual.with_help(tr!("measure.dual_units_help")).target("measure:dual_units")]);
         }
-        crate::kept_measurements::rows(app, d, host);
-    });
+        crate::snap_wake::rows(app, d, host);
+    }
+    let Kind::Measure { result, of, show, dual_units, part_axes, spacing, enclosed, labels, .. } = &mut d.kind else { return };
+    if result.as_ref().is_some_and(|r| crate::measurement_rows::part_offsets(r, *show).is_some()) {
+        render(host, [Field::toggle("part_axes", tr!("measure.part_axes"), part_axes).target("measure:part_axes")]);
+    }
+    let options = MeasureOptions { dual: *dual_units, part_axes: *part_axes, spacing: *spacing, enclosed: *enclosed };
+    let (names, drawn) = (measured_names(app, of), labels.hovered_axis);
+    let kept = measure_results(app, host, result.as_ref(), (of, &names), show, options, &mut labels.hovered_axis);
+    // The view was painted before these rows: paint it again for the new hover.
+    if labels.hovered_axis != drawn {
+        host.request_repaint();
+    }
+    if let Some(params) = kept {
+        crate::kept_measurements::keep(app, d, params);
+    }
+    crate::kept_measurements::rows(app, d, host);
 }
 
-/// The options of the Measure panel, for the measurement `r` with its distance `show` shown.
-fn measure_options(host: &mut impl ToolBody, r: Option<&Value>, show: Option<Shown>, options: &mut MeasureOptions) {
+/// The Measure panel's modes: one or two items, hole spacing or loop area.
+fn measure_modes(host: &mut impl ToolBody, spacing: &mut bool, enclosed: &mut bool) {
     let mode = |label, target, help| crate::tool_form::ModeOption { label, target, help };
-    let mut selected = options.mode();
-    render(
-        host,
-        [
-            Field::accessory(
-                "measure_mode",
-                crate::tool_form::Accessory::Modes {
-                    label: tr!("measure.mode"),
-                    selected: &mut selected,
-                    options: vec![
-                        mode(tr!("measure.mode_items"), "measure:items", tr!("measure.mode_items_help")),
-                        mode(tr!("measure.mode_spacing"), "measure:spacing", tr!("measure.mode_spacing_help")),
-                        mode(tr!("measure.enclosed_area"), "measure:enclosed", tr!("measure.mode_loop_help")),
-                    ],
-                },
-            ),
-            Field::toggle("dual_units", tr!("measure.dual_units"), &mut options.dual)
-                .with_help(tr!("measure.dual_units_help"))
-                .target("measure:dual_units"),
+    let mut selected = MeasureOptions { spacing: *spacing, enclosed: *enclosed, ..Default::default() }.mode();
+    let modes = crate::tool_form::Accessory::Modes {
+        label: tr!("measure.mode"),
+        selected: &mut selected,
+        options: vec![
+            mode(tr!("measure.mode_items"), "measure:items", tr!("measure.mode_items_help")),
+            mode(tr!("measure.mode_spacing"), "measure:spacing", tr!("measure.mode_spacing_help")),
+            mode(tr!("measure.enclosed_area"), "measure:enclosed", tr!("measure.mode_loop_help")),
         ],
-    );
-    if r.is_some_and(|r| crate::measurement_rows::part_offsets(r, show).is_some()) {
-        render(host, [Field::toggle("part_axes", tr!("measure.part_axes"), &mut options.part_axes).target("measure:part_axes")]);
-    }
-    (options.spacing, options.enclosed) = (selected == 1, selected == 2);
+    };
+    render(host, [Field::accessory("measure_mode", modes)]);
+    (*spacing, *enclosed) = (selected == 1, selected == 2);
 }
 
 /// What the pointer did to the rows of a group, by their index.
@@ -3617,10 +3617,9 @@ mod tests {
         assert!(matches!(&d.kind,Kind::PatternRect{count,spacing,..} if count=="17"&&spacing=="33 mm"), "{:?}", d.kind);
     }
 
-    /// The panel's options and results, with nothing picked in the window itself.
+    /// The panel's results, with nothing picked in the window itself.
     fn measure_rows(app: &SolveApp, ui: &mut egui::Ui, r: &Value, show: &mut Option<Shown>, dual: bool) {
-        let mut options = MeasureOptions { dual, ..Default::default() };
-        measure_options(ui, Some(r), *show, &mut options);
+        let options = MeasureOptions { dual, ..Default::default() };
         measure_results(app, ui, Some(r), (&[], &[]), show, options, &mut None);
     }
 

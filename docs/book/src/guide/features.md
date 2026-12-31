@@ -163,8 +163,16 @@ The Measure tool (**I**) does more, in three modes:
 - **Loop area** gives the area and perimeter inside the edges round an opening. Pick every edge of the
   loop; they must belong to one body and lie in one plane.
 
-**Dual units** adds inches to lengths, positions and areas, or millimetres in a design in inches or
-feet. Angles and directions stay as they are.
+Under **Options**, folded at first, are the settings for units and picking:
+
+- **Dual units** adds inches to lengths, positions and areas, or millimetres in a design in inches or
+  feet. Angles and directions stay as they are.
+- **Snap points** chooses which points of the edge or face under the pointer Measure offers while you
+  pick: **All**, **Centers**, **Midpoints**, or **Ends and corners**. You can still click an edge, a face
+  or a corner itself. It starts at **All** each time you open Measure.
+- **Pick through bodies with Shift** lets you pick one of those points behind another body. Hold
+  **Shift** to keep the points on show while the pointer crosses other parts. With this setting off, a
+  body in front still blocks them.
 
 Press **Keep** next to a result in Measure to keep it with the design. **Kept** below the results
 lists what the design keeps and measures it again after every change, so you need not pick the same

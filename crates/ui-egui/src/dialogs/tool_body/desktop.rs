@@ -81,26 +81,6 @@ impl ToolBody for DesktopToolBody<'_> {
         shown.inner
     }
 
-    fn scrolled(&mut self, id: &str, least_rows: usize, body: impl FnOnce(&mut Self)) {
-        let t = solidcraft_theme::Tokens::get();
-        // The form's own viewport ends where its footer starts; the room below the fields above is this
-        // part's, less the margin the form keeps there. In whole points: a fraction over and the form
-        // would scroll too.
-        let end = (self.ui.clip_rect().bottom() - t.space_12).floor();
-        let room = (end - self.ui.cursor().top()).max(crate::ui_kit::row_height() * least_rows as f32);
-        // `body` presents on this host, so the host holds the scrolled part's ui meanwhile.
-        let mut form = self.ui.new_child(egui::UiBuilder::new().id_salt((id, "form")));
-        std::mem::swap(self.ui, &mut form);
-        let shown = egui::ScrollArea::vertical().id_salt(id).max_height(room).auto_shrink([false, true]).show(&mut form, |ui| {
-            std::mem::swap(self.ui, ui);
-            body(self);
-            std::mem::swap(self.ui, ui);
-        });
-        std::mem::swap(self.ui, &mut form);
-        crate::ui_kit::fade_cut_ends(self.ui, &shown, t.dialog_body, true);
-        crate::scenario::publish_rect(&format!("dialog:scroll:{id}"), shown.inner_rect);
-    }
-
     fn hold_picks(&mut self, picks: PickSlots) -> Option<PickSlots> {
         self.picks = Some(picks);
         None

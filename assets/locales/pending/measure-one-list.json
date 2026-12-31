@@ -1,5 +1,7 @@
 {
   "en": {
+    "pick_snap.filter_help": "Which points of the edge or face under the pointer are offered to click. You can still click the edge, face or corner itself.",
+    "pick_snap.through_help": "Lets you click an offered point behind another body while you hold {key}. When this is off, a body in front blocks it.",
     "measure.quick_nothing": "Select something to measure",
     "measure.mode": "Mode",
     "measure.mode_items": "One or two",
@@ -16,6 +18,8 @@
     "measure.plane_to_centre": "Plane to center"
   },
   "de": {
+    "pick_snap.filter_help": "Welche Punkte der Kante oder Fläche unter dem Zeiger zum Anklicken angeboten werden. Die Kante, Fläche oder Ecke selbst lässt sich weiterhin anklicken.",
+    "pick_snap.through_help": "Damit lässt sich bei gehaltener {key} ein angebotener Punkt hinter einem anderen Körper anklicken. Ohne diese Einstellung verdeckt ihn ein Körper davor.",
     "measure.quick_nothing": "Etwas zum Messen auswählen",
     "measure.mode": "Modus",
     "measure.mode_items": "Eins oder zwei",
@@ -32,6 +36,8 @@
     "measure.plane_to_centre": "Ebene zum Mittelpunkt"
   },
   "ja": {
+    "pick_snap.filter_help": "ポインターの下のエッジまたは面のうち、クリックできる点としてどれを表示するかを選びます。エッジ、面、角そのものも引き続きクリックできます。",
+    "pick_snap.through_help": "{key} を押している間、別のボディの後ろにある表示中の点をクリックできます。オフのときは、手前のボディに遮られます。",
     "measure.quick_nothing": "測定する要素を選択してください",
     "measure.mode": "モード",
     "measure.mode_items": "1つか2つ",
@@ -48,6 +54,8 @@
     "measure.plane_to_centre": "平面から中心まで"
   },
   "ko": {
+    "pick_snap.filter_help": "포인터 아래의 모서리나 면에서 클릭할 수 있게 표시할 점을 고릅니다. 모서리, 면, 꼭짓점 자체도 계속 클릭할 수 있습니다.",
+    "pick_snap.through_help": "{key} 키를 누르고 있는 동안 다른 바디 뒤에 있는 표시된 점을 클릭할 수 있습니다. 꺼져 있으면 앞에 있는 바디가 막습니다.",
     "measure.quick_nothing": "측정할 항목을 선택하세요",
     "measure.mode": "모드",
     "measure.mode_items": "하나 또는 둘",
@@ -64,6 +72,8 @@
     "measure.plane_to_centre": "평면에서 중심까지"
   },
   "zh": {
+    "pick_snap.filter_help": "选择指针下的边或面上哪些点可供点击。仍可直接点击边、面或角点本身。",
+    "pick_snap.through_help": "按住 {key} 时，可点击位于其他实体后面的已显示的点。关闭时，前面的实体会挡住它。",
     "measure.quick_nothing": "选择要测量的对象",
     "measure.mode": "模式",
     "measure.mode_items": "一个或两个",
@@ -80,6 +90,8 @@
     "measure.plane_to_centre": "平面到圆心"
   },
   "vi": {
+    "pick_snap.filter_help": "Chọn những điểm nào của cạnh hoặc mặt dưới con trỏ được đưa ra để nhấp. Bạn vẫn có thể nhấp vào chính cạnh, mặt hoặc góc đó.",
+    "pick_snap.through_help": "Cho phép nhấp vào một điểm được đưa ra nằm sau khối khác khi giữ {key}. Khi tắt, khối ở phía trước sẽ chặn điểm đó.",
     "measure.quick_nothing": "Chọn đối tượng để đo",
     "measure.mode": "Chế độ",
     "measure.mode_items": "Một hoặc hai",
@@ -96,6 +108,8 @@
     "measure.plane_to_centre": "Từ mặt phẳng đến tâm"
   },
   "he": {
+    "pick_snap.filter_help": "אילו נקודות של הקצה או הפאה שמתחת לסמן מוצעות ללחיצה. עדיין אפשר ללחוץ על הקצה, הפאה או הפינה עצמם.",
+    "pick_snap.through_help": "מאפשר ללחוץ על נקודה מוצעת שמאחורי גוף אחר בזמן לחיצה ממושכת על {key}. כשהאפשרות כבויה, גוף שנמצא מלפנים חוסם אותה.",
     "measure.quick_nothing": "בחר משהו למדידה",
     "measure.mode": "מצב",
     "measure.mode_items": "אחד או שניים",
@@ -112,6 +126,8 @@
     "measure.plane_to_centre": "מהמישור למרכז"
   },
   "ar": {
+    "pick_snap.filter_help": "نقاط الحافة أو الوجه الواقع تحت المؤشر التي تُعرض للنقر. لا يزال بإمكانك النقر على الحافة أو الوجه أو الزاوية نفسها.",
+    "pick_snap.through_help": "يتيح النقر على نقطة معروضة خلف جسم آخر أثناء الضغط على {key}. عند إيقافه، يحجبها الجسم الموجود أمامها.",
     "measure.quick_nothing": "حدد شيئًا لقياسه",
     "measure.mode": "الوضع",
     "measure.mode_items": "واحد أو اثنان",
