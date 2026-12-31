@@ -1333,14 +1333,14 @@ mod tests {
         use serde_json::json;
         for choice in ["auto", "vulkan", "dx12", "metal", "gl", "dx12,vulkan"] {
             for safe in [false, true] {
-                let mut app = crate::SolveApp::new(crate::Session::default(), crate::Services::default());
+                let mut app = crate::SolveApp::new(solidcraft_engine_app::session(), crate::Services::default());
                 let stored = json!({"preferences":{"graphics_backend":"gl"}}).to_string();
                 let saved = json!({"backend":choice});
                 crate::restore_preferences(&mut app, Some(&stored), Some(&saved), safe);
                 assert_eq!(app.preferences.graphics_backend, choice);
             }
         }
-        let mut app = crate::SolveApp::new(crate::Session::default(), crate::Services::default());
+        let mut app = crate::SolveApp::new(solidcraft_engine_app::session(), crate::Services::default());
         app.preferences.graphics_backend = "vulkan".into();
         crate::restore_graphics_preferences(&mut app, None);
         assert_eq!(app.preferences.graphics_backend, "auto");
@@ -1807,7 +1807,7 @@ mod tests {
         std::fs::write(&path, pending_backend("auto").to_string()).unwrap();
         let attempt = prepare_backend_start(&path, true).unwrap().attempt.unwrap();
         let ctx = egui::Context::default();
-        let solve = solidcraft_ui_egui::SolveApp::new(solidcraft_engine::Session::default(), solidcraft_ui_egui::Services::default());
+        let solve = solidcraft_ui_egui::SolveApp::new(solidcraft_engine_app::session(), solidcraft_ui_egui::Services::default());
         let mut app = crate::App {
             prefs_writer: crate::PrefsWriter::read(solve.prefs()),
             solve,

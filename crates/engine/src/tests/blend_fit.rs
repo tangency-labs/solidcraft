@@ -3716,25 +3716,41 @@ fn distance_angle_chamfer_builds_around_a_slanted_rounded_pocket_mouth() {
 
 /// `chamfer-slanted-hole-mouth-0.69.0.sc` was saved by the 0.69.0 release: a 40 x 40 x 20 block
 /// with a radius 6 hole through it, tilted 30 degrees, and a 0.5 mm, 45 degree chamfer round the
-/// hole's oval mouth. No wall there is a plane, so the angle is measured where the wall is
-/// narrowest, wherever the oval's vertices lie (#25530), and is not held along the edge as
-/// beside flat walls (#29740): the design rebuilds as it was saved.
+/// hole's oval mouth, the distance along the top. 0.69.0 measured the angle once, where the wall is narrowest (#25530), and cut
+/// 2.30 mm^3 there. The size is held all round the mouth now (#20162): the design opens as saved and
+/// is said to have come out differently, and Undo shows it rebuilt.
+///
+/// The volume cut is integrated from the part's shape, not read from a build. Round the hole, let
+/// `n` be the direction out from its axis and `m` that direction laid flat. The wall's tangent plane
+/// leans by `k = n_z / |(n_x, n_y)|` from upright, so a chamfer whose distance 0.5 and angle of 45
+/// degrees lie in the two faces' tangent planes has its foot on the wall at the depth
+/// `0.5 / (1 + k)`, and its other foot on the top 0.5 along `m` from where that plane meets the top.
+/// Straight lines join the feet: by the divergence theorem they, the top and the wall hold
+/// 6.332401 mm^3.
 #[cfg(feature = "solidcore")]
 #[test]
-fn a_distance_angle_chamfer_on_an_oval_mouth_saved_by_0_69_0_rebuilds_as_saved() {
+fn a_distance_angle_chamfer_on_an_oval_mouth_saved_by_0_69_0_rebuilds_to_size() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-slanted-hole-mouth-0.69.0.sc");
     let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut opened, "doc.open", json!({"path": path}));
-    let saved = volume(&mut opened);
+    let saved = 29385.828448752774;
+    assert!(rel(volume(&mut opened), saved) < 1e-9, "shown as 0.69.0 saved it");
     let said = opened.settle_recheck(true).join(" ");
-    assert!(!said.contains("came out differently"), "{said}");
+    assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert!(rel(volume(&mut opened), saved) < 1e-9, "kept as 0.69.0 saved it");
+    run(&mut opened, "edit.undo", json!({}));
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    let rebuilt = volume(&mut opened);
+    let sharp = 40.0 * 40.0 * 20.0 - PI * 36.0 * 20.0 / (PI / 6.0).det_cos();
+    let want = sharp - 6.332_400_669;
+    assert!((rebuilt - want).abs() <= want * 1e-9, "{rebuilt} vs {want}");
     // The same mouth chamfered afresh, so the comparison does not rest on the saved result.
     run(&mut opened, "timeline.delete", json!({"feature": "Chamfer1"}));
     let point = [3.0, 6.0, 0.0];
     let reply = run(&mut opened, "solid.chamfer", json!({"edges": [point], "distance": 0.5, "angle": "45 deg", "body": "Block"}));
     assert!(reply["warning"].is_null(), "{reply}");
     let fresh = volume(&mut opened);
-    assert!((fresh - saved).abs() <= saved * 1e-9, "{fresh} vs {saved}");
+    assert!((fresh - want).abs() <= want * 1e-9, "{fresh} vs {want}");
 }
 
 /// A radius 10 ball cut flat at z = 6, its rim (radius 8) chamfered 8 mm at 70 degrees: the chamfer
@@ -5237,4 +5253,87 @@ fn a_round_past_both_rims_saved_by_0_75_0_with_a_ledge_is_said_and_made_again() 
     run(&mut opened, "edit.undo", json!({}));
     let rebuilt = volume(&mut opened);
     assert!((rebuilt - 4_366.191_552_673_5).abs() < 1e-4, "{rebuilt}");
+}
+
+/// #42385: rounds as deep as the edge between them, through the commands: the issue's recess, three
+/// edges at its corner at its depth, and a plate's corner with a radius per edge, the top ones the
+/// plate's thickness. An offset of one of the new round faces is stored by that face's name and still
+/// finds it when it is edited.
+///
+/// With `q = 1 - pi/4`, the recess gains `q R^2` along its upright edge of 3, and each rim loses
+/// `q R^2` along the 27 the upright round leaves of its 30. The round between them turns a quarter
+/// about the upright round's axis and takes `R^3 (3/2 - pi/2 + 1/3)` per radian. The plate loses
+/// `q 3^2` along its upright edge of 2 and `q 2^2` along the 23 and 15 left of its top edges. Per radian the
+/// round between them takes the square from 1 to 3 out and 2 down, moment `2^2 * 2`, less the quarter
+/// disc about its inner lower corner, `pi * 1 + 8/3`.
+#[cfg(feature = "solidcore")]
+#[test]
+fn rounds_as_deep_as_the_edge_at_their_corner_build_and_keep_their_names() {
+    let q = 1.0 - PI / 4.0;
+    let recess = 40.0 * 40.0 * 4.0 - 30.0 * 30.0 * 3.0 + 27.0 * q - 2.0 * 27.0 * 9.0 * q - PI / 2.0 * 27.0 * (1.5 - PI / 2.0 + 1.0 / 3.0);
+    let plate = 26.0 * 18.0 * 2.0 - 18.0 * q - (23.0 + 15.0) * 4.0 * q - PI / 2.0 * (8.0 - PI - 8.0 / 3.0);
+    let half = 0.5_f64.sqrt();
+    // the steps, the volume, a point on a rim's round, and that round's radius and length
+    let cases = [
+        (
+            vec![
+                ("solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 40, "height": 4, "body_name": "Plate"})),
+                (
+                    "solid.box",
+                    json!({
+                        "corner": [10, 10, 1], "length": 30, "width": 30, "height": 3,
+                        "operation": "cut", "targets": ["Plate"], "name": "Recess",
+                    }),
+                ),
+                ("solid.fillet", json!({"body": "Plate", "edges": [[25, 10, 4], [10, 25, 4], [10, 10, 2.5]], "radius": 3, "name": "Rounds"})),
+            ],
+            recess,
+            [25.0, 7.0 + 3.0 * half, 1.0 + 3.0 * half],
+            (3.0, 27.0),
+        ),
+        (
+            vec![
+                ("solid.box", json!({"corner": [0, 0, 0], "length": 26, "width": 18, "height": 2, "body_name": "Plate"})),
+                (
+                    "solid.fillet",
+                    json!({
+                        "body": "Plate", "edges": [[26, 18, 1], [13, 18, 2], [26, 9, 2]],
+                        "radius": 3, "edge_radii": [3, 2, 2], "tangent_chain": false, "name": "Rounds",
+                    }),
+                ),
+            ],
+            plate,
+            [11.5, 16.0 + 2.0 * half, 2.0 * half],
+            (2.0, 23.0),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (steps, want, on, (radius, length)) in cases {
+        let mut s = Session::default();
+        for (id, p) in steps {
+            run(&mut s, id, p);
+        }
+        let got = volume(&mut s);
+        if rel(got, want) > 5e-6 {
+            wrong.push(format!("R{radius}: volume {got}, not {want}"));
+        }
+        run(&mut s, "surface.offset", json!({"body": "Plate", "faces": [on], "distance": 0.5, "body_name": "Off", "name": "Offset"}));
+        let rounds = s.doc.find_feature("Rounds").unwrap().id;
+        let offset = s.doc.find_feature("Offset").unwrap();
+        let (id, names) = (offset.id, offset.face_names.clone());
+        if names.len() != 1 || !names[0].starts_with(&format!("F{rounds}:blend(")) {
+            wrong.push(format!("R{radius}: the pick is stored as {names:?}"));
+        }
+        // a quarter of a cylinder's side, `out` further out than the round
+        for out in [0.75, 1.0] {
+            run(&mut s, "timeline.edit", json!({"feature": id, "set": {"distance": format!("{out} mm")}}));
+            let failed: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
+            let sheet = s.world_state().unwrap().body("Off").map(|b| solidcraft_kernel::measure(&b.body).unwrap().area);
+            let side = PI / 2.0 * (radius + out) * length;
+            if !failed.is_empty() || sheet.is_none_or(|a| rel(a, side) > 1e-5) {
+                wrong.push(format!("R{radius}, offset {out}: area {sheet:?}, not {side}; {failed:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
