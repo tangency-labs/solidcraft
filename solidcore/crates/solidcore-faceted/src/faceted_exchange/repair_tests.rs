@@ -1082,6 +1082,28 @@ fn a_surface_folded_back_on_itself_in_its_plane_is_laid_flat_and_keeps_its_shape
     }
 }
 
+#[test]
+fn the_facets_of_a_fold_laid_flat_are_held_to_the_work_limit() {
+    // The cube of the test above, its folded top laid again within the limit and one unit past it.
+    let (mut points, mut triangles) = cuboid([0.0; 3], [10.0; 3]);
+    points.push([15.0, 5.0, 10.0]);
+    triangles.retain(|t| *t != [4, 5, 6] && *t != [4, 6, 7]);
+    triangles.extend([[4, 5, 8], [5, 6, 8], [6, 7, 8], [7, 4, 8]]);
+    let laid = |spent: u64| {
+        let (mut tris, mut splits, mut work) = (triangles.clone(), Vec::new(), spent);
+        let folds = unfold(&points, &mut tris, &mut 0, &mut splits, &mut work, &|| {
+            Ok(())
+        });
+        (folds, splits.len() as u64, work)
+    };
+    let (folds, recorded, work) = laid(0);
+    assert_eq!(folds, Ok(1));
+    assert!(recorded > 0 && work >= recorded, "{recorded} pairs, {work}");
+    assert_eq!(laid(MOST_FILL_WORK - work).0, Ok(1));
+    let (past, recorded, _) = laid(MOST_FILL_WORK - work + 1);
+    assert_eq!((past, recorded), (Err(RepairError::Limit), 0));
+}
+
 /// A box (0 to 30 mm) and a smaller box inside it (5 to 25 mm), both looking out: two solids,
 /// one in the other. The inner box's top is a fan about a corner pushed out past its right
 /// edge, so the fan's facet on that edge looks down, under the others (a fold), and
@@ -1235,9 +1257,11 @@ fn a_needle_whose_collapse_would_double_a_facet_stays() {
             &mut tris,
             &mut reach,
             &mut dropped,
-            &mut Vec::new()
+            &mut Vec::new(),
+            &mut 0,
+            &|| Ok(())
         ),
-        0
+        Ok(0)
     );
     assert_eq!(tris, triangles);
     let whole = volume(&points, &triangles);
@@ -1396,8 +1420,16 @@ fn a_collapse_that_would_take_a_corner_past_the_limit_is_not_made() {
     let mut tris = triangles.clone();
     let mut moves = Vec::new();
     assert_eq!(
-        remove_slivers(&points, &mut tris, &mut reach, &mut dropped, &mut moves),
-        0
+        remove_slivers(
+            &points,
+            &mut tris,
+            &mut reach,
+            &mut dropped,
+            &mut moves,
+            &mut 0,
+            &|| Ok(())
+        ),
+        Ok(0)
     );
     assert_eq!(tris, triangles);
     assert!(
@@ -1408,8 +1440,16 @@ fn a_collapse_that_would_take_a_corner_past_the_limit_is_not_made() {
     // moved are recorded for step 7 (see the next test).
     let mut reach = vec![0.0; points.len()];
     assert_eq!(
-        remove_slivers(&points, &mut tris, &mut reach, &mut dropped, &mut moves),
-        1
+        remove_slivers(
+            &points,
+            &mut tris,
+            &mut reach,
+            &mut dropped,
+            &mut moves,
+            &mut 0,
+            &|| Ok(())
+        ),
+        Ok(1)
     );
     assert!((reach[4] - 0.005).abs() < 1e-12, "{}", reach[4]);
     assert!(!moves.is_empty());
@@ -1426,8 +1466,16 @@ fn a_collapse_records_each_facet_it_moves() {
     let (mut reach, mut dropped) = (vec![0.0; points.len()], 0);
     let mut splits = Vec::new();
     assert_eq!(
-        remove_slivers(&points, &mut tris, &mut reach, &mut dropped, &mut splits),
-        1
+        remove_slivers(
+            &points,
+            &mut tris,
+            &mut reach,
+            &mut dropped,
+            &mut splits,
+            &mut 0,
+            &|| Ok(())
+        ),
+        Ok(1)
     );
     let moved: Vec<(Tri, Tri)> = triangles
         .iter()
@@ -2338,7 +2386,7 @@ fn a_separate_held_needle_given_inside_out_is_turned_out() {
         t.swap(1, 2);
     }
     assert!(matches!(
-        attempt(&points, &triangles, NEVER),
+        attempt(&points, &triangles, 0, NEVER),
         Ok(Attempt::Lost(_))
     ));
     let r = repaired(&points, &triangles);
@@ -5101,7 +5149,10 @@ fn two_caps_in_one_round_never_share_a_diagonal() {
         &mut reach,
         &mut dropped,
         &mut Vec::new(),
-    );
+        &mut 0,
+        &|| Ok(()),
+    )
+    .unwrap();
     assert!(edge_uses(&tris).values().all(|n| *n <= 2), "{tris:?}");
 }
 
@@ -5137,6 +5188,207 @@ fn one_long_scan_for_corners_on_an_edge_is_held_to_cancel_and_the_limit() {
         Err(RepairError::Limit)
     );
     assert_eq!(work, MOST_FILL_WORK + 1);
+}
+
+/// `long` facets whose open edges lie over one line, each a little longer than the one before,
+/// and a strip of `strip` facets on the other side with its corners on that line.
+fn long_edges_over_a_strip(long: u32, strip: u32) -> (Vec<V3>, Vec<Tri>) {
+    let (mut points, mut triangles) = (Vec::new(), Vec::new());
+    for i in 0..=strip {
+        points.push([100.0 * f64::from(i) / f64::from(strip), 0.0, 0.0]);
+    }
+    for i in 0..strip {
+        let apex = u32::try_from(points.len()).unwrap();
+        points.push([100.0 * (f64::from(i) + 0.5) / f64::from(strip), 3.0, 0.0]);
+        triangles.push([i + 1, i, apex]);
+    }
+    for i in 0..long {
+        let (first, by) = (u32::try_from(points.len()).unwrap(), f64::from(i));
+        let past = 0.005 * (by + 1.0);
+        points.extend([[-past, 0.0, 0.0], [100.0 + past, 0.0, 0.0]]);
+        points.push([50.0, -10.0 - 0.01 * by, 5.0 + 0.02 * by]);
+        triangles.push([first, first + 1, first + 2]);
+    }
+    (points, triangles)
+}
+
+#[test]
+fn the_facets_made_by_splitting_edges_are_held_to_a_limit() {
+    // 300 long facets over a strip of 9,000: 9,300 facets, which splitting would make about 2.8
+    // million, past the 2 million the work limit pays for (each long edge has the strip's 9,001 corners on it, and the longer edges the
+    // ends of the shorter ones). The tests alone, about 24
+    // million, are far below the limit.
+    let (points, given) = long_edges_over_a_strip(300, 9_000);
+    let (mut triangles, mut work, mut pieces) = (given.clone(), 0, Vec::new());
+    assert_eq!(
+        split_at_corners(&points, &mut triangles, &mut work, &mut pieces, &|| Ok(())),
+        Err(RepairError::Limit)
+    );
+    assert!(
+        work > MOST_FILL_WORK && pieces.len() < 2_000_000,
+        "{}",
+        pieces.len()
+    );
+    assert_eq!(
+        repair(&points, &given, NEVER).unwrap_err(),
+        RepairError::Limit
+    );
+    // One long facet over the same strip is an ordinary seam: split at all the corners on it.
+    let (points, mut triangles) = long_edges_over_a_strip(1, 9_000);
+    let mut pieces = Vec::new();
+    assert_eq!(
+        split_at_corners(&points, &mut triangles, &mut 0, &mut pieces, &|| Ok(())),
+        Ok(1)
+    );
+    // The strip's 9,001 corners cut the long edge into 9,002.
+    assert_eq!((pieces.len(), triangles.len()), (9_002, 18_002));
+}
+
+#[test]
+fn a_test_made_in_a_round_that_splits_counts_once() {
+    // 20 long facets over a strip of 9,000: every round tests many times POLL_CHECKS corners.
+    let (points, mut triangles) = long_edges_over_a_strip(20, 9_000);
+    let asked = std::cell::Cell::new(0u64);
+    let ask = || {
+        asked.set(asked.get() + 1);
+        Ok(())
+    };
+    let (mut work, mut pieces) = (0, Vec::new());
+    let split = split_at_corners(&points, &mut triangles, &mut work, &mut pieces, &ask).unwrap();
+    assert!(split >= 20, "{split}");
+    // Cancel is asked for once every POLL_CHECKS tests of a round, so the questions tell the
+    // tests to within one POLL_CHECKS a round. What is left of the work is the facets made.
+    let tests = work - pieces.len() as u64 * SPLIT_PIECE_WORK;
+    let rounds = MOST_SPLIT_ROUNDS as u64;
+    assert!(asked.get() > 4 * rounds, "{}", asked.get());
+    assert!(
+        (asked.get() * POLL_CHECKS..(asked.get() + rounds) * POLL_CHECKS).contains(&tests),
+        "{tests} tests counted, {} questions",
+        asked.get()
+    );
+}
+
+#[test]
+fn slivers_and_folds_are_held_to_cancel() {
+    // Two thin tetrahedra apart, each with two needles over its 0.05 µm edge: a stop at the
+    // second question ends the step there.
+    let (mut points, mut tris) = (Vec::new(), Vec::new());
+    for (x, first) in [(0.0, 0), (10.0, 4)] {
+        points.extend([[x, 0.0, 0.0], [x + 0.000_05, 0.0, 0.0]]);
+        points.extend([[x, 5.0, 0.0], [x, 2.5, 3.0]]);
+        for t in [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]] {
+            tris.push(t.map(|c: u32| first + c));
+        }
+    }
+    let asked = std::cell::Cell::new(0);
+    let second = || {
+        asked.set(asked.get() + 1);
+        if asked.get() == 2 {
+            Err(RepairError::Cancelled)
+        } else {
+            Ok(())
+        }
+    };
+    let mut reach = vec![0.0; points.len()];
+    assert_eq!(
+        remove_slivers(
+            &points,
+            &mut tris,
+            &mut reach,
+            &mut 0,
+            &mut Vec::new(),
+            &mut 0,
+            &second
+        ),
+        Err(RepairError::Cancelled)
+    );
+    assert_eq!(asked.get(), 2);
+    // Two facets in one plane, on one side of the edge they share: a fold.
+    let points = [
+        [0.0, 0.0, 0.0],
+        [4.0, 0.0, 0.0],
+        [1.0, 3.0, 0.0],
+        [3.0, 2.0, 0.0],
+    ];
+    let mut tris = vec![[0, 1, 2], [1, 0, 3]];
+    let stopped = || Err(RepairError::Cancelled);
+    assert_eq!(
+        unfold(
+            &points,
+            &mut tris,
+            &mut 0,
+            &mut Vec::new(),
+            &mut 0,
+            &stopped
+        ),
+        Err(RepairError::Cancelled)
+    );
+}
+
+#[test]
+fn asking_whether_a_repair_closes_a_mesh_takes_a_thirtieth_of_its_work() {
+    // A box without its top: closed by the repair, and said to be.
+    let (points, mut triangles) = cuboid([0.0; 3], [10.0; 3]);
+    triangles.drain(2..4);
+    assert_eq!(closes(&points, &triangles, NEVER), Ok(Some(true)));
+    // A lone facet stays open.
+    assert_eq!(closes(&points, &triangles[..1], NEVER), Ok(Some(false)));
+    // Beside 100 long facets over a strip of 1,000 (about 100,000 facets made, within the
+    // repair's limit and past a thirtieth of it), that is not enough to tell.
+    let (mut points, mut triangles) = long_edges_over_a_strip(100, 1_000);
+    assert!(repair(&points, &triangles, NEVER).is_ok());
+    assert_eq!(closes(&points, &triangles, NEVER), Ok(None));
+    points.clear();
+    triangles.clear();
+    assert_eq!(
+        closes(&points, &triangles, NEVER),
+        Err(RepairError::Invalid)
+    );
+    let (points, triangles) = cuboid([0.0; 3], [10.0; 3]);
+    assert_eq!(
+        closes(&points, &triangles, &|| true),
+        Err(RepairError::Cancelled)
+    );
+}
+
+#[test]
+fn the_rounds_that_hold_out_pieces_are_held_to_a_limit() {
+    // Thin closed pieces in a row. The short edge of each, 0.9 µm, is kept by the weld only
+    // while the piece before is there to take its first corner, so each round holds out one
+    // piece: 40 pieces of four facets, 40 rounds and one with none left.
+    let (mut points, mut triangles) = (Vec::new(), Vec::new());
+    let mut a: V3 = [0.0; 3];
+    for k in 0..40u32 {
+        let b = [a[0] + 0.0009, a[1], 0.0];
+        let c = [a[0] + 0.05, if k % 2 == 0 { 5.0 } else { 0.0 }, 0.0];
+        let first = u32::try_from(points.len()).unwrap();
+        points.extend([a, b, c, [a[0] + 0.02, 2.5, 3.0]]);
+        for t in [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]] {
+            triangles.push(t.map(|c: u32| first + c));
+        }
+        a = [c[0] + 0.0009, c[1], 0.0];
+    }
+    // With the limit as it is they are all kept as given.
+    let whole = repair(&points, &triangles, NEVER).unwrap();
+    assert_eq!(whole.mesh.triangles.len(), 160);
+    assert!(whole.report.closed());
+    // Fewer facets allowed than 40 rounds go through (160 + 156 + ... + 4 = 3,280): refused,
+    // but never before every mesh's own rounds are up (19 pieces: 19 rounds and the last one).
+    let within = |most| {
+        let effort = Effort {
+            spent: 0,
+            round_facets: most,
+        };
+        repair_within(&points, &triangles, effort, NEVER).map(|r| r.report.closed())
+    };
+    assert_eq!(within(3_000), Err(RepairError::Limit));
+    assert_eq!(within(3_280), Ok(true));
+    let (points, triangles) = (&points[..76], &triangles[..76]);
+    let none = Effort {
+        spent: 0,
+        round_facets: 0,
+    };
+    assert!(repair_within(points, triangles, none, NEVER).is_ok());
 }
 
 #[test]

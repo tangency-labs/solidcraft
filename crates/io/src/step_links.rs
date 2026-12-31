@@ -149,10 +149,10 @@ pub fn inspect(bytes: &[u8], limits: Limits) -> Result<Assembly<'_>> {
     design::check_step_importable(&text)?;
     spend(&mut budget.bytes, text.len().saturating_sub(bytes.len()), "expanded bytes")?;
     let ex = parse(&text, &mut budget)?.map_err(IoError::Invalid)?;
-    let structure = guard("STEP assembly", || product::read(&ex).map_err(KernelError::Invalid))?;
+    let (structure, left_out) = guard("STEP assembly", || product::read_noted(&ex).map_err(KernelError::Invalid))?;
     let mut depths = Vec::new();
     let instances = expand(&structure, 0, &mut budget, |depth| depths.push(depth))?;
-    let mut warnings = Vec::new();
+    let mut warnings = left_out;
     if let Some(first) = ex.duplicates.first() {
         let count = ex.duplicates.len();
         warnings.push(format!("Duplicate STEP definitions ({count}, starting with #{first}). The first definition of each id was used."));
