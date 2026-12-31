@@ -14,7 +14,9 @@ use std::sync::Arc;
 use super::{BodyReference, Drawing};
 
 /// What one change did to the references of one body: `from`, the feature that made it, builds it
-/// no more, and `to` does, with the faces and edges `names` named otherwise.
+/// no more, and `to` does, with the faces and edges `names` named otherwise. Both are the same
+/// feature when only the names change: Update Links reading a linked design whose feature was made
+/// again ([`crate::Document::follow_renamed_linked_faces`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct RemadeBody {
     /// The body's name, the same before and after.
@@ -38,6 +40,11 @@ impl RemadeBody {
         let (Some(feature), Some(path)) = (r.feature.as_deref(), r.path.as_deref()) else { return false };
         if *r.body != self.body || *feature != if back { self.to } else { self.from } {
             return false;
+        }
+        // A body its feature still makes (a linked design read again) is that feature's, whatever
+        // placement a reference names it through: also a reference made without one.
+        if self.from == self.to && path.is_empty() {
+            return true;
         }
         let kept = if back {
             match path.len().checked_sub(self.below.len()).and_then(|n| path.split_at_checked(n)) {
@@ -113,8 +120,9 @@ pub fn names_used(drawing: &Drawing, body: &str, feature: u64, placements: &[u64
     out
 }
 
-/// The most changes a design's [`RemadeLog`] keeps.
-const MAX_REMADE_LOG: usize = 100;
+/// The most changes a design's [`RemadeLog`] keeps: as many as the body renames' log, more than
+/// the model's undo history holds, so a step Undo can still reach is never cut off.
+const MAX_REMADE_LOG: usize = 400;
 
 static NEXT_REMADE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -197,6 +205,25 @@ mod tests {
         assert!(!body.names_it(&r, false));
     }
 
+    /// An update of a linked design keeps the body's feature and renames a face: a reference made
+    /// without a placement path follows it there and back. A body another feature makes now (Break
+    /// Link) is told by the placement, which such a reference does not give.
+    #[test]
+    fn a_reference_without_a_path_follows_a_face_its_feature_renames() {
+        let body = RemadeBody { to: 3, below: Vec::new(), names: vec![("F3:link:a".into(), "F3:link:b".into())], ..remade() };
+        let (mut name, mut feature, mut path, mut owner) = ("F3:link:a".to_string(), 3, Vec::new(), "Plate".to_string());
+        let r = BodyReference { body: &mut owner, feature: Some(&mut feature), path: Some(&mut path), names: vec![&mut name] };
+        assert!(body.names_it(&r, false));
+        assert_eq!(body.follow(r, false), 0);
+        assert_eq!((name.as_str(), feature, path.as_slice()), ("F3:link:b", 3, &[][..]));
+        let r = BodyReference { body: &mut owner, feature: Some(&mut feature), path: Some(&mut path), names: vec![&mut name] };
+        assert!(body.names_it(&r, true));
+        assert_eq!(body.follow(r, true), 0);
+        assert_eq!(name, "F3:link:a");
+        let r = BodyReference { body: &mut owner, feature: Some(&mut feature), path: Some(&mut path), names: vec![&mut name] };
+        assert!(!remade().names_it(&r, false));
+    }
+
     #[test]
     fn the_log_undoes_its_own_changes_then_makes_the_others() {
         let mut base = RemadeLog::default();
@@ -209,5 +236,19 @@ mod tests {
         assert_eq!(tos, vec![(20, true), (30, false)]);
         assert!(base.steps_to(&base.clone()).is_empty());
         assert_eq!(base.steps_to(&a).len(), 1);
+    }
+
+    /// The log keeps a change as long as Undo can go back past it: a drawing from before as many
+    /// Break Links as the model's undo history holds still follows them.
+    #[test]
+    fn the_log_reaches_as_far_back_as_undo() {
+        let mut base = RemadeLog::default();
+        base.note(vec![remade()]);
+        let mut later = base.clone();
+        for to in 0..200 {
+            later.note(vec![RemadeBody { from: 9 + to, to: 10 + to, ..remade() }]);
+        }
+        assert_eq!(base.steps_to(&later).len(), 200);
+        assert_eq!(later.steps_to(&base).len(), 200);
     }
 }

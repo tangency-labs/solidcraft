@@ -1,0 +1,38 @@
+{
+  "en": {
+    "ui.drawing_panel.thread_symbols": "Modeled threads as symbols",
+    "ui.drawing_panel.thread_symbols_tip": "Draws the threads cut into the model as thread symbols, as it draws cosmetic threads. The design keeps its modeled threads."
+  },
+  "ar": {
+    "ui.drawing_panel.thread_symbols": "الأسنان اللولبية المنمذجة كرموز",
+    "ui.drawing_panel.thread_symbols_tip": "يرسم الأسنان اللولبية المقطوعة في النموذج كرموز، كما يرسم الأسنان التجميلية. ويحتفظ التصميم بأسنانه المنمذجة."
+  },
+  "de": {
+    "ui.drawing_panel.thread_symbols": "Modellierte Gewinde als Symbole",
+    "ui.drawing_panel.thread_symbols_tip": "Zeichnet die ins Modell geschnittenen Gewinde als Gewindesymbole, wie kosmetische Gewinde. Die Konstruktion behält ihre modellierten Gewinde."
+  },
+  "fr": {
+    "ui.drawing_panel.thread_symbols": "Filetages modélisés en symboles",
+    "ui.drawing_panel.thread_symbols_tip": "Dessine les filetages taillés dans le modèle sous forme de symboles, comme les filetages cosmétiques. La conception garde ses filetages modélisés."
+  },
+  "he": {
+    "ui.drawing_panel.thread_symbols": "הברגות ממודלות כסמלים",
+    "ui.drawing_panel.thread_symbols_tip": "מצייר את ההברגות החתוכות במודל כסמלי הברגה, כמו הברגות קוסמטיות. התכנון שומר על ההברגות הממודלות."
+  },
+  "ja": {
+    "ui.drawing_panel.thread_symbols": "モデル化したねじを記号で表示",
+    "ui.drawing_panel.thread_symbols_tip": "モデルに切られたねじを、簡略ねじと同じようにねじ記号で描きます。設計のねじはモデル化されたままです。"
+  },
+  "ko": {
+    "ui.drawing_panel.thread_symbols": "모델링된 나사산을 기호로 표시",
+    "ui.drawing_panel.thread_symbols_tip": "모델에 깎은 나사산을 장식용 나사산처럼 나사 기호로 그립니다. 디자인의 모델링된 나사산은 그대로 유지됩니다."
+  },
+  "vi": {
+    "ui.drawing_panel.thread_symbols": "Ren dựng hình dưới dạng ký hiệu",
+    "ui.drawing_panel.thread_symbols_tip": "Vẽ các ren được cắt vào mô hình bằng ký hiệu ren, như ren quy ước. Thiết kế vẫn giữ các ren dựng hình."
+  },
+  "zh": {
+    "ui.drawing_panel.thread_symbols": "建模螺纹显示为符号",
+    "ui.drawing_panel.thread_symbols_tip": "将模型中切出的螺纹绘制为螺纹符号，与装饰螺纹相同。设计仍保留其建模螺纹。"
+  }
+}
