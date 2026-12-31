@@ -52954,23 +52954,15 @@ fn face_count(body: &Body) -> usize {
     brep.face_list().len()
 }
 
-/// The four creases of [`crossed_cylinders`] rounded at once make one fillet face each: four new
-/// faces. Each round is split in two at the pole (edge 8 of the fillet's result, about 2.6 mm from
-/// it), so the kernel builds eight.
+/// The four creases of [`crossed_cylinders`], each whole, rounded at once make one fillet face
+/// each: four new faces.
 #[test]
 fn four_crease_rounds_make_four_faces_not_eight() {
     all_fixes();
     let (body, creases) = crossed_cylinders();
     let before = face_count(&body);
-    let made = blend(
-        &body,
-        Blend::Round,
-        &creases,
-        &[5.0],
-        &[],
-        Corners::Filled,
-    )
-    .unwrap_or_else(|error| panic!("{error:?}"));
+    let made = blend(&body, Blend::Round, &creases, &[5.0], &[], Corners::Filled)
+        .unwrap_or_else(|error| panic!("{error:?}"));
     assert_eq!(made.dropped, vec![false; 4]);
     let added = face_count(&body) - before;
     assert_eq!(added, 4, "four rounds should add four faces, added {added}");
@@ -52986,9 +52978,7 @@ fn four_crease_rounds_split_at_the_pole_make_four_faces() {
     all_fixes();
     let (body, creases) = crossed_cylinders();
     // a point on crease arm `(sx, sz)` at x = sx * s and z = sz * s, on the cylinders
-    let on_arm = |sx: f64, sz: f64, s: f64| {
-        [sx * s, det::sqrt(18.0 * 18.0 - s * s), sz * s]
-    };
+    let on_arm = |sx: f64, sz: f64, s: f64| [sx * s, det::sqrt(18.0 * 18.0 - s * s), sz * s];
     let arms = [(1.0, 1.0), (-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0)];
     let order = body.own_order();
     let cuts: Vec<(usize, [f64; 3])> = creases
@@ -53005,18 +52995,108 @@ fn four_crease_rounds_split_at_the_pole_make_four_faces() {
         .flat_map(|&(sx, sz)| [0.9, 5.5].map(|s| edge_at(&split, on_arm(sx, sz, s))))
         .collect();
     assert_eq!(pieces.len(), 8);
-    let made = blend(
-        &split,
-        Blend::Round,
-        &pieces,
-        &[5.0],
-        &[],
-        Corners::Filled,
-    )
-    .unwrap_or_else(|error| panic!("{error:?}"));
+    let made = blend(&split, Blend::Round, &pieces, &[5.0], &[], Corners::Filled)
+        .unwrap_or_else(|error| panic!("{error:?}"));
     assert_eq!(made.dropped, vec![false; 8]);
     let added = face_count(&split) - before;
     assert_eq!(added, 4, "eight pieces of four creases added {added} faces");
+}
+
+/// A block 20 x 20 x 10 with its top edge at y = 0 cut at x = 8, and the two pieces.
+fn block_with_a_cut_top_edge() -> (Body, Vec<usize>) {
+    let block = make_box([0.0; 3], [20.0, 20.0, 10.0]).unwrap();
+    let at = [8.0, 0.0, 10.0];
+    let cuts = [(edge_at(&block, at), at)];
+    let (cut, _) = solidcore_ops::trim::split_edges_at(&block, &block.own_order(), &cuts)
+        .unwrap()
+        .expect("the edge cut");
+    let pieces = [4.0, 14.0].map(|x| edge_at(&cut, [x, 0.0, 10.0])).to_vec();
+    (cut, pieces)
+}
+
+/// #44548: the pieces asked for are indices into the order given, also one that lists the body's
+/// edges and vertices the other way round, and their round is one face.
+#[test]
+fn pieces_of_a_cut_edge_join_through_the_order_given() {
+    let (body, pieces) = block_with_a_cut_top_edge();
+    let before = face_count(&body);
+    let mut order = body.own_order();
+    let last = order.edges.len() - 1;
+    order.edges.reverse();
+    order.vertices.reverse();
+    let pieces: Vec<usize> = pieces.iter().map(|&e| last - e).collect();
+    let made = blend_ordered(
+        &body,
+        &order,
+        Blend::Round,
+        &pieces,
+        &[2.0, 2.0],
+        &[],
+        Corners::Filled,
+        BlendOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(made.dropped, [false, false]);
+    assert_eq!(face_count(&body) - before, 1);
+    // the round took the edge at y = 0, and no other
+    let at = |y: f64| solidcore_ops::pick::edges(&body, &[[4.0, y, 10.0]], 1e-6).unwrap();
+    assert!(at(0.0).is_err());
+    assert!(at(20.0).is_ok());
+}
+
+/// #44548: a refused round leaves the body as it came in, the cut in its edge included, and a
+/// piece asked for twice or a size that is no number is refused as before.
+#[test]
+fn a_refused_round_of_a_cut_edge_leaves_its_pieces() {
+    let (body, pieces) = block_with_a_cut_top_edge();
+    let counts = || {
+        let order = body.own_order();
+        (order.faces.len(), order.edges.len(), order.vertices.len())
+    };
+    let before = counts();
+    let twice = [pieces[0], pieces[1], pieces[0]];
+    for (edges, sizes) in [
+        (&pieces[..], &[500.0][..]),
+        (&twice[..], &[2.0][..]),
+        (&pieces[..], &[2.0, f64::NAN][..]),
+    ] {
+        blend(&body, Blend::Round, edges, sizes, &[], Corners::Filled).unwrap_err();
+        assert_eq!(counts(), before, "{sizes:?}");
+    }
+}
+
+/// #44548: two pieces of one edge asked for at two radii stay two edges, so neither radius is lost.
+/// The round is refused, as it is without the joining, whichever piece is named first.
+#[test]
+fn pieces_of_a_cut_edge_at_two_radii_do_not_join() {
+    let size = 28.122;
+    let block = make_box([0.0; 3], [size; 3]).unwrap();
+    let at = [10.0, 0.0, size];
+    let cuts = [(edge_at(&block, at), at)];
+    let (body, _) = solidcore_ops::trim::split_edges_at(&block, &block.own_order(), &cuts)
+        .unwrap()
+        .expect("the edge cut");
+    let [a, b] = [5.0, 20.0].map(|x| edge_at(&body, [x, 0.0, size]));
+    let counts = || {
+        let order = body.own_order();
+        (order.faces.len(), order.edges.len(), order.vertices.len())
+    };
+    let before = counts();
+    for (edges, radii) in [([a, b], [1.74, 1.044]), ([b, a], [1.044, 1.74])] {
+        blend(&body, Blend::Round, &edges, &radii, &[], Corners::Filled).unwrap_err();
+        assert_eq!(counts(), before, "{radii:?}");
+    }
+    // one radius for both joins them: one face more
+    blend(
+        &body,
+        Blend::Round,
+        &[a, b],
+        &[1.74, 1.74],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    assert_eq!(counts().0, before.0 + 1);
 }
 
 /// #35160, the issue's second case: one diagonal of [`crossed_cylinders`] rounded at 5, then the
