@@ -12,7 +12,7 @@ Form Studio is LGPL-2.1. Rule 2 of CONTRIBUTING.md says not to read it, so this 
 its code and contains none of it. What follows is method and measured results, written by the
 code's author and offered under MIT OR Apache-2.0. No commercial CAD was driven or read for that part.
 The rule below came later, and changes 1 and 3 to 6 were revised to match it. What changes 1 to 5 say
-SolidCraft does today was brought up to date on 2026-12-30 (see the end).
+SolidCraft does today was brought up to date on 2026-12-31 (see the end).
 
 ## What SolidCraft already gets right
 
@@ -149,8 +149,10 @@ so it can tell these cases apart with no new data.
 Fillet, Chamfer and Dogbone do this now (`suppressed_edge_makers` in `crates/doc/src/eval.rs`): they
 skip the picks whose maker is suppressed, with a warning, and find them again when it is back. That
 was #4341's first repro (suppress Extrude1). One thing differs from the rule: a fillet or chamfer
-with no other pick left is in error ("nothing to blend: `Extrude1` is suppressed"). Features that
-keep the names of faces don't tell the two cases apart yet, and ask for the face again.
+with no other pick left is in error ("nothing to blend: `Extrude1` is suppressed"). So is a Dogbone
+with no corner left to relieve, or whose own body is missing because its maker is suppressed; there it
+only says that the body is unknown. Features that keep the names of faces don't tell the two cases
+apart yet, and ask for the face again.
 
 ## 3. Store a name as data, and keep the text for people
 
@@ -192,9 +194,10 @@ In #5198 the same design named a face `F3:bottom#1` on one kernel and `F3:bottom
 so the reference picked the other cap: the `#k` that breaks a remaining tie followed the kernel's face
 order. Since #3902 it follows where the pieces lie (`qualify_at` in
 `crates/doc/src/history_names.rs`), and only features saved before then keep the kernel's order
-(`kernel_piece_order`). A place isn't an identity either: a changed dimension can swap two numbers
-(#38805). Nor is counting in the feature's own order enough: when an earlier one goes away, the number
-moves to the next. Three rules replace it:
+(`kernel_piece_order`). Since #38805 the direction the numbers run in is kept once a feature refers to
+such a piece (`piece_axes`), so a changed dimension no longer turns it. A place still isn't an identity:
+pieces that change places along that direction change numbers. Nor is counting in the feature's own
+order enough: when an earlier one goes away, the number moves to the next. Three rules replace it:
 
 - **No two faces of one feature share a pick, a role and origins.** When two do, the role table is
   too coarse. An extrude's two caps are `start` and `end`, whichever way it points.
@@ -206,8 +209,8 @@ moves to the next. Three rules replace it:
 Two pieces that still can't be told apart are a question for the user, never a number.
 
 This note first asked for a gate that builds each design in the naming tests on both kernels and
-compares every name. The kernel switch (#3992, #4012) is done and the old kernel is gone, so there is
-nothing left to compare.
+compares every name. The switch it was written for (#3992, #4012) is done, and that old kernel is gone.
+The move to scx (#42580) needs such a comparison again.
 
 ## 5. A split pick resolves to all its pieces
 
@@ -350,5 +353,5 @@ SolidCraft was read at 49c0faa (2026-10-28 UTC). It was not built or run, so the
 The rule was added and changes 1 and 3 to 6 revised to match on 2026-12-28 (#43476). What is marked
 "Tried in 0.76.0" was run in that release, and the comb also on `main` at aff350f.
 
-What changes 1 to 5 say SolidCraft does today was brought up to date on 2026-12-30, from the source
-and its tests at 970074021e0 and 493672e1661. Nothing was built or run for that.
+What changes 1 to 5 say SolidCraft does today was brought up to date on 2026-12-31, from the source
+and its tests at 61f7bf0e9a9. Nothing was built or run for that.
