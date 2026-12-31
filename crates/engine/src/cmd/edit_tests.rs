@@ -5325,6 +5325,44 @@ fn select_edge_loop_takes_the_rim_of_a_pocket_from_one_edge() {
     }
 }
 
+#[cfg(feature = "solidcore")]
+/// #18126: one free edge of an open tube of four walls selects the rim it is on, which Patch then
+/// closes flat; `face` still gives the loop round the wall, and an edge between two walls does too.
+#[test]
+fn select_edge_loop_takes_the_open_rim_of_a_sheet() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Square"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "Square", "distance": "15 mm", "body_name": "Tube"}));
+    let heights = |s: &Session| {
+        let mut out: Vec<f64> = s.selection.iter().filter_map(|x| if let Sel::Edge { point, .. } = x { Some(point.z) } else { None }).collect();
+        out.sort_by(f64::total_cmp);
+        out
+    };
+    for z in [15.0, 0.0] {
+        run(&mut s, "select.set", json!({"items":[{"type":"edge","body":"Tube","point":[10,0,z]}]}));
+        let r = run(&mut s, "select.edge_loop", json!({}));
+        assert_eq!(r["selected"], json!(4), "{r}");
+        assert!(heights(&s).iter().all(|h| (h - z).abs() < 1e-9), "the rim at {z}: {:?}", s.selection);
+        run(&mut s, "select.set", json!({"items":[{"type":"edge","body":"Tube","point":[10,0,z]}]}));
+        let round_the_wall = run(&mut s, "select.edge_loop", json!({"face": r["face"]}));
+        assert_eq!(round_the_wall["selected"], json!(4), "{round_the_wall}");
+        assert!(heights(&s).iter().any(|h| (h - 7.5).abs() < 1e-9), "an upright too: {:?}", s.selection);
+    }
+    run(&mut s, "select.set", json!({"items":[{"type":"edge","body":"Tube","point":[0,0,7.5]}]}));
+    run(&mut s, "select.edge_loop", json!({}));
+    assert_eq!(heights(&s), [0.0, 7.5, 7.5, 15.0], "an edge between two walls keeps to a wall");
+
+    run(&mut s, "select.set", json!({"items":[{"type":"edge","body":"Tube","point":[10,0,15]}]}));
+    run(&mut s, "select.edge_loop", json!({}));
+    let rim: Vec<Value> =
+        s.selection.iter().filter_map(|x| if let Sel::Edge { point, .. } = x { Some(json!([point.x, point.y, point.z])) } else { None }).collect();
+    run(&mut s, "surface.patch", json!({"edges": rim, "body": "Tube", "body_name": "Lid"}));
+    let area = run(&mut s, "inspect.measure", json!({"body": "Lid"}));
+    assert!((area["bodies"][0]["area_mm2"].as_f64().unwrap_or_default() - 200.0).abs() < 1e-6, "{area}");
+}
+
 /// #18098 (review): a hole is told from the faces' loops, not from boxes, so a square face that
 /// sits in the box of an L-shaped face, but outside the face, keeps its edges; two loops that only
 /// meet at a vertex are two loops; and `add` keeps an edge the user picked as it was picked.
@@ -7084,6 +7122,23 @@ fn timeline_reorder_before_sketch_names_the_sketch_and_tracks_rename() {
     run(&mut s, "timeline.rename", json!({"feature": "HolePts", "name": "DrillPts"}));
     let err_renamed = s.model.result(holes_id).unwrap().error.as_deref().unwrap_or_default().to_string();
     assert!(err_renamed.contains("unknown sketch `DrillPts` (it must come earlier in the timeline)"), "{err_renamed}");
+}
+
+#[test]
+fn a_feature_on_a_suppressed_sketch_says_it_is_suppressed() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"name": "Ring", "plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Ring", "distance": 10, "name": "Boss"}));
+    let boss = s.doc.find_feature("Boss").unwrap().id;
+    let error = |s: &Session| s.model.result(boss).unwrap().error.clone();
+    run(&mut s, "timeline.suppress", json!({"feature": "Ring"}));
+    assert_eq!(error(&s).as_deref(), Some("unknown sketch `Ring` (it is suppressed)"));
+    let why = s.execute("solid.extrude", &json!({"sketch": "Ring", "distance": 3})).unwrap_err().to_string();
+    assert!(why.contains("`Ring` (it is suppressed)"), "{why}");
+    run(&mut s, "timeline.suppress", json!({"feature": "Ring", "suppressed": false}));
+    assert_eq!(error(&s), None);
 }
 
 /// `select.set` looks a named body up and an item in the list by hash (#28631): the same reply,
@@ -9140,4 +9195,87 @@ fn what_uses_an_unbuilt_plane_on_a_face_fails_instead_of_going_back_to_where_the
         run(&mut s, "edit.undo", json!({}));
         assert!((copy_height(&s).unwrap() - 14.5).abs() < 1e-6, "{:?}", copy_height(&s));
     }
+}
+
+/// Two input names swapped by a feature edit: the rule that limited the length goes on limiting
+/// it, and an expression reads what it read (#44370).
+#[test]
+fn a_rule_and_an_expression_follow_input_names_a_feature_edit_swaps() {
+    let mut s = Session::default();
+    let mut run = |id: &str, p: serde_json::Value| s.execute(id, &p);
+    run("solid.box", serde_json::json!({"length": 10, "width": 20, "height": 30, "operation": "new", "body_name": "A"})).unwrap();
+    run("parameters.add", serde_json::json!({"name": "span", "expression": "d1 * 2"})).unwrap();
+    run("config.configure", serde_json::json!({"targets": ["d1"]})).unwrap();
+    let rule = serde_json::json!({"id": "r", "name": "length limit", "enforce_on_edit": true, "condition": {"type": "always"},
+        "effect": {"type": "parameter_range", "parameter": "d1", "minimum": "5 mm", "maximum": "25 mm"}});
+    run("config.rule", serde_json::json!({ "rule": rule })).unwrap();
+    run("timeline.edit", serde_json::json!({"feature": "Box1", "set": {"param_names": ["d2", "d1", "d3"]}})).unwrap();
+    // The length is `d2` now.
+    let refused = run("parameters.change", serde_json::json!({"name": "d2", "expression": "100 mm"}));
+    assert!(refused.is_err(), "{refused:?}");
+    run("parameters.change", serde_json::json!({"name": "d1", "expression": "100 mm"})).unwrap();
+    let listed = run("parameters.list", serde_json::json!({})).unwrap().to_string();
+    assert!(listed.contains("d2 * 2"), "{listed}");
+}
+
+/// The swapped feature's own expression follows too, and a refused edit leaves the names (#44370).
+#[test]
+fn a_features_own_expression_follows_the_input_names_its_edit_swaps() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 5, "height": 30, "operation": "new", "body_name": "A"}));
+    run(&mut s, "parameters.change", json!({"name": "d2", "expression": "d1 * 2"}));
+    let names = |s: &Session| s.doc.find_feature("Box1").unwrap().param_names.clone();
+    let before = names(&s);
+    let refused = s.execute("timeline.edit", &json!({"feature": "Box1", "set": {"param_names": ["d2", "d1", "d3"], "length": "nothing + 1"}}));
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(names(&s), before);
+    run(&mut s, "timeline.edit", json!({"feature": "Box1", "set": {"param_names": ["d2", "d1", "d3"]}}));
+    assert_eq!(names(&s), ["d2", "d1", "d3"]);
+    let bounds = s.model.state().bodies[0].mesh().bounds();
+    let size = bounds.max - bounds.min;
+    assert!((size.x - 10.0).abs() < 1e-6 && (size.y - 20.0).abs() < 1e-6, "{size:?}");
+}
+
+/// The two edges of the test above, sent the other way round by `timeline.edit`, which gives no
+/// names: a parameter that reads one still reads that edge's height (#44370).
+#[test]
+fn an_edit_that_gives_no_input_names_leaves_each_reader_on_its_edge() {
+    fn param(s: &mut Session, name: &str) -> f64 {
+        let list = run(s, "parameters.list", json!({}));
+        list["parameters"].as_array().and_then(|a| a.iter().find(|p| p["name"] == name)).and_then(|p| p["value"].as_f64()).unwrap_or(f64::NAN)
+    }
+    fn segment_names(s: &mut Session) -> Vec<(String, String)> {
+        let f = s.doc.find_feature("Bands").unwrap();
+        f.kind
+            .inputs()
+            .iter()
+            .enumerate()
+            .filter(|(_, (label, _, _))| *label == "Segment height")
+            .map(|(i, (_, expression, _))| (f.param_names[i].clone(), expression.clone()))
+            .collect()
+    }
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name":"AL2","thickness":"2 mm","k_factor":0.5,"bend_radius":"1 mm","active":true}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[200,100]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch":"Base"}));
+    // Both edges are split at the same fractions; the y = 0 edge's first stretch is 20 mm, the
+    // y = 100 edge's first is 15 mm.
+    let front = json!({"point":[100,0,2],"segments":[
+        {"from":0,"to":0.5,"height":"20 mm"},{"from":0.5,"to":1,"height":"15 mm"}]});
+    let back = json!({"point":[100,100,2],"segments":[
+        {"from":0,"to":0.5,"height":"15 mm"},{"from":0.5,"to":1,"height":"20 mm"}]});
+    run(&mut s, "sheet.flange", json!({"type":"edge","edges":[front, back],"height":"20 mm","angle":"90 deg","name":"Bands"}));
+    let names = segment_names(&mut s);
+    assert_eq!(names.iter().map(|(_, expression)| expression.as_str()).collect::<Vec<_>>(), ["20 mm", "15 mm", "15 mm", "20 mm"], "{names:?}");
+    run(&mut s, "parameters.rename", json!({"name": names[0].0, "new_name": "Front20"}));
+    run(&mut s, "parameters.rename", json!({"name": names[2].0, "new_name": "Back15"}));
+    assert_eq!((param(&mut s, "Front20"), param(&mut s, "Back15")), (20.0, 15.0));
+    run(&mut s, "parameters.add", json!({"name": "reader", "expression": "Front20"}));
+    let definition = run(&mut s, "timeline.inspect", json!({"feature": "Bands"}))["definition"].clone();
+    let mut edges = definition["edges"].as_array().cloned().unwrap_or_else(|| panic!("{definition}"));
+    edges.reverse();
+    run(&mut s, "timeline.edit", json!({"feature": "Bands", "set": {"edges": edges}}));
+    assert_eq!(param(&mut s, "reader"), 20.0, "{:?}", segment_names(&mut s));
 }
