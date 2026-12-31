@@ -362,7 +362,11 @@ fn continuity_description(app: &SolveApp, details: &mut Details) {
     let (squared, cubed) = (scale * scale, scale * scale * scale);
     details.settings = vec![
         field("record", "ui.details_edit_seam", DetailValue::Choice { selected: index, options: records.iter().map(Record::label).collect() }),
-        field("gap", "ui.details_gap", length(app, gap)),
+        field(
+            "gap",
+            "ui.details_gap",
+            DetailValue::SmallLength { value: gap, max: 1e9, units: app.session.doc.units.clone(), decimals: app.preferences.length_decimals },
+        ),
         field("angle", "ui.details_angle", DetailValue::Angle(angle)),
         field("curvature", "ui.details_curvature", number(curvature / scale, 0.0, 1e9 / scale, &format!(" /{unit}"))),
         field(
@@ -752,6 +756,7 @@ fn scalar(value: &DetailValue) -> Option<f64> {
         DetailValue::Number { value, .. }
         | DetailValue::Quantity { value, .. }
         | DetailValue::Length { value, .. }
+        | DetailValue::SmallLength { value, .. }
         | DetailValue::Slider { value, .. }
         | DetailValue::Angle(value) => Some(*value),
         _ => None,

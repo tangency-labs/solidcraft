@@ -218,9 +218,11 @@ fn set_detail(h: &mut crate::scenario::Harness, id: &str, to: f64) {
     let details = crate::viewport_details::description(&h.app, &effect);
     let mut typed = details.settings.iter().find(|s| s.id == id).unwrap_or_else(|| panic!("no {id}")).value.clone();
     match &mut typed {
-        DetailValue::Length { value, .. } | DetailValue::Number { value, .. } | DetailValue::Quantity { value, .. } | DetailValue::Angle(value) => {
-            *value = to
-        }
+        DetailValue::Length { value, .. }
+        | DetailValue::SmallLength { value, .. }
+        | DetailValue::Number { value, .. }
+        | DetailValue::Quantity { value, .. }
+        | DetailValue::Angle(value) => *value = to,
         _ => panic!("{id} is no number"),
     }
     let owner = crate::viewport_status::identity(&effect);
@@ -456,6 +458,23 @@ fn a_g3_limit_in_the_details_moves_the_order_as_the_command_does() {
             let seam = if stitched { &reply["bodies"][0]["edges"][0] } else { &reply["seams"][0] };
             assert_eq!(seam["order"], order, "the command");
         }
+    }
+}
+
+/// The gap limit is shown to its own size (#44727), not as 0.00 with the two decimals lengths have
+/// at first, also in inches; a limit those decimals show keeps them.
+#[test]
+fn a_small_gap_limit_is_shown_as_it_is() {
+    let mut h = side_and_hood(true);
+    h.app.viewport_status.open_key = Some(crate::viewport_status::identity(&h.app.session.status_items()[0]));
+    assert_eq!(h.app.preferences.length_decimals, 2);
+    for (units, limit, shown) in [("mm", 1e-3, "0.001"), ("mm", 0.0125, "0.0125"), ("mm", 0.5, "0.50"), ("in", 1e-3, "0.0000394")] {
+        h.app.session.doc_mut().units = units.into();
+        set_detail(&mut h, "gap", limit);
+        h.settle();
+        assert_eq!(h.app.session.continuity_details()[0].gap_tolerance_mm, limit);
+        let text = format!("{shown} {units}");
+        assert!(h.widget_near(&text, "Gap").is_some(), "{limit} mm reads {text}");
     }
 }
 
