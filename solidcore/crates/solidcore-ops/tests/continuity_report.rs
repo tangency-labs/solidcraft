@@ -24,6 +24,7 @@ use solidcore_ops::continuity::{
 use solidcore_ops::stitch::sew;
 use solidcore_ops::sweep::{loft, planar_faces, Curve};
 use solidcore_ops::{blend, make_box, make_cylinder, Blend, Body, Corners, Error, Order};
+use solidcore_record::brep::Surface;
 
 /// SolidCraft's tolerances, the caller's: a micron, a degree, 1/100 mm and a tenth of that
 /// again per millimetre twice.
@@ -134,6 +135,56 @@ fn skinned(x: [f64; 2], sections: &[(f64, f64)]) -> (Body, Order) {
     let body = loft(&lines, 2, false).unwrap();
     let (_, order) = body.to_record().unwrap();
     (body, order)
+}
+
+/// [`skinned`] over the square from x = 0 to 10 and y = 0 to 10 at z = 0, its face held as the
+/// spline whose first two rows of points lie on y = 0: its derivative across that edge is 0 all
+/// along it, so it has no tangent plane there.
+fn without_derivatives_at_its_edge() -> (Body, Order) {
+    let (flat, _) = skinned([0.0, 10.0], &[(0.0, 0.0), (5.0, 0.0), (10.0, 0.0)]);
+    let (mut record, _) = flat.to_record().unwrap();
+    let row = |y: f64| vec![[0.0, y, 0.0], [10.0, y, 0.0]];
+    let [face] = &mut record.faces[..] else {
+        panic!("one face")
+    };
+    face.surface = Surface::Spline {
+        u_knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        v_knots: vec![0.0, 0.0, 1.0, 1.0],
+        points: vec![row(0.0), row(0.0), row(10.0)],
+    };
+    face.domain = [[0.0, 1.0], [0.0, 1.0]];
+    face.nurbs = None;
+    Body::from_record(&record, true).unwrap()
+}
+
+/// Where a face has no derivatives all along the edge, the seam is found and not measured, over the
+/// part it runs: the edge beside it is not open there. Of an edge of 12 beside one of 10 the 2 past
+/// its end stay open.
+#[test]
+fn a_seam_no_station_of_which_measures_is_not_open() {
+    let (still, order) = without_derivatives_at_its_edge();
+    for (length, open) in [(10.0, 0), (12.0, 1)] {
+        let flat = skinned([0.0, length], &[(-20.0, 0.0), (-10.0, 0.0), (0.0, 0.0)]);
+        let r = sheet_seams(
+            &[(&flat.0, &flat.1), (&still, &order)],
+            ZONE,
+            9,
+            tolerances(),
+        )
+        .unwrap();
+        assert!(r.seams.is_empty() && r.unproved.is_empty(), "{r:?}");
+        let [seam] = r.unmeasured[..] else {
+            panic!("one seam: {r:?}")
+        };
+        assert_eq!(seam.meet.sheets, [0, 1]);
+        let [[low, high], theirs] = seam.along;
+        assert!(((high - low) * length - 10.0).abs() < 1e-9, "{seam:?}");
+        assert_eq!(theirs, [0.0, 1.0]);
+        assert_eq!(r.open.len(), open, "{r:?}");
+        for piece in &r.open {
+            assert!(piece.sheet == 0 && (piece.length_mm - 2.0).abs() < 1e-9);
+        }
+    }
 }
 
 /// The largest of each order's measures over a seam's stations.

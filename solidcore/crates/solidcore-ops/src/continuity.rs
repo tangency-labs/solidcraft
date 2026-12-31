@@ -448,6 +448,16 @@ pub struct SheetMeet {
     pub edges: [usize; 2],
 }
 
+/// Where two sheets' boundary edges run along each other and no station could be measured
+/// ([`SheetSeams::unmeasured`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UnmeasuredSeam {
+    /// The two sheets and their edges.
+    pub meet: SheetMeet,
+    /// The part of each edge the seam runs over, as [`SheetSeam::along`].
+    pub along: [[f64; 2]; 2],
+}
+
 /// A part of a sheet's boundary edge no other sheet runs along ([`SheetSeams::open`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct OpenPiece {
@@ -493,12 +503,13 @@ pub struct SheetSeams {
     /// Pairs of edges whose ends meet within the zone but whose run the kernel does not prove
     /// within it: they may part between those ends.
     pub unproved: Vec<SheetMeet>,
-    /// Seams of which no station measured.
-    pub unmeasured: Vec<SheetMeet>,
+    /// Seams of which no station measured: the edges run along each other, and nothing says how
+    /// their faces meet there.
+    pub unmeasured: Vec<UnmeasuredSeam>,
     /// What the seams leave over of their edges, in order of the sheets, their edges and along
     /// each edge: of every edge in `seams`, `unproved` or `unmeasured`, and of every edge the
-    /// caller named, the parts no measured seam covers. A part that goes on past the end of the
-    /// other edge by no more than the gap tolerance is not one: its length, less what of it still
+    /// caller named, the parts neither a seam in `seams` nor one in `unmeasured` covers. A part
+    /// that goes on past the end of the other edge by no more than the gap tolerance is not one: its length, less what of it still
     /// lies beside that end where the edges lean from each other
     /// ([`solidcore::query::continuity::beside_run_ends`]). How far apart the edges are does not
     /// count: a part shorter than that is open too.
@@ -710,20 +721,22 @@ pub fn sheet_seams_along(
                         match met {
                             Meeting::Apart => {}
                             Meeting::Unproved => out.unproved.push(meet),
-                            Meeting::Unmeasured => out.unmeasured.push(meet),
-                            Meeting::Measured {
+                            Meeting::Along {
                                 run,
                                 beside,
                                 length_mm,
                                 stations,
                             } => {
-                                let g1 = G1AllAlong::NotDecided(G1_ONE_EDGE.into());
-                                let Some(report) = report(a.index, stations, tol, g1) else {
-                                    out.unmeasured.push(meet);
-                                    continue;
-                                };
                                 a.covered.push((run.fractions[0], beside[0]));
                                 b.covered.push((run.fractions[1], beside[1]));
+                                let g1 = G1AllAlong::NotDecided(G1_ONE_EDGE.into());
+                                let Some(report) = report(a.index, stations, tol, g1) else {
+                                    out.unmeasured.push(UnmeasuredSeam {
+                                        meet,
+                                        along: run.fractions,
+                                    });
+                                    continue;
+                                };
                                 out.seams.push(SheetSeam {
                                     sheets: [i, j],
                                     edges: [a.index, b.index],
@@ -786,17 +799,16 @@ enum Meeting {
     Apart,
     /// At both ends of a run the kernel does not prove within the zone.
     Unproved,
-    /// Along a run no station of which can be measured.
-    Unmeasured,
     /// Along a run.
-    Measured {
+    Along {
         run: Run,
         /// How far each edge still lies beside the other past the low and high end of its part
         /// ([`beside_run_ends`]).
         beside: [[f64; 2]; 2],
         /// The run's length along the first edge.
         length_mm: f64,
-        /// The stations over it.
+        /// The stations over it, those that could be measured: none where a face has no tangent
+        /// plane or no derivatives all along it.
         stations: Vec<ContinuityStation>,
     },
 }
@@ -824,11 +836,21 @@ fn meeting(
     let Overlap::Proved(run) = overlap else {
         return Ok(Ok(Meeting::Unproved));
     };
+    let beside = beside_run_ends(k, [(ca, va), (cb, vb)], &run, zone_mm, LENGTH_ACCURACY)?;
+    let length_mm = edge_part(k, ca, va, run.fractions[0], 0, LENGTH_ACCURACY)?.length;
+    let along = |run: Run, stations: Vec<ContinuityStation>| {
+        Ok(Ok(Meeting::Along {
+            run,
+            beside,
+            length_mm,
+            stations,
+        }))
+    };
     let (Some(da), Some(db)) = (
         runs_forward(ba, a.edge, a.upward)?,
         runs_forward(bb, b.edge, b.upward)?,
     ) else {
-        return Ok(Ok(Meeting::Unmeasured));
+        return along(run, Vec::new());
     };
     // agreeing sides run the seam opposite ways; else the second sheet's other side agrees
     let agree = (da == db) != run.same_sense;
@@ -836,7 +858,7 @@ fn meeting(
         b.upward
     } else {
         let (Some(x), Some(y)) = face_p2::faceuses(bb, b_face(bb, b.upward)?)? else {
-            return Ok(Ok(Meeting::Unmeasured));
+            return along(run, Vec::new());
         };
         if x == b.upward {
             y
@@ -854,12 +876,7 @@ fn meeting(
         [(ba, a.upward), (bb, side_b)],
         stations,
     )?;
-    Ok(Ok(Meeting::Measured {
-        beside: beside_run_ends(k, [(ca, va), (cb, vb)], &run, zone_mm, LENGTH_ACCURACY)?,
-        length_mm: edge_part(k, ca, va, run.fractions[0], 0, LENGTH_ACCURACY)?.length,
-        run,
-        stations: measured,
-    }))
+    along(run, measured)
 }
 
 /// The parts of an edge (fractions of it, 0 to 1) the parts `covered` leave over, in order along
@@ -874,10 +891,16 @@ fn left_over(covered: &[([f64; 2], [f64; 2])]) -> Vec<([f64; 2], [f64; 2])> {
     let (mut reached, mut beside) = (0.0_f64, 0.0_f64);
     for &([low, high], [_, after]) in &parts {
         if low > reached {
+            let before = parts
+                .iter()
+                .filter(|(part, _)| part[0] == low)
+                .fold(0.0_f64, |most, (_, [before, _])| most.max(*before));
             out.push(([reached, low], [beside, before]));
         }
         if high > reached {
             (reached, beside) = (high, after);
+        } else if high == reached {
+            beside = beside.max(after);
         }
     }
     if reached < 1.0 {
@@ -891,16 +914,10 @@ fn b_face(b: &Brep, fu: FaceuseId) -> solidcore::Result<FaceId> {
     b.faceuse(fu)?.face.ok_or_else(|| {
         solidcore::SolidError::invalid_input("continuity::sheet_seams", "a face use of no face")
     })
-            let before = parts
-                .iter()
-                .filter(|(part, _)| part[0] == low)
-                .fold(0.0_f64, |most, (_, [before, _])| most.max(*before));
 }
 
 /// The most points [`principal_curvatures`] takes.
 pub const MAX_CURVATURE_POINTS: usize = 1 << 20;
-        } else if high == reached {
-            beside = beside.max(after);
 
 /// A sheet's principal curvatures at a point ([`principal_curvatures`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1005,23 +1022,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn report_propagates_nan_regardless_of_station_order() {
-        let tol = [1e-3, 1e-3, 1e-3, 1e-3, 1e-3];
-        let clean = station(0.0, 0.0, 0.0);
-        let nan_angle = station(1.0, 0.0, f64::NAN);
-
-        let r_nan_first = report(0, vec![nan_angle, clean], tol, G1AllAlong::Tangent).unwrap();
-        let r_nan_second = report(0, vec![clean, nan_angle], tol, G1AllAlong::Tangent).unwrap();
-        assert_eq!(r_nan_first.order_at_stations, Some(0));
-        assert_eq!(r_nan_second.order_at_stations, Some(0));
-        assert_eq!(r_nan_first.worst[1], 0);
-        assert_eq!(r_nan_second.worst[1], 1);
-
-        let r_clean = report(0, vec![clean, clean], tol, G1AllAlong::Tangent).unwrap();
-        assert_eq!(r_clean.order_at_stations, Some(4));
-
-        let finite = vec![
     /// What is left between covered parts does not depend on the order they were found in: of the
     /// two parts that end at 0.5 the one that goes on 0.024 beside its edge counts, of the two that
     /// start at 0.502 the one that comes from 0.03 before.
@@ -1039,6 +1039,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn report_propagates_nan_regardless_of_station_order() {
+        let tol = [1e-3, 1e-3, 1e-3, 1e-3, 1e-3];
+        let clean = station(0.0, 0.0, 0.0);
+        let nan_angle = station(1.0, 0.0, f64::NAN);
+
+        let r_nan_first = report(0, vec![nan_angle, clean], tol, G1AllAlong::Tangent).unwrap();
+        let r_nan_second = report(0, vec![clean, nan_angle], tol, G1AllAlong::Tangent).unwrap();
+        assert_eq!(r_nan_first.order_at_stations, Some(0));
+        assert_eq!(r_nan_second.order_at_stations, Some(0));
+        assert_eq!(r_nan_first.worst[1], 0);
+        assert_eq!(r_nan_second.worst[1], 1);
+
+        let r_clean = report(0, vec![clean, clean], tol, G1AllAlong::Tangent).unwrap();
+        assert_eq!(r_clean.order_at_stations, Some(4));
+
+        let finite = vec![
             station(0.0, 0.0, 0.1),
             station(0.5, 0.0, 0.5),
             station(1.0, 0.0, 0.2),

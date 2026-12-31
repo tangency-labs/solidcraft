@@ -614,6 +614,38 @@ fn an_edge_that_could_not_be_measured_is_no_failure() {
     assert_eq!((row.samples, row.tolerances()), (7, [1e-3, 1.0, 0.01, 0.2, 0.3]));
 }
 
+/// A seam between two bodies that could not be measured is a row of its own, not an open piece: it
+/// names both edges, warns of nothing, leads to the faces on both sides, and measures the two bodies
+/// again. No design of our own has one: the measured seam is listed as an imported one would be.
+#[test]
+fn a_seam_between_bodies_not_measured_is_listed_without_a_warning() {
+    let mut h = side_and_hood(false);
+    let row = h.app.session.continuity.remove(0).details;
+    let world = h.app.session.world_state().unwrap();
+    let bodies = ["Side", "Hood"].map(|name| world.body(name).unwrap());
+    let tolerances = solidcraft_engine::kernel::ContinuityTolerances::default();
+    let seam = solidcraft_engine::ContinuityUnmeasured::between(bodies, row.edge, row.between.clone().unwrap(), 5, tolerances);
+    h.app.session.continuity_unmeasured.push(seam);
+    h.settle();
+    let finding = details_now(&h).findings.into_iter().find(|finding| finding.value == "Not measured").expect("its row");
+    assert!(!finding.warning && finding.target);
+    assert!(finding.label.contains("Side") && finding.label.contains("Hood"), "{}", finding.label);
+    let owner = crate::viewport_status::identity(&h.app.session.status_items().remove(0));
+    crate::viewport_details::dispatch(&mut h.app, &h.ctx, &owner, crate::ui_kit::DetailEvent::Target(finding.id));
+    let sides: Vec<_> = h
+        .app
+        .session
+        .selection
+        .iter()
+        .filter_map(|s| if let solidcraft_engine::Sel::Face { body, .. } = s { Some(body.clone()) } else { None })
+        .collect();
+    assert_eq!(sides, ["Side", "Hood"]);
+    assert_eq!(edited_next(&h), json!(["Side", "Hood"]));
+    set_detail(&mut h, "samples", 7.0);
+    assert!(h.app.session.continuity_unmeasured.is_empty(), "measured again, it has an order");
+    assert_eq!(h.app.session.continuity_details()[0].samples, 7);
+}
+
 /// With the tool's numbers pinned, the seam picked in the list has one label where it is limited: the
 /// number pinned there gives way to what the row says, the open piece's stays.
 #[test]

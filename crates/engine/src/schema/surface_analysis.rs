@@ -582,6 +582,18 @@ pub struct BetweenSeam {
     pub limit: Option<SeamLimit>,
     pub verdict: Verdict,
 }
+/// Where an open edge of each body runs along the other and no station could be measured: a face has
+/// no derivatives all along it. Not a failure.
+#[derive(Serialize, JsonSchema)]
+pub struct UnmeasuredSeam {
+    pub bodies: [String; 2],
+    /// Each body's edge there.
+    pub edges: [usize; 2],
+    /// Each body's face there.
+    pub faces: Vec<usize>,
+    /// The part of each edge, as fractions of it.
+    pub edge_fractions: [[f64; 2]; 2],
+}
 /// A part of an open edge no edge of the other body runs along: not a seam, and never a pass.
 #[derive(Serialize, JsonSchema)]
 pub struct OpenEdge {
@@ -618,9 +630,9 @@ pub struct BetweenSummary {
     /// Free edges not named in `edges` that run along no edge of the other body within
     /// `search_mm`: the two bodies' outline, and edges farther apart, not told apart.
     pub skipped: usize,
-    /// Pairs of edges that meet at both ends but part by more than `search_mm` between them, or
-    /// could not be measured; their edges are open. Edges farther apart at their ends too are no
-    /// pair and not counted here.
+    /// Pairs of edges without a measurement: those in `unmeasured_seams`, and those that meet at
+    /// both ends but part by more than `search_mm` between them, whose edges are open. Edges farther
+    /// apart at their ends too are no pair and not counted here.
     pub unmeasured: usize,
     /// How many seams meet each order.
     pub orders: serde_json::Map<String, Value>,
@@ -658,6 +670,10 @@ pub enum ContinuityResult {
         /// What the seams leave open of their edges, and the edges named in `edges` with no
         /// partner within `search_mm`, whole.
         open: Vec<OpenEdge>,
+        /// Where the edges run along each other and nothing could be measured: neither open nor a
+        /// failure.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        unmeasured_seams: Vec<UnmeasuredSeam>,
         summary: BetweenSummary,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         param_warnings: Vec<String>,

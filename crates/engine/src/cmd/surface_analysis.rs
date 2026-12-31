@@ -148,7 +148,8 @@ pub static COMMANDS: &[CommandSpec] = &[
              curvature_jump, sharp or gap) and a summary; unmeasured_samples counts stations where a face has no derivatives, and \
              unmeasured_edges names edges without any: neither is a failure; the seams are shaded in the viewport. With between: seams (the same values, \
              bodies, edges and edge_fractions the seam runs over) and open: the parts of those edges without a partner, each with \
-             length_mm; summary.worst is open while there is one or no seam was found",
+             length_mm; unmeasured_seams names the edges that run along each other where a face has no derivatives: neither open nor \
+             a failure; summary.worst is open while there is an open part, a pair not measured or no seam",
         ),
 ];
 
@@ -1906,8 +1907,14 @@ fn continuity_between(s: &mut Session, p: &Value, samples: usize, tolerances: ke
     let mut shown = Vec::new();
     let mut seams = Vec::new();
     for kernel::SeamBetween { edges, along, report: seam } in &report.seams {
+    let other_side = |edges: &[usize; 2], along: &[[f64; 2]; 2]| status_details::ContinuityBetween {
+        body: second.name.clone(),
+        edge: edges[1],
+        edge_fractions: *along,
+        search: search.clone(),
+    };
         summary.count(seam.verdict, seam.order);
-        let between = status_details::ContinuityBetween { body: second.name.clone(), edge: edges[1], edge_fractions: *along, search: search.clone() };
+        let between = other_side(edges, along);
         let faces: Vec<usize> = [first, second].iter().zip(edges).filter_map(|(b, &e)| b.body.topology().edge_faces(e).first().copied()).collect();
         shown.push(shown_seam(first, seam, faces.clone(), tolerances, [report.skipped, report.unmeasured], Some(between)));
         seams.push(contract::BetweenSeam {
@@ -1929,6 +1936,18 @@ fn continuity_between(s: &mut Session, p: &Value, samples: usize, tolerances: ke
         });
     }
     let mut pieces = Vec::new();
+    let mut unread = Vec::new();
+    let mut unmeasured_seams = Vec::new();
+    for kernel::UnmeasuredBetween { edges, along } in &report.unmeasured_seams {
+        let row = ContinuityUnmeasured::between([first, second], edges[0], other_side(edges, along), samples, tolerances);
+        unmeasured_seams.push(contract::UnmeasuredSeam {
+            bodies: names.clone(),
+            edges: *edges,
+            faces: row.details.faces.clone(),
+            edge_fractions: *along,
+        });
+        unread.push(row);
+    }
     let mut open = Vec::new();
     for piece in &report.open {
         let body = if piece.body == 0 { first } else { second };
@@ -1970,6 +1989,7 @@ fn continuity_between(s: &mut Session, p: &Value, samples: usize, tolerances: ke
     show_continuity(s);
     let worst = match summary.worst() {
         // Nothing passes that was not measured whole.
+    s.continuity_unmeasured.extend(unread);
         Some(worst) if open.is_empty() && summary.unmeasured == 0 => match worst {
             kernel::SeamVerdict::Smooth => contract::BetweenVerdict::Smooth,
             kernel::SeamVerdict::CurvatureJump => contract::BetweenVerdict::CurvatureJump,
@@ -2004,6 +2024,7 @@ fn continuity_between(s: &mut Session, p: &Value, samples: usize, tolerances: ke
     })
     .map_err(|e| bad(cmd, e.to_string()))
 }
+        unmeasured_seams,
 
 /// The open edges of `body` that `picks` mean (none: all of them), for a measurement between two
 /// bodies: refused, with the body named, where it has none to measure along.

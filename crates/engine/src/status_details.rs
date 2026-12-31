@@ -199,6 +199,10 @@ pub struct ContinuityUnmeasuredDetail {
     #[serde(skip)]
     pub(crate) geometry_key: Option<u64>,
     #[serde(skip)]
+    /// The other body's edge it runs along, for a seam between two bodies; absent for an edge
+    /// inside `body`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub between: Option<ContinuityBetween>,
     pub(crate) feature: u64,
 }
 
@@ -260,7 +264,8 @@ impl crate::Session {
             .iter()
             .map(|edge| {
                 let mut detail = edge.details.clone();
-                detail.current = current(world.as_deref(), &detail.body, detail.geometry_key, detail.feature);
+                detail.current = current(world.as_deref(), &detail.body, detail.geometry_key, detail.feature)
+                    && detail.between.as_ref().is_none_or(|between| between.search.current(world.as_deref()));
                 detail
             })
             .collect()

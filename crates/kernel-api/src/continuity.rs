@@ -536,6 +536,16 @@ pub struct OpenPiece {
     pub points: Vec<Vec3>,
 }
 
+/// Where an open edge of each of two bodies runs along the other and no station could be measured: a
+/// face has no tangent plane or no derivatives all along it. Neither a pass nor a failure.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct UnmeasuredBetween {
+    /// Each body's edge there, as [`SeamBetween::edges`].
+    pub edges: [usize; 2],
+    /// The part of each edge, as [`SeamBetween::along`].
+    pub along: [[f64; 2]; 2],
+}
+
 /// The seams between two separate bodies, and what is open beside them.
 #[derive(Clone, Debug, Serialize)]
 pub struct BetweenReport {
@@ -546,8 +556,11 @@ pub struct BetweenReport {
     /// Open edges of the two bodies that run along no edge of the other body within the search
     /// distance and were not asked for: their outline, and edges farther off, not told apart.
     pub skipped: usize,
-    /// Pairs of edges that meet at both ends but part by more than the search distance between
-    /// them, or no station of which could be measured. Their edges are in `open`. A pair farther
-    /// apart than the search distance at its ends too is not one.
+    /// Pairs of edges that run along each other with no station that could be measured. That part of
+    /// their edges is not in `open`.
+    pub unmeasured_seams: Vec<UnmeasuredBetween>,
+    /// How many pairs of edges have no measurement: those of `unmeasured_seams`, and those that meet
+    /// at both ends but part by more than the search distance between them, whose edges are in
+    /// `open`. A pair farther apart than the search distance at its ends too is not one.
     pub unmeasured: usize,
 }

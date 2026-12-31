@@ -2844,8 +2844,8 @@ pub struct ContinuitySeam {
     pub details: status_details::ContinuityDetail,
 }
 
-/// An edge `inspect.continuity` was asked for and could measure at none of its stations: a face has
-/// no tangent plane or no derivatives along it. View state only: the design is untouched.
+/// An edge `inspect.continuity` was asked for, or a seam it found between two bodies, and could
+/// measure at none of its stations: a face has no tangent plane or no derivatives along it. View state only: the design is untouched.
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct ContinuityUnmeasured {
     /// Points along the edge, in world coordinates.
@@ -2857,8 +2857,30 @@ pub struct ContinuityUnmeasured {
 impl ContinuityUnmeasured {
     /// Edge `edge` of `body`, for which `samples` stations were asked, judged with `tolerances`.
     pub fn of(body: &solidcraft_doc::ModelBody, edge: usize, samples: usize, tolerances: kernel::ContinuityTolerances) -> Self {
+        Self::along(body, edge, [0.0, 1.0], samples, tolerances)
+    }
+
+    /// The part `of_edge` (fractions of it) of edge `edge` of the first of `bodies`, where it runs
+    /// along the edge of the second that `between` names; `faces`: each body's face there.
+    pub fn between(
+        bodies: [&solidcraft_doc::ModelBody; 2],
+        edge: usize,
+        between: status_details::ContinuityBetween,
+        samples: usize,
+        tolerances: kernel::ContinuityTolerances,
+    ) -> Self {
+        let [body, other] = bodies;
+        let mut unmeasured = Self::along(body, edge, between.edge_fractions[0], samples, tolerances);
+        unmeasured.details.faces.truncate(1);
+        unmeasured.details.faces.extend(other.body.topology().edge_faces(between.edge).first());
+        unmeasured.details.between = Some(between);
+        unmeasured
+    }
+
+    fn along(body: &solidcraft_doc::ModelBody, edge: usize, [from, to]: [f64; 2], samples: usize, tolerances: kernel::ContinuityTolerances) -> Self {
         let points = body.body.edge_curve(edge).map_or_else(Vec::new, |curve| {
-            let [t0, t1] = curve.interval();
+            let [start, end] = curve.interval();
+            let [t0, t1] = [from, to].map(|f| start + (end - start) * f);
             let steps = samples.saturating_sub(1).max(1);
             (0..=steps).filter_map(|k| curve.point(t0 + (t1 - t0) * k as f64 / steps as f64)).collect()
         });
@@ -2868,6 +2890,7 @@ impl ContinuityUnmeasured {
                 body: body.name.clone(),
                 edge,
                 faces: body.body.topology().edge_faces(edge),
+                between: None,
                 samples,
                 gap_tolerance_mm: tolerances.gap_mm,
                 angle_tolerance_deg: tolerances.angle_deg,

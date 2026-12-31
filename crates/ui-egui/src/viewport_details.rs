@@ -9,7 +9,9 @@ use solidcraft_engine::{
     Sel,
     geom::prelude::*,
     schema::surface_analysis::ZebraPattern,
-    status_details::{ContinuityDetail, ContinuityOpenDetail, ContinuitySearch, ContinuitySide, ContinuityUnmeasuredDetail, SeamLimit},
+    status_details::{
+        ContinuityBetween, ContinuityDetail, ContinuityOpenDetail, ContinuitySearch, ContinuitySide, ContinuityUnmeasuredDetail, SeamLimit,
+    },
     status_items::{StatusItem, StatusSetting},
 };
 
@@ -60,15 +62,22 @@ fn build_direction(direction: [f64; 3]) -> DetailValue {
 }
 
 fn record_id(row: &ContinuityDetail) -> String {
-    match &row.between {
-        // One edge can meet several of the other body's: the part it runs over tells them apart.
-        Some(other) => json!([row.body, row.edge, other.body, other.edge, other.edge_fractions]).to_string(),
-        None => json!([row.body, row.edge]).to_string(),
-    }
+    edge_id(&row.body, row.edge, row.between.as_ref())
 }
 fn record_label(row: &ContinuityDetail) -> String {
-    let seam = msg!("ui.details_seam", body = &row.body, edge = &row.edge.to_string()).tr();
-    match &row.between {
+    edge_label(&row.body, row.edge, row.between.as_ref())
+}
+/// Edge `edge` of `body`, or the seam from it to the edge of another body `between` names.
+fn edge_id(body: &str, edge: usize, between: Option<&ContinuityBetween>) -> String {
+    match between {
+        // One edge can meet several of the other body's: the part it runs over tells them apart.
+        Some(other) => json!([body, edge, other.body, other.edge, other.edge_fractions]).to_string(),
+        None => json!([body, edge]).to_string(),
+    }
+}
+fn edge_label(body: &str, edge: usize, between: Option<&ContinuityBetween>) -> String {
+    let seam = msg!("ui.details_seam", body = body, edge = &edge.to_string()).tr();
+    match between {
         Some(other) => {
             let other = msg!("ui.details_seam", body = &other.body, edge = &other.edge.to_string()).tr();
             msg!("ui.details_seam_between", first = &seam, second = &other).tr()
@@ -97,7 +106,7 @@ impl Record {
     fn id(&self) -> String {
         match self {
             Record::Seam(row) => record_id(row),
-            Record::Unmeasured(row) => json!([row.body, row.edge]).to_string(),
+            Record::Unmeasured(row) => edge_id(&row.body, row.edge, row.between.as_ref()),
             // One edge can leave the same part open beside each of several bodies.
             Record::Open(row) => {
                 let beside: Vec<&String> = row.search.bodies.iter().map(|side| &side.body).filter(|body| **body != row.body).collect();
@@ -110,7 +119,7 @@ impl Record {
         match self {
             Record::Seam(row) => record_label(row),
             Record::Open(row) => msg!("ui.details_seam", body = &row.body, edge = &row.edge.to_string()).tr(),
-            Record::Unmeasured(row) => msg!("ui.details_seam", body = &row.body, edge = &row.edge.to_string()).tr(),
+            Record::Unmeasured(row) => edge_label(&row.body, row.edge, row.between.as_ref()),
         }
     }
 
@@ -127,17 +136,18 @@ impl Record {
         match self {
             Record::Seam(row) => row.between.as_ref().map(|between| &between.search),
             Record::Open(row) => Some(&row.search),
-            Record::Unmeasured(_) => None,
+            Record::Unmeasured(row) => row.between.as_ref().map(|between| &between.search),
         }
     }
 
     /// The faces it lies between, each with its body: a seam's two sides. An open piece has none.
     fn sides(&self) -> Vec<(&str, usize)> {
-        let (bodies, faces) = match self {
-            Record::Seam(row) => ([row.body.as_str(), row.between.as_ref().map_or(&row.body, |between| &between.body)], &row.faces),
+        let (body, between, faces) = match self {
+            Record::Seam(row) => (&row.body, &row.between, &row.faces),
             Record::Open(_) => return Vec::new(),
-            Record::Unmeasured(row) => ([row.body.as_str(); 2], &row.faces),
+            Record::Unmeasured(row) => (&row.body, &row.between, &row.faces),
         };
+        let bodies = [body.as_str(), between.as_ref().map_or(body, |between| &between.body)];
         bodies.into_iter().zip(faces.iter().copied()).collect()
     }
 
@@ -771,12 +781,13 @@ fn axis_value(value: &DetailValue) -> Option<[f64; 3]> {
 
 /// The points of the record `id` names, while its geometry still is as measured.
 fn target_points<'s>(session: &'s solidcraft_engine::Session, id: &str) -> Option<&'s [cad_values::Vec3]> {
+    let unmeasured = session.continuity_unmeasured.iter().zip(session.continuity_unmeasured_details());
+    let unmeasured = unmeasured.into_iter().find(|(_, row)| row.current && edge_id(&row.body, row.edge, row.between.as_ref()) == id);
+    if let Some((edge, _)) = unmeasured {
+        return Some(&edge.points);
+    }
     if let Ok((body, edge)) = serde_json::from_str::<(String, usize)>(id) {
-        let unmeasured = || {
-            let rows = session.continuity_unmeasured.iter().zip(session.continuity_unmeasured_details());
-            rows.into_iter().find(|(_, row)| row.current && row.body == body && row.edge == edge).map(|(edge, _)| edge.points.as_slice())
-        };
-        return session.continuity_target_points(&body, edge).or_else(unmeasured);
+        return session.continuity_target_points(&body, edge);
     }
     let seam = session.continuity.iter().zip(session.continuity_details()).find(|(_, row)| row.current && record_id(row) == id);
     if let Some((seam, _)) = seam {

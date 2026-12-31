@@ -52,7 +52,7 @@ const MAX_PICKS: usize = 512;
 /// What a seam measurement is asked and answers, as values: the interface's.
 pub use solidcraft_kernel_api::continuity::{
     BetweenReport, ContinuityReport, ContinuityTolerances, DEFAULT_SAMPLES, DEFAULT_SEARCH_MM, EdgePick, MAX_SAMPLES, MIN_SAMPLES, OpenPiece,
-    SeamBetween, SeamReport, SeamStation, SeamVerdict, SeamWorst,
+    SeamBetween, SeamReport, SeamStation, SeamVerdict, SeamWorst, UnmeasuredBetween,
 };
 
 /// One value per order a seam is tested for, G0 … G4: the gap, the normal angle, and the jumps of
@@ -242,7 +242,8 @@ pub fn seams_between(
             )
         })
         .map_err(|e| between_failure(WHAT, e))?;
-        let mut unmeasured = found.unproved.len().saturating_add(found.unmeasured.len());
+        let mut unmeasured_seams: Vec<UnmeasuredBetween> =
+            found.unmeasured.iter().map(|seam| UnmeasuredBetween { edges: seam.meet.edges, along: seam.along }).collect();
         let mut seams = Vec::with_capacity(found.seams.len());
         for seam in found.seams {
             let measured = seam.report.stations.iter().map(|s| {
@@ -252,7 +253,7 @@ pub fn seams_between(
             });
             match seam_report(seam.report.edge, Some(seam.length_mm), samples, measured, tolerances) {
                 Some(report) => seams.push(SeamBetween { edges: seam.edges, along: seam.along, report }),
-                None => unmeasured = unmeasured.saturating_add(1),
+                None => unmeasured_seams.push(UnmeasuredBetween { edges: seam.edges, along: seam.along }),
             }
         }
         let open = found
@@ -266,7 +267,8 @@ pub fn seams_between(
                 points: piece.points.into_iter().map(Vec3::from).collect(),
             })
             .collect();
-        Ok(BetweenReport { seams, open, skipped: found.alone, unmeasured })
+        let unmeasured = found.unproved.len().saturating_add(unmeasured_seams.len());
+        Ok(BetweenReport { seams, open, skipped: found.alone, unmeasured_seams, unmeasured })
     })
 }
 
@@ -838,6 +840,26 @@ mod tests {
         let stopped = stop.within(measured);
         assert!(matches!(stopped, Err(KernelError::Stopped(_))), "{stopped:?}");
         assert_eq!(seams(measured()).len(), 1);
+    }
+
+    /// Two walls in line whose common edge has no derivatives on one of them (the wall from x = 10 is
+    /// held as the spline over the same rectangle whose first two rows of points lie on x = 10): the
+    /// pair of edges is named as not measured over the whole of each, and neither edge is open.
+    #[test]
+    fn a_seam_between_two_bodies_without_derivatives_is_named_and_not_open() {
+        let mut record = wall(10.0, 20.0).record().clone();
+        let row = |x: f64| vec![[x, 0.0, 0.0], [x, 0.0, 8.0]];
+        record.faces[0].surface = b::Surface::Spline {
+            u_knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            v_knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: vec![row(10.0), row(10.0), row(20.0)],
+        };
+        record.faces[0].domain = [[0.0, 1.0], [0.0, 1.0]];
+        let (first, still) = (wall(0.0, 10.0), Body::from_record_unheld(record).unwrap());
+        let edge = |body: &Body| pick_open_edges(body, &[EdgePick::Point(Vec3::new(10.0, 0.0, 4.0))]).unwrap()[0];
+        let r = seams_between([&first, &still], [&[], &[]], DEFAULT_SEARCH_MM, 33, tolerances()).unwrap();
+        assert_eq!(r.unmeasured_seams, [UnmeasuredBetween { edges: [edge(&first), edge(&still)], along: [[0.0, 1.0]; 2] }]);
+        assert_eq!((r.unmeasured, r.seams.len(), r.open.len(), r.skipped), (1, 0, 0, 6));
     }
 
     /// An edge named by its index needs no curve: a body whose kernel gives its topology and has
