@@ -12,7 +12,7 @@
 //! curve runs askew into its corner, it is carried on along its own end tangent by a straight
 //! edge too. Where a neighbour carried on does not meet the moved edge even so, the moved edge ends
 //! square to itself at a rounded corner, or on a neighbour that itself heads outward (module
-//! `ends`). Every other edge and every inner loop is kept. The face is built again on a
+//! `ends`; how far it may follow that one: [`InsideCorner`]). Every other edge and every inner loop is kept. The face is built again on a
 //! copy of its plane (its domain widened to hold the new trim, its frame and orientation
 //! kept), and the result is checked valid.
 //!
@@ -81,10 +81,11 @@ pub struct TrimExtension {
     /// Its face, on a copy of the old face's plane.
     pub face: FaceId,
     /// Each old edge of the face and its edge in the new body (the picked edge's is the moved
-    /// edge; a straight neighbour's the lengthened edge). A neighbour the moved edge ran along to
-    /// its other end is gone, and has no entry.
+    /// edge; a straight neighbour's the lengthened edge). An edge the moved edge ran along to its
+    /// other end is gone, and has no entry.
     pub edges: Vec<(EdgeId, EdgeId)>,
-    /// The straight edges added along a curved neighbour's tangent, or the moved edge's.
+    /// The straight edges added along a curved neighbour's tangent, on from the end of one the
+    /// moved edge ran past, or along the moved edge's.
     pub added: Vec<EdgeId>,
     /// Those of `added` that carry the moved edge on past its own ends: the picked edge moved out,
     /// as much as its entry in `edges` is.
@@ -458,8 +459,9 @@ fn crossings(
 ///   its ends, neighbours that cross before the distance, a moved edge that crosses the face's
 ///   other edges or that the kernel's check refuses;
 /// - `ExtendRefused`, naming no distance, for a distance too long for the face: a curved edge's
-///   offset folds ([`ExtendRefusal::Folds`]), or it runs past the other end of a neighbour that
-///   heads outward or across the outline ([`ExtendRefusal::CrossesOutline`]);
+///   offset folds ([`ExtendRefusal::Folds`]), or it runs past the end of a neighbour that heads
+///   outward, and of the edges that run on smoothly from it, or across the outline
+///   ([`ExtendRefusal::CrossesOutline`]);
 /// - `NotConverged`: a spline edge whose offset is not within a tenth of the tolerance;
 /// - those of the curve, intersection and face constructors.
 pub fn extend_trim(
@@ -469,13 +471,44 @@ pub fn extend_trim(
     e: EdgeId,
     distance: f64,
 ) -> Result<TrimExtension> {
+    extend_trim_at_corners(k, b, f, e, distance, InsideCorner::SmoothRun)
+}
+
+/// How far the moved edge may go at an inside corner, where the edge beside it heads outward too
+/// and the moved edge ends on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InsideCorner {
+    /// To the other end of the edge beside it.
+    OneEdge,
+    /// On along the edges that run on smoothly from that one: a rounded corner is filled, and the
+    /// moved edge ends on the wall after it.
+    SmoothRun,
+    /// On past the last of those too, the wall carried on straight from its end to the moved edge.
+    /// The strip then has a free side past the wall. For a face that a target cuts back
+    /// afterwards: what it keeps can end on the wall though the moved edge passed the wall's end.
+    PastTheRun,
+}
+
+/// [`extend_trim`], the moved edge going at an inside corner as far as `inside` says.
+///
+/// # Errors
+///
+/// Those of [`extend_trim`].
+pub fn extend_trim_at_corners(
+    k: &mut Kernel,
+    b: &Brep,
+    f: FaceId,
+    e: EdgeId,
+    distance: f64,
+    inside: InsideCorner,
+) -> Result<TrimExtension> {
     if !(distance.is_finite() && distance > 0.0) {
         return Err(SolidError::invalid_input(
             OP,
             "a distance not finite and positive",
         ));
     }
-    let g = grown(k, b, f, e, Move::By(distance))?;
+    let g = grown(k, b, f, e, Move::By(distance, inside))?;
     build_checked(k, g)
 }
 
@@ -642,8 +675,8 @@ pub fn extend_circular_rim(
 /// How far the picked edge moves: by a distance, or (a straight edge) to pass through a point.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Move {
-    /// Outward by this distance.
-    By(f64),
+    /// Outward by this distance, as far at an inside corner as the second says.
+    By(f64, InsideCorner),
     /// Outward, parallel, to pass through this point, which one of its carried neighbours must
     /// meet it at.
     Through(Point3),
@@ -759,7 +792,7 @@ pub(crate) fn grown(k: &Kernel, b: &Brep, f: FaceId, e: EdgeId, how: Move) -> Re
     let n = outer.len();
     let straight = is_straight(&picked.curve, tol)?;
     let distance = match how {
-        Move::By(d) => d,
+        Move::By(d, _) => d,
         Move::Through(p) => {
             if !straight || n < 3 {
                 return Err(unsupported(
@@ -857,17 +890,19 @@ pub(crate) fn grown(k: &Kernel, b: &Brep, f: FaceId, e: EdgeId, how: Move) -> Re
         // a curved moved edge met the wrong way round: the neighbours have crossed before it
         let crossed = matches!(&met, [Some(first), Some(second)]
             if !straight && (second.t > first.t) != picked.same);
-        let (first, second) = match met {
-            [Some(first), Some(second)] if !crossed => (first, second),
+        let (first, second) = match (met, how) {
+            ([Some(first), Some(second)], _) if !crossed => (first, second),
             // moved through a point, the neighbours are carried, and so is the one neighbour of a
             // loop of two edges, at both its ends
-            _ if matches!(how, Move::Through(_)) || n == 2 => return Err(never()),
-            [first, second] => {
+            (_, Move::Through(_)) => return Err(never()),
+            _ if n == 2 => return Err(never()),
+            ([first, second], Move::By(_, inside)) => {
                 let asked = ends::Asked {
                     picked: &picked,
                     round: &round,
                     moved: &run,
                     met: [first, second].map(|met| met.is_some() && !crossed),
+                    inside,
                     normal,
                     distance,
                     size,

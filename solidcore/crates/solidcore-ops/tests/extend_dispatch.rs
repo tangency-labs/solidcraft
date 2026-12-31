@@ -983,3 +983,51 @@ fn an_offset_that_cannot_be_built_keeps_the_middle_extension_and_says_so() {
         }
     }
 }
+
+/// The step of the flat L (0, 0) (40, 0) (40, 10) (20, 10) (20, 25) (0, 25) moved up 20, past the wall
+/// beside it, whose top is 15 up. By a distance, and to a target, that is refused as crossing the
+/// outline; to a target past walls it ends on the wall's line, at (20, 30), the wall's top kept. Up 12
+/// all of them end on the wall, at (20, 22).
+#[test]
+fn a_flat_sheets_step_goes_past_the_wall_beside_it_only_where_it_may() {
+    let corners = [
+        [0.0, 0.0, 0.0],
+        [40.0, 0.0, 0.0],
+        [40.0, 10.0, 0.0],
+        [20.0, 10.0, 0.0],
+        [20.0, 25.0, 0.0],
+        [0.0, 25.0, 0.0],
+    ];
+    let sides: Vec<Curve> = (0..6)
+        .map(|i| line(corners[i], corners[(i + 1) % 6]))
+        .collect();
+    let sheet = planar_faces(&sides).unwrap();
+    let (_, order) = sheet.to_record().unwrap();
+    let step = edge_through(&sheet, &order, [30.0, 10.0, 0.0]);
+    let moved = |d: f64, m: Measure| {
+        extend_sheet_measured(&sheet, &order, step, d, Continuation::Natural, m).map(|(b, _)| b)
+    };
+    let held = [Measure::AllAlong, Measure::AtMiddle, Measure::ToTarget];
+    for m in held.into_iter().chain([Measure::ToTargetPastWalls]) {
+        let out = moved(12.0, m).unwrap_or_else(|e| panic!("{m:?}: {e:?}"));
+        assert_eq!(vertices(&out).len(), 6, "{m:?}");
+        assert!(has_vertex(&out, [20.0, 22.0, 0.0]), "{m:?}");
+    }
+    for m in held {
+        assert!(
+            matches!(
+                moved(20.0, m),
+                Err(Error::TooFar {
+                    why: ExtendRefusal::CrossesOutline,
+                    ..
+                })
+            ),
+            "{m:?}"
+        );
+    }
+    let out = moved(20.0, Measure::ToTargetPastWalls).unwrap();
+    assert_eq!(vertices(&out).len(), 6);
+    for p in [[20.0, 25.0, 0.0], [20.0, 30.0, 0.0], [40.0, 30.0, 0.0]] {
+        assert!(has_vertex(&out, p), "no corner at {p:?}");
+    }
+}
