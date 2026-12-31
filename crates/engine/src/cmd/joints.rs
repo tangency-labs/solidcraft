@@ -86,6 +86,9 @@ pub static COMMANDS: &[CommandSpec] = &[
          b's z against a's as two faces meet - two plane or axis datums mate aligned, each part keeping its side of the datum, and flip mates them; \
          true: b's z along a's, so two origins given at one point with the same z and x stay as they are; \
          a point origin without x takes its x from z, so give x on both, or use joint.as_built, to keep a turned part where it is); \
+         match_planar_faces?: bool (planar joint between two planar faces only: a stays, b moves as little as possible, flip reverses the nearest facing, offset is taken from b's current side); \
+         match_round_faces?: bool (cylindrical joint between two round references only: a stays, the axes meet with the least turn of b, flip reverses the nearest facing, and sliding and turning along the axis remain free); \
+         match_tangent_faces?: bool (line on plane joint between one planar face and one cylindrical wall: a stays, the wall is tangent along its axis, offset is the surface gap, flip changes the side of the plane); \
          reverse?: bool (default false; a revolute joint only: larger values turn b clockwise about a's z instead of anticlockwise, with its limits, drives and motion along); \
          offset_x?, offset_y?: lateral mm in a's frame or an expression the joint follows; offset?: mm or an expression; angle?: deg or an expression (an angle relation's tilt from mated; for other joints a fixed turn about the joint's axis that `values` start from and don't include, and the default \
          is none, or a half turn where that turns b less, so faces that already meet stay as they are); name?; quiet?: bool (leave \
@@ -262,10 +265,22 @@ pub fn resolve(s: &mut Session) -> joints::Solution {
 
 /// Update placements after an edit without computing a DOF report that the caller discards.
 /// Expressions and geometry-dependent couplings are refreshed just as in [`resolve`].
-pub fn place(s: &mut Session) -> joints::Solution {
+/// `stood`: where the parts were before the edit moved some of them
+/// ([`joints::solve_after_moves`]), `None` where it moved none.
+pub(crate) fn place(s: &mut Session, mut stood: Option<BTreeMap<u64, solidcraft_doc::Mat>>) -> joints::Solution {
     reexpress(s);
     recouple(s);
-    settle_cams(s, |s| place_holding(s, &BTreeMap::new()))
+    // A later round starts from where the first left the parts, which no move has changed since.
+    settle_cams(s, |s| match stood.take() {
+        Some(stood) => {
+            #[cfg(test)]
+            solve_counts::record(joints::Analysis::Placement);
+            let sol = joints::solve_after_moves(&s.doc, &stood, &s.model.state(), &BTreeMap::new(), joints::Analysis::Placement);
+            apply_solution(s, &sol, false);
+            sol
+        }
+        None => place_holding(s, &BTreeMap::new()),
+    })
 }
 
 /// After a Move/Copy moved bodies inside `components` (#26624): the joints with a side on one of
@@ -376,6 +391,9 @@ fn reexpressed(doc: &Document, st: &ModelState) -> Reexpressed {
             let (xy, mut o, a, mut q) = joints::expressed(&params, j).ok()?;
             if j.constraint == Some(joints::Constraint::Tangent) {
                 o += doc.origin_radius(st, &j.b).ok()?;
+                if is_model_round_wall_axis(&j.b.snap) && j.flip {
+                    o = -o;
+                }
             }
             // The limits first, so the values are held to the limits as they are now (#20242).
             let limits = joints::expressed_limits(&params, j).ok()?;
@@ -2110,8 +2128,15 @@ fn sketch_origin(s: &Session, v: &Value, cmd: &str) -> Result<JointOrigin> {
 }
 
 /// A joint origin from parameters: a named origin, or a snap given in world coordinates.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CircleOriginMode {
+    End,
+    EitherFacing,
+    Axis,
+}
+
 pub(crate) fn origin_param(s: &Session, v: Option<&Value>, cmd: &str) -> Result<JointOrigin> {
-    origin_param_with_options(s, v, cmd, false)
+    origin_param_with_options(s, v, cmd, CircleOriginMode::End)
 }
 
 /// [`origin_param`] for assembly constraints: when a `circle` origin is given with a `z` hint
@@ -2119,18 +2144,18 @@ pub(crate) fn origin_param(s: &Session, v: Option<&Value>, cmd: &str) -> Result<
 /// cylinder's outward end axis), still keep a coaxial round face or exact circular edge axis
 /// instead of degrading to a static point.
 pub(crate) fn constraint_origin_param(s: &Session, v: Option<&Value>, cmd: &str) -> Result<JointOrigin> {
-    origin_param_with_options(s, v, cmd, true)
+    origin_param_with_options(s, v, cmd, CircleOriginMode::EitherFacing)
 }
 
-fn origin_param_with_options(s: &Session, v: Option<&Value>, cmd: &str, allow_opposite_circle_axis: bool) -> Result<JointOrigin> {
-    let origin = read_origin_param(s, v, cmd, allow_opposite_circle_axis)?;
+fn origin_param_with_options(s: &Session, v: Option<&Value>, cmd: &str, circle_mode: CircleOriginMode) -> Result<JointOrigin> {
+    let origin = read_origin_param(s, v, cmd, circle_mode)?;
     if persistent_alignment(&origin).is_some() {
         check_alignment_path(s, &origin, cmd)?;
     }
     Ok(origin)
 }
 
-fn read_origin_param(s: &Session, v: Option<&Value>, cmd: &str, allow_opposite_circle_axis: bool) -> Result<JointOrigin> {
+fn read_origin_param(s: &Session, v: Option<&Value>, cmd: &str, circle_mode: CircleOriginMode) -> Result<JointOrigin> {
     let v = v.ok_or_else(|| bad(cmd, "joint origins `a` and `b` are required"))?;
     if let Some(m) = v.as_object() {
         crate::schema::joints::check_slot_faces(m).map_err(|e| bad(cmd, e))?;
@@ -2169,14 +2194,14 @@ fn read_origin_param(s: &Session, v: Option<&Value>, cmd: &str, allow_opposite_c
             let later = |path: &Vec<u64>| path.last() == Some(&id) && !joints::origin_anchor(&s.doc, path).1.is_empty();
             if let Some(path) = placement_at(s, world).filter(later) {
                 let on_part = in_first_placement(s, v, &path, cmd)?;
-                let o = origin_on_part(s, &on_part, cmd, allow_opposite_circle_axis)?;
+                let o = origin_on_part(s, &on_part, cmd, circle_mode)?;
                 // Kept with the copy's path, as a pick that names its placement is, so it resolves
                 // on the copy picked, not on the part's first placement.
                 let (occurrence, inside) = joints::origin_anchor(&s.doc, &path);
                 return Ok(JointOrigin { occurrence, inside, snap: o.snap });
             }
         }
-        return origin_on_part(s, v, cmd, allow_opposite_circle_axis).map_err(|e| nested_pick_hint(s, v, world, e, cmd, allow_opposite_circle_axis));
+        return origin_on_part(s, v, cmd, circle_mode).map_err(|e| nested_pick_hint(s, v, world, e, cmd, circle_mode));
     };
     let (occurrence, inside) = joints::origin_anchor(&s.doc, &path);
     // Validate and resolve any `snap` on a between-faces origin whose placement is a repeated
@@ -2224,7 +2249,7 @@ fn read_origin_param(s: &Session, v: Option<&Value>, cmd: &str, allow_opposite_c
     }
     // A part in a sub-assembly placed more than once is found on its first placement, then the
     // origin goes on the copy it was picked on (#11426).
-    let mut o = origin_on_part(s, &on_part, cmd, allow_opposite_circle_axis)?;
+    let mut o = origin_on_part(s, &on_part, cmd, circle_mode)?;
     if let Some(inner) = named_inner_snap
         && let Snap::BetweenFaces { snap, .. } = &mut o.snap
     {
@@ -2238,7 +2263,7 @@ fn read_origin_param(s: &Session, v: Option<&Value>, cmd: &str, allow_opposite_c
 /// occurrence (a sub-assembly's part): the refusal names that part and the `occurrence` and
 /// `path` it is found by, once that origin is checked to be read there. Nothing else changes: the
 /// origin is still refused, not put on the part inside.
-fn nested_pick_hint(s: &Session, v: &Value, world: Option<Vec3>, e: EngineError, cmd: &str, allow_opposite_circle_axis: bool) -> EngineError {
+fn nested_pick_hint(s: &Session, v: &Value, world: Option<Vec3>, e: EngineError, cmd: &str, circle_mode: CircleOriginMode) -> EngineError {
     let EngineError::BadParams { msg, .. } = &e else { return e };
     let (Some(world), Some(given)) = (world, v.get("occurrence")) else { return e };
     let Ok(given) = occurrence_id(s, Some(given), cmd) else { return e };
@@ -2251,7 +2276,7 @@ fn nested_pick_hint(s: &Session, v: &Value, world: Option<Vec3>, e: EngineError,
         m.insert("occurrence".into(), json!(inner));
         m.insert("path".into(), json!(path));
     }
-    if origin_param_with_options(s, Some(&on_inner), cmd, allow_opposite_circle_axis).is_err() {
+    if origin_param_with_options(s, Some(&on_inner), cmd, circle_mode).is_err() {
         return e;
     }
     let ids = path.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
@@ -2314,7 +2339,7 @@ fn read_inner_snap(s: &Session, snap_val: &Value, occurrence: u64, cmd: &str) ->
         m.remove("path");
         m.insert("occurrence".into(), json!(occurrence));
     }
-    let inner = read_origin_param(s, Some(&inner_val), cmd, false)?;
+    let inner = read_origin_param(s, Some(&inner_val), cmd, CircleOriginMode::End)?;
     if !inner.inside.is_empty() || inner.occurrence != occurrence {
         return Err(bad(cmd, "between-faces `snap` must be on the same occurrence"));
     }
@@ -2325,10 +2350,11 @@ fn read_inner_snap(s: &Session, snap_val: &Value, occurrence: u64, cmd: &str) ->
 }
 
 /// [`origin_param`] for a snap on one occurrence's own component, read at its first placement.
-fn origin_on_part(s: &Session, v: &Value, cmd: &str, allow_opposite_circle_axis: bool) -> Result<JointOrigin> {
+fn origin_on_part(s: &Session, v: &Value, cmd: &str, circle_mode: CircleOriginMode) -> Result<JointOrigin> {
+    let allow_opposite_circle_axis = circle_mode == CircleOriginMode::EitherFacing;
     // A face given by its name, as `model.faces` lists it.
     if let Some((what, name)) = ["face", "circle"].iter().find_map(|k| v.get(*k).and_then(Value::as_str).map(|n| (*k, n))) {
-        return origin_by_name(s, v, what, name, cmd);
+        return origin_by_name(s, v, what, name, cmd, circle_mode);
     }
     let faces = crate::schema::joints::faces_param(v).map_err(|e| bad(cmd, e))?;
     let pick = ["face", "circle", "edge", "point"].iter().find_map(|k| v.get(*k).and_then(vec3).map(|p| (*k, p)));
@@ -2382,6 +2408,27 @@ fn origin_on_part(s: &Session, v: &Value, cmd: &str, allow_opposite_circle_axis:
                     face = None;
                 }
                 let face_is_round = face.as_deref().is_some_and(|n| joints::face_is_round(&s.doc, &st, component, pick, n));
+                if circle_mode == CircleOriginMode::Axis && (what == "circle" || face_is_round) {
+                    let axis = given_z(v, &local_dir, cmd)?;
+                    // A wall pick takes its own axis directly. A circular rim or centre pick may
+                    // identify a wall by its end, but the joint keeps the wall, not the end.
+                    let wall = face.filter(|_| face_is_round).or_else(|| {
+                        joints::round_ends_at(&s.doc, &st, component, pick, axis)
+                            .into_iter()
+                            .find_map(|snap| if let Snap::CircleCenter { face, .. } = snap { face } else { None })
+                    });
+                    let snap = if let Some(wall) = wall {
+                        joints::round_face_axis(&s.doc, &st, component, pick, &wall, x).map_err(|e| bad(cmd, e.to_string()))?
+                    } else {
+                        let mut snap = joints::round_edge_axis_at(&s.doc, &st, component, pick, axis)
+                            .ok_or_else(|| bad(cmd, "pick a cylindrical wall or a circular edge"))?;
+                        if let Snap::Axis { x: alignment, .. } = &mut snap {
+                            *alignment = x;
+                        }
+                        snap
+                    };
+                    return settle(s, JointOrigin::new(occurrence, snap), v, cmd);
+                }
                 // A circle given by its centre, where no round face lies (#393): the round end centred
                 // there, by its face's name and its end's, before the nearest wall (or a flat face
                 // holding the rim) could take it and keep only the pick (which would not follow the
@@ -2694,7 +2741,7 @@ pub(crate) fn component_of(s: &Session, occurrence: u64) -> u64 {
 /// A joint origin on a face given by its name (`face: "<name>"`: its centre; `circle: "<name>"`:
 /// a round end of it), on `body?`, of `occurrence?` (default: the first occurrence of the
 /// face's component).
-fn origin_by_name(s: &Session, v: &Value, what: &str, name: &str, cmd: &str) -> Result<JointOrigin> {
+fn origin_by_name(s: &Session, v: &Value, what: &str, name: &str, cmd: &str, circle_mode: CircleOriginMode) -> Result<JointOrigin> {
     if name.is_empty() || name.len() > MAX_FACE_NAME {
         return Err(bad(cmd, format!("a face name is 1…{MAX_FACE_NAME} characters")));
     }
@@ -2721,7 +2768,9 @@ fn origin_by_name(s: &Session, v: &Value, what: &str, name: &str, cmd: &str) -> 
     let x = x_param(s, v, component, &inv, cmd)?;
     let face = Some(name.to_string());
     let round = what == "circle" || joints::face_is_round(&s.doc, &st, component, pick, name);
-    let snap = if round {
+    let snap = if circle_mode == CircleOriginMode::Axis && round {
+        joints::round_face_axis(&s.doc, &st, component, pick, name, x).map_err(|e| bad(cmd, e.to_string()))?
+    } else if round {
         Snap::CircleCenter { pick, face, end: None, past_chamfer: false, x }
     } else {
         Snap::FaceCenter { pick, face, x, mesh_centre: false }
@@ -3112,17 +3161,34 @@ fn add_joint(s: &mut Session, mut j: Joint, p: &Value, picked: Vec<String>, cmd:
     for side in [&j.a, &j.b] {
         not_placed_by_mirror(s, side, cmd)?;
     }
+    let match_kind = if cmd == "joint.create" {
+        match (
+            bool_(p, "match_planar_faces") == Some(true),
+            bool_(p, "match_round_faces") == Some(true),
+            bool_(p, "match_tangent_faces") == Some(true),
+        ) {
+            (true, false, false) => Some(JointKind::Planar),
+            (false, true, false) => Some(JointKind::Cylindrical),
+            (false, false, true) => Some(JointKind::LineOnPlane),
+            (false, false, false) => None,
+            _ => return Err(bad(cmd, "choose one face matching mode")),
+        }
+    } else {
+        None
+    };
+    let match_faces = match_kind.is_some();
+    let fixed_face = match_kind.map(|kind| match_face_origins(s, &mut j, p, kind, cmd)).transpose()?;
     // Relations, constraints and loop-closing typed joints start where their parts are. A typed joint in
     // an open chain keeps its usual initial values; explicitly supplied values also keep theirs.
     // A joint on a plane or axis side anchors its part to that geometry: it starts where its
     // parts are too, so the part keeps its place on the plane (or along the axis) instead of
     // jumping to the geometry's origin.
-    if p.get("values").is_none()
-        && p.get("value").is_none()
-        && (j.starts_where_it_is() || closes_loop(s, &j) || datum_sided(&j))
-        && let Some(q) = joints::relation_values(&s.doc, &s.model.state(), &j)
-    {
-        j.values = q;
+    if p.get("values").is_none() && p.get("value").is_none() && (match_faces || j.starts_where_it_is() || closes_loop(s, &j) || datum_sided(&j)) {
+        if let Some(q) = joints::relation_values(&s.doc, &s.model.state(), &j) {
+            j.values = q;
+        } else if match_faces {
+            return Err(bad(cmd, "the selected faces could not be matched"));
+        }
     }
     // It starts at its values inside its limits. A value moved to a limit moves the part as it
     // is joined, which the answer says.
@@ -3163,9 +3229,32 @@ fn add_joint(s: &mut Session, mut j: Joint, p: &Value, picked: Vec<String>, cmd:
     // Where every part stood before the joint, for the capture of the move it makes.
     let before: Vec<(u64, solidcraft_doc::Mat)> = s.doc.occurrences.iter().map(|o| (o.id, o.transform)).collect();
     s.doc_mut().assembly.joints.push(j);
-    let mut sol = resolve(s);
-    if sol.conflicts.iter().any(|(c, ..)| *c == id) && close_by_half_turn(s, id, &sol) {
+    let mut sol = if let Some((origin, _)) = &fixed_face
+        && match_kind == Some(JointKind::LineOnPlane)
+    {
+        // Line on plane stores the plane first. The selected stationary side may instead
+        // be the cylinder; prefer that occurrence when solving its floating group.
+        reexpress(s);
+        recouple(s);
+        #[cfg(test)]
+        solve_counts::record(joints::Analysis::DegreesOfFreedom);
+        let sol = joints::solve_preferring_anchor(&s.doc, &s.model.state(), origin.occurrence);
+        apply_solution(s, &sol, true);
+        sol
+    } else {
+        resolve(s)
+    };
+    if !match_faces && sol.conflicts.iter().any(|(c, ..)| *c == id) && close_by_half_turn(s, id, &sol) {
         sol = resolve(s);
+    }
+    if let Some((origin, before)) = fixed_face {
+        let after = s.doc.origin_world(&s.model.state(), &origin).map_err(|e| bad(cmd, e.to_string()))?;
+        let conflicts = sol.conflicts.iter().any(|(c, ..)| *c == id)
+            || sol.conflict_details.iter().any(|detail| detail.joints.iter().any(|(joint, _)| *joint == id))
+            || sol.errors.iter().any(|(joint, ..)| *joint == id);
+        if conflicts || after.iter().flatten().zip(before.iter().flatten()).any(|(a, b)| (a - b).abs() > 1e-8) {
+            return Err(bad(cmd, "the selected faces cannot be matched while the fixed component stays in place"));
+        }
     }
     // Welded parts are fixed to each other: a joint whose loop through a weld can't close would
     // pull them apart, and is refused (the design goes back as after any failed command).
@@ -3202,6 +3291,88 @@ fn add_joint(s: &mut Session, mut j: Joint, p: &Value, picked: Vec<String>, cmd:
     let marker =
         if !moved.is_empty() && bool_(p, "capture").unwrap_or(false) { super::component::capture_now(s, &moved, &[id], &[id])? } else { None };
     reply(cmd, JointAddedResult { solved: solve_report(&sol, p), joint: id, name, marker, warnings, param_warnings: Vec::new() })
+}
+
+/// A line whose supporting geometry is a named cylindrical wall, not its rim.
+fn is_model_round_wall_axis(snap: &Snap) -> bool {
+    matches!(snap, Snap::Axis { axis, .. } if matches!(axis.as_ref(),
+        joints::AxisRef::Target(joints::AxisTarget::Geo { geo: solidcraft_doc::construct::GeoRef::Face { name: Some(_), .. } })))
+}
+
+/// A line taken from the round geometry itself (not a named datum or an explicit frame).
+fn is_model_round_axis(snap: &Snap) -> bool {
+    matches!(
+        snap,
+        Snap::Axis { axis, .. } if matches!(
+            axis.as_ref(),
+            joints::AxisRef::Target(joints::AxisTarget::Geo {
+                geo: solidcraft_doc::construct::GeoRef::Face { .. } | solidcraft_doc::construct::GeoRef::Edge { .. }
+            })
+        )
+    )
+}
+
+/// Set the facing for the nearest match of two face origins and the signed gap for planar
+/// faces. Keep the reference frame to check that the solve does not move the fixed side.
+fn match_face_origins(s: &Session, j: &mut Joint, p: &Value, kind: JointKind, cmd: &str) -> Result<(JointOrigin, solidcraft_doc::Mat)> {
+    let planar = kind == JointKind::Planar;
+    let tangent = kind == JointKind::LineOnPlane;
+    let is_plane = |snap: &Snap| matches!(snap, Snap::FaceCenter { .. });
+    let fits = match kind {
+        JointKind::Planar => is_plane(&j.a.snap) && is_plane(&j.b.snap),
+        JointKind::Cylindrical => is_model_round_axis(&j.a.snap) && is_model_round_axis(&j.b.snap),
+        JointKind::LineOnPlane => {
+            (is_plane(&j.a.snap) && is_model_round_wall_axis(&j.b.snap)) || (is_plane(&j.b.snap) && is_model_round_wall_axis(&j.a.snap))
+        }
+        _ => false,
+    };
+    if j.kind != kind || !fits {
+        return Err(bad(
+            cmd,
+            match kind {
+                JointKind::Planar => "`match_planar_faces` needs a planar joint between two planar faces",
+                JointKind::LineOnPlane => "`match_tangent_faces` needs a line on plane joint between a planar face and a cylindrical wall",
+                _ => "`match_round_faces` needs a cylindrical joint between two round references",
+            },
+        ));
+    }
+    if ["offset_x", "offset_y", "angle"].iter().any(|key| filled(p, key).is_some())
+        || persistent_alignment(&j.a).is_some()
+        || persistent_alignment(&j.b).is_some()
+        || (!planar && ["a", "b"].iter().any(|side| p[*side].get("x").is_some_and(|x| !x.is_null())))
+    {
+        return Err(bad(cmd, "face matching uses only a normal offset and the two face references"));
+    }
+    let st = s.model.state();
+    let fixed = (j.a.clone(), s.doc.origin_world(&st, &j.a).map_err(|e| bad(cmd, e.to_string()))?);
+    if tangent && !is_plane(&j.a.snap) {
+        std::mem::swap(&mut j.a, &mut j.b);
+    }
+    let a = s.doc.origin_world(&st, &j.a).map_err(|e| bad(cmd, e.to_string()))?;
+    let b = s.doc.origin_world(&st, &j.b).map_err(|e| bad(cmd, e.to_string()))?;
+    // Express B in A's resolved frame: its Z direction and position along A's normal
+    // determine the closest facing and which side receives a positive gap.
+    let inverse = solidcraft_doc::mat_inverse(&a).ok_or_else(|| bad(cmd, "joint origin transform"))?;
+    let relative = solidcraft_doc::mat_mul(&inverse, &b);
+    if tangent {
+        // The axis sits one radius plus the surface gap from the plane. Choose its current
+        // side; Flip picks the other side. Store the gap, so radius changes stay tangent.
+        let radius = s.doc.origin_radius(&st, &j.b).map_err(|e| bad(cmd, e.to_string()))?;
+        j.constraint = Some(joints::Constraint::Tangent);
+        j.exprs.offset.get_or_insert_with(|| format!("{} mm", j.offset));
+        j.flip ^= relative[3][2] < -1e-9;
+        j.offset = if j.flip { -(radius + j.offset) } else { radius + j.offset };
+        j.angle = 0.0;
+        return Ok(fixed);
+    }
+    // Two axis origins mate aligned, whereas two face origins mate opposed.
+    j.flip ^= if planar { relative[2][2] > 0.0 } else { relative[2][2] < 0.0 };
+    j.angle = 0.0;
+    if planar && relative[3][2] < -1e-9 {
+        j.offset = -j.offset;
+        j.exprs.offset = j.exprs.offset.take().map(|expr| format!("-({})", solidcraft_doc::expr::without_formula_marker(&expr)));
+    }
+    Ok(fixed)
 }
 
 /// The weld (`W1`, from its joint's name `W1 weld`) on a loop through joint `id` that does not close, if
@@ -3512,8 +3683,13 @@ fn retain_alignment(
 fn joint(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "joint.create";
     let kind = kind_param(p, cmd)?;
-    let a = alignment_param(s, origin_param(s, p.get("a"), cmd)?, p.get("a_alignment"), cmd)?;
-    let b = alignment_param(s, origin_param(s, p.get("b"), cmd)?, p.get("b_alignment"), cmd)?;
+    let circle_mode = if bool_(p, "match_round_faces") == Some(true) || bool_(p, "match_tangent_faces") == Some(true) {
+        CircleOriginMode::Axis
+    } else {
+        CircleOriginMode::End
+    };
+    let a = alignment_param(s, origin_param_with_options(s, p.get("a"), cmd, circle_mode)?, p.get("a_alignment"), cmd)?;
+    let b = alignment_param(s, origin_param_with_options(s, p.get("b"), cmd, circle_mode)?, p.get("b_alignment"), cmd)?;
     let picked = border_picks(s, p, Some(&a), Some(&b));
     let j = new_joint(s, p, kind, a, b, cmd)?;
     add_joint(s, j, p, picked, cmd)
@@ -5884,9 +6060,24 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
             Some(local_shift(s, j, world, cmd)?)
         }
     };
-    // The sides, read as joint.create reads them; a side left out keeps its place.
-    let a = p.get("a").map(|v| origin_param(s, Some(v), cmd)).transpose()?;
-    let b = p.get("b").map(|v| origin_param(s, Some(v), cmd)).transpose()?;
+    // Keep geometry axes when a round wall is picked again, including a matched
+    // tangent whose signed gap depends on its wall axis.
+    let previous = s.doc.assembly.joints.iter().find(|j| j.id == id).ok_or_else(|| bad(cmd, "joint"))?;
+    let read = |key, old: &JointOrigin| {
+        p.get(key)
+            .map(|v| {
+                let kept_kind = kind.unwrap_or(previous.kind);
+                let keep_axis = (kept_kind == JointKind::Cylindrical && is_model_round_axis(&old.snap))
+                    || (kept_kind == JointKind::LineOnPlane
+                        && previous.constraint == Some(joints::Constraint::Tangent)
+                        && is_model_round_wall_axis(&old.snap));
+                let mode = if keep_axis { CircleOriginMode::Axis } else { CircleOriginMode::End };
+                origin_param_with_options(s, Some(v), cmd, mode)
+            })
+            .transpose()
+    };
+    let a = read("a", &previous.a)?;
+    let b = read("b", &previous.b)?;
     let mut warnings = border_picks(s, p, a.as_ref(), b.as_ref());
     let (a, b) = (a.map(|a| s.doc.through_subassembly(&a)), b.map(|b| s.doc.through_subassembly(&b)));
     let sides = a.is_some() || b.is_some();
