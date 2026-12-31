@@ -851,7 +851,9 @@ fn control_pieces(form: &Form<'_>, a: f64, b: f64) -> Result<Option<Vec<Piece>>>
             };
             pieces.push((vec![p, q], ep.max(eq)));
         }
-        Form::Spline(c, _) => {
+        Form::Spline(c, seen) => {
+            // found once: a pass over the knots for each piece cost the pieces times the knots
+            let searchable = searchable_knots(c, seen);
             let Some(cuts) = ignored(spline_breaks(c, a, b))? else {
                 return Ok(None);
             };
@@ -860,9 +862,12 @@ fn control_pieces(form: &Form<'_>, a: f64, b: f64) -> Result<Option<Vec<Piece>>>
                 if y <= x {
                     continue;
                 }
-                let Some(hull) =
-                    ignored(Span::of(c, 0.5 * (x + y)))?.and_then(|span| span.hull(x, y))
-                else {
+                let mid = 0.5 * (x + y);
+                let span = searchable.map_or_else(
+                    || Span::of(c, mid),
+                    |knots| Span::of_searchable(c, knots, mid),
+                );
+                let Some(hull) = ignored(span)?.and_then(|span| span.hull(x, y)) else {
                     return Ok(None);
                 };
                 pieces.push(hull);
