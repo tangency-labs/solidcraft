@@ -17,7 +17,7 @@ use solidcraft_engine::sketch::LinkSource;
 
 use crate::SolveApp;
 use crate::dialogs::tool_body::{ToolBody, render};
-use crate::dialogs::{Dialog, Kind, edge_sel_on, face_sel_on, link_sel};
+use crate::dialogs::{Dialog, Kind, edge_sel_on, face_sel_on, link_body, link_sel};
 use crate::dialogs_surface::Surf;
 use crate::selection::{EDGES, FACES, SKETCH_LINES, SelInput, items};
 use crate::tool_form::Field;
@@ -75,7 +75,7 @@ pub fn command(app: &SolveApp, o: &OffsetCurveOpts, inputs: &[SelInput]) -> Resu
         return Err(solidcraft_ui_text::tr("ui.offset_curve_pick_face").to_string());
     };
     let from = match items(inputs, 1).first() {
-        Some(Sel::Edge { body, point, .. }) => json!({"edge": [point.x, point.y, point.z], "body": body}),
+        Some(Sel::Edge { body, point, .. }) => json!({"edge": [point.x, point.y, point.z], "body": link_body(&app.session, body)}),
         // A curve of the sketch being edited would offset into itself: the curve must be another's.
         Some(Sel::ExternalSketchCurve { sketch, .. } | Sel::SketchCurve { sketch: Some(sketch), .. })
             if Some(*sketch) == app.session.active_sketch =>
@@ -87,7 +87,7 @@ pub fn command(app: &SolveApp, o: &OffsetCurveOpts, inputs: &[SelInput]) -> Resu
         _ => return Err(solidcraft_ui_text::tr("ui.offset_curve_pick_from").to_string()),
     };
     let distance = length(app, "Distance", &o.distance)?;
-    let mut p = json!({"face": [point.x, point.y, point.z], "body": body, "from": from, "distance": distance});
+    let mut p = json!({"face": [point.x, point.y, point.z], "body": link_body(&app.session, body), "from": from, "distance": distance});
     if !o.tolerance.trim().is_empty() {
         p["tolerance"] = json!(length(app, "Tolerance", &o.tolerance)?);
     }

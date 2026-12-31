@@ -17,7 +17,7 @@ use solidcraft_engine::sketch::{HelixDirection, HelixEnd, HelixInput, LinkSource
 
 use crate::SolveApp;
 use crate::dialogs::tool_body::{ToolBody, render};
-use crate::dialogs::{Dialog, Kind, face_sel_on, link_sel};
+use crate::dialogs::{Dialog, Kind, face_sel_on, link_body, link_sel};
 use crate::dialogs_surface::Surf;
 use crate::selection::{FACES, SelInput};
 use crate::tool_form::Field;
@@ -183,7 +183,7 @@ pub fn command(app: &SolveApp, o: &HelixOpts, inputs: &[SelInput]) -> Result<(&'
         return Err(tr!("ui.helix_pick_face").to_string());
     };
     let input = ["turns", "pitch", "turns_and_pitch"].get(o.input).copied().unwrap_or("turns");
-    let mut p = json!({"face": [point.x, point.y, point.z], "body": body, "input": input});
+    let mut p = json!({"face": [point.x, point.y, point.z], "body": link_body(&app.session, body), "input": input});
     if o.uses_turns() {
         p["turns"] = json!(value(app, "ui.helix_revolutions", &o.turns, ValueKind::Unitless)?);
     }

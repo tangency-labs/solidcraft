@@ -255,12 +255,14 @@ fn edit_reopens_the_offset_curve_and_ok_changes_it_in_place() {
 }
 
 /// Edit Offset Curve in a component that has been moved (#45515), far away and by less than the plate's
-/// size (where the stored points still lie over it as it is shown), offset from an edge and from another
-/// sketch's line: the dialog opens with its picks where they are shown, and OK leaves the curve as it was.
+/// size (where the stored points still lie over it as it is shown), and at a second placement, offset
+/// from an edge and from another sketch's line: the dialog opens with its picks where they are shown, on
+/// the placement being edited, and OK leaves the curve as it was.
 #[test]
 fn edit_in_a_moved_component_reopens_with_its_picks_and_ok_keeps_the_curve() {
-    for (by, from_edge) in [([100.0, 0.0, 20.0], true), ([100.0, 0.0, 20.0], false), ([8.0, -5.0, 0.0], true), ([8.0, -5.0, 0.0], false)] {
-        let case = format!("moved {by:?}, from an edge: {from_edge}");
+    let (far, near) = ([100.0, 0.0, 20.0], [8.0, -5.0, 0.0]);
+    for (second, by, from_edge) in [(false, far, true), (false, far, false), (false, near, true), (false, near, false), (true, far, true)] {
+        let case = format!("second placement: {second}, moved {by:?}, from an edge: {from_edge}");
         let mut h = Harness::new();
         let run = |h: &mut Harness, c: &str, p: Value| h.app.run(c, p).unwrap_or_else(|e| panic!("{c}: {e}"));
         run(&mut h, "component.create", json!({"name": "Part", "grounded": false}));
@@ -273,9 +275,13 @@ fn edit_in_a_moved_component_reopens_with_its_picks_and_ok_keeps_the_curve() {
         let line = run(&mut h, "sketch.line", json!({"points": [[20, 0], [20, 30]]}))["curves"][0].as_str().unwrap().to_string();
         run(&mut h, "sketch.finish", json!({}));
         run(&mut h, "component.activate", json!({"component": "root"}));
-        run(&mut h, "occurrence.move", json!({"occurrence": "Part:1", "translate": by}));
-        run(&mut h, "component.capture_position", json!({}));
-        run(&mut h, "component.activate", json!({"component": "Part"}));
+        if second {
+            run(&mut h, "occurrence.copy", json!({"component": "Part", "translate": by}));
+        } else {
+            run(&mut h, "occurrence.move", json!({"occurrence": "Part:1", "translate": by}));
+            run(&mut h, "component.capture_position", json!({}));
+        }
+        run(&mut h, "component.activate", json!({"component": "Part", "occurrence": if second { "Part:2" } else { "Part:1" }}));
         run(&mut h, "sketch.create", json!({"plane": "XZ", "name": "Offsets"}));
         let shown = |p: [f64; 3]| Vec3::new(p[0] + by[0], p[1] + by[1], p[2] + by[2]);
         let (face, on_edge) = (shown([15.0, 15.0, 0.0]), shown([20.0, 0.0, 0.0]));
@@ -291,19 +297,23 @@ fn edit_in_a_moved_component_reopens_with_its_picks_and_ok_keeps_the_curve() {
             wire_points(h, &wire).iter().all(|q| off(q).abs() < 1e-9 && q.z.abs() < 1e-9)
         };
         assert!(in_place(&h), "{case}: {:?}", wire_points(&h, &wire));
+        let curve = wire_points(&h, &wire);
+        assert!(curve.len() >= 2, "{case}: {curve:?}");
 
         assert!(edit(&mut h.app, &link));
         settle_preview(&mut h);
+        let on_plate = if second { "Plate (Part:2)" } else { "Plate" };
         let inputs = &h.app.dialog.as_ref().unwrap().inputs;
         assert!(
-            matches!(&inputs[0].items[..], [Sel::Face { body, point, .. }] if body == "Plate" && point.dist(face) < 1e-9),
+            matches!(&inputs[0].items[..], [Sel::Face { body, point, .. }] if body == on_plate && point.dist(face) < 1e-9),
             "{case}: {:?}",
             inputs[0].items
         );
         if from_edge {
-            let Sel::Edge { index: expected, .. } = edge(&h, on_edge) else { panic!("{case}: the edge is shown there") };
+            let shown_there = crate::dialogs::edge_sel_on(&h.app.session, Some(on_plate), on_edge);
+            let Some(Sel::Edge { index: expected, .. }) = shown_there else { panic!("{case}: the edge is shown there") };
             assert!(
-                matches!(&inputs[1].items[..], [Sel::Edge { body, index, point }] if body == "Plate" && *index == expected && point.dist(on_edge) < 1e-9),
+                matches!(&inputs[1].items[..], [Sel::Edge { body, index, point }] if body == on_plate && *index == expected && point.dist(on_edge) < 1e-9),
                 "{case}: {:?}",
                 inputs[1].items
             );
@@ -324,7 +334,8 @@ fn edit_in_a_moved_component_reopens_with_its_picks_and_ok_keeps_the_curve() {
                 "{case}: {from:?}"
             );
         }
-        assert!(in_place(&h), "{case}: {:?}", wire_points(&h, &wire));
+        let now = wire_points(&h, &wire);
+        assert!(now.len() == curve.len() && now.iter().zip(&curve).all(|(a, b)| a.dist(*b) < 1e-9), "{case}: {now:?}, before {curve:?}");
     }
 }
 

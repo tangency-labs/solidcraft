@@ -16136,26 +16136,40 @@ pub(crate) fn face_sel_on(s: &Session, only: Option<&str>, p0: Vec3) -> Option<S
     (d <= tolerance).then(|| Sel::Face { body: body.name.clone(), index, point })
 }
 
-/// What a link of the sketch being edited was picked on, found again by `find` ([`face_sel_on`] or
-/// [`edge_sel_on`]). The link keeps its point `at` in the frame of the sketch's component, so it is
-/// looked up where the view shows that component (#45515).
-///
-/// The pick keeps the link's own name for the body. A further placement of the sketch's part has
-/// another name in the view (`Bar (Part:2)`), and with that one OK would not send what the link holds.
-pub(crate) fn link_sel(s: &Session, body: &str, at: Vec3, find: fn(&Session, Option<&str>, Vec3) -> Option<Sel>) -> Option<Sel> {
-    let component = s.active_sketch.and_then(|id| s.doc.feature(id)).map_or(s.active_component, |f| f.component);
-    let at = solidcraft_engine::doc::apply_point(&feature_frame(s, component), at);
-    if body.is_empty() {
-        return find(s, None, at);
+/// The component of the sketch being edited, else the active one.
+fn link_component(s: &Session) -> u64 {
+    s.active_sketch.and_then(|id| s.doc.feature(id)).map_or(s.active_component, |f| f.component)
+}
+
+/// The bodies of the part whose sketch is being edited, each by its own name, which the sketch's
+/// links keep (`Bar`), and by the name the view gives it at the placement the part is edited through
+/// (`Bar (Part:2)`). Empty at the part's first placement, where the two names are the same.
+fn link_body_names(s: &Session) -> Vec<(String, String)> {
+    let component = link_component(s);
+    let path = s.feature_path(component);
+    if component != s.active_component || path == s.doc.first_path(component) {
+        return Vec::new();
     }
     let st = s.model.state();
-    let in_sketch_part = st.body(body).is_some_and(|b| s.doc.model_body_component(b) == component);
-    let shown = if in_sketch_part { s.doc.world_body_name(&st, body, component, &s.feature_path(component)) } else { body.to_string() };
-    let mut sel = find(s, Some(&shown), at)?;
-    if let Sel::Face { body: name, .. } | Sel::Edge { body: name, .. } = &mut sel {
-        *name = body.to_string();
-    }
-    Some(sel)
+    let names = solidcraft_engine::doc::WorldNames::new(&s.doc, &st);
+    let own = st.bodies.iter().filter(|b| s.doc.model_body_component(b) == component);
+    own.map(|b| (b.name.clone(), names.name(&b.name, component, &path))).collect()
+}
+
+/// What a link of the sketch being edited was picked on, found again by `find` ([`face_sel_on`] or
+/// [`edge_sel_on`]). The link keeps its point `at` in the frame of the sketch's component, so it is
+/// looked up where the view shows that component, on the body as the view names it there (#45515).
+pub(crate) fn link_sel(s: &Session, body: &str, at: Vec3, find: fn(&Session, Option<&str>, Vec3) -> Option<Sel>) -> Option<Sel> {
+    let at = solidcraft_engine::doc::apply_point(&feature_frame(s, link_component(s)), at);
+    let names = link_body_names(s);
+    let shown = names.iter().find(|(own, _)| own == body).map_or(body, |(_, shown)| shown.as_str());
+    find(s, (!shown.is_empty()).then_some(shown), at)
+}
+
+/// The name a link of the sketch being edited keeps for the body the view calls `shown`: the reverse
+/// of [`link_sel`], so OK without a change sends the name the link holds.
+pub(crate) fn link_body(s: &Session, shown: &str) -> String {
+    link_body_names(s).into_iter().find(|(_, name)| name == shown).map_or_else(|| shown.to_string(), |(own, _)| own)
 }
 
 /// Resolve a stored name on the current input body before placing its pick in the viewport.
