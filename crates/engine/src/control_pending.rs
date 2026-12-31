@@ -48,6 +48,7 @@ const FILE_COMMANDS: &[&str] = &[
 #[rustfmt::skip]
 const OUTPUT_PATH_COMMANDS: &[&str] = &[
     "motion.load_case",
+    "motion.motor_check",
     "motion.simulate",
 ];
 
@@ -83,8 +84,8 @@ pub fn command_reads_only(id: &str) -> bool {
 /// What the command `id` with `params` does: an export that is given a `path` (`*.export*`, as
 /// `sketch.export_dxf` or `parameters.export`) or a save writes a file; without a path an export
 /// only answers with its contents. `file.locks` lists lock files, and deletes the stale ones only
-/// when `prune_stale` is true: a write of files, never a change to the design. `motion.simulate`
-/// and `motion.load_case` given an `output_path` write their result there.
+/// when `prune_stale` is true: a write of files, never a change to the design. `motion.simulate`,
+/// `motion.load_case` and `motion.motor_check` given an `output_path` write their result there.
 pub fn command_effect(id: &str, params: &Value) -> Effect {
     let id = crate::find_command(id).map_or(id, |c| c.id);
     if id == "file.locks" {
@@ -283,6 +284,10 @@ mod tests {
         // The simulation's own output path is not what a load case writes to.
         let p = run(json!({"occurrence": "Arm", "simulation": {"duration": 1, "output_path": "/tmp/run.json"}}));
         assert_ne!(effect("engine.execute", &p), Effect::WritesFile, "{p}");
+        // A motor check writes and reads by the same rule (#44185).
+        let check = |params: Value| json!({"command": "motion.motor_check", "params": params});
+        assert_eq!(effect("engine.execute", &check(json!({"output_path": "check.csv"}))), Effect::WritesFile);
+        assert_ne!(effect("engine.execute", &check(json!({"simulation": {"duration": 1}}))), Effect::WritesFile);
     }
 
     /// The Assistant bridge (#23624): listing and reading only look; sending and stopping change
