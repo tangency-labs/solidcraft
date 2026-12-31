@@ -2,7 +2,7 @@
   "es": {
     "forms.bridge.join": "Unir",
     "forms.bridge.picked_edges": "Aristas elegidas",
-    "forms.bridge.picked_help": "Une solo las aristas que elegiste, como el extremo de una tira con otra. Elige dos tramos separados de aristas de borde, en una abertura o en dos. Los segmentos son las filas de caras a lo largo del hueco. Con mezcla 1 sigue las caras de ambos lados; con 0 va en línea recta. Para cerrar una muesca, usa 1 segmento.",
+    "forms.bridge.picked_help": "Une solo las aristas que elegiste, como el extremo de una tira con otra. Elige dos tramos separados de aristas de borde, en una abertura o en dos. Los segmentos son las filas de caras entre ambos lados del hueco. Con mezcla 1 sigue las caras de ambos lados; con 0 va en línea recta. Para cerrar una muesca, usa 1 segmento.",
     "forms.bridge.whole_openings": "Aberturas completas",
     "move.stop_at_contact": "Parar al tocar",
     "move.stop_at_contact_hint": "El componente se mueve solo hasta que toca otro cuerpo por primera vez. Las distancias dan la dirección y el recorrido máximo.",
