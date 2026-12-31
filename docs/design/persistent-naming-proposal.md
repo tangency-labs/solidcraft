@@ -296,10 +296,10 @@ They fit any change of version or kernel:
 6. **Otherwise the app asks.** Every pick is checked by itself, also those that change no body, such as
    joints and sketch planes. A pick in a suppressed or rolled-back step waits until that step is computed.
 
-For a change of kernel, the old kernel builds the unchanged design to compare with. For a new version, the
-old bodies are the ones saved in the file, which the open already compares with the rebuilt ones
-(`crates/engine/src/cmd/open_saved_model.rs`). If the file had no room for the model before a step, the app
-asks about that step's picks.
+For a new version, the old bodies are the ones saved in the file, which the open already compares with the
+rebuilt ones (`crates/engine/src/cmd/open_saved_model.rs`). If the file had no room for the model before a
+step, the app asks about that step's picks. For a change of kernel, the old bodies are the ones saved in the
+file too; the old kernel builds only the steps that have none.
 
 **How it asks.** In the same window as for any other lost pick (#43307, #43306, #23793), not in one of its
 own. There is one question for each lost face or edge, with every step that used it, so one edge that is
