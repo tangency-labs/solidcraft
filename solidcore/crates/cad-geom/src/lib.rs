@@ -84,6 +84,7 @@ pub mod in_line;
 pub mod interval;
 pub mod junction;
 pub mod label_place;
+pub mod law;
 pub mod lay_against;
 pub mod lean_geom;
 pub mod least;
