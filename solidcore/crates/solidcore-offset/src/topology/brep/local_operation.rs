@@ -1925,8 +1925,8 @@ pub(crate) fn local_operation_for_thread(
     // (not upstream, tangency-labs/solidcraft#36673) moved edges end on the kept edge of two
     // faces that meet nearly tangentially first; refused so, the operation is tried as it was
     // before, and its result or refusal is the one given.
-    // (a thread's flanks only carried elsewhere, tangency-labs/solidcraft#42106, are tried once: a
-    // refusal there costs seconds, and the other ways end in the same one)
+    // (a thread's flanks only carried elsewhere, tangency-labs/solidcraft#42106, are not tried the
+    // other ways after these two: a refusal there costs seconds, and those end in the same one)
     let once = carries_offset_flanks(b, faces, &surfaces)?;
     let blunt_end = Cell::new(false);
     let closed_a_recess = Cell::new(false);
@@ -1938,7 +1938,7 @@ pub(crate) fn local_operation_for_thread(
     let before = surfaces.clone();
     let last = surfaces.clone();
     let first = match attempted(k, b, faces, surfaces, notifications, how) {
-        Err(e) if blunt_end.get() && !once && !e.is_cancelled() => {
+        Err(e) if blunt_end.get() && !e.is_cancelled() => {
             let how = How {
                 attempt: Attempt::AsGiven,
                 ..how

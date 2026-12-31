@@ -9197,8 +9197,13 @@ impl OffsetGeometryCreation {
                 // test is on the base edge, so it holds at any offset distance.
                 let other_len = nat_ivl.length() - trim_ivl.length();
                 // The base edge's length, as a part of the whole closed curve. Its own curve does not
-                // tell the part: it can be an arc no longer than the edge.
-                let own_share = match brep.edge_curve(base_edge)? {
+                // tell the part: it can be an arc no longer than the edge. (Only a thread's move asks.)
+                let base = if executive.refines_thread_corners() {
+                    brep.edge_curve(base_edge)?
+                } else {
+                    None
+                };
+                let own_share = match base {
                     Some(base) => {
                         let span = brep.edge_interval(base_edge)?;
                         let (own, _) =
