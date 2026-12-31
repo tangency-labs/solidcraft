@@ -72,7 +72,7 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
         Ok(_) => {
             close_panel(app);
         }
-        Err(error) => app.set_status(error, true),
+        Err(error) => super::say_refused(app, "drawing.image.add", &error),
     }
 }
 

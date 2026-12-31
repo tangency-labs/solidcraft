@@ -1,11 +1,13 @@
 # Fast checks always run; native builds run for code/CI changes.
-# PRs test what they touch; main and nightly test everything. On a pull request the "Select
-# checks" job maps the changed files to workspace packages (scripts/ci/affected.py), adds the
-# packages that depend on them, and Clippy, the test archive and the test shards cover only
-# those. Test data under tests/, vendored code under vendor/ and solidcore/ and root files a crate embeds
+# PRs test what they change; the merge batch tests that and everything that depends on it, once for all
+# its PRs; main tests nothing its batch tested; the nightly tests everything. On a pull request the
+# "Select checks" job maps the changed files to workspace packages (scripts/ci/affected.py). Native Linux
+# tests and SolidCore tests run the tests of those packages and solidcore/ crates only (--changed there); the packages
+# that depend on them are compiled (Clippy). A batch runs the tests of both. Test data under tests/, vendored code under vendor/ and solidcore/ and root files a crate embeds
 # select the packages that read them. Changes to the lockfile, root manifest,
 # toolchain/cargo/nextest config, this workflow, scripts/ or any file no package owns select the
-# whole workspace, as do pushes to main that change code, the nightly run and Run workflow.
+# whole workspace (to compile it, on a pull request), as do the nightly run, Run workflow and a push to main
+# that no batch tested and that can't be compared with one that was.
 # Documentation, packaging, the other workflows and the GitHub bots' scripts select nothing:
 # no native job runs for them, on pull requests or on main.
 # Tests are built and run in one job on a big runner, slowest first, starting beside the repository
@@ -28,9 +30,10 @@
 # running the tests (`warm`), and every other run starts from main's latest build and recompiles
 # only the crates whose files differ from it (scripts/ci/warm_target.py), and their dependents.
 # A push to main runs only the repository checks when a passing merge-queue run tested that very
-# commit, or when nothing a build reads changed since the last push to main whose run passed.
-# Otherwise it runs everything; it also does when it changes a cache key (the toolchain, Cargo.lock,
-# the cache settings here), so that main saves the caches the next runs restore.
+# commit, or when nothing a build reads changed since the last push to main whose run passed: its build
+# jobs then compile without testing (`warm`), so that main saves the caches the next runs restore.
+# Otherwise it runs what changed since that push, or everything when it changes a cache key (the
+# toolchain, Cargo.lock, the cache settings here).
 # A release's version PR (docs/releasing.md: the owner's account, a release-<version> branch, and a tree
 # that is exactly the version bump and format fold, scripts/ci/release_pr.py) tests nothing: it runs only
 # Select checks (which proves that) and the `Release version PR` marker job. Its batch
@@ -169,7 +172,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/merge-main
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: dtolnay/rust-toolchain@1.100.1
       - name: Install advisory scanner
         run: cargo install cargo-deny --version 0.20.2 --locked
       # deny.toml denies unmaintained crates; they are reported, not fatal.
@@ -205,6 +208,18 @@ jobs:
       # A pull request's one full run (the full-ci label was just added); true for nothing else.
       full_run: ${{ steps.paths.outputs.full_run }}
       packages: ${{ steps.paths.outputs.packages }}
+      # What Native Linux tests runs: on a pull request the packages it changes itself, elsewhere the
+      # same as `full` and `packages`. `test_nothing`: a pull request that changes none.
+      test_full: ${{ steps.paths.outputs.test_full }}
+      test_packages: ${{ steps.paths.outputs.test_packages }}
+      test_nothing: ${{ steps.paths.outputs.test_nothing }}
+      # A nextest filter of tests to add to those (extra_tests in scripts/ci/affected.py).
+      test_extra: ${{ steps.paths.outputs.test_extra }}
+      # The solidcore/ crates a pull request changes, and the nextest filter of the SolidCore tests: those, else all().
+      # `solidcore_split`: enough of them for six machines (else the first one runs them all).
+      solidcore_changed: ${{ steps.paths.outputs.solidcore_changed }}
+      solidcore_filter: ${{ steps.paths.outputs.solidcore_filter }}
+      solidcore_split: ${{ steps.paths.outputs.solidcore_split }}
       oracle: ${{ steps.paths.outputs.oracle }}
       # The Python client's tests: approved pull requests and merge groups that touch the client, its
       # generator, its packaging or the command schemas. They run in Native Linux tests, against the
@@ -227,6 +242,10 @@ jobs:
       wasm: ${{ steps.paths.outputs.wasm }}
       # solidcore/** changed (approved pull requests, merge groups, pushes to main): SolidCore checks.
       solidcore: ${{ steps.paths.outputs.solidcore }}
+      # solidcore/** changed in a push to main its batch tested: its test build only, for the disk.
+      solidcore_warm: ${{ steps.paths.outputs.solidcore_warm }}
+      # The same with a cache key changed: SolidCore's other jobs that save a cache compile too.
+      solidcore_caches: ${{ steps.paths.outputs.solidcore_caches }}
       # The SolidCore checks (matrix) this run needs, as a JSON list; empty for none.
       solidcore_checks: ${{ steps.paths.outputs.solidcore_checks }}
       # A pull request that tests SolidCore: its lint runs first, beside Native Linux Clippy.
@@ -301,6 +320,13 @@ jobs:
           packages=
           queue_tested=false
           warm=false
+          solidcore_warm=false
+          solidcore_caches=false
+          own_tests=
+          test_extra=
+          solidcore_changed=
+          solidcore_filter='all()'
+          solidcore_split=true
           solidcore_key=
           solidcore_reused=
           release_pr=
@@ -313,6 +339,33 @@ jobs:
             cat "$RUNNER_TEMP/ci-affected"
             full=$(sed -n 's/^full=//p' "$RUNNER_TEMP/ci-affected")
             packages=$(sed -n 's/^packages=//p' "$RUNNER_TEMP/ci-affected")
+          }
+          # What a pull request tests of the NUL-separated paths in $1: the packages (own_tests) and
+          # solidcore/ crates (solidcore_filter) they change, not what depends on those. Its merge batch
+          # tests that too. Only solidcore-ops and solidcore have minutes of tests on one machine.
+          select_own_tests() {
+            local own
+            own=$(python3 -I scripts/ci/affected.py --changed --paths "$1")
+            echo "$own"
+            own_tests=$(sed -n 's/^tests=//p' <<<"$own")
+            # Changed files no package was found to read: say that only the batch tests them.
+            if grep -q '^unread=' <<<"$own"; then
+              {
+                echo "No package was found that reads these changed files. The merge batch tests them, this run does not:"
+                echo '```'
+                sed -n 's/^unread=//p' <<<"$own" | sed -n '1,20p'
+                echo "($(grep -c '^unread=' <<<"$own") in all)"
+                echo '```'
+              } | tee -a "$GITHUB_STEP_SUMMARY"
+            fi
+            test_extra=$(sed -n 's/^extra_tests=//p' <<<"$own")
+            solidcore_changed=$(sed -n 's/^solidcore_tests=//p' <<<"$own")
+            solidcore_filter='none()'
+            solidcore_split=false
+            for crate in $solidcore_changed; do
+              solidcore_filter="$solidcore_filter | package(=$crate)"
+              case "$crate" in solidcore-ops|solidcore) solidcore_split=true ;; esac
+            done
           }
           # Whether the NUL-separated paths in $1 (the diff $2) reach what the Windows D3D12 jobs
           # exercise: the GPU crate and its shaders, the window runner and GPU recovery (crates/window-gpu),
@@ -423,12 +476,8 @@ jobs:
             fi
           }
           if [ "$EVENT_NAME" = push ]; then
-            # SolidCore checks for a push to main that changes solidcore/**, whatever the queue
-            # tested: main saves their caches, which every pull request restores. A push that
-            # can't be compared (new branch, force push) runs them.
-            # Likewise the build jobs for a push to main that changes a cache key (cache_key_paths),
-            # or can't be compared: only main saves their caches, so skipping them left every run cold
-            # until the nightly saved one.
+            # A push to main that no batch tested runs SolidCore's checks when it changes solidcore/**,
+            # and every build job when it changes a cache key (cache_key_paths) or can't be compared.
             cache_key=
             if [ "$GITHUB_REF_NAME" = main ]; then
               if git diff --no-renames --name-only -z "$BEFORE_SHA" "$PUSH_SHA" > "$RUNNER_TEMP/ci-solidcore-paths" 2>/dev/null; then
@@ -448,34 +497,24 @@ jobs:
             # testing what the release changed (2026-12-20: 0.69.0's format fold broke a sheet test,
             # its batch and main's push tested nothing, and every batch after it went red).
             # The API through curl and grep, which every runner image has.
-            if [ -z "$cache_key" ]; then
+            tested=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/$REPO/actions/workflows/ci.yml/runs?event=merge_group&head_sha=$PUSH_SHA&status=success&per_page=1" \
+              | grep -o '"total_count": *[0-9]*' | grep -o '[0-9]*$' || echo 0)
+            if [ "${tested:-0}" -eq 0 ]; then
               tested=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
-                "https://api.github.com/repos/$REPO/actions/workflows/ci.yml/runs?event=merge_group&head_sha=$PUSH_SHA&status=success&per_page=1" \
-                | grep -o '"total_count": *[0-9]*' | grep -o '[0-9]*$' || echo 0)
-              if [ "${tested:-0}" -eq 0 ]; then
-                tested=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
-                  "https://api.github.com/repos/$REPO/actions/workflows/ci.yml/runs?event=push&head_sha=$PUSH_SHA&status=success&per_page=100" \
-                  | grep -o '"head_branch": *"batch/[^"]*"' | grep -vc -- '-release-jump"' || true)
-              fi
+                "https://api.github.com/repos/$REPO/actions/workflows/ci.yml/runs?event=push&head_sha=$PUSH_SHA&status=success&per_page=100" \
+                | grep -o '"head_branch": *"batch/[^"]*"' | grep -vc -- '-release-jump"' || true)
             fi
-            # A release's version PR changes Cargo.lock (a cache key) and its batch already passed this very
-            # commit: build the caches (`warm`, below) instead of testing it again. Only when the pushed tree is
-            # exactly main before the push (BEFORE) plus the release steps (scripts/ci/release_pr.py; a merge
-            # commit or a fast-forward to the release head alike) and a passing batch run had this commit.
-            if [ -n "$cache_key" ] && [ "$GITHUB_REF_NAME" = main ] \
-              && git merge-base --is-ancestor "$BEFORE_SHA" "$PUSH_SHA" 2>/dev/null; then
-              release=$(python3 -I scripts/ci/release_pr.py --base "$BEFORE_SHA" --head "$PUSH_SHA" | sed -n 's/^release=//p')
-              if [ -n "$release" ]; then
-                tested=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
-                  "https://api.github.com/repos/$REPO/actions/workflows/ci.yml/runs?event=push&head_sha=$PUSH_SHA&status=success&per_page=100" \
-                  | grep -o '"head_branch": *"batch/[^"]*"' | grep -vc -- '-release-jump"' || true)
-                if [ "${tested:-0}" -gt 0 ]; then
-                  echo "Release $release: its batch already tested $PUSH_SHA; the cache key change ($cache_key) only rebuilds the caches."
-                  cache_key=
-                else
-                  echo "Release $release: no passing batch run of $PUSH_SHA found; testing it."
-                fi
+            # Tested by its batch: main tests nothing again. The build jobs still compile (`warm`, below), which
+            # saves the caches, also under a new key; so does SolidCore's test build, and its other jobs that
+            # keep a cache when SolidCore's own key changed.
+            if [ "${tested:-0}" -gt 0 ]; then
+              if [ "$solidcore" = true ]; then
+                solidcore=false
+                solidcore_warm=true
+                if [ -n "$cache_key" ] || grep -qzE '^solidcore/(Cargo\.lock|rust-toolchain\.toml)$' "$RUNNER_TEMP/ci-solidcore-paths"; then solidcore_caches=true; fi
               fi
+              cache_key=
             fi
             if [ -n "$cache_key" ]; then
               echo "$BEFORE_SHA..$PUSH_SHA changes a cache key ($cache_key): running the build jobs to save their caches."
@@ -626,10 +665,11 @@ jobs:
             typescript_paths "$RUNNER_TEMP/ci-paths"
             step_export_paths "$RUNNER_TEMP/ci-paths"
             naming_design_paths "$RUNNER_TEMP/ci-paths"
-            # Pull requests build and test the touched packages and their dependents; nothing
-            # selected means no code changed.
+            # Pull requests compile the touched packages and their dependents and test the touched ones;
+            # nothing selected means no code changed.
             select_packages "$RUNNER_TEMP/ci-paths"
             if [ "$full" = true ] || [ -n "$packages" ]; then native=true; fi
+            select_own_tests "$RUNNER_TEMP/ci-paths"
           fi
           # The reference tests replay recipes through solidcraft-cli: needed when it, or anything
           # it depends on, is selected.
@@ -821,6 +861,20 @@ jobs:
             fi
           elif [ "$solidcore" = true ]; then
             solidcore_checks='["fmt and clippy", "kernel rig", "wasm", "deny", "publish dry run"]'
+          elif [ "$solidcore_caches" = true ]; then
+            solidcore_checks='["fmt and clippy", "kernel rig", "wasm"]'
+          fi
+          # What Native Linux tests runs. The clients' tests, the naming corpus and the STEP export test
+          # are part of that job: with one of them there is something to test.
+          test_full=$full
+          test_packages=$packages
+          test_nothing=false
+          if [ "$EVENT_NAME" = pull_request ]; then
+            test_full=false
+            test_packages=$own_tests
+            case "$test_packages$test_extra${naming_designs:-} $python $typescript ${naming_corpus:-false} ${step_export:-false}" in
+              " false false false false") test_nothing=true ;;
+            esac
           fi
           {
             echo "native=$native"
@@ -855,6 +909,15 @@ jobs:
             echo "full=$full"
             echo "quick=$quick"
             echo "packages=$packages"
+            echo "test_full=$test_full"
+            echo "test_packages=$test_packages"
+            echo "test_nothing=$test_nothing"
+            echo "test_extra=$test_extra"
+            echo "solidcore_changed=$solidcore_changed"
+            echo "solidcore_filter=$solidcore_filter"
+            echo "solidcore_split=$solidcore_split"
+            echo "solidcore_warm=$solidcore_warm"
+            echo "solidcore_caches=$solidcore_caches"
           } >> "$GITHUB_OUTPUT"
 
   # The cheap gate, on pull requests: this job, Native Linux Clippy (`clippy`) and SolidCore's lint
@@ -888,7 +951,7 @@ jobs:
           git fetch -q --no-tags --filter=blob:none --unshallow origin +refs/heads/main:refs/remotes/origin/main \
             || git fetch -q --no-tags --filter=blob:none --deepen=200 origin +refs/heads/main:refs/remotes/origin/main \
             || echo "::warning title=Could not fetch main::app-geometry judges against HEAD~1 only"
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: rustfmt
       # Main saves the cache; every other run restores it, read-only.
@@ -1018,7 +1081,7 @@ jobs:
       - uses: ./.github/actions/merge-main
       - name: Size parallel compiles to the job's memory
         run: scripts/ci/build-jobs.sh
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: dtolnay/rust-toolchain@1.100.1
       # target/ from main's last build (see WARM_TARGET); only main commits it.
       - name: Mount the build directory
         uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
@@ -1052,7 +1115,7 @@ jobs:
     timeout-minutes: ${{ vars.CI_RUNNER && 90 || 40 }}
     steps: &clippy-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: clippy
       # target/ from main's last build (see WARM_TARGET); only main commits it.
@@ -1154,7 +1217,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/merge-main
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: dtolnay/rust-toolchain@1.100.1
       # target/ from main's last build (see WARM_TARGET); only main commits it.
       - name: Mount the build directory
         uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
@@ -1197,7 +1260,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Size parallel compiles to the job's memory
         run: scripts/ci/build-jobs.sh
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: dtolnay/rust-toolchain@1.100.1
       # sccache lives on a Blacksmith sticky disk (an ext4 volume cloned from the last snapshot,
       # no 10 GB limit and no download). Only main commits it; pull requests, the merge queue and
       # forks mount a clone and never write back, so nothing they build can reach main's cache.
@@ -1273,7 +1336,7 @@ jobs:
       - uses: ./.github/actions/merge-main
       - name: Size parallel compiles to the job's memory
         run: scripts/ci/build-jobs.sh
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: dtolnay/rust-toolchain@1.100.1
       # target/ from main's last build (see WARM_TARGET); only main commits it.
       - name: Mount the build directory
         uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
@@ -1328,7 +1391,9 @@ jobs:
     # A pull request's full run gets 16 vCPU: the build keeps 10 to 12 cores busy on either size, so the
     # tests of an engine change took 28.5 minutes instead of 25.1, for 43 % fewer vCPU minutes (24 December
     # 2026). A batch holds up every pull request in it, so batches stay on 32, as do main and the nightly.
-    runs-on: ${{ vars.CI_RUNNER || (github.event_name == 'pull_request' && 'blacksmith-16vcpu-ubuntu-2404' || 'blacksmith-32vcpu-ubuntu-2404') }}
+    # A pull request that changes no package of the workspace has nothing to test here: the job, which the
+    # merge tooling reads, then passes on a small runner without building.
+    runs-on: ${{ vars.CI_RUNNER || (needs.changes.outputs.test_nothing == 'true' && 'blacksmith-2vcpu-ubuntu-2404') || (github.event_name == 'pull_request' && 'blacksmith-16vcpu-ubuntu-2404' || 'blacksmith-32vcpu-ubuntu-2404') }}
     # A merge-queue batch runs the full suite here: about 45 minutes, p95 about 54 (Dec 2026). The
     # limit is p95 x 1.5 rounded up, so a slow but healthy run is never cut off at the end and rerun.
     timeout-minutes: ${{ vars.CI_RUNNER && 180 || 90 }}
@@ -1354,10 +1419,9 @@ jobs:
         # HEAD~1, the code a pull request or merge-queue group lands on.
         with:
           fetch-depth: 2
-      - uses: ./.github/actions/merge-main
       # A batch (or merge group) lands several PRs on main: HEAD~1 is only the last of them. Fetch
       # main's history so `cargo xtask app-geometry` and the kernel-coupling ratchet in
-      # `cargo xtask layers` take the merge base with origin/main, the batch's base (#24159). Pull requests are untouched (merge-main below has main already). A
+      # `cargo xtask layers` take the merge base with origin/main, the batch's base (#24159). Pull requests are untouched (merge-main below fetches main). A
       # failed fetch falls back to --deepen, then to the depth-2 clone and HEAD~1.
       - name: Fetch main for the batch's base
         if: github.event_name == 'merge_group' || startsWith(github.ref, 'refs/heads/batch/')
@@ -1376,7 +1440,7 @@ jobs:
         if: github.event_name == 'pull_request'
         continue-on-error: true
         run: python3 -I scripts/ci/memory_peak.py "$RUNNER_TEMP/peak-memory" > /dev/null 2>&1 &
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: dtolnay/rust-toolchain@1.100.1
       # target/ from main's last build (see WARM_TARGET); only main commits it.
       - name: Mount the build directory
         uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
@@ -1386,6 +1450,28 @@ jobs:
           key: ${{ github.repository }}-${{ env.WARM_TARGET }}-tests
           path: ${{ github.workspace }}/target
           commit: ${{ github.ref == 'refs/heads/main' && 'on-change' || 'false' }}
+      # As in the Clippy job: a pull request is merged onto the main commit that wrote this disk, so that
+      # only its own changes compile. What landed since is tested with it in the merge batch. No disk, too
+      # old, a conflict, or a pull request that has a newer main already: today's main.
+      - name: The main commit of the build directory
+        id: disk
+        if: github.event_name == 'pull_request'
+        run: echo "sha=$(head -c 40 target/.warm-base 2>/dev/null || true)" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/merge-main
+        id: merged
+        with:
+          try-base-sha: ${{ steps.disk.outputs.sha }}
+      # A failure that main has repaired since is then easy to tell from the pull request's own.
+      - name: Say which main the tests run on
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ steps.merged.outputs.base }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          behind=$(git rev-list --first-parent --count "$BASE..origin/$BASE_REF")
+          line="This pull request, merged onto $BASE_REF $BASE ($(git log -1 --format=%cI "$BASE")), $behind landings behind today's. The merge batch tests it on the $BASE_REF it lands on."
+          echo "::notice title=Tests base::$line"
+          echo "$line" >> "$GITHUB_STEP_SUMMARY"
       - name: Mark what changed since the build directory's tree
         id: target
         run: python3 -I scripts/ci/warm_target.py prepare --target target ${{ github.ref == 'refs/heads/main' && '--writer' || '' }}
@@ -1403,15 +1489,16 @@ jobs:
         if: needs.changes.outputs.warm == 'true'
         run: cargo nextest run --workspace --lib --bins --tests --cargo-profile ci --locked --no-run
       - name: Run tests
-        if: needs.changes.outputs.warm != 'true'
+        if: needs.changes.outputs.warm != 'true' && needs.changes.outputs.test_nothing != 'true'
         env:
           EVENT_NAME: ${{ github.event_name }}
-          FULL: ${{ needs.changes.outputs.full }}
-          PACKAGES: ${{ needs.changes.outputs.packages }}
+          FULL: ${{ needs.changes.outputs.test_full }}
+          PACKAGES: ${{ needs.changes.outputs.test_packages }}
           NAMING_CORPUS: ${{ needs.changes.outputs.naming_corpus }}
           # Read by the naming corpus test too: the designs it checks, or all of them when empty.
           NAMING_CORPUS_DESIGNS: ${{ needs.changes.outputs.naming_designs }}
           STEP_EXPORT: ${{ needs.changes.outputs.step_export }}
+          EXTRA: ${{ needs.changes.outputs.test_extra }}
           WARM_DISK: ${{ steps.target.outputs.warm }}
         run: |
           # Pull requests skip the heavy and the nightly tests (the `ci` profile's default-filter in
@@ -1435,8 +1522,8 @@ jobs:
           fi
           junit=target/nextest/$profile/junit.xml
           rm -f "$junit" "target/nextest/ci/junit.xml"
-          # Pull requests test the affected packages (scripts/ci/affected.py). They build the whole
-          # workspace and select the packages' tests with a filter: `-p` for a few packages resolves
+          # Pull requests test the packages they change, batches those and what depends on them
+          # (scripts/ci/affected.py). They build the whole workspace and select the packages' tests with a filter: `-p` for a few packages resolves
           # features for those alone, so most crates got other metadata than main's build and were
           # compiled again (about 190 dependencies and all 85 workspace crates). On the target/
           # disk the whole workspace costs only what changed, which is what those packages are.
@@ -1446,13 +1533,19 @@ jobs:
           # has one (apps/solidcraft alone is binaries only), so the kinds come from cargo metadata.
           scope=(--workspace)
           kinds=(--lib --bins --tests)
-          picked=
+          picked='none()'
           if [ "$FULL" != true ] && [ "$WARM_DISK" = true ]; then
-            for p in $PACKAGES; do picked="${picked:+$picked | }package(=$p)"; done
+            for p in $PACKAGES; do picked="$picked | package(=$p)"; done
             base="($base) & ($picked)"
           elif [ "$FULL" != true ]; then
-            scope=(); for p in $PACKAGES; do scope+=(-p "$p"); done
             read -ra pkgs <<< "$PACKAGES"
+            # The two tests added below, and the CLI the clients' tests run, when nothing else is picked.
+            if [ "$NAMING_CORPUS" = true ] || [ -n "$NAMING_CORPUS_DESIGNS" ] || [ "${#pkgs[@]}" -eq 0 ]; then pkgs+=(solidcraft-cli); fi
+            if [ "$STEP_EXPORT" = true ]; then pkgs+=(solidcraft-kernel-solidcore); fi
+            if [ -n "$EXTRA" ]; then pkgs+=(solidcraft-engine); fi
+            for p in $PACKAGES; do picked="$picked | package(=$p)"; done
+            base="($base) & ($picked)"
+            scope=(); for p in "${pkgs[@]}"; do scope+=(-p "$p"); done
             flags=$(python3 -I scripts/ci/affected.py --test-targets "${pkgs[@]}"); read -ra kinds <<< "$flags"
           fi
           # A batch that changes an example design runs the whole naming corpus too (nightly otherwise):
@@ -1468,6 +1561,7 @@ jobs:
           if [ "$EVENT_NAME" = pull_request ] && [ "$STEP_EXPORT" = true ]; then
             base="($base) | (package(=solidcraft-kernel-solidcore) & binary(=step_export_bytes))"
           fi
+          if [ -n "$EXTRA" ]; then base="($base) | (default() & $EXTRA)"; fi
           # The GPU path tracer's tests, and the UI test that builds its pipeline, run only in their own
           # job (GPU path tests), nightly and by hand. This is that job's filter.
           excluded='(package(=solidcraft-gpu) & test(/^path::/)) | (package(=solidcraft-ui-egui) & test(=render_workspace::tests::progressive_image_controls_route_to_the_registered_host))'
@@ -1480,6 +1574,13 @@ jobs:
           # workspace's ~100 examples (85 in solidcraft-gpu) only linked binaries nothing runs.
           # Clippy (--all-targets) still checks that every example compiles.
           filter="($base) & not ($excluded)"
+          # A changed package whose tests the filter does not find is an error, not a pass.
+          if [ "$EVENT_NAME" = pull_request ]; then
+            cargo nextest list "${scope[@]}" "${kinds[@]}" --cargo-profile ci --locked --profile "$profile" \
+              --ignore-default-filter -E "$filter" --message-format json > "$RUNNER_TEMP/tests.json"
+            read -ra changed <<< "$PACKAGES"
+            python3 -I scripts/ci/affected.py --require-tests "$RUNNER_TEMP/tests.json" "${changed[@]}"
+          fi
           if [ "$profile" = ci-merge ] && [ "$WARM_DISK" = true ]; then
             # A batch runs the whole workspace: start the tests of the finished binaries while the
             # last two crates still compile (about 3 minutes less, same tests).
@@ -1504,7 +1605,7 @@ jobs:
       # is skipped when no package that feeds the command table changed, and the CLI is built when
       # its tests did not build it.
       - name: Command labels in the translation catalogs
-        if: needs.changes.outputs.warm != 'true'
+        if: needs.changes.outputs.warm != 'true' && needs.changes.outputs.test_nothing != 'true'
         env:
           FULL: ${{ needs.changes.outputs.full }}
           PACKAGES: ${{ needs.changes.outputs.packages }}
@@ -1516,11 +1617,8 @@ jobs:
               *" solidcraft-cli "*|*" solidcraft-ui-egui "*|*" xtask "*) ;;
               *) echo "No package that feeds the command table changed."; exit 0 ;;
             esac
-            case " $PACKAGES " in
-              *" solidcraft-cli "*) ;;
-              *) cargo build -p solidcraft-cli --profile ci --locked ;;
-            esac
           fi
+          [ -x "$cli" ] || cargo build -p solidcraft-cli --profile ci --locked
           cargo xtask i18n --check --cli "$cli"
       # The Python client's bindings and tests (Select checks' `python`), against the CLI the test
       # build made: about 15 seconds. Built here only when the build above did not make it.
@@ -1609,7 +1707,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
       - name: Size parallel compiles to the job's memory
         run: scripts/ci/build-jobs.sh
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: dtolnay/rust-toolchain@1.100.1
       # sccache lives on a Blacksmith sticky disk (an ext4 volume cloned from the last snapshot,
       # no 10 GB limit and no download). Only main (the nightly) commits it.
       # The shards build the same thing, so only the first one commits it (and saves the cache).
@@ -1794,7 +1892,7 @@ jobs:
       - uses: ./.github/actions/merge-main
       - name: Size parallel compiles to the job's memory
         run: scripts/ci/build-jobs.sh
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: dtolnay/rust-toolchain@1.100.1
       # sccache lives on a Blacksmith sticky disk (an ext4 volume cloned from the last snapshot,
       # no 10 GB limit and no download). Only main commits it; pull requests, the merge queue and
       # forks mount a clone and never write back, so nothing they build can reach main's cache.
@@ -1868,7 +1966,7 @@ jobs:
       - uses: ./.github/actions/merge-main
       - name: Size parallel compiles to the job's memory
         run: scripts/ci/build-jobs.sh
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: dtolnay/rust-toolchain@1.100.1
       # sccache lives on a Blacksmith sticky disk (an ext4 volume cloned from the last snapshot,
       # no 10 GB limit and no download). Only main commits it; pull requests, the merge queue and
       # forks mount a clone and never write back, so nothing they build can reach main's cache.
@@ -1948,7 +2046,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/merge-main
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: dtolnay/rust-toolchain@1.100.1
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: windows-fxc
@@ -2003,7 +2101,7 @@ jobs:
         run: |
           echo "main_sha=$(git rev-parse HEAD~1)" | tee -a "$GITHUB_OUTPUT"
           echo "tree=$(git rev-parse 'HEAD^{tree}')" | tee -a "$GITHUB_OUTPUT"
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: dtolnay/rust-toolchain@1.100.1
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: windows-build
@@ -2117,7 +2215,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/merge-main
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: wasm32-unknown-unknown
       # target/ from main's last build (see WARM_TARGET); only main commits it.
@@ -2421,7 +2519,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/merge-main
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
@@ -2444,7 +2542,7 @@ jobs:
       - name: Build the browser app
         working-directory: apps/solidcraft-web
         # No release LTO or wasm-opt: this gate checks runtime behavior, not package size.
-        run: trunk build --cargo-profile ci --public-url ./
+        run: trunk build --cargo-profile ci-web --public-url ./
       - name: Test browser startup, frames and opening a design
         run: cargo xtask web-api-test --smoke --site dist/web
 
@@ -2461,7 +2559,7 @@ jobs:
     name: SolidCore builds on its own
     needs: [changes, checks, clippy, solidcore-lint]
     # Not on a pull request: its batch runs this before it lands.
-    if: ${{ !cancelled() && needs.changes.result == 'success' && github.event_name != 'pull_request' && needs.changes.outputs.solidcore == 'true' }}
+    if: ${{ !cancelled() && needs.changes.result == 'success' && github.event_name != 'pull_request' && (needs.changes.outputs.solidcore == 'true' || needs.changes.outputs.solidcore_caches == 'true') }}
     runs-on: ${{ vars.CI_RUNNER || 'blacksmith-8vcpu-ubuntu-2404' }}
     timeout-minutes: ${{ vars.CI_RUNNER && 90 || 30 }}
     env:
@@ -2584,7 +2682,8 @@ jobs:
           test -x "$rig"
           cp "$rig" dist/kernel_cases
       - name: Kernel rig
-        if: matrix.check == 'kernel rig'
+        # A push to main its batch tested builds it for the cache only.
+        if: matrix.check == 'kernel rig' && needs.changes.outputs.solidcore_warm != 'true'
         env:
           KERNEL_CASES_REPORT: ${{ github.workspace }}/solidcore/reports/kernel-rig/table.md
           # each case in a process of its own, one per vCPU of the 16-vCPU, 64 GB runner, with a
@@ -2661,7 +2760,7 @@ jobs:
   solidcore-tests-build:
     name: SolidCore tests (build)
     needs: [changes, checks, clippy, solidcore-lint]
-    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'pull_request' || (needs.checks.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.clippy.result) && contains(fromJSON('["success", "skipped"]'), needs.solidcore-lint.result))) && (needs.changes.outputs.solidcore == 'true') }}
+    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'pull_request' || (needs.checks.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.clippy.result) && contains(fromJSON('["success", "skipped"]'), needs.solidcore-lint.result))) && (needs.changes.outputs.solidcore == 'true' || needs.changes.outputs.solidcore_warm == 'true') }}
     runs-on: ${{ vars.CI_RUNNER || 'blacksmith-16vcpu-ubuntu-2404' }}
     timeout-minutes: ${{ vars.CI_RUNNER && 180 || 60 }}
     defaults:
@@ -2724,11 +2823,11 @@ jobs:
       # step builds every example too): 18 seconds, where a job of their own compiled the workspace twice.
       # Not on a pull request: its batch runs them before it lands.
       - name: Doctests (goldens profile)
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.solidcore_warm != 'true'
         run: cargo test --workspace --exclude goldens --profile goldens --doc
       # The solids report exits 1 while any primitive fails, so only a crash or a missing JSON fails.
       - name: Solids report (primitives example)
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.solidcore_warm != 'true'
         run: |
           set +e
           bin/goldens/examples/primitives --json reports/solids/solids.json
@@ -2745,7 +2844,9 @@ jobs:
     needs: [changes, solidcore-tests-build]
     # Explicit, as for windows-startup: an implicit success() also reads the build's skipped gate copies.
     if: ${{ !cancelled() && needs.solidcore-tests-build.result == 'success' && needs.changes.outputs.solidcore == 'true' }}
-    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-16vcpu-ubuntu-2404' }}
+    # A pull request tests only the crates it changes. Unless solidcore-ops or solidcore is one, the first
+    # machine runs all of their tests, and the others, whose results the merge tooling reads, run none.
+    runs-on: ${{ vars.CI_RUNNER || (needs.changes.outputs.solidcore_split != 'true' && matrix.shard != 1 && 'blacksmith-2vcpu-ubuntu-2404') || 'blacksmith-16vcpu-ubuntu-2404' }}
     timeout-minutes: ${{ vars.CI_RUNNER && 180 || 60 }}
     strategy:
       fail-fast: false
@@ -2795,18 +2896,34 @@ jobs:
         with:
           name: solidcore-nextest-archive
           path: solidcore
-      - name: One sixth of the workspace tests (goldens profile)
+      - name: One sixth of the tests (goldens profile)
         env:
           SHARD: ${{ matrix.shard }}
+          FILTER: ${{ needs.changes.outputs.solidcore_filter }}
+          SPLIT: ${{ needs.changes.outputs.solidcore_split }}
+          CHANGED: ${{ needs.changes.outputs.solidcore_changed }}
         run: |
-          cargo nextest run --archive-file tests.tar.zst --workspace-remap . --extract-to . --extract-overwrite \
-            --partition "count:$SHARD/6" --no-fail-fast
+          part=(--partition "count:$SHARD/6")
+          if [ "$SPLIT" != true ]; then
+            if [ "$SHARD" != 1 ]; then echo "The first machine runs these tests: $FILTER"; exit 0; fi
+            part=()
+          fi
+          archive=(--archive-file tests.tar.zst --workspace-remap . --extract-to . --extract-overwrite)
+          # A changed crate whose tests the filter does not find is an error, not a pass (the first machine
+          # checks it). A pull request may otherwise find none: documentation, a lockfile, a crate without tests.
+          if [ "$SHARD" = 1 ] && [ -n "$CHANGED" ]; then
+            cargo nextest list "${archive[@]}" -E "$FILTER" --message-format json > "$RUNNER_TEMP/tests.json"
+            read -ra changed <<< "$CHANGED"
+            python3 -I ../scripts/ci/affected.py --require-tests "$RUNNER_TEMP/tests.json" "${changed[@]}"
+          fi
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then part+=(--no-tests=pass); fi
+          cargo nextest run "${archive[@]}" -E "$FILTER" "${part[@]}" --no-fail-fast
 
   solidcore-tests-extras:
     name: SolidCore tests (profile feature)
     needs: [changes, checks, clippy, solidcore-lint]
     # Not on a pull request: its batch runs this before it lands.
-    if: ${{ !cancelled() && needs.changes.result == 'success' && github.event_name != 'pull_request' && needs.changes.outputs.solidcore == 'true' }}
+    if: ${{ !cancelled() && needs.changes.result == 'success' && github.event_name != 'pull_request' && (needs.changes.outputs.solidcore == 'true' || needs.changes.outputs.solidcore_caches == 'true') }}
     # 8 vCPU: mostly one crate at a time compiles here; 16 were only 33 seconds faster.
     runs-on: ${{ vars.CI_RUNNER || 'blacksmith-8vcpu-ubuntu-2404' }}
     timeout-minutes: ${{ vars.CI_RUNNER && 180 || 60 }}
@@ -2850,10 +2967,15 @@ jobs:
         with:
           tool: cargo-nextest@0.9.150
       - name: Tests of the profile feature
+        env:
+          # A push to main its batch tested compiles them for the cache only.
+          ONLY_BUILD: ${{ needs.changes.outputs.solidcore_warm }}
         run: |
-          cargo nextest run --no-tests=fail -p solidcore-ops --features profile --test ops \
+          how=(--no-tests=fail)
+          if [ "$ONLY_BUILD" = true ]; then how=(--no-run); fi
+          cargo nextest run "${how[@]}" -p solidcore-ops --features profile --test ops \
             -E 'test(/^(check_cost|proof_reuse|profile_hook|prism)::/)'
-          cargo nextest run --no-tests=fail -p solidcore-kernel --features profile --lib \
+          cargo nextest run "${how[@]}" -p solidcore-kernel --features profile --lib \
             -E 'test(/^profile::/) | test(/::the_memo_off_switch_runs_every_search$/)'
 
   solidcore-tests:
@@ -2905,7 +3027,7 @@ jobs:
           repository: storytold/craft-fonts
           ref: ${{ env.CRAFT_FONTS_REF }}
           path: craft-fonts
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: riscv64gc-unknown-linux-gnu
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2

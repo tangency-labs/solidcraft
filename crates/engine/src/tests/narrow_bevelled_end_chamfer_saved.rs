@@ -48,7 +48,7 @@ fn a_chamfer_past_a_narrow_bevelled_end_saved_by_0_69_0_opens_as_saved() {
 /// it no straight is left and the wall's round cuts the arc at f, `6 r cos f - 4 r sin f = r² - 12`.
 /// The integral of `1 - s` times that length over s from 0 to 1 is 17.1918757449.
 ///
-/// The design opens as saved, the note says Body came out differently, and Undo shows the chamfer.
+/// The design opens as saved, then shows the chamfer, the note naming it, and Undo shows it as saved.
 #[test]
 fn a_chamfer_under_a_round_wall_refused_by_0_69_0_builds_when_opened() {
     let corner = 1.0 - PI / 4.0;
@@ -59,9 +59,9 @@ fn a_chamfer_under_a_round_wall_refused_by_0_69_0_builds_when_opened() {
     run(&mut s, "doc.open", json!({"path": path}));
     assert!(rel(volume(&mut s), saved) < 1e-9, "shown as saved: {}", volume(&mut s));
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("Body came out differently"), "{said}");
-    assert!(rel(volume(&mut s), saved) < 1e-9, "kept as saved: {}", volume(&mut s));
-    run(&mut s, "edit.undo", json!({}));
+    crate::tests::rebuilt_then_undone(&mut s, &said, "Body");
+    assert!(rel(volume(&mut s), saved) < 1e-9, "Undo: as saved: {}", volume(&mut s));
+    run(&mut s, "edit.redo", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     assert!((volume(&mut s) - rebuilt).abs() < 1e-6, "rebuilt: {} against {rebuilt}", volume(&mut s));
 }

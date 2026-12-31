@@ -18,7 +18,7 @@
 //! entry counts, model parts, mesh sizes and component nesting are capped.
 
 use solidcraft_geom::prelude::*;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::io::{Cursor, Read, Write};
 
@@ -37,6 +37,9 @@ const MAX_PART: u64 = 1 << 30;
 const MAX_ENTRIES: usize = 10_000;
 /// Most vertices or triangles in one file.
 const MAX_ELEMENTS: usize = 20_000_000;
+/// The most different triangle property attributes held while one object is read: past this many,
+/// its triangles are not said to show one colour.
+const MAX_PROPS: usize = 256;
 /// A placement can require an object definition, a component reference and a
 /// build item. Bound the model records across all parts before flattening.
 const MAX_MODEL_RECORDS: usize = 3 * solidcraft_doc::MAX_PLACEMENTS;
@@ -973,10 +976,40 @@ fn parse_vertex_attrs_checked(e: &BytesStart<'_>) -> Option<(f64, f64, f64)> {
     Some((x?, y?, z?))
 }
 
+/// A triangle's property attributes: the group `pid` names and each corner's index in it.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct Props {
+    pid: Option<u32>,
+    p: [Option<usize>; 3],
+    /// One of them is there and is not a number: the triangle says no colour.
+    malformed: bool,
+}
+
+impl Props {
+    fn read(&mut self, name: &[u8], a: &Attribute<'_>) {
+        let corner = match name {
+            b"pid" => None,
+            b"p1" => Some(0),
+            b"p2" => Some(1),
+            b"p3" => Some(2),
+            _ => return,
+        };
+        let Some(value) = parse_attr_u32(a) else {
+            self.malformed = true;
+            return;
+        };
+        match corner.and_then(|c| self.p.get_mut(c)) {
+            Some(slot) => *slot = usize::try_from(value).ok(),
+            None => self.pid = Some(value),
+        }
+    }
+}
+
 /// Stream `<triangle v1="…" v2="…" v3="…"/>` attributes into stack locals with zero heap
 /// allocations on well-formed tags, matching [`attrs`] semantics on all edge cases.
-fn parse_triangle_attrs(e: &BytesStart<'_>) -> Option<[u32; 3]> {
+fn parse_triangle_attrs(e: &BytesStart<'_>) -> Option<([u32; 3], Props)> {
     let (mut v1, mut v2, mut v3) = (None, None, None);
+    let mut props = Props::default();
     let mut seen: [&[u8]; 8] = [&[]; 8];
     let mut it = e.attributes();
     it.with_checks(false);
@@ -993,24 +1026,25 @@ fn parse_triangle_attrs(e: &BytesStart<'_>) -> Option<[u32; 3]> {
             b"v1" => v1 = parse_attr_u32(&a),
             b"v2" => v2 = parse_attr_u32(&a),
             b"v3" => v3 = parse_attr_u32(&a),
-            _ => {}
+            name => props.read(name, &a),
         }
     }
-    Some([v1?, v2?, v3?])
+    Some(([v1?, v2?, v3?], props))
 }
 
 #[cold]
-fn parse_triangle_attrs_checked(e: &BytesStart<'_>) -> Option<[u32; 3]> {
+fn parse_triangle_attrs_checked(e: &BytesStart<'_>) -> Option<([u32; 3], Props)> {
     let (mut v1, mut v2, mut v3) = (None, None, None);
+    let mut props = Props::default();
     for a in e.attributes().flatten() {
         match a.key.local_name().as_ref() {
             b"v1" => v1 = parse_attr_u32(&a),
             b"v2" => v2 = parse_attr_u32(&a),
             b"v3" => v3 = parse_attr_u32(&a),
-            _ => {}
+            name => props.read(name, &a),
         }
     }
-    Some([v1?, v2?, v3?])
+    Some(([v1?, v2?, v3?], props))
 }
 
 /// Row-vector affine transform `[m00 m01 m02 m10 … m32]` (3MF order).
@@ -1077,6 +1111,8 @@ struct Object {
     triangles: Vec<[u32; 3]>,
     components: Vec<Ref>,
     material: Option<(u32, usize)>,
+    /// The one colour all the triangles show, as bytes ([`triangles_colour`]).
+    shown: Option<[u8; 4]>,
 }
 
 /// One model part. Positions and translations are in millimetres (converted with the part's
@@ -1091,6 +1127,10 @@ struct Model {
     /// The slice stacks of the slice extension, which are not read: their `vertex` elements are
     /// 2D points of a layer, not the vertices of a mesh.
     slice_stacks: usize,
+    /// `<m:texture2dgroup>` elements of the materials extension, which are not read.
+    texture_groups: usize,
+    /// `<b:beamlattice>` elements of the beam lattice extension, which are not read.
+    beam_lattices: usize,
 }
 
 /// The model parts of a package by key: the root model's key, the parts read, the parts that are
@@ -1152,6 +1192,10 @@ fn parse_model(xml: &[u8], root: bool, records: &mut usize) -> Result<Model> {
     let mut depth = 0usize;
     let mut cur: Option<(u32, Object)> = None;
     let mut cur_mat: Option<u32> = None;
+    // The different property attributes of the current object's triangles, at most `MAX_PROPS`,
+    // and whether there were more.
+    let mut props = BTreeSet::new();
+    let mut more_props = false;
     let mut elements = 0usize;
     let mut seen_model = false;
     // Inside a slice stack, whose elements are not read.
@@ -1165,7 +1209,11 @@ fn parse_model(xml: &[u8], root: bool, records: &mut usize) -> Result<Model> {
                 depth = depth.saturating_sub(1);
                 match end.local_name().as_ref() {
                     b"object" => {
-                        if let Some((id, o)) = cur.take() {
+                        if let Some((id, mut o)) = cur.take() {
+                            // A part defines its materials before the objects that use them.
+                            if !more_props {
+                                o.shown = triangles_colour(&m, &o, &props);
+                            }
                             m.objects.insert(id, o);
                         }
                     }
@@ -1197,6 +1245,12 @@ fn parse_model(xml: &[u8], root: bool, records: &mut usize) -> Result<Model> {
                 m.slice_stacks += 1;
                 in_slice_stack = !empty;
             }
+            b"texture2dgroup" => {
+                m.texture_groups += 1;
+            }
+            b"beamlattice" => {
+                m.beam_lattices += 1;
+            }
             b"vertex" => {
                 let Some((_, o)) = cur.as_mut() else { return bad("vertex outside an object") };
                 if o.positions.len() >= MAX_ELEMENTS {
@@ -1211,7 +1265,12 @@ fn parse_model(xml: &[u8], root: bool, records: &mut usize) -> Result<Model> {
                     return bad("too many triangles");
                 }
                 let Some(tri) = parse_triangle_attrs(e) else { return bad("triangle without v1, v2, v3") };
-                o.triangles.push(tri);
+                o.triangles.push(tri.0);
+                if props.len() < MAX_PROPS || props.contains(&tri.1) {
+                    props.insert(tri.1);
+                } else {
+                    more_props = true;
+                }
             }
             b"model" => {
                 let a = attrs(e);
@@ -1269,6 +1328,8 @@ fn parse_model(xml: &[u8], root: bool, records: &mut usize) -> Result<Model> {
                     m.objects.insert(oid, o);
                 } else {
                     cur = Some((oid, o));
+                    props.clear();
+                    more_props = false;
                 }
             }
             b"component" => {
@@ -1397,6 +1458,29 @@ fn slicer_names(xml: &[u8]) -> std::result::Result<HashMap<u32, String>, String>
     Ok(names)
 }
 
+/// The one colour all the triangles of `o` show, as bytes, where their attributes `props` give one.
+/// A triangle with a `p1` takes that entry of its `pid` group (the object's group without one), and
+/// each corner its own `p2` or `p3`; any other has the object's colour.
+fn triangles_colour(m: &Model, o: &Object, props: &BTreeSet<Props>) -> Option<[u8; 4]> {
+    let entry = |group: u32, index: usize| m.materials.get(&group).and_then(|g| g.get(index).copied().flatten());
+    let own = o.material.and_then(|(g, i)| entry(g, i));
+    let mut colours = BTreeSet::new();
+    for props in props {
+        let group = props.pid.or(o.material.map(|(g, _)| g));
+        for corner in props.p {
+            colours.insert(match (props.p[0], group) {
+                _ if props.malformed => None,
+                (Some(first), Some(group)) => entry(group, corner.unwrap_or(first)),
+                _ => own,
+            });
+        }
+        if colours.len() > 1 {
+            return None;
+        }
+    }
+    colours.into_iter().next().flatten()
+}
+
 /// Append object `id` of model part `part` (and its components) placed by `xf` to `out`.
 fn flatten<'a>(
     pkg: &'a Package,
@@ -1466,11 +1550,18 @@ fn flatten<'a>(
         }
         out.triangles.push(if flip { [q[0], q[2], q[1]] } else { q });
     }
+    let look = o.shown.or_else(|| o.material.and_then(|(g, i)| m.materials.get(&g).and_then(|g| g.get(i).copied().flatten())));
     if out.color.is_none()
-        && let Some([r, g, b, a]) = o.material.and_then(|(g, i)| m.materials.get(&g).and_then(|g| g.get(i).copied().flatten()))
+        && let Some([r, g, b, _]) = look
     {
         out.color = Some([r, g, b].map(fraction));
-        out.transparency = 1.0 - fraction(a);
+    }
+    // A body has one look, so it is see-through only as far as its least see-through mesh, and
+    // opaque with a mesh that names no colour.
+    if !used.is_empty() {
+        let through = look.map_or(0.0, |[.., a]| 1.0 - fraction(a));
+        // No vertices before this object's: it is the body's first mesh.
+        out.transparency = if base == 0 { through } else { out.transparency.min(through) };
     }
     stack.push((part, id));
     for c in &o.components {
@@ -1571,6 +1662,15 @@ pub fn read_3mf(bytes: &[u8]) -> Result<(Vec<MeshObject>, Vec<String>)> {
     if slice_stacks > 0 {
         warnings.push(format!("{slice_stacks} slice stack(s) of the 3MF slice extension are not read: a body comes from the meshes of the objects"));
     }
+    let texture_groups: usize = pkg.parts.values().map(|m| m.texture_groups).sum();
+    if texture_groups > 0 {
+        warnings.push(format!("{texture_groups} texture group(s) of the 3MF materials extension are not read: bodies keep their solid colour"));
+    }
+    let beam_lattices: usize = pkg.parts.values().map(|m| m.beam_lattices).sum();
+    if beam_lattices > 0 {
+        warnings.push(format!("{beam_lattices} beam lattice(s) of the 3MF beam lattice extension are not read: only triangle meshes are imported"));
+    }
+    let leading_notes = warnings.len();
     let mut total = 0usize;
     // Bodies of root model objects without a name of their own: (index in `out`, object id).
     let mut unnamed = Vec::new();
@@ -1613,14 +1713,14 @@ pub fn read_3mf(bytes: &[u8]) -> Result<(Vec<MeshObject>, Vec<String>)> {
         }
     }
     if out.is_empty() {
-        // The slice-stack note leads `warnings` when there is one; the failure itself comes after it,
-        // and both are said.
-        let note = usize::from(slice_stacks > 0);
-        let message = match (warnings.get(note), warnings.first()) {
-            (Some(failure), Some(first)) if note == 1 => format!("{failure} ({first})"),
-            (Some(failure), _) => failure.clone(),
-            (None, Some(first)) => first.clone(),
-            (None, None) => "no meshes to build".into(),
+        // Extension notes lead `warnings` when present; the build-item failure itself comes after
+        // them, and both are said.
+        let notes = warnings[..leading_notes].join("; ");
+        let message = match (warnings.get(leading_notes), notes.is_empty()) {
+            (Some(failure), false) => format!("{failure} ({notes})"),
+            (Some(failure), true) => failure.clone(),
+            (None, false) => notes,
+            (None, true) => "no meshes to build".into(),
         };
         return bad(message);
     }
@@ -1810,6 +1910,31 @@ pub(crate) mod tests {
         assert_eq!((read[0].color, read[1].color, read[1].transparency), (Some([1.0, 0.0, 0.0]), Some([0.0, 1.0, 0.0]), 0.0));
     }
 
+    /// A body placing meshes of different materials is see-through only when all of them are, in
+    /// whichever order the file lists them.
+    #[test]
+    fn a_body_with_an_opaque_member_reads_back_opaque() {
+        let mesh = "<mesh><vertices><vertex x=\"0\" y=\"0\" z=\"0\"/><vertex x=\"1\" y=\"0\" z=\"0\"/><vertex x=\"0\" y=\"1\" z=\"0\"/>\
+                    </vertices><triangles><triangle v1=\"0\" v2=\"1\" v3=\"2\"/></triangles></mesh>";
+        let body = |id: u32, a: u32, b: u32| {
+            format!("<object id=\"{id}\"><components><component objectid=\"{a}\"/><component objectid=\"{b}\"/></components></object>")
+        };
+        let model = format!(
+            "<model unit=\"millimeter\" xmlns=\"{CORE_NS}\"><resources><basematerials id=\"1\">\
+             <base name=\"glass\" displaycolor=\"#FF000080\"/><base name=\"paint\" displaycolor=\"#00FF00\"/></basematerials>\
+             <object id=\"2\" pid=\"1\" pindex=\"0\">{mesh}</object><object id=\"3\" pid=\"1\" pindex=\"1\">{mesh}</object>\
+             <object id=\"4\">{mesh}</object>{}{}{}{}</resources>\
+             <build><item objectid=\"5\"/><item objectid=\"6\"/><item objectid=\"7\"/><item objectid=\"8\"/></build></model>",
+            body(5, 2, 3),
+            body(6, 3, 2),
+            body(7, 2, 4),
+            body(8, 2, 2),
+        );
+        let (read, _) = read_3mf(&package_bytes(&[("3D/3dmodel.model", model.as_bytes())])).unwrap();
+        let through: Vec<bool> = read.iter().map(|o| o.transparency > 0.0).collect();
+        assert_eq!(through, [false, false, false, true]);
+    }
+
     /// A display colour reads as `#RRGGBB` or `#RRGGBBAA` with spaces around it, and nothing
     /// else does: `from_str_radix` alone would read `+F` as 15.
     #[test]
@@ -1845,6 +1970,72 @@ pub(crate) mod tests {
         assert!(warnings.is_empty(), "{warnings:?}");
         let colors: Vec<_> = objects.iter().map(|o| o.color).collect();
         assert_eq!(colors, [Some([1.0, 0.0, 0.0]), Some([0.0, 0.0, 1.0]), Some([0.0, 1.0, 0.0]), None, None, None]);
+    }
+
+    /// A triangle's own `pid` and `p1` colour it in place of its object's (Core specification,
+    /// triangle properties). A body takes one colour: the one all its triangles show, or else its
+    /// object's.
+    #[test]
+    fn a_body_takes_the_colour_all_its_triangles_show() {
+        // The four triangles of a tetrahedron, each with its own attributes.
+        let object = |id: u32, look: &str, tris: [&str; 4]| {
+            let mut x = tet_object(id, "", 1.0).replacen(" type=", &format!(" {look} type="), 1);
+            for (v, a) in [
+                (r#"v1="0" v2="2" v3="1""#, tris[0]),
+                (r#"v1="0" v2="1" v3="3""#, tris[1]),
+                (r#"v1="1" v2="2" v3="3""#, tris[2]),
+                (r#"v1="0" v2="3" v3="2""#, tris[3]),
+            ] {
+                x = x.replacen(v, &format!("{v} {a}"), 1);
+            }
+            x
+        };
+        let read = |objects: &[String], ids: &[u32]| {
+            let model = format!(
+                r##"<?xml version="1.0"?><model unit="millimeter" xmlns="{CORE_NS}"><resources><basematerials id="1"><base name="grey" displaycolor="#808080"/><base name="red" displaycolor="#FF0000"/><base name="blue" displaycolor="#0000FF"/><base name="red too" displaycolor="#FF0000"/><base name="clear red" displaycolor="#FF000080"/></basematerials>{}</resources><build>{}</build></model>"##,
+                objects.concat(),
+                ids.iter().map(|id| format!(r#"<item objectid="{id}"/>"#)).collect::<String>(),
+            );
+            read_3mf(&package(&model, None)).unwrap()
+        };
+        let grey = Some([128.0 / 255.0; 3].map(|v: f64| v as f32));
+        let (red, blue) = (Some([1.0, 0.0, 0.0]), Some([0.0, 0.0, 1.0]));
+        let grey_object = r#"pid="1" pindex="0""#;
+        // All red: over a grey object, with no object colour, by the object's group alone (`p1`),
+        // through two entries of the same red, and with corners that all say so.
+        let (objects, warnings) = read(
+            &[
+                object(2, grey_object, [r#"pid="1" p1="1""#; 4]),
+                object(3, "", [r#"pid="1" p1="1""#; 4]),
+                object(4, grey_object, [r#"p1="1""#; 4]),
+                object(5, grey_object, [r#"p1="1""#, r#"p1="3""#, r#"p1="1""#, r#"p1="3""#]),
+                object(6, grey_object, [r#"p1="1" p2="3" p3="1""#; 4]),
+            ],
+            &[2, 3, 4, 5, 6],
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(objects.iter().map(|o| o.color).collect::<Vec<_>>(), [red; 5]);
+        // A see-through red on every triangle makes the body see-through.
+        let (objects, _) = read(&[object(2, grey_object, [r#"p1="4""#; 4])], &[2]);
+        assert_eq!(objects[0].color, red);
+        assert!((objects[0].transparency - 127.0 / 255.0).abs() < 1e-6, "{}", objects[0].transparency);
+        // Several colours keep the object's: two on the triangles, one triangle left to a blue
+        // object, and corners that differ. A group that isn't there, or a property that is not a number,
+        // colours nothing.
+        let (objects, warnings) = read(
+            &[
+                object(2, grey_object, [r#"p1="1""#, r#"p1="2""#, r#"p1="1""#, r#"p1="1""#]),
+                object(3, r#"pid="1" pindex="2""#, [r#"p1="1""#, "", r#"p1="1""#, r#"p1="1""#]),
+                object(4, grey_object, [r#"p1="1" p2="2" p3="1""#; 4]),
+                object(5, grey_object, [r#"pid="9" p1="1""#; 4]),
+                object(6, grey_object, [r#"pid="x" p1="1""#; 4]),
+                object(7, grey_object, [r#"p1="1" p2="x""#; 4]),
+                object(8, grey_object, [r#"p1="1" p3="-1""#; 4]),
+            ],
+            &[2, 3, 4, 5, 6, 7, 8],
+        );
+        assert_eq!(objects.iter().map(|o| o.color).collect::<Vec<_>>(), [grey, blue, grey, grey, grey, grey, grey]);
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     /// A package of these parts (name, contents).
@@ -2436,6 +2627,25 @@ pub(crate) mod tests {
         // A vertex that is no part of a stack is still one outside an object.
         let error = read_3mf(&package(&model("", r#"<vertex x="0" y="0" z="0"/>"#), None)).unwrap_err().to_string();
         assert!(error.contains("vertex outside an object"), "{error}");
+    }
+
+    #[test]
+    fn left_out_texture_and_beamlattice_warnings_and_multi_note_errors() {
+        let model = |resources: &str, item_id: u32| {
+            format!(
+                r#"<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:m="http://schemas.microsoft.com/3dmanufacturing/material/2015/02" xmlns:b="http://schemas.microsoft.com/3dmanufacturing/beamlattice/2017/02"><resources>{resources}</resources><build><item objectid="{item_id}"/></build></model>"#
+            )
+        };
+        // Texture groups and beam lattices emit left-out warnings alongside a valid object.
+        let extras = r#"<m:texture2dgroup id="10" texid="1"/><b:beamlattice radius="1" minlength="0.1"/>"#;
+        let (objs, warnings) = read_3mf(&package(&model(&format!("{extras}{}", tet_object(1, "Tet", 1.0)), 1), None)).unwrap();
+        assert_eq!(objs.len(), 1);
+        assert!(warnings.iter().any(|w| w.contains("1 texture group(s)")), "{warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains("1 beam lattice(s)")), "{warnings:?}");
+
+        // Multiple leading notes with a failing build item preserve the build-item cause and both notes.
+        let err = read_3mf(&package(&model(extras, 9), None)).unwrap_err().to_string();
+        assert!(err.contains("missing object 9") && err.contains("1 texture group(s)") && err.contains("1 beam lattice(s)"), "{err}");
     }
 
     #[test]
