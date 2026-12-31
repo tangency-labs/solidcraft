@@ -14773,6 +14773,22 @@ impl Model {
             driven_meta.iter().map(|d| d.feature_index).fold(prefetch_limit, usize::min),
             watched.cancelled(),
         );
+        let mut primitive_wave = if self.results.is_empty()
+            && rolled_results.is_empty()
+            && primed.is_empty()
+            && primed_unchecked.is_empty()
+            && !self.no_cache
+            && !has_driven
+            && base_perr.is_empty()
+            && carried.is_none()
+            && self.preview == PreviewRigor::Off
+            && validation == kernel::Validation::EachFeature
+            && !watched.cancelled()
+        {
+            parallel::PrimitiveWave::new(doc, prefetch_limit)
+        } else {
+            parallel::PrimitiveWave::default()
+        };
         let mut poses = std::collections::HashMap::new();
         let mut component_keys = std::collections::HashMap::with_capacity(doc.features.len());
         // Pose-only features evaluated again for a pose change alone: their new bodies, which
@@ -15394,6 +15410,12 @@ impl Model {
                 if prefetched_use.is_some() {
                     hit_relative = true;
                 }
+                let mut solid = if reused.is_none() && prefetched_use.is_none() && checks.refused_at(i).is_none() {
+                    primitive_wave.take(i, doc, &base_vals)
+                } else {
+                    None
+                };
+                let mut solid_ms = 0.0;
                 // Each feature computed is a profiler span named after its kind, with its id and
                 // name: the spans it runs (a STEP import's) are inside it on this thread (#22473).
                 let _feature_span = solidcraft_profile::span("feature", f.kind.type_name()).arg("feature", f.id).arg("name", &f.name);
@@ -15562,7 +15584,9 @@ impl Model {
                                                     &mut repair,
                                                     heal,
                                                     meshes,
-                                                    prepared_imports.get(f.id),
+                                                    prepared_imports.get(f.id).map(parallel::Prepared::Import).or_else(|| {
+                                                        solid.as_ref().filter(|_| at == first && !retry_refused).map(parallel::Prepared::Solid)
+                                                    }),
                                                     self.import_layouts
                                                         .get(&f.id)
                                                         .filter(|_| !self.no_cache && subset_imports.contains(&f.id))
@@ -15579,7 +15603,13 @@ impl Model {
                                         recorded = Some(steps);
                                         // Recorded under off, the steps are checked only where an
                                         // `each_feature` evaluation takes the build.
-                                        let deferred = steps.deferred && validation != kernel::Validation::Off;
+                                        // A worker left the same validation obligation as the inline call.
+                                        // Consume it once. A certified retry must build its own geometry.
+                                        let built = solid.take_if(|s| s.taken());
+                                        if let Some(s) = &built {
+                                            solid_ms += s.ms;
+                                        }
+                                        let deferred = (steps.deferred || built.is_some_and(|s| s.deferred)) && validation != kernel::Validation::Off;
                                         r.map_err(|e| match e {
                                             // A panic the kernel caught stays one.
                                             crate::DocError::Kernel(kernel::KernelError::Internal(m)) => kernel::KernelError::Internal(m),
@@ -15761,7 +15791,7 @@ impl Model {
                     (Some(c), _) => c.ms,
                     (None, Some(x)) if retry_refused => x.ms + ms_since(t0),
                     (None, Some(x)) => x.ms,
-                    (None, None) => ms_since(t0),
+                    (None, None) => ms_since(t0) + solid_ms,
                 };
                 // What it used, as the evaluation that made it did when it was taken from one.
                 let results = match &cached {
@@ -43622,7 +43652,7 @@ fn eval_feature(
     repair: &mut Option<Arc<kernel::RepairReport>>,
     heal: bool,
     prepared_meshes: Option<&PreparedMeshImport>,
-    prepared_import: Option<&parallel::PreparedImport>,
+    prepared_import: Option<parallel::Prepared<'_>>,
     previous_import: Option<(&ImportLayout, &FeatureResult)>,
     history: &ReplayHistory<'_>,
     sources: Option<&SourceStates>,
@@ -43663,7 +43693,7 @@ fn eval_feature_on_any(
     repair: &mut Option<Arc<kernel::RepairReport>>,
     heal: bool,
     prepared_meshes: Option<&PreparedMeshImport>,
-    prepared_import: Option<&parallel::PreparedImport>,
+    prepared_import: Option<parallel::Prepared<'_>>,
     previous_import: Option<(&ImportLayout, &FeatureResult)>,
     history: &ReplayHistory<'_>,
     sources: Option<&SourceStates>,
@@ -44417,7 +44447,7 @@ fn eval_feature_kind(
     repair: &mut Option<Arc<kernel::RepairReport>>,
     heal: bool,
     prepared_meshes: Option<&PreparedMeshImport>,
-    prepared_import: Option<&parallel::PreparedImport>,
+    prepared_import: Option<parallel::Prepared<'_>>,
     previous_import: Option<(&ImportLayout, &FeatureResult)>,
     history: &ReplayHistory<'_>,
     sources: Option<&SourceStates>,
@@ -46539,7 +46569,7 @@ fn eval_feature_kind(
             let s = Vec3::new(val(vals, length, Kind::Length)?, val(vals, width, Kind::Length)?, val(vals, height, Kind::Length)?);
             let pivot = point(vals, corner)?;
             let corner = box_low_corner(pivot, s, *centred);
-            let b = turned_box(kernel::box_solid(corner, corner + s)?, pivot, turn.as_ref())?;
+            let b = turned_box(parallel::Primitive::Box(corner, corner + s).take_or_build(prepared_import)?, pivot, turn.as_ref())?;
             let b = if matches!(operation, Operation::NewBody | Operation::Join) { b.with_box_certificate(f.id)? } else { b };
             let tool = crate::lineage::box_tool(b).with_recipe(tool_recipe_in(doc, f, vals, st));
             warn_empty_cut(st, f, *operation, "a body", warning, |st| apply_traced(doc, st, f, vec![tool], *operation, &[]))
@@ -46548,7 +46578,7 @@ fn eval_feature_kind(
             let axis = direction(vals, axis, "axis")?;
             let base = cylinder_base(vals, st, f, base, axis)?;
             let (radius, height) = (val(vals, radius, Kind::Length)?, val(vals, height, Kind::Length)?);
-            let b = kernel::cylinder(base, axis, radius, height)?;
+            let b = parallel::Primitive::Cylinder(base, axis, radius, height).take_or_build(prepared_import)?;
             let b = if matches!(operation, Operation::NewBody | Operation::Join) { b.with_cylinder_certificate(f.id)? } else { b };
             let tool = crate::lineage::cylinder_tool(b).with_recipe(tool_recipe_in(doc, f, vals, st));
             warn_empty_cut(st, f, *operation, "a body", warning, |st| apply_traced(doc, st, f, vec![tool], *operation, &[]))
@@ -47344,8 +47374,8 @@ fn eval_feature_kind(
                 })
             };
             let (imp, digest) = match prepared_import {
-                Some((imp, digest)) => (imp.clone(), digest.clone()),
-                None => match read() {
+                Some(parallel::Prepared::Import((imp, digest))) => (imp.clone(), digest.clone()),
+                _ => match read() {
                     Ok(read) => read,
                     // The file gives nothing now: the import stays as it was.
                     Err(e) => match last.as_ref().and_then(|last| keep_import(last, f, &e, st)) {

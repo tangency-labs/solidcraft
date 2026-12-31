@@ -49,6 +49,169 @@ impl PreparedImports {
     }
 }
 
+/// Only the shape is prepared. Naming, placement, certificates, validation and cache
+/// writes still use the real timeline state, even beyond the naming depth limit.
+#[derive(Clone, Copy)]
+pub(super) enum Prepared<'a> {
+    Import(&'a PreparedImport),
+    Solid(&'a PreparedSolid),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Primitive {
+    Box(super::Vec3, super::Vec3),
+    Cylinder(super::Vec3, super::Vec3, f64, f64),
+}
+
+impl Primitive {
+    fn independent(f: &Feature, vals: &BTreeMap<String, Value>) -> Option<Self> {
+        use super::{Kind, Operation, Vec3, box_low_corner, direction, point, val};
+        if f.suppressed {
+            return None;
+        }
+        let length_mm = |e: &str| val(vals, e, Kind::Length).ok();
+        match &f.kind {
+            FeatureKind::Box { corner, length, width, height, operation: Operation::NewBody, centred, turn: None } => {
+                let size = Vec3::new(length_mm(length)?, length_mm(width)?, length_mm(height)?);
+                let lo = box_low_corner(point(vals, corner).ok()?, size, *centred);
+                Some(Self::Box(lo, lo + size))
+            }
+            FeatureKind::Cylinder { base, axis, radius, height, references, operation: Operation::NewBody } if references.is_empty() => {
+                Some(Self::Cylinder(point(vals, base).ok()?, direction(vals, axis, "axis").ok()?, length_mm(radius)?, length_mm(height)?))
+            }
+            _ => None,
+        }
+    }
+
+    fn build(self) -> kernel::Result<kernel::Body> {
+        match self {
+            Self::Box(lo, hi) => kernel::box_solid(lo, hi),
+            Self::Cylinder(base, axis, radius, height) => kernel::cylinder(base, axis, radius, height),
+        }
+    }
+
+    // The feature may have been resolved in a different frame. Require identical arguments
+    // including signed zero, even for this one evaluation, before using an earlier build.
+    fn matches(self, other: Self) -> bool {
+        let bits = |v: super::Vec3| [v.x, v.y, v.z].map(f64::to_bits);
+        match (self, other) {
+            (Self::Box(a, b), Self::Box(c, d)) => bits(a) == bits(c) && bits(b) == bits(d),
+            (Self::Cylinder(a, b, r, h), Self::Cylinder(c, d, s, k)) => {
+                bits(a) == bits(c) && bits(b) == bits(d) && r.to_bits() == s.to_bits() && h.to_bits() == k.to_bits()
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn take_or_build(self, ready: Option<Prepared<'_>>) -> kernel::Result<kernel::Body> {
+        if let Some(Prepared::Solid(p)) = ready
+            && self.matches(p.input)
+            && let Some(body) = p.body.lock().ok().and_then(|mut slot| slot.take())
+        {
+            for family in p.used.families() {
+                kernel::result_versions::mark_family(family);
+            }
+            #[cfg(test)]
+            SOLIDS_TAKEN.with(|c| c.set(c.get() + 1));
+            return Ok(body);
+        }
+        self.build()
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static SOLIDS_TAKEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) struct PreparedSolid {
+    input: Primitive,
+    body: Mutex<Option<kernel::Body>>,
+    used: kernel::result_versions::Used,
+    pub(super) deferred: bool,
+    pub(super) ms: f64,
+}
+
+impl PreparedSolid {
+    pub(super) fn taken(&self) -> bool {
+        self.body.lock().is_ok_and(|slot| slot.is_none())
+    }
+}
+
+/// Transfer timelines cannot run component chains. Give independent primitive builds
+/// to the same worker helper in bounded batches, without holding the whole design ahead.
+#[derive(Default)]
+pub(super) struct PrimitiveWave {
+    workers: usize,
+    limit: usize,
+    through: usize,
+    ready: HashMap<usize, PreparedSolid>,
+}
+
+impl PrimitiveWave {
+    pub(super) fn new(doc: &Document, limit: usize) -> Self {
+        let workers = available_cores().min(MAX_WORKERS);
+        if workers < 2
+            || doc.has_capture_position_timeline()
+            || !crate::kernel_stamp::KernelKey::here().is_solidcore()
+            || kernel::api::asked::active().is_some()
+            || !doc.features.iter().take(limit).any(|f| !f.suppressed && matches!(f.kind, FeatureKind::BodyTransfer { .. }))
+        {
+            return Self::default();
+        }
+        Self { workers, limit, ..Self::default() }
+    }
+
+    pub(super) fn take(&mut self, i: usize, doc: &Document, vals: &BTreeMap<String, Value>) -> Option<PreparedSolid> {
+        if i >= self.limit || kernel::watch::cancelled() || crate::progress::cancelled() {
+            return None;
+        }
+        if i >= self.through {
+            self.ready.clear();
+            // Four features per worker cap the lookahead even for untrusted timelines.
+            self.through = self.limit.min(i.saturating_add(4 * self.workers));
+            let jobs: Vec<_> = doc
+                .features
+                .get(i..self.through)?
+                .iter()
+                .enumerate()
+                .filter_map(|(j, f)| Primitive::independent(f, vals).map(|p| (i + j, p)))
+                .collect();
+            if jobs.len() < 2 {
+                return None;
+            }
+            let _span = solidcraft_profile::span("doc", "primitive wave");
+            let scope = crate::worker_scope::capture();
+            let progress = crate::progress::current();
+            let built = kernel::map_on_threads(&jobs, self.workers.min(jobs.len()), |&(index, input)| {
+                crate::worker_scope::within(&scope, || {
+                    crate::progress::watch_nested(progress.clone(), || {
+                        if kernel::watch::cancelled() || crate::progress::cancelled() {
+                            return None;
+                        }
+                        kernel::failure::clear();
+                        let _ = kernel::result_versions::take_used();
+                        let started = now();
+                        let fast = kernel::rigor::rigor() == kernel::rigor::Rigor::Fast;
+                        let ((body, deferred), worded) = kernel::api::rigor::within_retry(fast, || {
+                            kernel::rigor::second_try(false, || kernel::validating(kernel::Validation::EachFeature, || input.build()))
+                        });
+                        let used = kernel::result_versions::take_used();
+                        if worded {
+                            return None;
+                        }
+                        let body = Mutex::new(Some(body.ok()?));
+                        Some((index, PreparedSolid { input, body, used, deferred, ms: super::ms_since(started) }))
+                    })
+                })
+                .flatten()
+            });
+            self.ready.extend(built.into_iter().flatten().flatten());
+        }
+        self.ready.remove(&i)
+    }
+}
+
 /// A pre-evaluated feature change from an independent component chain, ready to be spliced into
 /// the sequential timeline via [`ModelState::with_relative`].
 pub(super) struct PrefetchedChange {
@@ -640,7 +803,7 @@ fn eval_component_chain(
                         &mut repair,
                         heal,
                         None,
-                        prepared_imports.get(f.id),
+                        prepared_imports.get(f.id).map(Prepared::Import),
                         None,
                         &history,
                         Some(&before_states),
@@ -1048,6 +1211,66 @@ mod tests {
         model.evaluate(&doc);
         assert_eq!(model.state().bodies.len(), 4);
         assert!(model.results.iter().all(|r| !r.skipped && r.error.is_none()));
+    }
+
+    #[test]
+    fn new_solids_on_a_transfer_timeline_are_prepared_in_order_and_checked() {
+        let mut doc = Document::new("Solids before and after a transfer");
+        let target = doc.add_component(Some("Other"), 0).unwrap();
+        drilled_block(&mut doc, 0, 0.0, 0);
+        let first = doc.features[0].body_names[0].clone();
+        doc.add_feature_in(
+            FeatureKind::BodyTransfer { bodies: vec![BodyName(first)], from: 0, to: target, transform: crate::IDENTITY },
+            None,
+            target,
+        )
+        .unwrap();
+        let cylinder = doc
+            .add_feature(
+                FeatureKind::Cylinder {
+                    base: crate::point_expr(Vec3::new(40.0, 0.0, 0.0)),
+                    axis: crate::point_expr(Vec3::Z),
+                    radius: "2".into(),
+                    height: "4".into(),
+                    operation: Operation::NewBody,
+                    references: Vec::new(),
+                },
+                None,
+            )
+            .unwrap();
+        doc.feature_mut(cylinder).unwrap().body_names = vec!["Post".into()];
+        let run = |cores| {
+            let mut model = Model::new();
+            model.set_validation(kernel::Validation::EachFeature);
+            SOLIDS_TAKEN.with(|c| c.set(0));
+            with_cores(cores, || model.evaluate(&doc));
+            let count = SOLIDS_TAKEN.with(|c| c.get());
+            (model, count)
+        };
+        let (serial, serial_count) = run(1);
+        let (mut parallel, taken) = run(4);
+        assert_eq!((serial_count, taken), (0, 2), "only the block and the new cylinder");
+        assert!(serial.results.iter().all(|r| r.error.is_none()));
+        assert_eq!(eval_snapshot(&parallel), eval_snapshot(&serial));
+        for (s, p) in serial.results.iter().zip(&parallel.results) {
+            assert_eq!(s.result_tag(), p.result_tag());
+            assert_eq!(s.state.bodies.iter().map(|b| &b.name).collect::<Vec<_>>(), p.state.bodies.iter().map(|b| &b.name).collect::<Vec<_>>());
+        }
+        SOLIDS_TAKEN.with(|c| c.set(0));
+        with_cores(4, || parallel.evaluate(&doc));
+        assert_eq!(SOLIDS_TAKEN.with(|c| c.get()), 0);
+        assert_eq!(parallel.last_recomputed, 0);
+
+        // A worker-built body still owes its feature check. Refuse that check in
+        // line and compare the failure with a build on the evaluation thread.
+        use kernel::rigor::Rigor;
+        overlap::with_checks_refused(1, &[Rigor::Fast, Rigor::Certified], || {
+            let (serial, _) = run(1);
+            let (parallel, taken) = run(4);
+            assert!(taken > 0);
+            assert!(serial.results[0].error.is_some());
+            assert_eq!(eval_snapshot(&parallel), eval_snapshot(&serial));
+        });
     }
 
     /// A part in component `comp`: a block at `x0` with a hole cut through it.
