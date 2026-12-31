@@ -322,6 +322,47 @@ fn missing_sketch_font_warns_and_can_stop_an_export() {
     assert!(!dir.0.join("strict.stl").exists() && !dir.0.join("strict.sc").exists());
 }
 
+/// #44693: a plate grows, and the arms of a later sketch, fixed to its edge's ends, are too short to
+/// follow. The hole cut from that sketch stays in the old place and no feature fails, so `run` and
+/// `eval` name the sketch on stderr, from the script and from the saved design, and still exit 0.
+#[test]
+fn a_sketch_left_in_its_old_place_is_named_by_run_and_eval() {
+    let dir = Scratch::new();
+    let script = |length: &str| {
+        json!({"commands": [
+            {"command": "parameters.add", "params": {"name": "L", "expression": "15 mm"}},
+            {"command": "solid.box", "params": {"length": "L", "width": 20, "height": 5, "body_name": "Plate"}},
+            {"command": "sketch.create", "params": {"plane": "XY", "name": "Arms", "project_edges": false}},
+            {"command": "sketch.project", "params": {"refs": [{"edge": [7.5, 0, 0]}], "construction": true}},
+            {"command": "sketch.line", "params": {"points": [[0, 0], [7.5, 6.6], [15, 0]], "ids": ["m", "n"], "construction": true}},
+            {"command": "sketch.dimension", "params": {"entities": ["m"], "value": "10 mm"}},
+            {"command": "sketch.dimension", "params": {"entities": ["n"], "value": "10 mm"}},
+            {"command": "sketch.circle.center", "params": {"center": [7.5, 6.6], "radius": 1, "id": "h"}},
+            {"command": "sketch.constraint.coincident", "params": {"a": "h", "b": "m.end"}},
+            {"command": "sketch.finish"},
+            {"command": "solid.extrude", "params": {"sketch": "Arms", "distance": 5, "operation": "cut", "name": "Hole"}},
+            {"command": "parameters.change", "params": {"name": "L", "expression": length}}
+        ]})
+    };
+    for (length, stays) in [("30 mm", true), ("16 mm", false)] {
+        std::fs::write(dir.0.join("arms.json"), script(length).to_string()).unwrap();
+        for args in [
+            &["run", "arms.json", "--quiet", "--save", "arms.sc"][..],
+            &["run", "arms.json", "--results"],
+            &["run", "arms.sc", "--quiet", "--out", "arms.stl"],
+            &["eval", "arms.sc", "--quiet"],
+            &["eval", "arms.json", "--quiet"],
+        ] {
+            let output = cli().current_dir(&dir.0).args(args).output().unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{length} {args:?}: {stderr}");
+            assert_eq!(stderr.matches("Arms: warning: the sketch constraints conflict (").count(), usize::from(stays), "{length} {args:?}: {stderr}");
+            assert_eq!(stderr.matches("warning:").count(), usize::from(stays), "{length} {args:?}: {stderr}");
+        }
+        assert!(dir.0.join("arms.stl").metadata().unwrap().len() > 0, "the file is still written");
+    }
+}
+
 #[test]
 fn missing_sketch_font_check_ignores_a_missing_glyph_in_an_available_font() {
     let dir = Scratch::new();
@@ -492,6 +533,73 @@ fn eval_reports_a_failing_feature_and_fails_like_run() {
     let output = cli().arg("run").arg(&script).arg("--quiet").output().unwrap();
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("Box1: invalid input"));
+}
+
+/// A feature that computes with a warning passes `eval`, unless `--fail-on-warnings` asks for a
+/// design without any (#34669): then each one is named on stderr, beside a feature that fails.
+#[test]
+fn eval_can_list_timeline_warnings_and_fail_on_them() {
+    let dir = Scratch::new();
+    let plate = json!({"command": "solid.box", "params": {"length": 20, "width": 20, "height": 10, "body_name": "Plate"}});
+    let apart = |x: i32| json!({"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5, "corner": [x, 0, 0], "operation": "join", "targets": ["Plate"]}});
+    let save = |name: &str, commands: Value| {
+        std::fs::write(dir.0.join("script.json"), json!({"commands": commands}).to_string()).unwrap();
+        let out = cli().current_dir(&dir.0).args(["run", "script.json", "--quiet", "--allow-errors", "--save", name]).output().unwrap();
+        assert!(out.status.success(), "{name}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    let eval = |mode: &str, file: &str, extra: &[&str]| {
+        let out = cli().current_dir(&dir.0).args([mode, file]).args(extra).output().unwrap();
+        (out.status.code(), String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
+    };
+
+    save("clean.sc", json!([plate]));
+    let (status, _, stderr) = eval("eval", "clean.sc", &["--fail-on-warnings"]);
+    assert_eq!((status, stderr.as_str()), (Some(0), ""));
+
+    save("warned.sc", json!([plate, apart(40), apart(60)]));
+    let (status, plain, stderr) = eval("eval", "warned.sc", &[]);
+    assert_eq!((status, stderr.as_str()), (Some(0), ""), "a warning alone passes, as before");
+    let report: Value = serde_json::from_str(&plain).unwrap();
+    for (mode, extra) in [("eval", &["--fail-on-warnings"][..]), ("inspect", &["--fail-on-warnings", "--allow-errors"])] {
+        let (status, stdout, stderr) = eval(mode, "warned.sc", extra);
+        assert_eq!(status, Some(1), "{mode}: {stderr}");
+        assert_eq!(serde_json::from_str::<Value>(&stdout).unwrap()["body_count"], report["body_count"], "{mode} still reports");
+        assert!(stderr.contains("2 timeline feature(s) have a warning"), "{mode}: {stderr}");
+        for row in &report["timeline"].as_array().unwrap()[1..] {
+            let line = format!("  {}: {}", row["name"].as_str().unwrap(), row["warning"].as_str().unwrap());
+            assert_eq!(stderr.matches(&line).count(), 1, "{mode}: {stderr}");
+        }
+    }
+
+    // Neither a failing feature nor a warning hides the other.
+    let rounded = json!([
+        plate,
+        apart(40),
+        {"command": "parameters.add", "params": {"name": "r", "expression": "1 mm"}},
+        {"command": "solid.fillet", "params": {"edges": [[10, 0, 10]], "radius": "r"}},
+        {"command": "parameters.change", "params": {"name": "r", "expression": "50 mm"}},
+    ]);
+    save("both.sc", rounded);
+    let (status, _, stderr) = eval("eval", "both.sc", &["--fail-on-warnings", "--quiet"]);
+    assert_eq!(status, Some(1), "{stderr}");
+    assert!(stderr.contains("1 timeline feature(s) failed") && stderr.contains("have a warning"), "{stderr}");
+
+    // Nor does a missing font: the warnings of the other features are listed beside it.
+    let font = dir.0.join("Label.ttf");
+    std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/look/fonts/ibm-plex-mono/IBMPlexMono-Regular.ttf"), &font).unwrap();
+    let label = [
+        json!({"command": "parameters.add", "params": {"name": "rev", "expression": "R0", "unit": "text"}}),
+        json!({"command": "sketch.create", "params": {"plane": "XY", "name": "Label"}}),
+        json!({"command": "sketch.text", "params": {"text_expression": "rev", "at": [0, 0], "height": 10, "font": "Label.ttf"}}),
+        json!({"command": "sketch.finish", "params": {}}),
+    ];
+    save("fonts.sc", json!([&[plate, apart(40)][..], &label].concat()));
+    std::fs::remove_file(font).unwrap();
+    let (status, _, stderr) = eval("eval", "fonts.sc", &["--fail-on-missing-fonts", "--fail-on-warnings", "--quiet", "--param", "rev=R1"]);
+    assert_eq!(status, Some(1), "{stderr}");
+    assert!(stderr.contains("Box2: the joined piece doesn't touch") && stderr.contains("(--fail-on-missing-fonts)"), "{stderr}");
+    let (_, _, stderr) = eval("eval", "fonts.sc", &["--fail-on-missing-fonts", "--quiet", "--param", "rev=R1"]);
+    assert!(!stderr.contains("Box2") && stderr.contains("(--fail-on-missing-fonts)"), "{stderr}");
 }
 
 #[test]
