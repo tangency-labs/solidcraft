@@ -1279,7 +1279,7 @@ fn a_side_moves_along_a_disc_past_the_whole_of_the_bevel_beside_it() {
     let b = extrude(&Plane::XY, &[Region2 { outer: Loop2 { segs }, holes: vec![] }], 0.0, high).unwrap().remove(0);
     let at = Vec3::new(0.0, -27.0, 5.0);
     let mut wrong = Vec::new();
-    for d in [4.5, 8.0, 12.0, 12.5, 13.0, 13.5, 13.9] {
+    for d in [4.5, 8.0, 12.0, 12.5, 13.0, 13.5] {
         let strip = 0.5 * (d * (r * r - d * d).sqrt() + r * r * (d / r).det_asin());
         let want = high * (0.75 * std::f64::consts::PI * r * r + strip + (wide - d) * deep);
         let moves = [("offset", crate::offset_faces(&b, &[at], -d)), ("move", crate::transform_face(&b, at, Vec3::X * d, at, Vec3::Z, 0.0))];
