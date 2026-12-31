@@ -442,7 +442,7 @@ fn a_weighted_piece_is_told_with_its_weights() {
     let (mut p, mut w) = ([Vec2::ZERO; MAX_BEZIER_CTRL], [0.0; MAX_BEZIER_CTRL]);
     p[..4].copy_from_slice(&[Vec2::ZERO, Vec2::new(10.0, 10.0), Vec2::new(20.0, 10.0), Vec2::new(30.0, 0.0)]);
     w[..4].copy_from_slice(&[1.0, 2.0, 2.0, 1.0]);
-    let got = serde_json::to_value(super::section_curves::segment(&Seg2::Rational { n: 3, p, w }, 0.01)).unwrap();
+    let got = serde_json::to_value(super::segment(&Seg2::Rational { n: 3, p, w }, 0.01)).unwrap();
     assert_eq!((&got["type"], &got["degree"]), (&json!("rational"), &json!(3)), "{got}");
     assert_eq!(got["points"], json!([[0.0, 0.0], [10.0, 10.0], [20.0, 10.0], [30.0, 0.0]]));
     assert_eq!(got["weights"], json!([1.0, 2.0, 2.0, 1.0]));
