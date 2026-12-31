@@ -424,7 +424,7 @@
     "help.connect_state_outdated": "SolidCraft-erako bide zaharra",
     "help.connect_state_custom": "Sarrera propioa, bere horretan utzita",
     "help.connect_state_unreadable": "Ezin da ezarpen-fitxategia irakurri",
-    "help.inspect.thickness": "Gorputz solido bakoitza koloreztatzen du puntu bakoitzaren atzean duen material-lodieraren arabera, gorriz gutxienekoa baino meheagoa den tokian. Erabili biribiltze, zulo edo hutsarte batek inprimatu, moldekatu edo mekanizatzeko meheegi utzi dituen hormak aurkitzeko.",
+    "help.inspect.thickness": "Gorputz solido bakoitza koloreztatzen du puntu bakoitzaren atzean duen material-lodieraren arabera, marraduraz gutxienekoa baino meheagoa den tokian. Erabili biribiltze, zulo edo hutsarte batek inprimatu, moldekatu edo mekanizatzeko meheegi utzi dituen hormak aurkitzeko.",
     "help.view.timeline": "Historiaren denbora-lerroaren barra erakutsi edo ezkutatzen du, diseinuaren eragiketekin. Erabili denbora-lerroa itzultzeko, bere menutik itxi ondoren.",
     "help.solid.vertex_chamfer": "Hiru ertz zuzen elkartzen diren izkina aurpegi lau bakar batekin mozten du, ertz bakoitzean ezarritako distantzian. Erabili bloke edo plaka bati kanpo-izkina zorrotz bat kentzeko. Izkinak puntu gisa gordetzen dira: tamaina-aldaketa batek izkina mugitzen duenean, editatu eragiketa eta hautatu berriro."
   }

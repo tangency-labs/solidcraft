@@ -682,7 +682,7 @@
     "help.inspect.overhang": "Framhäver överhäng som överskrider vinkelgränsen för den valda byggriktningen. Använd det för att kontrollera en del före 3D-utskrift.",
     "help.inspect.socket_reach": "Visar utrymmet som en hylsa behöver runt ett fästelement, från en cirkulär kant längs dess axel, samt de delar som blockerar det. Använd det för att kontrollera att en hylsnyckel når fram till en bult eller mutter innan delarna tillverkas.",
     "help.inspect.surface_types": "Färglägg varje yta efter vilken typ av yta den är: plan, cylinder, kon, sfär, torus eller spline.",
-    "help.inspect.thickness": "Färglägger varje solid kropp efter hur tjockt materialet är bakom varje punkt, rött där det är tunnare än minimigränsen. Använd det för att hitta väggar som en avrundning, ett hål eller en ficka har gjort för tunna för att 3D-skriva ut, gjuta eller bearbeta.",
+    "help.inspect.thickness": "Färglägger varje solid kropp efter hur tjockt materialet är bakom varje punkt, skrafferat där det är tunnare än minimigränsen. Använd det för att hitta väggar som en avrundning, ett hål eller en ficka har gjort för tunna för att 3D-skriva ut, gjuta eller bearbeta.",
     "help.layout.apply": "Tillämpa en sparad layout på den aktuella arbetsytan. Redigerare som finns kvar behåller sina utkast.",
     "help.layout.delete": "Ta bort en layout du har sparat. Inbyggda layouter finns kvar och panelerna stannar där de är.",
     "help.layout.get": "Läs den tillämpade layouten och se registrerade arbetsytor.",

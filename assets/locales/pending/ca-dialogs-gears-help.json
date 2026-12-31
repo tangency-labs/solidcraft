@@ -119,6 +119,6 @@
     "help.inspect.overhang": "Ressalta els voladissos que superen l'angle límit per a la direcció de fabricació triada. Serveix per comprovar una peça abans d'imprimir-la en 3D.",
     "help.inspect.socket_reach": "Mostra l'espai que necessita una clau de vas al voltant d'un cargol, des d'una aresta circular al llarg del seu eix, i les peces que el bloquegen. Serveix per comprovar que la clau arriba al cargol o a la femella abans de fabricar les peces.",
     "help.inspect.surface_types": "Pinta cada cara segons el tipus de superfície que és: pla, cilindre, con, esfera, tor o spline.",
-    "help.inspect.thickness": "Pinta cada cos sòlid segons el gruix de material que hi ha darrere de cada punt, en vermell on és més prim que el mínim. Serveix per trobar parets que un arrodoniment, un forat o una cavitat han deixat massa primes per imprimir, motllejar o mecanitzar."
+    "help.inspect.thickness": "Pinta cada cos sòlid segons el gruix de material que hi ha darrere de cada punt, amb ratllat on és més prim que el mínim. Serveix per trobar parets que un arrodoniment, un forat o una cavitat han deixat massa primes per imprimir, motllejar o mecanitzar."
   }
 }
