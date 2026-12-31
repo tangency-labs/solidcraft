@@ -958,6 +958,49 @@ fn a_kept_measurement_in_a_subassembly_placed_twice_stays_with_its_placement() {
     assert_numbers(&mut s, &[10.0, 40.0]);
 }
 
+/// Out of the root into a component and back, with the way back off: the body is in the component.
+#[test]
+fn a_kept_measurement_is_found_where_the_transfer_back_is_suppressed() {
+    let mut s = plate_pin_and_stop();
+    run(&mut s, "measurement.add", json!({"value": "volume", "items": [{"type": "body", "body": "Pin"}]}));
+    let volume = numbers(&mut s)[0].0.unwrap();
+    let made = run(&mut s, "component.from_bodies", json!({"bodies": ["Pin"]}));
+    assert_numbers(&mut s, &[volume]);
+    run(&mut s, "component.move_bodies", json!({"bodies": ["Pin"], "component": 0}));
+    assert!(kept(&mut s)[0]["items"][0].get("occurrence").is_none());
+    let back = s.doc.features.last().unwrap().id;
+    run(&mut s, "timeline.suppress", json!({"feature": back, "suppressed": true}));
+    assert_numbers(&mut s, &[volume]);
+    let occurrence = s.doc.occurrences.iter().find(|o| json!(o.component) == made["components"][0]["component"]).unwrap().id;
+    assert_eq!(kept(&mut s)[0]["items"][0]["occurrence"], json!([occurrence]));
+    run(&mut s, "timeline.suppress", json!({"feature": back, "suppressed": false}));
+    assert_numbers(&mut s, &[volume]);
+}
+
+/// Of two placements of a part made into sheet metal, one gives its body away and goes: the other
+/// one's measurement is not that body's.
+#[test]
+fn a_kept_measurement_never_takes_a_converted_body_that_left_from_another_placement() {
+    let mut s = Session::default();
+    let comp = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 2, "body_name": "Plate", "name": "Plate"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.copy", json!({"component": comp["component"], "translate": [0, 0, 50]}));
+    let first = comp["occurrence"].as_u64().unwrap();
+    let second = s.doc.occurrences.iter().map(|o| o.id).max().unwrap();
+    run(&mut s, "measurement.add", json!({"value": "volume", "items": [{"type": "body", "body": "Plate"}]}));
+    assert_eq!(kept(&mut s)[0]["items"][0]["occurrence"], json!([first]));
+    run(&mut s, "component.activate", json!({"component": comp["component"]}));
+    run(&mut s, "sheet.convert", json!({"body": "Plate", "face": [30, 20, 2]}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let volume = numbers(&mut s)[0].0.unwrap();
+    let sheet = s.model.state().bodies[0].name.clone();
+    run(&mut s, "component.move_bodies", json!({"bodies": [sheet], "component": 0, "from_path": [second]}));
+    assert_eq!(numbers(&mut s)[0], (None, "lost".to_string()));
+    run(&mut s, "selection.delete", json!({"occurrences": [second]}));
+    assert_eq!(numbers(&mut s)[0], (None, "lost".to_string()), "volume {volume}");
+}
+
 /// Bodies made into components keep the measurements kept before.
 #[test]
 fn a_kept_measurement_survives_its_bodies_becoming_components() {
