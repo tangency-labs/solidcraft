@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 
 use cadmpeg_ir::document::CadIr;
+use cadmpeg_ir::ids::IdentityKey;
 use quick_xml::events::{BytesStart, Event};
 
 /// What starts the id of a FreeCAD object in cadmpeg's model; the object's internal name follows.
@@ -33,7 +34,9 @@ pub(crate) fn name_copies(ir: &mut CadIr) {
             load(&mut read, element);
         }
         let label = |object: &str| read.get(object).and_then(|n| n.label.clone());
-        let name = element.and_then(|e| label(&e)).or_else(|| label(object)).unwrap_or_else(|| object.to_string());
+        // The id spells letters outside ASCII `%C3%9F`; the record has the name as written.
+        let internal = || records.get(object).and_then(|r| r.field("name")).and_then(|n| n.as_str().map(str::to_string));
+        let name = element.and_then(|e| label(&e)).or_else(|| label(object)).or_else(internal).unwrap_or_else(|| object.to_string());
         copy.name = Some(name);
     }
 }
@@ -50,7 +53,8 @@ fn element_index(id: &str) -> Option<usize> {
 struct Named {
     /// The `Label` property; `None` when there is none or it is blank.
     label: Option<String>,
-    /// The internal names of a link array's elements, in order (the `ElementList` property).
+    /// A link array's elements, in order (the `ElementList` property): each the internal name as
+    /// an id spells it, what follows [`OBJECT`].
     elements: Vec<String>,
 }
 
@@ -69,7 +73,10 @@ impl Named {
                 Event::Start(e) | Event::Empty(e) => match (property.as_str(), e.name().as_ref()) {
                     ("Label", b"String") => out.label = attribute(&e, "value").map(|v| v.trim().to_string()).filter(|v| !v.is_empty()),
                     // A link to nothing is no element: cadmpeg leaves it out of the array too.
-                    ("ElementList", b"Link") => out.elements.extend(attribute(&e, "value").filter(|v| !v.is_empty())),
+                    ("ElementList", b"Link") => {
+                        let name = attribute(&e, "value").filter(|v| !v.is_empty());
+                        out.elements.extend(name.map(|n| IdentityKey::encode_segment(&n).into_string()));
+                    }
                     _ => {}
                 },
                 Event::Eof => break,
@@ -93,7 +100,10 @@ pub(crate) fn shown_name(name: &str) -> Option<String> {
     let name = name.trim();
     let lower = name.to_ascii_lowercase();
     let counted = |rest: &str| rest.chars().all(|c| c.is_ascii_digit() || c.is_ascii_whitespace() || matches!(c, '_' | '-' | '(' | ')'));
+    // A label a board tool makes from the copy's place in its own document: `=>[0:1:1:9]`.
+    let writers = |tag: &str| tag.split(':').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
     let says_nothing = name.starts_with('(')
+        || name.strip_prefix("=>[").and_then(|s| s.strip_suffix(']')).is_some_and(writers)
         || ["import", "unnamed", "none", "next assembly relationship"].contains(&lower.as_str())
         || lower.contains("step translator")
         || lower.contains("step processor")

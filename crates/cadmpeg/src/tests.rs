@@ -1511,12 +1511,12 @@ fn product_names_come_in_trimmed() {
 
 /// Labels that say nothing about a copy: SolidCraft's STEP reader passes over them, and the copy is
 /// numbered after its part.
-const SAYS_NOTHING: [&str; 7] = ["Body001", "Solid (2)", "42", "none", "(spare)", "Two-step processor housing", "Unnamed"];
+const SAYS_NOTHING: [&str; 8] = ["Body001", "Solid (2)", "42", "none", "(spare)", "Two-step processor housing", "Unnamed", "=>[0:1:1:9]"];
 
 /// A FreeCAD file whose object "Cut" ([`slanted_cylinder`]) is placed by links: three single ones
-/// (`Link002` without a label), an array of three with its elements as objects (one relabelled,
-/// one with a blank label), an array of two without, one in a group, and one for each label of
-/// [`SAYS_NOTHING`] and "Bodywork".
+/// (`Fuß` without a label), an array of three with its elements as objects (`Füße` relabelled, one
+/// with a blank label), an array of two without, an array of one, a link in a group, an array in
+/// that group and in a second one, and a link for each label of [`SAYS_NOTHING`] and "Bodywork".
 fn linked_copies() -> Vec<u8> {
     let label = |text: &str| format!(r#"<Property name="Label" type="App::PropertyString"><String value="{text}"/></Property>"#);
     let list = |names: &[&str]| {
@@ -1533,14 +1533,20 @@ fn linked_copies() -> Vec<u8> {
         ("Part::Feature", "Cut".to_string(), vec![label("Cut"), shape]),
         link("Link", "Left foot"),
         link("Link001", "Hülse Ø8 &amp; Co"),
-        ("App::Link", "Link002".to_string(), vec![cut()]),
-        ("App::Link", "Row".to_string(), vec![label("Row of feet"), cut(), list(&["Row_i0", "Row_i1", "Row_i2"])]),
+        ("App::Link", "Fuß".to_string(), vec![cut()]),
+        ("App::Link", "Row".to_string(), vec![label("Row of feet"), cut(), list(&["Row_i0", "Füße", "Row_i2"])]),
         element("Row_i0", "Row_i0"),
-        element("Row_i1", "Spare"),
+        element("Füße", "Spare"),
         element("Row_i2", " "),
         ("App::Link", "Flat".to_string(), vec![label("Pair"), cut(), unlisted, two]),
-        ("App::LinkGroup", "Group".to_string(), vec![label("Kit"), list(&["Link003"])]),
+        ("App::Link", "One".to_string(), vec![label("Only one"), cut(), list(&["One_i0"])]),
+        element("One_i0", "One_i0"),
+        ("App::LinkGroup", "Group".to_string(), vec![label("Kit"), list(&["Link003", "Shared"])]),
         link("Link003", "In the kit"),
+        ("App::LinkGroup", "Group001".to_string(), vec![label("Second kit"), list(&["Shared"])]),
+        ("App::Link", "Shared".to_string(), vec![label("Shared"), cut(), list(&["Shared_i0", "Shared_i1"])]),
+        element("Shared_i0", "Near"),
+        element("Shared_i1", "Far"),
     ];
     objects.extend(SAYS_NOTHING.iter().chain(&["Bodywork"]).enumerate().map(|(i, text)| link(&format!("Word{i}"), text)));
     let count = objects.len();
@@ -1562,10 +1568,10 @@ fn linked_copies() -> Vec<u8> {
 }
 
 /// Each linked copy in a FreeCAD file is named after its label, the name FreeCAD's tree shows, by
-/// both routes: a relabelled link, one with letters outside ASCII, an array's elements, a group and
-/// a link in it. An object with no label gives its internal name, and a label that says nothing
-/// leaves the copy to be numbered after its part. Nothing is named by cadmpeg's internal ids
-/// (#45433).
+/// both routes: a relabelled link, one with letters outside ASCII, an array's elements (in each
+/// group that lists it), a group and a link in it. An array of one gives its own label, an object
+/// with no label its internal name, and a label that says nothing leaves the copy to be numbered
+/// after its part. Nothing is named by cadmpeg's internal ids (#45433).
 #[test]
 fn freecad_copies_are_named_by_their_labels() {
     fn copies(nodes: &[solidcraft_kernel::StepNode], imp: &solidcraft_kernel::StepImport, out: &mut Vec<(String, Option<String>)>) {
@@ -1578,10 +1584,14 @@ fn freecad_copies_are_named_by_their_labels() {
         }
     }
     let file = linked_copies();
-    let mut want: Vec<(&str, Option<&str>)> =
-        ["Left foot", "Hülse Ø8 & Co", "Link002", "Row_i0", "Spare", "Row of feet", "Pair", "Pair"].map(|n| ("Cut", Some(n))).to_vec();
+    let cuts = |names: &[&'static str]| names.iter().map(|n| ("Cut", Some(*n))).collect::<Vec<_>>();
+    let mut want = cuts(&["Left foot", "Hülse Ø8 & Co", "Fuß", "Row_i0", "Spare", "Row of feet", "Pair", "Pair", "Only one"]);
     want.extend(SAYS_NOTHING.map(|_| ("Cut", None)));
-    want.extend([("Cut", Some("Bodywork")), ("Cut", Some("Cut")), ("Kit", Some("Kit")), ("Cut", Some("In the kit"))]);
+    want.extend(cuts(&["Bodywork", "Cut"]));
+    want.push(("Kit", Some("Kit")));
+    want.extend(cuts(&["In the kit", "Near", "Far"]));
+    want.push(("Second kit", Some("Second kit")));
+    want.extend(cuts(&["Near", "Far"]));
     let want: Vec<(String, Option<String>)> = want.into_iter().map(|(part, copy)| (part.to_string(), copy.map(str::to_string))).collect();
 
     // The STEP route: the file is the one root, and the copies are under it.
