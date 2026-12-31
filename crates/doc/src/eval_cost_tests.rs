@@ -16002,6 +16002,7 @@ fn only_zero_depth_contour_flanges_recheck_saved_arc_radii() {
 
         // Reproduce the pre-#42981 fingerprint for this roll with a literal distance, the
         // default rule and no construction geometry. The chain also hashes the sheet settings.
+        // #34077's tag is in it, as every contour flange has that one.
         let f = doc.feature(id).unwrap();
         let before = model.result(sketch).unwrap();
         assert!(param_names(f).is_empty() && doc.sheet.is_empty());
@@ -16013,6 +16014,7 @@ fn only_zero_depth_contour_flanges_recheck_saved_arc_radii() {
         "sheet-equal-halves-31750".hash(&mut h);
         "sheet-cut-on-face-34075".hash(&mut h);
         "sheet-cut-under-bend-20684".hash(&mut h);
+        "sheet-contour-drawn-bend-34077".hash(&mut h);
         "sheet-contour-chain-as-drawn".hash(&mut h);
         "sheet-relief-along-a-slant".hash(&mut h);
         "sheet-pieces-apart".hash(&mut h);

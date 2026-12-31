@@ -52,6 +52,9 @@ const BYTES_PER_PARAM: usize = 4;
 /// Fewest bytes of text a real file spends on one entity instance or record. The densest corpus
 /// files spend about 38 bytes an instance (`#123=VERTEX_POINT('',#122);` is 28).
 const BYTES_PER_RECORD: usize = 16;
+/// Bytes of a header that may be read again after records that do not parse; for a larger text,
+/// 16 times its length.
+const MAX_HEADER_AGAIN: usize = 64 << 20;
 /// The most of any count on a 32-bit target (wasm32), whose address space is 4 GB: the counts
 /// there stay where they held the parsed records and parameters to under 1 GB. A browser can't
 /// hold the parse of a file dense enough to reach them, so it is refused instead of running out
@@ -388,6 +391,9 @@ struct Lexer<'a> {
     /// The last place `line` counted to and the newlines before it, so errors met one after
     /// another while skipping bad header records count each byte once.
     counted: Cell<(usize, usize)>,
+    /// The last run of blanks and comments [`Lexer::string_may_end_at`] read past: where it starts
+    /// and ends, and what it answered there. A quote inside one of its comments has the same end.
+    looked: Cell<(usize, usize, bool)>,
     // Depth and part limits have historically been Syntax errors. Never recover them.
     limit_hit: bool,
 }
@@ -704,21 +710,35 @@ impl Lexer<'_> {
     }
     /// Whether the next byte at or after `j`, past blanks and `/* */` comments, can follow a
     /// string: `,`, `)` or the end of the input. Reads ahead without moving.
-    fn string_may_end_at(&self, mut j: usize) -> bool {
-        loop {
+    fn string_may_end_at(&self, from: usize) -> bool {
+        let (start, end, answer) = self.looked.get();
+        let mut j = from;
+        let mut comments = false;
+        let answer = loop {
             match self.s.get(j) {
-                None | Some(b',' | b')') => return true,
+                None | Some(b',' | b')') => break true,
                 Some(c) if c.is_ascii_whitespace() => j += 1,
                 Some(b'/') if self.s.get(j + 1) == Some(&b'*') => {
-                    let rest = self.s.get(j + 2..).unwrap_or(&[]);
-                    match rest.windows(2).position(|w| w == b"*/") {
-                        Some(p) => j += p + 4,
-                        None => return true,
+                    // `/*/` inside a comment ends that one, but not the one it opens; and the slash
+                    // that ends the run may open one too.
+                    if start <= j && j + 1 < end && self.s.get(j + 2) != Some(&b'/') {
+                        return answer;
                     }
+                    comments = true;
+                    let rest = self.s.get(j + 2..).unwrap_or(&[]);
+                    let Some(p) = rest.windows(2).position(|w| w == b"*/") else {
+                        j = self.s.len();
+                        break true;
+                    };
+                    j += p + 4;
                 }
-                Some(_) => return false,
+                Some(_) => break false,
             }
+        };
+        if comments {
+            self.looked.set((from, j, answer));
         }
+        answer
     }
     fn count_param(&mut self) -> Result<(), Error> {
         if self.params >= self.max_params {
@@ -1291,6 +1311,7 @@ fn read_exchange(
         records: 0,
         max_records: limits.records,
         counted: Cell::new((0, 0)),
+        looked: Cell::new((0, 0, false)),
         limit_hit: false,
     };
     let magic = lx.keyword()?;
@@ -1343,6 +1364,7 @@ fn read_sections(
         match kw.as_str() {
             "HEADER" => {
                 lx.expect(b';')?;
+                let mut again = MAX_HEADER_AGAIN.max(lx.s.len().saturating_mul(16));
                 loop {
                     // The header only describes the file, and other CAD systems read past a
                     // record that does not parse (#11650): skip to the next line that starts
@@ -1372,6 +1394,14 @@ fn read_sections(
                             let Some(next) = lx.next_header_line(start) else {
                                 return Err(e);
                             };
+                            // A record that ran on past that line, its string or comment never
+                            // closed, is text read again.
+                            let open = lx.s.get(lx.i..).is_some_and(|s| s.starts_with(b"/*"));
+                            let reached = if open { lx.s.len() } else { lx.i };
+                            let Some(left) = again.checked_sub(reached.saturating_sub(next)) else {
+                                return Err(e);
+                            };
+                            again = left;
                             lx.i = next;
                             continue;
                         }
@@ -2130,6 +2160,57 @@ FILE_NAME('a');junk').;ENDSEC;DATA;ENDSEC;END-ISO-10303-21;"
             format!("ISO-10303-21;\nHEADER;\n{bad}DATA;\n#1=A();\nENDSEC;\nEND-ISO-10303-21;\n");
         let e = parse(&broken).unwrap_err().to_string();
         assert!(e.contains(&format!("line {}", n + 3)), "{e}");
+    }
+
+    /// Header records whose strings never close are skipped as well, up to a limit on the text
+    /// that is read again.
+    #[test]
+    fn open_strings_in_a_header_are_skipped_up_to_a_limit() {
+        let text = |n: usize| {
+            let open = "BAD('\n".repeat(n);
+            format!(
+                "ISO-10303-21;\nHEADER;\n{open}ENDSEC;\nDATA;\n#1=A();\nENDSEC;\nEND-ISO-10303-21;\n"
+            )
+        };
+        assert_eq!(parse(&text(500)).unwrap().get(1).unwrap().name(), "A");
+        assert!(parse(&text(8_000)).is_err());
+    }
+
+    /// Whether a quote ends its string is answered from what was read ahead before: the same
+    /// answer as reading ahead anew, for every short text of these letters.
+    #[test]
+    fn reading_ahead_once_answers_as_reading_ahead_each_time() {
+        fn lexer(s: &[u8]) -> Lexer<'_> {
+            Lexer {
+                s,
+                i: 0,
+                mode: Mode::Strict,
+                pending: None,
+                params: 0,
+                max_params: 0,
+                records: 0,
+                max_records: 0,
+                counted: Cell::new((0, 0)),
+                looked: Cell::new((0, 0, false)),
+                limit_hit: false,
+            }
+        }
+        let letters = b"'/*,x";
+        for n in 0..5usize.pow(8) {
+            let text: Vec<u8> = (0..8)
+                .map(|k| letters[n / 5usize.pow(k) % 5])
+                .chain(*b"*/x")
+                .collect();
+            let once = lexer(&text);
+            for at in 0..text.len() {
+                assert_eq!(
+                    once.string_may_end_at(at),
+                    lexer(&text).string_may_end_at(at),
+                    "{} at {at}",
+                    String::from_utf8_lossy(&text)
+                );
+            }
+        }
     }
 
     #[test]

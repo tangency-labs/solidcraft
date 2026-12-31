@@ -396,7 +396,8 @@ const ALIGN_EASE_MS: f64 = 200.0;
 pub struct PreviewState {
     #[cfg(target_arch = "wasm32")]
     browser_gear: browser_gear::State,
-    /// Align's eased move in progress, and the move its bodies are shown at now.
+    /// Align or Joint's eased move in progress, and the move its bodies are shown at now.
+    ease_placement: bool,
     align_ease: Option<AlignEase>,
     align_pose: Option<solidcraft_engine::doc::Mat>,
     pub interaction: Option<JointInteraction>,
@@ -870,8 +871,9 @@ impl PreviewState {
         if job.is_ok() {
             self.shown_frame_picks = self.frame_picks.clone();
         }
-        // An Align's result is eased to from where its bodies are shown (`step_align`).
-        if let Ok(b) = &job
+        // An enabled placement preview eases from where its bodies are shown (`step_align`).
+        if self.ease_placement
+            && let Ok(b) = &job
             && b.error.is_none()
             && let Some(to) = b.align_motion
             && let Ok(built) = job
@@ -887,6 +889,15 @@ impl PreviewState {
         self.align_ease = None;
         self.align_pose = None;
         self.show(key, job);
+    }
+
+    /// Schedule another frame for either an active placement animation or a pending worker.
+    fn request_frame(&self, ctx: &egui::Context) {
+        if self.align_ease.is_some() {
+            ctx.request_repaint();
+        } else if self.busy {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
     }
 
     /// Whether Align's eased move is under way, and the move in the world its bodies are shown at.
@@ -1242,6 +1253,9 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
             "solid.extrude" => &["distance", "distance2", "to_offset", "to_offset2"],
             "solid.offset_face" => &["distance"],
             "solid.transform_face" => &["translate", "angle"],
+            // A component moved until contact: a drag shows each stop found while the next is
+            // looked for, and a distance typed over stops the search for the one before.
+            "occurrence.move" => &["translate"],
             // Each size change can show its result while the next computes. A side
             // swap has its own setup, so the previous side's result is discarded.
             "solid.fillet" => &["radius", "radius2", "mid", "distance", "distance2"],
@@ -1358,6 +1372,11 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
     if app.control_joint_drive.active() || !crate::ui_kit::numeric_preview_ready(ctx) {
         return;
     }
+    app.preview.ease_placement = app.dialog.as_ref().is_some_and(|d| {
+        matches!(d.kind, crate::dialogs::Kind::Align { .. })
+            || matches!(&d.kind, crate::dialogs::Kind::Assembly(crate::dialogs_assembly::Asm::Joint(f))
+                if f.animate_placement && f.editing.is_none() && !f.as_built)
+    });
     step_align(app, ctx);
     #[cfg(target_arch = "wasm32")]
     if browser_gear::update(app, ctx) {
@@ -1534,6 +1553,7 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
         if let Some(job) = job {
             app.preview.apply(key, job);
             app.preview.busy = false;
+            app.preview.request_frame(ctx);
             return;
         }
         let mut scratch = if opens_drawing { Session::default() } else { app.session.scratch() };
@@ -1569,9 +1589,8 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
         let view = app.preview.plugin_view.take();
         crate::plugin_menu::preview_drawn(app, *id, view);
     }
-    if app.preview.busy {
-        ctx.request_repaint_after(std::time::Duration::from_millis(16));
-    }
+    // The web's synchronous spawn may have begun easing without a pending worker.
+    app.preview.request_frame(ctx);
     crate::dialogs_frame::settle_pick(app);
 }
 
@@ -1580,7 +1599,7 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
 /// feature puts them. A move too small to see is shown at once. Without an Align open, nothing is
 /// kept.
 fn step_align(app: &mut SolveApp, ctx: &egui::Context) {
-    if !app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Align { .. })) {
+    if !app.preview.ease_placement {
         app.preview.align_ease = None;
         app.preview.align_pose = None;
         return;
@@ -1754,6 +1773,11 @@ fn spawn(pv: &mut PreviewState, key: u64, scratch: Session, cmds: Vec<(String, V
 fn spawn(pv: &mut PreviewState, key: u64, scratch: Session, cmds: Vec<(String, Value)>, colors: Colors, tool: bool, work: PreviewWork) {
     let (revision, certify) = (work.revision, work.certify);
     let outcome = with_revision(compute_candidate(&scratch, &cmds, colors, tool, &work), revision);
+    finish_synchronous_preview(pv, key, outcome, certify);
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+fn finish_synchronous_preview(pv: &mut PreviewState, key: u64, outcome: WorkerResult, certify: bool) {
     if outcome.unretried && !certify {
         pv.certify_retry = Some(key);
     } else {
@@ -2647,6 +2671,12 @@ pub fn build(before: &ModelState, after: &ModelState, c: Colors) -> Built {
 /// in their own colours and see-through where they are ([`new_body_looks`]).
 pub(crate) fn build_plugin_run(p: &solidcraft_engine::Preview, c: Colors) -> Built {
     build_as(&p.before, &p.after, c, None, &new_body_looks(p))
+}
+
+/// [`build`], with the body `lit` in the selected colour: the part of a moved component that
+/// limits the move, beside the body that stops it, which the view lights where it stands.
+pub(crate) fn build_lit(before: &ModelState, after: &ModelState, c: Colors, lit: &str) -> Built {
+    build_as(before, after, c, None, &HashMap::from([(lit.to_string(), c.selected)]))
 }
 
 /// [`build`], or as a combine shows its result: in the selected colour (with any piece a cut or
@@ -3575,6 +3605,30 @@ mod tests {
             update(app, ui.ctx());
             assert!(!app.preview.active, "the completed value reaches the scheduler immediately; no dialog clears this preview");
         });
+    }
+
+    #[test]
+    fn synchronous_placement_preview_requests_first_animation_repaint() {
+        let ctx = egui::Context::default();
+        for _ in 0..8 {
+            let _ = ctx.run_ui(Default::default(), |_| {});
+            if !ctx.has_requested_repaint() {
+                break;
+            }
+        }
+        assert!(!ctx.has_requested_repaint());
+        let mut pv = PreviewState { ease_placement: true, ..Default::default() };
+        let mut result = pose();
+        let mut motion = solidcraft_engine::doc::IDENTITY;
+        motion[3][0] = 10.0;
+        result.align_motion = Some(motion);
+        // The web's synchronous spawn applies its result without starting a worker.
+        finish_synchronous_preview(&mut pv, 1, WorkerResult::settled(Ok(result)), false);
+        assert!(pv.align_ease.is_some());
+        assert!(!pv.busy && pv.running.is_none());
+        // This is the same final scheduler reached after synchronous spawn in update().
+        pv.request_frame(&ctx);
+        assert!(ctx.has_requested_repaint());
     }
 
     #[test]
@@ -5444,15 +5498,18 @@ mod tests {
     }
 
     /// #29568 with a refusal that names its faces: with "Certify geometry" off, a Draft the fast
-    /// preview refuses (a post's four walls at 20°, the -X wall's edge closing) is shown with its
+    /// preview refuses (a post's four walls at 20°, one wall's edge closing) is shown with its
     /// list and marked unretried, so the preview waits and retries certified; the certified pass
-    /// refuses it again, settled, with the same list.
+    /// refuses it again, settled, with the same list. No kernel can build it: the walls meet
+    /// 5 / tan 20° = 13.737 above the base, and the boss on the post's top at 50 would hang in the air.
     #[test]
     fn a_fast_preview_refusal_with_faces_is_retried_certified_and_keeps_its_list() {
         solidcraft_kernel::rigor::following_designs(|| {
             let mut s = Session::default();
             assert!(!s.doc.certify_geometry);
             s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 50, "body_name": "Post"})).unwrap();
+            let boss = json!({"radius": 2, "height": 5, "base": [5, 5, 50], "axis": [0, 0, 1], "operation": "join", "targets": ["Post"]});
+            s.execute("solid.cylinder", &boss).unwrap();
             let draft = json!({"faces": [[10, 5, 25], [0, 5, 25], [5, 10, 25], [5, 0, 25]], "angle": "20 deg", "neutral": "XY", "body": "Post"});
             let cmds = vec![("solid.draft".to_string(), draft)];
             let fast = compute_outcome(&s, &cmds, colors());
