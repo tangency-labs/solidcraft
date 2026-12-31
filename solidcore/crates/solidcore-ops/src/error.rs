@@ -1726,6 +1726,7 @@ impl OffsetRefusal {
             | Self::Unsound { .. } => true,
             Self::NotCertified { .. }
             | Self::Collapses { .. }
+            | Self::HollowNotKept { .. }
             | Self::NarrowerThanWall { .. }
             | Self::WallsMeetAcross { .. }
             | Self::BossInsetsPart { .. }
