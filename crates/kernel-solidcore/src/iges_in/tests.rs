@@ -961,6 +961,8 @@ fn a_ruled_surface_point_between_curves_of_unequal_weights_is_the_files() {
         composites: Vec::new(),
         splines: Vec::new(),
         curves: HashMap::new(),
+        whole: false,
+        unclear: RefCell::default(),
     };
     let near = |p: V3, q: V3| norm(sub(p, q)) < 1e-9;
     let x = Xf::ID;
