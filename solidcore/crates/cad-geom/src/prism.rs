@@ -184,11 +184,11 @@ fn middle(points: &(impl Iterator<Item = Vec3> + Clone)) -> Option<Vec3> {
 }
 
 /// Whether the face is a plane or cylinder that runs along `d`.
-fn along(f: &Face, d: Vec3, tol: &Tolerance) -> bool {
+pub(crate) fn along(f: &Face, d: Vec3, tol: &Tolerance) -> bool {
     match f.shape {
         Shape::Plane { normal, .. } => normal.dot(d).abs() <= tol.angle,
         Shape::Cylinder { axis, .. } => axis.cross(d).len() <= tol.angle,
-        Shape::Other => false,
+        _ => false,
     }
 }
 
@@ -450,7 +450,7 @@ fn others(faces: &[Face], run: &Run, tol: &Tolerance) -> Vec<(usize, Why)> {
                     Why::Level
                 }
                 Shape::Plane { .. } | Shape::Cylinder { .. } => Why::Tilted,
-                Shape::Other => Why::Kind,
+                _ => Why::Kind,
             };
             (i, why)
         })
@@ -586,7 +586,7 @@ fn upright(faces: &[Face], run: &Run, own: &Plane) -> Option<Plane> {
 }
 
 /// One loop's sides: neighbours on one line or round are one.
-fn sides(
+pub(crate) fn sides(
     faces: &[Face],
     steps: &[Step],
     flat: &dyn Fn(Vec3) -> Vec2,
@@ -613,7 +613,7 @@ fn sides(
                     turn: if turned < 0.0 { -1.0 } else { 1.0 },
                 }
             }
-            Shape::Other => return None,
+            _ => return None,
         };
         let side = Side {
             curve,
@@ -705,7 +705,7 @@ struct Placed {
 
 /// The largest loop first and counter-clockwise, the others clockwise and from the left; each from
 /// its lower left corner on.
-fn in_order(loops: Vec<Vec<Side>>) -> Option<Vec<Vec<Side>>> {
+pub(crate) fn in_order(loops: Vec<Vec<Side>>) -> Option<Vec<Vec<Side>>> {
     let mut all: Vec<(f64, Vec<Side>)> = loops.into_iter().map(|l| (turned_area(&l), l)).collect();
     let outer = all
         .iter()
@@ -769,7 +769,7 @@ fn in_order(loops: Vec<Vec<Side>>) -> Option<Vec<Vec<Side>>> {
     Some(out)
 }
 
-fn lowest(loops: &[Vec<Side>]) -> Option<Vec2> {
+pub(crate) fn lowest(loops: &[Vec<Side>]) -> Option<Vec2> {
     let points = || loops.iter().flatten().flat_map(Side::extremes);
     Some(Vec2::new(
         reach(points().map(|p| p.x))?[0],

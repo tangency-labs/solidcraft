@@ -6,7 +6,7 @@ use cad_geom::prism::{self, At, Curve, Part, Profile, Refused, Run, Side, Step, 
 use cad_geom::prism_rules::{Dimension, Hold, Measure, Rule, Rules, Size};
 use cad_geom::turned::{self, Support, Tolerance, Triangles};
 use cad_values::{Plane, Vec2, Vec3};
-use serde_json::json;
+use serde_json::{Value, json};
 use solidcraft_kernel::Body;
 use solidcraft_kernel::query::Query;
 
@@ -30,10 +30,13 @@ fn sizes(rules: &Rules) -> impl Iterator<Item = Option<&Dimension>> {
     rules.dimensions.iter().map(Some).chain([None])
 }
 
-fn loops_of(body: &Body, f: usize) -> Vec<Vec<Step>> {
-    let query = Query::of(body);
+pub(super) fn loops_of(body: &Body, f: usize) -> Vec<Vec<Step>> {
+    loops_in(&Query::of(body), f)
+}
+
+pub(super) fn loops_in(query: &Query<'_>, f: usize) -> Vec<Vec<Step>> {
     let step = |(e, along): (u32, bool)| {
-        let mut points = edge_points(&query, e as usize);
+        let mut points = edge_points(query, e as usize);
         if !along {
             points.reverse();
         }
@@ -62,7 +65,7 @@ pub(super) fn read(
     reply: &mut ProposedTimeline,
     cmd: &str,
 ) -> Result<(Option<Straight>, f64)> {
-    let Source { body, surfaces, faces, mesh, tol } = source;
+    let Source { body, surfaces, faces, mesh, tol, .. } = source;
     let runs = prism::suggest_runs(faces, tol);
     reply.axes = runs.iter().map(candidate).collect();
     let sag = if mesh.is_some() { FACET_SAG } else { 0.0 };
@@ -102,18 +105,7 @@ pub(super) fn read(
     reply.unresolved = unresolved(faces, &profile.unresolved);
     reply.profile = profile.drawn().iter().map(|l| l.iter().map(|p| flat(*p)).collect()).collect();
     reply.plane = Some(SectionPlane { origin: xyz(profile.frame.origin), x_dir: xyz(profile.frame.x), y_dir: xyz(profile.frame.y) });
-    let open = || bad(cmd, format!("`{}`: no dimensions hold its profile", body.name));
-    let first = profile.rules(&[], tol).ok_or_else(open)?;
-    let mut asked = Vec::new();
-    for id in drive {
-        let known = |d: &&Dimension| id_of(&profile, Some(d.size)) == *id;
-        asked.push(first.dimensions.iter().find(known).map(|d| d.size).ok_or_else(|| super::unknown(id, cmd))?);
-    }
-    let rules = if asked.is_empty() { first } else { profile.rules(&asked, tol).ok_or_else(open)? };
-    if let Some((id, _)) = drive.iter().zip(&asked).find(|(_, s)| rules.dimensions.iter().any(|d| d.size == **s && !d.drives)) {
-        return Err(bad(cmd, format!("`drive`: `{id}` follows from the others there")));
-    }
-    let straight = Straight { profile, rules, tol: *tol };
+    let straight = held(profile, drive, *tol, &body.name, cmd)?;
     reply.dimensions = straight.dimensions();
     reply.mesh = mesh.as_ref().map(|m| straight.mesh_support(m, &reply.dimensions));
     let thin = reply.mesh.as_ref().is_some_and(|m| !m.enough);
@@ -136,6 +128,22 @@ pub(super) fn read(
     let left = area(&mut straight.profile.unresolved.iter().filter_map(|(f, _)| faces.get(*f)));
     let all = area(&mut faces.iter());
     Ok((Some(straight), if all > 0.0 { 1.0 - left / all } else { 0.0 }))
+}
+
+/// `profile` with what holds it, of `drive` before any other.
+pub(super) fn held(profile: Profile, drive: &[String], tol: Tolerance, body: &str, cmd: &str) -> Result<Straight> {
+    let open = || bad(cmd, format!("`{body}`: no dimensions hold its profile"));
+    let first = profile.rules(&[], &tol).ok_or_else(open)?;
+    let mut asked = Vec::new();
+    for id in drive {
+        let known = |d: &&Dimension| id_of(&profile, Some(d.size)) == *id;
+        asked.push(first.dimensions.iter().find(known).map(|d| d.size).ok_or_else(|| super::unknown(id, cmd))?);
+    }
+    let rules = if asked.is_empty() { first } else { profile.rules(&asked, &tol).ok_or_else(open)? };
+    if let Some((id, _)) = drive.iter().zip(&asked).find(|(_, s)| rules.dimensions.iter().any(|d| d.size == **s && !d.drives)) {
+        return Err(bad(cmd, format!("`drive`: `{id}` follows from the others there")));
+    }
+    Ok(Straight { profile, rules, tol })
 }
 
 fn unresolved(faces: &[turned::Face], found: &[(usize, Why)]) -> Vec<UnresolvedFace> {
@@ -164,7 +172,7 @@ fn nth(profile: &Profile, at: At) -> usize {
     profile.sides().filter(before).count()
 }
 
-fn kind_of(profile: &Profile, size: Option<Size>) -> DimensionKind {
+pub(super) fn kind_of(profile: &Profile, size: Option<Size>) -> DimensionKind {
     let Some(size) = size else { return DimensionKind::Depth };
     let circle = profile.side(size.on).is_some_and(|s| matches!(s.curve, Curve::Circle { .. }));
     let line = profile.side(size.on).is_some_and(|s| matches!(s.curve, Curve::Line));
@@ -187,7 +195,7 @@ fn kind_of(profile: &Profile, size: Option<Size>) -> DimensionKind {
 }
 
 /// A dimension's name: of its side, whichever others drive.
-fn id_of(profile: &Profile, size: Option<Size>) -> String {
+pub(super) fn id_of(profile: &Profile, size: Option<Size>) -> String {
     let n = size.map_or(1, |s| if matches!(s.what, Measure::StartX | Measure::StartY) { profile.number(s.on) + 1 } else { nth(profile, s.on) });
     match kind_of(profile, size) {
         DimensionKind::Width => "width".into(),
@@ -205,14 +213,14 @@ fn id_of(profile: &Profile, size: Option<Size>) -> String {
         DimensionKind::Wall => format!("wall_{n}"),
         DimensionKind::PointX => format!("point_{n}_x"),
         DimensionKind::PointY => format!("point_{n}_y"),
-        // A turned part's.
-        DimensionKind::Position | DimensionKind::Length => String::new(),
+        // Those of other kinds of part.
+        _ => String::new(),
     }
 }
 
 impl Straight {
     /// The profile's dimensions and its depth, named: the whole sizes first.
-    fn dimensions(&self) -> Vec<ProposedDimension> {
+    pub(super) fn dimensions(&self) -> Vec<ProposedDimension> {
         let p = &self.profile;
         let one = |d: Option<&Dimension>| {
             let size = d.map(|d| d.size);
@@ -228,6 +236,7 @@ impl Straight {
                 faces: p.faces(size.map_or(Part::End(1), |s| Part::Side(s.on))),
                 edge: size.and_then(|s| p.side(s.on)).map(|s| [flat(s.a), flat(s.b)]),
                 line: d.map(|d| d.line.map(flat)),
+                step: None,
             }
         };
         let mut all: Vec<ProposedDimension> = sizes(&self.rules).map(one).collect();
@@ -240,6 +249,15 @@ impl Straight {
             _ => 5,
         });
         all
+    }
+
+    /// Its direction, plane and outline into `reply`, as a blank's.
+    pub(super) fn shown(&self, reply: &mut ProposedTimeline) {
+        let (p, d) = (&self.profile, self.profile.direction());
+        let ends = [p.frame.origin, p.frame.origin + d * p.depth()];
+        reply.axis = Some(super::play::along(p.frame.origin, d, 1.0, ends));
+        reply.plane = Some(SectionPlane { origin: xyz(p.frame.origin), x_dir: xyz(p.frame.x), y_dir: xyz(p.frame.y) });
+        reply.profile = p.drawn().iter().map(|l| l.iter().map(|p| flat(*p)).collect()).collect();
     }
 
     fn mesh_support(&self, mesh: &Triangles, dimensions: &[ProposedDimension]) -> MeshSupport {
@@ -299,79 +317,154 @@ impl Straight {
         sizes(&names.rules).map(one).collect()
     }
 
+    /// The commands that draw it in its sketch and extrude it as `body`, or as the next free name.
+    pub(super) fn commands(&self, names: &Names, body: Option<&str>) -> Vec<(String, Value)> {
+        let held = |d: &Dimension| {
+            let name = names.of(&id_of(&self.profile, Some(d.size)));
+            Some(if d.drives { Held::By(name) } else { Held::Shown(name) })
+        };
+        let mut out = drawing(&self.profile.squared(&self.tol), &self.rules, &Place::default(), &held);
+        out.push(("sketch.finish".into(), json!({})));
+        let mut extrude = json!({"sketch": names.sketch, "distance": names.of("depth"), "operation": "new"});
+        if let Some(body) = body {
+            extrude["body_name"] = json!(body);
+        }
+        out.push(("solid.extrude".into(), extrude));
+        out
+    }
+
     /// Draws and extrudes it with commands; the new body's name.
     pub(super) fn build(&self, made: &mut Session, names: &Names) -> Result<String> {
-        let p = self.profile.squared(&self.tol);
-        let id = |(l, k): At| format!("s{l}_{k}");
-        let of = |l: usize| p.loops.get(l).map_or(1, Vec::len).max(1);
-        // Lines first: an arc then takes its ends from them.
-        let (lines, rounds): (Vec<_>, Vec<_>) = p.sides().partition(|(_, s)| matches!(s.curve, Curve::Line));
-        let mut drawn: Vec<At> = Vec::new();
-        for (at, s) in lines.into_iter().chain(rounds) {
-            let n = of(at.0);
-            let (before, after) = ((at.0, (at.1 + n - 1) % n), (at.0, (at.1 + 1) % n));
-            let end = |o: At, which: &str, p: Vec2| if drawn.contains(&o) { json!(format!("{}.{which}", id(o))) } else { json!(flat(p)) };
-            let (a, b) = (end(before, "end", s.a), end(after, "start", s.b));
-            match s.curve {
-                Curve::Line => made.execute("sketch.line", &json!({"points": [a, b], "ids": [id(at)], "infer": false, "connect": false}))?,
-                Curve::Arc { centre, turn, .. } => made.execute(
-                    "sketch.arc.center_point",
-                    &json!({"center": flat(centre), "start": a, "end": b, "clockwise": turn < 0.0, "id": id(at), "connect": false}),
-                )?,
-                Curve::Circle { centre, radius } => made.execute(
-                    "sketch.circle.center",
-                    &json!({"center": flat(centre), "radius": format!("{radius} mm"), "id": id(at), "connect": false}),
-                )?,
-            };
-            drawn.push(at);
+        let mut last = Value::Null;
+        for (command, params) in self.commands(names, None) {
+            last = made.execute(&command, &params)?;
         }
-        for rule in &self.rules.rules {
-            let start = |at: At| format!("{}.start", id(at));
-            let (what, with) = match *rule {
-                Rule::Horizontal(at) => ("horizontal", json!({"line": id(at)})),
-                Rule::Vertical(at) => ("vertical", json!({"line": id(at)})),
-                Rule::OnX(at) => ("collinear", json!({"a": id(at), "b": "x"})),
-                Rule::OnY(at) => ("collinear", json!({"a": id(at), "b": "y"})),
-                Rule::Collinear(a, b) => ("collinear", json!({"a": id(b), "b": id(a)})),
-                Rule::Tangent(a, b) => ("tangent", json!({"a": id(a), "b": id(b)})),
-                Rule::TouchX(at) => ("tangent", json!({"a": id(at), "b": "x"})),
-                Rule::TouchY(at) => ("tangent", json!({"a": id(at), "b": "y"})),
-                Rule::StartOnX(at) => ("coincident", json!({"a": start(at), "b": "x"})),
-                Rule::StartOnY(at) => ("coincident", json!({"a": start(at), "b": "y"})),
-            };
-            made.execute(&format!("sketch.constraint.{what}"), &with)?;
+        super::made_body(&last)
+    }
+}
+
+/// How a dimension of a sketch gets its value.
+pub(super) enum Held {
+    /// By this expression.
+    By(String),
+    /// It follows from the others, and is shown under this name.
+    Shown(String),
+}
+
+/// Where an outline is in its sketch.
+#[derive(Default)]
+pub(super) struct Place {
+    /// Its lower left corner.
+    pub corner: Vec2,
+    /// How far that is from the sketch's y axis and from its x axis; none where it is on it.
+    pub from: [Option<String>; 2],
+}
+
+/// The commands that draw `p`, whose lower left corner is its origin, at `place` in the open
+/// sketch, and hold it by `rules`; a dimension without a value is left out.
+pub(super) fn drawing(p: &Profile, rules: &Rules, place: &Place, value: &dyn Fn(&Dimension) -> Option<Held>) -> Vec<(String, Value)> {
+    let mut out: Vec<(String, Value)> = Vec::new();
+    let mut run = |command: &str, params: Value| out.push((command.to_owned(), params));
+    let put = |p: Vec2| flat(p + place.corner);
+    let id = |(l, k): At| format!("s{l}_{k}");
+    let of = |l: usize| p.loops.get(l).map_or(1, Vec::len).max(1);
+    // Lines first: an arc then takes its ends from them.
+    let (lines, rounds): (Vec<_>, Vec<_>) = p.sides().partition(|(_, s)| matches!(s.curve, Curve::Line));
+    let mut drawn: Vec<At> = Vec::new();
+    for (at, s) in lines.into_iter().chain(rounds) {
+        let n = of(at.0);
+        let (before, after) = ((at.0, (at.1 + n - 1) % n), (at.0, (at.1 + 1) % n));
+        let end = |o: At, which: &str, p: Vec2| if drawn.contains(&o) { json!(format!("{}.{which}", id(o))) } else { json!(put(p)) };
+        let (a, b) = (end(before, "end", s.a), end(after, "start", s.b));
+        match s.curve {
+            Curve::Line => run("sketch.line", json!({"points": [a, b], "ids": [id(at)], "infer": false, "connect": false})),
+            Curve::Arc { centre, turn, .. } => run(
+                "sketch.arc.center_point",
+                json!({"center": put(centre), "start": a, "end": b, "clockwise": turn < 0.0, "id": id(at), "connect": false}),
+            ),
+            Curve::Circle { centre, radius } => {
+                run("sketch.circle.center", json!({"center": put(centre), "radius": format!("{radius} mm"), "id": id(at), "connect": false}));
+            }
         }
-        // Those that drive before those that only measure.
-        let (drive, follow): (Vec<&Dimension>, Vec<&Dimension>) = self.rules.dimensions.iter().partition(|d| d.drives);
-        for d in drive.into_iter().chain(follow) {
-            let own = id_of(&self.profile, Some(d.size));
-            let curve = id(d.size.on);
-            let from = if matches!(d.size.what, Measure::Width | Measure::X | Measure::StartX) { "y" } else { "x" };
-            let mut dimension = match d.hold {
-                Hold::Own => {
-                    let kind = match d.size.what {
-                        Measure::Radius => "radius",
-                        Measure::Diameter => "diameter",
-                        _ => "length",
-                    };
-                    json!({"entities": [curve], "type": kind})
-                }
-                Hold::Side => json!({"entities": [from, curve]}),
-                Hold::Far => json!({"entities": [from, curve], "far": [curve]}),
-                Hold::Centre => json!({"entities": [from, format!("{curve}.center")]}),
-                Hold::Start => json!({"entities": [from, format!("{curve}.start")]}),
-            };
-            let name = names.of(&own);
-            if d.drives {
-                dimension["value"] = json!(name);
-            } else {
+        drawn.push(at);
+    }
+    // What its left (0) and lower (1) side are measured from: the sketch's axis, or for an outline
+    // away from it its own side there, or a construction line along a round one.
+    let axes = ["y", "x"];
+    let on = |axis: usize| {
+        rules.rules.iter().find_map(|r| match (axis, r) {
+            (0, Rule::OnY(at)) | (1, Rule::OnX(at)) => Some(*at),
+            _ => None,
+        })
+    };
+    let way = ["vertical", "horizontal"];
+    let mut from: [String; 2] = axes.map(str::to_owned);
+    for axis in [0, 1] {
+        let (Some(value), Some(from), Some(own), Some(way)) = (&place.from[axis], from.get_mut(axis), axes.get(axis), way.get(axis)) else {
+            continue;
+        };
+        *from = match on(axis) {
+            Some(at) => id(at),
+            None => {
+                let far = p.size();
+                let to = if axis == 0 { Vec2::new(0.0, far[1]) } else { Vec2::new(far[0], 0.0) };
+                let guide = format!("{own}_side");
+                run("sketch.line", json!({"points": [put(Vec2::new(0.0, 0.0)), put(to)], "ids": [guide], "infer": false, "connect": false}));
+                run("sketch.construction", json!({"curves": [guide], "value": true}));
+                guide
+            }
+        };
+        run(&format!("sketch.constraint.{way}"), json!({"line": *from}));
+        run("sketch.dimension", json!({"entities": [own, *from], "value": value}));
+    }
+    let [left, low] = &from;
+    for rule in &rules.rules {
+        let start = |at: At| format!("{}.start", id(at));
+        let (what, with) = match *rule {
+            // Its own side needs no holding to itself.
+            Rule::OnX(at) if id(at) == *low => continue,
+            Rule::OnY(at) if id(at) == *left => continue,
+            Rule::Horizontal(at) => ("horizontal", json!({"line": id(at)})),
+            Rule::Vertical(at) => ("vertical", json!({"line": id(at)})),
+            Rule::OnX(at) => ("collinear", json!({"a": id(at), "b": low})),
+            Rule::OnY(at) => ("collinear", json!({"a": id(at), "b": left})),
+            Rule::Collinear(a, b) => ("collinear", json!({"a": id(b), "b": id(a)})),
+            Rule::Tangent(a, b) => ("tangent", json!({"a": id(a), "b": id(b)})),
+            Rule::TouchX(at) => ("tangent", json!({"a": id(at), "b": low})),
+            Rule::TouchY(at) => ("tangent", json!({"a": id(at), "b": left})),
+            Rule::StartOnX(at) => ("coincident", json!({"a": start(at), "b": low})),
+            Rule::StartOnY(at) => ("coincident", json!({"a": start(at), "b": left})),
+        };
+        run(&format!("sketch.constraint.{what}"), with);
+    }
+    // Those that drive before those that only measure.
+    let (drive, follow): (Vec<&Dimension>, Vec<&Dimension>) = rules.dimensions.iter().partition(|d| d.drives);
+    for d in drive.into_iter().chain(follow) {
+        let curve = id(d.size.on);
+        let from = if matches!(d.size.what, Measure::Width | Measure::X | Measure::StartX) { left } else { low };
+        let mut dimension = match d.hold {
+            Hold::Own => {
+                let kind = match d.size.what {
+                    Measure::Radius => "radius",
+                    Measure::Diameter => "diameter",
+                    _ => "length",
+                };
+                json!({"entities": [curve], "type": kind})
+            }
+            Hold::Side => json!({"entities": [from, curve]}),
+            Hold::Far => json!({"entities": [from, curve], "far": [curve]}),
+            Hold::Centre => json!({"entities": [from, format!("{curve}.center")]}),
+            Hold::Start => json!({"entities": [from, format!("{curve}.start")]}),
+        };
+        match value(d) {
+            Some(Held::By(value)) => dimension["value"] = json!(value),
+            Some(Held::Shown(name)) => {
                 dimension["driven"] = json!(true);
                 dimension["name"] = json!(name);
             }
-            made.execute("sketch.dimension", &dimension)?;
+            None => continue,
         }
-        made.execute("sketch.finish", &json!({}))?;
-        let extrude = json!({"sketch": names.sketch, "distance": names.of("depth"), "operation": "new"});
-        super::made_body(&made.execute("solid.extrude", &extrude)?)
+        run("sketch.dimension", dimension);
     }
+    out
 }

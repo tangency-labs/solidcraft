@@ -68,6 +68,39 @@ pub enum Shape {
         /// The outward normal.
         normal: Vec3,
     },
+    /// `axis` of length 1 points from the apex into the cone; `outward` as for a cylinder.
+    Cone {
+        /// Its apex.
+        apex: Vec3,
+        /// Its direction.
+        axis: Vec3,
+        /// The angle between the axis and its side, radians.
+        half_angle: f64,
+        /// Whether the material is inside it.
+        outward: bool,
+    },
+    /// `outward` where the material is inside it.
+    Sphere {
+        /// Its centre.
+        centre: Vec3,
+        /// Its radius.
+        radius: f64,
+        /// Whether the material is inside it.
+        outward: bool,
+    },
+    /// `axis` of length 1; `outward` where the material is inside the tube.
+    Torus {
+        /// The middle of the ring.
+        centre: Vec3,
+        /// The ring's direction.
+        axis: Vec3,
+        /// The ring's radius.
+        major: f64,
+        /// The tube's radius.
+        minor: f64,
+        /// Whether the material is inside the tube.
+        outward: bool,
+    },
     /// Any other surface.
     Other,
 }
@@ -422,7 +455,7 @@ pub fn half_section(faces: &[Face], axis: Axis, tol: &Tolerance) -> Result<HalfS
                 }
                 _ => unresolved.push((i, Why::Oblique)),
             },
-            Shape::Other => unresolved.push((i, Why::Kind)),
+            _ => unresolved.push((i, Why::Kind)),
         }
     }
     let mut lands = joined(
@@ -961,7 +994,7 @@ pub fn holds_points(
             (p - point).dot(normal).abs() <= tol
                 && out.is_some_and(|r| candidate.axis.section_point(p).x <= r[1] + tol)
         }
-        Shape::Other => false,
+        _ => false,
     };
     let of = || {
         candidate

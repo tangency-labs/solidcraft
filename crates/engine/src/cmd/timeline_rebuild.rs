@@ -1,27 +1,34 @@
 //! An imported body rebuilt as ordinary features (#37828, #37754): `inspect.propose_timeline` reads
 //! a turned part's axis, half-section and dimensions, or a straight part's direction, profile and
-//! dimensions (`timeline_rebuild/straight.rs`), from its faces, `inspect.check_timeline` compares
+//! dimensions (`timeline_rebuild/straight.rs`), or a blank and the features that shape it
+//! (`timeline_rebuild/steps.rs`, #37827), from its faces, `inspect.check_timeline` compares
 //! what they rebuild with the body and tries edits on it, and `import.rebuild_timeline` makes the
 //! new features.
 //!
 //! An exact body is read from its own surfaces, a mesh from the surfaces Convert Mesh's Reconstruct
 //! fits to it, which its triangles must then support all the way round. What to make of the faces
-//! is [`cad_geom::turned`]'s and [`cad_geom::prism`]'s. The new design is made by commands, in a
+//! is [`cad_geom::turned`]'s, [`cad_geom::prism`]'s and [`cad_geom::peel`]'s. The new design is made by commands, in a
 //! session of its own, and given out only when it matches: the design the body is in is changed
 //! only with `here`, which then makes the same features in a component of their own.
 
+mod play;
+mod record;
+mod steps;
 mod straight;
 
 use std::collections::BTreeMap;
 
 use cad_geom::prism::{Part, Side};
+use cad_geom::shell::Shell;
 use cad_geom::turned::{self, Axis, Edge, Face, HalfSection, Only, Shape, Size, Suggested, Tolerance, Triangles, Why};
+use cad_geom::vec_geom::Vec3Geom;
 use cad_values::{Vec2, Vec3};
 use serde_json::{Value, json};
 use solidcraft_doc::{Document, ModelBody};
 use solidcraft_kernel::query::Query;
 use solidcraft_kernel::{Body, FaceSurface};
 
+use self::play::Steps;
 use self::straight::Straight;
 use super::CommandSpec;
 use super::compare::caller_cancelled;
@@ -29,7 +36,7 @@ use crate::params::bad;
 use crate::schema::timeline_rebuild::{
     AxisCandidate, CheckTimelineParams, CheckedTimeline, ComparedBody, DimensionKind, FaceDiffers, MeshCut, MeshLand, MeshSupport, MovedFaces,
     ProposeTimelineParams, ProposedDimension, ProposedTimeline, RebuildTimelineParams, RebuiltTimeline, SectionPlane, TimelineAxis, TimelineKind,
-    TimelineMatch, TimelineSource, TimelineTrial, TriedDimension, TriedEdit, UnresolvedFace, UnresolvedWhy,
+    TimelineMatch, TimelinePlan, TimelineSource, TimelineTrial, TriedDimension, TriedEdit, UnresolvedFace, UnresolvedWhy,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Sel, Session};
@@ -54,11 +61,15 @@ const MAX_TRIALS: usize = 32;
 
 macro_rules! source_params {
     () => {
-        "body?: name (default: the selected body, or the design's only one); kinds?: [\"turned\", \"straight\"] (default: the one that explains the \
-         body); faces?: [[x, y, z]…] points on coaxial faces that say which axis is meant, or on a straight part's end faces or holes; axis?: X | Y | Z \
+        "body?: name (default: the selected body, or the design's only one); kinds?: [\"turned\", \"straight\", \"features\"] (default: the first of \
+         them that explains the body); faces?: [[x, y, z]…] points on coaxial faces that say which axis is meant, or on a straight part's end faces or holes; axis?: X | Y | Z \
          | a construction axis's name | {origin, dir} | {edge: [x, y, z]} | {face: [x, y, z]}, used instead of the axis or direction suggested; \
          tolerance?: mm, 0.0001 to 1 (default 0.01, for a mesh 0.05); values?: {dimension id: mm}; keep?: [dimension ids] to leave exactly as \
-         measured; drive?: [dimension ids] of a straight part that drive before the others, such as height_straight in place of height"
+         measured; drive?: [dimension ids] of a straight part that drive before the others, such as height_straight in place of height; choices?: \
+         {stock?: \"outline\" | \"box\", leave?: [faces], ends?: [{face, end: \"through_all\" | \"distance\"}], directions?: [{face, out: [x, y, z]}], \
+         first?: [faces], repeats?: \"separate\" | \"pattern\"} where features can be read more than one way, each step by the number of one of its \
+         faces; partial?: bool, true: what cannot be read stays as a base feature; onto?: name of a body with features that is an earlier state of \
+         this one: they are kept, and only the rest is made"
     };
 }
 
@@ -76,7 +87,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .read_only()
         .contract(&CHECK_CONTRACT)
         .output(output_schema_for::<CheckedTimeline>)
-        .params(concat!(source_params!(), "; trials?: [{set: {dimension id: mm}, keep?: [dimension ids]}] edits to try on the result")),
+        .params(concat!(source_params!(), "; plan?: the `plan` of a proposal, as it is or changed, to play instead; digest?: of the body the proposal was made from (`record.digest`): refused where it has changed since; trials?: [{set: {dimension id: mm}, keep?: [dimension ids]}] edits to try on the result")),
     CommandSpec::new("import.rebuild_timeline", "Rebuild as Timeline", crate::checked!("import.rebuild_timeline", rebuild))
         .icon("revolve")
         .contract(&REBUILD_CONTRACT)
@@ -84,7 +95,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
             "path?: where to save the new design (required without a window; with one, left out, it opens in a tab of its own); overwrite?: bool; \
              here?: bool, true: a new component of this design instead, in one undo step; body?, kinds?, faces?, axis?, tolerance?, values?, keep?, \
-             drive?: as for inspect.propose_timeline",
+             drive?, choices?, partial?, onto?: as for inspect.propose_timeline; plan?, digest?: as for inspect.check_timeline",
         ),
 ];
 
@@ -98,6 +109,8 @@ struct Source {
     /// Its surfaces: its own, or those fitted to a mesh.
     surfaces: Body,
     faces: Vec<Face>,
+    /// The faces with their edges.
+    shell: Shell,
     /// A mesh body's own triangles.
     mesh: Option<Triangles>,
     tol: Tolerance,
@@ -107,6 +120,7 @@ struct Source {
 enum Shaped {
     Turned(HalfSection),
     Straight(Box<Straight>),
+    Steps(Box<Steps>),
 }
 
 /// A proposal, with what it was made from.
@@ -124,6 +138,8 @@ pub struct Made {
     /// The body, and the rebuilt one.
     source: Shaped,
     again: Shaped,
+    /// What the body was read from.
+    from: Source,
     dimensions: Vec<ProposedDimension>,
     /// The rebuilt body's faces by name: an edit may number them anew.
     faces: std::sync::Arc<Vec<String>>,
@@ -132,9 +148,12 @@ pub struct Made {
 }
 
 /// The names the features and parameters get.
+#[derive(Default)]
 struct Names {
     sketch: String,
     parameters: BTreeMap<String, String>,
+    /// Those of a plan's sketches, features and body.
+    others: BTreeMap<String, String>,
 }
 
 impl Names {
@@ -147,19 +166,28 @@ fn unknown(id: &str, cmd: &str) -> EngineError {
     bad(cmd, format!("no dimension `{id}` (inspect.propose_timeline lists them)"))
 }
 
+/// What a proposal is asked for.
+struct Request {
+    params: ProposeTimelineParams,
+    plan: Option<TimelinePlan>,
+    digest: Option<String>,
+}
+
 fn propose(s: &mut Session, p: &Value) -> Result<Value> {
-    let plan = plan(s, crate::schema::check::read(PROPOSE, p)?, PROPOSE)?;
+    let params = crate::schema::check::read(PROPOSE, p)?;
+    let plan = plan(s, Request { params, plan: None, digest: None }, PROPOSE)?;
     serde_json::to_value(plan.reply).map_err(|e| bad(PROPOSE, e.to_string()))
 }
 
 fn check(s: &mut Session, p: &Value) -> Result<Value> {
     let given: CheckTimelineParams = crate::schema::check::read(CHECK, p)?;
-    let CheckTimelineParams { body, kinds, faces, axis, tolerance, values, keep, drive, trials } = given;
+    let CheckTimelineParams { body, kinds, faces, axis, tolerance, values, keep, drive, choices, partial, onto, plan: given, digest, trials } = given;
     let trials = trials.unwrap_or_default();
     if trials.len() > MAX_TRIALS {
         return Err(bad(CHECK, format!("`trials` lists {}, more than {MAX_TRIALS}", trials.len())));
     }
-    let plan = plan(s, ProposeTimelineParams { body, kinds, faces, axis, tolerance, values, keep, drive }, CHECK)?;
+    let params = ProposeTimelineParams { body, kinds, faces, axis, tolerance, values, keep, drive, choices, partial, onto };
+    let plan = plan(s, Request { params, plan: given, digest }, CHECK)?;
     let (made, mut checked) = checked(s, plan, CHECK)?;
     if let Some(made) = made {
         checked.trials = trials.iter().map(|t| made.tried(t)).collect::<Result<_>>()?;
@@ -236,7 +264,7 @@ fn rebuilt_here(s: &mut Session, p: &Value) -> Result<RebuiltTimeline> {
     let title = format!("{} rebuilt", check.proposal.body);
     let (component, (names, body)) = in_new_component(s, &title, |s| {
         let names = names_in(s, &check.proposal);
-        let body = build(s, &made.source, &check.proposal, &names)?;
+        let body = build(s, &made.source, &made.from, &check.proposal, &names, &mut None)?;
         Ok((names, body))
     })?;
     let state = s.world_state()?;
@@ -269,8 +297,29 @@ fn in_new_component<T>(s: &mut Session, title: &str, make: impl FnOnce(&mut Sess
 /// A body or parameter the command refuses.
 pub fn prepared(s: &Session, p: &Value) -> Result<(Option<Made>, CheckedTimeline)> {
     let given: RebuildTimelineParams = crate::schema::check::read(REBUILD, p)?;
-    let RebuildTimelineParams { path: _, overwrite: _, here: _, body, kinds, faces, axis, tolerance, values, keep, drive } = given;
-    let plan = plan(s, ProposeTimelineParams { body, kinds, faces, axis, tolerance, values, keep, drive }, REBUILD)?;
+    let RebuildTimelineParams {
+        path: _,
+        overwrite: _,
+        here,
+        body,
+        kinds,
+        faces,
+        axis,
+        tolerance,
+        values,
+        keep,
+        drive,
+        choices,
+        partial,
+        onto,
+        plan: given,
+        digest,
+    } = given;
+    if here == Some(true) && onto.is_some() {
+        return Err(bad(REBUILD, "`onto` keeps features of this design: they are kept in a new one only, so leave out `here`"));
+    }
+    let params = ProposeTimelineParams { body, kinds, faces, axis, tolerance, values, keep, drive, choices, partial, onto };
+    let plan = plan(s, Request { params, plan: given, digest }, REBUILD)?;
     let (made, check) = checked(s, plan, REBUILD)?;
     Ok((made.filter(|_| check.status == TimelineMatch::Matches), check))
 }
@@ -322,7 +371,19 @@ fn read(s: &Session, given: Option<String>, tolerance: Option<f64>, cmd: &str) -
         None => return Err(refused("only a solid or a mesh can be rebuilt".into())),
     };
     cancelled(cmd)?;
-    Ok(Source { body, surfaces, faces, mesh, tol })
+    let shell = Shell { loops: loops_of(&surfaces, faces.len()), faces: faces.clone() };
+    Ok(Source { body, surfaces, faces, shell, mesh, tol })
+}
+
+fn loops_of(body: &Body, count: usize) -> Vec<Vec<Vec<cad_geom::prism::Step>>> {
+    let query = Query::of(body);
+    (0..count).map(|f| straight::loops_in(&query, f)).collect()
+}
+
+/// The faces of `body` with their edges.
+fn shell_of(body: &Body, cmd: &str) -> std::result::Result<Shell, String> {
+    let faces = faces_of(body, cmd)?;
+    Ok(Shell { loops: loops_of(body, faces.len()), faces })
 }
 
 /// Points along an edge, near enough for a round's.
@@ -356,13 +417,33 @@ fn faces_of(body: &Body, cmd: &str) -> std::result::Result<Vec<Face>, String> {
                 .first()
                 .and_then(|at| body.face_normal_at(f, *at).ok().flatten().map(|n| Shape::cylinder(origin, axis.into(), radius, *at, n)))
                 .unwrap_or(Shape::Other),
-            _ => Shape::Other,
+            Some(other) => curved(body, f, other, &rim).unwrap_or(Shape::Other),
+            None => Shape::Other,
         };
         // A face that cannot be measured covers nothing, so it is never taken for a whole ring.
         let area = body.face_area(f).ok().flatten().unwrap_or(0.0);
         faces.push(Face { shape, area, rim });
     }
     Ok(faces)
+}
+
+/// A cone, sphere or torus, with the side its material is on. One with no edge says nothing: it is
+/// a body of its own.
+fn curved(body: &Body, f: usize, surface: FaceSurface, rim: &[Vec3]) -> Option<Shape> {
+    let shape = match surface {
+        FaceSurface::Cone { apex, axis, half_angle } => {
+            let axis: Vec3 = axis.into();
+            // Into the cone: to where its edges are.
+            let ahead: f64 = rim.iter().map(|p| (*p - apex).dot(axis)).sum();
+            Shape::Cone { apex, axis: if ahead < 0.0 { axis * -1.0 } else { axis }, half_angle: half_angle.abs(), outward: true }
+        }
+        FaceSurface::Sphere { center, radius } => Shape::Sphere { centre: center, radius, outward: true },
+        FaceSurface::Torus { center, axis, major, minor } => Shape::Torus { centre: center, axis: axis.into(), major, minor, outward: true },
+        _ => return None,
+    };
+    // At an apex or on an axis there is no direction out.
+    let at = rim.iter().find(|p| shape.normal_at(**p).is_some())?;
+    Some(shape.facing(*at, body.face_normal_at(f, *at).ok().flatten()?))
 }
 
 fn axis_given(s: &Session, axis: &TimelineAxis, cmd: &str) -> Result<Axis> {
@@ -400,15 +481,25 @@ fn candidate(of: &[Face], s: &Suggested) -> AxisCandidate {
     AxisCandidate { origin: xyz(s.axis.origin), dir: xyz(s.axis.direction), share: s.share, ends: turned::stretch(of, s).map(|e| e.map(xyz)), faces }
 }
 
-fn plan(s: &Session, p: ProposeTimelineParams, cmd: &str) -> Result<Plan> {
-    let kinds = p.kinds.unwrap_or_else(|| vec![TimelineKind::Turned, TimelineKind::Straight]);
+fn plan(s: &Session, request: Request, cmd: &str) -> Result<Plan> {
+    let Request { params: p, plan: given, digest } = request;
+    let kinds = p.kinds.unwrap_or_else(|| vec![TimelineKind::Turned, TimelineKind::Straight, TimelineKind::Features]);
     if kinds.is_empty() {
-        return Err(bad(cmd, "`kinds` names nothing to look for: give [\"turned\"] or [\"straight\"]"));
+        return Err(bad(cmd, "`kinds` names nothing to look for: give [\"turned\"], [\"straight\"] or [\"features\"]"));
     }
     let explicit = p.axis.as_ref().map(|a| axis_given(s, a, cmd)).transpose()?;
-    let source = read(s, p.body, p.tolerance, cmd)?;
+    let named = p.body.or_else(|| given.as_ref().map(|g| g.source.body.clone()));
+    let source = read(s, named, p.tolerance, cmd)?;
     let picked: Vec<Vec3> = p.faces.unwrap_or_default().into_iter().map(|p| p.0).collect();
     let drive = p.drive.unwrap_or_default();
+    let choices = p.choices.unwrap_or_default();
+    let partial = p.partial.unwrap_or(false);
+    let record = record::record(s, &source.body, &source.shell, source.mesh.as_ref(), source.tol.length);
+    if let Some(known) = digest.as_ref().or(given.as_ref().map(|g| &g.source.digest))
+        && *known != record.digest
+    {
+        return Err(bad(cmd, format!("`{}` has changed since the proposal was made: make it again (inspect.propose_timeline)", source.body.name)));
+    }
     let blank = |kind| ProposedTimeline {
         body: source.body.name.clone(),
         kind,
@@ -424,16 +515,28 @@ fn plan(s: &Session, p: ProposeTimelineParams, cmd: &str) -> Result<Plan> {
         dimensions: Vec::new(),
         unresolved: Vec::new(),
         mesh: None,
+        record: record.clone(),
+        plan: None,
+        stocks: Vec::new(),
     };
     // The kind that explains the body, else the one that explains more of it.
     let mut best: Option<(Option<Shaped>, ProposedTimeline, f64)> = None;
-    if kinds.contains(&TimelineKind::Turned) {
+    if let Some(given) = given {
+        let mut reply = blank(TimelineKind::Features);
+        let steps = play::given(s, &source, p.onto.as_deref(), given, &mut reply, cmd)?;
+        best = Some((Some(Shaped::Steps(Box::new(steps))), reply, 1.0));
+    }
+    // What only features have says that they are meant.
+    let only = p.onto.is_some() || partial || choices != Default::default();
+    let look = |kind| kinds.contains(&kind) && (kind == TimelineKind::Features || !only);
+    let ready = |best: &Option<(Option<Shaped>, ProposedTimeline, f64)>| best.as_ref().is_some_and(|(shaped, reply, _)| reply.ready || (shaped.is_some() && reply.plan.is_some()));
+    if look(TimelineKind::Turned) && best.is_none() {
         let mut reply = blank(TimelineKind::Turned);
         let section = read_turned(&source, explicit, &picked, &mut reply);
         let share = reply.axis.as_ref().map_or(0.0, |a| a.share);
         best = Some((section.map(Shaped::Turned), reply, share));
     }
-    if kinds.contains(&TimelineKind::Straight) && !best.as_ref().is_some_and(|(_, reply, _)| reply.ready) {
+    if look(TimelineKind::Straight) && !ready(&best) {
         cancelled(cmd)?;
         let mut reply = blank(TimelineKind::Straight);
         let (straight, share) = straight::read(&source, explicit.map(|a| a.direction), &picked, &drive, &mut reply, cmd)?;
@@ -441,12 +544,27 @@ fn plan(s: &Session, p: ProposeTimelineParams, cmd: &str) -> Result<Plan> {
             best = Some((straight.map(|s| Shaped::Straight(Box::new(s))), reply, share));
         }
     }
-    let Some((shaped, mut reply, _)) = best else { return Err(bad(cmd, "`kinds` names nothing to look for")) };
+    if look(TimelineKind::Features) && !ready(&best) {
+        cancelled(cmd)?;
+        let mut reply = blank(TimelineKind::Features);
+        let asked = play::Asked { axis: explicit, drive: &drive, choices, partial, onto: p.onto.as_deref() };
+        let (steps, share) = play::read(s, &source, asked, &mut reply, cmd)?;
+        if reply.ready || only || best.as_ref().is_none_or(|(_, _, other)| share > *other) {
+            best = Some((steps.map(|s| Shaped::Steps(Box::new(s))), reply, share));
+        }
+    }
+    let Some((mut shaped, mut reply, _)) = best else {
+        return Err(bad(cmd, "`choices`, `partial` and `onto` are for a body read as features: `kinds` leaves that out"));
+    };
     if shaped.is_some() {
         if reply.kind == TimelineKind::Turned && !drive.is_empty() {
             return Err(bad(cmd, "`drive`: every dimension of a turned part drives"));
         }
         set_values(&mut reply.dimensions, p.values.unwrap_or_default(), &p.keep.unwrap_or_default(), cmd)?;
+        if let Some(Shaped::Steps(steps)) = &mut shaped {
+            steps.set(&reply.dimensions);
+            reply.plan = Some(steps.plan.clone());
+        }
     }
     Ok(Plan { source, shaped, reply })
 }
@@ -507,6 +625,17 @@ fn read_turned(source: &Source, explicit: Option<Axis>, picked: &[Vec3], reply: 
     Some(section)
 }
 
+/// A blank's axis, plane and section into `reply`.
+fn section_shown(section: &HalfSection, reply: &mut ProposedTimeline) {
+    let drawn = section.drawn();
+    let far = drawn.iter().map(|p| p.y).fold(0.0, f64::max);
+    if let Some(f) = section.plane() {
+        reply.axis = Some(play::along(f.origin, f.y, 1.0, [f.origin, f.origin + f.y * far]));
+        reply.plane = Some(SectionPlane { origin: xyz(f.origin), x_dir: xyz(f.x), y_dir: xyz(f.y) });
+    }
+    reply.section = drawn.into_iter().map(flat).collect();
+}
+
 fn unresolved(faces: &[Face], found: &[(usize, Why)]) -> Vec<UnresolvedFace> {
     let one = |&(face, why): &(usize, Why)| {
         let (why, covered) = match why {
@@ -553,6 +682,7 @@ fn dimensions(section: &HalfSection, tol: f64) -> Vec<ProposedDimension> {
                 faces,
                 edge: Some(edge(d.edge)),
                 line: None,
+                step: None,
             }
         })
         .collect();
@@ -627,6 +757,7 @@ impl Shaped {
         match self {
             Shaped::Turned(s) => turned::half_section(faces, s.axis, &EXACT).ok().map(Shaped::Turned),
             Shaped::Straight(s) => s.again(body, faces, EXACT).map(|s| Shaped::Straight(Box::new(s))),
+            Shaped::Steps(s) => Some(Shaped::Steps(Box::new(s.again(body, faces)))),
         }
     }
 
@@ -635,6 +766,7 @@ impl Shaped {
         let differ = |first: bool, faces: Vec<usize>| FaceDiffers {
             of: if first { ComparedBody::Source } else { ComparedBody::Rebuilt },
             dimension: if first { holder(&proposal.dimensions, &faces) } else { None },
+            step: None,
             faces,
         };
         match (self, again) {
@@ -650,6 +782,11 @@ impl Shaped {
                 let own = first.into_iter().map(|p| differ(true, a.profile.faces(p)));
                 own.chain(second.into_iter().map(|p| differ(false, b.profile.faces(p)))).collect()
             }
+            (Shaped::Steps(a), Shaped::Steps(b)) => {
+                let [first, second] = a.shell.unlike(&b.shell, &Tolerance { length: near, ..a.tol });
+                let own = a.by_step(first).into_iter().map(|(step, dimension, faces)| FaceDiffers { of: ComparedBody::Source, faces, dimension, step });
+                own.chain((!second.is_empty()).then(|| differ(false, second))).collect()
+            }
             _ => vec![differ(true, Vec::new())],
         }
     }
@@ -662,6 +799,7 @@ impl Shaped {
                 turned::support(section, &mesh.corners, tol).iter().map(of).fold(0.0, f64::max)
             }
             Shaped::Straight(s) => s.sag(mesh),
+            Shaped::Steps(s) => s.sag(mesh),
         }
     }
 }
@@ -692,6 +830,7 @@ impl Made {
     fn measured_in(&self, after: &Shaped) -> Option<Vec<(String, f64)>> {
         match (&self.source, &self.again, after) {
             (Shaped::Straight(names), Shaped::Straight(now), Shaped::Straight(after)) => now.measured_in(names, after),
+            (Shaped::Steps(names), Shaped::Steps(now), Shaped::Steps(after)) => Some(names.measured_in(now, after, None, &self.dimensions)),
             (_, _, Shaped::Turned(after)) => {
                 let found = dimensions(after, EXACT.length);
                 let same = found.len() == self.dimensions.len() && found.iter().zip(&self.dimensions).all(|(a, b)| a.id == b.id);
@@ -713,7 +852,8 @@ impl Made {
             changes.insert(id.clone(), json!(format!("{} mm", mm(id, *value, CHECK)?)));
         }
         let keep = trial.keep.as_deref().unwrap_or_default();
-        if let Some(id) = keep.iter().find(|id| !own.iter().any(|d| d.id == **id)) {
+        let whole = matches!(self.source, Shaped::Steps(_));
+        if let Some(id) = keep.iter().find(|id| !own.iter().any(|d| d.id == **id) && !(whole && *id == play::ENVELOPE)) {
             return Err(unknown(id, CHECK));
         }
         let mut out = TriedEdit { set: trial.set.clone(), ..TriedEdit::default() };
@@ -728,13 +868,16 @@ impl Made {
             return failed(out, format!("the edit cannot be made: {e}"));
         }
         cancelled(CHECK)?;
+        if let (Shaped::Steps(own), Shaped::Steps(now)) = (&self.source, &self.again) {
+            return own.tried(now, self, &copy, trial, out);
+        }
         let state = copy.world_state()?;
         let read = |b: &ModelBody| {
             let after = self.again.again(&b.body, &faces_of(&b.body, CHECK).ok()?)?;
             let names = solidcraft_doc::naming::face_names(b);
             match after {
                 Shaped::Straight(s) => s.renumbered(&|f| names.get(f).and_then(|n| self.faces.iter().position(|o| o == n))),
-                turned => Some(turned),
+                other => Some(other),
             }
         };
         let after = state.body(&self.body).and_then(read);
@@ -757,7 +900,7 @@ impl Made {
         }
         let moved = |faces: Vec<usize>, line: Vec<Vec2>| {
             let dimension = holder(&self.dimensions, &faces);
-            MovedFaces { faces, dimension, line: line.into_iter().map(flat).collect() }
+            MovedFaces { faces, dimension, step: None, line: line.into_iter().map(flat).collect() }
         };
         match (&self.source, &after) {
             (Shaped::Turned(now), Shaped::Turned(after)) => {
@@ -800,20 +943,29 @@ fn checked(s: &Session, plan: Plan, cmd: &str) -> Result<(Option<Made>, CheckedT
         allowed_mm: None,
         source_volume_mm3: None,
         rebuilt_volume_mm3: None,
+        failed_step: None,
         trials: Vec::new(),
         proposal,
     };
     let Some(shaped) = shaped.filter(|_| out.proposal.ready) else { return Ok((None, out)) };
-    let mut doc = Document::new(&format!("{} rebuilt", out.proposal.body));
-    doc.units.clone_from(&s.doc.units);
-    let mut session = Session::new(doc);
+    let mut session = match &shaped {
+        Shaped::Steps(steps) if steps.onto.is_some() => steps.kept(s, &source.body, cmd)?,
+        _ => {
+            let mut doc = Document::new(&format!("{} rebuilt", out.proposal.body));
+            doc.units.clone_from(&s.doc.units);
+            Session::new(doc)
+        }
+    };
     session.user_named = true;
     let names = names_in(&session, &out.proposal);
-    let name = match build(&mut session, &shaped, &out.proposal, &names) {
+    let mut failed = None;
+    let name = match build(&mut session, &shaped, &source, &out.proposal, &names, &mut failed) {
         Ok(name) => name,
         Err(EngineError::Cancelled(_)) => return Err(EngineError::Cancelled(cmd.into())),
         Err(e) => {
-            out.why = Some(format!("its section could not be rebuilt: {e}"));
+            let what = if failed.is_some() { "a step could not be made" } else { "its section could not be rebuilt" };
+            out.why = Some(format!("{what}: {e}"));
+            out.failed_step = failed;
             return Ok((None, out));
         }
     };
@@ -847,7 +999,7 @@ fn checked(s: &Session, plan: Plan, cmd: &str) -> Result<(Option<Made>, CheckedT
         out.why = Some(format!("the result is up to {most:.3} mm from the body, more than {allowed:.3} mm{held}"));
     }
     let faces = solidcraft_doc::naming::face_names(body);
-    let mut made = Made { session, body: name, source: shaped, again, dimensions: Vec::new(), faces, near };
+    let mut made = Made { session, body: name, source: shaped, again, from: source, dimensions: Vec::new(), faces, near };
     // What follows is known now.
     for (id, value) in made.measured_in(&made.again).unwrap_or_default() {
         if let Some(d) = out.proposal.dimensions.iter_mut().find(|d| d.id == id && !d.drives) {
@@ -868,16 +1020,30 @@ fn names_in(s: &Session, proposal: &ProposedTimeline) -> Names {
     // Neither a name of the design's nor one that another dimension here goes by.
     let taken = |own: &str, n: &str| s.doc.name_taken(n) || proposal.dimensions.iter().any(|d| d.id == n && d.id != own);
     let ids = proposal.dimensions.iter().map(|d| (d.id.clone(), free(&d.id, &|n| taken(&d.id, n))));
-    Names { sketch: free(sketch, &|n| s.doc.features.iter().any(|f| f.name == n)), parameters: ids.collect() }
+    let feature = |name: &str| free(name, &|n| s.doc.features.iter().any(|f| f.name == n));
+    let bodies = s.model.state();
+    let body = |name: &str| free(name, &|n| bodies.body(n).is_some());
+    let others = proposal.plan.as_ref().map(|p| play::names(p, &feature, &body)).unwrap_or_default();
+    Names { sketch: feature(sketch), parameters: ids.collect(), others }
 }
 
 /// The sketch and the feature in `made`, dimensioned by a parameter each; the new body's name.
-fn build(made: &mut Session, shaped: &Shaped, proposal: &ProposedTimeline, names: &Names) -> Result<String> {
+fn build(
+    made: &mut Session,
+    shaped: &Shaped,
+    source: &Source,
+    proposal: &ProposedTimeline,
+    names: &Names,
+    failed: &mut Option<String>,
+) -> Result<String> {
     for d in driving(proposal) {
         let kept = if d.kept { ", kept" } else { "" };
         let comment = format!("Measured {} mm on {}{kept}", d.measured, proposal.body);
         let value = format!("{} mm", d.value.unwrap_or(d.measured));
         made.execute("parameters.add", &json!({"name": names.of(&d.id), "expression": value, "comment": comment}))?;
+    }
+    if let Shaped::Steps(steps) = shaped {
+        return steps.build(made, source, proposal, names, failed);
     }
     let plane = proposal.plane.as_ref().ok_or_else(|| bad(REBUILD, "the section has no plane"))?;
     let on = json!({"origin": plane.origin, "x_dir": plane.x_dir, "y_dir": plane.y_dir});
@@ -885,19 +1051,30 @@ fn build(made: &mut Session, shaped: &Shaped, proposal: &ProposedTimeline, names
     match shaped {
         Shaped::Turned(section) => build_turned(made, section, proposal, names),
         Shaped::Straight(straight) => straight.build(made, names),
+        // Its own way, above.
+        Shaped::Steps(_) => Err(bad(REBUILD, "a plan has no section")),
     }
 }
 
 fn build_turned(made: &mut Session, section: &HalfSection, proposal: &ProposedTimeline, names: &Names) -> Result<String> {
-    let drawn = made.execute("sketch.line", &json!({"points": proposal.section, "closed": true, "infer": false}))?;
-    let lines: Vec<&str> = drawn["curves"].as_array().map(|c| c.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
-    if lines.len() != section.edges.len() {
-        return Err(bad(REBUILD, "the section could not be drawn"));
+    let mut last = Value::Null;
+    for (command, params) in turned_commands(section, &proposal.dimensions, names, None) {
+        last = made.execute(&command, &params)?;
     }
+    made_body(&last)
+}
+
+/// The commands that draw a section in its sketch and turn it, into `body` or the next free name.
+fn turned_commands(section: &HalfSection, dimensions: &[ProposedDimension], names: &Names, body: Option<&str>) -> Vec<(String, Value)> {
+    let mut out: Vec<(String, Value)> = Vec::new();
+    let mut run = |command: &str, params: Value| out.push((command.to_owned(), params));
+    let points: Vec<[f64; 2]> = section.drawn().into_iter().map(flat).collect();
+    let lines: Vec<String> = (0..section.edges.len()).map(|k| format!("e{k}")).collect();
+    run("sketch.line", json!({"points": points, "closed": true, "infer": false, "ids": lines}));
     for (line, edge) in lines.iter().zip(&section.edges) {
         let faces = match edge {
             Edge::Axis => {
-                made.execute("sketch.constraint.collinear", &json!({"a": line, "b": "y"}))?;
+                run("sketch.constraint.collinear", json!({"a": line, "b": "y"}));
                 continue;
             }
             Edge::Land(k) => section.lands.get(*k).map(|l| &l.faces),
@@ -905,22 +1082,24 @@ fn build_turned(made: &mut Session, section: &HalfSection, proposal: &ProposedTi
         };
         let land = matches!(edge, Edge::Land(_));
         let (way, from) = if land { ("sketch.constraint.vertical", "y") } else { ("sketch.constraint.horizontal", "x") };
-        match proposal.dimensions.iter().find(|d| Some(&d.faces) == faces) {
+        match dimensions.iter().find(|d| Some(&d.faces) == faces) {
             Some(d) => {
-                made.execute(way, &json!({"line": line}))?;
+                run(way, json!({"line": line}));
                 let name = names.of(&d.id);
                 let value = if land { format!("{name} / 2") } else { name };
-                made.execute("sketch.dimension", &json!({"entities": [from, line], "value": value}))?;
+                run("sketch.dimension", json!({"entities": [from, line], "value": value}));
             }
             // The first end face lies on the sketch's x axis.
-            None => {
-                made.execute("sketch.constraint.collinear", &json!({"a": line, "b": "x"}))?;
-            }
+            None => run("sketch.constraint.collinear", json!({"a": line, "b": "x"})),
         }
     }
-    made.execute("sketch.finish", &json!({}))?;
-    let revolve = json!({"sketch": names.sketch, "axis": "y", "angle": "360 deg", "operation": "new"});
-    made_body(&made.execute("solid.revolve", &revolve)?)
+    run("sketch.finish", json!({}));
+    let mut revolve = json!({"sketch": names.sketch, "axis": "y", "angle": "360 deg", "operation": "new"});
+    if let Some(body) = body {
+        revolve["body_name"] = json!(body);
+    }
+    run("solid.revolve", revolve);
+    out
 }
 
 /// The one body a feature made.
