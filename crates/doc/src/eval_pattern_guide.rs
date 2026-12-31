@@ -96,7 +96,8 @@ pub fn pattern_guide_within(
 ) -> Result<Option<PatternGuide>> {
     let vals = doc.evaluation_values();
     match pattern {
-        PatternKind::Rectangular { .. } => Ok(None),
+        // Components that follow another pattern have its count and spacing: no value here to pull.
+        PatternKind::Rectangular { .. } | PatternKind::Follow { .. } => Ok(None),
         PatternKind::Circular { count, alignment, reversed, .. } => {
             let count = pattern_count(&vals, count)?;
             if count < 2 {

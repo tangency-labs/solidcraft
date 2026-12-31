@@ -1880,8 +1880,8 @@ pub struct PatternCircularParams {
     pub common: FeatureCommon,
 }
 
-/// What the patterns return: `solid.pattern.rectangular`, `solid.pattern.circular` and
-/// `solid.pattern.path` all finish through `features::finish_pattern`.
+/// What the patterns return: `solid.pattern.rectangular`, `solid.pattern.circular`,
+/// `solid.pattern.path` and `solid.pattern.follow`.
 #[derive(Debug, Serialize, JsonSchema)]
 #[serde(untagged)]
 pub enum PatternResult {
@@ -2387,6 +2387,31 @@ pub enum PathSpacingMeasured {
 
 fn path_required(schema: &mut Schema) {
     require(schema, "count");
+}
+
+/// Place components in each copy that a Rectangular or Circular Pattern of features makes of the hole they
+/// sit in (#39271): put one screw in a hole, and its copies get theirs. The pattern keeps no count or spacing
+/// of its own: more copies get their screws, fewer leave none behind, and one left out has none. Where the
+/// pattern copies several holes, each needs a screw and a pattern of its own. Give `components` or
+/// `occurrences`. One undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct PatternFollowParams {
+    /// The components to place, by id or name, each copied from its first placement. All must sit in one
+    /// hole, whichever of the pattern's it is. The reply lists the new occurrences. Not with
+    /// `occurrences`.
+    #[serde(default)]
+    pub components: Option<NameList>,
+    /// Exact component placement paths from the root to copy instead: root-level placements, or placements all
+    /// inside one subassembly's first placement, none a copy a pattern places. Not with `components`.
+    #[serde(default)]
+    pub occurrences: Option<Vec<Vec<u64>>>,
+    /// The Rectangular or Circular Pattern of features that made the holes, by name or id. It must be a
+    /// feature of this design: one inside a linked part is refused, as are a Pattern on Path and a
+    /// pattern of bodies, faces, components or other patterns.
+    pub pattern: IdOrName,
+    #[serde(flatten, deserialize_with = "feature_common")]
+    pub common: FeatureCommon,
 }
 
 /// Copy features, bodies or components along a chain of sketch curves, or along a chain of a body's

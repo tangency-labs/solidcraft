@@ -132,6 +132,23 @@ pub(crate) fn as_placements(s: &Session, objects: &[Sel]) -> Vec<Sel> {
     out
 }
 
+/// The pattern components follow when feature `id` is picked for it (#39271): a hole stands for the one
+/// pattern that copies it. Any other feature is itself, and the command says why it can't be followed.
+pub(crate) fn pattern_to_follow(doc: &solidcraft_engine::doc::Document, id: u64) -> u64 {
+    use solidcraft_engine::doc::{FeatureId, FeatureKind, can_follow_pattern};
+    if doc.feature(id).is_none_or(|f| can_follow_pattern(doc, f).is_ok()) {
+        return id;
+    }
+    let copies = |f: &&solidcraft_engine::doc::Feature| {
+        matches!(&f.kind, FeatureKind::Pattern { features, .. } if features.contains(&FeatureId(id))) && can_follow_pattern(doc, f).is_ok()
+    };
+    let mut patterns = doc.features.iter().filter(copies);
+    match (patterns.next(), patterns.next()) {
+        (Some(only), None) => only.id,
+        _ => id,
+    }
+}
+
 /// A new pattern or Mirror opened on components selected in the Browser takes those components: its
 /// Object Type starts as Components with them (#27872, #8400). Their bodies are kept for Bodies, so that
 /// switching to it gives what the dialog used to open with. A selection that also holds bodies,
@@ -167,4 +184,56 @@ pub(crate) fn start_with_components(d: &mut Dialog, s: &Session, preselection: &
     inp.label = "Components";
     inp.items = placements;
     d.other_objects[0] = bodies;
+}
+
+/// What the pattern window asks for while its Type is Follow Pattern, for [`crate::tools::REGISTRATIONS`]: the
+/// parts, the pattern that made their holes and the Type itself. Count and spacing are that pattern's.
+pub(crate) fn follow_pattern_definition() -> Result<solidcraft_ui_intent::form::registration::Registration, String> {
+    use solidcraft_ui_intent::NodeId;
+    use solidcraft_ui_intent::form::registration::{Input, Mode, Registration, Route};
+    use solidcraft_ui_intent::form::{Accessory, GeometryPick, PickOutcome};
+
+    let id = |path: &str| NodeId::new(path).map_err(|e| format!("{path}: {e}"));
+    let pick = |label: &'static str| GeometryPick {
+        label,
+        prompt: "",
+        help: "",
+        active: false,
+        filled: false,
+        available: true,
+        clearable: false,
+        expanded: None,
+        chain: None,
+        listed: None,
+        colour: None,
+    };
+    let (parts, holes) = (pick("Components"), pick("ui.pattern_follow_input"));
+    let (mut parts_out, mut holes_out, mut kind) = (PickOutcome::default(), PickOutcome::default(), 0);
+    let fields = [
+        Field::choice("pat_type", "Type", &mut kind, &["ui.pattern_type_follow"]),
+        Field::accessory("pick_0", Accessory::GeometryPick(&parts, &mut parts_out)),
+        Field::accessory("pick_1", Accessory::GeometryPick(&holes, &mut holes_out)),
+    ];
+    let named = |parameter| Input { parameter: Some(parameter), route: Route::System { reason: "the Browser and the History rename it" } };
+    let no_body = |parameter| Input { parameter: Some(parameter), route: Route::System { reason: "placing components again makes no body" } };
+    let inputs = [
+        Input { parameter: None, route: Route::Panel(id("tool/pat_type")?) },
+        Input {
+            parameter: None,
+            route: Route::PickGroup {
+                field: id("tool/pick_0")?,
+                role: id("components")?,
+                parameters: &["components", "components[]", "occurrences[][]"],
+            },
+        },
+        Input { parameter: Some("pattern"), route: Route::Pick(id("tool/pick_1")?) },
+        named("name"),
+        no_body("body_name"),
+        no_body("body_names"),
+        no_body("body_names[]"),
+        no_body("participants"),
+        no_body("participants[]"),
+    ];
+    let mode = Mode::bind(id("follow")?, &id("tool")?, &fields, &inputs, None)?;
+    Ok(Registration::Interactive { command: "solid.pattern.follow", boundary: id("tool")?, modes: vec![mode], inventory: None })
 }

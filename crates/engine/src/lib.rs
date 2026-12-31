@@ -1939,6 +1939,10 @@ pub(crate) struct StudyModelBaseline {
     pub(crate) after_doc: Arc<Document>,
 }
 
+/// What every message about a joint that went with a pattern's copy says, for the window to find it in a
+/// reply's `warnings`.
+pub const JOINT_OF_REMOVED_COPY: &str = "is a copy its pattern no longer makes";
+
 pub struct Session {
     /// Active Forms draft. Idle sessions and their UI snapshots only reserve a pointer.
     pub forms_prototype: Option<Box<forms_prototype::Form>>,
@@ -1968,6 +1972,9 @@ pub struct Session {
     /// a drawing step's undo puts them back even when they had no numbers before
     /// ([`solidcraft_doc::bom::renumbered_views`]). Cleared as each outermost command starts.
     pub(crate) numbered_views: Vec<(u64, solidcraft_doc::bom::View)>,
+    /// What to say of the joints on copies a component pattern took away, in the reply of the command
+    /// that made it do so ([`Session::note_joints_of_removed_copies`]), or of the next one when none was running.
+    pub(crate) joints_of_removed_copies: Vec<String>,
     sketch_finish_sequence: u64,
     sketch_finish_pending: bool,
     /// The commands that leave the evaluation of their change to the next command that reads
@@ -3602,6 +3609,7 @@ impl Session {
             view_context: ViewContext::default(),
             sketch_finish_events: Default::default(),
             numbered_views: Vec::new(),
+            joints_of_removed_copies: Vec::new(),
             sketch_finish_sequence: 0,
             sketch_finish_pending: false,
             leaves_evaluation: &[],
@@ -5677,11 +5685,36 @@ impl Session {
                 }
             }
             if doc != *self.doc {
+                self.note_joints_of_removed_copies(&doc);
                 self.set_doc(doc);
                 return true;
             }
         }
         false
+    }
+
+    /// Remove `copies`, which a component pattern no longer makes, and keep their joints for the command's reply.
+    pub(crate) fn remove_pattern_copies(&mut self, copies: &std::collections::BTreeSet<u64>) {
+        let mut doc = (*self.doc).clone();
+        doc.remove_occurrences(copies);
+        self.note_joints_of_removed_copies(&doc);
+        *self.doc_mut() = doc;
+    }
+
+    /// Keep, for the command's reply, the joints that `placed`, the design with its component patterns
+    /// placed again, no longer has: each was on a copy that went away (#39271).
+    pub(crate) fn note_joints_of_removed_copies(&mut self, placed: &Document) {
+        if placed.assembly.joints.len() == self.doc.assembly.joints.len() {
+            return;
+        }
+        let left: std::collections::BTreeSet<u64> = placed.assembly.joints.iter().map(|j| j.id).collect();
+        let still: std::collections::BTreeSet<u64> = placed.occurrences.iter().map(|o| o.id).collect();
+        let doc = self.doc.clone();
+        let gone = |id: &u64| (!still.contains(id)).then(|| doc.occurrences.iter().find(|o| o.id == *id)).flatten();
+        for joint in doc.assembly.joints.iter().filter(|j| !left.contains(&j.id)) {
+            let part = joint.a.occurrences().chain(joint.b.occurrences()).find_map(|id| gone(&id)).map_or("a copy", |o| o.name.as_str());
+            self.joints_of_removed_copies.push(format!("joint {} was removed: {part}, which it was on, {JOINT_OF_REMOVED_COPY}", joint.name));
+        }
     }
 
     /// Re-evaluate the model after occurrences moved (by expressed moves or a joint solve),
@@ -7600,6 +7633,8 @@ impl Session {
         if outermost && live.is_none() {
             self.watch_kept_bodies(false);
         }
+        // Those an evaluation put off until this command took away are told with its reply.
+        let told_before = self.joints_of_removed_copies.len();
         let world_picks = frames::take_host_world_picks() || outermost;
         let mut mapped = if world_picks { frames::prepare_world_picks(self, spec.id, params)? } else { None };
         let _copy_context = world_picks.then(|| frames::copy_context(spec.id, mapped.as_mut()));
@@ -7972,6 +8007,9 @@ impl Session {
                 if let Some(before) = joints_before {
                     cmd::add_failing_joints(&mut v, self, &before);
                 }
+                if outermost {
+                    cmd::piece_names::warn(&mut v, std::mem::take(&mut self.joints_of_removed_copies));
+                }
                 if outermost && live.is_none() && self.replacements == replacements {
                     let ignored = self.watch_kept_bodies(matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint"));
                     if !ignored.is_empty() {
@@ -7981,6 +8019,7 @@ impl Session {
                 Ok(v)
             }
             Err(e) => {
+                self.joints_of_removed_copies.truncate(told_before);
                 if let Some(form) = form_before {
                     self.forms_prototype = form;
                     self.active_component = active_before.0;
@@ -8525,6 +8564,7 @@ impl Session {
             view_context: self.view_context.clone(),
             sketch_finish_events: Default::default(),
             numbered_views: Vec::new(),
+            joints_of_removed_copies: Vec::new(),
             sketch_finish_sequence: self.sketch_finish_sequence,
             sketch_finish_pending: self.sketch_finish_pending,
             leaves_evaluation: &[],
@@ -8845,6 +8885,7 @@ impl Session {
             view_context: ViewContext::default(),
             sketch_finish_events: Default::default(),
             numbered_views: Vec::new(),
+            joints_of_removed_copies: Vec::new(),
             sketch_finish_sequence: 0,
             sketch_finish_pending: false,
             leaves_evaluation: &[],

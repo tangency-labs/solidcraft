@@ -72,6 +72,7 @@ pub const MODIFIERS: &[ToolModifiers] = &[
     ToolModifiers { tool: "scan.align", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "solid.remove", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     // Pattern parameters are dialog-only - no viewport modifier chords.
+    ToolModifiers { tool: "solid.pattern.follow", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "solid.pattern.path", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "solid.pattern.rectangular", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "solid.pattern.circular", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
@@ -622,6 +623,9 @@ crate::dialog_descriptor::dialog_descriptors! {
             ScanAlign(Box<crate::dialogs_scan_align::ScanAlignForm>),
             /// Remove bodies from here on in the timeline.
             Remove,
+            /// Place components in every hole of the pattern that made the hole they sit in (#39271). It has no
+            /// count or spacing: those are that pattern's.
+            FollowPattern,
             /// Pattern bodies along a path of sketch curves. Orientation and Flip are kept in
             /// `extra` (`orientation`, `flip`), as the command takes them.
             PathPattern {
@@ -2036,6 +2040,7 @@ impl Dialog {
                 },
                 path_pattern_inputs(),
             ),
+            "solid.pattern.follow" => Dialog::new(Kind::FollowPattern, follow_pattern_inputs()),
             "mesh.convert" => Dialog::new(
                 Kind::MeshConvert { tolerance: crate::length_input::model(&s.doc, 0.05), method: 0, repair: false, replace_source: true },
                 vec![SelInput::new("Mesh body", BODIES, false)],
@@ -2983,6 +2988,7 @@ impl Dialog {
                 | Kind::Align { .. }
                 | Kind::ScanAlign(_)
                 | Kind::Remove
+                | Kind::FollowPattern
                 | Kind::PathPattern { .. }
                 | Kind::Pipe { .. }
                 | Kind::Stock { .. }
@@ -3619,10 +3625,14 @@ impl Dialog {
             let sel = Sel::Feature { id: *sketch };
             return offset_base_sketch(s, &sel).map(|_| sel);
         }
-        // Features are also picked on the canvas: a face stands for the feature that made it.
+        // Features are also picked on the canvas: a face stands for the feature that made it, and the wall of a
+        // patterned hole for its pattern where components are to follow one.
         if inp.accept == selection::FEATURES {
+            let follows = matches!(self.kind, Kind::FollowPattern);
             return match h {
-                Hit::Face { body, index, point } => feature_of_face(s, body, *index, *point).map(|id| Sel::Feature { id }),
+                Hit::Face { body, index, point } => feature_of_face(s, body, *index, *point)
+                    .map(|id| if follows { crate::pattern_components::pattern_to_follow(&s.doc, id) } else { id })
+                    .map(|id| Sel::Feature { id }),
                 _ => None,
             };
         }
@@ -6036,6 +6046,7 @@ fn title(k: &Kind) -> &'static str {
         Kind::Remove => "REMOVE",
         Kind::ChatContext => "PICK CONTEXT",
         Kind::PluginPick { .. } => "PLUGIN",
+        Kind::FollowPattern => "ui.heading_follow_pattern",
         Kind::PathPattern { .. } => "PATTERN ON PATH",
         Kind::Split { .. } => "SPLIT BODY",
         Kind::Thread { .. } => "THREAD",
@@ -6289,7 +6300,7 @@ const SKETCH_NOT_OBJECT: &str =
     "Pick bodies or features: a sketch is neither. Repeat its curves with the sketch's own Pattern or Mirror, or extrude it first.";
 
 fn is_pattern(k: &Kind) -> bool {
-    matches!(k, Kind::PatternRect { .. } | Kind::PatternCirc { .. } | Kind::PathPattern { .. } | Kind::Mirror)
+    matches!(k, Kind::PatternRect { .. } | Kind::PatternCirc { .. } | Kind::PathPattern { .. } | Kind::FollowPattern | Kind::Mirror)
 }
 
 /// The Object Type row of a pattern: bodies (picked in the view), features (picked in the
@@ -6388,13 +6399,23 @@ fn placement_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody, app: &Solv
         Kind::PatternRect { .. } => Some(0),
         Kind::PatternCirc { .. } => Some(1),
         Kind::PathPattern { .. } => Some(2),
+        Kind::FollowPattern => Some(FOLLOW_PATTERN_TYPE),
         _ => None,
     };
     if let Some(cur) = current {
         let mut ty = cur;
-        tool_body::render(host, [crate::tool_form::Field::choice("pat_type", "Type", &mut ty, &["Rectangular", "Circular", "Path"])]);
+        // Components can take their places from the pattern of their holes (#39271).
+        let types = ["Rectangular", "Circular", "Path", "ui.pattern_type_follow"];
+        let components = cur == FOLLOW_PATTERN_TYPE || d.pattern_uses_components() || edits_components(d, session);
+        let offered = if components { &types[..] } else { &types[..FOLLOW_PATTERN_TYPE] };
+        tool_body::render(host, [crate::tool_form::Field::choice("pat_type", "Type", &mut ty, offered)]);
         if ty != cur {
             switch_pattern_type(d, session, cur, ty);
+        }
+        // Only components follow a pattern, so there is no kind of object to choose.
+        if ty == FOLLOW_PATTERN_TYPE {
+            host.show([crate::tool_form::Field::hint("pattern_follow_note", tr!("ui.pattern_follow_note"))]);
+            return;
         }
         object_type_row(d, host, session);
         return;
@@ -6436,6 +6457,15 @@ pub(crate) fn hole_sketches_note(s: &Session, d: &Dialog) -> Option<String> {
     Some(tr!("hole.points_from_sketches", count = &sketches.len().to_string(), sketches = &names.join(", ")))
 }
 
+/// Where "Follow Pattern" stands in the pattern window's Type row.
+const FOLLOW_PATTERN_TYPE: usize = 3;
+
+fn follow_pattern_inputs() -> Vec<SelInput> {
+    let mut pattern = SelInput::new("ui.pattern_follow_input", selection::FEATURES, false);
+    pattern.tip = Some("ui.pattern_follow_input_tip");
+    vec![SelInput::new("Components", selection::OCCURRENCES, true), pattern]
+}
+
 fn path_pattern_inputs() -> Vec<SelInput> {
     vec![SelInput::new("Objects", BODIES, true), SelInput::new("Path", CURVES | EDGES, true).chains()]
 }
@@ -6463,6 +6493,7 @@ fn switch_pattern_type(d: &mut Dialog, session: &Session, cur: usize, ty: usize)
             vec![SelInput::new("Objects", BODIES, true), SelInput::direction("Direction"), SelInput::direction("Direction 2")],
         ),
         1 => (Kind::PatternCirc { count: "6".into(), angle: "360 deg".into() }, vec![SelInput::new("Objects", BODIES, true), SelInput::axis("Axis")]),
+        FOLLOW_PATTERN_TYPE => (Kind::FollowPattern, follow_pattern_inputs()),
         _ => (
             Kind::PathPattern {
                 count: "4".into(),
@@ -6475,8 +6506,13 @@ fn switch_pattern_type(d: &mut Dialog, session: &Session, cur: usize, ty: usize)
         ),
     };
     let mut next = d.pattern_drafts.remove(&ty).unwrap_or_else(|| PatternDraft { kind, inputs, extra: Map::new() });
+    let edits_components = edits_components(d, session);
     if let (Some(slot), Some(objects)) = (next.inputs.first_mut(), objects) {
         *slot = objects;
+        // The Components field of an edited pattern takes what it does when the step is opened ([`for_feature`]).
+        if edits_components {
+            slot.accept = if ty == FOLLOW_PATTERN_TYPE { selection::OCCURRENCES } else { BODIES };
+        }
     }
     // The Quantity typed, and the pitch a rectangular and a path pattern share, stay as typed
     // when the pattern type changes (owner, 2026-12-17). A path pattern's `spacing` is its pitch
@@ -10528,6 +10564,7 @@ fn rememberable(kind: &Kind) -> bool {
             | Kind::Thread { .. }
             | Kind::BoundaryFill { .. }
             | Kind::Align { .. }
+            | Kind::FollowPattern
             | Kind::PathPattern { .. }
             | Kind::Section { .. }
             | Kind::Move { .. }
@@ -10877,6 +10914,7 @@ pub(crate) fn finish_on_empty_tap(app: &mut SolveApp) -> bool {
                 | Kind::TransformFace { .. }
                 | Kind::PatternRect { .. }
                 | Kind::PatternCirc { .. }
+                | Kind::FollowPattern
                 | Kind::PathPattern { .. }
                 | Kind::SketchModify(
                     Mod::Move { .. } | Mod::Transform { .. } | Mod::Scale { .. } | Mod::PatternRect { .. } | Mod::PatternCirc { .. }
@@ -14398,6 +14436,13 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             let mut p = json!({});
             put_bodies_and_features(&mut p, sels(d, 0), "bodies", "body_features", None);
             ("solid.remove", p)
+        }
+        Kind::FollowPattern => {
+            need(0, "components")?;
+            let Some(Sel::Feature { id }) = sels(d, 1).first() else { return Err(tr!("ui.pattern_follow_input_tip").into()) };
+            let mut p = json!({"pattern": crate::pattern_components::pattern_to_follow(&s.doc, *id)});
+            pattern_objects(s, sels(d, 0), edited_components_pattern(d, s), &mut p);
+            ("solid.pattern.follow", p)
         }
         Kind::PathPattern { count, spacing, start, start_fraction, fraction } => {
             need(0, "objects")?;
@@ -18606,6 +18651,14 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     }
                     d
                 }
+                PatternKind::Follow { pattern, .. } => {
+                    let mut d = start("solid.pattern.follow")?;
+                    if let Some(inp) = d.inputs.get_mut(1) {
+                        // Deleted, it leaves the pick empty for another.
+                        inp.items = s.doc.feature(pattern.0).map(|f| Sel::Feature { id: f.id }).into_iter().collect();
+                    }
+                    d
+                }
                 PatternKind::Path {
                     path_sketch,
                     path,
@@ -18687,8 +18740,11 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     inp.label = objects_label(inp.accept);
                     inp.items = ids.iter().map(|id| Sel::Feature { id: *id }).collect();
                 } else if !component_sels.is_empty() {
-                    // Same accept as Align of components: bodies/occurrences resolve to placements.
-                    inp.accept = BODIES;
+                    // Same accept as Align of components: bodies/occurrences resolve to placements. Follow
+                    // Pattern takes components only, as in a new one.
+                    if !matches!(pattern, PatternKind::Follow { .. }) {
+                        inp.accept = BODIES;
+                    }
                     inp.label = "Components";
                     inp.items = component_sels;
                 } else {

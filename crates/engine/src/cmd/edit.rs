@@ -3954,7 +3954,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         super::piece_names::touching_chosen(s.doc_mut(), &f);
     }
     if !old_pattern_occurrences.is_empty() && !s.doc.is_component_pattern(id) {
-        s.doc_mut().remove_occurrences(&old_pattern_occurrences.into_iter().collect());
+        s.remove_pattern_copies(&old_pattern_occurrences.into_iter().collect());
         if let Some(FeatureKind::Pattern { occurrences, seeds, .. }) = s.doc_mut().feature_mut(id).map(|f| &mut f.kind) {
             occurrences.clear();
             seeds.clear();
@@ -7667,7 +7667,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             }
             _ => occurrences.clone(),
         };
-        trial.doc_mut().remove_occurrences(&removed.into_iter().collect());
+        trial.remove_pattern_copies(&removed.into_iter().collect());
     }
     // A box or wedge moved or pasted into a turned component keeps its turn through an edit of its
     // size: the edit rebuilds it square to the component, which would swing it (and its holes) back.
@@ -8224,6 +8224,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     s.pending_move_records = trial.pending_move_records;
     s.pending_joint_bases = trial.pending_joint_bases;
     s.last_capture_state = trial.last_capture_state;
+    s.joints_of_removed_copies.append(&mut trial.joints_of_removed_copies);
     s.doc = trial.doc;
     let table = drop_columns_of_lost_inputs(s, &old);
     if !shown_by_join.is_empty() {

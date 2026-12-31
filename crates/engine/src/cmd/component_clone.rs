@@ -1713,6 +1713,14 @@ fn build_to(
             pending_anchor_rebinds.push((f.id, feat_index));
         }
         transfer_into_copy(&mut f.kind, &components, &occurrences)?;
+        if let FeatureKind::Pattern { pattern: solidcraft_doc::PatternKind::Follow { placement, .. }, .. } = &mut f.kind
+            && let FeatureKind::Pattern { pattern: solidcraft_doc::PatternKind::Follow { placement: old_placement, .. }, .. } = &old.kind
+            // One that does not lead through the copied component is of holes that stay where they are.
+            && (component == 0 || old_placement.iter().any(|id| source.occurrences.iter().any(|o| o.id == *id && o.component == component)))
+            && !old_placement.is_empty()
+        {
+            *placement = cloned_path(source, old_placement, component, &clone_path, &occurrences)?;
+        }
         picked_placements_into_copy(&mut f.kind, &old.kind, &bodies, |path| cloned_path(source, path, component, &clone_path, &occurrences).ok());
         if let FeatureKind::Emboss { face: Some(face), .. } = &mut f.kind
             && !face.path.is_empty()
@@ -2837,7 +2845,7 @@ fn transfer_into_copy(kind: &mut FeatureKind, components: &BTreeMap<u64, u64>, o
             *transform = solidcraft_doc::IDENTITY;
         }
     }
-    if let FeatureKind::Pattern { components: patterned, occurrences: copies, seeds, .. } = kind {
+    if let FeatureKind::Pattern { components: patterned, occurrences: copies, seeds, pattern, .. } = kind {
         for id in patterned.iter_mut() {
             *id = *components.get(id).ok_or_else(|| bad(CMD, "patterned component is outside the copied graph"))?;
         }
@@ -2847,6 +2855,14 @@ fn transfer_into_copy(kind: &mut FeatureKind, components: &BTreeMap<u64, u64>, o
         *copies = copies.iter().map(|id| occurrences.get(id).copied()).collect::<Option<_>>().unwrap_or_default();
         for seed in seeds.iter_mut() {
             *seed = *occurrences.get(seed).ok_or_else(|| bad(CMD, "a patterned placement is outside the copied graph"))?;
+        }
+        if let solidcraft_doc::PatternKind::Follow { placement, holes, stood, .. } = pattern {
+            holes.clear();
+            *stood = None;
+            // The holes come along with the placement they are in, or stay where they are.
+            for id in placement.iter_mut() {
+                *id = occurrences.get(id).copied().unwrap_or(*id);
+            }
         }
     }
     Ok(())
@@ -2881,10 +2897,16 @@ fn picked_placements_into_copy(
     let (FeatureKind::Pattern { pattern: old, .. }, FeatureKind::Pattern { pattern, .. }) = (old, kind) else { return };
     let (solidcraft_doc::PatternKind::Rectangular { skip_members: originals, .. }
     | solidcraft_doc::PatternKind::Circular { skip_members: originals, .. }
-    | solidcraft_doc::PatternKind::Path { skip_members: originals, .. }) = old;
+    | solidcraft_doc::PatternKind::Path { skip_members: originals, .. }) = old
+    else {
+        return;
+    };
     let (solidcraft_doc::PatternKind::Rectangular { skip_members, .. }
     | solidcraft_doc::PatternKind::Circular { skip_members, .. }
-    | solidcraft_doc::PatternKind::Path { skip_members, .. }) = pattern;
+    | solidcraft_doc::PatternKind::Path { skip_members, .. }) = pattern
+    else {
+        return;
+    };
     for (member, original) in skip_members.iter_mut().zip(originals) {
         // The body by its old name: a copied one may have taken the new name of one that is gone.
         if let solidcraft_doc::PatternMemberKey::Stable(solidcraft_doc::PatternMemberIdentity::Body { body, .. }) = &original.2

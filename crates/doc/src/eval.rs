@@ -5861,13 +5861,15 @@ fn param_names(f: &Feature) -> Vec<String> {
 }
 
 /// Hash a feature definition, its referenced values and the timeline prefix it evaluates against.
-/// Whether a Mirror or Pattern of features comes after the feature at `at` in `doc`'s timeline:
-/// such a copier reads the in-place Moves before it (#32379).
+/// Whether a feature of `doc` reads the record of an in-place Move at `at` in the timeline: a Mirror or
+/// Pattern of features after it (#32379), or a Pattern of components that follows a pattern of holes, which
+/// reads the Moves of its holes wherever it is in the timeline (#39271).
 pub(crate) fn copier_after(doc: &Document, at: usize) -> bool {
-    doc.features
-        .iter()
-        .skip(at + 1)
-        .any(|g| matches!(&g.kind, FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. } if !features.is_empty()))
+    doc.features.iter().enumerate().any(|(i, g)| match &g.kind {
+        FeatureKind::Pattern { pattern: PatternKind::Follow { .. }, .. } => true,
+        FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. } => i > at && !features.is_empty(),
+        _ => false,
+    })
 }
 
 /// Whether copying `features` copies a Fillet or a Chamfer, also one that a copied Pattern or
@@ -5917,7 +5919,13 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     prev.hash(&mut h);
     rolled_back.hash(&mut h);
     vals.get(DESIGN_LEN).map(|v| v.v.to_bits()).hash(&mut h);
-    let cached = hash_feature_json(f, steps, &mut h);
+    // Where the components of a pattern that follows another stood in their hole is not read by a feature, so
+    // moving a part builds none again for it.
+    let light = pattern_follow::fingerprinted(doc, f);
+    if let Some((_, Some(places))) = &light {
+        ("grounded in a hole", places).hash(&mut h);
+    }
+    let cached = hash_feature_json(light.as_ref().map_or(f, |(light, _)| light), steps, &mut h);
     // Rebuild older corner trims that could miss a rail, leave disconnected
     // pieces or save the stock without its own face identities.
     if matches!(&f.kind, FeatureKind::FrameTrim { to, .. } if to.len() > 1) {
@@ -5938,6 +5946,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     // A modelled thread only listed, for a view that draws it as a symbol, is another result.
     if doc.threads_as_symbols && matches!(f.kind, FeatureKind::Thread { modeled: true, .. } | FeatureKind::Hole { modeled: true, .. }) {
         "threads-as-symbols".hash(&mut h);
+    }
+    // Why the pattern components follow gives them no places: suppressed or deleted, it is gone from the chain
+    // either way, and the message differs.
+    if let Some(why) = doc.followed_pattern_problem(f) {
+        ("followed pattern", why).hash(&mut h);
     }
     // An import read, and a Repair evaluated, with the tolerance heal off are other results.
     if steps.heal_off && matches!(f.kind, FeatureKind::Import { .. } | FeatureKind::Repair { .. }) {
@@ -9865,7 +9878,7 @@ fn fixed_pattern(pattern: &crate::PatternKind) -> bool {
     match pattern {
         crate::PatternKind::Rectangular { reference1, reference2, .. } => reference1.is_none() && reference2.is_none(),
         crate::PatternKind::Circular { axis_ref, axis_feature, .. } => axis_ref.is_none() && axis_feature.is_none(),
-        crate::PatternKind::Path { .. } => false,
+        crate::PatternKind::Path { .. } | crate::PatternKind::Follow { .. } => false,
     }
 }
 
@@ -31657,7 +31670,9 @@ fn transform_pattern_copy(kind: &FeatureKind, body: &Body, matrix: Mat) -> Resul
     kernel::transform_matrix(body, matrix).map_err(|e| match (e, kind) {
         (kernel::KernelError::CoordinateCeiling, FeatureKind::Pattern { pattern, .. }) => {
             let message = match pattern {
-                crate::PatternKind::Rectangular { .. } | crate::PatternKind::Path { .. } => PATTERN_SPACING_COORDINATE_RANGE,
+                crate::PatternKind::Rectangular { .. } | crate::PatternKind::Path { .. } | crate::PatternKind::Follow { .. } => {
+                    PATTERN_SPACING_COORDINATE_RANGE
+                }
                 crate::PatternKind::Circular { .. } => PATTERN_CIRCULAR_COORDINATE_RANGE,
             };
             DocError::Invalid(message.into())
@@ -32736,12 +32751,16 @@ impl PatternKind {
     pub fn skips(&self) -> &[PatternAddress] {
         match self {
             Self::Rectangular { skip, .. } | Self::Circular { skip, .. } | Self::Path { skip, .. } => skip,
+            Self::Follow { .. } => &[],
         }
     }
 
-    pub fn skips_mut(&mut self) -> &mut Vec<PatternAddress> {
+    /// The copies left out, to change; `None` for a pattern that takes its places from another, which
+    /// leaves them out.
+    pub fn skips_mut(&mut self) -> Option<&mut Vec<PatternAddress>> {
         match self {
-            Self::Rectangular { skip, .. } | Self::Circular { skip, .. } | Self::Path { skip, .. } => skip,
+            Self::Rectangular { skip, .. } | Self::Circular { skip, .. } | Self::Path { skip, .. } => Some(skip),
+            Self::Follow { .. } => None,
         }
     }
 }
@@ -33379,6 +33398,12 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
         if inactive {
             continue;
         }
+        // Components that follow a pattern (#39271) take their places from it: with none to take, the
+        // copies wait, not shown, as those of a suppressed pattern do.
+        if doc.feature(feature_id).is_some_and(|f| doc.followed_pattern_problem(f).is_some()) {
+            kept.insert(feature_id);
+            continue;
+        }
         // What it copies is not known while a pattern it copies fails: placing it from nothing
         // would remove its copies.
         if matches!(&kind, ComponentPatternPlan::Chained { features } if features.iter().any(|f| kept.contains(&f.0))) {
@@ -33394,14 +33419,25 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
         };
         let path_names = pattern_path_names(doc.feature(feature_id), &pattern);
         let sources = PatternSources { seed, path_names, ..Default::default() };
-        let mats = match source_pattern_transforms(doc, &vals, st, feature_component, &pattern, sources) {
-            Ok(mats) => mats,
+        let worked_out = match &pattern {
+            crate::PatternKind::Follow { .. } => {
+                let parts = pattern_follow::Parts::of(doc.feature(feature_id));
+                pattern_follow::follow(doc, &vals, st, feature_component, &pattern, parts)
+                    .map(|follow| (follow.mats, Some((follow.kind, follow.moved))))
+            }
+            _ => source_pattern_transforms(doc, &vals, st, feature_component, &pattern, sources).map(|mats| (mats, None)),
+        };
+        let (mats, follow) = match worked_out {
+            Ok(worked_out) => worked_out,
             Err(e) => {
                 kept.insert(feature_id);
                 failed.push((FeatureId(feature_id), e));
                 continue;
             }
         };
+        // The holes the copies of a component sit in, those it has and those it gets.
+        let holes_before: &[PatternAddress] = if let crate::PatternKind::Follow { holes, .. } = &pattern { holes } else { &[] };
+        let holes_now: &[PatternAddress] = if let Some((crate::PatternKind::Follow { holes, .. }, _)) = &follow { holes } else { &[] };
         let previous = match &doc.feature(feature_id).map(|f| &f.kind) {
             Some(FeatureKind::Pattern { occurrences, .. }) => occurrences.clone(),
             _ => Vec::new(),
@@ -33412,8 +33448,21 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
             }
             // The copies are stored in blocks of one length for each component, so the other
             // components are placed only while their number of copies stays.
-            if !lost.contains(&false) || mats.len().saturating_mul(lost.len()) != previous.len() {
+            if !lost.contains(&false) || mats.len().saturating_mul(lost.len()) != previous.len() || holes_before != holes_now {
                 continue;
+            }
+        }
+        // The copies of holes that are gone go first: at the design's most placements, the new ones need their
+        // room.
+        if let ComponentPatternPlan::Direct { components, .. } = &kind
+            && !holes_before.is_empty()
+            && holes_before.len().saturating_mul(components.len()) == previous.len()
+        {
+            let stays: std::collections::BTreeSet<&PatternAddress> = holes_now.iter().collect();
+            let gone = previous.iter().zip(holes_before.iter().cycle()).filter(|(_, hole)| !stays.contains(hole));
+            let gone: std::collections::BTreeSet<u64> = gone.map(|(copy, _)| *copy).collect();
+            if !gone.is_empty() {
+                doc.remove_occurrences(&gone);
             }
         }
         // New copies are placed through one batch, gathered at the first: placing each with
@@ -33447,10 +33496,26 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
                 // old ones are still there: past the design's most, the last add is refused for
                 // certain, so it is refused before any is placed.
                 let placements = components.len().saturating_mul(mats.len());
-                if doc.occurrences.len().saturating_add(placements.saturating_sub(previous.len())) > crate::assembly::MAX_OCCURRENCES {
+                let there = previous.iter().filter(|id| at.contains_key(id)).count();
+                if doc.occurrences.len().saturating_add(placements.saturating_sub(there)) > crate::assembly::MAX_OCCURRENCES {
                     return Err(DocError::Invalid("too many occurrences".into()));
                 }
                 made.reserve(placements);
+                // The components move with the hole they sit in.
+                if let Some((_, Some((moved, along)))) = &follow {
+                    // A copy is placed by its own pattern.
+                    for &id in along.iter().filter(|id| !owners.contains_key(id)) {
+                        let Some(o) = doc.occurrences.iter().position(|o| o.id == id) else { continue };
+                        let Some(parent) = doc.occurrences.get(o).map(|o| o.parent) else { continue };
+                        let moved = pattern_mats_in_parent(doc, feature_component, parent, std::slice::from_ref(moved))?.first().copied();
+                        if let Some((moved, o)) = moved.zip(doc.occurrences.get_mut(o)) {
+                            let was = o.transform;
+                            o.transform = crate::mat_mul(&moved, &was);
+                            o.adjust_base_for_direct_move(&was, &o.transform.clone());
+                        }
+                    }
+                }
+                let waiting = matches!(&follow, Some((crate::PatternKind::Follow { waiting: true, .. }, _)));
                 // Occurrences are stored per component, then per matrix. Shrink/grow each
                 // component's block on its own so survivors keep their ids when the count changes.
                 let listed = components.len();
@@ -33481,16 +33546,22 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
                     // as the source.
                     let seed = src.id;
                     let src = doc.occurrences.iter().find(|o| o.id == seed).cloned().unwrap_or(src);
-                    if seen_full.insert(seed) {
+                    // One that waits for its hole is not shown, so nothing copies it there.
+                    if seen_full.insert(seed) && !waiting {
                         full.push(seed);
                     }
-                    let mut old = block.iter().copied();
+                    // A copy in a hole of a followed pattern stays that hole's, whichever others come or go.
+                    let by_hole = follow.is_some() && holes_before.len() == block.len();
+                    let mut at_hole: BTreeMap<&PatternAddress, u64> =
+                        if by_hole { holes_before.iter().zip(block.iter().copied()).collect() } else { Default::default() };
+                    let mut old = if by_hole { [].iter() } else { block.iter() }.copied();
                     // The copies are made in the pattern's component; the seed may sit in a
                     // subassembly placed and turned inside it, as a chained pattern's may.
                     let mats_in_parent = pattern_mats_in_parent(doc, feature_component, src.parent, &mats)?;
-                    for m in mats_in_parent.iter() {
+                    for (k, m) in mats_in_parent.iter().enumerate() {
                         let transform = crate::mat_mul(m, &src.transform);
-                        let id = match old.next() {
+                        let kept = if by_hole { holes_now.get(k).and_then(|hole| at_hole.remove(hole)) } else { old.next() };
+                        let id = match kept {
                             Some(id) if at.get(&id).and_then(|i| doc.occurrences.get(*i)).is_some_and(|o| o.component == component) => {
                                 if let Some(o) = at.get(&id).and_then(|i| doc.occurrences.get_mut(*i)) {
                                     o.parent = src.parent;
@@ -33511,6 +33582,7 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
                         }
                     }
                     leftover.extend(old);
+                    leftover.extend(at_hole.into_values());
                 }
                 // A copy in no component's block is not kept either.
                 leftover.extend(previous.get(listed.saturating_mul(old_per)..).unwrap_or(&[]).iter().copied());
@@ -33576,8 +33648,11 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
         if !leftover.is_empty() {
             doc.remove_occurrences(&leftover);
         }
-        if let Some(FeatureKind::Pattern { occurrences, components, .. }) = doc.feature_mut(feature_id).map(|f| &mut f.kind) {
+        if let Some(FeatureKind::Pattern { occurrences, components, pattern, .. }) = doc.feature_mut(feature_id).map(|f| &mut f.kind) {
             *occurrences = made;
+            if let Some((follow, _)) = follow {
+                *pattern = follow;
+            }
             if let Some(placed) = still_placed {
                 *components = placed;
             }
@@ -34053,6 +34128,10 @@ fn source_pattern_transforms(
             for i in 1..n {
                 out.push(rotation(origin, axis, step * alignment.multiplier(i, *reversed)));
             }
+        }
+        crate::PatternKind::Follow { .. } => {
+            let parts = pattern_follow::Parts::of(copier.and_then(|at| doc.features.get(at)));
+            return Ok(pattern_follow::follow(doc, vals, st, component, p, parts)?.mats);
         }
     }
     Ok(out)
@@ -35254,6 +35333,8 @@ pub(crate) fn skipped_members(pattern: &crate::PatternKind) -> &[crate::PatternM
         PatternKind::Rectangular { skip_members, .. } | PatternKind::Circular { skip_members, .. } | PatternKind::Path { skip_members, .. } => {
             skip_members
         }
+        // The pattern it follows leaves copies out.
+        PatternKind::Follow { .. } => &[],
     }
 }
 
@@ -36178,10 +36259,12 @@ fn looped_copies(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState
         }
     };
     let mut pattern = pattern.clone();
-    pattern.skips_mut().extend(left_out.iter().map(|&k| {
-        let step = pattern_step(FeatureId::DANGLING, k + 1, 1);
-        PatternAddress::Steps(vec![step])
-    }));
+    if let Some(skip) = pattern.skips_mut() {
+        skip.extend(left_out.iter().map(|&k| {
+            let step = pattern_step(FeatureId::DANGLING, k + 1, 1);
+            PatternAddress::Steps(vec![step])
+        }));
+    }
     Ok((mats, Some((pattern, note))))
 }
 
@@ -36870,7 +36953,10 @@ use copy_places::CopyNumbers;
 pub use copy_places::copy_places_to_keep;
 #[path = "eval_pattern_faces.rs"]
 mod pattern_faces;
+#[path = "eval_pattern_follow.rs"]
+mod pattern_follow;
 pub(crate) use pattern_faces::takes_face_of;
+pub use pattern_follow::{can_follow_pattern, follow_pattern};
 #[path = "eval_pattern_guide.rs"]
 mod pattern_guide;
 #[path = "eval_pattern_markers.rs"]
@@ -45688,6 +45774,9 @@ fn eval_feature_kind(
                 if doc.pattern_seeds_lost(f, &doc.pattern_copy_owners()).contains(&true) {
                     append_warning(warning, LOST_PATTERN_SEED.into());
                     return Ok(());
+                }
+                if let Some(why) = doc.followed_pattern_problem(f) {
+                    return Err(DocError::Invalid(why));
                 }
                 let _ = own_copies(doc, vals, st, f)?;
                 return Ok(());

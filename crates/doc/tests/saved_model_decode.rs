@@ -1,9 +1,10 @@
 //! What reading a saved model's states back allocates (`SavedModel::final_state`, as an open
 //! that adopts the model does): each record is decoded where it is, not copied first.
+//! And what evaluating an unchanged design again does: its imports are not copied either.
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use cad_values::Vec2;
+use cad_values::{Vec2, Vec3};
 use serde_json::json;
 use solidcraft_doc::{Document, FeatureKind, Model, ModelState, PlaneRef, SavedModel};
 use solidcraft_sketch::Sketch;
@@ -54,6 +55,31 @@ fn reading_saved_states_does_not_copy_their_records() {
         "an unread field of {PAD} bytes made reading allocate {} more bytes ({plain_bytes} without it)",
         padded_bytes.saturating_sub(plain_bytes)
     );
+}
+
+/// Every feature is asked at every evaluation whether it is a pattern that follows another (#39271). An import
+/// is no such pattern and is not copied to find out, however many names its faces have.
+#[test]
+fn evaluating_again_does_not_copy_an_unchanged_import() {
+    const PAD: usize = 1 << 20;
+    let _one = PROFILER.lock().unwrap_or_else(PoisonError::into_inner);
+    let again = |name: String| {
+        let solid = solidcraft_doc::kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).expect("a box");
+        let step = solidcraft_doc::kernel::step_export(&[&solid], "Part").expect("write the box").into();
+        let mut doc = Document::new("unchanged import");
+        let kind = FeatureKind::Import { file: "part.step".into(), step, components: Vec::new(), skip: Vec::new(), records: None, body_index: None };
+        let id = doc.add_feature(kind, None).expect("add the import");
+        doc.feature_mut(id).expect("the import").face_names = vec![name];
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let _profiler = dhat::Profiler::builder().testing().build();
+        model.evaluate(&doc);
+        let bytes = dhat::HeapStats::get().total_bytes;
+        assert_eq!(model.last_recomputed, 0, "the fingerprint is the same");
+        bytes
+    };
+    let (plain, padded) = (again("face".into()), again("x".repeat(PAD)));
+    assert!(padded < plain + (PAD / 2) as u64, "{PAD} bytes of face names made evaluating again allocate {padded} bytes, not {plain}");
 }
 
 /// Measure: what reading back the states of a 400-line sketch allocates.
