@@ -255,6 +255,16 @@ read any more (on a body sewn together with other faces, for one), the plane say
 (`crates/engine/src/tests/surface_loft_tangent_ends_saved.rs`),
 `plane_tangent_keeps_a_tangent_loft_wall_saved_by_number` (`crates/engine/tests/unit/construct_tests.rs`).
 
+Which way tie numbers count (#38805): builds up to 0.75 chose the axis at every rebuild, the one the
+faces spread furthest along, so a changed dimension could swap `#2` and `#3`. The feature that
+numbered the faces now keeps the direction (`piece_axes` in the file) for each such name in a
+feature's picked faces and edges, planes, construction references, sketch links and Align frames. A
+design saved before has none: it is read from the numbers the faces have as the design opens, so
+nothing moves then, and later changes keep the numbers. A design an earlier build had already
+swapped opens as it was saved. Test:
+`numbered_pieces_keep_their_numbers_when_a_dimension_changes`
+(`crates/engine/tests/unit/naming_history_tests.rs`).
+
 Round edge numbers (#14479): where a fillet or chamfer rounded one of several edges between the
 same two faces (`F2:side:c1|F2:side:l1~2`), 0.30.1 wrote an edge of that round in the older form,
 with the round's edge number at the end (`F2:top|F3:blend:F2:side:c1|F2:side:l1~2`). That form

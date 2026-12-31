@@ -368,9 +368,9 @@ const MAX_FOLDER_FILES: usize = 10_000;
 
 /// Extensions that are never a board's fabrication file, left unread in a folder (a board's
 /// files picked in Downloads sit among all sorts).
-const NOT_FABRICATION: [&str; 31] = [
+const NOT_FABRICATION: [&str; 33] = [
     "7z", "avi", "bmp", "dll", "doc", "docx", "exe", "gif", "gz", "heic", "html", "iso", "jpeg", "jpg", "mkv", "mov", "mp3", "mp4", "msi", "pdf",
-    "png", "ppt", "pptx", "rar", "step", "stl", "stp", "webp", "xls", "xlsx", "zip",
+    "png", "ppt", "pptx", "rar", "step", "stepz", "stl", "stp", "stpz", "webp", "xls", "xlsx", "zip",
 ];
 
 /// Whether a file read from a folder is one [`classify_set`] keeps: the job file, or text that

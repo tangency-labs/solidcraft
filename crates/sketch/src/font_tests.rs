@@ -567,6 +567,78 @@ fn installed_families_are_listed_by_name_once_without_the_built_in_one() {
     assert!(crate::families_in(&[folder.0.join("missing")]).is_empty());
 }
 
+/// The tiny font with these names in place of its own: `(Windows language, name id, name)`.
+fn font_named(names: &[(u16, u16, &str)]) -> Vec<u8> {
+    let (mut table, mut storage) = (Vec::new(), Vec::new());
+    [0, names.len() as u16, 6 + 12 * names.len() as u16].iter().for_each(|v| table.extend(v.to_be_bytes()));
+    for (language, id, name) in names {
+        let text: Vec<u8> = name.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        [3, 1, *language, *id, text.len() as u16, storage.len() as u16].iter().for_each(|v| table.extend(v.to_be_bytes()));
+        storage.extend(text);
+    }
+    table.extend(storage);
+    let mut font = tiny_font();
+    let (at, len) = (font.len() as u32, table.len() as u32);
+    let record = font[12..].as_chunks_mut::<16>().0.iter_mut().find(|record| record.starts_with(b"name")).unwrap();
+    record[8..12].copy_from_slice(&at.to_be_bytes());
+    record[12..].copy_from_slice(&len.to_be_bytes());
+    font.extend(table);
+    font
+}
+
+#[test]
+fn installed_families_know_their_names_in_other_languages() {
+    let (english, china, taiwan, japan, brazil) = (0x409, 0x804, 0x404, 0x411, 0x416);
+    let folder = Folder::new("other-names");
+    let add = |file: &str, names: &[(u16, u16, &str)]| std::fs::write(folder.0.join(file), font_named(names)).unwrap();
+    add("a.ttf", &[(china, 1, "正黑简"), (taiwan, 1, "正黑繁"), (english, 1, "Alpha Hei")]);
+    // The typographic family counts only where there is no plain one, and a name no list can hold is left out.
+    add("b.ttf", &[(english, 1, "Beta"), (taiwan, 16, "明體 W3"), (taiwan, 1, "明體"), (japan, 1, "明/朝"), (brazil, 16, "Letra")]);
+    let families = crate::family_faces_in(std::slice::from_ref(&folder.0));
+    let find = |name: &str| families.iter().find(|family| family.name == name).unwrap();
+    let (alpha, beta, tiny) = (find("Alpha Hei"), find("Beta"), find("Tiny Block"));
+    for (family, language, shown) in [
+        (alpha, "zh", "正黑简"),
+        (alpha, "zh-TW", "正黑繁"),
+        (alpha, "en", "Alpha Hei"),
+        (alpha, "ja", "Alpha Hei"),
+        (alpha, "", "Alpha Hei"),
+        (beta, "zh-TW", "明體"),
+        // The other region's name reads better to someone using Chinese than the English one.
+        (beta, "zh", "明體"),
+        (beta, "ja", "Beta"),
+        (beta, "pt-PT", "Letra"),
+        (tiny, "zh", "Tiny Block"),
+    ] {
+        assert_eq!(family.name_in(language), shown, "{} in {language}", family.name);
+    }
+    // Any of its names finds a family, whatever the case, and so does a part of one.
+    for query in ["正黑", "简", "alpha", "HEI", ""] {
+        assert!(alpha.is_called(query), "{query}");
+    }
+    assert!(!alpha.is_called("明體") && !tiny.is_called("正黑"));
+    // A real font: BIZ UDPGothic has a Japanese name too.
+    let real = crate::family_faces_in(&[web_fonts().join("BIZUDPGothic-Regular.ttf")]);
+    assert_eq!((real[0].name.as_str(), real[0].name_in("ja")), ("BIZ UDPGothic", "BIZ UDPゴシック"));
+}
+
+#[test]
+fn a_family_keeps_the_names_that_repeat_or_sit_beside_its_own() {
+    let (english, china, japan) = (0x409, 0x804, 0x411);
+    let folder = Folder::new("beside-its-own");
+    // Chinese calls the family by the name designs keep, Japanese gives only blanks, and English has
+    // a second name, for the typographic family.
+    let names = [(english, 1, "Gamma"), (english, 16, "Gamut W3"), (china, 1, "Gamma"), (china, 16, "Gamma 粗"), (japan, 1, "  ")];
+    std::fs::write(folder.0.join("c.ttf"), font_named(&names)).unwrap();
+    let families = crate::family_faces_in(std::slice::from_ref(&folder.0));
+    let gamma = &families[0];
+    assert_eq!(gamma.name, "Gamma");
+    for language in ["zh", "ja", "en", "de"] {
+        assert_eq!(gamma.name_in(language), "Gamma", "{language}");
+    }
+    assert!(gamma.is_called("gamut") && gamma.is_called("粗") && !gamma.is_called("delta"));
+}
+
 #[test]
 fn installed_family_faces_prefers_regular_upright_over_bold_and_italic() {
     let folder = Folder::new("family-face-rank");
@@ -851,11 +923,11 @@ fn saved_text_and_complex_fallback_report_only_unresolved_missing_glyphs() {
     let (_, custom_missing) = sk.text_source_geometry_with_missing(&make_src("HxO\u{2161}x", Some(&custom_font), false)).unwrap();
     assert_eq!(custom_missing, ['x', '\u{2161}']);
 
-    // Bold saved text falling back to the requested font's regular face has used_builtin == false.
-    let reg_fallback = sk.saved_text_source_geometry_with_missing(&make_src("Hx", Some(&custom_font), true)).unwrap();
-    assert!(!reg_fallback.used_builtin);
-    assert!(reg_fallback.note.is_some());
-    assert_eq!(reg_fallback.missing, ['x']);
+    // Bold saved text in a font without a bold face is set in that font, drawn heavier.
+    let heavier = sk.saved_text_source_geometry_with_missing(&make_src("Hx", Some(&custom_font), true)).unwrap();
+    assert!(!heavier.used_builtin);
+    assert!(heavier.note.is_none());
+    assert_eq!(heavier.missing, ['x']);
 
     // Unknown saved font falling back to built-in Liberation Sans has used_builtin == true.
     let builtin_fallback = sk.saved_text_source_geometry_with_missing(&make_src("A\u{2161}H", Some("NoSuchFamily 98765"), false)).unwrap();

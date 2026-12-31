@@ -1,1 +1,0 @@
-offset: Offset Face and Transform Face build moves that were refused on a body whose solids touch at faces, as their boolean now takes such a body a few solids at a time; where two of its faces lie on each other at the picked point and the result depends on which is meant, such a move stays refused (#39345)

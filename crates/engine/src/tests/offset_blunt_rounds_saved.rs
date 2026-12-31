@@ -109,7 +109,7 @@ fn a_prism_with_large_rounds_offset_by_0_69_0_takes_another_height() {
 /// #37821: `shell-beside-opening-0.70.0.sc`, saved by SolidCraft 0.70.0, holds a plate 21.3253
 /// high and 2 x 10.1466 wide that narrows from x = 60 to 2 x 6.0341 wide at x = 63.5278 and runs
 /// on to x = 65.317, shelled 3.7484 with one slanted side open. The flat past the opening can
-/// be built past only at walls under 0.964 or from 1.789 to 2.862; 0.70.0 cut the cavity into the end
+/// be built past only at walls under 2.862; 0.70.0 cut the cavity into the end
 /// wall past it (19 faces).
 ///
 /// The plate's section is `120 x 10.1466 + (10.1466 + 6.0341) 3.5278 + 2 x 6.0341 x 1.7892`,
@@ -208,10 +208,9 @@ fn an_end_of_a_prism_of_bluntly_meeting_arcs_is_offset_both_ways() {
     }
 }
 
-/// `offset-prism-blunt-arcs-0.69.0.sc`, saved by SolidCraft 0.69.0: that prism with its end moved
-/// out 1, which 0.69.0 refused, so the file holds the prism 12 high and the step's error. Opened, it
-/// is shown as saved, the rebuild says the body came out differently and keeps it, and Undo shows
-/// it 13 high.
+/// `offset-prism-blunt-arcs-0.69.0.sc`, saved by SolidCraft 0.69.0: that prism with its end moved out
+/// 1, which 0.69.0 refused, so the file holds the prism 12 high and the step's error. Opened, it is
+/// shown as saved, then 13 high, the note naming the offset, and Undo shows it as saved.
 #[test]
 fn a_blunt_arc_prism_offset_that_0_69_0_refused_builds_after_undo() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-prism-blunt-arcs-0.69.0.sc");
@@ -220,10 +219,10 @@ fn a_blunt_arc_prism_offset_that_0_69_0_refused_builds_after_undo() {
     let (volume, _) = prism(&mut s);
     assert!(rel(volume, BLUNT_AREA * 12.0) < 1e-6, "shown as saved: {volume}");
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("Body1") && said.contains("came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut s, &said, "Body1");
     let (volume, _) = prism(&mut s);
     assert!(rel(volume, BLUNT_AREA * 12.0) < 1e-6, "kept as saved: {volume}");
-    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
     let (volume, faces) = prism(&mut s);
     assert!(rel(volume, BLUNT_AREA * 13.0) < 1e-6 && faces == 5, "rebuilt: {volume} with {faces} faces");
 }
