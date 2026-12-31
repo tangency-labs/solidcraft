@@ -1264,6 +1264,122 @@ fn a_faceted_body_cut_on_its_flat_top_splits() {
     assert_eq!(above.counts().unwrap(), [10, 20, 12]);
 }
 
+/// The faceted body of `a_faceted_body_splits_beside_a_foot_that_turns_by_a_hair`: the slab
+/// [-10, 10]^2 x [-10, 0] with a five-sided tower to z = 5 on it, as a triangle mesh. The slab's
+/// top is flat at z = 0 but for its corner (10, 10), which stands `up` above it.
+fn slab_and_turned_foot(up: f64) -> (Vec<solidcore_record::Vec3>, Vec<[u32; 3]>) {
+    let slab = [[10.0, 10.0], [-10.0, 10.0], [-10.0, -10.0], [10.0, -10.0]];
+    let foot = [
+        [4.0, 0.0],
+        [1.0, 4.99],
+        [-4.0, 3.0],
+        [-4.0, -3.0],
+        [1.0, -5.0],
+    ];
+    let at = |[x, y]: [f64; 2], z: f64| solidcore_record::Vec3::new(x, y, z);
+    // 0-3: the slab's bottom; 4-7: its top; 8-12: the tower's foot; 13-17: its top
+    let mut points: Vec<_> = slab.iter().map(|&c| at(c, -10.0)).collect();
+    points.push(at(slab[0], up));
+    points.extend(slab[1..].iter().chain(&foot).map(|&c| at(c, 0.0)));
+    points.extend(foot.iter().map(|&c| at(c, 5.0)));
+    let mut triangles = vec![[0, 2, 1], [0, 3, 2]];
+    for i in 0..4 {
+        let j = (i + 1) % 4;
+        triangles.extend([[i, j, 4 + j], [i, 4 + j, 4 + i]]);
+    }
+    for i in 0..5 {
+        let j = (i + 1) % 5;
+        triangles.extend([[8 + i, 8 + j, 13 + j], [8 + i, 13 + j, 13 + i]]);
+    }
+    triangles.extend([[13, 14, 15], [13, 15, 16], [13, 16, 17]]);
+    // the slab's top round the tower's foot
+    triangles.extend([
+        [7, 4, 8],
+        [4, 9, 8],
+        [4, 5, 9],
+        [5, 10, 9],
+        [5, 6, 10],
+        [6, 11, 10],
+        [6, 12, 11],
+        [6, 7, 12],
+        [7, 8, 12],
+    ]);
+    (points, triangles)
+}
+
+/// A faceted body split on the plane of its flat top, z = 0, which one corner of the slab leaves
+/// by a hair (tangency-labs/solidcore#3700, the rest). The two facets from that corner to the
+/// tower's foot corner (4, 0) are flat to 1e-7 and one face of the body. Its foot runs from
+/// (10, -10) to (4, 0) and turns there by 0.06 degrees to (1, 4.99), 0.005 short of the straight
+/// line's (1, 5). The face's plane crosses z = 0 in that straight line, which goes on past (4, 0)
+/// beside the foot and ends in nothing on the edge to the raised corner. It was imprinted beside
+/// the foot, and the split was refused: "no radial sector of the edge takes the new edge use".
+///
+/// The part below is the slab, 20 x 20 x 10. The part above is the tower and the wedge under the
+/// three facets at the raised corner. The tower's foot has the area 54.96 (shoelace), so it holds
+/// 274.8; the facets' areas are 60, 29.97 and 50.1, so the wedge holds 140.07 up / 3.
+#[test]
+fn a_faceted_body_splits_beside_a_foot_that_turns_by_a_hair() {
+    rig_fixes();
+    let third = 1.0 / 3.0;
+    // each place's origin and its x, y and z directions
+    let places = [
+        ("upright", [0.0; 3], [X, Y, Z]),
+        (
+            "tilted",
+            [11.0, -7.0, 3.0],
+            [
+                [2.0 * third, third, 2.0 * third],
+                [-2.0 * third, 2.0 * third, third],
+                [-third, -2.0 * third, 2.0 * third],
+            ],
+        ),
+        (
+            "turned",
+            [600.0, -450.0, 0.0],
+            [[0.8, 0.6, 0.0], [-0.6, 0.8, 0.0], Z],
+        ),
+    ];
+    for up in [3e-5, 5e-5, 1e-4, 2e-4] {
+        for (place, origin, axes) in places {
+            let case = format!("{up:e} up, {place}");
+            let (points, triangles) = slab_and_turned_foot(up);
+            let points: Vec<_> = points
+                .iter()
+                .map(|p| {
+                    let [x, y, z] = [0, 1, 2].map(|i| {
+                        origin[i] + p.x * axes[0][i] + p.y * axes[1][i] + p.z * axes[2][i]
+                    });
+                    solidcore_record::Vec3::new(x, y, z)
+                })
+                .collect();
+            let made = crate::mesh_fit::reconstruct_mesh(&points, &triangles, 0.05).unwrap();
+            assert_eq!(made.kind, crate::mesh_fit::ReconstructionKind::Faceted);
+            let (body, _) = Body::from_record(&made.body, true).unwrap();
+            let tool = plane(origin, axes[0], axes[1], [-50.0, 50.0], [-50.0, 50.0]);
+            let (below, above) = split_body(&body, &tool)
+                .unwrap_or_else(|e| panic!("{case}: {e}"))
+                .expect("the plane cuts the tower off the slab");
+            valid("below", &below);
+            valid("above", &above);
+            // (the wedge is 1.7e-6 of the part above, or more)
+            let (got_below, got_above) = (volume(&below), volume(&above));
+            let want_above = 274.8 + 140.07 * up / 3.0;
+            assert!(rel(got_below, 4000.0) < 1e-9, "{case}: {got_below}");
+            assert!(rel(got_above, want_above) < 1e-9, "{case}: {got_above}");
+            // Below: the bottom, four sides, the flat top and the cut's cap; the slab's 8 corners
+            // and the foot's 5; the slab's 12 edges, the foot's 4 on the flat top and the 2 from
+            // the slab's corners to the foot where the flat top meets the raised facets.
+            assert_eq!(below.counts().unwrap(), [7, 18, 13], "{case}");
+            // Above: the cap, the slivers of two sides, the two facets, the tower's five sides and
+            // its top; the foot's and the top's 5 corners each, the raised one, and the slab's 3
+            // the cap reaches; the cap's 8 edges, 4 at the raised corner, the foot's (4, 0) to
+            // (1, 4.99), and the tower's 5 upright and 5 top ones.
+            assert_eq!(above.counts().unwrap(), [11, 23, 14], "{case}");
+        }
+    }
+}
+
 /// tangency-labs/solidcraft#35235: a cylinder exactly tangent to a box's top face cuts the box
 /// all the way through into one closed solid below and two closed wedges above that kiss along
 /// the tangent line (y = 0, z = 7). `split_body` and `split_body_by_sheet` must keep the cut
