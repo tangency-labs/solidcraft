@@ -784,6 +784,16 @@ pub enum SearchRowPaint {
 /// Optional custom row painter for a searchable dropdown (for example, rendering font names in
 /// their own typeface). Invoked only for rows inside or near the scroll viewport.
 pub trait SearchRowPainter {
+    /// Does `query`, in lower case, find `option` by something other than its label (for example,
+    /// a font's name in another language)?
+    fn also_found(&self, _option: &SearchOption<'_>, _query: &str) -> bool {
+        false
+    }
+    /// Is `option` the one in use, where its label can't tell: two options may be shown by one
+    /// name. None: the one whose label is the text the closed control shows.
+    fn is_current(&self, _option: &SearchOption<'_>) -> Option<bool> {
+        None
+    }
     /// Called once per frame while the popup is open, before visible rows paint.
     fn begin(&mut self, _ui: &Ui, _row_size: egui::Vec2) {}
     /// Paint `option` inside `rect` using `ink`.
@@ -904,6 +914,16 @@ struct SearchMenu<'a> {
     painter: Option<&'a mut dyn SearchRowPainter>,
 }
 
+/// Does `query`, in lower case, find `option` in a search list?
+fn search_finds(painter: Option<&dyn SearchRowPainter>, option: &SearchOption<'_>, query: &str) -> bool {
+    option.label.to_lowercase().contains(query) || painter.is_some_and(|painter| painter.also_found(option, query))
+}
+
+/// Is `option` the one in use in a search list whose closed control shows `current`?
+fn is_current_option(painter: Option<&dyn SearchRowPainter>, option: &SearchOption<'_>, current: &str) -> bool {
+    painter.and_then(|painter| painter.is_current(option)).unwrap_or(option.label == current)
+}
+
 fn searchable_dropdown_with(
     ui: &mut Ui,
     id: &str,
@@ -929,7 +949,7 @@ fn searchable_dropdown_with(
     let state = ui.make_persistent_id(egui::IdSalt::new(id)).with("search_keyboard");
     if fit_contents {
         let query = filter.to_lowercase();
-        let layout = (options.iter().filter(|option| option.label.to_lowercase().contains(&query)).count(), pending.is_some());
+        let layout = (options.iter().filter(|option| search_finds(painter.as_deref(), option, &query)).count(), pending.is_some());
         let changed = ui.data_mut(|data| {
             let previous = data.get_temp::<(usize, bool)>(state.with("layout"));
             data.insert_temp(state.with("layout"), layout);
@@ -1014,9 +1034,9 @@ fn searchable_dropdown_with(
             return;
         }
         let query = filter.to_lowercase();
-        let visible: Vec<_> = options.iter().filter(|o| o.label.to_lowercase().contains(&query)).collect();
+        let visible: Vec<_> = options.iter().filter(|option| search_finds(painter.as_deref(), option, &query)).collect();
         let cursor_id = state.with("cursor");
-        let initial = if query.is_empty() { visible.iter().position(|option| option.label == current) } else { None };
+        let initial = if query.is_empty() { visible.iter().position(|option| is_current_option(painter.as_deref(), option, current)) } else { None };
         // Only deliberate arrow navigation is stored. Until then, discovery can add the
         // current value and update its automatic highlight without leaving a stale cursor.
         let mut cursor = initial;
@@ -1079,7 +1099,7 @@ fn searchable_dropdown_with(
                 for index in visible_start..visible_end {
                     let Some(option) = visible.get(index) else { continue };
                     let row_rect = egui::Rect::from_min_size(egui::pos2(origin.x, origin.y + index as f32 * stride), vec2(list_width, item_h));
-                    let selected = cursor.map_or(current == option.label, |cursor| cursor == index);
+                    let selected = cursor.map_or_else(|| is_current_option(Some(&*row_painter), option, current), |cursor| cursor == index);
                     let row_id = ui.make_persistent_id(("search_row", index, option.value));
                     let response = ui.interact(row_rect, row_id, egui::Sense::click());
                     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, true, selected, option.label));

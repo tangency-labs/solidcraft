@@ -2232,7 +2232,8 @@ pub(crate) fn append_warning(warning: &mut Option<String>, note: String) {
 /// Say in `warning` how far `what` ("patch", "surface"), filled over a loop, leaves the heights of
 /// that loop, where the fill's `report` tells it ([`kernel::PatchReport::past`]).
 fn note_past_loop(warning: &mut Option<String>, what: &str, report: &kernel::PatchReport) {
-    let Some(past) = report.past else { return };
+    // A kernel that didn't measure it has nothing to say here.
+    let kernel::PastHeights::Past(past) = report.past else { return };
     // Found to a thousandth of itself: three figures.
     let mm = |v: f64| show_mm(format!("{v:.2e}").parse().unwrap_or(v));
     append_warning(
@@ -3200,7 +3201,7 @@ impl ModelState {
     /// `body` moved by `matrix` into a feature's frame. The evaluator that made this state keeps
     /// the moved body, so an unchanged body under an unchanged placement is moved (and meshed)
     /// once rather than on every evaluation.
-    pub(crate) fn body_in_frame(&self, body: &ModelBody, matrix: &Mat) -> Result<ModelBody> {
+    pub fn body_in_frame(&self, body: &ModelBody, matrix: &Mat) -> Result<ModelBody> {
         if crate::is_identity(matrix) {
             return Ok(body.clone());
         }
@@ -5561,7 +5562,7 @@ pub struct FeatureResult {
 
 impl FeatureResult {
     /// It is the feature's own result, evaluated on the current inputs without failing.
-    fn stands(&self) -> bool {
+    pub(crate) fn stands(&self) -> bool {
         self.error.is_none() && !(self.skipped || self.stale || self.unkept)
     }
 
@@ -7502,9 +7503,11 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         least_face_piece_order,
         guessed_side_names,
         numbered_piece_order,
+        piece_axes,
         name_kept_by,
         section_face_order,
         section_whole_sides,
+        equal_piece_by_place,
         continuous_pipe_seat,
         pattern_names_in_order,
         pattern_names_by_place,
@@ -7557,9 +7560,11 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *least_face_piece_order == b.least_face_piece_order
         && *guessed_side_names == b.guessed_side_names
         && *numbered_piece_order == b.numbered_piece_order
+        && *piece_axes == b.piece_axes
         && *name_kept_by == b.name_kept_by
         && *section_face_order == b.section_face_order
         && *section_whole_sides == b.section_whole_sides
+        && *equal_piece_by_place == b.equal_piece_by_place
         && *continuous_pipe_seat == b.continuous_pipe_seat
         && *pattern_names_in_order == b.pattern_names_in_order
         && *pattern_names_by_place == b.pattern_names_by_place
@@ -12377,6 +12382,9 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
         // A component's envelope bounds what is placed inside it, where it stands in its frame:
         // moving a part inside it builds it again, moving the component does not.
         FeatureKind::BoundingSolid { contents: true, .. } => return contents_digest(doc, f, st, components),
+        // A box around bodies is around where they stand from its component: moving one of their
+        // parts, or its own, builds it again; moving any other does not.
+        FeatureKind::BoundingSolid { placed: true, .. } => return bounded_digest(doc, f, st, components),
         // A combine moves tools placed differently from its target into the target's frame (#3383).
         FeatureKind::Combine { target, tools, tool_features, .. } => {
             frame = st.and_then(|st| st.body(target)).map(|b| body_world(doc, b));
@@ -13325,8 +13333,28 @@ fn hash_placed_bodies(
 /// to that component, and the bodies each holds with their offsets. Never 0.
 fn contents_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, components: &FeatureComponents) -> u64 {
     let Some(st) = st else { return placements_hash(doc, components) | 1 };
+    bodies_digest(crate::envelope::placed_contents(doc, st, f.component))
+}
+
+/// [`placement_digest`] of a box around bodies (`placed`): each body it bounds and where it stands,
+/// seen from the feature's component. Never 0.
+fn bounded_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, components: &FeatureComponents) -> u64 {
+    // A joined mirror's piece counts as the body it is part of now, as the box is made around it.
+    let merged = st.and_then(|st| merged_pieces_resolved(doc, st, f));
+    let f = merged.as_ref().unwrap_or(f);
+    let (Some(st), FeatureKind::BoundingSolid { bodies, body_features, .. }) = (st, &f.kind) else {
+        return placements_hash(doc, components) | 1;
+    };
+    let mut names = bodies.clone();
+    names.extend(body_features.iter().flat_map(|id| st.feature_body_names(id.0)).map(|n| crate::BodyName(n.to_string())));
+    let all = bodies.is_empty() && body_features.is_empty();
+    bodies_digest(crate::envelope::placed_bodies(doc, st, f.component, (!all).then_some(&names)).map(|(placed, _)| placed))
+}
+
+/// The bodies `placed` lists by name, and each one's placement. Never 0.
+fn bodies_digest(placed: Result<Vec<(&ModelBody, Mat)>>) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    match crate::envelope::placed_contents(doc, st, f.component) {
+    match placed {
         Ok(placed) => {
             for (b, m) in placed {
                 b.name.hash(&mut h);
@@ -22492,6 +22520,7 @@ pub(crate) fn blend_edges_on(
     // looked up once for all the lost names.
     let mut replaced: Vec<usize> = Vec::new();
     let mut found_by_name: Option<Vec<Option<usize>>> = None;
+    let picked_alone = matches!(&f.kind, FeatureKind::Fillet { tangent_chain: false, .. } | FeatureKind::Chamfer { tangent_chain: false, .. });
     for &i in idx {
         let p = pick(i);
         let Some(stored) = f.edge_names.get(i).filter(|n| !n.is_empty()) else {
@@ -22526,6 +22555,15 @@ pub(crate) fn blend_edges_on(
             !mb.body.exact_bounds().is_ok_and(|now| now.min.dist(r.min) <= tight && now.max.dist(r.max) <= tight)
         });
         let named = trusted_edge_name(f, i, p);
+        // Without its tangent chain the blend is on the picked piece of a projected rim alone. The
+        // rim's pieces laid out anew are others, and none says which part was picked (#26530).
+        if picked_alone && named.is_some_and(|n| crate::name_lookup::named_by_earlier_side(mb, n)) {
+            if collect_lost {
+                lost.push(i);
+                continue;
+            }
+            return Err(lost_blend_edge(doc, stored.as_str()));
+        }
         // On the body the pick was made on, a pick on an edge named alike but for its faces' tie
         // numbers is that edge: the numbers moved, not the edge (#22230). So is a pick on an edge
         // named by its faces' numbers, past the naming depth limit, that runs the way the picked
@@ -24292,14 +24330,16 @@ pub(crate) fn hole_point_role(id: &str) -> String {
     }
 }
 
-/// Resolve an evaluated sketch by `id`, naming it from `doc` when it lives later in the timeline (#9076).
+/// Resolve an evaluated sketch by `id`, naming it from `doc` when it lives later in the timeline (#9076)
+/// or is suppressed, where moving it earlier would be no help.
 pub(crate) fn require_sketch<'a>(doc: &Document, st: &'a ModelState, id: u64, what: &str) -> Result<&'a SolvedSketch> {
     st.sketch(id).ok_or_else(|| {
-        let target = match doc.feature(id) {
-            Some(f) => format!("`{}`", f.name),
-            None => id.to_string(),
+        let (target, why) = match doc.feature(id) {
+            Some(f) if f.suppressed => (format!("`{}`", f.name), "it is suppressed"),
+            Some(f) => (format!("`{}`", f.name), "it must come earlier in the timeline"),
+            None => (id.to_string(), "it must come earlier in the timeline"),
         };
-        DocError::Unknown(format!("{what} {target} (it must come earlier in the timeline)"))
+        DocError::Unknown(format!("{what} {target} ({why})"))
     })
 }
 
@@ -29367,74 +29407,7 @@ fn feature_tools_with_constructor(
             };
             Ok(vec![roles.tool(body)])
         }
-        FeatureKind::Sweep {
-            sketch,
-            profiles,
-            path_sketch,
-            path,
-            path_body,
-            path_edges,
-            orientation,
-            twist,
-            scale,
-            rails,
-            rail_fit,
-            whole_curves,
-            ..
-        } => {
-            let ss = require_sketch(doc, st, sketch.0, "sketch")?;
-            // The path is a chain of a body's edges (#2216) or the curves of a sketch.
-            if let Some(body) = path_body {
-                // The profile joins the path where both are shown: in the feature's frame, as
-                // `edge_path_segments` reads the path's body (#31386).
-                let profile = sketch_in_feature_frame(doc, ss, f.component)?;
-                let ss = &profile;
-                let regions = solidcraft_sketch::merge_regions(&select_profiles(ss, profiles)?);
-                let start = regions.first().map(|r| ss.plane.to_world(r.centroid())).unwrap_or_default();
-                let tool = |r: &Region2, body: Body| crate::lineage::ProfileRoles::swept(Some(ss), Some(r)).tool(body, None);
-                let segs = edge_path_segments(doc, st, f.component, body, path_edges, &f.edge_names, start, Some(&ss.plane))?;
-                let path_start = segs.first().map(kernel::PathSeg::start).unwrap_or(start);
-                return along_rails(doc, st, rails, f.component, path_start, &[rail_plane(&ss.plane)], |rails| {
-                    let ctl = sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
-                    regions.iter().map(|r| Ok(tool(r, swept_region(ss, r, &segs, &ctl, *whole_curves)?))).collect()
-                });
-            }
-            // Each path curve in the sketch it is in, mapped into the feature's frame: the path
-            // may join the curves of several sketches (#16168). The profile and the path are read
-            // through the frame captured when the sweep was made, so the body it builds moves with
-            // the sweep's own component; a sweep that reads components of its own keeps the live
-            // placement of each. A guide rail is read through its own live placement, so a sweep
-            // that has one keeps that too.
-            let readers = sweep_readers(doc, sketch.0, path, *path_sketch, rails);
-            let frames = ReadFrames::of(doc, f, &readers, rails.is_empty());
-            let curves = path_curves(doc, st, path, *path_sketch, f.component, &frames)?;
-            // The profile joins the path in the feature's frame, whatever sketch each is drawn
-            // in (identity when a sketch shares the feature's component).
-            let profile_owner = doc.feature(sketch.0).map(|g| g.component).unwrap_or(0);
-            let profile = profile_with_transform(ss, &frames.relative(doc, profile_owner)?)?;
-            let ss = &profile;
-            let regions = solidcraft_sketch::merge_regions(&select_profiles(ss, profiles)?);
-            let start = regions.first().map(|r| ss.plane.to_world(r.centroid())).unwrap_or_default();
-            let tool = |r: &Region2, body: Body| crate::lineage::ProfileRoles::swept(Some(ss), Some(r)).tool(body, None);
-            let points = path_points(&curves, start)?;
-            let segs = match points {
-                Some(_) => Vec::new(),
-                None => path_segments_at(&curves, start, Some(&ss.plane))?,
-            };
-            let path_start = points
-                .as_ref()
-                .and_then(|p| kernel::point_path_points(p).first().copied())
-                .or_else(|| segs.first().map(kernel::PathSeg::start))
-                .unwrap_or(start);
-            along_rails(doc, st, rails, f.component, path_start, &[rail_plane(&ss.plane)], |rails| {
-                let ctl = sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
-                // A path through 3D sketch curves: its drawn splines exactly, the rest as points.
-                if let Some(path) = &points {
-                    return regions.iter().map(|r| Ok(tool(r, kernel::sweep_point_path_with(&ss.plane, r, path, &ctl)?))).collect();
-                }
-                regions.iter().map(|r| Ok(tool(r, swept_region(ss, r, &segs, &ctl, *whole_curves)?))).collect()
-            })
-        }
+        FeatureKind::Sweep { .. } => Ok(sweep_tools::tools(doc, vals, f, st, sweep_tools::Rails::Followed)?.unwrap_or_default()),
         FeatureKind::Pipe { path_sketch, path, path_body, path_edges, diameter, wall, .. } => {
             let r = val(vals, diameter, Kind::Length)? / 2.0;
             if !(r > 1e-6) {
@@ -29664,6 +29637,35 @@ pub(crate) fn rail_polylines(
     rail_polylines_within(doc, st, rails, consumer, start, 1e-2, planes)
 }
 
+/// The curves of a guide rail as listed, each in its sketch, mapped into the feature's frame.
+fn rail_curves(doc: &Document, st: &ModelState, rail: &crate::SweepRail, consumer: u64) -> Result<Vec<PathCurve>> {
+    if rail.curves.is_empty() {
+        return Err(DocError::Invalid("a guide rail needs its curves".into()));
+    }
+    let mut mapped: Vec<(crate::SketchId, std::rc::Rc<SolvedSketch>)> = Vec::new();
+    for sketch in rail.sketches() {
+        let rs = require_sketch(doc, st, sketch.0, "rail sketch")?;
+        mapped.push((sketch, std::rc::Rc::new(path_in_frame(doc, rs, consumer)?.into_owned())));
+    }
+    let mut curves: Vec<PathCurve> = Vec::with_capacity(rail.curves.len());
+    for entry in &rail.curves {
+        let (sketch, id) = entry.split(rail.sketch);
+        let (_, ss) = mapped.iter().find(|(s, _)| *s == sketch).ok_or_else(|| DocError::Unknown(format!("rail sketch {sketch}")))?;
+        curves.push(PathCurve { ss: ss.clone(), id: id.to_string() });
+    }
+    Ok(curves)
+}
+
+/// A guide rail as path segments, the exact curves [`rail_polylines`] samples. `None` for a rail
+/// through 3D sketch curves.
+fn rail_segments(doc: &Document, st: &ModelState, rail: &crate::SweepRail, consumer: u64, start: Vec3) -> Result<Option<Vec<kernel::PathSeg>>> {
+    let curves = rail_curves(doc, st, rail, consumer)?;
+    if path_points(&curves, start)?.is_some() {
+        return Ok(None);
+    }
+    path_segments_at(&curves, start, None).map(Some)
+}
+
 /// [`rail_polylines`], each planar curve within `chord` (mm) of the lines between its points.
 pub(crate) fn rail_polylines_within(
     doc: &Document,
@@ -29680,20 +29682,7 @@ pub(crate) fn rail_polylines_within(
     rails
         .iter()
         .map(|rail| {
-            if rail.curves.is_empty() {
-                return Err(DocError::Invalid("a guide rail needs its curves".into()));
-            }
-            let mut mapped: Vec<(crate::SketchId, std::rc::Rc<SolvedSketch>)> = Vec::new();
-            for sketch in rail.sketches() {
-                let rs = require_sketch(doc, st, sketch.0, "rail sketch")?;
-                mapped.push((sketch, std::rc::Rc::new(path_in_frame(doc, rs, consumer)?.into_owned())));
-            }
-            let mut curves: Vec<PathCurve> = Vec::with_capacity(rail.curves.len());
-            for entry in &rail.curves {
-                let (sketch, id) = entry.split(rail.sketch);
-                let (_, ss) = mapped.iter().find(|(s, _)| *s == sketch).ok_or_else(|| DocError::Unknown(format!("rail sketch {sketch}")))?;
-                curves.push(PathCurve { ss: ss.clone(), id: id.to_string() });
-            }
+            let curves = rail_curves(doc, st, rail, consumer)?;
             match path_points(&curves, start)? {
                 Some(path) => Ok(kernel::point_path_points_at_planes(&path, planes)),
                 None => {
@@ -31448,8 +31437,8 @@ enum PatternPrepError {
 }
 
 /// Whether `name` is made by a suppressed feature before `f` in the timeline.
-fn body_made_by_suppressed_feature(doc: &Document, f: &Feature, name: &str) -> bool {
-    doc.features.iter().take_while(|g| g.id != f.id).any(|g| g.suppressed && g.body_names.iter().any(|n| n.trim() == name))
+pub(crate) fn body_made_by_suppressed_feature(doc: &Document, f: &Feature, name: &str) -> bool {
+    doc.features.iter().take_while(|g| g.id != f.id).any(|g| g.suppressed && g.made_names().any(|n| n == name))
 }
 
 /// Why a pattern or mirror cannot copy Combine `f`, if it cannot: its tools are placed with
@@ -40596,6 +40585,9 @@ pub use edge_picks::{extend_picks_now, picks_to_keep};
 pub mod openscad;
 #[path = "eval_surface.rs"]
 mod surface;
+pub use surface::BoundarySide;
+#[path = "eval_sweep_tools.rs"]
+mod sweep_tools;
 pub use surface::boundary_notice;
 pub use surface::midsurface_kept_sides;
 pub use surface::{patch_picks_kept, surface_edge_picks};
@@ -44033,7 +44025,7 @@ fn eval_feature_kind(
             Ok(())
         }
         FeatureKind::BodyTransfer { bodies, from, to, transform } => {
-            crate::body_transfer::evaluate(doc, st, &crate::plain(bodies), *from, *to, *transform)
+            crate::body_transfer::evaluate(doc, st, f, &crate::plain(bodies), *from, *to, *transform, warning)
         }
         FeatureKind::SheetBase { .. }
         | FeatureKind::SheetContour { .. }
@@ -44201,7 +44193,16 @@ fn eval_feature_kind(
             // it runs to are one body, not only the body the profile was sketched on.
             let extra: Vec<String> = if *operation == Operation::Join { to_body } else { Vec::new() };
             let folds = kernel::noted_folds(tools.iter().map(|t| &t.body));
-            apply_traced_with(doc, st, f, tools, *operation, targets, &extra, &[], &[], 1).map_err(|e| folding_tool_refusal(&f.kind, e, &folds))?;
+            let combine = |st: &mut ModelState, tools: Vec<Traced>| {
+                apply_traced_with(doc, st, f, tools, *operation, targets, &extra, &[], &[], 1).map_err(|e| folding_tool_refusal(&f.kind, e, &folds))
+            };
+            // (a sweep along rails keeps what it needs for a second try, see `sweep_tools::beside_rails`)
+            let railed = *operation != Operation::NewBody && matches!(&f.kind, FeatureKind::Sweep { rails, .. } if !rails.is_empty());
+            let as_it_was = railed.then(|| st.clone());
+            if let Err(refused) = combine(st, tools) {
+                let Some(before) = as_it_was else { return Err(refused) };
+                sweep_tools::beside_rails(doc, vals, f, st, before, refused, combine)?;
+            }
             unchanged(st, warning);
             Ok(())
         }
@@ -46433,7 +46434,7 @@ fn eval_feature_kind(
         FeatureKind::FrameTrim { .. } => frame_member::trim(doc, vals, f, st, warning),
         FeatureKind::FrameCope { .. } => frame_member::cope(doc, f, st),
         FeatureKind::FramePlate { .. } => crate::frame_plate::evaluate(doc, vals, f, st),
-        FeatureKind::BoundingSolid { bodies, body_features, margin, contents, margins } => {
+        FeatureKind::BoundingSolid { bodies, body_features, margin, contents, margins, placed } => {
             let m = val(vals, margin, Kind::Length)?;
             let side = |i: usize| margins.as_ref().and_then(|ms| ms.get(i)).map_or(Ok(m), |e| val(vals, e, Kind::Length));
             let (lo, hi) = (Vec3::new(side(0)?, side(2)?, side(4)?), Vec3::new(side(1)?, side(3)?, side(5)?));
@@ -46444,13 +46445,28 @@ fn eval_feature_kind(
             let bb = if *contents {
                 crate::envelope::contents_bounds(doc, st, f.component)?
             } else {
-                // The bodies' display meshes, as before envelopes: a saved Bounding Solid builds
-                // the same box it always did.
                 let all = bodies.is_empty() && body_features.is_empty();
                 let resolved = if all { Vec::new() } else { resolve_body_inputs(doc, st, f, bodies, body_features, warning)? };
+                let bounded = if *placed {
+                    let (bounded, missing) = crate::envelope::placed_bodies(doc, st, f.component, (!all).then_some(&resolved))?;
+                    for name in missing {
+                        append_warning(warning, format!("`{name}` is missing and was skipped"));
+                    }
+                    bounded
+                } else {
+                    let read = st.bodies.iter().filter(|b| all || resolved.iter().any(|t| *t == b.name));
+                    read.map(|b| (b, crate::IDENTITY)).collect()
+                };
+                // The bodies' display meshes, as before envelopes: a saved Bounding Solid builds
+                // the same box it always did. Only a body that stands at a slant to the feature's
+                // axes is measured there, exactly: a box around its turned box would be too large.
                 let mut bb = solidcraft_geom::Aabb3::EMPTY;
-                for b in st.bodies.iter().filter(|b| all || resolved.iter().any(|t| *t == b.name)) {
-                    bb = bb.union(&b.mesh().bounds());
+                for (b, m) in bounded {
+                    bb = bb.union(&if crate::envelope::keeps_axes(&m) {
+                        b.mesh().bounds().image_bounds(|p| crate::apply_point(&m, p))
+                    } else {
+                        crate::envelope::placed_bounds(&b.body, &m)?
+                    });
                 }
                 bb
             };
@@ -47953,7 +47969,7 @@ fn rebuild_stopped(e: &DocError) -> bool {
         || crate::progress::cancelled()
 }
 
-fn body_world(doc: &Document, mb: &ModelBody) -> Mat {
+pub(crate) fn body_world(doc: &Document, mb: &ModelBody) -> Mat {
     let m = doc.component_transform(doc.model_body_component(mb));
     doc.model_body_offset(mb).map(|offset| crate::mat_mul(&m, offset)).unwrap_or(m)
 }

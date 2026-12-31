@@ -333,8 +333,21 @@ pub fn form_revision(session: &Session) -> Option<FormRevision> {
 
 /// Encode one coherent autosave for a host that supplies its own file storage.
 pub fn capture_bytes(session: &Session) -> Result<Vec<u8>> {
+    capture_bytes_reusing(session, None)
+}
+
+/// [`capture_bytes`] copying an unchanged import from `previous`, an earlier autosave, instead of
+/// deflating it again. The copy reads back as the same design either way, and any earlier autosave
+/// will do: a part is copied only when it holds the same content.
+pub fn capture_bytes_reusing(session: &Session, previous: Option<&[u8]>) -> Result<Vec<u8>> {
     let draft = capture_draft(session);
-    encode(&session.design(), draft, None)
+    encode(&session.design(), draft, previous)
+}
+
+/// Whether an autosave of this design is worth keeping for the next one to copy from: an import's
+/// STEP is the slowest part to deflate, and it rarely changes.
+pub fn holds_import(doc: &Document) -> bool {
+    doc.features.iter().any(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Import { .. }))
 }
 
 /// Write the accepted Form without history for a preview on an isolated host.
@@ -757,11 +770,9 @@ impl Snapshot {
             design.to_mut().linked_bodies_left_out = true;
         }
         let path = file(&self.dir, &self.id, solidcraft_io::DESIGN_EXT);
-        // An import's STEP is the slowest part to deflate and rarely changes: the copy this one
-        // replaces holds it as this writer stores it, so it is read here (on the writer's thread)
-        // and its part copied. The first copy has none to read.
-        let imported = design.features.iter().any(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Import { .. }));
-        let previous = imported.then(|| solidcraft_io::read_container_bytes(&path.to_string_lossy())).flatten();
+        // The copy this one replaces holds an unchanged import as this writer stores it, so it is
+        // read here (on the writer's thread) and its part copied. The first copy has none to read.
+        let previous = holds_import(&design).then(|| solidcraft_io::read_container_bytes(&path.to_string_lossy())).flatten();
         let bytes = encode(&design, self.draft, previous.as_deref())?;
         drop(previous);
         solidcraft_io::write_atomic(&path, &bytes, false).map_err(io)?;
@@ -2223,6 +2234,16 @@ mod tests {
         kept.discard();
         fresh.discard();
         let _ = fs::remove_dir_all(&d);
+        // A host with its own storage (the web app) passes the earlier copy itself.
+        let fresh = capture_bytes(&s).unwrap();
+        let planted = recompressed(&fresh);
+        assert_ne!(stored(&planted), stored(&fresh), "the planted part is stored otherwise");
+        let reused = capture_bytes_reusing(&s, Some(&planted)).unwrap();
+        assert_eq!(stored(&reused), stored(&planted), "the part was copied from the earlier copy");
+        for previous in [&fresh[..], &fresh[..fresh.len() / 2], b"PK\x03\x04 cut short", b""] {
+            assert_eq!(capture_bytes_reusing(&s, Some(previous)).unwrap(), fresh, "the same bytes as with nothing to copy from");
+        }
+        assert!(holds_import(&s.doc) && !holds_import(&Document::new("Empty")));
     }
 
     /// One timed copy: `remove` takes away the copy it replaces first (each copy before #29329).
