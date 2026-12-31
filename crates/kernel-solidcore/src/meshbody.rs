@@ -487,7 +487,7 @@ mod reduction_tests {
         assert!(work < MOST_COMBINING_WORK);
         let stop = crate::Stop::new();
         stop.stop();
-        let error = stop.within(|| join(&mut 3)).unwrap_err();
+        let error = stop.within(|| join(&mut work)).unwrap_err();
         assert!(matches!(error, KernelError::Stopped(_)), "{error}");
     }
 

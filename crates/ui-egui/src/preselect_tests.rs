@@ -10991,8 +10991,8 @@ fn combine_meshes_that_can_take_long_asks_and_goes_on() {
     d.refuse(&h.app, format!("combining them {}: allow it", solidcraft_engine::doc::kernel::TAKES_LONG));
     h.app.dialog = Some(d);
     h.frames(3);
-    assert!(h.widget("dialog:create_issue").is_none(), "a question, not a failure");
-    h.step(&json!({"click": "dialog:go_on"})).unwrap();
+    assert!(crate::scenario::handle_at("dialog:create_issue").is_none(), "a question, not a failure");
+    h.step(&json!({"click": {"handle": "dialog:go_on"}})).unwrap();
     for _ in 0..200 {
         if h.app.dialog.is_none() {
             break;
