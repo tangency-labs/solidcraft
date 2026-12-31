@@ -1925,6 +1925,9 @@ pub(crate) fn local_operation_for_thread(
     // (not upstream, tangency-labs/solidcraft#36673) moved edges end on the kept edge of two
     // faces that meet nearly tangentially first; refused so, the operation is tried as it was
     // before, and its result or refusal is the one given.
+    // (a thread's flanks only carried elsewhere, tangency-labs/solidcraft#42106, are tried once: a
+    // refusal there costs seconds, and the other ways end in the same one)
+    let once = carries_offset_flanks(b, faces, &surfaces)?;
     let blunt_end = Cell::new(false);
     let closed_a_recess = Cell::new(false);
     let how = How {
@@ -1935,7 +1938,7 @@ pub(crate) fn local_operation_for_thread(
     let before = surfaces.clone();
     let last = surfaces.clone();
     let first = match attempted(k, b, faces, surfaces, notifications, how) {
-        Err(e) if blunt_end.get() && !e.is_cancelled() => {
+        Err(e) if blunt_end.get() && !once && !e.is_cancelled() => {
             let how = How {
                 attempt: Attempt::AsGiven,
                 ..how
@@ -1951,7 +1954,7 @@ pub(crate) fn local_operation_for_thread(
                 "unturned local_operation_on returned None without cone-seam clearing",
             ));
         }
-        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(e) if once || e.is_unported_or_cancelled() => return Err(e),
         Err(e) => e,
     };
     let seam_opened = matches!(
@@ -2181,6 +2184,16 @@ fn away_from_axis(
     let w = p - placement.origin();
     let side = n.dot(w - z * w.dot(z));
     Ok((side.abs() > 0.5 * radius.abs() * n.length()).then_some(side > 0.0))
+}
+
+/// Whether some of `faces` are screw flanks that are another's normal offset, and the operation onto
+/// `surfaces` only carries them ([`only_carries_flanks`]).
+fn carries_offset_flanks(b: &Brep, faces: &[FaceId], surfaces: &[Surface]) -> Result<bool> {
+    let offset = |new: &Surface| {
+        new.kept_sweep()
+            .is_some_and(|definition| definition.normal_offset_source().is_some())
+    };
+    Ok(surfaces.iter().any(offset) && only_carries_flanks(b, faces, surfaces, faces)?)
 }
 
 /// Whether every moved screw flank that is another's normal offset keeps its offset and its pitch,
