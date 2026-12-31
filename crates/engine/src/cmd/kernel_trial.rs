@@ -206,23 +206,28 @@ fn outcome_of(
         return Some(Outcome::Stays(RunsOn::solidcore_instead(instead)));
     }
     let on = RunsOn::only(kernel.clone());
-    on.clone().run(|| {
+    let end = on.clone().run(|| {
         let design = Document { runs_on: on, ..of.clone() };
         let there = Session::opened_validating(design.clone(), None, validation);
         if watched.is_cancelled() {
             return None;
         }
         if let Some(stays) = instead_of_moving(kernel, &there, here) {
-            if let Some(instead) = stays.instead_of() {
-                kernel_answers::keep(kernel, opened, of, instead);
-            }
             return Some(Outcome::Stays(stays));
         }
         let ahead = taken_ahead(there.doc.clone(), &there.model);
         ahead.as_ref().unwrap_or(&there.model).state().warm_display_at(quality, || !watched.is_cancelled());
         let doc = (*there.doc != design).then(|| (*there.doc).clone());
         Some(Outcome::Moves(Box::new(Moved { doc, model: there.model.clone(), ahead })))
-    })
+    });
+    // Not in the run above: the cache keeps its entries by the kernel the thread runs on, and they are
+    // looked for on solidcore.
+    if let Some(Outcome::Stays(stays)) = &end
+        && let Some(instead) = stays.instead_of()
+    {
+        kernel_answers::keep(kernel, opened, of, instead);
+    }
+    end
 }
 
 impl Session {
