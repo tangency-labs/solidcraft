@@ -286,7 +286,7 @@ fn shade_on(
 
     // Every patch by itself, so that no face is judged against a shadow that later proves
     // wrong.
-    let mut alone: Vec<Option<Vec<Alone<'_>>>> = Vec::with_capacity(parts.len());
+    let mut alone: OfParts<Alone<'_>> = Vec::with_capacity(parts.len());
     for part in parts {
         match read_alone(part, &view, tol, poll) {
             Ok(found) => alone.push(found),
@@ -294,19 +294,21 @@ fn shade_on(
             Err(Halt::Spent) => break,
         }
     }
-    if alone.len() < parts.len() {
-        let parts = parts.iter().enumerate().map(|(i, part)| {
+    let none_judged: Vec<Shade> = parts
+        .iter()
+        .enumerate()
+        .map(|(i, part)| {
             let unread = matches!(part, Part::Unread { .. }) || matches!(alone.get(i), Some(None));
             if unread {
                 Shade::Unread
             } else {
                 Shade::NotReached
             }
-        });
-        return Ok(Shades {
-            parts: parts.collect(),
-            spent: true,
-        });
+        })
+        .collect();
+    let spent = |parts: Vec<Shade>| Shades { parts, spent: true };
+    if alone.len() < parts.len() {
+        return Ok(spent(none_judged));
     }
 
     let scene = Scene::of(parts);
@@ -315,42 +317,10 @@ fn shade_on(
         .zip(&alone)
         .map(|(part, found)| found.is_none().then(|| scene.boxed(part)))
         .collect();
-
-    // What may cover anything, and for each part its own regions among them.
-    let mut blockers: Vec<Blocker<'_>> = Vec::new();
-    let mut judged: Vec<Option<Vec<Judged<'_>>>> = Vec::with_capacity(parts.len());
-    for (found, boxed) in alone.into_iter().zip(&boxes) {
-        // A box that is a line in the picture casts no shadow.
-        if let Some(patch) = boxed
-            && let Ok(Some(seen)) = Seen::new(patch, &view, 1.0)
-        {
-            blockers.push(Blocker { patch, seen });
-        }
-        judged.push(found.map(|patches| {
-            let mut placed = Vec::with_capacity(patches.len());
-            for one in patches {
-                placed.push(match one {
-                    Alone::Wall(wall) => Judged::Wall(wall),
-                    Alone::Leaning(patch, seen) => {
-                        blockers.push(Blocker { patch, seen });
-                        Judged::Wall(patch)
-                    }
-                    Alone::Faces(patch, regions) => {
-                        let from = blockers.len();
-                        blockers.extend(regions.into_iter().map(|seen| Blocker { patch, seen }));
-                        Judged::Faces(from..blockers.len())
-                    }
-                });
-            }
-            placed
-        }));
-    }
-    let rects = blockers.iter().map(Blocker::rect).collect();
-    let scene = Cover {
-        grid: Grid::new(rects, cells),
-        blockers,
-        view,
-        tol: *tol,
+    let (scene, judged) = match Cover::of(alone, &boxes, view, tol, cells, poll) {
+        Ok(ready) => ready,
+        Err(Halt::Stopped) => return Err(Halt::Stopped),
+        Err(Halt::Spent) => return Ok(spent(none_judged)),
     };
 
     let mut spent = false;
@@ -406,6 +376,9 @@ fn read_alone<'a>(
     Ok(Some(found))
 }
 
+/// Of each part its patches as something, in order; `None` for a part that can't be used.
+type OfParts<T> = Vec<Option<Vec<T>>>;
+
 /// A patch as it reads without anything over it.
 enum Alone<'a> {
     Wall(&'a Patch),
@@ -417,6 +390,12 @@ enum Alone<'a> {
 }
 
 impl<'a> Alone<'a> {
+    /// Whether it is a piece of a curved face.
+    fn is_piece(&self) -> bool {
+        let (Alone::Wall(patch) | Alone::Leaning(patch, _) | Alone::Faces(patch, _)) = self;
+        matches!(patch.shape, Shape::Piece { .. })
+    }
+
     /// `None` when it can't be used.
     fn of(
         patch: &'a Patch,
@@ -523,7 +502,61 @@ struct Cover<'a> {
     tol: Tolerances,
 }
 
-impl Cover<'_> {
+impl<'a> Cover<'a> {
+    /// What may cover anything, on a grid of `cells` a side, and each part as it is to be judged:
+    /// `None` for one that `boxes` holds a box for. Where a curved face makes it long, it counts
+    /// its steps.
+    fn of(
+        alone: OfParts<Alone<'a>>,
+        boxes: &'a [Option<Patch>],
+        view: View,
+        tol: &Tolerances,
+        cells: usize,
+        poll: &mut Poll<'_>,
+    ) -> Result<(Cover<'a>, OfParts<Judged<'a>>), Halt> {
+        let mut pieces = alone.iter().flatten().flatten();
+        let step = u32::from(pieces.any(Alone::is_piece));
+        let mut blockers: Vec<Blocker<'a>> = Vec::new();
+        let mut judged = Vec::with_capacity(alone.len());
+        for (found, boxed) in alone.into_iter().zip(boxes) {
+            // A box that is a line in the picture casts no shadow.
+            if let Some(patch) = boxed
+                && let Ok(Some(seen)) = Seen::new(patch, &view, 1.0)
+            {
+                blockers.push(Blocker { patch, seen });
+            }
+            let Some(patches) = found else {
+                judged.push(None);
+                continue;
+            };
+            let mut placed = Vec::with_capacity(patches.len());
+            for one in patches {
+                poll.tick(step)?;
+                placed.push(match one {
+                    Alone::Wall(wall) => Judged::Wall(wall),
+                    Alone::Leaning(patch, seen) => {
+                        blockers.push(Blocker { patch, seen });
+                        Judged::Wall(patch)
+                    }
+                    Alone::Faces(patch, regions) => {
+                        let from = blockers.len();
+                        blockers.extend(regions.into_iter().map(|seen| Blocker { patch, seen }));
+                        Judged::Faces(from..blockers.len())
+                    }
+                });
+            }
+            judged.push(Some(placed));
+        }
+        let rects = blockers.iter().map(Blocker::rect).collect();
+        let cover = Cover {
+            grid: Grid::new(rects, cells, step, poll)?,
+            blockers,
+            view,
+            tol: *tol,
+        };
+        Ok((cover, judged))
+    }
+
     /// The areas of a part, of all its patches together. `None` when one of them turns out not
     /// to be usable.
     fn judge(&self, part: &[Judged<'_>], poll: &mut Poll<'_>) -> Result<Option<Shaded>, Halt> {
@@ -1101,7 +1134,7 @@ mod tests {
     use super::walls::tests::{circle, read, shelf, upright_wall, wall};
     use super::{
         Blocker, Cover, Halt, Judged, Part, Patch, Poll, Shade, Shaded, Shades, Shape, Tolerances,
-        View, faces_away, outline_area, outline_offset, shade, shade_on,
+        View, faces_away, outline_area, outline_offset, read_alone, shade, shade_on,
     };
     use crate::det;
     use crate::vec_geom::Vec3Geom as _;
@@ -2055,7 +2088,7 @@ mod tests {
         ];
         let rects = blockers.iter().map(Blocker::rect).collect();
         let cover = Cover {
-            grid: Grid::new(rects, 1),
+            grid: Grid::new(rects, 1, 0, &mut Poll::new(&|| false, None)).unwrap(),
             blockers,
             view,
             tol: tolerances(),
@@ -2128,6 +2161,41 @@ mod tests {
         let got = run(&[Part::Pieces(Vec::new()), floor()], z());
         assert_eq!(got.parts[0], Shade::Unread);
         areas(&got, 1, [0.0, 0.0, 0.0, 0.0, 400.0], 1e-9);
+    }
+
+    /// Listing what may cover the faces takes long where there are many pieces, so it counts too:
+    /// one step for a piece, and one at least for its place in the grid.
+    #[test]
+    fn getting_many_pieces_ready_counts() {
+        let small = |i: u32| {
+            let from = 20.0 + 2.0 * f64::from(i);
+            piece(rect(0.0, from, from + 1.0, 0.0, 1.0, true), z())
+        };
+        let parts = [
+            exact(0, rect(0.0, 0.0, 10.0, 0.0, 10.0, true)),
+            Part::Pieces((0..2000).map(small).collect()),
+        ];
+        let (view, running) = (View::along(z()).unwrap(), || false);
+        let mut poll = Poll::new(&running, None);
+        for part in &parts {
+            assert!(
+                read_alone(part, &view, &tolerances(), &mut poll)
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        let read = poll.used();
+        let first = |limit: u64| {
+            let mut poll = Poll::new(&running, Some(limit));
+            let got = shade(&parts, z(), &tolerances(), &mut poll).unwrap();
+            assert!(got.spent);
+            got.parts
+        };
+        assert_eq!(
+            first(read + 2 * 2000),
+            [Shade::NotReached, Shade::NotReached]
+        );
+        assert!(matches!(first(read + 20 * 2000)[0], Shade::Measured(_)));
     }
 
     /// A piece lies a little beside its face, so what is only that much further doesn't cover it.

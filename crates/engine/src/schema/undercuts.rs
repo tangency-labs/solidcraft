@@ -15,12 +15,14 @@ pub struct UndercutsParams {
     #[serde(default)]
     pub body: Option<String>,
     /// The pull direction, not zero (default `[0, 0, 1]`). The part is pulled both ways along
-    /// it. Give all its digits: a wall more than 0.000001 radians off it is no longer upright.
+    /// it. Give all its digits: a wall, flat or curved, more than 0.000001 radians off it is no
+    /// longer upright.
     #[serde(default)]
     pub pull: Option<Direction3>,
     /// The most steps the check may take; the faces it doesn't reach are listed under
     /// `unchecked`. It doesn't bound the whole time: the faces' own areas and boxes are read
-    /// first and are not counted.
+    /// first and are not counted. Reading the faces themselves counts, millions of steps for a
+    /// cone, ball, ring or free-form face, and comes before the first face is judged.
     #[serde(default)]
     pub max_steps: Option<NonZeroU64>,
 }
@@ -94,7 +96,7 @@ pub struct UncheckedFace {
     pub reason: UncheckedReason,
 }
 
-/// A face where "free" is coarser than usual.
+/// A face with some free area where "free" is coarser than usual.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct CoarserFace {
     /// The face's index, as in `model.faces`.
@@ -123,9 +125,9 @@ pub struct Undercuts {
     /// "Free" means free down to this size, in mm: 0.004, but on the faces in `coarser_faces`.
     /// Beside a sharp inner corner or a round face a wider strip of a wall can be missed.
     pub free_tolerance_mm: f64,
-    /// The faces where "free" is coarser than that: cones, balls, rings and free-form faces
-    /// with 0.2 or a little more, what lies near them, and tall walls that lean a little off the
-    /// pull.
+    /// The faces with some free area where "free" is coarser than that: cones, balls, rings and
+    /// free-form faces with 0.2 or a little more, what lies near them, and tall walls that lean a
+    /// little off the pull.
     pub coarser_faces: Vec<CoarserFace>,
     /// The steps the check took.
     pub steps: u64,

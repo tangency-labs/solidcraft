@@ -525,29 +525,27 @@ fn union(mut pieces: Vec<Shared>) -> Vec<Joined> {
 /// Of what is joined, that which is wider than `overlap` on the surface, where one unit of y
 /// measures `along`: asked before joining, narrow faces side by side would cover nothing.
 ///
-/// Two limits are for whole faces only, as their pieces would lose all there is. Pieces of curved
-/// faces with a gap between them no wider than that are asked for their width together; the gap
-/// itself stays uncovered. And `own`, the region's piece of the strip where the region is itself
-/// a piece of a curved face, may be narrower: what covers it from side to side counts.
+/// Two limits are for whole faces only, as their pieces would lose all there is. In a run with no
+/// gap wider than that, whatever its faces are, those that are pieces of curved faces are asked for
+/// their width together; the gaps themselves stay uncovered. And `own`, the region's piece of the
+/// strip where the region is itself a piece of a curved face, may be narrower: a run that covers it
+/// from side to side counts, all of it.
 fn counted(joined: Vec<Joined>, [overlap, along]: [f64; 2], own: Option<Piece>) -> Vec<Joined> {
     let wide = |width: f64| width * along > overlap;
-    let near = |a: &Joined, b: &Joined| {
-        a.of_curved && b.of_curved && !wide(b.held.low.middle - a.held.high.middle)
-    };
-    let counts = |group: &[Joined]| {
-        let width: f64 = group.iter().map(|j| j.held.width()).sum();
-        let whole = |own: Piece| {
-            let from = group.first().map(|j| j.held.low.middle);
-            let to = group.last().map(|j| j.held.high.middle);
+    let near = |a: &Joined, b: &Joined| !wide(b.held.low.middle - a.held.high.middle);
+    let counts = |run: &[Joined]| -> Vec<bool> {
+        let curved = run.iter().filter(|j| j.of_curved);
+        let curved_wide = wide(curved.map(|j| j.held.width()).sum());
+        let whole = own.is_some_and(|own| {
+            let from = run.first().map(|j| j.held.low.middle);
+            let to = run.last().map(|j| j.held.high.middle);
             from.is_some_and(|y| y <= own.low.middle + SAME_LIMIT)
                 && to.is_some_and(|y| y >= own.high.middle - SAME_LIMIT)
-        };
-        wide(width) || own.is_some_and(whole)
+        });
+        let one = |j: &Joined| whole || j.of_curved && curved_wide || wide(j.held.width());
+        run.iter().map(one).collect()
     };
-    let kept: Vec<bool> = joined
-        .chunk_by(near)
-        .flat_map(|group| std::iter::repeat_n(counts(group), group.len()))
-        .collect();
+    let kept: Vec<bool> = joined.chunk_by(near).flat_map(counts).collect();
     let kept = joined.into_iter().zip(kept);
     kept.filter_map(|(j, keep)| keep.then_some(j)).collect()
 }
@@ -1490,6 +1488,45 @@ pub(super) mod tests {
             0.0,
             0.0,
         );
+    }
+
+    /// A flat face among the pieces over a narrow region doesn't break them up: all of it is covered
+    /// but for the gaps, as with a third piece there.
+    #[test]
+    fn a_flat_face_between_two_pieces_covers_with_them() {
+        for along_x in [true, false] {
+            let region = piece(0.0, along_x, [0.0, 0.003], true);
+            for flat in [false, true] {
+                let lids: Vec<Patch> = [[0.0, 0.0009], [0.001, 0.0019], [0.0021, 0.003]]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, [from, to])| {
+                        if !flat || i != 1 {
+                            piece(1.0, along_x, [from, to], false)
+                        } else if along_x {
+                            rect(1.0, from, to, 0.0, 10.0, false)
+                        } else {
+                            rect(1.0, 0.0, 10.0, from, to, false)
+                        }
+                    })
+                    .collect();
+                // 3 × 0.0009 × 10.
+                let got = under(&region, &lids, &square_on(), 1.0).blocked;
+                near(got, 0.027, 1e-9);
+            }
+        }
+        // Over a whole flat face narrow flat ones stay slivers, however many lie side by side.
+        let floor = rect(0.0, 0.0, 10.0, 0.0, 10.0, true);
+        let flat = |from: f64| rect(1.0, 0.0, 10.0, from, from + 0.0015, false);
+        let lids: Vec<Patch> = (0..5).map(|i| flat(f64::from(i) * 0.0016)).collect();
+        near(under(&floor, &lids, &square_on(), 1.0).blocked, 0.0, 0.0);
+        // Nor does one count because it lies beside pieces that do.
+        let mut lids: Vec<Patch> = (0..2)
+            .map(|i| f64::from(i) * 0.0016)
+            .map(|from| piece(1.0, false, [from, from + 0.0015], false))
+            .collect();
+        lids.push(flat(0.0032));
+        near(under(&floor, &lids, &square_on(), 1.0).blocked, 0.03, 1e-9);
     }
 
     /// The outline of a round face may reach over its neighbour by the line error.

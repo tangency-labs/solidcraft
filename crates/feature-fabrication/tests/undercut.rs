@@ -60,6 +60,8 @@ fn sound(body: &Body, report: &Undercuts) {
         assert_eq!((f.at.is_some(), !f.blocked_by.is_empty()), (found, found), "face {i}: {f:?}");
         assert_eq!(f.reason.is_some(), f.unchecked > 0.0 || f.area.is_none(), "face {i}: {f:?}");
         assert!(f.approximate || f.error.is_none_or(|e| e == 0.0), "face {i}: {f:?}");
+        let exact = matches!(face_surface(body, i), Some(FaceSurface::Plane { .. } | FaceSurface::Cylinder { .. }));
+        assert!(exact || f.error.is_none(), "face {i}: {f:?}");
         // What is free says down to what size.
         assert!(f.free_tolerance >= 0.004 || f.side_a + f.side_b + f.straight == 0.0, "face {i}: {f:?}");
     }
@@ -1005,7 +1007,9 @@ fn outside(surface: FaceSurface, p: Vec3) -> Option<f64> {
 /// Where the ray meets such a surface within `reach`, each place to 1e-7. `None` if it can't be told.
 fn curved_meetings(surface: FaceSurface, from: Vec3, d: Vec3, reach: f64) -> Option<Vec<f64>> {
     let off = |t: f64| outside(surface, from + d * t);
-    let mut stretches = vec![(0.0, off(0.0)?, reach, off(reach)?)];
+    // A little past its start, which may itself lie on a surface that it only leaves there.
+    let start = 1e-5;
+    let mut stretches = vec![(start, off(start)?, reach, off(reach)?)];
     let (mut met, mut looked) = (Vec::new(), 0);
     while let Some((a, at_a, b, at_b)) = stretches.pop() {
         // Too far off at both ends for the way between them to get there and back.
@@ -1244,13 +1248,13 @@ fn undercuts_agree_with_rays() {
     }
     println!("{}\nunchecked: {unchecked}; skipped: {skipped:#?}", table.join("\n"));
     assert!(wrong.is_empty(), "{wrong:#?}\nskipped: {skipped:#?}");
-    // By hand the parts have 10, 7, 10, 8, 10 and 10 faces, more where the kernel parts a round one at its
-    // seam: 165 over the three pulls, of which 2 may be skipped. Each part and pull traps at least 3 faces,
+    // By hand the parts have 10, 7, 10, 8, 10 and 10 faces, and the kernel parts a round one of each of the
+    // last two at its seam: 57, or 171 over the three pulls, of which 2 may be skipped. Each part and pull traps at least 3 faces,
     // 54 in all. The arm: under its roof, the top below it and the post's side. The jar: the cavity's
     // wall, floor and roof. The third: both holes and the rod. The ball, its post and the plate. The cone
     // and the ring that lean, and the top below them. The cavities of the cone, the ball and the ring.
     assert!(
-        compared >= 163 && with_undercut >= 54,
+        compared >= 169 && with_undercut >= 54,
         "{compared} compared, {with_undercut} undercut, {unchecked} unchecked: {table:#?}\nskipped: {skipped:#?}"
     );
 }

@@ -110,13 +110,17 @@ fn a_tilted_hole_is_partly_undercut() {
 #[test]
 fn a_round_cavity_is_stuck_beside_its_mouth() {
     let r = check(&mut round_cavity(), json!({}));
-    // The ball turns over within a row of pieces H high, which begins h on one side of its middle. Its
-    // flat piece meets the middle h (H - h) / 2R inside the ball, so of the next row that much less
-    // h² / 2R finds nothing across from it. That row leans (2h + H) / 2R, so it loses a height of
-    // h (H - 2h) / (2h + H): at most 0.0858 H, at h = 0.207 H. A row turns by 10° at most, which is
-    // 1.745 high here: 0.0858 × 1.745 × 2π × 10 = 9.41.
+    // The ball is cut from its lowest point to the mouth, 126.87°, in rows that turn by 10° at most: 16 of
+    // 7.93°. It turns over within the row from 2.78° under its middle to 5.15° above, H = 1.382 high, which
+    // begins h = 0.485 under it. Its flat piece meets the middle h (H - h) / 2R inside the ball, so of the
+    // next row that much less h² / 2R finds nothing across from it. That row leans (2h + H) / 2R, so it loses
+    // a height of h (H - 2h) / (2h + H) = 0.0852, or 0.0852 × 2π × 10 = 5.35.
+    // What the mouth leaves free of the lower half ends 36.87° under the middle, in the row from 42.43° to
+    // 34.50°. There, 5.56° and 2.37° from its ends, the piece lies 10 / 2 × 0.0970 × 0.0414 = 0.0201 beside
+    // the ball, on a slope where that is 0.0201 / 0.6 of height: 2.10 more.
+    // A cover up to 0.002 wide doesn't count, along both lines, 2π × 10 and 2π × 8: 0.23.
     let stuck = r["areas_mm2"]["undercut"].as_f64().unwrap_or_default();
-    assert!((753.98 - 9.41..=753.98 + 1.0).contains(&stuck), "{r}");
+    assert!((753.98 - 7.68..=753.98 + 1.0).contains(&stuck), "{r}");
     assert_eq!((r["complete"].clone(), r["clear"].clone()), (json!(true), json!(false)), "{r}");
     let entry = &r["undercuts"][0];
     assert_eq!((entry["approximate"].clone(), entry["blocked_by"].clone()), (json!(true), json!([entry["face"]])), "{r}");

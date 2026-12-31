@@ -5,8 +5,9 @@
 //! and chooses the tolerances and what to say of each face. A face that can't be read or
 //! trusted is never called free: its area is unchecked, and so is what it may block.
 //!
-//! Planes and round cylinders are measured by their outlines. Every other face is read from its
-//! exact surface as small flat pieces, so its areas are close approximations.
+//! Planes and round cylinders are measured by their outlines. Every other face that can be read
+//! and isn't sealed is read from its exact surface as small flat pieces, so its areas are close
+//! approximations.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -205,7 +206,7 @@ struct Face {
     sealed: bool,
     /// A plane whose edges are all straight.
     flat: bool,
-    /// Neither a plane nor a round cylinder: it is measured in pieces.
+    /// Neither a plane nor a round cylinder: if it is measured, then in pieces.
     curved: bool,
     /// Why it isn't measured.
     reason: Option<Reason>,
@@ -219,7 +220,8 @@ fn measure(body: &Body, up: Vec3, limit: Option<u64>, stopped: &dyn Fn() -> bool
         }
         let area = body.face_area(f).ok().flatten().filter(|a| a.is_finite() && *a > 0.0);
         let reason = area.is_none().then_some(Reason::Unreadable);
-        faces.push(Face { area, solid, sealed, flat: false, curved: false, reason });
+        let curved = !matches!(face_surface(body, f), Some(FaceSurface::Plane { .. } | FaceSurface::Cylinder { .. }));
+        faces.push(Face { area, solid, sealed, flat: false, curved, reason });
     }
     let mut poll = Poll::new(stopped, limit);
     let Some(boxes) = body.face_boxes() else {
@@ -312,7 +314,7 @@ fn unmeasured(face: &Face, reason: Reason) -> FaceUndercut {
     let Some(area) = face.area else {
         return FaceUndercut { reason: Some(Reason::Unreadable), ..FaceUndercut::default() };
     };
-    let entry = FaceUndercut { area: Some(area), error: Some(0.0), ..FaceUndercut::default() };
+    let entry = FaceUndercut { area: Some(area), error: (!face.curved).then_some(0.0), ..FaceUndercut::default() };
     if face.sealed {
         FaceUndercut { sealed: area, ..entry }
     } else {
@@ -349,7 +351,6 @@ fn read(body: &Body, faces: &mut [Face], boxes: &[Aabb3], up: Vec3, poll: &mut P
         parts.push(match found {
             Ok((part, flat)) => {
                 face.flat = flat;
-                face.curved = matches!(part, Part::Pieces(_));
                 part
             }
             Err(reason) => {
@@ -1168,6 +1169,33 @@ mod tests {
         let floor = judged(floor, 100.0, &faces, &faces[0]);
         assert!((floor.unchecked - 40.0).abs() < 1e-9 && (floor.side_a - 60.0).abs() < 1e-9 && floor.undercut == 0.0);
         assert_eq!(floor.reason, Some(Reason::BehindUnchecked));
+    }
+
+    /// The same for a curved face, whose pieces may be further off: by 2% of its area.
+    #[test]
+    fn pieces_that_do_not_add_up_when_shaded_are_not_trusted() {
+        let level = |face: usize, z: f64, up: f64, x: f64| flat(face, Vec3::Z * up, &[v(0.0, 0.0, z), v(x, 0.0, z), v(x, 10.0, z), v(0.0, 10.0, z)]);
+        let roof = || {
+            let shape = Shape::Piece { normal: Vec3::Z * -1.0, faces: Vec3::Z * -1.0 };
+            Part::Pieces(vec![Patch { shape, error: PIECE_CHORD, ..level(1, 5.0, -1.0, 4.0) }])
+        };
+        let boxes = [0.0, 5.0].map(|z| Aabb3 { min: v(0.0, 0.0, z), max: v(if z > 0.0 { 4.0 } else { 10.0 }, 10.0, z) });
+        let stopped = || false;
+        let look = |parts: &[Part]| shade(parts, Vec3::Z, &tolerances(STEPS, 1.0), &mut Poll::new(&stopped, None)).ok();
+        // The pieces hold 4 × 10.
+        for (area, trusted) in [(40.5, true), (39.5, true), (41.0, false), (39.0, false)] {
+            let mut parts = [Part::Exact(level(0, 0.0, 1.0, 10.0)), roof()];
+            let mut faces = [some_face(100.0), Face { curved: true, ..some_face(area) }];
+            let Some(shades) = look(&parts) else { panic!("it was stopped") };
+            assert_eq!(distrust(&mut parts, &shades, &mut faces, &boxes), !trusted, "{area}");
+            let Some(shades) = look(&parts) else { panic!("it was stopped") };
+            let [Shade::Measured(floor), shaded] = &shades.parts[..] else { panic!("{shades:?}") };
+            let floor = judged(floor, 100.0, &faces, &faces[0]);
+            let (stuck, unknown) = if trusted { (40.0, 0.0) } else { (0.0, 40.0) };
+            assert!((floor.undercut - stuck).abs() < 1e-9 && (floor.unchecked - unknown).abs() < 1e-9, "{area}: {floor:?}");
+            assert_eq!(floor.reason, (!trusted).then_some(Reason::BehindUnchecked));
+            assert_eq!((faces[1].reason, matches!(shaded, Shade::Unread)), ((!trusted).then_some(Reason::NotCovered), !trusted));
+        }
     }
 
     /// A face without an area is one the kernel can't read, whatever else ended the check.

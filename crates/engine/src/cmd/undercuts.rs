@@ -39,8 +39,8 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Find Undercuts", 
          coarser_faces: [{face, free_tolerance_mm}], steps, limit_reached, complete, clear. \
          Reports what no parting surface can release. A part can be free here and still lock in a mold split at a flat plane. \
          Free means free down to `free_tolerance_mm`, and on each face in `coarser_faces` only down to the size given there: these are cones, balls, rings and free-form faces, \
-         what lies near them, and tall walls that lean a little. It is not a proof. Beside a sharp inner corner or a round face a wider strip of a wall can be missed. \
-         A face counts as running along the pull only within 0.000001 radians, so with a pull slightly off, one side of an upright wall can be an undercut: \
+         what lies near them, and tall walls that lean a little. One with nothing free isn't listed there. It is not a proof. Beside a sharp inner corner or a round face a wider strip of a wall can be missed. \
+         A face, or a part of a curved face, counts as running along the pull only within 0.000001 radians, so with a pull slightly off, one side of an upright wall can be an undercut: \
          give `pull` with all its digits. \
          The part is free of undercuts only when `clear` is true. Look at every place in `possible_undercuts`: it may be a real undercut or the method's own error. \
          An undercut under 1% of a cone, ball, ring or free-form face is listed there too, as the areas of such a face are always approximate. \
@@ -48,6 +48,8 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Find Undercuts", 
          It is null when it could not be worked out, and on every cone, ball, ring and free-form face: beside the line where such a face turns over, a few percent of it can be told as free where they are stuck. \
          `max_steps` ends a long check early and lists the rest under `unchecked`. Use it from a script, where nobody can press Stop. The faces' own areas and boxes are read first and are not counted, \
          so a body of many thousand faces can take some seconds whatever the limit. \
+         Then all faces are read before the first one is judged, and that counts, for a cone, ball, ring or free-form face with millions of steps: \
+         a limit that ends while they are read leaves every face that isn't `sealed` unchecked. \
          In the browser, and when the check runs on the window's own thread, a long check ends early and lists the rest there too. \
          When `limit_reached` is true `unchecked` may still be empty, because the limit can also end the work on the errors: read `complete`. \
          Every face of a hollow without a way out is listed under `sealed`.",
@@ -92,7 +94,8 @@ fn reply(name: &str, pull: [f64; 3], found: &fabrication::Undercuts) -> Undercut
         if f.sealed > 0.0 {
             sealed.push(face);
         }
-        if f.free_tolerance > fabrication::FREE_TOLERANCE {
+        // Of a face without a free area it would say nothing.
+        if f.side_a + f.side_b + f.straight > 0.0 && f.free_tolerance > fabrication::FREE_TOLERANCE {
             coarser_faces.push(CoarserFace { face, free_tolerance_mm: f.free_tolerance });
         }
         let mut unknown = f.unchecked;
@@ -231,7 +234,10 @@ mod tests {
     fn only_faces_with_a_coarser_free_are_named() {
         let coarse = fabrication::FaceUndercut { free_tolerance: 0.2, ..free(2.0) };
         let sealed = fabrication::FaceUndercut { side_a: 0.0, sealed: 3.0, free_tolerance: 0.0, ..free(3.0) };
-        let r = reply("Block", [0.0, 0.0, 1.0], &found(vec![free(4.0), coarse, sealed], false));
+        // Nothing of these two is free.
+        let stuck = fabrication::FaceUndercut { side_a: 0.0, undercut: 2.0, at: Some([0.0; 3]), blocked_by: vec![0], ..coarse.clone() };
+        let unknown = fabrication::FaceUndercut { side_a: 0.0, unchecked: 2.0, ..coarse.clone() };
+        let r = reply("Block", [0.0, 0.0, 1.0], &found(vec![free(4.0), coarse, sealed, stuck, unknown], false));
         assert_eq!(r.free_tolerance_mm, 0.004);
         assert_eq!(serde_json::to_value(&r.coarser_faces).ok(), Some(json!([{"face": 1, "free_tolerance_mm": 0.2}])));
     }

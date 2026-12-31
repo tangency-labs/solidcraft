@@ -532,17 +532,13 @@ pub fn patches(
     let level = up.normalized();
     for corners in triangles {
         let [a, b, c] = corners;
-        let share = |normal: Vec3| {
-            let share = level.map_or(f64::NAN, |up| normal.dot(up));
-            if share.abs() <= angle { 0.0 } else { share }
-        };
-        let shares = corners.map(|corner| (corner.at, share(corner.normal)));
         let across = (b.at - a.at).cross(c.at - a.at);
-        let told = level.is_some()
-            && across.len().is_finite()
-            && corners.iter().all(|c| finite(c.at) && finite(c.normal))
-            && shares.iter().all(|(_, share)| share.is_finite());
-        if !told {
+        let usable = across.len().is_finite() && corners.iter().all(|c| finite(c.at));
+        // A normal too short or too long to have a direction says as little as one that is no
+        // number.
+        let normals = corners.map(|corner| corner.normal.normalized());
+        let (Some(up), [Some(out_a), Some(out_b), Some(out_c)], true) = (level, normals, usable)
+        else {
             found.push(Patch {
                 face,
                 solid,
@@ -551,12 +547,21 @@ pub fn patches(
                 error,
             });
             continue;
-        }
+        };
         let Some(normal) = across.normalized() else {
             continue;
         };
+        let share = |normal: Vec3| {
+            let share = normal.dot(up);
+            if share.abs() <= angle { 0.0 } else { share }
+        };
+        let shares = [
+            (a.at, share(out_a)),
+            (b.at, share(out_b)),
+            (c.at, share(out_c)),
+        ];
         // Out of the material, whichever way round the corners run.
-        let normal = if normal.dot(a.normal + b.normal + c.normal) < 0.0 {
+        let normal = if normal.dot(out_a + out_b + out_c) < 0.0 {
             -normal
         } else {
             normal
@@ -581,8 +586,8 @@ pub fn patches(
         }
         if edge_on {
             // Its own plane may lean where the surface doesn't.
-            let across = level.map(|up| normal - up * normal.dot(up));
-            let normal = across.and_then(Vec3::normalized).unwrap_or(normal);
+            let across = normal - up * normal.dot(up);
+            let normal = across.normalized().unwrap_or(normal);
             add(normal, normal, corners.map(|corner| corner.at).to_vec());
         }
     }
@@ -1194,6 +1199,9 @@ mod tests {
             (good, up, f64::INFINITY),
             (with(|c| c.normal.z = f64::NAN), up, CHORD),
             (with(|c| c.normal.x = f64::INFINITY), up, CHORD),
+            (with(|c| c.normal = v(0.0, 0.0, 0.0)), up, CHORD),
+            (with(|c| c.normal = v(0.0, 0.0, 1e-300)), up, CHORD),
+            (with(|c| c.normal = v(0.0, 0.0, 1e308)), up, CHORD),
             (with(|c| c.at.y = f64::NAN), up, CHORD),
             (with(|c| c.at.y = 1e200), up, CHORD),
         ];
