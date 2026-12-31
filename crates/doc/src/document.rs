@@ -13077,11 +13077,15 @@ impl Document {
         moved_from: Option<&Sketch>,
         analysis: solidcraft_sketch::Analysis,
     ) -> Result<solidcraft_sketch::SolveReport> {
+        // Where links moved the lines already, the labels still stand beside where they were.
+        let labels = solidcraft_sketch::angle_labels(moved_from.unwrap_or(sk));
         // The solve stops with the evaluation it runs for: the app's Cancel, a design that closed.
-        match solidcraft_kernel::stop_token() {
+        let report = match solidcraft_kernel::stop_token() {
             Some(token) => solidcraft_sketch::cancel::within(&token, || self.solve_sketch_settled(vals, sk, stored, moved_from, analysis)),
             None => self.solve_sketch_settled(vals, sk, stored, moved_from, analysis),
-        }
+        }?;
+        solidcraft_sketch::keep_angle_labels(sk, &labels);
+        Ok(report)
     }
 
     /// The solve, then again while the sketch's dimensions that use its own driven dimensions
