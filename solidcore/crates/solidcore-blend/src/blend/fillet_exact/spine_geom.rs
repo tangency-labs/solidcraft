@@ -4,8 +4,8 @@
 use crate::blend::fillet_exact::class::{lines_meet, BlendSpine, ExactBlend, QuadricKind};
 use crate::blend::fillet_exact::rational::{
     conic_param, conic_point, conic_segment, ellipse_param_about_axis, nodal_quartic,
-    plane_section_near, positive, rational_spine_parts, AnchoredSection, ConicKind, Segment,
-    ANCHOR_RATIO, MAX_SPINE_SEGMENTS, OP,
+    plane_section_near, positive, rational_spine_parts, AnchoredSection, ConicKind, NodalArc,
+    Segment, ANCHOR_RATIO, MAX_SPINE_SEGMENTS, OP,
 };
 use crate::blend::fillet_geom::p1::{FilletBrep, FilletGeomId};
 use crate::blend::fillet_solver::p1::{FilletSolverOps, FilletSurfaceGeneratorType};
@@ -360,6 +360,10 @@ pub fn calc_rational_spine_fillet_geom(
             if !positive(arc_q.gw(0.0).1 * w) || !positive(arc_q.gw(1.0).1 * w) {
                 ok = false;
             }
+            // Not upstream (solidcore#3750): the node can lie between two of those points
+            if !from_node && !to_node && node_within(&arc_q, 0.0, 1.0) {
+                ok = false;
+            }
             found = ok;
         }
         if !found {
@@ -384,16 +388,26 @@ pub fn calc_rational_spine_fillet_geom(
                 g * g0 > 0.0 && w * w0 > 0.0
             };
             let ext = s.surface_extension_factor;
+            // Not upstream (solidcore#3750): nor through the node between two of the points.
+            // From an end near it (a round that ends on a wall just before it fades out) both
+            // crossings of the node lay within one step, and the round ran on round the whole loop
+            let step = ext / 32.0;
             for kk in 1..=32 {
                 let sv = -ext * f64::from(kk) / 32.0;
-                if !s.extend_before || !clear(sv - ext / 32.0) {
+                if !s.extend_before
+                    || !clear(sv - ext / 32.0)
+                    || (!from_node && node_within(&arc_q, sv - step, sv + step))
+                {
                     break;
                 }
                 s0 = sv;
             }
             for kk in 1..=32 {
                 let sv = 1.0 + ext * f64::from(kk) / 32.0;
-                if !s.extend_after || !clear(sv + ext / 32.0) {
+                if !s.extend_after
+                    || !clear(sv + ext / 32.0)
+                    || (!to_node && node_within(&arc_q, sv - step, sv + step))
+                {
                     break;
                 }
                 s1 = sv;
@@ -406,6 +420,17 @@ pub fn calc_rational_spine_fillet_geom(
 
     let parts = rational_spine_parts(k, blend, segs, arc, tol)?;
     store_parts(ops.solver(), pseudo, fillet_geom, parts)
+}
+
+/// Whether the nodal quartic `arc` passes its node between the parameters `a` and `b`, where it is
+/// on the same side at both: `G` ([`NodalArc::gw`]) is a quadratic there, zero at the node. With
+/// `g0`, `2 g1` and `g2` its Bernstein coefficients on `[a, b]` (its ends, and `g1` from its middle)
+/// and the ends alike, it has its two zeros inside where `g1` is of the other sign and
+/// `g1^2 >= g0 g2`, and none otherwise. (Where the ends differ it passes the node too.)
+fn node_within(arc: &NodalArc, a: f64, b: f64) -> bool {
+    let [g0, middle, g2] = [a, 0.5 * (a + b), b].map(|t| arc.gw(t).0);
+    let g1 = 2.0 * middle - 0.5 * (g0 + g2);
+    g0 * g2 <= 0.0 || (g0 * g1 < 0.0 && g1 * g1 >= g0 * g2)
 }
 
 /// How far, in tolerances, a trace's end centre may lie from the point where its round fades
@@ -450,4 +475,48 @@ fn fade_points(blend: &ExactBlend, tol: f64) -> Option<[(Point3, Point3); 2]> {
         return None;
     }
     Some([1.0, -1.0].map(|side| (c + n * (side * face), c + n * (side * offset))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::node_within;
+    use crate::blend::fillet_exact::class::{BlendQuadric, QuadricKind};
+    use crate::blend::fillet_exact::rational::nodal_quartic;
+    use crate::math::{Point3, Vec3};
+
+    /// Two cylinders inside the plane x = 0, touching it and each other at the origin: of radius 2
+    /// about a line along z, of radius 1 about one at 45 degrees to it. Their curve through the
+    /// origin, `x` from the plane: `y = sqrt(4 - (x + 2)^2)` on the first, and
+    /// `y - z = sqrt(2) sqrt(1 - (x + 1)^2)` on the second.
+    ///
+    /// From an arc's end 0.01 from the plane the node is passed twice a little past that end, so
+    /// near that the curve is on the same side again a 64th of the arc's parameter on.
+    #[test]
+    fn a_node_just_past_an_arc_s_end_is_found_between_two_points_on_one_side() {
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        let cylinder = |x: f64, dir: Vec3, radius: f64| BlendQuadric {
+            kind: QuadricKind::Cylinder,
+            point: Point3::new(x, 0.0, 0.0),
+            dir,
+            radius,
+            ..BlendQuadric::default()
+        };
+        let first = cylinder(-2.0, Vec3::new(0.0, 0.0, 1.0), 2.0);
+        let second = cylinder(-1.0, Vec3::new(0.0, half, half), 1.0);
+        let at = |x: f64| {
+            let y = (4.0 - (x + 2.0) * (x + 2.0)).sqrt();
+            let across = (1.0 - (x + 1.0) * (x + 1.0)).sqrt();
+            Vec3::new(x, y, y - across / half)
+        };
+        let arc = |base| nodal_quartic(&first, &second, Point3::ZERO, at(-1.0), at(-0.01), base);
+        for base in [false, true] {
+            let arc = arc(base).unwrap();
+            assert!(!node_within(&arc, 0.0, 1.0), "base {base}");
+            assert!(node_within(&arc, 1.0, 1.0 + 1.0 / 32.0), "base {base}");
+            let side = |t: f64| arc.gw(t).0 > 0.0;
+            assert_eq!(side(1.0), side(1.5), "base {base}");
+        }
+        let arc = arc(true).unwrap();
+        assert_eq!(arc.gw(1.0).0 > 0.0, arc.gw(1.0 + 1.0 / 64.0).0 > 0.0);
+    }
 }
