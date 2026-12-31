@@ -190,6 +190,9 @@ pub struct Built {
     /// What a previewed blind hole says when it goes right through ([`solidcraft_engine::doc::FeatureResult::hole_past_body_note`]):
     /// the Hole window shows it.
     pub hole_past_body: Option<String>,
+    /// How a previewed boundary surface meets the faces beside its sides with tangent or curvature
+    /// continuity ([`solidcraft_engine::doc::Model::boundary_sides`]): its window shows each.
+    pub boundary_sides: Vec<solidcraft_engine::doc::BoundarySide>,
     /// Extent of what the preview shows (the view's depth range must cover it).
     pub bounds: Aabb3,
     /// The smallest and largest radius a fillet used when it reduced one too large for its edges
@@ -475,6 +478,8 @@ pub struct PreviewState {
     pub sealed: Vec<String>,
     /// What the previewed hole says of its depth (see [`Built::hole_past_body`]).
     pub hole_past_body: Option<String>,
+    /// How the previewed boundary surface meets its neighbours (see [`Built::boundary_sides`]).
+    pub boundary_sides: Vec<solidcraft_engine::doc::BoundarySide>,
     /// A preview is being computed.
     pub busy: bool,
     /// Extent of the preview scene.
@@ -771,6 +776,7 @@ impl PreviewState {
         self.warning = None;
         self.sealed.clear();
         self.hole_past_body = None;
+        self.boundary_sides = Vec::new();
         self.applied = None;
         self.stopped = None;
         self.placed = None;
@@ -915,6 +921,7 @@ impl PreviewState {
                 self.warning = b.warning;
                 self.sealed = b.sealed;
                 self.hole_past_body = b.hole_past_body;
+                self.boundary_sides = b.boundary_sides;
                 self.applied = b.applied;
                 self.stopped = b.stopped;
                 self.placed = b.placed;
@@ -972,6 +979,7 @@ impl PreviewState {
                 self.warning = None;
                 self.sealed.clear();
                 self.hole_past_body = None;
+                self.boundary_sides = Vec::new();
                 self.applied = None;
                 self.stopped = None;
                 self.placed = None;
@@ -1041,6 +1049,7 @@ impl PreviewState {
             self.refused = None;
             self.warning = None;
             self.hole_past_body = None;
+            self.boundary_sides = Vec::new();
             self.grown = None;
             // A constraint's reply says how free its part is with the inputs it was for: with other
             // picks it would describe the wrong rule, so the dialog falls back to the saved design.
@@ -2020,6 +2029,7 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
     // Read from the result, as a timeline edit's reply carries no warning.
     let past: Vec<&str> = features().filter_map(|id| p.model.result(id)?.hole_past_body_note()).collect();
     b.hole_past_body = (!past.is_empty()).then(|| past.join(" "));
+    b.boundary_sides = boundary_sides(&p);
     b.tapered = features()
         .find_map(|id| Some((id, result(id)?.tapered(id)?)))
         .map(|(id, tapers)| {
@@ -2144,7 +2154,14 @@ fn compute_tool_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors) -
         Err(_) => return WorkerResult::settled(Err("the preview failed".to_string())),
     };
     b.bounds = state_bounds(&tool.after);
+    b.boundary_sides = boundary_sides(&tool);
     WorkerResult::settled(Ok(b))
+}
+
+/// How the boundary surfaces the previewed commands make or edit meet the faces beside them.
+fn boundary_sides(p: &solidcraft_engine::Preview) -> Vec<solidcraft_engine::doc::BoundarySide> {
+    let features = p.replies.iter().filter_map(|r| r.get("feature").and_then(Value::as_u64));
+    features.flat_map(|id| p.model.boundary_sides(&p.doc, id).unwrap_or_default()).collect()
 }
 
 fn extrusion_params<'a>(id: &str, params: &'a Value) -> Option<&'a Value> {
@@ -2314,6 +2331,7 @@ fn preview_scene(sc: GpuScene) -> Built {
         warning: None,
         sealed: Vec::new(),
         hole_past_body: None,
+        boundary_sides: Vec::new(),
         bounds: Aabb3::EMPTY,
         applied: None,
         tapered: Vec::new(),
@@ -2959,6 +2977,7 @@ fn build_scene(
         warning: None,
         sealed: Vec::new(),
         hole_past_body: None,
+        boundary_sides: Vec::new(),
         bounds: Aabb3::EMPTY,
         applied: None,
         tapered: Vec::new(),
@@ -3739,6 +3758,7 @@ mod tests {
             warning: None,
             sealed: Vec::new(),
             hole_past_body: None,
+            boundary_sides: Vec::new(),
             bounds: Aabb3::EMPTY,
             applied: None,
             tapered: Vec::new(),

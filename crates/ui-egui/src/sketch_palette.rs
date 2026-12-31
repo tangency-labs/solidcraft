@@ -712,6 +712,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     // without the Dimension tool, so it never moves and can be set before the tool starts.
     let dim_auto = crate::dim_view::auto_place();
     let mut dim_auto_clicked = false;
+    // The middle for new dimension values (#26661), beside it: saved, unlike it.
+    let dim_centred = app.preferences.dimension_values_centred;
+    let mut dim_centred_clicked = false;
     // Project to Surface's direction (#6994): along this sketch's normal or along that of the
     // sketch each curve is drawn in. A mode of the tool, kept for the next time it runs.
     let surface_along = app.tool.as_ref().filter(|t| t.cmd == "sketch.project_to_surface").map(|_| crate::sketch_tools::surface_along_curves());
@@ -1002,7 +1005,14 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
                 dim_auto,
                 tr!("ui.palette_dimension_auto_place_tip"),
             );
-            // A click on it leaves a value being typed open, as the orientation row does.
+            dim_centred_clicked = crate::ui_kit::checkbox_row_with_help(
+                ui,
+                "dimension_values_centred",
+                tr!("ui.palette_dimension_values_centred"),
+                dim_centred,
+                tr!("ui.palette_dimension_values_centred_tip"),
+            );
+            // A click on either leaves a value being typed open, as the orientation row does.
             // only its visible part: the palette scrolls, and a row scrolled out of view must not
             // take canvas clicks below a short palette (#29994 review)
             auto_row = Some(egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.min_rect().bottom()).intersect(ui.clip_rect()));
@@ -1222,6 +1232,10 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     if dim_auto_clicked {
         crate::dim_view::set_auto_place(!dim_auto);
+        crate::dim_view::restore_edit_focus(&ctx);
+    }
+    if dim_centred_clicked {
+        app.preferences.dimension_values_centred = !dim_centred;
         crate::dim_view::restore_edit_focus(&ctx);
     }
     if let Some(choice) = chosen_dim_orientation {
