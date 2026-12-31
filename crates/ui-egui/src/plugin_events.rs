@@ -142,7 +142,7 @@ fn open_plugins(app: &SolveApp) -> std::collections::BTreeSet<String> {
     }
     if let Some(integration) = &app.panel_runtime {
         for panel in app.session.plugin_panels() {
-            if crate::plugin_workspaces::panel_allowed(app, &panel.plugin, &panel.panel.id)
+            if crate::plugin_workspaces::panel_access(app, &panel.plugin, &panel.panel.id) != crate::plugin_workspaces::PanelAccess::Hidden
                 && crate::panel_runtime::plugin_instance(&panel.plugin, &panel.panel)
                     .ok()
                     .is_some_and(|id| integration.runtime().layout().layout().instance(&id).is_ok_and(|instance| instance.requested_open))
@@ -241,6 +241,12 @@ pub(crate) fn drain(app: &mut SolveApp) -> Result<(), String> {
         completed(app, job, state);
     }
     Ok(())
+}
+
+/// No change of the design is on its way to the listeners.
+#[cfg(test)]
+pub(crate) fn idle(app: &SolveApp) -> bool {
+    app.plugins.events.pending.is_none() && app.plugins.events.job.is_none()
 }
 
 pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {

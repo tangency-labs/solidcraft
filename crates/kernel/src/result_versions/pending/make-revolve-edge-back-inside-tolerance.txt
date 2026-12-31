@@ -1,1 +1,0 @@
-make: a revolve short of a whole turn that brings a straight profile edge back within the intersection tolerance of where it started, along its whole length, is refused by name with the angle that builds, where it gave an open shell or a body the check refuses (#32255)

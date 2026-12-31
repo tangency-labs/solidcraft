@@ -458,9 +458,209 @@ fn beads_round_an_outside_corner_wrap_by_default_and_mitre_when_asked() {
     assert_eq!(part.to_smb(false).unwrap(), before, "the part changed");
 }
 
+/// A bar 20 square and 20 high on a plate, two parts, its upright edge at `x = y = 40` rounded to
+/// `r` (0: sharp); the joints along its sides at `y = 40` and `x = 40`, from that corner on, at
+/// `beads`' sizes (the first leg on the plate) and faces, and the face of the round.
+#[allow(clippy::type_complexity)]
+fn round_a_bar(
+    r: f64,
+    beads: [(Size, BeadFace); 2],
+) -> (
+    [(Body, solidcore_ops::Order); 2],
+    [(Placed, BeadFace); 2],
+    Option<[usize; 2]>,
+) {
+    let bar = make_box([40.0, 40.0, 10.0], [20.0, 20.0, 20.0]).unwrap();
+    if r > 0.0 {
+        let e = edge_at(&bar, [40.0, 40.0, 20.0]);
+        solidcore_ops::blend(
+            &bar,
+            solidcore_ops::Blend::Round,
+            &[e],
+            &[r],
+            &[],
+            solidcore_ops::Corners::Filled,
+        )
+        .unwrap();
+    }
+    let plate = make_box([0.0; 3], [100.0, 100.0, 10.0]).unwrap();
+    let (top, plate_order) = record_face_at(&plate, [10.0, 10.0, 10.0]);
+    let (wall_a, bar_order) = record_face_at(&bar, [55.0, 40.0, 20.0]);
+    let (wall_b, _) = record_face_at(&bar, [40.0, 55.0, 20.0]);
+    let round = (r > 0.0).then(|| {
+        let d = 40.0 + r - r * std::f64::consts::FRAC_1_SQRT_2;
+        [0, record_face_at(&bar, [d, d, 20.0]).0]
+    });
+    let from = 40.0 + r;
+    let [(size_a, face_a), (size_b, face_b)] = beads;
+    let joint = |wall, line, size| {
+        Placed::Between(Between {
+            parts: [1, 0],
+            faces: [top, wall],
+            line,
+            size,
+        })
+    };
+    let a = joint(wall_a, [[from, 40.0, 10.0], [60.0, 40.0, 10.0]], size_a);
+    let b = joint(wall_b, [[40.0, from, 10.0], [40.0, 60.0, 10.0]], size_b);
+    (
+        [(bar, bar_order), (plate, plate_order)],
+        [(a, face_a), (b, face_b)],
+        round,
+    )
+}
+
+/// The piece round the corner between two separate beads of different size, at a sharp edge and
+/// round one of radius 4 (his answer of 24 Dec on w591): throats 5 and 3 flat, unequal legs that
+/// cross over (8 on the plate and 4 up, 3 and 5), a convex face beside a concave one and beside a
+/// flat one, and equal legs 6 round the radius, the section's revolve (Pappus: `pi / 2 * 18 * (4 +
+/// 2)`). The other volumes are the written-out faces' (`z` over the plate, and apart from it the
+/// divergence theorem; both agree to 1e-9), integrated outside this code. One of another order is
+/// the same body. It is one sound body with its two beads: their volumes add up, nothing shared.
+#[test]
+fn a_corner_piece_grows_from_one_bead_s_size_to_the_other_s() {
+    use solidcore_ops::bead::corner_between;
+    let flat = BeadFace::Arc(0.0);
+    let throats = [(Size::Throat(5.0), flat), (Size::Throat(3.0), flat)];
+    let crossing = [
+        (Size::Legs([8.0, 4.0]), flat),
+        (Size::Legs([3.0, 5.0]), flat),
+    ];
+    let bent = [
+        (Size::Legs([7.0; 2]), BeadFace::Arc(0.7)),
+        (Size::Legs([4.0; 2]), BeadFace::Arc(-0.3)),
+    ];
+    let to_flat = [bent[0], (Size::Legs([4.0; 2]), flat)];
+    let same = [(Size::Legs([LEG; 2]), flat); 2];
+    let revolve = std::f64::consts::FRAC_PI_2 * 18.0 * 6.0;
+    for (name, r, sizes, want) in [
+        ("throats 5 and 3", 0.0, throats, 47.657_741_008),
+        ("throats 5 and 3, round", 4.0, throats, 150.471_891_230),
+        ("crossing legs", 0.0, crossing, 32.971_511_988),
+        ("crossing legs, round", 4.0, crossing, 109.298_939_348),
+        ("convex to concave", 0.0, bent, 48.449_372_312),
+        ("convex to concave, round", 4.0, bent, 154.232_760_035),
+        ("convex to flat, round", 4.0, to_flat, 162.293_507_634),
+        ("the same, round", 4.0, same, revolve),
+    ] {
+        let near = |got: f64, want: f64| (got - want).abs() <= 1e-7 * want;
+        let (parts, beads, round) = round_a_bar(r, sizes);
+        let parts = [(&parts[0].0, &parts[0].1), (&parts[1].0, &parts[1].1)];
+        let before = [
+            parts[0].0.to_smb(false).unwrap(),
+            parts[1].0.to_smb(false).unwrap(),
+        ];
+        let piece =
+            corner_between(&parts, beads, round).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        piece
+            .check_solid()
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let v = piece.volume(1e-10).unwrap();
+        assert!(near(v, want), "{name}: {v} {want}");
+        let turned = corner_between(&parts, [beads[1], beads[0]], round).unwrap();
+        let back = turned.volume(1e-10).unwrap();
+        assert!(near(back, want), "{name}, the other way: {back} {want}");
+        let after = [
+            parts[0].0.to_smb(false).unwrap(),
+            parts[1].0.to_smb(false).unwrap(),
+        ];
+        assert_eq!(after, before, "{name}: a part changed");
+
+        let mut all = vec![piece];
+        let mut sum = want;
+        for (joint, face) in beads {
+            let bead = weld_among(&parts, &[joint], face, &[], [End::Square; 2]).unwrap();
+            sum += bead.volume(1e-10).unwrap();
+            all.push(bead);
+        }
+        let all = union_all(all).unwrap_or_else(|e| panic!("{name}, united: {e:?}"));
+        all.check_solid()
+            .unwrap_or_else(|e| panic!("{name}, united: {e:?}"));
+        assert_eq!(all.solid_count().unwrap(), 1, "{name}: not joined");
+        let v = all.volume(1e-10).unwrap();
+        assert!((v - sum).abs() <= 1e-6 * sum, "{name}, united: {v} {sum}");
+    }
+}
+
+/// Where the corner piece runs: throats 5 and 3 flat, the throat at 45 degrees round the corner is
+/// 3.86 at the sharp edge and 3.92 round the radius of 4 (from the written-out face), so 3.7 is
+/// inside and 4.1 outside; and at a sharp edge it is the corner one weld of both sizes builds.
+#[test]
+fn a_corner_piece_s_throat_lies_between_the_two_beads_throats() {
+    use solidcore_ops::bead::corner_between;
+    let flat = BeadFace::Arc(0.0);
+    let sizes = [(Size::Throat(5.0), flat), (Size::Throat(3.0), flat)];
+    let c = std::f64::consts::FRAC_1_SQRT_2;
+    for r in [0.0, 4.0] {
+        let (parts, beads, round) = round_a_bar(r, sizes);
+        let parts = [(&parts[0].0, &parts[0].1), (&parts[1].0, &parts[1].1)];
+        let piece = corner_between(&parts, beads, round).unwrap();
+        // `a` along the bisector of the section at 45 degrees, from the edge's foot
+        let at = |a: f64| {
+            let d = 40.0 + r - (r + a * c) * c;
+            [d, d, 10.0 + a * c]
+        };
+        let got: Vec<PointClass> = piece
+            .classify_points(&[at(3.7), at(4.1)])
+            .unwrap()
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(got, [PointClass::Inside, PointClass::Outside], "r {r}");
+        if r == 0.0 {
+            let joints = beads.map(|(joint, _)| joint);
+            let whole = weld_among(&parts, &joints, flat, &[], [End::Square; 2]).unwrap();
+            // the beads: `a^2` a mm (legs `a sqrt 2` at 90 degrees) along 20 each
+            let want = 20.0 * (25.0 + 9.0) + piece.volume(1e-10).unwrap();
+            let v = whole.volume(1e-10).unwrap();
+            assert!((v - want).abs() <= 1e-7 * want, "{v} {want}");
+        }
+    }
+}
+
+/// What the corner piece refuses, each with an error to tell by: beads with no common corner (the
+/// rounded bar's round not named), a `round` that is no cylinder, a face index past the record, a
+/// concave face deep enough to cut into the plate (3 over a chord of `5 sqrt 2 * sqrt 2 = 10`; the
+/// bound at toes of 45 degrees is `5 tan(22.5) = 2.07`), and two halves beside an arc. Two halves
+/// beside a flat face build.
+#[test]
+fn a_corner_piece_not_built_is_refused_by_its_reason() {
+    use solidcore_ops::bead::corner_between;
+    let flat = BeadFace::Arc(0.0);
+    let legs = Size::Legs([5.0 * std::f64::consts::SQRT_2; 2]);
+    let build = |r: f64, faces: [BeadFace; 2], named: Option<Option<[usize; 2]>>| {
+        let (parts, beads, round) = round_a_bar(r, faces.map(|face| (legs, face)));
+        let parts = [(&parts[0].0, &parts[0].1), (&parts[1].0, &parts[1].1)];
+        corner_between(&parts, beads, named.unwrap_or(round))
+    };
+    let halves = BeadFace::Halves([0.4, -0.2]);
+    for (name, got) in [
+        ("the round not named", build(4.0, [flat; 2], Some(None))),
+        ("a flat round", build(0.0, [flat; 2], Some(Some([1, 0])))),
+    ] {
+        assert!(matches!(got, Err(Error::Refused { .. })), "{name}: {got:?}");
+    }
+    let past = build(4.0, [flat; 2], Some(Some([0, 99])));
+    assert!(matches!(past, Err(Error::Argument)), "{past:?}");
+    for (name, faces) in [
+        ("too deep", [BeadFace::Arc(-3.0), flat]),
+        ("two halves beside an arc", [halves, BeadFace::Arc(0.5)]),
+    ] {
+        for r in [0.0, 4.0] {
+            let got = build(r, faces, None);
+            assert!(
+                matches!(got, Err(Error::BlendFailed { .. })),
+                "{name}, r {r}: {got:?}"
+            );
+        }
+    }
+    let piece = build(4.0, [halves, flat], None).unwrap();
+    piece.check_solid().unwrap();
+}
+
 /// All round a block's foot on a plate with one corner picked to mitre (pg2 W2): that corner
 /// mitred (`L^3 / 3`), the other three wrapped (the section turned a quarter, Pappus), and the
-/// four corners read back, each one where a mitre builds.
+/// four corners read back, each one where a mitre builds; every toe is proved on its face.
 #[test]
 fn single_outside_corners_meet_as_asked_and_read_back() {
     use solidcore_ops::bead::{weld_body_within, OutsideCorners};
@@ -488,7 +688,7 @@ fn single_outside_corners_meet_as_asked_and_read_back() {
         at: vec![(picked, OutsideCorner::Mitre)],
         read: true,
     };
-    let (bead, reads) = weld_body_within(
+    let (bead, reads, toes) = weld_body_within(
         &part,
         &order,
         &runs,
@@ -504,6 +704,7 @@ fn single_outside_corners_meet_as_asked_and_read_back() {
     let want = 4.0 * LEG * LEG / 2.0 * 20.0 + 3.0 * wrap + LEG * LEG * LEG / 3.0;
     let v = bead.volume(1e-12).unwrap();
     assert!(close(v, want), "{v} {want}");
+    assert!(toes.is_empty(), "{toes:?}");
     assert_eq!(reads.len(), 4, "{reads:?}");
     assert!(reads.iter().all(|r| r.mitre_builds), "{reads:?}");
     let mitred: Vec<_> = reads.iter().filter(|r| r.mitred).collect();
@@ -511,6 +712,92 @@ fn single_outside_corners_meet_as_asked_and_read_back() {
         mitred.len() == 1 && mitred[0].at.iter().zip(picked).all(|(a, b)| close(*a, b)),
         "{reads:?}"
     );
+}
+
+/// A wall 10 thick on a base of one part, welded on both sides: legs of 5 on the one, legs of 35
+/// on the other, whose toe on the base runs over a notch 1 mm wide 30 mm from the joint, between
+/// the stations the toes are read at (every 3.125 mm along the 100 mm joint). Both beads are built
+/// whole, (5 x 5 + 35 x 35) / 2 along 100 mm = 62500 mm3, and the second joint asked is told with a
+/// point of the notch, by [`weld_body_within`] and by [`weld_among_within`] alike; the first is
+/// not.
+#[test]
+fn a_toe_not_proved_on_its_face_is_built_and_told_by_its_joint() {
+    use solidcore_ops::bead::weld_body_within;
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    let base = make_box([-50.0, 0.0, 0.0], [110.0, LENGTH, 10.0]).unwrap();
+    let wall = make_box([0.0, 0.0, 10.0], [10.0, LENGTH, 40.0]).unwrap();
+    let notch = make_box([40.0, 51.0, -1.0], [21.0, 1.0, 12.0]).unwrap();
+    let part = union_all(vec![base, wall]).unwrap();
+    let part = boolean(part, notch, BooleanOp::Subtract).unwrap().unwrap();
+    let order = record_edge_at(&part, [0.0, 50.0, 10.0]).1;
+    let run = |x: f64, leg: f64| Run {
+        edge: record_edge_at(&part, [x, 50.0, 10.0]).0,
+        faces: None,
+        size: Size::Legs([leg; 2]),
+    };
+    let runs = [run(0.0, 5.0), run(10.0, 35.0)];
+    let (ends, wrap) = ([End::Square; 2], OutsideCorner::Wrap);
+    let (one, _, of_one) =
+        weld_body_within(&part, &order, &runs, 0.0, &[], &[], ends, wrap).unwrap();
+    let placed = runs.map(|run| Placed::Run { part: 0, run });
+    let (among, .., of_among) =
+        weld_among_within(&[(&part, &order)], &placed, 0.0, &[], ends, &[], wrap).unwrap();
+    for (bead, toes) in [(one, of_one), (among, of_among)] {
+        let v = bead.volume(1e-9).unwrap();
+        assert!((v - 62_500.0).abs() <= 1e-5 * 62_500.0, "{v}");
+        assert_eq!(toes.len(), 1, "{toes:?}");
+        let ([x, y, z], tol) = (toes[0].at.unwrap(), 1e-6);
+        assert_eq!(toes[0].joint, 1, "{toes:?}");
+        assert!(
+            (40.0 - tol..=45.0).contains(&x)
+                && (51.0 - tol..=52.0 + tol).contains(&y)
+                && (z - 10.0).abs() < tol,
+            "{toes:?}"
+        );
+    }
+}
+
+/// A bead's toe over a notch on a body read from a record, as every body of the app is: its lines are
+/// unbounded there, and the toe's proof stopped at its limit beside the notch. The wall's left foot at
+/// x = 45, a notch 1 mm wide from the base's edge to x = 15, 30 mm from the joint, legs of 35: the toe
+/// lies at x = 10, over the notch. Once the notch lies between two of the stations the toe is read at
+/// (every 3.125 mm along the 100 mm joint: 50 and 53.125), once over the one at 50. The bead is built
+/// whole, 35 x 35 / 2 along 100 mm = 61250 mm3, and told once, with a point of the notch's rim.
+#[test]
+fn a_toe_over_a_notch_of_a_body_from_a_record_is_told_once_with_its_place() {
+    use solidcore_ops::bead::weld_body_within;
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    for from in [51.0, 49.5] {
+        let base = make_box([0.0, 0.0, 0.0], [100.0, LENGTH, 10.0]).unwrap();
+        let wall = make_box([45.0, 0.0, 10.0], [10.0, LENGTH, 50.0]).unwrap();
+        let notch = make_box([-1.0, from, -1.0], [16.0, 1.0, 12.0]).unwrap();
+        let made = union_all(vec![base, wall]).unwrap();
+        let made = boolean(made, notch, BooleanOp::Subtract).unwrap().unwrap();
+        let (record, _) = made.to_record().unwrap();
+        let (part, _) = Body::from_record(&record, true).unwrap();
+        let (edge, order) = record_edge_at(&part, [45.0, 60.0, 10.0]);
+        let run = Run {
+            edge,
+            faces: None,
+            size: Size::Legs([35.0; 2]),
+        };
+        let (ends, wrap) = ([End::Square; 2], OutsideCorner::Wrap);
+        let (bead, _, toes) =
+            weld_body_within(&part, &order, &[run], 0.0, &[], &[], ends, wrap).unwrap();
+        let v = bead.volume(1e-9).unwrap();
+        assert!(
+            (v - 61_250.0).abs() <= 1e-5 * 61_250.0,
+            "a notch at {from}: {v}"
+        );
+        assert_eq!(toes.len(), 1, "a notch at {from}: {toes:?}");
+        let ([x, y, z], tol) = (toes[0].at.unwrap(), 1e-6);
+        assert!(
+            (10.0..=15.0 + tol).contains(&x)
+                && (from - tol..=from + 1.0 + tol).contains(&y)
+                && (z - 10.0).abs() < tol,
+            "a notch at {from}: {toes:?}"
+        );
+    }
 }
 
 #[test]
@@ -2120,16 +2407,10 @@ fn a_weld_round_a_branch_tube_on_a_main_tube_stops_where_the_faces_open_past_135
     })];
     let limit = 3.0 * std::f64::consts::FRAC_PI_4;
     let ends = [End::Square; 2];
-    let (bead, stops, _) = weld_among_within(
-        &parts,
-        &joints,
-        0.0,
-        &[],
-        ends,
-        &[Some(limit)],
-        OutsideCorner::default(),
-    )
-    .unwrap_or_else(|e| panic!("{e:?}"));
+    let wrap = OutsideCorner::Wrap;
+    let (bead, stops, ..) =
+        weld_among_within(&parts, &joints, 0.0, &[], ends, &[Some(limit)], wrap)
+            .unwrap_or_else(|e| panic!("{e:?}"));
     bead.check_solid().unwrap();
     assert_eq!(stops.len(), 4, "{stops:?}");
     for s in &stops {
@@ -2142,17 +2423,9 @@ fn a_weld_round_a_branch_tube_on_a_main_tube_stops_where_the_faces_open_past_135
         );
     }
     let plain = weld_among(&parts, &joints, 0.0, &[], ends);
-    let unasked = weld_among_within(
-        &parts,
-        &joints,
-        0.0,
-        &[],
-        ends,
-        &[],
-        OutsideCorner::default(),
-    );
+    let unasked = weld_among_within(&parts, &joints, 0.0, &[], ends, &[], wrap);
     match (plain, unasked) {
-        (Ok(a), Ok((b, told, _))) => {
+        (Ok(a), Ok((b, told, ..))) => {
             assert!(told.is_empty(), "{told:?}");
             assert_eq!(a.volume(1e-9).unwrap(), b.volume(1e-9).unwrap());
         }

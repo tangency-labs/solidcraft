@@ -261,6 +261,19 @@ fn child() {
             }
             assert_eq!(s.doc.features.len(), 1, "the design is unchanged");
         }
+        // A design with a kernel of its own, beside a program on solidcore: a panic in a command,
+        // then the process dies in a command on the design, or in one on a copy of it.
+        "own_kernel" | "own_kernel_copy" => {
+            let probe = solidcraft_kernel::held_kernel::WorkKernel::only(std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel));
+            let mut doc = (*s.doc).clone();
+            doc.runs_on = solidcraft_doc::kernel_stamp::RunsOn::only(probe);
+            s.doc = std::sync::Arc::new(doc);
+            assert!(s.execute("diagnostics.crash_test", &json!({"mode": "panic"})).is_err());
+            if mode == "own_kernel_copy" {
+                s = s.scratch();
+            }
+            let _ = s.execute("diagnostics.crash_test", &json!({"mode": "abort"}));
+        }
         "drawing" => {
             s.execute("drawing.create", &json!({"name": "Broken"})).unwrap();
             let mut doc = (*s.doc).clone();
@@ -382,6 +395,14 @@ fn child() {
             #[cfg(not(unix))]
             end_session();
             println!("CLEAN_READ_ONLY_OK");
+        }
+        // A caught failure the caller expects, then another panic inside such a call.
+        "expected" => {
+            let known = |m: &str| m == "no panel 7";
+            assert!(std::panic::catch_unwind(|| expected::<()>(known, || panic!("no panel 7"))).is_err());
+            assert!(list(&dir).is_empty(), "the expected panic is not a crash");
+            assert!(std::panic::catch_unwind(|| expected::<()>(known, || panic!("another failure 9"))).is_err());
+            println!("EXPECTED_OK");
         }
         // A second install in the same process: the journal it opens is an orphan.
         "install_twice" => {
@@ -610,6 +631,17 @@ fn a_panic_outside_commands_is_reported() {
     let _ = fs::remove_dir_all(&d);
 }
 
+/// #37497: a panic the caller catches and reports itself is not offered as a crash.
+#[test]
+fn an_expected_panic_writes_no_report() {
+    let d = fresh_dir("expected");
+    let (out, ok) = run_child(&d, "expected");
+    assert!(ok && out.contains("EXPECTED_OK"), "{out}");
+    let (_, v) = only_report(&d);
+    assert_eq!(v["message"], "another failure 9");
+    let _ = fs::remove_dir_all(&d);
+}
+
 #[test]
 fn a_known_panic_that_ends_the_app_is_counted_not_reported_again_as_an_unclean_exit() {
     let d = fresh_dir("repeat");
@@ -761,6 +793,23 @@ fn different_exit_codes_between_commands_keep_separate_reports() {
     assert!(reports.iter().any(|s| s.count == 1 && s.message.contains("exit code 1)")));
     assert!(reports.iter().any(|s| s.count == 2 && s.message.contains("exit code 0xC0000005")));
     let _ = fs::remove_dir_all(&d);
+}
+
+/// A crash report names the kernel of the design it happened in, whatever the program runs on:
+/// for a panic caught in a command, and for a run that died in a command on the design or on a
+/// copy of it.
+#[test]
+fn a_crash_report_names_the_kernel_of_the_design() {
+    for mode in ["own_kernel", "own_kernel_copy"] {
+        let d = fresh_dir(mode);
+        assert!(!run_child(&d, mode).1, "the child aborted");
+        assert!(run_child(&d, "none").1);
+        let kernels: std::collections::BTreeMap<String, Value> =
+            list(&d).into_iter().map(|s| (s.kind.clone(), read(&d, &s.id).unwrap()["kernel"]["route"].clone())).collect();
+        let want = ["command_panic", "unclean_exit"].map(|kind| (kind.to_string(), json!("all probe")));
+        assert_eq!(kernels, want.into(), "{mode}");
+        let _ = fs::remove_dir_all(&d);
+    }
 }
 
 #[test]
@@ -1110,7 +1159,7 @@ fn startup_steps_survive_a_rebase_and_running_ends_startup() {
     let mut j = Journal::open(&d, &build(), now());
     j.phase = Some(json!({"phase": "first frame", "ms": 5}).to_string());
     j.environment = Some(json!({"environment": "Renderer: X"}).to_string());
-    j.rebase(&json!("new"), 1, None);
+    j.start_at(&json!("new"), 1, None, None);
     // Read through the journal's own handle, as `read_live_journal` does: Windows refuses a
     // second handle on a live journal's locked range (#1448).
     let r = read_journal_file(j.file.as_ref().unwrap().try_clone().unwrap());

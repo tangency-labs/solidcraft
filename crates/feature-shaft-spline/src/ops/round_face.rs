@@ -133,17 +133,17 @@ pub fn beside_clear(body: &Body, seat: &SeatFrame, radius: f64, within: f64) -> 
 /// the body on the seat's cylinder is bounded only by circles across the axis on that cylinder
 /// (its ends) and by straight lines along the axis (seams). A hole across a shaft, a flat, a
 /// keyway or a set screw's hole in a hub that opens in the face leaves other edges in it. The
-/// faces and edges are read off the body's record; an edge of a cylinder's face held as a curve
+/// faces and edges are asked of the body; an edge of a cylinder's face held as a curve
 /// other than a circle or a line is read from [`BAND_EDGE_POINTS`] points along it.
 ///
 /// # Errors
 ///
-/// [`RoundFaceRefusal::Faces`] where the body's record or the points along an edge could not be
+/// [`RoundFaceRefusal::Faces`] where the body's faces or the points along an edge could not be
 /// read; [`RoundFaceRefusal::NoBand`] where no face of the body lies on the seat's cylinder;
 /// [`RoundFaceRefusal::Number`] and [`RoundFaceRefusal::Seat`] for a radius or a seat the kernel
 /// refuses.
 pub fn whole_band(body: &Body, seat: &SeatFrame, radius: f64) -> std::result::Result<bool, RoundFaceRefusal> {
-    let mut faces = convert::band_faces(body.try_record().map_err(|_| RoundFaceRefusal::Faces)?);
+    let mut faces = convert::band_faces(body).ok_or(RoundFaceRefusal::Faces)?;
     for face in faces.iter_mut().filter(|f| f.cylinder.is_some()) {
         for edge in face.edges.iter_mut().filter(|e| e.circle.is_none() && !e.line) {
             edge.points = edge_points(body, edge.index, BAND_EDGE_POINTS).ok_or(RoundFaceRefusal::Faces)?;
@@ -282,6 +282,62 @@ mod tests {
         assert_eq!(stands_over(&body, &seat, 10.0, 10.0, 30.0, 35.0), Ok(10.0));
         // A face the body does not have: no band to read.
         assert_eq!(whole_band(&body, &seat, 4.0), Err(RoundFaceRefusal::NoBand));
+    }
+
+    /// A seam whose ends the kernel does not give is a face that cannot be read, not one that cuts
+    /// the band; rims are read from their circles alone.
+    #[test]
+    fn a_seam_without_its_ends_is_not_read_as_an_open_band() {
+        use solidcraft_kernel::api::{BackendError, BackendId, EdgeExact, Exported, FaceExact, HeldBody, HeldCurve, HeldTopology};
+        #[derive(Debug)]
+        struct Exact(EdgeExact);
+        impl HeldCurve for Exact {
+            fn interval(&self) -> [f64; 2] {
+                self.0.interval
+            }
+            fn point(&self, _t: f64) -> Option<[f64; 3]> {
+                None
+            }
+            fn tangent(&self, _t: f64) -> Option<[f64; 3]> {
+                None
+            }
+            fn exact(&self) -> Option<EdgeExact> {
+                Some(self.0.clone())
+            }
+        }
+        /// The shaft in a kernel that gives its vertices or not, and no record.
+        #[derive(Debug)]
+        struct Held(Body, bool);
+        impl HeldBody for Held {
+            fn backend(&self) -> BackendId {
+                BackendId("ends")
+            }
+            fn export(&self) -> std::result::Result<Exported, BackendError> {
+                Err(BackendError::Invalid("no record".into()))
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn topology(&self) -> Option<std::result::Result<HeldTopology, BackendError>> {
+                Some(Ok(solidcraft_kernel::api::topology::of_record(self.0.record())))
+            }
+            fn face_exact(&self, face: u64) -> Option<std::result::Result<FaceExact, BackendError>> {
+                self.0.face_exact(usize::try_from(face).ok()?).map(Ok)
+            }
+            fn edge_curve(&self, edge: u64) -> Option<std::result::Result<Box<dyn HeldCurve>, BackendError>> {
+                let curve = self.0.edge_exact(usize::try_from(edge).ok()?)?;
+                Some(Ok(Box::new(Exact(curve))))
+            }
+            fn vertex_point(&self, vertex: u64) -> Option<std::result::Result<[f64; 3], BackendError>> {
+                let p = self.0.vertex_point(usize::try_from(vertex).ok()?).filter(|_| self.1)?;
+                Some(Ok([p.x, p.y, p.z]))
+            }
+        }
+        let seat = seat_at(0.0, 10.0, 30.0);
+        for (ends, answer) in [(true, Ok(true)), (false, Err(RoundFaceRefusal::Faces))] {
+            let body = Body::held(std::sync::Arc::new(Held(shaft(), ends)));
+            assert_eq!(whole_band(&body, &seat, 10.0), answer, "ends given: {ends}");
+        }
     }
 
     #[test]

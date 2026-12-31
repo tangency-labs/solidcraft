@@ -1,0 +1,37 @@
+{
+  "en": {
+    "forms.point_snap.enabled": "Snap to points",
+    "forms.point_snap.help": "While a drag in the view plane or on the gizmo's center moves the selection, a moving point that comes within a few pixels of another point lands exactly on it: another point of the Form, a corner, edge middle or center of a shown body, or a point of a shown sketch. Arrows, plane squares and Shift extrusion keep their step snapping. Ctrl/Cmd bypasses snapping; Alt also bypasses it when enabled in the existing manipulator preference."
+  },
+  "en-GB": {
+    "forms.point_snap.help": "While a drag in the view plane or on the gizmo's centre moves the selection, a moving point that comes within a few pixels of another point lands exactly on it: another point of the Form, a corner, edge middle or centre of a shown body, or a point of a shown sketch. Arrows, plane squares and Shift extrusion keep their step snapping. Ctrl/Cmd bypasses snapping; Alt also bypasses it when enabled in the existing manipulator preference."
+  },
+  "ar": {
+    "forms.point_snap.enabled": "الالتقاط بالنقاط",
+    "forms.point_snap.help": "أثناء سحب التحديد في مستوى العرض أو من مركز أداة التحكّم، تستقر النقطة المتحركة تمامًا على نقطة أخرى عندما تقترب منها بضع بكسلات: نقطة أخرى من الشكل الحر، أو زاوية أو منتصف حافة أو مركز لجسم ظاهر، أو نقطة من رسم ظاهر. تحتفظ الأسهم ومربعات المستويات والبثق باستخدام Shift بالتقاط الخطوات. اضغط Ctrl/Cmd لتجاوز الالتقاط. ويمكن تجاوزه باستخدام Alt أيضًا إذا كان مفعّلًا في إعداد أداة التحكّم الحالي."
+  },
+  "de": {
+    "forms.point_snap.enabled": "An Punkten einrasten",
+    "forms.point_snap.help": "Während ein Ziehen in der Ansichtsebene oder an der Mitte des Manipulators die Auswahl bewegt, landet ein bewegter Punkt genau auf einem anderen Punkt, sobald er ihm auf wenige Pixel nahekommt: einem anderen Punkt der Form, einer Ecke, Kantenmitte oder einem Mittelpunkt eines sichtbaren Körpers oder einem Punkt einer sichtbaren Skizze. Pfeile, Ebenenquadrate und Extrudieren mit Umschalt behalten ihr Schrittraster. Strg/Cmd setzt das Einrasten aus; Alt ebenfalls, wenn die vorhandene Manipulator-Einstellung dies erlaubt."
+  },
+  "he": {
+    "forms.point_snap.enabled": "הצמדה לנקודות",
+    "forms.point_snap.help": "בזמן שגרירה במישור התצוגה או במרכז כלי המניפולציה מזיזה את הבחירה, נקודה נעה שמתקרבת לנקודה אחרת למרחק של כמה פיקסלים נוחתת בדיוק עליה: נקודה אחרת של הצורה החופשית, פינה, אמצע קצה או מרכז של גוף מוצג, או נקודה של סקיצה מוצגת. החצים, ריבועי המישורים והשליפה עם Shift שומרים על הצמדת המרווח שלהם. Ctrl או Cmd עוקפים את ההצמדה. Alt עוקף אותה כשהאפשרות המתאימה מופעלת בהגדרות כלי המניפולציה."
+  },
+  "ja": {
+    "forms.point_snap.enabled": "点にスナップ",
+    "forms.point_snap.help": "ビュー平面内のドラッグまたはマニピュレータ中心のドラッグで選択を動かしているとき、動いている点が別の点に数ピクセルまで近づくと、その点にぴったり重なります。対象はフォームの他の点、表示中のボディの角・エッジの中点・中心、表示中のスケッチの点です。矢印、平面の四角形、Shiftによる押し出しは増分スナップのままです。Ctrl/Cmdで解除し、既存のマニピュレータ設定が有効ならAltでも解除します。"
+  },
+  "ko": {
+    "forms.point_snap.enabled": "점에 스냅",
+    "forms.point_snap.help": "뷰 평면에서 드래그하거나 조작기 중앙을 드래그해 선택을 옮기는 동안, 움직이는 점이 다른 점에 몇 픽셀 이내로 다가가면 그 점에 정확히 놓입니다. 대상은 자유형 형상의 다른 점, 표시된 바디의 모서리 꼭짓점·모서리 중점·중심, 표시된 스케치의 점입니다. 화살표, 평면 사각형, Shift 돌출은 증분 스냅을 유지합니다. Ctrl/Cmd로 스냅을 해제하며 기존 조작기 설정이 켜져 있으면 Alt로도 해제합니다."
+  },
+  "vi": {
+    "forms.point_snap.enabled": "Bắt vào điểm",
+    "forms.point_snap.help": "Khi kéo trong mặt phẳng nhìn hoặc kéo tâm bộ điều khiển để di chuyển vùng chọn, một điểm đang di chuyển đến gần một điểm khác trong vài pixel sẽ đặt đúng vào điểm đó: một điểm khác của hình, một góc, trung điểm cạnh hoặc tâm của một khối đang hiển thị, hoặc một điểm của bản phác thảo đang hiển thị. Mũi tên, ô vuông mặt phẳng và đùn bằng Shift vẫn dùng bắt bước. Giữ Ctrl/Cmd để tạm bỏ bắt điểm. Alt cũng có tác dụng nếu đã bật tùy chọn tương ứng của bộ điều khiển."
+  },
+  "zh": {
+    "forms.point_snap.enabled": "吸附到点",
+    "forms.point_snap.help": "在视图平面内拖动或拖动操纵器中心移动所选内容时，移动中的点靠近另一个点到几个像素以内就会精确落在该点上：造型的其他点、显示中实体的角点、边中点或中心，或显示中草图的点。箭头、平面方块和 Shift 拉伸保持增量吸附。Ctrl/Cmd 暂时关闭吸附；若现有操纵器设置允许，Alt 也可关闭。"
+  }
+}

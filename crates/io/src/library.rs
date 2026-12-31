@@ -530,27 +530,27 @@ impl Seen {
 /// The reads a scan makes. A library place follows the network rules a design's links follow:
 /// each path is checked before anything on the disk or the network is asked.
 mod checked {
-    use crate::vfs::{self, check_design_path};
+    use crate::vfs::{self, check_named_path};
     use std::io::Result;
 
     pub(super) fn dirs_in(dir: &str, max: usize) -> Result<Vec<String>> {
-        check_design_path(dir, None)?;
+        check_named_path(dir)?;
         vfs::dirs_in(dir, max)
     }
     pub(super) fn files_in(dir: &str, max: usize) -> Result<Vec<String>> {
-        check_design_path(dir, None)?;
+        check_named_path(dir)?;
         vfs::files_in(dir, max)
     }
     pub(super) fn stamped_files_in(dir: &str, max: usize) -> Result<Vec<vfs::Stamped>> {
-        check_design_path(dir, None)?;
+        check_named_path(dir)?;
         vfs::stamped_files_in(dir, max)
     }
     pub(super) fn len(path: &str) -> Result<u64> {
-        check_design_path(path, None)?;
+        check_named_path(path)?;
         vfs::len(path)
     }
     pub(super) fn read(path: &str, max: usize) -> Result<Vec<u8>> {
-        check_design_path(path, None)?;
+        check_named_path(path)?;
         vfs::read(path, max)
     }
 }
@@ -637,7 +637,7 @@ fn read_entry_file(bytes: &[u8], kind: Kind, library_id: &str) -> Result<EntryFi
     struct Shape {
         card: Option<serde::de::IgnoredAny>,
     }
-    if serde_json::from_slice::<Shape>(bytes).is_ok_and(|shape| shape.card.is_some()) {
+    if serde_json::from_slice::<Shape>(without_byte_order_mark(bytes)).is_ok_and(|shape| shape.card.is_some()) {
         return if kind == Kind::Material { decode(bytes).map(EntryFile::Card) } else { Err(Reason::WrongKind) };
     }
     read_entry(bytes, kind, library_id).map(EntryFile::Entry)
