@@ -33300,7 +33300,7 @@ fn a_cone_with_a_hole_across_it_keeps_the_whole_wall_or_is_refused() {
 /// Two bars of radius 13 and length 80 from the origin, one along z and one leaning from it by
 /// `deg` towards x, each less `inset` at its side and its foot.
 #[allow(clippy::disallowed_methods)] // the test's own part, not ops geometry
-fn merging_bars(deg: f64, inset: f64) -> Body {
+fn bars_through_each_other_s_ends(deg: f64, inset: f64) -> Body {
     let (s, c) = det::sin_cos(deg.to_radians());
     let bar = || make_cylinder([0.0, 0.0, inset], 13.0 - inset, 80.0 - inset).unwrap();
     let leaning = bar();
@@ -33328,7 +33328,7 @@ fn a_hollow_that_ends_on_an_opening_inside_another_wall_is_not_refused() {
     all_fixes();
     for (deg, wall) in [(12.7, 0.95), (12.7, 2.0), (15.0, 1.0)] {
         let what = format!("bars at {deg} degrees, wall {wall}");
-        let b = merging_bars(deg, 0.0);
+        let b = bars_through_each_other_s_ends(deg, 0.0);
         let whole = volume(&b);
         let (s, c) = det::sin_cos(deg.to_radians());
         let o = order(&b);
@@ -33355,7 +33355,7 @@ fn a_hollow_that_ends_on_an_opening_inside_another_wall_is_not_refused() {
             0,
             "{what}"
         );
-        let want = whole - volume(&merging_bars(deg, wall));
+        let want = whole - volume(&bars_through_each_other_s_ends(deg, wall));
         let got = volume(&b);
         assert!(rel(got, want) < 1e-6, "{what}: {got} for {want}");
     }
