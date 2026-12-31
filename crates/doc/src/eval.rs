@@ -4703,7 +4703,6 @@ impl<V: Clone> Store<V> {
         // The copies of a pattern share their definition's unit: the value holds it once.
         let mut seen = Addresses::default();
         let units = display
-            .iter()
             .filter(|unit| seen.insert(unit.id()))
             .map(|unit| {
                 let id = unit.id();
