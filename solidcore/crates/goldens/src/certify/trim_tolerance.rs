@@ -2116,7 +2116,9 @@ fn a_stitch_covers_the_faces_its_joins_give_an_edge() {
 /// their edges' tolerances were set. A step of 1.4e-7 in UV is 1.4e-5 in 3D on those faces,
 /// and upstream leaves the tolerances as they were: edge 0 kept 1.311e-5 (upstream) under a
 /// trim 1.424e-5 away. Every edge of the stitched body now has each of its trims within
-/// its tolerance by the enclosure `B` ([`trim_bounds`]).
+/// its tolerance by the enclosure `B` ([`trim_bounds`]). Edge 35 retains a natural side
+/// on a spline face. Its tolerance must be exactly the larger of the trim's enclosure
+/// and the bound on the opposite face, where the edge holds no trim.
 #[test]
 fn stitched_corner_fix_keeps_its_edges_covering_their_trims() {
     let unit = "heal.stitch_p2";
@@ -2138,6 +2140,15 @@ fn stitched_corner_fix_keeps_its_edges_covering_their_trims() {
     let bodies = super::take_written();
     out.expect("the case runs");
     let k = Kernel::default();
+    let body = bodies.first().expect("the stitched body");
+    let edge = EdgeId::from_index(35);
+    let tolerance = body.edge(edge).unwrap().tolerance;
+    let (bounds, trimless) = edge_bounds(&k, body, edge, tolerance, false);
+    assert_eq!(trimless, 1, "edge 35 has one face without a trim");
+    let [Some(first), Some(second)] = bounds.as_slice() else {
+        panic!("edge 35 needs a trim and a face enclosure: {bounds:?}");
+    };
+    assert_eq!(tolerance, first.max(*second));
     let mut bad = Vec::new();
     let mut trims = 0;
     for (i, b) in bodies.iter().enumerate() {
