@@ -258,7 +258,8 @@ fn built(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut M
     if gap > 0.0 {
         tools = vec![None; segments.len()];
     }
-    let unjointed = if fits { unjointed_ends(&f.kind, &segments, plan.as_ref().or(crossing.as_ref()), (&planes, &drawn)) } else { Vec::new() };
+    let (unjointed, given) =
+        if fits { unjointed_ends(&f.kind, &segments, plan.as_ref().or(crossing.as_ref()), (&planes, &drawn)) } else { Default::default() };
     // This frame's own members, for its free ends: their laying order (Auto's, else the drawing order, never the
     // pick order), and their cut ends to build their tools from.
     let mut laid = vec![usize::MAX; segments.len()];
@@ -362,7 +363,7 @@ fn built(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut M
         &segments,
         &unjointed,
         fitting,
-        &mut Own { laid, near: &near, tool: &tool, tools },
+        &mut Own { laid, given: &given, near: &near, tool: &tool, tools },
         (&middle, &|m, p| placed(m, p).to_world(centre), 2.0 * section_reach(&regions, centre)),
         (&extend, own_open, fitting_open.as_slice()),
         &crossed,
@@ -2272,15 +2273,17 @@ fn holds<'a>(p: Vec3, tools: impl IntoIterator<Item = &'a kernel::Body>) -> bool
 /// point) are not free, as Auto fits them to their own; lone ends and a Free corner's are. Under Mitre, Butt and
 /// Coped: the ends at no corner, free, and those fitted where three or more end ([`crowded`]), where a crossing cuts
 /// a line (`plan`, the crossings', [`crossing_fits`]) or on another tube's middle ([`tees`]), not free. Under None:
-/// none. (member, at_start, free).
+/// none. (member, at_start, free). And which members already give way to which here: (the one fitted, the one it is
+/// fitted to).
 fn unjointed_ends(
     f: &FeatureKind,
     segments: &[(String, Vec3, Vec3)],
     plan: Option<&Plan>,
     (planes, drawn): (&[MemberPlane], &[usize]),
-) -> Vec<(usize, bool, bool)> {
-    let FeatureKind::FrameMember { corner, .. } = f else { return Vec::new() };
-    let (jointed, fitted): (HashSet<(usize, bool)>, HashSet<(usize, bool)>) = match plan {
+) -> (Vec<(usize, bool, bool)>, HashSet<(usize, usize)>) {
+    let FeatureKind::FrameMember { corner, .. } = f else { return Default::default() };
+    let given = |fits: &[Fit]| fits.iter().flat_map(|f| f.against.iter().map(move |&k| (f.member, k))).collect::<HashSet<_>>();
+    let (jointed, fitted, given): (HashSet<(usize, bool)>, HashSet<(usize, bool)>, _) = match plan {
         Some(plan) if *corner == CornerType::Auto => (
             plan.corners
                 .iter()
@@ -2289,19 +2292,21 @@ fn unjointed_ends(
                 .chain(plan.chained.iter().flat_map(|c| [c.a, c.b]))
                 .collect(),
             plan.fits.iter().map(|f| (f.member, f.at_start)).collect(),
+            given(&plan.fits),
         ),
-        _ if *corner == CornerType::None => return Vec::new(),
+        _ if *corner == CornerType::None => return Default::default(),
         crossing => {
             let (crowded, fits) = stage_fits(segments, planes, drawn, crossing);
             let corners = frame_corners::find_corners(segments).into_iter().chain(crowded);
-            (corners.flat_map(|c| c.ends).collect(), fits.iter().map(|f| (f.member, f.at_start)).collect())
+            (corners.flat_map(|c| c.ends).collect(), fits.iter().map(|f| (f.member, f.at_start)).collect(), given(&fits))
         }
     };
-    (0..segments.len())
+    let ends = (0..segments.len())
         .flat_map(|m| [(m, true), (m, false)])
         .filter(|e| !jointed.contains(e))
         .map(|(m, at_start)| (m, at_start, !fitted.contains(&(m, at_start))))
-        .collect()
+        .collect();
+    (ends, given)
 }
 
 /// This frame's own members as tools for its free ends ([`fit_to_earlier`]): each member's place in the laying order,
@@ -2309,6 +2314,9 @@ fn unjointed_ends(
 /// member k's tool ([`member_tool`]), and each tool once built.
 struct Own<'a> {
     laid: Vec<usize>,
+    /// The pairs (k, m) where k already ends at m, at a crossing that m cuts it at or a T-junction ([`unjointed_ends`]).
+    /// m's free end is never fitted to k in turn: the two pieces a crossing leaves would take m's end off (#43691).
+    given: &'a HashSet<(usize, usize)>,
     near: &'a (dyn Fn(usize, Vec3) -> bool + Sync),
     tool: &'a (dyn Fn(usize) -> Result<Traced> + Sync),
     tools: Vec<Option<kernel::Body>>,
@@ -2347,7 +2355,7 @@ fn fit_to_earlier(
     // This frame's members a free end is fitted to: those laid before its own that reach its end.
     let own_for = |m: usize, at_start: bool, free: bool| -> Vec<usize> {
         let Some((_, end, _, _)) = at(m, at_start) else { return Vec::new() };
-        (0..segments.len()).filter(|&k| free && k != m && place(k) < place(m) && (own.near)(k, end)).collect()
+        (0..segments.len()).filter(|&k| free && k != m && place(k) < place(m) && !own.given.contains(&(k, m)) && (own.near)(k, end)).collect()
     };
     let live = |m: usize| made.get(m).is_some_and(Option::is_some);
     // Each of those tools built once, all of them at once.
