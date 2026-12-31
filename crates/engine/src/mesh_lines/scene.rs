@@ -5,8 +5,8 @@
 use solidcraft_geom::prelude::*;
 use std::collections::HashMap;
 use std::mem::size_of;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use web_time::Instant;
 
 use cad_values::Vec3;
@@ -38,6 +38,90 @@ const INDEX_BYTES: usize = 1 << 30;
 /// free now, its meshes already held. The rest is for the view's projection.
 fn index_budget() -> usize {
     solidcraft_kernel::available_memory_bytes().map_or(INDEX_BYTES, |free| usize::try_from(free / 4 * 3).unwrap_or(usize::MAX))
+}
+
+/// What the scenes being indexed and drawn now have taken. Several views are drawn at the same time
+/// (#43319): without this each would plan with the same free memory (#33179).
+#[derive(Default)]
+struct Taken {
+    /// Scenes being indexed or drawn.
+    scenes: usize,
+    /// What those being indexed may still take, in bytes.
+    bytes: usize,
+}
+
+/// The memory the scenes drawn at the same time share.
+#[derive(Default)]
+struct Memory {
+    taken: Mutex<Taken>,
+    freed: Condvar,
+}
+static MEMORY: Memory = Memory { taken: Mutex::new(Taken { scenes: 0, bytes: 0 }), freed: Condvar::new() };
+
+/// One scene's part of [`Memory`], given back when dropped.
+struct MemoryPart<'a> {
+    memory: &'a Memory,
+    bytes: usize,
+    /// What the scene's index may take.
+    budget: usize,
+    /// Whether other scenes were being indexed or drawn when this one began.
+    beside: bool,
+}
+
+impl Memory {
+    fn lock(&self) -> MutexGuard<'_, Taken> {
+        self.taken.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn take(&self, mut taken: MutexGuard<'_, Taken>, bytes: usize, budget: usize) -> MemoryPart<'_> {
+        let beside = taken.scenes > 0;
+        taken.scenes += 1;
+        taken.bytes = taken.bytes.saturating_add(bytes);
+        MemoryPart { memory: self, bytes, budget, beside }
+    }
+
+    /// The part of a scene whose index takes `need` at most: what the others being indexed leave free.
+    /// What they have taken already is counted twice, once here and once as no longer free: that can
+    /// only refuse, and a scene refused beside others is tried again alone ([`Self::alone`]).
+    fn share(&self, need: usize) -> MemoryPart<'_> {
+        let taken = self.lock();
+        let budget = index_budget().saturating_sub(taken.bytes);
+        self.take(taken, need.min(budget), budget)
+    }
+
+    /// The part of a scene being drawn from its index: it asks for nothing here, but what it holds is
+    /// not free for the others.
+    fn drawn(&self) -> MemoryPart<'_> {
+        self.take(self.lock(), 0, 0)
+    }
+
+    /// All the free memory, once no other scene is being indexed or drawn.
+    fn alone(&self, progress: &Stage) -> Result<MemoryPart<'_>, Refused> {
+        let mut taken = self.lock();
+        while taken.scenes > 0 {
+            progress.check()?;
+            taken = self.freed.wait_timeout(taken, std::time::Duration::from_millis(20)).unwrap_or_else(PoisonError::into_inner).0;
+        }
+        let budget = index_budget();
+        Ok(self.take(taken, usize::MAX, budget))
+    }
+}
+
+impl MemoryPart<'_> {
+    /// Whether another scene has been indexed or drawn beside this one, which can have taken the
+    /// memory this one was refused.
+    fn shared(&self) -> bool {
+        self.beside || self.memory.lock().scenes > 1
+    }
+}
+
+impl Drop for MemoryPart<'_> {
+    fn drop(&mut self) {
+        let mut taken = self.memory.lock();
+        taken.scenes = taken.scenes.saturating_sub(1);
+        taken.bytes = taken.bytes.saturating_sub(self.bytes);
+        self.memory.freed.notify_all();
+    }
 }
 
 /// The memory one mesh's index may take. An allocation that fails ends the program, so what a step
@@ -744,6 +828,12 @@ pub(crate) fn index_kept(scene: &Scene, sketch: &[Part], kept: &mut KeptIndex) -
 
 /// [`index_kept`], refusing no scene of at most `always` triangles for the memory its index takes.
 fn index_limited(scene: &Scene, sketch: &[Part], kept: &mut KeptIndex, always: usize) -> Result<Index, Refused> {
+    index_within(scene, sketch, kept, always, &MEMORY)
+}
+
+/// [`index_limited`], sharing `memory` with the other scenes drawn at the same time. A scene refused
+/// for its memory beside others waits for them and is tried once more alone.
+fn index_within(scene: &Scene, sketch: &[Part], kept: &mut KeptIndex, always: usize, memory: &Memory) -> Result<Index, Refused> {
     let scale = scene
         .placements
         .iter()
@@ -760,39 +850,50 @@ fn index_limited(scene: &Scene, sketch: &[Part], kept: &mut KeptIndex, always: u
     // indexed side by side as far as they are sure to fit together, and one that may not fit on
     // its own is indexed alone, each step refused once it needs more than is left.
     let triangles = scene.meshes.iter().map(|m| m.triangle_count()).fold(0usize, usize::saturating_add);
-    let budget = index_budget();
     let progress = Stage::new("dxf_index", scene.meshes.len());
     // The indexes the last draw left are already gone from the free memory: they take no room.
     let last: &KeptIndex = kept;
-    let mut shared = parallel(&scene.meshes, |m| {
+    let found = parallel(&scene.meshes, |m| {
         let found = last.find(m, eps);
         progress.advance(usize::from(found.is_some()))?;
         Ok(found)
     })?;
-    let mut held = 0usize;
-    loop {
-        let missing: Vec<(usize, &Arc<Mesh>)> =
-            shared.iter().zip(&scene.meshes).enumerate().filter(|(_, (s, _))| s.is_none()).map(|(i, (_, m))| (i, m)).collect();
-        if missing.is_empty() {
-            break;
-        }
-        let left = budget.saturating_sub(held);
-        let room = Room(if triangles <= always { usize::MAX } else { left });
-        let count = together(missing.iter().map(|(_, m)| Shared::most_bytes(m)), left);
-        let made = parallel(missing.get(..count).unwrap_or(&missing), |(i, m)| {
-            progress.check()?;
-            let made = Arc::new(Shared::new(m, eps, room, &progress)?);
-            progress.advance(1)?;
-            Ok((*i, made))
-        })?;
-        for (i, made) in made {
-            held = held.saturating_add(made.index_bytes());
-            if let Some(slot) = shared.get_mut(i) {
-                *slot = Some(made);
+    let fill = |mut shared: Vec<Option<Arc<Shared>>>, budget: usize| -> Result<Vec<Arc<Shared>>, Refused> {
+        let mut held = 0usize;
+        loop {
+            let missing: Vec<(usize, &Arc<Mesh>)> =
+                shared.iter().zip(&scene.meshes).enumerate().filter(|(_, (s, _))| s.is_none()).map(|(i, (_, m))| (i, m)).collect();
+            if missing.is_empty() {
+                break;
+            }
+            let left = budget.saturating_sub(held);
+            let room = Room(if triangles <= always { usize::MAX } else { left });
+            let count = together(missing.iter().map(|(_, m)| Shared::most_bytes(m)), left);
+            let made = parallel(missing.get(..count).unwrap_or(&missing), |(i, m)| {
+                progress.check()?;
+                let made = Arc::new(Shared::new(m, eps, room, &progress)?);
+                progress.advance(1)?;
+                Ok((*i, made))
+            })?;
+            for (i, made) in made {
+                held = held.saturating_add(made.index_bytes());
+                if let Some(slot) = shared.get_mut(i) {
+                    *slot = Some(made);
+                }
             }
         }
-    }
-    let shared: Vec<Arc<Shared>> = shared.into_iter().flatten().collect();
+        Ok(shared.into_iter().flatten().collect())
+    };
+    let need = found.iter().zip(&scene.meshes).filter(|(s, _)| s.is_none()).map(|(_, m)| Shared::most_bytes(m)).fold(0, usize::saturating_add);
+    let part = memory.share(need);
+    let shared = match fill(found.clone(), part.budget) {
+        Err(Refused::IndexMemory(_)) if part.shared() => {
+            drop(part);
+            let part = memory.alone(&progress)?;
+            fill(found, part.budget)?
+        }
+        made => made?,
+    };
     // Each placement's projected tree bounds: half what the meshes may take ([`mesh_budget`]).
     let nodes_bytes = mesh_budget() / 2;
     let count = scene.placements.iter().try_fold(0usize, |n, p| n.checked_add(shared.get(p.mesh)?.tree.nodes.len()));
@@ -848,6 +949,9 @@ pub(crate) fn drawing_from(
     hidden: bool,
     retain: bool,
 ) -> Result<(Drawing, Option<Intervals>), Refused> {
+    // Counted while it is drawn, not while the caller keeps its lines: a scene waiting for its turn
+    // may hold what the caller takes next.
+    let _part = MEMORY.drawn();
     let start = Instant::now();
     let (eps, shared) = (index.eps, index.shared.as_slice());
     let count = AtomicUsize::new(0);
@@ -1247,6 +1351,53 @@ mod tests {
         let budget = solidcraft_kernel::with_available_memory_for_test(Some(free), index_budget);
         assert!(Shared::sorting_bytes(&apart, 0) < budget && welding_bytes(60_000, 20_000, 40_000) > budget);
         assert!(matches!(with(free, &sheets(vec![apart]), 0), Err(Refused::IndexMemory(_))));
+    }
+
+    /// Scenes indexed at the same time never plan with the same free memory, and each gives its part
+    /// back (#33179).
+    #[test]
+    fn scenes_indexed_at_the_same_time_share_the_free_memory() {
+        solidcraft_kernel::with_available_memory_for_test(Some(1000), || {
+            let memory = Memory::default();
+            let first = memory.share(500);
+            assert_eq!((first.budget, first.beside), (750, false));
+            let second = memory.share(500);
+            assert_eq!((second.budget, second.beside), (250, true));
+            assert_eq!(memory.share(1).budget, 0);
+            drop(first);
+            assert_eq!(memory.share(1).budget, 500);
+            drop(second);
+            assert!(!memory.share(1).shared());
+            assert_eq!(memory.alone(&Stage::new("dxf_index", 1)).unwrap().budget, 750);
+        });
+    }
+
+    /// A scene refused for its memory while another holds it waits for that one and is indexed then,
+    /// as it is on its own. One too large on its own is still refused (#33179).
+    #[test]
+    fn a_scene_refused_beside_another_is_tried_again_alone() {
+        let index = |free: u64, memory: &Memory| {
+            let scene = sheets(vec![loose_sheet(60, 0.)]);
+            solidcraft_kernel::with_available_memory_for_test(Some(free), || index_within(&scene, &[], &mut KeptIndex::default(), 0, memory))
+        };
+        let (enough, few) = (64 << 20, 64 << 10);
+        assert!(index(enough, &Memory::default()).is_ok());
+        for (free, fits) in [(enough, true), (few, false)] {
+            let memory = Memory::default();
+            let other = solidcraft_kernel::with_available_memory_for_test(Some(enough), || memory.share(usize::MAX));
+            std::thread::scope(|scope| {
+                let (tx, made) = std::sync::mpsc::channel();
+                let memory = &memory;
+                scope.spawn(move || tx.send(index(free, memory)).unwrap());
+                let early = made.recv_timeout(std::time::Duration::from_millis(300)).is_ok();
+                drop(other);
+                let made = made.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+                assert!(!early, "answered while the other scene held the memory");
+                assert!(if fits { made.is_ok() } else { matches!(made, Err(Refused::IndexMemory(_))) });
+            });
+            let left = memory.lock();
+            assert_eq!((left.scenes, left.bytes), (0, 0));
+        }
     }
 
     /// Bodies whose indexes don't fit in memory side by side are indexed a few at a time, and give
