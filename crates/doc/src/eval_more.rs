@@ -1545,6 +1545,12 @@ fn rib_tool(
                 *q
             };
             let mut h = across(from, n)?;
+            // An end is searched from just inside the curve (`nudge`), but its run is laid off from
+            // the end itself: count it from there, or a curve sloping toward the body at its end
+            // leaves a hair of a step in the outline, which a draft of the wall cannot follow.
+            if depth != Some(h) {
+                h = cad_geom::plane_geom::run_from_tip(h, *q, from, n);
+            }
             // Drop borrowed overlap at a plate corner only for a run to the next face
             // (#22902). A requested depth is independent of the supporting plate.
             if depth.is_none() && (i == 0 || i == samples) && h > tol {
@@ -5217,7 +5223,8 @@ pub(super) fn surface_prism_cut(
                     if out.bores.iter().any(|b| b.panel == p) {
                         return Ok(Vec::new());
                     }
-                    let Ok((kept, origins, parted)) = crate::sheet_surface_cuts::left_of_panel(&out, p, std::slice::from_ref(&mapped), tol) else {
+                    let Ok((kept, origins, parted)) = crate::sheet_surface_cuts::left_of_panel(sk, &out, p, std::slice::from_ref(&mapped), tol)
+                    else {
                         return Ok(Vec::new());
                     };
                     out.set_panel_region(p, kept, origins)?;

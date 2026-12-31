@@ -10,14 +10,17 @@
 //! sweep, the cap they are). Naming (`history_names`) reads it; nothing here samples geometry.
 
 use solidcraft_geom::prelude::*;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use cad_values::{Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_feature_mesh_fit::ops::mesh::{FACE_ORDER_VERSION, ReconstructionKind};
 use solidcraft_kernel::Body;
+use solidcraft_kernel::api::topology::TopoShell;
 use solidcraft_kernel::history::{BodyHistory, Change, EdgeProv, FaceOrigin, FaceProv, History};
 
 use crate::SolvedSketch;
+use crate::linked_face_numbers::FaceNumbers;
 
 /// Something a body's faces came from, and how its faces are named.
 #[derive(Debug)]
@@ -34,7 +37,8 @@ pub(crate) enum Operand {
     /// wall of the face it offsets (`F<feature>:inner(<name>)`).
     Inner(String),
     /// A body the feature built: each face's role (`side:<curve>`, `top`, `+x`, …; the first is
-    /// its name, the others aliases), empty where the role is not known exactly.
+    /// its name, the others aliases, or roles it had before, see [`earlier_role`]), empty where the
+    /// role is not known exactly.
     Made(Vec<Vec<String>>),
     /// A moved copy of a body another feature (`feature`) builds, instance `instance` of a
     /// pattern or mirror of that feature: its faces named by their roles in that feature
@@ -418,7 +422,7 @@ impl Lineage {
         for operand in &mut self.operands {
             match operand.as_ref() {
                 Operand::Made(roles) => {
-                    let roles = roles.iter().map(|names| names.iter().map(|role| format!("{prefix}:{role}")).collect()).collect();
+                    let roles = roles.iter().map(|names| names.iter().map(|role| with_prefix(prefix, role)).collect()).collect();
                     *operand = Arc::new(Operand::Made(roles));
                 }
                 Operand::Stage(stage) => {
@@ -513,7 +517,7 @@ impl Traced {
         if let (Some(prefix), Some(lineage)) = (prefix, self.lineage.as_mut()) {
             for operand in &mut lineage.operands {
                 if let Operand::Made(roles) = operand.as_ref() {
-                    let roles = roles.iter().map(|names| names.iter().map(|role| format!("{prefix}:{role}")).collect()).collect();
+                    let roles = roles.iter().map(|names| names.iter().map(|role| with_prefix(prefix, role)).collect()).collect();
                     *operand = Arc::new(Operand::Made(roles));
                 }
             }
@@ -767,8 +771,9 @@ impl ThinWallRoles {
 impl<'a> ProfileRoles<'a> {
     /// The roles of the faces of a body built from the profile, whose history (over no
     /// operands: it was built, not changed) is `history`. A face swept from profile segments is
-    /// `side:<curve>` of the sketch curve each lies on exactly; a cap is its cap's role. Unknown
-    /// (empty) where a segment lies on no single sketch curve, or the history is not a builder's.
+    /// `side:<curve>` of the sketch curve each lies on exactly; a cap is its cap's role. The side of
+    /// a projected curve that took the place of others has theirs as earlier roles
+    /// ([`EarlierRoles`]). Unknown (empty) where a segment lies on no single sketch curve, or the history is not a builder's.
     pub fn of(&self, history: &History) -> Option<Vec<Vec<String>>> {
         self.on(self.sketch.map(crate::config::ExactSketchCurves::new), history)
     }
@@ -812,6 +817,7 @@ impl<'a> ProfileRoles<'a> {
                 _ => drawn,
             }
         };
+        let earlier = self.sketch.map(|s| EarlierRoles::of(&s.sketch));
         let roles = history
             .faces
             .iter()
@@ -838,6 +844,7 @@ impl<'a> ProfileRoles<'a> {
                         }
                     }
                 }
+                roles.extend(earlier.as_ref().map(|e| e.roles(&roles)).unwrap_or_default());
                 roles
             })
             .collect();
@@ -897,6 +904,68 @@ impl<'a> ProfileRoles<'a> {
     }
 }
 
+/// How a role is written that a face had when the sketch curve it stands on was held in others
+/// ([`solidcraft_sketch::Sketch::earlier_curves`]): the face alone took that one's place, or it is
+/// one of several that did. No face is named by such a role.
+const TOOK_PLACE: &str = "earlier:";
+const TOOK_PLACE_WITH_OTHERS: &str = "earlier-piece:";
+
+/// The earlier role `role` holds and whether the face alone took its place; `None` for any other.
+pub(crate) fn earlier_role(role: &str) -> Option<(&str, bool)> {
+    let alone = role.strip_prefix(TOOK_PLACE).map(|r| (r, true));
+    alone.or_else(|| role.strip_prefix(TOOK_PLACE_WITH_OTHERS).map(|r| (r, false)))
+}
+
+/// Role `role` as `<prefix>:<role>`: an earlier one stays one ([`earlier_role`]).
+fn with_prefix(prefix: &str, role: &str) -> String {
+    match earlier_role(role) {
+        Some((role, alone)) => format!("{}{prefix}:{role}", if alone { TOOK_PLACE } else { TOOK_PLACE_WITH_OTHERS }),
+        None => format!("{prefix}:{role}"),
+    }
+}
+
+/// The roles the sides of a sketch's curves had before the curves took the place of others.
+struct EarlierRoles<'a> {
+    sketch: &'a solidcraft_sketch::Sketch,
+    /// How many curves took the place of each earlier one.
+    shared: BTreeMap<&'a str, usize>,
+}
+
+impl<'a> EarlierRoles<'a> {
+    fn of(sketch: &'a solidcraft_sketch::Sketch) -> Self {
+        let mut shared = BTreeMap::new();
+        for id in sketch.earlier_curves.values().flatten() {
+            *shared.entry(id.as_str()).or_insert(0) += 1;
+        }
+        // A curve the sketch has gives its id to its own side alone.
+        if !shared.is_empty() {
+            for curve in sketch.curves.iter() {
+                shared.remove(curve.id.as_str());
+            }
+        }
+        EarlierRoles { sketch, shared }
+    }
+
+    /// The earlier roles of a face with `roles` (`side:<curve>`, `wall:<curve>:left`).
+    fn roles(&self, roles: &[String]) -> Vec<String> {
+        let mut earlier = Vec::new();
+        for role in roles.iter().filter(|_| !self.shared.is_empty()) {
+            let (made, curve, side) = match (role.strip_prefix("side:"), role.strip_prefix("wall:").and_then(|r| r.rsplit_once(':'))) {
+                (Some(curve), _) => ("side", curve, ""),
+                (None, Some((curve, "left"))) => ("wall", curve, ":left"),
+                (None, Some((curve, "right"))) => ("wall", curve, ":right"),
+                _ => continue,
+            };
+            for id in self.sketch.earlier_curves.get(curve).into_iter().flatten() {
+                let Some(count) = self.shared.get(id.as_str()) else { continue };
+                let took = if *count == 1 { TOOK_PLACE } else { TOOK_PLACE_WITH_OTHERS };
+                earlier.push(format!("{took}{made}:{id}{side}"));
+            }
+        }
+        earlier
+    }
+}
+
 /// How a surface built from chains of sketch segments (Surface Extrude, Revolve, Sweep) names
 /// its walls: each `side:<curve>` of the sketch curve its segment lies on exactly, segments
 /// numbered through the chains in order. It has no caps.
@@ -915,6 +984,7 @@ impl ChainRoles<'_> {
     fn of(&self, history: &History) -> Vec<Vec<String>> {
         let segments: Vec<&cad_values::Seg2> = self.chains.iter().flatten().collect();
         let curves = crate::config::ExactSketchCurves::new(self.sketch);
+        let earlier = EarlierRoles::of(&self.sketch.sketch);
         history
             .faces
             .iter()
@@ -932,6 +1002,7 @@ impl ChainRoles<'_> {
                         None => return Vec::new(),
                     }
                 }
+                roles.extend(earlier.roles(&roles));
                 roles
             })
             .collect()
@@ -1290,15 +1361,15 @@ pub(crate) fn linked_tool(body: Body, fid: u64, carried: &[String]) -> Traced {
 /// finds the same face, and one to a face the heal removed finds nothing.
 pub(crate) fn linked_tool_from(body: Body, fid: u64, carried: &[String], source: Option<&[usize]>) -> Traced {
     let roles = (0..body.face_count())
-        .map(|k| source.map_or(Some(k), |s| s.get(k).copied()).map_or_else(Vec::new, |k| linked_roles(fid, carried, k)))
+        .map(|k| source.map_or(Some(k), |s| s.get(k).copied()).map_or_else(Vec::new, |k| linked_roles(fid, carried, k, k)))
         .collect();
     Traced::made(body, Some(roles))
 }
 
 /// The roles of face `k` of a linked or imported body: the name it has in the linked design, where
-/// `carried` has one, and its number.
-fn linked_roles(fid: u64, carried: &[String], k: usize) -> Vec<String> {
-    let numbered = format!("face:{k}");
+/// `carried` has one, and the `number` it goes by.
+fn linked_roles(fid: u64, carried: &[String], k: usize, number: usize) -> Vec<String> {
+    let numbered = format!("face:{number}");
     match carried.get(k).filter(|n| !n.is_empty()) {
         Some(name) => {
             let primary = link_role(fid, name, 0);
@@ -1309,31 +1380,98 @@ fn linked_roles(fid: u64, carried: &[String], k: usize) -> Vec<String> {
     }
 }
 
-/// [`linked_tool_from`] for an import whose file lists the body's shells in another order than the
-/// body has them (`numbers`: `solidcraft_kernel::ImportedBody::face_numbers`). Each face keeps its
-/// number in the file, by which a design saved while the body had that order picked it (#42564).
+/// [`linked_tool_from`] for an import whose faces go by other numbers than their places in the body.
 ///
-/// A face of a shell the body has after others the file lists later (a hollow, or a solid loose in
-/// one) is named `within:<number>`, and answers to its number too: pieces of a body are named by
-/// the least of their faces' names ([`order_lumps`]), so the outside keeps the body's name, not
-/// the wall a Shell puts round a hollow the file lists first.
-pub(crate) fn imported_tool(body: Body, fid: u64, carried: &[String], source: Option<&[usize]>, numbers: &[usize]) -> Traced {
-    let mut last = 0;
-    let read: Vec<Vec<String>> = numbers
-        .iter()
-        .map(|&number| {
-            let mut roles = linked_roles(fid, carried, number);
-            if number < last && roles.len() == 1 {
-                roles.insert(0, format!("within:{number}"));
+/// `listed`: the file lists the body's shells in another order than the body has them
+/// (`solidcraft_kernel::ImportedBody::face_numbers`). Each face keeps its number in the file, by
+/// which a design saved while the body had that order picked it (#42564). A face of a shell the body
+/// has after others the file lists later (a hollow, or a solid loose in one) is named
+/// `within:<number>`, and answers to its number too: pieces of a body are named by the least of
+/// their faces' names ([`order_lumps`]), so the outside keeps the body's name, not the wall a Shell
+/// puts round a hollow the file lists first.
+///
+/// `saved`: the numbers an update of the linked file gave the faces, by their place in the body
+/// (#39268). They stand instead of those of the file, and say which face is `within` too
+/// ([`numbered_before_a_solid`]): another version of the file can list the same hollow elsewhere, and
+/// what is made of its faces keeps its names. Each face also answers to `within:<number>`, last.
+pub(crate) fn imported_tool(
+    body: Body,
+    fid: u64,
+    carried: &[String],
+    source: Option<&[usize]>,
+    listed: Option<&[usize]>,
+    saved: Option<&FaceNumbers>,
+) -> Traced {
+    // Where the file as read has face `k` of the body, which a heal can have left fewer.
+    let place = |k: usize| source.map_or(Some(k), |source| source.get(k).copied());
+    let within: HashSet<usize> = match saved {
+        Some(saved) => numbered_before_a_solid(&body, |k| Some(saved.of(place(k)?))),
+        None => {
+            let mut last = 0;
+            let mut before = Vec::new();
+            for &in_file in listed.unwrap_or_default() {
+                before.push(in_file < last);
+                last = last.max(in_file);
             }
-            last = last.max(number);
-            roles
-        })
-        .collect();
-    let roles = (0..body.face_count())
-        .map(|k| source.map_or(Some(k), |s| s.get(k).copied()).and_then(|k| read.get(k).cloned()).unwrap_or_default())
-        .collect();
+            (0..body.face_count()).filter(|k| place(*k).and_then(|at| before.get(at)) == Some(&true)).collect()
+        }
+    };
+    let read = |k: usize| -> Option<Vec<String>> {
+        let at = place(k)?;
+        let in_file = match listed {
+            Some(listed) => *listed.get(at)?,
+            None => at,
+        };
+        let number = saved.map_or(in_file, |saved| saved.of(at));
+        let mut roles = linked_roles(fid, carried, in_file, number);
+        if roles.len() == 1 {
+            let hollow = format!("within:{number}");
+            if within.contains(&k) {
+                roles.insert(0, hollow);
+            } else if saved.is_some() {
+                roles.push(hollow);
+            }
+        }
+        Some(roles)
+    };
+    let roles = (0..body.face_count()).map(|k| read(k).unwrap_or_default()).collect();
     Traced::made(body, Some(roles))
+}
+
+/// The faces of the hollows of `body` that `number` puts before a solid of it: the least number in
+/// the hollow is below the least number on the outside of a solid. Where the numbers are those of the
+/// file, these are the hollows it lists before a solid; they stay so in whatever order another version
+/// lists the shells, and when a face gets a new number.
+///
+/// Known gap: when a new version adds another loose solid, its numbers are past those of a hollow the
+/// file listed last, so that hollow's faces go from `face:<n>` to `within:<n>`. The numbers alone can't
+/// tell this from a file that lists a solid, its hollow and another solid from the start.
+fn numbered_before_a_solid(body: &Body, number: impl Fn(usize) -> Option<usize>) -> HashSet<usize> {
+    let topology = body.topology();
+    let (shells, regions) = (topology.shells(), topology.regions());
+    let faces = |shell: u32| -> Vec<usize> {
+        match shells.get(shell as usize) {
+            Some(TopoShell::Faces { faces, .. }) => faces.iter().map(|(face, _)| *face as usize).collect(),
+            _ => Vec::new(),
+        }
+    };
+    let least = |shell: u32| faces(shell).into_iter().filter_map(&number).min();
+    // A region lists the shell round it first; the first region is the space round the body.
+    let round = |void: bool| regions.iter().skip(1).filter(move |region| region.void == void).filter_map(|region| region.shells.first().copied());
+    let Some(last_solid) = round(false).filter_map(least).max() else { return HashSet::new() };
+    round(true).filter(|shell| least(*shell).is_some_and(|hollow| hollow < last_solid)).flat_map(faces).collect()
+}
+
+/// The roles of the faces of `tool`, a body its feature built.
+#[cfg(test)]
+pub(crate) fn made_roles(tool: &Traced) -> Vec<Vec<String>> {
+    match tool.lineage.as_ref().map(|lineage| lineage.operands.as_slice()) {
+        Some([operand]) => match operand.as_ref() {
+            Operand::Made(roles) => roles.clone(),
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
 }
 
 /// Nesting of piece qualifiers a carried name is read through (deeper ones are digested whole).
