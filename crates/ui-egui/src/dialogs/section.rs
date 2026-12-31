@@ -30,6 +30,9 @@ pub struct Placement {
     replace: Option<usize>,
     /// A viewport Shift-click, consumed by the dialog's Apply path.
     pub(super) next: Option<Sel>,
+    /// Shift is held, so the view offers supports for the next cut whichever field is active
+    /// ([`offer_next`]).
+    offers_next: bool,
     /// The plane already turned to the view ([`face_view`]): each is turned once.
     pub(super) faced: Option<Plane>,
     /// Point labels live only as long as their picks in this inspection.
@@ -276,26 +279,52 @@ fn proposal(s: &Session, d: &Dialog, sel: Sel) -> Result<Vec<Sel>, String> {
     Ok(items)
 }
 
+fn shift_alone(held: crate::tool_modifiers::Held) -> bool {
+    use crate::tool_modifiers::{Match, ModifierCombo};
+    ModifierCombo::SHIFT.matches(held, Match::Exact)
+}
+
+/// Whether this is a new cut by a plane, complete, that a Shift-click may keep.
+fn can_start_next(s: &Session, d: &Dialog) -> bool {
+    let Kind::Section { placement, add: true, edit: None, .. } = &d.kind else { return false };
+    super::section_box::by_plane(&d.kind)
+        && !placement.waits_for_pick()
+        && placement.replace.is_none()
+        && d.inputs.first().is_some_and(|input| !input.items.is_empty() && !matches!(resolve(s, &input.items, placement), Ok(None)))
+}
+
+/// While Shift is held the view offers the supports a Shift-click starts the next cut from, also
+/// with another field than Plane active: it keeps the current cut, so nothing changes unseen
+/// (#33461, #44065). Called before the view looks what is under the pointer.
+pub(crate) fn offer_next(app: &mut SolveApp, held: crate::tool_modifiers::Held) {
+    let ready = shift_alone(held) && app.applying.is_none() && !crate::view_windows::is_clean(app);
+    let Some(d) = app.dialog.as_mut() else { return };
+    let offers = ready && can_start_next(&app.session, d);
+    if let Kind::Section { placement, .. } = &mut d.kind {
+        placement.offers_next = offers;
+    }
+}
+
+/// Whether the view offers `item` as the support of the next cut ([`offer_next`]).
+pub(super) fn is_next(s: &Session, d: &Dialog, item: &Sel) -> bool {
+    matches!(&d.kind, Kind::Section { placement, .. } if placement.offers_next)
+        && matches!(reference(s, item), Some(Reference::Support(_)))
+        && !sels(d, 0).iter().any(|old| selection::same_item(old, item))
+}
+
 /// Only a new support starts another cut. Points, axes and replacing a row
 /// still build one frame, and an edit never saves on a pick.
 pub(crate) fn shift_click(app: &mut SolveApp, sel: &Sel, held: crate::tool_modifiers::Held) -> bool {
-    use crate::tool_modifiers::{Match, ModifierCombo};
-    if !ModifierCombo::SHIFT.matches(held, Match::Exact) || app.applying.is_some() {
+    if !shift_alone(held) || app.applying.is_some() {
         return false;
     }
     let clean = crate::view_windows::is_clean(app);
     let Some(d) = app.dialog.as_mut() else { return false };
-    let Kind::Section { placement, add: true, edit: None, .. } = &mut d.kind else { return false };
-    let Some(input) = d.inputs.first() else { return false };
-    if placement.target != 0
-        || placement.reattach
-        || placement.replace.is_some()
-        || input.items.is_empty()
-        || !matches!(reference(&app.session, sel), Some(Reference::Support(_)))
-        || matches!(resolve(&app.session, &input.items, placement), Ok(None))
-    {
+    if !can_start_next(&app.session, d) || !matches!(reference(&app.session, sel), Some(Reference::Support(_))) {
         return false;
     }
+    let Kind::Section { placement, .. } = &mut d.kind else { return false };
+    let Some(input) = d.inputs.first() else { return false };
     // Consume the gesture in Clean View without replacing the support or
     // leaving a pick for the dialog to apply when it reappears.
     if !clean && !input.items.iter().any(|old| selection::same_item(old, sel)) {

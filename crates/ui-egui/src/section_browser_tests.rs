@@ -3390,6 +3390,36 @@ fn section_plane_stays_while_a_value_is_the_active_field() {
     assert!(matches!(&section_dialog(&h).2[..], [Sel::Face { .. }]), "{:?}", section_dialog(&h).2);
 }
 
+/// With Shift held the view offers another flat face also while Distance has the keyboard, and the
+/// click keeps the cut and starts the next one there. It offers no points, and once Shift is up
+/// a click leaves the plane as it is again (#33461, #44065).
+#[test]
+fn section_shift_offers_the_next_plane_while_a_value_is_the_active_field() {
+    use solidcraft_engine::Sel;
+    let mut h = bore_block_cut_at(15.);
+    h.step(&json!({"click":{"handle":"dialog:Distance"}})).unwrap();
+    h.frames(3);
+    let before = section_dialog(&h);
+    point_at(&mut h, FACE);
+    assert!(h.app.viewport.hover.is_none(), "nothing is offered without Shift: {:?}", h.app.viewport.hover);
+    h.step(&json!({"move":{"world":FACE},"shift":true})).unwrap();
+    assert!(matches!(h.app.viewport.hover, Some(crate::viewport::Hit::Face { .. })), "the face lights up: {:?}", h.app.viewport.hover);
+    assert_eq!(offered(&h), (vec![], false), "no points, and no plane as if the click replaced this one");
+    point_at(&mut h, FACE);
+    assert!(h.app.viewport.hover.is_none(), "off again once Shift is up: {:?}", h.app.viewport.hover);
+    h.step(&json!({"click":{"world":FACE}})).unwrap();
+    h.frames(5);
+    assert_eq!(section_dialog(&h), before, "a plain click leaves the plane");
+    assert!(h.app.session.doc.saved_sections.is_empty());
+
+    h.step(&json!({"click":{"world":FACE},"shift":true})).unwrap();
+    h.settle();
+    assert_eq!(h.app.session.doc.saved_sections.len(), 1, "the first cut is kept");
+    let (origin, normal) = only_cut(&h);
+    assert!((origin.z - 15.).abs() < 1e-9 && normal.z.abs() > 0.99, "as it was: {origin:?} {normal:?}");
+    assert!(matches!(&section_dialog(&h).2[..], [Sel::Face { .. }]), "the next one stands on the face: {:?}", section_dialog(&h).2);
+}
+
 /// With Plane active, only what the section leaves is offered: a partly cut rim's centre and a
 /// cut edge's middle and far end lie in the removed half (#44065).
 #[test]

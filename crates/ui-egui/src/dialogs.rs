@@ -3502,10 +3502,10 @@ impl Dialog {
         if section_box::by_plane(&self.kind)
             && let Kind::Section { placement, .. } = &self.kind
         {
-            if !section::takes_picks(s, self) {
+            let item = self.active_input()?.accepts(h, s.active_sketch, |_, _| false)?;
+            if !section::takes_picks(s, self) && !section::is_next(s, self, &item) {
                 return None;
             }
-            let item = self.active_input()?.accepts(h, s.active_sketch, |_, _| false)?;
             let r = section::reference(s, &item)?;
             return (placement.target == 0 || matches!(r, section::Reference::Point(_))).then_some(item);
         }
@@ -9792,7 +9792,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let label = if d.editing.is_some() || matches!(d.kind, Kind::IgesExport { .. }) { heading.as_str() } else { label };
     let header = ToolHeader { icon, title: label };
     let mut host = ToolHost::new(panel, header, actions, drag_key, moved, docked).session("tool", d.opened);
-    if matches!(d.kind, Kind::Section { add: true, edit: None, .. }) {
+    if section_box::by_plane(&d.kind) && matches!(d.kind, Kind::Section { add: true, edit: None, .. }) {
         host.apply_help = section::apply_hint().help;
     }
     let window = host.panel.window(ctx);

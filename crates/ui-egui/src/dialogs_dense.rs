@@ -3061,7 +3061,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             } else if *add && !app.session.section.is_empty() {
                 render(host, [crate::tool_form::Field::hint("section_add", tr!("section.add_hint"))]);
             }
-            if *add && edit.is_none() {
+            if *add && edit.is_none() && !boxed {
                 render(host, [section::apply_hint()]);
             }
             saved_section_rows(app, d, host);
