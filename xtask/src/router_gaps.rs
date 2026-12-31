@@ -79,9 +79,9 @@ struct Module {
 }
 
 fn test_only(attrs: &[syn::Attribute]) -> bool {
-    attrs.iter().any(|a| {
-        a.path().is_ident("test") || (a.path().is_ident("cfg") && matches!(&a.meta, syn::Meta::List(l) if names(l.tokens.clone(), &|i| i == "test")))
-    })
+    attrs
+        .iter()
+        .any(|a| a.path().is_ident("test") || (a.path().is_ident("cfg") && matches!(&a.meta, syn::Meta::List(l) if asks_for_tests(l.tokens.clone()))))
 }
 
 /// Whether an item is there only in the build without solidcore: its stand-ins hide nothing in the
@@ -91,6 +91,19 @@ fn stub_only(attrs: &[syn::Attribute]) -> bool {
         syn::Meta::List(l) if l.path.is_ident("cfg") => {
             l.tokens.to_string().chars().filter(|c| !c.is_whitespace()).eq("not(feature=\"solidcore\")".chars())
         }
+        _ => false,
+    })
+}
+
+/// Whether the `cfg` predicate `tokens` asks for a test build; `not(test)` asks for any other.
+fn asks_for_tests(tokens: proc_macro2::TokenStream) -> bool {
+    let mut negated = false;
+    tokens.into_iter().any(|t| match t {
+        proc_macro2::TokenTree::Ident(i) => {
+            negated = i == "not";
+            i == "test"
+        }
+        proc_macro2::TokenTree::Group(g) => !std::mem::take(&mut negated) && asks_for_tests(g.stream()),
         _ => false,
     })
 }
@@ -362,6 +375,15 @@ mod tests {
     /// that gives an alias of a type of the interface made with a body, one in a public module, and one the router names itself. Not seen: a question, a private
     /// function, a test's, a maker the router has a facade for and one it names without `pub`. The stub build's
     /// stand-ins of the same names (`sew`, `read`) hide none.
+    #[test]
+    fn a_maker_left_out_of_test_builds_is_no_tests() {
+        let adapter =
+            src(&[("lib.rs", "#[cfg(not(test))] pub fn made() -> Body {} #[cfg(all(test, unix))] pub fn block() -> Body {} pub struct Body;")]);
+        let router = src(&[("lib.rs", "pub use solidcraft_kernel_solidcore::*;")]);
+        let found = passed_on(&modules(&router).unwrap(), &adapter_of(&modules(&adapter).unwrap()));
+        assert_eq!(found.iter().map(String::as_str).collect::<Vec<_>>(), ["made"]);
+    }
+
     #[test]
     fn a_maker_past_the_router_is_found() {
         let adapter = src(&[

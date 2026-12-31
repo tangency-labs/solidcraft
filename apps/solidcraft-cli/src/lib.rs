@@ -989,6 +989,10 @@ fn read_input(
     } else {
         script_path(path)?;
         let script = script_of(serde_json::from_slice(&bytes).map_err(|e| format!("{path}: {e}"))?)?;
+        // It makes a new design, on the kernel new designs run on.
+        s = Session::new_design("Untitled");
+        s.param_check = check;
+        s.set_validation(validation);
         run_script_warning(&mut s, path, &script)?;
     }
     Ok((s, None, Vec::new()))

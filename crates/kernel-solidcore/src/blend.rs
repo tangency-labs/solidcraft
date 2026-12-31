@@ -2647,8 +2647,15 @@ fn fillet_max_each_estimated(
     match each(&radii) {
         // The groups share no face, so each one's own rounds removed what the rounds of all do.
         Ok((b, gone)) => Ok(Some((radii, b, gone.unwrap_or(removed)))),
-        // Refused by a kernel that rounds no edges at radii of their own.
-        Err(KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. } | KernelError::Refused { .. }) => one(),
+        // Refused by a kernel that rounds no edges at radii of their own, or because the work was
+        // stopped: no size is looked for then.
+        Err(KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. } | KernelError::Refused { .. }) => {
+            if crate::watch::cancelled() {
+                Err(search_cancelled())
+            } else {
+                one()
+            }
+        }
         Err(e) => Err(e),
     }
 }
