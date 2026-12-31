@@ -11307,8 +11307,13 @@ pub(crate) fn component_selection(app: &SolveApp, body: &str) -> Sel {
     Sel::Body { name: body.to_string() }
 }
 
-/// A pick for the open dialog's active input (a click, or a Select Other row).
+#[cfg(test)]
 pub(crate) fn dialog_pick(app: &mut SolveApp, hit: &Hit, sel: Sel) {
+    dialog_pick_with_add(app, hit, sel, false);
+}
+
+/// A pick for the open dialog's active input (a click, or a Select Other row).
+pub(crate) fn dialog_pick_with_add(app: &mut SolveApp, hit: &Hit, sel: Sel, add: bool) {
     // While OK computes, the dialog's inputs hold.
     if app.applying.is_some() {
         return;
@@ -11394,6 +11399,7 @@ pub(crate) fn dialog_pick(app: &mut SolveApp, hit: &Hit, sel: Sel) {
             d.pick(&app.session, sel.clone());
             d.active = on;
         }
+        crate::hole_place::PickMove::No if matches!(d.kind, crate::dialogs::Kind::Measure { .. }) => d.pick_with_add(&app.session, sel.clone(), add),
         crate::hole_place::PickMove::No => crate::dialogs_frame::pick_hit(app, &mut d, hit, sel.clone()),
         crate::hole_place::PickMove::Moved | crate::hole_place::PickMove::Spent => {
             // A hole added, moved or taken out by the pick goes back with Undo as a pick does.
@@ -14901,6 +14907,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         let edge_px = edge_px(app, ui.ctx(), paint_vp.to_f32(), size_px);
         let (clip, clip_hatch) = section_clip(app);
         let mut images = crate::ref_images::gpu_images(app);
+        crate::ref_images::report_decode_errors(app);
         images.extend(crate::plugin_screens::gpu_images(app));
         let frame = Frame {
             selection_all: app.session.all_bodies_selected(),
@@ -15658,7 +15665,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                         }
                         let before = crate::dialogs_move::before_model_pick(app);
                         let point = before.as_ref().and_then(|_| crate::dialogs_move::snapped_point(app, &hit, &proj, p));
-                        dialog_pick(app, &hit, sel);
+                        dialog_pick_with_add(app, &hit, sel, add);
                         crate::dialogs_move::after_model_pick(app, point, before);
                     }
                 } else if body_row_click(app, add && allow_toggle) {
@@ -16668,6 +16675,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::select_other::show_area_chips(app, ui.ctx());
     crate::preview::paint_sketches(app, &painter, &proj);
     crate::ref_images::show(app, ui, &painter, &proj);
+    crate::ref_images::report_decode_errors(app);
     crate::browser_canvas::paint_marks(app, &painter, &proj);
     crate::point_clouds::show(app, &painter, &proj);
     crate::dialogs_assembly::origins(app, &painter, &proj, &marker_frames);

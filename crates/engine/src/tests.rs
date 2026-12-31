@@ -2459,6 +2459,40 @@ fn a_piece_split_off_by_an_edit_in_the_open_sketch_keeps_the_bodys_material() {
     assert_eq!(s.doc.materials.get("blk (1)").map(String::as_str), Some("Steel"));
 }
 
+/// The faces Unstitch takes off a body are made of what it was and look like it, as Split Body's
+/// pieces do, so the body stitched back from them still is.
+#[test]
+fn unstitched_faces_keep_the_bodys_material_and_appearance() {
+    for picked in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "blk"}));
+        run(&mut s, "material.assign", json!({"bodies": ["blk"], "material": "Steel"}));
+        run(&mut s, "appearance.assign", json!({"bodies": ["blk"], "color": "#d01c1c"}));
+        let look = s.doc.appearances.bodies.get("blk").cloned();
+        assert!(look.is_some());
+        let mut off = json!({"body": "blk"});
+        if picked {
+            off["faces"] = json!([[5, 5, 10]]);
+        }
+        run(&mut s, "surface.unstitch", off);
+        let pieces: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+        assert_eq!(pieces.len(), if picked { 2 } else { 6 }, "picked {picked}: {pieces:?}");
+        for piece in &pieces {
+            assert_eq!(s.doc.materials.get(piece).map(String::as_str), Some("Steel"), "picked {picked}: {piece}");
+            assert_eq!(s.doc.appearances.bodies.get(piece).cloned(), look, "picked {picked}: {piece}");
+        }
+        run(&mut s, "surface.stitch", json!({"bodies": pieces}));
+        let state = s.model.state();
+        let [whole] = state.bodies.as_slice() else { panic!("picked {picked}: one body again") };
+        assert_eq!(s.doc.body_material(&whole.name), "Steel", "picked {picked}");
+        assert_eq!(s.doc.appearances.bodies.get(&whole.name).cloned(), look, "picked {picked}");
+        // Undoing the two steps takes what the pieces were given with it.
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.materials.keys().collect::<Vec<_>>(), ["blk"], "picked {picked}");
+    }
+}
+
 /// In an active configuration whose row gives a piece the default material and no appearance, an
 /// edit that brings the piece back copies neither from the body over them.
 #[test]
@@ -18101,6 +18135,20 @@ fn combine_keep_tools_and_new_component() {
     let a = st.body("A").unwrap();
     assert_eq!(s.doc.body_component("A", a.feature), comp);
     assert!(rel(solidcraft_kernel::measure(&a.body).unwrap().volume, 4000.0) < 1e-9);
+}
+
+/// A cut that splits the target leaves pieces of one result: New Component takes them all.
+#[test]
+fn combine_new_component_takes_every_piece_of_the_target() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 20, "body_name": "A"}));
+    run(&mut s, "solid.box", json!({"corner": [10, -5, -5], "length": 5, "width": 30, "height": 30, "body_name": "Saw"}));
+    let r = run(&mut s, "solid.combine", json!({"target": "A", "tools": ["Saw"], "operation": "cut", "new_component": true}));
+    let comp = r["component"].as_u64().unwrap_or(0);
+    assert!(comp > 0, "{r}");
+    let st = s.model.state();
+    let pieces: Vec<_> = st.bodies.iter().map(|b| (b.name.as_str(), s.doc.body_component(&b.name, b.feature))).collect();
+    assert_eq!(pieces, [("A", comp), ("A (1)", comp)], "{r}");
 }
 
 /// A Combine cut with an offset grows the tool before it cuts (#3774): a 10 mm cube inside a
