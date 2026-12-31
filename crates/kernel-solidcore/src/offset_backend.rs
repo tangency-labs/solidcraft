@@ -973,13 +973,9 @@ fn shell_refusal_cause(failure: &SmError) -> String {
 /// neighbour's meet nowhere near their edge (#41831): what it says also where the face goes past one
 /// of them.
 fn went_past(e: &SmError) -> bool {
-    use solidcore_ops::{Error as Ops, OffsetRefusal as Why};
+    use solidcore_ops::Error as Ops;
     let (SmError::Refused(refusal) | SmError::RefusedWithDiagnostic { refusal, .. }) = e else { return false };
-    let Ops::OffsetRefused { why, .. } = refusal else { return false };
-    matches!(
-        why,
-        Why::EdgeVanishes { .. } | Why::FacesApart | Why::LoopsCross { .. } | Why::LoopGapUncertified | Why::ReachUncertified | Why::Unsound { .. }
-    )
+    matches!(refusal, Ops::OffsetRefused { why, .. } if why.may_pass_a_neighbour())
 }
 
 /// [`crate::offset_faces`] through SMLib: the faces picked at `at`, and those on one surface
