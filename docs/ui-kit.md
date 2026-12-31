@@ -471,6 +471,7 @@ table. Panel/Window/Confirm compositions also have dedicated geometry and intera
 | `text_emphasis` | Bold/italic with translated accessible names | form control/font tokens |
 | `tool_choices`, `ToolChoice`, `toggle_icon` | Wrapped command modes or independent icon toggles | sketch mode/icon tokens, `accent` |
 | `list_picker` | Selectable row with caller identity and native checked state | `control_height`, form selection tokens |
+| `line_picker` | A result line that can be chosen, laid out as `Text::Report` among lines that can only be read, with text that can be marked and copied as theirs; the fill shows once chosen or pointed at | `font_label`, `form_ink`, `space_3/6`, `radius_md`, `selected_bg`, `nav_hover`, `form_primary` |
 | `thumbnail_choice`, `ThumbnailChoice`, `add_choice` | Shared selection-chip variant with 52 × 30 preview, selected tab accent, modified dot, progress ring and dashed add action for bottom strips; `Panel::strip_contents` reserves right actions and scrolls choices | `control_height`, spacing, radii, `TabAccent`, control/semantic tokens |
 | `popup_list`, `PopupOption` | Focus-neutral suggestions; owner retains keyboard routing | `space_2`, `form_label_width`, `control_height`, form tokens |
 | sphere: `sphere_thumbnail`, `SphereTile`, `sphere_grid`, `sphere_preview`, `sphere_preview_with_source` | Deterministic lit material samples; matte/satin/gloss/metal/glass finishes. Catalog tiles centre a token-sized sphere above two full lines of text with an optional source badge, active-tab selection ring, user-count badge and shared Container tooltip. The grid owns three columns and token gaps. The Inspector preview composes a sphere, name, informational chips and replacement action in the shared list card; the source variant supports an interactive inheritance menu. | `control_height`, `radius_xl`, `space_2/3/4/6/8/16`, `font_small/badge`, `control_fill`, `dialog_rule`, active-tab accent, `on_accent` |
@@ -709,6 +710,8 @@ a thin bounded viewport over `table_custom` with one shared header band. Add com
 results with `Table::row` and `TableRow::cell`; `Table::group` supplies optional folding
 sections. Interference pairs, contact collision depths and unconstrained sketch entities
 use this path, with flexible columns and the table's horizontal overflow in narrow windows.
+In a form that scrolls, as Measure's, `report_list_in_form` keeps the table as high as its rows up
+to the height given: the form scrolls to it, however much stands above.
 `report_header(ui, table, key, title, actions)` is a summary/action row on that same grid.
 Measurement item descriptions wrap above the table so complete coordinate triples stay visible.
 Single-unit results use named value rows, preserving distance selection and copy;
