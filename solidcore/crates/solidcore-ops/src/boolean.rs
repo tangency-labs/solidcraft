@@ -36,7 +36,7 @@ use solidcore::kernel::Kernel;
 use solidcore::mass::integrator::properties::brep_volume_default;
 use solidcore::math::Point3;
 use solidcore::primitive::primitive_creation::p1::Boolean2d;
-use solidcore::query::api_queries::longest_side;
+use solidcore::query::api_queries::{longest_side, nearest_face_distances};
 use solidcore::query::boundary_points::boundary_points;
 use solidcore::query::self_intersection::{
     face_boxes, find_non_adjacent_crossing, SelfIntersectionProbeOptions, DEFAULT_MAX_PAIR_TESTS,
@@ -57,6 +57,7 @@ use solidcore::topology::brep::validity_failure;
 use solidcore::topology::edge;
 use solidcore::topology::face::p4::at_faces_between_voids;
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
+use solidcore::topology::BrepId;
 use solidcore::Result as KernelResult;
 use solidcore::{Brep, EntityRef, SolidError};
 use solidcore_convert::brep::{to_record, Unsupported};
@@ -1925,7 +1926,7 @@ impl Witnesses {
     ///
     /// # Errors
     /// Those of the vertex walk.
-    fn excess(&self, k: &Kernel, result: &Brep) -> KernelResult<Option<[f64; 3]>> {
+    fn excess(&self, k: &mut Kernel, result: &Brep) -> KernelResult<Option<[f64; 3]>> {
         if !self.0.iter().any(|check| check.material) {
             return Ok(None);
         }
@@ -2101,17 +2102,23 @@ fn void_around(k: &Kernel, b: &Brep, at: [f64; 3], reach: f64) -> bool {
         .all(in_void)
 }
 
-/// Not upstream (#38144): whether no face of `b` that bounds material comes within `reach` of `at`,
-/// asked of the faces themselves. The rays that locate a point can read a whole neighbourhood
+/// Not upstream (#38144): whether `at` lies outside `b` by more than `reach` of the face nearest to
+/// it, asked of the faces themselves. The rays that locate a point can read a whole neighbourhood
 /// wrong: the tip of the sliver by which a ring stands out of the ball round it lies on both, to
-/// 1e-14 mm, and was located in the void with points 6e-4 mm inside. A failed read is no evidence,
-/// so it answers `false`.
+/// 1e-14 mm, and was located in the void with points 6e-4 mm inside. A nearest face that is not
+/// known is no evidence, nor is one that has the point in the material: both answer `false`.
 ///
 /// # Errors
 /// A cancellation or a spent work budget.
-fn off_boundary(k: &Kernel, b: &Brep, at: [f64; 3], reach: f64) -> KernelResult<bool> {
-    match sm::first_on_boundary(k, b, &[(at.into(), reach)]) {
-        Ok(on) => Ok(on.is_none()),
+fn off_boundary(k: &mut Kernel, b: &Brep, at: [f64; 3], reach: f64) -> KernelResult<bool> {
+    let mut b = b.clone_sharing_surface_caches();
+    let faces = b.face_list().to_vec();
+    let id = BrepId::from_index(0);
+    match nearest_face_distances(k, &mut b, id, &faces, &[at.into()], 0.0) {
+        Ok(near) => Ok(near
+            .first()
+            .and_then(Option::as_ref)
+            .is_some_and(|n| n.distance > reach && n.material != Some(true))),
         Err(stop) if stop.is_cancelled() => Err(stop),
         Err(_) => Ok(false),
     }
