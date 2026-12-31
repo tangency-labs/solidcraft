@@ -4677,6 +4677,60 @@ fn a_selected_edge_stays_selected_when_a_feature_renumbers_the_edges() {
     assert!(after["point"][0].as_f64().is_some_and(|x| (x - 16.0).abs() < 1e-6), "{after}");
 }
 
+/// Suppressing or reordering holes renumbers the body's faces: a selected face stays that face, and
+/// one whose hole is gone is deselected rather than meaning another hole's.
+#[test]
+fn a_selected_face_stays_selected_when_features_renumber_the_faces() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "A"}));
+    let mut holes = Vec::new();
+    for (position, diameter, depth) in [([8, 8, 10], 4, 5), ([20, 20, 10], 6, 7), ([32, 8, 10], 8, 3)] {
+        let r = run(&mut s, "solid.hole", json!({"position": position, "diameter": diameter, "depth": depth}));
+        holes.push(r["feature"].as_u64().unwrap());
+    }
+    // The floor of the middle hole, 6 mm across.
+    let faces = run(&mut s, "model.faces", json!({"body": "A"}));
+    let name = format!("F{}:bore:base", holes[1]);
+    let floor = faces["faces"].as_array().unwrap().iter().find(|f| f["name"] == name.as_str()).unwrap().clone();
+    run(&mut s, "select.set", json!({"items": [{"type": "face", "body": "A", "index": floor["index"], "point": floor["point"]}]}));
+    let selected = |s: &mut Session| run(s, "selection.get", json!({}))["items"].as_array().unwrap().clone();
+    for (command, params) in [
+        ("timeline.suppress", json!({"feature": holes[0]})),
+        ("timeline.suppress", json!({"feature": holes[0]})),
+        ("timeline.reorder", json!({"feature": holes[2], "before": holes[0]})),
+    ] {
+        run(&mut s, command, params);
+        let now = selected(&mut s);
+        assert_eq!(now.len(), 1, "{command}: {now:?}");
+        assert_eq!(now[0]["name"], name.as_str(), "{command}: {now:?}");
+        assert!(close(&now[0]["area_mm2"], std::f64::consts::PI * 9.0), "{command}: {now:?}");
+    }
+    // A face split in two is still picked: the piece its point is on.
+    let top = json!({"type": "face", "body": "A", "point": [35, 25, 10]});
+    run(&mut s, "select.set", json!({"items": [top]}));
+    let split = run(&mut s, "solid.split_face", json!({"body": "A", "faces": ["F1:+z"], "plane": {"origin": [27, 0, 0], "normal": [1, 0, 0]}}));
+    let now = selected(&mut s);
+    assert!(now.len() == 1 && now[0]["name"].as_str().is_some_and(|n| n.starts_with("F1:+z")), "{now:?}");
+    assert!(now[0]["area_mm2"].as_f64().is_some_and(|a| a < 400.0), "{now:?}");
+    // And the whole face again without the split.
+    run(&mut s, "timeline.suppress", json!({"feature": split["feature"]}));
+    let now = selected(&mut s);
+    assert!(now.len() == 1 && now[0]["name"] == "F1:+z", "{now:?}");
+    // The selected face's hole goes: nothing is left selected.
+    let faces = run(&mut s, "model.faces", json!({"body": "A"}));
+    let floor = faces["faces"].as_array().unwrap().iter().find(|f| f["name"] == name.as_str()).unwrap().clone();
+    run(&mut s, "select.set", json!({"items": [{"type": "face", "body": "A", "index": floor["index"], "point": floor["point"]}]}));
+    run(&mut s, "timeline.suppress", json!({"feature": holes[1]}));
+    let now = selected(&mut s);
+    assert!(now.is_empty(), "{now:?}");
+    // So is an edge: the rim of the third hole, 8 mm across.
+    run(&mut s, "select.set", json!({"items": [{"type": "edge", "body": "A", "point": [36, 8, 10]}]}));
+    assert_eq!(selected(&mut s).len(), 1);
+    run(&mut s, "timeline.suppress", json!({"feature": holes[2]}));
+    let now = selected(&mut s);
+    assert!(now.is_empty(), "{now:?}");
+}
+
 fn close(v: &Value, want: f64) -> bool {
     v.as_f64().is_some_and(|x| (x - want).abs() < 1e-6)
 }
