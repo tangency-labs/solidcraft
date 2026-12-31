@@ -48337,6 +48337,37 @@ fn extrude_normal(doc: &Document, st: &ModelState, kind: &FeatureKind, comp: u64
     st.sketch(sketch.0).and_then(|ss| sketch_in_feature_frame(doc, ss, comp).ok()).map(|ss| ss.plane.normal())
 }
 
+/// The line a hole drills along, either way: its own direction, or across the sketch its points are
+/// of. `None` for another feature, or where the direction or the sketch is not there.
+fn hole_axis(doc: &Document, st: &ModelState, kind: &FeatureKind) -> Option<Vec3> {
+    let FeatureKind::Hole { direction, points, .. } = kind else { return None };
+    match points {
+        Some(sp) if !sp.single => st.sketch(sp.sketch.0).map(|ss| ss.plane.normal()),
+        _ => self::direction(&doc.param_values().0, direction, "direction").ok(),
+    }
+}
+
+/// The name a hole's To pick `p` keeps instead of `name`, the face found at it, where that face is a
+/// wall the hole runs along (`axis`) and `p` lies on or by an edge of it. Such a wall never ends the
+/// hole, but its name does move it: a rebuild takes the pick clear of the wall's edges
+/// ([`crate::name_lookup::FaceHit::pick_point`]), and the hole ended level with the moved pick,
+/// 0.29 mm short of the far face of a 60 x 40 x 10 plate. The pick is named after the flat face square
+/// to the hole at that edge, which the hole then follows, or after none: it ends level with the pick.
+/// `None` where `name` stands.
+fn hole_end_name(st: &ModelState, name: &str, p: Vec3, axis: Vec3) -> Option<String> {
+    let hit = crate::name_lookup::locate_level_face_on_body(st, None, name, p)?;
+    let b = st.bodies.get(hit.body)?;
+    let level = Plane::from_normal(p, axis)?;
+    if !runs_along(st, (hit.body, hit.face), axis) || level_along(&level, hit.pick_point(st, p)).abs() <= b.body.tolerance() {
+        return None;
+    }
+    let end = match edge_pick(st, (hit.body, hit.face), p, axis) {
+        kernel::points::EdgeEnd::Face(face) if square_face_level(st, (hit.body, face), &level).is_some() => b.picked_face_name(face, p),
+        _ => None,
+    };
+    Some(end.unwrap_or_default())
+}
+
 /// The name of the face that face point `slot` of `kind` picks at `p` in `st`: for a face a
 /// Thread threads, the cylinder a pick on its rim lies on as well
 /// ([`crate::naming::cylinder_face_names_at`], #24989); for any other, the face holding `p`.
@@ -48527,6 +48558,16 @@ pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, com
             if name.is_empty() && kind.thread_face_slot(slot) && !on_tool.contains(&slot) {
                 let own_name = slot_face_name(kind, slot, &own, *p);
                 *name = if own_name.is_empty() { slot_face_name(kind, slot, st, *p) } else { own_name };
+            }
+        }
+        // A hole's To pick on an edge or a corner, named after a wall the hole runs along.
+        if let Some(axis) = hole_axis(doc, st, kind) {
+            for (slot, (name, p)) in names.iter_mut().zip(&pts).enumerate() {
+                if hole_to_slot(kind, slot)
+                    && let Some(end) = hole_end_name(st, name, *p, axis)
+                {
+                    *name = end;
+                }
             }
         }
         // Offset Faces on every piece of a split face names the face itself, so the list follows
