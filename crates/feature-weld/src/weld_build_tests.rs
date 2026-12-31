@@ -43240,7 +43240,9 @@ fn a_tube_sawn_square_keeps_its_inner_beads_beside_picks_that_build_none() {
     for (side, beads) in [("other", 2), ("both", 4)] {
         let (round, web, told) = beads_round(&parts, &alone, side, false);
         assert_eq!((round, web), (beads, [Vec::new(), Vec::new()]), "{side}: {told:?}");
-        assert!(told.iter().any(|n| matches!(n, WeldNotice::PicksSkipped { count: 1 })), "{side}: {told:?}");
+        // (counted, or with the reason where each joint was tried by itself afterwards)
+        let left_out = |n: &WeldNotice| matches!(n, WeldNotice::PicksSkipped { count: 1 }) || n.text().is_some_and(|t| t.contains("is not welded"));
+        assert!(told.iter().any(left_out), "{side}: {told:?}");
         let (round, web, told) = beads_round(&parts, &line, side, true);
         assert_eq!(round, beads, "{side}, all around: {told:?}");
         assert_eq!(web.concat().is_empty(), side == "other", "{side}, all around: {web:?}");
