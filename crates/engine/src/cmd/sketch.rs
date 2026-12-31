@@ -8105,6 +8105,26 @@ fn unlink_curve_group(s: &mut Session, p: &Value) -> Result<Value> {
     reply(cmd, UnlinkCurveGroupResult { removed, added, sketch: info, param_warnings: Vec::new() })
 }
 
+/// Before a move of sketch `id`'s points in a run a batch evaluates once
+/// (`Session::set_defer_edit_refreshes`): evaluates the moves before it when this sketch may read
+/// what they changed, through its links or the value of a driven dimension.
+fn evaluate_moves_read_by(s: &mut Session, id: u64) -> Result<()> {
+    if s.doc.has_driven_params() || super::sketch_project::refresh_reads_model(sketch_store::read(&s.doc, id)?) {
+        s.flush_deferred_edits();
+    }
+    Ok(())
+}
+
+/// After such a move: leaves the design to the next move of the run, or evaluates the run. A move
+/// on its own is evaluated once the command is done, as any edit is.
+fn moved_in_run(s: &mut Session) {
+    if s.defers_edit_refresh() && !s.sheet_sketching() {
+        s.defer_sketch_move();
+    } else {
+        s.flush_deferred_edits();
+    }
+}
+
 fn move_point(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.move_point";
     let to = req_vec2(cmd, p, "to")?;
@@ -8119,12 +8139,14 @@ fn move_point(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(json!({"sketch": report}));
     }
     let id = sketch_store::target(s, p, cmd)?;
+    evaluate_moves_read_by(s, id)?;
     let state = s.model.result(id).map(|r| r.state.clone());
     let last = state.as_ref().and_then(|state| state.sketch(id));
     let (_, rep) = edit_solved(s, id, false, Analysis::Freedom, |sk, _| {
         let q = point_ref(sk, p.get("point"), cmd, "point")?;
         Ok(((), drag_entity(sk, Ent::Point(q), &[], to, to, false, last).1.solve_again()))
     })?;
+    moved_in_run(s);
     reply(cmd, MovePointResult { sketch: rep.as_ref().map(solve_info), param_warnings: Vec::new() })
 }
 
@@ -8139,6 +8161,7 @@ fn move_points(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => num(p, "tolerance").filter(|t| *t > 0.0).ok_or_else(|| bad(cmd, "`tolerance` must be a positive length (mm)"))?,
     };
     let id = sketch_store::target(s, p, cmd)?;
+    evaluate_moves_read_by(s, id)?;
     let state = s.model.result(id).map(|r| r.state.clone());
     let last = state.as_ref().and_then(|state| state.sketch(id));
     let picks = |sk: &mut Sketch, _: &mut solidcraft_doc::Document| {
@@ -8220,6 +8243,7 @@ fn move_points(s: &mut Session, p: &Value) -> Result<Value> {
             *row = MovedPoint { point: None, to: row.to, at: None, reached: false };
         }
     }
+    moved_in_run(s);
     reply(cmd, MovePointsResult { moved, sketch: rep.as_ref().map(solve_info), param_warnings: Vec::new() })
 }
 
