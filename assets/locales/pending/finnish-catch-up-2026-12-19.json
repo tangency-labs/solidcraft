@@ -88,7 +88,7 @@
     "ai.prefs.allowed_folders_add": "Lisää kansio…",
     "ai.prefs.allowed_folders_clear": "Tyhjennä kaikki",
     "ai.prefs.allowed_folders_none": "Lisäkansioita ei ole lisätty.",
-    "ai.prefs.allowed_folders_note": "Lisäkansiot, joissa Avustaja saa avata ja tallentaa malleja sekä lukea linkitettyjä malleja (avoimen mallin kansion lisäksi). Muodosta yhteys uudelleen tai aloita uusi keskustelu, jotta CLI-puolen työkalut ottavat muutokset käyttöön.",
+    "ai.prefs.allowed_folders_note": "Kansiot, joissa API:n kautta käytettävä malli saa avata ja tallentaa suunnitelmia sekä lukea linkitettyjä suunnitelmia avoimen suunnitelman kansion lisäksi. Tälle tietokoneelle asennetut agentit saavat avata ja tallentaa suunnitelmia kaikissa kansioissa, joihin sinulla on pääsy; Claude Code saa myös lukea tässä lueteltuja kansioita omilla työkaluillaan.",
     "ai.prefs.allowed_folders_remove": "Poista kansio",
     "appearance.favorites": "Suosikit",
     "appearance.keep_library": "Lataa tämä kirjasto aina, kun paneeli avataan",

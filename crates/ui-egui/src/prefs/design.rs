@@ -111,6 +111,12 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             });
             for (setting, help, target, legacy) in [
                 (
+                    setting::default_units_for_imports as fn(&mut SolveApp, &mut egui::Ui) -> egui::Response,
+                    "prefs.default_units_for_imports_tip",
+                    "default_units_for_imports",
+                    "Open STEP and other files in the units of new designs",
+                ),
+                (
                     setting::step_values as fn(&mut SolveApp, &mut egui::Ui) -> egui::Response,
                     "ui.step_values_tip",
                     "step_values",
@@ -179,6 +185,14 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     ui_kit::segmented(ui, &mut selected, &labels, ui_kit::Segments { intrinsic: true, ..Default::default() });
                     if let Some(projection) = projections.get(selected) {
                         app.preferences.default_projection = *projection;
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    let help = tr!(app, "prefs.warn_other_projection_help");
+                    let response = setting::warn_other_projection(app, ui).backing_on_hover_text(help);
+                    crate::scenario::publish_target("prefs:warn_other_projection", response.rect);
+                    if !crate::ui_kit::settings_search::suppress_chrome(ui) {
+                        ui_kit::help_icon(ui, help);
                     }
                 });
                 // Each kind's built-ins, by size: the kind is the row's, so each shows its paper's title.
@@ -319,6 +333,8 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     }
                 }
             });
+            let unlock = setting::unlock_opened_assemblies(app, ui);
+            crate::scenario::publish_target("prefs:unlock_opened_assemblies", unlock.rect);
             let heal = setting::heal_tolerance_defects(app, ui).on_hover_text(tr!(app, "prefs.heal_tolerance_defects_note"));
             crate::scenario::publish_target("prefs:heal_tolerance_defects", heal.rect);
         });
@@ -348,6 +364,14 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     let response = ui_kit::settings_number(ui, &mut app.preferences.forms_cad_tolerance, 0.000001..=1.0, 0.001);
                     crate::scenario::publish_target("prefs:forms_cad_tolerance", response.rect);
                 });
+            });
+        });
+        ui_kit::settings_section(ui, "delete_checks", tr!(app, "prefs.delete_checks"), |ui| {
+            let to_marker = setting::delete_check_to_marker(app, ui);
+            crate::scenario::publish_target("prefs:delete_check_to_marker", to_marker.rect);
+            ui.add_enabled_ui(app.preferences.delete_check_to_marker, |ui| {
+                let names = setting::delete_names_unchecked(app, ui);
+                crate::scenario::publish_target("prefs:delete_names_unchecked", names.rect);
             });
         });
         ui_kit::settings_section(ui, "linked_designs", tr!(app, "prefs.linked_designs"), |ui| {
