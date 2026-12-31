@@ -4155,8 +4155,8 @@ pub fn beside_a_round_face(b: &Brep, edge: EdgeId) -> Result<bool> {
 }
 
 /// Whether the chamfer of `size`, the first size along `first`, on `edge` with a round face beside it
-/// has both its ends on the faces' curves and no offsets from them that hold it. Larger ones, which end
-/// past the round face, can have them again.
+/// has both its ends on the faces' curves, each carried on, and no offsets from them that hold it.
+/// Larger ones, which run on past the round face, can have them again.
 ///
 /// # Errors
 /// The kernel's errors from the topology walks and the section.

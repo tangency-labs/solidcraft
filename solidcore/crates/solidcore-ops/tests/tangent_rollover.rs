@@ -14674,6 +14674,104 @@ mod round_consumes_small_arc {
         }
     }
 
+    /// The pocket's corner with a slight crease in the wall, 2.756 from the corner and so past where
+    /// chamfers of 3 and 4 end: the flat runs on to the wall beyond the crease too.
+    #[test]
+    fn a_chamfer_past_a_short_arc_and_a_slight_crease_keeps_its_flat_on_both_sides() {
+        fixes();
+        let crease = 13.0;
+        for lean in [0.05_f64, -0.05] {
+            // the wall below the crease leans by `lean` degrees
+            let slope = lean.to_radians().tan();
+            let foot = -slope * crease;
+            let block = extrude_planar_regions(
+                &Plane {
+                    origin: Vec3::new(0.0, 0.0, 0.0),
+                    x: Vec3::new(1.0, 0.0, 0.0),
+                    y: Vec3::new(0.0, 1.0, 0.0),
+                },
+                &[Region2 {
+                    outer: Loop2::polygon(
+                        &[[-10.0, -10.0], [42.0, -10.0], [42.0, 30.0], [-10.0, 30.0]]
+                            .map(|[x, y]| Vec2::new(x, y)),
+                    ),
+                    holes: vec![],
+                }],
+                0.0,
+                6.0,
+            )
+            .unwrap();
+            let plate = common::built(|k| {
+                let p = |x: f64, y: f64| Point3::new(x, y, 0.0);
+                let h = small_height();
+                let end = det::atan2(h, -9.5);
+                let start = det::atan2(wall_end() - h, -2.5);
+                let curves = [
+                    KCurve::from(create_line_segment(p(foot, 0.0), p(32.0, 0.0))?),
+                    KCurve::from(create_arc(p(12.0, 0.0), 20.0, 0.0, end.to_degrees())?),
+                    KCurve::from(create_arc(
+                        p(2.5, h),
+                        3.0,
+                        end.to_degrees(),
+                        start.to_degrees(),
+                    )?),
+                    KCurve::from(create_line_segment(p(0.0, wall_end()), p(0.0, crease))?),
+                    KCurve::from(create_line_segment(p(0.0, crease), p(foot, 0.0))?),
+                ];
+                let refs: Vec<Option<&KCurve>> = curves.iter().map(Some).collect();
+                create_linear_sweep(k, &refs, solidcore::Vec3::Z, 6.0, true)
+            });
+            // the sliver between x = 0 and the leaning wall, positive where the plate has it more
+            let sliver = 6.0 * slope * crease * crease / 2.0;
+            let b = boolean(block, plate, BooleanOp::Subtract).unwrap().unwrap();
+            let whole = 52.0 * 40.0 * 6.0;
+            check(&b, whole - initial_volume() - sliver);
+            for size in [3.0, 4.0] {
+                let b = b.copy().unwrap();
+                let e = edge_at(&b, [0.0, wall_end(), 3.0]);
+                blend(&b, Blend::Chamfer, &[e], &[size], &[], Corners::Filled)
+                    .unwrap_or_else(|e| panic!("{size} at {lean}: {e}"));
+                // the flat's line, y = low + rise x, meets the leaning wall at x = -slope (crease - y)
+                let low = wall_end() - size;
+                let t = det::atan2(wall_end() - small_height(), -2.5) - 2.0 * (size / 6.0).asin();
+                let rise = (small_height() + 3.0 * det::sin(t) - low) / (2.5 + 3.0 * det::cos(t));
+                let x = -slope * (crease - low) / (1.0 - slope * rise);
+                // the plate so chamfered has the quadrilateral between x = 0 and the leaning wall too, up
+                // to the flat's line: (0, 0), (0, low), (x, low + rise x), (foot, 0), signed
+                let beside = -(low * x + foot * (low + rise * x)) / 2.0;
+                check(&b, whole - volume_after_flat(size, size) - 6.0 * beside);
+            }
+        }
+    }
+
+    /// The edge together with the wall's top edge, which meets it at a corner: each chamfer is the
+    /// size asked, or both are refused. Below the top chamfer the wall ends 4 from the edge.
+    #[test]
+    fn a_chamfer_past_a_short_arc_picked_with_its_neighbour_is_no_deeper() {
+        fixes();
+        for size in [1.5, 2.0, 4.0] {
+            let b = part(1.0);
+            let edges = [
+                edge_at(&b, [0.0, wall_end(), 3.0]),
+                edge_at(&b, [0.0, wall_end() / 2.0, 6.0]),
+            ];
+            if blend(&b, Blend::Chamfer, &edges, &[size], &[], Corners::Filled).is_err() {
+                continue;
+            }
+            let on = |y: f64| b.classify_point([0.0, y, 0.5]).unwrap();
+            assert_eq!(
+                on(wall_end() - size - 0.01),
+                solidcore_ops::PointClass::OnBoundary,
+                "{size}: too deep"
+            );
+            assert_eq!(
+                on(wall_end() - size + 0.01),
+                solidcore_ops::PointClass::Outside,
+                "{size}: too shallow"
+            );
+        }
+    }
+
     #[test]
     fn nearest_existing_round_and_round_on_small_arc_keep_their_volume() {
         fixes();

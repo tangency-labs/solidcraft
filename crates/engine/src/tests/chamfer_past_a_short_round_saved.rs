@@ -59,6 +59,6 @@ fn a_chamfer_0_78_0_made_wrong_on_a_round_and_refused_now_opens_as_saved() {
     assert_eq!(failed(&s), ["Chamfer1"], "{:?}", s.model.results);
     let why = s.model.results.iter().find_map(|r| r.error.as_ref()).map(|e| format!("{e:?}")).unwrap_or_default();
     // (6 mm, which ends past the round, builds: so no largest size is named)
-    assert!(why.contains("it ends on a round face, where no offset from that face holds it; it builds at a distance of 3.008 mm"), "{why}");
+    assert!(why.contains("): it is too large for the round face beside the edge; it builds at a distance of "), "{why}");
     holds(&mut s, "rebuilt without the chamfer", 60_619.029_935_867);
 }

@@ -169,54 +169,55 @@ pub(super) fn where_refused(asked: Asked<'_>) -> Result<Option<Vec<usize>>> {
     Ok(Some(made))
 }
 
-/// `refused`, the refusal of the equal chamfer `asked` as too large: where an edge's chamfer has both
-/// ends on the faces and no offsets hold it, that is why ([`RoomReason::ChamferOffsetsUnavailable`]),
-/// and the size named is one it builds at, not the largest.
-pub(super) fn why_refused(asked: Asked<'_>, refused: Error) -> Error {
+/// `refused`, the refusal of the chamfer `asked` as too large, with why where no offsets hold an edge's
+/// ([`RoomReason::TooLargeForRoundFace`]). It names no size then: the kernel's is the largest only
+/// among those that end on the round face.
+///
+/// # Errors
+/// A cancel, a spent budget, and a change of the body meanwhile.
+pub(super) fn why_refused(asked: Asked<'_>, refused: Error) -> Result<Error> {
     let Error::TooLarge {
-        size,
         kind,
         at,
         face,
         why: Some(RoomReason::BallDoesNotFit),
-        below,
         ..
     } = refused
     else {
-        return refused;
+        return Ok(refused);
     };
     let (noted, code) = (note(), code_now());
-    let unheld = copied(asked).and_then(|(copy, order, _)| {
+    let unheld = or_none(copied(asked).and_then(|(copy, order, _)| {
         with_body("chamfer_at_size", &copy, |k, b| {
             let list = order
                 .as_ref()
                 .map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
             let Ok(edges) = each_once(&list, asked.edges) else {
-                return Ok(Ok(false));
+                return Ok(None);
             };
             let faces = first_faces(k, b, order.as_ref(), &edges, asked.along)?;
             for (&e, &first) in edges.iter().zip(faces.iter().flatten()) {
                 if held_by_no_offsets(k, b, e, first, asked.size)? {
-                    return Ok(Ok(true));
+                    return Ok(Some(()));
                 }
             }
-            Ok(Ok::<_, Error>(false))
-        })?
-    });
+            Ok(None)
+        })
+    }))?;
     note_back(noted);
     code_back(code);
-    if !matches!(unheld, Ok(true)) {
-        return refused;
+    if unheld.is_none() {
+        return Ok(refused);
     }
-    Error::TooLarge {
-        size,
+    Ok(Error::TooLarge {
+        size: 0.0,
         kind,
         at,
         face,
-        why: Some(RoomReason::ChamferOffsetsUnavailable),
-        builds: true,
-        below,
-    }
+        why: Some(RoomReason::TooLargeForRoundFace),
+        builds: false,
+        below: None,
+    })
 }
 
 /// `tried`, any failure but a cancel, a spent budget or a changed body as `None`.

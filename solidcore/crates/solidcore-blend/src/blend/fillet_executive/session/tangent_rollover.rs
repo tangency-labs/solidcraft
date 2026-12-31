@@ -505,15 +505,12 @@ impl FilletSession<'_> {
             // (tangency-labs/solidcraft#42206) a chamfer that adds material, rolled over a convex
             // crease between flat faces, keeps its own flat, carried on to the faces it rolls
             // onto: the offsets that put its feet there ([`carried_flat_offsets`])
-            let mut flat = if closed.is_some() {
-                flats.get_mut(i).and_then(Option::take)
-            } else {
-                None
-            };
+            let mut flat = None;
             let mut rollovers = if let Some(rollovers) = beside_rolled {
                 rollovers
             } else if let Some(rollovers) = closed.filter(|_| !sharp) {
                 if inputs.chamfer {
+                    flat = flats.get_mut(i).and_then(Option::take);
                     let mut creased = false;
                     for (rail, rollover) in rollovers.iter().enumerate() {
                         let Some(rollover) = rollover else {
@@ -522,7 +519,7 @@ impl FilletSession<'_> {
                         let on = tangency.concavity_copy(k, &*self.objects.target)?;
                         creased |= adds_past_crease(k, on, inputs, rail, rollover)?;
                     }
-                    if creased {
+                    if creased && flat.is_none() {
                         flat = ignored(carried_flat_offsets(
                             k,
                             &*self.objects.target,

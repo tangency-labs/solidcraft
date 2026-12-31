@@ -5634,7 +5634,7 @@ fn blend_impl_tried(
                     };
                     (
                         sized_cut::where_refused(asked)?,
-                        sized_cut::why_refused(asked, refused),
+                        sized_cut::why_refused(asked, refused)?,
                     )
                 } else {
                     (None, refused)
@@ -17382,7 +17382,10 @@ fn chamfer_sides_tried(
             size: side_size(distance, second),
             contract,
         };
-        sized_cut::at_the_size_asked(asked, executives)
+        match sized_cut::at_the_size_asked(asked, executives) {
+            Err(refused) => Err(sized_cut::why_refused(asked, refused)?),
+            made => made,
+        }
     } else {
         executives(body, order)
     };
