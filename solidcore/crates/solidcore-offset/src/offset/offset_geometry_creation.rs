@@ -11710,8 +11710,13 @@ impl OffsetGeometryCreation {
         // its knots can shift a cut relative to the next span. A second offset
         // (symmetric thicken) then joins two differently fitted copies of the
         // same boundary and can split the wall along their tiny overlap.
+        // (A local operation on an open sheet offsets it once, so its lift stays whole.)
         let mut breaks = vec![ivl.min(), ivl.max()];
-        if brep.edge_is_lamina(edge)? && !brep.edge_is_closed(edge)? && uv_bs.degree()? > 1 {
+        if !executive.moves_open_sheet()
+            && brep.edge_is_lamina(edge)?
+            && !brep.edge_is_closed(edge)?
+            && uv_bs.degree()? > 1
+        {
             breaks.extend(uv_curve_extended.knots(None)?.0);
         }
         let lifted = ext_surface
