@@ -827,23 +827,6 @@ fn a_coil_of_a_spline_section_lying_along_a_rod_is_joined_and_cut() {
     }
 }
 
-/// `a` and `b` combined by `op` as the application combines them: a contact read one way is read
-/// the other way where the check refuses the result.
-fn settled(
-    a: &Body,
-    b: &Body,
-    op: solidcore_ops::boolean::BooleanOp,
-) -> solidcore_ops::Result<Option<Body>> {
-    solidcore_ops::session::settling_contacts(
-        || solidcore_ops::boolean::boolean(a.copy()?, b.copy()?, op),
-        |made| match made {
-            Ok(Some(body)) => body.check(CheckLevel::All).is_ok_and(|r| r.is_valid()),
-            Ok(None) => true,
-            Err(_) => false,
-        },
-    )
-}
-
 /// A round wire coiled about a rod's axis so that it touches the rod's surface (#36481): wire
 /// radius 1 about radius 10 in a rod of radius 11 (inside, along one helix), and about radius 12
 /// (outside). A section square to the axis sweeps its area times its rise, so the wire's volume
@@ -883,7 +866,7 @@ fn a_coil_that_touches_a_rod_joins_and_meets_it_by_closed_form() {
             let rod = solidcore_ops::make_cylinder([0.0, 0.0, -1.0], 11.0, height).unwrap();
             let case =
                 format!("{turns} turns about radius {middle}, across the axis {across}, {op:?}");
-            let made = settled(&rod, &coil, op).unwrap_or_else(|e| panic!("{case}: {e}"));
+            let made = common::settled(&rod, &coil, op).unwrap_or_else(|e| panic!("{case}: {e}"));
             let Some(made) = made else {
                 assert_eq!(want, 0.0, "{case}: nothing left");
                 continue;
@@ -939,7 +922,9 @@ fn whole_turns_of_a_coil_that_touches_a_rod_from_inside_are_cut_out_of_it() {
         let section = [circle([0.0, middle, 1.0], Z, [1.0, 0.0, 0.0], wire)];
         let coil = screw_sweep_with(&section, [0.0; 3], Z, pitch, turns, &options).unwrap();
         let rod = solidcore_ops::make_cylinder([0.0; 3], radius, height).unwrap();
-        let made = settled(&rod, &coil, BooleanOp::Subtract).unwrap().unwrap();
+        let made = common::settled(&rod, &coil, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
         let report = made.check(CheckLevel::All).unwrap();
         assert!(report.is_valid(), "{turns} turns: {}", report.text);
         let want = PI * (radius * radius * height - wire * wire * pitch * turns);
@@ -1109,7 +1094,7 @@ fn a_coil_with_a_straight_side_along_the_rod_is_no_single_touch() {
                     made.map(|b| b.map_or(0.0, |b| b.volume(1e-9).unwrap()))
                 };
                 let general = volume(boolean(rod.copy().unwrap(), coil.copy().unwrap(), op));
-                let got = volume(settled(&rod, &coil, op));
+                let got = volume(common::settled(&rod, &coil, op));
                 assert_eq!(
                     got.as_ref().ok(),
                     general.as_ref().ok(),
@@ -5229,9 +5214,8 @@ fn a_loft_to_a_point_with_a_tangent_tip_is_a_dome() {
 /// - from -1 to 10: 315; from 1 to 10: 285 (one end shared: ten edges, seven vertices);
 /// - from 1 to 9: 270 (no end shared: eleven edges, eight vertices).
 ///
-/// Two segments on the line of the same length (from -1 to 9, or the same edge) make a wall that
-/// the skin refuses as it builds it ("surface degenerates to a curve"), before the walls on the
-/// line are left out; that refusal is not this test's.
+/// Two segments on the line of the same length (from -1 to 9, or the same edge) are
+/// `a_loft_between_sections_that_share_a_side_has_no_wall_on_it`'s.
 ///
 /// Joined to the block it was lofted from (x from the smaller of `from` and 0 to 10, y in
 /// [0, 6], z in [0, 10]), whose top and back faces carry the two sections, the loft lies inside
@@ -5373,6 +5357,132 @@ fn a_loft_between_sections_of_two_lengths_on_one_line_closes() {
             let report = b.check(CheckLevel::All).unwrap();
             assert!(report.is_valid(), "{case}: {}", report.text);
             assert!(rel(b.volume(1e-8).unwrap(), volume) < 1e-9, "{case}");
+        }
+    }
+}
+
+/// Lofts between sections on planes that meet in the x axis, a side of each on that axis
+/// (tangency-labs/solidcraft#25582). The wall between those sides has no area and is not made; the
+/// caps meet along the axis. Where a side is as long as its partner, or their middles differ, no
+/// face can be made there, and the loft failed with a bare status 1001; only two sections of
+/// lines with flat walls took another way.
+///
+/// Volumes: two equal sections of height `h(x)` over the axis, turned by `a`, hold a triangle of
+/// `h^2 sin a / 2` at every x. So two half discs of radius 5 hold `250/3 sin a`, and a 20 by 10
+/// rectangle with one corner rounded by 3 holds `(1700 + 147 + 63 pi / 2 + 18) / 2` at 90 degrees.
+/// The others are the ruled solid's by the divergence theorem (the caps' planes hold the origin and
+/// add nothing): the quadrilateral 10 and 6 high to its mirror image 940/3, triangles of different
+/// width whose bases are not centred on each other 70, half discs of 5 and 4 whose centres are 1
+/// apart 60. Three equal squares at 0, 45 and 90 degrees are 10 wide, and in between a quadratic
+/// through (1, 0), (1, 1)/sqrt 2 and (0, 1), whose sector is (4 sqrt 2 - 1)/6: 1000 times that.
+#[test]
+fn a_loft_between_sections_that_share_a_side_has_no_wall_on_it() {
+    rig_fixes();
+    let turned = |p: [f64; 2], a: f64| [p[0], p[1] * det::cos(a), p[1] * det::sin(a)];
+    let lines = |pts: &[[f64; 2]], a: f64| -> Vec<Curve> {
+        polygon(&pts.iter().map(|&p| turned(p, a)).collect::<Vec<_>>())
+    };
+    let half = |x: f64, radius: f64, a: f64| {
+        vec![
+            line([x - radius, 0.0, 0.0], [x + radius, 0.0, 0.0]),
+            Curve::Arc {
+                center: [x, 0.0, 0.0],
+                axis: [0.0, -det::sin(a), det::cos(a)],
+                reference: [1.0, 0.0, 0.0],
+                radius,
+                start: 0.0,
+                end: PI,
+            },
+        ]
+    };
+    let rounded = |a: f64| {
+        let side = |p, q| line(turned(p, a), turned(q, a));
+        vec![
+            side([-10.0, 0.0], [10.0, 0.0]),
+            side([10.0, 0.0], [10.0, 7.0]),
+            Curve::Arc {
+                center: turned([7.0, 7.0], a),
+                axis: [0.0, -det::sin(a), det::cos(a)],
+                reference: [1.0, 0.0, 0.0],
+                radius: 3.0,
+                start: 0.0,
+                end: FRAC_PI_2,
+            },
+            side([7.0, 10.0], [-10.0, 10.0]),
+            side([-10.0, 10.0], [-10.0, 0.0]),
+        ]
+    };
+    let square = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]];
+    let (left, right) = (
+        [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 6.0]],
+        [[0.0, 0.0], [10.0, 0.0], [10.0, 6.0], [0.0, 10.0]],
+    );
+    let wide = [[-5.0, 0.0], [4.0, 0.0], [1.0, 8.0]];
+    let narrow = [[-3.0, 0.0], [3.0, 0.0], [1.0, 7.0]];
+    let up = FRAC_PI_2;
+    // the sections, the degree, the faces and the volume
+    let mut cases = Vec::new();
+    for degrees in [30.0, 90.0, 150.0] {
+        let a = degrees * PI / 180.0;
+        cases.push((
+            format!("half discs at {degrees}"),
+            vec![half(0.0, 5.0, 0.0), half(0.0, 5.0, a)],
+            1,
+            3,
+            250.0 / 3.0 * det::sin(a),
+        ));
+    }
+    cases.extend([
+        (
+            "half discs of 5 and 4".to_string(),
+            vec![half(0.0, 5.0, 0.0), half(1.0, 4.0, up)],
+            1,
+            3,
+            60.0,
+        ),
+        (
+            "rounded rectangles".to_string(),
+            vec![rounded(0.0), rounded(up)],
+            1,
+            6,
+            0.5 * (1865.0 + 31.5 * PI),
+        ),
+        (
+            "a twisted far wall".to_string(),
+            vec![lines(&left, 0.0), lines(&right, up)],
+            1,
+            5,
+            940.0 / 3.0,
+        ),
+        (
+            "bases not centred".to_string(),
+            vec![lines(&wide, 0.0), lines(&narrow, up)],
+            1,
+            4,
+            70.0,
+        ),
+        (
+            "three squares".to_string(),
+            vec![
+                lines(&square, 0.0),
+                lines(&square, PI / 4.0),
+                lines(&square, up),
+            ],
+            2,
+            5,
+            1000.0 * (4.0 * 2f64.sqrt() - 1.0) / 6.0,
+        ),
+    ]);
+    for (case, sections, degree, count, volume) in cases {
+        let back: Vec<Vec<Curve>> = sections.iter().rev().cloned().collect();
+        for sections in [sections, back] {
+            let b = loft_leaving(&sections, degree, true, [LoftLeave::default(); 2], false)
+                .unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(faces(&b), count, "{case}");
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{case}: {}", report.text);
+            let got = b.volume(1e-8).unwrap();
+            assert!(rel(got, volume) < 1e-7, "{case}: {got} vs {volume}");
         }
     }
 }
@@ -8164,6 +8274,41 @@ fn partial_revolve_closes_both_ends_of_a_bowed_spline() {
     assert!(rel(volume, expected) < 1e-9, "{volume} != {expected}");
 }
 
+/// A profile edge parallel to the axis at r = 1e-3 leaves a bore of that radius. #31024 reported
+/// that such a body fails its check without opt-in fixes. It has the closed volume and passes
+/// the check, with trims fitted again as well as with the face's own sides.
+#[test]
+fn a_bore_a_thousandth_wide_revolves_without_opt_in_fixes() {
+    use solidcore_ops::session;
+
+    session::set_thread_fixes([]).unwrap();
+    for r in [1e-2, 1e-3, 1e-4] {
+        let p = [
+            [r, 0.0, -90.0],
+            [95.0, 0.0, -20.0],
+            [120.0, 0.0, 0.0],
+            [r, 0.0, 0.0],
+        ];
+        let profile: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: p[i],
+                end: p[(i + 1) % 4],
+            })
+            .collect();
+        let body = revolve(&profile, [0.0; 3], Z, TAU, true).unwrap();
+        let check = body.check(CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "r={r:e}: {check}");
+        assert!(body.is_manifold_solid().unwrap(), "r={r:e}");
+        assert_eq!(body.solid_count().unwrap(), 1, "r={r:e}");
+        // two frustums, 70 and 20 high, less the bore, 90 long
+        let want = (PI * 70.0 / 3.0) * (r * r + 95.0 * r + 95.0 * 95.0)
+            + (PI * 20.0 / 3.0) * (95.0 * 95.0 + 95.0 * 120.0 + 120.0 * 120.0)
+            - PI * r * r * 90.0;
+        let volume = body.volume(1e-7).unwrap();
+        assert!(rel(volume, want) < 1e-6, "r={r:e}: {volume} != {want}");
+    }
+}
+
 #[test]
 fn revolve_near_axis_profile_stays_valid_solid() {
     use solidcore_ops::session;
@@ -8245,9 +8390,7 @@ fn revolve_near_axis_profile_stays_valid_solid() {
         );
     }
 
-    // The sub-tolerance collapse also keeps the revolved solid valid without opt-in fixes
-    // (larger near-axis radii such as r = 1e-3 without `keep_exact_pcurves` are tracked
-    // separately in #31024).
+    // The sub-tolerance collapse also keeps the revolved solid valid without opt-in fixes.
     session::set_thread_fixes([]).unwrap();
     for r in [1.7e-6, 1e-6, 5e-7, 0.0] {
         let body = revolve(&four_line_profile(r), [0.0; 3], Z, TAU, true)
