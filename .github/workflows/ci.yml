@@ -1542,7 +1542,7 @@ jobs:
             # The two tests added below, and the CLI the clients' tests run, when nothing else is picked.
             if [ "$NAMING_CORPUS" = true ] || [ -n "$NAMING_CORPUS_DESIGNS" ] || [ "${#pkgs[@]}" -eq 0 ]; then pkgs+=(solidcraft-cli); fi
             if [ "$STEP_EXPORT" = true ]; then pkgs+=(solidcraft-kernel-solidcore); fi
-            if [ -n "$EXTRA" ]; then pkgs+=(solidcraft-engine); fi
+            if [ -n "$EXTRA" ]; then pkgs+=(solidcraft-engine solidcraft-kernel-solidcore); fi
             for p in $PACKAGES; do picked="$picked | package(=$p)"; done
             base="($base) & ($picked)"
             scope=(); for p in "${pkgs[@]}"; do scope+=(-p "$p"); done
