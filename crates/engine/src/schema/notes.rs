@@ -6,6 +6,20 @@ use solidcraft_doc::ids::ObjectId;
 
 use super::types::{Point3, present};
 
+/// The colours a note's callout can be filled with.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum NoteColorParam {
+    /// No colour of its own.
+    Default,
+    Red,
+    Orange,
+    Yellow,
+    Green,
+    Blue,
+    Purple,
+}
+
 /// Anchor a new note to a point in model space.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -21,6 +35,9 @@ pub struct NoteAddParams {
     /// Save the note hidden: kept with the design but not drawn.
     #[serde(default)]
     pub hidden: bool,
+    /// The colour its callout is filled with (default: none of its own).
+    #[serde(default)]
+    pub color: Option<NoteColorParam>,
     /// The component it belongs to (default: the plane's, else 0, the root).
     #[serde(default)]
     pub component: Option<u64>,
@@ -34,7 +51,7 @@ pub struct NoteAddParams {
     pub requirement: bool,
 }
 
-/// Change a note's text, anchor, or its hidden or requirement flag.
+/// Change a note's text, anchor, color, or its hidden or requirement flag.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct NoteUpdateParams {
@@ -52,6 +69,9 @@ pub struct NoteUpdateParams {
     /// Make the note part of the requirements, or a personal note again.
     #[serde(default)]
     pub requirement: Option<bool>,
+    /// The colour its callout is filled with; `default` takes it away.
+    #[serde(default)]
+    pub color: Option<NoteColorParam>,
 }
 
 /// Delete a note.
@@ -102,6 +122,9 @@ pub struct NoteItem {
     pub plane: Option<u64>,
     /// Part of the requirements; false for a personal note.
     pub requirement: bool,
+    /// The colour its callout is filled with, when it has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<&'static str>,
 }
 
 /// The result of `note.list`.

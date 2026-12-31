@@ -426,7 +426,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, shown: cra
     if shown.home {
         navigator_controls::home(app, ui, &painter, c, scale, active, t);
     }
-    if focused_view && app.preferences.navigator_turn_around {
+    if focused_view && app.preferences.navigation.navigator_turn_around {
         navigator_controls::turn_around(app, ui, &painter, c, scale, active, t);
     }
 }
@@ -438,7 +438,7 @@ mod tests {
 
     fn boxed() -> crate::scenario::Harness {
         let mut h = crate::scenario::Harness::new();
-        h.app.preferences.look_at_anim = false;
+        h.app.preferences.navigation.look_at_anim = false;
         h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 10})).unwrap();
         h.frames(2);
         h
@@ -769,7 +769,7 @@ mod tests {
         assert!(after.distance(before) < 1.0, "drag drifted center from {before:?} to {after:?}");
 
         // With Orbit around = Origin, both dragging and arrow clicks keep the origin still.
-        h.app.preferences.orbit_around = crate::prefs::OrbitAround::Origin;
+        h.app.preferences.navigation.orbit_around = crate::prefs::OrbitAround::Origin;
         let origin_before = screen_pos(&h, Vec3::ZERO);
         h.call("ui.drag", json!({"x0": c.x, "y0": c.y, "x1": c.x - 30.0, "y1": c.y + 12.0, "steps": 8}));
         let origin_after = screen_pos(&h, Vec3::ZERO);
