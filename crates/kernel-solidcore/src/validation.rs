@@ -348,10 +348,9 @@ fn check_decoded_scoped(what: &str, record: &Record, stitched: bool) -> Result<D
 /// [`check_imported`] at the stitch's scope: a kept stitch's edges carry the tolerances the
 /// stitch set, and its feature-end check holds the tolerance pass to them
 /// ([`check_decoded_scoped`]) as the stitch's own check did, not to the rule for every body.
+/// Only solidcore's own stitch leaves `"SMLib stitch"` pending, so this checks at the stitch's
+/// scope rather than routing through `HeldBody::check` (which runs at `ValidityScope::Body`).
 fn check_imported_stitched(what: &str, body: &Body) -> Result<DecodedCheck> {
-    if let Some(held) = held_check(body) {
-        return held;
-    }
     match body.smlib().and_then(|b| b.try_clone().map_err(|e| crate::smlib_error("SMLib copy", e))) {
         Ok(copy) => copy.check_owned_stitched(CheckLevel::All).map(DecodedCheck::of).map_err(|e| crate::smlib_error(format!("{what}: check"), e)),
         Err(_) => check_decoded_scoped(what, body.record(), true),
@@ -1389,6 +1388,16 @@ pub(crate) fn know(body: &Body, f: impl FnOnce(&mut Known)) {
     }
     if let Ok(mut k) = body.known.lock() {
         f(&mut k);
+    }
+}
+
+/// Record that solidcore's own stitch passed its `ValidityScope::Stitched` check before export
+/// ([`Known::stitch_passed`]), even when `Body::made` immediately wrapped the result in another
+/// kernel (such as `SOLIDCRAFT_KERNEL=loopback`): feature-end [`check_kept`] honors that verdict
+/// instead of re-checking the exported record under `ValidityScope::Body`.
+pub(crate) fn know_stitch_passed(body: &Body) {
+    if let Ok(mut k) = body.known.lock() {
+        k.stitch_passed = true;
     }
 }
 

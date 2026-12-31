@@ -2359,7 +2359,7 @@ fn kept_a_surface(body: Body) -> Result<Body> {
     let passed = body.known.lock().is_ok_and(|k| k.stitch_passed);
     let out = Body::from_smlib_record_unchecked(record, body.unchecked_faces())?;
     if passed {
-        crate::validation::know(&out, |k| k.stitch_passed = true);
+        crate::validation::know_stitch_passed(&out);
     }
     Ok(out)
 }
@@ -6285,7 +6285,7 @@ mod imp {
     /// asks it (a blend taking its input as checked) still checks the record.
     fn kept_as_checked(body: Body, check: Option<solidcraft_smlib::CheckReport>) -> Body {
         if check.is_some() {
-            crate::validation::know(&body, |k| k.stitch_passed = true);
+            crate::validation::know_stitch_passed(&body);
         }
         body
     }

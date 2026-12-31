@@ -1740,6 +1740,12 @@ impl HeldBody for Loopback {
         // solidcore's classification of its own body: the same as the record's answer.
         Some(self.body.classify_point(solidcore_record::Vec3::new(point[0], point[1], point[2])).map_err(BackendError::from))
     }
+
+    fn probe(&self, call: &'static str, f: &mut dyn FnMut(&mut dyn solidcraft_kernel_api::BodyProbe)) -> Option<Result<(), BackendError>> {
+        // solidcore's own probe session on the held body, without reading its exported record.
+        use solidcraft_kernel_api::Probes as _;
+        Some(crate::backend::Solidcore.probe(&self.body, call, |p| f(p)).map_err(BackendError::from))
+    }
 }
 
 /// An edge curve of the loopback's body: solidcore's, in the record's own parameter.
@@ -2947,5 +2953,83 @@ mod tests {
         let held = hold(boxed());
         let again = hold(held.clone());
         assert!(again.same(&held));
+    }
+
+    #[test]
+    fn a_held_body_answers_probe_sessions_with_no_record() {
+        use solidcraft_kernel_api::Probes as _;
+        let solid = boxed();
+        let held = hold(solid.clone());
+        let want_tol = crate::backend::Solidcore.probe(&solid, "wall scan", |p| p.zone_tolerance()).unwrap();
+        let got_tol = crate::backend::Solidcore.probe(&held, "wall scan", |p| p.zone_tolerance()).unwrap();
+        assert_eq!(got_tol, want_tol);
+        let want_hits = crate::backend::Solidcore.probe(&solid, "wall scan", |p| p.ray_hits([5.0, 10.0, 15.0], [0.0, 0.0, 1.0])).unwrap().unwrap();
+        let got_hits = crate::backend::Solidcore.probe(&held, "wall scan", |p| p.ray_hits([5.0, 10.0, 15.0], [0.0, 0.0, 1.0])).unwrap().unwrap();
+        assert_eq!(got_hits.len(), want_hits.len());
+        assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "probing a loopback-held body must not export its record");
+    }
+
+    #[test]
+    fn a_held_stitched_body_keeps_stitch_scope_in_check_kept() {
+        use crate::surfaces::patch_region;
+        use solidcore_record::brep as b;
+        use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+
+        let square = |x0: f64| {
+            patch_region(
+                &Plane::XY,
+                &Region2 {
+                    outer: Loop2 {
+                        segs: vec![
+                            Seg2::Line { a: Vec2::new(x0, 0.0), b: Vec2::new(x0 + 1.0, 0.0) },
+                            Seg2::Line { a: Vec2::new(x0 + 1.0, 0.0), b: Vec2::new(x0 + 1.0, 1.0) },
+                            Seg2::Line { a: Vec2::new(x0 + 1.0, 1.0), b: Vec2::new(x0, 1.0) },
+                            Seg2::Line { a: Vec2::new(x0, 1.0), b: Vec2::new(x0, 0.0) },
+                        ],
+                    },
+                    holes: vec![],
+                },
+            )
+            .unwrap()
+        };
+        let sewn = crate::stitch(&[&square(0.0), &square(1.0)], 1e-6).unwrap();
+        let mut r = sewn.record().clone();
+        for e in &mut r.edges {
+            if e.uses.len() == 2
+                && let b::Curve::Line { start, end } = &mut e.curve
+            {
+                start[2] += 0.004;
+                end[2] += 0.004;
+                e.tolerance = 0.02;
+            }
+        }
+        for v in &mut r.vertices {
+            v.tolerance = 0.006;
+        }
+        r.tolerance = 1e-4;
+        // Held body checked at Body scope refuses this record, while stitch scope passes it.
+        let held_plain = hold(Body::from_record(r.clone()).unwrap());
+        assert!(crate::validation::check_kept(&held_plain).is_err());
+
+        // Pending "SMLib stitch" on a held body checks at stitch scope, not Body scope.
+        let held_pending = hold(Body::from_record(r.clone()).unwrap()).left_unchecked("SMLib stitch", &[]);
+        crate::validation::check_kept(&held_pending).unwrap();
+
+        // A held body marked stitch_passed by solidcore's stitch keeps that verdict in check_kept.
+        let held_passed = hold(Body::from_record(r).unwrap());
+        crate::validation::know_stitch_passed(&held_passed);
+        crate::validation::check_kept(&held_passed).unwrap();
+    }
+
+    #[test]
+    fn a_held_curved_sheet_has_the_same_record_outline_bounds_for_splitting() {
+        use solidcore_record::{Plane, Seg2, Vec2};
+        // A cubic Bézier curve whose interior control points lie outside the curve's own
+        // exact box, so `record_outline` (control hull) differs from `exact_bounds` (tight box).
+        let spline = Seg2::Cubic { p0: Vec2::new(-50.0, 0.0), p1: Vec2::new(-20.0, 15.0), p2: Vec2::new(20.0, 15.0), p3: Vec2::new(50.0, 0.0) };
+        let sheet = crate::surfaces::extrude_sheet(&Plane::XY, &[vec![spline]], 0.0, 40.0).unwrap();
+        let held = hold(sheet.clone());
+        assert!(held.outline_bounds().max.y < sheet.outline_bounds().max.y - 1.0, "held exact box is tighter than control-hull box");
+        assert_eq!(held.record_outline_bounds(), sheet.record_outline_bounds(), "record outline bounds match for solidcore splitting");
     }
 }
