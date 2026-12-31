@@ -2461,6 +2461,51 @@ fn a_hole_that_comes_back_out_past_a_side_that_is_still_there_keeps_its_wall() {
     shells_to(&b, &[open(&b)], 4.1, want, "the side past the hole's wall");
 }
 
+/// solidcraft#37123 and #41917 on one part: a bar of radius 45, 30 high, with a hole of radius 3
+/// about (-1.8, 3.3), a slot, x 0 to 7 and y 0 to 6, and a bore of radius 4 lying across it at
+/// y = `c`, 2 under the open top. Inset by 4.1 the hole's circle comes back out past the slot's
+/// side, and the bore parts the top. The cavity put right for the first once took the bore's wall
+/// away from `c` = 33.3 on, 2310 to 2716 mm3 too much. Each is the right part or refused.
+///
+/// The cavity: the disc of radius 40.9 up to 8.1 under the axis of the bore; over that, the parts
+/// of the disc beside the bore's wall, of radius 8.1, to the open top on the side the top is open
+/// and to a wall under it on the other; less the rectangle and the two pieces of the disc of
+/// radius 7.1 round the hole and the slot.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_hole_past_a_side_beside_a_bore_at_the_rim_keeps_both_walls_or_is_refused() {
+    all_fixes();
+    let (radius, height, wall) = (45.0, 30.0, 4.1);
+    let (r, a) = (radius - wall, 4.0 + wall);
+    for (c, builds) in [(32.8, true), (33.3, false), (34.0, false), (35.0, false)] {
+        let mut b = turned_cylinder([0.0; 3], radius, height);
+        b = less(b, make_cylinder([-1.8, 3.3, -1.0], 3.0, 32.0).unwrap());
+        b = less(b, make_box([0.0, 0.0, -1.0], [7.0, 6.0, 32.0]).unwrap());
+        let axis = [-2.0 * radius, c, height - 2.0];
+        b = less(b, lying_cylinder(axis, 4.0, 4.0 * radius, false));
+        let before = volume(&b);
+        let half = |h: f64| (a * a - h * h).max(0.0).sqrt();
+        let holes = 15.2 * 14.2 + disc_segment(7.1, 2.3) + disc_segment(7.1, 6.8);
+        let hollow = PI * r * r * (height - 2.0 - a - wall)
+            + integral(-a, 2.0, |h| disc_short_of(r, c - half(h)))
+            + integral(-a, 2.0 - wall, |h| disc_short_of(r, -c - half(h)))
+            - holes * (height - wall);
+        let o = order(&b);
+        let open = face(&b, &o, |x| x.min().z > height - 1e-8 && x.min().y < 0.0);
+        match shell(&b, &o, &[open], -wall) {
+            Ok(_) => {
+                let (got, want) = (volume(&b), before - hollow);
+                assert!(rel(got, want) < 1e-6, "{c}: {got} {want}");
+                assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0, "{c}");
+            }
+            Err(e) => {
+                assert!(!builds, "{c}: {e:?}");
+                assert!(rel(volume(&b), before) < 1e-12, "{c}: changed");
+            }
+        }
+    }
+}
+
 /// solidcraft#37123 with a second wall that closes: a 60 x 60 x 12 plate with a hole of radius
 /// 7.84 about (-5.28, -0.33) and a slot, x -13.01 to -7.75 and y 3.03 to 7.48. Inset by 3.87 the
 /// hole's circle, of radius 11.71, comes back out past the slot's side y = 7.48 beside the wall
