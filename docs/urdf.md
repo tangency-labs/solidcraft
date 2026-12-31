@@ -252,6 +252,9 @@ on such a copy are skipped, each with the reason "it is on a flexible copy of a 
 placement". A rigid occurrence is written with its parts fixed on its own link, as the design
 moves it as one.
 
+A joint on a published reference that a component forwards from a part inside it is written on that
+part's link when a joint moves the part in the component. Otherwise it is on the component's link.
+
 The reply carries a `report`:
 
 | Field | Meaning |

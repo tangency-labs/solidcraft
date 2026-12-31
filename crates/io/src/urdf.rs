@@ -12,6 +12,7 @@
 use cad_geom::det::DetMath;
 use cad_geom::simple_shape::{SimpleShape, best_fit};
 use solidcraft_geom::prelude::*;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
@@ -1043,10 +1044,16 @@ impl<'a> Tree<'a> {
     fn frames(&mut self) {
         let doc = self.doc;
         let st = self.st;
+        // On a reference forwarded from a part that moves, the frame goes with that part.
+        let forwarded = doc.assembly.origins.iter().any(|o| o.export_frame && o.origin.published.is_some());
+        let jointed = if forwarded { jointed_parts(&doc.joints_with_rigid_groups()) } else { HashSet::new() };
         for o in doc.assembly.origins.iter().filter(|o| o.export_frame) {
-            let occ = o.origin.occurrence;
+            let there = on_forwarded(doc, &jointed, &o.origin);
+            let on_part = there.as_ref().and_then(|side| on_copy(doc, side)).or(there);
+            let origin = on_part.as_ref().unwrap_or(&o.origin);
+            let occ = origin.occurrence;
             let frame = self.placed.get(&occ).copied().and_then(|(parent, at)| {
-                let local = joints::resolve_origin(doc, st, &o.origin).ok()?;
+                let local = joints::resolve_origin(doc, st, origin).ok()?;
                 Some((parent, mat_mul(&mat_inverse(&at)?, &mat_mul(&self.world(occ), &local))))
             });
             let Some((parent, origin)) = frame else {
@@ -2030,6 +2037,47 @@ fn on_further_copy(doc: &Document, side: &JointOrigin) -> bool {
     !side.inside.is_empty() && flexible(doc, side.occurrence) && on_copy(doc, side).is_none()
 }
 
+/// The occurrences that the joints and the rigid groups of a design are on.
+fn jointed_parts(joints: &[Joint]) -> HashSet<u64> {
+    joints.iter().filter(|j| !j.suppressed).flat_map(|j| [j.a.part(), j.b.part()]).collect()
+}
+
+/// A side on a published reference (#44937) that a component forwards from a part inside it, as a
+/// side on that part, when a joint is on the part or on a component it is in (`jointed`,
+/// [`jointed_parts`]): the part then moves in the component, and what is joined to the reference
+/// goes with the part. `None` for any other side, which stays on the component; and for one on a
+/// further placement of an ordinary component, whose contents the tree has as fixed copies.
+fn on_forwarded(doc: &Document, jointed: &HashSet<u64>, side: &JointOrigin) -> Option<JointOrigin> {
+    side.published?;
+    let there = side.sourced(doc).ok()?.into_owned();
+    if !there.inside.iter().skip(side.inside.len()).any(|occ| jointed.contains(occ)) {
+        return None;
+    }
+    // As a side picked on a flexible occurrence's copy of the part ([`on_copy`]).
+    if flexible(doc, there.occurrence) {
+        return Some(there);
+    }
+    let mut path = canonical(doc, there.occurrence);
+    path.extend(there.inside.iter().copied());
+    let part = there.part();
+    (canonical(doc, part) == path).then(|| JointOrigin::new(part, there.snap))
+}
+
+/// `joints` with their sides on forwarded references on the parts those lead to ([`on_forwarded`]).
+fn follow_forwarded<'a>(doc: &Document, joints: Cow<'a, [Joint]>) -> Cow<'a, [Joint]> {
+    if !joints.iter().any(|j| j.a.published.is_some() || j.b.published.is_some()) {
+        return joints;
+    }
+    let jointed = jointed_parts(&joints);
+    let mut out = joints.into_owned();
+    for side in out.iter_mut().flat_map(|j| [&mut j.a, &mut j.b]) {
+        if let Some(there) = on_forwarded(doc, &jointed, side) {
+            *side = there;
+        }
+    }
+    Cow::Owned(out)
+}
+
 /// Joint `j` with its sides on a flexible occurrence's copies moved onto the inner occurrences
 /// ([`on_copy`]), so that the tree joins the links it has for them; `None` when no side moves.
 /// Its id, name, kind, values, limits and offset stay the joint's.
@@ -2121,7 +2169,7 @@ fn walk_scope(run: &mut Run<'_>, doc: &Document, st: &ModelState, stem: &str, ct
     let exists = |occ: u64| occ == 0 || doc.occurrences.iter().any(|o| o.id == occ);
     let mut usable: Vec<(&Joint, Mat)> = Vec::new();
     // A rigid group holds its parts as rigid joints would.
-    let all = doc.joints_with_rigid_groups();
+    let all = follow_forwarded(doc, doc.joints_with_rigid_groups());
     for j in all.iter().filter(|j| j.suppressed) {
         tree.skip(&j.name, "suppressed in the design".to_string(), None);
     }

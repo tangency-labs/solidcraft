@@ -658,6 +658,87 @@ fn a_linked_part_that_goes_with_the_replaced_one_is_named() {
     assert!(!m.s.doc.components.iter().any(|c| json!(c.id) == screw["component"]));
 }
 
+/// The names of the links that the joint `name` of an exported robot has as its parent and child.
+fn robot_joint(s: &mut Session, name: &str) -> (String, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("robot.urdf");
+    run(s, "file.export_urdf", json!({"path": path}));
+    let xml = std::fs::read_to_string(&path).unwrap();
+    let joint = xml.split("<joint ").find(|part| part.starts_with(&format!("name=\"{name}\""))).unwrap_or_else(|| panic!("{name}: {xml}"));
+    let link = |tag: &str| joint.split(&format!("<{tag} link=\"")).nth(1).unwrap().split('"').next().unwrap().to_string();
+    (link("parent"), link("child"))
+}
+
+/// The bearing behind `Output` slides in the cartridge: in the robot too the spindle is on the
+/// bearing, not on the cartridge.
+#[test]
+fn an_exported_robot_joins_to_the_moving_part_behind_a_forwarded_reference() {
+    let mut m = joined();
+    let still = robot_joint(&mut m.s, "Spin");
+    assert_eq!(still, ("Cartridge".into(), "Spindle".into()), "nothing moves in the cartridge");
+    let at = |o: &Value| json!({"occurrence": o, "path": [m.cartridge_at, o]});
+    let (mut a, mut b) = (at(&m.first), at(&m.second));
+    a["frame"] = json!({"origin": [0, 0, 50], "z": [1, 0, 0], "x": [0, 0, 1]});
+    b["frame"] = a["frame"].clone();
+    run(&mut m.s, "occurrence.ground", json!({"occurrence": m.first, "grounded": true}));
+    run(&mut m.s, "joint.create", json!({"name": "Slide", "type": "slider", "a": a, "b": b, "flip": true}));
+    assert_eq!(robot_joint(&mut m.s, "Slide"), ("Bearing_1".into(), "Bearing_2".into()));
+    assert_eq!(robot_joint(&mut m.s, "Spin"), ("Bearing_2".into(), "Spindle".into()));
+}
+
+/// The same in a linked subassembly made flexible.
+#[test]
+fn an_exported_robot_joins_to_the_moving_part_of_a_flexible_subassembly() {
+    let dir = tempfile::tempdir().unwrap();
+    let unit = dir.path().join("unit.solidcraft");
+    let mut source = session();
+    let (_, rail) = component(&mut source, "Rail", &json!(0));
+    run(
+        &mut source,
+        "solid.box",
+        json!({"length": 100, "width": 10, "height": 5, "corner": [0, 0, 0], "operation": "new_body", "body_name": "RailBody"}),
+    );
+    run(&mut source, "component.activate", json!({"component": 0}));
+    run(&mut source, "occurrence.ground", json!({"occurrence": rail, "grounded": true}));
+    let (_, car) = component(&mut source, "Car", &json!(0));
+    run(
+        &mut source,
+        "solid.box",
+        json!({"length": 10, "width": 10, "height": 5, "corner": [0, 0, 5], "operation": "new_body", "body_name": "CarBody"}),
+    );
+    run(&mut source, "component.activate", json!({"component": 0}));
+    let side = |o: &Value| json!({"occurrence": o, "frame": {"origin": [0, 0, 5], "z": [1, 0, 0], "x": [0, 0, 1]}});
+    run(&mut source, "joint.create", json!({"name": "Run", "type": "slider", "a": side(&rail), "b": side(&car), "flip": true}));
+    run(&mut source, "file.save_as", json!({"path": unit}));
+
+    let mut s = session();
+    let placed = run(&mut s, "component.insert_design", json!({"path": unit, "structure": true, "flexible": true}));
+    let (axle, axle_at) = (placed["component"].clone(), placed["occurrence"].clone());
+    let car = s.doc.occurrences.iter().find(|o| o.name.starts_with("Car")).unwrap();
+    let (car_at, car) = (json!(car.id), json!(car.component));
+    let frame = json!({"occurrence": car_at, "frame": {"origin": [5, 5, 10], "z": [0, 0, 1], "x": [1, 0, 0]}});
+    run(&mut s, "published.create", json!({"component": car, "name": "Top", "origin": frame}));
+    run(&mut s, "published.create", json!({"component": axle, "name": "Mount", "from": {"occurrence": car_at, "published": "Top"}}));
+    let (_, tool) = component(&mut s, "Tool", &json!(0));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [0, 0, 0], "operation": "new_body", "body_name": "ToolBody"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let b = json!({"occurrence": tool, "frame": {"origin": [0, 0, 0], "z": [0, 0, 1], "x": [1, 0, 0]}});
+    run(
+        &mut s,
+        "joint.create",
+        json!({"name": "Hold", "type": "revolute", "a": {"occurrence": axle_at, "published": "Mount"}, "b": b, "flip": true}),
+    );
+    let was = world(&s, &tool)[3][0];
+    run(&mut s, "joint.drive", json!({"joint": "Run", "value": 30}));
+    assert!((world(&s, &tool)[3][0] - was - 30.0).abs() < 1e-6, "in the design the tool rides on the car");
+    assert_eq!(robot_joint(&mut s, "Run").1, "Car");
+    assert_eq!(robot_joint(&mut s, "Hold"), ("Car".into(), "Tool".into()));
+    // So does a joint origin on the reference that is exported as a frame.
+    let origin = json!({"name": "Tip", "occurrence": axle_at, "published": "Mount", "export_frame": true});
+    run(&mut s, "joint.origin", origin);
+    assert_eq!(robot_joint(&mut s, "Tip_fixed"), ("Car".into(), "Tip".into()));
+}
+
 #[test]
 fn hostile_references_are_refused() {
     let mut m = joined();
