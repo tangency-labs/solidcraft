@@ -22,6 +22,8 @@
 
 use std::collections::BTreeMap;
 
+use solidcore_record::brep::{Brep, Curve, Curve2, Loop};
+
 use crate::body::Body;
 use crate::validation::CheckFailure;
 use crate::{KernelError, Result};
@@ -415,6 +417,38 @@ fn stoppable<T>(run: impl FnOnce() -> solidcore_ops::Result<T>) -> Result<T> {
     })
 }
 
+/// Whether any edge curve or UV trim in `rec` is a B-spline that can fail `SmBSplineCurve`
+/// tests #13 or #14: a degree 0 or 1 B-spline with at most two control points is a straight
+/// line, and a record keeps every straight UV trim as one. A record with none is left without
+/// converting it to solidcore-ops' body first.
+fn record_may_have_curve_cusp(rec: &Brep) -> bool {
+    fn spline_may_fail(knots: usize, controls: usize) -> bool {
+        match knots.checked_sub(controls.saturating_add(1)) {
+            Some(degree) => !(degree <= 1 && controls <= 2),
+            // A malformed knot vector is left for the kernel's own check.
+            None => true,
+        }
+    }
+    rec.edges.iter().any(|e| match e.nurbs.as_deref().unwrap_or(&e.curve) {
+        Curve::Spline { knots, points } => spline_may_fail(knots.len(), points.len()),
+        Curve::RationalSpline { knots, homogeneous } => spline_may_fail(knots.len(), homogeneous.len()),
+        // A polyline is converted to a degree-1 B-spline with one control point per point.
+        Curve::Polyline { points } => points.len() > 2,
+        _ => false,
+    }) || rec.faces.iter().any(|f| {
+        f.loops.iter().any(|l| match l {
+            Loop::Edges { edges } => edges.iter().any(|oe| {
+                let (knots, controls) = match &*oe.pcurve {
+                    Curve2::Spline { knots, points } => (knots.len(), points.len()),
+                    Curve2::RationalSpline { knots, homogeneous } => (knots.len(), homogeneous.len()),
+                };
+                spline_may_fail(knots, controls)
+            }),
+            Loop::Vertex { .. } => false,
+        })
+    })
+}
+
 /// Heals B-spline curve cusps (`SmBSplineCurve::Test #13` and `#14`) on `body` without raising any
 /// edge, vertex, or face tolerance, returning `None` when nothing can be healed or SMLib's check
 /// is not strictly improved.
@@ -461,7 +495,7 @@ pub(crate) struct OpsCusps(
 /// (under this thread's token), for a caller that runs it ahead. `None` for a body with no form,
 /// and where `unneeded` is already stopped (as [`heal_ahead_unless`]).
 fn cusps_ahead(body: &Body, unneeded: &solidcore_ops::cancel::CancelToken) -> Option<OpsCusps> {
-    if unneeded.is_cancelled() {
+    if unneeded.is_cancelled() || !record_may_have_curve_cusp(body.record()) {
         return None;
     }
     let form = body.ops_body()?;
@@ -491,6 +525,9 @@ pub(crate) fn heal_curve_cusps_given_check_ahead(
     // As [`heal_given_check`]: tried on this record and check before, and nothing kept.
     if let Some(heal) = crate::validation::tried(body).cusps.filter(|h| h.on == crate::validation::decided_on(body, own)) {
         return heal.untaken.again();
+    }
+    if !record_may_have_curve_cusp(body.record()) {
+        return Ok(None);
     }
     let healed = curve_cusp_heal_of(body, own, ahead);
     if let Some(untaken) = crate::validation::Untaken::of(&healed).filter(|_| crate::validation::settled(body)) {
@@ -1242,5 +1279,38 @@ mod tests {
         let stripped = without_exempt(mixed, &[5, 6, 59, 82]).expect("non-exempt test kept");
         assert_eq!(stripped.failures, 1);
         assert_eq!(stripped.tests.len(), 1);
+    }
+
+    /// A body of lines and circles (a box) has no B-spline curve that tests #13 or #14 examine:
+    /// the cusp heal leaves it without converting it to solidcore-ops' form.
+    #[test]
+    fn a_plain_box_curve_cusp_heal_makes_no_form() {
+        let v = solidcore_record::Vec3::new;
+        let body = crate::box_solid(v(0.0, 0.0, 0.0), v(10.0, 20.0, 30.0)).unwrap();
+        assert!(!record_may_have_curve_cusp(body.record()));
+        assert!(!body.ops_settled());
+        assert!(heal_curve_cusps(&body).unwrap().is_none());
+        assert!(!body.ops_settled(), "the cusp heal converted a body with no spline candidate");
+    }
+
+    /// Straight degree-1 two-control B-spline curves and UV trims are skipped; a spline with
+    /// three controls is a candidate for the cusp tests.
+    #[test]
+    fn record_may_have_curve_cusp_skips_straight_splines() {
+        let v = solidcore_record::Vec3::new;
+        let made = crate::box_solid(v(0.0, 0.0, 0.0), v(10.0, 20.0, 30.0)).unwrap();
+        assert!(!record_may_have_curve_cusp(made.record()));
+        let mut rec = made.record().clone();
+        rec.edges[0].curve = Curve::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]] };
+        assert!(!record_may_have_curve_cusp(&rec));
+        rec.edges[0].curve =
+            Curve::Spline { knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], points: vec![[0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [1.0, 0.0, 0.0]] };
+        assert!(record_may_have_curve_cusp(&rec));
+        let mut rec = made.record().clone();
+        let Loop::Edges { edges } = &mut rec.faces[0].loops[0] else {
+            panic!("a box face has an edge loop");
+        };
+        edges[0].pcurve = Curve2::Spline { knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], points: vec![[0.0, 0.0], [0.5, 0.0], [1.0, 0.0]] }.into();
+        assert!(record_may_have_curve_cusp(&rec));
     }
 }

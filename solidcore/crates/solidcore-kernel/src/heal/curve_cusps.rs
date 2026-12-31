@@ -238,8 +238,9 @@ pub fn split_sharp_edge_at(
 }
 
 /// Whether `bs` can fail a curve cusp test: tests #13 and #14 measure the radius of
-/// curvature, which a clamped straight line (degree 1, two control points) never has below
-/// tolerance. A curve missing its NURB is still checked, since `check_bspline` builds it.
+/// curvature, which a straight line represented as a B-spline of degree 0 or 1 with at most
+/// two control points never has below tolerance. A curve missing its NURB is still checked,
+/// since `check_bspline` builds it.
 fn bspline_may_fail_cusp_test(bs: &BSplineCurve, dim: u64) -> bool {
     if bs.dim() != dim {
         return false;

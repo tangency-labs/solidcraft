@@ -8513,6 +8513,10 @@ fn a_boolean_result_with_a_curve_cusp_is_healed_before_the_feature_check() {
     assert!(before.text.contains("SmBSplineCurve::Test #14"), "the fixture fails Test #14: {}", before.text);
 
     let lug = box_solid(Vec3::new(8.0, 8.0, 10.0), Vec3::new(12.0, 12.0, 12.0)).unwrap();
+    // The union as SMLib leaves it fails the check; the validated union is the healed result.
+    let raw = crate::boolean(&cusped, &lug, BoolOp::Union).unwrap().unwrap();
+    let raw_check = raw.ops_body().unwrap().0.check(solidcore_ops::check::CheckLevel::All).unwrap();
+    assert!(raw_check.failures > 0, "the unhealed union passes the check: {}", raw_check.text);
     let joined = crate::validating(Validation::EachFeature, || crate::boolean(&cusped, &lug, BoolOp::Union)).0.unwrap().unwrap();
     crate::check_kept(&joined).unwrap();
     let after = joined.ops_body().unwrap().0.check(solidcore_ops::check::CheckLevel::All).unwrap();
