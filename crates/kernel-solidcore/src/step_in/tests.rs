@@ -11043,9 +11043,8 @@ fn an_unknown_ap242_edition_is_read_with_a_warning() {
     let ours = step_export(&[&body], "edition").unwrap();
     let edition_1 = "{ 1 0 10303 442 1 1 4 }";
     assert!(ours.contains(edition_1), "SolidCraft writes an AP242 identifier");
-    for (id, year, warned) in [(edition_1, 2014, false), ("{ 1 0 10303 442 7 1 4 }", 2025, false), ("{ 1 0 10303 442 9 1 4 }", 2014, true)] {
-        let text = ours.replace(edition_1, id).replace(",2014,", &format!(",{year},"));
-        let imp = step_import(&text).unwrap();
+    for (id, warned) in [(edition_1, false), ("{ 1 0 10303 442 7 1 4 }", false), ("{ 1 0 10303 442 9 1 4 }", true)] {
+        let imp = step_import(&ours.replace(edition_1, id)).unwrap();
         assert_eq!(imp.bodies.len(), 1, "{id}: {:?}", imp.warnings);
         assert!((measure(&imp.bodies[0].body).unwrap().volume - 6000.0).abs() < 1e-6, "{id}");
         let files: Vec<_> = imp.report.issues.iter().filter(|i| i.kind == IssueKind::File).map(|i| i.detail.as_str()).collect();
@@ -11056,13 +11055,13 @@ fn an_unknown_ap242_edition_is_read_with_a_warning() {
             assert!(imp.warnings.is_empty(), "{id}: {:?}", imp.warnings);
         }
     }
-    // Top-level PRODUCT_DEFINITION_WITH_ASSOCIATED_DOCUMENTS still reports an E4/2014 contradiction.
+    // Top-level PRODUCT_DEFINITION_WITH_ASSOCIATED_DOCUMENTS still reports an E4/2020 contradiction.
     let pd_line = ours.lines().find(|l| l.contains("=PRODUCT_DEFINITION(")).unwrap();
     let assoc_line = pd_line.replace("=PRODUCT_DEFINITION(", "=PRODUCT_DEFINITION_WITH_ASSOCIATED_DOCUMENTS(").replace(");", ",());");
-    let e4_assoc = ours.replace(edition_1, "{ 1 0 10303 442 7 1 4 }").replace(pd_line, &assoc_line);
+    let e4_assoc = ours.replace(edition_1, "{ 1 0 10303 442 7 1 4 }").replace(",2014,", ",2020,").replace(pd_line, &assoc_line);
     let imp = step_import(&e4_assoc).unwrap();
     assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
-    assert!(imp.warnings.iter().any(|w| w.contains("APPLICATION_PROTOCOL_DEFINITION") && w.contains("2014")), "{:?}", imp.warnings);
+    assert!(imp.warnings.iter().any(|w| w.contains("APPLICATION_PROTOCOL_DEFINITION") && w.contains("2020")), "{:?}", imp.warnings);
 }
 
 /// A plate 4 µm thick in a file that states 0.01 mm, as exporters do beside geometry far finer:

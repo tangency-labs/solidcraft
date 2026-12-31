@@ -73,9 +73,10 @@ impl Ap242Edition {
         }
     }
 
-    /// Exporters also write draft years or zero. Only a publication year identifies an edition.
+    /// Exporters also write draft years or zero. Only a publication year identifies an edition, and
+    /// not the first one's: programs that write a newer edition often leave 2014 there.
     fn from_year(year: i64) -> Option<Self> {
-        [Self::First, Self::Second, Self::Third, Self::Fourth]
+        [Self::Second, Self::Third, Self::Fourth]
             .into_iter()
             .find(|edition| edition.year() == year)
     }
@@ -391,10 +392,12 @@ mod tests {
             (First, 2013, false),
             (Fourth, 0, false),
             (Fourth, 2025, false),
+            (Second, 2014, false),
+            (Third, 2014, false),
+            (Fourth, 2014, false),
             (First, 2020, true),
-            (Second, 2014, true),
-            (Third, 2014, true),
-            (Fourth, 2014, true),
+            (Second, 2022, true),
+            (Third, 2020, true),
             (Fourth, 2022, true),
         ] {
             let ex = super::super::p21::parse(&format!(
@@ -429,7 +432,7 @@ mod tests {
              #4=PRODUCT_DEFINITION_CONTEXT('',#2,'design');
              #5=PRODUCT_DEFINITION('','',$,#3);
              #6=PRODUCT_DEFINITION('','',$,#4);
-             #7=APPLICATION_PROTOCOL_DEFINITION('','ap242_managed_model_based_3d_engineering',2014,#1);
+             #7=APPLICATION_PROTOCOL_DEFINITION('','ap242_managed_model_based_3d_engineering',2020,#1);
              #8=APPLICATION_PROTOCOL_DEFINITION('','AP242_MANAGED_MODEL_BASED_3D_ENGINEERING',2025,#2);
              #9=APPLICATION_PROTOCOL_DEFINITION('','automotive_design',2000,#2);
              ENDSEC;END-ISO-10303-21;";
@@ -440,10 +443,10 @@ mod tests {
         assert_eq!(warning(&ex, &[]), None);
         let mismatch = warning(&ex, &[5]).unwrap();
         assert!(mismatch.contains("APPLICATION_PROTOCOL_DEFINITION"));
-        assert!(mismatch.contains("2014") && mismatch.contains("2025"));
-        let unanimous = parse(&input.replace(",2025,", ",2014,")).unwrap();
+        assert!(mismatch.contains("2020") && mismatch.contains("2025"));
+        let unanimous = parse(&input.replace(",2025,", ",2020,")).unwrap();
         assert_eq!(warning(&unanimous, &[5, 6]), Some(mismatch.clone()));
-        // One context at 2014 and another with an unset year do not unanimously agree on 2014.
+        // One context at 2020 and another with an unset year do not unanimously agree on 2020.
         let unset_other = parse(&input.replace(",2025,", ",$,")).unwrap();
         assert_eq!(warning(&unset_other, &[5, 6]), None);
         // Complex PRODUCT_DEFINITION_CONTEXT stores frame_of_reference in APPLICATION_CONTEXT_ELEMENT.
@@ -460,8 +463,9 @@ mod tests {
                 "PRODUCT_DEFINITION_WITH_ASSOCIATED_DOCUMENTS('','',$,#3,())",
             );
         assert_eq!(warning(&parse(&subtypes).unwrap(), &[5]), Some(mismatch));
-        ex.schemas = vec![Ap242Edition::First.schema()];
+        ex.schemas = vec![Ap242Edition::Second.schema()];
         assert_eq!(warning(&ex, &[5]), None);
+        ex.schemas = vec![Ap242Edition::First.schema()];
         assert!(warning(&ex, &[6]).unwrap().contains("2014"));
         ex.schemas = vec![ap242("1 0 10303 442 9 1 4")];
         assert!(warning(&ex, &[6]).unwrap().contains("names no edition"));

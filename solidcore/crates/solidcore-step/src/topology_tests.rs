@@ -367,9 +367,9 @@ fn ap242_year_mismatch_warning_leaves_the_solid_intact() {
     let fourth = Protocol::Ap242(Some(Ap242Edition::Fourth));
     let other = "DATA;
         #901=APPLICATION_CONTEXT('managed model based 3d engineering');
-        #902=APPLICATION_PROTOCOL_DEFINITION('international standard','ap242_managed_model_based_3d_engineering',2014,#901);";
+        #902=APPLICATION_PROTOCOL_DEFINITION('international standard','ap242_managed_model_based_3d_engineering',2020,#901);";
     for (input, expected) in
-        [(text.clone(), None), (text.replace(",2025,", ",2014,"), Some("APPLICATION_PROTOCOL_DEFINITION")), (text.replace("DATA;", other), None)]
+        [(text.clone(), None), (text.replace(",2025,", ",2020,"), Some("APPLICATION_PROTOCOL_DEFINITION")), (text.replace("DATA;", other), None)]
     {
         let ex = p21::parse(&input).unwrap();
         assert_eq!(declared(&ex.schemas).protocol, fourth, "{:?}", ex.schemas);
