@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use solidcraft_space_mouse::{Descriptor, Layout};
 
-use super::{Candidate, Followed, Following, ReportSource};
+use super::{CalibrationOf, Candidate, Followed, Following, ReportSource};
 
 const SYSFS: &str = "/sys/class/hidraw";
 const DEV: &str = "/dev";
@@ -77,9 +77,10 @@ impl ReportSource for Node {
 /// Reads every node in `open` and follows the one in use ([`Following`]), until all are gone (end of
 /// file or an error) or `look` returns None. `look` is asked whenever no node has anything, with a
 /// test of whether a path is being read, and returns the nodes to read as well; the reader then
-/// waits [`IDLE_POLL`].
+/// waits [`IDLE_POLL`]. `calibration` says where each device rests.
 pub(super) fn follow_reports(
     open: Vec<Candidate<Node>>,
+    calibration: CalibrationOf<'_>,
     mut emit: impl FnMut(Followed<'_>),
     mut look: impl FnMut(&dyn Fn(&Path) -> bool) -> Option<Vec<Candidate<Node>>>,
 ) {
@@ -89,7 +90,7 @@ pub(super) fn follow_reports(
     }
     let mut report = [0_u8; super::REPORT_BUFFER_BYTES];
     while !following.candidates.is_empty() {
-        if following.pass(&mut report, &Instant::now, &mut emit) || following.candidates.is_empty() {
+        if following.pass(&mut report, &Instant::now, calibration, &mut emit) || following.candidates.is_empty() {
             continue;
         }
         let Some(new) = look(&|path| following.candidates.iter().any(|node| node.device.path == path)) else { return };
@@ -164,6 +165,7 @@ mod tests {
         let (mut seen, mut asked) = (Vec::new(), 0);
         follow_reports(
             vec![node],
+            &|_| None,
             |event| {
                 if let Followed::Report(_, report) = event {
                     seen.push(report.to_vec());

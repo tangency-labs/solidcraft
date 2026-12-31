@@ -802,12 +802,23 @@ enum Followed<'a> {
     Gone,
 }
 
-/// Whether a report shows its device in use: an axis off zero or a button down. A cap at rest
-/// sends zeros at most, and an idle 3Dconnexion Universal Receiver sends nothing at all.
+/// Whether a report shows its device in use: an axis off rest or a button down. A cap at rest
+/// sends zeros at most, and an idle 3Dconnexion Universal Receiver sends nothing at all. A device
+/// that rests off zero is at rest where its own `calibration` says, so it doesn't count as in use
+/// and keep another from being followed; a cap held still away from rest does.
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux", test))]
-fn shows_use(layout: Layout, report: &[u8]) -> bool {
-    layout.decode(report).is_some_and(|decoded| decoded.axes.iter().flatten().any(|axis| *axis != 0) || decoded.buttons.is_some_and(|down| down != 0))
+fn shows_use(layout: Layout, report: &[u8], calibration: Option<Calibration>) -> bool {
+    layout.decode(report).is_some_and(|decoded| {
+        // An axis this report doesn't carry says nothing: it stands at rest here.
+        let rest = calibration.map_or([0; 6], |calibration| calibration.raw_rest());
+        let raw: [i16; 6] = std::array::from_fn(|axis| decoded.axes[axis].unwrap_or(rest[axis]));
+        calibration.map_or(raw, |calibration| calibration.apply(raw)) != [0; 6] || decoded.buttons.is_some_and(|down| down != 0)
+    })
 }
+
+/// A candidate's saved calibration, by its ids.
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux", test))]
+type CalibrationOf<'a> = &'a dyn Fn(Option<(u16, u16)>) -> Option<Calibration>;
 
 /// The candidates being read, and which of them is the one in use (#3988). The first is followed
 /// from the start, as when it was the only one read. Another takes over once it shows use while the
@@ -843,7 +854,7 @@ impl<D: ReportSource> Following<D> {
     }
 
     /// Reads at most one report from each candidate, and returns whether any had one.
-    fn pass(&mut self, report: &mut [u8], now: &impl Fn() -> Instant, emit: &mut impl FnMut(Followed<'_>)) -> bool {
+    fn pass(&mut self, report: &mut [u8], now: &impl Fn() -> Instant, calibration: CalibrationOf<'_>, emit: &mut impl FnMut(Followed<'_>)) -> bool {
         // One device is waited on as before; several take turns, briefly, so none waits behind
         // an idle one. Reports queue in the system meanwhile, so none is lost.
         let timeout_ms = if self.candidates.len() == 1 { 100 } else { 10 };
@@ -861,7 +872,7 @@ impl<D: ReportSource> Following<D> {
                     {
                         *seen = Some(down);
                     }
-                    if shows_use(candidate.layout, bytes) {
+                    if shows_use(candidate.layout, bytes, calibration(candidate.ids)) {
                         let at = now();
                         if index != self.followed && self.used_at.is_none_or(|used| at.duration_since(used) >= STALE_AFTER) {
                             let (vendor, product) = candidate.ids.unwrap_or_default();
@@ -911,7 +922,8 @@ fn follow<D: ReportSource>(candidates: Vec<Candidate<D>>, now: impl Fn() -> Inst
     }
     let mut report = [0_u8; REPORT_BUFFER_BYTES];
     while !following.candidates.is_empty() {
-        following.pass(&mut report, &now, &mut emit);
+        // Windows and macOS take zero as every device's rest.
+        following.pass(&mut report, &now, &|_| None, &mut emit);
     }
 }
 
@@ -1027,6 +1039,9 @@ fn device_layout(device: &hidapi::HidDevice, vendor_id: u16) -> Option<Layout> {
     }
 }
 
+#[cfg(target_os = "linux")]
+type Calibrations = std::collections::BTreeMap<String, Calibration>;
+
 /// What the user chose for the reader and what the reader found, shared with the egui thread.
 #[cfg(target_os = "linux")]
 #[derive(Default)]
@@ -1041,6 +1056,8 @@ struct Drivers {
     lock_request: AtomicU8,
     /// What smed's display should show, set by the egui thread and sent by the reader.
     display: Mutex<Display>,
+    /// The saved calibrations, by [`Source::key`]: where each device read directly rests.
+    calibrations: Mutex<Calibrations>,
 }
 
 /// The display's page and whether SolidCraft's window has the focus, with what changed since the
@@ -1093,6 +1110,19 @@ impl Drivers {
             spacenavd: found & PRESENT_SPACENAVD != 0,
             direct: found & PRESENT_DIRECT != 0,
             denied: found & PRESENT_DENIED != 0,
+        }
+    }
+
+    /// The saved calibration of the device with these ids, read directly.
+    fn calibration(&self, ids: Option<(u16, u16)>) -> Option<Calibration> {
+        self.calibrations.lock().ok()?.get(&Source::Hid(ids).key()).copied()
+    }
+
+    /// The saved calibrations as of this frame.
+    fn calibrate(&self, saved: &Calibrations) {
+        let Ok(mut calibrations) = self.calibrations.lock() else { return };
+        if *calibrations != *saved {
+            calibrations.clone_from(saved);
         }
     }
 
@@ -1530,6 +1560,7 @@ fn reader<S: System>(ctx: Context, shared: Arc<Mutex<Reading>>, drivers: Arc<Dri
                     let mut scanned = Instant::now();
                     hidraw::follow_reports(
                         open,
+                        &|ids| drivers.calibration(ids),
                         |event| match event {
                             Followed::Device(ids, buttons) => follow_device(&ctx, &shared, ids, buttons),
                             Followed::Report(layout, report) => publish(&ctx, &shared, *layout, report),
@@ -1841,6 +1872,7 @@ impl SpaceMouse {
         {
             self.drivers.choice.store(app.preferences.space_mouse_driver.to_u8(), Ordering::Relaxed);
             app.space_mouse.drivers = Some(self.drivers.present());
+            self.drivers.calibrate(&app.preferences.space_mouse_calibrations);
             if let Some(on) = app.space_mouse.lock_request.take() {
                 self.drivers.request_lock(on);
             }
@@ -2212,7 +2244,7 @@ mod tests {
                     seen.push(Seen::Device(product));
                     seen.extend(buttons.map(Seen::Baseline));
                 }
-                Followed::Report(layout, bytes) => seen.push(Seen::Report(read, bytes.to_vec(), shows_use(*layout, bytes))),
+                Followed::Report(layout, bytes) => seen.push(Seen::Report(read, bytes.to_vec(), shows_use(*layout, bytes, None))),
                 Followed::Gone => seen.push(Seen::Gone),
             },
         );
@@ -3860,6 +3892,52 @@ mod tests {
         let present = reader.drivers.present();
         assert!(present.direct && !present.denied, "{present:?}");
         assert_eq!(fake.world().connects, 0, "spacenavd was not needed");
+    }
+
+    /// A second mouse that rests off zero, and keeps saying so, is not in use: by its calibration
+    /// the SpaceMouse takes the reading back from it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_calibrated_device_resting_off_zero_does_not_hold_the_reading() {
+        use machine::{Fake, Running};
+        // The receiver's place is taken by a mouse whose X rests at 100.
+        const RESTING: &[u8] = &[1, 100, 0, 0, 0, 0, 0];
+        const PUSH_Y: &[u8] = &[1, 0, 0, 100, 0, 0, 0];
+        let fake = Fake::default();
+        {
+            let mut world = fake.world();
+            (world.receiver, world.receiver_openable, world.device, world.openable) = (true, true, true, true);
+        }
+        let reader = Running::start(SpaceMouseDriver::Automatic, fake.clone());
+        let axes = std::array::from_fn(|source| solidcraft_space_mouse::AxisCalibration {
+            source,
+            reversed: false,
+            rest: if source == 0 { 100 } else { 0 },
+            dead_zone: 2,
+            full: [350; 2],
+        });
+        let calibration = Calibration { axes, dead_zone_share: 0.0, kind: solidcraft_space_mouse::Kind::default() };
+        let key = Source::Hid(Some(machine::RECEIVER_IDS)).key();
+        reader.drivers.calibrate(&[(key, calibration)].into_iter().collect());
+        reader.reads("hid 256f:c652");
+        let until = Instant::now() + Duration::from_secs(3);
+        loop {
+            {
+                let mut world = reader.fake.world();
+                if let Some(end) = world.receiver_end.as_mut() {
+                    std::io::Write::write_all(end, RESTING).ok();
+                }
+                if let Some(end) = world.device_end.as_mut() {
+                    std::io::Write::write_all(end, PUSH_Y).ok();
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            let reading = *reader.shared.lock().unwrap();
+            if reading.device == Some(Source::Hid(Some(machine::IDS))) && reading.axes.translation[1] == 100 {
+                return;
+            }
+            assert!(Instant::now() < until, "the SpaceMouse is not read: {:?}", reading.device.map(Source::key));
+        }
     }
 
     /// A SpaceMouse plugged in while another node is being read is picked up without a restart.
