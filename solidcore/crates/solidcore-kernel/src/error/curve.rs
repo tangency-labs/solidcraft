@@ -1044,6 +1044,8 @@ impl CurveFailure {
 }
 
 impl core::fmt::Display for CurveFailure {
+    #[cold]
+    #[inline(never)]
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match *self {
             Self::OffsetCurveOutsideModel => f.write_str("offset input curve coordinate above 1e150"),
@@ -1342,6 +1344,8 @@ impl crate::SolidError {
     /// [`crate::SolidError::Failed`] for a curve routine that fails with `failure`.
     #[must_use]
     #[track_caller]
+    #[cold]
+    #[inline(never)]
     pub(crate) fn curve(operation: &'static str, failure: CurveFailure) -> Self {
         Failure::new(operation, failure).into_error()
     }
