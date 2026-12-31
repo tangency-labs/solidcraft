@@ -1034,7 +1034,7 @@ fn three_points_define_an_angle_dimension_at_the_middle_point() {
 #[test]
 fn three_point_angle_dimension_refusals_leave_sketch_unchanged() {
     let mut s = new_sketch();
-    run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]], "connect": false, "ids": ["l1"]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, -10], [20, -10]], "connect": false, "ids": ["l1"]}));
     let l1 = "l1".to_owned();
     let p1 = run(&mut s, "sketch.point", json!({"point": [10, 0]}))["created"]["points"][0].as_str().unwrap().to_owned();
     let p2 = run(&mut s, "sketch.point", json!({"point": [20, 0]}))["created"]["points"][0].as_str().unwrap().to_owned();
