@@ -1406,7 +1406,7 @@ fn a_faceted_body_splits_beside_a_foot_that_turns_by_a_hair() {
             check_turned_foot_parts(&parts, up, &case);
             // the same body cut by a block over the plane, and what the block takes
             if place == "upright" {
-                let block = || make_box([-50.0, -50.0, 0.0], [50.0, 50.0, 50.0]).unwrap();
+                let block = || make_box([-50.0, -50.0, 0.0], [100.0, 100.0, 50.0]).unwrap();
                 let made = |op| {
                     boolean(body.copy().unwrap(), block(), op)
                         .unwrap_or_else(|e| panic!("{case}, {op:?}: {e}"))
