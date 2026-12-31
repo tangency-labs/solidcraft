@@ -380,6 +380,21 @@ fn detach_linked(sk: &mut Sketch, ci: usize, cmd: &str) -> Result<usize> {
     Ok(copy)
 }
 
+/// Construction lines and centerlines guide the drawing and are never part of a profile.
+fn guide_curve(sk: &Sketch, c: usize) -> bool {
+    sk.curves.get(c).is_some_and(|c| c.construction || c.centerline)
+}
+
+/// The curve a fillet or chamfer adds between two guide curves is construction too: solid, it
+/// would join the sketch's profiles. A corner with a solid side gets a solid curve.
+pub(super) fn keep_guide_corner(sk: &mut Sketch, new: usize, sides: [usize; 2]) {
+    if sides.iter().all(|side| guide_curve(sk, *side))
+        && let Some(cu) = sk.curves.get_mut(new)
+    {
+        cu.construction = true;
+    }
+}
+
 /// Parameter of `p` on the bounded shape, ends included.
 fn on_bounded(sh: &Shape, p: Vec2) -> Option<f64> {
     if sh.dist(p) > TOL * 10.0 {
@@ -4688,6 +4703,7 @@ fn fillet_semicircle(sk: &mut Sketch, la: usize, lb: usize, far: bool, cmd: &str
     let n = Vec2::new(w.y, -w.x);
     let (first, second, p_first) = if (pa - center).dot(n) > 0.0 { (end_a, end_b, pa) } else { (end_b, end_a, pb) };
     let arc = sk.add_arc(center, p_first, center * 2.0 - p_first, [None, Some(first), Some(second)], None)?;
+    keep_guide_corner(sk, arc, [la, lb]);
     let cons = vec![add_c(sk, ConstraintKind::Tangent { a: la, b: arc })?, add_c(sk, ConstraintKind::Tangent { a: lb, b: arc })?];
     Ok((arc, cons))
 }
@@ -4904,7 +4920,8 @@ fn fillet_corner(
             _ => None,
         }
     }
-    // A non-construction curve that already ends at `far` tangent to `line`.
+    // A curve that already ends at `far` tangent to `line`: not a construction one, unless it is
+    // the round of a construction side.
     fn tangent_continuation(sk: &Sketch, line: usize, far: usize) -> Option<usize> {
         let dir = end_direction(sk, line, far)?;
         (0..sk.curves.len()).find(|&i| {
@@ -4912,7 +4929,7 @@ fn fillet_corner(
                 return false;
             }
             let Some(cu) = sk.curves.get(i) else { return false };
-            if cu.construction {
+            if cu.construction && !(matches!(cu.kind, CurveKind::Arc { .. }) && guide_curve(sk, line)) {
                 return false;
             }
             let Some((a, b)) = cu.kind.ends() else { return false };
@@ -5032,6 +5049,7 @@ fn fillet_corner(
     } else {
         sk.add_arc(center, qb, qa, [None, Some(tb), Some(ta)], None)?
     };
+    keep_guide_corner(sk, arc, [la, lb]);
     if !spent_a && !spent_b {
         let cons = vec![add_c(sk, ConstraintKind::Tangent { a: la, b: arc })?, add_c(sk, ConstraintKind::Tangent { a: lb, b: arc })?];
         return Ok((arc, cons, kept));
@@ -5163,6 +5181,7 @@ fn round_corner(sk: &mut Sketch, p: &Value, r: f64, opened: Option<usize>, cmd: 
     let ccw = (ta - cen).cross(tb - cen) > 0.0;
     let arc =
         if ccw { sk.add_arc(cen, ta, tb, [None, Some(na), Some(nb)], None)? } else { sk.add_arc(cen, tb, ta, [None, Some(nb), Some(na)], None)? };
+    keep_guide_corner(sk, arc, [ca, cb]);
     let cons = vec![add_c(sk, ConstraintKind::Tangent { a: ca, b: arc })?, add_c(sk, ConstraintKind::Tangent { a: cb, b: arc })?];
     match keep_corner(sk, q, [(ca, na), (cb, nb)], false)? {
         Some(kept) => Ok(Some((arc, cons, kept))),
@@ -5324,6 +5343,7 @@ fn chamfer_corner(sk: &mut Sketch, p: &Value, cmd: &str, distance: f64, second: 
     // stable, and PointOnCurve constraints hold it at the intersection of the two sides.
     let (ta, tb, _, kept) = cut_corner(sk, la, lb, c, fa, fb, distance, db, true, cmd)?;
     let line = sk.add_line_pts(ta, tb, None)?;
+    keep_guide_corner(sk, line, [la, lb]);
     sk.add_constraint(ConstraintKind::Distance { p: c, q: ta, value: distance }, Some(params[0].clone()))?;
     let other = match second {
         ChamferSecond::Angle(value) => {

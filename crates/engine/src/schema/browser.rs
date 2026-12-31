@@ -832,7 +832,22 @@ pub struct BrowserOrderParams {
     pub order: Option<OrderEntries>,
 }
 
-/// What `browser.order` returns: nothing but the warnings.
+/// Set the display order under one assembly, keeping placements in their folders.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct BrowserNameOrderParams {
+    /// Occurrence ids from the design down. The empty path means the design.
+    pub path: PlacementPath,
+    /// Manual keeps the existing order, including any drag-and-drop changes.
+    #[schemars(schema_with = "name_order_schema")]
+    pub direction: solidcraft_doc::placement_order::Order,
+}
+
+fn name_order_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"type":"string", "enum":["manual","ascending","descending"]})
+}
+
+/// What `browser.order` and `browser.name_order` return: nothing but the warnings.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct BrowserOrdered {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
@@ -1210,7 +1225,8 @@ pub struct BrowserVisibilityParams {
     #[serde(default)]
     pub path: Option<PlacementPath>,
     /// All of a kind: bodies, sketches, construction, origin, joints, routes or all. Showing also shows
-    /// the browser folders and groups that hold it, and `all` takes in the occurrence hides.
+    /// the browser folders and groups that hold it, and `all` takes in the occurrence hides. With `paths` and
+    /// `visible: true`, `bodies` shows every body in those placements and leaves the rest as it is.
     #[serde(default)]
     pub folder: Option<VisibilityFolder>,
     /// The folders or groups themselves, by tree key; their items keep their own state.
@@ -1716,8 +1732,15 @@ fn camera_required(schema: &mut Schema) {
     require(schema, &["camera"]);
 }
 
-fn sketch_and_plane_required(schema: &mut Schema) {
-    require(schema, &["sketch", "plane"]);
+fn sketch_and_support_or_attachment_required(schema: &mut Schema) {
+    require(schema, &["sketch"]);
+    schema.insert(
+        "anyOf".into(),
+        serde_json::json!([
+            {"required":["plane"]},
+            {"required":["attachment"],"not":{"anyOf":[{"required":["offset"]},{"required":["flip"]},{"required":["frame"]}]}}
+        ]),
+    );
 }
 
 /// A named view, as `view.rename` and `view.delete` read `view`: text.
@@ -2294,15 +2317,18 @@ impl JsonSchema for AuthorPath {
 /// construction plane, an explicit plane, or a planar face of the model. A face it follows is
 /// refused where the sketch's own geometry would depend on later features. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields, transform = sketch_and_plane_required)]
+#[schemars(deny_unknown_fields, transform = sketch_and_support_or_attachment_required)]
 pub struct RedefineSketchParams {
-    // Optional in the type and required in the schema (`sketch_and_plane_required`): left out,
+    /// Optional local origin, axis alignment, offsets and rotations on the support.
+    #[serde(default)]
+    pub attachment: Option<super::construct::AttachmentParams>,
+    // Optional in the type and required in the schema (`sketch_and_support_or_attachment_required`): left out,
     // the handler refuses it with its own message.
     /// The sketch to move, by feature id or name.
     #[serde(default, deserialize_with = "some_sketch", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "SketchKey")]
     pub sketch: Option<SketchKey>,
-    /// The new plane, as `sketch.create` takes it. A picked face is read as it reads one.
+    /// The new plane, as `sketch.create` takes it. Omit to edit just the attachment on the current support.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "CanvasPlane")]
     pub plane: Option<CanvasPlane>,
