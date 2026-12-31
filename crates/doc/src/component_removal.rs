@@ -54,6 +54,9 @@ impl Pair<'_> {
     }
 }
 
+/// How far apart the ends of two unit vectors may be for one direction.
+const SAME_DIRECTION: f64 = 1e-6;
+
 /// A record the design keeps for a body.
 trait Kept: PartialEq {
     /// Whether `other`, kept for another body, says the same of it.
@@ -68,6 +71,19 @@ impl Kept for crate::appearance::Look {}
 impl Kept for crate::CollisionShape {}
 impl Kept for crate::BodyVisualStyle {}
 impl Kept for crate::component_color::Tint {}
+impl Kept for crate::material_axes::BodyMaterialAxes {
+    /// Compared by the way they lie in the body: each is kept in the frame its own body was made in.
+    fn alike(&self, other: &Self, pair: &Pair<'_>) -> bool {
+        let own = self.carried(&pair.a.support_frame());
+        let other = other.carried(&crate::mat_mul(pair.moved, &pair.b.support_frame()));
+        let (Some(own), Some(other)) = (own, other) else { return false };
+        own.material.eq_ignore_ascii_case(&other.material)
+            && own.directions().into_iter().zip(other.directions()).all(|(own, other)| match (own, other) {
+                (Some(own), Some(other)) => own.dist(other) <= SAME_DIRECTION,
+                (own, other) => own.is_none() && other.is_none(),
+            })
+    }
+}
 impl Kept for crate::config::ConfigFaceTarget {
     fn alike(&self, other: &Self, pair: &Pair<'_>) -> bool {
         self.name == other.name || pair.same_place(self.point, other.point)
@@ -139,6 +155,7 @@ const BODY_RECORDS: &[BodyRecord] = &[
     BodyRecord { what: "triangle edges", get: |d| &d.triangle_edge_bodies, get_mut: |d| &mut d.triangle_edge_bodies },
     BodyRecord { what: "left out of the mass", get: |d| &d.massless_bodies, get_mut: |d| &mut d.massless_bodies },
     BodyRecord { what: "given mass", get: |d| &d.body_masses, get_mut: |d| &mut d.body_masses },
+    BodyRecord { what: "material directions", get: |d| &d.material_axes, get_mut: |d| &mut d.material_axes },
     BodyRecord { what: "print face", get: |d| &d.print_faces, get_mut: |d| &mut d.print_faces },
     BodyRecord { what: "plastic rule", get: |d| &d.plastic.assigned, get_mut: |d| &mut d.plastic.assigned },
 ];
@@ -230,6 +247,7 @@ impl Document {
             .chain(self.triangle_edge_bodies.iter().map(String::as_str))
             .chain(self.massless_bodies.iter().map(String::as_str))
             .chain(self.body_masses.keys().map(String::as_str))
+            .chain(self.material_axes.keys().map(String::as_str))
             .chain(self.print_faces.keys().map(String::as_str))
             .chain(self.plastic.assigned.keys().map(String::as_str))
             .collect()

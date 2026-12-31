@@ -7,6 +7,10 @@ use serde::{Deserialize, Serialize};
 use super::geometry::{Direction, Mm, Point, Radians};
 use super::ids::{BodyName, EdgeIndex, EdgeName, FaceIndex, FaceName, FeatureId, MaterialName, MeshVertex, VertexIndex, VertexName};
 
+fn no_direction(axes: &[Option<Direction>; 3]) -> bool {
+    axes.iter().all(Option::is_none)
+}
+
 /// One body: a watertight, welded triangle mesh whose vertices its faces share.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -18,6 +22,12 @@ pub struct Body {
     pub name: BodyName,
     /// The physical material assigned to the body, if any (one of [`super::Snapshot::materials`]).
     pub material: Option<MaterialName>,
+    /// Which way the material's axes 1, 2 and 3 (wood's longitudinal, radial and tangential) lie,
+    /// in world coordinates: what a property given along the axes is read by. `None` for an axis
+    /// the design doesn't say; with one of them, the others are at right angles to it at any
+    /// turn. All three `None` when it says nothing.
+    #[serde(skip_serializing_if = "no_direction")]
+    pub material_axes: [Option<Direction>; 3],
     /// Every edge of the mesh is shared by exactly two triangles, once each way (false for a
     /// surface body or a mesh that did not close).
     pub closed: bool,

@@ -8338,6 +8338,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         doc.collision_shapes = s.doc.collision_shapes.clone();
         doc.massless_bodies = s.doc.massless_bodies.clone();
         doc.body_masses = s.doc.body_masses.clone();
+        doc.material_axes = s.doc.material_axes.clone();
     } else {
         // Any other constructor sees the pieces it splits off as new there, and gives them their
         // body's settings: the bodies the design had keep their own (#41593). A feature that is not
@@ -8362,6 +8363,10 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             match s.doc.collision_shapes.get(name) {
                 Some(shape) => doc.collision_shapes.insert(name.clone(), *shape),
                 None => doc.collision_shapes.remove(name),
+            };
+            match s.doc.material_axes.get(name) {
+                Some(axes) => doc.material_axes.insert(name.clone(), axes.clone()),
+                None => doc.material_axes.remove(name),
             };
         }
     }

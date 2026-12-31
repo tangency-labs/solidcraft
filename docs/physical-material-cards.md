@@ -143,7 +143,8 @@ and independently sourced constants need a later representation.
 
 Directional values use `axes: material123` (material-local 1/2/3) or `wood_lrt`
 (longitudinal/radial/tangential). These labels do not assign a frame to a body or
-infer mechanical orientation from texture rotation. Equal directional values can
+infer mechanical orientation from texture rotation. `material.assign` with `axes` does: see
+[Directions in a body](#directions-in-a-body). Equal directional values can
 describe an isotropic thermal property. Thermal expansion may be zero or negative.
 
 An isotropic elastic model has `symmetry: isotropic`, `young_modulus_pa` and
@@ -319,6 +320,29 @@ method, such as `elongation_break:minimum:t_0.0002-0.0005` or
 
 Schema 4 needs the `material-card-v4` pending format change, and the last release
 treats it as it treats schema 2.
+
+## Directions in a body
+
+A card gives directional figures along the material's own axes. `material.assign` with `axes`
+says which way those axes lie in a body, so one card serves bodies cut or magnetised in different
+directions:
+
+```json
+{"bodies": ["Magnet A"], "material": "NdFeB", "axes": {"3": [1, 0, 0]}}
+{"bodies": ["Magnet B"], "material": "NdFeB", "axes": {"3": [0, 0, 1]}}
+```
+
+`1`, `2` and `3` are the axes of `material123`, and L, R and T of `wood_lrt`. A direction is in
+world coordinates as the body stands now (the first placement of a component's body) and may
+have any length. Give one axis when the material is the same all round it, or two or three at
+right angles; of two the third follows, right-handed. The directions turn with the body when it
+or its component is moved, and linked designs bring theirs. They belong to the material they were
+given for: a body given another one has none. A copy a pattern, a mirror or Move/Copy makes starts with
+none: name it in `bodies` too.
+
+`inspect.measure` returns them as `material_axes` with each body, and the
+[analysis snapshot](formats/exchange-snapshot.md) in world coordinates for each placement.
+SolidCraft doesn't turn the card's figures itself: whoever reads the snapshot does.
 
 ## Admission limits
 

@@ -140,6 +140,24 @@ fn a_sphere_is_a_sphere_face_with_its_centre_and_radius() {
     assert!(exact - volume(&fine.bodies[0]) < exact - v);
 }
 
+/// The two magnets of #26492: one card, each body with its own directions, in world coordinates.
+#[test]
+fn a_bodys_material_axes_are_in_world_coordinates() {
+    let mut doc = box_doc("20 mm");
+    assert!(!to_json(&snap(&doc)).unwrap().contains("material_axes"), "nothing is said where the design says nothing");
+    let axes = solidcraft_doc::material_axes::material_axis_directions([None, None, Some(Vec3::new(0.0, 3.0, 4.0))]).unwrap();
+    doc.materials.insert("Body1".into(), "Steel".into());
+    assert!(doc.set_material_directions("Body1", &solidcraft_doc::IDENTITY, "Steel", axes));
+    let s = snap(&doc);
+    let [first, second, third] = s.bodies[0].material_axes;
+    assert!(first.is_none() && second.is_none());
+    assert!(third.unwrap().get().iter().zip([0.0, 0.6, 0.8]).all(|(a, b)| (a - b).abs() < 1e-12), "{third:?}");
+    assert_eq!(from_json(&to_json(&s).unwrap()).unwrap(), s);
+    // They were given for steel.
+    doc.materials.insert("Body1".into(), "Aluminum".into());
+    assert_eq!(snap(&doc).bodies[0].material_axes, [None; 3]);
+}
+
 #[test]
 fn materials_carry_density_and_card_properties() {
     let mut doc = box_doc("20 mm");

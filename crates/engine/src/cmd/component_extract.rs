@@ -1518,6 +1518,7 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     part.body_visual_styles.retain(|b, _| property_bodies.contains(b));
     part.massless_bodies.retain(|b| property_bodies.contains(b));
     part.body_masses.retain(|b, _| property_bodies.contains(b));
+    part.material_axes.retain(|b, _| property_bodies.contains(b));
     part.appearances.bodies.retain(|b, _| property_bodies.contains(b));
     part.appearances.faces.retain(|f| property_bodies.contains(&f.body));
     // The host's root colour belongs to the assembly. Only marks on objects in the new file travel with it.
@@ -2938,6 +2939,10 @@ fn history_brought_in(
                 Some(m) => d.materials.insert(old.name.clone(), m.clone()),
                 None => d.materials.remove(&old.name),
             };
+            match s.doc.material_axes.get(&old.name) {
+                Some(axes) => d.material_axes.insert(old.name.clone(), axes.clone()),
+                None => d.material_axes.remove(&old.name),
+            };
         }
         // The face looks given here are found again where they are; the design's own copies of
         // them go.
@@ -2965,6 +2970,10 @@ fn history_brought_in(
     let now: Vec<ModelBody> = now.into_iter().collect::<Result<_>>().map_err(text)?;
     let now: Vec<&ModelBody> = now.iter().collect();
     drop(state);
+    // The history makes the bodies in frames of their own: their materials lie in them as they did.
+    for ((old, _), there) in matched.iter().zip(&now).filter(|((_, p), _)| p.first) {
+        next.doc_mut().rebase_material_axes(&old.name, &s.doc.material_frame(old), &there.support_frame());
+    }
     let mut faces = next.doc.appearances.faces.clone();
     for f in &mut faces {
         let Some((old, p)) = firsts.get(f.body.as_str()) else { continue };
@@ -7607,6 +7616,43 @@ mod tests {
             let out = run(&mut s, "component.break_link", json!({"component": comp}));
             assert!(out["warnings"].to_string().contains("PB (Rig:1/Plate:2) (as PB: given mass)"), "second {on_second}: {out}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The grain of a plate placed four times, each a quarter turn on, lies in each as it did (#26492): along
+    /// X, Y, -X and -Y by hand. A direction set on one placement alone goes with its name, and is said.
+    #[test]
+    fn break_link_keeps_the_directions_of_a_material_in_every_placement() {
+        let dir = folder("break-link-material-axes");
+        // Where each plate's middle is, in mm, and its material's axis 1.
+        let grain = |s: &Session| -> BTreeMap<[i64; 2], [i64; 3]> {
+            let middle = centroids(s);
+            let state = s.world_state().unwrap();
+            let along = |b: &ModelBody| s.doc.material_directions(b).and_then(|axes| axes[0]).unwrap();
+            let row = |b: &ModelBody| {
+                let ([x, y, _], v) = (middle[&b.name], along(b));
+                ([x, y].map(|v| v / 1000), [v.x, v.y, v.z].map(|v| (v * 1e6).round() as i64))
+            };
+            state.bodies.iter().map(row).collect()
+        };
+        let steel = |body: &str, along: [i64; 3]| ("material.assign", json!({"bodies": [body], "material": "Steel", "axes": {"1": along}}));
+        let turned = ("solid.pattern.circular", json!({"components": ["Plate"], "axis": "Z", "count": 4}));
+        let (mut s, comp) = insert_rig(&dir, &[steel("PB", [1, 0, 0]), turned]);
+        let one = 1_000_000;
+        let want = BTreeMap::from([([20, 10], [one, 0, 0]), ([-10, 20], [0, one, 0]), ([-20, -10], [-one, 0, 0]), ([10, -20], [0, -one, 0])]);
+        assert_eq!(grain(&s), want, "linked");
+        let out = run(&mut s, "component.break_link", json!({"component": comp}));
+        assert_eq!((&out["history"], &out["warnings"]), (&json!(true), &json!([])), "{out}");
+        assert_eq!(grain(&s), want);
+
+        let (mut s, comp) = insert_rig(&dir, &[steel("PB", [1, 0, 0]), second_plate()]);
+        let (id, params) = steel("PB (Rig:1/Plate:2)", [0, 1, 0]);
+        run(&mut s, id, params);
+        assert_eq!(grain(&s), BTreeMap::from([([20, 10], [one, 0, 0]), ([20, 60], [0, one, 0])]), "linked");
+        let out = run(&mut s, "component.break_link", json!({"component": comp}));
+        assert_eq!(out["history"], true, "{out}");
+        assert!(out["warnings"].to_string().contains("PB (Rig:1/Plate:2) (as PB: material directions)"), "{out}");
+        assert_eq!(grain(&s), BTreeMap::from([([20, 10], [one, 0, 0]), ([20, 60], [one, 0, 0])]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

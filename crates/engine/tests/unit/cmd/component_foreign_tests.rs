@@ -575,6 +575,34 @@ fn bodies_from_another_design_keep_their_material_and_look() {
     assert_eq!(alloy(&other, "Peg (2)"), Some(20.0));
 }
 
+/// A body copied in another design pastes with the directions of its material as they lie in it
+/// (#26492), one turned in the timeline or by its placement too, and under the name its material
+/// gets here.
+#[test]
+fn bodies_from_another_design_keep_the_directions_of_their_material() {
+    let mut source = design("Magnets");
+    run(&mut source, "material.create", json!({"name": "NdFeB", "density_g_cm3": 7.5}));
+    run(&mut source, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Turned"}));
+    run(&mut source, "material.assign", json!({"bodies": ["Turned"], "material": "NdFeB", "axes": {"3": [1, 0, 0]}}));
+    run(&mut source, "solid.move", json!({"bodies": ["Turned"], "axis": [0, 0, 1], "angle": "90 deg"}));
+    let at = run(&mut source, "component.create", json!({"name": "Part", "grounded": false}))["occurrence"].as_u64().unwrap();
+    run(&mut source, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "Placed"}));
+    run(&mut source, "material.assign", json!({"bodies": ["Placed"], "material": "NdFeB", "axes": {"3": [1, 0, 0]}}));
+    run(&mut source, "occurrence.move", json!({"occurrence": at, "axis": [0, 1, 0], "angle": "90 deg"}));
+    run(&mut source, "component.activate", json!({"component": 0}));
+
+    let mut s = design("Motor");
+    run(&mut s, "material.create", json!({"name": "NdFeB", "density_g_cm3": 7.0}));
+    s.foreign_copy = ForeignCopy::of(&source, vec!["Turned".into(), "Placed".into()], Vec::new()).ok().map(Arc::new);
+    run(&mut s, "component.paste_from_design", json!({}));
+    for (body, want) in [("Turned", [0.0, 1.0, 0.0]), ("Placed", [0.0, 0.0, -1.0])] {
+        let row = run(&mut s, "inspect.measure", json!({"bodies": [body]}))["bodies"][0].clone();
+        assert_eq!(row["material"], "NdFeB (2)", "{row}");
+        let third: [f64; 3] = serde_json::from_value(row["material_axes"]["3"].clone()).unwrap();
+        assert!(third.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-9), "{body}: {row}");
+    }
+}
+
 /// A solid and a closed surface copied together from another design keep their own names: the
 /// pasted Block is the 20 mm box, Can the closed surface.
 #[test]

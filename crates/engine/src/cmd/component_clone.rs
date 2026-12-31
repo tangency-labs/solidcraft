@@ -646,6 +646,9 @@ pub(super) fn bring_materials(scratch: &mut Session, source: &Document, assigned
                 name
             }
         };
+        if let Some(axes) = scratch.doc_mut().material_axes.get_mut(new) {
+            axes.material.clone_from(&name);
+        }
         scratch.doc_mut().materials.insert(new.clone(), name);
     }
     Ok(())
@@ -1879,6 +1882,9 @@ fn build_to(
         if let Some(mass) = source.body_masses.get(old) {
             scratch.doc_mut().body_masses.insert(new.clone(), *mass);
         }
+        if let Some(axes) = source.body_material_axes(old) {
+            scratch.doc_mut().material_axes.insert(new.clone(), axes.clone());
+        }
         if let Some(look) = source.appearances.bodies.get(old) {
             scratch.doc_mut().appearances.bodies.insert(new.clone(), look.clone());
         }
@@ -2580,6 +2586,11 @@ fn build_to(
     for body in state.bodies.iter().filter(|b| selected.contains(&source.model_body_component(b))) {
         let new = bodies.get(&body.name).ok_or_else(|| bad(CMD, format!("body {} has no clone identity", body.name)))?;
         let cloned = copied_bodies.get(new.as_str()).ok_or_else(|| bad(CMD, format!("copy did not reproduce body {}", body.name)))?;
+        // A body copied as it stood is made where it stood: its material lies in it as it did.
+        if scratch.doc.material_axes.contains_key(new) {
+            let now = scratch.doc.material_frame(cloned);
+            scratch.doc_mut().rebase_material_axes(new, &source.material_frame(body), &now);
+        }
         pairs.push((body, *cloned));
     }
     check_copies(source, &scratch.doc, &pairs)?;

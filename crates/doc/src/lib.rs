@@ -111,6 +111,7 @@ mod lineage;
 pub mod linked_face_numbers;
 pub mod lost_edge;
 pub mod markup_image;
+pub mod material_axes;
 pub mod measured_face;
 pub mod measurements;
 mod merged_side_names;

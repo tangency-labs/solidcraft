@@ -705,7 +705,7 @@ script_fields! {
         browser_groups, browser_order, placement_orders, timeline_groups, visibility, hidden_sketch_copies, drawings, notes, design_notes, annotations,
         welds, weld_execution_class, weld_standard, weld_symbol_look, named_selections, gears, collision_shapes, material_contacts,
         body_visual_styles,
-        edgeless_bodies, triangle_edge_bodies, massless_bodies, body_masses, plane_extents, view_frame, plugin_data, render,
+        edgeless_bodies, triangle_edge_bodies, massless_bodies, body_masses, material_axes, plane_extents, view_frame, plugin_data, render,
         bend_notes, plugin_screens, file_materials, measurements,
     ],
     other: [
@@ -785,6 +785,7 @@ fn timeline_steps(
         (doc.weld_symbol_look.is_none(), "weld symbol appearance (weld.symbol.look)"),
         (doc.massless_bodies.is_empty(), "bodies excluded from mass (body.mass)"),
         (doc.body_masses.is_empty(), "masses given to bodies (body.mass)"),
+        (doc.material_axes.is_empty(), "directions given to the materials of bodies (material.assign's axes)"),
         (doc.components.iter().all(|c| c.physical_override.is_none()), "component mass overrides (component.physical_override)"),
         (doc.assembly.joints.iter().all(|j| j.dynamics.iter().all(Option::is_none)), "joint dynamics (joint.dynamics)"),
         (doc.occurrences.iter().all(|o| o.bom_type.is_none()), "BOM types of placed parts (occurrence.bom_type)"),

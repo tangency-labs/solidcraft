@@ -2226,6 +2226,71 @@ fn update_links_follows_a_given_mass_until_the_assembly_sets_its_own() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A linked body's material lies as in the linked design (#26492), a part placed turned there
+/// too: Update Links follows it until the assembly says otherwise.
+#[test]
+fn update_links_follows_the_directions_of_a_material_until_the_assembly_sets_its_own() {
+    let dir = folder("material-axes-update");
+    let file = dir.join("magnet.solidcraft");
+    let mut part = Session::default();
+    run(&mut part, "material.create", json!({"name": "NdFeB", "density_g_cm3": 7.5}));
+    let made = run(&mut part, "component.create", json!({"name": "Pole", "grounded": false}));
+    run(&mut part, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Pole"}));
+    run(&mut part, "occurrence.move", json!({"occurrence": made["occurrence"], "axis": [0, 1, 0], "angle": "90 deg"}));
+    let mut made_of = |material: &str, axes: Value, density: f64| {
+        run(&mut part, "material.edit", json!({"material": "NdFeB", "density_g_cm3": density}));
+        run(&mut part, "material.assign", json!({"bodies": ["Pole"], "material": material, "axes": axes}));
+        run(&mut part, "file.save", json!({"path": file}));
+    };
+    let third = |s: &mut Session| {
+        let st = s.world_state().unwrap();
+        let [body] = st.bodies.as_slice() else { panic!("{:?}", st.bodies.iter().map(|b| &b.name).collect::<Vec<_>>()) };
+        s.doc.material_directions(body).and_then(|axes| axes[2]).map(<[f64; 3]>::from)
+    };
+    let along = |got: Option<[f64; 3]>, want: [f64; 3]| {
+        assert!(got.is_some_and(|got| got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-9)), "{got:?}, not {want:?}");
+    };
+    for structure in [false, true] {
+        made_of("NdFeB", json!({"3": [0, 0, 1]}), 7.5);
+        let mut s = Session::default();
+        run(&mut s, "component.insert_design", json!({"path": file, "structure": structure}));
+        along(third(&mut s), [0.0, 0.0, 1.0]);
+        made_of("NdFeB", json!({"3": [1, 0, 0]}), 7.5);
+        run(&mut s, "component.update_links", json!({}));
+        along(third(&mut s), [1.0, 0.0, 0.0]);
+        let (body, material) = {
+            let st = s.model.state();
+            (st.bodies[0].name.clone(), s.doc.body_material(&st.bodies[0].name))
+        };
+        run(&mut s, "material.assign", json!({"bodies": [&body], "material": material, "axes": {"3": [0, 1, 0]}}));
+        // The design's material changes with it: the directions given here stay with the new one.
+        made_of("NdFeB", json!({"3": [0, 0, 1]}), 7.6);
+        run(&mut s, "component.update_links", json!({}));
+        assert!((s.doc.density(&body) - 7.6).abs() < 1e-9);
+        along(third(&mut s), [0.0, 1.0, 0.0]);
+        // With the design's own history in its place they lie as they did here.
+        let linked = *s.doc.links.keys().next().unwrap();
+        run(&mut s, "component.break_link", json!({"component": linked}));
+        along(third(&mut s), [0.0, 1.0, 0.0]);
+        run(&mut s, "edit.undo", json!({}));
+        // Made of another material by its design, the body has none of those given here, and it has
+        // the ones the design gives it for that.
+        for axes in [json!({"3": [1, 0, 0]}), json!(null)] {
+            made_of("Aluminum", axes.clone(), 7.6);
+            run(&mut s, "component.update_links", json!({}));
+            assert_eq!(s.doc.body_material(&body), "Aluminum");
+            assert_eq!(third(&mut s), axes.is_object().then_some([1.0, 0.0, 0.0]));
+        }
+        // And given here for its first material, they don't come with the new one.
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        along(third(&mut s), [0.0, 1.0, 0.0]);
+        run(&mut s, "component.update_links", json!({}));
+        assert_eq!((s.doc.body_material(&body).as_str(), third(&mut s)), ("Aluminum", None));
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A link saved before links took masses reads them from an unchanged file at the next Update
 /// Links, once, and keeps a mass given in the assembly; a body removed there is recorded too.
 #[test]
