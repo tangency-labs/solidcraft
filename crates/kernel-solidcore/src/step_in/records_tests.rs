@@ -872,7 +872,7 @@ fn a_linked_body_whose_edges_understate_their_gaps_comes_back() {
                 let middle = [0.5 * (a[0] + z[0]), 0.5 * (a[1] + z[1])];
                 (vec![t0, t0, t0, t1, t1, t1], vec![a, away(middle, 2.0 * by), z])
             };
-            u.pcurve = Curve2::Spline { knots, points };
+            u.pcurve = Curve2::Spline { knots, points }.into();
         }
         record
     };
