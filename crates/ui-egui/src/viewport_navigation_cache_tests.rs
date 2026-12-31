@@ -614,6 +614,44 @@ fn orbit_skips_origin_occlusion_raycasts_and_recomputes_when_rested() {
     );
 }
 
+/// #39544: which annotations end behind the model is looked up for a view at rest, once, never while
+/// the view turns: turning a large model casts no rays for them.
+#[test]
+fn orbiting_looks_up_no_hidden_annotations_until_the_view_rests() {
+    use std::sync::atomic::Ordering;
+    let ctx = crate::fonts::test_context();
+    let mut s = solidcraft_engine_app::session();
+    s.execute("solid.box", &json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+    let plane = s.execute("annotation.plane.add", &json!({"on": {"view": "front"}})).unwrap()["plane"].clone();
+    s.execute("annotation.datum.add", &json!({"plane": plane, "controls": {"face": [40, 40, 15]}, "at": [40, 50]})).unwrap();
+    let mut app = SolveApp::new(s, crate::Services::default());
+    app.fit_view();
+    let lookups = |app: &SolveApp| app.viewport.leader_end_evals.load(Ordering::Relaxed);
+    frame(&mut app, &ctx);
+    let first = lookups(&app);
+    assert!(first >= 1, "looked up for the first view");
+    frame(&mut app, &ctx);
+    frame(&mut app, &ctx);
+    let still = lookups(&app);
+    frame(&mut app, &ctx);
+    assert_eq!(lookups(&app), still, "a still view keeps the answer");
+    let at = app.viewport.rect.unwrap().center();
+    let button = |pos, pressed| {
+        let modifiers = egui::Modifiers::NONE;
+        vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers }]
+    };
+    frame_events(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+    frame_events(&mut app, &ctx, button(at, true));
+    let (yaw, before) = (app.cam.yaw, lookups(&app));
+    for i in 1..=10 {
+        frame_events(&mut app, &ctx, vec![egui::Event::PointerMoved(at + vec2(i as f32 * 8.0, 0.0))]);
+    }
+    assert_ne!(app.cam.yaw, yaw, "the drag turned the view");
+    assert_eq!(lookups(&app), before, "none while it turned");
+    frame_events(&mut app, &ctx, button(at + vec2(80.0, 0.0), false));
+    assert_eq!(lookups(&app), before + 1, "once when it came to rest");
+}
+
 #[test]
 fn origin_hidden_by_body_culls_bodies_behind_origin_and_keeps_front_occluders() {
     let mut s = solidcraft_engine_app::session();
@@ -634,8 +672,30 @@ fn origin_hidden_by_body_culls_bodies_behind_origin_and_keeps_front_occluders() 
     assert!(origin_hidden_by_body(&app, &proj, None), "body in front of the origin hides it");
 }
 
+/// A body at 0% opacity isn't drawn, so the origin's dot shows through it in a view at rest (#39544).
 #[test]
-fn horizontal_orbit_with_grid_reuses_sketch_scene_and_rebuilds_on_grid_or_ground_change() {
+fn the_origin_dot_follows_the_opacity_of_the_body_over_it() {
+    let ctx = crate::fonts::test_context();
+    let mut s = solidcraft_engine_app::session();
+    // The eye at (0, -80, 0) looks along +Y through the cover at the origin.
+    let cover = json!({"length": 10, "width": 10, "height": 10, "corner": [-5, -30, -5], "operation": "new", "body_name": "Cover"});
+    s.execute("solid.box", &cover).unwrap();
+    let mut app = SolveApp::new(s, crate::Services::default());
+    app.cam.target = Vec3::ZERO;
+    app.cam.yaw = 0.0;
+    app.cam.pitch = 0.0;
+    app.cam.distance = 80.0;
+    let proj = projection(&app, Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0)));
+    let hidden = |app: &SolveApp| origin_hidden_for_frame(app, &proj, &ctx, false);
+    assert!(hidden(&app), "behind the cover");
+    for (percent, expected) in [(0, false), (100, true)] {
+        app.run("browser.opacity", json!({"percent": percent, "bodies": ["Cover"]})).unwrap();
+        assert_eq!(hidden(&app), expected, "the cover at {percent}%");
+    }
+}
+
+#[test]
+fn an_orbit_with_the_grid_builds_the_grid_alone_and_the_ground_flip_the_shadow() {
     let ctx = crate::fonts::test_context();
     let mut app = app();
     app.ui.show_grid = true;
@@ -647,9 +707,9 @@ fn horizontal_orbit_with_grid_reuses_sketch_scene_and_rebuilds_on_grid_or_ground
     app.cam.distance = 120.0;
     frame(&mut app, &ctx);
     let first = app.viewport.sketch_slot.lock().unwrap().take();
-    assert!(first.is_some(), "initial frame publishes the grid and shadow scene");
+    assert!(first.is_some_and(|scene| !scene.shadow.is_empty() && scene.under.is_empty()), "the grid is a scene of its own");
+    assert!(app.viewport.grid_slot.lock().unwrap().take().is_some_and(|scene| !scene.under.is_empty()), "and is published too");
     let first_key = app.viewport.sketch_key;
-    // Horizontal yaw orbit with steady pitch and zoom keeps the snapped ground grid identical.
     for step in 1..=10 {
         app.cam.yaw += 0.15;
         frame(&mut app, &ctx);
@@ -658,12 +718,15 @@ fn horizontal_orbit_with_grid_reuses_sketch_scene_and_rebuilds_on_grid_or_ground
             app.viewport.sketch_slot.lock().unwrap().take().is_none(),
             "step {step}: horizontal orbit must not rebuild or re-upload the sketch scene"
         );
+        assert!(app.viewport.grid_slot.lock().unwrap().take().is_some(), "step {step}: other parts of the grid come into the picture");
     }
-    // Zooming changes the grid extent/fade and rebuilds the sketch scene.
+    frame(&mut app, &ctx);
+    assert!(app.viewport.grid_slot.lock().unwrap().take().is_none(), "a view that holds still builds nothing");
+    // Zooming changes the grid's extent and fade, and nothing in the sketch scene.
     app.cam.distance = 40.0;
     frame(&mut app, &ctx);
-    assert_ne!(app.viewport.sketch_key, first_key, "zooming invalidates the grid key");
-    assert!(app.viewport.sketch_slot.lock().unwrap().take().is_some(), "zooming publishes the updated grid");
+    assert_eq!(app.viewport.sketch_key, first_key, "zooming leaves the shadow as it is");
+    assert!(app.viewport.grid_slot.lock().unwrap().take().is_some(), "zooming publishes the updated grid");
     // Flipping below the ground hides the ground shadow and rebuilds the sketch scene.
     let before_flip = app.viewport.sketch_key;
     app.cam.pitch = -0.6;
@@ -834,6 +897,8 @@ fn the_ground_shadow_follows_a_joint_preview() {
     d.preview_enabled = true;
     h.app.dialog = Some(d);
     h.settle();
+    // (settling doesn't wait for the preview's worker, which a loaded machine can hold up)
+    h.frames_after_preview(4);
     assert!(h.app.preview.active, "a joint preview is shown");
     assert_eq!(middles(&h.app), [10.0], "B stands on A, and nothing is left where it was");
     let shown = shadow_ellipses(&h.app);

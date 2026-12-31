@@ -9,7 +9,7 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
-use solidcraft_doc::{Expr, OffsetEdges, Operation, ThinSide, Touching};
+use solidcraft_doc::{Expr, OffsetEdges, Operation, ThinEnds, ThinSide, Touching};
 
 use super::check::{keyed, whole};
 use crate::params;
@@ -1493,6 +1493,34 @@ impl JsonSchema for ThinSideParam {
     }
 }
 
+/// Which ends of a thin wall are closed, as `ThinEnds::parse` reads it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ThinEndsParam(pub ThinEnds);
+
+impl<'de> Deserialize<'de> for ThinEndsParam {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = string_matching(
+            d,
+            |s| ThinEnds::parse(s).is_some(),
+            "none, start, end or both",
+            |_| whole("`close_ends` must be none, start, end or both".to_string()),
+        )?;
+        ThinEnds::parse(&s).map(ThinEndsParam).ok_or_else(|| D::Error::custom("must be one of none, start, end or both"))
+    }
+}
+
+impl JsonSchema for ThinEndsParam {
+    fn schema_name() -> Cow<'static, str> {
+        "ThinEnds".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        enum_schema(
+            &["none", "start", "end", "both"],
+            "Which ends of a thin wall are closed: none (the default), start (the end at the sketch, with two sides the second side's end, with symmetric the low end), end (the other end) or both. Matching ignores case and surrounding spaces.",
+        )
+    }
+}
+
 /// Which sketch profiles a feature uses. Accepted exactly when `features::profiles` accepts
 /// it or `features::mixed_picks` reads it as a mixed list; kept as the raw value for the handler.
 #[derive(Clone, Debug, PartialEq)]
@@ -1845,7 +1873,7 @@ impl JsonSchema for SketchRef {
 
 /// A sweep's `orientation`, as `features::sweep_orientation` reads it, with its messages.
 /// `null` is the default, as the handler reads it.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SweepOrientationParam(pub solidcraft_doc::SweepOrientation);
 
 impl<'de> Deserialize<'de> for SweepOrientationParam {
@@ -1860,12 +1888,25 @@ impl JsonSchema for SweepOrientationParam {
     }
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         let direction = generator.subschema_for::<Direction3>();
+        let point = generator.subschema_for::<Point3>();
+        let angle = generator.subschema_for::<AngleExpr>();
+        let on = json!({
+            "type": "object",
+            "properties": {
+                "faces": {"type": "array", "items": point, "minItems": 1, "maxItems": 1000},
+                "body": {"type": "string", "minLength": 1},
+                "angle": {"anyOf": [angle, {"type": "null"}]}
+            },
+            "required": ["faces", "body"]
+        });
         json_schema!({
-            "description": "How the profile turns as it follows the path: perpendicular (the default), square to the path and turning with it; parallel, as drawn, moving without turning (the path must keep crossing the profile's plane); or a direction, [x, y, z], {\"x\", \"y\", \"z\"} or {\"direction\": [x, y, z]}, not zero: square to the path, its turn about the path fixed so that the direction's projection onto the profile stays where it was at the start. Matching ignores case.",
+            "description": "How the profile turns as it follows the path: perpendicular (the default), square to the path and turning with it; parallel, as drawn, moving without turning (the path must keep crossing the profile's plane); a direction, [x, y, z], {\"x\", \"y\", \"z\"} or {\"direction\": [x, y, z]}, not zero: square to the path, its turn about the path fixed so that the direction's projection onto the profile stays where it was at the start; or the faces the path lies on, {\"faces\": [points on them], \"body\": name, \"angle\"}: square to the path, the profile keeping the angle to the faces' normal it has at the start, turned by `angle` there (default 0, right hand about the path). The path must lie on the faces within 0.01 mm. Matching ignores case.",
             "anyOf": [
                 {"type": "string", "enum": ["perpendicular", "parallel"]},
                 direction,
-                {"type": "object", "properties": {"direction": direction}, "required": ["direction"]}
+                {"type": "object", "properties": {"direction": direction}, "required": ["direction"]},
+                on,
+                {"type": "object", "properties": {"faces": on}, "required": ["faces"]}
             ]
         })
     }
@@ -2617,6 +2658,9 @@ pub struct ConstructionCommon {
 /// [`ConstructionCommon`] for a construction plane, whose name may not name an origin plane.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema)]
 pub struct PlaneCommon {
+    /// Optional local origin, axis alignment, offsets and rotations on the support.
+    #[serde(default)]
+    pub attachment: Option<super::construct::AttachmentParams>,
     #[serde(default)]
     pub name: Option<PlaneName>,
     /// The bodies taking part, which every feature records; each an existing body or `*`. A
