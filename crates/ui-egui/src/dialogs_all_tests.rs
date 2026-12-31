@@ -524,6 +524,43 @@ fn extrude_recall_keeps_a_from_object_offset_visible_without_reusing_its_pick() 
     }
 }
 
+/// Editing a saved feature shows that feature's own options, not the ones last applied.
+#[test]
+fn editing_a_feature_does_not_take_remembered_options() {
+    let cases = [
+        ("solid.shell", json!({"faces": [[20, 15, 20]], "thickness": 2}), json!({"direction": "outside", "tangent_chain": false})),
+        ("solid.hole", json!({"position": [10, 10, 20], "diameter": 8, "depth": 8}), json!({"all_points": true, "flip": true})),
+        ("solid.pattern.rectangular", json!({"bodies": ["Body1"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 60}), json!({"join": true})),
+        ("solid.pattern.circular", json!({"bodies": ["Body1"], "axis": "Z", "count": 3}), json!({"join": true})),
+        ("solid.revolve", json!({"sketch": "Sketch1", "axis": "X", "angle": "90 deg"}), json!({"angle2": "30 deg", "direction": "symmetric"})),
+        ("solid.coil", json!({"diameter": 20, "section_size": 1, "pitch": 8, "revolutions": 2}), json!({"section": "square", "clockwise": true})),
+    ];
+    let mut wrong = Vec::new();
+    for (command, params, last) in cases {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        if command == "solid.revolve" {
+            h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+            h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 40], "p1": [10, 50]})).unwrap();
+            h.app.run("sketch.finish", json!({})).unwrap();
+        }
+        h.app.run(command, params).unwrap();
+        let feature = h.app.session.doc.features.last().unwrap().id;
+        let saved = for_feature(&h.app, feature, None).unwrap();
+
+        h.app.preferences.remember_dialog_values = true;
+        let mut applied = Dialog::for_command(&h.app, command).unwrap();
+        applied.extra.extend(last.as_object().unwrap().clone());
+        remember(&mut h.app, &applied);
+        let edit = for_feature(&h.app, feature, None).unwrap();
+
+        if edit.extra != saved.extra || format!("{:?}", edit.kind) != format!("{:?}", saved.kind) {
+            wrong.push(format!("{command}: {:?} instead of {:?}", edit.extra, saved.extra));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// The next component mirror starts with the Copy As and Keep Mirrored of the one applied before.
 #[test]
 fn component_mirror_dialog_remembers_its_options() {
@@ -5871,6 +5908,60 @@ fn a_round_face_picked_as_an_axis_where_two_faces_touch_is_the_clicked_face() {
     assert_eq!(axis["name"], json!(name), "the axis names the clicked face: {axis}");
 }
 
+/// #35622: a 90 x 68 x 6 plate with its long side drawn as two lines that meet at x = 10, 3.8e-8 mm off straight, and
+/// a Rib and a Coil along that side's bottom edge, picked at x = 40. Once the right corner moves up by 3, each is
+/// where it is in a plate drawn so from the start: along the sloped piece, not along the straight one.
+#[test]
+fn a_rib_and_a_coil_along_an_edge_of_a_merged_side_stay_on_the_piece_picked() {
+    let made = |corner: f64, command: &str| {
+        let mut h = Harness::new();
+        let joint = -44.000000038;
+        let outline = json!([[45, corner], [10, joint], [-45, -44], [-45, 24], [10, 24], [45, 24]]);
+        h.app.run("sketch.create", json!({"plane":"XY","name":"S"})).unwrap();
+        h.app.run("sketch.line", json!({"points":outline,"closed":true})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[10,joint],[10,24]]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("solid.extrude", json!({"sketch":"S","profiles":"all","distance":6,"operation":"new","body_name":"Plate"})).unwrap();
+        let across = json!({"origin":[30,0,0],"x_dir":[0,1,0],"y_dir":[0,0,1]});
+        let sketch = h.app.run("sketch.create", json!({"plane":across,"name":"R"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.line", json!({"points":[[50,0],[60,0]],"ids":["r1"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let point = Vec3::new(40.0, -44.0 + (corner + 44.0) * 30.0 / 35.0, 0.0);
+        let state = crate::open_meshing::session_world(&h.app.session);
+        let (index, _) = state.body("Plate").unwrap().body.nearest_edge(point, 1e-3).unwrap().unwrap();
+        let mut d = Dialog::for_command(&h.app, command).unwrap();
+        if let Kind::Rib { direction, depth, new_body, .. } = &mut d.kind {
+            (*direction, *depth, *new_body) = (2, "5 mm".into(), true);
+            d.inputs[0].items = vec![Sel::SketchCurve { id: "r1".into(), sketch: Some(sketch) }];
+            // The form adds this row once the direction is an axis or edge.
+            d.inputs.push(SelInput::new("Direction", AXES | EDGES, false));
+        }
+        d.inputs[1].items = vec![Sel::Edge { body: "Plate".into(), index, point }];
+        let (command, mut params) = apply_commands(&h.app, &d).unwrap().remove(0);
+        if command == "solid.coil" {
+            for (key, value) in [("diameter", 40), ("section_size", 2), ("pitch", 8), ("revolutions", 2)] {
+                params[key] = json!(value);
+            }
+        }
+        params["body_name"] = json!("New");
+        h.app.run(&command, params).unwrap();
+        h
+    };
+    let bounds = |h: &Harness| {
+        let bounds = h.app.session.model.state().body("New").unwrap().body.exact_bounds().unwrap();
+        (bounds.min, bounds.max)
+    };
+    let apart = |a: (Vec3, Vec3), b: (Vec3, Vec3)| (a.0 - b.0).len().max((a.1 - b.1).len());
+    for command in ["solid.rib", "solid.coil"] {
+        let mut h = made(-44.0, command);
+        let before = bounds(&h);
+        h.app.run("sketch.move_point", json!({"sketch":"S","point":"l1.start","to":[45,-41]})).unwrap();
+        let (now, want) = (bounds(&h), bounds(&made(-41.0, command)));
+        assert!(apart(now, want) < 1e-3, "{command}: {now:?} against {want:?}");
+        assert!(apart(now, before) > 0.1, "{command}: it follows the piece that turned");
+    }
+}
+
 #[test]
 fn coil_from_a_profile_hides_the_primitive_section() {
     let mut h = fixture();
@@ -6713,13 +6804,23 @@ fn every_selection_field_label_is_translated() {
 fn fields_of_one_purpose_take_the_same_picks() {
     use crate::selection::Purpose;
     /// The fields that differ, as `command: label`. This list only gets shorter: build a new field
-    /// with its purpose's constructor (`SelInput::axis`, `SelInput::point`) instead of adding it
-    /// here. Living Hinge's Anchor takes fewer kinds until its command keeps the point picked.
-    const EXCEPTIONS: [&str; 2] = ["construct.plane.axis_point: Axis", "solid.living_hinge: Anchor"];
+    /// with its purpose's constructor (`SelInput::axis`, `SelInput::point`, `SelInput::frame`)
+    /// instead of adding it here. Living Hinge's Anchor takes fewer kinds until its command keeps
+    /// the point picked. Align's sides take no component for bodies, which follow a frame on their
+    /// own component only, and no sketch point for components.
+    const EXCEPTIONS: [&str; 6] = [
+        "construct.plane.axis_point: Axis",
+        "occurrence.align, frames: From",
+        "occurrence.align, frames: To",
+        "solid.align, frames: From",
+        "solid.align, frames: To",
+        "solid.living_hinge: Anchor",
+    ];
     let kinds = |purpose| match purpose {
         Purpose::Other => None,
         Purpose::Axis | Purpose::Direction => Some(selection::AXIS_PICKS),
         Purpose::Point => Some(selection::POINT_PICKS),
+        Purpose::Frame => Some(selection::FRAME_PICKS),
     };
     let h = fixture();
     let mut fields: Vec<(String, SelInput)> = Vec::new();
@@ -6757,9 +6858,22 @@ fn fields_of_one_purpose_take_the_same_picks() {
         "the fields for one point of the model"
     );
 
+    for command in ["solid.align", "occurrence.align"] {
+        let mut align = Dialog::for_command(&h.app, command).unwrap();
+        crate::dialogs_align::frames::configure(&mut align, true);
+        fields.extend(align.inputs.into_iter().map(|input| (format!("{command}, frames: {}", input.label), input)));
+    }
+    let mut frames: Vec<&str> = fields.iter().filter(|(_, input)| input.is_frame()).map(|(field, _)| field.as_str()).collect();
+    frames.sort_unstable();
+    assert_eq!(
+        frames,
+        ["occurrence.align, frames: From", "occurrence.align, frames: To", "solid.align, frames: From", "solid.align, frames: To"],
+        "the fields for a position and a direction"
+    );
+
     let differs = |input: &SelInput| match kinds(input.purpose) {
         Some(accept) => input.accept != accept,
-        None => input.label == "Axis" || [Purpose::Axis, Purpose::Point].into_iter().any(|p| kinds(p) == Some(input.accept)),
+        None => input.label == "Axis" || [Purpose::Axis, Purpose::Point, Purpose::Frame].into_iter().any(|p| kinds(p) == Some(input.accept)),
     };
     let found: std::collections::BTreeSet<&str> = fields.iter().filter(|(_, input)| differs(input)).map(|(field, _)| field.as_str()).collect();
     assert_eq!(found.into_iter().collect::<Vec<_>>(), EXCEPTIONS, "fields that differ from their purpose, or are built without its constructor");
