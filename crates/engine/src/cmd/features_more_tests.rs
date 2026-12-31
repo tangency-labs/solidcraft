@@ -2840,7 +2840,7 @@ fn a_rib_ending_on_a_slanted_wall_fills_out_to_it() {
     assert!(in_body(&s, "Body1", [80.01, 0.99, 18.0]) && in_body(&s, "Body1", [80.01, -0.99, 18.0]));
 }
 
-/// A part with the outline `outline` in the sketch plane of the ribs below (x along X, y up), 30 wide.
+/// A part with the outline `outline` in the sketch plane of the ribs below (x along X, y up), 15 wide.
 fn outlined_part(outline: &[[f64; 2]]) -> Session {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XZ", "flip": "x", "name": "Outline"}));
@@ -3011,6 +3011,113 @@ fn a_long_rib_fills_the_corner_at_a_slanted_walls_foot() {
     let outline = [[-20.0, 0.0], [170.0, 0.0], [170.0, 68.0], [150.0, 68.0], [150.0, 8.0], [0.0, 8.0], [0.0, 108.0], [-20.0, 108.0]];
     let added = slanted_rib_adds(&outline, [[0.0, 108.0], [150.0, 68.0]], &json!({}));
     assert!((added - 24_000.0).abs() < 0.01, "{added}");
+}
+
+/// A floor 8 high from a wall at x = 0 to a lower one that turns across the thickness of the ribs
+/// below: its face is at x = 40 + `turn` * y.
+fn floor_to_a_turned_wall(turn: f64) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 120, "width": 15, "height": 8, "corner": [-30, -7.5, 0], "body_name": "Part"}));
+    run(&mut s, "solid.box", json!({"length": 30, "width": 15, "height": 62, "corner": [-30, -7.5, 8], "operation": "join"}));
+    let (near, far) = (40.0 - 7.5 * turn, 40.0 + 7.5 * turn);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 8, "name": "Turned"}));
+    run(&mut s, "sketch.line", json!({"points": [[near, -7.5], [70, -7.5], [70, 7.5], [far, 7.5]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Turned", "distance": 32, "operation": "join"}));
+    s
+}
+
+/// The part of [`outlined_part`], 15 wide, all to the side of its sketch that `side` puts a rib's
+/// thickness on: the sketch lies in the part's flat side. With `back` a plate stands there, over all
+/// of it, and the rib stands against the plate.
+fn part_beside_its_sketch(outline: &[[f64; 2]], side: &str, back: bool) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "flip": "x", "name": "Outline"}));
+    run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    let to = thickness_along_y(&s, side);
+    // An extrude to one side goes along the sketch's normal, as side 1 does.
+    let distance = if side == "side1" { 15 } else { -15 };
+    run(&mut s, "solid.extrude", json!({"sketch": "Outline", "distance": distance, "operation": "new"}));
+    if back {
+        let corner = [-40.0, if to > 0.0 { -6.0 } else { 0.0 }, -5.0];
+        run(&mut s, "solid.box", json!({"length": 140, "width": 6, "height": 110, "corner": corner, "operation": "join"}));
+    }
+    s
+}
+
+/// The way along Y the thickness of a rib in the last sketch of `s` goes: side 1 is along the
+/// sketch's normal.
+fn thickness_along_y(s: &Session, side: &str) -> f64 {
+    let along = s.model.state().sketches.last().unwrap().plane.normal().y;
+    if side == "side1" { along } else { -along }
+}
+
+/// What a rib 2 thick, all to `side` of its line `line`, adds to the part of `s` with `options`.
+fn one_sided_rib_adds(s: &mut Session, side: &str, line: [[f64; 2]; 2], options: &Value) -> f64 {
+    let before = volume(s);
+    run(s, "sketch.create", json!({"plane": "XZ", "flip": "x", "name": "Rib"}));
+    run(s, "sketch.line", json!({"points": line, "ids": ["top"]}));
+    run(s, "sketch.finish", json!({}));
+    let mut rib = json!({"sketch": "Rib", "curves": ["top"], "thickness": 2, "thickness_side": side});
+    for (key, value) in options.as_object().unwrap() {
+        rib[key.as_str()] = value.clone();
+    }
+    run(s, "solid.rib", rib);
+    {
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1, "{side}, {line:?} {options}");
+        assert!(state.bodies[0].body.validity().is_empty(), "{side}, {line:?} {options}");
+    }
+    volume(s) - before
+}
+
+/// With its thickness to one side (#31936) a rib fills out to the wall it stands at, not to where the
+/// wall is on the other side of the line. The low wall turns across the thickness: it is 40 off at the
+/// sketch, and nearer or further at the rib's other face. The section `w` wide is 52 w - 0.425 w², and
+/// the volume its integral over the 2 mm, which Simpson's rule gives exactly.
+#[test]
+fn a_one_sided_rib_fills_out_to_a_slanted_wall() {
+    let section = |w: f64| 52.0 * w - 0.425 * w * w;
+    let mut wrong = Vec::new();
+    for side in ["side1", "side2"] {
+        for (before, after, extend) in [(3.0, 4.0, false), (0.0, 0.0, false), (-5.0, -10.0, true)] {
+            let line = line_past([0.0, 60.0], [40.0, 26.0], before, after);
+            for turn in [0.1, 0.4] {
+                let mut s = floor_to_a_turned_wall(turn);
+                let added = one_sided_rib_adds(&mut s, side, line, &json!({"extend": extend}));
+                let out = turn * thickness_along_y(&s, side);
+                let want = (section(40.0) + 4.0 * section(40.0 + out) + section(40.0 + 2.0 * out)) / 3.0;
+                // Where the line goes into a wall that turns much, a few hundredths of a mm³ stay open.
+                if (added - want).abs() >= 0.05 {
+                    wrong.push(format!("turned {turn}, {side}, {line:?}, extend {extend}: {added} against {want}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} of 12:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// Drawn in the part's flat side, or in the face of a plate the rib stands against, it is the rib of
+/// [`a_rib_fills_out_to_a_slanted_wall_wherever_its_line_ends`], and with an end in the open the one of
+/// [`a_rib_with_no_slanted_wall_beside_its_end_is_as_it_was`]: the plate is no wall that end touches.
+#[test]
+fn a_one_sided_rib_drawn_in_a_face_of_the_part_is_the_same_rib() {
+    let outline = floor_between_walls(0.0, 0.0, &[[40.0, 8.0]]);
+    let open = 2.0 * (35.0 * (52.0 + 22.25) / 2.0 - 22.25 * 22.25 * 0.85 / 2.0);
+    let mut wrong = Vec::new();
+    let lines = [(3.0, 4.0, false, 2800.0), (0.0, 0.0, false, 2800.0), (-5.0, -6.0, true, 2800.0), (0.0, -5.0, false, open)];
+    for (side, back) in [("side1", false), ("side2", false), ("side1", true), ("side2", true)] {
+        for (before, after, extend, want) in lines {
+            let line = line_past([0.0, 60.0], [40.0, 26.0], before, after);
+            let mut s = part_beside_its_sketch(&outline, side, back);
+            let added = one_sided_rib_adds(&mut s, side, line, &json!({"extend": extend}));
+            if (added - want).abs() >= 0.01 {
+                wrong.push(format!("{side}, back {back}, {line:?}, extend {extend}: {added} against {want}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} of 16:\n{}", wrong.len(), wrong.join("\n"));
 }
 
 /// Between two round bosses, the part of the first test: the same rib as with the line drawn from edge

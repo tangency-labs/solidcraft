@@ -1666,11 +1666,18 @@ fn rib_tool(
         }
         Ok(if wedge { out } else { Vec::new() })
     };
-    // Whether an end's edge touches the body. A curve often ends exactly on the wall's top edge,
-    // where a ray can slip past, so ask a hair down the edge.
+    // Whether an end's edge touches the body: midway across the thickness, or where the curve is
+    // drawn, at one of the rib's faces with the thickness to one side (#31936). Asked a hair in from
+    // there, for the sketch may lie in a face the rib stands against. A curve often ends exactly on
+    // the wall's top edge, where a ray can slip past, so ask a hair down the edge.
     let touches = |tip: Vec2, n: Vec2, dir: Vec2| -> Result<bool> {
         let beside = tip + n * nudge.max(tol);
-        Ok(inside(beside, t_mid)? || entry(beside - dir * nudge, dir, nudge + 0.25 * overlap, t_mid)?.is_some())
+        for off in [t_mid, 0.02 * t_mid] {
+            if inside(beside, off)? || entry(beside - dir * nudge, dir, nudge + 0.25 * overlap, off)?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     };
     // The same for an end of a wall on one side of the curves. Only where the end touches the
     // body; none when the end edge is in the open.
@@ -1683,6 +1690,11 @@ fn rib_tool(
         let mut last: Option<(f64, Vec2)> = None;
         for i in 0..=PARTS {
             let s = h * i as f64 / PARTS as f64;
+            // An edge kept near the curve in the wall it went into is short: no two points on it
+            // nearer than a hair, or the next would lie before the first.
+            if 0 < i && i < PARTS && s < 2.0 * nudge {
+                continue;
+            }
             if let Some(run) = run {
                 let p = tip + n * s;
                 if i == 0 || runs_on(p, dir, h, run)? {
@@ -1691,7 +1703,7 @@ fn rib_tool(
                     continue;
                 }
             }
-            let s = if i == 0 { nudge.max(tol) } else { s };
+            let s = if i == 0 { nudge.max(tol).min(0.5 * h) } else { s };
             // A point already in the body across the whole thickness adds none, nor does one with no
             // body within the edge's own length twice.
             let p = if i == PARTS {
