@@ -9514,6 +9514,38 @@ fn a_new_kept_piece_takes_nothing_from_what_the_cut_leaves_of_its_body() {
     assert_eq!(made, want.map(|(x, material)| (x, material.to_string())));
 }
 
+/// #45569: a kept piece can be called as a piece the cut leaves of another body would be, which the cut names
+/// first. The edit makes such a piece, from other profiles or from more of the same one: the kept piece keeps
+/// its name all the same, with its material and the step that moves it.
+#[test]
+fn a_kept_piece_keeps_the_name_a_cut_would_give_what_it_leaves_of_another_body() {
+    let at = |points: &[[i64; 2]]| json!({"profiles": points.iter().map(|p| json!({"point": p})).collect::<Vec<_>>()});
+    for (profiles, low, volume) in [(at(&[[10, 10], [50, 10]]), [0, 0, 120], 4000), (at(&[[10, 10], [10, -10], [10, 30]]), [0, -10, 120], 8000)] {
+        let mut s = Session::default();
+        for (name, z, length) in [("Plate", 0, 120), ("Lid", 20, 40)] {
+            let slab = json!({"corner": [-10, -10, z], "length": length, "width": 40, "height": 10, "operation": "new", "body_name": name});
+            run(&mut s, "solid.box", slab);
+        }
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Feet"}));
+        // A square inside both, what makes it a slot across them, and a slot across the plate alone.
+        for (low, high) in [([0, 0], [20, 20]), ([0, -20], [20, 0]), ([0, 20], [20, 40]), ([40, -20], [60, 40])] {
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": low, "p1": high}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        let more = json!({"operation": "cut", "targets": ["Plate", "Lid"], "distance": 30, "keep_removed": true, "body_name": "Plug", "name": "C"});
+        run(&mut s, "solid.extrude", foot_params(&[0], more));
+        let of_the_lid = s.model.state().bodies.last().unwrap().name.clone();
+        run(&mut s, "body.rename", json!({"body": of_the_lid, "name": "Plate (1)"}));
+        run(&mut s, "material.assign", json!({"bodies": ["Plate (1)"], "material": "Brass"}));
+        run(&mut s, "solid.move", json!({"bodies": ["Plate (1)"], "translate": [0, 0, 100]}));
+        edit_plugs(&mut s, &[], profiles.clone());
+        assert!(made_of(&s).contains(&("Plate (1)".to_string(), 0, "Brass".to_string())), "{profiles}: {:?}", made_of(&s));
+        let brass: Vec<_> = placed(&s).into_iter().filter(|(.., material)| material == "Brass").collect();
+        assert_eq!(brass, [(low, volume, "Brass".to_string())], "{profiles}");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{profiles}: {:?}", s.model.results);
+    }
+}
+
 /// #45569: where two kept pieces become one, and where the edit gives a name itself, the reply names the
 /// pieces whose material stays with the name.
 #[test]

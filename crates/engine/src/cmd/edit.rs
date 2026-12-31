@@ -6769,7 +6769,8 @@ fn kept_names_by_material(
     if names_given {
         return if in_place { NamesByProfile::Stay } else { NamesByProfile::Unknown(names().collect()) };
     }
-    if in_place && was.len() == now.len() {
+    // (one that lost its name to a piece the cut leaves of a target gets it back below)
+    if in_place && was.iter().map(|piece| &piece.name).eq(now.iter().map(|piece| &piece.name)) {
         return NamesByProfile::Stay;
     }
     // The pieces of one body are numbered from 1: `Plug`, `Plug (1)`.
@@ -6789,6 +6790,26 @@ fn kept_names_by_material(
     let past = old.kept_names.iter().skip(was.len()).filter(|n| !n.trim().is_empty()).cloned();
     let gone = names().enumerate().filter(|(at, _)| !places.contains(&Some(*at))).map(|(_, name)| name).chain(past).collect();
     NamesByProfile::Move { names: kept, requests: Feature::requests(&asked), gone }
+}
+
+/// The names for the pieces cut `id` leaves of its targets, past the first of each, as `trial` built them
+/// and in that order: the ones they have there, but none of `kept`, the names its kept pieces are to have.
+/// The cut names what it leaves of one target before what it keeps of the next, which would find its name gone.
+fn names_left_beside(trial: &Session, id: u64, kept: &[String]) -> Vec<String> {
+    let state = trial.model.state();
+    let (left, others): (Vec<_>, Vec<_>) = state.bodies.iter().filter(|b| b.feature != id || !b.kept_removed).partition(|b| b.feature == id);
+    let mut taken: std::collections::BTreeSet<String> = left.iter().chain(&others).map(|b| b.name.clone()).chain(kept.iter().cloned()).collect();
+    taken.extend(trial.doc.reserved_body_names.iter().cloned());
+    taken.extend(trial.doc.recorded_body_names().into_iter().map(str::to_string));
+    let name = |piece: &solidcraft_doc::ModelBody| {
+        if !kept.contains(&piece.name) {
+            return piece.name.clone();
+        }
+        let free = solidcraft_doc::copy_name(piece.split_from.as_deref().unwrap_or(&piece.name), |n| taken.contains(n));
+        taken.insert(free.clone());
+        free
+    };
+    left.into_iter().map(name).collect()
 }
 
 /// Build `s` with the history marker just past feature `id`, and that feature on.
@@ -8385,6 +8406,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         let now = kept_pieces(&trial, id);
         kept_by_material = kept_names_by_material(s, &trial, &model_before, &old, now, names_given);
         let shown = !old.suppressed && marker.is_none_or(|marker| trial.doc.marker.is_some_and(|past| marker >= past));
+        let left = if let NamesByProfile::Move { names, .. } = &kept_by_material { names_left_beside(&trial, id, names) } else { Vec::new() };
         let doc = trial.doc_mut();
         doc.marker = marker;
         if let Some(slot) = doc.feature_mut(id) {
@@ -8392,6 +8414,9 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             if let NamesByProfile::Move { names, requests, .. } = &kept_by_material {
                 slot.kept_names.clone_from(names);
                 slot.requested_kept_names.clone_from(requests);
+                // Names past these are of pieces an earlier edit took away.
+                let past = slot.body_names.split_off(left.len().min(slot.body_names.len()));
+                slot.body_names = left.into_iter().chain(past).collect();
             }
         }
         if let NamesByProfile::Move { gone, .. } = &kept_by_material {
