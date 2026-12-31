@@ -15,6 +15,40 @@ fn convert_error(s: &Session) -> String {
     s.model.results.iter().find(|r| r.name == "ConvertMesh1").and_then(|r| r.error.clone()).unwrap_or_default()
 }
 
+/// #36372: `convert-mesh-reconstruct-bulged-shaft-0.72.0.sc`, saved by SolidCraft 0.72.0: the mesh of a
+/// straight shaft with a rounded top edge, 64 steps round and 17.271 high (the one of
+/// `reconstruct_leaves_a_shaft_running_into_a_round_without_two_cones`, its corners written to 4 decimals),
+/// made a solid by Reconstruct within 0.05 mm. 0.72.0 read the shaft as part of a torus and saved a body of
+/// 3 faces and 19,796.748 mm3, which bulges 0.65 mm where the mesh is straight.
+///
+/// The shaft is read as it is now (#39745). The design still opens with the body it was saved
+/// with, and the note says it came out differently. What is rebuilt is the straight shaft, its round and
+/// two flat ends, of the 19,262.58 mm3 worked out in that test.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn a_shaft_0_72_0_reconstructed_with_a_bulge_opens_as_saved_and_is_rebuilt_straight() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/convert-mesh-reconstruct-bulged-shaft-0.72.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let body = |s: &mut Session| {
+        let m = run(s, "inspect.measure", json!({}));
+        assert!(m["body_count"] == 1 && m["bodies"][0]["name"] == "Mesh", "{m}");
+        let b = &m["bodies"][0];
+        (b["faces"].as_u64().unwrap(), b["volume_mm3"].as_f64().unwrap(), b["measured_by"] == "mesh")
+    };
+    let saved = |(faces, volume, by_mesh): (u64, f64, bool)| faces == 3 && !by_mesh && rel(volume, 19_796.748_090) < 1e-6;
+    let shown = body(&mut s);
+    assert!(saved(shown), "shown as saved: {shown:?}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Mesh came out differently"), "{said}");
+    if said.contains("Undo shows the rebuilt one") {
+        run(&mut s, "edit.undo", json!({}));
+    }
+    assert_eq!(convert_error(&s), "");
+    let (faces, volume, by_mesh) = body(&mut s);
+    assert!(faces == 4 && !by_mesh && (volume - 19_262.58).abs() < 0.5, "rebuilt: {faces} faces, {volume} mm3");
+}
+
 /// #27351: `convert-mesh-crossing-cavity-0.69.0.sc`, saved by SolidCraft 0.69.0, holds the issue's mesh
 /// in its first triangle order (order 0), inserted and made a solid by Convert Mesh with Repair. The
 /// mesh is an L-shaped block, 10 x 10 x 10 mm less a notch of 6 x 6 mm, and a box from (1, 1, 4) to

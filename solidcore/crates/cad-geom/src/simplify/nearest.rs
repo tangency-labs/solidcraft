@@ -1,6 +1,7 @@
 //! How far a point lies from a triangle mesh: a box hierarchy over the triangles and the closest
 //! point of a triangle. A display level's error says how coarse it is drawn. [`MeshDistance`]
-//! serves previews and native mesh bodies whose triangles are their geometry.
+//! serves previews and native mesh bodies, whose triangles are their geometry: what such a body
+//! itself measures goes by it ([`crate::mesh_shape`]).
 //!
 //! [`closest_on_triangle`] is plain maths on three points, and any application may call it.
 
@@ -87,16 +88,25 @@ pub(super) struct Bvh {
     order: Vec<u32>,
 }
 
+/// How many items [`Bvh::new_while`] looks at before it says so.
+const ASK: usize = 4096;
+
 impl Bvh {
     /// The hierarchy over `boxes` (empty boxes are left out).
     pub(super) fn new(boxes: &[Aabb3]) -> Bvh {
+        Bvh::new_while(boxes, &mut |_| true).unwrap_or_default()
+    }
+
+    /// [`Bvh::new`], telling `go_on` how many items it looks at next, at most [`ASK`] at a time;
+    /// `None` once that says no. What it does not say is the halving of a span, one pass over it.
+    fn new_while(boxes: &[Aabb3], go_on: &mut impl FnMut(usize) -> bool) -> Option<Bvh> {
         let mut order: Vec<u32> = (0..boxes.len().min(u32::MAX as usize))
             .filter(|&i| boxes.get(i).is_some_and(|b| !b.is_empty() && finite(b)))
             // Proven: i < u32::MAX, the range being cut there.
             .map(|i| i as u32)
             .collect();
         if order.is_empty() {
-            return Bvh::default();
+            return Some(Bvh::default());
         }
         let item = |i: u32| boxes.get(i as usize).copied().unwrap_or(Aabb3::EMPTY);
         let centre = |i: u32| item(i).center();
@@ -113,9 +123,14 @@ impl Bvh {
             };
             let mut bounds = Aabb3::EMPTY;
             let mut centres = Aabb3::EMPTY;
-            for &i in span.iter() {
-                bounds = bounds.union(&item(i));
-                centres.add(centre(i));
+            for part in span.chunks(ASK) {
+                if !go_on(part.len()) {
+                    return None;
+                }
+                for &i in part {
+                    bounds = bounds.union(&item(i));
+                    centres.add(centre(i));
+                }
             }
             let size = centres.size();
             // The coordinate along the longest side.
@@ -166,7 +181,43 @@ impl Bvh {
             todo.push((left, start, start + mid));
             todo.push((left + 1, start + mid, end));
         }
-        Bvh { nodes, order }
+        Some(Bvh { nodes, order })
+    }
+
+    /// The item nearest `p`, and how far it is: `far` says that of an item, never less than its box's gap. The nearer
+    /// box is searched first, so a point near the surface looks at few items.
+    fn nearest(&self, p: Vec3, far: impl Fn(u32) -> f64) -> Option<(f64, u32)> {
+        let gap = |n: usize| {
+            self.nodes
+                .get(n)
+                .map_or(f64::INFINITY, |node| node.bounds.gap(p))
+        };
+        let mut best = (f64::INFINITY, None);
+        let mut stack = vec![(gap(0), 0usize)];
+        while let Some((near, n)) = stack.pop() {
+            if near >= best.0 {
+                continue;
+            }
+            let Some(node) = self.nodes.get(n) else {
+                continue;
+            };
+            let first = node.first as usize;
+            if node.count > 0 {
+                let items = self.order.get(first..first + node.count as usize);
+                for &i in items.unwrap_or(&[]) {
+                    let distance = far(i);
+                    if distance < best.0 {
+                        best = (distance, Some(i));
+                    }
+                }
+            } else {
+                let (left, right) = ((gap(first), first), (gap(first + 1), first + 1));
+                let left_first = left.0 <= right.0;
+                stack.push(if left_first { right } else { left });
+                stack.push(if left_first { left } else { right });
+            }
+        }
+        best.1.map(|i| (best.0, i))
     }
 
     /// Calls `item` with every item in a leaf whose box, and every box above it, `enter` accepts.
@@ -195,7 +246,8 @@ impl Bvh {
     }
 }
 
-/// How far points lie from a triangle mesh, for previews or bodies defined by their own facets.
+/// How far points lie from a triangle mesh, for previews or bodies defined by their own facets
+/// ([`crate::mesh_shape`]): never a decision about an exact body.
 #[derive(Clone, Debug, Default)]
 pub struct MeshDistance {
     positions: Vec<Vec3>,
@@ -206,39 +258,55 @@ pub struct MeshDistance {
 impl MeshDistance {
     /// Over the triangles of `mesh`.
     pub fn new(mesh: &cad_mesh::Mesh) -> MeshDistance {
-        let boxes: Vec<Aabb3> = mesh
-            .triangles
-            .iter()
-            .map(|t| {
-                let mut b = Aabb3::EMPTY;
+        MeshDistance::of_while(mesh, |_| true, |_| true).unwrap_or_default()
+    }
+
+    /// Over the triangles of `mesh` whose index `keep` accepts. `go_on` is told how many steps come next, a few
+    /// thousand at most; `None` once it says no.
+    pub fn of_while(
+        mesh: &cad_mesh::Mesh,
+        keep: impl Fn(usize) -> bool,
+        mut go_on: impl FnMut(usize) -> bool,
+    ) -> Option<MeshDistance> {
+        let mut boxes: Vec<Aabb3> = Vec::new();
+        for (i, t) in mesh.triangles.iter().enumerate() {
+            if !go_on(1) {
+                return None;
+            }
+            let mut b = Aabb3::EMPTY;
+            if keep(i) {
                 t.iter()
                     .filter_map(|&i| mesh.positions.get(i as usize))
                     .for_each(|p| b.add(*p));
-                b
-            })
-            .collect();
-        MeshDistance {
+            }
+            boxes.push(b);
+        }
+        Some(MeshDistance {
             positions: mesh.positions.clone(),
             triangles: mesh.triangles.clone(),
-            bvh: Bvh::new(&boxes),
-        }
+            bvh: Bvh::new_while(&boxes, &mut go_on)?,
+        })
     }
 
     /// How far `p` lies from the mesh; infinite for a mesh with no triangle.
     pub fn measure(&self, p: Vec3) -> f64 {
+        self.nearest(p)
+            .map_or(f64::INFINITY, |(distance, _)| distance)
+    }
+
+    /// How far `p` lies from the mesh, and the index in the mesh of the triangle it is nearest; `None` for a mesh with
+    /// no triangle.
+    pub fn nearest(&self, p: Vec3) -> Option<(f64, u32)> {
         let at = |i: u32| self.positions.get(i as usize).copied();
-        let best = std::cell::Cell::new(f64::INFINITY);
-        self.bvh.visit(
-            |b| b.gap(p) < best.get(),
-            |t| {
-                if let Some(&[a, b, c]) = self.triangles.get(t as usize)
-                    && let (Some(a), Some(b), Some(c)) = (at(a), at(b), at(c))
-                {
-                    best.set(best.get().min(closest_on_triangle(p, a, b, c).dist(p)));
-                }
-            },
-        );
-        best.get()
+        self.bvh.nearest(p, |t| {
+            if let Some(&[a, b, c]) = self.triangles.get(t as usize)
+                && let (Some(a), Some(b), Some(c)) = (at(a), at(b), at(c))
+            {
+                closest_on_triangle(p, a, b, c).dist(p)
+            } else {
+                f64::INFINITY
+            }
+        })
     }
 }
 

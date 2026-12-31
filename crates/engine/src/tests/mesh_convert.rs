@@ -1143,6 +1143,194 @@ fn reconstruct_rebuilds_a_meshed_cone_on_a_cone() {
     assert!(s.model.state().bodies[0].body.is_mesh());
 }
 
+/// (#36372) Reconstruct says so when its solid has another shape than the mesh. No primitive fits a loft from a circle to
+/// a square as a whole, and a face its walls are taken for bulges 1.39 mm off the mesh by a corner of the top, some seventy
+/// times the 0.02 mm asked for. The solid is built, as no limit tells it from a right one of a coarse mesh, and its warning
+/// gives the distance, the place and the Standard method, which converts the mesh without one. (Once the fitter holds this
+/// loft, it belongs with the meshes that convert.)
+#[test]
+fn reconstruct_says_how_far_a_loft_is_off_its_mesh() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Floor"}));
+    run(&mut s, "sketch.circle.center", json!({"center":[0,0],"radius":15}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Top","offset":25}));
+    run(&mut s, "sketch.rectangle.center", json!({"center":[0,0],"corner":[9,9]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.loft", json!({"sections":[{"sketch":"Floor"},{"sketch":"Top"}],"body_name":"Loft"}));
+    let path = std::env::temp_dir().join(format!("solidcraft-mesh-reconstruct-loft-{}.stl", std::process::id()));
+    run(&mut s, "file.export_stl", json!({"path":path,"chord":0.2}));
+    run(&mut s, "doc.open", json!({"path":path}));
+    std::fs::remove_file(&path).unwrap();
+    let name = s.model.state().bodies[0].name.clone();
+    run(&mut s, "mesh.convert", json!({"body":name,"tolerance":"0.02 mm","method":"reconstruct"}));
+    assert_no_errors(&s);
+    assert!(!s.model.state().bodies[0].body.is_mesh());
+    let said = s.model.results.last().unwrap().warning.clone().unwrap_or_default();
+    let far: f64 = said.split(" mm off the mesh").next().and_then(|t| t.rsplit(' ').next()).and_then(|d| d.parse().ok()).expect(&said);
+    assert!((1.3..1.5).contains(&far) && said.contains("past the 0.02 mm tolerance") && said.contains("use the Standard method"), "{said}");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.state().bodies[0].body.is_mesh());
+    run(&mut s, "mesh.convert", json!({"body":name,"tolerance":"0.02 mm"}));
+    assert!(!s.model.state().bodies[0].body.is_mesh());
+    let said = s.model.results.last().unwrap().warning.clone().unwrap_or_default();
+    assert!(!said.contains("off the mesh"), "{said}");
+}
+
+/// (#36372) The shape check lets a part through that is the mesh's: a plate with a low collar, a boss with a thin wall, a
+/// cone and three bores, turned 40° about (1, 2, 2) away from the origin, from a coarse STL
+/// (chord 0.8 mm) and from a finer one. Every face comes back on its cylinder, cone or plane, with the volume worked
+/// out by hand, and a hole across the boss takes off what it takes off the part itself.
+#[test]
+fn reconstruct_keeps_a_tilted_part_of_many_rounds() {
+    // The turn that places the part, for the hole made after it.
+    let (cos, sin) = (40_f64.to_radians().det_cos(), 40_f64.to_radians().det_sin());
+    let turned = |v: [f64; 3]| {
+        let k = [1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0];
+        let along = k[0] * v[0] + k[1] * v[1] + k[2] * v[2];
+        let across = [k[1] * v[2] - k[2] * v[1], k[2] * v[0] - k[0] * v[2], k[0] * v[1] - k[1] * v[0]];
+        [0, 1, 2].map(|i| v[i] * cos + across[i] * sin + k[i] * along * (1.0 - cos))
+    };
+    let part = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 10, "body_name": "Part"}));
+        for (x, y, z, diameter, height, operation) in [
+            (18, 20, 10, 24, 1, "join"),
+            (18, 20, 11, 16, 12, "join"),
+            (18, 20, -1, 14, 25, "cut"),
+            (45, 10, -1, 7, 12, "cut"),
+            (45, 30, -1, 7, 12, "cut"),
+        ] {
+            run(&mut s, "solid.cylinder", json!({"base": [x, y, z], "diameter": diameter, "height": height, "operation": operation}));
+        }
+        run(&mut s, "solid.cone", json!({"base": [45, 20, 10], "axis": [0, 0, 1], "radius": 6, "top_radius": 3, "height": 5, "operation": "join"}));
+        run(&mut s, "solid.move", json!({"bodies": ["Part"], "translate": [140, -60, 35], "axis": [1, 2, 2], "angle": "40 deg"}));
+        s
+    };
+    let drill = |s: &mut Session, body: &str| {
+        let ([x, y, z], axis) = (turned([18.0, 20.0, 16.0]), turned([1.0, 0.0, 0.0]));
+        let hole = json!({"base": [x + 140.0, y - 60.0, z + 35.0], "axis": axis, "diameter": 6, "height": 30, "operation": "cut", "bodies": [body]});
+        run(s, "solid.cylinder", hole);
+        volume(s)
+    };
+    // The plate, the collar, the boss and the cone, less the bore through the boss and the two holes.
+    let exact = 24_000.0 + PI * (144.0 + 64.0 * 12.0 + 5.0 / 3.0 * (36.0 + 18.0 + 9.0) - 49.0 * 23.0 - 2.0 * 12.25 * 10.0);
+    let drilled = drill(&mut part(), "Part");
+    assert!(drilled < exact - 50.0, "{drilled} of {exact}");
+    for chord in [0.8, 0.15] {
+        let mut s = part();
+        let path = std::env::temp_dir().join(format!("solidcraft-mesh-many-rounds-{}-{chord}.stl", std::process::id()));
+        run(&mut s, "file.export_stl", json!({"path": path, "chord": chord}));
+        run(&mut s, "doc.open", json!({"path": path}));
+        std::fs::remove_file(&path).unwrap();
+        let name = s.model.state().bodies[0].name.clone();
+        run(&mut s, "mesh.convert", json!({"body": name, "tolerance": "0.02 mm", "method": "reconstruct"}));
+        assert_no_errors(&s);
+        {
+            let state = s.model.state();
+            let solid = &state.bodies[0].body;
+            assert!(!solid.is_mesh() && solid.validity().is_empty(), "chord {chord}");
+            let faces = solidcraft_kernel::measure(solid).unwrap().merged.face_types;
+            assert_eq!(["cylinder", "cone", "plane"].map(|kind| faces.get(kind).copied()), [Some(5), Some(1), Some(9)], "chord {chord}: {faces:?}");
+        }
+        let got = volume(&mut s);
+        assert!((got - exact).abs() < 1e-6 * exact, "chord {chord}: {got} against {exact}");
+        let later = drill(&mut s, &name);
+        assert!((later - drilled).abs() < 1e-6 * exact, "chord {chord}: {later} drilled, the part itself {drilled}");
+    }
+}
+
+/// (#36372) A right solid of a coarse mesh is kept. SolidCraft's own STL has uneven facets on a round, with corners
+/// inside the wall and other steps on each rim, so a facet's own bends say too little of how far the round stands off it:
+/// these three parts of @bherbruck's were refused, 0.306, 0.069 and 0.081 mm off, each by its mesh's own chord.
+#[test]
+fn reconstruct_keeps_the_rounds_of_a_coarse_mesh_saved_here() {
+    let cone = |a: f64, b: f64, h: f64| PI * h / 3.0 * (a * a + a * b + b * b);
+    // the rounded top is a stack of discs of radius r - f + sqrt(f² - z²), z from 0 to f
+    let (r, f) = (16.423 / 2.0, 1.279);
+    let core: f64 = r - f;
+    let rounded = PI * (r * r * (20.0 - f) + core * core * f + core * PI * f * f / 2.0 + 2.0 / 3.0 * f * f * f);
+    let parts = [
+        ("solid.cone", json!({"radius": 8.001, "top_radius": 4.42, "height": 12.466}), 0.4, "0.01 mm", cone(8.001, 4.42, 12.466)),
+        ("solid.cone", json!({"radius": 10.183, "top_radius": 6.946, "height": 26.77}), 0.1, "0.01 mm", cone(10.183, 6.946, 26.77)),
+        ("solid.cylinder", json!({"diameter": 16.423, "height": 20}), 0.1, "0.02 mm", rounded),
+    ];
+    for (i, (command, size, chord, tolerance, exact)) in parts.into_iter().enumerate() {
+        let mut s = Session::default();
+        run(&mut s, command, size);
+        if command == "solid.cylinder" {
+            run(&mut s, "solid.fillet", json!({"edges": [[r, 0, 20]], "radius": f}));
+        }
+        let path = std::env::temp_dir().join(format!("solidcraft-mesh-coarse-round-{}-{i}.stl", std::process::id()));
+        run(&mut s, "file.export_stl", json!({"path": path, "chord": chord}));
+        run(&mut s, "doc.open", json!({"path": path}));
+        std::fs::remove_file(&path).unwrap();
+        let name = s.model.state().bodies[0].name.clone();
+        run(&mut s, "mesh.convert", json!({"body": name, "tolerance": tolerance, "method": "reconstruct"}));
+        assert_no_errors(&s);
+        assert!(!s.model.state().bodies[0].body.is_mesh(), "part {i}");
+        let got = volume(&mut s);
+        assert!((got - exact).abs() < 1e-7 * exact, "part {i}: {got} against {exact}");
+    }
+}
+
+/// (#36372) A right solid is never refused for a coarse mesh: a cone of radius `r` and height `h` with a bore of radius `b`
+/// along its axis, whose walls the mesh draws with a few sides. By hand it is the cone less the bore up to
+/// where the cone is as narrow, `h (1 - b / r)`, and less the tip above.
+#[test]
+fn reconstruct_keeps_a_cone_with_a_coarse_bore() {
+    let (r, h, b) = (8.2367, 20.8126, 1.6473);
+    let mut s = Session::default();
+    run(&mut s, "solid.cone", json!({"radius": r, "top_radius": 0, "height": h, "body_name": "Cone"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, -1], "radius": b, "height": h + 2.0, "operation": "cut"}));
+    let exact = PI * (r * r * h / 3.0 - b * b * h * (1.0 - b / r) - b * b * h * b / r / 3.0);
+    let got = volume(&mut s);
+    assert!((got - exact).abs() < 1e-7 * exact, "the part itself: {got} against {exact}");
+    let path = std::env::temp_dir().join(format!("solidcraft-mesh-coarse-bore-{}.stl", std::process::id()));
+    run(&mut s, "file.export_stl", json!({"path": path, "chord": 0.4}));
+    run(&mut s, "doc.open", json!({"path": path}));
+    std::fs::remove_file(&path).unwrap();
+    let name = s.model.state().bodies[0].name.clone();
+    run(&mut s, "mesh.convert", json!({"body": name, "tolerance": "0.05 mm", "method": "reconstruct"}));
+    assert_no_errors(&s);
+    assert!(!s.model.state().bodies[0].body.is_mesh());
+    let got = volume(&mut s);
+    println!("coarse bore: {got} against {exact}, {:?}", s.model.results.last().unwrap().warning);
+    assert!((got - exact).abs() < 1e-3 * exact, "{got} against {exact}");
+}
+
+/// (#36372) Rings and rounded boxes come back from their own STL, coarse and fine. @bherbruck found these five refused,
+/// each about its mesh's chord off (0.893, 0.360, 0.195, 0.042 and 0.122 mm), while the solid was right. A ring
+/// of radii `R` and `r` has the volume `2 π² R r²`; a box whose four upright edges are rounded by `r` lacks
+/// `(4 - π) r²` of its floor.
+#[test]
+fn reconstruct_keeps_rings_and_rounded_boxes_saved_here() {
+    let ring = 2.0 * PI * PI * 20.0 * 36.0;
+    let rounded = 20.0 * (40.0 * 30.0 - (4.0 - PI) * 25.0);
+    let cases = [(true, 1.0, "0.05 mm"), (true, 0.4, "0.01 mm"), (true, 0.2, "0.01 mm"), (true, 0.05, "0.01 mm"), (false, 0.2, "0.01 mm")];
+    for (is_ring, chord, tolerance) in cases {
+        let mut s = Session::default();
+        let exact = if is_ring {
+            run(&mut s, "solid.torus", json!({"major": 20, "minor": 6}));
+            ring
+        } else {
+            run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 20}));
+            run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 10], [40, 0, 10], [0, 30, 10], [40, 30, 10]], "radius": 5}));
+            rounded
+        };
+        let path = std::env::temp_dir().join(format!("solidcraft-mesh-ring-{}-{is_ring}-{chord}.stl", std::process::id()));
+        run(&mut s, "file.export_stl", json!({"path": path, "chord": chord}));
+        run(&mut s, "doc.open", json!({"path": path}));
+        std::fs::remove_file(&path).unwrap();
+        let name = s.model.state().bodies[0].name.clone();
+        run(&mut s, "mesh.convert", json!({"body": name, "tolerance": tolerance, "method": "reconstruct"}));
+        assert_no_errors(&s);
+        assert!(!s.model.state().bodies[0].body.is_mesh(), "ring {is_ring}, chord {chord}");
+        let got = volume(&mut s);
+        assert!((got - exact).abs() < 1e-6 * exact, "ring {is_ring}, chord {chord}: {got} against {exact}");
+    }
+}
+
 /// #38298: two balls joined, or one cut out of the other, come back from their STL as the part, whichever way the
 /// balls lie from each other. About x each ball came back as the small cap on the other side of its rim, the part the
 /// balls share, 421.95 mm³ of 3159.47.
@@ -3780,14 +3968,19 @@ fn reconstruct_keeps_a_shafts_straight_foot_under_a_ball() {
     // 65679.51) and 3970.50 mm³ (was 3999.38). Checked here in the orientation that passes the
     // kernel's seam check on `main` (the upright triangulation currently trips SMLib's pre-existing
     // Test #36 missing-seam check tracked in #40638; `solidcraft-feature-mesh-fit` tests both
-    // orientations directly).
+    // orientations directly). The other way up is right too, or the conversion says that it is off the mesh (#36372).
     for (name, r_foot, h_foot, r_ball, z_c, top_deg, want) in
         [("comment_1", 30.0, 9.58, 30.38, 4.79, 45.0, 65_219.15), ("comment_2", 12.0, 3.81, 12.15, 1.905, 40.0, 3_970.50)]
     {
         let (rings, exact) = foot_rings(r_foot, h_foot, r_ball, z_c, top_deg, 9);
         assert!((exact - want).abs() < 0.02, "{name} closed-form {exact} vs {want}");
-        let [_, (got, faces, also_round)] = converted_part(&rings, 96, Some("0.05 mm"), false);
-        assert!(!also_round, "{name}: unexpected also_round");
+        let [(upright, _, told), (got, faces, notes)] = converted_and_told(&rings, 96, Some("0.05 mm"), false);
+        println!("{name} upright: {upright} vs exact {exact}, {told:?}");
+        assert!(
+            (upright - exact).abs() < 0.1 || told.iter().any(|n| n.contains("mm off the mesh near")),
+            "{name}: {upright} vs exact {exact}, {told:?}"
+        );
+        assert!(notes.is_empty(), "{name}: {notes:?}");
         assert_eq!(
             (faces.get("cylinder"), faces.get("sphere"), faces.get("plane"), faces.values().sum::<usize>()),
             (Some(&1), Some(&1), Some(&2), 4),
