@@ -4,9 +4,9 @@ use serde_json::Value;
 use solidcraft_derive::json;
 
 use super::{
-    Export3mfParams, ExportMeshParams, ExportMjcfParams, ExportParams, ExportSdfParams, ExportStepParams, ExportStlParams, ExportUrdfParams,
-    FileExportResult, NewerFileReport, OpenElsewhere, OpenParams, OpenResult, OpenedDesign, RecoverParams, RecoverResult, RecoveryDiscardParams,
-    RecoveryDiscardResult, RecoveryListParams, RecoveryListResult, UsdPurpose,
+    Export3mfParams, ExportMeshParams, ExportMjcfParams, ExportParams, ExportResult, ExportSdfParams, ExportStepParams, ExportStlParams,
+    ExportUrdfParams, FileExportResult, NewerFileReport, OpenElsewhere, OpenParams, OpenResult, OpenedDesign, RecoverParams, RecoverResult,
+    RecoveryDiscardParams, RecoveryDiscardResult, RecoveryListParams, RecoveryListResult, UsdPurpose,
 };
 use crate::Session;
 use crate::recovery::Autosaver;
@@ -20,6 +20,8 @@ fn schemas_and_the_key_check_agree() {
         &[
             "ap242_edition",
             "bodies",
+            "check_uncertainty",
+            "dry_run",
             "face_names",
             "instance_suffix",
             "named_selections",
@@ -75,6 +77,7 @@ fn schemas_and_the_key_check_agree() {
             "effort",
             "exact_brep",
             "expand_linked",
+            "face_ids",
             "flat_faces",
             "floating_base",
             "follower_margin",
@@ -102,6 +105,7 @@ fn schemas_and_the_key_check_agree() {
             "pose",
             "purpose",
             "quality",
+            "read_back",
             "render_setup",
             "self_collision",
             "simple_collisions",
@@ -124,6 +128,7 @@ fn schemas_and_the_key_check_agree() {
             "component_bodies",
             "components",
             "copper",
+            "design_units",
             "folder",
             "format",
             "geometry",
@@ -152,6 +157,7 @@ fn schemas_and_the_key_check_agree() {
             "tab",
             "thickness",
             "units",
+            "unlocked",
             "up",
             "verify",
         ],
@@ -161,12 +167,22 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<RecoveryDiscardParams>(), &["all", "dir", "id"]);
 }
 
-/// The schema lists the AP242 editions the type reads: a number each, and nothing else.
+/// The input and reply schemas list the same AP242 editions as the command.
 #[test]
 fn the_step_edition_schema_lists_what_the_type_reads() {
-    let schema = input_schema_for::<ExportStepParams>();
-    assert_eq!(schema.as_value()["$defs"]["StepEditionParam"]["enum"], json!([1, 3, 4]));
-    for (edition, reads) in [(json!(1), true), (json!(3), true), (json!(4), true), (json!(null), true), (json!(2), false), (json!("3"), false)] {
+    for schema in [input_schema_for::<ExportStepParams>(), output_schema_for::<ExportResult>()] {
+        assert_eq!(schema.as_value()["$defs"]["StepEditionParam"]["enum"], json!([1, 2, 3, 4]));
+    }
+    for (edition, reads) in [
+        (json!(1), true),
+        (json!(2), true),
+        (json!(3), true),
+        (json!(4), true),
+        (json!(null), true),
+        (json!(0), false),
+        (json!(5), false),
+        (json!("3"), false),
+    ] {
         let read = serde_json::from_value::<ExportStepParams>(json!({"path": "a.step", "ap242_edition": edition}));
         assert_eq!(read.is_ok(), reads, "{edition}");
     }
@@ -233,7 +249,10 @@ fn replies_match_the_output_schema() {
     assert_eq!(read_only["read_only"], true, "{read_only}");
     opened(&read_only);
     // STEP, with its options, and meshes.
-    run(&mut s, "file.export_step", json!({"path": at("part.step")}));
+    let exported = run(&mut s, "file.export_step", json!({"path": at("part.step"), "ap242_edition": 2}));
+    assert_eq!(exported["ap242_edition"], 2);
+    assert!(exported.get("param_warnings").is_none(), "{exported}");
+    matches(output_schema_for::<ExportResult>(), "file.export_step", &exported);
     for options in [json!({}), json!({"up": "y", "names": "Product"}), json!({"up": "Z", "names": null})] {
         let mut p = json!({"path": at("part.step")});
         if let Some(o) = p.as_object_mut() {
@@ -724,6 +743,32 @@ fn export_replies_match_the_output_schema() {
         });
         assert!(conforms(schema, schema, &reply_with_threads), "{reply_with_threads} doesn't match {schema}");
         assert!(schema.to_string().contains("\"modelled_threads\""), "the export reply declares modelled_threads: {schema}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `file.export_step` answers with the file it wrote, and with `dry_run` without one: each reply is
+/// one the output schema describes, and a dry run's own, without a path, goes through in strict.
+#[test]
+fn step_export_replies_match_the_output_schema_with_and_without_a_file() {
+    let dir = folder("step-replies");
+    let schema = output_schema_for::<super::StepExportResult>();
+    let schema = schema.as_value();
+    let written = json!({"path": dir.join("a.step").to_string_lossy(), "pmi": true, "visible_only": true, "ap242_edition": 4});
+    for level in [ParamCheck::Warn, ParamCheck::Strict] {
+        let mut s = two_cubes();
+        s.param_check = level;
+        run(&mut s, "note.add", json!({"text": "Deburr", "anchor": [0, 0, 0]}));
+        for p in [written.clone(), json!({"dry_run": true, "pmi": true, "visible_only": true, "ap242_edition": 4})] {
+            let reply = run(&mut s, "file.export_step", p.clone());
+            assert!(reply.get("param_warnings").is_none(), "{p}: {reply}");
+            assert!(conforms(schema, schema, &reply), "{p}: {reply} doesn't match {schema}");
+            assert_eq!((reply["dry_run"].as_bool(), reply["ap242_edition"].as_u64()), (p.get("dry_run").map(|_| true), Some(4)), "{reply}");
+            assert_eq!(reply["pmi"]["not_written"].as_array().map(Vec::len), Some(1), "{reply}");
+        }
+    }
+    for key in ["dry_run", "not_written", "bytes"] {
+        assert!(schema.to_string().contains(&format!("\"{key}\"")), "the reply declares {key}: {schema}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

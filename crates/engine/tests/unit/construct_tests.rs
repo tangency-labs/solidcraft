@@ -47,6 +47,373 @@ fn plane(s: &Session, name: &str) -> Plane {
 }
 
 #[test]
+fn shared_attachment_follows_its_points_and_drives_a_sketch_after_reopen() {
+    let mut s = crate::session();
+    s.param_check = crate::schema::ParamCheck::Strict;
+    run(&mut s, "parameters.add", json!({"name":"gap","expression":"2 mm"}));
+    run(&mut s, "construct.point.vertex", json!({"point":{"point":[4,5,80]},"name":"Pin"}));
+    run(&mut s, "construct.point.vertex", json!({"point":{"point":[4,8,-2]},"name":"Aim"}));
+    run(
+        &mut s,
+        "construct.plane.offset",
+        json!({
+            "name":"Bracket","base":"XY","offset":10,
+            "attachment":{"origin":{"construct_point":"Pin"},"toward":{"construct_point":"Aim"},"offset":["gap",1,3]}
+        }),
+    );
+    let bracket = &s.doc.find_feature("Bracket").unwrap().kind;
+    for name in ["Pin", "Aim"] {
+        assert!(bracket.names_feature(s.doc.find_feature(name).unwrap().id, name));
+    }
+    let id = run(&mut s, "sketch.create", json!({"plane":"Bracket"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.finish", json!({}));
+    let check = |s: &Session, origin: Vec3, x: Vec3| {
+        let pl = plane(s, "Bracket");
+        assert!(near(pl.origin, origin) && near(pl.x, x) && near(pl.normal(), Vec3::Z), "{pl:?}");
+        assert_eq!(s.model.state().sketch(id).unwrap().plane, pl);
+    };
+    check(&s, Vec3::new(3., 7., 13.), Vec3::Y);
+    run(&mut s, "timeline.rename", json!({"feature":"Aim","name":"Target"}));
+    run(&mut s, "timeline.edit", json!({"feature":"Target","set":{"def.point":{"type":"point","p":[8,5,6]}}}));
+    check(&s, Vec3::new(6., 6., 13.), Vec3::X);
+    run(&mut s, "edit.undo", json!({}));
+    check(&s, Vec3::new(3., 7., 13.), Vec3::Y);
+    run(&mut s, "edit.redo", json!({}));
+    let mut cold = crate::session_new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+    cold.refresh();
+    check(&cold, Vec3::new(6., 6., 13.), Vec3::X);
+    run(&mut cold, "parameters.change", json!({"name":"gap","expression":"4 mm"}));
+    check(&cold, Vec3::new(8., 6., 13.), Vec3::X);
+    run(&mut cold, "timeline.edit", json!({"feature":"Pin","set":{"def.point":{"type":"point","p":[2,5,9]}}}));
+    check(&cold, Vec3::new(6., 6., 13.), Vec3::X);
+    run(
+        &mut cold,
+        "timeline.redefine",
+        json!({
+            "feature":"Bracket","command":"construct.plane.offset","params":{"base":"XY","offset":12}
+        }),
+    );
+    check(&cold, Vec3::new(6., 6., 15.), Vec3::X);
+}
+
+#[test]
+fn shared_attachment_rotates_a_pad_about_its_first_hole() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length":60,"width":44,"height":4,"body_name":"Plate"}));
+    run(&mut s, "construct.point.vertex", json!({"point":{"point":[14,12,4]},"name":"Pin"}));
+    run(&mut s, "construct.point.vertex", json!({"point":{"point":[44,12,4]},"name":"Aim"}));
+    run(
+        &mut s,
+        "sketch.create",
+        json!({
+            "name":"Pad","plane":{"face":[30,22,4]},"project_edges":false,
+            "attachment":{"origin":{"construct_point":"Pin"},"toward":{"construct_point":"Aim"}}
+        }),
+    );
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[-4,-4],"p1":[34,4]}));
+    for x in [0, 30] {
+        run(&mut s, "sketch.circle.center", json!({"center":[x,0],"radius":2.5}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"Pad","distance":7,"profiles":[0],"operation":"new","body_name":"Rib"}));
+    let check = |s: &mut Session, min: Vec3, max: Vec3| {
+        let measured = run(s, "inspect.measure", json!({}));
+        let body = measured["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "Rib").unwrap();
+        let bounds = |key: &str| serde_json::from_value::<Vec3>(body["bbox"][key].clone()).unwrap();
+        assert!(near(bounds("min"), min) && near(bounds("max"), max), "{body}");
+    };
+    check(&mut s, Vec3::new(10., 8., 4.), Vec3::new(48., 16., 11.));
+    // Move the second hole by turning the 30 mm centre line to (24, 18). The four
+    // corners of the pad turn about the first hole by the same angle.
+    run(&mut s, "timeline.edit", json!({"feature":"Aim","set":{"def.point":{"type":"point","p":[38,30,4]}}}));
+    check(&mut s, Vec3::new(8.4, 6.4, 4.), Vec3::new(43.6, 35.6, 11.));
+}
+
+#[test]
+fn shared_attachment_on_face_redefines_preserves_and_clears_the_local_frame() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name":"height","expression":"20 mm"}));
+    run(&mut s, "solid.box", json!({"length":40,"width":30,"height":"height","body_name":"Box"}));
+    let created = run(
+        &mut s,
+        "sketch.create",
+        json!({
+            "plane":{"face":[20,15,20]},"project_edges":false,
+            "attachment":{"origin":{"vertex":[40,30,0]},"along":{"axis":"X"},"axis":"y"}
+        }),
+    );
+    let id = created["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.finish", json!({}));
+    let frame = |s: &Session| s.model.state().sketch(id).unwrap().plane;
+    assert!(near(frame(&s).origin, Vec3::new(40., 30., 20.)));
+    assert!(near(frame(&s).y, Vec3::X) && near(frame(&s).x, -Vec3::Y));
+    run(&mut s, "parameters.change", json!({"name":"height","expression":"25 mm"}));
+    assert!(near(frame(&s).origin, Vec3::new(40., 30., 25.)), "{:?}", frame(&s));
+    run(&mut s, "sketch.redefine", json!({"sketch":id,"plane":"XY","offset":3}));
+    assert!(near(frame(&s).origin, Vec3::new(40., 30., 3.)) && near(frame(&s).y, Vec3::X));
+    run(&mut s, "sketch.redefine", json!({"sketch":id,"plane":"XY","attachment":{"origin":{"point":[5,7,9]},"rotation":[0,0,90]}}));
+    assert!(near(frame(&s).origin, Vec3::new(5., 7., 0.)) && near(frame(&s).x, Vec3::Y));
+    run(&mut s, "sketch.redefine", json!({"sketch":id,"plane":"XY","attachment":null}));
+    assert!(near(frame(&s).origin, Vec3::ZERO) && near(frame(&s).x, Vec3::X));
+}
+
+#[test]
+fn shared_attachment_edits_keep_the_support_offset_and_flip() {
+    let mut s = crate::session();
+    let id = run(&mut s, "sketch.create", json!({"plane":"XY","offset":4,"flip":"x"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.finish", json!({}));
+    let frame = |s: &Session| s.model.state().sketch(id).unwrap().plane;
+    let support = frame(&s);
+    assert!(near(support.normal(), -Vec3::Z));
+    run(&mut s, "sketch.redefine", json!({"sketch":id,"attachment":{"offset":[3,0,0],"rotation":[0,0,90]}}));
+    assert!(near(frame(&s).origin, support.origin + support.x * 3.) && near(frame(&s).x, support.y));
+    let before = s.doc.to_json();
+    for change in [json!({"offset":2}), json!({"frame":"world"}), json!({"flip":false})] {
+        let mut params = json!({"sketch":id,"attachment":null});
+        params.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+        assert!(s.execute("sketch.redefine", &params).is_err());
+        assert_eq!(s.doc.to_json(), before);
+    }
+    run(&mut s, "sketch.redefine", json!({"sketch":id,"attachment":null}));
+    assert!(near(frame(&s).origin, support.origin) && near(frame(&s).x, support.x) && near(frame(&s).y, support.y));
+}
+
+#[test]
+fn shared_attachment_redefine_keeps_the_facing_of_the_rotated_sketch() {
+    let mut s = crate::session();
+    let id = run(&mut s, "sketch.create", json!({"plane":"XY","attachment":{"rotation":[180,0,0]}}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.finish", json!({}));
+    let before = s.model.state().sketch(id).unwrap().plane;
+    assert!(near(before.normal(), -Vec3::Z));
+    let out = run(&mut s, "sketch.redefine", json!({"sketch":id,"plane":"XY"}));
+    let after = s.model.state().sketch(id).unwrap().plane;
+    assert!(out["flip"].is_null() && near(after.x, before.x) && near(after.y, before.y), "{out} {after:?}");
+    run(&mut s, "sketch.redefine", json!({"sketch":id,"plane":"XY","attachment":null}));
+    assert!(near(s.model.state().sketch(id).unwrap().plane.normal(), Vec3::Z));
+}
+
+/// A plane made from only an axis starts from the world XY of when it was made. About world X that
+/// is (0, -sin, cos) of the angle, in a part turned 90 degrees about X as well: started from the
+/// part's own XY, 60 degrees would face (0, -cos, -sin) instead.
+#[test]
+fn shared_attachment_redefine_keeps_the_start_of_a_plane_from_only_an_axis() {
+    let mut s = crate::session();
+    run(&mut s, "component.create", json!({"name":"Part","grounded":false}));
+    run(&mut s, "occurrence.move", json!({"occurrence":"Part:1","axis":[1,0,0],"angle":"90 deg","translate":[0,0,0]}));
+    run(&mut s, "construct.axis.two_points", json!({"a":{"point":[0,0,0]},"b":{"point":[20,0,0]},"name":"Hinge"}));
+    let params = json!({"axis":"Hinge","angle":"30 deg","name":"Mount","attachment":{"offset":[1,2,3]}});
+    let id = run(&mut s, "construct.plane.at_angle", params)["feature"].clone();
+    let (sin, cos) = (0.5, 0.75_f64.sqrt());
+    let made = plane(&s, "Mount");
+    assert!(near(made.normal(), Vec3::new(0., -sin, cos)), "{made:?}");
+    for (angle, normal) in [("60 deg", Vec3::new(0., -cos, sin)), ("30 deg", Vec3::new(0., -sin, cos))] {
+        let params = json!({"axis":"Hinge","angle":angle});
+        run(&mut s, "timeline.redefine", json!({"feature":id,"command":"construct.plane.at_angle","params":params}));
+        assert!(near(plane(&s, "Mount").normal(), normal), "{angle}: {:?}", plane(&s, "Mount"));
+    }
+    assert!(near(plane(&s, "Mount").origin, made.origin), "the attachment stays: {:?}, not {made:?}", plane(&s, "Mount"));
+}
+
+#[test]
+fn shared_attachment_translates_before_intrinsic_rotations_and_rebuilds() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name":"turn","expression":"90 deg"}));
+    let id = run(
+        &mut s,
+        "sketch.create",
+        json!({
+            "plane":"XY","attachment":{"offset":[1,2,3],"rotation":[90,"turn",0]}
+        }),
+    )["sketch"]
+        .as_u64()
+        .unwrap();
+    run(&mut s, "sketch.finish", json!({}));
+    let pl = s.model.state().sketch(id).unwrap().plane;
+    assert!(near(pl.origin, Vec3::new(1., 2., 3.)) && near(pl.x, Vec3::Y) && near(pl.normal(), Vec3::X), "{pl:?}");
+    run(&mut s, "parameters.change", json!({"name":"turn","expression":"0 deg"}));
+    let pl = s.model.state().sketch(id).unwrap().plane;
+    assert!(near(pl.normal(), -Vec3::Y) && near(pl.x, Vec3::X), "{pl:?}");
+}
+
+#[test]
+fn shared_attachment_maps_world_picks_once_in_a_moved_component() {
+    let mut s = crate::session();
+    run(&mut s, "component.create", json!({"name":"Part","grounded":false}));
+    run(&mut s, "occurrence.move", json!({"occurrence":"Part:1","translate":[50,0,0]}));
+    let attachment = json!({"origin":{"point":[52,3,7]},"toward":{"point":[52,4,0]}});
+    let id = run(&mut s, "sketch.create", json!({"plane":"XY","attachment":attachment}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.finish", json!({}));
+    let local = s.model.state().sketch(id).unwrap().plane;
+    assert!(near(local.origin, Vec3::new(2., 3., 0.)) && near(local.x, Vec3::Y), "{local:?}");
+    run(
+        &mut s,
+        "construct.plane.three_points",
+        json!({
+            "a":{"point":[50,0,0]},"b":{"point":[55,0,0]},"c":{"point":[50,5,0]},"name":"Mount","attachment":attachment
+        }),
+    );
+    run(&mut s, "occurrence.move", json!({"occurrence":"Part:1","translate":[0,20,0]}));
+    let world = plane(&s, "Mount");
+    assert!(near(world.origin, Vec3::new(52., 23., 0.)) && near(world.x, Vec3::Y), "{world:?}");
+}
+
+#[test]
+fn shared_attachment_from_another_component_follows_that_placement() {
+    let mut s = crate::session();
+    run(&mut s, "component.create", json!({"name":"Part","grounded":false}));
+    run(&mut s, "construct.point.vertex", json!({"point":{"point":[4,3,7]},"name":"Pin"}));
+    run(&mut s, "occurrence.move", json!({"occurrence":"Part:1","translate":[50,0,0]}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    let attachment = json!({"origin":{"construct_point":"Pin"}});
+    let id = run(&mut s, "sketch.create", json!({"plane":"XY","attachment":attachment}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.project", json!({"refs":[{"point":"Pin"}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "construct.plane.offset", json!({"name":"Mount","base":"XY","offset":0,"attachment":attachment}));
+    let check = |s: &Session, y| {
+        let expected = Vec3::new(54., y, 0.);
+        let state = s.model.state();
+        let resolved = state.sketch(id).unwrap();
+        assert!(near(resolved.plane.origin, expected));
+        let sk = &resolved.sketch;
+        let link = &sk.links[0];
+        let pin = sk.points.get(sk.link_points(&link.id)[0]).unwrap().pos;
+        assert!(!link.lost && pin.x.abs() < 1e-9 && pin.y.abs() < 1e-9, "{pin:?}");
+        assert!(near(plane(s, "Mount").origin, expected));
+    };
+    check(&s, 3.);
+    run(&mut s, "occurrence.move", json!({"occurrence":"Part:1","translate":[0,20,0]}));
+    check(&s, 23.);
+}
+
+#[test]
+fn shared_attachment_keeps_its_world_position_when_moved_to_its_part() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name":"shift","expression":"1 mm"}));
+    run(&mut s, "component.create", json!({"name":"Part","grounded":false}));
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Base"}));
+    run(&mut s, "occurrence.move", json!({"occurrence":"Part:1","translate":[50,0,0]}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    let id = run(
+        &mut s,
+        "sketch.create",
+        json!({
+            "plane":{"face":[55,5,10]},"project_edges":false,
+            "attachment":{"origin":{"point":[52,3,7]},"toward":{"point":[52,4,0]},"offset":["shift",0,0],"rotation":[0,0,90]}
+        }),
+    )["sketch"]
+        .as_u64()
+        .unwrap();
+    run(&mut s, "sketch.finish", json!({}));
+    let before = s.world_state().unwrap().sketch(id).unwrap().plane;
+    let out = run(&mut s, "component.move_sketches.to_parts", json!({}));
+    assert_eq!(out["moved"], 1, "{out}");
+    let after = s.world_state().unwrap().sketch(id).unwrap().plane;
+    assert!(near(before.origin, after.origin) && near(before.x, after.x), "{before:?} {after:?}");
+    run(&mut s, "parameters.change", json!({"name":"shift","expression":"2 mm"}));
+    let local = s.model.state().sketch(id).unwrap().plane;
+    assert!(near(local.origin, Vec3::new(2., 5., 10.)) && near(local.x, -Vec3::X), "{local:?}");
+}
+
+#[test]
+fn shared_attachment_pasted_with_an_offset_moves_once_with_its_copied_points() {
+    let mut s = crate::session();
+    let feature = |s: &Session| s.doc.features.last().unwrap().id;
+    run(&mut s, "solid.box", json!({"length":40,"width":30,"height":20,"body_name":"Box"}));
+    let block = feature(&s);
+    run(&mut s, "construct.plane.offset", json!({"name":"Mount","base":"XY","offset":50}));
+    let mut sketch = |attachment: Value| {
+        let id = run(&mut s, "sketch.create", json!({"plane":"Mount","attachment":attachment}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.finish", json!({}));
+        id
+    };
+    // One sketch starts at a corner of the box, the other one only points toward it.
+    let corner = sketch(json!({"origin":{"vertex":[40,30,20]},"toward":{"vertex":[40,0,20]}}));
+    let aimed = sketch(json!({"toward":{"vertex":[40,30,20]}}));
+    let mut paste = |features: Value| {
+        run(&mut s, "timeline.copy", json!({"features":features}));
+        let pasted = run(&mut s, "timeline.paste", json!({"translate":[100,10,5]}));
+        pasted["pasted"].as_array().unwrap().iter().map(|f| f["id"].as_u64().unwrap()).collect::<Vec<_>>()
+    };
+    // Mount stays behind each time. With the box, both copies move by the offset and no further.
+    let with_box = paste(json!([block, corner, aimed]));
+    // Without it, the copy keeps the original's corner as its origin, on a support 5 mm higher.
+    let alone = paste(json!([corner]));
+    let expected = [
+        (corner, Vec3::new(40., 30., 50.), -Vec3::Y),
+        (aimed, Vec3::new(0., 0., 50.), Vec3::new(0.8, 0.6, 0.)),
+        (with_box[1], Vec3::new(140., 40., 55.), -Vec3::Y),
+        (with_box[2], Vec3::new(100., 10., 55.), Vec3::new(0.8, 0.6, 0.)),
+        (alone[0], Vec3::new(40., 30., 55.), -Vec3::Y),
+    ];
+    let mut reopened = crate::session_new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+    reopened.refresh();
+    for s in [&s, &reopened] {
+        for (id, origin, x) in expected {
+            let pl = s.model.state().sketch(id).unwrap().plane;
+            assert!(near(pl.origin, origin) && near(pl.x, x) && near(pl.normal(), Vec3::Z), "sketch {id}: {pl:?}");
+        }
+    }
+}
+
+/// A sketch right on an origin plane moves with the paste too: its support becomes a plane of its own.
+#[test]
+fn shared_attachment_on_an_origin_plane_moves_with_the_paste() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length":40,"width":30,"height":20,"body_name":"Box"}));
+    let block = s.doc.features.last().unwrap().id;
+    let aimed = run(&mut s, "sketch.create", json!({"plane":"XY","attachment":{"toward":{"vertex":[40,30,20]}}}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "timeline.copy", json!({"features":[block, aimed]}));
+    let pasted = run(&mut s, "timeline.paste", json!({"translate":[100,10,5]}));
+    let copy = pasted["pasted"][1]["id"].as_u64().unwrap();
+    for (id, origin) in [(aimed, Vec3::ZERO), (copy, Vec3::new(100., 10., 5.))] {
+        let pl = s.model.state().sketch(id).unwrap().plane;
+        assert!(near(pl.origin, origin) && near(pl.x, Vec3::new(0.8, 0.6, 0.)) && near(pl.normal(), Vec3::Z), "sketch {id}: {pl:?}");
+    }
+}
+
+#[test]
+fn shared_attachment_datum_follows_a_reparented_occurrence() {
+    let mut s = crate::session();
+    let parent = run(&mut s, "component.create", json!({"name":"Parent","grounded":false}));
+    let child = run(&mut s, "component.create", json!({"name":"Pin","parent":0,"grounded":false}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "occurrence.move", json!({"occurrence":child,"translate":[10,0,0]}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    let attachment = json!({"origin":format!("o:{child}/origin/O")});
+    let id = run(&mut s, "sketch.create", json!({"plane":"XY","attachment":attachment}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "construct.plane.offset", json!({"name":"Mount","base":"XY","offset":0,"attachment":attachment}));
+    run(&mut s, "occurrence.reparent", json!({"occurrence":child,"parent":parent["component"]}));
+    run(&mut s, "occurrence.move", json!({"occurrence":parent["occurrence"],"translate":[0,20,0]}));
+    let expected = Vec3::new(10., 20., 0.);
+    assert!(near(s.model.state().sketch(id).unwrap().plane.origin, expected));
+    assert!(near(plane(&s, "Mount").origin, expected));
+}
+
+#[test]
+fn shared_attachment_rejects_missing_ambiguous_or_undefined_references_atomically() {
+    let mut s = crate::session();
+    let before = s.doc.to_json();
+    for a in [
+        json!({"along":{"axis":"Z"}}),
+        json!({"origin":{"point":[2,3,7]},"toward":{"point":[2,3,-4]}}),
+        json!({"origin":{"construct_point":"Missing"}}),
+        json!({"along":{"axis":"X"},"toward":{"point":[1,0,0]}}),
+        json!({"axis":"y"}),
+        json!({"offset":[1,2]}),
+        json!({"rotation":[1,2,"unknownAngle"]}),
+        json!({"direction":{"axis":"X"}}),
+    ] {
+        for (command, p) in
+            [("sketch.create", json!({"plane":"XY","attachment":a})), ("construct.plane.offset", json!({"base":"XY","offset":0,"attachment":a}))]
+        {
+            assert!(s.execute(command, &p).is_err(), "{command} {p}");
+            assert_eq!(before, s.doc.to_json(), "{command} {p}");
+        }
+    }
+}
+
+#[test]
 fn construction_plane_names_cannot_be_reused_by_new_features() {
     let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 5, "body_name": "Block"}));
@@ -199,6 +566,50 @@ fn construction_axes_sharing_a_name_are_told_apart_by_id_and_named_when_deleted(
         let fence = session.doc.find_feature("Fence").unwrap().id;
         let error = session.model.results.iter().find(|r| r.id == fence).and_then(|r| r.error.clone()).unwrap_or_default();
         assert!(error.contains("Spine"), "the deleted axis is named: {error}");
+    }
+}
+
+/// A construction plane, axis or point that was deleted is named as deleted in the error of the
+/// feature built on it, which asks for another (#44700): a sketch on the plane, a pattern about
+/// the axis, and planes through the axis or the point. Before, the plane was given by its id, and
+/// the axis and the point as ones that must come earlier in the timeline. Each feature built on
+/// it is called `User`.
+#[test]
+fn a_deleted_construction_plane_axis_or_point_is_named_as_deleted_where_it_is_used() {
+    fn spin(s: &mut Session) {
+        run(s, "construct.axis.two_points", json!({"a": {"point": [30, 5, 0]}, "b": {"point": [30, 5, 10]}, "name": "Spin"}));
+    }
+    fn sketch_on_plane(s: &mut Session) {
+        run(s, "construct.plane.offset", json!({"base": "XY", "offset": 30, "name": "Shelf"}));
+        run(s, "sketch.create", json!({"plane": "Shelf", "name": "User"}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}));
+        run(s, "sketch.finish", json!({}));
+    }
+    fn pattern_about_axis(s: &mut Session) {
+        run(s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Box"}));
+        spin(s);
+        run(s, "solid.pattern.circular", json!({"bodies": ["Box"], "axis": "Spin", "count": 3, "name": "User"}));
+    }
+    fn plane_through_axis(s: &mut Session) {
+        spin(s);
+        run(s, "construct.plane.axis_point", json!({"axis": {"axis": "Spin"}, "point": {"point": [0, 0, 0]}, "name": "User"}));
+    }
+    fn plane_through_point(s: &mut Session) {
+        run(s, "construct.point.vertex", json!({"point": {"point": [0, 0, 7]}, "name": "Pin"}));
+        let corners = json!({"a": {"construct_point": "Pin"}, "b": {"point": [10, 0, 7]}, "c": {"point": [0, 10, 7]}, "name": "User"});
+        run(s, "construct.plane.three_points", corners);
+    }
+    let cases: [(fn(&mut Session), &str, &str); 4] = [
+        (sketch_on_plane, "Shelf", "the construction plane `Shelf` was deleted; pick another plane"),
+        (pattern_about_axis, "Spin", "the construction axis `Spin` was deleted; pick another axis"),
+        (plane_through_axis, "Spin", "the construction axis `Spin` was deleted; pick another axis"),
+        (plane_through_point, "Pin", "the construction point `Pin` was deleted; pick another point"),
+    ];
+    for (make, gone, want) in cases {
+        let mut s = crate::session();
+        make(&mut s);
+        let deleted = run(&mut s, "timeline.delete", json!({"feature": gone}));
+        assert_eq!(deleted["failing"], json!([{"feature": "User", "error": want}]), "{gone}");
     }
 }
 
@@ -457,6 +868,45 @@ fn axis_perpendicular_to_a_face_at_a_point() {
     run(&mut s, "construct.axis.normal_to_face", json!({"face": {"plane": "Shelf"}, "point": {"point": [3, 4, 50]}, "name": "S"}));
     let (o, d) = axis(&s, "S");
     assert!(near(o, Vec3::new(3.0, 4.0, 7.0)) && parallel(d, Vec3::Z), "{o:?} {d:?}");
+}
+
+/// #11065: with no point the axis goes through the middle of a flat face, its holes left out, and
+/// follows it. A round face or a plane has no middle, so the point is asked for.
+#[test]
+fn axis_through_the_middle_of_a_flat_face() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "name": "Box"}));
+    let id = run(&mut s, "construct.axis.normal_to_face", json!({"face": {"face": [3, 4, 10]}, "name": "M"}))["feature"].as_u64().unwrap();
+    let (o, d) = axis(&s, "M");
+    assert!(near(o, Vec3::new(20.0, 10.0, 10.0)) && parallel(d, Vec3::Z), "{o:?} {d:?}");
+    // Edit Feature shows its face alone, and the same parameters make it again.
+    let solidcraft_doc::FeatureKind::ConstructionAxis { def, .. } = &s.doc.feature(id).unwrap().kind else { panic!("no axis") };
+    let (command, refs) = crate::cmd::picked_axis_refs(def);
+    assert_eq!((command, refs.iter().map(|r| r.0).collect::<Vec<_>>()), ("construct.axis.normal_to_face", vec!["face"]));
+    let face = serde_json::to_value(refs[0].1).unwrap();
+    run(&mut s, "timeline.redefine", json!({"feature": "M", "command": command, "params": {"face": face}}));
+    // A longer and higher box: still its middle, also in the saved design opened again.
+    run(&mut s, "timeline.edit", json!({"feature": "Box", "set": {"length": "60", "height": "15"}}));
+    let mut reopened = crate::session_new(serde_json::from_slice(&serde_json::to_vec(&*s.doc).unwrap()).unwrap());
+    reopened.refresh();
+    for session in [&s, &reopened] {
+        let (o, d) = axis(session, "M");
+        assert!(near(o, Vec3::new(30.0, 10.0, 15.0)) && parallel(d, Vec3::Z), "{o:?} {d:?}");
+    }
+    // A 10 by 10 hole with its middle at x = 50: (1200 * 30 - 100 * 50) / 1100.
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 30, "corner": [45, 5, -5], "operation": "cut"}));
+    run(&mut s, "construct.axis.normal_to_face", json!({"face": {"face": [3, 4, 15]}, "name": "H"}));
+    let (o, _) = axis(&s, "H");
+    assert!(near(o, Vec3::new(31000.0 / 1100.0, 10.0, 15.0)), "{o:?}");
+
+    let mut s = part();
+    let why = s.execute("construct.axis.normal_to_face", &json!({"face": {"face": [65, 0, 5]}})).unwrap_err().to_string();
+    assert!(why.contains("only a flat face of a body has a middle"), "{why}");
+    let why = s.execute("construct.axis.normal_to_face", &json!({"face": {"plane": "XZ"}})).unwrap_err().to_string();
+    assert!(why.contains("only a flat face of a body has a middle"), "{why}");
+    // The report's own command says which one does it.
+    let why = s.execute("construct.axis.through_cylinder", &json!({"face": {"face": [20, 15, 20]}})).unwrap_err().to_string();
+    assert!(why.contains("the face is not a cylinder, cone or torus") && why.contains("Axis Perpendicular To Face or Plane"), "{why}");
 }
 
 #[test]
@@ -3318,6 +3768,42 @@ fn spherical_cap_face_centre_snaps_to_sphere_centre_not_circular_rim_edge() {
     let pt = point(&s, "SphereCentre");
     assert!(near(pt, Vec3::new(0.0, 0.0, 0.0)), "expected sphere centre (0, 0, 0), got {:?}", pt);
     assert!((pt.z - 6.0).abs() > 1.0, "incorrectly snapped to rim circle centre (0, 0, 6)");
+}
+
+/// A sheet lofted with a tangent start: circles make one wall, squares four.
+fn tangent_start_loft(circles: bool) -> Session {
+    let mut s = Session::default();
+    for (name, z, size) in [("A", 0, 4), ("B", 12, 8)] {
+        run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        if circles {
+            run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": size}));
+        } else {
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-size, -size], "p1": [size, size]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let sections = ["A", "B"].map(|sketch| json!({"sketch": sketch, "profiles": [0]}));
+    run(&mut s, "surface.loft", json!({"sections": sections, "body_name": "Sheet", "continuity": ["g1", "g0"]}));
+    s
+}
+
+/// #22855: before #22436 this loft numbered its one wall (`F3:face:0`). Another number, or several
+/// walls now, ask for the face again.
+#[test]
+fn plane_tangent_keeps_a_tangent_loft_wall_saved_by_number() {
+    let saved = json!({"face": {"type": "face", "at": [4, 0, 0], "name": "F3:face:0"}, "name": "T"});
+    let mut s = tangent_start_loft(true);
+    run(&mut s, "construct.plane.tangent", saved.clone());
+    let t = plane(&s, "T");
+    // That wall faced into the loft: up it crossed with the circle's direction.
+    assert!(on_plane(&t, Vec3::new(4.0, 0.0, 0.0)) && t.normal().dist(-Vec3::X) < 1e-6, "{t:?}");
+    let other = json!({"face": {"type": "face", "at": [4, 0, 0], "name": "F3:face:1"}, "name": "U"});
+    let refused = s.execute("construct.plane.tangent", &other).unwrap_err().to_string();
+    assert!(refused.contains("`F3:face:1` no longer exists as it was picked; reselect it"), "{refused}");
+
+    let mut s = tangent_start_loft(false);
+    let refused = s.execute("construct.plane.tangent", &saved).unwrap_err().to_string();
+    assert!(refused.contains("`F3:face:0` no longer exists as it was picked; reselect it"), "{refused}");
 }
 
 #[test]
