@@ -5551,7 +5551,7 @@ pub struct FeatureResult {
 
 impl FeatureResult {
     /// It is the feature's own result, evaluated on the current inputs without failing.
-    fn stands(&self) -> bool {
+    pub(crate) fn stands(&self) -> bool {
         self.error.is_none() && !(self.skipped || self.stale || self.unkept)
     }
 
@@ -24340,14 +24340,16 @@ pub(crate) fn hole_point_role(id: &str) -> String {
     }
 }
 
-/// Resolve an evaluated sketch by `id`, naming it from `doc` when it lives later in the timeline (#9076).
+/// Resolve an evaluated sketch by `id`, naming it from `doc` when it lives later in the timeline (#9076)
+/// or is suppressed, where moving it earlier would be no help.
 pub(crate) fn require_sketch<'a>(doc: &Document, st: &'a ModelState, id: u64, what: &str) -> Result<&'a SolvedSketch> {
     st.sketch(id).ok_or_else(|| {
-        let target = match doc.feature(id) {
-            Some(f) => format!("`{}`", f.name),
-            None => id.to_string(),
+        let (target, why) = match doc.feature(id) {
+            Some(f) if f.suppressed => (format!("`{}`", f.name), "it is suppressed"),
+            Some(f) => (format!("`{}`", f.name), "it must come earlier in the timeline"),
+            None => (id.to_string(), "it must come earlier in the timeline"),
         };
-        DocError::Unknown(format!("{what} {target} (it must come earlier in the timeline)"))
+        DocError::Unknown(format!("{what} {target} ({why})"))
     })
 }
 
@@ -31445,8 +31447,8 @@ enum PatternPrepError {
 }
 
 /// Whether `name` is made by a suppressed feature before `f` in the timeline.
-fn body_made_by_suppressed_feature(doc: &Document, f: &Feature, name: &str) -> bool {
-    doc.features.iter().take_while(|g| g.id != f.id).any(|g| g.suppressed && g.body_names.iter().any(|n| n.trim() == name))
+pub(crate) fn body_made_by_suppressed_feature(doc: &Document, f: &Feature, name: &str) -> bool {
+    doc.features.iter().take_while(|g| g.id != f.id).any(|g| g.suppressed && g.made_names().any(|n| n == name))
 }
 
 /// Why a pattern or mirror cannot copy Combine `f`, if it cannot: its tools are placed with
@@ -40593,6 +40595,7 @@ pub use edge_picks::{extend_picks_now, picks_to_keep};
 pub mod openscad;
 #[path = "eval_surface.rs"]
 mod surface;
+pub use surface::BoundarySide;
 #[path = "eval_sweep_tools.rs"]
 mod sweep_tools;
 pub use surface::boundary_notice;
@@ -44064,7 +44067,7 @@ fn eval_feature_kind(
             Ok(())
         }
         FeatureKind::BodyTransfer { bodies, from, to, transform } => {
-            crate::body_transfer::evaluate(doc, st, &crate::plain(bodies), *from, *to, *transform)
+            crate::body_transfer::evaluate(doc, st, f, &crate::plain(bodies), *from, *to, *transform, warning)
         }
         FeatureKind::SheetBase { .. }
         | FeatureKind::SheetContour { .. }
