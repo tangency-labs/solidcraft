@@ -7278,7 +7278,48 @@ fn shell_cutting_necks(
     }
 }
 
-/// The offset of a shell ([`run_shell_offset_closing`]). (Not upstream, solidcraft#37182) A
+/// The offset of a shell ([`run_shell_offset_gaps`]). (Not upstream) Where that refuses an
+/// inward shell whose opening is the floor of a recess exactly one wall deep, the cavity is
+/// made from the body cut at that floor ([`super::past_opening::wall_deep_cavity`]).
+///
+/// # Errors
+///
+/// Those of [`run_shell_offset_gaps`], which stand where no such floor is found; a
+/// cancellation; those of the attribute stores.
+fn run_shell_offset(
+    kernel: &mut Kernel,
+    original: &mut Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+    notifications: &mut OffsetNotifications<'_>,
+    splits: OpenSplits,
+) -> Result<(Brep, Vec<SharpInside>)> {
+    let refused =
+        match run_shell_offset_gaps(kernel, original, options, faces, notifications, splits) {
+            Err(e)
+                if options.offset.distance < 0.0
+                    && options.offset.extend_convex_edges
+                    && !e.is_cancelled()
+                    && brep_is_manifold_solid(original)? =>
+            {
+                e
+            }
+            made => return made,
+        };
+    let mut attributed = original.clone_standing_for_self_keeping_definitions()?;
+    attributes::write_back_attributes(
+        &mut attributed,
+        notifications.original_key_of,
+        notifications.attributes,
+    )?;
+    match super::past_opening::wall_deep_cavity(kernel, &attributed, faces, options, notifications)?
+    {
+        Some(cavity) => Ok((cavity, Vec::new())),
+        None => Err(refused),
+    }
+}
+
+/// The offsets of [`run_shell_offset`]. (Not upstream, solidcraft#37182) A
 /// sharp inward shell of a solid whose offset faces do not merge, a corner needing a tolerance
 /// that reaches another one, is offset again with the narrow gaps in their loops closed too
 /// ([`LoopGaps::PastTolerance`]). Where that does not make a solid, the first refusal stands.
@@ -7289,7 +7330,7 @@ fn shell_cutting_necks(
 /// # Errors
 ///
 /// Those of the first offset; a cancellation, or the work budget spent, of the second.
-fn run_shell_offset(
+fn run_shell_offset_gaps(
     kernel: &mut Kernel,
     original: &mut Brep,
     options: ShellOptions,

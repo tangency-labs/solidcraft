@@ -622,3 +622,98 @@ fn a_cone_with_a_hole_across_it_keeps_its_hollow_below_the_opening() {
         );
     }
 }
+
+/// A disc or a block with a round recess in its underside, shelled with the recess' floor open
+/// and walls exactly as thick as the recess is deep: the inset of the underside lies in the
+/// plane of the open face, and the inset of the recess' wall ends on it with no height left.
+#[test]
+fn a_round_recess_as_deep_as_the_wall_is_hollowed_with_its_floor_open() {
+    all_fixes();
+    let (height, inner, deep) = (20.0, 12.0, 3.0);
+    let ring = |r: f64| PI * r * r;
+    for (at, disc) in [([0.0, 0.0], true), ([9.0, -5.0], true), ([6.0, 4.0], false)] {
+        for wall in [deep - 0.1, deep] {
+            let (stock, whole, hollow) = if disc {
+                let stock = make_cylinder([0.0; 3], 40.0, height).unwrap();
+                let hollow = ring(40.0 - wall) * (height - 2.0 * wall);
+                (stock, ring(40.0) * height, hollow)
+            } else {
+                let stock = make_box([-40.0, -30.0, 0.0], [80.0, 60.0, height]).unwrap();
+                let hollow = (80.0 - 2.0 * wall) * (60.0 - 2.0 * wall) * (height - 2.0 * wall);
+                (stock, 80.0 * 60.0 * height, hollow)
+            };
+            let recess = make_cylinder([at[0], at[1], 0.0], inner, deep).unwrap();
+            let body = less(stock, recess);
+            let got = shelled(&body, [at[0], at[1], deep], wall)
+                .unwrap_or_else(|e| panic!("{at:?} wall {wall}: {e}"));
+            // the hollow runs from the wall up, without what lies below the recess' floor
+            // within the recess' wall moved out by the wall
+            let hollow = hollow - ring(inner + wall) * (deep - wall);
+            let expected = whole - ring(inner) * deep - hollow;
+            assert!(
+                (got - expected).abs() < 1e-6 * expected,
+                "{at:?} wall {wall}: {got} != {expected}"
+            );
+        }
+    }
+}
+
+/// The same disc with its rims rounded, as a turned cap is: convex rounds no larger than the
+/// wall on the far side of the floor lie within the wall of the skin, so the hollow is the
+/// sharp disc's.
+#[test]
+fn a_rounded_cap_with_a_recess_as_deep_as_the_wall_is_hollowed_with_its_floor_open() {
+    all_fixes();
+    let (radius, height, inner, wall): (f64, f64, f64, f64) = (40.0, 20.0, 20.0, 3.0);
+    let line = |a: [f64; 2], b: [f64; 2]| Curve::Line {
+        start: [a[0], 0.0, a[1]],
+        end: [b[0], 0.0, b[1]],
+    };
+    // counter-clockwise about -Y, angle 0 along +X and a quarter turn along +Z
+    let arc = |[x, z]: [f64; 2], r: f64, from: f64, to: f64| Curve::Arc {
+        center: [x, 0.0, z],
+        axis: [0.0, -1.0, 0.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: r,
+        start: from * PI / 2.0,
+        end: to * PI / 2.0,
+    };
+    for (outer, lip) in [(3.0, 0.0), (1.5, 0.0), (3.0, 2.0)] {
+        let mut profile = vec![
+            arc([radius - outer, outer], outer, 3.0, 4.0),
+            line([radius, outer], [radius, height - wall]),
+            arc([radius - wall, height - wall], wall, 0.0, 1.0),
+            line([radius - wall, height], [0.0, height]),
+            line([0.0, height], [0.0, wall]),
+            line([0.0, wall], [inner, wall]),
+        ];
+        if lip > 0.0 {
+            profile.push(line([inner, wall], [inner, lip]));
+            profile.push(arc([inner + lip, lip], lip, 2.0, 3.0));
+            profile.push(line([inner + lip, 0.0], [radius - outer, 0.0]));
+        } else {
+            profile.push(line([inner, wall], [inner, 0.0]));
+            profile.push(line([inner, 0.0], [radius - outer, 0.0]));
+        }
+        let body = revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], TAU, true).unwrap();
+        let whole = body.volume(1e-10).unwrap();
+        let got = shelled(&body, [0.0, 0.0, wall], wall)
+            .unwrap_or_else(|e| panic!("outer {outer} lip {lip}: {e}"));
+        let expected = whole - PI * (radius - wall).powi(2) * (height - 2.0 * wall);
+        assert!(
+            (got - expected).abs() < 1e-6 * expected,
+            "outer {outer} lip {lip}: {got} != {expected}"
+        );
+    }
+}
+
+/// `body` shelled `wall` with the face at `open_at` open: its volume, or the refusal.
+fn shelled(body: &Body, open_at: [f64; 3], wall: f64) -> Result<f64, String> {
+    let order = body.to_record().unwrap().1;
+    let open = body
+        .face_at(&order, open_at, 1e-3)
+        .unwrap()
+        .expect("the face");
+    shell(body, &order, &[open], -wall).map_err(|e| e.to_string())?;
+    Ok(body.volume(1e-10).unwrap())
+}
