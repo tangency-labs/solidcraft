@@ -566,6 +566,10 @@ fn ops_refusal_on_exact_body_surfaces_reason_not_mesh_error() {
     assert!(matches!(&err, KernelError::Failed(msg) if msg.contains("surface derive failed") && !msg.contains("needs an exact body")), "{err:?}");
     let ray_err = body.fire_ray(Vec3::new(-5.0, 5.0, 5.0), Vec3::X).unwrap_err();
     assert!(matches!(&ray_err, KernelError::Failed(msg) if msg.contains("surface derive failed")), "{ray_err:?}");
+    let draft = |body: &Body| crate::draft_curve::draft_curves(body, &[0], Vec3::Z, 0.0, 1e-5).unwrap_err();
+    assert!(matches!(draft(&mesh), KernelError::Invalid(msg) if msg.contains("not a mesh")));
+    let draft_err = draft(&body);
+    assert!(matches!(&draft_err, KernelError::Failed(msg) if msg.contains("surface derive failed") && !msg.contains("mesh")), "{draft_err:?}");
 }
 
 /// A 100 x 100 x 1 mm plate on z = 0, and a point on its top (z = 1), 1 mm from the front wall

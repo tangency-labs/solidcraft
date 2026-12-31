@@ -18,11 +18,10 @@ use crate::{KernelError, Result, guard};
 /// A mesh body, an index past the faces, a face with no outer side, a pull without a direction, an
 /// angle of 90 degrees or more either way, a tolerance not above 0, and the kernel's.
 pub fn draft_curves(body: &Body, faces: &[usize], pull: Vec3, angle: f64, tolerance: f64) -> Result<DraftCurves> {
-    let Some(form) = body.ops_body() else {
-        return Err(KernelError::Invalid("a draft angle curve needs faces of a solid or surface body, not a mesh".into()));
-    };
-    let (held, order) = &*form;
     let what = "draft angle curve";
+    let mesh = || KernelError::Invalid("a draft angle curve needs faces of a solid or surface body, not a mesh".into());
+    let form = body.ops_body_result(what, mesh)?;
+    let (held, order) = &*form;
     let found = guard(what, || {
         ops::draft_curves(held, order, faces, [pull.x, pull.y, pull.z], angle, tolerance).map_err(|e| crate::body::ops_failure(what, e))
     })?;
