@@ -1304,15 +1304,41 @@ fn differing_and_unsaved<'a, 'b>(
 type Differing<'a, 'b> = (Vec<(&'a ModelBody, Option<String>, bool)>, Vec<&'b ModelBody>);
 
 /// The bodies of the design `doc`, built as `model`, that have another shape than `saved` has them
-/// with ([`shapes_other_than`]). `None` where the saved model can't be compared.
-pub(super) fn other_shapes(saved: &SavedModel, model: &solidcraft_doc::Model, doc: &Document) -> Option<Vec<solidcraft_doc::kernel_stamp::Finding>> {
+/// with ([`shapes_other_than`]), and the sketches it has elsewhere ([`sketches_elsewhere`]). `None` where
+/// the saved model can't be compared.
+pub(super) fn other_shapes(
+    saved: &SavedModel,
+    model: &solidcraft_doc::Model,
+    doc: &Document,
+) -> Option<[Vec<solidcraft_doc::kernel_stamp::Finding>; 2]> {
     let reads = !saved.is_unchecked()
         && saved.supports_wall_directions(doc)
         && saved.supports_rib_draft(doc)
         && saved.supports_rib_new_body(doc)
         && saved.reads_own_distances(doc);
     let state = reads.then(|| saved.final_state().ok()).flatten()?;
-    Some(shapes_other_than((&state, &saved.built_features()), model, doc))
+    Some([shapes_other_than((&state, &saved.built_features()), model, doc), sketches_elsewhere(&state, &model.state(), doc)])
+}
+
+/// The sketches of `doc` that `now` has somewhere else in space than `was` has them, or no longer solves:
+/// another kernel can put one on another face, or project another edge into it, and give every body the
+/// same shape. One either has under another id is not compared.
+pub(super) fn sketches_elsewhere(was: &ModelState, now: &ModelState, doc: &Document) -> Vec<solidcraft_doc::kernel_stamp::Finding> {
+    let elsewhere = |sketch: &Arc<solidcraft_doc::SolvedSketch>| {
+        let now = now.sketches.iter().find(|s| s.feature == sketch.feature).filter(|now| !Arc::ptr_eq(sketch, now))?;
+        let why = if sketch.report.ok() && !now.report.ok() {
+            "its constraints are not solved".to_owned()
+        } else {
+            sketch_moved(&sketch.sketch, &now.sketch).or_else(|| {
+                let (a, b) = (&sketch.plane, &now.plane);
+                let apart = a.origin.dist(b.origin).max(a.x.dist(b.x)).max(a.y.dist(b.y));
+                (apart > SKETCH_MOVED).then(|| "its plane lies elsewhere".to_owned())
+            })?
+        };
+        let name = doc.feature(sketch.feature).map_or(&sketch.name, |f| &f.name).clone();
+        Some(solidcraft_doc::kernel_stamp::Finding { feature: sketch.feature, name, why })
+    };
+    was.sketches.iter().filter_map(elsewhere).collect()
 }
 
 /// The bodies of the design `doc`, built as `model`, that have another shape than in the state `was`,
@@ -5356,6 +5382,33 @@ mod tests {
         assert!(line.starts_with("Cube came out differently") && line.contains("volume 13832.000 mm³ saved, 2168.000 mm³ rebuilt"), "{line}");
         assert!(line.ends_with("(it did not come back the same): it is shown as rebuilt"), "{line}");
         assert!((volume(&shown) - hollow).abs() < 1e-6, "shown as rebuilt: {}", volume(&shown));
+    }
+
+    /// A sketch another kernel puts elsewhere, on its plane or with it, keeps the design on solidcore, though
+    /// every body has the same shape.
+    #[test]
+    fn a_sketch_another_kernel_puts_elsewhere_keeps_the_design_on_solidcore() {
+        let built = |height: f64, end: f64| {
+            let mut s = Session::default();
+            s.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
+            let plane = json!({"origin": [0.0, 0.0, height], "x_dir": [1.0, 0.0, 0.0], "y_dir": [0.0, 1.0, 0.0]});
+            s.execute("sketch.create", &json!({"plane": plane, "name": "S"})).unwrap();
+            s.execute("sketch.line", &json!({"points": [[0.0, 0.0], [end, 0.0]]})).unwrap();
+            s.execute("sketch.finish", &json!({})).unwrap();
+            s
+        };
+        let kernel = solidcraft_kernel::held_kernel::WorkKernel::only(std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel));
+        let here = built(30.0, 5.0);
+        let stays = |there: &Session| {
+            let on = super::super::open_on_kernel::instead_of_moving(&kernel, &here.doc, &there.model, &here.model)?;
+            let of = on.instead_of()?.clone();
+            assert!(of.bodies.is_empty(), "{of:?}");
+            Some(of.steps.into_iter().map(|step| (step.feature, step.name, step.why)).collect::<Vec<_>>())
+        };
+        let sketch = here.doc.features[1].id;
+        assert_eq!(stays(&built(30.0, 5.0)), None);
+        assert_eq!(stays(&built(30.0, 6.0)), Some(vec![(sketch, "S".into(), "moved by up to 1.000 mm".into())]));
+        assert_eq!(stays(&built(0.0, 5.0)), Some(vec![(sketch, "S".into(), "its plane lies elsewhere".into())]));
     }
 
     /// The circles and picks of #42190, also turned over about X when `turned`. Recreate the

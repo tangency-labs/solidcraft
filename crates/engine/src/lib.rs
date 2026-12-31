@@ -2066,6 +2066,9 @@ pub struct Session {
     /// The design's build on the designs' own kernel beside the window ([`Session::tick_kernel_trial`]).
     /// Its copies have none: what they give back runs on the kernel the design runs on.
     kernel_trial: Option<cmd::kernel_trial::KernelTrial>,
+    /// Opened or changed by an agent or a plugin that may read only some folders
+    /// ([`solidcraft_io::vfs::current_scope`]).
+    changed_in_scope: bool,
     /// The designs' own kernel, once the design moved to it from solidcore: Undo may go back to a step
     /// solidcore built.
     moved_to: Option<solidcraft_kernel::held_kernel::WorkKernel>,
@@ -3625,6 +3628,7 @@ impl Session {
             open_stale: None,
             recheck: None,
             kernel_trial: None,
+            changed_in_scope: false,
             moved_to: None,
             kept_watch: Default::default(),
             provisional: false,
@@ -4529,7 +4533,7 @@ impl Session {
     /// it was.
     pub(crate) fn opened_on(&mut self, runs_on: solidcraft_doc::kernel_stamp::RunsOn) {
         let (current, was) = (self.design_token_is_current(), self.doc.clone());
-        Arc::make_mut(&mut self.doc).runs_on = runs_on;
+        Arc::make_mut(&mut self.doc).runs_on = runs_on.found_in(&was);
         if Arc::ptr_eq(&self.saved, &was) {
             self.saved = self.doc.clone();
         }
@@ -7273,7 +7277,10 @@ impl Session {
     /// It runs on the design's own kernel ([`solidcraft_doc::kernel_stamp::RunsOn`]).
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value> {
         let runs_on = self.doc.runs_on.clone();
-        runs_on.run(|| self.execute_on_its_kernel(id, params))
+        let before = solidcraft_io::vfs::current_scope().map(|_| self.doc.clone());
+        let out = runs_on.run(|| self.execute_on_its_kernel(id, params));
+        self.changed_in_scope |= before.is_some_and(|before| !Arc::ptr_eq(&before, &self.doc));
+        out
     }
 
     fn execute_on_its_kernel(&mut self, id: &str, params: &Value) -> Result<Value> {
@@ -8524,6 +8531,7 @@ impl Session {
             open_stale: None,
             recheck: self.recheck.clone(),
             kernel_trial: None,
+            changed_in_scope: false,
             moved_to: None,
             kept_watch: self.kept_watch.clone(),
             provisional: self.provisional,
@@ -8843,6 +8851,7 @@ impl Session {
             open_stale: None,
             recheck: None,
             kernel_trial: None,
+            changed_in_scope: false,
             moved_to: None,
             kept_watch: Default::default(),
             provisional: self.provisional,
@@ -9633,6 +9642,8 @@ impl Session {
         let owner = self.checked_sketch_owner(computed.active_sketch, computed.sketching_view)?;
         self.checked_sheet_sketch_owner(&self.view_context, computed.active_sheet_sketch.as_deref(), &computed.doc)?;
         computed.sketching_view = owner;
+        // Worked out within some folders only, on a copy, and taken in here outside them.
+        self.changed_in_scope |= computed.changed_in_scope;
         self.plugin_state.user.pending_user_settings = std::mem::take(&mut computed.plugin_state.user.pending_user_settings);
         // The files a caller named while the worker ran (Insert Design, opening a KiCad board) stay
         // its own choice for Update Links in the window's session.

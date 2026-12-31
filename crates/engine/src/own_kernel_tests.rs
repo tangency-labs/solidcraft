@@ -205,6 +205,24 @@ fn a_design_kept_on_solidcore_is_tried_again_by_another_version_or_without_the_s
             assert_eq!(says(&s), (Some("solidcore"), Some((false, 1))), "{name}: tried again");
         }
     }
+    // A step added since says nothing new. Once the step it can't build is changed, or one before it, the
+    // design saved says nothing, and the next opening tries again.
+    for (name, change, says_so) in [
+        ("added.sc", None, true),
+        ("post.sc", Some((1, json!({"radius": "6"}))), false),
+        ("block-changed.sc", Some((0, json!({"length": "12"}))), false),
+    ] {
+        let [mut s, ..] = open(&path("kept.sc"));
+        match change {
+            Some((step, set)) => run(&mut s, "timeline.edit", json!({"feature": from.doc.features[step].id, "set": set})),
+            None => run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 5, "width": 5, "height": 5})),
+        };
+        run(&mut s, "file.save_as", json!({"path": path(name)}));
+        assert_eq!(solidcraft_io::read_kept_on_solidcore(&path(name)), says_so.then(|| kept.clone()), "{name}");
+        for s in open(&path(name)) {
+            assert_eq!(says(&s), (Some("solidcore"), Some((says_so, 1))), "{name}");
+        }
+    }
     // A build that names no kernel for designs keeps the field, but not a step that is gone there.
     let program = solidcraft_doc::Document { runs_on: RunsOn::default(), kept_on_solidcore: Some(kept.clone()), ..(*s.doc).clone() };
     let mut program = Session::opened_at(program, None, None);
@@ -649,6 +667,136 @@ fn a_window_shows_a_design_before_it_is_built_on_the_designs_kernel() {
     s.cancel_kernel_trial();
     idle(&mut s);
     assert_eq!((on(&s), s.doc.runs_on.instead_of()), ((Some("solidcore"), false, true), None));
+}
+
+/// A design that leaves a step out stays on solidcore: compared without that step, it would move, and the
+/// step, built again, fail there or come out otherwise with nothing said. Here that is a cylinder, which the
+/// probe doesn't make: after the marker, suppressed, or left out by a configuration.
+#[test]
+fn a_design_that_leaves_steps_out_stays_on_solidcore() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+    let mut from = Session::default();
+    run(&mut from, "solid.box", a_block());
+    let post = run(&mut from, "solid.cylinder", json!({"base": [50, 0, 0], "radius": 5, "height": 10}))["feature"].as_u64().unwrap();
+    run(&mut from, "file.save", json!({"path": path("post.sc")}));
+    let probe = || std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel);
+    let suppressed = |s: &mut Session, it: bool| run(s, "timeline.suppress", json!({"feature": post, "suppressed": it}));
+    type Change<'a> = Box<dyn Fn(&mut Session) + 'a>;
+    let ways: [(&str, Change<'_>, Change<'_>); 2] = [
+        (
+            "rolled back",
+            Box::new(|s| {
+                run(s, "timeline.roll_to", json!({"position": 1}));
+            }),
+            Box::new(|s| {
+                run(s, "timeline.roll_to", json!({"position": 2}));
+            }),
+        ),
+        (
+            "suppressed",
+            Box::new(|s| {
+                suppressed(s, true);
+            }),
+            Box::new(|s| {
+                suppressed(s, false);
+            }),
+        ),
+    ];
+    let bodies = |s: &Session| (s.model.state().bodies.len(), s.model.results.iter().filter(|r| r.error.is_some()).count());
+    for (how, leave_out, build_again) in &ways {
+        let mut s = opened_in_a_window(&path("post.sc"), probe());
+        leave_out(&mut s);
+        assert_eq!(bodies(&s), (1, 0), "{how}");
+        assert!(!idle_frame(&mut s), "{how}: the window needn't look again by itself");
+        s.settle_kernel_trial(true);
+        assert_eq!((s.doc.runs_on.name(), s.kernel_trial_progress().is_some(), s.kernel_trial_pending()), (Some("solidcore"), false, true), "{how}");
+        let file = path(&format!("{how}.sc"));
+        run(&mut s, "file.save_as", json!({"path": file}));
+        build_again(&mut s);
+        assert_eq!((s.doc.runs_on.name(), bodies(&s)), (Some("solidcore"), (2, 0)), "{how}: built again by solidcore");
+        // Whole again it is tried, and says what the probe can't build.
+        idle(&mut s);
+        assert_eq!(s.doc.runs_on.instead_of().map(|of| of.steps.iter().map(|step| step.feature).collect()), Some(vec![post]), "{how}");
+
+        // Opened by a command, with no window to show it first, it stays there too, and nothing is said of the probe.
+        let mut s = Session::default();
+        solidcraft_kernel::held_kernel::with_for_designs(probe(), || run(&mut s, "doc.open", json!({"path": file})));
+        assert_eq!((s.doc.runs_on.name(), s.doc.runs_on.instead_of(), bodies(&s)), (Some("solidcore"), None, (1, 0)), "{how}: opened so");
+    }
+
+    // Every step is built in the configuration shown; another one may leave some out, or give them other sizes.
+    let mut s = opened_in_a_window(&path("post.sc"), probe());
+    run(&mut s, "config.configure", json!({"features": [post]}));
+    run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 5, "width": 5, "height": 5}));
+    assert!(!idle_frame(&mut s));
+    assert_eq!((s.doc.runs_on.name(), s.kernel_trial_progress().is_some()), (Some("solidcore"), false), "with configurations");
+}
+
+/// A design opened or changed within some folders only stays on the kernel it was opened on. One only asked
+/// about within them, and one the person opens and changes, moves.
+#[test]
+fn a_design_changed_within_some_folders_is_not_built_beside_the_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("block.sc").to_string_lossy().into_owned();
+    let mut from = Session::default();
+    run(&mut from, "solid.box", a_block());
+    run(&mut from, "file.save", json!({"path": path}));
+    let within = |inside: bool, f: &mut dyn FnMut()| {
+        let folders = inside.then(|| solidcraft_io::vfs::PathScope::new([dir.path().to_path_buf()]));
+        solidcraft_io::vfs::scoped(folders, f);
+    };
+    let ended_on = |[opens, asks, changes]: [bool; 3]| {
+        let mut s = Session::default();
+        within(opens, &mut || s = opened_in_a_window(&path, std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel)));
+        within(asks, &mut || drop(run(&mut s, "model.faces", json!({"body": "Block"}))));
+        within(changes, &mut || drop(run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 5, "width": 5, "height": 5}))));
+        idle(&mut s);
+        (s.doc.runs_on.name(), s.model.state().bodies.len())
+    };
+    // As a change that a worker works out on a copy is taken in, outside the folders.
+    let on_a_copy = |inside: bool| {
+        let mut s = opened_in_a_window(&path, std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel));
+        let commands = [("solid.box".to_string(), json!({"corner": [100, 0, 0], "length": 5, "width": 5, "height": 5}))];
+        let (copy, mut computed) = (std::cell::Cell::new(Some(s.scratch())), None);
+        within(inside, &mut || computed = copy.take().map(|copy| copy.compute_commands(&commands, None).unwrap()));
+        s.accept_commands(computed.unwrap()).unwrap();
+        idle(&mut s);
+        (s.doc.runs_on.name(), s.model.state().bodies.len())
+    };
+    assert_eq!(on_a_copy(true), (Some("solidcore"), 2), "changed on a copy within them");
+    assert_eq!(on_a_copy(false), (Some("probe"), 2), "changed on a copy");
+    assert_eq!(ended_on([true, false, false]), (Some("solidcore"), 2), "opened within them");
+    assert_eq!(ended_on([false, false, true]), (Some("solidcore"), 2), "changed within them");
+    assert_eq!(ended_on([false, true, false]), (Some("probe"), 2), "asked about within them");
+}
+
+/// Where a release leaves old designs on solidcore, none of the ways to open one tries the designs' kernel,
+/// also after a change, and nothing is said of it. New designs run there, and open there again.
+#[test]
+fn old_designs_stay_on_solidcore_where_they_are_not_tried() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+    let mut from = Session::default();
+    run(&mut from, "solid.box", a_block());
+    run(&mut from, "file.save", json!({"path": path("old.sc")}));
+    let probe = || std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel);
+    let on = |s: &Session| (s.doc.runs_on.name(), s.kernel_trial_pending(), s.doc.runs_on.instead_of().is_some());
+    crate::cmd::open_on_kernel::with_old_designs_staying(|| {
+        for s in opened_each_way(&path("old.sc"), probe()) {
+            assert_eq!(on(&s), (Some("solidcore"), false, false));
+        }
+        let mut s = opened_in_a_window(&path("old.sc"), probe());
+        run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 5, "width": 5, "height": 5}));
+        idle(&mut s);
+        assert_eq!((on(&s), not_the_probes(&s).len()), ((Some("solidcore"), false, false), 2), "changed");
+        let mut new = on_the_probe();
+        run(&mut new, "solid.box", a_block());
+        run(&mut new, "file.save", json!({"path": path("new.sc")}));
+        for s in opened_each_way(&path("new.sc"), probe()).into_iter().chain([opened_in_a_window(&path("new.sc"), probe())]) {
+            assert_eq!((on(&s), not_the_probes(&s)), ((Some("probe"), false, false), vec![]), "saved there, it opens there");
+        }
+    });
 }
 
 /// A step the designs' kernel can't build is found once: the design says so where it was saved since,

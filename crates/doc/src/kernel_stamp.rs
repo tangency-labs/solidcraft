@@ -19,7 +19,17 @@ use crate::{Feature, FeatureKind};
 /// and its saved model ([`RunsOn::run`]). By default the program's. Two open designs can each run
 /// on their own.
 #[derive(Clone, Debug, Default)]
-pub struct RunsOn(Option<WorkKernel>, Option<Arc<InsteadOf>>);
+pub struct RunsOn(Option<WorkKernel>, Option<Arc<InsteadOf>>, Option<FoundIn>);
+
+/// The design [`RunsOn::instead_of`] was found in, as it was then.
+#[derive(Clone)]
+struct FoundIn(Arc<crate::Document>);
+
+impl std::fmt::Debug for FoundIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the design it was found in")
+    }
+}
 
 /// The kernel a design would run on and does not, as it can't build the design as it was saved: the
 /// design runs on solidcore ([`RunsOn::solidcore_instead`]).
@@ -32,7 +42,8 @@ pub struct InsteadOf {
     /// It was found at an earlier opening and read from the design ([`KeptOnSolidcore`]) or from what
     /// the program keeps beside it, which has the reasons too.
     pub known: bool,
-    /// The steps it can't build and solidcore builds, in the design's order.
+    /// The steps it can't build and solidcore builds, in the design's order. Where there is no such step
+    /// and no body of another shape, the sketches it puts elsewhere.
     pub steps: Vec<Finding>,
     /// The bodies it gives another shape than they were saved with, each with the feature that made
     /// it. Looked for only where there is no such step.
@@ -72,8 +83,9 @@ pub struct KeptBody {
 
 impl KeptOnSolidcore {
     /// What a save of `doc` records of the kernel it does not run on. A step or body whose feature is
-    /// deleted or suppressed by now is left out; where none is left there is nothing to record, and the
-    /// next opening tries the kernel. Nothing is recorded of a kernel that gives no version: a later one
+    /// deleted or suppressed by now is left out, and so is a step that was changed since it was found, or
+    /// something it is built from; a body is left out once any step there was then is changed. Where none
+    /// is left there is nothing to record, and the next opening tries the kernel. Nothing is recorded of a kernel that gives no version: a later one
     /// could not be told from it. A design that runs on the program's kernel, as in a build that names
     /// none for designs, keeps what it was opened with.
     #[must_use]
@@ -94,6 +106,12 @@ impl KeptOnSolidcore {
         let there = |feature: u64| doc.feature(feature).is_some_and(|f| !f.suppressed);
         kept.steps.retain(|step| there(*step));
         kept.bodies.retain(|body| there(body.feature));
+        if let Some(FoundIn(then)) = &doc.runs_on.2 {
+            kept.steps.retain(|step| builds_as_then(then, doc, *step));
+            // Later steps shape a body too.
+            let all = then.features.last().is_none_or(|last| builds_as_then(then, doc, last.id));
+            kept.bodies.retain(|_| all);
+        }
         (!kept.steps.is_empty() || !kept.bodies.is_empty()).then_some(kept)
     }
 
@@ -126,26 +144,90 @@ impl KeptOnSolidcore {
     }
 }
 
+/// Whether the step `feature` is built in `now` as it was in `then`: nothing up to it was changed, nor
+/// anything else its build reads. A step added since brings parameters, components and bodies of its own.
+#[must_use]
+pub fn builds_as_then(then: &crate::Document, now: &crate::Document, feature: u64) -> bool {
+    let up_to = |doc: &crate::Document| doc.features.iter().position(|f| f.id == feature);
+    let Some(last) = up_to(now).filter(|last| up_to(then) == Some(*last)) else { return false };
+    let box_pick = |doc: &crate::Document, step: u64| doc.first_box_picks.contains(&step);
+    let components = |doc: &crate::Document| doc.components.iter().map(|c| (c.id, c.name.clone(), c.parent)).collect::<Vec<_>>();
+    now.params.starts_with(&then.params)
+        && now.text_params.starts_with(&then.text_params)
+        && (&now.units, now.marker, now.certify_geometry) == (&then.units, then.marker, then.certify_geometry)
+        && now.links == then.links
+        && now.configs == then.configs
+        && now.sheet == then.sheet
+        && now.plastic == then.plastic
+        && now.occurrences == then.occurrences
+        && now.assembly == then.assembly
+        && now.body_offsets == then.body_offsets
+        && now.cable_routes == then.cable_routes
+        && components(now).starts_with(&components(then))
+        && then.body_components.iter().all(|(body, component)| now.body_components.get(body) == Some(component))
+        && now.features.iter().zip(&then.features).take(last + 1).all(|(a, b)| a == b && box_pick(now, a.id) == box_pick(then, b.id))
+        && now.features.iter().take(last + 1).all(|step| reads_later_steps_as_then(then, now, step))
+}
+
+/// Whether what `step` reads of the steps after it is in `now` as it was in `then`: a pattern or mirror of
+/// features replays its sources wherever they are, and a frame member is built turned by its Rotate steps.
+fn reads_later_steps_as_then(then: &crate::Document, now: &crate::Document, step: &crate::Feature) -> bool {
+    use crate::FeatureKind;
+    match &step.kind {
+        FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. } if !features.is_empty() => {
+            crate::eval::replayed_sources(now, features) == crate::eval::replayed_sources(then, features)
+        }
+        FeatureKind::FrameMember { .. } => {
+            let turns = |doc: &crate::Document| {
+                let turns =
+                    doc.features.iter().filter(|f| matches!(&f.kind, FeatureKind::FrameMemberTurn { member, .. } if member.feature.0 == step.id));
+                turns.cloned().collect::<Vec<_>>()
+            };
+            turns(now) == turns(then)
+        }
+        _ => true,
+    }
+}
+
+/// Whether `doc` has steps its bodies don't show: after the timeline marker, suppressed, or as another
+/// configuration has them. How those come out on another kernel, a comparison of its bodies doesn't say.
+#[must_use]
+pub fn leaves_steps_out(doc: &crate::Document) -> bool {
+    doc.marker.is_some_and(|marker| marker < doc.features.len()) || !doc.configs.is_empty() || doc.features.iter().any(|step| step.suppressed)
+}
+
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 impl RunsOn {
     /// `kernel`, whatever the program is set to.
     #[must_use]
     pub fn only(kernel: WorkKernel) -> RunsOn {
-        RunsOn(Some(kernel), None)
+        RunsOn(Some(kernel), None, None)
     }
 
     /// The kernel new designs run on, and what an import makes: the one named for designs, with no
     /// other in its place; the program's where none is named.
     #[must_use]
     pub fn for_new_designs() -> RunsOn {
-        RunsOn(for_designs(), None)
+        RunsOn(for_designs(), None, None)
     }
 
     /// Solidcore alone, in the place of a kernel that can't build the design.
     #[must_use]
     pub fn solidcore_instead(of: InsteadOf) -> RunsOn {
-        RunsOn(Some(WorkKernel::solidcore()), Some(Arc::new(of)))
+        RunsOn(Some(WorkKernel::solidcore()), Some(Arc::new(of)), None)
+    }
+
+    /// This, where a kernel can't build the design: that was found in `doc`, as it is now. A save compares
+    /// with it what was changed since ([`KeptOnSolidcore::of`]).
+    #[must_use]
+    pub fn found_in(self, doc: &Arc<crate::Document>) -> RunsOn {
+        let found = self.1.is_some().then(|| match doc.runs_on.2 {
+            None => doc.clone(),
+            // One found in another holds no third.
+            Some(_) => Arc::new(crate::Document { runs_on: RunsOn::default(), ..(**doc).clone() }),
+        });
+        RunsOn(self.0, self.1, found.map(FoundIn))
     }
 
     /// The kernel this design would run on and what it can't build; `None` where the design runs on
@@ -163,14 +245,14 @@ impl RunsOn {
         for step in &mut of.steps {
             step.name = doc.feature(step.feature).map(|f| f.name.clone()).unwrap_or_default();
         }
-        RunsOn(self.0.clone(), Some(Arc::new(of)))
+        RunsOn(self.0.clone(), Some(Arc::new(of)), self.2.clone())
     }
 
     /// The kernel of the work this is called in ([`RunsOn::run`]): a design read for another one,
     /// as a linked design is, is built on the kernel of the design that asks for it.
     #[must_use]
     pub fn as_here() -> RunsOn {
-        RunsOn(work(), None)
+        RunsOn(work(), None, None)
     }
 
     /// The kernel's name; `None` for the program's.
@@ -434,6 +516,38 @@ mod tests {
         model.evaluate(&doc);
         assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().map(|r| &r.error).collect::<Vec<_>>());
         (doc, model, [a, b, cut])
+    }
+
+    /// A mirror made with the timeline rolled back copies a step that comes after it: what was found of the
+    /// mirror doesn't hold once that step is changed. Another step after it changes nothing of it.
+    #[test]
+    fn a_later_step_that_a_mirror_copies_counts_as_its_own() {
+        let mut then = Document::new("mirror of a later step");
+        let block = |corner: f64| serde_json::json!({"type": "box", "corner": [corner, 0.0, 0.0], "length": "10", "width": "10", "height": "10", "operation": "new_body"});
+        let source = feature(&mut then, block(0.0));
+        let other = feature(&mut then, block(20.0));
+        let mirror = feature(&mut then, serde_json::json!({"type": "mirror", "features": [source], "plane": {"type": "origin", "name": "YZ"}}));
+        let steps: Vec<crate::Feature> = [mirror, source, other].iter().map(|id| then.feature(*id).unwrap().clone()).collect();
+        then.features = steps.into();
+        let with_another = |changed: u64| {
+            let mut now = then.clone();
+            let steps: Vec<crate::Feature> = then
+                .features
+                .iter()
+                .map(|step| {
+                    if step.id == changed {
+                        crate::Feature { kind: serde_json::from_value(block(40.0)).unwrap(), ..step.clone() }
+                    } else {
+                        step.clone()
+                    }
+                })
+                .collect();
+            now.features = steps.into();
+            now
+        };
+        assert!(builds_as_then(&then, &then, mirror));
+        assert!(builds_as_then(&then, &with_another(other), mirror));
+        assert!(!builds_as_then(&then, &with_another(source), mirror));
     }
 
     #[test]

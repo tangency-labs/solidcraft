@@ -12,7 +12,7 @@ use solidcraft_doc::kernel_stamp::RunsOn;
 use solidcraft_doc::{Document, FeatureKind, Model, Visibility};
 use solidcraft_kernel::held_kernel::{WorkKernel, for_designs};
 
-use super::super::open_on_kernel::{Trial, kept_in};
+use super::super::open_on_kernel::{Trial, kept_in, untried};
 use super::{OpenChecks, OpenedEvaluation, opened_design, read_design};
 use crate::params::bool_;
 use crate::{Result, Session};
@@ -75,11 +75,11 @@ impl OpenSteps {
     /// can't build it, as `doc.open` does it.
     pub fn start(p: &Value, validation: solidcraft_kernel::Validation) -> Result<Option<OpenSteps>> {
         let Some(kernel) = for_designs() else { return Self::start_on(p, validation, RunsOn::default()) };
-        let known = p.get("path").and_then(Value::as_str).and_then(solidcraft_io::read_kept_on_solidcore);
-        if let Some(instead) = known.and_then(|known| known.of_kernel(&kernel)) {
-            let mut steps = Self::start_on(p, validation, RunsOn::solidcore_instead(instead))?;
+        let saved_on = p.get("path").and_then(Value::as_str).map(solidcraft_io::SavedOn::at).unwrap_or_default();
+        if let Some(on) = untried(&kernel, saved_on) {
+            let mut steps = Self::start_on(p, validation, on)?;
             if let Some(steps) = &mut steps {
-                let named = steps.doc.runs_on.naming_the_steps_of(&steps.doc);
+                let named = steps.doc.runs_on.naming_the_steps_of(&steps.doc).found_in(&steps.doc);
                 Arc::make_mut(&mut steps.doc).runs_on = named;
             }
             return Ok(steps);
