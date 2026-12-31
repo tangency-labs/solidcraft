@@ -1,0 +1,54 @@
+{
+  "area": "booleans",
+  "case": "36787-raise-pocket-floor-between-leaning-walls",
+  "sources": [
+    "tangency-labs/solidcraft#36787"
+  ],
+  "what": "a 30 x 30 x 9 plate with a pocket 1 deep, its outline two flat sides 2 apart in y and two round ends of radius 2 whose axes lean 9e-6 and 8e-6 rad; the pocket's floor is extruded 10 up and joined",
+  "calls": [
+    {
+      "op": "boolean_tagged",
+      "inputs": [
+        "b21",
+        "b25"
+      ],
+      "outputs": [
+        "b99"
+      ],
+      "params": {
+        "op": "union"
+      }
+    }
+  ],
+  "bodies": {
+    "b21": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b25": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "records": "36787-raise-pocket-floor-between-leaning-walls.bodies.json.gz",
+  "params": {},
+  "result": [
+    {
+      "body": "Base",
+      "made": "b99"
+    }
+  ],
+  "expected": {
+    "body_count": 1,
+    "faces": 12,
+    "volume_mm3": 8285.097335529232,
+    "source": "analytic",
+    "method": "the pocket (straight walls to 1e-5 mm) is filled and the outline stands 9 above the plate: outline = 4*2 + pi*2^2 = 8 + 4 pi; V = 30*30*9 + 9*(8 + 4 pi) = 8100 + 72 + 36 pi = 8285.0973. Faces: the pocket was cut with its second round end in two faces that meet at (16.636, 17.151), so its floor has 5 edges: 6 of the plate, 5 walls and 1 top = 12",
+    "sources": [
+      "tangency-labs/solidcraft#36787"
+    ],
+    "what": "a 30 x 30 x 9 plate with a pocket 1 deep, its outline two flat sides 2 apart in y and two round ends of radius 2 whose axes lean 9e-6 and 8e-6 rad; the pocket's floor is extruded 10 up and joined"
+  },
+  "operation_expressible": true,
+  "expressible": true
+}

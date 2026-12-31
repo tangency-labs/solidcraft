@@ -95,6 +95,7 @@ hole_countersink
   remap_refs: points.sketch
 hole_references
 hole_hardware
+hole_allowance
 thread
 thread_with_clearance
 shaft_spline
@@ -110,6 +111,10 @@ sweep_options
   sketches: [1, 2]
   remap_refs: path_sketch, sketch, target_features[0]
   remap_bodies: targets[0]
+sweep_square_to_faces
+  sketches: [1, 2]
+  remap_refs: path_sketch, sketch, target_features[0]
+  remap_bodies: orientation.faces.body, targets[0]
 shell
   remap_bodies: body
 dome
@@ -274,6 +279,8 @@ stitch
 thicken
   remap_refs: body_features[0], target_features[0]
   remap_bodies: bodies[0], targets[0]
+thicken_varying
+  remap_bodies: bodies[0], places_on
 surface_extrude
   sketches: [1]
   remap_refs: sketch

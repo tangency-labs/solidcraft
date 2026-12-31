@@ -1,0 +1,398 @@
+//! A fillet round the point where two round bars cross (#24180 W142, AlexanderMech 21 Dec): they touch,
+//! or almost, at one point between their ends, and the bead runs all the way round it.
+//!
+//! The two have no root edge. Seen along either bar the other lies on it as a round bar lies on a
+//! plate, so the legs are read as they are there (`lying_run`): from the corner under the bar's
+//! widest point, out along the one bar and up the side of the other. Between those four places the
+//! toes run on over the bars as two closed curves, one on each, and the face spans from the one to
+//! the other. The bead is a collar with that face, less both bars.
+
+use std::f64::consts::{PI, SQRT_2, TAU};
+
+use cad_geom::det::DetMath;
+use solidcraft_kernel::api::{Loop2, Plane, Region2, Vec2, Vec3};
+use solidcraft_kernel::{Body, BoolOp, EdgeSpec, FaceSpec, FaceSurface, SurfSpec, extrude_planar_regions, sew_touching_traced};
+
+use super::{
+    BuiltWeld, Picked, ROOT_GAP, Result, TOUCH, WeldBuildRefusal, WeldNotice, arr, cross, dot, face_surface, fillet_face, fillet_size, picked,
+    row_of, vadd, vscale, vsub, vunit,
+};
+use crate::weld::WeldSettings;
+use crate::weld_fillet::{FilletFace, FilletSize, row_spans};
+
+/// The least angle two bars cross at (its sine, 15 degrees): nearer in line they lie side by side.
+const LEAST_CROSSING: f64 = 0.258_819_045_102_520_74;
+/// Pieces of a toe curve over half the way round.
+const PIECES: usize = 24;
+/// Strips a convex or concave face is laid in, from toe to toe.
+const STRIPS: usize = 8;
+/// How far past each toe the face runs on into its bar, over its width.
+const PAST: f64 = 0.1;
+
+/// A round bar's skin: a point of its axis, the axis, its radius.
+type Bar = ([f64; 3], [f64; 3], f64);
+
+/// Where two bars cross: the first bar's point nearest the second, the way from the first to the
+/// second, how far apart they are there, and both bars.
+pub(super) struct Crossing {
+    at: [f64; 3],
+    out: [f64; 3],
+    gap: f64,
+    bars: [Bar; 2],
+    /// Their places among the parts.
+    pub(super) parts: [usize; 2],
+    /// The sine of the angle they cross at.
+    sine: f64,
+}
+
+/// The crossing the round faces picked name: two bars' sides, or one and the bar it crosses
+/// nearest. `None` for any other picks, bars that lie side by side, run into each other, or cross
+/// past an end of one.
+pub(super) fn crossing(line: &[Picked], parts: &[(&str, &Body)]) -> Option<Crossing> {
+    let bar = |part: usize, face: usize| match face_surface(parts.get(part)?.1, face)? {
+        FaceSurface::Cylinder { origin, axis, radius } => Some((arr(origin), arr(axis.vec()), radius)),
+        _ => None,
+    };
+    if line.is_empty() || line.iter().any(|p| p.edge) {
+        return None;
+    }
+    let first = line.first()?;
+    let one = bar(first.part, first.index)?;
+    match line.iter().find(|p| p.part != first.part) {
+        Some(p) => crossed([one, bar(p.part, p.index)?], [first.part, p.part], parts),
+        None => (0..parts.len())
+            .filter(|&o| o != first.part && !super::boxes_beyond(parts[first.part].1, parts[o].1, super::NEIGHBOUR_REACH))
+            .flat_map(|o| (0..parts[o].1.face_count()).map(move |f| (o, f)))
+            .filter_map(|(o, f)| crossed([one, bar(o, f)?], [first.part, o], parts))
+            .filter(|c| c.gap <= super::NEIGHBOUR_REACH)
+            .min_by(|a, b| a.gap.total_cmp(&b.gap)),
+    }
+}
+
+/// [`crossing`] of two bars' skins.
+fn crossed(bars: [Bar; 2], of: [usize; 2], parts: &[(&str, &Body)]) -> Option<Crossing> {
+    let [(o1, a1, r1), (o2, a2, r2)] = bars;
+    let square = cross(a1, a2);
+    let sine = dot(square, square).sqrt();
+    if sine < LEAST_CROSSING {
+        return None;
+    }
+    let n = vscale(square, 1.0 / sine);
+    let between = vsub(o2, o1);
+    let out = if dot(between, n) < 0.0 { vscale(n, -1.0) } else { n };
+    let gap = dot(between, out) - r1 - r2;
+    if gap < -TOUCH {
+        return None;
+    }
+    // the point of the first axis nearest the second
+    let along = dot(cross(between, a2), n) / sine;
+    let at = vadd(vadd(o1, vscale(a1, along)), vscale(out, r1));
+    // there each bar has its skin (its end is not short of the crossing), and it is the outside
+    let on = [(at, out), (vadd(at, vscale(out, gap)), vscale(out, -1.0))];
+    let faces_other = |k: usize| {
+        let (p, n) = on[k];
+        let body = parts[of[k]].1;
+        body.face_within(p.into(), 2.0 * TOUCH)
+            .ok()
+            .flatten()
+            .and_then(|f| body.face_normal_at(f, p.into()).ok().flatten())
+            .is_some_and(|m| dot(arr(m), n) > 0.99)
+    };
+    // (the second axis turned so that the way round from the first runs counter-clockwise about `out`)
+    let bars = [bars[0], (o2, if dot(out, n) < 0.0 { vscale(a2, -1.0) } else { a2 }, r2)];
+    (faces_other(0) && faces_other(1)).then_some(Crossing { at, out, gap: gap.max(0.0), bars, parts: of, sine })
+}
+
+/// The bead's toes and size on a crossing, worked out once for its curves.
+struct Collar<'c> {
+    on: &'c Crossing,
+    /// The leg on each bar.
+    legs: [f64; 2],
+    /// How far across each bar its toe lies down its side.
+    sides: [f64; 2],
+    /// How high the face bows over the line from toe to toe (negative: dips under it).
+    bow: f64,
+}
+
+impl Collar<'_> {
+    /// The point `across` the second bar and `other` across the first, `up` from the first's crest.
+    fn place(&self, across: f64, other: f64, up: f64) -> [f64; 3] {
+        let [(_, a1, _), (_, a2, _)] = self.on.bars;
+        let flat = vadd(vscale(a1, across / self.on.sine), vscale(a2, other / self.on.sine));
+        vadd(vadd(self.on.at, flat), vscale(self.on.out, up))
+    }
+
+    /// How far a bar's skin of radius `r` has dropped from its crest, `across` it.
+    fn drop(r: f64, across: f64) -> f64 {
+        r - (r * r - across * across).max(0.0).sqrt()
+    }
+
+    /// The two toes at `t` round the crossing (0 to a whole turn, from along the first bar).
+    fn toes(&self, t: f64) -> [[f64; 3]; 2] {
+        let [(_, _, r1), (_, _, r2)] = self.on.bars;
+        let (sin, cos) = (t.det_sin(), t.det_cos());
+        let (low, high) = (self.sides[0] * sin, self.sides[1] * cos);
+        [
+            self.place((r2 + self.legs[0]) * cos, low, -Self::drop(r1, low)),
+            self.place(high, (r1 + self.legs[1]) * sin, self.on.gap + Self::drop(r2, high)),
+        ]
+    }
+
+    /// The face's point `v` of the way from the first bar's toe (0) to the second's (1), and past
+    /// them, at `t`.
+    fn face(&self, t: f64, v: f64) -> [f64; 3] {
+        let [a, b] = self.toes(t);
+        let across = vsub(b, a);
+        let chord = vadd(a, vscale(across, v));
+        if self.bow == 0.0 || !(0.0..=1.0).contains(&v) {
+            return chord;
+        }
+        // out of the bead: square to the line from toe to toe and to the way round
+        let step = 1.0e-3;
+        let middle = |t: f64| {
+            let [a, b] = self.toes(t);
+            vscale(vadd(a, b), 0.5)
+        };
+        let round = vsub(middle(t + step), middle(t - step));
+        let Some(n) = vunit(cross(round, across)) else { return chord };
+        let away = vsub(middle(t), self.on.at);
+        let n = if dot(n, away) < 0.0 { vscale(n, -1.0) } else { n };
+        vadd(chord, vscale(n, 4.0 * self.bow * v * (1.0 - v)))
+    }
+
+    /// Whether the face between the toes stays off both bars.
+    fn clears(&self) -> bool {
+        (0..48).all(|k| {
+            let t = TAU * f64::from(k) / 48.0;
+            [0.1, 0.3, 0.5, 0.7, 0.9].into_iter().all(|v| {
+                let p = self.face(t, v);
+                self.on.bars.iter().all(|&(o, a, r)| {
+                    let w = vsub(p, o);
+                    let off = vsub(w, vscale(a, dot(w, a)));
+                    dot(off, off).sqrt() > r
+                })
+            })
+        })
+    }
+
+    /// The collar: the solid inside the face, run on into both bars past the toes and from there
+    /// straight on, to a flat end inside each.
+    fn tool(&self) -> Result<Body> {
+        let [(_, _, r1), (_, _, r2)] = self.on.bars;
+        let past = [0.0, 1.0].map(|v: f64| if v < 0.5 { -PAST } else { 1.0 + PAST });
+        // the flat ends: under all of the lower curve, over all of the upper one
+        let up = |p: [f64; 3]| dot(vsub(p, self.on.at), self.on.out);
+        let levels = |v: f64| (0..4 * PIECES).map(move |k| TAU * k as f64 / (4 * PIECES) as f64).map(move |t| (t, v));
+        let low = levels(past[0]).map(|(t, v)| up(self.face(t, v))).fold(f64::INFINITY, f64::min) - 0.1 * r1.min(r2);
+        let high = levels(past[1]).map(|(t, v)| up(self.face(t, v))).fold(f64::NEG_INFINITY, f64::max) + 0.1 * r1.min(r2);
+        if low <= -2.0 * r1 || high >= self.on.gap + 2.0 * r2 {
+            return Err(WeldBuildRefusal::NotBuiltYet("a fillet as large as the bars it runs round"));
+        }
+        let level = |p: [f64; 3], to: f64| vadd(p, vscale(self.on.out, to - up(p)));
+        let strips = if self.bow == 0.0 { 1 } else { STRIPS };
+        let mut rails: Vec<Box<dyn Fn(f64) -> [f64; 3] + '_>> = Vec::new();
+        rails.push(Box::new(move |t| level(self.face(t, past[0]), low)));
+        rails.push(Box::new(move |t| self.face(t, past[0])));
+        if strips > 1 {
+            for k in 0..=strips {
+                rails.push(Box::new(move |t| self.face(t, k as f64 / strips as f64)));
+            }
+        }
+        rails.push(Box::new(move |t| self.face(t, past[1])));
+        rails.push(Box::new(move |t| level(self.face(t, past[1]), high)));
+        // each rail in two halves, so every face has edges of its own
+        let halves: Vec<[EdgeSpec; 2]> = rails.iter().map(|rail| [half(rail.as_ref(), 0.0), half(rail.as_ref(), PI)]).collect();
+        let mut faces = Vec::new();
+        for (pair, rail) in halves.windows(2).zip(rails.windows(2)) {
+            let ([low, high], [on_low, on_high]) = (pair, rail) else { continue };
+            for (k, (a, b)) in low.iter().zip(high).enumerate() {
+                let (from, to) = (PI * k as f64, PI * (k + 1) as f64);
+                let end = |t: f64| (Vec3::from(on_low(t)), Vec3::from(on_high(t)));
+                let ((a0, b0), (a1, b1)) = (end(from), end(to));
+                faces.push(FaceSpec {
+                    loops: vec![vec![a.clone(), EdgeSpec::Line { a: a1, b: b1 }, b.reversed(), EdgeSpec::Line { a: b0, b: a0 }]],
+                    surface: SurfSpec::Ruled { a: a.clone(), b: b.clone() },
+                    probe: None,
+                });
+            }
+        }
+        // the flat ends, each looking out of the collar
+        let (Some([b1, b2]), Some([t1, t2])) = (halves.first(), halves.last()) else {
+            return Err(WeldBuildRefusal::NotBuiltYet("a fillet round these bars"));
+        };
+        faces.push(FaceSpec { loops: vec![vec![b2.reversed(), b1.reversed()]], surface: SurfSpec::Plane, probe: None });
+        faces.push(FaceSpec { loops: vec![vec![t1.clone(), t2.clone()]], surface: SurfSpec::Plane, probe: None });
+        Ok(sew_touching_traced(&faces)?.0)
+    }
+
+    /// The radius round the crossing inside which the bars are nearer than a root gap: left out, for
+    /// the bead would close to nothing there. None for bars that far apart already.
+    fn core(&self) -> Option<f64> {
+        let left = ROOT_GAP - self.on.gap;
+        if left <= 0.0 {
+            return None;
+        }
+        let [(_, a1, r1), (_, a2, r2)] = self.on.bars;
+        // how fast they part, the slowest way: between the bars where they cross at a slant
+        let beside = cross(self.on.out, a1);
+        let slowest = (0..180)
+            .map(|k| {
+                let t = PI * f64::from(k) / 180.0;
+                let d = vadd(vscale(a1, t.det_cos()), vscale(beside, t.det_sin()));
+                let across = |a: [f64; 3]| 1.0 - dot(d, a) * dot(d, a);
+                across(a1) / (2.0 * r1) + across(a2) / (2.0 * r2)
+            })
+            .fold(f64::INFINITY, f64::min);
+        Some((left / slowest).sqrt())
+    }
+}
+
+/// Half a turn of the closed curve `rail` from `from`, in [`PIECES`] cubic pieces along its rates.
+fn half(rail: &dyn Fn(f64) -> [f64; 3], from: f64) -> EdgeSpec {
+    let h = PI / PIECES as f64;
+    let step = 1.0e-4;
+    // (the join of the two halves is one point, not two a rounding apart)
+    let at = |k: usize| if from > 0.0 && k == PIECES { 0.0 } else { from + h * k as f64 };
+    let arm = |k: usize| vscale(vsub(rail(at(k) + step), rail(at(k) - step)), h / 3.0 / (2.0 * step));
+    let mut ctrl = vec![Vec3::from(rail(at(0)))];
+    for k in 0..PIECES {
+        let (p, q) = (rail(at(k)), rail(at(k + 1)));
+        ctrl.extend([vadd(p, arm(k)), vsub(q, arm(k + 1)), q].map(Vec3::from));
+    }
+    EdgeSpec::Chain { degree: 3, ctrl: ctrl.into() }
+}
+
+/// The fillet of `s` round the crossing its picks name, with its From/To and intermittent lengths
+/// laid along the middle of its face, from along the first bar picked. `None` where the picks name
+/// no crossing ([`crossing`]).
+/// shortcut: square ends, no blended toes, the same bead on both sides of the bars; upgrade when a
+/// crossing is asked for with them.
+pub(super) fn fillet_round(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Result<BuiltWeld>> {
+    if s.weld_type != "fillet" {
+        return None;
+    }
+    let line = picked(s, "line", parts).ok()?;
+    let on = crossing(&line, parts)?;
+    Some(build(s, parts, &on))
+}
+
+fn build(s: &WeldSettings, parts: &[(&str, &Body)], on: &Crossing) -> Result<BuiltWeld> {
+    let _span = solidcraft_profile::span("weld", "fillet_round_crossing");
+    let [(_, _, r1), (_, _, r2)] = on.bars;
+    // a bar is as thick as it is wide
+    if let Some(limit) = crate::weld_joints::max_gap(s, Some(2.0 * r1.min(r2)))
+        && on.gap > limit.mm + super::GAP_SLACK
+    {
+        return Err(WeldBuildRefusal::TooFarApart { gap: on.gap, max: limit.mm, what: "a fillet weld", standard: limit.source });
+    }
+    let face = fillet_face(s);
+    let (bow, dip) = match face {
+        FilletFace::Flat => (0.0, 0.0),
+        FilletFace::Convex { height } => (height, 0.0),
+        FilletFace::Concave { depth } => (-depth, depth),
+    };
+    let size = fillet_size(s)?;
+    let legs = match size {
+        FilletSize::Legs(legs) => legs,
+        FilletSize::Throat(a) => [(a + dip) * SQRT_2; 2],
+    };
+    // a leg goes no farther down a bar's side than three quarters of the way to its middle: past
+    // that the collar's flat end would come out of the bar's side
+    let largest = 0.75 * r1.min(r2);
+    if legs.iter().any(|z| *z > largest) {
+        let fits = |v: f64| (v * 10.0).floor() / 10.0;
+        return Err(match size {
+            FilletSize::Throat(a) => WeldBuildRefusal::TooLarge { key: "a", asked: a, fits: fits(largest / SQRT_2 - dip) },
+            FilletSize::Legs([z, _]) => WeldBuildRefusal::TooLarge { key: "z", asked: z, fits: fits(largest) },
+        });
+    }
+    let across = |r: f64, z: f64| (r * r - (r - z) * (r - z)).sqrt();
+    let collar = Collar { on, legs, sides: [across(r1, legs[0]), across(r2, legs[1])], bow };
+    if !collar.clears() {
+        return Err(WeldBuildRefusal::NotBuiltYet("a face that dips into the bars it runs round: set a smaller depth"));
+    }
+    // both toes lie on their bars all the way round (a bar that ends too near the crossing)
+    let held =
+        |t: f64| collar.toes(t).into_iter().zip(on.parts).all(|(p, part)| parts[part].1.face_within(p.into(), 2.0 * TOUCH).ok().flatten().is_some());
+    if !(0..16).all(|k| held(TAU * f64::from(k) / 16.0)) {
+        return Err(WeldBuildRefusal::Picks("a bar ends too near the crossing for the bead to run round it: set a smaller size"));
+    }
+    let cut = |a: &Body, b: &Body| solidcraft_kernel::boolean(a, b, BoolOp::Cut)?.ok_or(WeldBuildRefusal::NotBuiltYet("a fillet round these bars"));
+    let mut bead = collar.tool()?;
+    if let Some(radius) = collar.core() {
+        let reach = r1 + r2;
+        let core = solidcraft_kernel::cylinder(vsub(on.at, vscale(on.out, reach)).into(), on.out.into(), radius, 2.0 * reach + on.gap)?;
+        bead = cut(&bead, &core)?;
+    }
+    for part in on.parts {
+        bead = cut(&bead, parts[part].1)?;
+    }
+    lengths(s, &collar, bead)
+}
+
+/// `bead` whole, or its From/To and intermittent lengths, with what the Weld panel shows of them.
+fn lengths(s: &WeldSettings, collar: &Collar, bead: Body) -> Result<BuiltWeld> {
+    const STEPS: usize = 144;
+    let middle = |k: usize| collar.face(TAU * k as f64 / STEPS as f64, 0.5);
+    let mut course = vec![(0.0, middle(0))];
+    for k in 1..=STEPS {
+        if let Some(&(run, last)) = course.last() {
+            let (next, step) = (middle(k), vsub(middle(k), last));
+            course.push((run + dot(step, step).sqrt(), next));
+        }
+    }
+    let length = course.last().map_or(0.0, |c| c.0);
+    let mut notices = vec![WeldNotice::PathLength { length }];
+    if s.size.contains_key("s") {
+        notices.push(WeldNotice::PenetrationNotDrawn);
+    }
+    let Some(row) = row_of(s, 0.0, false) else {
+        notices.push(WeldNotice::AllAround);
+        return Ok(BuiltWeld { bodies: vec![bead], notices });
+    };
+    let mut told = Vec::new();
+    let laid = row_spans(&row, length, 1, &mut told)?;
+    // the point `run` along the middle of the face
+    let at = |run: f64| {
+        let k = course.partition_point(|c| c.0 < run).clamp(1, STEPS);
+        let ((from, p), (to, q)) = (course[k - 1], course[k]);
+        vadd(p, vscale(vsub(q, p), ((run - from) / (to - from).max(1e-12)).clamp(0.0, 1.0)))
+    };
+    let [(_, a1, r1), (_, _, r2)] = collar.on.bars;
+    let (out, centre) = (collar.on.out, collar.on.at);
+    let frame = Plane { origin: centre.into(), x: a1.into(), y: cross(out, a1).into() };
+    let (tall, wide) = (2.0 * (r1 + r2) + collar.on.gap, 4.0 * (r1 + r2) / collar.on.sine);
+    let flat = |p: [f64; 3]| {
+        let w = vsub(p, centre);
+        let (x, y) = (dot(w, a1), dot(w, cross(out, a1)));
+        let far = wide / (x * x + y * y).sqrt().max(1e-9);
+        Vec2::new(x * far, y * far)
+    };
+    let mut bodies = Vec::new();
+    for l in laid.iter().filter(|l| !l.skip) {
+        let [from, to] = l.span.map(|f| f * length);
+        if to - from > length - TOUCH {
+            bodies.push(bead.clone());
+            continue;
+        }
+        // a wedge out from the crossing over the length, its rim in steps shorter than a twelfth of
+        // the way round
+        let steps = ((to - from) / length * 24.0).ceil().max(1.0) as usize;
+        let mut rim = vec![Vec2::new(0.0, 0.0)];
+        rim.extend((0..=steps).map(|k| flat(at(from + (to - from) * k as f64 / steps as f64))));
+        let wedge = Region2 { outer: Loop2::polygon(&rim), holes: Vec::new() };
+        let wedge = extrude_planar_regions(&frame, &[wedge], -tall, tall)?;
+        bodies.extend(solidcraft_kernel::boolean(&bead, &wedge, BoolOp::Intersect)?);
+    }
+    if s.extent.is_some() {
+        notices.push(WeldNotice::PathCourse { points: course.iter().step_by(4).copied().collect() });
+    }
+    notices.extend(told.into_iter().map(WeldNotice::Fillet));
+    Ok(BuiltWeld { bodies, notices })
+}
+
+/// Whether the picks of a fillet name two crossing bars, for the weld type the clicks mean and for
+/// what the panel offers: such a weld runs closed round the crossing.
+pub(super) fn closed_round(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
+    s.weld_type == "fillet" && row_of(s, 0.0, false).is_none() && picked(s, "line", parts).is_ok_and(|line| crossing(&line, parts).is_some())
+}
