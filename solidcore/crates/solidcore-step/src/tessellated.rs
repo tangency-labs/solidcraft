@@ -238,11 +238,12 @@ pub(crate) struct Places {
 
 impl Places {
     fn clear(&mut self) {
-        for at in self.used.drain(..) {
-            if let Some(place) = self.of.get_mut(at) {
+        for at in &self.used {
+            if let Some(place) = self.of.get_mut(*at) {
                 *place = 0;
             }
         }
+        self.used.clear();
     }
 }
 
