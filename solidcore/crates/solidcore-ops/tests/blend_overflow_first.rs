@@ -1590,9 +1590,9 @@ fn a_three_edge_corner_fillet_crossing_blind_holes_matches_fillet_first() {
             ff.counts().unwrap()[0],
             "r={radius}"
         );
-        // 7 prism + 3 fillet rounds + 1 spherical corner patch + 4 hole faces (2 blind holes);
-        // #43574 ends the E1 round cleanly on the 4.92° neighbouring wall without a cap face.
-        assert_eq!(hf.counts().unwrap()[0], 15, "r={radius}");
+        // 7 prism + 3 fillet rounds + 1 spherical corner patch + 4 hole faces (2 blind holes) +
+        // the cap where the E1 round ends square on the 4.92° neighbouring wall.
+        assert_eq!(hf.counts().unwrap()[0], 16, "r={radius}");
         assert!(
             (vf - vr).abs() <= 1e-8 * vr,
             "r={radius}: holes-first {vf} vs fillet-first {vr}"
@@ -1608,11 +1608,11 @@ fn a_three_edge_corner_with_single_hole_subsets_and_chord_matches_fillet_first()
     session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
     let (_, pick_pts, holes) = corner_prism_43975();
     // Single-hole and no-hole controls at R = 1.7359
-    // (7 prism + 3 rounds + 1 corner patch + 2 faces per blind hole).
+    // (7 prism + 3 rounds + 1 corner patch + 1 cap + 2 faces per blind hole).
     for (label, subset, want_faces) in [
-        ("H1 only", &holes[..1], 13usize),
-        ("H2 only", &holes[1..], 13usize),
-        ("no holes", &holes[..0], 11usize),
+        ("H1 only", &holes[..1], 14usize),
+        ("H2 only", &holes[1..], 14usize),
+        ("no holes", &holes[..0], 12usize),
     ] {
         let (prism_hf, _, _) = corner_prism_43975();
         let hf = cut_blind_holes(prism_hf, subset);

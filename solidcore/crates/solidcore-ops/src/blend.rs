@@ -4105,7 +4105,7 @@ fn overflow_first_split(
         contract,
         trim,
     );
-    let mut first = match pass_or_refuse(k, &mut fresh, lead_pass)? {
+    let first = match pass_or_refuse(k, &mut fresh, lead_pass)? {
         Ok(made) => made.faces,
         // carried on straight past its end, the round going first can miss the face it is to end
         // on, where the pick it runs on into turns away: the ball rolled along both does not
@@ -4131,11 +4131,6 @@ fn overflow_first_split(
         }
         Err(e) => return Ok(Err(e)),
     };
-    // the rounds' own faces: a wall that the first rounds end on is made anew too, and a round of
-    // the second pass that ends at a smooth vertex of it meets no round there (#43530)
-    if let Some(log) = &k.blend_face_log {
-        first.retain(|f| log.sessions.iter().flatten().any(|m| m.face == *f));
-    }
     let (mut rest_edges, mut rest_sizes, mut rest_turns, mut rest_survived, mut rest_dropped) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for i in rest {
