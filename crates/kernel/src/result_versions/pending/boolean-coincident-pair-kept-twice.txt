@@ -1,0 +1,1 @@
+boolean: a cut, join or intersection whose merge keeps a face on each of two planes the intersection took for one coincident pair loses the piece thinner than the tolerance that the two faces close by themselves, or, where that sliver is part of the body or all that is left, is refused naming the cause, instead of returned as two solids that are not manifold (#35697)
