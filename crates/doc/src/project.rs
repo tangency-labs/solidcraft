@@ -9578,17 +9578,13 @@ mod projection_cache_tests {
     #[test]
     #[cfg(feature = "solidcore")]
     fn an_edges_curve_is_read_from_the_kernel_that_holds_its_body() {
-        use crate::kernel::{BoolOp, boolean, cylinder};
+        use crate::midsurface::tests::no_record;
         use crate::sheet_surface_shadow::tests::sampled_once::{Gives, hold_giving};
-        use solidcraft_kernel::api::record::brep::Curve;
+        use solidcraft_kernel::api::{EdgeExact, record::brep::Curve};
         let named = |body: &crate::kernel::Body| crate::ModelBody::new("Part".into(), body.clone(), 1);
-        let shaft = cylinder(Vec3::new(0.0, 0.0, -20.0), Vec3::Z, 5.0, 40.0).unwrap();
-        let across = cylinder(Vec3::new(-20.0, 0.0, 0.0), Vec3::X, 3.0, 40.0).unwrap();
-        let drilled = boolean(&shaft, &across, BoolOp::Cut).unwrap().unwrap();
-        let mut bodies: Vec<(&str, crate::kernel::Body)> = outlined_bodies().into_iter().map(|of| (of.what, of.body)).collect();
-        bodies.push(("a shaft drilled across", drilled));
-        let (mut lines, mut circles, mut splines, mut traced) = (0, 0, 0, 0);
-        for (what, body) in &bodies {
+        let bodies = outlined_bodies();
+        let (mut lines, mut circles, mut splines) = (0, 0, 0);
+        for Outlined { what, body, .. } in &bodies {
             let own = named(body);
             let held = hold_giving(body, Gives { record: false, ..Gives::ALL });
             let read = named(&held);
@@ -9597,12 +9593,7 @@ mod projection_cache_tests {
             for e in 0..body.edge_count() {
                 let curves = edge_curves(Some(&own), e);
                 assert_eq!(edge_curves(Some(&read), e), curves, "{what}, edge {e}");
-                let [WireCurve { curve, interval }] = curves.as_slice() else {
-                    let given = body.edge_exact(e).unwrap().curve;
-                    assert!(curves.is_empty() && matches!(given, Curve::SurfaceIntersection { .. }), "{what}, edge {e}: {given:?}");
-                    traced += 1;
-                    continue;
-                };
+                let [WireCurve { curve, interval }] = curves.as_slice() else { panic!("{what}, edge {e}: {curves:?}") };
                 match curve {
                     Curve::Line { .. } => lines += 1,
                     Curve::Circle { .. } => {
@@ -9628,7 +9619,19 @@ mod projection_cache_tests {
             assert!(edge_curves(Some(&read), body.edge_count()).is_empty(), "{what}: past the last edge");
             assert_eq!(held.held_record_reads(), before, "{what}: {:?}", crate::kernel::record_reads().sites);
         }
-        assert!(lines > 0 && circles > 0 && splines > 0 && traced > 0, "{lines} lines, {circles} circles, {splines} splines, {traced} traced");
+        // The block has 12 lines; each of four shafts a seam and two rims; the bored block 13 lines and
+        // two rims; the arch four lines and two cubics; the vase two rims and its profile as the seam.
+        assert_eq!((lines, circles, splines), (33, 12, 3));
+        // An edge known only as where two surfaces meet has no curve of its own to give.
+        let block = &bodies[0].body;
+        let side = block.face_exact(0).unwrap().surface;
+        let met = |e: usize| {
+            let EdgeExact { curve, form, interval } = block.edge_exact(e).unwrap();
+            let surfaces = [Box::new(side.clone()), Box::new(side.clone())];
+            EdgeExact { curve: Curve::SurfaceIntersection { surfaces, leader: Box::new(curve), tolerance: 1e-6 }, form, interval }
+        };
+        let traced = named(&no_record::hold_along(block, (0..block.edge_count()).map(met).collect()));
+        assert!((0..block.edge_count()).all(|e| edge_curves(Some(&traced), e).is_empty()));
         let at = [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z];
         let mesh = solidcraft_kernel::mesh_body(&at, &[[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]]).unwrap();
         assert!(edge_curves(Some(&named(&mesh)), 0).is_empty());
