@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use solidcraft_derive::json;
 use solidcraft_doc::drawing::view::{View, ViewKind, ViewPlace};
 use solidcraft_doc::drawing_view::{ViewDirection, ViewOverrides};
@@ -1175,6 +1176,73 @@ fn a_notes_wrap_width_is_added_edited_and_taken_off() {
     assert_eq!(one_line["record"].get("wrap_mm"), None, "{one_line}");
     let (wide, high) = tall(&one_line);
     assert!(wide > 60.0 && high < 5.0, "{one_line}: one line again");
+}
+
+/// A plate in a component with three holes, drawn by a view of the configuration that has them
+/// while the design is in the one that doesn't. A note's edge, corner and branches picked on that
+/// view name the view's own edges: the design has no edge of a hole's number.
+#[test]
+fn a_notes_picks_on_a_view_of_another_configuration_name_that_configurations_edges() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Part"}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 20, "body_name": "Plate"}));
+    let mut holes = Vec::new();
+    for [x, z] in [[10, 5], [30, 15], [50, 5]] {
+        run(&mut s, "solid.hole", json!({"position": [x, 0, z], "direction": [0, 1, 0], "diameter": 4}));
+        holes.push(s.doc.features.last().unwrap().name.clone());
+    }
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "config.configure", json!({"features": holes}));
+    let off: serde_json::Map<String, Value> = holes.iter().map(|hole| (format!("suppress:{hole}"), json!(true))).collect();
+    run(&mut s, "config.row", json!({"name": "Plain", "values": off}));
+    // The front rims' numbers, as the drilled configuration has them.
+    let rims: Vec<usize> = {
+        let state = s.model.state();
+        let edges = &state.body("Plate").unwrap().mesh().edges;
+        [[10.0, 5.0], [30.0, 15.0], [50.0, 5.0]]
+            .map(|[x, z]: [f64; 2]| {
+                let on_rim = |p: &solidcraft_kernel::api::Vec3| p.y.abs() < 1e-9 && ((p.x - x).det_hypot(p.z - z) - 2.0).abs() < 1e-3;
+                edges.iter().position(|line| line.iter().all(on_rim)).unwrap()
+            })
+            .to_vec()
+    };
+    run(&mut s, "config.activate", json!({"row": "Plain"}));
+    run(&mut s, "drawing.create", json!({}));
+    let base = json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [200, 150], "configuration": "Default"});
+    let view = run(&mut s, "drawing.view.base", base)["view"].clone();
+    let edge = |rim: usize| json!({"body": "Plate", "index": rims[rim], "path": [part]});
+    let corner = |rim: usize| json!({"centre": {"body": "Plate", "index": rims[rim]}});
+
+    let anchor = json!({"corner": {"view": view, "corner": {"centre": {"body": "Plate", "index": rims[0]}, "path": [part]}}});
+    let added = run(&mut s, ADD, json!({"anchor": anchor, "at": [60, 40], "content": "Drill", "branches": [{"edge": edge(1)}]}));
+    assert_eq!(added["status"], "ok", "{added}");
+    ends_at(&added, [10.0, 0.0, 5.0]);
+    assert_eq!(added["branches"][0]["status"], "ok", "{added}");
+    let branches = json!({"add": [{"edge": edge(2)}, {"corner": {"centre": corner(2)["centre"], "path": [part]}}]});
+    run(&mut s, "drawing.note.edit", json!({"note": added["note"], "set": {"branches": branches}}));
+    let read = run(&mut s, INSPECT, json!({"note": added["note"]}));
+    let found = read["branches"].as_array().unwrap();
+    assert_eq!(found.len(), 3, "{read}");
+    // Each leader ends on its own hole's rim, or on its centre.
+    for (branch, x) in found.iter().zip([30.0, 50.0, 50.0]) {
+        assert_eq!(branch["status"], "ok", "{read}");
+        assert!((branch["point"][0].as_f64().unwrap() - x).abs() < 2.0 + 1e-6, "{read}");
+    }
+    let anchor = json!({"edge": {"view": view, "edge": edge(1)}});
+    let on_rim = run(&mut s, ADD, json!({"anchor": anchor, "at": [60, 20], "content": "Deburr"}));
+    assert_eq!(on_rim["status"], "ok", "{on_rim}");
+    // A point is given where the design places the part, also on a view that draws it exploded.
+    run(&mut s, "occurrence.copy", json!({"occurrence": part, "translate": [100, 0, 0]}));
+    let apart = run(&mut s, "explode.create", json!({"name": "Apart", "moves": [{"occurrence": part, "translate": [0, 0, 100]}]}));
+    run(&mut s, "explode.show", json!({"view": null}));
+    run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"exploded": apart["view"]}}));
+    let anchor = json!({"edge": {"view": view, "edge": {"point": [12, 0, 5], "path": [part]}}});
+    let exploded = run(&mut s, ADD, json!({"anchor": anchor, "at": [60, 0], "content": "Apart"}));
+    assert_eq!(exploded["status"], "ok", "{exploded}");
+    let anchor = json!({"corner": {"view": view, "corner": {"centre": {"point": [12, 0, 5]}, "path": [part]}}});
+    let centre = run(&mut s, ADD, json!({"anchor": anchor, "at": [60, -20], "content": "Apart"}));
+    assert_eq!(centre["status"], "ok", "{centre}");
+    assert_eq!(s.doc.configs.active_row().map(|row| row.name.as_str()), Some("Plain"), "the design stays as it was");
 }
 
 /// A note's rotation is set when it is added, kept as a view's turn is, read back by inspect, changed
