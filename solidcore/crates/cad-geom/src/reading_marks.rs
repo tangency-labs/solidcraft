@@ -271,8 +271,9 @@ pub struct AngleSide {
 }
 
 /// Where the angle `angle` (radians) between `a` and `b` is drawn, and whether that is where the
-/// two meet. They meet for the eye only near what was picked: within `reach` of both picks, where
-/// it is given. Otherwise the arc stands at the first pick. Of the directions along the two that
+/// two meet. They meet for the eye only near what was picked: no farther from either pick than the
+/// two things reach from each other, which `ends` are the farthest points of (`None`: one of them
+/// runs on for ever). Otherwise the arc stands at the first pick. Of the directions along the two that
 /// open by `angle`, the arc takes the ones that lie on the picked things. `None` where the numbers
 /// make no angle.
 #[must_use]
@@ -280,8 +281,9 @@ pub fn angle_mark(
     a: &AngleSide,
     b: &AngleSide,
     angle: f64,
-    reach: Option<f64>,
+    ends: Option<(Vec3, Vec3)>,
 ) -> Option<(ArcMark, bool)> {
+    let reach = ends.map(|(p, q)| p.dist(q));
     let near = |p: &Vec3| {
         let within =
             |side: &AngleSide| reach.is_none_or(|reach| p.dist(side.picked) <= reach + MEETS);
@@ -457,6 +459,11 @@ mod tests {
         Vec3::new(x, y, z)
     }
 
+    /// Two things that reach `far` from each other.
+    fn apart(far: f64) -> (Vec3, Vec3) {
+        (Vec3::ZERO, v(0.0, far, 0.0))
+    }
+
     fn face(normal: Vec3, picked: Vec3) -> AngleSide {
         AngleSide {
             slope: Slope::Plane(normal),
@@ -565,7 +572,7 @@ mod tests {
             face(Vec3::Z, v(30.0, 20.0, 10.0)),
             face(Vec3::X, v(60.0, 22.0, 5.0)),
         );
-        let (mark, meets) = angle_mark(&top, &side, FRAC_PI_2, Some(80.0)).unwrap();
+        let (mark, meets) = angle_mark(&top, &side, FRAC_PI_2, Some(apart(80.0))).unwrap();
         assert!(
             meets && mark.centre.dist(v(60.0, 21.0, 10.0)) < 1e-12,
             "{mark:?}"
@@ -576,7 +583,7 @@ mod tests {
         );
         assert_shows(&mark, FRAC_PI_2);
         // The other way round it starts on the side.
-        let (mark, _) = angle_mark(&side, &top, FRAC_PI_2, Some(80.0)).unwrap();
+        let (mark, _) = angle_mark(&side, &top, FRAC_PI_2, Some(apart(80.0))).unwrap();
         assert!(mark.from.dist(v(0.0, 0.0, -1.0)) < 1e-12, "{mark:?}");
     }
 
@@ -588,7 +595,7 @@ mod tests {
             face(Vec3::Z, v(30.0, 20.0, 10.0)),
             face(slope, v(58.0, 20.0, 9.0)),
         );
-        let (mark, meets) = angle_mark(&top, &chamfer, FRAC_PI_4, Some(80.0)).unwrap();
+        let (mark, meets) = angle_mark(&top, &chamfer, FRAC_PI_4, Some(apart(80.0))).unwrap();
         assert!(
             meets && mark.centre.dist(v(57.0, 20.0, 10.0)) < 1e-9,
             "{mark:?}"
@@ -598,7 +605,7 @@ mod tests {
             mark.direction(FRAC_PI_4).dot(slope).abs() < 1e-9,
             "along the chamfer: {mark:?}"
         );
-        let (mark, _) = angle_mark(&top, &chamfer, 3.0 * FRAC_PI_4, Some(80.0)).unwrap();
+        let (mark, _) = angle_mark(&top, &chamfer, 3.0 * FRAC_PI_4, Some(apart(80.0))).unwrap();
         assert_shows(&mark, 3.0 * FRAC_PI_4);
     }
 
@@ -636,7 +643,7 @@ mod tests {
                 0.0,
             ),
         ] {
-            let (mark, meets) = angle_mark(&a, &b, angle, Some(80.0)).unwrap();
+            let (mark, meets) = angle_mark(&a, &b, angle, Some(apart(80.0))).unwrap();
             assert!(!meets && mark.centre == first, "{a:?} {b:?}: {mark:?}");
             assert_shows(&mark, angle);
         }
@@ -648,7 +655,7 @@ mod tests {
             edge(Vec3::Z, v(10.0, 10.0, 4.0)),
             face(Vec3::Z, v(20.0, 10.0, 0.0)),
         );
-        let (mark, meets) = angle_mark(&up, &floor, FRAC_PI_2, Some(50.0)).unwrap();
+        let (mark, meets) = angle_mark(&up, &floor, FRAC_PI_2, Some(apart(50.0))).unwrap();
         assert!(
             meets && mark.centre.dist(v(10.0, 10.0, 0.0)) < 1e-12,
             "{mark:?}"
@@ -665,7 +672,7 @@ mod tests {
             edge(Vec3::X, v(20.0, 0.0, 0.0)),
             edge(v(0.0, -1.0, 0.0), v(0.0, 30.0, 0.0)),
         );
-        let (mark, meets) = angle_mark(&a, &b, FRAC_PI_2, Some(60.0)).unwrap();
+        let (mark, meets) = angle_mark(&a, &b, FRAC_PI_2, Some(apart(60.0))).unwrap();
         assert!(meets && mark.centre.len() < 1e-12, "{mark:?}");
         assert!(
             mark.from.dist(Vec3::X) < 1e-12 && mark.across.dist(Vec3::Y) < 1e-12,

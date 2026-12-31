@@ -316,7 +316,7 @@ fn between(st: &ModelState, sels: [&Sel; 2], items: [&Item; 2]) -> Option<Measur
     let (a, b) = (side(sels[0], items[0])?, side(sels[1], items[1])?);
     // The two meet for the eye no farther off than they reach themselves. An axis runs on for ever.
     let endless = sels.iter().any(|sel| matches!(sel, Sel::Axis { .. }));
-    let reach = if endless { None } else { farthest(&items[0].geo, &items[1].geo).map(|(p, q, _)| p.dist(q)) };
-    let (mark, meets) = reading_marks::angle_mark(&a, &b, angle, reach)?;
+    let ends = if endless { None } else { farthest(&items[0].geo, &items[1].geo).map(|(p, q, _)| (p, q)) };
+    let (mark, meets) = reading_marks::angle_mark(&a, &b, angle, ends)?;
     Some(MeasureDrawing::Arc { mark, radius: None, meets })
 }

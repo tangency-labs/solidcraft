@@ -304,7 +304,7 @@ pub fn measure_bodies(
     let (mut volume, mut area, mut mass) = (0.0, 0.0, 0.0);
     let mut moment = Vec3::ZERO;
     // Each closed body's volume times its centre.
-    let mut volume_moment = Vec3::ZERO;
+    let mut rooms = Vec::new();
     let mut bounds = Aabb3::EMPTY;
     let (mut faces, mut edges, mut vertices) = (0, 0, 0);
     let mut placement_count = 0;
@@ -500,7 +500,7 @@ pub fn measure_bodies(
             volume += body_volume;
             mass += body_mass;
             moment += measured.centroid * body_mass;
-            volume_moment += measured.centroid * body_volume;
+            rooms.push((body_volume, measured.centroid));
             parts.push((body_mass, measured.centroid, body_inertia));
             if body_inertia.is_none() {
                 inertia_omitted.push(body.name.to_string());
@@ -532,7 +532,7 @@ pub fn measure_bodies(
     if let Some(w) = &watch {
         w.progress("measuring", done, total_bodies);
     }
-    if !(volume.is_finite() && area.is_finite() && mass.is_finite() && moment.is_finite() && volume_moment.is_finite()) {
+    if !(volume.is_finite() && area.is_finite() && mass.is_finite() && moment.is_finite()) {
         return Err(NotMeasured::OutOfRange("physical properties exceed supported numeric range"));
     }
     let centroid = if mass > 0.0 { Some(moment / mass) } else { None };
@@ -578,7 +578,7 @@ pub fn measure_bodies(
             area_mm2: area,
             mass_g: mass,
             center_of_mass: centroid,
-            center_of_volume: (volume > 0.0).then(|| volume_moment / volume).filter(|c| c.is_finite()),
+            center_of_volume: mass::weighted_centre(rooms),
             first_moment_g_mm: moment,
             inertia_g_mm2: at_centre,
             partial_inertia_g_mm2: partial_inertia,

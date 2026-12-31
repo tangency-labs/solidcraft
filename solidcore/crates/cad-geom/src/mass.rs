@@ -229,6 +229,18 @@ pub fn moment_about_line(
     moment.is_finite().then_some(moment)
 }
 
+/// The centre of things that weigh `w` each at a point `p`, as `(w, p)`: Σ w·p / Σ w, whatever the
+/// weight is (a mass, a volume). `None` when they weigh nothing together, or it is not finite.
+pub fn weighted_centre(parts: impl IntoIterator<Item = (f64, Vec3)>) -> Option<Vec3> {
+    let (weight, moment) = parts
+        .into_iter()
+        .fold((0.0, Vec3::ZERO), |(weight, moment), (w, p)| {
+            (weight + w, moment + p * w)
+        });
+    let centre = moment / weight;
+    (weight > 0.0 && centre.is_finite()).then_some(centre)
+}
+
 /// How far from an axis the whole of `mass` would lie to have `moment` about it: √(I / m).
 /// `None` without a mass, or for a moment no mass has.
 pub fn radius_of_gyration(moment: f64, mass: f64) -> Option<f64> {
@@ -240,7 +252,7 @@ pub fn radius_of_gyration(moment: f64, mass: f64) -> Option<f64> {
 mod tests {
     use super::{
         closed_mesh_mass_properties, closed_surface_volume, mesh_face_centres, moment_about_line,
-        radius_of_gyration,
+        radius_of_gyration, weighted_centre,
     };
     use crate::vec_geom::Vec3Geom as _;
     use cad_values::Vec3;
@@ -434,6 +446,17 @@ mod tests {
         let out = Vec3::new(1e6, -2e6, 3e6);
         let edge = moment_about_line(&inertia, m, centre + out, out, Vec3::X).unwrap();
         assert!((edge - 1720.0).abs() < 1e-6, "{edge}");
+    }
+
+    /// 3 at x = 10 and 1 at x = 50 balance at (30 + 50) / 4 = 20.
+    #[test]
+    fn a_weighted_centre_is_nearer_what_weighs_more() {
+        let at = |x: f64| Vec3::new(x, 2.0, -1.0);
+        let centre = weighted_centre([(3.0, at(10.0)), (1.0, at(50.0))]).unwrap();
+        assert!(centre.dist(at(20.0)) < 1e-12, "{centre:?}");
+        assert_eq!(weighted_centre([]), None);
+        assert_eq!(weighted_centre([(0.0, at(1.0))]), None);
+        assert_eq!(weighted_centre([(1.0, at(f64::INFINITY))]), None);
     }
 
     #[test]
