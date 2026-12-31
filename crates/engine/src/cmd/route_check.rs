@@ -16,7 +16,7 @@ use cad_geom::vec_geom::moved_distance;
 use serde_json::{Value, json};
 use solidcraft_doc::routes::{CableRoute, RouteAnchor, RouteSection};
 use solidcraft_feature_route::shape::{
-    Hold, SWEEP_ARC_TURN, Shape, ShapeAnchor, ShapeError, ShapeOptions, Support, Wall, WallContact, WallError, shape, shape_along_guide,
+    Hold, Rigid3, SWEEP_ARC_TURN, Shape, ShapeAnchor, ShapeError, ShapeOptions, Support, Wall, WallContact, WallError, shape, shape_along_guide,
     shape_with_wall,
 };
 use solidcraft_feature_route::{
@@ -234,6 +234,15 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
         (Some(route), None) => route.lengths.clone(),
         (None, given) => given,
     };
+    // A saved route carrying its own rounded guide is checked against it: a `guide` or
+    // `wall` argument alongside is the same support asked twice, or a different one — both
+    // refused, as with the other ambiguous pairs.
+    if let Some(route) = &saved
+        && route.support.is_some()
+        && (params.guide.is_some() || params.wall.is_some())
+    {
+        return Err(bad(cmd, format!("route `{}` carries its own rounded guide: leave `guide` and `wall` out to check it", route.name)));
+    }
     let flags: Vec<(bool, bool)> = match saved {
         Some(route) => route.anchors.iter().map(|a| (a.round, a.slides)).collect(),
         None => anchors.iter().map(|a| (a.round, a.slides)).collect(),
@@ -317,7 +326,34 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
         (None, Some(g)) => Some(("guide", &g.occurrence, &g.point, g.normal, g.radius)),
         (None, None) => None,
     };
-    let support = if let Some((key, occurrence, point, normal, round)) = pick {
+    let support = if let (Some(route), false) = (&saved, pick.is_some())
+        && let Some(support) = &route.support
+    {
+        // The saved route's own rounded guide, kept in its part's frame: the same support
+        // `route.check` would take, read off the route instead of the call.
+        if lengths.is_none() {
+            return Err(bad(cmd, "the route's own `guide` needs the route's `lengths`"));
+        }
+        if model_keys {
+            return Err(bad(
+                cmd,
+                "the route's own `guide` does not follow a study that rebuilds parts: give a study without model keys or drive a `joint`",
+            ));
+        }
+        // The same identity guard listing, acceptance and the body read: a part replaced or
+        // a linked source re-read under the guide breaks it by name, and the check refuses
+        // to measure geometry the installed route refuses to build.
+        super::routes::saved_support_at(&t, route, support, cmd)?;
+        let od = explicit_od.or(route.od);
+        let Some(od) = radius(od, cmd, "`od`")? else {
+            return Err(bad(cmd, "the route's own `guide` needs the route's `od` to hold the centreline a cable radius off the surface"));
+        };
+        let surface = Support::Guide(
+            GuideProfile::over_edge(support.point, support.along, support.normal, support.radius, od / 2.0)
+                .ok_or_else(|| bad(cmd, "the route's `guide`'s `along` must be perpendicular to its `normal`"))?,
+        );
+        Some((support.occurrence.clone(), surface))
+    } else if let Some((key, occurrence, point, normal, round)) = pick {
         if lengths.is_none() {
             return Err(bad(cmd, format!("a `{key}` needs `lengths` or a saved route that holds them")));
         }
@@ -435,6 +471,8 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
     // A flat cable's face normals at every pose, where its anchors' parts turn them.
     let ribbon = saved.and_then(|route| route.section.map(|section| (route, section)));
     let mut sampled_normals: Vec<Vec<Option<Vec3>>> = Vec::new();
+    // The frame each pose solves its cable in: the first anchor's part, as the Cable body is.
+    let mut sampled_frames: Vec<Option<Rigid3>> = Vec::new();
     let count = saved.map_or(anchored.len(), |route| route.anchors.len());
     let (n, mut motion) = if params.current_pose {
         (1, None)
@@ -527,6 +565,11 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
                 .map(|(path, d)| d.map(|d| super::path_world(&t, path, cmd).map(|m| super::routes::turned(&m, d))).transpose())
                 .collect::<Result<Vec<_>>>()?;
             sampled_directions.push(directions);
+            let frame = match (directed.first(), at.first()) {
+                (Some((path, _)), Some(&origin)) => solidcraft_doc::part_frame(&super::path_world(&t, path, cmd)?, origin),
+                _ => None,
+            };
+            sampled_frames.push(frame);
         }
         if let Some((route, _)) = ribbon {
             let normals = route
@@ -580,6 +623,7 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
             let (shape, solved) = shapes(
                 &sampled,
                 &sampled_directions,
+                &sampled_frames,
                 &flags,
                 lengths,
                 default_radius,
@@ -678,6 +722,7 @@ fn guide_shortfall(deficit_mm: f64) -> String {
 fn shapes(
     sampled: &[Vec<Vec3>],
     directions: &[Vec<Option<Vec3>>],
+    frames: &[Option<Rigid3>],
     flags: &[(bool, bool)],
     lengths: &[f64],
     radius: Option<f64>,
@@ -707,6 +752,7 @@ fn shapes(
             .zip(flags)
             .map(|((&point, &direction), &(_, slides))| ShapeAnchor { point, hold: if slides { Hold::Sliding } else { Hold::Tied }, direction })
             .collect();
+        let options = ShapeOptions { frame: frames.get(sample).copied().flatten(), ..options };
         let support = supports.get(sample);
         let leaned = support.map(|surface| match surface {
             Support::Guide(g) => shape_along_guide(&anchors, lengths, seed.as_ref(), *g, options),
@@ -825,6 +871,7 @@ fn a_capped_wall_solve_reports_no_contact_or_bend() {
     let (shape, solved_at) = shapes(
         &[vec![Vec3::new(-10.0, 10.0, 12.0), Vec3::new(10.0, 30.0, 12.0)]],
         &[vec![Some(Vec3::new(1.0, 0.0, 0.0)), Some(Vec3::new(0.0, 1.0, 0.0))]],
+        &[None],
         &[(false, false); 2],
         &[10.0 * std::f64::consts::PI],
         None,

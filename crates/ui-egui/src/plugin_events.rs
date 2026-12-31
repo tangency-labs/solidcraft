@@ -243,6 +243,12 @@ pub(crate) fn drain(app: &mut SolveApp) -> Result<(), String> {
     Ok(())
 }
 
+/// No change of the design is on its way to the listeners.
+#[cfg(test)]
+pub(crate) fn idle(app: &SolveApp) -> bool {
+    app.plugins.events.pending.is_none() && app.plugins.events.job.is_none()
+}
+
 pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     tick_on(app, ctx, !cfg!(target_arch = "wasm32"));
 }
