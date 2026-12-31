@@ -765,6 +765,12 @@ fn check_link_copied(
             check_link_copied(from, ids, bodies, depth + 1)?;
             true
         }
+        L::WrappedOnFace { sketch: id, place, .. } => {
+            if let Some(anchor) = &place.anchor {
+                check_link_copied(anchor, ids, bodies, depth + 1)?;
+            }
+            ids.contains_key(id)
+        }
         L::Edge { .. }
         | L::Face { .. }
         | L::Body { .. }
@@ -1583,8 +1589,13 @@ mod clone_tests {
         let point = |sketch| LinkSource::SketchPoint { sketch, point: "p1".into() };
         for (was, now) in [(corner("Lid"), corner("Lid 2")), (point(8), point(18))] {
             let mut link = wrap(7, "Bar", was);
+            check_link_copied(&link, &ids, &bodies, 0).unwrap();
             remap_link(&mut link, &ids, &bodies, 0);
             assert_eq!(link, wrap(17, "Bar 2", now));
+        }
+        // One that reads a sketch, a face or a place that was not copied is refused.
+        for outside in [wrap(9, "Bar", corner("Lid")), wrap(7, "Post", corner("Lid")), wrap(7, "Bar", corner("Post")), wrap(7, "Bar", point(9))] {
+            assert!(check_link_copied(&outside, &ids, &bodies, 0).is_err(), "{outside:?}");
         }
     }
 
