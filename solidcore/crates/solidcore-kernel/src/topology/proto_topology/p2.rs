@@ -1368,7 +1368,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             if nearest.is_some_and(|(d, _)| dist >= d) {
                 continue;
             }
-            let factor = self.vertex_combine_factor(brep, vd, other)?;
+            let factor = self.vertex_combine_factor(k, brep, vd, other)?;
             let pair_tol = factor * (v.tolerance(k) + o.tolerance(k));
             if dist > pair_tol
                 && crate::geom::tol::vertex_tol_covering_gap(dist, o.position())
@@ -1809,12 +1809,12 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     /// Imprinted beside the prism's rim, the circle was a second edge for the hole's rim:
     /// "another entity is already related to the other one".
     ///
-    /// The edge is taken only where the definition's curve is proved within the tolerances the
-    /// entities have of it over the whole of both ([`Curve::proved_together`], an enclosure,
-    /// never samples): `along_tol` (the face's or the definition's, the larger) plus the larger
-    /// tolerance of the two edges, which `Relate` gives them both. A definition on another edge
-    /// of the other B-rep is a curve of its own, however near (the two rims of a sheet shelled
-    /// to `2 * tolerance`).
+    /// The edge is taken only where the definition's curve is proved within the largest
+    /// tolerance the entities have of it over the whole of both ([`Curve::proved_together`], an
+    /// enclosure, never samples): `along_tol` (the face's or the definition's, the larger) or
+    /// that of either edge, whichever is widest. They are not added up: the two rims of a sheet
+    /// shelled to `2 * tolerance` are within the sum of two of them, and are two edges (#42483).
+    /// A definition on another edge of the other B-rep is a curve of its own, however near.
     ///
     /// # Errors
     ///
@@ -1854,6 +1854,9 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             brep.topology_tolerance(e)
                 .ok_or(dangling("edge handle is unknown"))
         };
+        let curve = curve_of(brep, d.xsect_curve_3d())?;
+        let interval = d.xsect_interval();
+        let own_tolerance = tolerance(own_edge)?;
         let proto_edges = self
             .proto_vertex(ends.0)
             .ok_or(dangling("proto vertex is deleted"))?
@@ -1895,15 +1898,26 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 let edge_interval = brep
                     .edge_interval(edge)
                     .ok_or(dangling("edge handle is unknown"))?;
-                let radius = along_tol + max2(tolerance(own_edge)?, tolerance(edge)?);
-                if curve_of(brep, d.xsect_curve_3d())?.proved_together(
-                    k,
-                    &d.xsect_interval(),
-                    edge_curve,
-                    &edge_interval,
-                    radius,
-                    &[],
-                )? {
+                let radius = max2(along_tol, max2(own_tolerance, tolerance(edge)?));
+                if curve.proved_together(k, &interval, edge_curve, &edge_interval, radius, &[])? {
+                    return Ok(Some(edge));
+                }
+                // Two edges that run together into one end are one where the rest is within the sum
+                // of their tolerances; the two rims of a thin sheet are apart at both ends.
+                let point = |c: &Curve, t: f64| c.evaluate_point(k, t);
+                let ends_of_edge = [
+                    point(edge_curve, edge_interval.min())?,
+                    point(edge_curve, edge_interval.max())?,
+                ];
+                let mut meets = false;
+                for t in [interval.min(), interval.max()] {
+                    let p = point(curve, t)?;
+                    meets |= ends_of_edge.iter().any(|q| (p - *q).length() <= along_tol);
+                }
+                let sum = along_tol + max2(own_tolerance, tolerance(edge)?);
+                if meets
+                    && curve.proved_together(k, &interval, edge_curve, &edge_interval, sum, &[])?
+                {
                     return Ok(Some(edge));
                 }
             }
@@ -2437,7 +2451,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 };
                 let mut recentered_old: Option<(f64, Vec<Point3>)> = None;
                 let combined = self
-                    .vertex_combine_factor(brep, vd1, vd2)
+                    .vertex_combine_factor(k, brep, vd1, vd2)
                     .and_then(|factor| {
                         let which = self
                             .can_combine_vertex_definitions_within(k, brep, vd1, vd2, factor)?;
@@ -3011,9 +3025,12 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     /// Not upstream: the combine radius of two vertex definitions in units of their summed
     /// tolerances: [`EXACT_TOL_FACTOR`] when both are exactly placed (each source object a
     /// vertex, an edge on a line or a face on a plane), upstream's `VD_TOL_FACTOR`
-    /// otherwise.
+    /// otherwise. Between the two it is for the operation's readings to say
+    /// ([`crate::kernel::ContactReadings::points_by_tolerance`], #42578), so a pair
+    /// there is noted.
     fn vertex_combine_factor(
         &self,
+        k: &Kernel,
         brep: &impl ProtoBrep<O>,
         vd1: VertexDefId,
         vd2: VertexDefId,
@@ -3022,11 +3039,20 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             let d = self.vd_ref(vd)?;
             Ok(exactly_placed(brep, d.src_topo(1)) && exactly_placed(brep, d.src_topo(2)))
         };
-        Ok(if exact(vd1)? && exact(vd2)? {
-            EXACT_TOL_FACTOR
-        } else {
-            VD_TOL_FACTOR
-        })
+        if exact(vd1)? && exact(vd2)? {
+            return Ok(EXACT_TOL_FACTOR);
+        }
+        let (d1, d2) = (self.vd_ref(vd1)?, self.vd_ref(vd2)?);
+        let apart = d1.position().distance(d2.position());
+        let reach = d1.tolerance(k) + d2.tolerance(k);
+        let between = apart > EXACT_TOL_FACTOR * reach && apart <= VD_TOL_FACTOR * reach;
+        Ok(
+            if between && k.contact_readings().reads_points_by_tolerance() {
+                EXACT_TOL_FACTOR
+            } else {
+                VD_TOL_FACTOR
+            },
+        )
     }
 
     /// Not upstream: the combine radius of two edge definitions of one proto edge in units
@@ -6219,6 +6245,139 @@ mod tests {
         let e = Brep::new();
         ProtoTopologyManager::new(&Kernel::default(), (b, &e), (b, &e), b, 1e-5, 1e-3, -1.0)
             .unwrap()
+    }
+
+    /// A face definition beside two already mated rims. The query can name its own rim
+    /// directly or obtain it from an earlier imprint on a face.
+    fn mate_for_parallel_definition(
+        gap: f64,
+        own_tol: f64,
+        displaced_mate: bool,
+        from_face: bool,
+    ) -> Option<H> {
+        let k = Kernel::default();
+        let (query_gap, mate_gap) = if displaced_mate {
+            (0.0, gap)
+        } else {
+            (gap, 0.0)
+        };
+        let mut geo = Geo {
+            curves: vec![
+                line([0.0, 0.0, 0.0], [2.0, 0.0, 0.0]),
+                line([0.0, 0.0, mate_gap], [2.0, 0.0, mate_gap]),
+                line([0.0, 0.0, query_gap], [2.0, 0.0, query_gap]),
+            ],
+            edge_ivl: vec![
+                (0, Extent1d::from_min_max(0.0, 1.0), own_tol, 0),
+                (1, Extent1d::from_min_max(0.0, 1.0), 1.5e-6, 1),
+            ],
+            edge_verts: vec![(0, 0, 1), (1, 2, 3)],
+            edge_faces: vec![(1, 2)],
+            ..Geo::default()
+        };
+        let own = H(0, ClassObjectKind::Edge);
+        let edge = H(1, ClassObjectKind::Edge);
+        let face = H(2, ClassObjectKind::Face);
+        let mut m = manager();
+        let start = m.new_proto_vertex(Point3::ZERO, 1e-6).unwrap();
+        let end = m
+            .new_proto_vertex(Point3::new(2.0, 0.0, 0.0), 1e-6)
+            .unwrap();
+        let interval = geo.curves[2].natural_interval();
+        let pe = m
+            .new_proto_edge(&k, Some(start), Some(end), interval)
+            .unwrap();
+        m.add_proto_edge(pe);
+        for pv in [start, end] {
+            m.add_proto_vertex(pv);
+            m.proto_vertex_mut(pv).unwrap().add_proto_edge(pe);
+        }
+        let source = if from_face {
+            H(3, ClassObjectKind::Face)
+        } else {
+            own
+        };
+        let mut query = EdgeDefinition::new(
+            Some(H(2, ClassObjectKind::Curve)),
+            interval,
+            source,
+            face,
+            1e-6,
+            None,
+            None,
+            Some(pe),
+        );
+        if from_face {
+            query.set_final_edge(1, Some(own));
+        }
+        let query = m.insert_edge_definition(query).unwrap();
+        let mate = EdgeDefinition::new(
+            Some(H(0, ClassObjectKind::Curve)),
+            interval,
+            own,
+            edge,
+            1e-6,
+            None,
+            None,
+            Some(pe),
+        );
+        let mate = m.insert_edge_definition(mate).unwrap();
+        for ed in [query, mate] {
+            m.add_edge_definition(&k, &mut geo, pe, ed).unwrap();
+        }
+        // The sum of two tolerances admits every case below, even the separate rim.
+        assert!(geo.curves[2]
+            .proved_together(
+                &k,
+                &interval,
+                &geo.curves[1],
+                &interval,
+                1e-6 + own_tol.max(1.5e-6),
+                &[],
+            )
+            .unwrap());
+        m.mate_of_own_edge_in_face(
+            &k,
+            &geo,
+            query,
+            2,
+            face,
+            (H(2, ClassObjectKind::Vertex), H(3, ClassObjectKind::Vertex)),
+            1e-6,
+        )
+        .unwrap()
+    }
+
+    /// #42483: tolerances are not added up. Both the exact two-tolerance gap and the rounded
+    /// gap at z = 1 are wider than the largest tolerance of the curve, the face and the edges.
+    #[test]
+    fn a_mate_does_not_borrow_tolerance_for_a_separate_rim() {
+        for gap in [2e-6, 1.0 - (1.0 - 2e-6)] {
+            for own_tol in [1e-6, 1.5e-6] {
+                for displaced_mate in [false, true] {
+                    for from_face in [false, true] {
+                        assert_eq!(
+                            mate_for_parallel_definition(gap, own_tol, displaced_mate, from_face),
+                            None
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// #37948: the circle cut in a face is within the imported rim's wide tolerance, although
+    /// it is outside the prism rim's, so the prism's rim is taken for it.
+    #[test]
+    fn a_mate_keeps_the_tolerance_of_its_own_loose_rim() {
+        for gap in [0.0, 5e-4, 2.26e-3] {
+            for displaced_mate in [false, true] {
+                assert_eq!(
+                    mate_for_parallel_definition(gap, 3e-3, displaced_mate, true),
+                    Some(H(1, ClassObjectKind::Edge))
+                );
+            }
+        }
     }
 
     /// fork bcc6f01 (`SmProtoEdge::CombineProtoEdge` returns `SmStatus`,
