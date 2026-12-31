@@ -103,7 +103,7 @@ use crate::surface::surface::{Surface, SurfaceKind};
 use crate::surface::surface_cache::p2::BoundingPlane;
 use crate::surface::surface_cache::PatchBoundaryBoundingPlanes;
 
-use super::folded_corner::{folded_corner, FoldedCorner};
+use super::folded_corner::{folded_corner, span_uv_deriv, FoldedCorner};
 use super::p1::{flush_crv, IntersectionPointType, SrfIndex, SurfaceIntersector, TsectPnt};
 use super::p4::IntersectorVirtuals;
 use super::sphere_span;
@@ -648,6 +648,7 @@ impl SurfaceIntersector<'_> {
             // normal the curves that cross them meet there
             let folded = folded_corner(point.srf_eval_matrix(s), uv, self.domain(s));
             if let Some(corner) = &folded {
+                k.contact_readings().folds().note();
                 point.srf_eval_matrix_mut(s)[2][2] = corner.normal;
             }
             *slot = folded;
@@ -892,6 +893,26 @@ impl SurfaceIntersector<'_> {
             };
         }
         Ok(())
+    }
+
+    /// The UV tangent at `p` used to build its span to or from `other`, `step` long. At a folded
+    /// corner the stored tangent is a predictor over the initial step, not a derivative by arc length:
+    /// the displacement grows as `sqrt(step)`. Recompute it for the span being built, including
+    /// a shortened or merged span. Regular points keep their evaluated derivatives, and so does
+    /// every point where the kernel's readings do not ask for a span's own length
+    /// ([`crate::kernel::FoldedCorners::by_span`]): most cuts build without.
+    pub(super) fn span_uv_deriv(
+        &self,
+        p: &TsectPnt,
+        other: &TsectPnt,
+        s: SrfIndex,
+        step: f64,
+    ) -> Vec2 {
+        if self.folds_by_span {
+            span_uv_deriv(p, other, s, self.domain(s), step)
+        } else {
+            p.uv_deriv(s)
+        }
     }
 
     /// Not upstream: places `point`, singular on surface `s` (collapsing along
@@ -1201,8 +1222,8 @@ impl SurfaceIntersector<'_> {
             {
                 let pt1 = prev.uv_pos(s);
                 let pt4 = curr.uv_pos(s);
-                let drv1 = prev.uv_deriv(s) * scale;
-                let drv2 = curr.uv_deriv(s) * scale;
+                let drv1 = self.span_uv_deriv(prev, curr, s, scale) * scale;
+                let drv2 = self.span_uv_deriv(curr, prev, s, scale) * scale;
                 let pt2 = pt1 + drv1 / 3.0;
                 let pt3 = pt4 - drv2 / 3.0;
                 ctrl.extend([Vec3::from(pt2), Vec3::from(pt3), Vec3::from(pt4)]);

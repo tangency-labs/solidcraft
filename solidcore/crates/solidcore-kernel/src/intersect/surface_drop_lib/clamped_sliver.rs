@@ -351,10 +351,10 @@ const GAP_OP: &str = "intersect::surface_drop_lib::clamped_sliver::gap_within";
 
 impl Span {
     /// The span from `start` to `end`.
-    pub(crate) fn new(start: DropPt, end: DropPt) -> Self {
+    pub(crate) fn new(start: &DropPt, end: &DropPt) -> Self {
         Self {
-            start,
-            end,
+            start: *start,
+            end: *end,
             tangent_scale: end.t - start.t,
             pole_polygon: None,
             stretched: false,
@@ -967,7 +967,7 @@ mod tests {
         let s = unit_plane();
         let c = line_at(1.0e-7);
         let (start, end) = line_span(0.5, 0.75);
-        let span = Span::new(start, end);
+        let span = Span::new(&start, &end);
         let st = span
             .stretch(&k, &s, &c, &unit(), 0.5 - 4.2e-8, 0.75, (1e-9, 1e-9), 1e-5)
             .unwrap()
@@ -1006,7 +1006,7 @@ mod tests {
         let d = unit();
         let c = line_at(1.0e-7);
         let (start, end) = line_span(0.5, 0.75);
-        let span = Span::new(start, end);
+        let span = Span::new(&start, &end);
         let stretch = |sp: &Span, c: &Curve, from: f64, to: f64| {
             sp.stretch(&k, &s, c, &d, from, to, (1e-9, 1e-9), 1e-5)
                 .unwrap()
@@ -1022,15 +1022,15 @@ mod tests {
         // a polygon leaving the domain
         let mut out = start;
         out.uv_pd = [Point2::new(0.0, 0.1), Vec2::new(-0.3, 0.5)];
-        assert!(stretch(&Span::new(out, end), &c, 0.4, 0.75).is_none());
+        assert!(stretch(&Span::new(&out, &end), &c, 0.4, 0.75).is_none());
         // an end on a pole (or not known to be off one) whose polygon is no dog leg is
         // not straightened, so the stretch stands
         let mut on_pole = end;
         on_pole.on_pole = Some(true);
-        assert!(stretch(&Span::new(start, on_pole), &c, 0.5 - 4.2e-8, 0.75).is_some());
+        assert!(stretch(&Span::new(&start, &on_pole), &c, 0.5 - 4.2e-8, 0.75).is_some());
         let mut unknown = start;
         unknown.on_pole = None;
-        assert!(stretch(&Span::new(unknown, end), &c, 0.5 - 4.2e-8, 0.75).is_some());
+        assert!(stretch(&Span::new(&unknown, &end), &c, 0.5 - 4.2e-8, 0.75).is_some());
         // the end in common within the tolerance band of a boundary, with the curve
         // running along it, where the flush's fix-up moves the polygon point next to it:
         // v = 0.175 within 0.2 of v = 0
@@ -1089,7 +1089,7 @@ mod tests {
         let tan = Vec2::new(0.0, 0.24);
         let (a, mut b) = (pt(0.5, z[0], tan), pt(0.75, z[3], tan));
         b.on_pole = Some(true);
-        let span = Span::new(a, b);
+        let span = Span::new(&a, &b);
         assert!(straightened(
             &a,
             &b,
@@ -1225,7 +1225,7 @@ mod tests {
         );
         // Interior neighbour stretches across both the lead and tail knot-line slivers.
         let (mid_a, mid_b) = line_span(0.5, 0.75);
-        let stretched = Span::new(mid_a, mid_b)
+        let stretched = Span::new(&mid_a, &mid_b)
             .stretch(&k, &s, &c, &d, 0.5 - 1e-8, 0.75, (1e-6, 1e-6), 1e-5)
             .unwrap()
             .expect("lead stretch certified")

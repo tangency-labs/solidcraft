@@ -106,6 +106,7 @@ use crate::surface::surface::Surface;
 use crate::topology::ObjectHandle;
 
 use super::boundary_moves::{fix_boundary_curves_bounded, MoveBound};
+use super::folded_ends::FoldedEnd;
 use super::knot_lines::KnotLines;
 use super::p1::{fix_boundary_curves, DropPt, SM_ERR_OUTSIDE_OF_DOMAIN, SM_SUCCESS};
 use super::p3::start_at_a_pole;
@@ -795,6 +796,29 @@ impl DropPt {
         // answer from the side asked
         (self.uv_pd[0], self.on_knot_line) = offset.knot_lines.settle(k, surface, self.uv_pd[0])?;
 
+        // not upstream (#38128): a drop point that stands for a corner where the surface's two
+        // directions are parallel is put on it, where the kernel's readings ask for that
+        self.folded = None;
+        if !on_pole && self.degen_curve == Some(false) {
+            let found = FoldedEnd::find(
+                k,
+                surface,
+                uv_domain,
+                self.uv_pd[0],
+                self.crv_pd[0],
+                self.crv_pd[1],
+                approx_tol_3d,
+            )?;
+            if let Some((corner, end)) = found {
+                let folds = k.contact_readings().folds();
+                folds.note();
+                if folds.are_by_span() {
+                    self.uv_pd[0] = corner;
+                    self.folded = Some(end);
+                }
+            }
+        }
+
         // Surface pos and Srf U and V Derivs
         let (mut p3d, mut srf_du, mut srf_dv) =
             surface.evaluate_1st_derivatives(k, self.uv_pd[0], true, true)?;
@@ -832,8 +856,13 @@ impl DropPt {
         }
 
         // SurfaceNormal at DropPoint
-        self.srf_normal =
-            surface.evaluate_normal(k, self.uv_pd[0], side(from_left_u), side(from_left_v))?;
+        self.srf_normal = match &self.folded {
+            // (not upstream: the one the curve meets there; a step to a side finds another)
+            Some(end) => end.normal(),
+            None => {
+                surface.evaluate_normal(k, self.uv_pd[0], side(from_left_u), side(from_left_v))?
+            }
+        };
         let start_gap = self.crv_pd[0] - self.pd_3d[0];
 
         // UDir tolerance
@@ -1012,7 +1041,12 @@ impl DropPt {
 
         // Get SrfSpanStart 1stDeriv - drop CrvSpanStart 1stDeriv to OffsetSurface
         // TangentPlane at m_UVPD (For NonDegenCurve)
-        if self.degen_curve == Some(false) {
+        // (not upstream: on a folded corner no tangent drops. The one here is right over the drop's
+        // tolerance; each span takes its own, `DropPt::span_from_folds`)
+        let folded = self.folded.and_then(|f| f.uv_deriv_over(approx_tol_3d));
+        if let Some(uv_deriv) = folded {
+            self.uv_pd[1] = uv_deriv;
+        } else if self.degen_curve == Some(false) {
             self.uv_pd[0] = uv_domain.clamp_point(self.uv_pd[0]); // note: perhaps no longer needed. [061001]
             self.uv_pd[1] = DropOffset::drop_vectors(
                 offset,
@@ -1038,7 +1072,16 @@ impl DropPt {
 
         // report the quality of the drop - compare the surface directions tangent with
         // the curve tangent
-        if self.degen_curve != Some(true) {
+        if folded.is_some() {
+            // (not upstream: the surface's directional derivative along the UV tangent vanishes
+            // on a folded corner, though the curve leaves along it: there is nothing to compare)
+            self.normal_to_crv_ang_deg =
+                rad_to_deg(self.crv_pd[1].angle_between(self.srf_normal).unwrap_or(0.0));
+            self.srf_to_crv_ang_deg = 0.0;
+            self.srf_to_crv_speed_ratio = 1.0;
+            self.pd_3d[1] = self.crv_pd[1];
+            self.drop_deriv_rtn = SM_SUCCESS;
+        } else if self.degen_curve != Some(true) {
             if !self.uv_pd[1].is_zero(EFF_ZERO) {
                 // (status ignored upstream: a failed evaluation, e.g. the offset at a
                 // pole, leaves `sOffsetPD` at its default `SM_UNDEF_DOUBLE` values)
@@ -1179,6 +1222,10 @@ impl DropPt {
         let delta_t = end.t - start.t;
         end.uv_pd[0] = start.uv_pd[0] + delta_t * start.uv_pd[1]; // first-order Taylor
         end.uv_pd[0] += uv_tt * (delta_t * delta_t / 2.0); // add second-order Taylor
+                                                           // (not upstream: from a folded corner the step goes as the root of the length)
+        if let Some(d) = start.folded.and_then(|f| f.uv_deriv(delta_t)) {
+            end.uv_pd[0] = start.uv_pd[0] + delta_t * d;
+        }
 
         // Avoid bad SpanEnd[UV] guesses (common near poles with rapidly changing Surf
         // Deriv values).
@@ -1328,6 +1375,7 @@ impl DropPt {
             if ret != PointOutcome::Failed {
                 end.crv_pd[1] = -end.crv_pd[1];
                 end.uv_pd[1] = -end.uv_pd[1];
+                end.folded = end.folded.map(FoldedEnd::reversed);
                 // gwc: why not rEnd.m_3dPD[1] as well?
                 if end.on_boundary != Some(false) {
                     // negate entering/leaving when leaving or entering domain - leave

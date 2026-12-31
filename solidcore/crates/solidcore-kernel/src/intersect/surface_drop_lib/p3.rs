@@ -3183,7 +3183,7 @@ impl Surface {
                                 &mut fix_bc_change,
                                 lead_policy,
                             ))?;
-                            last_span = Some(Span::new(sliver_start, sliver_end));
+                            last_span = Some(Span::new(&sliver_start, &sliver_end));
                         }
 
                         // walked off the edge of the surface close to the curve end
@@ -3346,6 +3346,8 @@ impl Surface {
                         end.on_knot_line = saved_end.on_knot_line;
                         // (not upstream: nor may a midpoint's reading beside a pole stay on it)
                         end.beside_pole = saved_end.beside_pole;
+                        // (not upstream: nor its being on a folded corner, #38128)
+                        end.folded = saved_end.folded;
                         if seam_wrap.any() {
                             end.on_boundary = saved_end.on_boundary;
                             end.on_seam = saved_end.on_seam;
@@ -3477,6 +3479,10 @@ impl Surface {
                             }
                         }
 
+                        // not upstream (#38128): a span from or to a folded corner takes the
+                        // UV tangent there over its own length
+                        let at_fold = start.span_from_folds(&mut end);
+
                         // fix boundary tangents (not upstream: with the traced jets kept, only
                         // a tangent at an end on the boundary, or within the UV tolerance of
                         // it, that would take the span out of the domain, before the span is
@@ -3555,7 +3561,10 @@ impl Surface {
                                 let drop_to_surf = acc.max_drop_to_surf;
                                 let approx_dev = acc.max_approx_dev;
 
-                                // accept very short spans
+                                // accept very short spans (not upstream: not from or to a folded
+                                // corner, where the parameters go as the root of the length: such
+                                // a span passes once it is a few tolerances long, and before that
+                                // it is off by a part of its length)
                                 let crosses_closed_seam = ((srf_closure == SurfParamType::U
                                     || srf_closure == SurfParamType::Both)
                                     && (end.uv_pd[0].x - start.uv_pd[0].x).abs()
@@ -3566,6 +3575,7 @@ impl Surface {
                                             > srf_nat_domain.v_interval().length() / 2.0);
                                 if !span_passes
                                     && !crosses_closed_seam
+                                    && !at_fold
                                     && (end.t - start.t).abs()
                                         < s_interval.length() / SHORT_SPAN_DIVISOR
                                 {
@@ -3718,7 +3728,7 @@ impl Surface {
                                 // stretched back over it where it is proved within the
                                 // tolerance of the curve, else the first span is added back
                                 // ahead of it
-                                let mut this_span = Span::new(start, end);
+                                let mut this_span = Span::new(&start, &end);
                                 this_span.pole_polygon = pole_polygon;
                                 let spans = match lead.take() {
                                     Some((from, to)) => {
@@ -3738,7 +3748,7 @@ impl Surface {
                                         };
                                         match stretch {
                                             Some(s2) => vec![s2],
-                                            None => vec![Span::new(from, to), this_span],
+                                            None => vec![Span::new(&from, &to), this_span],
                                         }
                                     }
                                     None => vec![this_span],
