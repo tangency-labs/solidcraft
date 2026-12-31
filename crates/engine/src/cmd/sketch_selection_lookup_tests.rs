@@ -70,6 +70,13 @@ fn old_kinds_fit_in(command: &str, selection: &[Sel], sketch: &Sketch, active: O
     let c = count(Kind::Curve) + e;
     match command.strip_prefix("sketch.constraint.").unwrap_or_default() {
         "parallel" | "perpendicular" | "collinear" => n == 2 && l + ec == 2,
+        // #37699: a line can match the length of a circular arc, but not a full circle.
+        "equal" if n == 2 && l == 1 && r == 1 => selection.iter().any(|s| {
+            own_curve(s, active)
+                .and_then(|id| search(sketch, id))
+                .and_then(|i| sketch.curves.get(i))
+                .is_some_and(|c| matches!(c.kind, CurveKind::Arc { .. }))
+        }),
         "equal" => n >= 2 && (l + ec == n || r + ec == n || e + ec == n),
         "tangent" => n == 2 && p == 0 && l < 2,
         "concentric" => n == 2 && (r + ec == 2 || (r + ec == 1 && p == 1)),
@@ -363,6 +370,7 @@ fn a_session_gives_every_command_the_same_parameters() {
     let lines: Vec<Sel> = (0..n).filter(|i| i % 5 < 3).take(150).map(|i| curve(&format!("k{i}"))).collect();
     let mut rng = Rng(0x0002_8124);
     let mut selections = vec![lines.clone(), lines[..3].to_vec(), lines[..2].to_vec(), lines[..1].to_vec()];
+    selections.push(vec![curve("k4"), curve("k0")]);
     for len in [2, 3, SEARCHED_MOST + 1, 40, 150, 260] {
         for _ in 0..3 {
             let mut picks = selection(&mut rng, n, len);

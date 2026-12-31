@@ -1194,3 +1194,84 @@ fn parallel_glb_export_matches_serial_byte_for_byte() {
         assert_eq!(gltf["meshes"].as_array().unwrap().len(), if hierarchy { 6 } else { 9 });
     }
 }
+
+/// Each primitive's `_FACE_ID` values and corner indices.
+fn face_ids(gltf: &Value, bin: &[u8]) -> Vec<(Vec<f32>, Vec<usize>)> {
+    let primitives = gltf["meshes"].as_array().unwrap().iter().flat_map(|m| m["primitives"].as_array().unwrap());
+    primitives
+        .map(|p| {
+            let a = &gltf["accessors"][p["attributes"]["_FACE_ID"].as_u64().unwrap() as usize];
+            assert_eq!((&a["componentType"], &a["type"]), (&json!(FLOAT), &json!("SCALAR")));
+            let values = accessor_bytes(gltf, bin, a, 4).as_chunks::<4>().0.iter().map(|v| f32::from_le_bytes(*v)).collect();
+            (values, indices(gltf, bin, p))
+        })
+        .collect()
+}
+
+/// #30354: asked for, every vertex says which face it is on, by the numbers the body's own faces
+/// have, also where a face has a material of its own; otherwise the file is as it was.
+#[test]
+fn every_vertex_says_its_face_only_when_asked() {
+    let (mut doc, model) = model(1);
+    let state = model.state();
+    let body = state.bodies[0].name.clone();
+    let red = Look::imported([255, 0, 0], 1.0, Some("Red"));
+    face(&mut doc, &body, red);
+    let plain = export(&doc, &model);
+    let (gltf, _) = parse(&plain);
+    assert!(gltf["meshes"][0]["primitives"].as_array().unwrap().iter().all(|p| p["attributes"].get("_FACE_ID").is_none()));
+
+    let opts = GlbOptions { face_ids: true, ..GlbOptions::new(MeshQuality::Standard, true) };
+    let (gltf, bin) = parse(&export_glb(&doc, &state, &state, &[], "GLB box", &opts).unwrap());
+    let points = vectors(&gltf, &bin, &gltf["meshes"][0]["primitives"][0]["attributes"]["POSITION"]);
+    let primitives = face_ids(&gltf, &bin);
+    assert_eq!(primitives.len(), 2, "the red top and the rest");
+    let numbered = state.bodies[0].body.faces(0.01).unwrap();
+    let mut seen = std::collections::BTreeSet::new();
+    for (ids, corners) in primitives {
+        assert_eq!(ids.len(), points.len());
+        for t in corners.as_chunks::<3>().0 {
+            let id = ids[t[0]];
+            assert!(t.iter().all(|c| ids[*c] == id), "a triangle lies on one face");
+            seen.insert(id as usize);
+            // The triangle lies on the box's face of that number.
+            let face = &numbered[id as usize];
+            let (lo, hi) = bounds(t.map(|c| points[c]));
+            let flat = (0..3).filter(|k| hi[*k] - lo[*k] < 1e-6).collect::<Vec<_>>();
+            assert_eq!(flat.len(), 1);
+            let at = [face.centroid.x, face.centroid.y, face.centroid.z][flat[0]];
+            assert!((lo[flat[0]] - at).abs() < 1e-6, "face {id}: {lo:?} against {:?}", face.centroid);
+        }
+    }
+    assert_eq!(seen.into_iter().collect::<Vec<_>>(), [0, 1, 2, 3, 4, 5]);
+}
+
+/// A mesh whose faces share points, as an imported one may: each shared point is written once for
+/// each face, with its normal, and the triangles keep their corners. A triangle whose face is not
+/// known, or has a number a float does not hold, is refused.
+#[test]
+fn a_point_two_faces_share_is_written_for_each() {
+    let write = |body: GlbBody| write_glb("shared", &[], &[body], &[material()], true);
+    let quad = |tri_face: Vec<u32>| {
+        let mut body = triangle();
+        body.mesh.positions.push(Vec3::new(1.0, 1.0, 0.0));
+        body.mesh.normals = vec![Vec3::Z, Vec3::X, Vec3::Y, Vec3::Z];
+        body.mesh.triangles = vec![[0, 1, 2], [2, 1, 3], [3, 1, 2]];
+        body.mesh.tri_face = tri_face;
+        body
+    };
+    let corners = |mesh: &Mesh| mesh.triangles.iter().flatten().map(|v| (mesh.positions[*v as usize], mesh.normals[*v as usize])).collect::<Vec<_>>();
+    for (tri_face, count) in [(vec![4, 4, 4], 4), (vec![4, 9, 9], 6), (vec![4, 9, 5], 9)] {
+        let expected = corners(&quad(tri_face.clone()).mesh);
+        let (gltf, bin) = parse(&write(quad(tri_face.clone())).unwrap());
+        let attributes = &gltf["meshes"][0]["primitives"][0]["attributes"];
+        let (points, normals) = (vectors(&gltf, &bin, &attributes["POSITION"]), vectors(&gltf, &bin, &attributes["NORMAL"]));
+        let (ids, index) = face_ids(&gltf, &bin).remove(0);
+        assert_eq!((points.len(), normals.len(), ids.len()), (count, count, count), "{tri_face:?}");
+        assert_eq!(index.iter().map(|i| (points[*i], normals[*i])).collect::<Vec<_>>(), expected, "{tri_face:?}");
+        assert_eq!(index.iter().map(|i| ids[*i] as u32).collect::<Vec<_>>(), tri_face.iter().flat_map(|f| [*f; 3]).collect::<Vec<_>>());
+    }
+    assert_invalid(write(quad(vec![0, 1])), &["triangle 2", "face_ids"]);
+    assert_invalid(write(quad(vec![0, 1, 1 << 24])), &["triangle 2", "face_ids"]);
+    assert!(write(quad(vec![0, 1, (1 << 24) - 1])).is_ok());
+}

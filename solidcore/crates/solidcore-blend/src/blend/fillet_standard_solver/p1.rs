@@ -184,6 +184,7 @@ use crate::surface::surface::p3::{out_of_bounds_enabled, set_out_of_bounds_enabl
 use crate::surface::surface::p5::{SS_UMAX, SS_UMIN};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::edgeuse::p1 as edgeuse;
+use crate::topology::edgeuse::p2 as edgeuse_p2;
 use crate::topology::edgeuse::p3 as edgeuse_p3;
 use crate::topology::face::p2 as face;
 use crate::topology::{edge, Brep, EdgeuseId};
@@ -660,20 +661,10 @@ fn normal_section(
         .ok_or_else(|| SolidError::invalid_input(op, "edge use without face"))?;
     let surface = face::surface(brep, f)?
         .ok_or_else(|| SolidError::invalid_input(op, "face without surface"))?;
-    let u_side = if uv_dir.x >= 0.0 {
-        Side::Left
-    } else {
-        Side::Right
-    };
-    let v_side = if uv_dir.y >= 0.0 {
-        Side::Left
-    } else {
-        Side::Right
-    };
-    Ok(
-        ignored(surface.evaluate_normal_section(k, uv, u_side, v_side, binormal))?
-            .map(|section| (section.curvature, section.normal)),
-    )
+    Ok(ignored(edgeuse_p2::evaluate_inward_normal_section(
+        k, surface, uv, uv_dir, binormal,
+    ))?
+    .map(|section| (section.curvature, section.normal)))
 }
 
 /// The face surface at an edge use as the base of an offset surface.
@@ -2227,9 +2218,44 @@ pub struct VariableRadiusFs {
     pub law_orientation: bool,
     /// `m_vLawInterval`: the edge interval the law maps.
     pub law_interval: Extent1d,
+    /// Not upstream (#41158): one rail's offset as a multiple of the law's, itself a law over
+    /// the same interval and way round, where a chamfer's two offsets each follow their own
+    /// ([`OffsetRatio`]). `None`: the law is both rails' offset.
+    pub ratio: Option<OffsetRatio>,
+}
+
+/// One rail's offset as a multiple of the radius law's ([`VariableRadiusFs::ratio`]); the other
+/// rail's offset is the law's. The law is positive all along; the multiple may be 0 or negative,
+/// as a chamfer's offset is where its centre lies on a face or behind it.
+#[derive(Debug, Clone)]
+pub struct OffsetRatio {
+    /// Whether the multiple is rail 1's (else rail 0's).
+    pub second: bool,
+    /// The multiple along the edge.
+    pub law: FilletLaw,
 }
 
 impl VariableRadiusFs {
+    /// Each rail's multiple of the law's radius at the edge parameter `t`, and its slope there:
+    /// 1 and 0 but for the rail of [`Self::ratio`].
+    ///
+    /// # Errors
+    ///
+    /// Those of the law evaluation ([`FilletLaw::evaluate`]).
+    pub fn offset_weights(&mut self, t: f64) -> Result<([f64; 2], [f64; 2])> {
+        let Some(ratio) = &mut self.ratio else {
+            return Ok(([1.0; 2], [0.0; 2]));
+        };
+        let [w, slope, _] = ratio
+            .law
+            .evaluate(t, &self.law_interval, self.law_orientation)?;
+        Ok(if ratio.second {
+            ([1.0, w], [0.0, slope])
+        } else {
+            ([w, 1.0], [slope, 0.0])
+        })
+    }
+
     /// `SmVariableRadiusFS::GetType`.
     pub const TYPE: i64 = VARIABLE_RADIUS_FS_TYPE;
 
@@ -2428,6 +2454,7 @@ impl VariableRadiusFs {
             .law
             .evaluate(t, &self.law_interval, self.law_orientation)?;
         let [radius, _, _] = values;
+        self.curve_based.solver.station_weights = self.offset_weights(t)?.0;
 
         // save fillet radius and set OffsetSurface offset distances
         self.curve_based.solver.set_offsets(radius)?;
@@ -4955,6 +4982,7 @@ mod tests {
             law: FilletLaw::new(FilletLawKind::Base),
             law_orientation: false,
             law_interval: Extent1d::from_min_max(0.0, 1.0),
+            ratio: None,
         };
         let distances = |fs: &VariableRadiusFs| {
             fs.curve_based
@@ -4987,6 +5015,7 @@ mod tests {
             }),
             law_orientation: false,
             law_interval: Extent1d::from_min_max(0.0, 1.0),
+            ratio: None,
         };
         assert!(!fs.offset_radii_can_change().expect("can change"));
         fs.law.kind = FilletLawKind::Linear {

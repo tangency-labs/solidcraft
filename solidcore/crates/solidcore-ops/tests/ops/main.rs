@@ -133,6 +133,8 @@ mod measure;
 mod normal_drop;
 #[path = "../offset_bent_sheet.rs"]
 mod offset_bent_sheet;
+#[path = "../offset_face_sheet.rs"]
+mod offset_face_sheet;
 #[path = "../offset_history.rs"]
 mod offset_history;
 #[path = "../offset_keeps_rounds.rs"]
@@ -177,6 +179,8 @@ mod round_end_across_a_smooth_run;
 mod round_ending_at_a_slight_bend;
 #[path = "../round_on_noisy_cylinders.rs"]
 mod round_on_noisy_cylinders;
+#[path = "../round_over_a_cliff_beside_a_mitred_end.rs"]
+mod round_over_a_cliff_beside_a_mitred_end;
 #[path = "../round_runs_out_past_its_side_edge.rs"]
 mod round_runs_out_past_its_side_edge;
 #[path = "../sheet_reverse.rs"]
@@ -197,6 +201,8 @@ mod shell_rib_at_width;
 mod shell_slots_meet;
 #[path = "../shell_touching_corners.rs"]
 mod shell_touching_corners;
+#[path = "../smooth_round.rs"]
+mod smooth_round;
 #[path = "../step_assembly_real.rs"]
 mod step_assembly_real;
 #[path = "../stitch.rs"]
