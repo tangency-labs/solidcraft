@@ -1307,6 +1307,34 @@ fn slab_and_turned_foot(up: f64) -> (Vec<solidcore_record::Vec3>, Vec<[u32; 3]>)
     (points, triangles)
 }
 
+/// The two parts of `slab_and_turned_foot(up)` below and above z = 0, against the values worked out
+/// at `a_faceted_body_splits_beside_a_foot_that_turns_by_a_hair`.
+fn check_turned_foot_parts([below, above]: &[(&str, Body); 2], up: f64, case: &str) {
+    let wedge = 140.07 * up.abs() / 3.0;
+    // Up: below are the bottom, four sides, the flat top and the cut's cap; the slab's 8 corners
+    // and the foot's 5; the slab's 12 edges, the foot's 4 on the flat top and the 2 from the slab's
+    // corners to the foot where the flat top meets the raised facets. Above are the cap, the
+    // slivers of two sides, the two facets, the tower's five sides and its top; the foot's and the
+    // top's 5 corners each, the raised one, and the slab's 3 the cap reaches; the cap's 8 edges, 4
+    // at the raised corner, the foot's (4, 0) to (1, 4.99), and the tower's 5 upright and 5 top
+    // ones.
+    //
+    // Down: below are the bottom, four sides, the two facets, the flat top and the cap; the same
+    // 13 corners; the slab's 12 edges, the foot's 5, and 3 from the slab's corners to the foot.
+    // Above is the tower, a five-sided prism.
+    let want = if up > 0.0 {
+        [(4000.0, [7, 18, 13]), (274.8 + wedge, [11, 23, 14])]
+    } else {
+        [(4000.0 - wedge, [9, 20, 13]), (274.8, [7, 15, 10])]
+    };
+    for ((name, part), (holds, counts)) in [below, above].into_iter().zip(want) {
+        valid(name, part);
+        let got = volume(part);
+        assert!(rel(got, holds) < 1e-9, "{case}, {name}: {got} for {holds}");
+        assert_eq!(part.counts().unwrap(), counts, "{case}, {name}");
+    }
+}
+
 /// A faceted body split on the plane of its flat top, z = 0, which one corner of the slab leaves
 /// by a hair (tangency-labs/solidcore#3700, the rest). The two facets from that corner to the
 /// tower's foot corner (4, 0) are flat to 1e-7 and one face of the body. Its foot runs from
@@ -1317,9 +1345,13 @@ fn slab_and_turned_foot(up: f64) -> (Vec<solidcore_record::Vec3>, Vec<[u32; 3]>)
 ///
 /// The part below is the slab, 20 x 20 x 10. The part above is the tower and the wedge under the
 /// three facets at the raised corner. The tower's foot has the area 54.96 (shoelace), so it holds
-/// 274.8; the facets' areas are 60, 29.97 and 50.1, so the wedge holds 140.07 up / 3.
+/// 274.8; the facets' areas are 60, 29.97 and 50.1, so the wedge holds 140.07 up / 3. With the
+/// corner below the plane the wedge is missing from the slab instead; that split was built, with a
+/// sliver face between the straight line and the foot. A block over the plane cuts the body in
+/// the same two parts.
 #[test]
 fn a_faceted_body_splits_beside_a_foot_that_turns_by_a_hair() {
+    use crate::boolean::{boolean, BooleanOp};
     rig_fixes();
     let third = 1.0 / 3.0;
     // each place's origin and its x, y and z directions
@@ -1340,7 +1372,7 @@ fn a_faceted_body_splits_beside_a_foot_that_turns_by_a_hair() {
             [[0.8, 0.6, 0.0], [-0.6, 0.8, 0.0], Z],
         ),
     ];
-    for up in [3e-5, 5e-5, 1e-4, 2e-4] {
+    for up in [3e-5, 5e-5, 1e-4, 2e-4, -5e-5, -2e-4] {
         for (place, origin, axes) in places {
             let case = format!("{up:e} up, {place}");
             let (points, triangles) = slab_and_turned_foot(up);
@@ -1360,22 +1392,22 @@ fn a_faceted_body_splits_beside_a_foot_that_turns_by_a_hair() {
             let (below, above) = split_body(&body, &tool)
                 .unwrap_or_else(|e| panic!("{case}: {e}"))
                 .expect("the plane cuts the tower off the slab");
-            valid("below", &below);
-            valid("above", &above);
-            // (the wedge is 1.7e-6 of the part above, or more)
-            let (got_below, got_above) = (volume(&below), volume(&above));
-            let want_above = 274.8 + 140.07 * up / 3.0;
-            assert!(rel(got_below, 4000.0) < 1e-9, "{case}: {got_below}");
-            assert!(rel(got_above, want_above) < 1e-9, "{case}: {got_above}");
-            // Below: the bottom, four sides, the flat top and the cut's cap; the slab's 8 corners
-            // and the foot's 5; the slab's 12 edges, the foot's 4 on the flat top and the 2 from
-            // the slab's corners to the foot where the flat top meets the raised facets.
-            assert_eq!(below.counts().unwrap(), [7, 18, 13], "{case}");
-            // Above: the cap, the slivers of two sides, the two facets, the tower's five sides and
-            // its top; the foot's and the top's 5 corners each, the raised one, and the slab's 3
-            // the cap reaches; the cap's 8 edges, 4 at the raised corner, the foot's (4, 0) to
-            // (1, 4.99), and the tower's 5 upright and 5 top ones.
-            assert_eq!(above.counts().unwrap(), [11, 23, 14], "{case}");
+            let parts = [("split below", below), ("split above", above)];
+            check_turned_foot_parts(&parts, up, &case);
+            // the same body cut by a block over the plane, and what the block takes
+            if place == "upright" {
+                let block = || make_box([-50.0, -50.0, 0.0], [50.0, 50.0, 50.0]).unwrap();
+                let made = |op| {
+                    boolean(body.copy().unwrap(), block(), op)
+                        .unwrap_or_else(|e| panic!("{case}, {op:?}: {e}"))
+                        .expect("the block takes the tower alone")
+                };
+                let parts = [
+                    ("cut below", made(BooleanOp::Subtract)),
+                    ("cut above", made(BooleanOp::Intersect)),
+                ];
+                check_turned_foot_parts(&parts, up, &case);
+            }
         }
     }
 }
