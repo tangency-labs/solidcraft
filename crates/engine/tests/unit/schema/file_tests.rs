@@ -26,6 +26,7 @@ fn schemas_and_the_key_check_agree() {
             "instance_suffix",
             "named_selections",
             "path",
+            "pcurves",
             "persistent_face_names",
             "pmi",
             "sketch_curves",
@@ -197,6 +198,22 @@ fn the_step_unit_schema_lists_what_the_type_reads() {
     for (units, reads) in [(json!("mm"), true), (json!("ft"), true), (json!(null), true), (json!("inch"), false), (json!(1), false)] {
         let read = serde_json::from_value::<ExportStepParams>(json!({"path": "a.step", "units": units}));
         assert_eq!(read.is_ok(), reads, "{units}");
+    }
+}
+
+/// The `pcurves` the type reads are the ones the handler reads.
+#[test]
+fn the_step_pcurves_read_are_all_needed_and_none() {
+    let mut s = crate::session();
+    for (pcurves, reads) in
+        [(json!("all"), true), (json!("needed"), true), (json!("none"), true), (json!(null), true), (json!("NONE"), false), (json!(false), false)]
+    {
+        let read = serde_json::from_value::<ExportStepParams>(json!({"path": "a.step", "pcurves": pcurves}));
+        assert_eq!(read.is_ok(), reads, "{pcurves}");
+        // An empty design shows no body, so a value the handler reads is refused for that instead.
+        let export = json!({"path": "a.step", "visible_only": true, "pcurves": pcurves});
+        let said = s.execute("file.export_step", &export).unwrap_err().to_string();
+        assert_eq!(!said.contains("`pcurves` must be"), reads, "{pcurves}: {said}");
     }
 }
 

@@ -14,6 +14,7 @@ use crate::geom::{
 };
 use crate::p21::Param;
 use solidcore_record::step::length_unit::LengthUnit;
+use solidcore_record::step::pcurves::WrittenPcurves;
 
 pub mod curves;
 pub mod product;
@@ -473,6 +474,8 @@ pub struct GeomWriter<'w> {
     mm: f64,
     /// The 2D parameter-space context pcurves refer to, once written.
     pcurve_context: Option<u64>,
+    /// The pcurves its edges are written with.
+    written_pcurves: WrittenPcurves,
     /// How many surfaces [`GeomWriter::surface`] has written, found again or not.
     #[cfg(test)]
     pub(crate) surfaces_written: usize,
@@ -492,6 +495,7 @@ impl<'w> GeomWriter<'w> {
             w,
             mm: unit.mm(),
             pcurve_context: None,
+            written_pcurves: WrittenPcurves::default(),
             #[cfg(test)]
             surfaces_written: 0,
         }
@@ -510,6 +514,12 @@ impl<'w> GeomWriter<'w> {
     /// [`GeomWriter::len`] as a parameter.
     fn flen(&self, x: f64, dim: usize) -> Param {
         f(self.len(x, dim))
+    }
+
+    /// The edges of the B-reps written through it carry `written` ([`topology::brep`]).
+    pub fn with_pcurves(mut self, written: WrittenPcurves) -> Self {
+        self.written_pcurves = written;
+        self
     }
 
     pub fn point(&mut self, p: P3) -> u64 {

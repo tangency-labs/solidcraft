@@ -51,6 +51,7 @@ pub use solidcraft_kernel_api::measure::ParallelTurnError;
 pub use solidcraft_kernel_api::step_export::{
     Ap242Edition, CurveSet, LengthUnit, PmiDatum, PmiDatumRef, PmiDimension, PmiEdge, PmiFace, PmiFit, PmiItem, PmiMaterial, PmiMeasured,
     PmiQualifier, PmiSize, PmiTolerance, PmiToleranceKind, PmiVertex, PmiZone, RoundFeature, SetCurve, StepExport, StepHeader, StepPmi,
+    WrittenPcurves,
 };
 #[cfg(feature = "solidcore")]
 pub use solidcraft_kernel_solidcore::*;

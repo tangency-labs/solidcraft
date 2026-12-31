@@ -13,7 +13,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use solidcraft_doc::point_cloud::{MAX_POINTS, UNITS};
 use solidcraft_io::Format;
-use solidcraft_kernel::{Ap242Edition, LengthUnit};
+use solidcraft_kernel::{Ap242Edition, LengthUnit, WrittenPcurves};
 
 use super::check::whole;
 use super::sketch_import::{AngleDegrees, DrawingAlign};
@@ -216,6 +216,11 @@ pub struct ExportStepParams {
     /// same size in each. Default: mm, whatever the design's own units.
     #[serde(default)]
     pub units: Option<StepUnitParam>,
+    /// Which edges are also written as curves in the parameters of the faces beside them
+    /// (`PCURVE`), about a third of the text of a file with many flat parts. The 3D curves and the
+    /// model are the same in each. Default: all.
+    #[serde(default)]
+    pub pcurves: Option<StepPcurves>,
     /// Read the final AP242 file before replacing the destination. Refuse duplicate
     /// uncertainty names within a context or an inconclusive check. Default: false.
     #[serde(default)]
@@ -327,6 +332,38 @@ pub(crate) fn curves_alone(value: Option<&Value>, curves: bool, bodies_chosen: b
         Some(Value::Bool(true)) if bodies_chosen => Err("`sketch_curves_only` writes no body: leave out `bodies` and `visible_only`".into()),
         Some(Value::Bool(true)) => Ok(true),
         Some(_) => Err("`sketch_curves_only` must be true or false".into()),
+    }
+}
+
+/// The parameter-space curves (`PCURVE`) of a STEP export's edges.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StepPcurves {
+    /// Those of every edge.
+    #[default]
+    All,
+    /// None where a reader can work the curve out in one way: on a plane, and for a line or circle
+    /// on a cylinder or cone, unless it is the face's seam.
+    Needed,
+    /// None at all, for a program that makes its own.
+    None,
+}
+
+impl StepPcurves {
+    pub(crate) fn written(self) -> WrittenPcurves {
+        match self {
+            StepPcurves::All => WrittenPcurves::All,
+            StepPcurves::Needed => WrittenPcurves::Needed,
+            StepPcurves::None => WrittenPcurves::None,
+        }
+    }
+}
+
+/// `pcurves` as `file.export_step` reads it: `None` when left out (all of them).
+pub(crate) fn step_pcurves(value: Option<&Value>) -> Result<Option<StepPcurves>, String> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => StepPcurves::deserialize(v).map(Some).map_err(|_| format!("`pcurves` must be all, needed or none, not {v}")),
     }
 }
 
@@ -1509,6 +1546,9 @@ pub struct ExportResult {
     /// STEP with `units`: the unit the file states its lengths in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub units: Option<String>,
+    /// STEP with `pcurves`: which edges carry parameter-space curves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pcurves: Option<StepPcurves>,
     /// STEP with `pmi: true`: the semantic PMI written and what was not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pmi: Option<PmiWritten>,
@@ -1558,6 +1598,9 @@ pub struct StepDryRun {
     /// With `units`: the unit the file would state its lengths in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub units: Option<String>,
+    /// With `pcurves`: which edges would carry parameter-space curves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pcurves: Option<StepPcurves>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

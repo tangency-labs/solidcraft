@@ -8,6 +8,7 @@
 
 pub use solidcore_record::curve_set::{CurveSet, SetCurve};
 pub use solidcore_record::step::length_unit::LengthUnit;
+pub use solidcore_record::step::pcurves::WrittenPcurves;
 pub use solidcore_record::step::protocol::Ap242Edition;
 pub use solidcore_record::step::tables::TableSource;
 use std::collections::BTreeSet;
@@ -79,6 +80,8 @@ pub struct StepHeader {
     pub edition: Ap242Edition,
     /// The unit a STEP file states its lengths in (an IGES file is in millimetres).
     pub length_unit: LengthUnit,
+    /// Which edges of a STEP file carry parameter-space curves (an IGES file's are its own).
+    pub pcurves: WrittenPcurves,
 }
 
 /// STEP text and the exact written identity of each input body's faces.

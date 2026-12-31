@@ -380,7 +380,7 @@ use cad_values::Vec3;
 use solidcraft_doc::{Document, Metadata, ModelState};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{MassProperties, Mesh, weld_distance};
-use solidcraft_kernel::{Ap242Edition, CurveSet, LengthUnit, StepReadMode};
+use solidcraft_kernel::{Ap242Edition, CurveSet, LengthUnit, StepReadMode, WrittenPcurves};
 
 static SOURCE_COMMIT: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 
@@ -2255,6 +2255,8 @@ pub struct StepForm {
     pub edition: Ap242Edition,
     /// The unit the file states its lengths in.
     pub length_unit: LengthUnit,
+    /// Which edges carry parameter-space curves.
+    pub pcurves: WrittenPcurves,
 }
 
 /// An edge shorter than this (mm) gets a warning in a STEP export ([`tiny_edges_note`]).
@@ -2306,6 +2308,13 @@ fn tiny_edges_in_products(products: &[solidcraft_kernel::ExportProduct], start: 
     bodies.filter(|b| seen.insert(std::ptr::from_ref(b.body))).filter_map(|b| tiny_edges_note(&b.name, b.body)).collect()
 }
 
+impl StepForm {
+    /// `header` for a file written so.
+    fn header(self, header: solidcraft_kernel::StepHeader) -> solidcraft_kernel::StepHeader {
+        solidcraft_kernel::StepHeader { edition: self.edition, length_unit: self.length_unit, pcurves: self.pcurves, ..header }
+    }
+}
+
 /// Write each selected body (all when `bodies` is empty) as its own STEP product under one
 /// assembly. Unlike [`step_assembly`], this takes placed bodies, so the occurrences need no
 /// further transform. Mesh bodies are skipped with a note as for a flat STEP export.
@@ -2342,7 +2351,7 @@ pub fn export_step_products_with_curves(
         bodies: vec![ExportBody { name: b.name.clone(), body: body.as_ref(), color: b.body.color() }],
         children: Vec::new(),
     }));
-    let header = solidcraft_kernel::StepHeader { edition: form.edition, length_unit: form.length_unit, ..step_header(format!("{name}.step"), meta) };
+    let header = form.header(step_header(format!("{name}.step"), meta));
     Ok((solidcraft_kernel::step_export_products_with_curves(&products, &[curves.to_vec()], 0, &header)?.into_bytes(), notes))
 }
 
@@ -2462,7 +2471,7 @@ fn export_step_bodies(
     pmi: Option<(&solidcraft_doc::annotations::Annotations, &[solidcraft_doc::sketch_pmi::SketchPmi], &str)>,
 ) -> Result<(Vec<u8>, Vec<String>, Option<PmiReport>)> {
     let (bodies, mut notes) = exact_bodies(selected, "STEP", !curves.is_empty())?;
-    let header = solidcraft_kernel::StepHeader { edition: form.edition, length_unit: form.length_unit, ..step_header(format!("{name}.step"), meta) };
+    let header = form.header(step_header(format!("{name}.step"), meta));
     let exchange: Vec<std::borrow::Cow<'_, solidcraft_kernel::Body>> =
         bodies.iter().map(|b| b.exchange_body()).collect::<std::result::Result<_, _>>()?;
     notes.extend(bodies.iter().zip(&exchange).filter_map(|(b, body)| tiny_edges_note(&b.name, body)));
@@ -3333,7 +3342,7 @@ pub struct StepAssemblyOptions {
     /// (default: `true`). `false` strips the trailing `:<n>` instance suffix to preserve clean base
     /// names for downstream CAE/EM tools (#31153).
     pub instance_suffix: bool,
-    /// The edition and the length unit the file is written in.
+    /// How the file is written.
     pub form: StepForm,
 }
 
@@ -3467,22 +3476,16 @@ pub fn step_assembly_from(
         }
     };
     notes.extend(tiny_edges_in_products(&products, start));
-    let mut header = solidcraft_kernel::StepHeader {
-        edition: options.form.edition,
-        length_unit: options.form.length_unit,
-        ..step_header(format!("{name}.step"), &doc.metadata)
-    };
+    let mut header = options.form.header(step_header(format!("{name}.step"), &doc.metadata));
     // A part's file says which part it is, and has the design's author.
     if let StepAssemblyRoot::Part { component, .. } = root
         && let Some(part) = doc.components.iter().find(|c| c.id == component)
     {
-        header = solidcraft_kernel::StepHeader {
+        header = options.form.header(solidcraft_kernel::StepHeader {
             author: header.author,
             organization: header.organization,
-            edition: options.form.edition,
-            length_unit: options.form.length_unit,
             ..step_header(header.file_name, &part.metadata)
-        };
+        });
     }
     let mut sets = vec![Vec::new(); products.len()];
     let shared = index.iter().map(|(component, at)| (*component, *at));
@@ -3619,11 +3622,7 @@ pub fn step_assembly_of(
         root.children = content.children;
         *set = own;
     }
-    let header = solidcraft_kernel::StepHeader {
-        edition: options.form.edition,
-        length_unit: options.form.length_unit,
-        ..step_header(format!("{name}.step"), &doc.metadata)
-    };
+    let header = options.form.header(step_header(format!("{name}.step"), &doc.metadata));
     Ok((solidcraft_kernel::step_export_products_with_curves(&products, &sets, 0, &header)?.into_bytes(), notes))
 }
 

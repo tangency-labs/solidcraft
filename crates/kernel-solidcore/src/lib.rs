@@ -869,7 +869,7 @@ pub use step_out::step_export_bodies_with_face_names;
 pub use step_out::step_export_bodies_with_pmi;
 pub use step_out::step_export_products;
 pub use step_out::step_export_products_with_curves;
-pub use step_out::{Ap242Edition, CurveSet, LengthUnit};
+pub use step_out::{Ap242Edition, CurveSet, LengthUnit, WrittenPcurves};
 pub use stitch_split::stitch_split;
 pub use stitch_split::stitch_split_with;
 pub use surface_extend::ExtendLimit;
