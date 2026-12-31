@@ -669,6 +669,8 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, p
     };
     let tile = app.viewport.tile;
     let mut places = HashMap::new();
+    // Painted last: no line to a value runs over another label.
+    let mut callouts = Vec::new();
     for (kept, row, galley, size, place) in labels {
         let travel = Rect::from_min_max(bounds.min, (bounds.max - size).max(bounds.min));
         let own = match (&place, measured, app.kept_measurements.places.get(&(tile, kept.id))) {
@@ -708,6 +710,9 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, p
             }
             None => row.and_then(|r| anchor(r, proj)).map(|at| [at, rect.clamp(at)]),
         };
+        callouts.push((rect, galley, outline, leader));
+    }
+    for (rect, galley, outline, leader) in callouts {
         crate::viewport::draw_callout(painter, rect, galley, (t.panel, t.text), outline, leader);
     }
     app.kept_measurements.places.retain(|(of, _), _| *of != tile);

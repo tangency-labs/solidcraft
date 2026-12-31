@@ -2543,6 +2543,13 @@ fn every_kept_value_is_drawn_as_what_it_is() {
         assert!(view.contains_rect(*label), "{i}: {label:?} in {view:?}");
         assert!(labels.iter().skip(i + 1).all(|other| !other.shrink(0.5).intersects(*label)), "{i}: {labels:?}");
     }
+    // No line runs over a label: every label is painted after the last of them.
+    let t = solidcraft_theme::Tokens::get();
+    let shapes = painted_shapes(&mut h);
+    let line = |s: &egui::Shape| matches!(s, egui::Shape::LineSegment { stroke, .. } if stroke.color == t.manipulator);
+    let name = |s: &egui::Shape| matches!(s, egui::Shape::Text(text) if text.galley.text().contains(" 1 · "));
+    let (last_line, first_name) = (shapes.iter().rposition(|s| line(&s.shape)), shapes.iter().position(|s| name(&s.shape)));
+    assert!(last_line.unwrap() < first_name.unwrap(), "{last_line:?} {first_name:?}");
     // In a small window the plate runs under the Browser: the labels stay beside it.
     h.call("ui.resize", json!({"width": 800, "height": 600}));
     h.call("ui.camera", json!({"yaw": -1.05, "pitch": 0.62, "distance": 125, "target": [30, 18, 5]}));
