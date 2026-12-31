@@ -32,6 +32,7 @@ mod export_physics;
 mod export_tests;
 mod export_textures;
 mod export_write;
+mod freecad_conics;
 mod freecad_history;
 mod freecad_storeys;
 mod records;

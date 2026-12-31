@@ -10,7 +10,7 @@ use cadmpeg_ir::document::CadIr;
 use cadmpeg_ir::validate::validate_neutral_for_decode;
 use cadmpeg_registry::{DETECTION_PREFIX_LEN, InputCatalog, ResolveSourceError, ResolvedSource, forced_input};
 
-use crate::{DEFAULT_MAX_BYTES, ExchangeError, Format};
+use crate::{DEFAULT_MAX_BYTES, ExchangeError, Format, freecad_conics};
 
 /// Caps for hostile input: cadmpeg's tight `service` profile, its caps scaled with the size limit
 /// `limit` (never below `service`) and that limit on the input. The service profile already admits a detailed part's 8 million entities:
@@ -96,7 +96,15 @@ pub(crate) fn decode_with_fcstd_depth(
 
     let depth = if id == "fcstd" { fcstd_depth } else { DecodeDepth::Design };
     let options = DecodeOptions { demand: depth.into(), policy, strictness: Default::default() };
-    let decoded = codec.decode(&mut Cursor::new(bytes), &options).map_err(|error| match error {
+    let mut decoded = codec.decode(&mut Cursor::new(bytes), &options);
+    if id == "fcstd"
+        && let Err(DecodeFailure::Codec(refusal)) = &decoded
+        && refusal.to_string().contains(freecad_conics::REFUSAL)
+        && let Some(untrimmed) = freecad_conics::untrimmed(bytes, limit)
+    {
+        decoded = codec.decode(&mut Cursor::new(&untrimmed), &options);
+    }
+    let decoded = decoded.map_err(|error| match error {
         DecodeFailure::Codec(codec) => decode_error(name, &id, codec, bytes, &options.policy),
         other => ExchangeError::Unreadable(format!("{name}: {other}")),
     })?;
