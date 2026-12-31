@@ -3716,6 +3716,13 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         nf.profile_frame = solidcraft_doc::fill_frame_after_edit(&s.placed_document(), &st, &f, &nf.kind)
             .unwrap_or_else(|| super::features::cross_component_profile_frame_for(s, nf.component, &nf.kind, &st));
     }
+    if matches!(nf.kind, FeatureKind::BoundaryFill { .. }) {
+        s.flush_deferred_edits();
+        let kept = solidcraft_doc::fill_cells(&s.placed_document(), &s.model.state_before(id), &nf, Some(&f));
+        if let FeatureKind::BoundaryFill { cell_sides, .. } = &mut nf.kind {
+            *cell_sides = kept;
+        }
+    }
     edit_pattern_names(s, &f, &mut nf, set.get("body_names").is_some());
     if let FeatureKind::Mirror { bodies: old, combine: false, .. } = &f.kind
         && set.get("body_names").is_none()
@@ -8010,6 +8017,11 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         if params.get("touching").is_some_and(|v| !v.is_null()) {
             slot.touching = new.touching;
         }
+    }
+    if matches!(old.kind, FeatureKind::BoundaryFill { .. })
+        && let Some(cells) = super::features_more::picked_fill_cells(s, &trial.doc, &s.model.state_before(id), id, Some(&old))
+    {
+        super::features_more::keep_fill_cells(trial.doc_mut().feature_mut(id), cells);
     }
     super::piece_names::touching_chosen(trial.doc_mut(), &old);
     if let (FeatureKind::CapturePosition { joints: old_joints, .. }, Some(FeatureKind::CapturePosition { joints: new_joints, .. })) =

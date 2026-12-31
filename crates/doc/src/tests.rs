@@ -779,6 +779,7 @@ fn boundary_fill_classifies_cells_on_exact_surfaces() {
                 tool_features: Vec::new(),
                 planes: Vec::new(),
                 cells: vec![Position(Vec3::new(0.0, 0.0, 5.0))],
+                cell_sides: Vec::new(),
                 operation: Operation::NewBody,
                 remove_tools: true,
             },
@@ -825,6 +826,28 @@ fn saved_section_attachment_survives_an_older_writers_name_based_round_trip() {
     fields.compare(&file, &legacy, "newer_file_feature", &[]);
     assert!(fields.restore_into(&mut legacy).is_empty());
     assert_eq!(serde_json::from_value::<SavedSection>(legacy["saved_sections"][0].clone()).unwrap(), saved);
+}
+
+/// Which cell a point picked saves with the fill, and a fill saved without it reads and saves as it did.
+#[test]
+fn boundary_fill_cell_sides_save_and_a_fill_without_them_saves_as_before() {
+    let old = serde_json::json!({"type": "boundary_fill", "tools": ["A", "B"], "cells": [[0.0, 0.0, 5.0]]});
+    let mut kind: FeatureKind = serde_json::from_value(old).unwrap();
+    assert!(serde_json::to_value(&kind).unwrap().get("cell_sides").is_none());
+    let FeatureKind::BoundaryFill { cell_sides, .. } = &mut kind else { panic!("Boundary Fill") };
+    assert!(cell_sides.is_empty());
+    let cell = FillCell {
+        at: Position(Vec3::new(0.0, 0.0, 5.0)),
+        inside: vec![BodyName("A".into())],
+        outside: vec![BodyName("B".into())],
+        toward: vec![Dir(Vec3::Z)],
+    };
+    cell_sides.push(cell.clone());
+    let saved = serde_json::to_value(&kind).unwrap();
+    let at = serde_json::json!([{"at": [0.0, 0.0, 5.0], "inside": ["A"], "outside": ["B"], "toward": [[0.0, 0.0, 1.0]]}]);
+    assert_eq!(saved["cell_sides"], at);
+    let FeatureKind::BoundaryFill { cell_sides, .. } = serde_json::from_value(saved).unwrap() else { panic!("Boundary Fill") };
+    assert_eq!(cell_sides, [cell]);
 }
 
 /// A design saved before Boundary Fill took planes has none, and one without planes saves as it did.
@@ -2192,6 +2215,7 @@ fn a_boundary_fill_removing_its_tools_does_not_say_the_cut_removes_them() {
                 tool_features: Vec::new(),
                 planes: Vec::new(),
                 cells: vec![Position(Vec3::new(0.0, 0.0, 5.0))],
+                cell_sides: Vec::new(),
                 operation: Operation::Cut,
                 remove_tools: true,
             },

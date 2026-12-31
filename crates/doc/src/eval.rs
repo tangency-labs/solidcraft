@@ -45047,62 +45047,26 @@ fn eval_feature_kind(
             });
             Ok(())
         }
-        FeatureKind::BoundaryFill { tools, tool_features, planes, cells, operation, remove_tools } => {
+        FeatureKind::BoundaryFill { tools, tool_features, planes, cells, cell_sides, operation, remove_tools } => {
             let resolved_tools = resolve_body_inputs(doc, st, f, tools, tool_features, warning)?;
             if resolved_tools.is_empty() || resolved_tools.len() + planes.len() > 64 || cells.is_empty() || cells.len() > 1000 {
                 return Err(DocError::Invalid("Boundary Fill needs 1…64 tool bodies and 1…1000 cells".into()));
             }
-            // The cell points are in the frame of the first tool, where they were picked, so they
-            // move with that tool's part. The other tools and the planes are brought into it, and
-            // the cells come back to the feature's own frame: the one captured when the fill was
-            // made of another component's tools or planes, so it moves with its component (#27764).
-            let frames = crate::frame_source::FillFrames::of(doc, st, f);
-            let frame = frames.cells;
-            let placed = |b: &ModelBody| {
-                if doc.model_body_component(b) == f.component {
-                    doc.model_body_offset(b).map_or(frames.own, |offset| crate::mat_mul(&frames.own, offset))
-                } else {
-                    body_world(doc, b)
-                }
-            };
-            let base = resolved_tools.first().and_then(|t| st.body(t)).map_or(frame, placed);
-            let inverse = crate::mat_inverse(&base).ok_or_else(|| DocError::Invalid("the first tool's placement cannot be inverted".into()))?;
-            let back = crate::mat_inverse(&frame)
-                .map(|m| crate::mat_mul(&m, &base))
-                .ok_or_else(|| DocError::Invalid(format!("component {}'s frame cannot be inverted", f.component)))?;
-            let tb: Vec<ModelBody> = resolved_tools
-                .iter()
-                .map(|t| {
-                    let b = st.body(t).ok_or_else(|| DocError::Unknown(format!("body `{t}`")))?;
-                    let world = placed(b);
-                    let moved = if world == base { crate::IDENTITY } else { crate::mat_mul(&inverse, &world) };
-                    st.body_in_frame(b, &moved).map_err(|e| DocError::Invalid(format!("body `{t}` cannot be moved into the frame: {e}")))
-                })
-                .collect::<Result<_>>()?;
-            // This construction combines solid interiors; open sheets do not define one.
-            if tb.iter().any(|b| b.body.is_mesh() || b.body.is_surface()) {
-                return Err(DocError::Invalid("Boundary Fill needs closed solid tools; open surface and mesh tools are not supported".into()));
-            }
+            let inputs = crate::fill_cells::FillInputs::of(doc, vals, st, f, resolved_tools.clone(), planes)?;
+            let (tb, back) = (&inputs.tools, inputs.back);
             // A plane tool cuts space like an infinite plane: a cell lies on the side of it its point
             // is on. The region a plane and the bodies close off may hold no body at all (the
             // bore of an open tube), so with planes the cells are cut from a box (exact) that
             // covers every tool and cell point with a margin; a cell that reaches that box is
             // not enclosed.
-            let mut cut_planes: Vec<Plane> = Vec::new();
-            for pr in planes {
-                // A construction plane of another component is stored in that component's frame.
-                let pl = doc.resolve_plane_in(vals, &*construction_planes_in_frame(doc, st, f.component, pr)?, 0, f.component, Some(&*st))?;
-                let from = frames.plane(doc, f.component, pr);
-                cut_planes.push(if base == from { pl } else { placed_plane(&crate::mat_mul(&inverse, &from), &pl)? });
-            }
             let universe = match cells.first() {
-                Some(first) if !cut_planes.is_empty() => {
+                Some(first) if !inputs.planes.is_empty() => {
                     let (mut lo, mut hi) = (first.0, first.0);
                     for c in cells {
                         lo = lo.min(c.0);
                         hi = hi.max(c.0);
                     }
-                    for b in &tb {
+                    for b in tb {
                         let bb = b.body.exact_bounds()?;
                         lo = lo.min(bb.min);
                         hi = hi.max(bb.max);
@@ -45115,23 +45079,33 @@ fn eval_feature_kind(
             };
             let mut made = Vec::new();
             for p in cells {
-                // The cell: inside the tools that hold the point, outside the others.
-                let inside: Vec<bool> = tb
-                    .iter()
-                    .map(|b| match b.body.classify_point(p.0)? {
-                        kernel::PointClass::Inside => Ok(true),
-                        kernel::PointClass::Outside => Ok(false),
-                        kernel::PointClass::OnBoundary => {
-                            Err(DocError::Invalid("Boundary Fill cell points must be away from tool boundaries".into()))
-                        }
+                // The cell: inside the tools that held the point when it was picked, outside the others.
+                // The point alone lies in another cell once a tool has grown over it (#45357).
+                let kept = cell_sides.iter().find(|c| c.at == *p);
+                let sides = inputs.sides(p.0, kept)?;
+                if sides.unsure {
+                    append_warning(warning, format!("the cell picked at {} may be another one now: pick it again", p.0));
+                }
+                let empty = || {
+                    DocError::Invalid(match kept {
+                        Some(_) => format!("the cell picked at {} is gone: the tools and planes enclose nothing there now. Pick another", p.0),
+                        None => "a cell came out empty".into(),
                     })
+                };
+                let inside: Vec<bool> = sides
+                    .tools
+                    .iter()
+                    .map(|side| side.ok_or_else(|| DocError::Invalid("Boundary Fill cell points must be away from tool boundaries".into())))
                     .collect::<Result<_>>()?;
                 let mut acc: Option<Traced> = None;
                 for (b, _) in tb.iter().zip(&inside).filter(|(_, i)| **i) {
-                    acc = match acc {
-                        None => Some(b.traced()),
-                        Some(a) => kernel::boolean(&a.body, &b.body, BoolOp::Intersect)?.map(|r| Traced::step(r, &[&a, &b.traced()])),
-                    };
+                    acc = Some(match acc {
+                        None => b.traced(),
+                        Some(a) => {
+                            let both = kernel::boolean(&a.body, &b.body, BoolOp::Intersect)?.ok_or_else(empty)?;
+                            Traced::step(both, &[&a, &b.traced()])
+                        }
+                    });
                 }
                 let mut cell = match (acc, &universe) {
                     (Some(a), _) => a,
@@ -45140,38 +45114,73 @@ fn eval_feature_kind(
                         return Err(DocError::Invalid(format!("the point {} is outside every tool: no enclosed cell there", p.0)));
                     }
                 };
-                for pl in &cut_planes {
-                    let side = pl.height(p.0);
-                    if side.abs() <= 1e-7 * (1.0 + cell.body.size()) {
-                        return Err(DocError::Invalid("Boundary Fill cell points must be away from tool planes".into()));
-                    }
-                    cell = half_traced(&cell, pl, side > 0.0)?.ok_or_else(|| DocError::Invalid("a cell came out empty".into()))?;
+                for (pl, side) in inputs.planes.iter().zip(&sides.planes) {
+                    let above = match side {
+                        Some(above) => *above,
+                        None => {
+                            let height = pl.height(p.0);
+                            if height.abs() <= 1e-7 * (1.0 + cell.body.size()) {
+                                return Err(DocError::Invalid("Boundary Fill cell points must be away from tool planes".into()));
+                            }
+                            height > 0.0
+                        }
+                    };
+                    cell = half_traced(&cell, pl, above)?.ok_or_else(empty)?;
                 }
                 for (b, _) in tb.iter().zip(&inside).filter(|(_, i)| !**i) {
-                    let cut = kernel::boolean(&cell.body, &b.body, BoolOp::Cut)?.ok_or_else(|| DocError::Invalid("a cell came out empty".into()))?;
+                    let cut = kernel::boolean(&cell.body, &b.body, BoolOp::Cut)?.ok_or_else(empty)?;
                     cell = Traced::step(cut, &[&cell, &b.traced()]);
                 }
                 if let Some((_, lo, hi, margin)) = &universe {
-                    // The planes can split a cell's region in pieces: the cell is the one holding the point.
+                    let reach = *margin * 0.5;
+                    let closed = |piece: &Body| -> Result<bool> {
+                        let bb = piece.exact_bounds()?;
+                        Ok(!(bb.min.x < lo.x - reach
+                            || bb.min.y < lo.y - reach
+                            || bb.min.z < lo.z - reach
+                            || bb.max.x > hi.x + reach
+                            || bb.max.y > hi.y + reach
+                            || bb.max.z > hi.z + reach))
+                    };
+                    // The planes can split a cell's region in pieces: the cell is the one holding the
+                    // point. Where the point has left it, the only closed piece, else the nearest.
                     let lumps = cell.body.lumps()?;
                     let lineages = crate::lineage::Lineage::lumps(&cell.body, cell.lineage.as_ref(), &lumps);
                     let mut picked = None;
+                    let mut near: Vec<(f64, Traced)> = Vec::new();
                     for (lump, lineage) in lumps.into_iter().zip(lineages) {
-                        if matches!(lump.classify_point(p.0), Ok(kernel::PointClass::Inside)) {
-                            picked = Some(Traced { body: lump, lineage, recipe: None });
+                        let holds = matches!(lump.classify_point(p.0), Ok(kernel::PointClass::Inside));
+                        let piece = Traced { body: lump, lineage, recipe: None };
+                        if holds {
+                            picked = Some(piece);
                             break;
                         }
+                        if kept.is_some() && closed(&piece.body)? {
+                            let faces: Vec<usize> = (0..piece.body.face_count()).collect();
+                            let off = kernel::point_closest(p.0, &piece.body, kernel::Members::Faces(&faces))?;
+                            near.push((off.map_or(f64::INFINITY, |c| c.distance), piece));
+                        }
                     }
-                    cell = picked.ok_or_else(|| DocError::Invalid(format!("the point {p:?} is not inside a cell the tools and planes enclose")))?;
-                    let bb = cell.body.exact_bounds()?;
-                    let reach = *margin * 0.5;
-                    if bb.min.x < lo.x - reach
-                        || bb.min.y < lo.y - reach
-                        || bb.min.z < lo.z - reach
-                        || bb.max.x > hi.x + reach
-                        || bb.max.y > hi.y + reach
-                        || bb.max.z > hi.z + reach
-                    {
+                    if picked.is_none() {
+                        if near.len() > 1 {
+                            append_warning(
+                                warning,
+                                format!(
+                                    "the cell picked at {} is in {} pieces now: the nearest is filled. Pick it again if it is another",
+                                    p.0,
+                                    near.len()
+                                ),
+                            );
+                        }
+                        picked = near.into_iter().min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, piece)| piece);
+                    }
+                    cell = picked.ok_or_else(|| {
+                        if kept.is_some() {
+                            return empty();
+                        }
+                        DocError::Invalid(format!("the point {p:?} is not inside a cell the tools and planes enclose"))
+                    })?;
+                    if !closed(&cell.body)? {
                         return Err(DocError::Invalid(format!(
                             "the point {p:?} is in a region the tools and planes leave open: no enclosed cell there"
                         )));

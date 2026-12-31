@@ -4339,6 +4339,10 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         planes: Vec<PlaneRef>,
         cells: Vec<Position>,
+        /// Which cell each point picked, so a tool that grows over the point doesn't change it. A
+        /// point without one picks the cell it is in.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        cell_sides: Vec<crate::FillCell>,
         #[serde(default)]
         operation: Operation,
         /// Remove the tool bodies afterwards.
