@@ -22563,12 +22563,22 @@ fn named_body(st: &ModelState, name: &str, p: Vec3, names: &[&str]) -> Option<us
     // Names start with the feature that made the face: only bodies with such a face can hold it.
     let bare = crate::naming::legacy_name(name).unwrap_or(name);
     let token = bare.find(':').map(|k| &bare[..=k]);
+    let mut prepared = false;
     let mut hits: Vec<(usize, bool)> = Vec::new();
     for (i, b) in st.bodies.iter().enumerate() {
         // A face merged into another keeps its name as an alias (#37119). A face may also
         // answer to a synonym, including its old body-number name past the depth limit.
-        let held = |t: &str| {
-            let names = crate::naming::names(b);
+        let mut held = |t: &str| {
+            let names = b.names.cached_names().unwrap_or_else(|| {
+                // A token checks every solid, even after a hit, to distinguish copies.
+                // Only on the first cold cell, prepare the rest as face lookup does.
+                if !prepared {
+                    prepared = true;
+                    let mut seen = std::collections::HashSet::new();
+                    crate::naming::warm_names(st.bodies.iter().skip(i).filter(|b| !b.body.is_mesh() && seen.insert(b.names.id())));
+                }
+                crate::naming::names(b)
+            });
             names.faces.iter().chain(names.info.iter().flat_map(|i| i.aliases.iter().chain(&i.synonyms))).any(|n| n.contains(t))
         };
         if b.body.is_mesh() || token.is_some_and(|t| !held(t)) {
