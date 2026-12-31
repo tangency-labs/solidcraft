@@ -51070,8 +51070,8 @@ fn put_name_keeping_piece_first(
     let (at, record) = if let Some(point) = point {
         crate::lineage::split_pick(parts, cut, source, st, f, |parts| named_split_piece(parts, point.0))?
     } else {
-        let Some((at, record)) = crate::lineage::kept_split_piece(parts, source, st, f) else { return Ok(0) };
-        (at, Some(vec![record]))
+        let Some((at, record)) = crate::lineage::kept_split_piece(parts, cut, source, st, f) else { return Ok(0) };
+        (at, Some(record))
     };
     if let Some(ordered) = parts.get_mut(..=at) {
         ordered.rotate_right(1);
