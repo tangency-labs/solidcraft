@@ -29,6 +29,7 @@ mod main_size;
 mod main_size_tests;
 pub(crate) mod pattern_handles;
 pub(crate) mod size_arrows;
+mod surface_start;
 
 /// The offset handle's exact normal, kept for the one face and model currently drawn.
 struct OffsetHandleNormal {
@@ -1395,6 +1396,9 @@ fn offset_plane_quad(proj: &Proj, c: Vec3, n: Vec3, h: f64) -> Option<Vec<Pos2>>
 #[allow(clippy::too_many_arguments)]
 fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog, base: Vec3, bs: Pos2, dir: Option<Vec3>) {
     let t = Tokens::get();
+    // Read the start first: a fixed end stays on its target in this frame too.
+    let start = dir.and_then(|n| surface_start::show(app, ui, painter, proj, d, base, n));
+    let (base, bs) = start.map_or((base, bs), |(at, screen, _)| (at, screen));
     let to_span = dir.and_then(|n| {
         let plane = cad_values::Plane::from_normal(base, n)?;
         reference_height(app, d, ObjectEnd::To, &plane, base)
@@ -1516,6 +1520,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     }
     // A box is placed after all arrows are drawn, so it clears the other direction too.
     let mut handles = crate::place_gizmo::value_box_obstacles(app, d);
+    handles.extend(start.map(|(_, _, grip)| grip));
     handles.extend(crate::dialogs::section_triad(app, d).and_then(|t| crate::gizmo::handles_region(proj, &t)));
     let mut secondary_boxes = Vec::new();
     // Two sides: the second distance gets its own arrow, the other way from the first side.
@@ -4000,6 +4005,8 @@ fn drag_arrow_to(
         wall.handle
     } else if id == egui::Id::unique("sc_manipulator") {
         "arrow"
+    } else if id == surface_start::id() {
+        "surface:start_offset"
     } else if id == egui::Id::unique("sc_manipulator_extent") {
         "arrow_extent"
     } else if id == egui::Id::unique("sc_manipulator2_extent") {

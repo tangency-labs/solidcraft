@@ -2211,6 +2211,252 @@ fn surface_extrude_dialog_keeps_the_from_object() {
     at(&h, 0.0);
 }
 
+/// Pull the actual arrows in the Surface Extrude window (#45375).
+mod surface_start {
+    use crate::dialogs::Kind;
+    use crate::dialogs_surface::Surf;
+    use crate::scenario::Harness;
+    use serde_json::{Value, json};
+    use solidcraft_engine::doc::{Extent, FeatureKind, expr::Kind as ValueKind};
+
+    const START: &str = "surface:start_offset";
+
+    fn sketch() -> Harness {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.set_origin_shown(false);
+        h.app.run("sketch.create", json!({"plane":"XY","name":"Base"})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[-5,0],[5,0]],"ids":["l1"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.step(&json!({"call":"ui.view","params":{"view":"iso"}})).unwrap();
+        h.settle();
+        h.app.cam.fov = 0.0;
+        h.app.cam.distance = 100.0;
+        h
+    }
+
+    fn edit(h: &mut Harness, options: Value) {
+        let mut wall = json!({"name":"Wall","body_name":"Sheet"});
+        if options.get("sketch").is_none() {
+            wall["sketch"] = json!("Base");
+            wall["curves"] = json!(["l1"]);
+        }
+        wall.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
+        h.app.run("surface.extrude", wall).unwrap();
+        h.frames(4);
+        h.step(&json!({"call":"ui.editFeature","params":{"feature":"Wall"}})).unwrap();
+        h.settle();
+    }
+
+    fn ok(h: &mut Harness) {
+        h.step(&json!({"widget":"OK"})).unwrap();
+        h.settle();
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    }
+
+    fn saved(h: &Harness) -> (&Extent, bool) {
+        let FeatureKind::SurfaceExtrude { extent, to_next, .. } = &h.app.session.doc.find_feature("Wall").unwrap().kind else {
+            panic!("surface extrude")
+        };
+        (extent, *to_next)
+    }
+
+    fn start(h: &mut Harness) -> &mut String {
+        let Kind::Surface(Surf::Extrude { start, .. }) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("surface extrude") };
+        start
+    }
+
+    // The two arrows are parallel. Move from each one's own tip along the projected sketch normal.
+    fn points(h: &mut Harness, handle: &str, dz: f64) -> ([f64; 2], [f64; 2]) {
+        let tip = h.at(&json!({"handle":handle})).unwrap();
+        let a = h.at(&json!({"world":[0,0,0]})).unwrap();
+        let b = h.at(&json!({"world":[0,0,dz]})).unwrap();
+        (tip, [tip[0] + b[0] - a[0], tip[1] + b[1] - a[1]])
+    }
+
+    fn pull(h: &mut Harness, handle: &str, dz: f64) {
+        let (a, b) = points(h, handle, dz);
+        h.step(&json!({"drag":[a,b],"steps":12,"alt":true})).unwrap();
+        h.settle();
+    }
+
+    /// Measure the exact sheet in the preview and again after commit or undo.
+    fn ends(h: &mut Harness, low: f64, high: f64) {
+        let bounds = if let Some(d) = h.app.dialog.as_ref() {
+            let commands = crate::dialogs::preview_commands(&h.app, d).unwrap();
+            let preview = h.app.session.preview(&commands).unwrap();
+            solidcraft_engine::kernel::measure(&preview.after.body("Sheet").unwrap().body).unwrap().bbox
+        } else {
+            solidcraft_engine::kernel::measure(&h.app.session.world_state().unwrap().body("Sheet").unwrap().body).unwrap().bbox
+        };
+        assert!((bounds.min.z - low).abs() < 0.001 && (bounds.max.z - high).abs() < 0.001, "wanted {low} to {high}, got {bounds:?}");
+    }
+
+    #[test]
+    fn signed_start_moves_both_edges_and_leaves_distance_alone() {
+        let mut h = sketch();
+        edit(&mut h, json!({"distance":"10 mm","start_offset":"3 mm"}));
+        ends(&mut h, 3.0, 13.0);
+        pull(&mut h, START, -5.0);
+        ends(&mut h, -2.0, 8.0);
+        ok(&mut h);
+        assert_eq!(saved(&h).0.distance.as_str(), "10 mm");
+        ends(&mut h, -2.0, 8.0);
+        h.app.run("edit.undo", json!({})).unwrap();
+        ends(&mut h, 3.0, 13.0);
+    }
+
+    #[test]
+    fn creating_at_zero_keeps_both_tips_pickable() {
+        for (width, height) in [(960, 600), (1280, 720)] {
+            let mut h = sketch();
+            h.step(&json!({"call":"ui.resize","params":{"width":width,"height":height}})).unwrap();
+            let sketch = h.app.session.doc.find_feature("Base").unwrap().id;
+            h.app.session.selection = vec![solidcraft_engine::Sel::SketchCurve { sketch: Some(sketch), id: "l1".into() }];
+            h.app.start("surface.extrude");
+            h.settle();
+            assert!(crate::scenario::handle_at(START).is_none());
+            h.step(&json!({"click":{"handle":"dialog:Start"}})).unwrap();
+            h.step(&json!({"widget":"Offset"})).unwrap();
+            *start(&mut h) = "0 mm".into();
+            h.settle();
+            let window = h.app.viewport.dialog_rect.unwrap();
+            let value = h.ctx.memory(|m| m.area_rect(egui::Id::unique("sc_canvas_area"))).unwrap();
+            let head = |key| egui::Rect::from_center_size(crate::scenario::handle_at(key).unwrap(), egui::Vec2::splat(20.0));
+            let near = head(START);
+            let far = head("arrow");
+            assert!(!near.intersects(far) && !near.intersects(window) && !near.intersects(value), "{width}: {near:?} {far:?} {window:?} {value:?}");
+            pull(&mut h, START, -2.0);
+            let offset = start(&mut h).clone();
+            assert!((h.app.session.doc.eval(&offset, ValueKind::Length).unwrap() + 2.0).abs() < 0.001);
+            pull(&mut h, "arrow", 3.0);
+            assert_eq!(*start(&mut h), offset);
+            ok(&mut h);
+            let FeatureKind::SurfaceExtrude { extent, .. } = &h.app.session.doc.features.last().unwrap().kind else { panic!("sheet") };
+            assert!((h.app.session.doc.eval(extent.distance.as_str(), ValueKind::Length).unwrap() - 13.0).abs() < 0.001);
+        }
+    }
+
+    #[test]
+    fn from_plane_keeps_the_reference_and_the_far_end() {
+        for next in [false, true] {
+            let mut h = sketch();
+            h.app.run("construct.plane.offset", json!({"base":"XY","offset":5,"name":"Floor"})).unwrap();
+            h.app.run("solid.box", json!({"corner":[-7,-5,15],"length":14,"width":10,"height":5,"body_name":"Lid"})).unwrap();
+            let mut params = if next { json!({"to_next":true}) } else { json!({"to":[0,0,15],"to_offset":"1 mm"}) };
+            params["from"] = json!({"plane":"Floor"});
+            edit(&mut h, params);
+            let was = saved(&h).0.clone();
+            assert!(was.from_ref.is_some());
+            let target = if next { 15.0 } else { 16.0 };
+            ends(&mut h, 5.0, target);
+            pull(&mut h, START, 2.0);
+            ends(&mut h, 7.0, target);
+            ok(&mut h);
+            let (now, to_next) = saved(&h);
+            assert_eq!(to_next, next);
+            assert_eq!(now.from_ref, was.from_ref);
+            assert_eq!(now.to, was.to);
+            assert_eq!(now.to_offset, was.to_offset);
+            assert_eq!(now.direction, was.direction);
+            ends(&mut h, 7.0, target);
+        }
+    }
+
+    #[test]
+    fn a_parameter_stays_bound_and_only_changes_on_ok() {
+        let mut h = sketch();
+        h.app.run("parameters.add", json!({"name":"lift","expression":"3 mm"})).unwrap();
+        h.app.run("parameters.add", json!({"name":"rise","expression":"lift"})).unwrap();
+        edit(&mut h, json!({"start_offset":"rise","distance":"10 mm","direction":"negative"}));
+        let lift = |h: &Harness| h.app.session.doc.eval("lift", ValueKind::Length).unwrap();
+        let undo = h.app.session.undo.len();
+        pull(&mut h, START, -5.0);
+        assert_eq!(lift(&h), 3.0);
+        ends(&mut h, -12.0, -2.0);
+        ok(&mut h);
+        assert_eq!(saved(&h).0.start_offset.as_deref(), Some("rise"));
+        assert_eq!(saved(&h).0.direction, solidcraft_engine::doc::Direction::Negative);
+        assert!((lift(&h) + 2.0).abs() < 0.001);
+        ends(&mut h, -12.0, -2.0);
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(lift(&h), 3.0);
+        ends(&mut h, -7.0, 3.0);
+    }
+
+    #[test]
+    fn a_formula_cannot_be_pulled_over() {
+        let mut h = sketch();
+        h.app.run("parameters.add", json!({"name":"lift","expression":"3 mm"})).unwrap();
+        edit(&mut h, json!({"start_offset":"lift + 1 mm","distance":"10 mm"}));
+        assert!(crate::scenario::handle_at(START).is_none());
+        assert!(crate::scenario::handle_at("arrow").is_some());
+        ok(&mut h);
+        assert_eq!(saved(&h).0.start_offset.as_deref(), Some("lift + 1 mm"));
+        ends(&mut h, 4.0, 14.0);
+    }
+
+    #[test]
+    fn escape_restores_the_binding_until_release_and_cancel_discards_a_second_pull() {
+        fn pointer(h: &mut Harness, at: [f64; 2], press: Option<bool>) {
+            let pos = egui::pos2(at[0] as f32, at[1] as f32);
+            let mut events = vec![egui::Event::PointerMoved(pos)];
+            if let Some(pressed) = press {
+                events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+            }
+            h.frame_with(events);
+            h.frame();
+        }
+        let mut h = sketch();
+        h.app.run("parameters.add", json!({"name":"lift","expression":"3 mm"})).unwrap();
+        edit(&mut h, json!({"start_offset":"lift","distance":"10 mm"}));
+        let (a, b) = points(&mut h, START, 6.0);
+        pointer(&mut h, a, None);
+        pointer(&mut h, a, Some(true));
+        pointer(&mut h, b, None);
+        assert_ne!(start(&mut h).as_str(), "lift");
+        for pressed in [true, false] {
+            h.frame_with(vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        assert_eq!(start(&mut h).as_str(), "lift");
+        pointer(&mut h, a, None);
+        pointer(&mut h, a, Some(false));
+        h.settle();
+        assert_eq!(start(&mut h).as_str(), "lift");
+        assert!(!crate::dialog_pulled_parameter::changes(h.app.dialog.as_ref().unwrap()));
+        pull(&mut h, START, 2.0);
+        ends(&mut h, 5.0, 15.0);
+        h.step(&json!({"widget":"Cancel"})).unwrap();
+        h.settle();
+        assert!(h.app.dialog.is_none());
+        assert_eq!(h.app.session.doc.eval("lift", ValueKind::Length).unwrap(), 3.0);
+        ends(&mut h, 3.0, 13.0);
+    }
+
+    #[test]
+    fn the_start_does_not_change_a_closed_profiles_taper_or_distance_expression() {
+        let mut h = sketch();
+        h.app.run("sketch.create", json!({"plane":"XY","name":"Loop"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[-5,-5],"p1":[5,5]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        edit(&mut h, json!({"sketch":"Loop","distance":"6 mm + 4 mm","start_offset":"3 mm","taper":"2 deg"}));
+        let before = saved(&h).0.clone();
+        pull(&mut h, START, -5.0);
+        ok(&mut h);
+        let (now, _) = saved(&h);
+        assert_eq!(now.taper, before.taper);
+        assert_eq!(now.distance, before.distance);
+        ends(&mut h, -2.0, 8.0);
+    }
+}
+
 /// Surface Extrude's Extent Type takes To Next (#16537): no pick and no length, OK makes each
 /// wall end at the first body in its way, Flipped runs it the other way, and editing it again
 /// shows To Next with its direction.
