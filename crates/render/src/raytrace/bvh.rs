@@ -316,6 +316,9 @@ impl Bvh {
                         work.tick(cancel)?;
                         let index = *self.order.get(ordinal).ok_or(TraceError::Internal("traversal ordinal"))?;
                         let triangle = self.triangles.get(index).ok_or(TraceError::Internal("traversal primitive"))?;
+                        if any && !triangle.casts_shadow() {
+                            continue;
+                        }
                         if let Some(geometry) = triangle.intersect(ray) {
                             let hit = Hit { primitive_index: index, geometry };
                             if any {
@@ -390,6 +393,9 @@ impl TraceCursor {
                     .as_ref()
                     .is_some_and(|(range, plane)| range.contains(&index) && super::glass_mesh::same_plane(*plane, triangle.vertices()))
                 {
+                    return Ok(None);
+                }
+                if self.any && !triangle.casts_shadow() {
                     return Ok(None);
                 }
                 if let Some(geometry) = triangle.intersect(&self.ray) {

@@ -397,6 +397,8 @@ impl<'a> Context<'a> {
                 bounce: 0,
                 throughput: Vec3::new(1.0, 1.0, 1.0),
                 radiance: Vec3::ZERO,
+                pass: None,
+                layers: 0,
             })?;
             return Ok(());
         }
@@ -418,8 +420,10 @@ impl<'a> Context<'a> {
         }
         let scene = PreparedScene { bvh, primitives: self.common.looks, source: self.common.scene };
         let pending = self.pending.as_mut().ok_or_else(|| invalid("missing pixel state"))?;
-        let primary_segment =
+        let camera_segment =
             pending.bounce == 0 && self.optical.as_ref().and_then(|o| o.pending.as_ref()).is_none_or(|state| state.path.boundaries == 0);
+        // Behind a see-through face the camera ray is no longer the pixel's primary.
+        let primary_segment = camera_segment && pending.layers == 0;
         if pending.hit.is_none() {
             let Some(hit) = pending.cursor.step(bvh, self.common.work, self.common.cancel).map_err(error)? else {
                 return Ok(());
@@ -447,6 +451,16 @@ impl<'a> Context<'a> {
                         self.store_rgba(rgba)?;
                     }
                     return Ok(());
+                }
+                if camera_segment {
+                    // Straight through see-through faces from the camera: the backplate shows.
+                    let backplate = backplate_radiance(self.common.request.background, self.common.options.exposure_ev);
+                    pending.radiance += multiply(pending.throughput, backplate);
+                    let radiance = pending.radiance;
+                    if !bounded_radiance(radiance) {
+                        return Err(invalid("see-through backplate radiance exceeds finite bound"));
+                    }
+                    return self.finish_transport_path(radiance);
                 }
                 if let Some(environment) = &self.common.environment {
                     let emitted =
@@ -485,6 +499,10 @@ impl<'a> Context<'a> {
                 .as_ref()
                 .and_then(|r| r.bodies.iter().find(|entry| entry.body == shared.body_name).map(|entry| entry.mode));
             pending.repeatable_primary &= primary_segment && mode.is_none();
+            let opacity = self.common.looks.get(hit.primitive_index).map_or(1.0, |look| look.opacity);
+            if opacity < 1.0 && self.optical.is_none() {
+                see_through(pending, &shared, opacity)?;
+            }
             if let Some(optical) = self.optical.as_mut() {
                 let state = optical.pending.as_mut().ok_or_else(|| invalid("missing optical hit state"))?;
                 state.selector = 0;
@@ -810,6 +828,12 @@ impl<'a> Context<'a> {
     }
     /// Complete a transport branch. Only a drained optical stack completes one R sample.
     fn finish_transport_path(&mut self, radiance: Vec3) -> job::Result<()> {
+        if let Some(pending) = self.pending.as_mut()
+            && let Some((ray, throughput)) = pending.pass.take()
+        {
+            resume_see_through(pending, ray, throughput);
+            return Ok(());
+        }
         if let Some(optical) = self.optical.as_mut() {
             let state = optical.pending.as_mut().ok_or_else(|| invalid("missing optical sample"))?;
             if state.advance()? {
@@ -861,6 +885,21 @@ impl<'a> Context<'a> {
         }
         state.ready = true;
         let Some(index) = state.selected else {
+            let opacity = look.opacity;
+            if opacity < 1.0 && state.path.layers < MAX_SEE_THROUGH_LAYERS {
+                // A see-through face among Glass (#13076): what lies behind it is one more branch.
+                pending.repeatable_primary = false;
+                state.push(OpticalPath {
+                    ray: shared.spawn(pending.ray.direction()).map_err(error)?,
+                    throughput: pending.throughput * (1.0 - opacity),
+                    medium: state.path.medium,
+                    segment_start: shared.position,
+                    boundaries: state.path.boundaries,
+                    bounce: pending.bounce,
+                    layers: state.path.layers + 1,
+                })?;
+                pending.throughput = pending.throughput * opacity;
+            }
             pending.surface_ready = self.common.effects.is_empty() && self.common.maps.is_empty() && self.common.aging.is_empty();
             if !pending.surface_ready {
                 return Ok(());
@@ -942,6 +981,7 @@ impl<'a> Context<'a> {
             segment_start: shared.position,
             boundaries: next_depth,
             bounce: pending.bounce,
+            layers: state.path.layers,
         })?;
         if let Some(direction) = optics.transmitted {
             state.push(OpticalPath {
@@ -951,6 +991,7 @@ impl<'a> Context<'a> {
                 segment_start: shared.position,
                 boundaries: next_depth,
                 bounce: pending.bounce,
+                layers: state.path.layers,
             })?;
         }
         let radiance = pending.radiance;

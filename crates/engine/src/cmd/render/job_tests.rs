@@ -316,6 +316,85 @@ fn cpu_preflight_warns_about_fully_metallic_surfaces_without_added_lighting() {
 
 #[cfg(all(feature = "raytrace-cpu", not(target_arch = "wasm32")))]
 #[test]
+fn cpu_shot_draws_see_through_bodies_over_what_is_behind_them() {
+    // #13076: one see-through window pane refused the whole CPU ray-traced shot.
+    let mut s = Session::default();
+    s.set_render_job_host(Some(CpuHost::for_platform().unwrap())).unwrap();
+    s.execute("solid.box", &json!({"length":100,"width":100,"height":100,"name":"Opaque","body_name":"Opaque"})).unwrap();
+    // The pane stands in front of part of the box and part of the background.
+    s.execute("solid.box", &json!({"length":160,"width":4,"height":120,"corner":[-30,-70,0],"name":"Pane","body_name":"Pane"})).unwrap();
+    s.execute("appearance.assign", &json!({"bodies":["Pane"],"color":"#a9cfdf","opacity":0.3})).unwrap();
+    // A camera that frames both boxes, saved with the shots.
+    let mut camera = RenderSetup::default().camera;
+    camera.fit(&solidcraft_render::view_bounds(&crate::product_scene::extract(&s).unwrap().bounds));
+    for (name, transparent) in [("Shot", false), ("Cutout", true)] {
+        s.execute(
+            "render.settings.set",
+            &json!({"name":name,"set":{"camera":camera,"width":48,"height":30,"job":{"method":"cpu_raytrace","transparent_background":transparent,"options":{"primary_samples":1}}}}),
+        )
+        .unwrap();
+    }
+    let render = |s: &mut Session, shot: &str| {
+        let checked = s.execute("render.preflight", &json!({"setup":shot})).unwrap();
+        let started = s.execute("render.start", &json!({"setup":shot})).unwrap();
+        // Render Image gives the same notes, for a caller that starts without a check.
+        assert_eq!(started.get("warnings"), checked.get("warnings"));
+        let id: JobId = serde_json::from_value(started["job"].clone()).unwrap();
+        let handle = s.render_job_handle(id).unwrap();
+        let terminal = handle.wait_timeout(std::time::Duration::from_secs(60)).unwrap();
+        assert_eq!(terminal.progress.phase, solidcraft_render::job::Phase::Completed, "{:?}", terminal.error);
+        handle.frame().unwrap().unwrap().png().to_vec()
+    };
+    let notes = |s: &mut Session, shot: &str| s.execute("render.preflight", &json!({"setup":shot})).unwrap().get("warnings").cloned();
+    // The direct transport draws the pane: no note, and a picture unlike both the hidden and the opaque pane.
+    assert_eq!(notes(&mut s, "Shot"), None);
+    assert_eq!(s.execute("render.preflight", &json!({"setup":"Shot"})).unwrap()["transparency"], "straight_alpha");
+    let glass = render(&mut s, "Shot");
+    s.execute("browser.visibility", &json!({"items":["Pane"],"visible":false})).unwrap();
+    let without_pane = render(&mut s, "Shot");
+    s.execute("browser.visibility", &json!({"items":["Pane"],"visible":true})).unwrap();
+    s.execute("appearance.assign", &json!({"bodies":["Pane"],"color":"#a9cfdf","opacity":1})).unwrap();
+    let opaque_pane = render(&mut s, "Shot");
+    assert_ne!(glass, without_pane);
+    assert_ne!(glass, opaque_pane);
+    assert_ne!(opaque_pane, without_pane);
+    // One see-through face on an opaque body is drawn too.
+    s.execute("appearance.assign", &json!({"body":"Opaque","faces":[[50.0, 0.0, 50.0]],"color":"#ff0000","opacity":0.5})).unwrap();
+    assert_eq!(notes(&mut s, "Shot"), None);
+    assert_ne!(render(&mut s, "Shot"), opaque_pane);
+    s.execute("appearance.assign", &json!({"body":"Opaque","faces":[[50.0, 0.0, 50.0]],"color":"#ff0000","opacity":1})).unwrap();
+
+    // Over a transparent background the see-through faces are left out and named.
+    s.execute("appearance.assign", &json!({"bodies":["Pane"],"color":"#a9cfdf","opacity":0.3})).unwrap();
+    let pane = "\"Pane\" is see-through: CPU ray tracing with indirect light, caustics, a volume or a transparent background leaves out the see-through faces. To render a body as glass, select it and use Glass and optical absorption.";
+    assert_eq!(notes(&mut s, "Cutout"), Some(json!([pane])));
+    let cutout = render(&mut s, "Cutout");
+    s.execute("browser.visibility", &json!({"items":["Pane"],"visible":false})).unwrap();
+    assert_eq!(render(&mut s, "Cutout"), cutout);
+    s.execute("browser.visibility", &json!({"items":["Pane"],"visible":true})).unwrap();
+    // The note counts past three.
+    for (index, name) in ["A", "B", "C"].iter().enumerate() {
+        s.execute("solid.box", &json!({"length":10,"width":10,"height":10,"corner":[300.0 + 20.0 * index as f64,0,0],"name":name,"body_name":name}))
+            .unwrap();
+    }
+    s.execute("appearance.assign", &json!({"bodies":["Opaque","Pane","A","B","C"],"color":"#a9cfdf","opacity":0.5})).unwrap();
+    let many = pane.replace("\"Pane\" is", "\"Opaque\", \"Pane\", \"A\" and 2 more are");
+    assert_eq!(notes(&mut s, "Cutout"), Some(json!([many])));
+    assert_eq!(notes(&mut s, "Shot"), None);
+
+    // A body bound to Glass keeps its geometry and is not named.
+    s.execute(
+        "render.optics.bind",
+        &json!({"name":"Cutout","body_index":1,"body_name":"Pane","expected_revision":s.revision,"optics":{"ior":1.5,"boundary":"closed_box"}}),
+    )
+    .unwrap();
+    let checked = s.execute("render.preflight", &json!({"setup":"Cutout"})).unwrap();
+    assert_eq!(checked["warnings"], json!([many.replace("\"Pane\", \"A\" and 2", "\"A\", \"B\" and 1")]));
+    assert_eq!(checked["refraction"], true);
+}
+
+#[cfg(all(feature = "raytrace-cpu", not(target_arch = "wasm32")))]
+#[test]
 fn saved_cpu_job_reopens_and_supplies_exact_options_and_one_exposure_to_check_and_start() {
     let mut s = Session::default();
     s.execute("solid.box", &json!({"length":20,"width":15,"height":10})).unwrap();

@@ -263,6 +263,8 @@ impl Bounds {
 pub struct Triangle {
     vertices: [Vec3; 3],
     normal: Option<Vec3>,
+    /// False for a see-through face: shadow (any-hit) queries pass it (#13076).
+    casts_shadow: bool,
 }
 
 impl Triangle {
@@ -275,7 +277,14 @@ impl Triangle {
         let ac = c - a;
         let scale = [ab.x, ab.y, ab.z, ac.x, ac.y, ac.z].into_iter().map(f64::abs).fold(0.0, f64::max);
         let normal = if scale == 0.0 { None } else { unit((ab / scale).cross(ac / scale)) };
-        Ok(Self { vertices, normal })
+        Ok(Self { vertices, normal, casts_shadow: true })
+    }
+    /// The same triangle for a see-through face, which shadow queries pass.
+    pub fn without_shadow(self) -> Self {
+        Self { casts_shadow: false, ..self }
+    }
+    pub fn casts_shadow(self) -> bool {
+        self.casts_shadow
     }
     pub fn vertices(self) -> [Vec3; 3] {
         self.vertices

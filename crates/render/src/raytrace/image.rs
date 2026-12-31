@@ -283,15 +283,32 @@ fn admit_layout_with_workers(scene: &ProductScene, request: &ImageRequest, optio
         .and_then(|n| n.checked_mul(u64::from(r)))
         .ok_or_else(|| invalid("spatial attempt count overflow"))?;
     for (index, body) in scene.meshes.iter().enumerate() {
-        if body.opacity != 1.0 || body.faces.iter().any(|f| f.opacity != 1.0) {
-            return Err(JobError::new(ErrorCode::InvalidScene, format!("raytrace requires opaque body and face appearances: {}", body.name)));
-        }
         // The selected transports shade a single layer about the shading normal.
         let layered = |surface: OpaqueSurface| surface.clear_coat().is_some() || surface.has_flakes();
         let has_coat = body.surface.is_some_and(layered) || body.faces.iter().any(|face| face.surface.is_some_and(layered));
         let selected_transport = options.reflections.as_ref().is_some_and(|r| r.bodies.iter().any(|entry| entry.body == body.name))
             || options.anisotropic_faces.iter().flatten().any(|entry| entry.body_index == index)
             || options.dielectrics.iter().any(|entry| entry.body_index == index);
+        if body.opacity != 1.0 || body.faces.iter().any(|f| f.opacity != 1.0) {
+            // The direct transport blends what lies behind a see-through face over it
+            // (#13076): straight through, without refraction, over an opaque backplate.
+            let opacities_valid = std::iter::once(body.opacity).chain(body.faces.iter().map(|f| f.opacity)).all(|o| (0.0..=1.0).contains(&o));
+            let selected = selected_transport
+                || options.emissions.iter().flatten().any(|entry| entry.body_index == index)
+                || options.surface_effects.iter().flatten().any(|entry| entry.body == body.name);
+            if !opacities_valid
+                || selected
+                || options.path.is_some()
+                || options.caustics.is_some()
+                || options.volume.is_some()
+                || request.transparent_background
+            {
+                return Err(JobError::new(
+                    ErrorCode::InvalidScene,
+                    format!("raytrace draws see-through bodies only in its direct transport over an opaque background: {}", body.name),
+                ));
+            }
+        }
         if has_coat && selected_transport {
             return Err(invalid("CPU reflection, anisotropy and dielectric overrides do not support clear-coat transport or paint flakes"));
         }
@@ -517,6 +534,11 @@ struct PendingPixel {
     bounce: u8,
     throughput: Vec3,
     radiance: Vec3,
+    /// What lies straight behind a see-through face, with its weight: resumed once this
+    /// hit's shading finishes (#13076).
+    pass: Option<(Ray, Vec3)>,
+    /// See-through faces this camera sample has passed. A miss after one shows the backplate.
+    layers: u8,
 }
 
 /// One reusable, fallibly allocated continuation. The Vec header stays in the
@@ -585,6 +607,8 @@ struct OpticalPath {
     boundaries: u8,
     /// Opaque reflection depth is independent of the dielectric interface count.
     bounce: u8,
+    /// See-through faces passed on the way (#13076).
+    layers: u8,
 }
 
 struct DielectricPixel {
@@ -609,7 +633,15 @@ struct OpticalTask {
 impl DielectricPixel {
     fn new(ray: Ray) -> Self {
         Self {
-            path: OpticalPath { ray, throughput: Vec3::new(1.0, 1.0, 1.0), medium: None, segment_start: ray.origin(), boundaries: 0, bounce: 0 },
+            path: OpticalPath {
+                ray,
+                throughput: Vec3::new(1.0, 1.0, 1.0),
+                medium: None,
+                segment_start: ray.origin(),
+                boundaries: 0,
+                bounce: 0,
+                layers: 0,
+            },
             stack: [None; MAX_BOUNDARIES as usize + 1],
             stack_len: 0,
             paths: 1,
@@ -676,6 +708,52 @@ fn resume_optical_path(pending: &mut PendingPixel, path: OpticalPath) {
     pending.environment_sum = Vec3::ZERO;
     pending.environment_cursor = None;
     pending.environment_value = Vec3::ZERO;
+    pending.layers = path.layers;
+    pending.pass = None;
+}
+
+/// See-through faces one camera sample passes before the rest are drawn opaque.
+const MAX_SEE_THROUGH_LAYERS: u8 = 8;
+
+/// A see-through face (#13076): this hit is shaded at its opacity, and what lies straight behind
+/// it is traced afterwards at the rest, without refraction. One continuation at a time: a face met
+/// while one is pending, or past the layer limit, is drawn opaque.
+fn see_through(pending: &mut PendingPixel, shared: &super::prepared::SharedHit<'_>, opacity: f64) -> job::Result<()> {
+    pending.repeatable_primary = false;
+    if pending.pass.is_some() || pending.layers >= MAX_SEE_THROUGH_LAYERS {
+        return Ok(());
+    }
+    let behind = pending.throughput * (1.0 - opacity);
+    if behind != Vec3::ZERO {
+        pending.pass = Some((shared.spawn(pending.ray.direction()).map_err(error)?, behind));
+    }
+    pending.throughput = pending.throughput * opacity;
+    Ok(())
+}
+
+/// Resume the continuation behind a see-through face; the radiance sum is kept.
+fn resume_see_through(pending: &mut PendingPixel, ray: Ray, throughput: Vec3) {
+    let path = OpticalPath {
+        ray,
+        throughput,
+        medium: None,
+        segment_start: ray.origin(),
+        boundaries: 0,
+        bounce: pending.bounce,
+        layers: pending.layers.saturating_add(1),
+    };
+    resume_optical_path(pending, path);
+}
+
+/// The display background as radiance, so a camera ray that passes see-through faces and leaves
+/// the scene shows it through them: the inverse of the display mapping at this exposure.
+fn backplate_radiance(background: [u8; 3], exposure_ev: f64) -> Vec3 {
+    // Pure white would need infinite radiance; just under it maps to 254.9 of 255.
+    let inverse = |c: u8| {
+        let d = srgb8_to_linear(c).min(0.999);
+        d / (1.0 - d)
+    };
+    Vec3::new(inverse(background[0]), inverse(background[1]), inverse(background[2])) * (-exposure_ev).exp2()
 }
 
 #[path = "image_caustics.rs"]
@@ -1146,6 +1224,7 @@ impl ImageTask {
         let face = body.mesh.tri_face.get(self.triangle).copied();
         let mut color = body.color;
         let mut surface = body.surface;
+        let mut opacity = body.opacity;
         let look = face
             .and_then(|face| self.face_looks.binary_search_by_key(&face, |entry| entry.0).ok())
             .and_then(|at| self.face_looks.get(at))
@@ -1153,17 +1232,20 @@ impl ImageTask {
         if let Some(look) = look {
             color = look.color;
             surface = look.surface;
+            opacity = look.opacity;
         }
         let surface = match surface {
             Some(s) => s,
             None => OpaqueSurface::new(Vec3::new(srgb8_to_linear(color[0]), srgb8_to_linear(color[1]), srgb8_to_linear(color[2])), 0.0, 0.7, 1.5)
                 .map_err(|_| invalid("invalid scalar surface"))?,
         };
-        self.triangles.push(Triangle::new(vertices).map_err(error)?);
+        let triangle = Triangle::new(vertices).map_err(error)?;
+        self.triangles.push(if opacity < 1.0 { triangle.without_shadow() } else { triangle });
         self.looks.push(Look {
             body_index: self.body,
             face,
             has_face_override: look.is_some(),
+            opacity,
             surface: surface.with_metal_energy_compensation(self.options.metal_energy_compensation),
             normals,
             vertices,

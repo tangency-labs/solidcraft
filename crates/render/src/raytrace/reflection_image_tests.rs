@@ -277,6 +277,7 @@ fn prepared_hit_preserves_original_winding_identity_and_never_certifies_glass() 
     let bvh = builder.finish().unwrap();
     let primitives = [PreparedPrimitive {
         has_face_override: false,
+        opacity: 1.0,
         body_index: 0,
         face: Some(0),
         vertices,
@@ -299,6 +300,7 @@ fn shared_spawn_excludes_signed_zero_self_hit_without_skipping_thin_blockers() {
         let geometry = triangle.intersect(&ray).unwrap();
         let primitive = PreparedPrimitive {
             has_face_override: false,
+            opacity: 1.0,
             body_index: 0,
             face: Some(0),
             vertices,

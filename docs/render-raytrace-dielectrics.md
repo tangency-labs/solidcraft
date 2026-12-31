@@ -16,8 +16,11 @@ path infers glass from a saved appearance's alpha value.
 Without Path, CPU preflight reports `transparency: "physical_transmission"` when
 its request contains admitted dielectric overrides, with `dielectric_boundaries` limited to
 `["thin_sheet","closed_box"]`. Without overrides it reports `"opaque_only"` and
-an empty boundary list. This metadata describes the requested transport; both CPU
-raytrace cases still require surface alpha one. The optional transparent PNG
+an empty boundary list, or `"straight_alpha"` when the scene has see-through faces:
+the direct transport shades such a face at its opacity and traces what lies straight
+behind it at the rest, without refraction, and the face casts no shadow. Over a
+transparent background, and with Path, caustics or a volume, see-through faces are
+left out and the preflight warnings name their bodies. The optional transparent PNG
 background exports primary geometry coverage; glass does not gain a compositing
 matte for a different transmitted background.
 
