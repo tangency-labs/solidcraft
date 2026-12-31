@@ -1129,6 +1129,55 @@ fn find_limits_measures_a_cone_turning_in_its_seat_once_each_way() {
     check_turns_in_place(&mut s, [0.0, 0.0, 1.0]);
 }
 
+/// A component `name` of one body made round by `makes`, then stretched about the origin along x, y and z.
+fn stretched_part(s: &mut Session, name: &str, makes: &[(&str, Value)], factors: [f64; 3]) {
+    run(s, "component.activate", json!({"component": "root"}));
+    run(s, "component.create", json!({"name": name}));
+    for (command, p) in makes {
+        run(s, command, p.clone());
+    }
+    run(s, "solid.scale", json!({"bodies": [name], "factors": factors, "about": {"point": [0, 0, 0]}}));
+}
+
+/// An oval pin of half axes 14 and 10 mm in a hole 0.005 mm larger all round: it slides along the hole
+/// as far as the search looks, 0.005 mm apart all round and all along at every position. The gap search
+/// ran out of work before the first move, so the joint seemed not to move at all (#43780).
+#[test]
+fn find_limits_of_an_oval_pin_close_to_its_hole_are_open() {
+    let mut s = Session::default();
+    let block = json!({"corner": [-20, -25, 0], "length": 40, "width": 50, "height": 20, "body_name": "Fixed"});
+    let hole = json!({"base": [0, 0, -1], "axis": [0, 0, 1], "radius": 10, "height": 22, "operation": "cut"});
+    stretched_part(&mut s, "Fixed", &[("solid.box", block), ("solid.cylinder", hole)], [1.4005, 1.0005, 1.0]);
+    let pin = json!({"base": [0, 0, 2], "axis": [0, 0, 1], "radius": 10, "height": 16, "body_name": "Moving"});
+    stretched_part(&mut s, "Moving", &[("solid.cylinder", pin)], [1.4, 1.0, 1.0]);
+    clearance_joint(&mut s, "Moving", "slider", [0.0, 0.0, 1.0]);
+    let r = run(&mut s, "joint.find_limits", json!({"joint": "Clearance"}));
+    let v = &r["values"][0];
+    assert!(v["min"].is_null() && v["max"].is_null() && v["min_by"] == "range" && v["max_by"] == "range", "{r}");
+}
+
+/// An egg of half axes 78, 60 and 48 mm in a hollow 0.12 mm larger all round, both about the middle of
+/// the block's upper face: it goes down 0.12 mm until its lowest point meets the hollow's. The gap search
+/// ran out of work before the first move (#43780).
+#[test]
+fn find_limits_stops_an_egg_at_the_bottom_of_its_hollow() {
+    let mut s = Session::default();
+    let block = json!({"corner": [-15, -20, -19], "length": 30, "width": 40, "height": 19, "body_name": "Fixed"});
+    let ball = |more: Value| {
+        let mut p = json!({"center": [0, 0, 0], "radius": 10});
+        p.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        ("solid.sphere", p)
+    };
+    stretched_part(&mut s, "Fixed", &[("solid.box", block), ball(json!({"operation": "cut"}))], [7.812, 6.012, 4.812]);
+    stretched_part(&mut s, "Moving", &[ball(json!({"body_name": "Moving"}))], [7.8, 6.0, 4.8]);
+    clearance_joint(&mut s, "Moving", "slider", [0.0, 0.0, 1.0]);
+    let r = run(&mut s, "joint.find_limits", json!({"joint": "Clearance"}));
+    let v = &r["values"][0];
+    assert!(by_parts(&v["min_by"], "Fixed:1", "Moving:1") && v["max"].is_null() && v["max_by"] == "range", "{r}");
+    let error = num(&r["gap_tolerance_mm"]) + num(&r["refine_mm"]);
+    assert!((num(&v["min"]) + 0.12).abs() <= error && error < 0.02, "{r}");
+}
+
 /// A ball turned about a line beside its centre does move, so it is measured on the way. Its centre
 /// starts in the socket's, 0.6 mm off that line: after a turn of t the two are 1.2 sin(t / 2) mm
 /// apart, and the ball meets the socket, 1 mm wider all round, where that is 1 mm.
