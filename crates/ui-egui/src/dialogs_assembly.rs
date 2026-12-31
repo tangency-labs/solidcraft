@@ -1109,7 +1109,7 @@ fn face_dist(m: &Mesh, f: usize, p: Vec3) -> Option<f64> {
         .zip(&m.tri_face)
         .filter(|(_, tf)| **tf as usize == f)
         .filter_map(|(t, _)| m.tri(t))
-        .map(|[a, c, e]| crate::preview::point_triangle_dist(p, a, c, e))
+        .map(|[a, c, e]| cad_geom::simplify::closest_on_triangle(p, a, c, e).dist(p))
         .reduce(f64::min)
 }
 
@@ -1161,7 +1161,7 @@ fn nearest_pick(own: &[&solidcraft_engine::doc::ModelBody], p: Vec3, edges: bool
         } else {
             for (t, f) in m.triangles.iter().zip(&m.tri_face) {
                 let Some([a, c, e]) = m.tri(t) else { continue };
-                let d = crate::preview::point_triangle_dist(p, a, c, e);
+                let d = cad_geom::simplify::closest_on_triangle(p, a, c, e).dist(p);
                 if best.as_ref().is_none_or(|(bd, _)| d < *bd) {
                     best = Some((d, Sel::Face { body: b.name.clone(), index: *f as usize, point: p }));
                 }
@@ -4592,6 +4592,7 @@ pub fn world_preview(s: &Session, cmds: &[(String, Value)], colors: Colors) -> O
             built.bounds = crate::preview::state_bounds(&before);
         }
         built.centrelines = centrelines;
+        crate::preview::finish_placed_mirror(s, cmds, preview, &mut built);
         built
     }))
 }

@@ -202,7 +202,7 @@ fn switch_direction(app: &SolveApp, d: &mut Dialog, picked: bool) {
     }
     switch_type(app, d, TRANSLATE);
     if picked {
-        d.inputs.push(SelInput::direction("move.translate_along").tip("move.translate_direction_needed"));
+        d.inputs.push(SelInput::axis_or_face("move.translate_along").tip("move.translate_direction_needed"));
         d.active = usize::from(!bodies_empty(d));
         d.awaiting_pick = true;
     }
