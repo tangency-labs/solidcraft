@@ -2131,14 +2131,19 @@ pub struct FlatPatternResult {
     /// when none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hardware: Vec<FlatHardware>,
-    /// Each bend zone's bounding box, `[min x, max x, min y, max y]` in mm.
-    pub bend_zones: Vec<[f64; 4]>,
+    /// One box per original bend in order, `[min x, max x, min y, max y]` in mm, or `null` if the whole zone was cut away.
+    pub bend_zones: Vec<Option<[f64; 4]>>,
     /// Left out when there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bores: Vec<FlatBore>,
     /// Left out when there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub beads: Vec<FlatBead>,
+    /// The cuts with no width, each from its start to its end: a tear relief's, where the stretches of a
+    /// split edge part, and along the sides of a flange that fills its hole's edge. They aren't in the
+    /// outline. Left out when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slits: Vec<[FlatPoint; 2]>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
