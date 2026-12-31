@@ -12,6 +12,7 @@ use crate::blend::fillet_solver::p1::test_manifold_tangent_rollover;
 use crate::error::{ignored, EntityRef, Result, SolidError};
 use crate::math::{Point3, Vec3};
 use crate::query::api_queries::face_bounding_box;
+use crate::query::face::p1::point_on_face;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::{edge, face, Brep, EdgeId, FaceId};
 
@@ -61,6 +62,15 @@ impl LiveGeometryInsertion<'_> {
         target: &mut Brep,
         corner: &FilletCorner,
     ) -> Result<()> {
+        let has_rolled_round = self.solvers.iter().flatten().any(|s| {
+            let b = s.base();
+            b.chamfer.is_none()
+                && (b.rolled_faces.iter().any(Option::is_some)
+                    || b.rolled_edges.iter().any(Option::is_some))
+        });
+        if !has_rolled_round {
+            return Ok(());
+        }
         let tol = target.tolerance();
         let mut pairs: Vec<(FaceId, FaceId)> = Vec::new();
         for &rail in &corner.edges {
@@ -163,7 +173,9 @@ impl LiveGeometryInsertion<'_> {
                             continue;
                         }
                         let bbox = face_bounding_box(self.k, target, piece, false)?;
-                        if bbox.contains_point(pm, etol) {
+                        if bbox.contains_point(pm, etol)
+                            && point_on_face(self.k, target, piece, pm, etol)?.is_some()
+                        {
                             next_merge = Some((cap_edge, piece));
                             break 'edge_search;
                         }

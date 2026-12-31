@@ -1951,6 +1951,7 @@ fn rails_wholly_past(
     // a trial rolling onto an edge runs on a copy: its classifications build edge uses' UV trims
     let mut copy: Option<Brep> = None;
     let mut out = none;
+    let mut skipped_reaching_over = [false; 2];
     // both sides carried in one trial already: the trial of the pair after is not run again
     let mut pair_carried = false;
     for (rail, (slot, found)) in out.iter_mut().zip(&sides.candidates).enumerate() {
@@ -1976,6 +1977,9 @@ fn rails_wholly_past(
             if rollover.onto_edge
                 && reaches_over_an_edge(k, on, solver, inputs, &sides, trial, rail)?
             {
+                if let Some(flag) = skipped_reaching_over.get_mut(rail) {
+                    *flag = true;
+                }
                 continue;
             }
             *slot = Some(rollover);
@@ -1993,7 +1997,10 @@ fn rails_wholly_past(
                 k.check_cancelled(OP)?;
                 let trial = [Some(a), Some(b)];
                 let on = copy_of(&mut copy, target)?;
-                if carried(k, on, solver, inputs, &sides, trial, true)? {
+                if carried(k, on, solver, inputs, &sides, trial, true)?
+                    && !reaches_over_an_edge(k, on, solver, inputs, &sides, trial, 0)?
+                    && !reaches_over_an_edge(k, on, solver, inputs, &sides, trial, 1)?
+                {
                     return Ok((trial, true));
                 }
             }
@@ -2039,6 +2046,34 @@ fn rails_wholly_past(
                     }
                     pair_carried = trial.iter().all(Option::is_some);
                     break;
+                }
+            }
+        }
+    }
+    // If one rail was left unrolled only because its sharp-edge rollover reached over a nearer
+    // sharp edge while the other rail rolled, verify that rolling the other rail actually brought
+    // this rail back onto its face (or a coplanar split piece); otherwise leave both unrolled so
+    // the round is refused as too large instead of failing mid-trace with an off-face rail.
+    if out.iter().filter(|r| r.is_some()).count() == 1 {
+        for (rail, &skipped) in skipped_reaching_over.iter().enumerate() {
+            if skipped && out.get(rail).is_some_and(Option::is_none) {
+                match back_on_face(
+                    k,
+                    copy_of(&mut copy, target)?,
+                    solver,
+                    inputs,
+                    &sides,
+                    out,
+                    rail,
+                )? {
+                    BackOn::Own => {}
+                    BackOn::Split(r) => {
+                        if let Some(slot) = out.get_mut(rail) {
+                            *slot = Some(r);
+                        }
+                        pair_carried = true;
+                    }
+                    BackOn::No => return Ok((none, sides.past_a_wall)),
                 }
             }
         }
