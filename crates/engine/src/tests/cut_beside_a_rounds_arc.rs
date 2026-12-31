@@ -27,7 +27,7 @@ impl Part {
     fn round(&self, from: f64, to: f64) -> f64 {
         let place = (self.at * self.size[1]).clamp(from, to);
         let part = |a: f64, b: f64| {
-            let r2 = |y: f64| self.radius(y).powi(2);
+            let r2 = |y: f64| self.radius(y) * self.radius(y);
             (b - a) / 6.0 * (r2(a) + 4.0 * r2(0.5 * (a + b)) + r2(b))
         };
         (1.0 - std::f64::consts::FRAC_PI_4) * (part(from, place) + part(place, to))
