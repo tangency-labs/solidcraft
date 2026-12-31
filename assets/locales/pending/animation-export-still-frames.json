@@ -10,7 +10,7 @@
     "ui.animation_saved_unmoved": "{path} gespeichert, aber {joint} bewegt nichts: {reason}"
   },
   "ar": {
-    "ui.animation_saved_contact": "حُفظ {path}، لكن الحركة تتوقف مبكرًا عند الإطار {frame}: سيخترق {a} ‏{b}",
+    "ui.animation_saved_contact": "حُفظ {path}، لكن الحركة تتوقف مبكرًا عند الإطار {frame}: سيمر {a} عبر {b}",
     "ui.animation_saved_loop": "حُفظ {path}، لكن الحركة تتوقف مبكرًا عند الإطار {frame}: لا يمكن للحلقة المارة عبر {joint} أن تنغلق أكثر",
     "ui.animation_saved_unmoved": "حُفظ {path}، لكن {joint} لا يحرّك شيئًا: {reason}"
   },

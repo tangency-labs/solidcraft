@@ -3367,16 +3367,26 @@ pub(super) fn drawn_unit(doc: &solidcraft_doc::Document, e: &str) -> String {
     if solidcraft_doc::expr::references(e).is_empty() { "mm".into() } else { solidcraft_doc::expr::length_unit_or_mm(&doc.units).to_string() }
 }
 
+/// The size `e` of a shape as its dimension keeps it: when it names a parameter, so that the shape
+/// follows it, or defines one (`r = 5 mm`, #4071), which the design then stores. Any other text is
+/// just the number it comes to. A drawing sheet (`paper`) defines no parameters of the design.
+fn driving_size(e: String, cmd: &str, paper: bool) -> Result<Option<String>> {
+    let defines = solidcraft_doc::expr::definition(&e).is_some();
+    if defines && paper {
+        return Err(bad(cmd, "a sheet dimension cannot define source parameters; use a paper expression or a read-only source parameter"));
+    }
+    Ok((defines || !solidcraft_doc::expr::references(&e).is_empty()).then_some(e))
+}
+
 /// A length `key` typed as an expression over the design's parameters: what it comes to, and
-/// the expression when it names a parameter (then a dimension driven by them). A bare number
-/// reads in the design's unit, and an expression naming no parameter is just the number.
+/// the expression when a dimension is to keep it ([`driving_size`]). A bare number reads in the
+/// design's unit.
 pub(super) fn length_expr(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<(f64, Option<String>)> {
     let given = req_expr(cmd, p, key)?;
     crate::cmd::features::typed(given.as_str()).map_err(|e| bad(cmd, format!("{key}: {e}")))?;
     let e = s.doc.with_design_unit(given.as_str(), Kind::Length);
     let v = drawn_value(&s.doc, &e, Kind::Length, s.sheet_sketching()).map_err(|e| bad(cmd, format!("{key}: {e}")))?;
-    let driven = !solidcraft_doc::expr::references(&e).is_empty();
-    Ok((v, driven.then_some(e)))
+    Ok((v, driving_size(e, cmd, s.sheet_sketching())?))
 }
 
 /// A slot's `width`, read as [`circle_size`] reads a circle's radius (#15857): a number, or an
@@ -3391,8 +3401,7 @@ pub(super) fn slot_width(s: &Session, p: &Value, cmd: &str) -> Result<(f64, Opti
             crate::cmd::features::typed(given.as_str()).map_err(|e| bad(cmd, format!("width: {e}")))?;
             let e = s.doc.with_design_unit(given.as_str(), Kind::Length);
             let w = drawn_value(&s.doc, &e, Kind::Length, s.sheet_sketching()).map_err(|e| bad(cmd, format!("width: {e}")))?;
-            let driven = !solidcraft_doc::expr::references(&e).is_empty();
-            (w, driven.then_some(e))
+            (w, driving_size(e, cmd, s.sheet_sketching())?)
         }
         // A value that is there but is no number is not a missing one.
         Some(v) if !v.is_null() && num(p, "width").is_none() => return Err(bad(cmd, format!("`width` {}", number_problem(Some(v))))),
@@ -8080,6 +8089,26 @@ fn unlink_curve_group(s: &mut Session, p: &Value) -> Result<Value> {
     reply(cmd, UnlinkCurveGroupResult { removed, added, sketch: info, param_warnings: Vec::new() })
 }
 
+/// Before a move of sketch `id`'s points in a run a batch evaluates once
+/// (`Session::set_defer_edit_refreshes`): evaluates the moves before it when this sketch may read
+/// what they changed, through its links or the value of a driven dimension.
+fn evaluate_moves_read_by(s: &mut Session, id: u64) -> Result<()> {
+    if s.doc.has_driven_params() || super::sketch_project::refresh_reads_model(sketch_store::read(&s.doc, id)?) {
+        s.flush_deferred_edits();
+    }
+    Ok(())
+}
+
+/// After such a move: leaves the design to the next move of the run, or evaluates the run. A move
+/// on its own is evaluated once the command is done, as any edit is.
+fn moved_in_run(s: &mut Session) {
+    if s.defers_edit_refresh() && !s.sheet_sketching() {
+        s.defer_sketch_move();
+    } else {
+        s.flush_deferred_edits();
+    }
+}
+
 fn move_point(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.move_point";
     let to = req_vec2(cmd, p, "to")?;
@@ -8094,12 +8123,14 @@ fn move_point(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(json!({"sketch": report}));
     }
     let id = sketch_store::target(s, p, cmd)?;
+    evaluate_moves_read_by(s, id)?;
     let state = s.model.result(id).map(|r| r.state.clone());
     let last = state.as_ref().and_then(|state| state.sketch(id));
     let (_, rep) = edit_solved(s, id, false, Analysis::Freedom, |sk, _| {
         let q = point_ref(sk, p.get("point"), cmd, "point")?;
         Ok(((), drag_entity(sk, Ent::Point(q), &[], to, to, false, last).1.solve_again()))
     })?;
+    moved_in_run(s);
     reply(cmd, MovePointResult { sketch: rep.as_ref().map(solve_info), param_warnings: Vec::new() })
 }
 
@@ -8114,6 +8145,7 @@ fn move_points(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => num(p, "tolerance").filter(|t| *t > 0.0).ok_or_else(|| bad(cmd, "`tolerance` must be a positive length (mm)"))?,
     };
     let id = sketch_store::target(s, p, cmd)?;
+    evaluate_moves_read_by(s, id)?;
     let state = s.model.result(id).map(|r| r.state.clone());
     let last = state.as_ref().and_then(|state| state.sketch(id));
     let picks = |sk: &mut Sketch, _: &mut solidcraft_doc::Document| {
@@ -8195,6 +8227,7 @@ fn move_points(s: &mut Session, p: &Value) -> Result<Value> {
             *row = MovedPoint { point: None, to: row.to, at: None, reached: false };
         }
     }
+    moved_in_run(s);
     reply(cmd, MovePointsResult { moved, sketch: rep.as_ref().map(solve_info), param_warnings: Vec::new() })
 }
 

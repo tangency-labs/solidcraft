@@ -2238,6 +2238,9 @@ fn distribute_faceuses(
     let mut more_replaced = Vec::new();
     // Classify only against the closed boundary of this split (`inner_faceuses`), not other
     // already-closed pieces still residing in `old_shell` when `rays.inner == old_shell`.
+    // Not upstream (#43775): fired at the whole old shell, a point that had stepped off its own
+    // face met another face still to be placed edge on, and one solid was counted as the
+    // other's hollow. A miss still means the outer shell.
     let mut target = shell::ShellRayTarget::from_faceuses(
         k,
         brep,
