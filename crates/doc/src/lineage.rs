@@ -2696,10 +2696,10 @@ impl SplitCut {
 /// [`crate::Feature::name_kept_by`] stores of it (#45358). Where a record says which piece was at the point when
 /// it was picked, it is that one, wherever the point lies now. The point decides, by `at_point`:
 ///
-/// - among all pieces where nothing is recorded, where a plane looks the other way than it did then, and where no
-///   piece is on the recorded side;
+/// - among all pieces where nothing is recorded, and where no piece is the recorded one ([`Recorded::None`]);
 /// - among the pieces on the recorded side, whose places it is given, where that side is in several now and the
-///   recorded faces don't tell one. A piece across the plane is not asked, wherever the point lies.
+///   recorded faces don't tell one ([`Recorded::Among`]). A piece across the plane is not asked, wherever the
+///   point lies.
 ///
 /// The record stays as it is then: once the plane is turned back it holds again.
 ///
@@ -2722,12 +2722,10 @@ pub(crate) fn split_pick(
     let record = f.name_kept_by.as_deref().unwrap_or_default();
     if let Some(mark) = pick_mark(f) {
         let pick = record.get(mark + 1..).unwrap_or_default();
-        let at = match recorded_side(cut, pick) {
-            Some((beside, faces)) => match piece_with(parts, source, before, &beside, &faces) {
-                Some(at) => at,
-                None => at_point(Some(&beside))?,
-            },
-            None => at_point(None)?,
+        let at = match recorded(parts, cut, source, before, pick) {
+            Recorded::Piece(at) => at,
+            Recorded::Among(beside) => at_point(Some(&beside))?,
+            Recorded::None => at_point(None)?,
         };
         return Ok((at, Some(record.to_vec())));
     }
@@ -2792,35 +2790,52 @@ fn pick_record(parts: &[Traced], cut: &SplitCut, source: &crate::ModelBody, befo
     Some(entries.into_iter().map(|entry| (source.feature, entry)).collect())
 }
 
-/// The places of the pieces on the side that `pick`, what a record has after the mark, says was picked, and the faces
-/// it has for the picked one of them ([`split_pick`]). `None` where a plane looks the other way than it did then,
-/// and where no piece is on that side.
-fn recorded_side<'a>(cut: &SplitCut, pick: &'a [(u64, String)]) -> Option<(Vec<usize>, Vec<&'a str>)> {
-    let ((_, side), rest) = pick.split_first()?;
+/// Which of the pieces now is the recorded one ([`recorded`]), by its place.
+enum Recorded {
+    Piece(usize),
+    /// One of these: its side is in several pieces, and no one of them has all its faces. Those that have one of
+    /// them come first.
+    Among(Vec<usize>),
+    /// A plane looks the other way than it did then, or the piece is gone: none is on its side, or none there has
+    /// any of its faces.
+    None,
+}
+
+/// The piece of `parts` that `pick`, what a record has after the mark, says was picked ([`split_pick`]).
+fn recorded(parts: &[Traced], cut: &SplitCut, source: &crate::ModelBody, before: &crate::ModelState, pick: &[(u64, String)]) -> Recorded {
+    let Some(((_, side), rest)) = pick.split_first() else { return Recorded::None };
     let (looked, faces): (Vec<&str>, Vec<&str>) = rest.iter().map(|(_, entry)| entry.as_str()).partition(|entry| entry.starts_with(SPLIT_LOOKS));
     let as_then = |(then, now): (&&str, &Vec3)| looked_way(then).is_some_and(|then| !cad_geom::facing::opposed(then, *now));
     if looked.len() != cut.looks.len() || !looked.iter().zip(&cut.looks).all(as_then) {
-        return None;
+        return Recorded::None;
     }
     let beside = cut.beside(side);
-    (!beside.is_empty()).then_some((beside, faces))
-}
-
-/// The one of the pieces at the places `beside` that has the recorded `faces`, or the only one there where none were
-/// recorded. `None` where they are on more than one: a face that went over to another piece would take the pick
-/// with it.
-fn piece_with(parts: &[Traced], source: &crate::ModelBody, before: &crate::ModelState, beside: &[usize], faces: &[&str]) -> Option<usize> {
     if faces.is_empty() {
-        return beside.first().copied().filter(|_| beside.len() == 1);
+        return match beside.as_slice() {
+            [] => Recorded::None,
+            [at] => Recorded::Piece(*at),
+            _ => Recorded::Among(beside),
+        };
     }
     let held = faces_of_parts(parts, source, before);
-    let holder = |face: &&str| {
-        let mut with = beside.iter().copied().filter(|at| held.get(*at).is_some_and(|faces| faces.contains(*face)));
-        with.next().filter(|_| with.next().is_none())
-    };
-    let mut on = faces.iter().filter_map(holder);
-    let at = on.next()?;
-    on.all(|other| other == at).then_some(at)
+    let has = |at: usize, face: &&str| held.get(at).is_some_and(|faces| faces.contains(*face));
+    let (mut with, others): (Vec<usize>, Vec<usize>) = beside.into_iter().partition(|at| faces.iter().any(|face| has(*at, face)));
+    // Each face that one piece alone has now tells that piece. They must agree, or a face that went over to another
+    // piece would take the pick with it.
+    let mut told = faces.iter().filter_map(|face| {
+        let mut on = with.iter().copied().filter(|at| has(*at, face));
+        on.next().filter(|_| on.next().is_none())
+    });
+    let first = told.next();
+    let agreed = first.filter(|at| told.all(|other| other == *at));
+    if let Some(at) = agreed {
+        return Recorded::Piece(at);
+    }
+    if with.is_empty() {
+        return Recorded::None;
+    }
+    with.extend(others);
+    Recorded::Among(with)
 }
 
 /// The faces of `source`, a body of the model `before`, that each of `parts` holds.

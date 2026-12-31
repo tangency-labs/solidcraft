@@ -502,6 +502,35 @@ fn a_side_that_falls_into_two_does_not_give_the_name_across_the_plane() {
     }
 }
 
+/// The picked prong is cut off the fork. The other prong, on the same side, has none of its faces and doesn't get the
+/// name: the split fails, as in 0.78.0, until the picked one is back.
+#[test]
+fn a_picked_prong_that_is_gone_does_not_leave_its_name_to_the_other() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "R", "expression": "60 mm"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "corner": [0, 0, 0], "body_name": "Fork", "name": "Box"}));
+    for (name, x, length, width) in [("Gap", json!(18), 4, 25), ("Off", json!("R"), 30, 19)] {
+        let gap =
+            json!({"corner": [x, -5, -5], "length": length, "width": width, "height": 40, "operation": "cut", "targets": ["Fork"], "name": name});
+        run(&mut s, "solid.box", gap);
+    }
+    let across = json!([{"origin": [0, 10, 0], "normal": [0, 1, 0]}]);
+    run(&mut s, "solid.split_body", json!({"body": "Fork", "trim_planes": across, "keep_name_at": [32, 5, 5], "name": "Split"}));
+    for _ in 0..2 {
+        for (r, volume) in [(60.0, 1800.0), (38.0, 1600.0)] {
+            set(&mut s, "R", r);
+            let all = bodies(&s);
+            assert!(
+                all.len() == 3 && all[0].0 == "Fork" && (all[0].1[0] - volume).abs() < 1e-6 && (all[0].1[1] - 22.0).abs() < 1e-6,
+                "R = {r}: {all:?}"
+            );
+        }
+        set(&mut s, "R", 20.0);
+        let failed: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(failed.len() == 1 && failed[0].contains("outside every split piece"), "{failed:?}");
+    }
+}
+
 /// The one piece a trim keeps, picked at y = 22: with the plane at y = 10 the point is in neither prong. No prong is taken
 /// in its place, since the other would be cut away: the split fails, as in 0.78.0, until the plane is back.
 #[test]
