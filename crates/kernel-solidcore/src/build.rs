@@ -1493,6 +1493,9 @@ fn loft_with_rails_by(sections: &[(Plane, Loop2)], joins: LoftJoins, rails: &[Ve
             crate::smlib_sweeps::loft(&pieces, first)
         };
     }
+    if shape.walls_between_sections {
+        return Err(KernelError::Invalid("not supported yet: walls kept between the sections on a loft that follows guide rails".into()));
+    }
     loft_shape::refuse_angle_with_rails(shape, rails.len())?;
     if rails.len() > 2 {
         if !shape.connectors.is_empty() {

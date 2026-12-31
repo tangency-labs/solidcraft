@@ -795,8 +795,9 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
             let joins: Vec<Vec<bool>> = sections.iter().map(|s| super::surface::section_joins(s.ss, s.segs)).collect();
             let rails = rails_as_built(doc, st, rails, component, &sections)?;
             // The frames of the loft as it is built: through the outlines, without rails (a loft
-            // with holes or rails takes no end angle, and has none).
-            let plain = rails.is_empty() && !holes;
+            // with holes or rails, or with its walls kept between its sections, takes no end angle,
+            // and has none).
+            let plain = rails.is_empty() && !holes && !*walls_between_sections;
             let flat: Vec<bool> = joins.iter().flatten().copied().collect();
             let homogeneous_spacing = !*measured_spacing;
             let frames: EndFrames = Box::new(move |shape: &kernel::LoftShape, secs: &[(Plane, Vec<Seg2>)]| {

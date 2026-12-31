@@ -15847,6 +15847,12 @@ fn a_loft_keeps_its_walls_between_its_sections_when_asked() {
     assert_eq!(saved(&s)["walls_between_sections"], json!(true));
     run(&mut s, "timeline.redefine", json!({"feature": "Leg", "command": "solid.loft", "params": {"sections": sections}}));
     assert!(rel(volume(&mut s), truth) < 1e-6, "a redefine keeps the choice: {}", volume(&mut s));
+    // The handles asked for with such an edit's parameters are those of the loft it makes.
+    let edited = |s: &Session, params: Value| s.loft_handles_editing(Some("Leg"), "solid.loft", &params, None).unwrap();
+    let kept = edited(&s, json!({"sections": sections}));
+    assert!(kept.ends.iter().all(|e| e.strength_refused.is_some() && e.leaving.is_none() && e.speed.is_none()), "{kept:?}");
+    let off = edited(&s, json!({"sections": sections, "walls_between_sections": false}));
+    assert!(off.ends.iter().all(|e| e.strength_refused.is_none() && e.leaving.is_some()), "{off:?}");
     run(&mut s, "edit.undo", json!({}));
     run(&mut s, "edit.undo", json!({}));
 

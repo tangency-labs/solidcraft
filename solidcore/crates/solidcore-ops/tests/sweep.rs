@@ -5937,7 +5937,7 @@ fn a_loft_that_narrows_one_way_after_the_other_stays_between_its_sections() {
 }
 
 /// Walls between sections need the sections on parallel planes in order: a tilted one and one out of
-/// order are refused for that. Two sections have one wall between them either way.
+/// order are refused for that, and so are open sections. Two sections have one wall between them either way.
 #[test]
 fn a_loft_whose_walls_stay_between_its_sections_needs_them_stacked() {
     let up = [0.0, 0.0, 1.0];
@@ -5948,6 +5948,17 @@ fn a_loft_whose_walls_stay_between_its_sections_needs_them_stacked() {
         let text = format!("{refused:?}");
         assert!(text.contains("parallel plane"), "{what}: {text}");
     }
+    let open: Vec<Vec<Curve>> = [(0.0, 5.0), (10.0, 8.0), (20.0, 5.0)]
+        .map(|(z, x)| vec![line([-x, 0.0, z], [x, 0.0, z])])
+        .to_vec();
+    let walls = solidcore_ops::sweep::LoftWalls::BetweenSections;
+    let options = solidcore_ops::sweep::LoftOptions {
+        walls,
+        ..Default::default()
+    };
+    let refused = solidcore_ops::sweep::loft_with(&open, 2, false, options).unwrap_err();
+    let text = format!("{refused:?}");
+    assert!(text.contains("closed sections"), "open: {text}");
     let two = [
         turned_rounded_rectangle([20.0, 12.0, 3.0], 0.0, 0.0),
         turned_rounded_rectangle([12.0, 8.0, 3.0], 10.0, 0.0),

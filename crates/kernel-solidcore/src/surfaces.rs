@@ -4641,6 +4641,9 @@ fn sheet_matched(
     shape: &LoftShape,
 ) -> Result<(bool, Vec<crate::loft_rails::Section>, bool)> {
     let all_closed = sheet_sections_closed(sections)?;
+    if shape.walls_between_sections {
+        return Err(invalid("not supported yet: walls kept between the sections on a surface loft"));
+    }
     // No joins given: every piece a curve of its own.
     let joins = joins.filter(|j| !j.is_empty());
     if joins.is_none() && !shape.is_plain() {

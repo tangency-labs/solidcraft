@@ -1426,10 +1426,16 @@ impl PrimitiveCreation {
         let free_ends = end_tangents.iter().all(Option::is_none) && leaves.is_none();
         // How the caller wants the walls; two sections have one wall between them whatever it says.
         let mut walls = a.kernel(brep)?.caches.loft_walls.get();
-        if walls == LoftWalls::BetweenSections && faces.len() <= 2 {
+        if walls == LoftWalls::BetweenSections && profiles.len().max(faces.len()) <= 2 {
             walls = LoftWalls::default();
         }
         let between = walls == LoftWalls::BetweenSections;
+        if between && faces.is_empty() {
+            return Err(SolidError::invalid_input(
+                OP,
+                "loft walls kept between the sections need closed sections, each in a plane",
+            ));
+        }
         if between && !free_ends {
             return Err(SolidError::invalid_input(
                 OP,

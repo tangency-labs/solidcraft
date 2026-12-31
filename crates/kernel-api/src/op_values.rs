@@ -457,9 +457,9 @@ impl Default for LoftShape {
 
 impl LoftShape {
     /// Whether it changes nothing: no connector, both ends at their default and at `g0`, the
-    /// sections spaced as a new loft's.
+    /// sections spaced and the walls run as a new loft's.
     pub fn is_plain(&self) -> bool {
-        self.connectors.is_empty() && self.leaves_default() && self.free_ends() && !self.homogeneous_spacing
+        self.connectors.is_empty() && self.leaves_default() && self.free_ends() && !self.homogeneous_spacing && !self.walls_between_sections
     }
 
     /// Whether both ends only pass through their sections (`g0`).
