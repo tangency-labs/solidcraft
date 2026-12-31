@@ -761,7 +761,8 @@ fn suppressed_links(doc: &Document) -> impl Iterator<Item = (u64, &crate::Design
         .map(|(id, link)| (*id, link))
 }
 
-/// The component of each suppressed feature before the marker, including those in linked designs.
+/// The component of each suppressed feature before the marker, including those in linked designs,
+/// and each component a body was to be moved into whose maker is suppressed.
 /// A link brings in its parts without their timelines, so it records these ids when it reads the
 /// design; a link that is itself suppressed suppresses every component it brought in. As with local
 /// parts, only a leaf without bodies is switched off in the bill of materials, and a subassembly of
@@ -774,7 +775,7 @@ pub fn suppressing_components(doc: &Document) -> impl Iterator<Item = u64> + '_ 
         .filter_map(|link| link.tree.as_ref())
         .flat_map(|tree| tree.suppressing.iter().flatten().filter_map(move |id| tree.components.get(id).copied()));
     let whole = suppressed_links(doc).filter_map(|(_, link)| link.tree.as_ref()).flat_map(|tree| tree.components.values().copied());
-    own.chain(linked).chain(whole)
+    own.chain(linked).chain(whole).chain(crate::body_transfer::switched_off_destinations(doc))
 }
 
 /// The subassemblies that suppressed links switch off: the linked component and those inside it,
@@ -849,7 +850,7 @@ impl<'a> Tree<'a> {
     }
 
     /// Component `id` is a part a configuration switches off (it places nothing and has no bodies,
-    /// and a feature of its own is suppressed), or a subassembly a suppressed link does. Lists leave
+    /// and a feature of its own, or the maker of a body moved into it, is suppressed), or a subassembly a suppressed link does. Lists leave
     /// it out unless they ask for it ([`Request::suppressed_parts`]).
     fn switched_off(&self, id: u64) -> bool {
         self.assemblies_off.contains(&id) || !self.children.contains_key(&id) && !self.bodies.contains_key(&id) && self.suppressing.contains(&id)
@@ -942,7 +943,9 @@ impl<'a> Tree<'a> {
         }
     }
 
-    fn own_bodies(&self, id: u64) -> &[&'a ModelBody] {
+    /// The bodies one of component `id` has: its own, without the copies that count as more of it
+    /// ([`copied_parts`]).
+    pub fn own_bodies(&self, id: u64) -> &[&'a ModelBody] {
         self.bodies.get(&id).map_or(&[], Vec::as_slice)
     }
 

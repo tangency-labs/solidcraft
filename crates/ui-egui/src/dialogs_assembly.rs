@@ -154,7 +154,10 @@ const MOVES: &[&str] = &[
 
 #[derive(Clone, Debug)]
 pub enum Asm {
-    FromBodies,
+    FromBodies {
+        /// The features and sketches that built each body go into its component too (#37135).
+        history: bool,
+    },
     NewComponent {
         name: String,
         activate: bool,
@@ -202,12 +205,11 @@ pub enum Asm {
         clearance: String,
         /// Compute's check under way (its reply lands here).
         check: Option<Check>,
-        /// The listed pair chosen to mark intended or unmark (#32248), and why, as typed.
-        pick: usize,
-        reason: String,
+        /// The listed pair selected to decide on (#32248, #39281), and why, as typed.
+        decide: crate::dialogs_clash::Decide,
         /// The design the result is for: a result for a design since changed (undo, a script)
-        /// is dropped, so its Mark intended and Unmark never act on pairs it no longer lists.
-        design: std::sync::Weak<solidcraft_engine::doc::Document>,
+        /// is dropped, so its Accept and Unmark never act on pairs it no longer lists.
+        design: Design,
     },
     /// Socket Reach (#21884): a socket's space about a picked circular edge, and the parts in it.
     SocketReach {
@@ -222,7 +224,7 @@ pub enum Asm {
         /// The picks the result is for.
         of: Vec<Sel>,
         /// The design the result is for.
-        design: std::sync::Weak<solidcraft_engine::doc::Document>,
+        design: Design,
         /// The diameter, length and flip the result, or the check under way, is for.
         asked: (String, String, bool),
         check: Option<Check>,
@@ -231,14 +233,29 @@ pub enum Asm {
     Trace(Box<TraceForm>),
 }
 
+/// The design a check's result is for: the document, and the model's revision, since a move not
+/// yet captured, and putting it back, move parts while the document stays as it was.
+pub type Design = (std::sync::Weak<solidcraft_engine::doc::Document>, u64);
+
+fn design_now(app: &SolveApp) -> Design {
+    (std::sync::Arc::downgrade(&app.session.doc), app.session.model_revision())
+}
+
+/// Whether `design` is still the one on show.
+fn still_shown((doc, revision): &Design, app: &SolveApp) -> bool {
+    *revision == app.session.model_revision() && doc.upgrade().is_some_and(|d| std::sync::Arc::ptr_eq(&d, &app.session.doc))
+}
+
 /// Interference's check off the window thread: where it leaves its reply (the check's and the
 /// shared volumes' meshes), the design and the picks it checked, and when it started.
 #[derive(Clone, Debug)]
 pub struct Check {
     reply: std::sync::Arc<std::sync::Mutex<Option<(Value, Vec<Mesh>)>>>,
-    design: std::sync::Weak<solidcraft_engine::doc::Document>,
+    design: Design,
     of: Vec<Sel>,
     started: f64,
+    /// The clearance it checks with (mm).
+    clearance: f64,
 }
 
 /// The snap under the cursor, remembered for the selection it was found for.
@@ -302,6 +319,8 @@ pub struct JointForm {
     pub between_sides: [Option<[Option<Sel>; 3]>; 2],
     /// Flip B relative to the mate (faces apart instead of together).
     pub flip: bool,
+    /// A revolute joint turns B the other way for the same value (#33564).
+    pub reverse: bool,
     /// Edit Joint: derive flip, offsets and angle to keep both occurrences in their current world poses.
     pub keep_in_place: bool,
     pub angle: String,
@@ -401,6 +420,7 @@ impl JointForm {
             between_faces: [false, false],
             between_sides: [None, None],
             flip: false,
+            reverse: false,
             keep_in_place: false,
             angle: "0 deg".into(),
             angle_shown: "0 deg".into(),
@@ -580,7 +600,7 @@ impl JointForm {
 impl Asm {
     pub fn title(&self) -> &'static str {
         match self {
-            Asm::FromBodies => "cmd.component_from_bodies",
+            Asm::FromBodies { .. } => "cmd.component_from_bodies",
             Asm::NewComponent { .. } => "NEW COMPONENT",
             Asm::Joint(j) if j.editing.is_some() => "EDIT JOINT",
             Asm::Joint(j) if j.as_built => "AS-BUILT JOINT",
@@ -611,7 +631,7 @@ impl Asm {
 pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     let s = &app.session;
     let (asm, inputs) = match id {
-        "component.from_bodies" => (Asm::FromBodies, vec![SelInput::new("Bodies", crate::selection::BODY_OR_FEATURE, true)]),
+        "component.from_bodies" => (Asm::FromBodies { history: false }, vec![SelInput::new("Bodies", crate::selection::BODY_OR_FEATURE, true)]),
         "component.create" => (
             Asm::NewComponent { name: String::new(), activate: true },
             vec![SelInput::new("Bodies (optional)", crate::selection::BODY_OR_FEATURE, true)],
@@ -659,11 +679,10 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
                 result: None,
                 overlaps: Vec::new(),
                 of: Vec::new(),
-                clearance: "0".into(),
+                clearance: crate::dialogs_clash::first_clearance(&s.doc),
                 check: None,
-                pick: 0,
-                reason: String::new(),
-                design: std::sync::Weak::new(),
+                decide: Default::default(),
+                design: Default::default(),
             },
             vec![SelInput::new("Bodies (all if none)", crate::selection::BODY_OR_FEATURE, true)],
         ),
@@ -675,7 +694,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
                 result: None,
                 shown: Vec::new(),
                 of: Vec::new(),
-                design: std::sync::Weak::new(),
+                design: Default::default(),
                 asked: Default::default(),
                 check: None,
             },
@@ -1204,6 +1223,7 @@ pub fn edit_joint(app: &SolveApp, id: u64) -> Option<Dialog> {
     inputs.extend([SelInput::new("dialog.alignment_1_optional", ALIGNMENTS, false), SelInput::new("dialog.alignment_2_optional", ALIGNMENTS, false)]);
     f.kind = TYPES.iter().position(|t| JointKind::parse(t) == Some(j.kind)).unwrap_or(0);
     f.flip = j.flip;
+    f.reverse = j.reverse;
     for (i, origin) in [&j.a, &j.b].into_iter().enumerate() {
         if let Snap::FaceCenter { x: Some(XRef::Planar { planar_face, reverse }), .. }
         | Snap::CircleCenter { x: Some(XRef::Planar { planar_face, reverse }), .. }
@@ -1910,6 +1930,9 @@ pub(crate) fn woken_pick(app: &SolveApp, snaps: bool, sel: Sel) -> Sel {
     if !snaps {
         return sel;
     }
+    if let Some(slot) = woken.slot(&sel) {
+        return placement_of_body(&app.session, &slot.point.body).and_then(|path| slot.sketch_point(&app.session, &path)).unwrap_or(sel);
+    }
     if let (Sel::Edge { body, .. }, Some(Sel::Face { body: face_body, .. })) = (&sel, woken.item.as_ref())
         && body == face_body
         && let Some(own) = picked_snap(app, &sel)
@@ -2005,6 +2028,9 @@ pub(crate) fn face_point_source(
 ) -> Option<(solidcraft_engine::snap::SnapKind, solidcraft_engine::snap::SnapSource)> {
     use solidcraft_engine::snap::SnapKind as Kind;
     let Sel::Vertex { point, .. } = sel else { return None };
+    if snaps && let Some(slot) = app.viewport.woken.slot(sel) {
+        return Some((Kind::Middle, slot.source.clone()));
+    }
     let item = app.viewport.woken.item.as_ref().filter(|i| snaps && matches!(i, Sel::Face { .. }))?;
     let tol = 1e-4 * (1.0 + point.len());
     let scratch = crate::viewport::interaction_session(app);
@@ -2023,6 +2049,14 @@ fn face_tied(s: &Session, sel: &Sel, kind: solidcraft_engine::snap::SnapKind, fr
     let (face, normal) = (from.face?, from.normal?);
     let (kind, param) = match kind {
         Kind::End => (SnapKind::Vertex, json!({"edge": pt(from.edge?), "corner": pt(*point), "on": pt(face)})),
+        // A slot middle belongs to one opening. Keep the pick when its faces lack exact names.
+        Kind::Middle if from.edge.is_none() => {
+            let mut param = json!({"point": pt(*point), "z": pt(normal)});
+            if let Some(names) = from.slot_names(s, body) {
+                param["slot_faces"] = json!(names);
+            }
+            (SnapKind::Vertex, param)
+        }
         Kind::Middle => (SnapKind::EdgeMid, json!({"edge": pt(from.edge?), "on": pt(face)})),
         Kind::Centre => (SnapKind::CircleCenter, json!({"circle": pt(*point), "z": pt(normal)})),
         _ => return None,
@@ -2228,11 +2262,13 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
     let offset_draft = matches!(&*k, Asm::Joint(f) if unfinished_offset(app, f, |id| host.editing_value(id)));
     let problem = joint_problem(app, k, inputs, offset_draft);
     match k {
-        Asm::FromBodies => {
+        Asm::FromBodies { history } => {
             let mut select_all = false;
             host.show([
                 Field::hint("body_hint", tr!(app, "ui.components_from_bodies_hint")),
                 Field::action("select_all", tr!(app, "ui.select_all"), true, &mut select_all),
+                Field::toggle("history", tr!(app, "ui.components_from_bodies_history"), history)
+                    .with_help(tr!(app, "ui.components_from_bodies_history_hint")),
             ]);
             if select_all && let Some(input) = inputs.first_mut() {
                 // Transfers take definition names, rather than the names of repeated placements.
@@ -2309,6 +2345,11 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                     host.show([Field::hint("alignment_problem", solidcraft_ui_text::tr_by_id(problem))]);
                 }
                 enter |= host.show([Field::expr("angle", "Angle", &mut f.angle, "").enabled(!f.keep_in_place)]);
+                let mut turn = false;
+                host.show([Field::action("angle_quarter_turn", "+90°", !f.keep_in_place, &mut turn)]);
+                if turn {
+                    f.angle = quarter_turn(&f.angle);
+                }
                 let lateral = f.lateral_offsets(&app.session.doc);
                 let offsets = JOINT_OFFSETS
                     .into_iter()
@@ -2323,9 +2364,13 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                 enter |= host.show([Field::section("joint_position", "Position", false, offsets)
                     .reveal(std::mem::take(&mut f.show_position))
                     .enabled(!f.keep_in_place)]);
+                let turns = f.joint_kind() == JointKind::Revolute;
                 let was_between = f.between_faces;
                 let [b0, b1] = &mut f.between_faces;
                 let mut options = vec![Field::toggle("flip", "Flip", &mut f.flip)];
+                if turns {
+                    options.push(Field::toggle("reverse", "Reverse Direction", &mut f.reverse));
+                }
                 if f.editing.is_some() {
                     options.push(Field::toggle("keep_in_place", "joint.keep_in_place", &mut f.keep_in_place));
                 } else {
@@ -2588,7 +2633,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
         Asm::Coupling(f) => enter |= crate::dialogs_coupling::rows(app, host, f, inputs),
         Asm::Cam(f) => enter |= crate::dialogs_coupling::cam::rows(app, host, f, inputs),
         Asm::Constrain(f) => enter |= crate::dialogs_constrain::rows(app, host, f, inputs, active),
-        Asm::Interference { result, overlaps, of, clearance, check, pick, reason, design } => {
+        Asm::Interference { result, overlaps, of, clearance, check, decide, design } => {
             let picked: Vec<Sel> = inputs.first().map(|i| i.items.clone()).unwrap_or_default();
             if let Some(c) = check.take() {
                 match c.reply.lock().map(|mut r| r.take()).map_err(|_| ()) {
@@ -2599,8 +2644,9 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                     // Done: shown unless the design changed meanwhile (a script, the control
                     // channel, undo). A poisoned lock (its thread panicked) leaves nothing.
                     Ok(Some((r, o))) => {
-                        if c.design.upgrade().is_some_and(|d| std::sync::Arc::ptr_eq(&d, &app.session.doc)) {
+                        if still_shown(&c.design, app) {
                             (*result, *overlaps, *of, *design) = (Some(r), o, c.of, c.design);
+                            decide.clearance = c.clearance;
                         }
                         host.request_frame_after(std::time::Duration::ZERO);
                     }
@@ -2609,7 +2655,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
             }
             // A result for a design since changed (undo, a script, an agent) is dropped with its
             // shapes, as Socket Reach's: Compute runs it again.
-            if result.is_some() && !design.upgrade().is_some_and(|d| std::sync::Arc::ptr_eq(&d, &app.session.doc)) {
+            if result.is_some() && !still_shown(design, app) {
                 (*result, *overlaps) = (None, Vec::new());
             }
             enter |= host.show([Field::expr("clearance", "Clearance", clearance, "")]);
@@ -2636,7 +2682,10 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
             if check.is_none()
                 && let Some(r) = result.as_ref()
             {
-                interference_rows(app, host, r);
+                let pairs = crate::dialogs_clash::pairs(r, crate::dialogs_clash::kept(app));
+                interference_rows(app, host, r, &pairs, decide);
+                // Decide on the selected pair, or save the check (#39281).
+                let ran = r["error"].is_null() && decide.show(app, host, &pairs, of.is_empty());
                 if let Some(text) = interference_csv(r) {
                     let mut copy = false;
                     host.show([Field::action("interference_copy", tr!("dialog.interference_copy_csv"), true, &mut copy)]);
@@ -2645,8 +2694,8 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                         app.set_status(tr!("dialog.interference_csv_copied"), false);
                     }
                 }
-                // Mark a listed pair intended, or unmark one (#32248); the check runs again.
-                if intended_controls(app, host, r, pick, reason) {
+                // The design is another one now: the check runs again.
+                if ran {
                     (*result, *overlaps) = (None, Vec::new());
                     *check = Some(interference(app, &picked, clearance));
                     host.request_frame_after(std::time::Duration::ZERO);
@@ -2663,7 +2712,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                     }
                     // Shown unless the design changed meanwhile, as Interference's.
                     Ok(Some((r, m))) => {
-                        if c.design.upgrade().is_some_and(|d| std::sync::Arc::ptr_eq(&d, &app.session.doc)) {
+                        if still_shown(&c.design, app) {
                             (*result, *shown, *of, *design) = (Some(r), m, c.of, c.design);
                         }
                         host.request_frame_after(std::time::Duration::ZERO);
@@ -2676,7 +2725,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
             // A result for other picks, another diameter, length or side, or a design since changed
             // (undo, a script, an agent) is not this socket's: dropped with its shapes, so the
             // dialog never shows it beside inputs it wasn't for.
-            let changed = !design.upgrade().is_some_and(|d| std::sync::Arc::ptr_eq(&d, &app.session.doc));
+            let changed = !still_shown(design, app);
             let stale = result.is_some() && (changed || *of != picked || *asked != (diameter.clone(), length.clone(), *flip));
             if stale {
                 (*result, *shown) = (None, Vec::new());
@@ -2716,12 +2765,13 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
 /// Socket Reach's check for the picked edge, off the window thread as Interference's.
 fn socket_reach(app: &SolveApp, inputs: &[SelInput], diameter: &str, length: &str, flip: bool) -> Check {
     let picked: Vec<Sel> = inputs.iter().flat_map(|i| i.items.clone()).collect();
-    let check = Check { reply: Default::default(), design: std::sync::Arc::downgrade(&app.session.doc), of: picked, started: crate::now_ms() };
+    let check = Check { reply: Default::default(), design: design_now(app), of: picked, started: crate::now_ms(), clearance: 0.0 };
     let edge = inputs.first().and_then(|i| i.items.first()).and_then(|sel| match sel {
         Sel::Edge { point, .. } => Some(*point),
         _ => None,
     });
     let ignore: Vec<String> = inputs.get(1).map(|i| i.items.body_names()).unwrap_or_default();
+    let runs_on = app.session.doc.runs_on.clone();
     let (scale, _) = crate::prefs::unit_scale(&app.session.doc.units);
     let size = |text: &str| crate::prefs::parse_length_mm(text, scale).filter(|v| *v > 0.0);
     let reply = match (edge, size(diameter), size(length)) {
@@ -2733,8 +2783,9 @@ fn socket_reach(app: &SolveApp, inputs: &[SelInput], diameter: &str, length: &st
             if app.apply_off_thread.is_some() {
                 let (ahead, world, out, params) =
                     (app.session.ahead(), crate::open_meshing::session_world(&app.session), check.reply.clone(), p.clone());
+                let its_kernel = runs_on.clone();
                 let spawned = solidcraft_engine::kernel::kernel_thread("socket reach").spawn(move || {
-                    let r = socket_reach_now(ahead, &world, params);
+                    let r = its_kernel.run(|| socket_reach_now(ahead, &world, params));
                     if let Ok(mut slot) = out.lock() {
                         *slot = Some(r);
                     }
@@ -2743,7 +2794,7 @@ fn socket_reach(app: &SolveApp, inputs: &[SelInput], diameter: &str, length: &st
                     return check;
                 }
             }
-            socket_reach_now(app.session.ahead(), &crate::open_meshing::session_world(&app.session), p)
+            runs_on.run(|| socket_reach_now(app.session.ahead(), &crate::open_meshing::session_world(&app.session), p))
         }
     };
     if let Ok(mut slot) = check.reply.lock() {
@@ -2753,7 +2804,8 @@ fn socket_reach(app: &SolveApp, inputs: &[SelInput], diameter: &str, length: &st
 }
 
 /// `inspect.socket_reach` with `p` on a copy of the session; the socket's space and the part of
-/// each blocking body in it, meshed in world placement for the view only.
+/// each blocking body in it, meshed in world placement for the view only. Run on the design's
+/// kernel (`Document::runs_on`), as [`check_now`] is.
 fn socket_reach_now(ahead: solidcraft_engine::Ahead, world: &solidcraft_engine::doc::ModelState, p: Value) -> (Value, Vec<Mesh>) {
     use solidcraft_engine::kernel;
     let r = match ahead.replies(&[("inspect.socket_reach".to_string(), p)]).pop() {
@@ -2989,8 +3041,15 @@ fn fill_limits(doc: &solidcraft_engine::doc::Document, f: &mut JointForm, reply:
 /// thread, on a kernel thread, when the app runs commands there: a slow pair froze the window
 /// until the app was closed (#11483). Else at once.
 fn interference(app: &SolveApp, picked: &[Sel], clearance: &str) -> Check {
-    let check =
-        Check { reply: Default::default(), design: std::sync::Arc::downgrade(&app.session.doc), of: picked.to_vec(), started: crate::now_ms() };
+    let (scale, _) = crate::prefs::unit_scale(&app.session.doc.units);
+    let clearance = crate::prefs::parse_length_mm(clearance, scale).filter(|v| *v >= 0.0);
+    let check = Check {
+        reply: Default::default(),
+        design: design_now(app),
+        of: picked.to_vec(),
+        started: crate::now_ms(),
+        clearance: clearance.unwrap_or(0.0),
+    };
     let names: Vec<String> = crate::dialogs::resolve_sel_body_names(&app.session.doc, &crate::open_meshing::session_world(&app.session), picked);
     if !picked.is_empty() && names.is_empty() {
         if let Ok(mut slot) = check.reply.lock() {
@@ -2998,10 +3057,9 @@ fn interference(app: &SolveApp, picked: &[Sel], clearance: &str) -> Check {
         }
         return check;
     }
-    let (scale, _) = crate::prefs::unit_scale(&app.session.doc.units);
-    let reply = match crate::prefs::parse_length_mm(clearance, scale) {
-        Some(v) if v >= 0.0 => {
-            let mut p = json!({ "clearance": v, "nearest": 1 });
+    let reply = match clearance {
+        Some(v) => {
+            let mut p = json!({ "clearance": v, "nearest": 1, "review": true });
             if !names.is_empty() {
                 p["bodies"] = json!(names);
             }
@@ -3009,8 +3067,9 @@ fn interference(app: &SolveApp, picked: &[Sel], clearance: &str) -> Check {
             if app.apply_off_thread.is_some() {
                 let (ahead, world, out, params) =
                     (app.session.ahead(), crate::open_meshing::session_world(&app.session), check.reply.clone(), p.clone());
+                let runs_on = app.session.doc.runs_on.clone();
                 let spawned = solidcraft_engine::kernel::kernel_thread("interference").spawn(move || {
-                    let r = check_now(ahead, &world, params);
+                    let r = runs_on.run(|| check_now(ahead, &world, params));
                     if let Ok(mut slot) = out.lock() {
                         *slot = Some(r);
                     }
@@ -3019,7 +3078,7 @@ fn interference(app: &SolveApp, picked: &[Sel], clearance: &str) -> Check {
                     return check;
                 }
             }
-            check_now(app.session.ahead(), &crate::open_meshing::session_world(&app.session), p)
+            app.session.doc.runs_on.run(|| check_now(app.session.ahead(), &crate::open_meshing::session_world(&app.session), p))
         }
         _ => (json!({ "error": tr!("dialog.clearance_invalid") }), Vec::new()),
     };
@@ -3043,13 +3102,16 @@ fn check_now(ahead: solidcraft_engine::Ahead, world: &solidcraft_engine::doc::Mo
     }
 }
 
-/// The volume each pair in an `inspect.clearance` reply's `overlaps` shares, meshed in world
-/// placement. Each pair runs on a kernel worker with the kernel's stack, whatever thread asks
-/// (the window thread's is 1 MiB on Windows).
+/// The volume each pair in an `inspect.clearance` reply's `overlaps` shares, and each accepted pair
+/// that is another clash now (#39281), meshed in world placement. Each pair runs on a kernel worker
+/// with the kernel's stack, whatever thread asks (the window thread's is 1 MiB on Windows).
 fn overlap_meshes(st: &solidcraft_engine::doc::ModelState, r: &Value) -> Vec<Mesh> {
     use solidcraft_engine::kernel;
+    let rows = |key: &str| r[key].as_array().into_iter().flatten();
+    let is_changed = |hit: &&Value| hit["review"]["state"] == "changed" && !crate::dialogs_clash::for_session_only(hit);
+    let changed = rows("intended").filter(is_changed).filter(|hit| hit["volume_mm3"].is_number());
     let pairs: Vec<_> =
-        r["overlaps"].as_array().into_iter().flatten().filter_map(|hit| Some((st.body(hit["a"].as_str()?)?, st.body(hit["b"].as_str()?)?))).collect();
+        rows("overlaps").chain(changed).filter_map(|hit| Some((st.body(hit["a"].as_str()?)?, st.body(hit["b"].as_str()?)?))).collect();
     kernel::map_with_local_pools(&pairs, usize::MAX, |&(a, b)| {
         // SMLib's check of the shared part runs here, as the interference check that found it ran it.
         let Some(o) = kernel::validating(kernel::Validation::EachStep, || kernel::boolean(&a.body, &b.body, kernel::BoolOp::Intersect)).0? else {
@@ -3094,141 +3156,60 @@ fn interference_csv(r: &Value) -> Option<String> {
     (rows > 0).then_some(out)
 }
 
-/// The most pairs the Pair choice offers: a check of many close bodies can list a great many,
-/// and the choice is read every frame.
-const MAX_PAIR_CHOICES: usize = 200;
-
-/// What a listed pair is to the Pair choice.
-enum Listed {
-    /// A clash or a near miss: it can be marked intended.
-    Clash,
-    /// Intended, with why, the saved contact's sides to unmark it by (`None`: declared for this
-    /// session only, which is not saved and has nothing to unmark), and whether the session
-    /// declares it too (it then stays intended after Unmark until the session ends).
-    Intended { reason: String, saved: Option<(Value, Value)>, session: bool },
-}
-
-/// The pairs an `inspect.clearance` reply lists that can be marked intended (`overlaps` and
-/// `near`) or unmarked (`intended`), each once, in the reply's order: at most
-/// [`MAX_PAIR_CHOICES`] clashes and as many intended pairs, so a check with a great many
-/// clashes still offers every intended pair it can to unmark.
-fn listed_pairs(r: &Value) -> Vec<(String, String, Listed)> {
-    let text = |v: &Value, k: &str| v[k].as_str().unwrap_or_default().to_string();
-    // A saved side as `assembly.intended_contact.remove` takes it: the body's name or the occurrence's id.
-    let side = |v: &Value| v.get("body").or_else(|| v.get("occurrence")).or_else(|| v.get("gone_body")).cloned();
-    let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
-    let mut pairs = Vec::new();
-    for keys in [&["overlaps", "near"][..], &["intended"][..]] {
-        let mut taken = 0;
-        for hit in keys.iter().flat_map(|key| r[*key].as_array().into_iter().flatten().map(move |hit| (*key, hit))) {
-            if taken >= MAX_PAIR_CHOICES {
-                break;
-            }
-            let (key, hit) = hit;
-            let (a, b) = (text(hit, "a"), text(hit, "b"));
-            if !seen.insert((a.clone(), b.clone())) {
-                continue;
-            }
-            let listed = if key == "intended" {
-                let saved = hit.get("saved").and_then(|s| Some((side(&s["a"])?, side(&s["b"])?)));
-                Listed::Intended { reason: text(hit, "reason"), saved, session: hit["session"].as_bool().unwrap_or(false) }
-            } else {
-                Listed::Clash
-            };
-            pairs.push((a, b, listed));
-            taken += 1;
-        }
-    }
-    pairs
-}
-
-/// The controls that mark a listed pair intended, with why, or unmark a saved one, through
-/// `assembly.intended_contact.add` and `.remove` (one undo step each). True when one ran.
-fn intended_controls(app: &mut SolveApp, host: &mut impl ToolBody, r: &Value, pick: &mut usize, reason: &mut String) -> bool {
-    let pairs = listed_pairs(r);
-    let Some(last) = pairs.len().checked_sub(1) else { return false };
-    let labels: Vec<String> = pairs.iter().map(|(a, b, _)| format!("{a} · {b}")).collect();
-    let options: Vec<&str> = labels.iter().map(String::as_str).collect();
-    *pick = (*pick).min(last);
-    let label = tr!("dialog.intended_pair");
-    host.show([Field::choice("intended_pair", label, pick, &options)]);
-    let Some((a, b, listed)) = pairs.get(*pick) else { return false };
-    let mut clicked = false;
-    let (command, params) = match listed {
-        Listed::Intended { reason: why, saved, session } => {
-            host.show([Field::value("intended_saved_reason", tr!("dialog.intended_reason"), why)]);
-            let Some((sa, sb)) = saved else {
-                // Declared for this session by `inspect.interference`: nothing saved to unmark.
-                host.show([Field::hint("intended_session", tr!("dialog.intended_session"))]);
-                return false;
-            };
-            if *session {
-                // Saved, and declared for this session too: Unmark removes the saved contact only.
-                host.show([Field::hint("intended_session_too", tr!("dialog.intended_session_too"))]);
-            }
-            // A saved side that is an occurrence means every body under it: Unmark removes the
-            // whole contact, so say which, before it is pressed.
-            if sa.is_u64() || sb.is_u64() {
-                let name = |v: &Value| match v.as_u64() {
-                    Some(id) => app.session.doc.occurrences.iter().find(|o| o.id == id).map_or_else(|| id.to_string(), |o| o.name.clone()),
-                    None => v.as_str().unwrap_or_default().to_string(),
-                };
-                let contact = format!("{} · {}", name(sa), name(sb));
-                host.show([Field::hint("intended_unmark_scope", &tr!("dialog.intended_unmark_scope", contact = &contact))]);
-            }
-            host.show([Field::action("intended_unmark", tr!("dialog.intended_unmark"), true, &mut clicked)]);
-            ("assembly.intended_contact.remove", json!({ "a": sa, "b": sb }))
-        }
-        Listed::Clash => {
-            let (field, hint) = (tr!("dialog.intended_reason"), tr!("dialog.intended_reason_hint"));
-            host.show([Field::text("intended_reason", field, reason, hint)]);
-            let ready = !reason.trim().is_empty();
-            host.show([Field::action("intended_mark", tr!("dialog.intended_mark"), ready, &mut clicked)]);
-            ("assembly.intended_contact.add", json!({ "a": a, "b": b, "reason": reason.trim() }))
-        }
-    };
-    if !clicked {
-        return false;
-    }
-    match app.run(command, params) {
-        Ok(_) => {
-            if matches!(listed, Listed::Clash) {
-                app.set_status(tr!("dialog.intended_marked", pair = &format!("{a} · {b}")), false);
-                reason.clear();
-            }
-            true
-        }
-        Err(e) => {
-            app.set_status(e.to_string(), true);
-            false
-        }
-    }
-}
-
-fn interference_rows(app: &SolveApp, host: &mut impl ToolBody, r: &Value) {
+/// What Compute found. A row picks its pair's place in `pairs` ([`crate::dialogs_clash::pairs`]).
+fn interference_rows(
+    app: &SolveApp,
+    host: &mut impl ToolBody,
+    r: &Value,
+    pairs: &[crate::dialogs_clash::Pair<'_>],
+    decide: &mut crate::dialogs_clash::Decide,
+) {
+    use crate::dialogs_clash;
     use solidcraft_ui_intent::form::{ResultGroup, ResultRow, ResultSeverity};
     if let Some(e) = r.get("error").and_then(Value::as_str) {
         host.show([Field::error_status("interference_error", e)]);
         return;
     }
-    host.show([Field::value("checked", "Checked", &tr!("dialog.bodies_count", count = &r["bodies"].as_u64().unwrap_or(0).to_string()))]);
     let list = |key: &str| r[key].as_array().map_or(&[][..], Vec::as_slice);
     let (hits, unchecked, near, intended) = (list("overlaps"), list("unchecked"), list("near"), list("intended"));
-    if hits.is_empty() && unchecked.is_empty() {
+    // `inspect.clearance` says so when it had no pair to check: its empty lists then clear no body
+    // (#39277). Its own words name the command's parameters, so the window has others. The bodies it
+    // can't check are listed below all the same.
+    let nothing_checked = r["note"].is_string();
+    if nothing_checked {
+        host.show([Field::warning("nothing_checked", tr!("dialog.interference_nothing_checked"))]);
+    } else {
+        host.show([Field::value("checked", "Checked", &tr!("dialog.bodies_count", count = &r["bodies"].as_u64().unwrap_or(0).to_string()))]);
+    }
+    decide.forget_gone(pairs);
+    // A design that keeps decisions has its pairs grouped by what became of them (#39281).
+    let kept = dialogs_clash::kept(app);
+    if kept {
+        dialogs_clash::compared_with(app, host, r);
+    }
+    if !nothing_checked && hits.is_empty() && unchecked.is_empty() && !pairs.iter().any(|p| p.changed()) {
         host.show([Field::hint("no_interference", solidcraft_ui_text::tr_label("no interference"))]);
     }
-    if hits.is_empty() && unchecked.is_empty() && near.is_empty() && intended.is_empty() && r["nearest"].as_object().is_none_or(|map| map.is_empty())
-    {
+    if unchecked.is_empty() && pairs.is_empty() && r["nearest"].as_object().is_none_or(|map| map.is_empty()) {
         return;
     }
-    let mut groups = Vec::new();
+    let mut groups = if kept { dialogs_clash::groups(app, pairs) } else { Vec::new() };
     for (key, heading, metric, field, power, severity) in [
         ("near", "Too close", "Distance", "distance_mm", 1, ResultSeverity::Warning),
         ("nearest", "Nearest", "Distance", "distance_mm", 1, ResultSeverity::Normal),
         ("overlaps", "Interferes", "Volume", "volume_mm3", 3, ResultSeverity::Error),
         ("unchecked", "dialog.could_not_be_checked", "", "", 0, ResultSeverity::Warning),
     ] {
-        let pairs: Vec<_> = if key == "nearest" {
+        if kept && key != "nearest" {
+            continue;
+        }
+        // Where the list's first pair is in `pairs`; the others only say something.
+        let first = match key {
+            "overlaps" => Some(0),
+            "near" => Some(hits.len()),
+            _ => None,
+        };
+        let listed: Vec<_> = if key == "nearest" {
             r[key]
                 .as_object()
                 .into_iter()
@@ -3239,9 +3220,14 @@ fn interference_rows(app: &SolveApp, host: &mut impl ToolBody, r: &Value) {
                 })
                 .collect()
         } else {
-            list(key).iter().map(|h| (format!("{} · {}", h["a"].as_str().unwrap_or(""), h["b"].as_str().unwrap_or("")), h)).collect()
+            // A body that can't be checked at all has no other beside it.
+            let label = |h: &Value| match (h["a"].as_str().unwrap_or(""), h["b"].as_str()) {
+                (a, Some(b)) => format!("{a} · {b}"),
+                (a, None) => a.to_owned(),
+            };
+            list(key).iter().map(|h| (label(h), h)).collect()
         };
-        if pairs.is_empty() {
+        if listed.is_empty() {
             continue;
         }
         let heading = if metric.is_empty() {
@@ -3249,44 +3235,51 @@ fn interference_rows(app: &SolveApp, host: &mut impl ToolBody, r: &Value) {
         } else {
             format!("{} · {}", solidcraft_ui_text::tr_label(heading), solidcraft_ui_text::tr_label(metric))
         };
-        let rows = pairs
+        let rows = listed
             .into_iter()
-            .map(|(label, hit)| {
+            .enumerate()
+            .map(|(i, (label, hit))| {
                 let value = if power == 0 {
                     tr!("dialog.could_not_be_checked").to_owned()
                 } else {
                     crate::prefs::show_mm(app, hit[field].as_f64().unwrap_or(0.0), power)
                 };
                 let help = hit["reason"].as_str().unwrap_or(&value).to_owned();
-                ResultRow { label, value, help }
+                ResultRow { label, value, help, pick: first.map(|first| first + i), ..Default::default() }
             })
             .collect();
-        groups.push(ResultGroup { key: key.to_owned(), label: heading, severity, rows });
+        groups.push(ResultGroup { key: key.to_owned(), label: heading, severity, rows, ..Default::default() });
     }
-    // Declared intended: listed with why, apart from the clashes (#32248).
-    if !intended.is_empty() {
+    // Declared intended, for the session: listed with why, apart from the clashes (#32248).
+    if !kept && !intended.is_empty() {
         let rows = intended
             .iter()
-            .map(|h| {
+            .enumerate()
+            .map(|(i, h)| {
                 let reason = h["reason"].as_str().unwrap_or_default().to_owned();
                 ResultRow {
                     label: format!("{} · {}", h["a"].as_str().unwrap_or(""), h["b"].as_str().unwrap_or("")),
                     value: reason.clone(),
                     help: reason,
+                    pick: Some(hits.len() + near.len() + i),
+                    ..Default::default()
                 }
             })
             .collect();
-        groups.push(ResultGroup {
-            key: "intended".to_owned(),
-            label: tr!("dialog.intended_heading").to_owned(),
-            severity: ResultSeverity::Normal,
-            rows,
-        });
+        groups.push(ResultGroup { key: "intended".to_owned(), label: tr!("dialog.intended_heading").to_owned(), rows, ..Default::default() });
     }
+    let mut picked = decide.picked(pairs);
+    let before = picked;
+    let columns = [tr!("ui.bodies"), solidcraft_ui_text::tr_label("Value")];
     host.show([Field::control(
         "interference_results",
-        Control::Results { id: "interference_results", columns: [tr!("ui.bodies"), solidcraft_ui_text::tr_label("Value")], groups },
+        Control::Results { id: "interference_results", columns, groups, picked: Some(&mut picked), reveal: Some(&mut decide.reveal) },
     )]);
+    if picked != before
+        && let Some(at) = picked
+    {
+        decide.pick(pairs, at);
+    }
 }
 
 // ---- commands ----
@@ -3732,9 +3725,9 @@ pub(crate) fn alignment_pick(s: &Session, sel: &Sel, center: bool) -> Result<Val
                     .ok_or_else(|| "alignment face has no exact persistent name".into())
             };
             let mut value = if matches!(sel, Sel::Edge { .. }) {
-                let record = b.body.try_record().map_err(|e| e.to_string())?;
-                let edge = record.edges.get(*index).ok_or("alignment edge no longer exists")?;
-                let faces: std::collections::BTreeSet<usize> = edge.uses.iter().map(|u| u.face as usize).collect();
+                use solidcraft_kernel::api::body_values::EdgeCurveKind;
+                let uses = b.body.topology().edge_uses(*index).ok_or("alignment edge no longer exists")?;
+                let faces: std::collections::BTreeSet<usize> = uses.map(|u| u.face as usize).collect();
                 let edge_name = || -> Result<String, String> {
                     let mut names = faces.iter().map(|i| face_name(*i)).collect::<Result<Vec<_>, _>>()?;
                     names.sort();
@@ -3743,8 +3736,8 @@ pub(crate) fn alignment_pick(s: &Session, sel: &Sel, center: bool) -> Result<Val
                     }
                     Ok(names.join("|"))
                 };
-                match &edge.curve {
-                    solidcraft_kernel::api::record::brep::Curve::Circle { .. } => {
+                match b.body.edge_curve_kind(*index) {
+                    EdgeCurveKind::Circle { .. } => {
                         let cylinders: Vec<_> = faces
                             .iter()
                             .copied()
@@ -3766,7 +3759,7 @@ pub(crate) fn alignment_pick(s: &Session, sel: &Sel, center: bool) -> Result<Val
                             _ => return Err("select a circular rim with one cylindrical wall and one end face".into()),
                         }
                     }
-                    solidcraft_kernel::api::record::brep::Curve::Line { .. } => json!({"reference":{"type":"edge","name":edge_name()?}}),
+                    EdgeCurveKind::Line => json!({"reference":{"type":"edge","name":edge_name()?}}),
                     _ => return Err("alignment edge must be an exact line or circle".into()),
                 }
             } else {
@@ -4168,12 +4161,16 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
     };
     let cmd = |id: &str, p: Value| vec![(id.to_string(), p)];
     Ok(match k {
-        Asm::FromBodies => {
+        Asm::FromBodies { history } => {
             let bodies = crate::dialogs::resolve_sel_body_names(&s.doc, &s.model.state(), sel_items(inputs, 0));
             if bodies.is_empty() {
                 return Err(tr!("ui.components_from_bodies_required").into());
             }
-            cmd("component.from_bodies", json!({ "bodies": bodies }))
+            let mut p = json!({ "bodies": bodies });
+            if *history {
+                p["history"] = json!(true);
+            }
+            cmd("component.from_bodies", p)
         }
         Asm::NewComponent { name, activate } => {
             let picked = sel_items(inputs, 0);
@@ -4240,6 +4237,9 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
                     }
                 }
                 let old = s.doc.assembly.joints.iter().find(|j| j.id == id).ok_or("joint no longer exists")?;
+                if jk == JointKind::Revolute && f.reverse != old.reverse {
+                    p["reverse"] = json!(f.reverse);
+                }
                 for (i, (key, origin)) in [("a_alignment", &old.a), ("b_alignment", &old.b)].into_iter().enumerate() {
                     if alignment[i].is_some()
                         || matches!(
@@ -4260,7 +4260,7 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
                     // Offset X and Y go along world axes; the joint keeps them along A's frame
                     // (#23822). Left as shown on a joint that turns no other way, they aren't sent,
                     // so the joint keeps its own offsets and their expressions exactly.
-                    let turns = ["a", "b", "angle", "a_alignment", "b_alignment"].iter().any(|k| p.get(k).is_some())
+                    let turns = ["a", "b", "angle", "a_alignment", "b_alignment", "reverse"].iter().any(|k| p.get(k).is_some())
                         || f.flip != old.flip
                         || f.joint_kind() != old.kind;
                     if turns || [&f.offset[0], &f.offset[1]] != [&shown[0], &shown[1]] {
@@ -4347,6 +4347,9 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
             // so it follows that face or edge.
             let mut p = json!({"type": kind, "a": a.param, "b": b.param, "flip": f.flip,
                 "offset_x": 0.0, "offset_y": 0.0, "offset": f.offset[2], "angle": f.angle, "limits": limits});
+            if jk == JointKind::Revolute && f.reverse {
+                p["reverse"] = json!(true);
+            }
             if !custom_name.is_empty() {
                 p["name"] = json!(custom_name);
             }
@@ -6289,6 +6292,31 @@ fn placement_joint_index(doc: &solidcraft_engine::doc::Document) -> JointIndex {
     }
     index.attach = attach.into_iter().map(|(o, list)| (o, list.into())).collect();
     index
+}
+
+/// The joint's angle a quarter turn further on. A plain angle stays one, under a full turn, with
+/// its digits; an expression keeps its text and gains the turn at its end (#44003).
+fn quarter_turn(angle: &str) -> String {
+    let angle = angle.trim();
+    if angle.is_empty() {
+        return "90 deg".into();
+    }
+    let plain = angle.trim_end_matches("deg").trim_end_matches('°').trim();
+    // `inf` and `nan` can name parameters, so they are expressions here.
+    if let Some(a) = plain.parse::<f64>().ok().filter(|a| a.is_finite()) {
+        return format!("{} deg", ((a + 90.0) % 360.0 * 1e9).round() / 1e9);
+    }
+    // Only a turn this button added is counted up: after an operator the `+` is a sign.
+    let added = |suffix: &str| angle.strip_suffix(suffix).filter(|head| !head.trim_end().ends_with(['+', '-', '*', '/', '^', '(', ',']));
+    if let Some(head) = added(" + 90 deg") {
+        format!("{head} + 180 deg")
+    } else if let Some(head) = added(" + 180 deg") {
+        format!("{head} + 270 deg")
+    } else if let Some(head) = added(" + 270 deg") {
+        head.to_string()
+    } else {
+        format!("{angle} + 90 deg")
+    }
 }
 
 #[cfg(test)]

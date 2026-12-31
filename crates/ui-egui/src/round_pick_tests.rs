@@ -262,7 +262,7 @@ fn point_inputs_take_a_circles_centre() {
     h.app.start("solid.hole");
     let d = h.app.dialog.clone().unwrap();
     let hits = [hit(&rim), hit(&cap)];
-    let snap = d.face_snap(&h.app.session, &hits);
+    let snap = d.face_snap(&h.app.session, &hits, true);
     let Some(Sel::Face { point, .. }) = d.candidate_on(&h.app.session, &hit(&rim), snap.as_ref()) else { panic!("no place") };
     assert!(point.dist(Vec3::new(40.0, 0.0, 10.0)) < 1e-6, "{point:?}");
 }
@@ -453,6 +453,49 @@ fn a_point_field_leaves_a_sketch_point_on_another_copy() {
         assert!(!d.inputs.iter().any(|i| i.items.contains(&placed)), "{cmd}: {:?}", d.inputs);
         h.app.session.selection.clear();
     }
+}
+
+/// A Pivot picked in the middle of an edge is still sent as that middle after the pointer has woken
+/// more points than the dialog remembers. As a bare vertex it would be the nearest corner.
+#[test]
+fn a_picked_middle_outlasts_the_points_woken_after_it() {
+    use solidcraft_engine::snap::{SnapKind, SnapPoint, snap_points};
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Box"})).unwrap();
+    h.frames(2);
+    let edge = |h: &Harness, at: Vec3| crate::dialogs::edge_sel(&h.app.session, at).unwrap();
+    let pivot = point_field(&mut h, "construct.plane.at_angle", "Pivot");
+    let front = edge(&h, Vec3::new(10.0, 0.0, 20.0));
+    let woken = snap_points(&h.app.session, &front);
+    let middle = woken.iter().find(|p| p.kind == SnapKind::Middle).unwrap().at;
+    assert!(middle.dist(Vec3::new(20.0, 0.0, 20.0)) < 1e-9, "{middle:?}");
+    h.app.viewport.snapped = woken.into_iter().map(|p| (front.clone(), p)).collect();
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![Sel::Plane { name: "XY".into(), feature: None }];
+    d.inputs[1].items = vec![Sel::Axis { name: "Y".into(), feature: None }];
+    d.inputs[pivot].items = vec![Sel::Vertex { body: "Box".into(), point: middle }];
+    let sent = |h: &Harness| crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1["pivot"].clone();
+    let picked = sent(&h);
+    assert_eq!((&picked["type"], &picked["kind"]), (&json!("snap"), &json!("middle")), "{picked}");
+    // Many other points woken since, then one more edge under the pointer.
+    let others =
+        (0..300).map(|i| (front.clone(), SnapPoint { at: Vec3::new(1000.0 + f64::from(i), 0.0, 0.0), kind: SnapKind::End, body: "Box".into() }));
+    h.app.viewport.snapped.extend(others);
+    let hover = |h: &mut Harness, at: Vec3| {
+        let Sel::Edge { body, index, point } = edge(h, at) else { panic!("an edge") };
+        h.app.viewport.hover = Some(Hit::Edge { body, index, mid: point, point });
+        crate::snap_wake::update(&mut h.app, &[], false, None);
+    };
+    hover(&mut h, Vec3::new(10.0, 30.0, 0.0));
+    assert_eq!(h.app.viewport.snapped.len(), 257, "the pick and 256 others: the oldest are forgotten");
+    assert_eq!(sent(&h), picked);
+    // A field holding more picks than that still remembers the middle woken next.
+    let picks = h.app.viewport.snapped.iter().map(|(_, p)| Sel::Vertex { body: "Box".into(), point: p.at }).collect();
+    h.app.dialog.as_mut().unwrap().inputs[pivot].items = picks;
+    hover(&mut h, Vec3::new(10.0, 30.0, 20.0));
+    let next = h.app.viewport.woken.points.iter().find(|p| p.kind == SnapKind::Middle).unwrap().at;
+    assert!(next.dist(Vec3::new(20.0, 30.0, 20.0)) < 1e-9, "{next:?}");
+    assert!(crate::snap_wake::snapped(&h.app, next).is_some() && crate::snap_wake::snapped(&h.app, middle).is_some());
 }
 
 /// #39319: a Pivot picked in the middle of an edge stays the middle. The plane follows it, an
