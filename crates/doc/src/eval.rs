@@ -10198,7 +10198,10 @@ impl Feature {
                     .iter()
                     .filter(|mesh| !mesh.positions.is_empty())
                     .map(|mesh| {
-                        mesh_naming_box(mesh.positions.as_chunks::<3>().0.iter().map(|p| Vec3::new(p[0], p[1], p[2])).collect())
+                        // A placed copy stands where its placement puts the points it shares.
+                        let place = mesh.placement.unwrap_or(crate::IDENTITY);
+                        let points = mesh.positions.as_chunks::<3>().0.iter();
+                        mesh_naming_box(points.map(|p| crate::apply_point(&place, Vec3::new(p[0], p[1], p[2]))).collect())
                     })
                     .collect();
                 bodies(with_bodies_meeting(st, Vec::new(), &boxes))

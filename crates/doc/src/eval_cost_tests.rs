@@ -16794,6 +16794,42 @@ fn a_mesh_is_converted_and_reduced_again_only_when_it_changes() {
     }
 }
 
+/// A mesh placed twice from one set of triangles (#24539) reads the bodies beside each copy where
+/// that copy stands, not only those where the triangles are: its faces may take names from them.
+#[test]
+fn a_placed_copy_of_a_mesh_reads_the_bodies_where_it_stands() {
+    let body = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 5.0, 10.0).unwrap();
+    let mesh = body.mesh(&solidcraft_kernel::MeshTolerance::chord(0.05)).unwrap();
+    let here = crate::MeshData {
+        name: "Here".into(),
+        positions: mesh.positions.iter().flat_map(|p| [p.x, p.y, p.z]).collect(),
+        triangles: mesh.triangles.iter().flatten().copied().collect(),
+        color: None,
+        corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
+        placement: None,
+    };
+    let mut place = crate::IDENTITY;
+    place[3][0] = 200.0;
+    let there = crate::MeshData { name: "There".into(), placement: Some(place), ..here.clone() };
+    let mut doc = Document::new("a mesh placed twice");
+    // Beside neither, 30 mm short of the second copy.
+    block(&mut doc, "Edited", Vec3::new(155.0, 0.0, 0.0), [10.0, 10.0, 10.0]);
+    let edited = doc.features.last().unwrap().id;
+    add_named(&mut doc, FeatureKind::MeshImport { file: "scan.stl".into(), meshes: vec![here, there] });
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert_as_fresh(&model, &doc, "two copies");
+    let mut longer = |length: &str, rebuilt: usize, what: &str| {
+        edit_and_undo(&mut model, &doc, what, rebuilt, |doc| {
+            let FeatureKind::Box { length: l, .. } = &mut doc.feature_mut(edited).unwrap().kind else { panic!("box") };
+            *l = length.into();
+        });
+    };
+    longer("14", 1, "a body beside neither");
+    longer("42", 2, "a body in the second copy");
+}
+
 /// A body moved to another component without turning it stays there when a design is opened and
 /// then edited. The saved model's transfer looked like it had changed nothing (the same solid
 /// under the same key), so the first edit after opening put the body back into the component it
