@@ -1090,8 +1090,10 @@ fn treads_moved_by_the_height_of_their_step_keep_what_is_across_the_riser() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
-/// One of two treads moved level with the other and past it, and a tread moved together with the
-/// floor of a notch across its riser, until the floor is where the tread was.
+/// One of two treads moved level with the other, and a tread moved together with the floor of a
+/// notch across its riser, until the floor is where the tread was. A tread moved past the other one
+/// turns the riser between them round: this call may refuse that, as `SolidCraft` then makes it from
+/// the space the tread sweeps (`swept_face::past_a_neighbour`), but gives no other part.
 #[test]
 fn a_tread_moved_level_with_the_other_or_with_a_notchs_floor_is_the_part_made_there() {
     type Tool = fn(f64) -> (BooleanOp, Body);
@@ -1102,8 +1104,13 @@ fn a_tread_moved_level_with_the_other_or_with_a_notchs_floor_is_the_part_made_th
     };
     let [slot, _, round, _] = across_a_riser([20.0, 20.0, 5.0]);
     for (what, tool) in [slot, round] {
-        for d in [4.9, 5.0, 6.0] {
+        for d in [4.9, 5.0] {
             assert_eq!(steps.moved(&tool, &[0], d), Ok(true), "{what} by {d}");
+        }
+        for d in [6.0, 8.0] {
+            if let Err(e) = steps.moved(&tool, &[0], d) {
+                panic!("{what} by {d}: {e}");
+            }
         }
     }
     let tools: [(&str, Tool); 2] = [

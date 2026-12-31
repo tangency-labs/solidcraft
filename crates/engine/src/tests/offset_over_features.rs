@@ -913,26 +913,84 @@ fn a_top_moved_down_past_a_hole_beside_a_slope_leaves_no_fin() {
     assert_eq!(faces, 8, "the fin's two walls are gone");
 }
 
-/// #43401: two treads moved up or down together by the height of their step, with a square slot
-/// across the riser. The corners of one tread land where the other's were: the part is right and the
-/// move is not refused.
-///
-/// By hand: 50 wide, 20 of it on each tread, less the slot, 10 by 6 on each tread.
-#[test]
-fn two_treads_moved_by_the_height_of_their_step_keep_the_slot_across_the_riser() {
-    for d in [5.0, -5.0] {
-        let mut s = Session::default();
-        run(&mut s, "sketch.create", json!({"name": "A", "plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}}));
-        let outline = json!([[0, 0], [40, 0], [40, 15], [20, 15], [20, 10], [0, 10]]);
-        run(&mut s, "sketch.line", json!({"points": outline, "closed": true, "infer": false}));
-        run(&mut s, "sketch.finish", json!({}));
-        run(&mut s, "solid.extrude", json!({"sketch": "A", "distance": 50, "operation": "new", "body_name": "P"}));
-        run(&mut s, "solid.box", json!({"corner": [15, 14, -1], "length": 10, "width": 12, "height": 80, "operation": "cut", "targets": ["P"]}));
-        run(&mut s, "solid.offset_face", json!({"faces": [[0.4, 10, 10], [0.4, 30, 15]], "distance": d}));
-        let want = (50.0 * 20.0 - 10.0 * 6.0) * ((10.0 + d) + (15.0 + d));
-        let got = volume_of(&mut s, "P");
-        assert!((got - want).abs() < 1e-3, "{got} for {want}");
+/// Two treads along y, 20 each and 50 wide, at the heights `low` and `high`, with `tool`, a command and
+/// its parameters, cut across the riser between them.
+fn two_treads(low: f64, high: f64, (tool, params): &(&str, Value)) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"name": "A", "plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}}));
+    let outline = if (high - low).abs() < 1e-9 {
+        json!([[0, 0], [40, 0], [40, high], [0, high]])
+    } else {
+        json!([[0, 0], [40, 0], [40, high], [20, high], [20, low], [0, low]])
+    };
+    run(&mut s, "sketch.line", json!({"points": outline, "closed": true, "infer": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "A", "distance": 50, "operation": "new", "body_name": "P"}));
+    run(&mut s, tool, params.clone());
+    s
+}
+
+/// A 10 x 12 mm slot and a round hole of radius 5 across the riser, down to z = `floor`.
+fn slot_and_round_hole(floor: f64) -> [(&'static str, Value); 2] {
+    [
+        ("solid.box", json!({"corner": [15, 14, floor], "length": 10, "width": 12, "height": 80, "operation": "cut", "targets": ["P"]})),
+        ("solid.cylinder", json!({"base": [20, 20, floor], "radius": 5, "height": 80, "axis": [0, 0, 1], "operation": "cut", "targets": ["P"]})),
+    ]
+}
+
+/// `got` has the volume and the number of faces of `want`.
+#[track_caller]
+fn assert_same_part(got: &mut Session, want: &mut Session, when: &str) {
+    let [got, want] = [got, want].map(|s| {
         let faces = s.world_state().unwrap().body("P").unwrap().body.face_count();
-        assert_eq!(faces, 13);
+        (volume_of(s, "P"), faces)
+    });
+    assert!((got.0 - want.0).abs() < 1e-3 && got.1 == want.1, "{when}: {got:?} for {want:?}");
+}
+
+/// #43401: two treads moved up or down together by the height of their step, with a slot or a hole
+/// across the riser. The corners of one tread land where the other's were: that is the part made at
+/// the new heights, and the move is not refused.
+///
+/// The slot by hand: 50 wide, 20 of it on each tread, less 10 by 6 on each tread.
+#[test]
+fn two_treads_moved_by_the_height_of_their_step_keep_what_is_across_the_riser() {
+    for tool in slot_and_round_hole(-1.0) {
+        for d in [5.0, -5.0] {
+            let mut s = two_treads(10.0, 15.0, &tool);
+            run(&mut s, "solid.offset_face", json!({"faces": [[0.4, 10, 10], [0.4, 30, 15]], "distance": d}));
+            assert_same_part(&mut s, &mut two_treads(10.0 + d, 15.0 + d, &tool), &format!("{} by {d}", tool.0));
+            if tool.0 == "solid.box" {
+                let want = (50.0 * 20.0 - 10.0 * 6.0) * (25.0 + 2.0 * d);
+                let got = volume_of(&mut s, "P");
+                assert!((got - want).abs() < 1e-3, "{got} for {want}");
+            }
+        }
+    }
+}
+
+/// The lower tread alone moved up to just below the upper one, level with it and past it, where the
+/// riser between them turns round.
+#[test]
+fn the_lower_tread_moved_past_the_upper_one_keeps_what_is_across_the_riser() {
+    for tool in slot_and_round_hole(-1.0) {
+        for d in [4.9, 5.0, 6.0, 8.0] {
+            let mut s = two_treads(10.0, 15.0, &tool);
+            run(&mut s, "solid.offset_face", json!({"faces": [[0.4, 10, 10]], "distance": d}));
+            assert_same_part(&mut s, &mut two_treads(10.0 + d, 15.0, &tool), &format!("{} by {d}", tool.0));
+        }
+    }
+}
+
+/// The upper tread moved together with the floor of a notch or a blind hole across the riser, 3 below
+/// it: moved by 3, the floor's corners are where the tread's were.
+#[test]
+fn a_tread_moved_with_the_floor_across_its_riser_takes_the_floor_along() {
+    for d in [3.0, 2.9, -1.5] {
+        for (tool, want) in slot_and_round_hole(12.0).into_iter().zip(slot_and_round_hole(12.0 + d)) {
+            let mut s = two_treads(10.0, 15.0, &tool);
+            run(&mut s, "solid.offset_face", json!({"faces": [[0.4, 30, 15], [20, 21, 12]], "distance": d}));
+            assert_same_part(&mut s, &mut two_treads(10.0, 15.0 + d, &want), &format!("{} by {d}", tool.0));
+        }
     }
 }
