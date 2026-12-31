@@ -372,7 +372,10 @@ fn cut_back(pieces: &mut [(Brep, Vec<FaceProv>)], strips: &[Strip], joints: &[Jo
             if k == other {
                 return Err(cant_cut(at));
             }
-            *own = crate::surface_trim::trim_sheet_keep(own, sheet, TrimKeep::Regions(&[keep])).map_err(|_| cant_cut(at))?;
+            *own = crate::surface_trim::trim_sheet_keep(own, sheet, TrimKeep::Regions(&[keep])).map_err(|e| match e {
+                KernelError::Stopped(_) => e,
+                _ => cant_cut(at),
+            })?;
         }
     }
     // Each strip is still one face, without its own corner past every cut and with those it keeps;
