@@ -1317,6 +1317,33 @@ fn sync_doc_inner(
     Ok(SyncedDoc { synced: Synced { changed, components: components.len(), joints: carried_joints }, gone_joints, needs_refresh: changed })
 }
 
+/// Put each folder of `moves` into the folder named with it (`None`: the top level), and return
+/// whether one that was there before the move ended up elsewhere. All leave their old places
+/// first, so a folder on its way elsewhere neither counts against the nesting limit nor stands
+/// in the way. One that still cannot go in, for what was made or moved here, goes back where it
+/// was, or stays at the top level if that place no longer takes it either.
+fn move_folders(d: &mut Document, live: &HashMap<ObjectId, usize>, moves: &[(ObjectId, Option<ObjectId>)]) -> bool {
+    fn put(d: &mut Document, live: &HashMap<ObjectId, usize>, group: ObjectId, parent: Option<ObjectId>) -> bool {
+        let fits = parent.is_none_or(|p| !d.group_within(p, group) && d.group_level(p) + d.group_height(group) <= MAX_GROUP_NESTING);
+        if fits && let Some(g) = live.get(&group).and_then(|at| d.browser_groups.get_mut(*at)) {
+            g.parent = parent;
+        }
+        fits
+    }
+    let from: Vec<Option<ObjectId>> =
+        moves.iter().map(|(group, _)| live.get(group).and_then(|at| d.browser_groups.get_mut(*at)).and_then(|g| g.parent.take())).collect();
+    let mut refused = Vec::new();
+    for (&(group, parent), &old) in moves.iter().zip(&from) {
+        if !put(d, live, group, parent) {
+            refused.push((group, old));
+        }
+    }
+    for (group, old) in refused {
+        put(d, live, group, old);
+    }
+    moves.iter().zip(&from).any(|((group, _), old)| d.browser_group(*group).is_some_and(|g| g.parent != *old))
+}
+
 /// Make the folders of placements below linked component `top` follow those of its linked
 /// design (#43918), and return the new record and whether a folder changed. `components` and
 /// `occurrences` map the design's ids to the ones here; `kept` is the record from the last read.
@@ -1348,12 +1375,13 @@ fn sync_folders(
     let mut claimed: HashSet<ObjectId> = record.iter().map(|f| f.group).collect();
     let mut next: Vec<LinkFolder> = Vec::with_capacity(source.len());
     let mut group_of: BTreeMap<ObjectId, ObjectId> = BTreeMap::new();
+    // The folders to put elsewhere, parents before what they hold, and where each is to go.
+    let mut moves: Vec<(ObjectId, Option<ObjectId>)> = Vec::new();
     let mut changed = false;
     for folder in source {
         let component = if folder.component == 0 { Some(top) } else { components.get(&folder.component).copied() };
         let Some(component) = component else { continue };
-        // Folders nested deeper here than in the linked design may leave no room below them.
-        let parent = folder.parent.and_then(|p| group_of.get(&p).copied()).filter(|g| live.contains_key(g) && d.group_level(*g) < MAX_GROUP_NESTING);
+        let parent = folder.parent.and_then(|p| group_of.get(&p).copied()).filter(|g| live.contains_key(g));
         // A record whose group is in another component stands for another folder: after Relink
         // Source, the new design may use the same id for one of its own.
         let known =
@@ -1361,17 +1389,13 @@ fn sync_folders(
         let group = match known {
             Some(before) => {
                 let group = before.group;
-                let renamed = before.name != folder.name;
-                let moved = before.parent != folder.parent
-                    && parent.is_none_or(|p| !d.group_within(p, group) && d.group_level(p) + d.group_height(group) <= MAX_GROUP_NESTING);
                 if let Some(g) = live.get(&group).and_then(|at| d.browser_groups.get_mut(*at)) {
-                    if renamed && g.name != folder.name {
+                    if before.name != folder.name && g.name != folder.name {
                         g.name.clone_from(&folder.name);
                         changed = true;
                     }
-                    if moved && g.parent != parent {
-                        g.parent = parent;
-                        changed = true;
+                    if before.parent != folder.parent {
+                        moves.push((group, parent));
                     }
                 }
                 group
@@ -1381,9 +1405,14 @@ fn sync_folders(
                 let same = d
                     .browser_groups
                     .iter()
-                    .find(|g| live.contains_key(&g.id) && g.component == component && g.parent == parent && g.name == folder.name)
-                    .map(|g| g.id)
-                    .filter(|id| !claimed.contains(id));
+                    .find(|g| {
+                        live.contains_key(&g.id)
+                            && !claimed.contains(&g.id)
+                            && g.component == component
+                            && g.parent == parent
+                            && g.name == folder.name
+                    })
+                    .map(|g| g.id);
                 match same {
                     Some(id) => {
                         claimed.insert(id);
@@ -1398,9 +1427,12 @@ fn sync_folders(
                             name: folder.name.clone(),
                             component,
                             folder: "components".into(),
-                            parent,
+                            parent: None,
                             items: Vec::new(),
                         });
+                        if parent.is_some() {
+                            moves.push((id, parent));
+                        }
                         changed = true;
                         id
                     }
@@ -1410,6 +1442,7 @@ fn sync_folders(
         group_of.insert(folder.id, group);
         next.push(LinkFolder { source: folder.id, group, name: folder.name.clone(), parent: folder.parent, items: folder.items.clone() });
     }
+    changed |= move_folders(d, &live, &moves);
 
     // The placements the design has put into, taken out of or moved between folders.
     let held_in = |folders: &[LinkFolder]| -> BTreeMap<u64, (ObjectId, ObjectId)> {

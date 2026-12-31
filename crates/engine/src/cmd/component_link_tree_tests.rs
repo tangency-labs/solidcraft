@@ -3076,6 +3076,40 @@ fn a_linked_assembly_keeps_its_component_folders() {
     run(&mut older, "component.update_links", json!({}));
     assert_eq!(listed(&older, top), [("Late".to_string(), 0), ("Pair".to_string(), 4)], "{:?}", folders(&older, top));
 
+    // A reorganisation that fits only once every folder moving has left its old place: A holds
+    // seven levels, which the source takes to D before it puts A into B.
+    let stack_path = dir.join("stack.sc");
+    let mut stack = Session::default();
+    stack.doc_mut().name = "stack".into();
+    part(&mut stack, "V", 0.0);
+    let holder = group(&mut stack, 0, "A", None, &[]);
+    let into_a = group(&mut stack, 0, "B", None, &[]);
+    let into_c = group(&mut stack, 0, "D", None, &[]);
+    let mut held = vec![group(&mut stack, 0, "L2", Some(holder), &[])];
+    for level in 3..=8 {
+        let parent = held.last().copied();
+        held.push(group(&mut stack, 0, &format!("L{level}"), parent, &[]));
+    }
+    group(&mut stack, 0, "Twin", None, &[]);
+    group(&mut stack, 0, "Twin", None, &[]);
+    run(&mut stack, "file.save_as", json!({"path": stack_path}));
+    let mut linked = Session::default();
+    let top = run(&mut linked, "component.insert_design", json!({"path": stack_path, "structure": true}))["component"].as_u64().unwrap();
+    run(&mut stack, "browser.move", json!({"folder": "components", "items": [held[0]], "group": into_c}));
+    run(&mut stack, "browser.move", json!({"folder": "components", "items": [holder], "group": into_a}));
+    run(&mut stack, "file.save_as", json!({"path": stack_path}));
+    run(&mut linked, "component.update_links", json!({}));
+    let parent_of = |s: &Session, name: &str| folders(s, top).into_iter().find(|f| f.0 == name).unwrap().1;
+    assert_eq!([parent_of(&linked, "A"), parent_of(&linked, "L2"), parent_of(&linked, "L3")], ["B", "D", "L2"]);
+
+    // Two folders of one name each take one of two made here.
+    linked.doc_mut().browser_groups.clear();
+    linked.doc_mut().links.get_mut(&top).unwrap().tree.as_mut().unwrap().folders = None;
+    let by_hand = [group(&mut linked, top, "Twin", None, &[]), group(&mut linked, top, "Twin", None, &[])];
+    run(&mut linked, "component.update_links", json!({}));
+    let twins: Vec<u64> = linked.doc.browser_groups.iter().filter(|g| g.name == "Twin").map(|g| g.id.number().unwrap()).collect();
+    assert_eq!(twins, by_hand);
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 
