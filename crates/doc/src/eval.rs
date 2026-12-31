@@ -3579,7 +3579,7 @@ pub(crate) fn wire_path(w: &solidcraft_sketch::Wire) -> Result<Option<Vec<kernel
 /// The 3D curves `ids` of `ss` (every one when empty), each as its exact segments end to end for
 /// Split Face ([`wire_path`]). A point, and a curve known only as points (projected onto a face,
 /// an iso curve), is refused: its sweep would not be the curve's.
-pub(crate) fn split_wires(ss: &SolvedSketch, ids: &[String]) -> Result<Vec<Vec<kernel::PathSeg>>> {
+fn split_wires(ss: &SolvedSketch, ids: &[String]) -> Result<Vec<Vec<kernel::PathSeg>>> {
     let picked: Vec<&solidcraft_sketch::Wire> = if ids.is_empty() {
         ss.sketch.wires.iter().collect()
     } else {

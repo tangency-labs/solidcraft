@@ -1,5 +1,5 @@
 //! The curves on a body's faces along which they have one draft angle to a pull: the border Draft
-//! Analysis colours, as curves to split or trim with. The kernel finds and makes them
+//! Analysis colours, as curves to split a face along. The kernel finds and makes them
 //! ([`solidcore::query::isocline`]); ops chooses each face's side that looks out and gives the
 //! curves as the record's.
 

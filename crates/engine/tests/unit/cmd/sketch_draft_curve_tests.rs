@@ -408,58 +408,6 @@ fn split_face_takes_the_curve() {
     assert!((whole - 4.0 * PI * 100.0).abs() < 1e-3, "{whole}");
 }
 
-/// A tube lying along X as a surface body, and the two lines it has at 30 degrees in `Lines`.
-fn tube(s: &mut Session) -> Value {
-    run(s, "sketch.create", json!({"plane": "YZ", "name": "Ring"}));
-    run(s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
-    run(s, "sketch.finish", json!({}));
-    run(s, "surface.extrude", json!({"sketch": "Ring", "distance": 40, "body_name": "Tube"}));
-    sketch(s, "Lines");
-    let r = run(s, "sketch.draft_curve", json!({"faces": [[20, 0, 10]], "body": "Tube", "angle": 30}));
-    assert_eq!(r["wires"].as_array().unwrap().len(), 2, "{r}");
-    r
-}
-
-/// Trim takes the curves, picked or as all there is in the sketch: what is left over the two lines
-/// at 30 degrees is the 120 degrees between them, 40 long.
-#[test]
-fn trim_takes_the_curves() {
-    let mut s = crate::session();
-    let r = tube(&mut s);
-    run(&mut s, "sketch.finish", json!({}));
-    let saved = s.doc.to_json();
-    let height = points_of(&s, "Lines", 2)[0][0].z;
-    let want = 10.0 * TAU / 3.0 * 40.0;
-    for curves in [json!({"sketch": "Lines", "curves": r["wires"]}), json!({"sketch": "Lines"})] {
-        let mut s = Session::new(Document::from_json(&saved).unwrap());
-        run(&mut s, "surface.trim", json!({"body": "Tube", "curves": curves, "keep": [20, 0, 10.0 * height.signum()]}));
-        let area = |s: &Session| solidcraft_kernel::measure(&s.model.state().body("Tube").unwrap().body).unwrap().area;
-        assert!((area(&s) - want).abs() < 1e-3, "{}", area(&s));
-        let opened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
-        assert!((area(&opened) - want).abs() < 1e-3, "opened: {}", area(&opened));
-    }
-}
-
-/// Planar and 3D curves do not cut together, and 3D ones are not dropped along the face's normal.
-#[test]
-fn trim_says_which_3d_curves_it_does_not_take() {
-    let mut s = crate::session();
-    let r = tube(&mut s);
-    let line = run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0]]}))["curves"][0].clone();
-    run(&mut s, "sketch.finish", json!({}));
-    let wire = r["wires"][0].clone();
-    let saved = s.doc.to_json();
-    let mut refused = |curves: Value| {
-        let e = s.execute("surface.trim", &json!({"body": "Tube", "curves": curves, "keep": [20, 0, 10]})).unwrap_err().to_string();
-        assert_eq!(s.doc.to_json(), saved, "{e}");
-        e
-    };
-    let e = refused(json!({"sketch": "Lines", "curves": [wire, line]}));
-    assert!(e.contains("not both at once"), "{e}");
-    let e = refused(json!({"sketch": "Lines", "curves": [wire], "direction": "face_normal"}));
-    assert!(e.contains("swept along one direction"), "{e}");
-}
-
 #[test]
 fn hostile_parameters_are_refused() {
     let mut s = crate::session();

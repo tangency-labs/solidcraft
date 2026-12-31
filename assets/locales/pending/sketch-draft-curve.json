@@ -1,7 +1,7 @@
 {
   "en": {
     "cmd.sketch.draft_curve": "Draft Angle Curve",
-    "help.sketch.draft_curve": "Draws the curves along which picked faces have a draft angle to a pull direction, linked to the body. At 0° they are its parting lines. Split Face and Trim take them like other 3D curves.",
+    "help.sketch.draft_curve": "Draws the curves along which picked faces have a draft angle to a pull direction, linked to the body. At 0° they are its parting lines. Split Face takes them like other 3D curves.",
     "ui.draft_curve_done": "Draft angle curves: {count}",
     "ui.draft_curve_everywhere": "Has this angle everywhere: {faces}",
     "ui.draft_curve_faces_tip": "The faces of one body to find the curves on.",
@@ -19,7 +19,7 @@
   },
   "de": {
     "cmd.sketch.draft_curve": "Formschrägenkurve",
-    "help.sketch.draft_curve": "Zeichnet die Kurven, auf denen gewählte Flächen eine Formschräge zu einer Entformungsrichtung haben, mit dem Körper verknüpft. Bei 0° sind es seine Trennlinien. Fläche teilen und Trimmen nehmen sie wie andere 3D-Kurven.",
+    "help.sketch.draft_curve": "Zeichnet die Kurven, auf denen gewählte Flächen eine Formschräge zu einer Entformungsrichtung haben, mit dem Körper verknüpft. Bei 0° sind es seine Trennlinien. Fläche teilen nimmt sie wie andere 3D-Kurven.",
     "ui.draft_curve_done": "Formschrägenkurven: {count}",
     "ui.draft_curve_everywhere": "{faces}: überall dieser Winkel",
     "ui.draft_curve_faces_tip": "Die Flächen eines Körpers, auf denen die Kurven gesucht werden.",
@@ -37,7 +37,7 @@
   },
   "ar": {
     "cmd.sketch.draft_curve": "منحنى ميل السحب",
-    "help.sketch.draft_curve": "يرسم المنحنيات التي يكون للأوجه المختارة عليها ميل سحب بالنسبة إلى اتجاه السحب، مرتبطة بالجسم. عند 0° تكون خطوط الفصل. يقبلها تقسيم وجه والقص مثل المنحنيات ثلاثية الأبعاد الأخرى.",
+    "help.sketch.draft_curve": "يرسم المنحنيات التي يكون للأوجه المختارة عليها ميل سحب بالنسبة إلى اتجاه السحب، مرتبطة بالجسم. عند 0° تكون خطوط الفصل. يقبلها تقسيم وجه مثل المنحنيات ثلاثية الأبعاد الأخرى.",
     "ui.draft_curve_done": "منحنيات ميل السحب: {count}",
     "ui.draft_curve_everywhere": "{faces}: هذه الزاوية في كل مكان",
     "ui.draft_curve_faces_tip": "أوجه جسم واحد للبحث عن المنحنيات عليها.",
@@ -55,7 +55,7 @@
   },
   "he": {
     "cmd.sketch.draft_curve": "עקומת שיפוע יציקה",
-    "help.sketch.draft_curve": "מציירת את העקומות שלאורכן לפאות הנבחרות יש שיפוע יציקה ביחס לכיוון המשיכה, מקושרות לגוף. ב-0° אלה קווי ההפרדה שלו. פיצול פאה וגיזום מקבלים אותן כמו עקומות תלת-ממד אחרות.",
+    "help.sketch.draft_curve": "מציירת את העקומות שלאורכן לפאות הנבחרות יש שיפוע יציקה ביחס לכיוון המשיכה, מקושרות לגוף. ב-0° אלה קווי ההפרדה שלו. פיצול פאה מקבל אותן כמו עקומות תלת-ממד אחרות.",
     "ui.draft_curve_done": "עקומות שיפוע יציקה: {count}",
     "ui.draft_curve_everywhere": "{faces}: הזווית הזאת בכל מקום",
     "ui.draft_curve_faces_tip": "הפאות של גוף אחד שעליהן יימצאו העקומות.",
@@ -73,7 +73,7 @@
   },
   "ja": {
     "cmd.sketch.draft_curve": "勾配曲線",
-    "help.sketch.draft_curve": "選択した面が抜き方向に対して指定の勾配になる線を、ボディにリンクした3D曲線として描きます。0°ではパーティングラインになります。面を分割とトリムで他の3D曲線と同じように使えます。",
+    "help.sketch.draft_curve": "選択した面が抜き方向に対して指定の勾配になる線を、ボディにリンクした3D曲線として描きます。0°ではパーティングラインになります。面を分割で他の3D曲線と同じように使えます。",
     "ui.draft_curve_done": "勾配曲線: {count}",
     "ui.draft_curve_everywhere": "{faces}: 全体がこの角度です",
     "ui.draft_curve_faces_tip": "曲線を求める、1つのボディの面。",
@@ -91,7 +91,7 @@
   },
   "vi": {
     "cmd.sketch.draft_curve": "Đường cong góc thoát khuôn",
-    "help.sketch.draft_curve": "Vẽ các đường cong mà dọc theo đó những mặt đã chọn có một góc thoát khuôn so với hướng kéo, liên kết với khối. Ở 0° đó là các đường phân khuôn. Chia tách bề mặt và Cắt tỉa nhận chúng như các đường cong 3D khác.",
+    "help.sketch.draft_curve": "Vẽ các đường cong mà dọc theo đó những mặt đã chọn có một góc thoát khuôn so với hướng kéo, liên kết với khối. Ở 0° đó là các đường phân khuôn. Chia tách bề mặt nhận chúng như các đường cong 3D khác.",
     "ui.draft_curve_done": "Đường cong góc thoát khuôn: {count}",
     "ui.draft_curve_everywhere": "{faces}: có góc này ở mọi nơi",
     "ui.draft_curve_faces_tip": "Các mặt của một khối để tìm đường cong.",
@@ -109,7 +109,7 @@
   },
   "zh": {
     "cmd.sketch.draft_curve": "拔模角曲线",
-    "help.sketch.draft_curve": "绘制所选面相对于拔模方向具有指定拔模角的曲线，并与实体关联。0° 时即为分型线。拆分面和修剪可像其他三维曲线一样使用它们。",
+    "help.sketch.draft_curve": "绘制所选面相对于拔模方向具有指定拔模角的曲线，并与实体关联。0° 时即为分型线。拆分面可像其他三维曲线一样使用它们。",
     "ui.draft_curve_done": "拔模角曲线：{count}",
     "ui.draft_curve_everywhere": "{faces}：处处为此角度",
     "ui.draft_curve_faces_tip": "要在其上求曲线的同一实体的面。",
@@ -127,7 +127,7 @@
   },
   "ko": {
     "cmd.sketch.draft_curve": "블록각 곡선",
-    "help.sketch.draft_curve": "선택한 면이 빼기 방향에 대해 지정한 블록각를 갖는 곡선을 본체에 연결된 3D 곡선으로 그립니다. 0°에서는 파팅 라인이 됩니다. 면 분할과 트림에서 다른 3D 곡선처럼 사용할 수 있습니다.",
+    "help.sketch.draft_curve": "선택한 면이 빼기 방향에 대해 지정한 블록각을 갖는 곡선을 본체에 연결된 3D 곡선으로 그립니다. 0°에서는 파팅 라인이 됩니다. 면 분할에서 다른 3D 곡선처럼 사용할 수 있습니다.",
     "ui.draft_curve_done": "블록각 곡선: {count}",
     "ui.draft_curve_everywhere": "{faces}: 전체가 이 각도입니다",
     "ui.draft_curve_faces_tip": "곡선을 구할 한 본체의 면입니다.",

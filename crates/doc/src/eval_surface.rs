@@ -767,31 +767,26 @@ pub(super) fn eval(
                 }
                 (None, None, Some(c)) => {
                     let ss = super::require_sketch(doc, st, c.sketch.0, "sketch")?;
-                    if let Some(wires) = trim_wires(ss, c)? {
-                        let shown = crate::eval::path_in_frame(doc, ss, f.component)?;
-                        trimmed_by_wires(sheet, crate::eval::split_wires(&shown, &wires)?, c.direction.map(|d| d.0), keeps)?
+                    let ss = sketch_in_feature_frame(doc, ss, f.component)?;
+                    let ids: Vec<String> = if c.curves.is_empty() {
+                        ss.sketch.curves.iter().filter(|k| !k.construction).map(|k| k.id.clone()).collect()
                     } else {
-                        let ss = sketch_in_feature_frame(doc, ss, f.component)?;
-                        let ids: Vec<String> = if c.curves.is_empty() {
-                            ss.sketch.curves.iter().filter(|k| !k.construction).map(|k| k.id.clone()).collect()
-                        } else {
-                            c.curves.clone()
-                        };
-                        let chains = curve_chains(&ss, &ids)?;
-                        if chains.is_empty() {
-                            return Err(DocError::Invalid(format!("sketch `{}` has no curves to trim with", ss.name)));
-                        }
-                        if c.face_normal {
-                            kernel::trim_dropped_keep(sheet, &ss.plane, &chains, keeps)?
-                        } else {
-                            let one_curve =
-                                if c.whole_curves { crate::config::ExactSketchCurves::new(&ss).one_curve(&ss.sketch, &chains) } else { Vec::new() };
-                            kernel::trim_keep(
-                                sheet,
-                                &kernel::SplitTool::Curves { plane: ss.plane, curves: chains, along: c.direction.map(|d| d.0), one_curve },
-                                keeps,
-                            )?
-                        }
+                        c.curves.clone()
+                    };
+                    let chains = curve_chains(&ss, &ids)?;
+                    if chains.is_empty() {
+                        return Err(DocError::Invalid(format!("sketch `{}` has no curves to trim with", ss.name)));
+                    }
+                    if c.face_normal {
+                        kernel::trim_dropped_keep(sheet, &ss.plane, &chains, keeps)?
+                    } else {
+                        let one_curve =
+                            if c.whole_curves { crate::config::ExactSketchCurves::new(&ss).one_curve(&ss.sketch, &chains) } else { Vec::new() };
+                        kernel::trim_keep(
+                            sheet,
+                            &kernel::SplitTool::Curves { plane: ss.plane, curves: chains, along: c.direction.map(|d| d.0), one_curve },
+                            keeps,
+                        )?
                     }
                 }
                 (None, None, None) => {
@@ -4604,43 +4599,6 @@ const BLEND_STATIONS: usize = 41;
 
 /// All of a chain, as the shares of its length a part lies between.
 const WHOLE: [f64; 2] = [0.0, 1.0];
-
-/// The 3D curves a Trim by curves cuts with: the picked ones, or with none picked every one of a
-/// sketch that has no planar curves to trim with, as Split Face takes them. `None` where planar
-/// curves cut; refused where both are picked.
-fn trim_wires(ss: &SolvedSketch, c: &crate::TrimCurves) -> Result<Option<Vec<String>>> {
-    if c.curves.is_empty() {
-        let planar = ss.sketch.curves.iter().any(|k| !k.construction);
-        return Ok((!planar && !ss.sketch.wires.is_empty()).then(Vec::new));
-    }
-    match c.curves.iter().filter(|id| ss.sketch.wire_index(id).is_some()).count() {
-        0 => Ok(None),
-        n if n < c.curves.len() => Err(DocError::Invalid("trim with the sketch's planar curves or with its 3D curves, not both at once".into())),
-        _ if c.face_normal => {
-            Err(DocError::Invalid("3D curves are swept along one direction: give a direction, or leave it out for the surface's own".into()))
-        }
-        _ => Ok(Some(c.curves.clone())),
-    }
-}
-
-/// `sheet` trimmed by 3D curves, each swept along `along`, or with none along the sheet's mean
-/// normal at the curve. As in Split Face, a closed curve on the sheet then cuts it along itself
-/// only, and is swept right through where that divides nothing.
-fn trimmed_by_wires(sheet: &Body, wires: Vec<Vec<kernel::PathSeg>>, along: Option<Vec3>, keeps: kernel::TrimKeep) -> Result<Body> {
-    let faces: Vec<usize> = (0..sheet.face_count()).collect();
-    let swept = kernel::curves3d_tool(sheet, &faces, wires, along)?;
-    if along.is_none()
-        && let Some(near) = kernel::curves3d_on_faces(sheet, &faces, &swept)?
-    {
-        match kernel::trim_keep(sheet, &near, keeps) {
-            // Stopped work is no answer: it is passed on, not started again.
-            Err(e @ kernel::KernelError::Stopped(_)) => return Err(e.into()),
-            Ok(trimmed) => return Ok(trimmed),
-            Err(_) => {}
-        }
-    }
-    Ok(kernel::trim_keep(sheet, &swept, keeps)?)
-}
 
 /// The sketch curves `ids` (free-form ones exactly where they can be) grouped into chains of segments that meet end to end, each oriented
 /// to run one way. Curves are joined greedily at their free ends: where three meet, one of them

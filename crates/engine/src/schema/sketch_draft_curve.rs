@@ -22,8 +22,7 @@ fn some<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T
 /// Add the curves along which faces of one body have a draft angle to a pull direction to the active
 /// sketch, as linked 3D curves that follow the body: the border Draft Analysis shows for the same
 /// direction and angle. At 0 degrees they are where the faces turn from opening along the pull to
-/// hanging over, so a parting line. Split Face and Trim take them like other 3D curves. One undo
-/// step.
+/// hanging over, so a parting line. Split Face takes them like other 3D curves. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = required)]
 pub struct DraftCurveParams {
