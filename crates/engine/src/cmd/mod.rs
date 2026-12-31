@@ -621,14 +621,37 @@ pub(crate) fn working_features(s: &Session) -> BTreeSet<u64> {
 }
 
 pub(crate) fn newly_failing_features(s: &Session, worked: &BTreeSet<u64>) -> Vec<FailingFeature> {
-    s.model
-        .results
-        .iter()
-        .filter_map(|r| {
-            let error = r.error.as_ref()?;
-            worked.contains(&r.id).then(|| FailingFeature { feature: r.name.clone(), error: error.clone() })
-        })
-        .collect()
+    failing_where(s, |id| worked.contains(&id))
+}
+
+/// The features that fail now, for [`failing_except`]. What the last evaluation found; nothing is evaluated.
+pub(crate) fn failed_features(s: &Session) -> BTreeSet<u64> {
+    s.model.results.iter().filter(|r| r.error.is_some()).map(|r| r.id).collect()
+}
+
+/// [`failed_features`] before Undo or Redo. While a sketch is open for an edit the features after it are not
+/// built, and an undo that closes it builds them again: one of them that did not work when the sketch was
+/// opened counts as failed, as it does when the sketch is finished.
+pub(crate) fn failed_before_history_step(s: &Session) -> BTreeSet<u64> {
+    let mut failed = failed_features(s);
+    let open = s.sketch_entry.as_ref().filter(|entry| s.active_sketch == Some(entry.sketch) && entry.restore_marker.is_some());
+    if let Some(entry) = open {
+        let waiting = |id: u64| s.doc.feature(id).is_some_and(|f| !f.suppressed);
+        let results = s.model.results.iter().filter(|r| r.skipped && waiting(r.id));
+        failed.extend(results.map(|r| r.id).filter(|id| !entry.working_features.contains(id)));
+    }
+    failed
+}
+
+/// The features that fail now, `failed` left out: those that failed before a step of the history or a move of
+/// its marker. One that was not built then, as it was after the marker or not there, is named (#30933).
+pub(crate) fn failing_except(s: &Session, failed: &BTreeSet<u64>) -> Vec<FailingFeature> {
+    failing_where(s, |id| !failed.contains(&id))
+}
+
+fn failing_where(s: &Session, named: impl Fn(u64) -> bool) -> Vec<FailingFeature> {
+    let failing = s.model.results.iter().filter(|r| named(r.id));
+    failing.filter_map(|r| Some(FailingFeature { feature: r.name.clone(), error: r.error.clone()? })).collect()
 }
 
 /// Add to the `warnings` of a command's reply the features whose warning is not the one they had

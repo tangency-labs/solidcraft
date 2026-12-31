@@ -7409,6 +7409,13 @@ impl Session {
             }
             _ => None,
         };
+        // These can bring a failing feature back, or build one for the first time, so they are compared with
+        // what failed before (#30933). It is read from the results there are: nothing more is evaluated.
+        let failed_before = match spec.id {
+            "edit.undo" | "edit.redo" => Some(cmd::failed_before_history_step(self)),
+            "timeline.rollback" | "timeline.roll_to" | "timeline.roll_to_end" | "timeline.step_forward" => Some(cmd::failed_features(self)),
+            _ => None,
+        };
         // The warnings to compare with, likewise: a wall can be left floating (#36378).
         let warned_before = match spec.id {
             "timeline.suppress" | "timeline.delete" | "timeline.reorder" | "timeline.reorder_many" | "timeline.move_many" => {
@@ -7871,6 +7878,11 @@ impl Session {
                     }
                 } else if let Some(worked) = working_before.filter(|worked| !worked.is_empty()) {
                     let failing = cmd::newly_failing_features(self, &worked);
+                    if !failing.is_empty() {
+                        v["failing"] = serde_json::json!(failing);
+                    }
+                } else if let Some(failed) = failed_before {
+                    let failing = cmd::failing_except(self, &failed);
                     if !failing.is_empty() {
                         v["failing"] = serde_json::json!(failing);
                     }
