@@ -64,7 +64,9 @@ component, and **Paste New** creates an independent copy. Move an occurrence wit
 triad, then **Capture Position** to keep it or **Revert** to put it back. **Capture Position**
 also saves every joint's current values, and **Revert Position** puts the joints back to them,
 clamped to their limits, together with the parts, as one undo step. SolidCraft asks before the
-next command if a move wasn't captured. **Ground** fixes an occurrence in place, and
+next command if a move wasn't captured. Editing a **Capture Position** in the History shows the
+move triad on the part again. When the feature moves several parts, **Handles on** chooses which
+one; a part that joints hold has no triad, because its joints place it. **Ground** fixes an occurrence in place, and
 **Unground** (the same row of **Placement** in the browser's context menu) frees it again.
 A joint solve that moves a part drops the part's move not captured, so the part is shown where
 its joints put it; an exploded view stays shown.
@@ -139,6 +141,8 @@ of another part that it faces and overlaps lands flush on it: both faces light u
 on until the two lie in one plane. The **Snap** rows in the mode's options panel turn Centers,
 Middles, Corners, Axes and Faces on or off.
 
+To choose between Move/Copy, Align and a joint, see [Move/Copy, Align or a joint?](features.md#movecopy-align-or-a-joint).
+
 **Align on the Assemble Mode tab.** **Align** opens the Align dialog for components, ready for
 From: pick a flat face on the part to move, then a flat face on another part, and the part holding
 the first face is the one that moves. It turns and moves so the first face lies flush on the
@@ -207,7 +211,9 @@ into a design of its own: its sketches, features, bodies, subcomponents and the 
 go to the new `.sc` file at its origin, with the parameters they use, and the component
 becomes linked to that file, as **Insert Design** makes it. Its placements and the joints to the
 rest of the assembly stay, and so do the named selections, datums and tolerance frames on the faces
-of its own bodies. Components whose own history builds the same bodies are offered to
+of its own bodies. The new file has its annotations, notes and named selections too, and its
+subcomponents' go there with them. What a subcomponent's annotation plane has on another part stays, on a
+plane of the design's own. Components whose own history builds the same bodies are offered to
 become placements of the new link too (`component.copies`, `component.replace_with_link`).
 A component can leave when nothing outside uses its sketches or changes its bodies, none of its
 sketches attaches to a face of, or projects, a body outside the component and its subcomponents,

@@ -195,6 +195,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 app.preferences.navigator_position = position;
             }
         }
+        "ui.navigatorSize" => {
+            if let Some(size) = p.get("size").and_then(|v| serde_json::from_value(v.clone()).ok()) {
+                app.preferences.navigator_size = size;
+            }
+        }
         "ui.navPreset" => {
             // Picked here, a preset sets what Preferences › Navigation sets for it.
             if let Some(preset) = crate::prefs::NAV_PRESETS.iter().find(|preset| p.get("preset").and_then(Value::as_str) == Some(preset.id)) {
