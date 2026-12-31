@@ -404,7 +404,8 @@ pub fn records_from_bodies(root_name: &str, bodies: &[NativeRecordBody<'_>]) -> 
     let mut issues = Vec::new();
     let mut solids = 0usize;
     for (k, entry) in bodies.iter().enumerate() {
-        let own_form = write_own_form(entry.body)?;
+        let named = |why: String| KernelError::Invalid(format!("{}: {why}", entry.name));
+        let own_form = write_own_form(entry.body).map_err(|e| named(e.to_string()))?;
         if own_form.is_none() {
             entry.body.require_brep("linked design body")?;
         }
@@ -412,7 +413,7 @@ pub fn records_from_bodies(root_name: &str, bodies: &[NativeRecordBody<'_>]) -> 
         // its own record was not ([`crate::Body::own_record_and_body`]). A body kept in its
         // kernel's own form is the one that form gives back.
         let (brep, imported) = match &own_form {
-            Some(form) => (None, read_own_form(form).map_err(|why| KernelError::Invalid(format!("{}: {why}", entry.name)))?),
+            Some(form) => (None, read_own_form(form).map_err(named)?),
             None => entry.body.own_record_and_body().map(|(brep, body)| (Some(brep), body))?,
         };
         let face_count = brep.as_ref().map_or_else(|| imported.face_count(), |brep| brep.faces.len());

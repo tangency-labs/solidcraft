@@ -812,8 +812,9 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
 
     /// The body as a design keeps it where no step can build it again: a linked design's body, or
     /// one after Remove History. Unlike what [`HeldBody::store`] gives, every later version of the
-    /// kernel must read it ([`HeldKernel::read_form`]), as this body with its faces numbered as they
-    /// are. `None`: the kernel has no such form, and the body's record is kept.
+    /// kernel reads it ([`HeldKernel::read_form`]) as this body, with its faces numbered as they are, or
+    /// refuses it by name with the reason: it never gives another body for it. `None`: the kernel has
+    /// no such form, and the body's record is kept.
     fn write_form(&self) -> Option<Result<crate::KernelForm, BackendError>> {
         None
     }

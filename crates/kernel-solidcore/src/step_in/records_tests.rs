@@ -1294,5 +1294,5 @@ fn a_body_is_kept_in_its_kernels_form_only_in_that_kernels_work() {
         assert_eq!((kept.brep.as_ref().map(|brep| brep.faces.len()), kept.own_form.is_some()), (Some(6), false), "{what}");
     }
     let refused = WorkKernel::only(std::sync::Arc::new(UnwritableKernel)).run(keep).err().map(|e| e.to_string());
-    assert!(refused.as_ref().is_some_and(|why| why.contains("keep a body")), "{refused:?}");
+    assert!(refused.as_ref().is_some_and(|why| why.contains("Block") && why.contains("keep a body")), "{refused:?}");
 }
