@@ -331,6 +331,18 @@ fn a_large_picture_and_a_model_past_the_grid_keep_one_scale() {
     }
 }
 
+/// A slanted line two pixels wide, lost when the picture gets smaller with a much taller model:
+/// that is said, not answered with an overlap of zero.
+#[test]
+fn a_part_too_thin_for_the_smaller_grid_is_refused() {
+    let line = |x: usize, y: usize| (1022..=1023).contains(&(x + y));
+    let path = reference("thin.png", &png(1024, 1024, |x, y| if line(x, y) { [0, 0, 0] } else { [255, 255, 255] }));
+    let mut s = Session::default();
+    box_body(&mut s, "Tall", 10.0, 10.0, 40.0);
+    let e = s.execute("inspect.compare_picture", &json!({"reference": path, "view": "front"})).unwrap_err().to_string();
+    assert!(e.contains("too thin to compare"), "{e}");
+}
+
 #[test]
 fn a_narrow_model_fits_the_grid_not_the_memory() {
     let mut s = Session::default();
