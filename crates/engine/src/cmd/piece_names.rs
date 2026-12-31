@@ -158,9 +158,24 @@ pub(crate) fn unsettled(doc: &Document) -> bool {
         || super::round_names::unsettled(doc)
 }
 
-/// Whether `doc` has an unsuppressed Unstitch without explicit face picks.
+/// Whether `f` is an Unstitch without explicit face picks.
+fn is_open_unstitch(f: &Feature) -> bool {
+    matches!(&f.kind, solidcraft_doc::FeatureKind::Unstitch { faces, .. } if faces.is_empty())
+}
+
+/// Whether feature `f` at index `at` in `doc` is active (unsuppressed and before any history marker).
+fn feature_active(doc: &Document, at: usize, f: &Feature) -> bool {
+    !f.suppressed && doc.marker.is_none_or(|m| at < m)
+}
+
+/// Whether `doc` has an active Unstitch without explicit face picks.
 fn has_open_unstitch(doc: &Document) -> bool {
-    doc.features.iter().any(|f| !f.suppressed && matches!(&f.kind, solidcraft_doc::FeatureKind::Unstitch { faces, .. } if faces.is_empty()))
+    doc.features.iter().enumerate().any(|(at, f)| feature_active(doc, at, f) && is_open_unstitch(f))
+}
+
+/// Whether `doc` has a suppressed or post-marker Unstitch without explicit face picks.
+pub(super) fn has_deferred_unstitch(doc: &Document) -> bool {
+    doc.features.iter().enumerate().any(|(at, f)| !feature_active(doc, at, f) && is_open_unstitch(f))
 }
 
 /// Whether `f` is a join that may split a body into pieces and stores no name for them.
@@ -191,18 +206,19 @@ pub(crate) fn evaluate_first_splits(s: &mut Session, was: &ModelState) {
 }
 
 /// Evaluate the design with no result taken from a saved model. Cancelled part way, it keeps the
-/// model it has, which is whole.
-fn evaluate_afresh(s: &mut Session) {
+/// model it has, which is whole, and returns `false`.
+fn evaluate_afresh(s: &mut Session) -> bool {
     let mut model = solidcraft_doc::Model::new();
     model.set_validation(s.validation());
     // A linked file that can't be read now keeps the shape it has.
     model.take_last_imports(&s.model);
     model.evaluate_shared(&s.doc);
     if solidcraft_doc::progress::cancelled() {
-        return;
+        return false;
     }
     s.model = model;
     s.refresh();
+    true
 }
 
 /// The record that keeps the names the pieces of join `f` of `doc` have in `after`, the state just
@@ -214,25 +230,45 @@ pub(crate) fn first_record(doc: &Document, f: &solidcraft_doc::Feature, after: &
     after.name_kept_by(f.id).filter(|record| !record.is_empty()).map(<[_]>::to_vec)
 }
 
-/// What to say of the joins without a record that a command brought back: they were suppressed or
-/// after the history marker in `was`, the design before it, and split a body now. An older version
-/// may have named the pieces otherwise, and nothing saved says how. Asked before the names are
-/// stored ([`Session::pin_body_names`]), so it is said once.
-pub(crate) fn brought_back(s: &Session, was: &Document) -> Vec<String> {
-    if s.doc.pieces_named_before {
-        return Vec::new();
-    }
+/// What to say of the joins without a record — and older Unstitches deferred by suppression or the
+/// history marker — that a command brought back: they were suppressed or after the history marker
+/// in `was`, the design before it, and produce pieces now. An older version may have named the
+/// pieces otherwise, and nothing saved says how. Asked before the names are stored
+/// ([`Session::pin_body_names`]), so it is said once.
+pub(crate) fn brought_back(s: &mut Session, was: &Document) -> Vec<String> {
     let was_off =
         |id: u64| was.features.iter().position(|f| f.id == id).is_some_and(|at| was.features[at].suppressed || was.marker.is_some_and(|m| at >= m));
-    let mut splits: Vec<(u64, SplitBody)> = Vec::new();
-    for f in s.doc.features.iter().filter(|f| nameless(f) && was_off(f.id)) {
-        let Some(after) = state_after(s, f.id).filter(|after| !after.split_off(f.id).is_empty()) else { continue };
-        let named = |pieces: Vec<String>| SplitBody { source: 0, pieces: pieces.into_iter().map(|name| (name, None)).collect() };
-        splits.extend(after.pieces_kept_apart(f.id).into_iter().map(|pieces| (f.id, named(pieces))));
+    let mut notes = Vec::new();
+    if !s.doc.pieces_named_before {
+        let mut splits: Vec<(u64, SplitBody)> = Vec::new();
+        for f in s.doc.features.iter().filter(|f| nameless(f) && was_off(f.id)) {
+            let Some(after) = state_after(s, f.id).filter(|after| !after.split_off(f.id).is_empty()) else { continue };
+            let named = |pieces: Vec<String>| SplitBody { source: 0, pieces: pieces.into_iter().map(|name| (name, None)).collect() };
+            splits.extend(after.pieces_kept_apart(f.id).into_iter().map(|pieces| (f.id, named(pieces))));
+        }
+        let bodies: BTreeSet<&str> = splits.iter().map(|(_, split)| whole(split)).collect();
+        let of = |body: &str| splits.iter().filter(|(_, split)| whole(split) == body).collect::<Vec<_>>();
+        notes.extend(bodies.iter().filter_map(|body| to_check(s, &of(body), "An older version of SolidCraft")));
     }
-    let bodies: BTreeSet<&str> = splits.iter().map(|(_, split)| whole(split)).collect();
-    let of = |body: &str| splits.iter().filter(|(_, split)| whole(split) == body).collect::<Vec<_>>();
-    bodies.iter().filter_map(|body| to_check(s, &of(body), "An older version of SolidCraft")).collect()
+    if s.doc.unstitch_named_before {
+        let returned: Vec<u64> = s
+            .doc
+            .features
+            .iter()
+            .enumerate()
+            .filter(|(at, f)| feature_active(&s.doc, *at, f) && is_open_unstitch(f) && was_off(f.id))
+            .map(|(_, f)| f.id)
+            .collect();
+        for id in returned {
+            if let Some(note) = unstitch_to_check(s, id, "An older version of SolidCraft") {
+                notes.push(note);
+            }
+        }
+        if !has_deferred_unstitch(&s.doc) {
+            s.doc_mut().unstitch_named_before = false;
+        }
+    }
+    notes
 }
 
 /// Add `notes` to the warnings of a command's reply.
@@ -542,31 +578,54 @@ fn settle_unstitch(s: &mut Session, saved: Option<&SavedModel>) -> Vec<String> {
         return Vec::new();
     }
     let clean = !s.document_differs();
-    let unstitch_ids: Vec<(usize, u64)> = s
-        .doc
-        .features
-        .iter()
-        .enumerate()
-        .filter(|(_, f)| !f.suppressed && matches!(&f.kind, solidcraft_doc::FeatureKind::Unstitch { faces, .. } if faces.is_empty()))
-        .map(|(at, f)| (at, f.id))
-        .collect();
+    let unstitch_ids: Vec<(usize, u64)> =
+        s.doc.features.iter().enumerate().filter(|(at, f)| feature_active(&s.doc, *at, f) && is_open_unstitch(f)).map(|(at, f)| (at, f.id)).collect();
     let mut notes = Vec::new();
     if !unstitch_ids.is_empty() {
         // Evaluate fresh so every Unstitch runs in the new deterministic order rather than a
-        // cached pre-change state from the saved model.
-        evaluate_afresh(s);
+        // cached pre-change state from the saved model. If cancelled, keep the marker so a later
+        // open settles the names.
+        if !evaluate_afresh(s) {
+            return Vec::new();
+        }
         let states = saved.and_then(|m| m.states_after().ok()).unwrap_or_default();
         let final_saved = saved.and_then(|m| m.final_state().ok());
         for &(at, id) in &unstitch_ids {
-            let was = states.get(at).and_then(Option::as_deref).or(final_saved.as_deref());
-            if !reconcile_unstitch(s, id, was)
-                && let Some(note) = unstitch_to_check(s, id)
-            {
+            let exact_was = states.get(at).and_then(Option::as_deref);
+            let ok = if exact_was.is_some() {
+                reconcile_unstitch(s, id, exact_was)
+            } else if let Some(final_was) = final_saved.as_deref() {
+                // Saved state right after this Unstitch was thinned out: only accept a match
+                // against `final_saved` when the whole resulting final model matches `final_saved`,
+                // so a later Move/edit cannot fool matching into pinning swapped names.
+                let before = (s.doc.clone(), s.model.clone());
+                if reconcile_unstitch(s, id, Some(final_was)) {
+                    let shown = s.model.state();
+                    let matches_final =
+                        final_was.bodies.len() == shown.bodies.len() && final_was.bodies.iter().all(|b| difference(b, shown.body(&b.name)).is_none());
+                    if matches_final {
+                        true
+                    } else {
+                        (s.doc, s.model) = before;
+                        s.refresh();
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if !ok && let Some(note) = unstitch_to_check(s, id, "The version of SolidCraft that saved this design") {
                 notes.push(note);
             }
         }
     }
-    s.doc_mut().unstitch_named_before = false;
+    // Keep the flag while any Unstitch is suppressed or past the history marker so `brought_back`
+    // warns if it is unsuppressed or rolled forward later.
+    if !has_deferred_unstitch(&s.doc) {
+        s.doc_mut().unstitch_named_before = false;
+    }
     s.pin_body_names();
     if clean {
         s.saved = s.doc.clone();
@@ -711,16 +770,9 @@ fn match_unstitch_pieces(rebuilt: &[&solidcraft_doc::ModelBody], names: &[String
     let mut approx: Vec<Option<String>> = vec![None; m];
     for (s_idx, name) in names.iter().enumerate() {
         let a = sb.get(s_idx)?;
-        let ca = (a.min + a.max) * 0.5;
-        let diag = (a.max - a.min).length().max(1.0);
-        let mut dists: Vec<(f64, usize)> = rb
-            .iter()
-            .enumerate()
-            .map(|(r_idx, b)| {
-                let cb = (b.min + b.max) * 0.5;
-                ((ca - cb).length(), r_idx)
-            })
-            .collect();
+        let ca = a.center();
+        let diag = a.diagonal().max(1.0);
+        let mut dists: Vec<(f64, usize)> = rb.iter().enumerate().map(|(r_idx, b)| ((ca - b.center()).length(), r_idx)).collect();
         dists.sort_by(|x, y| x.0.total_cmp(&y.0));
         let &(best_d, best_slot) = dists.first()?;
         let second_d = dists.get(1).map_or(f64::INFINITY, |x| x.0);
@@ -738,7 +790,7 @@ fn match_unstitch_pieces(rebuilt: &[&solidcraft_doc::ModelBody], names: &[String
 }
 
 /// Warning naming later steps that depend on an Unstitch whose saved order could not be verified.
-fn unstitch_to_check(s: &Session, id: u64) -> Option<String> {
+fn unstitch_to_check(s: &Session, id: u64, who: &str) -> Option<String> {
     let f = s.doc.feature(id)?;
     let now = state_after(s, id)?;
     let mut piece_names: Vec<&str> = Vec::new();
@@ -766,7 +818,7 @@ fn unstitch_to_check(s: &Session, id: u64) -> Option<String> {
         return None;
     }
     Some(format!(
-        "{} unstitches into {}. The version of SolidCraft that saved this design {STEPS_TO_CHECK} {}",
+        "{} unstitches into {}. {who} {STEPS_TO_CHECK} {}",
         f.name,
         listed(&piece_names),
         match later.as_slice() {

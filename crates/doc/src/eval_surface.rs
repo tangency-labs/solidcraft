@@ -5584,8 +5584,9 @@ fn say_distance_notes(notes: &[kernel::ExtendNote], d: f64, feature: &str, warni
 }
 
 /// Exact geometric tie-breaker for [`order_unstitch_pieces`]: quantized bounding-box centre and
-/// extents (1e-4 mm, so symmetric faces differing only by floating-point noise tie cleanly on their
-/// shared coordinate) followed by exact bit-ordered extents.
+/// extents relative to the group's shared minimum corner (1e-4 mm, so whole-model translations
+/// never cross grid lines and symmetric faces differing only by floating-point noise tie cleanly
+/// on their shared coordinate), followed by exact bit-ordered relative extents.
 #[derive(Clone, Copy)]
 struct UnstitchGeomKey {
     has_bounds: bool,
@@ -5596,7 +5597,7 @@ struct UnstitchGeomKey {
 }
 
 impl UnstitchGeomKey {
-    fn of(piece: &kernel::Body) -> Self {
+    fn of(bounds: Option<solidcraft_geom::Aabb3>, origin: Vec3) -> Self {
         let q = |v: f64| -> i64 {
             if !v.is_finite() {
                 return 0;
@@ -5610,15 +5611,17 @@ impl UnstitchGeomKey {
                 scaled as i64
             }
         };
-        match piece.exact_bounds().ok().filter(|b| !b.is_empty() && b.min.is_finite() && b.max.is_finite()) {
+        match bounds {
             Some(b) => {
-                let c = (b.min + b.max) * 0.5;
+                let c = b.center() - origin;
+                let lo = b.min - origin;
+                let hi = b.max - origin;
                 Self {
                     has_bounds: true,
                     center_q: [q(c.x), q(c.y), q(c.z)],
-                    min_q: [q(b.min.x), q(b.min.y), q(b.min.z)],
-                    max_q: [q(b.max.x), q(b.max.y), q(b.max.z)],
-                    exact: [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z],
+                    min_q: [q(lo.x), q(lo.y), q(lo.z)],
+                    max_q: [q(hi.x), q(hi.y), q(hi.z)],
+                    exact: [lo.x, lo.y, lo.z, hi.x, hi.y, hi.z],
                 }
             }
             None => Self { has_bounds: false, center_q: [0; 3], min_q: [0; 3], max_q: [0; 3], exact: [0.0; 6] },
@@ -5651,6 +5654,11 @@ impl Ord for UnstitchGeomKey {
     }
 }
 
+/// Finite exact bounding box of `piece`, or `None` if unavailable or non-finite.
+fn unstitch_piece_bounds(piece: &kernel::Body) -> Option<solidcraft_geom::Aabb3> {
+    piece.exact_bounds().ok().filter(|b| !b.is_empty() && b.min.is_finite() && b.max.is_finite())
+}
+
 /// Least non-fallback face name carried by `piece` from its source body `source_names`.
 fn unstitch_real_face_name(piece: &kernel::Body, source_names: &[String]) -> Option<String> {
     piece
@@ -5675,29 +5683,36 @@ fn order_unstitch_pieces(mb: &ModelBody, f: &Feature, pieces: &mut Vec<kernel::B
         return;
     }
     let source_names = crate::naming::face_names(mb);
-    let key_of = |p: &kernel::Body| {
-        let name = unstitch_real_face_name(p, &source_names);
-        (name.is_none(), name, UnstitchGeomKey::of(p))
+    let sort_group = |bodies: Vec<kernel::Body>| -> Vec<kernel::Body> {
+        let bounds: Vec<Option<solidcraft_geom::Aabb3>> = bodies.iter().map(unstitch_piece_bounds).collect();
+        let group_box = bounds.iter().flatten().copied().fold(solidcraft_geom::Aabb3::EMPTY, |acc, b| acc.union(&b));
+        let origin = if group_box.is_empty() { Vec3::ZERO } else { group_box.min };
+        let mut keyed: Vec<_> = bodies
+            .into_iter()
+            .zip(bounds)
+            .map(|(p, b)| {
+                let name = unstitch_real_face_name(&p, &source_names);
+                ((name.is_none(), name, UnstitchGeomKey::of(b, origin)), p)
+            })
+            .collect();
+        keyed.sort_by(|a, b| a.0.cmp(&b.0));
+        keyed.into_iter().map(|(_, p)| p).collect()
     };
     match rest.take() {
         None => {
-            let mut keyed: Vec<_> = std::mem::take(pieces).into_iter().map(|p| (key_of(&p), p)).collect();
-            keyed.sort_by(|a, b| a.0.cmp(&b.0));
-            *pieces = keyed.into_iter().map(|(_, p)| p).collect();
+            *pieces = sort_group(std::mem::take(pieces));
         }
         Some(rest_body) if pieces.is_empty() => {
             *rest = Some(rest_body);
         }
         Some(rest_body) if mb.body.shell_count() == 1 => {
             let mut all = Vec::with_capacity(pieces.len() + 1);
-            all.push((key_of(&rest_body), rest_body));
-            for p in std::mem::take(pieces) {
-                all.push((key_of(&p), p));
-            }
-            all.sort_by(|a, b| a.0.cmp(&b.0));
+            all.push(rest_body);
+            all.extend(std::mem::take(pieces));
+            let mut all = sort_group(all);
             if let Some((_, kept_key)) = f.name_kept_by.as_deref().and_then(|r| r.first()) {
                 let slot = kept_key.strip_prefix("piece:").and_then(|s| s.parse::<usize>().ok()).filter(|&k| k < all.len()).or_else(|| {
-                    let mut matches = all.iter().enumerate().filter_map(|(idx, (_, p))| {
+                    let mut matches = all.iter().enumerate().filter_map(|(idx, p)| {
                         let has = p.history().is_some_and(|h| {
                             h.faces
                                 .iter()
@@ -5718,15 +5733,13 @@ fn order_unstitch_pieces(mb: &ModelBody, f: &Feature, pieces: &mut Vec<kernel::B
                     prefix.rotate_right(1);
                 }
             }
-            let mut iter = all.into_iter().map(|(_, p)| p);
+            let mut iter = all.into_iter();
             *rest = iter.next();
             *pieces = iter.collect();
         }
         Some(rest_body) => {
             *rest = Some(rest_body);
-            let mut keyed: Vec<_> = std::mem::take(pieces).into_iter().map(|p| (key_of(&p), p)).collect();
-            keyed.sort_by(|a, b| a.0.cmp(&b.0));
-            *pieces = keyed.into_iter().map(|(_, p)| p).collect();
+            *pieces = sort_group(std::mem::take(pieces));
         }
     }
 }

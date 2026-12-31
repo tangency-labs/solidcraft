@@ -9545,6 +9545,62 @@ mod tests {
         run(&mut opened, "timeline.edit", json!({"feature": extrude_a, "set": {"extent.distance": 15}}));
         let vt_after = solidcraft_kernel::measure(&opened.world_state().unwrap().body("T").unwrap().body).unwrap().volume;
         assert!((vt_after - 300.0).abs() < 1e-6, "T must follow edits on face A (300 mm³): {vt_after}");
+
+        // Translation invariance for fallback-named Unstitch pieces whose X centres straddle a
+        // 1e-4 mm grid line: shifting the whole model by -1e-5 mm keeps Body1 and Body2 in the
+        // exact same order.
+        let mut trans_areas = Vec::new();
+        for dx in [0.0_f64, -0.00001_f64] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+            // Two stitched strips whose X centres sit at 10.000049 and 10.000051 (straddling
+            // 10.00005), with Y centres at +5 (length 4) and -5 (length 10) respectively.
+            run(&mut s, "sketch.line", json!({"points": [[10.000049 + dx, 3.0], [10.000049 + dx, 7.0]], "ids": ["l1"]}));
+            run(&mut s, "sketch.line", json!({"points": [[10.000051 + dx, -10.0], [10.000051 + dx, 0.0]], "ids": ["l2"]}));
+            run(&mut s, "sketch.line", json!({"points": [[10.000049 + dx, 3.0], [10.000051 + dx, 0.0]], "ids": ["l3"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["l1"], "distance": 10, "body_name": "A"}));
+            run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["l2"], "distance": 10, "body_name": "B"}));
+            run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["l3"], "distance": 10, "body_name": "C"}));
+            run(&mut s, "surface.stitch", json!({"bodies": ["A", "B", "C"]}));
+            {
+                let mut doc = (*s.doc).clone();
+                doc.features.last_mut().unwrap().geometry_face_names = true;
+                s.set_doc(doc);
+                s.refresh();
+            }
+            run(&mut s, "surface.unstitch", json!({"body": "A"}));
+            let st = s.world_state().unwrap();
+            let a1 = solidcraft_kernel::measure(&st.body("Body1").unwrap().body).unwrap().area;
+            let a2 = solidcraft_kernel::measure(&st.body("Body2").unwrap().body).unwrap().area;
+            let a3 = solidcraft_kernel::measure(&st.body("Body3").unwrap().body).unwrap().area;
+            trans_areas.push((a1, a2, a3));
+        }
+        assert!((trans_areas[0].0 - trans_areas[1].0).abs() < 1e-6, "translation swapped Body1: {trans_areas:?}");
+        assert!((trans_areas[0].1 - trans_areas[1].1).abs() < 1e-6, "translation swapped Body2: {trans_areas:?}");
+        assert!((trans_areas[0].2 - trans_areas[1].2).abs() < 1e-6, "translation swapped Body3: {trans_areas:?}");
+
+        // Older design whose Unstitch is suppressed on open: settling preserves `unstitch_named_before`,
+        // and unsuppressing the Unstitch emits a check warning for the dependent Thicken and clears it.
+        let mut sup_json = legacy_json;
+        for feat in sup_json["features"].as_array_mut().unwrap().iter_mut() {
+            if feat["type"] == "unstitch" {
+                feat["suppressed"] = json!(true);
+            }
+        }
+        let sup_doc = solidcraft_doc::format::read(&sup_json.to_string()).unwrap();
+        let mut sup_s = Session::opened(sup_doc, None);
+        let said = crate::cmd::piece_names::settle(&mut sup_s, None);
+        assert!(said.is_empty(), "suppressed Unstitch should not warn on open: {said:?}");
+        assert!(sup_s.doc.unstitch_named_before, "suppressed Unstitch must keep unstitch_named_before until brought back");
+        let unstitch_name = sup_s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Unstitch { .. })).unwrap().name.clone();
+        let reply = sup_s.execute("timeline.suppress", &json!({"feature": unstitch_name, "suppressed": false})).unwrap();
+        let warnings = reply["warnings"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        assert!(
+            warnings.iter().any(|w| w.as_str().is_some_and(|s| s.contains(crate::cmd::piece_names::STEPS_TO_CHECK))),
+            "unsuppressing deferred Unstitch must warn about dependent Thicken: {reply}"
+        );
+        assert!(!sup_s.doc.unstitch_named_before, "flag clears once no deferred Unstitch remains");
     }
 
     #[cfg(feature = "solidcore")]
