@@ -238,6 +238,50 @@ fn a_corners_setting_goes_to_the_piece_that_reaches_it() {
     assert_eq!(shown(&mut s).len(), 4);
 }
 
+/// A corner with no setting of its own goes on by its rule: on Auto and Butt the longer member runs through. Of the
+/// 1000 mm rail, 400 mm reach the corner when it is broken at 600, so the one of 500 mm runs through then; broken at
+/// 300, the 700 mm there still do. The same for listed lines and for every line of the sketch.
+#[test]
+fn a_corner_without_a_setting_keeps_its_rule() {
+    for corner in ["auto", "butt"] {
+        for lines in [json!({"corner": corner, "lines": ["l1", "l2"]}), json!({"corner": corner})] {
+            for (at, piece, across) in [(600, [600.0, 980.0], 240.0), (300, [300.0, 1020.0], 260.0)] {
+                let mut s = corner_of_rails(lines.clone());
+                assert_eq!((body(&mut s, "Rail").y, body(&mut s, "Rail (2)").x), ([0.0, 1020.0], 260.0));
+                let reply = break_at(&mut s, "S", "l1", [0, at]);
+                assert!(warnings(&reply).is_empty(), "{reply}");
+                all_built(&s);
+                assert_eq!(body(&mut s, "Rail").y, [0.0, f64::from(at)], "{lines} at {at}");
+                assert_eq!((body(&mut s, "Rail (3)").y, body(&mut s, "Rail (2)").x), (piece, across), "{lines} at {at}");
+            }
+        }
+    }
+}
+
+/// A gusset and a joint plate at the corner and a plate under the foot of the broken rail stay as they were.
+#[test]
+fn what_is_fitted_to_a_member_stays_where_it_is() {
+    let mut s = corner_of_rails(json!({"lines": ["l1", "l2"], "corner": "butt"}));
+    let supports = [face(&s, "Rail", [20.0, 900.0, 0.0], [1.0, 0.0, 0.0]), face(&s, "Rail (2)", [100.0, 980.0, 0.0], [0.0, -1.0, 0.0])];
+    run(&mut s, "frame.gusset", json!({"supports": supports, "leg1": 80, "leg2": 80, "thickness": 6, "body_name": "Brace"}));
+    let mut foot = face(&s, "Rail", [0.0, 0.0, 18.5], [0.0, -1.0, 0.0]);
+    for (key, value) in [("width", json!(80)), ("height", json!(80)), ("thickness", json!(8)), ("body_name", json!("Foot"))] {
+        foot[key] = value;
+    }
+    run(&mut s, "frame.plate", foot);
+    let side = face(&s, "Rail", [0.0, 900.0, 20.0], [0.0, 0.0, 1.0]);
+    let joints = json!([{"face": side, "members": [{"body": "Rail"}, {"body": "Rail (2)"}]}]);
+    run(&mut s, "frame.joint_plate", json!({"joints": joints, "reach": 150, "thickness": 10, "body_name": "Lap"}));
+    let fitted = |s: &mut Session| shown(s).into_iter().filter(|b| !b.name.starts_with("Rail")).collect::<Vec<_>>();
+    let before = fitted(&mut s);
+    assert_eq!(before.len(), 3, "{before:?}");
+    let reply = break_at(&mut s, "S", "l1", [0, 300]);
+    assert!(warnings(&reply).is_empty(), "{reply}");
+    all_built(&s);
+    assert_eq!(fitted(&mut s), before);
+    assert_eq!((body(&mut s, "Rail").y, body(&mut s, "Rail (3)").y), ([0.0, 300.0], [300.0, 1020.0]));
+}
+
 /// One stroke of Trim cuts both lines of a sharp corner, and the piece that keeps the id of one is the far one: the
 /// corner keeps its setting all the same.
 #[test]
