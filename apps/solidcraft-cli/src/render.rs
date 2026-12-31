@@ -114,10 +114,18 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
+    // Refused now: the export would only say so after the picture is rendered.
+    if let Some(out) = out.as_deref() {
+        check_out(out)?;
+    }
     if !(1..=3600).contains(&timeout) {
         return Err("render timeout must be 1..3600 seconds".into());
     }
     let out = out.ok_or("render requires --out FILE.png")?;
+    // The export refuses an existing file too, but only once the whole image is rendered.
+    if !overwrite && std::fs::symlink_metadata(&out).is_ok() {
+        return Err(format!("{out} already exists: pass --overwrite to replace it"));
+    }
     let mut session = crate::load(input)?;
     let mut settings = if let Some(name) = setup.as_deref() {
         session.doc.render.setups.get(name).cloned().ok_or("no saved render setup with that name")?
@@ -163,6 +171,18 @@ pub fn run(args: &[String]) -> Result<(), String> {
     rendered
 }
 
+/// Whether the finished picture can be written at `out`: a `.png` name in a folder that exists.
+fn check_out(out: &str) -> Result<(), String> {
+    let path = std::path::Path::new(out);
+    if !path.extension().is_some_and(|x| x.eq_ignore_ascii_case("png")) {
+        return Err(format!("render: --out {out}: the picture is a PNG, so give a name ending .png"));
+    }
+    match path.parent().filter(|folder| !folder.as_os_str().is_empty()) {
+        Some(folder) if !folder.is_dir() => Err(format!("render: --out {out}: there is no folder {}", folder.display())),
+        _ => Ok(()),
+    }
+}
+
 /// Capture the scene, render it (with a fitted camera when `fit_camera`), and export the image to
 /// `out`, waiting at most `timeout` seconds for the job.
 fn render(session: &mut Session, mut params: Value, fit_camera: bool, out: &str, overwrite: bool, timeout: u64) -> Result<(), String> {
@@ -193,5 +213,5 @@ fn render(session: &mut Session, mut params: Value, fit_camera: bool, out: &str,
         return Err(status.error.map_or_else(|| "render cancelled".into(), |e| e.to_string()));
     }
     let exported = session.execute("render.export", &json!({"job":id,"path":out,"overwrite":overwrite})).map_err(|e| e.to_string())?;
-    crate::print_line(&crate::pretty(&json!({"preflight":preflight,"export":exported})))
+    crate::print_picture_reply(session, json!({"preflight":preflight,"export":exported}))
 }

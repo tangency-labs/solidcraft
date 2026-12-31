@@ -1975,14 +1975,21 @@ pub(super) fn graph_g1_curved(
         let mut gm = vec![0.0; free * free];
         let mut gv = vec![0.0; free];
         let mut trace = 0.0;
+        // (each element's terms in the rows' order, a row at a time)
+        for row in bm.chunks_exact(free.max(1)).take(le) {
+            for (a, &x) in row.iter().enumerate() {
+                let sums = gm.get_mut(a * free + a..(a + 1) * free);
+                let right = row.get(a..).ok_or_else(past_table)?;
+                for (s, &y) in sums.ok_or_else(past_table)?.iter_mut().zip(right) {
+                    *s += x * y;
+                }
+            }
+        }
         for a in 0..free {
             for b in a..free {
-                let mut s = 0.0;
-                for i in 0..le {
-                    s += el(&bm, i * free + a)? * el(&bm, i * free + b)?;
-                }
-                *el_mut(&mut gm, b * free + a)? = 2.0 * s;
-                *el_mut(&mut gm, a * free + b)? = 2.0 * s;
+                let s = 2.0 * el(&gm, a * free + b)?;
+                *el_mut(&mut gm, b * free + a)? = s;
+                *el_mut(&mut gm, a * free + b)? = s;
             }
             let mut s = 0.0;
             for i in 0..le {

@@ -79,17 +79,16 @@ fn to_sketch(s: &mut Session, p: &Value) -> Result<Value> {
     // placed through the frame's corners (stretched, turned and mirrored as shown).
     let anchored = canvas.anchor.as_ref().and_then(|a| {
         let frame = s.doc.canvas_anchor_frame(&canvas, a, &s.model.state()).ok()?;
-        match s.doc.feature(a.sketch).map(|f| &f.kind) {
-            Some(solidcraft_doc::FeatureKind::Sketch { plane, .. }) => Some((plane.clone(), frame)),
-            _ => None,
-        }
+        let feature = s.doc.feature(a.sketch)?;
+        let solidcraft_doc::FeatureKind::Sketch { plane, sketch } = &feature.kind else { return None };
+        Some((plane.clone(), sketch.plane_translation.map(|by| (feature.component, by)), frame))
     });
     // Image pixels -> canvas plane: width as the canvas, centred, turned and mirrored like it.
     let sc = match &anchored {
-        Some((_, [bl, br, _, _])) => (*br - *bl).len() / w as f64,
+        Some((_, _, [bl, br, _, _])) => (*br - *bl).len() / w as f64,
         None => canvas.width / w as f64,
     };
-    let placement = TracePlacement::new(&canvas, anchored.as_ref().map(|(_, k)| *k), [w, h]);
+    let placement = TracePlacement::new(&canvas, anchored.as_ref().map(|(_, _, k)| *k), [w, h]);
     let tf = |q| placement.point(q);
     let whole = region.is_none();
     let (ink, threshold) = match region {
@@ -146,12 +145,25 @@ fn to_sketch(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let name = str_(p, "name").map(str::to_string).unwrap_or_else(|| s.doc.free_sketch_name(&format!("{} sketch", canvas.name)));
-    let plane = anchored.map_or_else(|| canvas.plane.clone(), |(plane, _)| plane);
-    let r = super::sketch::create_sketch_with_plane(s, &json!({ "name": name }), plane, None)?;
-    // `sketch.create` always reports the id of the sketch it made.
-    let id = r.get("sketch").and_then(Value::as_u64).ok_or_else(|| bad(cmd, "could not start a sketch on the canvas"))?;
-    // A sketch takes its name trimmed, and a blank one is numbered: the reply says what it is called.
-    let name = r.get("name").and_then(Value::as_str).map_or(name, str::to_string);
+    let (mut plane, offset) = match anchored {
+        Some((plane, offset, _)) => (plane, offset),
+        None => (canvas.plane.clone(), None),
+    };
+    // The frame corners are sketch-local. Carry the captured plane and its offset into
+    // the trace's component together, so a turned part turns the picture too.
+    let translation = match offset {
+        Some((owner, by)) if owner != s.active_component => {
+            let inverse = solidcraft_doc::mat_inverse(&s.active_component_frame()).ok_or_else(|| bad(cmd, "the target's frame is not invertible"))?;
+            let change = solidcraft_doc::mat_mul(&inverse, &s.design_document().component_transform(owner));
+            solidcraft_doc::reframe_plane_placements(&mut plane, &change, |_| solidcraft_doc::IDENTITY)?;
+            solidcraft_doc::map_plane_ref(&change, &mut plane);
+            Some(solidcraft_doc::apply_vector(&change, by))
+        }
+        Some((_, by)) => Some(by),
+        None => None,
+    };
+    let made = super::sketch::sketch_on_plane_with_translation(s, &json!({ "name": name }), plane, None, translation)?;
+    let (id, name) = (made.sketch, made.name);
     let tol = (sc * 0.01).max(1e-6);
     let made = super::sketch::edit_solve(s, &json!({}), cmd, false, |sk, _| {
         let (cs, _) = super::sketch_import::add_geometry(sk, &geom, &|q| q, 1.0, tol)?;
@@ -177,8 +189,7 @@ fn pick(s: &Session, p: &Value, cmd: &str) -> Result<Canvas> {
     let all = &s.doc.canvases;
     let found = match p.get("canvas") {
         None | Some(Value::Null) => all.last(),
-        Some(Value::Number(n)) => all.iter().find(|c| c.id.to_string() == n.to_string()),
-        Some(Value::String(x)) => all.iter().find(|c| c.id.to_string() == *x || c.name == *x),
+        Some(key @ (Value::Number(_) | Value::String(_))) => super::sketch_canvas::index_of(s, key, cmd)?.and_then(|i| all.get(i)),
         _ => return Err(bad(cmd, "`canvas` must be an id or a name")),
     };
     found.cloned().ok_or_else(|| {
