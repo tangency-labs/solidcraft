@@ -13,6 +13,72 @@ use solidcore::math::det;
 
 const MM: Units = Units { len: 1.0, ang: 1.0 };
 
+/// Stored vertex balls can reach a candidate pole even when its incident curve tube clears it.
+#[test]
+fn sphere_frame_excludes_incident_vertex_zones() {
+    use solidcore_record::brep::{Brep, Curve, Edge, EdgeUseRef, Frame, Vertex};
+    let support = Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] };
+    let tilted = Frame { x_axis: [0.8, 0.0, -0.6], ..support.clone() };
+    let tolerance = 0.1;
+    let mut record =
+        Brep { version: solidcore_record::brep::VERSION, tolerance, regions: vec![], shells: vec![], faces: vec![], edges: vec![], vertices: vec![] };
+    for (v, z) in [(0, -4.0), (1, 4.0)] {
+        record.vertices.push(Vertex { point: [3.0, 0.0, z], tolerance });
+        record.edges.push(Edge {
+            curve: Curve::Circle { frame: Frame { origin: [0.0, 0.0, z], ..support.clone() }, radius: 3.0 },
+            nurbs: None,
+            interval: [0.0, 2.0 * PI],
+            vertices: [v, v],
+            tolerance,
+            uses: vec![EdgeUseRef { face: 1, r#loop: 0, position: v, upper: true }],
+        });
+    }
+    let candidates = [(1, support.clone(), 3.0)];
+    let edges: Vec<_> = record.edges.iter().collect();
+    assert_eq!(crate::kernel::sphere_frame(&tilted, 5.0, &candidates, &edges, &record), support);
+    let full_ball = (0.25_f64, 0.075_f64);
+    assert!(full_ball.0 > 2.0 * tolerance);
+    let native_gap = (0.12_f64, 0.075_f64);
+    assert!((native_gap.0 - native_gap.1).abs() < tolerance / 2.0);
+    let mut cases = vec![(0.15_f64, 0.0_f64, false), (full_ball.0, full_ball.1, false), (native_gap.0, native_gap.1, false)];
+    assert!(cases.iter().all(|(_, vertex_x, _)| vertex_x.abs() < tolerance));
+    let rounding = solidcore::nurbs::math::gamma(64) * 5.0;
+    let guarded = tolerance + rounding;
+    for vertex_x in [
+        f64::from_bits(tolerance.to_bits() - 1),
+        tolerance,
+        f64::from_bits(tolerance.to_bits() + 1),
+        f64::from_bits(guarded.to_bits() - 1),
+        guarded,
+        f64::from_bits(guarded.to_bits() + 1),
+    ] {
+        cases.push((native_gap.0, vertex_x, false));
+    }
+    cases.push((native_gap.0, tolerance + 32.0 * rounding, true));
+    for sign in [-1.0, 1.0] {
+        for &(curve_x, vertex_x, clear) in &cases {
+            assert!((curve_x - vertex_x).abs() <= 2.0 * tolerance);
+            assert!(curve_x > tolerance);
+            let mut blocked = record.clone();
+            let z = sign * 5.0;
+            blocked.vertices.extend([Vertex { point: [vertex_x, 0.0, z], tolerance }, Vertex { point: [curve_x, 1.0, z], tolerance }]);
+            blocked.edges.push(Edge {
+                curve: Curve::Line { start: [curve_x, 0.0, z], end: [curve_x, 1.0, z] },
+                nurbs: None,
+                interval: [0.0, 1.0],
+                vertices: [2, 3],
+                tolerance,
+                uses: vec![],
+            });
+            let before = blocked.clone();
+            let edges: Vec<_> = blocked.edges.iter().collect();
+            let selected = crate::kernel::sphere_frame(&tilted, 5.0, &candidates, &edges, &blocked);
+            assert_eq!(selected, if clear { support.clone() } else { tilted.clone() }, "pole {sign}, vertex {vertex_x}");
+            assert_eq!(blocked, before);
+        }
+    }
+}
+
 fn file(data: &str) -> Exchange {
     let t = format!("ISO-10303-21;\nHEADER;FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));ENDSEC;\nDATA;\n{data}\nENDSEC;\nEND-ISO-10303-21;\n");
     match p21::parse(&t) {
