@@ -1222,7 +1222,7 @@
   "ai.prefs.allowed_folders_add": "Añadir carpeta…",
   "ai.prefs.allowed_folders_clear": "Borrar todo",
   "ai.prefs.allowed_folders_none": "No se han añadido carpetas extra.",
-  "ai.prefs.allowed_folders_note": "Carpetas extra que el Asistente puede abrir, guardar y leer diseños vinculados (además de la carpeta del diseño abierto). Reconéctese o inicie un chat nuevo para que las herramientas de CLI detecten los cambios.",
+  "ai.prefs.allowed_folders_note": "Carpetas en las que un modelo usado a través de una API puede abrir y guardar diseños y leer diseños vinculados, además de la carpeta del diseño abierto. Los agentes instalados en este equipo pueden abrir y guardar diseños en todas las carpetas a las que usted tiene acceso; las carpetas de esta lista son también las que Claude Code puede leer con sus propias herramientas.",
   "ai.prefs.allowed_folders_remove": "Eliminar carpeta",
   "ai.prefs.availability": "Controles del Asistente",
   "ai.prefs.background_commands": "Ejecutar los comandos del agente en segundo plano",
