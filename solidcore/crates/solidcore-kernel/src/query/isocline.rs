@@ -11,7 +11,7 @@
 //! 3. each curve is cut to the face's trims, the face's edges counting as the face;
 //! 4. the parts are joined where they go on over a seam or a pole ([`shape`]) and made: a line or a
 //!    circle where they are one, else a cubic spline whose distance from the exact curve is
-//!    measured between all its knots.
+//!    measured at five places between each two of its knots.
 //!
 //! Ends that meet on an edge two faces share are made one point, and a curve that runs along
 //! such an edge, found on both, is given once. Curves that go on into one another so are one wire.
@@ -46,7 +46,9 @@ pub struct Request<'a> {
     pub pull: Vec3,
     /// The angle in radians, between a right angle down and up.
     pub angle: f64,
-    /// The largest distance of a spline from the exact curve.
+    /// The largest distance of a spline from the exact curve, measured at five places between each
+    /// two of its knots and not proved between them. An end on an edge that two faces share is taken to
+    /// where the curves of both meet, ten times as far at most.
     pub tol: f64,
 }
 
@@ -90,7 +92,8 @@ pub struct Isoclines {
 }
 
 /// Every curve of the angle on the faces of `request`, exact to rounding for lines and circles and
-/// within [`Request::tol`] else. A face's missing trims in its parameters are made on `b`.
+/// within [`Request::tol`] else. A crease inside a face counts as an edge between two: where the angle
+/// jumps over the one asked for along it, there is no curve. A face's missing trims in its parameters are made on `b`.
 ///
 /// # Errors
 ///
@@ -199,7 +202,7 @@ fn on_face(
             reason: "a surface with no spline form",
         })?;
     let rect = off_the_seams(net, rect);
-    let field = field::Field::new(net, rect, pull * sign, sine)?;
+    let field = field::Field::new(k, net, rect, pull * sign, sine)?;
     let mut found = Found {
         parts: Vec::new(),
         everywhere: field.everywhere(),
@@ -209,17 +212,10 @@ fn on_face(
         return Ok(found);
     }
     let mut arcs = Vec::new();
-    for part in field.parts(rect) {
+    for part in field.parts().iter().copied().enumerate() {
         let got = search::curves(k, &field, part, 0.1 * tol)?;
         for chain in &got.chains {
-            let Some(sides) = shape::Traced::new(&field, chain, 0.1 * tol) else {
-                found.unclear.extend(
-                    (chain.pieces.first())
-                        .and_then(|(p, _)| field.here(p.ends[0], p.ends[1]))
-                        .map(|h| h.point),
-                );
-                continue;
-            };
+            let sides = shape::Traced::new(k, &field, chain, 0.1 * tol, &mut found.unclear)?;
             for traced in &sides {
                 let intervals = if trimmed {
                     on_the_face(k, b, f, traced.uv_curve(&field)?, tol)?
@@ -240,15 +236,18 @@ fn on_face(
         }
     }
     found.parts = shape::joined(arcs, tol);
-    let mut unsure = Vec::new();
-    found.parts.retain_mut(|p| {
-        let made = p.make(&field, tol);
-        if !made {
-            unsure.push(p.first());
+    let mut made: Vec<shape::Part> = Vec::new();
+    for mut part in std::mem::take(&mut found.parts) {
+        if !part.make(k, &field, tol)? {
+            found.unclear.push(part.first());
+        } else if field.parts().len() == 1
+            || !(made.iter_mut()).any(|known| known.takes(&part, tol))
+        {
+            // (a curve along the line between two parts of the search is found in both)
+            made.push(part);
         }
-        made
-    });
-    found.unclear.extend(unsure);
+    }
+    found.parts = made;
     Ok(found)
 }
 

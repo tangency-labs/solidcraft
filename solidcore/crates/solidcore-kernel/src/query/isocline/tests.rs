@@ -309,6 +309,17 @@ fn v3(p: [f64; 3]) -> Vec3 {
 /// The sheet `z = h(x, y)` over the square of half side `a`, `h` a polynomial of degree 4 at most
 /// in each: its control points by interpolation.
 fn sheet(k: &mut Kernel, a: f64, spans: usize, h: impl Fn(f64, f64) -> f64) -> Brep {
+    sheet_in(k, [Vec3::X, Vec3::Y, Vec3::Z], a, spans, h)
+}
+
+/// [`sheet`] with its x, y and z along the unit vectors `axes`.
+fn sheet_in(
+    k: &mut Kernel,
+    axes: [Vec3; 3],
+    a: f64,
+    spans: usize,
+    h: impl Fn(f64, f64) -> f64,
+) -> Brep {
     // Bezier coefficients of a quartic from its values at 0, 1/4, .. 1
     let fit = |f: &dyn Fn(f64) -> f64| -> [f64; 5] {
         let y: Vec<f64> = (0..5).map(|i| f(f64::from(i) / 4.0)).collect();
@@ -336,7 +347,8 @@ fn sheet(k: &mut Kernel, a: f64, spans: usize, h: impl Fn(f64, f64) -> f64) -> B
                 let net = fit(&|t| columns[(t * 4.0).round() as usize][p]);
                 for (q, z) in net.iter().enumerate() {
                     let (x, y) = (x0 + side * p as f64 / 4.0, y0 + side * q as f64 / 4.0);
-                    rows[4 * i + p][4 * j + q] = CPoint::new(x, y, *z, NOW);
+                    let at = axes[0] * x + axes[1] * y + axes[2] * *z;
+                    rows[4 * i + p][4 * j + q] = CPoint::new(at.x, at.y, at.z, NOW);
                 }
             }
         }
@@ -468,6 +480,159 @@ fn a_flat_that_bends_up_has_its_border() {
     );
     assert_eq!(count(&found), [0, 1], "{found:#?}");
     assert!((found.curves[0].shape.at(0.5).x - 5.0).abs() < 1e-9);
+}
+
+/// A bowl that opens along the diagonal of the axes, pulled along it: `z = r^2 / 40` is met where its
+/// slope `r / 20` is the angle's cotangent, on one circle, whatever the angle.
+#[test]
+fn a_bowl_along_the_diagonal_has_its_circle() {
+    let k = &mut Kernel::default();
+    let up = v(1.0, 1.0, 1.0).unitize().unwrap();
+    let x = v(1.0, -1.0, 0.0).unitize().unwrap();
+    let mut b = sheet_in(k, [x, up.cross(x), up], 10.0, 1, |x, y| {
+        (x * x + y * y) / 40.0
+    });
+    for sign in [1.0, -1.0] {
+        for r in [8.0, 5.0, 2.0] {
+            let degrees = f64::atan2(20.0, r).to_degrees();
+            let found = find(k, &mut b, up * sign, sign * degrees);
+            assert_eq!(count(&found), [1, 0], "{sign} {r}: {found:#?}");
+            is_circle(&found.curves[0].shape, up * (r * r / 40.0), up, r);
+        }
+    }
+}
+
+/// Two gutters side by side in one face, `(x + 1/2)^2` left of 0 and `(x - 1/2)^2` right of it, meet in a
+/// crease: against x each has the angle 0 on its floor. The slope jumps from 1 to -1 over the
+/// crease, past every angle between, which neither side has there.
+#[test]
+fn a_crease_inside_a_face_hides_no_curve() {
+    let k = &mut Kernel::default();
+    let mut b = sheet(k, 1.0, 2, |x, _| (x.abs() - 0.5).powi(2));
+    assert_eq!(faces(&b).len(), 1);
+    // the slope 2 (|x| - 1/2) toward the outside is s where the normal's part along x is
+    // -s / sqrt(1 + s^2): on the right at 1/2 + s / 2, on the left at -1/2 + s / 2
+    for s in [0.0, 0.4, -0.4] {
+        let found = find(k, &mut b, v(1.0, 0.0, 0.0), -f64::atan(s).to_degrees());
+        assert_eq!(count(&found), [0, 2], "{s}: {found:#?}");
+        let mut xs = Vec::new();
+        for c in &found.curves {
+            let Shape::Line { start, end } = c.shape else {
+                panic!("{c:?}")
+            };
+            assert!((start.x - end.x).abs() < 1e-9 && (start.distance(end) - 2.0).abs() < 1e-6);
+            xs.push(start.x);
+        }
+        xs.sort_by(f64::total_cmp);
+        for (x, want) in xs.iter().zip([-0.5, 0.5]) {
+            assert!((x - want - 0.5 * s).abs() < 1e-9, "{s}: {xs:?}");
+        }
+    }
+    // a ridge `z = x^2 / 4 - |x|` has the slope 1 on both sides of its crease and less beyond: one curve
+    let mut b = sheet(k, 1.0, 2, |x, _| x * x / 4.0 - x.abs());
+    let found = find(k, &mut b, v(0.0, 0.0, 1.0), 45.0);
+    assert_eq!(count(&found), [0, 1], "{found:#?}");
+    assert!(along(&found.curves[0].shape, 4).all(|p| p.x.abs() < 1e-9 && p.z.abs() < 1e-9));
+}
+
+/// A sheet tilted by 1e-10 comes near the angle 0 and has it nowhere: its sides are no curves. One
+/// that bends as little has it on the one line where its slope is zero. Where a sheet does bend, a
+/// side that misses the angle by as little is the curve, for it is nearer to it than the tolerance.
+#[test]
+fn a_side_that_only_comes_near_the_angle_is_no_curve() {
+    let k = &mut Kernel::default();
+    let mut b = sheet(k, 1.0, 1, |x, _| 1e-10 * x);
+    let found = find(k, &mut b, v(1.0, 0.0, 0.0), 0.0);
+    assert!(found.curves.is_empty(), "{found:#?}");
+    assert_eq!(found.faces, [OnFace::Nowhere]);
+    let mut b = sheet(k, 1.0, 1, |x, _| 1e-10 * x * x);
+    let found = find(k, &mut b, v(1.0, 0.0, 0.0), 0.0);
+    assert_eq!(count(&found), [0, 1], "{found:#?}");
+    assert!(along(&found.curves[0].shape, 4).all(|p| p.x.abs() < 1e-4));
+    // the slope (x + 1) / 10 + 1e-10 is zero 1e-9 outside the side x = -1
+    let bent = |x: f64, _| (x + 1.0).powi(2) / 20.0 + 1e-10 * (x + 1.0);
+    let mut b = sheet(k, 1.0, 1, bent);
+    let found = find(k, &mut b, v(1.0, 0.0, 0.0), 0.0);
+    assert_eq!(count(&found), [0, 1], "{found:#?}");
+    assert!(along(&found.curves[0].shape, 4).all(|p| (p.x + 1.0).abs() < TOL));
+}
+
+/// Two curves that cross at `(c, c)` with a third, a small oval, right beside the crossing. With
+/// `X = x - c` and `Y = y - c` the sheet's slope along x is
+/// `1000 X Y ((X - a)^2 + (Y - a)^2 - r^2)`: zero on two lines and on the circle of radius r.
+#[test]
+fn an_oval_beside_a_crossing_is_found() {
+    let k = &mut Kernel::default();
+    let c = 0.736_933_59;
+    for (a, r) in [(0.003, 0.0008), (0.002, 0.0005)] {
+        let mut b = sheet(k, 1.0, 1, |x, y| {
+            let (x, y) = (x - c, y - c);
+            let square = a * a + (y - a).powi(2) - r * r;
+            1000.0 * y * (x.powi(4) / 4.0 - 2.0 * a * x.powi(3) / 3.0 + square * x * x / 2.0)
+        });
+        let faces = faces(&b);
+        let request = Request {
+            faces: &faces,
+            pull: v(1.0, 0.0, 0.0),
+            angle: 0.0,
+            tol: TOL,
+        };
+        let found = isoclines(k, &mut b, &request).unwrap();
+        assert_eq!(count(&found)[0], 1, "{a}: {found:#?}");
+        // The net's own rounding, 1e-12 of its height, moves the two lines by 1e-11 over their
+        // distance from the crossing: where that is more than the tolerance the lines may end, and
+        // then the place is reported.
+        let open: f64 = (found.curves.iter())
+            .filter(|c| !c.shape.is_closed())
+            .map(|c| c.shape.length())
+            .sum();
+        let near = |p: Vec3| p.distance(v(c, c, 0.0)) < 1e-3;
+        assert!(open > 4.0 - 4e-3, "{a}: {open}");
+        assert!(
+            open > 4.0 - 1e-5 || !found.unclear.is_empty(),
+            "{a}: {open}"
+        );
+        assert!(
+            found.unclear.iter().all(|(_, p)| near(*p)),
+            "{a}: {found:#?}"
+        );
+        for f in &found.curves {
+            if f.shape.is_closed() {
+                let off = |p: Vec3| (p.x - c - a).hypot(p.y - c - a) - r;
+                assert!(along(&f.shape, 100).all(|p| off(p).abs() < TOL), "{f:?}");
+                assert!((f.shape.length() - TAU * r).abs() < 1e-4, "{f:?}");
+            } else {
+                let on = |p: Vec3| (p.x - c).abs().min((p.y - c).abs());
+                assert!(along(&f.shape, 100).all(|p| on(p) < TOL), "{f:?}");
+            }
+        }
+    }
+}
+
+/// A cancelled call stops, also while it makes its patches and its splines.
+#[test]
+fn a_cancelled_call_stops() {
+    let k = &mut Kernel::default();
+    let b = sheet(k, 8.0, 3, |x, y| {
+        ((x * x - 25.0).powi(2) + y * y / 4.0) / 100.0
+    });
+    let surface = b.face(faces(&b)[0].0).unwrap().surface.clone().unwrap();
+    let net = with_nurb(k, &surface).unwrap();
+    let net = net.as_ref().and_then(|n| n.gw_nurb()).unwrap();
+    let whole = [-8.0, 8.0, -8.0, 8.0];
+    let field = field::Field::new(k, net, whole, v(1.0, 0.0, 0.0), 0.0).unwrap();
+    let got = search::curves(k, &field, (0, whole), 0.1 * TOL).unwrap();
+    let mut unclear = Vec::new();
+    let traced = shape::Traced::new(k, &field, &got.chains[0], 0.1 * TOL, &mut unclear).unwrap();
+    assert!(unclear.is_empty() && traced.len() == 1);
+    let mut part = traced[0].arc(&field, traced[0].range()).unwrap();
+    let mut stopped = Kernel::default();
+    let token = crate::kernel::CancelToken::new();
+    token.cancel();
+    stopped.set_cancel_token(token);
+    assert!(field::Field::new(&stopped, net, whole, v(1.0, 0.0, 0.0), 0.0).is_err());
+    assert!(shape::Traced::new(&stopped, &field, &got.chains[0], 0.1 * TOL, &mut unclear).is_err());
+    assert!(part.make(&stopped, &field, TOL).is_err());
 }
 
 /// On a sheet of hills drawn at random, every change of the angle's side between neighbours of a

@@ -7,8 +7,8 @@
 //!   sides of the part, whose own crossings are isolated the same way;
 //! - a crossing of two branches at a point where the angle is reached and changes in no
 //!   direction (a lying torus seen square to its axis has four). That exactly four branches leave the
-//!   small box round it is proved on the box's sides; that they meet at the point, and nothing
-//!   else is inside, is measured on smaller boxes.
+//!   small box round it is proved on the box's sides, and that no other curve is inside by
+//!   how the angle bends ([`Field::is_a_crossing`]); that the four meet at the point is measured.
 //!
 //! A part that is none of these when it has become too small is reported with its place, as
 //! is an end of a graph that nothing goes on from. So no curve is lost without a word.
@@ -61,6 +61,8 @@ pub(super) enum Shape {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Piece {
     pub shape: Shape,
+    /// The part of the field it was found in ([`Field::zone`]).
+    pub zone: usize,
     pub range: [f64; 2],
     /// Its ends in the parameters, at the ends of the range.
     pub ends: [[f64; 2]; 2],
@@ -130,9 +132,10 @@ fn root(f: impl Fn(f64) -> f64, mut a: f64, mut b: f64) -> Option<f64> {
 }
 
 impl Piece {
-    fn new(field: &Field, shape: Shape, range: [f64; 2]) -> Option<Self> {
+    fn new(field: &Field, zone: usize, shape: Shape, range: [f64; 2]) -> Option<Self> {
         let mut piece = Self {
             shape,
+            zone,
             range,
             ends: [[0.0; 2]; 2],
         };
@@ -152,6 +155,7 @@ impl Piece {
     }
 
     fn solve(&self, field: &Field, t: f64) -> Option<[f64; 2]> {
+        let field = field.zone(self.zone);
         match self.shape {
             Shape::Side { run, other } => Some(run.uv(t, other)),
             Shape::Graph {
@@ -192,6 +196,7 @@ impl Piece {
         t: f64,
         lean: f64,
     ) -> Option<([f64; 2], Here, [f64; 2], Vec3)> {
+        let field = field.zone(self.zone);
         let mut uv = self.at(field, t)?;
         let toward = self.at(field, lean)?;
         let mut here = field.here(uv, toward)?;
@@ -266,17 +271,24 @@ pub(super) struct Found {
 struct Search<'a> {
     kernel: &'a Kernel,
     field: &'a Field,
+    zone: usize,
     whole: Rect,
     pieces: Vec<Piece>,
     unclear: Vec<[f64; 2]>,
 }
 
-/// Every curve of the angle on `rect`, whose sides lie on it within `tol` in space count as curves
-/// themselves.
-pub(super) fn curves(kernel: &Kernel, field: &Field, rect: Rect, tol: f64) -> Result<Found> {
+/// Every curve of the angle on `rect`, the part `zone` of `field`; its sides that lie on it within
+/// `tol` in space count as curves themselves.
+pub(super) fn curves(
+    kernel: &Kernel,
+    field: &Field,
+    (zone, rect): (usize, Rect),
+    tol: f64,
+) -> Result<Found> {
     let mut search = Search {
         kernel,
-        field,
+        field: field.zone(zone),
+        zone,
         whole: rect,
         pieces: Vec::new(),
         unclear: Vec::new(),
@@ -310,6 +322,7 @@ impl Search<'_> {
             };
             let mut farthest = 0.0_f64;
             let mut longest = 0.0_f64;
+            let mut near = true;
             let on = (0..=SAMPLES).all(|i| {
                 let t = range[0] + (range[1] - range[0]) * i as f64 / SAMPLES as f64;
                 let uv = run.uv(t, out);
@@ -328,9 +341,13 @@ impl Search<'_> {
                 if across != 0.0 && here.off.abs() > 1e-9 {
                     farthest = farthest.max((here.off / across).abs());
                 }
-                here.off.abs() <= 1e-9 || (here.off.abs() <= 1e-4 && here.distance() <= tol)
+                let close = here.off.abs() <= 1e-4 && here.distance() <= tol;
+                near &= close;
+                close || here.off.abs() <= 1e-9
             });
-            if !on {
+            // An angle that hardly changes is close to the one asked for without reaching it: such a side
+            // is no curve where it is proved to meet the angle at single points or nowhere.
+            if !on || (!near && self.crossings(run, range, out).is_some()) {
                 continue;
             }
             // begin where the angle is clear of the side's own
@@ -358,6 +375,7 @@ impl Search<'_> {
             }
             self.pieces.push(Piece {
                 shape: Shape::Side { run, other: out },
+                zone: self.zone,
                 range,
                 ends: [run.uv(range[0], out), run.uv(range[1], out)],
             });
@@ -421,6 +439,7 @@ impl Search<'_> {
                 run,
                 other: [(x - d).max(a), (x + d).min(b)],
             },
+            zone: self.zone,
             range: [from, to],
             ends: [run.uv(from, x), run.uv(to, x)],
         })
@@ -544,7 +563,8 @@ impl Search<'_> {
                 continue;
             };
             let mut at: Vec<f64> = low.into_iter().chain(high).chain(range).collect();
-            // and where the patch changes, as the curve may turn a corner there
+            // and where the patch changes, as the curve may turn a corner there (a line that cannot
+            // be told, as where the curve runs along it, only leaves the piece whole)
             let [us, vs] = self.field.breaks();
             let (own, across) = match run {
                 Run::U => (us, vs),
@@ -571,7 +591,7 @@ impl Search<'_> {
                 if product.is_nan() || product >= 0.0 {
                     return true;
                 }
-                let piece = Piece::new(self.field, Shape::Graph { run, other }, [a, b]);
+                let piece = Piece::new(self.field, self.zone, Shape::Graph { run, other }, [a, b]);
                 pieces.extend(piece);
                 piece.is_some()
             });
@@ -595,19 +615,48 @@ impl Search<'_> {
             f64::min(c[0] - r[0], r[1] - c[0]),
             f64::min(c[1] - r[2], r[3] - c[1]),
         ];
-        for ((h, room), run) in half.iter_mut().zip(room).zip([Run::U, Run::V]) {
+        for (h, room) in half.iter_mut().zip(room) {
             *h = h.min(0.9 * room);
-            let [a, b] = run.range(&whole);
-            if *h < LEAST_BOX * (b - a) {
-                return None;
-            }
         }
+        // a smaller box where the proof does not hold for this one
+        let (k, mut branches) = loop {
+            for (h, run) in half.iter().zip([Run::U, Run::V]) {
+                let [a, b] = run.range(&whole);
+                if *h < LEAST_BOX * (b - a) {
+                    return None;
+                }
+            }
+            if let Some(found) = self.boxed(c, half) {
+                break found;
+            }
+            half = half.map(|h| 0.25 * h);
+        };
+        self.pieces.append(&mut branches);
+        Some(
+            [
+                [r[0], k[0], r[2], r[3]],
+                [k[1], r[1], r[2], r[3]],
+                [k[0], k[1], r[2], k[2]],
+                [k[0], k[1], k[3], r[3]],
+            ]
+            .into_iter()
+            .filter(|r| r[0] < r[1] && r[2] < r[3])
+            .collect(),
+        )
+    }
+
+    /// The box of the half sizes `half` round the crossing `c` and its four branches, where nothing else
+    /// is in it.
+    fn boxed(&self, c: [f64; 2], half: [f64; 2]) -> Option<(Rect, Vec<Piece>)> {
         let k = [
             c[0] - half[0],
             c[0] + half[0],
             c[1] - half[1],
             c[1] + half[1],
         ];
+        if !self.field.is_a_crossing(&k, c) {
+            return None;
+        }
         // the four sides, in the order `on_box` goes round
         let mut places = Vec::new();
         for (side, run, x, forward) in [
@@ -626,7 +675,7 @@ impl Search<'_> {
         let &[w0, w1, w2, w3] = places.as_slice() else {
             return None;
         };
-        // on smaller boxes too, four changes of sign and no more
+        // on smaller boxes too, four changes of sign: the branches meet
         for size in [1.0, 0.5, 0.25] {
             const ROUND: usize = 96;
             let off = |i: usize| {
@@ -645,20 +694,9 @@ impl Search<'_> {
                 half,
                 from,
             };
-            branches.push(Piece::new(self.field, shape, [0.0, 1.0])?);
+            branches.push(Piece::new(self.field, self.zone, shape, [0.0, 1.0])?);
         }
-        self.pieces.append(&mut branches);
-        Some(
-            [
-                [r[0], k[0], r[2], r[3]],
-                [k[1], r[1], r[2], r[3]],
-                [k[0], k[1], r[2], k[2]],
-                [k[0], k[1], k[3], r[3]],
-            ]
-            .into_iter()
-            .filter(|r| r[0] < r[1] && r[2] < r[3])
-            .collect(),
-        )
+        Some((k, branches))
     }
 
     /// A point inside `r` where the angle is reached and changes in no direction.

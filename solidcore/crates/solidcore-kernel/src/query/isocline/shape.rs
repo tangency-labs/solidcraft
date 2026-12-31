@@ -2,7 +2,8 @@
 //!
 //! A curve is kept as [`Span`]s: a stretch of a [`Piece`] with the exact point and tangent at both of
 //! its ends. Every point asked for between is solved on the surface again, so nothing here is
-//! approximated before [`Part::make`], which measures what it makes.
+//! approximated before [`Part::make`], which measures what it makes: at five places of every span of the
+//! finished spline. Between them its distance from the exact curve is not proved.
 
 use std::f64::consts::TAU;
 
@@ -10,11 +11,13 @@ use super::field::{Field, Run};
 use super::search::{Chain, Piece};
 use crate::curve::curve::Curve as KernelCurve;
 use crate::error::Result;
+use crate::kernel::Kernel;
 use crate::math::{det, Vec3};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::crv_basic::Curve as Nurb;
 use crate::nurbs::math::{CPoint, NOW, NOZ};
 
+const OP: &str = "query::isocline::shape";
 /// Two directions this far apart (radians) go on smoothly.
 const SMOOTH: f64 = 1e-4;
 /// A line or a circle is recognised from points this near it (mm).
@@ -500,6 +503,7 @@ impl Span {
 
     /// Whether [`Span::bezier`] keeps to the exact curve within `tol` and to the angle.
     fn fits(&self, field: &Field, tol: f64) -> Option<bool> {
+        let field = field.zone(self.piece.zone);
         let (bezier, _) = self.bezier();
         for i in 1..6 {
             let x = f64::from(i) / 6.0;
@@ -550,36 +554,62 @@ pub(super) struct Traced {
     spans: Vec<Span>,
 }
 
-/// `spans`, each parted until `ok` holds.
+/// `spans`, each parted until `ok` holds, and `None` in the place of one where it never does.
 fn refined(
+    k: &Kernel,
     field: &Field,
     spans: impl IntoIterator<Item = Span>,
     ok: impl Fn(&Span) -> Option<bool>,
-) -> Option<Vec<Span>> {
+) -> Result<Vec<Option<Span>>> {
     let mut out = Vec::new();
     for span in spans {
+        let known = out.len();
         let mut open = vec![(span, 0)];
         while let Some((span, depth)) = open.pop() {
-            if ok(&span)? {
-                out.push(span);
+            k.check_cancelled(OP)?;
+            let fits = ok(&span);
+            if fits == Some(true) {
+                out.push(Some(span));
                 continue;
             }
-            if depth >= DEEPEST {
-                return None;
-            }
-            let [a, b] = span.halves(field)?;
+            let halves = || span.halves(field);
+            let Some([a, b]) = (fits.is_some() && depth < DEEPEST).then(halves).flatten() else {
+                out.truncate(known);
+                out.push(None);
+                break;
+            };
             open.push((b, depth + 1));
             open.push((a, depth + 1));
         }
     }
-    Some(out)
+    Ok(out)
 }
 
 impl Traced {
     /// The stretches of `chain`, so short that a cubic in the parameters keeps to it within
-    /// `tol` in space; `None` where a point of it cannot be solved. A chain over the seam of a
-    /// closed surface comes in one part for each side of it.
-    pub(super) fn new(field: &Field, chain: &Chain, tol: f64) -> Option<Vec<Self>> {
+    /// `tol` in space. A chain over the seam of a closed surface comes in one part for each side of
+    /// it, one with a stretch that cannot be solved in the parts beside it, and `unclear` gets a
+    /// point there.
+    pub(super) fn new(
+        k: &Kernel,
+        field: &Field,
+        chain: &Chain,
+        tol: f64,
+        unclear: &mut Vec<Vec3>,
+    ) -> Result<Vec<Self>> {
+        let ok = |span: &Span| {
+            let field = field.zone(span.piece.zone);
+            let m = 0.5 * (span.t[0] + span.t[1]);
+            let exact = span.piece.at(field, m)?;
+            let made = span.uv(0.5);
+            Some(
+                field
+                    .here(exact, made)?
+                    .point
+                    .distance(field.here(made, exact)?.point)
+                    <= tol,
+            )
+        };
         let mut spans = Vec::new();
         for (piece, forward) in &chain.pieces {
             let [a, b] = piece.range;
@@ -592,23 +622,25 @@ impl Traced {
             };
             for w in steps.windows(2) {
                 if let [x, y] = *w {
-                    spans.push(Span::new(field, piece, at(x), at(y))?);
+                    let made = match Span::new(field, piece, at(x), at(y)) {
+                        Some(span) => refined(k, field, [span], ok)?,
+                        None => vec![None],
+                    };
+                    if made.iter().any(Option::is_none) {
+                        // (the middle of a crossing, where it is one)
+                        let uv = piece.ends[0];
+                        let here = field.zone(piece.zone).here(uv, piece.ends[1]);
+                        let near =
+                            |p: &Vec3| here.as_ref().is_some_and(|h| h.point.distance(*p) <= tol);
+                        if !unclear.iter().any(near) {
+                            unclear.extend(here.as_ref().map(|h| h.point));
+                        }
+                    }
+                    spans.extend(made);
                 }
             }
         }
-        let spans = refined(field, spans, |span| {
-            let m = 0.5 * (span.t[0] + span.t[1]);
-            let exact = span.piece.at(field, m)?;
-            let made = span.uv(0.5);
-            Some(
-                field
-                    .here(exact, made)?
-                    .point
-                    .distance(field.here(made, exact)?.point)
-                    <= tol,
-            )
-        })?;
-        // the parts between the seams
+        // the parts between the seams and the stretches left out
         let turn = |s: &Span| {
             let m = |i: usize| {
                 let [a, b] = &s.ends;
@@ -621,6 +653,10 @@ impl Traced {
         let mut out: Vec<Self> = Vec::new();
         let mut last = None;
         for span in spans {
+            let Some(span) = span else {
+                last = None;
+                continue;
+            };
             let now = turn(&span);
             match out.last_mut() {
                 Some(part) if last == Some(now) => part.spans.push(span),
@@ -636,7 +672,7 @@ impl Traced {
                 s = end;
             }
         }
-        Some(out)
+        Ok(out)
     }
 
     pub(super) fn range(&self) -> [f64; 2] {
@@ -815,6 +851,16 @@ impl Part {
         self.spans.first().map_or(Vec3::ZERO, |s| s.ends[0].point)
     }
 
+    /// Whether `other` is the same curve as this one ([`same`]), which is then the longer of the two.
+    pub(super) fn takes(&mut self, other: &Self, tol: f64) -> bool {
+        let mut shape = self.shape();
+        let same = same(&mut shape, other, tol);
+        if same && self.made.as_ref() != Some(&shape) {
+            self.clone_from(other);
+        }
+        same
+    }
+
     pub(super) fn shape(&self) -> Shape {
         self.made.clone().unwrap_or_else(|| Shape::Line {
             start: self.first(),
@@ -823,11 +869,12 @@ impl Part {
     }
 
     /// Makes the curve within `tol` of the exact one; `false` where that did not succeed.
-    pub(super) fn make(&mut self, field: &Field, tol: f64) -> bool {
-        self.made = self
-            .exact(field)
-            .or_else(|| self.spline(field, tol).map(Shape::Spline));
-        self.made.is_some()
+    pub(super) fn make(&mut self, k: &Kernel, field: &Field, tol: f64) -> Result<bool> {
+        self.made = match self.exact(field) {
+            Some(exact) => Some(exact),
+            None => self.spline(k, field, tol)?.map(Shape::Spline),
+        };
+        Ok(self.made.is_some())
     }
 
     /// The line or the circle it is.
@@ -838,7 +885,7 @@ impl Part {
             for x in [0.25, 0.5, 0.75] {
                 let t = span.t[0] + (span.t[1] - span.t[0]) * x;
                 let uv = span.piece.at(field, t)?;
-                points.push(field.here(uv, uv)?.point);
+                points.push(field.zone(span.piece.zone).here(uv, uv)?.point);
             }
         }
         points.push(self.spans.last()?.ends[1].point);
@@ -892,8 +939,26 @@ impl Part {
         })
     }
 
-    fn spline(&self, field: &Field, tol: f64) -> Option<Spline> {
-        let mut spans = refined(field, self.spans.iter().copied(), |s| s.fits(field, tol))?;
+    fn spline(&self, k: &Kernel, field: &Field, tol: f64) -> Result<Option<Spline>> {
+        // (half the tolerance is left for the joints, which may have been that far apart)
+        let spans = self.spans.iter().copied();
+        let spans = refined(k, field, spans, |s| s.fits(field, 0.5 * tol))?;
+        let spans: Option<Vec<Span>> = spans.into_iter().collect();
+        let Some(spans) = spans.and_then(|spans| self.jointed(spans)) else {
+            return Ok(None);
+        };
+        // measured as it is made, its joints as they are now
+        for span in &spans {
+            k.check_cancelled(OP)?;
+            if span.fits(field, tol) != Some(true) {
+                return Ok(None);
+            }
+        }
+        Ok(self.through(&spans))
+    }
+
+    /// `spans` with one point and one tangent where two of them meet.
+    fn jointed(&self, mut spans: Vec<Span>) -> Option<Vec<Span>> {
         // the points and tangents where spans were joined are the joined ones
         for (mine, end) in [(0, 0), (spans.len().checked_sub(1)?, 1)] {
             let given = if end == 0 {
@@ -918,10 +983,15 @@ impl Part {
                 }
             }
         }
+        Some(spans)
+    }
+
+    /// The spline of `spans`.
+    fn through(&self, spans: &[Span]) -> Option<Spline> {
         let mut points = Vec::new();
         let mut knots = vec![0.0; 2];
         let mut at = 0.0;
-        for span in &spans {
+        for span in spans {
             let ([a, b, c, d], handle) = span.bezier();
             if points.is_empty() {
                 points.push(a);

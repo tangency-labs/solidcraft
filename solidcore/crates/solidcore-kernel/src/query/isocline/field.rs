@@ -12,12 +12,21 @@
 //! `d` whose sides have the angle: a convex set, so one test of the coefficients proves it
 //! for the patch. `F < 0` is proved by a plane that touches the cone and has every coefficient on
 //! its other side.
+//!
+//! A line between two patches along which the normal jumps is a crease. The surface is searched on each
+//! side of it by itself ([`Field::zone`]), as two faces are that meet along an edge: where the
+//! angle jumps over the one looked for there, neither side has it.
+
+use std::collections::BTreeMap;
+
+use cad_geom::interval::Ivl;
 
 use crate::error::{Result, SolidError};
+use crate::kernel::Kernel;
 use crate::math::{det, Vec3};
 use crate::nurbs::math::NOW;
 use crate::nurbs::srf_basic::Surface as Nurb;
-use crate::nurbs::srf_tool::p1::decompose_to_bez;
+use crate::nurbs::srf_tool::p1::decompose_to_bez_with_poll;
 
 const OP: &str = "query::isocline::field::Field::new";
 /// A coefficient this small beside the largest one is rounding.
@@ -27,6 +36,8 @@ const POINT_SIDE: f64 = 1e-11;
 /// How far the angle's defining polynomial may be from zero, beside the normal's length, on a
 /// patch that has the angle everywhere.
 const EVERYWHERE: f64 = 1e-11;
+/// The sine of the normal's turn over a line between two patches from which the line is a crease.
+const CREASE: f64 = 1e-9;
 
 /// A rectangle of parameters `[u0, u1, v0, v1]`.
 pub(super) type Rect = [f64; 4];
@@ -115,6 +126,19 @@ impl Value for Vec3 {
 
 fn unit(v: Vec3) -> Option<Vec3> {
     v.length_and_unit().map(|(_, u)| u)
+}
+
+/// A unit vector square to the unit vector `d`: from the axis `d` has least of, which is never along it.
+fn square_to(d: Vec3) -> Option<Vec3> {
+    let [x, y, z] = [d.x.abs(), d.y.abs(), d.z.abs()];
+    let axis = if x <= y && x <= z {
+        Vec3::X
+    } else if y <= z {
+        Vec3::Y
+    } else {
+        Vec3::Z
+    };
+    unit(axis.cross(d))
 }
 
 fn binomial(n: usize, k: usize) -> f64 {
@@ -265,6 +289,20 @@ impl Net<Vec3> {
         self.all().fold(0.0, |m, x| m.max(x.length()))
     }
 
+    /// An enclosure of its values over `part` of the unit square, by coordinate.
+    fn hull(&self, part: Rect) -> [Ivl; 3] {
+        let pad = ROUNDING * self.largest();
+        let cut = self.cut(part);
+        let side = |of: fn(&Vec3) -> f64| {
+            let (lo, hi) = (cut.all().map(of))
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| {
+                    (lo.min(x), hi.max(x))
+                });
+            Ivl::new(lo - pad, hi + pad)
+        };
+        [side(|p| p.x), side(|p| p.y), side(|p| p.z)]
+    }
+
     /// Without the factors `u`, `1 - u`, `v` and `1 - v` it has.
     fn without_point_sides(mut self) -> Self {
         for _ in 0..2 {
@@ -333,6 +371,79 @@ impl Patch {
                 fraction(v[1], [v0, v1]),
             ]
         })
+    }
+}
+
+/// The normal over a part of a patch and how it changes, enclosed: what tells how the sine of the
+/// angle bends.
+struct Bend {
+    pull: Vec3,
+    normal: [Ivl; 3],
+    first: [[Ivl; 3]; 2],
+    /// Twice along `u`, along both, twice along `v`.
+    second: [[Ivl; 3]; 3],
+}
+
+impl Bend {
+    fn new(p: &Patch, part: Rect, pull: Vec3) -> Self {
+        Self {
+            pull,
+            normal: p.normal.hull(part),
+            first: [p.normal_u.hull(part), p.normal_v.hull(part)],
+            second: [
+                p.normal_u.along_u().hull(part),
+                p.normal_u.along_v().hull(part),
+                p.normal_v.along_v().hull(part),
+            ],
+        }
+    }
+
+    /// An enclosure of the second derivative of the sine `N . d / |N|` along `way`, a direction in the
+    /// patch's fractions.
+    fn along(&self, [a, b]: [f64; 2]) -> Ivl {
+        let of = |x: f64| Ivl::from(x);
+        let sum = |parts: &[(&[Ivl; 3], f64)]| {
+            let mut out = [of(0.0); 3];
+            for (v, by) in parts {
+                for (o, x) in out.iter_mut().zip(*v) {
+                    *o = *o + x.mul_f64(*by);
+                }
+            }
+            out
+        };
+        let dot = |a: &[Ivl; 3], b: &[Ivl; 3]| {
+            (a.iter().zip(b)).fold(of(0.0), |sum, (x, y)| sum + *x * *y)
+        };
+        let size = |a: &[Ivl; 3]| a.iter().fold(of(0.0), |sum, x| sum + x.square());
+        let d = [of(self.pull.x), of(self.pull.y), of(self.pull.z)];
+        let n = &self.normal;
+        let [u, v] = &self.first;
+        let [uu, uv, vv] = &self.second;
+        let once = sum(&[(u, a), (v, b)]);
+        let twice = sum(&[(uu, a * a), (uv, 2.0 * a * b), (vv, b * b)]);
+        let square = size(n);
+        if !square.is_positive() {
+            return Ivl::whole();
+        }
+        let len = square.sqrt();
+        let cube = square * len;
+        let grows = dot(n, &once);
+        let up = dot(n, &d);
+        dot(&twice, &d) / len
+            - (dot(&once, &d) * grows).mul_f64(2.0) / cube
+            - up * (size(&once) + dot(n, &twice)) / cube
+            + (up * grows.square()).mul_f64(3.0) / (cube * square)
+    }
+
+    /// Whether the sine bends up along one direction and down along another all over the part. A
+    /// region on which the angle is met all round and not inside has its largest or smallest sine
+    /// inside, where it bends one way at most: so there is none.
+    fn is_a_saddle(&self, [w, h]: [f64; 2]) -> bool {
+        let (a, c) = (self.along([w, 0.0]).mid(), self.along([0.0, h]).mid());
+        let b = 0.5 * (self.along([w, h]).mid() - a - c);
+        let (sin, cos) = det::sin_cos(0.5 * det::atan2(2.0 * b, a - c));
+        self.along([cos * w, sin * h]).is_positive()
+            && self.along([-sin * w, cos * h]).mul_f64(-1.0).is_positive()
     }
 }
 
@@ -410,12 +521,22 @@ pub(super) struct Field {
     /// The surface's own range in `u` and in `v`; the patches past its end are those from its
     /// start again.
     own: [[f64; 2]; 2],
+    /// The parts to search, and the field of each part's own patches where there are several.
+    parts: Vec<Rect>,
+    zones: Vec<Self>,
 }
 
 impl Field {
     /// The angle of `surface`'s normal to the planes square to `pull` (a unit vector) less the
     /// one of the sine `sine`, over `rect`.
-    pub(super) fn new(surface: &Nurb, rect: Rect, pull: Vec3, sine: f64) -> Result<Self> {
+    pub(super) fn new(
+        k: &Kernel,
+        surface: &Nurb,
+        rect: Rect,
+        pull: Vec3,
+        sine: f64,
+    ) -> Result<Self> {
+        let poll = || k.check_cancelled(OP);
         let mut middle = Vec3::ZERO;
         let mut count = 0.0;
         for c in surface.rows().flatten() {
@@ -437,7 +558,7 @@ impl Field {
             _ => return Err(SolidError::invalid_input(OP, "a surface without knots")),
         };
         // the patches, and past the end of a range those from its start again
-        let decomposed = decompose_to_bez(surface)?;
+        let decomposed = decompose_to_bez_with_poll(surface, poll)?;
         let mut placed = Vec::new();
         for patch in decomposed.iter().flatten() {
             let (Some((u0, u1)), Some((v0, v1))) = (ends(patch.u_knots()), ends(patch.v_knots()))
@@ -452,6 +573,7 @@ impl Field {
             }
         }
         for (patch, own) in placed {
+            poll()?;
             let [u0, u1, v0, v1] = own;
             if !(u0 < rect[1] && u1 > rect[0] && v0 < rect[3] && v1 > rect[2]) {
                 continue;
@@ -504,14 +626,81 @@ impl Field {
             list.sort_by(f64::total_cmp);
             list.dedup();
         }
-        Ok(Self {
+        let mut field = Self {
             patches,
             pull,
             sine,
             middle,
             breaks,
             own,
-        })
+            parts: Vec::new(),
+            zones: Vec::new(),
+        };
+        field.parts = field.parted(rect);
+        if field.parts.len() > 1 {
+            let mut zones = Vec::with_capacity(field.parts.len());
+            for r in &field.parts {
+                poll()?;
+                zones.push(field.within(r));
+            }
+            field.zones = zones;
+        }
+        Ok(field)
+    }
+
+    /// The field of the patches that `r` takes in, for a part of the search: at its sides
+    /// it knows nothing of the patches beyond.
+    fn within(&self, r: &Rect) -> Self {
+        let inside = |p: &&Patch| {
+            let [u0, u1, v0, v1] = p.rect;
+            u0 < r[1] && u1 > r[0] && v0 < r[3] && v1 > r[2]
+        };
+        Self {
+            patches: self.patches.iter().filter(inside).cloned().collect(),
+            breaks: self.breaks.clone(),
+            parts: vec![*r],
+            zones: Vec::new(),
+            ..*self
+        }
+    }
+
+    /// The field that holds for the part `i` of [`Field::parts`].
+    pub(super) fn zone(&self, i: usize) -> &Self {
+        self.zones.get(i).unwrap_or(self)
+    }
+
+    /// The breaks of `u` (of `v` for [`Run::V`]) along which the normal jumps.
+    fn creases(&self, run: Run) -> Vec<f64> {
+        let line = |p: &Patch, at: f64| {
+            p.normal.cut(match run {
+                Run::U => [at, at, 0.0, 1.0],
+                Run::V => [0.0, 1.0, at, at],
+            })
+        };
+        let mut found = Vec::new();
+        // the patches by where they start, along `run` and beside it (+ 0.0: one zero)
+        let key = |along: f64, beside: f64| [(along + 0.0).to_bits(), (beside + 0.0).to_bits()];
+        let starts: BTreeMap<[u64; 2], &Patch> = (self.patches.iter())
+            .map(|q| {
+                let ([start, _], [beside, _]) = (run.range(&q.rect), run.other().range(&q.rect));
+                (key(start, beside), q)
+            })
+            .collect();
+        for p in &self.patches {
+            let ([_, end], [beside, _]) = (run.range(&p.rect), run.other().range(&p.rect));
+            if let Some(q) = starts
+                .get(&key(end, beside))
+                .filter(|_| !found.contains(&end))
+            {
+                let (a, b) = (line(p, 1.0), line(q, 0.0));
+                let turn = Net::<Vec3>::product(&a, &b, Vec3::cross);
+                let same = a.at([0.5, 0.5]).dot(b.at([0.5, 0.5])) > 0.0;
+                if !same || turn.largest() > CREASE * a.largest() * b.largest() {
+                    found.push(end);
+                }
+            }
+        }
+        found
     }
 
     /// Which turn of the surface `uv` is on, in `u` and in `v`: 0, or 1 past the end.
@@ -532,9 +721,14 @@ impl Field {
         self.patches.iter().all(|p| p.everywhere)
     }
 
-    /// The parts of `rect` to look for curves in: `rect`, or where the angle holds all over some
-    /// patches the other patches one by one.
-    pub(super) fn parts(&self, rect: Rect) -> Vec<Rect> {
+    /// The parts to look for curves in, each with [`Field::zone`].
+    pub(super) fn parts(&self) -> &[Rect] {
+        &self.parts
+    }
+
+    /// `rect` cut along the creases, or where the angle holds all over some patches the other
+    /// patches one by one.
+    fn parted(&self, rect: Rect) -> Vec<Rect> {
         if self.patches.iter().any(|p| p.everywhere) {
             (self.patches.iter().filter(|p| !p.everywhere))
                 .map(|p| {
@@ -548,7 +742,22 @@ impl Field {
                 .filter(|r| r[0] < r[1] && r[2] < r[3])
                 .collect()
         } else {
-            vec![rect]
+            let cut = |run: Run| {
+                let [a, b] = run.range(&rect);
+                let mut at = self.creases(run);
+                at.retain(|x| *x > a && *x < b);
+                at.extend([a, b]);
+                at.sort_by(f64::total_cmp);
+                at
+            };
+            let (us, vs) = (cut(Run::U), cut(Run::V));
+            (us.windows(2))
+                .flat_map(|u| vs.windows(2).map(move |v| (u, v)))
+                .filter_map(|(u, v)| match (u, v) {
+                    ([a, b], [c, d]) => Some([*a, *b, *c, *d]),
+                    _ => None,
+                })
+                .collect()
         }
     }
 
@@ -673,9 +882,7 @@ impl Field {
         let aside = mean - d * mean.dot(d);
         let aside = unit(aside)
             .filter(|_| aside.length() > 1e-9 * mean.length())
-            .or_else(|| unit(d.canonical_axis_direction().cross(d)))
-            .or_else(|| unit(Vec3::new(d.z, d.x, d.y).cross(d)))
-            .unwrap_or(d);
+            .or_else(|| square_to(d))?;
         let m = d * (1.0 - s * s).max(0.0).sqrt() - aside * s;
         net.all()
             .all(|n| n.dot(m) < -ROUNDING * n.length())
@@ -735,6 +942,42 @@ impl Field {
             rises = Some(up);
         }
         rises.is_some()
+    }
+
+    /// Whether the box `k` round `c`, where the angle is met, is proved to hold no curve apart from
+    /// those through `c` and those over its sides.
+    ///
+    /// On each patch the sine bends both ways ([`Bend::is_a_saddle`]), so no curve closes within it. A
+    /// curve could still close over the lines between the patches: they are to go through `c`, and
+    /// each has the angle all along or bends one way only, and so meets it at `c` alone.
+    pub(super) fn is_a_crossing(&self, k: &Rect, c: [f64; 2]) -> bool {
+        for (run, list) in [Run::U, Run::V].into_iter().zip(&self.breaks) {
+            let ([a, b], [at, _]) = (run.range(k), run.of(c));
+            let near = 1e-9 * (b - a).max(at.abs());
+            if (list.iter()).any(|x| *x > a && *x < b && (x - at).abs() > near) {
+                return false;
+            }
+        }
+        self.patches.iter().all(|p| {
+            let Some(part) = p.part(k) else { return true };
+            if !Bend::new(p, part, self.pull).is_a_saddle([part[1] - part[0], part[3] - part[2]]) {
+                return false;
+            }
+            [Run::U, Run::V].into_iter().all(|run| {
+                let (own, whole) = (run.range(&p.rect), run.range(k));
+                // the patch's ends that are inside the box, as fractions
+                [(own[0], 0.0), (own[1], 1.0)]
+                    .into_iter()
+                    .filter(|(x, _)| *x > whole[0] && *x < whole[1])
+                    .all(|(_, at)| {
+                        let line = run.rect([at, at], run.other().range(&part));
+                        let bend = Bend::new(p, line, self.pull).along(run.uv(0.0, 1.0));
+                        has_the_angle(&p.normal.cut(line), self.pull, self.sine)
+                            || bend.is_positive()
+                            || bend.mul_f64(-1.0).is_positive()
+                    })
+            })
+        })
     }
 
     /// How much the normal turns along `u` and along `v` over `r`, as its coefficients go.
