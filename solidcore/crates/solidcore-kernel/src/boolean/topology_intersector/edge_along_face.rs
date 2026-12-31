@@ -444,8 +444,10 @@ pub(super) fn merge_runs_beside_edges<O: ClassObject + Ord>(
         }
         if !flush && !lies_along(k, eb, id, &cutting, ALONG * body_tol, 0)? {
             // (#44374) an edge that bulges may lie there though its control polygon does not
-            // (module docs, "A bulging edge")
-            if !lies_along(k, eb, id, &cutting, ALONG * body_tol, HALVINGS)? {
+            // (module docs, "A bulging edge"); one that cannot be measured does not
+            let along = lies_along(k, eb, id, &cutting, ALONG * body_tol, HALVINGS);
+            k.check_cancelled(OP)?;
+            if !along.unwrap_or(false) {
                 continue;
             }
             // (an edge with one face, or whose faces' angle cannot be read, does not run on)

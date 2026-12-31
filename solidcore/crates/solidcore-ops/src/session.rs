@@ -1212,7 +1212,8 @@ pub fn noting_grazes<T>(attempt: impl FnOnce() -> T) -> (T, bool) {
 /// Where even that gives no answer that stands, and a plane's cut beside a bulging edge was kept
 /// apart from the edge, it is done once more with the cut along the edge
 /// ([`ContactReadings::along_bulging_edges`], tangency-labs/solidcraft#44374), but not in a later
-/// try. Being last, it changes nothing that builds without it.
+/// try. Being last of these, it changes nothing that one of them builds; tries that callers make
+/// around this one come after it.
 ///
 /// `stands` and `whole` are asked only where a contact was in doubt, an edge was split so, a
 /// vertex was moved so, such a crossing was kept, two faces were taken so, a point was so, two faces
