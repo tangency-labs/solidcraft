@@ -500,13 +500,13 @@ fn ends(c: &CylinderFace) -> [(f64, f64); 2] {
     [(c.start, -1.0), (c.end, 1.0)]
 }
 
-/// The end of `c` nearer `pick` along the axis. On a tie, the end older builds took: the start
-/// of the axis as the kernel turns it (toward +x, else +y, else +z), whichever way the face's
+/// The end of `c` nearer `pick` along the axis. On a tie, or without a pick, the end older builds took:
+/// the start of the axis as the kernel turns it (toward +x, else +y, else +z), whichever way the face's
 /// own surface runs.
-fn nearer_end(c: &CylinderFace, pick: Vec3) -> (f64, f64) {
-    let s = solidcraft_kernel::affine::distance_along(c.axis_point.into(), c.axis.vec().into(), pick.into());
+fn nearer_end(c: &CylinderFace, pick: Option<Vec3>) -> (f64, f64) {
     let [start, end] = ends(c);
-    let (to_start, to_end) = ((s - c.start).abs(), (c.end - s).abs());
+    let along = |p: Vec3| solidcraft_kernel::affine::distance_along(c.axis_point.into(), c.axis.vec().into(), p.into());
+    let (to_start, to_end) = pick.map(along).map_or((0.0, 0.0), |s| ((s - c.start).abs(), (c.end - s).abs()));
     let reversed = c.axis.x + c.axis.y * 1e-3 + c.axis.z * 1e-6 < 0.0;
     if to_start < to_end || (to_start == to_end && !reversed) { start } else { end }
 }
@@ -521,10 +521,10 @@ fn end_by_pick(nf: &NamedFace, own: &RoundFace, raw_pick: Vec3) -> (f64, f64) {
         let candidates = own.valid_ends(nf.body.body.size());
         return match candidates.as_slice() {
             [only] => *only,
-            _ => nearer_end(&own.cyl, nf.local(raw_pick)),
+            _ => nearer_end(&own.cyl, Some(nf.local(raw_pick))),
         };
     }
-    nearer_end(&own.cyl, nf.local(raw_pick))
+    nearer_end(&own.cyl, Some(nf.local(raw_pick)))
 }
 
 /// A round joint origin worked out: its cylinder (when cylindrical or conical), and the centre
@@ -1663,11 +1663,22 @@ pub fn end_faces(doc: &Document, st: &ModelState, component: u64, snap: &Snap) -
 
 /// The face `model.faces` calls `name` (on the body called `body`, or any body): the component
 /// it belongs to and a point on it in that component's coordinates, for a joint origin given by
-/// a face's name. `Err` says why there is no one such face.
+/// a face's name. On a round wall it is a place nearer the end [`nearer_end`] takes on a tie, so the
+/// origin takes that one when it is given no end: the middle of the wall is as near to either. `Err`
+/// says why there is no one such face.
 pub fn named_face_spot(doc: &Document, st: &ModelState, body: Option<&str>, name: &str) -> std::result::Result<(u64, Vec3), String> {
     let hit = crate::name_lookup::locate_one(st, body, name)?;
     let b = st.bodies.get(hit.body).ok_or_else(|| format!("no face is named `{name}`"))?;
     let spot = crate::naming::face_spot(b, hit.face).ok_or_else(|| format!("face `{name}` has no surface to pick"))?;
+    let point = match solidcraft_kernel::cylinder_between_rims(&b.body, hit.face) {
+        Some(c) => {
+            let at = solidcraft_kernel::affine::distance_along(c.axis_point.into(), c.axis.vec().into(), spot.point.into());
+            // A quarter of the wall's length in from that end.
+            let (first, inward) = nearer_end(&c, None);
+            spot.point + c.axis * (first - inward * 0.25 * (c.end - c.start) - at)
+        }
+        None => spot.point,
+    };
     let offset = doc.model_body_offset(b).copied().unwrap_or(IDENTITY);
-    Ok((doc.model_body_component(b), apply_point(&offset, spot.point)))
+    Ok((doc.model_body_component(b), apply_point(&offset, point)))
 }
