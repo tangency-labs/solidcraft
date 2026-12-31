@@ -2950,7 +2950,6 @@ impl FilletCorner {
                         && !has_turned_back
                         && !self.roll_over
                         && seam.is_none()
-                        && inner.is_none()
                         && total == 3
                         && pseudo.geoms().len() == 1
                         && matches!(solver, SolverObject::ConstantRadius(_)) =>
