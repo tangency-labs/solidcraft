@@ -9,14 +9,70 @@ use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_engine::{ScanMap, ScanStanding, ScanVertex, Sel, SurfaceAnalysis};
 use solidcraft_theme::Tokens;
+use solidcraft_ui_intent::NodeId;
+use solidcraft_ui_intent::form::registration::{Input, Mode, Registration, Route};
+use solidcraft_ui_intent::form::{Accessory, GeometryPick, PickOutcome};
 use solidcraft_ui_text::tr_by_id;
 
 use crate::SolveApp;
 use crate::operations::Outcome;
+use crate::tool_form::Field;
 use crate::ui_kit::{DetailSetting, DetailValue, Details};
 use crate::viewport::{AnalysisLegend, Proj};
 
 pub(crate) const COMMAND: &str = "inspect.scan_deviation";
+
+/// The window's rows under its two picks.
+pub(crate) fn fields<'a>(tolerance: &'a mut String, reverse: &'a mut bool) -> Vec<Field<'a>> {
+    vec![
+        Field::expr("tolerance", "Tolerance", tolerance, "").with_help(tr_by_id("ui.scan_deviation_tolerance_tip")),
+        Field::toggle("reverse", "ui.scan_deviation_reverse", reverse).with_help(tr_by_id("ui.scan_deviation_reverse_tip")),
+    ]
+}
+
+/// What the window gives the command, for [`crate::tools::REGISTRATIONS`]: its two picks and its rows.
+pub(crate) fn definition() -> Result<Registration, String> {
+    let id = |path: &str| NodeId::new(path).map_err(|e| format!("{path}: {e}"));
+    let boundary = id("scan_deviation")?;
+    let (mut tolerance, mut reverse) = (String::new(), false);
+    let slot = GeometryPick {
+        label: "",
+        prompt: "",
+        help: "",
+        active: false,
+        filled: false,
+        available: true,
+        clearable: true,
+        expanded: None,
+        chain: None,
+        listed: None,
+        colour: None,
+    };
+    let (mut scan, mut body) = (PickOutcome::default(), PickOutcome::default());
+    let mut rows = vec![
+        Field::accessory("pick_0", Accessory::GeometryPick(&slot, &mut scan)),
+        Field::accessory("pick_1", Accessory::GeometryPick(&slot, &mut body)),
+    ];
+    rows.extend(fields(&mut tolerance, &mut reverse));
+    let system = |parameter: &'static str, reason: &'static str| Input { parameter: Some(parameter), route: Route::System { reason } };
+    let inputs = [
+        Input { parameter: Some("mesh"), route: Route::Pick(id("scan_deviation/pick_0")?) },
+        Input {
+            parameter: None,
+            route: Route::PickGroup { field: id("scan_deviation/pick_1")?, role: id("scan_deviation/body")?, parameters: &["body", "faces[]"] },
+        },
+        Input {
+            parameter: Some("tolerance"),
+            route: Route::NonSpatial { field: id("scan_deviation/tolerance")?, reason: "the width of a band of distances, no place in the model" },
+        },
+        Input { parameter: Some("reverse"), route: Route::Panel(id("scan_deviation/reverse")?) },
+        system("end", "where the colors end is set in the map's details, once its distances are known"),
+        system("max_samples", "the window measures as many vertices as the command does without it"),
+        system("clear", "the map's button and its details turn it off"),
+    ];
+    let mode = Mode::bind(id("measure")?, &boundary, &rows, &inputs, None)?;
+    Ok(Registration::Interactive { command: COMMAND, boundary, modes: vec![mode], inventory: None })
+}
 
 /// A map measuring on a worker.
 pub struct Measuring {
