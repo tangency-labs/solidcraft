@@ -1672,14 +1672,6 @@ pub fn call_tool_with_context(b: &mut dyn Backend, name: &str, args: &Value, opt
         scoped.say_design(&mut result, opts);
         return with_lost_projection_hint(result);
     }
-    // Steps after a new design are for that one, also where the call names none.
-    if matches!(name, "batch" | "run_script") {
-        let target = if let Some(active) = b.batch_backend() { active } else { b };
-        let mut scoped = DocumentScopedBackend { inner: target, document: Value::Null, named: Value::Null, moved: false, beside: None, takes_back };
-        let mut result = call_tool_inner(&mut scoped, name, args, a, opts, ctx);
-        scoped.say_design(&mut result, opts);
-        return with_lost_projection_hint(result);
-    }
     // A dry run that names no tab puts the design back at its end, and the app runs a request that
     // names none on the tab then in front: another tab brought forward meanwhile would be
     // restored in its place (#42039). So the run is pinned to the tab it started on.
@@ -1696,9 +1688,21 @@ pub fn call_tool_with_context(b: &mut dyn Backend, name: &str, args: &Value, opt
         };
         if let Some(state) = state {
             let target = if let Some(active) = b.batch_backend() { active } else { b };
-            let mut scoped = DocumentScopedBackend { inner: target, document: json!(state.document_id) };
-            return with_lost_projection_hint(call_tool_inner(&mut scoped, name, args, a, opts, ctx));
+            let document = json!(state.document_id);
+            let mut scoped =
+                DocumentScopedBackend { inner: target, document: document.clone(), named: document, moved: false, beside: None, takes_back };
+            let mut result = call_tool_inner(&mut scoped, name, args, a, opts, ctx);
+            scoped.say_design(&mut result, opts);
+            return with_lost_projection_hint(result);
         }
+    }
+    // Steps after a new design are for that one, also where the call names none.
+    if matches!(name, "batch" | "run_script") {
+        let target = if let Some(active) = b.batch_backend() { active } else { b };
+        let mut scoped = DocumentScopedBackend { inner: target, document: Value::Null, named: Value::Null, moved: false, beside: None, takes_back };
+        let mut result = call_tool_inner(&mut scoped, name, args, a, opts, ctx);
+        scoped.say_design(&mut result, opts);
+        return with_lost_projection_hint(result);
     }
     with_lost_projection_hint(call_tool_inner(b, name, args, a, opts, ctx))
 }
