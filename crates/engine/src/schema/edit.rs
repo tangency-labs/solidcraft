@@ -22,6 +22,74 @@ pub struct AssistantParams {}
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct AssistantResult {}
 
+/// The most marks of one picture, and the most points of one of them.
+pub const MAX_MARKS: usize = 200;
+pub const MAX_MARK_POINTS: usize = 2_000;
+
+/// Put a picture of the 3D view with these marks drawn on it on the Assistant's next message. The
+/// marks belong to the picture only: the design does not change.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MarkupParams {
+    /// The marks, drawn in this order.
+    #[schemars(length(min = 1, max = 200))]
+    pub marks: Vec<MarkupMark>,
+}
+
+/// One mark on the picture.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MarkupMark {
+    pub kind: MarkKind,
+    /// Places in the view as fractions of its size, `[across, down]`: `[0, 0]` is the top left
+    /// corner and `[1, 1]` the bottom right one. A pen line takes 2 to 2,000 of them; an arrow its
+    /// start and its tip; a rectangle and an ellipse two opposite corners of the box they fill.
+    #[schemars(length(min = 2, max = 2000))]
+    pub points: Vec<[f64; 2]>,
+}
+
+/// What a mark is drawn as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MarkKind {
+    /// A line through all its points.
+    Pen,
+    /// A straight line with its head at the second point.
+    Arrow,
+    Rectangle,
+    Ellipse,
+}
+
+/// The picture is on the next message.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MarkupResult {
+    /// The picture's name on the message.
+    pub picture: String,
+    /// How many marks are drawn on it.
+    pub marks: usize,
+}
+
+/// The marks `assistant.markup` is given, or what is wrong with them. The app reads them with this
+/// too, so a call says the same with a window and without one.
+pub fn markup_params(params: &Value) -> Result<MarkupParams, String> {
+    let given = super::path_de::deserialize_value::<MarkupParams>(params).map_err(|e| format!("{}: {}", e.path(), e.inner()))?;
+    if given.marks.is_empty() || given.marks.len() > MAX_MARKS {
+        return Err(format!("marks: give 1 to {MAX_MARKS} marks, not {}", given.marks.len()));
+    }
+    for (n, mark) in given.marks.iter().enumerate() {
+        let count = mark.points.len();
+        let most = if mark.kind == MarkKind::Pen { MAX_MARK_POINTS } else { 2 };
+        if !(2..=most).contains(&count) {
+            let wants = if mark.kind == MarkKind::Pen { format!("2 to {MAX_MARK_POINTS}") } else { "2".into() };
+            return Err(format!("marks[{n}].points: give {wants} points, not {count}"));
+        }
+        if let Some(p) = mark.points.iter().find(|p| p.iter().any(|c| !(0.0..=1.0).contains(c))) {
+            return Err(format!("marks[{n}].points: {p:?} is outside the view: each number goes from 0 to 1"));
+        }
+    }
+    Ok(given)
+}
+
 /// Reset the connected app's saved application bar. No design or parameters are needed.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]

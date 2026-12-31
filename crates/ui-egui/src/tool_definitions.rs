@@ -217,6 +217,7 @@ pub(crate) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         | Kind::Sketch
         | Kind::ScaleInk { .. }
         | Kind::EditInk { .. }
+        | Kind::Markup(_)
         | Kind::Extrude { .. }
         | Kind::Revolve { .. }
         | Kind::Fillet { .. }

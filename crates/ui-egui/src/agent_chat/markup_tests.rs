@@ -1,0 +1,168 @@
+//! Draw on the view for the Assistant (#16585).
+
+use super::*;
+use crate::scenario::Harness;
+
+fn mark(kind: MarkKind, points: &[[f64; 2]]) -> MarkupMark {
+    MarkupMark { kind, points: points.to_vec() }
+}
+
+fn open() -> Harness {
+    let mut h = Harness::new();
+    h.call("ui.agent_chat", json!({"open": true}));
+    h.frames(3);
+    h
+}
+
+fn markup(h: &Harness) -> &Markup {
+    match h.app.dialog.as_ref().map(|d| &d.kind) {
+        Some(Kind::Markup(markup)) => markup,
+        _ => panic!("the tool is open"),
+    }
+}
+
+fn drag(h: &mut Harness, from: [f32; 2], to: [f32; 2]) {
+    let view = h.app.viewport.rect.unwrap();
+    let (a, b) = (view.lerp_inside(egui::Vec2::from(from)), view.lerp_inside(egui::Vec2::from(to)));
+    h.call("ui.drag", json!({"x0": a.x, "y0": a.y, "x1": b.x, "y1": b.y, "steps": 12}));
+    h.frames(2);
+}
+
+/// Each mark covers its own line and leaves the rest of the picture as it was.
+#[test]
+fn a_picture_carries_each_mark_where_it_was_drawn_and_nothing_else() {
+    let (w, h) = (200u32, 100u32);
+    let grey = [90u8, 90, 90, 255];
+    let red = Color32::from_rgb(220, 30, 30);
+    let ink = [220u8, 30, 30, 255];
+    let picture = |marks: &[MarkupMark]| {
+        let mut rgba = grey.repeat((w * h) as usize);
+        paint(&mut rgba, w, h, 1.0, marks, red);
+        rgba
+    };
+    let at = |rgba: &[u8], x: u32, y: u32| <[u8; 4]>::try_from(&rgba[((y * w + x) * 4) as usize..][..4]).unwrap();
+    assert_eq!(picture(&[]), grey.repeat((w * h) as usize));
+
+    let line = picture(&[mark(MarkKind::Pen, &[[0.1, 0.5], [0.5, 0.5], [0.5, 0.9]])]);
+    for (x, y) in [(20, 50), (60, 50), (99, 50), (100, 70), (100, 89)] {
+        assert_eq!(at(&line, x, y), ink, "on the line at {x}, {y}");
+    }
+    assert_eq!(at(&line, 60, 47), [255, 255, 255, 255], "its light edge");
+    for (x, y) in [(60, 40), (60, 60), (150, 50), (10, 50), (100, 97)] {
+        assert_eq!(at(&line, x, y), grey, "beside the line at {x}, {y}");
+    }
+
+    // Drawn from the lower right to the upper left: the box is the same.
+    let frame = picture(&[mark(MarkKind::Rectangle, &[[0.75, 0.8], [0.25, 0.2]])]);
+    for (x, y) in [(50, 20), (100, 20), (150, 50), (100, 80), (50, 50)] {
+        assert_eq!(at(&frame, x, y), ink, "on the frame at {x}, {y}");
+    }
+    assert_eq!(at(&frame, 100, 50), grey, "nothing fills it");
+
+    // An ellipse touches the middle of each side and stays out of the corners.
+    let oval = picture(&[mark(MarkKind::Ellipse, &[[0.25, 0.2], [0.75, 0.8]])]);
+    for (x, y) in [(100, 20), (150, 50), (100, 80), (50, 50)] {
+        assert_eq!(at(&oval, x, y), ink, "on the ellipse at {x}, {y}");
+    }
+    assert_eq!((at(&oval, 52, 22), at(&oval, 100, 50)), (grey, grey));
+
+    // The arrow's head is at its second point.
+    let arrow = picture(&[mark(MarkKind::Arrow, &[[0.1, 0.5], [0.9, 0.5]])]);
+    assert_eq!(at(&arrow, 100, 50), ink);
+    let marked = |x: u32| (0..h).filter(|&y| at(&arrow, x, y) != grey).count();
+    assert!(marked(168) > 2 * marked(100) && marked(25) <= marked(100), "{} {} {}", marked(168), marked(100), marked(25));
+
+    // Marks that reach the edge, or have no length, are no fault.
+    picture(&[mark(MarkKind::Ellipse, &[[0.0, 0.0], [1.0, 1.0]]), mark(MarkKind::Arrow, &[[0.3, 0.3], [0.3, 0.3]])]);
+}
+
+/// The picture is as large as the view, but no larger than what is sent.
+#[test]
+fn the_picture_has_the_views_shape_and_a_size_that_can_be_sent() {
+    let view = Rect::from_min_size(pos2(40.0, 30.0), vec2(1000.0, 500.0));
+    assert_eq!(picture_size(view, 1.0), (1000, 500, 1.0));
+    assert_eq!(picture_size(view, 2.0), (2000, 1000, 2.0));
+    assert_eq!(picture_size(view, 4.0), (2048, 1024, 2.048));
+}
+
+/// The button by the message opens the tool; what the pointer draws stays where it was drawn, the
+/// camera and the design stay as they are, and Undo takes back one mark at a time.
+#[test]
+fn drags_draw_marks_while_the_view_and_the_design_stay() {
+    let mut h = open();
+    h.call("engine.execute", json!({"command": "solid.box", "params": {"size": [20, 20, 20]}}));
+    h.settle();
+    let before = (h.app.session.doc.to_json(), h.app.session.undo.len(), format!("{:?}", h.app.cam));
+    let [x, y] = h.widget("Draw on view").expect("the button is there");
+    h.call("ui.click", json!({"x": x, "y": y}));
+    h.frames(3);
+    assert!(markup(&h).marks.is_empty() && !markup(&h).ready(), "OK waits for a mark");
+    drag(&mut h, [0.3, 0.4], [0.5, 0.6]);
+    let [pen] = &markup(&h).marks[..] else { panic!("one mark: {:?}", markup(&h).marks) };
+    assert!(pen.kind == MarkKind::Pen && pen.points.len() > 5, "{pen:?}");
+    let near = |a: [f64; 2], b: [f64; 2]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.01);
+    assert!(near(pen.points[0], [0.3, 0.4]) && near(*pen.points.last().unwrap(), [0.5, 0.6]), "{pen:?}");
+    for (n, (kind, label)) in SHAPES.iter().enumerate().skip(1) {
+        for handle in ["dialog:ui.markup.shape".to_string(), format!("dialog:ui.markup.shape:{label}")] {
+            h.step(&json!({"click": {"handle": handle}})).unwrap();
+        }
+        h.frames(2);
+        drag(&mut h, [0.4, 0.3], [0.6, 0.5]);
+        let last = markup(&h).marks.last().unwrap();
+        assert!(markup(&h).marks.len() == n + 1 && last.kind == *kind && last.points.len() == 2, "{last:?}");
+    }
+    // Undo reaches the marks drawn with another shape too, and stops at the design.
+    for left in [3, 2] {
+        h.call("ui.key", json!({"key": "Z", "cmd": true}));
+        h.frames(2);
+        assert_eq!(markup(&h).marks.len(), left);
+    }
+    h.call("ui.key", json!({"key": "Y", "cmd": true}));
+    h.frames(2);
+    assert_eq!(markup(&h).marks.len(), 3, "Redo draws it again");
+    for _ in 0..5 {
+        h.call("ui.key", json!({"key": "Z", "cmd": true}));
+        h.frames(2);
+    }
+    assert!(markup(&h).marks.is_empty());
+    assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len(), format!("{:?}", h.app.cam)), before);
+    h.call("ui.key", json!({"key": "Escape"}));
+    h.frames(3);
+    assert!(h.app.dialog.is_none() && h.app.agent_chat.files() == 0, "Esc leaves nothing behind");
+}
+
+/// Another tool's dialog, a page without the model and a switched-off Assistant start nothing.
+#[test]
+fn the_tool_starts_only_over_the_model_view_with_the_assistant_on() {
+    let mut h = open();
+    h.app.start("solid.box");
+    h.app.start(COMMAND);
+    assert!(!drawing(&h.app));
+    crate::dialogs::cancel(&mut h.app);
+    h.app.start(COMMAND);
+    assert!(drawing(&h.app));
+    crate::dialogs::cancel(&mut h.app);
+    h.call("ui.agent_chat", json!({"features": false}));
+    h.app.start(COMMAND);
+    assert!(!drawing(&h.app));
+}
+
+/// A program's call gives its marks: it opens nothing, and wrong ones are told as without a window.
+#[test]
+fn a_programs_call_opens_no_tool_and_checks_its_marks() {
+    let mut h = open();
+    let error = h.app.run(COMMAND, json!({"marks": [{"kind": "arrow", "points": [[0, 0]]}]})).unwrap_err();
+    assert!(error.contains("marks[0].points: give 2 points, not 1"), "{error}");
+    let marks = json!({"marks": [{"kind": "arrow", "points": [[0.1, 0.1], [0.5, 0.5]]}, {"kind": "ellipse", "points": [[0.4, 0.4], [0.6, 0.6]]}]});
+    let before = h.app.session.doc.to_json();
+    // A machine without a picture renderer says so; with one the picture is on the message.
+    match h.app.run(COMMAND, marks) {
+        Ok(reply) => {
+            assert_eq!(reply["marks"], 2);
+            assert_eq!(h.app.agent_chat.files(), 1);
+        }
+        Err(_) => assert_eq!(h.app.agent_chat.files(), 0),
+    }
+    assert!(h.app.dialog.is_none());
+    assert_eq!(h.app.session.doc.to_json(), before);
+}
