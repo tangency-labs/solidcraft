@@ -1005,7 +1005,11 @@ impl Tools for Agent {
         self.backend.set_cancel_flag(None);
         let on_own = self.own_document.as_deref().is_some_and(|own| own_args.is_some() || args["document"] == *own);
         // Asked after the call: the first call may be the one that bridged to the app.
-        if self.own_tabs && !self.backend.in_process() && turns_tab(name, args) {
+        // A refused `documents` call did nothing, so the client's tab stays what it was. A lost
+        // reply is an error too, and says nothing of what the app did.
+        let refused_documents =
+            name == "documents" && result["isError"] == true && self.backend.last_revisions() != crate::backend::Revisions::NoReply;
+        if self.own_tabs && !self.backend.in_process() && turns_tab(name, args) && !refused_documents {
             // The tab a successful reply names (`file.new` in a new tab, `document.activate`).
             // Any other outcome leaves the tab unknown: a reply that names none (an open, which may
             // land behind the tab shown; a switch; a batch), a call still running, or an error
@@ -1411,7 +1415,7 @@ impl Server {
         self
     }
     /// Confine the files tool calls may reach to `scope` (`None`: anywhere). `solidcraft-cli mcp`
-    /// always sets one unless started with `--allow-any-path` (docs/mcp.md).
+    /// sets one when started with `--allow-path` (docs/mcp.md).
     pub fn with_path_scope(mut self, scope: Option<PathScope>) -> Self {
         self.inner.tools().scope = scope;
         self
