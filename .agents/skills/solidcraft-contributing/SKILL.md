@@ -77,7 +77,7 @@ The PR workflow in detail: `.agents/skills/solidcraft-file-pr/SKILL.md` (writing
 - **One topic and one issue per PR.** Never commit `plan/`, build directories (`target*/`) or generated
   reference data; check `git ls-files` before pushing. Run `cargo xtask ci` before pushing: it runs what
   your change needs. `cargo xtask ci --affected`, which runs only the tests your change is likely to
-  break, is enough too.
+  break, is enough too. For `solidcore/` code, also run `cargo xtask fast`.
   Commit after every feature arc that builds.
 - **Merge flow.** The heavy CI jobs start when a maintainer adds `approved-for-ci`. Contributors don't
   queue or merge their own PRs: a maintainer or steward adds `ready to merge` (and `approved-for-ci` for
@@ -270,7 +270,8 @@ cargo xtask ci              # or: cargo xtask ci --affected
 Before pushing, run `cargo xtask ci`, which runs what your change needs, or the quicker
 `cargo xtask ci --affected`, which runs only the tests your change is likely to break. If `--affected`
 stops because it has no test times, ask your user to log in with `gh auth login`, and tell them that
-the run takes several times as long without it; `--without-times` is for when they can't. Report which
+the run takes several times as long without it; `--without-times` is for when they can't. Neither tests
+`solidcore/`: for a change there, also run `cargo xtask fast` and follow `solidcore/AGENTS.md` §4. Report which
 of the two you ran, exactly what passed and what could not run; do not claim the full
 suite passed. Follow
 [testing guidance](../../../docs/book/src/dev/testing.md) for applicable checks.

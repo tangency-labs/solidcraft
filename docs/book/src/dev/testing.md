@@ -7,6 +7,10 @@ matrix sample to the merge queue (`SOLIDCRAFT_TEST_HEAVY=1` runs them), and it b
 shared crate on its own only when the change can affect it, without running its tests there
 (the workspace's test run runs them; `cargo xtask shared` runs them on their own).
 
+It does not lint or test the kernel's own workspace, `solidcore/`. When you change code there, also
+run `cargo xtask fast` (below). A kernel change also needs the comparison with `main`'s results that
+solidcore/AGENTS.md §4 asks for, which `cargo xtask fast` does not make.
+
 It numbers each step as it starts and times it as it ends (`ci: [7/17] clippy -D warnings: ok in
 3m12s`), counting only the steps this run makes, and a failure names its step.
 `--status-file PATH` also keeps one line of JSON about the current step in that file
@@ -45,8 +49,9 @@ does: without the heavy tests and the action matrix sample. Without it the tests
 `cargo test`, which runs the heavy tests and the doc tests too and takes much longer: install it
 first (`cargo install --locked cargo-nextest`, https://nexte.st).
 
-`cargo xtask ci --affected` is a shorter `ci`, and enough before a push. It makes the same checks, but of the
-tests it runs only the ones your change is likely to break:
+`cargo xtask ci --affected` is a shorter `ci`, and enough before a push. It makes the same checks, but
+of the tests it runs only the ones your change is likely to break. As with `ci`, code in `solidcore/`
+needs `cargo xtask fast` too. `--affected` runs:
 
 - every test of the modules whose files changed (`src/cmd/sheet.rs` is `cmd::sheet`) and of the test
   programs (`tests/NAME.rs`), or of the whole package when its tests are few or the change does not

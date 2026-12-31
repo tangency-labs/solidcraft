@@ -507,7 +507,9 @@ and a fresh CI run:
    and why (`--all` runs everything). `cargo xtask ci --affected` is enough too, and much quicker:
    of the tests, it runs only the ones your change is likely to break
    ([how it chooses them](docs/book/src/dev/testing.md)). It needs cargo-nextest, and the GitHub CLI,
-   `gh`, logged in. A change that can make geometry slower or worse (the
+   `gh`, logged in. Neither of the two tests the kernel's own workspace, `solidcore/`: for a change
+   there, also run `cargo xtask fast` and follow [`solidcore/AGENTS.md`](solidcore/AGENTS.md) §4.
+   A change that can make geometry slower or worse (the
    kernel, `solidcore/`, evaluation, feature commands) also runs `cargo xtask perf --area <area>`
    (or `--ladder`): the kernel rig's cases on your build and on main's, side by side. Run it before
    you push a kernel speed change: CI does not time pull requests, it compares main nightly and
