@@ -212,26 +212,18 @@ pub fn loop_frame(fit: &[Vec3]) -> SplineResult<LoopFrame> {
     };
     // Points as far as each other (within rounding) are told apart by their height, and points
     // alike in both by the first coordinate they differ in: the same point is chosen however the
-    // loop is given, and as the loop moves, but for ties its symmetry makes.
-    let key = |p: &Vec3| (flat(p).len(), (*p - o).dot(n));
-    let reach = fit.iter().map(|p| key(p).0).fold(0.0, f64::max);
+    // loop is given, and as the loop moves, but for ties its symmetry makes. Each time all points
+    // near the largest stay: compared two by two, a second point near both a first and a third that
+    // are not near each other would leave the choice to the point the loop starts with.
+    let reach = fit.iter().map(|p| flat(p).len()).fold(0.0, f64::max);
     let near = 1e-9 * reach;
-    let far = fit.iter().fold(None::<&Vec3>, |best, p| match best {
-        None => Some(p),
-        Some(b) => {
-            let ((db, hb), (dp, hp)) = (key(b), key(p));
-            let better = if (dp - db).abs() > near {
-                dp > db
-            } else if (hp - hb).abs() > near {
-                hp > hb
-            } else {
-                let by = [p.x - b.x, p.y - b.y, p.z - b.z];
-                by.into_iter().find(|d| d.abs() > near).is_some_and(|d| d > 0.0)
-            };
-            Some(if better { p } else { b })
-        }
-    });
-    let far = far.map(flat).unwrap_or(Vec3::ZERO);
+    let ranks: [&dyn Fn(&Vec3) -> f64; 5] = [&|p| flat(p).len(), &|p| (*p - o).dot(n), &|p| p.x, &|p| p.y, &|p| p.z];
+    let mut far: Vec<&Vec3> = fit.iter().collect();
+    for rank in ranks {
+        let most = far.iter().map(|p| rank(p)).fold(f64::NEG_INFINITY, f64::max);
+        far.retain(|p| rank(p) >= most - near);
+    }
+    let far = far.first().map_or(Vec3::ZERO, |p| flat(p));
     let x = far.normalized().ok_or_else(|| SplineError::Invalid("the loop has no extent in its plane".into()))?;
     let y = n.cross(x);
     Ok(LoopFrame { o, x, y, n, counter_clockwise })
@@ -882,12 +874,18 @@ mod tests {
     /// each run from the same end every time. On planes at 45° two components of the normal are as
     /// large as each other: rounding chose which one was positive, and a crown rose on the other
     /// side of the loop. The kite's two far corners are as far out as each other, and on its slope
-    /// their `x` is the same: rounding chose which one the first axis runs to.
+    /// their `x` is the same: rounding chose which one the first axis runs to. Of the arrow's three
+    /// far corners the first two are each as far out as the last, within the 1e-9 allowed, but not as
+    /// each other: the start chose among them.
     #[test]
     fn a_loops_frame_is_the_same_from_every_start_and_either_way_round() {
         let half = std::f64::consts::FRAC_1_SQRT_2;
         let quad = [[-15.0, 15.0], [10.0, 10.0], [-10.0, -25.0], [-30.0, 30.0]];
         let kite = [[16.4, -42.7], [25.762, -12.5], [16.4, 17.7], [-3.23, -12.5]];
+        // The mean of its corners, and so of its points, is the origin.
+        let (one, two) = (1.0 + 0.8e-9, 1.0 + 1.6e-9);
+        let [a, b, c] = [[24.0, 7.0], [-15.0 * two, 20.0 * two], [-7.0 * one, -24.0 * one]];
+        let arrow = [a, b, c, [-(a[0] + b[0] + c[0]), -(a[1] + b[1] + c[1])]];
         // The kite's slope: its normal along (3, 2, 5), `v` level in x, `u = v × n`.
         let n = Vec3::new(3.0, 2.0, 5.0).normalized().unwrap();
         let v = n.cross(Vec3::new(1.0, 0.0, 0.0)).normalized().unwrap();
@@ -896,6 +894,7 @@ mod tests {
             (quad, Vec3::new(half, 0.0, half), Vec3::new(0.0, 1.0, 0.0), Vec3::new(half, 0.0, -half)),
             (quad, Vec3::new(half, half, 0.0), Vec3::new(0.0, 0.0, 1.0), Vec3::new(half, -half, 0.0)),
             (kite, v.cross(n), v, n),
+            (arrow, Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)),
         ];
         for (corners, u, v, normal) in planes {
             let at = corners.map(|[x, y]| Vec3::new(3.7, -1.3, 2.9) + u * x + v * y);
