@@ -233,7 +233,7 @@ pub(crate) fn say_refused(app: &mut SolveApp, id: &str, error: &str) {
 /// the one that refused names itself in its words: its tool is named, not `id`'s.
 pub(crate) fn refusal(id: &str, error: &str) -> String {
     let named = error.strip_prefix("invalid parameters for `").and_then(|rest| rest.split_once("`: ")).map(|(named, _)| named);
-    let id = named.filter(|named| solidcraft_engine_app::find_command(named).is_some()).unwrap_or(id);
+    let id = named.filter(|named| solidcraft_engine::find_command(named).is_some()).unwrap_or(id);
     crate::friendly_error(id, error)
 }
 

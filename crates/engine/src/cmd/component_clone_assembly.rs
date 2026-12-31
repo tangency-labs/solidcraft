@@ -277,6 +277,8 @@ fn origin(
                     feature.0 = *features.get(&feature.0)?;
                 }
                 AxisRef::Target(AxisTarget::Geo { geo: GeoRef::SketchCurve { sketch, .. } }) => *sketch = *features.get(sketch)?,
+                // An axis on a face of a copied body: the same face of the copy's body.
+                AxisRef::Target(AxisTarget::Geo { geo: GeoRef::Face { body: Some(body), .. } }) => *body = bodies.get::<str>(body.as_ref())?.into(),
                 _ => {}
             },
             solidcraft_doc::joints::Snap::BetweenFaces { snap: Some(inner), .. } => {
