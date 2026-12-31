@@ -196,7 +196,8 @@ pub enum MeshCombineOperation {
 /// A mesh may touch or pass through itself: it holds what its surface goes round.
 ///
 /// Refused, with nothing changed: a mesh with open edges, one of more than 200,000 triangles, and
-/// an intersection that would be empty. A cut that leaves nothing removes the target, with a
+/// an intersection that would be empty. Meshes that meet in very many places can take minutes: they
+/// are refused too, unless `allow_long` is set. A cut that leaves nothing removes the target, with a
 /// warning.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -211,6 +212,10 @@ pub struct MeshCombineParams {
     /// Keep the tool bodies as they are. Default: false (they are used up).
     #[serde(default)]
     pub keep_tools: Option<bool>,
+    /// Take as long as it needs. Default: false (what can take very long is refused, and the message
+    /// says so).
+    #[serde(default)]
+    pub allow_long: Option<bool>,
     /// Timeline feature name.
     #[serde(default)]
     pub name: Option<String>,

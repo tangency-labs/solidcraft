@@ -82,7 +82,13 @@ fn volume_of(positions: &[P], triangles: &[Tri]) -> f64 {
 }
 
 fn made(a: &Solid, b: &Solid, operation: Operation) -> Result<Combined> {
-    combine((&a.0, &a.1), (&b.0, &b.1), operation, &mut || false)
+    combine(
+        (&a.0, &a.1),
+        (&b.0, &b.1),
+        operation,
+        &mut MOST_WORK.clone(),
+        &mut || false,
+    )
 }
 
 /// The volumes of join, cut and intersection, each checked to be closed by `combine` itself.
@@ -316,7 +322,13 @@ fn what_cannot_be_combined_is_said() {
     let mut bad = a.clone();
     bad.0[3][1] = f64::NAN;
     assert_eq!(made(&bad, &a, Operation::Join), Err(CombineError::Invalid));
-    let stopped = combine((&a.0, &a.1), (&a.0, &a.1), Operation::Join, &mut || true);
+    let stopped = combine(
+        (&a.0, &a.1),
+        (&a.0, &a.1),
+        Operation::Join,
+        &mut MOST_WORK.clone(),
+        &mut || true,
+    );
     assert_eq!(stopped, Err(CombineError::Cancelled));
     // Turned inside out as a whole: as if it were not.
     let mut inward = a.clone();
@@ -345,14 +357,17 @@ fn how_long_large_meshes_take() {
             ball([0.0; 3], 5.0, rings),
             ball([3.0, 1.0, 0.5], 4.0, rings),
         );
+        let mut left = MOST_WORK;
+        let (first, second) = ((&a.0[..], &a.1[..]), (&b.0[..], &b.1[..]));
         let from = std::time::Instant::now();
-        let c = made(&a, &b, Operation::Cut).unwrap();
+        let c = combine(first, second, Operation::Cut, &mut left, &mut || false).unwrap();
         eprintln!(
-            "{} + {} -> {} in {:?}",
+            "{} + {} -> {} in {:?}, {} steps",
             a.1.len(),
             b.1.len(),
             c.triangles.len(),
-            from.elapsed()
+            from.elapsed(),
+            MOST_WORK - left
         );
         let slab = cuboid([-20.0, -20.0, -20.0], [40.0, 40.0, 20.1]);
         let from = std::time::Instant::now();
@@ -361,6 +376,26 @@ fn how_long_large_meshes_take() {
             "  by a slab -> {} in {:?}",
             c.triangles.len(),
             from.elapsed()
+        );
+    }
+}
+
+#[test]
+#[ignore = "a measurement: run with --release"]
+fn how_long_crowded_meshes_take() {
+    for n in [25, 50, 70] {
+        let (a, b) = (comb(n, 0), comb(n, 1));
+        let mut left = MOST_WORK;
+        let (first, second) = ((&a.0[..], &a.1[..]), (&b.0[..], &b.1[..]));
+        let from = std::time::Instant::now();
+        let c = combine(first, second, Operation::Intersect, &mut left, &mut || {
+            false
+        });
+        eprintln!(
+            "{n} by {n} slabs: {:?} in {:?}, {} steps",
+            c.map(|c| c.triangles.len()),
+            from.elapsed(),
+            MOST_WORK - left
         );
     }
 }
@@ -544,4 +579,106 @@ fn slices_put_together_again_leave_no_walls() {
     }
     let (positions, triangles) = joined.expect("slices");
     assert!((volume_of(&positions, &triangles) - whole).abs() < 1.0e-8);
+}
+
+/// `n` slabs side by side along `axis`, each across the whole of the other two.
+fn comb(n: u32, axis: usize) -> Solid {
+    let mut all = Solid::default();
+    for i in 0..n {
+        let (mut from, mut size) = ([0.0; 3], [2.0 * f64::from(n); 3]);
+        from[axis] = 2.0 * f64::from(i) + 0.25 * axis as f64;
+        size[axis] = 1.0;
+        // The third way they are not quite as long, so that no faces lie on each other.
+        from[2] = -0.5 * axis as f64;
+        size[2] += axis as f64;
+        all = both(all, cuboid(from, size));
+    }
+    all
+}
+
+/// Two small meshes can meet in very many places: the steps are counted while they are taken.
+#[test]
+fn more_work_than_allowed_is_refused() {
+    let (a, b) = (comb(12, 0), comb(12, 1));
+    let run = |work: &mut u64| {
+        combine(
+            (&a.0, &a.1),
+            (&b.0, &b.1),
+            Operation::Intersect,
+            work,
+            &mut || false,
+        )
+    };
+    let mut left = MOST_WORK;
+    assert!(run(&mut left).is_ok());
+    let needed = MOST_WORK - left;
+    assert!(needed > 100 * (a.1.len() + b.1.len()) as u64, "{needed}");
+    // The same on any number of cores: exactly enough is enough, and one step less is not.
+    let mut exact = needed;
+    assert!(run(&mut exact).is_ok());
+    assert_eq!(exact, 0);
+    for work in [0, needed / 3, needed - 1] {
+        let refused = run(&mut work.clone());
+        assert_eq!(
+            refused.unwrap_err(),
+            CombineError::TooMuch,
+            "{work} of {needed}"
+        );
+    }
+}
+
+/// The steps after the search and the split ask too, up to the last clean-up of the result.
+#[test]
+fn a_late_step_can_be_cancelled() {
+    let (a, b) = (ball([0.0; 3], 10.0, 40), ball([3.0; 3], 10.0, 40));
+    let mut points = Points::new(&Arc::new(Work {
+        done: AtomicU64::new(0),
+        most: MOST_WORK,
+    }));
+    let mesh = read(
+        (&a.0, &a.1),
+        false,
+        &mut points,
+        &mut HashMap::new(),
+        &mut || false,
+    )
+    .unwrap();
+    let kept: Vec<(Tri, (bool, u32))> = mesh.triangles.iter().map(|t| (*t, (false, 0))).collect();
+    let stopped = Some(CombineError::Cancelled);
+    assert_eq!(write(&points, &kept, &mut || true).err(), stopped);
+    let mut done = write(&points, &kept, &mut || false).unwrap();
+    assert_eq!(
+        clean::walls(&mut done.clone(), 1.0e-9, &mut || true).err(),
+        stopped
+    );
+    assert_eq!(
+        widen(&mut done, 1.0e-9, &points, &mut || true).err(),
+        stopped
+    );
+
+    // A whole run told to stop never gives a result, wherever it is by then. How often it asks
+    // depends on how the cores share the work.
+    let whole = |stop_at: usize| {
+        let mut asked = 0;
+        let mut cancel = || {
+            asked += 1;
+            asked >= stop_at
+        };
+        let work = &mut MOST_WORK.clone();
+        let got = combine(
+            (&a.0, &a.1),
+            (&b.0, &b.1),
+            Operation::Join,
+            work,
+            &mut cancel,
+        );
+        (got.err(), asked)
+    };
+    let (none, asked) = whole(usize::MAX);
+    assert_eq!(none, None);
+    for stop_at in [1, 5, asked / 2, asked - asked / 5] {
+        let (got, asked) = whole(stop_at);
+        let want = if asked >= stop_at { stopped } else { None };
+        assert_eq!(got, want, "{asked} of {stop_at}");
+    }
 }

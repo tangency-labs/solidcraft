@@ -5303,6 +5303,9 @@ pub enum FeatureKind {
         /// The tools stay beside the result instead of being used up.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         keep_tools: bool,
+        /// However long it takes: past `kernel::MOST_COMBINING_WORK` it is refused otherwise.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        allow_long: bool,
     },
     /// Mesh bodies imported from a 3MF or STL file, embedded in the design.
     MeshImport {

@@ -3998,6 +3998,17 @@ fn a_mesh_tool_of_a_part_placed_twice_is_not_taken_from_the_wrong_place() {
     std::fs::remove_file(&path).unwrap();
 }
 
+/// `allow_long` is saved with the feature, only where it is set, and an edit can take it back.
+#[test]
+fn a_long_combine_stays_allowed() {
+    let mut s = mesh_blocks(&[("A", [0.; 3], [10.; 3]), ("B", [5., 2., 2.], [15., 12., 12.])]);
+    let made = run(&mut s, "mesh.combine", json!({"target": "A", "tools": ["B"], "allow_long": true}));
+    assert!(s.doc.to_json().contains("allow_long"));
+    let edit = json!({"feature": made["feature"], "command": "mesh.combine", "params": {"target": "A", "tools": ["B"]}});
+    run(&mut s, "timeline.redefine", edit);
+    assert!(!s.doc.to_json().contains("allow_long"));
+}
+
 /// Every tool is checked, also after one that already took all of the target: an open mesh is refused
 /// in any order.
 #[test]

@@ -46820,8 +46820,9 @@ fn eval_feature_kind(
             st.bodies.push(reduced);
             Ok(())
         }
-        FeatureKind::MeshCombine { target, tools, operation, keep_tools } => {
-            combine_meshes(doc, st, f, (target, tools), *operation, *keep_tools, warning)
+        FeatureKind::MeshCombine { target, tools, operation, keep_tools, allow_long } => {
+            let work = if *allow_long { u64::MAX } else { kernel::MOST_COMBINING_WORK };
+            combine_meshes(doc, st, f, (target, tools), *operation, (*keep_tools, work), warning)
         }
         FeatureKind::Repair { body, gap, patch_holes } => {
             let gap = val(vals, gap, Kind::Length)?;
@@ -48002,7 +48003,8 @@ fn combine_meshes(
     f: &Feature,
     (target, tools): (&crate::BodyName, &[crate::BodyName]),
     operation: Operation,
-    keep_tools: bool,
+    // One limit on the work for all the tools together.
+    (keep_tools, mut work): (bool, u64),
     warning: &mut Option<String>,
 ) -> Result<()> {
     let op = match operation {
@@ -48053,11 +48055,11 @@ fn combine_meshes(
                         kernel::MOST_COMBINED_TRIANGLES
                     )));
                 }
-                kernel::combine_meshes((&body, target), (&placed, name), op)?
+                kernel::combine_meshes((&body, target), (&placed, name), op, &mut work)?
             }
             // Nothing is left to combine with, but a tool that cannot be used is still refused.
             None => {
-                kernel::combine_meshes((&source.body, target), (&placed, name), op)?;
+                kernel::combine_meshes((&source.body, target), (&placed, name), op, &mut work)?;
                 None
             }
         };

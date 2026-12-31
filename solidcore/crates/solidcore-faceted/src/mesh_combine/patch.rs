@@ -52,19 +52,19 @@ pub(super) fn split<'a>(
     patch.put(0, t);
     let mut last = 0;
     for (n, &id) in ids.iter().enumerate() {
-        if n % 64 == 63 {
+        if n % 16 == 15 {
             super::stop(cancel)?;
         }
-        last = patch.insert(id, last)?;
+        last = patch.insert(id, last, cancel)?;
     }
     for (n, &[u, v]) in lines.enumerate() {
-        if n % 64 == 63 {
+        if n % 16 == 15 {
             super::stop(cancel)?;
         }
-        patch.draw(u, v)?;
+        patch.draw(u, v, cancel)?;
     }
     let all: Vec<Edge> = patch.triangles.iter().flat_map(|&t| edges(t)).collect();
-    patch.tidy(all)?;
+    patch.tidy(all, cancel)?;
     let mut fixed: Vec<Edge> = patch.fixed.into_iter().collect();
     fixed.sort_unstable();
     Ok((patch.triangles, fixed))
@@ -112,6 +112,7 @@ impl Patch<'_> {
         for step in 0..self.triangles.len().min(1000) {
             let found = sides(slot)?;
             if !found.contains(&-1) {
+                self.points.spend(step)?;
                 return Ok((slot, found));
             }
             let across = edges(self.at(slot)?);
@@ -125,6 +126,7 @@ impl Patch<'_> {
                 None => break,
             }
         }
+        self.points.spend(self.triangles.len())?;
         for slot in 0..self.triangles.len() {
             let found = sides(slot)?;
             if !found.contains(&-1) {
@@ -134,7 +136,7 @@ impl Patch<'_> {
         Err(LOST)
     }
 
-    fn insert(&mut self, id: u32, start: usize) -> Result<usize> {
+    fn insert(&mut self, id: u32, start: usize, cancel: &mut dyn FnMut() -> bool) -> Result<usize> {
         let (slot, sides) = self.find(id, start)?;
         let t = self.at(slot)?;
         if t.contains(&id) {
@@ -147,7 +149,7 @@ impl Patch<'_> {
                 self.put(slot, [a, b, id]);
                 self.put(self.triangles.len(), [b, c, id]);
                 self.put(self.triangles.len(), [c, a, id]);
-                self.tidy(edges(t).to_vec())?;
+                self.tidy(edges(t).to_vec(), cancel)?;
             }
             [k] => {
                 let &[u, v] = edges(t).get(*k).ok_or(LOST)?;
@@ -162,7 +164,7 @@ impl Patch<'_> {
                         around.extend([[x, u], [v, x]]);
                     }
                 }
-                self.tidy(around)?;
+                self.tidy(around, cancel)?;
             }
             _ => return Err(Trouble::Crossing),
         }
@@ -188,8 +190,9 @@ impl Patch<'_> {
 
     /// Flip edges off the lines where that makes the triangles less thin. Nothing depends on it
     /// but their shape, so it reads the rounded coordinates and stops after a number of flips.
-    fn tidy(&mut self, mut open: Vec<Edge>) -> Result<()> {
+    fn tidy(&mut self, mut open: Vec<Edge>, cancel: &mut dyn FnMut() -> bool) -> Result<()> {
         let mut most = open.len().saturating_mul(8).max(64);
+        self.points.spend(open.len())?;
         while let Some([u, v]) = open.pop() {
             if self.fixed.contains(&undirected([u, v])) {
                 continue;
@@ -203,6 +206,7 @@ impl Patch<'_> {
             if self.flip([u, v])?.is_some() {
                 open.extend([[u, y], [y, v], [v, x], [x, u]]);
                 most = most.saturating_sub(1);
+                super::pace(most, cancel)?;
                 if most == 0 {
                     break;
                 }
@@ -230,25 +234,27 @@ impl Patch<'_> {
     }
 
     /// Make the line from `u` to `v` a run of edges, in one or more pieces where points lie on it.
-    fn draw(&mut self, u: u32, v: u32) -> Result<()> {
+    fn draw(&mut self, u: u32, v: u32, cancel: &mut dyn FnMut() -> bool) -> Result<()> {
         let mut from = u;
         for _ in 0..=self.triangles.len().saturating_mul(3) {
             if from == v {
                 return Ok(());
             }
-            from = self.draw_piece(from, v)?;
+            super::stop(cancel)?;
+            from = self.draw_piece(from, v, cancel)?;
         }
         Err(LOST)
     }
 
     /// The first piece of a line: the point it ends at.
-    fn draw_piece(&mut self, u: u32, v: u32) -> Result<u32> {
+    fn draw_piece(&mut self, u: u32, v: u32, cancel: &mut dyn FnMut() -> bool) -> Result<u32> {
         if self.left.contains_key(&[u, v]) || self.left.contains_key(&[v, u]) {
             self.fixed.insert(undirected([u, v]));
             return Ok(v);
         }
         // The edge across from `u` that the line leaves its triangle by.
         let mut first = None;
+        self.points.spend(self.triangles.len())?;
         for &t in &self.triangles {
             let [p, q] = match t {
                 [a, b, c] if a == u => [b, c],
@@ -291,7 +297,12 @@ impl Patch<'_> {
             .saturating_mul(crossed.len())
             .saturating_mul(4)
             + 64;
-        for _ in 0..most {
+        self.points.spend(crossed.len())?;
+        for n in 0..most {
+            if n % 1024 == 1023 {
+                self.points.spend(1024)?;
+                super::stop(cancel)?;
+            }
             let Some([p, q]) = crossed.pop_front() else {
                 self.fixed.insert(undirected([u, end]));
                 return Ok(end);

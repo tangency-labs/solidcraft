@@ -6,13 +6,34 @@ use std::sync::{Mutex, PoisonError};
 
 use super::{CombineError, Result};
 
-/// So few items are not worth a thread.
+/// So few items are not worth a thread, where each is little work.
 const CHUNK: usize = 1024;
+
+/// So few where one item can be much work.
+const HEAVY: usize = 16;
 
 type Cancel<'a> = &'a mut dyn FnMut() -> bool;
 
 /// `work` on every item, which it is told the number of.
 pub(super) fn spread<T: Sync, R: Send>(
+    items: &[T],
+    cancel: Cancel,
+    work: &(dyn Fn(u32, &T, Cancel) -> Result<R> + Sync),
+) -> Result<Vec<R>> {
+    in_chunks(CHUNK, items, cancel, work)
+}
+
+/// [`spread`] for work that a few items can have most of.
+pub(super) fn spread_heavy<T: Sync, R: Send>(
+    items: &[T],
+    cancel: Cancel,
+    work: &(dyn Fn(u32, &T, Cancel) -> Result<R> + Sync),
+) -> Result<Vec<R>> {
+    in_chunks(HEAVY, items, cancel, work)
+}
+
+fn in_chunks<T: Sync, R: Send>(
+    size: usize,
     items: &[T],
     cancel: Cancel,
     work: &(dyn Fn(u32, &T, Cancel) -> Result<R> + Sync),
@@ -23,7 +44,7 @@ pub(super) fn spread<T: Sync, R: Send>(
     let mut chunks: Vec<(u32, &[T])> = Vec::new();
     let (mut rest, mut first) = (items, 0u32);
     while !rest.is_empty() {
-        let (chunk, after) = rest.split_at_checked(CHUNK).unwrap_or((rest, &[]));
+        let (chunk, after) = rest.split_at_checked(size).unwrap_or((rest, &[]));
         chunks.push((first, chunk));
         rest = after;
         first = first.saturating_add(u32::try_from(chunk.len()).unwrap_or(u32::MAX));
@@ -45,13 +66,15 @@ pub(super) fn each<T: Sync, R: Send>(
     work: &(dyn Fn(&T, Cancel) -> Result<R> + Sync),
 ) -> Result<Vec<R>> {
     if items.len() < 2 {
+        super::stop(cancel)?;
         return items.iter().map(|item| work(item, cancel)).collect();
     }
     let next = AtomicUsize::new(0);
     let halt = AtomicBool::new(false);
     let slots: Vec<Mutex<Option<Result<R>>>> = items.iter().map(|_| Mutex::new(None)).collect();
     let take = |cancel: Cancel| {
-        while !halt.load(Ordering::Relaxed) {
+        // Asked here too, for work that does not ask itself.
+        while !halt.load(Ordering::Relaxed) && !cancel() {
             let i = next.fetch_add(1, Ordering::Relaxed);
             let (Some(item), Some(slot)) = (items.get(i), slots.get(i)) else {
                 break;

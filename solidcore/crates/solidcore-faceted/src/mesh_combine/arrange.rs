@@ -2,9 +2,11 @@
 
 use super::clean::clean;
 use super::{
-    apart, area, covers, meet, ray, read, split, stop, tree, view, write, BTreeSet, Bounds, Bvh,
-    CombineError, Combined, Edge, HashMap, Key, Mesh, Point, Points, Result, Tri, Wide, P,
+    apart, area, covers, meet, pace, ray, read, split, stop, tree, view, write, Arc, BTreeSet,
+    Bounds, Bvh, CombineError, Combined, Edge, HashMap, Key, Mesh, Point, Points, Result, Tri,
+    Wide, Work, MEETING, P,
 };
+
 /// The mesh of all triangles, and the number of the given mesh each is of.
 struct All {
     mesh: Mesh,
@@ -17,10 +19,11 @@ struct All {
 pub(super) fn arrange(
     meshes: &[(&[P], &[Tri])],
     inside: &dyn Fn(&[i32]) -> bool,
+    work: &Arc<Work>,
     cancel: &mut dyn FnMut() -> bool,
 ) -> Result<Combined> {
-    let mut points = Points::default();
-    let mut all = gather(meshes, &mut points)?;
+    let mut points = Points::new(work);
+    let mut all = gather(meshes, &mut points, cancel)?;
     stop(cancel)?;
     let tree = tree(&all.mesh, &points, cancel)?;
     let pairs = {
@@ -31,7 +34,9 @@ pub(super) fn arrange(
         };
         apart(all, tree.as_ref(), (all, points), cancel, &also)?
     };
-    for (i, j) in pairs {
+    for (n, (i, j)) in pairs.into_iter().enumerate() {
+        pace(n, cancel)?;
+        points.spend(MEETING)?;
         let ((s, axis_s, _), (t, axis_t, _)) = (all.mesh.triangle(i)?, all.mesh.triangle(j)?);
         let Some(met) = meet(&mut points, (s, axis_s), (t, axis_t))? else {
             continue;
@@ -53,9 +58,10 @@ pub(super) fn arrange(
             .get(*i as usize)
             .ok_or(CombineError::Internal)?;
         cuts.points
-            .extend(crossings(&mut points, &cuts.lines, axis)?);
+            .extend(crossings(&mut points, &cuts.lines, axis, cancel)?);
     }
     let (pieces, mut lines) = split(&all.mesh, &points, cancel)?;
+    stop(cancel)?;
     lines.sort_unstable();
     let kept = sort(
         &all,
@@ -67,12 +73,16 @@ pub(super) fn arrange(
         inside,
         cancel,
     )?;
-    write(&points, &clean(&points, kept, cancel)?)
+    write(&points, &clean(&points, kept, cancel)?, cancel)
 }
 
 /// The triangles of all meshes that have an area. Those without go: the ones beside them are split
 /// at their corners like at any others.
-fn gather(meshes: &[(&[P], &[Tri])], points: &mut Points) -> Result<All> {
+fn gather(
+    meshes: &[(&[P], &[Tri])],
+    points: &mut Points,
+    cancel: &mut dyn FnMut() -> bool,
+) -> Result<All> {
     let mut numbers = HashMap::new();
     let mut all = All {
         mesh: Mesh::default(),
@@ -80,7 +90,7 @@ fn gather(meshes: &[(&[P], &[Tri])], points: &mut Points) -> Result<All> {
     };
     let mut parts = Vec::new();
     for (n, given) in meshes.iter().enumerate() {
-        parts.push(read(*given, n > 0, points, &mut numbers)?);
+        parts.push(read(*given, n > 0, points, &mut numbers, cancel)?);
     }
     let coordinates = || points.near.iter().flatten();
     points.step = coordinates()
@@ -91,10 +101,12 @@ fn gather(meshes: &[(&[P], &[Tri])], points: &mut Points) -> Result<All> {
     // Far wider than the last digits a rounded point is off, and far narrower than a triangle.
     points.cells = (largest > 0.0).then(|| (largest * 1.0e-12, HashMap::new()));
     for id in 0..points.near.len() {
+        pace(id, cancel)?;
         points.file(u32::try_from(id).map_err(|_| CombineError::Internal)?)?;
     }
     for (n, part) in parts.into_iter().enumerate() {
-        for (t, source) in part.triangles.into_iter().zip(part.sources) {
+        for (i, (t, source)) in part.triangles.into_iter().zip(part.sources).enumerate() {
+            pace(i, cancel)?;
             if let Some(view) = view(t, points)? {
                 all.mesh.triangles.push(t);
                 all.mesh.sources.push(source);
@@ -129,7 +141,12 @@ pub(super) fn neighbours(points: &Points, s: Tri, t: Tri, axis: usize) -> Result
 }
 
 /// The points where two of the `lines`, all in one triangle seen along `axis`, cross.
-fn crossings(points: &mut Points, lines: &BTreeSet<Edge>, axis: usize) -> Result<Vec<u32>> {
+fn crossings(
+    points: &mut Points,
+    lines: &BTreeSet<Edge>,
+    axis: usize,
+    cancel: &mut dyn FnMut() -> bool,
+) -> Result<Vec<u32>> {
     // More than the points are off by rounding.
     let slack = points.cells.as_ref().map_or(0.0, |(width, _)| *width);
     let mut boxed = Vec::new();
@@ -140,7 +157,10 @@ fn crossings(points: &mut Points, lines: &BTreeSet<Edge>, axis: usize) -> Result
     }
     let mut found = Vec::new();
     for (n, (e, around)) in boxed.iter().enumerate() {
-        for (f, beside) in boxed.iter().skip(n + 1) {
+        points.spend(boxed.len() - n)?;
+        stop(cancel)?;
+        for (k, (f, beside)) in boxed.iter().skip(n + 1).enumerate() {
+            pace(k, cancel)?;
             let ([p, q], [u, v]) = (*e, *f);
             if p == u || p == v || q == u || q == v || !around.overlaps(*beside, slack) {
                 continue;
@@ -175,15 +195,19 @@ fn sort(
     cancel: &mut dyn FnMut() -> bool,
 ) -> Result<Vec<(Tri, (bool, u32))>> {
     // Pieces side by side, with no other at their edge, have the same space on each side.
-    let mut group = super::groups(pieces, lines, |n| n == 2);
+    let mut group = super::groups(pieces, lines, |n| n == 2, cancel)?;
     // Per group: whether it is kept, and turned round.
     let mut answers: HashMap<usize, Option<bool>> = HashMap::new();
     let mut kept = Vec::new();
     for (n, &(t, i)) in pieces.iter().enumerate() {
+        pace(n, cancel)?;
         let [p, q, r] = t;
         let middle = Point::middle([&points.exact(p)?, &points.exact(q)?, &points.exact(r)?]);
         let mut under = Vec::new();
-        for &j in all.mesh.cuts.get(&i).iter().flat_map(|c| &c.flush) {
+        let flush = all.mesh.cuts.get(&i).map_or(&[][..], |c| &c.flush);
+        points.spend(flush.len())?;
+        for (k, &j) in flush.iter().enumerate() {
+            pace(k, cancel)?;
             if covers(&all.mesh, j, points, &middle)? {
                 under.push(j);
             }

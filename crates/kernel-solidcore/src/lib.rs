@@ -593,6 +593,8 @@ pub use measure::reaches_past_plane;
 pub use measure::turn_to_parallel;
 pub use meshbody::MAX_TRIANGLES;
 pub use meshbody::MOST_COMBINED_TRIANGLES;
+pub use meshbody::MOST_COMBINING_WORK;
+pub use meshbody::TAKES_LONG;
 pub use meshbody::combine_meshes;
 pub use meshbody::mesh_body;
 pub use meshbody::mesh_body_with_fan_diagonals;

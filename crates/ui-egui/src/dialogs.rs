@@ -519,6 +519,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 /// 0 join, 1 cut, 2 intersect: [`OPS`] past its first.
                 operation: usize,
                 keep_tools: bool,
+                /// The user let it take as long as it needs.
+                allow_long: bool,
             },
             /// A row of parallel planes through a mesh body, a fitted sketch on each, and the
             /// slabs between them when `extrude` (#2698). An empty `from` or `to` is left to the
@@ -2042,7 +2044,7 @@ impl Dialog {
                 vec![SelInput::new("Mesh body", BODIES, false)],
             ),
             "mesh.combine" => Dialog::new(
-                Kind::MeshCombine { operation: 0, keep_tools: false },
+                Kind::MeshCombine { operation: 0, keep_tools: false, allow_long: false },
                 vec![SelInput::new("Target Body", BODIES, false), SelInput::new("Tool Bodies", BODIES, true)],
             ),
             "mesh.section_stack" => Dialog::new(
@@ -7996,6 +7998,27 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
                 return;
             }
             rect
+        } else if matches!(d.kind, Kind::MeshCombine { allow_long: false, .. }) && error.contains(solidcraft_engine::doc::kernel::TAKES_LONG) {
+            // A question, not a failure: go on for as long as it takes, or change the picks.
+            let mut go_on = false;
+            let rect = render_region(
+                ui,
+                [
+                    Field::hint("takes_long", tr!("ui.mesh_combine_long")).target("dialog:takes_long"),
+                    Field::action("go_on", tr!("ui.takes_long_go_on"), true, &mut go_on).target("dialog:go_on"),
+                ],
+            );
+            if go_on {
+                if let Kind::MeshCombine { allow_long, .. } = &mut d.kind {
+                    *allow_long = true;
+                }
+                d.error = None;
+                d.refused = None;
+                d.confirm = true;
+                ctx.request_repaint();
+                return;
+            }
+            rect
         } else if error == crate::hole_place::HELD_OFF_ITS_LINE {
             render_region(ui, [Field::hint("held_off_its_line", &shown_error(&error))])
         } else if context_refusal(app, d, &error) {
@@ -13855,14 +13878,19 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             ("mesh.convert", params)
         }
-        Kind::MeshCombine { operation, keep_tools } => {
+        Kind::MeshCombine { operation, keep_tools, allow_long } => {
             need(0, "the target body")?;
             need(1, "tool bodies")?;
             let target = sels(d, 0).body_names().into_iter().next().unwrap_or_default();
             let mut tools = sels(d, 1).body_names();
             tools.retain(|t| *t != target);
             let operation = OPS.get(operation + 1).copied().unwrap_or("join");
-            ("mesh.combine", json!({"target": target, "tools": tools, "operation": operation, "keep_tools": keep_tools}))
+            let mut params = json!({"target": target, "tools": tools, "operation": operation, "keep_tools": keep_tools});
+            // Only once allowed.
+            if *allow_long {
+                params["allow_long"] = json!(true);
+            }
+            ("mesh.combine", params)
         }
         Kind::MeshReduce { mode, count, percentage, replace_source } => {
             need(0, "the mesh body")?;
@@ -18143,9 +18171,9 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             d
         }
-        FeatureKind::MeshCombine { target, tools, operation, keep_tools } => {
+        FeatureKind::MeshCombine { target, tools, operation, keep_tools, allow_long } => {
             let mut d = start("mesh.combine")?;
-            d.kind = Kind::MeshCombine { operation: op_index(operation).saturating_sub(1), keep_tools: *keep_tools };
+            d.kind = Kind::MeshCombine { operation: op_index(operation).saturating_sub(1), keep_tools: *keep_tools, allow_long: *allow_long };
             if let Some(inp) = d.inputs.get_mut(0) {
                 inp.items = vec![Sel::Body { name: target.to_string() }];
             }

@@ -2,41 +2,57 @@
   "en": {
     "COMBINE MESHES": "COMBINE MESHES",
     "cmd.mesh_combine": "Combine Meshes",
-    "help.mesh.combine": "Joins closed mesh bodies into one, cuts one from another, or keeps what they share. The result stays a mesh."
+    "help.mesh.combine": "Joins closed mesh bodies into one, cuts one from another, or keeps what they share. The result stays a mesh.",
+    "ui.mesh_combine_long": "These meshes meet in very many places, so combining them can take very long. Continue? You can still cancel while it is computing.",
+    "ui.takes_long_go_on": "Continue"
   },
   "de": {
     "COMBINE MESHES": "NETZE KOMBINIEREN",
     "cmd.mesh_combine": "Netze kombinieren",
-    "help.mesh.combine": "Verbindet geschlossene Netzkörper zu einem, schneidet einen aus dem anderen oder behält ihre Schnittmenge. Das Ergebnis bleibt ein Netz."
+    "help.mesh.combine": "Verbindet geschlossene Netzkörper zu einem, schneidet einen aus dem anderen oder behält ihre Schnittmenge. Das Ergebnis bleibt ein Netz.",
+    "ui.mesh_combine_long": "Diese Netze treffen sich an sehr vielen Stellen, daher kann das Kombinieren sehr lange dauern. Fortfahren? Sie können die Berechnung jederzeit abbrechen.",
+    "ui.takes_long_go_on": "Fortfahren"
   },
   "fr": {
     "COMBINE MESHES": "COMBINER LES MAILLAGES",
     "cmd.mesh_combine": "Combiner les maillages",
-    "help.mesh.combine": "Joint des corps de maillage fermés en un seul, coupe l’un dans l’autre ou conserve leur partie commune. Le résultat reste un maillage."
+    "help.mesh.combine": "Joint des corps de maillage fermés en un seul, coupe l’un dans l’autre ou conserve leur partie commune. Le résultat reste un maillage.",
+    "ui.mesh_combine_long": "Ces maillages se rencontrent en de très nombreux endroits : les combiner peut prendre très longtemps. Continuer ? Vous pourrez annuler pendant le calcul.",
+    "ui.takes_long_go_on": "Continuer"
   },
   "ar": {
     "COMBINE MESHES": "دمج الشبكات",
     "cmd.mesh_combine": "دمج الشبكات",
-    "help.mesh.combine": "يضم الأجسام الشبكية المغلقة في جسم واحد، أو يقطع أحدها من الآخر، أو يُبقي الجزء المشترك بينها. تبقى النتيجة شبكة."
+    "help.mesh.combine": "يضم الأجسام الشبكية المغلقة في جسم واحد، أو يقطع أحدها من الآخر، أو يُبقي الجزء المشترك بينها. تبقى النتيجة شبكة.",
+    "ui.mesh_combine_long": "تلتقي هذه الشبكات في مواضع كثيرة جدًا، لذا قد يستغرق دمجها وقتًا طويلًا جدًا. هل تريد المتابعة؟ يمكنك الإلغاء أثناء الحساب.",
+    "ui.takes_long_go_on": "متابعة"
   },
   "he": {
     "COMBINE MESHES": "שילוב רשתות",
     "cmd.mesh_combine": "שילוב רשתות",
-    "help.mesh.combine": "איחוד גופי רשת סגורים לגוף אחד, חיתוך גוף אחד מאחר או שמירת החלק המשותף להם. התוצאה נשארת רשת."
+    "help.mesh.combine": "איחוד גופי רשת סגורים לגוף אחד, חיתוך גוף אחד מאחר או שמירת החלק המשותף להם. התוצאה נשארת רשת.",
+    "ui.mesh_combine_long": "הרשתות האלה נפגשות במקומות רבים מאוד, ולכן השילוב עלול להימשך זמן רב מאוד. להמשיך? אפשר לבטל גם במהלך החישוב.",
+    "ui.takes_long_go_on": "המשך"
   },
   "ja": {
     "COMBINE MESHES": "メッシュを結合",
     "cmd.mesh_combine": "メッシュを結合",
-    "help.mesh.combine": "閉じたメッシュボディを 1 つに結合、一方から他方を切り取り、または共通部分を残します。結果はメッシュのままです。"
+    "help.mesh.combine": "閉じたメッシュボディを 1 つに結合、一方から他方を切り取り、または共通部分を残します。結果はメッシュのままです。",
+    "ui.mesh_combine_long": "これらのメッシュは非常に多くの箇所で交わるため、結合に非常に長い時間がかかることがあります。続行しますか？計算中でもキャンセルできます。",
+    "ui.takes_long_go_on": "続行"
   },
   "vi": {
     "COMBINE MESHES": "KẾT HỢP LƯỚI",
     "cmd.mesh_combine": "Kết hợp lưới",
-    "help.mesh.combine": "Nối các thân lưới kín thành một, cắt thân này khỏi thân kia hoặc giữ phần chung. Kết quả vẫn là lưới."
+    "help.mesh.combine": "Nối các thân lưới kín thành một, cắt thân này khỏi thân kia hoặc giữ phần chung. Kết quả vẫn là lưới.",
+    "ui.mesh_combine_long": "Các lưới này gặp nhau ở rất nhiều chỗ nên việc kết hợp có thể mất rất nhiều thời gian. Tiếp tục? Bạn vẫn có thể hủy trong khi tính toán.",
+    "ui.takes_long_go_on": "Tiếp tục"
   },
   "zh": {
     "COMBINE MESHES": "合并网格",
     "cmd.mesh_combine": "合并网格",
-    "help.mesh.combine": "将封闭的网格实体合并为一个、从一个中切除另一个，或保留它们的共有部分。结果仍为网格。"
+    "help.mesh.combine": "将封闭的网格实体合并为一个、从一个中切除另一个，或保留它们的共有部分。结果仍为网格。",
+    "ui.mesh_combine_long": "这些网格在很多位置相交，合并可能需要很长时间。是否继续？计算过程中仍可取消。",
+    "ui.takes_long_go_on": "继续"
   }
 }

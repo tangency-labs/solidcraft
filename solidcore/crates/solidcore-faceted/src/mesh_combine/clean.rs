@@ -10,7 +10,7 @@
 //! before has its corners rounded; which way a new triangle turns is exact.
 
 use super::{
-    edges, matched, stop, undirected, CombineError, Combined, Edge, HashMap, HashSet, Points,
+    edges, matched, pace, stop, undirected, CombineError, Combined, Edge, HashMap, HashSet, Points,
     Result, Tri, P,
 };
 use crate::math::Vec3;
@@ -54,6 +54,7 @@ pub(super) fn clean(
     let mut near: HashSet<u32> = HashSet::new();
     let mut largest = 0.0f64;
     for (n, (t, _)) in kept.iter().enumerate() {
+        pace(n, cancel)?;
         for p in points.corners(*t)? {
             largest = p.iter().fold(largest, |m, x| m.max(x.abs()));
         }
@@ -74,6 +75,7 @@ pub(super) fn clean(
         noise: largest * super::NOISE,
     };
     for (n, piece) in net.pieces.iter().enumerate() {
+        pace(n, cancel)?;
         for edge in piece.iter().flat_map(|(t, _)| edges(*t)) {
             if edge.iter().all(|id| near.contains(id)) && net.left.insert(edge, n).is_some() {
                 net.held.extend(edge);
@@ -87,7 +89,7 @@ pub(super) fn clean(
         let before = open.len();
         let mut stay = Vec::new();
         for (n, id) in open.into_iter().enumerate() {
-            if n % 256 == 255 {
+            if n % 16 == 15 {
                 stop(cancel)?;
             }
             if !net.take_out(id)? {
@@ -394,9 +396,14 @@ impl Net<'_> {
 /// a cut made leave between them when they are joined again, a last digit apart. The outlines are
 /// the same edges the other way, so a closed mesh stays closed. Patches that only share a part of
 /// their outline stay.
-pub(super) fn walls(mesh: &mut Combined, noise: f64) -> Result<()> {
+pub(super) fn walls(
+    mesh: &mut Combined,
+    noise: f64,
+    cancel: &mut dyn FnMut() -> bool,
+) -> Result<()> {
     let mut along: HashMap<Edge, Vec<usize>> = HashMap::new();
     for (n, t) in mesh.triangles.iter().enumerate() {
+        pace(n, cancel)?;
         for edge in edges(*t) {
             along.entry(edge).or_default().push(n);
         }
@@ -406,7 +413,9 @@ pub(super) fn walls(mesh: &mut Combined, noise: f64) -> Result<()> {
         p.map(|p| Vec3::from(*p)).ok_or(CombineError::Internal)
     };
     let crowded = |edge: Edge| along.get(&edge).is_some_and(|list| list.len() > 1);
-    let mut seen = vec![false; mesh.triangles.len()];
+    // The first triangle of the patch each is in.
+    let mut seen: Vec<Option<usize>> = vec![None; mesh.triangles.len()];
+    let mut looked = 0;
     // The patches on the crowded edges, by the edge each has first in its outline.
     let mut found: HashMap<Edge, Vec<Option<Flat>>> = HashMap::new();
     let mut gone = HashSet::new();
@@ -415,7 +424,7 @@ pub(super) fn walls(mesh: &mut Combined, noise: f64) -> Result<()> {
         t.is_some_and(|t| edges(*t).into_iter().any(crowded))
     });
     for start in starts {
-        if seen.get(start) != Some(&false) {
+        if seen.get(start) != Some(&None) {
             continue;
         }
         let t = *mesh.triangles.get(start).ok_or(CombineError::Internal)?;
@@ -424,11 +433,13 @@ pub(super) fn walls(mesh: &mut Combined, noise: f64) -> Result<()> {
         let mut open = vec![start];
         let (mut patch, mut outline) = (Vec::new(), Vec::new());
         while let Some(n) = open.pop() {
+            looked += 1;
+            pace(looked, cancel)?;
             let slot = seen.get_mut(n).ok_or(CombineError::Internal)?;
-            if *slot {
+            if slot.is_some() {
                 continue;
             }
-            *slot = true;
+            *slot = Some(start);
             patch.push(n);
             let t = *mesh.triangles.get(n).ok_or(CombineError::Internal)?;
             let [a, b, c] = [place(t[0])?, place(t[1])?, place(t[2])?];
@@ -452,8 +463,8 @@ pub(super) fn walls(mesh: &mut Combined, noise: f64) -> Result<()> {
                     Ok(across.dot(normal) > 0.0 && !far(a) && !far(b) && !far(c))
                 };
                 match next {
-                    Some(next) if patch.contains(&next) => {}
-                    Some(next) if seen.get(next) == Some(&false) && flat(next)? => open.push(next),
+                    Some(next) if seen.get(next) == Some(&Some(start)) => {}
+                    Some(next) if seen.get(next) == Some(&None) && flat(next)? => open.push(next),
                     _ => outline.push([u, v]),
                 }
             }
@@ -482,6 +493,7 @@ pub(super) fn walls(mesh: &mut Combined, noise: f64) -> Result<()> {
     if gone.is_empty() {
         return Ok(());
     }
+    stop(cancel)?;
     let mut n = 0;
     mesh.triangles.retain(|_| (!gone.contains(&n), n += 1).0);
     n = 0;

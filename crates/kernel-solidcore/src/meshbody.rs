@@ -131,10 +131,18 @@ pub fn mesh_body(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<Body> {
 /// The most triangles a mesh can have for [`combine_meshes`].
 pub const MOST_COMBINED_TRIANGLES: usize = solidcore_ops::mesh_combine::MOST_TRIANGLES;
 
+/// The most work [`combine_meshes`] takes for one feature, whatever number of tools it has, unless
+/// a longer calculation is allowed.
+pub const MOST_COMBINING_WORK: u64 = solidcore_ops::mesh_combine::MOST_WORK;
+
+/// What a refusal says that goes on once a long calculation is allowed.
+pub const TAKES_LONG: &str = "can take very long";
+
 /// Two closed mesh bodies, each with the name its messages call it, made one: joined, the second
 /// cut from the first, or what they share. It has the first one's colour and flat shading: no
-/// corner normals or fan diagonals are kept. `None` where nothing is left.
-pub fn combine_meshes(first: (&Body, &str), second: (&Body, &str), op: BoolOp) -> Result<Option<Body>> {
+/// corner normals or fan diagonals are kept. `None` where nothing is left. `work` is how much of
+/// [`MOST_COMBINING_WORK`] is left, before and after.
+pub fn combine_meshes(first: (&Body, &str), second: (&Body, &str), op: BoolOp, work: &mut u64) -> Result<Option<Body>> {
     use solidcore_ops::mesh_combine::{CombineError, MOST_TRIANGLES, Operation, combine};
     let no_mesh = |name: &str| KernelError::Invalid(format!("`{name}` is not a mesh body"));
     let a = first.0.triangle_mesh().ok_or_else(|| no_mesh(first.1))?;
@@ -144,7 +152,7 @@ pub fn combine_meshes(first: (&Body, &str), second: (&Body, &str), op: BoolOp) -
         BoolOp::Cut => Operation::Cut,
         BoolOp::Intersect => Operation::Intersect,
     };
-    let run = || combine(a, b, operation);
+    let mut run = || combine(a, b, operation, work);
     let made = match solidcraft_smlib::stop::token() {
         Some(token) => solidcore_ops::cancel::within(&token, run),
         None => run(),
@@ -159,6 +167,10 @@ pub fn combine_meshes(first: (&Body, &str), second: (&Body, &str), op: BoolOp) -
         CombineError::Limit { second } => {
             KernelError::Invalid(format!("`{}` has more than the {MOST_TRIANGLES} triangles that can be combined: reduce it first", name(second)))
         }
+        CombineError::TooMuch => KernelError::Invalid(format!(
+            "`{}` and `{}` meet in so many places that combining them {TAKES_LONG}: allow a long calculation, reduce the meshes first or use fewer tools",
+            first.1, second.1
+        )),
         CombineError::Cancelled => KernelError::Stopped("combining meshes cancelled".into()),
         CombineError::Internal => KernelError::Failed("the meshes could not be combined: move one of them a little and try again".into()),
     })?;
@@ -453,6 +465,30 @@ mod reduction_tests {
         let error = stop.within(|| reduce_mesh(&body, 2)).unwrap_err();
         assert!(matches!(&error, KernelError::Failed(_)) && error.to_string().to_lowercase().contains("cancel"));
         assert!(reduce_mesh(&body, 2).is_ok_and(|(reduced, count)| count < 4 && !reduced.is_closed_mesh()));
+    }
+
+    /// Out of work the refusal names both meshes and says what to do; stopped it says so. Neither
+    /// is taken for the other.
+    #[test]
+    fn combining_meshes_ends_out_of_work_and_when_stopped() {
+        let block = |x: f64| {
+            let at = |i: usize| Vec3::new(x + 2.0 * (i & 1) as f64, 2.0 * (i >> 1 & 1) as f64, 2.0 * (i >> 2) as f64);
+            let quads = [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]];
+            let triangles: Vec<[u32; 3]> = quads.iter().flat_map(|&[a, b, c, d]| [[a, b, c], [a, c, d]]).collect();
+            mesh_body(&(0..8).map(at).collect::<Vec<_>>(), &triangles).unwrap()
+        };
+        let (a, b) = (block(0.0), block(1.0));
+        let join = |work: &mut u64| combine_meshes((&a, "Left"), (&b, "Right"), BoolOp::Union, work);
+        let error = join(&mut 3).unwrap_err().to_string();
+        assert!(error.contains("`Left` and `Right`") && error.contains(TAKES_LONG), "{error}");
+        let mut work = MOST_COMBINING_WORK;
+        let made = join(&mut work).unwrap().unwrap();
+        assert!((crate::measure_mass(&made).unwrap().volume - 12.0).abs() < 1e-9);
+        assert!(work < MOST_COMBINING_WORK);
+        let stop = crate::Stop::new();
+        stop.stop();
+        let error = stop.within(|| join(&mut 3)).unwrap_err();
+        assert!(matches!(error, KernelError::Stopped(_)), "{error}");
     }
 
     #[test]

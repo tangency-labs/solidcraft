@@ -21,9 +21,11 @@
 //! mesh too, and asks how often each mesh goes round either side of each piece.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
-use self::spread::{each, spread};
-use crate::faceted_exchange::mesh::weld_mapped;
+use self::spread::{each, spread, spread_heavy};
+use crate::faceted_exchange::mesh::{weld_mapped, Refusal};
 use crate::faceted_exchange::repair::exact::Wide;
 use crate::mesh_reduce::collision::{orient2, orient3, Bounds, Bvh};
 
@@ -40,6 +42,12 @@ type Edge = [u32; 2];
 
 /// Most triangles in one of the two meshes.
 pub const MOST_TRIANGLES: usize = 200_000;
+
+/// Most steps of work for one result, unless a longer calculation is asked for. A step is about one triangle looked at: a pair of triangles
+/// tried, a triangle passed on the way to a point. Two balls of nearly [`MOST_TRIANGLES`] each take
+/// 8 million. Two combs of 600 each, whose teeth all cross, take 20 million, and with twice the teeth
+/// eight times as many.
+pub const MOST_WORK: u64 = 50_000_000;
 
 /// What to make of two meshes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +70,8 @@ pub enum CombineError {
         /// The second mesh.
         second: bool,
     },
+    /// The meshes meet in so many places that it takes more steps than the caller gave.
+    TooMuch,
     /// An edge that is not between two triangles.
     Open {
         /// The second mesh.
@@ -192,6 +202,13 @@ enum Key {
     Lines(Edge, Edge),
 }
 
+/// The steps taken for a result, on all cores together, so that the sum is the same on any of them.
+#[derive(Default)]
+struct Work {
+    done: AtomicU64,
+    most: u64,
+}
+
 /// The points in each cell of a grid.
 type Cells = HashMap<[i64; 3], Vec<u32>>;
 
@@ -207,9 +224,27 @@ struct Points {
     /// The points by the cell they are in and its width, where meshes may pass through themselves:
     /// a point can then have several keys, and is looked for by where it is.
     cells: Option<(f64, Cells)>,
+    work: Arc<Work>,
 }
 
 impl Points {
+    fn new(work: &Arc<Work>) -> Self {
+        Self {
+            work: Arc::clone(work),
+            ..Self::default()
+        }
+    }
+
+    /// Count steps of work.
+    fn spend(&self, steps: usize) -> Result<()> {
+        let steps = u64::try_from(steps).unwrap_or(u64::MAX);
+        let before = self.work.done.fetch_add(steps, Ordering::Relaxed);
+        if before.saturating_add(steps) > self.work.most {
+            return Err(CombineError::TooMuch);
+        }
+        Ok(())
+    }
+
     fn near(&self, id: u32) -> Result<P> {
         self.near
             .get(id as usize)
@@ -463,7 +498,8 @@ impl Mesh {
 }
 
 /// Combine two closed meshes, each the corners and the triangles over them. A mesh wound inward
-/// as a whole is turned round first. `cancel` is asked now and then whether to stop.
+/// as a whole is turned round first. `cancel` is asked now and then whether to stop. `work` is how
+/// many steps it may take ([`MOST_WORK`]), and is less by those taken afterwards.
 ///
 /// A mesh may touch or pass through itself: it holds the space its surface goes round more often
 /// outward than inward. Two meshes that are each [`plain`] need less work; [`arrange`] does the rest.
@@ -471,9 +507,14 @@ pub fn combine(
     first: (&[P], &[Tri]),
     second: (&[P], &[Tri]),
     operation: Operation,
+    work: &mut u64,
     cancel: &mut dyn FnMut() -> bool,
 ) -> Result<Combined> {
-    match clear(first, second, operation, cancel) {
+    let taken = Arc::new(Work {
+        done: AtomicU64::new(0),
+        most: *work,
+    });
+    let made = match clear(first, second, operation, &taken, cancel) {
         Ok(None) | Err(CombineError::Internal) => arrange::arrange(
             &[first, second],
             &|turns| {
@@ -484,11 +525,14 @@ pub fn combine(
                     Operation::Intersect => a && b,
                 }
             },
+            &taken,
             cancel,
         ),
         Ok(Some(done)) => Ok(done),
         Err(e) => Err(e),
-    }
+    };
+    *work = work.saturating_sub(taken.done.load(Ordering::Relaxed));
+    made
 }
 
 /// Whether `mesh` parts space into an outside it goes round 0 times and an inside it goes round
@@ -509,7 +553,9 @@ fn plain(
         };
         apart(mesh, tree, (mesh, points), cancel, &also)?
     };
-    for (i, j) in pairs {
+    for (n, (i, j)) in pairs.into_iter().enumerate() {
+        pace(n, cancel)?;
+        points.spend(MEETING)?;
         let ((s, axis_s, _), (t, axis_t, _)) = (mesh.triangle(i)?, mesh.triangle(j)?);
         let Some(met) = meet(points, (s, axis_s), (t, axis_t))? else {
             continue;
@@ -520,8 +566,9 @@ fn plain(
         }
     }
     let whole: Vec<(Tri, u32)> = mesh.triangles.iter().copied().zip(0u32..).collect();
-    let mut group = groups(&whole, &[], |n| n == 2);
+    let mut group = groups(&whole, &[], |n| n == 2, cancel)?;
     for (n, &(t, i)) in whole.iter().enumerate() {
+        pace(n, cancel)?;
         if root(&mut group, n) != n {
             continue;
         }
@@ -593,12 +640,13 @@ fn clear(
     first: (&[P], &[Tri]),
     second: (&[P], &[Tri]),
     operation: Operation,
+    work: &Arc<Work>,
     cancel: &mut dyn FnMut() -> bool,
 ) -> Result<Option<Combined>> {
-    let mut points = Points::default();
+    let mut points = Points::new(work);
     let mut numbers = HashMap::new();
-    let mut a = read(first, false, &mut points, &mut numbers)?;
-    let mut b = read(second, true, &mut points, &mut numbers)?;
+    let mut a = read(first, false, &mut points, &mut numbers, cancel)?;
+    let mut b = read(second, true, &mut points, &mut numbers, cancel)?;
     points.step = points
         .near
         .iter()
@@ -608,7 +656,7 @@ fn clear(
         .unwrap_or(0);
     stop(cancel)?;
     for mesh in [&mut a, &mut b] {
-        unfold(mesh, &points)?;
+        unfold(mesh, &points, cancel)?;
         look(mesh, &points, cancel)?;
     }
     let mut trees = each(&[&a, &b], cancel, &|mesh, cancel| {
@@ -620,9 +668,12 @@ fn clear(
             return Ok(None);
         }
     }
-    for (i, j) in apart(&a, tree_b.as_ref(), (&b, &points), cancel, &|_, _, _, _| {
+    let pairs = apart(&a, tree_b.as_ref(), (&b, &points), cancel, &|_, _, _, _| {
         Ok(true)
-    })? {
+    })?;
+    for (n, (i, j)) in pairs.into_iter().enumerate() {
+        pace(n, cancel)?;
+        points.spend(MEETING)?;
         let ((s, axis_s, _), (t, axis_t, _)) = (a.triangle(i)?, b.triangle(j)?);
         if let Some(met) = meet(&mut points, (s, axis_s), (t, axis_t))? {
             a.add(i, j, &met, false)?;
@@ -647,6 +698,7 @@ fn clear(
         source.ok_or(CombineError::Internal)
     };
     let mut kept = Vec::new();
+    stop(cancel)?;
     for (&(t, i), side) in pieces_a.iter().zip(sides_a.into_iter().flatten()) {
         let keep = match operation {
             Operation::Join => matches!(side, Side::Outside | Side::With),
@@ -657,6 +709,7 @@ fn clear(
             kept.push((t, (false, source(&a, i)?)));
         }
     }
+    stop(cancel)?;
     for (&([p, q, r], i), side) in pieces_b.iter().zip(sides_b.into_iter().flatten()) {
         match (operation, side) {
             (Operation::Join, Side::Outside) | (Operation::Intersect, Side::Within) => {
@@ -668,12 +721,23 @@ fn clear(
             _ => {}
         }
     }
-    write(&points, &clean::clean(&points, kept, cancel)?).map(Some)
+    write(&points, &clean::clean(&points, kept, cancel)?, cancel).map(Some)
 }
 
 fn stop(cancel: &mut dyn FnMut() -> bool) -> Result<()> {
     if cancel() {
         return Err(CombineError::Cancelled);
+    }
+    Ok(())
+}
+
+/// The steps two triangles that meet take.
+const MEETING: usize = 16;
+
+/// [`stop`] at every so many of the small steps of a long loop, `n` counting them.
+fn pace(n: usize, cancel: &mut dyn FnMut() -> bool) -> Result<()> {
+    if n % 1024 == 1023 {
+        stop(cancel)?;
     }
     Ok(())
 }
@@ -684,10 +748,12 @@ fn read(
     second: bool,
     points: &mut Points,
     numbers: &mut HashMap<[u64; 3], u32>,
+    cancel: &mut dyn FnMut() -> bool,
 ) -> Result<Mesh> {
     if triangles.len() > MOST_TRIANGLES {
         return Err(CombineError::Limit { second });
     }
+    points.spend(triangles.len())?;
     let mut mesh = Mesh::default();
     let mut sides: Vec<(Edge, bool)> = Vec::new();
     // The number of each corner given, once a triangle has it.
@@ -699,6 +765,7 @@ fn read(
         .copied();
     let [ox, oy, oz] = origin.unwrap_or_default();
     for (i, t) in triangles.iter().enumerate() {
+        pace(i, cancel)?;
         let mut ids = [0u32; 3];
         for (id, corner) in ids.iter_mut().zip(t) {
             let known = known
@@ -739,6 +806,7 @@ fn read(
         mesh.sources
             .push(u32::try_from(i).map_err(|_| CombineError::Internal)?);
     }
+    stop(cancel)?;
     if let Err([a, _]) = matched(sides) {
         let at = points.near(a)?;
         return Err(CombineError::Open { second, at });
@@ -789,9 +857,10 @@ fn view(t: Tri, points: &Points) -> Result<Option<(usize, i8)>> {
 
 /// Take out the triangles with no area, changing nothing of the surface: such a triangle has one
 /// corner on its long edge, so the triangle across that edge is split at this corner instead.
-fn unfold(mesh: &mut Mesh, points: &Points) -> Result<()> {
+fn unfold(mesh: &mut Mesh, points: &Points, cancel: &mut dyn FnMut() -> bool) -> Result<()> {
     let mut flat = Vec::new();
     for (i, &t) in mesh.triangles.iter().enumerate() {
+        pace(i, cancel)?;
         if view(t, points)?.is_none() {
             flat.push(i);
         }
@@ -801,6 +870,7 @@ fn unfold(mesh: &mut Mesh, points: &Points) -> Result<()> {
     }
     let mut at: HashMap<Edge, Vec<usize>> = HashMap::new();
     for (i, &t) in mesh.triangles.iter().enumerate() {
+        pace(i, cancel)?;
         for edge in edges(t) {
             at.entry(edge).or_default().push(i);
         }
@@ -812,6 +882,7 @@ fn unfold(mesh: &mut Mesh, points: &Points) -> Result<()> {
             break;
         }
         tries -= 1;
+        pace(tries, cancel)?;
         let Some(&t) = mesh.triangles.get(i) else {
             continue;
         };
@@ -849,6 +920,7 @@ fn unfold(mesh: &mut Mesh, points: &Points) -> Result<()> {
         for (k, t) in [(i, t), (j, other)] {
             for edge in edges(t) {
                 if let Some(list) = at.get_mut(&edge) {
+                    points.spend(list.len())?;
                     list.retain(|&x| x != k);
                 }
             }
@@ -910,8 +982,10 @@ fn apart(
             cancel,
             &mut |j| near.push(j),
         )?;
+        points.spend(near.len())?;
         let mut pairs = Vec::new();
-        for j in near {
+        for (n, j) in near.into_iter().enumerate() {
+            pace(n, cancel)?;
             let (t, ..) = other.triangle(j)?;
             if also(i, s, j, t)? && !points.beside(t, s)? && !points.beside(s, t)? {
                 pairs.push((i, j));
@@ -928,7 +1002,8 @@ fn tree(mesh: &Mesh, points: &Points, cancel: &mut dyn FnMut() -> bool) -> Resul
         return Ok(None);
     }
     let mut corners = Vec::new();
-    for &t in &mesh.triangles {
+    for (n, &t) in mesh.triangles.iter().enumerate() {
+        pace(n, cancel)?;
         corners.push(points.corners(t)?);
     }
     Bvh::new_with_cancel(corners.len(), |i| corners.get(i).copied(), &mut || cancel())
@@ -1148,7 +1223,7 @@ type Pieces = (Vec<(Tri, u32)>, Vec<Edge>);
 
 fn split(mesh: &Mesh, points: &Points, cancel: &mut dyn FnMut() -> bool) -> Result<Pieces> {
     let none = BTreeSet::new();
-    let made = spread(&mesh.triangles, cancel, &|i, &t, cancel| {
+    let made = spread_heavy(&mesh.triangles, cancel, &|i, &t, cancel| {
         let (_, axis, sign) = mesh.triangle(i)?;
         let cuts = mesh.cuts.get(&i);
         let mut ids: BTreeSet<u32> = cuts.iter().flat_map(|c| &c.points).copied().collect();
@@ -1168,6 +1243,7 @@ fn split(mesh: &Mesh, points: &Points, cancel: &mut dyn FnMut() -> bool) -> Resu
         }
     })?;
     let (mut pieces, mut lines) = (Vec::new(), Vec::new());
+    stop(cancel)?;
     for ((i, &t), found) in (0u32..).zip(&mesh.triangles).zip(made) {
         if let Some((triangles, fixed)) = found {
             pieces.extend(triangles.into_iter().map(|t| (t, i)));
@@ -1200,9 +1276,10 @@ fn sort(
     points: &Points,
     cancel: &mut dyn FnMut() -> bool,
 ) -> Result<Vec<Side>> {
-    let mut group = groups(pieces, lines, |_| true);
+    let mut group = groups(pieces, lines, |_| true, cancel)?;
     let mut sides: Vec<Side> = Vec::new();
     for (n, &(t, i)) in pieces.iter().enumerate() {
+        pace(n, cancel)?;
         let first = root(&mut group, n);
         let side = if first < n {
             *sides.get(first).ok_or(CombineError::Internal)?
@@ -1217,14 +1294,22 @@ fn sort(
 
 /// The pieces, each with a lower one of its group or itself: those side by side at an edge that is
 /// not of the `lines`, which are in order, and has a number of pieces that `joins`.
-fn groups(pieces: &[(Tri, u32)], lines: &[Edge], joins: impl Fn(usize) -> bool) -> Vec<usize> {
+fn groups(
+    pieces: &[(Tri, u32)],
+    lines: &[Edge],
+    joins: impl Fn(usize) -> bool,
+    cancel: &mut dyn FnMut() -> bool,
+) -> Result<Vec<usize>> {
     let mut shared: Vec<(Edge, usize)> = Vec::new();
     for (n, &(t, _)) in pieces.iter().enumerate() {
+        pace(n, cancel)?;
         shared.extend(edges(t).map(|e| (undirected(e), n)));
     }
     shared.sort_unstable();
+    stop(cancel)?;
     let mut group: Vec<usize> = (0..pieces.len()).collect();
-    for run in shared.chunk_by(|(e, _), (f, _)| e == f) {
+    for (n, run) in shared.chunk_by(|(e, _), (f, _)| e == f).enumerate() {
+        pace(n, cancel)?;
         let Some((edge, first)) = run.first() else {
             continue;
         };
@@ -1238,7 +1323,7 @@ fn groups(pieces: &[(Tri, u32)], lines: &[Edge], joins: impl Fn(usize) -> bool) 
             }
         }
     }
-    group
+    Ok(group)
 }
 
 /// The first of the group `n` is in, always its lowest.
@@ -1268,7 +1353,10 @@ fn side(
     let middle = Point::middle([&p, &q, &r]);
     let (own, _, _) = mesh.triangle(i)?;
     let mut on = None;
-    for &j in mesh.cuts.get(&i).iter().flat_map(|c| &c.flush) {
+    let flush = mesh.cuts.get(&i).map_or(&[][..], |c| &c.flush);
+    points.spend(flush.len())?;
+    for (n, &j) in flush.iter().enumerate() {
+        pace(n, cancel)?;
         let (_, axis, sign) = other.triangle(j)?;
         if covers(other, j, points, &middle)? {
             if on.is_some() {
@@ -1323,7 +1411,9 @@ fn ray(
     let ray = Bounds::triangle([[x - dx, y - dy, z - dz], [f64::MAX, y + dy, z + dz], from]);
     let mut near = Vec::new();
     visit(tree, ray, cancel, &mut |j| near.push(j))?;
-    for j in near {
+    points.spend(near.len())?;
+    for (n, j) in near.into_iter().enumerate() {
+        pace(n, cancel)?;
         let ([a, b, c], ..) = mesh.triangle(j)?;
         let turns = [
             shifted_turn(points, a, b, middle, from)?,
@@ -1366,12 +1456,17 @@ fn shifted_turn(points: &Points, a: u32, b: u32, p: &Point, near: P) -> Result<i
 
 /// The kept pieces as a mesh: coordinates rounded, points that round to one made one, what has
 /// no width left taken out.
-fn write(points: &Points, kept: &[(Tri, (bool, u32))]) -> Result<Combined> {
+fn write(
+    points: &Points,
+    kept: &[(Tri, (bool, u32))],
+    cancel: &mut dyn FnMut() -> bool,
+) -> Result<Combined> {
     let mut places: HashMap<[u64; 3], u32> = HashMap::new();
     let mut positions = Vec::new();
     let mut triangles: Vec<(Tri, (bool, u32))> = Vec::new();
     let mut known: Vec<Option<u32>> = vec![None; points.near.len()];
-    for &(t, source) in kept {
+    for (n, &(t, source)) in kept.iter().enumerate() {
+        pace(n, cancel)?;
         let mut ids = [0u32; 3];
         for (id, old) in ids.iter_mut().zip(t) {
             let known = known.get_mut(old as usize).ok_or(CombineError::Internal)?;
@@ -1401,7 +1496,10 @@ fn write(points: &Points, kept: &[(Tri, (bool, u32))]) -> Result<Combined> {
     let noise = largest * NOISE;
     if noise > 0.0 {
         let ((welded, _), became) =
-            weld_mapped(&positions, &[], noise).map_err(|_| CombineError::Internal)?;
+            weld_mapped(&positions, &[], noise, cancel).map_err(|why| match why {
+                Refusal::Limit => CombineError::Cancelled,
+                _ => CombineError::Internal,
+            })?;
         positions = welded;
         for (t, _) in &mut triangles {
             for id in t {
@@ -1410,6 +1508,7 @@ fn write(points: &Points, kept: &[(Tri, (bool, u32))]) -> Result<Combined> {
         }
         triangles.retain(|&([a, b, c], _)| a != b && b != c && c != a);
     }
+    stop(cancel)?;
     // Two triangles rounded onto each other, back to back.
     let mut ordered = Vec::new();
     for (n, &([a, b, c], _)) in triangles.iter().enumerate() {
@@ -1418,7 +1517,9 @@ fn write(points: &Points, kept: &[(Tri, (bool, u32))]) -> Result<Combined> {
         let [x, y, _] = key;
         ordered.push((key, n, [[a, b], [b, c], [c, a]].contains(&[x, y])));
     }
+    stop(cancel)?;
     ordered.sort_unstable();
+    stop(cancel)?;
     // Of those on the same corners, as many stay as face one way more often than the other.
     let mut stays = vec![true; triangles.len()];
     for run in ordered.chunk_by(|(s, ..), (t, ..)| s == t) {
@@ -1436,7 +1537,9 @@ fn write(points: &Points, kept: &[(Tri, (bool, u32))]) -> Result<Combined> {
     let mut out = Combined::default();
     let mut used: Vec<Option<u32>> = vec![None; positions.len()];
     let mut sides = Vec::new();
-    for (&(t, source), _) in triangles.iter().zip(stays).filter(|(_, stays)| *stays) {
+    let staying = triangles.iter().zip(stays).filter(|(_, stays)| *stays);
+    for (n, (&(t, source), _)) in staying.enumerate() {
+        pace(n, cancel)?;
         let mut ids = [0u32; 3];
         for (id, old) in ids.iter_mut().zip(t) {
             let used = used.get_mut(old as usize).ok_or(CombineError::Internal)?;
@@ -1455,11 +1558,13 @@ fn write(points: &Points, kept: &[(Tri, (bool, u32))]) -> Result<Combined> {
         out.triangles.push(ids);
         out.sources.push(source);
     }
+    stop(cancel)?;
     out.touching = matched(sides).map_err(|_| CombineError::Internal)?;
     if out.touching > 0 {
-        clean::walls(&mut out, 4.0 * noise)?;
+        clean::walls(&mut out, 4.0 * noise, cancel)?;
     }
-    widen(&mut out, noise)?;
+    widen(&mut out, noise, points, cancel)?;
+    stop(cancel)?;
     Ok(out)
 }
 
@@ -1488,9 +1593,15 @@ fn longest_first(positions: &[P], [a, b, c]: Tri) -> Result<(Tri, f64)> {
 /// Take out the triangles no wider than `noise`: one whose corner `c` lies on its side `ab` gives
 /// that side up, and the triangle `bad` across it becomes `adc` and `dbc`. No corner moves and no
 /// side opens. One that cannot be turned so stays.
-fn widen(mesh: &mut Combined, noise: f64) -> Result<()> {
+fn widen(
+    mesh: &mut Combined,
+    noise: f64,
+    points: &Points,
+    cancel: &mut dyn FnMut() -> bool,
+) -> Result<()> {
     let mut thin = Vec::new();
     for (i, &t) in mesh.triangles.iter().enumerate() {
+        pace(i, cancel)?;
         if longest_first(&mesh.positions, t)?.1 <= noise {
             thin.push(i);
         }
@@ -1501,6 +1612,7 @@ fn widen(mesh: &mut Combined, noise: f64) -> Result<()> {
     // The triangle along each side, by the way it runs; none where several do.
     let mut along: HashMap<Edge, Option<usize>> = HashMap::new();
     for (i, &t) in mesh.triangles.iter().enumerate() {
+        pace(i, cancel)?;
         for side in edges(t) {
             along
                 .entry(side)
@@ -1511,8 +1623,11 @@ fn widen(mesh: &mut Combined, noise: f64) -> Result<()> {
     // One thin triangle may lie on another: each round frees those beside a wide one.
     loop {
         let before = thin.len();
+        points.spend(before)?;
+        stop(cancel)?;
         let mut left = Vec::new();
-        for i in thin {
+        for (n, i) in thin.into_iter().enumerate() {
+            pace(n, cancel)?;
             let t = *mesh.triangles.get(i).ok_or(CombineError::Internal)?;
             let ([a, b, c], _) = longest_first(&mesh.positions, t)?;
             let alone = |side: Edge| along.get(&side).copied().flatten();

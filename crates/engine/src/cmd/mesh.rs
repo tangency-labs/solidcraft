@@ -46,7 +46,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("combine")
         .contract(&MESH_COMBINE_CONTRACT)
         .output(output_schema_for::<MeshCombineResult>)
-        .params("target: mesh body; tools: [mesh body]; operation?: join|cut|intersect (default join); keep_tools?: bool (default false: the tools are used up); name?: feature name. Joins closed meshes into one, cuts the tools from the target or keeps what they share, as a mesh with the target's name, place and colour; triangles are split exactly where the meshes meet and every other corner stays where it is. A mesh that passes through itself is taken as all that it encloses. Refused, changing nothing: a mesh with open edges (the message names the mesh and the place), one over 200000 triangles, and an intersection of closed meshes that share no space (`the intersection is empty`). Reports volume (mm³) and triangle count."),
+        .params("target: mesh body; tools: [mesh body]; operation?: join|cut|intersect (default join); keep_tools?: bool (default false: the tools are used up); allow_long?: bool (default false: meshes that meet in very many places are refused with `can take very long`; true: take as long as it needs); name?: feature name. Joins closed meshes into one, cuts the tools from the target or keeps what they share, as a mesh with the target's name, place and colour; triangles are split exactly where the meshes meet and every other corner stays where it is. A mesh that passes through itself is taken as all that it encloses. Refused, changing nothing: a mesh with open edges (the message names the mesh and the place), one over 200000 triangles, and an intersection of closed meshes that share no space (`the intersection is empty`). Reports volume (mm³) and triangle count."),
     CommandSpec::new("mesh.section_stack", "Section Stack", crate::checked!("mesh.section_stack", section_stack))
         .icon("fit_section")
         .enabled(not_in_sketch)
@@ -611,6 +611,7 @@ fn combine(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, format!("activate component '{name}' first")));
     }
     let keep_tools = bool_(p, "keep_tools").unwrap_or(false);
+    let allow_long = bool_(p, "allow_long").unwrap_or(false);
     if !keep_tools {
         // A tool seen in more places than the target, also by an assembly round its part that is
         // placed again, would go from all of them.
@@ -620,7 +621,13 @@ fn combine(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, format!("`{tool}` is placed more than once, and combining it would remove all of its placements: keep the tools")));
         }
     }
-    let kind = FeatureKind::MeshCombine { target: target.clone().into(), tools: tools.into_iter().map(Into::into).collect(), operation, keep_tools };
+    let kind = FeatureKind::MeshCombine {
+        target: target.clone().into(),
+        tools: tools.into_iter().map(Into::into).collect(),
+        operation,
+        keep_tools,
+        allow_long,
+    };
     let active_component = std::mem::replace(&mut s.active_component, owner);
     let active_occurrence_path = s.active_occurrence_path.take();
     let result = add_feature(s, p, kind);
