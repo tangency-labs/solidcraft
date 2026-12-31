@@ -156,7 +156,7 @@ fn curved_base(y_shift: f64) -> Body {
     let x = [1.0, 0.0, 0.0];
     let radius: f64 = (42.5 * 42.5 + 4.0 * 4.0) / 8.0;
     #[allow(clippy::disallowed_methods)] // the sketch arc from its half chord
-    let half_angle = solidcore::math::det::asin(42.5 / radius);
+    let half_angle = det::asin(42.5 / radius);
     let yz = |y, z| [-40.0, y + y_shift, z];
     let base = [
         line(yz(-45.0, 0.0), yz(40.0, 0.0)),
@@ -195,7 +195,7 @@ fn round_ended_boss(y_shift: f64, bowed: bool) -> Body {
     let line = |start, end| Curve::Line { start, end };
     let (front, angle) = if bowed {
         #[allow(clippy::disallowed_methods)] // half the angle subtended by the chord
-        let a = solidcore::math::det::asin(30.0 / 181.25);
+        let a = det::asin(30.0 / 181.25);
         (arc(30.0, 183.75, 186.25, -FRAC_PI_2 - a, -FRAC_PI_2 + a), a)
     } else {
         (line(xy(0.0, 0.0), xy(60.0, 0.0)), 0.0)
