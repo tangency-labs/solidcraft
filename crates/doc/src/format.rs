@@ -1300,17 +1300,6 @@ fn keep_stitched_geometry_names(d: &mut Document, version: u32) {
     }
 }
 
-/// The change since which a section link says how it is read.
-const SECTIONS_READ_AS_MADE: &str = "sections-read-as-made";
-
-/// Mark the section links of `d`, just read from a design from before they said how they are read,
-/// so those made before sections were exact keep their curves (#40999).
-fn mark_sampled_sections(d: &mut Document, version: u32, applied: Option<&[String]>) {
-    if DESIGN.predates_change(version, applied, SECTIONS_READ_AS_MADE) {
-        crate::project::mark_sampled_sections(d, version);
-    }
-}
-
 /// The change since which a loop one piece of a spline closes at a corner is two walls: see
 /// [`crate::one_wall_loops`].
 const LOOPS_IN_TWO_WALLS: &str = "closed-spline-corner-walls";
@@ -1319,6 +1308,17 @@ const LOOPS_IN_TWO_WALLS: &str = "closed-spline-corner-walls";
 fn keep_one_wall_loops(d: &mut Document, version: u32, applied: Option<&[String]>) {
     if DESIGN.predates_change(version, applied, LOOPS_IN_TWO_WALLS) {
         crate::one_wall_loops::mark(d);
+    }
+}
+
+/// The change since which a section link says how it is read.
+const SECTIONS_READ_AS_MADE: &str = "sections-read-as-made";
+
+/// Mark the section links of `d`, just read from a design from before they said how they are read,
+/// so those made before sections were exact keep their curves (#40999).
+fn mark_sampled_sections(d: &mut Document, version: u32, applied: Option<&[String]>) {
+    if DESIGN.predates_change(version, applied, SECTIONS_READ_AS_MADE) {
+        crate::project::mark_sampled_sections(d, version);
     }
 }
 
