@@ -889,6 +889,13 @@ pub fn weld_runs_closed(settings: &WeldSettings, world: &ModelState, notices: &[
         || solidcraft_doc::weld_build::crossing_runs_closed(settings, &parts)
 }
 
+/// The setting a fillet of `settings` round two crossing bars of the model `world` would be built
+/// without, in words ([`solidcraft_doc::weld_build::crossing_left_out`]).
+pub(crate) fn weld_left_out(settings: &WeldSettings, world: &ModelState) -> Option<&'static str> {
+    let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+    solidcraft_doc::weld_build::crossing_left_out(settings, &parts)
+}
+
 /// Whether the picks of `settings` name a curved joint on the model `world`, one the curved bead
 /// builder takes ([`solidcraft_doc::weld_build::curved::by_picks`]): quick enough for the window
 /// thread.

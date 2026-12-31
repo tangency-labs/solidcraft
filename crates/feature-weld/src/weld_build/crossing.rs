@@ -14,8 +14,8 @@ use solidcraft_kernel::api::{Loop2, Plane, Region2, Vec2, Vec3};
 use solidcraft_kernel::{Body, BoolOp, EdgeSpec, FaceSpec, FaceSurface, SurfSpec, extrude_planar_regions, sew_touching_traced};
 
 use super::{
-    BuiltWeld, Picked, ROOT_GAP, Result, TOUCH, WeldBuildRefusal, WeldNotice, arr, cross, dot, face_surface, fillet_face, fillet_size, picked,
-    row_of, vadd, vscale, vsub, vunit,
+    BuiltWeld, Picked, ROOT_GAP, Result, TOUCH, WeldBuildRefusal, WeldNotice, arr, cross, dot, face_surface, fillet_face, fillet_faces, fillet_size,
+    picked, row_of, vadd, vscale, vsub, vunit,
 };
 use crate::weld::WeldSettings;
 use crate::weld_fillet::{FilletFace, FilletSize, row_spans};
@@ -266,7 +266,7 @@ fn half(rail: &dyn Fn(f64) -> [f64; 3], from: f64) -> EdgeSpec {
 /// laid along the middle of its face, from along the first bar picked. `None` where the picks name
 /// no crossing ([`crossing`]).
 /// shortcut: square ends, no blended toes, the same bead on both sides of the bars; upgrade when a
-/// crossing is asked for with them.
+/// crossing is asked for with them. [`left_out`] names them, so that they are refused when asked for.
 pub(super) fn fillet_round(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Result<BuiltWeld>> {
     if s.weld_type != "fillet" {
         return None;
@@ -274,6 +274,29 @@ pub(super) fn fillet_round(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<
     let line = picked(s, "line", parts).ok()?;
     let on = crossing(&line, parts)?;
     Some(build(s, parts, &on))
+}
+
+/// The setting of `s` the bead round a crossing is built without, in words: `None` where every one
+/// of them is built, or the picks name no crossing. The builder itself builds the bead without it,
+/// so that a saved weld still builds.
+pub(super) fn left_out(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<&'static str> {
+    if s.weld_type != "fillet" || !picked(s, "line", parts).is_ok_and(|line| crossing(&line, parts).is_some()) {
+        return None;
+    }
+    let shaped = |end: Option<&str>| end.is_some_and(|e| e != "square");
+    if s.blend_toes {
+        Some("`blend_toes`: a fillet round two crossing bars is not built with blended toes: turn them off")
+    } else if shaped(Some(&s.ends)) {
+        Some("`ends`: a fillet round two crossing bars is built with square ends only")
+    } else if shaped(s.last_end.as_deref()) {
+        Some("`last_end`: a fillet round two crossing bars is built with square ends only")
+    } else if s.sections.iter().any(|e| shaped(e.ends.as_deref()) || shaped(e.last_end.as_deref())) {
+        Some("`sections`: a fillet round two crossing bars is built with square ends only")
+    } else if matches!(fillet_faces(s), (first, Some(second)) if first != second) {
+        Some("`different_halves`: a fillet round two crossing bars is built with one face all the way round")
+    } else {
+        None
+    }
 }
 
 fn build(s: &WeldSettings, parts: &[(&str, &Body)], on: &Crossing) -> Result<BuiltWeld> {
@@ -299,11 +322,13 @@ fn build(s: &WeldSettings, parts: &[(&str, &Body)], on: &Crossing) -> Result<Bui
     // a leg goes no farther down a bar's side than three quarters of the way to its middle: past
     // that the collar's flat end would come out of the bar's side
     let largest = 0.75 * r1.min(r2);
-    if legs.iter().any(|z| *z > largest) {
+    if let Some((k, &leg)) = legs.iter().enumerate().find(|(_, z)| **z > largest) {
         let fits = |v: f64| (v * 10.0).floor() / 10.0;
+        // the leg over the limit, by the name it was given
+        let key = ["z1", "z2"].into_iter().nth(k).filter(|key| s.size.contains_key(*key)).unwrap_or("z");
         return Err(match size {
             FilletSize::Throat(a) => WeldBuildRefusal::TooLarge { key: "a", asked: a, fits: fits(largest / SQRT_2 - dip) },
-            FilletSize::Legs([z, _]) => WeldBuildRefusal::TooLarge { key: "z", asked: z, fits: fits(largest) },
+            FilletSize::Legs(_) => WeldBuildRefusal::TooLarge { key, asked: leg, fits: fits(largest) },
         });
     }
     let across = |r: f64, z: f64| (r * r - (r - z) * (r - z)).sqrt();

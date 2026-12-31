@@ -9,6 +9,49 @@ use crate::*;
 #[cfg(test)]
 mod weld_tests {
     use super::*;
+    /// A fillet round two crossing bars is built with a setting or refused, never built without it
+    /// (#44227), and the leg over the limit is the one named.
+    #[test]
+    fn weld_create_refuses_what_a_fillet_round_crossing_bars_is_built_without() {
+        let mut s = crate::Session::default();
+        for (name, base, axis) in [("Low", [-60., 0., -10.], "X"), ("High", [0., -60., 10.], "Y")] {
+            let bar = json!({"base": base, "radius": 10, "height": 120, "axis": axis, "operation": "new", "body_name": name});
+            s.execute("solid.cylinder", &bar).unwrap();
+        }
+        let world = s.world_state().unwrap();
+        let picks: Vec<_> = [("Low", [40., 0., 0.]), ("High", [0., -40., 20.])]
+            .into_iter()
+            .map(|(name, at)| {
+                let body = &world.bodies.iter().find(|b| b.name == name).unwrap().body;
+                json!({"body": name, "index": body.nearest_face(at.into()).unwrap().1, "face": at})
+            })
+            .collect();
+        let weld = |extra: serde_json::Value| {
+            let mut p = json!({"weld_type": "fillet", "face": "flat", "size": {"z": 3}, "picks": {"line": picks.clone()}});
+            p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            p
+        };
+        let told = |s: &mut crate::Session, p: serde_json::Value| s.execute("weld.create", &p).unwrap_err().to_string();
+        for (extra, key) in [
+            (json!({"blend_toes": true}), "`blend_toes`"),
+            (json!({"extent": [2, 22], "ends": "tapered"}), "`ends`"),
+            (json!({"extent": [2, 22], "ends": "rounded"}), "`ends`"),
+            (json!({"extent": [2, 22], "last_end": "rounded"}), "`last_end`"),
+            (json!({"different_halves": true, "face2": "convex"}), "`different_halves`"),
+        ] {
+            let why = told(&mut s, weld(extra));
+            assert!(why.contains(key) && why.contains("two crossing bars"), "{key}: {why}");
+        }
+        for (z1, z2, leg) in [(2, 12, "size z2 12"), (12, 2, "size z1 12")] {
+            let why = told(&mut s, weld(json!({"size": {"z1": z1, "z2": z2}})));
+            assert!(why.contains(leg) && why.contains("7.5"), "{why}");
+        }
+        assert!(s.doc.welds.is_empty(), "nothing refused is saved");
+        let made = s.execute("weld.create", &weld(json!({"extent": [2, 22]}))).unwrap();
+        let why = told(&mut s, weld(json!({"replace": made["id"], "blend_toes": true})));
+        assert!(why.contains("`blend_toes`"), "an edit too: {why}");
+    }
+
     /// A spot weld's point keeps its source id through weld.create, a save and an undo (#24180); a
     /// second weld with that id is refused and the design's welds stay as they were.
     #[test]
