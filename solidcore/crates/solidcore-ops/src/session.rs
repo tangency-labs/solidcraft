@@ -1206,12 +1206,17 @@ pub fn noting_grazes<T>(attempt: impl FnOnce() -> T) -> (T, bool) {
 ///
 /// Where all that gives no answer that stands, and two flat faces touched along a strip thinner than
 /// the tolerance, it is done once more with the two as one patch ([`ContactReadings::one_patch`],
-/// tangency-labs/solidcraft#40612). That comes last of these, as it leaves out a thin wedge that
+/// tangency-labs/solidcraft#40612). That comes after these, as it leaves out a thin wedge that
 /// another of them may keep; tries that callers make around this one come after it. It is not tried in a later try either.
+///
+/// Where even that gives no answer that stands, and a plane's cut beside a bulging edge was kept
+/// apart from the edge, it is done once more with the cut along the edge
+/// ([`ContactReadings::along_bulging_edges`], tangency-labs/solidcraft#44374), but not in a later
+/// try. Being last, it changes nothing that builds without it.
 ///
 /// `stands` and `whole` are asked only where a contact was in doubt, an edge was split so, a
 /// vertex was moved so, such a crossing was kept, two faces were taken so, a point was so, two faces
-/// touched so or a wall's own curve was taken.
+/// touched so, a wall's own curve was taken or a cut beside a bulging edge was kept apart from it.
 /// Both are to be `true` for stopped work, which is then passed on and not tried again.
 pub fn settling_splits<T>(
     attempt: impl FnMut() -> T,
@@ -1238,6 +1243,7 @@ pub fn settling_splits_held<T>(
     let past = Cell::new(false);
     let strip = Cell::new(false);
     let own_curve = Cell::new(false);
+    let bulge = Cell::new(false);
     let first = settling_contacts_held(
         || {
             let answer = attempt();
@@ -1250,6 +1256,7 @@ pub fn settling_splits_held<T>(
                 past.set(past.get() || readings.point_past_tolerance());
                 strip.set(strip.get() || readings.touched_along_a_strip());
                 own_curve.set(own_curve.get() || readings.took_a_walls_own_curve());
+                bulge.set(bulge.get() || readings.cut_beside_a_bulge());
             });
             answer
         },
@@ -1265,6 +1272,7 @@ pub fn settling_splits_held<T>(
         &past,
         &strip,
         &own_curve,
+        &bulge,
     ];
     if !doubts.into_iter().any(Cell::get) {
         return first;
@@ -1327,6 +1335,12 @@ pub fn settling_splits_held<T>(
         let (patched, stands) = again(ContactReadings::one_patch);
         if stands {
             return patched;
+        }
+    }
+    if bulge.get() && !stood && !TRYING_AGAIN.with(Cell::get) && !grazes().are_shared() {
+        let (along, stands) = again(ContactReadings::along_bulging_edges);
+        if stands {
+            return along;
         }
     }
     DETAIL.with(|d| d.replace(words));

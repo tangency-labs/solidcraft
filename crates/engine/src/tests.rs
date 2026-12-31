@@ -3746,6 +3746,7 @@ mod fillet_rim_touching_a_foot_saved;
 mod fillet_slit_past_a_stepped_wall_saved;
 mod fillet_thin_round_end_saved;
 mod flush_join_loft;
+mod cut_beside_a_rounds_arc;
 mod flush_side_that_dips;
 mod flush_side_that_dips_saved;
 mod flush_slot_cut_saved;

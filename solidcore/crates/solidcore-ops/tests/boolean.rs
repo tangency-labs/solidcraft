@@ -6558,6 +6558,45 @@ fn a_block_that_dips_a_little_into_an_arched_top_shares_the_dip() {
     }
 }
 
+/// The same with a net whose arch is lower than 0.01, near the block's bottom all over though its
+/// control polygon is not. The walls at the arch meet the ends at a right angle, so what the plane
+/// cuts off beside it is material, not a sliver of a face that runs on: a cut that does not stand is
+/// not made again with the plane's cut taken as the arch ([`session::settling_splits`], #44374).
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+#[test]
+fn a_block_that_dips_a_little_into_a_low_arched_net_shares_the_dip() {
+    all_fixes();
+    for (bow, depth) in [
+        (0.006_f64, 4e-3_f64),
+        (0.0075, 4e-3),
+        (0.009, 2e-3),
+        (0.009, 4e-3),
+    ] {
+        let bar = arched_bar(bow, 2, &[], true);
+        let whole = bar.volume(1e-10).unwrap();
+        let shared = 4.0 / 3.0 * depth * 45.0 * (depth / bow).sqrt() * 35.0;
+        let mut cuts = Vec::new();
+        // (no answer stands, so any other is asked for)
+        let _ = session::settling_splits(
+            || {
+                let low = [-3.0, 25.0 + bow - depth, -2.5];
+                let block = make_box(low, [96.0, 11.0, 40.0]).unwrap();
+                let cut = boolean(bar.copy().unwrap(), block, BooleanOp::Subtract);
+                cuts.push(cut.ok().flatten().map(|r| whole - r.volume(1e-10).unwrap()));
+            },
+            |()| false,
+            |()| true,
+        );
+        assert_eq!(cuts.len(), 1, "bow {bow}: nothing to try again");
+        assert!(
+            cuts.iter()
+                .all(|c| c.is_none_or(|v| (v - shared).abs() < 1e-3 * shared)),
+            "bow {bow} depth {depth}: {cuts:?}, not {shared}"
+        );
+        assert!(cuts[0].is_some(), "bow {bow} depth {depth}: {cuts:?}");
+    }
+}
+
 /// The same with a top of two humps, so that the plane cuts two such lines beside one edge: no
 /// weaving either. The top is y = 25 - h (16 s^2 - 1)^2 over s from -1/2 to 1/2 of the width.
 #[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry

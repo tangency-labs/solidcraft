@@ -288,11 +288,14 @@ enum Note {
     /// Two points were a little farther apart than their tolerances, or one farther off a surface
     /// than its own ([`ContactReadings::points_by_tolerance`]).
     PointPastTolerance = 1 << 27,
+    /// A face's cut beside a bulging edge was kept apart from it
+    /// ([`ContactReadings::along_bulging_edges`]).
+    CutBesideBulge = 1 << 28,
 }
 
 impl Note {
     /// Every note, for the check below: a new one is listed here too.
-    const ALL: [Self; 28] = [
+    const ALL: [Self; 29] = [
         Self::Coincident,
         Self::Touching,
         Self::Exact,
@@ -321,6 +324,7 @@ impl Note {
         Self::WallsOwnCurve,
         Self::BandPiece,
         Self::PointPastTolerance,
+        Self::CutBesideBulge,
     ];
 }
 
@@ -489,6 +493,8 @@ pub struct ContactReadings {
     meetings: Meetings,
     /// ([`Self::without_lines_beside`])
     drops_lines_beside: bool,
+    /// ([`Self::along_bulging_edges`])
+    along_bulges: bool,
     /// ([`Self::tracing_turned_walls`])
     traces_turned_walls: bool,
     /// Whether the pieces of a thin band are left to the radial sectors ([`Self::by_sectors`]).
@@ -1284,6 +1290,40 @@ impl ContactReadings {
     #[must_use]
     pub fn had_line_beside(&self) -> bool {
         self.has(Note::LineBeside)
+    }
+}
+
+/// Whether a plane's cut beside a bulging edge is taken as running along the edge where the edge
+/// itself lies near enough to the plane, though its control polygon does not, and the faces at the
+/// edge run on into each other (not upstream, tangency-labs/solidcraft#44374), and whether one was
+/// kept apart from its edge. Either can be the way that builds
+/// (`boolean::topology_intersector::edge_along_face`).
+impl ContactReadings {
+    /// These readings with such a cut taken as running along the edge. They note into the same
+    /// record.
+    #[must_use]
+    pub fn along_bulging_edges(&self) -> Self {
+        Self {
+            along_bulges: true,
+            ..self.clone()
+        }
+    }
+
+    /// Whether such a cut runs along the edge ([`Self::along_bulging_edges`]).
+    pub(crate) const fn runs_along_bulges(&self) -> bool {
+        self.along_bulges
+    }
+
+    /// Notes that such a cut was kept apart from the edge.
+    pub(crate) fn note_cut_beside_bulge(&self) {
+        self.keep(Note::CutBesideBulge);
+    }
+
+    /// Whether such a cut was kept apart from its edge, so an operation that failed may succeed
+    /// with it along the edge.
+    #[must_use]
+    pub fn cut_beside_a_bulge(&self) -> bool {
+        self.has(Note::CutBesideBulge)
     }
 }
 
@@ -5563,10 +5603,11 @@ mod tests {
                     readings.along_in_part(),
                     readings.had_line_beside(),
                     readings.took_a_walls_own_curve(),
+                    readings.cut_beside_a_bulge(),
                 ],
             )
         };
-        let none = [false; 8];
+        let none = [false; 9];
         assert_eq!(read(|_| ()), (vec![], none));
         assert_eq!(
             read(|r| r.note(true)),
@@ -5578,7 +5619,7 @@ mod tests {
         );
         let one_patch = ContactReadings::default().one_patch();
         assert!(one_patch.takes_one_patch() && !one_patch.touched_along_a_strip());
-        let taken: [Take; 8] = [
+        let taken: [Take; 9] = [
             ContactReadings::note_exact,
             ContactReadings::note_pair_turned,
             ContactReadings::note_hook_in_doubt,
@@ -5590,6 +5631,7 @@ mod tests {
             },
             ContactReadings::note_line_beside,
             ContactReadings::note_walls_own_curve,
+            ContactReadings::note_cut_beside_bulge,
         ];
         for (at, take) in taken.into_iter().enumerate() {
             let mut alone = none;
