@@ -1,0 +1,1 @@
+offset: the end of a cylinder's wall between 0.00001 and 0.00002 mm from a coaxial cylinder's wall is apart from it: a pin a hair clear of its hole stays clear, and one a hair too thick for it shares a thin ring with the plate, where the result was refused or wrong (#34750)

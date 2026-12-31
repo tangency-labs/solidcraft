@@ -112,6 +112,23 @@ pub fn faces_about_axis(body: &Body, faces: &[usize], on: Vec3, dir: Vec3) -> Re
     }
 }
 
+/// How far `body` goes round the line through `on` along `axis` from the side `towards` lies on: the
+/// greatest angle (radians, right-hand rule) at a vertex or where an exact edge or an exact face stops
+/// rising. A whole turn when a curved face, or an edge that is curved or beside one, crosses that side,
+/// or when an edge or a face can't be read; a flat face with straight edges across it counts by its
+/// corners.
+///
+/// # Errors
+/// A mesh body, an axis or point that is not usable, or the kernel's stop.
+pub fn farthest_turn_about(body: &Body, on: Vec3, axis: Vec3, towards: Vec3) -> Result<f64> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.farthest_turn_about(body, on, axis, towards),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(crate::KernelError::Failed(format!("farthest_turn_about: {NO_KERNEL}"))),
+    }
+}
+
 /// `count` points `radius` from the line through `on` along `dir`, at `level` along it from `on`,
 /// evenly round it: where to probe the material round a hole. `None` for a number that is not
 /// finite or a `dir` of no length.

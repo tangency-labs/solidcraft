@@ -82,6 +82,11 @@ pub struct Files {
     pub recovery: RefCell<Option<(String, Option<String>)>>,
     /// This page began an autosave, which may still be writing when the page leaves.
     pub autosave_owned: Cell<bool>,
+    /// The page was hidden while an autosave was being written: what changed since that began has
+    /// to be written after it.
+    pub autosave_stale: Cell<bool>,
+    /// Brings the autosave up to date without a frame, as when the page is hidden.
+    pub autosave_again: RefCell<Option<Rc<dyn Fn()>>>,
     /// The current explicit opt-out of offering recovery after a non-cached departure.
     pub suppress_recovery_after_leave: Cell<bool>,
     /// The app's context, to wake it when a browser call finishes.
@@ -94,6 +99,8 @@ pub struct Files {
     pub keeping: RefCell<std::collections::HashSet<String>>,
     /// When (ms) the last write of a copy failed, to wait before trying again (`keep::may_write`).
     pub kept_failed: RefCell<std::collections::HashMap<String, f64>>,
+    /// The last autosave or kept copy of a design with an import, for the next to copy the import from.
+    last_copy: RefCell<Option<Rc<Vec<u8>>>>,
     /// Copies earlier pages left, newer than their design's last save: offered at start.
     pub keep_offered: RefCell<Vec<keep::Entry>>,
     /// Renames whose copy is not stored yet, as (old name, new name): both names are held until
@@ -142,6 +149,16 @@ impl Files {
     fn arrive(&self, name: String, bytes: Vec<u8>, intent: Intent) {
         self.incoming.borrow_mut().push((name, bytes, intent));
         self.wake();
+    }
+
+    /// The autosave's write or deletion is over. Run a frame, which looks at the result; a page
+    /// hidden while it ran has no more frames, so what changed since it began is written from here.
+    fn autosave_ended(&self) {
+        self.wake();
+        let again = self.autosave_again.borrow().clone().filter(|_| self.autosave_stale.take());
+        if let Some(again) = again {
+            again();
+        }
     }
 
     /// Run a frame (the app sleeps until something happens).
@@ -747,13 +764,25 @@ pub fn rename_settled(files: &Files, from: &str) {
     files.renaming.borrow_mut().retain(|(old, _)| old != from);
 }
 
+/// The recovery copy of `session`. This runs between two frames, so an unchanged import is copied
+/// from the last copy instead of being deflated again (#34533).
+pub fn recovery_copy(files: &Files, session: &solidcraft_engine::Session) -> solidcraft_engine::Result<Rc<Vec<u8>>> {
+    use solidcraft_engine::recovery;
+    let last = files.last_copy.take();
+    let bytes = Rc::new(recovery::capture_bytes_reusing(session, last.as_ref().map(|bytes| bytes.as_slice()))?);
+    if recovery::holds_import(&session.doc) {
+        files.last_copy.replace(Some(bytes.clone()));
+    }
+    Ok(bytes)
+}
+
 /// Keep (or drop) the autosave of the open design. A previous asynchronous
 /// replacement must finish before the shell requests a later write or deletion.
 pub fn autosave(files: &Rc<Files>, session: Option<&solidcraft_engine::Session>, finished: std::sync::mpsc::Sender<bool>) {
     let files = files.clone();
     match session {
         Some(session) => {
-            let bytes = match solidcraft_engine::recovery::capture_bytes(session) {
+            let bytes = match recovery_copy(&files, session) {
                 Ok(bytes) => bytes,
                 Err(e) => {
                     files.say(format!("autosave: {e}"), true);
@@ -779,7 +808,7 @@ pub fn autosave(files: &Rc<Files>, session: Option<&solidcraft_engine::Session>,
                 if let Err(e) = result {
                     files.say(format!("autosave: {e}"), true);
                 }
-                files.wake();
+                files.autosave_ended();
             });
         }
         None => {
@@ -787,13 +816,14 @@ pub fn autosave(files: &Rc<Files>, session: Option<&solidcraft_engine::Session>,
             // not this page's to take away. One it recovered or the user gave up goes, whoever
             // wrote it.
             let page = files.autosave_owned.get().then(|| files.keep_page.borrow().clone());
+            files.last_copy.take();
             spawn_local(async move {
                 if let Some(page) = page
                     && read_file(RECOVERY_META).await.is_ok_and(|meta| crate::autosave_of_another_page(&meta, &page))
                 {
                     files.autosave_owned.set(false);
                     let _ = finished.send(true);
-                    files.wake();
+                    files.autosave_ended();
                     return;
                 }
                 let mut deleted = true;
@@ -808,7 +838,7 @@ pub fn autosave(files: &Rc<Files>, session: Option<&solidcraft_engine::Session>,
                     let _ = vfs::remove(&format!("{OPFS}{RECOVERY}"));
                 }
                 let _ = finished.send(deleted);
-                files.wake();
+                files.autosave_ended();
             });
         }
     }
@@ -1299,7 +1329,7 @@ pub fn kept_path(id: &str) -> String {
 
 /// Write the copy of a design with unsaved changes (`bytes`, described by `entry`) that holds
 /// its revision `revision`. Its metadata goes last, so a copy is never offered half written.
-pub fn write_kept(files: &Rc<Files>, entry: &keep::Entry, bytes: Vec<u8>, revision: KeptRevision) {
+pub fn write_kept(files: &Rc<Files>, entry: &keep::Entry, bytes: Rc<Vec<u8>>, revision: KeptRevision) {
     let id = entry.id.clone();
     if !files.keeping.borrow_mut().insert(id.clone()) {
         return;
@@ -1334,6 +1364,7 @@ pub fn remove_kept(files: &Rc<Files>, id: &str) {
         return;
     }
     let _ = vfs::remove(&kept_path(&id));
+    files.last_copy.take();
     files.kept_failed.borrow_mut().remove(&id);
     let files = files.clone();
     spawn_local(async move {
