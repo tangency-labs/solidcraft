@@ -576,6 +576,23 @@ fn a_hub_turning_in_its_bore_is_not_measured() {
     assert_eq!(r["turning_in_place"], json!([]), "{r}");
 }
 
+/// A ball of the socket's radius turning about its centre stands as it started whatever line it is
+/// turned about, as a hub in its bore does about the bore's axis: a whole turn is swept, the pair
+/// named in `turning_in_place`.
+#[test]
+fn a_ball_turning_in_the_socket_it_touches_is_not_measured() {
+    let mut s = ball_in_a_socket(6.5);
+    clearance_joint(&mut s, "Moving", "revolute", [-0.4, 0.9, -0.1]);
+    let r = run(&mut s, "joint.sweep", json!({"joint": "Clearance", "from": 0, "to": 360}));
+    assert!(r["stopped_by"].is_null() && r["stopped_at"].is_null(), "a whole turn: {r}");
+    assert_eq!((&r["budget_exceeded"], &r["budget_ran_out"]), (&json!(false), &Value::Null), "{r}");
+    for list in ["touching_at_start", "turning_in_place"] {
+        let pairs = r[list].as_array().cloned().unwrap_or_default();
+        assert_eq!(pairs.len(), 1, "{list}: {r}");
+        assert!(pairs[0].as_array().is_some_and(|p| p.contains(&json!("Fixed:1")) && p.contains(&json!("Moving:1"))), "{list}: {r}");
+    }
+}
+
 /// A half hub (the half y >= 0 of a 40 mm cylinder, 30 tall) in the 40 mm bore of a 120 x 120 x
 /// 20 plate, turning about the bore's axis, with a 10 x 20 x 10 stop joined on the plate over the
 /// bore's other half (x -5..5, y -30..-10). Turning about its own axis still moves what it fills:
@@ -1054,6 +1071,83 @@ fn find_limits_gives_up_the_solid_search_of_a_pair_once() {
     assert_eq!(counts::take_solid_run_outs(), 1, "{r}");
     let v = &r["values"][0];
     assert!(v["min"].is_null() && v["max"].is_null() && v["min_by"] == "range" && v["max_by"] == "range", "{r}");
+}
+
+/// Turned about a line it is round about, a part stands in the other as it did, so each way of a
+/// limit search measures their gap once, where it starts. It measured the same gap again at every
+/// position, hundreds of times.
+fn check_turns_in_place(s: &mut Session, axis: [f64; 3]) {
+    use crate::cmd::motion::contact_sweep::counts;
+    clearance_joint(s, "Moving", "revolute", axis);
+    counts::take_gaps_measured();
+    let r = run(s, "joint.find_limits", json!({"joint": "Clearance"}));
+    assert_eq!(counts::take_gaps_measured(), 2, "{r}");
+    let v = &r["values"][0];
+    assert!((num(&v["min"]) + 180.0).abs() < 1e-9 && (num(&v["max"]) - 180.0).abs() < 1e-9, "{r}");
+    assert!(v["min_by"] == "turn" && v["max_by"] == "turn", "{r}");
+}
+
+/// A ball of radius `ball` in the middle of a half-round socket of radius 6.5 mm.
+fn ball_in_a_socket(ball: f64) -> Session {
+    let mut s = Session::default();
+    block(&mut s, "Fixed", [-25.0, -25.0, -25.0], [50.0, 50.0, 25.0]);
+    run(&mut s, "solid.sphere", json!({"center": [0, 0, 0], "radius": 6.5, "operation": "cut"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Moving"}));
+    run(&mut s, "solid.sphere", json!({"center": [0, 0, 0], "radius": ball}));
+    s
+}
+
+#[test]
+fn find_limits_measures_a_ball_turning_in_its_socket_once_each_way() {
+    check_turns_in_place(&mut ball_in_a_socket(5.5), [-0.4, 0.9, -0.1]);
+}
+
+#[test]
+fn find_limits_measures_a_stepped_shaft_turning_in_its_bore_once_each_way() {
+    let mut s = Session::default();
+    let axis = [0.0, 0.0, 1.0];
+    round_part(&mut s, "Fixed", [0.0, 0.0, 0.0], axis, 20.0, 40.0);
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, -1], "axis": axis, "radius": 6.5, "height": 28, "operation": "cut"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 20], "axis": axis, "radius": 10.5, "height": 21, "operation": "cut"}));
+    round_part(&mut s, "Moving", [0.0, 0.0, 10.0], axis, 6.0, 16.0);
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 20.5], "axis": axis, "radius": 10, "height": 10, "operation": "join"}));
+    check_turns_in_place(&mut s, axis);
+}
+
+#[test]
+fn find_limits_measures_a_cone_turning_in_its_seat_once_each_way() {
+    let mut s = Session::default();
+    block(&mut s, "Fixed", [-25.0, -25.0, 0.0], [50.0, 50.0, 38.0]);
+    run(&mut s, "solid.cone", json!({"base": [0, 0, 40], "axis": [0, 0, -1], "radius": 19, "height": 38, "operation": "cut"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Moving"}));
+    run(&mut s, "solid.cone", json!({"base": [0, 0, 35], "axis": [0, 0, -1], "radius": 16, "height": 32}));
+    check_turns_in_place(&mut s, [0.0, 0.0, 1.0]);
+}
+
+/// A ball turned about a line beside its centre does move, so it is measured on the way. Its centre
+/// starts in the socket's, 0.6 mm off that line: after a turn of t the two are 1.2 sin(t / 2) mm
+/// apart, and the ball meets the socket, 1 mm wider all round, where that is 1 mm.
+#[test]
+fn find_limits_stops_a_ball_turned_beside_its_centre() {
+    let mut s = Session::default();
+    block(&mut s, "Fixed", [-25.0, -25.0, -25.0], [50.0, 50.0, 25.0]);
+    run(&mut s, "solid.sphere", json!({"center": [0.6, 0, 0], "radius": 6.5, "operation": "cut"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Moving"}));
+    run(&mut s, "solid.sphere", json!({"center": [0.6, 0, 0], "radius": 5.5}));
+    clearance_joint(&mut s, "Moving", "revolute", [0.0, 0.0, 1.0]);
+    let r = run(&mut s, "joint.find_limits", json!({"joint": "Clearance", "refine": 1e-4}));
+    let v = &r["values"][0];
+    let error = num(&r["gap_tolerance_mm"]) + 2e-4;
+    for (side, by, sign) in [("min", "min_by", -1.0), ("max", "max_by", 1.0)] {
+        assert!(by_parts(&v[by], "Fixed:1", "Moving:1"), "{r}");
+        let turn = sign * num(&v[side]);
+        assert!(turn > 0.0 && turn < 180.0, "{r}");
+        let apart = 1.2 * (0.5 * turn).to_radians().det_sin_cos().0;
+        assert!((apart - 1.0).abs() <= error, "{side}: the centres are {apart} mm apart, 1 mm within {error}: {r}");
+    }
 }
 
 fn check_nested_clearance(s: &mut Session, end: f64, step: f64, gap: impl Fn(f64) -> f64, lower_limit: f64) {

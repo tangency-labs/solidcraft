@@ -388,7 +388,7 @@ fn image_tool_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     let offered = crate::sketch_tools::fixed_plane_offered(app);
     let (use_fixed, clicked) = crate::ui_kit::scope(ui, |ui| (offered && fixed_plane_rows(ui), frame_mode_row(ui, framing)));
     if clicked {
-        app.preferences.frame_images_in_sketch = !framing;
+        crate::prefs::remember_send_choice(app, |p| p.frame_images_in_sketch = !framing);
     }
     if use_fixed {
         crate::sketch_tools::place_on_fixed_plane(app);
@@ -487,14 +487,17 @@ fn section_alias(name: &str, title: &str) {
 /// Count the sketch's independent input coordinates and radii before constraints. The solver
 /// stores remaining DOF but no total: fixed/projected inputs are constants, not free variables.
 /// Arc endpoints already supply their radii through coordinates, as in the solver's layout.
-fn unconstrained_total(sketch: &solidcraft_engine::sketch::Sketch) -> usize {
-    let coordinates = sketch.points.iter().filter(|p| !p.fixed && p.link.is_none()).count().saturating_mul(2);
+/// `left_out`: construction geometry that isn't counted ([`crate::sketch_freedom::left_out`]).
+fn unconstrained_total(sketch: &solidcraft_engine::sketch::Sketch, left_out: &solidcraft_engine::sketch::ConstructionParts) -> usize {
+    let coordinates = sketch.points.iter().enumerate().filter(|(i, p)| !p.fixed && p.link.is_none() && !left_out.point(*i)).count().saturating_mul(2);
     let radii = sketch
         .curves
         .iter()
-        .filter(|c| {
+        .enumerate()
+        .filter(|(i, c)| {
             !c.fixed
                 && c.link.is_none()
+                && !left_out.curve(*i)
                 && matches!(c.kind, solidcraft_engine::sketch::CurveKind::Circle { .. } | solidcraft_engine::sketch::CurveKind::Ellipse { .. })
         })
         .count();
@@ -544,6 +547,7 @@ pub(crate) fn shared_presentation(app: &SolveApp) -> Option<crate::panel_runtime
     let world = crate::open_meshing::session_world(&app.session);
     let sketch = world.sketch(active)?;
     let solved = sketch.report.shown_ok();
+    let remaining = crate::sketch_freedom::shown(app, &world, active).unwrap_or_else(|| sketch.report.shown_dof());
     // A default name such as `Sketch1` reads as the browser shows it (`Esquisse1` in French); a
     // name the user gave stays as typed.
     let title = if sketch.name.trim().is_empty() || sketch.name.len() > 256 {
@@ -554,7 +558,7 @@ pub(crate) fn shared_presentation(app: &SolveApp) -> Option<crate::panel_runtime
     Some(crate::panel_runtime::PanelPresentation {
         title,
         icon: "sketch".into(),
-        status: Some(constraint_status(sketch.report.shown_dof(), solved, has_geometry(&sketch.sketch))),
+        status: Some(constraint_status(remaining, solved, has_geometry(&sketch.sketch))),
         attention: !solved,
         actions: Vec::new(),
         menu_heading: None,
@@ -599,6 +603,12 @@ fn redundant_constraints(ss: &solidcraft_engine::doc::SolvedSketch) -> Vec<Sel> 
         .collect()
 }
 
+#[derive(Clone, Default)]
+struct NameDraft {
+    source: String,
+    text: String,
+}
+
 pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     let _language = solidcraft_ui_text::scope(&app.preferences.language);
@@ -614,7 +624,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         let width_range = crate::brush_3d::width_range(app);
         let done = crate::ui_kit::scope(ui, |ui| {
             let top = ui.cursor().top();
-            crate::brush_3d::width_slider(ui, &mut app.ink_diameter, width_range);
+            crate::brush_3d::width_slider(ui, &app.session.doc, &mut app.ink_diameter, width_range);
             crate::brush_3d::palette(app, ui);
             let done = crate::ui_kit::button(ui, tr!("sketch.brush_3d.done"), crate::ui_kit::Button::Primary);
             crate::panel_runtime::register_content_focus(ui.ctx(), &done);
@@ -632,9 +642,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         let Some(ss) = st.sketch(active) else { return };
         (
             ss.sketch.view.clone(),
-            ss.report.shown_dof(),
+            crate::sketch_freedom::shown(app, &st, active).unwrap_or_else(|| ss.report.shown_dof()),
             ss.report.shown_ok(),
-            unconstrained_total(&ss.sketch),
+            unconstrained_total(&ss.sketch, &crate::sketch_freedom::left_out(app, &ss.sketch)),
             has_geometry(&ss.sketch),
             ss.ends.open.len(),
             ss.ends.untied.len(),
@@ -680,6 +690,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     // Pick only this sketch (#29459): kept for the next sketch, like the snap modes above.
     let picks_inside = app.preferences.sketch_picks_inside_only;
     let mut picks_inside_clicked = false;
+    // Leave construction geometry out of the degrees of freedom (#28954): kept for the next sketch.
+    let without_construction = crate::sketch_freedom::without_construction(app);
+    let mut without_construction_clicked = false;
     let open_view = app.ui.sketch_open_view;
     let mut chosen_open_view = None;
     let mut linetype = None;
@@ -712,6 +725,15 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     // without the Dimension tool, so it never moves and can be set before the tool starts.
     let dim_auto = crate::dim_view::auto_place();
     let mut dim_auto_clicked = false;
+    // The middle for new dimension values (#26661), beside it: saved, unlike it.
+    let dim_centred = app.preferences.dimension_values_centred;
+    let mut dim_centred_clicked = false;
+    // The Dimension tool's readable names for driven dimensions (#37434): a mode of that tool, so
+    // it is here and not in Preferences; kept for the next time the tool runs.
+    let dimension_tool = app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension);
+    let (driven_names, driven_prefix) = (app.preferences.driven_dimension_auto_names, app.preferences.driven_dimension_name_prefix);
+    let (mut driven_names_clicked, mut driven_prefix_clicked) = (false, false);
+    let mut naming_rows = None;
     // Project to Surface's direction (#6994): along this sketch's normal or along that of the
     // sketch each curve is drawn in. A mode of the tool, kept for the next time it runs.
     let surface_along = app.tool.as_ref().filter(|t| t.cmd == "sketch.project_to_surface").map(|_| crate::sketch_tools::surface_along_curves());
@@ -736,6 +758,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     let next_is_arc = app.tool.as_ref().is_some_and(crate::sketch_line_arc::in_arc_mode);
     let next_offered = crate::sketch_line_arc::can_choose_next(app);
     let mut line_arcs_clicked = false;
+    let mut round_last = false;
     let mut chosen_next = None;
     // Whether a shape's key starts the tool listed next to it rather than the one used last
     // (#22247): a mode of the shape tools, so it is here and not in Preferences; kept.
@@ -745,13 +768,13 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut degree_text = app.ui.spline_degree.clone();
     let has_curves = !selected_curves(app).is_empty();
     let selected_types = if has_curves { selected_linetypes(app) } else { std::array::from_fn(|i| mode(app) == i as u8) };
-    // A construction line tool that takes a length has a line type of its own, which the Line
+    // A construction line tool that can draw a segment has a line type of its own, which the Line
     // Type icons show and set while it runs, in place of the drawing line type it does not use
     // (#15066).
     // With the Construction/Normal switch (`construction_line_classic`) they leave the tool alone.
     let tool_line_type = app.tool.as_ref().filter(|t| !has_curves && !t.classic).and_then(|t| {
         let mode = solidcraft_engine::cmd::construction_line_mode(t.cmd)?;
-        crate::sketch_construction::takes_length(mode).then(|| crate::sketch_construction::shown_line_type(t))
+        crate::sketch_construction::has_line_type(mode).then(|| crate::sketch_construction::shown_line_type(t))
     });
     let row_types: [bool; 4] = match tool_line_type {
         Some(kind) => std::array::from_fn(|i| i == usize::from(kind)),
@@ -759,6 +782,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     };
     let mut plane_hovered = false;
     let mut plane_clicked = false;
+    let mut rename_to: Option<(u64, String)> = None;
     let draw_body = |ui: &mut egui::Ui| {
         let t = Tokens::get();
         if let Some((name, _)) = &open_group {
@@ -787,6 +811,32 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             crate::panel_runtime::register_content_focus(ui.ctx(), &button);
             crate::scenario::publish_handle("sketch_palette:select_redundant", button.rect.center());
             select_redundant = button.clicked();
+        }
+        if let Some(id) = app.session.active_sketch
+            && let Some(feature) = app.session.doc.feature(id)
+        {
+            let draft_id = egui::Id::unique(("sketch_palette_name", id));
+            let mut draft = ui.ctx().data(|d| d.get_temp::<NameDraft>(draft_id)).unwrap_or_default();
+            if draft.source != feature.name {
+                draft.source = feature.name.clone();
+                draft.text = feature.name.clone();
+            }
+            let escaped = ui.input(|i| i.key_pressed(egui::Key::Escape));
+            let (enter, response) =
+                crate::ui_kit::row(ui, app.tr_label("Name"), |ui| crate::ui_kit::text_field_reserving(ui, &mut draft.text, "", 0.0));
+            crate::panel_runtime::register_content_focus(ui.ctx(), &response);
+            crate::scenario::publish_target("sketch_palette:name", response.rect.intersect(ui.clip_rect()));
+            if !enter && escaped && (response.has_focus() || response.lost_focus()) {
+                draft.text = draft.source.clone();
+            } else if enter || response.lost_focus() {
+                let next = draft.text.trim().to_string();
+                if next.is_empty() {
+                    draft.text = draft.source.clone();
+                } else if next != feature.name {
+                    rename_to = Some((id, next));
+                }
+            }
+            ui.ctx().data_mut(|d| d.insert_temp(draft_id, draft));
         }
         if let Some(feature) = app.session.active_sketch.and_then(|id| app.session.doc.feature(id))
             && let solidcraft_engine::doc::FeatureKind::Sketch { plane, .. } = &feature.kind
@@ -852,6 +902,12 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
                         line_arcs,
                         tr!(app, "ui.palette_line_arc_by_direction_tip"),
                     );
+                    if crate::sketch_line_arc::can_round(app) {
+                        let button = crate::ui_kit::button(ui, tr!(app, "ui.line_round_last"), crate::ui_kit::Button::Normal);
+                        crate::panel_runtime::register_content_focus(ui.ctx(), &button);
+                        crate::scenario::publish_handle("sketch_palette:round_last_corner", button.rect.center());
+                        round_last = button.clicked();
+                    }
                     if line_arcs {
                         let options = [app.tr_command("sketch.line", "Line"), tr!(app, "ui.arc")];
                         let mut selected = usize::from(next_is_arc);
@@ -937,6 +993,33 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             section_alias("sketch_palette:feature_fold", "Feature Options");
             ui.add_space(t.space_6);
         }
+        if dimension_tool {
+            let top = ui.next_widget_position().y;
+            crate::ui_kit::section(ui, "feature", "Feature Options", true, |ui| {
+                driven_names_clicked = crate::ui_kit::checkbox_row_with_help(
+                    ui,
+                    "driven_dimension_auto_names",
+                    tr!("ui.palette_driven_auto_names"),
+                    driven_names,
+                    tr!("ui.palette_driven_auto_names_tip"),
+                );
+                if driven_names {
+                    driven_prefix_clicked = crate::ui_kit::checkbox_row_with_help(
+                        ui,
+                        "driven_dimension_name_prefix",
+                        tr!("ui.palette_driven_name_prefix"),
+                        driven_prefix,
+                        tr!("ui.palette_driven_name_prefix_tip"),
+                    );
+                }
+            });
+            section_alias("sketch_palette:feature_fold", "Feature Options");
+            // A click on them leaves a value being typed open, as the orientation row does; only
+            // their visible part, as the palette scrolls.
+            let rows = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.min_rect().bottom());
+            naming_rows = Some(rows.intersect(ui.clip_rect()));
+            ui.add_space(t.space_6);
+        }
         crate::ui_kit::row(ui, "Line Type", |ui| {
             // Normal, Construction, Centerline and the Infinite line, as icons. With a
             // selection a click converts it; without, it picks the mode new curves use.
@@ -995,7 +1078,14 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
                 dim_auto,
                 tr!("ui.palette_dimension_auto_place_tip"),
             );
-            // A click on it leaves a value being typed open, as the orientation row does.
+            dim_centred_clicked = crate::ui_kit::checkbox_row_with_help(
+                ui,
+                "dimension_values_centred",
+                tr!("ui.palette_dimension_values_centred"),
+                dim_centred,
+                tr!("ui.palette_dimension_values_centred_tip"),
+            );
+            // A click on either leaves a value being typed open, as the orientation row does.
             // only its visible part: the palette scrolls, and a row scrolled out of view must not
             // take canvas clicks below a short palette (#29994 review)
             auto_row = Some(egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.min_rect().bottom()).intersect(ui.clip_rect()));
@@ -1007,6 +1097,13 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
                 tr!("ui.palette_picks_inside_sketch"),
                 picks_inside,
                 tr!("ui.palette_picks_inside_sketch_tip"),
+            );
+            without_construction_clicked = crate::ui_kit::checkbox_row_with_help(
+                ui,
+                "dof_without_construction",
+                tr!("ui.palette_dof_without_construction"),
+                without_construction,
+                tr!("ui.palette_dof_without_construction_tip"),
             );
             for &(key, label) in TOGGLES {
                 if !["show_constraints", "show_dimensions", "show_points", "snap"].contains(&key)
@@ -1046,7 +1143,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         // between them (Construction mode), where a value being typed must not stay open.
         crate::dim_view::set_palette_orientation_rects(
             dim_controls.filter(|r| r.is_positive()),
-            [auto_row, Some(fold)].into_iter().flatten().filter(|r| r.is_positive()).collect(),
+            [auto_row, naming_rows, Some(fold)].into_iter().flatten().filter(|r| r.is_positive()).collect(),
         );
     };
     let mut draw_footer = |ui: &mut egui::Ui| {
@@ -1110,7 +1207,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         set = Some(("slice".into(), !opts.slice));
     }
     if cloud_snap_clicked {
-        app.preferences.sketch_snap_to_point_clouds = !cloud_snap;
+        crate::prefs::remember_send_choice(app, |p| p.sketch_snap_to_point_clouds = !cloud_snap);
     }
     if toggle_hide_design_unit {
         // A view-only palette choice; never modify the sketch or its undo history.
@@ -1140,7 +1237,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         params.insert(key, Value::Bool(on));
         match app.run("sketch.options", Value::Object(params)) {
             // Kept for the next new sketch (#28838).
-            Ok(_) if grid => app.preferences.sketch_grid_hidden = !on,
+            Ok(_) if grid => crate::prefs::remember_send_choice(app, |p| p.sketch_grid_hidden = !on),
             Ok(_) => {}
             Err(error) => app.set_status(error, true),
         }
@@ -1172,19 +1269,22 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         toggle_construction(app);
     }
     if frame_image {
-        app.preferences.frame_images_in_sketch = !framing;
+        crate::prefs::remember_send_choice(app, |p| p.frame_images_in_sketch = !framing);
     }
     if use_fixed {
         crate::sketch_tools::place_on_fixed_plane(app);
     }
     if infer_clicked {
-        app.preferences.sketch_infer_constraints = !infer;
+        crate::prefs::remember_send_choice(app, |p| p.sketch_infer_constraints = !infer);
     }
     if arc_snap_clicked {
-        app.preferences.sketch_arc_tangent_snap = !arc_snap;
+        crate::prefs::remember_send_choice(app, |p| p.sketch_arc_tangent_snap = !arc_snap);
+    }
+    if round_last {
+        crate::sketch_line_arc::round_last(app);
     }
     if line_arcs_clicked {
-        app.preferences.line_arc_by_direction = !line_arcs;
+        crate::prefs::remember_send_choice(app, |p| p.line_arc_by_direction = !line_arcs);
         crate::sketch_dims::restore_box_focus(app, &ctx);
     }
     if let Some(kind) = chosen_next.filter(|kind| (*kind == "arc") != next_is_arc) {
@@ -1194,10 +1294,13 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         crate::sketch_dims::restore_box_focus(app, &ctx);
     }
     if picks_inside_clicked {
-        app.preferences.sketch_picks_inside_only = !picks_inside;
+        crate::prefs::remember_send_choice(app, |p| p.sketch_picks_inside_only = !picks_inside);
+    }
+    if without_construction_clicked {
+        app.preferences.sketch_dof_without_construction = !without_construction;
     }
     if listed_clicked {
-        app.preferences.shortcut_starts_listed_tool = !listed;
+        crate::prefs::remember_send_choice(app, |p| p.shortcut_starts_listed_tool = !listed);
     }
     app.ui.blend_curve_continuity = blend_level;
     if degree_text != app.ui.spline_degree {
@@ -1212,6 +1315,15 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     if dim_auto_clicked {
         crate::dim_view::set_auto_place(!dim_auto);
+        crate::dim_view::restore_edit_focus(&ctx);
+    }
+    if dim_centred_clicked {
+        app.preferences.dimension_values_centred = !dim_centred;
+        crate::dim_view::restore_edit_focus(&ctx);
+    }
+    if driven_names_clicked || driven_prefix_clicked {
+        app.preferences.driven_dimension_auto_names ^= driven_names_clicked;
+        app.preferences.driven_dimension_name_prefix ^= driven_prefix_clicked;
         crate::dim_view::restore_edit_focus(&ctx);
     }
     if let Some(choice) = chosen_dim_orientation {
@@ -1254,6 +1366,13 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             crate::viewport::refresh_layout(app, &ctx);
         }
         crate::dialogs::look_at_sketch_again(app);
+    }
+    if let Some((id, name)) = rename_to
+        && let Err(error) = app.run("timeline.rename", json!({"feature": id, "name": name}))
+    {
+        app.set_status(error, true);
+        let draft_id = egui::Id::unique(("sketch_palette_name", id));
+        ctx.data_mut(|d| d.remove_temp::<NameDraft>(draft_id));
     }
     if finish_tool {
         crate::toolbar::finish_tool(app);
@@ -1508,7 +1627,7 @@ mod tests {
         h.settle();
         let state = h.app.session.world_state().unwrap();
         let sketch = state.sketch(h.app.session.active_sketch.unwrap()).unwrap();
-        assert_eq!(unconstrained_total(&sketch.sketch), 3);
+        assert_eq!(unconstrained_total(&sketch.sketch, &Default::default()), 3);
         assert_eq!(sketch.report.dof, 3);
         assert_eq!(crate::scenario::count_of("sketch_palette:constrained_fraction"), Some(0.0));
         assert_eq!(constrained_fraction(2, 14, true), 1.0 - 2.0 / 14.0);
@@ -2503,5 +2622,29 @@ mod tests {
         let expected_x = t.space_12 - t.space_4;
         assert!(header.left() - options.left() >= expected_x - 0.5, "body left inset matches footer/dialog padding");
         assert!(header.top() - options.top() >= t.space_6 - 0.5, "body top inset gives breathing room below header");
+    }
+
+    #[test]
+    fn sketch_palette_renames_active_2d_and_3d_sketch() {
+        for (cmd, renamed) in [("sketch.create", "Profile"), ("sketch.create3d", "Path3D")] {
+            let mut h = crate::scenario::Harness::new();
+            let params = if cmd == "sketch.create" { json!({"plane": "XY"}) } else { json!({}) };
+            let sid = h.app.run(cmd, params).unwrap()["sketch"].as_u64().unwrap();
+            h.settle();
+            let field = crate::scenario::rect_of("sketch_palette:name").expect("Name field in Sketch Palette").center();
+            h.call("ui.click", json!({"x": field.x, "y": field.y}));
+            h.step(&json!({"key": "A", "cmd": true})).unwrap();
+            h.step(&json!({"text": renamed})).unwrap();
+            h.step(&json!({"key": "Enter"})).unwrap();
+            h.settle();
+            assert_eq!(h.app.session.doc.feature(sid).unwrap().name, renamed, "{cmd} renamed from Sketch Palette");
+            // Escape reverts an in-progress edit without renaming the sketch.
+            h.call("ui.click", json!({"x": field.x, "y": field.y}));
+            h.step(&json!({"key": "A", "cmd": true})).unwrap();
+            h.step(&json!({"text": "Reverted"})).unwrap();
+            h.step(&json!({"key": "Escape"})).unwrap();
+            h.settle();
+            assert_eq!(h.app.session.doc.feature(sid).unwrap().name, renamed, "Escape keeps the previous name");
+        }
     }
 }

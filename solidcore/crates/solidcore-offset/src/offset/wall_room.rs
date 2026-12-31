@@ -30,6 +30,7 @@ use crate::math::{Point3, Vec3, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::gamma;
+use crate::offset::offset_executive::narrow_ledge::narrow_ledge_sides;
 use crate::offset::offset_executive::reach::smooth_openings;
 use crate::query::api_queries::{face_bounding_box, face_classify_uv, face_closest_point_in_shape};
 use crate::query::brep::{BrepQuery, LiveBrepObjects};
@@ -53,7 +54,7 @@ use crate::topology::face::{
 };
 use crate::topology::topology_traverser::face_edges;
 use crate::topology::trimming_tools::create_uv_trim_curves;
-use crate::topology::{edge, loopuse, Brep, BrepId, EdgeId, EdgeuseId, FaceId};
+use crate::topology::{edge, loopuse, vertex, Brep, BrepId, EdgeId, EdgeuseId, FaceId};
 use crate::{Result, SolidError};
 use solidcore_kernel::{count_apart, Beside};
 use std::collections::{BTreeMap, BTreeSet};
@@ -948,11 +949,28 @@ pub(crate) fn wall_kept(
         }
     }
     let mut read = b.clone_standing_for_self_keeping_definitions()?;
-    let rims = match square_rims(k, &mut read, open) {
+    let mut rims = match square_rims(k, &mut read, open) {
         Ok(found) => found,
         Err(e) if e.is_operation_failure() => return Ok(false),
         Err(e) => return Err(e),
     };
+    // (solidcraft#41714) Past a ledge narrower than the wall the hollow opens over the ledge's
+    // whole width, so it is as near as that to the side that turns down there, at its edge
+    for ledge in rims.iter().map(|rim| rim.0).collect::<BTreeSet<_>>() {
+        let sides = match narrow_ledge_sides(k, &mut read, ledge, open, wall) {
+            Ok(sides) => sides,
+            Err(e) if e.is_operation_failure() => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        for (side, e) in sides {
+            rims.push((side, e));
+            // a wall that meets that edge at an end of it is as near there as the side is
+            let ends = [edge::start_vertex(&read, e)?, edge::end_vertex(&read, e)?];
+            for v in ends.into_iter().flatten() {
+                rims.extend(vertex::faces(&read, v)?.into_iter().map(|f| (f, e)));
+            }
+        }
+    }
     let query = BrepQuery::of_brep(&read);
     let identity = query.effective_identity();
     let objects = LiveBrepObjects::new(&mut read, &identity, None)?;
@@ -1764,6 +1782,19 @@ fn planar_climb_direction(inward: Vec3, away: Vec3, remaining: f64) -> Vec3 {
     (inward + gradient)
         .length_and_unit()
         .map_or(inward, |(_, dir)| dir)
+}
+
+/// A point inside the trim of face `f` of `b`, the middle one of [`sample_wall`]'s; `None` where
+/// its finest grid has none.
+///
+/// # Errors
+/// Those of the classifications and evaluations but operation failures, whose samples are
+/// skipped.
+pub(super) fn point_inside(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Option<Point3>> {
+    let domain = b.face(f)?.uv_domain;
+    let mut samples = Vec::new();
+    sample_wall(k, b, f, domain, 1.0, 0, &mut samples)?;
+    Ok(samples.get(samples.len() / 2).map(|&(at, ..)| at))
 }
 
 /// Sample the grid on one wall, refining it when no point lands inside the trim.
