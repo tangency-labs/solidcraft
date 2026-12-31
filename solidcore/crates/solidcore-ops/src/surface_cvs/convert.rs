@@ -184,7 +184,7 @@ fn side_line(
     } else {
         [b, a]
     };
-    let curve = e.nurbs.as_ref().unwrap_or(&e.curve);
+    let curve = e.nurbs.as_deref().unwrap_or(&e.curve);
     let Some(line) = on.made.corner_line(curve, e.interval, ends, e.tolerance)? else {
         return Ok(None);
     };
@@ -266,7 +266,7 @@ fn on_edit_net(body: &Brep, face: usize, sheet: &Brep) -> crate::Result<Option<F
         let Some(line) = side_line(body, &on, used, side)? else {
             return Ok(None);
         };
-        used.pcurve = line;
+        used.pcurve = line.into();
     }
     let f = Face {
         surface,
@@ -290,7 +290,7 @@ fn reach(f: &Face) -> Option<[[f64; 2]; 2]> {
         })
         .flatten()
         .flat_map(|used| -> Vec<[f64; 3]> {
-            match &used.pcurve {
+            match &*used.pcurve {
                 Curve2::Spline { points, .. } => points.iter().map(|&[x, y]| [x, y, 1.0]).collect(),
                 Curve2::RationalSpline { homogeneous, .. } => homogeneous.clone(),
             }
@@ -304,7 +304,7 @@ fn plan(body: &Brep, face: usize) -> Result<Plan, ConvertRefusal> {
         face,
         faces: body.faces.len(),
     })?;
-    match (&f.surface, &f.nurbs) {
+    match (&f.surface, f.nurbs.as_deref()) {
         (Surface::Spline { .. } | Surface::RationalSpline { .. }, None) => Ok(Plan::Already),
         (s @ (Surface::Blend { .. } | Surface::Sweep { .. }), _) => {
             Err(ConvertRefusal::Definition {

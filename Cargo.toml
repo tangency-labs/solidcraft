@@ -6,10 +6,10 @@ members = ["crates/*", "crates/kernel/services", "apps/*", "xtask"]
 exclude = ["solidcore", "vendor"]
 
 [workspace.package]
-version = "0.75.0"
+version = "0.78.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-rust-version = "1.98"
+rust-version = "1.100"
 authors = ["SolidCraft contributors"]
 repository = "https://github.com/bherbruck/solidcraft"
 
@@ -42,6 +42,7 @@ solidcraft-feature-plastic = { path = "crates/feature-plastic", default-features
 solidcraft-feature-cam = { path = "crates/feature-cam" }
 solidcraft-feature-forms = { path = "crates/feature-forms", default-features = false }
 solidcraft-feature-contact = { path = "crates/feature-contact", default-features = false }
+solidcraft-feature-tolerance = { path = "crates/feature-tolerance" }
 solidcraft-sketch = { path = "crates/sketch", default-features = false }
 # The kernel router, and each crate that calls the kernel (the feature-*, sketch, io, exchange,
 # cadmpeg, doc, engine and mcp lines here), without their default `solidcore` feature: each app root
@@ -54,8 +55,23 @@ solidcraft-kernel-solidcore = { path = "crates/kernel-solidcore" }
 solidcraft-kernel-services = { path = "crates/kernel/services" }
 # The kernel interface: the trait a kernel's adapter implements (docs/design/kernel-layer.md)
 solidcraft-kernel-api = { path = "crates/kernel-api" }
+# scx's neutral CAD model (Apache-2.0, the standard library only): how a body crosses between
+# kernels (crates/kernel-api/src/handover.rs). The data types alone; no scx kernel comes with it.
+# Its version is the one scx's other crates below need: an update moves all of them together, and
+# `RELEASE` in crates/kernel-scx/src/lib.rs with them (a test there compares them).
+scx-cadir-model = "=0.5.0"
+# scx itself (Apache-2.0, https://github.com/tangency-labs/scx), compiled only with
+# solidcraft-kernel-scx's `scx` feature.
+scx-brep = "=0.5.0"
+scx-cadir = "=0.5.0"
+scx-make = "=0.5.0"
+scx-num = "=0.5.0"
+scx-record = "=0.5.0"
 # A kernel of its own built against the kernel interface alone (tests of the seam)
 solidcraft-kernel-probe = { path = "crates/kernel-probe" }
+# scx's adapter to the kernel interface: only the composition root (the CLI) names it, behind its
+# `kernel-scx` feature, off by default (cargo xtask layers)
+solidcraft-kernel-scx = { path = "crates/kernel-scx" }
 solidcraft-render = { path = "crates/render" }
 solidcraft-dynamics = { path = "crates/dynamics" }
 solidcraft-gpu = { path = "crates/gpu" }
@@ -183,8 +199,6 @@ semver = "1"
 # Plugin help links are parsed, never hand-split (MIT OR Apache-2.0; already in the lock file).
 url = "2.5"
 
-# constrained Delaunay + Ruppert refinement for trimmed faces (MIT OR Apache-2.0).
-spade = { version = "2.15", default-features = false, features = ["std"] }
 rayon = "1.12"
 # Native render-memory admission; RAM-only queries through a safe MIT-licensed API.
 sysinfo = { version = "0.40.1", default-features = false, features = ["system"] }
@@ -431,6 +445,14 @@ opt-level = 2
 [profile.ci.package.cadmpeg-measure]
 opt-level = 2
 
+# The browser build of the merge check (ci.yml, "Compile WebAssembly and test browser startup"): `ci`
+# with the engine optimised a little. wasm-bindgen refuses a module of more than 1,000,000 functions,
+# and unoptimised the engine is not inlined at all.
+[profile.ci-web]
+inherits = "ci"
+[profile.ci-web.package.solidcraft-engine]
+opt-level = 1
+
 [profile.release]
 opt-level = 3
 lto = "thin"
@@ -449,17 +471,29 @@ lto = false
 incremental = true
 
 # The browser build's release profile (apps/solidcraft-web/index.html picks it): every visit
-# downloads the wasm, so most crates are built for size. The crates below do the geometry, solve
-# sketches and draw the view and the interface, so they stay built for speed. Native builds use
-# `release`.
+# downloads the wasm, so third-party dependencies and cold workspace crates (command dispatch,
+# schemas, IO, formatting, control, themes, UI chrome) are built for smallest size (`"z"`) with
+# `codegen-units = 2`. The crates below that do geometry, solve sketches, render and draw the
+# interface stay built for speed (`opt-level = 3`), and core maths/view helpers stay at `"s"`.
+# Native builds use `release`.
 [profile.web-release]
 inherits = "release"
 opt-level = "s"
+# Fewer CGUs per crate cuts intra-crate generic/drop-glue duplication from the 16 CGUs inherited
+# from `release` without blowing up peak `rustc` RAM on large crates (`solidcraft-engine`).
+codegen-units = 2
 # No line tables: wasm-bindgen and wasm-opt drop them, so the shipped files never had them, and
 # the web build installs no crash hook that would read them. Without them the wasm the linker
 # writes is 304 MB instead of 1.08 GB, and the link needs about 5 GB less memory.
 debug = false
 
+# Default third-party and excluded crates (cadmpeg-*, serde_json, serde, rhai, pgp, ron, naga,
+# wgpu, oxc_*, resvg, etc.) to smallest size (`"z"`). Hot geometry, sketch, rendering, core
+# containers and UI drawing crates override below.
+[profile.web-release.package."*"]
+opt-level = "z"
+
+# Hot geometry, kernel, sketch solver, rendering and UI drawing crates stay at opt-level = 3.
 [profile.web-release.package.solidcore]
 opt-level = 3
 [profile.web-release.package.solidcore-kernel]
@@ -525,6 +559,8 @@ opt-level = 3
 opt-level = 3
 [profile.web-release.package.solidcraft-feature-shaft-spline]
 opt-level = 3
+[profile.web-release.package.solidcraft-feature-tolerance]
+opt-level = 3
 [profile.web-release.package.solidcraft-feature-weld]
 opt-level = 3
 [profile.web-release.package.solidcraft-feature-mesh-fit]
@@ -545,6 +581,87 @@ opt-level = 3
 opt-level = 3
 [profile.web-release.package.emath]
 opt-level = 3
+
+# Core geometry helpers and hot containers stay at `"s"` (matching the workspace default);
+# `libm` stays at `3` because WebAssembly has no native trig/fma instructions and `cad-geom`
+# routes kernel geometry through it.
+[profile.web-release.package.libm]
+opt-level = 3
+[profile.web-release.package.solidcore-nurbs]
+opt-level = "s"
+[profile.web-release.package.solidcore-numerics]
+opt-level = "s"
+[profile.web-release.package.cad-geom]
+opt-level = "s"
+[profile.web-release.package.cad-mesh]
+opt-level = "s"
+[profile.web-release.package.cad-values]
+opt-level = "s"
+[profile.web-release.package.robust]
+opt-level = "s"
+[profile.web-release.package.hashbrown]
+opt-level = "s"
+[profile.web-release.package.smallvec]
+opt-level = "s"
+[profile.web-release.package.spade]
+opt-level = "s"
+
+# Cold workspace crates (command dispatch, schemas, serialization, UI chrome, IO, format, control,
+# themes, plugins and scripting) are optimised aggressively for size (`"z"`).
+[profile.web-release.package.solidcraft-engine]
+opt-level = "z"
+[profile.web-release.package.solidcraft-engine-app]
+opt-level = "z"
+[profile.web-release.package.solidcraft-engine-cam]
+opt-level = "z"
+[profile.web-release.package.solidcraft-doc]
+opt-level = "z"
+[profile.web-release.package.solidcraft-ui-egui]
+opt-level = "z"
+[profile.web-release.package.solidcraft-ui-kit]
+opt-level = "z"
+[profile.web-release.package.solidcraft-ui-text]
+opt-level = "z"
+[profile.web-release.package.solidcraft-ui-registry]
+opt-level = "z"
+[profile.web-release.package.solidcraft-ui-intent]
+opt-level = "z"
+[profile.web-release.package.solidcraft-io]
+opt-level = "z"
+[profile.web-release.package.solidcraft-cadmpeg]
+opt-level = "z"
+[profile.web-release.package.solidcraft-exchange]
+opt-level = "z"
+[profile.web-release.package.solidcraft-format]
+opt-level = "z"
+[profile.web-release.package.solidcraft-control]
+opt-level = "z"
+[profile.web-release.package.solidcraft-control-egui]
+opt-level = "z"
+[profile.web-release.package.solidcraft-panel-layout]
+opt-level = "z"
+[profile.web-release.package.solidcraft-look]
+opt-level = "z"
+[profile.web-release.package.solidcraft-theme]
+opt-level = "z"
+[profile.web-release.package.solidcraft-color]
+opt-level = "z"
+[profile.web-release.package.solidcraft-display-units]
+opt-level = "z"
+[profile.web-release.package.solidcraft-icon-svg]
+opt-level = "z"
+[profile.web-release.package.solidcraft-bookmarks]
+opt-level = "z"
+[profile.web-release.package.solidcraft-design-preview]
+opt-level = "z"
+[profile.web-release.package.craft-script]
+opt-level = "z"
+[profile.web-release.package.craft-plugin]
+opt-level = "z"
+[profile.web-release.package.craft-plugin-wasm]
+opt-level = "z"
+[profile.web-release.package.solidcraft-web]
+opt-level = "z"
 
 # Vendored crates with SolidCraft fixes (see vendor/README.md and ATTRIBUTION.md).
 [patch.crates-io]
