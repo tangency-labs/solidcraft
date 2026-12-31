@@ -384,7 +384,19 @@ Combine takes both bodies, a screw sits in its tapped hole, or the pair was decl
 
 **Reviewing clashes over time.** An assembly is checked many times while it is being designed. The
 design can keep what you decided about each clash, so the next check only has to show what is
-different. There is no window for this yet; it works from commands, scripts and agents.
+different. In the Interference window, select a pair in the list, give a short reason and choose:
+
+- **Accept**: the two are meant to meet, such as a press fit. This needs a reason.
+- **To fix**: this one has to change.
+- **Open**: not settled yet.
+
+**Save check** saves what the check of the whole design found, for later checks to compare with.
+From the first decision or saved check on, the list is grouped by what became of each pair, and
+accepted pairs are folded away. A changed pair says what changed and what was decided before, such as
+*Moved by 5.00 mm · Accepted: press fit*. **Unmark** takes an accepted pair's decision out again.
+Every decision and every saved check is one undo step.
+
+The same works from commands, scripts and agents:
 
 ```json
 {"command": "assembly.clash_review.set", "params": {"a": "Clash", "b": "Plate", "state": "accepted", "reason": "press fit"}}
@@ -392,11 +404,12 @@ different. There is no window for this yet; it works from commands, scripts and 
 {"command": "inspect.clearance", "params": {"review": true}}
 ```
 
-`set` decides on a pair: `accepted` (the two are meant to meet), `to_fix` or `open`. Accepted is the
-same as **Mark intended**, so contacts marked before are accepted ones. As there, each side is a body
-or an occurrence, which means every body in it; a decision for the two bodies counts over one for an
-occurrence they are in. `save_check` checks the whole design and saves what it finds. With
-`review: true` the check says of each pair what became of it since:
+`set` decides on a pair: `accepted`, `to_fix` or `open`. Contacts marked as intended before are
+accepted ones. Each side is a body or an occurrence, which means every body in it; a decision for
+the two bodies counts over one for an occurrence they are in. `save_check` checks the whole design
+and saves what it finds, with the settings it ran with. `inspect.clearance` with `review: true` then
+says of each pair what became of it since. Settings you leave out, or give as `null`, are the saved
+check's, so that both look for the same; only `skip_within: null` means that no pair is skipped.
 
 | State | Meaning |
 |---|---|

@@ -16,7 +16,7 @@ use super::features::{
     add_feature, add_feature_local, axis_param, built_length, check_expr, extent_param, feature_sketch, operation, plane_param, sketch_id,
 };
 use super::varying_size::{is_stored_length, varying_size};
-use crate::params::{bad, bool_, direction3, expr, expr_problem, num_any, str_, string_list, vec3};
+use crate::params::{bad, bool_, direction3, expr, expr_problem, listed_points, num_any, str_, string_list, vec3};
 use crate::schema::features::{FeatureResult, SurfaceSweepParams};
 use crate::schema::surface::{
     FairParams, InsetParams, OffsetParams, PatchParams, PatchResult, ReverseNormalParams, StitchParams, SurfaceExtendParams, SurfaceLoftParams,
@@ -103,7 +103,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_sweep")
         .contract(&SURFACE_SWEEP_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("sketch?: id|name; curves?: [curve ids] and/or profiles? (as surface.extrude); path_sketch: sketch; path: [curve ids in order] (a path with corners, or 3D curves, gives ruled walls mitred at the corners); path_body?: body name; path_edges?: [points on its edges] (the path is a chain of that body's edges, instead of a sketch's curves); orientation?, twist?, scale?, rails?, rail_fit? (as solid.sweep); whole_curves?: bool (default true: each run of spans of one spline or ellipse is one wall, as surface.extrude's are, not with twist, scale, rails or an orientation by a direction or faces; false: a wall per span, as surface sweeps saved before it keep); omit_construction?: bool (default true: a construction curve is not swept as a profile, alone or with other curves; the path and the rails are followed either way; a pick of only construction profiles says why nothing was built; false: construction profile curves are swept, as features saved before this keep); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep). A surface body, no caps", feature_common_doc!())),
+        .params(concat!("sketch?: id|name; curves?: [curve ids] and/or profiles? (as surface.extrude) | profile_edges: [[x,y,z]] (points on a body's edges, all round one flat face: they come into a sketch on that face as linked curves, so the sweep follows them) and profile_body?: body name; path_sketch: sketch; path: [curve ids in order] (a path with corners, or 3D curves, gives ruled walls mitred at the corners); path_body?: body name; path_edges?: [points on its edges] (the path is a chain of that body's edges, instead of a sketch's curves); orientation?, twist?, scale?, rails?, rail_fit? (as solid.sweep); whole_curves?: bool (default true: each run of spans of one spline or ellipse is one wall, as surface.extrude's are, not with twist, scale, rails or an orientation by a direction or faces; false: a wall per span, as surface sweeps saved before it keep); omit_construction?: bool (default true: a construction curve is not swept as a profile, alone or with other curves; the path and the rails are followed either way; a pick of only construction profiles says why nothing was built; false: construction profile curves are swept, as features saved before this keep); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep). A surface body, no caps", feature_common_doc!())),
     CommandSpec::new("surface.loft", "Surface Loft", crate::checked!("surface.loft", surface_loft)).begins_edit()
         .at("SURFACE", "CREATE")
         .icon("surface_loft")
@@ -469,7 +469,7 @@ fn body_faces(s: &Session, p: &Value, cmd: &str) -> Result<(String, Vec<cad_valu
     if s.model.state().body(&body).is_none() {
         return Err(bad(cmd, format!("no body `{body}`")));
     }
-    let faces: Vec<cad_values::Vec3> = p.get("faces").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
+    let faces = listed_points(p, "faces").ok_or_else(|| bad(cmd, "`faces` must list points [x, y, z] on the body's faces"))?;
     if faces.len() > 10_000 {
         return Err(bad(cmd, "too many faces"));
     }
@@ -528,7 +528,10 @@ fn unstitch(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let edges = picks_on_body(s, &body, edges, CMD, false)?;
     let (faces, edges) = (faces.into_iter().map(Position).collect(), edges.into_iter().map(Position).collect());
-    add_feature(s, p, FeatureKind::Unstitch { body: BodyName(body), faces, edges })
+    let reply = add_feature(s, p, FeatureKind::Unstitch { body: BodyName(body.clone()), faces, edges })?;
+    // The faces taken off are pieces of the body: made of what it was, as Split Body's are.
+    super::features::carry_looks_to_created(s, &reply, &body);
+    Ok(reply)
 }
 
 fn reverse_normal(s: &mut Session, p: &Value) -> Result<Value> {
@@ -701,8 +704,19 @@ fn stays_surface(p: &Value, cmd: &str) -> Result<bool> {
 
 fn surface_sweep(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.sweep";
-    let sketch = feature_sketch(s, p, cmd)?;
-    let (profiles, curves) = sheet_inputs(s, p, sketch, cmd)?;
+    // A body's edges picked as the profile come in as linked curves of a sketch on their face (#14313).
+    let (sketch, profiles, curves) = match super::edge_profile::picked(p, cmd)? {
+        Some((edges, body)) => {
+            let path = super::features::sweep_path(s, p, cmd)?;
+            let (sketch, curves) = super::edge_profile::sketch_of_edges(s, &edges, body.as_deref(), &path, cmd)?;
+            (sketch, None, curves)
+        }
+        None => {
+            let sketch = feature_sketch(s, p, cmd)?;
+            let (profiles, curves) = sheet_inputs(s, p, sketch, cmd)?;
+            (sketch, profiles, curves)
+        }
+    };
     // The sweep moves a profile drawn on a plane: a curve of a 3D sketch is refused with what to
     // do, not later as a curve the sketch does not have (#35740).
     let sk = super::sketch_store::read(&s.doc, sketch)?;
@@ -988,10 +1002,9 @@ fn keep_picks_on_source(s: &Session, kind: &mut FeatureKind) {
 
 fn offset(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.offset";
-    let faces: Vec<cad_values::Vec3> = p.get("faces").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
-    if faces.is_empty() || faces.len() > 10_000 {
+    let Some(faces) = listed_points(p, "faces").filter(|faces| (1..=10_000).contains(&faces.len())) else {
         return Err(bad(cmd, "`faces` must list points on the faces to offset"));
-    }
+    };
     let distance = required_expr(p, "distance", cmd, "`distance` is required")?;
     check_expr(s, &distance, Kind::Length, cmd, "distance")?;
     let tolerance = expr(p, "tolerance");
@@ -1584,10 +1597,9 @@ fn ruled(s: &mut Session, p: &Value) -> Result<Value> {
     if s.model.state().body(&body).is_none() {
         return Err(bad(cmd, format!("no body `{body}`")));
     }
-    let edges: Vec<cad_values::Vec3> = p.get("edges").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
-    if edges.is_empty() || edges.len() > 10_000 {
+    let Some(edges) = listed_points(p, "edges").filter(|edges| (1..=10_000).contains(&edges.len())) else {
         return Err(bad(cmd, "`edges` must list points on a chain of the body's edges"));
-    }
+    };
     let distance = required_expr(p, "distance", cmd, "`distance` is required")?;
     check_expr(s, &distance, Kind::Length, cmd, "distance")?;
     let mode = match str_(p, "mode").map(str::to_ascii_lowercase).as_deref() {
@@ -9616,6 +9628,33 @@ mod tests {
             assert_eq!(cold_wall.body.record(), wall.body.record());
             assert_eq!(exact_names(cold_wall), names);
         }
+    }
+
+    /// A point list with an entry that isn't a point is refused: the entry isn't skipped, and one
+    /// point given without its outer list isn't read as no points, which means every face.
+    #[test]
+    fn a_point_list_with_an_entry_that_is_no_point_is_refused() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20, "body_name": "Box"})).unwrap();
+        let (top, side) = (json!([10, 10, 20]), json!([0, 10, 10]));
+        let bad = json!([top, "side"]);
+        let calls = [
+            ("surface.offset", json!({"body": "Box", "faces": bad, "distance": 1})),
+            ("surface.reverse_normal", json!({"body": "Box", "faces": bad})),
+            ("surface.reverse_normal", json!({"body": "Box", "faces": top})),
+            ("surface.unstitch", json!({"body": "Box", "faces": [side, [1, 2]]})),
+            ("surface.ruled", json!({"body": "Box", "edges": [[10, 0, 20], [1]], "distance": 5})),
+            ("surface.match", json!({"body": "Box", "target": "Box", "faces": top, "edges": [top]})),
+            ("surface.match", json!({"body": "Box", "target": "Box", "edges": bad})),
+            ("solid.boundary_fill", json!({"tools": ["Box"], "cells": [[10, 10, 10], {"x": 1}]})),
+        ];
+        let features = s.doc.features.len();
+        for (cmd, p) in calls {
+            let e = s.execute(cmd, &p).unwrap_err().to_string();
+            assert!(e.contains("must list"), "{cmd} {p}: {e}");
+            assert_eq!(s.doc.features.len(), features, "{cmd} {p}");
+        }
+        s.execute("surface.offset", &json!({"body": "Box", "faces": [top], "distance": 1})).unwrap();
     }
 
     /// A patch turned over thickens the other way; a solid is not turned over.
