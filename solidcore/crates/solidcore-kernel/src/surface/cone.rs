@@ -8,6 +8,7 @@
 //! own submodule and adds methods to [`Cone`] (or free functions).
 
 pub mod continued;
+pub(crate) mod hairpin;
 pub mod p1;
 pub mod p2;
 pub mod p3;

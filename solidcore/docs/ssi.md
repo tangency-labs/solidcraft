@@ -645,6 +645,7 @@ These are the pairs solved in closed form; every other pair is traced.
 | sphere/cone or cylinder | centre on the axis | circles of the cone or cylinder | `Sphere::intersect_with_cone` |
 | cylinder/cylinder | parallel axes | lines from the circle/circle section | `Cone::intersect_with_cone` |
 | cylinder/cylinder | equal radii, axes meeting, each to the tolerance | two ellipses, on the first wall; the second can be off them by both differences, so a trim asks its nearest point | same |
+| cylinder/cylinder | axes leaning apart by a hair, crossing in one tight hairpin; only in a boolean's later try (`Kernel::with_tight_hairpins`), else the general intersector | on each generator of the thinner wall the root of least size of a quadratic, h(a), fitted by a cubic through its points and tangents to a hundredth of the tolerance; parted at the seams | `surface/cone/hairpin.rs`, `hairpin_crossing` |
 | plane/surface of revolution | plane through the axis; square to it | the generator rotated in; circles | `surface/surf_of_revolution/p1.rs` |
 | revolution/revolution | same axis, planar generators | circles at the generators' intersections | `surf_of_revolution/p3.rs` |
 | torus/sphere, cone, cylinder, torus or revolution | same axis, planar generators | circles at the generators' intersections, in either order; two tori sharing a stretch of their tubes: the general intersector | `surface/surface/p2.rs`, `torus_special_cases_into` |

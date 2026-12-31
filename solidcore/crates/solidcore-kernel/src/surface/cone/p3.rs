@@ -35,6 +35,8 @@
 //! the plane's domain where it overlaps it by up to the contact tolerance
 //! (`within_contact_tol`) and both surfaces are faces'
 //! (`Plane::make_new_plane_ellipse_in_contact`, docs/booleans.md §6).
+//! Two cylinders that lean apart by a hair and cross in one tight hairpin meet in a closed form of
+//! their own in a boolean's later try (`super::hairpin`, tangency-labs/solidcraft#38747).
 //! WR-510 (#1525): a plane parallel to a cylinder's axis is also tangent when it lies
 //! within the zone tolerance of a bounded face's wall along a line (the larger of the
 //! cone's and the plane's face tolerances, 0 without a face) and that line lies in the
@@ -61,6 +63,7 @@
 //! intersection, which traced the thin lens between the end circles' crossings.
 //! No input-driven recursion is introduced.
 
+use super::hairpin::hairpin_crossing;
 use super::p2::Lies;
 use super::{Cone, ConeStepInversion};
 use crate::curve::curve::{Curve, CurveKind};
@@ -1468,6 +1471,22 @@ impl Cone {
                 && self.is_cylinder()
                 && other.is_cylinder()
                 && crossed_walls_in_contact(k, self, domain, other, other_domain, tol, out)?
+            {
+                return Ok(false);
+            }
+            // (only in a boolean's later try: its first keeps the traced crossing)
+            if faces
+                && k.caches.tight_hairpins.get()
+                && self.is_cylinder()
+                && other.is_cylinder()
+                && hairpin_crossing(
+                    k,
+                    [self, other],
+                    [domain, other_domain],
+                    [&box1, &box2],
+                    tol,
+                    out,
+                )?
             {
                 return Ok(false);
             }
