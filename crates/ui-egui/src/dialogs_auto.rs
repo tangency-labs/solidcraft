@@ -60,12 +60,19 @@ impl KeptMethods {
         self.0.iter().find(|(id, ..)| *id == method).map(|(_, kind, extra)| (kind, extra))
     }
 
-    /// `w`'s values, kept for its method when the window leaves it.
+    /// `w`'s values, kept for its method when the window leaves it. A saved reference that a pick
+    /// shows goes with that pick (`Auto::saved`), so it is not kept here.
     fn keep(&mut self, w: &Dialog) {
         let Some(method) = w.command() else { return };
         if !matches!(w.kind, Kind::ConstructAuto { .. }) {
             self.0.retain(|(id, ..)| *id != method);
-            self.0.push((method, w.kind.clone(), w.extra.clone()));
+            let mut extra = w.extra.clone();
+            for (i, input) in w.inputs.iter().enumerate().filter(|(_, input)| w.editing.is_some() && !input.multi && !input.items.is_empty()) {
+                if let Some(key) = super::stored_input_reference_key(w, i) {
+                    extra.remove(key);
+                }
+            }
+            self.0.push((method, w.kind.clone(), extra));
         }
     }
 }
@@ -141,8 +148,11 @@ fn ask(app: &SolveApp, d: &mut Dialog, asked: Option<&'static str>) {
     // with their saved references.
     let rows = d.editing.is_some().then(|| carried(d));
     let Some(a) = &mut d.auto else { return };
-    if let Some((picks, saved)) = rows {
+    if let Some((picks, mut saved)) = rows {
         a.picks = picks;
+        // Those of the methods before stay, for when a row holds their pick again.
+        let before = std::mem::take(&mut a.saved);
+        saved.extend(before.into_iter().filter(|(shown, _)| !a.picks.contains(shown)));
         a.saved = saved;
     }
     a.asked = asked;
@@ -245,19 +255,45 @@ fn fixed(reference: &Value) -> bool {
     }
 }
 
-/// Give each row of `d` that holds one of `saved`'s picks that pick's saved reference, as Edit
-/// Feature filled the rows of the method the feature was made with.
+/// Leave each one-pick row of `d` the saved reference of the pick it holds now, and no other: what
+/// the window kept for a method can belong to a pick taken out or replaced since. A reference with
+/// no pick to show it stays while its row is empty.
+fn settle_saved(d: &mut Dialog, was: &Dialog, saved: &[(Sel, Value)]) {
+    for i in 0..d.inputs.len() {
+        let Some(key) = super::stored_input_reference_key(d, i) else { continue };
+        let Some(input) = d.inputs.get(i).filter(|input| !input.multi) else { continue };
+        let Some(item) = input.items.first() else {
+            if d.extra.get(key).is_some_and(|kept| saved.iter().any(|(_, reference)| reference == kept)) {
+                d.extra.remove(key);
+            }
+            continue;
+        };
+        if let Some((_, reference)) = saved.iter().find(|(shown, _)| shown == item) {
+            // An Offset Plane's base is a plane, not the reference another method saves: its pick is sent.
+            let other = matches!(d.kind, Kind::OffsetPlane { .. }) && key == "base" && d.extra.get(key) != Some(reference);
+            if other {
+                d.extra.remove(key);
+            } else {
+                d.extra.insert(key.into(), reference.clone());
+            }
+            continue;
+        }
+        let same = was.command() == d.command() && was.inputs.get(i).is_some_and(|w| w.items.first() == Some(item));
+        if !same {
+            d.extra.remove(key);
+        }
+    }
+}
+
+/// Give each row of several picks in `d` that holds one of `saved`'s that pick's saved reference, as
+/// Edit Feature filled the rows of the method the feature was made with ([`settle_saved`] does the
+/// rows of one pick).
 fn keep_saved(d: &mut Dialog, saved: &[(Sel, Value)]) {
     for i in 0..d.inputs.len() {
         let Some(key) = super::stored_input_reference_key(d, i) else { continue };
-        let Some(input) = d.inputs.get(i) else { continue };
-        let multi = input.multi;
+        let Some(input) = d.inputs.get(i).filter(|input| input.multi) else { continue };
         for sel in input.items.clone() {
             let Some((_, reference)) = saved.iter().find(|(shown, _)| *shown == sel) else { continue };
-            if !multi {
-                d.extra.insert(key.into(), reference.clone());
-                continue;
-            }
             let Ok(shown) = serde_json::to_value(&sel) else { continue };
             for (k, value) in [(key.to_string(), reference.clone()), (super::saved_rows_key(key), shown)] {
                 match d.extra.get_mut(&k) {
@@ -357,7 +393,17 @@ fn for_method(app: &SolveApp, spec: &CommandSpec, picks: &[Sel], was: Option<&Di
     for inp in &mut d.inputs {
         inp.items.clear();
     }
-    place(&app.session, &mut d, picks, good).then_some(d)
+    // An Edit Feature form's rows send the references saved for the picks they hold.
+    let edited = was.filter(|w| w.editing.is_some()).and_then(|w| Some((w, w.auto.as_ref()?)));
+    let settled = |d: &Dialog| {
+        let mut d = d.clone();
+        if let Some((w, a)) = edited {
+            settle_saved(&mut d, w, &a.saved);
+        }
+        d
+    };
+    let fits = |d: &Dialog| if edited.is_some() { good(&settled(d)) } else { good(d) };
+    place(&app.session, &mut d, picks, &fits).then(|| settled(&d))
 }
 
 /// The window of the method asked for in the Type row, where one was; else the first method's

@@ -11659,8 +11659,10 @@ fn midplanes_and_tangent_planes_keep_their_faces_when_edited() {
             assert_eq!(d.extra.get("b").or(d.extra.get("reference")), kept.as_ref(), "{what}: the other row");
             assert!(app.session.world_state().unwrap().body(name).is_some(), "{what}");
             d.inputs[0].items = vec![crate::dialogs::face_sel(&app.session, at).unwrap()];
-            if !midplane {
-                ok(&mut app, &d);
+            ok(&mut app, &d);
+            if midplane {
+                assert!(shown(&app)[0].0.dist(before[0].0) > 1.0, "{what}: between other faces: {:?}", shown(&app));
+            } else {
                 assert!(shown(&app)[0].0.x > 550.0, "{what}: on the other part: {:?}", shown(&app));
             }
             assert!(matches!(app.session.doc.feature(id).unwrap().kind, FeatureKind::ConstructionPlane { .. }));
