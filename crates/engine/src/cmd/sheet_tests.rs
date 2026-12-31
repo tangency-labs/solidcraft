@@ -1703,6 +1703,27 @@ fn a_contour_flange_along_an_elliptical_arc_is_refused() {
     }
 }
 
+/// #40695: `flange-beside-a-small-chamfer-0.72.0.sc` is a 100 x 60 x 2.5 sheet with one corner
+/// chamfered 1 mm and a 15 mm flange, its outer face on the edge beside it, saved by the 0.72.0
+/// release with the flange 1.5 mm past the sheet's side. It opens as saved, says that it came out
+/// differently, and Undo shows the flange ending with the sheet. The bend (radius 2.5) takes the
+/// last 5 mm of the sheet, chamfer and all, so that part is the plate 100 x 55, the flange's flat
+/// 100 x 10 and a quarter ring between radii 2.5 and 5, 100 long.
+#[test]
+fn a_flange_0_72_0_ran_past_a_small_chamfer_opens_as_saved() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/flange-beside-a-small-chamfer-0.72.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = 17_576.303_1;
+    assert!((exact_volume(&s) - saved).abs() < 1e-3, "opened as saved: {}", exact_volume(&s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+    assert!((exact_volume(&s) - saved).abs() < 1e-3, "kept as saved: {}", exact_volume(&s));
+    run(&mut s, "edit.undo", json!({}));
+    let right = 2.5 * 100.0 * (55.0 + 10.0) + 100.0 * PI / 4.0 * (5.0 * 5.0 - 2.5 * 2.5);
+    assert!((exact_volume(&s) - right).abs() < 1e-3, "rebuilt: {} against {right}", exact_volume(&s));
+}
+
 /// A 150 x 100 base on a 2 mm rule with one 40 mm wall on its left edge: the part a chained
 /// flap (#4094) is made on.
 fn wall_bracket(s: &mut Session) {
@@ -13543,6 +13564,46 @@ fn a_mirrored_or_patterned_sheet_body_is_sheet_metal_with_its_flat_pattern() {
     }
 }
 
+/// `sheet-mirrored-0.73.0.sc` is a sheet with two flanges and a hole mirrored into a new body, saved
+/// by the 0.73.0 release, whose mirror made each edge's curves on its faces again (#41017). The
+/// mirror calls no numbered kernel family, so only its fingerprint tells the saved copy from this
+/// build's. Opened, it shows as saved; the rebuild makes the same two sheets, 2 thick: a 100 x 52
+/// base, flanges 16 and 11 straight, two bends of radius 2 to 4, less a hole of radius 5.
+/// `sheet-mirrored-before-41017.sc` is the same design saved by a development build of 27 December
+/// 2026. With its results numbered as this build numbers them only the mirror's fingerprint is
+/// another than in the file.
+#[test]
+fn a_mirrored_sheet_saved_by_0_73_0_rebuilds_the_same() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures");
+    let released = fixtures.join("sheet-mirrored-0.73.0.sc");
+    let before = crate::tests::retagged(&fixtures.join("sheet-mirrored-before-41017.sc"), dir.path());
+    let one = 2.0 * 100.0 * (52.0 + 16.0 + 11.0) + 2.0 * FRAC_PI_2 * (16.0 - 4.0) / 2.0 * 100.0 - PI * 25.0 * 2.0;
+    let check = |s: &mut Session, when: &str| {
+        let bodies = run(s, "inspect.measure", json!({}))["bodies"].as_array().cloned().unwrap_or_default();
+        assert_eq!(bodies.len(), 2, "{when}: {bodies:?}");
+        for body in &bodies {
+            let got = body["volume_mm3"].as_f64().unwrap_or_default();
+            assert!(rel(got, one) < 1e-9, "{when}: {} is {got}, not {one}", body["name"]);
+        }
+        let flat = |s: &mut Session, body: &str| run(s, "sheet.flat_pattern", json!({"body": body}))["flat_size_mm"].clone();
+        assert_eq!(flat(s, "Body1 (2)"), flat(s, "Body1"), "{when}");
+    };
+    for (file, mirror) in [(released, "3f440871e5d7f7ce"), (before, "dd317976e40a929c")] {
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": file.to_string_lossy()}));
+        assert_eq!(s.model.recomputed, 0, "{file:?} shown as saved at once");
+        check(&mut s, "as saved");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(!said.contains("differently"), "{file:?}: {said:?}");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{file:?}");
+        // `mirror` is the mirror's fingerprint in the file: this build's is another, so the saved copy was not kept.
+        let now = s.model.saved(&s.doc).expect("saved").records["features"].as_array().and_then(|f| f.last()).cloned().expect("a mirror");
+        assert_ne!(now["fingerprint"], mirror, "{file:?}: {now}");
+        check(&mut s, "rebuilt");
+    }
+}
+
 /// A mirror combined into a sheet across a plane square to its flat (the plane that completes
 /// half a part) joins the copy to the sheet's own model: the sheet holds both halves, and its
 /// flat pattern, DXF and bend table are written with both halves side by side (#3353).
@@ -20678,6 +20739,64 @@ fn outside_edge_flange_on_mitred_flange_far_edge_leaves_one_solid() {
     }
 }
 
+/// #34869: a 90° wall beside a 45° flange (the rule: 2.5 mm thick, bends of 2.5 mm, a 0.2 mm gap)
+/// runs on over the flange's end, where cutting both back left a slot as deep as the sheet is thick.
+/// Whichever was made first, the part is the one Full overlap gives at that corner (0.72.0 gives
+/// 77793.0455 mm³ with it, and 77573.4108 with the slot), and the flange stops 2.5 + 0.2 = 2.7 mm
+/// from the wall's outside face at x = 0. A 135° flange is covered the same way; beside a 60° one
+/// both are cut back, as they were.
+#[test]
+fn a_90_degree_wall_covers_the_end_of_a_45_degree_flange() {
+    let build = |angle: f64, wall_first: bool| {
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "sheet.manage_rules",
+            json!({"name": "S25", "thickness": "2.5 mm", "bend_radius": "2.5 mm", "k_factor": 0.44, "gap": "0.2 mm",
+                "corner_relief_shape": "round", "corner_relief": "8 mm", "active": true}),
+        );
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [200, 100]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Base", "flip": true}));
+        let mut flanges = [
+            json!({"type": "edge", "edges": [[100, 0, 0]], "height": "42.43 mm", "angle": format!("{angle} deg"), "position": "inside", "flip": true}),
+            json!({"type": "edge", "edges": [[0, 50, 0]], "height": "30 mm", "angle": "90 deg", "position": "inside", "flip": true}),
+        ];
+        if wall_first {
+            flanges.reverse();
+        }
+        for flange in flanges {
+            run(&mut s, "sheet.flange", flange);
+        }
+        assert!(no_errors_or_warnings(&s), "{angle}°, wall first {wall_first}: {:?}", s.model.results);
+        let body = &s.model.state().bodies[0].body;
+        assert!(body.validity().is_empty() && body.shell_count() == 1, "{angle}°, wall first {wall_first}: {:?}", body.validity());
+        s
+    };
+    // At `x`, 20 mm down the 45° flange and `depth` into the sheet from its outside face.
+    let at = |x: f64, depth: f64| [x, (depth - 20.0) * FRAC_1_SQRT_2, (-20.0 - depth) * FRAC_1_SQRT_2];
+    for wall_first in [false, true] {
+        for (angle, want) in [(45.0, 77793.0455), (135.0, 68575.0900)] {
+            let got = body_volume(&mut build(angle, wall_first), "Body1");
+            assert!((got - want).abs() < 0.001, "{angle}°, wall first {wall_first}: {got}");
+        }
+        let mut s = build(45.0, wall_first);
+        let points = json!([at(1.25, 0.05), at(1.25, 1.25), at(1.25, 2.45), at(2.6, 1.25), at(2.8, 1.25)]);
+        let got = run(&mut s, "inspect.classify_points", json!({"body": "Body1", "points": points}));
+        let classes: Vec<&str> = got["results"].as_array().into_iter().flatten().filter_map(|r| r["class"].as_str()).collect();
+        assert_eq!(classes, ["inside", "inside", "inside", "outside", "inside"], "wall first {wall_first}");
+        assert_eq!(flat(&mut s)["outline"].as_array().map(Vec::len), Some(1), "wall first {wall_first}");
+    }
+    let lap = |s: &Session| {
+        s.model.state().surface_sheets[0].sheet.joints.iter().find_map(|joint| match &joint.kind {
+            solidcraft_feature_sheet_metal::JointKind::Rip(rip) => Some(rip.lap),
+            _ => None,
+        })
+    };
+    assert_eq!(lap(&build(60.0, false)), Some(solidcraft_feature_sheet_metal::Lap::Miter { gap: 0.2 }));
+}
+
 /// #34871: `sheet-mitred-flange-overhang-0.69.0.sc` is the `outside` edge flange above, saved
 /// with its model by the 0.69.0 release, before unsupported slanted overhangs past a bend end were
 /// trimmed: 82498.777 mm³ across two shells (including the loose `2.5 × 2.5 × 2.5 / 2 = 7.8125` mm³
@@ -20685,7 +20804,9 @@ fn outside_edge_flange_on_mitred_flange_far_edge_leaves_one_solid() {
 /// results retagged at this build's kernel result numbers, where only the `SheetFlange`
 /// `"sheet-mitred-flange-overhang-34871"` fingerprint salt triggers a rebuild — shows the saved
 /// two-shell body, reports that the part came out differently, and `edit.undo` switches to the
-/// rebuilt single-shell solid (`82490.965 mm³`, `7.8125 mm³` less) without the loose prism.
+/// rebuilt single-shell solid without the loose prism. The 90° flange now runs on over the 45°
+/// one's end too (#34869), and the drip flange along it with it: 83108.8957 mm³, what this part
+/// came to before that with the corner set to Full overlap by hand. Cut back it was 82490.965.
 #[test]
 fn a_mitred_edge_flange_overhang_saved_by_0_69_0_says_it_came_out_differently() {
     use std::io::{Read as _, Write as _};
@@ -20717,7 +20838,7 @@ fn a_mitred_edge_flange_overhang_saved_by_0_69_0_says_it_came_out_differently() 
 
     let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap_or_default();
     let saved = 82498.7771;
-    let loose_prism = 2.5 * (0.5 * 2.5 * 2.5);
+    let covered = 83108.8957;
     let loose_pt = json!([[1.25, -29.6, -34.17]]);
     let loose_class = |s: &mut Session| {
         run(s, "inspect.classify_points", json!({"body": "Body1", "points": loose_pt}))["results"][0]["class"]
@@ -20739,7 +20860,7 @@ fn a_mitred_edge_flange_overhang_saved_by_0_69_0_says_it_came_out_differently() 
         let rebuilt = volume(&mut s);
         assert_eq!(s.model.state().bodies[0].body.shell_count(), 1, "{file:?} rebuilt as 1 shell");
         assert_eq!(loose_class(&mut s), "outside", "{file:?} rebuilt loose prism removed");
-        assert!((rebuilt - (saved - loose_prism)).abs() < 0.01, "{file:?} rebuilt volume {rebuilt} vs expected {}", saved - loose_prism);
+        assert!((rebuilt - covered).abs() < 0.01, "{file:?} rebuilt volume {rebuilt} vs expected {covered}");
     }
 }
 

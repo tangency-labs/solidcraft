@@ -73,7 +73,8 @@ pub enum Overflow {
     #[default]
     RollPast,
     /// As [`Overflow::KeepEdges`], and a concave round whose contact line leaves its face partway
-    /// across a sharp edge and comes back across it rolls on that edge between the two
+    /// across a sharp edge and comes back across it rolls on that edge between the two, or up to
+    /// the point where its face closes at the end of the picked edges
     /// ([`solidcore_ops::EdgeOverflow::RideEdges`], #16948).
     RideEdges,
 }
@@ -371,6 +372,12 @@ impl Brep {
     /// as [`solidcore_ops::boolean::right_at_every_point`] tells it.
     pub fn right_at_every_point(&self, other: &Brep, op: BooleanOp, result: Option<&Brep>, points: &[[f64; 3]]) -> Result<bool> {
         core::boolean::right_at_every_point(self.core(), other.core(), op, result.map(Brep::core), points)
+    }
+
+    /// Whether a cylinder of one of `self` and `other` lies along a flat face of the other body,
+    /// sunk into it by a hair ([`solidcore_ops::boolean::has_sunk_cylinder`]).
+    pub fn has_sunk_cylinder(&self, other: &Brep) -> Result<bool> {
+        core::boolean::has_sunk_cylinder(self.core(), other.core())
     }
 
     /// [`Brep::boolean_tagged`] of operands each either read (`Ok`) or handed over by the caller,

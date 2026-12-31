@@ -433,8 +433,33 @@ pub struct PathScope {
     /// folder of the scope that is not one of these.
     read_only: Vec<std::path::PathBuf>,
     /// Whether the scope serves the in-app Assistant ([`PathScope::for_assistant`]): its user
-    /// adds folders in Preferences rather than with `--allow-path`, so a refusal names both (#34299).
+    /// adds folders in Preferences rather than with `--allow-path`, so a refusal names those (#34299).
     assistant: bool,
+    /// Whether the scope holds a plugin's approved folders in a run no agent asked for
+    /// ([`PathScope::for_plugin`]): a refusal then speaks of the plugin (#43666).
+    plugin: bool,
+}
+
+/// Whether `error` refuses a path for lying outside a scope's folders, an agent's or a plugin's.
+pub fn outside_scope(error: &Error) -> bool {
+    let text = error.to_string();
+    error.kind() == ErrorKind::PermissionDenied
+        && ["agent", "plugin"].iter().any(|who| text.contains(&format!("outside the folders this {who} may use")))
+}
+
+/// Whether `error` is an [`outside_scope`] refusal to a plugin a person runs, so that advice about
+/// an agent's folders does not fit.
+pub fn outside_plugin_scope(error: &Error) -> bool {
+    outside_scope(error) && error.to_string().contains("outside the folders this plugin may use")
+}
+
+/// A resolved folder as a person writes it: without the `\\?\` Windows puts before a drive.
+fn plain(folder: &std::path::Path) -> String {
+    let text = folder.display().to_string();
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) if cfg!(windows) && !rest.starts_with(r"UNC\") => rest.to_string(),
+        _ => text,
+    }
 }
 
 /// A folder named for a [`PathScope`] that could not be used, and why (#16662).
@@ -875,8 +900,8 @@ impl PathScope {
         self.follow_open_design
     }
 
-    /// The same scope, serving the in-app Assistant: a refusal also names Preferences >
-    /// Assistant > Allowed folders, where the Assistant's user adds a folder (#34299). It
+    /// The same scope, serving the in-app Assistant: a refusal names Preferences > Assistant >
+    /// Allowed folders, where the Assistant's user adds a folder (#34299), not a server's flag. It
     /// changes nothing about which folders count.
     pub fn for_assistant(mut self) -> PathScope {
         self.assistant = true;
@@ -886,10 +911,19 @@ impl PathScope {
     /// How the user of this scope lets the agent into another folder, in words for a refusal.
     pub fn how_to_allow(&self) -> &'static str {
         if self.assistant {
-            "add the folder in Preferences > Assistant > Allowed folders, or with `--allow-path DIR` for a server you start yourself"
+            "add the folder in Preferences > Assistant > Allowed folders"
         } else {
-            "allow another folder with `--allow-path DIR`"
+            "allow another folder with `--allow-path DIR` (a server started without any `--allow-path` has no limit)"
         }
+    }
+
+    /// The same scope, of a plugin a person runs: a refusal speaks of the plugin and says how to
+    /// choose another folder for it, not of an agent and `--allow-path` (#43666). It changes
+    /// nothing about which folders count. [`PathScope::intersect`] with an agent's scope is the
+    /// agent's again.
+    pub fn for_plugin(mut self) -> PathScope {
+        self.plugin = true;
+        self
     }
 
     /// The folders named for this scope that were left out, with the reason.
@@ -1056,8 +1090,25 @@ impl PathScope {
         judged
     }
 
+    /// The refusal of a path outside a plugin's folders: which they are, what became of one that is
+    /// gone, and how to choose another.
+    fn plugin_refusal(&self, path: &str) -> Error {
+        let folders: Vec<String> = self.roots.iter().chain(&self.design_roots).map(|r| plain(r)).collect();
+        let folders = if folders.is_empty() { "none".into() } else { folders.join(", ") };
+        let gone: String = self.rejected.iter().map(|r| format!("; the folder {} was approved but {}", plain(&r.path), r.reason)).collect();
+        Error::new(
+            ErrorKind::PermissionDenied,
+            format!(
+                "{path}: outside the folders this plugin may use ({folders}){gone}; to choose another folder, install the plugin again in Preferences > Plugins"
+            ),
+        )
+    }
+
     fn judge_path(&self, path: &str, new: bool, write: bool) -> Result<()> {
         let refused = || {
+            if self.plugin {
+                return self.plugin_refusal(path);
+            }
             let roots: Vec<String> = self.roots.iter().chain(&self.design_roots).map(|r| r.display().to_string()).collect();
             // A rejected folder is named by its supplied spelling and by its absolute one, so
             // `exports` given relative also matches a request for `/work/exports/x.sc`.
@@ -1068,8 +1119,7 @@ impl PathScope {
             };
             let roots = if roots.is_empty() { "none".into() } else { roots.join(", ") };
             if let Some(r) = self.rejected.iter().find(|r| names_root(r)) {
-                let named =
-                    if self.assistant { "in Preferences > Assistant > Allowed folders (or with `--allow-path`)" } else { "with `--allow-path`" };
+                let named = if self.assistant { "in Preferences > Assistant > Allowed folders" } else { "with `--allow-path`" };
                 return Error::new(
                     ErrorKind::PermissionDenied,
                     format!(
@@ -1082,7 +1132,8 @@ impl PathScope {
             let allow = self.how_to_allow();
             Error::new(ErrorKind::PermissionDenied, format!("{path}: outside the folders this agent may use ({roots}); {allow}"))
         };
-        let windows = |why: &str| Error::new(ErrorKind::PermissionDenied, format!("{path}: not allowed for this agent: {why}"));
+        let who = if self.plugin { "plugin" } else { "agent" };
+        let windows = |why: &str| Error::new(ErrorKind::PermissionDenied, format!("{path}: not allowed for this {who}: {why}"));
         // Judged from the text before any filesystem call: resolving a UNC path would already
         // make Windows connect out, and a device name opens the device. Only a share that holds a
         // folder of the scope is connected to: the user named it.
@@ -2408,14 +2459,24 @@ mod tests {
         assert!(scope.check(&s(root.join("sub/a.txt"))).is_ok());
         let err = scope.check(&s(missing.join("x.txt"))).unwrap_err().to_string();
         assert!(err.contains("--allow-path") && err.contains("doesn't exist") && err.contains("nonexistent"), "{err}");
-        // #34299: the in-app Assistant's scope also names the Preferences setting, and reaches the same folders.
+        // #34299: the in-app Assistant's scope names the Preferences setting instead, and reaches the same folders.
         let assistant = scope.clone().for_assistant();
         assert!(assistant.check(&s(root.join("sub/a.txt"))).is_ok());
         let err = assistant.check(&s(missing.join("x.txt"))).unwrap_err().to_string();
-        assert!(err.contains("Preferences > Assistant > Allowed folders") && err.contains("--allow-path") && err.contains("doesn't exist"), "{err}");
+        assert!(err.contains("Preferences > Assistant > Allowed folders") && !err.contains("--allow-path") && err.contains("doesn't exist"), "{err}");
         let err = assistant.check(&s(out.join("secret.txt"))).unwrap_err().to_string();
-        assert!(err.contains("Preferences > Assistant > Allowed folders") && err.contains("--allow-path DIR"), "{err}");
+        assert!(err.contains("Preferences > Assistant > Allowed folders") && !err.contains("--allow-path"), "{err}");
         assert!(!scope.check(&s(out.join("secret.txt"))).unwrap_err().to_string().contains("Preferences"));
+        // #43666: a plugin's scope reaches the same folders and speaks of the plugin.
+        let plugin = scope.clone().for_plugin();
+        assert!(plugin.check(&s(root.join("sub/a.txt"))).is_ok());
+        let refusal = plugin.check(&s(out.join("secret.txt"))).unwrap_err();
+        assert!(super::outside_scope(&refusal) && super::outside_scope(&scope.check(&s(out.join("secret.txt"))).unwrap_err()));
+        let err = refusal.to_string();
+        assert!(err.contains("this plugin may use") && err.contains("Preferences > Plugins") && err.contains("doesn't exist"), "{err}");
+        assert!(!err.contains("agent") && !err.contains("--allow-path"), "{err}");
+        let agents = plugin.intersect(&PathScope::new([root.clone()]));
+        assert!(agents.check(&s(out.join("secret.txt"))).unwrap_err().to_string().contains("this agent may use"));
         // A relative rejected folder is also named for an absolute request under it.
         let cwd = std::env::current_dir().unwrap();
         let rel = PathScope::new_reporting([std::path::PathBuf::from("no-such-exports-16662")]).0;
@@ -3681,6 +3742,7 @@ mod tests {
             follow_open_design: false,
             read_only: Vec::new(),
             assistant: false,
+            plugin: false,
         };
         let before = scope.clone();
         assert_eq!(scope.retained_heap_bytes().unwrap(), expected);
