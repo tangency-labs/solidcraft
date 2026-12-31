@@ -1123,6 +1123,57 @@ fn a_face_pick_on_coincident_faces_of_two_bodies_warns_and_names_them() {
     assert!((body_volume(&mut s, "Small") - 500.0).abs() < 1e-6);
 }
 
+/// Extrude To Object on a point that a flat top and a slanted top share says which body it took
+/// (#40867); with one body there, or an end that is the same on both, it says nothing.
+#[test]
+fn an_extrude_to_a_point_on_two_bodies_warns_and_names_the_one_taken() {
+    let pin = |flat: bool, params: Value| {
+        let mut s = Session::default();
+        if flat {
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Flat"}));
+        }
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "W"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [5, 0], [5, -13.5], [0, -8.5]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "W", "distance": 5, "operation": "new", "body_name": "Slanted"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}));
+        run(&mut s, "sketch.line", json!({"points": [[1, 1], [3, 1], [3, 3], [1, 3]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut p = json!({"sketch": "P", "operation": "new", "body_name": "Pin"});
+        p.as_object_mut().unwrap().extend(params.as_object().unwrap().clone());
+        let out = run(&mut s, "solid.extrude", p);
+        (out["warning"].as_str().unwrap_or_default().to_string(), body_volume(&mut s, "Pin"))
+    };
+    let (warning, volume) = pin(true, json!({"to": [1.5, 2, 10]}));
+    let taken = if (volume - 40.0).abs() < 1e-6 { "Flat" } else { "Slanted" };
+    assert!(
+        warning.contains("`to` point [1.5, 2, 10] is on Flat and Slanted") && warning.contains(&format!("took the face of {taken};")),
+        "{volume} {warning}"
+    );
+    // The same from that point, up to 20.
+    let (warning, _) = pin(true, json!({"from": [1.5, 2, 10], "distance": 5}));
+    assert!(warning.contains("`from` point [1.5, 2, 10] is on Flat and Slanted"), "{warning}");
+    // One body holds the point.
+    for (flat, to) in [(false, [1.5, 2.0, 10.0]), (true, [8.0, 2.0, 10.0])] {
+        let (warning, _) = pin(flat, json!({"to": to}));
+        assert!(!warning.contains("point"), "{to:?}: {warning}");
+    }
+}
+
+/// Two flat tops at one level end a new body the same way, so nothing is said (#40867).
+#[test]
+fn an_extrude_to_a_point_on_two_level_flat_faces_says_nothing() {
+    let mut s = Session::default();
+    for x in [0, 10] {
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "operation": "new"}));
+    }
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [1, 1], "p1": [3, 3]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let out = run(&mut s, "solid.extrude", json!({"sketch": "P", "to": [10, 2, 10], "operation": "new"}));
+    assert!(!out["warning"].as_str().unwrap_or_default().contains("point"), "{out}");
+}
+
 /// With `body` given, a pick on a shared face changes that body, shown or hidden.
 #[test]
 fn a_named_body_takes_a_pick_on_coincident_faces_even_when_hidden() {
