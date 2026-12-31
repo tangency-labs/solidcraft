@@ -439,3 +439,24 @@ Description: Open-source, independent parametric 3D CAD
  joints, sheet metal; STEP, IGES, 3MF, STL and OBJ. Includes solidcraft-cli, a
  headless command runner and MCP server for AI agents.
 
+Package: solidcraft
+Architecture: amd64
+Version: 0.79.0-1
+Priority: optional
+Section: graphics
+Maintainer: Tangency Labs <contact@tangencylabs.io>
+Installed-Size: 642284
+Depends: libc6 (>= 2.35), libgcc-s1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libx11-6, libx11-xcb1, libxcb1, libxcursor1, libxi6, libvulkan1 | libegl1
+Recommends: mesa-vulkan-drivers, libegl-mesa0, xdg-desktop-portal
+Filename: pool/v0.79.0/solidcraft-0.79.0-linux-x86_64.deb
+Size: 231102096
+MD5sum: b0b8ebba65936d0a3b9ec4821855f874
+SHA1: dbf162fe8d423611b0d3f898bbeba557f2a6daa4
+SHA256: f7f0173b5160a2fc87bea85a3cbaea5f8578efcc9af83bfb8b27ec88183fa649
+SHA512: eb762049b67670cbe156d71a1069a0af19ea69de716d2231f0c9eedff33dc2b33f2b2451d453622247c0c0ef25f5ef58a93fad2ba3e5913ff055d7d2d14186bc
+Homepage: https://solidcraft.io/
+Description: Open-source, independent parametric 3D CAD
+ Sketches with a constraint solver, a parametric feature timeline, components and
+ joints, sheet metal; STEP, IGES, 3MF, STL and OBJ. Includes solidcraft-cli, a
+ headless command runner and MCP server for AI agents.
+
