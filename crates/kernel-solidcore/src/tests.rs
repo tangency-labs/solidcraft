@@ -6100,6 +6100,40 @@ fn a_closed_edge_runs_on_into_itself_where_it_starts_unless_it_turns_there() {
     }
 }
 
+/// A closed edge whose interval ends at a knot inside its spline, where the curve turns, keeps the
+/// corner there: it arrives along the span that ends at the knot, not the one that starts there.
+/// An imported edge keeps its record's interval without splitting the curve at it. The teardrop
+/// above with its rims on a cubic of knots [0, 0, 0, 0, 1, 1, 1, 2, 2, 2, 2] and the interval
+/// [0, 1]: the first span is the teardrop's cubic, leaving the origin along 3 (P1 − P0) = (60, −30)
+/// and arriving along 3 (P3 − P2) = (−60, −30); the second span leaves the origin along
+/// 3 (P4 − P3) = (60, −30) again, so read from it the corner would look smooth.
+#[test]
+fn a_closed_edge_ending_at_a_knot_where_its_spline_turns_keeps_its_corner() {
+    let tear = Loop2 { segs: vec![Seg2::Cubic { p0: Vec2::ZERO, p1: Vec2::new(20.0, -10.0), p2: Vec2::new(20.0, 10.0), p3: Vec2::ZERO }] };
+    let drop = extrude(&Plane::XY, &[Region2 { outer: tear, holes: vec![] }], 0.0, 5.0).unwrap().pop().unwrap();
+    let mut record = drop.record().clone();
+    let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0];
+    let controls = [[0.0, 0.0], [20.0, -10.0], [20.0, 10.0], [0.0, 0.0], [20.0, -10.0], [40.0, -20.0], [60.0, -30.0]];
+    let mut rims = 0;
+    for e in 0..record.edges.len() {
+        let [start, end] = record.edges[e].vertices;
+        if start != end {
+            continue;
+        }
+        let z = record.vertices[start as usize].point[2];
+        let edge = &mut record.edges[e];
+        edge.curve = Curve::Spline { knots: knots.clone(), points: controls.iter().map(|[x, y]| [*x, *y, z]).collect() };
+        edge.nurbs = None;
+        edge.interval = [0.0, 1.0];
+        rims += 1;
+    }
+    assert_eq!(rims, 2, "the teardrop's two rims are closed edges");
+    let b = Body::from_record(record).unwrap();
+    let r = b.record();
+    let joins: Vec<Vec3> = running_on_vertices(&b).into_iter().map(|v| Vec3::from(r.vertices[v as usize].point)).collect();
+    assert!(joins.is_empty(), "the corners at z = 0 and 5 stay vertices: {joins:?}");
+}
+
 /// A real corner, two tangent arcs of different radii, and an authored split keep their edges
 /// apart, each stopped by the edge that is not a seam at their vertex (the arcs' by the line
 /// between their two sides); a cylinder's rim, split by the side's seams, is gathered whole and
