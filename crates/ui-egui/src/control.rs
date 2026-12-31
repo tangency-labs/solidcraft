@@ -1084,6 +1084,7 @@ pub(crate) fn request_scope_for_request(
 /// What a picture of the view shows: the model as the window shows it (theme and colour vision
 /// mode, the section the viewport shows: an open Section Analysis dialog's preview, a sketch's
 /// Slice), with the grid and the origin's axes as `guides` says.
+#[cfg(test)]
 pub(crate) fn view_scene(app: &SolveApp, guides: solidcraft_engine::view::Guides) -> Result<solidcraft_viewport::Scene, String> {
     ViewLook::of(app, guides).scene(&app.session, &app.cam)
 }
