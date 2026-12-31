@@ -775,7 +775,7 @@ mod tests {
                 pairs.fold(0.0, f64::max)
             };
             let axes: [fn(Vec2) -> [f64; 2]; 2] = [|p| [p.x, p.y], |p| [p.y, p.x]];
-            let tau = std::f64::consts::TAU;
+            let tau = TAU;
             let reach = axes.map(|axis| crossing(rim(0.0, tau, Vec3::ZERO).collect(), axis));
             let half = tau / 4.0;
             let mut outline: Vec<Vec2> = rim(-half, 2.0 * half, ends[1]).collect();
