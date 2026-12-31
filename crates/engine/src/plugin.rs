@@ -133,6 +133,8 @@ pub struct AppState {
     pub(crate) link_reads: std::sync::Arc<BTreeSet<u64>>,
     /// Observations at the start of this evaluation, before any source reads or disk checks.
     pub(crate) link_read_source: std::sync::Arc<BTreeMap<u64, LinkChange>>,
+    /// Restrict a panel opening hook to its own panel data.
+    pub(crate) on_show_panel: Option<String>,
     /// Host-only authority marker and event payload for a listener invocation.
     pub(crate) listener_design: Option<Option<DesignToken>>,
     /// Window-owned set of plugins with an open panel or workspace.
@@ -1184,7 +1186,8 @@ mod events;
 mod export;
 pub(crate) use events::merge_panel_timers;
 pub use events::{
-    LinkChange, TimerRun, advance_panel_timers, design_changed, design_notifications, prune_panel_timers, settle_panel_timers, timer_notifications,
+    LinkChange, TimerRun, advance_panel_timers, design_changed, design_notifications, panel_shown, prune_panel_timers, settle_panel_timers,
+    timer_notifications,
 };
 pub(crate) use events::{record_changed_link_reads, record_link_change, record_link_reads};
 pub mod folders;
