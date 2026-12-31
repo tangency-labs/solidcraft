@@ -22,6 +22,12 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "annotation.datum_system.list",
+            reason: "lists the datum systems the saved tolerance frames use, and changes nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "annotation.zone.check",
             reason: "reads measured points a program gives it, and changes nothing",
         })
@@ -33,6 +39,18 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
         })
     },
     || Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive { command: "assembly.clash_review.list", reason: "lists records" }),
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "view.roll_left",
+            reason: "turns the view one step and opens nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "view.roll_right",
+            reason: "turns the view one step and opens nothing",
+        })
+    },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "annotation.check.audit",
@@ -59,14 +77,32 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "inspect.section.curves",
+            reason: "a query for scripts and agents: it returns the cut's curves, and has no button or dialog",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "browser.name_order",
             reason: "sorts Browser rows using the placement path and direction supplied by the menu",
         })
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "browser.see_through",
+            reason: "switches how the selected parts are drawn",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "canvas.check_dimensions",
             reason: "adds up the lengths a program gives it and changes nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "motion.motor_check",
+            reason: "checks the motors of a motion run against the numbers it is given and changes nothing in the design",
         })
     },
     || {
@@ -131,6 +167,12 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "sketch.spline.rebuild",
+            reason: "it has no window: the spline and its counts come with the call",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "timeline.inspect_pick",
             reason: "it only reads a checkpoint, called with its parameters; its window is a report",
         })
@@ -143,8 +185,26 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "drawing.dimension.compare",
+            reason: "compares the dimensions given with the model and changes nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "occurrence.rename",
             reason: "takes the placement and its new name as parameters",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "select.same_surface",
+            reason: "changes the selection at once, from the faces selected or named",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "tolerance.study.simulate",
+            reason: "draws samples of a study a program gives it, and changes nothing",
         })
     },
     || {
