@@ -3065,7 +3065,9 @@ fn component_items(app: &SolveApp, id: u64, path: Option<&[u64]>) -> Vec<Item> {
             v.push(act("ui.showAllBodies", "Show All Bodies", "eye"));
         }
     } else {
-        v.extend(show_bodies_in(app, &[first]));
+        // On a row among several picked components, every placement of each, as Show/Hide reaches them.
+        let paths = if several { picked.iter().flat_map(|c| doc.component_placement_paths(*c).unwrap_or_default()).collect() } else { vec![first] };
+        v.extend(show_bodies_in(app, &paths));
     }
     if id == 0 {
         v.push(cmd(app, "browser.visibility", app.tr("ui.hide_all_sketches")).with(json!({ "folder": "sketches", "visible": false })));
