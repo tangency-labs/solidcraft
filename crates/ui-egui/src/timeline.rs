@@ -4,7 +4,7 @@ use crate::ui_kit::{Status, StatusTip};
 use egui::{Rect, pos2};
 use serde_json::{Value, json};
 use solidcraft_engine::doc::{
-    FeatureKind, FeatureResult, PlaneRef, SketchId,
+    FeatureKind, FeatureResult, PlaneRef, SketchId, SketchPoints,
     construct::{AxisDef, PointDef},
     kernel::{ImportReport, IssueKind},
 };
@@ -15,6 +15,7 @@ use crate::SolveApp;
 use crate::history_bar;
 use crate::ui_kit::Item;
 use solidcraft_engine::doc::Document;
+use solidcraft_engine::doc::KeptSeparate;
 use solidcraft_engine::doc::ids::ObjectId;
 use solidcraft_theme::Tokens;
 use std::sync::Arc;
@@ -225,29 +226,55 @@ pub(crate) fn clear_history(app: &mut SolveApp) {
     delete_folders(app, groups, features);
 }
 
-/// The feature that made a face, edge or vertex of `body` (its world name): a face's own creator,
-/// as Edit Feature on a face finds it (the hole, not the plate it was cut into), else the feature
-/// that made the body. Asked at every frame, for the face under the pointer and the face picked,
-/// it works out no face names: on a body whose names are not worked out yet (a large design just
-/// opened, or a body made again by the last command) it lights the feature that made the body at
-/// once instead of walking the history on the window thread. The names are then worked out on a
-/// thread of their own ([`name_followed`]), and the face's creator lights once they are.
-fn geometry_feature(app: &SolveApp, body: &str, face: Option<usize>) -> Option<u64> {
-    let world = crate::open_meshing::still_world(app);
-    body_feature(app, world.body(body)?, face)
+/// What [`geometry_feature`] is asked about on a body.
+enum Part {
+    Face(usize),
+    Edge(usize),
+    Vertex(cad_values::Vec3),
 }
 
-/// [`geometry_feature`] for a body already found.
-fn body_feature(app: &SolveApp, model_body: &solidcraft_engine::doc::ModelBody, face: Option<usize>) -> Option<u64> {
+/// The feature that made a face, edge or vertex of `body` (its world name): a face's own creator,
+/// as Edit Feature on a face finds it (the hole, not the plate it was cut into), and for an edge
+/// or a vertex the latest in the history of the creators of the faces that meet there, since that
+/// one made it (#39569); else the feature that made the body. Asked at every frame, for what is
+/// under the pointer and what is picked, it works out no face names: on a body whose names are
+/// not worked out yet (a large design just opened, or a body made again by the last command) it
+/// lights the feature that made the body at once instead of walking the history on the window
+/// thread. The names are then worked out on a thread of their own ([`name_followed`]), and the
+/// creator lights once they are.
+fn geometry_feature(app: &SolveApp, body: &str, part: Part) -> Option<u64> {
+    let world = crate::open_meshing::still_world(app);
+    let model_body = world.body(body)?;
+    // The faces are looked for only once their names are known: until then they tell nothing.
+    let known = || !imported_mesh(app, model_body) && followed_names(model_body).is_some();
+    let faces = match part {
+        Part::Face(index) => vec![index],
+        Part::Edge(index) if known() => model_body.body.topology().edge_faces(index),
+        Part::Vertex(at) if known() => solidcraft_engine::doc::naming::faces_at_vertex(model_body, at),
+        Part::Edge(_) | Part::Vertex(_) => Vec::new(),
+    };
+    body_feature(app, model_body, faces)
+}
+
+/// [`geometry_feature`] for a body already found: of the features that made `faces` of it, the
+/// one latest in the history.
+fn body_feature(app: &SolveApp, model_body: &solidcraft_engine::doc::ModelBody, faces: impl IntoIterator<Item = usize>) -> Option<u64> {
     let owner = app.session.doc.feature(model_body.feature);
     // An imported mesh can only highlight its import feature. Looking up a geometric face
     // name here would scan the mesh on the UI thread the first time its face is hovered.
     if imported_mesh(app, model_body) {
         return Some(model_body.feature);
     }
-    let made = face.and_then(|index| {
-        let names = followed_names(model_body)?;
-        crate::context_menu::face_feature_named(app, model_body, index, &names)
+    let made = followed_names(model_body).and_then(|names| {
+        let mut makers: Vec<u64> =
+            faces.into_iter().filter_map(|index| crate::context_menu::face_feature_named(app, model_body, index, &names)).collect();
+        makers.sort_unstable();
+        makers.dedup();
+        match makers.as_slice() {
+            [] => None,
+            [only] => Some(*only),
+            _ => app.session.doc.features.iter().rev().map(|feature| feature.id).find(|id| makers.contains(id)),
+        }
     });
     made.or_else(|| owner.map(|feature| feature.id))
 }
@@ -308,7 +335,7 @@ pub(crate) fn finish_naming() {
     }
 }
 
-/// Has the face names the picked face or edge, the face under the pointer and a click waiting for
+/// Has the face names the picked face, edge or vertex, the one under the pointer and a click waiting for
 /// its values ([`crate::feature_dims::waiting_body`]) need worked out on a thread of their own, so
 /// the window does not wait for a body's history to be walked (seconds on a large assembly).
 /// Meanwhile the timeline lights the feature that made the body, and the face's own creator at the
@@ -323,14 +350,16 @@ pub(crate) fn name_followed(app: &SolveApp) -> bool {
         return true;
     }
     let hovered = match &app.viewport.hover {
-        Some(crate::viewport::Hit::Face { body, .. }) => Some(body.clone()),
+        Some(crate::viewport::Hit::Face { body, .. } | crate::viewport::Hit::Edge { body, .. } | crate::viewport::Hit::Vertex { body, .. }) => {
+            Some(body.clone())
+        }
         _ => None,
     };
     let picked = app.session.selection.iter().find_map(|s| match s {
-        Sel::Face { body, .. } | Sel::Edge { body, .. } => Some(body.clone()),
+        Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } => Some(body.clone()),
         _ => None,
     });
-    let whole_feature = hovered.is_some() && crate::selection_mode::lights_features(app);
+    let whole_feature = matches!(app.viewport.hover, Some(crate::viewport::Hit::Face { .. })) && crate::selection_mode::lights_features(app);
     let world = if whole_feature { crate::open_meshing::shown_world(app) } else { crate::open_meshing::still_world(app) };
     let missing = |name: &String| world.body(name).is_some_and(|b| names_missing(app, b));
     let mut cold: Vec<String> = [picked, crate::feature_dims::waiting_body(), hovered].into_iter().flatten().filter(missing).collect();
@@ -386,8 +415,9 @@ fn construction_feature(app: &SolveApp, name: &str) -> Option<u64> {
 pub(crate) fn hovered_feature(app: &SolveApp) -> Option<u64> {
     use crate::viewport::Hit;
     match &app.viewport.hover {
-        Some(Hit::Face { body, index, .. }) => geometry_feature(app, body, Some(*index)),
-        Some(Hit::Edge { body, .. } | Hit::Vertex { body, .. }) => geometry_feature(app, body, None),
+        Some(Hit::Face { body, index, .. }) => geometry_feature(app, body, Part::Face(*index)),
+        Some(Hit::Edge { body, index, .. }) => geometry_feature(app, body, Part::Edge(*index)),
+        Some(Hit::Vertex { body, point }) => geometry_feature(app, body, Part::Vertex(*point)),
         Some(
             Hit::SketchPoint { sketch, .. }
             | Hit::SketchPoint3d { sketch, .. }
@@ -401,14 +431,15 @@ pub(crate) fn hovered_feature(app: &SolveApp) -> Option<u64> {
     }
 }
 
-/// The feature of the first face, edge, sketch profile, curve or point, or construction plane,
+/// The feature of the first face, edge, vertex, sketch profile, curve or point, or construction plane,
 /// axis or point picked in the view. A curve, point, midpoint or dimension picked in the open
 /// sketch names no sketch: it lights the open one.
 pub(crate) fn picked_feature(app: &SolveApp) -> Option<u64> {
     use solidcraft_engine::Sel;
     app.session.selection.iter().find_map(|selection| match selection {
-        Sel::Face { body, index, .. } => geometry_feature(app, body, Some(*index)),
-        Sel::Edge { body, .. } => geometry_feature(app, body, None),
+        Sel::Face { body, index, .. } => geometry_feature(app, body, Part::Face(*index)),
+        Sel::Edge { body, index, .. } => geometry_feature(app, body, Part::Edge(*index)),
+        Sel::Vertex { body, point } => geometry_feature(app, body, Part::Vertex(*point)),
         Sel::Profile { sketch, .. }
         | Sel::ExternalSketchCurve { sketch, .. }
         | Sel::ExternalSketchPoint { sketch, .. }
@@ -498,6 +529,8 @@ impl TimelineKind {
             // An edge flange made from a profile sketch (#3516): the sketch is where its outline
             // is edited, so its menus offer Edit Profile Sketch as an extrude's do.
             FeatureKind::SheetFlange { profile: Some(sketch), .. } => Self::Profile(*sketch),
+            // A Hole at sketch points: the sketch is where its positions are edited (#43037).
+            FeatureKind::Hole { points: Some(SketchPoints { sketch, .. }), .. } => Self::Profile(*sketch),
             _ => Self::Other,
         }
     }
@@ -560,7 +593,7 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
         FeatureKind::SurfaceTspline { .. } => "surface_tspline",
         FeatureKind::SurfaceMatch { .. } => "continuity",
         FeatureKind::SurfaceFair { .. } => "surface_fair",
-        FeatureKind::SurfaceRebuild { .. } | FeatureKind::SurfaceFromNet { .. } => "surface_fair",
+        FeatureKind::SurfaceRebuild { .. } | FeatureKind::SurfaceConvertToNurbs { .. } | FeatureKind::SurfaceFromNet { .. } => "surface_fair",
         FeatureKind::EditFace { .. } => "surface_fair",
         FeatureKind::SurfaceMorph { .. } => "surface_morph",
         FeatureKind::Revolve { .. } => "revolve",
@@ -683,8 +716,8 @@ pub(crate) fn folder_kind_icon(app: &SolveApp, id: ObjectId) -> Option<&'static 
 }
 
 fn construction_plane_icon(plane: &PlaneRef) -> &'static str {
-    // A reversed plane (#30164) shows how it is made.
-    match plane.unreversed().0 {
+    // A reversed (#30164) or attached plane shows how it is made.
+    match plane.support().unreversed().0 {
         PlaneRef::AtAngle { .. } => "plane_angle",
         PlaneRef::Midplane { .. } => "plane_midplane",
         PlaneRef::TwoEdges { .. } => "plane_two_edges",
@@ -713,26 +746,39 @@ fn reveal_once(ui: &egui::Ui, reveal: &mut Option<usize>, holds: bool, rect: Rec
 /// Check what deleting `ids` takes with it or makes fail (off the window thread when that takes a
 /// while, #2678), then delete them or ask first.
 pub(crate) fn delete_features(app: &mut SolveApp, ids: Vec<u64>) {
-    let checks = ids.iter().map(|id| ("timeline.dependents".to_string(), json!({ "feature": id }))).collect();
+    let checks = delete_checks(app, &ids);
     app.check_delete(checks, crate::deferred::AfterCheck::Timeline { features: ids, groups: Vec::new() });
+}
+
+/// The check before `ids` are deleted: all of them at once, so the history after them is built once
+/// and not once for each (#6958).
+fn delete_checks(app: &SolveApp, ids: &[u64]) -> Vec<(String, Value)> {
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    vec![("timeline.dependents".to_string(), crate::delete::checked_as_preferred(app, json!({ "features": ids })))]
 }
 
 /// Delete timeline folders with their features (`contents`, nested folders' included) after the
 /// same check as [`delete_features`] (#7219).
 pub(crate) fn delete_folders(app: &mut SolveApp, groups: Vec<ObjectId>, contents: Vec<u64>) {
-    let checks = contents.iter().map(|id| ("timeline.dependents".to_string(), json!({ "feature": id }))).collect();
+    let checks = delete_checks(app, &contents);
     app.check_delete(checks, crate::deferred::AfterCheck::Timeline { features: contents, groups });
 }
 
-/// [`delete_features`] once each feature's `timeline.dependents` report is in; `groups` are
-/// timeline folders deleted with them.
+/// [`delete_features`] once its `timeline.dependents` report is in; `groups` are timeline folders
+/// deleted with them.
 pub(crate) fn delete_checked_features(app: &mut SolveApp, ids: Vec<u64>, groups: Vec<ObjectId>, reports: &[Value]) {
-    // Each report is about one feature alone, so it names the others being deleted too: those
-    // go anyway and are left out of the confirmation.
+    // The features being deleted go anyway and are left out of the confirmation.
     let deleting: Vec<&str> = ids.iter().filter_map(|id| app.session.doc.feature(*id)).map(|f| f.name.as_str()).collect();
     let mut with = std::collections::BTreeSet::new();
     let mut fail = std::collections::BTreeSet::new();
+    let mut canvases = std::collections::BTreeSet::new();
+    let mut unchecked = Vec::new();
     for deps in reports {
+        unchecked.extend(crate::delete::unchecked_to_name(app, deps));
+        // (a canvas is no feature: one with a deleted feature's name is still listed)
+        canvases.extend(crate::delete::names(deps, "lost_canvases"));
         for (key, output) in [("deleted_with_it", &mut with), ("would_fail", &mut fail)] {
             output.extend(
                 deps.get(key)
@@ -745,11 +791,50 @@ pub(crate) fn delete_checked_features(app: &mut SolveApp, ids: Vec<u64>, groups:
             );
         }
     }
-    if with.is_empty() && fail.is_empty() {
-        let _ = app.run_heavy("timeline.delete", delete_params(&ids, &groups));
+    if with.is_empty() && fail.is_empty() && canvases.is_empty() && unchecked.is_empty() {
+        let params = crate::delete::checked_as_preferred(app, delete_params(&ids, &groups));
+        let _ = app.run_heavy("timeline.delete", params);
     } else {
-        app.dialog = Some(crate::dialogs::Dialog::confirm_delete_many(ids, groups, with.into_iter().collect(), fail.into_iter().collect()));
+        let asked = crate::dialogs::Dialog::confirm_delete_many(
+            ids,
+            groups,
+            with.into_iter().collect(),
+            fail.into_iter().collect(),
+            canvases.into_iter().collect(),
+        );
+        app.dialog = Some(asked.naming_unchecked(unchecked));
     }
+}
+
+/// How many names the Dependents button writes out; the others are counted.
+const DEPENDENTS_NAMED: usize = 8;
+
+/// The Dependents button (INSPECT ▸ HISTORY): name in the status line what uses the features
+/// `ids`, in timeline order (#6549). It reads the graph the 2D Timeline draws its outlines from,
+/// so both give the same answer and nothing is evaluated. Images that take their size from one of
+/// these features come last.
+pub(crate) fn show_dependents(app: &mut SolveApp, ids: &[u64]) {
+    let doc = &app.session.doc;
+    let graph = crate::timeline_2d::deps::DependencyGraph::from_doc(doc);
+    let using: std::collections::BTreeSet<u64> = ids.iter().filter_map(|id| graph.dependents_of(*id)).flatten().copied().collect();
+    let picked: Vec<String> = doc.features.iter().filter(|f| ids.contains(&f.id)).map(|f| crate::i18n::tr_name(&f.name)).collect();
+    let features = doc.features.iter().filter(|f| using.contains(&f.id) && !ids.contains(&f.id)).map(|f| f.name.as_str());
+    let sized_by = |sketch: u64| ids.contains(&sketch) || using.contains(&sketch);
+    let images = doc.canvases.iter().filter(|c| c.anchor.as_ref().is_some_and(|a| sized_by(a.sketch))).map(|c| c.name.as_str());
+    let mut names: Vec<String> = features.chain(images).map(crate::i18n::tr_name).collect();
+    let picked = picked.join(", ");
+    let text = if names.is_empty() {
+        tr!(app, "ui.dependents_none", name = &picked).to_string()
+    } else {
+        let more = names.len().saturating_sub(DEPENDENTS_NAMED);
+        names.truncate(DEPENDENTS_NAMED);
+        let mut list = names.join(", ");
+        if more > 0 {
+            list = format!("{list} {}", tr!(app, "delete.and_more", count = &more.to_string()));
+        }
+        tr!(app, "ui.dependents_used_by", name = &picked, list = &list).to_string()
+    };
+    app.set_localized_status(text, false);
 }
 
 /// `timeline.delete`'s parameters for these features and timeline folders.
@@ -918,15 +1003,10 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
     // in every language (#8301).
     let suppress = if feature.suppressed { tr!("timeline.unsuppress_features") } else { tr!("timeline.suppress_features") };
     let targets = menu_targets(app, id);
-    let parent = crate::timeline_folders::group_parent(&doc.timeline_groups, &targets);
     v.push(rule.one(Item::action("ui.rename", "Rename", "rename").with(json!({ "feature": id, "dialog": true }))));
     v.extend(crate::context_menu::feature_color_item(app, feature, &rule));
-    // A new folder of the selected features, or of this one when it isn't selected.
-    v.push(
-        Item::action("ui.groupFeatures", "Group Features", "feature_group")
-            .with(json!({ "features": targets, "parent": parent }))
-            .off_because(app.session.group_refusal(&targets, parent)),
-    );
+    // The folders, for the selected features, or for this one when it isn't selected.
+    v.extend(crate::timeline_folders::menu_items(app, &targets, &[]));
     // On several selected features the entry for them all takes this one's place. With the
     // rule off it is an extra entry, and this one still acts on this feature alone.
     if !rule.many {
@@ -952,6 +1032,9 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
     // One feature's message: not offered for several.
     if !rule.many && feature_message(app, id).is_some() {
         let failed = app.session.model.result(id).is_some_and(|r| r.error.is_some());
+        if failed && solidcraft_engine::cmd::pick_history::inputs(feature).is_some() {
+            v.push(Item::action("ui.pickHistory", tr!(app, "cmd.timeline.inspect_pick"), "inspect").with(json!({ "feature": id })));
+        }
         let label = if failed { "Copy Error Message" } else { "Copy Warning Message" };
         v.push(Item::action("ui.copyMessage", label, "copy").with(json!({ "feature": id })));
     }
@@ -1051,10 +1134,41 @@ pub(crate) fn transfer_items(kind: &FeatureKind, id: u64) -> Vec<Item> {
     v
 }
 
-/// A feature's tooltip in the bottom and the left History: its name and type, its error and
-/// warning, then why a rolled-back feature isn't shown, what a body transfer moves, a sketch's
-/// state, the time it took and the edit hint. Both Histories show this one, so the two stay
-/// identical (#14027).
+/// A feature's type as a user reads it, in their language: "Edge Flange", not the
+/// "EdgeFlangeFeature" that scripts read (#9076).
+pub(crate) fn type_label(kind: solidcraft_engine::doc::DefaultFeatureKind) -> String {
+    if let Some(id) = kind.fallback_ui_id() {
+        return solidcraft_ui_text::tr_by_id(id).to_string();
+    }
+    // A type with no label of its own: its default name without the number, else its words.
+    let locale = solidcraft_ui_text::locale();
+    if locale.reading(kind.message_id()).is_some() {
+        return locale.format(kind.message_id(), &[("number", "")]).trim().to_string();
+    }
+    let mut words = String::new();
+    for c in kind.prefix().chars() {
+        if c.is_ascii_uppercase() && words.ends_with(|last: char| last.is_ascii_lowercase()) {
+            words.push(' ');
+        }
+        words.push(c);
+    }
+    solidcraft_ui_text::tr_label(&words).to_string()
+}
+
+/// Why a join kept pieces that only touch as bodies of their own, and how to join them.
+fn kept_separate_text(kept: KeptSeparate) -> &'static str {
+    match kept {
+        KeptSeparate::AtPoint => tr!("timeline.kept_separate_at_point"),
+        KeptSeparate::Touching => tr!("timeline.kept_separate_touching"),
+        KeptSeparate::AlongLine => tr!("timeline.kept_separate_along_line"),
+        KeptSeparate::AlongEdge => tr!("timeline.kept_separate_along_edge"),
+    }
+}
+
+/// A feature's tooltip in the bottom and the left History: its name and type (`ty`, from
+/// [`type_label`]), its error and warning, then why a rolled-back feature isn't shown, what a body transfer moves, a sketch's
+/// state, why a join left bodies apart, the time it took and the edit hint. Both Histories show
+/// this one, so the two stay identical (#14027).
 pub(crate) fn feature_tooltip(
     name: &str,
     ty: &str,
@@ -1063,13 +1177,6 @@ pub(crate) fn feature_tooltip(
     sketch_state: Option<crate::sketch_state::SketchState>,
     transfer: Option<String>,
 ) -> StatusTip {
-    // The type as a user reads it, translated, without the programmatic `Feature` suffix: a
-    // user sees "Fillet", not "FilletFeature".
-    let kind_name = match ty.strip_suffix("Feature").unwrap_or(ty) {
-        "CapturePosition" => "Capture Position",
-        other => other,
-    };
-    let kind = solidcraft_ui_text::tr_label(kind_name);
     let mut lines = Vec::new();
     // Greyed out says only "not shown": say why (#8100).
     if rolled {
@@ -1081,10 +1188,14 @@ pub(crate) fn feature_tooltip(
         let distance = format!("{distance:.6}");
         lines.push(solidcraft_ui_text::format("timeline.hole_start_moved", &[("distance", distance.trim_end_matches('0').trim_end_matches('.'))]));
     }
+    // A join that left bodies apart looks as if it had failed: say why (#39880).
+    if let Some(kept) = result.filter(|_| !rolled).and_then(|r| r.state.kept_separate(r.id)) {
+        lines.push(kept_separate_text(kept).to_string());
+    }
     // No time for a feature taken from a design file that keeps none (#33202).
     lines.extend(result.and_then(FeatureResult::time_ms).map(|ms| format!("{ms:.1} ms")));
     lines.push(tr!("timeline.feature_hint").to_string());
-    StatusTip { tail: lines.join("\n"), ..feature_status_tip(name, kind, result) }
+    StatusTip { tail: lines.join("\n"), ..feature_status_tip(name, ty, result) }
 }
 
 /// A feature's mark: an error, else a warning; none while it is suppressed or rolled back, as
@@ -1137,7 +1248,7 @@ pub(crate) fn feature_tip(app: &SolveApp, id: u64) -> Option<StatusTip> {
         return None;
     }
     let feature = app.session.doc.features.iter().find(|f| f.id == id)?;
-    let mut tip = feature_status_tip(&feature.name, feature.kind.type_name(), Some(result));
+    let mut tip = feature_status_tip(&feature.name, &type_label(feature.kind.default_name_kind()), Some(result));
     if let Some(report) = result.import_report.as_ref().filter(|r| !r.issues.is_empty()) {
         // A blank line before the details.
         tip.tail.push('\n');
@@ -1217,11 +1328,14 @@ pub(crate) fn import_warning_status(app: &SolveApp, reply: &Value) -> Option<Str
     let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
     import_status(app, reply).or_else(|| {
         let w = reply.get("warnings").and_then(Value::as_array).filter(|w| !w.is_empty())?;
+        let first = w.first().and_then(Value::as_str).unwrap_or("");
+        // Of many steps to check only the first few are named here; Messages has them all.
+        let short = solidcraft_engine::doc::old_profile_places::PicksToCheck::read(first).map(|picks| picks.short().message());
         Some(tr!(
             language,
             "ui.import_warning_status",
             count = &w.len().to_string(),
-            warning = &language.diagnostic(w.first().and_then(Value::as_str).unwrap_or(""))
+            warning = &language.diagnostic(short.as_deref().unwrap_or(first))
         ))
     })
 }
@@ -2127,7 +2241,7 @@ impl history_bar::Contents for BarSteps<'_> {
             };
             // The feature's index in the design.
             let at = history.view.index(i);
-            let Some((id, name, icon, suppressed, ty, kind)) = self.rows.features.get(at) else {
+            let Some((id, name, icon, suppressed, _, kind)) = self.rows.features.get(at) else {
                 continue;
             };
             let sketch_state = matches!(kind, TimelineKind::Sketch).then(|| sketch_states.get(*id)).flatten();
@@ -2137,7 +2251,10 @@ impl history_bar::Contents for BarSteps<'_> {
                 let doc = &app.session.doc;
                 doc.feature(*id).and_then(|f| transfer_tip(doc, &f.kind)).or_else(|| kept_tip(doc, *id))
             };
-            let tip = || feature_tooltip(name, ty, res, rolled, sketch_state, transfer());
+            let tip = || {
+                let label = app.session.doc.feature(*id).map(|f| type_label(f.kind.default_name_kind())).unwrap_or_default();
+                feature_tooltip(name, &label, res, rolled, sketch_state, transfer())
+            };
             let display_name = crate::i18n::tr_name(name);
             let rect = s.step(&history_bar::Step {
                 id: *id,
@@ -2146,7 +2263,8 @@ impl history_bar::Contents for BarSteps<'_> {
                 icon,
                 icon_accent: self.rows.accents.get(at).copied().flatten(),
                 state: history_bar::StepState {
-                    selected: picked.contains(id),
+                    // Picked in the view, it shows as picked here (#39569); what the bar acts on stays `picked`.
+                    selected: picked.contains(id) || strip.from_view[1] == Some(*id),
                     editing: editing_feature(app) == Some(*id),
                     recent: last_edited(app, *id),
                     highlighted: strip.from_view.contains(&Some(*id)),
@@ -2506,7 +2624,7 @@ mod tests {
         // only B's features; Delete there deletes those.
         crate::timeline::clear_history(&mut h.app);
         let asked = h.app.dialog.take().map(|dialog| dialog.kind);
-        let Some(crate::dialogs::Kind::ConfirmDelete { features, groups, with, fail }) = asked else {
+        let Some(crate::dialogs::Kind::ConfirmDelete { features, groups, with, fail, .. }) = asked else {
             panic!("Clear History asks before deleting a feature A's cut works on");
         };
         assert_eq!((features.as_slice(), with.as_slice(), fail.as_slice()), (&[box_b, box_b2][..], &[][..], &["CutBoth".to_string()][..]));
@@ -2642,6 +2760,28 @@ mod tests {
         }
     }
 
+    /// #39880: the tooltip of a join that left bodies apart says why, in the reader's language. The
+    /// other features and a rolled-back join say nothing of it.
+    #[test]
+    fn a_join_that_only_touches_says_so_in_its_history_tooltip() {
+        crate::i18n::install();
+        let mut s = solidcraft_engine::Session::default();
+        let mut add = |corner: [f64; 3], operation: &str| {
+            let params = json!({"length": 10, "width": 10, "height": 10, "corner": corner, "operation": operation});
+            s.execute("solid.box", &params).unwrap()["feature"].as_u64().unwrap()
+        };
+        let first = add([0.0; 3], "new");
+        let join = add([10.0, 10.0, 0.0], "join");
+        let tip = |id: u64, rolled: bool| super::feature_tooltip("Block", "BoxFeature", s.model.result(id), rolled, None, None).plain();
+        let _english = solidcraft_ui_text::scope("en");
+        let why = "These bodies only touch along an edge, so they were kept as separate bodies. To join them, let the shapes overlap a little.";
+        assert!(tip(join, false).lines().any(|line| line == why), "{}", tip(join, false));
+        assert!(!tip(first, false).contains("only touch") && !tip(join, true).contains("only touch"));
+        let _japanese = solidcraft_ui_text::scope("ja");
+        let translated = solidcraft_ui_text::tr_by_id("timeline.kept_separate_along_edge");
+        assert!(translated != why && tip(join, false).contains(translated), "{}", tip(join, false));
+    }
+
     /// #8301: the feature menu's suppress item is drawn from the catalog, so it follows the
     /// reader's language. The literals it used were in no catalog and stayed English in every
     /// language, the Japanese UI included.
@@ -2742,6 +2882,7 @@ mod tests {
                 "surface.rebuild",
                 json!({"type":"surface_rebuild", "body":"A", "faces":[[0,0,0]], "degree":{"u":3,"v":3}, "spans":{"u":4,"v":4}, "tolerance":"0.01"}),
             ),
+            ("surface.convert_to_nurbs", json!({"type":"surface_convert_to_nurbs", "body":"A", "faces":[[0,0,0]]})),
             (
                 "surface.from_net",
                 json!({"type":"surface_from_net", "net":{"degree":{"u":1,"v":1}, "control_points":[[[0,0,0],[0,1,0]],[[1,0,0],[1,1,0]]]}}),
@@ -2827,14 +2968,32 @@ mod tests {
         assert!(!crate::icon_svg::resolve(icon).placeholder);
 
         let _en = solidcraft_ui_text::scope("en");
-        let en_tip = super::feature_tooltip("CapturePosition1", "CapturePositionFeature", None, false, None, None);
+        let en_tip = super::feature_tooltip("CapturePosition1", &super::type_label(feature.default_name_kind()), None, false, None, None);
         assert!(en_tip.head.contains("Capture Position"), "en head: {:?}", en_tip.head);
         assert!(!en_tip.head.contains("CapturePositionFeature"), "en head: {:?}", en_tip.head);
 
         let _ja = solidcraft_ui_text::scope("ja");
-        let ja_tip = super::feature_tooltip("CapturePosition1", "CapturePositionFeature", None, false, None, None);
+        let ja_tip = super::feature_tooltip("CapturePosition1", &super::type_label(feature.default_name_kind()), None, false, None, None);
         let ja_expected = solidcraft_ui_text::Locale::for_language("ja").text("cmd.component_capture_position");
         assert!(ja_tip.head.contains(ja_expected), "ja head: {:?}, expected: {ja_expected}", ja_tip.head);
+    }
+
+    /// #9076: a tooltip names a feature's type in words, never by the name scripts read, and
+    /// doesn't run two words together.
+    #[test]
+    fn every_feature_type_reads_as_words() {
+        use solidcraft_engine::doc::DefaultFeatureKind as Kind;
+        crate::i18n::install();
+        let _en = solidcraft_ui_text::scope("en");
+        for &kind in Kind::ALL {
+            let label = super::type_label(kind);
+            let joined = label.as_bytes().windows(2).any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase());
+            assert!(!label.is_empty() && !joined && !label.ends_with("Feature") && !label.contains(['.', '{']), "{kind:?}: {label:?}");
+        }
+        assert_eq!(super::type_label(Kind::EdgeFlange), "Edge Flange");
+        assert_eq!(super::type_label(Kind::Sketch), "Sketch");
+        let _de = solidcraft_ui_text::scope("de");
+        assert_eq!(super::type_label(Kind::Hole), solidcraft_ui_text::Locale::for_language("de").text("ui.hole"));
     }
 
     /// A design file whose model cache holds every state keeps no evaluation times, so that its
@@ -2847,7 +3006,7 @@ mod tests {
         s.execute("solid.box", &json!({"length": 20, "width": 40, "height": 10, "name": "Block"})).unwrap();
         let id = s.doc.find_feature("Block").unwrap().id;
         let time = |s: &Session| {
-            let tip = super::feature_tooltip("Block", "BoxFeature", s.model.result(id), false, None, None);
+            let tip = super::feature_tooltip("Block", "Box", s.model.result(id), false, None, None);
             tip.tail.lines().find(|line| line.ends_with(" ms")).map(str::to_owned)
         };
         assert!(time(&s).is_some(), "evaluated here: {:?}", s.model.result(id).map(|r| r.ms));
@@ -3559,6 +3718,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_all_components_button_reads_in_the_users_language() {
+        let mut h = Harness::new();
+        h.app.preferences.language = "de".into();
+        h.app.run("component.create", json!({"name": "Left"})).unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "name": "LeftBox"})).unwrap();
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+        h.frames(4);
+        let drawn: Vec<&str> = h
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(text) => Some(text.galley.job.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(drawn.contains(&"Alle Komponenten") && !drawn.contains(&"All components"), "{drawn:?}");
+    }
+
     /// A design opened or made afresh in the tab shows the edited or picked component's
     /// features again, not the whole design chosen for the one before.
     #[test]
@@ -3945,6 +4123,88 @@ mod tests {
         }
     }
 
+    /// Whether something in the accent's soft fill was drawn over the middle of `handle`.
+    fn lit(h: &Harness, handle: &str) -> bool {
+        let at = crate::scenario::handle_at(handle).unwrap_or_else(|| panic!("no {handle}"));
+        let soft = crate::workspace::tab_accent(&solidcraft_theme::Tokens::get(), &h.app.ui.tab).soft;
+        h.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == soft && r.rect.contains(at)))
+    }
+
+    /// #39569: an edge or a vertex lights the latest of the features that made the faces beside
+    /// it, not the one that made the body, and what is picked in the view puts the accent on the
+    /// folded folder that holds its feature, and on the step itself once the folder is open.
+    #[test]
+    fn an_edge_picked_in_the_view_marks_the_step_that_made_it_and_its_folder() {
+        use crate::viewport::Hit;
+        use cad_values::Vec3;
+        use solidcraft_engine::Sel;
+        for left in [false, true] {
+            let mut h = Harness::new();
+            h.app.home.open = false;
+            h.app.ui.show_timeline = true;
+            h.app.run("view.history_layout", json!({"dock": if left { "left" } else { "bottom" }})).unwrap();
+            let mut feature = |command: &str, params: serde_json::Value| h.app.run(command, params).unwrap()["feature"].as_u64().unwrap();
+            let block = feature("solid.box", json!({"length": 20, "width": 20, "height": 10, "name": "Block", "body_name": "Plate"}));
+            let hole = feature("solid.cylinder", json!({"base": [10, 10, -1], "radius": 3, "height": 12, "operation": "cut", "name": "Hole"}));
+            let round = feature("solid.fillet", json!({"edges": [[0, 0, 5]], "radius": 2, "name": "Round"}));
+            h.app.run("timeline.group", json!({"name": "Holes", "features": ["Hole"]})).unwrap();
+            h.app.run("select.clear", json!({})).unwrap();
+            h.frames(4);
+
+            let world = crate::open_meshing::session_world(&h.app.session);
+            let plate = world.bodies.first().unwrap();
+            let body = plate.name.clone();
+            let names = solidcraft_engine::doc::naming::face_names(plate);
+            let topology = plate.body.topology();
+            let made = |e: usize| {
+                let mut by: Vec<u64> =
+                    topology.edge_faces(e).iter().filter_map(|f| solidcraft_engine::doc::persistent_name::made_by(&names[*f])).collect();
+                by.sort_unstable();
+                by.dedup();
+                by
+            };
+            let edge = |by: &[u64]| (0..topology.edge_count()).find(|e| made(*e) == by).unwrap();
+            for (index, want) in [(edge(&[block]), block), (edge(&[block, hole]), hole), (edge(&[block, round]), round)] {
+                h.app.viewport.hover = Some(Hit::Edge { body: body.clone(), index, mid: Vec3::ZERO, point: Vec3::ZERO });
+                assert_eq!(super::hovered_feature(&h.app), Some(want), "left={left}: a hovered edge");
+                h.app.viewport.hover = None;
+                h.app.session.selection = vec![Sel::Edge { body: body.clone(), index, point: Vec3::ZERO }];
+                assert_eq!(super::picked_feature(&h.app), Some(want), "left={left}: a picked edge");
+            }
+            for (point, want) in [(Vec3::new(20.0, 20.0, 10.0), block), (Vec3::new(2.0, 0.0, 10.0), round)] {
+                h.app.viewport.hover = Some(Hit::Vertex { body: body.clone(), point });
+                assert_eq!(super::hovered_feature(&h.app), Some(want), "left={left}: a hovered vertex at {point:?}");
+                h.app.viewport.hover = None;
+                h.app.session.selection = vec![Sel::Vertex { body: body.clone(), point }];
+                assert_eq!(super::picked_feature(&h.app), Some(want), "left={left}: a picked vertex at {point:?}");
+            }
+            h.app.session.selection = vec![Sel::Vertex { body: String::new(), point: Vec3::ZERO }];
+            assert_eq!(super::picked_feature(&h.app), None, "left={left}: the origin lights nothing");
+
+            // The hole's edge with its folder folded, then open.
+            let folder = if left { "timeline-folder:Holes" } else { "timeline-folder-chip:Holes" };
+            let id = h.app.session.doc.timeline_groups.first().unwrap().id;
+            crate::timeline_folders::set_open(&mut h.app, id, false);
+            h.app.session.selection.clear();
+            h.frames(4);
+            assert!(!lit(&h, folder), "left={left}: nothing is picked");
+            h.app.viewport.hover_feature = Some(hole);
+            h.frames(1);
+            assert!(!lit(&h, folder), "left={left}: hovering stays subtle");
+            h.app.viewport.hover_feature = None;
+            h.app.session.selection = vec![Sel::Edge { body: body.clone(), index: edge(&[block, hole]), point: Vec3::ZERO }];
+            h.frames(2);
+            assert!(lit(&h, folder), "left={left}: the folded folder takes the accent");
+            assert!(!lit(&h, "timeline:Round"), "left={left}: another step does not");
+            crate::timeline_folders::set_open(&mut h.app, id, true);
+            h.frames(2);
+            // The bar draws every open folder in the accent.
+            assert_eq!(lit(&h, folder), !left, "left={left}: an open folder leaves the mark to the step");
+            assert!(lit(&h, "timeline:Hole"), "left={left}: the step takes the accent");
+            assert!(matches!(h.app.session.selection.as_slice(), [Sel::Edge { .. }]), "left={left}: the selection stays the edge");
+        }
+    }
+
     /// Passing the pointer over a face, or picking it, must not work out the face names of a body
     /// nobody named yet: on a large design just opened that walks its history on the window
     /// thread, at every frame the timeline follows the pick. The body's own feature lights
@@ -4188,6 +4448,51 @@ mod tests {
     }
 
     #[test]
+    fn closing_pick_history_preserves_the_live_selection_and_undo() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("sketch.create", json!({"plane":"XY","name":"Outline"})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[0,0],[100,0],[100,40],[60,40],[60,70],[0,70]],"closed":true})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("solid.extrude", json!({"sketch":"Outline","distance":15,"operation":"new_body","name":"Plate","body_name":"Bracket"})).unwrap();
+        h.app.run("solid.fillet", json!({"edges":[[100,40,7],[60,40,7],[60,70,7],[0,70,7]],"radius":"5 mm","name":"Corner rounds"})).unwrap();
+        h.app.run("edit.checkpoint", json!({})).unwrap();
+        h.app.run("sketch.edit", json!({"sketch":"Outline"})).unwrap();
+        h.app.run("sketch.delete", json!({"entities":["l2","l3","l4","l5"]})).unwrap();
+        h.app.run("sketch.line", json!({"points":["l1.end",[100,70],"l6.start"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("timeline.rename", json!({"feature":"Plate","name":"Edited plate"})).unwrap();
+        h.frames(3);
+        let id = h.app.session.doc.find_feature("Corner rounds").unwrap().id;
+        h.app.session.selection = vec![solidcraft_engine::Sel::Feature { id }];
+        let item = super::feature_items(&h.app, id).into_iter().find(|i| i.id == "ui.pickHistory").unwrap();
+        let state = |h: &Harness| {
+            let s = &h.app.session;
+            (s.revision, s.selection.clone(), s.undo.len(), s.redo.len(), s.checkpoints().collect::<Vec<_>>())
+        };
+        let before = state(&h);
+        crate::context_menu::run_item(&mut h.app, &item, egui::Pos2::ZERO);
+        h.frames(2);
+        assert!(h.app.pick_history.is_some());
+        crate::test_support::click(&mut h, "dialog:pick_preview");
+        assert!(crate::scenario::handle_at("dialog:pick_history").is_some());
+        assert_eq!(state(&h), before);
+        // A dropdown owns the first Escape. The second closes only the comparison.
+        crate::test_support::click(&mut h, "dialog:Edge");
+        assert!(egui::Popup::is_any_open(&h.ctx));
+        h.step(&json!({"key":"Escape"})).unwrap();
+        h.frames(2);
+        assert!(!egui::Popup::is_any_open(&h.ctx));
+        assert!(h.app.pick_history.is_some());
+        assert!(crate::scenario::rect_of("dialog:pick_history").is_some());
+        assert_eq!(state(&h), before);
+        h.step(&json!({"key":"Escape"})).unwrap();
+        h.frames(2);
+        assert!(h.app.pick_history.is_none());
+        assert_eq!(state(&h), before);
+    }
+
+    #[test]
     fn the_feature_menu_copies_a_warning_message() {
         for left in [false, true] {
             let mut h = two_boxes(left);
@@ -4250,6 +4555,48 @@ mod tests {
         h.step(&json!({"click": {"handle": "timeline:B"}})).unwrap();
         h.step(&json!({"click": {"handle": "timeline:F"}, "shift": true})).unwrap();
         assert_eq!(super::selected_feature_ids(&h.app), ids(&h, &["B", "C", "D", "E", "F"]));
+    }
+
+    /// The side History's range over a folded folder takes what the folder holds, as the bottom
+    /// History's does. A folded folder that ends a range has its features after it.
+    #[test]
+    fn side_history_shift_click_takes_a_folded_folders_features() {
+        let mut h = Harness::new();
+        h.app.run("view.history_layout", json!({"dock":"left"})).unwrap();
+        for (i, name) in ["A", "B", "C", "D", "E"].into_iter().enumerate() {
+            let corner = [i as f64 * 15.0, 0.0, 0.0];
+            // D belongs to a component of its own, to leave out of the History further down.
+            if name == "D" {
+                h.app.run("component.create", json!({"name": "Part"})).unwrap();
+            }
+            h.app
+                .run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": corner, "operation": "new_body", "name": name}))
+                .unwrap();
+            h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        }
+        let pair = h.app.run("timeline.group", json!({"name": "Pair", "features": ["C", "D"]})).unwrap();
+        let pair = solidcraft_engine::doc::ids::ObjectId::from_json(&pair["group"]).unwrap();
+        crate::timeline_folders::set_open(&mut h.app, pair, false);
+        h.app.run("select.clear", json!({})).unwrap();
+        h.frames(4);
+        let ids =
+            |h: &Harness, names: &[&str]| -> Vec<u64> { names.iter().map(|n| h.app.session.doc.find_feature(n).map(|f| f.id).unwrap()).collect() };
+        h.step(&json!({"click": {"handle": "timeline:B"}})).unwrap();
+        h.step(&json!({"click": {"handle": "timeline:E"}, "shift": true})).unwrap();
+        assert_eq!(super::selected_feature_ids(&h.app), ids(&h, &["B", "C", "D", "E"]), "across the folder");
+        h.step(&json!({"click": {"handle": "timeline:B"}})).unwrap();
+        h.step(&json!({"click": {"handle": "timeline-folder:Pair"}, "shift": true})).unwrap();
+        assert_eq!(super::selected_feature_ids(&h.app), ids(&h, &["B"]), "down to the folder");
+        h.step(&json!({"click": {"handle": "timeline:E"}})).unwrap();
+        h.step(&json!({"click": {"handle": "timeline-folder:Pair"}, "shift": true})).unwrap();
+        assert_eq!(super::selected_feature_ids(&h.app), ids(&h, &["C", "D", "E"]), "up to the folder");
+        assert!(crate::scenario::handle_at("timeline:C").is_none(), "the folder stays folded");
+        // What the History leaves out stays out of the range.
+        h.app.run("component.hide_history", json!({"component": "Part"})).unwrap();
+        h.frames(4);
+        h.step(&json!({"click": {"handle": "timeline:B"}})).unwrap();
+        h.step(&json!({"click": {"handle": "timeline:E"}, "shift": true})).unwrap();
+        assert_eq!(super::selected_feature_ids(&h.app), ids(&h, &["B", "C", "E"]), "without the hidden component");
     }
 
     /// Copy on a feature outside the selection copies that feature alone: the right-click
@@ -4701,7 +5048,7 @@ mod tests {
             assert_eq!(row(&h, label), Some((false, Some(SELECT_ONE.to_string()))), "{label}");
         }
         assert_eq!(row(&h, "Suppress Feature"), None);
-        for label in ["Suppress 2 Selected Features", "Copy", "Add to New Folder", "Delete 2 Selected Features"] {
+        for label in ["Suppress 2 Selected Features", "Copy", "New Folder", "Delete 2 Selected Features"] {
             assert_eq!(row(&h, label).map(|(enabled, _)| enabled), Some(true), "{label}");
         }
         h.step(&json!({"widget": "Roll Back Here"})).unwrap();
@@ -4770,6 +5117,112 @@ mod tests {
             h.app.run("edit.undo", json!({})).unwrap();
             assert_eq!(names(&h), ["First", "Second", "Third"], "left: {left}");
         }
+    }
+
+    /// Several features are checked in one go before they are deleted. With Design's "Check deletes
+    /// only up to the history marker", the features after the marker are left out: the confirmation
+    /// names them, its box stops that note, and what the delete is known to break is still asked
+    /// about (#6958).
+    #[test]
+    fn a_delete_in_a_rolled_back_history_can_leave_the_later_features_unchecked() {
+        let mut h = three_boxes(true);
+        h.app
+            .run(
+                "solid.box",
+                json!({"length": 30, "width": 30, "height": 5, "corner": [200, 0, 0], "operation": "new", "name": "Plate", "body_name": "Plate"}),
+            )
+            .unwrap();
+        for (name, x) in [("Early", 200), ("Late", 230)] {
+            h.app.run("solid.fillet", json!({"edges": [[x, 0, 2.5]], "radius": 2, "body": "Plate", "name": name})).unwrap();
+        }
+        let id = |h: &Harness, name: &str| h.app.session.doc.find_feature(name).unwrap().id;
+        let (first, second, plate) = (id(&h, "First"), id(&h, "Second"), id(&h, "Plate"));
+        assert_eq!(super::delete_checks(&h.app, &[first, second]).len(), 1, "one check for both");
+        h.app.run("timeline.roll_to", json!({"position": 5})).unwrap();
+        h.settle();
+        let asked = |h: &Harness| match h.app.dialog.as_ref().map(|dialog| &dialog.kind) {
+            Some(crate::dialogs::Kind::ConfirmDelete { fail, unchecked, .. }) => Some((fail.clone(), unchecked.clone())),
+            _ => None,
+        };
+        let list = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+        // As before: the whole history is checked.
+        assert!(!h.app.preferences.delete_check_to_marker);
+        super::delete_features(&mut h.app, vec![plate]);
+        h.settle();
+        assert_eq!(asked(&h), Some((list(&["Early", "Late"]), Vec::new())));
+        h.app.dialog = None;
+        h.app.preferences.delete_check_to_marker = true;
+        super::delete_features(&mut h.app, vec![plate]);
+        h.settle();
+        assert_eq!(asked(&h), Some((list(&["Early"]), list(&["Late"]))));
+        h.app.dialog = None;
+        // Nothing is known to go or fail with these: only the note asks.
+        super::delete_features(&mut h.app, vec![first, second]);
+        h.settle();
+        assert_eq!(asked(&h), Some((Vec::new(), list(&["Late"]))));
+        h.frames(3);
+        let again = crate::scenario::handle_at("sketch_palette:toggle:delete_unchecked_again").expect("the box under the note");
+        h.call("ui.click", json!({"x": again.x, "y": again.y}));
+        assert!(!h.app.preferences.delete_names_unchecked);
+        assert!(h.app.session.doc.feature(first).is_some(), "ticking the box deletes nothing");
+        h.app.dialog = None;
+        super::delete_features(&mut h.app, vec![plate]);
+        h.settle();
+        assert_eq!(asked(&h), Some((list(&["Early"]), Vec::new())), "a known failure is still asked about");
+        h.app.dialog = None;
+        super::delete_features(&mut h.app, vec![first, second]);
+        h.settle();
+        assert_eq!(asked(&h), None, "deleted without a question");
+        assert!(h.app.session.doc.feature(first).is_none() && h.app.session.doc.feature(second).is_none());
+    }
+
+    /// The Delete key's confirmation for a selection has the same note, and its box stops it there
+    /// too: a later question about a known failure comes without the note (#6958).
+    #[test]
+    fn the_note_stopped_in_a_selections_delete_stays_away() {
+        const AGAIN: &str = "sketch_palette:toggle:delete_unchecked_again";
+        let mut h = three_boxes(true);
+        h.app
+            .run(
+                "solid.box",
+                json!({"length": 30, "width": 30, "height": 5, "corner": [200, 0, 0], "operation": "new", "name": "Plate", "body_name": "Plate"}),
+            )
+            .unwrap();
+        for (name, x) in [("Early", 200), ("Late", 230)] {
+            h.app.run("solid.fillet", json!({"edges": [[x, 0, 2.5]], "radius": 2, "body": "Plate", "name": name})).unwrap();
+        }
+        let id = |h: &Harness, name: &str| h.app.session.doc.find_feature(name).unwrap().id;
+        let (first, plate) = (id(&h, "First"), id(&h, "Plate"));
+        h.app.run("timeline.roll_to", json!({"position": 5})).unwrap();
+        h.settle();
+        h.app.preferences.delete_check_to_marker = true;
+        let delete = |h: &mut Harness, feature: u64| {
+            h.app.run("select.set", json!({"items": [{"type": "feature", "id": feature}]})).unwrap();
+            crate::delete::delete_selection(&mut h.app);
+            h.settle();
+            h.frames(3);
+        };
+        delete(&mut h, plate);
+        let asked = h.app.menu.confirm.as_ref().expect("asks about the known failure");
+        assert_eq!(asked.unchecked, ["Late"]);
+        crate::test_support::click(&mut h, AGAIN);
+        assert!(!h.app.preferences.delete_names_unchecked);
+        assert!(crate::scenario::handle_at(AGAIN).is_some(), "the note stays while this question is open");
+        crate::delete::confirm(&mut h.app, false);
+        h.frames(3);
+        assert!(h.app.session.doc.feature(plate).is_some(), "cancelled");
+
+        delete(&mut h, plate);
+        let asked = h.app.menu.confirm.as_ref().expect("a known failure is still asked about");
+        assert_eq!(crate::delete::names(&asked.report, "would_fail"), ["Early"]);
+        assert!(asked.unchecked.is_empty());
+        assert!(crate::scenario::handle_at(AGAIN).is_none(), "the note stays away");
+        crate::delete::confirm(&mut h.app, false);
+        h.frames(3);
+
+        delete(&mut h, first);
+        assert!(h.app.menu.confirm.is_none(), "only the note would have asked");
+        assert!(h.app.session.doc.feature(first).is_none());
     }
 
     /// With the timeline showing one component's features, the entry counts and deletes that
@@ -5083,7 +5536,7 @@ mod tests {
             .map(|(_, n)| n.is_disabled())
     }
 
-    /// Group Features in a feature's menu folds the selected features, or the one right-clicked
+    /// New Folder in a feature's menu folds the selected features, or the one right-clicked
     /// when it isn't selected, into one folded chip whose name is typed next, in one undo step.
     /// Features apart in the history can't be grouped: the item is shown off.
     #[test]
@@ -5093,7 +5546,7 @@ mod tests {
         h.step(&json!({"click": {"handle": "timeline:A"}})).unwrap();
         h.step(&json!({"click": {"handle": "timeline:C"}, "ctrl": true})).unwrap();
         h.step(&json!({"click": {"handle": "timeline:C"}, "button": "right"})).unwrap();
-        assert_eq!(disabled(&h, "Group Features"), Some(true), "A and C are apart");
+        assert_eq!(disabled(&h, "New Folder"), Some(true), "A and C are apart");
         // The control channel's report of the menu says why too.
         let group_item = |h: &mut Harness| {
             let menu = h.call("ui.menu", json!({}))["result"].clone();
@@ -5102,16 +5555,16 @@ mod tests {
         let item = group_item(&mut h);
         assert_eq!(item["enabled"], false, "{item}");
         assert!(item["tip"].as_str().is_some_and(|t| !t.is_empty()), "{item}");
-        h.step(&json!({"widget": "Group Features"})).unwrap();
+        h.step(&json!({"widget": "New Folder"})).unwrap();
         assert!(h.app.session.doc.timeline_groups.is_empty());
         h.step(&json!({"key": "Escape"})).unwrap();
 
         // One feature: the one right-clicked, not the selection.
         h.step(&json!({"click": {"handle": "timeline:E"}, "button": "right"})).unwrap();
-        assert_eq!(disabled(&h, "Group Features"), Some(false));
+        assert_eq!(disabled(&h, "New Folder"), Some(false));
         assert!(group_item(&mut h)["tip"].is_null(), "on, it gives no reason");
         let undo = h.app.session.undo.len();
-        h.step(&json!({"widget": "Group Features"})).unwrap();
+        h.step(&json!({"widget": "New Folder"})).unwrap();
         assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
         assert!(
             matches!(h.app.menu.rename.as_ref().map(|r| &r.what), Some(crate::context_menu::RenameWhat::TimelineGroup(_))),
@@ -5126,7 +5579,7 @@ mod tests {
         h.step(&json!({"click": {"handle": "timeline:C"}})).unwrap();
         h.step(&json!({"click": {"handle": "timeline:D"}, "ctrl": true})).unwrap();
         h.step(&json!({"click": {"handle": "timeline:D"}, "button": "right"})).unwrap();
-        h.step(&json!({"widget": "Group Features"})).unwrap();
+        h.step(&json!({"widget": "New Folder"})).unwrap();
         h.step(&json!({"text": "Pair"})).unwrap();
         h.step(&json!({"key": "Enter"})).unwrap();
         assert!(folder_names(&h, &[("Solo", &["E"]), ("Pair", &["C", "D"])]), "{:?}", folders(&h));

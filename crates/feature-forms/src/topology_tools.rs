@@ -5,6 +5,18 @@ use cad_values::Vec3;
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// What a weld within a distance joins: `points` points into `into` points.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WeldCount {
+    pub points: usize,
+    pub into: usize,
+}
+impl WeldCount {
+    fn of(groups: &[Vec<usize>]) -> Self {
+        Self { points: groups.iter().map(Vec::len).sum(), into: groups.len() }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FillMode {
     Automatic,
@@ -328,6 +340,148 @@ impl Cage {
         out.edit_budget()?;
         out.finish_edit()
     }
+    /// Weld within a distance: every two points on open rims at most `distance` mm apart join, as
+    /// [`Cage::weld_with_map`] joins picked points, and points that chain through such pairs join
+    /// as one. `among` limits it to those points; empty takes every rim point. A point inside the
+    /// surface never joins (it would leave a point with faces all round it and more besides), nor
+    /// do two points of one face. With the map of where each kept point went.
+    pub fn weld_within_with_map(&self, among: &[usize], distance: f64) -> Result<(Self, BTreeMap<usize, usize>, WeldCount)> {
+        if let Some(&missing) = among.iter().find(|&&id| id >= self.points.len()) {
+            return Err(bad(&format!("there is no point {missing} to weld")));
+        }
+        let picked: BTreeSet<_> = among.iter().copied().collect();
+        let groups = self.groups_within(distance, |id| picked.is_empty() || picked.contains(&id), |_, _| true, &super::edit::named)?;
+        if groups.is_empty() {
+            let which = if picked.is_empty() { "two points" } else { "two of the picked points" };
+            return Err(bad(&format!("no {which} on open rims, other than points of one face, lie within {distance} mm of each other")));
+        }
+        let (cage, map) = self.weld_groups_within(&groups, distance)?;
+        Ok((cage, map, WeldCount::of(&groups)))
+    }
+    /// Weld of another Form within a distance: every rim point of `other` at most `distance` mm
+    /// from a rim point of this cage joins it, as in [`Cage::weld_within_with_map`]. Both cages
+    /// must already use the same coordinate frame. This cage's points come first; where two of
+    /// them join, the later ones get lower numbers, as the map tells.
+    pub fn weld_rims_within(&self, other: &Self, distance: f64) -> Result<(Self, BTreeMap<usize, usize>, WeldCount)> {
+        let own = self.points.len();
+        let union = self.disjoint_union(other)?;
+        // Two points of one face are always points of one Form.
+        let name = |ids: &[usize]| {
+            if ids.iter().all(|&id| id < own) {
+                return super::edit::named(ids);
+            }
+            format!("{} of the other Form", super::edit::named(&ids.iter().map(|id| id.saturating_sub(own)).collect::<Vec<_>>()))
+        };
+        let groups = union.groups_within(distance, |_| true, |a, b| (a < own) != (b < own), &name)?;
+        if groups.is_empty() {
+            return Err(bad(&format!("no rim point of the other Form lies within {distance} mm of a rim point of this Form")));
+        }
+        let (cage, map) = union.weld_groups_within(&groups, distance)?;
+        Ok((cage, map, WeldCount::of(&groups)))
+    }
+    /// The groups of rim points for a weld within `distance`: the points `allowed` takes, joined
+    /// by every pair at most `distance` apart that `pairs` takes and that are not points of one
+    /// face, and by chains of such pairs. Each group is sorted, the groups by their lowest point.
+    /// Refused where a chain joins two points of one face; `name` names points for that.
+    fn groups_within(
+        &self,
+        distance: f64,
+        allowed: impl Fn(usize) -> bool,
+        pairs: impl Fn(usize, usize) -> bool,
+        name: &dyn Fn(&[usize]) -> String,
+    ) -> Result<Vec<Vec<usize>>> {
+        if !distance.is_finite() || distance <= 0.0 || distance > 10_000.0 {
+            return Err(bad("the weld distance must be greater than 0 and at most 10000 mm"));
+        }
+        let rim: Vec<usize> = self.boundary_loops()?.into_iter().flatten().filter(|&id| allowed(id)).collect::<BTreeSet<_>>().into_iter().collect();
+        let mut faces_of = BTreeMap::<usize, BTreeSet<usize>>::new();
+        for (fi, face) in self.faces.iter().enumerate() {
+            for &v in face {
+                faces_of.entry(v).or_default().insert(fi);
+            }
+        }
+        let on_one_face = |a: usize, b: usize| faces_of.get(&a).zip(faces_of.get(&b)).is_some_and(|(fa, fb)| !fa.is_disjoint(fb));
+        let points = rim.iter().map(|&id| self.point(id).map(<[f64; 3]>::from)).collect::<Result<Vec<_>>>()?;
+        // A gap typed exactly, 0.3 between rims at 0.1 and 0.4, comes out a rounding step wider
+        // in binary; this slack covers the rounding of coordinates up to 100000 mm.
+        let reach = distance + 1e-9;
+        // Work limits, so that a distance far too large answers quickly. Points in one cube whose
+        // diagonal is the distance lie within it of each other; where two of them may pair, all of
+        // them join into one, and more than 64 joined points leave no valid weld: they share a
+        // face or give one point more than 64 edges. The same holds for any group. And at most a
+        // million pairs that may join are looked at.
+        const MAX_CLOSE_PAIRS: usize = 1_000_000;
+        const MAX_GROUP: usize = 64;
+        let crowded = || bad(&format!("too many points lie within {distance} mm of one another; set a smaller distance"));
+        let mut crowd = BTreeMap::<[i64; 3], (usize, usize, bool)>::new();
+        for (&id, &p) in rim.iter().zip(&points) {
+            let (count, first, mixed) = crowd.entry(cad_geom::close_points::cell(p, reach / 3f64.sqrt())).or_insert((0, id, false));
+            *count += 1;
+            *mixed |= pairs(*first, id);
+            if *count > MAX_GROUP && *mixed {
+                return Err(crowded());
+            }
+        }
+        let mut close = 0_usize;
+        let first = cad_geom::close_points::groups_within(&points, reach, |i, j| {
+            let Some((&a, &b)) = rim.get(i).zip(rim.get(j)).filter(|&(&a, &b)| pairs(a, b)) else { return false };
+            close += 1;
+            close <= MAX_CLOSE_PAIRS && !on_one_face(a, b)
+        });
+        if close > MAX_CLOSE_PAIRS {
+            return Err(crowded());
+        }
+        let mut chains = BTreeMap::<usize, Vec<usize>>::new();
+        for (&id, &root) in rim.iter().zip(&first) {
+            chains.entry(root).or_default().push(id);
+        }
+        let groups: Vec<_> = chains.into_values().filter(|group| group.len() > 1).collect();
+        if groups.iter().any(|group| group.len() > MAX_GROUP) {
+            return Err(crowded());
+        }
+        for group in &groups {
+            for (n, &a) in group.iter().enumerate() {
+                if let Some(&b) = group.iter().skip(n + 1).find(|&&b| on_one_face(a, b)) {
+                    return Err(bad(&format!(
+                        "welding within {distance} mm would join {}, which lie on one face; set a smaller distance",
+                        name(&[a, b])
+                    )));
+                }
+            }
+        }
+        Ok(groups)
+    }
+    /// The weld of the groups [`Cage::groups_within`] found, refused in words where it would not
+    /// leave a valid cage or would put two points of one face at the same place.
+    fn weld_groups_within(&self, groups: &[Vec<usize>], distance: f64) -> Result<(Self, BTreeMap<usize, usize>)> {
+        let weld = || {
+            self.validate()?;
+            let centred = |group: &Vec<usize>| {
+                let set = self.weld_selection(group)?;
+                let centre = self.weld_centre(&set)?;
+                Ok((set, centre))
+            };
+            self.weld_groups_with_map(&groups.iter().map(centred).collect::<Result<Vec<_>>>()?)
+        };
+        let (cage, map) = weld().map_err(|error| {
+            bad(&format!(
+                "welding the points within {distance} mm would not leave a valid cage ({}); the faces on both sides of a seam must run the same \
+                 way round and meet along whole edges",
+                error.0
+            ))
+        })?;
+        // A welded point where another point of one of its faces already lies would leave an edge
+        // of no length, or a face folded onto itself, that the check of the net cannot see. The
+        // joined point is a mean, so it can land a rounding step beside that point.
+        /// Two points this close, in mm, lie at the same place.
+        const SAME_PLACE: f64 = 1e-6;
+        let welded: BTreeSet<usize> = groups.iter().filter_map(|group| map.get(group.first()?).copied()).collect();
+        let meet = |a: usize, b: usize| cage.points.get(a).zip(cage.points.get(b)).is_some_and(|(p, q)| p.dist(*q) <= SAME_PLACE);
+        if cage.faces.iter().any(|face| face.iter().any(|&v| welded.contains(&v) && face.iter().any(|&w| w != v && meet(v, w)))) {
+            return Err(bad(&format!("welding within {distance} mm would put two points of one face at the same place; set a smaller distance")));
+        }
+        Ok((cage, map))
+    }
     pub fn disjoint_union(&self, other: &Self) -> Result<Self> {
         self.validate()?;
         other.validate()?;
@@ -461,14 +615,23 @@ impl Cage {
         if self.points.len() + directions.len() > super::MAX_POINTS || self.faces.len() + crossed.len() > super::MAX_FACES {
             return Err(bad("edge-ring insertion exceeds the editing budget"));
         }
+        self.cut_edges(&directions.into_iter().map(|(edge, direction)| (edge, (direction, fraction))).collect())
+    }
+
+    /// Cuts each edge at a share of the way from its first point to its second, and joins the cuts across
+    /// the faces: straight to the opposite edge, or around a corner to the edge beside it. A corner leaves
+    /// three faces with a new point inside. Also returns the new edges along the cut.
+    pub(super) fn cut_edges(&self, cuts: &BTreeMap<(usize, usize), ([usize; 2], f64)>) -> Result<(Self, Vec<[usize; 2]>)> {
         let mut out = self.clone();
         let mut inserted = BTreeMap::new();
         let corners: BTreeMap<_, _> = self.vertex_creases.iter().map(|c| (c.vertex, c.sharpness)).collect();
-        for (&edge, &[a, b]) in &directions {
+        for (&edge, &([a, b], fraction)) in cuts {
             let id = out.points.len();
             inserted.insert(edge, id);
             out.points.push(self.point(a)?.lerp(self.point(b)?, fraction));
             let sharpness = corners.get(&a).copied().unwrap_or(0.0) * (1.0 - fraction) + corners.get(&b).copied().unwrap_or(0.0) * fraction;
+            // Between two points of the highest sharpness the sum can round to just above it.
+            let sharpness = sharpness.min(10.0);
             if sharpness > 0.0 {
                 out.vertex_creases.push(super::VertexCrease { vertex: id, sharpness });
             }
@@ -476,20 +639,36 @@ impl Cage {
         out.faces.clear();
         let mut seams = Vec::new();
         for face in &self.faces {
-            let cuts: Vec<_> = (0..4).filter(|&k| inserted.contains_key(&key(face[k], face[(k + 1) % 4]))).collect();
-            if cuts.is_empty() {
-                out.faces.push(face.clone());
-                continue;
+            let sides = face.iter().zip(face.iter().cycle().skip(1));
+            let crossed: Vec<_> = sides.enumerate().filter_map(|(k, (&a, &b))| Some((k, *inserted.get(&key(a, b))?))).collect();
+            match crossed[..] {
+                [] => out.faces.push(face.clone()),
+                _ if face.len() != 4 => return Err(bad("the cut crosses a face that does not have four sides")),
+                [_] => {
+                    return Err(bad("a cut that turns a corner has to close into a loop or run from one open border to another, and each edge \
+                         must lie on one face with the edge before it: a face beside its end would get five sides"));
+                }
+                [(k, p), (l, q)] if l == k + 2 => {
+                    out.faces.push(vec![face[k], p, q, face[(k + 3) % 4]]);
+                    out.faces.push(vec![p, face[(k + 1) % 4], face[(k + 2) % 4], q]);
+                    seams.push([p.min(q), p.max(q)]);
+                }
+                [(k, p), (l, q)] => {
+                    // Around corner b, from p on the side before it to q on the side after it.
+                    let (at, p, q) = if l == k + 1 { (l, p, q) } else { (k, q, p) };
+                    let [b, c, d, a] = [0, 1, 2, 3].map(|i| face[(at + i) % 4]);
+                    let share = |to: usize| match cuts.get(&key(b, to)) {
+                        Some(&([from, _], fraction)) => Ok(if from == b { fraction } else { 1.0 - fraction }),
+                        None => Err(bad("missing cut beside a corner")),
+                    };
+                    let far = self.point(a)?.lerp(self.point(d)?, share(c)?);
+                    let middle = out.points.len();
+                    out.points.push(out.point(q)?.lerp(far, share(a)?));
+                    out.faces.extend([vec![b, q, middle, p], vec![q, c, d, middle], vec![p, middle, d, a]]);
+                    seams.extend([[p, middle], [q, middle]]);
+                }
+                _ => return Err(bad("the cut crosses one face more than once; with symmetry on, its mirror image counts too")),
             }
-            let k = *cuts.first().ok_or_else(|| bad("missing ring crossing"))?;
-            if cuts.len() != 2 || !cuts.contains(&((k + 2) % 4)) {
-                return Err(bad("the ring crosses one face more than once"));
-            }
-            let p = *inserted.get(&key(face[k], face[(k + 1) % 4])).ok_or_else(|| bad("missing inserted endpoint"))?;
-            let q = *inserted.get(&key(face[(k + 2) % 4], face[(k + 3) % 4])).ok_or_else(|| bad("missing opposite endpoint"))?;
-            out.faces.push(vec![face[k], p, q, face[(k + 3) % 4]]);
-            out.faces.push(vec![p, face[(k + 1) % 4], face[(k + 2) % 4], q]);
-            seams.push([p.min(q), p.max(q)]);
         }
         out.edge_creases.clear();
         for crease in &self.edge_creases {
@@ -540,14 +719,20 @@ impl Cage {
         seams.extend(mirrored);
         seams.sort_unstable();
         seams.dedup();
-        // A point's sharpness must equal its image's exactly, not up to the rounding of the two cuts.
-        let sharpness: BTreeMap<_, _> = out.vertex_creases.iter().map(|c| (c.vertex, c.sharpness)).collect();
-        for crease in &mut out.vertex_creases {
-            if let Some(&given) = sharpness.get(&image(crease.vertex)?.min(crease.vertex)) {
+        out.match_partner_creases(&partners)?;
+        Ok((out, seams))
+    }
+    /// Gives the points of each mirror pair one sharpness: it must be equal exactly, not up to the
+    /// rounding of the two cuts.
+    pub(super) fn match_partner_creases(&mut self, partners: &[usize]) -> Result<()> {
+        let sharpness: BTreeMap<_, _> = self.vertex_creases.iter().map(|c| (c.vertex, c.sharpness)).collect();
+        for crease in &mut self.vertex_creases {
+            let partner = *partners.get(crease.vertex).ok_or_else(|| bad("invalid mirror partner"))?;
+            if let Some(&given) = sharpness.get(&partner.min(crease.vertex)) {
                 crease.sharpness = given;
             }
         }
-        Ok((out, seams))
+        Ok(())
     }
 
     /// Join two openings with rows of quads. `vertices` names a point on each. The openings may have
