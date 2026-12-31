@@ -94,16 +94,23 @@ fn pick_seams(body: &Body, picks: &[EdgePick]) -> Result<Vec<usize>> {
     if picks.is_empty() {
         return Ok((0..edges).filter(|&i| two_sided(i)).collect());
     }
-    let reach = body.size() * 0.05 + 1e-6;
-    // At a cylinder's rim the wall's own seam ends on the edge picked: a face that meets itself and a
-    // pole are left out.
-    let curves: Vec<(usize, b::Edge)> =
-        (0..edges).filter(|&i| crate::curvature_comb::visible_edge(body, i).is_some()).filter_map(|i| Some((i, body.edge_alone(i)?))).collect();
+    // Read for the first point pick alone: an index needs no curve, and a held body may have none to
+    // give. At a cylinder's rim the wall's own seam ends on the edge picked: a face that meets itself
+    // and a pole are left out.
+    let near = std::cell::OnceCell::new();
+    let read_near = || {
+        let visible = (0..edges).filter(|&i| crate::curvature_comb::visible_edge(body, i).is_some());
+        let curves: Vec<(usize, b::Edge)> = visible.filter_map(|i| Some((i, body.edge_alone(i)?))).collect();
+        (curves, body.size() * 0.05 + 1e-6)
+    };
     let mut out: Vec<usize> = Vec::new();
     for pick in picks {
         let index = match *pick {
             EdgePick::Index(index) => index,
-            EdgePick::Point(p) => nearest_among(curves.iter().map(|(i, e)| (*i, e)), p, reach)?,
+            EdgePick::Point(p) => {
+                let (curves, reach) = near.get_or_init(read_near);
+                nearest_among(curves.iter().map(|(i, e)| (*i, e)), p, *reach)?
+            }
         };
         if !two_sided(index) {
             return Err(KernelError::Invalid(format!("edge {index} of this body is not a seam between two faces")));
@@ -831,6 +838,33 @@ mod tests {
         let stopped = stop.within(measured);
         assert!(matches!(stopped, Err(KernelError::Stopped(_))), "{stopped:?}");
         assert_eq!(seams(measured()).len(), 1);
+    }
+
+    /// An edge named by its index needs no curve: a body whose kernel gives its topology and has
+    /// neither a curve nor a record to give is picked from all the same, and only a point asks for
+    /// what is missing.
+    #[test]
+    fn an_edge_picked_by_its_index_reads_no_curve() {
+        use solidcraft_kernel_api::{BackendError, BackendId, Exported, HeldTopology};
+        #[derive(Debug)]
+        struct TopologyAlone(b::Brep);
+        impl solidcraft_kernel_api::HeldBody for TopologyAlone {
+            fn backend(&self) -> BackendId {
+                BackendId("topology alone")
+            }
+            fn export(&self) -> std::result::Result<Exported, BackendError> {
+                Err(BackendError::Exchange("no record".into()))
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn topology(&self) -> Option<std::result::Result<HeldTopology, BackendError>> {
+                Some(Ok(solidcraft_kernel_api::topology::of_record(&self.0)))
+            }
+        }
+        let held = || Body::held(std::sync::Arc::new(TopologyAlone(box_body().record().clone())));
+        assert_eq!(pick_edges(&held(), &[EdgePick::Index(3), EdgePick::Index(1)]).unwrap(), [1, 3]);
+        assert!(pick_edges(&held(), &[EdgePick::Point(Vec3::new(5.0, 0.0, 0.0))]).is_err());
     }
 
     /// Too many stations is the size's refusal with what to do about it; ops' other declined
