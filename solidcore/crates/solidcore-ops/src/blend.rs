@@ -171,8 +171,8 @@ mod wall_carried_down;
 pub use band_features::{lost_beside, with_bores_unread, BandFeatureKind};
 pub use bore_cone::chamfer_size_estimate;
 pub use carry_on::{
-    blend_over_holes, carry_on, carry_on_loop, fill_past_rim, Carried, CarryOnBool, CarryOnOps,
-    Lids, OverHoles, PastTurn, StepCause, StepFailure,
+    blend_over_holes, carry_on, carry_on_loop, fill_past_rim, round_without_bosses, Carried,
+    CarryOnBool, CarryOnOps, Lids, OverHoles, PastTurn, StepCause, StepFailure,
 };
 pub use flared_mouths::{chamfer_reaches, flares_run_on, may_have_cones};
 pub use past_voids::with_voids_kept;
@@ -14755,6 +14755,9 @@ pub struct Raised {
     pub rims: Vec<usize>,
     /// Its feet's outlines there.
     pub feet: Vec<solidcore_record::Region2>,
+    /// The same, each as the lines and circular arcs it is made of where it is
+    /// ([`solidcore::blend::carried_face::Raised::exact_feet`]).
+    pub exact_feet: Vec<solidcore_record::Region2>,
     /// The bores' outlines there.
     pub bores: Vec<solidcore_record::Region2>,
     /// The outlines of the bores that open on the face itself and run square into it.
@@ -14904,6 +14907,11 @@ pub fn raised_ordered(
                 rims,
                 feet: raised
                     .feet
+                    .iter()
+                    .map(solidcore_convert::record_region2)
+                    .collect(),
+                exact_feet: raised
+                    .exact_feet
                     .iter()
                     .map(solidcore_convert::record_region2)
                     .collect(),

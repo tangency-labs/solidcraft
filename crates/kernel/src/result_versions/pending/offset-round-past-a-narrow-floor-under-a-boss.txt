@@ -1,0 +1,1 @@
+offset: a round past the end of a narrow floor under a low boss ends on the floor's edge where it left a ledge (#42637)

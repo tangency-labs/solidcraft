@@ -917,6 +917,10 @@ pub struct Raised {
     /// Its feet's outlines, in the frame of the face's slab ([`CarriedFace::origin`], `along`,
     /// `across`), each through points of its edges.
     pub feet: Vec<Region2>,
+    /// The same outlines as they are, of lines and circular arcs, each where its edges are all such:
+    /// what stands there is cut off along one without a sliver between a chord and its arc. Else the
+    /// one through points.
+    pub exact_feet: Vec<Region2>,
     /// The bores that run down through it past the face, in that frame, each an outline of its own.
     pub bores: Vec<Region2>,
     /// The mouths of the holes in the face that run square into it, in that frame: a blend that
@@ -1001,6 +1005,17 @@ fn middle(outline: &Loop2) -> Point2 {
         }
     }
     Point2::new(0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]))
+}
+
+/// How far the normal of a face that leans over the carried face points down onto it at least: less
+/// is the square face's own rounding.
+const OVERHANG: f64 = 1e-7;
+
+/// Whether a flat face whose outward unit normal, in the plane square to the edge, is `other`
+/// ([`CarriedFace::other`]) leans over the carried face, so that what stands on the one may meet it.
+#[must_use]
+pub fn leans_over(other: [f64; 2]) -> bool {
+    other[1] < -OVERHANG
 }
 
 /// How much wider than a hole its outline is taken, as a share of its size, where a side on the
@@ -1447,6 +1462,7 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
         out.crosses_smooth_boundary |= crosses_smooth_boundary(k, b, &piece)?;
     }
     let mut feet: Vec<Loop2> = Vec::new();
+    let mut exact_feet: Vec<Region2> = Vec::new();
     let mut mouths: Vec<Mouth> = Vec::new();
     let mut outer_boundary: Vec<(EdgeId, OrientType, FaceId)> = Vec::new();
     for &face in &faces {
@@ -1497,7 +1513,16 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
                 continue;
             }
             if falls.is_empty() {
-                feet.push(foot_outline(k, b, c, &rim)?);
+                let foot = foot_outline(k, b, c, &rim)?;
+                let tol = b.tolerance().max(MIN_SECTION_TOL);
+                exact_feet.push(match mouth_outline(k, b, c, &rim, tol)? {
+                    Some(outer) => Region2 {
+                        outer,
+                        holes: Vec::new(),
+                    },
+                    None => left_turning(foot.clone())?,
+                });
+                feet.push(foot);
                 out.rims.extend(rim.into_iter().map(|(e, _)| e));
             } else {
                 let outline = foot_outline(k, b, c, &rim)?;
@@ -1744,6 +1769,7 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
             out.lids.extend(lids);
         }
     }
+    out.exact_feet = exact_feet;
     for foot in feet {
         let outer = if foot.signed_area()?.sign() == Some(false) {
             foot.reversed()
