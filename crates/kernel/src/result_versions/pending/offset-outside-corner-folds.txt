@@ -1,0 +1,1 @@
+offset: moving a wall at an outside corner keeps the top and bottom folds in place even when the extended top crosses the bottom (#40254)
