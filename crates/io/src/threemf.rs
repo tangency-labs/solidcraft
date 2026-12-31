@@ -1127,6 +1127,10 @@ struct Model {
     /// The slice stacks of the slice extension, which are not read: their `vertex` elements are
     /// 2D points of a layer, not the vertices of a mesh.
     slice_stacks: usize,
+    /// `<m:texture2dgroup>` elements of the materials extension, which are not read.
+    texture_groups: usize,
+    /// `<b:beamlattice>` elements of the beam lattice extension, which are not read.
+    beam_lattices: usize,
 }
 
 /// The model parts of a package by key: the root model's key, the parts read, the parts that are
@@ -1240,6 +1244,12 @@ fn parse_model(xml: &[u8], root: bool, records: &mut usize) -> Result<Model> {
             b"slicestack" => {
                 m.slice_stacks += 1;
                 in_slice_stack = !empty;
+            }
+            b"texture2dgroup" => {
+                m.texture_groups += 1;
+            }
+            b"beamlattice" => {
+                m.beam_lattices += 1;
             }
             b"vertex" => {
                 let Some((_, o)) = cur.as_mut() else { return bad("vertex outside an object") };
@@ -1540,11 +1550,18 @@ fn flatten<'a>(
         }
         out.triangles.push(if flip { [q[0], q[2], q[1]] } else { q });
     }
+    let look = o.shown.or_else(|| o.material.and_then(|(g, i)| m.materials.get(&g).and_then(|g| g.get(i).copied().flatten())));
     if out.color.is_none()
-        && let Some([r, g, b, a]) = o.shown.or_else(|| o.material.and_then(|(g, i)| m.materials.get(&g).and_then(|g| g.get(i).copied().flatten())))
+        && let Some([r, g, b, _]) = look
     {
         out.color = Some([r, g, b].map(fraction));
-        out.transparency = 1.0 - fraction(a);
+    }
+    // A body has one look, so it is see-through only as far as its least see-through mesh, and
+    // opaque with a mesh that names no colour.
+    if !used.is_empty() {
+        let through = look.map_or(0.0, |[.., a]| 1.0 - fraction(a));
+        // No vertices before this object's: it is the body's first mesh.
+        out.transparency = if base == 0 { through } else { out.transparency.min(through) };
     }
     stack.push((part, id));
     for c in &o.components {
@@ -1645,6 +1662,15 @@ pub fn read_3mf(bytes: &[u8]) -> Result<(Vec<MeshObject>, Vec<String>)> {
     if slice_stacks > 0 {
         warnings.push(format!("{slice_stacks} slice stack(s) of the 3MF slice extension are not read: a body comes from the meshes of the objects"));
     }
+    let texture_groups: usize = pkg.parts.values().map(|m| m.texture_groups).sum();
+    if texture_groups > 0 {
+        warnings.push(format!("{texture_groups} texture group(s) of the 3MF materials extension are not read: bodies keep their solid colour"));
+    }
+    let beam_lattices: usize = pkg.parts.values().map(|m| m.beam_lattices).sum();
+    if beam_lattices > 0 {
+        warnings.push(format!("{beam_lattices} beam lattice(s) of the 3MF beam lattice extension are not read: only triangle meshes are imported"));
+    }
+    let leading_notes = warnings.len();
     let mut total = 0usize;
     // Bodies of root model objects without a name of their own: (index in `out`, object id).
     let mut unnamed = Vec::new();
@@ -1687,14 +1713,14 @@ pub fn read_3mf(bytes: &[u8]) -> Result<(Vec<MeshObject>, Vec<String>)> {
         }
     }
     if out.is_empty() {
-        // The slice-stack note leads `warnings` when there is one; the failure itself comes after it,
-        // and both are said.
-        let note = usize::from(slice_stacks > 0);
-        let message = match (warnings.get(note), warnings.first()) {
-            (Some(failure), Some(first)) if note == 1 => format!("{failure} ({first})"),
-            (Some(failure), _) => failure.clone(),
-            (None, Some(first)) => first.clone(),
-            (None, None) => "no meshes to build".into(),
+        // Extension notes lead `warnings` when present; the build-item failure itself comes after
+        // them, and both are said.
+        let notes = warnings[..leading_notes].join("; ");
+        let message = match (warnings.get(leading_notes), notes.is_empty()) {
+            (Some(failure), false) => format!("{failure} ({notes})"),
+            (Some(failure), true) => failure.clone(),
+            (None, false) => notes,
+            (None, true) => "no meshes to build".into(),
         };
         return bad(message);
     }
@@ -1882,6 +1908,31 @@ pub(crate) mod tests {
         let (read, _) = read_3mf(&write_3mf(&[t, solid]).unwrap()).unwrap();
         assert!((read[0].transparency - 0.5).abs() < 0.01, "{}", read[0].transparency);
         assert_eq!((read[0].color, read[1].color, read[1].transparency), (Some([1.0, 0.0, 0.0]), Some([0.0, 1.0, 0.0]), 0.0));
+    }
+
+    /// A body placing meshes of different materials is see-through only when all of them are, in
+    /// whichever order the file lists them.
+    #[test]
+    fn a_body_with_an_opaque_member_reads_back_opaque() {
+        let mesh = "<mesh><vertices><vertex x=\"0\" y=\"0\" z=\"0\"/><vertex x=\"1\" y=\"0\" z=\"0\"/><vertex x=\"0\" y=\"1\" z=\"0\"/>\
+                    </vertices><triangles><triangle v1=\"0\" v2=\"1\" v3=\"2\"/></triangles></mesh>";
+        let body = |id: u32, a: u32, b: u32| {
+            format!("<object id=\"{id}\"><components><component objectid=\"{a}\"/><component objectid=\"{b}\"/></components></object>")
+        };
+        let model = format!(
+            "<model unit=\"millimeter\" xmlns=\"{CORE_NS}\"><resources><basematerials id=\"1\">\
+             <base name=\"glass\" displaycolor=\"#FF000080\"/><base name=\"paint\" displaycolor=\"#00FF00\"/></basematerials>\
+             <object id=\"2\" pid=\"1\" pindex=\"0\">{mesh}</object><object id=\"3\" pid=\"1\" pindex=\"1\">{mesh}</object>\
+             <object id=\"4\">{mesh}</object>{}{}{}{}</resources>\
+             <build><item objectid=\"5\"/><item objectid=\"6\"/><item objectid=\"7\"/><item objectid=\"8\"/></build></model>",
+            body(5, 2, 3),
+            body(6, 3, 2),
+            body(7, 2, 4),
+            body(8, 2, 2),
+        );
+        let (read, _) = read_3mf(&package_bytes(&[("3D/3dmodel.model", model.as_bytes())])).unwrap();
+        let through: Vec<bool> = read.iter().map(|o| o.transparency > 0.0).collect();
+        assert_eq!(through, [false, false, false, true]);
     }
 
     /// A display colour reads as `#RRGGBB` or `#RRGGBBAA` with spaces around it, and nothing
@@ -2576,6 +2627,25 @@ pub(crate) mod tests {
         // A vertex that is no part of a stack is still one outside an object.
         let error = read_3mf(&package(&model("", r#"<vertex x="0" y="0" z="0"/>"#), None)).unwrap_err().to_string();
         assert!(error.contains("vertex outside an object"), "{error}");
+    }
+
+    #[test]
+    fn left_out_texture_and_beamlattice_warnings_and_multi_note_errors() {
+        let model = |resources: &str, item_id: u32| {
+            format!(
+                r#"<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:m="http://schemas.microsoft.com/3dmanufacturing/material/2015/02" xmlns:b="http://schemas.microsoft.com/3dmanufacturing/beamlattice/2017/02"><resources>{resources}</resources><build><item objectid="{item_id}"/></build></model>"#
+            )
+        };
+        // Texture groups and beam lattices emit left-out warnings alongside a valid object.
+        let extras = r#"<m:texture2dgroup id="10" texid="1"/><b:beamlattice radius="1" minlength="0.1"/>"#;
+        let (objs, warnings) = read_3mf(&package(&model(&format!("{extras}{}", tet_object(1, "Tet", 1.0)), 1), None)).unwrap();
+        assert_eq!(objs.len(), 1);
+        assert!(warnings.iter().any(|w| w.contains("1 texture group(s)")), "{warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains("1 beam lattice(s)")), "{warnings:?}");
+
+        // Multiple leading notes with a failing build item preserve the build-item cause and both notes.
+        let err = read_3mf(&package(&model(extras, 9), None)).unwrap_err().to_string();
+        assert!(err.contains("missing object 9") && err.contains("1 texture group(s)") && err.contains("1 beam lattice(s)"), "{err}");
     }
 
     #[test]

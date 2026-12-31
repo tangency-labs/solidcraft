@@ -169,7 +169,8 @@ mod smlib {
     /// answer is held against points of the two bodies ([`disproved`]): where all that fails or a
     /// point proves it wrong, it is tried again with one vertex for both
     /// ([`solidcore_ops::session::settling_grazes`], #37299), and that answer is to pass the same
-    /// ([`agrees`]).
+    /// ([`agrees`]). Last, a boolean refused in all these ways, with a cylinder sunk a hair into a
+    /// flat face, is tried once with the two told apart ([`past_sunk_cylinders`], #21194).
     pub(crate) fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
         let guarded = [a, b].into_iter().any(has_ball_face);
         let wrong = |made: &Body| if op == BoolOp::Union { lost_a_piece(made, &[a, b]) } else { gained_material(made, a, b, op) };
@@ -218,6 +219,16 @@ mod smlib {
             |r| leaving_no_form(r.as_ref().ok().and_then(Option::as_ref), || passes(r)),
             |r| leaving_no_form(r.as_ref().ok().and_then(Option::as_ref), || disproved(a, b, op, r.as_ref().map(Option::as_ref)).map(Err)),
             |r| leaving_no_form(r.as_ref().ok().and_then(Option::as_ref), || agrees(a, b, op, r.as_ref().map(Option::as_ref))),
+        );
+        let made = past_sunk_cylinders(
+            &[a, b],
+            made,
+            || attempt(None),
+            |r| {
+                // (a union that leaves the bodies in touching pieces is no answer: the refusal stands)
+                let whole = op != BoolOp::Union || r.as_ref().map_or(true, |made| joined(made.as_ref(), &[a, b]));
+                whole && leaving_no_form(r.as_ref().ok().and_then(Option::as_ref), || passes(r) && agrees(a, b, op, r.as_ref().map(Option::as_ref)))
+            },
         );
         if lost(&made) {
             return Err(if op == BoolOp::Union { lost_material() } else { added_material(op) });
@@ -489,6 +500,31 @@ mod smlib {
         has_ball_face(body) && body.kernel_record().faces.len() == 1
     }
 
+    /// `first`, the answer of a boolean of `operands` after every other way it is tried, or where that
+    /// is a refusal and a cylinder of one operand is sunk a hair into a flat face of another, the answer
+    /// of `once`, the same made once at the finer tolerance that tells the two apart, where that `holds`
+    /// ([`solidcore_ops::session::settling_sunk_cylinders`], #21194). It starts no other second try. A
+    /// boolean that builds at the bodies' own tolerance keeps that result, though the groove is lost in
+    /// it: a shell of the body is refused, or comes apart, at a groove that shallow.
+    fn past_sunk_cylinders<T>(
+        operands: &[&Body],
+        first: Result<T>,
+        once: impl FnOnce() -> Result<T>,
+        holds: impl Fn(&Result<T>) -> bool,
+    ) -> Result<T> {
+        match &first {
+            Err(e) if !stopped(e) && has_sunk_cylinder(operands) => solidcore_ops::session::settling_sunk_cylinders(first, once, holds),
+            _ => first,
+        }
+    }
+
+    /// Whether a cylinder of one of `bodies` is sunk a hair into a flat face of another. `false`
+    /// where that cannot be told: the refusal it is asked for then stands.
+    fn has_sunk_cylinder(bodies: &[&Body]) -> bool {
+        let forms: Vec<_> = bodies.iter().filter_map(|b| b.smlib().ok()).collect();
+        forms.iter().enumerate().any(|(n, a)| forms.iter().skip(n + 1).any(|b| a.has_sunk_cylinder(b).unwrap_or(false)))
+    }
+
     /// Whether the feature takes the answer of a boolean of `operands`: a body the full check
     /// accepts or that fails only what `operands` already fail
     /// ([`would_keep`](crate::validation::would_keep)), an empty result, or stopped work. The
@@ -531,6 +567,13 @@ mod smlib {
         made.is_none_or(|made| made.material_region_count() <= of.material_region_count().max(1))
     }
 
+    /// Whether the union `made` is in fewer pieces than `bodies` are together. Where it is not and
+    /// a short line was taken as running along an edge, two edges may cross by a hair and be read as
+    /// touching at a point, which joins nothing (#29806).
+    fn joined(made: Option<&Body>, bodies: &[&Body]) -> bool {
+        made.is_none_or(|made| made.material_region_count() < bodies.iter().map(|b| b.material_region_count()).sum())
+    }
+
     /// Whether the answer of a boolean stands, asked where a contact in it was in doubt: a body
     /// the full check accepts, an empty result, or stopped work. A step that leaves its check to
     /// the end of the feature is checked here, while the operation can still be done another way.
@@ -559,7 +602,11 @@ mod smlib {
         if turn.is_some() {
             return boolean_once(a, b, op, turn);
         }
-        solidcore_ops::session::settling_short_lines(|| boolean_once(a, b, op, None), |r| stands(r.as_ref().map(Option::as_ref)))
+        solidcore_ops::session::settling_short_lines_that_join(
+            || boolean_once(a, b, op, None),
+            |r| stands(r.as_ref().map(Option::as_ref)),
+            |r| op != BoolOp::Union || r.as_ref().map_or(true, |made| joined(made.as_ref(), &[a, b])),
+        )
     }
 
     /// One try of [`boolean_as_read`].
@@ -699,15 +746,27 @@ mod smlib {
         };
         let passes = |r: &Result<Body>| passes(r.as_ref().map(Some), bodies) && !lost(r);
         let integrates = |r: &Result<Body>| passes(r) && r.as_ref().map_or(true, integrates);
-        let attempt = || settled(bodies, |turn| solidcore_ops::session::settling_poles(|| contacts(turn), integrates), passes);
+        let once = |turn| solidcore_ops::session::settling_poles(|| contacts(turn), integrates);
+        let attempt = || settled(bodies, once, passes);
         // (only the union of two can be held against points of its pieces)
         let made = match bodies {
-            [a, b] => solidcore_ops::session::settling_grazes(
-                attempt,
-                |r| leaving_no_form(r.as_ref().ok(), || passes(r)),
-                |r| leaving_no_form(r.as_ref().ok(), || disproved(a, b, BoolOp::Union, r.as_ref().map(Some)).map(Err)),
-                |r| leaving_no_form(r.as_ref().ok(), || agrees(a, b, BoolOp::Union, r.as_ref().map(Some))),
-            ),
+            [a, b] => {
+                let agrees = |r: &Result<Body>| agrees(a, b, BoolOp::Union, r.as_ref().map(Some));
+                let made = solidcore_ops::session::settling_grazes(
+                    attempt,
+                    |r| leaving_no_form(r.as_ref().ok(), || passes(r)),
+                    |r| leaving_no_form(r.as_ref().ok(), || disproved(a, b, BoolOp::Union, r.as_ref().map(Some)).map(Err)),
+                    |r| leaving_no_form(r.as_ref().ok(), || agrees(r)),
+                );
+                past_sunk_cylinders(
+                    bodies,
+                    made,
+                    || once(None),
+                    |r| r.as_ref().map_or(true, |made| joined(Some(made), bodies)) && leaving_no_form(r.as_ref().ok(), || passes(r) && agrees(r)),
+                )
+            }
+            // More than two that are refused go back as they are: a join then takes its tools one at
+            // a time (`join_union_batch` in solidcraft-doc), and each pair gets the try above.
             _ => attempt(),
         };
         if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, bodies)) }
@@ -719,7 +778,11 @@ mod smlib {
         if turn.is_some() {
             return union_all_once(bodies, turn);
         }
-        solidcore_ops::session::settling_short_lines(|| union_all_once(bodies, None), |r| stands(r.as_ref().map(Some)))
+        solidcore_ops::session::settling_short_lines_that_join(
+            || union_all_once(bodies, None),
+            |r| stands(r.as_ref().map(Some)),
+            |r| r.as_ref().map_or(true, |made| joined(Some(made), bodies)),
+        )
     }
 
     /// One try of [`union_all_as_read`].

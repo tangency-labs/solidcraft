@@ -38,6 +38,9 @@ look. A look's glow becomes the material's emission. A body with no colour gets 
 requires, through one root node. A transparent body or face, and a body that a render setup gives an
 image texture or optics, are refused with a message that names the body, since the file would show it
 wrongly; leave such a body out with `bodies`. A refused export leaves a file already at the path as it was.
+For a program that treats each face apart, `file.export` with `face_ids: true` also gives every vertex the
+number of the face it is on, as the vertex attribute `_FACE_ID`: a decimal number, counted from 0 in the
+order `3mf-tagged` uses.
 
 **File → Export OpenUSD…** (`file.export` with a `.usd`, `.usda`, `.usdc` or `.usdz` path) writes an
 OpenUSD stage for NVIDIA Omniverse and Isaac Sim, Blender, Apple's tools and other USD viewers. The
@@ -95,7 +98,15 @@ come along when a design is inserted into another or pasted there; a built-in ma
 values this design gives it, if any.
 An open surface has no collision unless `box`, `sphere` or `cylinder` is
 chosen for it, and a warning says so. A cylindrical, planar or ball joint is written without its saved
-drive and dynamics, with a warning. With bodies chosen, a placement that is not rigid, or copies of a
+drive and dynamics, with a warning. The reply's `joint_settings` lists what became of each number saved on
+each joint: its saved value and unit, the value written, where it came from (the joint's dynamics, its limits, or
+a motion link) and the attributes that hold it, or that it was left out and why (an effort limit is written
+only with a position drive). `motion.simulate` replies the same list for its run, with each number applied,
+only warned about, left for an export, or not used, so the two can be compared joint by joint. Both give the
+occurrences each joint connects, the axis a growing value turns or slides about in the world, and the
+collision shapes. "Written" says nothing of how a simulator uses a value. `read_back: true` reads the written file
+again with SolidCraft's own reader and says of each attribute whether the file holds the same number, another
+or none, and whether the joint has its two sides the same way round; it runs no simulator. With bodies chosen, a placement that is not rigid, or copies of a
 flexible subassembly in different poses, no physics is written, and a warning says why. With `render_setup: <name>` and a `.usdz` path, the images that render setup gives the
 bodies (base colour, roughness, metallic, and a normal map the file can show as the renderer does) go
 into the package, on each body's mesh; a `.usda` or `.usdc` file is written without them, with a warning.
@@ -139,6 +150,10 @@ records stay the same.
 A STEP export by SolidCraft's own writer warns about each body with edges shorter than 0.001 mm. The file
 holds the exact shape, but a slicer that meshes it may leave gaps beside edges that short. For 3D
 printing, export the body as 3MF.
+
+With the PMI included, STEP options shows before the export how many datums, tolerances and dimensions
+the file will hold, and lists each item it will leave out with the reason. To ask the same from a script,
+call `file.export_step` with `{"pmi": true, "dry_run": true}`: it answers without writing a file.
 
 A STEP or IGES file can also hold the curves of your sketches, such as a rim line or a cable path.
 Check **Sketch curves** under File › Export › CAD & 2D › STEP options or IGES options, or pass
@@ -256,6 +271,12 @@ occurrence for each place. The imported assembly is rigid: moving its component 
 and its parts don't move on their own. Right-click the component and choose **Placement → Unlock Contents** to
 joint the parts one by one. Undo removes a whole import in one step.
 
+To look inside assemblies by pulling their parts aside, turn on Preferences › Design › **Open
+assemblies with their parts unlocked**. An assembly you open then starts in
+[Assemble mode](assemblies.md) with nothing holding its parts: drag a part or a sub-assembly, and
+press **Ctrl+Z** to put it back. **Finish Assemble** goes back to modelling. It is off by default,
+and a file you insert into a design still comes in locked.
+
 Body folders travel through STEP as presentation layers. A STEP export puts each body in a folder
 on a layer named after the folder's path: a body in the folder Rails inside the folder Frame is
 on the layer `Frame/Rails`. A body in no folder is on no layer. When you insert or open a STEP
@@ -316,6 +337,12 @@ negative volumes come in as ordinary solid geometry.
 panel, and under **Export** in the right-click menu of a body) open the same dialog with that format chosen; it saves
 the selected bodies as STL, 3MF or 3MF with face tags (below) to a file you name, and you can change
 the format there.
+
+**Quality** sets how closely the mesh follows curved faces. **Standard**, **Fine** and **Finest**
+follow each body's size. **Custom** shows two more rows: **Tolerance**, the farthest the mesh may
+lie from a curved face (0.001 mm to 1000 mm, the same for every body), and **Curved faces**, where
+**Compact** uses only as many triangles as the tolerance needs. That makes a smaller file, with long,
+thin triangles. SolidCraft keeps the choices for the next time.
 
 If a body cannot be meshed, STL, OBJ and 3MF exports still write the other bodies. The toast
 names each body that was left out and stays until you dismiss it, and the command's reply lists
@@ -518,6 +545,8 @@ exactly one of `percentage` or `triangle_count`, an optional `replace_source`, a
 mesh keeps the source's name.
 
 The **Mesh** section also contains **Convert Mesh**, **Insert Mesh**, and **Save As Mesh**.
+Tools such as Extrude or Hole need a solid and refuse a mesh body. Their message has a **Convert Mesh**
+button, which opens Convert Mesh with that body picked.
 To restore the previous Surface toolbar, enable **Use legacy Surface toolbar** in Layout preferences.
 Mesh panel customizations are kept but hidden while the legacy toolbar is enabled.
 
@@ -549,7 +578,8 @@ assembly's joints, so the parts move in the simulator as they do in SolidCraft. 
 written as STL files next to the `.urdf`. See [`docs/urdf.md`](https://github.com/tangency-labs/solidcraft/blob/main/docs/urdf.md).
 
 Saves are atomic: a crash at any moment leaves either the old file or the new one, and the
-replaced version is kept as `<file>.bak`. A save keeps the file's permissions, and a design
+replaced version is kept as `<file>.bak`. If the file on disk is empty, or is a `.sc` cut short, for example after
+a power cut, a save over it leaves a good `<file>.bak` as it is. A save keeps the file's permissions, and a design
 opened through a symbolic link (a synced folder linked into a project) is saved into the file the
 link points to, so the link stays. Unsaved changes in every open tab are autosaved to separate
 entries in a recovery folder, and the next launch offers to recover each design. Saving or
@@ -1035,10 +1065,12 @@ stay in the browser's private storage in every browser. Exports such as STEP and
 downloaded.
 
 By default, closing or reloading the tab while a design has unsaved changes shows your browser's
-own "Leave site?" box. To keep your work instead, turn on **Preferences → General → Saving →
-Keep unsaved work in this browser**. SolidCraft then keeps a copy of each open design's unsaved
-changes in this browser's private storage, updated about a second after each change and again
-when the tab is hidden. Turning it on alone doesn't skip the box: it is skipped only when **Still
+own "Leave site?" box. SolidCraft also keeps one backup of the design you are working on, written
+about a second after you pause, and offers it on your next visit. After a large design's backup, or
+one the browser refused, it waits up to 30 seconds before it starts the next. To keep every open
+design instead, turn on **Preferences → General → Saving → Keep unsaved work in this browser**.
+SolidCraft then keeps a copy of each open design's unsaved changes in this browser's private
+storage, updated about a second after each change and again when the tab is hidden. Turning it on alone doesn't skip the box: it is skipped only when **Still
 ask when the tab closes** is also off and every kept copy is current. A change made in the last
 moment before closing can still bring the box up while its copy is written. On your next visit,
 SolidCraft asks **Restore unsaved design: <name>, changed <time>?** (one window lists them all when
@@ -1059,7 +1091,9 @@ its centre, width and angle. If **Edit Canvas** is greyed out, the canvas is loc
 and choose **Unlock**.
 
 **To see an image that is behind a body**, make the body see-through instead: right-click the body,
-open **Modify › Opacity** and choose a percentage.
+open **Modify › Opacity** and choose a percentage. To do it with one key, give the command **Toggle
+See-Through** a key in Preferences → Keyboard Shortcuts: it draws the selected bodies and components
+at 40%, and the next press makes them opaque again.
 
 To give the image its true size, right-click it, choose **Calibrate**, click two points on it,
 enter the real distance between them and click **Calibrate**.
