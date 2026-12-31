@@ -1014,8 +1014,10 @@ pub(super) fn eval(
             if let Some(said) = runs_through_the_sheet(&kernel::extension_crossings(sheet, &out)?) {
                 append_warning(warning, said);
             }
+            // A further extension finds its side by its place around the rim, as this one did.
+            let rim_anchor = crate::naming::kept_rim_anchor(&mb, &out);
             if let Some(slot) = st.bodies.get_mut(i) {
-                *slot = ModelBody { sheet: mb.sheet || *stays_surface, ..ModelBody::new(mb.name, out, mb.feature) };
+                *slot = ModelBody { sheet: mb.sheet || *stays_surface, rim_anchor, ..ModelBody::new(mb.name, out, mb.feature) };
             }
             Ok(())
         }
@@ -1584,8 +1586,9 @@ pub(super) fn eval(
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
             // A closed surface made in the design has a record that holds material (#40402).
             let turned = mb.traced().then(kernel::reverse_faces(mb.exchange_body()?.as_ref(), &crate::plain(faces))?);
+            let rim_anchor = crate::naming::kept_rim_anchor(&mb, &turned.body);
             if let Some(slot) = st.bodies.get_mut(i) {
-                *slot = mb.remade(turned);
+                *slot = ModelBody { rim_anchor, ..mb.remade(turned) };
             }
             Ok(())
         }
@@ -4988,6 +4991,43 @@ pub(super) fn planar_loft_section_in(
         return Err(loft_section_chain_error());
     };
     Ok((ss, chain))
+}
+
+/// Whether sections `a` and `b` of a surface loft in `component` are one: picked in the same
+/// words, or picks of one sketch that come to the same chain there, as the loft reads them. Each
+/// comes with its own loft's `omit_construction`: the same words are another chain where one loft
+/// leaves a construction curve out and the other builds it.
+pub(super) fn same_sheet_section(
+    doc: &Document,
+    st: &ModelState,
+    component: u64,
+    (a, omit_a): (&SheetSection, bool),
+    (b, omit_b): (&SheetSection, bool),
+) -> bool {
+    // (a body's edges are never construction)
+    if a == b && (omit_a == omit_b || a.body.is_some()) {
+        return true;
+    }
+    if a.sketch != b.sketch || a.body.is_some() || b.body.is_some() {
+        return false;
+    }
+    match (section_in_space(st, a), section_in_space(st, b)) {
+        (true, true) => {
+            let path = |sec: &SheetSection, omit| {
+                let curves = section_curve_ids(loft_section_sketch(doc, st, sec).ok()?, &sec.curves, omit).ok()?;
+                let built = SheetSection { curves, ..sec.clone() };
+                space_section_path(doc, st, component, &built).ok().map(|(path, _)| path)
+            };
+            path(a, omit_a).is_some_and(|p| path(b, omit_b) == Some(p))
+        }
+        (false, false) => {
+            let chain = |sec: &SheetSection, omit| {
+                planar_loft_section_in(doc, loft_section_sketch(doc, st, sec).ok()?, component, sec, omit).ok().map(|(_, chain)| chain)
+            };
+            chain(a, omit_a).is_some_and(|c| chain(b, omit_b) == Some(c))
+        }
+        _ => false,
+    }
 }
 
 /// The error of a Surface Loft with connectors through 3D sketch sections in the user's words. A

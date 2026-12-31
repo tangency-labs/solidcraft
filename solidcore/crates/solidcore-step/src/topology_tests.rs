@@ -6555,6 +6555,27 @@ fn recovery_keeps_faces_when_excluded_face_provenance_is_unreadable() {
     }
 }
 
+/// A model that lists one shell 40 times, the shell its one face 50 times: the face is read once
+/// and says how often it is listed again, 40 x 50 - 1 times, where each listing was read as a body
+/// of its own. A face of another shell, and one listed through an ORIENTED_FACE, count as theirs.
+#[test]
+fn a_face_the_shells_list_again_is_read_once() {
+    let mut w = W::default();
+    let faces = box_faces(&mut w, [0.0; 3], [10.0; 3], BoxStyle::default(), &mut |_, _| Vec::new());
+    let turned = w.add(format!("ORIENTED_FACE('',*,#{},.F.)", faces[0]));
+    let mut listed = vec![format!("#{}", faces[0]); 49];
+    listed.push(format!("#{turned}"));
+    let shell = w.add(format!("OPEN_SHELL('',({}))", listed.join(",")));
+    let other = w.add(format!("OPEN_SHELL('',(#{}))", faces[1]));
+    let mut shells = vec![format!("#{shell}"); 40];
+    shells.push(format!("#{other}"));
+    let item = w.add(format!("SHELL_BASED_SURFACE_MODEL('',({}))", shells.join(",")));
+    let ex = w.file(&[item]);
+    let reads = read_faces_with(&ex, item, units::Context::default(), &NoTrims).unwrap();
+    let seen: Vec<_> = reads.iter().map(|f| (f.face, f.record.is_ok(), f.again)).collect();
+    assert_eq!(seen, vec![(faces[0], true, 1_999), (faces[1], true, 0)]);
+}
+
 /// A solid with a void of no volume: a square at z = 5 written as two triangles on each side,
 /// all four faces round the diagonal they share, as FreeCAD writes a mesh's flat cavity
 /// (#15018's part has 242 of them). Two faces on one side of an edge in one plane have no radial

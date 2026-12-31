@@ -1542,7 +1542,7 @@ jobs:
             # The two tests added below, and the CLI the clients' tests run, when nothing else is picked.
             if [ "$NAMING_CORPUS" = true ] || [ -n "$NAMING_CORPUS_DESIGNS" ] || [ "${#pkgs[@]}" -eq 0 ]; then pkgs+=(solidcraft-cli); fi
             if [ "$STEP_EXPORT" = true ]; then pkgs+=(solidcraft-kernel-solidcore); fi
-            if [ -n "$EXTRA" ]; then pkgs+=(solidcraft-engine); fi
+            if [ -n "$EXTRA" ]; then pkgs+=(solidcraft-engine solidcraft-kernel-solidcore); fi
             for p in $PACKAGES; do picked="$picked | package(=$p)"; done
             base="($base) & ($picked)"
             scope=(); for p in "${pkgs[@]}"; do scope+=(-p "$p"); done
@@ -1561,7 +1561,7 @@ jobs:
           if [ "$EVENT_NAME" = pull_request ] && [ "$STEP_EXPORT" = true ]; then
             base="($base) | (package(=solidcraft-kernel-solidcore) & binary(=step_export_bytes))"
           fi
-          if [ -n "$EXTRA" ]; then base="($base) | (default() & $EXTRA)"; fi
+          if [ -n "$EXTRA" ]; then base="($base) | (default() & ($EXTRA))"; fi
           # The GPU path tracer's tests, and the UI test that builds its pipeline, run only in their own
           # job (GPU path tests), nightly and by hand. This is that job's filter.
           excluded='(package(=solidcraft-gpu) & test(/^path::/)) | (package(=solidcraft-ui-egui) & test(=render_workspace::tests::progressive_image_controls_route_to_the_registered_host))'
