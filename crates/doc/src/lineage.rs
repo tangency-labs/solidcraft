@@ -792,8 +792,8 @@ impl<'a> ProfileRoles<'a> {
         let curve = |segment: usize| -> Vec<String> {
             let (Some(curves), Some(segment)) = (curves.as_ref(), segments.get(segment)) else { return Vec::new() };
             // A round of a thin wall is no curve's side, even where a circle of the sketch happens to
-            // run along it.
-            if let Some((_, role)) = self.thin.and_then(|thin| thin.rounds.iter().find(|(s, _)| s == *segment)) {
+            // run along it. The space inside a wall with a closed end runs it the other way.
+            if let Some((_, role)) = self.thin.and_then(|thin| thin.rounds.iter().find(|(s, _)| s == *segment || s.reversed() == **segment)) {
                 return vec![role.clone()];
             }
             let mut drawn: Vec<String> = Vec::new();

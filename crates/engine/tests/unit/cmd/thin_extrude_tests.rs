@@ -1353,3 +1353,45 @@ fn sketches_on_a_walls_ends_stay_when_the_ends_are_closed() {
         same_plane(&attached(&s, "Bottom").0, &bottom);
     }
 }
+
+/// A wall along the 40 x 20 rectangle, 2 thick and 10 high, takes round corners and a closed end
+/// together: its outline, 42 x 22 with four 1 x 1 corners rounded, is solid but for the 38 x 18
+/// space above the 2 thick plate. Round free ends change nothing, since it has none.
+#[test]
+fn a_closed_end_and_round_corners_go_together() {
+    let outline = 42.0 * 22.0 - 4.0 + std::f64::consts::PI;
+    for (ends, height) in [("start", 8.0), ("end", 8.0), ("both", 6.0)] {
+        for free in ["square", "round"] {
+            let mut s = Session::default();
+            rectangle(&mut s);
+            let wall = json!({"sketch": "Outline", "thin": true, "thickness": 2, "distance": 10, "wall_corners": "round", "wall_ends": free, "close_ends": ends});
+            run(&mut s, "solid.extrude", wall);
+            no_errors(&s, &format!("{ends} {free}"));
+            close(volume(&mut s), outline * 10.0 - 38.0 * 18.0 * height);
+            assert_eq!(body_count(&mut s), 1, "{ends} {free}");
+            assert!(s.world_state().unwrap().bodies[0].body.validity().is_empty(), "{ends} {free}");
+        }
+    }
+}
+
+/// Closing an end keeps the names of a wall's round corners, on its inner side too: round an L its
+/// five corners that turn out round the outer side and the one that turns in rounds the inner.
+#[test]
+fn a_closed_end_keeps_the_names_of_round_corners() {
+    let names = |ends: &str| -> Vec<(String, bool)> {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [40, 20], [20, 20], [20, 40], [0, 40], [0, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let wall =
+            json!({"sketch": "Path", "thin": true, "thickness": 2, "distance": 10, "name": "Wall", "wall_corners": "round", "close_ends": ends});
+        run(&mut s, "solid.extrude", wall);
+        no_errors(&s, ends);
+        wall_faces(&s).into_iter().map(|(name, shape)| (name, shape.is_some())).collect()
+    };
+    let open = names("none");
+    assert_eq!(open.iter().filter(|(_, round)| *round).count(), 6, "{open:?}");
+    for ends in ["start", "end", "both"] {
+        assert_eq!(names(ends), open, "{ends}");
+    }
+}
