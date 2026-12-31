@@ -2125,10 +2125,15 @@ fn a_named_view_lists_its_pmi_and_delete_takes_it_out_of_the_view() {
     h.step(&json!({"key": "Escape"})).unwrap();
     h.frames(2);
 
+    // What was selected before lets go, so a second Delete takes nothing.
+    h.app.run("select.set", json!({"items": [{"type": "body", "name": "Box"}]})).unwrap();
     click(&mut h, "row:[A]", "left");
+    assert!(!h.app.session.has_selection());
     let steps = h.app.session.undo.len();
-    h.step(&json!({"key": "Delete"})).unwrap();
-    h.frames(3);
+    for _ in 0..2 {
+        h.step(&json!({"key": "Delete"})).unwrap();
+        h.frames(3);
+    }
     assert_eq!(h.app.session.doc.named_views[0].pmi, Some(vec![PmiRef::Datum { id: b }]));
     assert_eq!((h.app.session.doc.annotations.datum(a).is_some(), h.app.session.undo.len()), (true, steps + 1), "it stays in the design");
     h.app.run("annotation.datum.delete", json!({"datum": b})).unwrap();
