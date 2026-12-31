@@ -5597,6 +5597,54 @@ impl Body {
         boxes.iter().any(|b| solidcore_ops::affine::point_may_reach_box(corner(b.min), corner(b.max), corner(p), reach))
     }
 
+    /// Whether a circular edge of the body, or the centre of one, may lie within `reach` of `p`,
+    /// as [`crate::circle_edge_at`] measures them: `false` only when none does. Read from the
+    /// record, so asking neither moves a placed copy nor makes its kernel form.
+    ///
+    /// The boxes of [`Body::edges_may_reach`] take a circle or an arc of one by its whole circle,
+    /// so they hold its centre too. The centre of an arc held as a rational spline may lie outside
+    /// its control points, so it is asked for on its own
+    /// ([`solidcore_ops::pick::circle_centres_may_reach`]).
+    #[must_use]
+    pub fn circle_edges_may_reach(&self, p: Vec3, reach: f64) -> bool {
+        if self.edges_may_reach(p, reach) {
+            return true;
+        }
+        let p = [p.x, p.y, p.z];
+        let (record, placed) = self.record_as_held();
+        let Some(matrix) = placed else {
+            return solidcore_ops::pick::circle_centres_may_reach(record, &[p], reach);
+        };
+        // Where the copy is placed or, should the move fail, where its part is.
+        let Ok(back) = solidcore_ops::affine::inverse(matrix) else { return true };
+        solidcore_ops::pick::circle_centres_may_reach(record, &[solidcore_ops::affine::apply_point(&back, p), p], reach)
+    }
+
+    /// Whether a cylindrical wall of the body may lie within `reach` of `p`: `false` only when none
+    /// does. Read from the record, as [`Body::circle_edges_may_reach`].
+    ///
+    /// Each straight line of such a wall ends on its face's edges, so the wall is in the box that
+    /// holds them, but for how far they lie off it: an edge or a vertex of an imported part may lie
+    /// its own tolerance off its faces.
+    #[must_use]
+    pub fn cylinder_walls_may_reach(&self, p: Vec3, reach: f64) -> bool {
+        if self.edges_may_reach(p, reach) {
+            return true;
+        }
+        let (record, _) = self.record_as_held();
+        let loosest = record.edges.iter().map(|e| e.tolerance).chain(record.vertices.iter().map(|v| v.tolerance)).fold(record.tolerance, f64::max);
+        self.edges_may_reach(p, reach + loosest)
+    }
+
+    /// The record without moving a copy placed lazily: for one not moved yet its part's, and the
+    /// rigid move that places it.
+    fn record_as_held(&self) -> (&Brep, Option<&[[f64; 4]; 4]>) {
+        match &self.record {
+            RecordCell::Moved(lazy) if lazy.made.get().is_none() => (lazy.source(), Some(&lazy.matrix)),
+            _ => (self.record(), None),
+        }
+    }
+
     /// Where `p` lies against the body, decided exactly on its faces' surfaces and edges' curves
     /// (SMLib's point classification at the body's own tolerance, no mesh): on the boundary when
     /// within that tolerance of a face, an edge or a vertex, else inside its material or outside
