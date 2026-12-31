@@ -11029,6 +11029,83 @@ fn construction_point_inputs_snap_to_the_corners_of_a_mesh_body() {
     }
 }
 
+/// #37831: Combine Meshes takes a target and tools in its two boxes, sends the operation chosen, and
+/// opens again on the finished feature with all of it.
+#[test]
+fn combine_meshes_sends_its_picks_and_opens_again_with_them() {
+    let mut h = crate::scenario::Harness::new();
+    let mut names = Vec::new();
+    for x in [0, 5] {
+        let path = h.dir.join(format!("block{x}.stl"));
+        h.app.run("file.new", json!({})).unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]})).unwrap();
+        h.app.run("file.export", json!({"path": path})).unwrap();
+        names.push(path);
+    }
+    h.app.run("file.new", json!({})).unwrap();
+    for path in &names {
+        h.app.run("file.insert_mesh", json!({"path": path})).unwrap();
+    }
+    let bodies: Vec<String> = h.app.session.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    let [target, tool] = bodies.as_slice() else { panic!("two meshes: {bodies:?}") };
+    h.app.start("mesh.combine");
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![Sel::Body { name: target.clone() }];
+    d.inputs[1].items = vec![Sel::Body { name: tool.clone() }];
+    let crate::dialogs::Kind::MeshCombine { operation, .. } = &mut d.kind else { panic!("the panel") };
+    *operation = 1;
+    let d = h.app.dialog.as_ref().unwrap();
+    let commands = crate::dialogs::apply_commands(&h.app, d).unwrap();
+    let sent = json!({"target": target, "tools": [tool], "operation": "cut", "keep_tools": false});
+    assert_eq!(commands, [("mesh.combine".to_string(), sent)]);
+    h.app.dialog = None;
+    let reply = h.app.run(&commands[0].0, commands[0].1.clone()).unwrap();
+    // 10 x 10 x 10 less the half the other block covers.
+    assert!((reply["volume_mm3"].as_f64().unwrap() - 500.).abs() < 1e-6, "{reply}");
+    h.app.edit_feature(reply["feature"].as_u64().unwrap());
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!([&d.inputs[0].items[..], &d.inputs[1].items[..]], [[Sel::Body { name: target.clone() }], [Sel::Body { name: tool.clone() }]]);
+    assert!(matches!(d.kind, crate::dialogs::Kind::MeshCombine { operation: 1, keep_tools: false, allow_long: false }));
+}
+
+/// Combine Meshes past its limit on the work asks in its panel whether to go on: Continue runs it
+/// again with `allow_long`, which the finished feature keeps.
+#[test]
+fn combine_meshes_that_can_take_long_asks_and_goes_on() {
+    let mut h = crate::scenario::Harness::new();
+    let path = h.dir.join("block.stl");
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    h.app.run("file.export", json!({"path": path})).unwrap();
+    h.app.run("file.new", json!({})).unwrap();
+    for _ in 0..2 {
+        h.app.run("file.insert_mesh", json!({"path": path})).unwrap();
+    }
+    let bodies: Vec<String> = h.app.session.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    let [target, tool] = bodies.as_slice() else { panic!("two meshes: {bodies:?}") };
+    h.app.start("mesh.combine");
+    let mut d = h.app.dialog.take().unwrap();
+    d.inputs[0].items = vec![Sel::Body { name: target.clone() }];
+    d.inputs[1].items = vec![Sel::Body { name: tool.clone() }];
+    d.refuse(&h.app, format!("combining them {}: allow it", solidcraft_engine::doc::kernel::TAKES_LONG));
+    h.app.dialog = Some(d);
+    h.frames(3);
+    assert!(crate::scenario::handle_at("dialog:create_issue").is_none(), "a question, not a failure");
+    h.step(&json!({"click": {"handle": "dialog:go_on"}})).unwrap();
+    for _ in 0..200 {
+        if h.app.dialog.is_none() {
+            break;
+        }
+        h.frames(1);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(h.app.dialog.is_none(), "it went on without another OK");
+    let made = h.app.session.doc.features.last().unwrap();
+    assert!(matches!(made.kind, solidcraft_engine::doc::FeatureKind::MeshCombine { allow_long: true, .. }));
+    let id = made.id;
+    h.app.edit_feature(id);
+    assert!(matches!(h.app.dialog.as_ref().unwrap().kind, crate::dialogs::Kind::MeshCombine { allow_long: true, .. }));
+}
+
 /// Move Features to Component started from the command search takes the features selected in
 /// the Browser or the History into the active component (#18702); with none selected it asks for
 /// them instead of failing with the command's "`features` must list 1...1000 features".

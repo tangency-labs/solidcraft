@@ -862,6 +862,13 @@ pub fn reduce_mesh(body: &Body, target: usize) -> Result<(Body, usize)> {
     solidcraft_kernel_solidcore::reduce_mesh(body, target)
 }
 
+/// [`solidcraft_kernel_solidcore::combine_meshes`], marking the Exchange operation's family used.
+pub fn combine_meshes(first: (&Body, &str), second: (&Body, &str), op: BoolOp, work: &mut u64) -> Result<Option<Body>> {
+    let _ = which(OpKind::Exchange);
+    crate::held_kernel::only_solidcore(&[first.0, second.0], OpKind::Exchange.name())?;
+    solidcraft_kernel_solidcore::combine_meshes(first, second, op, work)
+}
+
 /// What the refusal of a Form's sheet calls it.
 const FORM_SHEET: &str = "form sheet";
 

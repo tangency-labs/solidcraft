@@ -157,6 +157,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::Midplane { .. } => Some("construct.plane.midplane"),
         Kind::MeshConvert { .. } => Some("mesh.convert"),
         Kind::MeshReduce { .. } => Some("mesh.reduce"),
+        Kind::MeshCombine { .. } => Some("mesh.combine"),
         Kind::MeshSectionStack { .. } => Some("mesh.section_stack"),
         Kind::Construct { command, .. } => Some(command),
         Kind::ConstructAuto { command, .. } => Some(command),

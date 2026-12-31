@@ -513,6 +513,7 @@ dependencies = [
  "cad-mesh",
  "cad-values",
  "solidcore-kernel",
+ "solidcore-par",
  "thiserror",
 ]
 

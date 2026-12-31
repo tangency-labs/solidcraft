@@ -1194,6 +1194,9 @@ mod tests {
         {
             assert!(search(&app, query).iter().any(|x| x.0 == id), "{query:?} finds {id}");
         }
+        for query in ["boolean", "union", "subtract", "intersect"] {
+            assert!(search(&app, query).iter().any(|x| x.0 == "mesh.combine"), "{query:?} finds Combine Meshes");
+        }
         app.sbox.used("solid.shell");
         app.sbox.used("solid.revolve");
         let all = search(&app, "");

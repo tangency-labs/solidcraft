@@ -2071,7 +2071,9 @@ impl Session {
                         removed.extend(shown.feature_body_names(fid.0).into_iter().filter(|name| !kept.contains(name)).map(str::to_string));
                     }
                 }
-                FeatureKind::Combine { tools, keep_tools: false, .. } => tools.iter().for_each(|b| takes_away(&b.0, &mut removed)),
+                FeatureKind::Combine { tools, keep_tools: false, .. } | FeatureKind::MeshCombine { tools, keep_tools: false, .. } => {
+                    tools.iter().for_each(|b| takes_away(&b.0, &mut removed))
+                }
                 _ => {
                     // A feature that builds a body again after a Remove took it away — Remove
                     // History's base import does, right after its Remove — leaves the body in

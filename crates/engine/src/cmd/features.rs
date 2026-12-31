@@ -2088,7 +2088,7 @@ fn shown_among_hidden(s: &Session, st: &solidcraft_doc::ModelState) -> std::coll
 fn show_joined(s: &mut Session, id: u64, before: &solidcraft_doc::ModelState, shown: &std::collections::HashSet<String>) {
     // A Combine's operation is its own field: `feature_operation` leaves it out on purpose.
     let operation = s.doc.feature(id).and_then(|f| match &f.kind {
-        FeatureKind::Combine { operation, .. } => Some(*operation),
+        FeatureKind::Combine { operation, .. } | FeatureKind::MeshCombine { operation, .. } => Some(*operation),
         _ => solidcraft_doc::feature_operation(f),
     });
     if shown.is_empty() || operation != Some(Operation::Join) {
@@ -5778,8 +5778,13 @@ pub(crate) fn place_used_parts_apart(
     // a Combine that builds; `added`: how many new placements of a part are not in `s.doc`.
     let used_parts = |s: &Session, built: bool, added: &dyn Fn(u64) -> usize| -> Vec<(u64, String, String)> {
         let mut parts: Vec<(u64, String, String)> = Vec::new();
-        let combines: std::collections::HashMap<u64, &solidcraft_doc::Feature> =
-            s.doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::Combine { keep_tools: false, .. })).map(|f| (f.id, f)).collect();
+        let combines: std::collections::HashMap<u64, &solidcraft_doc::Feature> = s
+            .doc
+            .features
+            .iter()
+            .filter(|f| matches!(f.kind, FeatureKind::Combine { keep_tools: false, .. } | FeatureKind::MeshCombine { keep_tools: false, .. }))
+            .map(|f| (f.id, f))
+            .collect();
         if made.is_empty() || combines.is_empty() {
             return parts;
         }

@@ -519,6 +519,14 @@ crate::dialog_descriptor::dialog_descriptors! {
                 /// The reduced mesh takes the source body's place.
                 replace_source: bool,
             },
+            /// Closed mesh bodies joined, cut or intersected into one mesh.
+            MeshCombine {
+                /// 0 join, 1 cut, 2 intersect: [`OPS`] past its first.
+                operation: usize,
+                keep_tools: bool,
+                /// The user let it take as long as it needs.
+                allow_long: bool,
+            },
             /// A row of parallel planes through a mesh body, a fitted sketch on each, and the
             /// slabs between them when `extrude` (#2698). An empty `from` or `to` is left to the
             /// command: the body's reach along the plane's normal.
@@ -1556,7 +1564,7 @@ fn computes_on_ok(d: &Dialog) -> bool {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn begin_applying(app: &SolveApp, d: &Dialog) -> Option<Applying> {
     let wait = app.apply_off_thread?;
-    if !computes_on_ok(d) && !matches!(d.kind, Kind::MeshReduce { .. } | Kind::MeshConvert { .. }) && d.editing.is_none() {
+    if !computes_on_ok(d) && !matches!(d.kind, Kind::MeshReduce { .. } | Kind::MeshConvert { .. } | Kind::MeshCombine { .. }) && d.editing.is_none() {
         return None;
     }
     let computation = DialogComputation::new(app, d).ok()?;
@@ -2043,6 +2051,10 @@ impl Dialog {
             "mesh.reduce" => Dialog::new(
                 Kind::MeshReduce { mode: 0, count: String::new(), percentage: "50".into(), replace_source: false },
                 vec![SelInput::new("Mesh body", BODIES, false)],
+            ),
+            "mesh.combine" => Dialog::new(
+                Kind::MeshCombine { operation: 0, keep_tools: false, allow_long: false },
+                vec![SelInput::new("Target Body", BODIES, false), SelInput::new("Tool Bodies", BODIES, true)],
             ),
             "mesh.section_stack" => Dialog::new(
                 Kind::MeshSectionStack { from: String::new(), to: String::new(), spacing: length_default(s, "1"), extrude: false },
@@ -6020,6 +6032,7 @@ fn title(k: &Kind) -> &'static str {
         Kind::Midplane { .. } => "MIDPLANE",
         Kind::MeshConvert { .. } => "CONVERT MESH",
         Kind::MeshReduce { .. } => "REDUCE MESH",
+        Kind::MeshCombine { .. } => "COMBINE MESHES",
         Kind::MeshSectionStack { .. } => "SECTION STACK",
         Kind::Construct { title, .. } => title,
         Kind::ConstructAuto { command: "construct.plane", .. } => "cmd.construct.plane",
@@ -8105,6 +8118,27 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
                 return;
             }
             rect
+        } else if asks_to_go_on(&d.kind, &error) {
+            // A question, not a failure: go on for as long as it takes, or change the picks.
+            let mut go_on = false;
+            let rect = render_region(
+                ui,
+                [
+                    Field::hint("takes_long", tr!("ui.mesh_combine_long")).target("dialog:takes_long"),
+                    Field::action("go_on", tr!("ui.takes_long_go_on"), true, &mut go_on).target("dialog:go_on"),
+                ],
+            );
+            if go_on {
+                if let Kind::MeshCombine { allow_long, .. } = &mut d.kind {
+                    *allow_long = true;
+                }
+                d.error = None;
+                d.refused = None;
+                d.confirm = true;
+                ctx.request_repaint();
+                return;
+            }
+            rect
         } else if error == crate::hole_place::HELD_OFF_ITS_LINE {
             render_region(ui, [Field::hint("held_off_its_line", &shown_error(&error))])
         } else if context_refusal(app, d, &error) {
@@ -8623,6 +8657,11 @@ fn reveal_refusal(on_ok: bool, typing: bool, shown: Option<&str>, error: &str) -
 /// A refusal as the dialog shows it: without the engine's "invalid parameters for `id`: "
 /// prefix (the dialog already names the command), and in the interface language when the
 /// message is in the catalogs.
+/// Whether `error` is the question if a calculation that can take very long is to go on.
+fn asks_to_go_on(kind: &Kind, error: &str) -> bool {
+    matches!(kind, Kind::MeshCombine { allow_long: false, .. }) && error.contains(solidcraft_engine::doc::kernel::TAKES_LONG)
+}
+
 fn shown_error(error: &str) -> String {
     let msg = error.strip_prefix("invalid parameters for `").and_then(|rest| rest.split_once("`: ")).map_or(error, |(_, msg)| msg);
     crate::i18n::tr_diagnostic(solidcraft_ui_text::tr_label(msg))
@@ -10337,6 +10376,8 @@ fn complete_dialog(app: &mut SolveApp, ctx: &egui::Context, mut d: Dialog, compl
         // Not computing again: the computation ended, applied or refused (saying why).
         if app.applying.is_none() {
             let outcome = match &d.error {
+                // Its panel asks whether to go on: nothing failed.
+                Some(why) if !applied && asks_to_go_on(&d.kind, why) => crate::operations::Outcome::Cancelled,
                 Some(why) if !applied => crate::operations::Outcome::Failed(why.clone()),
                 _ => crate::operations::Outcome::Done,
             };
@@ -14080,6 +14121,20 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 params["replace_source"] = json!(false);
             }
             ("mesh.convert", params)
+        }
+        Kind::MeshCombine { operation, keep_tools, allow_long } => {
+            need(0, "the target body")?;
+            need(1, "tool bodies")?;
+            let target = sels(d, 0).body_names().into_iter().next().unwrap_or_default();
+            let mut tools = sels(d, 1).body_names();
+            tools.retain(|t| *t != target);
+            let operation = OPS.get(operation + 1).copied().unwrap_or("join");
+            let mut params = json!({"target": target, "tools": tools, "operation": operation, "keep_tools": keep_tools});
+            // Only once allowed.
+            if *allow_long {
+                params["allow_long"] = json!(true);
+            }
+            ("mesh.combine", params)
         }
         Kind::MeshReduce { mode, count, percentage, replace_source } => {
             need(0, "the mesh body")?;
@@ -18408,6 +18463,17 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             if let Some(inp) = d.inputs.get_mut(1) {
                 inp.items = body_and_feature_sels(tools, tool_features);
+            }
+            d
+        }
+        FeatureKind::MeshCombine { target, tools, operation, keep_tools, allow_long } => {
+            let mut d = start("mesh.combine")?;
+            d.kind = Kind::MeshCombine { operation: op_index(operation).saturating_sub(1), keep_tools: *keep_tools, allow_long: *allow_long };
+            if let Some(inp) = d.inputs.get_mut(0) {
+                inp.items = vec![Sel::Body { name: target.to_string() }];
+            }
+            if let Some(inp) = d.inputs.get_mut(1) {
+                inp.items = tools.iter().map(|t| Sel::Body { name: t.to_string() }).collect();
             }
             d
         }

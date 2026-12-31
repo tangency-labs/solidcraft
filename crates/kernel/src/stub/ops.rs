@@ -1147,6 +1147,21 @@ pub fn reduce_mesh(_body: &Body, _target: usize) -> Result<(Body, usize)> {
     refused("reduce mesh")
 }
 
+/// The most triangles a mesh can have for [`combine_meshes`].
+pub const MOST_COMBINED_TRIANGLES: usize = 0;
+/// The most work [`combine_meshes`] may take for one feature.
+pub const MOST_COMBINING_WORK: u64 = 0;
+/// What a refusal says that goes on once a long calculation is allowed.
+pub const TAKES_LONG: &str = "can take very long";
+
+/// Two closed mesh bodies made one; `None` where nothing is left.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn combine_meshes(_first: (&Body, &str), _second: (&Body, &str), _op: BoolOp, _work: &mut u64) -> Result<Option<Body>> {
+    refused("combine meshes")
+}
+
 /// As [`reduce_mesh`], also counting the exact zero-area facets dropped.
 ///
 /// # Errors

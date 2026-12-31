@@ -3463,7 +3463,7 @@ impl ModelState {
 /// `surface_sheets`). Shared by [`ModelState::stamp`] and [`derive_feature_bodies`].
 fn fallback_feature_bodies(f: &Feature, before: &ModelState, after: &ModelState, touched: &mut Vec<String>) {
     match &f.kind {
-        FeatureKind::Combine { target, .. } => {
+        FeatureKind::Combine { target, .. } | FeatureKind::MeshCombine { target, .. } => {
             if let Some(b) = after.body(&target.0)
                 && !b.envelope
             {
@@ -12336,6 +12336,20 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
             // fold in here, each relative to the reading component, as `reads.paths` does.
             return mirror_placements_digest(doc, f, st, plane, placements, bodies) ^ datum_paths_digest(doc, f, &datums, components);
         }
+        // The tools are moved into the target's frame, as Combine moves them.
+        FeatureKind::MeshCombine { target, tools, .. } => {
+            frame = st.and_then(|st| st.body(target)).map(|b| body_world(doc, b));
+            // As for a Combine: placing a used-up tool's part again builds this again at once.
+            for used in st.map(|st| combine_used_parts(doc, st, f)).unwrap_or_default() {
+                if used.placements > 1 {
+                    ("tool of a part placed more than once", used.tool.0.as_str()).hash(&mut h);
+                }
+            }
+            reads.placed_body(st, target);
+            for tool in tools {
+                reads.placed_body(st, tool);
+            }
+        }
         FeatureKind::MeshReduce { body, .. } => {
             reads.placed_body(st, body);
             if let Some(st) = st {
@@ -13392,7 +13406,7 @@ fn copy_paths<'n>(doc: &Document, st: &ModelState, names: &'n [crate::BodyName])
     found
 }
 
-/// A tool a Combine uses up that is a body of another part than its target's
+/// A tool a Combine or Combine Meshes uses up that is a body of another part than its target's
 /// ([`combine_used_parts`]).
 #[derive(Clone, Copy, Debug)]
 pub struct UsedPart<'f> {
@@ -13411,7 +13425,11 @@ pub struct UsedPart<'f> {
 /// placement shows the part's one body, so using up a tool of a part placed more than once would
 /// take it from all of them: the Combine refuses that. `st` is the model just before it.
 pub fn combine_used_parts<'f>(doc: &Document, st: &ModelState, combine: &'f Feature) -> Vec<UsedPart<'f>> {
-    let FeatureKind::Combine { target, tools, keep_tools: false, .. } = &combine.kind else { return Vec::new() };
+    let (FeatureKind::Combine { target, tools, keep_tools: false, .. } | FeatureKind::MeshCombine { target, tools, keep_tools: false, .. }) =
+        &combine.kind
+    else {
+        return Vec::new();
+    };
     let target_component = st.body(target).map(|b| b.component);
     let mut later_copies: Option<std::collections::HashSet<u64>> = None;
     let mut used = Vec::new();
@@ -19554,7 +19572,7 @@ pub(crate) fn empty_intersection(f: &Feature, bodies: &[&str]) -> DocError {
 /// Combine and a primitive, which have none, its tools.
 fn overlap_check(f: &Feature) -> &'static str {
     match &f.kind {
-        FeatureKind::Combine { .. } => "check that the tool bodies overlap",
+        FeatureKind::Combine { .. } | FeatureKind::MeshCombine { .. } => "check that the tool bodies overlap",
         FeatureKind::Box { .. } => "check that the box overlaps",
         FeatureKind::Cylinder { .. } => "check that the cylinder overlaps",
         FeatureKind::Sphere { .. } => "check that the sphere overlaps",
@@ -47126,6 +47144,10 @@ fn eval_feature_kind(
             st.bodies.push(reduced);
             Ok(())
         }
+        FeatureKind::MeshCombine { target, tools, operation, keep_tools, allow_long } => {
+            let work = if *allow_long { u64::MAX } else { kernel::MOST_COMBINING_WORK };
+            combine_meshes(doc, st, f, (target, tools), *operation, (*keep_tools, work), warning)
+        }
         FeatureKind::Repair { body, gap, patch_holes } => {
             let gap = val(vals, gap, Kind::Length)?;
             let index = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
@@ -48300,6 +48322,94 @@ fn rebuild_stopped(e: &DocError) -> bool {
         || kernel::stop_token().is_some_and(|token| token.is_cancelled())
         || kernel::watch::cancelled()
         || crate::progress::cancelled()
+}
+
+/// Combine Meshes: `tools` joined to, cut from or intersected with the mesh `target` one after the
+/// other, each where it is shown. The result takes the target's place, name and placement.
+fn combine_meshes(
+    doc: &Document,
+    st: &mut ModelState,
+    f: &Feature,
+    (target, tools): (&crate::BodyName, &[crate::BodyName]),
+    operation: Operation,
+    // One limit on the work for all the tools together.
+    (keep_tools, mut work): (bool, u64),
+    warning: &mut Option<String>,
+) -> Result<()> {
+    let op = match operation {
+        Operation::Join => BoolOp::Union,
+        Operation::Cut => BoolOp::Cut,
+        Operation::Intersect => BoolOp::Intersect,
+        Operation::NewBody => return Err(DocError::Invalid("meshes are joined, cut or intersected".into())),
+    };
+    let find = |name: &crate::BodyName| st.bodies.iter().position(|b| &b.name == name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")));
+    if tools.is_empty() {
+        return Err(DocError::Invalid("select the mesh bodies to combine with the target".into()));
+    }
+    if tools.contains(target) {
+        return Err(DocError::Invalid("a mesh body cannot be combined with itself".into()));
+    }
+    let index = find(target)?;
+    let source = st.bodies.get(index).ok_or_else(|| DocError::Unknown(format!("body `{target}`")))?;
+    if doc.model_body_component(source) != f.component {
+        return Err(DocError::Invalid("activate the target mesh body's component before combining".into()));
+    }
+    // Using up a part's first placement would take the body from every other one.
+    if let Some(used) = combine_used_parts(doc, st, f).into_iter().find(|used| used.placements > 1) {
+        return Err(DocError::Invalid(format!(
+            "`{}` is placed more than once, and combining it would remove all of its placements: keep the tools",
+            used.tool
+        )));
+    }
+    let world = body_world(doc, source);
+    let mut result = Some(source.body.clone());
+    let mut used: Vec<&crate::BodyName> = Vec::with_capacity(tools.len());
+    for name in tools {
+        let at = find(name)?;
+        let tool = st.bodies.get(at).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
+        let from = body_world(doc, tool);
+        let placed = if from == world {
+            tool.body.clone()
+        } else {
+            let into = crate::mat_inverse(&world).ok_or_else(|| DocError::Invalid(format!("`{target}` is placed where it cannot be combined")))?;
+            kernel::transform_matrix(&tool.body, crate::mat_mul(&into, &from))?
+        };
+        result = match result {
+            Some(body) => {
+                // The target grown by the tools before this one, not the target itself.
+                let count = body.triangle_mesh().map_or(0, |(_, t)| t.len());
+                if !used.is_empty() && count > kernel::MOST_COMBINED_TRIANGLES {
+                    return Err(DocError::Invalid(format!(
+                        "`{target}` combined with the tools before `{name}` has {count} triangles, more than the {} that can be combined: reduce the meshes first or use fewer tools",
+                        kernel::MOST_COMBINED_TRIANGLES
+                    )));
+                }
+                kernel::combine_meshes((&body, target), (&placed, name), op, &mut work)?
+            }
+            // Nothing is left to combine with, but a tool that cannot be used is still refused.
+            None => {
+                kernel::combine_meshes((&source.body, target), (&placed, name), op, &mut work)?;
+                None
+            }
+        };
+        used.push(name);
+    }
+    match result {
+        Some(body) => {
+            let made = ModelBody::new(source.name.clone(), body, source.feature);
+            let slot = st.bodies.get_mut(index).ok_or_else(|| DocError::Unknown(format!("body `{target}`")))?;
+            *slot = made;
+        }
+        None if operation == Operation::Cut => {
+            st.bodies.remove(index);
+            append_warning(warning, format!("nothing is left of `{target}`: the tools cover all of it"));
+        }
+        None => return Err(empty_intersection(f, &[target])),
+    }
+    if !keep_tools {
+        st.bodies.retain(|b| !used.iter().any(|name| &b.name == *name));
+    }
+    Ok(())
 }
 
 pub(crate) fn body_world(doc: &Document, mb: &ModelBody) -> Mat {

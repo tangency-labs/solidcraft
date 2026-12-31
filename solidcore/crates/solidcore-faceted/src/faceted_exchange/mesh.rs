@@ -31,14 +31,16 @@ pub fn weld(
     triangles: &[[u32; 3]],
     tolerance: f64,
 ) -> Result<IndexedFacets, Refusal> {
-    weld_mapped(positions, triangles, tolerance).map(|(welded, _)| welded)
+    weld_mapped(positions, triangles, tolerance, &mut || false).map(|(welded, _)| welded)
 }
 
-/// [`weld`], with the corner each given point became (by index into the welded corners).
+/// [`weld`], with the corner each given point became (by index into the welded corners). `cancel` is
+/// asked now and then whether to stop, which is then a [`Refusal::Limit`].
 pub(crate) fn weld_mapped(
     positions: &[[f64; 3]],
     triangles: &[[u32; 3]],
     tolerance: f64,
+    cancel: &mut dyn FnMut() -> bool,
 ) -> Result<(IndexedFacets, Vec<u32>), Refusal> {
     let width = 2. * tolerance;
     if tolerance <= 0. || !width.is_finite() {
@@ -50,7 +52,10 @@ pub(crate) fn weld_mapped(
     remap
         .try_reserve_exact(positions.len())
         .map_err(|_| Refusal::Limit)?;
-    for &p in positions {
+    for (n, &p) in positions.iter().enumerate() {
+        if n % 1024 == 1023 && cancel() {
+            return Err(Refusal::Limit);
+        }
         if !p.iter().all(|c| c.is_finite()) {
             return Err(Refusal::Invalid);
         }

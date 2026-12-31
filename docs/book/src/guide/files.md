@@ -544,6 +544,18 @@ exactly one of `percentage` or `triangle_count`, an optional `replace_source`, a
 `name` for the history feature. Without `replace_source` the reply's `created_bodies` names the reduced copy; with it the reduced
 mesh keeps the source's name.
 
+Use **Surface → Mesh → Combine Meshes** to join closed mesh bodies into one, cut one from another, or
+keep only what they share. Pick the target body, then the tool bodies, and choose the operation. The
+result stays a mesh, with the target's name, colour and placement; **Keep Tools** leaves the tool bodies
+beside it. Triangles are split exactly where the meshes meet and every other corner stays where it is.
+Walls lying on each other are allowed: two blocks side by side join without a wall between them. The
+result has flat shading. A mesh that passes through itself is taken as all that it encloses. A mesh with
+open edges or with more than 200,000 triangles is refused. Where the meshes meet in very many places the
+panel says that it can take very long and asks whether to continue; **Cancel** stops it at any time. Scripts call `mesh.combine` with `target`, `tools`,
+`operation` (`join`, `cut` or `intersect`) and an optional `keep_tools` and `allow_long` (go on where it can take very long, which is refused otherwise); the reply gives the `body`, its
+`triangles` and `volume_mm3`. A cut that leaves nothing succeeds without these three, as there is no body left. Of a part that
+is placed more than once, only the first placement can be picked.
+
 The **Mesh** section also contains **Convert Mesh**, **Insert Mesh**, and **Save As Mesh**.
 Tools such as Extrude or Hole need a solid and refuse a mesh body. Their message has a **Convert Mesh**
 button, which opens Convert Mesh with that body picked.
