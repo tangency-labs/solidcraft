@@ -606,6 +606,26 @@ fn an_edge_that_could_not_be_measured_is_no_failure() {
     assert_eq!((row.samples, row.tolerances()), (7, [1e-3, 1.0, 0.01, 0.2, 0.3]));
 }
 
+/// With the tool's numbers pinned, the seam picked in the list has one label where it is limited: the
+/// number pinned there gives way to what the row says, the open piece's stays.
+#[test]
+fn a_picked_seam_has_one_label_where_its_number_is_pinned() {
+    let mut h = crate::scenario::Harness::new();
+    sheet(&mut h, "Side", [0.0, 0.0], [20.0, 0.0], 8.0);
+    sheet(&mut h, "Top", [20.3, 0.0], [32.0, 0.0], 5.0);
+    h.settle();
+    h.app.session.selection = ["Side", "Top"].map(|name| solidcraft_engine::Sel::Body { name: name.into() }).to_vec();
+    h.step(&json!({"start": "inspect.continuity"})).unwrap();
+    let pinned = super::shown_marks(&h.app);
+    assert_eq!(pinned.len(), 2, "the seam's gap and the open length: {pinned:?}");
+    let owner = crate::viewport_status::identity(&h.app.session.status_items()[0]);
+    let row = details_now(&h).findings.into_iter().find(|finding| finding.value.starts_with("Gap")).unwrap();
+    crate::viewport_details::dispatch(&mut h.app, &h.ctx, &owner, crate::ui_kit::DetailEvent::Target(row.id));
+    assert_eq!(h.app.tool.as_ref().map(|t| t.cmd), Some("inspect.continuity"), "the tool stays");
+    let shown = super::shown_marks(&h.app);
+    assert_eq!(shown, [(pinned[0].0, row.value), pinned[1].clone()]);
+}
+
 /// What the analysis cannot take is not put in a field, and the status line says why.
 #[test]
 fn a_solid_is_no_side_of_a_seam_between_bodies() {

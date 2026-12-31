@@ -329,18 +329,22 @@ fn continuity_label(app: &SolveApp, seam: &Value) -> String {
 /// Analysis markers: a target with its label. The seam picked in the Continuity details is marked
 /// where it is limited, with the tool and without it.
 fn marks(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
-    if let Some((at, label)) = crate::viewport_details::located(app) {
+    for (at, label) in shown_marks(app) {
         mark(painter, proj, at, &label);
     }
+}
+
+/// What [`marks`] draws, one label at each place: the picked seam's stands for the number pinned
+/// where it is limited.
+fn shown_marks(app: &SolveApp) -> Vec<(Vec3, String)> {
+    let mut shown: Vec<_> = crate::viewport_details::located(app).into_iter().collect();
     if !app.tool.as_ref().is_some_and(|t| matches!(t.cmd, "inspect.minimum_radius" | "inspect.center_of_mass" | "inspect.continuity")) {
         MARKS.with(|m| m.borrow_mut().clear());
-        return;
+        return shown;
     }
-    MARKS.with(|m| {
-        for (at, label) in m.borrow().iter() {
-            mark(painter, proj, *at, label);
-        }
-    });
+    let picked = shown.first().map(|(at, _)| *at);
+    MARKS.with(|m| shown.extend(m.borrow().iter().filter(|(at, _)| Some(*at) != picked).cloned()));
+    shown
 }
 
 /// One marker: a target at `at` with `label` beside it.
