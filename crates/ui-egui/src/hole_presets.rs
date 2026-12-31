@@ -921,6 +921,33 @@ mod tests {
         }
     }
 
+    /// The same for the wall of a counterbore on the far side: its preset brings its own angle, or its
+    /// straight wall, in place of the one in the dialog, and saves nothing for a straight one.
+    #[test]
+    fn hole_presets_keep_the_far_counterbores_wall_angle() {
+        let harness = crate::scenario::Harness::new();
+        let doc = Document::default();
+        let mut dialog = Dialog::for_command(&harness.app, "solid.hole").unwrap();
+        let mut capture = |angle: &str| {
+            let Kind::Hole { opts, .. } = &mut dialog.kind else { panic!("expected Hole") };
+            (opts.all, opts.far, opts.far_diameter, opts.far_depth) = (true, 1, "13 mm".into(), "4 mm".into());
+            opts.far_cb_angle = angle.into();
+            Preset::capture(&dialog, "Far", &doc)
+        };
+        let (straight, leaning) = (capture("").unwrap(), capture(" 2 deg ").unwrap());
+        assert!(capture("90 deg").map_or(true, |p| p.validate_active(&doc).is_err()));
+        assert_eq!(serde_json::to_value(&straight).unwrap()["far"], serde_json::json!({"type": "counterbore", "diameter": "13 mm", "depth": "4 mm"}));
+        let saved = serde_json::to_value(&leaning).unwrap();
+        assert_eq!(saved["far"]["cb_angle"], "2 deg", "{saved}");
+        let read: Preset = serde_json::from_value(saved).unwrap();
+        assert!(read.validate_active(&doc).is_ok() && !read.same_parameters(&straight));
+        for (preset, angle) in [(&straight, ""), (&read, "2 deg"), (&straight, "")] {
+            preset.recall(&mut dialog).unwrap();
+            let Kind::Hole { opts, .. } = &dialog.kind else { panic!("expected Hole") };
+            assert_eq!((opts.far, opts.far_cb_angle.as_str()), (1, angle));
+        }
+    }
+
     /// A parameter pulled in the model stands in the window as its name with its new value
     /// (#41261). The preset keeps the name, as one saved before the pull does.
     #[test]
