@@ -5038,7 +5038,7 @@ mod tests {
         s.refresh();
         assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
         let whole = 700.0 * 60.0 * 7.0;
-        let sliver = 700.0 * (7500.0 - (30.0 * 61600f64.sqrt() + 62500.0 * 0.12f64.asin()) / 2.0);
+        let sliver = 700.0 * (7500.0 - (30.0 * 61600f64.sqrt() + 62500.0 * 0.12f64.det_asin()) / 2.0);
         for (name, volume) in [("B (1) (2)", sliver), ("B (2) (2)", whole - 2.0 * sliver)] {
             let got = solidcraft_kernel::measure(&s.model.state().body(name).unwrap_or_else(|| panic!("no {name}")).body).unwrap();
             assert!((got.volume - volume).abs() < 1e-7 * volume && got.bbox.max.z < 1e-6, "{name}: {got:?}, not {volume}");
