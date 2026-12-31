@@ -1047,7 +1047,9 @@ mod tests {
         super::open_selected(&mut h.app);
         h.frames(4);
         let pick = |h: &mut Harness, name: &str| {
-            h.step(&json!({"widget":"Override"})).unwrap();
+            // Click the visible part of the combo box, not the row's label.
+            assert!(h.widget("Override").is_some());
+            h.step(&json!({"click":{"handle":"dialog:Override"}})).unwrap();
             h.frames(2);
             h.step(&json!({"click":{"handle":format!("dialog:Override:{name}")}})).unwrap();
             h.frames(4);

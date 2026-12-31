@@ -248,7 +248,14 @@ fn body(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut BomPanel) {
     let rows = if selected && ui.available_width() < 290.0 { 2 } else { 1 };
     let footer = crate::ui_kit::Panel::pinned_footer(ui, "bom-actions", rows, |ui| actions(ui, selected));
     let available = ui.available_height().max(1.0);
-    let max = if selected || d.error.is_some() { available * 0.55 } else { available };
+    let max = if selected || d.error.is_some() {
+        // Reserve the two filter rows before splitting the remaining height with the editor.
+        // On a very short panel keep room for both scroll areas.
+        let filters = (2.0 * (ui_kit::row_height() + ui.spacing().item_spacing.y)).min(available * 0.5);
+        filters + (available - filters) * 0.55
+    } else {
+        available
+    };
     let scroll = egui::ScrollArea::vertical().id_salt("report").min_scrolled_height(0.0).max_height(max).show(ui, |ui| report(app, ui, d));
     let row = scroll.inner;
     let report_extent = scroll.content_size.y;
