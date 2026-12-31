@@ -60,6 +60,8 @@ enum Outcome {
     /// The kernel can't build the design as it is.
     Stays(RunsOn),
     Moves(Box<Moved>),
+    /// Too little memory is free to build it ([`room_for`]).
+    NoRoom,
 }
 
 /// The design on its kernel.
@@ -124,6 +126,7 @@ impl Build {
         let (send, outcome) = std::sync::mpsc::channel();
         let (watched, kernel, of, here, validation) = (progress.clone(), trial.kernel.clone(), s.doc.clone(), s.model.clone(), s.validation());
         let (opened, shapes) = (trial.opened.clone(), trial.shapes.clone());
+        let free = solidcraft_kernel::available_memory_bytes();
         let at_end = AtEnd(over.clone(), wake);
         let build = move || {
             // Dropped last: what the window finds then is final.
@@ -133,7 +136,7 @@ impl Build {
                 return;
             }
             let running = watched.clone();
-            let end = watch(running, || outcome_of(&*start, &kernel, Built(&opened, &shapes), &of, &here, validation, quality, &watched));
+            let end = watch(running, || outcome_of(&*start, &kernel, Built(&opened, &shapes), &of, &here, free, validation, quality, &watched));
             if let Some(end) = end.filter(|_| !watched.is_cancelled()) {
                 // The window let the build go: nobody asks.
                 let _ = send.send(end);
@@ -173,13 +176,13 @@ impl Build {
     }
 }
 
-/// Whether twice what a build of a design with the bodies of `state` takes at its most fits into the
-/// `free` memory; not where nobody knows how much is free. A build takes what the program takes by
-/// itself, and [`TIMES_THE_BODIES`] what the bodies it ends with do.
-fn room_for(state: &ModelState, free: Option<u64>) -> bool {
+/// Whether twice what another build of `model` takes at its most fits into the `free` memory; not where
+/// nobody knows how much is free. Measured on eight designs, a build took at most what the program takes
+/// by itself, and [`TIMES_THE_BODIES`] what the bodies of all its steps do.
+fn room_for(model: &Model, free: Option<u64>) -> bool {
     const THE_PROGRAM: u64 = 256 << 20;
-    const TIMES_THE_BODIES: u64 = 8;
-    let takes = (state.retained_bytes() as u64).saturating_mul(TIMES_THE_BODIES).saturating_add(THE_PROGRAM);
+    const TIMES_THE_BODIES: u64 = 7;
+    let takes = (model.bodies_bytes() as u64).saturating_mul(TIMES_THE_BODIES).saturating_add(THE_PROGRAM);
     free.is_some_and(|free| free >= takes.saturating_mul(2))
 }
 
@@ -214,6 +217,7 @@ fn outcome_of(
     opened: Built<'_>,
     of: &Document,
     here: &Model,
+    free: Option<u64>,
     validation: solidcraft_kernel::Validation,
     quality: DisplayQuality,
     watched: &Progress,
@@ -222,6 +226,9 @@ fn outcome_of(
     let asked = Asked { kernel, validation, opened, now: Built(of, &state) };
     if let Some(instead) = asked.known() {
         return Some(Outcome::Stays(RunsOn::solidcore_instead(instead)));
+    }
+    if !room_for(here, free) {
+        return Some(Outcome::NoRoom);
     }
     let answer = apart::built(start, kernel, of, here, validation, watched);
     if watched.is_cancelled() {
@@ -331,12 +338,6 @@ impl Session {
                 self.kernel_trial = Some(trial);
                 return false;
             }
-            if !room_for(&self.model.state(), solidcraft_kernel::available_memory_bytes()) {
-                log::info!("the design is not built on its kernel beside the window: too little memory is free");
-                trial.too_large = Some(self.doc.clone());
-                self.kernel_trial = Some(trial);
-                return false;
-            }
             trial.build = Build::start(&trial, self, quality, wake);
             if trial.build.is_none() {
                 return false;
@@ -360,8 +361,14 @@ impl Session {
         let Some(build) = trial.build.as_ref() else { return };
         let Ok(end) = build.ended(wait) else { return };
         let kernel = trial.kernel.clone();
+        if let (Some(Outcome::NoRoom), Some(trial)) = (&end, &mut self.kernel_trial) {
+            log::info!("the design is not built on {} beside the window: too little memory is free", kernel.name());
+            (trial.build, trial.too_large) = (None, Some(self.doc.clone()));
+            return;
+        }
         self.kernel_trial = None;
         match end {
+            Some(Outcome::NoRoom) => {}
             None => {
                 log::info!("the design stays on solidcore: its build on {} did not end", kernel.name());
                 self.moved_to = None;

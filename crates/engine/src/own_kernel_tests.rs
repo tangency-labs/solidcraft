@@ -633,8 +633,9 @@ fn a_window_shows_a_design_before_it_is_built_on_the_designs_kernel() {
     // Where too little memory is free it isn't built, and asked again only once it is changed.
     let mut s = open();
     add(&mut s, 100.0);
-    let asks_again = solidcraft_kernel::with_available_memory_for_test(Some(64 << 20), || idle_frame(&mut s));
-    assert_eq!((asks_again, s.kernel_trial_progress().is_some(), on(&s)), (false, false, (Some("solidcore"), true, true)));
+    solidcraft_kernel::with_available_memory_for_test(Some(64 << 20), || idle_frame(&mut s));
+    s.settle_kernel_trial(true);
+    assert_eq!((s.kernel_trial_progress().is_some(), on(&s)), (false, (Some("solidcore"), true, true)));
     idle_frame(&mut s);
     assert!(s.kernel_trial_progress().is_none(), "the same design");
     add(&mut s, 200.0);
