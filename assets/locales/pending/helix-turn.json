@@ -1,0 +1,26 @@
+{
+  "ar": {
+    "ui.helix_turn_both": "تدوير طرفي اللولب معًا"
+  },
+  "de": {
+    "ui.helix_turn_both": "Beide Helixenden gemeinsam drehen"
+  },
+  "en": {
+    "ui.helix_turn_both": "Turn both ends together"
+  },
+  "he": {
+    "ui.helix_turn_both": "סיבוב שני הקצוות יחד"
+  },
+  "ja": {
+    "ui.helix_turn_both": "両端を一緒に回転"
+  },
+  "ko": {
+    "ui.helix_turn_both": "양쪽 끝을 함께 회전"
+  },
+  "vi": {
+    "ui.helix_turn_both": "Xoay cả hai đầu cùng nhau"
+  },
+  "zh": {
+    "ui.helix_turn_both": "同时旋转两端"
+  }
+}

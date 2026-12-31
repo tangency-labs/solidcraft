@@ -2361,6 +2361,17 @@ pub fn turn_offset_sides(doc: &mut Document, sketch: u64, curve: &str) {
 /// [`DocError::Invalid`] for a face that is gone or not a cylinder or a cone, a mesh body, the
 /// helix's refusals ([`cad_geom::helix::HelixRefusal`]) and the kernel's.
 pub fn helix_on_face(st: &ModelState, src: &LinkSource) -> Result<(LinkSource, f64, cad_geom::helix::HelixPlacement, WireCurve)> {
+    let (found, size, ask) = helix_request(st, src)?;
+    let placement = cad_geom::helix::place_helix(&ask).map_err(|e| DocError::Invalid(e.to_string()))?;
+    let (curve, interval) = crate::kernel::helix_curve(&placement)?;
+    Ok((found, size, placement, WireCurve { curve, interval }))
+}
+
+/// Resolve the same face and extent for the angle handles without building a spline.
+///
+/// # Errors
+/// As for the face lookup in [`helix_on_face`].
+pub fn helix_request(st: &ModelState, src: &LinkSource) -> Result<(LinkSource, f64, cad_geom::helix::HelixAsk)> {
     use cad_geom::helix::{HelixAsk, HelixEnd as End, HelixInput as Input, RoundSurface};
     use solidcraft_sketch::{HelixDirection, HelixEnd, HelixInput};
     let LinkSource::Helix { body, at, helix } = src else {
@@ -2416,10 +2427,8 @@ pub fn helix_on_face(st: &ModelState, src: &LinkSource) -> Result<(LinkSource, f
         end: end(helix.end),
         clockwise: helix.direction == HelixDirection::Clockwise,
     };
-    let placement = cad_geom::helix::place_helix(&ask).map_err(|e| DocError::Invalid(e.to_string()))?;
-    let (curve, interval) = crate::kernel::helix_curve(&placement)?;
     let found = LinkSource::Helix { body: target.name.clone(), at: q, helix: helix.clone() };
-    Ok((found, size, placement, WireCurve { curve, interval }))
+    Ok((found, size, ask))
 }
 
 /// Curve `ci` of the solved sketch `ss` as its exact pieces in space, in the order its polyline

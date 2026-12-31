@@ -485,6 +485,7 @@ fn a_coil_with_a_sketch_profile_has_no_marker() {
     h.app.dialog.as_mut().expect("a dialog").inputs[0].items = vec![Sel::Profile { sketch, index: 0 }];
     h.frames(2);
     assert!(h.at(&json!({"handle": "primitive:position"})).is_err(), "with a profile picked, no marker");
+    assert!(h.at(&json!({"handle":"coil_start"})).is_err());
     let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     assert_eq!(commands[0].1["sketch"], json!(sketch), "the coil is made from the profile: {:?}", commands[0].1);
 }
@@ -1784,4 +1785,68 @@ fn a_click_on_a_size_arrow_still_picks_under_it() {
     let (at, on_the_arrow) = place("20", None);
     let (_, without_one) = place("10 * 2", Some(at));
     assert!(on_the_arrow.dist(without_one) < 1e-6 && on_the_arrow.dist(Vec3::ZERO) > 5.0, "{on_the_arrow:?} {without_one:?}");
+}
+
+#[test]
+fn coil_turn_keeps_the_parameter_and_undo_restores_both_changes() {
+    let mut h = Harness::new();
+    h.app.run("parameters.add", json!({"name":"phase","expression":"30 deg"})).unwrap();
+    start(&mut h, "solid.coil");
+    for (key, value) in [("diameter", "20"), ("pitch", "8"), ("revolutions", "3"), ("section_size", "2")] {
+        set_size(&mut h, key, value);
+    }
+    let d = h.app.dialog.as_mut().unwrap();
+    d.extra.insert("start_angle".into(), json!("phase"));
+    d.extra.insert("clockwise".into(), json!(true));
+    h.step(&json!({"call":"ui.view","params":{"view":"top"}})).unwrap();
+    h.settle();
+    let from = h.at(&json!({"handle":"coil_start"})).unwrap();
+    let to = h.at(&json!({"world":[0,10,0]})).unwrap();
+    pointer(&mut h, from, Some(true));
+    pointer(&mut h, to, None);
+    assert_ne!(h.app.dialog.as_ref().unwrap().extra["start_angle"], "phase");
+    escape(&mut h);
+    pointer(&mut h, to, Some(false));
+    h.settle();
+    assert_eq!(h.app.dialog.as_ref().unwrap().extra["start_angle"], "phase");
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"drag":[{"handle":"coil_start"},{"world":[0,10,0]}],"steps":12})).unwrap();
+    h.settle();
+    let cmds = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(cmds[0].0, "parameters.change");
+    assert_eq!(cmds[1].1["start_angle"], "phase");
+    assert_eq!(h.app.session.doc.param("phase").unwrap().expr, "30 deg");
+    ok(&mut h);
+    assert_eq!(h.app.session.doc.param("phase").unwrap().expr, "90 deg");
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    let (name, feature) = last(&h);
+    let FeatureKind::Coil { start_angle: Some(angle), clockwise: true, .. } = feature else { panic!("coil") };
+    assert_eq!(angle.to_string(), "phase");
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
+    h.settle();
+    h.step(&json!({"drag":[{"handle":"coil_start"},{"world":[-10,0,0]}],"steps":12})).unwrap();
+    h.settle();
+    ok(&mut h);
+    assert_eq!(h.app.session.doc.param("phase").unwrap().expr, "180 deg");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.doc.param("phase").unwrap().expr, "90 deg");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.doc.param("phase").unwrap().expr, "30 deg");
+}
+
+#[test]
+fn coil_turn_in_a_placed_part_starts_on_its_own_x_and_keeps_formulas() {
+    let mut h = turned_component();
+    start(&mut h, "solid.coil");
+    for (key, value) in [("diameter", "40"), ("pitch", "8"), ("revolutions", "3"), ("section_size", "2")] {
+        set_size(&mut h, key, value);
+    }
+    h.app.dialog.as_mut().unwrap().extra.insert("start_angle".into(), json!("90 deg"));
+    look(&mut h);
+    let actual = h.at(&json!({"handle":"coil_start"})).unwrap();
+    let expected = h.at(&json!({"world":[0,0,30]})).unwrap();
+    assert!((actual[0] - expected[0]).det_hypot(actual[1] - expected[1]) < 1.0, "{actual:?} {expected:?}");
+    h.app.dialog.as_mut().unwrap().extra.insert("start_angle".into(), json!("45 deg + 45 deg"));
+    h.frames(3);
+    assert!(h.at(&json!({"handle":"coil_start"})).is_err());
 }

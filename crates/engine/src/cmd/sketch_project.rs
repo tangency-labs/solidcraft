@@ -1083,7 +1083,7 @@ pub(super) fn owner_frame(s: &Session, doc: &Document, comp: u64) -> solidcraft_
 
 /// The author component and its placement used by [`state_for_sketch`], including a face
 /// attachment's explicit author path. `None` when that placement is gone.
-fn sketch_frame(s: &Session, doc: &Document, id: u64) -> Option<(u64, solidcraft_doc::Mat)> {
+pub(super) fn sketch_frame(s: &Session, doc: &Document, id: u64) -> Option<(u64, solidcraft_doc::Mat)> {
     let comp = doc.sketch_component(id);
     let attachment = doc.feature(id).and_then(|feature| match &feature.kind {
         FeatureKind::Sketch { plane, .. } => super::sketch::face::anchor(plane),

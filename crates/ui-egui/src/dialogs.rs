@@ -1424,8 +1424,10 @@ fn adopt_dialog(app: &mut SolveApp, mut prepared: solidcraft_engine::ComputedCom
     {
         // One command for each To point (#36933), one Undo for all the copies.
         prepared.coalesce_undo("Move/Copy Sketch Entities");
-    } else if crate::canvas::pattern_handles::parameter_change(app, d).is_some() {
-        // The parameter a pattern's handle pulled, and the pattern (#41262).
+    } else if crate::canvas::pattern_handles::parameter_change(app, d).is_some()
+        || crate::canvas::helix_turn::split(app, d).is_some_and(|(_, changes)| !changes.is_empty())
+    {
+        // Apply the pulled parameters with the feature in one undo step.
         prepared.one_undo_step();
     }
     let before = (app.session.doc.clone(), crate::undo_merge::UndoMark::of(&app.session.undo));
@@ -10344,6 +10346,7 @@ fn complete_dialog(app: &mut SolveApp, ctx: &egui::Context, mut d: Dialog, compl
         }
     }
     if applied {
+        crate::canvas::helix_turn::settle(&mut d);
         crate::dialog_pulled_parameter::settle(&mut d);
         crate::hole_params::settle(&mut d.kind);
     }
@@ -12804,6 +12807,10 @@ fn with_lengths_in_unit(app: &SolveApp, mut d: Dialog) -> Dialog {
 }
 
 fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(String, Value)>, String> {
+    if let Some((own, mut changes)) = crate::canvas::helix_turn::split(app, d) {
+        changes.extend(commands_for_apply(app, &own, preview)?);
+        return Ok(changes);
+    }
     // A pattern's handle pulled a parameter: its new value goes first, and the pattern keeps the
     // parameter's name (#41262).
     if let Some((named, change)) = crate::canvas::pattern_handles::parameter_change(app, d) {

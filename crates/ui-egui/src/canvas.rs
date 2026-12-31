@@ -24,6 +24,7 @@ use crate::dialogs::{Dialog, Kind, Shown};
 use crate::viewport::{Proj, projected_polygon};
 use solidcraft_theme::Tokens;
 
+pub(crate) mod helix_turn;
 mod main_size;
 #[cfg(test)]
 mod main_size_tests;
@@ -895,6 +896,9 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
     }
     // A base shape: an arrow for each size (#41195).
     let size_arrows = size_arrows::show(app, ui, painter, proj, &mut d, grid_ctx);
+    if matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::Helix(_)) | Kind::Primitive { cmd: "solid.coil", .. }) {
+        helix_turn::show(app, ui, painter, proj, &mut d, &size_arrows);
+    }
     // A cylinder's (or a cone's) distances from its reference edges (#6380) are shown and typed on
     // the canvas, as a hole's, then its placement handles drawn.
     if matches!(d.kind, Kind::Primitive { cmd, .. } if crate::hole_refs::stands(cmd)) {

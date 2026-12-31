@@ -45,7 +45,7 @@ fn end_of(p: &Value, key: &str, cmd: &str) -> Result<HelixEnd> {
     }
 }
 
-fn helix(s: &mut Session, p: &Value) -> Result<Value> {
+fn request(p: &Value) -> Result<(LinkSource, Option<String>)> {
     let cmd = "sketch.helix";
     let at = p.get("face").and_then(vec3).ok_or_else(|| bad(cmd, "`face` must be a point [x,y,z] on a cylindrical or conical face"))?;
     let body = str_(p, "body").unwrap_or("").to_string();
@@ -85,7 +85,34 @@ fn helix(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => Some(v.as_str().filter(|l| !l.is_empty()).ok_or_else(|| bad(cmd, "`link` must be the id of a helix's link"))?.to_string()),
     };
     let spec = HelixSpec { input, turns, pitch, start, end, direction };
-    let src = LinkSource::Helix { body, at, helix: Box::new(spec) };
+    Ok((LinkSource::Helix { body, at, helix: Box::new(spec) }, link))
+}
+
+impl Session {
+    /// Where the active sketch's stored link points are shown, including an explicit author path.
+    pub fn helix_frame(&self) -> Option<solidcraft_doc::Mat> {
+        let doc = super::sketch_project::placed_candidate(self, &self.doc);
+        Some(super::sketch_project::sketch_frame(self, &doc, self.active_sketch?)?.1)
+    }
+
+    /// The angle handles use the command's local face, before the sketch. In particular the
+    /// direction for zero degrees is chosen in that frame, never from a rotated world axis.
+    pub fn helix_turns(&self, params: &Value) -> Option<cad_geom::helix::HelixAsk> {
+        let id = self.active_sketch?;
+        let local = crate::frames::to_local(self, "sketch.helix", params).ok()?;
+        let (src, _) = request(local.as_ref().unwrap_or(params)).ok()?;
+        let doc = super::sketch_project::placed_candidate(self, &self.doc);
+        let before = self.model.state_before(id);
+        let named: Vec<&str> = src.bodies().into_iter().filter(|b| !b.is_empty()).collect();
+        let st = super::sketch_project::state_for_sketch(self, &doc, id, &before, &named).ok()?;
+        let (_, _, ask) = solidcraft_doc::project::helix_request(&st, &src).ok()?;
+        Some(ask)
+    }
+}
+
+fn helix(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "sketch.helix";
+    let (src, link) = request(p)?;
     let report = |st: &solidcraft_doc::ModelState, src: &LinkSource| solidcraft_doc::project::helix_on_face(st, src).map(|r| r.2);
     let (made, placed) = match link {
         None => {
