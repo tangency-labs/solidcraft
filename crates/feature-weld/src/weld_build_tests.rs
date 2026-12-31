@@ -392,6 +392,21 @@ fn a_groove_with_its_own_fillet_behind_tells_only_a_pick_neither_side_reads() {
     }
 }
 
+/// A fixed point in `line` and in `hole` alike is read in neither: a fillet reads the edges and
+/// faces of `line` only, so the point is told left out, once, beside the joint of the two faces.
+#[test]
+fn a_fixed_point_in_line_and_in_hole_is_told_left_out() {
+    let web = block([-4.0, -20.0, 8.0], [4.0, 20.0, 40.0]);
+    let base = block([-30.0, -20.0, 0.0], [30.0, 20.0, 8.0]);
+    let (w, b) = ([-4.0, -15.0, 20.0], [-15.0, -15.0, 8.0]);
+    let point =
+        WeldPick { point: Some([-15.0, 10.0, 8.0]), edge: None, face: None, body: None, index: None, name: None, from_edges: None, source: None };
+    let line = vec![face("Web", face_at(&web, [1.0, 0.0, 0.0], w), w), face("Base", face_at(&base, UP, b), b), point.clone()];
+    let s = saved("fillet", &[("z", 5.0)], vec![("line", line), ("hole", vec![point])], |s| s.size_by_leg = true);
+    let got = build_weld(&s, &[("Web", &web), ("Base", &base)]).unwrap();
+    assert!(got.notices.contains(&WeldNotice::PicksSkipped { count: 1 }), "{:?}", got.notices);
+}
+
 /// Blended toes on a fillet (ISO 2553:2019 Table 3 No. 4, his go of 18 Dec): legs 5 on a T,
 /// flat, each toe run out 2 over its part by the circle tangent to the part and to the face
 /// (`prism::fill`'s run-out): the section's area in closed form, all along the 40 of the T. A
