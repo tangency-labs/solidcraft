@@ -179,6 +179,7 @@ pub fn stored(get: impl Fn(&str) -> Option<String>) -> Option<String> {
     get(STORAGE_KEY)
 }
 
+pub(crate) mod axis_orbit;
 #[cfg(test)]
 #[path = "prefs_button_job_lists_tests.rs"]
 mod button_job_lists_tests;
@@ -741,6 +742,8 @@ pub const DIMENSION_STEP_DEG: std::ops::RangeInclusive<f64> = 0.001..=180.0;
 
 /// How far a sketch dimension's text may be scaled (Preferences › Sketch › Dimension text size).
 pub const DIMENSION_TEXT_SCALE: std::ops::RangeInclusive<f32> = 0.5..=2.5;
+/// The `sketch_line_scale` values Preferences › Sketch offers and sketch curves honour (#12374).
+pub const SKETCH_LINE_SCALE: std::ops::RangeInclusive<f32> = 1.0..=3.0;
 
 /// The widths Preferences › Appearance offers for the edge under the pointer, in points (#22042).
 pub const HOVER_EDGE_WIDTH: std::ops::RangeInclusive<f32> = 1.0..=6.0;
@@ -832,6 +835,40 @@ fn same_orientation(a: Camera, b: Camera) -> bool {
     let near = 0.5_f64.to_radians().det_cos();
     let ((ar, au, ab), (br, bu, bb)) = (a.basis(), b.basis());
     ar.dot(br) > near && au.dot(bu) > near && ab.dot(bb) > near
+}
+
+/// The key held for fine steps in a value field (Preferences, Design: "Key for fine steps", #37117).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FineStepKey {
+    Shift,
+    Ctrl,
+    /// The default. A saved value this version doesn't know reads as this.
+    #[default]
+    #[serde(other)]
+    Alt,
+}
+
+impl FineStepKey {
+    pub const ALL: [Self; 3] = [Self::Alt, Self::Shift, Self::Ctrl];
+
+    /// The choice as `ui.prefs` and the saved preferences spell it.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Alt => "alt",
+            Self::Shift => "shift",
+            Self::Ctrl => "ctrl",
+        }
+    }
+
+    /// The key's name on this computer's keyboard. `Ctrl` is the Control key on a Mac too.
+    fn label(self) -> String {
+        match self {
+            Self::Alt => crate::ui_kit::chord_label("Alt"),
+            Self::Shift => crate::ui_kit::chord_label("Shift"),
+            Self::Ctrl => if cfg!(target_os = "macos") { "Control" } else { "Ctrl" }.to_owned(),
+        }
+    }
 }
 
 /// How the offer to stand a file up is made when its header names no program known to save Y up
@@ -1211,6 +1248,26 @@ pub fn grid_draw_context(p: &Prefs, doc_units: &str, viewport_height_px: f64) ->
 pub fn dimension_text_scale(p: &Prefs) -> f32 {
     if accepted::dimension_text_scale(p) { p.dimension_text_scale } else { 1.0 }
 }
+
+/// The factor sketch curves are drawn thicker by: the preference, or 1 when a saved value is
+/// outside the accepted range (a hand edit).
+fn sketch_line_scale(p: &Prefs) -> f32 {
+    if accepted::sketch_line_scale(p) { p.sketch_line_scale } else { 1.0 }
+}
+
+/// How wide a sketch curve is drawn whose usual width is `usual`.
+pub fn sketch_line_width(p: &Prefs, usual: f32) -> f32 {
+    usual * sketch_line_scale(p)
+}
+
+/// How wide a highlight over a sketch curve is drawn whose usual width is `usual`: as much wider
+/// as the curve beneath it is, so the highlight always covers it.
+pub fn sketch_highlight_width(p: &Prefs, usual: f32) -> f32 {
+    usual + SKETCH_CURVE_WIDTH * (sketch_line_scale(p) - 1.0)
+}
+
+/// The usual width of a sketch's own solid curves, in points.
+pub const SKETCH_CURVE_WIDTH: f32 = 2.0;
 
 /// How wide the edge under the pointer is drawn: the preference, or 2 when a saved value is
 /// outside the accepted range (a hand edit).
@@ -1754,6 +1811,8 @@ impl Snapshot {
         let thread_sizes = std::mem::take(&mut app.preferences.thread_sizes);
         // The Drawn name Add Drawing Revision remembers is written outside the dialog: Cancel keeps it.
         let revision_drawn_last = std::mem::take(&mut app.preferences.revision_drawn_last);
+        // The user's own finishes are edited in the Finish list, not this dialog.
+        let own_finishes = std::mem::take(&mut app.preferences.own_finishes);
         let library_favorites = std::mem::take(&mut app.preferences.library_favorites);
         let library_recent = std::mem::take(&mut app.preferences.library_recent);
         app.preferences = self.prefs;
@@ -1773,6 +1832,7 @@ impl Snapshot {
         app.preferences.my_library_folder = my_library_folder;
         app.preferences.thread_sizes = thread_sizes;
         app.preferences.revision_drawn_last = revision_drawn_last;
+        app.preferences.own_finishes = own_finishes;
         app.preferences.library_favorites = library_favorites;
         app.preferences.library_recent = library_recent;
         app.plugin_themes.signature = None;
@@ -1870,6 +1930,7 @@ impl Snapshot {
             held.my_library_folder.clone_from(&app.preferences.my_library_folder);
             held.thread_sizes.clone_from(&app.preferences.thread_sizes);
             held.revision_drawn_last.clone_from(&app.preferences.revision_drawn_last);
+            held.own_finishes.clone_from(&app.preferences.own_finishes);
             held.library_favorites.clone_from(&app.preferences.library_favorites);
             held.library_recent.clone_from(&app.preferences.library_recent);
             held == app.preferences
@@ -1958,6 +2019,7 @@ pub(crate) fn held_overlay(app: &SolveApp) -> Option<serde_json::Map<String, ser
     prefs.my_library_folder.clone_from(&app.preferences.my_library_folder);
     prefs.thread_sizes.clone_from(&app.preferences.thread_sizes);
     prefs.revision_drawn_last.clone_from(&app.preferences.revision_drawn_last);
+    prefs.own_finishes.clone_from(&app.preferences.own_finishes);
     prefs.library_favorites.clone_from(&app.preferences.library_favorites);
     prefs.library_recent.clone_from(&app.preferences.library_recent);
     let mut shortcut_box = app.sbox.prefs();
@@ -2107,15 +2169,22 @@ fn follow_row(app: &mut SolveApp, ui: &mut egui::Ui) {
 /// search box. The choice applies at once, like the other preferences.
 fn ui_font_row(app: &mut SolveApp, ui: &mut egui::Ui) {
     let builtin = tr!("sketch_text.builtin_font", family = "IBM Plex Sans");
-    let current = if app.preferences.ui_font.trim().is_empty() { builtin.clone() } else { app.preferences.ui_font.clone() };
+    let current = if app.preferences.ui_font.trim().is_empty() {
+        builtin.clone()
+    } else {
+        crate::sketch_text::shown_family(&app.preferences.ui_font).to_owned()
+    };
     let families = crate::sketch_text::families(ui.ctx());
     let mut values = vec![(String::new(), builtin.clone(), "prefs:font_builtin".to_string())];
     if let Some(families) = &families {
-        values.extend(families.iter().map(|family| (family.clone(), family.clone(), format!("prefs:font:{family}"))));
+        values.extend(
+            families.iter().map(|family| (family.clone(), crate::sketch_text::shown_family(family).to_owned(), format!("prefs:font:{family}"))),
+        );
     }
     let options: Vec<_> = values.iter().map(|(value, label, handle)| ui_kit::SearchOption { value, label, handle: Some(handle) }).collect();
     let chosen = ui_kit::named_control(ui, app.tr_label("Interface font"), |ui| {
-        let mut preview = crate::font_preview::FontDropdownPreview::new(ui.ctx(), crate::font_preview::BuiltinFont::Interface);
+        let mut preview =
+            crate::font_preview::FontDropdownPreview::new(ui.ctx(), crate::font_preview::BuiltinFont::Interface, app.preferences.ui_font.trim());
         ui_kit::searchable_dropdown_with_painter(
             ui,
             "pref_ui_font",
@@ -3221,6 +3290,7 @@ impl solidcraft_ui_kit::prefs_navigation_page::PrefsHost for SolveApp {
     }
     fn orbit_key_rows(&mut self, ui: &mut egui::Ui) {
         level_key::row(self, ui, &Tokens::get());
+        axis_orbit::row(self, ui);
     }
     fn platform_delivers(&self, option: solidcraft_ui_kit::prefs_navigation_page::PlatformOption) -> bool {
         use solidcraft_ui_kit::prefs_navigation_page::PlatformOption;
@@ -4873,6 +4943,7 @@ pub fn migrate(mut p: Prefs) -> Prefs {
         p.library_favorites = p.library_favorites.into_iter().filter(|id| Picks::keeps(id)).take(MAX_FAVORITES).collect();
         p.library_recent = p.library_recent.into_iter().filter(|id| Picks::keeps(id)).take(MAX_RECENT).collect();
     }
+    p.own_finishes = crate::finish_field::kept(p.own_finishes);
     if !p.joint_rotation_coarse.is_finite() || !(0.001..=180.0).contains(&p.joint_rotation_coarse) {
         p.joint_rotation_coarse = 10.0;
     }
@@ -4888,11 +4959,17 @@ pub fn migrate(mut p: Prefs) -> Prefs {
     if !HOME_FIT_SIZE.contains(&p.navigation.home_fit_size) {
         p.navigation.home_fit_size = Prefs::default().navigation.home_fit_size;
     }
+    if !accepted::drag_arrow_scale(&p) {
+        p.drag_arrow_scale = Prefs::default().drag_arrow_scale;
+    }
     if !accepted::constraint_glyph_scale(&p) {
         p.constraint_glyph_scale = Prefs::default().constraint_glyph_scale;
     }
     if !accepted::dimension_text_scale(&p) {
         p.dimension_text_scale = Prefs::default().dimension_text_scale;
+    }
+    if !accepted::sketch_line_scale(&p) {
+        p.sketch_line_scale = Prefs::default().sketch_line_scale;
     }
     if !accepted::hover_edge_width(&p) {
         p.hover_edge_width = Prefs::default().hover_edge_width;
@@ -5204,6 +5281,19 @@ fn prepare_preferences(
             }
         }
     }
+    if let Some(value) = p.get("own_finishes") {
+        use crate::finish_field::{MAX_OWN, MAX_OWN_CHARS, keeps};
+        let rows = value.as_array().filter(|rows| rows.len() <= MAX_OWN);
+        let rows = rows.ok_or_else(|| format!("`own_finishes` must be an array of at most {MAX_OWN} finishes"))?;
+        for (i, row) in rows.iter().enumerate() {
+            if !row.as_str().is_some_and(keeps) {
+                return Err(format!("`own_finishes[{i}]` must be one line of text, at most {MAX_OWN_CHARS} characters, with no space around it"));
+            }
+            if rows.iter().take(i).any(|before| before == row) {
+                return Err(format!("`own_finishes[{i}]` is in the list twice"));
+            }
+        }
+    }
     // Saved preferences read an unknown mode as the default; asked for here, it is an error.
     if let Some(v) = p.get("color_vision")
         && v.as_str().and_then(solidcraft_theme::ColorVision::from_id).is_none()
@@ -5222,6 +5312,11 @@ fn prepare_preferences(
     }
     if let Some(value) = p.get("navigation_bar") {
         crate::navigation_bar::validate(value)?;
+    }
+    if let Some(v) = p.get("fine_step_key")
+        && !FineStepKey::ALL.iter().any(|c| v.as_str() == Some(c.id()))
+    {
+        return Err("`fine_step_key` must be alt, shift or ctrl".into());
     }
     if let Some(v) = p.get("stand_up_unknown")
         && !StandUpUnknown::ALL.iter().any(|c| v.as_str() == Some(c.id()))
@@ -5307,11 +5402,17 @@ fn prepare_preferences(
     if !HOME_FIT_SIZE.contains(&new.navigation.home_fit_size) {
         return Err("`home_fit_size` must be 0.1…1".into());
     }
+    if !accepted::drag_arrow_scale(&new) {
+        return Err("`drag_arrow_scale` must be 1…2".into());
+    }
     if !accepted::constraint_glyph_scale(&new) {
         return Err("`constraint_glyph_scale` must be 1…3".into());
     }
     if !accepted::dimension_text_scale(&new) {
         return Err("`dimension_text_scale` must be 0.5…2.5".into());
+    }
+    if !accepted::sketch_line_scale(&new) {
+        return Err("`sketch_line_scale` must be 1…3".into());
     }
     if !accepted::hover_edge_width(&new) {
         return Err("`hover_edge_width` must be 1…6".into());
@@ -8701,10 +8802,12 @@ mod tests {
         let fields = [
             ("default_units", json!("ft"), PAGE_DESIGN),
             ("default_projection", json!("first"), PAGE_DESIGN),
+            ("warn_other_projection", json!(true), PAGE_DESIGN),
             ("length_decimals", json!(5), PAGE_DESIGN),
             ("angle_decimals", json!(4), PAGE_DESIGN),
             ("parameter_list_rows", json!(75), PAGE_DESIGN),
             ("step_values", json!(true), PAGE_DESIGN),
+            ("fine_step_key", json!("shift"), PAGE_DESIGN),
             ("value_boxes_in_view", json!(false), PAGE_DESIGN),
             ("up_axis", json!("y"), PAGE_DESIGN),
             ("offer_stand_up", json!(false), PAGE_DESIGN),
@@ -8797,6 +8900,7 @@ mod tests {
             ("joint_rotation_fine", json!(0.2), PAGE_TOOLS),
             ("drive_joints_ghost", json!(false), PAGE_TOOLS),
             ("measure_axis_distances", json!(false), PAGE_TOOLS),
+            ("drag_arrow_scale", json!(2.0), PAGE_TOOLS),
             ("network_locations", json!(true), PAGE_GENERAL),
             ("network_hosts", json!(["files.studio"]), PAGE_GENERAL),
             ("nav_bridge_enabled", json!(true), PAGE_MOUSE3D),
@@ -8815,6 +8919,7 @@ mod tests {
             ("sketch_conflict_colour", json!(false), PAGE_SKETCH),
             ("hide_constraint_glyphs_zoomed_out", json!(false), PAGE_SKETCH),
             ("constraint_glyph_scale", json!(2.0), PAGE_SKETCH),
+            ("sketch_line_scale", json!(2.0), PAGE_SKETCH),
             ("suppress_sketch_snap", json!(ModifierCombo::NONE), PAGE_SKETCH),
             ("sketch_state_icons", json!(false), PAGE_SKETCH),
             ("sketch_state_marks", json!(true), PAGE_SKETCH),
@@ -9336,6 +9441,28 @@ mod tests {
         let built_in_row = solidcraft_engine::io::library::PlaceRow { place: solidcraft_engine::io::library::Place::BuiltIn, read_only: true };
         app.preferences.library_places.push(built_in_row);
         super::set(&mut app, &json!({"length_decimals": 3})).unwrap();
+    }
+
+    /// #36066: the user's own finishes are saved and read back in their order and survive every page
+    /// reset. An entry the list can't hold is dropped alone on load; `ui.prefs` refuses it instead.
+    #[test]
+    fn own_finishes_survive_a_save_page_resets_and_an_entry_that_does_not_read() {
+        use serde_json::json;
+        let p = super::lenient(&json!({"length_decimals": 4, "own_finishes": ["ZINGAGE", 5, "", "BRUT", "ZINGAGE", null]}));
+        assert_eq!(p.length_decimals, 4);
+        assert_eq!(p.own_finishes, ["ZINGAGE", "BRUT"]);
+
+        let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        super::set(&mut app, &json!({"own_finishes": ["ZINGAGE", "BRUT"]})).unwrap();
+        for bad in [json!("BRUT"), json!([5]), json!([" BRUT"]), json!(["BRUT", "BRUT"]), json!(vec!["x"; 65])] {
+            assert!(super::set(&mut app, &json!({"own_finishes": bad})).unwrap_err().contains("own_finishes"), "{bad}");
+        }
+        for page in 0..super::PAGES.len() {
+            super::reset_preferences(&mut app.preferences, page);
+        }
+        let mut other = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        other.load_prefs(&app.prefs());
+        assert_eq!(other.preferences.own_finishes, ["ZINGAGE", "BRUT"]);
     }
 
     /// The starred and recent library entries are saved and read back and survive every page reset.
@@ -14167,6 +14294,34 @@ mod tests {
         assert!(crate::scenario::rect_of("dialog:table:space_mouse_buttons:viewport").is_some());
     }
 
+    /// #38987: while the driver's profile turns axes off, a note above the axis table names the
+    /// motions to switch on there, whichever motions the rows read; with every axis on there is no note.
+    #[test]
+    fn mouse3d_axes_name_the_motions_the_drivers_profile_turns_off() {
+        use crate::space_mouse::DriverMapping;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.space_mouse.mapping = Some(DriverMapping::default());
+        h.call("ui.resize", json!({"width":1600,"height":4000}));
+        h.call("ui.prefs", json!({"language":"en","open":"3D mouse"}));
+        h.frames(4);
+        assert!(crate::scenario::rect_of("prefs:space_mouse_axes_off").is_none());
+
+        let mut mapping = DriverMapping::default();
+        mapping.axes[4].enabled = false;
+        mapping.axes[5].enabled = false;
+        h.app.space_mouse.mapping = Some(mapping);
+        // Rows 5 and 6 are off; row 6 reads the motion of row 1, and row 1 that of row 6.
+        h.app.preferences.space_mouse_axis_source = [5, 1, 2, 3, 4, 0];
+        h.frames(4);
+        let note = crate::scenario::rect_of("prefs:space_mouse_axes_off").expect("a note");
+        let table = crate::scenario::rect_of("dialog:table:space_mouse_axes:viewport").expect("the axis table");
+        assert!(note.bottom() <= table.top() + 1.0, "{note:?} is above {table:?}");
+        let nodes = &h.output.accesskit_update.as_ref().unwrap().nodes;
+        let texts: Vec<&str> = nodes.iter().filter_map(|(_, node)| node.value().or(node.label())).collect();
+        assert!(texts.iter().any(|text| text.contains("Rotation Y, Rotation Z.")), "{texts:?}");
+    }
+
     #[test]
     fn navigation_dropdown_escape_retains_live_edits_then_cancels_the_snapshot() {
         for theme in ["light", "dark"] {
@@ -15518,7 +15673,7 @@ mod tests {
         for (close, reopen) in [(Some("cancel"), false), (Some("ok"), false), (Some("cancel"), true), (None, false)] {
             h.call("ui.prefs", json!({"open": "Design"}));
             h.frames(3);
-            h.step(&json!({"widget": "Choose File…"})).unwrap();
+            h.step(&json!({"widget": "Choose File…", "near": "Template for new part drawings"})).unwrap();
             h.frames(2);
             assert!(h.app.file_picker_busy(), "the picker waits");
             if let Some(button) = close {
@@ -16095,6 +16250,38 @@ mod tests {
         }
         assert_eq!(app.preferences.constraint_glyph_scale, 2.0, "a refused value changes nothing");
         assert_eq!(migrate(lenient(&json!({"constraint_glyph_scale": 40.0}))).constraint_glyph_scale, 1.0);
+    }
+
+    /// Drag arrows keep their size unless a larger one is chosen (#38924); `ui.prefs` takes only
+    /// the offered range, and a hand-edited file out of it reads as the default.
+    #[test]
+    fn drag_arrow_size_defaults_to_the_old_size_and_stays_in_range() {
+        assert_eq!(Prefs::default().drag_arrow_scale, 1.0);
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        set(&mut app, &json!({"drag_arrow_scale": 1.5})).unwrap();
+        for bad in [0.5, 2.5, -1.0] {
+            assert!(set(&mut app, &json!({"drag_arrow_scale": bad})).is_err(), "{bad} is refused");
+        }
+        assert_eq!(app.preferences.drag_arrow_scale, 1.5, "a refused value changes nothing");
+        assert_eq!(migrate(lenient(&json!({"drag_arrow_scale": 40.0}))).drag_arrow_scale, 1.0);
+    }
+
+    /// Sketch curves keep their width unless a larger one is chosen (#12374); `ui.prefs` takes only
+    /// the offered range, and a hand-edited file out of it reads as the default.
+    #[test]
+    fn sketch_line_thickness_defaults_to_the_old_width_and_stays_in_range() {
+        assert_eq!(Prefs::default().sketch_line_scale, 1.0);
+        assert_eq!(super::sketch_line_width(&Prefs::default(), 1.2), 1.2);
+        assert_eq!(super::sketch_highlight_width(&Prefs::default(), 3.5), 3.5);
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        set(&mut app, &json!({"sketch_line_scale": 2.0})).unwrap();
+        for bad in [0.5, 3.5, -1.0] {
+            assert!(set(&mut app, &json!({"sketch_line_scale": bad})).is_err(), "{bad} is refused");
+        }
+        assert_eq!(app.preferences.sketch_line_scale, 2.0, "a refused value changes nothing");
+        assert_eq!(migrate(lenient(&json!({"sketch_line_scale": 40.0}))).sketch_line_scale, 1.0);
+        let by_hand = Prefs { sketch_line_scale: f32::NAN, ..Default::default() };
+        assert_eq!(super::sketch_line_width(&by_hand, 2.0), 2.0);
     }
 
     /// A hand-edited view animation speed out of 0.25…4 reads as the default, as the wheel zoom
@@ -16763,7 +16950,7 @@ mod graphics_preset_tests {
             let mut h = crate::scenario::Harness::new();
             h.call("ui.prefs", json!({"theme":theme,"language":"en"}));
             h.call("ui.prefs", json!({"open":"Graphics"}));
-            for (index, (_, label)) in crate::navigation_slots::VISUAL_STYLES.into_iter().enumerate() {
+            for (index, (label, _)) in crate::navigation_slots::visual_style_options().into_iter().enumerate() {
                 click_graphics(&mut h, "Visual style", "prefs:visual_style");
                 h.step(&json!({"click":{"handle":format!("dialog:Visual style:{label}")}})).unwrap();
                 h.frames(3);
@@ -17032,6 +17219,34 @@ mod perspective_fov_tests {
             h.app.preferences.perspective_fov
         );
         h.call("ui.prefs", json!({"button": "ok"}));
+    }
+
+    /// A size shown in percent is typed in percent (#38924): 150 is one and a half times, and a
+    /// value past the end keeps to it, 200 % for the drag arrows and 300 % for the constraint glyphs.
+    #[test]
+    fn sizes_shown_in_percent_are_typed_in_percent() {
+        type Size = fn(&Prefs) -> f32;
+        let sizes: [(&str, &str, Size, f32); 2] = [
+            ("Tools", "prefs:drag_arrow_size", |p| p.drag_arrow_scale, 2.0),
+            ("Sketch", "prefs:constraint_glyph_size", |p| p.constraint_glyph_scale, 3.0),
+        ];
+        let mut h = crate::scenario::Harness::new();
+        for (page, handle, size, largest) in sizes {
+            for (typed, scale) in [("150", 1.5), ("125%", 1.25), ("900", largest), ("1", 1.0)] {
+                h.call("ui.prefs", json!({"open": page}));
+                h.frames(4);
+                reveal_preference(&mut h, handle);
+                let control = crate::scenario::rect_of(handle).expect("the size slider");
+                let value = pos2(control.right() - 10.0, control.center().y);
+                press(&mut h, value, true);
+                press(&mut h, value, false);
+                h.app.synthetic.push(Event::Text(typed.into()));
+                h.app.synthetic.push(Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+                h.frames(3);
+                assert_eq!(size(&h.app.preferences), scale, "{handle}: typed {typed}");
+                h.call("ui.prefs", json!({"button": "ok"}));
+            }
+        }
     }
 
     /// `ui.prefs {perspective_fov}` takes 15° to 90° in radians and refuses anything else, changing
