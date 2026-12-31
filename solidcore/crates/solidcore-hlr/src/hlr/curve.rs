@@ -642,6 +642,8 @@ pub(crate) fn de_boor(p: usize, knots: &[f64], ctrl: &[[f64; 4]], t: f64) -> Vec
 
 /// The circle a curve lies on, if it is one: centre, unit normal, radius. Checked at many
 /// parameters against `tol` (relative to the radius), so rational circle splines are recognised.
+/// A curve so nearly straight that the rounding of its distance from the centre is past `tol` is
+/// none.
 pub(crate) fn as_circle(c: &C3, tol: f64) -> Option<(Vec3, Vec3, f64)> {
     match c {
         C3::Arc { o, x, y, r, .. } if (r[0] - r[1]).abs() <= tol * r[0] => {
@@ -683,7 +685,9 @@ pub(crate) fn as_circle(c: &C3, tol: f64) -> Option<(Vec3, Vec3, f64)> {
                     .max((p - centre).dot(normal).abs())
             };
             let n = (2 * degree + 3).max(9);
-            let mut d = 0f64;
+            // A distance from the centre is a difference of lengths near r, each rounded by a few
+            // units in r's last place: a point measured on the circle is on it only to that.
+            let mut d = 8. * f64::EPSILON * r;
             for w in c.breaks().windows(2) {
                 let (Some(&s0), Some(&s1)) = (w.first(), w.get(1)) else {
                     continue;
