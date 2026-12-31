@@ -16690,8 +16690,10 @@ fn a_flat_saved_by_0_76_0_without_its_tear_beside_a_leg_gets_it_when_opened() {
 /// A 60 x 60 plate, T 2, R 2, its flanges inside on the edges at x = 60 (bent `a`) and y = 60
 /// (bent `b`), 20 high from the outer sharp: each bend starts (R + T)·tan(angle / 2) inside its
 /// edge. The cases are the issue's, at K 0.44 and at K 0.31, each gap from 1 down to 0.2. Where a
-/// wall still runs into the other bend (angles far apart, or a small gap), the corner says so
-/// rather than overlapping without a word; flanges bent alike, and the near angles at gap 1, don't.
+/// wall still runs into the other bend in the flat (angles far apart, or a small gap and K), the
+/// tear stops short and the corner says so rather than joining the bends without a word; a tear
+/// that reaches the crossing says nothing. 30° / 120° stops short at every gap; flanges bent
+/// alike, and near angles at gap 1, reach it.
 #[test]
 fn a_torn_corner_between_flanges_of_different_angles_is_parted_to_where_the_bends_start() {
     let cases = [(90.0, 90.0), (60.0, 90.0), (45.0, 90.0), (80.0, 90.0), (30.0, 75.0), (30.0, 120.0)];
@@ -16707,16 +16709,15 @@ fn a_torn_corner_between_flanges_of_different_angles_is_parted_to_where_the_bend
                 let outline: Vec<Vec<[f64; 2]>> = serde_json::from_value(flat(&mut s)["outline"].clone()).unwrap_or_default();
                 let short = outline.iter().flatten().map(|p| cad_values::Vec2::new(p[0], p[1]).dist(crossing)).fold(f64::INFINITY, f64::min);
                 eprintln!("CASE {what}: short {short:.4}, warned {warned:?}");
-                let overlaps = warned.iter().any(|w| w.contains("a larger gap parts them"));
+                let joined = warned.iter().any(|w| w.contains("its bends stay joined in the flat"));
+                assert_eq!(short > 1e-6, joined, "{what}: the tear stops {short} short of {crossing:?}; {warned:?}");
+                assert!(warned.iter().all(|w| w.contains("its bends stay joined in the flat")), "{what}: {warned:?}");
                 if (a, b) == (30.0, 120.0) {
-                    assert!(overlaps, "{what}: {warned:?}");
-                } else {
-                    assert!(short < 1e-6, "{what}: the tear stops {short} short of {crossing:?}");
+                    assert!(joined, "{what}: {warned:?}");
                 }
                 if a == b || (gap == 1.0 && b - a <= 45.0) {
-                    assert!(warned.is_empty(), "{what}: {warned:?}");
+                    assert!(short < 1e-6, "{what}: the tear stops {short} short of {crossing:?}");
                 }
-                assert!(warned.iter().all(|w| w.contains("a larger gap parts them")), "{what}: {warned:?}");
             }
         }
     }
