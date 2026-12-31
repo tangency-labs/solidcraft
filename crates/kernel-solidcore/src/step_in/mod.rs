@@ -3495,7 +3495,7 @@ fn retain_step_body(node: &mut StepNode, index: usize) -> bool {
 #[cfg(test)]
 mod conic_tests;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 mod creo_occurrence_name_tests {

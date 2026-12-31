@@ -1102,6 +1102,35 @@ mod tests {
         assert!(part.ops_settled());
     }
 
+    /// A heal starts from the part as it was read, though a question asked before made trims on the
+    /// shared form and raised an edge tolerance with them (#45447). This part has all its trims, so
+    /// the test raises the edge itself.
+    #[test]
+    fn a_heal_starts_from_the_part_as_read_after_a_question_raised_a_tolerance() {
+        use solidcore_record::brep::{Brep, Curve};
+        let part = || crate::step_in::tests::hair_step_body(3e-4, 1e-3);
+        let healed = |heal: Option<OpsHeal>| heal.expect("the part has a form").0.unwrap().0.expect("healed").record;
+        let tolerances = |r: &Brep| r.edges.iter().map(|e| e.tolerance).chain(r.vertices.iter().map(|v| v.tolerance)).collect::<Vec<_>>();
+        let read = healed(heal_ahead(&part()));
+        assert_eq!((part().face_count(), read.faces.len()), (8, 7), "the riser is healed away");
+
+        let asked = part();
+        let form = asked.ops_body().unwrap();
+        let on_the_bottom = |c: &Curve| matches!(c, Curve::Line { start, end } if start[2].abs() < 1e-6 && end[2].abs() < 1e-6);
+        let edge = form.1.edges[asked.record().edges.iter().position(|e| on_the_bottom(&e.curve)).unwrap()];
+        form.0.lock().edge_mut(edge).unwrap().tolerance = 2e-3;
+        let (carried, _) = solidcore_ops::heal::heal_tolerance_defects(&form.0, &form.1).unwrap();
+        assert_ne!(tolerances(&carried.expect("healed").record), tolerances(&read), "a heal of the shared form carries the raise on");
+
+        let most = solidcore_ops::heal::Most { squeezed: 2, collapsed: 1 };
+        for record in [healed(heal_ahead(&asked)), healed(heal_within(&asked, most))] {
+            assert_eq!(tolerances(&record), tolerances(&read));
+            assert_eq!(record, read);
+        }
+        assert!(std::sync::Arc::ptr_eq(&form, &asked.ops_body().unwrap()), "the heal's own form is not kept");
+        assert_eq!(form.0.lock().edge(edge).unwrap().tolerance, 2e-3, "the heal leaves the shared form as it is");
+    }
+
     fn failed(tests: &[(&str, usize)]) -> CheckFailure {
         CheckFailure {
             failures: tests.iter().map(|t| t.1).sum(),

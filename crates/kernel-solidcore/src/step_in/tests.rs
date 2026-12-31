@@ -11366,7 +11366,7 @@ fn a_hair_step_file_imports_clean_and_a_real_gap_still_needs_repair() {
 }
 
 /// The hair-step box as a body (no gap, every tolerance `tol`).
-fn hair_step_body(step: f64, tol: f64) -> Body {
+pub(crate) fn hair_step_body(step: f64, tol: f64) -> Body {
     let h = 10.0 + step;
     let corners = [
         [0.0, 0.0, 0.0],

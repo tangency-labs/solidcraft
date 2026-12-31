@@ -3478,6 +3478,33 @@ mod tests {
         }
     }
 
+    /// A copy as made is the body its record gave, at the same tolerances. There is none once
+    /// something raised an edge tolerance of the B-rep, and none of a copy, which no record gave
+    /// (solidcraft#45447).
+    #[test]
+    fn a_copy_as_made_is_given_only_until_the_brep_is_written_to() {
+        let mut k = Kernel::default();
+        let src =
+            Body::from_kernel(primitives::create_cylinder(&mut k, Vec3::ZERO, 4.0, 10.0).unwrap());
+        let (rec, _) = src.to_record().unwrap();
+        let (made, order) = Body::from_record(&rec, true).unwrap();
+        let tolerances = |body: &Body, order: &Order| -> Vec<u64> {
+            let guard = body.lock();
+            let edges = order.edges.iter().map(|&e| guard.edge(e).unwrap());
+            edges.map(|e| e.tolerance.to_bits()).collect()
+        };
+
+        let (copy, copy_order) = made.copy_as_made(&order).unwrap().expect("as made");
+        assert!(!order.edges.is_empty());
+        assert_eq!(tolerances(&copy, &copy_order), tolerances(&made, &order));
+        assert!(copy.copy_as_made(&copy_order).unwrap().is_none());
+        let again = made.copy_as_made(&order).unwrap();
+        assert!(again.is_some(), "copying writes nothing");
+
+        made.lock().edge_mut(order.edges[0]).unwrap().tolerance *= 2.0;
+        assert!(made.copy_as_made(&order).unwrap().is_none());
+    }
+
     #[test]
     fn make_point_round_trips_transforms_bounds_and_measures() {
         use solidcore_record::brep::Shell;
