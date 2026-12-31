@@ -17,30 +17,16 @@ pub fn kernel_thread(name: &str) -> std::thread::Builder {
     std::thread::Builder::new().name(name.to_owned()).stack_size(KERNEL_STACK)
 }
 
-thread_local! {
-    /// Whether this thread works alone ([`alone`]).
-    static ALONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
 /// Whether this thread's work is to start no others ([`alone`]).
 #[must_use]
 pub fn is_alone() -> bool {
-    ALONE.with(std::cell::Cell::get)
+    solidcore_par::is_alone()
 }
 
-/// `f` on one thread, for work beside what a person does: [`map_on_threads`] runs its items in turn, and
-/// what asks rayon for threads finds one. A kernel that starts threads of its own is not held to it.
+/// `f` on one thread, for work beside what a person does ([`solidcore_par::alone`]); what asks rayon
+/// for threads finds one. A kernel that starts threads of its own is not held to it.
 pub fn alone<R: Send>(f: impl FnOnce() -> R + Send) -> R {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            ALONE.with(|alone| alone.set(self.0));
-        }
-    }
-    let f = || {
-        let _restore = Restore(ALONE.with(|alone| alone.replace(true)));
-        f()
-    };
+    let f = || solidcore_par::alone(f);
     #[cfg(not(target_arch = "wasm32"))]
     match rayon::ThreadPoolBuilder::new().num_threads(1).stack_size(KERNEL_STACK).build() {
         Ok(pool) => return pool.install(f),
@@ -121,7 +107,6 @@ pub fn map_on_threads<T: Sync, R: Send>(items: &[T], max_threads: usize, f: impl
     // (`crate::rigor::second_try`), and inside its certified-retry scope
     // (`crate::rigor::within_retry`): a refusal an item words by its rigor is noted on the
     // caller's thread once all items are done.
-    let max_threads = if is_alone() { 1 } else { max_threads };
     let kernels = thread_kernels();
     let scope = crate::validation::current();
     let stop = solidcraft_smlib::stop::current();
@@ -167,8 +152,9 @@ pub fn map_on_threads<T: Sync, R: Send>(items: &[T], max_threads: usize, f: impl
 /// `here` on this thread and `there` on a kernel thread of its own ([`kernel_thread`]) under
 /// the caller's kernels, validation mode, rigor, heal preference, watch, traced run and stop (as
 /// [`map_on_threads`]' items), so the caller's Stop stops both; returns once both are done.
-/// Where the thread cannot start (and in the browser build, which starts none), `there` runs
-/// after `here` on this thread. A panic in `there` is caught wherever it runs (`crate::guard`).
+/// Where the thread cannot start (and in the browser build, which starts none, and within
+/// [`alone`]), `there` runs after `here` on this thread. A panic in `there` is caught wherever it
+/// runs (`crate::guard`).
 pub fn join_beside(here: impl FnOnce(), there: impl FnOnce() + Send) {
     let there = || {
         let _ = guard("beside", || {
@@ -176,6 +162,11 @@ pub fn join_beside(here: impl FnOnce(), there: impl FnOnce() + Send) {
             Ok(())
         });
     };
+    if is_alone() {
+        here();
+        there();
+        return;
+    }
     #[cfg(not(target_arch = "wasm32"))]
     {
         let kernels = thread_kernels();
@@ -282,6 +273,12 @@ mod tests {
             (std::thread::current().id(), map_on_threads(&items, 8, |_| std::thread::current().id()))
         });
         assert!(on.iter().all(|id| *id == Some(own)), "every item ran on the one thread");
+        let beside = alone(|| {
+            let mut on = None;
+            join_beside(|| (), || on = Some(std::thread::current().id()));
+            on == Some(std::thread::current().id())
+        });
+        assert!(beside);
         assert!(!is_alone());
     }
 

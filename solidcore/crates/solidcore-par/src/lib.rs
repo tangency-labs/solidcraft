@@ -13,6 +13,7 @@
 //! A caller asks [`threads`] first and shares its work out over that many copies, or works it out
 //! itself where it is 1. [`map`] does that for a list of independent items.
 
+use std::cell::Cell;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -46,9 +47,37 @@ fn pool() -> Option<&'static dyn Pool> {
     POOL.get().copied()
 }
 
-/// The cores this process may use (`available_parallelism`, 1 where unknown), asked once.
+std::thread_local! {
+    /// Whether this thread's calls are to start no other threads ([`alone`]).
+    static ALONE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// `f` with every call it makes on this thread kept to this thread, as on a machine with one core:
+/// for work beside what a person waits for. No result depends on it.
+pub fn alone<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ALONE.with(|alone| alone.set(self.0));
+        }
+    }
+    let _restore = Restore(ALONE.with(|alone| alone.replace(true)));
+    f()
+}
+
+/// Whether this thread is within [`alone`].
+#[must_use]
+pub fn is_alone() -> bool {
+    ALONE.with(Cell::get)
+}
+
+/// The cores this thread's calls may use (`available_parallelism`, asked once, 1 where unknown), 1
+/// within [`alone`].
 #[cfg(not(target_arch = "wasm32"))]
 fn cores() -> usize {
+    if is_alone() {
+        return 1;
+    }
     static CORES: OnceLock<usize> = OnceLock::new();
     *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, usize::from))
 }
@@ -57,6 +86,9 @@ fn cores() -> usize {
 /// pool's, else the cores on the desktop, else 1 (a browser build without threads).
 #[must_use]
 pub fn threads() -> usize {
+    if is_alone() {
+        return 1;
+    }
     if let Some(pool) = pool() {
         return pool.threads().max(1);
     }
@@ -80,7 +112,7 @@ pub fn run(name: &str, copies: usize, work: &(dyn Fn(usize) + Sync)) -> Vec<bool
     if copies == 0 {
         return Vec::new();
     }
-    if let Some(pool) = pool().filter(|p| p.threads() > 1) {
+    if let Some(pool) = pool().filter(|p| !is_alone() && p.threads() > 1) {
         return pool.run(copies, work);
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -125,7 +157,7 @@ pub fn run_beside<R>(
     work: &(dyn Fn(usize) + Sync),
     here: impl FnOnce() -> R,
 ) -> (R, Vec<bool>) {
-    if let Some(pool) = pool().filter(|p| p.threads() > 1) {
+    if let Some(pool) = pool().filter(|p| !is_alone() && p.threads() > 1) {
         let done = pool.run(copies, work);
         return (here(), done);
     }
@@ -213,6 +245,23 @@ pub fn map<T: Sync, R: Send>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Within `alone` a call's copies and items all run on the calling thread, and only there.
+    #[test]
+    fn alone_starts_no_thread() {
+        let here = std::thread::current().id();
+        let on = || std::thread::current().id();
+        let seen = Mutex::new(Vec::new());
+        let note = |_: usize| seen.lock().unwrap().push(on());
+        alone(|| {
+            assert_eq!((threads(), is_alone()), (1, true));
+            assert_eq!(run("alone", 3, &note), [true; 3]);
+            assert_eq!(run_beside("alone", 2, &note, on), (here, vec![true; 2]));
+            assert_eq!(map("alone", &[0u8; 4], 4, |_| on()), [Some(here); 4]);
+        });
+        assert_eq!(*seen.lock().unwrap(), [here; 5]);
+        assert!(!is_alone());
+    }
     use std::sync::atomic::AtomicU32;
 
     #[test]
