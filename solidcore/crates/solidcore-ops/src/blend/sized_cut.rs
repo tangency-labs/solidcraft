@@ -7,6 +7,7 @@
 //! it takes is the chamfer's alone, and cuts it. Where the cut is not made, the executives'
 //! answer stands.
 
+use solidcore::blend::fillet_executive::session::noting_narrow_rims_where;
 use solidcore::blend::run_out::{
     beside_a_round_face, held_by_no_offsets, plan_sized_chamfer_cut, AcrossChamfer, SizedChamferCut,
 };
@@ -100,37 +101,43 @@ pub(super) fn at_the_size_asked(
             Ok(None)
         }
     };
-    match executives(&made, order.as_ref()) {
-        Ok(()) => {
-            // the executives' chamfer stands wherever it cannot be read again
-            let (noted, code) = (note(), code_now());
-            let read = elsewhere(&made, &planned.across).map(|other| other.then_some(()));
-            let out = if or_none(read)?.is_some() {
-                let out = cut()?;
-                if out.is_none() {
-                    if let Some(why) = or_none(not_as_asked(&made, &planned, together))? {
-                        return Err(why);
+    // the executives' note of a narrow chamfer is said only where their chamfer is the one kept
+    let executives_stand = std::cell::Cell::new(false);
+    noting_narrow_rims_where(
+        |made: &Result<()>| made.is_ok() && executives_stand.get(),
+        || match executives(&made, order.as_ref()) {
+            Ok(()) => {
+                // the executives' chamfer stands wherever it cannot be read again
+                let (noted, code) = (note(), code_now());
+                let read = elsewhere(&made, &planned.across).map(|other| other.then_some(()));
+                let out = if or_none(read)?.is_some() {
+                    let out = cut()?;
+                    if out.is_none() {
+                        if let Some(why) = or_none(not_as_asked(&made, &planned, together))? {
+                            return Err(why);
+                        }
                     }
-                }
-                out
-            } else {
-                note_back(noted);
-                code_back(code);
-                None
-            };
-            install(asked.body, out.as_ref().unwrap_or(&made), seen)
-        }
-        Err(
-            e @ (Error::Cancelled
-            | Error::OutOfFuel { .. }
-            | Error::ChangedMeanwhile
-            | Error::Argument),
-        ) => Err(e),
-        Err(refused) => match cut()? {
-            Some(out) => install(asked.body, &out, seen),
-            None => Err(refused),
+                    out
+                } else {
+                    note_back(noted);
+                    code_back(code);
+                    None
+                };
+                executives_stand.set(out.is_none());
+                install(asked.body, out.as_ref().unwrap_or(&made), seen)
+            }
+            Err(
+                e @ (Error::Cancelled
+                | Error::OutOfFuel { .. }
+                | Error::ChangedMeanwhile
+                | Error::Argument),
+            ) => Err(e),
+            Err(refused) => match cut()? {
+                Some(out) => install(asked.body, &out, seen),
+                None => Err(refused),
+            },
         },
-    }
+    )
 }
 
 /// The equal chamfer `asked` that everything else has refused, cut at its size where the faces beside

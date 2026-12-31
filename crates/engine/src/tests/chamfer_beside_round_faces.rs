@@ -314,6 +314,35 @@ fn both_chamfers_of_a_flat_saved_too_large_by_0_73_0_open_as_saved_and_say_so() 
     assert!((got - (part - cut)).abs() < 1e-4, "{got} against {}", part - cut);
 }
 
+/// #45217: `chamfer-two-pins-close-together-0.79.0.sc`, saved by SolidCraft 0.79.0: a bar of radius 15 and length 64
+/// with two pins of radius 6 across it, 3.7 apart, both feet chamfered 1 in one step. 0.79.0 made both narrower than
+/// asked, with 25.92 mm³ added, and said nothing. By hand it is 38.987, the integral of the chamfer's section along
+/// both feet (`two_pin_rims_nearer_than_four_chamfers_are_as_wide_as_asked` in solidcore-ops's blend tests). The
+/// design opens as saved, the note says that it came out differently, and Undo shows both chamfers at the size asked.
+#[test]
+fn chamfers_of_two_pins_saved_too_narrow_by_0_79_0_open_as_saved_and_say_so() {
+    let foot = (225.0f64 - 36.0).sqrt();
+    let mut fresh = Session::default();
+    run(&mut fresh, "solid.cylinder", json!({"base": [-32, 0, 0], "radius": 15, "height": 64, "axis": [1, 0, 0]}));
+    for x in [-7.85, 7.85] {
+        run(&mut fresh, "solid.cylinder", json!({"base": [x, 0, 0], "radius": 6, "height": 21, "axis": [0, 0, 1], "operation": "join"}));
+    }
+    let bare = volume(&mut fresh);
+    run(&mut fresh, "solid.chamfer", json!({"edges": [[-7.85, 6, foot], [7.85, 6, foot]], "distance": 1}));
+    let now = volume(&mut fresh);
+    assert!((now - bare - 38.987).abs() < 0.01, "both feet 1 wide: {} added", now - bare);
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-two-pins-close-together-0.79.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Body1 came out differently"), "{said}");
+    assert!((volume(&mut s) - 46691.306763).abs() < 1e-4, "kept as saved");
+    run(&mut s, "edit.undo", json!({}));
+    let got = volume(&mut s);
+    assert!((got - now).abs() < 1e-4, "{got} against {now}");
+}
+
 /// #41202: `chamfer-flat-edges-and-end-0.73.0.sc`, saved by SolidCraft 0.73.0: both edges of a flat and the edge at its
 /// end in one chamfer, which took off 213 mm³ of a shaft of 343 mm³. Such a chamfer is refused now. The design opens as
 /// saved, the note says that the chamfer can't be rebuilt, and Undo shows the shaft without it.
@@ -372,6 +401,60 @@ fn a_bore_chamfer_beside_a_concave_round_says_how_narrow_it_is() {
         let removed = before - volume(&mut s);
         assert!((removed - cut).abs() < 1e-4, "{first}, {second}, {flip}: {removed} against {cut}");
     }
+}
+
+/// #45217: two pins of radius 8 on a round hub of radius 20, 52 degrees apart, and one chamfer of 1 on
+/// both rims. They face each other 1.690 apart, too near for two chamfers 1 wide, so each comes out
+/// narrower than asked there, and the feature says how narrow. The hub falls away from the pin's wall
+/// by `asin(8 / 20)` there, and the one offset, right where the walls are square, leaves
+/// `(1 - 0.4) / sqrt(1 - 0.4^2) = 0.6546`, which the warning cuts to 0.65. On a flat plate the walls
+/// are square all round: two pins as near come out as asked, and nothing is said.
+#[test]
+fn two_chamfers_too_near_for_their_size_say_how_narrow_they_are() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, -20], "axis": [0, 0, 1], "radius": 20, "height": 40, "operation": "new"}));
+    let mut rims = Vec::new();
+    for degrees in [64f64, 116.0] {
+        let (x, y) = (degrees.to_radians().det_cos(), degrees.to_radians().det_sin());
+        run(&mut s, "solid.cylinder", json!({"base": [10.0 * x, 10.0 * y, 0], "axis": [x, y, 0], "radius": 8, "height": 25, "operation": "join"}));
+        rims.push([20.0 * x, 20.0 * y, 8.0]);
+    }
+    run(&mut s, "solid.chamfer", json!({"name": "Feet", "edges": rims, "distance": 1}));
+    let result = s.model.results.iter().find(|r| r.name == "Feet").expect("the chamfer");
+    assert!(result.error.is_none(), "{:?}", result.error);
+    let warning = result.warning.as_deref().unwrap_or_default();
+    assert!(warning.contains("the chamfer is 0.65 mm at its narrowest, 1 mm asked"), "{warning}");
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-20, -20, -5], "length": 60, "width": 40, "height": 5, "operation": "new"}));
+    for x in [0.0, 10.5] {
+        run(&mut s, "solid.cylinder", json!({"base": [x, 0, -2], "axis": [0, 0, 1], "radius": 4, "height": 12, "operation": "join"}));
+    }
+    run(&mut s, "solid.chamfer", json!({"name": "Feet", "edges": [[0, 4, 0], [10.5, 4, 0]], "distance": 1}));
+    let result = s.model.results.iter().find(|r| r.name == "Feet").expect("the chamfer");
+    assert!(result.error.is_none(), "{:?}", result.error);
+    assert!(result.warning.is_none(), "{:?}", result.warning);
+}
+
+/// #45217: two pins of radius 6 through a round bar of radius 15, their rims 3.7 apart, and one chamfer
+/// of 1 on both. There is room for both at their size: each adds 19.49363, the volume between the flats
+/// of a chamfer whose feet are 1 from where the walls' tangent planes meet all round the rim, integrated
+/// from that alone (the ops test of the same shape has the integral). It came out 12.95795 each. Nothing
+/// is said, as both are as wide as asked.
+#[test]
+fn two_pin_rims_near_each_other_are_chamfered_at_their_size_with_no_warning() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [1, 0, 0], "radius": 15, "height": 80, "operation": "new"}));
+    for x in [30.0, 45.7] {
+        run(&mut s, "solid.cylinder", json!({"base": [x, 0, 0], "axis": [0, 0, 1], "radius": 6, "height": 25, "operation": "join"}));
+    }
+    let before = volume(&mut s);
+    let high = 189f64.sqrt();
+    run(&mut s, "solid.chamfer", json!({"name": "Feet", "edges": [[30, 6, high], [45.7, 6, high]], "distance": 1}));
+    let result = s.model.results.iter().find(|r| r.name == "Feet").expect("the chamfer");
+    assert!(result.error.is_none() && result.warning.is_none(), "{:?} {:?}", result.error, result.warning);
+    let added = volume(&mut s) - before;
+    assert!((added - 2.0 * 19.49363).abs() < 1e-2, "{added}");
 }
 
 /// A bar of radius 13.55 between flats at y = 7.07 and y = -3.79, 18.3 long, and the middle of the

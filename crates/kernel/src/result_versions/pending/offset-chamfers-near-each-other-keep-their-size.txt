@@ -1,0 +1,1 @@
+offset: a face offset that makes chamfers on two closed rims near each other again keeps the size of both where they are proved to have room (#45217)
