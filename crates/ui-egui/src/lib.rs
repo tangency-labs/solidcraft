@@ -4346,6 +4346,10 @@ impl SolveApp {
             workspace::select_command_tab(self, id);
         }
         if self.cable_route.is_some() && matches!(id, "occurrence.move" | "solid.move") {
+            if documents::cable_applying(self, self.docs.active) {
+                self.restore_command_tab();
+                return documents::finish_cable_first(self);
+            }
             cable_route::cancel(self);
         }
         if id == "occurrence.move" {
@@ -4435,6 +4439,12 @@ impl SolveApp {
             let _ = self.run(id, json!({"enabled": !self.preferences.scale_bar}));
             return;
         }
+        // Display toggles above leave the panel in place. A replacement tool (including
+        // plain STEP export) would discard its answer. History explicitly cancels it.
+        if !matches!(id, "edit.undo" | "edit.redo") && documents::cable_applying(self, self.docs.active) {
+            self.restore_command_tab();
+            return documents::finish_cable_first(self);
+        }
         // Another command ends Edit Text (its dialog is not a feature edit to keep).
         sketch_text_move::cancel_drag(self);
         if sketch_text::editing(self) || self.dialog.as_ref().is_some_and(|d| matches!(d.kind, dialogs::Kind::TextMove(_))) {
@@ -4447,6 +4457,12 @@ impl SolveApp {
             && self.session.selection.iter().all(|sel| matches!(sel, solidcraft_engine::Sel::Occurrence { .. }));
         if !moving_placements && !(id == "sketch.dimension" && self.session.active_sketch.is_some()) && browser::asks_capture(self, id) {
             self.tree.capture_prompt = Some(id.to_string());
+            return;
+        }
+        // Give Capture Position its usual chance, but refuse before cancelling a feature edit.
+        if id == "route.create" && !cable_route::placed(&self.session) {
+            self.restore_command_tab();
+            self.set_status(tr!(self, "cable.placed").to_owned(), true);
             return;
         }
         // A line-type toggle changes the current drawing, including a partly picked shape.

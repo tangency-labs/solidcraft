@@ -1369,6 +1369,9 @@ fn export_options(app: &mut SolveApp, ext: &'static str, kind: crate::dialogs::K
     if !FileAction::Export(ext).enabled(app) {
         return;
     }
+    if crate::documents::cable_applying(app, app.docs.active) {
+        return crate::documents::finish_cable_first(app);
+    }
     if app.dialog.is_some() || app.cable_route.is_some() {
         crate::dialogs::cancel(app);
     }
@@ -4892,6 +4895,23 @@ mod header_report_tests {
         ] {
             let text = export(&mut h, "export_step_options", Some(edition));
             assert!(text.contains(declared) && text.contains("MANIFOLD_SOLID_BREP("), "{edition}: {text}");
+        }
+    }
+
+    #[test]
+    fn export_options_preserve_a_pending_cable_apply() {
+        for row in ["export_step_options", "export_iges_options"] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.start("route.create");
+            h.app.cable_route.as_mut().unwrap().applying = true;
+            run_file_row(&mut h.app, row);
+            assert!(h.app.dialog.is_none() && h.app.cable_route.as_ref().unwrap().applying, "{row}");
+            assert_eq!(h.app.status.as_ref().map(|s| (s.0.as_str(), s.2)), Some((tr!(h.app, "ui.cable.finish_first"), true)));
+
+            h.app.cable_route.as_mut().unwrap().applying = false;
+            run_file_row(&mut h.app, row);
+            assert!(h.app.cable_route.is_none() && h.app.dialog.is_some(), "{row}");
         }
     }
 

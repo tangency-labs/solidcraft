@@ -387,6 +387,31 @@ fn cable_route_rename_keeps_an_unspecified_diameter_and_an_unsupported_edit_keep
 }
 
 #[test]
+fn cable_route_refused_inside_a_component_keeps_the_open_dialog() {
+    let mut app = SolveApp::new(solidcraft_engine_app::session(), Services::default());
+    app.home.open = false;
+    let anchors = json!([{"occurrence":[], "point":[0,0,30]}, {"occurrence":[], "point":[50,0,30]}]);
+    let id = app.run("route.create", json!({"anchors":anchors})).unwrap()["route"].as_u64().unwrap();
+    app.run("component.create", json!({"name":"Part", "activate":true})).unwrap();
+    app.start("component.create");
+    let Kind::Assembly(Asm::NewComponent { name, .. }) = &mut app.dialog.as_mut().unwrap().kind else { panic!() };
+    *name = "Bracket".into();
+
+    let check = |app: &mut SolveApp| {
+        assert!(app.cable_route.is_none());
+        let Kind::Assembly(Asm::NewComponent { name, .. }) = &app.dialog.as_ref().unwrap().kind else { panic!() };
+        assert_eq!(name, "Bracket");
+        let (text, _, error) = app.status.take().unwrap();
+        assert!(error);
+        assert_eq!(text, tr!(app, "cable.placed"));
+    };
+    app.start("route.create");
+    check(&mut app);
+    open_cable_route(&mut app, Some(id));
+    check(&mut app);
+}
+
+#[test]
 fn cable_route_keeps_its_draft_until_cancel_when_an_open_rebuild_finishes() {
     use crate::extrude_edit_tests::{design_saved_by_another_build, open_before_rebuild};
 

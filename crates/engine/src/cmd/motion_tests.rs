@@ -8269,6 +8269,33 @@ fn cable_measure(s: &Session) -> (f64, Vec3) {
 }
 
 #[test]
+fn route_edit_checks_only_cable_bodies_before_the_history_marker() {
+    let mut s = Session::default();
+    let anchors = json!([{"occurrence": "root", "point": [0, 0, 0]}, {"occurrence": "root", "point": [30, 0, 0]}]);
+    let id = run(&mut s, "route.create", json!({"anchors": anchors, "od": 2}))["route"].as_u64().unwrap();
+    for body in ["First", "Second"] {
+        run(&mut s, "route.body", json!({"route": id, "body_name": body}));
+    }
+    run(&mut s, "timeline.rollback", json!({"position": 1}));
+    let mut batch = s.scratch().compute_commands(&[], None).unwrap();
+    batch.execute_step("route.edit", &json!({"route": id, "name": "Renamed"})).unwrap();
+    assert_eq!(batch.computed_doc().marker, Some(1));
+    assert!(batch.computed.model.results[1].skipped);
+    batch.check_cable_bodies(id).unwrap();
+
+    // The first body is still active: a missing evaluation or a rebuild error must block Apply.
+    for (skipped, stale) in [(true, false), (false, true)] {
+        let result = &mut batch.computed.model.results[0];
+        (result.skipped, result.stale) = (skipped, stale);
+        assert!(batch.check_cable_bodies(id).is_err());
+    }
+    let mut broken = s.compute_commands(&[], None).unwrap();
+    broken.execute_step("route.edit", &json!({"route": id, "od": null})).unwrap();
+    let error = broken.check_cable_bodies(id).unwrap_err().to_string();
+    assert!(error.contains("outside diameter"), "{error}");
+}
+
+#[test]
 fn a_cable_body_follows_its_route_as_the_hinge_turns_and_keeps_its_length() {
     let mut s = lid();
     // The ties are 57.2 mm apart with the lid shut, the furthest they get: 5 mm spare there.

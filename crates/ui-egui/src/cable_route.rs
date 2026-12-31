@@ -244,7 +244,7 @@ fn source(s: &Session) -> (u64, u64, u64) {
 }
 
 // The pick commands take shown points. The installed cable and checks use placed points.
-fn placed(s: &Session) -> bool {
+pub(crate) fn placed(s: &Session) -> bool {
     s.active_component == 0 && s.pending_moves.is_empty() && s.pending_poses.is_none() && s.exploded.is_empty() && s.drag_preview.is_none()
 }
 

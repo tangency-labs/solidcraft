@@ -359,6 +359,8 @@ pub struct ViewportState {
     /// ([`section_preview_state`]). The model's key, picking, the clip, the dialog's arrow, rings
     /// and panel all read it every frame: it is worked out once for each change (#28122).
     section_preview: std::sync::Mutex<Option<SectionPreview>>,
+    /// One complete set of route lines shared by projection and highlighting.
+    route_lines: std::sync::Mutex<Option<Box<VisibleRoutes>>>,
     /// How many times [`section_preview_state`] worked a preview out.
     #[cfg(test)]
     pub(crate) section_previews: std::sync::atomic::AtomicUsize,
@@ -12277,25 +12279,87 @@ fn highlight_key_with_projection(app: &SolveApp, projection: impl FnOnce() -> Pr
     highlight_key_with_projection_and_scene(app, scene_key(app), &routes, projection)
 }
 
-// A route is world-space modelling feedback. Product views do not draw it. Resolve it
-// once per frame: use the very same polyline for invalidation and for drawing.
-fn shown_route_lines(app: &SolveApp) -> std::borrow::Cow<'_, [(String, Vec<Vec3>)]> {
+type RouteLine = (String, Vec<Vec3>);
+
+enum RouteLines<'a> {
+    Preview(&'a [RouteLine]),
+    Saved(Arc<[RouteLine]>),
+}
+
+impl std::ops::Deref for RouteLines<'_> {
+    type Target = [RouteLine];
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Preview(lines) => lines,
+            Self::Saved(lines) => lines,
+        }
+    }
+}
+
+// A pass over more routes than the individual preview cache holds can evict every
+// solve on the next pass. Keep just the last view, including an empty result.
+struct VisibleRoutes {
+    doc: std::sync::Weak<solidcraft_engine::doc::Document>,
+    revision: u64,
+    pending_moves: std::collections::BTreeMap<u64, Mat>,
+    pending_poses: Option<Vec<solidcraft_engine::doc::joints::PlacedPose>>,
+    drag_moves: std::collections::BTreeMap<u64, Mat>,
+    hidden: Vec<u64>,
+    editing: Option<u64>,
+    lines: Arc<[RouteLine]>,
+}
+
+// Product views do not draw routes. A preview supplies its own pose and lines.
+fn shown_route_lines(app: &SolveApp) -> RouteLines<'_> {
     if crate::render_workspace::active(app) {
-        return std::borrow::Cow::Borrowed(&[]);
+        return RouteLines::Preview(&[]);
     }
     if app.preview.active
         && !app.preview.rolled_back
         && let Some(routes) = &app.preview.routes
     {
-        return std::borrow::Cow::Borrowed(routes);
+        return RouteLines::Preview(routes);
     }
     if let Some(routes) = crate::dialogs_motion::preview_routes(app) {
-        return std::borrow::Cow::Borrowed(routes);
+        return RouteLines::Preview(routes);
+    }
+    let s = &app.session;
+    if s.doc.cable_routes.is_empty() || s.folder_hidden("c0/routes") {
+        if let Ok(mut cached) = app.viewport.route_lines.lock() {
+            *cached = None;
+        }
+        return RouteLines::Preview(&[]);
     }
     // The draft replaces its saved centreline. Skip it before solving the other
     // routes, by identity even if several have the same name.
     let editing = app.cable_route.as_ref().and_then(|draft| draft.route);
-    std::borrow::Cow::Owned(app.session.shown_routes_except(editing))
+    if let Ok(cached) = app.viewport.route_lines.lock()
+        && let Some(view) = cached.as_ref()
+        && std::ptr::eq(view.doc.as_ptr(), Arc::as_ptr(&s.doc))
+        && view.revision == s.doc_revision()
+        && view.editing == editing
+        && view.hidden == s.visibility.hidden_routes
+        && view.pending_moves == s.pending_moves
+        && view.pending_poses == s.pending_poses
+        && view.drag_moves == *s.drag_moves()
+    {
+        return RouteLines::Saved(view.lines.clone());
+    }
+    let lines: Arc<[RouteLine]> = s.shown_routes_except(editing).into();
+    if let Ok(mut cached) = app.viewport.route_lines.lock() {
+        *cached = Some(Box::new(VisibleRoutes {
+            doc: Arc::downgrade(&s.doc),
+            revision: s.doc_revision(),
+            pending_moves: s.pending_moves.clone(),
+            pending_poses: s.pending_poses.clone(),
+            drag_moves: s.drag_moves().clone(),
+            hidden: s.visibility.hidden_routes.clone(),
+            editing,
+            lines: lines.clone(),
+        }));
+    }
+    RouteLines::Saved(lines)
 }
 
 /// The model scene's blocks the highlight `hl` draws whole bodies from, by key: the runs it tints,
@@ -19727,6 +19791,70 @@ mod tests {
         assert!(nearest(&h.app, &proj, pixel(0.0, 0.0), Target::Point).is_none());
     }
 
+    #[test]
+    fn cable_snaps_do_not_pass_through_a_shaded_mesh_body() {
+        use exact_pick::{Target, nearest};
+
+        let mut app = single_reference_grid(16); // A mesh sheet at z = 0.
+        app.run("solid.box", json!({"corner":[6.25,8.5,-6],"length":5,"width":5,"height":4})).unwrap();
+        let corner = Vec3::new(6.25, 8.5, -2.0);
+        app.cam.set_view(solidcraft_viewport::StandardView::Top);
+        app.cam.target = corner;
+        app.cam.distance = 80.0;
+        let proj = projection(&app, Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0)));
+        let pos = proj.to_screen(corner).unwrap();
+        assert!(nearest(&app, &proj, pos, Target::Point).is_none());
+        app.ui.visual_style = 2;
+        assert!(matches!(nearest(&app, &proj, pos, Target::Point).unwrap().hit, Hit::Vertex { point, .. } if point == corner));
+    }
+
+    #[test]
+    fn cable_snaps_respect_section_caps_and_retained_faces() {
+        use exact_pick::{Target, nearest};
+
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"corner":[-12,-12,0],"length":24,"width":24,"height":12,"body_name":"Cover"})).unwrap();
+        h.app.run("solid.box", json!({"corner":[0,0,1],"length":4,"width":4,"height":1,"operation":"new"})).unwrap();
+        h.call("ui.view", json!({"view":"top"}));
+        h.call("ui.camera", json!({"target":[0,0,2],"distance":80}));
+        let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+        let pos = proj.to_screen(Vec3::new(0.0, 0.0, 2.0)).unwrap();
+        h.app.run("inspect.section", json!({"plane":{"origin":[0,0,8],"normal":[0,0,1]}})).unwrap();
+        // The cover's top is gone and its bottom is behind the corner. Only its cap hides the corner.
+        assert!(nearest(&h.app, &proj, pos, Target::Point).is_none());
+        // A side slot opens the cap, but the floor at z = 5 still hides the corner.
+        let slot = json!({"corner":[-14,-6,5],"length":20,"width":12,"height":5,"operation":"cut","targets":["Cover"]});
+        h.app.run("solid.box", slot).unwrap();
+        assert!(nearest(&h.app, &proj, pos, Target::Point).is_none());
+        h.app.session.visibility.hidden_bodies.push("Cover".into());
+        assert!(nearest(&h.app, &proj, pos, Target::Point).is_some());
+    }
+
+    #[test]
+    fn cable_snaps_to_a_trimmed_arc_seen_almost_edge_on() {
+        use exact_pick::{Target, nearest};
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"corner":[100,0,0],"length":40,"width":30,"height":20,"body_name":"Block"})).unwrap();
+        h.app.run("solid.fillet", json!({"edges":[[140,0,10]],"radius":8,"body":"Block"})).unwrap();
+        h.app.ui.visual_style = 2;
+        h.app.ui.perspective = false;
+        h.app.cam.set_view(solidcraft_viewport::StandardView::Right);
+        h.app.cam.pitch = 2.0_f64.to_radians();
+        h.app.cam.distance = 60.0;
+        // The top fillet runs from (132, 0) to (140, 8). The ray meets its supporting
+        // circle on the missing side. Its mirror on the arc is under 5 px away:
+        // 2 * (8 / sqrt(2)) * sin(2 degrees) * (600 / 48). Both ends are over 29 px away.
+        let offset = 8.0 * std::f64::consts::FRAC_1_SQRT_2;
+        h.app.cam.target = Vec3::new(132.0 - offset, 8.0 - offset, 20.0);
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let proj = projection(&h.app, rect);
+        let snap = nearest(&h.app, &proj, rect.center(), Target::Edge).unwrap();
+        let Hit::Edge { point, .. } = snap.hit else { panic!() };
+        assert!(point.x > 132.0 && point.y < 8.0 && (point.z - 20.0).abs() < 1e-6, "{point:?}");
+        assert!((point.dist(Vec3::new(132.0, 8.0, 20.0)) - 8.0).abs() < 1e-6);
+        assert!(proj.to_screen(point).unwrap().distance(rect.center()) < 5.0);
+    }
+
     fn cable_guide_bracket(copy_z: Option<f64>) -> (crate::scenario::Harness, u64) {
         let mut h = crate::scenario::Harness::new();
         let part = h.app.run("component.create", json!({"name":"Bracket","parent":"root","grounded":true})).unwrap()["occurrence"].as_u64().unwrap();
@@ -19893,6 +20021,45 @@ mod tests {
         assert_eq!(point(&h), moved);
         assert!(h.app.cable_route.as_ref().unwrap().drag.is_none());
         assert!(h.app.session.doc.cable_routes.is_empty());
+    }
+
+    #[test]
+    fn cable_repaints_share_all_visible_lines_until_the_pose_or_routes_change() {
+        let mut h = crate::scenario::Harness::new();
+        let part = h.app.run("component.create", json!({"name":"Part"})).unwrap()["occurrence"].as_u64().unwrap();
+        h.app.run("component.activate", json!({"component":"root"})).unwrap();
+        let anchors = json!([{"occurrence":"Part", "point":[0,0,0]}, {"occurrence":"Part", "point":[10,0,0]}]);
+        let id = h.app.run("route.create", json!({"anchors":anchors, "lengths":[10]})).unwrap()["route"].as_u64().unwrap();
+        // One more distinct solve than the individual preview cache holds.
+        let doc = h.app.session.doc_mut();
+        for i in 1..129 {
+            let mut route = doc.cable_routes[0].clone();
+            route.id = doc.allocate_id().unwrap();
+            for anchor in &mut route.anchors {
+                anchor.point.y = f64::from(i);
+            }
+            doc.cable_routes.push(route);
+        }
+        let first = shown_route_lines(&h.app);
+        assert_eq!(first.len(), 129);
+        let repaint = shown_route_lines(&h.app);
+        assert_eq!(first.as_ptr(), repaint.as_ptr(), "reuse the complete set, not just the last 128 solves");
+        drop((first, repaint));
+        let mut moved = solidcraft_engine::doc::IDENTITY;
+        moved[3][0] = 11.0;
+        h.app.session.pending_moves.insert(part, moved);
+        assert_eq!(shown_route_lines(&h.app)[0].1[0], Vec3::new(11.0, 0.0, 0.0));
+        h.app.session.visibility.hidden_routes.push(id);
+        assert_eq!(shown_route_lines(&h.app).len(), 128);
+        h.app.session.visibility.hidden_routes.clear();
+        h.app.cable_route = Some(Default::default());
+        h.app.cable_route.as_mut().unwrap().route = Some(id);
+        assert_eq!(shown_route_lines(&h.app).len(), 128);
+        h.app.cable_route = None;
+        h.app.session.doc_mut().cable_routes[0].name = "Edited".into();
+        assert_eq!(shown_route_lines(&h.app)[0].0, "Edited");
+        h.app.session.visibility.hidden_folders.push("c0/routes".into());
+        assert!(shown_route_lines(&h.app).is_empty());
     }
 
     /// The scene's depth range reaches the routes the frame draws: a healthy route far from

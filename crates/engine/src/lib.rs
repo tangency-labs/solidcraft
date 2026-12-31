@@ -1700,7 +1700,8 @@ impl ComputedCommands {
     /// A route edit can leave a dependent Cable feature in the timeline with a rebuild
     /// error even when the route itself is valid. Do not adopt a broken installation.
     pub fn check_cable_bodies(&self, route: u64) -> Result<()> {
-        for feature in &self.computed.doc.features {
+        let doc = self.computed_doc();
+        for feature in doc.features.iter().take(doc.marker.unwrap_or(doc.features.len())) {
             if feature.suppressed || !matches!(feature.kind, solidcraft_doc::FeatureKind::CableBody { route: id, .. } if id == route) {
                 continue;
             }

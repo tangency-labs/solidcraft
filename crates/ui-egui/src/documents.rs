@@ -3860,8 +3860,9 @@ pub(crate) fn close_clean_tab(
         return Err("finish the file operation or save prompt before closing a document".into());
     }
     let discard = request.discard.unwrap_or(false);
-    if (!discard && cable_applying(app, at))
-        || (activate_after.is_some_and(|tab| tab != app.docs.current_tab()) && cable_applying(app, app.docs.active))
+    // Without Follow, the Assistant changes where it works, not which tab is shown.
+    let show_after = activate_after.filter(|_| turn.is_none() || app.preferences.agent_follow_opened_tabs);
+    if (!discard && cable_applying(app, at)) || (show_after.is_some_and(|tab| tab != app.docs.current_tab()) && cable_applying(app, app.docs.active))
     {
         return Err(tr!(app, "ui.cable.finish_first").to_owned());
     }
@@ -3877,14 +3878,11 @@ pub(crate) fn close_clean_tab(
         let landing = activate_after.unwrap_or_else(|| app.docs.active_tab());
         crate::agent_chat::rebind_turn_to_background_tab_for(app, turn, landing);
     }
-    // An Assistant that does not show the tabs it opens does not change the tab shown either: it
-    // goes on in that design behind, as after its `document.activate`.
-    let shows = turn.is_none_or(|_| app.preferences.agent_follow_opened_tabs);
     close_with_next(app, at, false, discard, None);
     if app.docs.tab_open(tab_id) {
         return Err("the targeted design could not be closed".into());
     }
-    if let Some(target_tab) = activate_after.filter(|_| shows)
+    if let Some(target_tab) = show_after
         && let Some(new_idx) = app.docs.tab_index(target_tab)
         && new_idx != app.docs.active
     {
@@ -10788,6 +10786,58 @@ mod tests {
         assert_eq!(reply["ok"], true, "{reply}");
         let kept = h.app.docs.background().find(|s| s.uid == uid).unwrap();
         assert!(kept.is_dirty() && kept.doc.cable_routes.len() == 1);
+    }
+
+    #[test]
+    fn cable_apply_blocks_only_a_visible_switch_after_a_background_close() {
+        let mut h = design_open();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+        let mut next = Session::default();
+        next.mark_saved();
+        let request = json!({"then_activate":next.document_id});
+        open_tab_behind(&mut h.app, next).unwrap();
+        let target = h.app.docs.slot(1).unwrap().tab;
+        let mut working = Session::default();
+        working.mark_saved();
+        open_tab_behind(&mut h.app, working).unwrap();
+        let closing = h.app.docs.slot(1).unwrap().tab;
+        let shown = h.app.docs.active_tab();
+        pending_cable_apply(&mut h);
+        let a = h.app.as_mut();
+        a.preferences.agent_shared_session = true;
+        a.agent_chat.start_test_turn(&a.session, Some(closing));
+        let turn = a.agent_chat.active_turn().unwrap();
+        a.preferences.agent_follow_opened_tabs = true;
+        let err = close_clean_tab(a, closing, &request, Some(&turn)).unwrap_err();
+        assert_eq!(err, tr!(a, "ui.cable.finish_first"));
+        assert!(a.docs.tab_open(closing));
+        assert_eq!(a.agent_chat.target_tab(), Some(closing));
+
+        a.preferences.agent_follow_opened_tabs = false;
+        close_clean_tab(a, closing, &request, Some(&turn)).unwrap();
+        assert!(!a.docs.tab_open(closing));
+        assert_eq!(a.agent_chat.target_tab(), Some(target));
+        assert_eq!(a.docs.current_tab(), shown);
+        assert!(cable_applying(a, a.docs.active));
+        h.frames(3);
+        assert_eq!(h.app.session.doc.cable_routes.len(), 1);
+    }
+
+    #[test]
+    fn a_pending_cable_apply_survives_starting_an_export_or_another_tool() {
+        let mut h = design_open();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+        pending_cable_apply(&mut h);
+        let perspective = h.app.ui.perspective;
+        h.app.start("view.perspective");
+        assert_ne!(h.app.ui.perspective, perspective);
+        for id in ["file.export_step", "solid.move", "route.create"] {
+            h.app.start(id);
+            assert!(cable_applying(&h.app, h.app.docs.active), "{id}");
+            assert!(h.app.file_picker.is_none());
+        }
+        h.frames(3);
+        assert_eq!(h.app.session.doc.cable_routes.len(), 1);
     }
 
     #[test]

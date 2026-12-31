@@ -2,7 +2,7 @@
 //! drawing. The same hit drives preselection and the click. All coordinates here are
 //! those of the placed bodies, including the session's uncommitted assembly moves.
 
-use super::{Hit, Proj, body_shown, is_bead, ray_segment_closest, screen_box, section_planes, snap_allowed};
+use super::{Hit, Proj, body_shown, is_bead, ray_segment_closest, screen_box, section_planes, snap_allowed, wire_faces_absent};
 use crate::SolveApp;
 use crate::assemble_snap::REACH;
 use cad_values::Vec3;
@@ -31,8 +31,8 @@ pub(crate) enum EdgeSite {
     Shared,
 }
 
-/// A circular edge may be trimmed. A drop on its supporting circle is not enough:
-/// ask the body for a point on this particular edge before testing the screen gap.
+/// Measure against the trimmed edge itself. The closest point on a supporting
+/// circle can be on the missing side, especially in a nearly edge-on view.
 fn on_edge(body: &Body, index: usize, o: Vec3, d: Vec3, proj: &Proj, pos: Pos2) -> Option<Vec3> {
     match body.edge_curve_kind(index) {
         EdgeCurveKind::Line => {
@@ -45,9 +45,14 @@ fn on_edge(body: &Body, index: usize, o: Vec3, d: Vec3, proj: &Proj, pos: Pos2) 
             if screen_box(proj, &bounds, REACH).is_some_and(|r| !r.contains(pos)) {
                 return None;
             }
-            let edge = body.edge_exact(index)?;
-            let near = kernel::curves::closest_to_ray(&edge.curve, o.into(), d.into(), body.tolerance().max(1e-8)).ok()??;
-            kernel::edge_closest_point(body, index, near.point.into()).ok()?
+            // The projected box spans every possible foot on the view line. Keep
+            // only its forward part when the perspective eye is near the circle.
+            let [start, _, end] = cad_geom::affine::line_covering_box(o.into(), d.into(), bounds.min.into(), bounds.max.into())?;
+            if cad_geom::affine::distance_along(o.into(), d.into(), end) <= 0.0 {
+                return None;
+            }
+            let start = if cad_geom::affine::distance_along(o.into(), d.into(), start) < 0.0 { o } else { start.into() };
+            kernel::segment_closest(start, end.into(), body, kernel::Members::Edges(&[index])).ok()?.map(|hit| hit.to)
         }
         _ => None,
     }
@@ -68,20 +73,20 @@ pub(crate) fn nearest(app: &SolveApp, proj: &Proj, pos: Pos2, target: Target) ->
         let mut bodies = Vec::new();
         for b in &world.bodies {
             let body = &b.body;
-            if !body_shown(app, &b.name)
-                || is_bead(app, &b.name)
-                || app.display_opacity(&b.name) <= 0.0
-                || app.session.body_disabled(&b.name)
-                || body.is_mesh()
-            {
+            if !body_shown(app, &b.name) || is_bead(app, &b.name) || app.display_opacity(&b.name) <= 0.0 || app.session.body_disabled(&b.name) {
                 continue;
             }
-            if let Ok((bounds, _)) = body.conservative_bounds()
-                && screen_box(proj, &bounds, REACH).is_some_and(|r| !r.contains(pos))
-            {
+            let bounds = body.conservative_bounds().ok().map(|(bounds, _)| bounds);
+            if bounds.as_ref().and_then(|bb| screen_box(proj, bb, REACH)).is_some_and(|r| !r.contains(pos)) {
                 continue;
             }
-            bodies.push(body);
+            // A shaded mesh body can hide snaps, but offers none of its own.
+            if app.body_drawn(&b.name) && !wire_faces_absent(app, b, false) {
+                bodies.push((b, bounds));
+            }
+            if body.is_mesh() {
+                continue;
+            }
             let topology = body.topology();
             let mut offer = |at: Vec3, index: Option<usize>, kind: Option<SnapKind>| {
                 let Some(p) = proj.to_screen(at).filter(|p| p.is_finite()) else { return };
@@ -121,13 +126,31 @@ pub(crate) fn nearest(app: &SolveApp, proj: &Proj, pos: Pos2, target: Target) ->
         'candidate: for &(_, _, p, b, at, index, kind) in &candidates {
             // Test visibility on the ray through the snap, not through the cursor
             // (which may be several pixels away). Wireframe sees through faces.
-            if app.ui.visual_style != 2 {
+            if !bodies.is_empty() {
                 let (origin, dir) = proj.ray(p);
-                let distance = cad_geom::affine::distance_along(origin.into(), dir.into(), at.into());
-                for body in &bodies {
-                    if body.ray_meets_exact_bounds(origin, dir)
-                        && let Some(hit) = body.fire_ray(origin, dir)?
-                        && hit.depth + body.ray_tolerance().max(1e-6 * proj.cam.half_height_at(at)) < distance
+                // Start just before the kept interval so a face on the cut is still ahead of the ray.
+                let along = |t| Vec3::from(cad_geom::affine::translated_point(origin.into(), cad_geom::vector::scaled(dir.into(), t)));
+                let entry = crate::view_pick::section_entry(&section, origin, dir).map(|(t, _)| t);
+                let from = entry.map_or(origin, |t| along((t - crate::view_pick::SECTION_EPS).max(0.0)));
+                let distance = cad_geom::affine::distance_along(from.into(), dir.into(), at.into());
+                let cut = entry.map(along);
+                for &(other, bounds) in &bodies {
+                    let body = &other.body;
+                    let slack = body.ray_tolerance().max(1e-6 * proj.cam.half_height_at(at));
+                    if distance <= slack || !body.ray_meets_exact_bounds(from, dir) {
+                        continue;
+                    }
+                    // Inside a closed body the cap hides the snap even before the next face.
+                    if let Some(point) = cut
+                        && bounds.is_none_or(|bb| bb.contains(point))
+                        && other.is_closed()
+                        && cad_geom::affine::distance_along(point.into(), dir.into(), at.into()) > slack
+                        && body.classify_point(point)? == kernel::PointClass::Inside
+                    {
+                        continue 'candidate;
+                    }
+                    if let Some(hit) = body.fire_ray(from, dir)?
+                        && hit.depth + slack < distance
                         && kept(hit.point)
                     {
                         continue 'candidate;

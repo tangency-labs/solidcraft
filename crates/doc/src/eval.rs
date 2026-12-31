@@ -12144,6 +12144,10 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                 if r.accepted.is_some() && r.support.is_none() && r.anchors.len() == 2 && r.anchors.iter().all(|a| a.direction.is_none()) {
                     "cable-follow-pinned-bow".hash(&mut h);
                 }
+                // Older builds could lay a straight chord across a turn hidden by coincident anchors.
+                if r.lengths.is_none() && r.anchors.len() >= 3 {
+                    "cable-laid-coincident-turn".hash(&mut h);
+                }
                 reads.paths.extend(r.anchors.iter().filter(|a| !a.occurrence.is_empty()).map(|a| a.occurrence.clone()));
                 if let Some(support) = &r.support
                     && !support.occurrence.is_empty()
@@ -52032,6 +52036,42 @@ mod path_station_tests {
 #[cfg(test)]
 mod migrated_placement_digest_tests {
     use super::*;
+
+    #[test]
+    fn opening_a_saved_chord_rechecks_a_turn_hidden_by_coincident_anchors() {
+        use serde_json::json;
+
+        let mut doc = Document::new("Saved cable");
+        let id = doc.allocate_id().unwrap();
+        let route = |points: &[Vec3]| {
+            let anchors: Vec<_> = points.iter().map(|p| json!({"occurrence": [], "component": 0, "point": p})).collect();
+            serde_json::from_value(json!({"id": id, "name": "Lead", "od": 2.0, "anchors": anchors})).unwrap()
+        };
+        // With all anchors at the root the old pose hashed just the route, with no placements.
+        let old_pose = |r: &crate::routes::CableRoute| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            "cable route".hash(&mut h);
+            serde_json::to_string(r).unwrap().hash(&mut h);
+            format!("{:016x}", h.finish() | 1)
+        };
+        let corner = Vec3::new(10.0, 0.0, 0.0);
+        let end = Vec3::new(10.0, 10.0, 0.0);
+        doc.cable_routes.push(route(&[Vec3::ZERO, end]));
+        doc.add_feature(FeatureKind::CableBody { route: id, corner_radius: None }, None).unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let mut saved = model.saved(&doc).unwrap();
+        assert_eq!(saved.bodies.len(), 1);
+        assert_eq!(saved.records["features"][0]["pose"], old_pose(&doc.cable_routes[0]));
+
+        // The old builder skipped both coincident anchors and saved this same straight chord.
+        doc.cable_routes[0] = route(&[Vec3::ZERO, corner, corner, end]);
+        saved.records["features"][0]["pose"] = old_pose(&doc.cable_routes[0]).into();
+        let reopened = Model::adopt(&doc, &saved).unwrap();
+        assert_eq!(reopened.last_recomputed, 1);
+        assert!(reopened.state().bodies.is_empty());
+        assert!(reopened.results[0].error.as_deref().unwrap().contains("turns at anchor 2 without rounding"));
+    }
 
     /// When a migrated placement stops resolving (for instance because a sibling occurrence becomes
     /// active while the body is still owned by its component), the mirror and pattern placement

@@ -5614,6 +5614,9 @@ pub(crate) fn open_cable_route(app: &mut SolveApp, route: Option<u64>) {
     if app.cable_route.as_ref().is_some_and(|d| d.route == route) {
         return;
     }
+    if crate::documents::cable_applying(app, app.docs.active) {
+        return crate::documents::finish_cable_first(app);
+    }
     // Reject a missing or unsupported Browser target before giving up any draft.
     if let Some(id) = route {
         let Some(saved) = app.session.doc.cable_routes.iter().find(|r| r.id == id) else {
@@ -5624,6 +5627,10 @@ pub(crate) fn open_cable_route(app: &mut SolveApp, route: Option<u64>) {
             app.set_status(tr!(app, "cable.round_only").to_owned(), true);
             return;
         }
+    }
+    if !crate::cable_route::placed(&app.session) {
+        app.set_status(tr!(app, "cable.placed").to_owned(), true);
+        return;
     }
     if app.dialog.is_some() || app.editing_state.is_some() || app.cable_route.is_some() {
         crate::dialogs::cancel(app);
