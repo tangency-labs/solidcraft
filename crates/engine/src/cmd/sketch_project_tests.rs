@@ -10769,3 +10769,114 @@ fn a_saved_0_75_projected_closed_control_spline_keeps_its_open_reading_and_follo
     assert!(fresh_sk.links[0].closed_control_spline);
     assert!(matches!(fresh_sk.curves[0].kind, solidcraft_sketch::CurveKind::Spline { control: true, periodic: true, .. }));
 }
+
+/// Where the points the sketch "Later" (on YZ) holds of its projection are in the model, as (y, z),
+/// sorted. YZ keeps the corners at a block's back apart from those at its front.
+fn projected_points(s: &Session) -> Vec<[f64; 2]> {
+    let id = s.doc.find_feature("Later").unwrap().id;
+    assert!(s.model.result(id).unwrap().error.is_none(), "{:?}", s.model.result(id).unwrap().error);
+    let state = s.model.state();
+    let solved = state.sketch(id).unwrap();
+    let sk = &solved.sketch;
+    assert!(!sk.links[0].lost);
+    let world = |i: usize| solved.plane.origin + solved.plane.x * sk.points[i].pos.x + solved.plane.y * sk.points[i].pos.y;
+    let mut at: Vec<[i64; 2]> =
+        sk.link_points(&sk.links[0].id).into_iter().map(world).map(|p| [p.y, p.z].map(|v| (v * 1e6).round() as i64)).collect();
+    at.sort_unstable();
+    at.into_iter().map(|p| p.map(|v| v as f64 / 1e6)).collect::<Vec<_>>()
+}
+
+fn set_suppressed(s: &mut Session, feature: &str, off: bool) {
+    run(s, "timeline.suppress", json!({"feature": feature, "suppressed": off}));
+}
+
+/// The error of the sketch "Later", empty when it builds.
+fn later_error(s: &Session) -> String {
+    let id = s.doc.find_feature("Later").unwrap().id;
+    s.model.result(id).unwrap().error.clone().unwrap_or_default()
+}
+
+fn project_later(s: &mut Session, pick: &Value) {
+    run(s, "sketch.create", json!({"name": "Later", "plane": "YZ", "project_edges": false}));
+    run(s, "sketch.project", json!({"construction": true, "refs": [pick]}));
+    run(s, "sketch.finish", json!({}));
+}
+
+/// #44659: a slot across a block's back splits that face, so the corners and side edges picked there
+/// are named by the piece they are on. With the slot suppressed the face is whole again: the same
+/// corners are found, and the edge the piece's edge is part of, and all come back with the slot.
+#[test]
+fn a_projected_corner_and_edge_are_found_again_when_the_slot_that_split_their_face_goes() {
+    let slotted = |pick: Value| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 20, "height": 200, "corner": [0, 0, 0], "name": "Block"}));
+        run(&mut s, "solid.box", json!({"length": 60, "width": 5, "height": 30, "corner": [0, 15, 80], "operation": "cut", "name": "Slot"}));
+        project_later(&mut s, &pick);
+        s
+    };
+    // With the slot; and without it, on a block made 5 mm deeper meanwhile.
+    for (pick, with, deeper) in [
+        (json!({"vertex": [0, 20, 0]}), vec![[20.0, 0.0]], vec![[25.0, 0.0]]),
+        (json!({"vertex": [60, 20, 200]}), vec![[20.0, 200.0]], vec![[25.0, 200.0]]),
+        (json!({"edge": [0, 20, 40]}), vec![[20.0, 0.0], [20.0, 80.0]], vec![[25.0, 0.0], [25.0, 200.0]]),
+    ] {
+        let mut s = slotted(pick.clone());
+        assert_eq!(projected_points(&s), with, "{pick}");
+        set_suppressed(&mut s, "Slot", true);
+        // The same corner; the edge runs the whole height now.
+        let whole = if with.len() == 1 { with.clone() } else { vec![[20.0, 0.0], [20.0, 200.0]] };
+        assert_eq!(projected_points(&s), whole, "{pick} without the slot");
+        // The corner and the edge go along, though the saved point stays where it was.
+        run(&mut s, "timeline.edit", json!({"feature": "Block", "set": {"width": "25"}}));
+        assert_eq!(projected_points(&s), deeper, "{pick} on a deeper block");
+        run(&mut s, "edit.undo", json!({}));
+        set_suppressed(&mut s, "Slot", false);
+        assert_eq!(projected_points(&s), with, "{pick} with the slot again");
+    }
+    // The corner the slot itself made is gone with it: no other corner is taken for it.
+    let mut s = slotted(json!({"vertex": [0, 20, 80]}));
+    set_suppressed(&mut s, "Slot", true);
+    let error = later_error(&s);
+    assert!(error.contains("projected vertex"), "{error}");
+}
+
+/// #44659: with the slot gone, a cut made meanwhile can have taken the picked stretch of the edge
+/// away. The stretch left between the same faces is another one: the projection stays lost, and
+/// comes back with what it was picked on.
+#[test]
+fn a_projected_edge_does_not_jump_to_another_stretch_between_the_same_faces() {
+    // The notch takes the edge up to z 100; the slot left its stretches below 80 and above 110.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 20, "height": 200, "corner": [0, 0, 0], "name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 100, "corner": [0, 10, 0], "operation": "cut", "name": "Notch"}));
+    set_suppressed(&mut s, "Notch", true);
+    run(&mut s, "solid.box", json!({"length": 60, "width": 5, "height": 30, "corner": [0, 15, 80], "operation": "cut", "name": "Slot"}));
+    project_later(&mut s, &json!({"edge": [0, 20, 40]}));
+    let picked = projected_points(&s);
+    set_suppressed(&mut s, "Slot", true);
+    set_suppressed(&mut s, "Notch", false);
+    let error = later_error(&s);
+    assert!(error.contains("projected edge"), "{error}");
+    set_suppressed(&mut s, "Notch", true);
+    set_suppressed(&mut s, "Slot", false);
+    assert_eq!(projected_points(&s), picked);
+}
+
+/// #44659: the round wall of half a disc, its flat one and its top meet in two corners. With the
+/// picked one cut away, the other is not taken for it.
+#[test]
+fn a_projected_corner_does_not_jump_to_the_other_end_of_a_round_wall() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 20, "height": 10, "name": "Disc"}));
+    run(&mut s, "solid.box", json!({"length": 30, "width": 60, "height": 30, "corner": [0, -30, -10], "operation": "cut", "name": "Half"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 30, "corner": [-5, 15, -10], "operation": "cut", "name": "Corner"}));
+    set_suppressed(&mut s, "Corner", true);
+    run(&mut s, "solid.box", json!({"length": 10, "width": 6, "height": 30, "corner": [-25, -3, -10], "operation": "cut", "name": "Slot"}));
+    project_later(&mut s, &json!({"vertex": [0, 20, 10]}));
+    assert_eq!(projected_points(&s), [[20.0, 10.0]]);
+    set_suppressed(&mut s, "Slot", true);
+    assert_eq!(projected_points(&s), [[20.0, 10.0]], "the saved point tells the two corners apart");
+    set_suppressed(&mut s, "Corner", false);
+    let error = later_error(&s);
+    assert!(error.contains("projected vertex"), "{error}");
+}

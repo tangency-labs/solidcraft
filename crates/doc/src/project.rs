@@ -3323,46 +3323,44 @@ fn lost(reference: &str) -> DocError {
     DocError::Unknown(format!("{reference} no longer exists"))
 }
 
-/// The edge a link's stored name finds, and the body it is on: the link's body, or, when no
-/// body has that name any more (it was joined into another), the one body on which the name
-/// finds an edge.
-fn locate_named_edge(st: &ModelState, kind: LinkKind, body: &str, name: &str, at: Vec3) -> Option<(String, crate::naming::EdgeHit)> {
-    let locate = |b: &crate::ModelBody| match kind {
-        LinkKind::Project => crate::name_lookup::locate_projected_edge_from(b, body, name, at),
-        _ => crate::naming::locate_edge(b, name, at),
-    };
-    let hit = |b: &crate::ModelBody| locate(b).ok().map(|hit| (b.name.clone(), hit));
-    match st.body(body) {
-        Some(b) => hit(b),
-        None => {
-            let mut found = st.bodies.iter().filter(|b| !b.body.is_mesh()).filter_map(hit);
-            match (found.next(), found.next()) {
-                (Some(one), None) => Some(one),
-                _ => None,
-            }
-        }
+/// What `locate` finds of a link, and the body it is on: the link's body, or, when no body has that
+/// name any more (it was joined into another), the one body it finds something on. `again` is asked
+/// only when `locate` finds nothing on any body.
+fn on_link_body<H>(
+    st: &ModelState,
+    body: &str,
+    locate: impl Fn(&crate::ModelBody) -> Option<H>,
+    again: impl Fn(&crate::ModelBody) -> Option<H>,
+) -> Option<(String, H)> {
+    if let Some(b) = st.body(body) {
+        return locate(b).or_else(|| again(b)).map(|hit| (b.name.clone(), hit));
     }
+    let solids = || st.bodies.iter().filter(|b| !b.body.is_mesh());
+    let mut found: Vec<_> = solids().filter_map(|b| Some((b.name.clone(), locate(b)?))).take(2).collect();
+    if found.is_empty() {
+        found = solids().filter_map(|b| Some((b.name.clone(), again(b)?))).take(2).collect();
+    }
+    if found.len() == 1 { found.pop() } else { None }
 }
 
-/// The vertex a link's stored name finds, and the body it is on: the link's body, or, when no
-/// body has that name any more (it was joined into another), the one body on which the name
-/// finds a vertex.
-fn locate_named_vertex(st: &ModelState, kind: LinkKind, body: &str, name: &str, at: Vec3) -> Option<(String, crate::naming::VertexHit)> {
-    let locate = |b: &crate::ModelBody| match kind {
-        LinkKind::Project => crate::name_lookup::locate_projected_vertex(b, name, at),
-        _ => crate::naming::locate_vertex(b, name, at),
+/// The edge a link's stored name finds, and the body it is on ([`on_link_body`]).
+fn locate_named_edge(st: &ModelState, kind: LinkKind, body: &str, name: &str, at: Vec3) -> Option<(String, crate::naming::EdgeHit)> {
+    let project = matches!(kind, LinkKind::Project);
+    let locate = |b: &crate::ModelBody| {
+        let found = if project { crate::name_lookup::locate_projected_edge_from(b, body, name, at) } else { crate::naming::locate_edge(b, name, at) };
+        found.ok()
     };
-    let hit = |b: &crate::ModelBody| locate(b).ok().map(|hit| (b.name.clone(), hit));
-    match st.body(body) {
-        Some(b) => hit(b),
-        None => {
-            let mut found = st.bodies.iter().filter(|b| !b.body.is_mesh()).filter_map(hit);
-            match (found.next(), found.next()) {
-                (Some(one), None) => Some(one),
-                _ => None,
-            }
-        }
-    }
+    on_link_body(st, body, locate, |b| project.then(|| crate::name_lookup::edge_of_face_whole_again(b, name, at)).flatten())
+}
+
+/// The vertex a link's stored name finds, and the body it is on ([`on_link_body`]).
+fn locate_named_vertex(st: &ModelState, kind: LinkKind, body: &str, name: &str, at: Vec3) -> Option<(String, crate::naming::VertexHit)> {
+    let project = matches!(kind, LinkKind::Project);
+    let locate = |b: &crate::ModelBody| {
+        let found = if project { crate::name_lookup::locate_projected_vertex(b, name, at) } else { crate::naming::locate_vertex(b, name, at) };
+        found.ok()
+    };
+    on_link_body(st, body, locate, |b| project.then(|| crate::name_lookup::vertex_of_face_whole_again(b, name, at)).flatten())
 }
 
 /// The point of edge `index` of the solid `body` nearest `near`, on the edge's exact curve. Where
