@@ -2853,6 +2853,32 @@ fn panel_icons_collect_svg_paths_and_allow_up_to_package_path_limit() {
 }
 
 #[test]
+fn panel_on_show_requires_a_capability_and_a_read_command() {
+    let mut value = panel_manifest();
+    value["runtime"]["ui"]["panels"][0]["on_show"] = json!("make");
+    value["runtime"]["entries"] = json!([{"name":"make","effect":"read"}]);
+    assert!(matches!(parse(&value), Err(HostError::InvalidManifest { field, reason })
+        if field == "runtime.ui.panels.on_show" && reason.contains("panel-on-show@0.1")));
+    value["capabilities"] = json!(["commands@0.2", "ui@0.1", "panel-on-show@0.1"]);
+    assert!(parse(&value).is_ok());
+    value["runtime"]["entries"][0]["effect"] = json!("edit");
+    assert!(parse(&value).is_err());
+    value["runtime"]["ui"]["panels"][0]["on_show"] = json!("missing");
+    assert!(parse(&value).is_err());
+    value["capabilities"] = json!(["commands@0.2", "ui@0.1", "panel-on-show@0.2"]);
+    assert!(matches!(parse(&value), Err(HostError::UnsupportedCapability { .. })));
+}
+
+#[test]
+fn panel_on_show_accepts_a_numeric_patch_version() {
+    let mut value = panel_manifest();
+    value["runtime"]["ui"]["panels"][0]["on_show"] = json!("make");
+    value["runtime"]["entries"] = json!([{"name":"make","effect":"read"}]);
+    value["capabilities"] = json!(["commands@0.2", "ui@0.1", "panel-on-show@0.1.0"]);
+    assert!(parse(&value).is_ok());
+}
+
+#[test]
 fn view_listeners_require_capability_and_read_effect() {
     let mut value = manifest();
     value["capabilities"] = json!(["commands@0.1", "view@0.1"]);
