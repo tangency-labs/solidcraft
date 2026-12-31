@@ -2713,3 +2713,65 @@ fn a_kept_inertia_goes_with_a_body_that_was_moved_in_its_component() {
     run(&mut s, "timeline.suppress", json!({"features": [step], "suppressed": true}));
     check(&mut s, "that step suppressed");
 }
+
+/// A construction point is no axis, and an axis or a plane no point: each has another inertia.
+#[test]
+fn an_inertia_is_kept_about_construction_geometry_of_the_kind_asked_for() {
+    let mut s = two_blocks();
+    run(&mut s, "construct.axis.two_points", json!({"a": {"point": [0, 0, 0]}, "b": {"point": [5, 0, 0]}, "name": "Spin"}));
+    let point = run(&mut s, "construct.point.vertex", json!({"point": {"point": [1, 2, 3]}, "name": "Pivot"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "5 mm", "name": "Level"}));
+    let add = |about: Value| json!({"value": "inertia", "items": [{"type": "component"}], "about": about});
+    for (about, what) in [
+        (json!({"point": "Spin"}), "`Spin` is no construction point"),
+        (json!({"point": {"construct_point": "Level"}}), "`Level` is no construction point"),
+        (json!({"axis": "Pivot"}), "`Pivot` is no construction axis"),
+        (json!({"axis": "Level"}), "`Level` is no construction axis"),
+    ] {
+        let e = refusal(&mut s, "measurement.add", add(about.clone()));
+        assert!(e.contains(what), "{about}: {e}");
+    }
+    assert!(s.doc.measurements.is_empty(), "{point}");
+    assert_eq!(run(&mut s, "measurement.add", add(json!({"point": "Pivot"})))["parts"].as_array().unwrap().len(), 6);
+    assert!(run(&mut s, "measurement.add", add(json!({"axis": "Spin"})))["g_mm2"].is_number());
+}
+
+/// The step a value is measured after is the earliest one, however many later steps change the body
+/// and leave the value alone: seventy holes between the ends of the bar.
+#[test]
+fn a_value_is_measured_after_its_earliest_step_past_many_holes() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 300, "width": 20, "height": 10, "body_name": "Bar", "name": "Bar"}));
+    for n in 0..70 {
+        let x = 4 + 4 * n;
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"diameter": 2, "height": 10, "base": [x, 10, 0], "operation": "cut", "targets": ["Bar"], "name": format!("Hole {n}")}),
+        );
+    }
+    let end = |x: f64| json!({"type": "face", "body": "Bar", "at": [x, 10, 5]});
+    let row = run(&mut s, "measurement.add", json!({"name": "Long", "value": "distance", "items": [end(0.0), end(300.0)]}));
+    assert_eq!((&row["mm"], &row["parameter"]["after"]), (&json!(300.0), &json!("Bar")), "{row}");
+    run(&mut s, "timeline.edit", json!({"feature": "Hole 0", "set": {"radius": "Long / 300"}}));
+    assert_eq!(errors(&s), Vec::<String>::new());
+}
+
+/// An inertia about a construction axis is there from the step that makes the axis, although no
+/// body changes with it.
+#[test]
+fn an_inertia_about_a_construction_axis_is_measured_after_the_axis() {
+    let mut s = two_blocks();
+    run(&mut s, "construct.axis.two_points", json!({"a": {"point": [0, 0, 0]}, "b": {"point": [5, 0, 0]}, "name": "Spin"}));
+    for name in ["Post", "Stop"] {
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": 5, "width": 5, "height": 5, "corner": [0, -30, 0], "operation": "new_body", "body_name": name, "name": name}),
+        );
+    }
+    let given = json!({"name": "J", "value": "inertia", "items": [{"type": "body", "body": "Lower"}], "about": {"axis": "Spin"}});
+    let row = run(&mut s, "measurement.add", given);
+    assert_eq!(row["parameter"]["after"], "Spin", "{row}");
+    run(&mut s, "timeline.edit", json!({"feature": "Post", "set": {"height": "J / (1 g*mm)"}}));
+}

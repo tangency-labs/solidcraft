@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
+use solidcraft_doc::construct::ConstructGeom;
 use solidcraft_doc::ids::ObjectId;
 use solidcraft_doc::measure_sel::MeasureError;
 use solidcraft_doc::measured_at::{NOT_EXACT, Scene, Stand, Standing, find, gauge_one, measure_changed, missing, no_parameter, stand};
@@ -464,17 +465,25 @@ fn measure_named(value: &str) -> Option<Measure> {
     serde_json::from_value(Value::from(value)).ok()
 }
 
+/// A component `from` of the design was replaced with `to`, the same one, in each of its
+/// placements: what measures it as a whole measures the one that is there now.
+pub(super) fn replace_component(doc: &mut solidcraft_doc::Document, from: u64, to: u64) {
+    let (occurrences, measurements) = (&doc.occurrences, &mut doc.measurements);
+    for item in measurements.iter_mut().flat_map(|m| m.items.iter_mut()).filter(|i| i.kind == "component" && i.component == from) {
+        let Some(placed) = item.path.last().and_then(|id| occurrences.iter().find(|o| o.id == *id && o.component == to)) else { continue };
+        (item.component, item.placed) = (to, placed.name.clone());
+    }
+}
+
 /// The step `kept` is measured after as a parameter: the earliest one from which it is there and
 /// gives the number it gives at the end. Or why it can't be a parameter.
 fn step_of(s: &Session, kept: &KeptMeasurement) -> std::result::Result<u64, String> {
-    /// Most steps the number is worked out at on the way back.
-    const TRIES: usize = 64;
     let marker = s.doc.marker.unwrap_or(usize::MAX);
     let results = s.model.results.iter().take(marker).filter(|r| !r.skipped);
     let steps: Vec<(u64, Arc<ModelState>)> = results.map(|r| (r.id, r.state.clone())).collect();
     let at = |n: usize| {
         let scene = Scene::after(&s.doc, steps.get(..n)?)?;
-        let bodies = kept.items.iter().map(|i| stand(&s.doc, &scene, i).body).collect();
+        let bodies = kept.all_items().map(|i| stand(&s.doc, &scene, i).body).collect();
         let bodies = if measured_mass::root(kept).is_some() { Vec::new() } else { bodies };
         gauge_one(&s.doc, &s.measured_cache, &scene, kept).ok().map(|v| (v, bodies))
     };
@@ -482,15 +491,19 @@ fn step_of(s: &Session, kept: &KeptMeasurement) -> std::result::Result<u64, Stri
     let scene = Scene::after(&s.doc, &steps).ok_or("the design has no body yet")?;
     let end = gauge_one(&s.doc, &s.measured_cache, &scene, kept)?;
     drop(scene);
-    let geometry = |n: usize, bodies: &[String]| -> Option<Vec<(u64, u64)>> {
+    // Its bodies, and the construction point or axis it is about.
+    let geometry = |n: usize, bodies: &[String]| -> Option<(Vec<(u64, u64)>, Option<ConstructGeom>)> {
         let state = &steps.get(n.checked_sub(1)?)?.1;
+        let about = kept.about.as_ref().and_then(|about| about.feature);
+        let about = about.and_then(|feature| state.construct.iter().find(|c| c.feature == feature)).map(|c| c.geom.clone());
         // A component is left alone by a step after which it has the same bodies.
         let inside = measured_mass::root(kept).map(|root| measured_mass::bodies_in(&s.doc, state, root));
-        inside.as_deref().unwrap_or(bodies).iter().map(|b| state.body(b).and_then(|b| Some((b.feature, b.geometry_key()?)))).collect()
+        let of = |b: &String| state.body(b).and_then(|b| Some((b.feature, b.geometry_key()?)));
+        Some((inside.as_deref().unwrap_or(bodies).iter().map(of).collect::<Option<_>>()?, about))
     };
     let (mut found, mut bodies) = (last, at(last).map(|(_, b)| b).unwrap_or_default());
     let mut n = last;
-    for _ in 0..TRIES {
+    loop {
         // Back over the steps that left its bodies alone, to the last one that did not.
         let now = geometry(n, &bodies);
         while n > 1 && now.is_some() && geometry(n - 1, &bodies) == now {

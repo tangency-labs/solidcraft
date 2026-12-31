@@ -4,6 +4,7 @@
 
 use serde_json::Value;
 use solidcraft_doc::component_properties::About;
+use solidcraft_doc::construct::ConstructGeom;
 use solidcraft_doc::measured_at::Scene;
 use solidcraft_doc::measured_mass::line_or_point;
 use solidcraft_doc::measurements::{KeptMeasurement, MeasuredAbout, MeasuredItem};
@@ -32,6 +33,17 @@ pub(super) fn capture_about(s: &Session, scene: &Scene, root: &MeasuredItem, giv
     let construction = |feature: u64, kind: &str| -> Result<Option<MeasuredAbout>> {
         if s.doc.feature(feature).map(|f| f.component) != Some(root.component) {
             return Err(bad("the construction geometry must be in the component measured"));
+        }
+        // By its geometry: a point and an axis have another inertia, and a plane has none.
+        let geom = scene.own.construct.iter().find(|c| c.feature == feature).map(|c| &c.geom);
+        let (is_it, what) = match kind {
+            "construction_point" => (matches!(geom, Some(ConstructGeom::Point(_))), "point"),
+            _ => (matches!(geom, Some(ConstructGeom::Axis { .. })), "axis"),
+        };
+        if !is_it {
+            let label = s.doc.feature_label(feature);
+            let why = if geom.is_some() { format!("`{label}` is no construction {what}") } else { format!("`{label}` is not in the model now") };
+            return Err(bad(&why));
         }
         Ok(Some(MeasuredAbout { kind: kind.into(), feature: Some(feature), ..Default::default() }))
     };

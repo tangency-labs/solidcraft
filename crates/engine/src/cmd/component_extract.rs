@@ -2262,6 +2262,7 @@ pub(super) fn replace_with_link(s: &mut Session, p: &Value) -> Result<Value> {
             o.component = linked;
             o.name = name;
         }
+        measurements::replace_component(d, t, linked);
         d.components.retain(|c| c.id != t);
         d.remove_configuration_components(&[t]);
         d.appearances.components.remove(&t);
@@ -2289,6 +2290,8 @@ pub(super) fn replace_with_link(s: &mut Session, p: &Value) -> Result<Value> {
     for (state, measured, sc, from) in &left {
         rename_measured_bodies(s, state, measured, &|b| sc.has(&b.name), &|b| b.feature == link.feature, &sc.own, from);
     }
+    // (also of the components measured as a whole)
+    measurements::follow_steps(s);
     // A longer list is read only so far: the reply says so.
     if listed.len() > MAX_REPLACE {
         let ignored = listed.len() - MAX_REPLACE;
@@ -7386,6 +7389,44 @@ mod tests {
             }
             assert_inertia(&mut s, &when);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A component that was measured as a whole stays measured when the same one from a file takes its
+    /// place: it is the component there now.
+    #[test]
+    fn a_measured_component_is_the_one_that_replaces_it() {
+        let dir = folder("kept-component-replaced");
+        let mut s = Session::default();
+        let mut parts = Vec::new();
+        for (name, x) in [("One", 0), ("Two", 100)] {
+            let made = run(&mut s, "component.create", json!({"name": name, "grounded": false}));
+            run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "operation": "new_body", "body_name": format!("{name} slab")}));
+            run(&mut s, "component.activate", json!({"component": 0}));
+            run(&mut s, "occurrence.move", json!({"occurrence": made["occurrence"], "translate": [x, 0, 0], "capture": true}));
+            parts.push(made["component"].clone());
+        }
+        let item = json!([{"type": "component", "component": parts[1]}]);
+        run(&mut s, "measurement.add", json!({"value": "mass", "items": item}));
+        run(&mut s, "measurement.add", json!({"value": "center_of_mass", "items": item}));
+        run(&mut s, "measurement.add", json!({"value": "inertia", "items": item, "about": {"axis": {"origin": [100, 0, 0], "dir": [1, 0, 0]}}}));
+        let check = |s: &mut Session| {
+            let list = run(s, "measurement.list", json!({}));
+            let rows = list["measurements"].as_array().unwrap();
+            assert!(rows.iter().all(|row| row["state"] == "ok"), "{list}");
+            let mass = rows[0]["g"].as_f64().unwrap();
+            let x = rows[1]["parts"][0]["value"].as_f64().unwrap();
+            let line = rows[2]["g_mm2"].as_f64().unwrap();
+            assert!((x - 120.0).abs() < 1e-6 && (line - mass * 500.0 / 3.0).abs() < 1e-6 * line, "{list}");
+            assert!(rows.iter().all(|row| row["parameter"].get("why").is_none()), "{list}");
+        };
+        check(&mut s);
+        run(&mut s, "component.extract", json!({"component": parts[0], "path": dir.join("one.sc")}));
+        check(&mut s);
+        run(&mut s, "component.replace_with_link", json!({"component": parts[1], "with": parts[0]}));
+        check(&mut s);
+        run(&mut s, "edit.undo", json!({}));
+        check(&mut s);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
