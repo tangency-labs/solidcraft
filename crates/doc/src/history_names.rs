@@ -326,7 +326,7 @@ fn finish(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage, operands: &[Operan
     };
     let names = keep_rim_names(names, rims);
     let names = part_shared_former_names(names, &adjacent, by_place(&o.feature, b, &centres));
-    part_shared_lent_names(names, &adjacent, by_place(&o.feature, b, &centres))
+    part_shared_lent_names(names, &parents, &adjacent, by_place(&o.feature, b, &centres))
 }
 
 /// The names builds before gave the faces of `body` (see [`keep_earlier_names`]).
@@ -541,12 +541,23 @@ fn part_shared_former_names(mut names: Names, adjacent: &[(usize, usize)], place
     names
 }
 
-/// Pieces of a face another body lent a name (a later cut parted it, see [`FaceInfo::lent`]) each get
-/// the piece of it builds before named, told apart by the faces around it as they named them then.
-fn part_shared_lent_names(mut names: Names, adjacent: &[(usize, usize)], place: Option<ByPlace>) -> Names {
+/// Faces with one lent name ([`FaceInfo::lent`]), or with a lent name another face of the body has
+/// as its own, each get the piece of it builds before named, told apart by the faces around it as
+/// they named them then: pieces of one face a later cut parted, or that face and one of the body it
+/// was lent to, once the two bodies are joined. `parents` are the faces' own names before pieces
+/// were told apart, as those builds compared them; own names stay as they are.
+fn part_shared_lent_names(mut names: Names, parents: &[(String, bool)], adjacent: &[(usize, usize)], place: Option<ByPlace>) -> Names {
+    if names.info.iter().all(|i| i.lent.is_none()) {
+        return names;
+    }
+    let then: Vec<Named> = parents
+        .iter()
+        .zip(&names.info)
+        .map(|((name, _), x)| Named { name: x.lent.clone().unwrap_or_else(|| name.clone()), verified: x.verified, ..Named::default() })
+        .collect();
     let mut count: BTreeMap<&str, usize> = BTreeMap::new();
-    for lent in names.info.iter().filter_map(|i| i.lent.as_deref()) {
-        *count.entry(lent).or_default() += 1;
+    for face in &then {
+        *count.entry(face.name.as_str()).or_default() += 1;
     }
     let shared: Vec<usize> = (0..names.info.len())
         .filter(|&i| names.info.get(i).and_then(|x| x.lent.as_deref()).is_some_and(|l| count.get(l).is_some_and(|n| *n > 1)))
@@ -554,12 +565,6 @@ fn part_shared_lent_names(mut names: Names, adjacent: &[(usize, usize)], place: 
     if shared.is_empty() {
         return names;
     }
-    let then: Vec<Named> = names
-        .faces
-        .iter()
-        .zip(&names.info)
-        .map(|(name, x)| Named { name: x.lent.clone().unwrap_or_else(|| name.clone()), verified: x.verified, ..Named::default() })
-        .collect();
     let apart = qualify_at(then, adjacent, place).faces;
     for i in shared {
         if let (Some(info), Some(piece)) = (names.info.get_mut(i), apart.get(i)) {
@@ -604,7 +609,7 @@ pub(crate) fn derive_exact_no_mesh(b: &ModelBody, o: &NamingOrigin, lineage: &Li
         None => names,
     };
     let names = part_shared_former_names(keep_rim_names(names, rims), &adjacent, by_place(&o.feature, b, &centres));
-    let names = part_shared_lent_names(names, &adjacent, by_place(&o.feature, b, &centres));
+    let names = part_shared_lent_names(names, &parents, &adjacent, by_place(&o.feature, b, &centres));
     (!centres.needed()).then_some(names)
 }
 

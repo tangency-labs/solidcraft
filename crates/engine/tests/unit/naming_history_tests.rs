@@ -1150,6 +1150,38 @@ fn steps_saved_on_faces_named_after_another_body_keep_their_faces() {
     }
 }
 
+/// #44164: `twin-rim-joined-0.79.0.sc`, saved by SolidCraft 0.79.0, is `Twin` and `Part` of the test
+/// above with `Part` moved 60 mm along x, a 40 x 10 x `h` box between them, and the three joined into
+/// `Twin`. The joined body then has a 0.3 chamfer on the outer top edge of the rim that was `Part`'s
+/// and a 0.2 one on the inner top edge of `Twin`'s own rim. 0.79.0 named faces of both rims after
+/// `Twin`'s sweep, so in the joined body it told them apart by the faces around them
+/// (`F4:face:23#[F5:+x]`), and the chamfer holds such names. The faces that were `Part`'s answer to
+/// those names, not to the bare ones `Twin`'s faces have: with `h` changed, both chamfers find the
+/// edges they were picked on.
+#[test]
+fn steps_saved_on_two_joined_bodies_with_one_name_keep_their_faces() {
+    // Two rimmed blocks of the test above before their chamfers, 10 A0 + (A0 - A1) each, the box's
+    // 20 x 10 x `h` between them, less the outer chamfer once and the inner one once:
+    // 2 (11 A0 - A1) + 200 h - 0.045 (116 + 2π 2.9) - 0.02 (116 + 2π (2 + 0.2 / 3)).
+    const LESS_BOX_MM3: f64 = 24100.28294350678;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/twin-rim-joined-0.79.0.sc");
+    let mut s = crate::session();
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    let saved = |s: &Session, step: &str| s.doc.features.iter().find(|f| f.name == step).unwrap().edge_names.clone();
+    let outer = saved(&s, "Part chamfer");
+    assert!(outer.iter().any(|n| n.contains("F4:face:") && n.contains("#[F5:")), "{outer:?}");
+    for h in [5.0, 4.0] {
+        run(&mut s, "parameters.change", json!({"name": "h", "expression": format!("{h} mm")}));
+        run(&mut s, "timeline.compute_all", json!({}));
+        for step in ["Part chamfer", "Twin chamfer"] {
+            assert_eq!(error(&s, step), None, "h = {h}");
+        }
+        let m = run(&mut s, "inspect.measure", json!({"bodies": ["Twin"]}));
+        let (got, want) = (m["bodies"][0]["volume_mm3"].as_f64().unwrap(), LESS_BOX_MM3 + 200.0 * h);
+        assert!((got - want).abs() < 1e-9 * want, "h = {h}: {got} mm³, not {want}");
+    }
+}
+
 /// #44164: a Coil, `Body1`, patterned twice along x as new bodies. Its wire is a face no role names
 /// (`F1:face:0`), so each copy's is named from geometry: after the face of the Coil it is a copy of,
 /// moved back, with the copy's place in the pattern (`F1:face:0@F2.1`), as every face of a copy is.
