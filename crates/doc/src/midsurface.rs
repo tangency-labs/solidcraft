@@ -2316,6 +2316,36 @@ fn patched_area(wall: &Pair, patches: &[&Pair], sag: f64, slack: f64) -> Option<
     Some(cover.iter().map(|r| r.area()).sum())
 }
 
+/// The share of a flat pair that thinner walls on one of its faces cover together for the pair to
+/// be taken as one across a hollow, whose walls they are: two thirds, as in a square tube whose
+/// walls are a sixth of its width. Under that (the skin over a void in a plate with a wide rim),
+/// which of them the part is made of is a decision.
+const HOLLOW_SHARE: f64 = 2.0 / 3.0;
+
+/// The area (mm²) where flat pair `wall` hides a hollow from `across`, a thicker flat pair on one of
+/// its faces that it shares a region with: going in from that face, the wall ends before the other
+/// face of `across` is reached, with nothing but a hollow behind it. Where either is filled over
+/// there is none: the material goes on from the wall's (the foot of a pad), or the other face of
+/// `across` is missing (a pocket open on that side). `None` where there is none, or it cannot be
+/// read.
+fn hollow_behind(wall: &Pair, across: &Pair, tol: f64, sag: f64, slack: f64) -> Option<f64> {
+    let flat = |p: &Pair| p.draft == 0.0 && p.round.is_none();
+    let blocked = wall.marks.iter().any(|(mark, _)| matches!(mark, Mark::FaceBlock(_) | Mark::EdgeBlock(_)));
+    // Filled over, but not where: nothing of it is known to be a hollow.
+    let unread = |p: &Pair| p.filled_over > 0.0 && p.filled.is_empty();
+    if !flat(wall) || !flat(across) || blocked || unread(wall) || unread(across) || wall.thickness >= across.thickness - tol {
+        return None;
+    }
+    let mut on = planar_regions_boolean(&in_frame(wall, &across.frame, sag)?, &across.shared, BoolOp::Intersect, slack).ok()?;
+    for filled in [&regions_in_frame(&wall.filled, &wall.frame, &across.frame, sag)?, &across.filled] {
+        if !on.is_empty() && !filled.is_empty() {
+            on = planar_regions_boolean(&on, filled, BoolOp::Cut, slack).ok()?;
+        }
+    }
+    let area: f64 = on.iter().map(|r| r.area()).sum();
+    (area > 0.0).then_some(area)
+}
+
 /// Pairs that share a face are fine when they cover different parts of it (a flange split by its
 /// web); they compete when what they share overlaps (a stepped wall): that is a decision. Regions
 /// with curved edges are compared on chords; an overlap no wider than the two regions' readings
@@ -2323,6 +2353,10 @@ fn patched_area(wall: &Pair, patches: &[&Pair], sag: f64, slack: f64) -> Option<
 ///
 /// A flat pair whose only competitors are patches on it ([`patch_on`]), together standing on no
 /// more than [`PATCH_SHARE`] of it ([`patched_area`]), is not left for a decision: the patches are.
+///
+/// Nor are walls round a hollow left for one because of the pair straight across it (a square
+/// tube's outer faces, #44385): that pair does not compete with the walls on one of its faces that
+/// hide the hollow ([`hollow_behind`]) over [`HOLLOW_SHARE`] of it or more. The pair itself is.
 /// Returns each such pair with its patches.
 fn rivalries(pairs: &mut [Pair], tol: f64) -> Result<Vec<(usize, Vec<usize>)>> {
     let slack = tol.clamp(1e-9, 1e-4);
@@ -2367,6 +2401,9 @@ fn rivalries(pairs: &mut [Pair], tol: f64) -> Result<Vec<(usize, Vec<usize>)>> {
     checks.sort_unstable();
     // For each pair, the competitors that are patches on it.
     let mut patches: Vec<Vec<usize>> = vec![Vec::new(); pairs.len()];
+    // For each pair and each of its faces, the walls there that hide a hollow from it: the wall, the
+    // area, and the note the wall got.
+    let mut hollows: std::collections::BTreeMap<(usize, usize), Vec<(usize, f64, String)>> = std::collections::BTreeMap::new();
     for (i, j) in checks {
         let (Some(p), Some(r)) = (pairs.get(i), pairs.get(j)) else { continue };
         // A sliver no wider than how far the two regions' readings can stand apart is where the
@@ -2430,11 +2467,37 @@ fn rivalries(pairs: &mut [Pair], tol: f64) -> Result<Vec<(usize, Vec<usize>)>> {
             Err(e) => format!("could not be compared with the pair of faces {other:?} ({e}); choose which to build"),
         };
         let back = note.replace(&format!("{other:?}"), &format!("{:?}", p.faces));
+        for (wall, across, said) in [(i, j, &note), (j, i, &back)] {
+            let (Some(w), Some(a)) = (pairs.get(wall), pairs.get(across)) else { continue };
+            if let Some(area) = hollow_behind(w, a, tol, finer, slack)
+                && let Some(face) = w.faces.into_iter().find(|f| a.faces.contains(f))
+            {
+                hollows.entry((across, face)).or_default().push((wall, area, said.clone()));
+            }
+        }
         if let Some(slot) = rivalry.get_mut(i) {
             slot.push(note);
         }
         if let Some(slot) = rivalry.get_mut(j) {
             slot.push(back);
+        }
+    }
+    for ((across, _), round_it) in hollows {
+        // Going in from one point of the face, the first hollow lies behind one wall, and where that
+        // is filled over it is not counted, so the areas are added up. A place counts twice only
+        // where a wall has another's hollow in it that its `blocked` test missed; those two walls
+        // compete with each other.
+        let hidden: f64 = round_it.iter().map(|(_, area, _)| area).sum();
+        if pairs.get(across).is_some_and(|p| hidden >= p.overlap_area * HOLLOW_SHARE * (1.0 - 1e-6)) {
+            for (wall, _, said) in round_it {
+                if let Some(notes) = rivalry.get_mut(wall) {
+                    notes.retain(|n| *n != said);
+                }
+                // It is no competitor of the wall's any more, so no patch on it either.
+                if let Some(on_it) = patches.get_mut(wall) {
+                    on_it.retain(|patch| *patch != across);
+                }
+            }
         }
     }
     let mut walls = Vec::new();
@@ -2989,7 +3052,12 @@ fn rim_of(
 
 /// What `q` shares, read in `to`'s coordinates; `None` when it has a curved edge.
 fn in_frame(q: &Pair, to: &Plane, sag: f64) -> Option<Vec<Region2>> {
-    let (from, to) = (frame_of(&q.frame), frame_of(to));
+    regions_in_frame(&q.shared, &q.frame, to, sag)
+}
+
+/// `regions`, in `from`'s coordinates, in `to`'s: curved edges on chords within `sag`.
+fn regions_in_frame(regions: &[Region2], from: &Plane, to: &Plane, sag: f64) -> Option<Vec<Region2>> {
+    let (from, to) = (frame_of(from), frame_of(to));
     // A straight segment by its start; a curved one by its points within `sag` (each segment's
     // last point is the next one's first).
     let map = |lp: &Loop2| -> Option<Loop2> {
@@ -3011,7 +3079,7 @@ fn in_frame(q: &Pair, to: &Plane, sag: f64) -> Option<Vec<Region2>> {
         }
         (pts.len() >= 3).then(|| Loop2::polygon(&pts))
     };
-    q.shared
+    regions
         .iter()
         .map(|r| {
             let outer = map(&r.outer)?.ccw();
@@ -7345,6 +7413,122 @@ pub(crate) mod tests {
         for notes in [report(&shifted, &built), report_chosen(&shifted, &shifted.pairs, &built)] {
             assert_eq!(notes.iter().filter(|n| n.contains("covers only part") && n.ends_with(&note)).count(), 1, "{notes:?}");
         }
+    }
+
+    fn less(a: &Body, b: &Body) -> Body {
+        solidcraft_kernel::boolean(a, b, BoolOp::Cut).unwrap().unwrap()
+    }
+
+    /// The thicknesses of `a`'s pairs that need no decision, and of those that do, thinnest first.
+    fn settled(a: &Analysis) -> [Vec<f64>; 2] {
+        [Confidence::High, Confidence::Review].map(|c| {
+            let mut t: Vec<f64> = a.pairs.iter().filter(|p| p.confidence == c).map(|p| (p.thickness * 1e6).round() / 1e6).collect();
+            t.sort_by(f64::total_cmp);
+            t
+        })
+    }
+
+    /// #44385: a 60 x 60 tube with 3 mm walls, 300 long and open at both ends. The pairs straight
+    /// across it, 60 apart, run through its hollow: they left all four walls for a decision, and
+    /// the default limit took them in.
+    #[test]
+    fn a_square_tubes_walls_do_not_compete_with_the_pairs_across_its_hollow() {
+        let tube = less(&cuboid([0.0, 0.0, 0.0], [300.0, 60.0, 60.0]), &cuboid([-1.0, 3.0, 3.0], [301.0, 57.0, 57.0]));
+        let a = analyze(&tube, &opts(probe_max_thickness(&tube))).unwrap();
+        assert_eq!(settled(&a), [vec![3.0; 4], vec![60.0; 2]], "{:?}", a.pairs);
+        // Half as much again as the walls.
+        let limit = suggested_max_thickness(&tube, 0.0).unwrap().unwrap();
+        assert!((limit - 4.5).abs() < 1e-9, "{limit}");
+        assert_eq!(settled(&analyze(&tube, &opts(limit)).unwrap()), [vec![3.0; 4], vec![]]);
+    }
+
+    /// Two hollows side by side, 47 x 36 each behind 2 mm walls: either one's wall is less than two
+    /// thirds of the pair 40 apart, both together are more.
+    #[test]
+    fn the_walls_of_two_hollows_side_by_side_do_not_compete_with_the_pair_across_both() {
+        let bar = cuboid([0.0, 0.0, 0.0], [200.0, 100.0, 40.0]);
+        let one = less(&bar, &cuboid([-1.0, 2.0, 2.0], [201.0, 49.0, 38.0]));
+        let two = less(&one, &cuboid([-1.0, 51.0, 2.0], [201.0, 98.0, 38.0]));
+        let a = analyze(&two, &opts(45.0)).unwrap();
+        // Two walls above, two below, one at each side and the web.
+        assert_eq!(settled(&a), [vec![2.0; 7], vec![40.0]], "{:?}", a.pairs);
+    }
+
+    /// A 20 x 20 x 2 void 2 mm under a 100 x 100 x 10 plate's face: the skin over it covers 400 of
+    /// the plate's 10000 mm². It is no wall of its own, and the two stay a decision.
+    #[test]
+    fn the_skin_over_a_small_void_still_competes_with_the_plate() {
+        let plate = less(&cuboid([0.0, 0.0, 0.0], [100.0, 100.0, 10.0]), &cuboid([40.0, 40.0, 6.0], [60.0, 60.0, 8.0]));
+        let a = analyze(&plate, &opts(12.0)).unwrap();
+        assert_eq!(settled(&a), [vec![], vec![2.0, 6.0, 10.0]], "{:?}", a.pairs);
+    }
+
+    /// The same tube with 10 mm walls: they cover two thirds of the pairs across it.
+    #[test]
+    fn a_thick_square_tubes_walls_are_clear_too() {
+        let tube = less(&cuboid([0.0, 0.0, 0.0], [300.0, 60.0, 60.0]), &cuboid([-1.0, 10.0, 10.0], [301.0, 50.0, 50.0]));
+        let a = analyze(&tube, &opts(probe_max_thickness(&tube))).unwrap();
+        assert_eq!(settled(&a), [vec![10.0; 4], vec![60.0; 2]], "{:?}", a.pairs);
+    }
+
+    /// A 72 x 72 x 6 void in the middle of a 100 x 100 x 10 plate: its 2 mm skins cover 5184 of
+    /// 10000 mm², and the solid rim nearly as much. Two loose skins are not the whole of it.
+    #[test]
+    fn the_skins_of_a_void_inside_a_wide_rim_still_compete_with_the_plate() {
+        let plate = less(&cuboid([0.0, 0.0, 0.0], [100.0, 100.0, 10.0]), &cuboid([14.0, 14.0, 2.0], [86.0, 86.0, 8.0]));
+        let a = analyze(&plate, &opts(12.0)).unwrap();
+        assert_eq!(settled(&a), [vec![], vec![2.0, 2.0, 10.0]], "{:?}", a.pairs);
+    }
+
+    /// A pad on a 100 x 100 x 2 plate, 3 high: the plate's pair is filled over the pad's foot, where
+    /// the material goes on. That is no hollow, however large the pad.
+    #[test]
+    fn a_plate_still_competes_with_the_pad_on_it() {
+        for (lo, hi) in [(25.0, 75.0), (2.0, 98.0)] {
+            let plate = cuboid([0.0, 0.0, 0.0], [100.0, 100.0, 2.0]);
+            let a = analyze(&union(&plate, &cuboid([lo, lo, 2.0], [hi, hi, 5.0])), &opts(8.0)).unwrap();
+            assert_eq!(settled(&a), [vec![], vec![2.0, 5.0]], "{lo}: {:?}", a.pairs);
+        }
+    }
+
+    /// A 300 x 300 x 2 plate with a 20 x 20 tube under it, 100 long and open at both ends, the plate
+    /// its fourth wall, and a pad on it, 3 high. The pair across the tube is small enough for a patch
+    /// on the plate, but no longer competes with it: it says nothing of the pad. A pad on a ninth of
+    /// the plate leaves it for a decision, one of 10 x 10 doesn't.
+    #[test]
+    fn a_tube_under_a_plate_does_not_change_what_a_pad_on_it_means() {
+        let plate = cuboid([0.0, 0.0, 0.0], [300.0, 300.0, 2.0]);
+        let channel = less(&cuboid([200.0, 100.0, -18.0], [220.0, 200.0, 0.0]), &cuboid([202.0, 99.0, -16.0], [218.0, 201.0, 1.0]));
+        let part = union(&plate, &channel);
+        // The tube's bottom and sides; the pairs across it, both ways.
+        let (tube, across) = ([2.0; 3], [20.0; 2]);
+        let large = analyze(&union(&part, &cuboid([20.0, 20.0, 2.0], [120.0, 120.0, 5.0])), &opts(21.0)).unwrap();
+        assert_eq!(settled(&large), [tube.to_vec(), [&[2.0, 5.0][..], &across].concat()], "{:?}", large.pairs);
+        // The small pad's sides are 10 apart.
+        let small = analyze(&union(&part, &cuboid([20.0, 20.0, 2.0], [30.0, 30.0, 5.0])), &opts(21.0)).unwrap();
+        assert_eq!(settled(&small), [[&[2.0][..], &tube].concat(), [&[5.0, 10.0, 10.0][..], &across].concat()], "{:?}", small.pairs);
+    }
+
+    /// A closed channel round a solid core in a 100 x 100 x 10 plate, 86 x 86 outside and 60 x 60
+    /// inside: the skins over it reach over 7396 of the plate's 10000 mm² with the core, but hide a
+    /// hollow over 3796 only.
+    #[test]
+    fn the_skins_over_a_channel_round_a_solid_core_still_compete_with_the_plate() {
+        let ring = less(&cuboid([7.0, 7.0, 2.0], [93.0, 93.0, 8.0]), &cuboid([20.0, 20.0, 1.0], [80.0, 80.0, 9.0]));
+        let a = analyze(&less(&cuboid([0.0, 0.0, 0.0], [100.0, 100.0, 10.0]), &ring), &opts(12.0)).unwrap();
+        // The skins, the plate's four sides 7 from the channel's, and the plate.
+        assert_eq!(settled(&a), [vec![], [vec![2.0; 2], vec![7.0; 4], vec![10.0]].concat()], "{:?}", a.pairs);
+    }
+
+    /// A 50 x 50 pocket in a 60 x 60 x 10 plate, its floor 2 mm thick: open on one side, so the
+    /// plate's pair crosses no hollow there. Which of the two to build stays a decision, though the
+    /// floor covers more than half of the plate.
+    #[test]
+    fn the_floor_of_a_wide_pocket_still_competes_with_the_plate() {
+        let plate = less(&cuboid([0.0, 0.0, 0.0], [60.0, 60.0, 10.0]), &cuboid([5.0, 5.0, 2.0], [55.0, 55.0, 11.0]));
+        let a = analyze(&plate, &opts(12.0)).unwrap();
+        let both: Vec<_> = a.pairs.iter().filter(|p| p.notes.iter().any(|n| n.starts_with("competes"))).map(|p| p.thickness.round()).collect();
+        assert!(both.contains(&2.0) && both.contains(&10.0), "{:?}", a.pairs);
     }
 
     #[test]

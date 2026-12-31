@@ -101,6 +101,8 @@ enum K {
     /// whose move is not captured goes from where the part is shown to where the design has it
     /// ([`pending_pick_frame`]).
     PendingPicks,
+    /// A sweep's orientation: the points on its `faces`, as [`K::PendingPicks`]. Any other stays.
+    PendingFaces,
     /// Ordered trim planes, each authored in the active component's frame.
     HerePlanes,
     /// A direction `[x, y, z]` for the sketch being made or edited (an isoparametric curve's):
@@ -198,9 +200,10 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // The sweep's own geometry (its path on a body's edges, the direction its profile follows)
         // stays in the world, and goes into the active component's frame
         // (`to_active_frame_geometry`).
-        "solid.sweep" => &[("face", Pick), ("face_body", Body), ("path_edges", PendingPicks)],
+        "solid.sweep" => &[("face", Pick), ("face_body", Body), ("path_edges", PendingPicks), ("orientation", PendingFaces)],
         // These keep the rest of their geometry in the world for `to_active_frame`.
-        "solid.pipe" | "surface.sweep" => &[("path_edges", PendingPicks)],
+        "surface.sweep" => &[("path_edges", PendingPicks), ("orientation", PendingFaces)],
+        "solid.pipe" => &[("path_edges", PendingPicks)],
         // A loft section given as a body face, `{face, body?}`: each in the frame of its body.
         "solid.loft" => &[("sections", Picks)],
         // Edit Feature of a surface revolve (`map_local`): its `{origin, dir}` axis. A new surface
@@ -796,6 +799,15 @@ impl Mapper<'_> {
             self.changed = true;
             Value::Array(moved)
         })
+    }
+
+    /// [`K::PendingFaces`]: the points of `faces`, which a saved orientation has one level down.
+    fn pending_faces(&mut self, v: &Value) -> Option<Value> {
+        let faces = v.get("faces")?;
+        let moved = if faces.is_object() { self.pending_faces(faces)? } else { self.pending_points(faces)? };
+        let mut out = v.as_object()?.clone();
+        out.insert("faces".into(), moved);
+        Some(Value::Object(out))
     }
 
     /// A plane object an extrude or a revolve ends on, where the design has the sketch's part
@@ -1667,7 +1679,7 @@ impl Nested {
         });
         if outer || HOST_WORLD_PICKS.with(std::cell::Cell::get) {
             let inner = if id == "timeline.redefine" { None } else { Some(id) };
-            let maps = |i: &str| !FACE_PICKS_ONLY.contains(&i) && table(i).iter().any(|(_, k)| *k != PendingPicks);
+            let maps = |i: &str| !FACE_PICKS_ONLY.contains(&i) && table(i).iter().any(|(_, k)| !matches!(k, PendingPicks | PendingFaces));
             MAPPED.with(|m| m.set(inner.is_none_or(maps)));
             OUTER_MOVE.with(|m| m.set(id == "solid.move"));
         }
@@ -2732,6 +2744,7 @@ fn map_local_with_input(
                 SheetPoints => m.sheet_points(v, body.as_deref()),
                 ActiveDir => m.active_dir(v),
                 PendingPicks => m.pending_points(v),
+                PendingFaces => m.pending_faces(v),
                 HereDir => {
                     let frame = m.f.sketch;
                     m.local_dir(&frame, v)

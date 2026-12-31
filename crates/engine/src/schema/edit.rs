@@ -964,7 +964,8 @@ pub struct TimelineEditResult {
     pub failing: Vec<FailingFeature>,
     /// That a loft saved leaning off its guide rails follows them after this edit, or that a
     /// reduced fillet, kept at the radius an older version saved it with, gets the size this
-    /// version builds. Absent otherwise.
+    /// version builds. Also what went from the configuration table with an input the edit took
+    /// away, and the cells that still read one. Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     /// Joints and mates that solved before and cannot now (the face, edge or origin they hold went),
@@ -1229,6 +1230,18 @@ pub struct FeatureInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "report_schema")]
     pub report: Option<Value>,
+    /// The bodies the feature made, from the model just before it and just after it. Left out
+    /// when the feature is rolled back, suppressed or fails, so it built nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_bodies: Option<Vec<String>>,
+    /// The bodies there before the feature whose geometry the feature changed. Left out as
+    /// `created_bodies` is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changed_bodies: Option<Vec<String>>,
+    /// The bodies there before the feature and gone after it (a Combine's tools). Left out as
+    /// `created_bodies` is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub removed_bodies: Option<Vec<String>>,
 }
 
 fn report_schema(_: &mut SchemaGenerator) -> Schema {
@@ -2084,7 +2097,9 @@ pub struct TimelineRedefined {
     /// With `rolled_back`: that the feature is not built, and what to do about it. Also that a
     /// loft saved leaning off its guide rails follows them after this edit, or a reduced fillet,
     /// kept at the radius an older version saved it with, gets the size this version builds, or
-    /// which bodies an edit that names its bodies leaves the material and colour of behind.
+    /// which bodies an edit that names its bodies leaves the material and colour of behind. Also
+    /// what went from the configuration table with an input the edit took away, and the cells that
+    /// still read one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     /// An Endplate Connector's picked ends that don't fit it (by their place in `faces`), and why.
