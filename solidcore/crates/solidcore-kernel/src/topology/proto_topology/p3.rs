@@ -4089,28 +4089,41 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 let d = self
                     .edge_def(ed)
                     .ok_or(dangling("edge definition is deleted"))?;
-                let line = matches!(
-                    curve_of(geometry, d.xsect_curve_3d())?.kind(),
-                    CurveKind::Line(_)
-                );
-                Ok(line
-                    && plane.within(d.end_position(k, geometry, true)?, reach)
-                    && plane.within(d.end_position(k, geometry, false)?, reach))
+                let CurveKind::Line(line) = curve_of(geometry, d.xsect_curve_3d())?.kind() else {
+                    return Ok(false);
+                };
+                let from = line.line_point().length();
+                Ok(
+                    plane.within(d.end_position(k, geometry, true)?, from, reach)
+                        && plane.within(d.end_position(k, geometry, false)?, from, reach),
+                )
             };
             if !self.all_definitions(pe, in_band)? {
                 continue;
             }
+            // the edge a loose end is on, before the edges of the face are gone through
+            let mut on = [None, None];
+            let mut beside = true;
+            for (edge, pv) in on.iter_mut().zip([start, end]) {
+                if loose(pv)? {
+                    *edge = self.loose_end_edge(geometry, pv, (which, own, other))?;
+                    beside = beside && edge.is_some();
+                }
+            }
+            if !beside {
+                continue;
+            }
             let along =
                 self.along_own_edges(k, geometry, (which, own, other), (&plane, reach), in_band)?;
-            let corners = |pv: ProtoVertexId| -> Result<Vec<ProtoVertexId>> {
-                if loose(pv)? {
-                    self.own_edge_corners(geometry, pv, (which, own, other), &along)
-                } else {
-                    Ok(vec![pv])
+            let corners = |pv: ProtoVertexId, edge: Option<O>| match edge {
+                Some(edge) => {
+                    self.own_edge_corners(k, geometry, (pv, edge), which, (&plane, reach), &along)
                 }
+                None => Ok(vec![pv]),
             };
-            let to = corners(end)?;
-            for from in corners(start)? {
+            let [on_start, on_end] = on;
+            let to = corners(end, on_end)?;
+            for from in corners(start, on_start)? {
                 if leads_to_another(k, &along, from, &to)? {
                     return Ok(true);
                 }
@@ -4177,8 +4190,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                     d.end_position(k, geometry, true)?,
                     d.end_position(k, geometry, false)?,
                 ];
-                on_own = line_edge_feet(k, geometry, edge, ends)?
-                    .is_some_and(|feet| feet.into_iter().all(|q| plane.within(q, reach)));
+                on_own = edge_stretch_within(k, geometry, edge, ends, (plane, reach))?;
             }
             if let (true, Some(start), Some(end)) =
                 (on_own, e.start_proto_vertex(), e.end_proto_vertex())
@@ -4192,18 +4204,15 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         Ok(along)
     }
 
-    /// The proto vertices of `along` at the corners a loose end `pv` of a crossing stands beside:
-    /// every definition of `pv` is on one edge of the face `own` of B-rep `which`, a line with
-    /// another face on its other side, and in the face `other`; a corner is an end of that edge.
-    /// None where a definition of `pv` is anywhere else, or the edge is an open boundary, on which
-    /// a crossing can end.
-    fn own_edge_corners(
+    /// The edge a loose end `pv` of a crossing is on: every definition of `pv` is on one edge of
+    /// the face `own` of B-rep `which` and in the face `other`. `None` where one is anywhere else,
+    /// or the edge has no other face beyond it: a crossing can end on an open boundary.
+    fn loose_end_edge(
         &self,
         geometry: &impl ProtoBrep<O>,
         pv: ProtoVertexId,
         (which, own, other): (i32, O, O),
-        along: &BTreeMap<ProtoVertexId, Vec<ProtoVertexId>>,
-    ) -> Result<Vec<ProtoVertexId>> {
+    ) -> Result<Option<O>> {
         let v = self
             .proto_vertex(pv)
             .ok_or(dangling("proto vertex is deleted"))?;
@@ -4217,26 +4226,39 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 || as_topology(d.src_topo(3 - which)) != Some(other)
                 || on.is_some() && on != edge
             {
-                return Ok(Vec::new());
+                return Ok(None);
             }
             on = edge;
         }
         let Some(edge) = on else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
         let faces = geometry.edge_faces(edge)?;
-        let line = geometry
-            .edge_curve(edge)
-            .flatten()
-            .and_then(|c| geometry.curve(c))
-            .is_some_and(|c| matches!(c.kind(), CurveKind::Line(_)));
-        if !line || !faces.contains(&own) || faces.iter().all(|&f| f == own) {
-            return Ok(Vec::new());
-        }
+        let beyond = faces.contains(&own) && faces.iter().any(|&f| f != own);
+        Ok(beyond.then_some(edge))
+    }
+
+    /// The proto vertices of `along` at the corners the loose end `pv` of a crossing, on the edge
+    /// `edge` of B-rep `which`, stands beside: a corner is an end of `edge`, and `edge` is a line
+    /// that from `pv` to that corner is within `reach` of `plane`.
+    fn own_edge_corners(
+        &self,
+        k: &Kernel,
+        geometry: &impl ProtoBrep<O>,
+        (pv, edge): (ProtoVertexId, O),
+        which: i32,
+        band: (&FlatFace, f64),
+        along: &BTreeMap<ProtoVertexId, Vec<ProtoVertexId>>,
+    ) -> Result<Vec<ProtoVertexId>> {
+        let at = self
+            .proto_vertex(pv)
+            .ok_or(dangling("proto vertex is deleted"))?
+            .position();
         let start = geometry.edge_start_vertex(edge)?;
         let ends = [start, geometry.edge_other_vertex(edge, start)?];
         let mut corners = Vec::new();
         for &corner in along.keys() {
+            k.check_cancelled("topology::proto_topology::p3::own_edge_corners")?;
             let c = self
                 .proto_vertex(corner)
                 .ok_or(dangling("proto vertex is deleted"))?;
@@ -4246,7 +4268,9 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                     .ok_or(dangling("vertex definition is deleted"))?;
                 let vertex = as_kind(d.src_topo(which), ClassObjectKind::Vertex);
                 if vertex.is_some() && ends.contains(&vertex) {
-                    corners.push(corner);
+                    if edge_stretch_within(k, geometry, edge, [at, c.position()], band)? {
+                        corners.push(corner);
+                    }
                     break;
                 }
             }
@@ -4496,17 +4520,19 @@ fn leads_to_another(
     Ok(false)
 }
 
-/// The points of the line edge `edge` nearest to `points`; `None` for an edge on another curve.
+/// Whether the stretch of the edge `edge` between its points nearest to `points` is proved within
+/// `reach` of `plane`: `false` for an edge that is no line.
 ///
 /// # Errors
 ///
 /// Those of the curve's evaluation.
-fn line_edge_feet<O: ClassObject>(
+fn edge_stretch_within<O: ClassObject>(
     k: &Kernel,
     geometry: &impl ProtoBrep<O>,
     edge: O,
     points: [Point3; 2],
-) -> Result<Option<[Point3; 2]>> {
+    (plane, reach): (&FlatFace, f64),
+) -> Result<bool> {
     let (Some(curve), Some(interval)) = (
         geometry
             .edge_curve(edge)
@@ -4514,22 +4540,23 @@ fn line_edge_feet<O: ClassObject>(
             .and_then(|c| geometry.curve(c)),
         geometry.edge_interval(edge),
     ) else {
-        return Ok(None);
+        return Ok(false);
     };
-    if !matches!(curve.kind(), CurveKind::Line(_)) {
-        return Ok(None);
-    }
+    let CurveKind::Line(line) = curve.kind() else {
+        return Ok(false);
+    };
     let start = curve.evaluate_point(k, interval.min())?;
     let along = curve.evaluate_point(k, interval.max())? - start;
     let square = along.dot(along);
     if !(square.is_finite() && square > 0.0) {
-        return Ok(None);
+        return Ok(false);
     }
+    let from = line.line_point().length() + start.length() + along.length();
     // (a NaN share stays one, and is within nothing)
-    Ok(Some(points.map(|p| {
+    Ok(points.into_iter().all(|p| {
         let share = (p - start).dot(along) / square;
-        start + along * share.clamp(0.0, 1.0)
-    })))
+        plane.within(start + along * share.clamp(0.0, 1.0), from, reach)
+    }))
 }
 
 /// The plane of a face whose surface is one, with the face's zone tolerance.
@@ -4559,14 +4586,16 @@ fn flat_face<O: ClassObject>(geometry: &impl ProtoBrep<O>, face: O) -> Option<Fl
 }
 
 impl FlatFace {
-    /// Whether the point evaluated as `p` is proved within `reach` of the plane. A point of a line
-    /// is off by at most `γ_16 |p|`, one taken as a share of an edge's chord too; the difference
-    /// rounds by `γ_1` and the dot product by `γ_3` of its length per component, and the normal is
-    /// unit within `γ_8`: all are added to the distance. A value that is not finite is not within.
-    fn within(&self, p: Point3, reach: f64) -> bool {
+    /// Whether the point evaluated as `p` is proved within `reach` of the plane. `p` was reached
+    /// in steps from points no farther than `from` from the origin, along a line or by a share of
+    /// an edge's chord: it is off by at most `γ_16` of them and of the steps, which are no longer
+    /// than `|p|` and `from` together. The difference rounds by `γ_1` and the dot product by `γ_3`
+    /// of its length per component, and the normal is unit within `γ_8`: all are added to the
+    /// distance. A value that is not finite is not within.
+    fn within(&self, p: Point3, from: f64, reach: f64) -> bool {
         use crate::nurbs::math::gamma;
         let w = p - self.origin;
-        let rounding = gamma(16) * (p.length() + self.origin.length() + w.length());
+        let rounding = gamma(16) * (p.length() + 2.0 * from + self.origin.length() + w.length());
         w.dot(self.unit_normal).abs() * (1.0 + gamma(8)) + 2.0 * rounding <= reach
     }
 }
@@ -6252,17 +6281,23 @@ mod tests {
         let near = face(Point3::new(1.0, 2.0, 3.0));
         for side in [1.0, -1.0] {
             let at = |h: f64| Point3::new(4.0, -5.0, 3.0 + side * h);
-            assert!(near.within(at(0.0), 5e-7));
-            assert!(near.within(at(4.999e-7), 5e-7));
-            assert!(!near.within(at(5e-7), 5e-7));
-            assert!(!near.within(at(5.001e-7), 5e-7));
+            assert!(near.within(at(0.0), 10.0, 5e-7));
+            assert!(near.within(at(4.999e-7), 10.0, 5e-7));
+            assert!(!near.within(at(5e-7), 10.0, 5e-7));
+            assert!(!near.within(at(5.001e-7), 10.0, 5e-7));
         }
-        // 1e9 from the origin a coordinate is rounded by 1e-7
+        // 1e9 from the origin a coordinate is rounded by 1e-7, and so is one computed from there
         let far = face(Point3::new(1e9, 0.0, 0.0));
-        assert!(!far.within(Point3::new(1e9, 0.0, 0.0), 5e-7));
-        assert!(!near.within(Point3::new(f64::NAN, 0.0, 3.0), 5e-7));
-        assert!(!near.within(Point3::new(f64::INFINITY, 0.0, 3.0), 5e-7));
-        assert!(!near.within(Point3::new(1.0, 2.0, 3.0), f64::NAN));
+        assert!(!far.within(Point3::new(1e9, 0.0, 0.0), 0.0, 5e-7));
+        let origin = Point3::new(1.0, 2.0, 3.0);
+        assert!(near.within(origin, 0.0, 5e-7));
+        assert!(!near.within(origin, 1e9, 5e-7));
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(!near.within(Point3::new(bad, 0.0, 3.0), 0.0, 5e-7));
+            assert!(!near.within(Point3::new(0.0, 0.0, bad), 0.0, 5e-7));
+        }
+        assert!(!near.within(origin, f64::INFINITY, 5e-7));
+        assert!(!near.within(origin, 0.0, f64::NAN));
     }
 
     /// Pieces lead on over any number of corners, to a corner that is not where they start, and a
@@ -6289,6 +6324,12 @@ mod tests {
         assert!(!leads(0, &[0]));
         assert!(!leads(0, &[]));
         assert!(!leads(9, &[0]));
+        let mut stopped = Kernel::default();
+        let token = crate::kernel::CancelToken::new();
+        token.cancel();
+        stopped.set_cancel_token(token);
+        let end = leads_to_another(&stopped, &along, pv(0), &[pv(5)]);
+        assert!(end.unwrap_err().is_cancelled());
     }
 
     #[derive(Debug, Clone, Copy, PartialEq)]
