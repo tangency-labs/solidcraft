@@ -95,7 +95,7 @@ fn a_face_point_lies_on_the_exact_face_whatever_the_mesh() {
             assert_ne!(others[0].1.mesh().triangles.len(), shown.mesh().triangles.len(), "the two meshes are alike");
             let walls: Vec<Vec3> = points.into_iter().filter(|p| p.z > 1e-9 && p.z < 10.0 - 1e-9).collect();
             let [wall] = walls[..] else { panic!("one wall: {walls:?}") };
-            let on = (wall.x / 40.0).powi(2) + (wall.y / 20.0).powi(2);
+            let on = (wall.x / 40.0).det_powi(2) + (wall.y / 20.0).det_powi(2);
             assert!((on - 1.0).abs() < 1e-12, "{wall} is off the ellipse: {on}");
         }
     }
