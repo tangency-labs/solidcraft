@@ -709,6 +709,69 @@ fn blend_an_arc_edge_that_runs_out_tangent_to_a_face() {
     }
 }
 
+/// A block 10 high from x = -12 to 22 and y = -16 to 16, with a slot 20 wide in its side x = -12 and half
+/// a round boss of radius 10 standing in it at x = 0. The slot's walls y = 10 and y = -10 run out tangent
+/// to the boss, in two knife edges of air at (0, 10) and (0, -10).
+fn block_with_a_boss_between_walls() -> Session {
+    script(json!([
+        {"command": "sketch.create", "params": {"plane": "XY"}},
+        {"command": "sketch.line", "params": {"points": [[-12, 10], [0, 10]]}},
+        {"command": "sketch.arc.three_point", "params": {"start": [0, 10], "through": [-10, 0], "end": [0, -10]}},
+        {"command": "sketch.line", "params": {"points": [[0, -10], [-12, -10], [-12, -16], [22, -16], [22, 16], [-12, 16], [-12, 10]]}},
+        {"command": "sketch.finish", "params": {}},
+        {"command": "solid.extrude", "params": {"distance": 10, "operation": "new", "body_name": "A"}}
+    ]))
+}
+
+/// The volume of [`block_with_a_boss_between_walls`].
+const BOSS_BETWEEN_WALLS: f64 = 10.0 * (34.0 * 32.0 - 12.0 * 20.0 + 50.0 * PI);
+
+/// The section a round of radius `r` takes off a square edge.
+fn off_a_square_edge(r: f64) -> f64 {
+    (1.0 - PI / 4.0) * r * r
+}
+
+/// Edges that end at a knife edge of air, which is not blended itself, round as if it were not there: the
+/// top and the bottom edge of a wall lose the round's section along their 12 mm. The boss's top edge
+/// loses it swept half a turn about the boss's axis (Pappus): the section's centroid lies
+/// `r (5/6 - pi/4) / (1 - pi/4)` in from the edge.
+#[test]
+fn edges_that_end_at_a_knife_edge_of_air_round() {
+    let wall = |r: f64| 12.0 * off_a_square_edge(r);
+    let r = 0.5;
+    let boss = PI * (10.0 * off_a_square_edge(r) - (5.0 / 6.0 - PI / 4.0) * r * r * r);
+    let edges = [
+        ([-6, 10, 10], r, wall(r)),
+        ([-6, 10, 0], r, wall(r)),
+        ([-10, 0, 10], r, boss),
+        ([-6, 10, 10], 0.2, wall(0.2)),
+        ([-6, 10, 10], 2.0, wall(2.0)),
+    ];
+    for (edge, r, removed) in edges {
+        let mut s = block_with_a_boss_between_walls();
+        run(&mut s, "solid.fillet", json!({"edges": [edge], "radius": r}));
+        let (got, want) = (total_volume(&s), BOSS_BETWEEN_WALLS - removed);
+        assert!((got - want).abs() < 1e-5, "{edge:?} at {r}: {got} against {want}");
+        assert!(s.model.state().bodies.iter().all(|b| b.body.validity().is_empty()), "{edge:?} at {r}");
+    }
+}
+
+/// The first round of [`edges_that_end_at_a_knife_edge_of_air_round`], saved by 0.69.0, opens as saved
+/// and rebuilds the same.
+#[test]
+fn a_round_that_ends_at_a_knife_edge_of_air_saved_by_0_69_0_rebuilds() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/round-ending-at-an-air-knife-edge-0.69.0.sc");
+    let want = BOSS_BETWEEN_WALLS - 12.0 * off_a_square_edge(0.5);
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!((total_volume(&s) - want).abs() < 1e-5, "as saved: {} against {want}", total_volume(&s));
+    let said = s.settle_recheck(true);
+    assert!(said.is_empty(), "the same shape: nothing to say: {said:?}");
+    run(&mut s, "timeline.compute_all", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert!((total_volume(&s) - want).abs() < 1e-5, "rebuilt: {} against {want}", total_volume(&s));
+}
+
 /// Seed 20 cuts a patterned cylinder's holes through a filleted plate. The lenient retry of a
 /// face's parameter boundary (#970) searched the whole cylinder for a point and found it across
 /// the seam, half a turn away; the face was divided wrongly and the cut failed. Such a boundary

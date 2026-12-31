@@ -4651,6 +4651,11 @@ pub struct Kernel {
     /// count orders nothing between threads; a copy of the kernel (`cache_kernel`) takes its
     /// own count, never this one.
     pub blend_operation_scopes: Arc<AtomicU32>,
+    /// Not upstream: how many blends of a concave knife edge run
+    /// ([`crate::topology::edgeuse::p2::CuspScope`]). While any does, the sector of a knife edge is
+    /// read from how its faces curve away from each other; else as upstream, from their directions
+    /// alone, which are the same there. Shared as [`Self::blend_operation_scopes`] is.
+    pub cusp_scopes: Arc<AtomicU32>,
     /// Not upstream (the SolidCraft fork's `SmWorkCounters`): counts of the work done by
     /// the steps of a boolean or a blend whose cost once grew with the square of the body's
     /// size, for tests and profiling. They change no result.
@@ -4911,6 +4916,7 @@ impl Kernel {
             blend_operation_scopes: Arc::new(AtomicU32::new(
                 k.blend_operation_scopes.load(Ordering::Relaxed),
             )),
+            cusp_scopes: Arc::new(AtomicU32::new(k.cusp_scopes.load(Ordering::Relaxed))),
             // (building cache trees does none of the counted work)
             work_counters: WorkCounters::default(),
             // (building cache trees insets no face)
@@ -5121,6 +5127,7 @@ impl Kernel {
             memo_key_text: MemoKeyText::default(),
             certificates: Arc::default(),
             blend_operation_scopes: Arc::default(),
+            cusp_scopes: Arc::default(),
             work_counters: WorkCounters::default(),
             inset_crossings: InsetCrossings::default(),
             short_walls: ShortWalls::default(),
