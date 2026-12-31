@@ -1362,6 +1362,50 @@ pub trait Region2Geom {
     fn bounds(&self) -> Aabb2;
 }
 
+/// Distance from `p` to a profile's 2D segments: `0.0` when `p` lies inside the closed
+/// region they bound (by even-odd loop containment), else the distance to the nearest segment.
+/// Returns `f64::INFINITY` when `segs` is empty or `p` is non-finite.
+#[must_use]
+pub fn distance_to_segments(segs: &[Seg2], p: Vec2) -> f64 {
+    const LOOP_JOIN_TOL: f64 = 1e-5;
+    if segs.is_empty() || !p.is_finite() {
+        return f64::INFINITY;
+    }
+    let mut inside_count = 0usize;
+    let mut chain: Vec<Seg2> = Vec::new();
+    let flush = |chain: &mut Vec<Seg2>, inside_count: &mut usize| {
+        if chain.is_empty() {
+            return;
+        }
+        let lp = Loop2 {
+            segs: std::mem::take(chain),
+        };
+        if lp.is_closed(LOOP_JOIN_TOL) && lp.contains(p) {
+            *inside_count += 1;
+        }
+    };
+    for &seg in segs {
+        if let Some(prev) = chain.last()
+            && prev.end().dist(seg.start()) > LOOP_JOIN_TOL
+        {
+            flush(&mut chain, &mut inside_count);
+        }
+        chain.push(seg);
+        if let Some(first) = chain.first()
+            && seg.end().dist(first.start()) <= LOOP_JOIN_TOL
+        {
+            flush(&mut chain, &mut inside_count);
+        }
+    }
+    flush(&mut chain, &mut inside_count);
+    if inside_count % 2 == 1 {
+        return 0.0;
+    }
+    segs.iter()
+        .map(|s| s.distance_to(p))
+        .fold(f64::INFINITY, f64::min)
+}
+
 /// The chord error of the polylines a point is tested against.
 const CONTAINS_TOL: f64 = 1e-3;
 
@@ -4393,5 +4437,36 @@ mod tests {
                 "{far}: plate centre off by {centre:?}"
             );
         }
+    }
+
+    #[test]
+    fn distance_to_segments_handles_interior_boundary_holes_and_open_chains() {
+        let outer = Loop2::polygon(&[
+            Vec2::new(0.0, 0.0),
+            Vec2::new(10.0, 0.0),
+            Vec2::new(10.0, 10.0),
+            Vec2::new(0.0, 10.0),
+        ]);
+        let hole = Loop2::polygon(&[
+            Vec2::new(3.0, 3.0),
+            Vec2::new(3.0, 7.0),
+            Vec2::new(7.0, 7.0),
+            Vec2::new(7.0, 3.0),
+        ]);
+        assert_eq!(distance_to_segments(&outer.segs, Vec2::new(5.0, 5.0)), 0.0);
+        assert_eq!(distance_to_segments(&outer.segs, Vec2::new(0.0, 4.0)), 0.0);
+        assert!((distance_to_segments(&outer.segs, Vec2::new(-2.5, 4.0)) - 2.5).abs() < 1e-12);
+
+        let ring_segs: Vec<Seg2> = outer.segs.iter().chain(hole.segs.iter()).copied().collect();
+        assert_eq!(distance_to_segments(&ring_segs, Vec2::new(1.5, 5.0)), 0.0);
+        assert!((distance_to_segments(&ring_segs, Vec2::new(5.0, 5.0)) - 2.0).abs() < 1e-12);
+
+        let open = [Seg2::Line {
+            a: Vec2::new(0.0, 0.0),
+            b: Vec2::new(4.0, 0.0),
+        }];
+        assert!((distance_to_segments(&open, Vec2::new(2.0, 3.0)) - 3.0).abs() < 1e-12);
+        assert!(distance_to_segments(&[], Vec2::ZERO).is_infinite());
+        assert!(distance_to_segments(&open, Vec2::new(f64::NAN, 0.0)).is_infinite());
     }
 }

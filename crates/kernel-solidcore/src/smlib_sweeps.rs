@@ -91,13 +91,13 @@ pub(crate) use imp::{
 
 pub(crate) use imp::extrude_box;
 
+#[cfg(test)]
+pub(crate) use imp::{at_path_start, loft_joined_turns_back, loft_piece_by_piece};
 #[cfg(feature = "backend-occt")]
 pub(crate) use imp::{
     cylinder_circle, extrusion_curves, loft_curves_of, name_extrusion, name_loft, name_loft_to_point, name_revolution, revolution_curves,
     section_curves,
 };
-#[cfg(test)]
-pub(crate) use imp::{at_path_start, loft_joined_turns_back, loft_piece_by_piece};
 pub(crate) use imp::{name_cylinder, name_revolved_primitive};
 
 /// `parts` joined in order in a balanced tree: each part with its neighbour, then each pair with
@@ -2721,10 +2721,20 @@ mod imp {
         }
         let tol = (total * 1e-9).max(1e-9);
         let start_on_plane = plane.height(start).abs() <= tol;
-        let mids: Vec<Vec3> = segs.map(|s| plane.to_world(s.point_at(0.5))).collect();
-        if mids.is_empty() && start_on_plane {
-            return None;
-        }
+        let (profile_segs, mids): (Vec<Seg2>, Vec<Vec3>) = if start_on_plane {
+            let start_tangent = path.iter().find_map(|s| s.tangents().map(|(t0, _)| t0));
+            if start_tangent.is_some_and(|t0| cad_geom::plane_geom::direction_in_plane(plane, t0, 1e-6)) {
+                return None;
+            }
+            let collected: Vec<Seg2> = segs.copied().collect();
+            if collected.is_empty() {
+                return None;
+            }
+            let mids = collected.iter().map(|s| plane.to_world(s.point_at(0.5))).collect();
+            (collected, mids)
+        } else {
+            (Vec::new(), segs.map(|s| plane.to_world(s.point_at(0.5))).collect())
+        };
         let centre = mids.iter().fold(Vec3::ZERO, |s, q| s + *q) * (1.0 / mids.len().max(1) as f64);
         // Each crossing as (its point, the length along the path to it).
         // Endpoints within tolerance are recorded explicitly because floating-point rounding
@@ -2768,12 +2778,19 @@ mod imp {
             }
             before += len;
         }
-        let nearest = crossings.into_iter().min_by(|a, b| a.0.dist(centre).total_cmp(&b.0.dist(centre)));
-        let (at, along) = nearest.or_else(|| nearest_on_path(path, &lens, centre))?;
-        if start_on_plane && (along == 0.0 || at.dist(centre) + tol >= start.dist(centre)) {
-            return None;
+        if start_on_plane {
+            let start_dist = cad_geom::profile::distance_to_segments(&profile_segs, plane.to_local(start));
+            let (at, along, at_pdist) = crossings
+                .into_iter()
+                .map(|(q, along)| (q, along, cad_geom::profile::distance_to_segments(&profile_segs, plane.to_local(q))))
+                .min_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.dist(centre).total_cmp(&b.0.dist(centre))))?;
+            if along == 0.0 || at_pdist + tol >= start_dist {
+                return None;
+            }
+            return Some((at, along));
         }
-        Some((at, along))
+        let nearest = crossings.into_iter().min_by(|a, b| a.0.dist(centre).total_cmp(&b.0.dist(centre)));
+        nearest.or_else(|| nearest_on_path(path, &lens, centre))
     }
 
     /// The point of `path` (its segments `lens` long) nearest `q`, and the length along the path
