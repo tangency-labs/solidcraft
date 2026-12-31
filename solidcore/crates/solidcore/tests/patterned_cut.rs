@@ -136,3 +136,45 @@ fn honeycomb_6_by_4_plate_cuts_at_and_away_from_origin() {
         );
     }
 }
+
+/// Square pockets cut in one operation into a plate: each splits a small face off the plate's, and
+/// the corners and edges of it are told to be on neither side by the small face and the one loop
+/// of the plate's they are on, however many pockets the plate's face has by then. A kernel that
+/// works alone cuts the same body with the same work counted.
+#[test]
+fn pockets_of_a_pattern_are_not_looked_up_among_all_the_others() {
+    use solidcore::boolean::api_brep::union_all_breps;
+
+    let run = |alone: bool| {
+        let mut k = Kernel::default();
+        if alone {
+            k.set_cancel_token(solidcore::CancelToken::after_polls(u64::MAX));
+        }
+        let plate = create_box(&mut k, Point3::ZERO, 80.0, 80.0, 6.0).unwrap();
+        let mut tools = Vec::new();
+        for i in 0..49 {
+            let at = Point3::new(
+                4.0 + 10.0 * f64::from(i % 7),
+                4.0 + 10.0 * f64::from(i / 7),
+                2.0,
+            );
+            tools.push(create_box(&mut k, at, 5.0, 5.0, 4.0).unwrap());
+        }
+        let tool = union_all_breps(&mut k, tools).unwrap().unwrap();
+        k.work_counters.reset();
+        let mut cut = boolean_difference(&mut k, plate, tool).unwrap();
+        let asked = k.work_counters.split_face_classifications();
+        let of_every_loop = k.work_counters.split_child_classifications();
+        assert!(asked >= 49, "each pocket asks: {asked}");
+        assert!(of_every_loop <= asked + 64, "{of_every_loop} for {asked}");
+        solidcore::topology::integrity::check(&cut).unwrap();
+        let want = 80.0 * 80.0 * 6.0 - 49.0 * 5.0 * 5.0 * 4.0;
+        let counts = format!("{:?}", k.work_counters);
+        let body = format!("{cut:?}");
+        assert!((volume(&k, &mut cut).unwrap() - want).abs() < 1e-6);
+        (counts, body)
+    };
+    let (alone, beside) = (run(true), run(false));
+    assert_eq!(alone.0, beside.0);
+    assert!(alone.1 == beside.1, "the bodies differ");
+}

@@ -22,10 +22,12 @@ struct Notification {
     token: Option<DesignToken>,
     design_changed: bool,
     links: BTreeMap<u64, LinkChange>,
+    panels: std::collections::BTreeSet<(String, String)>,
 }
 
 #[derive(Default)]
 pub(crate) struct State {
+    opened: std::collections::BTreeSet<(String, String)>,
     observed_uid: Option<u64>,
     observed: Option<DesignToken>,
     observed_sketch: Option<u64>,
@@ -55,9 +57,9 @@ impl State {
 
     fn invalidate(&mut self, token: Option<DesignToken>, now: f64) {
         self.observed = token.clone();
-        let (pending, _) = self
-            .pending
-            .get_or_insert_with(|| (Notification { token: token.clone(), design_changed: false, links: BTreeMap::new() }, now + INTERVAL));
+        let (pending, _) = self.pending.get_or_insert_with(|| {
+            (Notification { token: token.clone(), design_changed: false, links: BTreeMap::new(), panels: Default::default() }, now + INTERVAL)
+        });
         pending.token = token;
         pending.design_changed = true;
     }
@@ -71,7 +73,10 @@ impl State {
         for (component, link) in links.iter() {
             if self.observed_links.get(component) != Some(link) {
                 let (pending, _) = self.pending.get_or_insert_with(|| {
-                    (Notification { token: self.observed.clone(), design_changed: false, links: BTreeMap::new() }, now + INTERVAL)
+                    (
+                        Notification { token: self.observed.clone(), design_changed: false, links: BTreeMap::new(), panels: Default::default() },
+                        now + INTERVAL,
+                    )
                 });
                 pending.links.insert(*component, link.clone());
             }
@@ -82,14 +87,30 @@ impl State {
         self.observed_links = links;
     }
 
+    fn observe_panels(&mut self, opened: std::collections::BTreeSet<(String, String)>, now: f64) {
+        let newly_opened: Vec<_> = opened.difference(&self.opened).cloned().collect();
+        if !newly_opened.is_empty() {
+            let token = self.observed.clone();
+            let (pending, _) = self.pending.get_or_insert_with(|| {
+                (Notification { token, design_changed: false, links: BTreeMap::new(), panels: Default::default() }, now + INTERVAL)
+            });
+            pending.panels.extend(newly_opened);
+        }
+        if let Some((pending, _)) = &mut self.pending {
+            pending.panels.retain(|panel| opened.contains(panel));
+        }
+        self.opened = opened;
+    }
+
     fn retry(&mut self, mut notification: Notification, now: f64) {
         notification.links.retain(|component, link| self.observed_links.get(component) == Some(link));
         if let Some((pending, _)) = &mut self.pending {
+            pending.panels.extend(notification.panels.clone());
             pending.design_changed |= notification.design_changed;
             for (component, link) in notification.links {
                 pending.links.entry(component).or_insert(link);
             }
-        } else if notification.design_changed || !notification.links.is_empty() {
+        } else if notification.design_changed || !notification.links.is_empty() || !notification.panels.is_empty() {
             self.pending = Some((notification, now + INTERVAL));
         }
     }
@@ -110,6 +131,7 @@ pub(crate) fn observe(app: &mut SolveApp) {
         app.session.plugin_state.listener_data = Default::default();
         app.plugins.events.observed_uid = Some(app.session.uid);
         app.plugins.events.pending = None;
+        app.plugins.events.opened.clear();
         app.plugins.events.observed_links = Default::default();
         app.plugins.events.observed_sketch = app.session.active_sketch;
         app.plugins.events.invalidate(Some(token), app.now);
@@ -117,6 +139,22 @@ pub(crate) fn observe(app: &mut SolveApp) {
         app.plugins.events.observe(Some(token), app.now);
         app.plugins.events.observe_sketch(app.session.active_sketch, app.now);
     }
+    let opened: std::collections::BTreeSet<_> = app
+        .session
+        .plugin_panels()
+        .into_iter()
+        .filter(|panel| {
+            panel.panel.on_show.is_some()
+                && crate::plugin_workspaces::panel_access(app, &panel.plugin, &panel.panel.id) != crate::plugin_workspaces::PanelAccess::Hidden
+                && app.panel_runtime.as_ref().is_some_and(|integration| {
+                    crate::panel_runtime::plugin_instance(&panel.plugin, &panel.panel)
+                        .ok()
+                        .is_some_and(|id| integration.runtime().layout().layout().instance(&id).is_ok_and(|instance| instance.requested_open))
+                })
+        })
+        .map(|panel| (panel.plugin, panel.panel.id))
+        .collect();
+    app.plugins.events.observe_panels(opened, app.now);
     app.plugins.events.observe_links(app.session.plugin_state.link_changes.clone(), app.now);
 }
 
@@ -158,6 +196,8 @@ fn completed(app: &mut SolveApp, job: Job, mut state: AppState) {
     if job.uid != app.session.uid {
         return;
     }
+    // An answer that is out of date is dropped whole, so each retry below keeps the openings
+    // too: an opening entry only reads, and running it again fills the panel it was asked for.
     let token = Some(app.session.design_token());
     if job.notification.token != token {
         // A modelling edit also supersedes a links-only result. Carry its links to the
@@ -259,6 +299,9 @@ pub(crate) fn tick_on(app: &mut SolveApp, ctx: &egui::Context, threads: bool) {
         let run = move || {
             let links: Vec<_> = notification.links.into_values().collect();
             solidcraft_engine::plugin::design_notifications(&mut scratch, notification.token, notification.design_changed, &links);
+            for (plugin, panel) in &notification.panels {
+                solidcraft_engine::plugin::panel_shown(&mut scratch, plugin, panel);
+            }
             scratch.plugin_state
         };
         // Without worker threads (the web) the listeners run here, on the window's frame. A
@@ -345,5 +388,86 @@ fn tick_with_spawner(
     }
     if app.plugins.events.pending.is_some() || app.plugins.events.job.is_some() {
         ctx.request_repaint_after(std::time::Duration::from_millis(50));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Openings are let go only once the worker's answer is taken over.
+    #[test]
+    fn a_completed_worker_lets_go_of_its_opening_hooks() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        observe(&mut app);
+        let mut notification = app.plugins.events.take_notification(0.2).unwrap();
+        notification.token = Some(app.session.design_token());
+        notification.panels.insert(("sample".into(), "jobs".into()));
+        let state = app.session.scratch().plugin_state;
+        let (_, done) = mpsc::channel();
+        let job = Job {
+            uid: app.session.uid,
+            notification,
+            link_snapshot: app.session.plugin_state.link_changes.clone(),
+            panels: app.session.plugin_state.panels.clone(),
+            done,
+        };
+        completed(&mut app, job, state);
+        assert!(app.plugins.events.take_notification(1.0).is_none(), "nothing is left to ask for");
+    }
+
+    #[test]
+    fn stale_completed_worker_retries_its_opening_hooks() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        observe(&mut app);
+        let mut notification = app.plugins.events.take_notification(0.2).unwrap();
+        let opening = ("sample".to_owned(), "jobs".to_owned());
+        notification.panels.insert(opening.clone());
+        let state = app.session.scratch().plugin_state;
+        let (_, done) = mpsc::channel();
+        let job = Job {
+            uid: app.session.uid,
+            notification,
+            link_snapshot: app.session.plugin_state.link_changes.clone(),
+            panels: app.session.plugin_state.panels.clone(),
+            done,
+        };
+        app.run("document.metadata.set", serde_json::json!({"key":"description","value":"New design"})).unwrap();
+        completed(&mut app, job, state);
+        let retry = app.plugins.events.take_notification(1.0).unwrap();
+        assert!(retry.design_changed, "the design invalidation still retries");
+        assert_eq!(retry.token, Some(app.session.design_token()));
+        assert!(retry.panels.contains(&opening), "the dropped answer is asked for again");
+    }
+
+    #[test]
+    fn unstarted_worker_retains_opening_hooks_on_retry() {
+        let mut state = State::default();
+        let opened = std::collections::BTreeSet::from([("sample".into(), "jobs".into())]);
+        state.observe_panels(opened.clone(), 0.0);
+        let notification = state.take_notification(0.2).unwrap();
+        // A failed spawn returns the undelivered notification to the queue.
+        state.retry(notification, 0.2);
+        assert!(state.take_notification(0.25).is_none());
+        assert_eq!(state.take_notification(0.4).unwrap().panels, opened);
+    }
+
+    #[test]
+    fn on_show_is_queued_once_per_opening() {
+        let mut state = State::default();
+        let opened = std::collections::BTreeSet::from([("sample".into(), "jobs".into())]);
+        state.observe_panels(opened.clone(), 0.0);
+        let first = state.take_notification(0.2).unwrap();
+        assert_eq!(first.panels, opened);
+        assert!(!first.design_changed);
+        state.observe_panels(opened.clone(), 1.0);
+        assert!(state.take_notification(1.2).is_none());
+        state.observe_panels(Default::default(), 2.0);
+        state.observe_panels(opened.clone(), 3.0);
+        assert_eq!(state.take_notification(3.2).unwrap().panels, opened);
+        state.observe_panels(Default::default(), 4.0);
+        state.observe_panels(opened, 5.0);
+        state.observe_panels(Default::default(), 5.01);
+        assert!(state.take_notification(5.2).unwrap().panels.is_empty());
     }
 }

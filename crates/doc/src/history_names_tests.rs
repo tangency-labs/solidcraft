@@ -88,6 +88,20 @@ fn a_pattern_copys_piece_names_match_as_the_originals_do() {
     assert_eq!(matches(&names, 4, stored), None, "the original");
     assert_eq!(matches(&names, 0, "top@F9.1"), Some(Match::Piece), "a piece of the copy's face");
     assert_eq!(matches(&names, 0, "top#[left,slot:a]@F9.1"), Some(Match::Exact));
+    // A copy's face split after it was copied has its instance before the qualifier (#41120).
+    let split = qualify(named(&["top@F9.1#[left]", "top@F9.1#[right]", "top@F9.2#[left]", "top#[left]"]), &[]);
+    for (name, found) in [("top@F9.1", [true, true, false, false]), ("top@F9.2", [false, false, true, false]), ("top", [false, false, false, true])] {
+        for (face, found) in found.into_iter().enumerate() {
+            assert_eq!(matches(&split, face, name), found.then_some(Match::Piece), "{name}, face {face}");
+        }
+        // The index saved colors are looked up in finds the same pieces, joined or not.
+        let expected: Vec<usize> = (0..found.len()).filter(|face| found[*face]).collect();
+        let lookup = crate::name_lookup::FaceNameLookup::new(&split);
+        assert_eq!(lookup.look_faces(name, found.len()), expected, "{name}");
+        assert_eq!(lookup.matching_faces(name, found.len()), expected, "{name}");
+    }
+    let whole = qualify(named(&["top@F9.1", "top@F9.2", "top"]), &[]);
+    assert_eq!([0, 1, 2].map(|face| matches(&whole, face, "top@F9.1#[left]")), [Some(Match::Stem), None, None]);
     // Copies of copies carry one instance after another.
     let names = qualify(named(&["top#[left]@F9.1@F12.2", "top#[left]@F9.1@F12.1"]), &[]);
     assert_eq!(matches(&names, 0, "top#[slot:c]@F9.1@F12.2"), Some(Match::Stem));
@@ -300,6 +314,25 @@ fn two_rounds_of_one_fillet_made_one_face_are_named_the_same_in_either_order() {
     let other = "F5:blend(F2:side:l1|F2:side:l2)";
     let m = merged(named(&[other, a]), 9).unwrap();
     assert_eq!((m.name.as_str(), m.synonyms.len(), m.aliases.as_slice()), (other, 0, [a.to_string()].as_slice()));
+}
+
+/// A round keeps the names it had before its wall was laid out anew (#26530) when it is joined with
+/// its twin, as it keeps its own; where both took part of the place of one round, the joined one is
+/// still a part. A face joined that is no twin leaves its earlier names behind.
+#[test]
+fn two_rounds_made_one_face_keep_the_earlier_names_of_both() {
+    let (a, b, wall) = ("F3:blend(F2:side:s4|F2:top)", "F3:blend(F2:side:s5|F2:top)", "F8:side:s7");
+    let (was_a, was_b, shared) = ("F3:blend(F2:side:s1|F2:top)", "F3:blend(F2:side:s2|F2:top)", "F3:blend(F2:side:s3|F2:top)");
+    let mut faces = named(&[b, a, wall]);
+    faces[0].earlier = [(was_b.to_string(), true), (shared.to_string(), false)].into();
+    faces[1].earlier = [(was_a.to_string(), true), (shared.to_string(), false)].into();
+    faces[2].earlier = [("F8:side:s6".to_string(), true)].into();
+    let names = qualify(vec![merged(faces, 9).unwrap()], &[]);
+    assert_eq!(names.faces[0], a);
+    for (saved, level) in [(b, Match::Exact), (was_a, Match::Exact), (was_b, Match::Exact), (shared, Match::Piece), (wall, Match::Alias)] {
+        assert_eq!(matches(&names, 0, saved), Some(level), "{saved}");
+    }
+    assert_eq!(matches(&names, 0, "F8:side:s6"), None);
 }
 
 /// Two rounds joined into one face, named after the first and answering to the second.
@@ -1161,7 +1194,7 @@ fn a_stitched_wall_answers_to_its_place_in_kept_names_too() {
         "counters": {"c": 1, "k": 1},
     });
     let xy = json!({"type": "origin", "name": "XY"});
-    let doc = json!({"format": "solidcraft/102", "units": "mm", "name": "tube", "next_id": 7, "params": [], "features": [
+    let doc = json!({"format": "solidcraft/107", "units": "mm", "name": "tube", "next_id": 7, "params": [], "features": [
         {"id": 1, "name": "Low", "type": "sketch", "plane": xy, "sketch": circle},
         {"id": 2, "name": "High", "type": "sketch", "plane": {"type": "offset", "base": xy, "distance": "10"}, "sketch": circle},
         {"id": 3, "name": "Walls", "type": "surface_extrude", "sketch": 1, "profiles": {"type": "all"}, "body_names": ["Walls"],
