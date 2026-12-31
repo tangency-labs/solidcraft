@@ -1,4 +1,5 @@
-//! Named selections and annotations on the faces of a part, through Extract to File and Break Link (#42756).
+//! Named selections and annotations on the faces of a part, through Extract to File and Break Link (#42756), and
+//! through Change Part Size and Edit Gear (#42641).
 
 use cad_values::Vec3;
 use serde_json::{Value, json};
@@ -162,6 +163,74 @@ fn what_is_kept_on_a_second_placement_follows_too() {
     assert_eq!(read(&mut s), all_ok(2), "link broken");
 }
 
+/// A linked design that places a part twice brings one body back, placed twice (#39552). A datum, a frame, a named
+/// selection and a kept measurement on the second one stay where they were: on that body, by the way down to that placement. What is
+/// projected from the first stays; what is projected from the second reads lost, and is said to.
+#[test]
+fn what_is_kept_on_a_part_the_linked_design_places_twice_follows_to_that_placement() {
+    let dir = crate::tests::Folder::new("break-references-inner-twice");
+    let file = dir.path("rig.sc");
+    let mut rig = Session::default();
+    let (lid, _) = part(&mut rig, "Lid", 30.0, &[0.0]);
+    run(&mut rig, "occurrence.copy", json!({"component": lid, "translate": [0, 50, 0]}));
+    run(&mut rig, "file.save", json!({"path": file}));
+    let mut s = Session::default();
+    let linked = run(&mut s, "component.insert_design", json!({"path": file, "name": "Rig"}));
+    let (comp, occ) = (linked["component"].as_u64().unwrap(), s.doc.occurrences[0].id);
+    run(&mut s, "occurrence.ground", json!({"occurrence": occ, "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": occ, "translate": [100, 0, 0], "capture": true}));
+    let body_at = |s: &Session, y: f64| {
+        let world = s.world_state().unwrap();
+        let at = |b: &&ModelBody| (b.body.exact_bounds().unwrap().min.y - y).abs() < 1e-6;
+        world.bodies.iter().find(at).unwrap().name.clone()
+    };
+    let front = plane(&mut s, 0, "Front", json!({"view": "front"}));
+    let on_top = plane(&mut s, comp, "Top", json!({"view": "top"}));
+    for (y, letters) in [(5, "A"), (55, "B")] {
+        let face = json!({"point": [125, y, 8], "path": [occ]});
+        run(&mut s, "annotation.datum.add", json!({"plane": front, "controls": {"face": face}, "at": [30, 20 + y], "letters": letters}));
+        let edge = json!({"point": [115, y - 5, 8], "path": [occ]});
+        run(
+            &mut s,
+            "annotation.frame.add",
+            json!({"plane": front, "controls": {"edge": {"edge": edge}}, "at": [30, 40 + y], "characteristic": "straightness", "tolerance_mm": 0.05}),
+        );
+    }
+    run(&mut s, "sketch.project", json!({"sketch": on_top, "refs": [{"edge": [15, 0, 8]}, {"edge": [15, 50, 8]}]}));
+    let copy = body_at(&s, 50.0);
+    let items = json!([{"type": "face", "body": copy, "point": [125, 55, 8]}, {"type": "body", "name": copy}]);
+    run(&mut s, "named_selection.save", json!({"name": "Kept", "items": items}));
+    // Kept measurements: from the front of the first to the front of the second, and the second's volume (30 x 20 x 8).
+    let front_of = |s: &Session, y: f64| json!({"type": "face", "body": body_at(s, y), "at": [125.0, y, 4.0]});
+    let across = json!([front_of(&s, 0.0), front_of(&s, 50.0)]);
+    run(&mut s, "measurement.add", json!({"value": "distance", "items": across}));
+    run(&mut s, "measurement.add", json!({"value": "volume", "items": [{"type": "body", "body": copy}]}));
+    let measured = |s: &mut Session| {
+        let list = run(s, "measurement.list", json!({}));
+        let near = |i: usize, unit: &str, want: f64| list["measurements"][i][unit].as_f64().is_some_and(|n| (n - want).abs() < 1e-6);
+        assert!(near(0, "mm", 50.0) && near(1, "mm3", 4800.0), "{list}");
+    };
+    measured(&mut s);
+    assert_eq!(read(&mut s), all_ok(6), "linked");
+
+    let out = run(&mut s, "component.break_link", json!({"component": comp}));
+    assert_eq!(out["history"], true, "{out}");
+    measured(&mut s);
+    assert_eq!(s.model.state().bodies.len(), 1, "one body, placed twice");
+    let warnings = out["warnings"].as_array().unwrap();
+    assert!(warnings.len() == 1 && warnings[0].as_str().unwrap().contains("1 projection on annotation planes"), "{out}");
+    assert_eq!(read(&mut s), all_ok(6), "link broken");
+    // Each is on its own placement, found by the way down to it.
+    let planes = s.doc.annotations.plane(front).unwrap();
+    let paths: Vec<Vec<u64>> = planes.datums.iter().map(|d| d.controls.reference().unwrap().path().to_vec()).collect();
+    assert!(paths[0].len() == 2 && paths[1].len() == 2 && paths[0] != paths[1], "{paths:?}");
+    let picked = s.doc.named_selections[0].items[1]["name"].as_str().unwrap();
+    assert_eq!(picked, body_at(&s, 50.0));
+    let links = &s.doc.annotations.plane(on_top).unwrap().sketch.links;
+    projected_where_it_was(&s.model.state().bodies[0], &links[0], [15.0, 0.0, 8.0]);
+    assert!(s.model.state().body(links[1].source.bodies()[0]).is_none(), "{:?}", links[1]);
+}
+
 /// Behind a link each piece of a body is a body of its own: what was kept on the second piece is on that body, also
 /// what is projected from it and what was selected on a second placement.
 #[test]
@@ -230,6 +299,115 @@ fn what_is_kept_on_a_body_with_an_offset_follows_or_the_extract_is_refused() {
         assert_eq!(out.is_ok(), extracted, "{x}: {out:?}");
         assert_eq!(read(&mut s), all_ok(2), "{x}");
     }
+}
+
+/// The names of the coloured faces of `body` in the design, each of which the body has.
+fn coloured(s: &Session, body: &str) -> Vec<String> {
+    let state = s.model.state();
+    let names = face_names(state.body(body).unwrap());
+    let looks = s.doc.appearances.faces.iter().filter(|look| look.body == body).filter_map(|look| look.name.clone());
+    looks.filter(|name| names.iter().filter(|n| *n == name).count() == 1).collect()
+}
+
+/// A socket head cap screw keeps what is on the top of its head and on the edge of its socket through another length,
+/// thread and size: a colour, a named selection, an annotation plane, a datum and a frame. Its features get other
+/// ids, which turn the order of the two faces the edge is named by.
+#[test]
+fn what_is_kept_on_a_standard_parts_faces_follows_change_part_size() {
+    for change in [json!({"length": 25}), json!({"thread": "modeled"}), json!({"size": "M8"})] {
+        let mut s = Session::default();
+        let screw = run(&mut s, "parts.insert", json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let comp = screw["component"].as_u64().unwrap();
+        let (top, edge) = ([0.0, 3.22, 6.0], [0.0, -2.5, 6.0]);
+        plane(&mut s, comp, "Top", json!({"face": top}));
+        let front = plane(&mut s, comp, "Front", json!({"view": "front"}));
+        run(&mut s, "annotation.datum.add", json!({"plane": front, "controls": {"face": top}, "at": [30, 20], "letters": "A"}));
+        run(
+            &mut s,
+            "annotation.frame.add",
+            json!({"plane": front, "controls": {"edge": {"edge": edge}}, "at": [30, 40], "characteristic": "straightness", "tolerance_mm": 0.05}),
+        );
+        let items = json!([{"type": "face", "body": "Body1", "point": top}, {"type": "edge", "body": "Body1", "point": edge}]);
+        run(&mut s, "named_selection.save", json!({"name": "Kept", "items": items}));
+        run(&mut s, "appearance.assign", json!({"body": "Body1", "faces": [top], "color": "#445566"}));
+        assert_eq!(read(&mut s), all_ok(4), "{change}: before");
+        let before = coloured(&s, "Body1");
+        assert_eq!(before.len(), 1);
+
+        let mut p = change.clone();
+        p["component"] = json!(comp);
+        run(&mut s, "parts.resize", p);
+        assert_eq!(read(&mut s), all_ok(4), "{change}");
+        // The colour is on the top of the head, and nowhere else.
+        let height = if change["size"] == "M8" { 8.0 } else { 6.0 };
+        let now = {
+            let state = s.model.state();
+            let b = state.body("Body1").unwrap();
+            let i = solidcraft_doc::appearance::face_index_at(b, Vec3::new(0.0, height * 0.6, height)).unwrap();
+            face_names(b)[i].clone()
+        };
+        assert_eq!(coloured(&s, "Body1"), std::slice::from_ref(&now), "{change}");
+        assert_ne!(before, [now], "{change}: the features were built again");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!((read(&mut s), coloured(&s, "Body1")), (all_ok(4), before), "{change}: undone");
+    }
+}
+
+/// A dog point set screw too short for its dog has another outline, in which the name of the shank's face is another
+/// face's. A named selection and a datum of the shank are then lost, as a joint on it is, and not on the wrong face.
+#[test]
+fn what_was_kept_on_an_outline_drawn_otherwise_is_lost_not_moved() {
+    let mut s = Session::default();
+    let screw = run(&mut s, "parts.insert", json!({"family": "set_screw_dog", "size": "M6", "length": 16}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let comp = screw["component"].as_u64().unwrap();
+    let shank = [3, 0, -8];
+    let front = plane(&mut s, comp, "Front", json!({"view": "front"}));
+    run(&mut s, "annotation.datum.add", json!({"plane": front, "controls": {"face": shank}, "at": [30, 20], "letters": "A"}));
+    run(&mut s, "named_selection.save", json!({"name": "Kept", "items": [{"type": "face", "body": "Body1", "point": shank}]}));
+    assert_eq!(read(&mut s), (vec!["ok".to_string(); 2], 1, 0));
+    run(&mut s, "parts.resize", json!({"component": comp, "length": 1}));
+    assert_eq!(read(&mut s), (vec!["lost".to_string(), "ok".to_string()], 0, 1));
+}
+
+/// Edit Gear builds the teeth again: a datum on the gear's end face stays, and so do its colour and a named selection
+/// of it, on either placement.
+#[test]
+fn what_is_kept_on_a_gears_faces_follows_edit_gear() {
+    let mut s = Session::default();
+    let gear = run(&mut s, "gear.insert", json!({"module": 2, "teeth": 20, "face_width": 20}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let comp = gear["component"].as_u64().unwrap();
+    let end = [0, 0, 20];
+    let front = plane(&mut s, comp, "Front", json!({"view": "front"}));
+    run(&mut s, "annotation.datum.add", json!({"plane": front, "controls": {"face": end}, "at": [30, 20], "letters": "A"}));
+    run(&mut s, "occurrence.copy", json!({"component": comp, "translate": [100, 0, 0]}));
+    let names: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+    let items = json!([{"type": "face", "body": names[0], "point": end}, {"type": "face", "body": names[1], "point": [100, 0, 20]}]);
+    run(&mut s, "named_selection.save", json!({"name": "Kept", "items": items}));
+    run(&mut s, "appearance.assign", json!({"body": names[0], "faces": [end], "color": "#445566"}));
+    let before = coloured(&s, &names[0]);
+    assert_eq!((read(&mut s), before.len()), (all_ok(2), 1));
+    run(&mut s, "gear.edit", json!({"component": comp, "face_width": 12}));
+    assert_eq!(read(&mut s), all_ok(2));
+    // The colour is on the end face, 12 mm up now, and nowhere else.
+    let now = {
+        let state = s.model.state();
+        let b = state.body(&names[0]).unwrap();
+        let i = solidcraft_doc::appearance::face_index_at(b, Vec3::new(0.0, 0.0, 12.0)).unwrap();
+        face_names(b)[i].clone()
+    };
+    assert_eq!(coloured(&s, &names[0]), std::slice::from_ref(&now));
+    assert_ne!(before, [now], "the teeth were built again");
+    // Each on its own placement of the gear.
+    let world = s.world_state().unwrap();
+    for (item, x) in s.doc.named_selections[0].items.iter().zip([0.0, 100.0]) {
+        let bounds = world.body(item["body"].as_str().unwrap()).unwrap().body.exact_bounds().unwrap();
+        assert!(((bounds.min.x + bounds.max.x) / 2.0 - x).abs() < 1e-3, "{item}: {bounds:?}");
+    }
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!((read(&mut s), coloured(&s, &names[0])), (all_ok(2), before), "undone");
 }
 
 /// The middle of each edge of `body`, by the name the edge has.

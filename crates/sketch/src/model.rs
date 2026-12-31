@@ -1214,6 +1214,12 @@ pub struct Sketch {
     /// Links to geometry outside the sketch (projections, intersections, includes).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<crate::link::Link>,
+    /// For a curve that took the place of others when a projected edge was laid out anew
+    /// ([`Sketch::note_earlier_curves`]): the ids of those, no curves of the sketch any more. What
+    /// was named after them while the sketch had them is still found (#26530), also once the link
+    /// is broken.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub earlier_curves: std::collections::BTreeMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub offsets: Vec<crate::offset::OffsetChain>,
     /// New certified normal offsets; legacy sampled output splines remain independent.
@@ -1238,6 +1244,11 @@ pub struct Sketch {
     /// coordinates. A paste can request this independently of the plane's captured placement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plane_translation: Option<Vec3>,
+    /// Of an annotation plane on a face: where the plane's component stood in the design when the plane was put
+    /// there. That plane is saved in the design's frame, and the sketch is projected in the component's. None: the
+    /// component stood at its own origin, or an older build saved the plane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plane_placement: Option<[[f64; 4]; 4]>,
     /// The plane the 2D geometry lies on, in the drawn 3D curves' component coordinates, as the
     /// document last resolved it (#10616): a 3D point on a 2D point or curve is placed through it.
     /// Not saved; set when the sketch's links are refreshed.
@@ -1275,6 +1286,7 @@ impl Sketch {
             patterns,
             groups,
             links,
+            earlier_curves: _, // Names only.
             offsets,
             freeform_offsets,
             freeform_chain_offsets,
@@ -1282,6 +1294,7 @@ impl Sketch {
             wire_constraints,
             wires_joined,
             plane_translation: _, // Already included in the resolved frame.
+            plane_placement: _,   // So is this.
             equations,
             counters: _,
             offset_leftovers: _,
@@ -1333,6 +1346,7 @@ impl Sketch {
             patterns: Vec::new(),
             groups: Vec::new(),
             links: Vec::new(),
+            earlier_curves: Default::default(),
             offsets: Vec::new(),
             freeform_offsets: Vec::new(),
             freeform_chain_offsets: Vec::new(),
@@ -1340,6 +1354,7 @@ impl Sketch {
             wire_constraints: Vec::new(),
             wires_joined: false,
             plane_translation: None,
+            plane_placement: None,
             frame: SketchFrame(None),
             equations: Vec::new(),
             counters: Default::default(),
@@ -2449,6 +2464,18 @@ impl Sketch {
             .any(|(major, minor)| major.is_some_and(|(line, _)| line == l) || minor.is_some_and(|(line, ..)| line == l))
     }
 
+    /// For each point, one point that stands for all those coincident constraints make one with it:
+    /// two points are one place where these are equal.
+    pub fn coincident_groups(&self) -> Vec<usize> {
+        let mut root: Vec<usize> = (0..self.points.len()).collect();
+        for c in &self.constraints {
+            if let ConstraintKind::Coincident { p, q } = c.kind {
+                union(&mut root, p, q);
+            }
+        }
+        (0..root.len()).map(|p| find(&mut root, p)).collect()
+    }
+
     /// The curves joined end to end with curve `ci` (through shared or coincident end points),
     /// `ci` first, then the others in sketch order: what a double-click selects. An ellipse and
     /// its construction axes count as joined, as a rectangle's edges and its diagonals are.
@@ -2456,15 +2483,9 @@ impl Sketch {
         if ci >= self.curves.len() {
             return Vec::new();
         }
-        // Points made one by coincident constraints.
-        let mut root: Vec<usize> = (0..self.points.len()).collect();
-        for c in &self.constraints {
-            if let ConstraintKind::Coincident { p, q } = c.kind {
-                union(&mut root, p, q);
-            }
-        }
-        let ends: Vec<Option<[usize; 2]>> =
-            self.curves.iter().map(|c| c.kind.ends().map(|(a, b)| [find(&mut root, a), find(&mut root, b)])).collect();
+        let groups = self.coincident_groups();
+        let root = |p: usize| groups.get(p).copied().unwrap_or(p);
+        let ends: Vec<Option<[usize; 2]>> = self.curves.iter().map(|c| c.kind.ends().map(|(a, b)| [root(a), root(b)])).collect();
         // The curves with an end at each root: a curve's neighbours are the curves listed at its
         // own ends' roots, the ones that share an end root with it.
         let mut at: HashMap<usize, Vec<usize>> = HashMap::new();
@@ -3435,10 +3456,11 @@ impl Sketch {
 
     /// Points held together only through points about to go stay together: two rectangles'
     /// corners made coincident with one arc end are tied to each other when a trim takes that
-    /// end away, instead of coming apart where they still meet.
-    pub(crate) fn keep_ties_through(&mut self, gone: &[usize]) {
+    /// end away, instead of coming apart where they still meet. Whether every tie was kept: a
+    /// full sketch refuses one more, and the points then come apart as before.
+    pub(crate) fn keep_ties_through(&mut self, gone: &[usize]) -> bool {
         if gone.is_empty() {
-            return;
+            return true;
         }
         let gone: std::collections::BTreeSet<usize> = gone.iter().copied().collect();
         let n = self.points.len();
@@ -3467,10 +3489,12 @@ impl Sketch {
                 Some(_) => {}
             }
         }
+        let mut kept_all = true;
         for (p, q) in ties {
             // Only a full sketch refuses one more; the points then come apart as before.
-            let _ = self.add_constraint(ConstraintKind::Coincident { p, q }, None);
+            kept_all &= self.add_constraint(ConstraintKind::Coincident { p, q }, None).is_ok();
         }
+        kept_all
     }
 
     pub(crate) fn point_used_by_curve(&self, p: usize) -> bool {

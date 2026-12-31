@@ -1,6 +1,5 @@
 //! Lines and arcs against each other: what outlines need beyond [`Seg2Geom`].
-use cad_geom::det::DetMath;
-use std::f64::consts::TAU;
+use cad_geom::profile::winds_round;
 
 use cad_values::{Loop2, Seg2, Vec2};
 use solidcraft_math::prelude::*;
@@ -87,28 +86,7 @@ pub(crate) fn distance(s: &Seg2, t: &Seg2) -> f64 {
     best.min(between)
 }
 
-/// Whether `p` is in the material the loops bound, for a point that is not on them: how often they
-/// wind round it. An arc winds as its chord does, and once more round a point between the two.
+/// Whether `p` is in the material the loops bound, for a point that is not on them.
 pub(crate) fn inside(p: Vec2, loops: &[Boxed]) -> bool {
-    let wound = |s: &Seg2| {
-        let (a, b) = (s.start() - p, s.end() - p);
-        let chord = a.cross(b).det_atan2(a.dot(b));
-        match *s {
-            Seg2::Arc { center, radius, sweep, .. } if p.dist(center) < radius => {
-                // The side of the chord `p` is on.
-                let right = chord < 0.0;
-                if sweep.abs() >= TAU {
-                    TAU.copysign(sweep)
-                } else if sweep > 0.0 && right {
-                    chord + TAU
-                } else if sweep < 0.0 && !right {
-                    chord - TAU
-                } else {
-                    chord
-                }
-            }
-            _ => chord,
-        }
-    };
-    (loops.iter().map(|(s, _)| wound(s)).sum::<f64>() / TAU).abs() > 0.5
+    winds_round(p, loops.iter().map(|(s, _)| s))
 }

@@ -67,7 +67,7 @@ use solidcraft_geom::date::DateFormat;
 use solidcraft_geom::drawing_sheet::{self, DrawingBorderProfile, Margins, SheetLayout};
 use solidcraft_geom::drawing_view::Scale;
 use solidcraft_geom::paper::annotate::EndStyle;
-use solidcraft_geom::paper::line::LineGroup;
+use solidcraft_geom::paper::line::{LineGroup, LineWeights, Pens};
 use solidcraft_geom::revision::{RevisionRecord, Tag};
 use solidcraft_geom::title_block::{TitleBlock, TitleBlockLayout};
 
@@ -118,7 +118,7 @@ pub use fill::{
     ResolvedSketchFill, SheetFillProfile, SheetFillProfiles, SketchFill,
 };
 pub use newer::NewerDrawing;
-pub use sketch::{MAX_SHEET_SKETCHES, Owner, SheetSketch, SolvedSheetSketch};
+pub use sketch::{MAX_SHEET_SKETCHES, Owner, SheetSketch, SketchWeights, SolvedSheetSketch};
 
 use balloon::Balloon;
 use by_id::ById;
@@ -199,6 +199,10 @@ pub struct Drawing {
     /// inch. Saved only when it isn't the decimal.
     #[serde(default, skip_serializing_if = "LengthFormat::is_default")]
     pub length_format: LengthFormat,
+    /// Whether a dimension writes the unit after its length, as `80 mm`. An angle keeps its degree
+    /// sign. Saved only when it does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub show_units: bool,
     /// The second unit its dimensions' lengths show after or under the first (#22084), unless a
     /// dimension chooses its own; none by default. Saved only when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -231,6 +235,11 @@ pub struct Drawing {
     /// ([`Drawing::resolve_view`]). Always written, so a later default can't change an old drawing.
     #[serde(default)]
     pub line_group: LineGroup,
+    /// The line weights it sets by layer (#25625), over its line group's widths: a sheet may set its
+    /// own over them ([`Drawing::sheet_pens`]). Saved only when it sets one, so a template carries
+    /// them into every drawing made from it.
+    #[serde(default, skip_serializing_if = "LineWeights::is_empty")]
+    pub line_weights: LineWeights,
     /// The height of a dimension's capitals on paper, in millimetres, unless the dimension sets its
     /// own ([`dimension::Dimension::text_height`]); a note's height is its own ([`note::Note::cap_mm`]).
     /// Always written, so a later default can't change an old drawing.
@@ -353,6 +362,7 @@ const RECORD_FIELDS: &[&str] = &[
     "units",
     "drafting_profile",
     "length_format",
+    "show_units",
     "alternate_unit",
     "dates",
     "prints_as_saved",
@@ -362,6 +372,7 @@ const RECORD_FIELDS: &[&str] = &[
     "language",
     "font",
     "line_group",
+    "line_weights",
     "text_height",
     "tangent_edges",
     "centre_style",
@@ -473,6 +484,9 @@ pub struct Sheet {
     /// whatever zones the drawing's profile gives, until a standard or profile is set again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub saved_zones: bool,
+    /// Its own line weights, layer by layer over the drawing's: a layer it doesn't set follows the drawing.
+    #[serde(default, skip_serializing_if = "LineWeights::is_empty")]
+    pub line_weights: LineWeights,
 }
 
 /// A component of one of the drawing's designs.
@@ -584,9 +598,10 @@ pub struct OnSheet {
 }
 
 impl OnSheet {
-    /// Every kind's ids. The struct is taken apart field by field, so a new kind does not compile until
-    /// it is listed here, and [`OnSheet::is_empty`] and [`OnSheet::contains`] count it.
-    fn kinds(&self) -> [&[u64]; 16] {
+    /// Every kind's ids, each with the kind of record they are. The struct is taken apart field by field,
+    /// so a new kind does not compile until it is listed here, and [`OnSheet::is_empty`],
+    /// [`OnSheet::contains`] and every reader of the kinds (the Browser's rows) count it.
+    pub fn by_kind(&self) -> [(RecordKind, &[u64]); 16] {
         let OnSheet {
             views,
             dimensions,
@@ -606,33 +621,81 @@ impl OnSheet {
             weld_annotations,
         } = self;
         [
-            views,
-            dimensions,
-            balloons,
-            images,
-            tags,
-            tables,
-            notes,
-            centre_marks,
-            centre_lines,
-            centre_circles,
-            sketches,
-            fills,
-            placed_symbols,
-            feature_frames,
-            datum_features,
-            weld_annotations,
+            (RecordKind::View, views.as_slice()),
+            (RecordKind::Dimension, dimensions.as_slice()),
+            (RecordKind::Balloon, balloons.as_slice()),
+            (RecordKind::SheetImage, images.as_slice()),
+            (RecordKind::RevisionTag, tags.as_slice()),
+            (RecordKind::Table, tables.as_slice()),
+            (RecordKind::Note, notes.as_slice()),
+            (RecordKind::CentreMark, centre_marks.as_slice()),
+            (RecordKind::CentreLine, centre_lines.as_slice()),
+            (RecordKind::CentreCircle, centre_circles.as_slice()),
+            (RecordKind::Sketch, sketches.as_slice()),
+            (RecordKind::Fill, fills.as_slice()),
+            (RecordKind::PlacedSymbol, placed_symbols.as_slice()),
+            (RecordKind::FeatureFrame, feature_frames.as_slice()),
+            (RecordKind::DatumFeature, datum_features.as_slice()),
+            (RecordKind::WeldAnnotation, weld_annotations.as_slice()),
         ]
     }
 
     /// Nothing is on the sheet.
     pub fn is_empty(&self) -> bool {
-        self.kinds().iter().all(|ids| ids.is_empty())
+        self.by_kind().iter().all(|(_, ids)| ids.is_empty())
     }
 
     /// Whether `object` is on the sheet, of any kind.
     pub fn contains(&self, object: u64) -> bool {
-        self.kinds().iter().any(|ids| ids.contains(&object))
+        self.by_kind().iter().any(|(_, ids)| ids.contains(&object))
+    }
+}
+
+/// What a drawing id names among the records a sheet shows ([`Drawing::record_kind`]): one kind for
+/// each list of them. Each layer says what a user can do with each kind in an exhaustive `match`, so a
+/// new kind does not compile until every layer has said it: here whether a click selects it, the
+/// engine how it moves and is deleted, the UI how it is edited and dragged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordKind {
+    View,
+    Dimension,
+    Balloon,
+    Note,
+    CentreMark,
+    CentreLine,
+    CentreCircle,
+    PlacedSymbol,
+    SheetImage,
+    RevisionTag,
+    FeatureFrame,
+    DatumFeature,
+    WeldAnnotation,
+    Table,
+    Sketch,
+    Fill,
+}
+
+impl RecordKind {
+    /// Whether a click on a sheet selects it, so a selection holds it ([`Drawing::has_object`]): every
+    /// kind but a sheet sketch and its fills, which are changed by editing the sketch.
+    pub fn selectable(self) -> bool {
+        match self {
+            RecordKind::View
+            | RecordKind::Dimension
+            | RecordKind::Balloon
+            | RecordKind::Note
+            | RecordKind::CentreMark
+            | RecordKind::CentreLine
+            | RecordKind::CentreCircle
+            | RecordKind::PlacedSymbol
+            | RecordKind::SheetImage
+            | RecordKind::RevisionTag
+            | RecordKind::FeatureFrame
+            | RecordKind::DatumFeature
+            | RecordKind::WeldAnnotation
+            | RecordKind::Table => true,
+            RecordKind::Sketch | RecordKind::Fill => false,
+        }
     }
 }
 
@@ -645,6 +708,15 @@ fn default_text_mm() -> f64 {
 }
 
 impl Drawing {
+    /// What sheet `sheet`'s own lines are drawn with: its line group, else the drawing's, and its
+    /// line weights over the drawing's. A sheet it doesn't have draws in the drawing's.
+    pub fn sheet_pens(&self, sheet: u64) -> Pens {
+        let on = self.sheets.iter().find(|one| one.id == sheet);
+        let group = on.and_then(|one| one.line_group).unwrap_or(self.line_group);
+        let weights = on.map_or(self.line_weights, |one| one.line_weights.over(self.line_weights));
+        Pens::new(group, weights)
+    }
+
     /// A drawing of no designs yet, named `name` and written in `language`, with one sheet named
     /// `sheet`: the paper `paper` with a copy of `border`. Its id, and then its sheet's, come from
     /// `id_source`, the drawing's differing from every one in `taken` (its design's drawings').
@@ -673,6 +745,7 @@ impl Drawing {
             line_group: None,
             terminator: None,
             saved_zones: false,
+            line_weights: LineWeights::default(),
         };
         let drawing = Drawing {
             format: DRAWING.format_string(DRAWING.current()),
@@ -684,6 +757,7 @@ impl Drawing {
             units: Units::default(),
             drafting_profile: None,
             length_format: LengthFormat::default(),
+            show_units: false,
             alternate_unit: None,
             dates: DateFormat::default(),
             prints_as_saved: false,
@@ -692,6 +766,7 @@ impl Drawing {
             language: language.into(),
             font: String::new(),
             line_group: LineGroup::DEFAULT,
+            line_weights: LineWeights::default(),
             text_height: DEFAULT_TEXT_MM,
             tangent_edges: None,
             centre_style: None,
@@ -1049,22 +1124,31 @@ impl Drawing {
         [dimension.first_end, dimension.second_end].map(|own| own.unwrap_or(sheets))
     }
 
-    /// Whether `id` names an object a sheet shows.
+    /// Whether `id` names an object a sheet shows that a click selects ([`RecordKind::selectable`]).
     pub fn has_object(&self, id: u64) -> bool {
-        self.view(id).is_some()
-            || self.dimension(id).is_some()
-            || self.balloons.by_id(id).is_some()
-            || self.centre_mark(id).is_some()
-            || self.centre_line(id).is_some()
-            || self.centre_circle(id).is_some()
-            || self.notes.by_id(id).is_some()
-            || self.placed_symbols.by_id(id).is_some()
-            || self.sheet_images.by_id(id).is_some()
-            || self.revision_tag(id).is_some()
-            || self.feature_frames.by_id(id).is_some()
-            || self.datum_features.by_id(id).is_some()
-            || self.weld_annotations.by_id(id).is_some()
-            || self.tables.by_id(id).is_some()
+        self.record_kind(id).is_some_and(RecordKind::selectable)
+    }
+
+    /// The kind of record a sheet shows that `id` names, by the list it is in; none for any other id
+    /// (the drawing's, a sheet's, a source's, an image file's, a symbol's, a pattern's, a revision's).
+    pub fn record_kind(&self, id: u64) -> Option<RecordKind> {
+        self.view(id)
+            .map(|_| RecordKind::View)
+            .or_else(|| self.dimension(id).map(|_| RecordKind::Dimension))
+            .or_else(|| self.balloons.by_id(id).map(|_| RecordKind::Balloon))
+            .or_else(|| self.centre_mark(id).map(|_| RecordKind::CentreMark))
+            .or_else(|| self.centre_line(id).map(|_| RecordKind::CentreLine))
+            .or_else(|| self.centre_circle(id).map(|_| RecordKind::CentreCircle))
+            .or_else(|| self.notes.by_id(id).map(|_| RecordKind::Note))
+            .or_else(|| self.placed_symbols.by_id(id).map(|_| RecordKind::PlacedSymbol))
+            .or_else(|| self.sheet_images.by_id(id).map(|_| RecordKind::SheetImage))
+            .or_else(|| self.revision_tag(id).map(|_| RecordKind::RevisionTag))
+            .or_else(|| self.feature_frames.by_id(id).map(|_| RecordKind::FeatureFrame))
+            .or_else(|| self.datum_features.by_id(id).map(|_| RecordKind::DatumFeature))
+            .or_else(|| self.weld_annotations.by_id(id).map(|_| RecordKind::WeldAnnotation))
+            .or_else(|| self.tables.by_id(id).map(|_| RecordKind::Table))
+            .or_else(|| self.sheet_sketch(id).map(|_| RecordKind::Sketch))
+            .or_else(|| self.fills.iter().any(|fill| fill.id == id).then_some(RecordKind::Fill))
     }
 
     /// Revision tag `id`. The drawing's record keeps its tags in the order they were added.
@@ -1657,6 +1741,8 @@ struct DrawingWire<'a> {
     #[serde(default)]
     length_format: LengthFormat,
     #[serde(default)]
+    show_units: bool,
+    #[serde(default)]
     alternate_unit: Option<AlternateUnit>,
     #[serde(default)]
     dates: DateFormat,
@@ -1673,6 +1759,8 @@ struct DrawingWire<'a> {
     font: String,
     #[serde(default)]
     line_group: LineGroup,
+    #[serde(default)]
+    line_weights: LineWeights,
     #[serde(default = "default_text_mm")]
     text_height: f64,
     #[serde(default)]
@@ -1751,6 +1839,7 @@ impl DrawingWire<'_> {
             units: self.units,
             drafting_profile: self.drafting_profile,
             length_format: self.length_format,
+            show_units: self.show_units,
             alternate_unit: self.alternate_unit,
             dates: self.dates,
             prints_as_saved: self.prints_as_saved,
@@ -1759,6 +1848,7 @@ impl DrawingWire<'_> {
             language: self.language,
             font: self.font,
             line_group: self.line_group,
+            line_weights: self.line_weights,
             text_height: self.text_height,
             tangent_edges: self.tangent_edges,
             centre_style: self.centre_style,
