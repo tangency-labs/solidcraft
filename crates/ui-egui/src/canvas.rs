@@ -3404,6 +3404,8 @@ fn rib_height_arrow(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, 
         head_on_value: false,
         give_way: None,
         base_dot: false,
+        rests: false,
+        wall: None,
     };
     let id = egui::Id::unique("sc_rib_height");
     let (half_height, decimals, grid_ctx) = (app.cam.half_height(), app.preferences.length_decimals, grid_draw_context(app, proj));
