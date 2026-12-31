@@ -71,9 +71,14 @@ fn rename_empty_lists(xml: &str) -> Option<String> {
     if ends.is_empty() {
         return None;
     }
-    let mut out = xml.to_string();
-    for end in ends.into_iter().rev() {
-        out.insert_str(end, "_empty");
+    // Built in one pass: inserting into a copy would move the rest of the file for each one.
+    let mut out = String::with_capacity(xml.len() + ends.len() * "_empty".len());
+    let mut done = 0;
+    for end in ends {
+        out.push_str(xml.get(done..end)?);
+        out.push_str("_empty");
+        done = end;
     }
+    out.push_str(xml.get(done..)?);
     Some(out)
 }
