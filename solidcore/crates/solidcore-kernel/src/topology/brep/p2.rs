@@ -2908,12 +2908,13 @@ fn runs_along_start(
 }
 
 /// The first face the ray from `start` along the unit `ray` goes into or out of farther than `past`
-/// from its start, as the ray solve gives a hit; `None` when there is none. A stretch along a face
-/// is no hit ([`qbrep::face_hits`]). Not upstream.
+/// from its start, or the first one along it that ends there, as the ray solve gives a hit; `None`
+/// when there is none. A stretch along a face is no hit, its end at an edge or a vertex is
+/// ([`qbrep::face_hits_and_ends`]). Not upstream.
 ///
 /// # Errors
 ///
-/// Those of [`qbrep::face_hits`]; [`SolidError::InvalidInput`] for a hit face without a surface.
+/// Those of [`qbrep::face_hits_and_ends`]; [`SolidError::InvalidInput`] for a hit face without a surface.
 fn next_face_hit(
     k: &Kernel,
     b: &mut BrepEdit<'_>,
@@ -2922,7 +2923,7 @@ fn next_face_hit(
     past: f64,
 ) -> Result<Option<Solution<CacheObject>>> {
     let ray = qbrep::Ray::new(start, ray)?;
-    let hits = qbrep::face_hits_lent(k, b, ray, &mut qbrep::KeptRays::default())?;
+    let hits = qbrep::face_hits_and_ends(k, b, ray)?;
     let Some(hit) = hits.into_iter().find(|hit| hit.distance > past) else {
         return Ok(None);
     };

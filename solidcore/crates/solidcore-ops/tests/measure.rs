@@ -1872,6 +1872,102 @@ fn a_ray_along_a_flat_face_meets_the_edge_where_the_face_ends() {
     );
 }
 
+/// The flat sheet at z = 0 bounded by the lines through `corners`.
+fn flat_sheet(corners: &[[f64; 2]]) -> Body {
+    let at = |i: usize| {
+        let [x, y] = corners[i % corners.len()];
+        [x, y, 0.0]
+    };
+    let sides: Vec<SweepCurve> = (0..corners.len())
+        .map(|i| SweepCurve::Line {
+            start: at(i),
+            end: at(i + 1),
+        })
+        .collect();
+    planar_faces(&sides).unwrap()
+}
+
+/// #44192: a ray along an open sheet meets the free edge where the sheet ends, though no other face
+/// is there to cross; it was answered with nothing. On the square [0, 10]^2 from its middle: the
+/// edge x = 10 at 10 - 5 = 5, along (0.6, 0.8) the edge y = 10 at 5 / 0.8 = 6.25, and along the
+/// diagonal the corner (10, 10) at 5 sqrt(2). On a sheet with a notch from x = 10 to 20 above
+/// y = 5, along y = 8 from x = 4: the notch's near side at 10 - 4 = 6, not its far side at 16 nor
+/// the sheet's end at 26. From the middle of the edge x = 10 away from the sheet there is nothing.
+#[test]
+fn a_ray_along_an_open_sheet_meets_the_free_edge_where_it_ends() {
+    use solidcore_ops::RayEntity;
+    all_fixes();
+    let square = flat_sheet(&[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]]);
+    let notched = flat_sheet(&[
+        [0.0, 0.0],
+        [30.0, 0.0],
+        [30.0, 10.0],
+        [20.0, 10.0],
+        [20.0, 5.0],
+        [10.0, 5.0],
+        [10.0, 10.0],
+        [0.0, 10.0],
+    ]);
+    for (body, origin, direction, distance) in [
+        (&square, [5.0, 5.0, 0.0], [1.0, 0.0, 0.0], 5.0),
+        (&square, [5.0, 5.0, 0.0], [0.6, 0.8, 0.0], 6.25),
+        (&notched, [4.0, 8.0, 0.0], [1.0, 0.0, 0.0], 6.0),
+    ] {
+        let hit = body
+            .fire_ray(&body.own_order(), origin, direction)
+            .unwrap()
+            .unwrap_or_else(|| panic!("{origin:?} {direction:?}: nothing"));
+        assert!(
+            matches!(hit.entity, RayEntity::Edge(_)) && near(hit.distance, distance, 1e-9),
+            "{origin:?} {direction:?}: {hit:?}, not an edge at {distance}"
+        );
+    }
+    let hit = square
+        .fire_ray(&square.own_order(), [5.0, 5.0, 0.0], [1.0, 1.0, 0.0])
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(hit.entity, RayEntity::Vertex(_)) && near(hit.distance, 5.0 * root(2.0), 1e-6),
+        "{hit:?}"
+    );
+    let hit = square.fire_ray(&square.own_order(), [10.0, 5.0, 0.0], [1.0, 0.0, 0.0]);
+    assert!(matches!(hit, Ok(None)), "{hit:?}");
+}
+
+/// #44192: a ray along a box's top towards its rounded edge meets the edge where the flat top ends.
+/// The round touches the ray there and does not cross it. A 10 mm box with the edge x = 10, z = 10
+/// rounded at 2: the round's axis lies at x = 8, z = 8, so the top ends at x = 8, 8 - 5 = 3 from
+/// its middle line. The round falls from the ray by `d^2 / (2 r)` at `d` past that edge, so a
+/// touch found to the default tolerance 1e-5 lies within `sqrt(2 * 1e-5 * 2)`, under 0.01, of it.
+#[test]
+fn a_ray_along_a_flat_face_meets_the_edge_of_a_round_that_touches_it() {
+    use solidcore_ops::RayEntity;
+    all_fixes();
+    let bx = make_box([0.0; 3], [10.0; 3]).unwrap();
+    let edge = solidcore_ops::pick::edges(&bx, &[[10.0, 5.0, 10.0]], 1e-3)
+        .unwrap()
+        .unwrap();
+    solidcore_ops::blend(
+        &bx,
+        solidcore_ops::Blend::Round,
+        &edge,
+        &[2.0],
+        &[],
+        solidcore_ops::Corners::Filled,
+    )
+    .unwrap();
+    for y in [2.0, 5.0] {
+        let hit = bx
+            .fire_ray(&bx.own_order(), [5.0, y, 10.0], [1.0, 0.0, 0.0])
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(hit.entity, RayEntity::Edge(_)) && (hit.distance - 3.0).abs() <= 0.01,
+            "y {y}: {hit:?}"
+        );
+    }
+}
+
 /// #44192: only a ray that runs along the face it starts on is answered with what comes next. From the
 /// middle of a box's top, a ray into the box and one away from it are refused as before, also at a
 /// shallow slope of 1 in 1000. A ray that leaves a cylinder's wall along its tangent meets nothing.
