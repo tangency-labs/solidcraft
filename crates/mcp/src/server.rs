@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use solidcraft_engine::io::vfs::{self, PathScope};
 use solidcraft_mcp_server::{Contents, Info, ProgressReporter, Reference, ResourceError, Tools, notification};
 #[cfg(not(target_arch = "wasm32"))]
-use solidcraft_mcp_server::{Incoming, cancelled_notification, read_message, response};
+use solidcraft_mcp_server::{Incoming, Work, cancelled_notification, read_message, response};
 
 use crate::backend::{Backend, DesignState};
 #[cfg(not(target_arch = "wasm32"))]
@@ -66,6 +66,10 @@ impl ResourceSubscriptions {
         Ok(())
     }
 
+    pub(crate) fn contains(&self, uri: &str) -> bool {
+        self.uris.contains(uri)
+    }
+
     pub(crate) fn unsubscribe(&mut self, uri: &str) -> bool {
         self.uris.remove(uri)
     }
@@ -90,10 +94,10 @@ impl ResourceSubscriptions {
 }
 
 /// Whether `uri` reflects the active design and should receive `notifications/resources/updated`
-/// when the design changes. The static command catalog (`solidcraft://commands`) is unaffected by
-/// design edits.
+/// when the design changes. The command catalog, one command's documentation and the bundled skill
+/// documents are unaffected by design edits.
 fn uri_affected_by_design_change(uri: &str) -> bool {
-    uri != "solidcraft://commands"
+    uri != "solidcraft://commands" && !uri.starts_with("solidcraft://command/") && !uri.starts_with("solidcraft://skill/")
 }
 
 /// Whether calling `name` with `args` may mutate the active design or switch tabs, so post-call
@@ -135,36 +139,34 @@ fn design_state_from_tool_result(result: &Value) -> Option<DesignState> {
 /// The `document_id` a tool's first JSON text block names, if it names one (`file.new` in a new
 /// tab, `document.activate`).
 fn document_id_from_tool_result(result: &Value) -> Option<String> {
-    let text = result.get("content")?.as_array()?.first()?.get("text")?.as_str()?;
-    let parsed: Value = serde_json::from_str(text).ok()?;
-    parsed.get("document_id")?.as_str().filter(|id| !id.is_empty()).map(str::to_owned)
+    reply_of(result)?.get("document_id")?.as_str().filter(|id| !id.is_empty()).map(str::to_owned)
 }
 
-/// The commands that turn the app to another design tab, or replace the design it shows: a new
-/// design, an opened, imported, recovered or reverted file, a switch, Edit in Place going to the
-/// part's tab and back. (A tab closed on its own keeps its id: a later call that would act on it
-/// is refused.)
-const TAB_TURNING_COMMANDS: &[&str] = &[
-    "file.new",
-    "doc.open",
-    "file.import",
-    "doc.recover",
-    "file.revert_saved",
-    "document.activate",
-    "view.next_tab",
-    "view.previous_tab",
-    "component.edit_in_place",
-    "component.finish_edit",
-];
+/// The reply object in a tool's `result`: a note (an `expect` that did not match) can stand before it.
+fn reply_of(result: &Value) -> Option<Value> {
+    let texts = result.get("content")?.as_array()?.iter().filter_map(|c| c.get("text").and_then(Value::as_str));
+    texts.filter_map(|t| serde_json::from_str::<Value>(t).ok()).find(Value::is_object)
+}
+
+/// The commands that turn the app to another design tab: an opened or imported file, a switch, Edit
+/// in Place going to the part's tab and back. So does a new design in a tab of its own
+/// ([`crate::tools::command_turns_tab`]). (A tab closed on its own keeps its id: a later call that
+/// would act on it is refused. A new design in the same tab, a reverted and a recovered one stay in
+/// their tab, so these name it as any command does: sent to the tab shown, they took the unsaved
+/// work of another design.)
+const TAB_TURNING_COMMANDS: &[&str] =
+    &["doc.open", "file.import", "document.activate", "view.next_tab", "view.previous_tab", "component.edit_in_place", "component.finish_edit"];
 
 /// Whether command `id` (resolved as the engine resolves it) with `params` turns the app to another
-/// design tab: one of [`TAB_TURNING_COMMANDS`], or `document.close` told which tab to show next.
+/// design tab: one of [`TAB_TURNING_COMMANDS`], `file.new` in a tab of its own, or `document.close` told which
+/// tab to show next.
 fn turns_tab_command(id: Option<&str>, params: Option<&Value>) -> bool {
     let Some(id) = id.and_then(solidcraft_engine::normalize_command_id) else {
         return false;
     };
     let id = solidcraft_engine::find_command(id).map_or(id, |spec| spec.id);
     TAB_TURNING_COMMANDS.iter().any(|c| c.eq_ignore_ascii_case(id))
+        || (id == "file.new" && crate::tools::command_turns_tab(id, params))
         || (id.eq_ignore_ascii_case("document.close") && params.and_then(|p| p.get("then_activate")).is_some_and(|t| !t.is_null()))
 }
 
@@ -174,14 +176,13 @@ fn turns_tab_command(id: Option<&str>, params: Option<&Value>) -> bool {
 /// its `commands`; one still naming its `path` could not be read here, so its steps are unknown.
 fn turns_tab(name: &str, args: &Value) -> bool {
     match name {
-        "new_design" | "open" => true,
+        "new_design" => args.get("new_tab").and_then(Value::as_bool) == Some(true),
+        "open" => true,
         "documents" => matches!(args.get("action").and_then(Value::as_str), Some("new" | "switch")),
         "execute" | "call_command" => {
             let id = args.get(if name == "execute" { "command" } else { "id" }).and_then(Value::as_str);
             turns_tab_command(id, args.get("params"))
         }
-        // Any `file.new` too, not only one in a new tab: it replaces the design shown, and the
-        // steps after it act on that design, as before.
         "batch" => {
             args.get("path").is_some_and(|p| !p.is_null())
                 || args.get("commands").and_then(Value::as_array).is_some_and(|steps| {
@@ -195,13 +196,42 @@ fn turns_tab(name: &str, args: &Value) -> bool {
     }
 }
 
+/// Whether `name`/`args` runs an engine command that `is` holds for, by its id and params. What a
+/// script runs is not known before.
+fn runs(name: &str, args: &Value, is: impl Fn(&str, Option<&Value>) -> bool) -> bool {
+    match name {
+        "new_design" => is("file.new", Some(args)),
+        "restore_checkpoint" => is("edit.restore_checkpoint", None),
+        "execute" | "call_command" => args
+            .get(if name == "execute" { "command" } else { "id" })
+            .and_then(Value::as_str)
+            .and_then(solidcraft_engine::find_command)
+            .is_some_and(|spec| is(spec.id, args.get("params"))),
+        "batch" => args
+            .get("commands")
+            .and_then(Value::as_array)
+            .is_some_and(|steps| steps.iter().filter_map(crate::tools::batch_step_command).any(|(id, params)| is(id, Some(&params)))),
+        _ => false,
+    }
+}
+
+/// Whether `name`/`args` is a `document.close` that says which tab to show next and not which
+/// design to close: that is this client's own, not the one shown.
+fn closes_own(name: &str, args: &Value) -> bool {
+    matches!(name, "execute" | "call_command")
+        && runs(name, args, |id, params| id == "document.close" && params.and_then(|p| p.get("document_id")).is_none_or(Value::is_null))
+}
+
 /// `args` with `document` set to this client's own tab `own` (#27584), when the tool takes
 /// `document` and the client named none; `None` when nothing is added. A call that may turn to
 /// another tab acts as before: its later steps must follow the tab it turns to. So do pictures:
 /// `screenshot` and `compare_picture` show the window unless a `document` is named.
 fn with_own_document(name: &str, args: &Value, own: Option<&str>) -> Option<Value> {
-    let own =
-        own.filter(|_| crate::tools::is_document_targeted_tool(name) && !matches!(name, "screenshot" | "compare_picture") && !turns_tab(name, args))?;
+    let own = own.filter(|_| {
+        crate::tools::is_document_targeted_tool(name)
+            && !matches!(name, "screenshot" | "compare_picture")
+            && (!turns_tab(name, args) || closes_own(name, args))
+    })?;
     let map = args.as_object()?;
     if map.get("document").is_some_and(|d| !d.is_null()) {
         return None;
@@ -587,10 +617,18 @@ impl FlightState {
     }
 }
 
+/// A line for the stdout writer, with the message it answers counted as at work until the line
+/// is written and flushed (`solidcraft_mcp_server::Work`): the process never agrees to stop
+/// (`solidcraft_io::at_work`) between a reply made and a reply delivered. Notifications carry none.
+#[cfg(not(target_arch = "wasm32"))]
+type Outgoing = (String, Option<Work>);
+
 /// Items processed by the main [`Server::serve`] loop without polling timers when subscribed.
 #[cfg(not(target_arch = "wasm32"))]
 enum ServeEvent {
-    Message(Incoming, Vec<Value>),
+    /// A message read, its requests' ids, and the message counted as at work until its reply is
+    /// flushed.
+    Message(Incoming, Vec<Value>, Work),
     ReaderClosed,
     WriterClosed,
     ExternalChange(ChangeEvent),
@@ -676,9 +714,17 @@ impl Agent {
         self.initialized || !self.subscriptions.is_empty() || self.notification_sink.is_some()
     }
 
-    /// Whether `uri` names a resource currently served by this server.
-    fn is_known_resource(&self, uri: &str) -> bool {
-        self.resources().iter().any(|r| r.get("uri").and_then(Value::as_str) == Some(uri))
+    /// `Ok` when `resources/read` would serve `uri`: a listed resource, or one made from a
+    /// resource template whose target exists.
+    fn check_resource(&mut self, uri: &str) -> Result<(), ResourceError> {
+        if self.resources().iter().any(|r| r.get("uri").and_then(Value::as_str) == Some(uri)) {
+            return Ok(());
+        }
+        match crate::resources::read_template(self.backend.as_mut(), uri) {
+            Some(Ok(_)) => Ok(()),
+            Some(Err(e)) => Err(ResourceError::Internal(e)),
+            None => Err(ResourceError::NotFound(format!("unknown resource `{uri}`"))),
+        }
     }
 
     /// Capture the baseline design state without emitting notifications if none is recorded yet.
@@ -828,6 +874,10 @@ pub(crate) fn structure(result: &mut Value) {
 }
 
 impl Tools for Agent {
+    fn holds_work(&mut self) -> bool {
+        self.backend.holds_work()
+    }
+
     fn instructions(&self) -> String {
         let effective = self.options.or(self.app_options.unwrap_or_default());
         let instructions = instructions_for(effective);
@@ -924,6 +974,7 @@ impl Tools for Agent {
         let mut result = vfs::scoped(scope, || call_tool_with_context(backend, name, args, options, &ctx));
         self.backend.set_progress(None);
         self.backend.set_cancel_flag(None);
+        let on_own = self.own_document.as_deref().is_some_and(|own| own_args.is_some() || args["document"] == *own);
         // Asked after the call: the first call may be the one that bridged to the app.
         if self.own_tabs && !self.backend.in_process() && turns_tab(name, args) {
             // The tab a successful reply names (`file.new` in a new tab, `document.activate`).
@@ -934,6 +985,19 @@ impl Tools for Agent {
             // shown, as before.
             let named = name != "batch" && result["isError"] != true && !Self::result_unavailable(&result);
             self.own_document = if named { document_id_from_tool_result(&result) } else { None };
+        } else if on_own {
+            // This client's design was replaced or taken back, which gave it another id.
+            let rereads = runs(name, args, crate::tools::rereads_design);
+            let restores = name == "run_script" || runs(name, args, |id, _| id == "edit.restore_checkpoint");
+            if let Some(design) = document_id_from_tool_result(&result).filter(|_| rereads || restores) {
+                self.own_document = Some(design);
+            } else if rereads
+                && (Self::result_unavailable(&result) || result["isError"] != true)
+                && reply_of(&result).is_none_or(|reply| reply["rolled_back"] != true)
+            {
+                // An older app does not say which: later calls act on the tab shown, as before.
+                self.own_document = None;
+            }
         }
         say_own_tab_gone(&mut result, own_args.as_ref());
         #[cfg(not(target_arch = "wasm32"))]
@@ -958,7 +1022,9 @@ impl Tools for Agent {
         {
             content.push(json!({"type": "text", "text": note}));
         }
-        let doc_arg = args.get("document").filter(|v| !v.is_null());
+        // This client's design under the id it has now.
+        let own_now = self.own_document.as_ref().filter(|_| on_own).map(|own| json!(own));
+        let doc_arg = if on_own { own_now.as_ref() } else { args.get("document").filter(|v| !v.is_null()) };
         // Reuse `document.revision` results directly before `structure()` wraps `content`.
         if self.notifications_active()
             && !ctx.is_cancelled()
@@ -1052,8 +1118,9 @@ impl Tools for Agent {
     }
 
     fn subscribe_resource(&mut self, uri: &str) -> Result<(), ResourceError> {
-        if !self.is_known_resource(uri) {
-            return Err(ResourceError::NotFound(format!("unknown resource `{uri}`")));
+        // An existing subscription stays valid after its target is deleted.
+        if !self.subscriptions.contains(uri) {
+            self.check_resource(uri)?;
         }
         self.subscriptions.subscribe(uri)?;
         if self.backend.in_process() || !self.defer_remote_baseline {
@@ -1063,10 +1130,10 @@ impl Tools for Agent {
     }
 
     fn unsubscribe_resource(&mut self, uri: &str) -> Result<(), ResourceError> {
-        if self.subscriptions.unsubscribe(uri) || self.is_known_resource(uri) {
+        if self.subscriptions.unsubscribe(uri) {
             return Ok(());
         }
-        Err(ResourceError::NotFound(format!("unknown resource `{uri}`")))
+        self.check_resource(uri)
     }
 
     fn on_initialized(&mut self) {
@@ -1131,7 +1198,7 @@ fn run_stdin_reader(
     side: &Mutex<Option<Side>>,
     shutdown: &AtomicBool,
     reader_tx: &mpsc::Sender<ServeEvent>,
-    reader_out: &mpsc::Sender<String>,
+    reader_out: &mpsc::Sender<Outgoing>,
     refuse: &Refuse,
 ) -> std::io::Result<()> {
     let _done = EventDoneGuard(reader_tx, || ServeEvent::ReaderClosed);
@@ -1174,6 +1241,7 @@ fn run_stdin_reader(
                 {
                     let side_out = reader_out.clone();
                     let own_args = with_own_document(&tool_name, &args, own.as_deref());
+                    let work = Work::begin();
                     // A side call with no thread of its own takes its turn below, as when
                     // nothing is in flight (#26214).
                     let answered = start_thread(refuse, "mcp side call", scope, move || {
@@ -1187,7 +1255,7 @@ fn run_stdin_reader(
                             structure(&mut result);
                         }
                         // The client may be gone; the main loop sees that on its own write.
-                        let _ = side_out.send(response(id, result).to_string());
+                        let _ = side_out.send((response(id, result).to_string(), Some(work)));
                     });
                     if answered.is_ok() {
                         continue;
@@ -1211,7 +1279,7 @@ fn run_stdin_reader(
                         structure(&mut result);
                     }
                     // The client may be gone; the main loop sees that on its own write.
-                    let _ = reader_out.send(response(id, result).to_string());
+                    let _ = reader_out.send((response(id, result).to_string(), Some(Work::begin())));
                     continue;
                 }
             }
@@ -1223,8 +1291,11 @@ fn run_stdin_reader(
                 f.enqueue(&requests);
             }
             let ids = requests.into_iter().map(|mut r| r["id"].take()).collect();
+            // At work from here, while it waits its turn, to its reply flushed. Once the process
+            // has agreed to stop this doesn't return, and the message is not started.
+            let work = Work::begin();
             in_flight.fetch_add(1, Ordering::SeqCst);
-            if reader_tx.send(ServeEvent::Message(incoming, ids)).is_err() {
+            if reader_tx.send(ServeEvent::Message(incoming, ids, work)).is_err() {
                 break;
             }
         }
@@ -1361,12 +1432,12 @@ impl Server {
         let in_flight = AtomicUsize::new(0);
         let flight = Mutex::new(FlightState::new(self.inner.tools().listed));
         let side: Mutex<Option<Side>> = Mutex::new(self.side());
-        let (out_tx, out_rx) = mpsc::channel::<String>();
+        let (out_tx, out_rx) = mpsc::channel::<Outgoing>();
         let (tx, rx) = mpsc::channel::<ServeEvent>();
         let notify_tx = Arc::new(Mutex::new(out_tx.clone()));
         self.inner.set_notifier(Some(Arc::new(move |msg: Value| {
             if let Ok(tx) = notify_tx.lock() {
-                let _ = tx.send(msg.to_string());
+                let _ = tx.send((msg.to_string(), None));
             }
         })));
         self.inner.tools().defer_remote_baseline = true;
@@ -1380,7 +1451,9 @@ impl Server {
             let writer = start_thread(&refuse, "mcp stdout writer", outer, move || -> std::io::Result<()> {
                 let _done = EventDoneGuard(&writer_tx, || ServeEvent::WriterClosed);
                 let mut output = output;
-                for line in out_rx {
+                // A reply's message stops counting as at work only once it is flushed (`_work`
+                // lives to the end of each turn).
+                for (line, _work) in out_rx {
                     output.write_all(line.as_bytes())?;
                     output.write_all(b"\n")?;
                     output.flush()?;
@@ -1427,12 +1500,12 @@ impl Server {
         let flight = Arc::new(Mutex::new(FlightState::new(self.inner.tools().listed)));
         let side: Arc<Mutex<Option<Side>>> = Arc::new(Mutex::new(self.side()));
         let shutdown = Arc::new(AtomicBool::new(false));
-        let (out_tx, out_rx) = mpsc::channel::<String>();
+        let (out_tx, out_rx) = mpsc::channel::<Outgoing>();
         let (tx, rx) = mpsc::channel::<ServeEvent>();
         let notify_tx = Arc::new(Mutex::new(out_tx.clone()));
         self.inner.set_notifier(Some(Arc::new(move |msg: Value| {
             if let Ok(tx) = notify_tx.lock() {
-                let _ = tx.send(msg.to_string());
+                let _ = tx.send((msg.to_string(), None));
             }
         })));
         self.inner.tools().defer_remote_baseline = true;
@@ -1444,7 +1517,9 @@ impl Server {
         let writer = match spawn_thread(&refuse, "mcp stdout writer", move || -> std::io::Result<()> {
             let _done = EventDoneGuard(&writer_tx, || ServeEvent::WriterClosed);
             let mut output = output;
-            for line in out_rx {
+            // A reply's message stops counting as at work only once it is flushed (`_work` lives
+            // to the end of each turn).
+            for (line, _work) in out_rx {
                 output.write_all(line.as_bytes())?;
                 output.write_all(b"\n")?;
                 output.flush()?;
@@ -1494,7 +1569,7 @@ impl Server {
         &mut self,
         rx: &mpsc::Receiver<ServeEvent>,
         tx: &mpsc::Sender<ServeEvent>,
-        out_tx: &mpsc::Sender<String>,
+        out_tx: &mpsc::Sender<Outgoing>,
         in_flight: &AtomicUsize,
         flight: &Mutex<FlightState>,
         side: &Mutex<Option<Side>>,
@@ -1503,7 +1578,7 @@ impl Server {
         let mut watch = WatchMode::Idle;
         let mut use_poll_timeout = self.sync_watch(&mut watch, tx, out_tx);
         let mut reader_closed = false;
-        while let Some((incoming, ids)) = self.next_serve_message(rx, tx, out_tx, &mut watch, &mut use_poll_timeout, &mut reader_closed) {
+        while let Some((incoming, ids, work)) = self.next_serve_message(rx, tx, out_tx, &mut watch, &mut use_poll_timeout, &mut reader_closed) {
             let listed = self.inner.tools().listed;
             let cancel_flag = flight.lock().ok().map(|mut f| f.start(ids, listed));
             self.inner.tools().cancel = cancel_flag;
@@ -1531,7 +1606,14 @@ impl Server {
                     watch = WatchMode::Idle;
                 }
             }
-            let sent = reply.is_none_or(|reply| out_tx.send(reply).is_ok()) && self.flush_notifications(out_tx);
+            // The message goes on counting as at work with its reply, to the writer's flush.
+            let sent = match reply {
+                Some(reply) => out_tx.send((reply, Some(work))).is_ok(),
+                None => {
+                    drop(work);
+                    true
+                }
+            } && self.flush_notifications(out_tx);
             in_flight.fetch_sub(1, Ordering::SeqCst);
             if !sent {
                 break;
@@ -1551,7 +1633,7 @@ impl Server {
         self.inner.tools().backend.side_channel().map(|r| r.addr().to_string())
     }
     #[cfg(not(target_arch = "wasm32"))]
-    fn sync_watch(&mut self, watch: &mut WatchMode, event_tx: &mpsc::Sender<ServeEvent>, out_tx: &mpsc::Sender<String>) -> bool {
+    fn sync_watch(&mut self, watch: &mut WatchMode, event_tx: &mpsc::Sender<ServeEvent>, out_tx: &mpsc::Sender<Outgoing>) -> bool {
         let want = {
             let agent = self.inner.tools();
             !agent.backend.in_process() && agent.notifications_active()
@@ -1603,11 +1685,11 @@ impl Server {
         &mut self,
         rx: &mpsc::Receiver<ServeEvent>,
         event_tx: &mpsc::Sender<ServeEvent>,
-        out_tx: &mpsc::Sender<String>,
+        out_tx: &mpsc::Sender<Outgoing>,
         watch: &mut WatchMode,
         use_poll_timeout: &mut bool,
         reader_closed: &mut bool,
-    ) -> Option<(Incoming, Vec<Value>)> {
+    ) -> Option<(Incoming, Vec<Value>, Work)> {
         loop {
             let item = if *use_poll_timeout {
                 match rx.recv_timeout(self.poll_interval) {
@@ -1628,7 +1710,7 @@ impl Server {
                 }
             };
             match item {
-                ServeEvent::Message(incoming, ids) => return Some((incoming, ids)),
+                ServeEvent::Message(incoming, ids, work) => return Some((incoming, ids, work)),
                 ServeEvent::ReaderClosed => {
                     *reader_closed = true;
                     return None;
@@ -1647,7 +1729,7 @@ impl Server {
         &mut self,
         watch: &mut WatchMode,
         event_tx: &mpsc::Sender<ServeEvent>,
-        out_tx: &mpsc::Sender<String>,
+        out_tx: &mpsc::Sender<Outgoing>,
         use_poll_timeout: &mut bool,
     ) {
         let backoff = FAILED_POLL_BACKOFF.min(self.poll_interval.saturating_mul(10));
@@ -1663,7 +1745,13 @@ impl Server {
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
-    fn handle_external_change(&mut self, ev: ChangeEvent, watch: &mut WatchMode, out_tx: &mpsc::Sender<String>, use_poll_timeout: &mut bool) -> bool {
+    fn handle_external_change(
+        &mut self,
+        ev: ChangeEvent,
+        watch: &mut WatchMode,
+        out_tx: &mpsc::Sender<Outgoing>,
+        use_poll_timeout: &mut bool,
+    ) -> bool {
         match ev {
             ChangeEvent::Changed(state) => {
                 if self.inner.tools().notifications_active() {
@@ -1701,9 +1789,9 @@ impl Server {
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
-    fn flush_notifications(&mut self, out_tx: &mpsc::Sender<String>) -> bool {
+    fn flush_notifications(&mut self, out_tx: &mpsc::Sender<Outgoing>) -> bool {
         for note in self.inner.take_notifications() {
-            if out_tx.send(note.to_string()).is_err() {
+            if out_tx.send((note.to_string(), None)).is_err() {
                 return false;
             }
         }

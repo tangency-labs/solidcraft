@@ -698,3 +698,156 @@ fn a_fillet_arrow_dragged_past_the_largest_radius_that_fits_stops_there() {
     h.frames_after_preview(4);
     assert!((value(&h) - 950.0).abs() < 1e-9, "a typed radius is not limited: {}", value(&h));
 }
+
+/// `drag_arrow_scale` (Preferences › Tools › Drag arrow size) makes the arrow easier to take: a
+/// press 16 points beside its tip misses it at the usual size, whose square reaches 10 points,
+/// and takes it at 200%, where it reaches 20 (#38924).
+#[test]
+fn a_larger_drag_arrow_is_taken_from_farther_away() {
+    for (scale, taken) in [(1.0, false), (2.0, true)] {
+        let mut h = Harness::new();
+        h.app.preferences.drag_arrow_scale = scale;
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        h.step(&json!({"call": "ui.view", "params": {"view": "iso"}})).unwrap();
+        h.step(&json!({"call": "ui.view", "params": {"view": "fit"}})).unwrap();
+        h.app.session.selection = vec![edge(&h, Vec3::new(20.0, 0.0, 20.0))];
+        h.app.start("solid.fillet");
+        h.frames_after_preview(3);
+        let before = value(&h);
+        let (at, dir) = anchor(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        let mut seen = |p: Vec3| h.at(&json!({"world": [p.x, p.y, p.z]})).map(|p| egui::pos2(p[0] as f32, p[1] as f32)).unwrap();
+        let (from, to) = (seen(at), seen(at + dir.unwrap() * 10.0));
+        let along = (to - from).normalized();
+        let tip = crate::scenario::handle_at("arrow").expect("the radius arrow");
+        // Ahead of the tip and to its side: 16 along the wider of the two screen axes.
+        let ahead = if along.x.abs() > along.y.abs() { egui::vec2(16.0 * along.x.signum(), 0.0) } else { egui::vec2(0.0, 16.0 * along.y.signum()) };
+        let press = tip + ahead;
+        let end = press + along * 40.0;
+        h.step(&json!({"drag": [[press.x, press.y], [end.x, end.y]]})).unwrap();
+        h.frames_after_preview(3);
+        assert_eq!(value(&h) > before + 1e-6, taken, "at {scale}: {before} to {}", value(&h));
+    }
+}
+
+/// The shortest arrow, drawn for a value too small to show, grows with the setting as its head
+/// does (#38924): at 200 % the wall of a 0.1 mm shell has an arrow twice as long.
+#[test]
+fn a_larger_drag_arrow_is_longer_on_a_small_value() {
+    let [usual, large] = [1.0, 2.0].map(|scale| {
+        let mut h = Harness::new();
+        h.app.preferences.drag_arrow_scale = scale;
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        h.step(&json!({"call": "ui.view", "params": {"view": "iso"}})).unwrap();
+        h.step(&json!({"call": "ui.view", "params": {"view": "fit"}})).unwrap();
+        let picked = crate::dialogs::face_sel_on(&h.app.session, Some("Body1"), Vec3::new(20.0, 15.0, 20.0)).unwrap();
+        h.app.session.selection = vec![picked];
+        h.app.start("solid.shell");
+        if let Some(Kind::Shell { thickness }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            *thickness = "0.1 mm".into();
+        }
+        h.frames_after_preview(3);
+        let (at, _) = anchor(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        let base = h.at(&json!({"world": [at.x, at.y, at.z]})).map(|p| egui::pos2(p[0] as f32, p[1] as f32)).unwrap();
+        (crate::scenario::handle_at("arrow").expect("the wall's arrow") - base).length()
+    });
+    assert!(usual > 5.0 && (large - 2.0 * usual).abs() < 1.0, "{usual} and {large}");
+}
+
+/// Where the larger reach of two arrows overlaps, the arrow under the pointer is taken, whichever
+/// was drawn last (#38924): 10 points out from the corner two Chamfer arrows share, a press on one
+/// arrow's line lies within the 12 points the other reaches at 200 %.
+#[test]
+fn a_larger_drag_arrow_leaves_a_press_to_the_arrow_under_the_pointer() {
+    for secondary in [false, true] {
+        let mut h = Harness::new();
+        h.app.preferences.drag_arrow_scale = 2.0;
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        h.step(&json!({"call": "ui.view", "params": {"view": "iso"}})).unwrap();
+        h.step(&json!({"call": "ui.view", "params": {"view": "fit"}})).unwrap();
+        h.app.session.selection = vec![edge(&h, Vec3::new(20.0, 0.0, 20.0))];
+        h.app.start("solid.chamfer");
+        if let Some(Kind::Fillet { ctype, radius, distance2, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            *ctype = 1;
+            *radius = "8 mm".into();
+            *distance2 = "8 mm".into();
+        }
+        h.frames_after_preview(3);
+        let (at, _) = anchor(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        let base = h.at(&json!({"world": [at.x, at.y, at.z]})).map(|p| egui::pos2(p[0] as f32, p[1] as f32)).unwrap();
+        let tips = ["arrow", "arrow2"].map(|name| crate::scenario::handle_at(name).expect("both arrows"));
+        let (own, other) = if secondary { (tips[1], tips[0]) } else { (tips[0], tips[1]) };
+        let along = (own - base).normalized();
+        let press = base + along * 10.0;
+        let across = crate::canvas::to_segment(press, base, other);
+        assert!(across > 6.0 && across < 12.0, "the press must lie in the other arrow's larger reach only: {across}");
+        let before = [false, true].map(|second| blend_distance(&h, second));
+        let end = press + along * 30.0;
+        h.step(&json!({"drag": [[press.x, press.y], [end.x, end.y]]})).unwrap();
+        h.frames_after_preview(3);
+        let after = [false, true].map(|second| blend_distance(&h, second));
+        let moved = [0, 1].map(|i| (after[i] - before[i]).abs() > 1e-6);
+        assert_eq!(moved, [!secondary, secondary], "second arrow {secondary}: {before:?} to {after:?}");
+    }
+}
+
+/// The reach of the handles at 200 % with the pointer at `p` (#38924), one per handle: twice the
+/// usual, or the usual where another handle is to take the press.
+fn larger_reaches<const N: usize>(p: egui::Pos2, handles: [crate::motion::Reach; N]) -> [f32; N] {
+    let ctx = egui::Context::default();
+    let mut scales = [0.0; N];
+    // The first pass shows the handles, the second knows them all.
+    for _ in 0..2 {
+        let mut out = ctx.run_ui(egui::RawInput { events: vec![egui::Event::PointerMoved(p)], ..Default::default() }, |ui| {
+            for (k, (scale, reach)) in scales.iter_mut().zip(handles).enumerate() {
+                *scale = crate::motion::reach_scale(ui.ctx(), egui::Id::unique(("larger_reaches", k)), reach, 2.0);
+            }
+        });
+        out.textures_delta.clear();
+    }
+    scales
+}
+
+/// A handle gives its larger reach up only to a nearer one that takes the press, so a press in the
+/// larger reach of some handle always takes one. The sizes are the arrows': 6 beside the stem and
+/// 10 round the tip, at 200 % 12 and 20.
+#[test]
+fn a_larger_reach_gives_way_only_to_a_nearer_handle_that_takes_the_press() {
+    use crate::motion::Reach;
+    let at = egui::pos2;
+    let arrow = |to: egui::Pos2| Reach::Arrow { from: at(0.0, 0.0), to, stem: 6.0, tip: 10.0 };
+    let square = |c: egui::Pos2| Reach::Area(egui::Rect::from_center_size(c, egui::Vec2::splat(20.0)));
+    // In the first arrow's tip square alone (16 of 20): the second one's line is nearer
+    // (20.8 against 22.6 from the tip), but reaches 12.
+    assert_eq!(larger_reaches(at(96.0, 16.0), [arrow(at(80.0, 0.0)), arrow(at(200.0, 80.0))]), [2.0, 2.0]);
+    // Between two tips 30 apart, in both larger squares and neither usual one: 17.8 from the
+    // first and 19.4 from the second, in either order.
+    let (near, far) = (square(at(0.0, 0.0)), square(at(30.0, 0.0)));
+    assert_eq!(larger_reaches(at(14.0, 11.0), [near, far]), [2.0, 1.0]);
+    assert_eq!(larger_reaches(at(14.0, 11.0), [far, near]), [1.0, 2.0]);
+}
+
+/// The shortest strength arrow of a Loft, drawn for a small strength, grows with the setting
+/// (#38924): 16 points at 100 % and 32 at 200 %, where strength 1 is 80.
+#[test]
+fn the_shortest_loft_arrow_grows_with_the_drag_arrow_size() {
+    let steps: serde_json::Value = serde_json::from_str(include_str!("../tests/scenarios/loft_end_arrows_set_leave.json")).unwrap();
+    let mut h = Harness::new();
+    let strength = || crate::scenario::handle_at("loft.strength.0").expect("the strength arrow");
+    let mut full = None;
+    for step in steps.as_array().unwrap().iter().filter(|s| s.get("note").is_none()) {
+        if step.get("drag").is_some() {
+            full = Some(strength());
+        }
+        h.step(step).unwrap();
+        if full.is_some() {
+            break;
+        }
+    }
+    h.frames(5);
+    let (full, usual) = (full.expect("the strength arrow is dragged to its least strength"), strength());
+    h.app.preferences.drag_arrow_scale = 2.0;
+    h.frames(3);
+    let grown = (strength() - usual).length();
+    let left = (full - usual).length();
+    assert!(left > 5.0 && (grown - left * 16.0 / 64.0).abs() < 1.0, "grew by {grown} of {left} to strength 1");
+}

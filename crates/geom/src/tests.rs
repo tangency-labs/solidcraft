@@ -851,6 +851,23 @@ fn surface_patch_matches_reference_across_seams_sharp_multiface_and_disconnected
     }
 }
 
+/// #7961: each piece of a thread's crest is told from a piece of a circle's rim by its own
+/// points. Selecting the crest asks it of every piece, and each answer walked the whole chain,
+/// which reads the whole mesh first.
+#[test]
+fn a_helix_piece_is_told_from_a_rim_without_its_chain() {
+    let m = helix(300);
+    let before = crate::mesh::CHAIN_CANDIDATES.with(std::cell::Cell::get);
+    for e in 0..300 {
+        assert_eq!(m.circular_rim(e), vec![e], "piece {e}");
+    }
+    let looked = crate::mesh::CHAIN_CANDIDATES.with(std::cell::Cell::get) - before;
+    assert_eq!(looked, 0, "no chain was walked");
+    for e in [0, 150, 299] {
+        assert_eq!(m.circular_rim(e), reference_circular_rim(&m, e), "parity of piece {e}");
+    }
+}
+
 #[test]
 fn circular_rim_matches_reference_for_many_arcs_open_mismatched_and_large_coords() {
     let build_circle = |center: Vec3, radius: f64, arcs: usize, steps: usize, wall_seams: bool| -> Mesh {

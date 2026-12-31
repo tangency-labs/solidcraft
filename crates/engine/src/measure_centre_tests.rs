@@ -691,6 +691,31 @@ fn a_point_measures_to_the_exact_faces_of_a_whole_body() {
     assert!(close(&r["distance_mm"], 20.0, 0.05) && r["closest_exact"] == false, "{r}");
 }
 
+/// An edge or a face and a whole body measure to the body's exact faces too, and so do those of a
+/// section's cut (#6620). The block's edge and face nearest the ball come nearest it at the corner
+/// (20, 10, 20), 30 from its centre, so 20 from it; cut at X = 20.5, at (20.5, 10, 20).
+#[test]
+fn an_edge_or_a_face_measures_to_the_exact_faces_of_a_whole_body() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"radius": 10, "center": [0, 0, 0], "operation": "new", "body_name": "Ball"}));
+    run(&mut s, "solid.box", json!({"corner": [20, 10, 20], "length": 1, "width": 1, "height": 1, "operation": "new", "body_name": "Block"}));
+    run(&mut s, "inspect.section", json!({"plane": "YZ", "at": 20.5}));
+    let cut = |kind: &str, point: [f64; 3]| json!({"type": kind, "body": "Block", "plane": 1, "point": point});
+    let ball = json!({"type": "body", "name": "Ball"});
+    let of_cut = Vec3::new(20.5, 10.0, 20.0).len() - 10.0;
+    for (item, want) in [
+        (json!({"type": "edge", "body": "Block", "point": [20, 10.5, 20]}), 20.0),
+        (json!({"type": "face", "body": "Block", "point": [20, 10.5, 20.5]}), 20.0),
+        (cut("cut_edge", [20.5, 10.5, 20.0]), of_cut),
+        (cut("cut_face", [20.5, 10.5, 20.5]), of_cut),
+    ] {
+        for items in [vec![item.clone(), ball.clone()], vec![ball.clone(), item.clone()]] {
+            let r = measure(&mut s, items);
+            assert!(close(&r["distance_mm"], want, 1e-9) && r.get("closest_exact").is_none(), "{r}");
+        }
+    }
+}
+
 /// A mesh body's triangles are its geometry, so a point measures to them: the corner (20, 10, 20)
 /// comes nearest a 10 mm cube inserted from an STL at its corner (10, 10, 10), √(10² + 10²) away
 /// (#34560).
@@ -1254,6 +1279,61 @@ fn a_sketch_ellipse_search_that_cannot_close_says_it_is_approximate() {
     assert!(r["closest_note"].as_str().is_some_and(|n| n.starts_with("approximate") && n.contains("mm less")), "{r}");
 }
 
+/// Two bodies' curved edges (#42337): a conic with its apex near one end and an ellipse. 0.75.0 gave
+/// 50.934968 for the first pair, where the two points named are 50.677175 apart, and too much for
+/// the second too (43.123361 by bisecting both curves down to 1e-8), with nothing said.
+#[test]
+fn a_lopsided_conic_edge_and_an_ellipse_edge_are_measured_where_they_come_nearest() {
+    let major: [f64; 2] = [13.905362695537775 - 1.165, -47.22250726189816 + 49.141];
+    for (up, turn, want) in [(0.0, 0.0, 50.67717524), (7.683348508946888, -0.003912572903252143, 43.12336129)] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.conic", json!({"start": [16.322, 12.948], "end": [-18.414, 4.644], "apex": [13.78, 10.685], "rho": 0.79}));
+        run(&mut s, "sketch.line", json!({"points": [[-18.414, 4.644], [16.322, 12.948]], "infer": false}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": 1, "distance": 5, "operation": "new", "body_name": "A"}));
+        let (c, center) = ((turn.det_cos(), turn.det_sin()), [1.165, -49.141 + up]);
+        let u = [major[0] * c.0 - major[1] * c.1, major[0] * c.1 + major[1] * c.0];
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.ellipse", json!({"center": center, "major": [center[0] + u[0], center[1] + u[1]], "minor_radius": 5.784}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": 3, "distance": 5, "operation": "new", "body_name": "B"}));
+        let far = [center[0] - u[0], center[1] - u[1], 0.0];
+        let (conic, ellipse) =
+            (json!({"type": "edge", "body": "A", "point": [-3.620958015267178, 7.43175, 0]}), json!({"type": "edge", "body": "B", "point": far}));
+        // The walls stand on these edges side by side, so they are as far apart.
+        let conic_wall = json!({"type": "face", "body": "A", "point": [-3.620958015267178, 7.43175, 2.5]});
+        let ellipse_wall = json!({"type": "face", "body": "B", "point": [far[0], far[1], 2.5]});
+        for pair in
+            [vec![conic.clone(), ellipse.clone()], vec![ellipse, conic.clone()], vec![conic, ellipse_wall.clone()], vec![conic_wall, ellipse_wall]]
+        {
+            let r = measure(&mut s, pair);
+            assert!(close(&r["distance_mm"], want, 1e-6), "{r}: want {want}");
+            assert!(r.get("closest_exact").is_none(), "{r}");
+        }
+    }
+}
+
+/// The two rims of a wall shelled inside a spline side run at one distance: the search can't prove
+/// the last bit of it, keeps the distance it found on the exact edges and says how much less it
+/// could be (#42337).
+#[test]
+fn the_rims_of_a_shelled_spline_wall_say_how_far_their_distance_is_proved() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [20, 8], [40, -4], [60, 9], [80, 0]]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, -40], [80, -40], [80, 0]], "infer": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10, "body_name": "A"}));
+    run(&mut s, "solid.shell", json!({"faces": [[40, -20, 10]], "thickness": 2}));
+    // The spline passes (40, 2.25) at its middle, and the inner rim runs 2 below it.
+    let rim = |y: f64| json!({"type": "edge", "body": "A", "point": [40, y, 10]});
+    let r = measure(&mut s, vec![rim(2.25), rim(0.25)]);
+    assert!(close(&r["distance_mm"], 2.0, 1e-4), "{r}");
+    assert_eq!(r["closest_exact"], false, "{r}");
+    assert!(r["closest_note"].as_str().is_some_and(|n| n.starts_with("approximate") && n.contains("mm less")), "{r}");
+}
+
 /// An arc 0.5e-3 rad short of a full turn is measured as an arc, not as the whole circle. The
 /// ellipse (semi-axes 10 and 4, centred at (5, 0)) comes nearest a whole circle of radius 20
 /// about the origin at (20, 0), 5 away; the arc's missing piece is centred there, so the arc
@@ -1427,18 +1507,259 @@ fn a_sketch_spline_in_a_moved_component_keeps_its_length() {
     assert!(length.as_ref().is_ok_and(|l| (l - want).abs() < 1e-6), "{length:?}, want {want}");
 }
 
-/// #30971: Measure gives no distance between a sketch spline and another item, and the refusal
-/// names the spline, whichever is picked first.
+/// `a` and `b` measured both ways round: the distance is `want` each way, the ends swap, and
+/// neither is marked approximate. Returns the point on `a`.
+fn exact_both_ways(s: &mut Session, a: &Value, b: &Value, want: f64) -> Vec3 {
+    let there = measure(s, vec![a.clone(), b.clone()]);
+    let back = measure(s, vec![b.clone(), a.clone()]);
+    let at = |v: &Value| Vec3::new(v[0].as_f64().unwrap(), v[1].as_f64().unwrap(), v[2].as_f64().unwrap());
+    for r in [&there, &back] {
+        assert!(close(&r["distance_mm"], want, 1e-6), "want {want}: {r}");
+        assert!(r.get("closest_exact").is_none(), "{r}");
+        assert!((at(&r["from"]).dist(at(&r["to"])) - want).abs() < 1e-6, "the ends are that far apart: {r}");
+    }
+    assert!(at(&there["from"]).dist(at(&back["to"])) < 1e-4, "{there} and {back}");
+    at(&there["from"])
+}
+
+/// A sketch spline or conic measures its exact distance to every other kind of item. Each curve is
+/// the parabola y = 2x − x²/10 from (0, 0) over its top (10, 10) to (20, 0), as a degree 2 spline,
+/// a cubic one (the same curve raised in degree) and a conic; every item lies straight above the
+/// top, where the parabola curves away from it, so the gap is read off the numbers.
 #[test]
-fn a_sketch_spline_with_another_item_is_refused_by_name() {
+fn a_sketch_spline_or_conic_measures_its_exact_distance_to_other_items() {
+    let third = 40.0 / 3.0;
+    for (command, params) in [
+        ("sketch.spline.control_point", json!({"points": [[0, 0], [10, 20], [20, 0]], "degree": 2})),
+        ("sketch.spline.control_point", json!({"points": [[0, 0], [20.0 / 3.0, third], [third, third], [20, 0]], "degree": 3})),
+        ("sketch.conic", json!({"start": [0, 0], "end": [20, 0], "apex": [10, 20], "rho": 0.5})),
+    ] {
+        let mut s = Session::default();
+        let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].clone();
+        let curve = drawn_curve(&mut s, &sketch, command, params);
+        let line = drawn_curve(&mut s, &sketch, "sketch.line", json!({"points": [[-5, 13], [25, 13]]}));
+        let circle = drawn_curve(&mut s, &sketch, "sketch.circle.center", json!({"center": [10, 30], "radius": 5}));
+        let ellipse = drawn_curve(&mut s, &sketch, "sketch.ellipse", json!({"center": [10, 50], "major": [18, 50], "minor_radius": 4}));
+        let above = drawn_curve(&mut s, &sketch, "sketch.spline.control_point", json!({"points": [[0, 80], [10, 60], [20, 80]], "degree": 2}));
+        run(&mut s, "sketch.point", json!({"point": [10, 17], "id": "over", "connect": false}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.box", json!({"length": 40, "width": 10, "height": 10, "corner": [-10, 100, -5], "body_name": "Block"}));
+        let near_side = |p: Vec3| (p.y - 100.0).abs() < 1e-9;
+        let items = [
+            (line, 3.0),
+            (circle, 15.0),
+            (ellipse, 36.0),
+            (above, 60.0),
+            (json!({"type": "external_sketch_point", "sketch": sketch, "id": "over"}), 7.0),
+            (flat(&s, near_side), 90.0),
+            (edge(&s, |p| near_side(p) && (p.z - 5.0).abs() < 1e-9), 90f64.det_hypot(5.0)),
+            (json!({"type": "body", "name": "Block"}), 90.0),
+        ];
+        for (item, want) in items {
+            let top = exact_both_ways(&mut s, &curve, &item, want);
+            assert!(top.dist(Vec3::new(10.0, 10.0, 0.0)) < 1e-3, "{command} against {item}: nearest at its top, not {top:?}");
+        }
+        // The X axis runs through both of the curve's ends.
+        exact_both_ways(&mut s, &curve, &json!({"type": "axis", "name": "X"}), 0.0);
+    }
+}
+
+/// A spline's distance is the least over all its pieces, not one piece's: against points and small
+/// circles all round a wavy open spline and a closed one, it is never more than that of the
+/// nearest of 401 points on each piece, and at most a micrometre less.
+#[test]
+fn a_sketch_spline_of_many_pieces_measures_its_nearest_piece() {
+    let ring = json!([[30, 0], [15, 20], [-15, 20], [-30, 0], [-15, -20], [15, -20]]);
+    let wave = json!([[-40, 0], [-30, 18], [-20, -18], [-10, 18], [0, -18], [10, 18], [20, -18], [30, 18], [40, 0]]);
+    for (command, params) in [
+        ("sketch.spline.fit_point", json!({"points": wave.clone()})),
+        ("sketch.spline.control_point", json!({"points": wave})),
+        ("sketch.spline.fit_point", json!({"points": ring.clone(), "periodic": true})),
+        ("sketch.spline.control_point", json!({"points": ring, "periodic": true})),
+    ] {
+        let mut s = Session::default();
+        let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].clone();
+        let spline = drawn_curve(&mut s, &sketch, command, params.clone());
+        let probes = [[0.0, 0.0], [3.0, 4.0], [-22.0, 7.0], [35.0, 30.0], [-50.0, -9.0], [8.0, -27.0]];
+        let mut drawn_circles = Vec::new();
+        for (i, at) in probes.iter().enumerate() {
+            run(&mut s, "sketch.point", json!({"point": at, "id": format!("probe{i}"), "connect": false}));
+            drawn_circles.push(drawn_curve(&mut s, &sketch, "sketch.circle.center", json!({"center": at, "radius": 0.25})));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        let drawn: Vec<cad_values::Vec2> = {
+            let st = s.world_state().unwrap();
+            let sk = &st.sketch(sketch.as_u64().unwrap()).unwrap().sketch;
+            let index = sk.curve_index(spline["id"].as_str().unwrap()).unwrap();
+            let pieces = sk.exact_segs(index).unwrap();
+            pieces.iter().flat_map(|piece| (0..=400).map(|k| piece.point_at(f64::from(k) / 400.0))).collect()
+        };
+        for (i, at) in probes.iter().enumerate() {
+            let sampled = drawn.iter().map(|p| (p.x - at[0]).det_hypot(p.y - at[1])).fold(f64::INFINITY, f64::min);
+            let point = json!({"type": "external_sketch_point", "sketch": sketch, "id": format!("probe{i}")});
+            // A circle about the same point is nearer by its radius, by the curve-to-curve solve.
+            let circle = drawn_circles[i].clone();
+            for (other, nearer) in [(point, 0.0), (circle, 0.25)] {
+                let r = measure(&mut s, vec![spline.clone(), other]);
+                let (d, want) = (r["distance_mm"].as_f64().unwrap(), sampled - nearer);
+                assert!(d <= want + 1e-9 && d > want - 1e-3, "{command} {params} from {at:?}: {d}, sampled {want}");
+                assert!(r.get("closest_exact").is_none(), "{r}");
+            }
+        }
+    }
+}
+
+/// What a spline is measured against without an exact solve is said to be approximate: a datum
+/// plane and a square sketch region. A region is measured to its outline, so a round one is exact.
+#[test]
+fn a_sketch_spline_against_a_plane_or_a_square_region_says_it_is_approximate() {
+    let mut s = Session::default();
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].clone();
+    let spline = drawn_curve(&mut s, &sketch, "sketch.spline.control_point", json!({"points": [[0, 5], [10, 25], [20, 5]], "degree": 2}));
+    run(&mut s, "sketch.circle.center", json!({"center": [10, 40], "radius": 5}));
+    run(&mut s, "sketch.finish", json!({}));
+    let square = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].clone();
+    drawn_curve(&mut s, &square, "sketch.line", json!({"points": [[0, 40], [20, 40], [20, 60], [0, 60]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    exact_both_ways(&mut s, &spline, &json!({"type": "profile", "sketch": sketch, "index": 0}), 20.0);
+    for (other, want) in [(json!({"type": "plane", "name": "XZ"}), 5.0), (json!({"type": "profile", "sketch": square, "index": 0}), 25.0)] {
+        let r = measure(&mut s, vec![spline.clone(), other]);
+        assert!(close(&r["distance_mm"], want, 0.1), "{r}: want about {want}");
+        assert_eq!(r["closest_exact"], false, "{r}");
+        assert!(r["closest_note"].as_str().is_some_and(|n| n.starts_with("approximate")), "{r}");
+    }
+}
+
+/// `a` and `b` measured both ways round: both say the distance is approximate, or neither does.
+fn approximate_both_ways(s: &mut Session, a: &Value, b: &Value, approximate: bool) {
+    for items in [vec![a.clone(), b.clone()], vec![b.clone(), a.clone()]] {
+        let r = measure(s, items);
+        assert!(r["distance_mm"].is_number(), "{r}");
+        assert_eq!(r.get("closest_exact"), approximate.then_some(&json!(false)), "{a} and {b}: {r}");
+        assert_eq!(r["closest_note"].as_str().is_some_and(|n| n.starts_with("approximate")), approximate, "{r}");
+    }
+}
+
+/// Three pairs of a sketch conic and another curve that measured 10.08, 11.68 and 0.95 mm too large
+/// before the kernel proved its answer (#42337). The distances wanted are from a dense search over
+/// both curves, refined.
+#[test]
+fn a_sketch_conic_and_another_curve_are_measured_where_they_come_nearest() {
+    let conic =
+        |start: [f64; 2], end: [f64; 2], apex: [f64; 2], rho: f64| ("sketch.conic", json!({"start": start, "end": end, "apex": apex, "rho": rho}));
+    for (first, second, want) in [
+        (
+            conic([3.546, -169.232], [165.2614, -154.4482], [-149.3354, -52.5422], 0.786),
+            ("sketch.circle.center", json!({"center": [97.0829, -15.2472], "radius": 76.45})),
+            35.15110151,
+        ),
+        (
+            conic([105.9232, -50.9211], [-116.6672, 119.0345], [181.8739, -146.4918], 0.783),
+            conic([-30.6266, -166.5181], [-143.4502, -126.528], [-87.0228, 21.9385], 0.348),
+            131.36536522,
+        ),
+        (
+            conic([-17.156, 14.2325], [6.9536, -1.6344], [10.3833, -1.9574], 0.873),
+            (
+                "sketch.arc.three_point",
+                json!({
+                    "start": [-48.800159097598936, -35.932556905277735],
+                    "through": [-30.628350369207233, -44.81698839668847],
+                    "end": [-36.53024769839216, -25.46975698486669]
+                }),
+            ),
+            43.09665637,
+        ),
+    ] {
+        let mut s = Session::default();
+        let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].clone();
+        let a = drawn_curve(&mut s, &sketch, first.0, first.1);
+        let b = drawn_curve(&mut s, &sketch, second.0, second.1);
+        run(&mut s, "sketch.finish", json!({}));
+        approximate_both_ways(&mut s, &a, &b, false);
+        let r = measure(&mut s, vec![a, b]);
+        assert!(close(&r["distance_mm"], want, 1e-6), "{r}: want {want}");
+    }
+}
+
+/// A sketch spline that runs beside a shelled wall's rim at one distance: the kernel can't prove the
+/// last bit of it, and the reply says so as it does for two edges.
+#[test]
+fn a_sketch_spline_beside_an_edge_says_how_far_its_distance_is_proved() {
+    let mut s = Session::default();
+    let points = json!([[0, 0], [20, 8], [40, -4], [60, 9], [80, 0]]);
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.spline.control_point", json!({"points": points}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, -40], [80, -40], [80, 0]], "infer": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10, "body_name": "A"}));
+    run(&mut s, "solid.shell", json!({"faces": [[40, -20, 10]], "thickness": 2}));
+    // The same spline again, on the plane of the open rim.
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 10}))["sketch"].clone();
+    let spline = drawn_curve(&mut s, &sketch, "sketch.spline.control_point", json!({"points": points}));
+    run(&mut s, "sketch.finish", json!({}));
+    let inner = json!({"type": "edge", "body": "A", "point": [40, 0.25, 10]});
+    approximate_both_ways(&mut s, &spline, &inner, true);
+    let r = measure(&mut s, vec![spline, inner]);
+    assert!(close(&r["distance_mm"], 2.0, 1e-4), "{r}");
+    assert!(r["closest_note"].as_str().is_some_and(|n| n.contains("mm less")), "{r}");
+}
+
+/// Only a conic and a curved face or body are approximate, as the kernel doesn't prove those: a conic
+/// is exact against another curve, a point, a line, an axis and a box, and a spline against
+/// everything but a body with a conic edge. A cylinder's flat end is curved too, by its rim.
+#[test]
+fn a_sketch_conic_is_approximate_only_against_curved_faces_and_bodies() {
+    let mut s = Session::default();
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].clone();
+    let conic = drawn_curve(&mut s, &sketch, "sketch.conic", json!({"start": [0, 0], "end": [20, 0], "apex": [10, 20], "rho": 0.7}));
+    let spline = drawn_curve(&mut s, &sketch, "sketch.spline.control_point", json!({"points": [[0, -10], [10, -30], [20, -10]], "degree": 2}));
+    let line = drawn_curve(&mut s, &sketch, "sketch.line", json!({"points": [[-5, 23], [25, 23]]}));
+    let ellipse = drawn_curve(&mut s, &sketch, "sketch.ellipse", json!({"center": [10, 50], "major": [18, 50], "minor_radius": 4}));
+    run(&mut s, "sketch.point", json!({"point": [10, 27], "id": "over", "connect": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 10, "height": 10, "corner": [-10, 100, -5], "body_name": "Block"}));
+    run(&mut s, "solid.cylinder", json!({"base": [10, 150, -5], "radius": 8, "height": 10, "operation": "new", "body_name": "Rod"}));
+    let closed = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].clone();
+    drawn_curve(&mut s, &closed, "sketch.conic", json!({"start": [60, 0], "end": [80, 0], "apex": [70, 20], "rho": 0.7}));
+    drawn_curve(&mut s, &closed, "sketch.line", json!({"points": [[80, 0], [60, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": closed, "distance": 5, "operation": "new", "body_name": "Hill"}));
+
+    let point = json!({"type": "external_sketch_point", "sketch": sketch, "id": "over"});
+    let body = |name: &str| json!({"type": "body", "name": name});
+    let near_side = |p: Vec3| (p.y - 100.0).abs() < 1e-9;
+    let (side, rim) = (flat(&s, near_side), edge(&s, |p| near_side(p) && (p.z - 5.0).abs() < 1e-9));
+    let end = json!({"type": "face", "body": "Rod", "point": [10, 150, 5]});
+    let axis = json!({"type": "axis", "name": "X"});
+    for (other, with_conic, with_spline) in [
+        (&point, false, false),
+        (&line, false, false),
+        (&axis, false, false),
+        (&side, false, false),
+        (&rim, false, false),
+        (&body("Block"), false, false),
+        (&ellipse, false, false),
+        (&end, true, false),
+        (&body("Rod"), true, false),
+        (&body("Hill"), true, true),
+    ] {
+        approximate_both_ways(&mut s, &conic, other, with_conic);
+        approximate_both_ways(&mut s, &spline, other, with_spline);
+    }
+    approximate_both_ways(&mut s, &conic, &spline, false);
+}
+
+/// Three or more items measure as round ones only, a spline among them or not.
+#[test]
+fn a_sketch_spline_among_three_items_is_refused() {
     let mut s = Session::default();
     let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].clone();
     let spline = drawn_curve(&mut s, &sketch, "sketch.spline.fit_point", json!({"points": [[0, 0], [10, 5], [20, 0]]}));
     let circle = drawn_curve(&mut s, &sketch, "sketch.circle.center", json!({"center": [60, 0], "radius": 5}));
-    for items in [json!([spline, circle]), json!([circle, spline]), json!([spline, circle, circle])] {
-        let err = s.execute("inspect.measure", &json!({ "items": items })).unwrap_err().to_string();
-        assert!(err.contains("a sketch spline can only be measured on its own"), "{err}");
-    }
+    let other = drawn_curve(&mut s, &sketch, "sketch.circle.center", json!({"center": [80, 0], "radius": 5}));
+    let err = s.execute("inspect.measure", &json!({"items": [spline, circle, other]})).unwrap_err().to_string();
+    assert!(err.contains(crate::schema::inspect::MEASURE_ITEM_COUNT), "{err}");
 }
 
 /// Two sketches with a point `corner5` each, a `corner1` in the first only and a `corner9` in the

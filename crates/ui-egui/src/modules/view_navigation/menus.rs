@@ -82,8 +82,8 @@ pub(super) fn slot_menu(app: &SolveApp, state: &ViewState, slot: &Slot, id: &Nod
             // The bar shows the selection filter module's rows; these name the current mode.
             rows.value_tip(app, slot.label)?;
         }
-        // What a drag on a part moves: the whole assembly, its subassembly, its own joint, or
-        // nothing (the drag selects).
+        // What a drag on a part moves: the whole assembly, its subassembly, its own joint,
+        // what sits in the active component, or nothing (the drag selects).
         crate::navigation_slots::DRAG_SCOPE => {
             use solidcraft_engine::schema::drag_scope::DragScope;
             rows.heading("heading", "navbar.drag_scope.heading")?;

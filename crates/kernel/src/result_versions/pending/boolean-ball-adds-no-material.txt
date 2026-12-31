@@ -1,0 +1,1 @@
+boolean: a cut or an intersection that holds more than it can, or that keeps the first body whole where the other leaves nothing of it, is refused (#31836)

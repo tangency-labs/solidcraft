@@ -1,0 +1,1 @@
+offset: a moved face puts a round post's foot fillet back on a narrow ledge's rounded rim where the post's top edge was taken for the limit, as in 0.75.0 (#43150)

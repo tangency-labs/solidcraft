@@ -1,0 +1,1 @@
+offset: Thicken with Symmetric builds two walls that meet at a gentle corner face by face again where the two joined halves fail the body check, as 0.75.0 did (#43257)

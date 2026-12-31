@@ -1,0 +1,1 @@
+split: a trim by a bounded face with one point to keep keeps the piece the point is on (#42620)

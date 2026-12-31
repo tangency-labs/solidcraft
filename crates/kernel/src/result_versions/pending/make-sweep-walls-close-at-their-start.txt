@@ -1,0 +1,1 @@
+make: a profile swept along a curve closes on itself at the corner its loop starts from (#41732)

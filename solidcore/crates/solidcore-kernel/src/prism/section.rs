@@ -5,17 +5,16 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
-use super::profile::{axes, height, on_seg, to_world, Loop2, Region2, Seg2};
+use super::profile::{axes, on_seg, to_world, Loop2, Region2, Seg2};
 use super::read::{planar_pieces, Run};
-use super::sheet::{canonical, planar_face_regions, READ_WORK};
+use super::sheet::{boundary_in_plane, canonical, planar_face_regions, READ_WORK};
 use crate::error::intersect::IntersectFailure;
 use crate::error::{Failure, Reason, Result, Site, SolidError, OPEN_SECTION};
 use crate::eval::Frame;
 use crate::intersect::api_intersectors::intersect_brep_with_plane;
 use crate::kernel::Kernel;
 use crate::math::{det, Point2};
-use crate::query::api_queries::face_get_boundary_loops;
-use crate::topology::{edge, Brep};
+use crate::topology::Brep;
 
 const OP: &str = "prism::section::plane_section_regions";
 
@@ -42,7 +41,7 @@ fn open_section(frame: &Frame, at: Point2) -> SolidError {
 /// `tol`) into closed loops, and a loop inside an odd number of others is a hole of the smallest
 /// loop holding it.
 ///
-/// A planar face of `b` lying in the plane (every vertex within `tol` of it) is its own section
+/// A planar face of `b` lying in the plane ([`boundary_in_plane`]) is its own section
 /// there and is taken whole: the section curves along its edges are left out (they are only some
 /// of its edges, an open run). A section curve given twice (the plane through a blend's tangent
 /// seam gives the seam from both faces) is taken once.
@@ -93,20 +92,7 @@ pub fn plane_section_regions(
     // itself. The section gives only some of such a face's edges, an open run; the runs along
     // those faces' edges are left out and the faces taken whole.
     let in_plane = planar_face_regions(k, b, frame, tol, |face, normal| {
-        if normal.is_none() {
-            return Ok(false);
-        }
-        let loops = face_get_boundary_loops(b, face)?;
-        for &e in &loops.edges {
-            let ends = [edge::start_vertex(b, e)?, edge::end_vertex(b, e)?];
-            for v in ends.into_iter().flatten() {
-                let level = height(frame, b.vertex(v)?.point);
-                if level.is_nan() || level.abs() > tol {
-                    return Ok(false);
-                }
-            }
-        }
-        Ok(true)
+        Ok(normal.is_some() && boundary_in_plane(k, b, face, frame, tol)?)
     })?
     .regions;
     let on_face_edge = |seg: &Seg2| {

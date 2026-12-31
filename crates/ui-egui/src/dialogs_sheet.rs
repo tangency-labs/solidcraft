@@ -394,7 +394,7 @@ pub(crate) fn flange_corner_sources(before: &ModelState, after: &ModelState, edi
 crate::dialog_descriptor::dialog_descriptors! {
     #[derive(Clone, Debug)]
     pub enum Sm {
-        Perforate("sheet.perforate", "ui.perforate_title", [("Body (last if none)", BODIES | FACES, false)],
+        Perforate("sheet.perforate", "ui.perforate_title", [("Body", BODIES | FACES, false)],
             FeatureKind::SheetPerforate { diameter, pitch, margin, pattern, cut, .. }) {
             diameter: String = "3 mm".into() => diameter.to_string(),
             pitch: String = "6 mm".into() => pitch.to_string(),
@@ -539,6 +539,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 rule: usize,
                 /// The name of a new rule made from the body (empty: the rule chosen).
                 new_rule: String,
+                /// Each bend modelled with its radius keeps it, in place of the rule's.
+                keep_radii: bool,
                 /// The body last measured with the Surface Face and Skip Faces picks it was read
                 /// with, and what was read of it or why it is no sheet.
                 measured: Option<((String, Option<Vec3>, Vec<Vec3>), Result<String, String>)>,
@@ -699,10 +701,10 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     let (sm, inputs) = match id {
         "sheet.flange" => (new_flange(app, 0), vec![SelInput::new("Profile / Edges", PROFILES | EDGES | CURVES, true)]),
         "sheet.corner_join" => (Sm::CornerJoin { kind: 0, overlap: String::new(), gap: String::new(), saved: None, flipped: false }, corner_inputs()),
-        "sheet.unfold" => (Sm::Unfold { refold: false }, vec![SelInput::new("Body (last if none)", BODIES, false)]),
-        "sheet.refold" => (Sm::Unfold { refold: true }, vec![SelInput::new("Body (last if none)", BODIES, false)]),
+        "sheet.unfold" => (Sm::Unfold { refold: false }, vec![SelInput::new("Body", BODIES, false)]),
+        "sheet.refold" => (Sm::Unfold { refold: true }, vec![SelInput::new("Body", BODIES, false)]),
         "sheet.convert" => (Sm::Convert { rule: 0, side: 0, thin: None, keep_body: false }, convert_inputs()),
-        "sheet.recognize" => (Sm::Recognize { rule: 0, new_rule: String::new(), measured: None }, recognize_inputs()),
+        "sheet.recognize" => (Sm::Recognize { rule: 0, new_rule: String::new(), keep_radii: false, measured: None }, recognize_inputs()),
         "sheet.manage_rules" => {
             let active = app.session.doc.sheet.active.clone();
             let rules = rule_list(app);
@@ -821,7 +823,7 @@ fn own_thickness(app: &SolveApp, name: &str) -> Option<f64> {
 fn measure_text(app: &SolveApp, name: &str, face: Option<Vec3>, skip: &[Vec3]) -> Result<String, String> {
     let state = crate::open_meshing::session_world(&app.session);
     let mb = state.body(name).ok_or_else(|| format!("no body `{name}`"))?;
-    let m = solidcraft_engine::doc::measure_sheet_body(mb, face, skip, &solidcraft_engine::doc::IDENTITY).map_err(|e| e.to_string())?;
+    let m = solidcraft_engine::doc::measure_sheet_to_recognize(mb, face, skip, &solidcraft_engine::doc::IDENTITY).map_err(|e| e.to_string())?;
     let radii: Vec<String> = m.radii.iter().map(|r| format!("R {r:.3}")).collect();
     let bends = if radii.is_empty() { "-".to_string() } else { radii.join(", ") };
     Ok(tr!("sheet.recognize_measured", thickness = &format!("{:.3}", m.thickness), bends = &bends))
@@ -1666,7 +1668,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Sm, inputs: &m
                 render(host, [Field::hint("sm_convert_thin_hint", &hint)]);
             }
         }
-        Sm::Recognize { rule, new_rule, measured } => {
+        Sm::Recognize { rule, new_rule, keep_radii, measured } => {
             // Read again when the body, the Surface Face or the Skip Faces change.
             let key = picked_body(inputs).map(|name| (name, items(inputs, 1).face_points().first().copied(), items(inputs, 2).face_points()));
             if let Some(key) = key
@@ -1684,6 +1686,11 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Sm, inputs: &m
                 }
                 None => {}
             }
+            // Under the modeled radii it keeps, so it stays in view in a low window.
+            render(
+                host,
+                [Field::toggle("sm_rec_keep_radii", "sheet.recognize.keep_radii", keep_radii).with_help(tr!("sheet.recognize.keep_radii_hint"))],
+            );
             rule_combo(app, host, "sm_rec_rule", rule);
             enter |= render(host, [Field::expr("sm_rec_new_rule", "New Rule", new_rule, solidcraft_ui_text::tr_label("none: the rule above"))]);
         }
@@ -1958,6 +1965,12 @@ pub fn start_export(app: &mut SolveApp, id: &str) -> bool {
     true
 }
 
+/// The status line once a flat pattern's DXF or bend table is written.
+pub(crate) fn report_flat(app: &mut SolveApp, path: &str, _result: &Value) {
+    let shown = crate::display_user_path(path);
+    app.set_localized_status(format!("Exported {shown}"), false);
+}
+
 /// `dxf`: the DXF's choices (with `hardware_notes`, a note beside each press-in hardware hole);
 /// none: the bend table.
 pub(crate) fn export_flat(app: &mut SolveApp, body: &str, dxf: Option<DxfExportOptions>) -> String {
@@ -1989,9 +2002,14 @@ fn export_flat_with_profile(app: &mut SolveApp, body: &str, dxf: Option<DxfExpor
                 params["profile"] = json!(profile);
             }
             match app.run(command, params) {
-                Ok(_) => {
+                // Waiting for the rebuild: the status line says so, and it is said when written.
+                Ok(r) if crate::file_load::waits_for_rebuild(&r) => {
+                    let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
+                    tr!(language, "file_load.export_waiting", path = &crate::display_user_path(&path))
+                }
+                Ok(r) => {
                     let shown = crate::display_user_path(&path);
-                    app.set_localized_status(format!("Exported {shown}"), false);
+                    report_flat(app, &path, &r);
                     format!("Saved {shown}")
                 }
                 Err(e) => e,
@@ -2136,8 +2154,8 @@ fn flange_edges_segmented(inputs: &[SelInput], own: &[(Vec3, String, String)], s
             let mut segs = Vec::with_capacity(list.len());
             for (m, row) in list.iter().enumerate() {
                 let fraction = |k: &str, text: &str| -> Result<f64, String> {
-                    let x =
-                        text.trim().parse::<f64>().map_err(|_| format!("edge {} segment {}: {k} must be a fraction of the edge", n + 1, m + 1))?;
+                    let x = crate::ui_kit::parse_number(text)
+                        .ok_or_else(|| format!("edge {} segment {}: {k} must be a fraction of the edge", n + 1, m + 1))?;
                     if !(0.0..=1.0).contains(&x) {
                         return Err(format!("edge {} segment {}: {k} must be a fraction from 0 to 1", n + 1, m + 1));
                     }
@@ -2224,7 +2242,7 @@ fn add_segment(list: &mut Vec<SegmentRow>) {
         return;
     }
     let i = list.len() - 1;
-    let (Some(from), Some(to)) = (list[i - 1].from.trim().parse::<f64>().ok(), list[i - 1].to.trim().parse::<f64>().ok()) else {
+    let (Some(from), Some(to)) = (crate::ui_kit::parse_number(&list[i - 1].from), crate::ui_kit::parse_number(&list[i - 1].to)) else {
         return;
     };
     let mid = from + (to - from) / 2.0;
@@ -2253,7 +2271,7 @@ fn remove_segment(list: &mut Vec<SegmentRow>, m: usize) {
         list.clear();
         return;
     }
-    let fraction = |text: &str| text.trim().parse::<f64>().ok().filter(|x| x.is_finite() && (0.0..=1.0).contains(x));
+    let fraction = |text: &str| crate::ui_kit::parse_number(text).filter(|x| (0.0..=1.0).contains(x));
     // The relief of the row removed describes the junction at its own end; the row before it takes
     // that end, so it takes the relief too, as it is: `None` clears the stale one it carried.
     // Removing the first stretch leaves no row that ends where it did, so its relief goes.
@@ -2623,8 +2641,12 @@ pub fn commands(app: &SolveApp, k: &Sm, inputs: &[SelInput], extra: &Map<String,
                 _ => return Err("select the bend line (a sketch line) first".into()),
             }
             put(&mut p, &[("radius", radius)]);
-            if let Some(Sel::Face { point, .. }) = items(inputs, 1).first() {
+            if let Some(Sel::Face { point, body, .. }) = items(inputs, 1).first() {
                 p["fixed"] = pt(*point);
+                // The face says which sheet as well, where there are several.
+                if !body.is_empty() && (s.model.state().surface_sheets.len() > 1 || extra.contains_key("body")) {
+                    p["body"] = json!(body);
+                }
             } else {
                 // No face picked: the fold's or jog's own side, where it has one.
                 match *stays {
@@ -2685,7 +2707,7 @@ pub fn commands(app: &SolveApp, k: &Sm, inputs: &[SelInput], extra: &Map<String,
             }
             (if *refold { "sheet.refold" } else { "sheet.unfold" }, p)
         }
-        Sm::Recognize { rule, new_rule, .. } => {
+        Sm::Recognize { rule, new_rule, keep_radii, .. } => {
             let Some(body) = picked_body(inputs) else {
                 return Err("select the body to recognize first".into());
             };
@@ -2708,6 +2730,9 @@ pub fn commands(app: &SolveApp, k: &Sm, inputs: &[SelInput], extra: &Map<String,
                     }
                 }
                 name => p["new_rule"] = json!(name),
+            }
+            if *keep_radii {
+                p["keep_radii"] = json!(true);
             }
             ("sheet.recognize", p)
         }
@@ -2856,6 +2881,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
             end_extension,
             k_factor,
             bend_allowance,
+            open_picks: _,
         } => {
             if let Some(b) = body {
                 extra.insert("body".into(), json!(b));
@@ -3129,7 +3155,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
             let k = Sm::Convert { rule: rule_index(rule), side, thin: None, keep_body: *keep_body };
             return Some((Kind::Sheet(k), ins, extra));
         }
-        FeatureKind::SheetRecognize { body, face, skip, bends, rule } => {
+        FeatureKind::SheetRecognize { body, face, skip, bends, rule, keep_radii } => {
             let mut ins = recognize_inputs();
             if let Some(i) = ins.first_mut() {
                 i.items = vec![Sel::Body { name: body.to_string() }];
@@ -3143,7 +3169,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
             if let Some(i) = ins.get_mut(3) {
                 i.items = bends.iter().filter_map(|p| edge_sel(s, p.0)).collect();
             }
-            let k = Sm::Recognize { rule: rule_index(rule), new_rule: String::new(), measured: None };
+            let k = Sm::Recognize { rule: rule_index(rule), new_rule: String::new(), keep_radii: *keep_radii, measured: None };
             return Some((Kind::Sheet(k), ins, extra));
         }
         FeatureKind::SheetSurfaceConvert { body, rule, bends, skip, engrave, direction, keep_body } => {
@@ -3412,9 +3438,10 @@ pub fn overlay(app: &mut SolveApp, painter: &egui::Painter, rect: Rect, d: &Dial
     for (label, col) in [("Bend up", up_col), ("Bend down", down_col)] {
         y += 20.0;
         painter.line_segment([pos2(rect.left() + 14.0, y + 7.0), pos2(rect.left() + 38.0, y + 7.0)], Stroke::new(2.0, col));
+        // Each label is centred on its sample line, whatever the font's line gap.
         painter.text(
-            pos2(rect.left() + 44.0, y),
-            Align2::LEFT_TOP,
+            pos2(rect.left() + 44.0, y + 7.0),
+            Align2::LEFT_CENTER,
             label,
             FontId::proportional(solidcraft_theme::Tokens::get().font_body),
             t.text_dim,
@@ -3429,8 +3456,8 @@ pub fn overlay(app: &mut SolveApp, painter: &egui::Painter, rect: Rect, d: &Dial
             3.0,
         ));
         painter.text(
-            pos2(rect.left() + 44.0, y),
-            Align2::LEFT_TOP,
+            pos2(rect.left() + 44.0, y + 7.0),
+            Align2::LEFT_CENTER,
             "Roll start and end (middle dashed)",
             FontId::proportional(solidcraft_theme::Tokens::get().font_body),
             t.text_dim,
@@ -3445,8 +3472,8 @@ pub fn overlay(app: &mut SolveApp, painter: &egui::Painter, rect: Rect, d: &Dial
             3.0,
         ));
         painter.text(
-            pos2(rect.left() + 44.0, y),
-            Align2::LEFT_TOP,
+            pos2(rect.left() + 44.0, y + 7.0),
+            Align2::LEFT_CENTER,
             "Pocket boundary (material remains)",
             FontId::proportional(solidcraft_theme::Tokens::get().font_body),
             t.text_dim,

@@ -1,0 +1,1 @@
+offset: a coaxial wall and a circle of the other body with one surface on both its sides (a wall split across, a torus's seam) between 0.00001 and 0.00002 mm apart are two places: the thin ring between the surfaces is kept and a rod standing clear in its hole stays clear, where the result was refused or wrong (#34750)

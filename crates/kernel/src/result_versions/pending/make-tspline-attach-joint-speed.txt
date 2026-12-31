@@ -1,0 +1,1 @@
+make: a T-spline sheet attached to edges that came out folded, creased or beside its outline is built with its joints where the speed along its side is continuous and its rows leaning with its cage; a sound sheet stays as it was (#40362)

@@ -1737,6 +1737,40 @@ fn disk_reads_tightens_cache_dir_permissions_to_owner_only() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A design reached through a symlinked folder: the link typed through the symlink and the one the
+/// reopened design leads back to (the folder's real path) are one file, so a cold open evaluates
+/// nothing again (macOS's temporary folder is itself behind a symlink).
+#[cfg(unix)]
+#[test]
+fn disk_reads_hit_for_a_design_under_a_symlinked_folder() {
+    let _reads_guard = super::READS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = scratch("disk-symlinked-folder");
+    let _disk_guard = super::link_reads_cache::DiskCacheTestGuard::new(dir.join("disk-reads-cache"));
+    std::fs::create_dir_all(dir.join("real")).unwrap();
+    let linked = dir.join("linked");
+    std::os::unix::fs::symlink(dir.join("real"), &linked).unwrap();
+    let part_path = linked.join("part.sc");
+    let master_path = linked.join("master.sc");
+    save_box(&part_path, 10.0);
+
+    let mut asm = Session::default();
+    run(&mut asm, "component.insert_design", json!({"path": &part_path, "name": "Part"}));
+    run(&mut asm, "file.save", json!({"path": &master_path}));
+    super::EVALUATED.with(|n| n.replace(0));
+    assert_eq!(run(&mut asm, "component.update_links", json!({}))["unchanged"], json!(["Part"]));
+    assert_eq!(super::EVALUATED.with(Cell::get), 0, "the session that inserted the link has read it");
+
+    super::reads_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    super::clear_file_digests();
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": &master_path}));
+    super::EVALUATED.with(|n| n.replace(0));
+    assert_eq!(run(&mut opened, "component.update_links", json!({}))["unchanged"], json!(["Part"]));
+    assert_eq!(super::EVALUATED.with(Cell::get), 0, "a cold open finds the read kept on disk");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Corrupted/truncated cache files and unwritable cache folders are ignored cleanly without errors,
 /// and pruning keeps disk `READS` bounded to `READS_SIZE`.
 #[test]

@@ -1,0 +1,1 @@
+blend: a round a hair larger than the chamfer it runs along builds where another chamfer ends it, where it was refused at some sizes

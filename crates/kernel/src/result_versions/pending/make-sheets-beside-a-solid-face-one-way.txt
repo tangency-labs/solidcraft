@@ -1,0 +1,1 @@
+make: stitched sheets beside a solid face one way without changing enclosed spaces (#38412)

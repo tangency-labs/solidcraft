@@ -912,6 +912,24 @@ pub fn table(doc: &Document, st: &ModelState, l: &MotionLink, c: &Cam) -> Result
     Ok(out)
 }
 
+/// Where the follower's guide stands seen from the part cam link `l`'s cam turns against, which is
+/// all of the parts' places that its [`table`] depends on, for telling whether a move changes the
+/// table without working it out. The cam's part is told by the profile and the guide by the joints
+/// between, as `setup` tells them. `None` where that can't be told.
+pub fn seat(doc: &Document, l: &MotionLink, c: &Cam) -> Option<Mat> {
+    let (cam, fol) = (joint(doc, l.a).ok()?, joint(doc, l.b).ok()?);
+    let turned = match &c.profile {
+        CamProfile::Edges { occurrence, .. } => *occurrence,
+        CamProfile::Sketch { sketch, .. } => {
+            let comp = doc.feature(*sketch).map_or(0, |f| f.component);
+            [cam.b.occurrence, cam.a.occurrence].into_iter().find(|o| component_of(doc, *o).is_ok_and(|c| c == comp))?
+        }
+    };
+    let fixed = if turned == cam.b.occurrence { cam.a.occurrence } else { cam.b.occurrence };
+    let guide = if follower_is_b(doc, cam, fol, (fixed, turned)).ok()? { fol.a.occurrence } else { fol.b.occurrence };
+    Some(mat_mul(&mat_inverse(&world(doc, fixed))?, &world(doc, guide)))
+}
+
 /// The side a new cam's follower rides it from, as `Cam::reverse`: a translating follower from the
 /// side of the cam's axis its bodies are on now, an oscillating one turning toward the cam the way
 /// its arm is turned now from pointing away from the cam's axis.

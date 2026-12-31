@@ -13,6 +13,10 @@ macro_rules! tools_preferences {
             auto_operation: bool = true, PAGE_TOOLS => check_id("prefs.auto_operation");
             /// Work on the model directly in the viewport (pull a face to extrude or cut); off by default.
             direct_interaction: bool = false, PAGE_TOOLS;
+            /// How large the arrows that drag a value in the view (Extrude, Fillet, Shell and others) are
+            /// drawn and how near a press takes them, a multiple of their usual size (#38924). 1 (the
+            /// default) is the size they always had.
+            drag_arrow_scale: f32 = 1.0, PAGE_TOOLS, accept(crate::canvas::ARROW_SCALES);
             /// Drive Joints shows the moved parts' old place as a ghost (its Show ghost box, #5905).
             drive_joints_ghost: bool = true, PAGE_TOOLS => check_id_help("prefs.design_tools.ghost", "prefs.design_tools.ghost_tip");
             /// Dragging Extrude's distance arrow stops at flat faces parallel to the profile over it and

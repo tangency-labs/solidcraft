@@ -528,12 +528,69 @@ fn draft_tilts_a_side_about_its_line_on_the_neutral_plane() {
     assert!((leaned.volume(ACC).unwrap() - (8000.0 - wedge)).abs() < 1e-6);
     let out = c.draft(&side, 0.1, [0.0; 3], up, up, -5.0 * deg).unwrap();
     assert!((out.volume(ACC).unwrap() - (8000.0 + wedge)).abs() < 1e-6);
-    // The top isn't parallel to the pull.
-    let across = Error::Refused(solidcore_ops::Error::Unsupported("a drafted plane is not parallel to the pull"));
+    // The top is square to the pull: no side to lean.
+    let across = Error::Refused(solidcore_ops::Error::Unsupported("a drafted plane is square to the pull: a top or floor has no side to lean"));
     assert_eq!(c.draft(&[[10.0, 10.0, 20.0]], 0.1, [0.0; 3], up, up, 5.0 * deg).unwrap_err(), across);
     assert_eq!(c.draft(&side, 0.1, [0.0; 3], up, up, 0.0).unwrap_err(), Error::Argument);
     assert_eq!(c.draft(&[], 0.1, [0.0; 3], up, up, 5.0 * deg).unwrap_err(), Error::Argument);
     assert_untouched(&c, 8000.0, [6, 12, 8]);
+}
+
+/// Draft adds its angle to a side that already leans, as it does to a cone. The +x side of
+/// the 20 cube drafted 5° about z = 0 is x = 20 - z tan 5°. Drafted 3° more about z = 0 it
+/// is x = 20 - z tan 8°, the 8° draft in one step: 8000 - 4000 tan 8°. Drafted 3° more
+/// about z = 5 it turns about its line there, x = 20 - 5 tan 5° - (z - 5) tan 8°, whose
+/// mean over z in [0, 20] is 20 - 5 tan 5° - 5 tan 8°: 8000 - 2000 tan 5° - 2000 tan 8°.
+/// Drafted -5° it stands upright again: the cube. Each is still a box's 6 faces.
+#[test]
+fn draft_adds_its_angle_to_a_side_that_already_leans() {
+    let c = cube(20.0);
+    let deg = std::f64::consts::PI / 180.0;
+    let (t5, t8) = ((5.0 * deg).det_tan(), (8.0 * deg).det_tan());
+    let up = [0.0, 0.0, 1.0];
+    let leaned = c.draft(&[[20.0, 10.0, 10.0]], 0.1, [0.0; 3], up, up, 5.0 * deg).unwrap();
+    let side = [[20.0 - 10.0 * t5, 10.0, 10.0]];
+
+    let more = leaned.draft(&side, 0.1, [0.0; 3], up, up, 3.0 * deg).unwrap();
+    assert!((more.volume(ACC).unwrap() - (8000.0 - 4000.0 * t8)).abs() < 1e-6);
+    let at_once = c.draft(&[[20.0, 10.0, 10.0]], 0.1, [0.0; 3], up, up, 8.0 * deg).unwrap();
+    assert!((more.volume(ACC).unwrap() - at_once.volume(ACC).unwrap()).abs() < 1e-6);
+    assert_eq!(more.counts().unwrap(), at_once.counts().unwrap());
+
+    let higher = leaned.draft(&side, 0.1, [0.0, 0.0, 5.0], up, up, 3.0 * deg).unwrap();
+    assert!((higher.volume(ACC).unwrap() - (8000.0 - 2000.0 * t5 - 2000.0 * t8)).abs() < 1e-6);
+    assert_eq!(higher.counts().unwrap(), at_once.counts().unwrap());
+
+    let upright = leaned.draft(&side, 0.1, [0.0; 3], up, up, -5.0 * deg).unwrap();
+    assert!((upright.volume(ACC).unwrap() - 8000.0).abs() < 1e-6);
+
+    // 86° more would lean the 5° side past square to the pull: refused naming the largest
+    // draft that keeps it below, just under 85°.
+    let Err(Error::Refused(solidcore_ops::Error::OffsetRefused { why: solidcore_ops::OffsetRefusal::DraftLeansPastSquare { largest }, .. })) =
+        leaned.draft(&side, 0.1, [0.0; 3], up, up, 86.0 * deg)
+    else {
+        panic!("a 5° side drafted 86° more is past square")
+    };
+    assert!(largest < 85.0 * deg && 85.0 * deg - largest < 1e-12, "{largest}");
+}
+
+/// The part from #29743: the profile (y, z) (0, 0), (30, 0), (45, 20), (0, 20) extruded 40
+/// along x, its slanted wall y = 30 + 0.75 z leaning atan 0.75 = 36.87° against the pull -z.
+/// Drafted 45° - atan 0.75 about z = 0.4, the angle adds to that lean, so the wall ends at 45°
+/// through its line on z = 0.4 (y = 30.3): y = 29.9 at the bottom, 49.9 at the top, and the
+/// part is 40 × 20 × (29.9 + 49.9) / 2 = 31920.
+#[test]
+fn draft_turns_the_slanted_wall_of_29743_to_45_degrees() {
+    let profile: Vec<crate::sweeps::Curve> = {
+        let pts = [[-20.0, 0.0, 0.0], [-20.0, 30.0, 0.0], [-20.0, 45.0, 20.0], [-20.0, 0.0, 20.0]];
+        (0..4).map(|i| crate::sweeps::Curve::Line { start: pts[i], end: pts[(i + 1) % 4] }).collect()
+    };
+    let part = Brep::extrude(&profile, [1.0, 0.0, 0.0], 40.0, 0.0, crate::sweeps::DraftCorner::default(), true).unwrap();
+    assert!((part.volume(ACC).unwrap() - 40.0 * 20.0 * (30.0 + 45.0) / 2.0).abs() < 1e-6);
+    let angle = std::f64::consts::FRAC_PI_4 - 0.75f64.det_atan();
+    let drafted = part.draft(&[[0.0, 37.5, 10.0]], 0.1, [0.0, 0.0, 0.4], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0], angle).unwrap();
+    assert!((drafted.volume(ACC).unwrap() - 31920.0).abs() < 1e-6);
+    assert_eq!(drafted.counts().unwrap(), part.counts().unwrap());
 }
 
 /// Draft and Offset Faces of a face given by its index give the body its point pick gives: the
@@ -557,7 +614,8 @@ fn face_index_drafts_and_offsets_match_point_picks() {
     assert_eq!(by_idx.classify_point([0.5, 10.0, 19.5]).unwrap(), Inside);
 
     let by_pt = c.offset_faces(&[[10.0, 10.0, 20.0]], 0.1, 3.0).unwrap();
-    let by_idx = c.offset_faces_by_index(&[top], 3.0).unwrap();
+    let (by_idx, extended_rounds) = c.offset_faces_by_index(&[top], 3.0).unwrap();
+    assert!(extended_rounds.is_empty(), "a cube has no round");
     assert_close(volume(&by_pt), 9200.0, 1e-9, "offset_faces");
     assert_close(volume(&by_idx), 9200.0, 1e-9, "offset_faces_by_index");
     assert_eq!(by_idx.classify_point([10.0, 10.0, 22.5]).unwrap(), Inside);
@@ -635,6 +693,52 @@ fn edge_index_blends_match_point_picks_and_reject_bad_indices() {
     assert_eq!(c.chamfer_sides_edges(&[999], 1.0, ChamferSecond::Distance(1.0), [0.0, 0.0, 1.0]).err(), Some(Error::Argument));
     assert_eq!(c.fillet_variable_edge(999, [0.0; 3], 1, &knots, &[3.0, 1.0]).err(), Some(Error::Argument));
     assert_eq!(c.fillet_variable_chain_edges(&[999], [0.0; 3], 1, &knots, &[3.0, 1.0]).err(), Some(Error::Argument));
+}
+
+/// #29854: a box taken out of a 10 m sphere, its near face 2e-5 short of the sphere's axis,
+/// survives the record a design keeps. The meridian ends on the sphere's pole and the circle
+/// starts 2e-5 beside it, half a turn round: the loop was written clockwise, and the body read
+/// back failed "Test #3 Loop Orientation". The volume is three quarters of the sphere less half
+/// the slab of thickness 2e-5.
+#[test]
+fn a_box_cut_beside_a_spheres_poles_survives_its_record() {
+    let (r, h) = (10_000.0, 2e-5);
+    let l = 2.0 * r;
+    let sphere = Brep::make_sphere([0.0; 3], r).unwrap();
+    let tool = Brep::make_box([0.0, -h, -l], [l, l + h, 2.0 * l]).unwrap();
+    let cut = sphere.boolean(&tool, BooleanOp::Subtract).unwrap().unwrap();
+    let pi = std::f64::consts::PI;
+    let want = pi * r * r * r - pi / 2.0 * (r * r * h - h * h * h / 3.0);
+    let record = cut.to_native().unwrap();
+    for trusted in [true, false] {
+        let back = Brep::from_record(&record, trusted).unwrap();
+        let report = back.check(CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "trusted {trusted}: {}", report.text);
+        assert_close(volume(&back), want, 1e-10, "volume read back");
+        assert_eq!(back.counts().unwrap(), cut.counts().unwrap());
+    }
+}
+
+/// #29854, the box turned a quarter and 2e-5 past the axis, as the app builds it (an extruded
+/// outline, both bodies kept as records): the slit of the seam left beside each pole is written
+/// with its two uses on the two sides of the seam. This built before the junctions beside a
+/// pole were read as free, and must go on building.
+#[test]
+fn a_slit_beside_a_spheres_pole_survives_its_record() {
+    let (r, h) = (10_000.0, 2e-5);
+    let l = 2.0 * r;
+    let kept = |b: Brep| Brep::from_record(&b.to_native().unwrap(), true).unwrap();
+    let corners = [[h, 0.0, -l], [l, 0.0, -l], [l, l, -l], [h, l, -l]];
+    let sides: Vec<_> = (0..4).map(|i| crate::sweeps::Curve::Line { start: corners[i], end: corners[(i + 1) % 4] }).collect();
+    let tool = Brep::extrude(&sides, [0.0, 0.0, 1.0], 2.0 * l, 0.0, crate::sweeps::DraftCorner::default(), true).unwrap();
+    let sphere = kept(Brep::make_sphere([0.0; 3], r).unwrap());
+    let cut = sphere.boolean(&kept(tool), BooleanOp::Subtract).unwrap().unwrap();
+    let back = kept(cut);
+    let report = back.check(CheckLevel::All).unwrap();
+    assert_eq!(report.failures, 0, "{}", report.text);
+    let pi = std::f64::consts::PI;
+    let want = pi * r * r * r + pi / 2.0 * (r * r * h - h * h * h / 3.0);
+    assert_close(volume(&back), want, 1e-10, "volume read back");
 }
 
 /// Two closed 5 x 10 x 6 cavities in a 30 x 20 x 20 block that share the edge along y at

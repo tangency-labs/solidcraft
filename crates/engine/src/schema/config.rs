@@ -865,6 +865,11 @@ pub struct ConfigTableRow {
     /// What went wrong the last time it was built in this session.
     #[serde(flatten)]
     pub problems: RowProblems,
+    /// Not built since the design or this row's cells last changed, so its problems may be out
+    /// of date; `config.rebuild_all`, `config.preview` or `config.activate` clears it. Left out
+    /// when false, as for every row of a design opened and not changed since.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unchecked: bool,
 }
 
 /// What a configuration row's rebuild left wrong, `<name>: <message>` each, from the last time

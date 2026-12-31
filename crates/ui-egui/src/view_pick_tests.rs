@@ -619,6 +619,41 @@ fn a_covered_profile_picked_in_select_other_stays_visible_before_extrude() {
     assert!(!build_highlight(&h.app).merged().xray.is_empty(), "Extrude adopts the preselected profile and its highlight");
 }
 
+/// #36849: a body in front of a selected profile reads as in front: the fill is faint over the body
+/// and whole where nothing covers it. The outline still shows through, as the sketch's curves do.
+#[test]
+fn a_selected_profiles_fill_is_faint_where_a_body_covers_it() {
+    use crate::gpu::TRI_SIZE;
+    use crate::viewport::build_highlight;
+    use solidcraft_engine::Sel;
+
+    /// The opacities of the triangles in `bytes`, one per vertex, all in the selection's colour.
+    fn opacities(sc: &crate::gpu::GpuScene, bytes: &[u8]) -> Vec<u8> {
+        let [r, g, b, _] = crate::viewport::c4(solidcraft_theme::Tokens::get().sel_profile);
+        let colours = bytes.chunks(TRI_SIZE).map(|v| {
+            let index = u32::from_le_bytes(v[24..28].try_into().unwrap());
+            sc.palette.get(crate::gpu::PaletteIndex(index)).unwrap()
+        });
+        colours.map(|c| if c[..3] == [r, g, b] { c[3] } else { panic!("another colour: {c:?}") }).collect()
+    }
+    let (mut h, sketch) = covered_sketch(10);
+    h.app.session.selection = vec![Sel::Profile { sketch, index: 0 }];
+    h.frames(2);
+    let lit = build_highlight(&h.app).merged();
+    let (whole, faint) = (opacities(&lit, &lit.trans), opacities(&lit, &lit.xray));
+    assert!(!whole.is_empty() && whole.len() == faint.len(), "the same fill, behind the body and through it");
+    assert!(whole.iter().all(|a| *a == 255), "whole where nothing covers it");
+    assert!(faint.iter().all(|a| (1..=80).contains(a)), "faint through the body: {faint:?}");
+    assert!(!lit.overlay.is_empty(), "outlined through the body");
+
+    // With no body on show nothing can cover it, and it is drawn once.
+    h.app.run("browser.visibility", json!({"items":["Cover"],"visible":false})).unwrap();
+    h.frames(2);
+    let lit = build_highlight(&h.app).merged();
+    assert!(lit.xray.is_empty());
+    assert!(!lit.trans.is_empty());
+}
+
 #[test]
 fn an_extrude_profile_only_hovers_through_the_cover_on_its_hidden_side() {
     use crate::viewport::{Hit, build_highlight, highlight_key};
@@ -717,7 +752,7 @@ fn a_covered_surface_extrude_profile_is_visible_during_hover_and_selection() {
 #[test]
 fn a_covered_thin_extrude_profile_is_visible_during_hover_and_selection() {
     let (mut h, sketch) = profile_dialog_over_a_covered_sketch("solid.extrude", 20);
-    h.step(&json!({"widget":"Thin Extrude"})).unwrap();
+    h.step(&json!({"widget":"Thin extrude"})).unwrap();
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].label, "Profiles/Curves");
     assert_covered_profile_feedback(&mut h, sketch);
 }

@@ -196,7 +196,7 @@ fn find_body<'a>(doc: &Document, st: &'a ModelState, name: &str, maker: u64) -> 
 }
 
 /// Whether `b` is the sheet converted from the body of its own name, with `maker` still in the design.
-fn converted(doc: &Document, b: &ModelBody, maker: u64) -> bool {
+pub(super) fn converted(doc: &Document, b: &ModelBody, maker: u64) -> bool {
     doc.feature(maker).is_some()
         && doc.feature(b.feature).is_some_and(
             |f| matches!(&f.kind, FeatureKind::SheetConvert { body, .. } | FeatureKind::SheetSurfaceConvert { body, .. } if *body == b.name),
@@ -492,8 +492,8 @@ fn capture(s: &Session, p: &Value, cmd: &str) -> Result<Option<Anchor>> {
         // A point on the body marks the face it lies on; a body alone, the body.
         if let Some(a) = at {
             let (b, f, q) = face_at(&st, Some(b), a).ok_or_else(|| bad(cmd, format!("`at` does not lie on `{}`", b.name)))?;
-            if let Some(face) = solidcraft_doc::naming::face_names(b).get(f).filter(|n| !n.is_empty()) {
-                return Ok(Some(Anchor::Face { body: b.name.clone(), maker: b.feature, face: face.clone(), at: point(q), config }));
+            if let Some(face) = b.picked_face_name(f, q) {
+                return Ok(Some(Anchor::Face { body: b.name.clone(), maker: b.feature, face, at: point(q), config }));
             }
             return Ok(Some(Anchor::Body { body: b.name.clone(), maker: b.feature, at: Some(point(q)), config }));
         }
@@ -502,9 +502,9 @@ fn capture(s: &Session, p: &Value, cmd: &str) -> Result<Option<Anchor>> {
     // A point alone: the face it lies on, or the point in space.
     if let Some(a) = at {
         if let Some((b, f, q)) = face_at(&st, None, a)
-            && let Some(face) = solidcraft_doc::naming::face_names(b).get(f).filter(|n| !n.is_empty())
+            && let Some(face) = b.picked_face_name(f, q)
         {
-            return Ok(Some(Anchor::Face { body: b.name.clone(), maker: b.feature, face: face.clone(), at: point(q), config }));
+            return Ok(Some(Anchor::Face { body: b.name.clone(), maker: b.feature, face, at: point(q), config }));
         }
         return Ok(Some(Anchor::Point { at: point(a) }));
     }
@@ -519,7 +519,7 @@ fn from_selection(s: &Session) -> Option<Anchor> {
     match one {
         crate::Sel::Face { body, index, point: at } => {
             let b = st.body(body).filter(|b| !b.body.is_mesh())?;
-            let face = solidcraft_doc::naming::face_names(b).get(*index).filter(|n| !n.is_empty())?.clone();
+            let face = b.picked_face_name(*index, *at)?;
             let q = b.body.point_lies_on_face(*index, *at, reach(b)).ok().flatten().unwrap_or(*at);
             Some(Anchor::Face { body: b.name.clone(), maker: b.feature, face, at: point(q), config })
         }
@@ -619,7 +619,7 @@ impl Found {
 /// Why a face, edge or body that is not in the model is hidden rather than gone: the features
 /// that make it are all still in the design, and the history marker, a suppression or another
 /// configuration leaves one of them out. `None`: it is gone.
-fn hidden_why(s: &Session, features: &[u64], config: Option<&str>, what: &str) -> Option<String> {
+pub(super) fn hidden_why(s: &Session, features: &[u64], config: Option<&str>, what: &str) -> Option<String> {
     let doc = &s.doc;
     let mut out = None;
     for id in features.iter().filter(|id| **id != 0) {

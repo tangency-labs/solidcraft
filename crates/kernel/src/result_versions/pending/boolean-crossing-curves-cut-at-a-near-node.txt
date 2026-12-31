@@ -1,0 +1,1 @@
+boolean: two surfaces that miss touching at one spot by less than the intersection's tolerance (a rod's wall a hair beside a ball) cross in four arms that meet there, as touching ones do, so no part of the crossing is covered twice (#41755)

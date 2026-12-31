@@ -1,0 +1,1 @@
+blend: a variable round along a chain of edges that turns most of a full circle, as half a rim between two notches does, builds along the whole chain where the kernel refused the chain and the round was put on the picked edge alone, with a warning (#29650); a round that built along its edges is unchanged

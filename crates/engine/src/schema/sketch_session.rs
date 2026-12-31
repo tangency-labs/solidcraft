@@ -461,7 +461,7 @@ impl<'de> Deserialize<'de> for CreateParams {
         if !face && let Some(keys) = value.as_object_mut() {
             keys.remove("project_edges");
         }
-        serde_path_to_error::deserialize(&value).map(CreateParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(CreateParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -611,6 +611,10 @@ pub struct DeleteResult {
     /// what remained of each is normal geometry now.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub broken_links: Vec<BrokenLink>,
+    /// The ids of the sketch patterns the delete released: the copies left are ordinary geometry
+    /// now, and no longer follow the pattern's quantity or spacing. Left out when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub released_patterns: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1081,7 +1085,7 @@ impl<'de> Deserialize<'de> for DimensionTextParams {
         {
             keys.remove("at");
         }
-        serde_path_to_error::deserialize(&value).map(DimensionTextParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(DimensionTextParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 

@@ -1,0 +1,1 @@
+sketch: a dimension change that made two curves joined by Tangent or Curvature double back at their joint is solved in smaller steps that keep the joint smooth, or refused (#39654, #39655)

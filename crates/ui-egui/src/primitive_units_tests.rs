@@ -64,6 +64,186 @@ fn type_into(h: &mut Harness, key: &str, text: &str) {
     h.step(&json!({"text": text})).unwrap();
 }
 
+fn tool_form_tree(h: &Harness) -> Value {
+    let view = h
+        .app
+        .describe_modules(&h.ctx, crate::module_host::Describe { module: Some(crate::ui_intent::ModuleId::new("tool").unwrap()), all: false })
+        .unwrap();
+    let panel = &view["modules"][0];
+    assert_eq!(panel["role"], "tool_panel", "{view}");
+    assert_eq!(panel["visible"], true);
+    panel.clone()
+}
+
+// Check every text slot, including nested groups, choice labels and deferred placeholders.
+fn assert_resolved_tool_text(cmd: &str, value: &Value) {
+    match value {
+        Value::Array(items) => items.iter().for_each(|item| assert_resolved_tool_text(cmd, item)),
+        Value::Object(object) => {
+            if let Some(text) = object.get("user").and_then(Value::as_str) {
+                assert!(!text.starts_with("ui."), "{cmd} exposed a message id: {text}");
+            }
+            object.values().for_each(|item| assert_resolved_tool_text(cmd, item));
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn tool_form_describes_open_tool_families() {
+    for cmd in ["solid.box", "solid.fillet", "solid.hole", "weld.create", "sketch.mirror"] {
+        let mut h = design("mm");
+        if cmd.starts_with("sketch.") {
+            h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        }
+        h.app.start(cmd);
+        h.frames(3);
+        let view = tool_form_tree(&h);
+        let root = &view["root"];
+        assert_eq!(root["id"], "tool", "{cmd}");
+        assert!(
+            root["kind"]["group"]["children"].as_array().unwrap().iter().any(|n| !n["id"].as_str().unwrap().contains("footer:")),
+            "{cmd}: {view}"
+        );
+        assert_resolved_tool_text(cmd, root);
+        let node: crate::ui_intent::Node = serde_json::from_value(root.clone()).unwrap();
+        // Tree validation checks ID uniqueness, including nested groups.
+        if let Err(errors) = crate::ui_intent::validate(&node) {
+            panic!("{cmd}: {errors:?}");
+        }
+        let children = root["kind"]["group"]["children"].as_array().unwrap();
+        if cmd == "solid.box" {
+            for name in ["length", "width", "height", "body_name"] {
+                let id = format!("tool/{name}");
+                let field = children.iter().find(|n| n["id"] == id).unwrap();
+                assert_eq!(field["kind"]["value"]["label"]["user"], solidcraft_ui_text::tr_by_id(&format!("ui.{name}")));
+            }
+        }
+        let expected: &[&str] = match cmd {
+            "solid.box" => &["Point"],
+            "solid.fillet" => &["Edges"],
+            "solid.hole" => &["Face", "Reference 1", "Reference 2", "Target Bodies"],
+            _ => continue,
+        };
+        let picks: Vec<_> = children.iter().filter(|n| n["id"].as_str().unwrap().starts_with("tool/pick")).collect();
+        assert_eq!(picks.len(), expected.len(), "{cmd}: {picks:?}");
+        for (i, label) in expected.iter().enumerate() {
+            assert_eq!(picks[i]["id"], format!("tool/pick_{i}"));
+            assert_eq!(picks[i]["kind"]["deferred"]["placeholder"]["user"], solidcraft_ui_text::tr_label(label));
+        }
+    }
+}
+
+fn tool_form_set(h: &mut Harness, instance: &Value, phase: &str, set: Value) -> Value {
+    tool_form_set_field(h, instance, "width", phase, set)
+}
+
+fn tool_form_set_field(h: &mut Harness, instance: &Value, field: &str, phase: &str, set: Value) -> Value {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let p = json!({"node":format!("tool/{field}"),"instance":instance,"act":{"set":set},"phase":phase});
+    h.app.post_module_intents(&h.ctx, &p, tx).unwrap();
+    h.frames(2);
+    h.app.finish_module_replies();
+    rx.try_recv().unwrap()["result"]["results"][0]["outcome"].clone()
+}
+
+#[test]
+fn tool_form_whole_value_edit_matches_typing_and_cancel_restores() {
+    let mut h = design("mm");
+    h.app.start("solid.box");
+    h.frames(3);
+    let instance = tool_form_tree(&h)["instance"].clone();
+    let before = fields(&h);
+    for value in [json!({"expression":"NaN"}), json!({"expression":"1e300"}), json!({"expression":"1".repeat(65537)}), json!({"bool":true})] {
+        assert_eq!(tool_form_set(&mut h, &instance, "commit", value), "invalid");
+    }
+    assert_eq!(fields(&h), before);
+    let set = json!({"expression":"32 mm"});
+    assert_eq!(tool_form_set(&mut h, &instance, "live", set.clone()), "handled");
+    assert_eq!(fields(&h)[1].1, "32 mm");
+    assert_eq!(tool_form_set(&mut h, &instance, "cancel", set.clone()), "handled");
+    assert_eq!(fields(&h), before);
+    assert_eq!(tool_form_set(&mut h, &instance, "live", set.clone()), "handled");
+    assert_eq!(tool_form_set(&mut h, &instance, "commit", set.clone()), "handled");
+    let command = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    h.step(&json!({"key":"Z","cmd":true})).unwrap();
+    assert_eq!(fields(&h), before);
+    h.call("ui.key", json!({"key":"Escape"}));
+    h.app.start("solid.box");
+    h.frames(3);
+    assert_eq!(tool_form_set(&mut h, &instance, "commit", set), "stale");
+    assert_eq!(fields(&h), before);
+    type_into(&mut h, "width", "32 mm");
+    assert_eq!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap(), command);
+}
+
+#[test]
+fn tool_form_applies_each_set_in_one_request() {
+    let mut h = design("mm");
+    h.app.start("solid.box");
+    h.frames(3);
+    let instance = tool_form_tree(&h)["instance"].clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    // Width draws after length, so the second Set must wait for another pass.
+    let p = json!({"intents":[
+        {"node":"tool/width","instance":instance,"act":{"set":{"expression":"40 mm"}},"phase":"commit"},
+        {"node":"tool/length","instance":instance,"act":{"set":{"expression":"30 mm"}},"phase":"commit"}
+    ]});
+    h.app.post_module_intents(&h.ctx, &p, tx).unwrap();
+    // These can occur during logic-only ticks, before the next panel presentation.
+    for _ in 0..4 {
+        h.app.finish_module_replies();
+    }
+    assert!(matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+    h.frames(3);
+    let result = rx.try_recv().unwrap();
+    assert_eq!(
+        result["result"]["results"],
+        json!([
+            {"node":"tool/width","outcome":"handled"}, {"node":"tool/length","outcome":"handled"}
+        ])
+    );
+    assert_eq!(fields(&h)[0].1, "30 mm");
+    assert_eq!(fields(&h)[1].1, "40 mm");
+    h.step(&json!({"key":"Z","cmd":true})).unwrap();
+    assert_eq!(fields(&h)[0].1, "20 mm");
+    assert_eq!(fields(&h)[1].1, "40 mm");
+}
+
+#[test]
+fn tool_form_queued_set_expires_when_panel_stops_drawing() {
+    let mut h = design("mm");
+    h.app.start("solid.box");
+    h.frames(3);
+    let instance = tool_form_tree(&h)["instance"].clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let p = json!({"node":"tool/width","instance":instance,"act":{"set":{"expression":"40 mm"}},"phase":"commit"});
+    h.app.post_module_intents(&h.ctx, &p, tx).unwrap();
+    h.app.dialog = None;
+    h.frames(2);
+    assert_eq!(rx.try_recv().unwrap()["result"]["results"][0]["outcome"], "stale");
+}
+
+#[test]
+fn tool_form_cancel_keeps_other_live_undo_baseline() {
+    for order in [[("width", "40 mm"), ("length", "30 mm")], [("length", "30 mm"), ("width", "40 mm")]] {
+        let mut h = design("mm");
+        h.app.start("solid.box");
+        h.frames(3);
+        let instance = tool_form_tree(&h)["instance"].clone();
+        let before = fields(&h);
+        for (field, value) in order {
+            assert_eq!(tool_form_set_field(&mut h, &instance, field, "live", json!({"expression":value})), "handled");
+        }
+        assert_eq!(tool_form_set_field(&mut h, &instance, "length", "cancel", json!({"expression":"30 mm"})), "handled");
+        assert_eq!(fields(&h)[0].1, before[0].1);
+        assert_eq!(fields(&h)[1].1, "40 mm");
+        assert_eq!(tool_form_set_field(&mut h, &instance, "width", "commit", json!({"expression":"40 mm"})), "handled");
+        h.step(&json!({"key":"Z","cmd":true})).unwrap();
+        assert_eq!(fields(&h), before);
+    }
+}
+
 fn ok(h: &mut Harness) {
     // The preview computes off the window thread and the window's height changes while it says
     // so: wait for it, as a person does, so the click lands where OK now is.
@@ -646,9 +826,10 @@ fn operation_length_defaults_follow_every_design_unit() {
         ("solid.extrude", &["10", "10", "", "", "", "2", "1"]),
         ("solid.chamfer", &["1", "1"]),
         ("solid.shell", &["2"]),
-        ("solid.hole", &["5", "10", "9", "3", "10", "", "", "10", "3"]),
-        ("solid.rib", &["2", ""]),
-        ("solid.web", &["2", ""]),
+        // The last field is the Allowance, blank until the user gives one (#36051).
+        ("solid.hole", &["5", "10", "9", "3", "10", "", "", "10", "3", ""]),
+        ("solid.rib", &["2", "", "", "", ""]),
+        ("solid.web", &["2", "", "", "", ""]),
         ("solid.emboss", &["1", "", ""]),
         ("solid.offset_face", &["2"]),
         ("solid.pattern.rectangular", &["20", "20", "100", "100"]),
@@ -909,8 +1090,8 @@ fn inch_extrude_secondary_lengths_and_unchanged_edit_keep_their_physical_sizes()
 }
 
 /// The Cone dialog (#5641) shows its three sizes in the design's units with a full cone by
-/// default, makes what the bare numbers make, and its Edit shows the kept radii; a top radius
-/// typed there makes a frustum, and the operation is sent as chosen.
+/// default, makes what the bare numbers make, and its Edit shows the typed diameters (#37527); a top
+/// diameter typed there makes a frustum, and the operation is sent as chosen.
 #[test]
 fn cone_dialog_makes_a_cone_and_edits_it_into_a_frustum() {
     let sizes: &[(&str, &str)] = &[("diameter", "20"), ("top_diameter", "0"), ("height", "20")];
@@ -930,14 +1111,14 @@ fn cone_dialog_makes_a_cone_and_edits_it_into_a_frustum() {
     // (The round base is measured on its facets: within a micrometre or so of 20 mm across.)
     let got = size(&mut h.app.session);
     assert!(got.iter().all(|g| (g - 20.0).abs() < 1e-3), "{got:?}");
-    // Edit shows the radii it keeps; a top radius makes a frustum.
+    // Edit shows the diameters that were typed; a top diameter makes a frustum.
     let id = h.app.session.doc.features.first().map(|f| f.id).unwrap();
     h.app.edit_feature(id);
     h.frames(3);
     let shown = fields(&h);
-    assert_eq!(shown, vec![("radius", "(20 mm) / 2".to_string()), ("top_radius", "(0 mm) / 2".to_string()), ("height", "20 mm".to_string())]);
+    assert_eq!(shown, want);
     assert_shown(&h, &shown);
-    type_into(&mut h, "top_radius", "4");
+    type_into(&mut h, "top_diameter", "8");
     h.frames(2);
     ok(&mut h);
     let frustum = std::f64::consts::PI * 20.0 * (100.0 + 40.0 + 16.0) / 3.0;
@@ -952,6 +1133,31 @@ fn cone_dialog_makes_a_cone_and_edits_it_into_a_frustum() {
     }
     let (_, params) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
     assert_eq!(params["operation"], json!("cut"));
+}
+
+/// A cone's two sizes are both diameters or both radii (#37527). One made with a radius and a top
+/// diameter opens on Radius with plain numbers; the Size row switches both and the cone stays as it is.
+#[test]
+fn a_cones_size_row_switches_both_of_its_sizes() {
+    let mut h = design("mm");
+    h.app.run("solid.cone", json!({"radius": 75, "top_diameter": 50, "height": 350})).unwrap();
+    let before = volume(&mut h.app.session);
+    let id = h.app.session.doc.features.first().map(|f| f.id).unwrap();
+    h.app.edit_feature(id);
+    h.frames(3);
+    let sizes = |h: &Harness| fields(h).into_iter().take(2).collect::<Vec<_>>();
+    assert_eq!(sizes(&h), [("radius", "75".to_string()), ("top_radius", "25 mm".to_string())]);
+    size_choice(&mut h, "Diameter");
+    assert_eq!(sizes(&h), [("diameter", "150".to_string()), ("top_diameter", "50 mm".to_string())]);
+    size_choice(&mut h, "Radius");
+    assert_eq!(sizes(&h), [("radius", "75".to_string()), ("top_radius", "25 mm".to_string())]);
+    size_choice(&mut h, "Diameter");
+    ok(&mut h);
+    let after = volume(&mut h.app.session);
+    assert!((after - before).abs() <= 1e-9 * before, "the cone is unchanged: {after} mm³, was {before} mm³");
+    h.app.edit_feature(id);
+    h.frames(3);
+    assert_eq!(sizes(&h), [("diameter", "150 mm".to_string()), ("top_diameter", "50 mm".to_string())]);
 }
 
 /// The Wedge dialog (#28992) shows its seven sizes in the design's units with a right-triangular
@@ -1456,6 +1662,43 @@ fn a_sketch_point_places_the_box_sphere_and_torus() {
     let made = bounds(&mut h.app.session);
     assert_within(made[0].0, [2.0, -3.0, 10.0], 0.05);
     assert_within(made[0].1, [22.0, 17.0, 30.0], 0.05);
+}
+
+#[test]
+fn a_click_along_a_sketch_line_places_the_box_sphere_torus_and_wedge() {
+    // #37017: the place on the line or arc that is clicked, and its middle when the click is near
+    // it (here 20 mm up, on an offset plane).
+    let mut h = design("mm");
+    h.app.run("sketch.create", json!({"plane": "XY", "offset": 20, "name": "Path"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[0, 10], [40, 10]]})).unwrap();
+    h.app.run("sketch.arc.center_point", json!({"center": [20, 20], "start": [35, 20], "end": [5, 20]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.frames(3);
+    let place = |h: &Harness, key: &str| {
+        let sent = sent(h)[key].as_array().unwrap_or_else(|| panic!("nothing placed")).clone();
+        [0, 1, 2].map(|i: usize| sent[i].as_str().unwrap().trim_end_matches(" mm").parse::<f64>().unwrap())
+    };
+    for (cmd, key) in [("solid.sphere", "center"), ("solid.torus", "center"), ("solid.box", "corner"), ("solid.wedge", "corner")] {
+        h.app.start(cmd);
+        h.frames(3);
+        h.step(&json!({"click": {"world": [9, 10, 20]}})).unwrap();
+        h.frames(2);
+        assert_within(place(&h, key), [9.0, 10.0, 20.0], 0.5);
+        assert!((place(&h, key)[1] - 10.0).abs() < 1e-6 && (place(&h, key)[2] - 20.0).abs() < 1e-6, "{cmd}: on the line");
+        // Clicked again elsewhere, it moves; near the middle it takes the middle.
+        h.step(&json!({"click": {"world": [20, 10, 20]}})).unwrap();
+        h.frames(2);
+        assert_within(place(&h, key), [20.0, 10.0, 20.0], 1e-6);
+        // Along the arc, on the arc and not on the chords it is drawn with.
+        let (x, y) = (20.0 + 15.0 * 0.6, 20.0 + 15.0 * 0.8);
+        h.step(&json!({"click": {"world": [x, y, 20]}})).unwrap();
+        h.frames(2);
+        let at = place(&h, key);
+        assert_within(at, [x, y, 20.0], 0.5);
+        assert!(((at[0] - 20.0).det_hypot(at[1] - 20.0) - 15.0).abs() < 1e-5, "{cmd}: on the arc, {at:?}");
+        h.app.dialog = None;
+        h.frames(1);
+    }
 }
 
 #[test]

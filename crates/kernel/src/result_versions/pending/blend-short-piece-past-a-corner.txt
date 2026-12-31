@@ -1,0 +1,1 @@
+blend: a round or chamfer that passes a corner of its face by less than about ten times the body's tolerance keeps that short piece of the outline as an edge, instead of building without it (#41706)

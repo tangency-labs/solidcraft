@@ -79,6 +79,17 @@ fn input_takes(app: &SolveApp) -> bool {
     d.active_input().is_some_and(|i| i.accept & crate::selection::SNAP_POINTS != 0) && !(joint && app.ui.pick_off.iter().any(|x| x == "vertices"))
 }
 
+/// Whether the active dialog input is a field for one point of the model (`SelInput::point`)
+/// whose command keeps the point picked. Cell Grid and Living Hinge save only where it is, so
+/// the middle of an edge is not offered there: it would not follow the edge.
+fn keeps_point(app: &SolveApp) -> bool {
+    use crate::dialogs::Kind;
+    app.dialog.as_ref().is_some_and(|d| {
+        matches!(d.kind, Kind::OffsetPlane { .. } | Kind::AnglePlane { .. })
+            && d.active_input().is_some_and(|i| i.purpose == crate::selection::Purpose::Point)
+    })
+}
+
 /// Whether a sketch tool that places points is active (2D or 3D).
 fn sketch_drawing(app: &SolveApp) -> bool {
     app.session.active_sketch.is_some() && app.tool.as_ref().is_some_and(|t| crate::sketch_tools::places_points(t) || crate::sketch3d::drawing(app))
@@ -129,7 +140,9 @@ fn same_item(a: &Sel, b: &Sel) -> bool {
 ///
 /// A sketch curve under the pointer wakes its points even where the input doesn't take the
 /// curve itself (Move's points), so it is looked for among all the hits (`hits`), not only the
-/// hover.
+/// hover. So does an edge in a field that keeps one point of the model ([`keeps_point`]) and takes
+/// no edges: the hover never holds a straight one there, and its middle could not be picked
+/// (#39319).
 ///
 /// In a joint origin input snap points belong to a face (#11476): an edge, or a body vertex that
 /// isn't a woken point, stands for the flat face beside it ([`face_context`]; `hits` again),
@@ -175,8 +188,12 @@ pub fn update(app: &mut SolveApp, hits: &[Hit], keep: bool, near: Option<(&Proj,
         Some(h) => item_of(app, h),
         None => None,
     };
-    let curve = hits.iter().find_map(|h| item_of(app, h)).filter(|i| matches!(i, Sel::ExternalSketchCurve { .. }));
-    let Some(item) = curve.or(hovered) else { return };
+    let edges = keeps_point(app);
+    let under = hits
+        .iter()
+        .find_map(|h| item_of(app, h))
+        .filter(|i| matches!(i, Sel::ExternalSketchCurve { .. }) || (edges && matches!(i, Sel::Edge { .. })));
+    let Some(item) = under.or(hovered) else { return };
     if app.viewport.woken.has(&item) || app.viewport.woken.kept_over.as_ref().is_some_and(|k| same_item(k, &item)) {
         return;
     }

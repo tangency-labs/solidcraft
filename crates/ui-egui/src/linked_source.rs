@@ -146,6 +146,12 @@ pub(crate) fn start_with(app: &mut SolveApp, component: u64, occurrence: Option<
 
 /// Ask where the component's design goes, then move its history there and link it.
 pub(crate) fn extract(app: &mut SolveApp, component: u64) {
+    extract_with(app, component, false);
+}
+
+/// [`extract`]; `keep` keeps the component's subcomponents here, inside the linked component (a
+/// linked subassembly).
+pub(crate) fn extract_with(app: &mut SolveApp, component: u64, keep: bool) {
     if app.file_picker_busy() || app.file_load_holds() {
         return;
     }
@@ -161,7 +167,11 @@ pub(crate) fn extract(app: &mut SolveApp, component: u64) {
         if std::path::Path::new(&path).extension().is_none() {
             path = format!("{path}.{ext}");
         }
-        if let Ok(result) = app.run("component.extract", json!({"component": component, "path": path})) {
+        let mut params = json!({"component": component, "path": path});
+        for (option, on) in insert_design_options(keep, false) {
+            params[option] = json!(on);
+        }
+        if let Ok(result) = app.run("component.extract", params) {
             report(app, &result, "ui.extract_done");
             let copies: Vec<(u64, String)> = result["copies"]
                 .as_array()
@@ -465,6 +475,9 @@ fn begin_read(app: &mut SolveApp, components: Vec<u64>, scope: Option<solidcraft
     // A linked design saved without the bodies of its own links reads them no further than this
     // design's folder and its own: the user allowed those two, not what the design names.
     request.options.insert("linked_bodies".into(), json!("folder"));
+    // Nobody asked for this read: a part an older version read at the wrong size, which may be
+    // scaled to correct it since, is resized by Update Links alone (#33773).
+    request.options.insert("keep_units".into(), json!(true));
     request.design.clone_from(&app.session.path);
     let _ = crate::file_load::begin_request(app, request);
 }
@@ -1129,6 +1142,38 @@ mod tests {
         assert!(link_copies(&mut app, true));
         assert!(app.session.doc.components.iter().all(|c| c.id != copy));
         assert_eq!(app.session.doc.occurrences.iter().find(|o| o.id == copy_occurrence).map(|o| o.component), Some(component));
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    /// #30404: a component with a component inside it can also be extracted with that one kept in
+    /// this design. One without components has no such entry.
+    #[test]
+    fn extract_menu_offers_to_keep_the_components_of_a_component_that_has_some() {
+        let folder = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-extract-keep-ui-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        let outer = app.run("component.create", json!({"name": "Bracket"})).unwrap()["component"].as_u64().unwrap();
+        app.run("solid.box", json!({"length": 10, "width": 20, "height": 30})).unwrap();
+        let find =
+            |app: &SolveApp, id: u64| context_menu::entries(app, &Target::Component { id }).into_iter().find(|i| i.id == "ui.extractComponentKeep");
+        assert!(find(&app, outer).is_none(), "no components inside it");
+        let inner = app.run("component.create", json!({"name": "Pin", "parent": outer})).unwrap()["component"].as_u64().unwrap();
+        app.run("solid.box", json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        app.run("component.activate", json!({"component": 0})).unwrap();
+        assert!(find(&app, inner).is_none());
+        let item = find(&app, outer).unwrap();
+        assert!(item.enabled, "{:?}", item.tip);
+        let chosen = folder.join("bracket.sc").to_string_lossy().into_owned();
+        app.services.pick_save = Some(Box::new(move |_, _| {
+            let result = Some(chosen.clone());
+            Box::pin(async move { result })
+        }));
+        context_menu::run_item(&mut app, &item, egui::Pos2::ZERO);
+        crate::file_picker::tick(&mut app, &egui::Context::default());
+        assert!(app.session.doc.links[&outer].tree.as_ref().is_some_and(|tree| tree.components.len() == 1));
+        assert!(app.session.doc.components.iter().any(|c| c.name == "Pin" && app.session.doc.component_within(c.id, outer)));
+        assert!(app.status.as_ref().is_some_and(|(s, _, error)| s.contains("its own design") && !error), "{:?}", app.status);
+        assert!(find(&app, outer).is_none(), "linked already");
         let _ = std::fs::remove_dir_all(folder);
     }
 

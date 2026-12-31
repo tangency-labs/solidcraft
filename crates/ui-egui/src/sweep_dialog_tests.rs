@@ -198,6 +198,86 @@ fn a_sweep_takes_a_body_edge_as_its_path() {
     assert!(matches!(f.kind, FeatureKind::Sweep { .. }), "{:?}", f.kind);
 }
 
+/// #35212: editing a Pipe, Sweep or Surface Sweep whose path is a body's edge opens on that edge,
+/// and OK keeps it, when an earlier feature has moved the edge. The 40 x 20 x 10 block stands at
+/// y = dy and each path is its bottom front edge, picked at (20, 0, 0) while dy = 0. At dy = -20
+/// that edge is at y = -20, and the block's bottom back edge runs through the saved point.
+#[test]
+fn editing_a_path_along_a_moved_edge_keeps_that_edge() {
+    let mut h = Harness::new();
+    let path = |name: &str, extra: serde_json::Value| {
+        let mut params = json!({"path_body": "Block", "path_edges": [[20, 0, 0]], "name": name});
+        params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        params
+    };
+    for (command, params) in [
+        ("parameters.add", json!({"name": "dy", "expression": "0 mm"})),
+        ("solid.box", json!({"length": 40, "width": 20, "height": 10, "corner": [0, "dy", 0], "body_name": "Block"})),
+        ("sketch.create", json!({"plane": "YZ", "name": "Prof"})),
+        ("sketch.circle.center", json!({"center": ["dy", 0], "radius": 2})),
+        ("sketch.finish", json!({})),
+        ("solid.pipe", path("Pipe", json!({"diameter": 4, "operation": "new"}))),
+        ("solid.sweep", path("Solid", json!({"sketch": "Prof", "operation": "new"}))),
+        ("surface.sweep", path("Sheet", json!({"sketch": "Prof"}))),
+        ("parameters.change", json!({"name": "dy", "expression": "-20 mm"})),
+    ] {
+        h.app.run(command, params).unwrap();
+    }
+    h.frames(4);
+    for (name, input) in [("Pipe", 0), ("Solid", 1), ("Sheet", 1)] {
+        h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
+        h.frames(8);
+        let picks = h.app.dialog.as_ref().unwrap().inputs[input].items.clone();
+        let [Sel::Edge { body, point, .. }] = picks.as_slice() else { panic!("{name}: {picks:?}") };
+        assert_eq!(body, "Block", "{name}");
+        assert!((point.y + 20.0).abs() < 1e-6 && point.z.abs() < 1e-6, "{name} opens on another edge: {point:?}");
+        h.settle();
+        h.step(&json!({"widget":"OK"})).unwrap();
+        h.settle();
+        assert!(h.app.dialog.is_none(), "{name}: {:?}", h.app.session.log);
+        let f = h.app.session.doc.find_feature(name).unwrap();
+        assert!(h.app.session.model.result(f.id).unwrap().error.is_none(), "{name}");
+        let (_, edges) = f.kind.edge_path().unwrap();
+        assert!(edges.len() == 1 && (edges[0].0.y + 20.0).abs() < 1e-6, "{name} was moved to another edge: {edges:?}");
+    }
+}
+
+/// The same for a Pattern on Path, which follows its body's edges by name too: its window opens on
+/// the edge it was picked on, and OK leaves the copies where they are. The path starts at the end
+/// nearest its first pick, so it is tried from both halves of the edge.
+#[test]
+fn editing_a_path_pattern_along_a_moved_edge_keeps_that_edge() {
+    for x in [10, 30] {
+        let mut h = Harness::new();
+        for (command, params) in [
+            ("parameters.add", json!({"name": "dy", "expression": "0 mm"})),
+            ("solid.box", json!({"length": 40, "width": 20, "height": 10, "corner": [0, "dy", 0], "body_name": "Block"})),
+            ("solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [100, 0, 0], "body_name": "Peg"})),
+            (
+                "solid.pattern.path",
+                json!({"bodies": ["Peg"], "path_body": "Block", "path_edges": [[x, 0, 0]], "count": 2, "spacing": 10, "name": "Row"}),
+            ),
+            ("parameters.change", json!({"name": "dy", "expression": "-20 mm"})),
+        ] {
+            h.app.run(command, params).unwrap();
+        }
+        h.frames(4);
+        let boxes = |h: &mut Harness| h.app.session.execute("inspect.measure", &json!({})).unwrap()["bodies"].clone();
+        let before = boxes(&mut h);
+        h.step(&json!({"call":"ui.editFeature","params":{"feature":"Row"}})).unwrap();
+        h.frames(8);
+        let picks = h.app.dialog.as_ref().unwrap().inputs[1].items.clone();
+        let [Sel::Edge { body, point, .. }] = picks.as_slice() else { panic!("{x}: {picks:?}") };
+        assert_eq!(body, "Block", "{x}");
+        assert!((point.y + 20.0).abs() < 1e-6 && point.z.abs() < 1e-6, "{x} opens on another edge: {point:?}");
+        h.settle();
+        h.step(&json!({"widget":"OK"})).unwrap();
+        h.settle();
+        assert!(h.app.dialog.is_none(), "{x}: {:?}", h.app.session.log);
+        assert_eq!(boxes(&mut h), before, "{x}: OK moved the copies");
+    }
+}
+
 /// A rail picked in the dialog reaches the command with its sketch, the fit with it; editing the
 /// sweep brings both back and keeps them.
 #[test]
@@ -730,7 +810,7 @@ fn sweep_join_joins_the_target_bodies_picked_in_the_dialog() {
         let shown = |h: &Harness| h.app.dialog.as_ref().and_then(crate::dialogs::targets::bodies);
         assert_eq!(shown(&h), Some(vec![]), "a sketch on no body: All");
         let y = |text: &str| h.widget(text).map(|at| at[1]).unwrap_or_else(|| panic!("no {text} row"));
-        assert!(y("Operation") < y("Target Bodies") && y("Target Bodies") < y("Advanced"), "Target Bodies under Operation");
+        assert!(y("Operation") < y("Target bodies") && y("Target bodies") < y("Advanced"), "Target Bodies under Operation");
         if !picked.is_empty() {
             crate::dialogs::targets::pick(h.app.dialog.as_mut().unwrap(), &h.app.session, &picked);
             h.frames(2);

@@ -180,6 +180,37 @@ pub(super) fn align(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
 
+    if let Some(enabled) = super::super::features_more::frame_axes_match(p, cmd)? {
+        if paths.iter().any(|path| s.occurrence_shared(path)) {
+            return Err(bad(cmd, "frame alignment would also move another copy of this shared child. Select its parent instead"));
+        }
+        let world = |key: &str| -> Result<_> {
+            let origin = super::super::joints::origin_param(s, p.get(key), cmd)?;
+            if key == "to_frame" && origin.occurrence != 0 {
+                let mut target = s.doc.occurrence_path(origin.occurrence).ok_or_else(|| bad(cmd, "missing target occurrence"))?;
+                target.extend_from_slice(&origin.inside);
+                if paths.iter().any(|moving| target.starts_with(moving)) {
+                    return Err(bad(cmd, "pick a target frame outside the moving components"));
+                }
+            }
+            solidcraft_doc::joints::resolve_for_align(&s.placed_document(), &s.model.state(), &origin, true).map_err(|e| bad(cmd, e.to_string()))
+        };
+        let angle = if p.get("angle").is_some() {
+            let e = crate::params::expr(p, "angle").ok_or_else(|| bad(cmd, "expected an angle in degrees or an expression"))?;
+            s.doc.eval(&e, solidcraft_doc::expr::Kind::Angle).map_err(|e| bad(cmd, e.to_string()))?
+        } else {
+            0.0
+        };
+        let m = solidcraft_doc::AlignFrame::motion(&world("from_frame")?, &world("to_frame")?, flip, angle, enabled)
+            .map_err(|e| bad(cmd, e.to_string()))?;
+        let unchanged = m.iter().take(3).flatten().zip(IDENTITY.iter().flatten()).all(|(a, b)| (a - b).abs() <= 1e-12)
+            && m[3][..3].iter().all(|v| v.abs() <= solidcraft_geom::LINEAR_TOL);
+        return apply_motion(s, &paths, capture, m, unchanged);
+    }
+    if ["from_frame", "to_frame", "angle"].iter().any(|key| p.get(key).is_some()) {
+        return Err(bad(cmd, "supply both frames with `match_axes` to match their directions"));
+    }
+
     let plane = |key: &str| -> Result<Option<solidcraft_doc::PlaneRef>> {
         p.get(key).map(|v| super::super::features::plane_param(s, Some(v), cmd)).transpose()
     };
@@ -225,9 +256,18 @@ pub(super) fn align(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let world_move = rigid(d, from, axis, ang);
 
+    // Moves nothing: no turn and a translation within LINEAR_TOL, as a flush align leaves rounding
+    // in `d`. `ang` stays 0.0 unless the turn above is past its 1e-12 rad cutoff, and two normals
+    // that agree within rounding are about 1e-16 rad apart, so any turn Align makes is a real one.
+    let moves_nothing = ang == 0.0 && world_move[3][..3].iter().all(|v| v.abs() <= solidcraft_geom::LINEAR_TOL);
+    apply_motion(s, &paths, capture, world_move, moves_nothing)
+}
+
+fn apply_motion(s: &mut Session, paths: &[Vec<u64>], capture: bool, world_move: solidcraft_doc::Mat, moves_nothing: bool) -> Result<Value> {
+    let cmd = "occurrence.align";
     // Compute every new local placement from the current placements before mutating anything.
     let mut updates = Vec::with_capacity(paths.len());
-    for path in &paths {
+    for path in paths {
         let placement = s.occurrence_placement(path).map_err(|e| bad(cmd, e.to_string()))?;
         let inverse = mat_inverse(&placement.parent_world).ok_or_else(|| bad(cmd, "parent frame is singular"))?;
         let local_delta = mat_mul(&mat_mul(&inverse, &world_move), &placement.parent_world);
@@ -243,10 +283,6 @@ pub(super) fn align(s: &mut Session, p: &Value) -> Result<Value> {
     // command still runs (as occurrence.move does), and says so for the dialog's warning.
     let shared: Vec<&Vec<u64>> = paths.iter().filter(|path| s.occurrence_shared(path)).collect();
     let mut placed = Vec::new();
-    // Moves nothing: no turn and a translation within LINEAR_TOL, as a flush align leaves rounding
-    // in `d`. `ang` stays 0.0 unless the turn above is past its 1e-12 rad cutoff, and two normals
-    // that agree within rounding are about 1e-16 rad apart, so any turn Align makes is a real one.
-    let moves_nothing = ang == 0.0 && world_move[3][..3].iter().all(|v| v.abs() <= solidcraft_geom::LINEAR_TOL);
     if capture {
         // An align that moves nothing captures the user's own pending moves only: a shown exploded
         // view's placement stays the view's.

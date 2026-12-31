@@ -1,0 +1,1 @@
+blend: patterned blends with tangent_chain follow split tangent chains on copies (#34783)

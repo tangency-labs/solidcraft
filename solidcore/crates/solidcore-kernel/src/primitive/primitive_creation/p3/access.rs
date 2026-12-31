@@ -118,6 +118,25 @@ pub trait PrimitiveAccess: SweepAccess {
         })?;
         Ok(())
     }
+    /// [`Self::planar_face`] of curves that run end to end by construction (not
+    /// upstream, #32256): an edge longer than the tolerance keeps its two vertices.
+    fn exact_planar_face(
+        &mut self,
+        region: RegionRef,
+        curves: Vec<Curve>,
+        tolerance: f64,
+    ) -> Result<Option<FaceId>> {
+        with_face_env(self, region.0, |k, b, fenv| {
+            crate::topology::brep::p8::create_planar_face_with_exact_3d_curves(
+                k,
+                b,
+                Some(region.1),
+                &curves,
+                tolerance,
+                fenv,
+            )
+        })
+    }
     /// Create a wire, consuming its curve on success.
     fn wire(&mut self, brep: BrepId, curve: &mut Option<Curve>) -> Result<EdgeId> {
         let input = curve
@@ -169,13 +188,16 @@ pub trait PrimitiveAccess: SweepAccess {
     /// A skin wall retains the ordinary continuity splits, and also splits at drawn
     /// section vertices whose turn exceeds [`SKIN_CORNER_ANGLE_DEG`]. `vertices` contains
     /// the exact line-to-line loop breaks mapped to the surface's V parameters; fitted
-    /// span joints and knots across sections must not introduce additional walls.
+    /// span joints and knots across sections must not introduce additional walls. A wall
+    /// within `leave_out_lines`' distance of one straight line gets no face when that is given,
+    /// and its surface goes on the list, after the number of `faces` made before it.
     fn skin_faces(
         &mut self,
         brep: BrepId,
         surface: Surface,
         domain: Extent2d,
         vertices: &[f64],
+        leave_out_lines: Option<(f64, &mut Vec<(usize, Surface)>)>,
         faces: &mut Vec<FaceId>,
     ) -> Result<()> {
         faces.clear();
@@ -188,6 +210,7 @@ pub trait PrimitiveAccess: SweepAccess {
                 ContinuityType::G1,
                 Some(SKIN_CORNER_ANGLE_DEG),
                 vertices,
+                leave_out_lines,
                 fenv,
             )
         })?;

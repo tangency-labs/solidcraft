@@ -1,0 +1,1 @@
+boolean: an intersection that came back as its first body whole, though that body reaches outside the second, is refused (a torus and a block a hair deep in its top whose side runs through the torus's axis) (#31834)

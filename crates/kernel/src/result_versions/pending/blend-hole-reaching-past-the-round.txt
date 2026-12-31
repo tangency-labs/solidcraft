@@ -1,0 +1,1 @@
+blend: a round or a chamfer of a wall's foot beside a hole that reaches out further than it keeps the hole open over the hole's own top (#38494)

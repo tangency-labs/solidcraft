@@ -158,7 +158,7 @@ impl Document {
             .map(|id| {
                 let p = placed(id)?;
                 let basis = p.anchor.view().and_then(|v| drawing.resolve_view(v).ok().map(|r| r.basis));
-                Ok(p.anchor.end(&mut lookup, basis.as_ref()))
+                Ok(p.anchor.end(&mut lookup, drawing, basis.as_ref()))
             })
             .collect()
     }

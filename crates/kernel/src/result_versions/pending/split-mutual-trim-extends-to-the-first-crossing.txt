@@ -1,0 +1,1 @@
+split: a Mutual Trim or Surface Fillet that extends a round sheet to the other one no longer keeps a second piece on the far side of the axis (#41326)

@@ -1,0 +1,1 @@
+make: a cut in a sheet metal part that runs into the relief beside a flange's end leaves no strip past the cut, and a flange added later stops at the cut

@@ -1,0 +1,1 @@
+split: a plane only just farther inside a torus's top than the intersection tolerance, past it in the middle between its two crossings with the tube's circle but not a quarter of the way in, cuts the torus in both circles, where the result was refused (#31834)

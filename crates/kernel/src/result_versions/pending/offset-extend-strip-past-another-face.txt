@@ -1,0 +1,1 @@
+offset: Surface Extend up to a face, a plane or curves reaches its target where the extension's far edge ends on another part of the surface, where it could stop short without a warning, and is refused there where the target crosses only part of its way (#38955)

@@ -14,7 +14,9 @@ use solidcraft_doc::Document;
 use solidcraft_doc::joints::{Joint, JointKind};
 
 use super::analysis::{MAX_BUDGET_S, checked_pairs, part_place, set_aside_intended};
-use super::contact_sweep::{ContactGeometry, Gap, MAX_INTERSECTIONS, MemberKey, member_pair, out_of_intersections, ran_out};
+use super::contact_sweep::{
+    ContactGeometry, Gap, GapAccuracy, GapWork, GivenUp, MAX_INTERSECTIONS, MemberKey, member_pair, out_of_intersections, ran_out,
+};
 use super::{drive_with_contact, joint_id, value};
 use crate::cmd::joints::coupling_words;
 use crate::params::{bad, bool_, num};
@@ -30,13 +32,13 @@ pub const SWEEP_DOC: &str = "joint: id|name; from, to: its value the sweep runs 
      of the design), or contact_sets?: true (the pairs of the design's contact sets); exclude_pairs?: [[a, b]] (skip pairs \
      by occurrence id or name, including descendants, or placed body name; occurrences take precedence); budget_s?: seconds (at most 86400; past them \
      the sweep stops with what it found; its work is then not capped. Without it the work caps, 4096 samples, 64 bisection \
-     steps and 500 million triangle tests, stop it the same way); report_gaps?: bool (the nearest gap at \
+     steps and 500 million geometry work checks, stop it the same way); report_gaps?: bool (the nearest gap at \
      every sample, default false); apply?: bool (leave the design where the sweep stopped; default false: the design is not \
      changed) → stopped_at (the last value clear of contact, or where a loop or limit stopped it; null: it reached `to`), \
      stopped_by: {a, b, at: [x,y,z] (where they touch, world), a_part, b_part: {component, path: [occurrence names], path_ids} \
      (where each touching body sits)} | \"loop\" | \"limit\" | \"budget\" (stopped_at: the last value checked clear) | null, \
      samples: [{value, min_gap_mm?, pair?, parts?}], min_gap? (report_gaps: {part: {mm, at_value, to}}, the nearest each part came to another), unit, gap_method \
-     (\"mesh\": distances between the tessellations), gap_tolerance_mm (how far those can be off: 0 when every face is flat), \
+     (\"brep\": solid gaps; \"mesh\": at least one pair used contact triangles), gap_tolerance_mm (largest gap error allowance), \
      pairs (checked), touching_at_start: [[a, b]] (pairs already touching at `from`, such as parts joined face to face or a door \
      on its frame: these stop it only once they pass into each other deeper than they start), touching_parts (where their \
      bodies sit), turning_in_place: [[a, b]] (pairs of touching_at_start with bodies that only turned about their own axis of \
@@ -63,6 +65,8 @@ pub const FIND_LIMITS_DOC: &str = "joint: id|name; index? (one value; default ev
 const MAX_SAMPLES: usize = 4096;
 /// Most bisection steps: each halves the bracket around the first contact.
 const MAX_BISECTIONS: usize = 64;
+/// What a sweep names as run out when these left the bracket wider than `refine`.
+const OUT_OF_BISECTIONS: &str = "bisections";
 /// Most clear samples a sweep keeps to find where a pair touching at its start begins to pass
 /// into the other, with their exact shared volume: the earliest half (with the start) and the
 /// latest half.
@@ -76,9 +80,8 @@ const MAX_EXACT_BOOLEANS: usize = 48;
 type Onset = (Arc<Document>, f64, Option<&'static str>);
 /// Most gap work over a whole sweep (see `ContactGeometry::gaps`).
 const MAX_WORK: usize = 500_000_000;
-/// Most gap work each side of a limit search takes: a whole turn of curved pins passing into each
-/// other costs about 20 M a sample, some 500 samples a turn (a few seconds). A 32-bit build, the
-/// web, takes half what its `usize` holds, so the work it adds up can still pass it.
+/// Most gap work each side of a limit search takes. A 32-bit build, the web, takes half
+/// what its `usize` holds, so the work it adds up can still pass it.
 const FIND_WORK: usize = {
     let most = MAX_WORK.saturating_mul(40);
     if most > usize::MAX / 2 { usize::MAX / 2 } else { most }
@@ -114,6 +117,7 @@ struct Swept {
     /// The last value clear of contact (or where a loop or limit stopped it), and what stopped
     /// it; `None`: it reached `to`.
     stop: Option<(f64, Stop)>,
+    last_checked: f64,
     samples: Vec<SweepSample>,
     nearest: BTreeMap<String, Nearest>,
     touching: Vec<[String; 2]>,
@@ -126,9 +130,25 @@ struct Swept {
     /// Pairs of parts passing into each other at the start deeper than a touch: (a, b, mm).
     overlapping: Vec<(String, String, f64)>,
     pairs: usize,
-    chord: f64,
+    gap_accuracy: GapAccuracy,
+    /// The pairs of bodies left to their triangles, as the solid search ran out of work on them.
+    given_up: GivenUp,
     /// The design where it stopped.
     doc: Arc<Document>,
+}
+
+impl Swept {
+    fn limit_stop(&self) -> Option<(f64, Stop)> {
+        // A contact can be known farther along the sweep even when refinement ran out of work:
+        // its last clear value is not a limit. Out of `bisections` it is one: the contact was
+        // halved in on for as many steps as a value has digits, and only the drive's placement
+        // noise is wider than `refine`.
+        if self.ran_out.is_some_and(|why| why != OUT_OF_BISECTIONS) {
+            let clear = self.stop.as_ref().map_or(self.last_checked, |(value, _)| *value);
+            return Some((clear, Stop::Other(Why::Budget)));
+        }
+        self.stop.clone()
+    }
 }
 
 /// The joint a command sweeps: its id, name and kind (a rigid joint is refused).
@@ -236,7 +256,7 @@ pub(super) fn sweep(s: &mut Session, p: &Value) -> Result<Value> {
     // listed apart, with why.
     let intended = set_aside_intended(s, &mut geometry);
     let sweep = Sweep { id, index, from, to, step, refine, report_gaps, budget, deadline, free: false };
-    let r = run(s, geometry, sweep, cmd)?;
+    let r = run(s, geometry, sweep, GivenUp::new(), cmd)?;
 
     let applied = apply && !Arc::ptr_eq(&r.doc, &s.doc);
     if applied {
@@ -288,8 +308,8 @@ pub(super) fn sweep(s: &mut Session, p: &Value) -> Result<Value> {
         stopped_by,
         samples: r.samples,
         refine_mm: refine,
-        gap_method: "mesh",
-        gap_tolerance_mm: r.chord,
+        gap_method: r.gap_accuracy.method(),
+        gap_tolerance_mm: r.gap_accuracy.error,
         pairs: r.pairs,
         touching_at_start: r.touching,
         touching_parts: r.touching_parts,
@@ -344,6 +364,9 @@ pub(super) fn find_limits(s: &mut Session, p: &Value) -> Result<Value> {
     let turn = std::f64::consts::TAU;
     let mut values = Vec::with_capacity(indices.len());
     let mut first: Option<Swept> = None;
+    let mut accuracy = GapAccuracy::default();
+    // A pair the solid search ran out of work on is not searched again by the sweeps after it.
+    let mut given_up = GivenUp::new();
     for index in indices {
         let angle = kind.is_angle(index);
         let shown = |v: f64| if angle { v.to_degrees() } else { v };
@@ -357,24 +380,37 @@ pub(super) fn find_limits(s: &mut Session, p: &Value) -> Result<Value> {
             None if !paired => Some(1f64.to_radians()),
             None => None,
         };
-        let side = |to: f64| {
+        let mut side = |to: f64| {
             if !angle && !paired {
                 return Ok(None);
             }
             let sweep = Sweep { id, index, from: c, to, step, refine, report_gaps: false, budget: FIND_WORK, deadline: None, free: true };
-            Ok::<_, EngineError>(Some(run(s, geometry.clone(), sweep, cmd)?))
+            let mut swept = run(s, geometry.clone(), sweep, std::mem::take(&mut given_up), cmd)?;
+            given_up = std::mem::take(&mut swept.given_up);
+            Ok::<_, EngineError>(Some(swept))
         };
         // (value, what stopped it) for each side; `None` value: no limit that side. An angle is
         // searched a turn up, then down to a turn below where that stopped: a span of at most a
         // turn, each side checked (a motion link can make the way down differ from the way up).
         let up = side(c + range)?;
-        let up_stop = up.as_ref().and_then(|u| u.stop.clone());
-        let down = side(if angle { up_stop.as_ref().map_or(c, |(u, _)| *u) - turn } else { c - range })?.and_then(|d| d.stop);
+        let up_stop = up.as_ref().and_then(Swept::limit_stop);
+        let upper_limit = up_stop.as_ref().filter(|(_, by)| *by != Stop::Other(Why::Budget)).map_or(c, |(u, _)| *u);
+        let down = side(if angle { upper_limit - turn } else { c - range })?;
+        for sweep in up.iter().chain(&down) {
+            accuracy.include(sweep.gap_accuracy);
+        }
+        let down = down.as_ref().and_then(Swept::limit_stop);
         let turned = |v: f64| (Some(v), Stop::Other(Why::Turn));
         let (min, max) = match (angle, up_stop, down) {
             (true, None, None) => (turned(c - turn / 2.0), turned(c + turn / 2.0)),
-            (true, None, Some((d, by))) => ((Some(d), by), turned(d + turn)),
-            (true, Some((u, by)), None) => (turned(u - turn), (Some(u), by)),
+            (true, None, Some((d, by))) => {
+                let upper = if by == Stop::Other(Why::Budget) { c + turn } else { d + turn };
+                ((Some(d), by), turned(upper))
+            }
+            (true, Some((u, by)), None) => {
+                let lower = if by == Stop::Other(Why::Budget) { c - turn } else { u - turn };
+                (turned(lower), (Some(u), by))
+            }
             (_, up, down) => {
                 let found = |stop: Option<(f64, Stop)>| stop.map_or((None, Stop::Other(Why::Range)), |(v, by)| (Some(v), by));
                 (found(down), found(up))
@@ -400,8 +436,8 @@ pub(super) fn find_limits(s: &mut Session, p: &Value) -> Result<Value> {
         name,
         values,
         refine_mm: refine,
-        gap_method: "mesh".into(),
-        gap_tolerance_mm: first.as_ref().map_or(0.0, |f| f.chord),
+        gap_method: accuracy.method().into(),
+        gap_tolerance_mm: accuracy.error,
         pairs: first.as_ref().map_or(0, |f| f.pairs),
         touching_at_start: first.as_ref().map(|f| f.touching.clone()).unwrap_or_default(),
         overlapping_at_start: first
@@ -417,8 +453,9 @@ pub(super) fn find_limits(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Drive the value `sw` names from `sw.from` toward `sw.to` on a copy of `s`, checking the pairs
-/// of `geometry` at each sample, and bisect the first contact.
-fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Result<Swept> {
+/// of `geometry` at each sample, and bisect the first contact. The pairs in `given_up` are measured
+/// on their triangles from the start.
+fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, given_up: GivenUp, cmd: &str) -> Result<Swept> {
     let Sweep { id, index, from, to, step, refine, report_gaps, budget, deadline, free } = sw;
     let (dofs, angle) =
         s.doc.assembly.joints.iter().find(|j| j.id == id).map(|j| (j.kind.dofs().len(), j.kind.is_angle(index))).ok_or_else(|| bad(cmd, "joint"))?;
@@ -451,7 +488,7 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
     let scale = geometry.scale();
     // Nearer than this is touching (well below any `refine`).
     let touch = 1e-6 * scale;
-    let mut work = 0usize;
+    let mut work = GapWork::after(given_up, budget);
     // Pairs touching where the sweep starts (parts joined face to face, a door on its frame)
     // stop it only when their penetration grows beyond the margin for the pair:
     // a door resting on its frame cannot sweep through it. Each pair of their
@@ -460,17 +497,17 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
     // A work cap stops the sweep with what it found (#5963): `ran` names the one that ran out.
     let mut ran: Option<&'static str> = None;
     let place = |g: &ContactGeometry, i: usize| part_place(&s.doc, g.body_path(i));
-    let Some(start) = within(geometry.gaps(&t, touch, &mut work, budget), &mut ran)? else {
-        return Ok(unchecked(from, ran, &geometry, t.doc.clone()));
+    let Some(start) = within(geometry.gaps_within(&t, touch, &mut work), &mut ran)? else {
+        return Ok(unchecked(from, ran, &geometry, work, t.doc.clone()));
     };
     let touching: BTreeSet<(MemberKey, MemberKey)> = start.iter().map(|g| member_pair(&g.a.0, &g.b.0)).collect();
     let touching_names: Vec<[String; 2]> = start.iter().map(|g| [g.a.1.clone(), g.b.1.clone()]).collect();
     let touching_parts: Vec<[PartPlace; 2]> = start.iter().map(|g| [place(&geometry, g.bodies.0), place(&geometry, g.bodies.1)]).collect();
     let resting = geometry.take_pairs(|x, y| touching.contains(&member_pair(x, y)));
     let rest_depth = if resting.has_pairs() {
-        match within(resting.depths(&t, &mut work, budget, Some(touch)), &mut ran)? {
+        match within(resting.depths(&t, &mut work.spent, budget, Some(touch)), &mut ran)? {
             Some(d) => d,
-            None => return Ok(unchecked(from, ran, &geometry, t.doc.clone())),
+            None => return Ok(unchecked(from, ran, &geometry, work, t.doc.clone())),
         }
     } else {
         Vec::new()
@@ -544,7 +581,7 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
         None => {
             let mut end = t.scratch();
             drive_to(&mut end, to)?;
-            let (n, allowed) = geometry.samples_within(&t, &end).map_err(|e| match e {
+            let (n, allowed) = geometry.samples_within(&t, &end.doc).map_err(|e| match e {
                 EngineError::BadParams { msg, .. } => bad(cmd, format!("{msg} (or give a `step`)")),
                 e => e,
             })?;
@@ -561,12 +598,12 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
 
     let mut samples: Vec<SweepSample> = Vec::new();
     let mut nearest: BTreeMap<String, Nearest> = BTreeMap::new();
-    let mut record = |t: &Session, v: f64, work: &mut usize, geometry: &ContactGeometry| -> Result<()> {
+    let mut record = |t: &Session, v: f64, work: &mut GapWork, geometry: &ContactGeometry| -> Result<()> {
         if !report_gaps {
             samples.push(SweepSample { value: shown(v), gap: None });
             return Ok(());
         }
-        let gaps = geometry.gaps(t, f64::INFINITY, work, budget)?;
+        let gaps = geometry.reported_gaps(t, work)?;
         let gap = match gaps.first() {
             Some(g) => SampleGap {
                 min_gap_mm: Some(g.mm),
@@ -602,14 +639,14 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
         Some(now > start + layer)
     };
     // The contact met, and for a pair touching where the sweep starts, which of `resting`'s pairs.
-    let contact = |t: &Session, work: &mut usize, geometry: &ContactGeometry| -> Result<Option<(Gap, Option<usize>)>> {
-        if let Some(g) = geometry.gaps(t, touch, work, budget)?.into_iter().next() {
+    let contact = |t: &Session, work: &mut GapWork, geometry: &ContactGeometry| -> Result<Option<(Gap, Option<usize>)>> {
+        if let Some(g) = geometry.contact_gap(t, touch, work)? {
             return Ok(Some((g, None)));
         }
         if !resting.has_pairs() {
             return Ok(None);
         }
-        let depths = resting.depths_but(t, work, budget, touch, |i| unchanged(i, &t.doc))?;
+        let depths = resting.depths_but(t, &mut work.spent, budget, touch, |i| unchanged(i, &t.doc))?;
         // Pairs their brackets prove deeper first, then those the brackets leave open. An
         // intersection that failed stops the sweep ("intersections") only when no pair is found.
         let pairs = || depths.iter().zip(&rest_depth).enumerate().filter_map(|(i, (d, start))| d.map(|d| (i, d, start, margin(i))));
@@ -629,8 +666,13 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
             return Err(out_of_intersections());
         }
         let Some((i, (a, b))) = deeper.and_then(|i| resting.members(i).map(|m| (i, m))) else { return Ok(None) };
-        // Where: the nearest points of those bodies (passing into each other, at no gap).
-        let at = resting.only(i).gaps(t, touch, work, budget)?.into_iter().next().map_or((Vec3::ZERO, Vec3::ZERO), |g| g.at);
+        // The penetration has already proved contact. Look for its position
+        // with the remaining work and retain the stop when that work runs out.
+        let at = match resting.only(i).gaps_within(t, touch, work) {
+            Ok(gaps) => gaps.into_iter().next().map_or((Vec3::ZERO, Vec3::ZERO), |g| g.at),
+            Err(error) if ran_out(&error).is_some() => (Vec3::ZERO, Vec3::ZERO),
+            Err(error) => return Err(error),
+        };
         Ok(Some((Gap { a, b, mm: 0.0, at, bodies: resting.pair_bodies(i).unwrap_or_default() }, Some(i))))
     };
     let out_of_time = || deadline.is_some_and(|d| web_time::Instant::now() >= d);
@@ -645,8 +687,8 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
     // the earliest and the latest kept (`KEPT_STEPS`) were. The step the volume first grows in is
     // found among them, then halved, each try driven from its clear side as the bisection above (a
     // drive across many steps could put a closed loop on its other branch).
-    // `None`: nothing found, so the meshes' answer stands (the pair's faces are all flat, so the
-    // meshes were exact; no more volume at the end than at the start; an intersection failed
+    // `None`: nothing found, so the first stop stands (the pair's faces are all flat;
+    // no more volume at the end than at the start; an intersection failed
     // before the step was found; the step lies among the samples let go, where the last clear one
     // kept can be far short of it). Otherwise the stop, a placement found clear within that step,
     // with the budget that left it short of `refine`, if one did.
@@ -719,7 +761,7 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
                 None => return Ok(Some((lo.0, lo.1, Some("intersections")))),
             }
         }
-        Ok(Some((lo.0, lo.1, Some("bisections"))))
+        Ok(Some((lo.0, lo.1, Some(OUT_OF_BISECTIONS))))
     };
     // Keep the earliest and latest reached poses for the exact onset search, only
     // while a pair with a curved face touches at the start.
@@ -783,7 +825,7 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
                     }
                 }
                 if ran.is_none() && geometry.travel(&lo_doc, &hi_doc)? > refine {
-                    ran = Some("bisections");
+                    ran = Some(OUT_OF_BISECTIONS);
                 }
                 // The pair the meshes caught is not always the first to go in: of the pairs
                 // touching at the start, the one whose exact onset comes first stops it, also when
@@ -824,7 +866,7 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
                 }
                 // The meshes' bracket not halved to `refine` ("bisections") says less than a pair
                 // left unchecked, and nothing once an exact onset has replaced that bracket.
-                let open = ran.is_none() || ran == Some("bisections");
+                let open = ran.is_none() || ran == Some(OUT_OF_BISECTIONS);
                 if let Some((j, (doc, v, short))) = onset {
                     (lo_doc, lo_v, refined_to) = (doc, v, Some(v));
                     if open {
@@ -836,7 +878,7 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
                     t.doc = lo_doc.clone();
                     if let (Some((a, b)), Some(bodies)) = (resting.members(j), resting.pair_bodies(j)) {
                         (hit.a, hit.b, hit.bodies) = (a, b, bodies);
-                        if let Some(g) = resting.only(j).gaps(&t, f64::INFINITY, &mut 0, budget).ok().and_then(|g| g.into_iter().next()) {
+                        if let Some(g) = onset_gap(&resting, j, &t, &mut work, budget) {
                             hit.at = g.at;
                         }
                     }
@@ -891,7 +933,7 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
     // or work cap that leaves a pair unchecked is reported: the sweep's end was not checked against
     // every pair.
     let checks_end = keep_steps && refined_to.is_none() && matches!(stop, None | Some((_, Stop::Other(Why::Limit | Why::Loop))));
-    let depths = if checks_end { within(resting.depths_but(&t, &mut work, budget, touch, |i| unchanged(i, &t.doc)), &mut ran)? } else { None };
+    let depths = if checks_end { within(resting.depths_but(&t, &mut work.spent, budget, touch, |i| unchanged(i, &t.doc)), &mut ran)? } else { None };
     if let Some(depths) = depths {
         let end = (t.doc.clone(), reached(&t));
         let (placements, gap) = reached_steps(&early, &late, let_go, end);
@@ -925,12 +967,7 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
             t.doc = doc;
             // Where that pair is nearest: with no cutoff and a work count of its own (one pair,
             // within the budget), so it is found even when the sweep's work ran out.
-            let at = resting
-                .only(i)
-                .gaps(&t, f64::INFINITY, &mut 0, budget)
-                .ok()
-                .and_then(|g| g.into_iter().next())
-                .map_or(Vec3::ZERO, |g| (g.at.0 + g.at.1) * 0.5);
+            let at = onset_gap(&resting, i, &t, &mut work, budget).map_or(Vec3::ZERO, |g| (g.at.0 + g.at.1) * 0.5);
             let (a_part, b_part) = (place(&resting, bodies.0), place(&resting, bodies.1));
             stop = Some((v, Stop::Contact { a: a.1, b: b.1, at: [at.x, at.y, at.z], a_part: Box::new(a_part), b_part: Box::new(b_part) }));
             refined_to = Some(v);
@@ -952,8 +989,12 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
             turning.push([a.1, b.1]);
         }
     }
+    if !report_gaps {
+        work.accuracy.error = work.accuracy.error.max(geometry.gap_precision());
+    }
     Ok(Swept {
         stop,
+        last_checked: lo_v,
         samples,
         nearest,
         touching: touching_names,
@@ -962,9 +1003,19 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
         ran_out: ran,
         overlapping: overlapping.into_values().collect(),
         pairs,
-        chord: geometry.chord(),
+        gap_accuracy: work.accuracy,
+        given_up: work.given_up,
         doc: t.doc,
     })
+}
+
+/// Locate an already proved contact independently of the sweep's work count.
+fn onset_gap(geometry: &ContactGeometry, i: usize, s: &Session, sweep: &mut GapWork, budget: usize) -> Option<Gap> {
+    let mut work = GapWork::after(std::mem::take(&mut sweep.given_up), budget);
+    let gaps = geometry.only(i).gaps_within(s, f64::INFINITY, &mut work);
+    sweep.accuracy.include(work.accuracy);
+    sweep.given_up = work.given_up;
+    gaps.ok()?.into_iter().next()
 }
 
 /// `Ok(Some(x))`, or `Ok(None)` where a work cap ran out: `ran` then names it.
@@ -982,9 +1033,12 @@ fn within<T>(r: Result<T>, ran: &mut Option<&'static str>) -> Result<Option<T>> 
 }
 
 /// A sweep a work cap stopped before it checked anything: at `from`.
-fn unchecked(from: f64, ran: Option<&'static str>, geometry: &ContactGeometry, doc: Arc<Document>) -> Swept {
+fn unchecked(from: f64, ran: Option<&'static str>, geometry: &ContactGeometry, work: GapWork, doc: Arc<Document>) -> Swept {
+    let GapWork { accuracy: mut gap_accuracy, given_up, .. } = work;
+    gap_accuracy.error = gap_accuracy.error.max(geometry.gap_precision());
     Swept {
         stop: Some((from, Stop::Other(Why::Budget))),
+        last_checked: from,
         samples: Vec::new(),
         nearest: BTreeMap::new(),
         touching: Vec::new(),
@@ -993,7 +1047,28 @@ fn unchecked(from: f64, ran: Option<&'static str>, geometry: &ContactGeometry, d
         ran_out: ran,
         overlapping: Vec::new(),
         pairs: geometry.pair_count(),
-        chord: geometry.chord(),
+        gap_accuracy,
+        given_up,
         doc,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_contact_found_beyond_an_unfinished_limit_is_not_a_limit_at_the_clear_value() {
+        let s = Session::default();
+        let geometry = ContactGeometry::of_sets(&s, &[]).unwrap();
+        let mut sweep = unchecked(0.0, Some("work"), &geometry, GapWork::new(0), s.doc.clone());
+        let contact = Stop::Contact { a: "Moving".into(), b: "Fixed".into(), at: [0.0, 0.0, 10.0], a_part: Box::default(), b_part: Box::default() };
+        sweep.stop = Some((0.0, contact.clone()));
+        assert_eq!(sweep.limit_stop(), Some((0.0, Stop::Other(Why::Budget))));
+        sweep.stop = Some((-1.99, contact.clone()));
+        for finished in [None, Some(OUT_OF_BISECTIONS)] {
+            sweep.ran_out = finished;
+            assert_eq!(sweep.limit_stop(), Some((-1.99, contact.clone())), "{finished:?}");
+        }
     }
 }

@@ -385,3 +385,97 @@ fn bench_five_thousand_placements_a_thousand_joints() {
     println!("| drag_group, N=5000, J=1000 (elements visited) | {before} | {after} | {:.0}x |", before as f64 / after as f64);
     assert!(after * 1000 < before);
 }
+
+fn free_drag_scene() -> Session {
+    let mut fixed = joint(5, 2, 3, false);
+    fixed.flip = true;
+    let mut s = session(vec![component(1, 0)], vec![occurrence(2, 1, 0, true), occurrence(3, 1, 0, false), occurrence(4, 1, 0, false)], vec![fixed]);
+    s.doc_mut().next_id = 6;
+    s.refresh();
+    s
+}
+
+fn drag_and_count(s: &mut Session) -> usize {
+    use crate::cmd::joints::solve_counts;
+    solve_counts::take();
+    let reply = s.execute("occurrence.drag", &serde_json::json!({"path":[4], "at":[0,0,0], "point":[0,1,0]})).unwrap();
+    assert_eq!(reply["moved"], serde_json::json!([4]));
+    solve_counts::take().0
+}
+
+#[test]
+fn dragging_a_free_copy_keeps_the_solution_of_other_copies() {
+    for capture in [false, true] {
+        let (mut s, mut full) = (free_drag_scene(), free_drag_scene());
+        if capture {
+            for session in [&mut s, &mut full] {
+                session.execute("assemble.begin", &serde_json::json!({})).unwrap();
+            }
+        }
+        for step in 1..=3 {
+            full.joints_settled = None;
+            assert_eq!(drag_and_count(&mut full), 1);
+            let solves = drag_and_count(&mut s);
+            if step > 1 {
+                assert_eq!(solves, 0, "step {step}, capture {capture}");
+            }
+            assert_eq!(s.doc.occurrences, full.doc.occurrences);
+            assert_eq!(s.doc.assembly, full.doc.assembly);
+            assert_eq!(s.joint_issues(), full.joint_issues());
+            assert_eq!(s.model.resolved_occurrences(), full.model.resolved_occurrences());
+            assert_eq!(s.model.resolved_joints(), full.model.resolved_joints());
+            assert_eq!(s.model.param_errors, full.model.param_errors);
+            if capture {
+                assert!(s.model.is_current(&s.doc));
+                assert!(s.model.fingerprinted_for(&s.doc));
+            }
+            assert_eq!(s.doc.features.len(), usize::from(capture));
+            assert_eq!(s.occurrence_placement(&[4]).unwrap().local[3][1], f64::from(step));
+            assert_eq!(s.occurrence_placement(&[2]).unwrap().local, IDENTITY);
+        }
+    }
+}
+
+#[test]
+fn a_free_drag_requires_a_clean_ordinary_solve() {
+    let mut s = free_drag_scene();
+    drag_and_count(&mut s);
+    s.joints_placed();
+    assert_eq!(drag_and_count(&mut s), 1, "a drive can hold values");
+    s.doc_mut().assembly.joints[0].offset = 3.0;
+    assert_eq!(drag_and_count(&mut s), 1, "a placement input changed");
+    assert_eq!(s.occurrence_placement(&[3]).unwrap().local[3][2].abs(), 3.0);
+    assert_eq!(drag_and_count(&mut s), 1, "the previous solve moved a part");
+    assert_eq!(drag_and_count(&mut s), 0);
+    s.doc_mut().assembly.contact_all = true;
+    s.refresh();
+    assert_eq!(drag_and_count(&mut s), 1, "contact is outside this proof");
+
+    let mut s = free_drag_scene();
+    s.doc_mut().occurrences.push(occurrence(6, 1, 0, false));
+    s.doc_mut().next_id = 7;
+    s.doc_mut().configs.columns.push(solidcraft_doc::config::Column::SuppressOccurrence(6));
+    s.doc_mut().configs.suppressed_occurrences.insert(6);
+    s.refresh();
+    assert!(s.doc.inactive_pattern_occurrences().contains(&6));
+    drag_and_count(&mut s);
+    assert_eq!(drag_and_count(&mut s), 1, "a configuration suppresses another copy");
+}
+
+#[test]
+fn a_captured_drag_requires_stationary_joint_endpoints() {
+    let mut s = free_drag_scene();
+    s.execute("assemble.begin", &serde_json::json!({})).unwrap();
+    drag_and_count(&mut s);
+    s.remember_placement(crate::DragProof::Captured);
+    let input = s.captured_drag_inputs().unwrap();
+    assert!(input.assembly.joints.is_empty());
+    assert_eq!(s.doc.assembly.joints.len(), 1);
+    s.doc_mut().occurrences[1].base_transform = Some(IDENTITY);
+    s.remember_placement(crate::DragProof::Captured);
+    assert!(s.captured_drag_inputs().is_none());
+    s.doc_mut().occurrences[1].base_transform = None;
+    s.doc_mut().assembly.joints[0].b.occurrence = 4;
+    s.remember_placement(crate::DragProof::Captured);
+    assert!(s.captured_drag_inputs().is_none());
+}

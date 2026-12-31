@@ -1,0 +1,1 @@
+boolean: a thin extrude cut along a closed profile takes only its wall from a sheet made from surfaces, not the whole inside (#42830)

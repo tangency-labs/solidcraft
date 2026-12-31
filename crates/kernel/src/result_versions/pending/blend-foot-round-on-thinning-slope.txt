@@ -1,0 +1,1 @@
+blend: a fillet at the foot of a slope that thins out where it meets a round top builds again, as in 0.75.0: the ball stays on the slope and is not rolled onto its upper edge, which ends where the fillet does (#43614)

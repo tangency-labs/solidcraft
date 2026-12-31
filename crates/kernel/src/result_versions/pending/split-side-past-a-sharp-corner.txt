@@ -1,0 +1,1 @@
+split: a point to keep past a sharp corner of a cutting curve is on the corner's own side, so a trim keeps the piece it is in; the pieces of Split Face keep their names (#37148)

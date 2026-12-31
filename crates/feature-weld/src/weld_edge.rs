@@ -54,6 +54,7 @@
 use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2};
 
+use solidcraft_kernel::api::topology::TopoLoop;
 use solidcraft_kernel::bead::End;
 use solidcraft_kernel::curves as curve;
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
@@ -284,8 +285,9 @@ pub enum EdgeNotice {
     /// The cap was asked `asked` wide, wider than the plates' stack: it spans the stack, `spans` wide.
     Wider { asked: f64, spans: f64 },
     /// The cap turns a corner of the path at `at` (as [`EdgeCorners::of`] it): the Weld panel
-    /// draws it to be clicked (pg2 W2).
-    Corner { at: [f64; 3] },
+    /// draws it to be clicked (pg2 W2). `rounds`: [`EdgeCorner::Round`] turns it otherwise than
+    /// [`EdgeCorner::Wrap`] (not over a fold of the parts, W128).
+    Corner { at: [f64; 3], rounds: bool },
 }
 
 /// An edge weld's body, and what the user should know about it.
@@ -408,7 +410,7 @@ pub fn edge_weld_cornered(weld: &EdgeWeld, ends: [EdgeEnd; 2], asked: impl Into<
         let (_, t1) = laid[joint - 1].tangents();
         let (t2, _) = laid[joint].tangents();
         let corner = asked.of(b);
-        told.push(EdgeNotice::Corner { at: b });
+        told.push(EdgeNotice::Corner { at: b, rounds: true });
         let middle = affine::apply_point(&affine::rotation([0.0; 3], n, angle / 2.0)?, t1);
         let r = wide * (1.0 + (angle.abs() / 2.0).det_tan()) + height + 1.0;
         let sec = section(joint - 1);
@@ -1440,7 +1442,7 @@ pub fn edge_welds_joined(runs: Vec<EdgeRun>, corners: impl Into<EdgeCorners>) ->
                     Meeting::Touching => {}
                     Meeting::Turned(made) => {
                         turns.extend(made.into_iter().map(|turn| (i, turn)));
-                        told.push((i, EdgeNotice::Corner { at }));
+                        told.push((i, EdgeNotice::Corner { at, rounds: false }));
                     }
                 }
                 joined[i][ei] = true;
@@ -1637,16 +1639,15 @@ fn end_face(cap: &Body, out: [f64; 3], at: [f64; 3]) -> Result<Option<usize>> {
     Ok(None)
 }
 
-/// The outline of record face `face` of `body` as profile curves, in its loop's order. None: the
-/// face is not bounded by one loop of edges.
+/// The outline of face `face` of `body` as profile curves, in its loop's order. None: the face is
+/// not bounded by one loop of edges, or the kernel gives no curve for one of them.
 fn outline(body: &Body, face: usize) -> Result<Option<Vec<Curve>>> {
-    let record = body.try_record()?;
-    let Some(f) = record.faces.get(face) else { return Ok(None) };
-    let [solidcraft_kernel::api::record::brep::Loop::Edges { edges }] = &f.loops[..] else { return Ok(None) };
+    let Some(loops) = body.topology().face_loops(face) else { return Ok(None) };
+    let [TopoLoop::Edges(edges)] = &loops[..] else { return Ok(None) };
     let mut out = Vec::new();
-    for used in edges {
-        let Some(edge) = record.edges.get(used.edge as usize) else { return Ok(None) };
-        out.extend(profiles::curve_pieces(edge.nurbs.as_ref().unwrap_or(&edge.curve), edge.interval)?);
+    for &(edge, _) in edges {
+        let Some(edge) = body.edge_exact(edge as usize) else { return Ok(None) };
+        out.extend(profiles::curve_pieces(edge.parameters(), edge.interval)?);
     }
     Ok(Some(out))
 }
