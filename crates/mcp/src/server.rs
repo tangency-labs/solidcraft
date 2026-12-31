@@ -1411,7 +1411,7 @@ impl Server {
         self
     }
     /// Confine the files tool calls may reach to `scope` (`None`: anywhere). `solidcraft-cli mcp`
-    /// always sets one unless started with `--allow-any-path` (docs/mcp.md).
+    /// sets one when started with `--allow-path` (docs/mcp.md).
     pub fn with_path_scope(mut self, scope: Option<PathScope>) -> Self {
         self.inner.tools().scope = scope;
         self

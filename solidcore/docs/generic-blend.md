@@ -1780,10 +1780,7 @@ given.
 - **A boss or cut standing inside a round's band is kept** (its walls carried down to the round),
   as the "keep features" option of common practice; letting the round take it is a future option.
 - **A partly selected tangent chain** rounds exactly the selected edges and ends at the smooth vertex
-  with a real End. A vertex where the edge bends, within the tangency tolerance, is smooth. Not where
-  three straight edges meet there at a flat end face, and the bend and the blended edge's angle with
-  that face are both more than the 2 degrees a tangent chain runs on over: the blend ends on that face,
-  as at a sharper bend, wherever that End fits on the edges (`blend_corner::end::bend`). At a smooth vertex, where
+  with a real End. A vertex where the edge bends, within the tangency tolerance, is smooth. Where
   the edge it runs on into turns towards the blend, the blend runs on past the vertex and out of the
   part instead, ending on the end face. Not where the bend first takes that edge to the far side of
   the blended edge continued, deeper than the face's zone tolerance: the part there stands across

@@ -1,7 +1,7 @@
 //! Drawing-time inference for the Line tool: while the next point is placed the
 //! cursor snaps to directions and places taken from the existing geometry (parallel or
-//! perpendicular to a line, on the extension of a line, tangent to a circle or arc, or through
-//! the centre of a circle or arc). A dashed guide and a label show it; placing the point adds
+//! perpendicular to a line, straight on from the line it starts at, on the extension of a line,
+//! tangent to a circle or arc, or through the centre of a circle or arc). A dashed guide and a label show it; placing the point adds
 //! the matching constraint.
 
 use cad_geom::det::DetMath;
@@ -26,6 +26,8 @@ pub enum Kind {
     Tangent,
     /// The new line passes through the centre of a circle or arc.
     Center,
+    /// The new line goes straight on from the end of the line it starts at (#27900).
+    Collinear,
     /// The 3-Point Arc's centre lands on an existing sketch point (`curve` is the point's id).
     ArcCentre,
 }
@@ -51,6 +53,7 @@ impl Inference {
             Kind::Perpendicular => "\u{22a5}",
             Kind::Extension => "Ext",
             Kind::Tangent => "T",
+            Kind::Collinear => "Col",
             Kind::Center | Kind::ArcCentre => "Ctr",
         }
     }
@@ -90,7 +93,7 @@ pub(crate) fn add_pending(i: Inference) {
 /// rather than being locked to a single point (`Tangent` from off-circle or rim/center `Center`).
 pub(crate) fn direction_line(sk: &Sketch, prev: Vec2, i: &Inference) -> Option<(Vec2, Vec2)> {
     match i.kind {
-        Kind::Parallel | Kind::Perpendicular => solidcraft_engine::sketch::unit_direction(prev, i.at).map(|dir| (prev, dir)),
+        Kind::Parallel | Kind::Perpendicular | Kind::Collinear => solidcraft_engine::sketch::unit_direction(prev, i.at).map(|dir| (prev, dir)),
         Kind::Extension => solidcraft_engine::sketch::unit_direction(i.guide.0, i.guide.1).map(|dir| (i.guide.0, dir)),
         Kind::Center if i.arg.is_none() => solidcraft_engine::sketch::unit_direction(prev, i.at).map(|dir| (prev, dir)),
         Kind::Tangent => {
@@ -353,11 +356,13 @@ fn from_sketch_line_inference(i: solidcraft_engine::sketch::LineInference) -> In
         solidcraft_engine::sketch::LineInferenceKind::Parallel => Kind::Parallel,
         solidcraft_engine::sketch::LineInferenceKind::Perpendicular => Kind::Perpendicular,
         solidcraft_engine::sketch::LineInferenceKind::Extension => Kind::Extension,
+        solidcraft_engine::sketch::LineInferenceKind::Collinear => Kind::Collinear,
     };
     Inference { kind, curve: i.curve, at: i.at, dist: i.dist, guide: i.guide, arg: None }
 }
 
-/// Line directions inferred from existing lines: parallel or perpendicular from `prev`.
+/// Line directions inferred from existing lines: parallel or perpendicular from `prev`, or
+/// straight on from a line that ends there.
 pub fn lines_directions(sk: &Sketch, prev: Vec2, lp: Vec2, tol: f64) -> Option<Inference> {
     keep(solidcraft_engine::sketch::infer_line_direction(sk, prev, lp, tol).map(from_sketch_line_inference))
 }
@@ -367,8 +372,8 @@ pub fn extension(sk: &Sketch, prev: Vec2, lp: Vec2, tol: f64) -> Option<Inferenc
     keep(solidcraft_engine::sketch::infer_line_extension(sk, prev, lp, tol).map(from_sketch_line_inference))
 }
 
-/// Directions and places from lines: parallel or perpendicular to a line (from `prev`), or on
-/// the extension of a line beyond its ends.
+/// Directions and places from lines: parallel or perpendicular to a line (from `prev`), straight
+/// on from a line that ends at `prev`, or on the extension of a line beyond its ends.
 pub fn lines(sk: &Sketch, prev: Vec2, lp: Vec2, tol: f64) -> Option<Inference> {
     let dir = lines_directions(sk, prev, lp, tol);
     let ext = extension(sk, prev, lp, tol);
@@ -397,6 +402,7 @@ pub fn commit(app: &mut SolveApp, line: &str, end: Vec2, end_arg: Option<&str>) 
             Kind::Parallel => ("sketch.constraint.parallel", json!({"a": i.curve, "b": line})),
             Kind::Perpendicular => ("sketch.constraint.perpendicular", json!({"a": i.curve, "b": line})),
             Kind::Tangent => ("sketch.constraint.tangent", json!({"a": i.curve, "b": line})),
+            Kind::Collinear => ("sketch.constraint.collinear", json!({"a": i.curve, "b": line})),
             Kind::Extension => ("sketch.constraint.coincident", json!({"a": format!("{line}.end"), "b": i.curve})),
             Kind::Center => ("sketch.constraint.coincident", json!({"a": format!("{}.center", i.curve), "b": line})),
             // Only the 3-Point Arc takes this one.
@@ -1013,6 +1019,56 @@ mod tests {
             "{:?}",
             sk.constraints
         );
+    }
+
+    /// #27900 in the app: a slanted line drawn on from its end, in the same chain or later, snaps
+    /// straight on and stays so by a Collinear constraint. With Infer constraints off it only lands
+    /// there.
+    #[test]
+    fn the_line_tool_goes_straight_on_from_a_slanted_lines_end() {
+        // The second line's end is a little off the first one's direction, and off the grid.
+        let points = [[0.0, 0.0], [17.0, 9.0], [37.5, 19.6]];
+        for (new_chain, infer) in [(false, true), (true, true), (false, false)] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+            h.call("ui.view", json!({"view": "top"}));
+            h.app.cam.distance = 120.0;
+            h.settle();
+            h.app.preferences.sketch_infer_constraints = infer;
+            h.step(&json!({"start": "sketch.line"})).unwrap();
+            for (n, at) in points.into_iter().enumerate() {
+                h.step(&json!({"move": {"sketch": at}})).unwrap();
+                h.frames(2);
+                if n == 2 {
+                    assert_eq!(crate::sketch_tools::current_snap_labels(), vec!["Col"]);
+                }
+                h.step(&json!({"click": {"sketch": at}})).unwrap();
+                h.frames(2);
+                if n == 1 && new_chain {
+                    h.step(&json!({"key": "Escape"})).unwrap();
+                    h.step(&json!({"start": "sketch.line"})).unwrap();
+                    h.step(&json!({"click": {"sketch": at}})).unwrap();
+                    h.frames(2);
+                }
+            }
+            h.step(&json!({"key": "Escape"})).unwrap();
+            let st = crate::open_meshing::session_world(&h.app.session);
+            let sk = &st.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+            let ends: Vec<(Vec2, Vec2)> = sk
+                .curves
+                .iter()
+                .filter_map(|c| match c.kind {
+                    CurveKind::Line { a, b } => Some((sk.point(a)?, sk.point(b)?)),
+                    _ => None,
+                })
+                .collect();
+            let [(a, b), (c, d)] = ends[..] else { panic!("two lines: {ends:?}") };
+            assert!(b.dist(c) < 1e-6 && d.x > c.x + 15.0, "{ends:?}");
+            assert!((b - a).cross(d - c).abs() < 1e-6 * (b - a).len() * (d - c).len(), "straight on: {ends:?}");
+            let held = sk.constraints.iter().any(|c| matches!(c.kind, solidcraft_engine::sketch::ConstraintKind::Collinear { .. }));
+            assert_eq!(held, infer, "{new_chain} {:?}", sk.constraints);
+        }
     }
 
     fn circle() -> Sketch {
