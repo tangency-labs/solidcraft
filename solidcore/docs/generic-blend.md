@@ -1547,6 +1547,16 @@ Tests: `blend_room.rs` `a_blend_ending_on_a_notch_s_round_wall_follows_it_below_
 `a_blend_ending_on_a_conical_notch_follows_it_below_the_notch_s_floor`,
 `a_blend_beside_a_notch_narrower_than_itself_does_not_run_on_past_it`.
 
+A concave round or equal chamfer along a straight edge between flat faces can end on a flat wall
+that turns smoothly into a curved one within its reach (the side of a bent sheet, just below its
+bend). Where its contact line on a face crosses that seam, it goes on past it and ends on the bend:
+its prism fills the air that stands over the part just behind that face, whose outline there is the wall
+and its bend (`blend::run_out::crosses_seams`, `RunOut::backing_slabs`). The part behind the
+edge's other face shows only the flat wall, whose plane carried on would stand out over a bend that
+turns away and stop short of one that turns out, so it does not back the fill. The wall may meet the
+edge square or at a slant. Test: `blend.rs`
+`an_inside_blend_wider_than_the_wall_below_its_bend_ends_on_the_bend`.
+
 A fixed-offset concave round whose rail runs into an adjoining concave wall is trimmed at its crease with
 that wall by the same construction. Every off-face run's exit and return must cross classified
 manifold edges locally concave at those parameters; whole-edge samples cannot establish this

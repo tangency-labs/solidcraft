@@ -228,6 +228,12 @@ pub struct RunOut {
     /// The faces its picks end on, each pick's start and end, for a strip's blends whose
     /// volume is not known ([`plan_past_overlapping_strips`]).
     pick_ends: [Option<[PickEnd; 2]>; 2],
+    /// On which of a concave edge's two faces, in the section's order, the blend's contact line
+    /// crosses the seam where the wall the edge ends on bends away ([`crosses_seams`]).
+    /// Where it does on one, only the part behind that face shows the bend, so that face alone
+    /// backs the fill: behind the other the wall is still flat, and the fill would end in its
+    /// plane carried on.
+    across_seam: [bool; 2],
     /// How near an end face's plane a vertex is on it ([`Takes::on_end`]).
     on_end: f64,
     /// Where set, the edge is a whole circle about this axis ([`crate::blend::rim_run_out`]):
@@ -676,10 +682,18 @@ pub struct BackingSlab {
 
 impl RunOut {
     /// The slabs behind a concave edge's two faces ([`BackingSlab`]), the first face's first;
-    /// none for a convex edge, and none for a face whose normal is not found.
+    /// none for a convex edge, and none for a face whose normal is not found. Only the slab of the
+    /// face that shows the end wall's bend, where the blend crosses one on that face alone.
     #[must_use]
     pub fn backing_slabs(&self) -> Vec<BackingSlab> {
-        self.slabs(2.0 * self.reach)
+        let mut slabs = self.slabs(2.0 * self.reach);
+        if let ([first, second], 2) = (self.across_seam, slabs.len()) {
+            if first != second {
+                slabs = slabs.split_off(usize::from(second));
+                slabs.truncate(1);
+            }
+        }
+        slabs
     }
 
     /// [`RunOut::backing_slabs`] only as deep as the blend needs (tangency-labs/solidcraft#38494):
@@ -856,9 +870,16 @@ impl RunOut {
     /// from the exact surfaces and edges. A face with an opening of its own beside the edge
     /// ([`RunOut::opening_clear_of_edge`]) is `false` too: the fill would cover that one without it.
     ///
+    /// Where the blend crosses a bend of the end wall on one of the two faces only, the other is
+    /// `true`: moved out, it would carry the wall's flat part on past the bend.
+    ///
     /// # Errors
     /// Those of the topology walks and of reading the surfaces, the normals and the vertices.
     pub fn backs_close_an_opening(&self, k: &Kernel, b: &mut Brep) -> Result<[bool; 2]> {
+        let [first, second] = self.across_seam;
+        if first != second {
+            return Ok([second, first]);
+        }
         let mut closes = [false; 2];
         let slabs = self.backing_slabs();
         let normals: Vec<Vec3> = slabs
@@ -4336,6 +4357,7 @@ pub fn plan_sized_chamfer_cut(
         cut_together: false,
         takes: None,
         pick_ends: [None; 2],
+        across_seam: [false; 2],
         on_end: tolerance,
         about: None,
         side: None,
@@ -5003,13 +5025,19 @@ fn plan_ending(
     let mut plans = Vec::new();
     let mut narrow = false;
     for (w, &d) in wedges.iter().zip(each) {
-        let Some(p) = one(w, kind, d, size, tolerance) else {
+        let Some(mut p) = one(w, kind, d, size, tolerance) else {
             return Ok(None);
         };
+        let across = if narrow_only {
+            crosses_seams(k, b, w, p.reach, tolerance)?
+        } else {
+            [false; 2]
+        };
+        p.across_seam = in_section_order(w, across);
         let crosses = narrow_only
             && match kind {
                 RunOutKind::Chamfer => narrow_end(k, b, w, p.reach, tolerance)?,
-                RunOutKind::Round => round_crosses_seam(k, b, w, p.reach, tolerance)?,
+                RunOutKind::Round => across != [false; 2],
             };
         if !fits(k, b, w, p.reach, tolerance, crosses)? {
             return Ok(None);
@@ -5579,6 +5607,16 @@ fn one_prism([a, c]: [&StraightWedge; 2], d: [f64; 2], apart: f64, tolerance: f6
 /// The most two unit directions may differ by for [`one_prism`] to take them as one.
 const ONE_PRISM_ANGLE: f64 = 1e-9;
 
+/// `of`, one for each of the faces of `w`, in the order the section takes them ([`one`]).
+fn in_section_order<T>(w: &StraightWedge, of: [T; 2]) -> [T; 2] {
+    let [first, second] = of;
+    if w.along.dot(w.into[0].cross(w.into[1])) < 0.0 {
+        [second, first]
+    } else {
+        [first, second]
+    }
+}
+
 /// [`plan`] for one wedge `w`, `d` the distance or radius, `size` the part's.
 pub(crate) fn one(
     w: &StraightWedge,
@@ -5593,11 +5631,7 @@ pub(crate) fn one(
     // the frame: x into one face, y square to it on the other face's side, x × y along the
     // edge, so the section runs counterclockwise in it: the face whose direction in turns
     // counterclockwise about the edge into the other's is taken first
-    let [i0, i1] = if w.along.dot(w.into[0].cross(w.into[1])) < 0.0 {
-        [w.into[1], w.into[0]]
-    } else {
-        w.into
-    };
+    let [i0, i1] = in_section_order(w, w.into);
     let y = w.along.cross(i0);
     // the direction into the second face, in the frame
     let (c, s) = (i1.dot(i0), i1.dot(y));
@@ -5688,6 +5722,7 @@ pub(crate) fn one(
         cut_together: false,
         takes: None,
         pick_ends: [None; 2],
+        across_seam: [false; 2],
         on_end: tolerance,
         about: None,
         side: None,
@@ -6225,21 +6260,23 @@ fn clear_of_line(span: Vec<H2>, a: Vec2, b: Vec2, near: f64) -> Option<bool> {
     Some(true)
 }
 
-/// A side of the inside corner runs across a flat end wall and on around
-/// a tangent bend. The rail is parallel to the picked edge, so its setback
-/// is the projection onto `into`, even when the wall cuts the edge obliquely.
-/// Past the seam a single planar cap would leave the rib and side disconnected.
-/// Require the continuation on the same support, at the actual end of this
-/// side, so an unrelated curved neighbour of the wall cannot trigger a fill.
-fn round_crosses_seam(
+/// For each face of the concave edge `w`, whether a blend's contact line on it, `reach` in from the
+/// edge, crosses the seam where the flat wall the edge ends on turns smoothly into a curved one.
+/// The rail is parallel to the picked edge, so its setback is the projection onto `into`, even when
+/// the wall cuts the edge obliquely. Past the seam a cap in the wall's plane would leave the bend: it
+/// would stand out over a wall that bends away, and stop short of one that bends out.
+/// Require the continuation on the same support, at the actual end of this side, so an unrelated
+/// curved neighbour of the wall cannot trigger a fill.
+fn crosses_seams(
     k: &Kernel,
     b: &mut Brep,
     w: &StraightWedge,
     reach: f64,
     tolerance: f64,
-) -> Result<bool> {
+) -> Result<[bool; 2]> {
+    let mut across = [false; 2];
     if !w.concave {
-        return Ok(false);
+        return Ok(across);
     }
     for (v, at) in w.vertices.into_iter().zip([w.start, w.end]) {
         for side in vertex::edges(b, v, None)? {
@@ -6247,11 +6284,12 @@ fn round_crosses_seam(
                 continue;
             }
             let faces = edge::faces(b, side, None)?;
-            let Some((_, into)) = w
+            let Some(((_, into), crosses)) = w
                 .faces
                 .into_iter()
                 .zip(w.into)
-                .find(|(f, _)| faces.contains(f))
+                .zip(&mut across)
+                .find(|((f, _), _)| faces.contains(f))
             else {
                 continue;
             };
@@ -6268,13 +6306,7 @@ fn round_crosses_seam(
             let Some(&wall) = faces.iter().find(|f| !w.faces.contains(f)) else {
                 continue;
             };
-            let Some(normal) = plane_normal(k, b, wall, tolerance)? else {
-                continue;
-            };
-            // A square end can keep its cap on the plane, even when it
-            // touches another round. Only an oblique side leaves that plane
-            // when the rail crosses the straight seam of the end wall.
-            if normal.dot(into).abs() <= IN_PLANE {
+            if plane_normal(k, b, wall, tolerance)?.is_none() {
                 continue;
             }
             // At a three-edge vertex the remaining face meets both the
@@ -6313,12 +6345,12 @@ fn round_crosses_seam(
                     )?
                     .0
                 {
-                    return Ok(true);
+                    *crosses = true;
                 }
             }
         }
     }
-    Ok(false)
+    Ok(across)
 }
 
 /// Whether a hole, a pocket, a boss or a rib stands in the band of the round of `radius` along

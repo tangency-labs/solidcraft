@@ -11816,6 +11816,105 @@ fn inside_round_ends_across_an_oblique_walls_tangent_seam() {
     }
 }
 
+/// The wall of a bent sheet (or of a block whose edge is rounded), stepped `gap` below where it
+/// bends: the step's inside corner runs square across the wall, so its ends lie on flat faces that
+/// turn smoothly into cylinders `gap` further up. `inner` is the radius inside the bend.
+fn stepped_below_its_bend(gap: f64, thick: f64, inner: Option<f64>) -> Body {
+    use solidcore_ops::{boolean::boolean, BooleanOp::Subtract};
+    all_fixes();
+    let round = |body: &Body, point, radius| {
+        let e = edge_at(body, point);
+        blend(body, Blend::Round, &[e], &[radius], &[], Corners::Filled).unwrap();
+    };
+    let cut = |body, tool| boolean(body, tool, Subtract).unwrap().unwrap();
+    let wall = make_box([0.0; 3], [122.0, 67.0, 133.0]).unwrap();
+    let hollow = make_box([-6.0, thick, -6.0], [134.0, 67.0, 139.0 - thick]).unwrap();
+    let wall = match inner {
+        Some(_) => cut(wall, hollow),
+        None => cut(
+            wall,
+            make_box([-6.0, thick, -6.0], [134.0, 67.0, 146.0]).unwrap(),
+        ),
+    };
+    round(&wall, [61.0, 0.0, 133.0], BENT_OUTSIDE);
+    if let Some(r) = inner {
+        round(&wall, [61.0, thick, 133.0 - thick], r);
+    }
+    let foot = 133.0 - BENT_OUTSIDE - gap;
+    cut(
+        wall,
+        make_box([-6.0, -6.0, foot], [54.6, 79.0, 133.0]).unwrap(),
+    )
+}
+
+/// The outside radius of the bend of [`stepped_below_its_bend`].
+const BENT_OUTSIDE: f64 = 24.7;
+
+/// An inside corner's round or chamfer wider than what is left of the wall below its bend: its
+/// contact line crosses the seams where the wall's two sides turn into the bend, square to them. The
+/// blend is as wide as the wall at every height, so it ends on the bend: at the height `v` over the
+/// step a round reaches `r - sqrt(r^2 - (r - v)^2)` along it and a chamfer `r - v`, and the wall
+/// there lies between the bend's two arcs. Such a round was refused naming the height of the seam,
+/// and such a chamfer ended in the planes of the wall's flat sides, with a ledge over the bend.
+#[test]
+fn an_inside_blend_wider_than_the_wall_below_its_bend_ends_on_the_bend() {
+    let quarter = std::f64::consts::FRAC_PI_2;
+    let arc = |r: f64, up: f64| (r * r - up * up).sqrt();
+    let sheet = (13.4, Some(BENT_OUTSIDE - 13.4));
+    let block = (41.0, None);
+    for ((thick, inner), kind) in [
+        (sheet, Blend::Round),
+        (block, Blend::Round),
+        (sheet, Blend::Chamfer),
+        (block, Blend::Chamfer),
+    ] {
+        for gap in [0.6, 1.7, 3.9] {
+            for r in [0.5, 2.1, 5.2, 9.1] {
+                let part = stepped_below_its_bend(gap, thick, inner);
+                let foot = 133.0 - BENT_OUTSIDE - gap;
+                let e = edge_at(&part, [48.6, thick / 2.0, foot]);
+                let v0 = volume(&part);
+                blend(&part, kind, &[e], &[r], &[], Corners::Filled)
+                    .unwrap_or_else(|e| panic!("{kind:?}, {thick} thick, gap {gap}, r {r}: {e}"));
+                assert!(part.check(CheckLevel::All).unwrap().is_valid());
+                // Simpson's rule in t, v = r (1 - sin t), on each side of the seam
+                let seam = det::asin((1.0 - gap / r).max(0.0));
+                let mut want = 0.0;
+                for (from, to) in [(0.0, seam), (seam, quarter)] {
+                    let n = 2000;
+                    let step = (to - from) / f64::from(n);
+                    for i in 0..=n {
+                        let t = from + f64::from(i) * step;
+                        let v = r * (1.0 - det::sin(t));
+                        let up = (v - gap).max(0.0);
+                        let outside = BENT_OUTSIDE - arc(BENT_OUTSIDE, up);
+                        let inside = match inner {
+                            Some(r) => thick + r - arc(r, up),
+                            None => thick,
+                        };
+                        let weight = match i {
+                            0 => 1.0,
+                            _ if i == n => 1.0,
+                            _ if i % 2 == 1 => 4.0,
+                            _ => 2.0,
+                        };
+                        let along = match kind {
+                            Blend::Chamfer => r - v,
+                            _ => r * (1.0 - det::cos(t)),
+                        } * (inside - outside);
+                        want += weight * along * r * det::cos(t) * step / 3.0;
+                    }
+                }
+                let added = volume(&part) - v0;
+                assert!(
+                    (added - want).abs() < 1e-9 * v0,
+                    "{kind:?}, {thick} thick, gap {gap}, r {r}: {added} {want}"
+                );
+            }
+        }
+    }
+}
+
 /// The groove's two top front edges chamfered 0.5 together (SolidCraft #12316): the kernel
 /// refuses each End at the groove (its side edge is a 0.017 sliver where the groove's chamfers
 /// meet), and both are carried on past it as one prism. Together they build what chamfering
