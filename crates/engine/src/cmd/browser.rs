@@ -5152,9 +5152,11 @@ fn redefine_sketch(s: &mut Session, p: &Value) -> Result<Value> {
     let placement = solidcraft_doc::EmbossFace::component_frame(&s.placed_document(), component, &author_path)?;
     let target = RedefineTarget { author_path, frame, placement };
     let later = later_plane(s, id, p, cmd)?;
+    let on_later_face = s.doc.later_face_plane(feature.kind.referenced_features(), id).is_some();
     let out = match later {
-        // In place, the sketch would stay where the plane was saved instead of following it.
-        Some(plane) if s.doc.later_face_plane(vec![plane], id).is_some() => redefine_after(s, id, plane, p, cmd, &target)?,
+        // In place, the sketch would stay where the plane was saved instead of following it. One
+        // that is on such a plane already, in a saved design, is still edited in place.
+        Some(plane) if !on_later_face && s.doc.later_face_plane(vec![plane], id).is_some() => redefine_after(s, id, plane, p, cmd, &target)?,
         later => match redefine_in_place(s, id, p, cmd, &target) {
             Ok(out) => out,
             // A construction plane made after the sketch may be built from features that come after

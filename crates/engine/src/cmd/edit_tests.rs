@@ -9387,6 +9387,9 @@ fn a_sketch_on_a_plane_on_a_face_that_comes_later_still_builds() {
     run(&mut s, "sketch.project", json!({"refs": [{"body": "Base"}]}));
     run(&mut s, "sketch.finish", json!({}));
     assert!(!failed_features(&s).contains(&"S"));
+    // Turned round, it stays where it is in the timeline.
+    run(&mut s, "sketch.redefine", json!({"sketch": "S", "plane": "P", "flip": true}));
+    assert_eq!(names_in_order(&s), ["Box1", "S", "Raise", "P"]);
 }
 
 /// Whether the plane is not built or not built yet is told apart also when the model before the
@@ -9433,7 +9436,7 @@ fn an_edit_onto_a_later_plane_on_a_face_does_not_freeze_the_feature_there() {
     run(&mut s, "construct.plane.offset", json!({"base": {"face": [30, 10, 10]}, "offset": 5, "name": "P"}));
     let params = json!({"bodies": ["Base"], "plane": "P"});
     let refused = s.execute("timeline.redefine", &json!({"feature": "M", "command": "solid.mirror", "params": params})).unwrap_err().to_string();
-    assert!(refused.contains("P comes after M in the timeline") || refused.contains("`P` is on a face and is not built"), "{refused}");
+    assert!(refused.contains("P comes after M in the timeline"), "{refused}");
     let reply = run(&mut s, "sketch.redefine", json!({"sketch": "S", "plane": "P"}));
     assert_eq!(names_in_order(&s)[1..], ["M", "P", "S"], "{reply}");
 }
