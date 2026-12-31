@@ -839,6 +839,26 @@ fn sketch_point_snaps_to_a_model_holes_woken_centre() {
     }
 }
 
+/// #9678: on a plane above a round part that stands on the origin, a click on the part's woken
+/// centre lands on the sketch's origin, where that centre projects to, seen from the side too.
+#[test]
+fn a_woken_centre_below_the_plane_lands_on_the_sketchs_origin() {
+    let mut h = Harness::new();
+    h.app.run("solid.cylinder", json!({"radius":12,"height":10,"base":[0,0,0],"body_name":"Round","operation":"new"})).unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY","offset":20})).unwrap();
+    h.call("ui.camera", json!({"target":[0,0,10],"yaw":-0.785,"pitch":0.9,"distance":120}));
+    h.settle();
+    h.app.start("sketch.circle.center");
+    step(&mut h, json!({"move":{"world":[12,0,10]}}));
+    assert!(!h.app.viewport.woken.points.is_empty(), "the rim wakes its centre");
+    step(&mut h, json!({"click":{"world":[0.4,0.3,10]}}));
+    step(&mut h, json!({"click":{"sketch":[-30,0]}}));
+    let world = h.app.session.world_state().unwrap();
+    let sketch = &world.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+    let Some(solidcraft_engine::sketch::CurveKind::Circle { c, .. }) = sketch.curves.first().map(|c| c.kind.clone()) else { panic!("a circle") };
+    assert!(sketch.points[c].pos.dist(Vec2::ZERO) < 1e-9, "{:?}", sketch.points[c].pos);
+}
+
 /// In a sketch, Shift targets a midpoint, so it doesn't keep the woken snap points the way it
 /// does in a dialog's point input (#11809): with Shift held, the pointer going from the hole's
 /// rim onto the box's top edge wakes the edge's points.

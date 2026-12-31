@@ -1,0 +1,50 @@
+{
+  "ar": {
+    "browser.manual_order": "الترتيب اليدوي",
+    "browser.name_asc": "الاسم من A إلى Z",
+    "browser.name_desc": "الاسم من Z إلى A",
+    "cmd.browser.name_order": "فرز المواضع حسب الاسم"
+  },
+  "de": {
+    "browser.manual_order": "Manuelle Reihenfolge",
+    "browser.name_asc": "Name von A bis Z",
+    "browser.name_desc": "Name von Z bis A",
+    "cmd.browser.name_order": "Platzierungen nach Namen sortieren"
+  },
+  "en": {
+    "browser.manual_order": "Manual order",
+    "browser.name_asc": "Name A to Z",
+    "browser.name_desc": "Name Z to A",
+    "cmd.browser.name_order": "Sort Placements by Name"
+  },
+  "he": {
+    "browser.manual_order": "סדר ידני",
+    "browser.name_asc": "שם מ־A עד Z",
+    "browser.name_desc": "שם מ־Z עד A",
+    "cmd.browser.name_order": "מיון מופעים לפי שם"
+  },
+  "ja": {
+    "browser.manual_order": "手動順に戻す",
+    "browser.name_asc": "名前の昇順（A → Z）",
+    "browser.name_desc": "名前の降順（Z → A）",
+    "cmd.browser.name_order": "配置を名前順に並べ替え"
+  },
+  "ko": {
+    "browser.manual_order": "수동 순서",
+    "browser.name_asc": "이름 오름차순(A → Z)",
+    "browser.name_desc": "이름 내림차순(Z → A)",
+    "cmd.browser.name_order": "배치를 이름순으로 정렬"
+  },
+  "vi": {
+    "browser.manual_order": "Thứ tự thủ công",
+    "browser.name_asc": "Tên từ A đến Z",
+    "browser.name_desc": "Tên từ Z đến A",
+    "cmd.browser.name_order": "Sắp xếp vị trí theo tên"
+  },
+  "zh": {
+    "browser.manual_order": "手动顺序",
+    "browser.name_asc": "名称升序（A 到 Z）",
+    "browser.name_desc": "名称降序（Z 到 A）",
+    "cmd.browser.name_order": "按名称排列放置项"
+  }
+}

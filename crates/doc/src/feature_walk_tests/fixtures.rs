@@ -22,7 +22,8 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
     let sk = serde_json::to_value(solidcraft_sketch::Sketch::new()).unwrap();
     let extent = |n: &str| {
         json!({"distance": format!("{n}.distance"), "distance2": format!("{n}.distance2"), "start_offset": format!("{n}.start_offset"),
-            "taper": format!("{n}.taper"), "taper2": format!("{n}.taper2"), "to_offset": format!("{n}.to_offset")})
+            "taper": format!("{n}.taper"), "taper2": format!("{n}.taper2"), "to_offset": format!("{n}.to_offset"),
+            "profile_offset": format!("{n}.profile_offset")})
     };
     let fillet = |style: Value| json!({"type": "fillet", "edges": [o], "radius": "fillet.radius", "style": style});
     let pattern = |p: Value| json!({"type": "pattern", "features": [7], "pattern": p});
@@ -243,6 +244,11 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
             "sweep_options",
             json!({"type": "sweep", "sketch": 1, "profiles": {"type": "all"}, "path_sketch": 2, "path": ["l1"],
                 "orientation": {"direction": [0, 1, 0]}, "twist": "sweep.twist", "scale": "sweep.scale"}),
+        ),
+        (
+            "sweep_square_to_faces",
+            json!({"type": "sweep", "sketch": 1, "profiles": {"type": "all"}, "path_sketch": 2, "path": ["l1"],
+                "orientation": {"faces": {"body": "B", "faces": [o, o], "angle": "sweep.angle"}}, "twist": "sweep.twist"}),
         ),
         ("shell", json!({"type": "shell", "faces": [o], "thickness": "shell.thickness"})),
         ("dome", json!({"type": "dome", "face": o, "height": "dome.height"})),
@@ -536,7 +542,16 @@ pub(super) fn with_refs(name: &str, mut v: Value) -> Value {
     let o = [0, 0, 0];
     let tool = json!({"body": "B", "point": o});
     let extra = match name {
-        "extrude" | "extrude_thin" | "revolve" | "sweep" | "sweep_options" | "pipe" | "coil" | "cell_grid" | "solid_sweep" => {
+        "extrude"
+        | "extrude_thin"
+        | "revolve"
+        | "sweep"
+        | "sweep_options"
+        | "sweep_square_to_faces"
+        | "pipe"
+        | "coil"
+        | "cell_grid"
+        | "solid_sweep" => {
             json!({"targets": ["B"], "target_features": [7]})
         }
         "thicken" => json!({"body_features": [7], "targets": ["B"], "target_features": [8]}),

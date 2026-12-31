@@ -14,6 +14,7 @@ const OWN_LOOK: &str = "painted face";
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod rebind_tests;
+mod renamed_links;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -175,9 +176,11 @@ impl FaceAnchor {
 pub fn plane_face_anchor(plane: &PlaneRef) -> Option<&FaceAnchor> {
     match plane {
         PlaneRef::Face { anchor, .. } => anchor.as_deref(),
-        PlaneRef::Offset { base, .. } | PlaneRef::ThroughPoint { base, .. } | PlaneRef::AtAngle { base, .. } | PlaneRef::Flipped { base, .. } => {
-            plane_face_anchor(base)
-        }
+        PlaneRef::Offset { base, .. }
+        | PlaneRef::Attached { base, .. }
+        | PlaneRef::ThroughPoint { base, .. }
+        | PlaneRef::AtAngle { base, .. }
+        | PlaneRef::Flipped { base, .. } => plane_face_anchor(base),
         _ => None,
     }
 }
@@ -203,9 +206,11 @@ fn is_split_piece(state: &ModelState, body: &ModelBody, of: &str) -> bool {
 fn has_face_reference(plane: &PlaneRef) -> bool {
     match plane {
         PlaneRef::Face { .. } => true,
-        PlaneRef::Offset { base, .. } | PlaneRef::ThroughPoint { base, .. } | PlaneRef::AtAngle { base, .. } | PlaneRef::Flipped { base, .. } => {
-            has_face_reference(base)
-        }
+        PlaneRef::Offset { base, .. }
+        | PlaneRef::Attached { base, .. }
+        | PlaneRef::ThroughPoint { base, .. }
+        | PlaneRef::AtAngle { base, .. }
+        | PlaneRef::Flipped { base, .. } => has_face_reference(base),
         _ => false,
     }
 }
@@ -226,19 +231,41 @@ fn linked_face_at(old: &ModelBody, new: &ModelBody, name: &str, point: Vec3) -> 
     };
     let surface = old.body.face_exact(old_index)?;
     let region = new.body.exact_bounds().ok()?;
-    let tolerance = 1e-6;
-    // A lemon (a turned barrel's side, #34092) is compared by its exact surface, as before it was
-    // read as a torus.
-    let analytic = solidcraft_kernel::face_surface(&old.body, old_index).filter(|s| !s.is_lemon());
+    let analytic = analytic_surface(old, old_index);
     let mut candidates = (0..new.body.face_count()).filter(|&index| {
-        let same = match (analytic.as_ref(), solidcraft_kernel::face_surface(&new.body, index).filter(|s| !s.is_lemon())) {
-            (Some(a), Some(b)) => solidcraft_kernel::same_surface(a, &b, tolerance, &region),
-            _ => new.body.face_exact(index).is_some_and(|b| solidcraft_kernel::same_exact_surface(&surface, &b, tolerance)),
-        };
-        same && new.body.point_lies_on_face(index, point, tolerance).ok().flatten().is_some()
+        on_surface(analytic.as_ref(), &surface, new, index, analytic_surface(new, index).as_ref(), &region)
+            && new.body.point_lies_on_face(index, point, LINKED_FACE_TOLERANCE).ok().flatten().is_some()
     });
     let found = candidates.next()?;
     candidates.next().is_none().then_some(found)
+}
+
+/// How far apart two faces' surfaces, edges and points may lie for an update of a linked design to
+/// take one for the other.
+const LINKED_FACE_TOLERANCE: f64 = 1e-6;
+
+/// The analytic surface of face `face` of `b` that two linked faces are compared by: none for a
+/// lemon (a turned barrel's side, #34092), compared by its exact surface as before it was read as a
+/// torus.
+fn analytic_surface(b: &ModelBody, face: usize) -> Option<solidcraft_kernel::FaceSurface> {
+    solidcraft_kernel::face_surface(&b.body, face).filter(|s| !s.is_lemon())
+}
+
+/// Whether face `index` of `new` lies on the surface of a face of another body, within
+/// [`LINKED_FACE_TOLERANCE`] inside `region`: on `analytic`, that face's analytic surface, where
+/// `now`, face `index`'s ([`analytic_surface`]), is one too, else on `exact`, its exact surface.
+fn on_surface(
+    analytic: Option<&solidcraft_kernel::FaceSurface>,
+    exact: &solidcraft_kernel::api::FaceExact,
+    new: &ModelBody,
+    index: usize,
+    now: Option<&solidcraft_kernel::FaceSurface>,
+    region: &cad_geom::Aabb3,
+) -> bool {
+    match (analytic, now) {
+        (Some(a), Some(b)) => solidcraft_kernel::same_surface(a, b, LINKED_FACE_TOLERANCE, region),
+        _ => new.body.face_exact(index).is_some_and(|b| solidcraft_kernel::same_exact_surface(exact, &b, LINKED_FACE_TOLERANCE)),
+    }
 }
 
 /// The one face of `state` that `target` is, as an attachment finds it: by its certificate, since the
@@ -507,6 +534,12 @@ impl Document {
             match p {
                 PlaneRef::Face { anchor: Some(anchor), at, .. } => targets.push((anchor, *at)),
                 PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } => plane(base, depth + 1, targets),
+                PlaneRef::Attached { base, attachment } => {
+                    plane(base, depth + 1, targets);
+                    for point in attachment.refs_mut() {
+                        geometry(point, depth + 1, targets);
+                    }
+                }
                 PlaneRef::ThroughPoint { base, point } => {
                     plane(base, depth + 1, targets);
                     geometry(point, depth + 1, targets);
@@ -571,6 +604,7 @@ impl Document {
                 return false;
             };
             let old_doc = before_doc.unwrap_or(doc);
+            let mut moved = false;
             let mut certificate = || -> Result<(u64, Option<FaceCertificate>)> {
                 let missing = || {
                     let what = if linked { "linked face" } else { "face" };
@@ -624,6 +658,15 @@ impl Document {
                 } else {
                     indices
                 };
+                // A face with a number for its name is the one it was when it still lies on the
+                // same surface, in a file that names no faces: only there does the update match
+                // the numbered faces (`linked_face_numbers`).
+                if linked && ["face", "within"].iter().any(|of| name.starts_with(&format!("F{feature}:{of}:"))) {
+                    let was = crate::naming::faces_with_stem(old, &target.name);
+                    let same = |now: &usize| was.iter().any(|was| crate::linked_face_numbers::one_surface(&old.body, *was, &new.body, *now));
+                    let matched = doc.feature(feature).is_some_and(|f| f.link_faces.iter().all(Vec::is_empty));
+                    moved = !matched || !indices.iter().all(same);
+                }
                 let mut certificate = None;
                 for index in indices {
                     if !matches!(new.body.face_sources().and_then(|sources| sources.get(index)), Some(Some(solidcraft_kernel::FaceSource::Imported { producer: Some(id), .. })) if *id == feature)
@@ -643,7 +686,7 @@ impl Document {
                     target.certificate = certificate;
                     target.name = name;
                     target.origin_feature = feature;
-                    if linked && target.name.starts_with(&format!("F{feature}:face:")) {
+                    if moved {
                         warnings.push(format!("{label} refers to a linked face by its place in the file; check its attachment after this update"));
                     } else if linked && crate::naming::is_tie_numbered_link_face(&target.name, feature) {
                         warnings.push(format!(
@@ -1139,6 +1182,7 @@ impl Document {
                     Ok(note)
                 }
                 PlaneRef::Offset { base, .. }
+                | PlaneRef::Attached { base, .. }
                 | PlaneRef::ThroughPoint { base, .. }
                 | PlaneRef::AtAngle { base, .. }
                 | PlaneRef::Flipped { base, .. } => replace(doc, base, author, state, depth + 1),
@@ -1675,6 +1719,17 @@ impl Document {
             Some(saved) => self.attachment_face_indices(anchor, author, state, body, saved)?,
             None => self.anchored_face_indices(state, body, &anchor.target)?,
         };
+        // The attachment keeps its face. Where the point it was picked at lies on another
+        // feature's face now (a join that made one face of two parted again), it says so.
+        let moved_off = facing.and_then(|(_, at)| {
+            let to_body = crate::mat_inverse(&anchor.source_to_author(self, author, body).ok()?)?;
+            let other = crate::name_lookup::face_at_pick_instead(body, &indices, crate::apply_point(&to_body, at))?;
+            Some(crate::name_lookup::picked_on_another("face", &anchor.target.name, crate::naming::face_names(body).get(other)?))
+        });
+        let note = match (note, moved_off) {
+            (Some(note), Some(moved_off)) => Some(format!("{note}; {moved_off}")),
+            (note, moved_off) => note.or(moved_off),
+        };
         let first = indices.first().copied().ok_or_else(|| DocError::Unknown("attached face no longer exists".into()))?;
         let certificate = anchor.target.certificate.as_ref();
         let plane = self
@@ -1819,6 +1874,7 @@ impl Document {
                                 break;
                             }
                             PlaneRef::Offset { base: inner, .. }
+                            | PlaneRef::Attached { base: inner, .. }
                             | PlaneRef::ThroughPoint { base: inner, .. }
                             | PlaneRef::AtAngle { base: inner, .. }
                             | PlaneRef::Flipped { base: inner, .. } => base = inner,
@@ -1913,6 +1969,12 @@ fn collect_plane_anchors<'a>(p: &'a PlaneRef, depth: usize, out: &mut Vec<&'a Fa
     match p {
         PlaneRef::Face { anchor: Some(anchor), .. } => out.push(anchor),
         PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } => collect_plane_anchors(base, depth + 1, out),
+        PlaneRef::Attached { base, attachment } => {
+            collect_plane_anchors(base, depth + 1, out);
+            for point in attachment.refs() {
+                collect_geo_anchors(point, depth + 1, out);
+            }
+        }
         PlaneRef::ThroughPoint { base, point } => {
             collect_plane_anchors(base, depth + 1, out);
             collect_geo_anchors(point, depth + 1, out);
@@ -1971,6 +2033,12 @@ fn collect_plane_anchors_mut<'a>(p: &'a mut PlaneRef, depth: usize, out: &mut Ve
     match p {
         PlaneRef::Face { name, anchor: Some(anchor), .. } => out.push((name, anchor)),
         PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } => collect_plane_anchors_mut(base, depth + 1, out),
+        PlaneRef::Attached { base, attachment } => {
+            collect_plane_anchors_mut(base, depth + 1, out);
+            for point in attachment.refs_mut() {
+                collect_geo_anchors_mut(point, depth + 1, out);
+            }
+        }
         PlaneRef::ThroughPoint { base, point } => {
             collect_plane_anchors_mut(base, depth + 1, out);
             collect_geo_anchors_mut(point, depth + 1, out);
@@ -2247,14 +2315,21 @@ mod tests {
         let regions = crate::select_profiles(solved, &crate::ProfileSel::All).unwrap();
         let raw = solidcraft_kernel::extrude(&solved.plane, &regions, 0., 10.).unwrap();
         assert!(
-            crate::config::extrude_cap_bindings(solved, &raw, 0).is_none(),
+            crate::config::extrude_cap_bindings(solved, &raw, 0, None).is_none(),
             "exhausted certification work must leave the complete producer uncertified"
         );
-        let bindings = crate::config::extrude_cap_bindings(solved, &raw, 10_000_000).unwrap();
+        let bindings = crate::config::extrude_cap_bindings(solved, &raw, 10_000_000, None).unwrap();
         assert_eq!(bindings.iter().flatten().flatten().count(), 4, "two profiles each retain both exact caps within budget");
+        // Sides moved by a Profile Offset are looked up in the list of what each came from, twice for each of
+        // the 8 sides and 4 caps' 16 pieces, and a side drawn in several pieces is one comparison with the 8
+        // curves for each of them: with every piece listed three times, 24 x (2 x 24 + 3 x 8).
+        let pieces: Vec<_> = regions.iter().flat_map(|r| &r.outer.segs).flat_map(|s| [(*s, *s); 3]).collect();
+        let roles = crate::lineage::ThinWallRoles { moved: Some(pieces), ..Default::default() };
+        assert!(crate::config::extrude_cap_bindings(solved, &raw, 1727, Some(&roles)).is_none(), "the lookups are charged");
+        assert_eq!(crate::config::extrude_cap_bindings(solved, &raw, 1728, Some(&roles)), Some(bindings), "the same caps once they are paid for");
         let mut duplicate = raw.clone();
         duplicate.extend(raw);
-        let ambiguous = crate::config::extrude_cap_bindings(solved, &duplicate, 10_000_000).unwrap();
+        let ambiguous = crate::config::extrude_cap_bindings(solved, &duplicate, 10_000_000, None).unwrap();
         assert!(ambiguous.iter().flatten().all(Option::is_none), "duplicated profile identities cannot stamp ambiguous caps");
         let body = &state.bodies[0];
         let index = body
@@ -2277,6 +2352,59 @@ mod tests {
         if doc.resolve_face_anchor(&anchor, 0, &changed).is_ok() {
             let current = changed.body(&anchor.target.body).unwrap().mesh().bounds();
             assert!((current.min.x - bounds.min.x).abs() < 1e-9, "a same-role cap of the other profile must never replace the source");
+        }
+    }
+    /// A Profile Offset (#36512) changes no certificate: the caps and sides of the moved profile
+    /// stand for the curves they were drawn as, so a face a configuration colours, or a sketch on
+    /// a cap is attached to, is found again when an offset is added or changed.
+    #[test]
+    fn a_moved_profile_keeps_the_certificates_of_the_curves_it_was_drawn_as() {
+        use cad_values::Vec2;
+        let mut sketch = solidcraft_sketch::Sketch::new();
+        for square in [[0., 0., 30., 0., 30., 20., 0., 20.], [10., 5., 10., 12., 20., 12., 20., 5.]] {
+            let points: Vec<_> = square.chunks(2).map(|p| sketch.add_point(Vec2::new(p[0], p[1]), None).unwrap()).collect();
+            for edge in 0..4 {
+                sketch.add_line_pts(points[edge], points[(edge + 1) % 4], None).unwrap();
+            }
+        }
+        let certificates = |offset: Option<&str>| {
+            let mut doc = Document::default();
+            let source =
+                doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sketch.clone() }, None).unwrap();
+            let mut extent: crate::Extent = serde_json::from_value(serde_json::json!({"distance":"10"})).unwrap();
+            extent.profile_offset = offset.map(Into::into);
+            let kind = FeatureKind::Extrude {
+                thin: None,
+                sketch: crate::SketchId(source),
+                profiles: crate::ProfileSel::Indices { indices: vec![0] },
+                extent,
+                operation: crate::Operation::NewBody,
+                targets: vec![],
+                target_features: Vec::new(),
+            };
+            doc.add_feature(kind, None).unwrap();
+            let mut model = Model::new();
+            model.evaluate(&doc);
+            let state = model.state();
+            let sources = state.bodies[0].body.face_sources().unwrap();
+            // Without the planes, which the offset moves the sides' of.
+            let mut found: Vec<String> = sources
+                .iter()
+                .filter_map(|s| match s {
+                    Some(solidcraft_kernel::FaceSource::CertifiedExtrudeCap { sketch, high, outer, holes, .. }) => {
+                        Some(format!("cap {sketch} {high} {outer:?} {holes:?}"))
+                    }
+                    Some(solidcraft_kernel::FaceSource::CertifiedExtrudeSide { sketch, curve, .. }) => Some(format!("side {sketch} {curve}")),
+                    _ => None,
+                })
+                .collect();
+            found.sort();
+            found
+        };
+        let drawn = certificates(None);
+        assert_eq!(drawn.len(), 10, "eight sides and two caps: {drawn:?}");
+        for offset in ["0.4 mm", "-1 mm"] {
+            assert_eq!(certificates(Some(offset)), drawn, "{offset}");
         }
     }
     #[test]
