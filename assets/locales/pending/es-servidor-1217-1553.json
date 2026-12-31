@@ -1,0 +1,32 @@
+{
+  "es": {
+    "cmd.parameters.group.assign": "Asignar parámetro a grupo",
+    "cmd.parameters.group.create": "Nuevo grupo de parámetros",
+    "cmd.parameters.group.delete": "Eliminar grupo de parámetros",
+    "cmd.parameters.group.rename": "Cambiar nombre del grupo de parámetros",
+    "parameters.groups.name": "Nombre del grupo",
+    "parameters.groups.unassign": "Quitar del grupo",
+    "parameters.hierarchy.child": "Nuevo subgrupo",
+    "parameters.hierarchy.choose_group": "Se ha eliminado el grupo del borrador. Elige «Añadir parámetro» en otro grupo para continuar.",
+    "parameters.hierarchy.finish_draft": "Termina o descarta primero el borrador de parámetro actual.",
+    "parameters.hierarchy.move": "Mover grupo a",
+    "parameters.hierarchy.namespace": "Usar el nombre del grupo en las expresiones",
+    "parameters.hierarchy.namespace_kind": "Espacio de nombres",
+    "parameters.hierarchy.root": "Nivel superior",
+    "parameters.hierarchy.to_named": "Nombrados → {name}",
+    "ui.drawing_panel.annotation": "Anotación",
+    "ui.drawing_panel.as_sheet": "Como la hoja",
+    "ui.drawing_panel.end_closed_arrow": "Flecha cerrada",
+    "ui.drawing_panel.end_dot": "Punto",
+    "ui.drawing_panel.end_filled_arrow": "Flecha rellena",
+    "ui.drawing_panel.end_oblique": "Trazo oblicuo",
+    "ui.drawing_panel.end_open_arrow": "Flecha abierta",
+    "ui.drawing_panel.end_open_circle": "Círculo abierto",
+    "ui.drawing_panel.first_end": "Primer extremo",
+    "ui.drawing_panel.line_ends": "Extremos de línea",
+    "ui.drawing_panel.second_end": "Segundo extremo",
+    "ui.split_face_missing_target": "No se pudo restaurar una cara guardada. Borra la selección de caras y elige de nuevo las caras que dividir.",
+    "ui.step_export_instance_suffix": "La exportación STEP incluye el sufijo de índice de instancia (:1, :2)",
+    "ui.step_export_instance_suffix_help": "Conserva el sufijo de índice de instancia :1, :2 en los nombres de las instancias del ensamblaje STEP exportado. Desactivado: omite el sufijo final :n para conservar nombres base limpios en las herramientas CAE y de simulación posteriores."
+  }
+}

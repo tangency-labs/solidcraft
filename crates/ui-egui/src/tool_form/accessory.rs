@@ -1,6 +1,7 @@
 //! Shared controls for editable lists and parameter validation.
 use super::{Accessory, render};
 use crate::ui_kit as kit;
+use kit::BackingTooltipExt as _;
 
 /// Supply the transparent model picture and footprint to the kit's standard animated object view.
 pub(crate) fn register_model_preview(ctx: &egui::Context, resource: &str, image: Option<kit::PreviewImage>) {
@@ -22,16 +23,18 @@ pub(crate) fn register_choice_image(ctx: &egui::Context, key: &str, image: egui:
 pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_rect: &mut Option<egui::Rect>) -> bool {
     match control {
         Accessory::TextAction { label, value, hint, action, target, clicked } => {
+            // The box takes the whole row: a form is only as wide as its labels need, and the
+            // button beside it left a path a few letters wide (#43673).
             let response = kit::row(ui, label, |ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let button = kit::button(ui, action, kit::Button::Normal);
-                    super::visible_target(ui, target, button.rect);
-                    *clicked = button.clicked();
-                    kit::text_field_reserving(ui, value, hint, 0.0).1
-                })
-                .inner
+                let response = kit::text_field_reserving(ui, value, hint, 0.0).1;
+                if value.is_empty() { response } else { response.backing_on_hover_text(value.as_str()) }
             });
             *control_rect = Some(response.rect);
+            kit::row(ui, "", |ui| {
+                let button = kit::button(ui, action, kit::Button::Normal);
+                super::visible_target(ui, target, button.rect);
+                *clicked = button.clicked();
+            });
         }
         Accessory::IconChoice { label, options, selected } => {
             *control_rect = Some(kit::row(ui, label, |ui| kit::dropdown_icons(ui, id, selected, &options)).rect);
@@ -52,14 +55,31 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
                 .rect,
             );
         }
-        Accessory::FilteredChoice { label, value, placeholder, options, pending, highlighted } => {
-            let options: Vec<_> =
-                options.into_iter().map(|(name, target)| kit::SearchOption { label: name, value: name, handle: Some(target) }).collect();
+        Accessory::FilteredChoice { label, value, placeholder, options, pending, font_preview, highlighted } => {
+            fn shown(name: &str, font: bool) -> &str {
+                if font { crate::sketch_text::shown_family(name) } else { name }
+            }
+            let fonts = font_preview.is_some();
+            let options: Vec<_> = options
+                .into_iter()
+                .map(|(name, target)| kit::SearchOption { label: shown(name, fonts), value: name, handle: Some(target) })
+                .collect();
             let response = kit::row(ui, label, |ui| {
                 let state = ui.make_persistent_id(egui::IdSalt::new(id)).with("filter");
                 let mut filter = ui.data(|data| data.get_temp::<String>(state)).unwrap_or_default();
-                let current = if value.is_empty() { placeholder } else { value.as_str() };
-                if let Some(chosen) = kit::searchable_dropdown_fitting(ui, id, current, &mut filter, &options, pending, true) {
+                let current = if value.is_empty() { placeholder } else { shown(value.as_str(), fonts) };
+                let chosen = match font_preview {
+                    Some(kind) => {
+                        let builtin = match kind {
+                            solidcraft_ui_intent::form::FontPreview::Sketch => crate::font_preview::BuiltinFont::Sketch,
+                            solidcraft_ui_intent::form::FontPreview::Weld => crate::font_preview::BuiltinFont::Weld,
+                        };
+                        let mut preview = crate::font_preview::FontDropdownPreview::new(ui.ctx(), builtin, value.as_str());
+                        kit::searchable_dropdown_fitting_with_painter(ui, id, current, &mut filter, &options, pending, true, &mut preview)
+                    }
+                    None => kit::searchable_dropdown_fitting(ui, id, current, &mut filter, &options, pending, true),
+                };
+                if let Some(chosen) = chosen {
                     *value = chosen;
                     filter.clear();
                 } else if ui.is_enabled() {
@@ -74,7 +94,7 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
             return egui::ScrollArea::vertical()
                 .id_salt(id)
                 .max_height(kit::row_height() * visible_rows as f32)
-                .show(ui, |ui| render(ui, children))
+                .show(ui, |ui| super::render_fields(ui, children, None))
                 .inner;
         }
 
@@ -95,8 +115,9 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
             return kit::row(ui, label, |ui| if expression { kit::focused_field(ui, text) } else { kit::focused_text_field(ui, text, "") });
         }
         Accessory::GeometryPick(pick, outcome) => super::geometry_pick::show(ui, id, pick, outcome),
-        Accessory::Readouts { namespace, secondary_label, rows, chosen, hovered } => {
-            super::readouts::show(ui, id, namespace, secondary_label, &rows, chosen, hovered)
+        Accessory::Readouts { namespace, secondary_label, wrapped, rows, chosen, hovered, acted } => {
+            let mut events = super::readouts::Events { chosen, hovered, acted };
+            super::readouts::show(ui, id, namespace, secondary_label, wrapped, &rows, &mut events)
         }
         Accessory::ValidatedExpression { label, value, placeholder, warning, focused } => {
             let (entered, response) = kit::checked_row(ui, label, value, placeholder, warning);
@@ -158,7 +179,9 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
                 }
             });
         }
-        Accessory::List { items, selected, chosen, visible_rows } => super::catalog::list(ui, id, &items, selected, chosen, visible_rows),
+        Accessory::List { items, selected, chosen, activated, visible_rows } => {
+            super::catalog::list(ui, id, &items, selected, (chosen, activated), visible_rows)
+        }
         Accessory::SavedChoice { label, display, count, with_caption, active, selected, save } => {
             *control_rect = Some(kit::row(ui, label, |ui| {
                 let mut menu = |ui: &mut egui::Ui| {
@@ -212,7 +235,7 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
             }
         }
         Accessory::Managed { locked, children } => {
-            return kit::settings_locked_below(ui, locked, |ui| render(ui, children));
+            return kit::settings_locked_below(ui, locked, |ui| super::render_fields(ui, children, None));
         }
         Accessory::ColorWheel { label, rgb, activated } => {
             let size = egui::Vec2::splat(solidcraft_theme::Tokens::get().control_height);
@@ -220,6 +243,19 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
             crate::panel_runtime::register_content_focus(ui.ctx(), &response);
             *activated = response.clicked();
             *control_rect = Some(response.rect);
+        }
+        Accessory::ColorWheelToggle { label, caption, rgb, automatic, activated } => {
+            let size = egui::Vec2::splat(solidcraft_theme::Tokens::get().control_height);
+
+            kit::row(ui, label, |ui| {
+                ui.add_enabled_ui(!*automatic, |ui| {
+                    let response = kit::color_wheel_field(ui, size, rgb, solidcraft_ui_text::tr_by_id("sketch.brush_3d.custom_color"));
+                    crate::panel_runtime::register_content_focus(ui.ctx(), &response);
+                    *activated = response.clicked();
+                });
+
+                kit::checkbox(ui, caption, automatic);
+            });
         }
         Accessory::Paint { rgb, alpha, label, caption } => {
             kit::row(ui, label, |ui| {
@@ -234,16 +270,9 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
         Accessory::Swatches { items, chosen, dragged } => {
             use kit::BackingTooltipExt as _;
             kit::swatch_grid(ui, &items, |ui, item| {
-                let [r, g, b, a] = item.rgba;
                 ui.add_enabled_ui(item.enabled, |ui| {
-                    let response = kit::color_swatch(
-                        ui,
-                        ui.make_persistent_id(&item.key),
-                        egui::Color32::from_rgba_unmultiplied(r, g, b, a),
-                        item.selected,
-                        &item.tip,
-                        item.key.clone(),
-                    );
+                    let response =
+                        kit::color_swatch(ui, ui.make_persistent_id(&item.key), swatch_colour(item.rgba), item.selected, &item.tip, item.key.clone());
                     if let Some(target) = &item.target {
                         crate::scenario::publish_target(target, response.rect);
                     }
@@ -258,10 +287,27 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
                 .backing_on_hover_text(&item.tip);
             });
         }
+        Accessory::ColourGrid { items, chosen, own, own_selected, own_tip } => {
+            kit::centred_swatch_grid(ui, items.len() + 1, |ui, place| {
+                let Some(item) = items.get(place) else {
+                    kit::color_field_swatch(ui, own, own_selected, own_tip);
+                    return;
+                };
+                let response =
+                    kit::color_swatch(ui, ui.make_persistent_id(&item.key), swatch_colour(item.rgba), item.selected, &item.tip, item.key.clone());
+                if let Some(target) = &item.target {
+                    crate::scenario::publish_target(target, response.rect);
+                }
+                if response.clicked() {
+                    *chosen = Some(item.key.clone());
+                }
+            });
+        }
         Accessory::Checked { label, value, hint, flagged } => return kit::checked_expr_row(ui, label, value, hint, flagged),
         Accessory::WeldSize(section) => super::weld::size(ui, section),
         Accessory::WeldTexture { label, pattern, note } => super::weld::texture_row(ui, label, pattern, note),
         Accessory::SpotLooks { labels, selected } => super::weld::spot_looks(ui, labels, selected),
+        Accessory::WeldReferenceLine { dashed_below } => super::weld::reference_line(ui, dashed_below),
         Accessory::GroupHeading(label) => {
             kit::section_heading(ui, label);
         }
@@ -333,8 +379,13 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
             });
         }
         Accessory::CountedSection { label, expanded, count, children } => {
-            return kit::section_count(ui, id, label, expanded, Some(count), |ui| render(ui, children)).unwrap_or(false);
+            return kit::section_count(ui, id, label, expanded, Some(count), |ui| super::render_fields(ui, children, None)).unwrap_or(false);
         }
     }
     false
+}
+
+/// A swatch's colour: the design's or the library's own RGBA, drawn as it is.
+fn swatch_colour([r, g, b, a]: [u8; 4]) -> egui::Color32 {
+    egui::Color32::from_rgba_unmultiplied(r, g, b, a)
 }

@@ -31,6 +31,10 @@ pub struct PlanStats {
     /// each keeps its nodes at the rules' own level (valid, only finer), no face is refused, and
     /// the edge is named here with the coarser sampling's error.
     pub kept_strict: Vec<RefusedEdge>,
+    /// Edges of a narrow band whose finer sampling, to the band's width, failed: each keeps its
+    /// nodes at the rules' own level, so its chords may cross the band, and is named here with
+    /// the finer sampling's error.
+    pub kept_coarse: Vec<RefusedEdge>,
     /// Edges whose sampling stopped at a bound ([`EdgeCap`]) with a segment still wanting a
     /// split: their chords may lie off them by more than the tolerance (no refinement follows an
     /// edge's sampling), each named with the bound and how far its chords lie off.
@@ -112,9 +116,10 @@ pub struct CappedEdge {
     /// its length over the side asked, its turn over a quarter turn and over the facet angle
     /// (past 1 for a rule broken; a line's, its sides' length over the side asked).
     pub excess: f64,
-    /// The chord tolerance the edge was sampled to (mm).
+    /// The chord tolerance the edge was sampled to (mm); in a plan finer in a box, that of the chord
+    /// that takes the most of the tolerance of its own place.
     pub tol: f64,
-    /// Whether `sag` is within `tol`: the chords follow the curve, and only a side's length or
+    /// Whether every chord's sag is within the tolerance of its place (`tol`, without a box): the chords follow the curve, and only a side's length or
     /// turn is past its rule (as at a corner the facet angle never settles at, or a line).
     pub within: bool,
 }

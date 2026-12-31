@@ -558,34 +558,36 @@ fn wr_614_union_below_the_collapse_offsets_is_two_touching_solids() {
 }
 
 /// The narrow strip at d = 1e-6, on the collapse boundary (B's corner P0 and A's corner C
-/// 20.02 d = 2.002e-5 apart, just past the intersection tolerance 2e-5, so two points). An
-/// earlier imprint at this offset makes an edge 4 mm long with tolerance 8 (its curve dropped
-/// 4 mm off its face), a separate defect. The topology intersector cannot evaluate a point
-/// class of the face intersection on its face (no single nearest point on the face's
-/// surface), and `SetPointClassParameters` fails. C++ SMLib ignores that status and goes on
-/// with the point unevaluated; the fork passes it on (WR-658, tangency-labs/smlib e7ebc8d),
-/// so each Boolean is refused there, before any vertex tolerance is sized from the
-/// unevaluated point. No valid body is returned either way.
+/// 20.02 d = 2.002e-5 apart, just past the intersection tolerance 2e-5, so two points). The
+/// imprint makes one vertex of the two. The union is one valid solid: by hand its volume is
+/// 64 + 64 less the wedge the cubes share, 20.2 d^2 = 2e-11, and P0 with C, above and below, leave
+/// 14 of the cubes' 16 vertices. The intersection and the difference would each keep a face
+/// between two edges that coincide, so they are refused. Before #37969 all three were refused: an
+/// edge 4 mm long had been imprinted on a face it runs up to 4 mm outside of, read as inside from
+/// one end alone. That crossing is no longer drawn on the face.
 #[test]
-fn wr_614_strip_at_its_collapse_boundary_is_refused() {
-    use solidcore::SolidError;
-    for op in ["union", "intersection", "difference"] {
+fn wr_614_strip_at_its_collapse_boundary_unites_and_the_rest_is_refused() {
+    let mut k = Kernel::default();
+    let (a, b) = strip_cubes(&mut k, 1e-6);
+    let mut u = boolean_union(&mut k, a, b).unwrap();
+    assert_eq!(shape(&u), (12, 24, 14, 1, true));
+    assert_valid(&mut k, &mut u, "union");
+    let v = volume(&k, &mut u);
+    assert!((v - 128.0).abs() <= ACCURACY * 128.0, "union volume {v}");
+    for op in ["intersection", "difference"] {
         let mut k = Kernel::default();
         let (a, b) = strip_cubes(&mut k, 1e-6);
-        let r = match op {
-            "union" => boolean_union(&mut k, a, b),
-            "intersection" => boolean_intersection(&mut k, a, b),
-            _ => boolean_difference(&mut k, a, b),
+        let r = if op == "intersection" {
+            boolean_intersection(&mut k, a, b)
+        } else {
+            boolean_difference(&mut k, a, b)
         };
-        let Err(e @ SolidError::Failed(_)) = &r else {
+        let Err(e) = &r else {
             panic!("{op}: a refusal, got {:?}", r.map(|b| shape(&b)));
         };
         assert!(
-            e.operation()
-                == "intersect::point_class::PointClassification::compute_point_parameters"
-                && e.sm_status() == Some(1001)
-                && e.to_string().contains("no single nearest point"),
-            "{op}: {e:?}"
+            e.to_string().contains("two edges that coincide"),
+            "{op}: {e}"
         );
     }
 }
@@ -716,6 +718,20 @@ fn curved_strip_join_union_is_one_valid_solid() {
 /// the union is one valid manifold solid, every edge between two faces, and its volume is
 /// the operands' sum (they touch along the coincident faces and do not overlap), checked
 /// as in `curved_strip_join_union_is_one_valid_solid`.
+///
+/// tangency-labs/solidcraft#35485: the same join at G2 6 with the boss's cylinder at the
+/// radius it was constructed with, 12.90348790056394002 (the body and the kept part as the
+/// build made them then), and the body read back at 12.90348790056393291 joined to the same
+/// kept part. The two bodies differ only in the boss cylinder. At the constructed radius
+/// the surface/surface curve of the round's face A and the cylinder B leaves A's edge N0
+/// at the round's top (z = 0), dips 4.9e-4 into the band, comes back to N0 within the
+/// tolerance after 3.3e-3 and then runs down the band 5.2e-4 from the contact edge to A's
+/// edge N at its foot (z = −24): two intervals in A, joined at a point on N0, neither of
+/// which bounds a strip by itself (MEASURED). Read back, the same trace reaches the contact
+/// edge after 5e-3 and runs along it: one short interval, which bounds a strip by itself.
+/// The union was refused at the constructed radius ("the union deleted face 9 and the solid
+/// it bounded merged into the outside") and built read back; the curve's two intervals are
+/// now certified together as one crossing beside the contact edge and dropped.
 #[test]
 fn g2_band_join_union_is_one_valid_solid() {
     use solidcore::geom::attribute::AttributeStore as Store;
@@ -741,11 +757,27 @@ fn g2_band_join_union_is_one_valid_solid() {
         b.refresh_cached_topology();
         b
     };
-    let joins: [(&str, &[u8], &[u8]); 2] = [
+    let joins: [(&str, &[u8], &[u8]); 4] = [
         (
             "G2 6",
             include_bytes!("../../solidcore-kernel/tests/data/g2_band_join_body_6.smb"),
             include_bytes!("../../solidcore-kernel/tests/data/g2_band_join_kept_6.smb"),
+        ),
+        (
+            "G2 6, boss at its constructed radius",
+            include_bytes!(
+                "../../solidcore-kernel/tests/data/g2_band_join_body_6_built_radius.smb"
+            ),
+            include_bytes!(
+                "../../solidcore-kernel/tests/data/g2_band_join_kept_6_built_radius.smb"
+            ),
+        ),
+        (
+            "G2 6, boss read back 7e-15 smaller",
+            include_bytes!("../../solidcore-kernel/tests/data/g2_band_join_body_6_read_radius.smb"),
+            include_bytes!(
+                "../../solidcore-kernel/tests/data/g2_band_join_kept_6_built_radius.smb"
+            ),
         ),
         (
             "G2 7.5",
@@ -763,7 +795,7 @@ fn g2_band_join_union_is_one_valid_solid() {
         let body_v = enclose_volume(&k, &mut body, WIDTH).unwrap();
         let kept_v = enclose_volume(&k, &mut kept, WIDTH).unwrap();
 
-        let mut u = boolean_union(&mut k, body, kept).unwrap();
+        let mut u = boolean_union(&mut k, body, kept).unwrap_or_else(|e| panic!("{what}: {e}"));
         assert_eq!(shape(&u).3, 1, "{what}: one solid region");
         assert!(shape(&u).4, "{what}: manifold solid");
         // (no sliver left: every edge has two faces)

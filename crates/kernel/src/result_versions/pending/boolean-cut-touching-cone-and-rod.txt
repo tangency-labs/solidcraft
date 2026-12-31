@@ -1,1 +1,0 @@
-boolean: a cut across the contact line of a cone and rod keeps both pieces instead of dropping the cone (#34101)

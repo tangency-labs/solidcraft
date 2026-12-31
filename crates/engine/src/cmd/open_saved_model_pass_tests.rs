@@ -5,6 +5,7 @@
 use std::sync::{Arc, mpsc};
 
 use solidcraft_derive::json;
+use solidcraft_doc::display_quality::DisplayQuality;
 
 use crate::Session;
 
@@ -23,18 +24,29 @@ fn combined_row(n: usize) -> Session {
     s
 }
 
-/// A window showing `s`'s design and model, its rebuild beside it ended and not taken yet.
-fn rebuilt_beside(s: &Session) -> Session {
+/// A window showing `s`'s design and model, its rebuild beside it not started.
+fn window_on(s: &Session) -> Session {
     let mut shown = Session::with_model(s.doc.clone(), solidcraft_doc::Visibility::default(), s.model.clone());
     shown.set_background_checks(true);
     shown.mark_saved();
     shown.recheck = super::open_saved_model::Recheck::start(shown.doc.clone(), None, shown.model.state(), shown.validation());
+    shown
+}
+
+/// Run `shown`'s rebuild to its end, without taking it.
+fn end_rebuild(shown: &Session) {
     let (ended, wait) = mpsc::channel();
     shown.on_recheck_end(Arc::new(move || {
         let _ = ended.send(());
     }));
     shown.begin_recheck();
     wait.recv().unwrap();
+}
+
+/// A window showing `s`'s design and model, its rebuild beside it ended and not taken yet.
+fn rebuilt_beside(s: &Session) -> Session {
+    let shown = window_on(s);
+    end_rebuild(&shown);
     shown
 }
 
@@ -60,6 +72,37 @@ fn taking_the_rebuild_of_a_design_with_an_axis_keeps_its_model() {
     assert_eq!(shown.evaluation_count(), 1, "the model taken is evaluated once for the design");
     assert!(shown.already_refreshed(), "the model is refreshed for the design as it is");
     assert!(shown.background_checks(), "the window's refreshes leave their checks running again");
+}
+
+/// A window that asked for it takes the rebuild with its bodies' display meshes and plans made,
+/// at the quality it draws at, the placed copies' too: taken without them, it made every body's
+/// on its own thread, in the one frame that took the rebuild. A rebuild no window draws makes none.
+#[test]
+fn a_window_takes_the_rebuild_with_its_display_made() {
+    let mut s = combined_row(3);
+    s.execute("component.create", &json!({"name": "Part"})).unwrap();
+    s.execute("solid.cylinder", &json!({"radius": 3, "height": 5, "base": [0, 0, 0], "body_name": "Pin"})).unwrap();
+    s.execute("component.activate", &json!({"component": 0})).unwrap();
+    s.execute("occurrence.copy", &json!({"component": "Part", "translate": [100, 0, 0]})).unwrap();
+    let quality = DisplayQuality::Fine;
+    for asked in [true, false] {
+        let mut shown = window_on(&s);
+        if asked {
+            shown.draw_recheck_at(quality);
+        }
+        let before = shown.world_state().unwrap();
+        end_rebuild(&shown);
+        assert!(shown.settle_recheck(false).is_empty(), "the same bodies: nothing to say");
+        assert!(!shown.rechecking(), "taken");
+        let world = shown.world_state().unwrap();
+        assert!(!Arc::ptr_eq(&before, &world), "the bodies drawn are the rebuild's");
+        assert_eq!(world.bodies.len(), 4);
+        assert!(world.bodies.iter().any(|b| b.placed_definition().is_some()), "one is a placed copy");
+        for b in &world.bodies {
+            assert_eq!(b.plan_mesh_in_place_made(quality), asked, "{}: its plan and the plan's mesh", b.name);
+            assert!(!asked || b.mesh_in_place_made(), "{}: its reference mesh", b.name);
+        }
+    }
 }
 
 /// How many passes over the timeline taking the rebuild costs the window's thread, and how

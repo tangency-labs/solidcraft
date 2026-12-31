@@ -167,6 +167,11 @@ impl<H> State<H> {
         self.snapshot.as_ref()
     }
 
+    /// Update only settings committed outside the dialog, leaving pending edits cancellable.
+    pub fn snapshot_mut(&mut self) -> Option<&mut H> {
+        self.snapshot.as_mut()
+    }
+
     pub fn restore_error(&self) -> Option<&str> {
         self.restore_error.as_deref()
     }
@@ -459,7 +464,7 @@ fn place_search_cursor(ctx: &egui::Context, id: egui::Id, chars: usize) {
 /// Show the result's page with the matching row outlined, and leave search. The frame unfolds
 /// the window (`opened`), and the reveal's outline time starts when the row first draws, so the
 /// outline is still fresh on the page the window just unfolded to.
-fn open_result<S: Host>(host: &mut S, page: usize, label: &str, prefix: &str) {
+pub fn open_result<S: Host>(host: &mut S, page: usize, label: &str, prefix: &str) {
     host.result_opened(page);
     let window = host.window();
     window.opened = true;

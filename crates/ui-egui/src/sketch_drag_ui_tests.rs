@@ -252,6 +252,35 @@ fn a_viewport_drag_solves_the_sketch_live_and_rebuilds_the_model_on_release() {
     assert!(point(&h, "l1.start").dist(Vec2::new(5.0, 5.0)) < 1e-9);
 }
 
+/// #37132: with the undo history full, dragging a sketch point is still one undo step.
+#[test]
+fn a_point_drag_is_one_undo_step_with_a_full_history() {
+    let mut h = Harness::new();
+    run(&mut h, "sketch.create", json!({"plane": "XY"}));
+    run(&mut h, "sketch.line", json!({"points": [[5, 5], [25, 15]], "infer": false}));
+    let mut len = 0;
+    for i in 0.. {
+        run(&mut h, "parameters.add", json!({"name": format!("fill{i}"), "expression": "1 mm"}));
+        if h.app.session.undo.len() == len {
+            break;
+        }
+        len = h.app.session.undo.len();
+    }
+    assert!(len > 100, "the history filled up: {len}");
+    h.settle();
+    let last = h.app.session.undo.last().unwrap().doc.clone();
+    let (a, b) = (screen(&mut h, 5.0, 5.0), screen(&mut h, -3.0, -6.0));
+    let mut path = vec![a];
+    path.extend(steps(a, b, 8));
+    press_and_move(&mut h, &path);
+    release(&mut h, b);
+    assert!(point(&h, "l1.start").dist(Vec2::new(-3.0, -6.0)) < 0.1, "{:?}", point(&h, "l1.start"));
+    let undo = &h.app.session.undo;
+    assert!(std::sync::Arc::ptr_eq(&undo[undo.len() - 2].doc, &last), "one step on top of the last one before the drag");
+    run(&mut h, "edit.undo", json!({}));
+    assert!(point(&h, "l1.start").dist(Vec2::new(5.0, 5.0)) < 1e-9);
+}
+
 #[test]
 fn a_dragged_line_that_stops_short_stays_under_the_cursor_when_it_can_follow_again() {
     let mut h = Harness::new();
@@ -655,6 +684,58 @@ fn a_point_released_over_a_panel_does_not_snap_to_hidden_geometry() {
     assert_eq!(constraints(&h), before, "no snap to the hidden line: (points, constraints)");
 }
 
+/// A point and a spline's end that are both fixed can't be aligned by the spline's preview handle:
+/// the refused click leaves no handle line and no undo step, also once the undo history is full and
+/// no longer grows (#37132).
+#[test]
+fn a_refused_alignment_with_a_preview_handle_leaves_nothing_with_any_history() {
+    for full in [false, true] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        run(&mut h, "sketch.create", json!({"plane": "XY"}));
+        run(&mut h, "sketch.spline.fit_point", json!({"points": [[-40, 0], [-15, 8], [15, -4], [40, 6]]}));
+        run(&mut h, "sketch.line", json!({"points": [[-20, 25], [0, 32]], "infer": false}));
+        run(&mut h, "sketch.constraint.fix", json!({"entities": ["s1", "l1"]}));
+        run(&mut h, "sketch.options", json!({"snap": false, "show_dimensions": false, "show_constraints": false}));
+        let mut len = 0;
+        for i in 0..if full { 1000 } else { 0 } {
+            run(&mut h, "parameters.add", json!({"name": format!("fill{i}"), "expression": "1 mm"}));
+            if h.app.session.undo.len() == len {
+                break;
+            }
+            len = h.app.session.undo.len();
+        }
+        h.call("ui.view", json!({"view": "top"}));
+        h.call("ui.view", json!({"view": "fit"}));
+        let sid = h.app.session.active_sketch.unwrap();
+        let guide = {
+            let st = h.app.session.world_state().unwrap();
+            let sk = &st.sketch(sid).unwrap().sketch;
+            solidcraft_engine::view::spline_tangent_guides(sk, sk.curve_index("s1").unwrap()).remove(0)
+        };
+        h.app.session.selection = vec![Sel::SketchCurve { id: "s1".into(), sketch: None }];
+        h.settle();
+        let steps = |h: &Harness| -> Vec<_> { h.app.session.undo.iter().map(|s| std::sync::Arc::as_ptr(&s.doc)).collect() };
+        // Kept alive, so a step's address stays its own.
+        let _held = h.app.session.undo.clone();
+        let (before, redo) = (steps(&h), h.app.session.redo.len());
+        h.app.start("sketch.constraint.horizontal_vertical");
+        h.settle();
+        let on_handle = guide.fit + (guide.mirror - guide.fit) * 0.6;
+        for at in [Vec2::new(-20.0, 25.0), on_handle] {
+            let at = screen(&mut h, at.x, at.y);
+            press_and_move(&mut h, &[at]);
+            release(&mut h, at);
+        }
+        assert_eq!(h.app.tool.as_ref().unwrap().point_picks.len(), 1, "full {full}: the point is picked, the alignment refused");
+        assert!(h.app.status.as_ref().is_some_and(|s| s.2), "full {full}");
+        let sk = h.app.session.doc.sketch(sid).unwrap();
+        assert!(sk.curves.iter().all(|c| c.spline_handle_of.is_none()), "full {full}: no handle line stays");
+        assert!(steps(&h) == before, "full {full}: every undo step is still there, the oldest too");
+        assert_eq!(h.app.session.redo.len(), redo, "full {full}: nothing to redo");
+    }
+}
+
 /// #25717: Horizontal/Vertical accepts a fit-point spline's tangent handle whether picked after
 /// activating the tool (on stored or preview-only handles) or pre-selected alone or with Shift.
 #[test]
@@ -801,4 +882,54 @@ fn horizontal_vertical_accepts_spline_tangent_handles_from_viewport_and_preselec
         let sk = h.app.session.doc.sketch(sid).unwrap();
         assert!(sk.curves.iter().all(|c| c.spline_handle_of.is_none()), "undo restores preview-only spline");
     }
+}
+
+/// Ctrl+Tab with a sketch point held: the drag ends in its own design. It used to go on in the
+/// design that came in, moving its points and dropping its undo steps.
+#[test]
+fn a_point_drag_ends_with_its_design_when_another_tab_comes_in() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let design = |h: &mut Harness, x: f64| {
+        run(h, "sketch.create", json!({"plane":"XY"}));
+        run(h, "sketch.line", json!({"points":[[x,0],[x + 10.0,0]],"ids":["edge"],"infer":false}));
+        run(h, "sketch.options", json!({"snap":false}));
+    };
+    let top = |h: &mut Harness| {
+        h.call("ui.view", json!({"view":"top"}));
+        h.app.cam.distance = 60.0;
+        h.frames(3);
+    };
+    design(&mut h, 0.0);
+    crate::documents::new_tab(&mut h.app);
+    design(&mut h, -5.0);
+    // More undo steps than the first design has.
+    for y in [3.0, 6.0, 9.0] {
+        run(&mut h, "sketch.line", json!({"points":[[0.0,y],[8.0,y]],"infer":false}));
+    }
+    let other = (h.app.session.doc.to_json(), h.app.session.undo.len());
+    crate::documents::switch(&mut h.app, 0);
+    top(&mut h);
+    let undo = h.app.session.undo.len();
+    let a = screen(&mut h, 10.0, 0.0);
+    let b = screen(&mut h, 10.0, 4.0);
+    press_and_move(&mut h, &[a, a + (b - a) * 0.5, b]);
+    assert!(h.app.viewport.point_drag.is_some());
+    // What Ctrl+Tab runs, with the button still down.
+    run(&mut h, "view.next_tab", json!({}));
+    assert_eq!(h.app.docs.active, 1);
+    assert!(h.app.viewport.point_drag.is_none(), "the drag went on into the other design");
+    let c = b + egui::vec2(20.0, -20.0);
+    h.app.synthetic.push(egui::Event::PointerMoved(c));
+    play(&mut h);
+    release(&mut h, c);
+    assert_eq!(h.app.session.doc.to_json(), other.0, "the other design is as it was");
+    assert_eq!(h.app.session.undo.len(), other.1, "with its undo history");
+    crate::documents::switch(&mut h.app, 0);
+    top(&mut h);
+    assert!(point(&h, "edge.end").dist(Vec2::new(10.0, 4.0)) < 1e-6, "{:?}", point(&h, "edge.end"));
+    assert!(!h.app.session.model.is_stale(), "the model followed the drag");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
+    run(&mut h, "edit.undo", json!({}));
+    assert!(point(&h, "edge.end").dist(Vec2::new(10.0, 0.0)) < 1e-6);
 }

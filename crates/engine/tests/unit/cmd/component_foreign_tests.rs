@@ -429,6 +429,56 @@ fn a_material_the_source_design_defines_comes_along() {
     assert_eq!(s.doc.user_materials.len(), 2);
 }
 
+/// The friction and restitution of a material (`material.contact`) come along with it, whether a
+/// component or its bodies are pasted: a design material's under the name its copy gets, a
+/// built-in one's unless this design has its own. Two materials that differ only in friction are
+/// not the same.
+#[test]
+fn a_materials_contact_comes_along_from_another_design() {
+    let contact = |static_friction: f64| solidcraft_doc::ContactProperties { static_friction, dynamic_friction: 0.5, restitution: 0.1 };
+    let set = |s: &mut Session, material: &str, static_friction: f64| {
+        let p = json!({"material": material, "static_friction": static_friction, "dynamic_friction": 0.5, "restitution": 0.1});
+        run(s, "material.contact", p);
+    };
+    let mut source = design("Bracket");
+    let (_, at) = created(&mut source, "Part");
+    let bodies = ["Cube", "Pad", "Plain"];
+    for (i, body) in bodies.iter().enumerate() {
+        run(&mut source, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20 * i, 0, 0], "body_name": body}));
+    }
+    run(&mut source, "material.create", json!({"name": "Grip", "density_g_cm3": 1.2}));
+    run(&mut source, "material.assign", json!({"bodies": ["Cube"], "material": "Steel"}));
+    run(&mut source, "material.assign", json!({"bodies": ["Pad"], "material": "Grip"}));
+    for (material, friction) in [("Steel", 0.8), ("Grip", 0.9), ("Default", 0.7), ("Brass", 0.3)] {
+        set(&mut source, material, friction);
+    }
+    run(&mut source, "component.activate", json!({"component": 0}));
+    let names = || bodies.iter().map(|b| b.to_string()).collect::<Vec<_>>();
+    let copies = [copied(&source, vec![at]), ForeignCopy::of(&source, names(), Vec::new()).ok().map(Arc::new)];
+    for (copy, whole) in copies.into_iter().zip([true, false]) {
+        let mut s = design("Frame");
+        s.foreign_copy = copy.clone();
+        run(&mut s, "component.paste_from_design", json!({}));
+        for (body, material, friction) in [("Cube", "Steel", 0.8), ("Pad", "Grip", 0.9), ("Plain", "Default", 0.7)] {
+            assert_eq!(s.doc.body_contact(body), Some((material.to_string(), contact(friction))), "component: {whole}");
+        }
+        assert_eq!(s.doc.material_contact("Brass"), None, "no copied body is made of it");
+
+        // This design's Steel keeps its own values, and its Grip, alike but for the friction, stays
+        // apart from the one brought, which a second paste finds again.
+        let mut s = design("Other");
+        run(&mut s, "material.create", json!({"name": "Grip", "density_g_cm3": 1.2}));
+        set(&mut s, "Steel", 0.2);
+        s.foreign_copy = copy;
+        run(&mut s, "component.paste_from_design", json!({}));
+        run(&mut s, "component.paste_from_design", json!({}));
+        assert_eq!(s.doc.body_contact("Cube"), Some(("Steel".to_string(), contact(0.2))), "component: {whole}");
+        assert_eq!(s.doc.body_contact("Pad"), Some(("Grip (2)".to_string(), contact(0.9))), "component: {whole}");
+        assert_eq!(s.doc.material_contact("Grip"), None);
+        assert_eq!(s.doc.user_materials.len(), 2);
+    }
+}
+
 /// A body keeps what it is drawn with, its print face and its plastic rule when its component is
 /// copied, by Paste New and from another design, as a rename keeps them.
 #[test]
@@ -476,13 +526,14 @@ fn a_copied_body_keeps_its_print_face_plastic_rule_and_edge_settings() {
 
 /// Bodies copied in another design paste made of what they were made of and looking as they
 /// looked there, as a copy in their own design does: their material (one that design defines
-/// comes along), their own look, else the look of the component they were in.
+/// comes along), the mass they are given, their own look, else the look of the component they were in.
 #[test]
 fn bodies_from_another_design_keep_their_material_and_look() {
     let mut source = design("Bracket");
     run(&mut source, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cube"}));
     run(&mut source, "material.assign", json!({"bodies": ["Cube"], "material": "Brass"}));
     run(&mut source, "appearance.assign", json!({"bodies": ["Cube"], "color": "#abcdef"}));
+    run(&mut source, "body.mass", json!({"body": "Cube", "mass": 0.25}));
     let (part, at) = created(&mut source, "Part");
     run(&mut source, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "Peg"}));
     run(&mut source, "material.create", json!({"name": "Alloy", "density_g_cm3": 20.0}));
@@ -499,6 +550,7 @@ fn bodies_from_another_design_keep_their_material_and_look() {
     assert_eq!(out["bodies"], json!(["Cube (2)", "Peg"]));
     assert_eq!(s.doc.body_material("Cube (2)"), "Brass");
     assert_eq!(s.doc.body_material("Peg"), "Alloy");
+    assert_eq!((s.doc.body_mass("Cube (2)"), s.doc.body_mass("Cube"), s.doc.body_mass("Peg")), (Some(0.25), None, None));
     assert_eq!(s.doc.user_material("Alloy").map(|m| m.density), Some(20.0));
     assert_eq!(s.doc.appearances.bodies.get("Cube (2)").map(|look| look.color), Some([0xab, 0xcd, 0xef]));
     assert_eq!(s.doc.appearances.bodies.get("Peg").map(|look| look.color), Some([0x12, 0x34, 0x56]));
@@ -521,4 +573,28 @@ fn bodies_from_another_design_keep_their_material_and_look() {
     other.foreign_copy = ForeignCopy::of(&source, vec!["Peg (2)".into()], vec![vec![at]]).ok().map(Arc::new);
     assert_eq!(run(&mut other, "component.paste_from_design", json!({}))["bodies"], json!(["Peg (2)"]));
     assert_eq!(alloy(&other, "Peg (2)"), Some(20.0));
+}
+
+/// A solid and a closed surface copied together from another design keep their own names: the
+/// pasted Block is the 20 mm box, Can the closed surface.
+#[test]
+fn a_solid_and_a_closed_surface_from_another_design_keep_their_names() {
+    let mut source = design("Parts");
+    run(&mut source, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [50, 0, 0], "body_name": "Block"}));
+    run(&mut source, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+    let made = run(&mut source, "sketch.line", json!({"points": [[0, 0], [5, 0], [5, 10], [0, 10]]}));
+    let curves = made["created"]["curves"].clone();
+    run(&mut source, "sketch.finish", json!({}));
+    run(&mut source, "surface.revolve", json!({"sketch": "Profile", "curves": curves, "axis": "y", "body_name": "Can"}));
+    run(&mut source, "appearance.assign", json!({"bodies": ["Block"], "color": "#abcdef"}));
+    let mut s = design("Target");
+    s.foreign_copy = ForeignCopy::of(&source, vec!["Block".into(), "Can".into()], Vec::new()).ok().map(Arc::new);
+    run(&mut s, "component.paste_from_design", json!({}));
+    let state = s.model.state();
+    let kinds: Vec<_> = state.bodies.iter().map(|b| (b.name.clone(), b.is_surface(), b.body.exact_bounds().map(|x| x.min.x.round()))).collect();
+    let block = state.body("Block").unwrap_or_else(|| panic!("{kinds:?}"));
+    let can = state.body("Can").unwrap_or_else(|| panic!("{kinds:?}"));
+    assert!(!block.is_surface() && can.is_surface(), "{kinds:?}");
+    let volume = solidcraft_kernel::measure(&block.body).unwrap().volume;
+    assert!((volume - 8000.0).abs() < 1e-6, "{volume}: {kinds:?}");
 }

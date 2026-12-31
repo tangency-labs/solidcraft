@@ -41,6 +41,7 @@ mod sections;
 mod tessellate;
 mod threads;
 mod topology;
+mod tsplines;
 
 pub use query::QueryForm;
 
@@ -156,7 +157,9 @@ mod tests {
 
     #[test]
     fn a_cancelled_call_reads_as_the_kernel_says_it() {
-        assert_eq!(KernelError::from(BackendError::Cancelled("boolean".into())), crate::watch::cancelled_error("boolean"));
+        let stop = KernelError::from(BackendError::Cancelled("boolean".into()));
+        assert!(matches!(stop, KernelError::Stopped(_)), "{stop:?}");
+        assert_eq!(stop.failed_words(), crate::watch::cancelled_error("boolean").failed_words());
     }
 
     #[test]

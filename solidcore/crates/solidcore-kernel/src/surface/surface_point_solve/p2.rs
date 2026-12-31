@@ -334,7 +334,7 @@ impl SurfPtGlobalSolver<'_> {
         // Next try: Iter every ControlPoint and find the one closest to the target
         let rational = bspl.is_rational();
         let (num_u, num_v, cpts) = bspl
-            .control_points()
+            .control_rows()
             .map_err(|e| chained(OP_POLY, SurfaceFailure::NoControlPoints, e))?;
 
         let mut tied: Option<(usize, usize)> = None;
@@ -346,7 +346,7 @@ impl SurfPtGlobalSolver<'_> {
 
         for ii in 0..num_u {
             for jj in 0..num_v {
-                let this_pt = control_point(&cpts, num_v, ii, jj, rational)?;
+                let this_pt = control_point(&cpts, ii, jj, rational)?;
 
                 // the best dThisDist has the smallest signed value
                 let this_dist = if op == SolverOperation::Maximize {
@@ -1992,51 +1992,72 @@ impl SurfPtSolveStepper<'_> {
         let f = pv.gap.dot(su_n);
         let g = pv.gap.dot(sv_n);
 
-        // The four derivatives of the unitized first derivatives.
-        let suu = prev.suu()?;
-        let suv = prev.suv()?;
-        let svv = prev.svv()?;
-        let su_nu = su.unitized_derivative(suu);
-        let su_nv = su.unitized_derivative(suv);
-        let sv_nu = sv.unitized_derivative(suv);
-        let sv_nv = sv.unitized_derivative(svv);
-
-        // Keep the two terms of Fu and Gv separate.
         let fu1 = pv.gap_u.dot(su_n);
-        let mut fu2 = pv.gap.dot(su_nu);
-
-        // Limit the magnitude of dFu2, if it's negative (see upstream's notes).
-
-        if fu2 < -fu1 * SECOND_DERIV_TERM_LIMIT
-            && (op == SolverOperation::Minimize
-                || op == SolverOperation::Intersect
-                || op == SolverOperation::Signed3dDirectedMaximize)
-        {
-            self.set_nr_suspect(true);
-            fu2 = -fu1 * SECOND_DERIV_TERM_LIMIT;
-        }
-
         let gv1 = pv.gap_v.dot(sv_n);
-        let mut gv2 = pv.gap.dot(sv_nv);
-
-        if gv2 < -gv1 * SECOND_DERIV_TERM_LIMIT
-            && (op == SolverOperation::Minimize || op == SolverOperation::Intersect)
+        let (fu, gv, fv, gu) = if !do_plane_step
+            && op == SolverOperation::Minimize
+            && matches!(prev.base.surface().kind(), SurfaceKind::Plane(_))
+            && mu.is_finite()
+            && mv.is_finite()
+            && pv.gap.x.is_finite()
+            && pv.gap.y.is_finite()
+            && pv.gap.z.is_finite()
         {
-            self.set_nr_suspect(true);
-            gv2 = -gv1 * SECOND_DERIV_TERM_LIMIT;
-        }
-
-        let (fu, gv, fv, gu) = if do_plane_step {
-            // planar step: ignore 2nd deriv terms.
-            (fu1, gv1, pv.gap_v.dot(su_n), pv.gap_u.dot(sv_n))
-        } else {
-            // Newton step.
+            // An affine plane has constant tangents. Project directly in their
+            // basis, sharing the determinant guard and domain handling below.
+            // Retain the zero addends for the sign of zero at parameter seams.
+            let zero = pv.gap.dot(crate::geom::vector3d::Vec3::ZERO);
             (
-                fu1 + fu2,
-                gv1 + gv2,
-                pv.gap_v.dot(su_n) + pv.gap.dot(su_nv),
-                pv.gap_u.dot(sv_n) + pv.gap.dot(sv_nu),
+                fu1 + zero,
+                gv1 + zero,
+                pv.gap_v.dot(su_n) + zero,
+                pv.gap_u.dot(sv_n) + zero,
             )
+        } else {
+            // The four derivatives of the unitized first derivatives.
+            let suu = prev.suu()?;
+            let suv = prev.suv()?;
+            let svv = prev.svv()?;
+            let su_nu = su.unitized_derivative(suu);
+            let su_nv = su.unitized_derivative(suv);
+            let sv_nu = sv.unitized_derivative(suv);
+            let sv_nv = sv.unitized_derivative(svv);
+
+            // Keep the two terms of Fu and Gv separate.
+            let mut fu2 = pv.gap.dot(su_nu);
+
+            // Limit the magnitude of dFu2, if it's negative (see upstream's notes).
+
+            if fu2 < -fu1 * SECOND_DERIV_TERM_LIMIT
+                && (op == SolverOperation::Minimize
+                    || op == SolverOperation::Intersect
+                    || op == SolverOperation::Signed3dDirectedMaximize)
+            {
+                self.set_nr_suspect(true);
+                fu2 = -fu1 * SECOND_DERIV_TERM_LIMIT;
+            }
+
+            let mut gv2 = pv.gap.dot(sv_nv);
+
+            if gv2 < -gv1 * SECOND_DERIV_TERM_LIMIT
+                && (op == SolverOperation::Minimize || op == SolverOperation::Intersect)
+            {
+                self.set_nr_suspect(true);
+                gv2 = -gv1 * SECOND_DERIV_TERM_LIMIT;
+            }
+
+            if do_plane_step {
+                // planar step: ignore 2nd deriv terms.
+                (fu1, gv1, pv.gap_v.dot(su_n), pv.gap_u.dot(sv_n))
+            } else {
+                // Newton step.
+                (
+                    fu1 + fu2,
+                    gv1 + gv2,
+                    pv.gap_v.dot(su_n) + pv.gap.dot(su_nv),
+                    pv.gap_u.dot(sv_n) + pv.gap.dot(sv_nu),
+                )
+            }
         };
 
         // 2x2 for the steps: Cramer's rule
@@ -2753,6 +2774,36 @@ mod tests {
         assert_eq!(solution.start.parameters[1], 0.5);
         assert_eq!(solution.start.solution_value, 0.0);
         assert_eq!(solution.objects[0], Some(Srf));
+    }
+
+    #[test]
+    fn project_onto_translated_scaled_plane() {
+        use crate::geom::vector3d::Vec3;
+        use crate::surface::plane::Plane;
+        let k = Kernel::default();
+        let s = Surface::from(Plane::new(
+            Point3::new(-15., 4., 100.),
+            Vec3::Y,
+            Vec3::Z,
+            Vec2::new(4., 8.),
+            &unit_dom(),
+        ));
+        for (u, v) in [(0.25, 0.75), (0., 1.), (-0.5, 1.5)] {
+            let mut prev = stepper(
+                &k,
+                &s,
+                Point3::new(-12., 4. + 4. * u, 100. + 8. * v),
+                Point2::new(0.5, 0.5),
+                SolverOperation::Minimize,
+            );
+            let mut next = SurfPtSolveStepper::copy_of(&k, &prev);
+            assert_eq!(
+                next.step(&k, &mut prev, false).unwrap(),
+                TerminationReason::StillIterating
+            );
+            // The caller handles clipping after the unconstrained projection.
+            assert_eq!(next.uv(), Point2::new(u, v));
+        }
     }
 
     #[test]

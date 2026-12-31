@@ -178,6 +178,7 @@ struct ViewState {
     pick_mode: solidcraft_engine::PickMode,
     drag_scope: solidcraft_engine::schema::drag_scope::DragScope,
     visual_style: u8,
+    use_body_styles: bool,
     projection_locked: bool,
     perspective: bool,
     perspective_setting: bool,
@@ -188,6 +189,7 @@ struct ViewState {
     preset: &'static str,
     axes: bool,
     scale_bar: bool,
+    quick_measure: bool,
     browser: bool,
     timeline: bool,
     tool_cursor: bool,
@@ -231,6 +233,7 @@ impl ViewState {
             pick_mode: app.ui.pick_mode,
             drag_scope: app.ui.drag_scope,
             visual_style: app.ui.visual_style,
+            use_body_styles: app.ui.use_body_styles,
             projection_locked: projection_locked(app),
             perspective: app.perspective_view(),
             perspective_setting: app.ui.perspective,
@@ -241,6 +244,7 @@ impl ViewState {
             preset: crate::prefs::graphics_preset(prefs),
             axes: prefs.origin_axes_across_view,
             scale_bar: prefs.scale_bar,
+            quick_measure: prefs.quick_measure,
             browser: crate::browser::panel_open(app),
             timeline: crate::timeline::panel_open(app),
             tool_cursor: app.ui.tool_cursor,
@@ -261,6 +265,8 @@ struct CachedBar {
     language: String,
     profile: String,
     bindings: BTreeMap<String, Vec<String>>,
+    /// Where the view is and the shortcut preferences the shown keys depend on (#35620).
+    keys: crate::keymap::KeyContext,
     description: Arc<Described>,
 }
 
@@ -407,6 +413,7 @@ impl Module<SolveApp> for ViewNavigation {
             && bar.language == prefs.language
             && bar.profile == prefs.keyboard_profile
             && bar.bindings == app.keymap.custom
+            && bar.keys == crate::keymap::KeyContext::read(app)
         {
             return bar.description.clone();
         }
@@ -417,6 +424,7 @@ impl Module<SolveApp> for ViewNavigation {
             language: prefs.language.clone(),
             profile: prefs.keyboard_profile.clone(),
             bindings: app.keymap.custom.clone(),
+            keys: crate::keymap::KeyContext::read(app),
             description: description.clone(),
         });
         description
@@ -431,6 +439,9 @@ impl Module<SolveApp> for ViewNavigation {
         match (&target.kind, intent.act) {
             (NodeKind::Action(a), Act::Activate) if a.availability == Availability::Enabled => run(app, &a.action),
             (NodeKind::Value(ValueNode { ty: ValueType::Bool, .. }), Act::Set(ValueData::Bool(on))) => match target.id.as_str() {
+                "navigation/visual_style/body_styles" => {
+                    let _ = app.run("view.body_styles", json!({"enabled": on}));
+                }
                 "navigation/display/auto_ortho_faces" => app.ui.auto_ortho_faces = on,
                 "navigation/display/tool_cursor" => app.ui.tool_cursor = on,
                 "navigation/display/agent_cursor" => app.ui.agent_cursor.show = on,

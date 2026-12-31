@@ -70,7 +70,7 @@ fn body(app: &mut SolveApp, ui: &mut egui::Ui, selection: &RenderSelection) {
         .show(ui, |ui| {
             let before = setups::draft(app).ok();
             let rollback = app.render_workspace.view.clone();
-            let response = ui.scope(|ui| match selection {
+            let draw = |ui: &mut egui::Ui| match selection {
                 RenderSelection::Nothing => inspector::scene_controls(app, ui),
                 RenderSelection::Object(_) => {
                     selection_appearance::controls(app, ui);
@@ -84,7 +84,13 @@ fn body(app: &mut SolveApp, ui: &mut egui::Ui, selection: &RenderSelection) {
                 RenderSelection::Sampling => inspector::sampling_editor(app, ui),
                 RenderSelection::Effects => super::effects::output_controls(app, ui),
                 RenderSelection::Check => inspector::check_editor(app, ui),
-            });
+            };
+            // The frame supplies the editor's one child scope. Nesting it would change saved section IDs.
+            let response = if matches!(selection, RenderSelection::Nothing) {
+                egui::Frame::NONE.inner_margin(ui_kit::Panel::environment_inset()).show(ui, draw)
+            } else {
+                ui.scope(draw)
+            };
             if matches!(selection, RenderSelection::Output | RenderSelection::Sampling | RenderSelection::Effects | RenderSelection::Wear)
                 && let Some(before) = before
                 && let Err(error) = setups::persist_editor(app, &before)
@@ -142,7 +148,7 @@ fn kind(selection: &RenderSelection) -> &'static str {
 
 fn title(app: &SolveApp, selection: &RenderSelection) -> (String, &'static str) {
     let (key, icon) = match selection {
-        RenderSelection::Nothing => ("render.page_scene", "render_scene"),
+        RenderSelection::Nothing => ("render.page_settings", "render_scene"),
         RenderSelection::Object(items) => {
             let name = items
                 .last()

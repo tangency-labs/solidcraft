@@ -57,12 +57,15 @@ this format.
   value, thickness or bend radius cannot be worked out without a design (it reads a design's
   parameter) is left out of the export and named.
 - A rule may also give `relief_width`, `relief_depth`, `corner_relief`, `corner_relief_shape`
-  (`notch`, `round`, `rectangular` or `tear`), `hem_gap`, `gap` and `angle_display` (`bend` or
-  `included`), the values of `sheet.manage_rules`. Imported into personal rules, what a rule
-  leaves out takes SolidCraft's default rule's value.
+  (`notch`, `round`, `rectangular` or `tear`), `bend_relief_shape` (`rectangular`, `obround` or
+  `tear`), `hem_gap`, `gap` and `angle_display` (`bend` or `included`), the values of
+  `sheet.manage_rules`. Imported into personal rules, what a rule leaves out takes SolidCraft's
+  default rule's value.
 - Values are expressions, as in the manager. Lengths carry their unit (`1.5 mm`, `0.0598 in`),
   since a pack goes into designs of any unit, and may use the rule's own `Thickness`
-  (`0.8 * Thickness`). They may not use a design's parameters.
+  (`0.8 * Thickness`). They may not use a design's parameters. A number added to a length needs its
+  unit too (`Thickness + 0.02 in`): without one the import takes the rule but names the value, as
+  it would be read in the unit of each design.
 - Rule names are unique, ignoring case.
 
 ## CSV

@@ -88,6 +88,24 @@ fn the_matched_part_of_a_name_is_marked() {
     assert_eq!(span("*:1", "Bolt M20:1"), None);
 }
 
+/// A name can hold an accent as a mark of its own (macOS often stores file names that way, and
+/// names taken from files keep them), while typing gives the one composed letter.
+#[test]
+fn accents_stored_as_separate_marks_are_found() {
+    let name = "Geha\u{308}use 1"; // "Gehäuse 1", decomposed
+    for text in ["häuse", "GEHÄUSE", "geh?use*", "ha\u{308}use"] {
+        assert!(pattern(text).matches(name), "{text}");
+    }
+    assert!(!pattern("gehause").matches(name), "an accent still counts");
+    assert!(pattern("a\u{308}").matches("Gehäuse"), "a decomposed query finds a composed name");
+    assert_eq!(pattern("häu").span(name), Some(2..7));
+    assert_eq!(pattern("se 1").span(name), Some(7..11));
+    // Hangul kept as its jamo.
+    let jamo = "\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}"; // "한글"
+    assert!(pattern("한글").matches(jamo));
+    assert_eq!(pattern("글").span(jamo), Some(9..18));
+}
+
 #[test]
 fn wildcards_match_the_whole_name() {
     let p = pattern("*:1");
@@ -505,6 +523,15 @@ fn groups_are_searchable_by_name_and_kind_across_folders_and_placements() {
     assert!(found.iter().all(|row| row["kind"] == "group" && row["key"].as_str() == Some(hardware_key.as_str())));
     assert_eq!(found[0]["path"], json!([occ1]));
     assert_eq!(found[1]["path"], json!([occ2]));
+
+    // #28059: `"components"` groups are searchable by name and kind too.
+    let comp_group = run(&mut s, "browser.group", json!({"folder": "components", "name": "Mounted Brackets", "items": [occ1.to_string()]}))["group"]
+        .as_u64()
+        .unwrap();
+    let comp_found = run(&mut s, "browser.find", json!({"text": "Mounted", "kinds": ["group"]}));
+    assert_eq!(comp_found["total"], 1, "{comp_found}");
+    assert_eq!(comp_found["found"][0]["key"], comp_group.to_string());
+    assert_eq!(comp_found["found"][0]["path"], json!([]));
 }
 
 /// #28547: a grouped item says which groups hold it, and a key that names nothing in the
