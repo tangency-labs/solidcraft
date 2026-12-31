@@ -43,6 +43,9 @@ pub(crate) struct Nodes {
     /// The chord tolerance the edge was sampled to (mm): the plan's, or a finer one where a
     /// narrow band asked for it (#33085), so a capped edge is reported against its own.
     pub tol: f64,
+    /// Whether each chord is within the tolerance of its own place, though the farthest one is past
+    /// `tol`: in a plan finer in a box the farthest chord may lie outside the box.
+    pub held: bool,
 }
 
 /// How far past the tolerance, as a factor, a spline may run from a chord between the quarter points
@@ -165,7 +168,7 @@ pub(crate) fn sample_edge_sized(b: &brep::Brep, ei: usize, rules: &Rules, h: f64
         // A line's chords lie on it; past the node bound its sides are longer than asked.
         let side = front.dist(back) / n as f64;
         let capped = (h > 0.0 && side > h * (1.0 + 1e-9)).then(|| (crate::EdgeCap::Nodes, 0.0, side / h));
-        return Ok(Nodes { points: pts, params, snapped: Vec::new(), capped, tol: rules.tol });
+        return Ok(Nodes { points: pts, params, snapped: Vec::new(), capped, tol: rules.tol, held: false });
     }
     let curve_value = kernel::curve(edge.parameters()).map_err(|e| fail(e.to_string()))?;
     let curve = CurveEval::new(&curve_value).map_err(|e| fail(crate::eval_message(e)))?;
@@ -329,6 +332,10 @@ pub(crate) fn bisect_at(
         let len = pa.dist(pb);
         let rules = rules.along(pa, pb);
         let tol = rules.tol;
+        // In the box of a finer plan the facet angle outside holds too, as for the triangles
+        // ([`super::size::Turns`]): nothing divides an edge's chords later. Pinned by
+        // `a_chord_in_the_box_keeps_to_the_angle_outside_too`.
+        let turns = rules.turns();
         // The two half chords of an arc turning θ differ by θ/2.
         let bend = 2.0 * turn(pm - pa, pb - pm);
         // The curve's own direction at the middle against the chord, and the sag such a turn
@@ -336,18 +343,22 @@ pub(crate) fn bisect_at(
         let across = direction(m).map_or(0.0, |d| turn(d, pb - pa));
         let across_sag = 0.5 * len * det::tan(0.5 * across.min(QUARTER_TURN));
         let short = !(len > h_seg * (1.0 + 1e-9));
-        let straight = rules.turn.is_none_or(|t| !t.exceeds(bend, sag));
+        let straight = turns.is_none_or(|t| !t.exceeds(bend, sag));
         // Whatever the tolerance, no segment spans more than a quarter turn of its curve: a
         // small circle split into two half arcs would otherwise be two chords on one line,
         // a hole of no area (the 1 mm hole of a 990 mm plate at its 2 mm chord).
         let quarter = bend <= QUARTER_TURN;
         // The chord follows the curve's direction; the sag decides, as for the bend, whether
         // the facet angle applies.
-        let follows = across <= 0.5 * QUARTER_TURN && rules.turn.is_none_or(|t| !t.exceeds(across, across_sag));
+        let follows = across <= 0.5 * QUARTER_TURN && turns.is_none_or(|t| !t.exceeds(across, across_sag));
         let seen = short && straight && quarter && follows && sag <= tol;
         let strayed = seen && strays([a, b], [pa, pb]);
         let ok = seen && !strayed;
-        let over = excess(rules.turn, tol, h_seg, Chord { length: len, sag, bend, across, across_sag });
+        let broken = |turn| excess(turn, tol, h_seg, Chord { length: len, sag, bend, across, across_sag });
+        let over = match turns.and_then(|t| t.outside) {
+            Some(outside) => broken(rules.turn).max(broken(Some(outside))),
+            None => broken(rules.turn),
+        };
         // What it runs from the chord between the points is not measured, only that it is this far.
         let over = if strayed { over.max(BETWEEN) } else { over };
         Ok((Pending { a, b, pa, pb, m, pm, q1, q3, sag, tol, over, depth }, ok))
@@ -355,6 +366,7 @@ pub(crate) fn bisect_at(
     let mut capped: Option<(crate::EdgeCap, f64, f64)> = None;
     // The sag that is the most of the tolerance of its own place, and that tolerance.
     let mut worst = (0.0, rules.tol);
+    let mut farthest = 0.0f64;
     let worse = |(sag, tol): (f64, f64), sg: &Pending| {
         let more = if sg.tol == tol { sg.sag > sag } else { sg.sag * tol > sag * sg.tol };
         if more { (sg.sag, sg.tol) } else { (sag, tol) }
@@ -373,6 +385,7 @@ pub(crate) fn bisect_at(
         let (seg, ok) = evaluate(t_at(i), t_at(i + 1), pa, pb, None, 0)?;
         if ok || seg.depth >= MAX_DEPTH {
             worst = worse(worst, &seg);
+            farthest = farthest.max(seg.sag);
             if !ok {
                 record_cap(crate::EdgeCap::Depth, seg.over);
             }
@@ -391,6 +404,7 @@ pub(crate) fn bisect_at(
             let (child, ok) = evaluate(a, b, pa, pb, mid, depth)?;
             if ok || child.depth >= MAX_DEPTH {
                 worst = worse(worst, &child);
+                farthest = farthest.max(child.sag);
                 if !ok {
                     record_cap(crate::EdgeCap::Depth, child.over);
                 }
@@ -402,6 +416,7 @@ pub(crate) fn bisect_at(
     }
     for sg in heap {
         worst = worse(worst, &sg);
+        farthest = farthest.max(sg.sag);
         record_cap(crate::EdgeCap::Nodes, sg.over);
         done.push((sg.a, sg.b, sg.pb));
     }
@@ -416,8 +431,8 @@ pub(crate) fn bisect_at(
         *p = back;
         *t = t1;
     }
-    let capped = capped.map(|(c, _, x)| (c, worst.0, x));
-    Ok(Nodes { points, params, snapped: Vec::new(), capped, tol: worst.1 })
+    let capped = capped.map(|(c, _, x)| (c, farthest, x));
+    Ok(Nodes { points, params, snapped: Vec::new(), capped, tol: worst.1, held: worst.0 <= worst.1 })
 }
 
 /// Merge exact bounded display parameters once per native edge, preserving its
@@ -820,6 +835,70 @@ mod tests {
         }
         for (i, &count) in quarters.iter().enumerate() {
             assert!(count >= MAX_EDGE_NODES / 8, "quarter {i} starved: {quarters:?}");
+        }
+    }
+
+    /// In a plan finer in a box, a capped edge names the farthest any of its chords lies from the
+    /// curve, not the sag that takes the most of its own tolerance: an arc outside the box sags
+    /// 0.3 mm of the 0.4 mm allowed there, one inside it 0.009 mm of 0.01 mm, and a hairpin past
+    /// them is what stops at the bound. Every chord is still within its place's tolerance.
+    #[test]
+    fn a_capped_edge_finer_in_a_box_names_its_farthest_chord() {
+        let arc = |r: f64, sag: f64, s: f64| {
+            let a = 2.0 * det::acos(1.0 - sag / r) * s;
+            Vec3::new(r * det::sin(a), r * (1.0 - det::cos(a)), 0.0)
+        };
+        let from = arc(10.0, 0.3, 1.0);
+        let near = from + Vec3::new(20.0, 0.0, 0.0);
+        let bend = near + arc(1.0, 0.009, 1.0);
+        let point = |t: f64| {
+            let s = 4.0 * t;
+            if s <= 1.0 {
+                arc(10.0, 0.3, s)
+            } else if s <= 2.0 {
+                from + (near - from) * (s - 1.0)
+            } else if s <= 3.0 {
+                near + arc(1.0, 0.009, s - 2.0)
+            } else {
+                let s = s - 3.0;
+                let out = if s < 1.0 / 3.0 { 3.0 * s } else { 1.0 - 3.0 * (s - 1.0 / 3.0) };
+                bend + Vec3::new(0.0, 0.1 * out, 0.0)
+            }
+        };
+        let at = |t: f64| -> Result<Vec3> { Ok(point(t)) };
+        let b = solidcore_record::Vec3::new(near.x, near.y, near.z);
+        let within = cad_geom::Aabb3 { min: b - solidcore_record::Vec3::new(1.0, 1.0, 1.0), max: b + solidcore_record::Vec3::new(1.0, 1.0, 1.0) };
+        let focus = Some(crate::mesher::size::Focus { within, tol: 0.4, turn: None });
+        let rules = Rules { tol: 0.01, max_len: f64::INFINITY, turn: None, focus };
+        let nodes = bisect(&at, &Between::POINTS, [0.0, 1.0], [point(0.0), point(1.0)], 4, &rules, f64::INFINITY).unwrap();
+        let (_, sag, _) = nodes.capped.expect("the hairpin never settles");
+        assert!((sag - 0.3).abs() < 1e-9, "the farthest chord: {sag}");
+        assert!((nodes.tol - 0.01).abs() < 1e-15 && nodes.held, "each within its own tolerance: {}", nodes.tol);
+    }
+
+    /// (#42225 review) A circle in the box of a plan with a chord ten times finer than outside and a facet
+    /// angle of 30 degrees, where 10 hold outside: every chord keeps to both. By the box's own angle alone it
+    /// was 32 chords of 11.25 degrees, coarser than the plan without the box makes it.
+    #[test]
+    fn a_chord_in_the_box_keeps_to_the_angle_outside_too() {
+        use crate::mesher::size::{Focus, Turn};
+        let tau = std::f64::consts::TAU;
+        let point = |t: f64| Vec3::new(det::cos(tau * t), det::sin(tau * t), 0.0);
+        let at = |t: f64| -> Result<Vec3> { Ok(point(t)) };
+        let direction = |t: f64| Some(Vec3::new(-det::sin(tau * t), det::cos(tau * t), 0.0));
+        let turn = |degrees: f64| Some(Turn { angle: degrees.to_radians(), floor: 0.0 });
+        let corner = |x: f64| solidcore_record::Vec3::new(x, x, x);
+        let focus = Some(Focus { within: cad_geom::Aabb3 { min: corner(-2.0), max: corner(2.0) }, tol: 0.1, turn: turn(10.0) });
+        let chords = |rules: Rules, between: &Between<'_>| {
+            let nodes = bisect(&at, between, [0.0, 1.0], [point(0.0), point(1.0)], 4, &rules, f64::INFINITY).unwrap();
+            assert!(nodes.capped.is_none());
+            nodes.points.len() - 1
+        };
+        let directed = Between { direction: &direction, strays: &|_, _| false };
+        for between in [&directed, &Between::POINTS] {
+            assert_eq!(chords(Rules { tol: 0.01, max_len: f64::INFINITY, turn: turn(30.0), focus }, between), 64);
+            assert_eq!(chords(Rules { tol: 0.1, max_len: f64::INFINITY, turn: turn(10.0), focus: None }, between), 64);
+            assert_eq!(chords(Rules { tol: 0.01, max_len: f64::INFINITY, turn: turn(30.0), focus: None }, between), 32);
         }
     }
 
