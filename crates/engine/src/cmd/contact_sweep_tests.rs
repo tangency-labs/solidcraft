@@ -3355,6 +3355,11 @@ fn flat_parts_are_not_read_on_their_curved_faces() {
 /// fillet-welded onto the bar's top, and a grounded post (5 x 30, its near face at y = 200) that the
 /// rib reaches and the bar does not. Contact sets are on, with none made.
 fn rib_welded_to_a_hinged_bar() -> Session {
+    rib_welded_to_a_bar_hinged_by("Bar:1")
+}
+
+/// The same with the hinge on `hinged`: the bar, or `Frame:1`, a component that the bar is then made in.
+fn rib_welded_to_a_bar_hinged_by(hinged: &str) -> Session {
     let mut s = Session::default();
     for (name, corner, size) in [
         ("Base", [-150.0, -150.0, -5.0], [300, 300, 5]),
@@ -3362,14 +3367,24 @@ fn rib_welded_to_a_hinged_bar() -> Session {
         ("Rib", [20.0, -1.0, 8.0], [230, 2, 20]),
         ("Post", [-2.5, 200.0, 0.0], [5, 30, 40]),
     ] {
-        part(&mut s, name, &[("solid.box", json!({"corner": corner, "length": size[0], "width": size[1], "height": size[2], "body_name": name}))]);
+        let solid = ("solid.box", json!({"corner": corner, "length": size[0], "width": size[1], "height": size[2], "body_name": name}));
+        if name == "Bar" && hinged != "Bar:1" {
+            run(&mut s, "component.activate", json!({"component": 0}));
+            for inside in ["Frame", name] {
+                run(&mut s, "component.create", json!({"name": inside, "grounded": false}));
+                run(&mut s, "component.activate", json!({"component": inside}));
+            }
+            run(&mut s, solid.0, solid.1);
+        } else {
+            part(&mut s, name, &[solid]);
+        }
     }
     run(&mut s, "component.activate", json!({"component": 0}));
     for name in ["Base:1", "Post:1"] {
         run(&mut s, "occurrence.ground", json!({"occurrence": name, "grounded": true}));
     }
     let at = json!({"occurrence": "Base:1", "point": [0, 0, 0], "z": [0, 0, 1]});
-    run(&mut s, "joint.as_built", json!({"type": "revolute", "a": "Base:1", "b": "Bar:1", "at": at, "name": "Joint"}));
+    run(&mut s, "joint.as_built", json!({"type": "revolute", "a": "Base:1", "b": hinged, "at": at, "name": "Joint"}));
     fillet_weld(&mut s, ("Bar", [0.0, 0.0, 1.0], [35.0, -3.0, 8.0]), ("Rib", [0.0, -1.0, 0.0], [35.0, -1.0, 18.0]));
     run(&mut s, "contact.enable_sets", json!({"enabled": true}));
     s
@@ -3431,6 +3446,33 @@ fn a_part_welded_to_a_driven_one_stops_it_at_its_contact() {
         assert!(stopped && gap > -1e-6 && gap < 2e-3, "to {to}: {} deg, {gap} mm short", angle.to_degrees());
     }
     let mut s = rib_welded_to_a_hinged_bar();
+    run(&mut s, "contact.create", json!({"occurrences": ["Rib:1", "Post:1"]}));
+    let to = [-32.5, 32.5 * 3_f64.sqrt(), 4.0];
+    let reply = run(&mut s, "joint.reach", json!({"occurrence": "Bar:1", "at": [65, 0, 4], "point": to}));
+    assert!(reply["stopped_by_contact"].is_object(), "{reply}");
+    let angle = s.doc.assembly.joints.iter().find(|j| j.name == "Joint").unwrap().values[0];
+    let gap = (want - angle) * 200.0;
+    assert!(gap > -1e-6 && gap < 2e-3, "dragged: {} deg, {gap} mm short", angle.to_degrees());
+}
+
+/// #44377: with the bar made inside the hinged component, the rib is stopped at the post as without that
+/// component, on a drive to either end, on a full turn and on a drag of the bar.
+#[test]
+fn a_part_welded_to_one_inside_a_driven_component_stops_it_at_its_contact() {
+    let want = rib_meets_post();
+    for to in ["60 deg", "90 deg", "360 deg"] {
+        let ends = ["Bar:1", "Frame:1"].map(|hinged| {
+            let mut s = rib_welded_to_a_bar_hinged_by(hinged);
+            run(&mut s, "contact.create", json!({"occurrences": ["Rib:1", "Post:1"]}));
+            let (angle, stopped) = drive(&mut s, json!(to));
+            let rib = now_at(&s, "Rib", [250.0, 0.0, 0.0]);
+            assert!((rib - Vec3::new(250.0 * angle.det_cos(), 250.0 * angle.det_sin(), 0.0)).len() < 1e-6, "{hinged} to {to}: {rib:?}");
+            (angle, stopped)
+        });
+        assert_eq!(ends[1].1, to != "60 deg", "to {to}");
+        assert!(ends[0].1 == ends[1].1 && (ends[0].0 - ends[1].0).abs() < 1e-5, "to {to}: {ends:?}");
+    }
+    let mut s = rib_welded_to_a_bar_hinged_by("Frame:1");
     run(&mut s, "contact.create", json!({"occurrences": ["Rib:1", "Post:1"]}));
     let to = [-32.5, 32.5 * 3_f64.sqrt(), 4.0];
     let reply = run(&mut s, "joint.reach", json!({"occurrence": "Bar:1", "at": [65, 0, 4], "point": to}));
