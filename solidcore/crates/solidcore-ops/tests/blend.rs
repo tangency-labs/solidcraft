@@ -43541,10 +43541,13 @@ fn stepped_block() -> Body {
 /// A hole kept inside a rim's round band (SCX `kept-hole-in-rim-band-loses-void`,
 /// solidcraft#33635): a cylinder of radius 20 and height 10 with a hole of radius 0.5 at radius
 /// 18.5 down to z 8, its top rim rounded 3. The round's band on the top runs in to radius 17,
-/// so the hole's rim lies in it. The round made lost the hole's void below the round
-/// (12331.79, the rounded cylinder alone): refused, naming the hole at its rim's middle.
+/// so the hole's rim lies in it. The round made once lost the hole's void below the round
+/// (12331.79, the rounded cylinder alone), and then was refused; the hole is kept now.
+///
+/// By hand: the rounded cylinder is 12331.793666, and the hole below the round, whose height
+/// over the disc is `7 + sqrt(9 - (d - 17)^2)` at `d` from the axis, less 8, is 1.241594.
 #[test]
-fn a_round_that_would_lose_a_hole_in_its_band_is_refused() {
+fn a_round_keeps_a_hole_in_its_band() {
     all_fixes();
     let b = solidcore_ops::boolean::boolean(
         make_cylinder([0.0; 3], 20.0, 10.0).unwrap(),
@@ -43554,13 +43557,14 @@ fn a_round_that_would_lose_a_hole_in_its_band_is_refused() {
     .unwrap()
     .unwrap();
     let rim = edge_at(&b, [-20.0, 0.0, 10.0]);
-    refused_for_losing(
-        &b,
-        rim,
-        3.0,
-        blend::BandFeatureKind::Hole,
-        [18.5, 0.0, 10.0],
-    );
+    let done = blend(&b, Blend::Round, &[rim], &[3.0], &[], Corners::Filled).unwrap();
+    assert_eq!(done.dropped, [false]);
+    b.check_solid().unwrap();
+    let v = b.volume(1e-10).unwrap();
+    assert!((v - 12330.552072).abs() < 1e-4, "{v}");
+    // the top, the side, the floor, the round, and the hole's wall and floor
+    let (record, _) = b.to_record().unwrap();
+    assert_eq!(record.faces.len(), 6);
 }
 
 /// A boss inside a concave round's band (SCX `concave-band-boss-lost`, solidcraft#33636): a boss
