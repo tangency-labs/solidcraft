@@ -764,7 +764,10 @@ impl DropPt {
         // radius of curvature `along^2 / (6 * across)`. Keep the traced tangents whenever
         // `across` exceeds 1% of the boundary UV tolerance and flattening would induce a
         // curvature radius below `1e-4` of the along-axis domain extent (Test #13's cusp scale).
-        // Apply that radius estimate only when `along` exceeds the parameter zero for its axis.
+        // Apply that radius estimate only when `along` exceeds the parameter zero for its axis,
+        // or when both traced tangents cross the boundary at a slope over `CROSSES_CLEARLY`.
+        // The two limits keep out a step too short to show which way it runs; a tangent is a
+        // derivative and shows it at any length (#32271).
         // Test #13 measures the radius on the surface: there it is `L_along^2 / L_across` times
         // the (u, v) one and the cusp scale `L_along` times (`L` a parameter's speed), so where
         // the surface is faster across the boundary than along it the (u, v) estimate
@@ -797,8 +800,8 @@ impl DropPt {
                 let across = (c3 - c0).abs();
                 let along_zero = EFF_ZERO_PARAM * (1.0 + along_dom);
                 let widen = super::boundary_moves::uneven_widening(tol_along, tol).unwrap_or(1.0);
-                along > along_zero
-                    && across > 1e-2 * tol
+                let tangents_cross = d0.abs().min(d3.abs()) * h > CROSSES_CLEARLY * along;
+                (tangents_cross || (along > along_zero && across > 1e-2 * tol))
                     && along * along < 6.0 * across * (along_dom * 1e-4 * widen)
             };
         let mono_u = would_cusp_monotone_crossing(
@@ -1038,6 +1041,10 @@ pub fn stack_look(stack: &[f64]) -> Result<(f64, [Point2; 2])> {
 /// it. At 1 only a curve that passes mostly across the boundary (the cusp case) is
 /// kept; an oblique approach to the boundary is flattened as upstream does.
 const RUNS_ALONG: f64 = 1.0;
+
+/// The slope across a boundary, against the step along it, over which a span's traced end
+/// tangents show that it crosses the boundary, however short the span is.
+const CROSSES_CLEARLY: f64 = 1e-2;
 
 /// Keeps the piecewise cubic Bezier UV curve of `ctrl_poly` (knot points at every
 /// third point) inside `uv_domain` (`sm_FixBoundaryCurves`): knot points outside are
@@ -1987,6 +1994,28 @@ mod tests {
         assert!(s_mild.fix_boundary_tangents(&dom, &mut e_mild, 2.611e-7, 3.9 * 2.611e-7, 1e-4));
         assert_eq!(s_mild.uv_pd[1].x, 0.0);
         assert_eq!(e_mild.uv_pd[1].x, 0.0);
+
+        // The first piece of a circle cut from a ball close beside its poles (#32271): it leaves
+        // the v maximum at a slope of 0.76 / 1.12 = 0.68, but is only 1.3e-8 long in u, under
+        // the parameter zero of 2.4e-8. Its tangents show that it crosses, so they stay.
+        let short = |dv: f64| {
+            let h = 1.115_873_5e-8;
+            let (u, v, du) = (0.780_731_775_5, 0.733_194_870_6, 1.124_209_6);
+            let mut s = DropPt::new(0.0, None);
+            let mut e = DropPt::new(h, None);
+            s.uv_pd = [Point2::new(u, v), Vec2::new(du, dv)];
+            e.uv_pd = [Point2::new(u + du * h, v + dv * h), Vec2::new(du, dv)];
+            (Extent2d::from_bounds(0.0, 0.0, 1.0, v), s, e)
+        };
+        let (dom, mut s_short, mut e_short) = short(-0.764_031_5);
+        assert!(!s_short.fix_boundary_tangents(&dom, &mut e_short, 2.265e-8, 3.091e-8, 1e-4));
+        assert_eq!(s_short.uv_pd[1].y, -0.764_031_5);
+        assert_eq!(e_short.uv_pd[1].y, -0.764_031_5);
+        // As short a piece that runs along the boundary (a slope of 0.001) is still flattened.
+        let (dom, mut s_along, mut e_along) = short(-1e-3);
+        assert!(s_along.fix_boundary_tangents(&dom, &mut e_along, 2.265e-8, 3.091e-8, 1e-4));
+        assert_eq!(s_along.uv_pd[1].y, 0.0);
+        assert_eq!(e_along.uv_pd[1].y, 0.0);
 
         // Likewise a two-span polygon whose interior knot is within tolerance of
         // the boundary but whose neighbours lie mostly across it stays as it is.

@@ -3,6 +3,7 @@ use super::*;
 
 mod bridge_panel;
 mod circular_panel;
+mod curve_panel;
 mod face_points_panel;
 mod interpolate_panel;
 mod mirror_panel;
@@ -20,6 +21,7 @@ pub(super) enum Mode {
     AddFace,
     Bridge,
     Collapse,
+    EditCurve,
     EraseFill,
     Extrude,
     Fill,
@@ -30,6 +32,7 @@ pub(super) enum Mode {
     Match,
     Pipe,
     Pull,
+    Revolve,
     Smooth,
     Straighten,
     Surface,
@@ -43,6 +46,7 @@ impl Mode {
             Self::AddFace => "forms.prototype.add_face",
             Self::Bridge => "forms.prototype.bridge",
             Self::Collapse => "forms.prototype.collapse",
+            Self::EditCurve => "forms.edit_curve.title",
             Self::EraseFill => "forms.prototype.erase_and_fill",
             Self::Extrude => "cmd.form.extrude",
             Self::Fill => "forms.prototype.fill_hole",
@@ -53,6 +57,7 @@ impl Mode {
             Self::Match => "forms.prototype.match",
             Self::Pipe => "cmd.form.pipe",
             Self::Pull => "forms.pull.pull",
+            Self::Revolve => "cmd.form.revolve",
             Self::Smooth => "forms.smooth.smooth",
             Self::Straighten => "forms.prototype.straighten",
             Self::Surface => "forms.prototype.surface",
@@ -63,7 +68,7 @@ impl Mode {
     }
     /// The tools whose source is sketch curves or picked CAD edges.
     fn curve_source(self) -> bool {
-        matches!(self, Self::Pipe | Self::Extrude)
+        matches!(self, Self::Pipe | Self::Extrude | Self::Revolve)
     }
 }
 struct Pending {
@@ -101,6 +106,7 @@ pub(super) struct State {
     circular: Option<circular_panel::Inputs>,
     pull: Option<pull_panel::Inputs>,
     smooth: Option<smooth_panel::Inputs>,
+    curve: Option<curve_panel::Inputs>,
     /// Add face's picked points, in order around the new face.
     face_points: Vec<usize>,
     bridge: Option<bridge_panel::Inputs>,
@@ -117,6 +123,12 @@ pub(super) struct State {
     match_tolerances: [String; 3],
     other_forms: Vec<OtherForm>,
     other: usize,
+    /// Weld by distance instead of by openings.
+    weld_within: bool,
+    /// Weld by distance: the distance, and what joins, 0 this Form's own rims, else the other
+    /// Form one before it in `other_forms`.
+    weld_distance: String,
+    weld_with: usize,
     first_openings: Vec<Vec<usize>>,
     first_opening: usize,
     second_opening: usize,
@@ -187,7 +199,8 @@ fn form_state_unavailable(form: &solidcraft_engine::forms_prototype::Form, mode:
     if form.repair.is_some() && !reattachment {
         return Some("forms.prototype.reattach_before_tool");
     }
-    if form.profile.is_some() && !matches!(mode, Some(Mode::Surface | Mode::Flatten | Mode::Smooth | Mode::Straighten | Mode::Pull)) {
+    if form.profile.is_some() && !matches!(mode, Some(Mode::Surface | Mode::EditCurve | Mode::Flatten | Mode::Smooth | Mode::Straighten | Mode::Pull))
+    {
         return Some("forms.prototype.surface_fixed_grid");
     }
     if form.matching.is_some() && mode == Some(Mode::Interpolate) {
@@ -280,8 +293,13 @@ pub(super) fn unavailable(app: &SolveApp, mode: Mode) -> Option<&'static str> {
             return Some("forms.symmetry.detach_match");
         }
     }
-    if matches!(mode, Mode::Flatten | Mode::Interpolate | Mode::Smooth | Mode::Straighten | Mode::Pull) && surface::cap_selected(app) {
+    if matches!(mode, Mode::EditCurve | Mode::Flatten | Mode::Interpolate | Mode::Smooth | Mode::Straighten | Mode::Pull)
+        && surface::cap_selected(app)
+    {
         return Some("forms.fill.cap_rim_editing");
+    }
+    if mode == Mode::EditCurve && curve_panel::Inputs::new(form, &tool_selection(app, mode).0).is_none() {
+        return Some("forms.edit_curve.select_chain");
     }
     if mode == Mode::Fill
         && form.hierarchy.is_some()
@@ -332,9 +350,6 @@ pub(super) fn topology_unavailable(app: &SolveApp, tool: &str) -> Option<&'stati
         && (matches!(tool, "extrude_faces" | "extrude_edges") || (matches!(tool, "subdivide" | "dissolve" | "crease" | "uncrease") && cap_selected))
     {
         return Some("forms.fill.cap_topology_unavailable");
-    }
-    if matches!(tool, "delete_edges" | "delete_points") && form.hierarchy.is_some() {
-        return Some("forms.prototype.base_tool_required");
     }
     if tool == "delete_edges" && !app.forms_prototype.elements.iter().any(|element| matches!(element, Element::Edge(_))) {
         return Some("forms.prototype.select_edges_for_tool");
@@ -488,19 +503,21 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
                 });
             }
         }
-        if first_openings.is_empty() || other_forms.is_empty() {
-            app.set_status(tr!(app, "forms.prototype.weld_openings_required").to_owned(), true);
+        // Weld by distance joins this Form's own rims too, so it needs only an opening here.
+        if first_openings.is_empty() {
+            app.set_status(tr!(app, "forms.weld.opening_required").to_owned(), true);
             return;
         }
     }
     let mut state = State {
         repair: form.repair.is_some(),
         surface_mapping: 0,
-        pipe: mode.curve_source().then(|| pipe_panel::Inputs::new(app, mode == Mode::Extrude)),
+        pipe: mode.curve_source().then(|| pipe_panel::Inputs::new(app, mode)),
         mirror: (mode == Mode::MakeSymmetric).then(|| mirror_panel::Inputs::new(app)),
         circular: (mode == Mode::MakeCircular).then(|| circular_panel::Inputs::new(app)),
         pull: (mode == Mode::Pull).then(pull_panel::Inputs::new),
         smooth,
+        curve: (mode == Mode::EditCurve).then(|| curve_panel::Inputs::new(form, &edges)).flatten(),
         face_points: Vec::new(),
         bridge: (mode == Mode::Bridge).then(bridge_panel::Inputs::new),
         surface_partition: form.profile.as_ref().map_or(app.preferences.forms_surface_partition, |p| p.partition),
@@ -518,6 +535,9 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
         },
         match_wire: mode.curve_source(),
         match_tolerances: ["0.001 mm".into(), "0.1".into(), "0.01".into()],
+        weld_within: other_forms.is_empty(),
+        weld_distance: "0.01".into(),
+        weld_with: 0,
         other_forms,
         other: 0,
         first_openings,
@@ -594,6 +614,9 @@ fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value, String> {
     if state.mode == Mode::Interpolate {
         return Ok(interpolate_panel::params(state));
     }
+    if state.mode == Mode::EditCurve {
+        return curve_panel::params(app, state);
+    }
     if state.mode == Mode::AddFace {
         return face_points_panel::params(state);
     }
@@ -647,6 +670,16 @@ fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value, String> {
     if state.mode == Mode::Unweld {
         return Ok(json!({"unweld":{"edges":state.edges,"separate":state.separate,"name":app.tr_by_id("forms.prototype.unwelded_name")}}));
     }
+    if state.mode == Mode::Weld && state.weld_within {
+        // The engine names what is wrong with a distance it refuses; here only text that is no number.
+        let distance = controls::number(app, &state.weld_distance, solidcraft_engine::doc::expr::Kind::Length)
+            .ok_or_else(|| tr!(app, "forms.prototype.invalid_number").to_owned())?;
+        let Some(other) = state.weld_with.checked_sub(1) else {
+            return Ok(json!({"topology":{"tool":"weld","vertices":state.vertices,"within":distance}}));
+        };
+        let other = state.other_forms.get(other).ok_or_else(|| tr!(app, "forms.prototype.weld_openings_required").to_owned())?;
+        return Ok(json!({"weld":{"other":form_object(other.target),"within":distance}}));
+    }
     if state.mode == Mode::Weld {
         let other = state.other_forms.get(state.other).ok_or_else(|| tr!(app, "forms.prototype.weld_openings_required").to_owned())?;
         let a = state
@@ -659,11 +692,7 @@ fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value, String> {
             .get(state.second_opening)
             .filter(|l| l.len() > 1)
             .ok_or_else(|| tr!(app, "forms.prototype.weld_openings_required").to_owned())?;
-        let target = match other.target {
-            solidcraft_engine::schema::forms_prototype::FormObject::Draft { part } => json!({"kind":"draft","part":part}),
-            solidcraft_engine::schema::forms_prototype::FormObject::Feature { feature } => json!({"kind":"feature","feature":feature}),
-        };
-        return Ok(json!({"weld":{"other":target,"first_edge":[a[0],a[1]],"second_edge":[b[0],b[1]]}}));
+        return Ok(json!({"weld":{"other":form_object(other.target),"first_edge":[a[0],a[1]],"second_edge":[b[0],b[1]]}}));
     }
     if matches!(state.mode, Mode::Flatten | Mode::Straighten) {
         let direction = match state.direction {
@@ -717,6 +746,13 @@ fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value, String> {
     }
     Ok(json!({"topology":topology}))
 }
+/// The other Form of a Weld, as `form.prototype.weld` takes it.
+fn form_object(target: solidcraft_engine::schema::forms_prototype::FormObject) -> serde_json::Value {
+    match target {
+        solidcraft_engine::schema::forms_prototype::FormObject::Draft { part } => json!({"kind":"draft","part":part}),
+        solidcraft_engine::schema::forms_prototype::FormObject::Feature { feature } => json!({"kind":"feature","feature":feature}),
+    }
+}
 pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut state = app.forms_prototype.tool_panel.take();
     if let Some(tool) = &state {
@@ -734,6 +770,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                 show_body(app, ui, tool);
             } else {
                 ui.label(tr!(app, "forms.prototype.external_preview"));
+                show_symmetry_off(app, ui);
             }
         });
     crate::scenario::publish_rect("forms_tool_body", body.inner_rect);
@@ -744,7 +781,11 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             let r = crate::ui_kit::button(ui, tr!(app, "forms.prototype.apply"), crate::ui_kit::Button::Enabled(ready));
             crate::scenario::publish_target("forms_tool_apply", r.rect);
             if r.clicked() {
+                let symmetry_off = turns_symmetry_off(app);
                 done = run(app, "form.prototype.tool.apply", json!({}));
+                if done && symmetry_off {
+                    app.set_status(tr!(app, "forms.symmetry.turned_off").to_owned(), false);
+                }
             }
             let r = crate::ui_kit::button(ui, tr!(app, "forms.prototype.cancel"), crate::ui_kit::Button::Normal);
             crate::scenario::publish_target("forms_tool_cancel", r.rect);
@@ -767,6 +808,85 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
 }
 
+/// Weld: by openings, or by distance with this Form's own rims or with another Form's.
+fn show_weld(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
+    let by = [tr!(app, "forms.weld.by_openings").to_owned(), tr!(app, "forms.weld.by_distance").to_owned()];
+    let mut within = usize::from(state.weld_within);
+    let r =
+        crate::ui_kit::choice_row(ui, tr!(app, "forms.weld.by"), "forms_weld_by", &mut within, &by.iter().map(String::as_str).collect::<Vec<_>>());
+    crate::scenario::publish_handle("forms_weld_by", r.rect.center());
+    state.weld_within = within == 1;
+    if state.weld_within {
+        let labels: Vec<_> =
+            std::iter::once(tr!(app, "forms.weld.this_form").to_owned()).chain(state.other_forms.iter().map(|f| f.label.clone())).collect();
+        let r = crate::ui_kit::choice_row(
+            ui,
+            tr!(app, "forms.weld.with"),
+            "forms_weld_with",
+            &mut state.weld_with,
+            &labels.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+        crate::scenario::publish_handle("forms_weld_with", r.rect.center());
+        let label = tr!(app, "forms.prototype.distance").to_owned();
+        crate::ui_kit::row(ui, &label, |ui| {
+            let response = ui.scope(|ui| crate::ui_kit::field(ui, &mut state.weld_distance));
+            crate::scenario::publish_handle("forms_weld_distance", response.response.rect.center());
+        });
+        app.forms_prototype.other_preview = state.weld_with.checked_sub(1).and_then(|i| state.other_forms.get(i)).and_then(|f| match f.target {
+            solidcraft_engine::schema::forms_prototype::FormObject::Feature { feature } => Some(feature),
+            _ => None,
+        });
+        if let Some(count) = weld_report(state) {
+            ui.add(egui::Label::new(count).wrap());
+        }
+        show_symmetry_off(app, ui);
+        ui.add(egui::Label::new(tr!(app, "forms.weld.within_help")).wrap());
+        return;
+    }
+    let labels: Vec<_> = state.other_forms.iter().map(|f| f.label.clone()).collect();
+    let previous = state.other;
+    let r = crate::ui_kit::choice_row(
+        ui,
+        tr!(app, "forms.prototype.other_form"),
+        "forms_weld_other",
+        &mut state.other,
+        &labels.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
+    crate::scenario::publish_handle("forms_weld_other", r.rect.center());
+    if previous != state.other {
+        state.second_opening = 0;
+    }
+    let first = opening_choices(&state.first_openings);
+    let second = state.other_forms.get(state.other).map(|f| opening_choices(&f.openings)).unwrap_or_default();
+    for (label, id, value, options) in [
+        ("forms.prototype.first_opening", "forms_weld_first_opening", &mut state.first_opening, first),
+        ("forms.prototype.second_opening", "forms_weld_second_opening", &mut state.second_opening, second),
+    ] {
+        let r = crate::ui_kit::choice_row(ui, app.tr_by_id(label), id, value, &options.iter().map(String::as_str).collect::<Vec<_>>());
+        crate::scenario::publish_handle(id, r.rect.center());
+    }
+    app.forms_prototype.other_preview = state.other_forms.get(state.other).and_then(|f| match f.target {
+        solidcraft_engine::schema::forms_prototype::FormObject::Feature { feature } => Some(feature),
+        _ => None,
+    });
+    show_symmetry_off(app, ui);
+    ui.add(egui::Label::new(tr!(app, "forms.prototype.weld_help")).wrap());
+}
+/// What the applied Weld by distance joins, for the panel: "Welds 16 points into 8."
+fn weld_report(state: &State) -> Option<String> {
+    let report = state.report.as_ref().filter(|_| can_apply(state))?;
+    let [points, into] = ["points", "into"].map(|key| report.get(key).and_then(serde_json::Value::as_u64).map(|n| n.to_string()));
+    Some(tr!("forms.weld.within_report", points = &points?, into = &into?))
+}
+fn turns_symmetry_off(app: &SolveApp) -> bool {
+    app.session.forms_prototype.as_ref().is_some_and(|form| form.symmetry_off)
+}
+/// Says before Apply that the previewed Weld or Unweld turns symmetry off.
+fn show_symmetry_off(app: &SolveApp, ui: &mut egui::Ui) {
+    if turns_symmetry_off(app) {
+        ui.add(egui::Label::new(tr!(app, "forms.symmetry.turned_off")).wrap());
+    }
+}
 fn show_body(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
     if state.mode == Mode::Collapse && app.session.forms_prototype.as_ref().is_some_and(|form| form.hierarchy.is_some()) {
         ui.add(egui::Label::new(tr!(app, "forms.collapse.help")).wrap());
@@ -786,6 +906,9 @@ fn show_body(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
     }
     if state.mode == Mode::Interpolate {
         interpolate_panel::show(app, ui, state);
+    }
+    if state.mode == Mode::EditCurve {
+        curve_panel::show(app, ui, state);
     }
     if state.mode == Mode::AddFace {
         face_points_panel::show(app, ui, state);
@@ -950,37 +1073,12 @@ fn show_body(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
         } else {
             let r = crate::ui_kit::checkbox(ui, tr!(app, "forms.prototype.separate_forms"), &mut state.separate);
             crate::scenario::publish_handle("forms_unweld_separate", r.rect.center());
+            show_symmetry_off(app, ui);
             ui.add(egui::Label::new(tr!(app, "forms.prototype.unweld_help")).wrap());
         }
     }
     if state.mode == Mode::Weld {
-        let labels: Vec<_> = state.other_forms.iter().map(|f| f.label.clone()).collect();
-        let previous = state.other;
-        let r = crate::ui_kit::choice_row(
-            ui,
-            tr!(app, "forms.prototype.other_form"),
-            "forms_weld_other",
-            &mut state.other,
-            &labels.iter().map(String::as_str).collect::<Vec<_>>(),
-        );
-        crate::scenario::publish_handle("forms_weld_other", r.rect.center());
-        if previous != state.other {
-            state.second_opening = 0;
-        }
-        let first = opening_choices(&state.first_openings);
-        let second = state.other_forms.get(state.other).map(|f| opening_choices(&f.openings)).unwrap_or_default();
-        for (label, id, value, options) in [
-            ("forms.prototype.first_opening", "forms_weld_first_opening", &mut state.first_opening, first),
-            ("forms.prototype.second_opening", "forms_weld_second_opening", &mut state.second_opening, second),
-        ] {
-            let r = crate::ui_kit::choice_row(ui, app.tr_by_id(label), id, value, &options.iter().map(String::as_str).collect::<Vec<_>>());
-            crate::scenario::publish_handle(id, r.rect.center());
-        }
-        app.forms_prototype.other_preview = state.other_forms.get(state.other).and_then(|f| match f.target {
-            solidcraft_engine::schema::forms_prototype::FormObject::Feature { feature } => Some(feature),
-            _ => None,
-        });
-        ui.add(egui::Label::new(tr!(app, "forms.prototype.weld_help")).wrap());
+        show_weld(app, ui, state);
     }
     if state.mode == Mode::Thicken {
         let label = tr!(app, "forms.prototype.thickness").to_owned();
@@ -1045,6 +1143,10 @@ fn show_body(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
     let now = ui.input(|i| i.time);
     let request = params(app, state);
     update_request(state, request, now);
+    // A handle on its way with the pointer is no typing: its preview follows at once.
+    if curve_panel::dragging(state) {
+        state.deadline = now;
+    }
     if state.mode == Mode::AddFace {
         face_points_panel::drop_stale_preview(app, state);
     }
@@ -1098,6 +1200,11 @@ pub(super) fn pointer(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, input: &cr
         app.forms_prototype.tool_panel = Some(state);
         return;
     }
+    if state.mode == Mode::EditCurve {
+        curve_panel::pointer(app, ui, proj, input, &mut state);
+        app.forms_prototype.tool_panel = Some(state);
+        return;
+    }
     if state.mode.curve_source() {
         pipe_panel::overlay(app, ui, proj, &state);
         if !pipe_panel::cad(&state) {
@@ -1119,7 +1226,11 @@ pub(super) fn pointer(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, input: &cr
                 .filter_map(|(i, entry)| {
                     let body = entry.name.as_ref()?;
                     let source = state.supports.iter().position(|(name, _)| name == body)?;
-                    let (distance, Some(face)) = entry.index.as_ref()?.face_hit(&entry.mesh, origin, direction)? else { return None };
+                    let (distance, Some(face)) =
+                        super::surface::kept_hit(&crate::viewport::section_planes(app), entry.index.as_ref()?, &entry.mesh, origin, direction)?
+                    else {
+                        return None;
+                    };
                     let face = face as usize;
                     Some((distance, i, source, face))
                 })
@@ -1222,10 +1333,10 @@ fn update_request(state: &mut State, request: Result<serde_json::Value, String>,
         }
     }
 }
-/// What a preview's reply tells about the tool's result, for the tools that show it: Pull and
-/// Interpolate.
+/// What a preview's reply tells about the tool's result, for the tools that show it: Pull,
+/// Interpolate and Weld's result, the curve of Edit by Curve.
 fn told(reply: &serde_json::Value) -> Option<serde_json::Value> {
-    ["pull", "interpolate"].into_iter().find_map(|key| reply.get(key).cloned())
+    ["pull", "interpolate", "weld", "edit_curve"].into_iter().find_map(|key| reply.get(key).cloned())
 }
 /// The report of the preview on screen; none while its inputs are not the panel's.
 fn shown_report(state: &State) -> Option<&serde_json::Value> {
@@ -1239,6 +1350,11 @@ fn show_lines(ui: &mut egui::Ui, lines: Vec<(String, bool)>) {
         let color = if good { tokens.text } else { tokens.warning };
         ui.add(egui::Label::new(egui::RichText::new(line).color(color)).wrap());
     }
+}
+/// The pointer is on something of the open tool that a press takes hold of (a handle of Edit
+/// by Curve), so the press does not turn the view.
+pub(super) fn owns_pointer(app: &SolveApp, proj: &Proj, pos: Pos2) -> bool {
+    app.forms_prototype.tool_panel.as_ref().is_some_and(|state| curve_panel::owns_pointer(state, proj, pos))
 }
 fn can_apply(state: &State) -> bool {
     state.pending.is_none() && state.desired.is_some() && state.desired == state.applied && state.error.is_none()
@@ -1503,6 +1619,72 @@ mod tests {
         assert!(active(&app));
         cancel(&mut app);
         assert_eq!(app.session.forms_prototype.as_ref().unwrap().definition(), source);
+    }
+    /// A 10 mm box of one segment cut around its first face and kept in one Form: two rims of four
+    /// points at the same places, and no other Form to weld to.
+    #[test]
+    fn weld_by_distance_joins_this_forms_own_rims_and_tells_how_many_points() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.run("form.prototype.create", json!({"size":10,"segments":[1,1,1],"levels":1})).unwrap();
+        // A closed Form has nothing to weld.
+        start(&mut app, Mode::Weld);
+        assert!(!active(&app));
+        assert_eq!(app.status.as_ref().map(|s| s.0.as_str()), Some("Weld needs a Form with an opening."));
+        let face = app.session.forms_prototype.as_ref().unwrap().cage.faces[0].clone();
+        let seam: Vec<_> = face.iter().zip(face.iter().cycle().skip(1)).map(|(&a, &b)| [a, b]).collect();
+        app.run("form.prototype.unweld", json!({"edges":seam,"separate":false})).unwrap();
+        assert_eq!(app.session.forms_prototype.as_ref().unwrap().cage.points.len(), 12);
+        start(&mut app, Mode::Weld);
+        assert!(active(&app), "Weld opens for a Form's own rims even with no other Form");
+        let mut state = app.forms_prototype.tool_panel.take().unwrap();
+        assert!(state.weld_within);
+        assert_eq!(state.weld_with, 0);
+        state.weld_distance = "x".into();
+        assert_eq!(params(&app, &state).unwrap_err(), tr!(app, "forms.prototype.invalid_number"));
+        // A number out of range goes to the preview, which says what is wrong with it.
+        for bad in ["0", "-1", "20000"] {
+            state.weld_distance = bad.into();
+            let given = params(&app, &state).unwrap();
+            compute_sync(&mut app, &mut state, given);
+            let error = state.error.clone().unwrap_or_default();
+            assert!(error.contains("the weld distance must be greater than 0 and at most 10000 mm"), "{bad}: {error}");
+        }
+        state.weld_distance = "0.01".into();
+        let given = params(&app, &state).unwrap();
+        assert_eq!(given, json!({"topology":{"tool":"weld","vertices":[],"within":0.01}}));
+        update_request(&mut state, Ok(given.clone()), 0.0);
+        assert_eq!(weld_report(&state), None, "nothing is reported before the preview");
+        compute_sync(&mut app, &mut state, given);
+        assert!(can_apply(&state));
+        assert_eq!(weld_report(&state).as_deref(), Some("Welds 8 points into 4."));
+        // By openings there is no other Form to choose.
+        state.weld_within = false;
+        assert_eq!(params(&app, &state).unwrap_err(), tr!(app, "forms.prototype.weld_openings_required"));
+        app.forms_prototype.tool_panel = Some(state);
+        app.session.execute("form.prototype.tool.apply", &json!({})).unwrap();
+        let f = app.session.forms_prototype.as_ref().unwrap();
+        assert_eq!((f.cage.points.len(), f.cage.faces.len()), (8, 6));
+        assert!(f.cage.boundary_loops().unwrap().is_empty());
+    }
+    #[test]
+    fn weld_by_distance_with_another_form_names_it() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.run("form.prototype.create", json!({"size":10,"segments":[1,1,1],"levels":1})).unwrap();
+        let face = app.session.forms_prototype.as_ref().unwrap().cage.faces[0].clone();
+        let seam: Vec<_> = face.iter().zip(face.iter().cycle().skip(1)).map(|(&a, &b)| [a, b]).collect();
+        app.run("form.prototype.unweld", json!({"edges":seam})).unwrap();
+        let part = *app.session.forms_prototype.as_ref().unwrap().parts.keys().next().unwrap();
+        start(&mut app, Mode::Weld);
+        let mut state = app.forms_prototype.tool_panel.take().unwrap();
+        // With another Form it opens by openings, as before.
+        assert!(!state.weld_within);
+        (state.weld_within, state.weld_with) = (true, 1);
+        let given = params(&app, &state).unwrap();
+        assert_eq!(given, json!({"weld":{"other":{"kind":"draft","part":part},"within":0.01}}));
+        compute_sync(&mut app, &mut state, given);
+        assert_eq!(state.report, Some(json!({"points":8,"into":4})));
+        app.forms_prototype.tool_panel = Some(state);
+        cancel(&mut app);
     }
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
@@ -2162,6 +2344,171 @@ mod tests {
         app.forms_prototype.tool_panel = Some(state);
         cancel(&mut app);
     }
+    /// A sketch Nose on the XZ plane, whose vertical is the world Z axis: the lines `a` and `b`
+    /// from 10 mm beside the vertical out to 20 mm and then 20 mm up, and drawn after them the
+    /// construction line `axis` up the vertical. Its feature id.
+    fn revolve_sketch(app: &mut SolveApp) -> u64 {
+        let sketch = app.session.execute("sketch.create", &json!({"plane":"XZ","name":"Nose"})).unwrap()["sketch"].as_u64().unwrap();
+        app.session.execute("sketch.line", &json!({"points":[[10,0],[20,0],[20,20]],"ids":["a","b"]})).unwrap();
+        app.session.execute("sketch.line", &json!({"points":[[0,0],[0,30]],"ids":["axis"],"construction":true})).unwrap();
+        app.session.execute("sketch.finish", &json!({})).unwrap();
+        sketch
+    }
+    #[test]
+    fn revolve_ribbon_offers_the_lines_of_the_sketch_as_axes_and_previews_the_turn_with_expression_fields() {
+        use solidcraft_engine::doc::forms::Generator;
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        let sketch = revolve_sketch(&mut app);
+        app.start("form.revolve");
+        assert!(app.dialog.is_none());
+        assert!(matching(&app));
+        let original = app.session.forms_prototype.as_ref().unwrap().definition();
+        let state = app.forms_prototype.tool_panel.take().unwrap();
+        assert!(state.mode == Mode::Revolve);
+        // The construction line comes first and is the axis. The profile's own lines and the
+        // world axes follow.
+        let (axes, chosen) = pipe_panel::revolve_axes_for_test(&state);
+        assert_eq!(axes, ["axis", "a", "b", "X", "Y", "Z"]);
+        assert_eq!(chosen, 0);
+        // The whole sketch is the profile, with the defaults of the fields: an angle field's 360 is degrees.
+        let given = params(&app, &state).unwrap();
+        let expected = json!({"sketch":sketch,"angle":360.0,"symmetric":false,"segments":16,"around":16,"corner_angle":30.0,"caps":true,
+            "regenerate":false,"axis":{"curve":"axis"}});
+        assert_eq!(given, json!({"revolve":expected}));
+        app.forms_prototype.tool_panel = Some(state);
+        // Sixteen segments along the two lines are 17 controls, turned to sixteen rings.
+        let form = preview(&mut app, given);
+        assert!(matches!(form.pipe.as_ref().unwrap().generator, Some(Generator::Revolve(_))));
+        assert_eq!((form.cage.points.len(), form.cage.faces.len()), (16 * 17, 16 * 16));
+        assert!(form.pipe_segments.is_empty());
+        // Typed expressions, and the world Z axis in place of the line that lies on it.
+        let mut state = app.forms_prototype.tool_panel.take().unwrap();
+        pipe_panel::set_revolve_field_for_test(&mut state, "angle", "45 deg + 45 deg");
+        pipe_panel::set_revolve_field_for_test(&mut state, "around", "2 * 2");
+        pipe_panel::choose_revolve_axis_for_test(&mut state, 5);
+        let given = params(&app, &state).unwrap();
+        assert_eq!(given["revolve"]["angle"], 90.0);
+        assert_eq!(given["revolve"]["around"], 4);
+        assert_eq!(given["revolve"]["axis"], "Z");
+        app.forms_prototype.tool_panel = Some(state);
+        // A quarter of a turn in four segments is five rows of the 17 controls.
+        let form = preview(&mut app, given);
+        assert_eq!((form.cage.points.len(), form.cage.faces.len()), (5 * 17, 4 * 16));
+        // A value out of the range of its field is refused before it is sent.
+        let mut state = app.forms_prototype.tool_panel.take().unwrap();
+        for (field, wrong, right) in
+            [("angle", "0", "90"), ("angle", "400", "90"), ("around", "0", "4"), ("segments", "257", "16"), ("corner_angle", "0", "30")]
+        {
+            pipe_panel::set_revolve_field_for_test(&mut state, field, wrong);
+            assert_eq!(params(&app, &state).unwrap_err(), tr!(app, "forms.prototype.invalid_number"), "{field} {wrong}");
+            pipe_panel::set_revolve_field_for_test(&mut state, field, right);
+            assert!(params(&app, &state).is_ok(), "{field} {right}");
+        }
+        app.forms_prototype.tool_panel = Some(state);
+        cancel(&mut app);
+        assert_eq!(app.session.forms_prototype.as_ref().unwrap().definition(), original);
+        assert!(!matching(&app));
+    }
+    #[test]
+    fn revolve_ribbon_takes_the_first_world_axis_in_the_plane_of_a_sketch_without_lines() {
+        // A circle alone offers only the world axes. On the XY plane it takes X, which lies in
+        // that plane where Z does not; on the YZ plane, Y.
+        for (plane, chosen) in [("XY", 0), ("YZ", 1)] {
+            let mut app = SolveApp::new(Default::default(), Default::default());
+            app.session.execute("sketch.create", &json!({"plane":plane,"name":"Tube"})).unwrap();
+            app.session.execute("sketch.circle.center", &json!({"center":[15,0],"radius":5})).unwrap();
+            app.session.execute("sketch.finish", &json!({})).unwrap();
+            app.start("form.revolve");
+            let state = app.forms_prototype.tool_panel.take().unwrap();
+            assert_eq!(pipe_panel::revolve_axes_for_test(&state), (vec!["X".to_owned(), "Y".into(), "Z".into()], chosen), "{plane}");
+            assert_eq!(params(&app, &state).unwrap()["revolve"]["axis"], ["X", "Y"][chosen], "{plane}");
+            app.forms_prototype.tool_panel = Some(state);
+            cancel(&mut app);
+        }
+    }
+    #[test]
+    fn revolve_settings_reopened_choose_the_axis_of_the_form_or_keep_one_the_panel_does_not_offer() {
+        use solidcraft_engine::doc::AxisRef;
+        use solidcraft_engine::doc::forms::Generator;
+        let axis_of = |app: &SolveApp| {
+            let pipe = app.session.forms_prototype.as_ref().unwrap().pipe.as_ref().unwrap();
+            let Some(Generator::Revolve(revolve)) = &pipe.generator else { panic!("a revolve") };
+            revolve.axis.clone()
+        };
+        // What the reopened panel chooses for the axis that the command `named`, given the
+        // profile's sketch, and what it sends.
+        let reopened = |named: &dyn Fn(u64) -> serde_json::Value| {
+            let mut app = SolveApp::new(Default::default(), Default::default());
+            let sketch = revolve_sketch(&mut app);
+            let request = json!({"sketch":sketch,"angle":123.456789123456,"axis":named(sketch)});
+            app.session.execute("form.revolve", &request).unwrap();
+            start(&mut app, Mode::Revolve);
+            let state = app.forms_prototype.tool_panel.take().unwrap();
+            let (_, chosen) = pipe_panel::revolve_axes_for_test(&state);
+            let given = params(&app, &state).unwrap();
+            (app, state, chosen, given)
+        };
+        // A line of the sketch, named with its sketch or without, and a world axis are chosen in
+        // the list. While the Form's axis stays chosen none is sent and the command keeps the
+        // Form's, as it was named. A script gives the angle more digits than the nine a typed
+        // angle is rounded to, and the field left alone keeps them.
+        let own_line = |_: u64| json!("axis");
+        let line_of_sketch = |sketch: u64| json!({"sketch":sketch,"curve":"axis"});
+        let world = |_: u64| json!("Z");
+        let cases: [(&str, &dyn Fn(u64) -> serde_json::Value, usize); 3] =
+            [("own line", &own_line, 0), ("line of sketch", &line_of_sketch, 0), ("Z", &world, 5)];
+        for (named, axis, at) in cases {
+            let (mut app, mut state, chosen, given) = reopened(axis);
+            assert_eq!(chosen, at, "{named}");
+            assert!(given["revolve"].get("axis").is_none(), "{named}: {given}");
+            assert_eq!(given["revolve"]["angle"], 123.456789123456);
+            let kept = axis_of(&app);
+            let saved = serde_json::to_value(&kept).unwrap();
+            match named {
+                "own line" => assert_eq!(saved, json!({"type":"sketch_line","curve":"axis"})),
+                "line of sketch" => assert_eq!(saved, json!({"type":"sketch_line","curve":"axis","sketch":given["revolve"]["sketch"]})),
+                _ => assert_eq!(saved, json!({"type":"world","axis":"Z"})),
+            }
+            // Another axis of the list is sent, and so is the Form's own once it is chosen again.
+            pipe_panel::choose_revolve_axis_for_test(&mut state, 1);
+            assert_eq!(params(&app, &state).unwrap()["revolve"]["axis"], json!({"curve":"a"}), "{named}");
+            pipe_panel::choose_revolve_axis_for_test(&mut state, at);
+            let given = params(&app, &state).unwrap();
+            assert!(given["revolve"].get("axis").is_none(), "{named}: {given}");
+            app.forms_prototype.tool_panel = Some(state);
+            preview(&mut app, given);
+            assert_eq!(axis_of(&app), kept, "{named}");
+            cancel(&mut app);
+        }
+        // A line beside the origin is none of the list: nothing is chosen, no axis is sent and
+        // the command keeps the Form's.
+        let (mut app, state, chosen, given) = reopened(&|_| json!({"origin":[0,0,5],"dir":[0,0,1]}));
+        let kept = AxisRef::Line { origin: solidcraft_engine::doc::point_expr(Vec3::new(0.0, 0.0, 5.0)), dir: solidcraft_engine::doc::Dir(Vec3::Z) };
+        assert_eq!(axis_of(&app), kept);
+        assert_eq!(chosen, usize::MAX);
+        assert!(given["revolve"].get("axis").is_none(), "{given}");
+        app.forms_prototype.tool_panel = Some(state);
+        preview(&mut app, given);
+        assert_eq!(axis_of(&app), kept);
+        cancel(&mut app);
+        // Sculpted, the Form takes the settings it already has from the reopened panel, with the
+        // axis it keeps, and keeps its shape.
+        let form = app.session.forms_prototype.as_ref().unwrap();
+        let moved = form.control_positions()[0] + Vec3::Z * -1.0;
+        app.session.execute("form.prototype.set_vertices", &json!({"vertices":[0],"positions":[[moved.x,moved.y,moved.z]]})).unwrap();
+        let sculpted = app.session.forms_prototype.as_ref().unwrap().definition();
+        assert!(!sculpted.pipe.as_ref().unwrap().follow_path);
+        start(&mut app, Mode::Revolve);
+        let state = app.forms_prototype.tool_panel.take().unwrap();
+        let given = params(&app, &state).unwrap();
+        let mut scratch = app.session.scratch();
+        scratch.forms_prototype = app.session.forms_prototype.clone();
+        scratch.execute("form.prototype.tool.preview", &given).unwrap();
+        assert_eq!(scratch.forms_prototype.as_ref().unwrap().definition(), sculpted);
+        app.forms_prototype.tool_panel = Some(state);
+        cancel(&mut app);
+        assert_eq!(app.session.forms_prototype.as_ref().unwrap().definition(), sculpted);
+    }
     #[test]
     fn pipe_panel_requires_reselection_for_missing_saved_sketches_and_edges() {
         use solidcraft_engine::doc::forms::{NamedEdge, Pipe, PipeSource};
@@ -2647,6 +2994,101 @@ mod tests {
         // The design's Z axis, whichever way round that construction axis runs.
         let circular = app.session.forms_prototype.as_ref().unwrap().symmetry.as_ref().and_then(|s| s.circular);
         assert_eq!(circular.map(|c| (c.point, c.direction.z.abs())), Some((Vec3::ZERO, 1.0)));
+    }
+    /// A box of 2 x 2 x 2 segments mirrored about YZ. Unweld along the mirror plane leaves two parts
+    /// that are not mirrored; along the ring at z = 0, two that are, unless both stay in one Form.
+    #[test]
+    fn unweld_and_weld_say_in_the_panel_and_the_status_bar_that_symmetry_went_off() {
+        use crate::scenario::Harness;
+        // Read once the app has set its language.
+        let message = || tr!("forms.symmetry.turned_off");
+        let drawn = |h: &Harness| {
+            let mut found = false;
+            for clipped in &h.shapes {
+                crate::test_support::each_shape(&clipped.shape, &mut |shape| {
+                    found |= matches!(shape, egui::Shape::Text(text) if text.galley.text().contains(message()));
+                });
+            }
+            found
+        };
+        let said = |app: &SolveApp| app.status.as_ref().is_some_and(|(text, _, error)| text == message() && !error);
+        let symmetric = |app: &SolveApp| app.session.forms_prototype.as_ref().unwrap().symmetry.is_some();
+        let click = |h: &mut Harness, handle: &str| {
+            crate::test_support::click(h, handle);
+            crate::forms_prototype::settle(h);
+        };
+        let box_with_ring = |axis: usize| {
+            let mut h = Harness::new();
+            h.app.home.open = false;
+            h.app.run("form.prototype.create", json!({"primitive":"box","dimensions":[40,40,40],"segments":[2,2,2],"levels":0})).unwrap();
+            h.app.run("form.prototype.symmetry", json!({"axis":0})).unwrap();
+            let cage = &h.app.session.forms_prototype.as_ref().unwrap().cage;
+            let on = |v: usize| [cage.points[v].x, cage.points[v].y, cage.points[v].z][axis] == 0.0;
+            let ring: Vec<_> = cage.edges().unwrap().into_iter().filter(|edge| edge.iter().all(|&v| on(v))).collect();
+            assert_eq!(ring.len(), 8);
+            (h, ring)
+        };
+        let unweld = |h: &mut Harness, ring: &[[usize; 2]]| {
+            h.app.forms_prototype.elements = ring.iter().map(|&edge| Element::Edge(edge)).collect();
+            selection::sync(&mut h.app);
+            start(&mut h.app, Mode::Unweld);
+            crate::forms_prototype::settle(h);
+        };
+
+        let (mut h, along) = box_with_ring(0);
+        unweld(&mut h, &along);
+        assert!(drawn(&h), "the open tool's panel");
+        click(&mut h, "forms_tool_apply");
+        assert!(!active(&h.app) && !symmetric(&h.app) && said(&h.app));
+        assert!(drawn(&h), "the status bar");
+        // The Undo key takes the message back with the cut.
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert!(symmetric(&h.app) && h.app.status.is_none());
+        // A preview a script began, applied by the script and by the panel's button.
+        for button in [false, true] {
+            h.app.run("form.prototype.tool.begin", json!({})).unwrap();
+            h.app.run("form.prototype.tool.preview", json!({"unweld":{"edges":along}})).unwrap();
+            crate::forms_prototype::settle(&mut h);
+            assert!(drawn(&h) && !said(&h.app), "the panel of a tool begun elsewhere");
+            if button {
+                click(&mut h, "forms_tool_apply");
+            } else {
+                h.app.run("form.prototype.tool.apply", json!({})).unwrap();
+            }
+            assert!(!active(&h.app) && !symmetric(&h.app) && said(&h.app), "button {button}");
+            h.app.run("edit.undo", json!({})).unwrap();
+        }
+
+        let (mut h, across) = box_with_ring(2);
+        unweld(&mut h, &across);
+        assert!(!drawn(&h));
+        for off in [true, false] {
+            click(&mut h, "forms_unweld_separate");
+            assert_eq!(drawn(&h), off, "both parts in one Form: {off}");
+        }
+        click(&mut h, "forms_tool_apply");
+        assert!(!active(&h.app) && symmetric(&h.app) && !drawn(&h) && h.app.status.is_none());
+        // The staged part with a corner pulled out of the mirror no longer continues it.
+        let form = h.app.session.forms_prototype.as_mut().unwrap();
+        let (&part, staged) = form.parts.iter_mut().next().unwrap();
+        let mut definition = staged.definition.as_ref().clone();
+        let corner = definition.cage.points.iter().position(|p| p.x == 20.0 && p.z.abs() == 20.0).unwrap();
+        definition.cage.points[corner].x += 3.0;
+        definition.symmetry = None;
+        let second = definition.cage.boundary_loops().unwrap().remove(0);
+        staged.definition = std::sync::Arc::new(definition);
+        let first = form.cage.boundary_loops().unwrap().remove(0);
+        start(&mut h.app, Mode::Weld);
+        crate::forms_prototype::settle(&mut h);
+        assert!(can_apply(h.app.forms_prototype.tool_panel.as_ref().unwrap()), "{:?}", inspect(&h.app));
+        assert!(drawn(&h), "the open Weld's panel");
+        cancel(&mut h.app);
+        crate::forms_prototype::settle(&mut h);
+        assert!(!drawn(&h) && symmetric(&h.app));
+        // The command, as a script or an agent runs it in the window, says it as well.
+        let edges = json!({"other":{"kind":"draft","part":part},"first_edge":[first[0],first[1]],"second_edge":[second[0],second[1]]});
+        h.app.run("form.prototype.weld", edges).unwrap();
+        assert!(!symmetric(&h.app) && said(&h.app));
     }
     #[test]
     fn make_symmetric_shows_the_design_of_an_isolated_form_only_while_its_mirror_face_is_picked() {

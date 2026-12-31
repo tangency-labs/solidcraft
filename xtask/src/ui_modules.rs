@@ -223,6 +223,13 @@ const LEGACY_SEED: &str = "e204b3c814ad7b9075078be393b88e651d18bdcd3d61ccfbd2621
 const TOOLS_IN_REVIEW: &str = "xtask/viewport-tools-in-review.txt";
 const TOOLS_IN_REVIEW_SEED: &str = "9fb2e299cbd69b94e304b1c64ab7379276e5b868c633c1ed7263d8c6da95e868";
 
+/// The same for commands in review at that time that open no tool. The registry test checks that
+/// each of them, once it is there, really opens none. An entry is removed by the pull request that
+/// gives its command a definition. Until then it does no harm: the test passes over an entry whose
+/// command isn't there (not landed yet, or its pull request was closed) or has a definition.
+const COMMANDS_IN_REVIEW: &str = "xtask/viewport-commands-in-review.txt";
+const COMMANDS_IN_REVIEW_SEED: &str = "378c0546b18ca2f33ba372604fd3d61d3131daa6f270ea7c22f7587fb4921039";
+
 // Only the introducing change lacks a committed inventory at its base. Pin
 // that one sorted registry snapshot, independent of checkout line endings.
 fn check_seed(file: &str, source: &str, seed: &str) -> Result<(), String> {
@@ -326,7 +333,7 @@ fn viewport_inventory(root: &Path, against: Option<&str>) -> Result<Vec<Value>, 
     }
     let base = crate::kernel_coupling::find_base(root, false, against)?
         .ok_or_else(|| format!("{LEGACY_COMMANDS}: fetch the base or at least two commits to check for new exemptions"))?;
-    for (file, seed) in [(LEGACY_COMMANDS, LEGACY_SEED), (TOOLS_IN_REVIEW, TOOLS_IN_REVIEW_SEED)] {
+    for (file, seed) in [(LEGACY_COMMANDS, LEGACY_SEED), (TOOLS_IN_REVIEW, TOOLS_IN_REVIEW_SEED), (COMMANDS_IN_REVIEW, COMMANDS_IN_REVIEW_SEED)] {
         let source = fs::read_to_string(root.join(file)).map_err(|e| format!("{file}: {e}"))?;
         let ids = legacy_ids(file, &source)?;
         if let Some(previous) = previous_inventory(root, "HEAD", file)? {

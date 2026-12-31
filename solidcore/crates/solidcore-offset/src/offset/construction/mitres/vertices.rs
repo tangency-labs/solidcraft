@@ -699,6 +699,133 @@ fn merge_arrangement_candidate(
     });
 }
 
+/// A plane of a corner with the sheets that share it.
+type PlaneGroup = (LocalPlane, BTreeSet<SheetId>);
+
+/// The offset planes of `incident_sheets` at `orig_point`, one a sheet, and the distinct ones
+/// among them, each with its sheets.
+fn corner_planes(
+    k: &Kernel,
+    orig_point: Point3,
+    incident_sheets: &[&PreparedSheet],
+    tol: f64,
+) -> Result<(Vec<LocalPlane>, Vec<PlaneGroup>)> {
+    let mut planes = Vec::new();
+    for s in incident_sheets {
+        k.check_cancelled(OP)?;
+        planes.push(local_offset_plane(k, s, orig_point, tol)?);
+    }
+
+    // Group tangent-coincident local offset planes using the kernel's datum parallelism check
+    // over their local extent so rank-1 and rank-2 corners are solved cleanly without
+    // collapsing distinct slightly tilted halfspace constraints.
+    let dtol = datum_tolerances(k, tol);
+    let mut distinct_planes: Vec<PlaneGroup> = Vec::new();
+    for &lp in &planes {
+        k.check_cancelled(OP)?;
+        let mut matched = false;
+        for (rep, group) in &mut distinct_planes {
+            let ext = datum::extent(&[lp.point, rep.point], &dtol);
+            let aligned = lp.normal.dot(rep.normal) > 0.0
+                && datum::tilt_within(lp.normal.cross(rep.normal).length(), ext, &dtol);
+            let same_offset = (lp.point - rep.point).dot(rep.normal).abs()
+                <= lp.sheet_tol + rep.sheet_tol + tol * 2.0;
+            if aligned && same_offset {
+                group.insert(lp.sheet);
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            let mut group = BTreeSet::new();
+            group.insert(lp.sheet);
+            distinct_planes.push((lp, group));
+        }
+    }
+    Ok((planes, distinct_planes))
+}
+
+/// The point of three of a corner's `distinct_planes` (three or more), a well-conditioned
+/// independent triple selected in O(d).
+///
+/// # Errors
+///
+/// [`OffsetFailure::FacesApart`] where no three of them meet in a point.
+fn point_of_three_planes(
+    k: &Kernel,
+    first_sheet: &PreparedSheet,
+    distinct_planes: &[PlaneGroup],
+    tol: f64,
+) -> Result<Point3> {
+    let Some((p0, _)) = distinct_planes.first() else {
+        return Err(failed(OffsetFailure::VertexNotGiven));
+    };
+    let mut best_p1: Option<(f64, LocalPlane)> = None;
+    for (lp, _) in distinct_planes.iter().skip(1) {
+        k.check_cancelled(OP)?;
+        let cross_len = p0.normal.cross(lp.normal).length();
+        if best_p1.is_none_or(|(bl, _)| cross_len > bl) {
+            best_p1 = Some((cross_len, *lp));
+        }
+    }
+    let Some((_, p1)) = best_p1 else {
+        return Err(failed(OffsetFailure::FacesApart {
+            face: first_sheet.source_face,
+        }));
+    };
+    let Some((_, axis)) = p0.normal.cross(p1.normal).length_and_unit() else {
+        return Err(failed(OffsetFailure::FacesApart {
+            face: first_sheet.source_face,
+        }));
+    };
+    let mut best_p2: Option<(f64, LocalPlane)> = None;
+    for (lp, _) in distinct_planes {
+        k.check_cancelled(OP)?;
+        let d = lp.normal.dot(axis).abs();
+        if best_p2.is_none_or(|(bd, _)| d > bd) {
+            best_p2 = Some((d, *lp));
+        }
+    }
+    let Some((_, p2)) = best_p2 else {
+        return Err(failed(OffsetFailure::FacesApart {
+            face: first_sheet.source_face,
+        }));
+    };
+    solve_three_planes(
+        k, p0.point, p0.normal, p1.point, p1.normal, p2.point, p2.normal, tol,
+    )?
+    .ok_or_else(|| {
+        failed(OffsetFailure::FacesApart {
+            face: first_sheet.source_face,
+        })
+    })
+}
+
+/// Refuses a corner that [`solve_vertex_mitre`] refuses by its planes alone, whatever the mitre
+/// curves at it are: three or more distinct planes of which no three meet in a point. A caller
+/// asks before it traces those curves, which take seconds each on curved faces
+/// (tangency-labs/solidcraft#40247).
+///
+/// # Errors
+///
+/// [`OffsetFailure::FacesApart`] for such a corner; kernel cancellation and the errors of the
+/// planes, as [`solve_vertex_mitre`].
+pub(super) fn corner_has_a_point(
+    k: &Kernel,
+    orig_point: Point3,
+    incident_sheets: &[&PreparedSheet],
+    tol: f64,
+) -> Result<()> {
+    let Some(first_sheet) = incident_sheets.first().copied() else {
+        return Ok(());
+    };
+    let (_, distinct_planes) = corner_planes(k, orig_point, incident_sheets, tol)?;
+    if distinct_planes.len() >= 3 {
+        point_of_three_planes(k, first_sheet, &distinct_planes, tol)?;
+    }
+    Ok(())
+}
+
 /// Solves a vertex mitre as a pure function of its original point, incident sheets, already-adjacent
 /// sheet pairs, and any sharp/tangent mitre curves incident to the vertex.
 ///
@@ -750,38 +877,7 @@ pub fn solve_vertex_mitre(
         });
     }
 
-    let mut planes = Vec::new();
-    for s in incident_sheets {
-        k.check_cancelled(OP)?;
-        planes.push(local_offset_plane(k, s, orig_point, tol)?);
-    }
-
-    // Group tangent-coincident local offset planes using the kernel's datum parallelism check
-    // over their local extent so rank-1 and rank-2 corners are solved cleanly without
-    // collapsing distinct slightly tilted halfspace constraints.
-    let dtol = datum_tolerances(k, tol);
-    let mut distinct_planes: Vec<(LocalPlane, BTreeSet<SheetId>)> = Vec::new();
-    for &lp in &planes {
-        k.check_cancelled(OP)?;
-        let mut matched = false;
-        for (rep, group) in &mut distinct_planes {
-            let ext = datum::extent(&[lp.point, rep.point], &dtol);
-            let aligned = lp.normal.dot(rep.normal) > 0.0
-                && datum::tilt_within(lp.normal.cross(rep.normal).length(), ext, &dtol);
-            let same_offset = (lp.point - rep.point).dot(rep.normal).abs()
-                <= lp.sheet_tol + rep.sheet_tol + tol * 2.0;
-            if aligned && same_offset {
-                group.insert(lp.sheet);
-                matched = true;
-                break;
-            }
-        }
-        if !matched {
-            let mut group = BTreeSet::new();
-            group.insert(lp.sheet);
-            distinct_planes.push((lp, group));
-        }
-    }
+    let (planes, distinct_planes) = corner_planes(k, orig_point, incident_sheets, tol)?;
 
     // Rank-1 (smooth/coplanar) vertex: all incident offset planes coincide.
     if distinct_planes.len() == 1 {
@@ -837,50 +933,9 @@ pub fn solve_vertex_mitre(
         }
     }
 
-    // Rank >= 3: first select one well-conditioned independent plane triple in O(d) to handle
-    // k = 3 and test k >= 4 concurrence without enumerating O(k^3) triples.
-    let Some((p0, _)) = distinct_planes.first() else {
-        return Err(failed(OffsetFailure::VertexNotGiven));
-    };
-    let mut best_p1: Option<(f64, LocalPlane)> = None;
-    for (lp, _) in distinct_planes.iter().skip(1) {
-        k.check_cancelled(OP)?;
-        let cross_len = p0.normal.cross(lp.normal).length();
-        if best_p1.is_none_or(|(bl, _)| cross_len > bl) {
-            best_p1 = Some((cross_len, *lp));
-        }
-    }
-    let Some((_, p1)) = best_p1 else {
-        return Err(failed(OffsetFailure::FacesApart {
-            face: first_sheet.source_face,
-        }));
-    };
-    let Some((_, axis)) = p0.normal.cross(p1.normal).length_and_unit() else {
-        return Err(failed(OffsetFailure::FacesApart {
-            face: first_sheet.source_face,
-        }));
-    };
-    let mut best_p2: Option<(f64, LocalPlane)> = None;
-    for (lp, _) in &distinct_planes {
-        k.check_cancelled(OP)?;
-        let d = lp.normal.dot(axis).abs();
-        if best_p2.is_none_or(|(bd, _)| d > bd) {
-            best_p2 = Some((d, *lp));
-        }
-    }
-    let Some((_, p2)) = best_p2 else {
-        return Err(failed(OffsetFailure::FacesApart {
-            face: first_sheet.source_face,
-        }));
-    };
-    let Some(first_x) = solve_three_planes(
-        k, p0.point, p0.normal, p1.point, p1.normal, p2.point, p2.normal, tol,
-    )?
-    else {
-        return Err(failed(OffsetFailure::FacesApart {
-            face: first_sheet.source_face,
-        }));
-    };
+    // Rank >= 3: one point of three of the planes, to handle k = 3 and test k >= 4 concurrence
+    // without enumerating O(k^3) triples.
+    let first_x = point_of_three_planes(k, first_sheet, &distinct_planes, tol)?;
 
     // k == 3 (generic corner).
     if planes.len() == 3 {
@@ -1095,4 +1150,76 @@ pub fn solve_vertex_mitre(
         vertices: kept_vertices,
         graph_edges,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::offset::construction::mitres::SheetSide;
+    use crate::offset::construction::sheets::SheetClass;
+    use solidcore_kernel::error::Reason;
+    use solidcore_kernel::geom::extent2d::Extent2d;
+    use solidcore_kernel::geom::vector2d::Vec2;
+    use solidcore_kernel::surface::plane::Plane;
+    use solidcore_kernel::surface::surface::Surface;
+    use solidcore_kernel::topology::{FaceId, FaceuseId};
+
+    fn plane_sheet(id: u32, normal: Vec3) -> PreparedSheet {
+        let n = normal.unitize().unwrap();
+        let seed = if n.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
+        let u = seed.cross(n).unitize().unwrap();
+        let domain = Extent2d::from_bounds(-20.0, -20.0, 20.0, 20.0);
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let mut plane = Plane::new(origin, u, n.cross(u), Vec2::new(1.0, 1.0), &domain);
+        plane.make_nurb().unwrap();
+        let s = Surface::from(plane);
+        PreparedSheet {
+            id: SheetId(id as usize),
+            source_face: FaceId::from_index(id),
+            source_faceuse: FaceuseId::from_index(id),
+            side: SheetSide::Forward,
+            displacement: 0.0,
+            class: SheetClass::Regular,
+            base_surface: s.clone(),
+            extended_surface: s.clone(),
+            tolerance: 0.0,
+            source_surface: s,
+            source_fu_opposite: false,
+            outward_reversed: false,
+            extension_margin: 0.0,
+        }
+    }
+
+    /// tangency-labs/solidcraft#40247: a corner is refused before its mitre curves are traced
+    /// exactly where solving it, which needs them, refuses it for its planes. The planes of the
+    /// first corner lean by hairs about one line, as where five faces of a pipe tee pass
+    /// smoothly into each other; in the second one plane leans the other way too.
+    #[test]
+    fn a_corner_without_a_point_is_refused_by_its_planes_alone() {
+        let k = Kernel::default();
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let refused = |r: Result<()>| match r {
+            Ok(()) => None,
+            Err(e) => match e.failure().map(|f| &f.reason) {
+                Some(Reason::Offset(OffsetFailure::FacesApart { face })) => Some(*face),
+                other => panic!("{other:?}"),
+            },
+        };
+        for (lean, point) in [(0.0, false), (0.1, true)] {
+            let sheets = [
+                plane_sheet(1, Vec3::new(0.0, 0.0, 1.0)),
+                plane_sheet(2, Vec3::new(-1.5e-4, 0.0, 1.0)),
+                plane_sheet(3, Vec3::new(2e-3, lean, 1.0)),
+            ];
+            let sheets: Vec<&PreparedSheet> = sheets.iter().collect();
+            let (_, distinct) = corner_planes(&k, origin, &sheets, 1e-9).unwrap();
+            assert_eq!(distinct.len(), 3);
+            let asked = refused(corner_has_a_point(&k, origin, &sheets, 1e-9));
+            let options = MitreOptions::default();
+            let solved =
+                solve_vertex_mitre(&k, origin, &sheets, &BTreeSet::new(), &[], 1e-9, &options);
+            assert_eq!(asked, refused(solved.map(|_| ())));
+            assert_eq!(asked.is_none(), point);
+        }
+    }
 }

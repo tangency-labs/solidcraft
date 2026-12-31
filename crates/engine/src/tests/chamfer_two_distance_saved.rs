@@ -163,6 +163,33 @@ fn a_variable_round_on_an_arc_saved_by_0_67_1_says_it_came_out_differently() {
     assert!((volume(&mut opened) - now).abs() < 1e-9, "rebuilt as built here: {} vs {now}", volume(&mut opened));
 }
 
+/// #29648: `cone-rim-variable-round-refused-0.69.0.sc`, saved by SolidCraft 0.69.0: a cone 50 high
+/// from radius 25 to 10, its top rim rounded 0.14, growing to 0.28 half way round and back. 0.69.0
+/// refused that round and saved the cone without it, `pi h (R² + R r + r²) / 3`.
+///
+/// The round takes something off, but reaches less than 1 down: its setback along the side is
+/// `0.28 cot(a / 2)`, under 0.38, with `tan a = 50 / 15`. So the rounded cone holds more than the
+/// lowest 49 of it, whose top radius is 10.3.
+///
+/// The design opens as saved, then shows the round, the note naming the step that builds now, and Undo
+/// shows it as saved.
+#[test]
+fn a_small_variable_round_on_a_cones_rim_refused_by_0_69_0_builds_when_opened() {
+    let frustum = |height: f64, top: f64| PI * height / 3.0 * (25.0 * 25.0 + 25.0 * top + top * top);
+    let (saved, lower) = (frustum(50.0, 10.0), frustum(49.0, 10.3));
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/cone-rim-variable-round-refused-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!(rel(volume(&mut s), saved) < 1e-9, "shown as saved: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    crate::tests::rebuilt_then_undone(&mut s, &said, "Cone");
+    assert!(rel(volume(&mut s), saved) < 1e-9, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.redo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let rebuilt = volume(&mut s);
+    assert!(rebuilt > lower && rebuilt < saved - 1e-3, "rebuilt: {rebuilt}, between {lower} and {saved}");
+}
+
 /// #38536: `fillet-spline-end-knot-too-many-0.69.0.sc`, saved by SolidCraft 0.69.0, is a 40 x 20
 /// x 10 box P with one 40 mm top edge rounded by a spline radius: control radii 3, 2, 2, 1 on the
 /// knots 0 0 0 1 1 1, so degree 1, which needs each end knot twice. With three of each, the 3 and
@@ -195,8 +222,8 @@ fn a_spline_radius_with_an_end_knot_too_many_saved_by_0_69_0_says_it_came_out_di
 ///
 /// The body is 10 * 10 * 10 and (10 + 20) / 2 * 10 * 10, together 2500. A chamfer of distance d
 /// between faces whose normals are a apart takes d^2 sin(a) / 2 off each unit of length: here 10 at
-/// a = pi/2 and 10 at a = pi/4. The design opens as saved, the note says that it came out
-/// differently, and Undo shows it with both chamfers.
+/// a = pi/2 and 10 at a = pi/4. The design opens as saved, the rebuild says the chamfers build now
+/// and shows both, and Undo shows it as saved.
 #[test]
 fn chamfers_running_on_past_a_step_refused_by_0_69_0_build_when_opened() {
     let whole = 2500.0;
@@ -207,9 +234,9 @@ fn chamfers_running_on_past_a_step_refused_by_0_69_0_build_when_opened() {
     assert!((volume(&mut opened) - whole).abs() < 1e-6, "shown as 0.69.0 saved it: {}", volume(&mut opened));
     assert!(opened.model.results.iter().any(|r| r.name == "Bevels" && r.error.is_some()), "0.69.0 refused the chamfers");
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("Blocks came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut opened, &said, "Blocks");
     assert!((volume(&mut opened) - whole).abs() < 1e-6, "kept as saved: {}", volume(&mut opened));
-    run(&mut opened, "edit.undo", json!({}));
+    run(&mut opened, "edit.redo", json!({}));
     assert!((volume(&mut opened) - bevelled).abs() < 1e-6, "rebuilt: {} vs {bevelled}", volume(&mut opened));
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
 }
@@ -219,10 +246,10 @@ fn chamfers_running_on_past_a_step_refused_by_0_69_0_build_when_opened() {
 /// 3 half way. The hole was made with radius 0.5, clear of the round, and then with radius 2,
 /// where the round runs over its rim 2 from the edge. 0.69.0 refused the round there.
 ///
-/// The block with its hole holds 60 * 40 * 25 - 40 pi. The round takes 44.982999 off a whole
-/// block, of which 0.085826 lies in the hole: its balls' union, integrated in solidcore-ops'
-/// `a_variable_round_with_a_corner_in_its_law_runs_over_a_hole`. The design opens as saved, the
-/// note says that the block came out differently, and Undo shows it with its round.
+/// The block with its hole holds 60 * 40 * 25 - 40 pi. The round takes 44.982999 off a whole block, of
+/// which 0.085826 lies in the hole: its balls' union, integrated in solidcore-ops'
+/// `a_variable_round_with_a_corner_in_its_law_runs_over_a_hole`. The design opens as saved, then shows
+/// it with its round, the note naming the step that builds now, and Undo shows it as saved.
 #[test]
 fn a_variable_round_over_a_hole_refused_by_0_69_0_builds_when_opened() {
     let whole = 60_000.0 - 40.0 * PI;
@@ -233,9 +260,9 @@ fn a_variable_round_over_a_hole_refused_by_0_69_0_builds_when_opened() {
     assert!((volume(&mut opened) - whole).abs() < 1e-6, "shown as 0.69.0 saved it: {}", volume(&mut opened));
     assert!(opened.model.results.iter().any(|r| r.error.is_some()), "0.69.0 refused the round");
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("Part came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut opened, &said, "Part");
     assert!((volume(&mut opened) - whole).abs() < 1e-6, "kept as saved: {}", volume(&mut opened));
-    run(&mut opened, "edit.undo", json!({}));
+    run(&mut opened, "edit.redo", json!({}));
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
     let took = whole - volume(&mut opened);
     assert!((took - removed).abs() < 1e-4 * removed, "the round took {took}, not {removed}");
@@ -437,6 +464,34 @@ fn a_chamfer_past_an_earlier_chamfer_saved_by_0_69_0_says_it_came_out_differentl
     assert!((volume(&mut opened) - saved).abs() < 1e-6, "shown as 0.69.0 saved it: {}", volume(&mut opened));
     let said = opened.settle_recheck(true).join(" ");
     assert!(said.contains("Base came out differently"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "kept as saved: {}", volume(&mut opened));
+    run(&mut opened, "edit.undo", json!({}));
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    assert!((volume(&mut opened) - rebuilt).abs() < 1e-6, "rebuilt: {} vs {rebuilt}", volume(&mut opened));
+}
+
+/// #42206: `chamfer-inside-corner-past-a-short-side-0.74.0.sc`, saved by the 0.74.0 release CLI, is a
+/// block 12 high whose upright edge at (-1.95413, 2.13902) lies in an inside corner of 138.53
+/// degrees between a wall 20.224 long and a side 1.5 long to (-0.98995, 0.98995), where the next
+/// side, to the origin, turns from it by 5 degrees towards the material. That edge is chamfered 2.
+/// 0.74.0 rolled the chamfer over that slight crease as a round is, set back 1.9605 along the wall,
+/// and added 12.1153.
+///
+/// The outline's area is 1183.84515881 (the shoelace formula), the block 14206.14190578. The flat
+/// runs through the points 2 from the edge along the wall, (-3.93200, 2.43570), and along the side
+/// carried on, (-0.66856, 0.60693), and on until it meets the next side at (-0.52837, 0.52837),
+/// 0.65277 past the crease. With the edge and the side's end that is a quadrilateral of area
+/// 1.33865879, so the chamfer adds 16.06390545. The design opens as saved, the note says that P
+/// came out differently, and Undo shows it with the chamfer in its place.
+#[test]
+fn an_inside_corner_chamfer_past_a_short_side_saved_by_0_74_0_says_it_came_out_differently() {
+    let (saved, rebuilt) = (14218.2572240464, 14206.14190578 + 16.06390545);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-inside-corner-past-a-short-side-0.74.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "shown as 0.74.0 saved it: {}", volume(&mut opened));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("P came out differently"), "{said}");
     assert!((volume(&mut opened) - saved).abs() < 1e-6, "kept as saved: {}", volume(&mut opened));
     run(&mut opened, "edit.undo", json!({}));
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
