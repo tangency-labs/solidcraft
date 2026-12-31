@@ -302,8 +302,9 @@ mod tests {
     #[test]
     fn the_tested_crates_tests_reach_no_solidcore_crate_without_their_defaults() {
         let root = crate::root();
-        for package in TESTED {
-            let found = test_blockers(&root, package).unwrap();
+        let results = crate::parallel::map(TESTED, |&package| (package, test_blockers(&root, package))).unwrap();
+        for (package, found) in results {
+            let found = found.unwrap();
             let edges: Vec<String> = found.iter().map(|b| b.chain.join(" -> ")).collect();
             assert!(edges.is_empty(), "{package}'s tests without its defaults reach solidcore:\n  {}", edges.join("\n  "));
         }
@@ -315,8 +316,10 @@ mod tests {
     #[test]
     fn the_headless_command_crates_reach_no_plugin_runtime() {
         let root = crate::root();
-        for package in ["solidcraft-engine-app", "solidcraft-engine-cam"] {
-            let g = tree(&root, package, "normal,build", &[]).unwrap();
+        let pkgs = ["solidcraft-engine-app", "solidcraft-engine-cam"];
+        let results = crate::parallel::map(&pkgs, |&package| (package, tree(&root, package, "normal,build", &[]))).unwrap();
+        for (package, g) in results {
+            let g = g.unwrap();
             let runtime: Vec<&str> = ["craft-plugin-wasm", "wasmtime"].into_iter().filter(|name| g.packages.contains_key(*name)).collect();
             assert!(runtime.is_empty(), "{package} reaches the plugin runtime: {runtime:?}");
         }

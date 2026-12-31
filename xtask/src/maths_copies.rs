@@ -17,7 +17,7 @@ use std::path::Path;
 use syn::visit::{self, Visit};
 
 use crate::app_geometry::{AppCrate, app_crates};
-use crate::mesh_decisions::{module_files, relative, test_only};
+use crate::mesh_decisions::{module_files_many, parse_non_test_file, relative, strip_cfg_test_mods, test_only};
 
 pub const NAMES: &str = "xtask/maths-names.txt";
 pub const ALLOW: &str = "xtask/maths-copies.txt";
@@ -87,30 +87,101 @@ fn defined(source: &str) -> Result<Vec<(String, usize)>, String> {
             }
         }
     }
-    let ast = syn::parse_file(source).map_err(|e| format!("cannot parse Rust source: {e}"))?;
+    let ast = parse_non_test_file(source).map_err(|e| format!("cannot parse Rust source: {e}"))?;
     let mut d = Defs(Vec::new());
     d.visit_file(&ast);
     Ok(d.0)
 }
 
-/// Every definition in the app crates whose name `names` holds: `<file>:<name>` with its line.
-fn copies(root: &Path, crates: &[AppCrate], names: &BTreeSet<&str>) -> Result<BTreeMap<String, usize>, String> {
-    let mut files = Vec::new();
-    for c in crates {
-        for r in &c.roots {
-            module_files(&root.join(r), true, &mut files)?;
+/// Fast lossless pre-filter: whether `source` contains `(fn|struct|enum|type|trait)` immediately
+/// followed by an identifier in `names` (skipping whitespace/comments between the keyword and name).
+fn may_define_any(source: &str, names: &std::collections::HashSet<&[u8]>) -> bool {
+    let bytes = source.as_bytes();
+    let mut i = 0;
+    let mut after_def_kw = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            let mut depth = 1usize;
+            while i + 1 < bytes.len() && depth > 0 {
+                if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            // Raw identifier `r#ident`: check `ident` after `r#`.
+            let start = if b == b'r' && bytes.get(i + 1) == Some(&b'#') && bytes.get(i + 2).is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_') {
+                i += 2;
+                i
+            } else {
+                i
+            };
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let tok = &bytes[start..i];
+            if after_def_kw && names.contains(tok) {
+                return true;
+            }
+            after_def_kw = matches!(tok, b"fn" | b"struct" | b"enum" | b"type" | b"trait");
+        } else {
+            after_def_kw = false;
+            i += 1;
         }
     }
+    false
+}
+
+/// Every definition in the app crates whose name `names` holds: `<file>:<name>` with its line.
+fn copies(root: &Path, crates: &[AppCrate], names: &BTreeSet<&str>) -> Result<BTreeMap<String, usize>, String> {
+    let roots: Vec<(std::path::PathBuf, bool)> = crates.iter().flat_map(|c| c.roots.iter().map(|r| (root.join(r), true))).collect();
+    let mut files = Vec::new();
+    module_files_many(&roots, &mut files)?;
     files.sort();
     files.dedup();
-    let mut out = BTreeMap::new();
-    for path in files {
-        let rel = relative(root, &path);
-        let source = std::fs::read_to_string(&path).map_err(|e| format!("{rel}: {e}"))?;
-        for (name, line) in defined(&source).map_err(|e| format!("{rel}: {e}"))? {
+    let name_bytes: std::collections::HashSet<&[u8]> = names.iter().map(|s| s.as_bytes()).collect();
+    let scanned = crate::parallel::map(&files, |path| {
+        let rel = relative(root, path);
+        let source = std::fs::read_to_string(path).map_err(|e| format!("{rel}: {e}"))?;
+        if !may_define_any(&source, &name_bytes) {
+            return Ok::<_, String>(Vec::new());
+        }
+        let stripped = strip_cfg_test_mods(&source);
+        if !may_define_any(&stripped, &name_bytes) {
+            return Ok(Vec::new());
+        }
+        let mut hits = Vec::new();
+        for (name, line) in defined(&stripped).map_err(|e| format!("{rel}: {e}"))? {
             if names.contains(name.as_str()) {
-                out.entry(format!("{rel}:{name}")).or_insert(line);
+                hits.push((format!("{rel}:{name}"), line));
             }
+        }
+        Ok(hits)
+    })?;
+    let mut out = BTreeMap::new();
+    for hits in scanned {
+        for (key, line) in hits? {
+            out.entry(key).or_insert(line);
         }
     }
     Ok(out)

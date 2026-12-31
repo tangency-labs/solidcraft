@@ -59,9 +59,11 @@ pub fn check(root: &Path, changed: Option<&[String]>, tests: Tests) -> Result<()
     }
     let dir_of = |name: &str| dirs.get(name).cloned().ok_or_else(|| format!("{name}: no manifest_path in cargo metadata"));
 
+    let shared_list: Vec<(&str, PathBuf)> = shared.iter().map(|&name| Ok((name, dir_of(name)?))).collect::<Result<_, String>>()?;
+    let per_crate = crate::parallel::map(&shared_list, |(name, dir)| static_rules(name, dir))?;
     let mut problems = Vec::new();
-    for &name in &shared {
-        problems.extend(static_rules(name, &dir_of(name)?)?);
+    for res in per_crate {
+        problems.extend(res?);
     }
     if !problems.is_empty() {
         println!("{} shared-crate rule violation(s):", problems.len());
@@ -266,6 +268,9 @@ fn static_rules(name: &str, dir: &Path) -> Result<Vec<String>, String> {
     rust_files(dir, &mut files)?;
     for file in files {
         let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+        if !text.contains("include_str") && !text.contains("include_bytes") {
+            continue;
+        }
         let tokens: TokenStream = text.parse().map_err(|e| format!("{}: does not tokenise: {e}", file.display()))?;
         let base = canonical(file.parent().unwrap_or(dir))?;
         let shown = file.strip_prefix(dir).unwrap_or(&file).display().to_string();

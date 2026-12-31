@@ -56,15 +56,20 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     if add_imports {
         return add_missing_imports(root, &base);
     }
-    let mut added: Vec<String> = Vec::new();
-    for path in rust_files(root) {
-        let Ok(now) = std::fs::read_to_string(root.join(&path)) else { continue };
+    let changed = changed_rust_files(root, &base);
+    let scanned = crate::parallel::map(&changed, |path| {
+        let Ok(now) = std::fs::read_to_string(root.join(path)) else {
+            return None;
+        };
         let now_lines = key_lines(&now);
-        if now_lines.is_empty() {
-            continue;
-        }
-        let before = git(&["show", &format!("{base}:{path}")]).unwrap_or_default();
-        added.extend(new_lines(&key_lines(&before), &now_lines).into_iter().map(|line| format!("{path}: {line}")));
+        (!now_lines.is_empty()).then(|| (path.clone(), now_lines))
+    })?;
+    let candidates: Vec<(String, Vec<String>)> = scanned.into_iter().flatten().collect();
+    let before_map = read_at_base_batch(root, &base, &candidates);
+    let mut added: Vec<String> = Vec::new();
+    for (path, now_lines) in candidates {
+        let before = before_map.get(&path).map_or("", String::as_str);
+        added.extend(new_lines(&key_lines(before), &now_lines).into_iter().map(|line| format!("{path}: {line}")));
     }
     if added.is_empty() {
         eprintln!("ui-text-ids: no string-key text reads added");
@@ -142,20 +147,103 @@ fn utc_seconds(when: &str) -> Option<i64> {
     Some(days * 86_400 + hh * 3600 + mm * 60 + ss - offset)
 }
 
-/// The tracked and untracked Rust files under [`ROOTS`], relative to `root`, with `/`.
-fn rust_files(root: &Path) -> Vec<String> {
-    let out = Command::new("git")
+/// The Rust files under [`ROOTS`] that differ from `base` (committed, unstaged, or untracked).
+/// An unchanged file has identical `now` and `before` contents, so `new_lines` is always empty.
+fn changed_rust_files(root: &Path, base: &str) -> Vec<String> {
+    let mut files: Vec<String> = Vec::new();
+    let globs: Vec<String> = ROOTS.iter().map(|r| format!(":(glob){r}/**/*.rs")).collect();
+    if let Ok(out) =
+        Command::new("git").arg("-C").arg(root).args(["diff", "--name-only", "-z", base, "--"]).args(&globs).stderr(Stdio::null()).output()
+        && out.status.success()
+    {
+        for p in out.stdout.split(|&b| b == 0).filter(|b| !b.is_empty()) {
+            let s = String::from_utf8_lossy(p).into_owned();
+            if !SKIPPED.iter().any(|sk| s.starts_with(sk)) {
+                files.push(s);
+            }
+        }
+    }
+    if let Ok(out) = Command::new("git")
         .arg("-C")
         .arg(root)
-        .args(["ls-files", "--cached", "--others", "--exclude-standard", "--"])
-        .args(ROOTS.iter().map(|r| format!(":(glob){r}/**/*.rs")))
-        .output();
-    let Ok(out) = out else { return Vec::new() };
-    let mut files: Vec<String> =
-        String::from_utf8_lossy(&out.stdout).lines().filter(|p| !SKIPPED.iter().any(|s| p.starts_with(s))).map(str::to_owned).collect();
+        .args(["ls-files", "--others", "--exclude-standard", "-z", "--"])
+        .args(&globs)
+        .stderr(Stdio::null())
+        .output()
+        && out.status.success()
+    {
+        for p in out.stdout.split(|&b| b == 0).filter(|b| !b.is_empty()) {
+            let s = String::from_utf8_lossy(p).into_owned();
+            if !SKIPPED.iter().any(|sk| s.starts_with(sk)) {
+                files.push(s);
+            }
+        }
+    }
     files.sort();
     files.dedup();
     files
+}
+
+/// Reads base-revision contents for `candidates` in one `git cat-file --batch` call.
+fn read_at_base_batch(root: &Path, base: &str, candidates: &[(String, Vec<String>)]) -> std::collections::HashMap<String, String> {
+    use std::io::Write;
+    let mut out_map = std::collections::HashMap::new();
+    if candidates.is_empty() {
+        return out_map;
+    }
+    let Ok(mut child) = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return out_map;
+    };
+    let stdin = child.stdin.take();
+    let out = std::thread::scope(|s| {
+        let writer = s.spawn(|| {
+            if let Some(mut stdin) = stdin {
+                for (p, _) in candidates {
+                    let _ = writeln!(stdin, "{base}:{p}");
+                }
+            }
+        });
+        let out = child.wait_with_output().ok();
+        let _ = writer.join();
+        out
+    });
+    let Some(out) = out.filter(|o| o.status.success()) else {
+        return out_map;
+    };
+    let buf = out.stdout;
+    let mut pos = 0usize;
+    for (p, _) in candidates {
+        let Some(nl) = buf[pos..].iter().position(|&b| b == b'\n') else {
+            break;
+        };
+        let Ok(header) = std::str::from_utf8(&buf[pos..pos + nl]) else {
+            break;
+        };
+        pos += nl + 1;
+        if header.ends_with(" missing") {
+            continue;
+        }
+        let Some(size) = header.split_whitespace().nth(2).and_then(|s| s.parse::<usize>().ok()) else {
+            break;
+        };
+        if pos + size > buf.len() {
+            break;
+        }
+        out_map.insert(p.clone(), String::from_utf8_lossy(&buf[pos..pos + size]).into_owned());
+        pos += size;
+        if buf.get(pos) == Some(&b'\n') {
+            pos += 1;
+        }
+    }
+    out_map
 }
 
 /// `--add-imports`: the `use` lines #20255 removed, back in each Rust file changed since `base`

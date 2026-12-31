@@ -261,6 +261,25 @@ impl Progress {
     }
 }
 
+/// `cargo clippy --workspace --all-targets --profile ci -- -D warnings`, reusing the workspace's
+/// shared target directory instead of maintaining a separate `<target>/clippy` tree (~15–20 GiB).
+/// Commit `b2484e0a4c` fixed the root cause of `ring`/`rustls` cache thrashing by stripping xtask's
+/// `CARGO_PKG_*` / `CARGO_MANIFEST_*` env vars in `crate::cargo()`; stripping `OUT_DIR` too keeps
+/// `clippy` and `test` 100% cache-compatible in the same target directory (#25666).
+pub(crate) fn shared_clippy_workspace() -> (Command, &'static str) {
+    let (mut c, what) = crate::clippy_workspace();
+    match std::env::var_os("CARGO_TARGET_DIR") {
+        Some(dir) => {
+            c.env("CARGO_TARGET_DIR", dir);
+        }
+        None => {
+            c.env_remove("CARGO_TARGET_DIR");
+        }
+    }
+    c.env_remove("OUT_DIR");
+    (c, what)
+}
+
 /// The quick gates first, so they fail fast; the wasm check (and doc tests) run while the test
 /// binaries do, which leaves cargo's build lock free. The path gates that read the command
 /// registry run after the tests, which build the CLI.
@@ -312,7 +331,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     p.step("raw-files", || crate::raw_files::run(root, &[]))?;
     p.step("step-records", || crate::step_records::run(root, &base))?;
     p.step("ui-text-ids", || crate::ui_text_ids::run(root, &base))?;
-    let (c, what) = crate::clippy_workspace();
+    let (c, what) = shared_clippy_workspace();
     p.step("clippy -D warnings", || crate::run(c, what))?;
     p.step("tests with the wasm check", || {
         let (wasm, n) = crate::wasm_check()?;
@@ -419,6 +438,17 @@ mod tests {
         // A status file that cannot be written does not fail the step.
         let mut p = Progress { total: 1, done: 0, status_file: Some(std::env::temp_dir().join("solidcraft-no-such-folder").join("ci.json")) };
         assert_eq!(p.step("only", || Ok::<_, String>(())), Ok(()));
+    }
+
+    #[test]
+    fn shared_clippy_workspace_reuses_the_workspace_target_dir() {
+        let (c, _) = shared_clippy_workspace();
+        let target_dir = c.get_envs().find(|(k, _)| *k == std::ffi::OsStr::new("CARGO_TARGET_DIR"));
+        match std::env::var_os("CARGO_TARGET_DIR") {
+            Some(expected) => assert_eq!(target_dir.and_then(|(_, v)| v), Some(expected.as_os_str())),
+            None => assert_eq!(target_dir, Some((std::ffi::OsStr::new("CARGO_TARGET_DIR"), None))),
+        }
+        assert!(c.get_envs().any(|(k, v)| k == std::ffi::OsStr::new("OUT_DIR") && v.is_none()));
     }
 
     #[test]

@@ -17,6 +17,7 @@
 //! no longer uses a mesh (its fix deletes its file), as `tests/KNOWN_FAILING_TESTS` and
 //! `schema/unconverted.txt` do.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -275,25 +276,1040 @@ type Sites = BTreeMap<String, Vec<&'static str>>;
 /// of the non-test modules it declares, each with whether it owns its directory. `owns_dir` is
 /// whether `file` is a `lib.rs` or `mod.rs` (its submodules sit beside it) rather than `name.rs`
 /// (its submodules sit in `name/`).
+/// Whether `source` may declare an out-of-line module (`mod <ident>;`).
+/// Conservatively scans bytes for the standalone keyword `mod` followed (ignoring whitespace and
+/// comments) by an identifier and `;`, so files that only have inline `#[cfg(test)] mod tests { ... }`
+/// do not need a full `syn::parse_file` during module discovery.
+pub(crate) fn may_have_out_of_line_mod(source: &str) -> bool {
+    let b = source.as_bytes();
+    let skip_ws_comments = |mut j: usize| -> usize {
+        loop {
+            while j < b.len() && b[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j + 1 < b.len() && b[j] == b'/' && b[j + 1] == b'/' {
+                j += 2;
+                while j < b.len() && b[j] != b'\n' {
+                    j += 1;
+                }
+            } else if j + 1 < b.len() && b[j] == b'/' && b[j + 1] == b'*' {
+                j += 2;
+                let mut depth = 1usize;
+                while j + 1 < b.len() && depth > 0 {
+                    if b[j] == b'/' && b[j + 1] == b'*' {
+                        depth += 1;
+                        j += 2;
+                    } else if b[j] == b'*' && b[j + 1] == b'/' {
+                        depth -= 1;
+                        j += 2;
+                    } else {
+                        j += 1;
+                    }
+                }
+            } else {
+                return j;
+            }
+        }
+    };
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c.is_ascii_alphabetic() || c == b'_' {
+            let start = i;
+            i += 1;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            if &b[start..i] == b"mod" {
+                let mut j = skip_ws_comments(i);
+                if j + 2 < b.len() && b[j] == b'r' && b[j + 1] == b'#' {
+                    j += 2;
+                }
+                if j < b.len() && (b[j].is_ascii_alphabetic() || b[j] == b'_') {
+                    j += 1;
+                    while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
+                        j += 1;
+                    }
+                    j = skip_ws_comments(j);
+                    if b.get(j) == Some(&b';') {
+                        return true;
+                    }
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+fn has_mesh_keyword(source: &str) -> bool {
+    ["mesh", "display_plan", "body_box", "closest_on_triangle", "triangle_indices", "triangles"].iter().any(|k| source.contains(k))
+}
+
+/// Strips top-level `#[cfg(test)] mod ...;` and `#[cfg(test)] mod ... { ... }` blocks (along with
+/// any outer attributes and doc comments immediately attached to them), replacing stripped bytes
+/// with only their `\n` characters so line numbers for the rest of the file stay exact.
+///
+/// Falls back cleanly to `Cow::Borrowed(source)` on any unbalanced delimiter/unterminated literal
+/// so `syn::parse_file` still fails closed identically on invalid Rust.
+pub(crate) fn strip_cfg_test_mods(source: &str) -> Cow<'_, str> {
+    strip_top_level_test_items(source, false)
+}
+
+/// Like [`strip_cfg_test_mods`], and also strips top-level `#[test] fn ... { ... }`,
+/// `#[cfg(test)] fn ... { ... }`, and `#[cfg(test)] macro_rules! ... { ... }` items whose bodies
+/// are ignored by non-test repository checks (`ui-containers`, `app-geometry`).
+pub(crate) fn strip_test_only_items(source: &str) -> Cow<'_, str> {
+    strip_top_level_test_items(source, true)
+}
+
+/// True when a whitespace-stripped attribute body is `cfg(test)` or `cfg(all(..., test, ...))`,
+/// matching [`test_only`].
+fn is_cfg_test_compact(compact: &[u8]) -> bool {
+    if compact == b"cfg(test)" {
+        return true;
+    }
+    let Some(inner) = compact.strip_prefix(b"cfg(all(").and_then(|s| s.strip_suffix(b"))")) else {
+        return false;
+    };
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (i, &c) in inner.iter().enumerate() {
+        match c {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                if &inner[start..i] == b"test" {
+                    return true;
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    depth == 0 && &inner[start..] == b"test"
+}
+
+fn strip_top_level_test_items(source: &str, include_fn_and_macro: bool) -> Cow<'_, str> {
+    if !source.contains("test") {
+        return Cow::Borrowed(source);
+    }
+    if !include_fn_and_macro && !source.contains("cfg") {
+        return Cow::Borrowed(source);
+    }
+    let b = source.as_bytes();
+    let len = b.len();
+
+    let is_id_start = |c: u8| c.is_ascii_alphabetic() || c == b'_';
+    let is_id_cont = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+
+    // Advances past a Rust raw string (`r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`) starting at
+    // `i`, returning the index immediately after its closing quotes+hashes, or `None` if not a raw
+    // string or unterminated.
+    let skip_raw_string = |start: usize| -> Option<usize> {
+        let mut p = start;
+        if b.get(p) == Some(&b'b') || b.get(p) == Some(&b'c') {
+            p += 1;
+        }
+        if b.get(p) != Some(&b'r') {
+            return None;
+        }
+        p += 1;
+        let mut hashes = 0usize;
+        while p < len && b[p] == b'#' {
+            hashes += 1;
+            p += 1;
+        }
+        if b.get(p) != Some(&b'"') {
+            return None;
+        }
+        p += 1;
+        while p < len {
+            if b[p] == b'"' {
+                let mut h = 0usize;
+                while h < hashes && b.get(p + 1 + h) == Some(&b'#') {
+                    h += 1;
+                }
+                if h == hashes {
+                    return Some(p + 1 + hashes);
+                }
+            }
+            p += 1;
+        }
+        None
+    };
+
+    // Advances past a normal/byte/c string literal starting at the opening `"` at `q`.
+    let skip_string = |q: usize| -> Option<usize> {
+        let mut p = q + 1;
+        while p < len {
+            match b[p] {
+                b'\\' => p += 2,
+                b'"' => return Some(p + 1),
+                _ => p += 1,
+            }
+        }
+        None
+    };
+
+    // Advances past a `/* ... */` nested block comment starting at `start`.
+    let skip_block_comment = |start: usize| -> Option<usize> {
+        let mut p = start + 2;
+        let mut depth = 1usize;
+        while p + 1 < len && depth > 0 {
+            if b[p] == b'/' && b[p + 1] == b'*' {
+                depth += 1;
+                p += 2;
+            } else if b[p] == b'*' && b[p + 1] == b'/' {
+                depth -= 1;
+                p += 2;
+            } else {
+                p += 1;
+            }
+        }
+        (depth == 0).then_some(p)
+    };
+
+    // Advances past a char/byte literal (`'a'`, `'\''`, `'\x7f'`, `'\u{1234}'`) starting at `'`.
+    // Returns `None` if this `'` starts a lifetime (`'a`, `'static`, `'_`).
+    let skip_char_lit = |tick: usize| -> Option<usize> {
+        if tick + 1 >= len {
+            return None;
+        }
+        if b[tick + 1] == b'\\' {
+            let mut p = tick + 2;
+            if p >= len {
+                return None;
+            }
+            p += 1;
+            while p < len && p <= tick + 12 {
+                if b[p] == b'\'' {
+                    return Some(p + 1);
+                }
+                p += 1;
+            }
+            return None;
+        }
+        // Single UTF-8 char followed by `'`:
+        let ch_len = source[tick + 1..].chars().next()?.len_utf8();
+        let end = tick + 1 + ch_len;
+        (b.get(end) == Some(&b'\'')).then_some(end + 1)
+    };
+
+    // Scans forward from an opening delimiter (`{`, `[`, `(`) at `open` to its matching close,
+    // returning the index immediately after the closing delimiter, or `None` on mismatch/EOF.
+    let skip_balanced = |open: usize| -> Option<usize> {
+        let mut stack: Vec<u8> = vec![match b[open] {
+            b'{' => b'}',
+            b'[' => b']',
+            b'(' => b')',
+            _ => return None,
+        }];
+        let mut p = open + 1;
+        while p < len && !stack.is_empty() {
+            match b[p] {
+                b'/' if b.get(p + 1) == Some(&b'/') => {
+                    p += 2;
+                    while p < len && b[p] != b'\n' {
+                        p += 1;
+                    }
+                }
+                b'/' if b.get(p + 1) == Some(&b'*') => {
+                    p = skip_block_comment(p)?;
+                }
+                b'"' => {
+                    p = skip_string(p)?;
+                }
+                b'r' | b'b' | b'c' => {
+                    if let Some(end) = skip_raw_string(p) {
+                        p = end;
+                    } else if (b[p] == b'b' || b[p] == b'c') && b.get(p + 1) == Some(&b'"') {
+                        p = skip_string(p + 1)?;
+                    } else if b[p] == b'b' && b.get(p + 1) == Some(&b'\'') {
+                        p = skip_char_lit(p + 1)?;
+                    } else {
+                        p += 1;
+                        while p < len && is_id_cont(b[p]) {
+                            p += 1;
+                        }
+                    }
+                }
+                b'\'' => {
+                    if let Some(end) = skip_char_lit(p) {
+                        p = end;
+                    } else {
+                        p += 1;
+                    }
+                }
+                b'{' => {
+                    stack.push(b'}');
+                    p += 1;
+                }
+                b'[' => {
+                    stack.push(b']');
+                    p += 1;
+                }
+                b'(' => {
+                    stack.push(b')');
+                    p += 1;
+                }
+                b'}' | b']' | b')' => {
+                    if stack.pop() != Some(b[p]) {
+                        return None;
+                    }
+                    p += 1;
+                }
+                c if is_id_start(c) => {
+                    p += 1;
+                    while p < len && is_id_cont(b[p]) {
+                        p += 1;
+                    }
+                }
+                _ => p += 1,
+            }
+        }
+        stack.is_empty().then_some(p)
+    };
+
+    let is_exact_cfg_test = |body: &[u8]| -> bool {
+        let compact: Vec<u8> = body.iter().copied().filter(|c| !c.is_ascii_whitespace()).collect();
+        is_cfg_test_compact(&compact)
+    };
+
+    let is_exact_test_attr = |body: &[u8]| -> bool {
+        let compact: Vec<u8> = body.iter().copied().filter(|c| !c.is_ascii_whitespace()).collect();
+        compact == b"test"
+    };
+
+    let skip_ws_and_plain_comments = |mut p: usize| -> Option<usize> {
+        loop {
+            while p < len && b[p].is_ascii_whitespace() {
+                p += 1;
+            }
+            if p + 1 < len && b[p] == b'/' && b[p + 1] == b'/' {
+                p += 2;
+                while p < len && b[p] != b'\n' {
+                    p += 1;
+                }
+            } else if p + 1 < len && b[p] == b'/' && b[p + 1] == b'*' {
+                p = skip_block_comment(p)?;
+            } else {
+                return Some(p);
+            }
+        }
+    };
+
+    let mut strips: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    let mut attr_run_start: Option<usize> = None;
+    let mut saw_cfg_test = false;
+    let mut saw_test_attr = false;
+
+    while i < len {
+        // Whitespace does not break an outer attribute/doc-comment run.
+        if b[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        // Comments: doc comments (`///` not `////`, `/**` not `/***`/`/**/`) can precede an item's
+        // outer attributes, so start `attr_run_start` on them if not already started.
+        if b[i] == b'/' && b.get(i + 1) == Some(&b'/') {
+            let is_outer_doc = b.get(i + 2) == Some(&b'/') && b.get(i + 3) != Some(&b'/');
+            if is_outer_doc && attr_run_start.is_none() {
+                attr_run_start = Some(i);
+            }
+            i += 2;
+            while i < len && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+            let is_outer_doc = b.get(i + 2) == Some(&b'*') && !matches!(b.get(i + 3), Some(&b'*') | Some(&b'/'));
+            if is_outer_doc && attr_run_start.is_none() {
+                attr_run_start = Some(i);
+            }
+            let Some(end) = skip_block_comment(i) else { return Cow::Borrowed(source) };
+            i = end;
+            continue;
+        }
+        // Outer attribute `#[...]` (not inner `#![...]`).
+        if b[i] == b'#' && b.get(i + 1) == Some(&b'[') {
+            let Some(end) = skip_balanced(i + 1) else { return Cow::Borrowed(source) };
+            if attr_run_start.is_none() {
+                attr_run_start = Some(i);
+            }
+            if is_exact_cfg_test(&b[i + 2..end - 1]) {
+                saw_cfg_test = true;
+            } else if include_fn_and_macro && is_exact_test_attr(&b[i + 2..end - 1]) {
+                saw_test_attr = true;
+            }
+            i = end;
+            continue;
+        }
+        // Inner attribute `#![...]`: does not attach to the next item.
+        if b[i] == b'#' && b.get(i + 1) == Some(&b'!') && b.get(i + 2) == Some(&b'[') {
+            let Some(end) = skip_balanced(i + 2) else { return Cow::Borrowed(source) };
+            attr_run_start = None;
+            saw_cfg_test = false;
+            saw_test_attr = false;
+            i = end;
+            continue;
+        }
+
+        // We are now at the start of a top-level item (or token).
+        if saw_cfg_test || (include_fn_and_macro && saw_test_attr) {
+            let run_start = attr_run_start.unwrap_or(i);
+            let mut p = i;
+            // Optional visibility `pub` or `pub(...)`.
+            if b[p..].starts_with(b"pub") && b.get(p + 3).is_none_or(|&c| !is_id_cont(c)) {
+                p += 3;
+                let Some(next) = skip_ws_and_plain_comments(p) else { return Cow::Borrowed(source) };
+                p = next;
+                if b.get(p) == Some(&b'(') {
+                    let Some(end) = skip_balanced(p) else { return Cow::Borrowed(source) };
+                    let Some(next) = skip_ws_and_plain_comments(end) else { return Cow::Borrowed(source) };
+                    p = next;
+                }
+            }
+            if saw_cfg_test && b[p..].starts_with(b"mod") && b.get(p + 3).is_none_or(|&c| !is_id_cont(c)) {
+                p += 3;
+                let Some(next) = skip_ws_and_plain_comments(p) else { return Cow::Borrowed(source) };
+                p = next;
+                if b[p..].starts_with(b"r#") {
+                    p += 2;
+                }
+                if p < len && is_id_start(b[p]) {
+                    p += 1;
+                    while p < len && is_id_cont(b[p]) {
+                        p += 1;
+                    }
+                    let Some(next) = skip_ws_and_plain_comments(p) else { return Cow::Borrowed(source) };
+                    p = next;
+                    if b.get(p) == Some(&b';') {
+                        strips.push((run_start, p + 1));
+                        i = p + 1;
+                        attr_run_start = None;
+                        saw_cfg_test = false;
+                        saw_test_attr = false;
+                        continue;
+                    }
+                    if b.get(p) == Some(&b'{') {
+                        let Some(end) = skip_balanced(p) else { return Cow::Borrowed(source) };
+                        strips.push((run_start, end));
+                        i = end;
+                        attr_run_start = None;
+                        saw_cfg_test = false;
+                        saw_test_attr = false;
+                        continue;
+                    }
+                }
+            } else if include_fn_and_macro {
+                // `#[cfg(test)] macro_rules! name { ... }`
+                if saw_cfg_test && p == i && b[p..].starts_with(b"macro_rules") && b.get(p + 11).is_none_or(|&c| !is_id_cont(c)) {
+                    let Some(mut q) = skip_ws_and_plain_comments(p + 11) else { return Cow::Borrowed(source) };
+                    if b.get(q) == Some(&b'!') {
+                        let Some(next) = skip_ws_and_plain_comments(q + 1) else { return Cow::Borrowed(source) };
+                        q = next;
+                        if q < len && is_id_start(b[q]) {
+                            q += 1;
+                            while q < len && is_id_cont(b[q]) {
+                                q += 1;
+                            }
+                            let Some(next) = skip_ws_and_plain_comments(q) else { return Cow::Borrowed(source) };
+                            q = next;
+                            if b.get(q) == Some(&b'{') {
+                                let Some(end) = skip_balanced(q) else { return Cow::Borrowed(source) };
+                                strips.push((run_start, end));
+                                i = end;
+                                attr_run_start = None;
+                                saw_cfg_test = false;
+                                saw_test_attr = false;
+                                continue;
+                            }
+                            if matches!(b.get(q), Some(&b'(' | &b'[')) {
+                                let Some(end) = skip_balanced(q) else { return Cow::Borrowed(source) };
+                                let Some(after) = skip_ws_and_plain_comments(end) else { return Cow::Borrowed(source) };
+                                if b.get(after) == Some(&b';') {
+                                    strips.push((run_start, after + 1));
+                                    i = after + 1;
+                                    attr_run_start = None;
+                                    saw_cfg_test = false;
+                                    saw_test_attr = false;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+                // `#[test]` / `#[cfg(test)]` free function: `[const] [async] [unsafe] [extern ["..."]] fn <ident> ... { ... }`
+                let mut q = p;
+                for kw in [b"const".as_slice(), b"async".as_slice(), b"unsafe".as_slice()] {
+                    if b[q..].starts_with(kw) && b.get(q + kw.len()).is_none_or(|&c| !is_id_cont(c)) {
+                        let Some(next) = skip_ws_and_plain_comments(q + kw.len()) else { return Cow::Borrowed(source) };
+                        q = next;
+                    }
+                }
+                if b[q..].starts_with(b"extern") && b.get(q + 6).is_none_or(|&c| !is_id_cont(c)) {
+                    let Some(next) = skip_ws_and_plain_comments(q + 6) else { return Cow::Borrowed(source) };
+                    q = next;
+                    if b.get(q) == Some(&b'"') {
+                        let Some(end) = skip_string(q) else { return Cow::Borrowed(source) };
+                        let Some(next) = skip_ws_and_plain_comments(end) else { return Cow::Borrowed(source) };
+                        q = next;
+                    }
+                }
+                if b[q..].starts_with(b"fn") && b.get(q + 2).is_none_or(|&c| !is_id_cont(c)) {
+                    let Some(next) = skip_ws_and_plain_comments(q + 2) else { return Cow::Borrowed(source) };
+                    q = next;
+                    if b[q..].starts_with(b"r#") {
+                        q += 2;
+                    }
+                    if q < len && is_id_start(b[q]) {
+                        q += 1;
+                        while q < len && is_id_cont(b[q]) {
+                            q += 1;
+                        }
+                        // Scan signature up to the opening `{` of the function body, tracking
+                        // `< ... >` depth (excluding `->`) so `Result<T, E>` return types are
+                        // handled cleanly while bailing out conservatively on const-generic braces.
+                        let mut angle_depth = 0usize;
+                        let mut body_open = None;
+                        while q < len {
+                            let Some(next) = skip_ws_and_plain_comments(q) else { return Cow::Borrowed(source) };
+                            q = next;
+                            if q >= len {
+                                break;
+                            }
+                            match b[q] {
+                                b'(' | b'[' => {
+                                    let Some(end) = skip_balanced(q) else { return Cow::Borrowed(source) };
+                                    q = end;
+                                }
+                                b'-' if b.get(q + 1) == Some(&b'>') => {
+                                    q += 2;
+                                }
+                                b'<' => {
+                                    angle_depth += 1;
+                                    q += 1;
+                                }
+                                b'>' => {
+                                    angle_depth = angle_depth.saturating_sub(1);
+                                    q += 1;
+                                }
+                                b'{' => {
+                                    if angle_depth == 0 {
+                                        body_open = Some(q);
+                                    }
+                                    break;
+                                }
+                                b';' => break,
+                                b'"' => {
+                                    let Some(end) = skip_string(q) else { return Cow::Borrowed(source) };
+                                    q = end;
+                                }
+                                b'\'' => {
+                                    if let Some(end) = skip_char_lit(q) {
+                                        q = end;
+                                    } else {
+                                        q += 1;
+                                    }
+                                }
+                                _ => q += 1,
+                            }
+                        }
+                        if let Some(open) = body_open {
+                            let Some(end) = skip_balanced(open) else { return Cow::Borrowed(source) };
+                            strips.push((run_start, end));
+                            i = end;
+                            attr_run_start = None;
+                            saw_cfg_test = false;
+                            saw_test_attr = false;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Not a stripped test item: advance past this top-level token/group cleanly.
+        attr_run_start = None;
+        saw_cfg_test = false;
+        saw_test_attr = false;
+        match b[i] {
+            b'{' | b'[' | b'(' => {
+                let Some(end) = skip_balanced(i) else { return Cow::Borrowed(source) };
+                i = end;
+            }
+            b'"' => {
+                let Some(end) = skip_string(i) else { return Cow::Borrowed(source) };
+                i = end;
+            }
+            b'r' | b'b' | b'c' => {
+                if let Some(end) = skip_raw_string(i) {
+                    i = end;
+                } else if (b[i] == b'b' || b[i] == b'c') && b.get(i + 1) == Some(&b'"') {
+                    let Some(end) = skip_string(i + 1) else { return Cow::Borrowed(source) };
+                    i = end;
+                } else if b[i] == b'b' && b.get(i + 1) == Some(&b'\'') {
+                    let Some(end) = skip_char_lit(i + 1) else { return Cow::Borrowed(source) };
+                    i = end;
+                } else {
+                    i += 1;
+                    while i < len && is_id_cont(b[i]) {
+                        i += 1;
+                    }
+                }
+            }
+            b'\'' => {
+                if let Some(end) = skip_char_lit(i) {
+                    i = end;
+                } else {
+                    i += 1;
+                }
+            }
+            c if is_id_start(c) => {
+                i += 1;
+                while i < len && is_id_cont(b[i]) {
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+
+    if strips.is_empty() {
+        return Cow::Borrowed(source);
+    }
+    let mut out = String::with_capacity(source.len());
+    let mut cursor = 0usize;
+    for (start, end) in strips {
+        out.push_str(&source[cursor..start]);
+        for &byte in &b[start..end] {
+            if byte == b'\n' {
+                out.push('\n');
+            }
+        }
+        cursor = end;
+    }
+    out.push_str(&source[cursor..]);
+    Cow::Owned(out)
+}
+
+/// Parses `source` into a `syn::File`, stripping top-level `#[cfg(test)] mod ...` blocks first so
+/// non-test repository checks do not spend half their CPU building ASTs for inline test modules.
+/// Falls back to full `syn::parse_file(source)` if stripping hits any syntax edge case.
+pub(crate) fn parse_stripped_or_full(stripped: &str, source: &str) -> Result<syn::File, syn::Error> {
+    match syn::parse_file(stripped) {
+        Ok(ast) => Ok(ast),
+        Err(_) if !std::ptr::eq(stripped.as_ptr(), source.as_ptr()) => syn::parse_file(source),
+        Err(e) => Err(e),
+    }
+}
+
+pub(crate) fn parse_non_test_file(source: &str) -> Result<syn::File, syn::Error> {
+    let stripped = strip_test_only_items(source);
+    parse_stripped_or_full(&stripped, source)
+}
+
 fn module(file: &Path, owns_dir: bool, model_body: bool) -> Result<(Sites, Vec<(PathBuf, bool)>), String> {
     let source = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
-    let ast = syn::parse_file(&source).map_err(|e| format!("{}: cannot parse Rust source: {e}", file.display()))?;
-    let here = file.parent().unwrap_or(Path::new("."));
-    let dir = if owns_dir { here.to_path_buf() } else { here.join(file.file_stem().unwrap_or_default()) };
+    let stripped = strip_cfg_test_mods(&source);
+    let may_have_mods = may_have_out_of_line_mod(&stripped);
+    let may_have_mesh = has_mesh_keyword(&stripped);
+    if !may_have_mods && !may_have_mesh {
+        return Ok((Sites::new(), Vec::new()));
+    }
+    let ast = parse_stripped_or_full(&stripped, &source).map_err(|e| format!("{}: cannot parse Rust source: {e}", file.display()))?;
     let mut children = Vec::new();
-    declared_modules(&ast.items, here, &dir, &mut children);
-    Ok((sites_in(&ast, model_body), children))
+    if may_have_mods {
+        let here = file.parent().unwrap_or(Path::new("."));
+        let dir = if owns_dir { here.to_path_buf() } else { here.join(file.file_stem().unwrap_or_default()) };
+        declared_modules(&ast.items, here, &dir, &mut children);
+    }
+    let sites = if may_have_mesh { sites_in(&ast, model_body) } else { Sites::new() };
+    Ok((sites, children))
 }
 
 /// The source files of the module at `file` and of every non-test module below it, into `out`.
 /// `owns_dir` is whether `file` is a `lib.rs` or `mod.rs` (its submodules sit beside it) rather
 /// than `name.rs` (its submodules sit in `name/`).
 pub(crate) fn module_files(file: &Path, owns_dir: bool, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    let source = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
-    let ast = syn::parse_file(&source).map_err(|e| format!("{}: cannot parse Rust source: {e}", file.display()))?;
-    out.push(file.to_path_buf());
-    for (child, owns) in modules_of(&ast, file, owns_dir) {
-        module_files(&child, owns, out)?;
+    module_files_many(&[(file.to_path_buf(), owns_dir)], out)
+}
+
+pub(crate) type ModList = Vec<(PathBuf, bool)>;
+
+/// Fast lossless out-of-line module discovery for `module_files_many`: scans top-level items (and
+/// inline `mod foo { ... }` bodies) using our exact Rust byte-lexer, skipping non-`mod` item
+/// `{ ... }` bodies without building a full `syn::File` AST. Returns `None` on any complex
+/// `#[cfg(...)]` / `#[path = ...]` or unbalanced delimiter so the caller falls back to `syn`.
+pub(crate) fn declared_modules_fast(source: &str, file: &Path, owns_dir: bool) -> Option<ModList> {
+    let here = file.parent().unwrap_or(Path::new("."));
+    let dir = if owns_dir { here.to_path_buf() } else { here.join(file.file_stem().unwrap_or_default()) };
+    let mut out = Vec::new();
+    declared_modules_fast_in(source, here, &dir, &mut out, None)?;
+    Some(out)
+}
+
+/// Like [`declared_modules_fast`], returning both `(non_test_children, cfg_test_children)` so
+/// directory-walking checks (such as `ui-containers`) can identify out-of-line `#[cfg(test)]`
+/// module subtrees without scanning test-only files while still checking unreferenced files.
+pub(crate) fn declared_all_and_test_modules_fast(source: &str, file: &Path, owns_dir: bool) -> Option<(ModList, ModList)> {
+    let here = file.parent().unwrap_or(Path::new("."));
+    let dir = if owns_dir { here.to_path_buf() } else { here.join(file.file_stem().unwrap_or_default()) };
+    let mut non_test = Vec::new();
+    let mut cfg_test = Vec::new();
+    declared_modules_fast_in(source, here, &dir, &mut non_test, Some(&mut cfg_test))?;
+    Some((non_test, cfg_test))
+}
+
+fn declared_modules_fast_in(source: &str, here: &Path, dir: &Path, out: &mut ModList, mut test_out: Option<&mut ModList>) -> Option<()> {
+    let b = source.as_bytes();
+    let len = b.len();
+    let is_id_start = |c: u8| c.is_ascii_alphabetic() || c == b'_';
+    let is_id_cont = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+
+    let skip_block_comment = |start: usize| -> Option<usize> {
+        let mut p = start + 2;
+        let mut depth = 1usize;
+        while p + 1 < len && depth > 0 {
+            if b[p] == b'/' && b[p + 1] == b'*' {
+                depth += 1;
+                p += 2;
+            } else if b[p] == b'*' && b[p + 1] == b'/' {
+                depth -= 1;
+                p += 2;
+            } else {
+                p += 1;
+            }
+        }
+        (depth == 0).then_some(p)
+    };
+    let skip_string = |q: usize| -> Option<usize> {
+        let mut p = q + 1;
+        while p < len {
+            match b[p] {
+                b'\\' => p += 2,
+                b'"' => return Some(p + 1),
+                _ => p += 1,
+            }
+        }
+        None
+    };
+    let skip_raw_string = |start: usize| -> Option<usize> {
+        let mut p = start;
+        if b.get(p) == Some(&b'b') || b.get(p) == Some(&b'c') {
+            p += 1;
+        }
+        if b.get(p) != Some(&b'r') {
+            return None;
+        }
+        p += 1;
+        let mut hashes = 0usize;
+        while p < len && b[p] == b'#' {
+            hashes += 1;
+            p += 1;
+        }
+        if b.get(p) != Some(&b'"') {
+            return None;
+        }
+        p += 1;
+        while p < len {
+            if b[p] == b'"' {
+                let mut h = 0usize;
+                while h < hashes && b.get(p + 1 + h) == Some(&b'#') {
+                    h += 1;
+                }
+                if h == hashes {
+                    return Some(p + 1 + hashes);
+                }
+            }
+            p += 1;
+        }
+        None
+    };
+    let skip_char_lit = |tick: usize| -> Option<usize> {
+        if tick + 1 >= len {
+            return None;
+        }
+        if b[tick + 1] == b'\\' {
+            let mut p = tick + 3;
+            while p < len && p <= tick + 12 {
+                if b[p] == b'\'' {
+                    return Some(p + 1);
+                }
+                p += 1;
+            }
+            return None;
+        }
+        let ch_len = source[tick + 1..].chars().next()?.len_utf8();
+        let end = tick + 1 + ch_len;
+        (b.get(end) == Some(&b'\'')).then_some(end + 1)
+    };
+    let skip_balanced = |open: usize| -> Option<usize> {
+        let mut stack: Vec<u8> = vec![match b[open] {
+            b'{' => b'}',
+            b'[' => b']',
+            b'(' => b')',
+            _ => return None,
+        }];
+        let mut p = open + 1;
+        while p < len && !stack.is_empty() {
+            match b[p] {
+                b'/' if b.get(p + 1) == Some(&b'/') => {
+                    p += 2;
+                    while p < len && b[p] != b'\n' {
+                        p += 1;
+                    }
+                }
+                b'/' if b.get(p + 1) == Some(&b'*') => p = skip_block_comment(p)?,
+                b'"' => p = skip_string(p)?,
+                b'r' | b'b' | b'c' => {
+                    if let Some(end) = skip_raw_string(p) {
+                        p = end;
+                    } else if (b[p] == b'b' || b[p] == b'c') && b.get(p + 1) == Some(&b'"') {
+                        p = skip_string(p + 1)?;
+                    } else if b[p] == b'b' && b.get(p + 1) == Some(&b'\'') {
+                        p = skip_char_lit(p + 1)?;
+                    } else {
+                        p += 1;
+                        while p < len && is_id_cont(b[p]) {
+                            p += 1;
+                        }
+                    }
+                }
+                b'\'' => {
+                    if let Some(end) = skip_char_lit(p) {
+                        p = end;
+                    } else {
+                        p += 1;
+                    }
+                }
+                b'{' => {
+                    stack.push(b'}');
+                    p += 1;
+                }
+                b'[' => {
+                    stack.push(b']');
+                    p += 1;
+                }
+                b'(' => {
+                    stack.push(b')');
+                    p += 1;
+                }
+                b'}' | b']' | b')' => {
+                    if stack.pop() != Some(b[p]) {
+                        return None;
+                    }
+                    p += 1;
+                }
+                c if is_id_start(c) => {
+                    p += 1;
+                    while p < len && is_id_cont(b[p]) {
+                        p += 1;
+                    }
+                }
+                _ => p += 1,
+            }
+        }
+        stack.is_empty().then_some(p)
+    };
+    let skip_ws_comments = |mut p: usize| -> Option<usize> {
+        loop {
+            while p < len && b[p].is_ascii_whitespace() {
+                p += 1;
+            }
+            if p + 1 < len && b[p] == b'/' && b[p + 1] == b'/' {
+                p += 2;
+                while p < len && b[p] != b'\n' {
+                    p += 1;
+                }
+            } else if p + 1 < len && b[p] == b'/' && b[p + 1] == b'*' {
+                p = skip_block_comment(p)?;
+            } else {
+                return Some(p);
+            }
+        }
+    };
+
+    let mut i = 0usize;
+    let mut is_test = false;
+    let mut custom_path: Option<String> = None;
+    let mut has_ambiguous_attr = false;
+    while i < len {
+        i = skip_ws_comments(i)?;
+        if i >= len {
+            break;
+        }
+        if b[i] == b'#' && b.get(i + 1) == Some(&b'!') && b.get(i + 2) == Some(&b'[') {
+            i = skip_balanced(i + 2)?;
+            continue;
+        }
+        if b[i] == b'#' && b.get(i + 1) == Some(&b'[') {
+            let end = skip_balanced(i + 1)?;
+            let body = &source[i + 2..end - 1];
+            let trimmed = body.trim();
+            if trimmed == "test" {
+                is_test = true;
+            } else if trimmed.starts_with("cfg") {
+                let compact: Vec<u8> = trimmed.bytes().filter(|c| !c.is_ascii_whitespace()).collect();
+                if is_cfg_test_compact(&compact) {
+                    is_test = true;
+                } else if compact.windows(4).any(|w| w == b"test") {
+                    has_ambiguous_attr = true;
+                }
+            } else if trimmed.starts_with("path") && trimmed[4..].trim_start().starts_with('=') {
+                let rhs = trimmed[4..].trim_start()[1..].trim();
+                if rhs.starts_with('"') && rhs.ends_with('"') && !rhs[1..rhs.len() - 1].contains(['\\', '"']) {
+                    custom_path = Some(rhs[1..rhs.len() - 1].to_owned());
+                } else {
+                    has_ambiguous_attr = true;
+                }
+            }
+            i = end;
+            continue;
+        }
+        // Check for optional `pub`/`pub(...)` + `mod <ident> (; | { ... })`.
+        let mut p = i;
+        if b[p..].starts_with(b"pub") && b.get(p + 3).is_none_or(|&c| !is_id_cont(c)) {
+            p = skip_ws_comments(p + 3)?;
+            if b.get(p) == Some(&b'(') {
+                p = skip_ws_comments(skip_balanced(p)?)?;
+            }
+        }
+        if b[p..].starts_with(b"mod") && b.get(p + 3).is_none_or(|&c| !is_id_cont(c)) {
+            if has_ambiguous_attr {
+                return None;
+            }
+            p = skip_ws_comments(p + 3)?;
+            let name_start = if b[p..].starts_with(b"r#") {
+                p += 2;
+                p
+            } else {
+                p
+            };
+            if p >= len || !is_id_start(b[p]) {
+                return None;
+            }
+            p += 1;
+            while p < len && is_id_cont(b[p]) {
+                p += 1;
+            }
+            let name = &source[name_start..p];
+            p = skip_ws_comments(p)?;
+            if b.get(p) == Some(&b';') {
+                let target_out = if is_test { test_out.as_deref_mut() } else { Some(&mut *out) };
+                if let Some(target_out) = target_out {
+                    match custom_path.take() {
+                        Some(cp) => {
+                            let child = here.join(cp);
+                            let owns = child.file_name().is_some_and(|f| f == "mod.rs");
+                            target_out.push((child, owns));
+                        }
+                        None => {
+                            let flat = dir.join(format!("{name}.rs"));
+                            if flat.is_file() {
+                                target_out.push((flat, false));
+                            } else {
+                                target_out.push((dir.join(name).join("mod.rs"), true));
+                            }
+                        }
+                    }
+                }
+                i = p + 1;
+                is_test = false;
+                custom_path = None;
+                has_ambiguous_attr = false;
+                continue;
+            }
+            if b.get(p) == Some(&b'{') {
+                let end = skip_balanced(p)?;
+                let base = match custom_path.take() {
+                    Some(cp) => here.join(cp),
+                    None => dir.join(name),
+                };
+                if !is_test {
+                    declared_modules_fast_in(&source[p + 1..end - 1], &base, &base, out, test_out.as_deref_mut())?;
+                } else if let Some(ref mut tout) = test_out {
+                    // Any out-of-line `mod` declared inside an inline `#[cfg(test)] mod { ... }` is
+                    // also test-only.
+                    declared_modules_fast_in(&source[p + 1..end - 1], &base, &base, tout, None)?;
+                }
+                i = end;
+                is_test = false;
+                custom_path = None;
+                has_ambiguous_attr = false;
+                continue;
+            }
+            return None;
+        }
+        // Any other top-level token/group: reset item attributes and skip past it.
+        is_test = false;
+        custom_path = None;
+        has_ambiguous_attr = false;
+        match b[i] {
+            b'{' | b'[' | b'(' => i = skip_balanced(i)?,
+            b'"' => i = skip_string(i)?,
+            b'r' | b'b' | b'c' => {
+                if let Some(end) = skip_raw_string(i) {
+                    i = end;
+                } else if (b[i] == b'b' || b[i] == b'c') && b.get(i + 1) == Some(&b'"') {
+                    i = skip_string(i + 1)?;
+                } else if b[i] == b'b' && b.get(i + 1) == Some(&b'\'') {
+                    i = skip_char_lit(i + 1)?;
+                } else {
+                    i += 1;
+                    while i < len && is_id_cont(b[i]) {
+                        i += 1;
+                    }
+                }
+            }
+            b'\'' => {
+                if let Some(end) = skip_char_lit(i) {
+                    i = end;
+                } else {
+                    i += 1;
+                }
+            }
+            c if is_id_start(c) => {
+                i += 1;
+                while i < len && is_id_cont(b[i]) {
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    Some(())
+}
+
+/// Parallel breadth-first module discovery across many crate/module roots at once.
+pub(crate) fn module_files_many(roots: &[(PathBuf, bool)], out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let mut level: Vec<(PathBuf, bool)> = roots.to_vec();
+    let mut seen = BTreeSet::new();
+    while !level.is_empty() {
+        let batch: Vec<(PathBuf, bool)> = level.drain(..).filter(|item| seen.insert(item.clone())).collect();
+        if batch.is_empty() {
+            break;
+        }
+        let parsed = crate::parallel::map(&batch, |(path, owns)| {
+            let source = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            if !may_have_out_of_line_mod(&source) {
+                return Ok::<_, String>(Vec::new());
+            }
+            if let Some(children) = declared_modules_fast(&source, path, *owns) {
+                return Ok(children);
+            }
+            let stripped = strip_cfg_test_mods(&source);
+            let ast = parse_stripped_or_full(&stripped, &source).map_err(|e| format!("{}: cannot parse Rust source: {e}", path.display()))?;
+            Ok(modules_of(&ast, path, *owns))
+        })?;
+        for ((path, _), children) in batch.into_iter().zip(parsed) {
+            out.push(path);
+            level.extend(children?);
+        }
     }
     Ok(())
 }
@@ -663,6 +1679,40 @@ mod tests {
         std::fs::write(src.join("eval/nested.rs"), "fn hit(b: &Body) { b.mesh(&t); }\nfn picks(b: &Body) { b.mesh(&t); }").unwrap();
         assert!(check(&root, skips, &[]).unwrap_err().contains("NEW: crates/doc/src/eval/nested.rs:picks"));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn strip_cfg_test_mods_preserves_lines_handles_strings_and_fails_closed() {
+        let src = "fn a() {}\n/// doc\n#[allow(dead_code)]\n#[cfg(test)]\nmod tests {\n    fn f() { let s = r#\"}\"#; let c = '}'; }\n}\nfn b() {}\n";
+        let stripped = strip_cfg_test_mods(src);
+        assert!(matches!(stripped, Cow::Owned(_)));
+        assert_eq!(stripped.lines().count(), src.lines().count(), "line numbers preserved");
+        assert!(stripped.contains("fn a()") && stripped.contains("fn b()") && !stripped.contains("mod tests"));
+        // Out-of-line `#[cfg(test)] mod foo;` is stripped too.
+        let out_of_line = "mod real;\n#[cfg(test)]\n#[path = \"t.rs\"]\nmod t;\n";
+        let s2 = strip_cfg_test_mods(out_of_line);
+        assert!(s2.contains("mod real;") && !s2.contains("mod t;"));
+        // `#[cfg(not(test))]` is untouched.
+        let prod = "#[cfg(not(test))]\nmod prod { fn x() {} }\n";
+        assert!(matches!(strip_cfg_test_mods(prod), Cow::Borrowed(_)));
+        // Unbalanced delimiters fall back cleanly so `syn::parse_file` fails closed.
+        let broken = "#[cfg(test)]\nmod tests { fn x() {";
+        assert!(matches!(strip_cfg_test_mods(broken), Cow::Borrowed(_)));
+        assert!(parse_non_test_file(broken).is_err());
+    }
+
+    #[test]
+    fn strip_test_only_items_strips_test_fns_and_cfg_test_macros_safely() {
+        let src = "fn keep() {}\n#[test]\n#[should_panic]\nfn drop_me() { egui::Window::new(\"x\"); }\n#[cfg(test)]\nmacro_rules! drop_mac { ($x:expr) => { $x }; }\n#[cfg(test)]\nfn drop_helper() { let s = \"}\"; }\nfn also_keep() {}\n";
+        let stripped = strip_test_only_items(src);
+        assert!(matches!(stripped, Cow::Owned(_)));
+        assert_eq!(stripped.lines().count(), src.lines().count(), "line numbers preserved");
+        assert!(stripped.contains("fn keep()") && stripped.contains("fn also_keep()"));
+        assert!(!stripped.contains("drop_me") && !stripped.contains("drop_mac") && !stripped.contains("drop_helper"));
+        // Unbalanced test function still falls back so `syn::parse_file` fails closed.
+        let broken = "#[test]\nfn broken() { let x = (;";
+        assert!(matches!(strip_test_only_items(broken), Cow::Borrowed(_)));
+        assert!(parse_non_test_file(broken).is_err());
     }
 
     #[test]

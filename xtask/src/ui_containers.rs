@@ -18,6 +18,29 @@ impl ContainerGuard {
         matches!(name, "Area" | "Window" | "Modal" | "Panel" | "SidePanel" | "TopBottomPanel" | "CentralPanel" | "Popup" | "SubMenu")
     }
 
+    fn host_ident(id: &syn::Ident) -> bool {
+        id == "Area"
+            || id == "Window"
+            || id == "Modal"
+            || id == "Panel"
+            || id == "SidePanel"
+            || id == "TopBottomPanel"
+            || id == "CentralPanel"
+            || id == "Popup"
+            || id == "SubMenu"
+    }
+
+    fn raw_tooltip_ident(id: &syn::Ident) -> bool {
+        id == "on_hover_text"
+            || id == "on_hover_ui"
+            || id == "on_hover_text_at_pointer"
+            || id == "on_hover_ui_at_pointer"
+            || id == "on_disabled_hover_text"
+            || id == "on_disabled_hover_ui"
+            || id == "show_tooltip_text"
+            || id == "show_tooltip_ui"
+    }
+
     fn raw_path(&self, names: &[String]) -> bool {
         names.iter().any(|n| self.aliases.contains(n) || self.frames.contains(n))
             || (names.iter().any(|n| n == "egui" || self.modules.contains(n)) && names.iter().any(|n| Self::host(n) || n == "Frame"))
@@ -160,7 +183,7 @@ impl ContainerGuard {
 }
 
 fn test_only(attrs: &[syn::Attribute]) -> bool {
-    attrs.iter().any(|a| a.path().is_ident("test") || (a.path().is_ident("cfg") && a.parse_args::<syn::Path>().is_ok_and(|p| p.is_ident("test"))))
+    crate::mesh_decisions::test_only(attrs)
 }
 
 impl<'ast> Visit<'ast> for ContainerGuard {
@@ -226,25 +249,46 @@ impl<'ast> Visit<'ast> for ContainerGuard {
     }
 
     fn visit_expr_path(&mut self, path: &'ast syn::ExprPath) {
-        let names: Vec<_> = path.path.segments.iter().map(|s| s.ident.to_string()).collect();
-        let constructor = names.last().is_some_and(|n| Self::constructor(n));
-        let qualified = path.qself.as_ref().is_some_and(|q| {
-            if let syn::Type::Path(p) = q.ty.as_ref() {
-                self.raw_path(&p.path.segments.iter().map(|s| s.ident.to_string()).collect::<Vec<_>>())
-            } else {
-                false
+        let mut needs_check = path.qself.is_some();
+        if !needs_check {
+            for seg in &path.path.segments {
+                let id = &seg.ident;
+                if id == "egui"
+                    || id == "Frame"
+                    || id == "shell_card"
+                    || id == "dock_frame"
+                    || Self::host_ident(id)
+                    || Self::raw_tooltip_ident(id)
+                    || self.aliases.iter().any(|a| id == a)
+                    || self.modules.iter().any(|m| id == m)
+                    || self.frames.iter().any(|f| id == f)
+                {
+                    needs_check = true;
+                    break;
+                }
             }
-        });
-        let raw = self.raw_path(&names) || qualified;
-        let blocked = names.last().is_some_and(|n| if self.host_path(&names) || qualified { !Self::state_operation(n) } else { constructor });
-        if blocked && raw && !self.content_frame(&names) {
-            self.found.push(names.join("::"));
         }
-        if names.iter().any(|n| matches!(n.as_str(), "shell_card" | "dock_frame")) {
-            self.found.push(names.join("::"));
-        }
-        if Self::tooltip_path(&names, path.qself.is_some()) {
-            self.found.push(format!("raw tooltip path {}{}", if path.qself.is_some() { "<_>::" } else { "" }, names.join("::")));
+        if needs_check {
+            let names: Vec<_> = path.path.segments.iter().map(|s| s.ident.to_string()).collect();
+            let constructor = names.last().is_some_and(|n| Self::constructor(n));
+            let qualified = path.qself.as_ref().is_some_and(|q| {
+                if let syn::Type::Path(p) = q.ty.as_ref() {
+                    self.raw_path(&p.path.segments.iter().map(|s| s.ident.to_string()).collect::<Vec<_>>())
+                } else {
+                    false
+                }
+            });
+            let raw = self.raw_path(&names) || qualified;
+            let blocked = names.last().is_some_and(|n| if self.host_path(&names) || qualified { !Self::state_operation(n) } else { constructor });
+            if blocked && raw && !self.content_frame(&names) {
+                self.found.push(names.join("::"));
+            }
+            if names.iter().any(|n| matches!(n.as_str(), "shell_card" | "dock_frame")) {
+                self.found.push(names.join("::"));
+            }
+            if Self::tooltip_path(&names, path.qself.is_some()) {
+                self.found.push(format!("raw tooltip path {}{}", if path.qself.is_some() { "<_>::" } else { "" }, names.join("::")));
+            }
         }
         visit::visit_expr_path(self, path);
     }
@@ -276,7 +320,7 @@ impl<'ast> Visit<'ast> for ContainerGuard {
             }
             impl<'ast> Visit<'ast> for RawFrame<'_> {
                 fn visit_expr_path(&mut self, expr: &'ast syn::ExprPath) {
-                    self.found |= expr.path.segments.iter().any(|s| s.ident == "Frame" || self.aliases.contains(&s.ident.to_string()));
+                    self.found |= expr.path.segments.iter().any(|s| s.ident == "Frame" || self.aliases.iter().any(|a| s.ident == a));
                 }
             }
             let mut frame = RawFrame { aliases: &self.frames, found: false };
@@ -287,7 +331,7 @@ impl<'ast> Visit<'ast> for ContainerGuard {
                 self.found.push("caller-defined frame on shared outer host".into());
             }
         }
-        if matches!(call.method.to_string().as_str(), "context_menu" | "menu_button" | "menu_image_button") {
+        if call.method == "context_menu" || call.method == "menu_button" || call.method == "menu_image_button" {
             let shared = if let syn::Expr::Call(receiver) = call.receiver.as_ref() {
                 if let syn::Expr::Path(path) = receiver.func.as_ref() { path.path.segments.iter().any(|s| s.ident == "Container") } else { false }
             } else {
@@ -302,55 +346,171 @@ impl<'ast> Visit<'ast> for ContainerGuard {
         }
         // Tooltips are backing surfaces too (blur, theme): every caller goes through the kit's
         // `BackingTooltipExt` (`backing_on_hover_text` and friends), never egui's own methods.
-        if Self::raw_tooltip(&call.method.to_string()) {
+        if call.method == "on_hover_text"
+            || call.method == "on_hover_ui"
+            || call.method == "on_hover_text_at_pointer"
+            || call.method == "on_hover_ui_at_pointer"
+            || call.method == "on_disabled_hover_text"
+            || call.method == "on_disabled_hover_ui"
+            || call.method == "show_tooltip_text"
+            || call.method == "show_tooltip_ui"
+        {
             self.found.push(format!("raw tooltip .{}", call.method));
         }
         visit::visit_expr_method_call(self, call);
     }
 }
 
+/// Lossless post-parse filter: every violation `ContainerGuard` can report requires at least one
+/// of these identifiers to appear in `source`. `syn::parse_file` still runs first so invalid Rust
+/// always fails closed.
+fn may_have_ui_violation(source: &str) -> bool {
+    const NEEDLES: &[&str] = &[
+        "egui",
+        "shell_card",
+        "dock_frame",
+        "Container",
+        "context_menu",
+        "menu_button",
+        "menu_image_button",
+        "shadow",
+        "on_hover_text",
+        "on_hover_ui",
+        "on_disabled_hover_text",
+        "on_disabled_hover_ui",
+        "show_tooltip_text",
+        "show_tooltip_ui",
+    ];
+    NEEDLES.iter().any(|n| source.contains(n))
+}
+
 fn violations(source: &str) -> Result<Vec<String>, String> {
-    let ast = syn::parse_file(source).map_err(|e| format!("cannot parse Rust source: {e}"))?;
+    let stripped = crate::mesh_decisions::strip_test_only_items(source);
+    let ast = crate::mesh_decisions::parse_stripped_or_full(&stripped, source).map_err(|e| format!("cannot parse Rust source: {e}"))?;
+    if !may_have_ui_violation(&stripped) {
+        return Ok(Vec::new());
+    }
     // Collect aliases before visiting calls, also when a use appears after its consumer.
-    struct Imports(ContainerGuard);
-    impl<'ast> Visit<'ast> for Imports {
-        fn visit_item(&mut self, item: &'ast syn::Item) {
-            let attrs = match item {
-                syn::Item::Mod(i) => &i.attrs,
-                syn::Item::Fn(i) => &i.attrs,
-                syn::Item::Macro(i) => &i.attrs,
-                _ => return visit::visit_item(self, item),
-            };
-            if !test_only(attrs) {
-                visit::visit_item(self, item);
+    // `modules`, `aliases`, and `frames` can only be populated when `egui` is referenced.
+    let mut guard = if stripped.contains("egui") {
+        struct Imports(ContainerGuard);
+        impl<'ast> Visit<'ast> for Imports {
+            fn visit_item(&mut self, item: &'ast syn::Item) {
+                let attrs = match item {
+                    syn::Item::Mod(i) => &i.attrs,
+                    syn::Item::Fn(i) => &i.attrs,
+                    syn::Item::Macro(i) => &i.attrs,
+                    _ => return visit::visit_item(self, item),
+                };
+                if !test_only(attrs) {
+                    visit::visit_item(self, item);
+                }
+            }
+            fn visit_item_extern_crate(&mut self, item: &'ast syn::ItemExternCrate) {
+                self.0.visit_item_extern_crate(item);
+            }
+            fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
+                self.0.imported(&item.tree, false);
             }
         }
-        fn visit_item_extern_crate(&mut self, item: &'ast syn::ItemExternCrate) {
-            self.0.visit_item_extern_crate(item);
+        let mut imports = Imports(ContainerGuard::default());
+        loop {
+            let before = (imports.0.aliases.len(), imports.0.modules.len(), imports.0.frames.len());
+            imports.visit_file(&ast);
+            imports.0.aliases.sort();
+            imports.0.aliases.dedup();
+            imports.0.modules.sort();
+            imports.0.modules.dedup();
+            imports.0.frames.sort();
+            imports.0.frames.dedup();
+            if before == (imports.0.aliases.len(), imports.0.modules.len(), imports.0.frames.len()) {
+                break;
+            }
         }
-        fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
-            self.0.imported(&item.tree, false);
-        }
-    }
-    let mut imports = Imports(ContainerGuard::default());
-    loop {
-        let before = (imports.0.aliases.len(), imports.0.modules.len(), imports.0.frames.len());
-        imports.visit_file(&ast);
-        imports.0.aliases.sort();
-        imports.0.aliases.dedup();
-        imports.0.modules.sort();
-        imports.0.modules.dedup();
-        imports.0.frames.sort();
-        imports.0.frames.dedup();
-        if before == (imports.0.aliases.len(), imports.0.modules.len(), imports.0.frames.len()) {
-            break;
-        }
-    }
-    let mut guard = imports.0;
+        imports.0
+    } else {
+        ContainerGuard::default()
+    };
     guard.visit_file(&ast);
     guard.found.sort();
     guard.found.dedup();
     Ok(guard.found)
+}
+
+fn normalize_path(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Files that are exclusively declared as out-of-line `#[cfg(test)]` modules (including submodules
+/// nested under them) and never declared as a non-test module anywhere. Unreferenced/orphaned files
+/// are NOT included, so newly created files outside `lib.rs` are still scanned.
+fn out_of_line_cfg_test_files(files: &[PathBuf]) -> std::collections::HashSet<PathBuf> {
+    use std::collections::{HashMap, HashSet};
+    let norm_files: Vec<PathBuf> = files.iter().map(|p| normalize_path(p)).collect();
+    let known: HashSet<&Path> = norm_files.iter().map(PathBuf::as_path).collect();
+    let scanned = crate::parallel::map(&norm_files, |path| {
+        let Ok(source) = std::fs::read_to_string(path) else {
+            return (Vec::new(), Vec::new());
+        };
+        if !crate::mesh_decisions::may_have_out_of_line_mod(&source) {
+            return (Vec::new(), Vec::new());
+        }
+        let owns = matches!(path.file_name().and_then(|n| n.to_str()), Some("lib.rs" | "main.rs" | "mod.rs"));
+        match crate::mesh_decisions::declared_all_and_test_modules_fast(&source, path, owns) {
+            Some((non_test, cfg_test)) => {
+                (non_test.into_iter().map(|(p, _)| normalize_path(&p)).collect(), cfg_test.into_iter().map(|(p, _)| normalize_path(&p)).collect())
+            }
+            None => (Vec::new(), Vec::new()),
+        }
+    })
+    .unwrap_or_default();
+
+    let mut non_test_refs: HashSet<PathBuf> = HashSet::new();
+    let mut cfg_test_roots: Vec<PathBuf> = Vec::new();
+    let mut children_of: HashMap<&Path, Vec<PathBuf>> = HashMap::new();
+    for (path, (non_test, cfg_test)) in norm_files.iter().zip(scanned) {
+        let mut all_children = Vec::new();
+        for p in non_test {
+            if known.contains(p.as_path()) {
+                non_test_refs.insert(p.clone());
+                all_children.push(p);
+            }
+        }
+        for p in cfg_test {
+            if known.contains(p.as_path()) {
+                cfg_test_roots.push(p.clone());
+                all_children.push(p);
+            }
+        }
+        if !all_children.is_empty() {
+            children_of.insert(path.as_path(), all_children);
+        }
+    }
+    let mut test_only = HashSet::new();
+    let mut stack: Vec<PathBuf> = cfg_test_roots.into_iter().filter(|p| !non_test_refs.contains(p)).collect();
+    while let Some(p) = stack.pop() {
+        if non_test_refs.contains(&p) || !test_only.insert(p.clone()) {
+            continue;
+        }
+        if let Some(children) = children_of.get(p.as_path()) {
+            for c in children {
+                if !non_test_refs.contains(c) {
+                    stack.push(c.clone());
+                }
+            }
+        }
+    }
+    test_only
 }
 
 /// Scan current and future crates/apps, including nested source and examples.
@@ -378,6 +538,14 @@ pub fn run(root: &Path) -> Result<(), String> {
     for dir in ["crates", "apps"] {
         scan(root, &root.join(dir), &mut files)?;
     }
+    // Skip files that are exclusively out-of-line `#[cfg(test)]` modules (consistent with skipping
+    // inline `#[cfg(test)] mod tests { ... }` blocks), while still checking unreferenced files.
+    let cfg_test_only = out_of_line_cfg_test_files(&files);
+    if !cfg_test_only.is_empty() {
+        files.retain(|p| !cfg_test_only.contains(&normalize_path(p)));
+    }
+    // Start the largest files first so no single giant source file creates a tail straggler.
+    files.sort_by_key(|p| std::cmp::Reverse(std::fs::metadata(p).map_or(0, |m| m.len())));
     // Parsing is the cost, so the files are read and parsed on every core.
     let found = crate::parallel::map(&files, |path| {
         let source = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -610,6 +778,15 @@ mod tests {
         run(&root).unwrap();
         std::fs::write(&source, "invalid Rust {{").unwrap();
         assert!(run(&root).unwrap_err().contains("cannot parse Rust source"));
+        // Out-of-line `#[cfg(test)]` modules (including `#[path = ...]`) are skipped just like
+        // inline `#[cfg(test)] mod tests { ... }`, while production `mod`s and unreferenced files
+        // are still checked.
+        std::fs::write(&source, "fn show() { Container::new(ctx, Surface::Panel).area(id); }\n").unwrap();
+        let lib = root.join("crates/future-ui/src/lib.rs");
+        let helper_tests = root.join("crates/future-ui/src/helper_tests.rs");
+        std::fs::write(&lib, "#[cfg(test)]\n#[path = \"helper_tests.rs\"]\nmod tests;\n").unwrap();
+        std::fs::write(&helper_tests, "fn fixture() { egui::Window::new(\"test\"); }\n").unwrap();
+        run(&root).unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 

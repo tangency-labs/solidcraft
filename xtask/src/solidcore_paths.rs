@@ -163,11 +163,391 @@ fn scan_tokens(stream: TokenStream, idents: &[String], out: &mut Vec<(usize, Str
     }
 }
 
+/// Fast, exact Rust token scanner for [`file_paths`] that avoids building a full `proc_macro2`
+/// `TokenStream` (and `span-locations` line map) over megabytes of Rust source. Returns `None` on
+/// any unterminated literal/comment or nested-delim edge case so [`file_paths`] falls back to
+/// `proc_macro2`.
+fn fast_file_paths(source: &str, idents: &[String]) -> Option<Vec<(usize, String)>> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Prev {
+        None,
+        IdentKeyword,
+        IdentOther,
+        KwUse,
+        KwCrate,
+        GroupClose,
+        ColonColon,
+    }
+    let ident_set: std::collections::HashSet<&[u8]> = idents.iter().map(|s| s.as_bytes()).collect();
+    let b = source.as_bytes();
+    let len = b.len();
+    let is_id_start = |c: u8| c.is_ascii_alphabetic() || c == b'_';
+    let is_id_cont = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+
+    let skip_ws_comments = |mut p: usize, line: &mut usize| -> Option<usize> {
+        loop {
+            while p < len && b[p].is_ascii_whitespace() {
+                if b[p] == b'\n' {
+                    *line += 1;
+                }
+                p += 1;
+            }
+            if p + 1 < len && b[p] == b'/' && b[p + 1] == b'/' {
+                p += 2;
+                while p < len && b[p] != b'\n' {
+                    p += 1;
+                }
+            } else if p + 1 < len && b[p] == b'/' && b[p + 1] == b'*' {
+                p += 2;
+                let mut depth = 1usize;
+                while p + 1 < len && depth > 0 {
+                    if b[p] == b'\n' {
+                        *line += 1;
+                        p += 1;
+                    } else if b[p] == b'/' && b[p + 1] == b'*' {
+                        depth += 1;
+                        p += 2;
+                    } else if b[p] == b'*' && b[p + 1] == b'/' {
+                        depth -= 1;
+                        p += 2;
+                    } else {
+                        p += 1;
+                    }
+                }
+                if depth != 0 {
+                    return None;
+                }
+            } else {
+                return Some(p);
+            }
+        }
+    };
+
+    fn parse_brace_leaves(source: &str, b: &[u8], start: usize, prefix: &str, out: &mut Vec<String>) -> Option<usize> {
+        let len = b.len();
+        let is_id_start = |c: u8| c.is_ascii_alphabetic() || c == b'_';
+        let is_id_cont = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+        let mut p = start + 1;
+        let mut cur = prefix.to_owned();
+        let mut has_item = false;
+        let mut nested = false;
+        let mut after_as = false;
+        let flush = |cur: &mut String, has_item: &mut bool, nested: &mut bool, after_as: &mut bool, out: &mut Vec<String>| {
+            if *has_item && !*nested {
+                out.push(cur.strip_suffix("::self").map_or_else(|| cur.clone(), str::to_owned));
+            }
+            cur.clear();
+            cur.push_str(prefix);
+            *has_item = false;
+            *nested = false;
+            *after_as = false;
+        };
+        while p < len {
+            let c = b[p];
+            if c.is_ascii_whitespace() {
+                p += 1;
+                continue;
+            }
+            if c == b'/' && b.get(p + 1) == Some(&b'/') {
+                p += 2;
+                while p < len && b[p] != b'\n' {
+                    p += 1;
+                }
+                continue;
+            }
+            if c == b'/' && b.get(p + 1) == Some(&b'*') {
+                p += 2;
+                let mut depth = 1usize;
+                while p + 1 < len && depth > 0 {
+                    if b[p] == b'/' && b[p + 1] == b'*' {
+                        depth += 1;
+                        p += 2;
+                    } else if b[p] == b'*' && b[p + 1] == b'/' {
+                        depth -= 1;
+                        p += 2;
+                    } else {
+                        p += 1;
+                    }
+                }
+                if depth != 0 {
+                    return None;
+                }
+                continue;
+            }
+            match c {
+                b'}' => {
+                    flush(&mut cur, &mut has_item, &mut nested, &mut after_as, out);
+                    return Some(p + 1);
+                }
+                b',' => {
+                    flush(&mut cur, &mut has_item, &mut nested, &mut after_as, out);
+                    p += 1;
+                }
+                b'{' => {
+                    if after_as {
+                        return None;
+                    }
+                    has_item = true;
+                    nested = true;
+                    p = parse_brace_leaves(source, b, p, &cur, out)?;
+                }
+                b'*' => {
+                    if !after_as {
+                        has_item = true;
+                        cur.push_str("::*");
+                    }
+                    p += 1;
+                }
+                b':' if b.get(p + 1) == Some(&b':') => p += 2,
+                c if is_id_start(c) => {
+                    let s = p;
+                    p += 1;
+                    while p < len && is_id_cont(b[p]) {
+                        p += 1;
+                    }
+                    let id = &source[s..p];
+                    if id == "as" {
+                        after_as = true;
+                    } else if !after_as {
+                        has_item = true;
+                        cur.push_str("::");
+                        cur.push_str(id);
+                    }
+                }
+                _ => p += 1,
+            }
+        }
+        None
+    }
+
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let mut line = 1usize;
+    let mut prev = Prev::None;
+    let mut prev2 = Prev::None;
+    let push_prev = |prev: &mut Prev, prev2: &mut Prev, next: Prev| {
+        *prev2 = *prev;
+        *prev = next;
+    };
+
+    while i < len {
+        i = skip_ws_comments(i, &mut line)?;
+        if i >= len {
+            break;
+        }
+        let c = b[i];
+        // Normal / byte / c string literals.
+        if c == b'"' || ((c == b'b' || c == b'c') && b.get(i + 1) == Some(&b'"')) {
+            let mut p = if c == b'"' { i + 1 } else { i + 2 };
+            while p < len {
+                match b[p] {
+                    b'\n' => {
+                        line += 1;
+                        p += 1;
+                    }
+                    b'\\' => {
+                        if b.get(p + 1) == Some(&b'\n') {
+                            line += 1;
+                        }
+                        p += 2;
+                    }
+                    b'"' => {
+                        i = p + 1;
+                        push_prev(&mut prev, &mut prev2, Prev::None);
+                        break;
+                    }
+                    _ => p += 1,
+                }
+            }
+            if i <= p && p >= len {
+                return None;
+            }
+            continue;
+        }
+        // Raw strings `r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`.
+        if c == b'r' || ((c == b'b' || c == b'c') && b.get(i + 1) == Some(&b'r')) {
+            let mut p = if c == b'r' { i + 1 } else { i + 2 };
+            let mut hashes = 0usize;
+            while p < len && b[p] == b'#' {
+                hashes += 1;
+                p += 1;
+            }
+            if b.get(p) == Some(&b'"') {
+                p += 1;
+                let mut closed = false;
+                while p < len {
+                    if b[p] == b'\n' {
+                        line += 1;
+                    } else if b[p] == b'"' {
+                        let mut h = 0usize;
+                        while h < hashes && b.get(p + 1 + h) == Some(&b'#') {
+                            h += 1;
+                        }
+                        if h == hashes {
+                            i = p + 1 + hashes;
+                            closed = true;
+                            break;
+                        }
+                    }
+                    p += 1;
+                }
+                if !closed {
+                    return None;
+                }
+                push_prev(&mut prev, &mut prev2, Prev::None);
+                continue;
+            }
+        }
+        // Char / byte literals vs lifetimes.
+        if c == b'\'' || (c == b'b' && b.get(i + 1) == Some(&b'\'')) {
+            let tick = if c == b'\'' { i } else { i + 1 };
+            if tick + 1 < len && b[tick + 1] == b'\\' {
+                let mut p = tick + 3;
+                let mut closed = false;
+                while p < len && p <= tick + 12 {
+                    if b[p] == b'\'' {
+                        i = p + 1;
+                        closed = true;
+                        break;
+                    }
+                    p += 1;
+                }
+                if closed {
+                    push_prev(&mut prev, &mut prev2, Prev::None);
+                    continue;
+                }
+            } else if tick + 1 < len {
+                let ch_len = source[tick + 1..].chars().next()?.len_utf8();
+                let end = tick + 1 + ch_len;
+                if b.get(end) == Some(&b'\'') {
+                    if b[tick + 1] == b'\n' {
+                        line += 1;
+                    }
+                    i = end + 1;
+                    push_prev(&mut prev, &mut prev2, Prev::None);
+                    continue;
+                }
+            }
+            if c == b'\'' {
+                i += 1;
+                push_prev(&mut prev, &mut prev2, Prev::None);
+                continue;
+            }
+        }
+
+        if c == b':' && b.get(i + 1) == Some(&b':') {
+            push_prev(&mut prev, &mut prev2, Prev::ColonColon);
+            i += 2;
+            continue;
+        }
+        if matches!(c, b')' | b']' | b'}') {
+            push_prev(&mut prev, &mut prev2, Prev::GroupClose);
+            i += 1;
+            continue;
+        }
+        if matches!(c, b'(' | b'[' | b'{') {
+            // Entering a group resets previous-token context inside that group.
+            prev = Prev::None;
+            prev2 = Prev::None;
+            i += 1;
+            continue;
+        }
+        if is_id_start(c) {
+            // Raw identifier `r#ident` falls back to proc_macro2 only if it matches an ident.
+            if c == b'r' && b.get(i + 1) == Some(&b'#') && b.get(i + 2).is_some_and(|&x| is_id_start(x)) {
+                return None;
+            }
+            let start = i;
+            i += 1;
+            while i < len && is_id_cont(b[i]) {
+                i += 1;
+            }
+            let tok = &b[start..i];
+            if ident_set.contains(tok) {
+                let after_sep = prev == Prev::ColonColon;
+                let rooted = !after_sep || !matches!(prev2, Prev::IdentOther | Prev::GroupClose | Prev::KwCrate);
+                let id_line = line;
+                let mut path = source[start..i].to_owned();
+                let mut j = i;
+                let mut j_line = line;
+                let mut leaves = Vec::new();
+                let mut segs = 0usize;
+                loop {
+                    let next = skip_ws_comments(j, &mut j_line)?;
+                    if b.get(next) != Some(&b':') || b.get(next + 1) != Some(&b':') {
+                        break;
+                    }
+                    let after_cc = skip_ws_comments(next + 2, &mut j_line)?;
+                    if after_cc >= len {
+                        break;
+                    }
+                    if is_id_start(b[after_cc]) {
+                        let s = after_cc;
+                        let mut e = s + 1;
+                        while e < len && is_id_cont(b[e]) {
+                            e += 1;
+                        }
+                        path.push_str("::");
+                        path.push_str(&source[s..e]);
+                        segs += 1;
+                        j = e;
+                    } else if b[after_cc] == b'*' {
+                        path.push_str("::*");
+                        segs += 1;
+                        j = after_cc + 1;
+                        break;
+                    } else if b[after_cc] == b'{' {
+                        let end = parse_brace_leaves(source, b, after_cc, &path, &mut leaves)?;
+                        j_line += b[after_cc..end].iter().filter(|&&x| x == b'\n').count();
+                        j = end;
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+                if rooted {
+                    let is_use_of_crate = segs == 0 && leaves.is_empty() && matches!(prev, Prev::KwUse | Prev::KwCrate);
+                    if !leaves.is_empty() {
+                        out.extend(leaves.into_iter().map(|l| (id_line, l)));
+                    } else if segs > 0 || is_use_of_crate {
+                        out.push((id_line, path));
+                    }
+                }
+                if j > i {
+                    i = j;
+                    line = j_line;
+                    push_prev(&mut prev, &mut prev2, Prev::IdentOther);
+                    continue;
+                }
+            }
+            let next_prev = if tok == b"use" {
+                Prev::KwUse
+            } else if tok == b"crate" {
+                Prev::KwCrate
+            } else if PATH_KEYWORDS.iter().any(|k| k.as_bytes() == tok) {
+                Prev::IdentKeyword
+            } else {
+                Prev::IdentOther
+            };
+            push_prev(&mut prev, &mut prev2, next_prev);
+            continue;
+        }
+        push_prev(&mut prev, &mut prev2, Prev::None);
+        i += 1;
+    }
+    Some(out)
+}
+
 /// The non-public solidcore paths one Rust source names, with their lines.
 pub fn file_paths(source: &str, idents: &[String], public: &[String]) -> Result<Vec<(usize, String)>, String> {
-    let stream: TokenStream = source.parse().map_err(|e| format!("cannot tokenize Rust source: {e:?}"))?;
-    let mut all = Vec::new();
-    scan_tokens(stream, idents, &mut all);
+    let mut all = if let Some(fast) = fast_file_paths(source, idents) {
+        fast
+    } else {
+        let stream: TokenStream = source.parse().map_err(|e| format!("cannot tokenize Rust source: {e:?}"))?;
+        let mut fallback = Vec::new();
+        scan_tokens(stream, idents, &mut fallback);
+        fallback
+    };
     all.retain(|(_, p)| !is_public(p, public));
     Ok(all)
 }
@@ -221,24 +601,180 @@ pub fn walk(root: &Path, dir: &Path, out: &mut Vec<std::path::PathBuf>) -> Resul
     Ok(())
 }
 
+/// Minimal set of substring needles covering every identifier in `idents`: any identifier that
+/// already contains a shorter identifier is redundant for a coarse substring pre-filter.
+fn minimal_ident_needles(idents: &[String]) -> Vec<&str> {
+    let mut sorted: Vec<&str> = idents.iter().map(String::as_str).filter(|s| !s.is_empty()).collect();
+    sorted.sort_by_key(|s| (s.len(), *s));
+    sorted.dedup();
+    let mut needles: Vec<&str> = Vec::new();
+    for s in sorted {
+        if !needles.iter().any(|n| s.contains(n)) {
+            needles.push(s);
+        }
+    }
+    needles
+}
+
+/// Lossless pre-filter: `scan_tokens` only emits a path when a standalone identifier in `idents`
+/// is followed by `::` (e.g. `solidcore::...`) or preceded by `use`, `crate`, or `::` (e.g.
+/// `use solidcore;`, `extern crate solidcore;`, `use ::solidcore;`). Skipping files that only
+/// mention `solidcore` in prose comments or as part of another identifier (such as
+/// `solidcraft_kernel_solidcore`) avoids unnecessary `proc_macro2` tokenization.
+pub(crate) fn may_contain_ident_path(source: &str, idents: &std::collections::HashSet<&[u8]>) -> bool {
+    if idents.is_empty() {
+        return false;
+    }
+    let mut first_byte = [false; 128];
+    let mut min_len = usize::MAX;
+    let mut max_len = 0usize;
+    for &id in idents {
+        if let Some(&fb) = id.first()
+            && (fb as usize) < first_byte.len()
+        {
+            first_byte[fb as usize] = true;
+            min_len = min_len.min(id.len());
+            max_len = max_len.max(id.len());
+        }
+    }
+    let b = source.as_bytes();
+    let mut i = 0;
+    let mut prev_use_or_crate_or_colons = false;
+    while i < b.len() {
+        let c = b[i];
+        if c.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        // Skip `//` line comments and nested `/* ... */` block comments.
+        if c == b'/' && b.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == b'/' && b.get(i + 1) == Some(&b'*') {
+            i += 2;
+            let mut depth = 1usize;
+            while i + 1 < b.len() && depth > 0 {
+                if b[i] == b'/' && b[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if b[i] == b'*' && b[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Skip normal string literals `"..."`.
+        if c == b'"' {
+            prev_use_or_crate_or_colons = false;
+            i += 1;
+            while i < b.len() {
+                if b[i] == b'\\' {
+                    i += 2;
+                } else if b[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Skip raw string literals `r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`.
+        if c == b'r' || ((c == b'b' || c == b'c') && b.get(i + 1) == Some(&b'r')) {
+            let mut p = if c == b'r' { i + 1 } else { i + 2 };
+            let mut hashes = 0usize;
+            while p < b.len() && b[p] == b'#' {
+                hashes += 1;
+                p += 1;
+            }
+            if b.get(p) == Some(&b'"') {
+                prev_use_or_crate_or_colons = false;
+                p += 1;
+                let mut closed = false;
+                while p < b.len() {
+                    if b[p] == b'"' {
+                        let mut h = 0usize;
+                        while h < hashes && b.get(p + 1 + h) == Some(&b'#') {
+                            h += 1;
+                        }
+                        if h == hashes {
+                            i = p + 1 + hashes;
+                            closed = true;
+                            break;
+                        }
+                    }
+                    p += 1;
+                }
+                if !closed {
+                    return true;
+                }
+                continue;
+            }
+        }
+        if c.is_ascii_alphabetic() || c == b'_' {
+            let start = i;
+            i += 1;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            let tok = &b[start..i];
+            if tok.len() >= min_len && tok.len() <= max_len && (c as usize) < first_byte.len() && first_byte[c as usize] && idents.contains(tok) {
+                if prev_use_or_crate_or_colons {
+                    return true;
+                }
+                let mut j = i;
+                while j < b.len() && b[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j + 1 < b.len() && b[j] == b':' && b[j + 1] == b':' {
+                    return true;
+                }
+            }
+            prev_use_or_crate_or_colons = matches!(tok, b"use" | b"crate");
+        } else if c == b':' && b.get(i + 1) == Some(&b':') {
+            prev_use_or_crate_or_colons = true;
+            i += 2;
+        } else {
+            prev_use_or_crate_or_colons = false;
+            i += 1;
+        }
+    }
+    false
+}
+
 /// Every non-public solidcore path SolidCraft's code names, by crate path.
 pub fn scan(root: &Path, idents: &[String], public: &[String]) -> Result<BTreeMap<String, Vec<Site>>, String> {
     let mut files = Vec::new();
     walk(root, root, &mut files)?;
     files.sort();
-    let mut by_crate: BTreeMap<String, Vec<Site>> = BTreeMap::new();
-    for f in files {
-        let source = std::fs::read_to_string(&f).map_err(|e| format!("{}: {e}", f.display()))?;
-        if !source.contains("solidcore") {
-            continue;
+    let ident_bytes: std::collections::HashSet<&[u8]> = idents.iter().map(|s| s.as_bytes()).collect();
+    let needles = minimal_ident_needles(idents);
+    let scanned = crate::parallel::map(&files, |f| {
+        let source = std::fs::read_to_string(f).map_err(|e| format!("{}: {e}", f.display()))?;
+        if !needles.iter().any(|n| source.contains(n)) || !may_contain_ident_path(&source, &ident_bytes) {
+            return Ok::<_, String>(None);
         }
-        let rel = f.strip_prefix(root).unwrap_or(&f).to_string_lossy().replace('\\', "/");
+        let rel = f.strip_prefix(root).unwrap_or(f).to_string_lossy().replace('\\', "/");
         let paths = file_paths(&source, idents, public).map_err(|e| format!("{rel}: {e}"))?;
         if paths.is_empty() {
-            continue;
+            return Ok(None);
         }
-        let sites = by_crate.entry(owning_crate(root, &f)).or_default();
-        sites.extend(paths.into_iter().map(|(line, path)| Site { file: rel.clone(), line, path }));
+        let owner = owning_crate(root, f);
+        let sites: Vec<Site> = paths.into_iter().map(|(line, path)| Site { file: rel.clone(), line, path }).collect();
+        Ok(Some((owner, sites)))
+    })?;
+    let mut by_crate: BTreeMap<String, Vec<Site>> = BTreeMap::new();
+    for item in scanned {
+        if let Some((owner, sites)) = item? {
+            by_crate.entry(owner).or_default().extend(sites);
+        }
     }
     Ok(by_crate)
 }

@@ -155,7 +155,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
 
     let code_changed = sel.full || !sel.packages.is_empty() || !sel.solidcore.is_empty();
     if code_changed {
-        let (c, what) = crate::clippy_workspace();
+        let (c, what) = crate::ci::shared_clippy_workspace();
         step("clippy", crate::run(c, what));
     } else {
         println!("fast: no code changed: no clippy or tests");
@@ -429,7 +429,25 @@ fn workspace_tests(root: &Path, nextest: bool, packages: &BTreeSet<String>, extr
     if let Some(stack) = crate::test::stack_env(std::env::var_os("RUST_MIN_STACK").as_deref()) {
         c.env("RUST_MIN_STACK", stack);
     }
-    c.args(["nextest", "run", "--workspace", "--cargo-profile", "ci", "--profile", "local-ci", "--no-tests=pass", "--no-fail-fast", "-E", &filter]);
+    let default_threads = crate::test_nextest::default_threads();
+    let threads = std::env::var_os("NEXTEST_TEST_THREADS").unwrap_or_else(|| default_threads.to_string().into());
+    if std::env::var_os("ACTION_MATRIX_JOBS").is_none() {
+        c.env("ACTION_MATRIX_JOBS", default_threads.to_string());
+    }
+    c.args([
+        "nextest",
+        "run",
+        "--workspace",
+        "--cargo-profile",
+        "ci",
+        "--profile",
+        "local-ci",
+        "--no-tests=pass",
+        "--no-fail-fast",
+        "--test-threads",
+    ]);
+    c.arg(&threads);
+    c.args(["-E", &filter]);
     c.arg("--tool-config-file").arg(overlay);
     if !extra.is_empty() {
         c.arg("--").args(extra);

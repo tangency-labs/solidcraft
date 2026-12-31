@@ -11,7 +11,7 @@
 //! then the manifest of each path dependency) and runs `rustfmt` on as many at a time as fit,
 //! on every platform.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -28,6 +28,198 @@ const RUNS_MAX: usize = 8;
 /// The root files to format, by edition. rustfmt follows each one's `mod` lines itself.
 pub type Roots = BTreeMap<String, BTreeSet<PathBuf>>;
 
+/// Threshold above which a crate root's module tree is split into smaller subtrees + branch files
+/// during `--check`, so giant crates (`engine`, `doc`, `ui-egui`, `solidcore-kernel`) do not
+/// monopolize a single core while avoiding hundreds of per-file stdin `rustfmt` spawns.
+const SPLIT_BYTES: u64 = 2_000_000;
+
+/// Whether an item carries `#[rustfmt::skip]` (directly or inside `#[cfg_attr(..., rustfmt::skip)]`).
+fn has_rustfmt_skip(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|a| {
+        let path_is_skip = |p: &syn::Path| {
+            let mut segs = p.segments.iter().map(|s| s.ident.to_string());
+            matches!((segs.next().as_deref(), segs.next().as_deref(), segs.next()), (Some("rustfmt"), Some("skip"), None))
+        };
+        if path_is_skip(a.path()) {
+            return true;
+        }
+        if a.path().is_ident("cfg_attr")
+            && let Ok(items) = a.parse_args_with(syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated)
+        {
+            return items.iter().skip(1).any(|m| path_is_skip(m.path()));
+        }
+        false
+    })
+}
+
+/// Out-of-line module files declared anywhere in `items` (including `#[cfg(test)]`), skipping
+/// `#[rustfmt::skip]` modules. Returns `None` if an inline `#[path = ...]` cannot be resolved
+/// literally, so the caller can fall back to checking the root unsplit.
+fn declared_all_mods(items: &[syn::Item], here: &Path, dir: &Path, out: &mut Vec<(PathBuf, bool)>) -> Option<()> {
+    for item in items {
+        let syn::Item::Mod(m) = item else { continue };
+        if has_rustfmt_skip(&m.attrs) {
+            continue;
+        }
+        let mut custom_path: Option<String> = None;
+        for a in &m.attrs {
+            if a.path().is_ident("path") {
+                if let syn::Meta::NameValue(nv) = &a.meta
+                    && let syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(s), .. }) = &nv.value
+                {
+                    custom_path = Some(s.value());
+                } else {
+                    return None;
+                }
+            }
+        }
+        let name = m.ident.to_string();
+        match &m.content {
+            Some((_, inner)) => {
+                let base = match &custom_path {
+                    Some(p) => here.join(p),
+                    None => dir.join(&name),
+                };
+                declared_all_mods(inner, &base, &base, out)?;
+            }
+            None => {
+                if let Some(p) = custom_path {
+                    let file = here.join(p);
+                    let owns = matches!(file.file_name().and_then(|n| n.to_str()), Some("mod.rs" | "lib.rs" | "main.rs"));
+                    if file.is_file() {
+                        out.push((file, owns));
+                    }
+                } else {
+                    let flat = dir.join(format!("{name}.rs"));
+                    let nested = dir.join(&name).join("mod.rs");
+                    if flat.is_file() {
+                        out.push((flat, false));
+                    } else if nested.is_file() {
+                        out.push((nested, true));
+                    }
+                }
+            }
+        }
+    }
+    Some(())
+}
+
+/// Splits a large crate root into `(subtree_files, branch_files)`: subtrees at or below
+/// `split_bytes` (or leaf files with no out-of-line `mod` declarations) are passed directly to
+/// `rustfmt --check` in balanced batches; only oversized branch files (`> split_bytes`) are
+/// checked individually via stdin (`--emit stdout`) so `rustfmt` does not re-format their
+/// children. Returns `None` on any parse/macro edge case so the caller falls back to passing
+/// `root_file` whole.
+fn split_large_root(root_file: &Path, split_bytes: u64, dir_cache: &mut HashMap<PathBuf, u64>) -> Option<(Vec<PathBuf>, Vec<PathBuf>)> {
+    let mut subtrees = Vec::new();
+    let mut branches = Vec::new();
+    let mut seen = BTreeSet::new();
+    let owns_root = matches!(root_file.file_name().and_then(|n| n.to_str()), Some("lib.rs" | "main.rs" | "mod.rs"));
+    let mut stack = vec![(root_file.to_path_buf(), owns_root)];
+    while let Some((file, owns)) = stack.pop() {
+        if !seen.insert(file.clone()) {
+            continue;
+        }
+        if file != root_file && tree_bytes_cached(&file, dir_cache) <= split_bytes {
+            subtrees.push(file);
+            continue;
+        }
+        let source = std::fs::read_to_string(&file).ok()?;
+        if !crate::mesh_decisions::may_have_out_of_line_mod(&source) {
+            subtrees.push(file);
+            continue;
+        }
+        let ast = syn::parse_file(&source).ok()?;
+        let here = file.parent().unwrap_or(Path::new("."));
+        let dir = if owns { here.to_path_buf() } else { here.join(file.file_stem().unwrap_or_default()) };
+        let mut children = Vec::new();
+        declared_all_mods(&ast.items, here, &dir, &mut children)?;
+        if children.is_empty() {
+            subtrees.push(file);
+        } else {
+            branches.push(file);
+            stack.extend(children);
+        }
+    }
+    Some((subtrees, branches))
+}
+
+/// True when `bytes` uses consistent CRLF (`\r\n`) line endings with no bare `\r` or bare `\n`.
+fn is_pure_crlf(bytes: &[u8]) -> bool {
+    let mut has_crlf = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\r' => {
+                if bytes.get(i + 1) != Some(&b'\n') {
+                    return false;
+                }
+                has_crlf = true;
+                i += 2;
+            }
+            b'\n' => return false,
+            _ => i += 1,
+        }
+    }
+    has_crlf
+}
+
+/// Finds the nearest `rustfmt.toml` or `.rustfmt.toml` walking upward from `file`.
+fn nearest_config(file: &Path, stop: &Path) -> Option<PathBuf> {
+    let mut dir = file.parent();
+    while let Some(d) = dir {
+        for name in ["rustfmt.toml", ".rustfmt.toml"] {
+            let candidate = d.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        if d == stop {
+            break;
+        }
+        dir = d.parent();
+    }
+    None
+}
+
+/// Checks one branch file via stdin (`rustfmt --emit stdout`) so child `mod` files are not
+/// re-walked. Returns `Ok(None)` when formatted, `Ok(Some(diff))` when unformatted.
+fn check_branch_stdin(program: &std::ffi::OsStr, root: &Path, edition: &str, file: &Path) -> Result<Option<String>, String> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let orig = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let mut c = Command::new(program);
+    c.current_dir(root).args(["--edition", edition, "--emit", "stdout"]);
+    if let Some(cfg) = nearest_config(file, root) {
+        c.arg("--config-path").arg(cfg);
+    }
+    let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("rustfmt: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(&orig).map_err(|e| format!("{}: {e}", file.display()))?;
+    }
+    let out = child.wait_with_output().map_err(|e| format!("rustfmt: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("{}: rustfmt failed: {}", file.display(), String::from_utf8_lossy(&out.stderr)));
+    }
+    let matches = if out.stdout == orig {
+        true
+    } else if is_pure_crlf(&orig) {
+        // `rustfmt --check <file>` preserves consistent CRLF under default `newline_style = Auto`,
+        // while `--emit stdout` writes LF. Compare after normalizing LF to CRLF.
+        let mut crlf = Vec::with_capacity(orig.len());
+        for &b in &out.stdout {
+            if b == b'\n' {
+                crlf.push(b'\r');
+            }
+            crlf.push(b);
+        }
+        crlf == orig
+    } else {
+        false
+    };
+    if matches { Ok(None) } else { Ok(Some(format!("Diff in {} (not formatted; run `cargo xtask fmt`)\n", file.display()))) }
+}
+
 /// Formats the workspace and its path dependencies, or with `check` only reports what is not
 /// formatted. Every run is made, so one failure does not hide the others.
 pub fn run(root: &Path, check: bool) -> Result<(), String> {
@@ -43,64 +235,133 @@ pub fn run(root: &Path, check: bool) -> Result<(), String> {
         }
         serde_json::from_slice(&out.stdout).map(Some).map_err(|e| format!("cargo metadata --manifest-path {}: {e}", manifest.display()))
     })?;
-    let files: Vec<(&str, Vec<PathBuf>)> = roots.iter().map(|(edition, files)| (edition.as_str(), files.iter().cloned().collect())).collect();
-    // Checking only reads, so its runs go side by side, balanced by the size of the trees their
-    // roots reach (rustfmt is single-threaded: one run at a time leaves the other cores idle).
-    // Writing goes one run at a time, since a file two roots reach (one `mod common;` of several
-    // tests) would otherwise be written by two processes at once.
-    let side_by_side = std::thread::available_parallelism().map_or(1, |n| n.get()).min(RUNS_MAX);
-    let mut runs: Vec<(u64, &str, Vec<&PathBuf>)> = Vec::new();
-    for (edition, files) in &files {
-        if check {
-            runs.extend(balanced(files, ARGS_MAX, side_by_side, &tree_bytes).into_iter().map(|(weight, run)| (weight, *edition, run)));
-        } else {
-            runs.extend(batches(files, ARGS_MAX).into_iter().map(|run| (0, *edition, run.iter().collect())));
-        }
-    }
-    // The heaviest runs start first, so the longest does not start last.
-    runs.sort_by_key(|run| std::cmp::Reverse(run.0));
-    let what = if check { "rustfmt --check" } else { "rustfmt" };
-    eprintln!("$ {what} ({} files in {} runs)", files.iter().map(|(_, f)| f.len()).sum::<usize>(), runs.len());
     // As `cargo fmt` finds it: `RUSTFMT`, else the toolchain's `rustfmt`.
     let program = std::env::var_os("RUSTFMT").filter(|p| !p.is_empty()).unwrap_or_else(|| "rustfmt".into());
-    let command = |(_, edition, run): &(u64, &str, Vec<&PathBuf>)| {
-        let mut c = Command::new(&program);
-        c.current_dir(root).args(["--edition", edition]);
-        if check {
-            c.arg("--check");
-        }
-        c.args(run);
-        c
-    };
-    let mut failed = 0;
     if check {
-        // Each run's report is kept until every run has ended, then printed in run order, so the
-        // reports do not interleave.
+        // Checking only reads, so split giant crate roots into leaf files (batched across cores)
+        // plus branch files (checked individually on stdin) so no single crate dominates wall time.
+        let side_by_side = crate::parallel::threads().min(RUNS_MAX);
+        let mut dir_cache: HashMap<PathBuf, u64> = HashMap::new();
+        let all_roots: Vec<(&str, &PathBuf, u64)> = roots
+            .iter()
+            .flat_map(|(edition, ed_roots)| ed_roots.iter().map(move |r| (edition.as_str(), r)))
+            .map(|(ed, r)| (ed, r, tree_bytes_cached(r, &mut dir_cache)))
+            .collect();
+        // Split oversized crate roots in parallel so `syn::parse_file` on branch files does not
+        // serialize startup.
+        let split_results = crate::parallel::map(&all_roots, |(_, r, bytes)| {
+            if *bytes > SPLIT_BYTES {
+                let mut local_cache = HashMap::new();
+                split_large_root(r, SPLIT_BYTES, &mut local_cache)
+            } else {
+                None
+            }
+        })?;
+        let mut batch_by_ed: BTreeMap<&str, Vec<PathBuf>> = BTreeMap::new();
+        let mut branch_checks: Vec<(&str, PathBuf)> = Vec::new();
+        let mut seen_paths = BTreeSet::new();
+        for ((edition, r, _), split) in all_roots.into_iter().zip(split_results) {
+            let batch_files = batch_by_ed.entry(edition).or_default();
+            if let Some((leaves, branches)) = split {
+                for leaf in leaves {
+                    if seen_paths.insert(leaf.clone()) {
+                        batch_files.push(leaf);
+                    }
+                }
+                for br in branches {
+                    if seen_paths.insert(br.clone()) {
+                        branch_checks.push((edition, br));
+                    }
+                }
+            } else if seen_paths.insert(r.clone()) {
+                batch_files.push(r.clone());
+            }
+        }
+        // Compute accurate per-file weights once (in parallel): a `main.rs` / leaf file without
+        // out-of-line `mod` lines weighs only its own bytes, not the sibling `lib.rs`'s directory.
+        let batch_files_by_ed: Vec<(&str, Vec<PathBuf>)> = batch_by_ed.into_iter().collect();
+        let flat_files: Vec<&PathBuf> = batch_files_by_ed.iter().flat_map(|(_, f)| f.iter()).collect();
+        let computed_weights = crate::parallel::map(&flat_files, |f| effective_tree_bytes(f))?;
+        let weight_map: HashMap<&Path, u64> = flat_files.into_iter().zip(computed_weights).map(|(p, w)| (p.as_path(), w)).collect();
+        let weight_of = |p: &Path| weight_map.get(p).copied().unwrap_or(0);
+        let mut runs: Vec<(u64, &str, Vec<&PathBuf>)> = Vec::new();
+        for (edition, files) in &batch_files_by_ed {
+            runs.extend(balanced(files, ARGS_MAX, side_by_side, &weight_of).into_iter().map(|(weight, run)| (weight, *edition, run)));
+        }
+        // The heaviest runs start first, so the longest does not start last.
+        runs.sort_by_key(|run| std::cmp::Reverse(run.0));
+        let total_files: usize = batch_files_by_ed.iter().map(|(_, f)| f.len()).sum::<usize>() + branch_checks.len();
+        eprintln!("$ rustfmt --check ({total_files} files in {} batch runs + {} branch files)", runs.len(), branch_checks.len());
+        enum CheckJob<'a> {
+            Batch { edition: &'a str, files: Vec<&'a PathBuf> },
+            Branch { edition: &'a str, file: &'a PathBuf },
+        }
+        let mut jobs: Vec<(u64, CheckJob<'_>)> = Vec::with_capacity(runs.len() + branch_checks.len());
+        for (weight, edition, files) in runs {
+            jobs.push((weight, CheckJob::Batch { edition, files }));
+        }
+        for (edition, file) in &branch_checks {
+            let size = std::fs::metadata(file).map_or(0, |m| m.len());
+            jobs.push((size, CheckJob::Branch { edition, file }));
+        }
+        // Heaviest batch/branch jobs start first in one unified queue (no barrier between batches
+        // and branch checks).
+        jobs.sort_by_key(|(w, _)| std::cmp::Reverse(*w));
+        enum JobOutcome {
+            Batch(std::io::Result<std::process::Output>),
+            Branch(Result<Option<String>, String>),
+        }
+        let mut failed = 0usize;
         let mut spawn_error = None;
-        for output in crate::parallel::map(&runs, |run| command(run).output())? {
-            match output {
-                Ok(out) => {
+        for outcome in crate::parallel::map(&jobs, |(_, job)| match job {
+            CheckJob::Batch { edition, files } => {
+                let mut c = Command::new(&program);
+                c.current_dir(root).args(["--edition", edition, "--check"]).args(files);
+                JobOutcome::Batch(c.output())
+            }
+            CheckJob::Branch { edition, file } => JobOutcome::Branch(check_branch_stdin(&program, root, edition, file)),
+        })? {
+            match outcome {
+                JobOutcome::Batch(Ok(out)) => {
                     print!("{}", String::from_utf8_lossy(&out.stdout));
                     eprint!("{}", String::from_utf8_lossy(&out.stderr));
                     failed += usize::from(!out.status.success());
                 }
-                Err(e) => spawn_error = spawn_error.or(Some(format!("{what}: failed to spawn: {e}"))),
+                JobOutcome::Batch(Err(e)) => spawn_error = spawn_error.or(Some(format!("rustfmt --check: failed to spawn: {e}"))),
+                JobOutcome::Branch(Ok(Some(msg))) => {
+                    print!("{msg}");
+                    failed += 1;
+                }
+                JobOutcome::Branch(Ok(None)) => {}
+                JobOutcome::Branch(Err(e)) => spawn_error = spawn_error.or(Some(e)),
             }
         }
         if let Some(e) = spawn_error {
             return Err(e);
         }
-    } else {
-        for run in &runs {
-            let status = command(run).status().map_err(|e| format!("{what}: failed to spawn: {e}"))?;
-            failed += usize::from(!status.success());
-        }
+        return if failed == 0 {
+            Ok(())
+        } else {
+            Err(format!("rustfmt --check: {failed} run(s) found files that are not formatted (`cargo xtask fmt` formats them)"))
+        };
     }
-    match (failed, check) {
-        (0, _) => Ok(()),
-        (_, true) => Err(format!("{what}: {failed} of {} runs found files that are not formatted (`cargo xtask fmt` formats them)", runs.len())),
-        (_, false) => Err(format!("{what}: {failed} of {} runs failed", runs.len())),
+
+    let files: Vec<(&str, Vec<PathBuf>)> = roots.iter().map(|(edition, files)| (edition.as_str(), files.iter().cloned().collect())).collect();
+    // Writing goes one run at a time, since a file two roots reach (one `mod common;` of several
+    // tests) would otherwise be written by two processes at once.
+    let mut runs: Vec<(&str, Vec<&PathBuf>)> = Vec::new();
+    for (edition, files) in &files {
+        runs.extend(batches(files, ARGS_MAX).into_iter().map(|run| (*edition, run.iter().collect())));
     }
+    eprintln!("$ rustfmt ({} files in {} runs)", files.iter().map(|(_, f)| f.len()).sum::<usize>(), runs.len());
+    let mut failed = 0;
+    for (edition, run) in &runs {
+        let mut c = Command::new(&program);
+        c.current_dir(root).args(["--edition", edition]).args(run);
+        let status = c.status().map_err(|e| format!("rustfmt: failed to spawn: {e}"))?;
+        failed += usize::from(!status.success());
+    }
+    if failed == 0 { Ok(()) } else { Err(format!("rustfmt: {failed} of {} runs failed", runs.len())) }
 }
 
 /// The root files `cargo fmt --all` formats from `manifest`: every target of every package its
@@ -180,29 +441,55 @@ fn balanced<'a>(files: &'a [PathBuf], max: usize, count: usize, weight: &dyn Fn(
     runs.into_iter().filter(|(_, _, run)| !run.is_empty()).map(|(load, _, run)| (load, run)).collect()
 }
 
+/// Cached recursive `.rs` byte total under `dir`.
+fn dir_bytes_cached(dir: &Path, cache: &mut HashMap<PathBuf, u64>) -> u64 {
+    if let Some(&cached) = cache.get(dir) {
+        return cached;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    let total: u64 = entries
+        .filter_map(Result::ok)
+        .map(|entry| match entry.file_type() {
+            Ok(kind) if kind.is_dir() && entry.file_name() != "target" => dir_bytes_cached(&entry.path(), cache),
+            Ok(kind) if kind.is_file() && entry.path().extension().is_some_and(|e| e == "rs") => entry.metadata().map_or(0, |m| m.len()),
+            _ => 0,
+        })
+        .sum();
+    cache.insert(dir.to_path_buf(), total);
+    total
+}
+
 /// About how much rustfmt reads from a root: the file, and the .rs files under the directory its
 /// `mod` lines reach (beside a lib.rs, main.rs or mod.rs; in `name/` beside `name.rs`).
-fn tree_bytes(file: &Path) -> u64 {
-    fn dir_bytes(dir: &Path) -> u64 {
-        let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
-        entries
-            .filter_map(Result::ok)
-            .map(|entry| match entry.file_type() {
-                Ok(kind) if kind.is_dir() && entry.file_name() != "target" => dir_bytes(&entry.path()),
-                Ok(kind) if kind.is_file() && entry.path().extension().is_some_and(|e| e == "rs") => entry.metadata().map_or(0, |m| m.len()),
-                _ => 0,
-            })
-            .sum()
-    }
+fn tree_bytes_cached(file: &Path, cache: &mut HashMap<PathBuf, u64>) -> u64 {
     let own = std::fs::metadata(file).map_or(0, |m| m.len());
     let below = match file.file_name().and_then(|n| n.to_str()) {
-        Some("lib.rs" | "main.rs" | "mod.rs") => file.parent().map_or(0, dir_bytes),
+        Some("lib.rs" | "main.rs" | "mod.rs") => file.parent().map_or(0, |d| dir_bytes_cached(d, cache)),
         _ => {
             let dir = file.with_extension("");
-            if dir.is_dir() { dir_bytes(&dir) } else { 0 }
+            if dir.is_dir() { dir_bytes_cached(&dir, cache) } else { 0 }
         }
     };
     own + below
+}
+
+/// Accurate weight for `balanced`: a file without out-of-line `mod` declarations (such as a binary
+/// `main.rs` sitting beside a large `lib.rs` module tree) only formats its own bytes.
+fn effective_tree_bytes(file: &Path) -> u64 {
+    let own = std::fs::metadata(file).map_or(0, |m| m.len());
+    let may_recurse = match file.file_name().and_then(|n| n.to_str()) {
+        Some("lib.rs" | "main.rs" | "mod.rs") => true,
+        _ => file.with_extension("").is_dir(),
+    };
+    if !may_recurse {
+        return own;
+    }
+    let has_mods = std::fs::read_to_string(file).ok().is_some_and(|s| crate::mesh_decisions::may_have_out_of_line_mod(&s));
+    if !has_mods {
+        return own;
+    }
+    let mut cache = HashMap::new();
+    tree_bytes_cached(file, &mut cache)
 }
 
 /// What `file` takes of a Windows command line: its UTF-16 units, the quotes it gets when it
@@ -300,6 +587,43 @@ mod tests {
         let long = [PathBuf::from("x".repeat(ARGS_MAX + 1)), PathBuf::from("short.rs")];
         let runs = balanced(&long, ARGS_MAX, 1, &|_| 1);
         assert_eq!(runs.iter().map(|(_, run)| run.len()).collect::<Vec<_>>(), [1, 1], "the long file is alone: {runs:?}");
+    }
+
+    #[test]
+    fn split_large_root_separates_leaves_branches_and_respects_rustfmt_skip() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-xtask-rustfmt-split-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src/sub")).unwrap();
+        std::fs::write(dir.join("src/lib.rs"), "mod a;\nmod sub;\n#[rustfmt::skip]\nmod skipped;\n#[cfg(test)]\nmod t;\n").unwrap();
+        std::fs::write(dir.join("src/a.rs"), "pub fn a() {}\n").unwrap();
+        std::fs::write(dir.join("src/sub/mod.rs"), "mod leaf;\n").unwrap();
+        std::fs::write(dir.join("src/sub/leaf.rs"), "pub fn leaf() {}\n").unwrap();
+        std::fs::write(dir.join("src/skipped.rs"), "pub fn   ugly( ) {}\n").unwrap();
+        std::fs::write(dir.join("src/t.rs"), "#[test] fn ok() {}\n").unwrap();
+        let names = |v: &[PathBuf]| -> Vec<String> {
+            let mut n: Vec<_> = v.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+            n.sort();
+            n
+        };
+        // Full split (`split_bytes = 0`): splits `sub/mod.rs` too.
+        let mut cache = HashMap::new();
+        let (leaves, branches) = split_large_root(&dir.join("src/lib.rs"), 0, &mut cache).unwrap();
+        assert_eq!(names(&branches), ["lib.rs", "mod.rs"]);
+        assert_eq!(names(&leaves), ["a.rs", "leaf.rs", "t.rs"]);
+        // Threshold split: keeps `sub/mod.rs` whole as a subtree leaf rather than spawning stdin checks.
+        let (subtrees, branches) = split_large_root(&dir.join("src/lib.rs"), 10_000, &mut cache).unwrap();
+        assert_eq!(names(&branches), ["lib.rs"]);
+        assert_eq!(names(&subtrees), ["a.rs", "mod.rs", "t.rs"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pure_crlf_detection_handles_crlf_lf_and_mixed() {
+        assert!(is_pure_crlf(b"a\r\nb\r\n"));
+        assert!(!is_pure_crlf(b"a\nb\n"));
+        assert!(!is_pure_crlf(b"a\r\nb\n"));
+        assert!(!is_pure_crlf(b"a\rb\r\n"));
+        assert!(!is_pure_crlf(b"no newlines"));
     }
 
     #[test]
