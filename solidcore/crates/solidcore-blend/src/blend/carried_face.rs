@@ -944,6 +944,17 @@ fn middle(outline: &Loop2) -> Point2 {
     Point2::new(0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]))
 }
 
+/// How far the normal of a face that leans over the carried face points down onto it at least: less
+/// is the square face's own rounding.
+const OVERHANG: f64 = 1e-7;
+
+/// Whether a flat face whose outward unit normal, in the plane square to the edge, is `other`
+/// ([`CarriedFace::other`]) leans over the carried face, so that what stands on the one may meet it.
+#[must_use]
+pub fn leans_over(other: [f64; 2]) -> bool {
+    other[1] < -OVERHANG
+}
+
 /// How much wider than a hole its outline is taken, as a share of its size, where a side on the
 /// hole's own wall would be in the way: what the blend lacks over an open bore ends on that wall, and
 /// a cut along it can fail or leave a sliver. More than a polygon through [`FOOT_SAMPLES`] points of

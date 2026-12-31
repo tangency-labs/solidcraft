@@ -12,7 +12,7 @@
 use std::cell::RefCell;
 
 use cad_geom::Aabb3;
-use solidcore::blend::carried_face::BehindOther;
+use solidcore::blend::carried_face::{leans_over, BehindOther};
 use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 
 use super::{CarriedFace, FillPastRim, Raised, RimBound};
@@ -829,13 +829,11 @@ pub fn round_without_bosses<O: CarryOnOps>(
         .map(|c| ops.raised(c).map(|r| (c, r)))
         .collect::<Result<Vec<_>, _>>()
         .map_err(failed("reading what stands on the flat faces"))?;
-    let leans_over = |c: &CarriedFace| {
-        c.other
-            .is_none_or(|[_, up]| up < -crate::prism::EXTRUDE_TOLERANCE)
-    };
     if !faces.iter().any(|(_, r)| r.ledge)
         || faces.iter().all(|(_, r)| r.feet.is_empty())
-        || faces.iter().any(|&(c, ref r)| r.unopened || leans_over(c))
+        || faces
+            .iter()
+            .any(|&(c, ref r)| r.unopened || c.other.is_none_or(leans_over))
     {
         return Ok(OverHoles::No);
     }
