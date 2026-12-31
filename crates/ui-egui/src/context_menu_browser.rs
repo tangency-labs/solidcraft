@@ -503,11 +503,8 @@ fn select_bodies(app: &mut SolveApp, bodies: &[String]) -> bool {
         shown.entry(body.definition_name()).or_insert(body);
     }
     let items: Vec<Value> = bodies.iter().filter_map(|b| shown.get(b.as_str())).map(|b| json!({"type": "body", "name": b.name})).collect();
-    if let Err(e) = app.run("select.set", json!({ "items": items })) {
-        app.set_status(e, true);
-        return false;
-    }
-    true
+    // `run` shows a refusal itself, in the app's own words.
+    app.run("select.set", json!({ "items": items })).is_ok()
 }
 
 /// Replace Sketch from a file: the design file's sketches to choose from, in a menu at `at`;

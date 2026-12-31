@@ -681,7 +681,8 @@ fn material_and_appearance_stay_closed_when_a_component_has_more_bodies_than_a_s
         large.params = Some(json!({"bodies": vec![bodies[0].as_str(); 10_001]}));
         run_item(&mut h.app, &large, egui::pos2(0.0, 0.0));
         assert!(h.app.dialog.is_none(), "{id} opened with {:?}", body_names(&h.app));
-        assert!(h.app.status.as_ref().is_some_and(|(_, _, error)| *error), "{id} says why it stays closed");
+        let said = h.app.status.as_ref().map(|(text, _, error)| (text.as_str(), *error));
+        assert_eq!(said, Some(("Select: too many items", true)), "{id} says why it stays closed");
         assert_eq!(h.app.session.selection, pin, "{id} leaves the selection as it was");
     }
 }
