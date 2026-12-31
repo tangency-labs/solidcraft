@@ -1668,6 +1668,10 @@ impl Body {
         refused("whether two bodies meet")
     }
 
+    pub fn apart_by(&self, _other: &Body, _reach: f64) -> Result<bool> {
+        refused("whether two bodies meet")
+    }
+
     /// Whether it meets each of `others`.
     ///
     /// # Errors

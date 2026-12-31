@@ -4334,9 +4334,13 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         numbered_piece_order: bool,
         #[serde(default)]
+        piece_axes: Vec<crate::PieceAxis>,
+        #[serde(default)]
         section_face_order: bool,
         #[serde(default)]
         section_whole_sides: bool,
+        #[serde(default)]
+        equal_piece_by_place: bool,
         #[serde(default)]
         pattern_names_in_order: bool,
         #[serde(default)]
@@ -4379,9 +4383,11 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 least_face_piece_order: w.least_face_piece_order,
                 guessed_side_names: w.guessed_side_names,
                 numbered_piece_order: w.numbered_piece_order,
+                piece_axes: w.piece_axes,
                 name_kept_by: None,
                 section_face_order: w.section_face_order,
                 section_whole_sides: w.section_whole_sides,
+                equal_piece_by_place: w.equal_piece_by_place,
                 continuous_pipe_seat: false,
                 plate_face_history: false,
                 network_face_history: false,
@@ -4456,6 +4462,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         numbered_piece_order: bool,
         #[serde(default)]
+        piece_axes: Vec<crate::PieceAxis>,
+        #[serde(default)]
         section_face_order: bool,
         #[serde(default)]
         closed_surface_models: bool,
@@ -4463,6 +4471,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         complex_unit_factors: bool,
         #[serde(default)]
         section_whole_sides: bool,
+        #[serde(default)]
+        equal_piece_by_place: bool,
         #[serde(default)]
         pattern_names_in_order: bool,
         #[serde(default)]
@@ -4515,9 +4525,11 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 least_face_piece_order: w.least_face_piece_order,
                 guessed_side_names: w.guessed_side_names,
                 numbered_piece_order: w.numbered_piece_order,
+                piece_axes: w.piece_axes,
                 name_kept_by: None,
                 section_face_order: w.section_face_order,
                 section_whole_sides: w.section_whole_sides,
+                equal_piece_by_place: w.equal_piece_by_place,
                 continuous_pipe_seat: false,
                 plate_face_history: false,
                 network_face_history: false,
@@ -4599,9 +4611,13 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         numbered_piece_order: bool,
         #[serde(default)]
+        piece_axes: Vec<crate::PieceAxis>,
+        #[serde(default)]
         section_face_order: bool,
         #[serde(default)]
         section_whole_sides: bool,
+        #[serde(default)]
+        equal_piece_by_place: bool,
         #[serde(default)]
         pattern_names_in_order: bool,
         #[serde(default)]
@@ -4644,9 +4660,11 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 least_face_piece_order: w.least_face_piece_order,
                 guessed_side_names: w.guessed_side_names,
                 numbered_piece_order: w.numbered_piece_order,
+                piece_axes: w.piece_axes,
                 name_kept_by: None,
                 section_face_order: w.section_face_order,
                 section_whole_sides: w.section_whole_sides,
+                equal_piece_by_place: w.equal_piece_by_place,
                 continuous_pipe_seat: false,
                 plate_face_history: false,
                 network_face_history: false,

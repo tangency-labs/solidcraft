@@ -2799,6 +2799,12 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(length = ["-X margin", "+X margin", "-Y margin", "+Y margin", "-Z margin", "+Z margin"])]
         margins: Option<[Expr; 6]>,
+        /// Bound the bodies where their parts stand, seen from the feature's component, each
+        /// further placement in `bodies` (`Block (Part:2)`) where it stands. Off in a feature
+        /// saved without it: its box is around the bodies as their own components have them, so a
+        /// box in an old design stays where it was.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        placed: bool,
     },
     /// A tube along a chain of sketch curves, or along a chain of a body's edges (solid, or
     /// hollow with a wall thickness).
@@ -7984,6 +7990,14 @@ pub struct Feature {
     /// can be past it, whose stored body names mean that order.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub numbered_piece_order: bool,
+    /// The directions the pieces this feature numbered (`F8:top#2`) are counted along, for the
+    /// pieces another feature refers to (#38805): their numbers then stay when a change of a
+    /// dimension makes the pieces spread further along another axis. Read from the numbers the
+    /// pieces have, by the next command that pins body names or as the design opens, so storing
+    /// them renames nothing. Pieces without an entry are counted along the axis they spread
+    /// furthest along ([`crate::PieceAxis`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub piece_axes: Vec<crate::PieceAxis>,
     /// Which piece keeps a body's name when this cut splits it (#29302): the id of the feature that
     /// made the body and the least name of the faces the cut made on that piece
     /// (`lineage::order_lumps`), saved as `[[id, name]]`. A join, pattern, or mirror that keeps
@@ -8020,6 +8034,12 @@ pub struct Feature {
     /// keeps a face per segment, so the faces its later features picked keep their names.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub section_whole_sides: bool,
+    /// Where a Frame Member's fitted end leaves two pieces equally far from it, the one lying higher is
+    /// kept (then the one farther along +Y, then +X, #44401), where older builds let rounding tell them
+    /// apart, which changed with the way the line was drawn. Set on a Frame Member when it is made; one
+    /// without it (saved before then) keeps the piece it was built with.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub equal_piece_by_place: bool,
     /// A Trim/Extend made with several rails can follow one continuous cylinder across a
     /// pipe splice. Earlier trims used a tangent plane, whose face later features can name.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -8241,6 +8261,13 @@ impl Feature {
             [one] => one.strip_prefix(PART_SCOPE)?.parse().ok(),
             _ => None,
         }
+    }
+
+    /// The names of every body this feature makes: its own, the pieces a join leaves apart and the
+    /// material a cut keeps.
+    pub(crate) fn made_names(&self) -> impl Iterator<Item = &str> {
+        let kept = if self.keep_removed { self.kept_names.as_slice() } else { &[] };
+        self.body_names.iter().chain(&self.split_names).chain(kept).map(|n| n.trim())
     }
 
     /// Every body name stored in the feature: of the bodies it makes, of the material a cut kept
@@ -9325,6 +9352,10 @@ pub struct Document {
     /// it saves.
     #[serde(default, skip_serializing_if = "Visibility::is_empty")]
     pub visibility: Visibility,
+    /// Per-placement Browser order. A top-level key survives a save in an older
+    /// build even if it removes the last visibility setting it understands.
+    #[serde(default, skip_serializing_if = "crate::placement_order::Orders::is_empty")]
+    pub placement_orders: crate::placement_order::Orders,
     /// Kept at the top level so older builds preserve these paths even when an edit removes
     /// the last setting they know about and they omit the whole visibility record.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -9382,6 +9413,9 @@ impl PartialEq for Document {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Visibility {
+    /// Live Browser order. The design carries it at the top level on disk.
+    #[serde(skip)]
+    pub placement_orders: crate::placement_order::Orders,
     /// Bodies by name.
     pub hidden_bodies: Vec<String>,
     /// Exact occurrence placements hidden with all descendants.
@@ -9480,7 +9514,8 @@ impl Visibility {
 impl Visibility {
     /// Nothing hidden or shown one by one (the default view).
     pub fn is_empty(&self) -> bool {
-        self.hidden_bodies.is_empty()
+        self.placement_orders.is_empty()
+            && self.hidden_bodies.is_empty()
             && self.hidden_occurrences.is_empty()
             && self.hidden_origin.is_empty()
             && self.hidden_sketches.is_empty()
@@ -9814,12 +9849,14 @@ impl Document {
     /// Move the saved view into the session, where the sketch eyes and paths travel together.
     pub fn take_visibility(&mut self) -> Visibility {
         let mut view = std::mem::take(&mut self.visibility);
+        view.placement_orders = std::mem::take(&mut self.placement_orders);
         view.hidden_sketch_copies.append(&mut self.hidden_sketch_copies);
         view
     }
 
     /// Store the view in the design for saving. See [`Self::hidden_sketch_copies`].
     pub fn set_visibility(&mut self, mut view: Visibility) {
+        self.placement_orders = std::mem::take(&mut view.placement_orders);
         self.hidden_sketch_copies = std::mem::take(&mut view.hidden_sketch_copies);
         self.visibility = view;
     }
@@ -10022,6 +10059,7 @@ impl Document {
             design_notes: Default::default(),
             visibility: Visibility::default(),
             hidden_sketch_copies: Default::default(),
+            placement_orders: Default::default(),
             weld_sequence: Vec::new(),
             drawings: Vec::new(),
             plugin_data: Default::default(),
@@ -10573,6 +10611,7 @@ impl Document {
             design_notes,
             visibility,
             hidden_sketch_copies,
+            placement_orders,
             weld_sequence,
             drawings,
             plugin_data,
@@ -10591,6 +10630,7 @@ impl Document {
                 || (*browser_groups == other.browser_groups && *browser_order == other.browser_order && *next_id == other.next_id))
             && *visibility == other.visibility
             && *hidden_sketch_copies == other.hidden_sketch_copies
+            && *placement_orders == other.placement_orders
             && *view_frame == other.view_frame
             && *home_view == other.home_view
             && *named_views == other.named_views
@@ -11540,6 +11580,20 @@ impl Document {
         }
     }
 
+    /// The name the feature `id` had when it was deleted (#28953). `None` while it is in the
+    /// design, and for an id that no feature of the design had.
+    pub fn deleted_feature_name(&self, id: u64) -> Option<&str> {
+        self.deleted_feature_names.get(&id).filter(|_| self.feature(id).is_none()).map(String::as_str)
+    }
+
+    /// The refusal of a reference to the feature `id`, a `what` that another `pick` replaces, once
+    /// it was deleted ([`DocError::Deleted`]). `None` unless `id` was deleted
+    /// ([`Self::deleted_feature_name`]): the caller's own refusal stands then.
+    pub fn deleted_reference(&self, id: u64, what: &'static str, pick: &'static str) -> Option<DocError> {
+        let name = self.deleted_feature_name(id)?.to_string();
+        Some(DocError::Deleted { what, name, pick })
+    }
+
     /// The one feature `keep` accepts that the text `r` names, for a feature of `component`. Every
     /// lookup of a typed name or a pick uses this one rule, in this order:
     /// - the exact name in `component`, since a name belongs to the component that holds the
@@ -11780,9 +11834,11 @@ impl Document {
             least_face_piece_order: false,
             guessed_side_names: false,
             numbered_piece_order: false,
+            piece_axes: Vec::new(),
             name_kept_by: None,
             section_face_order: false,
             section_whole_sides: false,
+            equal_piece_by_place: false,
             sheet_walls: Vec::new(),
             continuous_pipe_seat: false,
             plate_face_history: false,
@@ -12457,12 +12513,13 @@ impl Document {
                             None => Ok(resolved),
                         }
                     }
-                    // A name that could not be resolved when an older design opened keeps id 0,
-                    // which no feature has (#1134): the reference dangles, as it always did.
-                    _ => {
+                    // A deleted plane is named as it was. A name that could not be resolved when an
+                    // older design opened keeps id 0, which no feature has (#1134): the reference
+                    // dangles, as it always did.
+                    _ => Err(self.deleted_reference(feature.0, "construction plane", "plane").unwrap_or_else(|| {
                         let shown = self.feature(feature.0).map(|f| f.name.clone()).unwrap_or_else(|| feature.to_string());
-                        Err(DocError::Unknown(format!("construction plane `{shown}`")))
-                    }
+                        DocError::Unknown(format!("construction plane `{shown}`"))
+                    })),
                 }
             }
             PlaneRef::Midplane { .. }

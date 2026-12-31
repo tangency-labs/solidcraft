@@ -1481,6 +1481,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         saved_sections,
         visibility,
         hidden_sketch_copies,
+        placement_orders,
         point_clouds,
         // Display only: a plane's drawn size shapes nothing.
         plane_extents: _,
@@ -1554,6 +1555,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         && *saved_sections == b.saved_sections
         && *visibility == b.visibility
         && *hidden_sketch_copies == b.hidden_sketch_copies
+        && *placement_orders == b.placement_orders
         && *point_clouds == b.point_clouds
 }
 
@@ -1607,9 +1609,11 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         least_face_piece_order,
         guessed_side_names,
         numbered_piece_order,
+        piece_axes,
         name_kept_by,
         section_face_order,
         section_whole_sides,
+        equal_piece_by_place,
         continuous_pipe_seat,
         plate_face_history,
         network_face_history,
@@ -1658,9 +1662,11 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *least_face_piece_order == b.least_face_piece_order
         && *guessed_side_names == b.guessed_side_names
         && *numbered_piece_order == b.numbered_piece_order
+        && *piece_axes == b.piece_axes
         && *name_kept_by == b.name_kept_by
         && *section_face_order == b.section_face_order
         && *section_whole_sides == b.section_whole_sides
+        && *equal_piece_by_place == b.equal_piece_by_place
         && *continuous_pipe_seat == b.continuous_pipe_seat
         && *plate_face_history == b.plate_face_history
         && *network_face_history == b.network_face_history
