@@ -13,7 +13,7 @@ use solidcraft_sketch::{
 /// The style parameters of `sketch.text` and `sketch.edit_text`.
 macro_rules! text_style_doc {
     () => {
-        "bold?, italic?: bool (an installed family's bold or italic face; italic without one is slanted), align?: left|center|right (the lines against `at`, or along the path), vertical_align?: baseline|top|middle|bottom (the block of lines against `at` or the path: the first line's baseline (default), its capitals' tops, halfway between those and the last line's baseline, or the bottom of the last line's descenders), letter_spacing?: extra mm between letters, or an expression, line_spacing?: times the font's line distance (default 1), or an expression, path?: a curve id of the sketch the baseline follows (\"\": none; `at` and `angle` then do not place the text; the curve becomes construction, a guide the letters stand on), reverse?: bool (the other way along the path)"
+        "bold?, italic?: bool (an installed family's bold or italic face; without one, bold is drawn heavier and italic slanted), align?: left|center|right (the lines against `at`, or along the path), vertical_align?: baseline|top|middle|bottom (the block of lines against `at` or the path: the first line's baseline (default), its capitals' tops, halfway between those and the last line's baseline, or the bottom of the last line's descenders), letter_spacing?: extra mm between letters, or an expression, line_spacing?: times the font's line distance (default 1), or an expression, path?: a curve id of the sketch the baseline follows (\"\": none; `at` and `angle` then do not place the text; the curve becomes construction, a guide the letters stand on), reverse?: bool (the other way along the path)"
     };
 }
 
@@ -26,8 +26,8 @@ macro_rules! text_sketch_doc {
 }
 
 use super::sketch::{
-    SlotPlaced, add_c, circumcircle, corner_arg, edit, edit_untied, ids_of, length_expr, mark_construction, place_point, placed_arg, req_parg_in,
-    slot_parts, slot_width, slot_width_dimension,
+    SlotPlaced, add_c, circumcircle, corner_arg, draw, edit, edit_untied, ids_of, length_expr, mark_construction, place_point, placed_arg,
+    req_parg_in, slot_parts, slot_width, slot_width_dimension,
 };
 use super::sketch_store;
 use super::{CommandSpec, in_sketch};
@@ -164,7 +164,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .contract(&SPLINE_FIT_CONTRACT)
         .output(output_schema_for::<DrawResult>)
-        .params(concat!("points: [[x,y] or point refs…] (2…500): the spline passes through them; each fit point has an editable tangent handle whose direction and length control curvature, periodic?: boolean (default false); periodic cubic fit closes smoothly through at least 3 distinct samples", sketch_target_doc!(), created_doc!())),
+        .params(concat!("points: [[x,y] or point refs…] (2…500): the spline passes through them; each fit point has an editable tangent handle whose direction and length control curvature, periodic?: boolean (default false); periodic cubic fit closes smoothly through at least 3 distinct samples, connect?: boolean (default false): connect new points to existing points at the same coordinates", sketch_target_doc!(), created_doc!())),
     CommandSpec::new("sketch.spline.fit_tolerance", "Fit Spline Within Tolerance", crate::checked!("sketch.spline.fit_tolerance", spline_fit_tolerance))
         .in_sketch_part()
         .at("SKETCH", "CREATE")
@@ -1193,7 +1193,15 @@ fn point_list(sk: &mut Sketch, doc: &solidcraft_doc::Document, p: &Value, cmd: &
     Ok(out)
 }
 
-fn spline(s: &mut Session, p: &Value, cmd: &str, control: bool, degree: u8, nurbs: Option<solidcraft_sketch::Nurbs>) -> Result<Value> {
+fn spline(
+    s: &mut Session,
+    p: &Value,
+    cmd: &str,
+    control: bool,
+    degree: u8,
+    nurbs: Option<solidcraft_sketch::Nurbs>,
+    connect_points: bool,
+) -> Result<Value> {
     let on_sheet = s.sheet_sketching();
     let periodic = match p.get("periodic") {
         None => false,
@@ -1204,7 +1212,7 @@ fn spline(s: &mut Session, p: &Value, cmd: &str, control: bool, degree: u8, nurb
         return Err(bad(cmd, "periodic mode requires a cubic fit spline"));
     }
     let p = &super::sketch_project::snap_points(s, p, cmd)?;
-    let (out, info) = edit_untied(s, p, cmd, |sk, doc| {
+    let build = |sk: &mut Sketch, doc: &mut solidcraft_doc::Document| -> Result<(Vec<String>, Vec<String>)> {
         let mut pts = point_list(sk, doc, p, cmd, on_sheet)?;
         if periodic
             && !control
@@ -1228,12 +1236,14 @@ fn spline(s: &mut Session, p: &Value, cmd: &str, control: bool, degree: u8, nurb
             sk.add_spline_control_polygon(c)?;
         }
         Ok((ids_of(sk, &[c]), Vec::new()))
-    })?;
+    };
+    let do_connect = connect_points && p.get("connect").and_then(Value::as_bool).unwrap_or(false);
+    let (out, info) = if do_connect { draw(s, p, cmd, build)? } else { edit_untied(s, p, cmd, build)? };
     drawn(out, info)
 }
 
 fn spline_fit(s: &mut Session, p: &Value) -> Result<Value> {
-    spline(s, p, "sketch.spline.fit_point", false, 3, None)
+    spline(s, p, "sketch.spline.fit_point", false, 3, None, true)
 }
 
 /// `sketch.spline.fit_tolerance`: one spline through as few of a contour's points as keep every
@@ -1300,10 +1310,10 @@ fn spline_cv3(s: &mut Session, p: &Value) -> Result<Value> {
             .filter(|d| (1..=cad_values::MAX_BEZIER_DEGREE as u8).contains(d))
             .ok_or_else(|| bad(cmd, "`degree` must be a whole number from 1 to 9"))?,
     };
-    spline(s, p, cmd, true, degree, None)
+    spline(s, p, cmd, true, degree, None, false)
 }
 fn spline_cv5(s: &mut Session, p: &Value) -> Result<Value> {
-    spline(s, p, "sketch.spline.control_point_5", true, 5, None)
+    spline(s, p, "sketch.spline.control_point_5", true, 5, None, false)
 }
 
 /// A list of numbers under `key`, each finite (a JSON number is) and within what a design file
@@ -1404,7 +1414,7 @@ fn spline_knots(s: &mut Session, p: &Value) -> Result<Value> {
             "a weighted spline has an exact profile only at degree 2 (a rational quadratic); give equal weights or none at this degree",
         ));
     }
-    spline(s, p, cmd, true, degree, Some(solidcraft_sketch::Nurbs { knots, weights }))
+    spline(s, p, cmd, true, degree, Some(solidcraft_sketch::Nurbs { knots, weights }), false)
 }
 
 fn spline_insert_point(s: &mut Session, p: &Value) -> Result<Value> {

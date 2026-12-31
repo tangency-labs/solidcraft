@@ -13,7 +13,7 @@ use std::cell::RefCell;
 
 use cad_geom::Aabb3;
 use solidcore::blend::carried_face::BehindOther;
-use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
+use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 
 use super::{CarriedFace, FillPastRim, Raised, RimBound};
 
@@ -238,6 +238,90 @@ fn polygon(outline: &[[f64; 2]]) -> Loop2 {
 
 fn v(a: [f64; 3]) -> Vec3 {
     Vec3::new(a[0], a[1], a[2])
+}
+
+/// Conservative 2D bounding box of `region.outer` in the carried face's `(along, across)` frame.
+fn region_bounds_2d(region: &Region2) -> Option<([f64; 2], [f64; 2])> {
+    let (mut min, mut max) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+    let mut include = |p: Vec2| {
+        min[0] = min[0].min(p.x);
+        min[1] = min[1].min(p.y);
+        max[0] = max[0].max(p.x);
+        max[1] = max[1].max(p.y);
+    };
+    let mut any = false;
+    for seg in &region.outer.segs {
+        any = true;
+        match *seg {
+            Seg2::Line { a, b } => {
+                include(a);
+                include(b);
+            }
+            Seg2::Arc { center, radius, .. } => {
+                let (lo, hi) =
+                    solidcore::blend::carried_face::arc_bounds_2d([center.x, center.y], radius);
+                include(Vec2::new(lo[0], lo[1]));
+                include(Vec2::new(hi[0], hi[1]));
+            }
+            Seg2::Cubic { p0, p1, p2, p3 } => {
+                include(p0);
+                include(p1);
+                include(p2);
+                include(p3);
+            }
+            Seg2::Conic { a, apex, b, w } => {
+                if !(w.is_finite() && w > 0.0) {
+                    return None;
+                }
+                include(a);
+                include(apex);
+                include(b);
+            }
+            Seg2::Bezier { n, p } => {
+                let count = usize::from(n) + 1;
+                for &pt in p.get(..count)? {
+                    include(pt);
+                }
+            }
+        }
+    }
+    any.then_some((min, max))
+}
+
+/// Whether `region` in `c`'s `(along, across)` frame overlaps `fill_bounds`.
+fn region_overlaps_fill(c: &CarriedFace, fill_bounds: &Aabb3, region: &Region2) -> bool {
+    let Some((reg_min, reg_max)) = region_bounds_2d(region) else {
+        return true;
+    };
+    solidcore::blend::carried_face::bounds_overlap_2d_frame(
+        solidcore::Point3::new(c.origin[0], c.origin[1], c.origin[2]),
+        solidcore::Vec3::new(c.along[0], c.along[1], c.along[2]),
+        solidcore::Vec3::new(c.across[0], c.across[1], c.across[2]),
+        [fill_bounds.min.x, fill_bounds.min.y, fill_bounds.min.z],
+        [fill_bounds.max.x, fill_bounds.max.y, fill_bounds.max.z],
+        reg_min,
+        reg_max,
+    )
+}
+
+/// A body with a blend's material joined to it, that material where it was taken on its own, and
+/// whether the body's history runs through the steps.
+type Joined<B, E> = Result<(B, Option<B>, bool), StepFailure<E>>;
+
+/// The union or the intersection of `a` and `b`, asked the other way round where the kernel refuses
+/// it this way: neither depends on which body is named first, but the order the kernel meets their
+/// edges in does, and beside a corner a hair from another it can lose its way in one order alone.
+///
+/// # Errors
+/// The application's, for `a` and `b` as they are given.
+fn either_way<O: CarryOnOps>(
+    ops: &O,
+    a: &O::Body,
+    b: &O::Body,
+    op: CarryOnBool,
+) -> Result<Option<O::Body>, O::Error> {
+    ops.boolean(a, b, op)
+        .or_else(|refused| ops.boolean(b, a, op).map_err(|_| refused))
 }
 
 /// `rounded` (the blend of `body` with `slab` joined to it) less what lies outside `body`, `slab`
@@ -518,8 +602,10 @@ pub fn blend_over_holes<O: CarryOnOps>(
     size: f64,
     blend: impl Fn(&O::Body) -> Result<O::Body, O::Error>,
 ) -> Result<OverHoles<O::Body>, StepFailure<O::Error>> {
+    // each face once: its holes are closed together
     let faces = found
         .iter()
+        .filter(|c| !c.on_planes && !c.squared)
         .map(|c| ops.raised(c).map(|r| (c, r)))
         .collect::<Result<Vec<_>, _>>()
         .map_err(failed("reading the holes in the flat faces"))?;
@@ -797,8 +883,10 @@ fn opened<O: CarryOnOps>(
 /// gives way.
 /// Where none builds, something else is in the blend's way, a hole or a tall pin for one, and
 /// the face gives way, unless the blend has the same section there (`past_turn`) and is thinner past
-/// the end than a hair, so that the cut leaves no ledge ([`CarriedFace::ledge_at_turn`]). `Ok(None)`
-/// where no face builds and none failed at a later step.
+/// the end than a hair, so that the cut leaves no ledge ([`CarriedFace::ledge_at_turn`]). A contact
+/// past a straight smooth boundary onto a nonplanar face is not carried on as a plane: that would
+/// erase the support change, so that face also gives way to the next. `Ok(None)` where no face builds
+/// and none failed at a later step.
 ///
 /// # Errors
 /// The first face's failed step, where every face failed and one did so at a later step.
@@ -832,8 +920,7 @@ pub fn carry_on<O: CarryOnOps>(
             .map_err(failed(what))?;
         let slab = slab.into_iter().next().ok_or_else(nothing(what))?;
         let what = "joining the slab to the body";
-        let carried = ops
-            .boolean(body, &slab, CarryOnBool::Union)
+        let carried = either_way(ops, body, &slab, CarryOnBool::Union)
             .map_err(failed(what))?
             .ok_or_else(nothing(what))?;
         let rounded = blend(&carried).map_err(|_| None)?;
@@ -848,6 +935,14 @@ pub fn carry_on<O: CarryOnOps>(
         let (sheet, raised) = ops
             .face_sheet(c)
             .map_err(failed("taking the flat face's sheet"))?;
+        // A smooth boundary changes the support the blend must touch. Extending the plane
+        // across it and clipping back builds a different blend (a full-radius toe and a
+        // strip on a low rounded wall), even when the result is a closed solid. Leave that
+        // support in place for the other face's construction, or keep the caller's refusal.
+        // Where that boundary runs along the edge, the blend rolls on past it below.
+        if raised.crosses_smooth_boundary && c.turn.is_none() {
+            return Err(None);
+        }
         // The fill touches the edge, so it stands no further off the face's plane or the edge's
         // line than its own box is across.
         let bounds = ops
@@ -889,70 +984,77 @@ pub fn carry_on<O: CarryOnOps>(
                 .map_err(failed(what))?
                 .ok_or_else(nothing(what))
         })?;
+        // What the fill adds within `keep`, joined to the body, and that material.
+        let within = |kept: Result<Option<O::Body>, O::Error>| -> Joined<O::Body, O::Error> {
+            let what = "keeping the added material within the face's outline";
+            let kept = kept.map_err(failed(what))?.ok_or_else(nothing(what))?;
+            let kept = without_plugs(ops, kept, &plane, &raised.feet, [room.below, room.room])?;
+            let what = "joining the added material to the body";
+            let joined = ops
+                .boolean(body, &kept, CarryOnBool::Union)
+                .map_err(failed(what))?
+                .ok_or_else(nothing(what))?;
+            Ok((joined, Some(kept), true))
+        };
         // Past the edge's line the fill stands over the other face, not over the flat face's
         // outline, and is kept whole: between the slab's two ends, as far as the slab reaches.
-        let what = "building the box past the edge's line";
-        let beyond = c.past_edge(room.room).map_err(|e| StepFailure {
-            what,
-            cause: StepCause::Kernel(e),
-        })?;
-        let beyond = ops
-            .extrude(
-                &plane,
-                &[Region2 {
-                    outer: polygon(&beyond),
-                    holes: vec![],
-                }],
-                room.below,
-                room.room,
-            )
-            .map_err(failed(what))?;
-        let beyond = beyond.into_iter().next().ok_or_else(nothing(what))?;
-        let what = "joining the face's prism and the box past the edge's line";
-        let keep = ops
-            .boolean(&prism, &beyond, CarryOnBool::Union)
-            .map_err(failed(what))?
-            .ok_or_else(nothing(what))?;
-        let joined_direct = ops
-            .boolean(&fill, &keep, CarryOnBool::Intersect)
-            .map_err(failed(
-                "keeping the added material within the face's outline",
-            ))
-            .and_then(|k| {
-                k.ok_or_else(nothing(
-                    "keeping the added material within the face's outline",
-                ))
-            })
-            .and_then(|kept| {
-                let kept = without_plugs(ops, kept, &plane, &raised.feet, [room.below, room.room])?;
-                let what = "joining the added material to the body";
-                let joined = ops
-                    .boolean(body, &kept, CarryOnBool::Union)
-                    .map_err(failed(what))?
-                    .ok_or_else(nothing(what))?;
-                Ok((joined, kept))
-            });
-        let (joined, added, history) = match joined_direct {
-            Ok((joined, kept)) => (joined, Some(kept), true),
-            Err(first) => {
+        let with_past_edge = || -> Joined<O::Body, O::Error> {
+            let what = "building the box past the edge's line";
+            let beyond = c.past_edge(room.room).map_err(|e| StepFailure {
+                what,
+                cause: StepCause::Kernel(e),
+            })?;
+            let beyond = ops
+                .extrude(
+                    &plane,
+                    &[Region2 {
+                        outer: polygon(&beyond),
+                        holes: vec![],
+                    }],
+                    room.below,
+                    room.room,
+                )
+                .map_err(failed(what))?;
+            let beyond = beyond.into_iter().next().ok_or_else(nothing(what))?;
+            let what = "joining the face's prism and the box past the edge's line";
+            let keep = ops
+                .boolean(&prism, &beyond, CarryOnBool::Union)
+                .map_err(failed(what))?
+                .ok_or_else(nothing(what))?;
+            within(ops.boolean(&fill, &keep, CarryOnBool::Intersect)).or_else(|first| {
                 let joined =
                     blended_within(ops, body, &slab, &rounded, &keep, room.block).ok_or(first)?;
                 let added = ops.boolean(&joined, body, CarryOnBool::Cut).ok().flatten();
-                (joined, added, false)
-            }
+                Ok((joined, added, false))
+            })
         };
+        // Beside a face square to the flat one, or one that hangs over it, nothing of the fill lies
+        // past that line, and the prism alone keeps the same. The box brings in sides that run on
+        // from the edge's line, and where an end of the edge is a corner merged with one a hair from
+        // it, they pass that by a hair, which the kernel can read either way (solidcraft#41797).
+        let (joined, added, history) = with_past_edge().or_else(|first| {
+            if c.fills_past {
+                return Err(first);
+            }
+            within(either_way(ops, &fill, &prism, CarryOnBool::Intersect)).map_err(|_| first)
+        })?;
         if !ops
             .keeps_features(&joined)
             .map_err(failed("checking the holes in the bosses beside the edge"))?
         {
             return Err(None);
         }
-        if let Some(added) = added.filter(|added| fills_behind_other(ops, c, added, room.room)) {
-            filled.borrow_mut().get_or_insert(FilledBehind {
-                face: *c,
-                added,
-                room: room.room,
-            });
+        if added
+            .as_ref()
+            .is_some_and(|added| fills_behind_other(ops, c, added, room.room))
+        {
+            if let Some(added) = added {
+                filled.borrow_mut().get_or_insert(FilledBehind {
+                    face: *c,
+                    added,
+                    room: room.room,
+                });
+            }
             return Err(None);
         }
         if let Some(before) = filled.borrow().as_ref() {
@@ -969,12 +1071,50 @@ pub fn carry_on<O: CarryOnOps>(
         let joined = ops
             .closed(joined)
             .map_err(failed("checking that the result is closed"))?;
-        if rolled_onto_other
-            && !ops
+        let check_straight_clip = if rolled_onto_other {
+            if !ops
                 .carried_face_survives(c, &joined, history)
                 .map_err(failed("checking the carried face"))?
+            {
+                return Err(None);
+            }
+            raised.ledge
+        } else {
+            false
+        };
+        let has_overlapping_feature = raised
+            .lids
+            .iter()
+            .chain(&raised.feet)
+            .chain(&raised.bores)
+            .any(|r| region_overlaps_fill(c, &bounds, r));
+        // When the blend rolled off the other face onto its sharp edge yet still ran past this
+        // face's ledge (`raised.ledge`), or when this face ends wholly past the round's level
+        // along straight, sharp, falling edge(s) (`raised.straight_ledge_edge`, e.g. a slot rim
+        // or flat rib top) with no holes/pins/bores overlapping the fill, reject any result where
+        // clipping `fill` to `keep` actually chopped material off `fill` (leaving a vertical ridge
+        // over the slot or past the rib's top). A low rib on a split floor whose rolled round ends
+        // before the slot clips nothing and still builds (#41569).
+        if check_straight_clip
+            || (c.other_turns.is_none() && raised.straight_ledge_edge && !has_overlapping_feature)
         {
-            return Err(None);
+            let what = "measuring the kept material";
+            let fill_vol = ops.volume(&fill).map_err(failed(what))?;
+            let clipped = if let Some(kept_body) = added.as_ref() {
+                let kept_vol = ops.volume(kept_body).map_err(failed(what))?;
+                solidcore::blend::carried_face::fill_clipped_kept(fill_vol, kept_vol)
+            } else if let Some(kept_body) = ops
+                .boolean(&fill, &joined, CarryOnBool::Intersect)
+                .map_err(failed(what))?
+            {
+                let kept_vol = ops.volume(&kept_body).map_err(failed(what))?;
+                solidcore::blend::carried_face::fill_clipped_kept(fill_vol, kept_vol)
+            } else {
+                true
+            };
+            if clipped {
+                return Err(None);
+            }
         }
         let what = "measuring the result";
         if ops.volume(&joined).map_err(failed(what))? > ops.volume(body).map_err(failed(what))? {
@@ -1093,7 +1233,9 @@ pub fn carry_on_loop<O: CarryOnOps>(
 /// surface (cut back to any plane the floor meets past the chain's ends) joined on and the groove
 /// cut again as one column down to the floor, so each wall is one face from the floor up; then
 /// `blend` on that body, and of what it adds, what lies inside the outside surface, joined to
-/// `body`. `Ok(None)` where the blend fails on the body with the walls carried on.
+/// `body`. A hole touching the floor's boundary is closed while the walls are carried on;
+/// its column less `body` is cut away only after joining the fill, with `plan.keeps`
+/// preserving the picked spans. `Ok(None)` where the blend fails on the carried-on body.
 ///
 /// # Errors
 /// The step that failed after the blend built.
@@ -1235,12 +1377,69 @@ pub fn fill_past_rim<O: CarryOnOps>(
         &inside,
         CarryOnBool::Intersect,
     )?;
-    let joined = bool_op(
+    // Clipping only at the pinches preserves a pick of just one side of an edge.
+    let mut limited = None;
+    for limits in &plan.keeps {
+        let mut piece = None;
+        for limit in limits {
+            let bound = solid("building the limit at an unpicked span", limit)?;
+            piece = Some(bool_op(
+                "keeping the fill on the picked side of a touching hole",
+                piece.as_ref().unwrap_or(&kept),
+                &bound,
+                CarryOnBool::Intersect,
+            )?);
+        }
+        if let Some(piece) = piece {
+            limited = Some(match limited {
+                Some(whole) => bool_op(
+                    "joining the picked spans' fill",
+                    &whole,
+                    &piece,
+                    CarryOnBool::Union,
+                )?,
+                None => piece,
+            });
+        }
+    }
+    let mut joined = bool_op(
         "joining what the chamfer adds to the body",
         body,
-        &kept,
+        limited.as_ref().unwrap_or(&kept),
         CarryOnBool::Union,
     )?;
+    // Do not cut these holes from the added material alone: at a tangency that
+    // would make separate lobes touching along a line. The original body supplies
+    // the backing, and subtracting only column \ body preserves all its material,
+    // including the wall above a blind hole.
+    for opening in &plan.openings {
+        let what = "building a touching hole's column";
+        let columns = ops
+            .extrude(
+                &plan.plane,
+                std::slice::from_ref(opening),
+                plan.levels[0],
+                plan.levels[1],
+            )
+            .map_err(failed(what))?;
+        if columns.is_empty() {
+            return Err(nothing(what)());
+        }
+        for column in columns {
+            let what = "taking the original material out of the hole's column";
+            if let Some(tool) = ops
+                .boolean(&column, body, CarryOnBool::Cut)
+                .map_err(failed(what))?
+            {
+                joined = bool_op(
+                    "reopening the hole through the joined fill",
+                    &joined,
+                    &tool,
+                    CarryOnBool::Cut,
+                )?;
+            }
+        }
+    }
     let joined = ops
         .closed(joined)
         .map_err(failed("checking that the result is closed"))?;

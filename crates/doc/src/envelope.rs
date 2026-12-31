@@ -18,10 +18,16 @@ const MAX_PLACED: usize = 200_000;
 pub(crate) fn placed_contents<'a>(doc: &Document, st: &'a ModelState, component: u64) -> Result<Vec<(&'a ModelBody, Mat)>> {
     let envelopes: std::collections::HashSet<u64> =
         doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::BoundingSolid { contents: true, .. })).map(|f| f.id).collect();
+    bodies_within(doc, st, component, |b| !envelopes.contains(&b.feature))
+}
+
+/// The bodies of `st` that `wanted` takes, at each placement inside `component`, and the transform
+/// of each from the frame its geometry is in to `component`'s frame.
+fn bodies_within<'a>(doc: &Document, st: &'a ModelState, component: u64, wanted: impl Fn(&ModelBody) -> bool) -> Result<Vec<(&'a ModelBody, Mat)>> {
     let owners = doc.model_body_components(st);
     let mut by_component: std::collections::HashMap<u64, Vec<&ModelBody>> = std::collections::HashMap::new();
     for (b, owner) in st.bodies.iter().zip(&owners) {
-        if !envelopes.contains(&b.feature) {
+        if wanted(b) {
             by_component.entry(*owner).or_default().push(b);
         }
     }
@@ -47,8 +53,60 @@ pub(crate) fn placed_contents<'a>(doc: &Document, st: &'a ModelState, component:
     Ok(out)
 }
 
+/// The bodies `names` names (every body, at each of its placements, without names) and the
+/// transform of each from the frame its geometry is in to `component`'s frame, where the design has
+/// them: a body by its own name at its part's first placement, a further placement's
+/// (`Block (Part:2)`) at that one. The names that find no body come with them.
+pub(crate) fn placed_bodies<'a>(
+    doc: &Document,
+    st: &'a ModelState,
+    component: u64,
+    names: Option<&'a [crate::BodyName]>,
+) -> Result<(Vec<(&'a ModelBody, Mat)>, Vec<&'a str>)> {
+    let mut missing: Vec<&str> = Vec::new();
+    let mut out = match names {
+        None => bodies_within(doc, st, 0, |_| true)?,
+        Some(names) => {
+            let listed = st.bodies.iter().filter(|b| names.iter().any(|n| *n == b.name));
+            let mut out: Vec<_> = listed.map(|b| (b, crate::eval::body_world(doc, b))).collect();
+            missing = names.iter().map(|n| &**n).filter(|n| st.body(n).is_none()).collect();
+            if !missing.is_empty() && !doc.occurrences.is_empty() {
+                let mut by_component: std::collections::HashMap<u64, Vec<&ModelBody>> = std::collections::HashMap::new();
+                for (b, owner) in st.bodies.iter().zip(doc.model_body_components(st)) {
+                    by_component.entry(owner).or_default().push(b);
+                }
+                let world = crate::WorldNames::new(doc, st);
+                for (comp, path, m) in doc.placements_as_designed() {
+                    for b in by_component.get(&comp).into_iter().flatten() {
+                        let name = world.name(&b.name, comp, &path);
+                        if missing.contains(&name.as_str()) {
+                            missing.retain(|n| **n != name);
+                            out.push((*b, doc.placed_body_frame(b, &m)));
+                        }
+                    }
+                }
+            }
+            out
+        }
+    };
+    let seen = crate::mat_inverse(&doc.component_transform(component))
+        .ok_or_else(|| DocError::Invalid("the component's placement cannot be inverted".into()))?;
+    for (_, m) in &mut out {
+        let from = crate::mat_mul(&seen, m);
+        // A body of the feature's own part is not moved at all, wherever the part stands.
+        *m = if crate::is_identity(&from) { crate::IDENTITY } else { from };
+    }
+    Ok((out, missing))
+}
+
+/// Whether `m` takes each axis onto an axis: a move, a quarter turn or a mirror. The image of a box
+/// is a box then.
+pub(crate) fn keeps_axes(m: &Mat) -> bool {
+    m.iter().take(3).all(|column| column.iter().take(3).filter(|v| v.abs() > 1e-12).count() == 1)
+}
+
 /// The exact box around `body` placed by `m`.
-fn placed_bounds(body: &kernel::Body, m: &Mat) -> Result<Aabb3> {
+pub(crate) fn placed_bounds(body: &kernel::Body, m: &Mat) -> Result<Aabb3> {
     let turned = (0..3).any(|c| (0..3).any(|r| (m[c][r] - if c == r { 1.0 } else { 0.0 }).abs() > 1e-12));
     if turned {
         return Ok(kernel::place_matrix(body, *m)?.exact_bounds()?);
