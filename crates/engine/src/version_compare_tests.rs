@@ -308,6 +308,52 @@ fn version_compare_the_error_for_a_body_that_cannot_be_measured_names_it_and_its
     assert_eq!(unmeasured("B", "Broken", "no volume"), "version B: body \"Broken\" can't be measured: no volume");
 }
 
+#[test]
+fn version_compare_only_edge_loops_trim_a_closed_surface() {
+    use solidcraft_geom::UnitVec3;
+
+    let ball = FaceSurface::Sphere { center: Vec3::ZERO, radius: 5.0 };
+    let ring = FaceSurface::Torus { center: Vec3::ZERO, axis: UnitVec3::Z, major: 10.0, minor: 2.0 };
+    let plane = FaceSurface::Plane { normal: UnitVec3::Z, point: Vec3::ZERO };
+    let trimmed = [TopoLoop::Vertex(0), TopoLoop::Edges(vec![(0, true)])];
+    for surface in [ball, ring] {
+        assert_eq!(comparison_surface(surface, &[]), Some((surface, true)));
+        assert_eq!(comparison_surface(surface, &[TopoLoop::Vertex(0)]), Some((surface, true)));
+        assert_eq!(comparison_surface(surface, &trimmed), Some((surface, false)));
+    }
+    assert_eq!(comparison_surface(plane, &[]), None);
+    assert_eq!(comparison_surface(plane, &trimmed), Some((plane, false)));
+}
+
+/// Exercise the face cache directly, past the shortcut for identical bodies.
+#[test]
+fn version_compare_keeps_face_order_and_all_local_tolerances() {
+    let tol = 0.01;
+    for (vertex, edge) in [(0.04, 0.02), (0.02, 0.04)] {
+        let model = broken(|b| {
+            b.vertices.last_mut().unwrap().tolerance = vertex;
+            b.edges.last_mut().unwrap().tolerance = edge;
+        });
+        let body = &model.body;
+        let faces = Faces::of(body, tol);
+        let boxes = body.face_boxes().unwrap();
+        assert_eq!(faces.surfaces.len(), 6);
+        assert_eq!(boxes.len(), 6);
+        for (f, bounds) in boxes.into_iter().enumerate() {
+            let plane = solidcraft_kernel::face_surface(body, f).unwrap();
+            assert_eq!(faces.surfaces[f], Some((plane, false)));
+            assert_eq!(faces.boxes.as_ref().unwrap()[f], bounds.inflated(tol + 0.04));
+        }
+    }
+}
+
+#[test]
+fn version_compare_needs_every_local_tolerance_to_exclude_faces() {
+    assert_eq!(search_band(0.02, [].into_iter()), Some(0.02));
+    assert_eq!(search_band(0.02, [Some(0.01)].into_iter()), Some(0.02));
+    assert_eq!(search_band(0.02, [Some(0.04), None, Some(0.03)].into_iter()), None);
+}
+
 /// Every triangle of `s`'s one body measured against that same body, past the quick answer two equal
 /// B-reps get: `(unchanged, changed, drawn)`.
 fn against_itself(s: &Session, tol: f64) -> (usize, usize, usize) {

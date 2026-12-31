@@ -76,7 +76,7 @@
 use crate::curve::crv_on_surf::CrvOnSurf;
 use crate::curve::curve::Curve;
 use crate::error::topology::TopologyFailure;
-use crate::error::{Result, SolidError};
+use crate::error::{ignored, Result, SolidError};
 use crate::geom::attribute::AttributeStore;
 use crate::geom::context::Context;
 use crate::geom::extent1d::{Extent1d, ExtentNd};
@@ -1092,6 +1092,23 @@ pub fn is_edgeuse_side_in_surface(
             Some(_) => (),
             None => return Ok(out),
         }
+        // (not upstream, solidcraft#41231) an edge along a closed surface's seam lies a hair to
+        // either side of it, and past the seam its point drops at the domain's other end: the
+        // trim curve says which end this edge use is at, so the drop is read a period on, there
+        if let Some(trim) = uv_trim_curve.and(guess) {
+            uv_drop_point = Point2::new(
+                beside_trim(
+                    uv_drop_point.x,
+                    trim.x,
+                    periodic_u.then(|| uv_domain.x_length()),
+                ),
+                beside_trim(
+                    uv_drop_point.y,
+                    trim.y,
+                    periodic_v.then(|| uv_domain.y_length()),
+                ),
+            );
+        }
 
         // Tol  2d mapping of Surface ZoneTol3d (not upstream: a periodic side is a seam,
         // which bounds no material, so the edge runs along it only within the edge's own
@@ -1232,6 +1249,21 @@ pub fn is_edgeuse_side_in_surface(
     // all done
     out.in_surface = rtn;
     Ok(out)
+}
+
+/// The parameter `dropped` of a point on a surface with the period `period` (`None` for one that is
+/// not closed that way), moved by a period where that brings it nearer the trim curve's `trim`.
+fn beside_trim(dropped: f64, trim: f64, period: Option<f64>) -> f64 {
+    let Some(period) = period else {
+        return dropped;
+    };
+    if dropped - trim > period / 2.0 {
+        dropped - period
+    } else if trim - dropped > period / 2.0 {
+        dropped + period
+    } else {
+        dropped
+    }
 }
 
 /// The result of [`has_dog_leg_near_pole`].
@@ -1462,15 +1494,6 @@ pub fn has_dog_leg_near_pole(k: &Kernel, b: &Brep, eu: EdgeuseId) -> Result<DogL
 
     // all done
     Ok(out)
-}
-
-/// Ignores a status upstream ignores ([`SolidError::Unported`] still propagates).
-fn ignored<T>(r: Result<T>) -> Result<Option<T>> {
-    match r {
-        Ok(v) => Ok(Some(v)),
-        Err(e) if e.is_unported_or_cancelled() => Err(e),
-        Err(_) => Ok(None),
-    }
 }
 
 #[cfg(test)]
