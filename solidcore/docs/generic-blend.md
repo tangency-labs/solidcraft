@@ -1540,14 +1540,11 @@ body, at such an end is refused naming a size that stays on the face. Tests: `ta
 A cylindrical or conical wall the blend ends on is continued the same way, along its axis: a round
 ending on a notch shallower than its radius follows the notch's round wall below the notch's floor. A
 cone is continued as deep as the blend's corners lie, not only to their feet on it, which lie nearer its
-wide end; a cone that closes to its apex before that depth is continued to the feet only. A wall that goes right
-round its axis is continued past every corner of the blend, not only those at the notch: where the axis
-leans along the edge, those can all lie higher on it than the blend's foot. The wall is one at the blended edge's end, and the blend must cross it from one of its faces to the other: a
+wide end; a cone that closes to its apex before that depth is continued to the feet only. The wall is one at the blended edge's end, and the blend must cross it from one of its faces to the other: a
 blend wider than the notch comes back to the face it left, and is not ended on the wall this way. Nor is
 any end of a blend that would run on past such a notch, along an edge nobody picked: it ends flat at both.
 Tests: `blend_room.rs` `a_blend_ending_on_a_notch_s_round_wall_follows_it_below_the_notch_s_floor`,
 `a_blend_ending_on_a_conical_notch_follows_it_below_the_notch_s_floor`,
-`a_blend_ends_at_the_wall_of_a_shallow_notch_that_leans_along_its_edge`,
 `a_blend_beside_a_notch_narrower_than_itself_does_not_run_on_past_it`.
 
 A fixed-offset concave round whose rail runs into an adjoining concave wall is trimmed at its crease with
@@ -1560,6 +1557,11 @@ adjoining wall; it is not retraced as a tangent rollover. At a fixed-offset rail
 requires the Join section-gap bound `2 o tan(a/2)` to be below the body's intersection tolerance,
 where `o` is the solver's largest absolute support offset and `a` the tangent-plane angle. The
 angular budget is also capped by the solver's angle tolerance.
+
+Such a wall that goes right round its axis is continued past every corner of the blend, not only those at
+the notch: where the axis leans along the edge, those can all lie higher on it than the blend's foot. Of a
+wall that is part of a turn only the corners at that end count, since the far ones can make it grow round
+its axis. Test: `blend_room.rs` `a_blend_ends_at_the_wall_of_a_shallow_notch_that_leans_along_its_edge`.
 
 For concave overflow the added material ends flush with the continued cliff face, keeping the
 original cliff edge, the default of T-FLEX on Parasolid [52]. A concave chamfer can touch a sharp
