@@ -7,9 +7,14 @@
 //! it takes is the chamfer's alone, and cuts it. Where the cut is not made, the executives'
 //! answer stands.
 
-use solidcore::blend::run_out::{beside_a_round_face, plan_sized_chamfer_cut, SizedChamferCut};
+use solidcore::blend::run_out::{
+    beside_a_round_face, held_by_no_offsets, plan_sized_chamfer_cut, AcrossChamfer, SizedChamferCut,
+};
+use solidcore::geom::vector3d::Point3;
+use solidcore::kernel::Kernel;
+use solidcore::query::api_queries::face_internal_point;
 use solidcore::surface::procedural_blend::chamfer::ChamferSize;
-use solidcore::topology::edge;
+use solidcore::topology::{edge, Brep};
 
 use super::{
     blend_expect, blend_pieces, done, each_once, first_faces, run_out_mark, without_run_out_marks,
@@ -18,7 +23,7 @@ use super::{
 use crate::body::{Body, Contract, Expect};
 use crate::boolean::boolean;
 use crate::session::{code_back, code_now, note, note_back, read_body, with_body};
-use crate::{BooleanOp, Error, PointClass, Result};
+use crate::{BooleanOp, Error, FitKind, PointClass, Result, RoomReason};
 
 /// The faces of the piece a chamfer takes off an edge that are neither the edge's walls nor the
 /// chamfer's own: the one at each end.
@@ -43,6 +48,9 @@ struct Planned {
     seen: u64,
     /// By edge asked: a cut for each that is this construction's.
     cuts: Vec<SizedChamferCut>,
+    /// Where the chamfer of each edge beside a round face lies; `None` for a size that has no
+    /// chamfer there.
+    across: Vec<Option<AcrossChamfer>>,
     /// Whether every edge asked has one and no two meet at a vertex, so that the cuts are the whole
     /// chamfer.
     whole: bool,
@@ -52,14 +60,19 @@ struct Planned {
 /// Why a chamfer of several edges is refused that would come out at another size.
 const NOT_TOGETHER: &str = "the chamfers of these edges do not come out at the size asked when they are made together: make them smaller, or chamfer the edges one at a time";
 
+/// Why a chamfer is refused that would come out at another size though the faces are large enough.
+const NOT_AT_SIZE: &str =
+    "the chamfer does not come out at the size asked on this edge: make it smaller";
+
 /// The chamfer `asked` as `executives` build it on the body they are given, or cut at its size:
 /// before them where they have no offsets for it, and after them where they refuse it or their
 /// chamfer lies elsewhere. The chamfers of several edges are cut one after the other, where nothing
-/// one takes is another's; where they are not, a chamfer of theirs that lies elsewhere is refused
-/// (solidcraft#41202).
+/// one takes is another's (solidcraft#41202). Where the cut is not made and a chamfer of the
+/// executives lies elsewhere, it is refused (solidcraft#41301).
 ///
 /// # Errors
-/// Those of `executives`; [`Error::Unsupported`] for chamfers that lie elsewhere; a cancel, a spent
+/// Those of `executives`; [`Error::NoRoom`] and [`Error::Unsupported`] for chamfers that lie
+/// elsewhere, [`Error::TooLarge`] for one that ends past a face beside its edge; a cancel, a spent
 /// budget or a change of the body meanwhile as it comes.
 pub(super) fn at_the_size_asked(
     asked: Asked<'_>,
@@ -73,9 +86,6 @@ pub(super) fn at_the_size_asked(
     if !held {
         if let Some(out) = cut_to_size(&planned, asked.contract)? {
             return install(asked.body, &out, seen);
-        }
-        if !together {
-            return executives(asked.body, asked.order);
         }
     }
     // on a copy, so that one result is installed, once, on the body the cuts were planned on
@@ -94,11 +104,13 @@ pub(super) fn at_the_size_asked(
         Ok(()) => {
             // the executives' chamfer stands wherever it cannot be read again
             let (noted, code) = (note(), code_now());
-            let read = elsewhere(&made, &planned.cuts).map(|other| other.then_some(()));
+            let read = elsewhere(&made, &planned.across).map(|other| other.then_some(()));
             let out = if or_none(read)?.is_some() {
                 let out = cut()?;
-                if together && out.is_none() {
-                    return Err(Error::Unsupported(NOT_TOGETHER));
+                if out.is_none() {
+                    if let Some(why) = or_none(not_as_asked(&made, &planned, together))? {
+                        return Err(why);
+                    }
                 }
                 out
             } else {
@@ -119,6 +131,93 @@ pub(super) fn at_the_size_asked(
             None => Err(refused),
         },
     }
+}
+
+/// The equal chamfer `asked` that everything else has refused, cut at its size where the faces beside
+/// one of its edges hold it by no offsets, so that no construction by offsets could build it: the
+/// faces it made, by index in the result's own face list. `None`, the body untouched, where the cut is not
+/// made.
+///
+/// # Errors
+/// A cancel, a spent budget, and [`Error::ChangedMeanwhile`] where another call changed the body.
+pub(super) fn where_refused(asked: Asked<'_>) -> Result<Option<Vec<usize>>> {
+    let Some(planned) = or_none(planned(asked))? else {
+        return Ok(None);
+    };
+    if planned.cuts.iter().all(|cut| cut.held) {
+        return Ok(None);
+    }
+    let Some(out) = cut_to_size(&planned, asked.contract)? else {
+        return Ok(None);
+    };
+    let made = or_none(read_body("chamfer_at_size", &out, |k, b| {
+        let mut made = Vec::new();
+        for chamfer in planned.across.iter().flatten() {
+            let on = chamfer.faces_on_its_plane(k, b)?;
+            made.extend(
+                (0..)
+                    .zip(b.face_list())
+                    .filter_map(|(i, f)| on.contains(f).then_some(i)),
+            );
+        }
+        Ok(Some(made))
+    }))?;
+    let Some(made) = made.filter(|made| !made.is_empty()) else {
+        return Ok(None);
+    };
+    install(asked.body, &out, planned.seen)?;
+    Ok(Some(made))
+}
+
+/// `refused`, the refusal of the chamfer `asked` as too large, with why where no offsets hold an edge's
+/// ([`RoomReason::TooLargeForRoundFace`]). It names no size then: the kernel's is the largest only
+/// among those that end on the round face.
+///
+/// # Errors
+/// A cancel, a spent budget, and a change of the body meanwhile.
+pub(super) fn why_refused(asked: Asked<'_>, refused: Error) -> Result<Error> {
+    let Error::TooLarge {
+        kind,
+        at,
+        face,
+        why: Some(RoomReason::BallDoesNotFit),
+        ..
+    } = refused
+    else {
+        return Ok(refused);
+    };
+    let (noted, code) = (note(), code_now());
+    let unheld = or_none(copied(asked).and_then(|(copy, order, _)| {
+        with_body("chamfer_at_size", &copy, |k, b| {
+            let list = order
+                .as_ref()
+                .map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
+            let Ok(edges) = each_once(&list, asked.edges) else {
+                return Ok(None);
+            };
+            let faces = first_faces(k, b, order.as_ref(), &edges, asked.along)?;
+            for (&e, &first) in edges.iter().zip(faces.iter().flatten()) {
+                if held_by_no_offsets(k, b, e, first, asked.size)? {
+                    return Ok(Some(()));
+                }
+            }
+            Ok(None)
+        })
+    }))?;
+    note_back(noted);
+    code_back(code);
+    if unheld.is_none() {
+        return Ok(refused);
+    }
+    Ok(Error::TooLarge {
+        size: 0.0,
+        kind,
+        at,
+        face,
+        why: Some(RoomReason::TooLargeForRoundFace),
+        builds: false,
+        below: None,
+    })
 }
 
 /// `tried`, any failure but a cancel, a spent budget or a changed body as `None`.
@@ -174,14 +273,17 @@ fn planned(asked: Asked<'_>) -> Result<Option<Planned>> {
         let Some(faces) = first_faces(k, b, order.as_ref(), &edges, asked.along)? else {
             return Ok(Ok(None));
         };
-        let mut cuts = Vec::new();
+        let (mut cuts, mut across) = (Vec::new(), Vec::new());
         let mut ends = Vec::new();
         for (&e, &first) in edges.iter().zip(&faces) {
-            cuts.extend(plan_sized_chamfer_cut(k, b, e, first, asked.size)?);
+            if let Some(plan) = plan_sized_chamfer_cut(k, b, e, first, asked.size)? {
+                cuts.extend(plan.cut);
+                across.push(plan.across);
+            }
             ends.extend(edge::start_vertex(b, e)?);
             ends.extend(edge::end_vertex(b, e)?);
         }
-        if cuts.is_empty() {
+        if across.is_empty() {
             return Ok(Ok(None));
         }
         let apart = ends
@@ -190,29 +292,132 @@ fn planned(asked: Asked<'_>) -> Result<Option<Planned>> {
             .all(|(i, v)| !ends.iter().skip(i + 1).any(|other| other == v));
         let whole = cuts.len() == edges.len() && apart;
         let expect = blend_expect(k, b, asked.contract)?;
-        Ok(Ok::<_, Error>(Some((cuts, whole, expect))))
+        Ok(Ok::<_, Error>(Some((cuts, across, whole, expect))))
     })??;
-    Ok(laid_out.map(|(cuts, whole, expect)| Planned {
+    Ok(laid_out.map(|(cuts, across, whole, expect)| Planned {
         snapshot,
         seen,
         cuts,
+        across,
         whole,
         expect,
     }))
 }
 
-/// Whether a chamfer on `made` is not the one asked, by its cut: none of the points of that one's
-/// face, all along its edge, is on the body.
-fn elsewhere(made: &Body, cuts: &[SizedChamferCut]) -> Result<bool> {
-    'each: for cut in cuts {
-        for p in cut.on_chamfer() {
-            if made.classify_point([p.x, p.y, p.z])? == PointClass::OnBoundary {
-                continue 'each;
+/// Whether a chamfer on `made` can be another than the one asked: its edge is still there, none of
+/// the points across that one's face is on the body, or the size has no chamfer.
+fn elsewhere(made: &Body, across: &[Option<AcrossChamfer>]) -> Result<bool> {
+    for chamfer in across {
+        let Some(chamfer) = chamfer else {
+            return Ok(true);
+        };
+        if any_on(made, [chamfer.edge])? || !any_on(made, chamfer.points())? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether one of the points `at` is on the boundary of `body`.
+fn any_on(body: &Body, at: impl IntoIterator<Item = Point3>) -> Result<bool> {
+    for p in at {
+        if body.classify_point([p.x, p.y, p.z])? == PointClass::OnBoundary {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `made` has a face on the plane of `chamfer`'s that is that chamfer's, cut through what was
+/// material in `before`: not a face `before` has there already.
+fn has_its_face(made: &Body, before: &Body, chamfer: &AcrossChamfer) -> Result<bool> {
+    let on = |k: &Kernel, b: &Brep| chamfer.faces_on_its_plane(k, b);
+    if read_body("chamfer_at_size", made, |k, b| {
+        on(k, b).map(|f| f.is_empty())
+    })? {
+        return Ok(false);
+    }
+    // (a point inside a face can be read only with the curves it is missing made)
+    let inside = with_body("chamfer_at_size", &made.copy()?, |k, b| {
+        on(k, b)?
+            .into_iter()
+            .map(|f| face_internal_point(k, b, f).map(|p| [p.x, p.y, p.z]))
+            .collect::<solidcore::Result<Vec<_>>>()
+            .map(Ok::<_, Error>)
+    })??;
+    for p in inside {
+        if before.classify_point(p)? == PointClass::Inside {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `made` was cut within a hair of `chamfer`'s plane, all the way across at one place along the
+/// edge: there its boundary lies between the two sides of each point ([`AcrossChamfer::beside`]),
+/// where `before` had material. A chamfer as wide as its whole round face, and a few thousandths of a
+/// millimetre more, ends at the end of that face.
+fn a_hair_off(made: &Body, before: &Body, chamfer: &AcrossChamfer) -> Result<bool> {
+    'places: for across in chamfer.beside() {
+        for sides in across {
+            let mut left = 0;
+            for p in sides.map(|p| [p.x, p.y, p.z]) {
+                if before.classify_point(p)? != PointClass::Inside {
+                    continue 'places;
+                }
+                left += usize::from(made.classify_point(p)? == PointClass::Inside);
+            }
+            if left != 1 {
+                continue 'places;
             }
         }
         return Ok(true);
     }
     Ok(false)
+}
+
+/// Why `made` is refused, where a chamfer of it is not the one asked: its edge is still there, or
+/// neither a point of that one's face nor any new face on its plane is, nor one a hair off it
+/// ([`a_hair_off`]). A chamfer that is cut short by another face, or has a hole through it, keeps a
+/// face on its plane. Asked larger than a face beside its edge where an end of it lies past that face.
+fn not_as_asked(made: &Body, planned: &Planned, together: bool) -> Result<Option<Error>> {
+    let mut why = None;
+    for chamfer in &planned.across {
+        let Some(chamfer) = chamfer else {
+            return Ok(Some(Error::NoRoom));
+        };
+        if !any_on(made, [chamfer.edge])?
+            && (any_on(made, chamfer.points())?
+                || has_its_face(made, &planned.snapshot, chamfer)?
+                || a_hair_off(made, &planned.snapshot, chamfer)?)
+        {
+            continue;
+        }
+        for (end, past) in chamfer
+            .ends
+            .into_iter()
+            .zip([RoomReason::PastFirstFace, RoomReason::PastSecondFace])
+        {
+            if !any_on(&planned.snapshot, [end])? {
+                let at = chamfer.edge;
+                return Ok(Some(Error::TooLarge {
+                    size: 0.0,
+                    kind: FitKind::Scale,
+                    at: Some([at.x, at.y, at.z]),
+                    face: None,
+                    why: Some(past),
+                    builds: false,
+                    below: None,
+                }));
+            }
+        }
+        why = Some(Error::Unsupported(if together {
+            NOT_TOGETHER
+        } else {
+            NOT_AT_SIZE
+        }));
+    }
+    Ok(why)
 }
 
 /// The body `planned` was planned on with each of its cuts made ([`cut_from`]); `None` where they are
@@ -358,6 +563,28 @@ mod tests {
             Ok(()),
             "with no edit it is cut"
         );
+    }
+
+    /// A chamfer longer than its round face is across lies nowhere on that face: what the executives
+    /// build for it is refused as too large, and the body left alone.
+    #[test]
+    fn a_chamfer_longer_than_its_round_face_is_across_is_refused() {
+        let (part, edge) = shaft();
+        let asked = |d| Asked {
+            body: &part,
+            order: None,
+            edges: std::slice::from_ref(&edge),
+            along: Along::Facing([0.0, 1.0, 0.0]),
+            size: side_size(0.359, ChamferSecond::Distance(d)),
+            contract: Contract::Closed,
+        };
+        let before = part.edits_now();
+        // (the round face goes on 4.36 across: no chamfer of 4.4 there)
+        assert_eq!(
+            at_the_size_asked(asked(4.4), |_, _| Ok(())),
+            Err(Error::NoRoom)
+        );
+        assert_eq!(part.edits_now(), before, "left alone");
     }
 
     /// Chamfers that meet at a corner are not cut one after the other: where the executives' lie

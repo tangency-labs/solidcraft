@@ -641,13 +641,14 @@ fn proposed(
     joins: &[Vec<bool>],
     rails: &[Vec<Vec3>],
     shape: &kernel::LoftShape,
+    ring: bool,
     at: &LoftHandleAt,
 ) -> std::result::Result<Vec<kernel::LoftPoint>, String> {
     let k = at.section;
     let sec = sections.get(k).ok_or_else(|| format!("the loft has no section {}", k + 1))?;
     let point = LoftConnectorPoint { curve: at.curve.clone(), at: at.fraction };
     let q = resolved(0, k, &point, sec, false).map_err(|_| format!("curve `{}` at {} is not on section {}", at.curve, at.fraction, k + 1))?;
-    kernel::loft_paired_points(secs, joins, rails, shape, k, q)
+    kernel::loft_paired_points(secs, joins, rails, shape, ring, k, q)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("the loft's pairing cannot be read at that point of section {}", k + 1))
 }
@@ -659,7 +660,8 @@ type EndFrames<'a> = Box<dyn FnOnce(&kernel::LoftShape, &[(Plane, Vec<Seg2>)]) -
 
 /// The handles of a loft through `sections` (in the feature's order) with `joins` (which segments
 /// of each section go on the drawn curve of the one before), `rails` (polylines), its stored
-/// `connectors` and `leave`, and the kernel's `frames` at its ends. `steady_halves` as
+/// `connectors` and `leave`, and the kernel's `frames` at its ends. `ring`: a surface loft with both
+/// ends g0, which takes closed sections in one plane ([`kernel::loft_shown`]). `steady_halves` as
 /// [`kernel::LoftShape::steady_halves`].
 fn handles_of(
     sections: &[ShapeSection],
@@ -669,6 +671,7 @@ fn handles_of(
     leave: &[Option<LoftEndLeave>; 2],
     frames: EndFrames,
     refused: &LeaveRefused,
+    ring: bool,
     steady_halves: bool,
     at: Option<&LoftHandleAt>,
 ) -> Result<LoftHandles> {
@@ -676,7 +679,7 @@ fn handles_of(
     let shape = kernel::LoftShape { steady_halves, ..shape };
     let secs: Vec<_> = sections.iter().map(|s| (s.ss.plane, s.segs.to_vec())).collect();
     // A loft that does not match its sections with these connectors still shows them, as stored.
-    let shown = kernel::loft_shown(&secs, joins, rails, &shape).unwrap_or_else(|e| {
+    let shown = kernel::loft_shown(&secs, joins, rails, &shape, ring).unwrap_or_else(|e| {
         problems.push(e.to_string());
         shape.connectors.iter().enumerate().map(|(i, points)| kernel::LoftShown { connector: Some(i), points: points.clone() }).collect()
     });
@@ -727,7 +730,7 @@ fn handles_of(
             end.side = side.map(<[f64; 3]>::from);
         }
     }
-    let proposed = at.and_then(|at| match proposed(sections, &secs, joins, rails, &shape, at) {
+    let proposed = at.and_then(|at| match proposed(sections, &secs, joins, rails, &shape, ring, at) {
         Ok(points) => Some(connector(None, points.iter().zip(&lookups).map(|(p, l)| l.at(p.piece, p.fraction)).collect())),
         Err(why) => {
             problems.push(format!("a new connector: {why}"));
@@ -815,7 +818,7 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
             } else {
                 LeaveRefused::default()
             };
-            handles_of(&sections, &joins, &rails, connectors, leave, frames, &refused, false, at)
+            handles_of(&sections, &joins, &rails, connectors, leave, frames, &refused, false, false, at)
         }
         FeatureKind::SurfaceLoft {
             sections,
@@ -878,7 +881,8 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
             } else {
                 LeaveRefused::default()
             };
-            handles_of(&sections, &joins, &rails, connectors, leave, frames, &refused, *steady_halves, at)
+            let ring = *continuity == [kernel::Continuity::G0; 2];
+            handles_of(&sections, &joins, &rails, connectors, leave, frames, &refused, ring, *steady_halves, at)
         }
         _ => Err(DocError::Invalid("only a loft or a surface loft has connectors".into())),
     }
