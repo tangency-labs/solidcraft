@@ -24,14 +24,14 @@ fn failed(s: &Session) -> Vec<&str> {
 #[test]
 fn a_chamfer_0_78_0_made_too_deep_past_a_short_round_gets_its_size() {
     let mut s = opened("chamfer-past-a-short-round-0.78.0.sc");
-    let saved = 2602.360_415_012_142;
+    let saved = 2_602.360_415_012_142;
     holds(&mut s, "shown as saved", saved);
     let said = s.settle_recheck(true).join(" ");
     assert!(said.contains("B came out differently"), "{said}");
     holds(&mut s, "kept as saved", saved);
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(failed(&s), [""; 0], "{:?}", s.model.results);
-    holds(&mut s, "rebuilt", 3156.433_092 - 24.0 * PI);
+    holds(&mut s, "rebuilt", 3_156.433_092 - 24.0 * PI);
 }
 
 /// #45289: `chamfer-in-a-corner-on-a-round-0.78.0.sc`, saved by SolidCraft 0.78.0, has a chamfer of

@@ -159,7 +159,10 @@ fn a_chamfer_beside_a_bite_out_of_a_bar_is_built_at_the_size_asked() {
 fn a_chamfer_cut_to_its_size_leaves_a_pin_or_hole_in_its_way_alone() {
     let pin = json!({"base": [3.22, 0, 4], "axis": [0, 1, 0], "radius": 0.725, "height": 8.244, "operation": "join"});
     let hole = json!({"base": [4.94, -0.631, -1], "axis": [0, 0, 1], "radius": 0.295, "height": 12, "operation": "cut"});
-    for (r, c, first, second, flip, in_the_way) in [(4.176f64, 0.867f64, 6.516, 0.796, false, pin), (6.406, -3.301, 6.836, 8.101, true, hole)] {
+    // the size named: beside the pin the kernel's own, beside the hole one found by building it
+    for (r, c, first, second, flip, in_the_way, named) in
+        [(4.176f64, 0.867f64, 6.516, 0.796, false, pin, "the largest that fits is "), (6.406, -3.301, 6.836, 8.101, true, hole, "it builds at ")]
+    {
         let x = (r * r - c * c).sqrt();
         for blocked in [false, true] {
             let mut s = Session::default();
@@ -172,7 +175,7 @@ fn a_chamfer_cut_to_its_size_leaves_a_pin_or_hole_in_its_way_alone() {
             let made = s.execute("solid.chamfer", &json!({"edges": [[x, 0, 2.5]], "distance": first, "distance2": second, "flip": flip}));
             if blocked {
                 let refused = made.unwrap_err().to_string();
-                assert!(refused.contains("; it builds at ") && refused.contains(" times the distances given"), "{refused}");
+                assert!(refused.contains(named) && refused.ends_with(" times the distances given"), "{refused}");
                 assert!((volume(&mut s) - before).abs() < 1e-9, "the part is as it was");
             } else {
                 made.unwrap();
