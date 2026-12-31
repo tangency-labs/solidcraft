@@ -208,6 +208,7 @@ const READ_ON_A_COPY: &[&str] = &[
     // Compiles the package's component to check it: tens of seconds for a large importer.
     "plugin.check",
     "inspect.measure",
+    "tolerance.study.simulate",
     "document.inspect",
     // The kernel's check of every body, then every edge against the faces it lies near.
     "inspect.check_body",
@@ -242,6 +243,8 @@ const READ_ON_A_COPY: &[&str] = &[
     // Physical properties of a component or placement: every body of every placement (#8706).
     "component.properties",
     "occurrence.properties",
+    // Reads the design's parameters; a study may hold 64 measures over 256 variables.
+    "tolerance.study.evaluate",
     // The mass, centre and inertia of every placement, and the centre of mass of every body:
     // up to a minute on an assembly of about a thousand bodies.
     "assembly.mass_properties",
@@ -249,6 +252,9 @@ const READ_ON_A_COPY: &[&str] = &[
     // Reads the links of every design under a folder, never the design open here: 14 to 21 s
     // on a large folder.
     "inspect.where_used",
+    // The closest point on the body's exact faces, then the class, of each scanned point: up to
+    // two million.
+    "pointcloud.deviation",
     // Meshes two bodies finely and cuts one from the other for each region that differs. Asked
     // to colour the faces it changes the design, and runs here ([`copy_read_for`]).
     "inspect.compare",
@@ -524,6 +530,7 @@ pub(crate) fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'
             | "inspect.minimum_radius"
             | "inspect.silhouette"
             | "inspect.section.measure"
+            | "pointcloud.deviation"
             | "measurement.list"
     ) {
         copy.pending_poses.clone_from(&session.pending_poses);
@@ -5519,6 +5526,8 @@ mod tests {
             let request = json!({"commands": [first, step("inspect.clearance", json!({}))]});
             assert_eq!(reads_ahead("engine.batch", &request).len(), 2, "{request}");
         }
+        let request = json!({"commands": [step("pointcloud.deviation", json!({"mesh": "Scan", "body": "Box"}))]});
+        assert_eq!(reads_ahead("engine.batch", &request).len(), 1, "a scan is measured ahead of the batch, on a copy");
     }
 
     /// #32483: a batch with `timings` has the readings it starts with answered on a copy, but a

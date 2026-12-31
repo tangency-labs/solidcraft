@@ -777,7 +777,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             path,
             path_body,
             path_edges: _,
-            orientation: _,
+            orientation,
             twist: _,
             scale: _,
             rails,
@@ -798,6 +798,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                 && target_features.is_empty()
                 && own_sketch(doc, components, sketch.0, f.component)
                 && path_ok
+                && orientation.faces().is_none_or(|on| body_owned_by(doc, components, before, &on.body.0, f.component))
                 && rails.iter().flat_map(crate::SweepRail::sketches).all(|sketch| own_sketch(doc, components, sketch.0, f.component))
                 && boolean_body_targets_local(doc, components, before, f, *operation, targets)
         }
@@ -1402,6 +1403,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         renamed_faces: _,
         pieces_never_asked: _,
         tangents_estimated: _,
+        unsure_picks: _,
+        threads_as_symbols,
         joins_saved_as_one: _,
         // Which parts the built beads touch: read from the beads, never an input.
         weld_touches: _,
@@ -1483,6 +1486,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         saved_sections,
         visibility,
         hidden_sketch_copies,
+        placement_orders,
         point_clouds,
         // Display only: a plane's drawn size shapes nothing.
         plane_extents: _,
@@ -1521,6 +1525,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         && *name == b.name
         && *units == b.units
         && *certify_geometry == b.certify_geometry
+        && *threads_as_symbols == b.threads_as_symbols
         && *runs_on == b.runs_on
         && *metadata == b.metadata
         && *params == b.params
@@ -1556,6 +1561,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         && *saved_sections == b.saved_sections
         && *visibility == b.visibility
         && *hidden_sketch_copies == b.hidden_sketch_copies
+        && *placement_orders == b.placement_orders
         && *point_clouds == b.point_clouds
 }
 
@@ -1609,12 +1615,15 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         least_face_piece_order,
         guessed_side_names,
         numbered_piece_order,
+        piece_axes,
         name_kept_by,
         section_face_order,
         section_whole_sides,
+        equal_piece_by_place,
         continuous_pipe_seat,
         plate_face_history,
         network_face_history,
+        geometry_face_names,
         sheet_walls,
         closed_surface_models,
         complex_unit_factors,
@@ -1624,6 +1633,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         inactive_pattern_pieces: _, // Only used to settle names after rebuilding.
         made_component,
         link_faces,
+        link_face_numbers,
         link_threads,
         require_sheet_faces,
         profile_frame,
@@ -1658,12 +1668,15 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *least_face_piece_order == b.least_face_piece_order
         && *guessed_side_names == b.guessed_side_names
         && *numbered_piece_order == b.numbered_piece_order
+        && *piece_axes == b.piece_axes
         && *name_kept_by == b.name_kept_by
         && *section_face_order == b.section_face_order
         && *section_whole_sides == b.section_whole_sides
+        && *equal_piece_by_place == b.equal_piece_by_place
         && *continuous_pipe_seat == b.continuous_pipe_seat
         && *plate_face_history == b.plate_face_history
         && *network_face_history == b.network_face_history
+        && *geometry_face_names == b.geometry_face_names
         && *sheet_walls == b.sheet_walls
         && *closed_surface_models == b.closed_surface_models
         && *complex_unit_factors == b.complex_unit_factors
@@ -1672,6 +1685,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *copy_places == b.copy_places
         && *made_component == b.made_component
         && *link_faces == b.link_faces
+        && *link_face_numbers == b.link_face_numbers
         && *link_threads == b.link_threads
         && *require_sheet_faces == b.require_sheet_faces
         && match (kind, &b.kind) {

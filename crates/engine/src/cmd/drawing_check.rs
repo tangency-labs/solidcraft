@@ -17,7 +17,7 @@ use solidcraft_doc::bom::{Tree, Unmade};
 use solidcraft_doc::drawing::coverage;
 use solidcraft_doc::drawing::dimension::Status;
 use solidcraft_doc::drawing::fields::Values;
-use solidcraft_doc::drawing::table::Kind;
+use solidcraft_doc::drawing::table::{Corner, Kind, Place};
 use solidcraft_doc::drawing::{Drawing, Sheet};
 use solidcraft_doc::{ModelState, ids};
 use solidcraft_geom::cell::{Part, Warning};
@@ -163,6 +163,7 @@ fn on_sheet(d: &Drawing, sheet: u64, shown: SheetScene) -> Result<Vec<Finding>> 
         }
     }
     out.extend(automatic_labels_outside_room(d, sheet, &shown.objects, &outside)?);
+    out.extend(tables_over_frame(d, sheet, &shown.objects, &outside)?);
     out.extend(outside);
     // Compare the boundaries shown on this sheet, apart from view labels and annotations. List
     // each view once, with peers in numeric id order; edge and corner contact share no paper area.
@@ -347,6 +348,40 @@ fn automatic_labels_outside_room(d: &Drawing, sheet: u64, objects: &[SheetObject
                 object(CheckedKind::ViewLabel, placed.object),
                 "its automatic position lies outside the drawing space or over the title block".into(),
             ));
+        }
+    }
+    Ok(findings)
+}
+
+/// The tables that reach past the drawing space on a side across from the corner they are placed by
+/// (#44556): what a table lists sets its size, so it grows over the frame there without being moved.
+/// The sides at its corner are where they were put, and may be in the margin. One off the paper
+/// has its finding already (`outside`).
+fn tables_over_frame(d: &Drawing, sheet: u64, objects: &[SheetObject], outside: &[Finding]) -> Result<Vec<Finding>> {
+    let space = Room::on(crate::drawing_view::paper(d, sheet, CHECK)?.as_ref(), CHECK)?.space;
+    let off_paper: HashSet<_> = outside.iter().filter(|f| f.object.kind == CheckedKind::Table).filter_map(|f| ids::decode(&f.object.id)).collect();
+    let mut findings = Vec::new();
+    for placed in objects.iter().filter(|object| matches!(object.kind, ObjectKind::PartsList | ObjectKind::RevisionTable)) {
+        let Some(table) = d.tables.iter().find(|table| table.id == placed.object && !off_paper.contains(&table.id)) else { continue };
+        let corner = match table.place {
+            Place::At(_) => Corner::TopLeft,
+            Place::Anchor { corner, .. } => corner,
+        };
+        let bounds = placed.bounds_mm;
+        // Across the frame's line, not beyond it: a table wholly in the margin was put there.
+        let below = |low: f64, high: f64, line: f64| low < line - EPS && high > line;
+        let above = |low: f64, high: f64, line: f64| low < line && high > line + EPS;
+        let sideways = match corner {
+            Corner::TopLeft | Corner::BottomLeft => above(bounds.min.x, bounds.max.x, space.max.x),
+            Corner::TopRight | Corner::BottomRight => below(bounds.min.x, bounds.max.x, space.min.x),
+        };
+        let upright = match corner {
+            Corner::TopLeft | Corner::TopRight => below(bounds.min.y, bounds.max.y, space.min.y),
+            Corner::BottomLeft | Corner::BottomRight => above(bounds.min.y, bounds.max.y, space.max.y),
+        };
+        if sideways || upright {
+            let why = "it reaches past the edge of its sheet's drawing space".into();
+            findings.push(finding(FindingKind::OutsideSheet, sheet, object(CheckedKind::Table, placed.object), why));
         }
     }
     Ok(findings)

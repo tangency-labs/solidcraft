@@ -3163,6 +3163,7 @@ impl SolveApp {
                 "view.fit" | "view.home" => self.frame_view(id == "view.home"),
                 "view.level" => crate::navigation::level(self),
                 "sketch.snap.next" | "sketch.snap.previous" => crate::snap_cycle::step(self, if id == "sketch.snap.next" { 1 } else { -1 }),
+                crate::snap_cycle::HOLD => crate::snap_cycle::hold(self),
                 "view.tool" => {
                     self.viewport.nav = match v.get("tool").and_then(Value::as_str) {
                         Some("orbit") => Some(viewport::NavMode::Orbit),
@@ -4093,19 +4094,15 @@ impl SolveApp {
         // The Dependents button of INSPECT ▸ HISTORY asks for the dependents of ONE
         // feature, so it needs a target. With nothing selected it used to run the
         // command with no feature and the engine answered "Feature Dependents:
-        // `feature` must be an id or name". It reports the dependents of what is
-        // selected, one command call per selected feature.
+        // `feature` must be an id or name". The status line names the features
+        // that use what is selected.
         if id == "timeline.dependents" {
             let selected = timeline::selected_feature_ids(self);
             if selected.is_empty() {
                 self.set_status(tr!(self, "ui.dependents_select_first"), false);
                 return;
             }
-            for feature_id in selected {
-                if let Err(why) = self.run("timeline.dependents", json!({ "feature": feature_id })) {
-                    self.set_status(why, true);
-                }
-            }
+            timeline::show_dependents(self, &selected);
             return;
         }
         // Toggle Driven Dimension and Toggle Radius / Diameter take the dimension to act on as
@@ -4274,6 +4271,7 @@ impl SolveApp {
                 | "sketch.line.segment_kind"
                 | "sketch.snap.next"
                 | "sketch.snap.previous"
+                | crate::snap_cycle::HOLD
                 | "tab.view.open"
                 | "tab.view.preview_selection"
                 | "tab.view.reopen"
@@ -6872,6 +6870,7 @@ impl SolveApp {
             self.hovered_sketch_plane = None;
         }
         prefs::level_key::track(self, ctx);
+        prefs::axis_orbit::track(self, ctx);
         let fresh_input = take_fresh_pass_input(ctx);
         self.control_click.enabled = ctx.os() == egui::os::OperatingSystem::Mac;
         self.control_click.keeps = value_step::control_click_steps(ctx);
@@ -7067,6 +7066,7 @@ impl SolveApp {
     pub(crate) fn view_window_logic(&mut self, ctx: &egui::Context) {
         // The Keep level key is read in the window that has the keyboard (#29141).
         prefs::level_key::track(self, ctx);
+        prefs::axis_orbit::track(self, ctx);
         let fresh_input = take_fresh_pass_input(ctx);
         let _language = solidcraft_ui_text::scope(&self.preferences.language);
         self.now = ctx.input(|i| i.time);

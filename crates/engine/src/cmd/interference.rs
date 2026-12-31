@@ -134,6 +134,10 @@ impl NearFaces {
         if !a.is_surface()
             && !b.is_surface()
             && let (Some(fa), Some(fb)) = (self.boxes(bodies, i), self.boxes(bodies, j))
+            && let reach = near_reach(&a.body, &b.body)
+            // #43183: where the faces are further apart than that and neither body holds the
+            // other, this says so in a fraction of what their exact closest faces cost.
+            && !a.body.apart_by(&b.body, reach).is_ok_and(|apart| apart)
             && near_faces((&a.body, fa), (&b.body, fb))
         {
             return Contact::Near;
@@ -146,6 +150,11 @@ impl NearFaces {
     }
 }
 
+/// [`NEAR_FRACTION`] of the smaller body's size plus both tolerances.
+fn near_reach(a: &Body, b: &Body) -> f64 {
+    NEAR_FRACTION * a.size().min(b.size()) + a.tolerance() + b.tolerance()
+}
+
 /// Whether two solids' exact faces come within their reach: [`NEAR_FRACTION`] of the smaller
 /// one's size plus both tolerances. Only the faces whose boxes come within the reach of a face
 /// box of the other body can (a face further than that from a box holding the other face is
@@ -154,7 +163,7 @@ impl NearFaces {
 /// the exact contact test; otherwise, or when the faces cannot be measured, that test decides.
 /// Neither way clears a pair.
 fn near_faces((a, boxes_a): (&Body, &[Aabb3]), (b, boxes_b): (&Body, &[Aabb3])) -> bool {
-    let reach = NEAR_FRACTION * a.size().min(b.size()) + a.tolerance() + b.tolerance();
+    let reach = near_reach(a, b);
     if !reach.is_finite() {
         return false;
     }
