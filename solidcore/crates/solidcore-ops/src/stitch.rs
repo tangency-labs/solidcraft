@@ -64,7 +64,8 @@ use solidcore::topology::brep::p5::{
     remove_topological_joins_between_curves,
 };
 use solidcore::topology::brep::validation::{
-    check_brep_scoped, validate_and_update_tolerances, CheckLevel, ValidityScope,
+    check_brep_scoped, update_tolerances_of_edges, validate_and_update_tolerances, CheckLevel,
+    ValidityScope,
 };
 use solidcore::topology::edgeuse::p1::edge_is_lamina;
 use solidcore::topology::edgeuse::p3::has_very_long_edges;
@@ -342,15 +343,15 @@ fn sewn(
     if reach && lamina == 0 {
         match grow_planes_to_edges(k, &mut b) {
             // Tolerances only grow; a failed update leaves the test of the result to judge.
-            Ok(true) => {
+            Ok(edges) if !edges.is_empty() => {
                 let level = CheckLevel::Level2 as u8;
-                if let Err(e) = validate_and_update_tolerances(k, &mut b, false, None, level) {
+                if let Err(e) = update_tolerances_of_edges(k, &mut b, &edges, level) {
                     if e.is_cancelled() {
                         return Err(e);
                     }
                 }
             }
-            Ok(false) => {}
+            Ok(_) => {}
             Err(e) if e.is_cancelled() => return Err(e),
             Err(e) => return Ok(Err(status(e))),
         }

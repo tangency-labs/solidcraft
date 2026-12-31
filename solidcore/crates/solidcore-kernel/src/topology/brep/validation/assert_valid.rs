@@ -1036,6 +1036,35 @@ pub fn validate_and_update_tolerances(
     Ok(gaps)
 }
 
+/// [`validate_and_update_tolerances`] growing tolerances, with no report list, for the uses of
+/// `edges` and of no other edge (not upstream): what a change to a few faces of a body needs.
+///
+/// # Errors
+/// As [`validate_and_update_tolerances`].
+pub fn update_tolerances_of_edges(
+    k: &mut Kernel,
+    b: &mut Brep,
+    edges: &[crate::topology::EdgeId],
+    level: u8,
+) -> Result<ToleranceGaps> {
+    if level > LEVEL_GIVEN {
+        return Err(super::invalid("invalid assert test level"));
+    }
+    let mut rep = Rep {
+        array: None,
+        level,
+        stitched: false,
+    };
+    let (ok, gaps) = brep::update_edges(k, b, &mut rep, edges)?;
+    if !ok {
+        return Err(SolidError::topology(
+            "topology::brep::validation::update_tolerances_of_edges",
+            crate::error::topology::TopologyFailure::VertexuseWithoutVertex,
+        ));
+    }
+    Ok(gaps)
+}
+
 /// [`validate_and_update_tolerances`] growing tolerances, with no report list, skipping the
 /// faces it found clean on a body before where the kernel's memo is on (not upstream;
 /// `brep::validate_and_update_remembering`): the same tolerances and the same outputs where it

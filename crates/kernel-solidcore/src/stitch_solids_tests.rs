@@ -111,6 +111,43 @@ fn a_rod_in_a_blind_hole_is_refused() {
     assert!(said.contains("inside a pocket"), "{said}");
 }
 
+/// The two parts of a ring cut by a tool with a flat side and a round one meet over a flat face
+/// and, elsewhere, over a round one: joined at the flat face alone, the body would keep both round
+/// walls inside it.
+#[test]
+fn solids_that_also_meet_over_a_round_face_are_refused() {
+    let rod = |r| cylinder(at(0.0, 0.0, 0.0), Vec3::Z, r, 12.0).unwrap();
+    let ring = boolean(&rod(9.0), &rod(4.0), BoolOp::Cut).unwrap().unwrap();
+    let round = cylinder(at(0.0, 7.0, -1.0), Vec3::Z, 9.5, 14.0).unwrap();
+    let tool = boolean(&round, &box_solid(at(0.0, -20.0, -2.0), at(20.0, 20.0, 20.0)).unwrap(), BoolOp::Intersect).unwrap().unwrap();
+    let part = |op| boolean(&ring, &tool, op).unwrap().unwrap();
+    let (inside, outside) = (part(BoolOp::Intersect), part(BoolOp::Cut));
+    for pair in [[&inside, &outside], [&outside, &inside]] {
+        let said = refusal(&pair, 1e-3);
+        assert!(said.contains("not flat"), "{said}");
+    }
+}
+
+/// Rods hardly wider than the tolerance join at their ends as wider ones do.
+#[test]
+fn rods_as_narrow_as_twice_the_tolerance_join() {
+    let rod = |x0, x1| box_solid(at(x0, 0.0, 0.0), at(x1, 0.024, 0.024)).unwrap();
+    let made = stitch_joining_solids(&[&rod(-7.0, 0.0), &rod(0.0, 6.0)], 0.01, false, true).unwrap();
+    one_solid(&made, 13.0 * 0.024 * 0.024, 1e-9);
+    assert_eq!(made.face_count(), 10);
+}
+
+/// A joined result kept a surface body is joined on as the solid it closes: no wall stays inside.
+#[test]
+fn a_closed_surface_body_is_joined_on() {
+    let block = |x0, x1| box_solid(at(x0, 0.0, 0.0), at(x1, 7.0, 6.0)).unwrap();
+    let kept = stitch_joining_solids(&[&block(-8.0, 0.0), &block(0.0, 9.0)], 0.0, true, true).unwrap();
+    assert!(kept.is_surface() && kept.face_count() == 10);
+    let made = stitch_joining_solids(&[&kept, &block(9.0, 14.0)], 0.0, true, true).unwrap();
+    assert!(made.is_surface());
+    assert_eq!((made.shell_count(), made.open_edge_count().unwrap(), made.face_count()), (1, 0, 14));
+}
+
 /// A 10 mm block with a blind slot 0.001 mm wide in its far side, whose edges are held twice as
 /// loosely as the slot is wide: a fault a file's part comes in with.
 fn half_with_loose_edges() -> Body {

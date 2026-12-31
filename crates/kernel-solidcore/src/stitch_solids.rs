@@ -33,18 +33,21 @@ fn invalid(message: impl Into<String>) -> KernelError {
 /// `bodies` sewn as [`crate::surfaces::stitch_at_requested_tolerance`] sews them, with the solids
 /// among them joined into one through the flat faces they meet over: faces of two solids that face
 /// each other within `tol` (the bodies' working tolerance when not positive) and have the same rim
-/// are left out of the result. `stays_surface` and `one_way` are as in
+/// are left out of the result. A surface body with no open edge counts as the solid it closes, as a
+/// join kept a surface body is joined on. `stays_surface` and `one_way` are as in
 /// [`crate::surfaces::stitch_as_surface`]. With fewer than two solids it is that stitch alone. The
 /// history is over `bodies`.
 ///
 /// # Errors
-/// [`KernelError::Invalid`] where two solids meet over only a part of a face, where a solid meets
-/// no other, where one stands inside another, and where the sewn body does not close.
+/// [`KernelError::Invalid`] where two solids meet over only a part of a face or, besides, over faces
+/// that are not flat, where a solid meets no other, where one stands inside another, and where the
+/// sewn body does not close.
 pub fn stitch_joining_solids(bodies: &[&Body], tol: f64, stays_surface: bool, one_way: bool) -> Result<Body> {
     for body in bodies {
         body.require_brep("stitch")?;
     }
-    let solids: Vec<usize> = bodies.iter().enumerate().filter(|(_, b)| !b.is_surface()).map(|(k, _)| k).collect();
+    let closed = bodies.iter().map(|b| closes(b)).collect::<Result<Vec<_>>>()?;
+    let solids: Vec<usize> = closed.iter().enumerate().filter(|(_, c)| **c).map(|(k, _)| k).collect();
     if solids.len() < 2 {
         let sew = if one_way { Sew::RequestedSheets } else { Sew::Requested };
         return stitch_using(bodies, tol, sew, stays_surface, None);
@@ -53,11 +56,10 @@ pub fn stitch_joining_solids(bodies: &[&Body], tol: f64, stays_surface: bool, on
         let reach = stitch_distance(bodies, tol);
         let mut gone: Vec<Vec<usize>> = vec![Vec::new(); bodies.len()];
         let mut linked: Vec<usize> = (0..bodies.len()).collect();
-        let flat =
-            bodies.iter().enumerate().map(|(k, b)| if solids.contains(&k) { Flat::of(b) } else { Ok(Vec::new()) }).collect::<Result<Vec<_>>>()?;
+        let skins = bodies.iter().zip(&closed).map(|(b, c)| if *c { Side::of(b) } else { Ok(Vec::new()) }).collect::<Result<Vec<_>>>()?;
         for (n, &i) in solids.iter().enumerate() {
             for &j in solids.iter().skip(n + 1) {
-                let (Some(a), Some(b), Some(fa), Some(fb)) = (bodies.get(i), bodies.get(j), flat.get(i), flat.get(j)) else { continue };
+                let (Some(a), Some(b), Some(fa), Some(fb)) = (bodies.get(i), bodies.get(j), skins.get(i), skins.get(j)) else { continue };
                 let shared = shared_faces(a, fa, b, fb, reach)?;
                 if shared.is_empty() {
                     continue;
@@ -82,12 +84,54 @@ pub fn stitch_joining_solids(bodies: &[&Body], tol: f64, stays_surface: bool, on
                 solids.len()
             )));
         }
-        joined(bodies, &mut gone, tol, Sew::OpenedSolids { sheets: one_way }, stays_surface)
+        let made = joined(bodies, &closed, &mut gone, tol, Sew::OpenedSolids { sheets: one_way }, stays_surface)?;
+        for (n, &i) in solids.iter().enumerate() {
+            for &j in solids.iter().skip(n + 1) {
+                let left = |k: usize| Some((*bodies.get(k)?, skins.get(k)?.as_slice(), gone.get(k)?.as_slice()));
+                let (Some(a), Some(b)) = (left(i), left(j)) else { continue };
+                if meet_elsewhere(a, b, reach)? {
+                    return Err(invalid(
+                        "stitch: two of the solids also meet over faces that are not flat, which would stay inside the joined body: \
+                         use Combine with Join instead",
+                    ));
+                }
+            }
+        }
+        Ok(made)
     })
 }
 
+/// Whether `body` is a solid, or a surface body that encloses one.
+fn closes(body: &Body) -> Result<bool> {
+    Ok(!body.is_surface() || body.open_edge_count()? == 0)
+}
+
+/// A solid with its faces, and those of them left out of the joined body.
+type Opened<'a> = (&'a Body, &'a [Side], &'a [usize]);
+
+/// Whether a face kept of one solid lies on a face kept of the other, their materials apart.
+fn meet_elsewhere((a, fa, gone_a): Opened, (b, fb, gone_b): Opened, tol: f64) -> Result<bool> {
+    let kept_b: Vec<&Side> = fb.iter().filter(|q| !gone_b.contains(&q.face)).collect();
+    for p in fa.iter().filter(|p| !gone_a.contains(&p.face)) {
+        for q in kept_b.iter().filter(|q| p.near(q, tol)) {
+            if crate::blend::cancelled() {
+                return Err(crate::watch::cancelled_error("stitch"));
+            }
+            for (a, p, b, q) in [(a, p, b, *q), (b, *q, a, p)] {
+                let Some(at) = covered(a, p, b, q, tol)? else { continue };
+                if let (Some(u), Some(v)) = (a.face_normal_at(p.face, at)?, b.face_normal_at(q.face, at)?)
+                    && directions_aligned((-u).into(), v.into(), OPPOSED, false)
+                {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// The bodies without their faces `gone`, sewn, refused unless they close into one skin.
-fn joined(bodies: &[&Body], gone: &mut [Vec<usize>], tol: f64, sew: Sew, stays_surface: bool) -> Result<Body> {
+fn joined(bodies: &[&Body], closed: &[bool], gone: &mut [Vec<usize>], tol: f64, sew: Sew, stays_surface: bool) -> Result<Body> {
     // The distance of the whole bodies: opened, they can only be smaller.
     let tol = if tol.is_finite() && tol > 0.0 { tol } else { stitch_distance(bodies, tol) };
     let counts = record::counts(bodies);
@@ -119,17 +163,17 @@ fn joined(bodies: &[&Body], gone: &mut [Vec<usize>], tol: f64, sew: Sew, stays_s
         boolean_record::composed(sewn.history()?.clone().over(&histories))
     })();
     let sewn = sewn.with_checked_history(history, &counts);
-    folded(&sewn, bodies)?;
+    folded(&sewn, closed)?;
     Ok(sewn)
 }
 
 /// Refuses a joined body whose faces run back along each other from an edge the bodies were joined
 /// at: one solid stood inside a pocket of the other, and its sides lie on the pocket's.
-fn folded(sewn: &Body, bodies: &[&Body]) -> Result<()> {
+fn folded(sewn: &Body, closed: &[bool]) -> Result<()> {
     let Some(history) = sewn.history() else { return Ok(()) };
     let solid_of = |face: usize| {
         history.faces.get(face)?.origins.iter().find_map(|o| match o {
-            crate::history::FaceOrigin::Face { operand, .. } => Some(*operand).filter(|k| bodies.get(*k).is_some_and(|b| !b.is_surface())),
+            crate::history::FaceOrigin::Face { operand, .. } => Some(*operand).filter(|k| closed.get(*k).is_some_and(|c| *c)),
             _ => None,
         })
     };
@@ -146,57 +190,67 @@ fn folded(sewn: &Body, bodies: &[&Body]) -> Result<()> {
     Ok(())
 }
 
-/// A flat face of a solid: its index, its plane (its normal out of the material), its box and,
-/// once asked for, the points a little inside its edges, each with its edge's band.
-struct Flat {
+/// A face of a solid: its index, its plane where it is flat (its normal out of the material), its
+/// box and, once asked for, points of it off its edges, each with its edge's band.
+struct Side {
     face: usize,
-    plane: Plane,
+    plane: Option<Plane>,
     bounds: Aabb3,
     inside: OnceCell<Vec<(Vec3, f64)>>,
 }
 
-impl Flat {
-    fn of(body: &Body) -> Result<Vec<Flat>> {
+impl Side {
+    fn of(body: &Body) -> Result<Vec<Side>> {
         let boxes = body.face_boxes().ok_or_else(|| KernelError::Failed("stitch: a solid's faces could not be boxed".into()))?;
         Ok(boxes
             .into_iter()
             .enumerate()
-            .filter_map(|(face, bounds)| body.planar_face(face).map(|plane| Flat { face, plane, bounds, inside: OnceCell::new() }))
+            .map(|(face, bounds)| Side { face, plane: body.planar_face(face), bounds, inside: OnceCell::new() })
             .collect())
     }
 
-    /// The points a little inside the edges of this face of `body`, read once.
+    /// The points a little inside the edges of this face of `body`, read once; the kernel's point
+    /// inside it where it is too narrow for any of those to lie on it.
     fn inside(&self, body: &Body, tol: f64) -> Result<&[(Vec3, f64)]> {
         if let Some(points) = self.inside.get() {
             return Ok(points);
         }
-        let points = body.points_beside_rim(self.face, STATIONS, INSIDE, tol)?;
+        let mut points = body.points_beside_rim(self.face, STATIONS, INSIDE, tol)?;
+        let mut on_it = false;
+        for &(p, band) in &points {
+            if body.point_lies_on_face(self.face, p, band)?.is_some() {
+                on_it = true;
+                break;
+            }
+        }
+        if !on_it {
+            points = body.points_inside_faces(&[self.face])?.into_iter().flatten().map(|(p, _)| (p, tol)).collect();
+        }
         Ok(self.inside.get_or_init(|| points))
     }
 
-    /// Whether this face and `other` could lie on each other within `tol`.
-    fn faces(&self, other: &Flat, tol: f64) -> bool {
-        let (a, b) = (&self.bounds, &other.bounds);
-        let clear = a.min.x > b.max.x + tol
-            || b.min.x > a.max.x + tol
-            || a.min.y > b.max.y + tol
-            || b.min.y > a.max.y + tol
-            || a.min.z > b.max.z + tol
-            || b.min.z > a.max.z + tol;
-        !clear && directions_aligned((-self.plane.normal()).into(), other.plane.normal().into(), OPPOSED, false)
+    /// Whether the box of this face is within `tol` of that of `other`.
+    fn near(&self, other: &Side, tol: f64) -> bool {
+        self.bounds.distance_to_box(&other.bounds) <= tol
+    }
+
+    /// Whether this face and `other` are flat and could lie on each other within `tol`.
+    fn faces(&self, other: &Side, tol: f64) -> bool {
+        let (Some(a), Some(b)) = (&self.plane, &other.plane) else { return false };
+        self.near(other, tol) && directions_aligned((-a.normal()).into(), b.normal().into(), OPPOSED, false)
     }
 }
 
 /// The faces two solids meet over, as groups of `a`'s faces and the group of `b`'s that covers the
 /// same ground. A cut face may be one face on one solid and several on the other.
-fn shared_faces(a: &Body, fa: &[Flat], b: &Body, fb: &[Flat], tol: f64) -> Result<Vec<[Vec<usize>; 2]>> {
+fn shared_faces(a: &Body, fa: &[Side], b: &Body, fb: &[Side], tol: f64) -> Result<Vec<[Vec<usize>; 2]>> {
     let mut groups: Vec<[Vec<usize>; 2]> = Vec::new();
     for p in fa {
         for q in fb.iter().filter(|q| p.faces(q, tol)) {
             if crate::blend::cancelled() {
                 return Err(crate::watch::cancelled_error("stitch"));
             }
-            if !covered(a, p, b, q, tol)? && !covered(b, q, a, p, tol)? {
+            if covered(a, p, b, q, tol)?.is_none() && covered(b, q, a, p, tol)?.is_none() {
                 continue;
             }
             // The groups either face is in become one with this pair.
@@ -226,19 +280,19 @@ fn shared_faces(a: &Body, fa: &[Flat], b: &Body, fb: &[Flat], tol: f64) -> Resul
     Ok(groups)
 }
 
-/// Whether flat face `f` of `a` lies on flat face `g` of `b` anywhere along the edges of `f`: a
-/// little inside them, a few times `tol`, where a face that only shares the edge does not reach.
-fn covered(a: &Body, f: &Flat, b: &Body, g: &Flat, tol: f64) -> Result<bool> {
+/// Where face `f` of `a` lies on face `g` of `b` along the edges of `f`, if it does: a little inside
+/// them, a few times `tol`, where a face that only shares the edge does not reach.
+fn covered(a: &Body, f: &Side, b: &Body, g: &Side, tol: f64) -> Result<Option<Vec3>> {
     for &(inside, band) in f.inside(a, tol)? {
         // Near a sharp corner the step in can leave its own face again.
         if near(&g.bounds, inside, tol)
             && b.point_lies_on_face(g.face, inside, tol)?.is_some()
             && a.point_lies_on_face(f.face, inside, band)?.is_some()
         {
-            return Ok(true);
+            return Ok(Some(inside));
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 /// Whether `p` is within `tol` of box `b` along each axis.

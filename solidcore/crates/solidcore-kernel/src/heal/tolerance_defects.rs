@@ -1441,12 +1441,12 @@ const DOMAIN_STEPS: u32 = 8;
 /// [`PAST_DOMAIN`] in UV, changes nothing: the check finds both on the face.
 ///
 /// The gaps kept on a grown face's edges and vertices were measured to its old domain, so they
-/// are forgotten. Whether any face grew.
+/// are forgotten. The edges of the faces that grew are returned: none where none did.
 ///
 /// # Errors
 ///
 /// [`SolidError::NotFound`] for a dangling id, and those of the evaluations.
-pub fn grow_planes_to_edges(k: &Kernel, b: &mut Brep) -> Result<bool> {
+pub fn grow_planes_to_edges(k: &Kernel, b: &mut Brep) -> Result<Vec<EdgeId>> {
     let mut maps = BTreeMap::new();
     let mut grew = BTreeSet::new();
     for eu in crate::topology::brep::p2::edgeuses(b, None)? {
@@ -1495,7 +1495,8 @@ pub fn grow_planes_to_edges(k: &Kernel, b: &mut Brep) -> Result<bool> {
         }
     }
     let grew: Vec<FaceId> = grew.into_iter().collect();
-    for e in face_incident_edges(b, &grew)? {
+    let edges: Vec<EdgeId> = face_incident_edges(b, &grew)?.into_iter().collect();
+    for &e in &edges {
         for eu in edge::edgeuses(b, e, None, None)? {
             b.edgeuse_mut(eu)?.max_edge_face_gap.reset();
         }
@@ -1503,7 +1504,7 @@ pub fn grow_planes_to_edges(k: &Kernel, b: &mut Brep) -> Result<bool> {
             reset_vertex_gap_caches(b, v)?;
         }
     }
-    Ok(!grew.is_empty())
+    Ok(edges)
 }
 
 /// Makes the trims of edge `e`'s uses again from its curve, after its old ones are deleted:

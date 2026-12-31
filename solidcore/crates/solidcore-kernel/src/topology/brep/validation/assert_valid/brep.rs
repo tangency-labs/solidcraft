@@ -334,6 +334,18 @@ pub(super) fn validate_and_update(
     }
 }
 
+/// [`validate_and_update`] growing tolerances, for the uses of `edges` and of no other edge (not
+/// upstream).
+pub(super) fn update_edges(
+    k: &mut Kernel,
+    b: &mut Brep,
+    rep: &mut Rep<'_>,
+    edges: &[EdgeId],
+) -> Result<(bool, ToleranceGaps)> {
+    let only: BTreeSet<EdgeId> = edges.iter().copied().collect();
+    validate_and_update_body(k, b, rep, false, None, Some(&only), None)
+}
+
 /// [`validate_and_update`] growing tolerances (not validating only), the edge use pairs it found
 /// with no gap over its tolerance on a body before skipped (not upstream): a pair whose digest
 /// ([`crate::geom::check_memo::update_pair_digest`], taken as the update comes to it) names one
