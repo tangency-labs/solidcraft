@@ -710,9 +710,10 @@ pub(crate) fn edge_support_guess(
 /// `centres` are the two points that touch both faces' planes at the filleted edge's point, one
 /// on each side of the edge; the one nearer the pipe at the middle of its fan is the ball's.
 /// At the middle of both fans the two-pipe system is singular for a right-angled corner (each
-/// centre moves along the other's contact direction there), and with legs of unequal length
-/// the solve does not leave it; a ball on both far edges of a corner stands close to the ball
-/// on both faces, so its direction is a guess the solve converges from. The middle of the fan
+/// centre moves along the other's contact direction there). Measured on an L with legs of
+/// 9.999 and 9.86 under a round of 10: seeded there the sections came back empty, seeded
+/// towards the centre they solve (the singular start is the likely cause, not traced further);
+/// a ball on both far edges of a corner stands close to the ball on both faces. The middle of the fan
 /// where the pipe's drop of the centre fails; `None` as [`edge_support_guess`].
 pub(crate) fn edge_support_guess_towards(
     k: &Kernel,
@@ -6325,6 +6326,103 @@ mod tests {
         let c = std::f64::consts::FRAC_1_SQRT_2;
         let off_pt = pipe.evaluate_point(&k, g).unwrap();
         assert!((off_pt - p(-7.0 - 10.0 * c, 0.0, 10.0 + 10.0 * c)).length() < 1e-12);
+    }
+
+    /// A ball on two edges seeds each pipe towards its centre before it rolled, not at mid-fan.
+    /// The set-up of the test above: the pipe of radius 10 about the circle of radius 7 at
+    /// z = 10 between the normals +z and the radial, a right angle. Its fan parameter is the
+    /// torus NURB's tube parameter, which grows with the tube angle `a` (the pipe's point is
+    /// the edge's point + 10 (cos a radial + sin a z), `a` from 0 at the radial to 90 degrees at
+    /// +z) but not in proportion to it, so the seed is read as the tube angle of the pipe's
+    /// point at it. The foot is asked at (-5.5, 0, 10): the edge's point (-7, 0, 10), the radial
+    /// -x. By hand, the centre given as (along the radial, along z) from the edge's point:
+    /// - (0.001, 10), the 9.999 leg under a round of 10: atan(0.001 / 10) = 0.005729578
+    ///   degrees from the +z normal, a = 89.994270422;
+    /// - (10, 0.14), the 9.86 leg: a = atan(0.14 / 10) = 0.802088513 degrees;
+    /// - (-0.5, 10), 2.86 degrees past the +z normal: held to the fan's end, a = 90.
+    ///
+    /// One edge with a face ([`edge_support_guess`]) stays at mid-fan, a = 45.
+    #[test]
+    fn a_two_edge_ball_s_foot_guess_is_turned_towards_its_unrolled_centre() {
+        use crate::blend::edge_support::{edge_support, FanReach};
+        use crate::curve::ellipse::Ellipse;
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::math::det;
+
+        let k = Kernel::default();
+        let frame = Axis2Placement::new(p(0.0, 0.0, 10.0), Vec3::X, Vec3::Y);
+        let curve: Curve = Ellipse::create_canonical_circle(&k, &frame, 7.0, None, None)
+            .unwrap()
+            .into();
+        let ivl = Extent1d::from_min_max(0.0, 360.0);
+        let e = edge_support(
+            &k,
+            &curve,
+            ivl,
+            [Vec3::Z, Vec3::X],
+            0.0,
+            10.0,
+            1e-9,
+            FanReach::Normals,
+        )
+        .unwrap()
+        .unwrap();
+        let base = &e.surface;
+        let pipe: Surface = crate::surface::offset_surface::OffsetSurface::new(
+            &k,
+            e.offset,
+            base.clone_for_evaluation().unwrap(),
+            false,
+            SS_UNKNOWN,
+        )
+        .unwrap()
+        .into();
+        // the tube angle in degrees of the pipe's point at a guess, in the plane y = 0 on the
+        // side of -x
+        let tube_angle = |guess: Point2| {
+            let on_edge = base.evaluate_point(&k, guess).unwrap();
+            assert!((on_edge - p(-7.0, 0.0, 10.0)).length() < 1e-9);
+            let on_pipe = pipe.evaluate_point(&k, guess).unwrap();
+            assert!(on_pipe.y.abs() < 1e-9);
+            assert!(((on_pipe - on_edge).length() - 10.0).abs() < 1e-9);
+            det::atan2(on_pipe.z - 10.0, -7.0 - on_pipe.x).to_degrees()
+        };
+        let pnt = p(-5.5, 0.0, 10.0);
+        let towards = |centres: [Point3; 2]| {
+            let guess = edge_support_guess_towards(&k, base, Some(FanParameter::V), pnt, centres)
+                .unwrap()
+                .unwrap();
+            tube_angle(guess)
+        };
+
+        // (0.001, 10) from the edge's point, and the point across the edge from it
+        let hair = towards([p(-7.001, 0.0, 20.0), p(-6.999, 0.0, 0.0)]);
+        assert!((hair - 89.994_270_422).abs() < 1e-6, "{hair}");
+        // (10, 0.14); the ball's centre is chosen whichever comes first
+        let low = towards([p(3.0, 0.0, 9.86), p(-17.0, 0.0, 10.14)]);
+        assert!((low - 0.802_088_513).abs() < 1e-6, "{low}");
+        // (-0.5, 10): past the +z normal, held to the fan's end there
+        let past = towards([p(-6.5, 0.0, 20.0), p(-7.5, 0.0, 0.0)]);
+        assert!((past - 90.0).abs() < 1e-6, "{past}");
+
+        // one edge and a face: the middle of the fan, as before
+        let domain = base.natural_uv_domain_with_nurb(&k).unwrap();
+        let mid_v = 0.5 * (domain.min().y + domain.max().y);
+        let plain = edge_support_guess(&k, base, Some(FanParameter::V), pnt)
+            .unwrap()
+            .unwrap();
+        assert_eq!(plain.y, mid_v);
+        assert!((tube_angle(plain) - 45.0).abs() < 1e-9);
+        // a face has no guess here either
+        let none = edge_support_guess_towards(
+            &k,
+            &plane(Vec3::Y),
+            None,
+            p(0.5, 0.5, 2.0),
+            [p(0.0, 0.0, 1.0), p(0.0, 0.0, -1.0)],
+        )
+        .unwrap();
+        assert!(none.is_none());
     }
 
     /// A plane has no edge support guess: the guess is only for a rail rolled onto an edge.

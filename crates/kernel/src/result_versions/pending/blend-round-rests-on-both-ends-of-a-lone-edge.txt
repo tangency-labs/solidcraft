@@ -1,1 +1,1 @@
-blend: a round along a lone edge, a hair too large for one of the faces beside it and too large for the other, rests on the outer edges of both (#44976)
+blend: a round along a lone edge, a hair too large for one of the faces beside it and too large for the other, rests on the outer edges of both; any round resting on the outer edges of both its faces is now worked out from another start, so it may differ in its last digits or be built where it was refused (#44976)

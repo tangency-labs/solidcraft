@@ -1388,18 +1388,25 @@ Along a lone edge whose two faces both end in a sharp edge before the ball touch
 on both those edges keeps the tangency tolerance at both ends of each fan, so less than 10 degrees
 past either face it is refused (an L bracket's inside bend 1.57 degrees past both faces), but where
 it is a hair too large for one of the faces: where, on both edges, it dips no more than
-`carried_face::NO_LEDGE` (1e-7 mm, the ledge that counts as none in #43591) past that face's plane
+`carried_face::NO_LEDGE` (1e-7 mm, the ledge that counts as none) past that face's plane
 at every section. Then each fan has no margin at its own face's normal, only the centre not past it
 (`held_by_edge`), and the tangency tolerance at the far one, as for a ball on one edge
-(tangency-labs/solidcraft#44976: an L's inside corner with legs 0.001 and 0.14 shorter than the
-radius, 0.000114 degrees past the first face, was refused). The section of a ball on two edges is
+(an L's inside corner with legs 0.001 and 0.14 shorter than the radius, 0.000114 degrees past the
+first face, was refused). The section of a ball on two edges is
 solved from each pipe's point towards the centre of the ball on both faces (the edge's point moved
-by r (n0 + n1) / (1 + n0 · n1)), held to the fan, not from the middle of each fan: there the
-two-pipe system is singular for a right-angled corner, and with unequal legs the solve found no
-section, so the rule above was never asked (`fillet_standard_solver/p2.rs`
-`edge_support_guess_towards`). A ball on one edge and a face is seeded as before. Tests: `tangent_rollover.rs`
+by r (n0 + n1) / (1 + n0 · n1)), held to the fan, not from the middle of each fan
+(`fillet_standard_solver/p2.rs` `edge_support_guess_towards`). What was measured, on an L with legs
+of 9.999 and 9.86 under a round of 10: seeded at the middle of both fans the pair's sections came
+back empty, so the rule above was never asked; seeded towards that centre they solve; and the
+trace's sections at the edge's ends needed the same seed (`fillet_solver/p4.rs`
+`c2_edge_end_section`). At the middle of both fans the two-pipe system is singular for a
+right-angled corner, which is the likely cause; why the solve returns nothing from there was not
+traced further. The seed is used for every ball on two edges, also one far past both faces, so
+such a round may differ in its last digits or be built where it was refused. A ball on one edge
+and a face is seeded as before. Tests: `tangent_rollover.rs`
 `a_round_a_hair_past_one_face_and_past_the_other_rests_on_both_sharp_ends`, `blend.rs`
-`a_round_a_hair_larger_than_one_leg_of_an_l_and_larger_than_the_other_rests_on_both_their_outer_edges`.
+`a_round_a_hair_larger_than_one_leg_of_an_l_and_larger_than_the_other_rests_on_both_their_outer_edges`,
+`fillet_standard_solver/p2.rs` `a_two_edge_ball_s_foot_guess_is_turned_towards_its_unrolled_centre`.
 A concave round as wide as its floor along a straight wall touches the floor's rim there, and past
 the wall's end, along an arc, it runs over that rim: its rail is nowhere on the floor, and the wall
 beyond the rim it touches trims it (#41681). Test: `tangent_rollover.rs`
