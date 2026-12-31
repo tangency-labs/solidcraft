@@ -119,6 +119,7 @@ use crate::math::{max2, Vec3, EFF_ZERO, EFF_ZERO_SQ};
 use crate::nurbs::basis_basic::SpanMaxima;
 use crate::nurbs::crv_basic::Curve;
 use crate::nurbs::geom::dist_cpt_cpt_homo;
+use crate::nurbs::knot_removal::{RemovalCurve, Window};
 use crate::nurbs::knots::{Basis, KnotVector, Side, MAX_DEGREE as KNOT_MAX_DEGREE};
 use crate::nurbs::math::{gamma, pascal_entry, pascal_triangle, CPoint, BIGD, NOW, NOZ};
 
@@ -1503,15 +1504,27 @@ pub fn crv_remove_knot_max_err(cur: &Curve, r: usize, s: usize) -> Result<f64> {
 /// and the last basis-maximum search failed (upstream then uses fallback bounds).
 ///
 /// Errors with `InvalidInput` (leaving the curve unchanged) where upstream would
-/// index out of bounds.
+/// index out of bounds, and when the curve does not have a knot count of `n + p + 2`.
+///
+/// The work grows with the knots, not with their square: each try and each removal reads
+/// and moves only the knots around it (`nurbs::knot_removal`, not upstream).
 pub fn crv_remove_knots(cur: &mut Curve, tol: f64) -> Result<bool> {
+    Ok(remove_knots_from(cur, tol, |run| run)?.0)
+}
+
+/// [`crv_remove_knots`] with the work it took ([`RemovalCurve::visited`]); `with` may change
+/// how the curve is worked on (the tests' reference).
+fn remove_knots_from(
+    cur: &mut Curve,
+    tol: f64,
+    with: impl FnOnce(RemovalCurve) -> RemovalCurve,
+) -> Result<(bool, usize)> {
     const OP: &str = OP_REMOVE;
     let pu = cur.degree();
     check_degree(pu, OP)?;
     let p = sx(pu, OP)?;
-    let mut n = sx(cur.n(), OP)?;
-    let mut m = sx(cur.m(), OP)?;
-    let ns = n;
+    let n = sx(cur.n(), OP)?;
+    let m = sx(cur.m(), OP)?;
     let mut tol = tol;
     let mut rat = false;
 
@@ -1527,18 +1540,10 @@ pub fn crv_remove_knots(cur: &mut Curve, tol: f64) -> Result<bool> {
         CTO * (get(uk, m, OP)? - get(uk, 0, OP)?).abs()
     };
 
-    // Working copies (the output curve).
-    let pw0 = cur.cpts().to_vec();
-    let mut qw = pw0.clone();
-    let mut uq = cur.knots().to_vec();
-
     // Local memory.
     let mlen = ux(m + 1, OP)?;
-    let mut rw = vec![CPoint::default(); 2 * pu + 1];
     let mut br = vec![BIGD; mlen];
     let mut sr = vec![0_isize; mlen];
-    let mut er = vec![0.0_f64; mlen];
-    let mut te = vec![0.0_f64; mlen];
     let mut minl = vec![0.0_f64; pu + 1];
     let mut maxl = vec![0.0_f64; pu + 1];
     let mut minr = vec![0.0_f64; pu + 1];
@@ -1550,32 +1555,37 @@ pub fn crv_remove_knots(cur: &mut Curve, tol: f64) -> Result<bool> {
     let mut r = p + 1;
     while r <= n {
         let i = r;
-        while r <= n && get(&uq, r, OP)? == get(&uq, r + 1, OP)? {
+        while r <= n && get(cur.knots(), r, OP)? == get(cur.knots(), r + 1, OP)? {
             r += 1;
         }
         set(&mut sr, r, r - i + 1, OP)?;
         if get(&sr, r, OP)? > p {
-            return Ok(error);
+            return Ok((error, 0));
         }
-        let b = remove_knot_max_err(&pw0, p, cur.knots(), r, get(&sr, r, OP)?)?;
+        let b = remove_knot_max_err(cur.cpts(), p, cur.knots(), r, get(&sr, r, OP)?)?;
         set(&mut br, r, b, OP)?;
         error = false;
         r += 1;
     }
 
+    // The curve while knots are removed (the output curve).
+    let mut run = with(RemovalCurve::new(cur.cpts(), cur.knots(), pu, br, sr, OP)?);
+    let mut w = Window::default();
+    let mut rw = vec![CPoint::default(); 2 * pu + 1];
+    let mut te: Vec<f64> = Vec::new();
+
     // Try to remove each knot.
-    loop {
-        // Find knot with smallest error.
-        let mut b = get(&br, p + 1, OP)?;
-        let mut s = get(&sr, p + 1, OP)?;
-        r = p + 1;
-        for i in p + 2..m - p {
-            if get(&br, i, OP)? < b {
-                b = get(&br, i, OP)?;
-                s = get(&sr, i, OP)?;
-                r = i;
-            }
-        }
+    // Find knot with smallest error.
+    while let Some(slot) = run.least(OP)? {
+        // The knots around it, as a curve of their own.
+        run.window(slot, &mut w, OP)?;
+        let r = w.r;
+        let mut n = w.n;
+        let m = w.m;
+        let b = get(&w.bounds, r, OP)?;
+        let s = get(&w.multiplicity, r, OP)?;
+        te.clear();
+        te.resize(w.knots.len(), 0.0);
 
         // If no more removable knot -> finished.
         if b == BIGD {
@@ -1590,15 +1600,15 @@ pub fn crv_remove_knots(cur: &mut Curve, tol: f64) -> Result<bool> {
         if (p + s) % 2 != 0 {
             // Compute maximums of basis functions over each span.
             k = (p + s + 1) / 2;
-            let alf = (get(&uq, r, OP)? - get(&uq, r - k, OP)?)
-                / (get(&uq, r - k + p + 1, OP)? - get(&uq, r - k, OP)?);
-            let bet = (get(&uq, r, OP)? - get(&uq, r - k + 1, OP)?)
-                / (get(&uq, r - k + p + 2, OP)? - get(&uq, r - k + 1, OP)?);
+            let alf = (get(&w.knots, r, OP)? - get(&w.knots, r - k, OP)?)
+                / (get(&w.knots, r - k + p + 1, OP)? - get(&w.knots, r - k, OP)?);
+            let bet = (get(&w.knots, r, OP)? - get(&w.knots, r - k + 1, OP)?)
+                / (get(&w.knots, r - k + p + 2, OP)? - get(&w.knots, r - k + 1, OP)?);
             let omb = 1.0 - bet;
             lam = alf / (alf + bet);
             oml = 1.0 - lam;
 
-            let knt = KnotVector::new(&uq, ux(m, OP)?)?;
+            let knt = KnotVector::new(&w.knots, ux(m, OP)?)?;
             // (The flag of this search is overwritten by the next one.)
             if let Some(sm) =
                 span_maxima_result(basis_find_all_span_maxima(&knt, ux(r - k, OP)?, pu, lto))?
@@ -1643,8 +1653,8 @@ pub fn crv_remove_knots(cur: &mut Curve, tol: f64) -> Result<bool> {
 
             // Check the error.
             for i in r - k..=r - k + p + 1 {
-                if get(&uq, i, OP)? != get(&uq, i + 1, OP)? {
-                    let t = get(&er, i, OP)? + get(&max, i - r + k, OP)? * b;
+                if get(&w.knots, i, OP)? != get(&w.knots, i + 1, OP)? {
+                    let t = get(&w.errors, i, OP)? + get(&max, i - r + k, OP)? * b;
                     set(&mut te, i, t, OP)?;
                     if t > tol {
                         rmf = false;
@@ -1655,7 +1665,7 @@ pub fn crv_remove_knots(cur: &mut Curve, tol: f64) -> Result<bool> {
         } else {
             // Compute maximum of basis function.
             k = (p + s) / 2;
-            let knt = KnotVector::new(&uq, ux(m, OP)?)?;
+            let knt = KnotVector::new(&w.knots, ux(m, OP)?)?;
             if let Some(sm) =
                 span_maxima_result(basis_find_all_span_maxima(&knt, ux(r - k, OP)?, pu, lto))?
             {
@@ -1671,8 +1681,8 @@ pub fn crv_remove_knots(cur: &mut Curve, tol: f64) -> Result<bool> {
 
             // Check the error.
             for i in r - k..=r - k + p {
-                if get(&uq, i, OP)? != get(&uq, i + 1, OP)? {
-                    let t = get(&er, i, OP)? + get(&max, i - r + k, OP)? * b;
+                if get(&w.knots, i, OP)? != get(&w.knots, i + 1, OP)? {
+                    let t = get(&w.errors, i, OP)? + get(&max, i - r + k, OP)? * b;
                     set(&mut te, i, t, OP)?;
                     if t > tol {
                         rmf = false;
@@ -1684,7 +1694,8 @@ pub fn crv_remove_knots(cur: &mut Curve, tol: f64) -> Result<bool> {
 
         if !rmf {
             // Knot is not removable.
-            set(&mut br, r, BIGD, OP)?;
+            set(&mut w.bounds, r, BIGD, OP)?;
+            run.put_back(&w, false, OP)?;
             continue;
         }
 
@@ -1695,8 +1706,8 @@ pub fn crv_remove_knots(cur: &mut Curve, tol: f64) -> Result<bool> {
             r - k + p
         };
         for i in r - k..=l {
-            if get(&uq, i, OP)? != get(&uq, i + 1, OP)? {
-                set(&mut er, i, get(&te, i, OP)?, OP)?;
+            if get(&w.knots, i, OP)? != get(&w.knots, i + 1, OP)? {
+                set(&mut w.errors, i, get(&te, i, OP)?, OP)?;
             }
         }
 
@@ -1710,21 +1721,21 @@ pub fn crv_remove_knots(cur: &mut Curve, tol: f64) -> Result<bool> {
         let mut ii: isize = 1;
         let mut jj = last - off;
 
-        set(&mut rw, 0, get(&qw, off, OP)?, OP)?;
-        set(&mut rw, last + 1 - off, get(&qw, last + 1, OP)?, OP)?;
+        set(&mut rw, 0, get(&w.points, off, OP)?, OP)?;
+        set(&mut rw, last + 1 - off, get(&w.points, last + 1, OP)?, OP)?;
 
         // Get new control points for one removal step.
         while j - i > 0 {
-            let ui = get(&uq, i, OP)?;
-            let ur = get(&uq, r, OP)?;
-            let alf = (get(&uq, i + p + 1, OP)? - ui) / (ur - ui);
+            let ui = get(&w.knots, i, OP)?;
+            let ur = get(&w.knots, r, OP)?;
+            let alf = (get(&w.knots, i + p + 1, OP)? - ui) / (ur - ui);
             let oma = 1.0 - alf;
-            let uj1 = get(&uq, j + p + 1, OP)?;
-            let bet = (uj1 - get(&uq, j, OP)?) / (uj1 - ur);
+            let uj1 = get(&w.knots, j + p + 1, OP)?;
+            let bet = (uj1 - get(&w.knots, j, OP)?) / (uj1 - ur);
             let omb = 1.0 - bet;
-            let v = CPoint::combine2(alf, get(&qw, i, OP)?, oma, get(&rw, ii - 1, OP)?);
+            let v = CPoint::combine2(alf, get(&w.points, i, OP)?, oma, get(&rw, ii - 1, OP)?);
             set(&mut rw, ii, v, OP)?;
-            let v = CPoint::combine2(bet, get(&qw, j, OP)?, omb, get(&rw, jj + 1, OP)?);
+            let v = CPoint::combine2(bet, get(&w.points, j, OP)?, omb, get(&rw, jj + 1, OP)?);
             set(&mut rw, jj, v, OP)?;
             i += 1;
             j -= 1;
@@ -1757,7 +1768,8 @@ pub fn crv_remove_knots(cur: &mut Curve, tol: f64) -> Result<bool> {
                 j -= 1;
             }
             if wmin < WMIN || wmax > WMAX {
-                set(&mut br, r, BIGD, OP)?;
+                set(&mut w.bounds, r, BIGD, OP)?;
+                run.put_back(&w, false, OP)?;
                 continue;
             }
         }
@@ -1770,67 +1782,63 @@ pub fn crv_remove_knots(cur: &mut Curve, tol: f64) -> Result<bool> {
         let mut i = first;
         let mut j = last;
         while j - i > 0 {
-            set(&mut qw, i, get(&rw, i - off, OP)?, OP)?;
-            set(&mut qw, j, get(&rw, j - off, OP)?, OP)?;
+            set(&mut w.points, i, get(&rw, i - off, OP)?, OP)?;
+            set(&mut w.points, j, get(&rw, j - off, OP)?, OP)?;
             i += 1;
             j -= 1;
         }
 
         // Shift down some parameters.
         if s == 1 {
-            let (a, c) = (get(&er, r - 1, OP)?, get(&er, r, OP)?);
-            set(&mut er, r - 1, if a > c { a } else { c }, OP)?;
+            let (a, c) = (get(&w.errors, r - 1, OP)?, get(&w.errors, r, OP)?);
+            set(&mut w.errors, r - 1, if a > c { a } else { c }, OP)?;
         }
         if s > 1 {
-            let v = get(&sr, r, OP)? - 1;
-            set(&mut sr, r - 1, v, OP)?;
+            let v = get(&w.multiplicity, r, OP)? - 1;
+            set(&mut w.multiplicity, r - 1, v, OP)?;
         }
         for i in r + 1..=m {
-            let v = get(&br, i, OP)?;
-            set(&mut br, i - 1, v, OP)?;
-            let v = get(&sr, i, OP)?;
-            set(&mut sr, i - 1, v, OP)?;
-            let v = get(&er, i, OP)?;
-            set(&mut er, i - 1, v, OP)?;
+            let v = get(&w.bounds, i, OP)?;
+            set(&mut w.bounds, i - 1, v, OP)?;
+            let v = get(&w.multiplicity, i, OP)?;
+            set(&mut w.multiplicity, i - 1, v, OP)?;
+            let v = get(&w.errors, i, OP)?;
+            set(&mut w.errors, i - 1, v, OP)?;
         }
 
         // Shift down knots and control points.
         for i in r + 1..=m {
-            let v = get(&uq, i, OP)?;
-            set(&mut uq, i - 1, v, OP)?;
+            let v = get(&w.knots, i, OP)?;
+            set(&mut w.knots, i - 1, v, OP)?;
         }
-        m -= 1;
         for i in fout + 1..=n {
-            let v = get(&qw, i, OP)?;
-            set(&mut qw, i - 1, v, OP)?;
+            let v = get(&w.points, i, OP)?;
+            set(&mut w.points, i - 1, v, OP)?;
         }
         n -= 1;
-
-        // If no more internal knots -> finished.
-        if n == p {
-            break;
-        }
 
         // Update error bounds.
         let k = if r - p > p + 1 { r - p } else { p + 1 };
         let l = if n < r + p - s { n } else { r + p - s };
         for i in k..=l {
-            if get(&uq, i, OP)? != get(&uq, i + 1, OP)? {
-                let b = remove_knot_max_err(&qw, p, &uq, i, get(&sr, i, OP)?)?;
-                set(&mut br, i, b, OP)?;
+            if get(&w.knots, i, OP)? != get(&w.knots, i + 1, OP)? {
+                let b =
+                    remove_knot_max_err(&w.points, p, &w.knots, i, get(&w.multiplicity, i, OP)?)?;
+                set(&mut w.bounds, i, b, OP)?;
                 error = false;
             }
         }
+        run.put_back(&w, true, OP)?;
     }
 
     // Compact output curve.
-    if n < ns {
-        qw.truncate(ux(n + 1, OP)?);
-        uq.truncate(ux(m + 1, OP)?);
-        *cur = Curve::new(qw, pu, uq)?;
+    let visited = run.visited();
+    if run.n() < cur.n() {
+        let (points, knots) = run.finish(OP)?;
+        *cur = Curve::new(points, pu, knots)?;
         error = false;
     }
-    Ok(error)
+    Ok((error, visited))
 }
 
 /// `Ok(Some(..))` on success, `Ok(None)` for an upstream error flag (recovered by the
@@ -2412,49 +2420,114 @@ pub(crate) fn crv_hull_points(cur: &Curve, ivl: &Extent1d) -> Option<Vec<(Vec3, 
 }
 
 /// The Euclidean control points of the piece of `cur` over `ivl` alone, each with the
-/// error bound of its coordinates: `cur` split at `ivl`'s ends (`crv_split`, skipped at an
-/// end of the natural domain), so the first and last points are the piece's end points
-/// and the piece lies in the convex hull of all of them. The bound is [`piece_slack`] of
-/// `cur`'s control points for the two splits (`p` convex-combination steps each), which
-/// also covers the division by the weight.
-///
-/// `None`, meaning no certified piece, when `cur` is not clamped, under the conditions of
-/// [`crv_hull_points`], when a knot-span subtraction is not finite, or when a split
-/// fails.
+/// error bound of its coordinates ([`CrvPieces::hull_points`], for one piece): `None`,
+/// meaning no certified piece, when [`CrvPieces::new`] or that refuses.
 ///
 /// Not upstream.
 #[must_use]
 pub fn crv_piece_hull_points(cur: &Curve, ivl: &Extent1d) -> Option<Vec<(Vec3, f64)>> {
-    let (p, n) = (cur.degree(), cur.n());
-    let knots = cur.knots();
-    nonempty_spans(knots, p, n)?;
-    let (lo, hi) = (ivl.min(), ivl.max());
-    let (first, last) = (*knots.get(p)?, *knots.get(n.checked_add(1)?)?);
-    let inside = lo.is_finite()
-        && hi.is_finite()
-        && (last - first).is_finite()
-        && first <= lo
-        && lo <= hi
-        && hi <= last;
-    if !inside || !is_clamped(knots, p) {
-        return None;
+    CrvPieces::new(cur)?.hull_points(ivl)
+}
+
+/// A curve whose pieces are enclosed one after another ([`CrvPieces::hull_points`]): what
+/// every piece needs of the whole curve, its checks and its rounding bound, is found once,
+/// so a piece costs a search of the knots and the points near it, not a pass over the curve
+/// (#27212: a proof that bounds a thousand pieces of a traced curve of thousands of points).
+///
+/// Not upstream.
+#[derive(Clone, Copy)]
+pub(crate) struct CrvPieces<'c> {
+    cur: &'c Curve,
+    /// The natural domain.
+    first: f64,
+    last: f64,
+    /// The error bound of every piece's points: [`piece_slack`] of all of `cur`'s control
+    /// points for the two splits (`p` convex-combination steps each), which also covers the
+    /// division by the weight.
+    slack: f64,
+}
+
+impl<'c> CrvPieces<'c> {
+    /// `None`, meaning no certified piece, when `cur` is not clamped, under the conditions of
+    /// [`crv_hull_points`], or when a knot-span subtraction is not finite.
+    pub(crate) fn new(cur: &'c Curve) -> Option<Self> {
+        let (p, n) = (cur.degree(), cur.n());
+        let knots = cur.knots();
+        nonempty_spans(knots, p, n)?;
+        let (first, last) = (*knots.get(p)?, *knots.get(n.checked_add(1)?)?);
+        if !(last - first).is_finite() || !is_clamped(knots, p) {
+            return None;
+        }
+        let slack = piece_slack(cur.cpts().iter().copied(), p.checked_mul(2)?)?;
+        Some(Self {
+            cur,
+            first,
+            last,
+            slack,
+        })
     }
-    let slack = piece_slack(cur.cpts().iter().copied(), p.checked_mul(2)?)?;
-    let mut piece = cur.clone();
-    if lo > first {
-        piece = crv_split(&piece, lo).ok()?.1;
+
+    /// The Euclidean control points of the piece over `ivl` alone, each with the error bound
+    /// of its coordinates: the curve split at `ivl`'s ends (`crv_split`, skipped at an end of
+    /// the natural domain), so the first and last points are the piece's end points and the
+    /// piece lies in the convex hull of all of them. `None` when `ivl` is not inside the
+    /// natural domain or a split fails.
+    ///
+    /// Only the control points about `ivl` are split ([`Self::about`]): a split reads the
+    /// knots and points within the degree of its parameter and copies the others, so the
+    /// piece is the whole curve's to the last bit.
+    pub(crate) fn hull_points(&self, ivl: &Extent1d) -> Option<Vec<(Vec3, f64)>> {
+        let (lo, hi) = (ivl.min(), ivl.max());
+        let inside =
+            lo.is_finite() && hi.is_finite() && self.first <= lo && lo <= hi && hi <= self.last;
+        if !inside {
+            return None;
+        }
+        let mut piece = self.about(lo, hi)?;
+        if lo > self.first {
+            piece = crv_split(&piece, lo).ok()?.1;
+        }
+        if hi < self.last {
+            piece = crv_split(&piece, hi).ok()?.0;
+        }
+        if !is_clamped(piece.knots(), piece.degree()) {
+            return None;
+        }
+        piece
+            .cpts()
+            .iter()
+            .map(|&c| Some((hull_point(c)?, self.slack)))
+            .collect()
     }
-    if hi < last {
-        piece = crv_split(&piece, hi).ok()?.0;
+
+    /// The curve's control points `a..=b` with their knots `a..=b + p + 1`, which hold all
+    /// that splits at `lo` and `hi` (inside the natural domain, `lo <= hi`) read.
+    ///
+    /// With `U[j]` the first knot not below `lo`, the split there reads the control points
+    /// from `j - 1 - p` on (those of the span before `lo` and, with `lo` a knot, of the spans
+    /// up to it). With `U[e]` the first knot above `hi`, the split there reads them up to
+    /// `e - 1`. The part's own domain, `U[a + p] = U[j - 1] < lo` to `U[b + 1] = U[e] > hi`,
+    /// holds both parameters inside it, so each split finds the same span and multiplicity
+    /// as on the whole curve. At an end of the natural domain the part runs to that end of
+    /// the curve, where nothing is split.
+    fn about(&self, lo: f64, hi: f64) -> Option<Curve> {
+        let (p, n) = (self.cur.degree(), self.cur.n());
+        let knots = self.cur.knots();
+        let a = if lo > self.first {
+            let j = knots.partition_point(|&u| u < lo);
+            j.checked_sub(p.checked_add(1)?)?
+        } else {
+            0
+        };
+        let b = if hi < self.last {
+            knots.partition_point(|&u| u <= hi).checked_sub(1)?
+        } else {
+            n
+        };
+        let points = self.cur.cpts().get(a..=b)?.to_vec();
+        let knots = knots.get(a..=b.checked_add(p)?.checked_add(1)?)?.to_vec();
+        Curve::new(points, p, knots).ok()
     }
-    if !is_clamped(piece.knots(), piece.degree()) {
-        return None;
-    }
-    piece
-        .cpts()
-        .iter()
-        .map(|&c| Some((hull_point(c)?, slack)))
-        .collect()
 }
 
 /// Rounding allowance for pieces made by `levels` convex-combination steps from
@@ -2876,6 +2949,99 @@ pub fn is_clamped(knots: &[f64], p: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nurbs::knot_removal::{curve_bits, rippled};
+
+    /// #27212: the hull points of a piece, read from the control points about it alone, are
+    /// those of the whole curve split at the piece's ends, to the last bit: at degrees 1 to 5,
+    /// rational and not, with knots repeated up to the degree and once past it, for pieces
+    /// between, at and across knots, at either end of the domain and over all of it. Pieces of
+    /// no length and pieces past the domain are refused by both.
+    #[test]
+    fn a_pieces_hull_is_the_whole_curves_split_at_its_ends() {
+        // the whole curve split at the piece's ends, wherever they lie
+        fn whole(cur: &Curve, lo: f64, hi: f64) -> Option<Vec<Vec3>> {
+            let (first, last) = cur.param_bounds();
+            if lo < first || hi > last {
+                return None;
+            }
+            let mut piece = cur.clone();
+            if lo > first {
+                piece = crv_split(&piece, lo).ok()?.1;
+            }
+            if hi < last {
+                piece = crv_split(&piece, hi).ok()?.0;
+            }
+            if !is_clamped(piece.knots(), piece.degree()) {
+                return None;
+            }
+            piece.cpts().iter().map(|&c| hull_point(c)).collect()
+        }
+        let (mut certain, mut refused) = (0, 0);
+        for p in 1..=5_usize {
+            for rational in [false, true] {
+                let mut knots = vec![0.0; p + 1];
+                for i in 1..=12_u32 {
+                    // multiplicities 1 to p + 1 in turn, uneven spans
+                    let m = 1 + (i as usize) % (p + 1);
+                    let u = f64::from(i) + 0.1 * f64::from(i * i % 7);
+                    knots.extend(std::iter::repeat_n(u, m));
+                }
+                knots.extend(vec![14.0; p + 1]);
+                let points = (0..knots.len() - p - 1)
+                    .map(|i| {
+                        let i = i as f64;
+                        let w = if rational { 1.0 + 0.3 * (i % 3.0) } else { NOW };
+                        CPoint::new(i * 1.7, (i * i) % 11.0 - 5.3, 0.3 * (i % 5.0), w)
+                    })
+                    .collect();
+                let cur = Curve::new(points, p, knots.clone()).unwrap();
+                let mut at = vec![-0.5, 14.5, 0.05, 13.99];
+                at.extend(knots.iter().copied());
+                at.extend(knots.windows(2).map(|w| 0.7 * w[0] + 0.3 * w[1]));
+                at.sort_by(f64::total_cmp);
+                at.dedup();
+                let pieces = CrvPieces::new(&cur).unwrap();
+                for (i, &lo) in at.iter().enumerate() {
+                    for &hi in &at[i..] {
+                        let want = whole(&cur, lo, hi);
+                        let got = pieces.hull_points(&Extent1d::from_min_max(lo, hi));
+                        let got = got.map(|g| g.into_iter().map(|(q, _)| q).collect::<Vec<_>>());
+                        assert_eq!(got, want, "degree {p}, [{lo}, {hi}]");
+                        if want.is_some() {
+                            certain += 1;
+                        } else {
+                            refused += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(certain > 2000 && refused > 200, "{certain}, {refused}");
+    }
+
+    /// #27212: a piece of a curve of many control points is read from those about it: a cubic
+    /// of 20000 points gives a piece inside one span its 4 points from a part of the curve of
+    /// at most 3 p + 2 points, wherever it lies.
+    #[test]
+    fn a_piece_reads_only_the_points_about_it() {
+        let (p, n) = (3_usize, 20_000_u32);
+        let mut knots = vec![0.0; p];
+        knots.extend((0..=n - 3).map(f64::from));
+        knots.extend(vec![f64::from(n - 3); p]);
+        let points = (0..n)
+            .map(|i| CPoint::new(f64::from(i), f64::from(i % 2), 0.0, NOW))
+            .collect();
+        let cur = Curve::new(points, p, knots).unwrap();
+        let pieces = CrvPieces::new(&cur).unwrap();
+        for lo in [0.25, 7.5, 9_999.5, f64::from(n - 4) + 0.25] {
+            let part = pieces.about(lo, lo + 0.25).unwrap();
+            assert!(part.cpts().len() <= 3 * p + 2, "{}", part.cpts().len());
+            let hull = pieces
+                .hull_points(&Extent1d::from_min_max(lo, lo + 0.25))
+                .unwrap();
+            assert_eq!(hull.len(), p + 1);
+        }
+    }
 
     /// Knots the constructors' fix-up would move are named, the first pair first: knots closer
     /// than the scaled zero that differ in their bits (merged), distinct knots closer than the
@@ -3395,6 +3561,70 @@ mod tests {
         assert!(!flag);
         assert_eq!(c.m(), 5);
         assert_eq!(c.n(), 2);
+    }
+
+    /// Working on the knots around the one tried gives the same knots and control points, to
+    /// the last bit, as working on the whole curve each time (#37409).
+    #[test]
+    fn knot_removal_in_windows_is_that_on_the_whole_curve() {
+        for count in [10, 1000] {
+            for rational in [false, true] {
+                let c = rippled(count, rational);
+                for tol in [0.0, 1e-9, 1e-4, 1e-2, 1e9] {
+                    let (mut a, mut b) = (c.clone(), c.clone());
+                    let (flag_a, _) = remove_knots_from(&mut a, tol, |run| run).unwrap();
+                    let (flag_b, _) = remove_knots_from(&mut b, tol, RemovalCurve::whole).unwrap();
+                    let case = format!("{count} points, rational {rational}, tolerance {tol}");
+                    assert_eq!(flag_a, flag_b, "{case}");
+                    assert_eq!(curve_bits(&a), curve_bits(&b), "{case}");
+                    if !rational && count == 1000 && tol == 1e-9 {
+                        // the straight stretches go, the rippled ones stay
+                        assert!(a.n() < 700 && a.n() > 300, "{}", a.n());
+                    }
+                    if !rational && count == 10 && tol == 1e9 {
+                        // no interior knot is left
+                        assert_eq!(a.n(), 3, "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A zigzag of 20,000 unit steps that turns every 8: exactly the corners are left, where
+    /// they were (degree 1 moves no control point).
+    #[test]
+    fn knot_removal_leaves_the_corners_of_a_long_zigzag() {
+        let steps = 20_000_u32;
+        let height = |i: u32| f64::from((i % 16).min(16 - i % 16));
+        let pw = (0..=steps)
+            .map(|i| CPoint::new(f64::from(i), height(i), 0.0, NOW))
+            .collect();
+        let mut u = vec![0.0];
+        u.extend((0..=steps).map(f64::from));
+        u.push(f64::from(steps));
+        let mut c = Curve::new(pw, 1, u).unwrap();
+        assert!(!crv_remove_knots(&mut c, 1e-6).unwrap());
+
+        let corners: Vec<f64> = (0..=steps).step_by(8).map(f64::from).collect();
+        assert_eq!(corners.len(), 2501);
+        let xs: Vec<f64> = c.cpts().iter().map(|p| p.x).collect();
+        assert_eq!(xs, corners);
+        for (i, p) in c.cpts().iter().enumerate() {
+            assert_eq!(p.y, if i % 2 == 0 { 0.0 } else { 8.0 });
+        }
+        assert_eq!(c.knots()[1..=2501], corners[..]);
+    }
+
+    /// Four times the points is about four times the work and a logarithm's little more, not
+    /// sixteen times (#37409).
+    #[test]
+    fn knot_removal_work_does_not_grow_with_the_square() {
+        let work = |count| {
+            let mut c = rippled(count, false);
+            remove_knots_from(&mut c, 1e-9, |run| run).unwrap().1
+        };
+        let (short, long) = (work(1000), work(4000));
+        assert!(short > 0 && long < 8 * short, "{short} then {long}");
     }
 
     /// The heap-allocating `basis_eval` / `crv_eval` as they were before

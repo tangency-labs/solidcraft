@@ -34,5 +34,11 @@
     "ui.weld.not_converted": "未转换：{welds}",
     "ui.weld.to_bodies": "转换为实体",
     "ui.weld.to_body": "转换为实体"
+  },
+  "de": {
+    "cmd.weld.to_bodies": "Schweißnähte in Körper umwandeln",
+    "ui.weld.not_converted": "Nicht umgewandelt: {welds}",
+    "ui.weld.to_bodies": "In Körper umwandeln",
+    "ui.weld.to_body": "In einen Körper umwandeln"
   }
 }

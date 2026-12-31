@@ -213,8 +213,9 @@ use crate::geom::geom_utility::p2::{
     evaluate_curve_continuity, frenet_from_derivatives, ContinuityType, CurveEval,
 };
 use crate::geom::global_solver::{
-    resolve_object_zone_tol_3d, Branch, GlobalSolve, GlobalSolver, ObjectZoneTol,
-    PreferredSolution, SolutionPairType, SolutionRequested, SolverOperation,
+    resolve_object_zone_tol_3d, solve_branch_in_run, Branch, GlobalSolve, GlobalSolver,
+    ObjectZoneTol, PreferredSolution, SolutionPairType, SolutionRequested, SolverOperation,
+    SortedRun,
 };
 use crate::geom::object::{NotifyOperation, ObjectRef};
 use crate::geom::solution_array::{ParameterDomains, Solution, SolutionObject, SolutionType};
@@ -664,6 +665,23 @@ impl CurveKind {
 #[derive(Debug)]
 pub(crate) struct GeometryMark(CurveMemo);
 
+/// Not upstream: a curve's certified control points, piece by piece ([`Curve::pieces`]).
+#[derive(Clone, Copy)]
+pub(crate) enum CurvePieces<'c> {
+    Line(&'c Line),
+    Spline(crate::nurbs::nurbs_crv::CrvPieces<'c>),
+}
+
+impl CurvePieces<'_> {
+    /// [`Curve::piece_hull_points`] of the piece over `interval`.
+    pub(crate) fn hull_points(&self, interval: &Extent1d) -> Option<Vec<(Point3, f64)>> {
+        match self {
+            Self::Line(l) => l.segment_over(interval).map(Vec::from),
+            Self::Spline(s) => s.hull_points(interval),
+        }
+    }
+}
+
 /// A curve (`SmCurve`): its concrete kind and the object owning it (`m_pOwner`:
 /// an edge, edge use, face or another curve).
 #[derive(Debug)]
@@ -706,9 +724,15 @@ impl Curve {
     /// `InvalidInput` for geometry nested deeper than `MAX_GEOMETRY_NESTING`.
     pub(crate) fn snapshot_copy(&self) -> Result<Self> {
         Surface::check_curve_evaluation_copy_depth(self, 0)?;
+        Ok(self.snapshot_copy_checked())
+    }
+
+    /// [`Curve::snapshot_copy`] of a curve whose nesting the caller has checked
+    /// (`Surface::check_curve_evaluation_copy_depth`).
+    pub(crate) fn snapshot_copy_checked(&self) -> Self {
         let mut copy = self.clone_exact_bounded();
         copy.notify_identity = self.notify_identity.duplicate_for_snapshot();
-        Ok(copy)
+        copy
     }
 
     /// Exact recursive copy after the caller validates the complete geometry graph.
@@ -1107,22 +1131,31 @@ impl Curve {
         }
     }
 
-    /// Not upstream: the points whose convex hull holds this curve over `interval`, whose
-    /// first and last are the curve's points at `interval`'s ends, each with the error bound
-    /// of its coordinates: a line's two ends, the control points of the piece over
-    /// `interval` of a B-spline or of the B-spline an ellipse, hyperbola or parabola
-    /// evaluates ([`BSplineCurve::piece_hull_points`]). `None` for the other kinds and when
-    /// no such piece is certain.
+    /// Not upstream: the points whose convex hull holds this curve over `interval`, whose first
+    /// and last are the curve's points at `interval`'s ends, each with the error bound of its
+    /// coordinates: a line's two ends, the control points of the piece over `interval` of a
+    /// B-spline or of the B-spline an ellipse, hyperbola or parabola evaluates
+    /// ([`CrvPieces::hull_points`](crate::nurbs::nurbs_crv::CrvPieces::hull_points)). `None`
+    /// for the other kinds and when no such piece is certain.
     #[must_use]
     pub fn piece_hull_points(&self, interval: &Extent1d) -> Option<Vec<(Point3, f64)>> {
-        match &self.kind {
-            CurveKind::Line(l) => l.segment_over(interval).map(Vec::from),
-            CurveKind::BSpline(b) => b.piece_hull_points(interval),
-            CurveKind::Ellipse(e) => e.base().piece_hull_points(interval),
-            CurveKind::Hyperbola(h) => h.base().piece_hull_points(interval),
-            CurveKind::Parabola(p) => p.base().piece_hull_points(interval),
-            _ => None,
-        }
+        self.pieces()?.hull_points(interval)
+    }
+
+    /// Not upstream: [`Self::piece_hull_points`] for many pieces of one curve, what each
+    /// needs of the whole curve found once (#27212). `None` where no piece of the curve is
+    /// certain.
+    #[must_use]
+    pub(crate) fn pieces(&self) -> Option<CurvePieces<'_>> {
+        let spline = match &self.kind {
+            CurveKind::Line(l) => return Some(CurvePieces::Line(l)),
+            CurveKind::BSpline(b) => b,
+            CurveKind::Ellipse(e) => e.base(),
+            CurveKind::Hyperbola(h) => h.base(),
+            CurveKind::Parabola(p) => p.base(),
+            _ => return None,
+        };
+        spline.pieces().map(CurvePieces::Spline)
     }
 
     /// The B-spline (base) of the kinds derived from `SmBSplineCurve` (`SM_CAST_PTR`):
@@ -1776,6 +1809,19 @@ impl Curve {
         non_zero_tangents: bool,
         out: &mut [Vec3],
     ) -> Result<()> {
+        if let CurveKind::Line(l) = &self.kind {
+            let num_derivs = out
+                .len()
+                .checked_sub(1)
+                .ok_or_else(|| SolidError::curve(OP_EVAL, CurveFailure::NoEvaluationSlots))?;
+            // Charged first, as `Curve::evaluate` charges: a proof-work kernel stops (and stops
+            // its work) on an order past what it pays for. Then the order limit `Curve::evaluate`
+            // enforces, before anything is written.
+            self.charge_query_evaluation(k, num_derivs, non_zero_tangents)?;
+            crate::curve::check_eval_derivs(num_derivs, OP_EVAL)?;
+            l.evaluate_into(t, num_derivs, out);
+            return Ok(());
+        }
         let base = match &self.kind {
             CurveKind::BSpline(c) => Some(c),
             CurveKind::Hyperbola(c) => Some(c.base()),
@@ -4106,6 +4152,9 @@ pub struct CcGlobalSolver<'t, O> {
     pub kernel: Option<&'t Kernel>,
     /// Best feasible distance of a rejected projected-minimum candidate.
     pub(super) rejected_projected_distance: f64,
+    /// How near zero a surface projected crossing must solve; `None`: within the
+    /// search tolerance.
+    pub(super) crossing_accuracy: Option<f64>,
 }
 
 impl<'t, O: SolutionObject + 't> CcGlobalSolver<'t, O> {
@@ -4124,6 +4173,7 @@ impl<'t, O: SolutionObject + 't> CcGlobalSolver<'t, O> {
             curves: None,
             kernel: None,
             rejected_projected_distance: f64::INFINITY,
+            crossing_accuracy: None,
         }
     }
 
@@ -4371,6 +4421,7 @@ impl<'t, O: SolutionObject + 't> CpGlobalSolver<'t, O> {
     ///
     /// Those of the base test and of the tree queries; [`SolidError::Unported`] once
     /// the curve span data is needed.
+    #[allow(clippy::neg_cmp_op_on_partial_ord)] // keeps the answer for a NaN
     pub fn may_contain_answers(&self, branch: &Branch) -> Result<bool> {
         // Use general BranchMayContainAnswers() check for all cases but NORMALIZE
         if self.base.operation != SolverOperation::Normalize {
@@ -4411,10 +4462,7 @@ impl<'t, O: SolutionObject + 't> CpGlobalSolver<'t, O> {
         let (ang_deg_from_perp, _t) = segment_point_angle_deg_to_perp(pt0, pt1, test_pnt);
 
         // cull cases where no perp drop point is possible
-        if ang_deg_from_perp * 0.99 - EFF_ZERO > turn {
-            return Ok(false);
-        }
-        Ok(true)
+        Ok(!(ang_deg_from_perp * 0.99 - EFF_ZERO > turn))
     }
 }
 
@@ -4478,6 +4526,8 @@ pub struct CurvePropertyGs<'t, O> {
     /// owner object, `pCurveNode->GetOwnerObject()`); `None` until set with
     /// [`CurvePropertyGs::with_curve`].
     pub curve: Option<&'t Curve>,
+    /// The long solution list of a solve in progress ([`SortedRun`]).
+    run: Option<SortedRun<O>>,
 }
 
 /// Angle measure of the `MINIMIZE_*ANGLE*` properties for the unit projected
@@ -4525,6 +4575,7 @@ impl<'t, O: SolutionObject + 't> CurvePropertyGs<'t, O> {
             property_value,
             opt_vectors,
             curve: None,
+            run: None,
         }
     }
 
@@ -4859,8 +4910,8 @@ impl<'t, O: SolutionObject + 't> CurvePropertyGs<'t, O> {
 impl<O: SolutionObject> CurvePropertyGs<'_, O> {
     /// Not upstream (tangency-labs/solidcraft#31834): for
     /// [`CurvePropertyType::PlaneIntersection`], whether the curve lies farther from the plane
-    /// than two bodies' tolerances together over the middle of the way between two of its
-    /// single crossings with it, so that they are two crossings and not one contact.
+    /// than two bodies' tolerances together on the way between two of its single
+    /// crossings with it, so that they are two crossings and not one contact.
     ///
     /// [`GlobalSolver::identical_solutions`] calls two crossings one wherever their parameters
     /// agree within 1e-4 of the curve's interval. On a circle of radius `r` that is an arc whose
@@ -4875,20 +4926,23 @@ impl<O: SolutionObject> CurvePropertyGs<'_, O> {
     /// limit by more than its rounding: the evaluated point's
     /// ([`Curve::point_error_bound`]) and the four rounded terms of its distance from the plane
     /// ([`gamma`]: Higham, *Accuracy and Stability of Numerical Algorithms*, §3.1). Nothing is
-    /// ever read from a point that is not past the limit: with any such reading, or a curve
+    /// ever read from a point that is not past the limit: with only such readings, or a curve
     /// kind without a rounding bound, the two stay one solution, as before.
     ///
-    /// Any one reading is a proof. All of 1/4, 1/2 and 3/4 of the way are asked for only to keep
-    /// more thin stretches as they were: with the middle alone, a plane 2.02e-5 to 2.2e-5
-    /// inside a torus of tube radius 8000 gave both circles and the boolean then refused, where
-    /// it had left the torus whole. It fits how a boolean places faces, by stepping off the
-    /// crossing into the stretch beside it, where faces no farther apart than the limit read as
-    /// lying on each other.
+    /// Any one reading is a proof, and all of 1/4, 1/2 and 3/4 of the way past the limit give two
+    /// crossings. Where only some are, the dip is as thin as the tolerance, and either answer can
+    /// be the one a boolean builds from: it places faces by stepping off the crossing into the
+    /// stretch beside it, where faces no farther apart than the limit read as lying on each other.
+    /// Such a dip is noted, and is one solution unless the kernel's readings take thin dips
+    /// ([`crate::kernel::ContactReadings::taking_thin_dips`]): an operation that fails with it as
+    /// one contact is done again with it as two crossings.
     ///
     /// On a closed curve two crossings either side of its ends have parameters a whole interval
     /// apart and are never called identical, so the way between them never runs through the
     /// ends. A plane the curve touches, or runs along within the bound, keeps one solution.
     fn curve_leaves_plane_between(&self, sol1: &Solution<O>, sol2: &Solution<O>) -> Result<bool> {
+        /// How far along the way between the crossings the curve is read.
+        const AT: [f64; 3] = [0.25, 0.5, 0.75];
         if self.property != CurvePropertyType::PlaneIntersection
             || sol1.solution_type != SolutionType::SingleValue
             || sol2.solution_type != SolutionType::SingleValue
@@ -4901,7 +4955,8 @@ impl<O: SolutionObject> CurvePropertyGs<'_, O> {
         let (k, normal) = (self.kernel, self.opt(0)?);
         let bound = xsect_tol_3d(k, SmallTopoType::NormalSize).max(self.base.tolerance_3d);
         let (t1, t2) = (sol1.start.param(0)?, sol2.start.param(0)?);
-        for f in [0.25, 0.5, 0.75] {
+        let mut past = 0;
+        for f in AT {
             let t = t1 + (t2 - t1) * f;
             let Some(point) = ignored(curve.evaluate_point(k, t))? else {
                 return Ok(false);
@@ -4917,11 +4972,14 @@ impl<O: SolutionObject> CurvePropertyGs<'_, O> {
                 + offset.abs();
             let along = normal.x.abs() + normal.y.abs() + normal.z.abs();
             let rounding = (error * along + gamma(4) * terms) * (1.0 + gamma(8));
-            if !(gap.is_finite() && gap > bound + rounding) {
-                return Ok(false);
-            }
+            past += usize::from(gap.is_finite() && gap > bound + rounding);
         }
-        Ok(true)
+        if (1..AT.len()).contains(&past) {
+            let readings = k.contact_readings();
+            readings.note_thin_dip();
+            return Ok(readings.takes_thin_dips());
+        }
+        Ok(past == AT.len())
     }
 }
 
@@ -4936,6 +4994,24 @@ impl<'t, O: SolutionObject + 't> GlobalSolve<'t, O> for CurvePropertyGs<'t, O> {
 
     fn branch_may_contain_answers(&mut self, branch: &Branch) -> Result<bool> {
         self.may_contain_answers(branch)
+    }
+
+    // neither its culls nor its local solves read the list while it is filling
+    fn sorted_run(&mut self) -> Option<&mut Option<SortedRun<O>>> {
+        Some(&mut self.run)
+    }
+
+    // (its `identical_solutions` only tells more solutions apart than the shared rule)
+    fn first_parameter_reach(&self, solution: &Solution<O>) -> Option<f64> {
+        let domains = TreeCurves {
+            trees: [self.base.trees[0], None],
+            curves: [self.curve, None],
+        };
+        GlobalSolver::first_parameter_reach_in(solution, &domains)
+    }
+
+    fn solve_branch(&mut self, branch: &Branch) -> Result<()> {
+        solve_branch_in_run(self, branch)
     }
 
     fn find_best_subdivision_node(&self, branch: &Branch) -> Result<(usize, bool)> {
@@ -4994,6 +5070,8 @@ pub struct CciGlobalSolver<'t, O> {
     /// The kernel the local solves run in (upstream reaches it through the curves'
     /// context); `None` until set with [`CciGlobalSolver::with_curves`].
     pub kernel: Option<&'t Kernel>,
+    /// The long solution list of a solve in progress ([`SortedRun`]).
+    run: Option<SortedRun<O>>,
 }
 
 impl<'t, O: SolutionObject + 't> CciGlobalSolver<'t, O> {
@@ -5018,6 +5096,17 @@ impl<'t, O: SolutionObject + 't> CciGlobalSolver<'t, O> {
             self_intersection: core::ptr::eq(tree1, tree2),
             curves: None,
             kernel: None,
+            run: None,
+        }
+    }
+
+    /// The parameter domains of the curves the solutions name.
+    fn domains(&self) -> TreeCurves<'_, O> {
+        TreeCurves {
+            trees: [self.base.trees[0], self.base.trees[1]],
+            curves: self
+                .curves
+                .map_or([None, None], |[c1, c2]| [Some(c1), Some(c2)]),
         }
     }
 
@@ -5043,6 +5132,20 @@ impl<'t, O: SolutionObject + 't> GlobalSolve<'t, O> for CciGlobalSolver<'t, O> {
         &mut self.base
     }
 
+    // only the intersection test, which keeps one solution up to date, reads the list
+    // while it is filling
+    fn sorted_run(&mut self) -> Option<&mut Option<SortedRun<O>>> {
+        (self.base.operation != SolverOperation::IntersectionTest).then_some(&mut self.run)
+    }
+
+    fn first_parameter_reach(&self, solution: &Solution<O>) -> Option<f64> {
+        GlobalSolver::first_parameter_reach_in(solution, &self.domains())
+    }
+
+    fn solve_branch(&mut self, branch: &Branch) -> Result<()> {
+        solve_branch_in_run(self, branch)
+    }
+
     fn local_solve(&mut self, branch: &Branch) -> Result<bool> {
         self.local_solve_branch(branch)
     }
@@ -5055,11 +5158,7 @@ impl<'t, O: SolutionObject + 't> GlobalSolve<'t, O> for CciGlobalSolver<'t, O> {
         sol1: &Solution<O>,
         sol2: &Solution<O>,
     ) -> Result<(SolutionPairType, Option<PreferredSolution>)> {
-        let trees = [self.base.trees[0], self.base.trees[1]];
-        let curves = self
-            .curves
-            .map_or([None, None], |[c1, c2]| [Some(c1), Some(c2)]);
-        let domains = TreeCurves { trees, curves };
+        let domains = self.domains();
         self.base.identical_solutions_in(sol1, sol2, &domains)
     }
 }
@@ -6160,6 +6259,30 @@ mod tests {
                 opt_vectors: &vecs,
             };
             gs_on.solve_it(&req_on, &mut sols_on).unwrap();
+        }
+    }
+
+    #[test]
+    fn evaluate_into_line_matches_evaluate_bit_for_bit() {
+        let k = Kernel::default();
+        let line = Curve::from(Line::from_points(
+            Point3::new(1.25, -2.5, 3.75),
+            Point3::new(11.25, 7.5, -6.25),
+            3,
+        ));
+        for t in [0.0, 0.25, 0.5, 1.0] {
+            for nd in 0..=3 {
+                let want = line.evaluate(&k, t, nd, true, false).unwrap();
+                let mut got = vec![Vec3::new(99.0, 99.0, 99.0); nd + 1];
+                line.evaluate_into(&k, t, true, false, &mut got).unwrap();
+                assert_eq!(got.len(), want.len());
+                for (g, w) in got.iter().zip(&want) {
+                    assert_eq!(
+                        [g.x.to_bits(), g.y.to_bits(), g.z.to_bits()],
+                        [w.x.to_bits(), w.y.to_bits(), w.z.to_bits()]
+                    );
+                }
+            }
         }
     }
 }

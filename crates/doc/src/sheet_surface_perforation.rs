@@ -75,13 +75,14 @@ impl SurfaceSheet {
         Some([x, y])
     }
 
-    /// Takes the flat from the panel placed at `flat`. Each perforation field stays where it is on
+    /// Takes the flat from the panel placed at `flat`, held at its point `held`. Each perforation field stays where it is on
     /// the sheet: its rows and its outline go with the flat.
-    pub(crate) fn take_flat_from(&mut self, flat: Rigid3) {
+    pub(crate) fn take_flat_from(&mut self, flat: Rigid3, held: Vec2) {
         let taken_from = self.places.iter().position(|p| *p == Some(self.flat));
         let laid = |s: &Self| s.develop().ok()?.placements.get(taken_from?).copied().flatten();
         let before = laid(self);
         self.flat = flat;
+        self.held = Some(held);
         let (Some(before), Some(after)) = (before, laid(self)) else { return };
         let moved = before.inverse().then(&after);
         for p in &mut self.perforations {
@@ -374,9 +375,16 @@ mod tests {
             relief_depth: 1.0,
             bend_relief: BendReliefShape::Rectangular,
         };
-        let conv =
-            convert_surfaces(&mb, &|_| Ok(rule), &[Vec3::new(0.0, 0.0, 50.0)], SheetFaces::Sheet { face: None, skip: &[] }, &[], false, &IDENTITY)
-                .unwrap();
+        let conv = convert_surfaces(
+            &mb,
+            &|_| Ok(rule),
+            &[Vec3::new(0.0, 0.0, 50.0)],
+            SheetFaces::Sheet { face: None, skip: &[], keep_radii: false },
+            &[],
+            false,
+            &IDENTITY,
+        )
+        .unwrap();
         let (mut sheet, _) = SurfaceSheet::converted("PerfBracket", "T1", &conv, 1, &crate::naming::face_names(&mb)).unwrap();
         let mut perf = SheetPerforation {
             feature: 10,
@@ -425,7 +433,8 @@ mod tests {
             relief_depth: 1.0,
             bend_relief: BendReliefShape::Rectangular,
         };
-        let conv = convert_surfaces(&mb, &|_| Ok(rule), &[], SheetFaces::Sheet { face: None, skip: &[] }, &[], false, &IDENTITY).unwrap();
+        let conv =
+            convert_surfaces(&mb, &|_| Ok(rule), &[], SheetFaces::Sheet { face: None, skip: &[], keep_radii: false }, &[], false, &IDENTITY).unwrap();
         let (mut sheet, _) = SurfaceSheet::converted("Window", "T1", &conv, 1, &crate::naming::face_names(&mb)).unwrap();
         // The loose piece in the panel's chart, 5 inside the window's edges.
         let window = sheet.sheet.panels[0].region.holes[0].segs.iter().map(|g| g.point_at(0.0)).collect::<Vec<_>>();

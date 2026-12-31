@@ -29,11 +29,14 @@ pub(crate) mod loft_sheet_tests;
 pub(crate) mod measure_surface_tests;
 pub(crate) mod midsurface_samples_tests;
 pub(crate) mod naming_history_tests;
+pub(crate) mod old_area_picks_tests;
+pub(crate) mod openscad_tests;
 pub(crate) mod panels {
     #[allow(unused_imports)]
     pub use solidcraft_engine::panels::*;
     mod tests;
 }
+pub(crate) mod offset_face_sheet_tests;
 pub(crate) mod pattern_suppress_tests;
 pub(crate) mod profile_curves_tests;
 pub(crate) mod profile_fallback_tests;
