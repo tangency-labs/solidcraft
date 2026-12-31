@@ -1,0 +1,50 @@
+{
+  "en": {
+    "timeline.kept_separate_along_edge": "These bodies only touch along an edge, so they were kept as separate bodies. To join them, let the shapes overlap a little.",
+    "timeline.kept_separate_along_line": "These bodies only touch along a line, so they were kept as separate bodies. To join them, let the shapes overlap a little.",
+    "timeline.kept_separate_at_point": "These bodies only touch at a point, so they were kept as separate bodies. To join them, let the shapes overlap a little.",
+    "timeline.kept_separate_touching": "These bodies only touch along a line or at a point, so they were kept as separate bodies. To join them, let the shapes overlap a little."
+  },
+  "de": {
+    "timeline.kept_separate_along_edge": "Diese Körper berühren sich nur entlang einer Kante und wurden deshalb als separate Körper beibehalten. Um sie zu verbinden, lassen Sie die Formen etwas überlappen.",
+    "timeline.kept_separate_along_line": "Diese Körper berühren sich nur entlang einer Linie und wurden deshalb als separate Körper beibehalten. Um sie zu verbinden, lassen Sie die Formen etwas überlappen.",
+    "timeline.kept_separate_at_point": "Diese Körper berühren sich nur in einem Punkt und wurden deshalb als separate Körper beibehalten. Um sie zu verbinden, lassen Sie die Formen etwas überlappen.",
+    "timeline.kept_separate_touching": "Diese Körper berühren sich nur entlang einer Linie oder in einem Punkt und wurden deshalb als separate Körper beibehalten. Um sie zu verbinden, lassen Sie die Formen etwas überlappen."
+  },
+  "ja": {
+    "timeline.kept_separate_along_edge": "これらのボディはエッジでしか接していないため、別々のボディとして残されました。結合するには、形状を少し重ねてください。",
+    "timeline.kept_separate_along_line": "これらのボディは線でしか接していないため、別々のボディとして残されました。結合するには、形状を少し重ねてください。",
+    "timeline.kept_separate_at_point": "これらのボディは点でしか接していないため、別々のボディとして残されました。結合するには、形状を少し重ねてください。",
+    "timeline.kept_separate_touching": "これらのボディは線または点でしか接していないため、別々のボディとして残されました。結合するには、形状を少し重ねてください。"
+  },
+  "zh": {
+    "timeline.kept_separate_along_edge": "这些实体仅在一条边处接触，因此保留为独立的实体。若要合并它们，请让形状稍微重叠。",
+    "timeline.kept_separate_along_line": "这些实体仅在一条线处接触，因此保留为独立的实体。若要合并它们，请让形状稍微重叠。",
+    "timeline.kept_separate_at_point": "这些实体仅在一个点处接触，因此保留为独立的实体。若要合并它们，请让形状稍微重叠。",
+    "timeline.kept_separate_touching": "这些实体仅在一条线或一个点处接触，因此保留为独立的实体。若要合并它们，请让形状稍微重叠。"
+  },
+  "ko": {
+    "timeline.kept_separate_along_edge": "이 바디들은 모서리에서만 닿아 있어 별도의 바디로 유지되었습니다. 결합하려면 형상을 약간 겹치게 하세요.",
+    "timeline.kept_separate_along_line": "이 바디들은 선에서만 닿아 있어 별도의 바디로 유지되었습니다. 결합하려면 형상을 약간 겹치게 하세요.",
+    "timeline.kept_separate_at_point": "이 바디들은 한 점에서만 닿아 있어 별도의 바디로 유지되었습니다. 결합하려면 형상을 약간 겹치게 하세요.",
+    "timeline.kept_separate_touching": "이 바디들은 선 또는 점에서만 닿아 있어 별도의 바디로 유지되었습니다. 결합하려면 형상을 약간 겹치게 하세요."
+  },
+  "vi": {
+    "timeline.kept_separate_along_edge": "Các khối này chỉ chạm nhau dọc theo một cạnh, nên được giữ thành các khối riêng. Để nối chúng, hãy cho các hình chồng lên nhau một chút.",
+    "timeline.kept_separate_along_line": "Các khối này chỉ chạm nhau dọc theo một đường, nên được giữ thành các khối riêng. Để nối chúng, hãy cho các hình chồng lên nhau một chút.",
+    "timeline.kept_separate_at_point": "Các khối này chỉ chạm nhau tại một điểm, nên được giữ thành các khối riêng. Để nối chúng, hãy cho các hình chồng lên nhau một chút.",
+    "timeline.kept_separate_touching": "Các khối này chỉ chạm nhau dọc theo một đường hoặc tại một điểm, nên được giữ thành các khối riêng. Để nối chúng, hãy cho các hình chồng lên nhau một chút."
+  },
+  "ar": {
+    "timeline.kept_separate_along_edge": "تتلامس هذه الأجسام على طول حافة فقط، لذلك بقيت أجسامًا منفصلة. لضمها، اجعل الأشكال تتداخل قليلًا.",
+    "timeline.kept_separate_along_line": "تتلامس هذه الأجسام على طول خط فقط، لذلك بقيت أجسامًا منفصلة. لضمها، اجعل الأشكال تتداخل قليلًا.",
+    "timeline.kept_separate_at_point": "تتلامس هذه الأجسام عند نقطة فقط، لذلك بقيت أجسامًا منفصلة. لضمها، اجعل الأشكال تتداخل قليلًا.",
+    "timeline.kept_separate_touching": "تتلامس هذه الأجسام على طول خط أو عند نقطة فقط، لذلك بقيت أجسامًا منفصلة. لضمها، اجعل الأشكال تتداخل قليلًا."
+  },
+  "he": {
+    "timeline.kept_separate_along_edge": "הגופים האלה נוגעים זה בזה רק לאורך קצה, ולכן נשארו גופים נפרדים. כדי לאחד אותם, תנו לצורות לחפוף מעט.",
+    "timeline.kept_separate_along_line": "הגופים האלה נוגעים זה בזה רק לאורך קו, ולכן נשארו גופים נפרדים. כדי לאחד אותם, תנו לצורות לחפוף מעט.",
+    "timeline.kept_separate_at_point": "הגופים האלה נוגעים זה בזה רק בנקודה, ולכן נשארו גופים נפרדים. כדי לאחד אותם, תנו לצורות לחפוף מעט.",
+    "timeline.kept_separate_touching": "הגופים האלה נוגעים זה בזה רק לאורך קו או בנקודה, ולכן נשארו גופים נפרדים. כדי לאחד אותם, תנו לצורות לחפוף מעט."
+  }
+}
