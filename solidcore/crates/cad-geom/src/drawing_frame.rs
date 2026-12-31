@@ -85,6 +85,13 @@ pub fn pitch_scaled_cap(reference_cap: f64, measured_pitch: f64, reference_pitch
     }
 }
 
+/// The cap height that fits a one-row text into `room_mm` when it measured `measured_width_mm` at
+/// `cap_mm`, never under `least_mm` and a hair under the exact ratio so rounding stays inside.
+#[must_use]
+pub fn cap_for_room(cap_mm: f64, measured_width_mm: f64, room_mm: f64, least_mm: f64) -> f64 {
+    (cap_mm * room_mm / measured_width_mm.max(crate::vec_geom::EPS) * (1.0 - 1e-9)).max(least_mm)
+}
+
 /// The baseline anchor of a local text block `local` at `at`, placed about the centre of a frame
 /// field whose untouched box starts at `origin` and whose frame is turned `angle` radians.
 #[must_use]
@@ -270,6 +277,13 @@ mod tests {
         assert_eq!(pitch_scaled_cap(2.5, 4.0, 4.0), 2.5);
         assert_eq!(pitch_scaled_cap(2.5, 3.2, 4.0), 2.0);
         assert_eq!(pitch_scaled_cap(2.5, 3.2, 0.0), 2.5);
+        let fitted = cap_for_room(2.5, 28.0, 24.2, 0.02);
+        assert!(
+            (fitted - 2.5 * 24.2 / 28.0 * (1.0 - 1e-9)).abs() < 1e-12,
+            "{fitted}"
+        );
+        assert_eq!(cap_for_room(2.5, 1000.0, 1.0, 0.02), 0.02);
+        assert_eq!(cap_for_room(2.5, 28.0, 24.2, 3.0), 3.0);
         let local = Aabb2 {
             min: Vec2::ZERO,
             max: Vec2::new(24.2, 4.2),

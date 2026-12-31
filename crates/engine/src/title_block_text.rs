@@ -934,8 +934,8 @@ fn broken_to_fit(
 /// Its lines stay in the field's own frame until the result is turned onto the sheet; explicit
 /// line breaks are kept, words may wrap, and a value still too large at the smallest letters is
 /// clipped with an ellipsis so no ink leaves the cell. Answers its lines, their baseline anchor in
-/// sheet millimetres and the field's angle.
-fn frame_text(field: &FrameField, text: &str, fonts: &PaperFonts) -> Result<(PaperLines, Vec2), SketchError> {
+/// sheet millimetres, the field's angle and the fit notes of what was set.
+fn frame_text(field: &FrameField, text: &str, fonts: &PaperFonts) -> Result<(PaperLines, Vec2, Vec<Note>), SketchError> {
     let style = TextStyle { align: TextAlign::Center, ..TextStyle::default() };
     let local = cad_geom::drawing_frame::field_box(field.along_mm, field.across_mm, PADDING_MM);
     let (along_room, across_room) = (local.max.x, local.max.y);
@@ -952,11 +952,12 @@ fn frame_text(field: &FrameField, text: &str, fonts: &PaperFonts) -> Result<(Pap
         lines = clipped(&flat, floor, None, along_room, fonts, &style)?;
         (at, _) =
             place_lines_middle(local, lines.lines.len(), floor, lines.pitch, HAlign::Centre).map_err(|e| SketchError::Invalid(e.to_string()))?;
+        notes.push(Note::Fit(Warning::Clipped));
     }
     // Local x runs along the baseline and local y across it, about the field's centre on the
     // sheet; solidcore places that offset in the field's turned frame.
     let anchor = cad_geom::drawing_frame::turned_block_anchor(field.rect.center(), field.angle, local, at);
-    Ok((lines, anchor))
+    Ok((lines, anchor, notes))
 }
 
 /// The cap height of a one-row frame caption, reduced from `cap_mm` until its measured width fits
@@ -972,7 +973,7 @@ fn frame_caption_cap(fonts: &PaperFonts, text: &str, cap_mm: f64, room_mm: Optio
         if width <= room + EPS {
             return Ok(cap);
         }
-        let next = (cap * room / width.max(EPS) * (1.0 - 1e-9)).max(least);
+        let next = cad_geom::drawing_frame::cap_for_room(cap, width, room, least);
         if next >= cap {
             break;
         }
@@ -1025,10 +1026,13 @@ pub fn lay_frame(sheet: &SheetLayout, fonts: &PaperFonts, cells: &[CellText], la
         else {
             continue;
         };
-        match Outcome::from(frame_text(&field, text, fonts).map(|(lines, at)| (lines, at, field.angle))) {
-            Outcome::Set(text) => out.texts.push(text),
-            Outcome::Pending => out.pending = true,
-            Outcome::Refused(_) => {}
+        match frame_text(&field, text, fonts) {
+            Ok((lines, at, notes)) => {
+                out.notes.extend(notes.into_iter().map(|note| (field.name.to_string(), note)));
+                out.texts.push((lines, at, field.angle));
+            }
+            Err(SketchError::FontPending) => out.pending = true,
+            Err(_) => {}
         }
     }
     out

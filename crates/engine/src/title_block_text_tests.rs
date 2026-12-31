@@ -2209,6 +2209,30 @@ fn a_gost_drawing_sets_its_russian_captions() {
     assert!(noted[0].1.to_string().contains("width") && !noted[0].1.to_string().contains("clipped"), "{noted:?}");
 }
 
+/// Fit notes on a GOST frame value reach `drawing.inspect` and `drawing.check`: a text too tall
+/// for its field is clipped with an ellipsis, reporting both the width and clipping notes, and
+/// the check names the field.
+#[test]
+fn gost_frame_value_fit_notes_reach_inspection_and_check() {
+    crate::paper_words::install_test_catalogs();
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"}));
+    run(&mut s, "drawing.create", json!({"template": "gost-a3-part"}));
+    typed(&mut s, json!({"frame_original_inventory_number": "W\n".repeat(1000)}));
+    let read = run(&mut s, "drawing.inspect", json!({}));
+    let field =
+        read["sheets"][0]["frame_cells"].as_array().unwrap().iter().find(|field| field["name"] == "frame_original_inventory_number").unwrap().clone();
+    let said = field["notes"].to_string();
+    assert!(said.contains("clipped") && said.contains("width"), "{field}");
+    let check = run(&mut s, "drawing.check", json!({}));
+    let named = check["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|finding| finding["kind"] == "text_too_long" && finding["cell"] == "frame_original_inventory_number");
+    assert!(named, "{check}");
+}
+
 /// The smaller threshold belongs to built-in GOST captions only: a long override in the 1.8 mm
 /// heading is reported too long, not silently shrunk below the smallest lettering.
 #[test]

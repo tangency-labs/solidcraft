@@ -38,8 +38,8 @@ pub enum FindingKind {
     NothingShown,
     /// A title block's field with no value, or a placed symbol's.
     EmptyField,
-    /// A title block cell whose text is too long for it, even in the smallest letters: it prints smaller than
-    /// those, or cut in a drawing an older release saved.
+    /// A title block cell or GOST frame field whose text is too long for it, even in the smallest letters: it
+    /// prints smaller than those, or cut in a drawing an older release saved or when it overflows its frame field.
     TextTooLong,
     /// A parts list row no balloon points at.
     NotBallooned,

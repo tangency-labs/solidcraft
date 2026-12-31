@@ -581,6 +581,15 @@ fn overfull(d: &Drawing, sheet: &Sheet, cells: &[CellText]) -> BTreeSet<String> 
     laid.notes.into_iter().filter(|(_, note)| matches!(note, Note::Fit(Warning::Clipped | Warning::TooLong))).map(|(cell, _)| cell).collect()
 }
 
+/// The GOST frame value fields of sheet `at` whose text is clipped or too long for its field.
+fn overfull_frame(s: &Session, tree: &mut Tree<'_>, d: &Drawing, at: usize) -> BTreeSet<String> {
+    let Some(sheet) = d.sheets.get(at) else { return BTreeSet::new() };
+    let Ok(Some(layout)) = d.sheet_border_layout(sheet) else { return BTreeSet::new() };
+    let shown = title_block_text::shown_frame(s, tree, d, at);
+    let laid = title_block_text::lay_frame(&layout, &PaperFonts::new(&d.font, &d.language, true), &shown, &d.language);
+    laid.notes.into_iter().filter(|(_, note)| matches!(note, Note::Fit(Warning::Clipped | Warning::TooLong))).map(|(cell, _)| cell).collect()
+}
+
 /// Why a mass is empty, by the bodies that have no material to weigh them by: nothing when each has one.
 fn no_material(unmade: &Unmade) -> Option<String> {
     let body = |(body, material): &(String, Option<String>)| match material {
@@ -901,7 +910,9 @@ fn fields_and_rows(s: &Session, d: &Drawing, sheets: &[u64]) -> Vec<Finding> {
                 }
             }
         });
-        for name in overfull(d, sheet, &cells) {
+        let mut too_long = overfull(d, sheet, &cells);
+        too_long.extend(overfull_frame(s, &mut tree, d, at));
+        for name in too_long {
             let block = object(CheckedKind::TitleBlock, sheet.id);
             let why = "its text is too long for the cell: shorten it, or make the cell larger".into();
             out.push(Finding { cell: Some(name), ..finding(FindingKind::TextTooLong, sheet.id, block, why) });
