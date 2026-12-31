@@ -29,6 +29,7 @@ use crate::blend::run_out::{
     RunOutSection,
 };
 use crate::blend::straight_wedge::StraightWedge;
+use crate::curve::curve::Curve;
 use crate::error::Result;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
@@ -44,10 +45,21 @@ const SAME_AXIS: f64 = 1e-9;
 
 /// A circle about an axis: its centre, unit axis and radius.
 #[derive(Debug, Clone, Copy)]
-struct Circle {
+pub(super) struct Circle {
     centre: Point3,
     axis: Vec3,
     radius: f64,
+}
+
+impl Circle {
+    /// The circle `curve` lies on, where it is one or an arc of one.
+    pub(super) fn of(curve: &Curve) -> Option<Self> {
+        circle_of(curve).map(|(centre, axis, radius)| Circle {
+            centre,
+            axis,
+            radius,
+        })
+    }
 }
 
 /// Edge `e`'s circle, where its curve is a whole circle (its two ends one vertex).
@@ -55,21 +67,14 @@ fn whole_circle(b: &Brep, e: EdgeId) -> Result<Option<Circle>> {
     let Some(curve) = edge::curve(b, e)? else {
         return Ok(None);
     };
-    let Some((centre, axis, radius)) = circle_of(curve) else {
-        return Ok(None);
-    };
     if edge::start_vertex(b, e)? != edge::end_vertex(b, e)? {
         return Ok(None);
     }
-    Ok(Some(Circle {
-        centre,
-        axis,
-        radius,
-    }))
+    Ok(Circle::of(curve))
 }
 
 /// Whether `c` lies about the axis of `rim`: parallel axes, the centre on the axis.
-fn coaxial(c: &Circle, rim: &Circle, zone: f64) -> bool {
+pub(super) fn coaxial(c: &Circle, rim: &Circle, zone: f64) -> bool {
     c.axis.cross(rim.axis).length() <= SAME_AXIS
         && (c.centre - rim.centre).cross(rim.axis).length() <= zone
 }

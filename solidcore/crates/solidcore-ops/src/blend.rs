@@ -168,6 +168,7 @@ mod sized_cut;
 mod strip_under_round;
 mod taken_whole;
 mod wall_carried_down;
+mod walls_kept;
 pub use band_features::{lost_beside, with_bores_unread, BandFeatureKind};
 pub use bore_cone::chamfer_size_estimate;
 pub use carry_on::{
@@ -5125,7 +5126,8 @@ fn blend_impl(
     let named = NamedEdge::all(body, order, edges);
     // counted from the start of the try that made the blend
     let kept_at = std::cell::Cell::new(0);
-    let tried = || {
+    let asked_of = body;
+    let blended = |body: &Body, order: Option<&crate::Order>| {
         let made = or_with_trace_ends_closed(|| {
             kept_at.set(FAR_EDGES_KEPT.with(std::cell::Cell::get));
             blend_impl_tried(
@@ -5150,8 +5152,14 @@ fn blend_impl(
             input_checked: false,
             ..options
         };
+        // (a copy of the body has the picks' edges under names of its own)
+        let copied = if std::ptr::eq(body, asked_of) {
+            None
+        } else {
+            NamedEdge::all(body, order, edges)
+        };
         with_end_seams_turned(
-            (body, order, named.as_deref()),
+            (body, order, copied.as_deref().or(named.as_deref())),
             refused,
             asked,
             options.judge,
@@ -5172,6 +5180,16 @@ fn blend_impl(
                 })
             },
         )
+    };
+    // (#41106) a chamfer that reaches in under a wall stops at its side
+    let tried = || match sizes.iter().copied().reduce(f64::max) {
+        Some(d) if kind == Blend::Chamfer && setbacks.is_empty() && corners == Corners::Filled => {
+            let size = (d, ChamferSecond::Distance(d));
+            walls_kept::walls_kept(body, order, edges, size, options, blended, |blended| {
+                Some(&mut blended.made)
+            })
+        }
+        _ => blended(body, order),
     };
     let made = if kind == Blend::Chamfer {
         // a chamfer beside a sliver of a spline face's knots, refused in all these ways: some build
@@ -17956,11 +17974,27 @@ fn chamfer_sides_impl(
         });
         turns.or_refused_as_its_turns(made)
     };
-    match build(body, order, distance) {
+    if in_turn != InTurn::No {
+        return build(body, order, distance);
+    }
+    // (#41106) as in [`blend_impl`]
+    let options = BlendOptions {
+        contract,
+        ..BlendOptions::default()
+    };
+    let size = (distance, second);
+    let made = walls_kept::walls_kept(
+        body,
+        order,
+        edges,
+        size,
+        options,
+        |body, order| build(body, order, distance),
+        |()| None,
+    );
+    match made {
         Err(e @ Error::TooLarge { .. })
-            if in_turn == InTurn::No
-                && matches!(second, ChamferSecond::Angle(_))
-                && !estimated_sizes() =>
+            if matches!(second, ChamferSecond::Angle(_)) && !estimated_sizes() =>
         {
             let note = crate::session::note();
             let failed = crate::session::failed_so_far();
