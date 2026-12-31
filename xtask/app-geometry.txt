@@ -903,9 +903,9 @@ crates/feature-fabrication/src/machinability.rs:wall cross=1,normalized=1
 crates/feature-fabrication/src/machinability.rs:wall_between components=1,dot=3
 crates/feature-fabrication/src/ops/finger_joint.rs:planar_face_areas cross=1
 crates/feature-fabrication/src/overhang.rs:Cut::angle cross=1,dot=1
-crates/feature-fabrication/src/overhang.rs:Sample::qualified angle=1,dot=1
-crates/feature-fabrication/src/overhang.rs:report_body normalized=1
-crates/feature-fabrication/src/overhang.rs:report_face angle=1,cross=2,dot=1
+crates/feature-fabrication/src/overhang.rs:Cut::new normalized=1
+crates/feature-fabrication/src/overhang.rs:Cut::sample angle=1,dot=1
+crates/feature-fabrication/src/overhang.rs:face_coverage angle=1,cross=2,dot=1
 crates/feature-fabrication/src/plate_contact.rs:Plane::spanned cross=1
 crates/feature-fabrication/src/plate_contact.rs:Plane::through dot=1
 crates/feature-fabrication/src/plate_contact.rs:bearing cross=1,dot=1

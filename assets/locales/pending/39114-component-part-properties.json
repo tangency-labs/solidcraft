@@ -6,7 +6,7 @@
     "ui.part_properties.title": "Part Properties: {name}"
   },
   "ar": {
-    "ui.design_properties.active_component": "للمكوّن النشط، {name}، خصائص قطعة خاصة به: انقر بزر الماوس الأيمن على صفه في المستعرض واختر خصائص القطعة.",
+    "ui.design_properties.active_component": "للمكوّن النشط، {name}، خصائص قطعة خاصة به: انقر بزر الفأرة الأيمن على صفه في «المستعرض» واختر «خصائص القطعة».",
     "ui.design_properties.whole_design": "هذه الخصائص تخص التصميم بأكمله.",
     "ui.part_properties": "خصائص القطعة",
     "ui.part_properties.title": "خصائص القطعة: {name}"
