@@ -1104,6 +1104,7 @@ fn inspecting_a_spline_that_crosses_itself_gives_the_pieces_of_both_regions() {
 /// Designs the SolidCraft 0.74.0 release CLI saved with the sketch of #41751, when it had only the
 /// loop, as chords (3621.931912 mm³, 341 faces). They open as saved and say what came out
 /// differently; Undo shows them rebuilt:
+/// (The loop is one wall: a sketch saved before loops were cut at their corner keeps it so.)
 /// - `extrude-self-crossing-spline-0.74.0.sc`, the whole sketch extruded: both regions.
 /// - `extrude-self-crossing-spline-picked-0.74.0.sc`, the loop picked by a point in it, which is
 ///   saved as its curve: still the loop.
@@ -1114,9 +1115,10 @@ fn inspecting_a_spline_that_crosses_itself_gives_the_pieces_of_both_regions() {
 fn designs_0_74_0_saved_with_one_region_of_a_self_crossing_spline_open_as_saved() {
     const LOFT_REFUSED: &str = "Loft1 can't be rebuilt in this version (each loft section must be one profile)";
     let saved = [(3621.931912280391, 341)];
+    let loop_as_one = (LOOP_ABOVE_IT.0, 3);
     for (file, was, says, rebuilt) in [
-        ("extrude-self-crossing-spline-0.74.0.sc", saved, "B came out differently", vec![UNDER_THE_CROSSING, LOOP_ABOVE_IT]),
-        ("extrude-self-crossing-spline-picked-0.74.0.sc", saved, "B came out differently", vec![LOOP_ABOVE_IT]),
+        ("extrude-self-crossing-spline-0.74.0.sc", saved, "B came out differently", vec![UNDER_THE_CROSSING, loop_as_one]),
+        ("extrude-self-crossing-spline-picked-0.74.0.sc", saved, "B came out differently", vec![loop_as_one]),
         ("loft-self-crossing-spline-0.74.0.sc", [(6767.729882527476, 341)], LOFT_REFUSED, vec![]),
     ] {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
@@ -1274,10 +1276,82 @@ fn a_design_0_77_0_saved_with_a_round_on_a_closed_splines_corner_keeps_it() {
     opens_as_saved_and_rebuilds("fillet-closed-spline-corner-0.77.0.sc", (4495.787213, 296), (4496.029838, 5));
 }
 
-/// The wall in one face, red, with the rim rounded, 0.5 mm: the round still goes all the way round.
+/// Two designs with eight drops, 40 mm apart, each with something on its one wall: a sketch that projects
+/// the rim and its extrusion, an open Shell, an Offset Surface, a Split Face, an Unstitch, a colour, a boss
+/// on the end face and a round on the rim. One saved by 0.78.0, the splines drawn clockwise, one by 0.77.0,
+/// drawn counterclockwise. They open as saved, with nothing said, and build the same from the
+/// design alone: the walls stay one (#45052).
 #[test]
-fn a_design_0_78_0_saved_with_a_round_on_a_closed_splines_rim_keeps_it() {
-    opens_as_saved_and_rebuilds("fillet-closed-spline-rim-0.78.0.sc", (4494.428098, 4), (4494.428098, 6));
+fn older_designs_with_something_on_a_closed_splines_one_wall_keep_it() {
+    // Volume and faces of each closed body, in the design's order.
+    let drops = [
+        ("P0", 4500.0, 3),
+        ("X0", 2250.0, 3),
+        ("P1", 225.0, 3),
+        ("P1 (1)", 225.0, 3),
+        ("P2", 4500.0, 3),
+        ("P3", 4500.0, 4),
+        ("P5", 4500.0, 3),
+        ("P6", 4537.699112, 5),
+        ("P7", 4494.428098, 4),
+    ];
+    let sheets = [("X2", 1125.767, 1), ("P4", 900.0, 2), ("X4", 1049.041031, 1)];
+    let holds = |what: &str, s: &mut Session| {
+        for r in &s.model.results {
+            assert!(r.error.is_none(), "{what}: {}: {:?}", r.name, r.error);
+        }
+        let m = run(s, "inspect.measure", json!({}));
+        let bodies = m["bodies"].as_array().unwrap();
+        assert_eq!(bodies.len(), drops.len() + sheets.len(), "{what}: {m}");
+        for (key, near, wanted) in [("volume_mm3", 1e-3, &drops[..]), ("area_mm2", 2e-3, &sheets[..])] {
+            for (name, size, faces) in wanted {
+                let b = bodies.iter().find(|b| b["name"] == *name).unwrap_or_else(|| panic!("{what}: no {name}"));
+                assert!((b[key].as_f64().unwrap() - size).abs() < near && b["faces"] == *faces, "{what}: {name}: {b}");
+            }
+        }
+    };
+    for file in ["one-wall-spline-0.78.0.sc", "one-wall-spline-0.77.0.sc"] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut opened = crate::session();
+        opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+        run(&mut opened, "doc.open", json!({"path": path}));
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(!said.contains("differently"), "{file}: {said}");
+        holds(&format!("{file} opened"), &mut opened);
+        // Without the saved model, and once more as this version saves it.
+        let mut again = crate::session_new(solidcraft_doc::Document::from_json(&opened.doc.to_json()).unwrap());
+        holds(&format!("{file} built"), &mut again);
+        crate::wait_for_kept_designs();
+    }
+}
+
+/// The wall in one face, red, with the rim rounded, 0.5 mm, saved by 0.78.0: it stays as it was, with
+/// nothing said.
+#[test]
+fn a_design_0_78_0_saved_with_a_round_on_a_closed_splines_rim_stays_as_it_was() {
+    unchanged_when_opened("fillet-closed-spline-rim-0.78.0.sc", (4494.428098, 4));
+}
+
+/// A pocket cut from a plane that touches the drop's one wall, saved by 0.78.0: the plane keeps its pick.
+#[test]
+fn a_design_0_78_0_saved_with_a_plane_on_a_closed_splines_wall_stays_as_it_was() {
+    unchanged_when_opened("plane-closed-spline-wall-0.78.0.sc", (4490.595646, 5));
+}
+
+fn unchanged_when_opened(file: &str, want: (f64, u64)) {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("differently") && !said.contains("can't be rebuilt"), "{said}");
+    same_bodies("opened", &measured(&mut opened), &[want]);
+    let mut again = crate::session_new(solidcraft_doc::Document::from_json(&opened.doc.to_json()).unwrap());
+    same_bodies("built", &measured(&mut again), &[want]);
+    for r in &again.model.results {
+        assert!(r.error.is_none(), "{}: {:?}", r.name, r.error);
+    }
+    crate::wait_for_kept_designs();
 }
 
 /// The round 0.77.0 saved on the drop's corner names two of the strips its wall was. It is on the upright
@@ -1314,21 +1388,6 @@ fn a_round_named_by_a_closed_splines_strips_is_on_the_edge_picked() {
             Some(says) => assert!(error.as_ref().is_some_and(|e| e.contains(says)), "{what}: {error:?}"),
         }
     }
-}
-
-/// `plane-closed-spline-wall-0.78.0.sc`: a pocket cut from a plane that touches the drop's one wall. The
-/// wall is two faces now, so the plane's pick is gone: the body stays as it was saved, and the open says so.
-#[test]
-fn a_design_0_78_0_saved_with_a_plane_on_a_closed_splines_wall_keeps_its_body_and_says_so() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/plane-closed-spline-wall-0.78.0.sc");
-    let mut opened = crate::session();
-    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
-    run(&mut opened, "doc.open", json!({"path": path}));
-    let said = opened.settle_recheck(true).join(" ");
-    let kept = measured(&mut opened);
-    assert!(kept.len() == 1 && (kept[0].0 - 4490.595646).abs() < 1e-3, "{kept:?} after {said}");
-    assert!(said.contains("Touch") || said.contains("came out differently"), "{said}");
-    crate::wait_for_kept_designs();
 }
 
 /// A sketch `name` on the plane `offset` mm over XY of one cubic control spline, closed by a line.
