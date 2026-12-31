@@ -251,7 +251,7 @@ impl<'a> Worlds<'a> {
 }
 
 /// Positions in a list by a key, in order of key and then of position.
-fn by_key(keys: impl Iterator<Item = (u64, usize)>) -> Vec<(u64, usize)> {
+pub(super) fn by_key(keys: impl Iterator<Item = (u64, usize)>) -> Vec<(u64, usize)> {
     let mut list: Vec<(u64, usize)> = keys.collect();
     #[cfg(test)]
     tests::INDEXED.with(|indexed| indexed.set(indexed.get() + list.len()));
@@ -260,30 +260,44 @@ fn by_key(keys: impl Iterator<Item = (u64, usize)>) -> Vec<(u64, usize)> {
 }
 
 /// The first position `list` ([`by_key`]) has for `key`.
-fn first_of(list: &[(u64, usize)], key: u64) -> Option<usize> {
+pub(super) fn first_of(list: &[(u64, usize)], key: u64) -> Option<usize> {
     let at = list.partition_point(|(k, _)| *k < key);
     list.get(at).filter(|(k, _)| *k == key).map(|(_, position)| *position)
 }
 
 /// Where a design's occurrences are in its list, by id. A list in order of id, as occurrences are
 /// made, is searched itself: nothing is made for each occurrence.
-struct ById {
+pub(super) struct ById {
     /// For a list in another order.
     sorted: Option<Vec<(u64, usize)>>,
 }
 
 impl ById {
-    fn of(occurrences: &[Occurrence]) -> Self {
+    pub(super) fn of(occurrences: &[Occurrence]) -> Self {
         let in_order = occurrences.is_sorted_by_key(|o| o.id);
         ById { sorted: (!in_order).then(|| by_key(occurrences.iter().enumerate().map(|(at, o)| (o.id, at)))) }
     }
 
     /// The first of `occurrences`, the list this was made of, with the id `id`.
-    fn first(&self, occurrences: &[Occurrence], id: u64) -> Option<usize> {
+    pub(super) fn first(&self, occurrences: &[Occurrence], id: u64) -> Option<usize> {
         match &self.sorted {
             Some(list) => first_of(list, id),
             None => {
                 let at = occurrences.partition_point(|o| o.id < id);
+                occurrences.get(at).filter(|o| o.id == id).map(|_| at)
+            }
+        }
+    }
+
+    /// The last of `occurrences`, the list this was made of, with the id `id`.
+    pub(super) fn last(&self, occurrences: &[Occurrence], id: u64) -> Option<usize> {
+        match &self.sorted {
+            Some(list) => {
+                let at = list.partition_point(|(k, _)| *k <= id).checked_sub(1)?;
+                list.get(at).filter(|(k, _)| *k == id).map(|(_, position)| *position)
+            }
+            None => {
+                let at = occurrences.partition_point(|o| o.id <= id).checked_sub(1)?;
                 occurrences.get(at).filter(|o| o.id == id).map(|_| at)
             }
         }

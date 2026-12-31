@@ -953,3 +953,92 @@ fn the_lookups_find_the_first_a_search_of_the_design_finds() {
     }
     assert!((200..600).contains(&in_order), "{in_order} of 600 in order of id");
 }
+
+/// Writing a step's solution looks up only the occurrences it places: it makes no list of the
+/// others, at the top of the design or inside another part.
+#[test]
+fn writing_a_drive_step_makes_no_list_of_the_parts_that_do_not_move() {
+    let indexed = |idle: u64| {
+        let mut doc = hinge_beside(idle);
+        for o in doc.occurrences.iter_mut().skip(5) {
+            o.parent = 3;
+        }
+        let sol = drive_step(&mut doc, 0.25);
+        INDEXED.with(|indexed| indexed.set(0));
+        assert!(doc.with_joint_solution(&sol).is_some(), "the bar moved");
+        INDEXED.with(Cell::get)
+    };
+    assert_eq!([10, 1000].map(indexed), [0, 0]);
+}
+
+/// The placements `sol` writes, with the lookups made of the whole design in maps, as
+/// `write_joint_solution` made them: the last parent of an id, the first occurrence of an id, and
+/// the first active one of a component.
+fn placed_with_maps(doc: &Document, sol: &Solution) -> Vec<Occurrence> {
+    let parents: BTreeMap<u64, u64> = doc.occurrences.iter().map(|o| (o.id, o.parent)).collect();
+    let inactive = doc.inactive_pattern_occurrences();
+    let (mut occurrence_at, mut first_of) = (HashMap::new(), HashMap::new());
+    for (i, o) in doc.occurrences.iter().enumerate() {
+        occurrence_at.entry(o.id).or_insert(i);
+        if !inactive.contains(&o.id) {
+            first_of.entry(o.component).or_insert(i);
+        }
+    }
+    let depth = |occ: u64| {
+        let (mut c, mut d) = (parents.get(&occ).copied().unwrap_or(0), 0usize);
+        while c != 0 && d < 1000 {
+            d += 1;
+            c = first_of.get(&c).map_or(0, |&i: &usize| doc.occurrences[i].parent);
+        }
+        d
+    };
+    let mut order: Vec<(usize, u64, &Mat)> = sol.world.iter().map(|(occ, world)| (depth(*occ), *occ, world)).collect();
+    order.sort_by_key(|&(d, occ, _)| (d, occ));
+    let mut out = doc.occurrences.clone();
+    for (_, occ, world) in order {
+        let parent = parents.get(&occ).copied().unwrap_or(0);
+        let above = crate::assembly::transform_through(parent, |c| first_of.get(&c).map(|&i| &out[i]));
+        let Some(local) = mat_inverse(&above).map(|inverse| mat_mul(&inverse, world)) else { continue };
+        if let Some(&i) = occurrence_at.get(&occ)
+            && placement_moved(&out[i].transform, &local)
+        {
+            out[i].transform = crate::exact_placement(&local).unwrap_or(local);
+        }
+    }
+    out
+}
+
+/// The same placements to the bit as with the lookups made of the whole design: nested parts,
+/// components placed twice, ids that come twice, lists out of order of id, occurrences a
+/// configuration suppresses, and solutions that place occurrences the design has not got.
+#[test]
+fn a_solution_is_written_as_with_maps_of_the_whole_design() {
+    let mut rng = Rng(0x9E6C_63D0_876A_68EE);
+    let (mut nested, mut moved) = (0, 0);
+    for round in 0..600 {
+        let mut doc = random_design(&mut rng, round % 2 == 0, false);
+        // Rigid placements, as a design has: the products of a deep nesting stay invertible.
+        let turned = |rng: &mut Rng| rigid(Vec3::new(rng.unit(), rng.unit(), rng.unit()), Vec3::ZERO, Vec3::Z, rng.unit());
+        for o in &mut doc.occurrences {
+            o.transform = turned(&mut rng);
+        }
+        if round % 3 == 0 {
+            doc.occurrences.sort_by_key(|o| o.id);
+        }
+        if round % 5 == 0 {
+            let id = doc.occurrences[rng.below(doc.occurrences.len() as u64) as usize].id;
+            doc.configs.columns.push(crate::config::Column::SuppressOccurrence(id));
+            doc.configs.suppressed_occurrences.insert(id);
+        }
+        let mut sol = Solution::default();
+        for _ in 0..1 + rng.below(6) {
+            sol.world.insert(1 + rng.below(44), turned(&mut rng));
+        }
+        nested += usize::from(doc.occurrences.iter().any(|o| o.parent != 0 && sol.world.contains_key(&o.id)));
+        let expected = placed_with_maps(&doc, &sol);
+        let got = doc.with_joint_solution(&sol);
+        moved += usize::from(got.is_some());
+        assert_eq!(format!("{:?}", got.as_ref().unwrap_or(&doc).occurrences), format!("{expected:?}"), "round {round}");
+    }
+    assert!(nested > 200 && moved > 200, "{nested} with nested parts placed, {moved} that moved something");
+}
