@@ -5325,6 +5325,44 @@ fn select_edge_loop_takes_the_rim_of_a_pocket_from_one_edge() {
     }
 }
 
+#[cfg(feature = "solidcore")]
+/// #18126: one free edge of an open tube of four walls selects the rim it is on, which Patch then
+/// closes flat; `face` still gives the loop round the wall, and an edge between two walls does too.
+#[test]
+fn select_edge_loop_takes_the_open_rim_of_a_sheet() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Square"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "Square", "distance": "15 mm", "body_name": "Tube"}));
+    let heights = |s: &Session| {
+        let mut out: Vec<f64> = s.selection.iter().filter_map(|x| if let Sel::Edge { point, .. } = x { Some(point.z) } else { None }).collect();
+        out.sort_by(f64::total_cmp);
+        out
+    };
+    for z in [15.0, 0.0] {
+        run(&mut s, "select.set", json!({"items":[{"type":"edge","body":"Tube","point":[10,0,z]}]}));
+        let r = run(&mut s, "select.edge_loop", json!({}));
+        assert_eq!(r["selected"], json!(4), "{r}");
+        assert!(heights(&s).iter().all(|h| (h - z).abs() < 1e-9), "the rim at {z}: {:?}", s.selection);
+        run(&mut s, "select.set", json!({"items":[{"type":"edge","body":"Tube","point":[10,0,z]}]}));
+        let round_the_wall = run(&mut s, "select.edge_loop", json!({"face": r["face"]}));
+        assert_eq!(round_the_wall["selected"], json!(4), "{round_the_wall}");
+        assert!(heights(&s).iter().any(|h| (h - 7.5).abs() < 1e-9), "an upright too: {:?}", s.selection);
+    }
+    run(&mut s, "select.set", json!({"items":[{"type":"edge","body":"Tube","point":[0,0,7.5]}]}));
+    run(&mut s, "select.edge_loop", json!({}));
+    assert_eq!(heights(&s), [0.0, 7.5, 7.5, 15.0], "an edge between two walls keeps to a wall");
+
+    run(&mut s, "select.set", json!({"items":[{"type":"edge","body":"Tube","point":[10,0,15]}]}));
+    run(&mut s, "select.edge_loop", json!({}));
+    let rim: Vec<Value> =
+        s.selection.iter().filter_map(|x| if let Sel::Edge { point, .. } = x { Some(json!([point.x, point.y, point.z])) } else { None }).collect();
+    run(&mut s, "surface.patch", json!({"edges": rim, "body": "Tube", "body_name": "Lid"}));
+    let area = run(&mut s, "inspect.measure", json!({"body": "Lid"}));
+    assert!((area["bodies"][0]["area_mm2"].as_f64().unwrap_or_default() - 200.0).abs() < 1e-6, "{area}");
+}
+
 /// #18098 (review): a hole is told from the faces' loops, not from boxes, so a square face that
 /// sits in the box of an L-shaped face, but outside the face, keeps its edges; two loops that only
 /// meet at a vertex are two loops; and `add` keeps an edge the user picked as it was picked.
