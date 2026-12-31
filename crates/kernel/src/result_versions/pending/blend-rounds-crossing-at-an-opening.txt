@@ -1,0 +1,1 @@
+blend: concave rounds on two runs of edges whose ends cross at an opening between them are built apart and joined; where they built before, the edges at the crossing can differ (#42849)
