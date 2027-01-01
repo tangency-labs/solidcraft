@@ -23993,9 +23993,10 @@ fn disc_beside_a_strip(r: f64, half: f64) -> f64 {
 }
 
 /// A cone or ball cup with a round hole across it, open at its top, is hollowed with a thick wall.
-/// The hole's rim is two halves, each on a closed curve of the hollow: where the two ends of such a
-/// half lie on it says nothing of whether they passed one another, as it does at a straight edge
-/// under an overhang ([`a_shell_at_least_as_thick_as_the_round_beneath_an_overhang_builds`]).
+/// The rim of the hole crosses the cone's or ball's seam, where the curve of the hollow's rim is cut
+/// in two: the edge goes on from there along the next piece. So an edge that both faces end there
+/// does not close in that point, as one under an overhang does
+/// ([`a_shell_at_least_as_thick_as_the_round_beneath_an_overhang_builds`]).
 ///
 /// By hand: the hollow is the inset cone or ball above the inset floor, less the hole grown by the
 /// wall, in slices across the axis.
