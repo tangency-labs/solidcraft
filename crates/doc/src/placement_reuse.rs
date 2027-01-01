@@ -1407,6 +1407,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         joins_saved_as_one: _,
         // Which parts the built beads touch: read from the beads, never an input.
         weld_touches: _,
+        beads_rebuilt: _,
         // Read from the evaluation, never an input.
         copied_bodies: _,
         body_name_log: _,
@@ -1489,6 +1490,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         hidden_sketch_copies,
         placement_orders,
         point_clouds,
+        // Read only when a Capture Position entry is deleted.
+        placed_after: _,
         // Display only: a plane's drawn size shapes nothing.
         plane_extents: _,
         // Display only: the design's own view frame shapes nothing.
@@ -1513,8 +1516,10 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         welds: _,
         weld_standard: _,
         weld_bodies: _,
+        weld_parts: _,
         weld_symbol_look: _,
         weld_execution_class: _,
+        weld_procedures: _,
         bend_notes: _,
         // Design notes record changes; no feature reads them.
         design_notes: _,
@@ -1631,6 +1636,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         complex_unit_factors,
         pattern_names_in_order,
         pattern_names_by_place,
+        names_by_pick,
         copy_places,
         inactive_pattern_pieces: _, // Only used to settle names after rebuilding.
         made_component,
@@ -1684,6 +1690,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *complex_unit_factors == b.complex_unit_factors
         && *pattern_names_in_order == b.pattern_names_in_order
         && *pattern_names_by_place == b.pattern_names_by_place
+        && *names_by_pick == b.names_by_pick
         && *copy_places == b.copy_places
         && *made_component == b.made_component
         && *link_faces == b.link_faces

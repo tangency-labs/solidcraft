@@ -2344,6 +2344,7 @@ fn a_flipped_section_keeps_its_numbers_and_what_its_leaders_end_on() {
                     first_end: None,
                     second_end: None,
                     extension_from_point: false,
+                    extension_beside_round: false,
                 })]);
                 // Its model points, on the view's plane, and whether its numbers' signs are the view's.
                 let signs = at == 3 && !matches!(direction, LinearDirection::Along(_));
@@ -2654,6 +2655,7 @@ fn broken_views_allow_sheet_notes_but_refuse_unmapped_view_anchors() {
         rotation: 0.0,
         branches: Vec::new(),
         hardware: None,
+        joint: None,
         format: false,
     })]);
     drawing.validate().unwrap();

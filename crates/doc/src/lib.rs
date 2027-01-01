@@ -67,7 +67,6 @@ pub mod face_anchor;
 pub mod face_numbers;
 mod feature_geometry;
 mod feature_refs;
-pub use feature_refs::LeftOn;
 mod features;
 mod flush_join;
 pub use face_anchor::After;
@@ -133,7 +132,9 @@ pub mod old_profile_places;
 mod params;
 pub mod parting_draft;
 mod pattern_pieces;
+mod pick_slots;
 pub use pattern_pieces::{PatternPieces, names_follow_copies, pattern_pieces, pattern_with_names_followed};
+pub use pick_slots::each_pick_makes_a_body;
 pub mod persistent_name;
 pub mod physical_material;
 mod pick_distances;
@@ -149,6 +150,7 @@ mod points;
 mod profile_refs;
 pub mod progress;
 mod refused_faces;
+mod reserved_names;
 pub mod round_names;
 pub use round_names::RenamedFaces;
 pub mod routes;
@@ -186,6 +188,7 @@ pub mod render_surface;
 pub mod render_texture_resources;
 pub mod saved_radii;
 pub mod saved_sections;
+mod scan_points;
 pub use saved_sections::{SavedSection, SavedSectionPlane};
 pub mod shaft_spline;
 pub mod sheet;
@@ -216,6 +219,7 @@ pub mod sketch_pmi;
 mod sketch_point_users;
 pub use sheet_bend_hold::BendHold;
 pub use sheet_plain_threads::plain_threaded_holes;
+pub use sheet_surface::LIES_OVER_ITSELF;
 pub use sheet_surface_bead::MAX_BEADS;
 pub use sheet_surface_bead::SurfaceBead;
 pub use sheet_surface_convert::ConvertRule;
@@ -228,6 +232,7 @@ pub use sheet_surface_convert::SurfaceBendLine;
 pub use sheet_surface_convert::SurfaceConversion;
 pub use sheet_surface_convert::SurfaceSheet;
 pub use sheet_surface_convert::convert_surfaces;
+pub use sheet_surface_convert::flat_and_thick;
 pub use sheet_surface_convert::measure_sheet_body;
 pub use sheet_surface_convert::measure_sheet_to_recognize;
 pub use sheet_surface_convert::recognized_gap;
@@ -251,13 +256,16 @@ pub mod weld_beads;
 pub mod weld_copy;
 pub mod weld_follow;
 // The weld builders live in solidcraft-feature-weld; doc keeps the paths they always had.
+pub use solidcraft_feature_weld::weld_limits;
 pub use solidcraft_feature_weld::{
-    weld, weld_build, weld_contact, weld_edge, weld_fillet, weld_fillet_apart, weld_flare, weld_float, weld_fusion, weld_groove, weld_groove_bent,
-    weld_groove_revolved, weld_joints, weld_passes, weld_plug, weld_process, weld_projection, weld_seam, weld_spot, weld_stake, weld_stud,
-    weld_surfacing, weld_symbol_place, weld_tab_slot, weld_tack, weld_tolerance, weld_touch,
+    weld, weld_build, weld_contact, weld_cover, weld_edge, weld_fillet, weld_fillet_apart, weld_flare, weld_float, weld_fusion, weld_groove,
+    weld_groove_bent, weld_groove_revolved, weld_joints, weld_passes, weld_plug, weld_procedure, weld_process, weld_projected, weld_projection,
+    weld_seam, weld_spot, weld_stake, weld_standard_unknown, weld_stud, weld_surfacing, weld_symbol_place, weld_tab_slot, weld_tack, weld_tolerance,
+    weld_touch,
 };
 pub mod weld_import;
 pub mod weld_import_place;
+pub mod weld_on;
 pub mod weld_path;
 
 pub use assembly::BomType;
@@ -480,6 +488,7 @@ pub use points::Dir;
 pub use points::FacePick;
 pub use points::Position;
 pub use points::plain;
+pub use reserved_names::ReservedBodyNames;
 pub use shaft_spline::SplineCorner;
 pub use shaft_spline::SplineForm;
 pub use shaft_spline::SplineMade;

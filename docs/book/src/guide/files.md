@@ -529,6 +529,16 @@ body; a mesh of several separate bodies is refused. The painting and fitting com
 runs: holes filled over their own corners, doubled, flipped and stray facets put right. A mesh
 the repair cannot close is refused, naming the edges left.
 
+Before converting, scripts can run `mesh.check` with `{"body":"Scan"}` or omit `body` for
+the selected mesh. The reply names the source in its component, its triangle count and
+whether it is closed. The `repair` section shows what **Repair mesh first** would do.
+For example, `repair.triangles_added` counts estimated triangles filling holes.
+`repair.open_edges` and `repair.crowded_edges` count edges still meeting one or more
+than two triangles respectively. A sheet can stay open. When a pinched edge is found,
+`repair.first_pinched_edge` gives both endpoints in the owning component's coordinates
+in mm. A closed result alone does not prove that the shape is unchanged or that conversion
+will succeed. The check discards the trial mesh and leaves the timeline unchanged.
+
 **Replace source mesh** is on by default: the solid takes the mesh body's place and name. Untick
 it (`replace_source: false`) to keep the mesh and add the solid beside it as `<mesh> Solid`, where
 the mesh shows: a placement of the mesh is built into the new solid.

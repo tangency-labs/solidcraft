@@ -2238,6 +2238,48 @@ impl JsonSchema for GeoRefParam {
     }
 }
 
+/// A point a plane is fitted to, as `construct::fit_point` reads it: a point of a point cloud, or
+/// a [`GeoRefParam`]. Kept as given, for the handler.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FitPointParam(pub Value);
+
+impl<'de> Deserialize<'de> for FitPointParam {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(d)?;
+        let problem = match crate::cmd::scan_point_form(&v) {
+            Some(form) => form.err(),
+            None => geo_problem(&v),
+        };
+        match problem {
+            Some(why) => Err(D::Error::custom(why)),
+            None => Ok(FitPointParam(v)),
+        }
+    }
+}
+
+impl JsonSchema for FitPointParam {
+    fn schema_name() -> Cow<'static, str> {
+        "FitPoint".into()
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let point = generator.subschema_for::<Point3>();
+        let reference = generator.subschema_for::<GeoRefParam>();
+        json_schema!({
+            "description": "A point to fit to: a point of a point cloud {\"cloud\": its id or name, \"point\": [x, y, z] in mm in the design}, which takes the shown point nearest there; one as saved ({\"type\": \"cloud_point\", …}, as timeline.inspect gives it back); or any other point reference.",
+            "anyOf": [
+                {
+                    "type": "object",
+                    "properties": {"cloud": {"type": ["integer", "string"]}, "point": point},
+                    "required": ["cloud", "point"],
+                    "not": {"required": ["type"]}
+                },
+                {"type": "object", "properties": {"type": {"const": "cloud_point"}}, "required": ["type"]},
+                reference
+            ]
+        })
+    }
+}
+
 /// A construction plane's `base`, as `construct.plane.offset` and `construct.plane.at_angle`
 /// read it: a planar face of a body when it has `face` (as `sketch::face::capture` reads it),
 /// otherwise a [`PlaneParam`]. Kept as given, for the handler.

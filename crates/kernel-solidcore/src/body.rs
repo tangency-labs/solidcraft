@@ -1169,6 +1169,12 @@ impl solidcraft_kernel_api::BodyQueries for QueriesOf<'_> {
             hits.sort_by(|a, b| a.distance.total_cmp(&b.distance));
             return Ok(hits);
         }
+        // a ray past the body's box meets no face of it: no exact form is made to say so (a spot's line
+        // through its stack is asked of every part of the model)
+        let usable = origin.iter().chain(&direction).all(|v| v.is_finite()) && direction.iter().any(|v| *v != 0.0);
+        if usable && !body.is_mesh() && !body.ray_meets_exact_bounds(Vec3::from(origin), Vec3::from(direction)) {
+            return Ok(Vec::new());
+        }
         let (form, queries) = match &mut self.rays {
             Some(rays) => rays,
             none => {

@@ -173,9 +173,9 @@ pub static COMMANDS: &[CommandSpec] = &[
             "rail_fit?: scale|stretch (one or two rails; with three or more it has no effect: each section is warped between them to pass through them all; default scale: with one rail the sections grow evenly with the rail's distance from their middle, with two with the distance between the rails; stretch: only that way. A side whose edge lies in one plane in every section (within 1e-9 of the loft's size; a half body's face on its symmetry plane, a flat bottom) stays in that plane when one of one or two rails lies in it (planes in at most two directions): the sections are sized along and across the plane instead of turned: with one rail as rail_fit says (scale: the rail's size both ways; stretch: each way its share of the stretch toward the rail), with two rails each way by their distance that way, and rail_fit only decides a way the two rails do not set; where that sizing cannot keep every such plane and follow the rails the sections turn as described: a rail crossing a kept plane, two rails almost level (under 1/1000 of their distance) along a way they move apart, two kept planes almost parallel (within 1e-6 rad) or crossing at under about 1e-3 rad (for a section the rails grow k times, under about 1e-3 times the square root of k) that the rails size differently across and along them, or a section whose sizing would round past 1e-9 of the loft's size (the loft within about 1e-6 rad of square to a kept plane; one rail running ahead of the other, along the line the kept planes run along, by more than about a million times the distance between the section's two guided points across that line; rails that grow the section about a million times or more)); ",
             "centerline?: {sketch, curves: [ids in order]} or {curves: [{edge: [x,y,z], body?}]} (one chain of lines, arcs and splines meeting tangent, crossing or ending on the plane of every section, in the sections' order; it need not pass through the profiles: the loft follows it like a sweep along its path, the sections between staying square to it while they blend from one profile to the next; not with rails, an apex or sections that have holes); ",
             "connectors?: [[{curve: id, at: 0…1}, …]] (at most 64, each one point on every section in order, on a curve of that section's sketch at the fraction of the curve's own parameter: the walls join these points; the vertices between pair as without them; not on sections with holes, an apex or a centerline); ",
-            "leave?: [null | {angle?: degrees within 85 either way (default 0, positive turns outwards), strength?: above 0 and below 3 (default 1)}, same for the last section] (how the loft leaves its first section and arrives at its last against the loft without it; not with rails, an apex or a centerline); ",
+            "leave?: [null | {angle?: degrees within 85 either way (default 0, positive turns outwards), strength?: above 0 and below 3 (default 1)}, same for the last section] (how the loft leaves its first section and arrives at its last against the loft without it; an end whose continuity is above g0 takes a strength and no angle: 1 is the loft without it, less turns towards the next section sooner, more runs on along the end's direction for longer; not with rails, an apex or a centerline); ",
             "keep_circle_starts?: bool (default false: a section that is one full circle, after a full circle on a parallel section, starts at the angle the circle before starts at, so where a circle was drawn from does not twist the walls; true keeps each circle's start where it was drawn from, so a ruled loft between circles drawn a quarter turn apart is a hyperboloid); ",
-            "continuity?: [g0|g1|g2|g3, g0|g1|g2|g3] (each end, default g0: how smoothly the loft meets the straight extrusion of its first and last section, square to the section's plane, such as the walls of a body extruded from it — g0 only passes through the section, g1 tangent, g2 curvature, g3 the change of curvature; with rails the end leaves square and the loft follows the rails from there; not with an apex, a centerline, connectors or an end angle or strength); ",
+            "continuity?: [g0|g1|g2|g3, g0|g1|g2|g3] (each end, default g0: how smoothly the loft meets the straight extrusion of its first and last section, square to the section's plane, such as the walls of a body extruded from it — g0 only passes through the section, g1 tangent, g2 curvature, g3 the change of curvature; with rails the end leaves square and the loft follows the rails from there; not with an apex, a centerline, connectors, an end angle, or a strength at the other end while that is at g0); ",
             "operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), touching?, keep_removed?: bool (as solid.extrude's), targets? (Join excludes hidden bodies from automatic targets; explicit targets or participants may include them)",
             feature_common_doc!(all_bodies_touched),
         )),
@@ -2043,6 +2043,14 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         f.exact_box_pick = false;
         f.profile_frame = profile_frame;
     }
+    // Made before the history marker, it would stay where a plane on a face that comes after the
+    // marker was saved, not follow the plane. An edit checks its own (`edit::refuse_later_face_plane`).
+    if s.redefining.is_none()
+        && let Some(f) = s.doc.feature(id)
+        && let Some(plane) = s.doc.later_face_plane(f.kind.referenced_features(), id)
+    {
+        return Err(EngineError::Other(format!("{plane} is after the history marker: roll the history forward past it first")));
+    }
     s.doc_mut().name_feature_inputs(id);
     let mut names = string_list(UNKNOWN_COMMAND, p, "body_names")?;
     if let Some(b) = str_(p, "body_name") {
@@ -2075,6 +2083,12 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         let mut taken: Vec<String> = names.iter().filter(|n| n.is_empty() || !numbered(n)).cloned().collect();
         for n in names.iter_mut().filter(|n| !n.is_empty() && numbered(n)) {
             let free = solidcraft_doc::copy_name(n, |c| later.contains(c) || state.body(c).is_some() || taken.iter().any(|t| t == c));
+            if free.chars().count() > super::browser::MAX_BODY_NAME {
+                return Err(EngineError::Other(format!(
+                    "body name `{n}` is kept for another body of the history, and with a number it is longer than {} characters; choose a shorter name",
+                    super::browser::MAX_BODY_NAME
+                )));
+            }
             if gone.contains(n) {
                 renumbered
                     .push(format!("`{n}` still keeps the material or other settings of a body that is gone, so the new body is called `{free}`"));
@@ -2528,24 +2542,29 @@ pub(super) fn carry_looks_to_created(s: &mut Session, reply: &Value, body: &str)
     pieces
 }
 
+/// The physical material a piece of body `from` takes, if any.
+fn inherited_material(doc: &solidcraft_doc::Document, from: &str) -> Option<String> {
+    doc.resolved_body_material(from).filter(|m| *m != solidcraft_doc::DEFAULT_MATERIAL).map(str::to_string)
+}
+
+/// Whether a cell of the active configuration says what the piece is made of, Default and none included.
+fn configured(doc: &solidcraft_doc::Document, column: solidcraft_doc::config::Column) -> bool {
+    doc.configs.active.is_some() && doc.configs.columns.contains(&column)
+}
+
+fn takes_material(doc: &solidcraft_doc::Document, piece: &str) -> bool {
+    !doc.materials.contains_key(piece) && !configured(doc, solidcraft_doc::config::Column::Material(piece.to_string()))
+}
+
+fn takes_look(doc: &solidcraft_doc::Document, piece: &str) -> bool {
+    !doc.appearances.bodies.contains_key(piece) && !configured(doc, solidcraft_doc::config::Column::Appearance(piece.to_string()))
+}
+
 /// Give each new piece a cut or intersect split off a body (`(piece, body)`) that body's
 /// physical material and appearance, so it is still made of what the body was, and whether it adds
 /// mass, its edge lines, triangle edges and collision shape, as a copy takes them (#41593). A piece
 /// that already has its own (kept under its name from before) keeps it.
 pub(super) fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
-    let inherited_material = |doc: &solidcraft_doc::Document, from: &str| {
-        doc.resolved_body_material(from).filter(|m| *m != solidcraft_doc::DEFAULT_MATERIAL).map(str::to_string)
-    };
-    // A cell of the active configuration says what the piece is made of, Default and none included.
-    let configured = |doc: &solidcraft_doc::Document, column: solidcraft_doc::config::Column| {
-        doc.configs.active.is_some() && doc.configs.columns.contains(&column)
-    };
-    let takes_material = |doc: &solidcraft_doc::Document, piece: &str| {
-        !doc.materials.contains_key(piece) && !configured(doc, solidcraft_doc::config::Column::Material(piece.to_string()))
-    };
-    let takes_look = |doc: &solidcraft_doc::Document, piece: &str| {
-        !doc.appearances.bodies.contains_key(piece) && !configured(doc, solidcraft_doc::config::Column::Appearance(piece.to_string()))
-    };
     let needs = |piece: &str, from: &str| {
         (takes_material(&s.doc, piece) && inherited_material(&s.doc, from).is_some())
             || (takes_look(&s.doc, piece) && s.doc.appearances.bodies.contains_key(from))
@@ -2555,10 +2574,13 @@ pub(super) fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
                 .any(|set| set.contains(from) && !set.contains(piece))
             || (!s.doc.collision_shapes.contains_key(piece) && s.doc.collision_shapes.contains_key(from))
     };
-    if !pieces.iter().any(|(piece, from)| needs(piece, from)) {
-        return;
+    if pieces.iter().any(|(piece, from)| needs(piece, from)) {
+        give_looks(s.doc_mut(), pieces);
     }
-    let doc = s.doc_mut();
+}
+
+/// [`carry_looks`] in `doc`, whether or not a piece needs any.
+pub(super) fn give_looks(doc: &mut solidcraft_doc::Document, pieces: &[(String, String)]) {
     for (piece, from) in pieces {
         if takes_material(doc, piece)
             && let Some(material) = inherited_material(doc, from)
@@ -8795,7 +8817,7 @@ impl Session {
 type BodyFrameEntry = (String, String, u64, Vec<u64>, solidcraft_doc::Mat);
 
 /// Attach a command-level warning to a feature reply without overwriting an evaluator warning.
-fn append_reply_warning(reply: &mut Value, note: &str) {
+pub(crate) fn append_reply_warning(reply: &mut Value, note: &str) {
     let Some(obj) = reply.as_object_mut() else { return };
     match obj.get("warning").and_then(Value::as_str) {
         Some(existing) if !existing.is_empty() => {

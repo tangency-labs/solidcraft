@@ -1740,10 +1740,83 @@ pub(crate) fn keyed(m: &MotionStudy) -> BTreeSet<(u64, usize)> {
     m.keys.iter().map(|k| (k.joint, k.index)).collect()
 }
 
+/// Whether driving joint `id` (DOF `index`) away from `from` (radians for an angle DOF, mm for
+/// a linear DOF) by a fraction of `step` moves any occurrence. Used when a drive to a sample
+/// value moves nothing and gives no `reason` (e.g. a motion link on ungrounded chains vs a
+/// full-turn wrap-around): if probing further moves a part, the position is real and counts as
+/// reached; otherwise the joint moves nothing.
+pub(crate) fn drive_can_move_anything(s: &Session, id: u64, index: usize, from: f64, step: f64, free: bool) -> bool {
+    let Some(joint) = s.doc.assembly.joints.iter().find(|j| j.id == id) else { return false };
+    let dofs = joint.kind.dofs().len();
+    let angle = joint.kind.is_angle(index);
+    let min_probe = if angle { 1.0_f64.to_radians() } else { 1e-3 };
+    let base = if step.is_finite() && step.abs() > 1e-9 {
+        (step.abs() / 3.0).max(min_probe)
+    } else if angle {
+        5.0_f64.to_radians()
+    } else {
+        1.0
+    };
+    let given = BTreeSet::from([(id, index)]);
+    let probes: &[f64] = if angle { &[base, -base, base * (3.0 / 7.0), -base * (3.0 / 7.0)] } else { &[base, -base] };
+    for &delta in probes {
+        let mut t = s.scratch();
+        t.clear_pending_moves();
+        t.doc_mut().assembly.contact_enabled = false;
+        if free && let Some(limit) = t.doc_mut().assembly.joints.iter_mut().find(|j| j.id == id).and_then(|j| j.limits.get_mut(index)) {
+            *limit = None;
+        }
+        let before = positions(&t);
+        let mut q = t.doc.assembly.joints.iter().find(|j| j.id == id).map(|j| j.values.clone()).unwrap_or_default();
+        q.resize(q.len().max(dofs), 0.0);
+        if let Some(x) = q.get_mut(index) {
+            *x = from + delta;
+        }
+        if drive_with_contact(&mut t, &[(id, q)], &given).is_ok() {
+            let after = positions(&t);
+            if moved(&before, &after).next().is_some() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Where each occurrence is ([`positions`]): names and world transforms, side by side. The names are held in one
+/// text, as a drive makes two of these at each step and reads the names only where it lists what moved.
+#[derive(Default)]
+pub(super) struct Positions {
+    names: String,
+    /// Where each name ends in `names`.
+    ends: Vec<usize>,
+    worlds: Vec<Mat>,
+}
+
+impl Positions {
+    fn len(&self) -> usize {
+        self.worlds.len()
+    }
+
+    fn name(&mut self, name: &str) {
+        self.names.push_str(name);
+        self.ends.push(self.names.len());
+    }
+
+    fn push(&mut self, name: &str, world: Mat) {
+        self.name(name);
+        self.worlds.push(world);
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = (&str, &Mat)> {
+        let starts = std::iter::once(0).chain(self.ends.iter().copied());
+        starts.zip(&self.ends).map(|(start, &end)| self.names.get(start..end).unwrap_or_default()).zip(&self.worlds)
+    }
+}
+
 /// Where each occurrence is: (name, world transform).
-pub(super) fn positions(s: &Session) -> Vec<(String, Mat)> {
-    let worlds = joints::occurrence_worlds(&s.doc);
-    let mut all: Vec<(String, Mat)> = s.doc.occurrences.iter().zip(worlds).map(|(o, world)| (o.name.clone(), world)).collect();
+pub(super) fn positions(s: &Session) -> Positions {
+    let mut all = Positions { worlds: joints::occurrence_worlds(&s.doc), ..Positions::default() };
+    s.doc.occurrences.iter().for_each(|o| all.name(&o.name));
     // And the copies that flexible occurrences of linked subassemblies have of the occurrences
     // inside them, each named with its occurrence in front (`hinge:2/arm:1`), and the flexible
     // occurrences inside that one which it is under between them (`unit:2/hinge:1/arm:1`).
@@ -1751,10 +1824,10 @@ pub(super) fn positions(s: &Session) -> Vec<(String, Mat)> {
     if !posed.is_empty() {
         let names: std::collections::HashMap<u64, &str> = s.doc.occurrences.iter().map(|o| (o.id, o.name.as_str())).collect();
         let name = |id: u64| names.get(&id).copied().unwrap_or_default();
-        all.extend(posed.into_iter().map(|copy| {
+        for copy in posed {
             let way: Vec<&str> = std::iter::once(copy.occurrence).chain(copy.through.iter().copied()).chain([copy.inner]).map(name).collect();
-            (way.join("/"), copy.world)
-        }));
+            all.push(&way.join("/"), copy.world);
+        }
     }
     all
 }
@@ -1762,27 +1835,24 @@ pub(super) fn positions(s: &Session) -> Vec<(String, Mat)> {
 /// The occurrences placed differently `after` than `before` ([`positions`] of one design, so in
 /// the same order even where two share a name), and the copies of flexible occurrences that
 /// are: one of those that `before` has not got was made since, so it moved.
-pub(super) fn moved<'a>(before: &'a [(String, Mat)], after: &'a [(String, Mat)]) -> impl Iterator<Item = &'a (String, Mat)> {
+pub(super) fn moved<'a>(before: &'a Positions, after: &'a Positions) -> impl Iterator<Item = (&'a str, &'a Mat)> {
     let differs = |a: &Mat, b: &Mat| a.iter().flatten().zip(b.iter().flatten()).any(|(x, y)| (x - y).abs() > 1e-9);
     // The same lists: side by side. A copy was made or given up between them: by name.
-    let aligned = before.len() == after.len() && before.iter().zip(after).all(|((a, _), (b, _))| a == b);
-    let was: std::collections::HashMap<&str, Vec<&Mat>> = if aligned {
-        std::collections::HashMap::new()
-    } else {
-        let mut was: std::collections::HashMap<&str, Vec<&Mat>> = std::collections::HashMap::new();
-        for (name, m) in before {
-            was.entry(name.as_str()).or_default().push(m);
+    let aligned = before.ends == after.ends && before.names == after.names;
+    let mut was: std::collections::HashMap<&str, Vec<&Mat>> = std::collections::HashMap::new();
+    if !aligned {
+        for (name, m) in before.iter() {
+            was.entry(name).or_default().push(m);
         }
-        was
-    };
+    }
     after
         .iter()
         .enumerate()
         .filter(move |(i, (name, a))| {
             if aligned {
-                before.get(*i).is_none_or(|(_, b)| differs(a, b))
+                before.worlds.get(*i).is_none_or(|b| differs(a, b))
             } else {
-                !was.get(name.as_str()).is_some_and(|all| all.iter().any(|b| !differs(a, b)))
+                !was.get(name).is_some_and(|all| all.iter().any(|b| !differs(a, b)))
             }
         })
         .map(|(_, a)| a)
@@ -1829,11 +1899,13 @@ pub(crate) struct StudyModelApplier {
     base_model: solidcraft_doc::Model,
     last: (Option<String>, Vec<(String, String)>),
     sample_seen: bool,
+    /// The weld beads and ties of the samples ([`Session::on_own_beads`]).
+    own: Option<Box<Session>>,
 }
 
 impl StudyModelApplier {
     pub(crate) fn new(s: &Session) -> Self {
-        Self { base_doc: s.doc.clone(), base_model: s.model.clone(), last: (None, Vec::new()), sample_seen: false }
+        Self { base_doc: s.doc.clone(), base_model: s.model.clone(), last: (None, Vec::new()), sample_seen: false, own: None }
     }
 
     pub(crate) fn reset(&mut self) {
@@ -1859,7 +1931,9 @@ impl StudyModelApplier {
         t.doc = self.base_doc.clone();
         t.model = self.base_model.clone();
         t.clear_pending_moves();
+        t.on_own_beads(&mut self.own);
         apply_study_model_step(t, study, step, cmd)?;
+        t.tie_welds_to_step();
         if !prev_joints.is_empty() {
             let restore_want: Vec<(u64, Vec<f64>)> = prev_joints
                 .into_iter()
@@ -1967,6 +2041,7 @@ fn play(s: &mut Session, p: &Value) -> Result<Value> {
     let run_play = (|| -> Result<(MotionStudy, Value, joints::Solution)> {
         if model_keyed {
             apply_study_model_step(s, &raw, clamped, cmd)?;
+            s.tie_welds_to_step();
         }
         let m = resolve_study(s, &raw, cmd)?;
         let want = values_at(s, &m, clamped, cmd)?;
@@ -2005,9 +2080,9 @@ fn play(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let drive = drive_report(cmd, out)?;
     let after = positions(s);
-    let moved: Vec<&(String, Mat)> = moved(&before, &after).collect();
+    let moved: Vec<(&str, &Mat)> = moved(&before, &after).collect();
     let any_moved = !moved.is_empty();
-    let shown: Vec<&(String, Mat)> = if bool_(p, "quiet").unwrap_or(false) { moved } else { after.iter().collect() };
+    let shown: Vec<(&str, &Mat)> = if bool_(p, "quiet").unwrap_or(false) { moved } else { after.iter().collect() };
     let positions = shown.iter().map(|(n, t)| part_pose(n, t)).collect();
     let unmoved = unmoved_joints(s, &sol, &keyed(&m));
     typed_reply(cmd, StudyPlayed { drive, moved: any_moved, positions, unmoved, param_warnings: Vec::new() })
@@ -2285,7 +2360,7 @@ const MAX_EXPORT_ROWS: usize = if cfg!(test) { 2_000 } else { 1_000_000 };
 /// assembly with more placements than the walk reaches has [`positions`] alone, and the answer
 /// says whether that left rows out: it does where a sub-assembly is placed more than once.
 /// Placements past [`MAX_EXPORT_ROWS`] are left out, and the answer says so too.
-fn export_positions(s: &Session, samples: usize) -> (Vec<(String, Mat)>, bool) {
+fn export_positions(s: &Session, samples: usize) -> (Positions, bool) {
     let mut all = positions(s);
     if !s.doc.placements_complete() {
         // Rows are missing where a sub-assembly, not a lone part, is placed more than once.
@@ -2308,7 +2383,7 @@ fn export_positions(s: &Session, samples: usize) -> (Vec<(String, Mat)>, bool) {
         if all.len().saturating_add(1).saturating_mul(samples) > MAX_EXPORT_ROWS {
             return (all, true);
         }
-        all.push((names.join("/"), world));
+        all.push(&names.join("/"), world);
     }
     (all, false)
 }

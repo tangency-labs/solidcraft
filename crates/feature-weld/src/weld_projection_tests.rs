@@ -10,7 +10,7 @@
 //! and an edge zone held to a hair past the band left out. On sheets as found (W24): a round
 //! projection across a gap, with and without its dimple, and a ring and an oval on a tilted sheet,
 //! with their notices and the marks on the real faces; a round projection on curved shells as
-//! found, touching (built) and apart (refused with the gap and the fix).
+//! found, touching and apart (built with the gap told).
 
 use cad_geom::det::DetMath;
 use std::f64::consts::PI;
@@ -19,6 +19,7 @@ use solidcraft_kernel::api::record::Vec3;
 use solidcraft_kernel::{SmlibCheck, validity};
 
 use super::*;
+use crate::weld_spot::spot_site_curved;
 
 const T_U: f64 = 1.0;
 const T_L: f64 = 1.5;
@@ -461,8 +462,8 @@ fn a_ring_and_an_oval_on_sheets_far_apart_reach_the_far_sheet() {
 
 /// As found, a ring and an oval on a sheet tilted 5° about y through (0, 0, 1.5) build with their
 /// marks on its tilted top face, outside the sheet: each zone the picked face's zone over cos 5°. Each projection is
-/// told its overlap (5 tan 5° at x = 5) and both tilted faces; an oval's dimple there is not built
-/// yet.
+/// told its overlap (5 tan 5° at x = 5) and both tilted faces; an oval's dimple there is as large as on the flat
+/// sheet, its heights being measured along the line.
 #[test]
 fn a_ring_and_an_oval_on_a_tilted_sheet_build_as_found_on_its_face() {
     let lower = sheet(0.0, 1.5);
@@ -499,8 +500,49 @@ fn a_ring_and_an_oval_on_a_tilted_sheet_build_as_found_on_its_face() {
             close(up, down / 5f64.to_radians().det_cos(), "a zone on the tilted face");
         }
     }
-    let dimpled = projection_weld_as_found(&[&lower, &tilted], 0, face, &[oval], Some(SpotSide::Upper));
-    assert!(matches!(dimpled, Err(ProjectionRefusal::DimpleNotBuilt { projection: 0 })), "{dimpled:?}");
+    let dimpled = projection_weld_as_found(&[&lower, &tilted], 0, face, &[oval], Some(SpotSide::Upper)).unwrap();
+    let flat = projection_weld_as_found(&[&lower, &sheet(1.5, 1.0)], 0, face, &[oval], Some(SpotSide::Upper)).unwrap();
+    for zone in [SpotZone::Core, SpotZone::Band, SpotZone::Edge] {
+        let [got, want] = [&dimpled, &flat].map(|found| zone_volume(&found.pieces[0], SpotSide::Upper, zone));
+        assert!((got - want).abs() <= 3e-2 * want, "{zone:?} dished on a tilted face: {got} for {want}");
+    }
+    for piece in dimpled.pieces[0].iter().filter(|p| p.side == SpotSide::Upper) {
+        check(&piece.body, "a dished mark on a tilted face");
+    }
+}
+
+/// W24 (w976): a ring and an oval with their dimple on the picked sheet's flat underside, the sheet over it 0.5 off, or tilted
+/// 5° about (0, 0, 1.5): the dished marks are those on flush sheets, the far marks those of the weld without a dimple.
+#[test]
+fn a_ring_s_and_an_oval_s_dimple_is_on_the_picked_face_of_sheets_as_found_w24() {
+    let lower = sheet(0.0, 1.5);
+    let turn = solidcraft_kernel::affine::rotation([0.0, 0.0, 1.5], [0.0, 1.0, 0.0], 5f64.to_radians()).unwrap();
+    let tilted = solidcraft_kernel::transform_matrix(&sheet(1.5, 1.0), turn).unwrap();
+    let face = face_at(&lower, [0.0; 3]);
+    let ring = Projection { at: [5.0, 0.0, 0.0], shape: ProjectionShape::Ring { d1: 4.5, di: 2.0 } };
+    let oval = Projection { at: [-5.0, 5.0, 0.0], shape: ProjectionShape::Elongated { b1: 3.2, l1: 8.0, along: [1.0, 0.0, 0.0] } };
+    let build = |over: &Body, dimple: Option<SpotSide>| projection_weld_as_found(&[&lower, over], 0, face, &[ring, oval], dimple).unwrap();
+    let on = |pieces: &[SpotPiece], side: SpotSide| pieces.iter().filter(|p| p.side == side).map(|p| (p.zone, p.body.clone())).collect::<Vec<_>>();
+    let flush = build(&sheet(1.5, 1.0), Some(SpotSide::Lower));
+    assert!(flush.notices.is_empty());
+    for over in [sheet(2.0, 1.0), tilted] {
+        let (dished, plain) = (build(&over, Some(SpotSide::Lower)), build(&over, None));
+        assert!(!dished.notices.is_empty());
+        for (i, pieces) in dished.pieces.iter().enumerate() {
+            for (side, want) in [(SpotSide::Lower, &flush.pieces[i]), (SpotSide::Upper, &plain.pieces[i])] {
+                let (got, want) = (on(pieces, side), on(want, side));
+                assert_eq!(got.len(), want.len(), "projection {i}, {side:?}");
+                for ((zone, a), (of, b)) in got.iter().zip(&want) {
+                    assert_eq!(zone, of);
+                    check(a, "a dished mark on sheets as found");
+                    close(volume(a), volume(b), "a mark against its own");
+                }
+            }
+            // (the dish is no flat mark: 0.004 to 0.04 of the width off the face, not 0.006)
+            let zone = |all: &[SpotPiece]| zone_volume(all, SpotSide::Lower, SpotZone::Edge);
+            assert!(zone(pieces) > 2.0 * zone(&plain.pieces[i]), "projection {i}: dished");
+        }
+    }
 }
 
 /// Two round projections picked on the outside of two lapped cylinder shells (R 50 to 51.5 inside,
@@ -546,7 +588,8 @@ fn outer_face(outer: &Body) -> usize {
 /// A ring (4 across, 2 inside) and an oval (4 wide, 10 long, along the shells' axis) picked on the
 /// outside of the lapped cylinder shells, among a round projection: each zone of their look A marks
 /// follows both outer faces, as much as the flat weld's at the same site (to 1 %: the faces curve
-/// 1 in 50), every mark outside its sheet. With a dimple they are refused as not built yet.
+/// 1 in 50), every mark outside its sheet. With a dimple on either face (W15) its zones there are the flat weld's dished
+/// ones: heights measured along the line keep a zone's volume, to 3 % for the lofted dish.
 #[test]
 fn rings_and_ovals_on_curved_sheets_follow_the_faces() {
     let (inner, outer) = (shell(50.0, 51.5), shell(51.5, 52.5));
@@ -579,8 +622,55 @@ fn rings_and_ovals_on_curved_sheets_follow_the_faces() {
             }
         }
     }
-    let got = projection_weld_on(both, 1, face, &picked, Some(SpotSide::Lower));
-    assert!(matches!(got, Err(ProjectionRefusal::DimpleNotBuilt { projection: 0 })), "{:?}", got.err());
+    for dimple in [SpotSide::Lower, SpotSide::Upper] {
+        let got = projection_weld_on(both, 1, face, &picked[..2], Some(dimple)).unwrap();
+        for (i, (g, (p, size))) in got.iter().zip(picked.iter().zip([4.0, 10.0])).enumerate() {
+            let s = spot_site_curved(both, 1, face, p.at, size).unwrap();
+            let flat = ProjectionWeld {
+                projections: vec![Projection { at: s.at, ..*p }],
+                normal: s.normal,
+                thicknesses: s.sheets.iter().map(|x| x.thickness).collect(),
+                dimple: Some(dimple),
+            };
+            let want = projection_weld(&flat).unwrap().remove(0);
+            assert_eq!(g.len(), want.len(), "projection {i}, {dimple:?}");
+            for (a, b) in g.iter().zip(&want) {
+                assert_eq!((a.zone, a.side), (b.zone, b.side));
+                let (va, vb) = (volume(&a.body), volume(&b.body));
+                assert!((va - vb).abs() <= 3e-2 * vb, "projection {i}, {dimple:?}, {:?} {:?}: {va} for {vb}", a.side, a.zone);
+                check(&a.body, "a dished ring's or oval's mark on a curved face");
+                for sheet in both {
+                    assert!(
+                        solidcraft_kernel::boolean(&a.body, sheet, solidcraft_kernel::BoolOp::Intersect).unwrap().is_none(),
+                        "a dished mark inside a sheet"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// W15, his "Time one dimple first" (21 Dec): what the dimple adds to a ring and to an oval on the curved shells, each built
+/// three times, the best of them.
+#[test]
+#[ignore = "a timing probe: run by hand"]
+fn one_dimple_on_a_curved_sheet_timing_w15() {
+    let (inner, outer) = (shell(50.0, 51.5), shell(51.5, 52.5));
+    let both: &[&Body] = &[&inner, &outer];
+    let face = outer_face(&outer);
+    let ring = Projection { at: on_shell(52.5, 0.0), shape: ProjectionShape::Ring { d1: 4.5, di: 2.0 } };
+    let oval = Projection { at: on_shell(52.5, 0.0), shape: ProjectionShape::Elongated { b1: 4.0, l1: 10.0, along: [0.0, 0.0, 1.0] } };
+    for (what, p) in [("ring", ring), ("oval", oval)] {
+        let took = [None, Some(SpotSide::Lower)].map(|dimple| {
+            let once = |_| {
+                let from = std::time::Instant::now();
+                projection_weld_on(both, 1, face, &[p], dimple).unwrap();
+                from.elapsed().as_secs_f64()
+            };
+            (0..3).map(once).fold(f64::INFINITY, f64::min)
+        });
+        println!("W15 {what}: {:.0} ms without its dimple, {:.0} ms with it", 1e3 * took[0], 1e3 * took[1]);
+    }
 }
 
 /// An oval (4 wide, 10 long, along the shells' axis) whose end lies a hair (1e-10) inside the
@@ -694,8 +784,8 @@ fn round_projections_on_curved_sheets_follow_them_turned_and_read_back() {
 }
 
 /// W24 on curved sheets: a round projection as found on lapped shells touching is
-/// [`projection_weld_on`]'s, with nothing to tell; on shells 0.5 apart (the outer from 52 to 53) it
-/// is refused with the gap measured and the fix, as curved sheets as found come later.
+/// [`projection_weld_on`]'s, with nothing to tell; on shells 0.5 apart (the outer from 52 to 53) a
+/// round one, a ring and an oval build too (B25-6), the marks clear of both shells, and tell the gap.
 #[test]
 fn a_projection_as_found_on_curved_sheets_builds_where_they_touch_and_names_the_gap_where_not() {
     let inner = shell(50.0, 51.5);
@@ -708,9 +798,24 @@ fn a_projection_as_found_on_curved_sheets_builds_where_they_touch_and_names_the_
     assert_eq!(got.pieces.iter().map(Vec::len).collect::<Vec<_>>(), want.iter().map(Vec::len).collect::<Vec<_>>());
 
     let apart = shell(52.0, 53.0);
-    let got = projection_weld_as_found(&[&inner, &apart], 1, outer_face(&apart), &round(53.0), None);
-    let Err(ProjectionRefusal::AtProjection { projection: 0, why: SpotRefusal::CurvedApart { sheet: 0, gap } }) = got else {
-        panic!("{got:?}");
-    };
-    assert!((gap - 0.5).abs() < 1e-6, "gap {gap}");
+    let both: &[&Body] = &[&inner, &apart];
+    let shapes = [
+        ProjectionShape::Round { d1: 4.0 },
+        ProjectionShape::Ring { d1: 4.0, di: 2.0 },
+        ProjectionShape::Elongated { b1: 4.0, l1: 10.0, along: [0.0, 0.0, 1.0] },
+    ];
+    for (shape, count) in shapes.into_iter().zip([6, 6, 22]) {
+        let got = projection_weld_as_found(both, 1, outer_face(&apart), &[Projection { at: on_shell(53.0, 0.0), shape }], None).unwrap();
+        let [ProjectionNotice { projection: 0, notice: SpotNotice::Gap { sheet: 0, gap } }] = got.notices[..] else {
+            panic!("{shape:?}: {:?}", got.notices);
+        };
+        assert!((gap - 0.5).abs() < 1e-6, "gap {gap}");
+        assert_eq!(got.pieces[0].len(), count, "{shape:?}");
+        for piece in &got.pieces[0] {
+            check(&piece.body, "a mark on shells apart");
+            for sheet in both {
+                assert!(solidcraft_kernel::boolean(&piece.body, sheet, solidcraft_kernel::BoolOp::Intersect).unwrap().is_none(), "{shape:?}");
+            }
+        }
+    }
 }

@@ -209,10 +209,10 @@ pub static COMMANDS: &[CommandSpec] = &[
          or routes?: [cable route id or name] (their centrelines; their Cable bodies stay as they are); \
          or features?: [feature id or name] (the bodies they made; path?: [occurrence ids] for only that placement's); \
          or folder?: bodies|sketches|construction|origin|joints|routes|all (all of it; showing also shows its browser folders and groups, and `all` takes in the occurrence hides too); \
-         or tree_folders?: [browser folder or group key: c0/bodies, o:4/sketches, o:4/origin, c0/g7, c0/joints, o:4/joints (the joints a subassembly owns), c0/routes, c0/canvases, c0/point_clouds, c0/annotations, or one kind in it: c0/annotations/dimensions|frames|datums|notes|welds, or one weld's symbol: c0/annotations/welds/<weld id>] (the folder or group itself: its items keep their own state; component origin items use o:4/origin/XY etc. in items), \
+         or tree_folders?: [browser folder or group key: c0/bodies, o:4/sketches, o:4/origin, c0/g7, c0/joints, o:4/joints (the joints a subassembly owns), c0/routes, c0/canvases, c0/point_clouds, c0/annotations, or one kind in it: c0/annotations/dimensions|frames|datums|notes|welds, or every weld's beads: c0/welds, or one weld's: c0/welds/<weld id> (its symbol: weld.symbol.visibility)] (the folder or group itself: its items keep their own state; component origin items use o:4/origin/XY etc. in items), \
          contents?: bool (with tree_folders of groups, Bodies folders, Sketches folders or the Canvases folder only, such as c0/g7, c0/bodies, o:4/sketches or c0/canvases: also the groups inside them and every item in them, in one step); \
-         or paths?: [[occurrence ids]] (exact placements and descendants: hiding and then showing one leaves the bodies hidden one by one below it hidden; showing one that is not hidden itself, or whose bodies are all hidden one by one, shows them), isolate?: bool (with visible:true. With paths or items of bodies: everything else is hidden, other placements as placements. With items that are all sketches, or all construction items: the others in that Browser folder of the component are hidden and nothing else changes); \
-         or unisolate?: bool (with visible:true and no target: put back what the isolates since the last unisolate hid, or with none in effect show every body and placement, as folder:bodies does; sketches, construction items and joints stay as they are). \
+         or paths?: [[occurrence ids]] (exact placements and descendants: hiding and then showing one leaves the bodies hidden one by one below it hidden; showing one that is not hidden itself, or whose bodies are all hidden one by one, shows them), isolate?: bool (with visible:true. With paths or items of bodies: everything else is hidden, other placements as placements. With items that are all sketches, or all construction items: the others in that Browser folder of the component are hidden and nothing else changes. With tree_folders of welds' beads: the other welds' beads are hidden and every part stays); \
+         or unisolate?: bool (with visible:true and no target: put back what the isolates since the last unisolate hid, or with none in effect show every body and placement, as folder:bodies does, and every weld's beads; sketches, construction items and joints stay as they are). \
          A sketch a feature uses is not drawn: the sketch of solid.extrude, solid.revolve, solid.cell_grid, solid.living_hinge, sheet.tab or sheet.bead, \
          of solid.hole at sketch points (not single:true), of sheet.flange as a base or contour flange or as its profile, or of sheet.perforate's outline. \
          A hidden component, Sketches folder or group hides every sketch in it, used or not. \
@@ -486,7 +486,7 @@ fn settle(d: &mut solidcraft_doc::Document, component: u64, folder: &str, holder
 }
 
 /// Take entries out of every list of a component's folder: its groups' and the top level's.
-fn take_out(d: &mut solidcraft_doc::Document, component: u64, folder: &str, gone: &[BrowserEntry]) {
+pub(super) fn take_out(d: &mut solidcraft_doc::Document, component: u64, folder: &str, gone: &[BrowserEntry]) {
     for g in d.browser_groups.iter_mut().filter(|g| g.component == component && g.folder == folder) {
         g.items.retain(|e| !gone.contains(e));
     }
@@ -496,6 +496,31 @@ fn take_out(d: &mut solidcraft_doc::Document, component: u64, folder: &str, gone
             d.browser_order.remove(&format!("{component}/{folder}"));
         }
     }
+}
+
+/// Put the item `key` of a component's folder in the group at `path`, names from the folder's top
+/// level down; a group that is not there is made.
+pub(super) fn file_in(d: &mut solidcraft_doc::Document, component: u64, folder: &str, path: &[&str], key: &str) -> Result<()> {
+    let item = BrowserEntry::item(key);
+    take_out(d, component, folder, std::slice::from_ref(&item));
+    let mut parent = None;
+    for name in path {
+        let there = d.browser_groups.iter().find(|g| g.component == component && g.folder == folder && g.parent == parent && g.name == *name);
+        let id = match there.map(|g| g.id) {
+            Some(id) => id,
+            None => {
+                let id = d.new_object_id()?;
+                let (name, folder) = ((*name).to_string(), folder.to_string());
+                d.browser_groups.push(solidcraft_doc::BrowserGroup { id, name, component, folder, parent, items: Vec::new() });
+                id
+            }
+        };
+        parent = Some(id);
+    }
+    if let Some(g) = d.browser_groups.iter_mut().find(|g| Some(g.id) == parent) {
+        g.items.push(item);
+    }
+    Ok(())
 }
 
 /// Refuse a key that names nothing in a component's folder: stored, it would show nowhere while
@@ -902,10 +927,11 @@ pub(crate) fn find_kinds(v: Option<&Value>) -> std::result::Result<Vec<Kind>, St
             .iter()
             .map(|k| k.as_str().and_then(Kind::from_id))
             .collect::<Option<Vec<Kind>>>()
-            .ok_or_else(|| "`kinds` takes component, body, sketch, construction, joint, canvas, feature and group".into()),
-        Some(_) => {
-            Err(format!("`kinds` must list at most {} of component, body, sketch, construction, joint, canvas, feature and group", Kind::ALL.len()))
-        }
+            .ok_or_else(|| "`kinds` takes component, body, sketch, construction, joint, canvas, feature, group, weld and weld_symbol".into()),
+        Some(_) => Err(format!(
+            "`kinds` must list at most {} of component, body, sketch, construction, joint, canvas, feature, group, weld and weld_symbol",
+            Kind::ALL.len()
+        )),
     }
 }
 
@@ -914,9 +940,10 @@ pub(crate) const ANNOTATION_KINDS: [&str; 5] = ["dimensions", "frames", "datums"
 
 /// A browser folder or group key (`Visibility::hidden_folders`): `c0` or `o:<ids>`, then
 /// `/bodies`, `/sketches`, `/construction`, `/joints`, `/canvases`, `/origin` or `/g<group id>`; or `c<id>/annotations`,
-/// and one kind in it: `c<id>/annotations/dimensions`, `/frames`, `/datums` or `/notes`.
+/// and one kind in it: `c<id>/annotations/dimensions`, `/frames`, `/datums` or `/notes`; or
+/// `c0/welds`, every weld's beads, and `c0/welds/<weld id>`, one weld's.
 pub(crate) fn tree_folder_key(k: &str) -> bool {
-    if crate::origins::folder_path(k).is_some() {
+    if crate::origins::folder_path(k).is_some() || k == Session::WELDS_FOLDER {
         return true;
     }
     // A component's Annotations folder (RFC 0025) belongs to the component, wherever it is placed;
@@ -925,12 +952,10 @@ pub(crate) fn tree_folder_key(k: &str) -> bool {
     let component = parts.next().and_then(|c| c.strip_prefix('c')).is_some_and(|id| id.parse::<u64>().is_ok());
     if component && parts.next() == Some("annotations") {
         let kind = parts.next();
-        // or one weld's symbol in it (W87): c0/annotations/welds/<weld id>
-        let one = match parts.next() {
-            None => true,
-            Some(id) => kind == Some("welds") && id.parse::<u64>().is_ok() && parts.next().is_none(),
-        };
-        return k.len() <= 2048 && one && kind.is_none_or(|kind| ANNOTATION_KINDS.contains(&kind));
+        return k.len() <= 2048 && parts.next().is_none() && kind.is_none_or(|kind| ANNOTATION_KINDS.contains(&kind));
+    }
+    if let Some(weld) = k.strip_prefix("c0/welds/") {
+        return weld.parse::<u64>().is_ok();
     }
     let Some((scope, last)) = k.rsplit_once('/') else { return false };
     let scope_ok =
@@ -1132,6 +1157,8 @@ fn folders_holding(s: &Session, world: &[String]) -> std::collections::BTreeSet<
 /// Keeps what an Isolate is about to change, with the bodies on screen now, unless an earlier
 /// Isolate is still in effect (#8120).
 fn remember_before_isolate(s: &mut Session) {
+    // (welds alone isolated so far: the parts are kept as they are only now)
+    let welds = s.visibility.before_isolate.take_if(|before| before.only_welds);
     if s.visibility.before_isolate.is_some() {
         return;
     }
@@ -1140,7 +1167,53 @@ fn remember_before_isolate(s: &mut Session) {
     s.visibility.remember_before_isolate();
     if let Some(before) = s.visibility.before_isolate.as_mut() {
         before.shown_bodies = shown;
+        if let Some(welds) = welds {
+            (before.hidden_folders, before.hidden_welds) = (welds.hidden_folders, welds.hidden_welds);
+            before.welds_folder_hidden = welds.welds_folder_hidden;
+        }
     }
+}
+
+/// Isolate welds (#24180 W64): the beads named by `keep` (`c0/welds/<weld id>`) stay, shown where they were
+/// hidden, and every other weld's are hidden. Parts and weld symbols stay as they are, and so do the bodies made
+/// from a weld, which show and hide by their own rows.
+fn isolate_welds(s: &mut Session, keep: Vec<String>) -> Result<Value> {
+    let cmd = "browser.visibility";
+    let converted = s.converted_welds();
+    let beads: Vec<String> = s.doc.welds.iter().filter(|w| !converted.contains(&w.id)).map(|w| Session::weld_bead_key(w.id)).collect();
+    if let Some(key) = keep.iter().find(|key| !beads.contains(key)) {
+        return Err(bad(cmd, format!("no weld's beads are `{key}`: isolate takes `tree_folders` of welds only, `c0/welds/<weld id>`")));
+    }
+    let folder_hidden = s.welds_folder_hidden();
+    let v = &mut s.visibility;
+    if v.before_isolate.is_none() {
+        v.remember_before_isolate();
+        if let Some(before) = v.before_isolate.as_mut() {
+            before.only_welds = true;
+        }
+    }
+    v.hidden_folders.retain(|key| !keep.contains(key));
+    let hide: Vec<String> = beads.into_iter().filter(|key| !keep.contains(key) && !v.hidden_folders.contains(key)).collect();
+    v.hidden_folders.extend(hide.iter().cloned());
+    if let Some(before) = v.before_isolate.as_mut() {
+        before.hidden_welds.extend(hide);
+        before.welds_folder_hidden |= folder_hidden;
+    }
+    // (the whole folder's eye closed would keep them hidden)
+    s.set_welds_folder_hidden(false);
+    s.refresh_display();
+    let visibility = VisibilityState::from(&s.visibility);
+    reply(
+        cmd,
+        BrowserVisibilityResult {
+            visible: true,
+            changed: None,
+            isolated: Some(Isolated::Welds(keep)),
+            hidden_by_folder: Vec::new(),
+            visibility,
+            param_warnings: Vec::new(),
+        },
+    )
 }
 
 /// `occurrence.enable`: turn exact placements on or off. Every path is checked before anything
@@ -1442,10 +1515,24 @@ fn unisolate(s: &mut Session, p: &Value, visible: bool) -> Result<Value> {
     // Isolate hides bodies and placements only, so with none on record that is what comes back:
     // not every sketch, construction item and joint the user hid (#22707).
     let Some(before) = s.visibility.before_isolate.take() else {
-        return visibility(s, &json!({ "folder": "bodies", "visible": true }));
+        // a design saved while a weld was isolated opens with the other beads hidden: they come back too (W64)
+        let folders = s.visibility.hidden_folders.len();
+        s.visibility.hidden_folders.retain(|key| !key.starts_with("c0/welds/"));
+        let beads = folders - s.visibility.hidden_folders.len();
+        let mut shown = visibility(s, &json!({ "folder": "bodies", "visible": true }))?;
+        if let Some(changed) = shown.get_mut("changed") {
+            *changed = json!(changed.as_u64().unwrap_or(0) + beads as u64);
+        }
+        return Ok(shown);
     };
-    s.visibility.hidden_bodies = before.hidden_bodies;
-    s.visibility.hidden_occurrences = before.hidden_occurrences;
+    if before.welds_folder_hidden {
+        s.set_welds_folder_hidden(true);
+    }
+    s.visibility.hidden_folders.retain(|key| !before.hidden_welds.contains(key));
+    if !before.only_welds {
+        s.visibility.hidden_bodies = before.hidden_bodies;
+        s.visibility.hidden_occurrences = before.hidden_occurrences;
+    }
     // Isolate only ever shows folders: hide those again, and keep a folder hidden while isolating.
     for key in before.hidden_folders {
         if !s.visibility.hidden_folders.contains(&key) {
@@ -1563,15 +1650,24 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
             .as_array()
             .filter(|a| !a.is_empty() && a.len() <= 10_000)
             .ok_or_else(|| bad(cmd, "`tree_folders` must list 1..10000 browser folder or group keys"))?;
+        // A script recorded up to 0.77.0 names one weld's symbol by a folder key.
+        let (symbols, keys): (Vec<&Value>, Vec<&Value>) =
+            keys.iter().partition(|k| !contents && !isolate && k.as_str().and_then(solidcraft_doc::weld_symbol_key).is_some());
         // Every key is checked before anything changes.
         let keys: Vec<String> = keys
-            .iter()
+            .into_iter()
             .map(|k| {
                 k.as_str().filter(|k| tree_folder_key(k)).map(str::to_string).ok_or_else(|| {
                     bad(cmd, "a browser folder or group key is `<c0 | o:ids>/<folder | g<group id>>`, such as `c0/bodies` or `o:4/g7`")
                 })
             })
             .collect::<Result<_>>()?;
+        if bool_(p, "isolate").unwrap_or(false) {
+            if !visible || contents {
+                return Err(bad(cmd, "isolate requires visible:true, and no `contents`"));
+            }
+            return isolate_welds(s, keys);
+        }
         // With `contents`, the groups inside each group and every item in them go too (#26012).
         let (keys, items) = if contents { group_contents(s, &keys, cmd)? } else { (keys, Vec::new()) };
         // A component Origin folder's placement has to exist, and showing one is bounded.
@@ -1583,6 +1679,12 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
             shown.extend(keys.iter().filter_map(|key| crate::origins::folder_path(key)));
             if shown.len() > crate::origins::MAX_SHOWN {
                 return Err(bad(cmd, "at most 10000 component origins can be shown at once"));
+            }
+        }
+        for id in symbols.into_iter().filter_map(Value::as_str).filter_map(solidcraft_doc::weld_symbol_key) {
+            s.visibility.hidden_weld_symbols.retain(|h| *h != id);
+            if !visible && s.doc.welds.iter().any(|w| w.id == id) {
+                s.visibility.hidden_weld_symbols.push(id);
             }
         }
         for k in &keys {
@@ -5204,14 +5306,40 @@ fn redefine_sketch(s: &mut Session, p: &Value) -> Result<Value> {
     let placement = solidcraft_doc::EmbossFace::component_frame(&s.placed_document(), component, &author_path)?;
     let target = RedefineTarget { author_path, frame, placement };
     let later = later_plane(s, id, p, cmd)?;
-    let out = match redefine_in_place(s, id, p, cmd, &target) {
-        Ok(out) => out,
-        // A construction plane made after the sketch may be built from features that come after
-        // the sketch too, which redefine can't see where the sketch is (#14675). The sketch moves
-        // to just after the plane first, in the same step.
-        Err(error) => match later {
-            Some(plane) => redefine_after(s, id, plane, p, cmd, &target)?,
-            None => return Err(error),
+    // The construction planes the sketch is on now.
+    let on = match &feature.kind {
+        FeatureKind::Sketch { plane, .. } => FeatureKind::ConstructionPlane { plane: plane.clone() }.referenced_features(),
+        _ => Vec::new(),
+    };
+    let out = match later {
+        // In place, the sketch would stay where the plane was saved instead of following it. One
+        // that is on this plane already, in a saved design, moves too when nothing needs it where
+        // it is. Otherwise it is edited in place, and the reply says why it did not move.
+        Some(plane) if s.doc.later_face_plane(vec![plane], id).is_some() => match redefine_after(s, id, plane, p, cmd, &target) {
+            Err(error) if on.contains(&plane) => {
+                let why = match error {
+                    crate::EngineError::BadParams { msg, .. } => msg,
+                    other => other.to_string(),
+                };
+                let mut out = redefine_in_place(s, id, p, cmd, &target)?;
+                let note = format!("the sketch stays where it is in the timeline: {why}");
+                out.note = Some(match out.note.take() {
+                    Some(frame) => format!("{note}; {frame}"),
+                    None => note,
+                });
+                out
+            }
+            moved => moved?,
+        },
+        later => match redefine_in_place(s, id, p, cmd, &target) {
+            Ok(out) => out,
+            // A construction plane made after the sketch may be built from features that come after
+            // the sketch too, which redefine can't see where the sketch is (#14675). The sketch moves
+            // to just after the plane first, in the same step.
+            Err(error) => match later {
+                Some(plane) => redefine_after(s, id, plane, p, cmd, &target)?,
+                None => return Err(error),
+            },
         },
     };
     reply(cmd, out)
@@ -5317,11 +5445,14 @@ fn redefine_in_place(s: &mut Session, id: u64, p: &Value, cmd: &str, target: &Re
         }
         // Compare the destination in the author frame that the saved sketch will use.
         solidcraft_doc::capture_sketch_plane_placement(&trial.design_document(), &mut plane, component, &trial.active_component_frame())?;
+        // A plane on a face that comes after the sketch is found where the sketch's build finds it.
+        let model = trial.model.state();
+        let state = trial.doc.state_to_build(&model, feature);
         let flipped = match p.get("flip") {
             None | Some(Value::Null) if !super::sketch::face::is_face(p) => {
-                keep_facing(&trial, id, evaluated_plane, &plane, p.get("attachment").is_none())
+                keep_facing(&trial, &state, id, evaluated_plane, &plane, p.get("attachment").is_none())
             }
-            _ => super::sketch::flip_param(&trial, p, &plane, cmd)?,
+            _ => super::sketch::flip_param(&trial, &state, p, &plane, cmd)?,
         };
         if let Some(about_y) = flipped {
             plane = PlaneRef::Flipped { base: Box::new(plane), about_y };
@@ -5419,11 +5550,18 @@ fn redefine_in_place(s: &mut Session, id: u64, p: &Value, cmd: &str, target: &Re
 /// way, or when either plane cannot be placed (a lost face: nothing to keep).
 ///
 /// `evaluated`: where the sketch is now as the model placed it (a face attachment follows its
-/// face, which may have turned since it was picked); without it, its stored plane.
-fn keep_facing(s: &Session, sketch: u64, evaluated: Option<cad_values::Plane>, next: &PlaneRef, retain: bool) -> Option<bool> {
+/// face, which may have turned since it was picked); without it, its stored plane. `state`: the
+/// model before the sketch.
+fn keep_facing(
+    s: &Session,
+    state: &solidcraft_doc::ModelState,
+    sketch: u64,
+    evaluated: Option<cad_values::Plane>,
+    next: &PlaneRef,
+    retain: bool,
+) -> Option<bool> {
     use solidcraft_geom::{PlaneGeom, Vec3Geom};
     let vals = s.doc.evaluation_values();
-    let state = s.model.state();
     let FeatureKind::Sketch { plane: stored, .. } = &s.doc.feature(sketch)?.kind else { return None };
     // When retaining a local frame, compare the evaluated sketch with the destination
     // carrying that same frame. A replacement rotation is an explicit change of facing,
@@ -5432,14 +5570,14 @@ fn keep_facing(s: &Session, sketch: u64, evaluated: Option<cad_values::Plane>, n
         && retain
     {
         let candidate = PlaneRef::Attached { base: Box::new(next.clone()), attachment: attachment.clone() };
-        (evaluated?, super::sketch::resolve_attached_frame(s, &candidate).ok()?)
+        (evaluated?, super::sketch::resolve_attached_frame(s, state, &candidate).ok()?)
     } else {
         let now = match (stored, evaluated) {
-            (PlaneRef::Attached { base, .. }, _) => s.doc.resolve_attached_plane(&vals, base, s.active_component, &state, &state).ok()?,
+            (PlaneRef::Attached { base, .. }, _) => s.doc.resolve_attached_plane(&vals, base, s.active_component, state, state).ok()?,
             (_, Some(plane)) => plane,
-            (_, None) => s.doc.resolve_plane_in(&vals, stored, 0, s.active_component, Some(&state)).ok()?,
+            (_, None) => s.doc.resolve_plane_in(&vals, stored, 0, s.active_component, Some(state)).ok()?,
         };
-        (now, s.doc.resolve_plane_in(&vals, next, 0, s.active_component, Some(&state)).ok()?)
+        (now, s.doc.resolve_plane_in(&vals, next, 0, s.active_component, Some(state)).ok()?)
     };
     if now.normal().dot(next.normal()) >= -1e-9 {
         return None;

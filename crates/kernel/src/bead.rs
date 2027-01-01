@@ -23,7 +23,7 @@ pub fn weld(
     within: &[Option<Vec<[f64; 2]>>],
     ends: [End; 2],
     corner: &OutsideCorners,
-) -> Result<(Body, Vec<CornerRead>)> {
+) -> Result<(Body, Vec<CornerRead>, Vec<ToeUnproved>)> {
     only_solidcore(&[body], WHAT)?;
     solidcraft_kernel_solidcore::bead::weld(body, runs, face, spans, within, ends, corner)
 }
@@ -42,7 +42,7 @@ pub fn weld_among(
     stops: &[Option<f64>],
     along: &[Option<Vec<[f64; 2]>>],
     corner: &OutsideCorners,
-) -> Result<(Body, Vec<PlacedStop>, Vec<CornerRead>)> {
+) -> Result<BuiltAmong> {
     only_solidcore(parts, WHAT)?;
     solidcraft_kernel_solidcore::bead::weld_among(parts, joints, face, spans, ends, stops, along, corner)
 }

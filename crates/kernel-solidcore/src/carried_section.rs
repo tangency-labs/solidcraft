@@ -124,8 +124,9 @@ pub fn sweep_smooth(plane: &Plane, region: &Region2, path: &[PathSeg], tolerance
     if !region.holes.is_empty() || sides.len() < 2 {
         return Ok(None);
     }
-    // each side's start and middle: an arc reaches further than its ends
-    let points: Vec<Vec2> = outer.segs.iter().flat_map(|s| [s.start(), s.point_at(0.5)]).collect();
+    // each side's start and middle: an arc reaches further than its ends, and a cubic may on either side of its middle
+    let read = |s: &Seg2| if matches!(s, Seg2::Cubic { .. } | Seg2::Bezier { .. }) { 16 } else { 2 };
+    let points: Vec<Vec2> = outer.segs.iter().flat_map(|s| (0..read(s)).map(move |k| s.point_at(f64::from(k) / f64::from(read(s))))).collect();
     let Some(along) = stations(path, plane.x, plane.y, &points, tolerance, ends) else { return Ok(None) };
     let record = record(&sides, &along.stretches, along.closed)?;
     Body::from_record(record).map(Some)
