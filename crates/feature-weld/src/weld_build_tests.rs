@@ -698,6 +698,45 @@ fn plates_with_rounded_edges_are_filled_through_their_gap_w237() {
     }
 }
 
+/// W237: what is round itself stays the flare-V with a gap too, filled as deep as the rounds reach: two bars r 10, and two channels 80 x 40 x 4
+/// back to back with bends r 8, their inside corners sharp or r 4, picked on their bottom flats or on their webs. 200 long, by hand
+/// twice r² (1 - π/4) and r times the gap.
+#[test]
+fn bars_and_channels_side_by_side_stay_a_flare_v_with_a_gap_w237() {
+    use solidcraft_kernel::api::{Plane, Vec3};
+    let across = Plane { origin: Vec3::ZERO, x: Vec3::new(0.0, 1.0, 0.0), y: Vec3::new(0.0, 0.0, 1.0) };
+    let cut = |a: &Body, b: Body| solidcraft_kernel::boolean(a, &b, BoolOp::Cut).unwrap().unwrap();
+    for gap in [0.0, 1.0, 2.5] {
+        let half = gap / 2.0;
+        let bar = |s: f64| solidcraft_kernel::cylinder([0.0, s * (10.0 + half), 0.0].into(), [1.0, 0.0, 0.0].into(), 10.0, 200.0).unwrap();
+        let channel = |s: f64, rounded: bool| {
+            let span = |a: f64, b: f64| if s > 0.0 { [a + half, b + half] } else { [-b - half, -a - half] };
+            // (8 past its 40, cut off with the inside, so its flanges end square)
+            let ([y0, y1], [c0, c1], [e0, e1]) = (span(0.0, 48.0), span(4.0, 54.0), span(40.0, 55.0));
+            let outside = rounded_bar(across, [y0, 0.0], [y1, 80.0], 8.0, 0.0, 200.0);
+            let inside =
+                if rounded { rounded_bar(across, [c0, 4.0], [c1, 76.0], 4.0, -1.0, 201.0) } else { block([-1.0, c0, 4.0], [201.0, c1, 76.0]) };
+            cut(&cut(&outside, inside), block([-1.0, e0, -1.0], [201.0, e1, 81.0]))
+        };
+        let [sharp, rounded] = [false, true].map(|inside| [1.0, -1.0].map(|s| channel(s, inside)));
+        for (what, r, [a, b], p) in [
+            ("bars", 10.0, &[bar(1.0), bar(-1.0)], [100.0, 10.0 + half, 10.0]),
+            ("channels, sharp inside, flats", 8.0, &sharp, [100.0, 20.0, 0.0]),
+            ("channels, sharp inside, webs", 8.0, &sharp, [100.0, half, 12.0]),
+            ("channels, rounded inside, flats", 8.0, &rounded, [100.0, 20.0, 0.0]),
+            ("channels, rounded inside, webs", 8.0, &rounded, [100.0, half, 12.0]),
+        ] {
+            let (parts, q) = ([("a", a), ("b", b)], [p[0], -p[1], p[2]]);
+            let groove = vec![face("a", a.nearest_face(p.into()).unwrap().1, p), face("b", b.nearest_face(q.into()).unwrap().1, q)];
+            let s = saved("butt", &[("h", 1.0)], vec![("groove", groove)], |s| (s.groove, s.face) = ("v".into(), "flat".into()));
+            assert_eq!(super::groove_shape_of(&s, &parts), Some("flare_v"), "{what}, gap {gap}");
+            let beads = built(&super::rods_as_flare(&s, &parts).unwrap_or_else(|| panic!("{what}, gap {gap}: no flare-V")), &parts);
+            let (got, want) = (volume_of(&beads), (2.0 * r * r * (1.0 - std::f64::consts::FRAC_PI_4) + r * gap) * 200.0);
+            assert!((got - want).abs() < 1e-5 * want, "{what}, gap {gap}: {got} against {want}");
+        }
+    }
+}
+
 /// W420 (B17-4): a 40 x 40 x 3 box section (corners r 6) lying 50 long on a plate, or on a wider box
 /// section, is a flare-bevel on both sides, whichever part is picked first, and by the tube's side wall
 /// as by its corner: 6² (1 - π/4) along the 50 in each lower corner, y from -20 to 20.
