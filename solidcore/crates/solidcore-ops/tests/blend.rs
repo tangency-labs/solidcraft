@@ -9411,6 +9411,63 @@ fn two_round_volume([l, w, h]: [f64; 3], [a, b]: [f64; 2]) -> f64 {
     h * (w * (l - hi) - removed(a) - removed(b))
 }
 
+/// An edge cut in two by a vertex alone, as a STEP file can hold it. A round ends at a face or
+/// goes on with the edge: two radii on the two pieces are refused, and so is a round of one
+/// piece beside another round it runs into. Cut together, each round ran past the cut, and the
+/// larger one took the whole edge. One radius on both pieces is the round of the whole edge.
+#[test]
+fn rounds_of_an_edge_cut_in_two_do_not_run_past_the_cut() {
+    use solidcore_ops::trim::split_edges_at;
+    all_fixes();
+    let cut_at = |dims: [f64; 3], at: [f64; 3]| {
+        let whole = make_box([0.0; 3], dims).unwrap();
+        let edge = edge_at(&whole, at);
+        let (cut, _) = split_edges_at(&whole, &whole.own_order(), &[(edge, at)])
+            .unwrap()
+            .unwrap();
+        cut
+    };
+    let quarter = 1.0 - PI / 4.0;
+    for size in [1.0, 2.5, 10.0] {
+        let dims = [28.0, 24.0, 20.0].map(|d| d * size);
+        let [l, _, h] = dims;
+        let body = || cut_at(dims, [0.3 * l, 0.0, h]);
+        let picks = [[0.15 * l, 0.0, h], [0.65 * l, 0.0, h]];
+        for radii in [[1.74, 1.044], [1.044, 1.74], [3.0, 2.99]] {
+            let radii = radii.map(|r| r * size);
+            for order in [[0, 1], [1, 0]] {
+                let b = body();
+                let edges = order.map(|i| edge_at(&b, picks[i]));
+                let sizes = order.map(|i| radii[i]);
+                let before = volume(&b);
+                let made = blend(&b, Blend::Round, &edges, &sizes, &[], Corners::Filled);
+                assert!(
+                    made.is_err(),
+                    "{sizes:?}: built {} off",
+                    before - volume(&b)
+                );
+                assert_eq!(volume(&b).to_bits(), before.to_bits());
+            }
+        }
+        let b = body();
+        let edges = picks.map(|p| edge_at(&b, p));
+        let r = 1.74 * size;
+        blend(&b, Blend::Round, &edges, &[r, r], &[], Corners::Filled).unwrap();
+        let want = dims.iter().product::<f64>() - quarter * r * r * l;
+        assert!(rel(volume(&b), want) < 1e-9, "{} vs {want}", volume(&b));
+    }
+    // The pair of `disjoint_rounds_with_overflow_keep_smooth_joins_and_build_refused_pairs`, one
+    // of its edges cut in two and only the lower piece picked.
+    let b = cut_at([4.0, 8.0, 6.0], [4.0, 8.0, 3.0]);
+    let edges = [edge_at(&b, [4.0, 8.0, 1.5]), edge_at(&b, [4.0, 0.0, 3.0])];
+    let made = blend(&b, Blend::Round, &edges, &[5.0, 5.0], &[], Corners::Filled);
+    assert!(
+        made.is_err(),
+        "the piece not picked was rounded: {}",
+        volume(&b)
+    );
+}
+
 #[test]
 fn disjoint_rounds_with_overflow_keep_smooth_joins_and_build_refused_pairs() {
     all_fixes();
@@ -11329,6 +11386,47 @@ fn two_blends_that_end_on_the_two_sides_of_one_arc_share_its_open_turn() {
             assert!(rel(got, want) < 1e-9, "{kind:?} {d}: {got}, exact {want}");
         }
     }
+}
+
+/// #10843: the refusal of that round past its room names the size that builds. The round's
+/// rails stay on the plate's bottom, 10 wide, up to 10, an open bound, so the size is 10 less
+/// the fit margin. At 10 and 10.2 the end takes all of the turn the arc leaves open; from
+/// 10.5 on, past the top of the arc's circle at 10.42, the rail passes over the whole of it.
+/// Each was refused naming no size, as it still is where none is asked for
+/// ([`solidcore_ops::with_failures_sized`]). The named size builds, to the closed form's volume.
+#[test]
+fn a_round_past_the_arc_it_ends_on_names_the_size_that_builds() {
+    all_fixes();
+    let b = plate_with_an_arc_turning_back();
+    let before = volume(&b);
+    let e = edge_at(&b, [17.5, 0.0, 0.0]);
+    let mut named = Vec::new();
+    for r in [10.0, 10.2, 10.41, 10.5, 11.0, 14.0] {
+        let round = || blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled);
+        match solidcore_ops::with_failures_sized(round) {
+            Err(Error::TooLarge {
+                size,
+                kind: FitKind::Radius,
+                why: Some(solidcore_ops::RoomReason::RailLeavesFaceAtEnd),
+                builds: true,
+                ..
+            }) => named.push(size),
+            other => panic!("r {r}: not refused with a size that builds: {other:?}"),
+        }
+    }
+    let size = named[0];
+    assert!(9.98 < size && size < 10.0, "{size}");
+    assert!(
+        named.iter().all(|s| s.to_bits() == size.to_bits()),
+        "{named:?}"
+    );
+    blend(&b, Blend::Round, &[e], &[size], &[], Corners::Filled).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let (got, want) = (
+        volume(&b),
+        before - taken_beside_the_arc(Blend::Round, size),
+    );
+    assert!(rel(got, want) < 1e-9, "{size}: {got}, exact {want}");
 }
 
 /// The same plate past its room: at 10 the rail is the plate's far side, where the arc's other

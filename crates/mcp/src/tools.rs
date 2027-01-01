@@ -2412,6 +2412,17 @@ pub(crate) fn exec(b: &mut dyn Backend, command: &str, params: Value) -> Result<
         .map_err(|error| enrich_command_error(command, &params, command_error(command, error)))
 }
 
+/// [`exec`], for a step the caller takes back when it is a `dry_run`: the app then leaves alone what
+/// going back to a checkpoint does not cover, the user's recent library entries. An app that does
+/// not know the field runs the step as before.
+pub(crate) fn exec_step(b: &mut dyn Backend, command: &str, params: Value, dry_run: bool) -> Result<Value, String> {
+    if !dry_run || b.in_process() {
+        return exec(b, command, params);
+    }
+    b.call("engine.execute", json!({"command": command, "params": params, "dry_run": true}))
+        .map_err(|error| enrich_command_error(command, &params, command_error(command, error)))
+}
+
 /// Enrich an unknown-id error without retrying or changing the command that was requested.
 fn command_error(command: &str, error: String) -> String {
     if !error.starts_with(&format!("unknown command `{command}`")) {
@@ -4299,13 +4310,11 @@ fn batch_run(
     }
     // A dry run that reads nothing of the simulated design afterwards (no `expect`, no `report`):
     // an app that can runs it whole on a copy of the design and says so (`discarded`), leaving
-    // the design as it was. An app that does not know the field runs it as before.
-    if dry_run
-        && expect.is_none()
-        && !report
-        && let Some(o) = params.as_object_mut()
-    {
-        o.insert("discard".into(), Value::Bool(true));
+    // the design as it was. One that does read it says only that it is a dry run, so the app keeps
+    // none of its library picks. An app that does not know the field runs it as before.
+    if dry_run && let Some(o) = params.as_object_mut() {
+        let field = if expect.is_none() && !report { "discard" } else { "dry_run" };
+        o.insert(field.into(), Value::Bool(true));
     }
     let fits_transport = params.to_string().len().saturating_add(64 * 1024) <= solidcraft_engine::MAX_LINE;
     let one_request = fits_transport && !step_deltas;
@@ -4614,7 +4623,7 @@ fn batch_run(
             let params = step.get("params").cloned().filter(|p| !p.is_null()).unwrap_or(json!({}));
             let _ = b.set_defer_edit_refreshes(deferring);
             let (r, took) = timing::time(profile, || match command {
-                Some(id) => exec(b, id, params.clone()),
+                Some(id) => exec_step(b, id, params.clone(), dry_run),
                 None => Err("missing `command`".to_string()),
             });
             let _ = b.set_defer_edit_refreshes(false);

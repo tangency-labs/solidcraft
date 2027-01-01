@@ -176,6 +176,44 @@ fn full_length_rollover_builds() {
     }
 }
 
+/// SolidCraft #39429: sizes at which the round that rolled over was not found from its end
+/// section's old guess, and the floor carried on past the rim's round instead, so the foot ended
+/// in a ledge: 6709.5868 for the first (as SolidCraft builds it), where the ball leaves 6697.1370.
+#[test]
+fn full_length_rollover_builds_at_every_size() {
+    fixes();
+    for &(w, r1, r) in &[
+        (6.0, 4.0, 4.0),
+        (6.0, 3.0, 5.0),
+        (6.54, 5.66, 2.92),
+        (5.89, 4.56, 2.8),
+        (5.86, 5.5, 4.2),
+        (8.53, 7.21, 5.24),
+        (7.55, 2.74, 7.27),
+        (6.46, 2.51, 6.4),
+        (7.34, 4.14, 5.83),
+        (6.56, 3.61, 4.21),
+    ] {
+        // the rim's round is taller than `step`'s cliff at some of these
+        let base = make_box([-10.0, -8.0, 0.0], [10.0 + w, 8.0, LENGTH]).unwrap();
+        let wall = make_box([-10.0, 0.0, 0.0], [10.0, 14.0, LENGTH]).unwrap();
+        let b = boolean(base, wall, BooleanOp::Union).unwrap().unwrap();
+        for (x, radius) in [(w, r1), (0.0, r)] {
+            let e = edge_at(&b, [x, 0.0, LENGTH / 2.0]);
+            blend(&b, Blend::Round, &[e], &[radius], &[], Corners::Filled).unwrap();
+        }
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "w {w} r1 {r1} r {r}: {report}");
+        let v = b.volume(1e-9).unwrap();
+        let sharp = (10.0 + w) * 8.0 + 10.0 * 14.0;
+        let e = LENGTH * (sharp - r1 * r1 * (1.0 - PI / 4.0) + added_area(w - r1, r1, r));
+        assert!(
+            (v - e).abs() < 1e-6,
+            "w {w} r1 {r1} r {r}: {v}, expected {e}"
+        );
+    }
+}
+
 /// The plate from `x0` to `x1` and from `y0` to `y1` whose two ends lean: they lie at
 /// `z = lean[0] x` and `z = LENGTH + lean[1] x`.
 fn leaning_plate([x0, x1]: [f64; 2], [y0, y1]: [f64; 2], lean: [f64; 2]) -> Body {
@@ -14645,6 +14683,53 @@ fn a_foot_round_beside_a_slot_with_split_wall_or_floor_stops_at_the_slot() {
         let foot = edge_at(&b, [0.0, 0.0, 35.0]);
         let res = blend(&b, Blend::Round, &[foot], &[r], &[], Corners::Filled);
         assert!(res.is_err(), "rib20 wall10 floor={sf:?}: {res:?}");
+    }
+}
+
+/// SolidCraft #42356: a rib on a block's side, 1 from a slot that is closed at its top, the block
+/// going on above both. Wider than half the way from the rib to the slot's far side, the round's
+/// ball can rest on either rim of the slot. It rests on the near one: resting on the far one was
+/// tried first, and the round was then refused (in the app it ran on over the near rim). The
+/// added section is the strip's, up to the ball that touches the rib and passes through the near
+/// rim, as below that size. The slot on either side of the rib, so that the rims are listed in
+/// both orders.
+#[test]
+fn a_rib_foot_beside_a_closed_slot_rests_on_its_near_rim_where_the_far_one_is_in_reach() {
+    fixes();
+    let top = 10.0;
+    for (width, slot_top, r) in [
+        (4.0, 12.0, 2.5),
+        (4.0, 12.0, 2.501),
+        (4.0, 12.0, 3.0),
+        (4.0, 10.1, 3.0),
+        (2.0, 12.0, 1.75),
+    ] {
+        for side in [1.0, -1.0] {
+            let what = format!("slot {width} wide to {slot_top} on side {side}, r {r}");
+            let block = make_box([-20.0, -20.0, 0.0], [40.0, 20.0, 20.0]).unwrap();
+            let from = if side > 0.0 { 4.0 } else { -4.0 - width };
+            let slot = make_box([from, -5.0, -1.0], [width, 6.0, slot_top + 1.0]).unwrap();
+            let cut = boolean(block, slot, BooleanOp::Subtract).unwrap().unwrap();
+            let rib = make_box([-3.0, -1.0, 0.0], [6.0, 6.0, top]).unwrap();
+            let b = boolean(cut, rib, BooleanOp::Union).unwrap().unwrap();
+            let v0 = b.volume(1e-9).unwrap();
+            let e = edge_at(&b, [3.0 * side, 0.0, 0.5 * top]);
+            blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+                .unwrap_or_else(|err| panic!("{what}: {err:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{what}: {report}");
+            // the ball's centre is r from the rib and r from the near rim, 1 from the rib: the
+            // strip times the centre's height, less the ball's part over the strip
+            let u: f64 = r - 1.0;
+            let h = (r * r - u * u).sqrt();
+            let under = 0.25 * PI * r * r - 0.5 * (u * h + r * r * det::asin(u / r));
+            let want = top * (h - under);
+            let added = b.volume(1e-9).unwrap() - v0;
+            assert!(
+                (added - want).abs() < 1e-6,
+                "{what}: adds {added}, not {want}"
+            );
+        }
     }
 }
 

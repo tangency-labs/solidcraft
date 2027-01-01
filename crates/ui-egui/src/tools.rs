@@ -46,6 +46,12 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "annotation.rebind",
+            reason: "shows a script or an agent what a dimension would become on another face, and changes nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "annotation.zone.save_check",
             reason: "takes measured points from a program and saves their flatness check",
         })

@@ -421,6 +421,28 @@ pub(crate) fn pressed(ctx: &egui::Context, value_focus: Option<egui::Id>, mut st
     })
 }
 
+/// [`keys`] for the Undo or Redo button and menu item: true when the open dialog had a handle
+/// drag or pick to take back (`back`) or to bring back, and did so, so the design is left alone.
+/// The click on the button is not a plain click in the dialog: it forgets nothing.
+pub(crate) fn button(app: &mut SolveApp, back: bool) -> bool {
+    let Some(d) = app.dialog.as_mut() else { return false };
+    let track = &mut d.drag_undo;
+    if !track.dragged && !track.picked {
+        track.pressed = None;
+        track.clicked = None;
+    }
+    step(d, back)
+}
+
+/// Whether [`button`] has something to take back (`back`) or to bring back, for the button to be
+/// offered where the design has no step of its own.
+pub(crate) fn offers(app: &SolveApp, back: bool) -> bool {
+    app.dialog.as_ref().is_some_and(|d| {
+        matches!(&d.kind, Kind::EndPlate(k) if crate::end_plate_canvas::offers(k, back))
+            || !if back { &d.drag_undo.undo } else { &d.drag_undo.redo }.is_empty()
+    })
+}
+
 /// Whether something else holds the app's input, so a dialog's own window steps nothing and runs
 /// no command: an issue report being reviewed, a file being picked or opened while the design waits for it, the app bar being customised, a
 /// modal card, or Keyboard Shortcuts waiting for a key, which the main window's shortcuts also leave alone
@@ -439,7 +461,7 @@ pub(crate) fn input_held_elsewhere(app: &SolveApp) -> bool {
 /// so its keys still reach the window's fields.
 pub(crate) fn chords(app: &SolveApp, d: &Dialog) -> crate::dialog_window::Chords {
     let track = &d.drag_undo;
-    let sketch = |back| matches!(&d.kind, Kind::EndPlate(k) if crate::end_plate_canvas::can_step(k, back));
+    let sketch = |back| matches!(&d.kind, Kind::EndPlate(k) if crate::end_plate_canvas::offers(k, back));
     let free = track.pressed.is_none();
     let back = sketch(true) || (free && (!track.undo.is_empty() || track.clicked.is_some()));
     let forward = sketch(false) || (free && !track.redo.is_empty());
