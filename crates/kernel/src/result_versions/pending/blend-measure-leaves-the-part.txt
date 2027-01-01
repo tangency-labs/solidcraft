@@ -1,0 +1,1 @@
+blend: a measure no longer writes to the part it reads, so an operation after one starts from the edge tolerances the part came with and not from wider ones (#45723)
