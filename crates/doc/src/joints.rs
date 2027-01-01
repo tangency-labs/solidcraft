@@ -1293,6 +1293,9 @@ thread_local! {
     pub(crate) static PARAM_EVALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Test counter: joint origins on a part's bodies looked up and not found.
     pub(crate) static FAILED_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Test counter: motion links followed from one value or joint to the next ([`link_chains`],
+    /// [`add_driven_joints`]).
+    static LINKS_FOLLOWED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 thread_local! {
@@ -3441,15 +3444,32 @@ pub type Held = BTreeMap<(u64, usize), f64>;
 /// The values that set the `around` joints' values through motion links, followed back through
 /// every link to them (several links may write one value; `apply_links`' order decides which
 /// wins on the way): all the values reached, and those that no link sets (the ones a solve can move).
+/// `linked` holds at least the values links set. Each link is followed once, however long the chains.
 fn link_chains(asm: &Assembly, tree: &Tree, around: &BTreeSet<u64>, linked: &BTreeSet<(u64, usize)>) -> (BTreeSet<(u64, usize)>, Vec<(u64, usize)>) {
     let (mut feeds, mut starts) = (BTreeSet::new(), Vec::new());
     let mut frontier: BTreeSet<(u64, usize)> =
         around.iter().filter_map(|id| tree.joints.get(id)).flat_map(|j| (0..j.kind.dofs().len()).map(|i| (j.id, i))).collect();
+    if !frontier.iter().any(|v| linked.contains(v)) {
+        return (feeds, starts);
+    }
+    // The links by the value they set.
+    let mut onto: Vec<&MotionLink> = asm.links.iter().collect();
+    onto.sort_unstable_by_key(|l| (l.b, l.ib));
+    let links_onto = |v: (u64, usize)| {
+        let first = onto.partition_point(|l| (l.b, l.ib) < v);
+        onto[first..].iter().take_while(move |l| (l.b, l.ib) == v)
+    };
     let mut seen = frontier.clone();
-    // Each round reaches values not seen before, so it ends.
+    // Each round follows the links onto values not seen before, so it ends.
     loop {
-        let next: BTreeSet<(u64, usize)> =
-            asm.links.iter().filter(|l| frontier.contains(&(l.b, l.ib))).map(|l| (l.a, l.ia)).filter(|v| !seen.contains(v)).collect();
+        let mut next: BTreeSet<(u64, usize)> = BTreeSet::new();
+        for l in frontier.iter().flat_map(|v| links_onto(*v)) {
+            #[cfg(test)]
+            LINKS_FOLLOWED.with(|n| n.set(n.get() + 1));
+            if !seen.contains(&(l.a, l.ia)) {
+                next.insert((l.a, l.ia));
+            }
+        }
         if next.is_empty() {
             break;
         }
@@ -3463,6 +3483,25 @@ fn link_chains(asm: &Assembly, tree: &Tree, around: &BTreeSet<u64>, linked: &BTr
         frontier = next;
     }
     (feeds, starts)
+}
+
+/// Adds to `joints` those that motion links carry any of their values into, down every chain: each link
+/// followed once.
+fn add_driven_joints(asm: &Assembly, joints: &mut BTreeSet<u64>) {
+    let mut driven: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    for l in &asm.links {
+        driven.entry(l.a).or_default().push(l.b);
+    }
+    let mut ahead: Vec<u64> = joints.iter().copied().collect();
+    while let Some(j) = ahead.pop() {
+        for b in driven.get(&j).into_iter().flatten() {
+            #[cfg(test)]
+            LINKS_FOLLOWED.with(|n| n.set(n.get() + 1));
+            if joints.insert(*b) {
+                ahead.push(*b);
+            }
+        }
+    }
 }
 
 /// The values that move each value a motion link sets: the values its link chain starts from,
@@ -3490,10 +3529,10 @@ fn link_sources(asm: &Assembly) -> BTreeMap<(u64, usize), BTreeSet<(u64, usize)>
         return sources;
     }
     for &v in into.keys() {
-        // Back along the links to where the chain starts, each value once.
+        // Back along the links, as far as such links carry a value (`MAX_LINK_PASSES`).
         let (mut from, mut seen) = (BTreeSet::new(), BTreeSet::from([v]));
         let mut frontier = vec![v];
-        loop {
+        for _ in 0..MAX_LINK_PASSES {
             let mut next = Vec::new();
             for w in frontier.iter().filter_map(|w| into.get(w)).flatten() {
                 if !seen.insert(*w) {
@@ -3955,14 +3994,7 @@ fn loop_dof(tree: &Tree, closing: &[u64], asm: &Assembly, vals: &Values, dof: &m
     // motion link carries any of these values into. Built from all groups (including oversized
     // ones) so occurrences in large merged groups still enter the local fallback below.
     let mut relevant: BTreeSet<u64> = all_groups.iter().flat_map(|(_, a, t)| a.iter().copied().chain(t.iter().map(|(j, _)| *j))).collect();
-    // Each round adds a joint, so it ends.
-    loop {
-        let more: Vec<u64> = asm.links.iter().filter(|l| relevant.contains(&l.a) && !relevant.contains(&l.b)).map(|l| l.b).collect();
-        if more.is_empty() {
-            break;
-        }
-        relevant.extend(more);
-    }
+    add_driven_joints(asm, &mut relevant);
     let groups: Vec<Group> = all_groups.iter().filter(|(c, _, _)| c.len() <= MAX_LOOPS).cloned().collect();
     // The occurrences a loop may hold or move: placed by such a joint, or below one that is
     // (worked out down the tree, parents first). The others keep the tree's count.
@@ -7853,6 +7885,43 @@ mod tests {
         assert_eq!((down.len(), down.get(&(4, 0)), down.get(&(7, 0))), (6, Some(&BTreeSet::from([(1, 0)])), Some(&BTreeSet::new())));
         let long = link_sources(&chain(10_000, 0.0));
         assert!(long.len() == 9_999 && long.values().all(|from| *from == BTreeSet::from([(1, 0)])));
+    }
+
+    /// Solving a loop whose joints follow a chain of 10,000 linked joints finds the one value that moves
+    /// them, and counting its free values finds every joint the chain turns, each following a link once.
+    #[test]
+    fn a_long_chain_onto_a_loop_is_followed_once() {
+        const N: u64 = 10_000;
+        let followed = || LINKS_FOLLOWED.with(|n| n.replace(0));
+        let (spatial, _, _) = spatial_loop([JointKind::Revolute; 6]);
+        let mut asm = chain(N, 0.0);
+        asm.joints.splice(..6, spatial.joints);
+        // Each joint follows the next, so those of the loop (2, 3, 4 and 6) follow joint N.
+        for l in &mut asm.links {
+            (l.a, l.b) = (l.b, l.a);
+        }
+        let tree = placement_tree(&asm);
+        let (linked, held) = (set_values(&asm), Held::new());
+        let (around, touches) = one_loop(&tree, 6, &asm, &linked).expect("joint 6 closes a loop");
+        assert!(around.len() > 2 && around.iter().all(|id| *id <= 6), "{around:?}");
+        let first = *around.first().expect("the loop has joints");
+        let links = (N - first) as usize;
+        assert_eq!((touches.len(), followed()), (links + 1, links), "the values the loop depends on");
+        assert_eq!(unknowns(&tree, &around, &asm, &linked, &held), [(N, 0)]);
+        assert_eq!(followed(), links, "the values that move the loop");
+
+        let mut driven = BTreeSet::from([N]);
+        add_driven_joints(&asm, &mut driven);
+        assert_eq!((driven.len(), followed()), (N as usize, N as usize - 1), "the joints the chain turns");
+
+        // A chain that comes back round on itself ends, and a loop no link sets a value of reads none.
+        let mut round = asm.clone();
+        round.links.push(MotionLink { a: 1, b: N, ..asm.links[0].clone() });
+        assert!(unknowns(&tree, &around, &round, &set_values(&round), &held).is_empty());
+        assert_eq!(followed(), N as usize);
+        let free = Assembly { links: Vec::new(), ..asm.clone() };
+        assert_eq!(unknowns(&tree, &around, &free, &set_values(&free), &held).len(), around.len());
+        assert_eq!(followed(), 0);
     }
 
     /// Links are taken each after the one it follows; those of a hand-edited design with a cycle, or with
