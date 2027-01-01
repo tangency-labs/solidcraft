@@ -1704,8 +1704,8 @@ mod tests {
     }
 
     /// The top and bottom of a 100 x 60 x 20 block moved apart onto the plane half way between them:
-    /// solidcore puts them side by side (#34218). A kernel may refuse that instead; its refusal
-    /// stands in work on it, and solidcore's answer doesn't take its place.
+    /// solidcore puts them side by side (#34218). A kernel may refuse that instead; in work on it
+    /// its error stands in its own words, and solidcore's answer doesn't take its place.
     #[test]
     fn faces_moved_apart_onto_each_other_are_left_so_or_refused() {
         let v = solidcraft_kernel_api::record::Vec3::new;
@@ -1721,7 +1721,7 @@ mod tests {
             use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, hold};
             let held = hold(block.clone());
             let refused = crate::held_kernel::WorkKernel::only(std::sync::Arc::new(LoopbackKernel)).run(|| offset(&held));
-            assert!(matches!(refused, Err(crate::KernelError::Refused { .. })), "{refused:?}");
+            assert!(matches!(refused, Err(crate::KernelError::Failed(_))), "{refused:?}");
         }
     }
 
