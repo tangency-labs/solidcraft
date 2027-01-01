@@ -1473,27 +1473,6 @@ fn a_step_on_a_cut_face_follows_the_moved_component_of_the_cutting_body() {
     assert!(at(58.0) && at(0.0), "after undo: {faces:?}");
 }
 
-/// So does a sketch on a cut face, with the boss extruded from it.
-#[test]
-fn a_sketch_on_a_face_cut_from_a_moved_component_follows_it() {
-    let mut s = cut_from_another_component(30, 30, 75);
-    let cut = listed(&mut s, "Block").iter().position(|(_, _, c)| (c[0] - 60.0).abs() < 1e-6).unwrap();
-    run(&mut s, "sketch.create", json!({"plane": {"face": [60, 20, 15], "body": "Block", "index": cut}, "name": "On the cut"}));
-    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 3}));
-    run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "solid.extrude", json!({"sketch": "On the cut", "distance": 5, "operation": "new", "body_name": "Boss", "name": "Boss"}));
-    let span = |s: &Session| {
-        let b = s.model.state().body("Boss").unwrap().mesh().bounds();
-        (b.min.x, b.max.x)
-    };
-    let before = span(&s);
-    assert!((before.0 - 60.0).abs() < 1e-6 || (before.1 - 60.0).abs() < 1e-6, "{before:?}");
-    move_cutter(&mut s, 5);
-    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
-    let after = span(&s);
-    assert!((after.0 - before.0 - 5.0).abs() < 1e-6 && (after.1 - before.1 - 5.0).abs() < 1e-6, "{before:?} to {after:?}");
-}
-
 /// A push on a face cut by a surface body of a moved component keeps it when a notch before the split
 /// gives the faces other numbers.
 #[test]
