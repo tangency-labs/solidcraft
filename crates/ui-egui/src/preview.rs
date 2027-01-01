@@ -248,6 +248,8 @@ pub struct Built {
     pub plugin_view: Option<Value>,
     /// An Align's move of its bodies in the world: the preview eases them there (#21331).
     pub align_motion: Option<solidcraft_engine::doc::Mat>,
+    /// Each body an Align moves, with its move in the world (`dialogs_align::shown_moves`).
+    pub align_moves: Vec<(String, solidcraft_engine::doc::Mat)>,
     /// The box of each body the ground shadow lies under in place of the `replaced` ones
     /// (#40987): the bodies the preview draws, not its ghosts. `None`: the preview doesn't say
     /// (a tool shown alone), and the design's bodies keep their shadows.
@@ -404,6 +406,8 @@ struct AlignEase {
     start: f64,
     from: solidcraft_engine::doc::Mat,
     to: solidcraft_engine::doc::Mat,
+    /// The Match frames picks `built` was computed for: the shown ones from its first step on.
+    picks: Option<Box<crate::dialogs_align::frames::Picks>>,
     built: Built,
 }
 
@@ -418,6 +422,8 @@ pub struct PreviewState {
     ease_placement: bool,
     align_ease: Option<AlignEase>,
     align_pose: Option<solidcraft_engine::doc::Mat>,
+    /// The move of each body the shown Align moves, for one that is not eased.
+    align_moves: Vec<(String, solidcraft_engine::doc::Mat)>,
     pub interaction: Option<JointInteraction>,
     retain_joint_pose: bool,
     frame_picks: Option<Box<crate::dialogs_align::frames::Picks>>,
@@ -780,6 +786,7 @@ impl PreviewState {
         self.browser_gear.clear();
         self.align_ease = None;
         self.align_pose = None;
+        self.align_moves.clear();
         self.retain_joint_pose = false;
         self.frame_picks = None;
         self.shown_frame_picks = None;
@@ -888,7 +895,28 @@ impl PreviewState {
         Some(JointPose { source, generation: self.generation, joints })
     }
 
+    /// The move in the world the preview draws an Align's `body` at now, part of the way while it
+    /// eases. `None` while no preview shows, or where the move is not known.
+    pub(crate) fn align_body_at(&self, body: &str) -> Option<solidcraft_engine::doc::Mat> {
+        let known = || self.align_moves.iter().find(|(name, _)| name == body).map(|(_, m)| *m);
+        self.align_pose.or_else(known).filter(|_| self.active && !self.rolled_back)
+    }
+
+    /// [`PreviewState::align_body_at`] of all the bodies an Align moves, when they move as one.
+    pub(crate) fn align_all_at(&self) -> Option<solidcraft_engine::doc::Mat> {
+        let mut at = self.effective_replaced().iter().map(|body| self.align_body_at(body));
+        let first = at.next()??;
+        at.all(|m| m.is_some_and(|m| crate::dialogs_align::near_pose(&m, &first))).then_some(first)
+    }
+
+    /// The Match frames picks the shown Align was computed for.
+    pub(crate) fn shown_align_picks(&self) -> Option<&crate::dialogs_align::frames::Picks> {
+        self.shown_frame_picks.as_deref()
+    }
+
     fn apply(&mut self, key: u64, job: Job) {
+        // The picks of the result on screen.
+        let before = self.shown_frame_picks.clone();
         self.note_fit(self.stream_now, &job);
         // An Align result is accepted only for its own command key. Its
         // animation can still paint after the user picks a different frame.
@@ -907,12 +935,17 @@ impl PreviewState {
             let same = self.align_ease.as_ref().map_or(&self.replaced, |e| &e.built.replaced) == &built.replaced;
             let from = self.align_pose.filter(|_| same).unwrap_or(solidcraft_engine::doc::IDENTITY);
             self.shown_key = Some(key);
-            self.align_ease = Some(AlignEase { key, start: crate::now_ms(), from, to, built });
+            // This frame still shows the result before it: the new picks go with the ease.
+            let picks = std::mem::replace(&mut self.shown_frame_picks, before);
+            self.align_ease = Some(AlignEase { key, start: crate::now_ms(), from, to, picks, built });
             return;
         }
-        // Anything else ends an eased move, and the part is shown where it stands again.
+        // Anything else ends an eased move, and the part is shown where it stands again, unless
+        // it stays up where it is for a refused change.
         self.align_ease = None;
-        self.align_pose = None;
+        if job.is_ok() || !self.keep_pose() {
+            self.align_pose = None;
+        }
         self.show(key, job);
     }
 
@@ -944,6 +977,7 @@ impl PreviewState {
             Ok(b) => {
                 self.evaluated = b.evaluated;
                 self.interaction = b.interaction;
+                self.align_moves = b.align_moves;
                 self.routes = b.routes;
                 self.sketches = b.sketches;
                 self.replaced = b.replaced;
@@ -1307,6 +1341,15 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
             "solid.sweep" => &["twist", "scale"],
             "solid.rib" | "solid.web" => &["thickness", "depth", "draft"],
             "surface.offset" => &["distance"],
+            // The sheet metal sizes dragged (#37089), a flange's own also for each edge, segment,
+            // further bend and corner ([`FLANGE_LISTS`]). The edges or bend line picked, the choices
+            // (Bend Position, Height From, the relief shapes), the side and the rule are the setup.
+            "sheet.flange" => FLANGE_SIZES,
+            "sheet.hem" => &["length", "gap"],
+            "sheet.jog" => &["offset", "angle", "radius"],
+            "sheet.fold" => &["angle", "radius"],
+            "sheet.path_flange" => &["radius"],
+            "sheet.corner_join" => &["overlap", "gap"],
             // A primitive's sizes dragged (a coil's pitch slider, #34540): each body shows while
             // the next computes. Its placement, axis, section shape, ends and operation are its
             // setup.
@@ -1340,8 +1383,60 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
                 *value = Value::Null;
             }
         }
+        if command == "sheet.flange" {
+            for list in FLANGE_LISTS {
+                if let Some(rows) = params.get_mut(list) {
+                    blank_sizes(rows, fields);
+                }
+            }
+        }
     }
     Some(job_key(&setup, revision, colors))
+}
+
+/// The sizes of a flange that stream ([`stream_key`]), under the names they have on the flange
+/// itself and in the rows of its [`FLANGE_LISTS`].
+const FLANGE_SIZES: &[&str] = &[
+    "distance",
+    "height",
+    "angle",
+    "radius",
+    "offset",
+    "start_setback",
+    "end_setback",
+    "start_extension",
+    "end_extension",
+    "corner_relief",
+    // A segment's ends along its edge, and its relief's size.
+    "from",
+    "to",
+    "width",
+    "depth",
+    // A corner's.
+    "overlap",
+    "gap",
+];
+
+/// A flange's lists whose rows have sizes of their own: its edges (with their segments), its
+/// further bends and its corners.
+const FLANGE_LISTS: [&str; 3] = ["edges", "then", "corners"];
+
+/// Blanks the values named in `sizes` in `value` and everything it holds. The names stay: a row
+/// that gains or loses a size of its own is another setup.
+fn blank_sizes(value: &mut Value, sizes: &[&str]) {
+    match value {
+        Value::Array(rows) => rows.iter_mut().for_each(|row| blank_sizes(row, sizes)),
+        Value::Object(row) => {
+            for (name, value) in row.iter_mut() {
+                if sizes.contains(&name.as_str()) {
+                    *value = Value::Null;
+                } else {
+                    blank_sizes(value, sizes);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The colours the open dialog's preview is drawn in.
@@ -1630,6 +1725,7 @@ fn step_align(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     let Some(ease) = app.preview.align_ease.take() else { return };
+    app.preview.shown_frame_picks = ease.picks.clone();
     let t = (crate::now_ms() - ease.start) / ALIGN_EASE_MS;
     let bodies = ease.built.replaced.clone();
     let centre = {
@@ -2084,6 +2180,7 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
     b.centrelines = crate::dialogs_frame::centrelines(&p);
     b.placed = combine_freedom(cmds, &p);
     b.align_motion = crate::dialogs_align::world_motion(s, &p, cmds);
+    b.align_moves = crate::dialogs_align::shown_moves(s, &p, cmds, &b.replaced);
     if let Some((command, params)) = cmds.first() {
         let editing = if command == "timeline.redefine" { params.get("feature").and_then(Value::as_u64) } else { None };
         if command == "sheet.flange" || command == "timeline.redefine" && params.get("command").and_then(Value::as_str) == Some("sheet.flange") {
@@ -2424,6 +2521,7 @@ fn preview_scene(sc: GpuScene) -> Built {
         joints: Vec::new(),
         plugin_view: None,
         align_motion: None,
+        align_moves: Vec::new(),
         casts: None,
         centrelines: Vec::new(),
         routes: None,
@@ -3092,6 +3190,7 @@ fn build_scene(
         joints: Vec::new(),
         plugin_view: None,
         align_motion: None,
+        align_moves: Vec::new(),
         casts: Some(casts),
         centrelines: Vec::new(),
         routes: None,
@@ -3727,6 +3826,12 @@ mod tests {
         let mut pv = PreviewState { frame_picks: preview_picks(&h.app), ..Default::default() };
         pv.apply(1, Ok(pose()));
         assert!(pv.keep_pose());
+        // A refused change leaves the part up where it is shown, and what is lit on it there.
+        let shown = solidcraft_engine::doc::rigid(cad_values::Vec3::X, cad_values::Vec3::ZERO, cad_values::Vec3::Z, 0.0);
+        pv.align_pose = Some(shown);
+        pv.apply(1, Err("invalid alignment".into()));
+        assert!(pv.active && pv.align_body_at("Lid") == Some(shown));
+        pv.error = None;
         h.app.dialog.as_mut().unwrap().inputs[2].items = vec![solidcraft_engine::Sel::JointOrigin { name: "Second".into() }];
         pv.frame_picks = preview_picks(&h.app);
         pv.show(1, Ok(pose()));
@@ -3918,6 +4023,7 @@ mod tests {
             joints: Vec::new(),
             plugin_view: None,
             align_motion: None,
+            align_moves: Vec::new(),
             casts: None,
             centrelines: Vec::new(),
             routes: None,

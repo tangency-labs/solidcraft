@@ -3813,6 +3813,13 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             .unwrap_or_else(|| super::features::cross_component_profile_frame_for(s, nf.component, &nf.kind, &st));
     }
     super::split_picks::after_edit(s, &f, &mut nf);
+    if matches!(nf.kind, FeatureKind::BoundaryFill { .. }) {
+        s.flush_deferred_edits_checked()?;
+        let kept = solidcraft_doc::fill_cells(&s.placed_document(), &s.model.state_before(id), &nf, Some(&f));
+        if let FeatureKind::BoundaryFill { cell_sides, .. } = &mut nf.kind {
+            *cell_sides = kept;
+        }
+    }
     edit_pattern_names(s, &f, &mut nf, set.get("body_names").is_some());
     if let FeatureKind::Mirror { bodies: old, combine: false, .. } = &f.kind
         && set.get("body_names").is_none()
@@ -4090,10 +4097,11 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(EngineError::Other(e));
     }
     if matches!(f.kind, FeatureKind::Emboss { .. }) {
-        super::features_more::refuse_emboss_apart(s, id, Some(f))?;
+        super::features_more::refuse_emboss_apart(s, id, Some(f.clone()))?;
     }
+    super::features::unbuilt_copies_take_plastic_rules(s, &f);
     if let Some(sources) = copy_sources {
-        let _ = super::features::copy_keeps_appearance_for(s, id, &sources, Some(&previous_copy_sources), cmd);
+        let _ = super::features::copy_keeps_appearance_for(s, id, &sources, Some(&previous_copy_sources), &f.body_names, cmd);
     }
     reply(
         cmd,
@@ -8571,6 +8579,11 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
             slot.touching = new.touching;
         }
     }
+    if matches!(old.kind, FeatureKind::BoundaryFill { .. })
+        && let Some(cells) = super::features_more::picked_fill_cells(s, &trial.doc, &model_before, id, Some(&old))
+    {
+        super::features_more::keep_fill_cells(trial.doc_mut().feature_mut(id), cells);
+    }
     super::piece_names::touching_chosen(trial.doc_mut(), &old);
     if let (FeatureKind::CapturePosition { joints: old_joints, .. }, Some(FeatureKind::CapturePosition { joints: new_joints, .. })) =
         (&old.kind, trial.doc.feature(id).map(|f| &f.kind))
@@ -8740,6 +8753,7 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
         doc.edgeless_bodies = s.doc.edgeless_bodies.clone();
         doc.triangle_edge_bodies = s.doc.triangle_edge_bodies.clone();
         doc.collision_shapes = s.doc.collision_shapes.clone();
+        doc.plastic.assigned = s.doc.plastic.assigned.clone();
         doc.massless_bodies = s.doc.massless_bodies.clone();
         doc.body_masses = s.doc.body_masses.clone();
     } else {
@@ -8800,8 +8814,9 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
     // yet: the reply says so, or the edit would look as if it had silently failed (#8100). Its
     // warning is the one the constructor met building it in the trial, at its place.
     let rolled_back = s.doc.marker.is_some_and(|marker| s.doc.feature_index(id).is_some_and(|index| index >= marker));
+    super::features::unbuilt_copies_take_plastic_rules(s, &old);
     if !rolled_back && let Some(sources) = copy_sources {
-        let _ = super::features::copy_keeps_appearance_for(s, id, &sources, Some(&previous_copy_sources), cmd);
+        let _ = super::features::copy_keeps_appearance_for(s, id, &sources, Some(&previous_copy_sources), &old.body_names, cmd);
     }
     // A legacy Scale keeps its thread records, but the trial built it with the marker off and
     // its warning says they were dropped; the warning comes from a build with the marker back on.
