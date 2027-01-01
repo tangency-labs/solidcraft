@@ -108,7 +108,7 @@ use crate::error::{
     ignore_status, EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER,
 };
 use crate::geom::assert_array::ObjectKey as AssertKey;
-use crate::geom::attribute::{ids, Attribute, Behavior};
+use crate::geom::attribute::{ids, Attribute, AttributeStore, Behavior};
 use crate::geom::context::{Context, MarkType};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
@@ -3399,7 +3399,10 @@ impl OffsetExecutive {
         })?;
         let offset = present(self.offset_brep.take(), NO_OFFSET)?;
         // (not upstream, #42739) tagged just before the merge, so no other path carries the tag
-        tag_revolved_sources(&offset, &revolved, notifications)?;
+        if let Err(e) = tag_revolved_sources(&offset, &revolved, notifications) {
+            clear_revolved_sources(notifications.attributes)?;
+            return Err(e);
+        }
         let (result, offset) = super::merge::merge_offset(
             kernel,
             offset,
@@ -3409,15 +3412,14 @@ impl OffsetExecutive {
             notifications,
         );
         self.offset_brep = offset;
-        // read before any is removed: the offset handed back and the result share the keys
-        // of faces with the same ids ([`OffsetNotifications::result_key_of`])
+        // read before any is removed; then removed from the whole store, whether the merge
+        // succeeded or not: a failed merge leaves the tags it copied on faces of no B-rep
+        // returned, under keys a later merge's faces may have (`result_key_of` keys a face by
+        // its id alone)
         if let Ok(merged) = result.as_ref() {
             self.revolved_of_result = read_revolved_sources(merged, &revolved, notifications);
-            clear_revolved_sources(merged, notifications)?;
         }
-        if let Some(handed_back) = self.offset_brep.as_ref() {
-            clear_revolved_sources(handed_back, notifications)?;
-        }
+        clear_revolved_sources(notifications.attributes)?;
         result
     }
 
@@ -5895,7 +5897,7 @@ pub(super) fn tag_revolved_sources(
     revolved: &[(FaceId, Vec<(FaceId, FaceuseId)>)],
     notifications: &mut OffsetNotifications<'_>,
 ) -> Result<()> {
-    clear_revolved_sources(offset, notifications)?;
+    clear_revolved_sources(notifications.attributes)?;
     let live: BTreeSet<FaceId> = offset.face_list().iter().copied().collect();
     for (index, (f, _)) in revolved.iter().enumerate() {
         let (true, Ok(value)) = (live.contains(f), i64::try_from(index)) else {
@@ -5937,23 +5939,17 @@ pub(super) fn read_revolved_sources(
     found
 }
 
-/// Not upstream (#42739): removes every [`ids::OFFSET_REVOLVED_SOURCE`] tag from the faces of
-/// `brep`.
+/// Not upstream (#42739): removes every [`ids::OFFSET_REVOLVED_SOURCE`] tag in `attributes`,
+/// on whatever object it is: those on faces of the merged result and of the offset handed
+/// back, and those a failed merge left on faces it made and did not return.
 ///
 /// # Errors
 ///
 /// Those of the attribute store.
-pub(super) fn clear_revolved_sources(
-    brep: &Brep,
-    notifications: &mut OffsetNotifications<'_>,
-) -> Result<()> {
-    for &f in brep.face_list() {
-        let key = (notifications.result_key_of)(EntityRef::Face(f)).key;
-        while let Some(h) = notifications
-            .attributes
-            .find_attribute(key, ids::OFFSET_REVOLVED_SOURCE)
-        {
-            notifications.attributes.remove_attribute(key, h, false)?;
+pub(super) fn clear_revolved_sources(attributes: &mut AttributeStore) -> Result<()> {
+    for key in attributes.attributed_objects() {
+        while let Some(h) = attributes.find_attribute(key, ids::OFFSET_REVOLVED_SOURCE) {
+            attributes.remove_attribute(key, h, false)?;
         }
     }
     Ok(())

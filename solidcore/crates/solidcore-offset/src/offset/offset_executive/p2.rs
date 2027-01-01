@@ -11181,7 +11181,7 @@ mod tests {
             read_revolved_sources(&sheet, &revolved, &n),
             vec![(a, vec![source]), (b, vec![source])]
         );
-        clear_revolved_sources(&sheet, &mut n).unwrap();
+        clear_revolved_sources(n.attributes).unwrap();
         assert!(read_revolved_sources(&sheet, &revolved, &n).is_empty());
         for f in [a, b] {
             assert!(n
@@ -11189,6 +11189,53 @@ mod tests {
                 .find_attribute(key(f), ids::OFFSET_REVOLVED_SOURCE)
                 .is_none());
         }
+    }
+
+    /// #42739: a merge that fails after copying the tag onto a face it made, a face of no B-rep
+    /// it returns, leaves no tag for the next merge of the same store: the tag is removed from the
+    /// whole store on every path out of the merge. Else the next merge's face of that id would
+    /// read the stale index against the next merge's sources.
+    #[test]
+    fn issue_42739_a_failed_merge_leaves_no_revolved_source_tag_for_the_next() {
+        use super::super::p1::{
+            clear_revolved_sources, read_revolved_sources, tag_revolved_sources,
+        };
+        use crate::geom::attribute::ids;
+        let mut kernel = Kernel::default();
+        let sheet = two_square_sheet(&mut kernel);
+        let (a, b) = (sheet.face_list()[0], sheet.face_list()[1]);
+        let made = FaceId::from_index(99);
+        assert!(!sheet.face_list().contains(&made));
+        let key = |f: FaceId| result_key(EntityRef::Face(f)).key;
+        let mut fixture = NotificationFixture::new(&sheet);
+        let mut n = fixture.context();
+        // the first merge: a's offset tagged, the tag copied onto a face the merge made, and
+        // the merge fails, handing back no result
+        let first = vec![(a, vec![(a, FaceuseId::from_index(0))])];
+        tag_revolved_sources(&sheet, &first, &mut n).unwrap();
+        let tag = n
+            .attributes
+            .find_attribute(key(a), ids::OFFSET_REVOLVED_SOURCE)
+            .unwrap();
+        n.attributes.copy(tag, key(a), key(made)).unwrap();
+        clear_revolved_sources(n.attributes).unwrap();
+        for k in n.attributes.attributed_objects() {
+            assert!(n
+                .attributes
+                .find_attribute(k, ids::OFFSET_REVOLVED_SOURCE)
+                .is_none());
+        }
+        // the next merge, of an offset without that face: index 0 now names b's source
+        let next = vec![(b, vec![(b, FaceuseId::from_index(1))])];
+        tag_revolved_sources(&sheet, &next, &mut n).unwrap();
+        assert!(n
+            .attributes
+            .find_attribute(key(made), ids::OFFSET_REVOLVED_SOURCE)
+            .is_none());
+        assert_eq!(
+            read_revolved_sources(&sheet, &next, &n),
+            vec![(b, vec![(b, FaceuseId::from_index(1))])]
+        );
     }
 
     /// tangency-labs/solidcore#978: thickening a sheet makes one side wall per lamina
