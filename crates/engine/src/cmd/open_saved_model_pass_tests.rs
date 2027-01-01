@@ -50,6 +50,21 @@ fn rebuilt_beside(s: &Session) -> Session {
     shown
 }
 
+/// Making a rebuild's display ends, and wakes the window, also when it panics (#46111).
+#[test]
+fn the_display_of_a_rebuild_ends_when_making_it_panics() {
+    let (display, woken) = (Arc::new(super::open_saved_model::RebuiltDisplay::default()), Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    let wakes = woken.clone();
+    let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || wakes.store(true, std::sync::atomic::Ordering::Relaxed));
+    let ends = super::open_saved_model::DisplayEnds { display: display.clone(), wake: Arc::new(std::sync::Mutex::new(Some(wake))) };
+    let made = std::thread::spawn(move || {
+        let _ends = ends;
+        panic!("while it is made");
+    });
+    assert!(made.join().is_err());
+    assert!(display.ended() && woken.load(std::sync::atomic::Ordering::Relaxed));
+}
+
 /// Every body's name and volume.
 fn bodies(s: &Session) -> Vec<(String, f64)> {
     s.model.state().bodies.iter().map(|b| (b.name.clone(), solidcraft_kernel::measure(&b.body).unwrap().volume)).collect()

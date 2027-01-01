@@ -13723,7 +13723,8 @@ Shape { geometry Box { size 2 2 2 } }",
                     s.execute("solid.sphere", &json!({"diameter": 1, "center": [600, 0, 0]})).unwrap();
                 }
                 s.adopt_save(&copy);
-                s.take_rebuilds_of(&copy);
+                let said = s.take_rebuilds_of(&copy).join(" ");
+                assert_eq!(said.contains("Block"), !meanwhile, "{edits}: {said}");
                 s
             };
             let taken = saved_beside(false);
@@ -13744,7 +13745,7 @@ Shape { geometry Box { size 2 2 2 } }",
         plain.execute("solid.sphere", &json!({"diameter": 1, "center": [600, 0, 0]})).unwrap();
         plain.adopt_save(&copy);
         let (doc, steps) = (plain.doc.clone(), plain.undo.len());
-        plain.take_rebuilds_of(&copy);
+        assert!(plain.take_rebuilds_of(&copy).is_empty());
         assert!(std::sync::Arc::ptr_eq(&plain.doc, &doc) && plain.undo.len() == steps);
         assert_eq!(plain.doc.features.len(), 2, "the edit is in the design");
         assert!(plain.is_dirty() && !plain.rechecking(), "and not in the file");

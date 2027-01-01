@@ -1417,14 +1417,20 @@ pub(crate) fn tick_open_rebuild(app: &mut SolveApp, ctx: &egui::Context) {
     let wake = ctx.clone();
     app.session.on_recheck_end(std::sync::Arc::new(move || wake.request_repaint()));
     let said = app.session.settle_recheck(false);
-    if !said.is_empty() {
-        app.set_status(said.join(" "), false);
-        app.status_use_rebuilt = rebuilt_to_use(app);
-    }
+    say_rebuilt(app, &said);
     if app.session.recheck_waiting() {
         // A design edited while it rebuilt is rebuilt again from a later idle frame, which nothing
         // else asks for.
         ctx.request_repaint_after(std::time::Duration::from_secs_f32(OPEN_REBUILD_IDLE));
+    }
+}
+
+/// Say on the status line what a rebuild taken came out with, if anything, and offer the rebuilt body
+/// of each one it kept as it was saved.
+pub(crate) fn say_rebuilt(app: &mut SolveApp, said: &[String]) {
+    if !said.is_empty() {
+        app.set_status(said.join(" "), false);
+        app.status_use_rebuilt = rebuilt_to_use(app);
     }
 }
 

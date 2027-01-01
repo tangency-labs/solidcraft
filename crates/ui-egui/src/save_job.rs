@@ -224,6 +224,7 @@ pub fn start(app: &mut SolveApp, command: &'static str, mut params: Value) -> bo
     crate::print_face_ui::sync(&mut app.session, &app.preferences);
     #[cfg(not(target_arch = "wasm32"))]
     if app.saving.is_none() && app.file_picker.is_none() && !app.file_load_holds() {
+        app.session.draw_recheck_at(crate::prefs::drawn_quality(app));
         let mut copy = app.session.scratch();
         // The copy has no file: the command saves to this session's (and names the design after it).
         copy.path.clone_from(&app.session.path);
@@ -239,7 +240,7 @@ pub fn start(app: &mut SolveApp, command: &'static str, mut params: Value) -> bo
         let language = app.preferences.language.clone();
         let job = solidcraft_engine::kernel::kernel_thread("save").spawn(move || {
             let _language = solidcraft_ui_text::scope(&language);
-            let result = solidcraft_engine::doc::progress::watch(watching, || copy.execute(command, &given));
+            let result = solidcraft_engine::doc::progress::watch(watching, || save_and_draw(&mut copy, command, &given));
             let _ = tx.send((copy, result));
         });
         if job.is_ok() {
@@ -322,6 +323,21 @@ pub(crate) fn start_batch_save(
     Ok(())
 }
 
+/// Run a save on `copy`, on the worker: once the file is written, the bodies of a rebuild it waited
+/// for get what the window draws them from ([`take_rebuilds`]).
+fn save_and_draw(copy: &mut Session, command: &str, params: &Value) -> solidcraft_engine::Result<Value> {
+    let saved = copy.execute(command, params)?;
+    copy.wait_for_rebuilt_display();
+    Ok(saved)
+}
+
+/// Have the design on screen, saved on `copy`, take the rebuild that save waited for: the next save
+/// has none to wait for (#45861, #46111). Not under a feature editor, which holds the design.
+/// Returns what the rebuild came out with.
+fn take_rebuilds(app: &mut SolveApp, copy: &Session) -> Vec<String> {
+    if crate::timeline::holds_the_design(app) { Vec::new() } else { app.session.take_rebuilds_of(copy) }
+}
+
 type Written = (Receiver<(Session, solidcraft_engine::Result<Value>)>, std::sync::Arc<solidcraft_engine::doc::progress::Progress>);
 
 /// Start writing an agent's save of the design on screen on the worker: where its outcome comes,
@@ -336,6 +352,7 @@ fn start_worker(app: &mut SolveApp, command: &'static str, params: &Value, check
     crate::workspace::command_receiver(app, command, params).ok()?;
     crate::print_face_ui::sync(&mut app.session, &app.preferences);
     crate::dialogs_library::sync(&mut app.session, &app.preferences);
+    app.session.draw_recheck_at(crate::prefs::drawn_quality(app));
     let mut copy = app.session.scratch();
     // The copy has no file: the command saves to this session's, as the window's Save does.
     copy.path.clone_from(&app.session.path);
@@ -355,7 +372,7 @@ fn start_worker(app: &mut SolveApp, command: &'static str, params: &Value, check
         #[cfg(feature = "usage-stats")]
         let _source = solidcraft_engine::usage::from(solidcraft_engine::usage::Source::Agent);
         let _language = solidcraft_ui_text::scope(language);
-        let result = files.run(|| solidcraft_engine::doc::progress::watch(watching, || copy.execute(command, &run)));
+        let result = files.run(|| solidcraft_engine::doc::progress::watch(watching, || save_and_draw(&mut copy, command, &run)));
         let _ = tx.send((copy, result));
     });
     job.ok().map(|_| (rx, progress))
@@ -415,11 +432,8 @@ fn take_up_control(
             Ok(v) => {
                 let previous = app.session.path.clone();
                 app.session.adopt_save(&copy);
-                // The rebuild the save waited for, as a save run here takes it: the agent's next
-                // save has none to wait for. Not under a feature editor, which holds the design.
-                if !crate::timeline::holds_the_design(app) {
-                    app.session.take_rebuilds_of(&copy);
-                }
+                // As a save run here takes it. What it says, the agent's reply says.
+                take_rebuilds(app, &copy);
                 crate::control::post_design_saved(app, &copy.document_id, previous);
                 // An agent's save follows the preference too, unless the save already wrote them.
                 if !exported_with_save {
@@ -640,12 +654,14 @@ fn take_up_saves(app: &mut SolveApp, wait: bool) {
         SaveFinished::Single(outcome) => {
             let mut active_outcome = true;
             let mut background_saved_path: Option<String> = None;
+            let mut said = Vec::new();
             let (r, cancelled) = match *outcome {
                 Some((copy, Ok(v))) => {
                     active_outcome = app.session.uid == copy.uid && app.session.document_id == copy.document_id;
                     if active_outcome {
                         let previous = app.session.path.clone();
                         app.session.adopt_save(&copy);
+                        said = take_rebuilds(app, &copy);
                         crate::control::post_design_saved(app, &copy.document_id, previous);
                     } else {
                         background_saved_path = adopt_off_screen(app, command, &copy);
@@ -684,6 +700,11 @@ fn take_up_saves(app: &mut SolveApp, wait: bool) {
                 app.set_status(tr!("operations.cancelled", name = &name), false);
             } else if active_outcome {
                 finish_result(app, command, &r, try_folder.as_deref());
+                // The save's first warning, which the line shows, stays unless it is the rebuild's.
+                let links = r.as_ref().ok().and_then(|v| v["link_warning"].as_str());
+                let first = r.as_ref().ok().and_then(|v| warnings(v).find(|w| Some(*w) != links));
+                let other = first.is_some_and(|first| !said.iter().any(|s| s == first));
+                say_rebuilt(app, &said, other);
             } else {
                 report_off_screen(app, command, &r, background_saved_path.as_deref());
             }
@@ -804,7 +825,7 @@ fn report_save_all(
         }
     }
     for (name, reply) in saved {
-        for warning in reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        for warning in warnings(reply) {
             app.set_localized_status(format!("{name}: {}", crate::i18n::tr_diagnostic(warning)), true);
         }
     }
@@ -819,6 +840,7 @@ fn collect_save_all_targets(app: &mut SolveApp) -> (Vec<SaveAllTarget>, Vec<Save
     let pending_paths: Vec<String> =
         app.host_saves.iter().flat_map(|s| [s.copy.path.clone(), s.original_path.clone()].into_iter().flatten()).collect();
     let prefs_keep_print_faces = app.preferences.keep_print_faces;
+    let (shown, drawn) = (app.session.uid, crate::prefs::drawn_quality(app));
     let mut seen_paths = Vec::new();
     let mut targets = Vec::new();
     let mut skipped = Vec::new();
@@ -843,6 +865,9 @@ fn collect_save_all_targets(app: &mut SolveApp) -> (Vec<SaveAllTarget>, Vec<Save
                     seen_paths.push(p);
                 }
                 session.keep_print_faces = prefs_keep_print_faces;
+                if session.uid == shown {
+                    session.draw_recheck_at(drawn);
+                }
                 let mut copy = session.scratch();
                 copy.path.clone_from(&session.path);
                 copy.signing_allowed = true;
@@ -892,6 +917,7 @@ fn finish_save_all(app: &mut SolveApp, outcomes: Vec<SaveAllOutcome>, skipped: V
     let mut replies = Vec::new();
     let mut errors = Vec::new();
     let mut cancelled_count = 0usize;
+    let mut said = Vec::new();
     for item in outcomes {
         match item.result {
             Ok(reply) => {
@@ -899,6 +925,10 @@ fn finish_save_all(app: &mut SolveApp, outcomes: Vec<SaveAllOutcome>, skipped: V
                 replies.push((item.copy.doc.name.clone(), reply));
                 if let Some((_, owner)) = crate::documents::session_by_uid_mut(app, item.uid, &item.document_id) {
                     owner.adopt_save(&item.copy);
+                }
+                // A design behind another tab takes its own once it is shown, as before.
+                if app.session.uid == item.uid && app.session.document_id == item.document_id {
+                    said = take_rebuilds(app, &item.copy);
                 }
                 if let Some(path) = adopt_saved_metadata(app, item.uid, &item.document_id, item.previous_path) {
                     saved_paths.push(path);
@@ -918,6 +948,24 @@ fn finish_save_all(app: &mut SolveApp, outcomes: Vec<SaveAllOutcome>, skipped: V
     };
     crate::operations::ended(app, "save:file.save_all", op_outcome);
     report_save_all(app, &replies, &saved_paths, &skipped, &errors, cancelled_count);
+    let unsaved = !errors.is_empty() || !skipped.is_empty() || cancelled_count > 0;
+    let other = replies.iter().flat_map(|(_, reply)| warnings(reply)).any(|w| !said.iter().any(|s| s == w));
+    say_rebuilt(app, &said, unsaved || other);
+}
+
+/// The warnings of a save's `reply`.
+fn warnings(reply: &Value) -> impl Iterator<Item = &str> {
+    reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str)
+}
+
+/// Say what the rebuild a save waited for came out with, after the save's own message: on the status
+/// line, or with `behind` only in the messages, where the line says something a person must not miss.
+fn say_rebuilt(app: &mut SolveApp, said: &[String], behind: bool) {
+    if !behind {
+        crate::timeline::say_rebuilt(app, said);
+    } else if !said.is_empty() {
+        app.messages.push(&crate::i18n::tr_diagnostic(&said.join(" ")), false, crate::now_ms());
+    }
 }
 
 fn start_all_host(app: &mut SolveApp, targets: Vec<SaveAllTarget>, mut skipped: Vec<SaveAllSkippedEntry>, params: &Value) -> bool {
@@ -1018,6 +1066,7 @@ pub fn start_all(app: &mut SolveApp) -> bool {
         let progress = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
         let watching = progress.clone();
         let given = params.clone();
+        let shown = app.session.uid;
         let job = solidcraft_engine::kernel::kernel_thread("save").spawn(move || {
             let mut outcomes = Vec::with_capacity(targets.len());
             for mut target in targets {
@@ -1047,6 +1096,10 @@ pub fn start_all(app: &mut SolveApp) -> bool {
                     result: r.map_err(|e| e.to_string()),
                     cancelled,
                 });
+            }
+            // Once every file is written: only the design on screen takes its rebuild over.
+            if let Some(shown) = outcomes.iter().find(|o| o.uid == shown && o.result.is_ok()) {
+                solidcraft_engine::doc::progress::watch(watching, || shown.copy.wait_for_rebuilt_display());
             }
             let _ = tx.send(outcomes);
         });
@@ -2658,10 +2711,15 @@ mod tests {
     /// A design another version saved, opened and given one more box (#45861): its rebuild beside
     /// the window has not started, so a save has to wait for it.
     fn still_to_be_rebuilt() -> crate::scenario::Harness {
+        opened_to_be_rebuilt("pattern-splits-two-0.71.0.sc")
+    }
+
+    /// [`still_to_be_rebuilt`], of the saved design `fixture`.
+    fn opened_to_be_rebuilt(fixture: &str) -> crate::scenario::Harness {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
         let old = h.dir.join("Old.sc");
-        std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/../engine/src/tests/fixtures/pattern-splits-two-0.71.0.sc"), &old).unwrap();
+        std::fs::copy(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../engine/src/tests/fixtures").join(fixture), &old).unwrap();
         h.app.open_path_async(&old.to_string_lossy());
         // A moving pointer keeps the window from being idle, so the rebuild does not start.
         let began = std::time::Instant::now();
@@ -2704,6 +2762,66 @@ mod tests {
         let reply = reply.try_recv().unwrap();
         assert!(!h.app.session.rechecking());
         assert!(reply["ok"] == true && path.exists() && !h.app.session.is_dirty(), "{reply}");
+    }
+
+    /// #46111: the person's Save, and Save All, of such a design: the window takes over the rebuild
+    /// the save waited for, its bodies drawn beside the window, so a save after the next change has
+    /// none to wait for, and the design counts as saved.
+    #[test]
+    fn a_design_saved_twice_beside_its_rebuild_is_rebuilt_for_the_first_save_only() {
+        for all in [false, true] {
+            let mut h = still_to_be_rebuilt();
+            let path = h.dir.join("Plate.sc");
+            for n in 0..2 {
+                assert_eq!(h.app.session.rechecking(), n == 0, "all={all} save {n}");
+                let started = if all { super::start_all(&mut h.app) } else { super::start(&mut h.app, "file.save_as", json!({"path": path})) };
+                assert!(started && h.app.saving.is_some(), "all={all} save {n}");
+                super::tick(&mut h.app, true);
+                assert!(!h.app.session.rechecking() && !h.app.session.is_dirty(), "all={all} save {n}: {:?}", h.app.status);
+                let quality = crate::prefs::drawn_quality(&h.app);
+                if n == 0 {
+                    assert!(
+                        h.app.session.model.state().bodies.iter().all(|b| b.plan_mesh_in_place_made(quality)),
+                        "all={all}: drawn beside the window"
+                    );
+                }
+                let written = solidcraft_engine::io::read_design(&std::fs::read(h.app.session.path.clone().unwrap()).unwrap()).unwrap();
+                assert_eq!(written.to_json(), h.app.session.doc.to_json(), "all={all} save {n}");
+                h.app.session.execute("solid.sphere", &json!({"diameter": 1, "center": [600 + 10 * n, 0, 0]})).unwrap();
+            }
+        }
+    }
+
+    /// #46111: a plate whose chamfered bore comes out differently in this version. Saving it says so
+    /// and offers the rebuilt plate. In a Save All whose other file can't be written, the line says
+    /// that instead, and the messages have the plate's.
+    #[test]
+    fn what_a_rebuild_came_out_with_never_hides_a_failed_save() {
+        for fails in [false, true] {
+            let mut h = opened_to_be_rebuilt("plate-chamfered-bore-0.67.0.sc");
+            let plate = h.app.session.uid;
+            crate::documents::new_tab(&mut h.app);
+            let folder = h.dir.join("other");
+            std::fs::create_dir_all(&folder).unwrap();
+            h.app.run("solid.box", json!({"length": 4, "width": 4, "height": 4})).unwrap();
+            h.app.run("file.save_as", json!({"path": folder.join("Other.sc")})).unwrap();
+            h.app.run("solid.sphere", json!({"diameter": 3})).unwrap();
+            crate::documents::switch(&mut h.app, 0);
+            assert_eq!(h.app.session.uid, plate);
+            assert!(h.app.session.recheck_waiting());
+            if fails {
+                std::fs::remove_dir_all(&folder).unwrap();
+            }
+            h.app.messages.clear();
+            assert!(super::start_all(&mut h.app));
+            super::tick(&mut h.app, true);
+            assert!(!h.app.session.rechecking() && !h.app.session.is_dirty());
+            assert_eq!(h.app.session.kept_as_saved().len(), 1, "the saved plate is kept");
+            let (line, _, error) = h.app.status.clone().unwrap();
+            assert_eq!((error, line.contains("Body1")), (fails, !fails), "fails={fails}: {line}");
+            assert_eq!(h.app.status_use_rebuilt, !fails, "{line}");
+            assert!(h.app.messages.iter().any(|m| m.text.contains("Body1") && !m.error), "fails={fails}");
+        }
     }
 
     /// #45861: such a save is answered only once it has ended. One that fails or is cancelled says

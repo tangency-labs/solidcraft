@@ -3266,7 +3266,7 @@ pub struct Recheck {
 /// The display meshes and plans of a rebuild's bodies. Its bodies are new ones, with none made,
 /// and a window that took them so made every body's on its own thread, in one frame.
 #[derive(Default)]
-struct RebuiltDisplay {
+pub(crate) struct RebuiltDisplay {
     /// The display quality the window draws at; `None` while no window asked, and none is made.
     quality: Mutex<Option<DisplayQuality>>,
     /// They are made, or none will be: the window may take the rebuild.
@@ -3286,8 +3286,24 @@ impl RebuiltDisplay {
         self.made.store(true, std::sync::atomic::Ordering::Release);
     }
 
-    fn ended(&self) -> bool {
+    pub(crate) fn ended(&self) -> bool {
         self.made.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+/// Ends a rebuild's display and wakes the window, also when making it panicked: a save waits for
+/// that end ([`Session::wait_for_rebuilt_display`]).
+pub(crate) struct DisplayEnds {
+    pub(crate) display: Arc<RebuiltDisplay>,
+    pub(crate) wake: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
+}
+
+impl Drop for DisplayEnds {
+    fn drop(&mut self) {
+        self.display.end();
+        if let Some(wake) = self.wake.lock().ok().and_then(|f| f.clone()) {
+            wake();
+        }
     }
 }
 
@@ -3583,12 +3599,9 @@ impl Recheck {
             }
             slot.1.notify_all();
             // After the rebuild is handed out: a save waiting for it draws nothing.
+            let _ends = DisplayEnds { display: drawn.clone(), wake: ended };
             if let Some(state) = state {
                 drawn.make(&state, || !watched.is_cancelled());
-            }
-            drawn.end();
-            if let Some(wake) = ended.lock().ok().and_then(|f| f.clone()) {
-                wake();
             }
         };
         let failed = (done.clone(), display.clone());
@@ -3889,16 +3902,17 @@ impl Session {
     /// Take the rebuilds `done` took, a copy of this session ([`Session::scratch`]) a save ran on,
     /// so that none of them runs here again and the next save has none to wait for (#45861). Each
     /// is taken as [`Session::settle_recheck`] takes it, and only for the design it is of: one
-    /// edited since is rebuilt as it is now, as always. What they say, the save has said. Nothing
-    /// during a live edit or an open sketch, as there, and nothing where neither had one.
-    pub fn take_rebuilds_of(&mut self, done: &Session) {
+    /// edited since is rebuilt as it is now, as always. Nothing during a live edit or an open
+    /// sketch, as there, and nothing where neither had one. Returns what to say, as
+    /// [`Session::settle_recheck`] does; the save's own reply has said it too.
+    pub fn take_rebuilds_of(&mut self, done: &Session) -> Vec<String> {
         if self.recheck.is_none() || done.rebuilds_taken.is_empty() {
-            return;
+            return Vec::new();
         }
-        let mut took = false;
+        let (mut took, mut said) = (false, Vec::new());
         self.rebuilds_taken.clone_from(&done.rebuilds_taken);
         while let Some(recheck) = self.recheck.clone().filter(|recheck| self.took_in_a_copy(recheck)) {
-            self.settle_recheck(false);
+            said.extend(self.settle_recheck(false));
             if self.recheck.as_ref().is_some_and(|left| Arc::ptr_eq(left, &recheck)) {
                 break;
             }
@@ -3910,6 +3924,17 @@ impl Session {
             self.pin_body_names();
             self.pin_dropped_link_names();
         }
+        said
+    }
+
+    /// Wait until the bodies of the last rebuild this copy took have what a window draws them from,
+    /// where one asked for it ([`Session::draw_recheck_at`]), so that taking them over
+    /// ([`Session::take_rebuilds_of`]) doesn't make it in one frame (#46111). Ends when the watched
+    /// work is cancelled. Never on the window's own thread.
+    pub fn wait_for_rebuilt_display(&self) {
+        while self.rebuilds_taken.last().is_some_and(|taken| !taken.display.ended()) && !solidcraft_doc::progress::cancelled() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     /// Whether a copy of this session took `recheck` ([`Session::take_rebuilds_of`]): it has ended.
@@ -3919,7 +3944,13 @@ impl Session {
 
     /// Have `next`, a rebuild of the design as it is now, which has not started, run beside the
     /// window; or, in its place, the one a copy took of the same design ([`Session::take_rebuilds_of`]).
-    fn rebuild_again(&mut self, next: Option<Arc<Recheck>>) {
+    /// Its bodies are drawn as those of `before`, the one it follows.
+    fn rebuild_again(&mut self, before: &Recheck, next: Option<Arc<Recheck>>) {
+        if let Some(next) = &next
+            && let (Ok(asked), Ok(mut asks)) = (before.display.quality.lock(), next.display.quality.lock())
+        {
+            *asks = *asked;
+        }
         let taken = self.rebuilds_taken.iter().rev().find(|taken| !self.is_copy && !edited(&taken.doc, &self.doc)).cloned();
         self.recheck = taken.or(next);
     }
@@ -3985,7 +4016,7 @@ impl Session {
                 let steps = self.unsettled_steps();
                 let id_floor = self.issued_ids.max(self.doc.next_id);
                 let next = Recheck::start_after(self.doc.clone(), None, None, early, steps, id_floor, self.model.state(), self.validation());
-                self.rebuild_again(next);
+                self.rebuild_again(&recheck, next);
                 let later = if wait { self.settle_recheck(true) } else { Vec::new() };
                 return said_before(to_check, sketches, later);
             }
@@ -3997,7 +4028,7 @@ impl Session {
                 }
             }
             let next = Recheck::start(self.doc.clone(), None, self.model.state(), self.validation()).map(|again| again.telling(told));
-            self.rebuild_again(next);
+            self.rebuild_again(&recheck, next);
             let later = if wait { self.settle_recheck(true) } else { Vec::new() };
             return said_before(to_check, sketches, later);
         }
