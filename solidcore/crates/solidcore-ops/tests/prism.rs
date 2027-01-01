@@ -4340,6 +4340,67 @@ fn a_section_of_a_drilled_block_is_measured_exactly() {
     ));
 }
 
+/// #46173: an 8 mm thick plate with 10 x 10 = 100 round holes of radius 3 mm spaced 10 mm apart
+/// has section area `10000 - 900π`, perimeter `400 + 600π`, 100 holes, and centroid at `(50, 50)`
+/// both halfway through the plate and on its top face.
+#[test]
+fn a_section_of_a_plate_with_100_round_holes_is_measured() {
+    all_fixes();
+    let pitch = 10.0;
+    let radius = 3.0;
+    let cols = 10usize;
+    let rows = 10usize;
+    let w = cols as f64 * pitch;
+    let h = rows as f64 * pitch;
+    let mut holes = Vec::new();
+    for iy in 0..rows {
+        for ix in 0..cols {
+            let center = v((ix as f64 + 0.5) * pitch, (iy as f64 + 0.5) * pitch);
+            holes.push(Loop2 {
+                segs: vec![Seg2::Arc {
+                    center,
+                    radius,
+                    start: 0.0,
+                    sweep: -TAU,
+                }],
+            });
+        }
+    }
+    let profile = Region2 {
+        outer: rectangle(v(0.0, 0.0), v(w, h)).outer,
+        holes,
+    };
+    let plate = extrude_planar_regions(&Plane::XY, &[profile], 0.0, 8.0).unwrap();
+    let area = w * h - (cols * rows) as f64 * PI * radius * radius;
+    let perimeter = 2.0 * (w + h) + (cols * rows) as f64 * TAU * radius;
+    for z in [4.0, 8.0] {
+        let plane = Plane {
+            origin: Vec3::new(0.0, 0.0, z),
+            ..Plane::XY
+        };
+        let cut = section_measure(&plate, &plane, 1e-6).unwrap();
+        assert_eq!((cut.len(), cut[0].holes), (1, 100), "z = {z}");
+        assert!(
+            (cut[0].area - area).abs() <= cut[0].area_bound + 1e-9 && cut[0].area_bound < 1e-6,
+            "z = {z}: {:?}",
+            cut[0]
+        );
+        assert!(
+            (cut[0].perimeter - perimeter).abs() <= cut[0].perimeter_bound + 1e-9
+                && cut[0].perimeter_bound < 1e-6,
+            "z = {z}: {:?}",
+            cut[0]
+        );
+        let c = cut[0].centroid;
+        assert!(cut[0].centroid_bound < 1e-4, "z = {z}: {:?}", cut[0]);
+        assert!(
+            (c.x - 0.5 * w).hypot(c.y - 0.5 * h) <= cut[0].centroid_bound + 1e-9,
+            "z = {z}: {c:?}"
+        );
+        assert!((c.z - z).abs() < 1e-12, "z = {z}: {c:?}");
+    }
+}
+
 /// #6620: the section of a 60 x 40 x 25 block with a radius 8 hole along Z at (30, 20) by y = 20,
 /// through the hole's axis, is two regions of 22 x 25 = 550. Kept to x <= 10 it is one of 10 x 25 =
 /// 250, to z <= 12 as well 10 x 12 = 120; kept to z <= 12 alone two of 22 x 12 = 264. A half-space
