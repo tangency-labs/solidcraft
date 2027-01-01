@@ -126,8 +126,9 @@ fn areas_to_the_outline(
 /// The bodies Extrude `f` leaves out of `st`, the model before it: the [`pieces`] that hold a part
 /// of the face it was made on, in the sketch's plane and inside the face's outline as it was
 /// picked, and that `f` does not work on. A face picked after the split has the outline of its own
-/// piece alone, so the others are not left out. `None` where that can't be told.
-fn left_out<'a>(doc: &Document, vals: &BTreeMap<String, Value>, st: &'a ModelState, f: &Feature) -> Option<Vec<&'a str>> {
+/// piece alone, so the others are not left out. And whether `f` is made from that whole face, not
+/// from what is drawn on it. `None` where that can't be told.
+fn left_out<'a>(doc: &Document, vals: &BTreeMap<String, Value>, st: &'a ModelState, f: &Feature) -> Option<(Vec<&'a str>, bool)> {
     let found = pieces(doc, f, st);
     if found.is_empty() {
         return None;
@@ -182,17 +183,22 @@ fn left_out<'a>(doc: &Document, vals: &BTreeMap<String, Value>, st: &'a ModelSta
         let stands_on = |profile: &Region2| here.iter().any(|part| kernel::regions_overlap(profile, part, tolerance) == Some(true));
         Some(short || named.as_ref().is_some_and(|named| !named.contains(name) && drawn.iter().any(stands_on)))
     };
-    Some(names.into_iter().filter(|name| is_left_out(name) == Some(true)).collect())
+    Some((names.into_iter().filter(|name| is_left_out(name) == Some(true)).collect(), whole))
 }
 
-/// Says which bodies Extrude `f` leaves out of `before`, the model before it ([`left_out`]).
+/// Says which bodies Extrude `f` leaves out of `before`, the model before it ([`left_out`]), and what
+/// ends the warning where that is meant: to pick the whole face again, or to change the sketch, as
+/// picking the face again would take the place of what is drawn on it.
 pub(super) fn note_left_out(doc: &Document, vals: &BTreeMap<String, Value>, before: &ModelState, f: &Feature, warning: &mut Option<String>) {
-    let names: Vec<String> = left_out(doc, vals, before, f).unwrap_or_default().into_iter().map(|name| format!("`{name}`")).collect();
+    let Some((names, whole)) = left_out(doc, vals, before, f) else { return };
+    let names: Vec<String> = names.into_iter().map(|name| format!("`{name}`")).collect();
     let Some((last, others)) = names.split_last() else { return };
     let note = if others.is_empty() {
         format!("{last} is left out: the face this was made on has been split, and part of it is on that body")
     } else {
         format!("{} and {last} are left out: the face this was made on has been split, and parts of it are on those bodies", others.join(", "))
     };
-    append_warning(warning, note);
+    let meant =
+        if whole { "edit this step and pick the face again" } else { "change something in its sketch, which then takes the face as it is now" };
+    append_warning(warning, format!("{note} (if that is meant, {meant})"));
 }

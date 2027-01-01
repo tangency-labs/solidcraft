@@ -3043,7 +3043,11 @@ fn assert_volumes(s: &Session, want: &[(&str, f64)]) {
     assert!(same, "{got:?} vs {want:?}");
 }
 
-const ONE_LEFT_OUT: &str = "`Plate (1)` is left out: the face this was made on has been split, and part of it is on that body";
+const ONE_LEFT_OUT: &str = "`Plate (1)` is left out: the face this was made on has been split, and part of it is on that body \
+     (if that is meant, edit this step and pick the face again)";
+/// The same for what is drawn on the face.
+const ONE_LEFT_OUT_OF_A_SKETCH: &str = "`Plate (1)` is left out: the face this was made on has been split, and part of it is on that body \
+     (if that is meant, change something in its sketch, which then takes the face as it is now)";
 
 #[test]
 fn a_face_extrude_names_the_bodies_a_cut_put_before_it_leaves_out() {
@@ -3071,7 +3075,11 @@ fn a_face_extrude_names_the_bodies_a_cut_put_before_it_leaves_out() {
     run(&mut s, "solid.box", json!({"length": 4, "width": 60, "height": 30, "corner": [40, -10, -5], "operation": "cut", "name": "Slot 2"}));
     run(&mut s, "timeline.rollback", json!({"position": "end"}));
     let note = note_on_f(&mut s).unwrap();
-    assert_eq!(note, "`Plate (2)` and `Plate (1)` are left out: the face this was made on has been split, and parts of it are on those bodies");
+    assert_eq!(
+        note,
+        "`Plate (2)` and `Plate (1)` are left out: the face this was made on has been split, and parts of it are on those bodies \
+         (if that is meant, edit this step and pick the face again)"
+    );
     let total: f64 = volumes(&s).iter().map(|(_, v)| v).sum();
     assert!((total - (52.0 * 400.0 + 18.0 * 40.0 * 3.0)).abs() < 1e-3, "{total}");
 }
@@ -3100,7 +3108,7 @@ fn what_is_drawn_on_a_face_names_the_split_off_body_it_stands_on() {
     let both = [[8.0, 20.0], [45.0, 20.0]];
     // Joined to the plate: the post on the other piece is a body of its own.
     let mut s = slotted_plate("-5 mm", true, &|s| posts(s, &both, json!({"sketch": "S", "distance": 5, "operation": "join", "name": "F"})));
-    assert_eq!(note_on_f(&mut s).as_deref(), Some(ONE_LEFT_OUT));
+    assert_eq!(note_on_f(&mut s).as_deref(), Some(ONE_LEFT_OUT_OF_A_SKETCH));
     assert_volumes(&s, &[("Plate", 15_200.0 + post), ("Plate (1)", 7_200.0), ("Plate (2)", post)]);
     // A hole through each half, cut from the plate it names: none in the other piece.
     let holes = |targets: Value| {
@@ -3109,7 +3117,7 @@ fn what_is_drawn_on_a_face_names_the_split_off_body_it_stands_on() {
         })
     };
     let mut s = holes(json!(["Plate"]));
-    assert_eq!(note_on_f(&mut s).as_deref(), Some(ONE_LEFT_OUT));
+    assert_eq!(note_on_f(&mut s).as_deref(), Some(ONE_LEFT_OUT_OF_A_SKETCH));
     assert_volumes(&s, &[("Plate", 15_200.0 - 2.0 * post), ("Plate (1)", 7_200.0)]);
     // Naming no body, it cuts both.
     let mut s = holes(json!([]));
@@ -3120,7 +3128,7 @@ fn what_is_drawn_on_a_face_names_the_split_off_body_it_stands_on() {
     assert_eq!(note_on_f(&mut s), None);
     // Over the slot, on both pieces (x 17 to 23): joined to the plate alone.
     let mut s = slotted_plate("-5 mm", true, &|s| posts(s, &[[20.0, 20.0]], json!({"sketch": "S", "distance": 5, "operation": "join", "name": "F"})));
-    assert_eq!(note_on_f(&mut s).as_deref(), Some(ONE_LEFT_OUT));
+    assert_eq!(note_on_f(&mut s).as_deref(), Some(ONE_LEFT_OUT_OF_A_SKETCH));
     // Only up to the other piece's edge (x 18 to 24): it stands on none of it.
     let mut s = slotted_plate("-5 mm", true, &|s| posts(s, &[[21.0, 20.0]], json!({"sketch": "S", "distance": 5, "operation": "join", "name": "F"})));
     assert_eq!(note_on_f(&mut s), None);
@@ -3146,14 +3154,14 @@ fn an_area_up_to_the_faces_own_edges_names_the_split_off_body_it_lay_on() {
         ("new", vec![("Body1", 4_560.0 - post), ("Plate", 15_200.0), ("Plate (1)", 7_200.0)]),
     ] {
         let mut s = area(true, circle(45.0), json!([{"point": [5, 5]}]), operation);
-        assert_eq!(note_on_f(&mut s).as_deref(), Some(ONE_LEFT_OUT), "{operation}");
+        assert_eq!(note_on_f(&mut s).as_deref(), Some(ONE_LEFT_OUT_OF_A_SKETCH), "{operation}");
         assert_volumes(&s, &want);
         let mut reopened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
-        assert_eq!(note_on_f(&mut reopened).as_deref(), Some(ONE_LEFT_OUT), "{operation}");
+        assert_eq!(note_on_f(&mut reopened).as_deref(), Some(ONE_LEFT_OUT_OF_A_SKETCH), "{operation}");
     }
     // One side of a line along the plate: 38 x 25 of it is left.
     let mut s = area(true, line([0.0, 15.0], [60.0, 15.0]), json!([{"point": [50, 30]}]), "join");
-    assert_eq!(note_on_f(&mut s).as_deref(), Some(ONE_LEFT_OUT));
+    assert_eq!(note_on_f(&mut s).as_deref(), Some(ONE_LEFT_OUT_OF_A_SKETCH));
     assert_volumes(&s, &[("Plate", 18_050.0), ("Plate (1)", 7_200.0)]);
     // The side of a line across the plate that never lay on the other piece.
     let mut s = area(true, line([40.0, 0.0], [40.0, 40.0]), json!([{"point": [50, 30]}]), "join");
@@ -3173,7 +3181,7 @@ fn an_area_up_to_the_faces_own_edges_names_the_split_off_body_it_lay_on() {
     });
     // The line is off the half that is left, which the step says first.
     let note = note_on_f(&mut s).unwrap();
-    assert!(note.ends_with(&format!("; {ONE_LEFT_OUT}")), "{note}");
+    assert!(note.ends_with(&format!("; {ONE_LEFT_OUT_OF_A_SKETCH}")), "{note}");
     run(&mut s, "parameters.change", json!({"name": "side", "expression": "40 mm"}));
     assert_eq!(note_on_f(&mut s), None);
     assert_volumes(&s, &[("Plate", 17_600.0), ("Plate (1)", 7_200.0)]);
@@ -3183,6 +3191,73 @@ fn an_area_up_to_the_faces_own_edges_names_the_split_off_body_it_lay_on() {
     let mut s = area(false, circle(45.0), json!([{"point": [25, 5]}]), "join");
     assert_eq!(note_on_f(&mut s), None);
     assert_volumes(&s, &[("Plate", 19_760.0 - post), ("Plate (1)", 7_200.0)]);
+}
+
+/// What the warning says to do where the body is left out on purpose ends it, and builds the same.
+#[test]
+fn the_warning_of_a_body_left_out_ends_as_it_says() {
+    let mut s = slotted_plate("-5 mm", true, &|s| raise_top(s, "join"));
+    assert_eq!(note_on_f(&mut s).as_deref(), Some(ONE_LEFT_OUT));
+    let again = json!({"face": [40, 20, 10], "distance": 3, "operation": "join"});
+    run(&mut s, "timeline.redefine", json!({"feature": "F", "command": "solid.extrude", "params": again}));
+    assert_eq!(note_on_f(&mut s), None);
+    assert_volumes(&s, &[("Plate", 19_760.0), ("Plate (1)", 7_200.0)]);
+    // The face round a circle, its sketch given one point more.
+    let mut s = slotted_plate("-5 mm", true, &|s| {
+        run(s, "sketch.create", json!({"plane": {"face": [30, 20, 10]}, "name": "S"}));
+        run(s, "sketch.circle.center", json!({"center": [45, 20], "radius": 3}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"sketch": "S", "profiles": [{"point": [5, 5]}], "distance": 3, "operation": "join", "name": "F"}));
+    });
+    assert_eq!(note_on_f(&mut s).as_deref(), Some(ONE_LEFT_OUT_OF_A_SKETCH));
+    run(&mut s, "sketch.edit", json!({"sketch": "S"}));
+    run(&mut s, "sketch.point", json!({"point": [50, 35]}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(note_on_f(&mut s), None);
+    assert_volumes(&s, &[("Plate", 19_760.0 - 27.0 * PI), ("Plate (1)", 7_200.0)]);
+}
+
+/// The plate in a component turned a quarter and moved, x 60 to 100 and y 20 to 80 there, and the slot
+/// over y 38 to 42: what the design itself makes on its top leaves the same piece out, also once the
+/// component has moved on.
+#[test]
+fn a_body_left_out_of_a_placed_component_is_found_where_the_component_is() {
+    let post = 45.0 * PI;
+    let whole: &dyn Fn(&mut Session) = &|s| {
+        run(s, "solid.extrude", json!({"face": [80, 50, 10], "distance": 3, "operation": "new", "name": "F"}));
+    };
+    let drawn: &dyn Fn(&mut Session) = &|s| {
+        run(s, "sketch.create", json!({"plane": {"face": [80, 50, 10]}, "name": "S"}));
+        for center in [[80, 28], [80, 65]] {
+            run(s, "sketch.circle.center", json!({"center": center, "radius": 3}));
+        }
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"sketch": "S", "distance": 5, "operation": "join", "targets": ["Plate"], "name": "F"}));
+    };
+    for (on_face, note, want) in [
+        (whole, ONE_LEFT_OUT, [("Body1", 4_560.0), ("Plate", 15_200.0), ("Plate (1)", 7_200.0)]),
+        (drawn, ONE_LEFT_OUT_OF_A_SKETCH, [("Plate", 15_200.0 + post), ("Plate (1)", 7_200.0), ("Plate (2)", post)]),
+    ] {
+        let mut s = Session::default();
+        let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        let (component, placed) = (part["component"].clone(), part["occurrence"].clone());
+        run(&mut s, "component.activate", json!({"component": component}));
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "body_name": "Plate", "name": "Base"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": placed, "translate": [100, 20, 0], "angle": "90 deg", "capture": true}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        on_face(&mut s);
+        assert_eq!(note_on_f(&mut s), None);
+        run(&mut s, "timeline.rollback", json!({"feature": "Base"}));
+        run(&mut s, "component.activate", json!({"component": component}));
+        run(&mut s, "solid.box", json!({"length": 60, "width": 4, "height": 30, "corner": [50, 38, -5], "operation": "cut", "name": "Slot"}));
+        run(&mut s, "timeline.rollback", json!({"position": "end"}));
+        assert_eq!(note_on_f(&mut s).as_deref(), Some(note));
+        assert_volumes(&s, &want);
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "occurrence.move", json!({"occurrence": placed, "translate": [0, 50, 7], "capture": true}));
+        assert_eq!(note_on_f(&mut s).as_deref(), Some(note), "moved on");
+        assert_volumes(&s, &want);
+    }
 }
 
 #[test]
