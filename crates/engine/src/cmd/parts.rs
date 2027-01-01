@@ -206,7 +206,7 @@ const SAME_AS: &[(&str, &[&str])] = &[
 
 /// `standard` as a call gives it, as the library spells it: one of the family's [`SAME_AS`] numbers,
 /// in any case and spacing. None when left out. These standards have no fine pitch here.
-fn standard_param(p: &Value, cmd: &str, family: &str, size: &str) -> Result<Option<&'static str>> {
+fn standard_param(p: &Value, cmd: &str, family: &str, size: &str, sh: &Shape, mode: ThreadMode) -> Result<Option<&'static str>> {
     let asked = match p.get("standard") {
         None | Some(Value::Null) => return Ok(None),
         Some(Value::String(s)) => s,
@@ -217,7 +217,41 @@ fn standard_param(p: &Value, cmd: &str, family: &str, size: &str) -> Result<Opti
     if part_thread(family, size).is_some_and(|t| t.fine) {
         return Err(bad(cmd, "`standard` is for the coarse thread: leave it out with a fine pitch"));
     }
+    if off_standard(family, size) {
+        return Err(bad(cmd, format!("{size} is not a size of this family's standard, so `{found}` does not have it: leave `standard` out")));
+    }
+    if !standard_fits(family, sh, mode, found) {
+        let is = if plain_shank(family, sh, mode) { "part threaded (ISO 4014)" } else { "threaded to the head (ISO 4017)" };
+        return Err(bad(cmd, format!("`{found}` is not this bolt: it is {is}. A modeled thread on a long enough bolt is part threaded")));
+    }
     Ok(Some(found))
+}
+
+/// Whether a modelled thread leaves a plain shank under the head.
+fn plain_shank(family: &str, sh: &Shape, mode: ThreadMode) -> bool {
+    mode == ThreadMode::Modeled && matches!(*sh, Shape::Screw { d, pitch: Some(p), len, .. } if thread_length(family, d, p, len).is_some())
+}
+
+/// Whether `standard`, one of the family's [`SAME_AS`] numbers, is this part: some of a hex bolt's
+/// are only the part threaded bolt, and some only the one threaded to the head.
+fn standard_fits(family: &str, sh: &Shape, mode: ThreadMode, standard: &str) -> bool {
+    match (family, standard) {
+        ("hex_bolt", "GB/T 5782" | "IS 1364-1" | "BS EN ISO 4014") => plain_shank(family, sh, mode),
+        ("hex_bolt", "GB/T 5783" | "BS EN ISO 4017") => !plain_shank(family, sh, mode),
+        _ => true,
+    }
+}
+
+/// The other standards a part can be named by (`standard` of `parts.insert`), for the dialog to
+/// offer: none for a fine pitch or a size its family's standard does not have.
+pub fn part_standards(family: &str, size: &str, length: Option<f64>, modeled: bool) -> Vec<&'static str> {
+    let Some((_, listed)) = SAME_AS.iter().find(|r| r.0 == family) else { return Vec::new() };
+    if off_standard(family, size) || part_thread(family, size).is_some_and(|t| t.fine) {
+        return Vec::new();
+    }
+    let Ok(sh) = shape(family, size, length) else { return Vec::new() };
+    let mode = if modeled { ThreadMode::Modeled } else { ThreadMode::Cosmetic };
+    listed.iter().copied().filter(|s| standard_fits(family, &sh, mode, s)).collect()
 }
 
 /// The family's [`SAME_AS`] number that `asked` spells, ignoring case and spaces.
@@ -291,7 +325,7 @@ const PIN_MATERIALS: &[&str] = &["Steel", "A1", "A4"];
 /// have none either: [`MATERIALS`] names metric property classes, which are not theirs (#10316).
 fn materials(family: &str) -> &'static [&'static str] {
     match family {
-        "dowel_pin" | "dowel_pin_gost" | "parallel_pin_unhardened" => PIN_MATERIALS,
+        "dowel_pin" | "dowel_pin_gost" | "parallel_pin_unhardened" | "spring_pin" | "clevis_pin" => PIN_MATERIALS,
         "bearing"
         | "socket_head_cap_screw_inch"
         | "button_head_cap_screw_inch"
@@ -1769,6 +1803,7 @@ fn canonical_size(family: &str, size: &str) -> String {
         "parallel_pin_unhardened" => part_diameter_mm(size).and_then(|d| ISO_PIN.iter().find(|r| r.0 == d).map(|r| format!("{}", r.0))),
         // Save a copied ⌀6 as the catalogue's 6 so earlier versions can edit it.
         _ if keeps_diameter_spelling(family) && size.contains('⌀') => part_diameter_mm(size).map(|d| d.to_string()),
+        "angular_contact_bearing" | "cylindrical_roller_bearing" | "tapered_roller_bearing" | "parallel_key" => extra::listed(family, size),
         "bearing" => BEARINGS.iter().find(|r| r.0.eq_ignore_ascii_case(size.trim())).map(|r| r.0.to_string()),
         _ => part_thread(family, size).map(|t| t.size),
     };
@@ -1953,39 +1988,24 @@ enum Foot {
 enum Head {
     /// A headed screw's round head, its cylindrical wall and flat top. The top edge is rounded by
     /// `chamfer`, sharp when that is 0.
-    Round {
-        dk: f64,
-        k: f64,
-        chamfer: f64,
-    },
+    Round { dk: f64, k: f64, chamfer: f64 },
     /// A button head: a short cylindrical flank, a crown domed over it, and a flat top of
     /// radius `flat` around the socket, at z = k.
-    Dome {
-        dk: f64,
-        k: f64,
-        flat: f64,
-    },
+    Dome { dk: f64, k: f64, flat: f64 },
     /// A pan head: a cylindrical flank up to where a crown of radius `rf`, centred on the axis,
     /// meets it, and that crown up to z = k on the axis, with a cross recess `cross` (across,
     /// depth) in its top.
-    Pan {
-        dk: f64,
-        k: f64,
-        rf: f64,
-        cross: (f64, f64),
-    },
+    Pan { dk: f64, k: f64, rf: f64, cross: (f64, f64) },
     /// A countersunk head: a cone from the shank, k deep, opening to dk at the top plane z = 0: 90°,
     /// or 82° for ASME B18.3. The screw's length is measured from that plane, head included. A wood screw's
     /// (DIN 7997) cone stops `rim` below the top plane, and a cylinder of dk rises from there to it;
     /// `rim` is 0 for ISO 10642.
-    Countersunk {
-        dk: f64,
-        k: f64,
-        rim: f64,
-    },
+    Countersunk { dk: f64, k: f64, rim: f64 },
     Hex {
         s: f64,
         k: f64,
+        /// A flange bolt's round flange under the hexagon, (across, thickness).
+        flange: Option<(f64, f64)>,
     },
 }
 
@@ -2068,7 +2088,7 @@ fn shape(family: &str, size: &str, length: Option<f64>) -> std::result::Result<S
                 d,
                 pitch: Some(pitch),
                 len: length.unwrap_or_else(|| default_screw_length(d)),
-                head: Head::Hex { s, k },
+                head: Head::Hex { s, k, flange: None },
                 socket: None,
                 tip: thread_chamfer(pitch),
             }
@@ -2082,7 +2102,7 @@ fn shape(family: &str, size: &str, length: Option<f64>) -> std::result::Result<S
             let (d, pitch) = metric(size).ok_or_else(|| need("metric"))?;
             let &(_, s, k) = DIN_HEX_BOLT.iter().find(|r| r.0.eq_ignore_ascii_case(size.trim())).ok_or_else(|| need("DIN 933"))?;
             let len = length.unwrap_or_else(|| default_screw_length(d));
-            Shape::Screw { d, pitch: Some(pitch), len, head: Head::Hex { s, k }, socket: None, tip: thread_chamfer(pitch) }
+            Shape::Screw { d, pitch: Some(pitch), len, head: Head::Hex { s, k, flange: None }, socket: None, tip: thread_chamfer(pitch) }
         }
         "hex_nut_din" => {
             let (d, pitch) = metric(size).ok_or_else(|| need("metric"))?;
@@ -2109,7 +2129,7 @@ fn shape(family: &str, size: &str, length: Option<f64>) -> std::result::Result<S
             let Some((_, s, Some(k), _)) = row else { return Err(need("GOST 7798-70")) };
             let (d, pitch) = metric(size).ok_or_else(|| need("metric"))?;
             let len = length.unwrap_or_else(|| first_length(&GOST_BOLT_LENGTHS, 2.5 * d));
-            Shape::Screw { d, pitch: Some(pitch), len, head: Head::Hex { s, k }, socket: None, tip: thread_chamfer(pitch) }
+            Shape::Screw { d, pitch: Some(pitch), len, head: Head::Hex { s, k, flange: None }, socket: None, tip: thread_chamfer(pitch) }
         }
         "socket_head_cap_screw_gost" => {
             let (_, dk, k, s, t) = GOST_SHCS.iter().find(|r| r.0.eq_ignore_ascii_case(size)).copied().ok_or_else(|| need("GOST 11738-84"))?;
@@ -2214,7 +2234,7 @@ fn shape(family: &str, size: &str, length: Option<f64>) -> std::result::Result<S
                 d,
                 pitch: None,
                 len: length.unwrap_or_else(|| default_inch_length(family, 2.5 * d)),
-                head: Head::Hex { s: f * INCH, k: h * INCH },
+                head: Head::Hex { s: f * INCH, k: h * INCH, flange: None },
                 socket: None,
                 tip: thread_chamfer(pitch),
             }
@@ -2821,7 +2841,7 @@ fn build_shape(s: &mut Session, family: &str, sh: &Shape, mode: ThreadMode, body
                     0.0
                 }
                 // A hex head joined over a shank that runs up into it.
-                Head::Hex { s: af, k } => {
+                Head::Hex { s: af, k, .. } => {
                     let r = d / 2.0;
                     hex(s, af, 0.0, k, "new", body_name)?;
                     revolve(s, &[(0.0, -len), (r - tip, -len), (r, -len + tip), (r, k / 2.0), (0.0, k / 2.0)], "join", None)?;
@@ -3289,8 +3309,7 @@ fn identity(family: &str, size: &str, sh: &Shape, mode: ThreadMode, asked: Optio
         Shape::Extra(extra::Extra::Key { len, .. } | extra::Extra::Cut { len: Some(len), .. }) => size_with_length(family, size, *len),
         _ => size.to_string(),
     };
-    let plain_shank =
-        mode == ThreadMode::Modeled && matches!(*sh, Shape::Screw { d, pitch: Some(p), len, .. } if thread_length(family, d, p, len).is_some());
+    let plain_shank = plain_shank(family, sh, mode);
     let standard = match family {
         "hex_bolt" if fine && plain_shank => "ISO 8765",
         "hex_bolt" if fine => "ISO 8676",
@@ -3734,7 +3753,6 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
     let hardness = hardness_param(p, cmd, &family)?;
     let property_class = property_class_param(p, cmd, &family, &sh)?;
     let grade = grade_param(p, cmd, &family)?;
-    let standard = standard_param(p, cmd, &family, &size)?;
     let mode = thread_mode(p, cmd, &family, ThreadMode::Cosmetic)?;
     check_turns(&family, &sh, mode).map_err(|e| bad(cmd, e))?;
     let mut auto = stack::Opts::parse(p, cmd)?;
@@ -3836,6 +3854,8 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
+    // After `auto_length`: a bolt's length decides which standards it is.
+    let standard = standard_param(p, cmd, &family, &size, &sh, mode)?;
     // The material is part of what the part is called, so a design's tree says what it is made of.
     let name = str_(p, "name").map(str::to_string).unwrap_or_else(|| match grade {
         Some(grade) => format!("{} {grade}", named_in(&family, &size, &sh, standard)),
@@ -4061,6 +4081,20 @@ fn set_part_properties(
     let mut m = c.metadata.clone();
     if m.set(Owner::Component, PART_PROPERTIES, Value::Object(props)).is_ok()
         && m != c.metadata
+        && let Some(c) = s.doc_mut().components.iter_mut().find(|c| c.id == comp)
+    {
+        c.metadata = m;
+    }
+}
+
+/// Remove one of a standard part's saved part properties, keeping the others.
+fn forget_part_property(s: &mut Session, comp: u64, key: &str) {
+    use solidcraft_doc::metadata::Owner;
+    let Some(c) = s.doc.components.iter().find(|c| c.id == comp) else { return };
+    let mut m = c.metadata.clone();
+    let Some(mut props) = m.get(PART_PROPERTIES).and_then(Value::as_object).cloned() else { return };
+    if props.remove(key).is_some()
+        && m.set(Owner::Component, PART_PROPERTIES, Value::Object(props)).is_ok()
         && let Some(c) = s.doc_mut().components.iter_mut().find(|c| c.id == comp)
     {
         c.metadata = m;
@@ -4297,7 +4331,7 @@ fn flat_reach(sh: &Shape) -> Option<f64> {
     let corner = |across_flats: f64| across_flats / 3.0_f64.sqrt();
     match *sh {
         Shape::Screw { head: Head::Round { dk, .. } | Head::Dome { dk, .. } | Head::Pan { dk, .. }, .. } => Some(dk / 2.0),
-        Shape::Screw { head: Head::Hex { s, .. }, .. } => Some(corner(s)),
+        Shape::Screw { head: Head::Hex { s, flange, .. }, .. } => Some(flange.map_or_else(|| corner(s), |(dc, _)| dc / 2.0)),
         Shape::Nut { s, chamfer, .. } => Some(corner(s) - chamfer),
         Shape::Ring { d_out, .. } => Some(d_out / 2.0),
         Shape::Shoulder { head_diameter, .. } => Some(head_diameter / 2.0),
@@ -5536,10 +5570,12 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
     let length = length_param(p, cmd)?.or(if same_diameter { part.length } else { None });
     // The standard it was inserted under stays with it, but a fine pitch is not in that standard.
     let had = part_property(s, comp, "standard").and_then(|had| listed_standard(&part.family, &had));
-    let standard = had.filter(|_| !part_thread(&part.family, &size).is_some_and(|t| t.fine));
     let sh = shape(&part.family, &size, length).map_err(|e| bad(cmd, e))?;
     let mode = thread_mode(p, cmd, &part.family, ThreadMode::of(&part))?;
     check_turns(&part.family, &sh, mode).map_err(|e| bad(cmd, e))?;
+    let standard = had.filter(|s| {
+        !part_thread(&part.family, &size).is_some_and(|t| t.fine) && !off_standard(&part.family, &size) && standard_fits(&part.family, &sh, mode, s)
+    });
     let old_shape = shape(&part.family, &part.size, part.length).ok();
     let lost = lost_features(s, comp, &part.family, old_shape.as_ref().unwrap_or(&sh), ThreadMode::of(&part))?;
     let quoted = |names: &[String]| names.iter().map(|name| format!("`{name}`")).collect::<Vec<_>>().join(", ");
@@ -5628,6 +5664,9 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
     let default_name = named(&size, &sh, standard);
     let was = shape(&part.family, &part.size, part.length).ok().map(|old| identity(&part.family, &part.size, &old, ThreadMode::of(&part), had));
     set_identity(s, comp, identity(&part.family, &size, &sh, mode, standard), was);
+    if had.is_some() && standard.is_none() {
+        forget_part_property(s, comp, "standard");
+    }
     s.doc_mut()
         .parts
         .insert(comp, solidcraft_doc::StandardPart { family: part.family.clone(), size: size.clone(), length: shape_len(&sh), thread: mode.saved() });
@@ -6278,6 +6317,15 @@ mod tests {
         let face = (0..b.face_count()).find(|&f| solidcraft_kernel::cylinder_between_rims(b, f).is_some()).unwrap();
         let err = s.execute("parts.seats", &json!({"picks":[{"body":"Boss", "type":"face", "index":face, "point":[5.,0.,1.]}]})).unwrap_err();
         assert!(err.to_string().contains("bore wall"), "{err}");
+    }
+
+    /// A flange bolt rests on its flange and a tooth washer on its ring, so both span a chamfer wider
+    /// than a hexagon or a bore.
+    #[test]
+    fn a_flange_and_a_tooth_washer_reach_as_far_as_their_rims() {
+        let reach = |family: &str| super::shape(family, "M6", None).ok().and_then(|sh| super::flat_reach(&sh));
+        assert_eq!(reach("flange_bolt"), Some(7.1));
+        assert_eq!(reach("tooth_lock_washer"), Some(5.5));
     }
 
     #[test]

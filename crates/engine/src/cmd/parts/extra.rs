@@ -354,13 +354,13 @@ const CLEVIS: &[(&str, f64, f64, f64)] = &[
 const ANGULAR: &[(&str, f64, f64, f64)] = &[
     ("7200 BECBP", 10.0, 30.0, 9.0),
     ("7201 BECBP", 12.0, 32.0, 10.0),
-    ("–", 12.0, 37.0, 12.0),
-    ("* 7202 BECBP", 15.0, 35.0, 11.0),
+    ("7301 BECBP", 12.0, 37.0, 12.0),
+    ("7202 BECBP", 15.0, 35.0, 11.0),
     ("7302 BECBP", 15.0, 42.0, 13.0),
-    ("* 7203 BECBM", 17.0, 40.0, 12.0),
+    ("7203 BECBM", 17.0, 40.0, 12.0),
     ("7303 BECBP", 17.0, 47.0, 14.0),
-    ("* 7304 BECBPH", 20.0, 52.0, 15.0),
-    ("* 7305 BECBPH", 25.0, 62.0, 17.0),
+    ("7304 BECBPH", 20.0, 52.0, 15.0),
+    ("7305 BECBPH", 25.0, 62.0, 17.0),
 ];
 
 /// Cylindrical roller bearings, ISO 15 envelope: (designation, bore, outer, width).
@@ -368,12 +368,12 @@ const CYLINDRICAL: &[(&str, f64, f64, f64)] = &[
     ("NJ 202 ECP", 15.0, 35.0, 11.0),
     ("NJ 203 ECP", 17.0, 40.0, 12.0),
     ("NJ 2203 ECP", 17.0, 40.0, 16.0),
-    ("* NJ 303 ECP", 17.0, 47.0, 14.0),
-    ("* NJ 204 ECP", 20.0, 47.0, 14.0),
-    ("* NJ 2204 ECP", 20.0, 47.0, 18.0),
-    ("* NU 304 ECP", 20.0, 52.0, 15.0),
-    ("* NJ 2304 ECP", 20.0, 52.0, 21.0),
-    ("* NU 205 ECP", 25.0, 52.0, 15.0),
+    ("NJ 303 ECP", 17.0, 47.0, 14.0),
+    ("NJ 204 ECP", 20.0, 47.0, 14.0),
+    ("NJ 2204 ECP", 20.0, 47.0, 18.0),
+    ("NU 304 ECP", 20.0, 52.0, 15.0),
+    ("NJ 2304 ECP", 20.0, 52.0, 21.0),
+    ("NU 205 ECP", 25.0, 52.0, 15.0),
 ];
 
 /// Tapered roller bearings, ISO 355 envelope: (designation, bore, outer, total width T).
@@ -496,6 +496,8 @@ impl Extra {
             Extra::SquareNut { s, .. } => Some(s / 2.0),
             Extra::LockNut { s, .. } | Extra::CapNut { s, .. } => Some(s / 2.0),
             Extra::WingNut { hub, .. } => Some(hub / 2.0),
+            // A tooth washer is a whole ring: the only cut shape with several slots.
+            Extra::Cut { d_out, slots, .. } if slots > 1 => Some(d_out / 2.0),
             _ => None,
         }
     }
@@ -540,10 +542,10 @@ pub(super) fn shape(family: &str, size: &str, length: Option<f64>) -> std::resul
             Shape::Extra(Extra::WingNut { d, pitch, hub, e, h, g, m })
         }
         "flange_bolt" => {
-            let (_, s, k, _, _) = row(FLANGE_BOLT, size, |r| r.0).ok_or_else(|| need("DIN 1665"))?;
+            let (_, s, k, dc, c) = row(FLANGE_BOLT, size, |r| r.0).ok_or_else(|| need("DIN 1665"))?;
             let (d, pitch) = thread()?;
             let len = length.unwrap_or_else(|| default(2.5 * d));
-            screw(d, Some(pitch), len, Head::Hex { s, k }, None, super::thread_chamfer(pitch))
+            screw(d, Some(pitch), len, Head::Hex { s, k, flange: Some((dc, c)) }, None, super::thread_chamfer(pitch))
         }
         "slotted_cheese_screw" => {
             let (_, dk, k, _, _) = row(CHEESE, size, |r| r.0).ok_or_else(|| need("ISO 1207"))?;
@@ -559,7 +561,7 @@ pub(super) fn shape(family: &str, size: &str, length: Option<f64>) -> std::resul
             if len <= k + tip {
                 return Err(format!("a {size} countersunk screw's length counts its head, so it must be over {:.2} mm (it is {len} mm)", k + tip));
             }
-            screw(d, Some(pitch), len, Head::Countersunk { dk, k, rim: 0.0 }, None, tip)
+            screw(d, Some(pitch), len, Head::Countersunk { dk, k, rim: (k - (dk - d) / 2.0).max(0.0) }, None, tip)
         }
         "low_head_cap_screw" => {
             let (_, dk, k, s, t) = row(LOW_HEAD, size, |r| r.0).ok_or_else(|| need("DIN 7984"))?;
@@ -637,12 +639,17 @@ fn bearings(family: &str) -> &'static [(&'static str, f64, f64, f64)] {
     }
 }
 
+/// A bearing or key size as its table spells it, whatever case it was asked for in.
+pub(super) fn listed(family: &str, size: &str) -> Option<String> {
+    sizes(family).iter().filter_map(|r| r["size"].as_str()).find(|s| s.eq_ignore_ascii_case(size.trim())).map(str::to_string)
+}
+
 /// The standard lengths of one of these families.
 pub(super) fn lengths(family: &str) -> Option<Vec<f64>> {
     match family {
         "flange_bolt" | "low_head_cap_screw" => Some(super::SCREW_LENGTHS.to_vec()),
         "slotted_cheese_screw" | "slotted_countersunk_screw" | "spring_pin" | "clevis_pin" => Some(super::LENGTHS.to_vec()),
-        "threaded_rod" => Some(vec![1000.0, 2000.0, 3000.0]),
+        "threaded_rod" => Some(vec![1000.0, 2000.0]),
         "parallel_key" => Some(KEY_LENGTHS.to_vec()),
         _ => None,
     }
@@ -659,18 +666,11 @@ pub(super) fn sizes(family: &str) -> Vec<Value> {
     };
     match family {
         "square_nut" => SQUARE_NUT.iter().map(|r| threaded(r.0, json!({"size": r.0, "across_flats": r.1, "height": r.2}))).collect(),
-        "lock_nut" => {
-            LOCK_NUT.iter().map(|r| threaded(r.0, json!({"size": r.0, "across_flats": r.1, "height": r.2}))).collect()
-        }
-        "cap_nut" => CAP_NUT
-            .iter()
-            .map(|r| threaded(r.0, json!({"size": r.0, "across_flats": r.1, "height": r.3, "head_diameter": r.4})))
-            .collect(),
+        "lock_nut" => LOCK_NUT.iter().map(|r| threaded(r.0, json!({"size": r.0, "across_flats": r.1, "height": r.2}))).collect(),
+        "cap_nut" => CAP_NUT.iter().map(|r| threaded(r.0, json!({"size": r.0, "across_flats": r.1, "height": r.3, "head_diameter": r.4}))).collect(),
         "wing_nut" => WING_NUT
             .iter()
-            .map(|r| {
-                threaded(r.0, json!({"size": r.0, "barrel_diameter": r.1, "wing_span": r.2, "height": r.3, "thickness": r.4}))
-            })
+            .map(|r| threaded(r.0, json!({"size": r.0, "barrel_diameter": r.1, "wing_span": r.2, "height": r.3, "thickness": r.4})))
             .collect(),
         "flange_bolt" => FLANGE_BOLT
             .iter()
@@ -690,7 +690,9 @@ pub(super) fn sizes(family: &str) -> Vec<Value> {
             .collect(),
         "threaded_rod" => super::HEX_NUT.iter().map(|r| threaded(r.0, json!({"size": r.0}))).collect(),
         "clevis_pin" => CLEVIS.iter().map(|r| json!({"size": r.0, "d": r.1, "head_diameter": r.2, "head_height": r.3})).collect(),
-        "spring_pin" => SPRING_PIN.iter().map(|r| json!({"size": r.0, "outer": r.1, "thickness": r.2})).collect(),
+        "spring_pin" => {
+            SPRING_PIN.iter().map(|r| json!({"size": r.0, "d": r.0.parse::<f64>().unwrap_or(r.1), "outer": r.1, "thickness": r.2})).collect()
+        }
         "circlip_external" => CIRCLIP_EXT.iter().map(|r| json!({"size": r.0, "thickness": r.1, "inner": r.2, "width": r.3})).collect(),
         "circlip_internal" => CIRCLIP_INT.iter().map(|r| json!({"size": r.0, "thickness": r.1, "outer": r.2, "width": r.3})).collect(),
         "e_clip" => E_CLIP.iter().map(|r| json!({"size": r.0, "thickness": r.1, "opening": r.2, "outer": r.3, "inner": r.4})).collect(),
@@ -744,7 +746,11 @@ pub(super) fn build(s: &mut Session, shape: Extra, body_name: Option<&str>) -> R
             cyl(s, d, 0.0, 0.65 * h, "cut")?;
         }
         Extra::WingNut { d, hub, e, h, g, m, .. } => {
-            cyl(s, hub, 0.0, m, "new")?;
+            run(
+                s,
+                "solid.cylinder",
+                json!({"diameter": format!("{hub} mm"), "height": format!("{m} mm"), "base": [0, 0, 0.0], "axis": [0, 0, 1], "operation": "new", "body_name": body_name}),
+            )?;
             let (a, b) = (0.4 * hub, e / 2.0);
             run(s, "sketch.create", json!({"plane": "XZ"}))?;
             for side in [1.0, -1.0] {
@@ -788,11 +794,7 @@ pub(super) fn finish(s: &mut Session, family: &str, shape: &Shape) -> Result<()>
     let Shape::Screw { d, head, .. } = *shape else { return Ok(()) };
     let size = |d: f64| move |r: &&(&str, f64, f64, f64, f64)| metric(r.0).is_some_and(|m| (m.0 - d).abs() < 1e-9);
     match (family, head) {
-        ("flange_bolt", _) => {
-            if let Some(&(_, _, _, dc, c)) = FLANGE_BOLT.iter().find(size(d)) {
-                cyl(s, dc, 0.0, c, "join")?;
-            }
-        }
+        ("flange_bolt", Head::Hex { flange: Some((dc, c)), .. }) => cyl(s, dc, 0.0, c, "join")?,
         ("slotted_cheese_screw", Head::Round { dk, k, .. }) => {
             if let Some(&(_, _, _, n, t)) = CHEESE.iter().find(size(d)) {
                 slot(s, dk, n, k, t)?;

@@ -205,6 +205,14 @@ fn hole_size(app: &SolveApp, family: &str, sel: &Sel) -> Option<(f64, Option<Str
     Some((diameter, reply.get("size").and_then(Value::as_str).map(str::to_string)))
 }
 
+/// The family's other standards that the size, length and thread chosen are in.
+fn offered_standards<'a>(f: &'a Family, size: usize, length: Option<usize>, typed: &str, modeled: bool, scale: f64) -> Vec<&'a str> {
+    let Some((name, _)) = f.sizes.get(size) else { return Vec::new() };
+    let mm = chosen_length(f, size, length, typed, scale).ok().flatten();
+    let listed = solidcraft_engine::cmd::part_standards(&f.id, name, mm, f.threaded && modeled);
+    f.same_as.iter().map(String::as_str).filter(|s| listed.contains(s)).collect()
+}
+
 /// The insert command's parameters for the hole picks: one part seated in each.
 /// `scale` is the design's length unit per millimetre, for a length typed without a unit.
 pub fn insert_params(lib: &[Family], k: &Pt, holes: &[Sel], scale: f64) -> Result<Value, String> {
@@ -216,9 +224,10 @@ pub fn insert_params(lib: &[Family], k: &Pt, holes: &[Sel], scale: f64) -> Resul
     if f.threaded && k.modeled {
         p["thread"] = json!("modeled");
     }
-    // A fine pitch is only in the family's own standard.
+    // Only a standard this very part is in: none for a fine pitch.
     if k.pitch == 0
         && let Some(standard) = k.standard.checked_sub(1).and_then(|i| f.same_as.get(i))
+        && offered_standards(f, k.size, k.length, &k.typed_length, k.modeled, scale).contains(&standard.as_str())
     {
         p["standard"] = json!(standard);
     }
@@ -511,6 +520,7 @@ pub(crate) fn fields(app: &mut SolveApp, k: &mut Pt, inputs: &[SelInput], host: 
     let typed = current_length_is_typed(f, k.size, k.length);
     let unread = typed && !k.typed_length.trim().is_empty() && typed_length_mm(f, &k.typed_length, scale).is_none();
     let typed_hint = if f.system == "inch" { "10 in" } else { "150 mm" };
+    let offered = offered_standards(f, k.size, k.length, &k.typed_length, k.modeled, scale);
     let current_length = selected_length(f, k.size, k.length);
     let resource = pitched_recipe(f, k.size, k.pitch, current_length, &k.typed_length, scale).as_ref().map(preview_resource).unwrap_or_default();
     let mut length = current_length.unwrap_or(0);
@@ -539,9 +549,12 @@ pub(crate) fn fields(app: &mut SolveApp, k: &mut Pt, inputs: &[SelInput], host: 
         }
     }
     // The same part by another standard's number, which its name and part number then carry.
-    let standards: Vec<&str> = std::iter::once(f.standard.as_str()).chain(f.same_as.iter().map(String::as_str)).collect();
-    let mut standard = k.standard.min(f.same_as.len());
-    if !f.same_as.is_empty() && fine_pitch.is_none() {
+    // `k.standard` counts in the family's whole list; the choice shows the ones this part is in.
+    let standards: Vec<&str> = std::iter::once(f.standard.as_str()).chain(offered.iter().copied()).collect();
+    let chosen = k.standard.checked_sub(1).and_then(|i| f.same_as.get(i));
+    let shown_standard = chosen.and_then(|c| offered.iter().position(|s| s == c)).map_or(0, |i| i + 1);
+    let mut standard = shown_standard;
+    if !offered.is_empty() && fine_pitch.is_none() {
         fields.push(Field::choice("pt_standard", "Standard", &mut standard, &standards));
     }
     // What it is made of, for a family that comes in materials: a bearing is bought as a unit.
@@ -618,8 +631,9 @@ pub(crate) fn fields(app: &mut SolveApp, k: &mut Pt, inputs: &[SelInput], host: 
         k.pitch = pitch;
         k.length = selected_length(f, k.size, Some(length));
     }
-    if next_family.is_none() {
-        k.standard = standard;
+    // Only a pick changes it: a standard hidden for one length is still chosen at another.
+    if next_family.is_none() && standard != shown_standard {
+        k.standard = standard.checked_sub(1).and_then(|i| offered.get(i)).and_then(|s| f.same_as.iter().position(|a| a == s)).map_or(0, |i| i + 1);
     }
     if next_family.is_none() && grade != k.grade.unwrap_or(0) && grade < materials.len() {
         k.grade = Some(grade);

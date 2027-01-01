@@ -903,3 +903,52 @@ fn the_further_fastener_families_are_built_in_every_size() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// A hex bolt threaded to the head is ISO 4017 and a part threaded one ISO 4014: a standard that is
+/// only one of them is refused for the other, and dropped by a resize that turns one into the other.
+#[test]
+fn a_hex_bolt_takes_only_the_standard_of_its_own_thread() {
+    let mut s = crate::session();
+    let bolt = json!({"family": "hex_bolt", "size": "M6", "length": 60, "thread": "modeled"});
+    let mut wrong = bolt.clone();
+    wrong["standard"] = json!("BS EN ISO 4017");
+    assert!(s.execute("parts.insert", &wrong).is_err());
+    let mut right = bolt;
+    right["standard"] = json!("BS EN ISO 4014");
+    let part = run(&mut s, "parts.insert", right);
+    assert_eq!(part_number(&s, &part["component"]).as_deref(), Some("BS EN ISO 4014 M6x60"), "{part}");
+    let short = run(&mut s, "parts.resize", json!({"component": part["component"], "length": 12}));
+    assert_eq!(part_number(&s, &short["component"]).as_deref(), Some("ISO 4017 M6x12"), "{short}");
+}
+
+/// A standard that a fine pitch leaves behind is forgotten, so the part's name and number go on
+/// following later sizes. A size outside the standard takes none.
+#[test]
+fn a_resize_forgets_a_standard_that_stops_applying() {
+    let mut s = crate::session();
+    let part = run(&mut s, "parts.insert", json!({"family": "socket_head_cap_screw", "size": "M10", "length": 30, "standard": "DIN 912"}));
+    run(&mut s, "parts.resize", json!({"component": part["component"], "size": "M10x1"}));
+    let longer = run(&mut s, "parts.resize", json!({"component": part["component"], "length": 40}));
+    assert_eq!(longer["name"], "SHCS M10x1x40", "{longer}");
+    assert_eq!(part_number(&s, &longer["component"]).as_deref(), Some("ISO 12474 M10x1x40"));
+    let off = json!({"family": "button_head_cap_screw", "size": "M2", "standard": "BS EN ISO 7380-1"});
+    assert!(crate::session().execute("parts.insert", &off).is_err());
+    assert!(crate::cmd::part_standards("button_head_cap_screw", "M2", Some(6.0), false).is_empty());
+}
+
+/// A resized wing nut keeps its body's name, and a bearing or key size is saved as its table spells it.
+#[test]
+fn further_fasteners_keep_their_body_name_and_size_spelling() {
+    let mut s = crate::session();
+    let nut = run(&mut s, "parts.insert", json!({"family": "wing_nut", "size": "M6"}));
+    let names = |s: &Session| s.model.state().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
+    let before = names(&s);
+    run(&mut s, "parts.resize", json!({"component": nut["component"], "size": "M8"}));
+    assert_eq!(names(&s), before);
+    let mut s = crate::session();
+    let key = run(&mut s, "parts.insert", json!({"family": "parallel_key", "size": "8X7", "length": 25}));
+    assert_eq!(part_number(&s, &key["component"]).as_deref(), Some("DIN 6885 8x7x25"), "{key}");
+    let pin = run(&mut crate::session(), "parts.library", json!({"family": "spring_pin"}));
+    assert!(pin["sizes"].as_array().is_some_and(|a| a.iter().all(|r| r["d"].is_number())));
+    assert_eq!(pin["materials"], json!(["Steel", "A1", "A4"]));
+}
