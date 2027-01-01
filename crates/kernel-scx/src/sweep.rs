@@ -36,10 +36,9 @@ const WHAT: &str = "sweep";
 /// sine between the path and the direction a profile is kept to: solidcore's.
 const LEAST_CROSSING: f64 = 5.0 * std::f64::consts::PI / 180.0;
 const LEAST_SINE: f64 = 1e-3;
-/// How far apart the directions of two pieces of a path may be where it runs on smoothly, and the centres
-/// (mm) of two arcs of one circle: a path has a corner too rather than none.
+/// How far apart the directions of two pieces of a path may be where it runs on smoothly: a path has a
+/// corner too rather than none.
 const SMOOTH: f64 = 1e-6;
-const SAME_CENTRE: f64 = 1e-6;
 
 /// `region` on `plane` swept along `path` as `options` say.
 ///
@@ -79,21 +78,21 @@ pub(crate) fn along(plane: &Plane, region: &Region2, path: &[PathSpan], options:
     named(made, &profile)
 }
 
-/// Whether `path` has a corner, and arcs about one centre that turn by more than half a circle together,
-/// so that what is swept at the corner can reach back to where the arc began.
+/// Whether `path` has a corner and its arcs, about whatever centres, turn by more than half a circle
+/// together, so that what is swept at the corner can reach back to where the path has been.
 fn long_arc_and_corner(path: &[PathSpan], pieces: &[Piece]) -> bool {
-    let corner = path.windows(2).any(|w| match w {
+    let turned: f64 = pieces
+        .iter()
+        .map(|p| match *p {
+            Piece::Arc { angle, .. } => angle,
+            _ => 0.0,
+        })
+        .sum();
+    let corner = |w: &[PathSpan]| match w {
         [a, b] => matches!((a.tangents(), b.tangents()), (Some((_, out)), Some((into, _))) if out.dist(into) > SMOOTH),
         _ => false,
-    });
-    let turned = |about: Point3| -> f64 {
-        let same = |p: &Piece| match *p {
-            Piece::Arc { centre, angle, .. } if (centre - about).length() <= SAME_CENTRE => angle,
-            _ => 0.0,
-        };
-        pieces.iter().map(same).sum()
     };
-    corner && pieces.iter().any(|p| matches!(*p, Piece::Arc { centre, .. } if turned(centre) > std::f64::consts::PI))
+    turned > std::f64::consts::PI && path.windows(2).any(corner)
 }
 
 /// Whether a straight side of `region` sweeps a flat wall that leans: a profile that only changes size

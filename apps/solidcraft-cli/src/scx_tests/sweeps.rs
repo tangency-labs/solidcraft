@@ -340,7 +340,7 @@ fn both_kernels_loft_the_same_solid_through_very_different_circles() {
 /// What this adapter doesn't ask of scx says so by name, and where solidcore may step in it makes it.
 #[test]
 fn what_is_not_asked_of_scx_says_why_and_solidcore_makes_it() {
-    let cases: [(&str, &str, Build); 9] = [
+    let cases: [(&str, &str, Build); 11] = [
         ("flat walls that lean", "as nets, and not as planes", || {
             sweep_with(&TOP, &full(square(5.0)), &[line(Vec3::ZERO, v(0.0, 0.0, 50.0))], &half())
         }),
@@ -386,12 +386,43 @@ fn what_is_not_asked_of_scx_says_why_and_solidcore_makes_it() {
             let side = Plane { origin: v(30.0, 0.0, 0.0), x: Vec3::Z, y: Vec3::X };
             sweep(&side, &full(polygon(&[(-1.0, -8.0), (1.0, -8.0), (1.0, 0.0), (-1.0, 0.0)])), &path)
         }),
+        ("a corner after turns about two centres", "more than half a circle", || back_again(0.5, 30.0)),
+        ("a corner after turns of two radii", "more than half a circle", || back_again(0.0, 28.0)),
     ];
     for (what, why, build) in cases {
         let refused = by_scx(build).err().unwrap_or_else(|| panic!("{what}: scx made it")).to_string();
         assert!(refused.contains(why) && refused.contains("doesn't do this with scx yet"), "{what}: {refused}");
         let made = asked::with(Arc::new(ScxKernel), build).unwrap_or_else(|e| panic!("{what}: {e}"));
         assert!(made.held_body().is_none(), "{what}");
+    }
+}
+
+/// The same bar along a path that comes back beside its start about two centres: half a circle of radius 30,
+/// `straight` on, 155 degrees of radius `second` and, round a sharp corner, 20 outwards.
+fn back_again(straight: f64, second: f64) -> solidcraft_kernel::Result<Body> {
+    let turn = 155.0_f64.to_radians();
+    let (from, centre) = (v(-30.0, -straight, 0.0), v(second - 30.0, -straight, 0.0));
+    let way = v((PI + turn).cos(), (PI + turn).sin(), 0.0);
+    let mut path = vec![PathSeg::Arc { a: v(30.0, 0.0, 0.0), center: Vec3::ZERO, axis: Vec3::Z, angle: PI }];
+    if straight > 0.0 {
+        path.push(line(v(-30.0, 0.0, 0.0), from));
+    }
+    path.push(PathSeg::Arc { a: from, center: centre, axis: Vec3::Z, angle: turn });
+    path.push(line(centre + way * second, centre + way * (second + 20.0)));
+    let side = Plane { origin: v(30.0, 0.0, 0.0), x: Vec3::Z, y: Vec3::X };
+    sweep(&side, &full(polygon(&[(-1.0, -8.0), (1.0, -8.0), (1.0, 0.0), (-1.0, 0.0)])), &path)
+}
+
+/// solidcore makes both of them right. By hand the section of 16 times its middle's way, 4 inside the path's,
+/// and the corner's square of 8: 16 (26 pi + straight + (second - 4) 155 degrees + 20 + 8). scx 0.10.0 leaves
+/// out 0.16 % and 0.53 %, without a word.
+#[test]
+fn a_path_that_comes_back_about_two_centres_stays_whole() {
+    for (straight, second) in [(0.5, 30.0), (0.0, 28.0)] {
+        let hand = 16.0 * (26.0 * PI + straight + (second - 4.0) * 155.0_f64.to_radians() + 28.0);
+        let made = asked::with(Arc::new(ScxKernel), || back_again(straight, second)).unwrap();
+        let volume = measure_mass(&made).unwrap().volume;
+        assert!((volume - hand).abs() < 1e-6 * hand, "{straight}, {second}: {volume}, by hand {hand}");
     }
 }
 

@@ -57,6 +57,18 @@ fn a_lofts_wall_is_named_by_a_segment_of_every_section() {
     assert_eq!(origins(&*made), want);
 }
 
+/// 100,000 half circles in a row, a corner between any two: the turn of them all is added up once, and not
+/// once for each, which would take 10,000,000,000 steps that no cancel ends.
+#[test]
+fn a_path_of_many_arcs_is_turned_down_at_once() {
+    let arcs: Vec<PathSpan> = (0..100_000)
+        .map(|i| f64::from(i) * 10.0)
+        .map(|x| PathSpan::Arc { a: v(x, 0.0, 0.0), center: v(x + 5.0, 0.0, 0.0), axis: Vec3::Y, angle: std::f64::consts::PI })
+        .collect();
+    let refused = swept(&Region2 { outer: square(1.0), holes: Vec::new() }, &arcs, &SweepOptions::default()).err().expect("turned down");
+    assert!(refused.to_string().contains("more than half a circle"), "{refused}");
+}
+
 /// A rail that stops 5 mm short of a path 100 long says so, and a profile that reaches 4 into a bend of
 /// radius 3 is told the bend's piece as the user counts it.
 #[test]
