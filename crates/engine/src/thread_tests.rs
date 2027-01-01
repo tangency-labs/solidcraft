@@ -7813,50 +7813,55 @@ fn move_face_carries_an_offset_flank_past_a_split_of_the_rim() {
         solidcraft_doc::naming::face_names(nut)[i].clone()
     };
     let picked = flank(&s);
-    run(&mut s, "solid.offset_face", json!({"body": "Nut", "faces": [picked], "distance": 0.0314}));
+    run(&mut s, "solid.offset_face", json!({"body": "Nut", "faces": [&picked], "distance": 0.0314}));
     let got = exact_volume(&s, "Nut");
     assert!((got - 649.810_409).abs() < 1e-7 * got, "offset: {got}");
-    let picked = flank(&s);
     run(&mut s, "solid.transform_face", json!({"body": "Nut", "face": picked, "translate": [0, 0, 0.0416]}));
     let got = exact_volume(&s, "Nut");
-    assert!((got - 647.568_862).abs() < 1e-7 * got, "moved: {got}");
+    assert!((got - 652.051_957).abs() < 1e-7 * got, "moved: {got}");
     assert!(s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", s.model.results);
 }
 
-/// A flank of a rod's thread of few turns, M64x6 and 31.306 long, offset and then carried along the
+/// Each flank of a rod's thread of few turns, M64x6 and 31.306 long, offset and then carried along the
 /// axis twice, there and part of the way back. A flank winds several turns and meets the rod's end on
-/// each; the second move was refused, as the search for its edge there went from one turn to another.
-/// The same on the left-hand thread, which is its mirror image and so has the same volumes.
+/// each; the second move was refused, for the one flank at once and for the other after nine minutes, as the
+/// search for its edge there went from one turn to another. The same on the left-hand thread, which is its
+/// mirror image and so has the same volumes. As the application does, without "Certify geometry".
 ///
 /// By hand, as in [`offset_face_moves_a_threads_flanks_a_second_time`] for one flank and, for the moves,
 /// as in [`move_face_carries_a_flank_that_offset_face_moved`]: 89688.024 563 as made, 267.482 276 less
-/// offset by -0.0716, then `pi (R^2 - R1^2) h / P = 3234.086 085` for each millimetre along the axis.
+/// offset by -0.0716, then `pi (R^2 - R1^2) h / P = 3234.086 085` for each millimetre along the axis, more
+/// where the flank moves out of the ridge and less where it moves into it.
 #[test]
 fn move_face_carries_an_offset_flank_of_a_rod_there_and_back() {
-    for designation in ["M64x6", "M64x6 LH"] {
-        let mut s = Session::default();
-        run(&mut s, "solid.cylinder", json!({"radius": 32, "height": 31.306, "body_name": "Rod"}));
-        run(&mut s, "solid.thread", json!({"face": [32, 0, 15.653], "designation": designation, "modeled": true}));
-        let made = exact_volume(&s, "Rod");
-        assert!((made - 89_688.024_563).abs() < 1e-8 * made, "{designation}: {made}");
-        let flank = |s: &Session| {
-            let state = s.model.state();
-            let rod = state.body("Rod").unwrap();
-            let i = rod.body.record().faces.iter().position(|f| matches!(f.surface, Surface::Sweep { .. })).unwrap();
-            solidcraft_doc::naming::face_names(rod)[i].clone()
-        };
-        let picked = flank(&s);
-        run(&mut s, "solid.offset_face", json!({"body": "Rod", "faces": [picked], "distance": -0.0716}));
-        let got = exact_volume(&s, "Rod");
-        assert!((got - 89_420.542_286).abs() < 1e-8 * got, "{designation}, offset: {got}");
-        for (rise, want) in [(-0.1815, 88_833.555_662), (0.0629, 89_036.979_677)] {
-            let picked = flank(&s);
-            run(&mut s, "solid.transform_face", json!({"body": "Rod", "face": picked, "translate": [0, 0, rise]}));
-            let got = exact_volume(&s, "Rod");
-            assert!((got - want).abs() < 1e-7 * want, "{designation}, moved by {rise}: {got} for {want}");
+    solidcraft_kernel::rigor::following_designs(|| {
+        for (designation, second) in [("M64x6", false), ("M64x6", true), ("M64x6 LH", false)] {
+            let mut s = Session::default();
+            run(&mut s, "solid.cylinder", json!({"radius": 32, "height": 31.306, "body_name": "Rod"}));
+            run(&mut s, "solid.thread", json!({"face": [32, 0, 15.653], "designation": designation, "modeled": true}));
+            let made = exact_volume(&s, "Rod");
+            assert!((made - 89_688.024_563).abs() < 1e-8 * made, "{designation}: {made}");
+            let picked = {
+                let state = s.model.state();
+                let rod = state.body("Rod").unwrap();
+                let mut flanks = rod.body.record().faces.iter().enumerate().filter(|(_, f)| matches!(f.surface, Surface::Sweep { .. }));
+                let (i, _) = flanks.nth(usize::from(second)).unwrap();
+                solidcraft_doc::naming::face_names(rod)[i].clone()
+            };
+            run(&mut s, "solid.offset_face", json!({"body": "Rod", "faces": [&picked], "distance": -0.0716}));
+            let offset = exact_volume(&s, "Rod");
+            assert!((offset - 89_420.542_286).abs() < 1e-8 * offset, "{designation}, offset: {offset}");
+            let out = if second { -3_234.086_085 } else { 3_234.086_085 };
+            let mut carried = 0.0;
+            for rise in [-0.1815, 0.0629] {
+                run(&mut s, "solid.transform_face", json!({"body": "Rod", "face": picked, "translate": [0, 0, rise]}));
+                carried += rise;
+                let (got, want) = (exact_volume(&s, "Rod"), 89_420.542_286 + out * carried);
+                assert!((got - want).abs() < 1e-7 * want, "{designation}, moved by {rise}: {got} for {want}");
+            }
+            assert!(s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{designation}: {:?}", s.model.results);
         }
-        assert!(s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{designation}: {:?}", s.model.results);
-    }
+    });
 }
 
 /// A flank that Offset Face has moved is carried along the axis by more than the flat beside it is wide:
@@ -7879,13 +7884,8 @@ fn move_face_refuses_an_offset_flank_past_the_flat_beside_it() {
         run(&mut s, "solid.offset_face", json!({"body": "Rod", "faces": [&face], "distance": 0.0063}));
         let before = exact_volume(&s, "Rod");
         let error = s.execute("solid.transform_face", &json!({"body": "Rod", "face": face, "translate": [0, 0, rise]})).unwrap_err().to_string();
-        println!("SIDE refused {rise} {error}");
         let told = error.split("below ").nth(1).and_then(|rest| rest.split(' ').next()?.parse::<f64>().ok());
-        let other = 0.374_996 - room;
-        assert!(
-            error.contains("would close a thread land") && told.is_some_and(|t| (t - room).abs().min((t - other).abs()) < 2e-6),
-            "{rise}: {error}"
-        );
+        assert!(error.contains("would close a thread land") && told.is_some_and(|told| (told - room).abs() < 2e-6), "{rise}: {error}");
         assert_eq!(exact_volume(&s, "Rod"), before, "{rise}");
     }
 }
