@@ -1795,6 +1795,13 @@ pub struct RepairReport {
     pub holes: Vec<Hole>,
     /// Loose faces left out of the part when its holes were patched, one for each sheet of them.
     pub loose_faces: Vec<LooseFaces>,
+    /// Closed shells inside the part for which it could not be told whether they are voids, each by
+    /// its faces in the repaired part, ascending. They are solids of their own in it, so its volume
+    /// is too large where one is a void.
+    pub maybe_voids: Vec<Vec<usize>>,
+    /// Closed shells of the part given that faced outward, as a solid's do, and are voids of the
+    /// repaired part, each by its faces in that, ascending.
+    pub solids_made_voids: Vec<Vec<usize>>,
     /// Faces before and after.
     pub faces: [usize; 2],
     /// The largest edge tolerance before and after, mm.

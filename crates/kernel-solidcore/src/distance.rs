@@ -1206,7 +1206,7 @@ pub(crate) fn boxed_in(solid: &Body, void: &Body) -> Result<bool> {
 }
 
 /// Whether `e`, or the watch, says to stop.
-fn stop(e: &KernelError) -> bool {
+pub(crate) fn stop(e: &KernelError) -> bool {
     crate::watch::stopped() || matches!(e, KernelError::Stopped(_))
 }
 

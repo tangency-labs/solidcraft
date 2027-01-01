@@ -70,6 +70,15 @@ fn v3(p: [f64; 3]) -> Vec3 {
 /// applies: SMLib takes it and it has no free edges, or its only free edges bound holes and
 /// `patch_holes` is off (the report's holes are then in the message).
 pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)> {
+    repair_by(body, opts, crate::distance::surrounds)
+}
+
+/// Whether the shell of the second solid, on which the points lie, is in the material of the first
+/// ([`crate::distance::surrounds`]).
+type Surrounds = fn(&Body, &Body, &[Vec3]) -> Result<bool>;
+
+/// [`repair`], asking `surrounds` which shells lie in the material of which.
+fn repair_by(body: &Body, opts: &RepairOptions, surrounds: Surrounds) -> Result<(Body, RepairReport)> {
     let _span = solidcraft_profile::span("kernel", "repair");
     body.require_brep("repair")?;
     if !(opts.gap.is_finite() && opts.gap > 0.0 && opts.gap <= 1.0) {
@@ -315,6 +324,9 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
     let pairs = pair_up(current.record(), &free, opts.gap);
     // Closed shells that may be the part's voids: nested again after sewing.
     let several = !free.is_empty() && current.record().shells.len() > 1;
+    // The part before it is sewn, and for each face of the part as it stands the face of that it is.
+    let unsewn = several.then(|| current.clone());
+    let mut was: Vec<Option<usize>> = (0..current.record().faces.len()).map(Some).collect();
     for p in &pairs {
         report.sewn.push(SewnGap { faces: p.faces, gap: p.gap, at: p.at });
     }
@@ -325,7 +337,8 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
         let tol = (widest * 1.05).max(current.tolerance() * 2.0);
         let (stitched, post_gap, from) = sewn(&current, &[], tol, opts.gap)?;
         current = stitched;
-        source = carried_faces(&source, from);
+        source = carried_faces(&source, from.iter().copied());
+        was = carried_faces(&was, from);
         merge_gap_report(&mut report.gap_repaired, post_gap);
     }
     // Compute holes from the post-stitch free edges: stitch_no_worse can close additional
@@ -336,8 +349,9 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
         report.holes.push(hole(current.record(), l));
     }
     if opts.patch_holes && !report.holes.is_empty() {
-        let (patched, post_gap, loose) = patch_holes(current, &loops, &mut report.holes, opts.gap, &source)?;
+        let (patched, post_gap, loose, from) = patch_holes(current, &loops, &mut report.holes, opts.gap, &source)?;
         current = patched;
+        was = carried_faces(&was, from);
         report.loose_faces = loose;
         merge_gap_report(&mut report.gap_repaired, post_gap);
     }
@@ -382,12 +396,17 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
         }
         return Err(invalid(format!("nothing sewn: the free edges bound holes ({}); patch them to close the part", holes.join("; "))));
     }
-    if several && !enclosed_shells(&current).is_empty() {
-        match shells_nested(&current) {
-            Ok(nested) => current = nested,
-            Err(e @ KernelError::Stopped(_)) => return Err(e),
-            // Where a shell lies can't be told: each stays the solid the stitch made of it.
-            Err(e) => log::warn!(target: "repair", "the part's voids could not be told: {e}"),
+    if let Some(unsewn) = unsewn
+        && enclosed_shells(&current).is_none_or(|e| !e.is_empty())
+    {
+        let nested = shells_nested(&current, surrounds)?;
+        current = nested.body;
+        report.maybe_voids = nested.maybe_voids;
+        for (shell, now) in nested.turned_in {
+            // One that the repair closed faces out because the stitch makes each a solid.
+            if was_solid(&unsewn, &carried_faces(&was, shell.into_iter().map(Some)))? {
+                report.solids_made_voids.push(now);
+            }
         }
     }
     let after = current.record();
@@ -482,40 +501,71 @@ fn lamina_faces(r: &Brep) -> Vec<bool> {
     lamina
 }
 
-/// A closed shell of a body: where it is in the record, the solid it bounds on its own, and whether
-/// the record has it facing inward, as a void's shell does.
-struct ClosedShell {
-    shell: usize,
-    solid: Body,
-    volume: f64,
-    inward: bool,
-}
-
-/// The closed shells of `body`, in the record's order.
-fn closed_shells(body: &Body) -> Result<Vec<ClosedShell>> {
+/// The closed shells of `body`, in the record's order: each where it is in the record, its faces,
+/// and a body of it alone, faced as it is in `body`.
+fn closed_shells(body: &Body) -> Result<Vec<(usize, Vec<usize>, Body)>> {
     let r = body.record();
     let lamina = lamina_faces(r);
     let mut closed = Vec::new();
     for (shell, s) in r.shells.iter().enumerate() {
         let b::Shell::Faces { faces, .. } = s else { continue };
-        if faces.is_empty() || faces.iter().any(|f| lamina.get(f.face as usize).copied().unwrap_or(true)) {
+        let faces: Vec<usize> = faces.iter().map(|f| f.face as usize).collect();
+        if faces.is_empty() || faces.iter().any(|&f| lamina.get(f).copied().unwrap_or(true)) {
             continue;
         }
-        let own: Vec<(usize, bool)> = faces.iter().map(|f| (f.face as usize, false)).collect();
-        let mut solid = crate::surfaces::taken(body, r, &own)?;
-        let volume = crate::distance::signed_volume(&solid)?;
-        let inward = volume < 0.0;
-        if inward {
-            solid = turned_over(&solid)?;
-        }
-        closed.push(ClosedShell { shell, solid, volume: volume.abs(), inward });
+        let own: Vec<(usize, bool)> = faces.iter().map(|&f| (f, false)).collect();
+        let solid = crate::surfaces::taken(body, r, &own)?;
+        closed.push((shell, faces, solid));
     }
     Ok(closed)
 }
 
+/// The solid a closed shell bounds on its own, and whether the shell faced inward, as a void's does.
+struct Shut {
+    solid: Body,
+    volume: f64,
+    inward: bool,
+}
+
+/// The [`Shut`] of `shell`, a closed shell on its own, or `None` where its volume can't be measured.
+/// Errors only on a stop.
+fn shut(shell: &Body) -> Result<Option<Shut>> {
+    let measured = crate::distance::signed_volume(shell).and_then(|volume| {
+        let inward = volume < 0.0;
+        Ok(Shut { solid: if inward { turned_over(shell)? } else { shell.clone() }, volume: volume.abs(), inward })
+    });
+    told(measured, "a closed shell's volume")
+}
+
+/// `answer`, or `None` where there is none, with `what` and why in the log. Errors only on a stop.
+fn told<T>(answer: Result<T>, what: &str) -> Result<Option<T>> {
+    match answer {
+        Ok(answer) => Ok(Some(answer)),
+        Err(e) if crate::distance::stop(&e) => Err(e),
+        Err(e) => {
+            log::warn!(target: "repair", "{what} could not be told: {e}");
+            Ok(None)
+        }
+    }
+}
+
+/// Whether `shell` (faces of `part`; `None` for one it has not) is a whole closed shell of `part`
+/// that faces outward, as a solid's does; `false` where it can't be told. Errors only on a stop.
+fn was_solid(part: &Body, shell: &[Option<usize>]) -> Result<bool> {
+    let Some(mut shell) = shell.iter().copied().collect::<Option<Vec<usize>>>() else { return Ok(false) };
+    shell.sort_unstable();
+    for (_, mut faces, own) in told(closed_shells(part), "the closed shells of the part given")?.unwrap_or_default() {
+        faces.sort_unstable();
+        if faces == shell {
+            return Ok(shut(&own)?.is_some_and(|own| !own.inward));
+        }
+    }
+    Ok(false)
+}
+
 /// `body` with `regions` and the sides of the shells `turn` turned over, its faces and edges as
-/// they were.
-fn with_regions(body: &Body, regions: Vec<b::Region>, turn: &[usize]) -> Result<Body> {
+/// they were, and for each face of it the face of `body` it is.
+fn with_regions(body: &Body, regions: Vec<b::Region>, turn: &[usize]) -> Result<(Body, Vec<u32>)> {
     let mut out = body.record().clone();
     out.regions = regions;
     for &shell in turn {
@@ -529,7 +579,7 @@ fn with_regions(body: &Body, regions: Vec<b::Region>, turn: &[usize]) -> Result<
     let unproved = body.unchecked_faces();
     let unproved = part.faces.iter().enumerate().filter(|(_, was)| unproved.contains(&(**was as usize))).map(|(f, _)| f).collect();
     let nested = Body::from_smlib_record_unchecked(part.brep, unproved)?.with_color(body.color());
-    Ok(nested.inherit_regularization_protection(body).inherit_split_lines(&[body]))
+    Ok((nested.inherit_regularization_protection(body).inherit_split_lines(&[body]), part.faces))
 }
 
 fn shell_index(i: usize) -> Result<u32> {
@@ -543,37 +593,36 @@ fn shell_index(i: usize) -> Result<u32> {
 /// what the part is once it closes. It has nothing to sew, and SMLib's stitch takes no solid in the
 /// material of another: it is set aside, and comes back as it was ([`shells_nested`] places it).
 fn sewn(body: &Body, patches: &[Body], tol: f64, gap: f64) -> Result<(Body, Option<crate::GapRepair>, Vec<Option<usize>>)> {
-    let aside = enclosed_shells(body);
+    let aside = enclosed_shells(body).unwrap_or_default();
     let r = body.record();
     let rest: Vec<usize> = (0..r.faces.len()).filter(|f| !aside.contains(f)).collect();
     if aside.is_empty() || rest.is_empty() {
         let all: Vec<&Body> = std::iter::once(body).chain(patches).collect();
         let (sewn, gap) = crate::surfaces::stitch_no_worse(&all, tol, gap, &TOLERANCE_BOUND_TESTS)?;
-        let from = sewn.history().map_or_else(Vec::new, |h| h.faces.iter().map(sewn_from).collect());
+        let from = faces_from(&sewn);
         return Ok((sewn, gap, from));
     }
     let part = |faces: &[usize]| crate::surfaces::taken(body, r, &faces.iter().map(|f| (*f, false)).collect::<Vec<_>>());
-    let from_body = |b: &Body| b.history().map_or_else(Vec::new, |h| h.faces.iter().map(sewn_from).collect::<Vec<_>>());
     let (open, shut) = (part(&rest)?, part(&aside.into_iter().collect::<Vec<_>>())?);
     let all: Vec<&Body> = std::iter::once(&open).chain(patches).collect();
     let (sewn, gap) = crate::surfaces::stitch_no_worse(&all, tol, gap, &TOLERANCE_BOUND_TESTS)?;
-    let mut from = carried_faces(&from_body(&open), from_body(&sewn));
+    let mut from = carried_faces(&faces_from(&open), faces_from(&sewn));
     from.resize(sewn.face_count(), None);
-    from.extend(from_body(&shut));
+    from.extend(faces_from(&shut));
     let (joined, order) = crate::surfaces::unsewn(&[&sewn, &shut])?;
     let from = order.iter().map(|&f| from.get(f).copied().flatten()).collect();
     Ok((joined.with_color(body.color()), gap, from))
 }
 
-/// The faces of the closed shells of `body` whose box lies in another shell's box, ascending; none
+/// The faces of the closed shells of `body` whose box lies in another shell's box, ascending; `None`
 /// where the kernel cannot box its faces.
-fn enclosed_shells(body: &Body) -> std::collections::BTreeSet<usize> {
+fn enclosed_shells(body: &Body) -> Option<std::collections::BTreeSet<usize>> {
     let r = body.record();
     let mut aside = std::collections::BTreeSet::new();
     if r.shells.len() < 2 {
-        return aside;
+        return Some(aside);
     }
-    let Some(boxes) = body.face_boxes() else { return aside };
+    let boxes = body.face_boxes()?;
     let lamina = lamina_faces(r);
     let shells: Vec<(Vec<usize>, Aabb3)> = r
         .shells
@@ -591,61 +640,130 @@ fn enclosed_shells(body: &Body) -> std::collections::BTreeSet<usize> {
             aside.extend(faces);
         }
     }
-    aside
+    Some(aside)
 }
 
-/// `body` with each closed shell that lies in the material of another a void of that solid, and each
-/// in such a void a solid again; as it is when none lies in another. The open shells stay as they
-/// are.
-fn shells_nested(body: &Body) -> Result<Body> {
-    let mut closed = closed_shells(body)?;
-    // Largest first: a shell's solids around it are before it, the last of them the nearest.
-    closed.sort_by(|a, b| b.volume.total_cmp(&a.volume));
-    let mut around: Vec<Vec<usize>> = Vec::with_capacity(closed.len());
-    for (k, c) in closed.iter().enumerate() {
-        let mut points = None;
-        let mut outer = Vec::new();
-        for (j, o) in closed.iter().enumerate().take(k) {
-            if !crate::distance::boxed_in(&o.solid, &c.solid)? {
-                continue;
-            }
-            let points = match &points {
-                Some(points) => points,
-                None => points.insert(crate::distance::points_on(&c.solid)?),
-            };
-            if crate::distance::surrounds(&o.solid, &c.solid, points)? {
-                outer.push(j);
+/// What [`shells_nested`] makes of a part.
+struct Nested {
+    body: Body,
+    /// The closed shells, by their faces in it, for which it can't be told where they lie, or which
+    /// lie in such a one: each is a solid of its own, as the stitch makes one.
+    maybe_voids: Vec<Vec<usize>>,
+    /// The voids whose shells faced outward: their faces in the part as it was, and in it now.
+    turned_in: Vec<(Vec<usize>, Vec<usize>)>,
+}
+
+/// `body` with each closed shell that lies in the material of another (`surrounds`) a void of that
+/// solid, and each in such a void a solid again; as it is when none lies in another. The open shells
+/// stay as they are. Only a shell in the box of another is asked about, so what can't be measured of
+/// the others doesn't matter.
+fn shells_nested(body: &Body, surrounds: Surrounds) -> Result<Nested> {
+    let closed = closed_shells(body)?;
+    // For each shell those whose box it is in, or may be in.
+    let mut near: Vec<Vec<usize>> = Vec::with_capacity(closed.len());
+    for (k, (_, _, c)) in closed.iter().enumerate() {
+        let mut around = Vec::new();
+        for (j, (_, _, o)) in closed.iter().enumerate() {
+            if j != k && told(crate::distance::boxed_in(o, c), "a closed shell's box")?.unwrap_or(true) {
+                around.push(j);
             }
         }
+        near.push(around);
+    }
+    if near.iter().all(Vec::is_empty) {
+        return Ok(Nested { body: body.clone(), maybe_voids: Vec::new(), turned_in: Vec::new() });
+    }
+    let mut solids = Vec::with_capacity(closed.len());
+    for (k, (_, _, c)) in closed.iter().enumerate() {
+        let asked = !near.get(k).is_none_or(Vec::is_empty) || near.iter().any(|n| n.contains(&k));
+        solids.push(if asked { shut(c)? } else { None });
+    }
+    let solid = |k: usize| solids.get(k).and_then(Option::as_ref);
+    let volume = |k: &usize| solid(*k).map_or(0.0, |s| s.volume);
+    let mut untold = std::collections::BTreeSet::new();
+    // For each shell those around it, the nearest (the smallest) last.
+    let mut around: Vec<Vec<usize>> = Vec::with_capacity(closed.len());
+    for (k, ((_, _, c), near)) in closed.iter().zip(&near).enumerate() {
+        let own = solid(k);
+        let (mut outer, mut sure) = (Vec::new(), true);
+        let mut points: Option<Vec<Vec3>> = None;
+        for &j in near {
+            let Some(o) = solid(j) else {
+                sure = false;
+                continue;
+            };
+            // Of two shells in each other's box only the larger can be around the other.
+            if own.is_some_and(|own| (own.volume, k) > (o.volume, j)) {
+                continue;
+            }
+            let c = own.map_or(c, |own| &own.solid);
+            let inside = match &points {
+                Some(points) => surrounds(&o.solid, c, points),
+                None => crate::distance::points_on(c).and_then(|on| surrounds(&o.solid, c, points.insert(on))),
+            };
+            match told(inside, "whether a closed shell is a void")? {
+                Some(true) => {
+                    outer.push(j);
+                    // Which way it faces is needed to make it a void.
+                    sure &= own.is_some();
+                }
+                Some(false) => {}
+                None => sure = false,
+            }
+        }
+        if !sure {
+            untold.insert(k);
+        }
+        outer.sort_by(|a, b| volume(b).total_cmp(&volume(a)));
         around.push(outer);
     }
-    if around.iter().all(Vec::is_empty) {
-        return Ok(body.clone());
+    while let Some(k) = (0..around.len()).find(|k| !untold.contains(k) && around.get(*k).is_some_and(|o| o.iter().any(|j| untold.contains(j)))) {
+        untold.insert(k);
     }
-    let shut: std::collections::HashSet<usize> = closed.iter().map(|c| c.shell).collect();
-    let mut outside: Vec<usize> = (0..body.record().shells.len()).filter(|s| !shut.contains(s)).collect();
-    let (mut inside, mut turn) = (Vec::with_capacity(closed.len()), Vec::new());
-    for (k, (c, outer)) in closed.iter().zip(&around).enumerate() {
+    for (_, outer) in around.iter_mut().enumerate().filter(|(k, _)| untold.contains(k)) {
+        outer.clear();
+    }
+    if untold.is_empty() && around.iter().all(Vec::is_empty) {
+        return Ok(Nested { body: body.clone(), maybe_voids: Vec::new(), turned_in: Vec::new() });
+    }
+    let shut_in: std::collections::HashSet<usize> = closed.iter().map(|(shell, _, _)| *shell).collect();
+    let mut outside: Vec<usize> = (0..body.record().shells.len()).filter(|s| !shut_in.contains(s)).collect();
+    let (mut inside, mut turn, mut turned_in) = (Vec::with_capacity(closed.len()), Vec::new(), Vec::new());
+    for (k, ((shell, faces, c), outer)) in closed.iter().zip(&around).enumerate() {
         let void = outer.len() % 2 == 1;
         // The space inside the shell: the shell round it, then the nearest ones in it.
-        let mut shells = vec![shell_index(c.shell)?];
-        for (inner, o) in closed.iter().zip(&around) {
+        let mut shells = vec![shell_index(*shell)?];
+        for ((inner, _, _), o) in closed.iter().zip(&around) {
             if o.last() == Some(&k) {
-                shells.push(shell_index(inner.shell)?);
+                shells.push(shell_index(*inner)?);
             }
         }
         inside.push(b::Region { shells, void });
         if outer.is_empty() {
-            outside.push(c.shell);
+            outside.push(*shell);
         }
-        if c.inward != void {
-            turn.push(c.shell);
+        let inward = match solid(k) {
+            Some(own) => own.inward,
+            None => shut(c)?.is_some_and(|own| own.inward),
+        };
+        if inward != void {
+            turn.push(*shell);
+            if void {
+                turned_in.push(faces);
+            }
         }
     }
     outside.sort_unstable();
     let mut regions = vec![b::Region { shells: outside.into_iter().map(shell_index).collect::<Result<_>>()?, void: false }];
     regions.append(&mut inside);
-    with_regions(body, regions, &turn)
+    let (nested, order) = with_regions(body, regions, &turn)?;
+    let now =
+        |faces: &[usize]| (0..order.len()).filter(|&f| order.get(f).is_some_and(|&was| faces.contains(&(was as usize)))).collect::<Vec<usize>>();
+    Ok(Nested {
+        maybe_voids: untold.iter().filter_map(|&k| closed.get(k)).map(|(_, faces, _)| now(faces)).collect(),
+        turned_in: turned_in.into_iter().map(|faces| (faces.clone(), now(faces))).collect(),
+        body: nested,
+    })
 }
 
 fn largest_tolerance(r: &Brep) -> f64 {
@@ -1123,14 +1241,15 @@ fn merge_gap_report(slot: &mut Option<crate::GapRepair>, next: Option<crate::Gap
 /// ([`crate::fill::holed_loops`]): a patch on each loop alone would cover the inner ones twice.
 /// Loose sheets of faces ([`loose_sheets`]) are left out with their patches, and their edges are no
 /// holes of the part then; `source` is, for each face of `body`, the face of the part given to the
-/// repair it is.
+/// repair it is. Last of the answer: for each face of it, the face of `body` it is.
 fn patch_holes(
     body: Body,
     loops: &[Vec<u32>],
     holes: &mut Vec<Hole>,
     repair_gap: f64,
     source: &[Option<usize>],
-) -> Result<(Body, Option<crate::GapRepair>, Vec<LooseFaces>)> {
+) -> Result<(Body, Option<crate::GapRepair>, Vec<LooseFaces>, Vec<Option<usize>>)> {
+    let all: Vec<Option<usize>> = (0..body.record().faces.len()).map(Some).collect();
     let mut patches = Vec::new();
     // The body's edges each patch runs along, one for one with `patches`.
     let mut along: Vec<Vec<usize>> = Vec::new();
@@ -1170,27 +1289,29 @@ fn patch_holes(
     }
     let loose = loose_sheets(&body, &along, &patches, source)?;
     if patches.is_empty() && loose.is_empty() {
-        return Ok((body, None, Vec::new()));
+        return Ok((body, None, Vec::new(), all));
     }
     let out: std::collections::HashSet<usize> = loose.iter().flat_map(|l| l.faces.iter().copied()).collect();
     let left_out: std::collections::HashSet<usize> = loose.iter().flat_map(|l| l.patches.iter().copied()).collect();
     let patches: Vec<Body> = patches.into_iter().enumerate().filter(|(i, _)| !left_out.contains(i)).map(|(_, p)| p).collect();
     let named = loose.iter().map(|l| named_loose(&body, l, &out, source)).collect::<Result<Vec<_>>>()?;
     holes.retain(|h| h.faces.is_empty() || !h.faces.iter().all(|f| out.contains(f)));
-    let body = if out.is_empty() {
-        body
+    let (body, stay) = if out.is_empty() {
+        (body, all)
     } else {
         let gone: Vec<usize> = out.into_iter().collect();
-        crate::surfaces::remove_faces(&body, &gone)?.with_color(body.color()).inherit_regularization_protection(&body)
+        let left = crate::surfaces::remove_faces(&body, &gone)?;
+        let stay = faces_from(&left);
+        (left.with_color(body.color()).inherit_regularization_protection(&body), stay)
     };
     let tol = patches.iter().map(|p| largest_tolerance(p.record())).fold(body.tolerance(), f64::max);
     if patches.is_empty() {
         // Only loose sheets went: the part left is as it was.
-        return Ok((body, None, named));
+        return Ok((body, None, named, stay));
     }
     // A patch's edges are the hole's own: they meet within those edges' tolerances.
-    let (closed, gap, _) = sewn(&body, &patches, tol * 2.0, repair_gap)?;
-    Ok((closed, gap, named))
+    let (closed, gap, from) = sewn(&body, &patches, tol * 2.0, repair_gap)?;
+    Ok((closed, gap, named, carried_faces(&stay, from)))
 }
 
 /// A sheet of faces of a body that belongs to no shell of a solid.
@@ -1257,7 +1378,7 @@ fn loose_sheets(body: &Body, along: &[Vec<usize>], patches: &[Body], source: &[O
 }
 
 /// Whether the sheet `faces` of `body` is on one surface and comes round less than a half ball does:
-/// its flat view ([`solidcore_ops::record_check::sheet_vector_area`]) is more than half its area.
+/// its flat view ([`solidcore_ops::record_check::sheet_view_area`]) is more than half its area.
 /// `false` where that can't be told.
 fn is_part_of_one_side(body: &Body, faces: &[usize]) -> Result<bool> {
     let Some((&first, rest)) = faces.split_first() else { return Ok(false) };
@@ -1269,7 +1390,7 @@ fn is_part_of_one_side(body: &Body, faces: &[usize]) -> Result<bool> {
             return Ok(false);
         }
     }
-    let Some(view) = solidcore_ops::record_check::sheet_vector_area(body.record(), faces).map_err(|e| crate::body::ops_failure("patch holes", e))?
+    let Some(view) = solidcore_ops::record_check::sheet_view_area(body.record(), faces).map_err(|e| crate::body::ops_failure("patch holes", e))?
     else {
         return Ok(false);
     };
@@ -1278,7 +1399,7 @@ fn is_part_of_one_side(body: &Body, faces: &[usize]) -> Result<bool> {
         let Some(of) = body.face_area(f)? else { return Ok(false) };
         area += of;
     }
-    Ok(area > 0.0 && v3(view).len() > 0.5 * area)
+    Ok(area > 0.0 && view > 0.5 * area)
 }
 
 /// `sheet` of `body` as the report names it: its faces as the part given to the repair numbers them,
@@ -1305,6 +1426,12 @@ fn named_loose(body: &Body, sheet: &LooseSheet, out: &std::collections::HashSet<
 /// a step whose result's faces were the faces `was` of that body; `None` where either is not known.
 fn carried_faces(source: &[Option<usize>], was: impl IntoIterator<Item = Option<usize>>) -> Vec<Option<usize>> {
     was.into_iter().map(|f| source.get(f?).copied().flatten()).collect()
+}
+
+/// For each face of `body` the face of the first body it was made from that it is, as its history
+/// says.
+fn faces_from(body: &Body) -> Vec<Option<usize>> {
+    body.history().map_or_else(Vec::new, |h| h.faces.iter().map(sewn_from).collect())
 }
 
 /// The face of the one body sewn that a sewn face is; `None` where the history does not name one.
@@ -2264,12 +2391,9 @@ mod tests {
                 let [l] = report.loose_faces.as_slice() else { panic!("{name}: {report:?}") };
                 assert!((l.nearest_gap - gap).abs() < 1e-6, "{name}: {} against {gap}", l.nearest_gap);
                 let all: Vec<usize> = (0..part.face_count()).filter(|&f| part.record().faces[f].surface == sheet.record().faces[0].surface).collect();
-                assert_eq!(l.faces.len(), sheet.face_count(), "{name}");
-                assert!(
-                    l.faces.iter().all(|&f| crate::point_closest(l.at, &part, crate::Members::Faces(&l.faces)).unwrap().unwrap().distance < 1e-6
-                        && f < part.face_count()),
-                    "{name}: {all:?}"
-                );
+                assert_eq!(all.len(), sheet.face_count(), "{name}");
+                assert_eq!(l.faces, all, "{name}");
+                assert!(crate::point_closest(l.at, &part, crate::Members::Faces(&l.faces)).unwrap().unwrap().distance < 1e-6, "{name}: {l:?}");
             }
             // Alone it is no part with a loose face: its outline is named as before, and the cap's,
             // which a tangent patch does close, patched.
@@ -2373,6 +2497,89 @@ mod tests {
             assert_eq!((fixed.face_count(), fixed.record().shells.len()), (18, 3));
             assert!((measure(&fixed).unwrap().volume - volume).abs() < 1e-6, "{z}: {}", measure(&fixed).unwrap().volume);
         }
+    }
+
+    /// Where the kernel can't say whether a closed shell in the part is a void, the report names its
+    /// faces: the part then has it as a solid, and 4000 + 600 mm³ where it is a void. A block clear of
+    /// the part is asked nothing about.
+    #[test]
+    fn a_shell_that_may_be_a_void_is_named() {
+        let opts = RepairOptions { gap: 0.2, patch_holes: true, heal_first: true };
+        let unknown: Surrounds = |_, _, _| Err(KernelError::Failed("no class".into()));
+        let outer = box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 10.0)).unwrap();
+        let void = box_solid(Vec3::new(5.0, 5.0, 2.0), Vec3::new(15.0, 15.0, 8.0)).unwrap();
+        let hollow = cut(&outer, &void);
+        let without = |b: &Body, z: f64| crate::surfaces::remove_faces(b, &[face_at_height(b.record(), z)]).unwrap();
+        for z in [8.0, 10.0] {
+            let part = without(&hollow, z);
+            let (fixed, report) = repair_by(&part, &opts, unknown).unwrap();
+            assert!(report.closed && report.modelling, "{report:?}");
+            let [shell] = report.maybe_voids.as_slice() else { panic!("{z}: {report:?}") };
+            let on_void = |f: &usize| void.classify_point(fixed.face_centroid(*f).unwrap().unwrap().1).unwrap() == crate::PointClass::OnBoundary;
+            let inner: Vec<usize> = (0..fixed.face_count()).filter(on_void).collect();
+            assert!(*shell == inner && inner.len() == 6, "{z}: {shell:?} against {inner:?}");
+            assert!((measure(&fixed).unwrap().volume - 4600.0).abs() < 1e-6, "{z}");
+            let (fixed, report) = repair(&part, &opts).unwrap();
+            assert!(report.maybe_voids.is_empty() && report.solids_made_voids.is_empty(), "{z}: {report:?}");
+            assert!((measure(&fixed).unwrap().volume - 3400.0).abs() < 1e-6, "{z}");
+            let stopped: Surrounds = |_, _, _| Err(KernelError::Stopped("by the test".into()));
+            assert!(matches!(repair_by(&part, &opts, stopped), Err(KernelError::Stopped(_))), "{z}");
+        }
+        let apart =
+            crate::surfaces::unsewn(&[&without(&outer, 10.0), &box_solid(Vec3::new(40.0, 0.0, 0.0), Vec3::new(45.0, 5.0, 5.0)).unwrap()]).unwrap().0;
+        let (fixed, report) = repair_by(&apart, &opts, unknown).unwrap();
+        assert!(report.maybe_voids.is_empty() && (measure(&fixed).unwrap().volume - 4125.0).abs() < 1e-6, "{report:?}");
+    }
+
+    /// A whole solid in an open box, its faces outward, is made a void as the part closes round it:
+    /// 4000 - 600 mm³, and the report names its faces. A void that faced inward already, and one the
+    /// repair closed, are no news.
+    #[test]
+    fn a_solid_made_a_void_is_named() {
+        let opts = RepairOptions { gap: 0.2, patch_holes: true, heal_first: true };
+        let outer = box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 10.0)).unwrap();
+        let inner = box_solid(Vec3::new(5.0, 5.0, 2.0), Vec3::new(15.0, 15.0, 8.0)).unwrap();
+        let without = |b: &Body, z: f64| crate::surfaces::remove_faces(b, &[face_at_height(b.record(), z)]).unwrap();
+        let open = without(&outer, 10.0);
+        let lid =
+            transform(&copy_faces(&outer, &[Vec3::new(10.0, 10.0, 10.0)]).unwrap(), Vec3::new(0.0, 0.0, 0.5), Vec3::ZERO, Vec3::Z, 0.0).unwrap();
+        let side_by_side = |parts: &[&Body]| crate::surfaces::unsewn(parts).unwrap().0;
+        for (name, part, made) in [
+            ("solid", side_by_side(&[&open, &inner]), true),
+            ("solid and a loose lid", side_by_side(&[&open, &inner, &lid]), true),
+            ("facing in", side_by_side(&[&open, &turned_over(&inner).unwrap()]), false),
+            ("void", without(&cut(&outer, &inner), 10.0), false),
+            ("void without its top", without(&cut(&outer, &inner), 8.0), false),
+            ("solid without its top", side_by_side(&[&open, &without(&inner, 8.0)]), false),
+        ] {
+            let (fixed, report) = repair(&part, &opts).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(report.closed && report.modelling && report.check.is_none() && report.maybe_voids.is_empty(), "{name}: {report:?}");
+            assert!((measure(&fixed).unwrap().volume - 3400.0).abs() < 1e-6, "{name}");
+            let on_void = |f: &usize| inner.classify_point(fixed.face_centroid(*f).unwrap().unwrap().1).unwrap() == crate::PointClass::OnBoundary;
+            let faces: Vec<usize> = (0..fixed.face_count()).filter(on_void).collect();
+            assert_eq!(faces.len(), 6, "{name}");
+            assert_eq!(report.solids_made_voids, if made { vec![faces] } else { Vec::new() }, "{name}");
+        }
+    }
+
+    /// One shell that can't be told leaves the others as they are: of two voids of 4 x 4 x 4 mm³ in the
+    /// part the kernel only says where the one at x < 10 lies, 4000 - 64 + 64 mm³.
+    #[test]
+    fn a_shell_that_can_be_told_is_a_void_beside_one_that_cannot() {
+        let block = |x: f64| box_solid(Vec3::new(x, 8.0, 3.0), Vec3::new(x + 4.0, 12.0, 7.0)).unwrap();
+        let hollow = cut(&cut(&box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 10.0)).unwrap(), &block(3.0)), &block(13.0));
+        let part = crate::surfaces::remove_faces(&hollow, &[face_at_height(hollow.record(), 10.0)]).unwrap();
+        let half: Surrounds = |solid, void, points| {
+            if points.iter().all(|p| p.x < 10.0) {
+                crate::distance::surrounds(solid, void, points)
+            } else {
+                Err(KernelError::Failed("no class".into()))
+            }
+        };
+        let (fixed, report) = repair_by(&part, &RepairOptions { gap: 0.2, patch_holes: true, heal_first: true }, half).unwrap();
+        let [shell] = report.maybe_voids.as_slice() else { panic!("{report:?}") };
+        assert!(shell.len() == 6 && shell.iter().all(|&f| fixed.face_centroid(f).unwrap().unwrap().1.x > 12.9), "{shell:?}");
+        assert!((measure(&fixed).unwrap().volume - 4000.0).abs() < 1e-6);
     }
 
     /// The loops of `body`'s free edges.

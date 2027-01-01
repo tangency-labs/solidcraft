@@ -289,15 +289,15 @@ pub fn patched_pieces(
     Ok(out)
 }
 
-/// The vector area `½ ∮ x × dx` of the sheet `faces`, round its free edges
-/// ([`solidcore::query::rim_turn::loop_area`]), whatever the surface between them. Its length is the
-/// area of the flat view that shows most of the sheet: all of it for a flat one, and the smaller a
-/// part the farther the sheet comes round, 1/2 for a half ball and 0 for the wall of a tube. `None`
-/// where a free edge is in no shell's face or has no exact spline form (a traced intersection curve).
+/// The area of the flat view of the sheet `faces` that shows most of it: the length of the vector
+/// area `½ ∮ x × dx` round its free edges ([`solidcore::query::rim_turn::view_area`]), whatever the
+/// surface between them. A flat sheet's is its area. The farther a sheet comes round, the smaller
+/// the part of its area it is: 1/2 for a half ball, 0 for the wall of a tube. `None` where a free
+/// edge is in no shell's face or has no exact spline form (a traced intersection curve).
 ///
 /// # Errors
 /// The kernel's, for an edge it cannot evaluate.
-pub fn sheet_vector_area(b: &Brep, faces: &[usize]) -> crate::Result<Option<[f64; 3]>> {
+pub fn sheet_view_area(b: &Brep, faces: &[usize]) -> crate::Result<Option<f64>> {
     let mut rim = Vec::new();
     for edge in &b.edges {
         let [u] = edge.uses.as_slice() else { continue };
@@ -313,11 +313,11 @@ pub fn sheet_vector_area(b: &Brep, faces: &[usize]) -> crate::Result<Option<[f64
         rim.push((curve, u.upper != forward));
     }
     if rim.is_empty() {
-        return Ok(Some([0.0; 3]));
+        return Ok(Some(0.0));
     }
     let rim: Vec<_> = rim.iter().map(|(curve, along)| (curve, *along)).collect();
-    let area = solidcore::query::rim_turn::loop_area(&rim).map_err(crate::error::status)?;
-    Ok(Some([area.x, area.y, area.z]))
+    let area = solidcore::query::rim_turn::view_area(&rim).map_err(crate::error::status)?;
+    Ok(Some(area))
 }
 
 /// The side the first shell that holds record face `face` uses it by.

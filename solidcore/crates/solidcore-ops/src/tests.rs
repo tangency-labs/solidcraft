@@ -581,8 +581,8 @@ fn patches_double_a_sheet_only_where_they_close_all_of_it_in_one_plane() {
 /// alone is its own 20 x 20; with two walls of 20 x 10 that meet at a corner it is
 /// |(200, 200, 400)|, and the four walls round the box, which face each other in pairs, come to 0.
 #[test]
-fn a_sheets_vector_area_is_less_the_farther_it_comes_round() {
-    use crate::record_check::sheet_vector_area;
+fn a_sheets_view_area_is_less_the_farther_it_comes_round() {
+    use crate::record_check::sheet_view_area;
 
     all_fixes();
     let (record, _) = make_box([0.0; 3], [20.0, 20.0, 10.0])
@@ -611,17 +611,17 @@ fn a_sheets_vector_area_is_less_the_farther_it_comes_round() {
     let top = facing(2, 10.0);
     let corner = [walls[1], walls[3], top];
     for (faces, want) in [
-        (&[top][..], [0.0, 0.0, 400.0]),
-        (&corner, [200.0, 200.0, 400.0]),
-        (&walls, [0.0; 3]),
+        (&[top][..], 400.0),
+        // 200, 200 and 400 mm² at right angles: the root of 240,000.
+        (&corner, 489.897_948_556_635_6),
+        (&walls, 0.0),
     ] {
         let mut sheet = record.clone();
         for e in &mut sheet.edges {
             e.uses.retain(|u| faces.contains(&(u.face as usize)));
         }
-        let got = sheet_vector_area(&sheet, faces).unwrap().unwrap();
-        let same = |(g, w): (&f64, &f64)| (g.abs() - w).abs() < 1e-9;
-        assert!(got.iter().zip(&want).all(same), "{faces:?}: {got:?}");
+        let got = sheet_view_area(&sheet, faces).unwrap().unwrap();
+        assert!((got - want).abs() < 1e-9, "{faces:?}: {got} against {want}");
     }
 }
 

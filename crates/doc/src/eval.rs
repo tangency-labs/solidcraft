@@ -47809,7 +47809,12 @@ fn repair_outcome_notes(
             .filter(|h| !h.patched)
             .map(|h| h.why.clone().unwrap_or_else(|| format!("a hole of {} edges is left open", h.edges.len()))),
     );
-    let said: Vec<String> = loose_faces_note(doc, &report.loose_faces, gap).into_iter().chain((!left.is_empty()).then(|| left.join("; "))).collect();
+    let said: Vec<String> = loose_faces_note(doc, &report.loose_faces, gap)
+        .into_iter()
+        .chain(maybe_voids_note(report.maybe_voids.len()))
+        .chain(solids_made_voids_note(report.solids_made_voids.len()))
+        .chain((!left.is_empty()).then(|| left.join("; ")))
+        .collect();
     ((!said.is_empty()).then(|| said.join(" ")), issue)
 }
 
@@ -47830,6 +47835,26 @@ fn loose_faces_note(doc: &Document, loose: &[kernel::LooseFaces], gap: f64) -> O
         "but no edge there lies along an open edge of the part".to_string()
     };
     Some(format!("{left_out} {how_far} {} away from the part, {why}.", shown(nearest)))
+}
+
+/// That a repair made `count` solids inside the part voids: their faces pointed outwards, and a file
+/// can also hold a void turned the wrong way round.
+fn solids_made_voids_note(count: usize) -> Option<String> {
+    match count {
+        0 => None,
+        1 => Some("1 solid inside the part was made a void. Its faces pointed outwards.".to_string()),
+        n => Some(format!("{n} solids inside the part were made voids. Their faces pointed outwards.")),
+    }
+}
+
+/// That a repair could not place `count` closed shells in the part: it has them as solids, and too
+/// much volume where one is a void.
+fn maybe_voids_note(count: usize) -> Option<String> {
+    match count {
+        0 => None,
+        1 => Some("It could not be told whether a closed shell inside the part is a void. Check its volume.".to_string()),
+        n => Some(format!("It could not be told whether {n} closed shells inside the part are voids. Check its volume.")),
+    }
 }
 
 /// An import's warning on its feature: every solid it refused first (`solid '…': not imported:
@@ -53759,6 +53784,39 @@ mod blend_failing_edge_diagnostic_tests {
             note(&doc, &[loose(&[5], 25.4)]),
             said("1 loose face was left out. It is 1 in away from the part, more than the gap of 0.00787402 in.")
         );
+    }
+
+    /// A closed shell that may be a void, and a solid made one, are warnings of the repair, after the
+    /// loose faces.
+    #[test]
+    fn a_repair_warns_of_closed_shells_it_made_solids_or_voids() {
+        let doc = Document::default();
+        let part = kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let said = |maybe_voids: &[&[usize]], loose: bool| {
+            let loose = loose.then(|| kernel::LooseFaces { faces: vec![5], at: Vec3::ZERO, nearest_gap: 0.5 });
+            let report = kernel::RepairReport {
+                maybe_voids: maybe_voids.iter().map(|faces| faces.to_vec()).collect(),
+                loose_faces: loose.into_iter().collect(),
+                closed: true,
+                modelling: true,
+                ..kernel::RepairReport::default()
+            };
+            super::repair_outcome_notes(&doc, "P", &part, &report, 0.2).0
+        };
+        assert_eq!(said(&[], false), None);
+        let one = "It could not be told whether a closed shell inside the part is a void. Check its volume.";
+        assert_eq!(said(&[&[6, 7]], false).unwrap(), one);
+        assert_eq!(
+            said(&[&[6, 7]], true).unwrap(),
+            format!("1 loose face was left out. It is 0.5 mm away from the part, more than the gap of 0.2 mm. {one}")
+        );
+        assert_eq!(said(&[&[6], &[7]], false).unwrap(), "It could not be told whether 2 closed shells inside the part are voids. Check its volume.");
+        let made = |solids_made_voids: Vec<Vec<usize>>| {
+            let report = kernel::RepairReport { solids_made_voids, closed: true, modelling: true, ..kernel::RepairReport::default() };
+            super::repair_outcome_notes(&doc, "P", &part, &report, 0.2).0.unwrap()
+        };
+        assert_eq!(made(vec![vec![6, 7]]), "1 solid inside the part was made a void. Its faces pointed outwards.");
+        assert_eq!(made(vec![vec![6], vec![7]]), "2 solids inside the part were made voids. Their faces pointed outwards.");
     }
 
     #[test]
