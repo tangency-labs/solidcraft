@@ -390,8 +390,10 @@ fn a_result_failing_the_validity_check_is_refused_where_the_input_passes_it() {
         .unwrap()
         .is_valid());
     assert_eq!(
-        done(&mut k, &mut made, expect, Contract::Closed).unwrap(),
-        Err(Error::NotSolidBecause(SolidTest::PointersInvalid))
+        done(&mut k, &mut made, expect, Contract::Closed)
+            .unwrap()
+            .map_err(|e| e.not_solid_test()),
+        Err(Some(SolidTest::PointersInvalid))
     );
 
     let mut made = boxed(&mut k);
@@ -432,6 +434,47 @@ fn a_result_failing_the_validity_check_is_refused_where_the_input_passes_it() {
     );
 }
 
+/// tangency-labs/solidcraft#40400: a closed result the validity check refuses says where: here
+/// one face of a box has a domain its edges' trims lie outside of, and the point given is the
+/// middle of one of the box's edges, each of which runs from a corner to the next (0 or 10 in two
+/// coordinates, 5 in the third). The words name the point and do not call the box open.
+#[test]
+fn a_closed_result_the_check_refuses_says_where() {
+    use solidcore::geom::extent2d::Extent2d;
+    use solidcore::primitive::api_primitives::create_box;
+    use solidcore::topology::brep::p2::{create_missing_uv_trim_curves, is_manifold_solid};
+    let boxed = |k: &mut Kernel| create_box(k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap();
+    let mut k = Kernel::default();
+    let mut input = boxed(&mut k);
+    let expect = blend_expect(&mut k, &mut input, Contract::Closed).unwrap();
+    let mut made = boxed(&mut k);
+    create_missing_uv_trim_curves(&k, &mut made).unwrap();
+    let f = made.face_list()[0];
+    made.face_mut(f).unwrap().uv_domain = Extent2d::from_bounds(100.0, 100.0, 110.0, 110.0);
+    assert!(is_manifold_solid(&made).unwrap(), "the box is closed");
+    let e = done(&mut k, &mut made, expect, Contract::Closed)
+        .unwrap()
+        .unwrap_err();
+    assert!(e.not_solid_test().is_some(), "{e:?}");
+    let at = e.not_solid_at().unwrap();
+    let near = |x: f64, want: f64| (x - want).abs() < 1e-9;
+    assert_eq!(at.iter().filter(|&&x| near(x, 5.0)).count(), 1, "{at:?}");
+    assert_eq!(
+        at.iter()
+            .filter(|&&x| near(x, 0.0) || near(x, 10.0))
+            .count(),
+        2,
+        "{at:?}"
+    );
+    let words = e.to_string();
+    let [x, y, z] = at;
+    assert!(
+        words.contains(&format!("through ({x:.3}, {y:.3}, {z:.3})")),
+        "{words}"
+    );
+    assert!(!words.contains("not a closed solid"), "{words}");
+}
+
 /// solidcore#3370: a Roll-over's result under `Contract::Closed` is held to its input's
 /// validity even where the input is not proved a solid facing out. A box with its material
 /// outside passes the validity check at level 2 and is a closed manifold, but its volume is
@@ -462,8 +505,11 @@ fn a_roll_over_result_is_held_to_the_check_where_its_input_is_not_proved_outward
     let v = made.vertex_list()[0];
     made.vertex_mut(v).unwrap().point += Vec3::new(0.1, 0.1, 0.1);
     assert_eq!(
-        finish(&mut k, made, proved).unwrap().err(),
-        Some(Error::NotSolidBecause(SolidTest::PointersInvalid))
+        finish(&mut k, made, proved)
+            .unwrap()
+            .err()
+            .and_then(|e| e.not_solid_test()),
+        Some(SolidTest::PointersInvalid)
     );
 
     let made = boxed(&mut k);
@@ -500,8 +546,10 @@ fn an_input_checked_by_the_caller_is_taken_once_and_only_as_it_came_in() {
     assert_eq!(expect, own);
     let mut made = moved(&mut k);
     assert_eq!(
-        done(&mut k, &mut made, expect, Contract::Closed).unwrap(),
-        Err(Error::NotSolidBecause(SolidTest::PointersInvalid))
+        done(&mut k, &mut made, expect, Contract::Closed)
+            .unwrap()
+            .map_err(|e| e.not_solid_test()),
+        Err(Some(SolidTest::PointersInvalid))
     );
     // once: the same body again is checked
     blend_expect(&mut k, &mut input, Contract::Closed).unwrap();
@@ -1327,8 +1375,12 @@ fn a_selected_run_out_keeps_its_build_failure() {
         Err(Error::NotSolid)
     ));
     assert!(matches!(
-        run_out_if_planned(Ok(Some(())), |()| Ok(Some(vec![3]))),
-        Ok(Some(made)) if made == [3]
+        run_out_if_planned(Ok(Some(())), |()| Ok(Some(Blended {
+            dropped: vec![false],
+            holes: Vec::new(),
+            made: vec![3],
+        }))),
+        Ok(Some(blend)) if blend.made == [3]
     ));
 }
 
@@ -1361,4 +1413,95 @@ fn an_inconclusive_run_out_probe_leaves_the_session_its_turn_unless_stopped() {
         run_out_if_planned(Err(Error::ChangedMeanwhile), unused),
         Err(Error::ChangedMeanwhile)
     ));
+}
+
+/// #42324: a curvature round is not tried a second time with the vertices of smooth touching
+/// edges set apart, as chamfers are not. The second try is only for rounds.
+///
+/// The pipe foot touching the circle under a dome is a chain that `touches_smooth_edges` finds.
+/// Its curvature round is refused, and the second pass is not run. Without the skip, the
+/// second pass would run once and still leave the round refused.
+#[test]
+fn curvature_rounds_skip_the_touches_apart_second_try() {
+    use crate::affine::{rotation, then, translation};
+    use crate::boolean::boolean;
+    use crate::{make_cylinder, make_sphere, BooleanOp};
+    use solidcore::query::api_queries::edge_closest_point;
+    use solidcore::Vec3;
+
+    assert!(Section::Chamfer {
+        sizes: &[],
+        along: &[]
+    }
+    .skips_touches_apart());
+    assert!(Section::Curvature(&[1.0]).skips_touches_apart());
+    for (what, section) in [
+        ("round", Section::Round(&[1.0])),
+        ("chord", Section::Chord(&[1.0])),
+        ("variable", Section::Variable(1.0)),
+        (
+            "conic",
+            Section::Conic {
+                sizes: &[],
+                along: &[],
+            },
+        ),
+    ] {
+        assert!(!section.skips_touches_apart(), "{what}");
+    }
+
+    crate::session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied())
+        .unwrap();
+    let wall = make_cylinder([0.0; 3], 20.0, 30.0).unwrap();
+    let ball = make_sphere([0.0, 0.0, 30.0], 20.0).unwrap();
+    let tank = boolean(wall, ball, BooleanOp::Union).unwrap().unwrap();
+    let pipe = make_cylinder([0.0; 3], 5.0, 59.0).unwrap();
+    let along = then(
+        &rotation([0.0; 3], [0.0, 1.0, 0.0], std::f64::consts::FRAC_PI_2).unwrap(),
+        &translation([0.0, 0.0, 35.0]).unwrap(),
+    )
+    .unwrap();
+    pipe.transform(&along).unwrap();
+    let part = boolean(tank, pipe, BooleanOp::Union).unwrap().unwrap();
+    // A point on the pipe foot, 2 radians from the pipe's highest point:
+    // y = 5 sin 2, z = 30 + 5 - 5 cos 2, x = sqrt(20^2 - y^2 - (z - 30)^2).
+    let point = Vec3::new(18.1436671644032, 4.546487134128409, 37.08073418273571);
+    let brep = part.copy().unwrap().into_inner();
+    let (edge, distance) = brep
+        .edge_list()
+        .iter()
+        .enumerate()
+        .map(|(i, &e)| {
+            let d = edge_closest_point(&Kernel::default(), &brep, e, point)
+                .unwrap()
+                .closest
+                .distance;
+            (i, d)
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .unwrap();
+    assert!(
+        distance < 1e-4,
+        "the foot edge is {distance} from the point"
+    );
+    let mut probe = part.copy().unwrap().into_inner();
+    assert!(touches_smooth_edges(
+        &Kernel::default(),
+        &mut probe,
+        &[brep.edge_list()[edge]],
+        SMOOTH_TOUCH_DEG,
+    )
+    .unwrap());
+    let _ = take_touches_apart_runs();
+    let refused = blend_with(
+        &part,
+        Blend::Curvature,
+        &[edge],
+        &[2.0],
+        &[],
+        Corners::Filled,
+        BlendOptions::default(),
+    );
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(take_touches_apart_runs(), 0);
 }

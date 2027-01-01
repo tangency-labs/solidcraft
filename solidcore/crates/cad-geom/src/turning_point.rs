@@ -21,37 +21,7 @@
 //!
 //! Second derivatives are read as second differences of the residuals ([`difference_step`]).
 
-fn dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
-}
-
-/// Orthonormalize `vecs` (each of length `dim`) via twice-iterated modified Gram–Schmidt,
-/// dropping vectors whose remaining norm is below `1e-10`.
-pub fn orthonormalize(vecs: &[Vec<f64>], dim: usize) -> Vec<Vec<f64>> {
-    let mut out: Vec<Vec<f64>> = Vec::new();
-    for v in vecs {
-        if v.len() != dim || v.iter().any(|x| !x.is_finite()) {
-            continue;
-        }
-        let mut w = v.clone();
-        for _ in 0..2 {
-            for q in &out {
-                let d = dot(q, &w);
-                for (wi, qi) in w.iter_mut().zip(q) {
-                    *wi -= d * qi;
-                }
-            }
-        }
-        let n = dot(&w, &w).sqrt();
-        if n.is_finite() && n > 1e-10 {
-            for wi in &mut w {
-                *wi /= n;
-            }
-            out.push(w);
-        }
-    }
-    out
-}
+use crate::isolated::{dot, orthonormalize};
 
 /// The directions of a null space that move the coordinates marked in `moved`: the projections of
 /// those coordinates' unit moves onto the null space (spanned by `null`, vectors as long as

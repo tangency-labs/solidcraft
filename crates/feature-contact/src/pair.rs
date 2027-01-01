@@ -6,8 +6,9 @@ use solidcraft_kernel::{BoolOp, planar_regions_boolean};
 use solidcraft_math::prelude::*;
 use solidcraft_math::{ArcMap, Rigid3};
 
+use crate::directions::{Matched, Part, Reading, matched};
 use crate::segments::{Boxed, MEET, area, box_gap, clearance, distance, inside, meetings};
-use crate::{Layer, NARROW_LEVELS, Outline, PARALLEL, READ, parallel};
+use crate::{Layer, NARROW_LEVELS, Outline, PARALLEL, READ};
 
 /// How deep a boundary has to go into the other part to be an overlap (mm). The kernel's exact
 /// intersections find no shared volume in a contact less deep than about this. Parts placed touching,
@@ -17,7 +18,7 @@ const DEPTH: f64 = 2e-5;
 /// Pairs with more segments to compare are left to the solids.
 const MAX_COMPARED: usize = 1 << 20;
 
-/// Which layers of two parts overlap: the outlines the two were read along, by their index in their
+/// Which layers of two parts overlap: the directions the two are compared along, by their index in their
 /// bodies', and the layers' indices. The default, no layers, is of parts clear of each other.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MetLayers {
@@ -45,16 +46,49 @@ pub struct FlatPair<'a> {
 }
 
 impl<'a> FlatPair<'a> {
-    /// The bodies with outlines `a` and `b`, placed by `at_a` and `at_b` (the images of the axes, then
-    /// the shift). `None` when the two are not flat along one direction there, a placement is not a
-    /// rigid motion, or the two have too many segments or are too far apart to be compared.
-    pub fn new(a: &'a [Outline], at_a: &[[f64; 4]; 4], b: &[Outline], at_b: &[[f64; 4]; 4]) -> Option<Self> {
+    /// Parts `a` and `b`, placed by `at_a` and `at_b` (the images of the axes, then the shift), read along the
+    /// directions that takes and are not read yet. `None` when the two are not flat along one direction
+    /// there, a placement is not a rigid motion, or the two have too many segments or are too far apart to be
+    /// compared.
+    pub fn between(a: Part<'a>, at_a: &[[f64; 4]; 4], b: Part<'a>, at_b: &[[f64; 4]; 4]) -> Option<Self> {
+        let (at_a, at_b) = (Rigid3::from_columns(at_a, PARALLEL)?, Rigid3::from_columns(at_b, PARALLEL)?);
+        let along = loop {
+            match matched(a, &at_a, b, &at_b) {
+                Matched::Along(ia, ib) => break (ia, ib),
+                Matched::Nowhere => return None,
+                Matched::Unread(unread) => unread.iter().for_each(Reading::read),
+            }
+        };
+        Self::new(along, (a.outline(along.0)?, &at_a), (b.outline(along.1)?, &at_b))
+    }
+
+    /// The bodies with outlines `a` and `b`, read along every direction, those of the least rank first
+    /// ([`Outline::rank`]): the first of `a` parallel to one of `b`, and the first of those.
+    #[cfg(test)]
+    pub(crate) fn of_outlines(a: &'a [Outline], at_a: &[[f64; 4]; 4], b: &[Outline], at_b: &[[f64; 4]; 4]) -> Option<Self> {
         let (at_a, at_b) = (Rigid3::from_columns(at_a, PARALLEL)?, Rigid3::from_columns(at_b, PARALLEL)?);
         let (ia, ib) = a.iter().enumerate().find_map(|(ia, oa)| {
             let n = at_a.vector(oa.plane.normal());
-            b.iter().position(|ob| parallel(n, at_b.vector(ob.plane.normal()))).map(|ib| (ia, ib))
+            b.iter().position(|ob| crate::parallel(n, at_b.vector(ob.plane.normal()))).map(|ib| (ia, ib))
         })?;
-        let (a, b) = (a.get(ia)?, b.get(ib)?);
+        Self::new((ia, ib), (a.get(ia)?, &at_a), (b.get(ib)?, &at_b))
+    }
+
+    /// The indices of the two directions the parts are compared along.
+    #[cfg(test)]
+    pub(crate) fn along_indices(&self) -> (usize, usize) {
+        self.along
+    }
+
+    /// The layers of the first, and those of the second where it stands, in the plane of the first.
+    #[cfg(test)]
+    pub(crate) fn layers(&self) -> (&[Layer], &[Layer]) {
+        (self.a, &self.b)
+    }
+
+    /// The bodies with outlines `a` and `b`, each placed by what is with it, compared along those two, whose
+    /// indices are `along`.
+    fn new(along: (usize, usize), (a, at_a): (&'a Outline, &Rigid3), (b, at_b): (&Outline, &Rigid3)) -> Option<Self> {
         // `b` is placed as if square to `a`'s plane: off by the turn between the two, times how far it
         // reaches, which has to stay within what an outline is read to.
         let turn = at_a.vector(a.plane.normal()).cross(at_b.vector(b.plane.normal())).len();
@@ -123,7 +157,7 @@ impl<'a> FlatPair<'a> {
             (own, theirs.unwrap_or_else(|| layers.clone()))
         });
         let usable = layers.iter().chain(narrowed.iter().flat_map(|(_, b)| b)).all(Layer::is_usable);
-        usable.then_some(Self { along: (ia, ib), stance: (facing, shift), a: &a.layers, b: layers, narrowed })
+        usable.then_some(Self { along, stance: (facing, shift), a: &a.layers, b: layers, narrowed })
     }
 
     /// Whether the two stand as they do `there` between the levels they share here, the second the same

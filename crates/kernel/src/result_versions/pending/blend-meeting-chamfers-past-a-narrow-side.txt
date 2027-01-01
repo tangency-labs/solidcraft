@@ -1,1 +1,0 @@
-blend: chamfers that meet at a corner, one of them wider than the flat face beside its edge, are the flats asked for where the next face turns only slightly, instead of one rolled over the edge between (#40536)

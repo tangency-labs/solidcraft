@@ -30,12 +30,20 @@ const NAMED_PICKS: usize = 4;
 pub(super) struct Held<'a> {
     names: &'a [String],
     refs: &'a [EdgeRef],
+    /// Whether the feature takes edges between two faces, not only a sheet's free edges.
+    between_faces: bool,
 }
 
 impl<'a> Held<'a> {
     /// What `f` keeps of the `count` picks from its pick `first` on.
     pub(super) fn of(f: &'a Feature, first: usize, count: usize) -> Self {
-        Held { names: slots(&f.edge_names, first, count), refs: slots(f.edge_places(), first, count) }
+        Held { names: slots(&f.edge_names, first, count), refs: slots(f.edge_places(), first, count), between_faces: true }
+    }
+
+    /// The same for a feature that takes only a sheet's free edges: a pick where one of them meets an
+    /// edge between two faces stands for the free one.
+    pub(super) fn of_free_edges(self) -> Self {
+        Held { between_faces: false, ..self }
     }
 }
 
@@ -214,13 +222,16 @@ impl<'a> PickBody<'a> {
         shared.len() != numbered.len() && !nearer && (widest(held.max - held.min) == widest(now.size()) || counted().all(like))
     }
 
+    /// Whether the body's box is the one it had when an edge was picked, as `held` says.
+    fn in_its_box(&self, held: &EdgeRef) -> bool {
+        let reach = pick_reach(self.b);
+        held.is_kept() && self.bounds().is_some_and(|now| now.min.dist(held.min) <= reach && now.max.dist(held.max) <= reach)
+    }
+
     /// Whether the body is as it was when an edge was picked at `p`, and an edge there still runs
     /// as `held` says.
     fn unchanged_at(&self, p: Vec3, held: &EdgeRef) -> bool {
-        let reach = pick_reach(self.b);
-        held.is_kept()
-            && self.bounds().is_some_and(|now| now.min.dist(held.min) <= reach && now.max.dist(held.max) <= reach)
-            && edge_through(self.b, p).is_some_and(|edge| runs_as_held(&self.b.body, edge, held))
+        self.in_its_box(held) && edge_through(self.b, p).is_some_and(|edge| runs_as_held(&self.b.body, edge, held))
     }
 
     /// Whether the edge at `p` has the name `name` but for its number or place around the rim, and runs as the picked one did
@@ -287,7 +298,10 @@ pub(super) fn followed(bodies: &[&ModelBody], held: Held, picks: &[Position], do
                     go_on()?;
                     doubts.may_be_another(p, &hit);
                 }
-                off_corners(b.b, &hit, p)
+                // In a body that has not changed, a pick on a corner was made there. Where two edges
+                // meet, its name can be the one's and the edge built on the other: it stays so.
+                let made_there = || !clear_of_ends(b.b, hit.edge, p) && place.is_some_and(|r| b.in_its_box(r));
+                off_corners(b.b, &hit, p, held.between_faces && !made_there())
             }
             None => {
                 let still_there = |b: &PickBody| place.is_some_and(|r| b.unchanged_at(p, r)) || b.has_piece_at(p, name, place);
@@ -307,7 +321,7 @@ pub(super) fn followed(bodies: &[&ModelBody], held: Held, picks: &[Position], do
 /// window shows. The picks as they are when the lookup was stopped.
 pub fn extend_picks_now(sheet: &ModelBody, names: &[String], picks: &[Position]) -> Vec<Position> {
     // The places only tell what to warn of, which the feature's result says.
-    let found = followed(&[sheet], Held { names, refs: &[] }, picks, &mut Doubts::default());
+    let found = followed(&[sheet], Held { names, refs: &[], between_faces: false }, picks, &mut Doubts::default());
     found.map_or_else(|_| picks.to_vec(), |now| now.into_iter().map(Position).collect())
 }
 

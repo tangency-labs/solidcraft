@@ -1,1 +1,0 @@
-blend: a face's edge round a bead's joint's own axis, or loose tolerances, no longer stop the proof of the bead's strip

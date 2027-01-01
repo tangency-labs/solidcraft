@@ -1,1 +1,0 @@
-blend: rounds and chamfers of all but one edge of a flat face build at the size that uses the face up and meet in a ridge, where they were refused (#41982)

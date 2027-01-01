@@ -76,6 +76,7 @@ use crate::query::brep::BrepQuery;
 use crate::query::brep::{self as qbrep, BoundingBoxOptions};
 use crate::query::face::p2::FaceClassifyIndex;
 use crate::surface::surface::Surface;
+use crate::topology::brep::loop_samples::LoopSamples;
 use crate::topology::brep::p2::RayFireResult;
 use crate::topology::edge;
 use crate::topology::vertex;
@@ -3297,10 +3298,24 @@ fn sync_face_loops_only(b: &mut Brep, face: FaceId) -> Result<()> {
 }
 
 fn sync_loop_cache(b: &mut Brep, face: FaceId, loop_: LoopId) -> Result<()> {
+    sync_loop_cache_with(b, face, loop_, &mut Vec::new())
+}
+
+/// [`sync_loop_cache`], with `edges` as the list to collect the loop's edges in.
+fn sync_loop_cache_with(
+    b: &mut Brep,
+    face: FaceId,
+    loop_: LoopId,
+    edges: &mut Vec<crate::topology::LoopEdge>,
+) -> Result<()> {
     use crate::topology::loopuse as lu;
     let (primary, _) = lu::loop_loopuses(b, loop_)?;
-    b.loop_mut(loop_)?.face = face;
-    let mut edges = Vec::new();
+    // (not upstream, #35333: a loop whose record is right already is not written, so what is
+    // kept for it stays known)
+    if b.loop_(loop_)?.face != face {
+        b.loop_mut(loop_)?.face = face;
+    }
+    edges.clear();
     if let LoopuseStart::Edgeuse(Some(start)) = b.loopuse(primary)?.start {
         let limit = b.edgeuses().len();
         let mut eu = Some(start);
@@ -3322,29 +3337,46 @@ fn sync_loop_cache(b: &mut Brep, face: FaceId, loop_: LoopId) -> Result<()> {
             }
         }
     }
-    b.loop_mut(loop_)?.edges = edges;
+    if b.loop_(loop_)?.edges != *edges {
+        b.loop_mut(loop_)?.edges.clone_from(edges);
+    }
     Ok(())
 }
 
 fn sync_face_cache(b: &mut Brep, face: FaceId) -> Result<()> {
     let loops = crate::topology::face::p2::loops(b, face, false, None)?;
-    b.face_mut(face)?.loops.clone_from(&loops);
+    if b.face(face)?.loops != loops {
+        b.face_mut(face)?.loops.clone_from(&loops);
+    }
+    let mut edges = Vec::new();
     for loop_ in loops {
-        sync_loop_cache(b, face, loop_)?;
+        sync_loop_cache_with(b, face, loop_, &mut edges)?;
     }
     Ok(())
 }
 
-/// Samples the first edge (or lone vertex) of `loop_` without allocating an edge list.
-fn inner_loop_first_sample(k: &Kernel, b: &Brep, loop_: LoopId) -> Result<(Point3, f64)> {
+/// Samples the first edge (or lone vertex) of `loop_` without allocating an edge list. The
+/// point of an edge is taken from `samples` where it is known.
+fn inner_loop_first_sample(
+    k: &Kernel,
+    b: &Brep,
+    loop_: LoopId,
+    samples: &mut LoopSamples,
+) -> Result<(Point3, f64)> {
     let primary = required(
         crate::topology::loopuse::loop_loopuse(b, loop_)?,
         "inner loop without loopuse",
     )?;
     match b.loopuse(primary)?.start {
         LoopuseStart::Edgeuse(Some(eu)) => {
+            if let Some(sample) = samples.get(b, loop_, eu) {
+                return Ok(sample);
+            }
             let edge = required(b.edgeuse(eu)?.edge, "inner loop has null edge")?;
-            edge_sample(k, b, edge)
+            k.work_counters.add_loop_sample();
+            let sample = edge_sample(k, b, edge)?;
+            samples.keep(b, loop_, (eu, edge), sample);
+            Ok(sample)
         }
         LoopuseStart::Vertexuse(Some(vu)) => {
             let v = required(b.vertexuse(vu)?.vertex, "inner loop has null vertex")?;
@@ -3419,11 +3451,12 @@ fn redistribute_inner_loops(
     // move of an inner loop does not change: one pass over the loops the face had makes
     // the same moves in the same order, without classifying the loops that stay again.
     let mut moved_loops = Vec::new();
+    let mut samples = LoopSamples::take(k, b, loops.len());
     for &loop_ in loops.iter().skip(1) {
         if loop_ == new_loop || loop_ == start_loop {
             continue;
         }
-        let (mut point, mut tolerance) = inner_loop_first_sample(k, b, loop_)?;
+        let (mut point, mut tolerance) = inner_loop_first_sample(k, b, loop_, &mut samples)?;
         let (new_outer_box, kept_outer_box) = if let Some(both) = boxes {
             both
         } else {
@@ -3553,6 +3586,7 @@ fn redistribute_inner_loops(
             moved_loops.push(loop_);
         }
     }
+    samples.put_back(k);
     Ok(moved_loops)
 }
 
@@ -3998,9 +4032,9 @@ impl OuterLoops {
         classify_to_original: bool,
         pc: &mut crate::intersect::point_class::PointClassification<EntityRef>,
     ) -> Result<()> {
-        if !ray_success(&self.classify(k, b, faces, &input, pc))? {
+        if !ray_success(&self.classify_or_foot(k, b, faces, input, pc))? {
             input.tolerance *= 100.0;
-            if !ray_success(&self.classify(k, b, faces, &input, pc))? {
+            if !ray_success(&self.classify_or_foot(k, b, faces, input, pc))? {
                 pc.set_class_object(
                     if classify_to_original {
                         crate::intersect::point_class::PointClassType::Unknown
@@ -4014,7 +4048,34 @@ impl OuterLoops {
         Ok(())
     }
 
-    /// [`point_3d_classify`] of an `outer_only` input on one of `faces`.
+    /// [`Self::classify`], of the point's foot on the surface where the point is farther from the
+    /// surface than its tolerance and the operation's readings ask for that
+    /// ([`crate::kernel::ContactReadings::points_by_tolerance`], #42578). Such a point is on no
+    /// face to the classifier, which answers as for one outside this face, so its loop can
+    /// go to the wrong half. A vertex imprinted from another body can stand off the surface
+    /// by just its tolerance, or by a rounding more.
+    fn classify_or_foot(
+        &mut self,
+        k: &Kernel,
+        b: &mut Brep,
+        faces: [FaceId; 2],
+        mut input: FacePointInput,
+        pc: &mut crate::intersect::point_class::PointClassification<EntityRef>,
+    ) -> Result<()> {
+        if self.classify(k, b, faces, &input, pc)?
+            || !k.contact_readings().reads_points_by_tolerance()
+        {
+            return Ok(());
+        }
+        let Some(foot) = foot_past_tolerance(k, b, &input)? else {
+            return Ok(());
+        };
+        input.point = foot;
+        self.classify(k, b, faces, &input, pc).map(|_| ())
+    }
+
+    /// [`point_3d_classify`] of an `outer_only` input on one of `faces`. Whether the point was
+    /// found on the face's surface.
     fn classify(
         &mut self,
         k: &Kernel,
@@ -4022,7 +4083,7 @@ impl OuterLoops {
         faces: [FaceId; 2],
         input: &FacePointInput,
         pc: &mut crate::intersect::point_class::PointClassification<EntityRef>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if !self.asked {
             self.asked = true;
             return point_3d_classify(k, b, input, pc);
@@ -4053,7 +4114,7 @@ impl OuterLoops {
             input.options(),
             index.as_ref(),
         )
-        .map(|_| ())
+        .map(|uv| uv.is_some())
     }
 }
 
@@ -4075,7 +4136,7 @@ fn point_3d_classify(
     b: &mut Brep,
     input: &FacePointInput,
     pc: &mut crate::intersect::point_class::PointClassification<EntityRef>,
-) -> Result<()> {
+) -> Result<bool> {
     let FacePointInput {
         face,
         point,
@@ -4083,7 +4144,7 @@ fn point_3d_classify(
         intersect_boundaries,
         ..
     } = *input;
-    crate::query::face::p1::point_3d_classify(
+    crate::query::face::p1::point_3d_classify_at(
         k,
         b,
         face,
@@ -4093,6 +4154,36 @@ fn point_3d_classify(
         pc,
         input.options(),
     )
+    .map(|uv| uv.is_some())
+}
+
+/// The point of the surface of `input`'s face nearest its point, where that is farther away than
+/// its tolerance; `None` where it is not, or where the surface answers none.
+///
+/// # Errors
+///
+/// A cancellation, or an unported call.
+fn foot_past_tolerance(k: &Kernel, b: &Brep, input: &FacePointInput) -> Result<Option<Point3>> {
+    let Some(surface) = b.face(input.face)?.surface.as_ref() else {
+        return Ok(None);
+    };
+    let foot = || -> Result<Option<Point3>> {
+        let drop = surface.drop_point::<crate::topology::ObjectHandle>(
+            k,
+            input.point,
+            &surface.natural_uv_domain_with_nurb(k)?,
+            &crate::surface::surface::p5::DropPointOptions::default(),
+        )?;
+        if !drop.success {
+            return Ok(None);
+        }
+        surface.evaluate_point(k, drop.result_uv).map(Some)
+    };
+    match foot() {
+        Ok(foot) => Ok(foot.filter(|foot| foot.distance(input.point) > input.tolerance)),
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        Err(_) => Ok(None),
+    }
 }
 
 /// Geometry-only projection sequence used by `MakeEdgeInFaceWithVU`.
