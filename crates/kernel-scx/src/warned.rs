@@ -5,7 +5,7 @@ use scx_brep::op::{Mm, Removal, Removed, Warning, WarningKind};
 use solidcraft_kernel_api::{BackendError, Note, Place, PlaceOn, Vec3};
 
 use crate::body::ScxBody;
-use crate::refusal::fault;
+use crate::refusal::not_asked;
 
 /// Whether a warning is no news to the user: the body is the one asked for, within the model's
 /// resolution, and scx only says how it knows or how it closed the body.
@@ -153,5 +153,5 @@ pub(crate) fn note_at(text: &str, at: [Mm; 3]) -> Note {
 fn unsaid(what: &str, w: &Warning) -> BackendError {
     let kind = format!("{:?}", w.kind);
     let name = kind.split([' ', '{', '(']).next().unwrap_or_default();
-    fault(what, format_args!("the result comes with a warning SolidCraft has no words for ({name}), so it isn't used"))
+    not_asked(what, format_args!("the result comes with a warning SolidCraft has no words for ({name}), so the result isn't used"))
 }

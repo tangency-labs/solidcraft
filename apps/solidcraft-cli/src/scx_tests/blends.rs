@@ -3,8 +3,8 @@
 
 use solidcraft_kernel::api::history::FaceOrigin;
 use solidcraft_kernel::{
-    ChamferCorner, ChamferSide, FilletTurn, chamfer, chamfer_corner_scope, chamfer_sides, chamfers_as_before_scope, fillet, fillet_each,
-    fillet_removing,
+    ChamferCorner, ChamferSide, FilletOverflow, FilletTurn, chamfer, chamfer_corner_scope, chamfer_sides, chamfers_as_before_scope, fillet,
+    fillet_each, fillet_overflow_scope, fillet_removing,
 };
 
 use super::*;
@@ -252,6 +252,28 @@ fn a_round_with_no_room_is_too_large_on_both() {
     for (whose, made) in [("scx", by_scx(run)), ("solidcore", WorkKernel::solidcore().run(run))] {
         assert!(matches!(&made, Err(KernelError::TooLarge(_))), "{whose}: {:?}", made.map(|b| b.face_count()));
     }
+}
+
+/// A chamfer wider than the floor it runs on goes on under the wall behind on both kernels, and the wall
+/// stands over the cut: 7 by 7 by 20 halved is gone. On scx both faces it makes come from the edge picked.
+#[test]
+fn a_chamfer_wider_than_a_steps_floor_cuts_under_the_wall() {
+    let run = || {
+        let part = stepped()?;
+        let _past = fillet_overflow_scope(FilletOverflow::RollPast);
+        let made = chamfer(&part, &[v(10.0, 10.0, 20.0)], 7.0)?;
+        Ok::<_, KernelError>((part, made))
+    };
+    let (part, made) = by_scx(run).unwrap();
+    let (_, own) = WorkKernel::solidcore().run(run).unwrap();
+    for (whose, b) in [("scx", &made), ("solidcore", &own)] {
+        let volume = measure_mass(b).unwrap().volume;
+        assert!((volume - 4710.0).abs() < 1e-6, "{whose}: {volume}");
+        assert_eq!((b.face_count(), b.validity()), (9, Vec::new()), "{whose}");
+    }
+    let from = came_from(&part, &made);
+    let along = from.iter().filter(|(_, from)| from == "Generated from the edge between [[10000, 0, 20000], [10000, 20000, 20000]]");
+    assert_eq!(along.count(), 2, "{from:?}");
 }
 
 /// A chamfer that takes the whole mouth of a hole, 3 deep at the hole's axis, leaves the hole's wall the

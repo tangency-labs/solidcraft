@@ -13,14 +13,16 @@ mod warned;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use scx_blend::{BlendAsk, BlendOptions, Blended, Chamfer, EdgeOverflow, InsertError, MadeFace, Size, SurfaceExtension, TraceError, TurnChoice};
-use scx_bodyq::tight_body_box;
+use scx_blend::{
+    BlendAsk, BlendOptions, Blended, Chamfer, EdgeOverflow, InsertError, MadeFace, Size, SurfaceExtension, TraceError, TurnChoice, WallFoot,
+};
+use scx_bodyq::{Tangency, tangent_all_along, tight_body_box};
 use scx_brep::op::{NotHonoured, WarningKind};
-use scx_brep::{Brep, Changes, Document, EdgeId, Entity, FaceId, FaceSide, Origin};
+use scx_brep::{Brep, Changes, Document, EdgeId, Entity, FaceId, FaceSide, Origin, VertexId};
 use scx_num::error::ErrorKind;
 use scx_num::units::Length;
 use scx_surface::blend::Section;
-use scx_surface::same_surface;
+use scx_surface::{Surface, same_surface};
 use solidcraft_kernel_api::history::{Change, FaceOrigin, FaceProv};
 use solidcraft_kernel_api::op_values::MAX_BLEND_EDGES;
 use solidcraft_kernel_api::{
@@ -47,6 +49,7 @@ pub(crate) fn fillet_removing(
 ) -> Result<(ScxBody, Vec<Vec3>), BackendError> {
     sizes_ok(FILLET, edges, &[radius])?;
     let each = picks::edge_of_each(FILLET, body, edges)?;
+    no_rounds_meet(body, &each)?;
     let asks = [BlendAsk { edges: once(&each), size: Size::Radius(Length::from_mm(radius)), section: Section::Circle }];
     let made = blend(FILLET, body, &asks, &round_options(turn, choices)?)?;
     let gone = edges.iter().zip(&each).filter(|(_, e)| made.taken.contains(*e)).map(|(p, _)| *p).collect();
@@ -65,7 +68,9 @@ pub(crate) fn fillet_each(body: &ScxBody, edges: &[Vec3], radii: &[f64], turn: F
         return Err(BackendError::Invalid("one radius per edge".into()));
     }
     sizes_ok(FILLET, edges, radii)?;
-    let radius_of: BTreeMap<EdgeId, f64> = picks::edge_of_each(FILLET, body, edges)?.into_iter().zip(radii.iter().copied()).collect();
+    let each = picks::edge_of_each(FILLET, body, edges)?;
+    no_rounds_meet(body, &each)?;
+    let radius_of: BTreeMap<EdgeId, f64> = each.into_iter().zip(radii.iter().copied()).collect();
     // One ask for each radius, so that the rounds of one radius are one blend at their corners.
     let mut edges_of: BTreeMap<u64, Vec<EdgeId>> = BTreeMap::new();
     for (edge, radius) in radius_of {
@@ -132,7 +137,8 @@ pub(crate) fn chamfer_sides(
 /// leans most along the direction `first` names (up, where it names none), or the other one with `flip`.
 /// Along a chain of tangent edges, and across a face that edges with no such lean share, the distance
 /// stays on one side, and where nothing else says it, it goes to the first of an edge's two faces in
-/// scx's order, which was solidcore's wherever we compared them, but for an enclosed hollow.
+/// scx's order. That is solidcore's between two flat faces, but for an enclosed hollow. Beside a curved
+/// wall solidcore goes by the way the wall was swept, which isn't read here.
 fn first_faces(body: &ScxBody, edges: Vec<EdgeId>, first: FirstFace) -> Result<Vec<(EdgeId, FaceId)>, BackendError> {
     let FirstFace { along, flip, sewn_from } = first;
     if sewn_from.is_some() {
@@ -148,9 +154,11 @@ fn first_faces(body: &ScxBody, edges: Vec<EdgeId>, first: FirstFace) -> Result<V
         Ok((leans, kept))
     })?;
     // Two faces that lean alike are told apart by the surfaces they were sewn from, where a direction is
-    // given, and round an enclosed hollow by how solidcore's record lists the edge. Neither is read here.
+    // given, round an enclosed hollow by how solidcore's record lists the edge, and beside a curved wall by
+    // the way it was swept. None of them is read here.
     let alike = |&&(_, [(_, a), (_, b)]): &&(EdgeId, [(FaceId, f64); 2])| (a - b).abs() <= scx_blend::SIDES_LEAN_APART;
-    if leans.iter().filter(alike).any(|&(edge, _)| along.is_some() || in_a_hollow(body.brep(), edge)) {
+    let untold = |edge| along.is_some() || in_a_hollow(body.brep(), edge) || beside_a_curved_face(body.brep(), edge);
+    if leans.iter().filter(alike).any(|&(edge, _)| untold(edge)) {
         return Err(not_asked(CHAMFER, "both faces at an edge lean alike, so which of them takes the first distance can't be told"));
     }
     Ok(leans
@@ -158,6 +166,58 @@ fn first_faces(body: &ScxBody, edges: Vec<EdgeId>, first: FirstFace) -> Result<V
         .zip(kept)
         .map(|((edge, [(f0, _), (f1, _)]), face)| (edge, if flip { if face == f0 { f1 } else { f0 } } else { face }))
         .collect())
+}
+
+/// Whether a face at `edge` isn't flat.
+fn beside_a_curved_face(body: &Brep, edge: EdgeId) -> bool {
+    let mut faces = body.edge(edge).into_iter().flat_map(|e| e.fins()).filter_map(|fin| body.face(fin.face));
+    faces.any(|face| !matches!(face.surface(), Surface::Plane(_)))
+}
+
+/// Refuses a round at a corner where earlier rounds of `body` already meet. solidcore makes such a corner
+/// anew, as if all of them had been rounded at once, from what it keeps of the earlier rounds. A body scx
+/// holds keeps none of that, and rounded as it is its corner has another shape.
+fn no_rounds_meet(body: &ScxBody, edges: &[EdgeId]) -> Result<(), BackendError> {
+    let brep = body.brep();
+    let corners: BTreeSet<VertexId> = edges.iter().filter_map(|&e| brep.edge(e)).flat_map(|e| e.ends()).collect();
+    // The edges at each of those corners, with their faces.
+    let mut at: BTreeMap<VertexId, Vec<(EdgeId, BTreeSet<FaceId>)>> = BTreeMap::new();
+    for edge in brep.edges() {
+        for end in BTreeSet::from(edge.ends()).intersection(&corners) {
+            at.entry(*end).or_default().push((edge.id(), edge.fins().map(|fin| fin.face).collect()));
+        }
+    }
+    let curved = |f: &FaceId| brep.face(*f).is_some_and(|f| !matches!(f.surface(), Surface::Plane(_)));
+    for around in at.values() {
+        // What a mitre of two rounds looks like: an edge between two curved faces, each of which runs on
+        // smoothly into a third face at that corner.
+        let seams = around.iter().filter(|(_, faces)| faces.len() == 2 && faces.iter().all(curved));
+        for (seam, rounds) in seams {
+            let mut smooth = BTreeSet::new();
+            for (edge, faces) in around.iter().filter(|(edge, faces)| edge != seam && faces.len() == 2 && !faces.is_disjoint(rounds)) {
+                if runs_on(brep, *edge)? {
+                    smooth.extend(faces.intersection(rounds).copied());
+                }
+            }
+            if smooth == *rounds {
+                let why = "earlier rounds meet at the end of a picked edge, and that corner is to be made anew from all of them";
+                return Err(BackendError::Located { error: Box::new(not_asked(FILLET, why)), at: vec![warned::edge(body, *seam)] });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether the faces at `edge` run on smoothly into each other there. Where scx can't tell they may.
+fn runs_on(body: &Brep, edge: EdgeId) -> Result<bool, BackendError> {
+    with_cx(FILLET, &Document::default(), |cx| {
+        let mut budget = cx.budget();
+        match tangent_all_along(body, edge, picks::SMOOTH, &mut budget, cx.stop) {
+            Ok(tangency) => Ok(!matches!(tangency, Tangency::NotTangent { .. })),
+            Err(e) if matches!(e.kind(), ErrorKind::Cancelled) => Err(sorted(FILLET, e.kind(), e)),
+            Err(_) => Ok(true),
+        }
+    })
 }
 
 /// Whether `edge` is on the wall of a hollow that the material encloses.
@@ -235,7 +295,29 @@ fn blend(what: &'static str, body: &ScxBody, asks: &[BlendAsk], opts: &BlendOpti
     for &edge in asks.iter().flat_map(|a| &a.edges) {
         two_faces_at_most(what, 0, body, edge)?;
     }
-    let attempt = |opts: &BlendOptions| with_cx(what, &Document::default(), |cx| Ok(scx_blend::blend_with(body.brep(), asks, opts, cx)));
+    let run = |opts: &BlendOptions| with_cx(what, &Document::default(), |cx| Ok(scx_blend::blend_with(body.brep(), asks, opts, cx)));
+    // A chamfer that goes past a face's far edge and is wider than the floor it runs on: on solidcore it
+    // cuts on under a wall at the floor's end, and stops at a part that stands on the floor.
+    let attempt = |opts: &BlendOptions| {
+        let stopped = run(opts)?;
+        if what != CHAMFER || opts.edge_overflow != EdgeOverflow::RollPast {
+            return Ok(stopped);
+        }
+        let under = run(&BlendOptions { wall_foot: WallFoot::CutUnder, ..opts.clone() })?;
+        Ok(match (stopped, under) {
+            (Ok(stopped), Ok(under)) if stopped.done.body.same_content(&under.done.body) => Ok(stopped),
+            // Which of the two the chamfer reached isn't told, so only a body where nothing stands on a
+            // face is cut under.
+            (_, Ok(under)) if body.brep().faces().all(|f| f.loops().len() < 2) => Ok(under),
+            (Ok(_), _) => {
+                return Err(not_asked(
+                    what,
+                    "the chamfer is wider than the face beside its edge, and it can't be told whether it is to cut on under what stands behind",
+                ));
+            }
+            (Err(e), _) => Err(e),
+        })
+    };
     let several_sizes = asks.iter().any(|a| matches!(a.size, Size::Chamfer(Chamfer::Distances { .. } | Chamfer::DistanceAngle { .. })));
     let refused = |e: &InsertError| refusal::of(what, several_sizes, body, e);
     let (blended, gave_up_edge) = match attempt(opts)? {

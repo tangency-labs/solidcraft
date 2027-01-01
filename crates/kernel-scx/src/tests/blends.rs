@@ -136,8 +136,41 @@ fn a_chamfer_that_only_touches_a_hollow_is_refused() {
     }
 }
 
-/// A round of half the rod's radius touches the rod's axis. The neutral model has no form for that
-/// surface, so the round is refused, and no body comes out that nothing could show.
+/// A round at the end of a mitre of two earlier rounds is refused with the place, as solidcore makes that
+/// corner anew from all three. One at the end of a single earlier round is built, and so is one at the other
+/// end of the box.
+#[test]
+fn a_round_where_earlier_rounds_meet_is_refused() {
+    let (body, beside) = (made(BOX), v(6.0, 22.0, 33.0));
+    let two = rounded(&*body, &[TOP_EDGE, beside], &[2.0, 2.0], BlendChoices::default()).unwrap();
+    for radius in [1.0, 2.0, 3.0] {
+        let e = rounded(&*two, &[UPRIGHT], &[radius], BlendChoices::default()).unwrap_err();
+        let BackendError::Located { error, at } = e else { panic!("{radius}: {e:?}") };
+        assert!(matches!(&*error, BackendError::Failed(why) if why.contains("earlier rounds meet")), "{error:?}");
+        assert!(matches!(at[..], [Place { edge: Some(_), .. }]), "{at:?}");
+        let gone = ScxKernel.fillet_removing(&*two, &[UPRIGHT], radius, FilletTurn::Mitre, &BlendChoices::default()).expect("scx takes it");
+        assert!(gone.is_err(), "{radius}");
+    }
+    rounded(&*two, &[v(1.0, 2.0, 18.0)], &[1.0], BlendChoices::default()).unwrap();
+    let one = rounded(&*body, &[TOP_EDGE], &[2.0], BlendChoices::default()).unwrap();
+    rounded(&*one, &[UPRIGHT], &[1.0], BlendChoices::default()).unwrap();
+}
+
+/// The edge between a shaft's wall and a flat on it: both faces lean alike, and solidcore goes by the way
+/// the wall was swept, so two distances are refused there. Equal ones are built.
+#[test]
+fn beside_a_curved_wall_the_first_distance_is_not_told() {
+    let shaft = Primitive::Cylinder { base: Vec3::ZERO, axis: Vec3::Z, radius: 10.0, height: 20.0 };
+    let body = combined(shaft, Primitive::Box { a: v(-20.0, 6.0, -1.0), b: v(20.0, 20.0, 21.0) }, BoolOp::Cut).unwrap().unwrap();
+    for x in [8.0, -8.0] {
+        let e = sides(&*body, v(x, 6.0, 10.0), FirstFace::default()).unwrap_err();
+        assert!(matches!(&e, BackendError::Failed(why) if why.contains("lean alike")), "{x}: {e:?}");
+        ScxKernel.chamfer(&*body, &[v(x, 6.0, 10.0)], 1.0, &BlendChoices::default()).expect("scx takes it").unwrap();
+    }
+}
+
+/// A round of half the rod's radius is part of a torus that touches its own axis. scx doesn't write that
+/// surface in the neutral model yet, so the round is refused, and no body comes out that nothing could show.
 #[test]
 fn a_round_that_can_not_be_handed_on_is_refused() {
     let rod = made(Primitive::Cylinder { base: Vec3::ZERO, axis: Vec3::Z, radius: 4.0, height: 15.0 });
