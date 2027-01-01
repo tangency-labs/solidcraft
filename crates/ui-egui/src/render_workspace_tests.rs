@@ -17414,14 +17414,14 @@ fn render_workspace_decal_gpu_images_include_face_decals_only() {
 fn cover_with_an_image() -> Harness {
     let mut h = Harness::new();
     h.app.run("solid.box", json!({"length": 120, "width": 90, "height": 4, "corner": [0, 0, 0], "body_name": "Cover"})).unwrap();
-    h.app.run("solid.cylinder", json!({"center": [80, 50, -1], "diameter": 20, "height": 10, "operation": "cut"})).unwrap();
+    h.app.run("solid.cylinder", json!({"base": [80, 50, -1], "radius": 10, "height": 10, "operation": "cut"})).unwrap();
     let path = h.dir.join("stripes.png");
     image::RgbaImage::from_fn(4, 4, |x, y| image::Rgba([if x == 0 { 40 } else { 220 }, if y == 0 { 40 } else { 200 }, 60, 255])).save(&path).unwrap();
     h.app.run("render.scene", json!({})).unwrap();
     h.app
         .run(
             "render.surface.import",
-            json!({"name": "Cover", "set": {"width": 64, "height": 64, "job": {"method": "gpu_path", "options": {}}},
+            json!({"name": "Cover", "set": {"width": 64, "height": 64, "job": {"method": "cpu_raytrace", "options": {}}},
                 "body_index": 0, "body_name": "Cover", "frame": {"origin": [0, 0, 4], "u": [30, 0, 0], "v": [0, 60, 0]},
                 "maps": {"base_color_srgb": {"path": path}},
                 "provenance": {"author": "Test", "source": "synthetic", "license": "CC0-1.0"}}),
@@ -17431,7 +17431,9 @@ fn cover_with_an_image() -> Harness {
     h.app.render_workspace.view.name = "Cover".into();
     setups::load(&mut h.app);
     h.app.render_workspace.view.live_paused = true;
-    h.step(&json!({"call": "ui.view", "params": {"view": "top"}})).unwrap();
+    for view in ["top", "fit"] {
+        h.step(&json!({"call": "ui.view", "params": {"view": view}})).unwrap();
+    }
     h.settle();
     h
 }
@@ -17467,6 +17469,14 @@ fn a_surface_is_placed_by_picks_and_handles_and_saved_in_one_undo_step() {
         h.step(&json!({"click": {"world": corner}})).unwrap();
         h.settle();
     }
+    // The live picture is asked for with it, and the open shot keeps what is saved.
+    let form = crate::dialogs_surface_place::form(h.app.dialog.as_ref().unwrap()).unwrap();
+    let solved = form.solved().unwrap_or_else(|| panic!("{:?}", form.refusal()));
+    let drawn = serde_json::to_string(&solved.1.local_frame).unwrap();
+    let request = live::asked(&mut h.app).unwrap().to_string();
+    let same: serde_json::Value = serde_json::from_str(&drawn).unwrap();
+    assert!(request.contains(&same.to_string()), "{same} is not in {request}");
+    assert_eq!(h.app.render_workspace.view.draft.surfaces, h.app.session.doc.render.setups["Cover"].surfaces);
     let (_, u, v) = placing(&h);
     assert!(u.dist(Vec3::new(24.0, 18.0, 0.0)) < 1e-9 && v.dist(Vec3::new(-36.0, 48.0, 0.0)) < 1e-9, "{u:?} {v:?}");
 
@@ -17521,7 +17531,9 @@ fn cancelling_a_surface_placement_leaves_everything_and_a_useless_pick_says_why(
     h.settle();
     assert!(error(&h).unwrap().contains("square to the mapping plane"), "{:?}", error(&h));
     h.app.dialog.as_mut().unwrap().inputs[1].items.clear();
+    h.settle();
     // The marker is dragged onto the cover, and its place follows the pointer.
+    assert_eq!(placing(&h).0, Vec3::new(0.0, 0.0, 4.0), "{:?}", error(&h));
     let marker = h.at(&json!({"handle": "surface_place:position"})).unwrap();
     let to = h.at(&json!({"world": [30, 40, 4]})).unwrap();
     h.step(&json!({"drag": [marker, to], "steps": 12})).unwrap();
@@ -17542,4 +17554,53 @@ fn cancelling_a_surface_placement_leaves_everything_and_a_useless_pick_says_why(
     h.settle();
     assert!(h.app.dialog.is_none());
     assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), (before, undo));
+}
+
+#[test]
+fn edges_are_picked_in_the_render_workspace_only_while_a_surface_is_placed() {
+    let mut h = cover_with_an_image();
+    let edge_at = |h: &mut Harness, world: [f64; 3]| {
+        let at = h.at(&json!({"world": world})).unwrap();
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        let hits = crate::viewport::pick(&h.app, &proj, egui::pos2(at[0] as f32, at[1] as f32));
+        hits.iter().any(|hit| matches!(hit, crate::viewport::Hit::Edge { .. }))
+    };
+    let rim = [80.0, 60.0, 4.0];
+    assert!(!edge_at(&mut h, rim), "a click in Render takes a face");
+    let target = h.app.session.doc.render.setups["Cover"].surfaces.iter().next().unwrap().target.clone();
+    h.app.dialog = Some(crate::dialogs_surface_place::start(&h.app, Some(&target)).unwrap());
+    h.settle();
+    assert!(edge_at(&mut h, rim));
+    h.app.dialog = None;
+    h.settle();
+    assert!(!edge_at(&mut h, rim));
+}
+
+#[test]
+fn a_surface_placement_has_the_design_s_unit_and_says_when_there_is_nothing_to_place() {
+    let mut h = cover_with_an_image();
+    h.app.run("document.units", json!({"units": "in"})).unwrap();
+    h.app.start("render.surface.place");
+    h.settle();
+    let form = crate::dialogs_surface_place::form(h.app.dialog.as_ref().unwrap()).unwrap();
+    assert!(form.repeat[0].starts_with("1.181"), "30 mm in inches: {:?}", form.repeat);
+    assert!((placing(&h).1.len() - 30.0).abs() < 1e-9, "opening the window asks for no change");
+    crate::dialogs_surface_place::type_repeat(h.app.dialog.as_mut().unwrap(), "2");
+    h.settle();
+    assert!((placing(&h).1.len() - 50.8).abs() < 1e-9);
+    h.app.dialog = None;
+    // An axis and a plane selected before the command are in their fields: the Render workspace has
+    // no Browser to pick them from.
+    h.app.session.selection =
+        vec![solidcraft_engine::Sel::Axis { name: "Y".into(), feature: None }, solidcraft_engine::Sel::Plane { name: "XY".into(), feature: None }];
+    h.app.start("render.surface.place");
+    h.settle();
+    let filled: Vec<usize> = h.app.dialog.as_ref().unwrap().inputs.iter().map(|input| input.items.len()).collect();
+    assert_eq!(filled, [0, 1, 1]);
+    assert!(placing(&h).1.dist(Vec3::new(0.0, 30.0, 0.0)) < 1e-9, "{:?}", placing(&h).1);
+    h.app.dialog = None;
+    let target = h.app.session.doc.render.setups["Cover"].surfaces.iter().next().unwrap().target.clone();
+    h.app.run("render.library.surface.unbind", json!({"name": "Cover", "target": target})).unwrap();
+    h.settle();
+    assert!(crate::dialogs_surface_place::start(&h.app, None).is_err());
 }

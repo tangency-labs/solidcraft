@@ -3877,7 +3877,8 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         if app.cam != camera_before_input || app.viewport.trackpad_gesture || (input.mode.is_some() && ui.input(|i| i.pointer.any_down())) {
             live::hold_navigation(app);
         }
-        let geometry_current = live::picking_current(app);
+        let placing = crate::dialogs_surface_place::open(app);
+        let geometry_current = live::picking_current(app) || (placing && live::shows_this_view(app));
         let image_inside = input.inside && input.hover.is_some_and(|point| rect.contains(point));
         // The wheel, the trackpad and the pinch move the view under a pointer that stays
         // where it is: the face under it keeps its highlight while the view moves (#2130).
@@ -3909,14 +3910,15 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                 }
             })
             .unwrap_or_default();
-        let candidate = assign::candidate(app, &hits, input.mods);
+        // A surface being placed takes the faces, edges and corners its active input asks for.
+        let candidate = if placing { crate::viewport::dialog_candidate(app, &drawn_hits(hits)) } else { assign::candidate(app, &hits, input.mods) };
         // The view moved under a still pointer: the highlight under it stays on the face
         // it was on instead of going off (#2130). It is picked again when the gesture ends.
         if !(hover_frozen && image_inside) {
             app.viewport.hover = candidate.as_ref().map(|(hit, _)| hit.clone());
         }
-        let assigning = assign::input(app, ui, &response, candidate.as_ref(), image_inside && !navigating && geometry_current);
-        if !assigning && image_inside && !navigating {
+        let assigning = !placing && assign::input(app, ui, &response, candidate.as_ref(), image_inside && !navigating && geometry_current);
+        if !assigning && !placing && image_inside && !navigating {
             assign::hover_tooltip(app, &response, candidate.as_ref());
         }
         if !assigning && response.clicked_by(egui::PointerButton::Primary) && image_inside && !navigating && geometry_current {
@@ -3924,9 +3926,14 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                 crate::tool_modifiers::Held::from_modifiers(input.mods),
                 app.preferences.selection_shift_add_only,
             );
-            crate::viewport::select(app, candidate.as_ref().map(|(_, sel)| sel.clone()), add, toggle);
+            match &candidate {
+                Some((hit, sel)) if placing => crate::viewport::dialog_pick_with_add(app, hit, sel.clone(), false),
+                _ if placing => {}
+                _ => crate::viewport::select(app, candidate.as_ref().map(|(_, sel)| sel.clone()), add, toggle),
+            }
         }
         if response.secondary_clicked()
+            && !placing
             && let Some((crate::viewport::Hit::Face { body, .. }, _)) = &candidate
         {
             if let Some(candidate) = &candidate {
@@ -3947,15 +3954,28 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     );
     if live::has_picture(app) && (!tiled(app) || live::picking_current(app)) {
         live::paint(app, ui, rect);
-        if live::picking_current(app) {
+        if live::picking_current(app) || (crate::dialogs_surface_place::open(app) && live::shows_this_view(app)) {
             paint_product_feedback(app, ui, rect, app.cam);
         }
     } else {
         paint_product(app, ui, rect, app.cam, None);
     }
+    if crate::dialogs_surface_place::open(app) {
+        // The outline of one repeat and the handles, as the model view draws a tool's.
+        let proj = crate::viewport::projection(app, rect);
+        let painter = ui.painter().with_clip_rect(viewport.intersect(ui.clip_rect()));
+        crate::canvas::show(app, ui, &painter, &proj);
+    }
     if !app.viewport.card {
         shot::overlay(app, ui, viewport);
     }
+}
+
+/// The hits Render draws: its picture has no origin axes, planes or sketches to click.
+fn drawn_hits(mut hits: Vec<crate::viewport::Hit>) -> Vec<crate::viewport::Hit> {
+    use crate::viewport::Hit;
+    hits.retain(|hit| matches!(hit, Hit::Face { .. } | Hit::Edge { .. } | Hit::Vertex { .. }));
+    hits
 }
 
 fn product_projection(camera: Camera, radius: f64, canvas: egui::Rect, image: Option<egui::Rect>) -> solidcraft_viewport::Mat4 {

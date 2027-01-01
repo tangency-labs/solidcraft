@@ -774,6 +774,8 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         return;
     }
     if matches!(d.kind, Kind::SurfacePlace(_)) {
+        // (a pick made in this frame shows in it: the window is drawn after the canvas)
+        crate::dialogs_surface_place::sync(app, &mut d);
         crate::dialogs_surface_place::overlay(painter, proj, &d);
     }
     // An Opening's layout, from its preview's reply: over the canvas, as the other picks show.

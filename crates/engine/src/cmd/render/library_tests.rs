@@ -365,8 +365,8 @@ fn turned_cover() -> (Session, [solidcraft_doc::render_surface::RenderBodyTarget
     let (_, path, _, mut input) = custom_surface_fixture();
     let mut s = Session::default();
     let component = s.execute("component.create", &json!({"name":"Cover part","grounded":false})).unwrap();
-    s.execute("solid.box", &json!({"length":120,"width":90,"height":4,"body_name":"Cover"})).unwrap();
-    s.execute("solid.cylinder", &json!({"center":[90,50,-1],"diameter":12,"height":10,"operation":"cut"})).unwrap();
+    s.execute("solid.box", &json!({"length":120,"width":90,"height":4,"corner":[0,0,0],"body_name":"Cover"})).unwrap();
+    s.execute("solid.cylinder", &json!({"base":[90,50,-1],"radius":6,"height":10,"operation":"cut"})).unwrap();
     s.execute("component.activate", &json!({"component":0})).unwrap();
     s.execute("occurrence.copy", &json!({"component":component["component"],"translate":[300,0,0]})).unwrap();
     s.execute("occurrence.move", &json!({"occurrence":component["occurrence"],"axis":[0,0,1],"angle":std::f64::consts::FRAC_PI_2})).unwrap();
@@ -488,6 +488,13 @@ fn a_pattern_is_turned_mirrored_and_kept_in_the_design_without_touching_the_rest
     assert!(seen(&s));
     s.execute("occurrence.move", &json!({"occurrence":occurrence,"axis":[0,0,1],"angle":0.5})).unwrap();
     assert!(seen(&s), "the part moves through a pattern kept in the design");
+    // An export has images on the bodies themselves. The part stands 90 degrees and 0.5 rad from
+    // where it was made, so U = (0, 20) runs along 20 (cos 0.5, -sin 0.5) in it: -0.5 rad from X.
+    let mut warnings = Vec::new();
+    let plans = super::super::surface_bindings::export_plans(&s, "Cover", "test", &mut warnings).unwrap();
+    assert!(warnings.is_empty() && plans.len() == 2, "{warnings:?}");
+    let turned = [20.0 * 0.5_f64.det_cos(), -20.0 * 0.5_f64.det_sin(), 0.0];
+    assert!(plans.iter().any(|plan| plan.u.iter().zip(turned).all(|(a, b)| (a - b).abs() < 1e-9)), "{turned:?}");
     s.execute("render.surface.place", &ask(json!({"space":"part"}))).unwrap();
     let back = s.execute("render.surface.place", &ask(json!({"preview":true}))).unwrap();
     near(serde_json::from_value(back["frame"]["u"].clone()).unwrap(), [0.0, 20.0, 0.0]);

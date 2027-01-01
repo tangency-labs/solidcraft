@@ -39,6 +39,9 @@ there; its two repeats are lengths. The live picture, the outline of one repeat 
 it before OK, Cancel leaves everything as it was, and OK is one undo step. The maps, their hashes,
 the other bodies and the other shots don't change.
 
+The Render workspace lists no axes and construction planes: select one in the Design workspace, then
+start the command, and it is in its field.
+
 The picks are read from the exact model. One that gives no place or direction (a straight edge as the
 origin, a line square to the mapping plane, twice the same point) is refused and says why.
 

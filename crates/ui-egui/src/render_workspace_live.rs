@@ -365,6 +365,13 @@ fn request(app: &mut SolveApp) -> Result<Value, String> {
     }
     result
 }
+
+/// What the live picture would be asked for now.
+#[cfg(test)]
+pub(super) fn asked(app: &mut SolveApp) -> Result<Value, String> {
+    request(app)
+}
+
 fn target(request: &Value) -> u32 {
     let samples = request
         .pointer("/settings/job/options/progressive/samples_per_pixel")
@@ -602,6 +609,12 @@ fn picture_current(app: &SolveApp) -> bool {
 pub(crate) fn picking_current(app: &SolveApp) -> bool {
     let state = &app.render_workspace.live;
     !enabled(app) || state.picture.is_none() || picture_current(app)
+}
+/// Whether the picture on screen, if there is one, shows the model from where the camera stands.
+/// While a surface is placed the model stays as it is, so it can be picked on a picture that still
+/// has the pattern's last place.
+pub(crate) fn shows_this_view(app: &SolveApp) -> bool {
+    !has_picture(app) || app.render_workspace.live.picture.as_ref().is_some_and(|picture| picture.camera == app.cam)
 }
 /// Terminal status precedes native cleanup. Live admission waits for that final work too.
 pub(super) fn drain_final(app: &mut SolveApp, handle: JobHandle) {
