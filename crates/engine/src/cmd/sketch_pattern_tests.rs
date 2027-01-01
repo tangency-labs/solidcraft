@@ -2105,3 +2105,125 @@ fn undo_after_another_tool_finishes_a_patterned_seed_keeps_the_copies() {
     }
     assert_eq!(s.doc.sketch(1).unwrap().groups[0].curves, ["original"]);
 }
+
+/// What the last feature built: the volumes of the bodies, its error and its warning.
+fn last_built(s: &Session) -> (Vec<f64>, Option<String>, Option<String>) {
+    let built = s.model.result(s.doc.features.last().unwrap().id).unwrap();
+    let volumes = s.model.state().bodies.iter().map(|body| body.body.volume_at(1e-9).unwrap()).collect();
+    (volumes, built.error.clone(), built.warning.clone())
+}
+
+/// A feature keeps the region it was picked on when a parameter changes the number of copies in a
+/// sketch pattern along its outline or in its holes (#29098). More copies need no warning. Fewer
+/// give one that names the curves that are gone, since the pick cannot tell a copy from a curve
+/// somebody deleted. Back at 10 the copies are new curves, so holes keep that warning (an outline is
+/// not found then). Before, a disc with notches picked with 10 of them kept 10 at a count of 13 (the
+/// new ones were filled in), and failed at 3.
+///
+/// The notches are circles of radius 2 centred on the disc's rim (radius 20). Each takes off the
+/// lens of the two circles, whose centres are 20 apart:
+/// 4 acos(1/20) + 400 acos(199/200) - sqrt(2 * 2 * 38 * 42) / 2. The holes, of radius 1.5, take off
+/// 2.25 π each, from the disc and from an ellipse with half axes 30 and 20.
+#[test]
+fn an_extrude_keeps_its_region_when_a_sketch_pattern_gets_more_or_fewer_copies() {
+    use std::f64::consts::PI;
+    let lens = 4.0 * 0.05f64.det_acos() + 400.0 * 0.995f64.det_acos() - 0.5 * (2.0f64 * 2.0 * 38.0 * 42.0).sqrt();
+    let hole = 2.25 * PI;
+    let disc = |s: &mut Session| {
+        run(s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20, "id": "rim"}));
+    };
+    let ellipse = |s: &mut Session| {
+        run(s, "sketch.ellipse", json!({"center": [0, 0], "major": [30, 0], "minor_radius": 20}));
+    };
+    type Outline<'a> = &'a dyn Fn(&mut Session);
+    let notch = json!({"center": [20, 0], "radius": 2, "id": "seed"});
+    let cases: [(&str, Outline, f64, serde_json::Value, f64); 4] = [
+        ("notched disc", &disc, 400.0 * PI, notch.clone(), lens),
+        ("disc with grouped notches", &disc, 400.0 * PI, notch, lens),
+        ("disc with holes", &disc, 400.0 * PI, json!({"center": [14, 0], "radius": 1.5, "id": "seed"}), hole),
+        ("ellipse with holes", &ellipse, 600.0 * PI, json!({"center": [14, 0], "radius": 1.5, "id": "seed"}), hole),
+    ];
+    for (name, outline, whole, seed, each) in cases {
+        let mut s = new_sketch();
+        run(&mut s, "parameters.add", json!({"name": "Teeth", "expression": "10", "unit": ""}));
+        outline(&mut s);
+        run(&mut s, "sketch.circle.center", seed);
+        let grouped = name.contains("grouped").then(|| run(&mut s, "sketch.group.make", json!({"curves": ["seed"], "scale": "fixed"})));
+        let entity = grouped.map_or_else(|| json!("seed"), |made| made["group"].clone());
+        run(&mut s, "sketch.pattern.circular", json!({"entities": [entity], "center": [0, 0], "count": "Teeth"}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"profiles": [{"point": [0, 0]}], "distance": 5}));
+        let back = name.contains("with holes").then_some((10, true));
+        for (count, said) in [(10, false), (13, false), (24, false), (10, false), (7, true), (3, true)].into_iter().chain(back) {
+            run(&mut s, "parameters.change", json!({"name": "Teeth", "expression": count.to_string()}));
+            let (volumes, error, warning) = last_built(&s);
+            assert_eq!((error, volumes.len()), (None, 1), "{name}, {count} copies");
+            // A pick of the disc with holes is saved by its rim alone, which has not changed.
+            let said = said && name != "disc with holes";
+            assert_eq!(warning.is_some_and(|text| text.contains("`c9` no longer on it")), said, "{name}, {count} copies");
+            let want = 5.0 * (whole - f64::from(count) * each);
+            assert!((volumes[0] - want).abs() < 1e-6 * want, "{name}, {count} copies: {volumes:?} mm³, {want} by hand");
+        }
+    }
+}
+
+/// A line across a notched disc, deleted: the notches of the other half would come in, and the whole
+/// disc is not the half that was picked, so the extrude fails and builds nothing (#29098). The lower
+/// part, 1 mm thick, is the disc of radius 20 below y = 5 less six lenses: 789.32 mm³.
+#[test]
+fn a_line_deleted_between_two_halves_of_a_notched_disc_does_not_build_the_whole_disc() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20, "id": "rim"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [20, 0], "radius": 2, "id": "seed"}));
+    run(&mut s, "sketch.line", json!({"points": [[-30, 5], [30, 5]], "ids": ["across"]}));
+    run(&mut s, "sketch.pattern.circular", json!({"entities": ["seed"], "center": [0, 0], "count": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"profiles": [{"point": [0, -5]}], "distance": 1}));
+    let (volumes, error, warning) = last_built(&s);
+    assert_eq!((volumes.len(), error, warning), (1, None, None));
+    assert!((volumes[0] - 789.32).abs() < 0.01, "{volumes:?}");
+
+    run(&mut s, "sketch.edit", json!({"sketch": "Sketch1"}));
+    run(&mut s, "sketch.delete", json!({"entities": ["across"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let (volumes, error, _) = last_built(&s);
+    assert!(volumes.is_empty(), "{volumes:?}");
+    assert!(error.is_some_and(|text| text.contains("is bounded by exactly the curves")));
+}
+
+/// A deleted curve that is no copy, where no copy comes in: the extrude takes the region that is
+/// left and names the curve, for it may not be what was wanted (#29098). First the middle hole of an
+/// ellipse (half axes 30 and 20, the hole of radius 3) beside a patterned circle that is not on it:
+/// 600 π - 9 π, then 600 π. Then the line across a disc of radius 20 with all four notches on the
+/// picked side: the whole disc less four lenses, 1256.64 - 4 * 6.15 = 1232.04 mm³.
+#[test]
+fn a_deleted_curve_beside_a_sketch_pattern_is_named_when_an_extrude_goes_on_without_it() {
+    use std::f64::consts::PI;
+    let mut plate = new_sketch();
+    run(&mut plate, "sketch.ellipse", json!({"center": [0, 0], "major": [30, 0], "minor_radius": 20}));
+    run(&mut plate, "sketch.circle.center", json!({"center": [0, 0], "radius": 3, "id": "gone"}));
+    run(&mut plate, "sketch.circle.center", json!({"center": [60, 0], "radius": 1.5, "id": "seed"}));
+    run(&mut plate, "sketch.pattern.circular", json!({"entities": ["seed"], "center": [0, 0], "count": 10}));
+
+    let mut disc = new_sketch();
+    run(&mut disc, "sketch.circle.center", json!({"center": [0, 0], "radius": 20, "id": "rim"}));
+    run(&mut disc, "sketch.circle.center", json!({"center": [20, 0], "radius": 2, "id": "seed"}));
+    run(&mut disc, "sketch.line", json!({"points": [[-30, -5], [30, -5]], "ids": ["gone"]}));
+    run(&mut disc, "sketch.pattern.circular", json!({"entities": ["seed"], "center": [0, 0], "count": 4, "angle": 180}));
+
+    for (name, mut s, before, after) in [("ellipse", plate, Some(591.0 * PI), 600.0 * PI), ("disc", disc, None, 1232.04)] {
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"profiles": [{"point": [10, 0]}], "distance": 1}));
+        let (volumes, error, warning) = last_built(&s);
+        assert_eq!((volumes.len(), error, warning), (1, None, None), "{name}");
+        assert!(before.is_none_or(|want| (volumes[0] - want).abs() < 1e-6 * want), "{name}: {volumes:?}");
+
+        run(&mut s, "sketch.edit", json!({"sketch": "Sketch1"}));
+        run(&mut s, "sketch.delete", json!({"entities": ["gone"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let (volumes, error, warning) = last_built(&s);
+        assert_eq!((volumes.len(), error), (1, None), "{name}");
+        assert!((volumes[0] - after).abs() < 0.01, "{name}: {volumes:?}, {after} by hand");
+        assert!(warning.as_ref().is_some_and(|text| text.contains("(`gone` no longer on it)")), "{name}: {warning:?}");
+    }
+}

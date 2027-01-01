@@ -638,9 +638,10 @@ fn shortest_face_edge(ex: &Exchange, reader: &Reader<'_>, face: u64) -> Option<f
 }
 
 /// A solid's smallest feature, and what it is for its notes: its shortest edge
-/// ([`shortest_edge`]) or its narrowest strip ([`narrowest_strip`]), whichever is smaller.
+/// ([`shortest_edge`]) or its narrowest strip ([`narrowest_strip`], [`narrowest_ruled_strip`]),
+/// whichever is smaller.
 fn smallest_feature(brep: &Brep) -> (f64, &'static str) {
-    let (shortest, narrowest) = (shortest_edge(brep), narrowest_strip(brep));
+    let (shortest, narrowest) = (shortest_edge(brep), narrowest_strip(brep).min(narrowest_ruled_strip(brep)));
     if narrowest < shortest { (narrowest, "faces as narrow as") } else { (shortest, "edges as short as") }
 }
 
@@ -724,6 +725,66 @@ fn narrowest_strip(brep: &Brep) -> f64 {
                 let turn = norm(sub(na, nb)).min(norm(sub(na, scale(nb, -1.0))));
                 let apart = norm(sub(fa.origin, fb.origin)) + (ra - rb).abs() + ra.max(rb) * turn;
                 if apart > 0.0 && apart < narrowest {
+                    narrowest = apart;
+                }
+            }
+        }
+    }
+    narrowest
+}
+
+/// The narrowest strip any face has between two straight edges, measured at its widest: the
+/// distance of one line from the other where they run side by side, over every two line edges with
+/// one edge between them in a loop (a narrow round's two long sides and its end). The ends of such
+/// a strip may be cut on a slant and be far longer than it is wide, so its edges do not tell its
+/// width (issue #40245: a round 0.0105 mm wide whose shortest edge is 0.0844 mm). The two sides run
+/// side by side over more than their distance, and the edge between them runs from one to the
+/// other across the strip: its middle lies no further from either line than they lie apart, and
+/// between its own ends along them, which the rim of a nearly whole cylinder or disc, its two
+/// rulings or radii as near each other, does not. Infinite when
+/// no loop has such a pair; one no wider than [`MIN_TOLERANCE`], which no read tells apart, is none.
+fn narrowest_ruled_strip(brep: &Brep) -> f64 {
+    // A line edge's ends.
+    let line = |u: &brep::OrientedEdge| -> Option<(Vec3, Vec3)> {
+        let e = brep.edges.get(u.edge as usize).filter(|e| matches!(e.curve, BCurve::Line { .. }))?;
+        let [a, b] = e.vertices.map(|v| brep.vertices.get(v as usize).map(|v| v3(v.point)));
+        Some((a?, b?))
+    };
+    let mut narrowest = f64::INFINITY;
+    for f in &brep.faces {
+        for l in &f.loops {
+            let brep::Loop::Edges { edges: uses } = l else { continue };
+            for ((a, end), b) in uses.iter().zip(uses.iter().cycle().skip(1)).zip(uses.iter().cycle().skip(2)) {
+                // (a seam is one edge, used twice)
+                if a.edge == b.edge {
+                    continue;
+                }
+                let (Some((p, q)), Some((from, to))) = (line(a), line(b)) else { continue };
+                let (Some(along), Some(own)) = ((to - from).normalized(), (q - p).normalized()) else { continue };
+                // The stretch of `a` beside `b`, by their places along `b`.
+                let (s, t) = ((p - from).dot(along), (q - from).dot(along));
+                let (lo, hi) = (s.min(t).max(0.0), s.max(t).min((to - from).len()));
+                if !(hi > lo) {
+                    continue;
+                }
+                let off = |x: Vec3, on: Vec3, along: Vec3| (x - on).cross(along).len();
+                let at = |x: f64| p + (q - p) * ((x - s) / (t - s));
+                let apart = off(at(lo), from, along).max(off(at(hi), from, along));
+                if !(apart > MIN_TOLERANCE && apart < narrowest && hi - lo > apart) {
+                    continue;
+                }
+                let Some(end) = brep.edges.get(end.edge as usize) else { continue };
+                // Square across the strip, its end is as long as the strip is wide: a short edge.
+                let [Some(v), Some(z)] = end.vertices.map(|v| brep.vertices.get(v as usize)) else { continue };
+                if !(apart < v3(v.point).dist(v3(z.point)) * (1.0 - 1e-9)) {
+                    continue;
+                }
+                let middle =
+                    CurveEval::new(end.nurbs.as_deref().unwrap_or(&end.curve)).ok().and_then(|c| c.point(0.5 * (end.interval[0] + end.interval[1])));
+                let Some(m) = middle else { continue };
+                let [v, m_at, z] = [v3(v.point), m, v3(z.point)].map(|x| (x - from).dot(along));
+                let between = m_at >= v.min(z) - apart && m_at <= v.max(z) + apart;
+                if between && off(m, from, along).max(off(m, p, own)) <= apart * (1.0 + 1e-6) {
                     narrowest = apart;
                 }
             }
@@ -1029,7 +1090,7 @@ fn read_at_joined<'a>(
         skipped |= any;
         shells.push(faces);
         if let Ok((listed, _)) = shell_faces(ex, s) {
-            expected.extend(listed.into_iter().map(|f| (f, b.face_entity(f, 0))));
+            expected.extend(listed.into_iter().map(|f| (f, face_entity(ex, f, 0))));
         }
     }
     // Check provenance after all cleanup, including faces deliberately left out by a
@@ -1121,13 +1182,18 @@ pub struct FaceRead {
     /// The face's edges the file writes as an arc's chord, read as the arc, each its EDGE_CURVE,
     /// for [`chords_note`].
     pub chords: Vec<u64>,
+    /// How many more times the solid's shells list the face (a shell listed again lists its
+    /// faces again): it is read once.
+    pub again: usize,
 }
 
 /// Each face of a solid item read on its own, as a one-face surface body: what can still be
 /// shown of a solid that cannot be read whole, or whose body the kernel refuses. A face is read
 /// as [`read_solid_with`] reads it, with its own edges and vertices (so its tolerances cover its
 /// own gaps only) but the curves its item has for them ([`Builder::item_chord_arcs`]); a face that
-/// cannot be read on its own says why and the others are still read.
+/// cannot be read on its own says why and the others are still read. A face the shells list more
+/// than once is read once, at its first use ([`FaceRead::again`]), so the work follows the faces the
+/// file has, not how often they are listed.
 pub fn read_faces_with(ex: &Exchange, item: u64, context: units::Context, trims: &dyn Trims) -> R<Vec<FaceRead>> {
     let (shells, _) = item_shells(ex, item)?;
     let mut reader = Reader::new(ex, context.units);
@@ -1136,12 +1202,28 @@ pub fn read_faces_with(ex: &Exchange, item: u64, context: units::Context, trims:
     let edge_partners = EdgePartners::new();
     let arcs = Builder::new(ex, &mut reader, tolerance(&context), &mut budget, Some(trims), &edge_partners).item_chord_arcs(&shells);
     let arcs = std::sync::Arc::new(arcs);
+    let mut read_at: HashMap<u64, usize> = HashMap::new();
+    let mut listed = 0usize;
     for s in shells {
+        if solidcore_ops::cancel::is_cancelled() {
+            return Err("STEP import cancelled".into());
+        }
         let (faces, flip) = shell_faces(ex, s)?;
+        listed = listed.saturating_add(faces.len());
+        if listed > MAX_FILE_FACES {
+            return Err(format!("shells that list more than {MAX_FILE_FACES} faces"));
+        }
         for f in faces {
+            let entity = face_entity(ex, f, 0).unwrap_or(f);
+            if let Some(first) = read_at.get(&entity).and_then(|&at| out.get_mut(at)) {
+                let first: &mut FaceRead = first;
+                first.again += 1;
+                continue;
+            }
             if out.len() >= MAX_FACES {
                 return Err(format!("more than {MAX_FACES} faces"));
             }
+            read_at.insert(entity, out.len());
             let mut b = Builder::new(ex, &mut reader, tolerance(&context), &mut budget, Some(trims), &edge_partners);
             b.chords = std::sync::Arc::clone(&arcs);
             let made = b.face(f, 0);
@@ -1149,8 +1231,8 @@ pub fn read_faces_with(ex: &Exchange, item: u64, context: units::Context, trims:
             let read = made.and_then(|(face, forward)| b.finish_alone(item, (face, forward != flip)));
             let named = |m: String| if m.starts_with(&format!("face #{f}")) { m } else { format!("face #{f}: {m}") };
             out.push(match read {
-                Ok(s) => FaceRead { face: s.face_origin.first().copied().unwrap_or(f), record: Ok(s.brep), carried, chords },
-                Err(m) => FaceRead { face: f, record: Err(named(m)), carried: Vec::new(), chords: Vec::new() },
+                Ok(s) => FaceRead { face: s.face_origin.first().copied().unwrap_or(f), record: Ok(s.brep), carried, chords, again: 0 },
+                Err(m) => FaceRead { face: f, record: Err(named(m)), carried: Vec::new(), chords: Vec::new(), again: 0 },
             });
         }
     }
@@ -2201,7 +2283,7 @@ impl<'b, 'a> Builder<'b, 'a> {
         let mut out = Vec::with_capacity(faces.len());
         let mut skipped = false;
         for f in faces {
-            if !left_out.is_empty() && (left_out.contains(&f) || left_out.contains(&self.face_entity(f, 0)?)) {
+            if !left_out.is_empty() && (left_out.contains(&f) || left_out.contains(&face_entity(self.ex, f, 0)?)) {
                 skipped = true;
                 continue;
             }
@@ -2210,18 +2292,18 @@ impl<'b, 'a> Builder<'b, 'a> {
         }
         Ok((out, skipped))
     }
+}
 
-    /// The ADVANCED_FACE or FACE_SURFACE a shell's face `id` is (through its ORIENTED_FACEs).
-    fn face_entity(&self, id: u64, depth: usize) -> R<u64> {
-        if depth > MAX_NESTING {
-            return Err("oriented faces nested too deeply".into());
-        }
-        let e = entity(self.ex, id)?;
-        if e.name() == "ORIENTED_FACE" {
-            return self.face_entity(rid(e.params().get(2), "oriented face element")?, depth + 1);
-        }
-        Ok(id)
+/// The ADVANCED_FACE or FACE_SURFACE a shell's face `id` is (through its ORIENTED_FACEs).
+fn face_entity(ex: &Exchange, id: u64, depth: usize) -> R<u64> {
+    if depth > MAX_NESTING {
+        return Err("oriented faces nested too deeply".into());
     }
+    let e = entity(ex, id)?;
+    if e.name() == "ORIENTED_FACE" {
+        return face_entity(ex, rid(e.params().get(2), "oriented face element")?, depth + 1);
+    }
+    Ok(id)
 }
 
 fn frame(p: &Placement) -> Frame {
@@ -2372,7 +2454,7 @@ fn resolvable(curve: BCurve) -> R<BCurve> {
     let n = points.len();
     let Some(degree) = knots.len().checked_sub(n + 1) else { return Ok(curve) };
     let p = degree as f64;
-    // The rational bound's factor `D_i / min w` over the points `i + 1 − p ..= i + p` (weights
+    // The rational bound's `D_i` and `min w` over the points `i + 1 − p ..= i + p` (weights
     // are positive, `check_values`).
     let spread = |h: &[[f64; 4]], i: usize| -> Option<(f64, f64)> {
         let (from, to) = ((i + 1).saturating_sub(degree), (i + degree).min(n.saturating_sub(1)));
@@ -3736,6 +3818,17 @@ fn open_or_closed(curve: BCurve, ps: P3, pe: P3, same_sense: bool, closed: bool,
     let ts = project(&eval, a, b, &knots, v3(ps), curve_closed).ok_or("no parameter for the edge's start")?;
     let te = project(&eval, a, b, &knots, v3(pe), curve_closed).ok_or("no parameter for the edge's end")?;
     let eps = 1e-9 * (b - a);
+    // A spline shorter than the file's tolerance, between two vertices whose projections give it
+    // no run the edge's way (both on one of its ends, or a hair inside it): within that
+    // tolerance it is the chord between its vertices, and its seam says nothing.
+    if !(if same_sense { ts + eps < te } else { te + eps < ts }) && short_open_spline(&curve, pa, pb, tol) {
+        let (vf, vt) = if same_sense { (ps, pe) } else { (pe, ps) };
+        let chord = sub(pe, ps);
+        let length = dot(chord, chord).sqrt();
+        if v3(vf).dist(pa) <= tol && v3(vt).dist(pb) <= tol && length > 0.0 {
+            return map_line(ps, scale(chord, 1.0 / length), length, ps, pe, true, false);
+        }
+    }
     if !curve_closed {
         if !((te - ts).abs() > eps) {
             // Projection onto a bounded spline may snap two separated vertices to one end.
@@ -3807,6 +3900,14 @@ fn open_or_closed(curve: BCurve, ps: P3, pe: P3, same_sense: bool, closed: bool,
         return Ok(Mapped { curve, interval: [from, to + (b - a)], with_step: same_sense, sense_mismatch: false });
     }
     Ok(Mapped { curve, interval: [from, to], with_step: same_sense, sense_mismatch: false })
+}
+
+/// Whether `c`, a B-spline running from `pa` to `pb`, is shorter than the file's tolerance with
+/// its ends apart: every control point, and so every point of it, lies within `tol` of `pa`, and
+/// `pb` is not `pa` to rounding. Between two vertices such a curve is a short open edge, though
+/// its ends are close enough to look like a closed curve's seam.
+fn short_open_spline(c: &BCurve, pa: Vec3, pb: Vec3, tol: f64) -> bool {
+    pa.dist(pb) > 1e-9 * (1.0 + pa.len()) && control_points(c).is_some_and(|points| points.iter().all(|&p| pa.dist(p) <= tol))
 }
 
 /// A closed spline or polyline (its ends within the tolerance of each other, as

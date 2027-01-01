@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.sheet_page.uncut_warning": "Warning — parts shown uncut ({count}) · {names}"
+  },
+  "ar": {
+    "ui.sheet_page.uncut_warning": "تحذير — أجزاء معروضة من دون قطع ({count}) · {names}"
+  },
+  "de": {
+    "ui.sheet_page.uncut_warning": "Warnung – ungeschnitten dargestellte Teile ({count}) · {names}"
+  },
+  "he": {
+    "ui.sheet_page.uncut_warning": "אזהרה — חלקים המוצגים ללא חיתוך ({count}) · {names}"
+  },
+  "ja": {
+    "ui.sheet_page.uncut_warning": "警告　切断できない部品 {count} 件を元の形で表示しています（{names}）"
+  },
+  "ko": {
+    "ui.sheet_page.uncut_warning": "경고 — 절단되지 않은 부품 {count}개를 원래 형상으로 표시합니다({names})"
+  },
+  "vi": {
+    "ui.sheet_page.uncut_warning": "Cảnh báo — các chi tiết hiển thị nguyên dạng, chưa cắt ({count}) · {names}"
+  },
+  "zh": {
+    "ui.sheet_page.uncut_warning": "警告　有 {count} 个零件未能剖切，按原形显示（{names}）"
+  }
+}
