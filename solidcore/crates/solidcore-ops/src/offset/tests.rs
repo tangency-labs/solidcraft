@@ -567,6 +567,70 @@ fn a_hole_over_a_pockets_corner_leaves_no_wall_round_that_corner() {
     }
 }
 
+/// solidcraft#46038: a hole that leaves a strip 0.07 to 0.3 mm wide of a slot's side, shelled with the
+/// top open. The wall uses the strip up, and the strip was left out of the hollow as a used-up
+/// chamfer is. But the hole's wall grows by the wall all round and takes in more than the strip: in
+/// the first plate all of the side x = 0 beside it, and the hollow ran on to (-2.37, 13.43), 0.75
+/// from the hole. Missing there were the 3.1597 mm² between that corner and the round 6.37 about the
+/// hole's axis, over 13.43 mm: 42.435 mm³. The second plate lost the cap of the round 6.762 above
+/// y = 13.232, 0.1108 mm² over 3.978 mm. The third was right before the strip was left out.
+///
+/// The volumes are the plate's area times its height, less the area farther than the wall from every
+/// slot, hole and side times the hollow's depth: boxes and circles, worked out apart from the kernel.
+/// The shell is right or refused.
+#[test]
+fn a_strip_a_hole_leaves_of_a_slot_keeps_the_wall_round_the_hole() {
+    type Plate<'a> = (f64, f64, &'a [[f64; 4]], &'a [[f64; 3]], f64);
+    all_fixes();
+    let plates: [Plate; 3] = [
+        (
+            15.8,
+            2.37,
+            &[[0.0, 0.0, 12.06, 11.06], [-6.45, 3.295, 13.744, 10.46]],
+            &[[-3.74, 8.88, 4.0], [-8.47, 17.64, 2.4]],
+            22_697.791,
+        ),
+        (
+            9.0,
+            5.022,
+            &[[0.0, 0.0, 12.5, 7.1], [1.655, 6.1, 12.5, 8.21]],
+            &[[-0.09, 6.55, 1.74]],
+            30_510.414_8,
+        ),
+        (
+            10.6,
+            5.72,
+            &[[0.0, 0.0, 7.61, 6.865], [-1.631, -2.4, 9.93, 6.33]],
+            &[[-3.01, 3.77, 3.15], [-11.64, 6.4, 2.233]],
+            36_816.422_8,
+        ),
+    ];
+    for (height, wall, slots, holes, expected) in plates {
+        let through = height + 2.0;
+        let mut b = make_box([-35.0, -35.0, 0.0], [70.0, 70.0, height]).unwrap();
+        for &[x, y, r] in holes {
+            b = less(b, make_cylinder([x, y, -1.0], r, through).unwrap());
+        }
+        for &[x0, y0, x1, y1] in slots {
+            b = less(
+                b,
+                make_box([x0, y0, -1.0], [x1 - x0, y1 - y0, through]).unwrap(),
+            );
+        }
+        let before = volume(&b);
+        let top = face(&b, &order(&b), |x| {
+            (x.min().z - height).abs() < 1e-6 && (x.max().z - height).abs() < 1e-6
+        });
+        if shell(&b, &order(&b), &[top], -wall).is_ok() {
+            let made = volume(&b);
+            assert!((made - expected).abs() < 1e-3, "{wall}: {made}");
+            assert!(b.check(crate::CheckLevel::All).unwrap().is_valid());
+        } else {
+            assert!(rel(volume(&b), before) < 1e-12);
+        }
+    }
+}
+
 /// Where `turned`, turned about x and then about z by the angle of a 3-4-5 triangle, `size` times
 /// as large, and moved off. The rows of that turn are of length 1 as computed too: a thread moved
 /// by a map that is longer one way than another, be it by a last digit, is no thread any more.
