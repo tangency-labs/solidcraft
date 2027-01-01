@@ -231,8 +231,8 @@ fn a_lug_s_tip_follows_its_side_however_it_was_made() {
 /// `offset-flanged-plate-hole-0.70.0.sc`, saved by SolidCraft 0.70.0: a 3 mm sheet drawn bent with
 /// 3 mm inside, a 3 mm hole drilled down through the bend where the flat top meets it, and the top
 /// moved in by 2 mm, which was refused ("its contact line in pieces"). It opens as saved, without
-/// the move, and says that it now comes out differently. Undo shows the rebuild: the hole lies
-/// within the 57 mm from the far edge to the flange's inside, so the move takes off
+/// the move, then with it, the note naming the step that builds now, and Undo shows it as saved. In
+/// the rebuild the hole lies within the 57 mm from the far edge to the flange's inside, so the move takes off
 /// `(50 * 57 - pi 1.5^2) d`. Another distance builds too, and so does a hole drilled sideways
 /// through the bend, as if it were drilled after the move. A fillet on the hole's rim finds it
 /// there, also once the distance is edited.
@@ -244,9 +244,9 @@ fn the_top_of_a_flanged_plate_with_a_hole_through_its_bend_moves() {
     let (saved, faces) = sheet(&mut s);
     assert_eq!(faces, 11);
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("differently"), "{said}");
+    super::rebuilt_then_undone(&mut s, &said, "B");
     assert!(rel(sheet(&mut s).0, saved) < 1e-9, "kept as saved");
-    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
     let at = |s: &mut Session, d: f64| {
         let (volume, faces) = sheet(s);
         let want = saved - (50.0 * 57.0 - std::f64::consts::PI * 2.25) * d;
@@ -705,4 +705,37 @@ fn an_inside_corner_with_a_hole_through_its_round_follows() {
         let (now, want) = (sheet(&mut s), sheet(&mut part(13.8, cut)));
         assert!(rel(now.0, want.0) < 1e-6, "cut {cut}: {} against {}", now.0, want.0);
     }
+}
+
+/// #43491: exact CLI command sequence for a stepped pocket whose lower round rolls directly into
+/// the upper round. Moving the step's lower wall on the rolled side (`d = 0.25`) succeeds with the
+/// exact two-round volume; moving it past where the rounds meet (`d = 1.4874`) is refused instead
+/// of silently undercutting the upper round (`9365.8204 mm³`).
+#[test]
+fn pocket_wall_moved_past_touching_rounds_is_refused() {
+    let build = || {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [40, 20], [12.652, 20], [12.652, 13.534], [0, 13.534]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.box", json!({"corner": [-4, -4, 0], "length": 48, "width": 28, "height": 14.475, "operation": "new", "body_name": "P"}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 14.475, "operation": "cut", "targets": ["P"]}));
+        run(&mut s, "solid.fillet", json!({"edges": [[12.652, 20, 7.2375]], "radius": 4.074, "body": "P"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[12.652, 13.534, 7.2375]], "radius": 2.657, "body": "P"}));
+        s
+    };
+
+    // Rolled-side move succeeds cleanly.
+    let mut rolled = build();
+    let (before, faces) = sheet(&mut rolled);
+    run(&mut rolled, "solid.offset_face", json!({"faces": [[0.8, 13.534, 7.2375]], "distance": 0.25, "body": "P"}));
+    let (after_rolled, faces_rolled) = sheet(&mut rolled);
+    assert!(rel(after_rolled, 9_133.981_4) < 1e-6 && faces_rolled == faces, "{after_rolled} ({faces_rolled} faces)");
+
+    // Past-touching move is refused instead of undercutting to 9365.8204 mm³.
+    let mut past = build();
+    let err = past.execute("solid.offset_face", &json!({"faces": [[0.8, 13.534, 7.2375]], "distance": 1.4874, "body": "P"}));
+    assert!(err.is_err(), "expected refusal past touching rounds, got {err:?}");
+    let (after_refused, _) = sheet(&mut past);
+    assert!(rel(after_refused, before) < 1e-9, "body changed on refusal: {after_refused} vs {before}");
 }

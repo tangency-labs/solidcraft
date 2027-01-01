@@ -1,0 +1,2 @@
+| `crates/engine/src/tests/fixtures/counterbore-touches-bore-0.74.0.sc` | SolidCraft contributors | made for the test of #40935, not from anyone's model: a block with a bore and a counterbored hole whose floor touches it, saved by the SolidCraft 0.74.0 release CLI | MIT OR Apache-2.0 |
+| `crates/engine/src/tests/fixtures/counterbore-above-bore-0.74.0.sc` | SolidCraft contributors | made for the test of #40935, not from anyone's model: the same block with the counterbore's floor above the bore, saved by the SolidCraft 0.74.0 release CLI | MIT OR Apache-2.0 |

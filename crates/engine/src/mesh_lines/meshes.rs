@@ -51,6 +51,14 @@ pub(crate) fn heaviest_first(weights: impl Iterator<Item = usize>) -> Vec<usize>
 }
 const MESH_MIB: usize = 512;
 const MESH_BYTES: usize = MESH_MIB * 1024 * 1024;
+
+/// The mesh buffers a scene may hold: half the memory this computer has free now, and never less
+/// than [`MESH_BYTES`] (all of it where the free memory can't be read). A large model's view takes
+/// what the computer can give it, not a fixed amount (#33179).
+pub(crate) fn mesh_budget() -> usize {
+    let free = solidcraft_kernel::available_memory_bytes().map_or(0, |bytes| usize::try_from(bytes / 2).unwrap_or(usize::MAX));
+    free.max(MESH_BYTES)
+}
 const MAX_BODIES: usize = 100_000;
 
 /// An edge's drawable heights along a jog, measured along `axis` from `origin`.
@@ -275,7 +283,7 @@ fn buffer_bytes(m: &Mesh) -> usize {
 }
 
 pub(super) fn kept_buffer_bytes(m: &Mesh) -> usize {
-    buffer_bytes(m) + m.seams.capacity() + m.smooth_edges.capacity() + m.sharp_edges.capacity() + adjacency_bytes(&m.edge_faces)
+    m.heap_bytes()
 }
 
 fn polyline_bytes(edges: &Vec<Vec<Vec3>>) -> usize {
@@ -331,6 +339,7 @@ fn trim_mesh(mesh: &mut Arc<Mesh>, share: bool) -> Option<(usize, SharedEdges)> 
     let adjacency = Arc::get_mut(mesh).map(|m| {
         m.seams = Vec::new();
         m.smooth_edges = Vec::new();
+        m.tangent_edges = Vec::new();
         m.sharp_edges = Vec::new();
         std::mem::take(&mut m.edge_faces)
     });
@@ -340,7 +349,7 @@ fn trim_mesh(mesh: &mut Arc<Mesh>, share: bool) -> Option<(usize, SharedEdges)> 
     }
     // Charge the adjacency even if the original cache already holds it.
     let bytes = adjacency_bytes(faces);
-    let workspace = polyline_bytes(&mesh.edges) + bytes + 3 * mesh.edges.len();
+    let workspace = polyline_bytes(&mesh.edges) + bytes + 4 * mesh.edges.len();
     Some((bytes, SharedEdges { adjacency, workspace }))
 }
 
@@ -377,7 +386,7 @@ pub(crate) fn prepare(
 
 /// The export meshes of already placed bodies, including a drawing view's cut geometry.
 pub(crate) fn prepare_placed(items: &[Placed<'_>], cmd: &str, tolerance: f64, ask: Ask, says: fn(Refused) -> String) -> Result<Scene> {
-    prepare_limited(items, cmd, tolerance, ask, says, MESH_BYTES, None, tessellate)
+    prepare_limited(items, cmd, tolerance, ask, says, mesh_budget(), None, tessellate)
 }
 
 /// [`prepare_placed`], meshing only the bodies `kept` holds no mesh of, and keeping what it meshes there.
@@ -389,7 +398,7 @@ pub(crate) fn prepare_placed_kept(
     says: fn(Refused) -> String,
     kept: &mut KeptMeshes,
 ) -> Result<Scene> {
-    prepare_limited(items, cmd, tolerance, ask, says, MESH_BYTES, Some(kept), tessellate)
+    prepare_limited(items, cmd, tolerance, ask, says, mesh_budget(), Some(kept), tessellate)
 }
 
 fn prepare_limited(
@@ -475,7 +484,7 @@ fn prepare_limited(
                 claim(&bytes, geometry, limit)
             };
             if !retained {
-                return Ok(Err(Refused::MeshBuffers(MESH_MIB)));
+                return Ok(Err(Refused::MeshBuffers(limit >> 20)));
             }
             Some(mesh)
         } else {
@@ -761,8 +770,21 @@ mod tests {
         // Both the atomic reservation and the shared budget report the geometry limit.
         for placements in [&items[..1], items.as_slice()] {
             let Err(error) = run_at_limit(placements, reuse.bytes - 1) else { panic!("expected the mesh to exceed its buffer budget") };
-            assert!(error.to_string().ends_with("the mesh buffers exceed the 512 MiB limit"), "{error}");
+            // The refusal names the limit in force, here the test's own, in whole MiB.
+            let most = format!("the mesh buffers exceed the {} MiB limit", (reuse.bytes - 1) >> 20);
+            assert!(error.to_string().ends_with(&most), "{error}");
         }
+    }
+
+    /// A scene's mesh buffers may take half the memory the computer has free, never less than
+    /// 512 MiB, and 512 MiB where the free memory can't be read (#33179).
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn the_mesh_budget_follows_the_free_memory() {
+        let budget = |free: Option<u64>| solidcraft_kernel::with_available_memory_for_test(free, mesh_budget);
+        assert_eq!(budget(Some(16 << 30)), 8 << 30);
+        assert_eq!(budget(Some(100 << 20)), 512 << 20);
+        assert_eq!(budget(None), 512 << 20);
     }
 
     /// Two placements of one part share its first placement's geometry, the second at the move

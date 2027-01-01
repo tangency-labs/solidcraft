@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.insert_text_sketch": "Text in its own sketch",
+    "ui.insert_text_sketch_tip": "Puts the drawing's text in a separate sketch named Text, on the same plane, and leaves the lines and points in theirs. With Keep Z the text comes in flat, at each label's X and Y."
+  },
+  "ar": {
+    "ui.insert_text_sketch": "النص في رسم تخطيطي مستقل",
+    "ui.insert_text_sketch_tip": "يضع نص الرسم في رسم تخطيطي منفصل باسم Text على المستوى نفسه، ويُبقي الخطوط والنقاط في رسمها التخطيطي. مع خيار الاحتفاظ بـ Z يأتي النص مسطحًا عند X وY لكل تسمية."
+  },
+  "de": {
+    "ui.insert_text_sketch": "Text in eigener Skizze",
+    "ui.insert_text_sketch_tip": "Legt den Text der Zeichnung in einer separaten Skizze namens „Text“ auf derselben Ebene ab; Linien und Punkte bleiben in ihrer Skizze. Mit „Z-Koordinate beibehalten“ wird der Text flach an der X- und Y-Position jeder Beschriftung importiert."
+  },
+  "he": {
+    "ui.insert_text_sketch": "טקסט בסקיצה משלו",
+    "ui.insert_text_sketch_tip": "מציב את הטקסט של השרטוט בסקיצה נפרדת בשם Text, על אותו מישור, ומשאיר את הקווים והנקודות בסקיצה שלהם. עם שמירת Z הטקסט נכנס שטוח, ב-X וב-Y של כל תווית."
+  },
+  "ja": {
+    "ui.insert_text_sketch": "テキストを専用のスケッチに配置",
+    "ui.insert_text_sketch_tip": "図面のテキストを、同じ平面上の「Text」という別のスケッチに入れ、線と点は元のスケッチに残します。「Z を保持」がオンの場合、テキストは各ラベルの X と Y の位置に平らに入ります。"
+  },
+  "ko": {
+    "ui.insert_text_sketch": "텍스트를 별도 스케치에 넣기",
+    "ui.insert_text_sketch_tip": "도면의 텍스트를 같은 평면에 있는 Text라는 별도의 스케치에 넣고, 선과 점은 원래 스케치에 둡니다. Z 유지를 켜면 텍스트는 각 레이블의 X, Y 위치에 평평하게 들어옵니다."
+  },
+  "vi": {
+    "ui.insert_text_sketch": "Văn bản trong phác thảo riêng",
+    "ui.insert_text_sketch_tip": "Đặt văn bản của bản vẽ vào một phác thảo riêng tên là Text, trên cùng mặt phẳng, và giữ các đường và điểm trong phác thảo của chúng. Khi bật Giữ Z, văn bản được đưa vào ở dạng phẳng, tại X và Y của từng nhãn."
+  },
+  "zh": {
+    "ui.insert_text_sketch": "文字放入单独的草图",
+    "ui.insert_text_sketch_tip": "将图纸中的文字放入同一平面上名为 Text 的单独草图，直线和点保留在各自的草图中。启用“保留 Z”时，文字以平面形式导入，位于每个标注的 X 和 Y 处。"
+  }
+}

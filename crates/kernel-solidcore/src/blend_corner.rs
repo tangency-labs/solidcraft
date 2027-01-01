@@ -387,12 +387,21 @@ fn between_rounds(h: &History, rounds: &[bool], edge: usize) -> bool {
     }
 }
 
+/// Does one of `rounds` border `edge` (its faces through `h`)? An edge whose faces are not on
+/// record counts as one no round borders.
+fn borders_round(h: &History, rounds: &[bool], edge: usize) -> bool {
+    h.edges.get(edge).is_some_and(|e| e.faces.iter().any(|f| rounds.get(*f).copied().unwrap_or(false)))
+}
+
 /// The later rounds of `picked` (the body's edges, `sizes` their radii, as the blend resolved
 /// them) when one of them reaches a corner where rounds that made the body meet: the blend to
 /// make in their place, and the new edges (in the body's edge order, with their radii) the
 /// body's record of rounds takes. `Ok(None)` when none does, or when the rounds are not on record
 /// down to that corner. A picked seam between earlier rounds is refused unless a new edge of
-/// the same radius meets it: it has no round of its own.
+/// the same radius meets it: the edge that runs into it is there to be picked, and the corner is
+/// blended again with it. Where rounds have used up every such edge (a plate whose rims are
+/// rounded by half its height: #11335) nothing else can be picked, so the seam is rounded as an
+/// edge of its own, as it is on a body that keeps no record of its rounds.
 ///
 /// The refusal holds for rounds the body was made by ([`RoundsOf::Made`], down from the body),
 /// not for rounds a move or a mirror carried ([`RoundsOf::Moved`]): a copy had no rounds on
@@ -458,7 +467,7 @@ pub(crate) type Found = Option<(Later, Vec<(usize, f64)>)>;
 
 /// [`later_corners`] over the rounds `levels` (latest first, from [`round_levels`]), the first
 /// `own` of them made on the body itself ([`own_levels`]): `None` when a picked seam between those
-/// rounds meets no new edge of its radius.
+/// rounds meets no new edge of its radius, though an edge that runs into it is left to pick.
 fn later_over(
     levels: &[(Rounds, History)],
     own: usize,
@@ -476,14 +485,24 @@ fn later_over(
     let corners: BTreeSet<u32> = new.iter().flat_map(|(e, _)| ends(*e)).collect();
     let seams: Vec<usize> =
         (0..topology.edge_count()).filter(|e| between_rounds(deepest, &rounds, *e) && ends(*e).iter().any(|v| corners.contains(v))).collect();
+    let mut alone = false;
     for (seam, size) in &seam_picks {
         let meets = new.iter().any(|(e, r)| r.to_bits() == size.to_bits() && ends(*e).iter().any(|v| ends(*seam).contains(v)));
         if !meets {
-            return Ok(None);
+            // An edge no round borders, at the seam's end: it is what runs into the corner.
+            let runs_in = |e: usize| ends(e).iter().any(|v| ends(*seam).contains(v)) && !borders_round(deepest, &rounds, e);
+            if (0..topology.edge_count()).any(runs_in) {
+                return Ok(None);
+            }
+            alone = true;
         }
     }
     if seams.is_empty() {
         return Ok(Some(None));
+    }
+    // What blends the corners again takes the new edges alone: it has no place for such a seam.
+    if alone {
+        return Ok(None);
     }
     // The latest round from which on every seam is between rounds on record.
     let Some(level) = levels.iter().position(|(_, h)| {
@@ -1095,6 +1114,79 @@ mod tests {
         assert!(result.validity().is_empty(), "{:?}", result.validity());
         let v = crate::measure(&result).unwrap().volume;
         assert!((v - (before - removed)).abs() < 1e-6 * before, "{v} vs {}", before - removed);
+    }
+
+    #[test]
+    fn reblend_between_unequal_rims_keeps_the_upright_and_both_mitre_origins() {
+        let block = box_solid(Vec3::ZERO, Vec3::new(30.0, 20.0, 12.0)).unwrap();
+        let rim = |z| [Vec3::new(15.0, 0.0, z), Vec3::new(30.0, 10.0, z), Vec3::new(15.0, 20.0, z), Vec3::new(0.0, 10.0, z)];
+        let top = fillet(&block, &rim(12.0), 2.5).unwrap();
+        let both = fillet(&top, &rim(0.0), 5.0).unwrap();
+        let pick = [Vec3::new(30.0, 20.0, 7.25)];
+        let (edges, _) = crate::blend_smlib::picked_edges(&both, &pick).unwrap();
+        let upright = edges[0];
+        let (later, _) = later_corners(&both, &edges, &[5.0], crate::FilletTurn::Auto, OnRecord::All).unwrap().unwrap();
+        assert_eq!(later.seams.len(), 2);
+        let (rounded, dropped) = crate::blend_smlib::fillet_removing(&both, &pick, 5.0, crate::FilletTurn::Auto).unwrap();
+        assert!(dropped.is_empty());
+        assert!(rounded.validity().is_empty(), "{:?}", rounded.validity());
+        assert_eq!(rounded.rounds().unwrap().1, &[(upright, 5.0)]);
+        let h = rounded.history().expect("history over the body with both rims");
+        let origin = |edge| FaceOrigin::Edge { operand: 0, edge };
+        let made: Vec<_> = (0..h.faces.len()).filter(|&i| h.faces[i].change == Change::Generated).collect();
+        assert_eq!(made.len(), 3);
+        let cylinder = made.iter().copied().find(|&i| h.faces[i].origins == [origin(upright)]).unwrap();
+        let levels = round_levels(&rounded);
+        assert_eq!(levels.len(), 3);
+        let over_block = &levels[2].1;
+        let (original, _) = crate::blend_smlib::picked_edges(&block, &pick).unwrap();
+        let original_upright = origin(original[0]);
+        assert_eq!(over_block.faces[cylinder].origins, [original_upright]);
+        let topology = rounded.topology();
+        for seam in later.seams {
+            let patch = made.iter().copied().find(|&i| h.faces[i].origins.contains(&origin(seam))).unwrap();
+            assert_eq!(h.faces[patch].origins.len(), 2);
+            assert!(h.faces[patch].origins.contains(&origin(upright)));
+            assert!(!h.edges.iter().any(|e| e.origins.contains(&EdgeOrigin::Edge { operand: 0, edge: seam })));
+
+            // Read adjacency from the two bodies. Swapping the patches' seam labels
+            // would name the other rim's strips, even with both seams accounted for.
+            let sides = topology.face_edge_loops(patch).unwrap();
+            let neighbours: BTreeSet<_> =
+                sides.iter().flatten().flat_map(|&(e, _)| topology.edge_faces(e as usize)).filter(|&i| i != patch).collect();
+            assert!(neighbours.contains(&cylinder));
+
+            // The lower R5 ball has three neighbours and the upper R2.5 torus
+            // four. Pick their rim edges independently on the sharp block.
+            let z = match neighbours.len() {
+                3 => 0.0,
+                4 => 12.0,
+                _ => panic!("unexpected patch neighbours {neighbours:?}"),
+            };
+            let (rim_edges, _) = crate::blend_smlib::picked_edges(&block, &rim(z)[1..=2]).unwrap();
+            let mut expected = [origin(rim_edges[0]), origin(rim_edges[1])];
+            expected.sort_unstable();
+            let strips = both.topology().edge_faces(seam);
+            assert_eq!(strips.len(), 2);
+            let mut adjacent = Vec::new();
+            for face in strips {
+                let strip = neighbours.iter().copied().find(|&i| h.faces[i].origins == [FaceOrigin::Face { operand: 0, face }]).unwrap();
+                let origins = &over_block.faces[strip].origins;
+                assert_eq!(origins.len(), 1);
+                adjacent.push(origins[0]);
+            }
+            adjacent.sort_unstable();
+            assert_eq!(adjacent, expected);
+            let mut patch_origins = [original_upright, expected[0], expected[1]];
+            patch_origins.sort_unstable();
+            assert_eq!(over_block.faces[patch].origins, patch_origins);
+        }
+        // Each of the six planes and eight earlier strips still has one face of its own.
+        assert_eq!(both.face_count(), 14);
+        for face in 0..both.face_count() {
+            let from = FaceOrigin::Face { operand: 0, face };
+            assert_eq!(h.faces.iter().filter(|p| p.origins == [from]).count(), 1);
+        }
     }
 
     /// Re-blending earlier rounds with a later fillet whose [`crate::FilletTurn`] differs must

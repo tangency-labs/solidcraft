@@ -1,12 +1,12 @@
 SolidCraft is open-source parametric 3D CAD in Rust: sketch, constrain, extrude, and change a
 parameter to watch the timeline rebuild. [Documentation](https://docs.solidcraft.io/)
 · [try it in the browser](https://solidcraft.io/app) ·
-[contributing](https://github.com/bherbruck/solidcraft/blob/main/CONTRIBUTING.md) ·
-[issues](https://github.com/bherbruck/solidcraft/issues). AI agents can model with it over MCP:
+[contributing](https://github.com/tangency-labs/solidcraft/blob/main/CONTRIBUTING.md) ·
+[issues](https://github.com/tangency-labs/solidcraft/issues). AI agents can model with it over MCP:
 `solidcraft-cli mcp` ([how](https://docs.solidcraft.io/guide/mcp.html)).
 
 **What's new** in SolidCraft {version} is listed below, and the
-[roadmap detail](https://github.com/bherbruck/solidcraft/blob/main/docs/roadmap-detail.md#known-limitations) lists
+[roadmap detail](https://github.com/tangency-labs/solidcraft/blob/main/docs/roadmap-detail.md#known-limitations) lists
 the known limitations. Designs from every earlier version open in this one.
 
 <details>
@@ -20,7 +20,7 @@ changed too, so macOS asks once more for the permissions it had granted.
 **File ▸ Save As JSON…** or `--save design.json`. Designs saved by earlier versions, including
 `.solvecraft` files, still open; the `solvecraft-cli` command, `SOLVECRAFT_*` variables and the
 `.solvecraft` file association are gone. Details:
-[compatibility notes](https://github.com/bherbruck/solidcraft/blob/main/docs/compatibility.md).
+[compatibility notes](https://github.com/tangency-labs/solidcraft/blob/main/docs/compatibility.md).
 
 Documentation, the browser app and the Flatpak feed use the SolidCraft project Pages URLs.
 

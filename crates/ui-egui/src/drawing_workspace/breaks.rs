@@ -111,7 +111,7 @@ impl Draft {
                 true
             }
             Err(error) => {
-                app.set_status(error, true);
+                super::say_refused(app, COMMAND, &error);
                 false
             }
         }
@@ -186,7 +186,7 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
                 if let (Some(drawing), Some(object)) = (draft.drawing, draft.view) {
                     let item = solidcraft_engine::Sel::Drawing { drawing, object };
                     if let Err(error) = app.run("select.set", json!({"items": [item]})) {
-                        app.set_status(error, true);
+                        super::say_refused(app, "select.set", &error);
                     }
                     draft.revision = app.session.revision;
                 }

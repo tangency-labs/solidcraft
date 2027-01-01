@@ -601,6 +601,8 @@ pub enum LineInferenceKind {
     Parallel,
     Perpendicular,
     Extension,
+    /// Straight on from the end of the line the segment starts at (#27900).
+    Collinear,
 }
 
 /// Geometric result of a line direction or extension inference.
@@ -623,9 +625,13 @@ fn line_ends(sk: &Sketch, c: usize) -> Option<(Vec2, Vec2)> {
 /// How close a segment's start must be to a line to count as drawn off it.
 const ON_LINE: f64 = 1e-6;
 
+/// Two snapped points whose distances from the cursor differ by less than this lie the same way.
+const SAME_WAY: f64 = 1e-9;
+
 /// Parallel or perpendicular direction inferred from existing non-axis lines in `sk`, starting at
-/// `prev` with cursor `lp` within `tol`. A construction line gives only the perpendicular, and only
-/// to a segment that starts on it.
+/// `prev` with cursor `lp` within `tol`. A line that ends at `prev` gives the way straight on from
+/// that end instead of the parallel. A construction line gives only the perpendicular, and only to
+/// a segment that starts on it.
 pub fn infer_line_direction(sk: &Sketch, prev: Vec2, lp: Vec2, tol: f64) -> Option<LineInference> {
     if !(prev.is_finite() && lp.is_finite() && tol.is_finite() && tol > 0.0) {
         return None;
@@ -636,7 +642,14 @@ pub fn infer_line_direction(sk: &Sketch, prev: Vec2, lp: Vec2, tol: f64) -> Opti
     }
     let mut best: Option<LineInference> = None;
     let mut offer = |i: LineInference| {
-        if best.as_ref().is_none_or(|b| i.dist < b.dist) {
+        // Straight on from the line the segment starts at is also parallel to every line parallel
+        // to that one, and square to the other side of a square corner. The line itself goes first.
+        let nearer = |b: &LineInference| match (i.kind == LineInferenceKind::Collinear, b.kind == LineInferenceKind::Collinear) {
+            (true, false) => i.dist < b.dist + SAME_WAY,
+            (false, true) => i.dist < b.dist - SAME_WAY,
+            _ => i.dist < b.dist,
+        };
+        if best.as_ref().is_none_or(nearer) {
             best = Some(i);
         }
     };
@@ -649,12 +662,27 @@ pub fn infer_line_direction(sk: &Sketch, prev: Vec2, lp: Vec2, tol: f64) -> Opti
         }
         // Axis-aligned directions are the H/V snaps' business.
         let axis = dir.x.abs() < 1e-9 || dir.y.abs() < 1e-9;
-        let touches = a.dist(prev) < 1e-9 || b.dist(prev) < 1e-9;
-        for (kind, d) in [(LineInferenceKind::Parallel, dir), (LineInferenceKind::Perpendicular, dir.perp())] {
-            if axis || (kind == LineInferenceKind::Parallel && (touches || guide_line)) {
+        // The way out of the line at the end the segment starts at.
+        let out = if b.dist(prev) < 1e-9 {
+            Some(dir)
+        } else if a.dist(prev) < 1e-9 {
+            Some(dir * -1.0)
+        } else {
+            None
+        };
+        let along = match out {
+            Some(out) => (LineInferenceKind::Collinear, out),
+            None => (LineInferenceKind::Parallel, dir),
+        };
+        for (kind, d) in [along, (LineInferenceKind::Perpendicular, dir.perp())] {
+            if axis || (kind != LineInferenceKind::Perpendicular && guide_line) {
                 continue;
             }
             let t = v.dot(d);
+            // Back over the line itself is no way to go on.
+            if kind == LineInferenceKind::Collinear && t <= 0.0 {
+                continue;
+            }
             let at = prev + d * t;
             let e = at.dist(lp);
             if e < tol {
@@ -998,5 +1026,46 @@ mod intersection_snap_tests {
 
         assert!(infer_line_direction(&sk, v(f64::NAN, 0.0), v(10.0, 10.0), 0.5).is_none());
         assert!(infer_line_extension(&sk, v(0.0, 0.0), v(20.0, 20.0), 0.0).is_none());
+    }
+
+    /// #27900: a segment started at either end of a slanted line goes straight on from that end.
+    #[test]
+    fn a_segment_started_at_a_lines_end_goes_straight_on_from_it() {
+        let mut sk = Sketch::new();
+        let _ = sk.add_line(v(0.0, 0.0), v(10.0, 10.0), None, None, Some("l1"));
+        for (end, near) in [(v(10.0, 10.0), v(20.2, 19.9)), (v(0.0, 0.0), v(-10.2, -9.9))] {
+            let on = infer_line_direction(&sk, end, near, 0.5).expect("straight on");
+            assert_eq!((on.kind, on.curve.as_str()), (LineInferenceKind::Collinear, "l1"));
+            assert!((on.at.x - on.at.y).abs() < 1e-9 && on.at.dist(near) < 0.5, "{:?}", on.at);
+        }
+        // Back over the line, or away from its direction, there is nothing to go on along.
+        assert!(infer_line_direction(&sk, v(10.0, 10.0), v(2.1, 1.9), 0.5).is_none());
+        assert!(infer_line_direction(&sk, v(10.0, 10.0), v(20.0, 16.0), 0.5).is_none());
+        // Square to the line at its end stays as it was.
+        let square = infer_line_direction(&sk, v(10.0, 10.0), v(20.1, 0.0), 0.5).expect("perpendicular");
+        assert_eq!(square.kind, LineInferenceKind::Perpendicular);
+        // Level and plumb lines are the H and V snaps' business.
+        let _ = sk.add_line(v(30.0, 0.0), v(40.0, 0.0), None, None, Some("level"));
+        assert!(infer_line_direction(&sk, v(40.0, 0.0), v(50.0, 0.1), 0.5).is_none());
+        // A construction line is a guide, not an edge to go on from.
+        sk.curves[0].construction = true;
+        assert!(infer_line_direction(&sk, v(10.0, 10.0), v(20.2, 19.9), 0.5).is_none());
+    }
+
+    /// The line the segment starts at is named even where a parallel line, or the other side of a
+    /// square corner, gives the same direction, whichever of them was drawn first.
+    #[test]
+    fn straight_on_names_the_line_it_goes_on_from() {
+        let line = ("l1", v(0.0, 0.0), v(10.0, 10.0));
+        for other in [("parallel", v(0.0, 7.0), v(9.0, 16.0)), ("side", v(10.0, 10.0), v(16.0, 4.0))] {
+            for order in [[line, other], [other, line]] {
+                let mut sk = Sketch::new();
+                for (id, a, b) in order {
+                    let _ = sk.add_line(a, b, None, None, Some(id));
+                }
+                let on = infer_line_direction(&sk, v(10.0, 10.0), v(20.2, 19.9), 0.5).expect("straight on");
+                assert_eq!((on.kind, on.curve.as_str()), (LineInferenceKind::Collinear, "l1"), "{order:?}");
+            }
+        }
     }
 }

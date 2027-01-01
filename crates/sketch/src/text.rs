@@ -16,6 +16,7 @@ use cad_geom::rigid::Rigid2;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use cad_values::{Seg2, Vec2};
 use serde::{Deserialize, Serialize};
@@ -23,7 +24,10 @@ use solidcraft_geom::Ring;
 use solidcraft_geom::prelude::*;
 
 use crate::fonts::fallback::{self, Han, Query};
-use crate::fonts::{DEFAULT_FONT_FAMILY, FontData, SavedFontNote, face_at, face_family, font_data_saved, font_data_styled, font_dirs, variable_bold};
+use crate::fonts::{
+    DEFAULT_FONT_FAMILY, FontData, SavedFontNote, check_family, face_at, face_family, find_style_in, font_data_saved, font_data_styled, font_dirs,
+    normalize, variable_bold,
+};
 use crate::link::{LinkGeom, LinkKind, LinkSource, MAX_LINK_ENTITIES};
 use crate::model::{Result, Sketch, SketchError};
 use crate::text_corners;
@@ -216,6 +220,11 @@ impl TextAlign {
             TextAlign::Right => -width,
         }
     }
+
+    /// Where the lines' own anchor lies in a box `width` mm wide, from its left side.
+    fn inside(self, width: f64) -> f64 {
+        -self.start(width)
+    }
 }
 
 /// Where a text's block of lines sits up and down against its anchor (`at`, or its path).
@@ -270,6 +279,11 @@ pub struct TextStyle {
     /// The distance between lines as a multiple of the font's own.
     #[serde(default = "one", skip_serializing_if = "is_one")]
     pub line_spacing: f64,
+    /// The width (mm) of the box the lines are laid out in, from the anchor along the baseline;
+    /// 0: no box. Lines break between words to fit it, and [`Self::align`] sets them inside it.
+    /// A text on a path has none.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub width: f64,
     /// The id of a curve of the same sketch the baseline follows (`at` and the angle then do not
     /// place the text).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -288,6 +302,7 @@ impl Default for TextStyle {
             vertical_align: TextVerticalAlign::Baseline,
             letter_spacing: 0.0,
             line_spacing: 1.0,
+            width: 0.0,
             path: None,
             reverse: false,
         }
@@ -317,8 +332,16 @@ fn is_one(x: &f64) -> bool {
     *x == 1.0
 }
 
+/// How far every side of a letter moves outwards where bold is made up, as a part of the capital
+/// height: its strokes get a sixteenth of that height heavier, about what a bold face adds.
+const HEAVIER: f64 = 1.0 / 32.0;
 /// How far a slanted (made-up italic) glyph leans: 12 degrees.
 pub(crate) const SLANT_DEG: f64 = 12.0;
+/// Largest width (mm) of a text's box.
+pub const MAX_BOX_WIDTH: f64 = 1e6;
+/// How much wider than its box a line may measure, as a part of the width: rounding alone doesn't
+/// break a line when a text is scaled or turned.
+const BOX_ROUNDING: f64 = 1e-9;
 /// Largest letter spacing (mm either way) and line spacing factor accepted.
 const MAX_LETTER_SPACING: f64 = 1e5;
 const LINE_SPACING_RANGE: (f64, f64) = (0.05, 100.0);
@@ -356,6 +379,8 @@ pub struct TextMetrics<'a> {
     fallback: Option<ttf_parser::GlyphId>,
     letter_spacing: f64,
     line_spacing: f64,
+    /// How far each side of a glyph moves outwards, in font units, where bold is made up; else 0.
+    heavier: f64,
     /// The font's bytes, face index, and optional variable weight (`wght`), for shaping.
     bytes: &'a [u8],
     index: u32,
@@ -421,8 +446,10 @@ impl<'a> TextMetrics<'a> {
         if let Some(weight) = font.weight {
             face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), weight);
         }
+        let cap = cap_height(&face);
         Ok(TextMetrics {
-            cap: cap_height(&face),
+            cap,
+            heavier: if font.heavier { cap * HEAVIER } else { 0.0 },
             pitch: f64::from(face.ascender()) - f64::from(face.descender()) + f64::from(face.line_gap()),
             fallback: face.glyph_index('?'),
             letter_spacing: style.letter_spacing,
@@ -434,6 +461,17 @@ impl<'a> TextMetrics<'a> {
             face,
             on_paper: false,
         })
+    }
+
+    /// The advance (mm) of a glyph the font moves on by `advance` font units, at `k` mm per unit: a letter made
+    /// heavier needs as much more room as it gets wider, a mark needs none.
+    fn room(&self, advance: f64, k: f64) -> f64 {
+        if advance == 0.0 { 0.0 } else { (advance + 2.0 * self.heavier) * k }
+    }
+
+    /// Whether `text` has a diameter sign the font lacks, which is drawn from the bundled symbols.
+    fn borrows_diameter(&self, text: &str) -> bool {
+        text.contains('⌀') && self.is_missing('⌀')
     }
 
     /// The capital height text is scaled by, in font units ([`cap_height`]).
@@ -486,7 +524,7 @@ impl<'a> TextMetrics<'a> {
         let mut pen = 0.0f64;
         line.char_indices().filter_map(move |(cluster, ch)| {
             let id = self.face.glyph_index(ch).or(self.fallback)?;
-            let advance = f64::from(self.face.glyph_hor_advance(id).unwrap_or(0)) * k;
+            let advance = self.room(f64::from(self.face.glyph_hor_advance(id).unwrap_or(0)), k);
             let x = pen;
             pen += advance + self.letter_spacing;
             Some(Glyph { id, x, advance, rise: 0.0, cluster })
@@ -601,7 +639,7 @@ impl<'a> TextMetrics<'a> {
         buffer.guess_segment_properties();
         let shaped = shaper.shape(buffer, ShapeOptions::new().features(&kerning_off));
         for (glyph, place) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()) {
-            let advance = f64::from(place.x_advance) * k;
+            let advance = self.room(f64::from(place.x_advance), k);
             laying.glyphs.push(Glyph {
                 id: ttf_parser::GlyphId(u16::try_from(glyph.glyph_id).ok()?),
                 x: laying.pen + f64::from(place.x_offset) * k,
@@ -716,6 +754,10 @@ fn font_spans(
     let has = |face: usize, ch: char| faces.get(face).is_some_and(|metrics| metrics.missing(ch.encode_utf8(&mut [0; 4])).is_empty());
     let own = |ch: char| if has(0, ch) { Some(0) } else { found.get(&ch).copied() };
     let (mut spans, mut missing): (Vec<(Range<usize>, usize)>, Vec<char>) = (Vec::new(), Vec::new());
+    // On paper, a space, a digit or a mark stays in another font only after a letter in it, not
+    // after a lone symbol the text's font lacks (`⌴`, `↧`, #42133). A sketch's text keeps the
+    // outlines it had.
+    let mut after_letter = !require_all;
     for (at, ch) in line.char_indices() {
         let current = spans.last().map(|(_, face)| *face);
         let face = match unicode_bidi::bidi_class(ch) {
@@ -753,7 +795,7 @@ fn font_spans(
                 Some(_) => None,
             },
             BN => current.filter(|face| *face != 0 || has(0, ch)).or_else(|| own(ch)),
-            _ => current.filter(|face| has(*face, ch)).or_else(|| own(ch)),
+            _ => current.filter(|face| (*face == 0 || after_letter) && has(*face, ch)).or_else(|| own(ch)),
         };
         let face = match face {
             Some(face) => face,
@@ -763,6 +805,9 @@ fn font_spans(
                 continue;
             }
         };
+        if require_all {
+            after_letter = matches!(unicode_bidi::bidi_class(ch), L | R | AL) || after_letter && current == Some(face);
+        }
         match spans.last_mut() {
             Some((span, last)) if *last == face && span.end == at => span.end = at + ch.len_utf8(),
             _ => spans.push((at..at + ch.len_utf8(), face)),
@@ -845,12 +890,15 @@ pub struct SavedTextGeometry {
     pub note: Option<SavedFontNote>,
     pub missing: Vec<char>,
     /// True when `font_data_saved` fell back to the built-in font (`data.path().is_none()`),
-    /// false when the requested font's own face (requested style or regular fallback) was used.
+    /// false when the requested font's own face was used.
     pub used_builtin: bool,
+    /// Whether bold was made up for the font, or for a sign it borrows: another computer, or an
+    /// earlier version, may have set the saved outlines in a bold face or in a regular one.
+    pub heavier: bool,
 }
 
-/// [`text_geometry_styled`] for a text saved in a design: when this computer lacks its font or
-/// its bold face, it is set in what is here instead, with a note saying so ([`font_data_saved`],
+/// [`text_geometry_styled`] for a text saved in a design: when this computer lacks its font,
+/// it is set in what is here instead, with a note saying so ([`font_data_saved`],
 /// #19230).
 pub fn saved_text_geometry(
     font: Option<&str>,
@@ -906,6 +954,7 @@ pub(crate) fn saved_text_geometry_with_missing_in(
     check_text(text, at, height, angle, style)?;
     let ((data, slant), mut note) = font_data_saved(font, style.bold, style.italic)?;
     let used_builtin = data.path().is_none();
+    let heavier = data.heavier || (style.bold && TextMetrics::new(&data, style)?.borrows_diameter(text));
     let (geom, unresolved_complex, used_fallback, missing) = lay_text_with_missing_in(dirs, &data, slant, text, at, height, angle, style, path)?;
     if note.is_none() && (unresolved_complex || used_fallback) {
         note = Some(if unresolved_complex {
@@ -920,7 +969,7 @@ pub(crate) fn saved_text_geometry_with_missing_in(
             }
         });
     }
-    Ok(SavedTextGeometry { geom, note, missing, used_builtin })
+    Ok(SavedTextGeometry { geom, note, missing, used_builtin, heavier })
 }
 
 /// Formats a warning for characters missing from `font` (or [`DEFAULT_FONT_FAMILY`] when `font` is
@@ -985,6 +1034,143 @@ pub(crate) fn sketch_text_font_note_in(dirs: &[PathBuf], font: Option<&str>, tex
     Some(SketchTextFontNote { fallback_families, missing_scripts })
 }
 
+/// Most characters [`sketch_text_missing_characters`] names, and looks for a font for: a text can lack a whole script.
+const MAX_NAMED_CHARACTERS: usize = 8;
+
+/// The characters of a sketch text its font lacks and no other font stands in for (the text's outlines have a `?` or the
+/// font's box there), and the installed fonts that have them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MissingCharacters {
+    /// Each once, in order of first appearance: the first few of them.
+    pub characters: Vec<char>,
+    /// The text lacks others too.
+    pub more: bool,
+    /// Fonts that have them, as the font of a text names one: a family, or a file when the family's face in the text's
+    /// style lacks what another face of it has. Each comes with those of `characters` it is named for: a character has
+    /// one font, or none when no installed font has it. None while the fonts are still being searched.
+    pub fonts: Option<FontsFound>,
+}
+
+/// The fonts a search found: each one's name and the characters it is named for.
+pub(crate) type FontsFound = Vec<(String, Vec<char>)>;
+
+/// What a search for fonts is asked: the font folders, whose Han the text wants, bold, italic and the characters.
+pub(crate) type FontsWanted = (Vec<PathBuf>, Han, bool, bool, Vec<char>);
+
+/// Most answers of [`fonts_with`] kept; past it the table starts again.
+const MAX_FONTS_FOUND: usize = 64;
+
+#[derive(Default)]
+struct FontsSearch {
+    found: HashMap<FontsWanted, FontsFound>,
+    /// One search at a time: words typed meanwhile are searched for when it is done.
+    running: bool,
+}
+
+fn fonts_search() -> MutexGuard<'static, FontsSearch> {
+    static STATE: OnceLock<Mutex<FontsSearch>> = OnceLock::new();
+    STATE.get_or_init(Default::default).lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The installed fonts that have the characters of `wanted`, or None until a thread has searched for them. When no
+/// thread can be started the next call tries again: the caller, a window drawing a frame, never searches itself.
+fn fonts_with(wanted: FontsWanted) -> Option<FontsFound> {
+    let mut state = fonts_search();
+    if let Some(found) = state.found.get(&wanted) {
+        return Some(found.clone());
+    }
+    if !state.running {
+        // The thread waits for this lock before it says it is done.
+        let spawned = std::thread::Builder::new().name("font-names".into()).spawn(move || {
+            // A search that panics has found no font: the next one can start, and the window stops asking for this one.
+            let found = std::panic::catch_unwind(|| search_fonts_with(&wanted)).unwrap_or_default();
+            let mut state = fonts_search();
+            if state.found.len() >= MAX_FONTS_FOUND {
+                state.found.clear();
+            }
+            state.found.insert(wanted, found);
+            state.running = false;
+        });
+        state.running = spawned.is_ok();
+    }
+    None
+}
+
+pub(crate) fn search_fonts_with((dirs, han, bold, italic, characters): &FontsWanted) -> FontsFound {
+    let style = TextStyle { bold: *bold, italic: *italic, ..TextStyle::default() };
+    let queries: Vec<Query> = characters.iter().map(|ch| Query::new(dirs, *han, *bold, *italic, *ch)).collect();
+    let answers = fallback::answers(&queries, true).unwrap_or_default();
+    let has = |data: &FontData, ch: char| TextMetrics::new(data, &style).is_ok_and(|metrics| !metrics.is_missing(ch));
+    let mut left = characters.clone();
+    let mut fonts = FontsFound::new();
+    for (ch, answer) in characters.iter().zip(answers) {
+        // A font named for an earlier character is named for all it has, so few fonts are named.
+        if !left.contains(ch) {
+            continue;
+        }
+        let Some((path, index)) = answer else { continue };
+        let Some(face) = face_at(&path, index) else { continue };
+        // The family as choosing it sets the text: in its face nearest the style, which isn't always the face found. The
+        // built-in font's name means the built-in font, and a name with a dot first is a system's private font.
+        let family = face_family(&face)
+            .filter(|name| !name.starts_with('.') && check_family(name).is_ok() && normalize(name) != normalize(DEFAULT_FONT_FAMILY))
+            .and_then(|name| {
+                let (mut chosen, face_bold, _) = find_style_in(dirs, &name, *bold, *italic).ok()??;
+                if *bold && !face_bold && variable_bold(&chosen).is_none() {
+                    // Edit Text turns Bold off for a family without it, which can set the text in another of its faces.
+                    (chosen, _, _) = find_style_in(dirs, &name, false, *italic).ok()??;
+                }
+                has(&chosen, *ch).then_some((name, chosen))
+            });
+        // A file is set in its first face.
+        let Some((name, data)) = family.or_else(|| (index == 0).then(|| (path.display().to_string(), face))) else { continue };
+        let (named, lacks): (Vec<char>, Vec<char>) = left.iter().copied().partition(|ch| has(&data, *ch));
+        if !named.is_empty() {
+            left = lacks;
+            fonts.push((name, named));
+        }
+    }
+    fonts
+}
+
+/// What [`MissingCharacters`] says of `text` in `font`; None when the font has every character (or can't be loaded).
+/// Complex scripts are left to [`sketch_text_font_note`], and characters that print nothing are not named. It never
+/// waits for the search for fonts, which has a thread of its own: ask again until `fonts` is there.
+pub fn sketch_text_missing_characters(font: Option<&str>, text: &str, bold: bool, italic: bool) -> Option<MissingCharacters> {
+    sketch_text_missing_characters_in(&font_dirs(), font, text, bold, italic)
+}
+
+pub(crate) fn sketch_text_missing_characters_in(
+    dirs: &[PathBuf],
+    font: Option<&str>,
+    text: &str,
+    bold: bool,
+    italic: bool,
+) -> Option<MissingCharacters> {
+    let style = TextStyle { bold, italic, ..TextStyle::default() };
+    let (data, _) = font_data_styled(font, bold, italic).ok()?;
+    let metrics = TextMetrics::new(&data, &style).ok()?;
+    let text = clean_text(text);
+    let mut seen = HashSet::new();
+    let mut characters: Vec<char> = text
+        .split('\n')
+        .flat_map(|line| metrics.missing(line))
+        .filter(|ch| !is_complex_script(*ch) && !ch.is_control() && !is_harfrust_default_ignorable(*ch) && seen.insert(*ch))
+        .collect();
+    if characters.is_empty() {
+        return None;
+    }
+    let more = characters.len() > MAX_NAMED_CHARACTERS;
+    characters.truncate(MAX_NAMED_CHARACTERS);
+    if dirs.is_empty() {
+        // The browser has no installed fonts to name, and asking would fetch the web app's.
+        return Some(MissingCharacters { characters, more, fonts: Some(Vec::new()) });
+    }
+    let han = Han::of("", &text);
+    let fonts = fonts_with((dirs.to_vec(), han, bold, italic, characters.clone()));
+    Some(MissingCharacters { characters, more, fonts })
+}
+
 /// The numbers of a text, checked before its font is looked for: finding an installed font can
 /// mean reading its folders.
 fn check_text(text: &str, at: Vec2, height: f64, angle: f64, style: &TextStyle) -> Result<()> {
@@ -995,7 +1181,57 @@ fn check_text(text: &str, at: Vec2, height: f64, angle: f64, style: &TextStyle) 
     if !(angle.is_finite() && at.is_finite()) {
         return Err(SketchError::Invalid("the text's place and angle must be finite".into()));
     }
+    if !valid_box_width(style.width) {
+        return Err(SketchError::Invalid(format!("the text's width must be between 0 (no box) and {MAX_BOX_WIDTH} mm")));
+    }
     check_spacing(style)
+}
+
+/// A width (mm) a text's box can have; 0 is no box.
+fn valid_box_width(width: f64) -> bool {
+    (0.0..=MAX_BOX_WIDTH).contains(&width)
+}
+
+/// `width` times `scale` as a box's width: `None` where that is too large. A captured width times
+/// the length it was captured against can come out a rounding above the most a box can have.
+pub(crate) fn scaled_box_width(width: f64, scale: f64) -> Option<f64> {
+    let scaled = width * scale;
+    let most = MAX_BOX_WIDTH * (1.0 + BOX_ROUNDING);
+    (0.0..=most).contains(&scaled).then(|| scaled.min(MAX_BOX_WIDTH))
+}
+
+/// `line` broken between words so that each row holds as many of them as fit in `width`, by what
+/// `measure` says a row takes. A word is never cut: one wider than the box stands on a row of its
+/// own and sticks out. The spaces at a break go; all others stay. With `shrinks`, a longer row can
+/// be the narrower one (letters set closer than some are wide), so each word is asked on its own too.
+fn rows_in_box(line: &str, width: f64, shrinks: bool, mut measure: impl FnMut(&str) -> Result<f64>) -> Result<Vec<&str>> {
+    let most = width * (1.0 + BOX_ROUNDING);
+    let mut rows = Vec::new();
+    let mut rest = line.trim_end_matches(' ');
+    while shrinks || measure(rest)? > most {
+        // Where a row could end: at the first space after a word, or with the line.
+        let mut after_word = false;
+        let (mut word, mut end) = (0, None);
+        for (at, ch) in rest.char_indices().chain([(rest.len(), ' ')]) {
+            if ch != ' ' && !after_word {
+                word = at;
+            }
+            if ch == ' ' && after_word {
+                let too_wide = measure(rest.get(..at).unwrap_or(rest))? > most;
+                if too_wide || shrinks && measure(rest.get(word..at).unwrap_or(rest))? > most {
+                    end = end.or(Some(at));
+                    break;
+                }
+                end = Some(at);
+            }
+            after_word = ch != ' ';
+        }
+        let Some((row, next)) = end.and_then(|at| rest.split_at_checked(at)).filter(|(_, next)| !next.is_empty()) else { break };
+        rows.push(row);
+        rest = next.trim_start_matches(' ');
+    }
+    rows.push(rest);
+    Ok(rows)
 }
 
 /// Resolve installed fallback faces for `lacking` characters in `dirs`, applying nearest bold/italic style.
@@ -1015,11 +1251,8 @@ fn sketch_fallback_faces(dirs: &[PathBuf], lacking: &BTreeSet<char>, style: &Tex
             Some(place) => *place,
             None => {
                 let Some(mut face_data) = face_at(&key.0, key.1) else { continue };
-                if style.bold
-                    && ttf_parser::Face::parse(face_data.bytes(), face_data.index).is_ok_and(|f| !f.is_bold())
-                    && let Some(weight) = variable_bold(&face_data)
-                {
-                    face_data.weight = Some(weight);
+                if style.bold && ttf_parser::Face::parse(face_data.bytes(), face_data.index).is_ok_and(|f| !crate::fonts::marks_bold(&f)) {
+                    face_data.embolden();
                 }
                 if TextMetrics::new(&face_data, style).is_err() {
                     continue;
@@ -1074,15 +1307,16 @@ pub(crate) fn lay_text_with_missing_in(
     let along = path.map(|pts| Path::new(pts, style.reverse)).transpose()?;
     let anchor = along.as_ref().map(|p| p.anchor(style.align)).unwrap_or(0.0);
     let (sin, cos) = angle.det_sin_cos();
-    let lift = style.vertical_align.shift(text.split('\n').count(), height, pitch, metrics.descent(height)?);
 
     let lacking: BTreeSet<char> = text.split('\n').flat_map(|line| metrics.missing(line)).filter(|ch| is_complex_script(*ch)).collect();
     let (mut other_data, mut found) = sketch_fallback_faces(dirs, &lacking, style);
     // A diameter copied from a dimension or imported from DXF needs the same outline offline.
     // Only installed fallbacks can vary between computers and trigger a saved-font warning.
     let system_faces = other_data.len();
-    if text.contains('⌀') && metrics.is_missing('⌀') {
-        other_data.push(crate::fonts::drawing_symbols());
+    if metrics.borrows_diameter(text) {
+        let mut symbols = crate::fonts::drawing_symbols();
+        symbols.heavier = style.bold;
+        other_data.push(symbols);
         found.insert('⌀', other_data.len());
     }
     let mut unresolved_complex = lacking.iter().any(|ch| !found.contains_key(ch));
@@ -1106,18 +1340,34 @@ pub(crate) fn lay_text_with_missing_in(
     let shears: Vec<f64> =
         std::iter::once(shear).chain(other_metrics.iter().map(|f| if style.italic && !f.is_italic() { lean } else { 0.0 })).collect();
 
+    let lay = |line: &str| {
+        if found.is_empty() {
+            Ok(metrics.laid_out(line, k))
+        } else {
+            mixed_line(line, &faces, &found, &scales, None, false).map_err(|_| SketchError::Invalid("a run of text the font can't shape".into()))
+        }
+    };
+    let boxed = style.width > 0.0 && along.is_none();
+    let mut rows = Vec::new();
+    for line in text.split('\n') {
+        if boxed {
+            rows.extend(rows_in_box(line, style.width, style.letter_spacing < 0.0, |row| Ok(lay(row)?.width))?);
+        } else {
+            rows.push(line);
+        }
+    }
+    let lift = style.vertical_align.shift(rows.len(), height, pitch, metrics.descent(height)?);
+
     let mut out = Vec::new();
+    // The heavier glyphs worked out so far, by face, glyph and whether they stand on a letter: the same letters come again.
+    let mut heavy: HashMap<(usize, u16, bool), Vec<Vec<Seg2>>> = HashMap::new();
     let mut used_fallback = false;
     let mut missing = Vec::new();
     let mut seen_missing = HashSet::new();
-    for (row, line) in text.split('\n').enumerate() {
+    for (row, line) in rows.into_iter().enumerate() {
         let base_y = lift - (row as f64) * pitch;
-        let laid = if found.is_empty() {
-            metrics.laid_out(line, k)
-        } else {
-            mixed_line(line, &faces, &found, &scales, None, false).map_err(|_| SketchError::Invalid("a run of text the font can't shape".into()))?
-        };
-        let start = style.align.start(laid.width);
+        let laid = lay(line)?;
+        let start = style.align.start(laid.width) + if boxed { style.align.inside(style.width) } else { 0.0 };
         let mut line_missing: Vec<(usize, char)> = Vec::new();
         for run in &laid.runs {
             if run.face != 0 && run.face <= system_faces {
@@ -1180,17 +1430,25 @@ pub(crate) fn lay_text_with_missing_in(
                     ob.finish();
                     ob.loops
                 };
-                let mut loops = outline(origin, dir, up, rise);
                 // Asked of the glyph upright at the sketch's origin and cut there, then set in its
                 // place, so every copy of a letter is cut alike, whatever way it faces, and the
                 // answer is worked out once.
-                let upright = outline(Vec2::ZERO, Vec2::X, Vec2::new(0.0, 1.0), 0.0);
-                if let Some(how) = text_corners::corner_for(&upright, noise, height)?
-                    && let Some(cut) = text_corners::cut(&upright, noise, how)
-                {
-                    let place = Rigid2::along_unit(dir, origin + up * rise);
-                    loops = cut.iter().map(|contour| contour.iter().map(|s| place.seg(s)).collect()).collect();
+                let mut upright = outline(Vec2::ZERO, Vec2::X, Vec2::new(0.0, 1.0), 0.0);
+                let by = face_metrics.heavier * face_scale;
+                if by > 0.0 {
+                    // The pen moved on past the wider letter before a mark that stands on it.
+                    let after_letter = advance == 0.0 && !run.rtl;
+                    let made = heavy.entry((run.face, gid.0, after_letter));
+                    upright = made.or_insert_with(|| heavier_letter(&upright, by, face_metrics.cap * face_scale, after_letter)).clone();
                 }
+                let place = Rigid2::along_unit(dir, origin + up * rise);
+                let placed = |loops: &[Vec<Seg2>]| loops.iter().map(|contour| contour.iter().map(|s| place.seg(s)).collect()).collect();
+                let cut = text_corners::corner_for(&upright, noise, height)?.and_then(|how| text_corners::cut(&upright, noise, how));
+                let loops: Vec<Vec<Seg2>> = match cut {
+                    Some(cut) => placed(&cut),
+                    None if by > 0.0 => placed(&upright),
+                    None => outline(origin, dir, up, rise),
+                };
                 out.extend(loops.iter().flatten().filter_map(LinkGeom::from_seg));
                 // A font can give a glyph any number of points: stop where the link would be refused anyway.
                 if out.len() > MAX_LINK_ENTITIES {
@@ -1209,6 +1467,14 @@ pub(crate) fn lay_text_with_missing_in(
         return Err(SketchError::Invalid("the text does not fit its path".into()));
     }
     Ok((out, unresolved_complex, used_fallback, missing))
+}
+
+/// The outline `loops` of a glyph standing on y = 0 with every side moved out `by`, its capitals still `cap` high and
+/// its left edge where it was; a mark set `after_letter` stays over that letter's middle instead. A glyph too fine to
+/// be made heavier stays as it is.
+fn heavier_letter(loops: &[Vec<Seg2>], by: f64, cap: f64, after_letter: bool) -> Vec<Vec<Seg2>> {
+    let shift = if after_letter { -by } else { by };
+    cad_geom::heavier_glyph::heavier_glyph(loops, by, cap, shift).unwrap_or_else(|| loops.to_vec())
 }
 
 /// Default-ignorable codepoints hidden by HarfRust during shaping (`ot_shape::hide_default_ignorables`).

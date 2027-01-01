@@ -86,7 +86,7 @@ fn legacy_offset_capture_persists_reserved_curves_without_a_transient_associatio
     assert!(solved.sketch.offsets[0].topology.is_some(), "legacy upgrade belongs only to the evaluated copy");
     let index = solidcraft_doc::profile_selection_indices(
         solved,
-        &ProfileSel::Curves { loops: vec![reserved.clone()], sides: Vec::new(), holes: Vec::new() },
+        &ProfileSel::Curves { loops: vec![reserved.clone()], sides: Vec::new(), holes: Vec::new(), beside: Vec::new() },
     )
     .unwrap()[0];
     let extrusion = run(&mut session, "solid.extrude", json!({"sketch":sketch,"profiles":[index],"distance":2,"name":"Legacy inner"}))["feature"]

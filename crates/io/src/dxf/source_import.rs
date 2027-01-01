@@ -66,23 +66,40 @@ impl SourceBudget {
 /// Parse once into the common owned file, under the explicitly named existing
 /// sketch-import admission. Strict read_dxf_file admission remains unchanged.
 pub(super) fn read(parsed: ParsedDxf, input_bytes: usize) -> Result<DxfFile<DxfShape>> {
+    read_with_scale(parsed, input_bytes, None).map(|(file, _)| file)
+}
+
+/// Like [`read`], optionally overriding the file's `$INSUNITS` millimetre scale and returning the
+/// file's own detected millimetre scale alongside the parsed file.
+pub(super) fn read_with_scale(parsed: ParsedDxf, input_bytes: usize, unit_override_mm: Option<f64>) -> Result<(DxfFile<DxfShape>, f64)> {
     let p = parsed.pairs;
     let mut budget = SourceBudget::new(p.len(), input_bytes)?;
-    let k = units_scale(&p);
+    let detected = units_scale(&p);
+    let k = match unit_override_mm {
+        Some(v) if v.is_finite() && v > 0.0 && v <= 1e6 => v,
+        Some(_) => return Err(IoError::Invalid("DXF unit scale override must be a positive finite number".into())),
+        None => detected,
+    };
     let start = p.iter().position(|(c, v)| *c == 2 && v == "ENTITIES").ok_or_else(|| IoError::Invalid("no ENTITIES section".into()))?;
     let mut file = DxfFile::for_sketch_import()?;
     if let Some(bs) = p.iter().position(|(c, v)| *c == 2 && v == "BLOCKS") {
         let mut current: Option<(String, Vec2, Vec<Ent>)> = None;
+        let mut external = false;
         for entity in section(&p, bs)? {
             match entity.kind.as_str() {
                 "BLOCK" => {
+                    // An external reference's block (flags 4 and 8) is empty here.
+                    external = entity.get(70).is_some_and(|v| (v as i64) & 12 != 0);
                     let base = Vec2::new(entity.get(10).unwrap_or(0.0) * k, entity.get(20).unwrap_or(0.0) * k);
                     let name = entity.text(2).unwrap_or("");
                     budget.charge(name.len(), 1)?;
                     current = Some((owned_source(name)?, base, Vec::new()));
                 }
                 "ENDBLK" => {
-                    if let Some((name, base, list)) = current.take() {
+                    // Left out, so that placing it counts as placing a missing block.
+                    if let Some((name, base, list)) = current.take()
+                        && !(external && list.is_empty())
+                    {
                         let entities = records(list, k, &mut file, &mut budget)?;
                         file.insert_source_block(name, base, entities)?;
                     }
@@ -100,7 +117,25 @@ pub(super) fn read(parsed: ParsedDxf, input_bytes: usize) -> Result<DxfFile<DxfS
         file.push_import_record(entity)?;
     }
     file.set_source_work(budget.work);
-    Ok(file)
+    Ok((file, detected))
+}
+
+/// The text records of `pairs`, an ENTITIES section that starts at its first pair, with `k`
+/// millimetres to a file unit ([`super::read_dxf_labels`]).
+pub(super) fn labels(pairs: &[(i32, String)], k: f64, input_bytes: usize) -> Result<Vec<DxfLabel>> {
+    let mut budget = SourceBudget::new(pairs.len(), input_bytes)?;
+    let mut file = DxfFile::for_sketch_import()?;
+    let entities = records(section(pairs, 0)?, k, &mut file, &mut budget)?;
+    let mut work = budget.work;
+    let mut out = Vec::new();
+    for entity in &entities {
+        let mut geometry = Vec::new();
+        project_records(&file, std::slice::from_ref(entity), None, 0, &mut geometry, &mut work, true)?;
+        if let (Some(source), Some(text)) = (entity.source_text(), geometry.pop()) {
+            out.push(DxfLabel { kind: source.kind(), layer: file.source_layer_name(entity.layer())?.to_string(), text });
+        }
+    }
+    Ok(out)
 }
 
 /// A text's angle in degrees. TEXT holds it in group 50, in degrees; MTEXT's group 50 is in
@@ -133,7 +168,7 @@ fn omitted(kind: &str) -> Result<DxfShape> {
 /// Whether the entity's own X axis runs along -X. A circle's and an arc's centre and a
 /// lightweight polyline's vertices are in the entity's OCS. For a -Z normal, the DXF
 /// arbitrary axis algorithm gives -X and +Y as its in-plane axes.
-fn reversed_x(entity: &Ent) -> bool {
+pub(super) fn reversed_x(entity: &Ent) -> bool {
     matches!(
         (layered_number(entity, 210), layered_number(entity, 220), layered_number(entity, 230)),
         (Ok(None | Some(0.0)), Ok(None | Some(0.0)), Ok(Some(-1.0)))
@@ -295,12 +330,11 @@ fn records(entities: Vec<Ent>, k: f64, file: &mut DxfFile<DxfShape>, budget: &mu
                         let text = text.trim();
                         budget.charge(text.len(), 1)?;
                         budget.copied(text.len())?;
-                        DxfShape::Text {
-                            at: pt(x, y),
-                            height: height * k,
-                            angle_deg: text_angle_deg(&entity),
-                            text: sketch_text(text, entity.kind == "TEXT")?,
-                        }
+                        // TEXT is placed in its OCS; MTEXT in world coordinates. With the OCS X
+                        // axis reversed, the text starts at -x and runs the other way round.
+                        let angle = text_angle_deg(&entity);
+                        let (x, angle) = if entity.kind == "TEXT" && reversed_x(&entity) { (-x, 180.0 - angle) } else { (x, angle) };
+                        DxfShape::Text { at: pt(x, y), height: height * k, angle_deg: angle, text: sketch_text(text, entity.kind == "TEXT")? }
                     }
                     _ => omitted(&entity.kind)?,
                 },
@@ -355,30 +389,52 @@ impl DxfFile<DxfShape> {
     /// Project the actual imported source records for the sketch consumer.
     /// Block expansion and metadata interpretation happen here, once per call.
     pub fn sketch_geometry(&self) -> Result<Vec<Geom2>> {
-        project(self, true)
+        project(self, None, true)
     }
 
     /// As [`Self::sketch_geometry`], but a SPLINE past the sketch's point cap is thinned to the cap
     /// as it was before #10875 (never split): for a drawing whose split splines would not fit the
     /// sketch's size limit.
     pub fn sketch_geometry_thinned(&self) -> Result<Vec<Geom2>> {
-        project(self, false)
+        project(self, None, false)
+    }
+
+    /// Like [`sketch_geometry`](Self::sketch_geometry), keeping only top-level entities on the
+    /// listed DXF layers when `allowed` is `Some`.
+    pub fn sketch_geometry_for_layers(&self, allowed: Option<&[String]>) -> Result<Vec<Geom2>> {
+        project(self, allowed, true)
+    }
+
+    /// Top-level non-omitted entity counts per DXF layer name, sorted by name.
+    pub fn source_layer_counts(&self) -> Vec<(String, usize)> {
+        let mut counts = std::collections::BTreeMap::<String, usize>::new();
+        for entity in self.entities() {
+            if matches!(entity.geometry(), DxfShape::SourceOmitted { .. }) {
+                continue;
+            }
+            if let Ok(name) = self.source_layer_name(entity.layer()) {
+                *counts.entry(name.to_string()).or_insert(0) += 1;
+            }
+        }
+        counts.into_iter().collect()
     }
 }
 
-pub(super) fn project(file: &DxfFile<DxfShape>, split_long: bool) -> Result<Vec<Geom2>> {
+pub(super) fn project(file: &DxfFile<DxfShape>, allowed: Option<&[String]>, split_long: bool) -> Result<Vec<Geom2>> {
     if !file.is_sketch_import() {
         return Err(IoError::Invalid("sketch source projection requires SketchImport admission".into()));
     }
+    let allowed_set: Option<std::collections::HashSet<&str>> = allowed.map(|list| list.iter().map(String::as_str).collect());
     let mut out = Vec::new();
     let mut work = file.source_work();
-    project_records(file, file.entities(), 0, &mut out, &mut work, split_long)?;
+    project_records(file, file.entities(), allowed_set.as_ref(), 0, &mut out, &mut work, split_long)?;
     Ok(out)
 }
 
 fn project_records(
     file: &DxfFile<DxfShape>,
     records: &[DxfFileEntity<DxfShape>],
+    allowed: Option<&std::collections::HashSet<&str>>,
     depth: usize,
     out: &mut Vec<Geom2>,
     work: &mut usize,
@@ -386,6 +442,12 @@ fn project_records(
 ) -> Result<()> {
     for entity in records {
         visit(work, 1)?;
+        if depth == 0
+            && let Some(layers) = allowed
+            && !file.source_layer_name(entity.layer()).is_ok_and(|name| layers.contains(name))
+        {
+            continue;
+        }
         match entity.geometry() {
             DxfShape::SourceOmitted { .. } => {}
             DxfShape::Insert { block, at, scale, angle_deg, columns, rows, column_spacing, row_spacing } => {
@@ -394,7 +456,7 @@ fn project_records(
                     continue;
                 }
                 let mut inner = Vec::new();
-                project_records(file, block.entities(), depth + 1, &mut inner, work, split_long)?;
+                project_records(file, block.entities(), None, depth + 1, &mut inner, work, split_long)?;
                 if inner.is_empty() {
                     continue;
                 }

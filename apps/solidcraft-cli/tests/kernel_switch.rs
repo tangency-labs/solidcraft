@@ -121,3 +121,38 @@ fn a_design_saved_on_solidcore_is_built_again_when_opened_on_another_kernel() {
     assert_eq!(declined("elsewhere"), before, "back on solidcore, no kernel is asked");
     let _ = std::fs::remove_file(&path);
 }
+
+/// A design with a kernel of its own runs its commands there, whatever the program is set to: what
+/// that kernel does not make is refused and never solidcore's. A design beside it runs on the
+/// program's, and one kept on solidcore stays there while the program is on another.
+#[test]
+fn an_open_design_with_its_own_kernel_runs_there_whatever_the_program_is_set_to() {
+    use solidcraft_engine::doc::kernel_stamp::RunsOn;
+    let _back = OnSolidcore::hold();
+    let own = |kernel: held_kernel::WorkKernel| {
+        let mut s = crate::cli_support::session();
+        Arc::make_mut(&mut s.doc).runs_on = RunsOn::only(kernel);
+        s
+    };
+    let make = |s: &mut solidcraft_engine::Session| s.execute("solid.box", &json!({"length": 10, "width": 20, "height": 5, "body_name": "Plate"}));
+    let faces = |s: &solidcraft_engine::Session| s.model.state().body("Plate").map(|b| b.body.face_count());
+
+    let mut elsewhere = own(held_kernel::WorkKernel::only(Arc::new(Elsewhere)));
+    let before = declined("elsewhere");
+    let refused = make(&mut elsewhere).map_err(|e| e.to_string());
+    assert!(refused.as_ref().is_err_and(|e| e.contains("elsewhere")), "{refused:?}");
+    assert!(declined("elsewhere") > before, "it was asked");
+    assert_eq!(faces(&elsewhere), None, "solidcore did not make it instead");
+
+    let before = declined("elsewhere");
+    let mut beside = crate::cli_support::session();
+    make(&mut beside).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!((faces(&beside), declined("elsewhere")), (Some(6), before), "the design beside it is solidcore's");
+
+    asked::offer(vec![Arc::new(Elsewhere)]);
+    held_kernel::switch(Some("elsewhere")).unwrap();
+    let mut kept = own(held_kernel::WorkKernel::solidcore());
+    make(&mut kept).unwrap_or_else(|e| panic!("{e}"));
+    kept.rebuild_on_kernel();
+    assert_eq!((faces(&kept), declined("elsewhere")), (Some(6), before), "kept on solidcore while the program is on another");
+}

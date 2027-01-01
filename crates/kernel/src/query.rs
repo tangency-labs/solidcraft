@@ -2,8 +2,10 @@
 //! ready ([`Query`]) answers where its edges run, where a point lies on its faces and which way
 //! they face, how far a point is from an edge, which faces a ray meets, and its outline.
 
+use std::borrow::Cow;
+
 use solidcraft_kernel_api::record::Vec3;
-use solidcraft_kernel_api::record::brep::Brep;
+use solidcraft_kernel_api::record::brep::{Brep, Curve};
 use solidcraft_kernel_api::{OpKind, Queries};
 
 pub use solidcraft_kernel_api::query::{AxialExtent, OutlineStretch, QueryRefused, SurfacePoint};
@@ -123,6 +125,23 @@ impl<'a> Query<'a> {
         match &self.form {
             Form::Record { form, .. } => kernel().query_edge_interval(form, e),
             Form::Held { held, .. } => held.edge_interval(e),
+        }
+    }
+
+    /// The curve edge `e`'s parameter is on: the one its intervals and [`Query::outline_stretches`]
+    /// are on. A kernel may give a curve on a parameter of its own, so where the record answers these
+    /// queries, the curve is the record's, whatever the kernel holding the body gives. Where that
+    /// kernel answers them, the curve is its own, never the record's in its place
+    /// ([`crate::Body::edge_exact`] takes that one): `None` when it gives no exact curve, or one over
+    /// another interval than it answers here.
+    #[must_use]
+    pub fn edge_parameters(&self, e: usize) -> Option<Cow<'a, Curve>> {
+        match &self.form {
+            Form::Record { record, .. } => record.edges.get(e).map(|x| Cow::Borrowed(x.parameters())),
+            Form::Held { body, held } => {
+                let exact = body.edge_curve(e)?.exact().filter(|x| held.edge_interval(e) == Some(x.interval))?;
+                Some(Cow::Owned(exact.form.unwrap_or(exact.curve)))
+            }
         }
     }
 
@@ -277,7 +296,7 @@ impl<'a> Query<'a> {
     pub fn ray_known_in_segment(&self, o: Vec3, d: Vec3, accept: f64, reach: f64) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
         match &self.form {
             Form::Record { form, .. } => kernel().query_ray_known_in_segment(form, o, d, accept, reach),
-            Form::Held { held, .. } => held.ray_known(o, d, accept, reach),
+            Form::Held { held, .. } => held.ray_known_in_segment(o, d, accept, reach),
         }
     }
 
@@ -508,6 +527,7 @@ mod tests {
         assert!(hits.as_ref().is_ok_and(|h| !h.is_empty()), "the ray meets the block");
         assert_eq!(got.ray(o, d, 1e-6, f64::INFINITY), hits);
         assert_eq!(got.ray_known(o, d, 1e-6, f64::INFINITY), want.ray_known(o, d, 1e-6, f64::INFINITY));
+        assert_eq!(got.ray_known_in_segment(o, d, 1e-6, 20.0), want.ray_known_in_segment(o, d, 1e-6, 20.0));
         let view = Vec3::new(0.0, 0.0, 1.0);
         let outline = want.outline_stretches(view, 40.0);
         assert!(outline.as_ref().is_ok_and(|o| !o.is_empty()), "the block has an outline");

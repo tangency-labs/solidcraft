@@ -66,6 +66,7 @@ pub fn curve_points(
         tol,
         max_len: f64::INFINITY,
         turn,
+        focus: None,
     };
     let ends = [at(t0)?, at(t1)?];
     let [front, back] = ends;
@@ -223,6 +224,7 @@ mod tests {
                     tol,
                     max_len: f64::INFINITY,
                     turn,
+                    focus: None,
                 };
                 let ends = [at(0.0).unwrap(), at(1.0).unwrap()];
                 let direction = |t: f64| eval.derivs(t).map(|d| d.1).filter(|d| d.is_finite());

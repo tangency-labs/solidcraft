@@ -39,6 +39,7 @@
 
 use crate::error::{Result, SolidError};
 use crate::Vec3;
+use cad_geom::disjoint::{join_least, root};
 
 const OP: &str = "query::like_features";
 
@@ -162,7 +163,7 @@ pub fn like_features(walls: &[Wall], rims: &[Rim], tol: f64) -> Result<Vec<Vec<R
     }
 
     // Walls on one cylinder that share an edge are one feature (union-find, smallest root).
-    let mut root: Vec<usize> = (0..walls.len()).collect();
+    let mut parent: Vec<usize> = (0..walls.len()).collect();
     let mut users: Vec<Vec<usize>> = vec![Vec::new(); rims.len()];
     for (i, w) in walls.iter().enumerate() {
         for &e in &w.edges {
@@ -182,18 +183,14 @@ pub fn like_features(walls: &[Wall], rims: &[Rim], tol: f64) -> Result<Vec<Vec<R
                     continue;
                 };
                 if one_cylinder(wa, ua, wb, ub, tol) {
-                    let (ra, rb) = (find(&root, a), find(&root, b));
-                    let (lo, hi) = (ra.min(rb), ra.max(rb));
-                    if let Some(r) = root.get_mut(hi) {
-                        *r = lo;
-                    }
+                    join_least(&mut parent, a, b);
                 }
             }
         }
     }
     let mut members: Vec<Vec<usize>> = vec![Vec::new(); walls.len()];
     for i in 0..walls.len() {
-        let r = find(&root, i);
+        let r = root(&mut parent, i);
         if let Some(m) = members.get_mut(r) {
             m.push(i);
         }
@@ -223,17 +220,6 @@ pub fn like_features(walls: &[Wall], rims: &[Rim], tol: f64) -> Result<Vec<Vec<R
         }
     }
     Ok(groups)
-}
-
-/// The root of `i` in the union-find `root`.
-fn find(root: &[usize], mut i: usize) -> usize {
-    while let Some(&p) = root.get(i) {
-        if p == i {
-            break;
-        }
-        i = p;
-    }
-    i
 }
 
 /// Walls `a` and `b` (unit axes `ua`, `ub`) lie on one cylinder.

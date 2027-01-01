@@ -120,7 +120,7 @@
     "navbar.line_width.to_paper": "Käytä todellista leveyttä, paperileveyttä tällä zoomauksella."
   },
   "fr": {
-    "navbar.description.line_width": "Bascule les traits du dessin entre la largeur sur le papier et une largeur qui reste à taille réelle lors du zoom.",
+    "navbar.description.line_width": "Affiche les traits du plan à leur épaisseur sur le papier ou à une épaisseur qui reste constante à l’écran pendant le zoom.",
     "navbar.line_width": "Largeur de trait",
     "navbar.line_width.ideal": "Largeur idéale",
     "navbar.line_width.paper": "Largeur réelle",

@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use cad_geom::det::DetMath;
+use cad_geom::vec_geom::Vec3Geom;
 use serde_json::Value;
 use solidcraft_derive::json;
 use std::f64::consts::{FRAC_PI_2, PI};
@@ -121,7 +122,22 @@ fn a_face_pick_beside_a_round_wall_relieves_the_face_it_is_exactly_nearest() {
     let pick = {
         let st = s.model.state();
         let b = st.body("Plate").unwrap();
-        let mesh_face = |p: [f64; 3]| solidcraft_doc::appearance::nearest_face(b, Vec3::new(p[0], p[1], p[2])).unwrap().1;
+        // Keep this search on the display triangles: its witness must disagree with the exact
+        // face query. Fetch the mesh once for the grid of candidate picks.
+        let mesh = b.mesh();
+        let mesh_face = |p: [f64; 3]| {
+            let point = Vec3::new(p[0], p[1], p[2]);
+            mesh.triangles
+                .iter()
+                .zip(&mesh.tri_face)
+                .filter_map(|(triangle, face)| {
+                    let [a, b, c] = mesh.tri(triangle)?;
+                    Some((cad_geom::simplify::closest_on_triangle(point, a, b, c).dist(point), *face))
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .unwrap()
+                .1
+        };
         let floor = mesh_face([20.0, 25.0, 4.0]);
         [0.02, 0.05, 0.1]
             .into_iter()
