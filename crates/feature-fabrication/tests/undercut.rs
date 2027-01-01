@@ -604,6 +604,14 @@ fn small_curved_faces_are_checked_too() {
     }
 }
 
+/// A ball of radius 2,000 is cut until its pieces lie within 0.05 of it, and one of radius 5,000 would take
+/// too many of them: at least 2 × 1024 columns of 512 steps, where 262,144 are allowed.
+#[test]
+fn a_ball_too_large_for_its_pieces_is_unreadable() {
+    let report = check(&sphere(v(0.0, 0.0, 0.0), 5000.0).unwrap(), Z);
+    assert!(!report.faces.is_empty() && report.faces.iter().all(|f| wholly(f, Reason::Unreadable)), "{report:#?}");
+}
+
 /// The coarser pass cuts a small round outline into so few pieces that they don't cover the face. That
 /// says nothing against what the finer pass found, of the dome or of the plate round it.
 #[test]

@@ -8,12 +8,12 @@
 //! which side it is on. [`patches`] cuts the triangles where that side changes.
 //!
 //! The work is bounded: [`COLUMNS`] columns are each halved at most [`MOST_HALVINGS`] times, by
-//! an explicit stack of no more than the sum of the two, so a face has at most 32,769 lines; and
-//! each span of a line has at most [`MOST_STEPS`] steps. The caller says how many triangles it
-//! takes at most. All lines held, those still waiting included, have no more spans between them
-//! than that, of five corners each at first. How many triangles the lines give is worked out
-//! before any is made, and before a line is read finer, so no more than about five corners are
-//! held for each triangle allowed.
+//! an explicit stack of no more than the sum of the two, so a face has at most 32,769 lines. The
+//! caller says how many triangles it takes at most. All lines held, those still waiting included,
+//! have no more spans between them than that, of five corners each at first. The steps along `v`
+//! double until the pieces are flat enough. How many triangles they give is worked out before any is
+//! made, and before a line is read finer, so the doubling ends, and no more than about five corners
+//! are held for each triangle allowed. A face that still isn't flat enough then is not told.
 //!
 //! Not upstream. Deviations: none (no upstream counterpart). No recursion.
 
@@ -31,9 +31,6 @@ const COLUMNS: u32 = 8;
 
 /// The most times a column is halved.
 const MOST_HALVINGS: u32 = 12;
-
-/// The most steps along `v` in one span of a line.
-const MOST_STEPS: usize = 256;
 
 /// The steps a line is read in at first. Two lines are compared at the ends of these.
 const FIRST_STEPS: usize = 4;
@@ -79,8 +76,8 @@ pub struct Corner {
 
 /// A trimmed face as flat triangles with their corners on its surface. Between two neighbouring
 /// lines, and between two corners of a line, the surface is within `chord` of flat and turns by
-/// no more than `turn` radians, as far as the places looked at and the most lines and steps
-/// allowed tell.
+/// no more than `turn` radians, as far as the places looked at tell. Two lines as close as they get
+/// are only asked to lie within `chord` of each other.
 ///
 /// `Ok(None)` when the face answered `None` anywhere, or gave a number that can't be used: it is
 /// unreadable, not smaller. So it is when `chord` or `turn` is not a finite number above 0.
@@ -386,6 +383,8 @@ impl<'a> Surface<'a> {
                 }
                 self.held = self.held.saturating_sub(middle.spans.len());
             } else {
+                // Their middle isn't looked at: what leaves two lines this close by more than the
+                // chord, and is back at the next, would lie between the places read of any column.
                 right.apart = !beside(left, &right, flat.chord);
             }
             if joined(left, &right) {
@@ -401,7 +400,8 @@ impl<'a> Surface<'a> {
     }
 
     /// Reads the lines finer until one number of steps is fine enough for all of them. Gives
-    /// them back with how many corners of a row make one step.
+    /// them back with how many corners of a row make one step. Only the triangles allowed bound the
+    /// steps: what was not found flat enough is never given back.
     fn steps(
         &mut self,
         mut lines: Vec<Line>,
@@ -424,9 +424,6 @@ impl<'a> Surface<'a> {
         loop {
             if each.saturating_mul(steps) > self.most {
                 return Err(End::Unreadable);
-            }
-            if steps >= MOST_STEPS {
-                break;
             }
             // The middle of each step must be there to look at.
             if stored < 2 * steps {
@@ -1086,6 +1083,42 @@ mod tests {
         // places more; 8 steps would be 128 triangles.
         let (got, used) = noisy(0.0);
         assert!(got.is_none() && used <= first + 8 * 6 + 9 * 4, "{used}");
+    }
+
+    /// An upright cylinder, 10 high, its lines once round it.
+    fn round(radius: f64) -> Face {
+        Face {
+            bounds: [[0.0, 10.0], [0.0, TAU]],
+            surface: Box::new(move |z, a| {
+                let (s, c) = det::sin_cos(a);
+                (v(radius * c, radius * s, z), v(c, s, 0.0), radius)
+            }),
+            spans: |_| Some(vec![[0.0, TAU]]),
+        }
+    }
+
+    /// A step over an angle t lies r (1 - cos(t / 2)) off the circle, and at 256 steps that is 1.0 for
+    /// this radius. The pieces are within the chord or there are none.
+    #[test]
+    fn a_large_face_is_cut_until_its_pieces_lie_on_it() {
+        let radius = 13_300.0;
+        let running = || false;
+        let cut = |most: usize| {
+            let mut poll = Poll::new(&running, None);
+            triangles(&mut round(radius), CHORD, TURN, most, &mut poll).unwrap()
+        };
+        // 2 × 8 columns. 1,024 steps lie 13,300 × (1 - cos(π / 1,024)) = 0.063 off, 2,048 a quarter
+        // of that.
+        let got = cut(16 * 2048).unwrap();
+        assert_eq!(got.len(), 16 * 2048);
+        for (p, q) in got.iter().flat_map(|[a, b, c]| [(a, b), (b, c), (c, a)]) {
+            let middle = (p.at + q.at) * 0.5;
+            let far = det::sqrt(middle.x * middle.x + middle.y * middle.y);
+            near(far, radius, CHORD);
+        }
+        for most in [16 * 2048 - 1, 16 * 256, 100] {
+            assert_eq!(cut(most), None, "{most}");
+        }
     }
 
     /// Lines that stay too far apart to be joined make no triangle, however many there are, so they
