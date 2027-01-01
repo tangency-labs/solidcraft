@@ -35,6 +35,7 @@ pub use analysis::DEVIATION_STEPS;
 pub use analysis::NOT_MEASURED;
 pub use analysis::NOT_SAMPLED;
 pub use analysis::SceneAnalysis;
+pub use analysis::corner_values;
 pub use analysis::deviation_place;
 pub use camera::Camera;
 pub use camera::CameraAnim;

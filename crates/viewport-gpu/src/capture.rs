@@ -935,13 +935,8 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
             };
             let [Some(a), Some(b), Some(c)] = t.map(|k| mesh.positions.get(k as usize).copied()) else { continue };
             let flat = (b - a).cross(c - a).normalized().unwrap_or(Vec3::Z);
-            // A mesh with values gives each vertex its own ([`SceneMesh::values`]), a triangle
-            // only when all three corners have a finite one: a corner without (a point not
-            // measured) would spread into the others'.
-            let values = m.values.as_ref().and_then(|v| match t.map(|k| v.get(k as usize).copied().filter(|x| x.is_finite())) {
-                [Some(x), Some(y), Some(z)] => Some([x, y, z]),
-                _ => None,
-            });
+            // A mesh with values gives each vertex its own ([`SceneMesh::values`]).
+            let values = m.values.as_ref().and_then(|v| solidcraft_viewport::corner_values(t.map(|k| v.get(k as usize).copied())));
             for ((k, p), value) in t.iter().zip([a, b, c]).zip(values.map_or([None; 3], |v| v.map(Some))) {
                 let n = mesh.normals.get(*k as usize).copied().filter(|n| n.is_finite() && n.len() > 0.5).unwrap_or(flat);
                 // A closed see-through body's cut is capped as a solid one's (#20870).

@@ -910,8 +910,8 @@ fn analysis(i: TOut, k: f32) -> vec4<f32> {
     }
     if (u.ana.x > 8.5) {
         // Scan Deviation: the middle colour up to `ana.y` to either side of 0, then `ana.w` even
-        // steps to `ana.z`. A corner that was not measured or not sampled has a value no distance
-        // reaches, which carries over its triangles.
+        // steps to `ana.z`. A triangle with a corner that was not measured or not sampled has at all
+        // three a value no distance reaches (`corner_values`).
         if (i.v > 1e20) {
             return out_color(vec4<f32>(clip_hatch(i, u.ana_c[8].rgb, u.ana_c[9].rgb, 1.0), 1.0));
         }

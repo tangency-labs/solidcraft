@@ -421,7 +421,7 @@ fn thickness_clips_out_of_range_with_hatch_and_focus_mode() {
 fn a_deviation_has_a_neutral_band_and_even_steps() {
     let Some(c) = capturer() else { return };
     // The value at the left edge and at the right edge of a flat square facing the view.
-    let square = |left: f32, right: f32| {
+    let corners = |values: [f32; 4]| {
         let mesh = Mesh {
             positions: vec![Vec3::new(-15.0, 0.0, -15.0), Vec3::new(15.0, 0.0, -15.0), Vec3::new(15.0, 0.0, 15.0), Vec3::new(-15.0, 0.0, 15.0)],
             normals: vec![Vec3::new(0.0, -1.0, 0.0); 4],
@@ -429,8 +429,9 @@ fn a_deviation_has_a_neutral_band_and_even_steps() {
             tri_face: vec![0, 0],
             ..Default::default()
         };
-        picture(c, mesh, Some(vec![left, right, right, left]), AnalysisMode::Deviation { tolerance: 0.1, end: 0.5 })
+        picture(c, mesh, Some(values.to_vec()), AnalysisMode::Deviation { tolerance: 0.1, end: 0.5 })
     };
+    let square = |left: f32, right: f32| corners([left, right, right, left]);
     let at = |img: &[u8], x: f64| {
         let (px, py) = screen(Vec3::new(x, 0.0, 3.0));
         pixel(img, px.round() as u32, py.round() as u32)
@@ -463,6 +464,15 @@ fn a_deviation_has_a_neutral_band_and_even_steps() {
     assert!(failed.iter().any(|p| p[0] < 40) && failed.iter().any(|p| p[0] > 90) && failed.iter().all(|p| grey(*p)), "{failed:?}");
     let skipped = row(&square(solidcraft_viewport::NOT_SAMPLED, 0.3));
     assert!(skipped.len() > 1 && !skipped.contains(&middle) && skipped != failed, "{skipped:?}");
+    // A triangle with a failed corner, one left out and one measured is failed all over: the
+    // values of the first two, blended, would be the second's near it, and a distance between them.
+    let mixed = corners([solidcraft_viewport::NOT_MEASURED, solidcraft_viewport::NOT_SAMPLED, 0.3, 0.3]);
+    let below = |x: f64| {
+        let (px, py) = screen(Vec3::new(x, 0.0, -8.0));
+        pixel(&mixed, px.round() as u32, py.round() as u32)
+    };
+    let seen: std::collections::HashSet<_> = (-60..=130).map(|k| below(f64::from(k) * 0.1)).collect();
+    assert!(seen.len() > 1 && seen.iter().all(|p| grey(*p)), "{seen:?}");
     let plain = picture(c, sphere(), None, AnalysisMode::Deviation { tolerance: 0.1, end: 0.5 });
     let (cx, cy, _) = disc();
     let p = pixel(&plain, cx.round() as u32, cy.round() as u32);

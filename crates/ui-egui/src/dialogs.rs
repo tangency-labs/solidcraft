@@ -2456,6 +2456,10 @@ impl Dialog {
             if matches!(sel, Sel::Face { body, .. } | Sel::Edge { body, .. } if !s.body_visible(body)) {
                 continue;
             }
+            if matches!(d.kind, Kind::ScanDeviation { .. }) {
+                crate::scan_deviation::preselect(&mut d, s, sel);
+                continue;
+            }
             // Align takes picked geometry as From, then To: what moves follows the From pick.
             if matches!(d.kind, Kind::Align { .. }) && matches!(sel, Sel::Face { .. } | Sel::Edge { .. } | Sel::Vertex { .. }) {
                 if let Some(inp) = d.inputs.iter_mut().skip(1).find(|i| i.items.is_empty() && fits(i.accept, sel)) {
@@ -16529,7 +16533,7 @@ fn construct_picks(id: &str) -> Option<(&'static str, &'static str, &'static [(&
 }
 
 /// Is `body` an imported mesh body (no B-rep, so no vertices of its own)?
-fn is_mesh_body(s: &Session, body: &str) -> bool {
+pub(crate) fn is_mesh_body(s: &Session, body: &str) -> bool {
     crate::open_meshing::session_world(s).body(body).is_some_and(|b| b.body.is_mesh())
 }
 

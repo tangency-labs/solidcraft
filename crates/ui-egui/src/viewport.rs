@@ -1743,7 +1743,7 @@ fn view_keys(
     // and the body it measured to see-through ([`crate::scan_deviation`]).
     if let Some(asked) = app.session.scan_deviation_asked() {
         (&asked.mesh, &asked.body, app.session.scan_deviation_generation()).hash(&mut h);
-        app.session.scan_deviation_kept().map(|m| std::sync::Arc::as_ptr(&m) as usize).hash(&mut h);
+        crate::scan_deviation::shown(app).map(|m| std::sync::Arc::as_ptr(&m) as usize).hash(&mut h);
     }
     // So are the faces Isocurve Analysis shows (their curves follow the bodies, hashed above).
     for pick in &app.session.isocurves {
@@ -3959,14 +3959,9 @@ impl BodyDraw {
             };
             // Exactly three vertices per triangle, in mesh order: a class change regenerates the
             // runs without touching the vertices (see `reindex_block`).
-            // A triangle takes its corners' values only when all three have one: a corner
-            // without (not measured) would spread into the others'.
-            let values = |t: &[u32; 3]| match (self.values.as_ref(), t.map(|k| k as usize)) {
-                (Some(v), [i, j, k]) => match (v.get(i), v.get(j), v.get(k)) {
-                    (Some(a), Some(b), Some(c)) if a.is_finite() && b.is_finite() && c.is_finite() => Some([*a, *b, *c]),
-                    _ => None,
-                },
-                _ => None,
+            let values = |t: &[u32; 3]| {
+                let v = self.values.as_ref()?;
+                solidcraft_viewport::corner_values(t.map(|k| v.get(k as usize).copied()))
             };
             for (ti, t) in m.triangles.iter().enumerate() {
                 let [a, b, c] = t.map(corner);
@@ -12230,7 +12225,7 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     // A surface analysis colours the faces itself: a whole hovered body is then drawn again,
     // not lit in the model's draw (`hovered_in_model`).
     app.session.analysis.is_some().hash(&mut h);
-    app.session.scan_deviation_kept().is_some().hash(&mut h);
+    crate::scan_deviation::shown(app).is_some().hash(&mut h);
     crate::render_workspace::assign::preview_key(app).hash(&mut h);
     crate::selection_mode::picks(app).hash(&mut h);
     crate::render_workspace::active(app).hash(&mut h);
@@ -18544,6 +18539,8 @@ impl QuietMotion {
             || crate::frame::dock_dragging(ui.ctx())
             // Surface Types's tooltip follows the pointer across a face: every move draws a frame.
             || app.session.surface_types
+            // So does what is read off a Scan Deviation, from one vertex to the next.
+            || app.session.scan_deviation_asked().is_some()
             || !ui.is_enabled()
             || ui.input(|i| i.pointer.any_down() || i.pointer.any_released() || i.pointer.any_pressed());
         if busy {

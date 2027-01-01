@@ -102,14 +102,26 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
         if !wanted {
             m.job.cancel(false);
         }
-        let outcome = if m.job.progress.is_cancelled() { Outcome::Cancelled } else { Outcome::Done };
+        let failed = match app.session.scan_deviation_standing() {
+            Some(ScanStanding::Failed(why)) if wanted => Some(why),
+            _ => None,
+        };
+        let outcome = match &failed {
+            _ if m.job.progress.is_cancelled() => Outcome::Cancelled,
+            Some(why) => Outcome::Failed(why.clone()),
+            None => Outcome::Done,
+        };
         crate::operations::ended(app, &key(&m), outcome);
-        if let Some(ScanStanding::Failed(why)) = app.session.scan_deviation_standing().filter(|_| wanted) {
+        if let Some(why) = failed {
             app.set_status(why, true);
         }
         ctx.request_repaint();
     }
-    if let Some(job) = app.session.start_scan_deviation_job() {
+    #[cfg(test)]
+    let job = app.session.start_scan_deviation_job_after(tests::held());
+    #[cfg(not(test))]
+    let job = app.session.start_scan_deviation_job();
+    if let Some(job) = job {
         app.scan_measuring = Some(Measuring { job, serial: crate::operations::serial(), session: app.session.uid });
         soon();
     }
@@ -118,15 +130,18 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
 /// Stop a running measuring (Esc, or its row's X): the scan stays without colours until the map is
 /// asked for again. `false` when none is running.
 pub fn cancel(app: &SolveApp) -> bool {
-    let Some(m) = app.scan_measuring.as_ref().filter(|m| !m.job.progress.is_cancelled() && !m.job.finished()) else { return false };
-    m.job.cancel(true);
-    true
+    app.scan_measuring.as_ref().is_some_and(|m| !m.job.progress.is_cancelled() && m.job.cancel(true))
 }
 
 /// The map body `b` is coloured by, once it is measured.
 pub(crate) fn map_of(app: &SolveApp, b: &str) -> Option<std::sync::Arc<ScanMap>> {
-    let s = &app.session;
-    s.scan_deviation_asked().filter(|asked| asked.mesh == b).and_then(|_| s.scan_deviation_kept())
+    app.session.scan_deviation_asked().filter(|asked| asked.mesh == b).and_then(|_| shown(app))
+}
+
+/// The map on, once it is measured and while the view shows the bodies it was measured on: a Motion
+/// Study's step may show others under the same names.
+pub(crate) fn shown(app: &SolveApp) -> Option<std::sync::Arc<ScanMap>> {
+    if crate::dialogs_motion::preview_world(app).is_some() { None } else { app.session.scan_deviation_kept() }
 }
 
 /// The distance `mm` with its side, as the view labels it: "+0.31 mm", "−0.02 mm"; one without a
@@ -148,7 +163,7 @@ pub(crate) fn legend(app: &SolveApp) -> Option<AnalysisLegend> {
     let Some(SurfaceAnalysis::Deviation { tolerance, .. }) = app.session.analysis else { return None };
     let title = solidcraft_ui_text::tr_command(COMMAND, "Scan Deviation");
     let mut rows = Vec::new();
-    if let Some(map) = app.session.scan_deviation_kept() {
+    if let Some(map) = shown(app) {
         let end = app.session.scan_deviation_end()?;
         let t = Tokens::get();
         let col = solidcraft_theme::srgb;
@@ -274,6 +289,29 @@ pub(crate) fn picking_mesh(app: &SolveApp) -> Option<bool> {
     app.dialog.as_ref().filter(|d| d.wants_picks()).and_then(takes_mesh)
 }
 
+/// Put `sel`, selected before the command, into the box that takes it: a mesh body is the scan, and a
+/// CAD body, or faces of it, is what to measure to. Each box keeps to the first body it is given.
+pub(crate) fn preselect(d: &mut crate::dialogs::Dialog, s: &solidcraft_engine::Session, sel: &Sel) {
+    let bodies = match sel {
+        Sel::Body { name: body } | Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } => vec![body.to_string()],
+        Sel::Occurrence { path } => s.occurrence_bodies(path, true).unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    for body in bodies {
+        let mesh = crate::dialogs::is_mesh_body(s, &body);
+        let Some(input) = d.inputs.get_mut(usize::from(!mesh)) else { continue };
+        let fits = match input.items.first() {
+            None => true,
+            Some(Sel::Body { name: first } | Sel::Face { body: first, .. }) => !mesh && *first == body,
+            Some(_) => false,
+        };
+        let pick = if matches!(sel, Sel::Face { .. }) && !mesh { sel.clone() } else { Sel::Body { name: body } };
+        if fits && !input.items.contains(&pick) {
+            input.items.push(pick);
+        }
+    }
+}
+
 /// The parameters the dialog's picks and values stand for: the scan, and the one body or the faces
 /// of one body to measure to.
 pub(crate) fn dialog_params(scan: &[Sel], to: &[Sel], tolerance: &str, reverse: bool) -> Result<Value, String> {
@@ -356,7 +394,7 @@ pub(crate) fn probe(app: &SolveApp, ray: (Vec3, Vec3)) -> Option<Probe> {
     {
         return None;
     }
-    let (at, vertex) = app.session.scan_deviation_kept()?.probe(ray.0, ray.1)?;
+    let (at, vertex) = shown(app)?.probe(ray.0, ray.1)?;
     Some(Probe { at, vertex })
 }
 

@@ -37,6 +37,25 @@ fn show(h: &mut Harness, more: Value) -> Value {
     r
 }
 
+thread_local! {
+    static HELD: std::cell::RefCell<Option<std::sync::mpsc::Receiver<()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Hold the next worker before it measures, until what this returns is dropped.
+fn hold() -> std::sync::mpsc::Sender<()> {
+    let (release, held) = std::sync::mpsc::channel();
+    HELD.set(Some(held));
+    release
+}
+
+/// What a worker waits for before it measures ([`hold`]).
+pub(super) fn held() -> impl FnOnce() + Send + 'static {
+    let held = HELD.take();
+    move || {
+        let _ = held.map(|held| held.recv());
+    }
+}
+
 /// The status row's card of the map on.
 fn card(h: &Harness) -> crate::ui_kit::Details {
     let effect = h.app.session.status_items().into_iter().find(|i| i.command == COMMAND).expect("a status row");
@@ -214,27 +233,16 @@ fn a_change_of_the_body_measures_the_scan_again() {
 /// own. Esc stops it; it is not started again until the map is asked for again.
 #[test]
 fn escape_stops_the_measuring() {
-    use std::fmt::Write as _;
-    let mut obj = String::new();
-    for i in 0..200 {
-        for j in 0..200 {
-            writeln!(obj, "v {} {} 5.1", f64::from(i) * 0.09 - 9.0, f64::from(j) * 0.045 - 4.5).unwrap();
-        }
-    }
-    for i in 0..199 {
-        for j in 0..199 {
-            let at = i * 200 + j + 1;
-            writeln!(obj, "f {} {} {}\nf {} {} {}", at, at + 200, at + 201, at, at + 201, at + 1).unwrap();
-        }
-    }
-    let mut h = with_scan(&obj);
+    let mut h = box_and_scan();
     let p = json!({"mesh": scan(&h), "body": "Box", "reverse": true});
+    let release = hold();
     assert_eq!(h.app.run(COMMAND, p.clone()).unwrap()["measuring"], true, "not on the window's thread");
     h.frames(1);
     let m = h.app.scan_measuring.as_ref().expect("a worker measures");
     let row = crate::operations::current(&h.app).into_iter().find(|r| r.key == super::key(m)).expect("the measuring is an operation");
     assert!(row.cancellable());
     h.run(&json!([{"key": "Escape"}])).unwrap();
+    drop(release);
     super::settle(&mut h);
     assert!(h.app.session.scan_deviation_kept().is_none(), "nothing of a stopped measuring is shown");
     assert_eq!(super::setting(&h.app, 0.1), "Stopped");
@@ -243,6 +251,104 @@ fn escape_stops_the_measuring() {
     h.app.run(COMMAND, p).unwrap();
     super::settle(&mut h);
     assert!(h.app.session.scan_deviation_kept().is_some(), "asked for again, it is measured");
+}
+
+/// #36509: a measuring that is refused ends as failed in the list of operations, with its reason.
+/// Here the faces measured to are gone: the box loses the walls of a hole.
+#[test]
+fn a_refused_measuring_ends_as_failed() {
+    let mut h = box_and_scan();
+    h.app.run("solid.box", json!({"length": 2, "width": 2, "height": 9, "corner": [5, 0, -1], "operation": "cut", "targets": ["Box"]})).unwrap();
+    show(&mut h, json!({"faces": [9]}));
+    assert!(h.app.session.scan_deviation_kept().is_some());
+    let release = hold();
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.frames(3);
+    let key = super::key(h.app.scan_measuring.as_ref().expect("measured again"));
+    drop(release);
+    super::settle(&mut h);
+    let listed = crate::operations::control(&mut h.app, &json!({})).unwrap();
+    let ended = listed["finished"].as_array().unwrap().iter().find(|f| f["key"] == key.as_str()).expect("listed").clone();
+    assert_eq!(ended["outcome"], "failed", "{ended}");
+    assert!(ended["error"].as_str().is_some_and(|e| e.contains("face")), "{ended}");
+}
+
+/// #36509: what is selected before the command goes to the box that takes it: the scan to the
+/// first, and the body, or its faces, to the second.
+#[test]
+fn a_selection_fills_the_box_of_its_kind() {
+    let mut h = box_and_scan();
+    let name = scan(&h);
+    let body = |name: &str| Sel::Body { name: name.into() };
+    let face = |body: &str, index: usize| Sel::Face { body: body.into(), index, point: Vec3::ZERO };
+    let mut filled = |selection: Vec<Sel>| {
+        h.app.dialog = None;
+        h.app.session.selection = selection;
+        h.app.start(COMMAND);
+        h.app.dialog.as_ref().unwrap().inputs.iter().map(|i| i.items.clone()).collect::<Vec<_>>()
+    };
+    let faces = [face("Box", 1), face("Box", 3)];
+    assert_eq!(filled(faces.to_vec()), [vec![], faces.to_vec()]);
+    assert_eq!(filled(vec![body("Box"), body(&name)]), [vec![body(&name)], vec![body("Box")]]);
+    assert_eq!(filled(vec![face(&name, 0), face("Box", 1)]), [vec![body(&name)], vec![face("Box", 1)]]);
+}
+
+/// #36509: over a map every pointer move draws a frame: one from vertex to vertex of the same face
+/// lights up nothing new, but reads another distance.
+#[test]
+fn every_move_over_a_map_draws_a_frame() {
+    let mut h = box_and_scan();
+    let over = json!([{"move": {"world": [1.7, -0.9, 5.2]}}, {"frames": 3}]);
+    h.run(&over).unwrap();
+    assert!(h.app.viewport.quiet_motion.is_some(), "a still view, only hovered");
+    show(&mut h, json!({}));
+    h.run(&over).unwrap();
+    assert!(h.app.viewport.quiet_motion.is_none());
+}
+
+/// #36509: a step of a Motion Study with another configuration shows other bodies under the same
+/// names, which were not measured: no colours and nothing to read until the study is closed.
+#[test]
+fn a_motion_study_step_of_other_bodies_has_no_map() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("parameters.add", json!({"name": "high", "expression": "5 mm"})).unwrap();
+    for (component, corner) in [("Frame", [0, 0, 0]), ("Arm", [0, 0, 20])] {
+        h.app.run("component.create", json!({"name": component})).unwrap();
+        h.app.run("solid.box", json!({"length": 20, "width": 10, "height": "high", "corner": corner, "body_name": component})).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    }
+    let frame = h.app.session.doc.occurrences.iter().find(|o| o.name.starts_with("Frame:")).unwrap().id;
+    h.app.run("occurrence.ground", json!({"occurrence": frame, "grounded": true})).unwrap();
+    let side = |occurrence: &str, z: f64| json!({"occurrence": occurrence, "face": [10, 5, z]});
+    h.app.run("joint.create", json!({"type": "revolute", "name": "Hinge", "a": side("Frame:1", 5.0), "b": side("Arm:1", 20.0)})).unwrap();
+    let path = h.dir.join("Scan.obj");
+    std::fs::write(&path, "v 2 2 4.75\nv 4 6 5\nv 6 2 5.25\nf 1 3 2\n").unwrap();
+    h.app.run("file.insert_mesh", json!({"path": path, "units": "mm"})).unwrap();
+    h.app.run("config.configure", json!({"params": ["high"]})).unwrap();
+    for (name, high) in [("High", "8 mm"), ("Low", "5 mm")] {
+        h.app.run("config.row", json!({"name": name, "values": {"param:high": high}})).unwrap();
+    }
+    h.app.run("config.activate", json!({"row": "Low"})).unwrap();
+    h.app
+        .run("motion.study", json!({"name": "Grow", "steps": 50, "keys": [{"joint": "Hinge", "points": [[0, 0], [50, 90]]}], "configs": [{"step": 0, "config": "High"}]}))
+        .unwrap();
+    let name = scan(&h);
+    let target = h.app.session.world_state().unwrap().bodies.iter().find(|b| b.name.contains("Frame")).unwrap().name.clone();
+    h.app.run(COMMAND, json!({"mesh": name, "body": target})).unwrap();
+    super::settle(&mut h);
+    let ray = (Vec3::new(2.3, 2.1, 50.0), Vec3::new(0.0, 0.0, -1.0));
+    assert!(super::map_of(&h.app, &name).is_some() && super::probe(&h.app, ray).is_some());
+
+    h.app.start("motion.study");
+    crate::dialogs_motion::open_study(&mut h.app, "Grow");
+    h.frames(2);
+    assert!(crate::dialogs_motion::preview_world(&h.app).is_some(), "the step shows the other configuration");
+    h.app.viewport.hover = None;
+    assert!(super::map_of(&h.app, &name).is_none() && super::probe(&h.app, ray).is_none());
+    crate::dialogs::cancel(&mut h.app);
+    h.frames(1);
+    assert!(super::map_of(&h.app, &name).is_some(), "the same measurement again");
 }
 
 /// The card's fields send the map as it is with the one value changed.

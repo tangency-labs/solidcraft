@@ -512,6 +512,13 @@ pub(crate) fn preview_world(app: &SolveApp) -> Option<Arc<ModelState>> {
     shown_study_frame(app).map(|frame| frame.world.clone())
 }
 
+/// Set the open Motion Study dialog to the saved study `name`.
+#[cfg(test)]
+pub(crate) fn open_study(app: &mut SolveApp, name: &str) {
+    let Some(Kind::Motion(mo)) = app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("no Motion Study dialog") };
+    preset(&app.session, mo, &json!({"study": name})).unwrap();
+}
+
 /// The design, world and uncaptured moves the open study's steps are shown over as frames of a
 /// drag, while they are (see [`StudyFrames`]).
 pub(crate) fn began_on(app: &SolveApp) -> Option<(&Arc<Document>, &Arc<ModelState>, &BTreeMap<u64, Mat>)> {

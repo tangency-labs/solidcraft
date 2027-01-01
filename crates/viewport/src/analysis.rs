@@ -53,6 +53,18 @@ pub const NOT_MEASURED: f32 = 1.0e30;
 /// The value of a vertex nothing was measured at, for [`AnalysisMode::Deviation`].
 pub const NOT_SAMPLED: f32 = -1.0e30;
 
+/// The values the corners of one triangle are drawn with, from those of its vertices: `None` unless
+/// all three have a finite one (a corner without would spread into the others'). Across the triangle
+/// the colour follows their blend, so what is no distance goes to all three: [`NOT_MEASURED`] where a
+/// corner has it, else [`NOT_SAMPLED`].
+#[must_use]
+pub fn corner_values(corners: [Option<f32>; 3]) -> Option<[f32; 3]> {
+    let [Some(a), Some(b), Some(c)] = corners.map(|v| v.filter(|v| v.is_finite())) else { return None };
+    let values = [a, b, c];
+    let whole = [NOT_MEASURED, NOT_SAMPLED].into_iter().find(|mark| values.contains(mark));
+    Some(whole.map_or(values, |mark| [mark; 3]))
+}
+
 /// Where on the curvature colours' ramp (0 to 1, the middle colour at 0.5) step `step` past the
 /// tolerance of [`AnalysisMode::Deviation`] lies: 0 is within it, up to [`DEVIATION_STEPS`] for
 /// plus, as many below 0 for minus.
@@ -66,4 +78,23 @@ pub fn deviation_place(step: i8) -> f32 {
 pub struct SceneAnalysis {
     pub mode: AnalysisMode,
     pub colors: AnalysisColors,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What is no distance goes to the whole triangle, a failed corner before one left out: their
+    /// blend would show the other, or a distance between them.
+    #[test]
+    fn a_corner_without_a_distance_marks_its_whole_triangle() {
+        let all = |a: f32, b: f32, c: f32| corner_values([Some(a), Some(b), Some(c)]);
+        assert_eq!(all(0.1, -0.2, 0.3), Some([0.1, -0.2, 0.3]));
+        assert_eq!(all(0.1, NOT_SAMPLED, 0.3), Some([NOT_SAMPLED; 3]));
+        for mixed in [[NOT_MEASURED, NOT_SAMPLED, 0.1], [NOT_SAMPLED, 0.1, NOT_MEASURED], [0.1, NOT_MEASURED, 0.2]] {
+            assert_eq!(corner_values(mixed.map(Some)), Some([NOT_MEASURED; 3]), "{mixed:?}");
+        }
+        assert_eq!(corner_values([Some(0.1), None, Some(0.2)]), None);
+        assert_eq!(all(0.1, f32::NAN, NOT_MEASURED), None);
+    }
 }
