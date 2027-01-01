@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::Vec3;
 
-use crate::linalg::{self, Mat};
+use crate::linalg::{self, Mat, Reduced};
 use crate::model::{CEILING_CONSTRAINTS, Result, Sketch, SketchError, in_range3};
 use crate::sparse::{Normal, Pattern, Slots};
 use crate::union_find::{find, union};
@@ -30,6 +30,7 @@ use crate::wire::{Wire, arc_from_3_points, arc_polyline};
 mod dual;
 use cad_geom::constraint::values::{arc_circle_points, circle_points, plane_abs_distance, plane_normal, plane_point, point_to_curve_distance_sq};
 use cad_geom::constraint::{self, circumcenter, circumradius, size, unit, weight};
+use cad_geom::isolated;
 use dual::{Dual, Num, V};
 
 /// Every residual below this (mm) ends the solve.
@@ -367,6 +368,9 @@ pub enum WireConstraintKind {
         reversed: bool,
         value: f64,
     },
+    /// The shortest distance of a point from the infinite line through a drawn 3D line, a
+    /// straight included model edge or a 2D line.
+    LineDistance { p: WirePoint, line: String, value: f64 },
     /// The angle (radians, 0 to π/2) between a drawn 3D line and a plane, the line rising from
     /// its start towards the plane's normal (`reversed`: away from it, the way it was measured).
     PlaneAngle {
@@ -388,7 +392,9 @@ impl WireConstraintKind {
         let ends = |line: &str| [WirePoint { wire: line.to_string(), index: 0 }, WirePoint { wire: line.to_string(), index: 1 }];
         match self {
             WireConstraintKind::Coincident { a, b } | WireConstraintKind::Symmetric { a, b, .. } => vec![a.clone(), b.clone()],
-            WireConstraintKind::PointOnLine { p, line } | WireConstraintKind::Midpoint { p, line } => {
+            WireConstraintKind::PointOnLine { p, line }
+            | WireConstraintKind::Midpoint { p, line }
+            | WireConstraintKind::LineDistance { p, line, .. } => {
                 let mut v = vec![p.clone()];
                 v.extend(ends(line));
                 v
@@ -426,7 +432,9 @@ impl WireConstraintKind {
     pub fn wires(&self) -> Vec<&str> {
         match self {
             WireConstraintKind::Coincident { a, b } | WireConstraintKind::Symmetric { a, b, .. } => vec![&a.wire, &b.wire],
-            WireConstraintKind::PointOnLine { p, line } | WireConstraintKind::Midpoint { p, line } => vec![&p.wire, line],
+            WireConstraintKind::PointOnLine { p, line }
+            | WireConstraintKind::Midpoint { p, line }
+            | WireConstraintKind::LineDistance { p, line, .. } => vec![&p.wire, line],
             WireConstraintKind::Fix { p, .. } => vec![&p.wire],
             WireConstraintKind::AlongAxis { line, .. } => vec![line],
             WireConstraintKind::Distance { a, b, .. } | WireConstraintKind::AxisDistance { a, b, .. } => vec![&a.wire, &b.wire],
@@ -502,6 +510,7 @@ impl WireConstraintKind {
             | WireConstraintKind::Diameter { value, .. }
             | WireConstraintKind::ArcLength { value, .. }
             | WireConstraintKind::PlaneDistance { value, .. }
+            | WireConstraintKind::LineDistance { value, .. }
             | WireConstraintKind::PlaneAngle { value, .. } => Some(*value),
             _ => None,
         }
@@ -517,6 +526,7 @@ impl WireConstraintKind {
             | WireConstraintKind::Diameter { value, .. }
             | WireConstraintKind::ArcLength { value, .. }
             | WireConstraintKind::PlaneDistance { value, .. }
+            | WireConstraintKind::LineDistance { value, .. }
             | WireConstraintKind::PlaneAngle { value, .. } => *value = v,
             _ => {}
         }
@@ -552,6 +562,7 @@ impl WireConstraintKind {
         let p = |i: usize| at.get(i).copied().unwrap_or(Vec3::ZERO);
         let v = match self {
             WireConstraintKind::Distance { .. } => p(0).dist(p(1)),
+            WireConstraintKind::LineDistance { .. } => line_distance::<f64>(dual::of(p(0)), dual::of(p(1)), dual::of(p(2))),
             WireConstraintKind::AxisDistance { axis, reversed, .. } => {
                 let d = constraint::plane_distance::<f64>(dual::of(p(1)), dual::of(p(0)), dual::of(axis.unit()));
                 if *reversed { -d } else { d }
@@ -607,6 +618,7 @@ impl WireConstraintKind {
                 });
             }
             WireConstraintKind::Distance { value, .. } => out.push((p(1) - p(0)).len() - T::num(*value)),
+            WireConstraintKind::LineDistance { value, .. } => out.push(line_distance(p(0), p(1), p(2)) - T::num(*value)),
             WireConstraintKind::AxisDistance { axis, reversed, value, .. } => {
                 let d = constraint::plane_distance(p(1), p(0), dual::of(axis.unit()));
                 out.push(if *reversed { -d } else { d } - T::num(*value));
@@ -768,6 +780,7 @@ impl WireConstraintKind {
             // A radius and a diameter give the same size.
             (Radius { arc, .. } | Diameter { arc, .. }, Radius { arc: other, .. } | Diameter { arc: other, .. })
             | (ArcLength { arc, .. }, ArcLength { arc: other, .. }) => arc == other,
+            (LineDistance { p, line, .. }, LineDistance { p: q, line: m, .. }) => p == q && line == m,
             (PlaneDistance { p, plane, .. }, PlaneDistance { p: q, plane: r, .. }) => p == q && plane.same_target(r),
             (PlaneAngle { line, plane, .. }, PlaneAngle { line: m, plane: q, .. }) => line == m && plane.same_target(q),
             _ => false,
@@ -779,6 +792,12 @@ impl WireConstraintKind {
 /// leaves out, see `WireConstraintKind::resolved`) reads as no plane.
 fn plane_frame(plane: &PlaneOf) -> (Vec3, Vec3) {
     plane.frame().unwrap_or((Vec3::ZERO, Vec3::ZERO))
+}
+
+/// How far `p` is from the infinite line through `a` and `b`.
+fn line_distance<T: Num>(p: V<T>, a: V<T>, b: V<T>) -> T {
+    let [x, y, z] = constraint::point_on_line(p, a, b);
+    V { x, y, z }.len()
 }
 
 /// A line's direction from `a` to `b`, or from `b` to `a` when `reversed`.
@@ -1545,6 +1564,14 @@ impl Sketch {
         Some(from.into_iter().zip(to).map(|(p, q)| pair(p, q)).collect())
     }
 
+    /// The distance between a point and a line, given in either order, at least one of them
+    /// drawn in 3D.
+    pub fn line_distance_kind(&self, a: &str, b: &str) -> Option<WireConstraintKind> {
+        let (p, line) = if self.is_line_operand(b) { (a, b) } else { (b, a) };
+        let p = self.point_operand(p)?;
+        self.is_line_operand(line).then(|| WireConstraintKind::LineDistance { p, line: line.to_string(), value: 0.0 })
+    }
+
     /// What a 3D dimension measures now.
     pub fn measure_wire_dimension(&self, k: &WireConstraintKind) -> Option<f64> {
         k.measure_at(&self.operand_positions(&Ids::of(self), k)?)
@@ -1748,8 +1775,10 @@ impl Sketch {
     /// index to build; a longer walk reads the constraints once and goes on from where it is.
     const WIRE_WALK_DIRECT: usize = 8;
 
-    /// Whether a fit point is fixed, itself or through the points joined to it.
+    /// Whether a fit point is fixed, itself or through the points joined to it. A 3D equation
+    /// curve's points are: its formulas place them.
     pub fn wire_point_fixed(&self, p: &WirePoint) -> bool {
+        let formulas: HashSet<&str> = self.equation_wires().collect();
         // The points reached, in walk order.
         let mut joined = vec![p];
         // The index, built the first time the walk goes past the direct scans, and the points it
@@ -1760,6 +1789,9 @@ impl Sketch {
             k += 1;
             if k > 4096 {
                 break;
+            }
+            if formulas.contains(q.wire.as_str()) {
+                return true;
             }
             if k <= Self::WIRE_WALK_DIRECT {
                 for c in &self.wire_constraints {
@@ -1927,7 +1959,8 @@ impl Sketch {
     /// Solve the 3D constraints, moving drawn fit points. With `hold`, that point is kept at
     /// its position when the constraints allow (a drag); otherwise it moves like any other.
     /// With `count`, the freedoms left are counted (a rank pass the frames of a drag skip).
-    /// Planar geometry is never touched. A failed solve leaves every point where it was. The
+    /// Planar geometry is never touched, nor are a 3D equation curve's points, which are no
+    /// freedoms either. A failed solve leaves every point where it was. The
     /// blends that follow their curves are then made again from them
     /// ([`Sketch::follow_blends`]); their inner control points still count as free, as any
     /// drawn point no constraint names, so a constraint that takes a blend over removes the
@@ -1948,12 +1981,17 @@ impl Sketch {
         // Every fit point of every drawn curve, by curve.
         let mut first: HashMap<String, (usize, usize)> = HashMap::new();
         let mut positions: Vec<Vec3> = Vec::new();
+        // Whether an equation's formulas place each point: it is fixed there, as a plane
+        // equation curve's points are (#45530).
+        let mut placed: Vec<bool> = Vec::new();
+        let formulas: HashSet<&str> = self.equation_wires().collect();
         for w in self.wires.iter().filter(|w| w.link.is_none() && !w.fit.is_empty()) {
             first.insert(w.id.clone(), (positions.len(), w.fit.len()));
             positions.extend(&w.fit);
+            placed.resize(positions.len(), formulas.contains(w.id.as_str()));
         }
         if self.wire_constraints.iter().all(|c| c.driven) {
-            rep.dof = if count { positions.len().saturating_mul(3) } else { 0 };
+            rep.dof = if count { placed.iter().filter(|p| !**p).count().saturating_mul(3) } else { 0 };
             self.measure_driven();
             return rep;
         }
@@ -1998,9 +2036,35 @@ impl Sketch {
         // Classes a failure leaves where their points are: the rest still move.
         let mut failed: std::collections::HashSet<usize> = std::collections::HashSet::new();
         let mut fixed: HashMap<usize, Vec3> = HashMap::new();
+        // Points joined to two places the formulas keep apart: the joints between them fail.
+        let mut torn: HashSet<usize> = HashSet::new();
+        for ((at, c), _) in positions.iter().zip(&class).zip(&placed).filter(|(_, placed)| **placed) {
+            match fixed.get(c) {
+                Some(was) if was.dist(*at) > ACCEPT => {
+                    torn.insert(*c);
+                }
+                Some(_) => {}
+                None => {
+                    fixed.insert(*c, *at);
+                    start.insert(*c, *at);
+                }
+            }
+        }
+        for (id, k, pts) in &cons {
+            if let (WireConstraintKind::Coincident { .. }, [Ref::Slot(s), Ref::Slot(_)]) = (k, pts.as_slice())
+                && let Some(c) = class.get(*s).filter(|c| torn.contains(c))
+            {
+                rep.ok = false;
+                rep.failing.push(id.to_string());
+                failed.insert(*c);
+            }
+        }
         for (id, k, pts) in &cons {
             // A Fix, or a point made coincident with fixed geometry: held at that place.
             let held_at = match (k, pts.as_slice()) {
+                // The formulas place an equation curve's point, also where a Fix says it was
+                // before a parameter moved it.
+                (WireConstraintKind::Fix { .. }, [Ref::Slot(s)]) if placed.get(*s) == Some(&true) => None,
                 (WireConstraintKind::Fix { at, .. }, [Ref::Slot(s)]) => Some((*s, *at)),
                 (WireConstraintKind::Coincident { .. }, [Ref::Slot(s), Ref::At(at)] | [Ref::At(at), Ref::Slot(s)]) => Some((*s, *at)),
                 _ => None,
@@ -2494,6 +2558,7 @@ fn validate_in(sk: &Sketch, ids: &Ids, k: &WireConstraintKind, driven: bool) -> 
     match k {
         WireConstraintKind::Midpoint { line: l, .. }
         | WireConstraintKind::PointOnLine { line: l, .. }
+        | WireConstraintKind::LineDistance { line: l, .. }
         | WireConstraintKind::AlongAxis { line: l, .. }
             if !line(l) =>
         {
@@ -2524,7 +2589,9 @@ fn validate_in(sk: &Sketch, ids: &Ids, k: &WireConstraintKind, driven: bool) -> 
         WireConstraintKind::Midpoint { p, line } if p.wire == *line => {
             return bad("a line's own end can't be its midpoint: the line would shrink to a point".into());
         }
-        WireConstraintKind::PointOnLine { p, line } if p.wire == *line => return bad("a line's own end is already on it".into()),
+        WireConstraintKind::PointOnLine { p, line } | WireConstraintKind::LineDistance { p, line, .. } if p.wire == *line => {
+            return bad("a line's own end is already on it".into());
+        }
         WireConstraintKind::Fix { at, .. } if !in_range3(*at) => return bad("3D point out of range".into()),
         WireConstraintKind::Distance { a, b, .. } | WireConstraintKind::AxisDistance { a, b, .. } if a == b => {
             return bad("a distance needs two different points".into());
@@ -2838,12 +2905,38 @@ fn lm_with_threshold(blocks: &[Block], n: usize, x0: &[f64], hold: Option<usize>
         }
         out
     };
+    // The unknowns that the system with `damp` on its diagonal takes to `rhs`.
+    let solve = |system: &mut NormalSystem, damp: f64, rhs: &[f64], work: &mut f64| match system {
+        NormalSystem::Sparse(sys) => sys.solve(damp, rhs, work),
+        NormalSystem::Dense(a) => {
+            let mut damped = a.clone();
+            for c in 0..n {
+                damped.add(c, c, damp);
+            }
+            linalg::solve_counted(damped, rhs.to_vec(), work)
+        }
+    };
     let mut costs = vec![cost(&r)];
     let mut lambda = 1e-3;
     let mut nudges = 0;
+    let mut last: Option<Vec<f64>> = None;
+    let mut landed = false;
+    let mut top = 0.0;
     for _ in 0..MAX_ITERS {
         if r.iter().all(|v| v.abs() < TOL) {
-            break;
+            // Solved, but maybe slowly: near a turning point each step only halves what is left, and the
+            // residual says little of how much that is. Landing on it leaves the rest a little off, which
+            // one more step takes away.
+            let slow = matches!(costs.as_slice(), [.., was, now] if *now > SLOW_DECREASE * was);
+            let Some(step) = last.take().filter(|_| slow && !landed && hold.is_none()) else { break };
+            let jacobians: Vec<(Vec<Dual>, &Vec<usize>)> = blocks.iter().map(|b| b.jacobian(&x)).zip(&block_cols).collect();
+            let rows: Vec<(&[usize], &[f64])> =
+                jacobians.iter().flat_map(|(rows, cols)| rows.iter().map(|row| (cols.as_slice(), &row.d[..]))).collect();
+            let damp = LANDING * top;
+            let there = isolated::land(&x, &step, &rows, damp, |rhs| solve(&mut system, damp, rhs, work), residuals);
+            let Some((rt, there)) = there.map(|x| (residuals(&x), x)).filter(|(rt, _)| rt.iter().all(|v| v.abs() <= ACCEPT)) else { break };
+            (x, r) = (there, rt);
+            landed = true;
         }
         if let Some(was) = costs.len().checked_sub(STALL_ITERS + 1).and_then(|i| costs.get(i)) {
             let now = costs.last().copied().unwrap_or(0.0);
@@ -2853,7 +2946,7 @@ fn lm_with_threshold(blocks: &[Block], n: usize, x0: &[f64], hold: Option<usize>
         }
         // (JᵀJ + λI) dx = −Jᵀr, built constraint by constraint over the unknowns each reads.
         g.fill(0.0);
-        let top = match &mut system {
+        top = match &mut system {
             NormalSystem::Sparse(sys) => {
                 sys.fill(blocks, &block_cols, &x, hold, target, &mut g);
                 sys.max_diag()
@@ -2905,16 +2998,7 @@ fn lm_with_threshold(blocks: &[Block], n: usize, x0: &[f64], hold: Option<usize>
                 return if r.iter().all(|v| v.abs() <= ACCEPT) { Lm::Done(x) } else { Lm::OutOfTime };
             }
             let damp = lambda * (top + 1e-12);
-            let step = match &mut system {
-                NormalSystem::Sparse(sys) => sys.solve(damp, &g, work),
-                NormalSystem::Dense(a) => {
-                    let mut damped = a.clone();
-                    for c in 0..n {
-                        damped.add(c, c, damp);
-                    }
-                    linalg::solve_counted(damped, g.clone(), work)
-                }
-            };
+            let step = solve(&mut system, damp, &g, work);
             let Some(mut dx) = step else {
                 lambda *= 10.0;
                 continue;
@@ -2932,6 +3016,7 @@ fn lm_with_threshold(blocks: &[Block], n: usize, x0: &[f64], hold: Option<usize>
                 let trial_cost = cost(&rt);
                 if trial_cost < cur_cost {
                     x = trial;
+                    last = Some(dx);
                     r = rt;
                     cur_cost = trial_cost;
                     lambda = (lambda / 3.0).max(1e-12);
@@ -2955,6 +3040,7 @@ fn lm_with_threshold(blocks: &[Block], n: usize, x0: &[f64], hold: Option<usize>
                 costs.clear();
                 costs.push(cost(&r));
                 lambda = 1e-3;
+                last = None;
                 continue;
             }
             break;
@@ -2963,6 +3049,13 @@ fn lm_with_threshold(blocks: &[Block], n: usize, x0: &[f64], hold: Option<usize>
     if x.iter().all(|v| v.is_finite()) { Lm::Done(x) } else { Lm::Diverged }
 }
 
+/// A step that leaves more than this share of the squares of the residuals makes slow progress: one
+/// to a double root leaves a sixteenth, one to a single root next to nothing.
+const SLOW_DECREASE: f64 = 1e-3;
+/// The share of the largest curvature below which a solve is slow in a direction
+/// ([`isolated::land`]): 20 mm to a point 6e-5 mm from level curve by (6e-5 / 20)² = 1e-11 along its
+/// height.
+const LANDING: f64 = 1e-7;
 /// Most times one run nudges a stalled start (see [`nudge`]).
 const MAX_NUDGES: usize = 3;
 
@@ -3214,25 +3307,70 @@ fn xyz(p: Vec3) -> [f64; 3] {
     [p.x, p.y, p.z]
 }
 
+/// A group's constraints as equations of its unknowns, for [`isolated::isolated`].
+struct Equations<'s, 'a>(&'s [Block<'a>]);
+
+impl isolated::Blocks for Equations<'_, '_> {
+    fn columns(&self, block: usize) -> Vec<usize> {
+        self.0.get(block).iter().flat_map(|b| &b.vars).flat_map(|v| [3 * v, 3 * v + 1, 3 * v + 2]).collect()
+    }
+
+    fn residuals(&mut self, x: &[f64], blocks: &[usize]) -> Vec<Vec<f64>> {
+        blocks
+            .iter()
+            .map(|b| {
+                let mut out = Vec::new();
+                if let Some(b) = self.0.get(*b) {
+                    b.residuals(x, &mut out);
+                }
+                out
+            })
+            .collect()
+    }
+}
+
+/// Below this a pivot of a group's Jacobian is zero, and its row takes no freedom.
+const RANK_TOL: f64 = 1e-8;
+
 /// The rank of a solved group's constraints, the freedoms they take, its work added to `work`;
-/// `None` when the solve's work runs out.
+/// `None` when the solve's work runs out. A constraint at a turning point takes the freedom it
+/// turns in, though its derivative there does not say so: a point 12 mm along X and 16 mm along Y
+/// from another is at its shortest distance, 20 mm, only level with it ([`isolated`]).
 fn group_rank(blocks: &[Block], n: usize, rows: usize, x: &[f64], work: &mut f64) -> Option<usize> {
     if *work > WORK_BUDGET {
         return None;
     }
     let mut j = Mat::zeros(rows, n);
+    let (mut residuals, mut owner) = (Vec::with_capacity(rows), Vec::with_capacity(rows));
     let mut row = 0;
-    for b in blocks {
+    for (k, b) in blocks.iter().enumerate() {
         for r in b.jacobian(x) {
             for (i, v) in b.vars.iter().enumerate() {
                 for axis in 0..3 {
                     j.set(row, 3 * v + axis, r.d.get(3 * i + axis).copied().unwrap_or(0.0));
                 }
             }
+            residuals.push(r.v);
+            owner.push(k);
             row += 1;
         }
     }
-    linalg::rank_counted(&j, 1e-8, work, WORK_BUDGET)
+    let rank = linalg::rank_counted(&j, RANK_TOL, work, WORK_BUDGET)?;
+    // Only a row that takes no freedom to first order can take one to second order.
+    if rank >= n || rows <= rank || n > isolated::MAX_UNKNOWNS {
+        return Some(rank);
+    }
+    // The null space and the rows' combinations, each about a reduction of the whole matrix.
+    *work += 2.0 * (rows * n * n) as f64;
+    if *work > WORK_BUDGET {
+        return None;
+    }
+    let open = Reduced::of(&j, RANK_TOL).null_basis();
+    if open.len() != n - rank {
+        return Some(rank);
+    }
+    let solution = isolated::Solution { x, jacobian: &j.data, residuals: &residuals, owner: &owner, accept: ACCEPT };
+    Some(rank + isolated::isolated(&solution, &open, &mut Equations(blocks)).rank)
 }
 
 #[cfg(test)]

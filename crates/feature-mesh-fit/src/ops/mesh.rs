@@ -45,3 +45,13 @@ pub fn reconstruct_repaired_mesh(
 pub fn repair_mesh(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<MeshRepair, MeshFitError> {
     solidcraft_kernel::mesh_fit::repair_mesh(positions, triangles)
 }
+
+#[cfg(feature = "mesh-convert")]
+/// Whether [`repair_mesh`] would close the mesh, asked with a small part of its work limit:
+/// `None` where that is not enough to tell.
+///
+/// # Errors
+/// A malformed mesh, and cancellation.
+pub fn repair_closes(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<Option<bool>, MeshFitError> {
+    solidcraft_kernel::mesh_fit::repair_closes(positions, triangles)
+}

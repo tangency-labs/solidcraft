@@ -112,7 +112,7 @@ pub fn standard_word(standard: Standard) -> &'static str {
 }
 
 /// A material modifier, or none.
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MaterialParam {
     /// No modifier: the standard's default.
