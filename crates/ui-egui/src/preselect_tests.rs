@@ -8046,8 +8046,16 @@ fn every_construct_tool_opens_a_dialog_instead_of_failing() {
     // A body, so the tools that need one are enabled.
     h.app.run("solid.box", json!({"length":20,"width":20,"height":20})).unwrap();
     let commands = h.app.session.execute("engine.commands", &json!({})).unwrap();
-    let ids: Vec<String> =
-        commands.as_array().unwrap().iter().filter_map(|c| c["id"].as_str()).filter(|id| id.starts_with("construct.")).map(String::from).collect();
+    // The best-fit plane is for scripts and agents so far: it has no dialog to open.
+    let by_command_only = ["construct.plane.best_fit"];
+    let ids: Vec<String> = commands
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["id"].as_str())
+        .filter(|id| id.starts_with("construct.") && !by_command_only.contains(id))
+        .map(String::from)
+        .collect();
     assert!(ids.len() >= 17, "{ids:?}");
     for id in &ids {
         h.app.session.selection.clear();
