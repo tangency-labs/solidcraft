@@ -2043,6 +2043,14 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         f.exact_box_pick = false;
         f.profile_frame = profile_frame;
     }
+    // Made before the history marker, it would stay where a plane on a face that comes after the
+    // marker was saved, not follow the plane. An edit checks its own (`edit::refuse_later_face_plane`).
+    if s.redefining.is_none()
+        && let Some(f) = s.doc.feature(id)
+        && let Some(plane) = s.doc.later_face_plane(f.kind.referenced_features(), id)
+    {
+        return Err(EngineError::Other(format!("{plane} is after the history marker: roll the history forward past it first")));
+    }
     s.doc_mut().name_feature_inputs(id);
     let mut names = string_list(UNKNOWN_COMMAND, p, "body_names")?;
     if let Some(b) = str_(p, "body_name") {
