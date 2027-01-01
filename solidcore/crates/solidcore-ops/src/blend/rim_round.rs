@@ -224,7 +224,8 @@ pub(super) fn chamfer_round_the_rim(
             }
             Sizes::Sides { .. } => return Ok(Ok(None)),
         };
-        if !rim.held_all_round(on) || (rim.has_unpicked() && !matches!(sizes, Sizes::Equal(_))) {
+        let [on_plane, on_wall] = on;
+        if !rim.held_all_round(on) || (rim.has_unpicked() && on_plane != on_wall) {
             return Ok(Ok(None));
         }
         let room = rim.room(on);
