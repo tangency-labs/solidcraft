@@ -973,6 +973,11 @@ impl<'a> Builder<'_, 'a, '_> {
             .ok_or_else(|| format!("missing point {}", vertex.point))?;
         let p = point.position().get();
         let v = self.asm.add_vertex([p.x, p.y, p.z])?;
+        // Its own tolerance says which points it may stand for (a ball's pole beside it), and
+        // never loosens the part (`region_tolerance`).
+        if let Some(t) = vertex.tolerance {
+            self.asm.state_vertex_tolerance(v, t.get());
+        }
         self.vertices.insert(id, v);
         Ok(v)
     }

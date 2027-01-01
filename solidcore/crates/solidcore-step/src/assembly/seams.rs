@@ -333,11 +333,11 @@ pub(crate) fn slit_path(es: &[(u32, bool)]) -> Option<Vec<(u32, bool)>> {
 
 /// The axis frame of a surface of revolution: origin, unit axis, and the pole points at the
 /// ends of its v range that have one (min v, max v).
-struct Axis {
+pub(super) struct Axis {
     origin: Vec3,
     z: Vec3,
     kind: Kind,
-    poles: [Option<Vec3>; 2],
+    pub(super) poles: [Option<Vec3>; 2],
     /// The period around (2π, or a closed spline's knot width).
     period: f64,
 }
@@ -386,7 +386,7 @@ impl Kind {
     }
 }
 
-fn axis(s: &BSurface) -> Option<Axis> {
+pub(super) fn axis(s: &BSurface) -> Option<Axis> {
     let frame = |f: &Frame| {
         let (o, x, y) = (Vec3::from(f.origin), Vec3::from(f.x_axis), Vec3::from(f.y_axis));
         (o, x.cross(y))
