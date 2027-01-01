@@ -745,3 +745,44 @@ fn an_offset_that_does_not_follow_the_text_does_not_keep_the_saved_text_stale() 
     assert_eq!(text, "4567");
     assert!((a.x - 100.0).abs() < 1e-9 && (b.x - 110.0).abs() < 1e-9, "{a:?} {b:?}");
 }
+
+/// The width factor widens the letters, so a cut of the text takes that many times the volume; a
+/// parameter behind it drives the cut, and a number typed replaces it.
+#[test]
+fn a_texts_width_factor_scales_its_cut_and_follows_its_parameter() {
+    // The volume the cut of "IO" takes from the 100 x 30 x 10 block.
+    let cut = |s: &mut Session| 30_000.0 - volume(s);
+    let mut plain = crate::session();
+    block_with_text(&mut plain, json!({"text": "IO"}));
+    no_trouble(&plain);
+    let one = cut(&mut plain);
+    assert!(one > 1.0, "{one}");
+
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "wide", "expression": "2", "unit": ""}));
+    let r = block_with_text(&mut s, json!({"text": "IO", "width_factor": "wide"}));
+    let link = r["link"].as_str().unwrap().to_string();
+    assert_eq!(r["exprs"], json!({"width_factor": "wide"}), "{r}");
+    no_trouble(&s);
+    assert!((cut(&mut s) - 2.0 * one).abs() < 1e-6, "{} against {one}", cut(&mut s));
+
+    run(&mut s, "parameters.change", json!({"name": "wide", "expression": "0.5"}));
+    no_trouble(&s);
+    assert!((cut(&mut s) - 0.5 * one).abs() < 1e-6, "{} against {one}", cut(&mut s));
+    let mut again = reopened(&s);
+    no_trouble(&again);
+    assert!((cut(&mut again) - 0.5 * one).abs() < 1e-6);
+
+    run(&mut s, "sketch.edit", json!({"sketch": "S"}));
+    run(&mut s, "sketch.edit_text", json!({"link": link, "width_factor": 1.5}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(stored(&s, &link).3.width_factor, None);
+    assert!((cut(&mut s) - 1.5 * one).abs() < 1e-6, "{} against {one}", cut(&mut s));
+
+    run(&mut s, "sketch.edit", json!({"sketch": "S"}));
+    let before = s.doc.to_json();
+    for bad in [json!(0), json!(-1), json!(1000), json!("0 - 1")] {
+        assert!(s.execute("sketch.edit_text", &json!({"link": link, "width_factor": bad})).is_err(), "{bad}");
+    }
+    assert_eq!(s.doc.to_json(), before);
+}

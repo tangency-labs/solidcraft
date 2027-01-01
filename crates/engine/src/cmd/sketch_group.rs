@@ -549,7 +549,7 @@ pub(crate) fn refuse_held_parameters(doc: &solidcraft_doc::Document, names: &[&s
                     let solidcraft_sketch::LinkSource::Text { exprs, .. } = &l.source else { return false };
                     let live_words =
                         exprs.text.as_deref().is_some_and(|t| names_param(t) || solidcraft_doc::text_params::references(t).iter().any(|r| r == name))
-                            || exprs.line_spacing.as_deref().is_some_and(names_param);
+                            || [&exprs.line_spacing, &exprs.width_factor].into_iter().flatten().any(|e| names_param(e));
                     let live_pose = !held_texts.contains(l.id.as_str())
                         && [&exprs.x, &exprs.y, &exprs.height, &exprs.angle, &exprs.letter_spacing].into_iter().flatten().any(|e| names_param(e));
                     live_words || live_pose
