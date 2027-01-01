@@ -1083,9 +1083,10 @@ pub(super) fn tolerance_number(typed: &str, suffix: &str) -> Option<f64> {
 }
 
 /// The upper and lower limit that Plus and Minus give, from the size and with the sign each is
-/// printed with: Minus is taken off, so a negative one there is above the size (#46009).
+/// printed with: Minus is taken off, so a negative one there is above the size (#46009). Rounded to
+/// the six decimals a drawing prints at most, so a third reads 0.333333.
 fn limits_from_size(fields: &ToleranceFields, suffix: &str) -> Option<[String; 2]> {
-    let signed = |value: f64| match value {
+    let signed = |value: f64| match (value * 1e6).round() / 1e6 {
         v if v > 0.0 => format!("+{v}"),
         v if v < 0.0 => format!("\u{2212}{}", -v),
         _ => "0".to_string(),

@@ -5401,6 +5401,17 @@ mod tests {
             let line = format!("The limits are +0.5 and {lower} from the size.");
             assert!(h.widget(&line).is_some(), "{line}");
         }
+        // Typed, and rounded to the decimals a drawing prints at most.
+        for (typed, lower) in [("1/3", "\u{2212}0.333333"), ("-0.0000004", "0")] {
+            let mut h = Harness::new();
+            toleranced_dimension_open(&mut h, "mm", json!({"plus": 0.5, "minus": 0.2}));
+            h.step(&json!({"widget": "0.2", "near": "Minus"})).unwrap();
+            h.step(&json!({"key": "A", "cmd": true})).unwrap();
+            h.step(&json!({"text": typed})).unwrap();
+            h.frames(2);
+            let line = format!("The limits are +0.5 and {lower} from the size.");
+            assert!(h.widget(&line).is_some(), "{typed}: {line}");
+        }
     }
 
     /// The dimension panel shows and takes a tolerance in the drawing's units: 0.01 typed in an
