@@ -1376,15 +1376,21 @@ fn a_thread_on_part_of_a_face_says_the_rest_changes_size_too() {
     };
     let said = warning(16.0, json!({"length": 12})).unwrap();
     // M16x1.5's minor diameter: 16 - 1.082532 x 1.5.
-    assert!(said.contains("the whole hole is 14.376202 mm across now, not 16 mm"), "{said}");
+    assert!(said.contains("the whole hole is 14.376202 mm across now, not 16 mm") && said.contains("cut it to that size again"), "{said}");
+    let said = warning(13.9, json!({"length": 12})).unwrap();
+    assert!(said.contains("the whole hole is 14.376202 mm across now, not 13.9 mm") && said.contains("add the material again"), "{said}");
     assert_eq!(warning(14.5, json!({"length": 12})), None, "at its tap drill");
     assert_eq!(warning(16.0, json!({})), None, "along the whole hole");
     assert_eq!(warning(16.0, json!({"length": 12, "modeled": false})), None, "cosmetic");
 
-    let mut s = Session::default();
-    run(&mut s, "solid.cylinder", json!({"radius": 6.5, "height": 40}));
-    let made = run(&mut s, "solid.thread", json!({"designation": "M12", "face": [6.5, 0, 20], "from": [6.5, 0, 40], "length": 10, "modeled": true}));
-    assert!(made["warning"].as_str().is_some_and(|w| w.contains("the whole shaft is 12 mm across now, not 13 mm")), "{made}");
+    for (radius, from, keep) in [(6.5, "13", "add the material again"), (5.7, "11.4", "cut it to that size again")] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": radius, "height": 40}));
+        let thread = json!({"designation": "M12", "face": [radius, 0, 20], "from": [radius, 0, 40], "length": 10, "modeled": true});
+        let made = run(&mut s, "solid.thread", thread);
+        let said = made["warning"].as_str().unwrap_or_default();
+        assert!(said.contains(&format!("the whole shaft is 12 mm across now, not {from} mm")) && said.contains(keep), "{made}");
+    }
 }
 
 /// A shaft thinner than the thread's minor diameter is refused, and so is a thread on a shaft

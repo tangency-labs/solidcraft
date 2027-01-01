@@ -1910,7 +1910,9 @@ fn resized_past_thread(on: &ThreadOn) -> Option<String> {
     if by.abs() <= on.groove?.basic_depth / 4.0 || plain <= t.pitch {
         return None;
     }
-    let (place, keep) = if on.cyl.internal { ("hole", "cut it to that size again") } else { ("shaft", "add the material again") };
+    let place = if on.cyl.internal { "hole" } else { "shaft" };
+    // Out of the material (`by` > 0) the face added some: a narrower hole, a thicker shaft.
+    let keep = if by > 0.0 { "cut it to that size again" } else { "add the material again" };
     let (from, to) = (show_mm(2.0 * on.cyl.radius), show_mm(2.0 * size.radius));
     Some(format!(
         "the whole {place} is {to} mm across now, not {from} mm, also where it has no thread: a modelled thread sets its whole face to the {} thread's size. To keep {from} mm there, {keep} after the thread",
