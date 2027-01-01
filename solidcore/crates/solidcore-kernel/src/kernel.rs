@@ -299,11 +299,13 @@ enum Note {
     PointPastTolerance = 1 << 27,
     /// A point between two crossings could take the place of both ([`ContactReading::Between`]).
     Between = 1 << 28,
+    /// A thin strip of two flat faces lacked edges ([`ContactReadings::with_strip_edges`], #43110).
+    StripEdges = 1 << 29,
 }
 
 impl Note {
     /// Every note, for the check below: a new one is listed here too.
-    const ALL: [Self; 29] = [
+    const ALL: [Self; 30] = [
         Self::Coincident,
         Self::Touching,
         Self::Exact,
@@ -333,6 +335,7 @@ impl Note {
         Self::BandPiece,
         Self::PointPastTolerance,
         Self::Between,
+        Self::StripEdges,
     ];
 }
 
@@ -482,6 +485,8 @@ pub struct ContactReadings {
     edges_whole: bool,
     /// Whether two flat faces that touch along a thin strip are one patch ([`Self::one_patch`]).
     one_patch: bool,
+    /// Whether such a strip gets the edges it lacks ([`Self::with_strip_edges`]).
+    strip_edges: bool,
     crossings: AddedCrossings,
     /// Whether an end beside a corner is read as a crossing ([`Self::with_corner_ends`]).
     corner_ends: CornerEnds,
@@ -1323,6 +1328,33 @@ impl ContactReadings {
     pub fn touched_along_a_strip(&self) -> bool {
         self.has(Note::ThinStrip)
     }
+
+    /// These readings with two flat faces along a thin strip as one patch ([`Self::one_patch`]),
+    /// and with the edges of such a strip that no curve of the faces beside it gives
+    /// (`boolean::topology_intersector::coincident_strip::missing_strip_edges`,
+    /// tangency-labs/solidcraft#43110). They note into the same record.
+    #[must_use]
+    pub fn with_strip_edges(&self) -> Self {
+        Self {
+            strip_edges: true,
+            ..self.one_patch()
+        }
+    }
+
+    /// Whether a strip gets such edges ([`Self::with_strip_edges`]). Notes that one lacked them,
+    /// where it does not.
+    pub(crate) fn takes_strip_edges(&self) -> bool {
+        if !self.strip_edges {
+            self.keep(Note::StripEdges);
+        }
+        self.strip_edges
+    }
+
+    /// Whether there was a strip without edges that [`Self::with_strip_edges`] would have given it.
+    #[must_use]
+    pub fn lacked_strip_edges(&self) -> bool {
+        self.has(Note::StripEdges)
+    }
 }
 
 impl ContactReadings {
@@ -2075,6 +2107,34 @@ impl ZoneCrossings {
     /// Cuts them from here on, or not. Whether one was left uncut since this was last called.
     pub fn set_cut(&self, cut: bool) -> bool {
         self.cut.set(cut);
+        self.met.replace(false)
+    }
+}
+
+/// Not upstream (tangency-labs/solidcraft#38322): whether an inset takes out the chamfers beside
+/// curved faces that close up in it, and whether it took any out. Only a shell asks for it: one
+/// that was refused after such a chamfer was taken out is made again with them left in.
+#[derive(Debug, Default)]
+pub struct CurvedStrips {
+    taken_out: Cell<bool>,
+    met: Cell<bool>,
+}
+
+impl CurvedStrips {
+    /// Whether such chamfers are taken out.
+    #[must_use]
+    pub fn taken_out(&self) -> bool {
+        self.taken_out.get()
+    }
+
+    /// Notes that one was taken out.
+    pub fn note(&self) {
+        self.met.set(true);
+    }
+
+    /// Takes them out from here on, or not. Whether one was taken out since this was last called.
+    pub fn take_out(&self, take: bool) -> bool {
+        self.taken_out.set(take);
         self.met.replace(false)
     }
 }
@@ -4804,6 +4864,9 @@ pub struct Kernel {
     /// Not upstream (tangency-labs/solidcraft#43041): whether the merge left a closed shell's inset
     /// open.
     pub open_insets: OpenInsets,
+    /// Not upstream (tangency-labs/solidcraft#38322): how a shell takes a chamfer beside curved
+    /// faces whose inset closes up.
+    pub curved_strips: CurvedStrips,
     /// Not upstream (tangency-labs/solidcore#2489): while `Some`, each fillet session that
     /// finishes filleting appends the faces it made in its target, each with what made it
     /// ([`crate::blend::definition_check`]), for the check that every blend face is a
@@ -5049,6 +5112,7 @@ impl Kernel {
             zone_crossings: ZoneCrossings::default(),
             closed_ledges: ClosedLedges::default(),
             open_insets: OpenInsets::default(),
+            curved_strips: CurvedStrips::default(),
             // (building cache trees makes no blend faces)
             blend_face_log: None,
             // (building cache trees rolls no round)
@@ -5258,6 +5322,7 @@ impl Kernel {
             zone_crossings: ZoneCrossings::default(),
             closed_ledges: ClosedLedges::default(),
             open_insets: OpenInsets::default(),
+            curved_strips: CurvedStrips::default(),
             blend_face_log: None,
             rolled_creases: Vec::new(),
             coons_tangency_log: RefCell::new(None),
@@ -5713,10 +5778,11 @@ mod tests {
                     readings.along_in_part(),
                     readings.had_line_beside(),
                     readings.took_a_walls_own_curve(),
+                    readings.lacked_strip_edges(),
                 ],
             )
         };
-        let none = [false; 8];
+        let none = [false; 9];
         assert_eq!(read(|_| ()), (vec![], none));
         assert_eq!(
             read(|r| r.note(true)),
@@ -5732,7 +5798,11 @@ mod tests {
         );
         let one_patch = ContactReadings::default().one_patch();
         assert!(one_patch.takes_one_patch() && !one_patch.touched_along_a_strip());
-        let taken: [Take; 8] = [
+        let with_edges = ContactReadings::default().with_strip_edges();
+        assert!(with_edges.takes_one_patch() && with_edges.takes_strip_edges());
+        assert!(!with_edges.touched_along_a_strip() && !with_edges.lacked_strip_edges());
+        assert!(!one_patch.takes_strip_edges());
+        let taken: [Take; 9] = [
             ContactReadings::note_exact,
             ContactReadings::note_pair_turned,
             ContactReadings::note_hook_in_doubt,
@@ -5744,6 +5814,7 @@ mod tests {
             },
             ContactReadings::note_line_beside,
             ContactReadings::note_walls_own_curve,
+            |r| assert!(!r.takes_strip_edges()),
         ];
         for (at, take) in taken.into_iter().enumerate() {
             let mut alone = none;

@@ -1863,8 +1863,8 @@ fn check_feature_body(body: &Body) -> kernel::Result<()> {
 }
 
 thread_local! {
-    /// Whether a chamfer refused on this thread has its refusal thrown away ([`RefusalUnread`]).
-    static REFUSAL_UNREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// What becomes of the refusal of a chamfer made on this thread ([`RefusalUnread`]).
+    static REFUSAL_READ: std::cell::Cell<RefusalRead> = const { std::cell::Cell::new(RefusalRead::Told) };
 }
 
 #[cfg(test)]
@@ -1873,27 +1873,49 @@ thread_local! {
     static CHAMFER_FIT_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// What becomes of a chamfer's refusal.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RefusalRead {
+    /// It is the feature's.
+    Told,
+    /// Another way follows, and a note quotes the refusal at most.
+    Quoted,
+    /// Another way follows, and the refusal is thrown away.
+    Never,
+}
+
 /// While it lives, a chamfer that fails on this thread fails without the search for the largest
 /// size that fits: up to 22 more chamfers of the same edges, built only to word the refusal. For a
 /// try whose refusal nobody reads, because another way follows it.
-struct RefusalUnread(bool);
+struct RefusalUnread(RefusalRead);
 
 impl RefusalUnread {
     fn new() -> Self {
-        Self(REFUSAL_UNREAD.replace(true))
+        Self::at(RefusalRead::Never)
+    }
+
+    /// For a try whose refusal a note may quote: refused as too large, the chamfer says so without
+    /// the search, as the kernel worded it; failed inside the blend, only the search can say so.
+    fn quoted() -> Self {
+        Self::at(RefusalRead::Quoted)
+    }
+
+    fn at(read: RefusalRead) -> Self {
+        Self(REFUSAL_READ.replace(read))
     }
 }
 
 impl Drop for RefusalUnread {
     fn drop(&mut self) {
-        REFUSAL_UNREAD.set(self.0);
+        REFUSAL_READ.set(self.0);
     }
 }
 
-/// Whether a chamfer that fails now looks for the largest size that fits, to name it in its
-/// refusal: not with validation off, nor where the refusal is thrown away ([`RefusalUnread`]).
+/// Whether a chamfer refused as too large now looks for the largest size that fits, to name it in
+/// its refusal: not with validation off, nor where the refusal isn't the feature's
+/// ([`RefusalUnread`]).
 fn refusal_names_fit() -> bool {
-    EVAL_VALIDATION.get() != kernel::Validation::Off && !REFUSAL_UNREAD.get()
+    EVAL_VALIDATION.get() != kernel::Validation::Off && REFUSAL_READ.get() == RefusalRead::Told
 }
 
 /// Runs `f`, chamfers tried to name a size, at the design's own rigor, also in the certified run
@@ -2764,6 +2786,9 @@ pub struct ModelState {
     /// The feature being built takes only a body whose box is the very nearest to such a pick
     /// (`Feature::exact_box_pick`).
     pub(crate) exact_box_pick: bool,
+    /// The feature being built (by id), only while it is: what comes after it in the timeline is
+    /// not built yet, which is no failure (`Document::still_to_come`).
+    pub(crate) building: Option<u64>,
     /// Frame placements belong to the evaluator. A weak reference avoids a cycle through
     /// cached bodies' naming origins, which retain earlier model states.
     frame_bodies: std::sync::Weak<std::sync::Mutex<FrameBodies>>,
@@ -2879,8 +2904,8 @@ pub struct ModelState {
     /// Live non-envelope body names created or modified by each feature in this evaluation (by
     /// feature id), in model order. Populated by [`ModelState::stamp`] so dynamic feature-body
     /// selection works for every body-creating or body-modifying feature (Combine, Shell, Fillet,
-    /// Move, Pattern, etc.).
-    pub(crate) feature_bodies: BTreeMap<u64, Vec<String>>,
+    /// Move, Pattern, etc.). Later states share each list until a body in it is renamed.
+    pub(crate) feature_bodies: BTreeMap<u64, Arc<[String]>>,
     /// How far each Hole feature moved its start along the axis onto the first face ahead of the
     /// position it was given (by feature id): absent when the start stayed.
     hole_start_moved: BTreeMap<u64, f64>,
@@ -3049,6 +3074,7 @@ impl ModelState {
         let ModelState {
             first_box_pick,
             exact_box_pick,
+            building,
             frame_bodies,
             fingerprint_texts,
             origin_frames,
@@ -3099,6 +3125,7 @@ impl ModelState {
         ModelState {
             first_box_pick: *first_box_pick,
             exact_box_pick: *exact_box_pick,
+            building: *building,
             frame_bodies: frame_bodies.clone(),
             fingerprint_texts: fingerprint_texts.clone(),
             origin_frames: origin_frames.clone(),
@@ -3443,7 +3470,7 @@ impl ModelState {
         if touched.is_empty() {
             self.feature_bodies.remove(&feature);
         } else {
-            self.feature_bodies.insert(feature, touched);
+            self.feature_bodies.insert(feature, touched.into());
         }
         // A join of an older design has no record: which piece has the name of each body it splits is
         // told now, while the faces' history is here (a cached result has none), for the session to
@@ -6000,6 +6027,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved shells must rebuild once: disconnected walls now become separate bodies.
         "shell-separated-bodies-30444".hash(&mut h);
     }
+    if matches!(&f.kind, FeatureKind::Rib { normal: false, growth: None, .. }) {
+        // Saved ribs in the sketch plane that stand with one face against a face of the part could
+        // stop half their thickness from their line: they rebuild once.
+        "rib-against-a-face".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::Rib { .. }) {
         // Saved ribs predating an end that follows a slanted wall (#31260) rebuild once, so a
         // design that comes out differently says so.
@@ -7583,6 +7615,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         split_names,
         profile_frame,
         added_by_open,
+        scan_mesh_source: _, // Provenance does not affect the embedded triangles.
         plate_face_history,
         network_face_history,
         geometry_face_names,
@@ -7702,6 +7735,8 @@ fn feature_json(f: &Feature, steps: &ImportDigests) -> String {
     };
     if matches!(&f.kind, FeatureKind::MeshImport { .. }) {
         let mut g = f.clone();
+        // The saved source rows describe the mesh but do not build it.
+        g.scan_mesh_source = None;
         let mut digests = Vec::new();
         if let FeatureKind::MeshImport { meshes, .. } = &mut g.kind {
             for (index, mesh) in meshes.iter_mut().enumerate() {
@@ -7938,6 +7973,23 @@ impl Document {
     /// it: a bare number beside a parameter is in the design's length unit (#9015).
     pub fn eval_as_features(vals: &BTreeMap<String, Value>, e: &str, kind: Kind) -> Result<f64> {
         val(vals, e, kind)
+    }
+
+    /// An expression read as one typed in a design in `unit` is ([`Document::eval_as_features`]), whatever this one is in
+    /// now; an empty `unit` is mm.
+    ///
+    /// # Errors
+    /// A `unit` that is no length, and as [`Document::eval`].
+    pub fn eval_typed_in(&self, unit: &str, e: &str, kind: Kind) -> Result<f64> {
+        if unit.trim().is_empty() {
+            return self.eval(e, kind);
+        }
+        let Some((Kind::Length, scale)) = expr::unit_info(unit.trim()) else {
+            return Err(DocError::Expr(format!("`{unit}` is not a length unit")));
+        };
+        let (mut vals, _) = self.param_values();
+        vals.insert(DESIGN_LEN.into(), Value::num(scale));
+        val(&vals, e, kind)
     }
 }
 
@@ -8566,10 +8618,10 @@ fn construct_digest(
         });
         // A sketch's links to construction geometry carry plain feature ids (#28953).
         json_construction_ids(&json, &mut ids);
-        for c in constructions
+        for (idx, c) in constructions
             .iter()
-            .filter_map(|&idx| doc.features.get(idx))
-            .filter(|c| c.id != g.id && (ids.contains(&c.id) || names.contains(c.name.as_str())))
+            .filter_map(|&idx| Some((idx, doc.features.get(idx)?)))
+            .filter(|(_, c)| c.id != g.id && (ids.contains(&c.id) || names.contains(c.name.as_str())))
         {
             if !seen.insert(c.id) {
                 continue;
@@ -8580,6 +8632,14 @@ fn construct_digest(
                 // Evaluated already: as it came out (it may stand on faces and edges).
                 Some(done) => serde_json::to_string(&done).unwrap_or_default().hash(&mut h),
                 None => {
+                    // One on a face fails `f` when it had its turn, and is used where it was saved
+                    // when it comes after `f`.
+                    if st.is_some()
+                        && matches!(&c.kind, FeatureKind::ConstructionPlane { plane } if crate::face_anchor::plane_face_anchor(plane).is_some())
+                        && doc.feature_index(f.id).is_some_and(|at| idx < at)
+                    {
+                        "not built".hash(&mut h);
+                    }
                     fingerprint(doc, 0, c, vals, false, &digests.texts_only()).hash(&mut h);
                     todo.push(c);
                 }
@@ -14156,6 +14216,7 @@ impl Model {
         let f = doc.feature(id)?;
         let FeatureKind::Sketch { plane, sketch } = &f.kind else { return None };
         let mut next = (*self.state_before(id)).clone();
+        next.building = Some(id);
         let vals = evaluation_values(doc).0;
         let mut stepper = CaptureStepper::new(doc, &vals);
         if let Some(stepper) = stepper.as_mut() {
@@ -16169,6 +16230,7 @@ impl Model {
         name_failed_makers(&mut out);
         self.results = out;
         self.settle_cavity_notes();
+        note_left_behind(doc, &mut self.results);
         if self.stamped_records.as_ref() != Some(&doc.body_components) {
             self.stamped_records = Some(doc.body_components.clone());
         }
@@ -17071,8 +17133,10 @@ impl Model {
                         *b = new.to_string();
                     }
                     // A feature's touched-body record names the bodies it changed (#39643).
-                    for b in st.feature_bodies.values_mut().flatten().filter(|b| b.as_str() == old) {
-                        *b = new.to_string();
+                    for names in st.feature_bodies.values_mut().filter(|names| names.iter().any(|b| b == old)) {
+                        for b in Arc::make_mut(names).iter_mut().filter(|b| b.as_str() == old) {
+                            *b = new.to_string();
+                        }
                     }
                     // A cut's note names the pieces it made, by which it reads their volumes.
                     st.cut_splits.values_mut().for_each(|split| split.rename(old, new));
@@ -17164,6 +17228,7 @@ impl Model {
             }
         }
         note_loose_letters(doc, &mut self.results);
+        note_left_behind(doc, &mut self.results);
         self.refingerprint(doc);
         self.last_recomputed = 0;
         self.last_restored = 0;
@@ -30938,7 +31003,7 @@ pub fn edge_path_points(doc: &Document, st: &ModelState, f: &Feature) -> Vec<Vec
 }
 
 /// What a floating weld follows in `st` (T79): the curves `path` names chained from the first one's
-/// start as a sweep's path is, then the outline of each contour it names, found again as a
+/// start as a sweep's path is, each run of them that meets a path of its own (B27-U5), then the outline of each contour it names, found again as a
 /// feature's profiles are; and the sketch's normal, the weld's up (Q19). 3D curves come as the arcs
 /// and splines they are, where a sweep's path takes their chords.
 pub(crate) fn weld_path(st: &ModelState, path: &crate::weld::WeldPath) -> Result<crate::weld_float::FloatPath> {
@@ -30946,17 +31011,31 @@ pub(crate) fn weld_path(st: &ModelState, path: &crate::weld::WeldPath) -> Result
     let ss = st.sketch(sketch).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?;
     let up = ss.plane.normal();
     let mut found = crate::weld_float::FloatPath { paths: Vec::new(), regions: Vec::new(), up: [up.x, up.y, up.z] };
-    // a 3D curve has no planar segments: its chain starts at its end nearest the sketch's origin
-    let start = ids
-        .first()
-        .and_then(|id| ss.sketch.curve_index(id))
-        .and_then(|ci| ss.sketch.segs(ci).first().map(|seg| ss.plane.to_world(seg.start())))
-        .unwrap_or(ss.plane.origin);
-    if !ids.is_empty() {
-        found.paths.push(match path_points(&curves_in(ss, ids), start)? {
+    let chained = |ids: &[String]| -> Result<Vec<kernel::PathSeg>> {
+        // a 3D curve has no planar segments: its chain starts at its end nearest the sketch's origin
+        let start = ids
+            .first()
+            .and_then(|id| ss.sketch.curve_index(id))
+            .and_then(|ci| ss.sketch.segs(ci).first().map(|seg| ss.plane.to_world(seg.start())))
+            .unwrap_or(ss.plane.origin);
+        Ok(match path_points(&curves_in(ss, ids), start)? {
             Some(path) => kernel::path_segs(&path)?,
             None => path_segments(ss, ids, start)?,
-        });
+        })
+    };
+    if !ids.is_empty() {
+        match chained(ids) {
+            Ok(path) => found.paths.push(path),
+            Err(why) => {
+                let chains = crate::weld_path::end_to_end(ss, ids);
+                if chains.len() < 2 {
+                    return Err(why);
+                }
+                for chain in &chains {
+                    found.paths.push(chained(chain)?);
+                }
+            }
+        }
     }
     for contour in &path.contours {
         for region in
@@ -36430,9 +36509,9 @@ fn own_copies_noting(
             let copier = doc.feature_index(f.id);
             let path_names = pattern_path_names(Some(f), pattern);
             let sources = PatternSources { features, bodies, placements, seed, path_names, copier, closed_path };
-            source_pattern_transforms(doc, vals, st, f.component, pattern, sources)
+            source_pattern_transforms(doc, vals, &doc.state_to_build(st, f), f.component, pattern, sources)
         }
-        FeatureKind::Mirror { plane, .. } => Ok(vec![mirror_copy(doc, vals, st, f, plane)?]),
+        FeatureKind::Mirror { plane, .. } => Ok(vec![mirror_copy(doc, vals, &doc.state_to_build(st, f), f, plane)?]),
         _ => Ok(Vec::new()),
     }
 }
@@ -43034,7 +43113,8 @@ fn off_its_face(st: &ModelState, bi: usize, face: usize, at: Vec3, n: Vec3, off:
 /// follows this fast run ([`kernel::rigor::CertifiedRetry`]): the proofs may build the chamfer
 /// the fast run failed (#25210), and a refusal as too large would end the feature without that
 /// run. A fast run's search for the distance that fits is worded by its rigor, so its refusal is
-/// not the feature's final one either way.
+/// not the feature's final one either way. Asked also where the failure is thrown away
+/// ([`RefusalUnread`]): another way that follows it may be refused as too large (#44307).
 fn fit_left_to_certified_run() -> bool {
     if kernel::rigor::rigor() != kernel::rigor::Rigor::Fast {
         return false;
@@ -43079,8 +43159,8 @@ fn chamfer_with(
             // the blend as an operation instead of refusing it as too large (#18545): where a
             // smaller scale of its sizes builds, it is refused naming that scale. The cause is
             // read from the wrapper's error, never from the words (#25053).
-            Err(e) if e.wrapper_operation_failed() && refusal_names_fit() => {
-                if fit_left_to_certified_run() {
+            Err(e) if e.wrapper_operation_failed() && EVAL_VALIDATION.get() != kernel::Validation::Off => {
+                if fit_left_to_certified_run() || REFUSAL_READ.get() == RefusalRead::Never {
                     return Err(e.into());
                 }
                 match chamfer_fit_search(|| kernel::chamfer_sides_max_why(b, edges, d, s, first)) {
@@ -43151,7 +43231,7 @@ fn chamfer_with(
         },
         None => match kernel::chamfer_carrying_face(b, edges, d) {
             Err(kernel::KernelError::TooLarge(why)) if held_elsewhere(b) => return Err(too_large_elsewhere(&why).into()),
-            Err(kernel::KernelError::TooLarge(why)) if !REFUSAL_UNREAD.get() => {
+            Err(kernel::KernelError::TooLarge(why)) if REFUSAL_READ.get() == RefusalRead::Told => {
                 let hint = kernel::named_fit(&why);
                 return Err(with_largest_fit(why, "distance", || chamfer_fit_search(|| kernel::chamfer_max_why(b, edges, d, hint))).into());
             }
@@ -43159,8 +43239,8 @@ fn chamfer_with(
             // (a window's rim in a wall thinner than the chamfer) can fail inside the blend,
             // naming no size (#12906). Where a smaller distance builds, it is refused as
             // too large naming that distance; where none does, the failure stands.
-            Err(e) if e.wrapper_operation_failed() && refusal_names_fit() => {
-                if fit_left_to_certified_run() {
+            Err(e) if e.wrapper_operation_failed() && EVAL_VALIDATION.get() != kernel::Validation::Off => {
+                if fit_left_to_certified_run() || REFUSAL_READ.get() == RefusalRead::Never {
                     return Err(e.into());
                 }
                 match chamfer_fit_search(|| kernel::chamfer_max_why(b, edges, d, None)) {
@@ -43861,6 +43941,7 @@ fn eval_feature(
     sources: Option<&SourceStates>,
 ) -> Result<()> {
     let before = crate::kernel_stamp::BodiesBefore::of(&st.bodies);
+    let outer = st.building.replace(f.id);
     let (made, notes) = kernel::held_kernel::noting(|| {
         eval_feature_on_any(
             doc,
@@ -43878,6 +43959,7 @@ fn eval_feature(
             sources,
         )
     });
+    st.building = outer;
     made?;
     // Kept as the feature's own warning is, so they come back with a result from the model cache.
     notes.into_iter().for_each(|note| append_warning(warning, note.text));
@@ -44012,7 +44094,7 @@ fn eval_feature_on_any(
     // shallow, as the one above.)
     let extending = matches!(&f.kind, FeatureKind::SurfaceFillet { extend: true, .. } | FeatureKind::SurfaceChamfer { extend: true, .. });
     let before_every_side = extending.then(|| (st.clone(), warning.clone()));
-    let sides = surface::SeamSides::new(kernel::ShortSides::Every);
+    let sides = if extending { surface::SeamSides::then_the_nearest() } else { surface::SeamSides::new(kernel::ShortSides::Every) };
     // A rib's step beside a hole's edge stays where it is found wherever the rib builds with it,
     // and goes off the edge only where it does not (#43908). (The snapshot is shallow, as above.)
     let ribs = matches!(&f.kind, FeatureKind::Rib { .. } | FeatureKind::Pattern { .. } | FeatureKind::Mirror { .. });
@@ -44528,15 +44610,94 @@ pub(crate) fn note_loose_letters(doc: &Document, results: &mut [FeatureResult]) 
     }
 }
 
+/// The note of a feature built where a later plane on a face was saved, when that face has moved
+/// since ([`note_left_behind`]): its first and last words, to find it by.
+const LEFT_BEHIND_START: &str = "built where `";
+const LEFT_BEHIND_END: &str = "` in the timeline so that it follows";
+
+/// Give each feature that uses a construction plane on a face that comes after it the note that the
+/// plane is no longer where the feature finds it, in place of any it held. Such a feature is built
+/// where the plane was saved (`Document::still_to_come`); whether the face has moved since is known
+/// only once the plane is built, so it is worked out over all `results` once they are complete.
+pub(crate) fn note_left_behind(doc: &Document, results: &mut [FeatureResult]) {
+    for r in results.iter_mut().filter(|r| r.warning.as_deref().is_some_and(|w| w.contains(LEFT_BEHIND_START))) {
+        r.warning = without_left_behind(r.warning.take());
+    }
+    let on_face = |f: &Feature| matches!(&f.kind, FeatureKind::ConstructionPlane { plane } if crate::face_anchor::plane_face_anchor(plane).is_some());
+    let Some(last_plane) = doc.features.iter().rposition(on_face) else { return };
+    // Nothing is known of where the planes are while the model's last state is only stood in for.
+    let Some(last) = results.iter().rev().find(|r| !r.skipped).filter(|r| !r.unkept && !r.stale).map(|r| r.state.clone()) else { return };
+    let vals = evaluation_values(doc).0;
+    let mut before = None;
+    for (i, f) in doc.features.iter().enumerate().take(last_plane) {
+        let Some(r) = results.get_mut(i) else { return };
+        let was = std::mem::replace(&mut before, (!r.unkept).then(|| r.state.clone()));
+        if r.skipped || r.stale || r.error.is_some() {
+            continue;
+        }
+        let Some(name) = later_plane_left(doc, &vals, i, f, was.as_deref().unwrap_or(&ModelState::default()), &last) else { continue };
+        let note = format!(
+            "{LEFT_BEHIND_START}{name}` was saved, and its face has moved since: `{name}` comes after `{0}`. Move `{name}` before `{0}{LEFT_BEHIND_END}",
+            f.name
+        );
+        append_warning(&mut r.warning, note);
+    }
+}
+
+/// The name of a plane on a face that comes after feature `f`, the `i`th, which `f` uses where it
+/// was saved, found on the state `before` it, and which is elsewhere in the `last` state.
+fn later_plane_left<'a>(
+    doc: &'a Document,
+    vals: &BTreeMap<String, Value>,
+    i: usize,
+    f: &Feature,
+    before: &ModelState,
+    last: &ModelState,
+) -> Option<&'a str> {
+    let mut used = f.kind.referenced_features();
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(id) = used.pop() {
+        // A plane before `f` has a note of its own.
+        let Some(plane) = doc.feature(id).filter(|p| matches!(p.kind, FeatureKind::ConstructionPlane { .. })) else { continue };
+        if !seen.insert(id) || doc.feature_index(id).is_none_or(|at| at <= i) {
+            continue;
+        }
+        let refs = plane.kind.referenced_features();
+        if doc.later_face_plane(vec![id], f.id).is_some() {
+            let on = PlaneRef::Construction { feature: FeatureId(id), placement: None };
+            let found = doc.resolve_plane_in(vals, &on, 0, plane.component, Some(&doc.state_to_build(before, f))).ok()?;
+            // Not built now, or rolled back: where it is isn't known.
+            let now = doc.resolve_plane_in(vals, &on, 0, plane.component, Some(last)).ok()?;
+            // Only what is drawn on the plane, or measured from its frame, sees it slide in itself.
+            let in_its_frame = matches!(f.kind, FeatureKind::Sketch { .. } | FeatureKind::ConstructionPlane { .. });
+            if plane_moved(&found, &now, in_its_frame) {
+                return Some(&plane.name);
+            }
+        }
+        used.extend(refs);
+    }
+    None
+}
+
+/// Whether `now` is another plane than `was`, or, with `frame`, has another origin or x direction.
+fn plane_moved(was: &Plane, now: &Plane, frame: bool) -> bool {
+    let size = was.origin.dist(Vec3::ZERO);
+    !crate::config::same_oriented_plane(was, now, size) || (frame && (was.origin.dist(now.origin) > 1e-6 * (1.0 + size) || was.x.dist(now.x) > 1e-6))
+}
+
+fn without_left_behind(warning: Option<String>) -> Option<String> {
+    Some(without_notes(warning?, LEFT_BEHIND_START, LEFT_BEHIND_END)).filter(|kept| !kept.is_empty())
+}
+
 fn without_loose_letters(warning: Option<String>) -> Option<String> {
     Some(without_notes(warning?, LOOSE_LETTERS_START, LOOSE_LETTERS_END)).filter(|kept| !kept.is_empty())
 }
 
-/// `warning` without the notes worked out again for every result: the retained-outline notes and
-/// the loose letters of a text. They are never kept in a cached result, since they follow the
-/// sketches' names and links, and the timeline, as they are now.
+/// `warning` without the notes worked out again for every result: the retained-outline notes,
+/// the loose letters of a text and the planes that moved on. They are never kept in a cached
+/// result, since they follow the sketches' names and links, and the timeline, as they are now.
 pub(crate) fn without_retained_notes(warning: Option<String>) -> Option<String> {
-    let kept = without_notes(without_loose_letters(warning)?, RETAINED_NOTE_START, RETAINED_NOTE_END);
+    let kept = without_notes(without_loose_letters(without_left_behind(warning))?, RETAINED_NOTE_START, RETAINED_NOTE_END);
     (!kept.is_empty()).then_some(kept)
 }
 
@@ -49685,6 +49846,7 @@ fn world_state_placed(
     }
     let mut first_paths: std::collections::HashMap<u64, Vec<u64>> = std::collections::HashMap::new();
     let mut out = ModelState {
+        building: st.building,
         body_counter: st.body_counter,
         feature_bodies: st.feature_bodies.clone(),
         plane_trim_pieces: st.plane_trim_pieces.clone(),
@@ -51618,8 +51780,8 @@ fn put_name_keeping_piece_first(
     let (at, record) = if let Some(point) = point {
         crate::lineage::split_pick(parts, cut, source, st, f, |among| named_split_piece(parts, among, point.0))?
     } else {
-        let Some((at, record)) = crate::lineage::kept_split_piece(parts, source, st, f) else { return Ok(0) };
-        (at, Some(vec![record]))
+        let Some((at, record)) = crate::lineage::kept_split_piece(parts, cut, source, st, f) else { return Ok(0) };
+        (at, Some(record))
     };
     if let Some(ordered) = parts.get_mut(..=at) {
         ordered.rotate_right(1);

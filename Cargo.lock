@@ -7966,6 +7966,7 @@ dependencies = [
  "syn 2.0.119",
  "tiny-skia",
  "ttf-parser",
+ "unicode-normalization",
  "wat",
  "web-time",
  "winreg",
@@ -8077,6 +8078,7 @@ dependencies = [
 name = "solidcraft-viewport-gpu"
 version = "0.79.0"
 dependencies = [
+ "cad-geom",
  "cad-mesh",
  "cad-values",
  "log",

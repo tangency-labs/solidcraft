@@ -2649,7 +2649,8 @@ impl FilletCorner {
         let start = self.vertices.first().copied();
         let end = self.vertices.get(1).copied();
         // Not upstream (SolidCraft #15509): neither end face ends both rails, since they meet on
-        // a ridge that runs on into the blend: the rib and the cap are on both (`ridge`)
+        // a ridge or in a valley that runs on into the blend: the rib and the cap are on both
+        // (`ridge`)
         let ridge = if seam.is_none()
             && end_face.is_none()
             && total == 4

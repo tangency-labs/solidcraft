@@ -113,6 +113,12 @@ pub fn line_share_at(a: Vec2, b: Vec2, y: f64) -> Vec2 {
     Vec2::new(a.x + (b.x - a.x) * k, y)
 }
 
+/// Whether the line down from `a` to `b` passes `p`, `a` standing more than `slack` over it and `b` no more than `slack` over it.
+#[must_use]
+pub fn runs_down_past(a: Vec2, b: Vec2, p: Vec2, slack: f64) -> bool {
+    a.y - p.y > slack && p.y - b.y > -slack && (line_share_at(a, b, p.y).x - p.x).abs() <= slack
+}
+
 /// How far along `step` from `from`, as a share of it, a point set in by `depth` along `inward`
 /// stands at the height `level`.
 #[must_use]
@@ -185,6 +191,16 @@ mod tests {
 
     fn close(a: Vec2, b: Vec2) -> bool {
         near(a, b, 1e-12)
+    }
+
+    #[test]
+    fn a_line_runs_down_past_a_point_on_it() {
+        // from (0, 4) down to (2, 0): at the height 2 it stands at x = 1
+        let past = |p: Vec2| runs_down_past(at(0.0, 4.0), at(2.0, 0.0), p, 0.01);
+        assert!(past(at(1.0, 2.0)) && past(at(1.005, 2.0)) && past(at(2.0, 0.0)));
+        assert!(!past(at(1.02, 2.0)), "beside it");
+        assert!(!past(at(0.0, 4.0)), "at its upper end");
+        assert!(!past(at(2.5, -1.0)), "under its lower end");
     }
 
     #[test]

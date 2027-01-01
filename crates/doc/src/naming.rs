@@ -38,8 +38,9 @@ pub struct NamingOrigin {
 
 impl NamingOrigin {
     /// The bodies the feature makes faces with that its history does not hold, by name: those a Split
-    /// Body cuts with (a surface body, a body whose face is the tool, each whole body), and the one a
-    /// Solid Sweep carries. None for any other feature, whose history names the faces of its tools.
+    /// Body cuts with (a surface body, a body whose face is the tool, each whole body), the one a Solid
+    /// Sweep carries, and the plates of a Tab Slot, as a tab ends level with the plate it goes through.
+    /// None for any other feature, whose history names the faces of its tools.
     pub(crate) fn tools_without_history(&self) -> Vec<&str> {
         match &self.feature.kind {
             FeatureKind::Split { tool, tool_bodies, tool_body_features, .. } => {
@@ -47,6 +48,11 @@ impl NamingOrigin {
                 named.chain(tool_body_features.iter().flat_map(|made| self.before.feature_body_names(made.0))).collect()
             }
             FeatureKind::SolidSweep { tool, .. } => vec![tool.as_ref()],
+            FeatureKind::TabSlot { tab_plates, tab_plate_features, slot_plates, slot_plate_features, .. } => {
+                let named = tab_plates.iter().chain(slot_plates).map(|plate| plate.body.as_ref());
+                let made = tab_plate_features.iter().chain(slot_plate_features);
+                named.chain(made.flat_map(|made| self.before.feature_body_names(made.0))).collect()
+            }
             _ => Vec::new(),
         }
     }
