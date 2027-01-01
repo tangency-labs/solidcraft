@@ -12,7 +12,7 @@
 use serde_json::Value;
 use solidcraft_sketch::{HelixDirection, HelixEnd, HelixInput, HelixSpec, LinkKind, LinkSource};
 
-use super::sketch_project::{one_link, relink};
+use super::sketch_project::{one_link, own_part_source, relink};
 use super::{CommandSpec, in_sketch};
 use crate::params::{bad, num, str_, vec3};
 use crate::schema::sketch_helix::{HelixParams, HelixResult};
@@ -85,7 +85,7 @@ fn helix(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => Some(v.as_str().filter(|l| !l.is_empty()).ok_or_else(|| bad(cmd, "`link` must be the id of a helix's link"))?.to_string()),
     };
     let spec = HelixSpec { input, turns, pitch, start, end, direction };
-    let src = LinkSource::Helix { body, at, helix: Box::new(spec) };
+    let src = own_part_source(s, LinkSource::Helix { body, at, helix: Box::new(spec) });
     let report = |st: &solidcraft_doc::ModelState, src: &LinkSource| solidcraft_doc::project::helix_on_face(st, src).map(|r| r.2);
     let (made, placed) = match link {
         None => {

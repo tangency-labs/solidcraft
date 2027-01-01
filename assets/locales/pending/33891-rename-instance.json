@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.occurrence_rename": "Rename Instance"
+  },
+  "ar": {
+    "cmd.occurrence_rename": "إعادة تسمية النسخة المرتبطة"
+  },
+  "de": {
+    "cmd.occurrence_rename": "Instanz umbenennen"
+  },
+  "he": {
+    "cmd.occurrence_rename": "שינוי שם מופע"
+  },
+  "ja": {
+    "cmd.occurrence_rename": "インスタンスの名前を変更"
+  },
+  "ko": {
+    "cmd.occurrence_rename": "인스턴스 이름 변경"
+  },
+  "vi": {
+    "cmd.occurrence_rename": "Đổi tên bản thể"
+  },
+  "zh": {
+    "cmd.occurrence_rename": "重命名实例"
+  }
+}

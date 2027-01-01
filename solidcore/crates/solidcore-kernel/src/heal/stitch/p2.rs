@@ -34,6 +34,8 @@
 //! - `DoStitching`'s edge gluing skips a lamina pair that crosses another lamina edge on
 //!   the same curve round it, where each face there meets that curve once (`RadialGlue`;
 //!   #2506, not upstream).
+//! - `DoStitching`'s edge gluing glues the pairs the caller asks for first
+//!   ([`Stitch::join_first`], #38412, not upstream): none by default.
 //! - `DoStitching`'s region nesting sets the void flags by nesting
 //!   (`SM_VS_NESTEDSOLID`) where the faces came in loose (no region but the infinite
 //!   one), no lamina edge is left, every shell is closed and there are more than two
@@ -52,9 +54,12 @@
 //!   `MakeVertexSplitEdge` (through [`super::p1::test_and_split_edge`]) defer only where their own
 //!   units still do.
 
+use std::collections::BTreeMap;
+
 use super::p1::{
     sort_by_param, AdvancedStitch, DefaultStitchCallback, EdgeGlues, SplitReason, Stitch,
 };
+use super::parted::{face_pair, parameter_at};
 use crate::curve::curve::Curve;
 use crate::error::heal::HealFailure;
 use crate::error::{ignore_status, ignored, EntityRef, Failure};
@@ -159,7 +164,7 @@ fn at<T: Copy>(list: &[T], i: usize) -> Result<T> {
 ///
 /// Where walls that touch along the line are all cut there, two ways to glue them cross nothing,
 /// and [`Self::other_way_is_right`] tells which one is taken.
-struct RadialGlue {
+pub(super) struct RadialGlue {
     /// The point of the first edge where the pair was compared (its mid point).
     point: crate::math::Point3,
     /// The first edge's tangent there.
@@ -175,6 +180,18 @@ struct RadialGlue {
 const TANGENT: f64 = 1e-3;
 
 impl RadialGlue {
+    /// The seam of edge `e`, seen at its curve parameter `t`, for [`Self::coincident`].
+    pub(super) fn at(k: &Kernel, b: &Brep, e: EdgeId, t: f64, tolerance: f64) -> Result<Self> {
+        let pv = curve_of(b, e)?.evaluate(k, t, 1, true, true)?;
+        let point = curve_of(b, e)?.evaluate_point(k, t)?;
+        Ok(Self {
+            point,
+            axis: tangent(&pv)?,
+            tolerance,
+            fast: true,
+        })
+    }
+
     /// Whether gluing `first` to `second` is the wrong one of two ways
     /// ([`Self::other_way_is_right`]) or (each edge with its curve parameter at
     /// [`Self::point`]) leaves one of the `others` lamina edges on the same curve
@@ -355,7 +372,7 @@ impl RadialGlue {
     /// and, unless both are lines between the same vertices, stays within it over the
     /// whole edge (five samples, then the precise distance unless [`Self::fast`]). A
     /// curve that only touches `e`'s at the point is not on it.
-    fn coincident(
+    pub(super) fn coincident(
         &self,
         k: &mut Kernel,
         b: &Brep,
@@ -694,6 +711,8 @@ impl Stitch<'_> {
         // (not upstream, #18166: the joins' covers, on the final trims and faces, while
         // editing is still enabled)
         let r = self.finish_joins(k, b, r);
+        // (not upstream, #37170: after the joins, which raise vertices themselves)
+        let r = self.state_squeezed(k, b, r);
         k.context.set_doing_boolean(old_doing_boolean);
         b.set_editing_enabled(old_editing);
         r.map(|()| out)
@@ -1270,24 +1289,41 @@ impl Stitch<'_> {
             }
 
             // next: glue edges; because vertices have been glued, all edge pairs to be
-            // glued are connected to common vertices at both their ends.
-            // (not upstream) in one run, as the vertices' (`EdgeGlues`)
-            let vertices = bp1::vertices(b, None)?;
+            // glued are connected to common vertices at both their ends. (not upstream,
+            // #38412) The pairs asked for first go first, at every vertex, so that no
+            // other pair takes one of their edges.
+            let rounds: &[bool] = if self.join_first.is_empty() {
+                &[false]
+            } else {
+                &[true, false]
+            };
+            // (not upstream) all rounds in one run, as the vertices' (`EdgeGlues`): each glue
+            // reads the B-rep as the one before left it, and the run ends whatever they return
             let mut run = self.edits.is_none().then(|| EdgeGlues::begin(k, b));
             let mut glued = Ok(());
-            for v in vertices {
-                glued = self.glue_edges_at_vertex(
-                    k,
-                    b,
-                    v,
-                    candidate_edges.is_some(),
-                    &mut cand_edges,
-                    &mut modified_faces,
-                    out,
-                    run.as_mut(),
-                );
-                if glued.is_err() {
-                    break;
+            'rounds: for &asked_only in rounds {
+                let vertices = match bp1::vertices(b, None) {
+                    Ok(vertices) => vertices,
+                    Err(err) => {
+                        glued = Err(err);
+                        break;
+                    }
+                };
+                for v in vertices {
+                    glued = self.glue_edges_at_vertex(
+                        k,
+                        b,
+                        v,
+                        asked_only,
+                        candidate_edges.is_some(),
+                        &mut cand_edges,
+                        &mut modified_faces,
+                        out,
+                        run.as_mut(),
+                    );
+                    if glued.is_err() {
+                        break 'rounds;
+                    }
                 }
             }
             let restored = run.map_or(Ok(()), |run| run.end(k, b));
@@ -1372,13 +1408,16 @@ impl Stitch<'_> {
 
     /// `DoStitching`'s edge gluing at one vertex: while a glue succeeded, rescans the
     /// vertex's edges for pairs sharing the other vertex too, within
-    /// `max(stitch tol, summed edge tolerances)`.
-    #[allow(clippy::too_many_lines)] // one upstream loop
+    /// `max(stitch tol, summed edge tolerances)`. With `asked_only` (not upstream) only
+    /// the pairs of [`Stitch::join_first`], whatever other edge lies between them round
+    /// the curve: the caller asked for them.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)] // one upstream loop
     fn glue_edges_at_vertex(
         &mut self,
         k: &mut Kernel,
         b: &mut Brep,
         v: VertexId,
+        asked_only: bool,
         restricted: bool,
         cand_edges: &mut Vec<EdgeId>,
         modified_faces: &mut Vec<FaceId>,
@@ -1433,6 +1472,10 @@ impl Stitch<'_> {
                     // skip edges that don't share common vertices on both ends
                     if edge::other_vertex(b, e, Some(v))? != edge::other_vertex(b, test_e, Some(v))?
                     {
+                        continue;
+                    }
+
+                    if asked_only && !self.asks_for(k, b, e, test_e)? {
                         continue;
                     }
 
@@ -1555,7 +1598,7 @@ impl Stitch<'_> {
 
                     // (not upstream) skip a pair that another lamina edge on the same
                     // curve lies between on both sides round it
-                    if edge::is_lamina(b, e)? && edge::is_lamina(b, test_e)? {
+                    if !asked_only && edge::is_lamina(b, e)? && edge::is_lamina(b, test_e)? {
                         let mut others = Vec::new();
                         for o in v_edges.iter().flatten().copied() {
                             if o != e
@@ -1566,6 +1609,18 @@ impl Stitch<'_> {
                             {
                                 others.push(o);
                             }
+                        }
+                        // Two shared edges can run between the same vertices within
+                        // tolerance of one another. If both partners are still loose
+                        // here, don't glue across the pairs. The partners themselves
+                        // still have to pass every geometric and radial check.
+                        if others.len() >= 2
+                            && self.edge_pairs.is_some_and(|pairs| {
+                                pairs.get(&e).is_some_and(|p| others.contains(p))
+                                    && pairs.get(&test_e).is_some_and(|p| others.contains(p))
+                            })
+                        {
+                            continue;
                         }
                         let glue = RadialGlue {
                             point: mid_pnt,
@@ -1702,6 +1757,25 @@ impl Stitch<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Whether [`Stitch::join_first`] asks for the edges `e` and `other` to be glued: each
+    /// bounds one face, the two are a pair of the list, and `e` runs through its point.
+    fn asks_for(&self, k: &mut Kernel, b: &Brep, e: EdgeId, other: EdgeId) -> Result<bool> {
+        let (on_e, on_other) = (edge::faces(b, e, None)?, edge::faces(b, other, None)?);
+        let (&[x], &[y]) = (on_e.as_slice(), on_other.as_slice()) else {
+            return Ok(false);
+        };
+        let pair = face_pair(x, y);
+        for join in &self.join_first {
+            let [a, c] = join.faces;
+            if face_pair(a, c) == pair
+                && parameter_at(k, b, e, join.at, self.stitch_tol_3d())?.is_some()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// `StitchVertexPairs` (one-list overload): glues (or, with
@@ -2163,8 +2237,25 @@ pub fn stitch_into_solid(k: &mut Kernel, b: &mut Brep) -> Result<AdvancedStitch>
 pub fn stitch_into_solid_with(
     k: &mut Kernel,
     b: &mut Brep,
+    edits: Option<&mut dyn super::p1::StitchEditContext>,
+    keep_edge_ends: bool,
+) -> Result<AdvancedStitch> {
+    stitch_into_solid_with_pairs(k, b, edits, keep_edge_ends, None)
+}
+
+/// [`stitch_into_solid_with`] with known pairs of loose edges copied from
+/// shared edges. Each pair names both directions in `b`'s edge ids. Where two
+/// pairs share both vertices, one pair's edges cannot stand for the other's.
+///
+/// # Errors
+///
+/// Those of [`stitch_into_solid`].
+pub fn stitch_into_solid_with_pairs(
+    k: &mut Kernel,
+    b: &mut Brep,
     mut edits: Option<&mut dyn super::p1::StitchEditContext>,
     keep_edge_ends: bool,
+    edge_pairs: Option<&BTreeMap<EdgeId, EdgeId>>,
 ) -> Result<AdvancedStitch> {
     let mut out = AdvancedStitch {
         produces_a_solid: false,
@@ -2193,6 +2284,7 @@ pub fn stitch_into_solid_with(
         stitch.split_edges_with_vertices = false;
         stitch.making_manifold_solid = true;
         stitch.keep_edge_ends = keep_edge_ends;
+        stitch.edge_pairs = edge_pairs;
         stitch.edits = edits
             .as_mut()
             .map(|e| &mut **e as &mut dyn super::p1::StitchEditContext);
@@ -2547,6 +2639,178 @@ mod tests {
                 Curve::from(line.unwrap())
             })
             .collect()
+    }
+
+    /// A square of side 1 from x = 1, its top edge `gap` above y = 1 and a short edge of
+    /// length `gap` down to the corner (1, 1): what a trim leaves where one sheet's boundary
+    /// runs a little past the other's.
+    fn add_square_with_sliver(k: &mut Kernel, b: &mut Brep, gap: f64) {
+        use crate::math::Point3;
+
+        let p = |x: f64, y: f64| Point3::new(x, y, 0.0);
+        let corners = [
+            p(1.0, 0.0),
+            p(2.0, 0.0),
+            p(2.0, 1.0 + gap),
+            p(1.0, 1.0 + gap),
+            p(1.0, 1.0),
+        ];
+        add_planar_face(k, b, &polygon(&corners));
+    }
+
+    fn vertex_at(b: &Brep, x: f64, y: f64) -> VertexId {
+        let at = crate::math::Point3::new(x, y, 0.0);
+        bp1::vertices(b, None)
+            .unwrap()
+            .into_iter()
+            .find(|&v| vertex::point(b, v).unwrap().distance(at) < 1e-9)
+            .unwrap()
+    }
+
+    /// Every vertex has its edges' ends within half its tolerance, as the check asks.
+    fn assert_ends_stated(k: &Kernel, b: &Brep, case: &str) {
+        for v in bp1::vertices(b, None).unwrap() {
+            let reach = vertex::edge_end_reach(k, b, v).unwrap();
+            let tol = vertex::tolerance(b, v).unwrap();
+            // (the two edges' end bounds differ by rounding)
+            assert!(
+                reach <= tol / 2.0 + 1e-12,
+                "{case}: reach {reach}, tolerance {tol}"
+            );
+        }
+    }
+
+    fn sliver_brep(k: &mut Kernel) -> Brep {
+        crate::topology::brep::p3::new_brep(
+            k,
+            crate::geom::tol::USE_DEFAULT,
+            crate::geom::tol::USE_DEFAULT,
+        )
+        .unwrap()
+    }
+
+    /// (#37170) Squeezing the short edge onto either end moves the other end's edge by the
+    /// edge's length, `gap`: the line that ended at the removed vertex now stops `gap` from
+    /// the kept one, so the kept vertex's tolerance must be at least twice that. The gaps
+    /// are the lengths of the slivers of the reported corner at several heights.
+    #[test]
+    fn a_squeezed_edge_leaves_its_length_in_the_kept_vertex() {
+        for gap in [4e-5, 9.9447e-5, 1.3593e-4] {
+            for keep_y in [1.0, 1.0 + gap] {
+                let case = format!("gap {gap}, kept at y = {keep_y}");
+                let mut k = Kernel::default();
+                let mut b = sliver_brep(&mut k);
+                add_square_with_sliver(&mut k, &mut b, gap);
+                let keep = vertex_at(&b, 1.0, keep_y);
+                let short = bp1::edges(&b, None)
+                    .unwrap()
+                    .into_iter()
+                    .find(|&e| edge_length(&k, &b, e, 5).unwrap() < 2.0 * gap)
+                    .unwrap();
+                let mut cb = DefaultStitchCallback::new();
+                let mut s = Stitch::new(&mut cb, 1e-3, true, true);
+                s.state_squeezed_gaps = true;
+                s.edit_squeeze_edge(&mut k, &mut b, Some(short), keep, None)
+                    .unwrap();
+                s.state_squeezed(&k, &mut b, Ok(())).unwrap();
+                assert_ends_stated(&k, &b, &case);
+                assert!(vertex::tolerance(&b, keep).unwrap() >= 2.0 * gap, "{case}");
+            }
+        }
+    }
+
+    /// (#37170) Two squares meeting along x = 1, one with the sliver at the corner: a sliver
+    /// shorter than the stitch tolerance is squeezed out and its length stated; one longer
+    /// is left, so the gap is not closed over.
+    #[test]
+    fn a_stitch_states_a_squeezed_slivers_gap_and_keeps_a_longer_edge() {
+        use crate::math::Point3;
+
+        for (gap, squeezed) in [(4e-5, true), (1.3593e-4, true), (4e-3, false)] {
+            let case = format!("gap {gap}");
+            let p = |x: f64, y: f64| Point3::new(x, y, 0.0);
+            let mut k = Kernel::default();
+            let mut b = sliver_brep(&mut k);
+            let square = [p(0.0, 0.0), p(1.0, 0.0), p(1.0, 1.0), p(0.0, 1.0)];
+            add_planar_face(&mut k, &mut b, &polygon(&square));
+            add_square_with_sliver(&mut k, &mut b, gap);
+            let mut cb = DefaultStitchCallback::new();
+            let mut s = Stitch::new(&mut cb, 1e-3, true, true);
+            s.squeeze_small_edges = true;
+            s.state_squeezed_gaps = true;
+            s.do_stitching(&mut k, &mut b, None, None, MinGapRequest::default())
+                .unwrap();
+            // (0, 0), (0, 1), (1, 0), (1, 1), (2, 0), (2, 1 + gap), and the far end (1, 1 + gap)
+            // of a sliver that is kept
+            let expected = if squeezed { 6 } else { 7 };
+            assert_eq!(bp1::vertices(&b, None).unwrap().len(), expected, "{case}");
+            assert_ends_stated(&k, &b, &case);
+        }
+    }
+
+    /// (#37170) A box of six loose sheets, the bottom z = 0 and the side x = 20 each with an
+    /// extra edge from (20, 0, 0) to (20, 0.01, 0), both shorter than the stitch tolerance and
+    /// squeezed out. The long edges those two sheets share then run from (20, 0.01, 0) to
+    /// (20, 6, 0), while the front's edges end at (20, 0, 0). The corner is one vertex at one of
+    /// the two points, so an edge ends 0.01 from it, and the check asks for a tolerance of
+    /// twice that: 0.02, plus at most the vertex's own. Any more would narrow how close to the
+    /// corner a cut may come.
+    ///
+    /// With the extra edge in one sheet only, the long edge kept can be the other sheet's,
+    /// which ends at the corner and leaves no gap to state.
+    #[test]
+    fn a_stitched_boxs_sliver_corner_has_two_lengths_of_tolerance() {
+        use crate::math::Point3;
+
+        let p = Point3::new;
+        let gap = 0.01;
+        let mut k = Kernel::default();
+        let mut b = sliver_brep(&mut k);
+        let (x, y, z) = (20.0, 6.0, 100.0);
+        let sheets: [&[Point3]; 6] = [
+            &[
+                p(0.0, 0.0, 0.0),
+                p(x, 0.0, 0.0),
+                p(x, gap, 0.0),
+                p(x, y, 0.0),
+                p(0.0, y, 0.0),
+            ],
+            &[
+                p(x, 0.0, 0.0),
+                p(x, gap, 0.0),
+                p(x, y, 0.0),
+                p(x, y, z),
+                p(x, 0.0, z),
+            ],
+            &[
+                p(0.0, 0.0, 0.0),
+                p(x, 0.0, 0.0),
+                p(x, 0.0, z),
+                p(0.0, 0.0, z),
+            ],
+            &[p(0.0, y, 0.0), p(x, y, 0.0), p(x, y, z), p(0.0, y, z)],
+            &[
+                p(0.0, 0.0, 0.0),
+                p(0.0, y, 0.0),
+                p(0.0, y, z),
+                p(0.0, 0.0, z),
+            ],
+            &[p(0.0, 0.0, z), p(x, 0.0, z), p(x, y, z), p(0.0, y, z)],
+        ];
+        for sheet in sheets {
+            add_planar_face(&mut k, &mut b, &polygon(sheet));
+        }
+        crate::topology::brep::p4::stitch_faces_at_requested_tolerance(&mut k, &mut b, 0.1, false)
+            .unwrap();
+        let corners = bp1::vertices(&b, None).unwrap();
+        assert_eq!(corners.len(), 8);
+        let corner = corners
+            .into_iter()
+            .find(|&v| vertex::point(&b, v).unwrap().distance(p(x, 0.0, 0.0)) < 2.0 * gap)
+            .unwrap();
+        assert_ends_stated(&k, &b, "box");
+        let tol = vertex::tolerance(&b, corner).unwrap();
+        assert!(tol >= 2.0 * gap - 1e-9 && tol < 2.0 * gap + 1e-4, "{tol}");
     }
 
     /// The faces of the cube `[lo, hi]^3` as loose planar faces of `b`, each loop

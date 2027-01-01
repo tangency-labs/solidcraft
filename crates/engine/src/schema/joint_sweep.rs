@@ -259,8 +259,8 @@ pub struct SweepResult {
     /// Where the bodies of each of `touching_at_start` sit, in the same order.
     pub touching_parts: Vec<[PartPlace; 2]>,
     /// Pairs of `touching_at_start` with bodies that only turned about their own axis of
-    /// revolution, such as a shaft in its bearing: those bodies were not measured, as such a turn
-    /// cannot take them further into each other.
+    /// revolution, such as a shaft in its bearing, or a ball about its centre: those bodies were
+    /// not measured, as such a turn cannot take them further into each other.
     pub turning_in_place: Vec<[String; 2]>,
     /// Pairs of bodies declared intended, for the session (`inspect.interference`'s
     /// `exclude_pairs` with a reason) or saved in the design (`assembly.intended_contact.add`):

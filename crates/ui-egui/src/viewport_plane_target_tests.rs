@@ -24,6 +24,55 @@ fn clicking_an_origin_plane_target_sketches_on_that_plane() {
     }
 }
 
+/// In a design that holds nothing yet, a double-click on an origin plane starts the first sketch
+/// on it, and a click selects it as before (#37113).
+#[test]
+fn double_clicking_an_origin_plane_of_an_empty_design_starts_a_sketch_on_it() {
+    use solidcraft_engine::Sel;
+    for plane in ["XY", "XZ", "YZ"] {
+        let mut h = Harness::new();
+        h.step(&json!({"click":{"plane":plane}})).unwrap();
+        h.settle();
+        assert!(h.app.session.active_sketch.is_none(), "{plane}: a click starts no sketch");
+        assert_eq!(h.app.session.selection, [Sel::Plane { name: plane.into(), feature: None }]);
+        // Long enough after the click that the two are no double-click.
+        h.frames(60);
+        h.step(&json!({"click":{"plane":plane},"double":true})).unwrap();
+        h.settle();
+        assert_eq!(sketch_plane(&h), PlaneRef::Origin { name: plane.into() });
+        assert!(h.app.dialog.is_none(), "{plane}: Create Sketch has its plane and closes");
+        assert_eq!(h.app.session.doc.features.len(), 1);
+    }
+}
+
+/// Once the design holds something, a double-click on an origin plane only selects it: with a
+/// finished sketch, and with a component that holds nothing yet (#37113).
+#[test]
+fn double_clicking_an_origin_plane_of_a_design_with_something_in_it_selects_it() {
+    use solidcraft_engine::Sel;
+    for commands in [
+        vec![("sketch.create", json!({"plane":"XY"})), ("sketch.finish", json!({}))],
+        vec![("component.create", json!({"name":"Part"})), ("component.activate", json!({"component":0}))],
+    ] {
+        let mut h = Harness::new();
+        for (command, params) in &commands {
+            h.app.run(command, params.clone()).unwrap();
+        }
+        h.app.set_origin_shown(true);
+        h.call("ui.view", json!({"view":"iso"}));
+        h.settle();
+        h.app.session.selection.clear();
+        let what = commands[0].0;
+        let features = h.app.session.doc.features.len();
+        h.step(&json!({"click":{"plane":"XY"},"double":true})).unwrap();
+        h.settle();
+        assert!(h.app.session.active_sketch.is_none(), "{what}");
+        assert!(h.app.dialog.is_none() && h.app.tool.is_none(), "{what}");
+        assert_eq!(h.app.session.selection, [Sel::Plane { name: "XY".into(), feature: None }], "{what}");
+        assert_eq!(h.app.session.doc.features.len(), features, "{what}");
+    }
+}
+
 /// A box at the origin: the three origin plane squares lie on or behind its faces from every
 /// view (#5431).
 fn box_at_origin() -> Harness {

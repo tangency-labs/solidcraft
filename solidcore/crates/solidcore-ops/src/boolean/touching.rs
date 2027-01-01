@@ -474,3 +474,92 @@ fn united(ours: Vec<Body>, theirs: Vec<Body>, contract: Contract) -> Result<Opti
     let joined = volumes(&done)?.iter().sum::<f64>();
     Ok(same_volume(joined, held).then_some(done))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::boolean::boolean;
+    use crate::{make_box, make_cone, make_cylinder, make_sphere, make_torus};
+
+    /// Round bodies about z that reach past z = 0 and z = -10 or open at z = 0, by name.
+    fn rounds() -> [(&'static str, Body); 4] {
+        [
+            ("cylinder", make_cylinder([0.0, 0.0, -15.0], 8.0, 30.0)),
+            ("cone", make_cone([0.0, 0.0, -15.0], 5.0, 11.0, 30.0)),
+            ("sphere", make_sphere([0.0; 3], 8.0)),
+            ("torus", make_torus([0.0; 3], 9.0, 3.0)),
+        ]
+        .map(|(name, body)| (name, body.unwrap()))
+    }
+
+    fn made(a: Body, b: Body, op: BooleanOp) -> Body {
+        boolean(a, b, op).unwrap().unwrap()
+    }
+
+    /// How many solids `body` has, and whether two of them touch at faces.
+    fn solids_and_touch(body: &Body) -> (usize, bool) {
+        let solids = read_body("touching_solids", body, |k, b| {
+            let faces = faces_of_solids(b)?.unwrap();
+            let (boxes, face_to_face) = group_boxes(k, b, &faces)?;
+            Ok(Some(Solids {
+                faces,
+                boxes,
+                face_to_face,
+            }))
+        });
+        let solids = solids.unwrap().unwrap();
+        (solids.faces.len(), solids.face_to_face)
+    }
+
+    /// solidcraft#44480: a plug in the hole it fills touches the wall of the hole, whichever of the
+    /// two comes first.
+    #[test]
+    fn a_round_plug_and_the_hole_round_it_touch() {
+        let block = || make_box([-20.0, -20.0, -10.0], [40.0, 40.0, 10.0]).unwrap();
+        for (name, round) in rounds() {
+            let hole = made(block(), round.copy().unwrap(), BooleanOp::Subtract);
+            let plug = made(round, block(), BooleanOp::Intersect);
+            for both in [[&hole, &plug], [&plug, &hole]] {
+                let mut k = Kernel::default();
+                let parts = both.map(|b| brep_copy(&mut k, &b.kernel()).unwrap());
+                let body = Body::from_kernel(
+                    sm::combine_disjoint_breps(&mut k, parts.into_iter().collect()).unwrap(),
+                );
+                assert_eq!(solids_and_touch(&body), (2, true), "{name}");
+            }
+        }
+    }
+
+    /// `body` slit in two by a gap of 1 that runs across the x and y axes, so that the boxes of the
+    /// halves overlap.
+    fn slit(body: Body) -> Body {
+        let gap = make_box([-50.0, -0.5, -50.0], [100.0, 1.0, 100.0]).unwrap();
+        gap.transform(&[
+            [0.8, -0.6, 0.0, 0.0],
+            [0.6, 0.8, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+        made(body, gap, BooleanOp::Subtract)
+    }
+
+    /// solidcraft#44480: the two halves of a round body lie on one round surface, but their faces
+    /// there face the same way, so they do not touch.
+    #[test]
+    fn the_halves_of_a_slit_round_body_do_not_touch() {
+        for (name, round) in rounds() {
+            assert_eq!(solids_and_touch(&slit(round)), (2, false), "{name}");
+        }
+    }
+
+    /// The same of a ring whose tube reaches past its axis: which side its faces are on is not
+    /// asked there, and the halves count as touching.
+    #[test]
+    fn the_halves_of_a_ring_with_no_hole_count_as_touching() {
+        let ring = make_torus([0.0; 3], 4.0, 2.0).unwrap();
+        let (_, order) = ring.to_record().unwrap();
+        crate::offset::offset_faces(&ring, &order, &[0], 3.0).unwrap();
+        assert_eq!(solids_and_touch(&slit(ring)), (2, true));
+    }
+}

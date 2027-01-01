@@ -1,7 +1,7 @@
 use serde_json::Value;
 use solidcraft_derive::json;
 
-use super::{ParameterSweep, ParameterSweepParams};
+use super::{ParameterSweep, ParameterSweepParams, ParameterVariantsParams};
 use crate::Session;
 use crate::schema::tests::{assert_keys, conforms};
 use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
@@ -116,4 +116,22 @@ fn a_sweep_replies_with_its_schema() {
     matches(&r, false);
     assert!(r["results"][0]["error"].is_string() && r["results"][0].get("failed").is_none(), "{r}");
     matches(&run(&mut s, "inspect.parameter_sweep", json!({"parameter": "hx", "values": [20], "step": 2})), true);
+}
+
+/// #27925: a variant's schema takes `set`, `suppress` or both, but not neither.
+#[test]
+fn a_variants_schema_takes_parameters_features_or_both() {
+    let schema = input_schema_for::<ParameterVariantsParams>();
+    let schema = schema.as_value();
+    let fits = |variant: Value| conforms(schema, schema, &json!({"variants": [variant]}));
+    for good in [
+        json!({"name": "a", "set": {"w": 5}}),
+        json!({"name": "a", "suppress": {"Fillet3": false}}),
+        json!({"name": "a", "set": {"w": "5 mm"}, "suppress": {"12": true}}),
+    ] {
+        assert!(fits(good.clone()), "{good}");
+    }
+    for bad in [json!({"name": "a"}), json!({"name": "a", "suppress": ["Fillet3"]})] {
+        assert!(!fits(bad.clone()), "{bad}");
+    }
 }

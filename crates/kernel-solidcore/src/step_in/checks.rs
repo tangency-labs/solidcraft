@@ -102,11 +102,21 @@ pub(super) enum Outcome {
     Stopped,
 }
 
+/// What the warning adds for a part refused for its edges' tolerances: no repair here puts faces
+/// that do not meet right.
+const REBUILD_FACES: &str =
+    "; its edges lie too far off their faces: in the program that made the file, rebuild the faces there so that they meet, then export it again";
+
 impl Outcome {
     /// Why the part needs repair, worded for the warning; `None` when it passes or was stopped.
+    /// The advice on edges too far off their faces comes from the check's own verdict, never from
+    /// the gaps the reader notes (#37379).
     fn why(&self) -> Option<String> {
         match self {
-            Outcome::NeedsRepair(failure) => Some(format!("SMLib's check fails it: {failure}")),
+            Outcome::NeedsRepair(failure) => {
+                let advice = if crate::validation::fails_edge_tolerance(failure) { REBUILD_FACES } else { "" };
+                Some(format!("SMLib's check fails it: {failure}{advice}"))
+            }
             Outcome::CouldNotRun(why) => Some(why.clone()),
             Outcome::Passes | Outcome::Stopped => None,
         }

@@ -6,6 +6,9 @@ use std::fmt::Write as _;
 
 use solidcore::geom::assert_array::{obj_type_string, AssertArray, AssertReport, ObjectKey};
 use solidcore::geom::tol::ANG_TOL_DEG;
+use solidcore::query::self_intersection::{
+    find_non_adjacent_crossing, SelfIntersectionProbeOptions,
+};
 use solidcore::topology::brep::validation::{
     check_brep_local, check_brep_scoped, edge_of_report_key, BrepCheck,
     CheckLevel as KernelCheckLevel, FailureClass,
@@ -89,6 +92,15 @@ pub struct Crossing {
     /// The face's index in the body's record.
     pub face: Option<usize>,
     /// A point where the edge passes through the face, in mm.
+    pub at: [f64; 3],
+}
+
+/// Two faces of a body that share no edge and cross ([`Body::first_faces_crossing`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FacesCrossing {
+    /// The faces' indices in the body's record.
+    pub faces: [Option<usize>; 2],
+    /// A point of the curve along which they cross, in mm.
     pub at: [f64; 3],
 }
 
@@ -258,12 +270,78 @@ impl Body {
     /// # Errors
     /// Those of the session's call on the body.
     pub fn first_crossing(&self, order: &Order) -> Result<Option<Crossing>> {
+        self.crossing_by(
+            order,
+            solidcore::topology::brep::validation::crossing::first_crossing,
+        )
+    }
+
+    /// [`Body::first_crossing`] of every face, a sheet's too
+    /// ([`solidcore::topology::brep::validation::crossing::first_crossing_of_any_face`]): of a sheet
+    /// body, whose faces bound no solid, [`Body::first_crossing`] tells nothing.
+    ///
+    /// # Errors
+    /// Those of the session's call on the body.
+    pub fn first_sheet_crossing(&self, order: &Order) -> Result<Option<Crossing>> {
+        self.crossing_by(
+            order,
+            solidcore::topology::brep::validation::crossing::first_crossing_of_any_face,
+        )
+    }
+
+    /// The crossing `find` finds first, in the indices of the record `order` is of.
+    fn crossing_by(
+        &self,
+        order: &Order,
+        find: fn(
+            &solidcore::Kernel,
+            &Brep,
+        ) -> solidcore::Result<
+            Option<solidcore::topology::brep::validation::crossing::Crossing>,
+        >,
+    ) -> Result<Option<Crossing>> {
         read_body("crossing faces", self, |k, b| {
-            let found = solidcore::topology::brep::validation::crossing::first_crossing(k, b)?;
+            let found = find(k, b)?;
             Ok(found.map(|c| Crossing {
                 edge: order.edges.iter().position(|e| *e == c.edge),
                 face: order.faces.iter().position(|f| *f == c.face),
                 at: [c.at.x, c.at.y, c.at.z],
+            }))
+        })
+    }
+
+    /// The first two faces of the body that share no edge and cross inside both of them
+    /// ([`solidcore::query::self_intersection::find_non_adjacent_crossing`]), sheets included, also
+    /// where no edge runs through a face, which [`Body::first_crossing`] needs. Faces that only
+    /// touch do not cross. `marks` holds each face's marks, in the order of the record `order` is
+    /// the [`Order`] of: two faces with a mark in common are not compared. At most `max_pairs` pairs
+    /// of faces whose boxes meet are intersected; a crossing past them is not found, nor one
+    /// between two faces the kernel cannot intersect.
+    ///
+    /// # Errors
+    /// Those of the session's call on the body and of copying it.
+    pub fn first_faces_crossing(
+        &self,
+        order: &Order,
+        marks: &[Vec<u32>],
+        max_pairs: usize,
+    ) -> Result<Option<FacesCrossing>> {
+        let options = SelfIntersectionProbeOptions::default()
+            .with_max_pair_tests(max_pairs)
+            .with_marks(order.faces.iter().copied().zip(marks.iter().cloned()));
+        read_body("crossing face pairs", self, |k, b| {
+            let mut copy = b.clone_for_trial_keeping_definitions()?;
+            let found = k.with_diagnostic_query(|query| {
+                find_non_adjacent_crossing(query, &mut copy, &options)
+            })?;
+            Ok(found.map(|c| {
+                let at = c.point();
+                FacesCrossing {
+                    faces: c
+                        .faces()
+                        .map(|face| order.faces.iter().position(|f| *f == face)),
+                    at: [at.x, at.y, at.z],
+                }
             }))
         })
     }

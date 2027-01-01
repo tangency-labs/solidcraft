@@ -1,0 +1,1 @@
+boolean: where an edge grazes a face and joining the touch to one of its two crossings fails, the boolean is done again with one point for all three; the body could come back uncut (#38419)

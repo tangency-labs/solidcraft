@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/chamfer-past-a-round-face-0.73.0.sc` | SolidCraft contributors | made for the test of #41301, not from anyone's model: a bar with two flats and a chamfer longer than its round face, saved by the SolidCraft 0.73.0 release CLI | MIT OR Apache-2.0 |

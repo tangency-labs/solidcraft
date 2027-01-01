@@ -388,6 +388,42 @@ fn a_line_parallel_or_square_to_a_linked_line_keeps_its_sense_when_the_link_move
     }
 }
 
+/// #39568: the jump that turned the bore's line half round is given up for the walk, and so is what
+/// a driven angle read there. From the line, up the rail (90°), to the wall (0°) it reads 270°,
+/// chosen that way round. On the turned image the line points down: 0° - 270° = 90°. An angle left
+/// at that 90° would have its lines swapped where the walk ends, with the line up again, and read
+/// 90°.
+#[test]
+fn a_driven_angle_above_half_a_turn_stays_when_a_jump_is_given_up_for_the_walk() {
+    let mut bore = bore();
+    let wall = bore.sk.link_curves(&bore.links[1])[0];
+    let k = bore.sk.constraints.len();
+    bore.sk.add_constraint(ConstraintKind::Angle { a: bore.line, b: wall, value: 270f64.to_radians(), flip: false }, None).unwrap();
+    bore.sk.constraints[k].driven = true;
+    assert!(solve(&mut bore.sk).ok());
+    let stays = |sk: &Sketch, at: &str| match sk.constraints[k].kind {
+        ConstraintKind::Angle { a, b, value, .. } => {
+            assert_eq!((a, b), (bore.line, wall), "{at}: its lines keep their order");
+            assert!((value.to_degrees() - 270.0).abs() < 1e-6, "{at}: {}", value.to_degrees());
+        }
+        _ => panic!("{at}: {:?}", sk.constraints[k]),
+    };
+    stays(&bore.sk, "stored");
+    let mut turned = 0;
+    for (x, y) in [(0.0, 1000.0), (30.0, 40.0), (0.0, 15.0), (-108.0, 213.7), (-240.0, 0.0), (0.0, -100.0)] {
+        let mut jump = bore.sk.clone();
+        bore.moved(&mut jump, x, y);
+        let before = jump.positions_in(&bore.sk);
+        if solve_after_edit(&mut jump, &bore.sk.driving_values(), before.as_deref()).ok() && bore.turn(&jump).0 < 0.0 {
+            turned += 1;
+        }
+        let sk = bore.follow(x, y);
+        assert_eq!(bore.turn(&sk), (1.0, -1.0), "({x}, {y})");
+        stays(&sk, &format!("({x}, {y})"));
+    }
+    assert!(turned > 0, "no jump turned the line, so none was given up");
+}
+
 /// A value edit with the links moved too: the walk after the link move starts from the new
 /// values solved where the links were stored, and keeps the senses that solve has. The bore made
 /// smaller keeps its senses, also with its walls far away. A dimension lifting an ellipse's
@@ -866,5 +902,44 @@ fn a_circle_the_links_take_across_a_level_line_is_not_reported() {
         clean(&report);
         placed(&sk, b, round);
         assert_eq!(bore.turn(&sk), (1.0, -1.0), "({x}, {y})");
+    }
+}
+
+/// #42500: the walks spend one allowance, the second what the first left. With just enough solves they
+/// arrive as with all of them; with one less they give up and leave the sketch as given. Work that is
+/// used up stops them too, but not before the solves a walk that arrives takes.
+#[test]
+fn the_walks_after_a_link_move_stop_at_their_allowance() {
+    use crate::solver::{LinkAllowance, walk_links_within};
+    let (line, link, _) = tangent_on_circle(0.0);
+    let mut line_moved = line.clone();
+    line_moved.update_link(&link, &[LinkGeom::Circle(Vec2::new(0.0, 100.0), 3.0)]).unwrap();
+    // The first walk stops at the level line the circle crosses; the second one arrives.
+    let bore = bore();
+    let mut both = bore.sk.clone();
+    let (end, ..) = circle_on_a_level_line(&mut both);
+    let mut both_moved = both.clone();
+    bore.moved(&mut both_moved, 0.0, 1000.0);
+    both_moved.update_link(&end, &[LinkGeom::Point(Vec2::new(170.0, -20.0))]).unwrap();
+    let full = LinkAllowance::FULL;
+    for (stored, given) in [(line, line_moved), (both, both_moved)] {
+        let walk = |mut left: LinkAllowance| {
+            let mut sk = given.clone();
+            let arrived = walk_links_within(&mut sk, &stored, &stored.driving_values(), Analysis::StatusOnly, &mut left).is_some();
+            (sk, arrived, left)
+        };
+        let (free, arrived, left) = walk(full);
+        let used = full.solves - left.solves;
+        assert!(arrived && used > 5 && left.work > 0 && left.work < full.work, "{used} {left:?}");
+        let (enough, arrived, left) = walk(LinkAllowance { solves: used, ..full });
+        assert_eq!((enough, arrived, left.solves), (free.clone(), true, 0));
+        let (short, arrived, _) = walk(LinkAllowance { solves: used - 1, ..full });
+        assert_eq!((short, arrived), (given.clone(), false));
+        // No work left from the start: 60 solves are still there.
+        assert!(used < 60);
+        let (large, arrived, _) = walk(LinkAllowance { work: 0, ..full });
+        assert_eq!((large, arrived), (free, true));
+        let (spent, arrived, _) = walk(LinkAllowance { work: 0, solves: full.solves - 60 + used - 1 });
+        assert_eq!((spent, arrived), (given.clone(), false));
     }
 }

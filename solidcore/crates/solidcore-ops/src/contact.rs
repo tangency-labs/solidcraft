@@ -155,6 +155,21 @@ impl Body {
         decided(&contact, 0)
     }
 
+    /// [`Body::meets`] with little work: at most `splits` pairs of pieces are split past the
+    /// first ones.
+    ///
+    /// # Errors
+    /// [`Error::ContactUndecided`] where that does not decide it; those of [`Body::meets`].
+    pub fn meets_within(&self, other: &Body, tol: f64, splits: usize) -> Result<bool> {
+        poisoned(&[self, other])?;
+        let contact = run_on("contact::meets", &[("a", self), ("b", other)], |k| {
+            let mut a = copy_of(k, self)?;
+            let mut b = copy_of(k, other)?;
+            c::meets_within(k, &mut a, &mut b, tol, splits)
+        })?;
+        decided(&contact, 0)
+    }
+
     /// [`Body::meets`] against each of `others`, each with its own tolerance, this body
     /// prepared once (its faces' pieces about the centre of its box,
     /// [`Prepared::about`]).
@@ -262,6 +277,22 @@ impl Body {
             Verdict::Yes => Some(true),
             Verdict::No => Some(false),
             Verdict::Undecided => None,
+        })
+    }
+
+    /// [`Self::interiors_disjoint`] with `remaining` kernel polls to spend: what it spent is
+    /// taken off them.
+    ///
+    /// # Errors
+    /// Those of [`Self::interiors_disjoint`], and [`Error::OutOfFuel`] where the polls ran out
+    /// before the answer.
+    pub fn interiors_disjoint_within(
+        &self,
+        other: &Body,
+        remaining: &mut usize,
+    ) -> Result<Option<bool>> {
+        with_contact_fuel("contact::interiors_disjoint", remaining, || {
+            self.interiors_disjoint(other)
         })
     }
 }
@@ -403,6 +434,18 @@ mod tests {
         let overlap = make_box([9.9, 0.0, 0.0], [10.0, 10.0, 10.0]).unwrap();
         assert_eq!(a.interiors_disjoint(&flush).unwrap(), Some(true));
         assert_eq!(a.interiors_disjoint(&overlap).unwrap(), Some(false));
+
+        // With enough polls the answer is the same, and they are charged; without, it is none.
+        let mut remaining = 100_000;
+        assert_eq!(
+            a.interiors_disjoint_within(&flush, &mut remaining).unwrap(),
+            Some(true)
+        );
+        assert!(remaining < 100_000);
+        assert!(matches!(
+            a.interiors_disjoint_within(&flush, &mut 1),
+            Err(Error::OutOfFuel { limit: 1, .. })
+        ));
     }
 
     /// solidcraft#33609: `flush_contact_points` must require positive-area in-plane overlap
