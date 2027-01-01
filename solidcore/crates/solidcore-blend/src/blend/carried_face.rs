@@ -2015,6 +2015,14 @@ fn leaning_mouth(
     let Some(mut sides) = rim_sides(k, b, &mouth.piece, &mouth.rim, tol)? else {
         return Ok(None);
     };
+    // turning to the left first: the way an arc turns tells whether the opening lies inside it
+    let outline = Loop2 {
+        segs: sides.clone(),
+    };
+    if outline.signed_area()?.sign() == Some(false) {
+        sides = outline.reversed().segs;
+        walls.reverse();
+    }
     let mut leans = Vec::new();
     for (&(_, flat, lean), side) in walls.iter().zip(&sides) {
         leans.push(match (flat, side) {
@@ -2022,13 +2030,6 @@ fn leaning_mouth(
             (false, Seg2::Arc { sweep, .. }) => lean * sweep.signum(),
             _ => return Ok(None),
         });
-    }
-    let outline = Loop2 {
-        segs: sides.clone(),
-    };
-    if outline.signed_area()?.sign() == Some(false) {
-        sides = outline.reversed().segs;
-        leans.reverse();
     }
     Ok(Some(LeaningMouth { sides, leans }))
 }
