@@ -75,13 +75,23 @@ Dragging the divider cannot navigate either camera. Copy, export and regrade use
 the compared result on the right (or the left when the right is Live). That selection
 remains stable while new results arrive; evicting a source ends its comparison.
 
-The Output footer's **All shots (n)** runs `render.batch`. The command snapshots up
-to 32 saved shot cameras and names and uses one common image setup. The UI supplies
-the current draft as `request` (the existing `render.start` parameters); a headless
-`render.batch {}` uses the first saved setup in name order. Each queued shot keeps its
-own captured camera while all other options remain the same. Each admission runs
-through `render.start`, one job at a time. No shots, an active render/queue or stale
-geometry refuses without editing the design or history.
+The `render.batch` command snapshots one row per saved shot in name order
+(up to 32). It returns `{"queued":n}` and submits one job at a time through
+`render.start`. It refuses an empty shot list, an active render or queue, or stale
+geometry. It does not edit the design or history.
+
+- `render.batch {}` or `render.batch {"saved_settings":false}` shares the first
+  saved setup across all shots. To supply a different common setup, pass
+  `request` with the parameters of `render.start`. Each row keeps its own camera.
+- `render.batch {"saved_settings":true}` uses each shot's saved camera and image
+  settings, including dimensions and background. This mode requires Penumbra.
+  It cannot take a shared `request`. Every shot needs a saved GPU path
+  job. A missing job, a different method, enabled `denoise` or a supplied
+  `clamp_indirect` stops the batch before enqueue and identifies the shot.
+
+Admission and resource checks still run per job. A later failure stops the queue
+without removing prior completed results. Neither mode repeats a saved shot
+with different overrides in the same queue.
 
 `render.status {}` advances an explicitly started queue and returns
 `{queue:{running,waiting,job,shot,error}}`; a status call with a job also includes
@@ -358,7 +368,7 @@ existing mesh-to-B-rep mapping, resolved through document appearance references;
 they are not new persistent names or triangle-derived face identities.
 
 There are no grid/axis/edge lines, sketches, construction objects, section cuts,
-analysis shading, active-component fading, canvases or decals in the product scene. Browser visibility still controls which bodies appear.
+analysis shading, active-component fading, or reference canvases in the product scene. Face-attached decals show in the Render preview and ray-traced Render Image (following body and Canvases-folder visibility). Browser visibility still controls which bodies appear.
 The existing Design viewport and CPU snapshot routes keep their current policies.
 
 Extraction refuses a stale live-drag model. The explicit model-reading `render.scene {}`

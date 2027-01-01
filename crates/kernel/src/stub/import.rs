@@ -408,6 +408,14 @@ pub fn step_check_memory(len: usize) -> std::result::Result<(), solidcraft_kerne
     Ok(())
 }
 
+/// Check an emitted AP242 exchange for duplicate uncertainty names.
+///
+/// # Errors
+/// The stub has no STEP reader.
+pub fn step_check_uncertainty(text: &str, expected: crate::Ap242Edition) -> Result<()> {
+    unread("STEP uncertainty check")
+}
+
 /// Keep this process's converted imports in `store`: the stub converts none, so none are kept or
 /// found.
 pub fn set_import_store(store: Option<Arc<dyn solidcraft_kernel_api::import::ImportStore>>) {}

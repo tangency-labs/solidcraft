@@ -43,6 +43,9 @@ macro_rules! mouse3d_preferences {
             /// not kept per device key. Like the settings beside it, the dialog's Restore Defaults puts it back
             /// (the 3D mouse section's own restore leaves it).
             space_mouse_offer_never: bool = false, PAGE_MOUSE3D;
+            /// How the 3D mouse and device apps orbit: as the mouse does (`free_orbit`, the default, as
+            /// before), or always free or always turntable whatever the mouse does.
+            space_mouse_orbit_style: SpaceMouseOrbit = SpaceMouseOrbit::default(), PAGE_MOUSE3D;
             /// Per physical axis of the cap (push X, Y, Z, then tilt X, Y, Z), whether it moves the view
             /// the other way.
             space_mouse_reverse: [bool; 6] = [false; 6], PAGE_MOUSE3D;

@@ -7,8 +7,20 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
 #[test]
 fn schemas_and_the_key_check_agree() {
-    let settings =
-        ["documents", "dpi", "excluded", "line_group", "name", "orientation", "scale", "size", "terminator", "title_block", "title_block_overrides"];
+    let settings = [
+        "documents",
+        "dpi",
+        "excluded",
+        "line_group",
+        "line_weights",
+        "name",
+        "orientation",
+        "scale",
+        "size",
+        "terminator",
+        "title_block",
+        "title_block_overrides",
+    ];
     let with = |extra: &[&'static str]| -> Vec<&'static str> {
         let mut keys = settings.to_vec();
         keys.extend_from_slice(extra);

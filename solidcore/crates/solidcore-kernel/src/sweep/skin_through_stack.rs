@@ -28,6 +28,7 @@ use crate::nurbs::math::{CPoint, NOW};
 use crate::nurbs::nurbs_crv::{basis_eval, to_euclid};
 use crate::nurbs::srf_basic::Surface;
 use crate::sweep::skin_ends::prepared;
+use std::ops::Range;
 
 const OP: &str = "sweep::skin_through_stack";
 
@@ -103,6 +104,54 @@ pub(crate) struct Stack<'a> {
 type Flat = (f64, f64);
 /// Samples of the wall across its sections: each point and its height.
 type Column = Vec<(Flat, f64)>;
+
+/// A sampled wall, with how high and how low its rows reach: its contours at a height are looked
+/// for between the rows that can pass it, not through the whole wall for every height.
+struct Samples {
+    columns: Vec<Column>,
+    /// The greatest height in each row and those before it.
+    highest: Vec<f64>,
+    /// The least height in each row and those after it.
+    lowest: Vec<f64>,
+}
+
+impl Samples {
+    fn new(columns: Vec<Column>) -> Self {
+        let rows = columns.first().map_or(0, Vec::len);
+        let mut highest = vec![f64::NEG_INFINITY; rows];
+        let mut lowest = vec![f64::INFINITY; rows];
+        for column in &columns {
+            for ((_, height), (up, down)) in column.iter().zip(highest.iter_mut().zip(&mut lowest))
+            {
+                *up = up.max(*height);
+                *down = down.min(*height);
+            }
+        }
+        let mut most = f64::NEG_INFINITY;
+        for up in &mut highest {
+            most = most.max(*up);
+            *up = most;
+        }
+        let mut least = f64::INFINITY;
+        for down in lowest.iter_mut().rev() {
+            least = least.min(*down);
+            *down = least;
+        }
+        Self {
+            columns,
+            highest,
+            lowest,
+        }
+    }
+
+    /// The rows between which the wall can pass a height from `low` to `high`: all before them
+    /// lie at `low` or below, all after them above `high`.
+    fn rows_about(&self, low: f64, high: f64) -> Range<usize> {
+        let first = self.highest.partition_point(|h| *h <= low);
+        let after = self.lowest.partition_point(|h| *h <= high);
+        first.saturating_sub(1)..after.saturating_add(1).min(self.lowest.len())
+    }
+}
 
 /// Twice the signed area of the triangle `a`, `b`, `c`.
 fn turn(a: Flat, b: Flat, c: Flat) -> f64 {
@@ -343,7 +392,7 @@ fn columns_of(
     surface: &BSplineSurface,
     stack: &Stack<'_>,
     grid: Grid,
-) -> Result<Option<Vec<Column>>> {
+) -> Result<Option<Samples>> {
     let (_, _, points) = surface.control_points()?;
     let Some(net) = surface.gw_nurb() else {
         return Err(SolidError::invalid_input(OP, "a skin without its net"));
@@ -408,7 +457,7 @@ fn columns_of(
             column.push(((x.dot(d), y.dot(d)), stack.unit.dot(d) / stack.last));
         }
     }
-    Ok(Some(columns))
+    Ok(Some(Samples::new(columns)))
 }
 
 /// Whether the wall shrinks to a point and opens again on the far side of it between two
@@ -446,12 +495,17 @@ fn pinches(columns: &[Column]) -> bool {
 type Contours = Option<Vec<(Vec<Flat>, bool)>>;
 
 /// The wall's contours at each of `heights`.
-fn contours_at_each(columns: &[Column], heights: &[f64]) -> Vec<Contours> {
+fn contours_at_each(wall: &Samples, heights: &[f64]) -> Vec<Contours> {
     let mut found: Vec<Contours> = vec![Some(Vec::new()); heights.len()];
     // The heights in order, each with its place in `heights`.
     let mut order: Vec<(f64, usize)> = heights.iter().copied().zip(0..).collect();
     order.sort_by(|a, b| a.0.total_cmp(&b.0));
-    for (i, column) in columns.iter().enumerate() {
+    let (Some((low, _)), Some((high, _))) = (order.first(), order.last()) else {
+        return found;
+    };
+    let rows = wall.rows_about(*low, *high);
+    for (i, column) in wall.columns.iter().enumerate() {
+        let column = column.get(rows.clone()).unwrap_or(&[]);
         let mut counts = vec![0_usize; heights.len()];
         for (&(p, a), &(q, b)) in column.iter().zip(column.iter().skip(1)) {
             // (from the lower end, not itself crossed, to the upper, crossed)
@@ -509,14 +563,15 @@ fn is_wrong_on(
     stack: &Stack<'_>,
     grid: Grid,
 ) -> Result<bool> {
-    let Some(columns) = columns_of(k, surface, stack, grid)? else {
+    let Some(wall) = columns_of(k, surface, stack, grid)? else {
         return Ok(false);
     };
+    let columns = &wall.columns;
     let heights = || columns.iter().flatten().map(|(_, h)| *h);
     if columns.len() < 3 || !heights().all(f64::is_finite) {
         return Ok(false);
     }
-    if pinches(&columns) {
+    if pinches(columns) {
         return Ok(true);
     }
     let gaps: Vec<f64> = stack
@@ -539,7 +594,7 @@ fn is_wrong_on(
         k.check_cancelled(OP)?;
         let margin = FOLD * below.min(*above);
         let folds = |h: f64| {
-            contours_at_each(&columns, &[h])
+            contours_at_each(&wall, &[h])
                 .into_iter()
                 .flatten()
                 .any(|c| c.len() > 1)
@@ -573,7 +628,7 @@ fn is_wrong_on(
         .collect();
     for some in at_once(&middles) {
         k.check_cancelled(OP)?;
-        for contours in contours_at_each(&columns, some).into_iter().flatten() {
+        for contours in contours_at_each(&wall, some).into_iter().flatten() {
             if contours_are_wrong(&contours, outward) {
                 return Ok(true);
             }
@@ -652,17 +707,17 @@ fn cross_on(
     stack: &Stack<'_>,
     grid: Grid,
 ) -> Result<bool> {
-    let mut walls: Vec<Vec<Column>> = Vec::new();
+    let mut walls: Vec<Samples> = Vec::new();
     for surface in surfaces {
-        let Some(columns) = columns_of(k, surface, stack, grid)? else {
+        let Some(wall) = columns_of(k, surface, stack, grid)? else {
             return Ok(false);
         };
-        if !columns.iter().flatten().all(|(_, h)| h.is_finite()) {
+        if !wall.columns.iter().flatten().all(|(_, h)| h.is_finite()) {
             return Ok(false);
         }
-        walls.push(columns);
+        walls.push(wall);
     }
-    let Some(line) = walls.first().and_then(|w| w.first()) else {
+    let Some(line) = walls.first().and_then(|w| w.columns.first()) else {
         return Ok(false);
     };
     let middles: Vec<f64> = line
@@ -1051,6 +1106,36 @@ mod tests {
             stack_skin_is_wrong(&k, b, &stack).unwrap(),
             stack_skins_cross(&k, &walls, &stack).unwrap(),
         ]
+    }
+
+    /// The contours at one height, looked for between the rows that can pass it, are those found
+    /// with all heights looked for at once, which takes every row: on a wall of sixty rows that
+    /// rises evenly, and on one that falls after most rows and passes a height three times.
+    #[test]
+    fn contours_at_one_height_are_those_of_the_whole_wall_from_few_rows() {
+        let wall = |shuffle: usize| {
+            let sample = |i: usize, j: usize| {
+                let height = i as f64 + 2.5 * ((i * 7 + j * 5) % shuffle) as f64;
+                ((i as f64 * 0.3, j as f64), height)
+            };
+            Samples::new(
+                (0..5)
+                    .map(|j| (0..60).map(|i| sample(i, j)).collect())
+                    .collect(),
+            )
+        };
+        let heights: Vec<f64> = (0..250).map(|i| f64::from(i) * 0.25).collect();
+        for (shuffle, most, passes) in [(1, 2, 1), (4, 10, 3)] {
+            let wall = wall(shuffle);
+            let together = contours_at_each(&wall, &heights);
+            assert!(together.iter().flatten().any(|c| c.len() == passes));
+            for (height, at_once) in heights.iter().zip(&together) {
+                let alone = contours_at_each(&wall, &[*height]);
+                assert_eq!(alone.first(), Some(at_once), "{height}");
+                let rows = wall.rows_about(*height, *height);
+                assert!(rows.len() <= most, "{height}: {rows:?}");
+            }
+        }
     }
 
     #[test]

@@ -1039,9 +1039,12 @@ fn a_joint_tried_alone_places_the_design_as_a_copy_of_the_session_does() {
     };
     let id = |s: &Session, name: &str| s.doc.assembly.joints.iter().find(|j| j.name == name).map(|j| j.id).unwrap_or_default();
     let check = |s: &Session, tries: &[&[(&str, Vec<f64>)]]| {
+        // One layout for all the tries, as a step past a contact shares one.
+        let st = s.model.state();
+        let mut layout = solidcraft_doc::joints::SharedLayout::new(&st);
         for values in tries {
             let values: BTreeMap<u64, Vec<f64>> = values.iter().map(|(name, q)| (id(s, name), q.clone())).collect();
-            let (mine, theirs) = (super::placed_with_values(s, &values), on_a_copy_of_the_session(s, &values));
+            let (mine, theirs) = (super::placed_with_values(s, &values, &mut layout), on_a_copy_of_the_session(s, &values));
             assert_eq!(bits(&mine), bits(&theirs), "{values:?}");
         }
     };

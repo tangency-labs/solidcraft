@@ -41,7 +41,7 @@ fn definition(object: &Object, file: &str) -> Definition {
     }
     let size = max - min;
     Definition {
-        imported: Some(Box::new(crate::doc::forms::Imported { file: file.into(), object: object.name.clone() })),
+        imported: Some(Box::new(crate::doc::forms::Imported::new(file, &object.name))),
         cage,
         placement: Placement { origin: center, ..Default::default() },
         parameters: Parameters {

@@ -725,6 +725,48 @@ pub fn distance_to_meeting_line(p: Vec3, one: (Vec3, Vec3), two: (Vec3, Vec3)) -
     (sine > 1e-6).then(|| (a * a + b * b - 2.0 * a * b * c).max(0.0).sqrt() / sine)
 }
 
+/// The flat end of a round bar, square to its axis: its centre, the unit axis out of the bar and the
+/// bar's radius.
+pub type BarEnd = (Vec3, Vec3, f64);
+
+/// How far two round bars have to be lengthened, both by as much, for their ends to stand a wall
+/// apart (solidcraft#41434): where the ends' planes meet in a line that is an edge of the joined
+/// bars but lies in the wall alone once they are hollowed by `wall`. `None` for any other two ends.
+///
+/// The line lies `D = (c2 - c1) . n2 / s` before the first end's centre `c1`, in that end's plane,
+/// with `n1` and `n2` the axes and `s` the sine between them: before it the first end is under the
+/// second one's plane. It crosses both ends where `D` is less than the radius `r` of each bar, and lies
+/// in the wall alone where `D` is more than each `r - wall`, here by a thousandth of the wall at least.
+/// Lengthened by `e`, `D` grows by `e (1 - n1 . n2) / s`; the ends are apart where it is `r + wall`.
+///
+/// `None` too where the bars open by a right angle or more. Below that, the hollow of each bar behind
+/// its own end stays behind the other bar's end too, all along it, so what the longer hollow has past
+/// one end is none of the other bar's. Past a right angle a bar's far part comes round before the
+/// other's end.
+#[must_use]
+pub fn bar_ends_part_after([one, two]: [BarEnd; 2], wall: f64) -> Option<f64> {
+    let (cosine, sine) = (one.1.dot(two.1), one.1.cross(two.1).length());
+    let radii = one.2.min(two.2);
+    let fits = wall > 0.0 && wall < radii && sine > 1e-3 && cosine > 0.0;
+    if !fits {
+        return None;
+    }
+    let before = |a: BarEnd, b: BarEnd| (b.0 - a.0).dot(b.1) / sine;
+    let ends = [(before(one, two), one.2), (before(two, one), two.2)];
+    let in_the_wall = ends
+        .iter()
+        .all(|&(line, radius)| line > radius - 0.999 * wall);
+    let an_edge = ends.iter().all(|&(line, radius)| line < radius);
+    if !(in_the_wall && an_edge) {
+        return None;
+    }
+    let after = ends
+        .iter()
+        .map(|&(line, radius)| (radius + wall - line) * sine / (1.0 - cosine))
+        .fold(0.0, f64::max);
+    after.is_finite().then_some(after)
+}
+
 /// How far point `p` lies from the line through `origin` along `dir`.
 #[must_use]
 pub fn distance_to_line(origin: Vec3, dir: Vec3, p: Vec3) -> f64 {
@@ -880,5 +922,44 @@ mod hole_measure_tests {
         );
         assert!((d - 5.0).abs() < 1e-12);
         assert!((cone_radius(5.0, PI / 4.0) - 5.0).abs() < 1e-12);
+    }
+
+    /// Two bars of radius 13 and length 80 from one point (solidcraft#41434): their ends' planes meet
+    /// 80 tan(a / 2) from either axis. In a wall of 2 that lies between 2 atan(11 / 80) = 15.66 and
+    /// 2 atan(13 / 80) = 18.46 degrees, and lengthened until they stand 2 apart the bars are
+    /// 15 / tan(a / 2) long.
+    #[test]
+    fn two_bars_whose_ends_share_an_edge_in_the_wall_part_when_longer() {
+        let ends = |degrees: f64, radius: f64| {
+            let (sin, cos) = det::sin_cos(degrees * PI / 180.0);
+            let tilted = Vec3::new(sin, 0.0, cos);
+            let upright = Vec3::new(0.0, 0.0, 1.0);
+            [
+                (upright * 80.0, upright, 13.0),
+                (tilted * 80.0, tilted, radius),
+            ]
+        };
+        for degrees in [15.0, 15.6, 18.5, 40.0, 90.0] {
+            assert_eq!(
+                bar_ends_part_after(ends(degrees, 13.0), 2.0),
+                None,
+                "{degrees}"
+            );
+        }
+        for degrees in [15.7, 16.0, 17.0, 18.4] {
+            let (sin, cos) = det::sin_cos(0.5 * degrees * PI / 180.0);
+            let want = 15.0 * cos / sin - 80.0;
+            let got = bar_ends_part_after(ends(degrees, 13.0), 2.0).unwrap();
+            assert!((got - want).abs() < 1e-9, "{degrees}: {got} against {want}");
+        }
+        // The edge is in the wall of one bar only, a wall as thick as a bar, and bars side by side.
+        assert_eq!(bar_ends_part_after(ends(17.0, 14.5), 2.0), None);
+        assert_eq!(bar_ends_part_after(ends(17.0, 13.0), 13.0), None);
+        assert_eq!(bar_ends_part_after(ends(0.0, 13.0), 2.0), None);
+        // Two stubs 7 long that open by 120 degrees: the line lies 12.12 before both ends, in the wall.
+        let (sin, cos) = det::sin_cos(2.0 * PI / 3.0);
+        let axes = [Vec3::new(0.0, 0.0, 1.0), Vec3::new(sin, 0.0, cos)];
+        let stubs = axes.map(|axis| (axis * 7.0, axis, 13.0));
+        assert_eq!(bar_ends_part_after(stubs, 2.0), None);
     }
 }

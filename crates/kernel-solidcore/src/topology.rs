@@ -508,6 +508,14 @@ mod tests {
             }
             let near = |b: &crate::Body| crate::curvature_comb::comb_edge_near(b, probe).unwrap();
             assert_eq!(near(&held), near(&body), "{what}");
+            // Its edges within reach of a point on one of them: that edge, measured on the curves
+            // its kernel gives. A seam is an edge only solidcore's own search measures.
+            for e in (0..body.edge_count()).filter(|&e| crate::curvature_comb::edge_distance(&body, e, probe).unwrap().is_some()) {
+                let Some(on) = crate::curvature_comb::edge_middle(&body, e).unwrap() else { continue };
+                let found = held.edges_within(on, 1e-6).unwrap();
+                assert!(found.iter().any(|&(f, off)| f == e && off <= 1e-6), "{what}: edge {e}: {found:?}");
+                assert!(found.iter().all(|&(f, _)| body.edges_within(on, 1e-6).unwrap().iter().any(|&(g, _)| g == f)), "{what}: edge {e}: {found:?}");
+            }
             assert_eq!(held.tolerance().to_bits(), body.tolerance().to_bits(), "{what}");
             assert_eq!(held.material_region_count(), body.material_region_count(), "{what}");
             assert_eq!(held.material_region_count(), body.record().material_regions().len(), "{what}");

@@ -224,6 +224,29 @@ fn a_plate_lapped_on_a_plate_gets_its_bead_in_the_corner() {
     assert!((v - 1800.0).abs() <= ACCURACY * 1800.0, "{v}");
 }
 
+/// A wide ring's feet are proved over pieces as long as its curve allows, not a quarter of the leg: a
+/// rod of radius 100 on a plate, legs 4, a quarter of the turn. A piece may be
+/// sqrt(0.75 x 4 x 100) / 8 = 2.165 long: 157.1 / 2.165 = 72.6, so at most 2 (72.6 + 4) = 153 pieces
+/// on the two sides, one more for each stretch between stations, where a quarter of the leg, 1, takes
+/// 300 and more. Each has its chain, and none is halved.
+#[test]
+fn a_wide_ring_s_feet_are_proved_over_longer_pieces() {
+    let mut k = kernel();
+    let plate = block(&mut k, [0.0; 3], [300.0, 300.0, 10.0]);
+    let centre = Point3::new(150.0, 150.0, 10.0);
+    let rod = create_cylinder(&mut k, centre, 100.0, 50.0).unwrap();
+    let side = face_at(&k, &rod, [250.0, 150.0, 10.0], [250.0, 150.0, 60.0]);
+    let top = face_at(&k, &plate, [150.0, 0.0, 10.0], [0.0, 150.0, 10.0]);
+    let joint = Curve::from(create_circle(centre, 100.0).unwrap());
+    let blend = FootBlend::of_faces(&k, &rod, side, &plate, top, &joint).unwrap();
+    let turn = blend.interval();
+    let quarter = [turn.min(), turn.evaluate(0.25)];
+    let proof = blend.prove_feet(&k, [4.0; 2], quarter).unwrap();
+    assert!((100..=153).contains(&proof.pieces), "{proof:?}");
+    assert_eq!(proof.chains, proof.pieces, "{proof:?}");
+    assert_eq!(proof.halvings, 0, "{proof:?}");
+}
+
 /// The rod's foot is a closed joint: the bead runs round it in one piece of the foot blend
 /// (built in four segments), its volume the triangle's 18 mm² swept round radius 17 (Pappus).
 #[test]
@@ -267,27 +290,132 @@ fn a_rod_standing_on_a_plate_gets_its_bead_round_its_foot() {
     );
 }
 
-/// A notch cut into the base from its edge to behind the web (x from -1 to 30, y from 40 to 60):
-/// a leg of 20 along the base puts the toes in it, off the base's top but on its plane. The notch
-/// is part of the top's outer boundary, not a hole the bead could be built over (#24180 W19 item
-/// 2). Refused, naming no face (two bodies), with the largest leg whose toes stay on it, 15 (to
-/// the notch's side at x = 30), which passes; both bodies unchanged.
+/// A web 3 thick and 30 high on a plate, both moved by `(ox, oy)`: its sides are one cubic each,
+/// an S from (-30, 0) to (30, 0) with the control points (-10, 12) and (10, -12). The web, its
+/// face at the S through the origin, the plate, its top, and the web's foot on that face.
+fn s_web(k: &mut Kernel, [ox, oy]: [f64; 2]) -> (Brep, FaceId, Brep, FaceId, Curve) {
+    use solidcore::math::Vec3;
+    use solidcore::primitive::api_curves::create_curve;
+    use solidcore::sweep::api_brep::create_linear_sweep;
+    let s = |dy: f64, back: bool| {
+        let mut points = [(-30.0, 0.0), (-10.0, 12.0), (10.0, -12.0), (30.0, 0.0)]
+            .map(|(x, y): (f64, f64)| Point3::new(ox + x, oy + y + dy, 0.0));
+        if back {
+            points.reverse();
+        }
+        Curve::from(create_curve(&points).unwrap())
+    };
+    let sides = [
+        s(0.0, false),
+        line([ox + 30.0, oy, 0.0], [ox + 30.0, oy + 3.0, 0.0]),
+        s(3.0, true),
+        line([ox - 30.0, oy + 3.0, 0.0], [ox - 30.0, oy, 0.0]),
+    ];
+    let refs: Vec<Option<&Curve>> = sides.iter().map(Some).collect();
+    let web = create_linear_sweep(k, &refs, Vec3::new(0.0, 0.0, 1.0), 30.0, true).unwrap();
+    let plate = block(k, [ox - 50.0, oy - 30.0, -8.0], [100.0, 60.0, 8.0]);
+    let side = face_at(k, &web, [ox, oy, 0.0], [ox - 30.0, oy, 15.0]);
+    let top = face_at(k, &plate, [ox, oy - 30.0, 0.0], [ox - 50.0, oy, 0.0]);
+    let foot = edge_at(k, &web, [ox, oy, 0.0]);
+    let joint = edge::curve(&web, foot).unwrap().unwrap().clone();
+    (web, side, plate, top, joint)
+}
+
+/// The feet of a bead along an S-shaped web (throat 3: legs 3 sqrt 2) are proved, at the origin
+/// and away from it, one chain a piece. The web's foot stands straight above the root, so its
+/// place along the curve is known at once and only its height is not: widening both alike never
+/// closed the proof's box, and the bead was refused as not certified.
 #[test]
-fn a_toe_in_a_notch_of_the_other_body_s_face_is_refused_with_the_leg_that_fits() {
+fn the_feet_along_an_s_shaped_web_are_proved() {
+    let legs = [3.0 * 2.0_f64.sqrt(); 2];
+    for at in [[0.0, 0.0], [650.0, -550.0]] {
+        let mut k = kernel();
+        let (web, side, plate, top, joint) = s_web(&mut k, at);
+        let blend = FootBlend::of_faces(&k, &web, side, &plate, top, &joint).unwrap();
+        let over = blend.interval();
+        let proof = blend
+            .prove_feet(&k, legs, [over.min(), over.max()])
+            .unwrap_or_else(|e| panic!("at {at:?}: {e}"));
+        assert!(
+            proof.pieces > 0 && proof.chains == proof.pieces,
+            "at {at:?}: {proof:?}"
+        );
+    }
+}
+
+/// The bead along the S-shaped web, legs 3 sqrt 2. By hand: the section is a triangle of 9 mm2
+/// in the plane square to the S. Swept along a plane curve it fills `9 L` less its first moment
+/// times the curve's whole turning, which is 0 here: the S leaves and arrives along (20, 12).
+/// With `x' = 60` and `y' = 216 s^2 - 18` for `s` from -1/2 to 1/2, `L` is the integral of
+/// `sqrt(60^2 + y'^2)`, 62.08467, so the volume is 558.762. The section face, 6 wide, has the
+/// area `6 L` in the same way, and is fitted within the fit tolerance.
+#[test]
+fn a_bead_along_an_s_shaped_web_has_the_swept_triangle_s_volume() {
+    let length = 62.084_665;
+    let legs = [3.0 * 2.0_f64.sqrt(); 2];
+    let want = 9.0 * length;
+    let slack = WELD_FIT_TOLERANCE * 6.0 * length + 1e-6 * want;
+    for at in [[0.0, 0.0], [650.0, -550.0]] {
+        let mut k = kernel();
+        let (web, side, plate, top, joint) = s_web(&mut k, at);
+        let blend = FootBlend::of_faces(&k, &web, side, &plate, top, &joint).unwrap();
+        blend
+            .toes_on_bodies(&k, [&web, &plate], legs, &[])
+            .unwrap_or_else(|e| panic!("the toes at {at:?}: {e}"));
+        let mut body = blend
+            .body(&mut k, legs, 0.0, WELD_FIT_TOLERANCE)
+            .unwrap_or_else(|e| panic!("the bead at {at:?}: {e}"));
+        let v = volume(&k, &mut body, 1e-6);
+        assert!((v - want).abs() <= slack, "at {at:?}: {v} not {want}");
+    }
+}
+
+/// A notch cut into the base from its edge to behind the web (x from -1 to 30, y from 40 to 60):
+/// a leg of 20 along the base puts the toes in it, off the base's top but on its plane. The legs
+/// stay as asked, as over every opening under a toe (#24180, 24 Dec 2026): 1 wide between two
+/// stations and with one in it, 60 long, and out at the joint's end too. The bead is the same, 6 x
+/// 20 / 2 along the 100 = 6000 mm3, told once with a point of the notch's rim. The notch is part of
+/// the top's outer boundary, not a hole (#24180 W19 item 2). Cut so all along: refused with the leg
+/// that fits, 15 (to the cut's side at x = 30), which builds and tells of nothing. Both bodies
+/// unchanged.
+#[test]
+fn an_opening_of_the_other_body_under_a_toe_keeps_the_legs_asked() {
     use solidcore::boolean::api_brep::boolean_difference;
     let mut k = kernel();
-    let (web, side, base, _) = tee(&mut k);
-    let notch = block(&mut k, [-1.0, 40.0, -1.0], [31.0, 20.0, 12.0]);
-    let base = boolean_difference(&mut k, base, notch).unwrap();
-    let top = face_at(&k, &base, [50.0, 0.0, 10.0], [0.0, 50.0, 10.0]);
     let joint = line([45.0, 0.0, 10.0], [45.0, 100.0, 10.0]);
+    for (from, to) in [
+        (40.0, 60.0),
+        (51.0, 52.0),
+        (49.5, 50.5),
+        (20.0, 80.0),
+        (60.0, 101.0),
+    ] {
+        let (web, side, base, _) = tee(&mut k);
+        let cut = block(&mut k, [-1.0, from, -1.0], [31.0, to - from, 12.0]);
+        let base = boolean_difference(&mut k, base, cut).unwrap();
+        let top = face_at(&k, &base, [60.0, 0.0, 10.0], [100.0, 50.0, 10.0]);
+        let (v, notices) = told(&mut k, (web, side), (base, top), &joint, 20.0)
+            .unwrap_or_else(|e| panic!("y {from} to {to}: {e:?}"));
+        assert!((v - 6000.0).abs() <= 1e-6 * 6000.0, "y {from} to {to}: {v}");
+        let [p] = notices[..] else {
+            panic!("y {from} to {to}: {notices:?}");
+        };
+        assert!(
+            (25.0..=30.0 + SLACK).contains(&p.x)
+                && (from - SLACK..=to + SLACK).contains(&p.y)
+                && (p.z - 10.0).abs() < SLACK,
+            "{p:?}"
+        );
+    }
+    let (web, side, base, _) = tee(&mut k);
+    let cut = block(&mut k, [-1.0, -1.0, -1.0], [31.0, 102.0, 12.0]);
+    let base = boolean_difference(&mut k, base, cut).unwrap();
+    let top = face_at(&k, &base, [60.0, 0.0, 10.0], [100.0, 50.0, 10.0]);
     let before = state(&k, &web, &base);
     let blend = FootBlend::of_faces(&k, &web, side, &base, top, &joint).unwrap();
     let err = blend
         .toes_on_bodies(&k, [&web, &base], [LEG, 20.0], &[])
         .unwrap_err();
-    assert_eq!(err.kind(), ErrorKind::FilletTooLarge, "{err}");
-    assert!(format!("{err:?}").contains("LegPastFace"), "{err:?}");
     let fit = err.fit().unwrap();
     assert_eq!(fit.measure, FitMeasure::Leg, "{err}");
     assert!(
@@ -295,10 +423,344 @@ fn a_toe_in_a_notch_of_the_other_body_s_face_is_refused_with_the_leg_that_fits()
         "{}",
         fit.size
     );
-    blend
-        .toes_on_bodies(&k, [&web, &base], [LEG, fit.size], &[])
-        .unwrap();
     assert!(state(&k, &web, &base) == before, "a part changed");
+    let (_, notices) = told(&mut k, (web, side), (base, top), &joint, fit.size).unwrap();
+    assert!(notices.is_empty(), "{notices:?}");
+}
+
+/// A web that crosses the base at an angle, 0.4 and 0.8 along x for each 1 along y, and on past both
+/// sides: the bead on either side of it ends along the base's sides, y = 0 and y = 100, though a square end
+/// would hang over the one (by 2.23 and 3.75) and stop short of the other. Its toe reaches both sides,
+/// 6 sqrt(1 + lean^2) from the web along them. Cut by two planes the same way, it is its section along the
+/// joint: 6 x 6 / 2 x 100 sqrt(1 + lean^2), 1938.66 and 2305.12 mm3. The legs stay and nothing is told.
+#[test]
+fn a_bead_ends_along_the_side_of_a_plate_crossed_at_an_angle() {
+    use solidcore::blend::foot_blend::BeadEnd;
+    use solidcore::blend::weld_bead::{beads_among_with_notices, BeadJoint, OutsideCorner};
+    use solidcore::math::Vec3;
+    use solidcore::surface::procedural_blend::chamfer::ChamferSize;
+    use solidcore::sweep::api_brep::create_linear_sweep;
+    let mut k = kernel();
+    for (lean, x, way) in [
+        (0.4, 30.0, -1.0),
+        (0.4, 40.0, 1.0),
+        (0.8, 30.0, -1.0),
+        (0.8, 40.0, 1.0),
+    ] {
+        // the web's foot from y -20 to 120, 10 along x, its sides through (30, 0) and (40, 0)
+        let at = |x: f64, y: f64| [x + lean * y, y, 10.0];
+        let corners = [
+            at(30.0, -20.0),
+            at(40.0, -20.0),
+            at(40.0, 120.0),
+            at(30.0, 120.0),
+        ];
+        let sides: Vec<Curve> = (0..4)
+            .map(|j| line(corners[j], corners[(j + 1) % 4]))
+            .collect();
+        let refs: Vec<Option<&Curve>> = sides.iter().map(Some).collect();
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let mut web = create_linear_sweep(&mut k, &refs, up, 40.0, true).unwrap();
+        let mut base = block(&mut k, [0.0; 3], [140.0, 100.0, 10.0]);
+        let [cx, cy, _] = at(x, -20.0);
+        let side = face_at(&k, &web, at(x, 50.0), [cx, cy, 30.0]);
+        let top = face_at(&k, &base, [70.0, 0.0, 10.0], [0.0, 50.0, 10.0]);
+        let joints = [BeadJoint::Faces {
+            bodies: [0, 1],
+            faces: [side, top],
+            joint: Box::new(line(at(x, 0.0), at(x, 100.0))),
+        }];
+        let before = state(&k, &web, &base);
+        let (mut body, notices) = beads_among_with_notices(
+            &mut k,
+            &mut [&mut web, &mut base],
+            &joints,
+            &[ChamferSize::Distances([LEG, LEG])],
+            0.0,
+            &[],
+            [BeadEnd::Square; 2],
+            OutsideCorner::Wrap,
+        )
+        .unwrap_or_else(|e| panic!("lean {lean}, x {x}: {e:?}"));
+        assert!(state(&k, &web, &base) == before, "a part changed");
+        assert!(notices.is_empty(), "lean {lean}, x {x}: {notices:?}");
+        let points = tessellate_boundaries(&k, &body, 2.0).unwrap().points;
+        assert!(points
+            .iter()
+            .all(|p| (-SLACK..=100.0 + SLACK).contains(&p.y)));
+        let stretch = (1.0 + lean * lean).sqrt();
+        for y in [0.0, 100.0] {
+            let toe = Point3::new(x + lean * y + way * LEG * stretch, y, 10.0);
+            assert!(
+                points.iter().any(|p| p.distance(toe) < 2.0 * SLACK),
+                "{toe:?}"
+            );
+        }
+        let (v, want) = (volume(&k, &mut body, ACCURACY), 1800.0 * stretch);
+        assert!((v - want).abs() <= 1e-5 * want, "{v} not {want}");
+    }
+}
+
+/// The bead of `beads_among` between face `side` of `web` and face `top` of `base` along `joint`,
+/// legs 6 up the web and `leg` along the base: its volume, and the points it is told of.
+fn told(
+    k: &mut Kernel,
+    (mut web, side): (Brep, FaceId),
+    (mut base, top): (Brep, FaceId),
+    joint: &Curve,
+    leg: f64,
+) -> Result<(f64, Vec<Point3>), SolidError> {
+    use solidcore::blend::foot_blend::BeadEnd;
+    use solidcore::blend::weld_bead::{
+        beads_among_with_notices, BeadJoint, BeadNotice, OutsideCorner,
+    };
+    use solidcore::surface::procedural_blend::chamfer::ChamferSize;
+    let joints = [BeadJoint::Faces {
+        bodies: [0, 1],
+        faces: [side, top],
+        joint: Box::new(joint.clone()),
+    }];
+    let (mut body, notices) = beads_among_with_notices(
+        k,
+        &mut [&mut web, &mut base],
+        &joints,
+        &[ChamferSize::Distances([LEG, leg])],
+        0.0,
+        &[],
+        [BeadEnd::Square; 2],
+        OutsideCorner::Wrap,
+    )?;
+    let at = notices.into_iter().map(|n| match n {
+        BeadNotice::ToeNotProved {
+            joint: 0,
+            at: Some(at),
+        } => at,
+        other => panic!("{other:?}"),
+    });
+    let at = at.collect();
+    Ok((volume(k, &mut body, ACCURACY), at))
+}
+
+/// Between two parts a tapered end's toe is read under its leg law too, between the stations as at
+/// them: legs 6 up the web and 20 along the base, both ends tapered over the bead's height,
+/// 120 / sqrt(436) = 5.747, so the toe at y is 3.480 (100 - y) from the joint. The base cut back to 15
+/// from the joint (x = 30), from y 95 up: over the cut from 17.40 at y 95 until y 95.69, between
+/// the stations at 93.75 and 96.875; the legs stay and one place comes back. From y 96 up the toe is
+/// at 13.92 or less, on the base: nothing, where the full legs would be over the cut.
+#[test]
+fn a_tapered_end_s_toe_between_two_parts_is_read_under_its_leg_law() {
+    use solidcore::blend::foot_blend::BeadEnd;
+    use solidcore::boolean::api_brep::boolean_difference;
+    let mut k = kernel();
+    let joint = line([45.0, 0.0, 10.0], [45.0, 100.0, 10.0]);
+    for (from, open) in [(95.0, true), (96.0, false)] {
+        let (web, side, base, _) = tee(&mut k);
+        let cut = block(&mut k, [-1.0, from, -1.0], [31.0, 6.0, 12.0]);
+        let base = boolean_difference(&mut k, base, cut).unwrap();
+        let top = face_at(&k, &base, [60.0, 0.0, 10.0], [100.0, 50.0, 10.0]);
+        let blend = FootBlend::of_faces(&k, &web, side, &base, top, &joint).unwrap();
+        let (legs, ends) = ([LEG, 20.0], [BeadEnd::Taper; 2]);
+        let read = blend
+            .toes_on_bodies_except(&k, [&web, &base], legs, &[], ends, &|_| false)
+            .unwrap_or_else(|e| panic!("cut from y {from}: {e:?}"));
+        assert_eq!(read.past, open, "cut from y {from}: {read:?}");
+        let places = read.places.unwrap_or_default();
+        assert_eq!(
+            places.len(),
+            usize::from(open),
+            "cut from y {from}: {places:?}"
+        );
+        for p in places {
+            assert!(
+                (27.59..=30.0 + SLACK).contains(&p.x)
+                    && (95.0 - SLACK..=95.7).contains(&p.y)
+                    && (p.z - 10.0).abs() < SLACK,
+                "{p:?}"
+            );
+        }
+    }
+}
+
+/// A slit 1 wide through the base across the joint (x from -1 to 60, y from 51 to 52), between two
+/// stations: it cuts the root itself, so it is no opening under the toe and the bead is refused, as
+/// before.
+#[test]
+fn a_slit_across_the_joint_is_no_opening_under_the_toe() {
+    use solidcore::boolean::api_brep::boolean_difference;
+    let mut k = kernel();
+    let (web, side, base, _) = tee(&mut k);
+    let slit = block(&mut k, [-1.0, 51.0, -1.0], [61.0, 1.0, 12.0]);
+    let base = boolean_difference(&mut k, base, slit).unwrap();
+    let top = face_at(&k, &base, [80.0, 0.0, 10.0], [100.0, 50.0, 10.0]);
+    let joint = line([45.0, 0.0, 10.0], [45.0, 100.0, 10.0]);
+    let blend = FootBlend::of_faces(&k, &web, side, &base, top, &joint).unwrap();
+    let got = blend.toes_on_bodies(&k, [&web, &base], [LEG, LEG], &[]);
+    assert!(got.is_err());
+}
+
+/// A cut-out of the base flush with the web's side (its edge at x = 45, on the joint) from y 51 to
+/// 59, between two of the stations [`FootBlend::of_faces`] reads (every 10): the root is on that
+/// edge, but 8 mm of the bead would hang beside the web in the air. It cuts the joint: refused, as is
+/// a span from y 53 to 57 inside it and one from y 40 to 55 that ends in it. A span up to it (y 20
+/// to 51) builds at the legs asked, with nothing told. Cut out to x = 42, 3 from the joint, it is an
+/// opening under the toe of legs 6: built and told, 18 mm2 along the 100 = 1800 mm3.
+#[test]
+fn a_cut_out_flush_with_the_web_cuts_the_joint() {
+    use solidcore::boolean::api_brep::boolean_difference;
+    let mut k = kernel();
+    let joint = line([45.0, 0.0, 10.0], [45.0, 100.0, 10.0]);
+    let length = joint.natural_interval();
+    let span = |a: f64, b: f64| [[length.evaluate(a / 100.0), length.evaluate(b / 100.0)]];
+    let cut_to = |k: &mut Kernel, x: f64| {
+        let (web, side, base, _) = tee(k);
+        let cut = block(k, [-1.0, 51.0, -1.0], [x + 1.0, 8.0, 12.0]);
+        let base = boolean_difference(k, base, cut).unwrap();
+        let top = face_at(k, &base, [80.0, 0.0, 10.0], [100.0, 50.0, 10.0]);
+        ((web, side), (base, top))
+    };
+    let ((web, side), (base, top)) = cut_to(&mut k, 45.0);
+    let blend = FootBlend::of_faces(&k, &web, side, &base, top, &joint).unwrap();
+    let toes = |within: &[[f64; 2]]| blend.toes_on_bodies(&k, [&web, &base], [LEG, LEG], within);
+    assert!(toes(&[]).is_err());
+    assert!(toes(&span(53.0, 57.0)).is_err());
+    assert!(toes(&span(40.0, 55.0)).is_err());
+    toes(&span(20.0, 51.0)).unwrap();
+    let (web, base) = cut_to(&mut k, 42.0);
+    let (v, at) = told(&mut k, web, base, &joint, LEG).unwrap();
+    assert!((v - 1800.0).abs() <= 1e-6 * 1800.0, "{v}");
+    assert_eq!(at.len(), 1, "{at:?}");
+}
+
+/// The same cut-out closed: a slot of the base flush with the web's side (x from 30 to 45), y 51 to
+/// 59, that does not reach the base's edge, so its rim is a loop of its own, a hole. 8 mm of the bead
+/// would hang beside the web in the air: refused, as are a span from y 53 to 57, with no rim of the slot
+/// under legs 6, and one from y 40 to 55 that ends in it. A span up to it builds. Its side 1 from the
+/// joint (x from 30 to 44), it is a hole under the toe, built over: 18 mm2 along the 100 = 1800 mm3.
+/// A web from y 51 on, with the slot at its very start (y 51 to 55, 4 mm of its bead in the air,
+/// between the places read at 51 and 55.9): refused, and built from 55 on.
+#[test]
+fn a_closed_slot_flush_with_the_web_cuts_the_joint() {
+    use solidcore::boolean::api_brep::boolean_difference;
+    let mut k = kernel();
+    let joint = line([45.0, 0.0, 10.0], [45.0, 100.0, 10.0]);
+    let length = joint.natural_interval();
+    let span = |a: f64, b: f64| [[length.evaluate(a / 100.0), length.evaluate(b / 100.0)]];
+    let slot_to = |k: &mut Kernel, x: f64, long: f64| {
+        let (web, side, base, _) = tee(k);
+        let slot = block(k, [30.0, 51.0, -1.0], [x - 30.0, long, 12.0]);
+        let base = boolean_difference(k, base, slot).unwrap();
+        let top = face_at(k, &base, [80.0, 0.0, 10.0], [100.0, 50.0, 10.0]);
+        ((web, side), (base, top))
+    };
+    let ((web, side), (base, top)) = slot_to(&mut k, 45.0, 8.0);
+    let before = state(&k, &web, &base);
+    let blend = FootBlend::of_faces(&k, &web, side, &base, top, &joint).unwrap();
+    let toes = |within: &[[f64; 2]]| blend.toes_on_bodies(&k, [&web, &base], [LEG, LEG], within);
+    assert!(toes(&[]).is_err());
+    assert!(toes(&span(53.0, 57.0)).is_err());
+    assert!(toes(&span(40.0, 55.0)).is_err());
+    toes(&span(20.0, 51.0)).unwrap();
+    assert!(state(&k, &web, &base) == before, "a part changed");
+    let (web, base) = slot_to(&mut k, 44.0, 8.0);
+    let (v, at) = told(&mut k, web, base, &joint, LEG).unwrap();
+    assert!((v - 1800.0).abs() <= 1e-6 * 1800.0, "{v}");
+    assert!(at.is_empty(), "{at:?}");
+    let (_, (base, top)) = slot_to(&mut k, 45.0, 4.0);
+    let web = block(&mut k, [45.0, 51.0, 10.0], [10.0, 49.0, 50.0]);
+    let side = face_at(&k, &web, [45.0, 75.0, 10.0], [45.0, 51.0, 35.0]);
+    let joint = line([45.0, 51.0, 10.0], [45.0, 100.0, 10.0]);
+    let length = joint.natural_interval();
+    let blend = FootBlend::of_faces(&k, &web, side, &base, top, &joint).unwrap();
+    let toes = |within: &[[f64; 2]]| blend.toes_on_bodies(&k, [&web, &base], [LEG, LEG], within);
+    assert!(toes(&[]).is_err());
+    toes(&[[length.evaluate(4.0 / 49.0), length.max()]]).unwrap();
+}
+
+/// The cut-out open to the base's edge and at the web's very end: a base from y = -20 to 100, cut
+/// away for x up to 45 (the web's side) from y = 0, where the web starts, to 8. The first 8 mm of
+/// the bead would hang in the air: refused, and built from y = 8 on, 18 mm2 along 92 = 1656 mm3. A
+/// base whose end leans 45 degrees and passes through the web's end (y = x - 45) cuts nothing.
+#[test]
+fn a_cut_out_that_starts_at_the_joint_s_own_end_cuts_it() {
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::math::Vec3;
+    use solidcore::sweep::api_brep::create_linear_sweep;
+    let mut k = kernel();
+    let (web, side, _, _) = tee(&mut k);
+    let joint = line([45.0, 0.0, 10.0], [45.0, 100.0, 10.0]);
+    let length = joint.natural_interval();
+    let base = block(&mut k, [0.0, -20.0, 0.0], [100.0, 120.0, 10.0]);
+    let cut = block(&mut k, [-1.0, 0.0, -1.0], [46.0, 8.0, 12.0]);
+    let base = boolean_difference(&mut k, base, cut).unwrap();
+    let top = face_at(&k, &base, [80.0, -20.0, 10.0], [100.0, 50.0, 10.0]);
+    let blend = FootBlend::of_faces(&k, &web, side, &base, top, &joint).unwrap();
+    let toes = |within: &[[f64; 2]]| blend.toes_on_bodies(&k, [&web, &base], [LEG, LEG], within);
+    assert!(toes(&[]).is_err());
+    toes(&[[length.evaluate(0.08), length.max()]]).unwrap();
+
+    let corners = [
+        [0.0, -45.0, 0.0],
+        [100.0, 55.0, 0.0],
+        [100.0, 100.0, 0.0],
+        [0.0, 100.0, 0.0],
+    ];
+    let sides: Vec<Curve> = (0..4)
+        .map(|j| line(corners[j], corners[(j + 1) % 4]))
+        .collect();
+    let refs: Vec<Option<&Curve>> = sides.iter().map(Some).collect();
+    let up = Vec3::new(0.0, 0.0, 1.0);
+    let leaning = create_linear_sweep(&mut k, &refs, up, 10.0, true).unwrap();
+    let end = face_at(&k, &leaning, [100.0, 80.0, 10.0], [50.0, 100.0, 10.0]);
+    let blend = FootBlend::of_faces(&k, &web, side, &leaning, end, &joint).unwrap();
+    blend
+        .toes_on_bodies(&k, [&web, &leaning], [LEG, LEG], &[])
+        .unwrap();
+
+    let from = line([45.0, 8.0, 10.0], [45.0, 100.0, 10.0]);
+    let (v, at) = told(&mut k, (web, side), (base, top), &from, LEG).unwrap();
+    assert!((v - 1656.0).abs() <= 1e-6 * 1656.0, "{v}");
+    assert!(at.is_empty(), "{at:?}");
+}
+
+/// A web standing at a slant beside a plate's edge: its foot runs from (10, 10) to (26, 90) on a
+/// plate from x = 0 up, and a leg of 15 toward that edge leaves the plate, and the plane its top lies on,
+/// over the first part of the joint. The edge runs at a slant along all of the joint: refused with the
+/// leg that fits its narrow end, 10 x sqrt(16^2 + 80^2) / 80 = 10.198 square to the joint, and from
+/// legs of 30, past the edge everywhere, with the same. That builds, 6 x 10.198 / 2 along 81.584 =
+/// 2496 mm3, and tells of nothing.
+#[test]
+fn a_toe_past_the_plate_s_edge_along_a_slanted_joint_gets_the_leg_that_fits() {
+    use solidcore::math::Vec3;
+    use solidcore::sweep::api_brep::create_linear_sweep;
+    let mut k = kernel();
+    let base = block(&mut k, [0.0; 3], [100.0, 100.0, 10.0]);
+    let sides = [
+        line([10.0, 10.0, 10.0], [20.0, 10.0, 10.0]),
+        line([20.0, 10.0, 10.0], [36.0, 90.0, 10.0]),
+        line([36.0, 90.0, 10.0], [26.0, 90.0, 10.0]),
+        line([26.0, 90.0, 10.0], [10.0, 10.0, 10.0]),
+    ];
+    let refs: Vec<Option<&Curve>> = sides.iter().map(Some).collect();
+    let web = create_linear_sweep(&mut k, &refs, Vec3::new(0.0, 0.0, 1.0), 40.0, true).unwrap();
+    let side = face_at(&k, &web, [18.0, 50.0, 10.0], [10.0, 10.0, 30.0]);
+    let top = face_at(&k, &base, [50.0, 0.0, 10.0], [100.0, 50.0, 10.0]);
+    let joint = line([10.0, 10.0, 10.0], [26.0, 90.0, 10.0]);
+    let fits = 10.0 * (256.0_f64 + 6400.0).sqrt() / 80.0;
+    let blend = FootBlend::of_faces(&k, &web, side, &base, top, &joint).unwrap();
+    let mut leg = 0.0;
+    for asked in [15.0, 30.0] {
+        let err = blend
+            .toes_on_bodies(&k, [&web, &base], [LEG, asked], &[])
+            .unwrap_err();
+        leg = err.fit().unwrap().size;
+        assert!(
+            (leg - fits).abs() < 1e-3,
+            "legs of {asked}: {leg} not {fits}"
+        );
+    }
+    let (v, at) = told(&mut k, (web, side), (base, top), &joint, leg).unwrap();
+    assert!((v - 2496.0).abs() <= 0.25, "{v}");
+    assert!(at.is_empty(), "{at:?}");
 }
 
 /// Two plates butted flush, tops level: the joint lies on both tops, but no foot heads to
@@ -470,6 +932,30 @@ fn the_hole_under_the_strip_is_found_on_its_side() {
         [false, true]
     );
     assert!(state(&k, &web, &base) == before, "a part changed");
+}
+
+/// The joint between a web's side and its base is the web's foot (x = 45, z = 10, y from 0 to 100)
+/// and nothing else, though the base's edges at y = 0 and y = 100 and the web's upright edges each
+/// touch the other face at an end; a web standing 1 above the base has none.
+#[test]
+fn a_tee_has_one_joint_and_a_web_above_its_base_none() {
+    use solidcore::blend::weld_bead::joints_found_between;
+    let mut k = kernel();
+    let (web, side, base, top) = tee(&mut k);
+    let found = joints_found_between(&k, &web, side, &base, top).unwrap();
+    assert_eq!(found.len(), 1, "{found:?}");
+    let joint = found.first().unwrap();
+    assert!(joint.cut_short.is_none(), "{joint:?}");
+    let over = joint.curve.natural_interval();
+    let mut ends = [over.min(), over.max()].map(|t| joint.curve.evaluate_point(&k, t).unwrap());
+    ends.sort_by(|p, q| p.y.total_cmp(&q.y));
+    for (end, y) in ends.iter().zip([0.0, 100.0]) {
+        assert!(end.distance(Point3::new(45.0, y, 10.0)) <= ZONE, "{ends:?}");
+    }
+    let above = block(&mut k, [45.0, 0.0, 11.0], [10.0, 100.0, 50.0]);
+    let side = face_at(&k, &above, [45.0, 50.0, 11.0], [45.0, 0.0, 36.0]);
+    let found = joints_found_between(&k, &above, side, &base, top).unwrap();
+    assert!(found.is_empty(), "{found:?}");
 }
 
 /// A round hole through the base on the joint (radius 5 about x = 45, y = 50) cuts it: the web's
@@ -838,6 +1324,55 @@ fn an_edge_of_a_curved_face_beyond_the_root_is_not_on_the_strip() {
     let blend = FootBlend::of_faces(&k, &rod, side, &plate, top, &joint).unwrap();
     blend
         .toes_on_bodies(&k, [&rod, &plate], [LEG, LEG], &[])
+        .unwrap();
+}
+
+/// A web sunk 3 into the base, both 100 long: the web's lower edge runs beside the joint, 3 behind
+/// the root, with the joint's own ends, inside the reach of the legs of 6 but not on the strip.
+/// The bead is built with square and with tapered ends. By hand: 18 mm2 over 100 is 1800 mm3; a
+/// taper is as long as the bead is high, 6 / sqrt 2, and keeps a third of its length's section,
+/// so two leave 18 (100 - 4/3 x 6 / sqrt 2) = 1698.18 mm3.
+#[test]
+fn an_edge_beside_the_joint_behind_the_root_is_not_on_the_strip() {
+    use solidcore::blend::foot_blend::BeadEnd;
+    use solidcore::blend::weld_bead::{beads_among, BeadJoint};
+    use solidcore::surface::procedural_blend::chamfer::ChamferSize;
+    let mut k = kernel();
+    let mut base = block(&mut k, [0.0; 3], [100.0, 100.0, 10.0]);
+    let mut web = block(&mut k, [45.0, 0.0, 7.0], [10.0, 100.0, 53.0]);
+    let side = face_at(&k, &web, [45.0, 50.0, 7.0], [45.0, 0.0, 35.0]);
+    let top = face_at(&k, &base, [50.0, 0.0, 10.0], [0.0, 50.0, 10.0]);
+    let joint = line([45.0, 0.0, 10.0], [45.0, 100.0, 10.0]);
+    let tapered = 18.0 * (100.0 - 4.0 / 3.0 * LEG / 2.0_f64.sqrt());
+    for (end, want) in [(BeadEnd::Square, 1800.0), (BeadEnd::Taper, tapered)] {
+        let joints = [BeadJoint::Faces {
+            bodies: [0, 1],
+            faces: [side, top],
+            joint: Box::new(joint.clone()),
+        }];
+        let sizes = [ChamferSize::Distances([LEG, LEG])];
+        let mut parts = [&mut web, &mut base];
+        let mut body =
+            beads_among(&mut k, &mut parts, &joints, &sizes, 0.0, &[], [end; 2]).unwrap();
+        let v = volume(&k, &mut body, ACCURACY);
+        assert!((v - want).abs() <= 1e-5 * want, "{end:?}: {v} not {want}");
+    }
+}
+
+/// A plate 6 thick lapped on a longer one, legs 6: the toe lies on the upper plate's own top edge,
+/// 6 from the root, which runs beside the joint with the joint's ends. The strip ends at that edge,
+/// so it is on the face.
+#[test]
+fn a_leg_as_long_as_the_face_is_high_is_proved_on_it() {
+    let mut k = kernel();
+    let lower = block(&mut k, [0.0; 3], [100.0, 50.0, 10.0]);
+    let upper = block(&mut k, [0.0, 40.0, 10.0], [100.0, 50.0, LEG]);
+    let front = face_at(&k, &upper, [50.0, 40.0, 10.0], [0.0, 40.0, 13.0]);
+    let top = face_at(&k, &lower, [50.0, 0.0, 10.0], [0.0, 25.0, 10.0]);
+    let joint = line([0.0, 40.0, 10.0], [100.0, 40.0, 10.0]);
+    let blend = FootBlend::of_faces(&k, &upper, front, &lower, top, &joint).unwrap();
+    blend
+        .toes_on_bodies(&k, [&upper, &lower], [LEG, LEG], &[])
         .unwrap();
 }
 
@@ -1268,17 +1803,146 @@ fn a_joint_cut_at_a_slot_tells_the_gap_from_the_part_s_end() {
     }
 }
 
+/// A slot through the base narrower than the step the joint is read at (100 / 64 = 1.5625) cuts it
+/// all the same, in either order of the faces (#31817). The web's foot runs along x = 45 from y = 0
+/// to 100:
+/// - y from 31.4 to 32.4, between the stations at 31.25 and 32.8125: joints 31.4 and
+///   100 - 32.4 = 67.6 long;
+/// - y from 31.25 to 32.8125, a station on each side of the slot: 31.25 and 67.1875;
+/// - y from 31.4 to 32.4 but x only up to 45, so the slot is flush with the web's side, on the
+///   bead's side of it, and the line runs along its edge: 31.4 and 67.6, as in the first;
+/// - y from 31.4 to 32.4 and x from 45 on, under the web: the bead's side is whole, one joint, 100.
+#[test]
+fn a_slot_narrower_than_the_step_between_two_stations_cuts_the_joint() {
+    use solidcore::blend::weld_bead::joints_found_between;
+    use solidcore::boolean::api_brep::boolean_difference;
+    let mut k = kernel();
+    for (name, lo, size, lengths) in [
+        ("in one step", [40.0, 31.4], [20.0, 1.0], vec![31.4, 67.6]),
+        (
+            "at the step's ends",
+            [40.0, 31.25],
+            [20.0, 1.5625],
+            vec![31.25, 67.1875],
+        ),
+        ("flush", [35.0, 31.4], [10.0, 1.0], vec![31.4, 67.6]),
+        ("under the web", [45.0, 31.4], [10.0, 1.0], vec![100.0]),
+    ] {
+        let (web, side, base, _) = tee(&mut k);
+        let slot = block(&mut k, [lo[0], lo[1], -1.0], [size[0], size[1], 12.0]);
+        let base = boolean_difference(&mut k, base, slot).unwrap();
+        let top = face_at(&k, &base, [20.0, 10.0, 10.0], [0.0, 10.0, 10.0]);
+        for found in [
+            joints_found_between(&k, &web, side, &base, top).unwrap(),
+            joints_found_between(&k, &base, top, &web, side).unwrap(),
+        ] {
+            assert_eq!(found.len(), lengths.len(), "{name}: {found:?}");
+            let mut got = Vec::new();
+            for joint in &found {
+                let over = joint.curve.natural_interval();
+                let ys =
+                    [over.min(), over.max()].map(|t| joint.curve.evaluate_point(&k, t).unwrap().y);
+                got.push((ys[1] - ys[0]).abs());
+                let Some(cut) = joint.cut_short else {
+                    assert_eq!(lengths.len(), 1, "{name}: not cut short: {joint:?}");
+                    continue;
+                };
+                // the end at the slot faces the other stretch; the other end is the web's own
+                let at_slot = ys.map(|y| y > 1.0 && y < 99.0);
+                assert_eq!((cut.ends, cut.gaps), (at_slot, at_slot), "{name}: {ys:?}");
+                assert!((cut.edge_length - 100.0).abs() <= 1e-9, "{name}: {cut:?}");
+            }
+            got.sort_by(f64::total_cmp);
+            for (length, expected) in got.iter().zip(&lengths) {
+                assert!(
+                    (length - expected).abs() <= 3.0 * ZONE,
+                    "{name}: {got:?} for {lengths:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A round foot is cut as a straight one is: a rod of radius 10 at (50, 50) on a plate, in either
+/// order of the faces. A slot 4 wide takes `20 asin(0.2)` = 4.027 of the foot's 62.832:
+/// - across from the seam (x = 60), the rest is two pieces of 29.402 that meet at the seam;
+/// - over the seam, it is one piece of 58.805;
+/// - a plate that ends at x = 56 holds all but `20 acos(0.6)` = 18.546: one piece of 44.286.
+///
+/// The first is built: one sound body, joined at the seam. Its section is 18 mm2 with its centre at
+/// radius 12 round `2 (pi - asin 0.2)`: 1270.18 mm3 where its ends are square to the foot, and 7.32
+/// more at each end that runs on along the slot's side.
+#[test]
+fn a_round_foot_over_a_slot_gets_one_bead_up_to_it() {
+    use solidcore::blend::foot_blend::BeadEnd;
+    use solidcore::blend::weld_bead::{beads_among, joints_found_between, BeadJoint};
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::surface::procedural_blend::chamfer::ChamferSize;
+    use solidcore::topology::brep::validation::{check_brep, CheckLevel};
+    let mut k = kernel();
+    for (name, at, size, lengths) in [
+        (
+            "across from the seam",
+            [25.0, 48.0],
+            [20.0, 4.0],
+            vec![29.402, 29.402],
+        ),
+        ("over the seam", [55.0, 48.0], [20.0, 4.0], vec![58.805]),
+        ("past the plate", [56.0, -1.0], [50.0, 102.0], vec![44.286]),
+    ] {
+        let plate = block(&mut k, [0.0; 3], [100.0, 100.0, 10.0]);
+        let cut = block(&mut k, [at[0], at[1], -1.0], [size[0], size[1], 12.0]);
+        let mut plate = boolean_difference(&mut k, plate, cut).unwrap();
+        let top = face_at(&k, &plate, [20.0, 0.0, 10.0], [0.0, 50.0, 10.0]);
+        let mut rod = create_cylinder(&mut k, Point3::new(50.0, 50.0, 10.0), 10.0, 50.0).unwrap();
+        let side = face_at(&k, &rod, [60.0, 50.0, 10.0], [60.0, 50.0, 60.0]);
+        let found = joints_found_between(&k, &rod, side, &plate, top).unwrap();
+        let other = joints_found_between(&k, &plate, top, &rod, side).unwrap();
+        for found in [&found, &other] {
+            let got: Vec<f64> = found.iter().map(|j| j.cut_short.unwrap().length).collect();
+            assert_eq!(got.len(), lengths.len(), "{name}: {got:?}");
+            for (length, expected) in got.iter().zip(&lengths) {
+                assert!((length - expected).abs() <= 1e-3, "{name}: {got:?}");
+            }
+        }
+        if found.len() != 2 {
+            continue;
+        }
+        let joints: Vec<BeadJoint> = found
+            .iter()
+            .map(|j| BeadJoint::Faces {
+                bodies: [0, 1],
+                faces: [side, top],
+                joint: Box::new(j.curve.clone()),
+            })
+            .collect();
+        let sizes = [ChamferSize::Distances([LEG, LEG]); 2];
+        let ends = [BeadEnd::Square; 2];
+        let mut parts = [&mut rod, &mut plate];
+        let mut body = beads_among(&mut k, &mut parts, &joints, &sizes, 0.0, &[], ends).unwrap();
+        // a lump is two shells, its outside and its inside
+        assert_eq!(body.shells().len(), 2, "{name}: not joined at the seam");
+        let checked = check_brep(&mut k, &mut body, CheckLevel::Level2).unwrap();
+        let fails: Vec<String> = checked.failures().map(|r| format!("{r:?}")).collect();
+        assert!(fails.is_empty(), "{name}: {fails:?}");
+        let v = volume(&k, &mut body, 1e-6);
+        assert!((v - 1270.18).abs() <= 0.5, "{name}: {v}");
+    }
+}
+
 /// Joints of the two faces that overlap only in part are refused by `joints_between` in either
 /// order (#26408). A base ending at x = 45 and a web standing beyond it at x = 45, touching it
 /// along the line x = 45, z = 10: the base's top edge and the web's foot both lie on that line
 /// along y from 0 to 100, found from both faces as one joint. The web's foot shortened to y from
-/// 0 to 60 (its interval set over that stretch) overlaps the base's edge in part.
+/// 0 to 60 (its interval set over that stretch) lies all along the base's edge, a joint over its
+/// whole 100: it is that joint, found once. The base's edge shortened too, to y from 40 to 100,
+/// neither lies all along the other: they overlap from 40 to 60, in part.
 #[test]
 fn joints_overlapping_only_in_part_are_refused_in_either_order() {
     use solidcore::blend::weld_bead::joints_between;
     use solidcore::geom::extent1d::Extent1d;
     let mut k = kernel();
-    let base = block(&mut k, [0.0; 3], [45.0, 100.0, 10.0]);
+    let mut base = block(&mut k, [0.0; 3], [45.0, 100.0, 10.0]);
     let mut web = block(&mut k, [45.0, 0.0, 10.0], [10.0, 100.0, 50.0]);
     let side = face_at(&k, &web, [45.0, 50.0, 10.0], [45.0, 0.0, 35.0]);
     let top = face_at(&k, &base, [20.0, 0.0, 10.0], [0.0, 50.0, 10.0]);
@@ -1288,18 +1952,34 @@ fn joints_overlapping_only_in_part_are_refused_in_either_order() {
     ] {
         assert_eq!(joints.len(), 1, "one joint found from both faces");
     }
-    let foot = edge_at(&k, &web, [45.0, 50.0, 10.0]);
-    let whole = edge::interval(&web, foot).unwrap();
-    let curve = edge::curve(&web, foot).unwrap().unwrap().clone();
-    let at_y0 = curve.evaluate_point(&k, whole.min()).unwrap().y.abs() < 1e-9;
-    let (t0, t1) = (whole.min(), whole.max());
-    let cut = 0.6 * (t1 - t0);
-    let part = if at_y0 {
-        Extent1d::from_min_max(t0, t0 + cut)
-    } else {
-        Extent1d::from_min_max(t1 - cut, t1)
+    // the edge on the joint's line, kept over the 60 at its end at y = 0 or the 60 at y = 100
+    let shorten = |k: &Kernel, body: &mut Brep, at_start: bool| {
+        let e = edge_at(k, body, [45.0, 50.0, 10.0]);
+        let whole = edge::interval(body, e).unwrap();
+        let curve = edge::curve(body, e).unwrap().unwrap().clone();
+        let from_y0 = curve.evaluate_point(k, whole.min()).unwrap().y.abs() < 1e-9;
+        let (t0, t1) = (whole.min(), whole.max());
+        let kept = 0.6 * (t1 - t0);
+        let part = if from_y0 == at_start {
+            Extent1d::from_min_max(t0, t0 + kept)
+        } else {
+            Extent1d::from_min_max(t1 - kept, t1)
+        };
+        edge::set_interval(body, e, &part).unwrap();
     };
-    edge::set_interval(&mut web, foot, &part).unwrap();
+    shorten(&k, &mut web, true);
+    for joints in [
+        joints_between(&k, &web, side, &base, top).unwrap(),
+        joints_between(&k, &base, top, &web, side).unwrap(),
+    ] {
+        let [joint] = joints.as_slice() else {
+            panic!("one joint, the longer: {}", joints.len());
+        };
+        let over = joint.natural_interval();
+        let ends = [over.min(), over.max()].map(|t| joint.evaluate_point(&k, t).unwrap());
+        assert!((ends[0].distance(ends[1]) - 100.0).abs() < 1e-9, "{ends:?}");
+    }
+    shorten(&k, &mut base, false);
     for got in [
         joints_between(&k, &web, side, &base, top),
         joints_between(&k, &base, top, &web, side),

@@ -34,7 +34,8 @@ pub fn active_backend() -> &'static str {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct KernelRoute {
     /// The route in words: "all solidcore" on the route every build we ship runs, else which
-    /// kernel makes the bodies ("loopback", or "probe first, solidcore the rest").
+    /// kernel makes the bodies ("loopback", or "probe first, solidcore the rest"; "all probe" in
+    /// a design that runs on that kernel alone).
     pub route: String,
     /// Each kernel on the route by name, with its version (the app's, for solidcore and the
     /// kernels the router builds in; the commit the report gives names their source).
@@ -50,7 +51,8 @@ impl KernelRoute {
 }
 
 /// This process's [`KernelRoute`]: the backend it runs ([`active_backend`]) and the kernel the
-/// composition root registered, if any.
+/// composition root registered, if any. In a design that runs on a kernel of its own
+/// ([`crate::held_kernel::WorkKernel::run`]), that design's.
 pub fn kernel_route() -> KernelRoute {
     let built_in = env!("CARGO_PKG_VERSION").to_owned();
     let backend = active_backend();
@@ -68,8 +70,15 @@ pub fn kernel_route() -> KernelRoute {
     let route = match registered {
         Some((name, version)) => {
             versions.insert(name.0.to_owned(), version.unwrap_or_else(|| "unknown".to_owned()));
-            // The route in words (which operations go where), its rest on this backend.
-            let words = if routed.is_all_solidcore() { format!("{} first, solidcore the rest", name.0) } else { routed.words() };
+            // The route in words (which operations go where), its rest on this backend. Work held to
+            // this kernel has no rest: what the kernel does not take is refused.
+            let words = if solidcraft_kernel_api::asked::work().is_some() {
+                format!("all {}", name.0)
+            } else if routed.is_all_solidcore() {
+                format!("{} first, solidcore the rest", name.0)
+            } else {
+                routed.words()
+            };
             match words.strip_suffix("solidcore the rest") {
                 Some(head) => format!("{head}{backend} the rest"),
                 None => words,
@@ -125,16 +134,12 @@ pub fn persistent_cache_backend() -> Option<&'static str> {
 /// name every cache has today. `None` as [`persistent_cache_backend`].
 pub fn persistent_cache_kernel() -> Option<String> {
     let backend = persistent_cache_backend()?;
-    Some(cache_kernel_name(backend, &solidcraft_kernel_api::asked::route().spelling()))
+    Some(cache_kernel_name(backend, solidcraft_kernel_api::asked::route_for_a_cache()))
 }
 
-/// [`persistent_cache_kernel`] of `backend` on the route `spelling` spells.
-fn cache_kernel_name(backend: &str, spelling: &std::collections::BTreeMap<String, String>) -> String {
-    if spelling.is_empty() {
-        return backend.to_owned();
-    }
-    let spelled: Vec<String> = spelling.iter().map(|(op, k)| format!("{op}={k}")).collect();
-    format!("{backend} route:{}", spelled.join(","))
+/// [`persistent_cache_kernel`] of `backend` on `route` ([`solidcraft_kernel_api::asked::route_for_a_cache`]).
+fn cache_kernel_name(backend: &str, route: Option<String>) -> String {
+    route.map_or_else(|| backend.to_owned(), |route| format!("{backend} {route}"))
 }
 
 #[cfg(all(test, feature = "solidcore"))]
@@ -145,11 +150,8 @@ mod tests {
     /// registered kernel was asked first names that route, so neither is taken for the other.
     #[test]
     fn a_cache_names_the_route_that_made_it_when_another_kernel_is_asked() {
-        assert_eq!(cache_kernel_name("solidcore", &std::collections::BTreeMap::new()), "solidcore");
-        let other = std::collections::BTreeMap::from([("*".to_owned(), "other".to_owned())]);
-        assert_eq!(cache_kernel_name("solidcore", &other), "solidcore route:*=other");
-        let fillet = std::collections::BTreeMap::from([("fillet".to_owned(), "other".to_owned())]);
-        assert_eq!(cache_kernel_name("solidcore", &fillet), "solidcore route:fillet=other");
+        assert_eq!(cache_kernel_name("solidcore", None), "solidcore");
+        assert_eq!(cache_kernel_name("solidcore", Some("route:*=other".to_owned())), "solidcore route:*=other");
     }
 
     /// A report names the route: "all solidcore" when nothing else makes bodies, with
@@ -167,5 +169,20 @@ mod tests {
             serde_json::json!({"route": route.route, "versions": route.versions}),
             "a report's JSON names the route and the versions"
         );
+    }
+
+    /// In work that runs on one kernel a report names that kernel for everything, whatever the
+    /// program's route: nothing falls back to solidcore there.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_report_names_the_kernel_of_the_work() {
+        use crate::held_kernel::WorkKernel;
+        use solidcraft_kernel_probe::{NAME, ProbeKernel};
+        let route = WorkKernel::only(std::sync::Arc::new(ProbeKernel)).run(kernel_route);
+        assert_eq!(route.route, format!("all {NAME}"));
+        assert!(route.versions.contains_key(NAME), "{route:?}");
+        if active_backend() == "solidcore" {
+            assert_eq!(WorkKernel::solidcore().run(kernel_route).route, "all solidcore");
+        }
     }
 }

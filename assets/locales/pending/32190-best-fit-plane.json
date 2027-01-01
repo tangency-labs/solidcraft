@@ -1,0 +1,10 @@
+{
+  "en": { "cmd.construct_plane_best_fit": "Best-Fit Plane" },
+  "ar": { "cmd.construct_plane_best_fit": "مستوى الملاءمة الأفضل" },
+  "de": { "cmd.construct_plane_best_fit": "Ausgleichsebene" },
+  "he": { "cmd.construct_plane_best_fit": "מישור התאמה מיטבית" },
+  "ja": { "cmd.construct_plane_best_fit": "最適近似平面" },
+  "ko": { "cmd.construct_plane_best_fit": "최적 근사 평면" },
+  "vi": { "cmd.construct_plane_best_fit": "Mặt phẳng khớp nhất" },
+  "zh": { "cmd.construct_plane_best_fit": "最佳拟合平面" }
+}

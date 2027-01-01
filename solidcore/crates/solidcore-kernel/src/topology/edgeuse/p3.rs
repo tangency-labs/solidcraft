@@ -1819,8 +1819,11 @@ fn create_uv_trim_curve_fitted(
                 // Sometimes the uv curve can actually come back longer, due to noise. In
                 // that case, trim the uv curve.
                 if uv_ivl.max() > edge_domain.max() {
-                    let mut new_ivl = Extent1d::from_min_max(uv_ivl.min(), edge_domain.max());
                     if let Some(c) = uv_curves.first_mut() {
+                        // From where the curve starts now: the trim at its start may have
+                        // moved that up to a knot, past `uv_ivl.min()` (#43651).
+                        let start = c.natural_interval().min();
+                        let mut new_ivl = Extent1d::from_min_max(start, edge_domain.max());
                         // may snap sIvl by tol to existing knots
                         c.trim(k, &mut new_ivl, TrimMode::Notify)?;
                     }
@@ -3710,6 +3713,27 @@ pub(crate) struct TrimsBeforeMove {
     edges: Vec<EdgeBeforeMove>,
 }
 
+impl TrimsBeforeMove {
+    /// These trims less those of the edge uses `uses`, which the caller proves apart. The other
+    /// trims of the same edges stay.
+    pub(crate) fn without(self, uses: &std::collections::BTreeSet<EdgeuseId>) -> Self {
+        self.kept(|t| !uses.contains(&t.eu))
+    }
+
+    /// The trims of these that are on the edge uses `uses`.
+    pub(crate) fn only(self, uses: &std::collections::BTreeSet<EdgeuseId>) -> Self {
+        self.kept(|t| uses.contains(&t.eu))
+    }
+
+    fn kept(mut self, keep: impl Fn(&TrimBeforeMove) -> bool) -> Self {
+        for edge in &mut self.edges {
+            edge.trims.retain(&keep);
+        }
+        self.edges.retain(|edge| !edge.trims.is_empty());
+        self
+    }
+}
+
 /// One edge of [`TrimsBeforeMove`]: its tolerance, a copy of its curve and interval, and its
 /// trims.
 struct EdgeBeforeMove {
@@ -3755,6 +3779,139 @@ pub(crate) fn trims_before_move(
         }
     }
     Ok(Some(TrimsBeforeMove { edges: out }))
+}
+
+/// Not upstream (tangency-labs/solidcraft#34228): copies of every UV trim of `b` with its edge's
+/// curve and its face's surface, for [`keep_mirrored_trims`]. As [`trims_before_move`], for a
+/// B-rep that only validates too: what is kept here is the trims, not a proof. A trim whose
+/// drop left a failure on record is not copied, so that it is made again and judged anew.
+///
+/// # Errors
+///
+/// As [`trims_before_move`].
+pub(crate) fn trims_before_mirror(b: &Brep, edges: &[EdgeId]) -> Result<TrimsBeforeMove> {
+    let mut out = Vec::new();
+    for &e in edges {
+        // (an edge that cannot be copied has its trims made again)
+        match edge_before_move(b, e) {
+            Ok(Some(mut edge)) => {
+                edge.trims.retain(|t| {
+                    b.edgeuse(t.eu).is_ok_and(|r| {
+                        r.drop_curve_fail
+                            .as_deref()
+                            .is_none_or(|f| f.outcome.stop().is_none())
+                    })
+                });
+                out.push(edge);
+            }
+            Err(err) if err.is_unported_or_cancelled() => return Err(err),
+            Ok(None) | Err(_) => {}
+        }
+    }
+    Ok(TrimsBeforeMove { edges: out })
+}
+
+/// Not upstream (#34228): gives the edge uses of `b`, whose vertices, curves and surfaces a
+/// mirror of matrix `m` has just replaced and whose UV trims it removed, their trims of
+/// `before` ([`trims_before_mirror`]) back.
+///
+/// A mirror keeps every distance, and the mirrored curve and surface keep their parameters, so
+/// each trim lies on the mirrored surface as far from the mirrored edge as it lay before.
+/// Making it again projects the edge onto the surface once more, for the same curve. That the
+/// data after is the image of the data before is checked for each trim and not assumed:
+/// [`moved_pair_image_room`] gives how far the curve and the surface lie from the exact
+/// image of the old ones, in the same knots and weights. The trim is given back where that
+/// room is within [`TRIM_BOUND_FLOOR`] of the edge's tolerance, the part of a tolerance the
+/// proofs of a move do not resolve either. Every other edge use is left without a trim, for the
+/// caller to make.
+///
+/// No tolerance changes here: the caller proves the kept trims covered over its whole move
+/// ([`cover_moved_trims`]).
+///
+/// [`moved_pair_image_room`]: crate::query::curve_surface_gap::moved_pair_image_room
+///
+/// # Errors
+///
+/// The kernel's unported and cancelled statuses (a trim whose check fails otherwise is not kept).
+pub(crate) fn keep_mirrored_trims(
+    k: &Kernel,
+    b: &mut Brep,
+    before: &TrimsBeforeMove,
+    m: [[f64; 4]; 4],
+) -> Result<()> {
+    for edge in &before.edges {
+        for t in &edge.trims {
+            match mirrored_trim(k, b, edge, t, m) {
+                Ok(Some(trim)) => {
+                    // (no distance to raise the edge by: status ignored as at every trim set)
+                    crate::error::ignore_status(set_uv_trim_curve(
+                        b,
+                        t.eu,
+                        UvTrimCurveArg::New(Box::new(trim)),
+                        0.0,
+                        true,
+                        None,
+                    ))?;
+                }
+                Err(err) if err.is_unported_or_cancelled() => return Err(err),
+                Ok(None) | Err(_) => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The edge uses of `edges` in `b` that have no UV trim, their own or their mate's.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id.
+pub(crate) fn untrimmed_uses(
+    b: &Brep,
+    edges: &[EdgeId],
+) -> Result<std::collections::BTreeSet<EdgeuseId>> {
+    let mut out = std::collections::BTreeSet::new();
+    for &e in edges {
+        for &eu in &b.edge(e)?.edgeuses {
+            if uv_trim_curve(b, eu)?.0.is_none() {
+                out.insert(eu);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The trim `t` of `edge` where [`keep_mirrored_trims`] keeps it, else `None`.
+fn mirrored_trim(
+    k: &Kernel,
+    b: &Brep,
+    edge: &EdgeBeforeMove,
+    t: &TrimBeforeMove,
+    m: [[f64; 4]; 4],
+) -> Result<Option<Curve>> {
+    let rec = b.edge(edge.e)?;
+    let range = [rec.interval.min(), rec.interval.max()];
+    let Some(curve) = rec.curve.as_ref() else {
+        return Ok(None);
+    };
+    if range != edge.range {
+        return Ok(None);
+    }
+    let Some((_, surface)) = trim_pair_surface_ref(b, t.eu)? else {
+        return Ok(None);
+    };
+    let room = crate::query::curve_surface_gap::moved_pair_image_room(
+        k,
+        (&t.surface, &edge.curve),
+        (surface, curve),
+        &t.trim,
+        range,
+        m,
+    )?;
+    if !room.is_some_and(|room| room <= TRIM_BOUND_FLOOR * edge.tolerance) {
+        return Ok(None);
+    }
+    t.trim.clone_for_evaluation().map(Some)
 }
 
 /// [`trims_before_move`] for one edge: `None` without a curve or a trim.
@@ -5094,13 +5251,22 @@ pub(crate) fn covered_trimless_faces(
 /// longer makes (gen1108 edges 6, 9 and 15), and an edge the join itself raised
 /// (`UpdateObjectTolerance`) but no face bound did had them covered nowhere. An edge a face
 /// bound raised is covered again here, on its final trims. An edge that is gone, or whose
-/// cover fails (other than unported or cancelled), is left as it stands.
+/// cover fails (other than unported or cancelled), is left as it stands. So is an edge of more
+/// than [`SEWN_EDGE_KNOTS`] knots while a file's import sews a part that
+/// [`has_very_long_edges`]: the import holds such an edge to its trims by their sampled distance
+/// when they are set ([`trim_raise_distance`]), because proving them took hours
+/// (tangency-labs/solidcraft#37409).
 ///
 /// # Errors
 ///
 /// The kernel's unported and cancelled statuses.
 pub(crate) fn cover_joined_trims(k: &Kernel, b: &mut Brep, edges: &[EdgeId]) -> Result<()> {
     for &e in edges {
+        if k.caches.sample_long_trim_raise
+            && ignored(edge_knots(b, e))?.is_some_and(|knots| knots > SEWN_EDGE_KNOTS)
+        {
+            continue;
+        }
         ignored(cover_joined_edge_trims(k, b, e))?;
     }
     Ok(())
@@ -8500,6 +8666,58 @@ mod tests {
             withheld += 1;
         }
         assert!(withheld >= 1, "no raise that would reach");
+    }
+
+    /// While a file's import sews its faces ([`Kernel::with_long_trims_sampled`],
+    /// tangency-labs/solidcraft#37409), the trims of a joined edge of more than
+    /// [`SEWN_EDGE_KNOTS`] knots are not proved: the edge keeps its tolerance and no bound is
+    /// worked out. The box edge whose trim moved `1e-4`, given 300 knots on the same line, is
+    /// raised to its bound outside the import, and with its own few knots inside it too.
+    #[test]
+    fn a_long_joined_edge_is_not_proved_while_an_import_sews() {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as NlCurve;
+        use crate::nurbs::math::{CPoint, NOW};
+        let cover = |long: bool, import: bool| {
+            let (mut k, mut b, e, _) = box_with_moved_trim(1e-4);
+            if long {
+                let iv = b.edge(e).unwrap().interval;
+                let line = b.edge(e).unwrap().curve.clone().unwrap();
+                let at: Vec<f64> = (0..300)
+                    .map(|i| iv.min() + (iv.max() - iv.min()) * f64::from(i) / 299.0)
+                    .collect();
+                let points = at
+                    .iter()
+                    .map(|&t| {
+                        let p = line.evaluate_point(&k, t).unwrap();
+                        CPoint::new(p.x, p.y, p.z, NOW)
+                    })
+                    .collect();
+                let mut knots = vec![iv.min()];
+                knots.extend(&at);
+                knots.push(iv.max());
+                let net = NlCurve::new(points, 1, knots).unwrap();
+                b.edge_mut(e).unwrap().curve =
+                    Some(Curve::from(BSplineCurve::from_nurb(net, 3, false)));
+            }
+            assert_eq!(edge_knots(&b, e).unwrap() > SEWN_EDGE_KNOTS, long);
+            let before = b.edge(e).unwrap().tolerance;
+            let bounds = k.work_counters.trim_deviation_bounds();
+            if import {
+                k.with_long_trims_sampled(|k| cover_joined_trims(k, &mut b, &[e]))
+            } else {
+                cover_joined_trims(&k, &mut b, &[e])
+            }
+            .unwrap();
+            let raised = b.edge(e).unwrap().tolerance;
+            let proved = k.work_counters.trim_deviation_bounds() - bounds;
+            (raised >= 1e-4 * (1.0 - 1e-9), raised == before, proved > 0)
+        };
+        for (long, import) in [(false, false), (false, true), (true, false)] {
+            let got = cover(long, import);
+            assert_eq!(got, (true, false, true), "long {long}, import {import}");
+        }
+        assert_eq!(cover(true, true), (false, true, false));
     }
 
     /// #20373 review r4: an error once a joined edge may be raised returns with the edge's
