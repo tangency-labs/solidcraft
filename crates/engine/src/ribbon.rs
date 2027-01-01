@@ -24,9 +24,17 @@ const CONFIGURE: &[&str] = &["parameters.change", "config.table", "config.config
 /// points are moved with the triad that appears when one is clicked, not a Move button. People
 /// reset every toolbar tab from Customize Toolbar, which asks first; the command never asks.
 /// The bulk fit and explicit-knot spline commands need data the Sketch tools cannot collect.
+/// The two plugin commands answer only the plugin that is running.
 /// [`destination`] gives none of these a place.
-pub const AGENT_ONLY: &[&str] =
-    &["sketch.solve", "sketch.move3d", "sketch.spline.control_knots", "sketch.spline.fit_tolerance", "view.toolbar_reset_all"];
+pub const AGENT_ONLY: &[&str] = &[
+    "plugin.own_grants",
+    "plugin.undo_own",
+    "sketch.solve",
+    "sketch.move3d",
+    "sketch.spline.control_knots",
+    "sketch.spline.fit_tolerance",
+    "view.toolbar_reset_all",
+];
 
 pub const SECTIONS: &[Section] = &[
     Section {
@@ -473,7 +481,16 @@ pub const SECTIONS: &[Section] = &[
         tab: "WELDMENTS",
         panel: "CREATE",
         promoted: 4,
-        ids: &["frame.member", "weld.create", "frame.end_cap", "frame.plate", "frame.end_plate", "frame.gusset"],
+        ids: &[
+            "frame.member",
+            "weld.create",
+            "frame.end_cap",
+            "frame.plate",
+            "weld.part.place",
+            "frame.end_plate",
+            "frame.gusset",
+            "frame.joint_plate",
+        ],
     },
     Section { tab: "WELDMENTS", panel: "MODIFY", promoted: 1, ids: &["frame.rotate_member", "frame.trim"] },
     Section { tab: "WELDMENTS", panel: "CONFIGURE", promoted: 2, ids: CONFIGURE },

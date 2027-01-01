@@ -125,7 +125,7 @@ impl Gallery {
             self.pictures.insert(key.clone(), None);
         }
         let (tx, rx) = std::sync::mpsc::channel();
-        let spawned = std::thread::Builder::new().name("part pictures".into()).spawn(move || {
+        let spawned = solidcraft_engine::kernel::kernel_thread("part pictures").spawn(move || {
             for (key, recipe) in queued {
                 let image = std::panic::catch_unwind(|| picture(&recipe)).ok().flatten();
                 if tx.send((key, image)).is_err() {
