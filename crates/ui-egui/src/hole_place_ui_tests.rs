@@ -1148,7 +1148,7 @@ fn a_thread_for_a_folder_of_holes_keeps_the_faces_they_follow() {
         }
         h.app.run("timeline.group", json!({"name": "Holes", "features": ["First", "Second"]})).unwrap();
         match case {
-            "moved face" => drop(h.app.run("parameters.edit", json!({"name": "up", "expression": "4 mm"})).unwrap()),
+            "moved face" => drop(h.app.run("parameters.change", json!({"name": "up", "expression": "4 mm"})).unwrap()),
             "rolled back" => drop(h.app.run("timeline.roll_to", json!({"position": 2})).unwrap()),
             _ => {}
         }

@@ -147,7 +147,10 @@ pub(crate) fn commands(app: &SolveApp, d: &Dialog, edited: Vec<(String, Value)>)
             let doc = &app.session.doc;
             let st = app.session.model.state();
             let on_faces = doc.hole_points_on_faces_now(&st, f);
-            let now = on_faces.first().copied().or_else(|| doc.eval_point(at.as_ref()?).ok()).unwrap_or(position.0);
+            let written = at.as_ref().and_then(|exprs| doc.eval_point(exprs).ok());
+            // One written off its face is not on it, and keeps the point it was made at there.
+            let on_face = on_faces.first().copied().filter(|p| written.is_none_or(|w| w == position.0 || *p != position.0));
+            let now = on_face.or(written).unwrap_or(position.0);
             let on = if *position_in_component { None } else { picked_on(app, f, now) };
             let frame = match &on {
                 Some((_, frame)) => *frame,

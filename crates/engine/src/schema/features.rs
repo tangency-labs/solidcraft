@@ -1697,6 +1697,10 @@ pub struct PressPullEdit {
     pub recomputed: Option<usize>,
     /// How many features were restored from earlier results.
     pub restored: Option<usize>,
+    /// Why the feature fails to build, when the edit was kept with the feature in its failed
+    /// state (`Session::set_keep_failed_features`, #34504). Left out otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// What `solid.press_pull` returns.
