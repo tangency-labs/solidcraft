@@ -10,7 +10,6 @@ pub use bonded_support::{BondHit, BondedSupport, certify_bonded_support};
 mod optical_components;
 mod retained_separation;
 pub use closed_mesh::{OpticalShellAudit, audit_optical_shell};
-mod authored_sheet;
 mod automatic;
 mod core;
 mod film;
@@ -21,6 +20,7 @@ pub use film::{FilmPlan, render_linear_scanlines, tiled_final_host};
 mod preview_capture;
 mod prism;
 mod textured;
+use cad_geom::projected_triangle_graph as authored_sheet;
 use core::{Device, Light, Run, Studio, Triangle, V3, cross, dot, sub, vec4};
 #[doc(hidden)]
 pub use core::{LayoutCache, LayoutStats};
@@ -1112,6 +1112,9 @@ fn sheet_resources(scene: &ProductScene) -> Result<SheetResources> {
         let bytes = sheet_temporary_bytes(n).and_then(|v| u64::try_from(v).ok()).ok_or_else(overflow)?;
         result.peak_bytes = result.peak_bytes.max(bytes);
         result.work = result.work.checked_add(authored_sheet::work_bound(n).ok_or_else(overflow)?).ok_or_else(overflow)?;
+        // Six exact predicates and one marker write per triangle, no heap.
+        let planes = u64::try_from(n).ok().and_then(|n| n.checked_mul(7)).ok_or_else(overflow)?;
+        result.work = result.work.checked_add(planes).ok_or_else(overflow)?;
     }
     if result.peak_bytes != 0 {
         let bounds = scene
@@ -1130,13 +1133,15 @@ fn sheet_resources(scene: &ProductScene) -> Result<SheetResources> {
 
 fn sheet_certificate_error(error: authored_sheet::CertificateError) -> JobError {
     use authored_sheet::CertificateError;
-    let code = match error {
-        CertificateError::AllocationFailed => ErrorCode::AllocationFailed,
-        CertificateError::WorkLimit => ErrorCode::LimitExceeded,
-        CertificateError::InvalidGeometry(_) => ErrorCode::InvalidScene,
-        CertificateError::Cancelled => ErrorCode::Cancelled,
+    let (code, message) = match error {
+        CertificateError::AllocationFailed => (ErrorCode::AllocationFailed, "Penumbra authored sheet exceeds certificate scratch budget".to_owned()),
+        CertificateError::WorkLimit => (ErrorCode::LimitExceeded, "Penumbra authored sheet exhausted certificate work budget".to_owned()),
+        CertificateError::InvalidGeometry(reason) => {
+            (ErrorCode::InvalidScene, reason.replacen("projected triangle graph", "Penumbra authored sheet", 1))
+        }
+        CertificateError::Cancelled => (ErrorCode::Cancelled, "cancelled".to_owned()),
     };
-    JobError::new(code, error.to_string())
+    JobError::new(code, message)
 }
 
 fn validate_authored_sheets(scene: &ProductScene, request: &ImageRequest, o: JobOptions, workload: Workload) -> Result<bool> {
@@ -1192,7 +1197,7 @@ fn validate_authored_sheets(scene: &ProductScene, request: &ImageRequest, o: Job
                 continue;
             }
             if let Some((a, z)) = other
-                && !(0..3).any(|k| a[k] - hi[k] > 0.001 || lo[k] - z[k] > 0.001)
+                && !authored_sheet::packed_bounds_separated(lo, hi, a, z, 0.001)
             {
                 return Err(scene_error("Penumbra authored sheet bounds must be separated from other bodies"));
             }
@@ -1377,6 +1382,9 @@ fn lower_scene_profile(
         if sheet.is_some() && !optical.is_empty() {
             return Err(scene_error("Penumbra authored sheets exceed the qualified optical combination"));
         }
+        let mut source_plane = None;
+        let mut packed_plane = None;
+        let mut replay_planar = true;
         let mut sheet_vertices: Vec<SheetVertexIdentity> = Vec::new();
         if sheet.is_some() {
             let corners = body
@@ -1451,9 +1459,17 @@ fn lower_scene_profile(
                     let exact = [source.x, source.y, source.z].map(|v| if v == 0.0 { 0 } else { v.to_bits() });
                     sheet_vertices.push((key, exact));
                 }
-                if !authored_sheet::winding_matches(captured.map(|v| [v.x, v.y, v.z]), n) {
+                let source = captured.map(|v| [v.x, v.y, v.z]);
+                if !authored_sheet::winding_matches(source, n) {
                     return Err(scene_error("Penumbra authored sheet cannot preserve captured winding in packed geometry"));
                 }
+                sheet_work = sheet_work.checked_sub(6).ok_or_else(|| sheet_certificate_error(authored_sheet::CertificateError::WorkLimit))?;
+                let packed = p.map(|v| v.map(f64::from));
+                let source_reference = *source_plane.get_or_insert(source);
+                let packed_reference = *packed_plane.get_or_insert(packed);
+                replay_planar &= p.into_iter().flatten().all(|v| v == 0.0 || v.is_normal())
+                    && authored_sheet::plane_contains(packed_reference, packed)
+                    && authored_sheet::plane_contains(source_reference, source);
             }
             if dot(n, n) <= 1e-20 {
                 let restored = if extended_opaque_narrow_triangles && glass_here.is_none() && sheet.is_none() {
@@ -1517,6 +1533,20 @@ fn lower_scene_profile(
             let qualified = authored_sheet::certify(&vertices, scratch, &mut sheet_work, || cancel.is_cancelled());
             cancel.check()?;
             qualified.map_err(sheet_certificate_error)?;
+            // na.w is unused for glass.w<0; -1 is the exact planar replay
+            // certificate, not an opaque F0. All sheet primitives agree.
+            // Prevent any alias of a packed occurrence identity.
+            if replay_planar && occurrence <= (1 << 24) {
+                let writes =
+                    u64::try_from(triangles.len() - start).map_err(|_| sheet_certificate_error(authored_sheet::CertificateError::WorkLimit))?;
+                sheet_work = sheet_work.checked_sub(writes).ok_or_else(|| sheet_certificate_error(authored_sheet::CertificateError::WorkLimit))?;
+                for (i, t) in triangles[start..].iter_mut().enumerate() {
+                    if i % 1024 == 0 {
+                        cancel.check()?;
+                    }
+                    t.dielectric_f0 = -1.0;
+                }
+            }
         }
         if let Some((slot, glass)) = glass_slot.zip(glass_here) {
             let vertices: Vec<_> = triangles[start..].iter().map(|t| t.vertices).collect();
@@ -2608,7 +2638,7 @@ mod tests {
         scene.meshes.extend(std::iter::repeat_n(body, 4));
         let resources = sheet_resources(&scene)?;
         assert_eq!(resources.peak_bytes, (sheet_temporary_bytes(1).unwrap() + 5 * std::mem::size_of::<SheetBounds>()) as u64);
-        assert_eq!(resources.work, 5 * authored_sheet::work_bound(1).unwrap());
+        assert_eq!(resources.work, 5 * (authored_sheet::work_bound(1).unwrap() + 7));
         Ok(())
     }
 
@@ -2641,8 +2671,21 @@ mod tests {
             assert_eq!(packed[0].occurrence, 1);
             assert_eq!(packed[0].vertices, [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]]);
             assert_eq!(packed[0].optics_or_coat, [0.2, 0.4, 0.0, -1.5]);
+            assert_eq!(packed[0].dielectric_f0, -1.0);
             assert_eq!(packed[0].brush, [0.0; 4]);
         }
+        // The vertex fan is exactly tilted, with common source/packed plane
+        // z=(x+y)/2. Bending only the center retains a certified graph but
+        // must never grant the replay veto.
+        let mut fan = scene.clone();
+        let mesh = Arc::make_mut(&mut fan.meshes[0].mesh);
+        mesh.positions = vec![Vec3::new(0., 0., 0.), Vec3::new(2., 0., 1.), Vec3::new(2., 2., 2.), Vec3::new(0., 2., 1.), Vec3::new(1., 1., 1.)];
+        mesh.triangles = vec![[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]];
+        let packed = lower_scene(&fan, Vec3::ZERO, 4, false, &mut [], &CancelToken::default())?;
+        assert!(packed.iter().all(|t| t.dielectric_f0 == -1.0));
+        Arc::make_mut(&mut fan.meshes[0].mesh).positions[4].z += 0.25;
+        let packed = lower_scene(&fan, Vec3::ZERO, 4, false, &mut [], &CancelToken::default())?;
+        assert!(packed.iter().all(|t| t.dielectric_f0 == 0.0));
         let mut marked = scene.clone();
         marked.meshes[0].transmission = Some(t.with_shadow_transmission(true));
         let error = authored_sheet_material(&marked.meshes[0]).err().expect("marked sheet shadow must be refused");

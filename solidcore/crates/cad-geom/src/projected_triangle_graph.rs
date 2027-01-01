@@ -1,29 +1,77 @@
-//! Conservative proof for explicitly authored smooth thin optical walls.
-//! One projection axis must make this body a non-overlapping graph. A
-//! folded or multi-valued lens needs a different certificate; never drop it.
+//! Conservative, metered certificate of a single-valued graph of retained
+//! binary32 triangles. One Cartesian projection must be consistently wound,
+//! nonoverlapping and conforming. No geometric repair or renderer state.
 type V3 = [f32; 3];
 type V2 = [f64; 2];
 
 /// No cyclic repair or invented area: the unchanged packed normal must
 /// agree with original captured geometry, using the existing 12.5% vector rule.
-pub(super) fn winding_matches(source: [[f64; 3]; 3], packed_normal: [f32; 3]) -> bool {
-    let a: [f64; 3] = std::array::from_fn(|i| source[1][i] - source[0][i]);
-    let b: [f64; 3] = std::array::from_fn(|i| source[2][i] - source[0][i]);
-    let n = std::array::from_fn::<_, 3, _>(|i| a[(i + 1) % 3] * b[(i + 2) % 3] - a[(i + 2) % 3] * b[(i + 1) % 3]);
+pub fn winding_matches([p, q, r]: [[f64; 3]; 3], packed_normal: [f32; 3]) -> bool {
+    let [px, py, pz] = p;
+    let [qx, qy, qz] = q;
+    let [rx, ry, rz] = r;
+    let [ax, ay, az] = [qx - px, qy - py, qz - pz];
+    let [bx, by, bz] = [rx - px, ry - py, rz - pz];
+    let n = [ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx];
     let area: f64 = n.iter().map(|x| x * x).sum();
-    let err: f64 = n.iter().zip(packed_normal).map(|(x, y)| (x - f64::from(y)).powi(2)).sum();
+    let err: f64 = n
+        .iter()
+        .zip(packed_normal)
+        .map(|(x, y)| {
+            let d = x - f64::from(y);
+            d * d
+        })
+        .sum();
     area.is_finite() && area > 1e-20 && err.is_finite() && err < area / 64.0
 }
 
+// Bound robust's expansion arithmetic away from f64 under/overflow.
+// Unqualified coordinates simply receive no certificate; this is not
+// an admission cap. A binary64 coordinate in [2^-200,2^200] has a
+// dyadic quantum >=2^-252; triple determinants are multiples of
+// 2^-756, and their magnitude and splitter intermediates fit f64.
+fn exact_plane_range(triangle: [[f64; 3]; 3]) -> bool {
+    triangle
+        .into_iter()
+        .flatten()
+        .all(|v| v == 0.0 || (v.abs() >= 2.0f64.powi(-200) && v.abs() <= 2.0f64.powi(200)))
+}
+
+/// Exact inclusion in a nondegenerate reference plane. Call after checking
+/// winding and nondegeneracy of the source and retained triangles. An
+/// out-of-range expansion never certifies a plane.
+pub fn plane_contains(plane: [[f64; 3]; 3], triangle: [[f64; 3]; 3]) -> bool {
+    if !exact_plane_range(plane) || !exact_plane_range(triangle) {
+        return false;
+    }
+    let point = |p: [f64; 3]| robust::Coord3D {
+        x: p[0],
+        y: p[1],
+        z: p[2],
+    };
+    let [a, b, c] = plane.map(point);
+    triangle
+        .into_iter()
+        .all(|v| robust::orient3d(a, b, c, point(v)) == 0.0)
+}
+
 fn orient(a: V2, b: V2, c: V2) -> f64 {
-    let point = |p: V2| robust::Coord { x: p[0], y: p[1] };
+    let point = |[x, y]: V2| robust::Coord { x, y };
     robust::orient2d(point(a), point(b), point(c))
 }
 fn project(p: V3, axis: usize) -> V2 {
-    [f64::from(p[(axis + 1) % 3]), f64::from(p[(axis + 2) % 3])]
+    let [x, y, z] = p.map(f64::from);
+    match axis {
+        0 => [y, z],
+        1 => [z, x],
+        _ => [x, y],
+    }
 }
 fn segment_contains(a: V2, b: V2, p: V2) -> bool {
-    (0..2).all(|i| a[i].min(b[i]) <= p[i] && p[i] <= a[i].max(b[i]))
+    a.into_iter()
+        .zip(b)
+        .zip(p)
+        .all(|((lo, hi), v)| lo.min(hi) <= v && v <= lo.max(hi))
 }
 fn edge_conflict(a: V2, b: V2, c: V2, d: V2) -> bool {
     // Shared full edges are legal; consistently wound triangles must
@@ -31,34 +79,57 @@ fn edge_conflict(a: V2, b: V2, c: V2, d: V2) -> bool {
     if (a == c && b == d) || (a == d && b == c) {
         return false;
     }
-    let [u, v, w, x] = [orient(a, b, c), orient(a, b, d), orient(c, d, a), orient(c, d, b)];
-    if u.signum() != v.signum() && u != 0.0 && v != 0.0 && w.signum() != x.signum() && w != 0.0 && x != 0.0 {
+    let [u, v, w, x] = [
+        orient(a, b, c),
+        orient(a, b, d),
+        orient(c, d, a),
+        orient(c, d, b),
+    ];
+    if u.signum() != v.signum()
+        && u != 0.0
+        && v != 0.0
+        && w.signum() != x.signum()
+        && w != 0.0
+        && x != 0.0
+    {
         return true;
     }
     // T-junctions and partial collinear overlap fail; only an exact shared
     // endpoint can be a zero-area contact here.
-    [(u, a, b, c), (v, a, b, d), (w, c, d, a), (x, c, d, b)].into_iter().any(|(s, l, r, p)| s == 0.0 && segment_contains(l, r, p) && p != l && p != r)
+    [(u, a, b, c), (v, a, b, d), (w, c, d, a), (x, c, d, b)]
+        .into_iter()
+        .any(|(s, l, r, p)| s == 0.0 && segment_contains(l, r, p) && p != l && p != r)
 }
 fn strict_inside(p: V2, t: [V2; 3]) -> bool {
-    let s = [orient(t[0], t[1], p), orient(t[1], t[2], p), orient(t[2], t[0], p)];
+    let [a, b, c] = t;
+    let s = [orient(a, b, p), orient(b, c, p), orient(c, a, p)];
     s.iter().all(|v| *v > 0.0) || s.iter().all(|v| *v < 0.0)
+}
+fn edges([a, b, c]: [V2; 3]) -> [[V2; 2]; 3] {
+    [[a, b], [b, c], [c, a]]
 }
 fn compatible(a: [V3; 3], b: [V3; 3], axis: usize) -> bool {
     let x = a.map(|p| project(p, axis));
     let y = b.map(|p| project(p, axis));
+    let span = |t: [V2; 3], k: usize| {
+        t.into_iter()
+            .map(|[x, y]| if k == 0 { x } else { y })
+            .fold([f64::INFINITY, f64::NEG_INFINITY], |[l, h], v| {
+                [l.min(v), h.max(v)]
+            })
+    };
     if (0..2).any(|k| {
-        let span = |t: [V2; 3]| t.into_iter().map(|p| p[k]).fold([f64::INFINITY, f64::NEG_INFINITY], |[l, h], v| [l.min(v), h.max(v)]);
-        let [l, h] = span(x);
-        let [u, v] = span(y);
+        let [l, h] = span(x, k);
+        let [u, v] = span(y, k);
         h < u || v < l
     }) {
         return true;
     }
     let mut shared = 0;
-    for (i, p) in x.into_iter().enumerate() {
-        for (j, q) in y.into_iter().enumerate() {
+    for (p, av) in x.into_iter().zip(a) {
+        for (q, bv) in y.into_iter().zip(b) {
             if p == q {
-                if a[i] != b[j] {
+                if av != bv {
                     return false;
                 }
                 shared += 1;
@@ -71,9 +142,9 @@ fn compatible(a: [V3; 3], b: [V3; 3], axis: usize) -> bool {
     if shared == 2 {
         // With identical projected winding, an edge must be oppositely
         // directed. A same-direction duplicate edge proves overlapping area.
-        for i in 0..3 {
-            for j in 0..3 {
-                if x[i] == y[j] && x[(i + 1) % 3] == y[(j + 1) % 3] {
+        for [a, b] in edges(x) {
+            for [c, d] in edges(y) {
+                if a == c && b == d {
                     return false;
                 }
             }
@@ -82,9 +153,9 @@ fn compatible(a: [V3; 3], b: [V3; 3], axis: usize) -> bool {
     if x.into_iter().any(|p| strict_inside(p, y)) || y.into_iter().any(|p| strict_inside(p, x)) {
         return false;
     }
-    for i in 0..3 {
-        for j in 0..3 {
-            if edge_conflict(x[i], x[(i + 1) % 3], y[j], y[(j + 1) % 3]) {
+    for [a, b] in edges(x) {
+        for [c, d] in edges(y) {
+            if edge_conflict(a, b, c, d) {
                 return false;
             }
         }
@@ -93,17 +164,22 @@ fn compatible(a: [V3; 3], b: [V3; 3], axis: usize) -> bool {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum CertificateError {
+/// Refusal from the bounded graph certificate. No input geometry is changed.
+pub enum CertificateError {
+    /// Scratch allocation or representable size exceeded.
     AllocationFailed,
+    /// Deterministic work budget exhausted.
     WorkLimit,
+    /// A finite, consistently wound nonoverlapping graph could not be established.
     InvalidGeometry(&'static str),
+    /// Cancellation callback requested stop.
     Cancelled,
 }
 impl std::fmt::Display for CertificateError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::AllocationFailed => "Penumbra authored sheet exceeds certificate scratch budget",
-            Self::WorkLimit => "Penumbra authored sheet exhausted certificate work budget",
+            Self::AllocationFailed => "projected triangle graph exceeds certificate scratch budget",
+            Self::WorkLimit => "projected triangle graph exhausted certificate work budget",
             Self::InvalidGeometry(reason) => reason,
             Self::Cancelled => "cancelled",
         })
@@ -111,8 +187,12 @@ impl std::fmt::Display for CertificateError {
 }
 const MEMORY: CertificateError = CertificateError::AllocationFailed;
 const WORK: CertificateError = CertificateError::WorkLimit;
-const INVALID: CertificateError = CertificateError::InvalidGeometry("Penumbra authored sheet requires finite nonempty triangles");
-const CONFLICT: CertificateError = CertificateError::InvalidGeometry("Penumbra authored sheet has overlapping, folded or nonconforming triangles");
+const INVALID: CertificateError = CertificateError::InvalidGeometry(
+    "projected triangle graph requires finite nonempty triangles",
+);
+const CONFLICT: CertificateError = CertificateError::InvalidGeometry(
+    "projected triangle graph has overlapping, folded or nonconforming triangles",
+);
 
 struct Meter<'a, F> {
     remaining: &'a mut u64,
@@ -130,11 +210,18 @@ impl<F: FnMut() -> bool> Meter<'_, F> {
         Ok(())
     }
     fn poll(&mut self) -> Result<(), CertificateError> {
-        if (self.cancelled)() { Err(CertificateError::Cancelled) } else { Ok(()) }
+        if (self.cancelled)() {
+            Err(CertificateError::Cancelled)
+        } else {
+            Ok(())
+        }
     }
 }
 
-fn graph_axis(triangles: &[[V3; 3]], meter: &mut Meter<'_, impl FnMut() -> bool>) -> Result<usize, CertificateError> {
+fn graph_axis(
+    triangles: &[[V3; 3]],
+    meter: &mut Meter<'_, impl FnMut() -> bool>,
+) -> Result<usize, CertificateError> {
     if triangles.is_empty() {
         return Err(INVALID);
     }
@@ -146,16 +233,20 @@ fn graph_axis(triangles: &[[V3; 3]], meter: &mut Meter<'_, impl FnMut() -> bool>
     }
     for axis in 0..3 {
         meter.step()?;
-        let first = triangles[0].map(|p| project(p, axis));
-        let orientation = orient(first[0], first[1], first[2]).signum();
-        if orient(first[0], first[1], first[2]) == 0.0 {
+        let [a, b, c] = triangles
+            .first()
+            .copied()
+            .ok_or(INVALID)?
+            .map(|p| project(p, axis));
+        let orientation = orient(a, b, c).signum();
+        if orient(a, b, c) == 0.0 {
             continue;
         }
         let mut valid = true;
         for t in triangles {
             meter.step()?;
-            let p = t.map(|p| project(p, axis));
-            let s = orient(p[0], p[1], p[2]);
+            let [a, b, c] = t.map(|p| project(p, axis));
+            let s = orient(a, b, c);
             if s == 0.0 || s.signum() != orientation {
                 valid = false;
                 break;
@@ -165,7 +256,9 @@ fn graph_axis(triangles: &[[V3; 3]], meter: &mut Meter<'_, impl FnMut() -> bool>
             return Ok(axis);
         }
     }
-    Err(CertificateError::InvalidGeometry("Penumbra authored sheet must form a consistently wound single-valued surface"))
+    Err(CertificateError::InvalidGeometry(
+        "projected triangle graph must form a consistently wound single-valued surface",
+    ))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -175,15 +268,30 @@ struct Box2 {
 }
 impl Box2 {
     fn new(t: [V3; 3], axis: usize) -> Self {
-        let p = t.map(|p| project(p, axis));
-        Self { lo: std::array::from_fn(|k| p[0][k].min(p[1][k]).min(p[2][k])), hi: std::array::from_fn(|k| p[0][k].max(p[1][k]).max(p[2][k])) }
+        let [[ax, ay], [bx, by], [cx, cy]] = t.map(|p| project(p, axis));
+        Self {
+            lo: [ax.min(bx).min(cx), ay.min(by).min(cy)],
+            hi: [ax.max(bx).max(cx), ay.max(by).max(cy)],
+        }
     }
     fn join(self, b: Self) -> Self {
-        Self { lo: std::array::from_fn(|k| self.lo[k].min(b.lo[k])), hi: std::array::from_fn(|k| self.hi[k].max(b.hi[k])) }
+        let [x, y] = self.lo;
+        let [u, v] = b.lo;
+        let [xx, yy] = self.hi;
+        let [uu, vv] = b.hi;
+        Self {
+            lo: [x.min(u), y.min(v)],
+            hi: [xx.max(uu), yy.max(vv)],
+        }
     }
     fn overlaps(self, b: Self) -> bool {
         // Strict separation only: exact edge/vertex contact must reach compatible.
-        !(0..2).any(|k| self.hi[k] < b.lo[k] || b.hi[k] < self.lo[k])
+        !self
+            .hi
+            .into_iter()
+            .zip(b.lo)
+            .zip(b.hi.into_iter().zip(self.lo))
+            .any(|((h, l), (v, u))| h < l || v < u)
     }
 }
 #[derive(Clone, Copy)]
@@ -215,7 +323,7 @@ fn nodes_for(n: usize) -> Option<usize> {
 /// Peak requested certificate heap payload (conservative sum of both separate
 /// DFS stacks); excludes caller-owned input geometry and allocator overhead.
 /// All lengths and byte counts must be representable by Vec on this platform.
-pub(super) fn scratch_bytes(n: usize) -> Option<usize> {
+pub fn scratch_bytes(n: usize) -> Option<usize> {
     let d = depth(n)?;
     let bytes = n
         .checked_mul(std::mem::size_of::<Item>())?
@@ -230,12 +338,14 @@ pub(super) fn scratch_bytes(n: usize) -> Option<usize> {
 /// the tree this is bounded by 3*n*n (including small node overhead).
 /// Queries visit <= n*(2*n-1) nodes, exact tests <= n*(n-1)/2.
 /// The linear term covers scans of three projection axes, input and dispatch.
-pub(super) fn work_bound(n: usize) -> Option<u64> {
+pub fn work_bound(n: usize) -> Option<u64> {
     let n = u64::try_from(n).ok()?;
     if n == 0 {
         return None;
     }
-    n.checked_mul(n)?.checked_mul(8)?.checked_add(n.checked_mul(16)?)
+    n.checked_mul(n)?
+        .checked_mul(8)?
+        .checked_add(n.checked_mul(16)?)
 }
 
 fn reserved<T>(n: usize) -> Result<Vec<T>, CertificateError> {
@@ -246,28 +356,49 @@ fn reserved<T>(n: usize) -> Result<Vec<T>, CertificateError> {
 fn less(a: Item, b: Item, axis: usize) -> bool {
     // f64 sums of finite f32 endpoints cannot overflow. Ordinal tie-break
     // removes ambiguous ordering even for coincident projected centers.
-    let key = |x: Item| x.bounds.lo[axis] + x.bounds.hi[axis];
-    key(a).total_cmp(&key(b)).then(a.index.cmp(&b.index)).is_lt()
+    let key = |x: Item| {
+        let [lx, ly] = x.bounds.lo;
+        let [hx, hy] = x.bounds.hi;
+        if axis == 0 { lx + hx } else { ly + hy }
+    };
+    key(a)
+        .total_cmp(&key(b))
+        .then(a.index.cmp(&b.index))
+        .is_lt()
 }
 
 // Fallible deterministic middle-pivot selection. Unlike a library sort, this
 // can stop inside the partition loop. No extra storage. Bad partitions consume
 // metered work too. Final proof does not depend on tree ordering/quality.
-fn select_mid(items: &mut [Item], mid: usize, axis: usize, meter: &mut Meter<'_, impl FnMut() -> bool>) -> Result<(), CertificateError> {
+fn select_mid(
+    items: &mut [Item],
+    mid: usize,
+    axis: usize,
+    meter: &mut Meter<'_, impl FnMut() -> bool>,
+) -> Result<(), CertificateError> {
     let (mut lo, mut hi) = (0, items.len());
     while hi - lo > 1 {
         meter.step()?;
         let pivot = lo + (hi - lo) / 2;
         let last = hi - 1;
+        if pivot >= items.len() || last >= items.len() {
+            return Err(INVALID);
+        }
         items.swap(pivot, last);
-        let value = items[last];
+        let value = *items.get(last).ok_or(INVALID)?;
         let mut split = lo;
         for j in lo..last {
             meter.step()?;
-            if less(items[j], value, axis) {
+            if less(*items.get(j).ok_or(INVALID)?, value, axis) {
+                if split >= items.len() || j >= items.len() {
+                    return Err(INVALID);
+                }
                 items.swap(split, j);
                 split += 1;
             }
+        }
+        if split >= items.len() || last >= items.len() {
+            return Err(INVALID);
         }
         items.swap(split, last);
         if split == mid {
@@ -302,26 +433,46 @@ fn candidates(
     let mut items = reserved(n)?;
     for (index, t) in triangles.iter().enumerate() {
         meter.step()?;
-        items.push(Item { index, bounds: Box2::new(*t, axis) });
+        items.push(Item {
+            index,
+            bounds: Box2::new(*t, axis),
+        });
     }
     let mut nodes = reserved(nodes_for(n).ok_or(MEMORY)?)?;
-    let placeholder = Node { bounds: items[0].bounds, min_index: 0, first: 0, second: usize::MAX };
+    let placeholder = Node {
+        bounds: items.first().ok_or(INVALID)?.bounds,
+        min_index: 0,
+        first: 0,
+        second: usize::MAX,
+    };
     nodes.push(placeholder);
     let mut build = reserved(depth(n).ok_or(MEMORY)?)?;
-    build.push(BuildTask { first: 0, end: n, node: 0 });
+    build.push(BuildTask {
+        first: 0,
+        end: n,
+        node: 0,
+    });
     while let Some(task) = build.pop() {
         meter.step()?;
-        let group = &mut items[task.first..task.end];
-        let mut bounds = group[0].bounds;
-        let mut min_index = group[0].index;
-        for i in &group[1..] {
+        let group = items.get_mut(task.first..task.end).ok_or(INVALID)?;
+        let first = *group.first().ok_or(INVALID)?;
+        let mut bounds = first.bounds;
+        let mut min_index = first.index;
+        for i in group.iter().skip(1) {
             meter.step()?;
             bounds = bounds.join(i.bounds);
             min_index = min_index.min(i.index);
         }
-        let mut node = Node { bounds, min_index, first: group[0].index, second: usize::MAX };
+        let mut node = Node {
+            bounds,
+            min_index,
+            first: first.index,
+            second: usize::MAX,
+        };
         if group.len() > 1 {
-            let k = usize::from(bounds.hi[1] - bounds.lo[1] > bounds.hi[0] - bounds.lo[0]);
+            let [lx, ly] = bounds.lo;
+            let [hx, hy] = bounds.hi;
+            let k = usize::from(hy - ly > hx - lx);
             let mid = group.len() / 2;
             select_mid(group, mid, k, meter)?;
             node.first = nodes.len();
@@ -329,10 +480,18 @@ fn candidates(
             node.second = nodes.len();
             nodes.push(placeholder);
             let cut = task.first + mid;
-            build.push(BuildTask { first: cut, end: task.end, node: node.second });
-            build.push(BuildTask { first: task.first, end: cut, node: node.first });
+            build.push(BuildTask {
+                first: cut,
+                end: task.end,
+                node: node.second,
+            });
+            build.push(BuildTask {
+                first: task.first,
+                end: cut,
+                node: node.first,
+            });
         }
-        nodes[task.node] = node;
+        *nodes.get_mut(task.node).ok_or(INVALID)? = node;
     }
     drop(build);
     drop(items);
@@ -345,12 +504,14 @@ fn candidates(
         while let Some(idx) = stack.pop() {
             meter.step()?;
             stats.visits = stats.visits.checked_add(1).ok_or(WORK)?;
-            let node = nodes[idx];
+            let node = *nodes.get(idx).ok_or(INVALID)?;
             if !bounds.overlaps(node.bounds) {
                 continue;
             }
             if node.second != usize::MAX {
-                if nodes[node.first].min_index <= nodes[node.second].min_index {
+                if nodes.get(node.first).ok_or(INVALID)?.min_index
+                    <= nodes.get(node.second).ok_or(INVALID)?.min_index
+                {
                     stack.push(node.second);
                     stack.push(node.first);
                 } else {
@@ -370,13 +531,19 @@ fn candidates(
     Ok(stats)
 }
 
-pub(super) fn certify(
+/// Certify the triangle graph without repairing it. The caller owns scratch and
+/// work budgets, and can request cancellation through the supplied callback.
+pub fn certify(
     triangles: &[[V3; 3]],
     scratch_budget_bytes: usize,
     work_budget: &mut u64,
     cancelled: impl FnMut() -> bool,
 ) -> Result<(), CertificateError> {
-    let mut meter = Meter { remaining: work_budget, cancelled, until_poll: 0 };
+    let mut meter = Meter {
+        remaining: work_budget,
+        cancelled,
+        until_poll: 0,
+    };
     meter.poll()?;
     if triangles.is_empty() {
         return Err(INVALID);
@@ -386,14 +553,77 @@ pub(super) fn certify(
         return Err(MEMORY);
     }
     let axis = graph_axis(triangles, &mut meter)?;
-    candidates(triangles, axis, scratch_budget_bytes, &mut meter, |i, j| compatible(triangles[i], triangles[j], axis)).map(|_| ())
+    candidates(triangles, axis, scratch_budget_bytes, &mut meter, |i, j| {
+        triangles
+            .get(i)
+            .zip(triangles.get(j))
+            .is_some_and(|(a, b)| compatible(*a, *b, axis))
+    })
+    .map(|_| ())
+}
+
+/// Strict separating axis for already validated finite packed AABBs. Retains
+/// binary32 subtraction and strict comparison, including exact threshold ties.
+#[must_use]
+pub fn packed_bounds_separated(
+    lo: [f32; 3],
+    hi: [f32; 3],
+    other_lo: [f32; 3],
+    other_hi: [f32; 3],
+    gap: f32,
+) -> bool {
+    other_lo
+        .into_iter()
+        .zip(hi)
+        .zip(lo.into_iter().zip(other_hi))
+        .any(|((a, h), (l, z))| a - h > gap || l - z > gap)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn exact_plane_refuses_real_curvature() {
+        let p = [[0., 0., 0.], [2., 0., 1.], [2., 2., 2.]];
+        let q = [[0., 0., 0.], [2., 2., 2.], [0., 2., 1.]];
+        assert!(exact_plane_range(p) && exact_plane_range(q));
+        assert!(plane_contains(p, q));
+        assert!(plane_contains(q, p));
+        let fan = [[1., 1., 1.], [2., 2., 2.], [0., 2., 1.]];
+        assert!(plane_contains(p, fan));
+        let curved = [[0., 0., 0.], [2., 2., 2.], [0., 2., 1.0 + f64::EPSILON]];
+        assert!(!plane_contains(p, curved));
+        assert!(!exact_plane_range([[0., 0., f64::MIN_POSITIVE]; 3]));
+        assert!(!exact_plane_range([[0., 0., f64::MAX]; 3]));
+    }
+
+    #[test]
+    fn packed_bounds_gap_is_strict_at_f32_threshold() {
+        let gap = 0.001f32;
+        let above = f32::from_bits(gap.to_bits() + 1);
+        let below = f32::from_bits(gap.to_bits() - 1);
+        let lo = [-1., -1., -1.];
+        let hi = [0.; 3];
+        for trial in [below, gap, above] {
+            let other_lo = [trial, -1., -1.];
+            let other_hi = [1., 1., 1.];
+            assert_eq!(
+                packed_bounds_separated(lo, hi, other_lo, other_hi, gap),
+                trial > gap
+            );
+            assert_eq!(
+                packed_bounds_separated(other_lo, other_hi, lo, hi, gap),
+                trial > gap
+            );
+        }
+    }
     fn qualify(t: &[[V3; 3]], cancel: impl FnMut() -> bool) -> Result<(), CertificateError> {
-        certify(t, scratch_bytes(t.len()).unwrap(), &mut work_bound(t.len()).unwrap(), cancel)
+        certify(
+            t,
+            scratch_bytes(t.len()).unwrap(),
+            &mut work_bound(t.len()).unwrap(),
+            cancel,
+        )
     }
     #[test]
     fn graph_certificate() {
@@ -440,12 +670,22 @@ mod capacity_tests {
     }
     fn capture(t: &[[V3; 3]], axis: usize) -> Vec<(usize, usize)> {
         let mut rem = work_bound(t.len()).unwrap();
-        let mut meter = Meter { remaining: &mut rem, cancelled: || false, until_poll: 0 };
+        let mut meter = Meter {
+            remaining: &mut rem,
+            cancelled: || false,
+            until_poll: 0,
+        };
         let mut order = Vec::new();
-        candidates(t, axis, scratch_bytes(t.len()).unwrap(), &mut meter, |i, j| {
-            order.push((i, j));
-            true
-        })
+        candidates(
+            t,
+            axis,
+            scratch_bytes(t.len()).unwrap(),
+            &mut meter,
+            |i, j| {
+                order.push((i, j));
+                true
+            },
+        )
         .unwrap();
         order
     }
@@ -460,8 +700,13 @@ mod capacity_tests {
                 for j in i + 1..t.len() {
                     let x = t[i].map(|p| project(p, axis));
                     let y = t[j].map(|p| project(p, axis));
-                    let span =
-                        |a: [V2; 3], k: usize| a.into_iter().map(|p| p[k]).fold([f64::INFINITY, f64::NEG_INFINITY], |[l, h], v| [l.min(v), h.max(v)]);
+                    let span = |a: [V2; 3], k: usize| {
+                        a.into_iter()
+                            .map(|p| p[k])
+                            .fold([f64::INFINITY, f64::NEG_INFINITY], |[l, h], v| {
+                                [l.min(v), h.max(v)]
+                            })
+                    };
                     if !(0..2).any(|k| {
                         let [l, h] = span(x, k);
                         let [u, v] = span(y, k);
@@ -474,8 +719,22 @@ mod capacity_tests {
             assert_eq!(actual, expected);
             let all = (0..t.len()).all(|i| (i + 1..t.len()).all(|j| compatible(t[i], t[j], axis)));
             let mut rem = work_bound(t.len()).unwrap();
-            let mut meter = Meter { remaining: &mut rem, cancelled: || false, until_poll: 0 };
-            assert_eq!(candidates(t, axis, scratch_bytes(t.len()).unwrap(), &mut meter, |i, j| compatible(t[i], t[j], axis)).is_ok(), all);
+            let mut meter = Meter {
+                remaining: &mut rem,
+                cancelled: || false,
+                until_poll: 0,
+            };
+            assert_eq!(
+                candidates(
+                    t,
+                    axis,
+                    scratch_bytes(t.len()).unwrap(),
+                    &mut meter,
+                    |i, j| compatible(t[i], t[j], axis)
+                )
+                .is_ok(),
+                all
+            );
         }
     }
     #[test]
@@ -491,11 +750,27 @@ mod capacity_tests {
         let point = [[1., 1., 0.25], [2., 1., 0.], [1., 2., 0.]];
         let folded = [[1., 0., f32::from_bits(1)], [1., 1., 0.25], [0., 1., 0.]];
         let junction = [[0.5, 0.5, 0.], [1.5, 0.5, 0.], [0.5, 1.5, 0.]];
-        let one_ulp_gap = [[f32::from_bits(1.0f32.to_bits() + 1), 0., 0.], [2., 0., 0.], [1.5, 0.5, 0.]];
+        let one_ulp_gap = [
+            [f32::from_bits(1.0f32.to_bits() + 1), 0., 0.],
+            [2., 0., 0.],
+            [1.5, 0.5, 0.],
+        ];
         let m = f32::MAX;
         let huge = [[-m, -m, 0.], [m, -m, 0.], [0., m, 0.]];
-        let tiny = [[0., 0., 0.], [f32::from_bits(1), 0., 0.], [0., f32::from_bits(1), 0.]];
-        for t in [vec![a, b], vec![a, point], vec![a, b, folded], vec![a, junction], vec![a, one_ulp_gap], vec![huge, tiny], vec![a, a]] {
+        let tiny = [
+            [0., 0., 0.],
+            [f32::from_bits(1), 0., 0.],
+            [0., f32::from_bits(1), 0.],
+        ];
+        for t in [
+            vec![a, b],
+            vec![a, point],
+            vec![a, b, folded],
+            vec![a, junction],
+            vec![a, one_ulp_gap],
+            vec![huge, tiny],
+            vec![a, a],
+        ] {
             exact_pairs(&t);
         }
     }
@@ -510,7 +785,10 @@ mod capacity_tests {
         let scratch = scratch_bytes(t.len()).unwrap();
         let mut remaining = work_bound(t.len()).unwrap();
         let before = remaining;
-        assert_eq!(certify(&t, scratch - 1, &mut remaining, || false), Err(MEMORY));
+        assert_eq!(
+            certify(&t, scratch - 1, &mut remaining, || false),
+            Err(MEMORY)
+        );
         assert_eq!(remaining, before);
         assert_eq!(certify(&t, scratch, &mut remaining, || false), Ok(()));
         let used = before - remaining;
@@ -523,8 +801,14 @@ mod capacity_tests {
         assert_eq!(short, 0);
         let mut nan = t[0];
         nan[0][0] = f32::NAN;
-        assert_eq!(certify(&[nan], scratch, &mut remaining, || false), Err(INVALID));
-        assert_eq!(certify(&[], scratch, &mut remaining, || false), Err(INVALID));
+        assert_eq!(
+            certify(&[nan], scratch, &mut remaining, || false),
+            Err(INVALID)
+        );
+        assert_eq!(
+            certify(&[], scratch, &mut remaining, || false),
+            Err(INVALID)
+        );
     }
     #[test]
     fn work_units_are_independent_of_32_bit_address_width() {
@@ -552,7 +836,10 @@ mod capacity_tests {
             }
         }
         let m = u128::from(lo);
-        assert_eq!(work_bound(lo as usize), Some(u64::try_from(8 * m * m + 16 * m).unwrap()));
+        assert_eq!(
+            work_bound(lo as usize),
+            Some(u64::try_from(8 * m * m + 16 * m).unwrap())
+        );
         assert!(work_bound(hi as usize).is_none());
         let max_work = work_bound(lo as usize).unwrap();
         assert_eq!(max_work.checked_add(u64::MAX - max_work), Some(u64::MAX));
@@ -577,26 +864,67 @@ mod capacity_tests {
         let repeated = vec![t[0]; 1024];
         let axis = 2;
         let mut rem = 1024;
-        let mut meter = Meter { remaining: &mut rem, cancelled: || false, until_poll: 0 };
-        assert_eq!(candidates(&repeated, axis, scratch_bytes(repeated.len()).unwrap(), &mut meter, |_, _| true), Err(WORK));
+        let mut meter = Meter {
+            remaining: &mut rem,
+            cancelled: || false,
+            until_poll: 0,
+        };
+        assert_eq!(
+            candidates(
+                &repeated,
+                axis,
+                scratch_bytes(repeated.len()).unwrap(),
+                &mut meter,
+                |_, _| true
+            ),
+            Err(WORK)
+        );
         let mut rem = work_bound(repeated.len()).unwrap();
-        assert_eq!(certify(&repeated, scratch_bytes(repeated.len()).unwrap(), &mut rem, || false), Err(CONFLICT));
+        assert_eq!(
+            certify(
+                &repeated,
+                scratch_bytes(repeated.len()).unwrap(),
+                &mut rem,
+                || false
+            ),
+            Err(CONFLICT)
+        );
     }
     #[test]
     fn hardware_capacity_counts_and_shared_budget() {
-        let specs = [(32usize, 64usize, 4096usize), (96, 96, 18186), (90, 90, 15908), (142, 141, 40000)];
+        let specs = [
+            (32usize, 64usize, 4096usize),
+            (96, 96, 18186),
+            (90, 90, 15908),
+            (142, 141, 40000),
+        ];
         // This is a conservative phase budget derived from actual counts,
         // not a renderer limit or a GPU admission simulation.
-        let mut rem = specs.iter().map(|(_, _, n)| work_bound(*n).unwrap()).try_fold(0u64, u64::checked_add).unwrap();
-        let shared_scratch = specs.iter().map(|(_, _, n)| scratch_bytes(*n).unwrap()).max().unwrap();
+        let mut rem = specs
+            .iter()
+            .map(|(_, _, n)| work_bound(*n).unwrap())
+            .try_fold(0u64, u64::checked_add)
+            .unwrap();
+        let shared_scratch = specs
+            .iter()
+            .map(|(_, _, n)| scratch_bytes(*n).unwrap())
+            .max()
+            .unwrap();
         for (w, h, n) in specs {
             let t = curve(w, h, n);
             assert_eq!(t.len(), n);
             let mut local = work_bound(n).unwrap();
             let start = Instant::now();
-            let mut meter = Meter { remaining: &mut local, cancelled: || false, until_poll: 0 };
+            let mut meter = Meter {
+                remaining: &mut local,
+                cancelled: || false,
+                until_poll: 0,
+            };
             let axis = graph_axis(&t, &mut meter).unwrap();
-            let stats = candidates(&t, axis, scratch_bytes(n).unwrap(), &mut meter, |i, j| compatible(t[i], t[j], axis)).unwrap();
+            let stats = candidates(&t, axis, scratch_bytes(n).unwrap(), &mut meter, |i, j| {
+                compatible(t[i], t[j], axis)
+            })
+            .unwrap();
             let elapsed = start.elapsed().as_secs_f64() * 1000.;
             let used = work_bound(n).unwrap() - local;
             let prev = rem;
