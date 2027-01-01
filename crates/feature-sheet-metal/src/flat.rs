@@ -108,7 +108,7 @@ pub use bead::{
     BeadAgainst, BeadRefusal, CREASE_TOL, MIN_BEAD_RADIUS, MIN_BEND_RISE, bead_against, bead_flank_angle, bead_footprint, bead_form, bead_note,
     bead_outline, line_in_chart, segment_in_region,
 };
-pub use contour::{ContourRefusal, offset_closed_contour, offset_contour};
+pub use contour::{ContourRefusal, contour_line_too_short, offset_closed_contour, offset_contour};
 pub use corner_tail::{
     CornerTailParent, CornerTailWithHistory, retarget_corner_tail, retarget_corner_tail_with_history, set_back_past, set_back_past_to_line,
     set_back_past_to_line_with_history, set_back_past_with_history,

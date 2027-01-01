@@ -71,6 +71,7 @@ pub use crate::route::anchor_past_outer_sharp;
 pub use crate::route::bead_against;
 pub use crate::route::bead_flank_angle;
 pub use crate::route::bead_footprint;
+pub use crate::route::contour_line_too_short;
 pub use crate::route::crossings;
 pub use crate::route::curve_through;
 pub use crate::route::cut_holes;

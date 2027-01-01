@@ -6361,9 +6361,10 @@ impl SurfaceSheet {
     /// the notes returned say so, one for each such arc drawn at another radius than `rule`'s.
     /// Where two pieces meet, the sheet runs on across a seam where their ways there are one,
     /// within `SMOOTH` as Convert reads a body's faces; anywhere else it bends at the rule's
-    /// radius, the corner its virtual sharp. Its other edges, the
-    /// profile's two long edges and its two ends, are free. And its folded body, built as every
-    /// sheet is (see [`SurfaceSheet::build`]). `feature` is the contour flange, `curves` the
+    /// radius, the corner its virtual sharp, and a line shorter than the bends at its ends need is
+    /// refused, naming it. Its other edges, the profile's two long edges and its two ends, are
+    /// free. And its folded body, built as every sheet is (see [`SurfaceSheet::build`]).
+    /// `feature` is the contour flange, `curves` the
     /// sketch curve each piece was drawn on and the piece's key: the curve's id, with the piece's
     /// place on it where it was drawn in several (`s3.2`); each panel's key is the feature's and
     /// its piece's (see [`PanelMade::Contour`]).
@@ -6416,14 +6417,40 @@ impl SurfaceSheet {
         if !(depth.is_finite() && depth >= 0.0 && depth <= rule.thickness) {
             return err("the contour flange's profile lies outside the sheet's thickness");
         }
-        let segs = &*offset_profile(segs, depth, rule.thickness, flip)?;
+        // A line shorter than its bends need would have them run through each other: the layout takes
+        // each bend's band off the line's panel by itself and leaves nothing of it, and the part
+        // built then no longer follows the sketch (#44468).
+        let too_short = |segs: &[Seg2], curves: &[(String, String)], depth: f64, measured: &str| {
+            let short = solidcraft_feature_sheet_metal::contour_line_too_short(segs, depth, rule.thickness, rule.bend_radius, flip, SMOOTH)?;
+            let line = curves.get(short.at).map_or("", |(c, _)| c.as_str());
+            Some(DocError::Invalid(if short.needed.is_infinite() {
+                format!("the contour line after `{line}` runs straight back along it: no bend joins them")
+            } else {
+                format!(
+                    "the contour line `{line}`{measured} is {} mm long, but the bends at its ends need {} mm",
+                    crate::eval::show_mm(short.length),
+                    crate::eval::show_mm(short.needed)
+                )
+            }))
+        };
+        let short_as_drawn = too_short(segs, curves, depth, "");
+        let segs = match offset_profile(segs, depth, rule.thickness, flip) {
+            Ok(segs) => segs,
+            Err(e) => return Err(short_as_drawn.unwrap_or(e)),
+        };
         // An arc drawn between two lines, short of `ROLL_FROM` thicknesses inside, is a bend drawn
         // in (#34077): the lines run on to their virtual sharp and bend there at the rule's radius,
         // as Convert bends a cylinder modelled between two planes, so a contour comes out as its
         // walls converted would. Any other arc is a roll that keeps its radius, and so is one that
         // turns past `DRAWN_BEND_TURNS`, which Convert still bends.
-        let (segs, curves, drawn_in) = drawn_bends(segs, curves, rule.thickness, flip);
+        let (segs, curves, drawn_in) = drawn_bends(&segs, curves, rule.thickness, flip);
         let (segs, curves) = (&*segs, &*curves);
+        // Beside a bend drawn in, a line has the room up to the virtual sharp, and that bend needs
+        // its share of it: the lines are measured as they bend, on the sheet's face.
+        let short = if drawn_in.is_empty() { short_as_drawn } else { too_short(segs, curves, 0.0, ", measured to the sharp corners of its bends,") };
+        if let Some(e) = short {
+            return Err(e);
+        }
         // A symmetric flange runs `width` each way across the plane: from a plane a width back.
         let back = Plane { origin: plane.origin - plane.normal() * width, x: plane.x, y: plane.y };
         let (plane, width) = if symmetric { (&back, width * 2.0) } else { (plane, width) };
