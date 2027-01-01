@@ -1987,7 +1987,7 @@
     "ui.weld.notice.lost": "Ивица 2 недостаје. Вар задржава последњи облик и и даље се рачуна.",
     "ui.weld.notice.row_end_gap": "Крајња тачка реда лежи {value} mm од краја своје ивице, испод {passes} mm (1.25 d, {source}).",
     "ui.weld.notice.row_inset": "Тачке реда леже {value} mm унутра од ивице, испод {passes} mm (1.25 d, {source}).",
-    "ui.weld.notice.row_past_joint": "{built} од {saved} дужина стаје на спој (дуг {length} mm): остале би почеле после његовог краја.",
+    "ui.weld.notice.row_past_joint": "{built} од {saved} дужина стаје на спој {joint} (дуг {length} mm): остале би почеле после његовог краја.",
     "ui.weld.notice.row_spacing": "Тачке реда су међусобно удаљене {value} mm, испод {passes} mm (16 t, {source}).",
     "ui.weld.notice.said_plate_steps": "Плоча се увлачи на крају споја, где тражена величина не стаје: сваки део споја има сопствени вар, са сопственим бројем и симболом, у траженој величини или највећој која стаје. Величине: {sizes}.",
     "ui.weld.notice.said_spot_gap_rule": "радионичко правило: ниједан стандард не даје размак",

@@ -138,8 +138,8 @@ pub use crate::model_ref::{
     AngleArm, AxisLine, BodyPoint, Candidate, CentrePoint, CrossingPoint, EdgeCrossing, EdgeEnd, Extreme, IntersectionPoint, LineIntersection,
     ModelEdge, ModelFace, ModelLine, ModelPoint, Reference, Status,
 };
-use crate::name_lookup::{BodyEdges, EdgeMatch, face_has_name, faces_with_stem};
-use crate::naming::{face_name_exact, face_names};
+use crate::name_lookup::{BodyEdges, EdgeMatch, edges_between_named_faces, face_has_name, faces_with_stem};
+use crate::naming::{face_name_exact, face_names, strip_piece};
 use crate::persistent_name::{Base, EdgeName, FaceName, FeatureId, MAX_NAME_LEN, Rounds};
 use crate::{
     DocError, Document, MAX_PLACEMENT_DEPTH, Mat, Model, ModelBody, ModelState, Result, apply_point, apply_vector, ids, map_plane, mat_inverse,
@@ -516,6 +516,10 @@ pub struct Dimension {
     /// dimension saved before then, so an older drawing draws as it did.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub extension_from_point: bool,
+    /// Its extension lines start beside the round of a rounded corner, as before #44296, not past it:
+    /// set only on a dimension saved before then, so an older drawing draws as it did.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub extension_beside_round: bool,
 }
 
 impl Dimension {
@@ -2055,14 +2059,110 @@ impl Document {
     /// `path`, or empty when it is the placement body `b` has without one (its component's first
     /// occurrence, through its parents' first ones), so that both ways to name it are one.
     fn own_path(&self, b: &ModelBody, path: &[u64]) -> Vec<u64> {
-        let mut component = self.model_body_component(b);
+        if self.in_own_place(self.model_body_component(b), path, 0) { Vec::new() } else { path.to_vec() }
+    }
+
+    /// Whether the placement `path` has the bodies of `component` where they are in component `within`
+    /// without a path: through `component`'s first occurrence and its parents' first ones, up to
+    /// `within`, wherever that is placed itself.
+    fn in_own_place(&self, mut component: u64, path: &[u64], within: u64) -> bool {
         for id in path.iter().rev() {
+            if component == within {
+                return true;
+            }
             match self.occurrence_of(component) {
                 Some(first) if first.id == *id => component = first.parent,
-                _ => return path.to_vec(),
+                _ => return false,
             }
         }
-        if component == 0 { Vec::new() } else { path.to_vec() }
+        component == within
+    }
+
+    /// Whether `part`, found for a reference that component `saved_in` saved without a placement, is
+    /// the face or edge `asked` (#36555). What is saved in a part is on each placement of it. What an
+    /// assembly saves for a part it places is on that place alone, wherever the assembly is placed.
+    pub fn is_part_at(&self, model: &Model, part: &ReferencePart, saved_in: u64, asked: &ReferencePart) -> bool {
+        let state = model.state();
+        (part.body, part.edge, part.index) == (asked.body, asked.edge, asked.index)
+            && (asked.path.is_empty()
+                || state.bodies.get(asked.body).is_some_and(|b| self.in_own_place(self.model_body_component(b), &asked.path, saved_in)))
+    }
+
+    /// Whether what component `saved_in` saved without a placement, on a body of component `owner`, is
+    /// at the placement `path` (#36555): [`Document::is_part_at`]'s rule, for a face or an edge the model
+    /// doesn't have any more. With the feature that made the body deleted no `owner` is known, and the
+    /// component that `path` places is taken for it. False for a path that is no placement now.
+    pub fn is_saved_at(&self, owner: Option<u64>, saved_in: u64, path: &[u64]) -> bool {
+        let Some(last) = path.last() else { return true };
+        let placed = self.occurrences.iter().find(|o| o.id == *last).map(|o| o.component);
+        self.placement_frame(path).is_ok()
+            && placed.is_some_and(|component| owner.is_none_or(|owner| owner == component) && self.in_own_place(component, path, saved_in))
+    }
+
+    /// Every face or edge `reference` finds on `model` (#36555): the one [`Document::reference_shape`]
+    /// gives, or each piece of a face or an edge that later features cut. Only a name without a number
+    /// has pieces, since a numbered one is one piece of several. Empty when nothing is found, and for a
+    /// point.
+    pub fn reference_parts(&self, model: &Model, reference: Reference<'_>) -> Vec<ReferencePart> {
+        if let Some((part, _)) = self.reference_shape(model, reference) {
+            return vec![part];
+        }
+        let (name, origin_feature, path) = match reference {
+            Reference::Face(face) => (&face.name, face.origin_feature, &face.path),
+            Reference::Edge(edge) => (&edge.name, edge.origin_feature, &edge.path),
+            Reference::Point(_) => return Vec::new(),
+        };
+        let lookup = Lookup::new(self, model);
+        let Ok((body, _)) = lookup.body(reference.body(), origin_feature, path) else { return Vec::new() };
+        let Some(b) = lookup.state.bodies.get(body) else { return Vec::new() };
+        let edge = matches!(reference, Reference::Edge(_));
+        let pieces = match edge {
+            true => edges_between_named_faces(b, name),
+            false if strip_piece(name) == name => faces_named(b, name).0,
+            false => Vec::new(),
+        };
+        pieces.into_iter().map(|index| ReferencePart { body, path: self.own_path(b, path), edge, index }).collect()
+    }
+
+    /// The faces and edges that stand for the same thing as the one `reference` finds on `model`, that
+    /// one with them, or each piece of it (#36555). Someone who asks about a hole's wall also means
+    /// what is saved on its rim, such as its diameter. Read off the body's exact surfaces, curves and
+    /// topology:
+    ///
+    /// - a cylinder or cone face, with the circles and arcs that bound it (a keyed bore's too);
+    /// - a circle or an arc, with the cylinder and cone faces it bounds and their other circles;
+    /// - a wall or a rim of one whole round hole or boss, with all its walls and rims
+    ///   ([`solidcraft_kernel::like_features`]);
+    /// - any other face or edge, alone: a hole's rim on a flat face is the hole's, not the face's.
+    ///
+    /// Empty when `reference` isn't found, and for a point.
+    pub fn feature_parts(&self, model: &Model, reference: Reference<'_>) -> Vec<ReferencePart> {
+        let pieces = self.reference_parts(model, reference);
+        let Some(asked) = pieces.first().cloned() else { return Vec::new() };
+        let state = model.state();
+        let Some(b) = state.bodies.get(asked.body) else { return pieces };
+        let picked: BTreeSet<usize> = pieces.iter().map(|piece| piece.index).collect();
+        let topology = b.body.topology();
+        let circle = |e: &usize| matches!(b.body.edge_curve_kind(*e), EdgeCurveKind::Circle { .. });
+        let round =
+            |f: &usize| matches!(face_surface_kind(&b.body, *f), FaceSurfaceKind::Analytic(FaceSurface::Cylinder { .. } | FaceSurface::Cone { .. }));
+        let mut faces: BTreeSet<usize> = match asked.edge {
+            true => picked.iter().copied().filter(circle).flat_map(|e| topology.edge_faces(e)).filter(round).collect(),
+            false => picked.iter().copied().filter(round).collect(),
+        };
+        let bounds = |f: &usize| topology.face_edge_loops(*f).into_iter().flatten().flatten().map(|(e, _)| e as usize).filter(circle);
+        let mut edges: BTreeSet<usize> = faces.iter().flat_map(bounds).collect();
+        // A body the kernel can't group keeps what its own faces and edges say.
+        for whole in solidcraft_kernel::like_features(&b.body).into_iter().flatten().flatten() {
+            let held = if asked.edge { &whole.rims } else { &whole.faces };
+            if held.iter().any(|index| picked.contains(index)) {
+                faces.extend(whole.faces);
+                edges.extend(whole.rims);
+            }
+        }
+        if asked.edge { &mut edges } else { &mut faces }.extend(picked);
+        let part = |edge: bool, index: usize| ReferencePart { body: asked.body, path: asked.path.clone(), edge, index };
+        faces.iter().map(|f| part(false, *f)).chain(edges.iter().map(|e| part(true, *e))).collect()
     }
 
     /// The flat face `pick` names, found as [`Document::face_reference`] finds it: a point of its
@@ -3580,8 +3680,9 @@ impl<'a> Lookup<'a> {
             Err(why) => (None, Some(why)),
         };
         let shows = if own.is_plain() { followed.clone().unwrap_or_default() } else { own };
+        let tolerance_number = drawing.tolerance_number_format();
         let (mut text, mut tolerance, mut warnings) =
-            resolve_display(d, shows.tolerance.as_ref(), measured, label, bare.as_deref(), unit, units, format);
+            resolve_display(d, shows.tolerance.as_ref(), measured, label, bare.as_deref(), unit, units, format, tolerance_number);
         warnings.extend(unfollowed);
         if let (Some(theirs), Some(from)) = (&followed, &d.tolerance_from)
             && *theirs != shows
@@ -5464,7 +5565,8 @@ pub fn in_role(role: DimensionRole, text: String) -> String {
 /// Formats `d`'s displayed text with `shown`, the tolerance it shows, an optional structured ISO
 /// 129-1 tolerance layout, and any warnings from `measured` and `label` in `units`. `after` is what
 /// follows its `bare` number, the unit's sign ([`unit_after`]): it stands once, after a numeric
-/// tolerance (`80 ±0.1 mm`) and before a fit (`80 mm H7`).
+/// tolerance (`80 ±0.1 mm`) and before a fit (`80 mm H7`). A tolerance's own numbers are in
+/// `tolerance_number`.
 fn resolve_display(
     d: &Dimension,
     shown: Option<&DimensionTolerance>,
@@ -5474,6 +5576,7 @@ fn resolve_display(
     after: &str,
     units: &str,
     format: LengthFormat,
+    tolerance_number: NumberFormat,
 ) -> (Option<String>, Option<ResolvedTolerance>, Vec<String>) {
     let number = bare.map(|bare| format!("{bare}{after}"));
     let number = number.as_deref();
@@ -5503,13 +5606,8 @@ fn resolve_display(
         DimensionTolerance::PlusMinus { plus, minus } => {
             let decimals = if is_angle { d.decimals } else { nominal_places(m.value, units, d.decimals, format) };
             let tol_decimals = tolerance_places(decimals, [*plus, *minus], display_scale);
-            let style = DimensionStyle {
-                unit: unit.into(),
-                number: NumberFormat::default(),
-                decimals,
-                tolerance_decimals: tol_decimals,
-                repeat: Repeat::Times,
-            };
+            let style =
+                DimensionStyle { unit: unit.into(), number: tolerance_number, decimals, tolerance_decimals: tol_decimals, repeat: Repeat::Times };
             let tol_enum = if is_symmetric(*plus, *minus) {
                 Tolerance::Symmetric { deviation: *plus }
             } else {
@@ -5571,7 +5669,7 @@ fn resolve_display(
             let tol_decimals = tolerance_places(d.decimals, [*upper, *lower], display_scale);
             let style = DimensionStyle {
                 unit: unit.into(),
-                number: NumberFormat::default(),
+                number: tolerance_number,
                 decimals: d.decimals,
                 tolerance_decimals: tol_decimals,
                 repeat: Repeat::Times,

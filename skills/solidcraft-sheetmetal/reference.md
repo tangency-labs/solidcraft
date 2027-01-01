@@ -34,6 +34,7 @@ Without `profiles`, nested loops alternate material and holes, as for Extrude: a
 an outline is a hole, and a loop inside that hole is material again. Explicit `profiles: "all"`
 includes every profile and fills those holes; explicit profile picks select only those regions.
 Contour: `sketch`, `curves` (an open chain of lines and tangent arcs), `distance`, `rule?`, `flip?`, `reverse?`.
+A line shorter than the bends at its ends need is refused: ``the contour line `l2` is 5 mm long, but the bends at its ends need 6.5 mm``.
 Edge: `edges`, `height`, `angle?` (default 90°), `radius?` (default: the rule's), `height_from?`
 (`outer`|`inner`|`tangent`), `position?` (`inside`|`outside`|`middle`|`material_outside`|
 `tangent`), `offset?` (a length: the bend moves that far out past its position, in where negative),

@@ -2439,6 +2439,57 @@ mod tests {
         assert!(h.app.dialog.is_none() && h.app.session.doc.feature(plain).is_none(), "no question for a sketch no image follows");
     }
 
+    /// A flange and an extrude share a sketch an image follows. Deleting both takes the sketch with
+    /// the last one, so the card names the image though neither feature alone would (#24348). In
+    /// the order that leaves the sketch in the design, nothing is asked.
+    #[test]
+    fn deleting_the_last_users_of_a_sketch_names_the_canvas_that_follows_it() {
+        for (takes_sketch, order) in [(true, ["Copy", "Lip"]), (false, ["Lip", "Copy"])] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.preferences.language = "en".into();
+            h.app.home.open = false;
+            let image = canvas(&mut h);
+            let mut run = |id: &str, params: serde_json::Value| h.app.run(id, params).unwrap_or_else(|e| panic!("{id}: {e}"));
+            run("sketch.create", json!({"plane": "XY", "name": "Base"}));
+            run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+            run("sketch.finish", json!({}));
+            run("sheet.flange", json!({"sketch": "Base"}));
+            run("sheet.flange", json!({"edges": [[50, 0, 2.5]], "height": 20, "profile_sketch": true, "name": "Lip"}));
+            run("solid.extrude", json!({"sketch": "Lip Profile", "distance": 1, "operation": "new_body", "name": "Copy"}));
+            let sketch = h.app.session.doc.find_feature("Lip Profile").unwrap().id;
+            let points: Vec<_> = h.app.session.doc.sketch(sketch).unwrap().points.iter().map(|p| p.id.clone()).collect();
+            let anchor = json!({"sketch": sketch, "bottom_left": points[1], "bottom_right": points[2]});
+            h.app.run("canvas.edit", json!({"canvas": image, "anchor": anchor})).unwrap();
+            let ids = order.map(|name| h.app.session.doc.find_feature(name).unwrap().id).to_vec();
+
+            crate::timeline::delete_features(&mut h.app, ids);
+            h.frames(3);
+            let asked = match h.app.dialog.as_ref().map(|d| &d.kind) {
+                Some(crate::dialogs::Kind::ConfirmDelete { canvases, .. }) => canvases.len(),
+                _ => 0,
+            };
+            assert_eq!(asked, usize::from(takes_sketch), "{order:?}");
+            if takes_sketch {
+                h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+                h.frames(2);
+            }
+            assert!(h.app.session.doc.find_feature("Lip").is_none() && h.app.session.doc.find_feature("Copy").is_none());
+            assert_eq!(h.app.session.doc.feature(sketch).is_none(), takes_sketch, "{order:?}");
+        }
+    }
+
+    /// The card has no scroll bar, so many images, or long names, are cut short in it.
+    #[test]
+    fn the_delete_question_stays_short_with_many_canvases() {
+        crate::i18n::install();
+        let names: Vec<String> = (1..=300).map(|n| format!("Scan {n} {}", "long name ".repeat(30))).collect();
+        let said = crate::delete::lost_canvases(&names);
+        assert!(said.contains("Scan 6 ") && !said.contains("Scan 7 ") && said.contains("294"), "{said}");
+        assert!(said.chars().count() < 400, "{said}");
+        let few = crate::delete::lost_canvases(&["Front".to_string(), "Side".to_string()]);
+        assert!(few.ends_with("Front, Side"), "{few}");
+    }
+
     #[test]
     fn trace_region_asks_for_a_click_then_the_tolerance() {
         let mut h = crate::scenario::Harness::new();

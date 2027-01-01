@@ -1,0 +1,44 @@
+{
+  "en": {
+    "weld_export.built": "Built",
+    "weld_export.converted": "Converted to Bodies",
+    "weld_export.not_built": "Not Built",
+    "weld_export.suppressed": "Suppressed",
+    "weld_export.with_status": "Weld List with Status…"
+  },
+  "ar": {
+    "weld_export.built": "مبني",
+    "weld_export.converted": "محوَّل إلى أجسام",
+    "weld_export.not_built": "غير مبني",
+    "weld_export.suppressed": "موقوف",
+    "weld_export.with_status": "قائمة اللحامات مع الحالة…"
+  },
+  "he": {
+    "weld_export.built": "נבנה",
+    "weld_export.converted": "הומר לגופים",
+    "weld_export.not_built": "לא נבנה",
+    "weld_export.suppressed": "מושבת",
+    "weld_export.with_status": "רשימת ריתוכים עם מצב…"
+  },
+  "ja": {
+    "weld_export.built": "作成済み",
+    "weld_export.converted": "ボディに変換済み",
+    "weld_export.not_built": "作成不可",
+    "weld_export.suppressed": "抑制中",
+    "weld_export.with_status": "状態付き溶接リスト…"
+  },
+  "vi": {
+    "weld_export.built": "Đã dựng",
+    "weld_export.converted": "Đã chuyển thành khối",
+    "weld_export.not_built": "Chưa dựng được",
+    "weld_export.suppressed": "Đã tắt",
+    "weld_export.with_status": "Danh sách mối hàn kèm trạng thái…"
+  },
+  "zh": {
+    "weld_export.built": "已建立",
+    "weld_export.converted": "已转换为实体",
+    "weld_export.not_built": "未建立",
+    "weld_export.suppressed": "已抑制",
+    "weld_export.with_status": "含状态的焊缝清单…"
+  }
+}
