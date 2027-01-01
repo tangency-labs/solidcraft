@@ -1183,7 +1183,7 @@ mod tests {
         assert!(checks.cancelling());
         assert_eq!(checks.progress().map(|p| p.cancelled), Some(true));
         assert!(checks.is_running(), "the worker finishes its step first");
-        shared.finish(Settled { issues: Arc::default(), stopped: true, heals: None });
+        shared.finish(Settled { issues: Arc::default(), stopped: true, heals: None, gave_up: false });
         assert!(!checks.is_running());
         assert_eq!(checks.progress(), None, "an ended run has no progress");
     }
