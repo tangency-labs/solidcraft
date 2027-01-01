@@ -91,6 +91,9 @@ struct Lists {
     grown: Vec<String>,
 }
 
+/// A delete that was checked, as its command, and the design's revision at the check.
+type Checked = ((&'static str, Value), u64);
+
 /// The Delete window's own state; what is picked is in the dialog's one input.
 #[derive(Clone, Debug)]
 pub struct Form {
@@ -116,9 +119,9 @@ pub struct Form {
     read: Option<u64>,
     /// The feature this window lights in the view, which it puts out again.
     lit: Option<u64>,
-    /// The delete whose check the window was opened with, and the design's revision then: the lists
-    /// shown are that one's until something in the window or the design changes.
-    checked: Option<((&'static str, Value), u64)>,
+    /// The delete the lists are of, and the design's revision then. None where they are of none:
+    /// emptied, or not read yet.
+    checked: Option<Checked>,
 }
 
 impl Form {
@@ -169,9 +172,10 @@ fn maker_of_face(s: &Session, world: &ModelState, body: &str, index: usize, at: 
     named.or_else(|| crate::dialogs::feature_of_face(s, body, index, at))
 }
 
-/// The face an edge stands for: of the two beside it, the one a later feature made (a hole's wall
-/// for its rim, the round for a round's edge). None where one feature made both.
-fn face_of_edge(s: &Session, world: &std::sync::Arc<ModelState>, body: &str, index: usize) -> Option<Sel> {
+/// The face an edge stands for, by its place in its body: of the two beside it, the one a later
+/// feature made (a hole's wall for its rim, the round for a round's edge). None where one feature
+/// made both.
+fn face_beside(s: &Session, world: &ModelState, body: &str, index: usize) -> Option<usize> {
     let b = world.body(body)?;
     let mesh = b.mesh();
     let names = solidcraft_engine::doc::naming::face_names(b);
@@ -184,14 +188,23 @@ fn face_of_edge(s: &Session, world: &std::sync::Arc<ModelState>, body: &str, ind
     let latest = beside.iter().map(|(_, at)| *at).max()??;
     let mut of_latest = beside.iter().filter(|(_, at)| *at == Some(latest));
     let (face, _) = of_latest.next()?;
-    if of_latest.next().is_some() {
-        return None;
-    }
-    // On the face itself: the middle of a hole's wall is on its axis, where another face is nearer.
-    let near = mesh.edges.get(index).map(|line| selection::polyline_mid(line));
-    let on_face = near.and_then(|near| b.body.face_point_clear_of_edges(*face, near, b.body.size() * 1e-2).ok().flatten());
-    let point = on_face.or_else(|| crate::canvas::face_middle(world, body, *face))?;
-    Some(Sel::Face { body: body.to_string(), index: *face, point })
+    of_latest.next().is_none().then_some(*face)
+}
+
+/// The pick of the face an edge stands for ([`face_beside`]), near the edge. None as well where no
+/// point picks that face alone: a pick of another face would delete that one.
+fn face_of_edge(s: &Session, world: &ModelState, body: &str, index: usize) -> Option<Sel> {
+    let face = face_beside(s, world, body, index)?;
+    let b = world.body(body)?;
+    let near = b.mesh().edges.get(index).map(|line| selection::polyline_mid(line));
+    let clear = near.and_then(|near| b.body.face_point_clear_of_edges(face, near, b.body.size() * 1e-2).ok().flatten());
+    let point = picks_face(&b.body, face, clear).or_else(|| picks_face(&b.body, face, b.body.point_inside_face(face).ok()))?;
+    Some(Sel::Face { body: body.to_string(), index: face, point })
+}
+
+/// `point` where a pick there finds face `face` of `body`, as the delete looks it up again.
+pub(crate) fn picks_face(body: &solidcraft_engine::kernel::Body, face: usize, point: Option<Vec3>) -> Option<Vec3> {
+    point.filter(|point| matches!(body.face_at_point(*point), Ok(Some(found)) if found == face))
 }
 
 /// The sketch a pick outside the sketch being edited is in.
@@ -268,12 +281,12 @@ fn derive(s: &Session, to: What, picks: &[Sel]) -> Vec<Sel> {
                     vec![id]
                 } else {
                     let face = match sel {
-                        Sel::Edge { body, index, .. } => face_of_edge(s, &world, body, *index),
-                        Sel::Face { .. } => Some(sel.clone()),
+                        Sel::Edge { body, index, point } => face_beside(s, &world, body, *index).map(|face| (body, face, *point)),
+                        Sel::Face { body, index, point } => Some((body, *index, *point)),
                         _ => None,
                     };
                     match face {
-                        Some(Sel::Face { body, index, point }) => maker_of_face(s, &world, &body, index, point).into_iter().collect(),
+                        Some((body, index, point)) => maker_of_face(s, &world, body, index, point).into_iter().collect(),
                         _ => bodies_of(s, &world, sel).iter().filter_map(|name| world.body(name)).map(|b| b.feature).collect(),
                     }
                 };
@@ -597,8 +610,7 @@ fn choose(s: &Session, d: &mut Dialog, to: What) {
     form.what = to;
     form.action = None;
     form.with_failing = false;
-    form.lists = Lists::default();
-    form.read = None;
+    (form.lists, form.read, form.checked) = (Lists::default(), None, None);
     form.derived.clone_from(&next);
     *input = to.input();
     input.items = next;
@@ -662,19 +674,17 @@ pub(crate) fn ready(app: &SolveApp, d: &Dialog) -> bool {
     matches!(answer(app, d), Some(Ok(())))
 }
 
-/// Why the window `d` can't be answered with its button now (`ui.confirm`): nothing is picked, what
-/// is picked can't go, or its check isn't in. The check it was opened with counts too.
+/// Why the window `d` can't be answered now (`ui.confirm`): nothing is picked, what is picked can't
+/// go, or the lists, which `ui.confirm` reports, aren't those of what is picked.
 pub(crate) fn not_yet(app: &SolveApp, d: &Dialog) -> Result<(), String> {
     let Kind::Delete(form) = &d.kind else { return Ok(()) };
     let items = d.inputs.first().map(|i| i.items.as_slice()).unwrap_or_default();
     let asked = command(app, form, items)?;
-    if form.checked.as_ref().is_some_and(|(checked, revision)| *checked == asked && *revision == app.session.revision) {
-        return Ok(());
+    if let Some(Err(why)) = answer(app, d) {
+        return Err(why.to_string());
     }
-    match answer(app, d) {
-        Some(answer) => answer.map_err(str::to_string),
-        None => Err("the Delete window is still checking what goes with this".into()),
-    }
+    let listed = form.checked.as_ref().is_some_and(|(checked, revision)| *checked == asked && *revision == app.session.revision);
+    if listed { Ok(()) } else { Err("the Delete window is still checking what goes with this".into()) }
 }
 
 /// The rows of one list, as the shared named rows take them.
@@ -706,9 +716,10 @@ pub(crate) fn rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
     let answered = app.preview.answered();
     let checked = if let Kind::Delete(form) = &d.kind {
         if items.is_empty() || matches!(app.preview.answer(), Some(Err(_))) {
-            Some(Lists::default())
+            Some((Lists::default(), None, None))
         } else if form.read != answered && ready(app, d) {
-            Some(lists_of_preview(app, form, &items))
+            let of = command(app, form, &items).ok().map(|asked| (asked, app.session.revision));
+            Some((lists_of_preview(app, form, &items), answered, of))
         } else {
             None
         }
@@ -720,8 +731,7 @@ pub(crate) fn rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
     let at_end = app.session.doc.marker.is_none();
     let Kind::Delete(form) = &mut d.kind else { return };
     if let Some(checked) = checked {
-        form.lists = checked;
-        form.read = answered;
+        (form.lists, form.read, form.checked) = checked;
     }
 
     let fixed = matches!(form.what, What::Faces | What::Features);
@@ -740,8 +750,7 @@ pub(crate) fn rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
     if action != before && !fixed {
         form.action = Some(action == 1);
         form.with_failing = false;
-        form.lists = Lists::default();
-        form.read = None;
+        (form.lists, form.read, form.checked) = (Lists::default(), None, None);
         repeat_follows(app, form);
     }
 

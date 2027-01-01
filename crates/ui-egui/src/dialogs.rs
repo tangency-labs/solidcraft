@@ -9736,10 +9736,6 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             _ => {}
         }
     }
-    // Something changed in the window in the frame its button was pressed: that isn't checked yet.
-    if ok && matches!(d.kind, Kind::Delete(_)) && !crate::dialogs_delete::ready(app, &d) {
-        ok = false;
-    }
     app.viewport.corner_ok = ok_enabled;
     // A card on the bottom edge, or a raised one, stood on last frame's height: when this frame's
     // differs by more than a point, the next frame places it again.
@@ -9918,6 +9914,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let ok = ok && (cancel || !crate::preview::decide_mirror_operation(app, &mut d));
     // A window still choosing its operation applies once its check is in (#6901).
     let ok = crate::op_auto::hold_ok(&mut d, ok, &mut apply_again, cancel);
+    // Something changed in the Delete window in the frame its button or Enter was pressed: that
+    // isn't checked yet. Asked last, so it is about what runs below.
+    let ok = ok && (!matches!(d.kind, Kind::Delete(_)) || crate::dialogs_delete::ready(app, &d));
     if ok && !cancel && app.applying.is_none() {
         d.repeat_after_apply = apply_again;
         // Only components picked, not moved, and Capture All Positions unticked: nothing to do.
@@ -11795,19 +11794,18 @@ fn run_primed(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
     r
 }
 
-/// Answer the open Delete window now (`ui.confirm`): delete, or leave everything. `None` when it
-/// isn't open; its refusal keeps it open, as does a check of what is picked that isn't in yet.
+/// Answer the open Delete window now (`ui.confirm`): delete, or leave everything, which also ends a
+/// delete being worked out. `None` when it isn't open; its refusal keeps it open, as does a check of
+/// what is picked that isn't in yet.
 pub(crate) fn answer_delete(app: &mut SolveApp, accept: bool) -> Option<Result<(), String>> {
-    if app.applying.is_some() {
-        return None;
-    }
     let mut d = app.dialog.take_if(|d| matches!(d.kind, Kind::Delete(_)))?;
     if !accept {
         app.dialog = Some(d);
         cancel(app);
         return Some(Ok(()));
     }
-    if let Err(why) = crate::dialogs_delete::not_yet(app, &d) {
+    let busy = app.applying.is_some().then(|| "the Delete window is still deleting".to_string());
+    if let Err(why) = busy.map_or_else(|| crate::dialogs_delete::not_yet(app, &d), Err) {
         app.dialog = Some(d);
         return Some(Err(why));
     }

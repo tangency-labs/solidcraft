@@ -592,6 +592,52 @@ fn a_rim_goes_to_the_wall_of_a_shallow_hole() {
     assert!((volume - 16_000.0).abs() < 1.0, "the pocket is gone: {volume}");
 }
 
+/// A pick stands for a face only where the delete finds that face again: the middle of a shallow
+/// hole's wall is on its axis, off the wall, and a point on the plate's top finds the top.
+#[test]
+fn a_pick_that_finds_another_face_is_not_used() {
+    use crate::dialogs::Vec3;
+    use crate::dialogs_delete::picks_face;
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 40, "height": 10, "body_name": "Plate"})).unwrap();
+    h.app.run("solid.cylinder", json!({"base": [20, 20, 8], "radius": 15, "height": 5, "operation": "cut", "name": "Pocket"})).unwrap();
+    let Sel::Face { index: wall, .. } = face(&h, [35.0, 20.0, 9.0]) else { panic!("the wall") };
+    let world = h.app.session.world_state().unwrap();
+    let body = &world.body("Plate").unwrap().body;
+    let middle = crate::canvas::face_middle(&world, "Plate", wall);
+    assert!(middle.is_some(), "the wall has a middle");
+    assert_eq!(picks_face(body, wall, middle), None, "{middle:?} is on the axis");
+    assert_eq!(picks_face(body, wall, Some(Vec3::new(1.0, 1.0, 10.0))), None, "the top");
+    assert_eq!(picks_face(body, wall, None), None);
+    let inside = body.point_inside_face(wall).ok();
+    assert!(inside.is_some() && picks_face(body, wall, inside) == inside, "a point inside the wall picks it: {inside:?}");
+}
+
+/// A choice changed in the very frame Enter comes in isn't checked yet: Enter deletes nothing then,
+/// and the next one, with the check in, does as chosen.
+#[test]
+fn enter_waits_for_the_check_of_a_choice_made_in_the_same_frame() {
+    let mut h = two_parts();
+    let b = placement(&h, "B");
+    delete(&mut h, json!({"occurrences": [b]}));
+    assert_eq!(listed(&h, "would_fail"), ["OnB"]);
+    let [x, y] = h.at(&json!({"handle": "dialog:delete:with_failing"})).unwrap();
+    let pos = egui::pos2(x as f32, y as f32);
+    let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    let enter = |pressed| egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    h.frame_with(vec![egui::Event::PointerMoved(pos)]);
+    h.frame_with(vec![button(true)]);
+    h.frame_with(vec![button(false), enter(true)]);
+    h.frame_with(vec![enter(false)]);
+    assert!(form(&h).is_some() && h.app.session.doc.occurrences.iter().any(|o| o.id == b), "nothing went unchecked");
+    h.frames_after_preview(4);
+    assert!(listed(&h, "deleted").contains(&"OnB".to_string()), "the box was ticked: {:?}", listed(&h, "deleted"));
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.frames_after_preview(4);
+    assert!(form(&h).is_none() && !h.app.session.doc.occurrences.iter().any(|o| o.id == b));
+    assert!(h.app.session.doc.find_feature("OnB").is_none(), "OnB went along, as chosen");
+}
+
 /// The arrow keys go along the icons, one after another: the keyboard stays on the row.
 #[test]
 fn the_arrow_keys_go_along_the_icons() {
@@ -656,6 +702,60 @@ fn ui_confirm_waits_for_the_check_of_what_is_picked_now() {
     assert_eq!(h.call("ui.confirm", json!({"accept": true}))["ok"], true);
     assert!(h.app.dialog.is_none() && !h.app.session.doc.occurrences.iter().any(|o| o.id == a));
     assert!(h.app.session.doc.occurrences.iter().any(|o| o.id == b), "what was picked first stays");
+}
+
+/// Picking something else and then the first again waits for the check too: the lists are still
+/// those of the other pick, and `ui.confirm` accepts only what it reports.
+#[test]
+fn ui_confirm_accepts_only_what_the_lists_say() {
+    let mut h = two_parts();
+    let (a, b) = (placement(&h, "A"), placement(&h, "B"));
+    delete(&mut h, json!({"occurrences": [b]}));
+    assert_eq!(listed(&h, "would_fail"), ["OnB"]);
+    let pick = |h: &mut Harness, items: Vec<Sel>| h.app.dialog.as_mut().unwrap().inputs[0].items = items;
+    for between in [vec![Sel::Occurrence { path: vec![a] }], Vec::new()] {
+        pick(&mut h, between);
+        h.frames_after_preview(4);
+        assert_eq!(listed(&h, "would_fail"), Vec::<String>::new());
+        pick(&mut h, vec![Sel::Occurrence { path: vec![b] }]);
+        let early = h.call("ui.confirm", json!({"accept": true}));
+        assert!(early["ok"] == false && early.to_string().contains("still checking"), "{early}");
+        assert!(form(&h).is_some() && h.app.session.doc.occurrences.iter().any(|o| o.id == b), "nothing went");
+        h.frames_after_preview(4);
+        assert_eq!(listed(&h, "would_fail"), ["OnB"], "the lists are B's again");
+    }
+    assert_eq!(h.call("ui.confirm", json!({"accept": true}))["ok"], true);
+    assert!(form(&h).is_none() && !h.app.session.doc.occurrences.iter().any(|o| o.id == b));
+}
+
+/// While the window's delete is being worked out, `ui.confirm` is still about the window: a yes is
+/// refused and a no ends it, and a card waiting behind it is left alone either way.
+#[test]
+fn a_card_is_not_answered_while_the_window_deletes() {
+    let mut h = two_parts();
+    let (a, b) = (placement(&h, "A"), placement(&h, "B"));
+    delete(&mut h, json!({"occurrences": [b]}));
+    delete(&mut h, json!({"occurrences": [a, b]}));
+    assert!(form(&h).is_some() && h.app.menu.confirm.is_some(), "the window, and a card behind it");
+    let cmds = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    // A delete that is never done: nothing is sent.
+    let (_running, done) = std::sync::mpsc::channel();
+    h.app.applying = Some(crate::dialogs::Applying {
+        done,
+        ready: None,
+        seen: true,
+        started: crate::now_ms(),
+        cmds,
+        progress: Default::default(),
+        quality: Default::default(),
+    });
+    let yes = h.call("ui.confirm", json!({"accept": true}));
+    assert!(yes["ok"] == false && yes.to_string().contains("still deleting"), "{yes}");
+    assert!(form(&h).is_some() && h.app.applying.is_some() && h.app.menu.confirm.is_some(), "all as before");
+    assert_eq!(h.call("ui.confirm", json!({"accept": false}))["ok"], true);
+    assert!(form(&h).is_none() && h.app.applying.is_none(), "the delete was ended");
+    assert!(h.app.menu.confirm.is_some(), "the card still waits");
+    assert_eq!(h.app.session.doc.occurrences.iter().filter(|o| [a, b].contains(&o.id)).count(), 2, "nothing went");
 }
 
 /// With a confirmation card up as well, `ui.confirm` reads and answers the window, and then the
