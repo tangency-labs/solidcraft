@@ -233,6 +233,7 @@ pub(crate) fn description(app: &SolveApp, effect: &StatusItem) -> Details {
     }
     if effect.command != "inspect.continuity"
         && effect.command != "inspect.thickness"
+        && effect.command != "inspect.weld_check"
         && effect.has_key
         && let Some((_, _, rows)) = crate::viewport::analysis_legend_data(app)
     {

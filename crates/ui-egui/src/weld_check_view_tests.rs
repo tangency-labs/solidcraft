@@ -232,6 +232,11 @@ fn the_counts_are_on_a_status_pill_and_the_legend_in_its_card_w222() {
     let shown = legend(&h.app).unwrap();
     assert_eq!(card.key.iter().map(|k| (k.colour, &k.value)).collect::<Vec<_>>(), shown.key.iter().map(|k| (k.colour, &k.value)).collect::<Vec<_>>());
     assert!(card.caption == shown.caption && card.findings.len() == shown.findings.len());
+    // (a face analysis that is on as well has its own key, in its own card)
+    h.app.run("inspect.draft", json!({"angle": 7})).unwrap();
+    let beside = crate::viewport_details::description(&h.app, &pill(&h).expect("still a pill").1);
+    assert_eq!(beside.key.iter().map(|k| &k.label).collect::<Vec<_>>(), shown.key.iter().map(|k| &k.label).collect::<Vec<_>>());
+    h.app.run("inspect.draft", json!({"clear": true})).unwrap();
     assert!(place(LEGEND).is_none(), "not in the view as well");
     let owner = crate::viewport_status::identity(&effect);
     crate::viewport_details::dispatch(&mut h.app, &h.ctx, &owner, DetailEvent::Target(format!("{id}:0")));
