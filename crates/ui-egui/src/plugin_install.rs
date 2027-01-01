@@ -319,7 +319,14 @@ pub(crate) fn permission_lines(plugin: &Value) -> Vec<String> {
     }
     for listener in plugin.get("listeners").and_then(Value::as_array).into_iter().flatten() {
         if let Some(entry) = listener.get("entry").and_then(Value::as_str) {
-            lines.push(tr!("prefs.plugin_design_listener", entry = entry));
+            let on = list(listener.get("on"));
+            // A listener can name events of the design, of the view, or of both.
+            if on.iter().any(|event| event != "view.changed") {
+                lines.push(tr!("prefs.plugin_design_listener", entry = entry));
+            }
+            if on.iter().any(|event| event == "view.changed") {
+                lines.push(tr!("prefs.plugin_view_listener", entry = entry));
+            }
         }
     }
     let covered: std::collections::BTreeSet<String> = command_pattern_rows(plugin).into_iter().flat_map(|(_, ids)| ids).collect();
@@ -859,6 +866,21 @@ mod tests {
         for capability in ["panel-on-show@0.1", "panel-on-show@0.1.0"] {
             let lines = permission_lines(&json!({"capabilities":["commands@0.2", "ui@0.1", capability]}));
             assert!(lines.iter().any(|line| line.contains("panel-on-show@0.1")), "{capability}: {lines:?}");
+        }
+    }
+
+    /// The review says what each listener follows: the design, the view, or both.
+    #[test]
+    fn plugin_install_review_tells_view_listeners_from_design_listeners() {
+        crate::i18n::install();
+        let design = "Refresh after design changes (refresh); cannot edit, write files or start jobs";
+        let view = "Refresh when the view comes to rest (refresh); cannot edit, write files or start jobs";
+        for (on, expected) in [
+            (json!(["view.changed"]), vec![view]),
+            (json!(["design.links_changed"]), vec![design]),
+            (json!(["view.changed", "design.changed"]), vec![design, view]),
+        ] {
+            assert_eq!(permission_lines(&json!({"listeners":[{"entry":"refresh","on":on}]})), expected);
         }
     }
 

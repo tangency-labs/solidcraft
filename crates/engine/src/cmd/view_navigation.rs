@@ -2572,6 +2572,9 @@ fn render_inspector_visibility_is_validated_without_mutation() {
 }
 
 fn camera_query(s: &mut Session, p: &Value) -> Result<Value> {
+    if !p.is_object() {
+        return Err(bad("view.camera", "parameters must be an empty object"));
+    }
     let _: crate::schema::view_navigation::StatusItemsParams = serde_json::from_value(p.clone()).map_err(|e| bad("view.camera", e.to_string()))?;
     let camera = s.camera.or(s.plugin_state.view_camera).map(Ok).unwrap_or_else(|| crate::view::home_camera(s))?;
     let vector = |v: Vec3| [v.x, v.y, v.z];
@@ -2601,5 +2604,28 @@ mod camera_query_tests {
         assert_eq!(after["camera"], orbit["camera"]);
         assert_ne!(after["eye"], query["eye"]);
         assert_eq!(after, session.execute("view.camera", &json!({})).unwrap());
+    }
+
+    /// The numbers follow from the camera alone. From the front (yaw and pitch 0) the view looks
+    /// along +Y, so 50 mm away from (1, 2, 3) the eye is at (1, 2 - 50, 3), with Z up.
+    #[test]
+    fn query_reports_the_window_camera_until_a_command_chooses_another() {
+        let mut session = Session::default();
+        let window = Camera { target: Vec3::new(1.0, 2.0, 3.0), yaw: 0.0, pitch: 0.0, distance: 50.0, fov: 0.5, ..Camera::default() };
+        session.plugin_state.view_camera = Some(window);
+        let seen = session.execute("view.camera", &json!({})).unwrap();
+        assert_eq!(seen["projection"], "perspective");
+        for (key, expected) in [("eye", [1.0, -48.0, 3.0]), ("target", [1.0, 2.0, 3.0]), ("up", [0.0, 0.0, 1.0])] {
+            for (axis, value) in expected.into_iter().enumerate() {
+                assert!((seen[key][axis].as_f64().unwrap() - value).abs() < 1e-12, "{key}: {}", seen[key]);
+            }
+        }
+        session.camera = Some(Camera { distance: 80.0, fov: 0.0, ..window });
+        let chosen = session.execute("view.camera", &json!({})).unwrap();
+        assert_eq!(chosen["camera"]["distance"], 80.0);
+        assert_eq!(chosen["projection"], "orthographic");
+        for params in [json!([]), json!({"yaw": 1})] {
+            assert!(session.execute("view.camera", &params).is_err(), "{params}");
+        }
     }
 }

@@ -3372,6 +3372,8 @@ fn execute_background(
     crate::plugins::apply_policy(session, bg.preferences);
     session.set_validation(bg.preferences.validation);
     session.view_up_axis = cam.up;
+    // However the tab's camera came to where it is, `view.camera` reads it from here.
+    session.plugin_state.view_camera = Some(Camera { fov: bg.view_fov, ..*cam });
     crate::print_face_ui::sync(session, bg.preferences);
     crate::dialogs_library::sync(session, bg.preferences);
     crate::library_picks::sync(session, bg.preferences);
@@ -3454,7 +3456,7 @@ fn execute_background(
             to.up = cam.up;
             *cam = to;
         }
-        session.plugin_state.view_camera = Some(*cam);
+        session.plugin_state.view_camera = Some(Camera { fov: bg.view_fov, ..*cam });
     }
     result
 }
@@ -3766,6 +3768,27 @@ pub(crate) mod tests {
         let why = super::background_only_refusal("assembly.drag_scope").expect("refused in a background tab");
         assert!(why.contains("requires the design tab to be active"), "{why}");
         assert!(super::background_only_refusal("joint.reach").is_none());
+    }
+
+    /// `view.camera` answers with the camera of this moment: a script that turns the view and asks
+    /// before the window has drawn again is not told where the view was.
+    #[test]
+    fn a_camera_query_follows_a_turn_made_since_the_last_frame() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.frames(2);
+        for (method, params) in [
+            ("engine.execute", json!({"command":"view.front","params":{}})),
+            ("ui.camera", json!({"target":[1,2,3],"distance":120,"yaw":0.3,"pitch":0.7})),
+        ] {
+            let before = h.app.cam;
+            let turned = h.call(method, params);
+            assert_eq!(turned["ok"], true, "{turned}");
+            assert_ne!(h.app.cam, before, "{method} turned the view");
+            let query = h.call("engine.execute", json!({"command":"view.camera","params":{}}));
+            assert_eq!(query["ok"], true, "{query}");
+            assert_eq!(query["result"]["camera"], json!(super::drawn(&h.app).captured()), "after {method}");
+        }
     }
 
     #[test]

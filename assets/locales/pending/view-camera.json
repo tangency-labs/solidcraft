@@ -1,26 +1,34 @@
 {
   "en": {
-    "cmd.view.camera": "View Camera"
+    "cmd.view.camera": "View Camera",
+    "prefs.plugin_view_listener": "Refresh when the view comes to rest ({entry}); cannot edit, write files or start jobs"
   },
   "ar": {
-    "cmd.view.camera": "كاميرا العرض"
+    "cmd.view.camera": "كاميرا العرض",
+    "prefs.plugin_view_listener": "التحديث عند استقرار العرض ({entry})؛ لا يمكنه التعديل أو كتابة الملفات أو بدء المهام"
   },
   "de": {
-    "cmd.view.camera": "Ansichtskamera"
+    "cmd.view.camera": "Ansichtskamera",
+    "prefs.plugin_view_listener": "Aktualisieren, sobald die Ansicht zur Ruhe kommt ({entry}); darf keine Änderungen vornehmen, Dateien schreiben oder Aufträge starten"
   },
   "he": {
-    "cmd.view.camera": "מצלמת התצוגה"
+    "cmd.view.camera": "מצלמת התצוגה",
+    "prefs.plugin_view_listener": "רענון כשהתצוגה נעצרת ({entry}); ללא עריכה, כתיבת קבצים או הפעלת משימות"
   },
   "ja": {
-    "cmd.view.camera": "ビューのカメラ"
+    "cmd.view.camera": "ビューのカメラ",
+    "prefs.plugin_view_listener": "ビューの動きが止まったら更新（{entry}）。編集、ファイル書き込み、ジョブ開始はできません"
   },
   "ko": {
-    "cmd.view.camera": "뷰 카메라"
+    "cmd.view.camera": "뷰 카메라",
+    "prefs.plugin_view_listener": "뷰가 멈추면 새로 고침({entry}); 편집, 파일 쓰기 또는 작업 시작 불가"
   },
   "vi": {
-    "cmd.view.camera": "Camera khung nhìn"
+    "cmd.view.camera": "Camera khung nhìn",
+    "prefs.plugin_view_listener": "Làm mới khi khung nhìn dừng lại ({entry}); không thể chỉnh sửa, ghi tệp hoặc bắt đầu tác vụ"
   },
   "zh": {
-    "cmd.view.camera": "视图相机"
+    "cmd.view.camera": "视图相机",
+    "prefs.plugin_view_listener": "视图静止后刷新（{entry}）；无法编辑、写入文件或启动作业"
   }
 }

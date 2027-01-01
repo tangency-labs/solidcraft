@@ -2157,6 +2157,7 @@ impl SolveApp {
             }
             // Frame discovery must not add inert panel state after the worker's source snapshot.
             solidcraft_engine::plugin::sync_panels(&mut self.session);
+            crate::plugin_events::note_camera(self);
             let mut copy = self.session.scratch();
             copy.plugin_forms_interactive = crate::plugin_menu::take_interactive_run(self, req.serial);
             copy.plugin_state.user.dialog_folders = crate::plugin_menu::take_folder_consent(self, req.serial);
@@ -2453,6 +2454,7 @@ impl SolveApp {
     fn answer_batch_on_a_copy_into(&mut self, req: ControlRequest, q: crate::control_params::Batch, target: JobTarget) -> Option<ControlRequest> {
         let Ok(scope) = crate::control::request_scope_for_control(&self.session, &req) else { return Some(req) };
         let Ok(level) = crate::control::request_param_check(&req.method, &req.params) else { return Some(req) };
+        crate::plugin_events::note_camera(self);
         let mut copy = self.session.scratch();
         copy.cut_as(&self.session);
         copy.analysis = self.session.analysis;
@@ -3906,6 +3908,7 @@ fn offload_background_chat_control(
             return Some(req);
         }
         solidcraft_engine::plugin::sync_panels(&mut slot.session);
+        slot.session.plugin_state.view_camera = Some(solidcraft_viewport::Camera { fov: bg.view_fov, ..slot.cam });
         let mut copy = slot.session.scratch();
         if let Some(level) = level {
             copy.param_check = level;
@@ -5285,7 +5288,7 @@ fn finish_background_sketch_batch_slot(
             to.up = slot.cam.up;
             slot.cam = to;
         }
-        slot.session.plugin_state.view_camera = Some(slot.cam);
+        slot.session.plugin_state.view_camera = Some(solidcraft_viewport::Camera { fov: bg.view_fov, ..slot.cam });
     }
     let _ = req.reply.send(format_batch_reply(&result, level));
     false

@@ -4963,9 +4963,15 @@ mod native {
 
     /// Write the "sample" plugin, whose panel "jobs" lists rows that run its `make` entry, to `folder`.
     fn write_panel_plugin(folder: &std::path::Path) {
+        write_panel_plugin_running(folder, "inspect.measure", json!(["commands@0.2", "ui@0.1"]), json!([]));
+    }
+
+    /// As [`write_panel_plugin`], with an entry `make` that runs `command` and answers what it replied,
+    /// and with these `capabilities` and `listeners`.
+    fn write_panel_plugin_running(folder: &std::path::Path, command: &str, capabilities: Value, listeners: Value) {
         std::fs::create_dir_all(folder).unwrap();
-        let manifest = json!({"id":"sample","name":"Sample","version":"1","capabilities":["commands@0.2","ui@0.1"],"runtime":{
-            "module":"plugin.wasm","commands":["inspect.measure"],"entries":[{"name":"make","effect":"read","input_schema":{
+        let manifest = json!({"id":"sample","name":"Sample","version":"1","capabilities":capabilities,"runtime":{
+            "module":"plugin.wasm","commands":[command],"listeners":listeners,"entries":[{"name":"make","effect":"read","input_schema":{
                 "type":"object","properties":{"panel":{"type":"string"},"event":{"type":"string"},"path":{"type":"string"},"row":{"type":["string","null"]},"value":{"type":["object","string","null"]}}
             }}],"limits":{"fuel":1000000,"memory_mib":2,"deadline_ms":5000},
             "ui":{"ui_version":1,"panels":[{"id":"jobs","title":"Jobs","zones":["bottom"],"layout":{"root":0,"nodes":[{"widget":{"table":{
@@ -4976,8 +4982,8 @@ mod native {
         let source = include_str!("../../craft-plugin-wasm/src/ui_fixture.wat")
             .replace("__PACKAGE__", package)
             .replace("__VERSION__", version)
-            .replace("__COMMAND__", "inspect.measure")
-            .replace("__COMMAND_LEN__", "15")
+            .replace("__COMMAND__", command)
+            .replace("__COMMAND_LEN__", &command.len().to_string())
             .replace("__ARGS__", "{}")
             .replace("__ARGS_LEN__", "2");
         std::fs::write(folder.join("plugin.json"), manifest.to_string()).unwrap();
@@ -5266,6 +5272,95 @@ mod native {
             location,
             "a new explicit show request reopens a restored closed instance"
         );
+    }
+
+    /// Draws `frames` frames, waiting after each for the listeners it called, and takes each answer of
+    /// the "sample" plugin's `make` as it comes in: one for each time it was called.
+    fn listener_answers(h: &mut crate::scenario::Harness, frames: usize) -> Vec<Value> {
+        let mut answers = Vec::new();
+        for _ in 0..frames {
+            h.frame();
+            crate::plugin_events::drain(&mut h.app).unwrap();
+            answers.extend(Arc::make_mut(&mut h.app.session.plugin_state.listener_data).remove("sample.make"));
+        }
+        answers
+    }
+
+    /// A plugin panel that is open hears that the view was turned: once, when the view has come to
+    /// rest, and what the plugin then reads is the camera as it was left. With the panel closed,
+    /// turning the view starts no work and the plugin hears nothing.
+    #[test]
+    fn turning_the_view_reaches_an_open_plugin_panel_once_and_a_closed_one_never() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let folder = h.dir.join("sample");
+        let listeners = json!([{"entry":"make","on":["view.changed"]}]);
+        write_panel_plugin_running(&folder, "view.camera", json!(["commands@0.2", "ui@0.1", "view@0.1"]), listeners);
+        h.use_plugins_dir(h.dir.clone());
+        let inspected = h.app.run("plugin.inspect", json!({"path":folder.to_string_lossy()})).unwrap();
+        // A listener runs by itself, so the user must have approved this exact package.
+        h.app.preferences.plugin_grants.insert(
+            "sample".into(),
+            solidcraft_engine::plugin::Grants { package_hash: Some(inspected["approval"].as_str().unwrap().into()), ..Default::default() },
+        );
+        // The folder is read beside the window, in its own time: the frame starts that, and the panel
+        // is there once it has ended.
+        h.frame();
+        crate::plugin_slots::wait_for_discovery(&mut h.app);
+        // Frames are 1/60 s apart, so 90 are 1.5 s: longer than the first fit of the view and the
+        // 0.1 s a listener waits for the view to rest.
+        listener_answers(&mut h, 90);
+        let panel = h.app.session.plugin_panels()[0].clone();
+        let id = crate::panel_runtime::plugin_instance(&panel.plugin, &panel.panel).unwrap();
+        let open = |h: &crate::scenario::Harness| {
+            h.app.panel_runtime().unwrap().layout().layout().instance(&id).is_ok_and(|instance| instance.requested_open)
+        };
+        assert!(open(&h), "the panel opens by itself");
+        assert!(h.app.cam_anim.is_none() && crate::plugin_events::idle(&h.app), "the view and the listeners are at rest");
+        assert!(listener_answers(&mut h, 30).is_empty(), "a view at rest calls nobody");
+
+        // Three turns of 0.1 rad, a frame apart: 1/60 s is less than the 0.1 s wait, so the view
+        // counts as moving until after the last one.
+        let mut turned = h.app.cam;
+        for _ in 0..3 {
+            h.app.cam.yaw += 0.1;
+            turned.yaw += 0.1;
+            assert!(listener_answers(&mut h, 1).is_empty(), "not while the view still turns");
+        }
+        // The camera a plugin reads carries the field of view the window draws with.
+        turned.fov = h.app.view_fov();
+        // 30 frames are 0.5 s: time for the call, and for a second one if there were any.
+        let answers = listener_answers(&mut h, 30);
+        assert!(h.app.session.plugin_state.listener_failures.is_empty(), "{:?}", h.app.session.plugin_state.listener_failures);
+        assert_eq!(answers.len(), 1, "one call for the whole turn: {answers:?}");
+        let read: solidcraft_viewport::Camera = serde_json::from_value(answers[0]["camera"].clone()).unwrap();
+        assert_eq!(read, turned, "the plugin reads the camera as the turn left it");
+
+        h.app
+            .dispatch_panel_layout(solidcraft_engine::panels::LayoutAction::Apply {
+                expected_revision: None,
+                mutations: vec![solidcraft_engine::panels::Mutation::Close { instance: id.clone() }],
+            })
+            .unwrap();
+        listener_answers(&mut h, 30);
+        assert!(!open(&h), "the panel is closed");
+        assert!(crate::plugin_events::idle(&h.app), "nothing is left to tell from before");
+        // The first look sees the turn, the second comes after the 0.1 s wait and lets it go.
+        let mut started = 0;
+        h.app.cam.yaw += 0.1;
+        for wait in [0.0, 0.11] {
+            assert_eq!(crate::plugin_events::idle(&h.app), wait == 0.0, "the turn is noticed, and waits");
+            h.app.now += wait;
+            crate::plugin_events::tick_with_spawner_for_test(&mut h.app, &h.ctx, |_, _| {
+                started += 1;
+                None
+            });
+        }
+        assert_eq!(started, 0, "no worker for a closed panel");
+        assert!(crate::plugin_events::idle(&h.app), "and the turn is not kept for later");
+        // The same over the window's own frames.
+        h.app.cam.yaw += 0.1;
+        assert!(listener_answers(&mut h, 30).is_empty(), "a closed panel hears nothing");
     }
 
     fn settle(h: &mut crate::scenario::Harness) {
