@@ -9887,6 +9887,136 @@ fn a_double_click_on_the_first_plus_does_not_press_ok() {
     assert_eq!(h.app.session.undo.len(), depth, "and leaves the design as it was");
 }
 
+/// A refused Parting Draft of a block with two bores, open in a window of this size.
+fn two_bores_refused(width: f64, height: f64) -> Harness {
+    crate::i18n::install();
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width": width, "height": height}));
+    block_with_bores(&mut h, 2);
+    let draft = failed_parting_draft(&mut h);
+    h.app.edit_feature(draft);
+    first_heading_shown(&mut h, 6);
+    h
+}
+
+/// A small window shows the dialog scrolled down to its first +. Without its list it isn't scrolled, so a
+/// field, Method, comes up under the pointer. The second click of a double-click on that + leaves the fields
+/// alone, in a large window too, and one Undo takes the faces back. Straight after a double-click, a click
+/// on a field is one of its own.
+#[test]
+fn a_double_click_on_the_first_plus_leaves_the_fields_alone() {
+    for (width, height, under) in [(1708.0, 1030.0, None), (1280.0, 720.0, Some("dialog:control:Method"))] {
+        let mut h = two_bores_refused(width, height);
+        double_click_the_first_plus(&mut h, under);
+        h.step(&json!({"key": "Z", "cmd": true})).unwrap();
+        h.frames(4);
+        assert!(h.app.dialog.is_some() && kept_undrafted(&h).is_empty(), "{width}: one Undo takes the faces back");
+
+        double_click_the_first_plus(&mut h, under);
+        let method = scenario::rect_of("dialog:control:Method").expect("the Method field");
+        click_without_waiting(&mut h, method.left_center() + egui::vec2(20.0, 0.0));
+        assert!(egui::Popup::is_any_open(&h.ctx), "{width}: a click on Method opens its list at once");
+    }
+}
+
+/// Double-clicks the first + of [`two_bores_refused`]. Between the two clicks the field `under` comes up
+/// under the pointer. The bores are in Keep undrafted after the first, and the second changes nothing.
+fn double_click_the_first_plus(h: &mut Harness, under: Option<&str>) {
+    let fields = |h: &Harness| match h.app.dialog.as_ref().map(|d| &d.kind) {
+        Some(Kind::PartingDraft { angle, angle2, enlarge, split, .. }) => (angle.clone(), angle2.clone(), *enlarge, *split),
+        other => panic!("the dialog is open, not {other:?}"),
+    };
+    let before = fields(h);
+    let at = at_the_first_plus(h);
+    click_without_waiting(h, at);
+    assert_eq!(kept_undrafted(h).len(), 2, "the setup: every bore's wall is kept undrafted");
+    if let Some(under) = under {
+        let field = scenario::rect_of(under);
+        assert!(field.is_some_and(|field| field.contains(at)), "the setup: {under} ({field:?}) is under the pointer ({at:?})");
+    }
+    click_without_waiting(h, at);
+    assert!(!egui::Popup::is_any_open(&h.ctx) && h.app.applying.is_none(), "{under:?}: the second click opens and applies nothing");
+    assert_eq!(fields(h), before, "{under:?}: and changes no field");
+    assert_eq!(kept_undrafted(h).len(), 2, "{under:?}: the faces are in");
+}
+
+/// A point on the first + of the refused draft shown, near its lower edge, with the dialog scrolled down to
+/// it where the window is too small for all of it. No click before this is part of a double-click there.
+fn at_the_first_plus(h: &mut Harness) -> egui::Pos2 {
+    h.frames(40);
+    first_heading_shown(h, 6);
+    let body = scenario::rect_of("dialog:body:viewport").expect("the dialog's body");
+    if scenario::count_of("dialog:body:content_height").is_some_and(|all| all > f64::from(body.height()) + 0.5) {
+        h.call("ui.scroll", json!({"x": body.center().x, "y": body.center().y, "delta": -1000}));
+        // the wheel's scroll is animated: a second of frames for it to come to rest
+        h.frames(60);
+    }
+    let plus = scenario::rect_of("dialog:refused_add:0").expect("the holes' heading has its +");
+    plus.center() + egui::vec2(0.0, 8.0)
+}
+
+/// A second click is part of a double-click on the list for as long as egui counts it as one, and after
+/// that a click of its own: on Method, here, whose list it opens.
+#[test]
+fn a_second_click_later_than_a_double_click_on_the_list_is_its_own() {
+    for (frames, opens) in [(29, false), (31, true)] {
+        let mut h = two_bores_refused(1280.0, 720.0);
+        let at = at_the_first_plus(&mut h);
+        h.frame_seconds = h.ctx.options(|o| o.input_options.max_double_click_delay) / 30.0;
+        click_without_waiting(&mut h, at);
+        // (the first click ended three frames ago, and the second ends in the third of its own)
+        h.frames(frames - 6);
+        let method = scenario::rect_of("dialog:control:Method");
+        assert!(method.is_some_and(|method| method.contains(at)), "the setup: Method ({method:?}) is under the pointer ({at:?})");
+        click_without_waiting(&mut h, at);
+        assert_eq!(egui::Popup::is_any_open(&h.ctx), opens, "a click {frames} thirtieths of a double-click's time after the first");
+        assert_eq!(kept_undrafted(&h).len(), 2, "{frames}: the faces are in");
+    }
+}
+
+/// In a window that is slow to draw, one frame can have the end of the second click and the start of a
+/// third. Of three fast clicks on the first +, where OK comes up after the first, only that one counts.
+#[test]
+fn a_second_click_and_a_third_press_in_one_frame_use_nothing_under_the_first_plus() {
+    let mut h = two_bores_refused(1708.0, 1030.0);
+    let depth = h.app.session.undo.len();
+    let plus = scenario::rect_of("dialog:refused_add:0").expect("the holes' heading has its +");
+    let at = egui::pos2(plus.center().x, plus.top() + 2.0);
+    click_without_waiting(&mut h, at);
+    let ok = scenario::handle_at("dialog:ok").expect("the dialog's OK");
+    assert!((ok.y - at.y).abs() < 14.0 && (ok.x - at.x).abs() < 35.0, "the setup: OK ({ok:?}) is under the pointer ({at:?})");
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    for events in [vec![button(true)], vec![button(false), button(true)], vec![button(false)]] {
+        h.frame_with(events);
+    }
+    h.frames(3);
+    assert!(h.app.dialog.is_some() && h.app.applying.is_none(), "neither the second click nor the third presses OK");
+    assert_eq!(kept_undrafted(&h).len(), 2, "and the faces are in");
+    h.step(&json!({"key": "Z", "cmd": true})).unwrap();
+    h.frames(4);
+    assert!(h.app.dialog.is_some() && kept_undrafted(&h).is_empty(), "one Undo takes them back");
+    assert_eq!(h.app.session.undo.len(), depth, "and leaves the design as it was");
+}
+
+/// A double-click on a value, a while after a click in the list, is the value's own, also where its second
+/// click is pressed and let go in one frame, as a quick tap is: the value keeps the keyboard.
+#[test]
+fn a_double_click_on_a_value_after_a_click_in_the_list_is_the_value_s_own() {
+    let mut h = two_bores_refused(1708.0, 1030.0);
+    let row = scenario::handle_at("dialog:pick:0:0").expect("the first bore's row");
+    click_without_waiting(&mut h, row);
+    assert_eq!(kept_undrafted(&h).len(), 1, "the setup: the bore's wall is kept undrafted");
+    h.frames(40);
+    let at = scenario::rect_of("dialog:control:Angle").expect("the Angle field").center();
+    click_without_waiting(&mut h, at);
+    let angle = h.ctx.memory(|m| m.focused());
+    assert!(angle.is_some() && angle == h.app.dialog.as_ref().and_then(Dialog::value_focus), "the setup: a click on Angle gives it the keyboard");
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.frame_with(vec![button(true), button(false)]);
+    h.frames(3);
+    assert_eq!(h.ctx.memory(|m| m.focused()), angle, "Angle keeps the keyboard");
+}
+
 /// The list goes away while the preview runs for a face clicked in it, and for good where the draft then
 /// builds. The second click of a double-click lands on what was behind it: the part, here, whose top face
 /// it must not pick, in one view or two side by side. One Undo takes the double-click back.
@@ -9998,6 +10128,56 @@ fn a_placed_body_s_listed_faces_are_kept_where_the_view_shows_them() {
     let mut d = Dialog::for_command(&h.app, "solid.draft").unwrap();
     d.inputs[0].items = vec![on_second];
     assert_eq!(crate::dialogs::picked_placement(&h.app, &d, "Part"), "Part (Housing:2)");
+}
+
+/// A part in a subassembly that is placed twice, in a dialog with no Body: a click on a face's row and a +
+/// keep the faces on the placement the row rings, the one drafted, so the draft builds. One Undo takes each
+/// back.
+#[test]
+fn listed_faces_are_kept_on_the_placement_their_row_rings() {
+    crate::i18n::install();
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width": 1708.0, "height": 1030.0}));
+    let frame = h.app.run("component.create", json!({"name": "Frame", "grounded": false})).unwrap()["component"].clone();
+    h.app.run("component.create", json!({"name": "Housing", "grounded": false})).unwrap();
+    block_with_bores(&mut h, 2);
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("occurrence.copy", json!({"component": frame, "translate": [0, 60, 0]})).unwrap();
+    let placed = h.app.session.placed_document().body_frames_with_source(&h.app.session.model.state());
+    let names: Vec<&str> = placed.iter().map(|(name, ..)| name.as_str()).collect();
+    assert_eq!(names, ["Part (Frame:2/Housing:1)", "Part"], "the setup: the placement drafted isn't the first listed");
+
+    let mut d = Dialog::for_command(&h.app, "solid.parting_draft").unwrap();
+    d.inputs[0].items = vec![Sel::Plane { name: "XY".into(), feature: None }];
+    d.inputs[1].items.clear();
+    h.app.dialog = Some(d);
+    first_heading_shown(&mut h, 12);
+    let depth = h.app.session.undo.len();
+    let row = scenario::handle_at("dialog:pick:0:0").expect("the first bore's row");
+    h.frame_with(vec![egui::Event::PointerMoved(row)]);
+    h.frames(3);
+    let rung: Vec<String> = h.app.viewport.refused_ring.iter().map(|(body, ..)| body.clone()).collect();
+    assert_eq!(rung, ["Part"], "the row rings its face on the placement drafted");
+
+    for (what, count) in [("dialog:pick:0:0", 1), ("dialog:refused_add:0", 2)] {
+        let at = scenario::handle_at(what).unwrap_or_else(|| panic!("{what} is shown"));
+        h.call("ui.click", json!({"x": at.x, "y": at.y}));
+        h.frames(2);
+        let kept = kept_undrafted(&h);
+        assert_eq!(kept.len(), count, "{what}: {kept:?}");
+        assert!(kept.iter().all(|k| matches!(k, Sel::Face { body, .. } if *body == rung[0])), "{what} keeps what the row rings: {kept:?}");
+        for _ in 0..12 {
+            h.app.preview.wait_for_worker();
+            h.frame();
+        }
+        let (refused, error) = (h.app.preview.refused.is_some(), h.app.preview.error.clone());
+        assert_eq!(refused, count == 1, "{what}: the draft finds them, and refuses only a bore not kept: {error:?}");
+        assert_eq!(error.is_some(), refused, "{what}: {error:?}");
+        h.step(&json!({"key": "Z", "cmd": true})).unwrap();
+        first_heading_shown(&mut h, 12);
+        assert!(h.app.dialog.is_some() && kept_undrafted(&h).is_empty(), "{what}: one Undo takes them back");
+        assert_eq!(h.app.session.undo.len(), depth, "{what}: and leaves the design as it was");
+    }
 }
 
 /// A listed face the kernel gives no point inside is picked at the point `model.faces` lists for it,

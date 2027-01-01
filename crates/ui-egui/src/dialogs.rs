@@ -8362,7 +8362,7 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
                 let view = crate::scenario::rect_of("scroll:refused_faces").map(|view| egui::Rect::from_x_y_ranges(rect.x_range(), view.y_range()));
                 let pressed = ui.input(|i| i.pointer.primary_pressed()) && view.is_some_and(|view| ui.rect_contains_pointer(view));
                 if used || pressed {
-                    crate::dialog_drag_undo::on_list(d, ctx, pressed);
+                    crate::dialog_drag_undo::on_list(d, ctx, used);
                 }
                 ring_refused(app, d, list, &hovered);
                 // a click on a feature's row opens or closes it
@@ -8380,8 +8380,7 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
                     ui.data_mut(|m| m.insert_temp(open_id, OpenRefusedRows { listing, rows: open }));
                     ctx.request_repaint();
                 }
-                let target = sels(d, 1).body_names().first().cloned();
-                let (clicked, adds) = refused_picks(app, list, target.as_deref(), &chosen, &added);
+                let (clicked, adds) = refused_picks(app, list, &picked_placement(app, d, &list.body), &chosen, &added);
                 if keep_picks(d, clicked, adds) {
                     ctx.request_repaint();
                     return;
@@ -8483,21 +8482,22 @@ pub(crate) fn picked_placement(app: &SolveApp, d: &Dialog, body: &str) -> String
     bodies.chain(on_bodies).find(shows_it).cloned().unwrap_or_else(|| body.to_string())
 }
 
-/// What the `list` puts into Keep undrafted of the dialog's Body, `target`: the face whose own row was
-/// clicked (`chosen`, by group) with the other pieces of its surface, as a click on it in the view picks
-/// them, and every face of a group whose + was pressed (`added`, by group).
-fn refused_picks(app: &SolveApp, list: &RefusedList, target: Option<&str>, chosen: &[Option<usize>], added: &[bool]) -> (Vec<Sel>, Vec<Sel>) {
+/// What the `list` puts into Keep undrafted, on the placement `target` of its body, the one its rows ring
+/// ([`ring_refused`]): the face whose own row was clicked (`chosen`, by group) with the other pieces of its
+/// surface, as a click on it in the view picks them, and every face of a group whose + was pressed
+/// (`added`, by group).
+fn refused_picks(app: &SolveApp, list: &RefusedList, target: &str, chosen: &[Option<usize>], added: &[bool]) -> (Vec<Sel>, Vec<Sel>) {
     let (mut clicked, mut adds) = (Vec::new(), Vec::new());
     for ((group, choice), pressed) in list.groups.iter().zip(chosen).zip(added) {
         if group.takes_click
             && let Some(RefusedEntry::Face(k)) = choice.and_then(|i| group.entries.get(i))
             && let Some(face) = group.faces.get(*k)
         {
-            let picks = listed_face_picks(app, &list.body, target, std::slice::from_ref(face));
+            let picks = listed_face_picks(app, &list.body, Some(target), std::slice::from_ref(face));
             clicked.extend(picks.iter().flat_map(|pick| crate::viewport::grouped_selection(&app.session, pick)));
         }
         if *pressed {
-            adds.extend(listed_face_picks(app, &list.body, target, &group.faces));
+            adds.extend(listed_face_picks(app, &list.body, Some(target), &group.faces));
         }
     }
     (clicked, adds)
@@ -10417,6 +10417,13 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             }
             let mut symbol_clicked = false;
             let mut body = |ui: &mut egui::Ui, d: &mut Dialog| {
+                // The fields move as the refused-faces list goes, so one can come under the second click of a
+                // double-click on that list. None takes a click in the frame that ends one.
+                if d.drag_undo.ends_list_double_click(ctx) {
+                    // (without the fade egui gives what is turned off, as it is for one frame)
+                    ui.visuals_mut().disabled_alpha = 1.0;
+                    ui.disable();
+                }
                 d.sync_fillet_chain(&app.session);
                 d.sync_input_chains(&app.session);
                 let error = d.error.as_deref().or(app.preview.error.as_deref());
