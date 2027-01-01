@@ -450,17 +450,31 @@ fn parts_that_share_a_vertex_and_no_edge_meet_there() {
     assert_eq!(parts_meeting_at_a_vertex(&two), Some(to));
 }
 
+/// The faces of each sheet that `patches` would only double ([`crate::record_check::patched_pieces`]).
+fn doubled_sheets(
+    r: &solidcore_record::brep::Brep,
+    patches: &[Vec<usize>],
+    fills: &[&solidcore_record::brep::Brep],
+    lo: [f64; 3],
+    hi: [f64; 3],
+) -> crate::Result<Vec<Vec<usize>>> {
+    use crate::record_check::{patched_pieces, Shut};
+    let pieces = patched_pieces(r, patches, fills, lo, hi)?;
+    let doubled = pieces.into_iter().filter(|p| p.shut == Shut::Doubled);
+    Ok(doubled.map(|p| p.faces).collect())
+}
+
 /// Patches along every free edge of a flat sheet only double it (#39294). Patches along some of
 /// its edges do not, nor does the patch that is an open box's missing top, nor one that joins two
 /// sheets in two planes; joined in one plane, both are doubled. The sheets are a box's faces with
 /// the other faces' uses of their edges taken away.
 #[test]
 fn patches_double_a_sheet_only_where_they_close_all_of_it_in_one_plane() {
-    use crate::record_check::sheet_doubled_by;
     use solidcore_record::brep::Brep as Record;
     use std::slice::from_ref;
 
     all_fixes();
+    let none = Vec::<Vec<usize>>::new();
     let (lo, hi) = ([0.0; 3], [20.0, 20.0, 10.0]);
     let (record, _) = make_box(lo, hi).unwrap().to_record().unwrap();
     let edges_of = |f: usize| -> Vec<usize> {
@@ -487,29 +501,29 @@ fn patches_double_a_sheet_only_where_they_close_all_of_it_in_one_plane() {
         }
         r
     };
-    let doubled = |r: &Record, patches: &[Vec<usize>]| sheet_doubled_by(r, patches, &[], lo, hi);
+    let doubled = |r: &Record, patches: &[Vec<usize>]| doubled_sheets(r, patches, &[], lo, hi);
 
     let (sheet, rim) = (only(&[top]), edges_of(top));
     assert_eq!(rim.len(), 4);
     let whole = doubled(&sheet, from_ref(&rim)).unwrap();
-    assert_eq!(whole, Some(vec![top]));
+    assert_eq!(whole, [[top]]);
     let halves = [rim[..2].to_vec(), rim[2..].to_vec()];
-    assert_eq!(doubled(&sheet, &halves).unwrap(), Some(vec![top]));
-    assert_eq!(doubled(&sheet, &halves[..1]).unwrap(), None);
-    assert_eq!(doubled(&sheet, &[]).unwrap(), None);
+    assert_eq!(doubled(&sheet, &halves).unwrap(), [[top]]);
+    assert_eq!(doubled(&sheet, &halves[..1]).unwrap(), none);
+    assert_eq!(doubled(&sheet, &[]).unwrap(), none);
 
     let walls: Vec<usize> = (0..record.faces.len()).filter(|&f| f != top).collect();
-    assert_eq!(doubled(&only(&walls), from_ref(&rim)).unwrap(), None);
+    assert_eq!(doubled(&only(&walls), from_ref(&rim)).unwrap(), none);
 
     let mut two = only(&[bottom, top]);
     let rims = [edges_of(bottom), rim];
     let lowest = bottom.min(top);
-    assert_eq!(doubled(&two, &rims).unwrap(), Some(vec![lowest]));
+    assert_eq!(doubled(&two, &rims).unwrap(), [[lowest], [bottom.max(top)]]);
     let across = rims.concat();
     assert_eq!(across.len(), 8);
-    assert_eq!(doubled(&two, from_ref(&across)).unwrap(), None);
+    assert_eq!(doubled(&two, from_ref(&across)).unwrap(), none);
     two.faces[bottom].surface = two.faces[top].surface.clone();
-    let both = Some(vec![lowest, bottom.max(top)]);
+    let both = [[lowest, bottom.max(top)]];
     assert_eq!(doubled(&two, from_ref(&across)).unwrap(), both);
 
     let past = vec![record.edges.len()];
@@ -545,22 +559,70 @@ fn patches_double_a_sheet_only_where_they_close_all_of_it_in_one_plane() {
     let mut fill = sheet.clone();
     fill.faces = vec![record.faces[top].clone()];
     let check = |r: &Record, patches: &[Vec<usize>], fills: &[&Record]| {
-        sheet_doubled_by(r, patches, fills, lo, hi).unwrap()
+        doubled_sheets(r, patches, fills, lo, hi).unwrap()
     };
     let full = from_ref(&rims[1]);
-    assert_eq!(check(&flat, full, &[&fill]), Some(vec![top]));
-    assert_eq!(check(&flat, &halves[..1], &[&fill]), None);
-    assert_eq!(check(&flat, full, &[]), None);
-    assert_eq!(check(&bent, full, &[&fill]), None);
+    assert_eq!(check(&flat, full, &[&fill]), [[top]]);
+    assert_eq!(check(&flat, &halves[..1], &[&fill]), none);
+    assert_eq!(check(&flat, full, &[]), none);
+    assert_eq!(check(&bent, full, &[&fill]), none);
     fill.faces = vec![record.faces[bottom].clone()];
-    assert_eq!(check(&flat, full, &[&fill]), None);
+    assert_eq!(check(&flat, full, &[&fill]), none);
     fill.faces = vec![net(0.0)];
-    assert_eq!(check(&flat, full, &[&fill]), Some(vec![top]));
+    assert_eq!(check(&flat, full, &[&fill]), [[top]]);
     let planar = fill.clone();
-    assert_eq!(check(&flat, &halves, &[&planar, &fill]), Some(vec![top]));
+    assert_eq!(check(&flat, &halves, &[&planar, &fill]), [[top]]);
     fill.faces.push(net(0.01));
-    assert_eq!(check(&flat, full, &[&fill]), None);
-    assert_eq!(check(&flat, &halves, &[&planar, &fill]), None);
+    assert_eq!(check(&flat, full, &[&fill]), none);
+    assert_eq!(check(&flat, &halves, &[&planar, &fill]), none);
+}
+
+/// A sheet's view area is the length of the sum of its flat faces' area vectors (#39294): a box's top
+/// alone is its own 20 x 20; with two walls of 20 x 10 that meet at a corner it is
+/// |(200, 200, 400)|, and the four walls round the box, which face each other in pairs, come to 0.
+#[test]
+fn a_sheets_view_area_is_less_the_farther_it_comes_round() {
+    use crate::record_check::sheet_view_area;
+
+    all_fixes();
+    let (record, _) = make_box([0.0; 3], [20.0, 20.0, 10.0])
+        .unwrap()
+        .to_record()
+        .unwrap();
+    let facing = |axis: usize, at: f64| {
+        (0..record.faces.len())
+            .find(|&f| {
+                let of =
+                    |e: &&solidcore_record::brep::Edge| e.uses.iter().any(|u| u.face as usize == f);
+                record.edges.iter().filter(of).all(|e| {
+                    e.vertices
+                        .iter()
+                        .all(|&v| (record.vertices[v as usize].point[axis] - at).abs() < 1e-9)
+                })
+            })
+            .unwrap()
+    };
+    let walls = [
+        facing(0, 0.0),
+        facing(0, 20.0),
+        facing(1, 0.0),
+        facing(1, 20.0),
+    ];
+    let top = facing(2, 10.0);
+    let corner = [walls[1], walls[3], top];
+    for (faces, want) in [
+        (&[top][..], 400.0),
+        // 200, 200 and 400 mm² at right angles: the root of 240,000.
+        (&corner, 489.897_948_556_635_6),
+        (&walls, 0.0),
+    ] {
+        let mut sheet = record.clone();
+        for e in &mut sheet.edges {
+            e.uses.retain(|u| faces.contains(&(u.face as usize)));
+        }
+        let got = sheet_view_area(&sheet, faces).unwrap().unwrap();
+        assert!((got - want).abs() < 1e-9, "{faces:?}: {got} against {want}");
+    }
 }
 
 /// A flat net is a plane also where its derivatives give no normal at the middle of its range
@@ -569,10 +631,10 @@ fn patches_double_a_sheet_only_where_they_close_all_of_it_in_one_plane() {
 /// surface leaves it, and the sheet is not flat.
 #[test]
 fn a_flat_net_with_no_normal_in_its_middle_is_a_doubled_sheet() {
-    use crate::record_check::sheet_doubled_by;
     use solidcore_record::brep::{Curve, Surface};
 
     all_fixes();
+    let none = Vec::<Vec<usize>>::new();
     let side = |y: f64| Curve::Spline {
         knots: vec![0.0, 0.0, 1.0, 1.0],
         points: vec![[0.0, y, 10.0], [20.0, y, 10.0]],
@@ -596,10 +658,10 @@ fn a_flat_net_with_no_normal_in_its_middle_is_a_doubled_sheet() {
             sheet.faces[0].nurbs = None;
             sheet.faces[0].domain = [[0.0, 1.0]; 2];
             let (lo, hi) = ([0.0; 3], [20.0, 20.0, 10.0]);
-            sheet_doubled_by(&sheet, std::slice::from_ref(&rim), &[&fill], lo, hi).unwrap()
+            doubled_sheets(&sheet, std::slice::from_ref(&rim), &[&fill], lo, hi).unwrap()
         };
-        assert_eq!(doubled(0.0), Some(vec![0]), "{columns:?}");
-        assert_eq!(doubled(0.01), None, "{columns:?}");
+        assert_eq!(doubled(0.0), [[0]], "{columns:?}");
+        assert_eq!(doubled(0.01), none, "{columns:?}");
     }
 }
 
@@ -1344,7 +1406,10 @@ fn the_result_contract() {
         out,
         Some((
             Some(Error::Empty),
-            Some(Error::NotSolidBecause(crate::SolidTest::PointersInvalid)),
+            Some(Error::NotSolidBecause(
+                crate::SolidTest::PointersInvalid,
+                None
+            )),
             true,
             true
         ))
@@ -1384,8 +1449,8 @@ fn a_proved_result_names_the_test_it_fails() {
     assert_eq!(
         out,
         [
-            Some(Error::NotSolidBecause(SolidTest::PointersInvalid)),
-            Some(Error::NotSolidBecause(SolidTest::VolumeNegative)),
+            Some(Error::NotSolidBecause(SolidTest::PointersInvalid, None)),
+            Some(Error::NotSolidBecause(SolidTest::VolumeNegative, None)),
         ]
     );
     assert_eq!(
@@ -1433,9 +1498,9 @@ fn check_solid_names_the_test_a_body_fails() {
     assert_eq!(
         tests,
         [
-            Some(Error::NotSolidBecause(SolidTest::NotManifold)),
-            Some(Error::NotSolidBecause(SolidTest::PointersInvalid)),
-            Some(Error::NotSolidBecause(SolidTest::VolumeNegative)),
+            Some(Error::NotSolidBecause(SolidTest::NotManifold, None)),
+            Some(Error::NotSolidBecause(SolidTest::PointersInvalid, None)),
+            Some(Error::NotSolidBecause(SolidTest::VolumeNegative, None)),
         ]
     );
     assert_eq!(
@@ -1573,7 +1638,7 @@ fn a_refused_edit_leaves_the_body_as_it_was() {
     .unwrap();
     assert_eq!(
         opened,
-        Err(Error::NotSolidBecause(crate::SolidTest::NotManifold))
+        Err(Error::NotSolidBecause(crate::SolidTest::NotManifold, None))
     );
     assert_eq!(as_it_is(&b), before);
     let failed: crate::Result<()> = with_body("fails after an edit", &b, |_, br| {
@@ -1652,7 +1717,7 @@ fn a_result_stated_solid_must_be_one() {
     .unwrap();
     assert_eq!(
         r,
-        Err(Error::NotSolidBecause(crate::SolidTest::NotManifold))
+        Err(Error::NotSolidBecause(crate::SolidTest::NotManifold, None))
     );
     assert_eq!(b.to_smb(false).unwrap(), before);
 }

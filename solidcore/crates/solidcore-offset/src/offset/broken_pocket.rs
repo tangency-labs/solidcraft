@@ -473,10 +473,8 @@ fn corner_stays(k: &Kernel, filled: &Brep, p: &Pocket, wall: f64) -> Result<bool
         if one == two {
             continue;
         }
-        let Some(lost) = within(k, filled, e, p, near)? else {
-            return Ok(true);
-        };
-        if lost.is_empty() {
+        let lost = within(k, filled, e, p, near)?;
+        if lost.as_ref().is_some_and(Vec::is_empty) {
             continue;
         }
         let mut uses = Vec::new();
@@ -496,6 +494,11 @@ fn corner_stays(k: &Kernel, filled: &Brep, p: &Pocket, wall: f64) -> Result<bool
         {
             continue;
         }
+        // (only now: an edge along the pocket's wall, as a split of a dome can run, has no place to
+        // find, and is no inside corner where it is smooth or an outside edge)
+        let Some(lost) = lost else {
+            return Ok(true);
+        };
         let options = eu3::BinormalOptions::default();
         let interval = filled.edge(e)?.interval;
         let (start, end) = edge::start_end_vertices(filled, e)?;
@@ -690,6 +693,48 @@ mod tests {
                 "{off}"
             );
         }
+    }
+
+    /// A pin whose rims run along the pocket's wall all the way round. Where they enter it can't be
+    /// told, but they are outside edges, so no inside corner was there.
+    #[test]
+    fn an_outside_edge_along_the_pocket_s_wall_is_no_corner() {
+        let mut k = Kernel::default();
+        let (base, up) = (Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+        let frame =
+            Axis2Placement::from_stored(base, Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        let pin = create_cylinder_on(&mut k, &frame, 1.0, 5.0).unwrap();
+        let pocket = Pocket {
+            faces: Vec::new(),
+            origin: base,
+            axis: up,
+            radius: 1.0,
+            floors: [None; 2],
+        };
+        let near = pin.tolerance();
+        let told = |e| within(&k, &pin, e, &pocket, near).unwrap().is_some();
+        assert!(pin.edges().ids().any(|e| !told(e)), "no rim runs along");
+        assert!(!corner_stays(&k, &pin, &pocket, 0.3).unwrap());
+    }
+
+    /// A blind hole whose floor meets its side along the pocket's wall all the way round. Where that
+    /// edge enters the pocket can't be told either, and it is an inside corner, so it stays one.
+    #[test]
+    fn an_inside_edge_along_the_pocket_s_wall_stays_a_corner() {
+        let mut k = Kernel::default();
+        let (x, y) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        let plate = create_box(&mut k, Point3::new(-5.0, -5.0, 0.0), 10.0, 10.0, 10.0).unwrap();
+        let frame = Axis2Placement::from_stored(Point3::new(0.0, 0.0, 5.0), x, y);
+        let hole = create_cylinder_on(&mut k, &frame, 1.0, 10.0).unwrap();
+        let plate = boolean_difference(&mut k, plate, hole).unwrap();
+        let pocket = Pocket {
+            faces: Vec::new(),
+            origin: Point3::new(0.0, 0.0, 0.0),
+            axis: Vec3::new(0.0, 0.0, 1.0),
+            radius: 1.0,
+            floors: [None; 2],
+        };
+        assert!(corner_stays(&k, &plate, &pocket, 0.3).unwrap());
     }
 
     /// Three square faces' offsets meet a wall off along each axis; three whose normals lie nearly

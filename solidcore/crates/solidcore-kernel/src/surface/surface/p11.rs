@@ -1136,6 +1136,10 @@ impl<'t, O: SolutionObject + 't> CsGlobalSolver<'t, '_, O> {
                         solution.objects[1] = Some(surface_handle);
                         set_nodes(&mut solution, branch);
                         self.add_sorted_solution(&solution, SortKey::ByValueWithParameter, true)?;
+                        // (not upstream) no more work - the one solution asked for is found
+                        if self.base.is_answered() {
+                            return Ok(false);
+                        }
                     }
                 }
             }
@@ -1435,6 +1439,10 @@ impl<'t, O: SolutionObject + 't> SsGlobalSolver<'t, '_, O> {
                     r.solution_type = SolutionType::SingleValue;
                     self.add_sorted_solution(&r, SortKey::ByValueWithParameter, true)?;
                 }
+                // (not upstream) no more work - the one solution asked for is found
+                if self.base.is_answered() {
+                    return Ok(());
+                }
             }
         }
         Ok(())
@@ -1593,6 +1601,10 @@ impl<'t, O: SolutionObject + 't> SsGlobalSolver<'t, '_, O> {
                         solution.objects[1] = objects[1];
                         set_nodes(&mut solution, branch);
                         self.add_sorted_solution(&solution, SortKey::ByValueWithParameter, true)?;
+                        // (not upstream) no more work - the one solution asked for is found
+                        if self.base.is_answered() {
+                            return Ok(false);
+                        }
                     }
                 }
             }
@@ -1622,6 +1634,10 @@ impl<'t, O: SolutionObject + 't> SsGlobalSolver<'t, '_, O> {
             objects,
             process_boundary_curves,
         )?;
+        // (not upstream) no more work - the one solution asked for is found
+        if self.base.is_answered() {
+            return Ok(false);
+        }
 
         let polar1 = cache1.polar_box_unstored(k, id1)?;
         let polar2 = cache2.polar_box_unstored(k, id2)?;
