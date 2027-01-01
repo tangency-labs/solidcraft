@@ -107,7 +107,7 @@ pub(super) fn send(s: &mut Session, r: Send<'_>) -> Result<Value> {
     let mut out = match r.dest {
         Dest::Path(path) => {
             let how = ForPrint { side_by_side: r.side_by_side, ..ForPrint::SLICER };
-            export_laid_to(s, path, r.format, &r.bodies, &r.parts, r.quality, how)?
+            export_laid_to(s, path, r.format, &r.bodies, &r.parts, r.quality, how, None)?
         }
         Dest::Folder => write_in_folder(s, &r)?,
     };

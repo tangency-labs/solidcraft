@@ -5803,7 +5803,9 @@ mod tests {
         h.app.set_origin_shown(false);
         let at = centre - vec2(60.0, 60.0);
         h.frame_with(vec![Event::PointerMoved(at)]);
-        let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+        // Cmd on macOS, where Control and a left press is a secondary click (`control_click`).
+        let mac = cfg!(target_os = "macos");
+        let ctrl = Modifiers { ctrl: !mac, mac_cmd: mac, command: true, ..Modifiers::NONE };
         let held = |h: &crate::scenario::Harness| crate::prefs::axis_orbit::held(&h.app);
         h.frame_with_modifiers(vec![Event::Cut], ctrl);
         h.frame_with_modifiers(vec![mouse_button(Primary, true, at, ctrl)], ctrl);
@@ -10056,6 +10058,9 @@ mod view_key_tests {
         let after = h.app.cam_anim.map_or(h.app.cam, |a| a.end()).roll;
         assert!(((before - after).to_degrees().rem_euclid(360.0) - 15.0).abs() < 1e-6);
         assert!(h.app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.line"), "the Line tool is still there");
+        h.app.start("view.level");
+        assert_eq!(h.app.cam_anim.map_or(h.app.cam, |a| a.end()).roll, 0.0);
+        assert!(h.app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.line"), "Level View leaves it too");
     }
 
     /// #43604: a roll during a glide goes on from where the glide ends, with the zoom made

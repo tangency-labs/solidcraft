@@ -685,6 +685,26 @@ fn seat_at(st: &ModelState, component: u64, p: Vec3, start: Option<Vec3>, bore: 
     Ok(Seat { body, plane: frame.plane, inward: frame.inward, radius: cyl.radius, room: frame.room, face, at: frame.at })
 }
 
+/// Whether a curved neighbour reaches this end of the round face. A ring cut or an isolated
+/// stretch may stop at a sharp shoulder, but not partway through a fillet or a foot chamfer.
+/// Read the neighbours of every piece on the cylinder, using their exact trim extrema along
+/// the axis. A partly rounded foot counts too, even if a planar shoulder still meets it.
+/// Curved faces wholly inside the span (a cross hole) or at the other, free end are not supports
+/// of this end. If the support cannot be read, leave the whole-body face move to decide it.
+fn curved_support(st: &ModelState, seat: &Seat) -> bool {
+    let Some(body) = st.bodies.iter().find(|b| b.name == seat.body) else { return true };
+    let Some(face) = seat.face else { return true };
+    let faces = kernel::with_same_surface(&body.body, &[face]);
+    let inward = if seat.inward > 0.0 { seat.plane } else { seat.plane.flipped(false) };
+    faces.iter().flat_map(|&f| kernel::face_neighbours(&body.body, f)).any(|other| {
+        if faces.contains(&other) || matches!(kernel::face_surface(&body.body, other), Some(kernel::FaceSurface::Plane { .. })) {
+            return false;
+        }
+        let Ok(Some(ends)) = body.body.face_boundary_ends(&[other], inward.normal()) else { return true };
+        ends.into_iter().any(|p| inward.height(p) <= body.body.tolerance())
+    })
+}
+
 /// The seat after its round face has moved `by` out from the axis (into a bore: a negative `by`): the face has the
 /// new radius, and the point on it has moved with it.
 fn moved_seat(seat: &Seat, by: f64) -> Seat {
@@ -724,6 +744,24 @@ fn move_round_face(st: &mut ModelState, seat: &Seat, by: f64, key: &str) -> Resu
         *slot = mb.remade(Traced::step(nb, &[&input]));
     }
     Ok(())
+}
+
+/// A refusal can ask for another construction. A stop (including one reported while a
+/// reader was running) and an internal error cannot.
+fn resize_refused(error: &DocError) -> bool {
+    if rebuild_stopped(error) {
+        return false;
+    }
+    match error {
+        DocError::Invalid(_) => true,
+        DocError::Kernel(error) => !matches!(
+            error,
+            kernel::KernelError::Stopped(_)
+                | kernel::KernelError::Internal(_)
+                | kernel::KernelError::Heal(kernel::api::refusals::HealFailure::Stopped)
+        ),
+        _ => false,
+    }
 }
 
 /// Says that the faces the tools' face called `role` left on the body called `body` stand for the body's own
@@ -1064,7 +1102,8 @@ fn cut_shaft(st: &mut ModelState, n: &SplineNumbers, plan: &SplinePlan, seat: &S
     // How far the tools reach past the faces they would otherwise only touch.
     let margin = tool_margin(depth);
     let key = tool_key(n, seat);
-    let resized = (top - seat.radius).abs() > tol;
+    let resize_by = top - seat.radius;
+    let resized = resize_by.abs() > tol;
     // The two ends of the round face, as the shaft has them before this feature: a chamfer or a round the shaft
     // already has on an end is cut through, as a cutter runs out of the work, and follows the shaft to its new size.
     // The far end matters where the shaft is resized (the whole face is) and where the teeth run to it.
@@ -1078,7 +1117,26 @@ fn cut_shaft(st: &mut ModelState, n: &SplineNumbers, plan: &SplinePlan, seat: &S
     // and through what the shaft has on its end (a chamfer, a round). At a shoulder and at a neck it stops with
     // the face.
     let past = |e: &End| end_run_past(e, margin);
-    if resized && top > seat.radius {
+    // First let the whole face carry its support. If the offset refuses (a fillet as wide as its
+    // shoulder, for one), keep the former ring/stretch sizing and tell the user about the step it
+    // leaves at the foot.
+    let follow_support = resized && [(&near, seat), (&far, &beyond)].into_iter().any(|(e, at)| !e.open && curved_support(st, at));
+    let support_sized = if follow_support {
+        match move_round_face(st, seat, resize_by, &format!("{key}|support moved")) {
+            Ok(()) => true,
+            Err(e) if resize_refused(&e) => {
+                append_warning(
+                    warning,
+                    "a small step stays at the shaft's foot because its fillet or chamfer could not follow the spline's diameter".into(),
+                );
+                false
+            }
+            Err(e) => return Err(e),
+        }
+    } else {
+        false
+    };
+    if resized && !support_sized && top > seat.radius {
         // The round face itself moves out to the major diameter, and every face next to it is carried on on its
         // own surface: a hole across the shaft, a keyway or a flat stays open through the new surface, with its own
         // walls, as if the shaft had been that large when they were cut, and a round on an end follows at its own
@@ -1091,12 +1149,15 @@ fn cut_shaft(st: &mut ModelState, n: &SplineNumbers, plan: &SplinePlan, seat: &S
         let passes = [(&near, seat), (&far, &beyond)]
             .into_iter()
             .any(|(e, at)| !e.open && stands_over(st, at, old_radius, -reach, 0.0).is_some_and(|r| r > old_radius + tol && r < top + tol));
-        let grown = if passes {
-            grow_stretch(st, seat, top - seat.radius, past(&near), past(&far))
+        let grown = if follow_support || passes {
+            grow_stretch(st, seat, resize_by, past(&near), past(&far))
         } else {
-            move_round_face(st, seat, top - seat.radius, &format!("{key}|moved"))
+            move_round_face(st, seat, resize_by, &format!("{key}|moved"))
         };
         grown.map_err(|e| {
+            if rebuild_stopped(&e) {
+                return e;
+            }
             let size = if n.form == crate::shaft_spline::SplineForm::Involute { "module" } else { "major_diameter" };
             DocError::Invalid(format!(
                 "`{size}` makes the spline {} mm across, larger than the shaft's {} mm, and the shaft's round face could not be moved out to it ({e}): give the shaft that diameter where it is made, or tick Fixed diameter (leave `{size}` out, so the spline takes the shaft's own diameter)",
@@ -1104,6 +1165,18 @@ fn cut_shaft(st: &mut ModelState, n: &SplineNumbers, plan: &SplinePlan, seat: &S
                 show_mm(2.0 * seat.radius)
             ))
         })?;
+    } else if resized && !support_sized {
+        // A plain ring over the whole face, running on past an end the body ends at, and through what the shaft
+        // has on its end. At a shoulder and at a neck it stops with the face.
+        let (from, to) = seat.span(-past(&near), seat.room + past(&far));
+        change_kept(st, &seat.body, &format!("{key}|turned|{from}|{to}"), BoolOp::Cut, "turning the shaft down", || {
+            let ring = Region2 { outer: Loop2::circle(Vec2::ZERO, seat.radius + depth + margin), holes: vec![Loop2::circle(Vec2::ZERO, top)] };
+            let body = extruded(&seat.plane, &ring, from, to, &Joints::default(), "ring that turns the shaft down")?;
+            // Its hole leaves the shaft's surface: `side`, as a cylinder's wall is called.
+            Ok(built_round(body, &ring, "outside", "side"))
+        })?;
+    }
+    if resized && top > old_radius {
         for (e, at, which) in [(&near, seat, "near"), (&far, &beyond, "far")] {
             // A plain chamfer on an end went with the moved face along its own cone, which meets the new surface
             // further into the face: the chamfer is larger now. The end is built up square again, to the end of
@@ -1130,16 +1203,6 @@ fn cut_shaft(st: &mut ModelState, n: &SplineNumbers, plan: &SplinePlan, seat: &S
                 },
             )?;
         }
-    } else if resized {
-        // A plain ring over the whole face, running on past an end the body ends at, and through what the shaft
-        // has on its end. At a shoulder and at a neck it stops with the face.
-        let (from, to) = seat.span(-past(&near), seat.room + past(&far));
-        change_kept(st, &seat.body, &format!("{key}|turned|{from}|{to}"), BoolOp::Cut, "turning the shaft down", || {
-            let ring = Region2 { outer: Loop2::circle(Vec2::ZERO, seat.radius + depth + margin), holes: vec![Loop2::circle(Vec2::ZERO, top)] };
-            let body = extruded(&seat.plane, &ring, from, to, &Joints::default(), "ring that turns the shaft down")?;
-            // Its hole leaves the shaft's surface: `side`, as a cylinder's wall is called.
-            Ok(built_round(body, &ring, "outside", "side"))
-        })?;
     }
     if resized {
         // The new surface is still the shaft's surface: it keeps the name the shaft's own face had.
@@ -1149,7 +1212,7 @@ fn cut_shaft(st: &mut ModelState, n: &SplineNumbers, plan: &SplinePlan, seat: &S
     // had it from the start.
     let made;
     let seat = if resized {
-        made = moved_seat(seat, top - seat.radius);
+        made = moved_seat(seat, resize_by);
         &made
     } else {
         seat
@@ -1628,6 +1691,27 @@ fn cut_bore(st: &mut ModelState, n: &SplineNumbers, plan: &SplinePlan, seat: &Se
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stopped_or_internal_sizing_is_not_retried() {
+        for error in [
+            kernel::KernelError::Stopped("offset faces: cancelled".into()),
+            kernel::KernelError::Stopped("fillet: out of fuel".into()),
+            kernel::KernelError::Heal(kernel::api::refusals::HealFailure::Stopped),
+            kernel::KernelError::Internal("delete face".into()),
+        ] {
+            assert!(!resize_refused(&DocError::Kernel(error)));
+        }
+        for error in [kernel::KernelError::Invalid("offset faces".into()), kernel::KernelError::Failed("fillet".into())] {
+            assert!(resize_refused(&DocError::Kernel(error)));
+        }
+        #[cfg(feature = "solidcore")]
+        {
+            let stop = kernel::Stop::new();
+            stop.stop();
+            stop.within(|| assert!(!resize_refused(&DocError::Invalid("an unread foot".into()))));
+        }
+    }
 
     /// A reading of what stands past the end of the teeth that could not be made is refused in words that name the
     /// cutter and the way out: it is never taken as nothing standing there.
