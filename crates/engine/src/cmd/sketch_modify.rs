@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 use solidcraft_doc::ProfileSel;
 use solidcraft_kernel::planar;
 use solidcraft_sketch::{
-    ConstraintKind, ConvexOffsetFit, Curve, CurveKind, END_TOL, OffsetEnd, Shape, Sketch, TwoCircles, Wire, WireSpace, intersections,
-    intersections_within, touches_by_corner,
+    ConstraintKind, ConvexOffsetFit, Curve, CurveKind, END_TOL, OffsetEnd, Shape, Sketch, SketchPatternKind, TwoCircles, Wire, WireSpace,
+    intersections, intersections_within, touches_by_corner,
 };
 
 use super::sketch::{add_c, coincident_points, dof_now, edit, ids_of, line_or_axis_ref, mark_construction, measured_now, solve_current, unsolved};
@@ -8324,6 +8324,45 @@ fn rotate_axis_constraints(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, 
     Ok(added)
 }
 
+/// Turn the directions of each rectangular pattern whose originals and copies are all in the
+/// selection by `angle` (radians), so its copies turn with it instead of going back to where the
+/// old direction puts them. A direction line that turns along keeps setting its direction; one left
+/// behind sets it no longer, as for a pattern in a turned group. A closed group turns the patterns
+/// it carries itself, and a circular pattern's copies follow its centre.
+fn turn_patterns(sk: &mut Sketch, curves: &[usize], points: &[usize], angle: f64) -> Result<()> {
+    if angle.rem_euclid(TAU) == 0.0 {
+        return Ok(());
+    }
+    let points = involved_points(sk, curves, points);
+    let turn = rotate(Vec2::ZERO, angle);
+    let turned: Vec<(usize, SketchPatternKind)> = sk
+        .patterns
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| !sk.is_closed_group_pattern(&p.id) && !sk.pattern_has_open_seed_group(p) && whole_pattern_in(sk, p, curves, &points))
+        .filter_map(|(index, pattern)| {
+            let mut kind = pattern.kind.clone();
+            let SketchPatternKind::Rectangular { dir, dir2, direction, direction2, .. } = &mut kind else { return None };
+            let turns_along = |line: &str| {
+                sk.curve_index(line).and_then(|l| sk.curves.get(l)).is_some_and(|l| l.kind.point_ids().iter().all(|q| points.contains(q)))
+            };
+            if !direction.as_deref().is_some_and(turns_along) {
+                *dir = turn(pattern::line_direction(sk, direction.as_deref()).unwrap_or(*dir));
+                *direction = None;
+            }
+            if !direction2.as_deref().is_some_and(turns_along) {
+                *dir2 = pattern::line_direction(sk, direction2.as_deref()).or(*dir2).map(&turn);
+                *direction2 = None;
+            }
+            Some((index, kind))
+        })
+        .collect();
+    for (index, kind) in turned {
+        sk.update_pattern(index, kind)?;
+    }
+    Ok(())
+}
+
 /// Lines that were held horizontal and vertical lose both when turned off the axes. Where there
 /// were some of each, hold them parallel among themselves and one pair perpendicular, so the
 /// shape stays square to itself. A relation the rest of the sketch already implies, or that would
@@ -8581,6 +8620,7 @@ fn move_copy_in_plane(s: &mut Session, p: &Value) -> Result<Value> {
         if !sk.sync_group_sources() {
             return Err(bad(cmd, "group pose or size would be out of range"));
         }
+        turn_patterns(sk, &cs, &ps, ang)?;
         // Broken external holds must not make the rectangle's replacement relations look redundant.
         released = release_broken(sk, &held);
         if rotate_constraints {
@@ -8735,6 +8775,7 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let moved = [involved_points(sk, &cs, &ps), text_points].concat();
         let before: Vec<String> = sk.constraints.iter().map(|c| c.id.clone()).collect();
+        turn_patterns(sk, &cs, &ps, ang)?;
         let _ = rotate_axis_constraints(sk, doc, &moved, ang)?;
         sk.hold_added(&groups, &before);
         scale_dimensions(sk, doc, &cs, &moved, k)?;
@@ -8937,6 +8978,19 @@ fn place_stretched_ellipses(sk: &mut Sketch, axes: Vec<(usize, f64, Vec<(usize, 
     }
 }
 
+/// Whether the originals and every copy of `pattern` are among `curves` and `points`.
+fn whole_pattern_in(sk: &Sketch, pattern: &solidcraft_sketch::SketchPattern, curves: &[usize], points: &[usize]) -> bool {
+    !pattern.instances.is_empty()
+        && pattern
+            .entities
+            .iter()
+            .all(|id| sk.curve_index(id).is_some_and(|ci| curves.contains(&ci)) || sk.point_index(id).is_some_and(|pi| points.contains(&pi)))
+        && pattern.instances.iter().all(|inst| {
+            inst.curves.iter().all(|id| sk.curve_index(id).is_some_and(|ci| curves.contains(&ci)))
+                && inst.points.iter().all(|(_, q)| sk.point_index(q).is_some_and(|pi| points.contains(&pi)))
+        })
+}
+
 /// The driving lengths wholly inside a transformed selection scale with it. Keep formulas
 /// tied to their user parameters, and compensate references between scaled dimensions so a
 /// dimension such as `d1 / 2` does not get the factor twice.
@@ -8957,16 +9011,7 @@ fn scale_dimensions(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, curves:
                 if c.param.is_none() && sk.is_closed_group_pattern(pattern) {
                     return false;
                 }
-                return sk.patterns.iter().find(|p| p.id == *pattern).is_some_and(|pat| {
-                    !pat.instances.is_empty()
-                        && pat.entities.iter().all(|id| {
-                            sk.curve_index(id).is_some_and(|ci| curves.contains(&ci)) || sk.point_index(id).is_some_and(|pi| points.contains(&pi))
-                        })
-                        && pat.instances.iter().all(|inst| {
-                            inst.curves.iter().all(|id| sk.curve_index(id).is_some_and(|ci| curves.contains(&ci)))
-                                && inst.points.iter().all(|(_, q)| sk.point_index(q).is_some_and(|pi| points.contains(&pi)))
-                        })
-                });
+                return sk.patterns.iter().find(|p| p.id == *pattern).is_some_and(|pat| whole_pattern_in(sk, pat, curves, points));
             }
             let pts = sk.constraint_points(&c.kind);
             !pts.is_empty()
