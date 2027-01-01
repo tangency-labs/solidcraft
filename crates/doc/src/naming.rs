@@ -2506,21 +2506,29 @@ pub fn face_spots(b: &ModelBody) -> Vec<Option<FaceSpot>> {
 /// A face no point picks (a solid's face that lies on another's with all of its area) has a place on it
 /// all the same. A mesh body's one face has a point on its largest triangle.
 pub fn face_spots_of(b: &ModelBody, faces: &[usize]) -> Vec<Option<FaceSpot>> {
-    let kept = b.face_spots.lock().ok().and_then(|kept| kept.clone());
-    // (the body is public: one put in another's place has none yet)
-    let mut known = kept.filter(|(of, _)| of.same(&b.body)).map(|(_, known)| known).unwrap_or_default();
+    // (the body is public: one put in another's place has no points yet)
+    let kept = b.face_spots.lock().ok().and_then(|kept| {
+        let (_, kept) = kept.as_ref().filter(|(of, _)| of.same(&b.body))?;
+        Some(faces.iter().filter_map(|face| Some((*face, *kept.get(face)?))).collect())
+    });
+    let mut known: HashMap<usize, FaceSpot> = kept.unwrap_or_default();
     let missing: Vec<usize> = faces.iter().copied().filter(|face| !known.contains_key(face)).collect();
     if !missing.is_empty() {
         #[cfg(test)]
         crate::eval::cost_tests::count(|c| c.face_spots += missing.len());
         let surfaces: HashMap<usize, _> = missing.iter().filter_map(|&face| Some((face, solidcraft_kernel::face_surface(&b.body, face)?))).collect();
         let points = if b.body.is_mesh() { points_inside(b, &missing).into_iter().collect() } else { picking_points(b, &missing, &surfaces) };
-        known.extend(points.into_iter().map(|(face, point)| (face, FaceSpot { point, surface: surfaces.get(&face).copied() })));
+        let found = points.into_iter().map(|(face, point)| (face, FaceSpot { point, surface: surfaces.get(&face).copied() }));
+        let found: HashMap<usize, FaceSpot> = found.collect();
+        known.extend(&found);
         // (work that was stopped may have left a better point unfound)
         if !crate::forms::stopped()
             && let Ok(mut kept) = b.face_spots.lock()
         {
-            *kept = Some((b.body.clone(), known.clone()));
+            match &mut *kept {
+                Some((of, kept)) if of.same(&b.body) => kept.extend(found),
+                kept => *kept = Some((b.body.clone(), found)),
+            }
         }
     }
     faces.iter().map(|face| known.get(face).copied()).collect()
