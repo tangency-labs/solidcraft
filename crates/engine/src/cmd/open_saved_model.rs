@@ -4533,6 +4533,7 @@ impl Session {
         }
         let background = std::mem::replace(&mut self.background_checks, false);
         self.refresh();
+        self.note_body_origins();
         self.note_copied_bodies();
         let clean = !self.document_differs();
         super::old_sections::keep_faces(&mut self.doc, &mut self.model);

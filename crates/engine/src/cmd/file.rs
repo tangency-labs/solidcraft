@@ -6500,7 +6500,7 @@ fn skipped_from_warnings(s: &Session, warnings: &[String]) -> Result<Vec<String>
 
 /// A picture of the part, drawn only for a format that has a place for it.
 fn export_thumbnail(s: &Session, format: Format, bodies: &[String]) -> Option<Vec<u8>> {
-    format.has_thumbnail().then(|| crate::thumbnail::exported(s, bodies)).flatten()
+    format.has_thumbnail().then(|| solidcraft_profile::scope("export", "thumbnail", || crate::thumbnail::exported(s, bodies))).flatten()
 }
 
 /// `physics` as `file.export` reads it: true writes the joints, grounding and each component's
