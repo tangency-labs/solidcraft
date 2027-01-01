@@ -11388,6 +11388,80 @@ fn shape_index_matches_same_shape_for_lazy_moved_and_ready_bodies() {
 }
 
 #[test]
+fn immediate_eviction_matches_inserting_and_trimming_the_snapshot() {
+    use super::{CacheEntry, CachedEval, Change, EvalCache, ImportChange, KeptSlot, Store};
+    let shape = kernel::box_solid(Vec3::ZERO, Vec3::new(1.0, 2.0, 3.0)).unwrap();
+    let mut source = ModelBody::new("source".into(), shape.clone(), 1);
+    source.names = crate::naming::NameCell::known(Arc::new((0..6).map(|i| format!("F1:face:{i}")).collect()));
+    let mut shared = ModelBody::new("shared".into(), shape.clone(), 2);
+    shared.names = crate::naming::NameCell::same(&source);
+    let fresh = ModelBody::new("fresh".into(), shape, 3);
+    let state = Arc::new(ModelState { bodies: vec![shared, fresh], ..Default::default() });
+    let whole = CachedEval {
+        error: None,
+        error_code: None,
+        warning: None,
+        import_report: None,
+        repair: None,
+        lost_projections: None,
+        refused_faces: None,
+        tries_cut: false,
+        ms: 1.0,
+        state: state.clone(),
+        unchecked: None,
+        results: None,
+    };
+    let change = whole.with(Change::Import(ImportChange { bodies: Arc::from([]), threads: Arc::from([]), blocked: Arc::from([]) }));
+    let entry = CacheEntry { key: 10, feature: 2, whole: whole.clone(), bytes: 100, cache_whole: true, change: Some((3, change)) };
+    let mut cache = EvalCache::with_budget(100);
+    let mut reference = Store::new(100);
+    let mut initial = Vec::new();
+    state.bodies[0].display_units(&mut initial);
+    for store in [&mut cache.states, &mut reference] {
+        store.put_with_display(20, whole.clone(), 100, 1.0, &initial);
+        store.charge_display(|_| true, []);
+        assert!(store.dirty.is_empty());
+    }
+    let display = state.display_units();
+    reference.put_with_display(10, whole, 100, 1.0, &display);
+    let cache = std::sync::Mutex::new(cache);
+    let kept = KeptSlot(Some(Arc::new(KeptResults::default())));
+    let (_, clones) = body_clones(|| entry.put(&cache, &kept));
+    assert_eq!(clones, 0);
+    assert_eq!(kept.0.as_ref().unwrap().len(), 1);
+    let mut cache = cache.lock().unwrap();
+    assert!(cache.change(3).is_some());
+    let got = &cache.states;
+    assert!(!got.map.contains_key(&10) && got.map.contains_key(&20));
+    assert_eq!(got.by_worth, reference.by_worth);
+    assert_eq!(got.floor.to_bits(), reference.floor.to_bits());
+    assert_eq!(got.bytes, reference.bytes);
+    assert_eq!(got.dirty, reference.dirty);
+    assert!(!got.dirty.is_empty());
+    assert_eq!(got.units.len(), reference.units.len());
+    for (id, unit) in &got.units {
+        assert_eq!(unit.holders, reference.units[id].holders);
+        assert_eq!(unit.payer, reference.units[id].payer);
+    }
+    assert!(state.bodies[0].names.retains_ancestors());
+    assert!(state.bodies[0].names.cached_names().is_some());
+}
+
+#[test]
+fn immediate_eviction_requires_a_new_key_and_an_exact_first_victim() {
+    let mut store = super::Store::new(100);
+    assert!(store.evicted_on_insert(1, 200, 1.0).is_none());
+    store.put(5, (), 100, 1.0);
+    assert!(store.evicted_on_insert(5, 200, 1.0).is_none());
+    assert!(store.evicted_on_insert(6, 100, 1.0).is_none());
+    assert!(store.evicted_on_insert(4, 100, 1.0).is_some());
+    assert!(store.evicted_on_insert(4, 100, 2.0).is_none());
+    assert!(store.evicted_on_insert(4, usize::MAX, 1.0).is_none());
+    store.budget = 200;
+    assert!(store.evicted_on_insert(4, 100, 1.0).is_none());
+}
+
+#[test]
 fn over_budget_pinned_snapshot_skips_body_clones_but_keeps_the_change() {
     use super::{CacheEntry, CachedEval, Change, EvalCache, ImportChange, KeptSlot};
     let block = |name: &str, width| ModelBody::new(name.into(), kernel::box_solid(Vec3::ZERO, Vec3::new(width, 2.0, 3.0)).unwrap(), 1);

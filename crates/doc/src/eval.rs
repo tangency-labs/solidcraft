@@ -4653,6 +4653,19 @@ impl<V: Clone> Store<V> {
         self.floor + worth_per_byte(ms, bytes)
     }
 
+    /// If this new entry would be the first victim of the very trim its insertion
+    /// triggers, return the floor that trim sets. Use the same key tie-breaker.
+    /// Replacements and saturating totals go through the full store.
+    fn evicted_on_insert(&self, key: u64, bytes: usize, ms: f64) -> Option<f64> {
+        let added = self.bytes.checked_add(bytes)?;
+        if (added <= self.budget && self.map.len() < CACHE_ENTRIES) || self.map.contains_key(&key) {
+            return None;
+        }
+        let first = *self.by_worth.first()?;
+        let worth = self.worth(cost_ms(ms), bytes);
+        ((worth.to_bits(), key) < first).then_some(worth)
+    }
+
     /// Drop the values `keep` says no to.
     fn retain(&mut self, keep: impl Fn(&V) -> bool) {
         let gone: Vec<u64> = self.map.iter().filter(|(_, e)| !keep(&e.value)).map(|(k, _)| *k).collect();
@@ -5017,8 +5030,20 @@ fn pinned_ancestor_bytes(state: &ModelState) -> usize {
 }
 
 impl CacheEntry {
+    fn store_change(&mut self, cache: &mut EvalCache) {
+        if let Some((k, change)) = self.change.take() {
+            let bytes = change.state.retained_bytes();
+            if matches!(change.state, Change::Import(_)) && change.error.is_none() {
+                cache.pin_import(self.feature, k, change, bytes);
+            } else {
+                let display = change.state.display_units();
+                cache.changes.put_with_display(k, change, bytes, self.whole.ms, &display);
+            }
+        }
+    }
+
     /// Stores the entry in `cache`, and its whole result in `kept`.
-    fn put(self, cache: &std::sync::Mutex<EvalCache>, kept: &KeptSlot) {
+    fn put(mut self, cache: &std::sync::Mutex<EvalCache>, kept: &KeptSlot) {
         if let Some(k) = &kept.0 {
             k.put(self.key, &self.whole, self.bytes);
         }
@@ -5026,28 +5051,43 @@ impl CacheEntry {
             return;
         }
         let detach = cache_detachments(&self.whole.state);
-        let (pinned, budget) = {
+        let ms = self.whole.ms;
+        let (pinned, total, budget) = {
             let Ok(mut m) = cache.lock() else { return };
-            (m.ancestry.pinned_after(&self.whole.state, &detach), m.states.budget)
+            let pinned = m.ancestry.pinned_after(&self.whole.state, &detach);
+            let total = self.bytes.saturating_add(pinned);
+            let budget = m.states.budget;
+            // The change and imports use separate stores. The state store stays
+            // locked from the prediction until the effects of trim are complete.
+            if (pinned == 0 || total <= budget)
+                && let Some(floor) = m.states.evicted_on_insert(self.key, total, ms)
+            {
+                self.store_change(&mut m);
+                // Adding then removing the last holder leaves existing units dirty.
+                // New units disappear. Detaching names and sections leaves display
+                // identities intact, so borrow them directly from the live state.
+                for b in &self.whole.state.bodies {
+                    b.display_unit_ids(|id| {
+                        if m.states.units.contains_key(&id) {
+                            m.states.dirty.insert(id);
+                        }
+                    });
+                }
+                m.states.floor = floor;
+                // A concurrent budget reduction may have left more to evict.
+                m.states.trim();
+                return;
+            }
+            (pinned, total, budget)
         };
-        let total = self.bytes.saturating_add(pinned);
         // A state without pinned ancestors is eligible even when it alone exceeds the budget.
         let fits = |budget: usize| pinned == 0 || total <= budget;
-        let ms = self.whole.ms;
         // A rejected state can still contribute its change. Avoid cloning its
         // bodies, allocating empty section caches and collecting its display units.
         let whole = fits(budget).then(|| self.whole.with(detach_state_for_cache(&self.whole.state, &detach)));
         let display = whole.as_ref().map(|w| w.state.display_units()).unwrap_or_default();
         if let Ok(mut m) = cache.lock() {
-            if let Some((k, change)) = self.change {
-                let bytes = change.state.retained_bytes();
-                if matches!(change.state, Change::Import(_)) && change.error.is_none() {
-                    m.pin_import(self.feature, k, change, bytes);
-                } else {
-                    let display = change.state.display_units();
-                    m.changes.put_with_display(k, change, bytes, ms, &display);
-                }
-            }
+            self.store_change(&mut m);
             // A shared cache's budget can change while preparing the copy.
             if fits(m.states.budget)
                 && let Some(whole) = whole
