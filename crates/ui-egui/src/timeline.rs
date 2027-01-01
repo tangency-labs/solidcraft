@@ -721,7 +721,7 @@ fn construction_plane_icon(plane: &PlaneRef) -> &'static str {
         PlaneRef::Midplane { .. } => "plane_midplane",
         PlaneRef::TwoEdges { .. } => "plane_two_edges",
         PlaneRef::AxisPoint { .. } => "plane_axis_point",
-        PlaneRef::ThreePoints { .. } => "plane_three_points",
+        PlaneRef::ThreePoints { .. } | PlaneRef::BestFit { .. } => "plane_three_points",
         PlaneRef::Tangent { .. } => "plane_tangent",
         PlaneRef::AlongPath { .. } => "plane_along_path",
         PlaneRef::Perpendicular { .. } => "plane_perpendicular",
@@ -772,12 +772,11 @@ pub(crate) fn delete_checked_features(app: &mut SolveApp, ids: Vec<u64>, groups:
     let deleting: Vec<&str> = ids.iter().filter_map(|id| app.session.doc.feature(*id)).map(|f| f.name.as_str()).collect();
     let mut with = std::collections::BTreeSet::new();
     let mut fail = std::collections::BTreeSet::new();
-    let mut canvases = std::collections::BTreeSet::new();
+    // The images are asked for all of them together (`Document::canvases_lost_by_deleting`).
+    let canvases = app.session.doc.canvases_lost_by_deleting(&ids);
     let mut unchecked = Vec::new();
     for deps in reports {
         unchecked.extend(crate::delete::unchecked_to_name(app, deps));
-        // (a canvas is no feature: one with a deleted feature's name is still listed)
-        canvases.extend(crate::delete::names(deps, "lost_canvases"));
         for (key, output) in [("deleted_with_it", &mut with), ("would_fail", &mut fail)] {
             output.extend(
                 deps.get(key)
@@ -794,13 +793,7 @@ pub(crate) fn delete_checked_features(app: &mut SolveApp, ids: Vec<u64>, groups:
         let params = crate::delete::checked_as_preferred(app, delete_params(&ids, &groups));
         let _ = app.run_heavy("timeline.delete", params);
     } else {
-        let asked = crate::dialogs::Dialog::confirm_delete_many(
-            ids,
-            groups,
-            with.into_iter().collect(),
-            fail.into_iter().collect(),
-            canvases.into_iter().collect(),
-        );
+        let asked = crate::dialogs::Dialog::confirm_delete_many(ids, groups, with.into_iter().collect(), fail.into_iter().collect(), canvases);
         app.dialog = Some(asked.naming_unchecked(unchecked));
     }
 }
@@ -2852,7 +2845,7 @@ mod tests {
             ("two_edges", PlaneRef::TwoEdges { a: reference(), b: reference() }),
             ("three_points", PlaneRef::ThreePoints { a: reference(), b: reference(), c: reference() }),
             ("tangent", PlaneRef::Tangent { face: reference(), at: Vec3::ZERO, reference: None, angle: None, point: None }),
-            ("along_path", PlaneRef::AlongPath { path: reference(), t: "0.5".into(), chain: false, lie_along: false }),
+            ("along_path", PlaneRef::AlongPath { path: reference(), t: "0.5".into(), distance: None, chain: false, lie_along: false }),
             ("perpendicular", PlaneRef::Perpendicular { plane: reference(), line: reference() }),
         ] {
             cases.push((format!("construct.plane.{id}"), FeatureKind::ConstructionPlane { plane }));

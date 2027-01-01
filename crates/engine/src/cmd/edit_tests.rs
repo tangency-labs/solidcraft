@@ -4728,6 +4728,34 @@ fn a_pick_point_that_moves_a_hair_keeps_its_stretches_name_and_a_new_edge_keeps_
 
 // `selection.get`: the selection read back, resolved, without changing anything.
 
+/// Rounding another edge renumbers the body's edges: the selected edge stays the selected edge.
+#[test]
+fn a_selected_edge_stays_selected_when_a_feature_renumbers_the_edges() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "body_name": "A"}));
+    run(&mut s, "select.set", json!({"items": [{"type": "edge", "body": "A", "point": [15, 0, 10]}]}));
+    let picked = run(&mut s, "selection.get", json!({}))["items"][0]["name"].clone();
+    run(&mut s, "solid.fillet", json!({"body": "A", "edges": [{"point": [0, 0, 5]}], "radius": 2}));
+    let after = run(&mut s, "selection.get", json!({}))["items"][0].clone();
+    assert_eq!(after["name"], picked, "{after}");
+    assert_eq!(after["length_mm"].as_f64().map(f64::round), Some(28.0), "{after}");
+    assert!(after["start"][0].as_f64().is_some_and(|x| (x - 2.0).abs() < 1e-6 || (x - 30.0).abs() < 1e-6), "{after}");
+    // What reads the edge's number takes the same edge.
+    run(&mut s, "select.parallel_edges", json!({}));
+
+    // Picked near the end the round takes away: the point moves onto what is left of the edge.
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "select.set", json!({"items": [{"type": "edge", "body": "A", "point": [0.5, 0, 10]}]}));
+    // A plugin's commands run on a copy: it follows nothing, so the live session follows once.
+    let mut copy = s.scratch();
+    run(&mut copy, "solid.fillet", json!({"body": "A", "edges": [{"point": [0, 0, 5]}], "radius": 2}));
+    assert_eq!(copy.selection, s.selection);
+    run(&mut s, "solid.fillet", json!({"body": "A", "edges": [{"point": [0, 0, 5]}], "radius": 2}));
+    let after = run(&mut s, "selection.get", json!({}))["items"][0].clone();
+    assert_eq!(after["name"], picked, "{after}");
+    assert!(after["point"][0].as_f64().is_some_and(|x| (x - 16.0).abs() < 1e-6), "{after}");
+}
+
 fn close(v: &Value, want: f64) -> bool {
     v.as_f64().is_some_and(|x| (x - want).abs() < 1e-6)
 }

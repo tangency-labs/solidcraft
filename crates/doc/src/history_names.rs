@@ -227,7 +227,10 @@ pub(crate) fn derive(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage) -> Opti
     // feature made it from, never after another body that stands in the same place: a body built
     // the same way as another there took that body's names, and lost its references when that
     // body was deleted (#44164).
-    let own = lineage.bodies_before(&b.name);
+    // A body a split cuts with, or a solid sweep carries, is one of those: the history does not hold it,
+    // for the faces it makes come from no face it knows, yet they lie on that body's.
+    let mut own = lineage.bodies_before(&b.name);
+    own.extend(o.tools_without_history());
     let (geometric, others) = crate::naming::geometric_names_among(b, o, named.len(), &own);
     let names = finish(b, o, lineage, &operands, from_geometry(h, &operands, &named, geometric, fid));
     if !others {

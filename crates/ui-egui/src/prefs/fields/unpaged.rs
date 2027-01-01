@@ -43,6 +43,9 @@ macro_rules! unpaged_preferences {
             /// The local appearance library the Appearance panel loads whenever it opens (#20361); empty:
             /// none, the panel opens with no library, as it always has. Set by the panel's own checkbox.
             appearance_library: String = String::new();
+            /// Whether Move/Copy and the Capture Position question add a Capture Position entry to the
+            /// timeline (#42112). Default true, as before; Move/Copy's Add to Timeline remembers the last choice.
+            capture_in_timeline: bool = true;
             /// The programs the user added to the slicer list, newest first.
             custom_slicers: Vec<String> = Vec::new();
             /// Imported theme files (`theme_files`), kept here so they also work in the browser.

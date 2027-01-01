@@ -1489,6 +1489,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         hidden_sketch_copies,
         placement_orders,
         point_clouds,
+        // Read only when a Capture Position entry is deleted.
+        placed_after: _,
         // Display only: a plane's drawn size shapes nothing.
         plane_extents: _,
         // Display only: the design's own view frame shapes nothing.
@@ -1631,6 +1633,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         complex_unit_factors,
         pattern_names_in_order,
         pattern_names_by_place,
+        names_by_pick,
         copy_places,
         inactive_pattern_pieces: _, // Only used to settle names after rebuilding.
         made_component,
@@ -1684,6 +1687,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *complex_unit_factors == b.complex_unit_factors
         && *pattern_names_in_order == b.pattern_names_in_order
         && *pattern_names_by_place == b.pattern_names_by_place
+        && *names_by_pick == b.names_by_pick
         && *copy_places == b.copy_places
         && *made_component == b.made_component
         && *link_faces == b.link_faces
