@@ -36,7 +36,7 @@
   {"expect":{"shown":"Shift+C…"}},
   {"expect":{"shown":"Release all keys to confirm. Escape cancels."}},
   {"key":"ShiftLeft","pressed":false},
-  {"expect":{"shown":"Confirming shortcut… Escape cancels."}},
+  {"expect":{"shown":"Press a second key for a shortcut of two keys, or wait to confirm. Escape cancels."}},
   {"frames":65},
   {"expect":{"count":{"name":"shortcut_recording","value":0},"shortcuts":{"solid.chamfer":"Shift+C"}}},
   {"call":"ui.prefs","params":{"button":"ok"}},

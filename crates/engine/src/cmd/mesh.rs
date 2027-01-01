@@ -1,10 +1,13 @@
 //! Imported mesh bodies: parametric reconstruction, and a stack of sections sketched through
 //! one.
 
+use std::collections::HashMap;
+
 use serde_json::{Value, json};
 use solidcraft_doc::expr::Kind;
 use solidcraft_doc::{FeatureKind, MeshConvertMethod};
 use solidcraft_geom::PlaneGeom;
+use solidcraft_kernel::mesh_fit::MeshRepairReport;
 
 use super::{
     CommandSpec,
@@ -12,13 +15,17 @@ use super::{
     not_in_sketch,
 };
 use crate::schema::features::FeatureResult;
-use crate::schema::mesh::{MeshConvertParams, MeshReduceParams, MeshReduceResult, MeshSectionStackParams, MeshSectionStackResult, SkippedSection};
+use crate::schema::mesh::{
+    MeshCheckParams, MeshCheckResult, MeshConvertParams, MeshReduceParams, MeshReduceResult, MeshRepairPreview, MeshSectionStackParams,
+    MeshSectionStackResult, SkippedSection,
+};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{
     EngineError, Result, Sel, Session,
     params::{bad, bool_, expr, str_},
 };
 
+const MESH_CHECK_CONTRACT: TypedContract<MeshCheckParams> = TypedContract::new();
 const MESH_CONVERT_CONTRACT: TypedContract<MeshConvertParams> = TypedContract::new();
 const MESH_REDUCE_CONTRACT: TypedContract<MeshReduceParams> = TypedContract::new();
 const SECTION_STACK_CONTRACT: TypedContract<MeshSectionStackParams> = TypedContract::new();
@@ -28,6 +35,13 @@ const SECTION_STACK_CONTRACT: TypedContract<MeshSectionStackParams> = TypedContr
 pub const SECTION_STACK_END: &str = "the stack's end: drawn, not extruded";
 
 pub static COMMANDS: &[CommandSpec] = &[
+    CommandSpec::new("mesh.check", "Check Mesh", crate::checked!("mesh.check", check_mesh))
+        .icon("inspect")
+        .noundo()
+        .read_only()
+        .contract(&MESH_CHECK_CONTRACT)
+        .output(output_schema_for::<MeshCheckResult>)
+        .params("body?: mesh body name (default: the selected body). Check the source mesh and preview Convert Mesh's repair without changing it → body, triangles, closed, repair (triangle counts, holes filled, remaining open and crowded edges, first pinched edge in component coordinates when known). Edge closure alone does not prove a valid solid."),
     CommandSpec::new("mesh.convert", "Convert Mesh", crate::checked!("mesh.convert", convert)).begins_edit()
         .icon("import")
         .contract(&MESH_CONVERT_CONTRACT)
@@ -450,6 +464,144 @@ fn target(s: &Session, p: &Value, cmd: &str) -> Result<String> {
         [] => Err(bad(cmd, "select a mesh body")),
         _ => Err(bad(cmd, "select one mesh body")),
     }
+}
+
+/// Most meshes [`CheckCache`] keeps a report of; it starts over when full.
+const MAX_CHECKS: usize = 256;
+
+/// What `mesh.check`'s trial repairs came to, by the mesh's geometry
+/// ([`solidcraft_doc::ModelBody::geometry_key`]). Scratch copies share it: a repair takes seconds
+/// on a large scan, so it runs on a copy beside the window, and the window's run of the same check
+/// (a batch's step, a check started from the command search) finds it here. A cancelled repair
+/// leaves nothing.
+#[derive(Default)]
+pub(crate) struct CheckCache {
+    reports: HashMap<u64, MeshRepairReport>,
+    /// Why a copy's repair was refused, for the window's run of the same check, which takes it. It
+    /// is given once: a repair can also be refused for want of memory, so the next check tries again.
+    refusals: HashMap<u64, String>,
+    /// The repairs run, for the tests.
+    #[cfg(test)]
+    pub(crate) repairs: usize,
+}
+
+impl CheckCache {
+    pub(crate) fn clear(&mut self) {
+        self.reports.clear();
+        self.refusals.clear();
+    }
+
+    /// The outcome kept for the mesh `key`; a refusal only for the window's run (`on_a_copy` false).
+    fn take(&mut self, key: u64, on_a_copy: bool) -> Option<std::result::Result<MeshRepairReport, String>> {
+        if let Some(report) = self.reports.get(&key) {
+            return Some(Ok(report.clone()));
+        }
+        if on_a_copy { None } else { self.refusals.remove(&key).map(Err) }
+    }
+
+    pub(crate) fn keep(&mut self, key: u64, outcome: &std::result::Result<MeshRepairReport, String>, on_a_copy: bool) {
+        if self.reports.len() + self.refusals.len() >= MAX_CHECKS {
+            self.clear();
+        }
+        match outcome {
+            Ok(report) => {
+                self.refusals.remove(&key);
+                self.reports.insert(key, report.clone());
+            }
+            Err(reason) if on_a_copy => {
+                self.refusals.insert(key, reason.clone());
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+impl Session {
+    /// Whether the report of the mesh body `name` is kept ([`CheckCache`]), so `mesh.check` answers
+    /// without repairing it.
+    pub fn has_mesh_check(&self, name: &str) -> bool {
+        let key = self.model.state().body(name).and_then(|b| b.geometry_key());
+        key.is_some_and(|key| self.mesh_checks.lock().is_ok_and(|checks| checks.reports.contains_key(&key)))
+    }
+}
+
+/// Show the same repair Convert Mesh would try, including the report it normally discards.
+/// Read the component definition as Convert Mesh does. A placement must not change the
+/// result of the repair or which corners fall within the weld distance.
+fn check_mesh(s: &mut Session, p: &Value) -> Result<Value> {
+    use solidcraft_kernel::mesh_fit::{MeshFitError, repair_mesh};
+    let cmd = "mesh.check";
+    let _: MeshCheckParams = crate::schema::read(cmd, p)?;
+    let given = target(s, p, cmd)?;
+    let body = s.own_body_name(&given).ok_or_else(|| bad(cmd, format!("no body `{given}`")))?;
+    let state = s.model.state();
+    let source = state.body(&body).ok_or_else(|| bad(cmd, format!("no body `{given}`")))?;
+    let (positions, triangles) = source.body.triangle_mesh().ok_or_else(|| bad(cmd, format!("`{given}` is {}, not a mesh body", kind_of(source))))?;
+    if !cfg!(feature = "mesh-convert") {
+        return Err(bad(cmd, "mesh repair is not available in this build"));
+    }
+    let stopped = || {
+        solidcraft_kernel::stop_token().is_some_and(|t| t.is_cancelled())
+            || solidcraft_kernel::watch::cancelled()
+            || solidcraft_doc::progress::cancelled()
+    };
+    if stopped() {
+        return Err(EngineError::Cancelled(cmd.into()));
+    }
+    let key = source.geometry_key();
+    let kept = key.and_then(|key| s.mesh_checks.lock().ok()?.take(key, s.is_copy));
+    let outcome = match kept {
+        Some(outcome) => outcome,
+        None => {
+            let outcome = match repair_mesh(positions, triangles) {
+                Ok(mesh) => Ok(mesh.report),
+                Err(MeshFitError::Cancelled(_)) => return Err(EngineError::Cancelled(cmd.into())),
+                Err(MeshFitError::Failed(reason)) => Err(reason.to_string()),
+            };
+            if stopped() {
+                return Err(EngineError::Cancelled(cmd.into()));
+            }
+            if let Ok(mut checks) = s.mesh_checks.lock() {
+                #[cfg(test)]
+                {
+                    checks.repairs += 1;
+                }
+                if let Some(key) = key {
+                    checks.keep(key, &outcome, s.is_copy);
+                }
+            }
+            outcome
+        }
+    };
+    let report = outcome.map_err(|reason| bad(cmd, reason))?;
+    let reply = MeshCheckResult {
+        body,
+        triangles: triangles.len(),
+        closed: source.body.is_closed_mesh(),
+        repair: MeshRepairPreview {
+            triangles_before: report.triangles_before,
+            triangles_after: report.triangles_after,
+            closed: report.triangles_after != 0 && report.closed(),
+            facets_doubled: report.facets_doubled,
+            edges_split: report.edges_split,
+            facets_unhooked: report.facets_unhooked,
+            holes_filled: report.holes_filled,
+            triangles_added: report.triangles_added,
+            pieces_removed: report.pieces_removed,
+            triangles_removed: report.triangles_removed,
+            slivers_removed: report.slivers_removed,
+            folds_laid_flat: report.folds_laid_flat,
+            corners_merged: report.corners_merged,
+            open_edges: report.open_edges,
+            crowded_edges: report.crowded_edges,
+            sheets_left_open: report.sheets_left_open,
+            shells_sharing_edges: report.shells_sharing_edges,
+            pinched_edges: report.pinched_edges,
+            first_pinched_edge: report.first_pinched_edge.map(|ends| ends.map(|p| [p.x, p.y, p.z])),
+        },
+        param_warnings: Vec::new(),
+    };
+    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 /// Create the conversion feature in its owning component and restore the original authoring context.
