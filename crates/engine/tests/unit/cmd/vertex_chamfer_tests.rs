@@ -304,6 +304,30 @@ fn an_edit_keeps_its_corner_and_follows_a_new_one() {
     assert!(rel(volume(&mut s), 50.0 * 30.0 * 14.0 - 4.5) < 1e-9 && cut_at(&s, "Block", [50.0, 30.0, 14.0], 3.0));
 }
 
+/// Naming the body of a chamfer made without one, after its corner has moved, keeps the corner.
+#[test]
+fn naming_the_body_keeps_the_corner() {
+    let mut s = sized_block();
+    run(&mut s, "solid.vertex_chamfer", json!({"vertices": [[0, 0, 10]], "distance": 3, "name": "Corner"}));
+    set(&mut s, "H", "12 mm");
+    run(&mut s, "timeline.edit", json!({"feature": "Corner", "set": {"body": "Block"}}));
+    assert_eq!(said(&s, "Corner"), "");
+    assert!(cut_at(&s, "Block", [0.0, 0.0, 12.0], 3.0));
+}
+
+/// A name takes in no point that was refused: the block is 51 mm across, so a pick may be 0.051 mm
+/// off its corner, and one 0.07 mm off is at no corner.
+#[test]
+fn a_point_beside_a_corner_is_still_refused() {
+    let mut s = block();
+    for body in [Value::Null, json!("Block")] {
+        let e = s.execute("solid.vertex_chamfer", &json!({"vertices": [[0.07, 0, 10]], "distance": 3, "body": body})).unwrap_err().to_string();
+        assert!(e.contains("no vertex at"), "{e}");
+    }
+    run(&mut s, "solid.vertex_chamfer", json!({"vertices": [[0.04, 0, 10]], "distance": 3, "name": "Corner"}));
+    assert!(rel(volume(&mut s), BLOCK - 4.5) < 1e-9, "{}", volume(&mut s));
+}
+
 /// A corner an earlier change took away is asked for again; no other corner is cut in its place.
 #[test]
 fn a_corner_that_is_gone_is_asked_for_again() {

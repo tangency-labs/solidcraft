@@ -3,7 +3,7 @@ Cut a sharp outside corner off a solid with one flat face: the corner where thre
 #### Before you start
 
 - You need a solid body with a convex corner where exactly three straight edges meet, like the corner of a block. The three faces around it must be flat.
-- Vertex Chamfer has no dialog of its own yet. Run it from a script, the command line or an assistant, giving a point at each corner to cut. A point away from every corner is refused.
+- Pick the corners and set the distances in its window. A script, the command line or an assistant gives a point at each corner to cut; a point away from every corner is refused.
 - To bevel a whole edge instead of one corner, use Chamfer.
 
 #### Options

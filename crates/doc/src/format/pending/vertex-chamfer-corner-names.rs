@@ -4,4 +4,5 @@
 //! when an earlier change moves it. An older design has no names, needs no rewrite and finds each
 //! corner by its point, as it did, until its corners are picked again. The last release opens a
 //! design that has them with a warning about the newer format, cuts the corner nearest each saved
-//! point, and keeps the names when saving; its Vertex Chamfer window drops them.
+//! point, and keeps the names when saving. Its Vertex Chamfer window drops them; an edit of
+//! `vertices` by command there leaves them, and this version then follows the corners they name.
