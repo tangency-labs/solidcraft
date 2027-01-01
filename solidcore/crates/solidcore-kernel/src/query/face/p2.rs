@@ -4393,25 +4393,28 @@ fn curve_on_classify_body<O: ClassObject>(
             } else {
                 let edges = if let Some((own_e, ref vs)) = own_endpoints {
                     // (not upstream) from the kept outline of a face with many edges
-                    let all_edges = match super::outline_memo::outline(k, objects.brep(), f)
+                    let told = super::outline_memo::outline(k, objects.brep(), f)
                         .filter(|_| tgt_loops.is_empty())
-                    {
-                        Some(outline) => outline.edges().to_vec(),
-                        None => face_edges(objects.brep(), f, false, Some(&tgt_loops))?,
-                    };
-                    let mut kept = Vec::new();
-                    for e in all_edges {
-                        if e == own_e {
-                            kept.push(e);
-                            continue;
+                        .and_then(|outline| outline.edges_at(objects.brep(), own_e, vs));
+                    if let Some(kept) = told {
+                        kept
+                    } else {
+                        let mut kept = Vec::new();
+                        for e in face_edges(objects.brep(), f, false, Some(&tgt_loops))? {
+                            if e == own_e {
+                                kept.push(e);
+                                continue;
+                            }
+                            let (a, b) =
+                                crate::topology::edge::start_end_vertices(objects.brep(), e)?;
+                            if a.is_some_and(|v| vs.contains(&v))
+                                || b.is_some_and(|v| vs.contains(&v))
+                            {
+                                kept.push(e);
+                            }
                         }
-                        let (a, b) = crate::topology::edge::start_end_vertices(objects.brep(), e)?;
-                        if a.is_some_and(|v| vs.contains(&v)) || b.is_some_and(|v| vs.contains(&v))
-                        {
-                            kept.push(e);
-                        }
+                        kept
                     }
-                    kept
                 } else {
                     face_edges(objects.brep(), f, cc.tgt_loops_only(), Some(&tgt_loops))?
                 };

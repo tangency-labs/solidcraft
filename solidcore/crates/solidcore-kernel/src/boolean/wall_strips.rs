@@ -1000,12 +1000,20 @@ fn plane_strip_witness(
         .fold(0.0_f64, |m, p| m.max(p.max_dimension()));
     let mut own_box = None;
     for &g in opposite.face_list() {
-        // a parallel or a square plane, on whichever side its material is: told before the
-        // sides are read, since most of the planes of two bodies are one of these
-        let Some((_, unsided)) = plane(opposite, g)? else {
+        // a parallel or a square plane, or one a corner of the face lies off, on whichever side its
+        // material is: told before the sides are read, since nearly all the planes of two bodies
+        // are one of these
+        let Some((origin, unsided)) = plane(opposite, g)? else {
             continue;
         };
-        if own.cross(unsided).length() <= PARALLEL || own.dot(unsided) == 0.0 {
+        let off = |p: &Point3| {
+            let size = size.max(origin.max_dimension());
+            !within_contact_tol((*p - origin).dot(unsided).abs(), reach, size)
+        };
+        if own.cross(unsided).length() <= PARALLEL
+            || own.dot(unsided) == 0.0
+            || vertices.iter().any(off)
+        {
             continue;
         }
         k.work_counters.add_strip_face_pair();
@@ -1022,13 +1030,6 @@ fn plane_strip_witness(
         }
         let size = size.max(origin.max_dimension());
         let offset = |p: &Point3| (*p - origin).dot(normal);
-        // every vertex within the intersection tolerance of the plane
-        if !vertices
-            .iter()
-            .all(|p| within_contact_tol(offset(p).abs(), reach, size))
-        {
-            continue;
-        }
         let offsets: Vec<f64> = vertices.iter().map(offset).collect();
         // an edge on the plane: the crossing (the longest, where the face has more)
         let Some((crossing, &(start, end))) = lines

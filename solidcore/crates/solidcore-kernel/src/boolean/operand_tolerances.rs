@@ -190,65 +190,65 @@ fn distinct_corner_feet(k: &Kernel, body: &Brep, other: &Balls, zone: f64) -> Re
 /// ([`least_gap_over`]): read at the box's corners, so a lean takes nothing off along the line
 /// the two planes lean about, and the same wherever the planes' origins are stored. Planes that
 /// could meet inside the box have no such distance and do not count, whatever their angle.
+///
+/// Two bodies of thousands of flat faces make millions of pairs, nearly all of which either meet
+/// among `a`'s vertices or stand no closer than a pair seen before. [`FlatFace::gap_over`] tells
+/// those apart from the few that are measured (#18061).
 fn distinct_parallel_planes(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
     let mut smallest = f64::INFINITY;
-    let mut a_box = None;
-    let mut corners = None;
-    for fa in a.faces().ids() {
+    let corners = vertex_box(a)?;
+    // A body without vertices (a ball) has no such box, and each of its pairs is measured.
+    let among = (!corners.is_init()).then(|| Within::of(&corners, corners.mid()));
+    let centre = among.map_or(Point3::ZERO, |among| among.centre);
+    let (flats, others) = (flat_faces(a, centre)?, flat_faces(b, centre)?);
+    // `a`'s box, made for the first pair that needs it, and what it holds seen from `centre`.
+    let mut a_box: Option<(Extent3d, Within)> = None;
+    for fa in &flats {
         k.check_cancelled("boolean::operand_tolerances::distinct_parallel_planes")?;
-        let Some(SurfaceKind::Plane(pa)) = a.face(fa)?.surface.as_ref().map(Surface::kind) else {
-            continue;
-        };
-        let ap = pa.position();
-        let n = ap.z_axis();
-        let len = n.length();
+        let (n, len) = (fa.normal, fa.length);
         if !(len.is_finite() && len > 0.0) {
             continue;
         }
-        for fb in b.faces().ids() {
-            let Some(SurfaceKind::Plane(pb)) = b.face(fb)?.surface.as_ref().map(Surface::kind)
-            else {
+        for fb in &others {
+            // The two meet among `a`'s vertices, or are nowhere closer than a pair seen before.
+            if among.is_some_and(|among| fa.gap_over(fb, &among)[1] < 0.0)
+                || a_box.is_some_and(|(_, all)| fa.gap_over(fb, &all)[0] >= smallest)
+            {
                 continue;
-            };
-            let bp = pb.position();
-            let m = bp.z_axis();
-            let delta = bp.origin() - ap.origin();
+            }
+            k.work_counters.add_flat_face_pair();
+            let (m, delta) = (fb.normal, fb.origin - fa.origin);
             let gap = delta.dot(n).abs() / len;
             // Three subtractions, three products, two additions and division;
             // gamma(12) also covers normal length and the final subtraction.
-            let round = gamma(12) * (ap.origin().length() + bp.origin().length()) + UNDERFLOW_ROOT;
+            let round = gamma(12) * (fa.origin.length() + fb.origin.length()) + UNDERFLOW_ROOT;
             let mut separation = gap - round;
             // An offset inside either face's declared coincidence reach is
             // already one place, not a feature to resolve more finely. In
             // particular, tightening to a fraction of such an offset would
             // invalidate the absorbed vertex balls used at curved seams.
-            let size = ap.origin().length().max(bp.origin().length());
-            let coincidence =
-                coincidence_reach_3d(k, a.face(fa)?.tolerance, b.face(fb)?.tolerance, size);
+            let size = fa.origin.length().max(fb.origin.length());
+            let coincidence = coincidence_reach_3d(k, fa.tolerance, fb.tolerance, size);
             // Planes that lean: the least gap over the box, not the gap at `b`'s origin.
             if n.cross(m).length() != 0.0 {
-                let m_len = m.length();
+                let m_len = fb.length;
                 if !(m_len.is_finite() && m_len > 0.0) {
                     continue;
                 }
                 let (n, m) = (n * (1.0 / len), m * (1.0 / m_len));
-                let (offset, q) = (delta.dot(n), bp.origin());
+                let (offset, q) = (delta.dot(n), fb.origin);
                 // Every vertex lies in the box, so planes that come within the coincidence reach
                 // over the vertices' box come within it over the box too, which then is not made.
-                let corners = match corners {
-                    Some(corners) => corners,
-                    None => *corners.insert(vertex_box(a)?),
-                };
                 if !corners.is_init()
                     && least_gap_over(&corners, n, m, offset, q) - round <= coincidence
                 {
                     continue;
                 }
-                let a_box = match a_box {
-                    Some(a_box) => a_box,
-                    None => {
-                        *a_box.insert(calculate_bounding_box(k, a, BoundingBoxOptions::default())?)
-                    }
+                let (a_box, _) = if let Some(made) = a_box {
+                    made
+                } else {
+                    let made = calculate_bounding_box(k, a, BoundingBoxOptions::default())?;
+                    *a_box.insert((made, Within::of(&made, centre)))
                 };
                 separation = least_gap_over(&a_box, n, m, offset, q) - round;
             }
@@ -258,6 +258,111 @@ fn distinct_parallel_planes(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
         }
     }
     Ok(smallest)
+}
+
+/// A box about `centre`, for [`FlatFace::gap_over`].
+#[derive(Clone, Copy)]
+struct Within {
+    centre: Point3,
+    /// Half the box's sides.
+    half: Vec3,
+    /// At least the distance from `centre` to any point of the box.
+    reach: f64,
+}
+
+impl Within {
+    /// The least box about `centre` that holds `b`.
+    fn of(b: &Extent3d, centre: Point3) -> Self {
+        let (up, down) = (b.max - centre, centre - b.min);
+        let half = Vec3::new(up.x.max(down.x), up.y.max(down.y), up.z.max(down.z));
+        Self {
+            centre,
+            half,
+            reach: half.x + half.y + half.z,
+        }
+    }
+}
+
+/// A flat face as [`distinct_parallel_planes`] reads it: its plane, tolerance, and how the plane
+/// stands to a point all the faces are measured from.
+struct FlatFace {
+    origin: Point3,
+    /// The normal as stored, its length, and the unit normal.
+    normal: Vec3,
+    length: f64,
+    unit: Vec3,
+    tolerance: f64,
+    /// The height of the common point over the plane, along `unit`.
+    height: f64,
+    /// The plane's origin's distances from zero and from the common point, which bound the
+    /// rounding of `height`.
+    far: f64,
+}
+
+/// The flat faces of `b`, measured from `centre`.
+///
+/// # Errors
+/// Those of the face walk.
+fn flat_faces(b: &Brep, centre: Point3) -> Result<Vec<FlatFace>> {
+    let mut found = Vec::new();
+    for f in b.faces().ids() {
+        let face = b.face(f)?;
+        let Some(SurfaceKind::Plane(plane)) = face.surface.as_ref().map(Surface::kind) else {
+            continue;
+        };
+        let (origin, normal) = (plane.position().origin(), plane.position().z_axis());
+        let length = normal.length();
+        let unit = normal * (1.0 / length);
+        let from = centre - origin;
+        found.push(FlatFace {
+            origin,
+            normal,
+            length,
+            unit,
+            tolerance: face.tolerance,
+            height: from.dot(unit),
+            far: origin.length() + from.length(),
+        });
+    }
+    Ok(found)
+}
+
+impl FlatFace {
+    /// Bounds of the least distance between this plane and `other`'s over the box `within`, about
+    /// the point both are measured from: at least the first, at most the second. Under zero the two
+    /// may meet there ([`least_gap_over`], which measures it; this only adds and multiplies, and
+    /// takes no root).
+    ///
+    /// Over a point `x` of the box the signed heights over the two planes differ by
+    /// `h_b - h_a + (x - c)·(m - n)`, `c` the common point, which the box's half sides `s` move by
+    /// at most `|m - n|·s` taken by axes; where the normals face apart the sum of the heights and of
+    /// the normals take the place of the differences. Of two nearly square planes, for which the
+    /// roundings may choose either, the bounds hold for both. Each height is read to a few roundings
+    /// of `far` and the rest to a few of `reach`; 128 of their sum cover them, those
+    /// `least_gap_over` takes off and its caller's.
+    fn gap_over(&self, other: &Self, within: &Within) -> [f64; 2] {
+        let (n, m, half) = (self.unit, other.unit, within.half);
+        let over = |height: f64, lean: Vec3| {
+            height.abs() - (lean.x.abs() * half.x + lean.y.abs() * half.y + lean.z.abs() * half.z)
+        };
+        let same = || over(other.height - self.height, m - n);
+        let apart = || over(other.height + self.height, m + n);
+        let (facing, slack) = (
+            n.dot(m),
+            gamma(128) * (self.far + other.far + within.reach) + 2.0 * UNDERFLOW_ROOT,
+        );
+        let (least, most) = if facing > 1e-6 {
+            let gap = same();
+            (gap, gap)
+        } else if facing < -1e-6 {
+            let gap = apart();
+            (gap, gap)
+        } else {
+            let (same, apart) = (same(), apart());
+            (same.min(apart), same.max(apart))
+        };
+        [least - slack, most + slack]
+    }
 }
 
 const OP_SUNK_CYLINDERS: &str = "boolean::operand_tolerances::distinct_sunk_cylinders";
@@ -1867,6 +1972,79 @@ mod tests {
                 assert_eq!((a.tolerance(), b.tolerance()), before);
             }
         }
+    }
+
+    /// What tells the pairs of planes apart before one is measured holds on both sides of the
+    /// measured distance ([`least_gap_over`]), so no pair is passed over that would have counted
+    /// (#18061): for planes that face alike and apart, lean by a rounding, by a hair and by a lot,
+    /// stand square to each other or a rounding beside square, a hair or far from each other, in
+    /// boxes of three sizes at the origin and far from it, with normals stored longer than one.
+    /// A plane that clears the box is told from one that meets in it wherever more than the
+    /// roundings parts the two.
+    #[test]
+    fn the_glance_at_two_planes_holds_the_distance_measured_between_them() {
+        let unit = |v: Point3| v * (1.0 / v.length());
+        let flat = |origin: Point3, normal: Point3, centre: Point3| {
+            let length = normal.length();
+            let (unit, from) = (normal * (1.0 / length), centre - origin);
+            FlatFace {
+                origin,
+                normal,
+                length,
+                unit,
+                tolerance: 1e-5,
+                height: from.dot(unit),
+                far: origin.length() + from.length(),
+            }
+        };
+        let (mut told, mut pairs) = ([0_u32; 2], 0_u32);
+        for at in [Point3::ZERO, Point3::new(3e5, -2e5, 7e4)] {
+            for size in [0.5, 40.0, 3e4] {
+                let mut within = Extent3d::new();
+                within.add_point(at - Point3::new(size, 0.3 * size, 0.1 * size));
+                within.add_point(at + Point3::new(0.2 * size, size, 0.4 * size));
+                let centre = within.mid();
+                let among = Within::of(&within, centre);
+                for n in [
+                    Point3::Z,
+                    unit(Point3::new(1.0, 2.0, -0.5)),
+                    unit(Point3::new(-3.0, 0.1, 0.2)),
+                ] {
+                    let side = unit(n.cross(Point3::new(0.3, -0.2, 0.9)));
+                    for lean in [0.0, 1e-16, 1e-9, 1e-3, 0.4, 3.0, 1e6, 1e17] {
+                        for turned in [1.0, -1.0] {
+                            let m = unit(n * turned + side * lean);
+                            for gap in [0.0, 1e-9, 2e-5, 0.1 * size, 9.0 * size] {
+                                let p = flat(at + side * (0.2 * size), n * 2.5, centre);
+                                let origin = p.origin + n * gap - side * (0.7 * size);
+                                let q = flat(origin, m * 0.3, centre);
+                                let offset = (q.origin - p.origin).dot(p.unit);
+                                let least =
+                                    least_gap_over(&within, p.unit, q.unit, offset, q.origin);
+                                let [low, high] = p.gap_over(&q, &among);
+                                let what = format!("{size} at {at:?}: {n:?} {m:?} gap {gap}");
+                                assert!(
+                                    low <= least && least <= high,
+                                    "{what}: {low} {least} {high}"
+                                );
+                                if lean == 0.0 {
+                                    let apart = offset.abs();
+                                    assert!(low <= apart && apart <= high, "{what}: {apart}");
+                                }
+                                pairs += 1;
+                                told[0] += u32::from(high < 0.0);
+                                told[1] += u32::from(low > 0.0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // most pairs are told one way or the other: the rest stand within the roundings
+        assert!(
+            told[0] > pairs / 4 && told[1] > pairs / 10,
+            "{told:?} of {pairs}"
+        );
     }
 
     /// The search for a grown corner beside an edge stops at a cancel among the corners too, not

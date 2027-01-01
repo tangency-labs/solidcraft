@@ -593,9 +593,9 @@ fn point_inside(b: &solidcraft_doc::ModelBody, face: u32) -> Option<Vec3> {
     b.body.point_inside_face(face as usize).ok().filter(|p| p.is_finite())
 }
 
-/// Most edges a face used as a profile may have. Each one goes into the sketch, and with
-/// thousands the result body's check alone takes minutes (#18061, #11574).
-const MAX_PROFILE_EDGES: usize = 5000;
+/// Most edges a face used as a profile may have. Each one goes into the sketch as projected
+/// geometry, which holds no more of it (#18061).
+const MAX_PROFILE_EDGES: usize = solidcraft_sketch::MAX_LINK_ENTITIES;
 
 /// Whether a face with `edges` edges (seams left out) can be a profile. A face with too many is
 /// refused with its count and the limit, so the user knows what is wrong (#18061).

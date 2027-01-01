@@ -431,13 +431,24 @@ pub(crate) fn locate_points_with_tolerances(
         .collect()
 }
 
-/// How many points one classifier of [`locate_points_beside`] takes. Fixed, never made from the
-/// number of threads: a classifier can give its copy of the body UV trim curves for one point and
-/// read them for the next, so which points share one must not depend on the machine.
+/// The fewest points one classifier of [`locate_points_beside`] takes.
 const POINTS_BESIDE: usize = 64;
 
-/// [`locate_points_with_tolerances`] for a check of many points: [`POINTS_BESIDE`] at a time,
-/// beside each other ([`crate::session::run_parallel`]), each lot through a classifier of its own.
+/// The most lots [`locate_points_beside`] parts its points into. Each lot's classifier makes a copy
+/// of the body and its cache, whose cost grows with the body as the number of points does: lots of
+/// [`POINTS_BESIDE`] however many points there are cost the square of the body's size (#18061).
+const MOST_LOTS: usize = 16;
+
+/// How many of `points` points one classifier of [`locate_points_beside`] takes. Made from their
+/// number alone, never from that of the threads: a classifier can give its copy of the body UV trim
+/// curves for one point and read them for the next, so which points share one must not depend on
+/// the machine.
+fn lot_size(points: usize) -> usize {
+    points.div_ceil(MOST_LOTS).max(POINTS_BESIDE)
+}
+
+/// [`locate_points_with_tolerances`] for a check of many points: in lots ([`lot_size`]) beside
+/// each other ([`crate::session::run_parallel`]), each through a classifier of its own.
 ///
 /// # Errors
 /// [`solidcore::SolidError::Cancelled`] or `OutOfFuel` where the call was stopped or its work
@@ -450,7 +461,7 @@ pub(crate) fn locate_points_beside(
     if points.len() <= POINTS_BESIDE {
         return unless_stopped(locate_points_with_tolerances(k, b, points));
     }
-    let lots = points.chunks(POINTS_BESIDE).collect();
+    let lots = points.chunks(lot_size(points.len())).collect();
     let located = crate::session::run_parallel(k, lots, |wk, lot| {
         unless_stopped(locate_points_with_tolerances(wk, b, lot))
     })?;
@@ -5491,6 +5502,23 @@ pub(crate) mod tests {
     use super::*;
     use crate::{make_box, session};
     use solidcore::surface::surface::SurfaceKind;
+
+    /// However many points a check has, it parts them into sixteen lots at most, each with a copy
+    /// of the body, and into none under 64 points: a body of thousands of edges was copied once
+    /// for each 64 of its points (#18061).
+    #[test]
+    fn a_check_of_many_points_makes_sixteen_copies_of_the_body_at_most() {
+        for (points, size, lots) in [
+            (65, 64, 2),
+            (1024, 64, 16),
+            (1025, 65, 16),
+            (4000, 250, 16),
+            (100_001, 6251, 16),
+        ] {
+            assert_eq!(lot_size(points), size, "{points} points");
+            assert_eq!(points.div_ceil(size), lots, "{points} points");
+        }
+    }
 
     /// Forty 8 x 8 tiles on z = 0, 10 apart along x, answered as measuring every face answers:
     /// 0.5 above each tile's middle that tile is 0.5 away. In the middle of the 2 mm gap two tiles
