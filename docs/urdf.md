@@ -104,7 +104,8 @@ set. In a chain, each step uses the values of the joint value it follows.
   values of a component's own bodies, for a bought motor modelled as a solid block. With only `mass`,
   the centre of mass stays and the inertia is scaled. Nested components are links of their own and keep
   theirs. The root design can't take one: move those bodies into a component. Properties and the bill
-  of materials keep showing the mass worked out from the bodies.
+  of materials keep showing the mass worked out from the bodies. An opposite-hand part of Mirror gets
+  the same mass, with the centre of mass and the inertia mirrored.
 - **A body's own mass:** `body.mass {body, mass}` (kg) makes one body weigh that instead of its volume
   times its material's density, here and in properties, the bill of materials, the joint tools and the
   MJCF, SDF and OpenUSD exports: its centre of mass stays its shape's and its inertia scales with it,

@@ -1,0 +1,26 @@
+{
+  "en": {
+    "forms.spin.spin_edge": "Spin edge"
+  },
+  "de": {
+    "forms.spin.spin_edge": "Kante drehen"
+  },
+  "ar": {
+    "forms.spin.spin_edge": "تدوير الحافة"
+  },
+  "he": {
+    "forms.spin.spin_edge": "סיבוב קצה"
+  },
+  "ja": {
+    "forms.spin.spin_edge": "エッジを回転"
+  },
+  "vi": {
+    "forms.spin.spin_edge": "Xoay cạnh"
+  },
+  "zh": {
+    "forms.spin.spin_edge": "旋转边"
+  },
+  "ko": {
+    "forms.spin.spin_edge": "모서리 회전"
+  }
+}
