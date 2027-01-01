@@ -4209,6 +4209,39 @@ fn plate_without_dimensions() -> (Harness, u64) {
     (h, extrude)
 }
 
+/// The values and dimensions Edit Dimensions shows are one design's: on another tab, whose feature
+/// and sketch have the same ids, nothing of that design's is shown, and they are back on return.
+#[test]
+fn edit_dimensions_stays_with_its_design() {
+    crate::feature_dims::cancel();
+    let (mut h, extrude) = plate_without_dimensions();
+    let sketch = crate::context_menu::feature_and_sketch(&h.app, Some(extrude)).1;
+    let first = h.app.docs.active_tab();
+    // A second design with the same plate, so the same ids.
+    h.app.start("file.new");
+    let other = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[20,10]})).unwrap();
+    h.app.run("sketch.dimension", json!({"entities":["l1"],"value":20,"text_at":[10,-4]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.extrude", json!({"sketch":other,"distance":5})).unwrap();
+    let second = h.app.docs.active_tab();
+    assert!(crate::documents::select_tab(&mut h.app, first));
+    h.settle();
+
+    let item = crate::ui_kit::Item::action("ui.editDimensions", "Edit Dimensions", "dimension").with(json!({"sketch": sketch, "feature": extrude}));
+    edit_dimensions(&mut h, &[item]);
+    assert!(!crate::dim_view::model_drawn().is_empty());
+    assert!(crate::documents::select_tab(&mut h.app, second));
+    h.settle();
+    assert_eq!(h.app.viewport.edit_feature, None, "the other design shows no feature's values");
+    assert_eq!(h.app.viewport.edit_dimensions, None, "and no sketch's dimensions");
+    assert!(crate::dim_view::model_drawn().is_empty());
+    assert!(crate::documents::select_tab(&mut h.app, first));
+    h.settle();
+    assert_eq!(h.app.viewport.edit_feature, Some(extrude), "the first design shows them as it was left");
+    assert_eq!(h.app.viewport.edit_dimensions, sketch);
+}
+
 /// Run the Edit Dimensions entry of a menu.
 fn edit_dimensions(h: &mut Harness, items: &[crate::ui_kit::Item]) {
     let item = items.iter().find(|i| i.id == "ui.editDimensions").expect("the menu has Edit Dimensions");
