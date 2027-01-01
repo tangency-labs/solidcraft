@@ -16,6 +16,7 @@ fn schemas_and_the_key_check_agree() {
         "cache_level",
         "cache_location",
         "compression",
+        "create_folders",
         "format",
         "linked_bodies",
         "overwrite",
@@ -66,8 +67,8 @@ fn parse<T: serde::de::DeserializeOwned>(v: Value) -> Result<T, String> {
 /// bytes, with the handler's message for the rest.
 #[test]
 fn the_types_read_each_key_as_the_handlers_do() {
-    let all = json!({"format": "json", "compression": "compact", "cache": false, "preview": true, "overwrite": true});
-    for key in ["path", "format", "compression", "cache_level", "cache", "preview", "overwrite"] {
+    let all = json!({"format": "json", "compression": "compact", "cache": false, "create_folders": true, "preview": true, "overwrite": true});
+    for key in ["path", "format", "compression", "cache_level", "cache", "create_folders", "preview", "overwrite"] {
         assert!(parse::<SaveParams>(json!({ key: null })).is_ok(), "{key}: null reads as left out");
     }
     assert!(parse::<SaveParams>(json!({})).is_ok());
@@ -234,6 +235,7 @@ fn a_newer_files_reply_matches_the_output_schema() {
         name: "a".into(),
         kept_format: Some("solidcraft/99".into()),
         cache_not_saved: None,
+        preview_not_saved: None,
         warnings: Some(vec!["Not kept: x. The previous file is `a.sc.bak`.".into()]),
         link_warning: None,
         drawings_moved_in: Vec::new(),

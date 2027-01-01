@@ -41,6 +41,10 @@ pub enum FilletTurn {
     MitreFirst,
 }
 
+/// How far a blend surface's boundary may lie from the edges it was built on (mm): solidcore
+/// rebuilds a blend farther off on more stations, and a feature warns only of a gap past it.
+pub const BLEND_FIT: f64 = 1e-3;
+
 /// What a lone constant-radius round bigger than a face beside its edge does at that face's far
 /// edge (#30466).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -372,6 +376,73 @@ impl std::fmt::Display for ThickWall {
             place(self.at.y),
             place(self.at.z)
         )
+    }
+}
+
+/// An outer round whose inside corner Shell left sharp: the wall leaves its inside round a radius
+/// smaller than any the kernel builds (tangency-labs/solidcraft#30027).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SharpInside {
+    /// The round's face, by index in the face order of the body shelled; none where the body does not
+    /// say which.
+    pub face: Option<usize>,
+    /// A point of the round; none where the kernel found none.
+    pub at: Option<Vec3>,
+    /// The radius left for the inside round (mm): the outer round's less the wall.
+    pub radius: f64,
+    /// The least radius the kernel builds a round with on the body (mm).
+    pub least: f64,
+}
+
+/// What Shell made otherwise than asked, to say with the result, never silently: nothing for most
+/// shells.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ShellNotes {
+    /// Each place where the wall is thicker than asked.
+    pub walls: Vec<ThickWall>,
+    /// The outer rounds whose inside corner is sharp. A round no larger than the wall is not one
+    /// of them: its inside corner is sharp in any shell.
+    pub sharp_inside: Vec<SharpInside>,
+}
+
+impl ShellNotes {
+    /// The most faces the note of the sharp corners lists.
+    const LISTED: usize = 12;
+
+    /// The notes in the user's words: one for each wall, and one for all the sharp corners.
+    pub fn said(&self) -> Vec<String> {
+        self.walls.iter().map(ToString::to_string).chain(self.sharp_corners_said()).collect()
+    }
+
+    fn sharp_corners_said(&self) -> Option<String> {
+        let first = self.sharp_inside.first()?;
+        let radii = self.sharp_inside.iter().map(|c| c.radius);
+        let (low, high) = radii.fold((first.radius, first.radius), |(low, high), v| (low.min(v), high.max(v)));
+        let least = self.sharp_inside.iter().map(|c| c.least).fold(first.least, f64::min);
+        let mm = |v: f64, digits: usize| {
+            let text = format!("{v:.digits$}");
+            text.trim_end_matches('0').trim_end_matches('.').to_owned()
+        };
+        // six decimals, or as many as show that something is left, that it is below the limit, and
+        // the limit itself: rounded down it would not be enough
+        let whole = |v: f64, d: usize| mm(v, d).parse::<f64>().is_ok_and(|said| (said - v).abs() <= 1e-6 * v);
+        let digits = (6..15).find(|&d| mm(low, d) != "0" && mm(high, d) != mm(least, d) && whole(least, d)).unwrap_or(15);
+        let (low, high, least) = (mm(low, digits), mm(high, digits), mm(least, digits));
+        let radius = if low == high { low } else { format!("{low} to {high}") };
+        let mut said = format!(
+            "Some inside corners were left sharp because their remaining round radius ({radius} mm) is below the supported limit ({least} mm). Make the outer round equal to the wall, or larger than it by at least the limit."
+        );
+        let faces: std::collections::BTreeSet<usize> = self.sharp_inside.iter().filter_map(|c| c.face).collect();
+        if !faces.is_empty() {
+            let listed = faces.iter().take(Self::LISTED).map(ToString::to_string).collect::<Vec<_>>().join(", ");
+            let more = match faces.len().saturating_sub(Self::LISTED) {
+                0 => String::new(),
+                n => format!(" and {n} more"),
+            };
+            let word = if faces.len() == 1 { "face" } else { "faces" };
+            said.push_str(&format!(" Outer rounds: {word} {listed}{more} of the body before the shell."));
+        }
+        Some(said)
     }
 }
 
@@ -763,10 +834,10 @@ pub trait Modelling: Backend {
     ) -> Result<Self::Form, Self::Error>;
     /// The body hollowed to `thickness`, open at the faces nearest `open`.
     fn shell(&self, body: &Self::Form, open: &[Vec3], thickness: f64) -> Result<Self::Form, Self::Error>;
-    /// [`Modelling::shell`], with each place where it left the wall thicker than asked. A kernel
-    /// that does not say gives none.
-    fn shell_with_walls(&self, body: &Self::Form, open: &[Vec3], thickness: f64) -> Result<(Self::Form, Vec<ThickWall>), Self::Error> {
-        self.shell(body, open, thickness).map(|made| (made, Vec::new()))
+    /// [`Modelling::shell`], with what it made otherwise than asked. A kernel that does not say
+    /// gives none.
+    fn shell_noted(&self, body: &Self::Form, open: &[Vec3], thickness: f64) -> Result<(Self::Form, ShellNotes), Self::Error> {
+        self.shell(body, open, thickness).map(|made| (made, ShellNotes::default()))
     }
     /// The body hollowed with walls of `thickness` grown out of its faces, open at the faces nearest
     /// `open`. Its history is over the body twice: the walls' outside and what is left of the opened
@@ -858,6 +929,41 @@ pub trait Modelling: Backend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Shell's note of the sharp inside corners (#30027) says a radius just under the limit, or next
+    /// to nothing, with the digits that tell it from both, gives several radii as a range, and lists
+    /// each round once, twelve at most, by its face before the shell. Without a face it names none, and without a corner it is
+    /// not said.
+    #[test]
+    fn the_note_of_sharp_inside_corners_tells_the_radius_from_the_limit() {
+        let under = |least: f64, corners: &[(f64, Option<usize>)]| {
+            let sharp_inside = corners.iter().map(|&(radius, face)| SharpInside { face, at: None, radius, least });
+            ShellNotes { walls: Vec::new(), sharp_inside: sharp_inside.collect() }.said()
+        };
+        let said = |corners: &[(f64, Option<usize>)]| under(0.00008, corners);
+        let note_under = |least: &str, radius: &str, faces: &str| {
+            vec![format!(
+                "Some inside corners were left sharp because their remaining round radius ({radius} mm) is below the supported limit ({least} mm). \
+                 Make the outer round equal to the wall, or larger than it by at least the limit.{faces}"
+            )]
+        };
+        let note = |radius: &str, faces: &str| note_under("0.00008", radius, faces);
+        assert_eq!(said(&[]), Vec::<String>::new());
+        assert_eq!(said(&[(0.00002, None)]), note("0.00002", ""));
+        assert_eq!(said(&[(0.0000799, Some(4))]), note("0.0000799", " Outer rounds: face 4 of the body before the shell."));
+        assert_eq!(said(&[(0.0000000004, Some(4))]), note("0.0000000004", " Outer rounds: face 4 of the body before the shell."));
+        assert_eq!(
+            said(&[(0.00005, Some(9)), (0.00001, Some(4)), (0.00001, Some(4))]),
+            note("0.00001 to 0.00005", " Outer rounds: faces 4, 9 of the body before the shell.")
+        );
+        // a limit of more digits is not said rounded down
+        assert_eq!(under(0.0000104, &[(0.000005, None)]), note_under("0.0000104", "0.000005", ""));
+        let many: Vec<_> = (0..14).map(|face| (0.00002, Some(face))).collect();
+        assert_eq!(
+            said(&many),
+            note("0.00002", " Outer rounds: faces 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 and 2 more of the body before the shell.")
+        );
+    }
 
     /// A shell of 6 to both sides is 3 each way: a wall one half left 5.5 thick is 8.5 with the other
     /// half, not 6, and its face had to move by 3.

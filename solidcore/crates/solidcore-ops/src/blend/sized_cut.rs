@@ -8,7 +8,7 @@
 //! answer stands.
 
 use solidcore::blend::run_out::{
-    beside_a_round_face, plan_sized_chamfer_cut, AcrossChamfer, SizedChamferCut,
+    beside_a_round_face, held_by_no_offsets, plan_sized_chamfer_cut, AcrossChamfer, SizedChamferCut,
 };
 use solidcore::geom::vector3d::Point3;
 use solidcore::kernel::Kernel;
@@ -131,6 +131,93 @@ pub(super) fn at_the_size_asked(
             None => Err(refused),
         },
     }
+}
+
+/// The equal chamfer `asked` that everything else has refused, cut at its size where the faces beside
+/// one of its edges hold it by no offsets, so that no construction by offsets could build it: the
+/// faces it made, by index in the result's own face list. `None`, the body untouched, where the cut is not
+/// made.
+///
+/// # Errors
+/// A cancel, a spent budget, and [`Error::ChangedMeanwhile`] where another call changed the body.
+pub(super) fn where_refused(asked: Asked<'_>) -> Result<Option<Vec<usize>>> {
+    let Some(planned) = or_none(planned(asked))? else {
+        return Ok(None);
+    };
+    if planned.cuts.iter().all(|cut| cut.held) {
+        return Ok(None);
+    }
+    let Some(out) = cut_to_size(&planned, asked.contract)? else {
+        return Ok(None);
+    };
+    let made = or_none(read_body("chamfer_at_size", &out, |k, b| {
+        let mut made = Vec::new();
+        for chamfer in planned.across.iter().flatten() {
+            let on = chamfer.faces_on_its_plane(k, b)?;
+            made.extend(
+                (0..)
+                    .zip(b.face_list())
+                    .filter_map(|(i, f)| on.contains(f).then_some(i)),
+            );
+        }
+        Ok(Some(made))
+    }))?;
+    let Some(made) = made.filter(|made| !made.is_empty()) else {
+        return Ok(None);
+    };
+    install(asked.body, &out, planned.seen)?;
+    Ok(Some(made))
+}
+
+/// `refused`, the refusal of the chamfer `asked` as too large, with why where no offsets hold an edge's
+/// ([`RoomReason::TooLargeForRoundFace`]). It names no size then: the kernel's is the largest only
+/// among those that end on the round face.
+///
+/// # Errors
+/// A cancel, a spent budget, and a change of the body meanwhile.
+pub(super) fn why_refused(asked: Asked<'_>, refused: Error) -> Result<Error> {
+    let Error::TooLarge {
+        kind,
+        at,
+        face,
+        why: Some(RoomReason::BallDoesNotFit),
+        ..
+    } = refused
+    else {
+        return Ok(refused);
+    };
+    let (noted, code) = (note(), code_now());
+    let unheld = or_none(copied(asked).and_then(|(copy, order, _)| {
+        with_body("chamfer_at_size", &copy, |k, b| {
+            let list = order
+                .as_ref()
+                .map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
+            let Ok(edges) = each_once(&list, asked.edges) else {
+                return Ok(None);
+            };
+            let faces = first_faces(k, b, order.as_ref(), &edges, asked.along)?;
+            for (&e, &first) in edges.iter().zip(faces.iter().flatten()) {
+                if held_by_no_offsets(k, b, e, first, asked.size)? {
+                    return Ok(Some(()));
+                }
+            }
+            Ok(None)
+        })
+    }))?;
+    note_back(noted);
+    code_back(code);
+    if unheld.is_none() {
+        return Ok(refused);
+    }
+    Ok(Error::TooLarge {
+        size: 0.0,
+        kind,
+        at,
+        face,
+        why: Some(RoomReason::TooLargeForRoundFace),
+        builds: false,
+        below: None,
+    })
 }
 
 /// `tried`, any failure but a cancel, a spent budget or a changed body as `None`.

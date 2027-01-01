@@ -1,1 +1,0 @@
-exchange: an ellipse edge a FreeCAD file trims off its axes is read as the exact ellipse, so its solid is whole rather than an open surface (#43878)

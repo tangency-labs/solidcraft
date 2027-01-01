@@ -1,0 +1,44 @@
+{
+  "en": {
+    "ui.weld.joins": "Joins",
+    "ui.weld.joins.change": "Not the part you meant? Pick a face of each of the two parts instead.",
+    "ui.weld.joins.found": "{part} (found)",
+    "ui.weld.joins.only": "{part} only",
+    "ui.weld.pick.part_gone": "part is gone"
+  },
+  "ar": {
+    "ui.weld.joins": "يصل",
+    "ui.weld.joins.change": "ليست القطعة المقصودة؟ حدّد بدلًا من ذلك وجهًا من كل من القطعتين.",
+    "ui.weld.joins.found": "{part} (عُثر عليها)",
+    "ui.weld.joins.only": "{part} فقط",
+    "ui.weld.pick.part_gone": "القطعة لم تعد موجودة"
+  },
+  "he": {
+    "ui.weld.joins": "מחבר",
+    "ui.weld.joins.change": "לא החלק שהתכוונת אליו? יש לבחור במקום זאת פאה של כל אחד משני החלקים.",
+    "ui.weld.joins.found": "{part} (נמצא)",
+    "ui.weld.joins.only": "{part} בלבד",
+    "ui.weld.pick.part_gone": "החלק כבר לא קיים"
+  },
+  "ja": {
+    "ui.weld.joins": "接合部品",
+    "ui.weld.joins.change": "意図した部品と違う場合は、代わりに 2 つの部品の面を 1 つずつ選択してください。",
+    "ui.weld.joins.found": "{part}（自動検出）",
+    "ui.weld.joins.only": "{part} のみ",
+    "ui.weld.pick.part_gone": "部品がありません"
+  },
+  "vi": {
+    "ui.weld.joins": "Nối",
+    "ui.weld.joins.change": "Không phải chi tiết bạn muốn? Hãy chọn một mặt của mỗi chi tiết trong hai chi tiết.",
+    "ui.weld.joins.found": "{part} (tự tìm thấy)",
+    "ui.weld.joins.only": "chỉ {part}",
+    "ui.weld.pick.part_gone": "chi tiết không còn"
+  },
+  "zh": {
+    "ui.weld.joins": "连接",
+    "ui.weld.joins.change": "不是您想要的零件？请改为在两个零件上各选一个面。",
+    "ui.weld.joins.found": "{part}（自动找到）",
+    "ui.weld.joins.only": "仅 {part}",
+    "ui.weld.pick.part_gone": "零件已不存在"
+  }
+}

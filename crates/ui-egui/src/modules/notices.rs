@@ -157,8 +157,14 @@ impl Notices {
                 if app.offers_undo() {
                     n.action("undo", message("Undo"), ActionRef::Command { id: "edit.undo".into(), params: Some(serde_json::json!({})) }, None, None);
                 } else {
-                    if app.offers_rebuilt() {
-                        n.respond("use_rebuilt", message("cmd.timeline.use_rebuilt"), primary, Some(message("kept_body.use_rebuilt_tip")));
+                    if let Some(offer) = crate::dim_view::DrivingOffer::current(app) {
+                        let label =
+                            Text::Msg { id: MessageId("sketch.make_driving".into()), args: [("name".into(), Arg::Text(offer.name.clone()))].into() };
+                        n.respond("make_driving", label, primary, Some(message("sketch.make_driving_tip")));
+                    } else if app.offers_rebuilt() {
+                        // (a weld's bead is kept by no features)
+                        let tip = (!app.session.kept_as_saved().is_empty()).then(|| message("kept_body.use_rebuilt_tip"));
+                        n.respond("use_rebuilt", message("cmd.timeline.use_rebuilt"), primary, tip);
                     } else if app.offers_save_sc() {
                         n.respond("save", message("document.save_as_sc"), primary, None);
                     } else if offer_settings {
@@ -168,7 +174,11 @@ impl Notices {
                     } else if *error && crate::issue_report::toast_offers_report(app) {
                         n.respond("report", message("report.report_action"), None, None);
                     }
-                    n.action("messages", message("messages.chip_hint"), ActionRef::Ui(UiAction::OpenPanel { panel: "messages".into() }), None, None);
+                    // Without this action the card takes no click, so one on it reaches the view beneath.
+                    if !tip_over_running_tool(app, *error) {
+                        let open = ActionRef::Ui(UiAction::OpenPanel { panel: "messages".into() });
+                        n.action("messages", message("messages.chip_hint"), open, None, None);
+                    }
                 }
                 n.dismiss();
             });
@@ -178,7 +188,14 @@ impl Notices {
         }
         if let Some(since) = app.computing_shown_since().filter(|_| !(app.preferences.operations_panel && app.operations.rect.is_some())) {
             let seconds = ((frame.now_ms - since) / 1000.0).floor().max(0.0);
-            let text = Text::Msg { id: MessageId("dialog.computing".into()), args: [("seconds".into(), Arg::Text(format!("{seconds:.0}")))].into() };
+            let seconds = ("seconds".to_string(), Arg::Text(format!("{seconds:.0}")));
+            let text = match crate::weld_wait::first(app) {
+                Some((name, weld)) => {
+                    let (name, weld) = (("name".to_string(), Arg::Text(name)), ("weld".to_string(), Arg::Text(weld)));
+                    Text::Msg { id: MessageId("ui.weld.move_waits".into()), args: [name, weld, seconds].into() }
+                }
+                None => Text::Msg { id: MessageId("dialog.computing".into()), args: [seconds].into() },
+            };
             add(&format!("computing:{}:{}", app.session.uid, since.to_bits()), text, Persistent, &|n| {
                 if app.can_cancel_computing() {
                     n.respond("cancel", message("ui.cancel"), None, None);
@@ -227,6 +244,12 @@ impl Notices {
         });
         entries
     }
+}
+
+/// Whether the status is the running tool's own hint. It lies over the view the tool takes its points
+/// in, so a click there is the tool's; only the × is the hint's. Results and errors open Messages.
+fn tip_over_running_tool(app: &SolveApp, error: bool) -> bool {
+    app.status_is_tool_hint && !error && app.tool.is_some()
 }
 
 impl Module<SolveApp> for Notices {
@@ -324,7 +347,8 @@ fn respond(app: &mut SolveApp, id: &NodeId, button: &str) -> Outcome {
         ("status", "undo") => {
             app.status = None;
             app.status_undo = false;
-            if app.run("edit.undo", serde_json::json!({})).is_ok() {
+            // (the step this message is about, not a command that waits for a weld's bead)
+            if app.run_now("edit.undo", serde_json::json!({})).is_ok() {
                 undo = UndoClass::Document;
             }
         }
@@ -337,6 +361,10 @@ fn respond(app: &mut SolveApp, id: &NodeId, button: &str) -> Outcome {
                 crate::toolbar::save_as_named(app, &name, solidcraft_engine::io::DESIGN_EXT);
             }
         }
+        ("status", "make_driving") => match crate::dim_view::DrivingOffer::accept(app) {
+            Ok(()) => undo = UndoClass::Document,
+            Err(error) => app.set_status(error, true),
+        },
         ("status", "use_rebuilt") => {
             let offered = app.offers_rebuilt();
             app.status = None;
