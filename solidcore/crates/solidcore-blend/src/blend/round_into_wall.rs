@@ -1718,7 +1718,7 @@ fn half_space_column(
     let own_feet: Vec<(EdgeId, Vec3)> = kept
         .iter()
         .zip(&walls)
-        .filter_map(|(&i, &(.., into, _, _))| run.get(i).map(|&(g, _)| (g, into)))
+        .filter_map(|(&i, &(_, _, _, _, _, into, ..))| run.get(i).map(|&(g, _)| (g, into)))
         .collect();
     let mut half_spaces = Vec::new();
     for (a, z, d, s, through, into, round, _) in walls {
