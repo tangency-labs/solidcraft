@@ -420,7 +420,13 @@ mod tests {
         let made = crate::lineage::linked_tool_from(body, 1, &carried, None);
         let import = serde_json::json!({"id": 1, "name": "Base", "type": "import", "file": "part.sc", "step": ""});
         let feature = serde_json::from_value(import).unwrap();
-        let origin = crate::naming::NamingOrigin { feature, before: std::sync::Arc::new(ModelState::default()), depth: 1, mats: Vec::new() };
+        let origin = crate::naming::NamingOrigin {
+            feature,
+            before: std::sync::Arc::new(ModelState::default()),
+            depth: 1,
+            mats: Vec::new(),
+            tools_elsewhere: Vec::new(),
+        };
         let mut plate = ModelBody::new("Plate".into(), made.body, 1);
         plate.names = crate::naming::NameCell::traced(Some(std::sync::Arc::new(origin)), made.lineage.map(std::sync::Arc::new));
         plate

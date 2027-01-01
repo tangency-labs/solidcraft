@@ -448,6 +448,7 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             added.plate_face_history = feature.plate_face_history;
             // A copied Boundary Surface through a curve network names its face as its original does.
             added.network_face_history = feature.network_face_history;
+            added.tool_faces_where_placed = feature.tool_faces_where_placed;
             // A copied Stitch keeps its original's face naming mode (#44858).
             added.geometry_face_names = feature.geometry_face_names;
             // A copied Import keeps its original's closed-surface-model reading (#35269).

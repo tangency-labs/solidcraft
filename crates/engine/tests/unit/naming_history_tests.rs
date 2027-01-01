@@ -1361,6 +1361,78 @@ fn a_step_on_a_cut_face_follows_the_moved_component_of_the_cutting_body() {
     let faces = listed(&mut s, "Block");
     let at = |x: f64| faces.iter().any(|(_, _, c)| (c[0] - x).abs() < 1e-6);
     assert!(at(32.0) && at(60.0), "{faces:?}");
+    run(&mut s, "edit.undo", json!({}));
+    let faces = listed(&mut s, "Block");
+    let at = |x: f64| faces.iter().any(|(_, _, c)| (c[0] - x).abs() < 1e-6);
+    assert!(at(58.0) && at(0.0), "after undo: {faces:?}");
+}
+
+/// A push on a face cut by a surface body of a moved component keeps it when a notch before the split
+/// gives the faces other numbers.
+#[test]
+fn a_step_on_a_face_cut_from_a_moved_component_stays_through_an_edit() {
+    let mut s = cut_from_another_component(20, 40, 45);
+    run(&mut s, "solid.offset_face", json!({"faces": [[60, 20, 15]], "body": "Block", "distance": -2, "name": "Push"}));
+    notch_before_the_split(&mut s);
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    // The notch takes 38 x 5 x 5 off the piece.
+    assert!(has_volume(&s, "Block", 58.0 * 1200.0 - 950.0), "{}", volume_of(&s, "Block"));
+}
+
+/// The start face of a body swept with a tool of a moved component is named after the tool's face, as it
+/// is where the component was not moved.
+#[test]
+fn a_solid_sweep_names_its_start_after_the_tool_of_a_moved_component() {
+    let swept = |at: i32, moved: i32| {
+        let mut s = crate::session();
+        run(&mut s, "component.create", json!({"name": "Cutter"}));
+        run(&mut s, "solid.box", json!({"corner": [at, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "Tool", "name": "Tool"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        if moved != 0 {
+            move_cutter(&mut s, moved);
+        }
+        run(
+            &mut s,
+            "solid.solid_sweep",
+            json!({"tool": "Tool", "motion": "slide", "direction": [1, 0, 0], "distance": 50, "operation": "new", "body_name": "Swept", "name": "Sweep"}),
+        );
+        let mut faces: Vec<String> = listed(&mut s, "Swept").into_iter().map(|(name, _, _)| name).collect();
+        faces.sort();
+        faces
+    };
+    let want = swept(40, 0);
+    assert!(want.iter().any(|name| name.ends_with(":-x")), "{want:?}");
+    assert_eq!(swept(10, 30), want);
+}
+
+fn notch_before_the_split(s: &mut Session) {
+    run(s, "timeline.rollback", json!({"feature": "Base"}));
+    run(s, "solid.box", json!({"corner": [20, 0, 25], "length": 60, "width": 5, "height": 10, "operation": "cut", "name": "Notch"}));
+    run(s, "timeline.rollback", json!({"position": "end"}));
+}
+
+/// `moved-cutter-faces-0.79.0.sc`, saved by SolidCraft 0.79.0: the middle piece, x 60 to 90, of a block
+/// split by a surface body whose component was moved by 30, the distance between its walls. `Push`
+/// moves the face at 60 in by 2. 0.79.0 named that face after the wall at 90, the name the face there has
+/// in a design made now: the old one keeps its names, so the step stays on its face.
+#[test]
+fn a_step_saved_by_0_79_0_on_a_face_cut_from_a_moved_component_stays_there() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/moved-cutter-faces-0.79.0.sc");
+    let mut s = crate::session();
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    let wrong = format!("F{}:side:l3", id(&s, "Sheet"));
+    assert_eq!(s.doc.features.iter().find(|f| f.name == "Push").unwrap().face_names, [wrong.as_str()]);
+    let check = |s: &mut Session, when: &str| {
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{when}: {:?}", s.model.results);
+        let faces = listed(s, "Block");
+        let at = |x: f64| faces.iter().any(|(_, _, c)| (c[0] - x).abs() < 1e-6);
+        assert!(at(62.0) && at(90.0), "{when}: {faces:?}");
+    };
+    check(&mut s, "as saved");
+    run(&mut s, "timeline.compute_all", json!({}));
+    check(&mut s, "built again");
+    notch_before_the_split(&mut s);
+    check(&mut s, "with a notch");
 }
 
 /// `surface-cut-faces-0.79.0.sc`, saved by SolidCraft 0.79.0: a 100 x 40 x 30 block split at x = 60 by the

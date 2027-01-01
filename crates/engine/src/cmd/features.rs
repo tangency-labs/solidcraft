@@ -2014,6 +2014,8 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     let plate_face_history = matches!(kind, FeatureKind::TabSlot { .. });
     // A Boundary Surface through a curve network made now names its face from history (#41287).
     let network_face_history = matches!(kind, FeatureKind::SurfaceNetwork { .. });
+    // A Split Body, Solid Sweep or Tab and Slot made now names its faces after its tool where that stands.
+    let tool_faces_where_placed = matches!(kind, FeatureKind::Split { .. } | FeatureKind::SolidSweep { .. } | FeatureKind::TabSlot { .. });
     let one_piece = solidcraft_doc::offset_face_names_one_piece(&s.model.state(), &kind, &face_names);
     // A picked sheet of a Midsurface keeps the walls it is between (#39192).
     let sheet_walls = solidcraft_doc::sheet_walls(&s.doc, &s.model.state(), &kind, &face_names, s.active_component);
@@ -2028,6 +2030,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         f.sheet_walls = sheet_walls;
         f.plate_face_history = plate_face_history;
         f.network_face_history = network_face_history;
+        f.tool_faces_where_placed = tool_faces_where_placed;
         // A cut, a join or a split made now gives a body's name to its largest piece (#29302, #37253, #39553).
         f.name_kept_by = solidcraft_doc::records_kept_piece(f).then(Vec::new);
         f.participants = participants;

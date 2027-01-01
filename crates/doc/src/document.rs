@@ -8319,6 +8319,12 @@ pub struct Feature {
     /// after the face of another body it lies on, where it lies on one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub network_face_history: bool,
+    /// A Split Body, Solid Sweep or Tab and Slot names the faces it makes after the tool body where
+    /// that stands, also when its component is placed elsewhere than the changed body's. Set on such
+    /// a feature when it is made; one without it (saved before then) compares the two where they are
+    /// stored, as older builds did: later features' stored names mean that.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tool_faces_where_placed: bool,
     /// A Stitch saved before #40540 (format 105 or older) names its faces from geometry
     /// (`ModelBody::new`) instead of from history, preserving the spatial tie order of
     /// multi-profile Patch facets and positional `F<stitch>:face:<k>` names (#44858). Marked as
@@ -12283,6 +12289,7 @@ impl Document {
             continuous_pipe_seat: false,
             plate_face_history: false,
             network_face_history: false,
+            tool_faces_where_placed: false,
             geometry_face_names: false,
             closed_surface_models: reads_step,
             complex_unit_factors: reads_step,

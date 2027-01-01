@@ -3298,7 +3298,15 @@ impl ModelState {
     fn stamp(&mut self, doc: &Document, before: &Arc<ModelState>, f: &Feature, key: u64, mats: Vec<Mat>) {
         let feature = f.id;
         let depth = crate::naming::depth_after(before);
-        let origin = Arc::new(crate::naming::NamingOrigin { feature: f.clone(), before: before.clone(), depth, mats });
+        let mut origin = crate::naming::NamingOrigin { feature: f.clone(), before: before.clone(), depth, mats, tools_elsewhere: Vec::new() };
+        if f.tool_faces_where_placed && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty()) {
+            let changed = self.bodies.iter().filter(|b| !before.body(&b.name).is_some_and(|old| old.body.same(&b.body)));
+            // A body moved into its component before stays one (`transferred`, kept below).
+            let placed = |b: &ModelBody| body_world(doc, before.body(&b.name).filter(|old| old.transferred).unwrap_or(b));
+            let made = changed.map(|b| (b.name.as_str(), placed(b)));
+            origin.tools_elsewhere = crate::naming::ToolElsewhere::of(&origin, made, |tool| body_world(doc, tool));
+        }
+        let origin = Arc::new(origin);
         // A jointed member's stock is a second result of the trim. Resolve its lineage
         // against this input before another trim or a saved model reuses it by face index.
         if matches!(f.kind, FeatureKind::FrameTrim { .. }) {
@@ -7590,6 +7598,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         added_by_open,
         plate_face_history,
         network_face_history,
+        tool_faces_where_placed,
         geometry_face_names,
         sheet_walls,
         closed_surface_models,
@@ -7647,6 +7656,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *added_by_open == b.added_by_open
         && *plate_face_history == b.plate_face_history
         && *network_face_history == b.network_face_history
+        && *tool_faces_where_placed == b.tool_faces_where_placed
         && *geometry_face_names == b.geometry_face_names
         && *sheet_walls == b.sheet_walls
         && *closed_surface_models == b.closed_surface_models

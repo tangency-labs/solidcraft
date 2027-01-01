@@ -476,7 +476,13 @@ mod fit_members_side_by_side {
         let feature: Feature = serde_json::from_value(json!({"id": 7, "name": "Frame", "type": "frame_member", "path_sketch": 1,
             "profile": {"source": "library", "profile": {"kind": "rect_tube", "width": "40", "height": "40", "wall": "3"}}}))
         .unwrap();
-        let origin = crate::naming::NamingOrigin { feature, before: std::sync::Arc::new(ModelState::default()), depth: 1, mats: Vec::new() };
+        let origin = crate::naming::NamingOrigin {
+            feature,
+            before: std::sync::Arc::new(ModelState::default()),
+            depth: 1,
+            mats: Vec::new(),
+            tools_elsewhere: Vec::new(),
+        };
         let mut body = ModelBody::new("Member".into(), t.body.clone(), 7);
         body.names = crate::naming::NameCell::traced(Some(std::sync::Arc::new(origin)), t.lineage.clone().map(std::sync::Arc::new));
         let names = crate::naming::names(&body);
