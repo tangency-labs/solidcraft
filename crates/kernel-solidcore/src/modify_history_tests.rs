@@ -1810,6 +1810,27 @@ mod smlib {
         verified(&r, &plate, reach(2.5 * 1.5));
     }
 
+    /// A counterbored hole whose floor is no thicker than the wall stays solid, hole and all (#44084): a
+    /// 60 x 40 x 10 block, a hole of radius 1.5 through it and a pocket of radius 3 down to z = 2. The
+    /// hole's wall, stored as two halves, keeps both in the history. Open at the bottom with a wall of
+    /// 3, the hollow is the block's less the pocket's cylinder of radius 6: `(54 * 34 - 36 pi) * 7`.
+    #[test]
+    fn a_counterbored_block_whose_floor_stays_solid_is_shelled() {
+        let hole = Loop2::circle(Vec2::new(42.0, 20.0), 1.5);
+        let block = extrude(&Plane::XY, &[Region2 { outer: square(0.0, 0.0, 60.0, 40.0), holes: vec![hole] }], 0.0, 10.0).unwrap().pop().unwrap();
+        let pocket = cylinder(Vec3::new(42.0, 20.0, 2.0), Vec3::Z, 3.0, 9.0).unwrap();
+        let part = boolean(&block, &pocket, BoolOp::Cut).unwrap().unwrap();
+        let r = offset_backend::shell(&part, &[Vec3::new(10.0, 20.0, 0.0)], 3.0).unwrap();
+        let pi = std::f64::consts::PI;
+        let want = 24_000.0 - pi * (9.0 * 8.0 + 2.25 * 2.0) - (54.0 * 34.0 - 36.0 * pi) * 7.0;
+        // The measure is a mesh volume, as above.
+        assert!((volume(&r) - want).abs() < want * 1e-5, "{} vs {want}", volume(&r));
+        let h = verified(&r, &part, reach(3.0 * 1.5));
+        for f in 0..part.face_count() {
+            assert!(h.faces.iter().any(|made| made.origins.contains(&FaceOrigin::Face { operand: 0, face: f })), "face {f} is lost");
+        }
+    }
+
     #[test]
     fn a_notched_half_torus_shell_opens_at_the_picked_plane() {
         let ring = crate::torus(Vec3::ZERO, 500.0, 0.5).unwrap();

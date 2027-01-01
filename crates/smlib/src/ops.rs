@@ -1043,7 +1043,8 @@ impl Brep {
 
     /// [`Brep::shell_faces`], with what the shell made otherwise than asked: nothing for most
     /// shells. The offset is made by `rules`; [`crate::ShellRules::TouchingWalls`] is for a shell the usual
-    /// rules refused on a body with [`Brep::curved_wall_at_four_face_corner`].
+    /// rules refused on a body with [`Brep::curved_wall_at_four_face_corner`], and
+    /// [`crate::ShellRules::FillingHoles`] for one refused for a part that stays solid.
     pub fn shell_faces_noted(&self, open: &[usize], thickness: f64, rules: crate::ShellRules) -> Result<(Brep, crate::ShellNotes)> {
         let mut notes = crate::ShellNotes::default();
         let r = core::offset::shell_faces(self.core(), open, thickness, rules).map(|(made, said)| {

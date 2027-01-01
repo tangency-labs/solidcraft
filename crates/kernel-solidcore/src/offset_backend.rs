@@ -525,6 +525,7 @@ pub(crate) fn shell_and_thinner(b: &Body, open: &[Vec3], thickness: f64, thinner
     };
     let attempt = |t: f64| by_other_rules(t, by(t, ShellRules::Usual), false);
     let left = solidcore_ops::offset::shells_leaving_a_closing_hair();
+    let beside_a_hole = solidcore_ops::offset::shells_refused_beside_a_hole();
     let (first, turned_aside) = solidcore_ops::session::noting_meetings(|| by(thickness, ShellRules::Usual));
     let hair_left = solidcore_ops::offset::shells_leaving_a_closing_hair() != left;
     // Asked of a refused shell only: where the opened faces are parts of flat ends whose other
@@ -582,7 +583,25 @@ pub(crate) fn shell_and_thinner(b: &Body, open: &[Vec3], thickness: f64, thinner
             Box::new((crate::failure::remember(error, code), failure))
         })
     };
-    let ((r, h), notes) = match settled(first) {
+    // After all of those, a wall refused for a part that stays solid, as a narrow boss does, on a body
+    // with a round hole: the shell is made with such holes filled, and they are cut out again
+    // (#44084). Once, and not for the thinner walls a refusal tries; a fast run leaves it to the
+    // certified run, as above.
+    let past_holes = |first: std::result::Result<_, ShellRefusal>| {
+        if stands(&first) || solidcore_ops::offset::shells_refused_beside_a_hole() == beside_a_hole {
+            return first;
+        }
+        if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
+            crate::rigor::worded_by_rigor();
+            return first;
+        }
+        let code = first.as_ref().err().and_then(|refusal| crate::failure::code_for(&refusal.0));
+        solidcore_ops::session::settling_by(first, || by(thickness, ShellRules::FillingHoles), stands).map_err(|refusal| {
+            let (error, failure) = *refusal;
+            Box::new((crate::failure::remember(error, code), failure))
+        })
+    };
+    let ((r, h), notes) = match past_holes(settled(first)) {
         Ok(done) => done,
         Err(refusal) => {
             let (first, failure) = *refusal;

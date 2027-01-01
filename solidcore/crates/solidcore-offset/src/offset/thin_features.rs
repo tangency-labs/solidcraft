@@ -68,7 +68,6 @@ use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
 use crate::offset::boss_over_edge::shell_hollowing_bosses;
 use crate::offset::broken_pocket::shell_growing_pockets;
-use crate::offset::filled_holes::shell_filling_holes;
 use crate::offset::offset_executive::consumed::{
     beyond_shoulder, has_one_sided_tab, plane, within_width, Plane,
 };
@@ -1613,12 +1612,6 @@ pub fn shell_brep_noted(
     // hollow of their own
     if inward && !refused.is_unported_or_cancelled() {
         if let Some(made) = shell_with_parted_columns(k, b, options, open)? {
-            return Ok(made);
-        }
-    }
-    // (solidcraft#44084, solidcraft#43985) a round hole in a floor or a boss that stays solid
-    if inward && refused_for_a_thin_feature(&refused) {
-        if let Some(made) = shell_filling_holes(k, b, options, open)? {
             return Ok(made);
         }
     }
