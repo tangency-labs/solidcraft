@@ -3099,7 +3099,7 @@ pub struct WeldDetailParams {
 
 /// The groups of `weld.create`'s settings and the keys in each: a call may have 64 keys, and the settings are
 /// more than that.
-const GROUPS: [(&str, &[&str]); 2] = [
+const GROUPS: &[(&str, &[&str])] = &[
     (
         "joint",
         &[
@@ -3133,7 +3133,7 @@ pub(crate) fn ungrouped(p: &serde_json::Value) -> Result<std::borrow::Cow<'_, se
     }
     let mut flat = p.clone();
     let Some(raw) = flat.as_object_mut() else { return Ok(std::borrow::Cow::Borrowed(p)) };
-    for (group, keys) in GROUPS {
+    for &(group, keys) in GROUPS {
         let inside = match raw.remove(group) {
             None | Some(serde_json::Value::Null) => continue,
             Some(serde_json::Value::Object(inside)) => inside,
@@ -3155,7 +3155,7 @@ pub(crate) fn ungrouped(p: &serde_json::Value) -> Result<std::borrow::Cow<'_, se
 /// `p`, the settings of `weld.create`, with each in its group, as the command's schema has them.
 pub fn grouped(mut p: serde_json::Value) -> serde_json::Value {
     let Some(raw) = p.as_object_mut() else { return p };
-    for (group, keys) in GROUPS {
+    for &(group, keys) in GROUPS {
         let inside: serde_json::Map<String, serde_json::Value> =
             keys.iter().filter_map(|key| raw.remove(*key).map(|value| ((*key).to_owned(), value))).collect();
         if inside.is_empty() {
