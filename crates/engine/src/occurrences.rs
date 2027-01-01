@@ -307,6 +307,8 @@ thread_local! {
     pub(crate) static HIDDEN_BY_PARENTS_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many times [`Session::design_hidden`] has worked its set out on this thread (tests).
     pub(crate) static DESIGN_HIDDEN_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many times [`Session::feature_placement_visible`] was asked on this thread (tests).
+    pub(crate) static PLACEMENTS_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The bodies the browser's eyes hide, as a drawing view that shows only what the design shows
@@ -1787,6 +1789,8 @@ impl Session {
 
     /// Is the placement a sketch or construction feature is drawn at shown?
     pub fn feature_placement_visible(&self, id: u64) -> bool {
+        #[cfg(test)]
+        PLACEMENTS_ASKED.with(|n| n.set(n.get() + 1));
         if self.visibility.hidden_occurrences.is_empty() && self.visibility.hidden_folders.is_empty() {
             return true;
         }
