@@ -2848,7 +2848,7 @@ pub fn trim_open_path(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cad_values::{Plane, Vec3};
+    use cad_values::Vec3;
 
     /// The loop of an ellipse with half axes 5 and 3, in four pieces, encloses 15π either way round
     /// and wherever it is in the plane; its probes are just inside it and above the plane.
@@ -3382,7 +3382,7 @@ mod tests {
         let side = square(1.0, 0.0, 2.0);
         for outline in [&profile, &profile.reversed()] {
             for (x, offset) in [(4.0, 3.0), (0.0, -3.0)] {
-                let plane = Plane {
+                let plane = cad_values::Plane {
                     origin: Vec3::new(x, 0.0, 0.0),
                     x: Vec3::Y,
                     y: Vec3::Z,
@@ -3433,7 +3433,7 @@ mod tests {
             Vec2::new(4.0, 4.0),
             Vec2::new(0.0, 4.0),
         ]);
-        let plane = Plane {
+        let plane = cad_values::Plane {
             origin: Vec3::new(4.0, 0.0, 0.0),
             x: Vec3::Y,
             y: Vec3::Z,
