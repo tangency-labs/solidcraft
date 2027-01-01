@@ -1,0 +1,1 @@
+blend: a corner edge whose own round leaves only a hair of the edge beside it is refused, not rounded in two steps to a wrong part (#45862)

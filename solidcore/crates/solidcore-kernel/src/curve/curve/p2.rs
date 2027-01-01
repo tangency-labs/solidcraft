@@ -680,6 +680,25 @@ impl CurvePieces<'_> {
             Self::Spline(s) => s.hull_points(interval),
         }
     }
+
+    /// The piece over `interval` as one Bézier arc
+    /// ([`CrvPieces::arc`](crate::nurbs::nurbs_crv::CrvPieces::arc)). `None` for a line, whose
+    /// hull is the line itself.
+    pub(crate) fn arc(&self, interval: &Extent1d) -> Option<crate::nurbs::nurbs_crv::BezierArc> {
+        match self {
+            Self::Line(_) => None,
+            Self::Spline(s) => s.arc(interval),
+        }
+    }
+
+    /// The knot strictly inside `interval` nearest to `at`, `None` where there is none, as on a
+    /// line.
+    pub(crate) fn knot_in(&self, interval: &Extent1d, at: f64) -> Option<f64> {
+        match self {
+            Self::Line(_) => None,
+            Self::Spline(s) => s.knot_in(interval, at),
+        }
+    }
 }
 
 /// A curve (`SmCurve`): its concrete kind and the object owning it (`m_pOwner`:
@@ -4910,8 +4929,8 @@ impl<'t, O: SolutionObject + 't> CurvePropertyGs<'t, O> {
 impl<O: SolutionObject> CurvePropertyGs<'_, O> {
     /// Not upstream (tangency-labs/solidcraft#31834): for
     /// [`CurvePropertyType::PlaneIntersection`], whether the curve lies farther from the plane
-    /// than two bodies' tolerances together over the middle of the way between two of its
-    /// single crossings with it, so that they are two crossings and not one contact.
+    /// than two bodies' tolerances together on the way between two of its single
+    /// crossings with it, so that they are two crossings and not one contact.
     ///
     /// [`GlobalSolver::identical_solutions`] calls two crossings one wherever their parameters
     /// agree within 1e-4 of the curve's interval. On a circle of radius `r` that is an arc whose
@@ -4926,20 +4945,23 @@ impl<O: SolutionObject> CurvePropertyGs<'_, O> {
     /// limit by more than its rounding: the evaluated point's
     /// ([`Curve::point_error_bound`]) and the four rounded terms of its distance from the plane
     /// ([`gamma`]: Higham, *Accuracy and Stability of Numerical Algorithms*, §3.1). Nothing is
-    /// ever read from a point that is not past the limit: with any such reading, or a curve
+    /// ever read from a point that is not past the limit: with only such readings, or a curve
     /// kind without a rounding bound, the two stay one solution, as before.
     ///
-    /// Any one reading is a proof. All of 1/4, 1/2 and 3/4 of the way are asked for only to keep
-    /// more thin stretches as they were: with the middle alone, a plane 2.02e-5 to 2.2e-5
-    /// inside a torus of tube radius 8000 gave both circles and the boolean then refused, where
-    /// it had left the torus whole. It fits how a boolean places faces, by stepping off the
-    /// crossing into the stretch beside it, where faces no farther apart than the limit read as
-    /// lying on each other.
+    /// Any one reading is a proof, and all of 1/4, 1/2 and 3/4 of the way past the limit give two
+    /// crossings. Where only some are, the dip is as thin as the tolerance, and either answer can
+    /// be the one a boolean builds from: it places faces by stepping off the crossing into the
+    /// stretch beside it, where faces no farther apart than the limit read as lying on each other.
+    /// Such a dip is noted, and is one solution unless the kernel's readings take thin dips
+    /// ([`crate::kernel::ContactReadings::taking_thin_dips`]): an operation that fails with it as
+    /// one contact is done again with it as two crossings.
     ///
     /// On a closed curve two crossings either side of its ends have parameters a whole interval
     /// apart and are never called identical, so the way between them never runs through the
     /// ends. A plane the curve touches, or runs along within the bound, keeps one solution.
     fn curve_leaves_plane_between(&self, sol1: &Solution<O>, sol2: &Solution<O>) -> Result<bool> {
+        /// How far along the way between the crossings the curve is read.
+        const AT: [f64; 3] = [0.25, 0.5, 0.75];
         if self.property != CurvePropertyType::PlaneIntersection
             || sol1.solution_type != SolutionType::SingleValue
             || sol2.solution_type != SolutionType::SingleValue
@@ -4952,7 +4974,8 @@ impl<O: SolutionObject> CurvePropertyGs<'_, O> {
         let (k, normal) = (self.kernel, self.opt(0)?);
         let bound = xsect_tol_3d(k, SmallTopoType::NormalSize).max(self.base.tolerance_3d);
         let (t1, t2) = (sol1.start.param(0)?, sol2.start.param(0)?);
-        for f in [0.25, 0.5, 0.75] {
+        let mut past = 0;
+        for f in AT {
             let t = t1 + (t2 - t1) * f;
             let Some(point) = ignored(curve.evaluate_point(k, t))? else {
                 return Ok(false);
@@ -4968,11 +4991,14 @@ impl<O: SolutionObject> CurvePropertyGs<'_, O> {
                 + offset.abs();
             let along = normal.x.abs() + normal.y.abs() + normal.z.abs();
             let rounding = (error * along + gamma(4) * terms) * (1.0 + gamma(8));
-            if !(gap.is_finite() && gap > bound + rounding) {
-                return Ok(false);
-            }
+            past += usize::from(gap.is_finite() && gap > bound + rounding);
         }
-        Ok(true)
+        if (1..AT.len()).contains(&past) {
+            let readings = k.contact_readings();
+            readings.note_thin_dip();
+            return Ok(readings.takes_thin_dips());
+        }
+        Ok(past == AT.len())
     }
 }
 
