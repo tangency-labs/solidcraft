@@ -259,7 +259,8 @@ mod tests {
         (
             "names no sketch point: another name or an option, a face's fixed plane, a drawing's own sketch (it has no projections)",
             "AnnotationPlane.name ModelDimension.Sketch.constraint Loop3d.last LinkSource.OnSurface.body \
-             BoundCurve.endpoint_vertices LinkedCanvasFace.plane SheetSketch.name SheetSketch.sketch FeatureKind.Split.line \
+             BoundCurve.endpoint_vertices LinkedCanvasFace.plane SheetSketch.name SheetSketch.sketch \
+             ParamUser.SheetSketch.drawing_name ParamUser.SheetSketch.name FeatureKind.Split.line \
              FeatureKind.FrameMember.body_name FeatureKind.FrameMember.names FeatureKind.FrameMember.turns \
              FeatureKind.SheetBase.rule FeatureKind.SheetBead.shape FeatureKind.SheetContour.orientation \
              FeatureKind.SheetContour.rule FeatureKind.SheetFlange.bend_relief_shape FeatureKind.SheetFlange.corner_relief_shape \
