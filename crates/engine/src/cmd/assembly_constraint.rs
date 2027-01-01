@@ -95,10 +95,12 @@ fn along(s: &Session, a: &JointOrigin, b: &JointOrigin, cmd: &str) -> Result<boo
 
 /// The joint's `flip` for a rule: the way the rule fixes (a mate against, a flush along), or for a
 /// rule that fixes neither, the way the parts face now, so b is not turned over; `turn` turns it.
+/// Two datums (a plane or an axis on each side) lie along each other unless flipped, where two
+/// faces lie against each other ([`solidcraft_doc::joints::flip_of`]).
 fn facing(s: &Session, rule: &Fit, a: &JointOrigin, b: &JointOrigin, turn: bool, cmd: &str) -> Result<bool> {
     let f = match rule.flip {
         Some(f) => f,
-        None => along(s, a, b, cmd)?,
+        None => along(s, a, b, cmd)? != solidcraft_doc::joints::both_datums(&a.snap, &b.snap),
     };
     Ok(f != turn)
 }
@@ -162,7 +164,20 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, "angle needs `angle`"));
         }
         check_round(s, c, b, cmd)?;
-        let flip = facing(s, &rule, a, b, turn, cmd)?;
+        let flip = if c == Constraint::Tangent && was == Constraint::Tangent {
+            j.flip != turn
+        } else if c == Constraint::Tangent && super::is_model_round_wall_axis(&b.snap) {
+            // A matched wall's Flip selects its contact side. A new tangent starts
+            // on the wall's current side of the plane, unless explicitly turned over.
+            let st = s.model.state();
+            let plane = s.doc.origin_world(&st, a).map_err(|e| bad(cmd, e.to_string()))?;
+            let wall = s.doc.origin_world(&st, b).map_err(|e| bad(cmd, e.to_string()))?;
+            let inverse = solidcraft_doc::mat_inverse(&plane).ok_or_else(|| bad(cmd, "joint origin transform"))?;
+            let relative = solidcraft_doc::mat_mul(&inverse, &wall);
+            (relative[3][2] < -1e-9) != turn
+        } else {
+            facing(s, &rule, a, b, turn, cmd)?
+        };
         q.insert("type".into(), serde_json::to_value(rule.kind).map_err(|e| bad(cmd, e.to_string()))?);
         q.insert("flip".into(), json!(flip));
         // The gap carries over to the new rule.

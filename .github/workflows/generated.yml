@@ -1,21 +1,19 @@
-# Files generated from the code are rewritten here, on main, once a night, so pull requests
-# never edit them (two pull requests that each regenerated one would always conflict):
+# Files generated from the code are rewritten for each release (docs/releasing.md), so other pull
+# requests never edit them (two pull requests that each regenerated one would always conflict).
+# This workflow does the same on main when it is started by hand:
 # THIRD-PARTY-LICENSES.txt (`cargo xtask licences`) and docs/features.md (`cargo xtask features`).
 # Pending files (assets/locales/pending, attribution/pending) are folded into the catalogs and
 # ATTRIBUTION.md by `cargo xtask fold-pending`.
 name: Generated files
 
 on:
-  # Nightly, outside merge hours. A push straight to main resets every merge-queue batch, so the
-  # regeneration no longer runs on each push.
-  schedule:
-    - cron: "17 8 * * *"
+  # By hand only, outside merge hours: a push straight to main resets every merge-queue batch.
   workflow_dispatch:
 
 permissions:
   contents: write
 
-# One run at a time; a burst of merges leaves one run waiting, which sees all of them.
+# One run at a time; a second one waits and sees what was merged meanwhile.
 concurrency:
   group: generated-files
   cancel-in-progress: false
@@ -32,7 +30,7 @@ jobs:
           ref: main
           # main goes through the merge queue; this deploy key may push past it.
           ssh-key: ${{ secrets.GENERATED_FILES_DEPLOY_KEY }}
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: dtolnay/rust-toolchain@1.100.1
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: generated-files
