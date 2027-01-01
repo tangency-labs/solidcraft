@@ -10,6 +10,7 @@ use cad_values::{Vec2, Vec3, threads::ThreadGroove};
 
 use crate::about_line::off_line;
 use crate::det::DetMath;
+use crate::interval::{Ivl, gamma, round_down, round_up, tan_certified};
 use crate::taper::Taper;
 use crate::vec_geom::Vec3Geom;
 
@@ -269,18 +270,23 @@ impl Profile {
         radial: Vec3,
         axis: Vec3,
         w: f64,
-        tol: Tolerance,
+        diameter: f64,
+        budget: f64,
     ) -> bool {
+        // With positive weights, the point error is bounded by the largest
+        // pole error plus |actual - ideal| / actual times the diameter of
+        // the ideal control polygon. Apply both terms to each pole before
+        // taking their convex combination with the actual weights.
+        if !(c.weight > 0.0 && w > 0.0) {
+            return false;
+        }
+        let left = round_down(budget - round_up((c.weight - w).abs() / c.weight * diameter));
         let rail = |[a, b]: [Vec3; 2], r: f64, width: f64| {
             let at = center + radial * (r / w);
             let half = axis * (width * 0.5);
-            a.dist(at - half) <= tol.length && b.dist(at + half) <= tol.length
+            a.dist(at - half) <= left && b.dist(at + half) <= left
         };
-        c.weight > 0.0
-            && w > 0.0
-            && (c.weight - w).abs() * self.root.max(self.lip) <= tol.length
-            && rail(c.roots, self.root, self.bottom)
-            && rail(c.lips, self.lip, self.mouth)
+        rail(c.roots, self.root, self.bottom) && rail(c.lips, self.lip, self.mouth)
     }
 }
 
@@ -294,6 +300,17 @@ struct Sweep {
 
 fn angle(axis: Vec3, a: Vec3, b: Vec3) -> f64 {
     axis.dot(a.cross(b)).det_atan2(a.dot(b))
+}
+
+// procedural-sweep §5.3. For t = tan(|step|/4) and 0 <= x <= t, the
+// angular lift error is x (K(t) - K(x)) / (1 + x²), odd across mid-span.
+// K(y) = 2 integral_0^1 (1+y²)/(1+y²s²) ds. Subtract the integrands:
+// K(t)-K(x) <= 2(t²-x²) integral_0^1 (1-s²) ds = 4(t²-x²)/3.
+// The cubic x(t²-x²) peaks at t/sqrt(3). No sampling or cancellation.
+fn lift_bound(step: f64, rise: f64) -> f64 {
+    let t = tan_certified(Ivl::from(step.abs()) / Ivl::from(4.0));
+    (Ivl::from(rise.abs()) * Ivl::from(8.0) * t * t * t / (Ivl::from(9.0) * Ivl::from(3.0).sqrt()))
+        .hi
 }
 
 // The screw net in procedural-sweep §6. Each span is a rational circular arc
@@ -336,23 +353,28 @@ fn sweep(
     }
     let rise = (z1 - z0) / turn;
     let at = |t: f64| origin + axis * (z0 + rise * t);
-    if !profile.holds(*a, at(0.0), start, axis, 1.0, tol) {
-        return None;
-    }
+    // Rounding floor of §5.3 for a linear profile (2*(1+3)+24),
+    // also allowing one angle and one addition per span of the input.
+    let radius = profile.root.max(profile.lip);
+    let scale =
+        origin.len() + z0.abs().max(z1.abs()) + profile.mouth + (radius + rise.abs()) * turn.abs();
+    let floor = gamma(net.len() + 32) * (scale + 2.0 * radius);
     let mut t = 0.0;
     for span in net.windows(3).step_by(2) {
         let [p, mid, q] = span else { return None };
         let (u, v) = (way(p)?, way(q)?);
         let step = angle(axis, u, v);
         let w = (step * 0.5).det_cos();
-        if !profile.holds(
-            *mid,
-            at(t + step * 0.5),
-            (u + v).normalized()?,
-            axis,
-            w,
-            tol,
-        ) || !profile.holds(*q, at(t + step), v, axis, 1.0, tol)
+        let budget = round_down(tol.length - lift_bound(step, rise) - round_up(floor / w));
+        // At fixed profile parameter all three poles lie within radius/w
+        // of the axis and their axial range is |rise * step|.
+        let diameter = round_up(2.0 * radius / w + (rise * step).abs());
+        let holds = |column, station, radial, weight| {
+            profile.holds(column, at(station), radial, axis, weight, diameter, budget)
+        };
+        if !holds(*p, t, u, 1.0)
+            || !holds(*mid, t + step * 0.5, (u + v).normalized()?, w)
+            || !holds(*q, t + step, v, 1.0)
         {
             return None;
         }
@@ -368,6 +390,21 @@ fn sweep(
     })
 }
 
+// The largest difference of any pair. Choosing one start as the reference
+// can accept a spread of twice the tolerance if that start is in the middle.
+fn within(values: impl Iterator<Item = f64>, tolerance: f64) -> bool {
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    for v in values {
+        if !v.is_finite() {
+            return false;
+        }
+        lo = lo.min(v);
+        hi = hi.max(v);
+    }
+    hi - lo <= tolerance
+}
+
 /// Read one pair of flanks per start, in any start order. The caller supplies
 /// the complete set of grooves bounded by the same crest cylinder, with the
 /// actual root and square stop at the trims. A free end may extend into air.
@@ -380,12 +417,36 @@ pub fn thread(stock: Cylinder, grooves: &[&[Column]], tol: Tolerance) -> Option<
     let axis = stock.axis(tol)?;
     let [origin, end] = stock.ends;
     let length = end.dist(origin);
-    let profile = Profile::read(*grooves.first()?.first()?, stock, axis, tol)?;
-    let mut cuts = grooves
+    // Order by the low end in a fixed frame before reading any shared
+    // dimensions. Reversing the column order does not change this end.
+    let reference = axis.any_perp();
+    let mut ordered = Vec::new();
+    for &net in grooves {
+        let [a, _] = net.first()?.roots;
+        let [b, _] = net.last()?.roots;
+        let low = if (b - a).dot(axis) > 0.0 { a } else { b };
+        let radial = off_line(low, origin, axis).normalized()?;
+        ordered.push((angle(axis, reference, radial), net));
+    }
+    ordered.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let starts = ordered.len();
+    let (_, seed) = ordered.first()?;
+    let spacing = TAU / starts as f64;
+    // Moving the angular seam cycles the order and adds a common
+    // constant to the phase residuals. Their range stays the same.
+    let errors = ordered
         .iter()
-        .map(|g| sweep(g, &profile, origin, axis, tol));
-    let first = cuts.next()??;
-    let starts = grooves.len();
+        .enumerate()
+        .map(|(i, (phase, _))| phase - i as f64 * spacing);
+    if spacing <= 2.0 * tol.angle || !within(errors, tol.angle) {
+        return None;
+    }
+    let profile = Profile::read(*seed.first()?, stock, axis, tol)?;
+    let cuts = ordered
+        .iter()
+        .map(|(_, g)| sweep(g, &profile, origin, axis, tol))
+        .collect::<Option<Vec<_>>>()?;
+    let first = cuts.first()?;
     let pitch = first.lead.abs() / starts as f64;
     let half = profile.opening * 0.5;
     // The width passes through half a pitch between the root and crest.
@@ -418,28 +479,21 @@ pub fn thread(stock: Cylinder, grooves: &[&[Column]], tol: Tolerance) -> Option<
     {
         return None;
     }
-    let spacing = TAU / starts as f64;
-    let mut phases = vec![0.0];
-    for cut in cuts {
-        let cut = cut?;
-        let shift = angle(axis, first.at_lo, cut.at_lo);
-        let tail = angle(axis, first.at_hi, cut.at_hi);
-        if !((first.lead - cut.lead).abs() <= tol.length
-            && (first.lo - cut.lo).abs() <= tol.length
-            && (first.hi - cut.hi).abs() <= tol.length
-            && (shift - tail).det_sin().abs() <= tol.angle.det_sin()
-            && (shift - tail).det_cos() > 0.0)
-        {
-            return None;
-        }
-        phases.push(shift.rem_euclid(TAU));
-    }
-    phases.sort_by(f64::total_cmp);
-    if spacing <= 2.0 * tol.angle
-        || phases
-            .iter()
-            .enumerate()
-            .any(|(i, phase)| (phase - i as f64 * spacing).abs() > tol.angle)
+    // Keep the pairing at the high end. Check both the final spacing
+    // and how much the separation changes over the length of the cut.
+    let wrap = |a: f64| a - TAU * (a / TAU).round();
+    let tail = cuts
+        .iter()
+        .enumerate()
+        .map(|(i, c)| wrap(angle(axis, first.at_hi, c.at_hi) - i as f64 * spacing));
+    let drift = cuts
+        .iter()
+        .map(|c| wrap(angle(axis, first.at_hi, c.at_hi) - angle(axis, first.at_lo, c.at_lo)));
+    if !within(tail, tol.angle)
+        || !within(drift, tol.angle)
+        || !within(cuts.iter().map(|c| c.lead), tol.length)
+        || !within(cuts.iter().map(|c| c.lo), tol.length)
+        || !within(cuts.iter().map(|c| c.hi), tol.length)
     {
         return None;
     }

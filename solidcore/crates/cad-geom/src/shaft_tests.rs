@@ -135,11 +135,23 @@ fn stock(g: ThreadGroove) -> Cylinder {
 
 // Direct rational circular arcs, including the control points outside
 // the cylinder. Rise is linear at knots, with the half lift at each pole.
-fn cut(g: ThreadGroove, lead: f64, phase: f64, [lo, hi]: [f64; 2]) -> Vec<Column> {
+fn cut(g: ThreadGroove, lead: f64, phase: f64, span: [f64; 2]) -> Vec<Column> {
+    // At 128 spans per turn even the three-start lead of 4.5 mm stays
+    // within 1e-6 mm between knots. The old 16-span net does not.
+    cut_with_spans(g, lead, phase, span, 128)
+}
+
+fn cut_with_spans(
+    g: ThreadGroove,
+    lead: f64,
+    phase: f64,
+    [lo, hi]: [f64; 2],
+    spans: u32,
+) -> Vec<Column> {
     let sign = if g.internal { -1.0 } else { 1.0 };
     let lip = g.crest_r + sign * 0.05 * g.pitch;
     let turn = TAU * (hi - lo) / lead;
-    let n = (16.0 * (hi - lo) / lead.abs()).ceil() as u32;
+    let n = (f64::from(spans) * (hi - lo) / lead.abs()).ceil() as u32;
     (0..=2 * n)
         .map(|i| {
             let t = f64::from(i) / f64::from(2 * n);
@@ -165,6 +177,77 @@ fn cut(g: ThreadGroove, lead: f64, phase: f64, [lo, hi]: [f64; 2]) -> Vec<Column
             }
         })
         .collect()
+}
+
+#[test]
+fn matching_poles_can_miss_the_helix_between_knots() {
+    let g = m10(1.5);
+    let read = |spans| {
+        let net = cut_with_spans(g, 1.5, 0.0, [-1.5, 19.5], spans);
+        // Evaluate a root rail at u = 1/4. The Bernstein coefficients
+        // are 9, 6, 1 divided by 16, before rational weighting.
+        let [a, b, c] = [net[0], net[1], net[2]];
+        let point = (a.roots[0] * 9.0 + b.roots[0] * (6.0 * b.weight) + c.roots[0])
+            / (10.0 + 6.0 * b.weight);
+        let delta = point - a.roots[0];
+        let theta = delta.dot(Y).det_atan2(g.root_r + delta.dot(X));
+        let error = (delta.dot(AXIS) - 1.5 * theta / TAU).abs();
+        (error, thread(stock(g), &[&net], TOL).is_some())
+    };
+    let [coarse, old, fine] = [4, 16, 80].map(read);
+    assert!((coarse.0 - 0.0078098858384).abs() < 1e-12);
+    assert!(old.0 > TOL.length && fine.0 < TOL.length);
+    assert_eq!([coarse.1, old.1, fine.1], [false, false, true]);
+}
+
+#[test]
+fn pole_error_spends_the_same_budget_as_lift() {
+    let g = m10(1.5);
+    let mut net = cut_with_spans(g, 1.5, 0.0, [-1.5, 19.5], 80);
+    assert!(thread(stock(g), &[&net], TOL).is_some());
+    // At u = 1/4 the unperturbed lift lags by 0.904e-6 mm.
+    for c in &mut net[2..=4] {
+        let shift = |p| p - AXIS * (0.25 * TOL.length);
+        c.roots = c.roots.map(shift);
+        c.lips = c.lips.map(shift);
+    }
+    assert!(thread(stock(g), &[&net], TOL).is_none());
+}
+
+#[test]
+fn all_six_orders_of_three_starts_agree_at_both_tolerances() {
+    let g = m10(1.5);
+    let spacing = TAU / 3.0;
+    let check = |phase: f64, angle_error: f64, offset: f64, valid: bool| {
+        let [a, b, c] = [(0.0, 0.0), (spacing, 1.0), (2.0 * spacing, -1.0)].map(|(angle, sign)| {
+            let dz = sign * offset * TOL.length;
+            cut(
+                g,
+                4.5,
+                phase + angle + sign * angle_error * TOL.angle,
+                [-1.5 + dz, 19.5 + dz],
+            )
+        });
+        let (a, b, c) = (&a[..], &b[..], &c[..]);
+        let results = [
+            [a, b, c],
+            [a, c, b],
+            [b, a, c],
+            [b, c, a],
+            [c, a, b],
+            [c, b, a],
+        ]
+        .map(|order| thread(stock(g), &order, TOL));
+        assert_eq!(results.map(|t| t.is_some()), [valid; 6]);
+        assert!(results.iter().all(|t| *t == results[0]));
+    };
+    check(0.0, 0.75, 0.0, false);
+    check(0.0, 0.0, 0.75, false);
+    check(0.0, 0.4, 0.1, true);
+    // On either side of the angular seam opposite the reference Y.
+    for sign in [-1.0, 1.0] {
+        check(-PI / 2.0 + sign * TOL.angle * 0.1, 0.4, 0.0, true);
+    }
 }
 
 // Average the squared radius over one axial pitch. The linear flank
