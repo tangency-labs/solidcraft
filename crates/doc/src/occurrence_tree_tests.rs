@@ -261,6 +261,40 @@ fn benchmark_placements_walk() {
 }
 
 #[test]
+fn completeness_matches_the_children_of_every_reached_placement() {
+    for (name, doc) in shapes() {
+        let tree = OccurrenceTree::new(&doc);
+        let walked = doc.placements();
+        let children: usize = walked.iter().map(|(component, ..)| tree.children(*component).len()).sum();
+        assert_eq!(doc.placements_complete(), walked.len() == 1 + children, "{name}");
+    }
+}
+
+#[test]
+fn completeness_depends_on_which_parents_still_have_children() {
+    assert!(assembly(369, 270, 0).placements_complete()); // 100,000 including the root.
+    let mut doc = assembly(250, 399, 0);
+    assert!(doc.placements_complete()); // 100,001, but only leaves are pending.
+    assert!(!assembly(251, 399, 0).placements_complete());
+
+    // There are exactly 100,000 placements before the final parent expands its 399 leaves.
+    let mut exact = assembly(250, 399, 0);
+    exact.occurrences.extend((0..398).map(|i| occurrence(1000 + i, 500, 0)));
+    assert!(exact.placements_complete());
+    exact.occurrences.push(occurrence(1398, 500, 0));
+    assert!(!exact.placements_complete());
+
+    // Visit a small branch first, so the last big group still fits into the walk.
+    let small = doc.occurrences.len();
+    doc.occurrences.push(occurrence(1000, 500, 0));
+    doc.occurrences.push(occurrence(1001, 501, 500));
+    assert!(doc.placements_complete());
+    // The same occurrences in a different order leave the small branch unexpanded.
+    doc.occurrences.swap(0, small);
+    assert!(!doc.placements_complete());
+}
+
+#[test]
 fn the_walk_says_when_it_stopped_short() {
     let complete = |doc: &Document| OccurrenceTree::new(doc).walk_from(0, |_, o| o.transform).1;
     assert!(complete(&chain(64)) && complete(&chain(65)), "the deepest walked level has no children");

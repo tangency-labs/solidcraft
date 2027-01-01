@@ -206,9 +206,9 @@ impl<'de> Deserialize<'de> for FamilyParam {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let v = Value::deserialize(d)?;
         v.as_str()
-            .and_then(|f| Family::ALL.into_iter().find(|x| x.prefix() == f))
+            .and_then(|f| Family::ALL.iter().copied().find(|x| x.prefix() == f))
             .map(FamilyParam)
-            .ok_or_else(|| D::Error::custom(whole("`family` must be RSC, PFC, RSA, SHS, RHS or CHS")))
+            .ok_or_else(|| D::Error::custom(whole(format!("`family` must be {}", Family::listed()))))
     }
 }
 
@@ -1093,7 +1093,7 @@ impl<'de> Deserialize<'de> for MemberGroups {
                 if group.get("lines").is_none_or(Value::is_null) {
                     return Err(D::Error::custom(whole(format!("group {}: `lines` must list 1…{MAX_MEMBERS} curve ids", k + 1))));
                 }
-                serde_path_to_error::deserialize(group).map_err(|e| D::Error::custom(whole(format!("group {}: {}", k + 1, parse_issue(&e).message))))
+                super::path_de::deserialize_value(group).map_err(|e| D::Error::custom(whole(format!("group {}: {}", k + 1, parse_issue(&e).message))))
             })
             .collect::<Result<Vec<_>, _>>()
             .map(MemberGroups)
@@ -1557,7 +1557,7 @@ impl<'de> Deserialize<'de> for FrameMemberParams {
                 }
             }
         }
-        serde_path_to_error::deserialize(&value).map(FrameMemberParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(FrameMemberParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 

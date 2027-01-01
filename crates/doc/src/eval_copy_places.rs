@@ -11,7 +11,7 @@
 //! places of a grid that no longer fits are numbered after theirs without being kept: a feature that
 //! can't keep the names of its new copies still makes them, and says so.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, hash_map::Entry};
 use std::sync::Arc;
 
 use super::{
@@ -264,6 +264,33 @@ impl CopyNumbers {
             }
         }
     }
+}
+
+/// Give the copies of `plan` that repeat one of another pattern or mirror
+/// ([`super::PatternPlacement::repeats`]) the number that one gives it, by the grids it keeps itself.
+pub(super) fn renumber_repeated(doc: &Document, vals: &BTreeMap<String, Value>, plan: &mut [FeatureCopies<'_>]) -> Result<()> {
+    let mut found: HashMap<u64, CopyNumbers> = HashMap::new();
+    for copy in plan.iter_mut().flat_map(|(_, copies, _)| copies) {
+        let Some((copier, number)) = &mut copy.repeats else { continue };
+        let numbers = match found.entry(*copier) {
+            Entry::Occupied(numbers) => numbers.into_mut(),
+            Entry::Vacant(new) => {
+                let Some(f) = doc.feature(*copier).filter(|f| !f.copy_places.is_empty()) else { continue };
+                let Some((features, pattern)) = numbered(doc, f) else { continue };
+                new.insert(CopyNumbers::of(doc, vals, &f.copy_places, features, pattern)?)
+            }
+        };
+        if numbers.are_through_the_grids() {
+            continue;
+        }
+        // Its place in the other's grids, whose own comes first there.
+        let mut place = copy.slot.place.get(1..).unwrap_or_default().to_vec();
+        if let Some(first) = place.first_mut() {
+            first.0 = FeatureId::DANGLING;
+        }
+        *number = numbers.number(&place, *number);
+    }
+    Ok(())
 }
 
 /// In tests: [`grids`] gives every copy of a plan the number [`super::copy_plan`]'s walk counted, on

@@ -419,6 +419,12 @@ pub struct InstallResult {
     pub host_limits: craft_plugin::HostLimits,
     /// App commands it calls.
     pub commands: Vec<String>,
+    /// Namespace patterns and the exact ids covered by this review.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub command_patterns: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    /// Commands the patterns match but don't cover: the plugin doesn't ask for their group.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub commands_left_out: std::collections::BTreeSet<String>,
     /// Its entries, as namespaced commands (`id.entry`).
     pub entries: Vec<String>,
     /// Entry declarations, including where the host will show them.
@@ -447,6 +453,9 @@ pub struct InstallResult {
     /// The installed plugin of the same id, `name version`, when there is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaces: Option<String>,
+    /// The app commands the installed plugin of the same id may call, when they can be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_commands: Option<std::collections::BTreeSet<String>>,
     /// Whether it was written (false for a dry run).
     pub installed: bool,
     /// Its folder.
@@ -562,6 +571,8 @@ impl From<InstallApproval> for crate::plugin::Grants {
     fn from(approve: InstallApproval) -> Self {
         Self {
             package_hash: None,
+            // Filled with the expanded namespace snapshot at install.
+            commands: None,
             command_groups: approve.command_groups,
             folders: approve
                 .folders
@@ -756,4 +767,18 @@ pub struct ScreenRunResult {
     pub action: ScreenAction,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// Read the authenticated plugin's own grants; no caller-supplied identity.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OwnGrantsParams {}
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct OwnGrantsResult {
+    pub grants: Option<Value>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct UndoOwnResult {
+    pub requested: bool,
 }

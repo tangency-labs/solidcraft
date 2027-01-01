@@ -21,8 +21,8 @@ impl SearchRowPainter for Rows<'_> {
     fn heading(&self, option: &SearchOption<'_>) -> Option<&str> {
         self.row(option).map(|row| row.heading.as_str()).filter(|heading| !heading.is_empty())
     }
-    fn current(&self) -> Option<&str> {
-        Some(self.current)
+    fn is_current(&self, option: &SearchOption<'_>) -> Option<bool> {
+        Some(option.value == self.current)
     }
     fn paint_row(&mut self, ui: &mut Ui, rect: Rect, option: &SearchOption<'_>, ink: Color32) -> SearchRowPaint {
         let Some(row) = self.row(option).filter(|row| !row.detail.is_empty()) else { return SearchRowPaint::Fallback };

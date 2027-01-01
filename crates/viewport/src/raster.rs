@@ -727,6 +727,7 @@ mod tests {
             display_only_edges: false,
             seams: vec![],
             smooth_edges: vec![],
+            tangent_edges: vec![],
             sharp_edges: vec![],
             edge_faces: vec![],
         };
@@ -806,6 +807,7 @@ mod tests {
             face_colors: Vec::new(),
             finish: None,
             turns: Vec::new(),
+            cones: Vec::new(),
             opacity: front_opacity,
             shown: 1.0,
             closed: true,

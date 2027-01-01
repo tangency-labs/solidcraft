@@ -1525,7 +1525,7 @@ fn rail_edgeuse_intersect(
 /// [`rail_edgeuse_intersect`] from `guess`. With `corner`, the corner's section the guess is of,
 /// the solve starts on the other face at that section's contact there, where it is known
 /// ([`CornerContact::other`]). With `own_end`, the corner's point, an end whose ball is not of this
-/// edge ([`lies_between`]) is not found, and `tsect` stays as it was.
+/// edge ([`lies_between`]) is not found, `tsect` stays as it was, and `elsewhere` is set.
 ///
 /// # Errors
 ///
@@ -1543,6 +1543,7 @@ fn own_rail_end(
     guess: f64,
     corner: Option<CornerGuess>,
     own_end: Option<Point3>,
+    elsewhere: &mut bool,
     tsect: &mut TsectPnt,
 ) -> Result<Option<f64>> {
     let before = own_end.is_some().then(|| tsect.clone());
@@ -1567,6 +1568,7 @@ fn own_rail_end(
         let other = rail_surface_point(fb, k, solvers, g, 1 - rail_index, tsect)?;
         if !lies_between(at, this, other) {
             *tsect = before;
+            *elsewhere = true;
             return Ok(None);
         }
     }
@@ -4938,6 +4940,7 @@ impl FilletBrep {
             &mut RailSolvers::Indexed(solvers),
             target,
             None,
+            None,
             0,
         )
     }
@@ -4967,6 +4970,7 @@ impl FilletBrep {
             &mut RailSolvers::Live(solver_id, solver),
             target,
             None,
+            None,
             0,
         )
     }
@@ -4995,6 +4999,7 @@ impl FilletBrep {
             &mut RailSolvers::LiveSet(solvers),
             target,
             None,
+            None,
             0,
         )
     }
@@ -5002,6 +5007,8 @@ impl FilletBrep {
     #[allow(clippy::too_many_lines)] // one upstream routine
     /// `near` (the fork's `cpNear`, 63c7962): the side edge's end the search starts from,
     /// `None` for the corner's vertex, else where the side edge continues a missed one;
+    /// `placed_by`: the blend that places the vertex where two chamfers meet the side edge at two
+    /// places, `None` until both are known;
     /// `depth` counts those continuations (at most
     /// [`crate::blend::blend_corner::end::SIDE_EDGE_CHAIN_STEPS`], then `SM_ERR`; the fork
     /// has no bound).
@@ -5079,6 +5086,7 @@ impl FilletBrep {
         solvers: &mut RailSolvers<'_>,
         target: &mut Brep,
         near: Option<VertexId>,
+        placed_by: Option<FilletGeomId>,
         depth: usize,
     ) -> Result<()> {
         const OP: &str = OP_RAIL_EU;
@@ -5178,6 +5186,18 @@ impl FilletBrep {
             }
         }
 
+        // Not upstream: the chamfer found below to meet the side edge farther along places the
+        // vertex
+        if let (None, Some(g1), Some(g2)) = (opt_fg, fillet_geom1, fillet_geom2) {
+            if g1 != g2 && placed_by == Some(g2) {
+                side_eu1 = eu1::radial(target, side_eu1)?
+                    .ok_or_else(|| missing_set_up(OP, FilletSetUp::RadialEdgeUse))?;
+                fillet_geom1 = Some(g2);
+                fillet_geom2 = Some(g1);
+                vu1 = self.vu_at_rail_end(v, Some(g2), None, None)?;
+            }
+        }
+
         // the Join's two blends, before one side may be dropped below
         let joined = (fillet_geom1, fillet_geom2);
 
@@ -5220,11 +5240,18 @@ impl FilletBrep {
             let rolled = {
                 let si = RailSolvers::geom_solver(self, g1)?;
                 let solver = solvers.solver(si)?;
+                let onto_edge = solver
+                    .rolled_edges
+                    .get(rail_index)
+                    .copied()
+                    .flatten()
+                    .is_some();
                 solver
                     .rolled_faces
                     .get(rail_index)
                     .copied()
                     .flatten()
+                    .filter(|_| !onto_edge)
                     .map(|face| (face, solver.tangency_tolerance))
             };
             if let Some((rolled, tol_rad)) = rolled {
@@ -5249,11 +5276,67 @@ impl FilletBrep {
                         Some(rolled),
                         tol_rad,
                     )?;
-                    let on_face = match beyond {
-                        Some(b) => eu1::radial(target, b)?,
-                        None => None,
+                    let (next_eu, next_near) = if let Some(b) = beyond {
+                        (eu1::radial(target, b)?, far)
+                    } else {
+                        // Multi-hop across coplanar / smooth face splits on the end face
+                        let end_face = match eu1::radial(target, side_eu1)? {
+                            Some(r) => eu1::face(target, r)?,
+                            None => None,
+                        };
+                        let mut cur_eu = side_eu1;
+                        let mut cur_far = far;
+                        let mut visited = Vec::new();
+                        if let Some(f0) = eu1::face(target, side_eu1)? {
+                            visited.push(f0);
+                        }
+                        let mut reached = None;
+                        for _ in 0..crate::blend::blend_corner::end::SIDE_EDGE_CHAIN_STEPS {
+                            let Some(step) =
+                                crate::blend::blend_corner::end::side_edgeuse_across_rolled_edge(
+                                    k, target, cur_eu, cur_far, None, tol_rad,
+                                )?
+                            else {
+                                break;
+                            };
+                            if end_face.is_some() && eu1::face(target, step)? != end_face {
+                                break;
+                            }
+                            let Some(on_face) = eu1::radial(target, step)? else {
+                                break;
+                            };
+                            let Some(face_id) = eu1::face(target, on_face)? else {
+                                break;
+                            };
+                            if face_id == rolled {
+                                reached = Some((on_face, cur_far));
+                                break;
+                            }
+                            if visited.contains(&face_id) {
+                                break;
+                            }
+                            visited.push(face_id);
+                            let Some(step_edge) = eu1::edge(target, on_face)? else {
+                                break;
+                            };
+                            let Some(next_far) = [
+                                edge::start_vertex(target, step_edge)?,
+                                edge::end_vertex(target, step_edge)?,
+                            ]
+                            .into_iter()
+                            .flatten()
+                            .find(|&vx| vx != cur_far) else {
+                                break;
+                            };
+                            cur_eu = on_face;
+                            cur_far = next_far;
+                        }
+                        match reached {
+                            Some((n, v_near)) => (Some(n), v_near),
+                            None => (None, far),
+                        }
                     };
-                    if let Some(next) = on_face {
+                    if let Some(next) = next_eu {
                         if depth >= crate::blend::blend_corner::end::SIDE_EDGE_CHAIN_STEPS {
                             return Err(SolidError::blend(
                                 OP,
@@ -5273,7 +5356,8 @@ impl FilletBrep {
                             corners,
                             solvers,
                             target,
-                            Some(far),
+                            Some(next_near),
+                            placed_by,
                             depth + 1,
                         );
                     }
@@ -5314,6 +5398,8 @@ impl FilletBrep {
             let mut step1 = 0usize;
             let mut found = false;
             let mut edgeuse_parameter = 0.0;
+            // an end was found, but not of this edge
+            let mut elsewhere = false;
 
             loop {
                 if step1 > 0 {
@@ -5392,6 +5478,7 @@ impl FilletBrep {
                         guess,
                         first.then_some(corner_guess).flatten(),
                         own_end,
+                        &mut elsewhere,
                         &mut tsect1,
                     );
                     if r.is_err() {
@@ -5433,6 +5520,7 @@ impl FilletBrep {
                             guess,
                             first.then_some(corner_guess).flatten(),
                             own_end,
+                            &mut elsewhere,
                             &mut tsect1,
                         );
                         if r.is_err() {
@@ -5615,6 +5703,7 @@ impl FilletBrep {
                             solvers,
                             target,
                             Some(far),
+                            placed_by,
                             depth + step1 + 1,
                         );
                     }
@@ -5638,8 +5727,9 @@ impl FilletBrep {
                 let record = self.fillet_vertex_mut(v)?;
                 record.facing_end = facing;
                 record.set_status(FilStatus::NoIntRailEu);
-                // Sometimes the fillet can still succeed.
-                if corners.corner(corner)?.is_blending_corner() {
+                // Sometimes the fillet can still succeed. (solidcraft#41907) Not where its end was
+                // found and not taken: going on without one would build another shape.
+                if elsewhere || corners.corner(corner)?.is_blending_corner() {
                     return Err(Failure::new(
                         OP,
                         BlendFailure::RailEndMissesSideEdge { edge: curr_edge1 },
@@ -5653,9 +5743,13 @@ impl FilletBrep {
             // force solution to lie on SideEdge->Curve: the rail/base surface point
             let pnt = rail_surface_point(self, k, solvers, g1, rail_index, &tsect1)?;
             // Not upstream (tangency-labs/solidcraft#41907): the end is taken as it is, and one on
-            // another edge's ball is noted for the attempt that takes only the edge's own
-            // (`own_end` above)
-            if crate::blend::fillet_executive::session::traces_watched()
+            // another edge's ball is noted ([`lies_between`]): for the attempt that takes only the
+            // edge's own (`own_end` above), and for the caller, who keeps no such chamfer before
+            // that attempt was made
+            let traces_watched = crate::blend::fillet_executive::session::traces_watched();
+            let ends_watched = crate::blend::fillet_executive::session::ends_watched()
+                && solvers.solver(si)?.station_size().is_some();
+            if (traces_watched || ends_watched)
                 && corners.corner(corner)?.ends_one_blend()
                 && own_section_is_told(solvers.solver(si)?)?
             {
@@ -5663,6 +5757,9 @@ impl FilletBrep {
                 if let (Some(vertex), Ok(other)) = (section_vertex, other) {
                     if !lies_between(target.vertex(vertex)?.point, pnt, other) {
                         crate::blend::fillet_executive::session::note_trace_past_the_edge();
+                        if ends_watched {
+                            crate::blend::fillet_executive::session::note_ends_elsewhere(true);
+                        }
                     }
                 }
             }
@@ -6009,9 +6106,77 @@ impl FilletBrep {
 
             // done with this FilletVertex
             self.fillet_vertex_mut(v)?.set_status(FilStatus::Processed);
+
+            // Not upstream: two chamfers held at every station can meet the side edge at two
+            // heights, where their faces lean differently (the foot of a loft from a circle).
+            // The first one's then placed the vertex, so the corner depended on the order the
+            // edges were given in, and one chamfer's trace could be led to an end off its own
+            // stations. The one that meets it farther from the corner places it, as the finished
+            // corner has it, whichever is first (`one_place_for_two_chamfers`).
+            if let (None, None, Some(g1), Some((e, t1))) =
+                (opt_fg, placed_by, fillet_geom1, first_end)
+            {
+                // (the fixed guesses run away from the corner's end of the edge both lie on)
+                let [_, by_corner, .., past_corner] = curr_guesses2;
+                let farther = if by_corner < past_corner {
+                    edgeuse_parameter2 > t1
+                } else {
+                    edgeuse_parameter2 < t1
+                };
+                if farther
+                    && Some(e) == side_edge2
+                    && self.one_place_for_two_chamfers(solvers, v, [g1, g2])?
+                {
+                    let curve = edge::curve(target, e)?.ok_or_else(|| edge_without_curve(OP, e))?;
+                    let first = curve.evaluate_point(k, t1)?;
+                    let second = curve.evaluate_point(k, edgeuse_parameter2)?;
+                    if second.distance(first) > k.tolerances.zone_tol_3d {
+                        return self.calc_rail_int_edgeuse_with_solvers(
+                            k,
+                            v,
+                            opt_fg,
+                            corners,
+                            solvers,
+                            target,
+                            near,
+                            Some(g2),
+                            depth,
+                        );
+                    }
+                }
+            }
         }
 
         Ok(())
+    }
+
+    /// Whether the farther of the two ends of `geoms` on the side edge places the vertex `v`: two
+    /// chamfers, each held at every station, neither rolled over a smooth edge the whole length,
+    /// and no mate, which one of the two places by the face it lies on. Only in
+    /// [`crate::blend::fillet_executive::session::with_corner_stations`].
+    ///
+    /// # Errors
+    /// Those of the lookups.
+    fn one_place_for_two_chamfers(
+        &self,
+        solvers: &RailSolvers<'_>,
+        v: VertexId,
+        geoms: [FilletGeomId; 2],
+    ) -> Result<bool> {
+        let [g1, g2] = geoms;
+        if !crate::blend::fillet_executive::session::corner_stations()
+            || g1 == g2
+            || self.fillet_vertex(v)?.mate(0).is_some()
+        {
+            return Ok(false);
+        }
+        for g in geoms {
+            let solver = solvers.solver(RailSolvers::geom_solver(self, g)?)?;
+            if solver.station_size().is_none() || rolls_anywhere(self, solvers, g)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// `SmFilletVertex::CalcVertOnCrossSection(pOptEdgeParam)`: the vertex on the
@@ -6441,7 +6606,14 @@ impl FilletBrep {
             let mut uvs = [Point2::new(0.0, 0.0); 2];
             // (#21940) the solver's rail on the face whose seam ends inside the band
             let mut seam_rail = None;
+            // Not upstream (#16948): the side that rides an edge up to a point takes its
+            // parameters from the other side's, below: a foot dropped on its support finds every
+            // angle of the pipe equally near
+            let rides = crate::blend::ride_to_point::riding_side(solvers.solver(sid)?);
             for (ii, slot) in uvs.iter_mut().enumerate() {
+                if rides == Some(ii) {
+                    continue;
+                }
                 let fs = solvers.solver(sid)?;
                 let side_eu = solver_edgeuse(fs, ii, OP)?;
                 let on_seam_face = seam_face.is_some() && eu1::face(target, side_eu)? == seam_face;
@@ -6569,6 +6741,17 @@ impl FilletBrep {
                 *slot = foot;
             }
 
+            if let Some(rail) = rides {
+                let fs = solvers.solver(sid)?;
+                let [uv0, uv1] = uvs;
+                let held = if rail == 0 { uv1 } else { uv0 };
+                let foot = crate::blend::ride_to_point::riding_foot(k, fs, rail, held)?
+                    .ok_or_else(|| defect(OP, FOOT_NO_DROP))?;
+                if let Some(slot) = uvs.get_mut(rail) {
+                    *slot = foot;
+                }
+            }
+
             let (vu, tsect) = self.rail_end_tsect(v, Some(g), None, OP)?;
             let fs = solvers.solver(sid)?;
             let mut domain1 = solver_surface(fs, 0, OP)?.natural_uv_domain_with_nurb(k)?;
@@ -6664,10 +6847,13 @@ impl FilletBrep {
             // surface
             let fs = solvers.solver(sid)?;
             let mut rolls_on = [None; 2];
+            // Not upstream (#16948): a side that rides an edge up to a point ends its section on
+            // the face it rolled off, which the edge bounds (`join::rolled_sides`)
+            let rides = crate::blend::ride_to_point::riding_side(fs);
             for (rail, slot) in rolls_on.iter_mut().enumerate() {
                 *slot = match fs.rolled_faces.get(rail).copied().flatten() {
-                    Some(face) => Some(face),
-                    None => eu1::face(target, solver_edgeuse(fs, rail, OP)?)?,
+                    Some(face) if rides != Some(rail) => Some(face),
+                    _ => eu1::face(target, solver_edgeuse(fs, rail, OP)?)?,
                 };
             }
             if fs.seam_split {
@@ -6704,8 +6890,29 @@ impl FilletBrep {
                     }
                     surface.evaluate_point(k, uv)
                 };
-                let p_first = foot_on_support(first_face, uv_first)?;
-                let p_other = foot_on_support(other_face, uv_other)?;
+                // its parameters are on the edge's pipe: its end is the pipe's point there,
+                // dropped on that face
+                let end_on = |rail: usize, face, uv| -> Result<(Point2, Point3)> {
+                    if rides != Some(rail) {
+                        return Ok((uv, foot_on_support(face, uv)?));
+                    }
+                    let p = solver_surface(fs, rail, OP)?
+                        .base_surface()
+                        .evaluate_point(k, uv)?;
+                    let surface = face_surface(target, Some(face), OP)?;
+                    let dropped = surface.drop_point::<NoObject>(
+                        k,
+                        p,
+                        &surface.natural_uv_domain_with_nurb(k)?,
+                        &DropPointOptions::default(),
+                    )?;
+                    if !dropped.success {
+                        return Err(defect(OP, FOOT_NO_DROP));
+                    }
+                    Ok((dropped.result_uv, p))
+                };
+                let (uv_first, p_first) = end_on(first, first_face, uv_first)?;
+                let (uv_other, p_other) = end_on(usize::from(first == 0), other_face, uv_other)?;
                 ends = Some((uv_first, p_first, uv_other, p_other));
             }
         }

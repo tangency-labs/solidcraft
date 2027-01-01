@@ -107,7 +107,7 @@ fn a_corner_trim_removes_the_offcut_only_after_both_halves_cut() {
     });
     let stock = member(&box_tube(), Vec3::ZERO, Vec3::X * 400.0, 0.0, 400.0);
     for tube in [m, stock] {
-        let kept = fit_end(&tube, end, toward, middle, &[&rails[0], &rails[1]], 0.0, "tube").unwrap();
+        let kept = fit_end(&tube, end, toward, middle, &[&rails[0], &rails[1]], (0.0, true), "tube").unwrap();
         assert!(kept.body.is_manifold_solid().unwrap());
         assert!((kept.body.exact_bounds().unwrap().max.x - 280.0).abs() < 1e-6);
         assert!(rel(volume(&kept), tube_area() * 280.0) < MEASURED);
@@ -118,7 +118,7 @@ fn a_corner_trim_removes_the_offcut_only_after_both_halves_cut() {
 fn a_box_end_fits_flat_on_a_box_side() {
     let (m, end, toward, middle) = box_member();
     let tool = box_tool_at(300.0);
-    let fitted = fit_end(&m, end, toward, middle, &[&tool], 0.0, "m").unwrap();
+    let fitted = fit_end(&m, end, toward, middle, &[&tool], (0.0, true), "m").unwrap();
     let b = fitted.body.exact_bounds().unwrap();
     // Flat on the tool's side: no wedge left in its corner radii.
     assert!((b.max.x - 280.0).abs() < 1e-6, "{b:?}");
@@ -135,8 +135,8 @@ fn a_round_end_is_fishmouthed() {
     let (tl, tr) = (Vec3::new(0.0, 400.0, 0.0), Vec3::new(600.0, 400.0, 0.0));
     let top = fit_tool(&square_to(tr, tl), &tube, -20.0, 620.0, &[], 0.0).unwrap();
     let middle = Vec3::new(18.5, 200.0, 0.0);
-    let fitted = fit_end(&left, Vec3::ZERO, -Vec3::Y, middle, &[&bottom, &top], 0.0, "left").unwrap();
-    let fitted = fit_end(&fitted, tl, Vec3::Y, middle, &[&bottom, &top], 0.0, "left").unwrap();
+    let fitted = fit_end(&left, Vec3::ZERO, -Vec3::Y, middle, &[&bottom, &top], (0.0, true), "left").unwrap();
+    let fitted = fit_end(&fitted, tl, Vec3::Y, middle, &[&bottom, &top], (0.0, true), "left").unwrap();
     let b = fitted.body.exact_bounds().unwrap();
     // The tips reach the cross tubes' centrelines at their sides.
     assert!(b.min.y.abs() < 1e-3 && (b.max.y - 400.0).abs() < 1e-3, "{b:?}");
@@ -148,7 +148,7 @@ fn a_round_end_is_fishmouthed() {
 fn a_far_tool_leaves_the_end_alone() {
     let (m, end, toward, middle) = box_member();
     let tool = box_tool_at(800.0);
-    let fitted = fit_end(&m, end, toward, middle, &[&tool], 0.0, "m").unwrap();
+    let fitted = fit_end(&m, end, toward, middle, &[&tool], (0.0, true), "m").unwrap();
     assert!(fitted.body.same(&m.body));
     assert!(rel(volume(&fitted), tube_area() * 320.0) < MEASURED);
 }
@@ -157,7 +157,7 @@ fn a_far_tool_leaves_the_end_alone() {
 fn a_member_wholly_inside_a_tool_is_cut_away() {
     let (m, end, toward, middle) = box_member();
     let tool = fit_tool(&square_to(Vec3::new(-50.0, 0.0, 0.0), Vec3::new(400.0, 0.0, 0.0)), &box_tube(), 0.0, 450.0, &[], 0.0).unwrap();
-    let e = fit_end(&m, end, toward, middle, &[&tool], 0.0, "m").unwrap_err();
+    let e = fit_end(&m, end, toward, middle, &[&tool], (0.0, true), "m").unwrap_err();
     assert!(e.to_string().contains("the member on line `m` was cut away completely"), "{e}");
 }
 
@@ -169,7 +169,7 @@ fn an_oblique_tool_crossing_mid_span_leaves_the_member_whole() {
     let tool = fit_tool(&square_to(a, b), &box_tube(), 0.0, a.dist(b), &[], 0.0).unwrap();
     let tb = tool.body.exact_bounds().unwrap();
     assert!(tb.min.x < 600.0 && tb.max.x > 600.0 && tb.min.y < 0.0 && tb.max.y > 0.0, "the tool's box covers the end: {tb:?}");
-    let fitted = fit_end(&m, Vec3::X * 600.0, Vec3::X, Vec3::new(300.0, 18.5, 0.0), &[&tool], 0.0, "m").unwrap();
+    let fitted = fit_end(&m, Vec3::X * 600.0, Vec3::X, Vec3::new(300.0, 18.5, 0.0), &[&tool], (0.0, true), "m").unwrap();
     assert!(fitted.body.same(&m.body));
     assert!(rel(volume(&fitted), tube_area() * 600.0) < MEASURED);
 }
@@ -188,7 +188,7 @@ fn an_x_brace_crossing_does_not_cut_the_brace() {
     let (x, _) = frame::member_axes(toward, 0.0, frame::UpAxis::Z).unwrap();
     // In the wall at the brace's middle, where the other diagonal crosses it.
     let middle = (a + b) * 0.5 + x * 18.5;
-    let fitted = fit_end(&brace, b, toward, middle, &[&other, &side], 0.0, "brace").unwrap();
+    let fitted = fit_end(&brace, b, toward, middle, &[&other, &side], (0.0, true), "brace").unwrap();
     let (got, was) = (fitted.body.exact_bounds().unwrap(), brace.body.exact_bounds().unwrap());
     // The start and the crossing are untouched; the end stops flat on the side's near face.
     assert!(got.min.dist(was.min) < 1e-6, "{got:?} vs {was:?}");
@@ -228,7 +228,7 @@ fn auto_groups_sharing_a_point_fit_across() {
             plan,
             (Some(Vec3::X), &drawn),
             (false, crate::eval::frame_member::Faces::default()),
-            0.0,
+            (0.0, true),
         )
         .unwrap()
         .0
@@ -277,7 +277,7 @@ fn a_fitted_ends_clip_faces_are_named_for_the_zone() {
     let d = Vec3::new(3.0_f64.to_radians().det_cos(), 3.0_f64.to_radians().det_sin(), 0.0);
     let (a, b) = (Vec3::X * 600.0 - d * 1000.0, Vec3::X * 600.0 + d * 200.0);
     let tool = fit_tool(&square_to(a, b), &box_tube(), 0.0, a.dist(b), &[], 0.0).unwrap();
-    let fitted = fit_end(&m, Vec3::X * 600.0, Vec3::X, Vec3::new(300.0, 18.5, 0.0), &[&tool], 0.0, "m").unwrap();
+    let fitted = fit_end(&m, Vec3::X * 600.0, Vec3::X, Vec3::new(300.0, 18.5, 0.0), &[&tool], (0.0, true), "m").unwrap();
     let lineage = fitted.lineage.as_ref().unwrap();
     // The operands whose faces are named as the zone's, and a face of the fitted member that comes from one.
     let zone: Vec<usize> = (0..lineage.operands.len())
