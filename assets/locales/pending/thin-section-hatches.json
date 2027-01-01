@@ -1,0 +1,26 @@
+{
+  "ar": {
+    "ui.drawing_panel.hatch_thin_faces": "تهشير أوجه المقطع الرقيقة"
+  },
+  "de": {
+    "ui.drawing_panel.hatch_thin_faces": "Dünne Schnittflächen schraffieren"
+  },
+  "en": {
+    "ui.drawing_panel.hatch_thin_faces": "Hatch thin faces"
+  },
+  "he": {
+    "ui.drawing_panel.hatch_thin_faces": "קווי חתך בפאות דקות"
+  },
+  "ja": {
+    "ui.drawing_panel.hatch_thin_faces": "薄い断面をハッチング"
+  },
+  "ko": {
+    "ui.drawing_panel.hatch_thin_faces": "얇은 단면 해칭"
+  },
+  "vi": {
+    "ui.drawing_panel.hatch_thin_faces": "Gạch mặt cắt mỏng"
+  },
+  "zh": {
+    "ui.drawing_panel.hatch_thin_faces": "对薄截面绘制剖面线"
+  }
+}

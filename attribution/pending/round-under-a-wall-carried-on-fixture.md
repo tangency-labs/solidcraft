@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/round-under-a-wall-carried-on-0.69.0.sc` | SolidCraft | made for the test, not from anyone's model: a plate with a wall on it, its foot an arc and then straight, and a round along the plate's edge, saved with SolidCraft 0.69.0 | MIT OR Apache-2.0 |

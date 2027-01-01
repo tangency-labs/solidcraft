@@ -72,11 +72,21 @@
 //!   neither when midway). Upstream keeps both, and its direction test then holds every
 //!   edge of a domain narrower than twice the band (a sliver triangle's plane, fitted to
 //!   the face) to U-min or V-min, failing a correctly turned edge along the other side.
+//! - **Knife-edge cusps.** At zero angular tolerance without step-off, when two faces meet
+//!   tangentially with binormals pointing the same way (a 0-degree cusp), the first-order
+//!   normal/binormal dot products vanish and upstream's `IsConvexRadialSector` returns
+//!   `false` regardless of which way the faces curve. The port resolves the cusp from the
+//!   second-order normal curvatures along the binormal (matching `sector_sides`) in a
+//!   blend of a concave knife edge ([`CuspScope`]), so that one reports `true` there while
+//!   a convex knife edge continues to report `false`.
+
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 
 use crate::curve::crv_on_surf::CrvOnSurf;
 use crate::curve::curve::Curve;
 use crate::error::topology::TopologyFailure;
-use crate::error::{Result, SolidError};
+use crate::error::{ignored, Result, SolidError};
 use crate::geom::attribute::AttributeStore;
 use crate::geom::context::Context;
 use crate::geom::extent1d::{Extent1d, ExtentNd};
@@ -90,16 +100,22 @@ use crate::math::det;
 use crate::math::{Point2, Point3, Vec2, Vec3, EFF_ZERO, EFF_ZERO_SQRT, PI};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
+use crate::query::brep::LazyBrep;
 use crate::surface::surface::p2::DropCurveFail;
+use crate::surface::surface::p3::SurfaceNormalSection;
 use crate::surface::surface::p7::drop_points_to_tangent_plane;
 use crate::surface::surface::Surface;
 use crate::topology::edgeuse::p1::{
     brep_handle, drop_curve_fail, edge, edge_brep, edge_is_lamina, face, faceuse, mate,
     orientation, radial, set_uv_trim_curve, uv_trim_curve, FindStepOff, UvTrimCurveArg,
 };
-use crate::topology::edgeuse::p3::{create_uv_trim_curve, evaluate_binormal, BinormalOptions};
+use crate::topology::edgeuse::p3::{
+    create_uv_trim_curve, evaluate_binormal, evaluate_binormal_in, evaluate_binormal_uv,
+    BinormalOptions,
+};
+use crate::topology::face::p2::surface as face_surface;
 use crate::topology::topology::{self as topo, TopologyRecords};
-use crate::topology::{Brep, EdgeuseId, ObjectHandle};
+use crate::topology::{Brep, BrepEdit, EdgeuseId, ObjectHandle};
 
 const OP: &str = "topology::edgeuse::p2";
 
@@ -341,16 +357,16 @@ pub fn evaluate_binormal_step_off(
 /// # Errors
 ///
 /// As [`evaluate_binormal_step_off`].
-pub fn evaluate_binormal_step_off_into(
+pub fn evaluate_binormal_step_off_into<'a>(
     k: &Kernel,
-    b: &mut Brep,
+    b: impl Into<BrepEdit<'a>>,
     eu: EdgeuseId,
     parameter: f64,
     step_off_distance: f64,
     options: &StepOffOptions,
     out: &mut BinormalEval,
 ) -> Result<()> {
-    match step_off_into(k, b, eu, parameter, step_off_distance, options, out)? {
+    match step_off_into(k, b.into(), eu, parameter, step_off_distance, options, out)? {
         Some(left_face) => Err(left_face),
         None => Ok(()),
     }
@@ -379,7 +395,15 @@ pub(crate) fn evaluate_binormal_step_off_or_left_face(
         uv: Point2::UNDEF,
     };
     Ok(
-        match step_off_into(k, b, eu, parameter, step_off_distance, options, &mut out)? {
+        match step_off_into(
+            k,
+            b.into(),
+            eu,
+            parameter,
+            step_off_distance,
+            options,
+            &mut out,
+        )? {
             Some(left_face) => Err(left_face),
             None => Ok(out),
         },
@@ -390,7 +414,7 @@ pub(crate) fn evaluate_binormal_step_off_or_left_face(
 // domain (the error the entry returns for it); `out` then holds the values at the edge.
 fn step_off_into(
     k: &Kernel,
-    b: &mut Brep,
+    mut b: BrepEdit<'_>,
     eu: EdgeuseId,
     parameter: f64,
     step_off_distance: f64,
@@ -398,14 +422,15 @@ fn step_off_into(
     out: &mut BinormalEval,
 ) -> Result<Option<SolidError>> {
     // evaluate binormal at the edge - set outputs for stepOffDistance = 0.0
-    let at_edge = evaluate_binormal(
+    let at_edge = evaluate_binormal_in(
         k,
-        b,
+        &mut LazyBrep::Edit(b.reborrow()),
         eu,
         parameter,
         !options.ok_to_make_uv_trim_curve,
-        &BinormalOptions::default(),
-    )?;
+        BinormalOptions::default(),
+    )?
+    .eval;
     *out = at_edge;
     let uv = at_edge.uv;
     let tangent = at_edge.tangent;
@@ -418,7 +443,7 @@ fn step_off_into(
     // edgeuse locals
     // an edge use of a wire has no face to step into: the caller's edge use
     let f =
-        face(b, eu)?.ok_or_else(|| SolidError::topology(OP, TopologyFailure::EdgeUseNotOnFace))?;
+        face(&b, eu)?.ok_or_else(|| SolidError::topology(OP, TopologyFailure::EdgeUseNotOnFace))?;
     let face_rec = b.face(f)?;
     let surface = face_rec
         .surface
@@ -521,7 +546,7 @@ fn step_off_into(
     let uv_found = Point2::new(solution_vector[0], solution_vector[1]);
 
     let mut normal = surface.evaluate_normal(k, uv_found, Side::Left, Side::Left)?;
-    let fu = faceuse(b, eu)?.ok_or_else(|| null("EvaluateBinormalStepOff: no face use"))?;
+    let fu = faceuse(&b, eu)?.ok_or_else(|| null("EvaluateBinormalStepOff: no face use"))?;
     if b.faceuse(fu)?.orientation == OrientType::Opposite {
         normal = -normal;
     }
@@ -578,14 +603,14 @@ pub fn is_convex_radial_sector(
     for i in 0..num_samples {
         // sample evenly skipping endPoints
         let t = (i as f64 + 1.0) / (num_samples as f64 + 1.0);
+        let param = ivl.evaluate(t);
 
         // SER in an SmBoolean function returns a failing status as TRUE upstream; the
         // port propagates it (WR-84)
-        let r = evaluate_binormal_step_off(k, b, eu, ivl.evaluate(t), step_off_dist, &options)?;
+        let r = evaluate_binormal_step_off(k, b, eu, param, step_off_dist, &options)?;
         let radial_eu =
             radial_eu.ok_or_else(|| null("IsConvexRadialSector: edge use without radial"))?;
-        let r2 =
-            evaluate_binormal_step_off(k, b, radial_eu, ivl.evaluate(t), step_off_dist, &options)?;
+        let r2 = evaluate_binormal_step_off(k, b, radial_eu, param, step_off_dist, &options)?;
         let (mut bin, mut norm, mut bin2, mut norm2) =
             (r.binormal, r.face_normal, r2.binormal, r2.face_normal);
         if tol_deg != 0.0 {
@@ -593,6 +618,22 @@ pub fn is_convex_radial_sector(
             norm = norm.unitize_or_z();
             bin2 = bin2.unitize_or_z();
             norm2 = norm2.unitize_or_z();
+        }
+
+        // In a blend of one ([`CuspScope`]): at a knife-edge cusp (tangent faces whose
+        // binormals point the same way), the first-order dots vanish: decide which side each face curves toward from their
+        // second-order normal curvatures along the binormal, matching `sector_sides`.
+        // When second-order evaluation fails (e.g. a degenerate surface point along the
+        // knife edge) or the faces osculate, fall back to the first-order test below.
+        if tol_deg == 0.0 && !opt_step_off && CuspScope::open(k) {
+            if let CuspSector::Decided(convex) =
+                cusp_sector_is_convex_from_eval(k, b, eu, radial_eu, param, &r, &r2)?
+            {
+                if !convex {
+                    return Ok(false);
+                }
+                continue;
+            }
         }
 
         // when SurfaceNormal is in same direction of OtherSurface Binormal - its not
@@ -603,6 +644,200 @@ pub fn is_convex_radial_sector(
     }
 
     Ok(true)
+}
+
+/// Not upstream: while one is held, the sector of a knife edge is read from how its two faces
+/// curve away from each other ([`cusp_sector_is_convex_from_eval`]). A blend of a concave knife edge
+/// holds one, as its ball lies in the air of the cusp. Every other operation reads the sector as
+/// upstream, never concave: a round of an edge that only ends at a knife edge builds by it.
+#[derive(Debug)]
+pub struct CuspScope {
+    open: Arc<AtomicU32>,
+}
+
+impl CuspScope {
+    /// Opens a scope on `k`.
+    #[must_use]
+    pub fn new(k: &Kernel) -> Self {
+        let open = Arc::clone(&k.cusp_scopes);
+        open.fetch_add(1, Ordering::Relaxed);
+        Self { open }
+    }
+
+    /// Whether one is held on `k`.
+    #[must_use]
+    pub fn open(k: &Kernel) -> bool {
+        k.cusp_scopes.load(Ordering::Relaxed) != 0
+    }
+}
+
+impl Drop for CuspScope {
+    fn drop(&mut self) {
+        self.open.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Outcome of second-order radial-sector classification at a knife-edge cusp.
+#[derive(Debug)]
+pub enum CuspSector {
+    /// Resolved from the faces' second-order normal curvatures (`true`: reflex / concave
+    /// on the material shell; `false`: convex knife edge on the material shell).
+    Decided(bool),
+    /// Not a cusp, osculating to second order, or missing face/surface geometry: fall
+    /// back to the first-order dot test.
+    Undecided,
+    /// A second-order evaluation (`evaluate_binormal_uv` or normal-section solve) failed
+    /// while the first-order answer exists: fall back to the first-order dot test while
+    /// keeping the evaluation error distinct from [`Self::Undecided`].
+    EvalFailed(SolidError),
+}
+
+/// Second-order radial-sector convexity at a knife-edge cusp from the step-off-free
+/// [`BinormalEval`] pair at `param` on `eu` and its radial partner `radial_eu`.
+///
+/// Returns [`CuspSector::Undecided`] when the faces do not form a knife-edge cusp
+/// (smooth 180-degree edge, non-tangent dihedral edge, osculating faces to second order,
+/// or missing face/surface geometry), and [`CuspSector::EvalFailed`] when the extra
+/// second-order solve errors on a degenerate point so callers can fall back to the
+/// first-order dot test without conflating failure with geometry.
+///
+/// # Errors
+///
+/// Propagates topology lookup errors as well as unported, cancellation, and preparation
+/// errors from [`evaluate_binormal_uv`] and [`evaluate_inward_normal_section`].
+pub fn cusp_sector_is_convex_from_eval(
+    k: &Kernel,
+    b: &mut Brep,
+    eu: EdgeuseId,
+    radial_eu: EdgeuseId,
+    param: f64,
+    first: &BinormalEval,
+    second: &BinormalEval,
+) -> Result<CuspSector> {
+    let u_bin = first.binormal.unitize_or_z();
+    let u_norm = first.face_normal.unitize_or_z();
+    let u_bin2 = second.binormal.unitize_or_z();
+    let u_norm2 = second.face_normal.unitize_or_z();
+    if !(u_bin.dot(u_bin2) > 0.0
+        && (u_norm2.dot(u_bin).abs() < EFF_ZERO_SQRT || u_norm.dot(u_bin2).abs() < EFF_ZERO_SQRT))
+    {
+        return Ok(CuspSector::Undecided);
+    }
+    cusp_sector_is_convex(k, b, eu, radial_eu, param, u_norm, u_norm2)
+}
+
+/// Evaluate `surface`'s normal section at `uv` along `direction` from the interior side
+/// of the UV domain indicated by `uv_dir` (`Side::Left` when the component is
+/// nonnegative, `Side::Right` otherwise).
+///
+/// # Errors
+///
+/// Propagates errors from [`Surface::evaluate_normal_section`].
+pub fn evaluate_inward_normal_section(
+    k: &Kernel,
+    surface: &Surface,
+    uv: Point2,
+    uv_dir: Vec2,
+    direction: Vec3,
+) -> Result<SurfaceNormalSection> {
+    let u_side = if uv_dir.x >= 0.0 {
+        Side::Left
+    } else {
+        Side::Right
+    };
+    let v_side = if uv_dir.y >= 0.0 {
+        Side::Left
+    } else {
+        Side::Right
+    };
+    surface.evaluate_normal_section(k, uv, u_side, v_side, direction)
+}
+
+/// Per-face normal curvature outcome for [`cusp_sector_is_convex`].
+enum CuspCurvature {
+    Value(Vec3),
+    Missing,
+    EvalFailed(SolidError),
+}
+
+fn propagate_or_eval_failed(e: SolidError) -> Result<CuspCurvature> {
+    if e.is_unported_or_cancelled() || matches!(e, SolidError::PreparationRequired { .. }) {
+        Err(e)
+    } else {
+        Ok(CuspCurvature::EvalFailed(e))
+    }
+}
+
+/// Second-order radial-sector convexity at a knife-edge cusp (`param` on `eu` and its
+/// radial partner `radial_eu`, whose binormals point the same way and whose first-order
+/// normal/binormal dots vanish).
+///
+/// Moving a small distance `s` along the common binormal into each face places face `j`
+/// at height `s^2/2 * kappa_j * N_j`. Face `1` lies on face `0`'s `+norm0` side when
+/// `(kappa_1 N_1 - kappa_0 N_0) . norm0 > 0` (the `+norm` sector closes to 0, so
+/// `is_convex_radial_sector` is `false`), and on its `-norm0` side when `< 0` (the
+/// `+norm` sector spans a full turn, so `is_convex_radial_sector` is `true`, e.g. a
+/// concave knife edge on the material shell). Returns [`CuspSector::Undecided`] when the
+/// faces osculate to second order or a face/surface lookup yields `None`, and
+/// [`CuspSector::EvalFailed`] when a second-order surface evaluation errors.
+fn cusp_sector_is_convex(
+    k: &Kernel,
+    b: &mut Brep,
+    eu: EdgeuseId,
+    radial_eu: EdgeuseId,
+    param: f64,
+    norm0: Vec3,
+    norm1: Vec3,
+) -> Result<CuspSector> {
+    let k0 = match cusp_normal_curvature(k, b, eu, param)? {
+        CuspCurvature::Value(v) => v,
+        CuspCurvature::Missing => return Ok(CuspSector::Undecided),
+        CuspCurvature::EvalFailed(e) => return Ok(CuspSector::EvalFailed(e)),
+    };
+    let k1 = match cusp_normal_curvature(k, b, radial_eu, param)? {
+        CuspCurvature::Value(v) => v,
+        CuspCurvature::Missing => return Ok(CuspSector::Undecided),
+        CuspCurvature::EvalFailed(e) => return Ok(CuspSector::EvalFailed(e)),
+    };
+    let diff = k1 - k0;
+    let part0 = diff.dot(norm0);
+    let part1 = (-diff).dot(norm1);
+    let tol = EFF_ZERO * (1.0 + k0.length() + k1.length());
+    if part0 < -tol && part1 < -tol {
+        Ok(CuspSector::Decided(true))
+    } else if part0 > tol && part1 > tol {
+        Ok(CuspSector::Decided(false))
+    } else {
+        Ok(CuspSector::Undecided)
+    }
+}
+
+/// Normal curvature vector `kappa * surface_normal` of `eu`'s face along its binormal at
+/// `param`, evaluated from the face's interior side of the UV domain.
+fn cusp_normal_curvature(
+    k: &Kernel,
+    b: &mut Brep,
+    eu: EdgeuseId,
+    param: f64,
+) -> Result<CuspCurvature> {
+    let opts = BinormalOptions {
+        want_uv_vector: true,
+    };
+    let ev = match evaluate_binormal_uv(k, b, eu, param, false, &opts) {
+        Ok(ev) => ev,
+        Err(e) => return propagate_or_eval_failed(e),
+    };
+    let Some(f) = face(b, eu)? else {
+        return Ok(CuspCurvature::Missing);
+    };
+    let Some(surface) = face_surface(b, f)? else {
+        return Ok(CuspCurvature::Missing);
+    };
+    let uv_dir = ev.uv_vector.unwrap_or(Vec2::new(0.0, 0.0));
+    match evaluate_inward_normal_section(k, surface, ev.eval.uv, uv_dir, ev.eval.binormal) {
+        Ok(sec) => Ok(CuspCurvature::Value(sec.normal * sec.curvature)),
+        Err(e) => propagate_or_eval_failed(e),
+    }
 }
 
 // ---- UV trim curves -----------------------------------------------------------------------
@@ -940,7 +1175,8 @@ pub struct EdgeuseSide {
 /// sides (to the larger of the surface's zone tolerance and the edge's tolerance, the edge's
 /// counted up to the contact tolerance, mapped to UV in U and in V, [`zone_reach_3d`];
 /// upstream to twice the surface zone tolerance; not upstream: a periodic side, a seam,
-/// to the edge's own tolerance, docs/booleans.md "Seams and poles";
+/// to the edge's own tolerance, docs/booleans.md "Seams and poles", on the side its UV trim
+/// curve runs along where it has one there;
 /// nor upstream: a sample that close to two opposite sides lies on the nearer, WR-18540).
 /// A sample off every side answers `true` at once. Otherwise the edge use runs along a
 /// side: a degenerate edge (its sample box below twice the zone tolerance) is `true`, and else
@@ -1079,6 +1315,23 @@ pub fn is_edgeuse_side_in_surface(
             Some(_) => (),
             None => return Ok(out),
         }
+        // (not upstream, solidcraft#41231) an edge along a closed surface's seam lies a hair to
+        // either side of it, and past the seam its point drops at the domain's other end: the
+        // trim curve says which end this edge use is at, so the drop is read a period on, there
+        if let Some(trim) = uv_trim_curve.and(guess) {
+            uv_drop_point = Point2::new(
+                beside_trim(
+                    uv_drop_point.x,
+                    trim.x,
+                    periodic_u.then(|| uv_domain.x_length()),
+                ),
+                beside_trim(
+                    uv_drop_point.y,
+                    trim.y,
+                    periodic_v.then(|| uv_domain.y_length()),
+                ),
+            );
+        }
 
         // Tol  2d mapping of Surface ZoneTol3d (not upstream: a periodic side is a seam,
         // which bounds no material, so the edge runs along it only within the edge's own
@@ -1117,6 +1370,22 @@ pub fn is_edgeuse_side_in_surface(
         // directions)
         let uv_loc_u = uv_domain.point_boundaries(uv_drop_point, tol_2d_u) & (SS_UMIN | SS_UMAX);
         let uv_loc_v = uv_domain.point_boundaries(uv_drop_point, tol_2d_v) & (SS_VMIN | SS_VMAX);
+        // (not upstream, tangency-labs/solidcraft#41283: the two sides of a seam are one place in
+        // space, so a drop beside it says that the edge runs along the seam, not on which side
+        // the face lies; the edge use's trim does. An edge a cut made one with the seam keeps
+        // the cut's own curve, up to its tolerance beyond the seam, where its drop is a whole
+        // period from the trim)
+        let of_trim = |periodic: bool, loc: u32, tol_2d, sides: u32| match guess {
+            Some(at) if periodic && loc != 0 && uv_trim_curve.is_some() => {
+                match uv_domain.point_boundaries(at, tol_2d) & sides {
+                    0 => loc,
+                    side => side,
+                }
+            }
+            _ => loc,
+        };
+        let uv_loc_u = of_trim(periodic_u, uv_loc_u, tol_2d_u, SS_UMIN | SS_UMAX);
+        let uv_loc_v = of_trim(periodic_v, uv_loc_v, tol_2d_v, SS_VMIN | SS_VMAX);
         // (not upstream, WR-18540: a sample within the band of both opposite sides, where the
         // domain is narrower than twice the band, lies on the nearer of the two, and on neither
         // when it is midway; upstream keeps both, and its direction test then holds the edge to
@@ -1203,6 +1472,21 @@ pub fn is_edgeuse_side_in_surface(
     // all done
     out.in_surface = rtn;
     Ok(out)
+}
+
+/// The parameter `dropped` of a point on a surface with the period `period` (`None` for one that is
+/// not closed that way), moved by a period where that brings it nearer the trim curve's `trim`.
+fn beside_trim(dropped: f64, trim: f64, period: Option<f64>) -> f64 {
+    let Some(period) = period else {
+        return dropped;
+    };
+    if dropped - trim > period / 2.0 {
+        dropped - period
+    } else if trim - dropped > period / 2.0 {
+        dropped + period
+    } else {
+        dropped
+    }
 }
 
 /// The result of [`has_dog_leg_near_pole`].
@@ -1433,15 +1717,6 @@ pub fn has_dog_leg_near_pole(k: &Kernel, b: &Brep, eu: EdgeuseId) -> Result<DogL
 
     // all done
     Ok(out)
-}
-
-/// Ignores a status upstream ignores ([`SolidError::Unported`] still propagates).
-fn ignored<T>(r: Result<T>) -> Result<Option<T>> {
-    match r {
-        Ok(v) => Ok(Some(v)),
-        Err(e) if e.is_unported_or_cancelled() => Err(e),
-        Err(_) => Ok(None),
-    }
 }
 
 #[cfg(test)]
@@ -1897,5 +2172,139 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// At a 0-degree knife-edge sample where the first-order binormal and face normal
+    /// succeed but the extra second-order solve fails (a B-spline face with a repeated
+    /// control row along the knife edge so `Su` vanishes there), `is_convex_radial_sector`
+    /// falls back to the first-order answer (`false`) rather than failing the operation,
+    /// while `cusp_sector_is_convex_from_eval` keeps the failure distinct from `Undecided`.
+    #[test]
+    fn cusp_second_order_eval_failure_falls_back_to_first_order() {
+        use crate::geom::extent2d::Extent2d;
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+
+        let mut k = Kernel::default();
+        let mut b = crate::primitive::api_primitives::create_box(&mut k, Vec3::ZERO, 1.0, 2.0, 3.0)
+            .unwrap();
+
+        // Pick the vertical edge along z at (0, 0, z), z in [0, 3].
+        let e = b
+            .edges()
+            .ids()
+            .find(|&id| {
+                let edge = b.edge(id).unwrap();
+                let curve = edge.curve.as_ref().unwrap();
+                let p = curve.evaluate_point(&k, edge.interval.min()).unwrap();
+                let q = curve.evaluate_point(&k, edge.interval.max()).unwrap();
+                p.x.abs() < 1e-6
+                    && p.y.abs() < 1e-6
+                    && q.x.abs() < 1e-6
+                    && q.y.abs() < 1e-6
+                    && (p.z - q.z).abs() > 2.0
+            })
+            .expect("vertical edge at (0, 0, z)");
+
+        let eu = *b.edge(e).unwrap().edgeuses.first().unwrap();
+        let radial_eu = radial(&b, eu).unwrap().unwrap();
+        let f0 = face(&b, eu).unwrap().unwrap();
+        let f1 = face(&b, radial_eu).unwrap().unwrap();
+        let fu0 = faceuse(&b, eu).unwrap().unwrap();
+        let fu1 = faceuse(&b, radial_eu).unwrap().unwrap();
+        assert_ne!(f0, f1);
+
+        // Face 0: degree-(2, 1) B-spline in the plane x = 0, y in [0, 2], z in [0, 3]
+        // whose first two u-rows are identical (`Su(0, v) = 0`, limit normal (+1, 0, 0)).
+        let u_knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let v_knots = vec![0.0, 0.0, 3.0, 3.0];
+        let net0 = vec![
+            vec![
+                CPoint::new(0.0, 0.0, 0.0, NOW),
+                CPoint::new(0.0, 0.0, 3.0, NOW),
+            ],
+            vec![
+                CPoint::new(0.0, 0.0, 0.0, NOW),
+                CPoint::new(0.0, 0.0, 3.0, NOW),
+            ],
+            vec![
+                CPoint::new(0.0, 2.0, 0.0, NOW),
+                CPoint::new(0.0, 2.0, 3.0, NOW),
+            ],
+        ];
+        let surf0 = Surface::from(BSplineSurface::from_nurb(
+            NurbSurface::new(net0, 2, 1, u_knots.clone(), v_knots.clone()).unwrap(),
+            false,
+        ));
+
+        // Face 1: smooth degree-(2, 1) B-spline tangent to x = 0 along (0, 0, z) curving
+        // toward -x as y increases (`S(u, v) = (-u^2, 2u, v)`, normal at u=0 is (+1, 0, 0)).
+        let net1 = vec![
+            vec![
+                CPoint::new(0.0, 0.0, 0.0, NOW),
+                CPoint::new(0.0, 0.0, 3.0, NOW),
+            ],
+            vec![
+                CPoint::new(0.0, 1.0, 0.0, NOW),
+                CPoint::new(0.0, 1.0, 3.0, NOW),
+            ],
+            vec![
+                CPoint::new(-1.0, 2.0, 0.0, NOW),
+                CPoint::new(-1.0, 2.0, 3.0, NOW),
+            ],
+        ];
+        let surf1 = Surface::from(BSplineSurface::from_nurb(
+            NurbSurface::new(net1, 2, 1, u_knots, v_knots).unwrap(),
+            false,
+        ));
+
+        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 3.0);
+        b.face_mut(f0).unwrap().surface = Some(surf0);
+        b.face_mut(f0).unwrap().uv_domain = domain;
+        b.face_mut(f1).unwrap().surface = Some(surf1);
+        b.face_mut(f1).unwrap().uv_domain = domain;
+
+        // Clear the box's old plane UV trim curves so evaluation drops onto the new surfaces.
+        for u in [
+            eu,
+            mate(&b, eu).unwrap().unwrap(),
+            radial_eu,
+            mate(&b, radial_eu).unwrap().unwrap(),
+        ] {
+            b.edgeuse_mut(u).unwrap().uv_trim_curve = None;
+        }
+
+        // Opposite faceuse orientations with opposite edgeuse tangents align both binormals
+        // into the faces (0-degree knife-edge cusp) with opposing face normals.
+        b.faceuse_mut(fu0).unwrap().orientation = OrientType::Same;
+        b.faceuse_mut(fu1).unwrap().orientation = OrientType::Opposite;
+        let mid_t = b.edge(e).unwrap().interval.evaluate(0.5);
+        let opts = StepOffOptions::default();
+        let r_probe = evaluate_binormal_step_off(&k, &mut b, eu, mid_t, 0.0, &opts).unwrap();
+        if r_probe.binormal.y < 0.0 {
+            b.faceuse_mut(fu0).unwrap().orientation = OrientType::Opposite;
+            b.faceuse_mut(fu1).unwrap().orientation = OrientType::Same;
+        }
+
+        let r0 = evaluate_binormal_step_off(&k, &mut b, eu, mid_t, 0.0, &opts).unwrap();
+        let r1 = evaluate_binormal_step_off(&k, &mut b, radial_eu, mid_t, 0.0, &opts).unwrap();
+        let u_bin0 = r0.binormal.unitize_or_z();
+        let u_bin1 = r1.binormal.unitize_or_z();
+        let u_norm0 = r0.face_normal.unitize_or_z();
+        let u_norm1 = r1.face_normal.unitize_or_z();
+        assert!(
+            u_bin0.dot(u_bin1) > 0.99 && u_norm1.dot(u_bin0).abs() < EFF_ZERO_SQRT,
+            "expected a 0-degree knife-edge cusp: bin0={u_bin0:?} bin1={u_bin1:?} norm0={u_norm0:?} norm1={u_norm1:?}"
+        );
+
+        let _cusps = CuspScope::new(&k);
+        let cusp =
+            cusp_sector_is_convex_from_eval(&k, &mut b, eu, radial_eu, mid_t, &r0, &r1).unwrap();
+        assert!(
+            matches!(cusp, CuspSector::EvalFailed(_)),
+            "expected second-order eval failure at repeated control row, got {cusp:?}"
+        );
+        assert!(!is_convex_radial_sector(&k, &mut b, eu, 1, false, 0.0).unwrap());
     }
 }

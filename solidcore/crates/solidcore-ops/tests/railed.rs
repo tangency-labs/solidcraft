@@ -14,10 +14,10 @@ use common::edge_at;
 use solidcore_ops::make_cylinder;
 use solidcore_ops::sweep::railed::{
     loft_blend, loft_rails, open_section_turns, point_frames, polyline_rail, section_frames,
-    section_positions, BlendFrame, Continuity, RailFit, RailLoft, RailSection,
+    section_positions, skin_rail_stations, BlendFrame, Continuity, RailFit, RailLoft, RailSection,
 };
-use solidcore_ops::sweep::Curve;
-use solidcore_ops::Error;
+use solidcore_ops::sweep::{Curve, LoftCurve, LoftLeave};
+use solidcore_ops::{Error, PointClass};
 
 fn line(start: [f64; 3], end: [f64; 3]) -> Curve {
     Curve::Line { start, end }
@@ -54,6 +54,73 @@ fn a_straight_rail_lofts_the_square_frustum() {
     assert!((v - want).abs() <= 1e-6 * want, "{v} against {want}");
 }
 
+/// Squares at seven heights skinned in three pieces, split at the third and the fifth: each piece
+/// has a wall along each of the four columns, so the skin has twelve and says the column of each.
+/// The squares are apart in size at every height, and a wall along column `k` has its corners at
+/// the ends of the squares' side `k` and nowhere else, whatever its height. That holds where the
+/// sizes fall evenly, whose walls are planes, and where they don't; as a sheet and capped, the
+/// caps along no column.
+#[test]
+fn a_skin_in_pieces_names_the_column_of_every_wall() {
+    let even = [10.0, 9.0, 8.0, 7.0, 6.0, 5.0, 4.0];
+    let bent = [10.0, 9.5, 8.0, 7.5, 5.0, 4.5, 4.0];
+    for (sizes, cap) in [(even, false), (even, true), (bent, false), (bent, true)] {
+        let heights = [0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0];
+        let corners = |s: f64, z: f64| [[s, -s, z], [s, s, z], [-s, s, z], [-s, -s, z]];
+        let rows: Vec<Vec<LoftCurve>> = sizes
+            .into_iter()
+            .zip(heights)
+            .map(|(s, z)| {
+                let c = corners(s, z);
+                let side = |i: usize| [c[i], c[(i + 1) % 4]].map(|[x, y, z]| [x, y, z, 1.0]);
+                (0..4)
+                    .map(|i| LoftCurve {
+                        degree: 1,
+                        knots: vec![0.0, 0.0, 1.0, 1.0],
+                        points: side(i).to_vec(),
+                    })
+                    .collect()
+            })
+            .collect();
+        let how = RailLoft {
+            cap,
+            ..RailLoft::new(1e-6)
+        };
+        let (body, columns) =
+            skin_rail_stations(&rows, &[2, 4], &how, [LoftLeave::default(); 2]).unwrap();
+        let columns = columns.expect("the skin's own account");
+        let (record, _) = body.to_record().unwrap();
+        assert_eq!(columns.len(), record.faces.len());
+        assert_eq!(columns.len(), if cap { 14 } else { 12 });
+        for k in 0..4 {
+            let along = columns.iter().filter(|c| c.as_slice() == [k]).count();
+            assert_eq!(along, 3, "column {k}: {columns:?}");
+        }
+        let caps = columns.iter().filter(|c| c.is_empty()).count();
+        assert_eq!(caps, if cap { 2 } else { 0 });
+        for e in &record.edges {
+            for u in &e.uses {
+                let [k] = columns[u.face as usize][..] else {
+                    continue;
+                };
+                for v in e.vertices {
+                    let [x, y, _] = record.vertices[v as usize].point;
+                    let corner = match (x > 0.0, y > 0.0) {
+                        (true, false) => 0,
+                        (true, true) => 1,
+                        (false, true) => 2,
+                        (false, false) => 3,
+                    };
+                    assert!(
+                        corner == k || corner == (k + 1) % 4,
+                        "a wall along column {k} at corner {corner}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Stretched instead of scaled, the loft along the same rail builds (the station stretched
 /// across to the rail only).
 #[test]
@@ -86,6 +153,139 @@ fn four_straight_rails_loft_the_square_frustum() {
     let v = body.volume(1e-10).unwrap();
     let want = 10.0 / 3.0 * 28.0;
     assert!((v - want).abs() <= 1e-6 * want, "{v} against {want}");
+}
+
+/// Ends square to their sections on a loft along four rails (tangency-labs/solidcraft#7830):
+/// four straight rails up the corners of a square of side 2 from z = 0 to 10 leave every
+/// station that square and leave each section square already, so with either end square, to
+/// any order, the solid is still the box, 2 · 2 · 10 = 40. Along the frustum's slanting rails
+/// (as [`four_straight_rails_loft_the_square_frustum`]) square ends bend the walls near the
+/// sections; the loft still builds with every guided edge certified within the tolerance asked
+/// (`RailLoft::relative(1e-4)`, the application's): the certificate is what is checked.
+#[test]
+fn four_rails_take_square_ends() {
+    use solidcore_ops::sweep::LoftEnd;
+    let corners = [[1.0, -1.0], [1.0, 1.0], [-1.0, 1.0], [-1.0, -1.0]];
+    let up: Vec<Curve> = corners
+        .iter()
+        .map(|c| line([c[0], c[1], 0.0], [c[0], c[1], 10.0]))
+        .collect();
+    for order in 1..=3 {
+        let square = LoftEnd::Square {
+            weight: 1.0,
+            order,
+            by_control_points: false,
+        };
+        for ends in [
+            [square, LoftEnd::Free],
+            [LoftEnd::Free, square],
+            [square, square],
+        ] {
+            let how = RailLoft {
+                ends,
+                ..RailLoft::new(1e-6)
+            };
+            let body = loft_rails(&[section(1.0, 0.0), section(1.0, 10.0)], &up, &how).unwrap();
+            let v = body.volume(1e-10).unwrap();
+            assert!((v - 40.0).abs() <= 1e-6 * 40.0, "{ends:?}: {v}");
+        }
+    }
+    let slanting: Vec<Curve> = corners
+        .iter()
+        .map(|c| line([c[0], c[1], 0.0], [2.0 * c[0], 2.0 * c[1], 10.0]))
+        .collect();
+    for order in 1..=3 {
+        let square = LoftEnd::Square {
+            weight: 1.0,
+            order,
+            by_control_points: false,
+        };
+        let how = RailLoft {
+            ends: [square, square],
+            ..RailLoft::relative(1e-4)
+        };
+        let body = loft_rails(&[section(1.0, 0.0), section(2.0, 10.0)], &slanting, &how)
+            .unwrap_or_else(|e| panic!("order {order}: {e}"));
+        let v = body.volume(1e-10).unwrap();
+        assert!(v > 0.0, "order {order}: {v}");
+    }
+    // Both free, the loft is the frustum as before.
+    let how = RailLoft {
+        ends: [LoftEnd::Free; 2],
+        ..RailLoft::new(1e-6)
+    };
+    let body = loft_rails(&[section(1.0, 0.0), section(2.0, 10.0)], &slanting, &how).unwrap();
+    let want = 10.0 / 3.0 * 28.0;
+    let v = body.volume(1e-10).unwrap();
+    assert!((v - want).abs() <= 1e-6 * want, "{v} against {want}");
+}
+
+/// Square ends along three rails that are not alike, on a circle of radius 10 carried a quarter
+/// turn round an axis 40 away: each rail runs 45° round the circle on the way, and one bulges
+/// out by 2 between the ends. The stations are started alike, as the rails guide them, so the
+/// wall comes in the same three faces whichever order the ends are square to. (A station started
+/// instead at its knot nearest the one before slides round the circle by a knot now and then,
+/// which cuts the wall into seven.) The ends bend the wall only near the sections: the volume is
+/// the loft's with free ends to a ten-thousandth.
+#[test]
+#[allow(clippy::disallowed_methods)] // the rails' own points, not ops computing geometry
+fn unlike_rails_with_square_ends_keep_the_stations_starts() {
+    use solidcore_ops::sweep::LoftEnd;
+    use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_4, PI};
+    // The point at angle `t` of the circle of radius `r`, the part `s` of the quarter turn on.
+    let on = |s: f64, t: f64, r: f64| {
+        let (sin, cos) = (s * FRAC_PI_2).sin_cos();
+        let out = 40.0 + r * t.cos();
+        [out * cos, out * sin, r * t.sin()]
+    };
+    let circle = |s: f64, normal: [f64; 3]| RailSection {
+        origin: on(s, 0.0, 0.0),
+        normal,
+        curves: vec![Curve::Nurbs {
+            degree: 2,
+            points: (0..9)
+                .map(|i| {
+                    let w = if i % 2 == 1 { FRAC_1_SQRT_2 } else { 1.0 };
+                    let [x, y, z] = on(s, f64::from(i) * FRAC_PI_4, 10.0 / w);
+                    [x, y, z, w]
+                })
+                .collect(),
+            knots: vec![
+                0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+            ],
+        }],
+    };
+    let sections = [circle(0.0, [0.0, 1.0, 0.0]), circle(1.0, [-1.0, 0.0, 0.0])];
+    let rail = |start: f64, bulge: f64| {
+        let points: Vec<[f64; 3]> = (0..=64)
+            .map(|i| {
+                let s = f64::from(i) / 64.0;
+                // Level at both ends, so the rail leaves each section square.
+                let round = FRAC_PI_4 * s * s * (3.0 - 2.0 * s);
+                on(s, start + round, 10.0 + bulge * (PI * s).sin().powi(2))
+            })
+            .collect();
+        polyline_rail(&points).unwrap()
+    };
+    let rails = [rail(0.3, 2.0), rail(2.4, 0.0), rail(4.5, 0.0)];
+    let made = |end: LoftEnd| {
+        let how = RailLoft {
+            ends: [end, end],
+            ..RailLoft::relative(1e-3)
+        };
+        loft_rails(&sections, &rails, &how).unwrap()
+    };
+    let free = made(LoftEnd::Free).volume(1e-9).unwrap();
+    for order in 1..=2 {
+        let body = made(LoftEnd::Square {
+            weight: 1.0,
+            order,
+            by_control_points: false,
+        });
+        assert_eq!(body.counts().unwrap(), [5, 9, 6], "order {order}");
+        let v = body.volume(1e-9).unwrap();
+        assert!((v - free).abs() < 1e-4 * free, "order {order}: {v}, {free}");
+    }
 }
 
 /// The kernel's refusal past the wires reaches ops as its own error, naming the bound.
@@ -346,4 +546,51 @@ fn a_section_held_by_position_sits_on_its_frames_stations() {
         section_positions(&lower, &[99_999], [0.0, 0.0, 1.0], 5).err(),
         Some(Error::Argument)
     );
+}
+
+/// Three sections, the middle one twice as deep, with four rails bent at it: two straight
+/// runs each. The walls between the rails' corners have to follow the rails in both halves,
+/// though the flat walls beside them hold each rail whatever the curved walls do.
+#[test]
+fn four_bent_rails_hold_the_curved_walls_between_the_flat_ones() {
+    let corners = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
+    let levels = [(1.0, 0.0), (2.0, 10.0), (1.0, 20.0)];
+    let sections: Vec<RailSection> = levels
+        .iter()
+        .map(|&(y, z)| {
+            let c = corners.map(|[a, b]| [a, b * y, z]);
+            RailSection {
+                origin: [0.0, 0.0, z],
+                normal: [0.0, 0.0, 1.0],
+                curves: (0..4).map(|i| line(c[i], c[(i + 1) % 4])).collect(),
+            }
+        })
+        .collect();
+    let rails: Vec<Curve> = corners
+        .iter()
+        .map(|&[a, b]| polyline_rail(&levels.map(|(y, z)| [a, b * y, z])).unwrap())
+        .collect();
+    let body = loft_rails(&sections, &rails, &RailLoft::relative(1e-4)).unwrap();
+    let v = body.volume(1e-10).unwrap();
+    assert!((v - 120.0).abs() <= 1e-4 * 120.0, "{v} against 120");
+    for z in [2.0, 5.0, 8.0, 12.0, 15.0, 18.0] {
+        let wall = if z < 10.0 {
+            1.0 + z / 10.0
+        } else {
+            3.0 - z / 10.0
+        };
+        for side in [-1.0, 1.0] {
+            let at = |y: f64| [0.0, side * y, z];
+            assert_eq!(
+                body.classify_point(at(wall - 0.02)).unwrap(),
+                PointClass::Inside,
+                "inside the wall at z {z}"
+            );
+            assert_eq!(
+                body.classify_point(at(wall + 0.02)).unwrap(),
+                PointClass::Outside,
+                "outside the wall at z {z}"
+            );
+        }
+    }
 }

@@ -2,8 +2,8 @@
 
 use crate::SolveApp;
 use crate::context_menu::{
-    COPY_TO_SHEET, HIDE_AUTO_MARK, MOVE_TO_SHEET, SHOW_HIDDEN_AUTO_MARKS, TITLE_LOGO, TITLE_LOGO_REMOVE, id_of, restore_picked, strs, title_logo,
-    to_sheet,
+    ALIGN_MARKS, COPY_TO_SHEET, HIDE_AUTO_MARK, MOVE_TO_SHEET, SHOW_HIDDEN_AUTO_MARKS, TITLE_LOGO, TITLE_LOGO_REMOVE, id_of, restore_picked, strs,
+    title_logo, to_sheet,
 };
 use crate::ui_kit::Item;
 use egui::Pos2;
@@ -101,6 +101,12 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, _bodies: &[String]
                 crate::sketch_dims::toggle_radial(t);
             }
         }
+        // As Esc: the shape goes, the tool stays for the next one.
+        "ui.cancelShape" => {
+            if app.tool.as_ref().is_some_and(|t| crate::sketch_dims::radial_shape_is_arc(t).is_some()) {
+                crate::tools::finish(app);
+            }
+        }
         "ui.horizontalConstraint" | "ui.verticalConstraint" => {
             let selection = app.session.selection.clone();
             let keep_midpoints = selection.iter().any(|s| matches!(s, Sel::SketchMidpoint { .. }));
@@ -126,6 +132,10 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, _bodies: &[String]
             {
                 app.set_status(error, true);
             }
+        }
+        ALIGN_MARKS => {
+            let marks = strs(p, "marks").iter().filter_map(|mark| solidcraft_engine::doc::ids::decode(mark)).collect();
+            crate::drawing_workspace::start_aligning_marks(app, marks);
         }
         HIDE_AUTO_MARK => {
             if let Some(view) = p.get("view").and_then(Value::as_str).and_then(solidcraft_engine::doc::ids::decode) {

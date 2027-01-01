@@ -502,13 +502,13 @@ fn has_trim_knot_at(record: &Record, crossing: Vec3) -> bool {
             continue;
         }
         let surface =
-            solidcore_convert::surface(face.nurbs.as_ref().unwrap_or(&face.surface)).unwrap();
+            solidcore_convert::surface(face.nurbs.as_deref().unwrap_or(&face.surface)).unwrap();
         let evaluator = SurfaceEval::new(&surface).unwrap();
         for lp in &face.loops {
             let Loop::Edges { edges } = lp else { continue };
             for edge in edges {
                 let [lo, hi] = record.edges[edge.edge as usize].interval;
-                let (knots, count) = match &edge.pcurve {
+                let (knots, count) = match &*edge.pcurve {
                     Curve2::Spline { knots, points } => (knots, points.len()),
                     Curve2::RationalSpline { knots, homogeneous } => (knots, homogeneous.len()),
                 };
@@ -589,7 +589,80 @@ fn a_cornered_or_closed_path_is_refused() {
     );
 }
 
-/// SolidCraft's limits are the ops entry's, passed to the kernel's laws: five turns of twist
+/// solidcraft#16145: past four turns, a square twisted ten turns either way keeps its volume, the
+/// square's area times the length (every section is the square turned), and its six faces.
+#[test]
+fn ten_turns_of_twist_keep_the_volume() {
+    for turns in [10.0, -10.0] {
+        let (b, faces) = swept(&ControlledSweep {
+            twist: turns * TAU,
+            ..ControlledSweep::default()
+        });
+        let v = b.volume(1e-10).unwrap();
+        assert!((v - 4.0 * L).abs() <= 1e-7 * 4.0 * L, "{turns} turns: {v}");
+        assert_eq!(faces.walls.len(), 4, "{turns} turns: {faces:?}");
+    }
+}
+
+/// The farthest the points of the walls of a square twisted by `twist` lie from the walls it has
+/// by definition: at height `z` the square turned by `twist z / L`, whose sides stand 1 from the
+/// path. The points are taken at 3 places in each section, 4,000 sections up.
+fn farthest_off_the_twist(twist: f64) -> f64 {
+    let (b, faces) = swept(&ControlledSweep {
+        twist,
+        ..ControlledSweep::default()
+    });
+    assert_eq!(faces.walls.len(), 4, "{faces:?}");
+    let (record, _) = b.to_record().unwrap();
+    let mut farthest: f64 = 0.0;
+    for (wall, line) in &faces.walls {
+        let face = &record.faces[*wall];
+        let surface =
+            solidcore_convert::surface(face.nurbs.as_deref().unwrap_or(&face.surface)).unwrap();
+        let evaluator = SurfaceEval::new(&surface).unwrap();
+        let [us, vs] = evaluator.domain().range.map(Option::unwrap);
+        // The direction out of side `line` of the square before it turns.
+        let out = -FRAC_PI_2 + FRAC_PI_2 * *line as f64;
+        let mut heights = [f64::INFINITY, f64::NEG_INFINITY];
+        for i in 0..=4_000 {
+            for j in 0..=2 {
+                let (s, t) = (f64::from(i) / 4_000.0, f64::from(j) / 2.0);
+                let at = |(lo, hi): (f64, f64), x: f64| lo + (hi - lo) * x;
+                // Which parameter runs up the path is the skin's own choice.
+                for uv in [[at(us, s), at(vs, t)], [at(us, t), at(vs, s)]] {
+                    let p = evaluator.point(uv).unwrap();
+                    heights = [heights[0].min(p.z), heights[1].max(p.z)];
+                    let turned = out + twist * p.z / L;
+                    let from_path = p.x * turned.cos() + p.y * turned.sin();
+                    farthest = farthest.max((from_path - 1.0).abs());
+                }
+            }
+        }
+        assert!(heights[0].abs() < 1e-9 && (heights[1] - L).abs() < 1e-9);
+    }
+    farthest
+}
+
+/// solidcraft#16145: past four turns, each wall of a twisted square turns the way and by the angle
+/// asked, all the way up. A cubic through sections `h` radians apart strays from a circle of
+/// radius `r` by at most `5/384 r h^4`; twice that is allowed here for the two ends, where up to
+/// 1.5 times was measured. The 2048 sections of 50 turns, the most taken, leave 2e-5 of the
+/// profile's reach.
+#[test]
+fn walls_of_many_turns_follow_the_twist() {
+    let reach = 2.0_f64.sqrt();
+    for turns in [10.0, -10.0, 50.0] {
+        let step = turns * TAU / 2047.0;
+        let bound = 2.0 * 5.0 / 384.0 * reach * step.powi(4);
+        let off = farthest_off_the_twist(turns * TAU);
+        assert!(
+            off <= bound,
+            "{turns} turns: {off:e} off, at most {bound:e}"
+        );
+    }
+}
+
+/// SolidCraft's limits are the ops entry's, passed to the kernel's laws: 51 turns of twist
 /// and an end scale past 0.01 to 100 are refused, though the kernel's own defaults take them.
 #[test]
 fn solidcraft_s_limits_refuse_here() {
@@ -602,7 +675,7 @@ fn solidcraft_s_limits_refuse_here() {
         );
     };
     refused(ControlledSweep {
-        twist: 5.0 * 2.0 * PI,
+        twist: 51.0 * TAU,
         ..ControlledSweep::default()
     });
     for end_scale in [0.5 * MIN_SCALE, 2.0 * MAX_SCALE] {
@@ -611,5 +684,5 @@ fn solidcraft_s_limits_refuse_here() {
             ..ControlledSweep::default()
         });
     }
-    assert_eq!(MAX_TWIST.to_bits(), (8.0 * PI).to_bits(), "four turns");
+    assert_eq!(MAX_TWIST.to_bits(), (100.0 * PI).to_bits(), "50 turns");
 }

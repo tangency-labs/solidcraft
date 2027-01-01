@@ -521,6 +521,7 @@ impl Brep {
                 curve,
                 nurbs,
                 interval,
+                tolerance: 0.,
             });
         }
         let face_parts = faces
@@ -5971,6 +5972,7 @@ fn chords_only_near_each_other_still_meet_their_crossings() {
             own: Vec::new(),
             bound: 0.,
             own_eps: 1e-6,
+            own_tol: 0.,
             samples: vec![(range[0], screen(range[0])), (range[1], screen(range[1]))],
             sags: vec![sag],
             splits: Vec::new(),
@@ -6122,6 +6124,7 @@ fn bounded_edge(curve: k::Curve, nurbs: Option<k::Curve>, interval: [f64; 2]) ->
         curve,
         nurbs,
         interval,
+        tolerance: 0.,
     }
 }
 
@@ -7186,6 +7189,7 @@ fn first_edge_track(def: &Prepared) -> Track<'_> {
         own: e.faces.clone(),
         bound: 0.,
         own_eps: 1e-6,
+        own_tol: 0.,
         samples: Vec::new(),
         sags: Vec::new(),
         splits: Vec::new(),
@@ -7507,10 +7511,22 @@ fn placement_grid_matches_linear_scan_on_many_body_scene() {
             for j in 0..10 {
                 let p = Vec3::new(-95. + i as f64 * 17.5, -95. + j as f64 * 21.0, z);
                 let (mut t1, mut t2) = (RayTests::default(), RayTests::default());
-                let a =
-                    classify_point_counted(&ctx_indexed, 81, &[], ctx_indexed.eps_own, p, &mut t1);
-                let b =
-                    classify_point_counted(&ctx_linear, 81, &[], ctx_linear.eps_own, p, &mut t2);
+                let a = classify_point_counted(
+                    &ctx_indexed,
+                    81,
+                    &[],
+                    [ctx_indexed.eps_own, 0.],
+                    p,
+                    &mut t1,
+                );
+                let b = classify_point_counted(
+                    &ctx_linear,
+                    81,
+                    &[],
+                    [ctx_linear.eps_own, 0.],
+                    p,
+                    &mut t2,
+                );
                 assert_eq!(a, b, "mismatch at {p:?}");
             }
         }
@@ -7573,6 +7589,7 @@ fn a_crowded_cell_finds_what_testing_every_pair_finds() {
                     own: Vec::new(),
                     bound: 0.,
                     own_eps: 1e-6,
+                    own_tol: 0.,
                     samples: (0..=n)
                         .map(|k| range[0] + (range[1] - range[0]) * k as f64 / n as f64)
                         .map(|t| (t, view.screen(curve.at(t))))
@@ -7637,6 +7654,7 @@ fn chords_long_for_the_finer_grid_are_tested_as_before() {
                 own: Vec::new(),
                 bound: 0.,
                 own_eps: 1e-6,
+                own_tol: 0.,
                 samples: vec![
                     (0., view.screen(curve.at(0.))),
                     (1., view.screen(curve.at(1.))),
@@ -7716,6 +7734,7 @@ fn curves_lying_on_each_other_are_split_as_one_curve_is() {
                     own: Vec::new(),
                     bound: 0.,
                     own_eps: 1e-6,
+                    own_tol: 0.,
                     samples: (0..=n)
                         .map(|k| range[0] + (range[1] - range[0]) * k as f64 / n as f64)
                         .map(|t| (t, view.screen(curve.at(t))))
@@ -7788,6 +7807,7 @@ fn the_pair_budget_counts_the_places_listed() {
             own: Vec::new(),
             bound: 0.,
             own_eps: 1e-6,
+            own_tol: 0.,
             samples: vec![
                 (0., view.screen(curve.at(0.))),
                 (1., view.screen(curve.at(1.))),
@@ -7974,6 +7994,7 @@ fn crossings_past_with_wide_and_collinear_splines_matches_brute_force() {
                     own: Vec::new(),
                     bound: 0.,
                     own_eps: 1e-6,
+                    own_tol: 0.,
                     samples: Vec::new(),
                     sags: Vec::new(),
                     splits: Vec::new(),
@@ -8626,6 +8647,7 @@ fn edge_on_cylinder_caps_project_as_analytic_lines() {
         own: Vec::new(),
         bound: 0.,
         own_eps: 1e-6,
+        own_tol: 0.,
         samples: vec![(0., [15., 0.]), (20. * std::f64::consts::PI, [15., 0.])],
         sags: vec![0.],
         splits: Vec::new(),
@@ -8685,6 +8707,7 @@ fn edge_on_cylinder_caps_project_as_analytic_lines() {
             own: Vec::new(),
             bound: 0.,
             own_eps: 1e-6,
+            own_tol: 0.,
             samples: Vec::new(),
             sags: Vec::new(),
             splits: Vec::new(),
@@ -9264,6 +9287,7 @@ fn a_long_pair_of_crossings_thins_only_when_the_curves_stay_together() {
                 own: Vec::new(),
                 bound: 0.,
                 own_eps: 1e-6,
+                own_tol: 0.,
                 samples: (0..=n)
                     .map(|k| (k as f64, view.screen(curve.at(k as f64))))
                     .collect(),
@@ -9462,8 +9486,10 @@ fn the_face_grid_finds_what_testing_every_face_finds_under_a_rotation_at_its_tol
         for y in rows {
             for step in -20..=20 {
                 let p = Vec3::new(x + 1e-7 * step as f64, y + 0.5 * size, -50.);
-                let a = classify_point_counted(&gridded, 0, &[], gridded.eps_own, p, &mut met);
-                let b = classify_point_counted(&scanned, 0, &[], scanned.eps_own, p, &mut all);
+                let a =
+                    classify_point_counted(&gridded, 0, &[], [gridded.eps_own, 0.], p, &mut met);
+                let b =
+                    classify_point_counted(&scanned, 0, &[], [scanned.eps_own, 0.], p, &mut all);
                 assert_eq!(a, b, "at {p:?}");
                 hidden += usize::from(b == Visibility::Hidden);
                 visible += usize::from(b == Visibility::Visible);
@@ -9472,4 +9498,295 @@ fn the_face_grid_finds_what_testing_every_face_finds_under_a_rotation_at_its_tol
     }
     assert!(hidden > 100 && visible > 100, "{hidden}, {visible}");
     assert!(met.boxes * 4 < all.boxes, "{} of {}", met.boxes, all.boxes);
+}
+
+/// A strip 100 wide and 4 thick wound `turns` times round a 600 column, 2600 high, smooth: each of
+/// its four sides one cubic spline face on `n` control points along it, ruled across.
+fn smooth_strip(n: usize, turns: f64, start: f64) -> Brep {
+    let pt = |k: usize, j: usize| {
+        let t = k as f64 / (n - 1) as f64;
+        let (sin, cos) = det::sin_cos(start + t * turns * std::f64::consts::TAU);
+        let (r, w) = [(300., -50.), (300., 50.), (296., 50.), (296., -50.)][j];
+        [r * cos, r * sin, 50. + 2500. * t + w]
+    };
+    let mut knots = vec![0.; 4];
+    knots.extend((1..n - 3).map(|i| i as f64));
+    knots.extend([(n - 3) as f64; 4]);
+    let vertices: Vec<[f64; 3]> = [0, n - 1]
+        .iter()
+        .flat_map(|&k| (0..4).map(move |j| pt(k, j)))
+        .collect();
+    let line = |a: usize, b: usize| Edge {
+        vertices: [a as u32, b as u32],
+        curve: Curve::Line {
+            start: vertices[a],
+            end: vertices[b],
+        },
+    };
+    let mut edges: Vec<Edge> = (0..4).map(|j| line(j, (j + 1) % 4)).collect();
+    edges.extend((0..4).map(|j| line(4 + j, 4 + (j + 1) % 4)));
+    edges.extend((0..4).map(|j| Edge {
+        vertices: [j as u32, 4 + j as u32],
+        curve: Curve::Spline {
+            knots: knots.clone(),
+            points: (0..n).map(|k| pt(k, j)).collect(),
+        },
+    }));
+    let u = |edge: usize, forward: bool| EdgeUse {
+        edge: edge as u32,
+        forward,
+    };
+    let plane = |a: usize, b: usize, c: usize| {
+        let (o, p, q) = (vertices[a], vertices[b], vertices[c]);
+        Surface::Plane {
+            origin: o,
+            u_axis: [p[0] - o[0], p[1] - o[1], p[2] - o[2]],
+            v_axis: [q[0] - o[0], q[1] - o[1], q[2] - o[2]],
+        }
+    };
+    let mut faces = vec![
+        Face {
+            loops: vec![(0..4).rev().map(|j| u(j, false)).collect()],
+            surface: plane(3, 2, 1),
+            forward: true,
+        },
+        Face {
+            loops: vec![(0..4).map(|j| u(4 + j, true)).collect()],
+            surface: plane(4, 5, 6),
+            forward: true,
+        },
+    ];
+    for j in 0..4 {
+        let m = (j + 1) % 4;
+        faces.push(Face {
+            loops: vec![vec![
+                u(j, true),
+                u(8 + m, true),
+                u(4 + j, false),
+                u(8 + j, false),
+            ]],
+            surface: Surface::Spline {
+                u_knots: vec![0., 0., 1., 1.],
+                v_knots: knots.clone(),
+                points: [j, m]
+                    .iter()
+                    .map(|&c| (0..n).map(|k| pt(k, c)).collect())
+                    .collect(),
+            },
+            forward: true,
+        });
+    }
+    Brep {
+        shells: vec![Shell {
+            vertices,
+            edges,
+            faces,
+        }],
+    }
+}
+
+/// A ray looks for a crossing of a spline face only in the cells of its sample grid that the face
+/// may cross it in, and finds what a search of every cell finds. On a strip wound round a column
+/// a ray is left with a few of a side's 4096 cells, more where the side is seen edge-on. Before
+/// the cells had bounds every ray looked at all of them, and searched in those near it.
+#[test]
+fn a_ray_finds_on_a_spline_face_what_a_search_of_every_cell_finds() {
+    let mut surfaces: Vec<Surface> = smooth_strip(24, 1.5, 0.3).shells[0].faces[2..]
+        .iter()
+        .map(|f| f.surface.clone())
+        .collect();
+    // A rational patch with a crease along it, where its slope jumps inside a cell; and the same
+    // patch far from the origin, where a coordinate rounds a hundred thousand times coarser.
+    let height = [[0., 9., -4., 2.], [6., -8., 5., 0.], [-3., 7., 8., -6.]];
+    surfaces.extend([0., 1e6].map(|x| {
+        Surface::RationalSpline {
+            u_knots: vec![0., 0., 0.37, 1., 1.],
+            v_knots: vec![0., 0., 0., 0.53, 1., 1., 1.],
+            homogeneous: (0..3)
+                .map(|i| {
+                    (0..4)
+                        .map(|j| {
+                            let w = 1. + 0.8 * ((i + 2 * j) % 3) as f64;
+                            [
+                                (x + 40. * i as f64) * w,
+                                30. * j as f64 * w,
+                                height[i][j] * w,
+                                w,
+                            ]
+                        })
+                        .collect()
+                })
+                .collect(),
+        }
+    }));
+    let directions = [
+        Vec3::new(0., 1., 0.),
+        Vec3::new(1., 1., -1.),
+        Vec3::new(0., 0., -1.),
+        Vec3::new(0.3, -0.2, 0.9),
+        Vec3::new(1., 0.02, 0.01),
+    ];
+    let (mut found, mut near, mut rays) = (0, 0, 0);
+    for surface in &surfaces {
+        let domain = surface.bounds();
+        let face = body::Face {
+            surface: surface.label(),
+            nurbs: None,
+            domain,
+            loops: Vec::new(),
+            bound: 0.,
+        };
+        let S3::Nurbs(n) = S3::of_face(&face).unwrap() else {
+            panic!("a spline face");
+        };
+        let all: Vec<_> = (0..n.g * n.g).map(|k| (k % n.g, k / n.g)).collect();
+        for d in directions.map(|d| d.normalized().unwrap()) {
+            for k in 0..40 {
+                // Through a point of the face, on it, just beside it, and well beside it.
+                let at = |x: usize| ((k * x) % 41) as f64 / 40.;
+                let [u, v] = [0, 1].map(|c| {
+                    let [lo, hi] = domain[c];
+                    lo + (hi - lo) * at([17, 23][c])
+                });
+                let side = d.any_perp() * [0., 1e-9, 1e-3, 5.][k % 4];
+                let p = S3::Nurbs(n.clone()).point([u, v]) + side - d * 4000.;
+                let (mut hits, mut every) = (Vec::new(), Vec::new());
+                S3::Nurbs(n.clone()).ray(p, d, [0., 8000.], &mut hits);
+                n.ray_in(&all, p, d, [0., 8000.], &mut every);
+                let bits = |h: &[Hit]| -> Vec<_> {
+                    h.iter()
+                        .map(|h| (h.lam.to_bits(), h.uv.map(f64::to_bits), h.grazing))
+                        .collect()
+                };
+                assert_eq!(bits(&hits), bits(&every), "{d:?} through {u}, {v}");
+                let ep = d.any_perp();
+                near += n.cells_near(p, [ep, d.cross(ep)], 1e-6).len();
+                found += every.len();
+                rays += 1;
+            }
+        }
+    }
+    assert!(found > rays / 2, "{found} hits of {rays} rays");
+    assert!(near < 50 * rays, "{near} cells for {rays} rays");
+}
+
+/// A cell whose corners' hull has a side too short to square is kept while the ray is within its
+/// reach. The side's length came out 0, and the reach with it, so the cell was dropped.
+#[test]
+fn a_cell_with_a_side_too_short_to_square_is_kept_within_its_reach() {
+    let up = 6.25e-172;
+    let cell = [[1.4e-4, 0.], [9.2e-4, 0.], [9.2e-4, up], [1.4e-4, up]];
+    let turned = cell.map(|[x, y]| [y, -x]);
+    for pts in [cell, turned] {
+        assert!(!surface::apart(pts, 1e-3), "{pts:?} is within 1e-3");
+        assert!(surface::apart(pts, 1e-4), "{pts:?} is farther than 1e-4");
+    }
+    // A hull that is one point.
+    assert!(!surface::apart([[3., 4.]; 4], 5.1));
+    assert!(surface::apart([[3., 4.]; 4], 4.9));
+}
+
+#[test]
+fn a_face_prepared_alone_has_the_silhouettes_the_whole_body_gives_it() {
+    // Faces 0 and 1 are the halves of a sphere, 2 and 3 those of a torus, 4 to 6 a cone's side
+    // and caps, 7 a free-form patch.
+    let parts = [
+        sphere(2.),
+        torus(20., 5.),
+        turned(1., 2., 3.),
+        twisted_patch(),
+    ];
+    let shells = parts.iter().flat_map(|b| b.shells.clone()).collect();
+    let (body, _) = Brep { shells }.body();
+    let o = Options {
+        freeform: true,
+        ..Options::default()
+    };
+    let views = [
+        View::new(Vec3::new(1., 0.3, -0.05), Vec3::new(0., 0., 1.)).unwrap(),
+        View::new(Vec3::new(0.3, -0.5, -1.), Vec3::new(0., 1., 0.)).unwrap(),
+    ];
+    // As text: a float's Debug text is exact.
+    let traced = |def: &Prepared, face: usize| -> Vec<String> {
+        views
+            .iter()
+            .flat_map(|v| silhouettes(def, &identity(0, [0.; 3]), v, &o).unwrap())
+            .filter(|s| s.face == face)
+            .map(|s| format!("{s:?}"))
+            .collect()
+    };
+    let whole = super::prepare(&body, &o).unwrap();
+    assert_eq!(whole.faces.len(), 8);
+    assert!(whole.report.unsupported_trims.is_empty());
+    for face in [0, 2, 4, 7] {
+        assert!(!traced(&whole, face).is_empty(), "face {face} has none");
+    }
+    let mut prior: Option<Prepared> = None;
+    let mut asked = [false; 8];
+    for face in 0..8 {
+        let on_its_surface = |f: usize| f == face || (f < 4 && f / 2 == face / 2);
+        let alone = prepare_face(&body, face, None, &o).unwrap();
+        let next = prepare_face(&body, face, prior.as_ref(), &o).unwrap();
+        // A boundary sampled before is shared.
+        for (f, (now, then)) in next
+            .faces
+            .iter()
+            .zip(prior.iter().flat_map(|p| &p.faces))
+            .enumerate()
+        {
+            assert!(!asked[f] || Arc::ptr_eq(&now.trim, &then.trim), "{f}");
+        }
+        for (f, a) in asked.iter_mut().enumerate() {
+            *a |= on_its_surface(f);
+            assert_eq!(alone.prepared_face(f), on_its_surface(f), "{f} for {face}");
+            assert_eq!(next.prepared_face(f), *a, "{f} after {face}");
+        }
+        for def in [&alone, &next] {
+            assert_eq!(traced(def, face), traced(&whole, face), "face {face}");
+            assert!(def.report.unsupported_trims.is_empty());
+            assert_eq!(
+                def.report.max_trim_chord.to_bits(),
+                whole.report.max_trim_chord.to_bits()
+            );
+            assert_eq!((def.lo, def.hi), (whole.lo, whole.hi));
+            for (f, w) in def.faces.iter().zip(&whole.faces) {
+                assert_eq!((f.lo, f.hi), (w.lo, w.hi));
+                assert_eq!((f.trim.lo, f.trim.hi), (w.trim.lo, w.trim.hi));
+                assert_eq!(f.trim.chord_error.to_bits(), w.trim.chord_error.to_bits());
+            }
+        }
+        prior = Some(next);
+    }
+    assert!(matches!(
+        prepare_face(&body, 8, None, &o),
+        Err(HlrError::Invalid("face"))
+    ));
+}
+
+#[test]
+fn a_face_is_not_prepared_with_what_was_prepared_of_another_body() {
+    let body_of = |parts: &[Brep]| {
+        let shells = parts.iter().flat_map(|b| b.shells.clone()).collect();
+        Brep { shells }.body().0
+    };
+    let o = Options::default();
+    let body = body_of(&[torus(20., 3.), torus(20., 5.)]);
+    let whole = super::prepare(&body, &o).unwrap();
+    // The same faces elsewhere, and other faces around the same place.
+    let there = super::prepare(&body.moved([1., 0., 0.]).unwrap(), &o).unwrap();
+    let ring = super::prepare(&body_of(&[torus(20., 5.)]), &o).unwrap();
+    assert!(there.faces.len() == whole.faces.len() && there.offset != whole.offset);
+    assert!(ring.faces.len() != whole.faces.len() && ring.offset == whole.offset);
+    for other in [&there, &ring] {
+        let alone = prepare_face(&body, 0, Some(other), &o).unwrap();
+        for (f, face) in alone.faces.iter().enumerate() {
+            assert_eq!(alone.prepared_face(f), f < 2, "{f}");
+            assert!(other
+                .faces
+                .iter()
+                .all(|p| !Arc::ptr_eq(&face.trim, &p.trim)));
+            let t = &whole.faces[f].trim;
+            assert_eq!((face.trim.lo, face.trim.hi), (t.lo, t.hi), "{f}");
+        }
+    }
 }

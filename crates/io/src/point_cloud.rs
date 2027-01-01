@@ -145,8 +145,12 @@ fn numbers(line: &str, out: &mut Vec<f64>) -> bool {
     if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
         return false;
     }
-    for tok in line.split([' ', '\t', ',', ';']).filter(|t| !t.is_empty()) {
-        match tok.parse::<f64>() {
+    // Where commas are decimal marks, only spaces, tabs and semicolons part the numbers.
+    let decimal_commas = has_decimal_commas(line);
+    let parts = |c: char| matches!(c, ' ' | '\t' | ';') || (c == ',' && !decimal_commas);
+    for tok in line.split(parts).filter(|t| !t.is_empty()) {
+        let number = if decimal_commas { tok.replace(',', ".").parse::<f64>() } else { tok.parse::<f64>() };
+        match number {
             Ok(v) if out.len() < 16 => out.push(v),
             Ok(_) => {}
             Err(_) => return false,
@@ -155,20 +159,40 @@ fn numbers(line: &str, out: &mut Vec<f64>) -> bool {
     true
 }
 
+/// Whether a line is written with decimal commas, as `1,5 2,5 3,5` or `1,5;2,5;3,5`: at least
+/// the three fields of a point between spaces, tabs or semicolons, with a comma only ever
+/// between the digits of one number. `1,2,3` and `4, 5, 6` are commas between numbers.
+fn has_decimal_commas(line: &str) -> bool {
+    let fields = || line.split([' ', '\t', ';']).filter(|t| !t.is_empty());
+    let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
+    let decimal = |field: &str| match field.split_once(',') {
+        None => true,
+        Some((whole, fraction)) => {
+            // `1e2,3` is two numbers: with a point there it would be none.
+            !field.contains('.')
+                && digit(whole.chars().last())
+                && digit(fraction.chars().next())
+                && field.replacen(',', ".", 1).parse::<f64>().is_ok()
+        }
+    };
+    line.contains(',') && fields().count() >= 3 && fields().all(decimal)
+}
+
 /// Read an XYZ file into `keep`; returns the thinning stride.
 fn read_xyz(bytes: &[u8], keep: &mut Keep) -> Result<u64> {
     let text = String::from_utf8_lossy(bytes);
     let text = text.trim_start_matches('\u{feff}');
     // An ESRI grid is an ASC file too, but one of heights in rows: read as points it is nonsense.
-    let first = text.lines().find_map(|line| line.split_whitespace().next());
+    let first = crate::text_lines(text).find_map(|line| line.split_whitespace().next());
     if first.is_some_and(|word| word.eq_ignore_ascii_case("ncols")) {
         return Err(IoError::Invalid("the file is a grid of heights (an ESRI ASCII grid), not a list of points".into()));
     }
     let mut v = Vec::with_capacity(16);
     // Count point rows when the physical lines could exceed the cap. A PTS count line,
     // comments, blank lines and invalid rows are not part of the sampling stride.
-    let stride = if text.lines().nth(keep.max).is_some() {
-        let points = text.lines().filter(|line| numbers(line, &mut v) && v.len() >= 3 && keep.scaled_point([v[0], v[1], v[2]]).is_some()).count();
+    let stride = if crate::text_lines(text).nth(keep.max).is_some() {
+        let points =
+            crate::text_lines(text).filter(|line| numbers(line, &mut v) && v.len() >= 3 && keep.scaled_point([v[0], v[1], v[2]]).is_some()).count();
         points.div_ceil(keep.max).max(1) as u64
     } else {
         1
@@ -177,7 +201,7 @@ fn read_xyz(bytes: &[u8], keep: &mut Keep) -> Result<u64> {
     let mut rgb_at: Option<Option<usize>> = None;
     let mut data = 0u64;
     let mut eligible = 0u64;
-    for line in text.lines() {
+    for line in crate::text_lines(text) {
         if !numbers(line, &mut v) {
             if !line.trim().is_empty() && !line.trim_start().starts_with('#') && !line.trim_start().starts_with("//") {
                 keep.bad += 1;
@@ -279,6 +303,28 @@ mod tests {
             element edge 2\nproperty int vertex1\nproperty int vertex2\nend_header\nnan 0 0\n1 0 0\n2 0 0\n0 1\n1 2\n";
         let e = read_point_cloud(edged.as_bytes(), "path.ply", 1.0, DEFAULT_MAX_POINTS).unwrap();
         assert_eq!((e.points.len(), &*e.complex.segments.0), (6, &[0u32, 1][..]));
+    }
+
+    #[test]
+    fn xyz_with_decimal_commas() {
+        for text in ["1,5 2,5 3,5\n2,5 2,5 -3,5\n", "1,5;2,5;3,5\n2,5; 2,5; -3,5\n", "1,5\t2,5\t3,5\n2,5e0\t2,5\t-3,5\n"] {
+            let c = read_point_cloud(text.as_bytes(), "a.xyz", 1.0, DEFAULT_MAX_POINTS).unwrap();
+            assert_eq!(c.origin, Vec3::new(1.5, 2.5, 3.5), "{text:?}");
+            assert_eq!(c.points, [0.0, 0.0, 0.0, 1.0, 0.0, -7.0], "{text:?}");
+            assert!(c.colors.is_empty() && c.warnings.is_empty(), "{text:?}: {:?}", c.warnings);
+        }
+        // Whole numbers between the fractions, and a colour after them.
+        let c = read_point_cloud(b"1,5 2 3 255 0 0\n", "a.xyz", 1.0, DEFAULT_MAX_POINTS).unwrap();
+        assert_eq!(c.origin, Vec3::new(1.5, 2.0, 3.0));
+        assert_eq!(c.colors, [255, 0, 0]);
+        // Commas that part numbers still do: with spaces after them, between groups, and with points.
+        for text in ["1, 2, 3\n", "1,2,3 255,0,0\n", "1,2,3\n", "1;2;3\n", "1.0,2.0 3.0\n"] {
+            let c = read_point_cloud(text.as_bytes(), "a.xyz", 1.0, DEFAULT_MAX_POINTS).unwrap();
+            assert_eq!(c.origin, Vec3::new(1.0, 2.0, 3.0), "{text:?}");
+        }
+        // No number takes a decimal mark after its exponent, so that comma parts two numbers.
+        let c = read_point_cloud(b"1e2,3 4 5\n", "a.xyz", 1.0, DEFAULT_MAX_POINTS).unwrap();
+        assert_eq!(c.origin, Vec3::new(100.0, 3.0, 4.0));
     }
 
     #[test]
@@ -401,5 +447,18 @@ mod tests {
         }
         assert!(is_point_cloud_path("x.PLY") && is_point_cloud_path("y.xyz") && is_point_cloud_path("z.pts") && !is_point_cloud_path("w.stl"));
         assert!(is_point_cloud_path("x.PCD") && is_point_cloud_path("y.asc") && is_point_cloud_path("z.E57") && !is_point_cloud_path("w.las"));
+    }
+
+    #[test]
+    fn an_xyz_file_with_carriage_return_line_ends_has_one_point_a_line() {
+        let lf = "0 0 0\n1 0 0\n2 0 0\n3 0 0\n";
+        for text in [lf.to_string(), lf.replace('\n', "\r\n"), lf.replace('\n', "\r")] {
+            let c = read_point_cloud(text.as_bytes(), "a.xyz", 1.0, DEFAULT_MAX_POINTS).unwrap();
+            assert_eq!(c.points, [0., 0., 0., 1., 0., 0., 2., 0., 0., 3., 0., 0.], "{text:?}");
+            assert!(c.colors.is_empty() && c.warnings.is_empty(), "{text:?}: {:?}", c.warnings);
+            // The point limit counts the lines too, so the file is thinned evenly.
+            let thinned = read_point_cloud(text.as_bytes(), "a.xyz", 1.0, 2).unwrap();
+            assert_eq!((thinned.source_points, &thinned.points[..]), (4, &[0., 0., 0., 2., 0., 0.][..]), "{text:?}");
+        }
     }
 }

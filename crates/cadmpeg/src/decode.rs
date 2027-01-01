@@ -4,13 +4,152 @@
 
 use std::io::Cursor;
 
-use cadmpeg_core::decode::{DecodeArena, DecodeContext, DecodeDepth, DecodePolicy, ResourceLimits, View};
-use cadmpeg_ir::codec::{Codec, DecodeFailure, DecodeOptions, DecodeResult};
+use cadmpeg_core::CodecError;
+use cadmpeg_core::decode::{DecodeArena, DecodeContext, DecodeDepth, DecodePolicy, ResourceLimits, View, WholeInput};
+use cadmpeg_ir::codec::{Codec, Confidence, DecodeFailure, DecodeOptions, DecodeResult};
 use cadmpeg_ir::document::CadIr;
 use cadmpeg_ir::validate::validate_neutral_for_decode;
-use cadmpeg_registry::{DETECTION_PREFIX_LEN, InputCatalog, ResolveSourceError, ResolvedSource, forced_input};
 
 use crate::{DEFAULT_MAX_BYTES, ExchangeError, Format};
+
+/// Leading bytes inspected before probing archive structure or whole-input detection.
+const DETECTION_PREFIX_LEN: usize = 128 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NativeCodec {
+    Creo,
+    Fcstd,
+    Rhino,
+    Step,
+    Iges,
+    Usd,
+}
+
+const CODECS: [NativeCodec; 6] = [NativeCodec::Creo, NativeCodec::Fcstd, NativeCodec::Rhino, NativeCodec::Step, NativeCodec::Iges, NativeCodec::Usd];
+
+impl NativeCodec {
+    fn id(self) -> &'static str {
+        match self {
+            Self::Creo => "creo",
+            Self::Fcstd => "fcstd",
+            Self::Rhino => "rhino",
+            Self::Step => "step",
+            Self::Iges => "iges",
+            Self::Usd => "usd",
+        }
+    }
+
+    fn detect_prefix(self, ctx: &DecodeContext<'_>, view: View<'_>) -> Result<Confidence, CodecError> {
+        match self {
+            Self::Creo => cadmpeg_codec_creo::CreoCodec.detect(ctx, view),
+            Self::Fcstd => cadmpeg_codec_freecad::FcstdCodec.detect(ctx, view),
+            Self::Rhino => cadmpeg_codec_rhino::RhinoCodec.detect(ctx, view),
+            Self::Step => cadmpeg_codec_step::StepCodec::default().detect(ctx, view),
+            Self::Iges => cadmpeg_codec_iges::IgesCodec.detect(ctx, view),
+            Self::Usd => cadmpeg_codec_usd::UsdCodec.detect(ctx, view),
+        }
+    }
+
+    fn detect_whole(self, ctx: &DecodeContext<'_>, whole: WholeInput<'_>) -> Result<Confidence, CodecError> {
+        match self {
+            Self::Creo => cadmpeg_codec_creo::CreoCodec.detect_whole(ctx, whole),
+            Self::Fcstd => cadmpeg_codec_freecad::FcstdCodec.detect_whole(ctx, whole),
+            Self::Rhino => cadmpeg_codec_rhino::RhinoCodec.detect_whole(ctx, whole),
+            Self::Step => cadmpeg_codec_step::StepCodec::default().detect_whole(ctx, whole),
+            Self::Iges => cadmpeg_codec_iges::IgesCodec.detect_whole(ctx, whole),
+            Self::Usd => cadmpeg_codec_usd::UsdCodec.detect_whole(ctx, whole),
+        }
+    }
+
+    fn decode(self, bytes: &[u8], options: &DecodeOptions) -> Result<DecodeResult, DecodeFailure> {
+        let mut cursor = Cursor::new(bytes);
+        match self {
+            Self::Creo => cadmpeg_codec_creo::CreoCodec.decode(&mut cursor, options),
+            Self::Fcstd => cadmpeg_codec_freecad::FcstdCodec.decode(&mut cursor, options),
+            Self::Rhino => cadmpeg_codec_rhino::RhinoCodec.decode(&mut cursor, options),
+            Self::Step => cadmpeg_codec_step::StepCodec::default().decode(&mut cursor, options),
+            Self::Iges => cadmpeg_codec_iges::IgesCodec.decode(&mut cursor, options),
+            Self::Usd => cadmpeg_codec_usd::UsdCodec.decode(&mut cursor, options),
+        }
+    }
+}
+
+fn forced_codec(ext: &str) -> Option<NativeCodec> {
+    match ext {
+        "creo" => Some(NativeCodec::Creo),
+        "fcstd" => Some(NativeCodec::Fcstd),
+        "rhino" | "3dm" => Some(NativeCodec::Rhino),
+        "step" | "stp" => Some(NativeCodec::Step),
+        "iges" | "igs" => Some(NativeCodec::Iges),
+        "usd" => Some(NativeCodec::Usd),
+        _ => None,
+    }
+}
+
+enum DetectionOutcome {
+    None,
+    Detected(NativeCodec, Confidence),
+    Ambiguous(Confidence),
+}
+
+fn rank_codecs(mut probe: impl FnMut(NativeCodec) -> Result<Confidence, CodecError>) -> Result<DetectionOutcome, CodecError> {
+    let mut best = Confidence::No;
+    let mut winner = None;
+    let mut tied = false;
+    for codec in CODECS {
+        let conf = probe(codec)?;
+        if conf == Confidence::No {
+            continue;
+        }
+        if conf > best {
+            best = conf;
+            winner = Some(codec);
+            tied = false;
+        } else if conf == best {
+            tied = true;
+        }
+    }
+    Ok(match (winner, tied) {
+        (Some(codec), false) => DetectionOutcome::Detected(codec, best),
+        (Some(_), true) => DetectionOutcome::Ambiguous(best),
+        (None, _) => DetectionOutcome::None,
+    })
+}
+
+fn resolve_with_archive_probe(ctx: &DecodeContext<'_>, prefix: View<'_>, bytes: &[u8]) -> Result<DetectionOutcome, CodecError> {
+    let initial = rank_codecs(|c| c.detect_prefix(ctx, prefix))?;
+    let probe =
+        matches!(initial, DetectionOutcome::None | DetectionOutcome::Detected(_, Confidence::Low) | DetectionOutcome::Ambiguous(Confidence::Low));
+    if !probe {
+        return Ok(initial);
+    }
+    let image = match cadmpeg_container::ArchiveSnapshot::detection_image(ctx, &mut Cursor::new(bytes)) {
+        Ok(image) => image,
+        Err(error @ CodecError::ResourceLimit(_)) => return Err(error),
+        Err(_) => return Ok(initial),
+    };
+    let Some(image) = image else {
+        return Ok(initial);
+    };
+    match rank_codecs(|c| c.detect_prefix(ctx, View::over_retained(&image)))? {
+        DetectionOutcome::None => Ok(initial),
+        resolved => Ok(resolved),
+    }
+}
+
+fn resolve_seekable(ctx: &DecodeContext<'_>, prefix: View<'_>, bytes: &[u8]) -> Result<DetectionOutcome, CodecError> {
+    let resolved = resolve_with_archive_probe(ctx, prefix, bytes)?;
+    if matches!(resolved, DetectionOutcome::None)
+        && let Some(whole) = WholeInput::of_source(prefix, &mut Cursor::new(bytes))?
+    {
+        match rank_codecs(|c| c.detect_whole(ctx, whole))? {
+            DetectionOutcome::None => Ok(DetectionOutcome::None),
+            other => Ok(other),
+        }
+    } else {
+        Ok(resolved)
+    }
+}
 
 /// Caps for hostile input: cadmpeg's tight `service` profile, its caps scaled with the size limit
 /// `limit` (never below `service`) and that limit on the input. The service profile already admits a detailed part's 8 million entities:
@@ -38,32 +177,22 @@ pub(crate) fn policy(limit: u64) -> DecodePolicy {
 /// The native codec that reads `bytes`: the format the contents state, else the one `ext`
 /// names when the contents are not recognised (an empty `ext` asks the contents alone).
 /// `None` when neither names a native codec.
-fn detect<'a>(catalog: &'a InputCatalog, policy: &DecodePolicy, ext: &str, bytes: &[u8]) -> Result<Option<&'a dyn Codec>, String> {
+fn detect(policy: &DecodePolicy, ext: &str, bytes: &[u8]) -> Result<Option<NativeCodec>, String> {
     let arena = DecodeArena::new();
     let (ctx, _) = DecodeContext::from_root_bytes(&[], &arena, policy).map_err(|e| e.to_string())?;
     let prefix = bytes.get(..DETECTION_PREFIX_LEN).unwrap_or(bytes);
-    let resolved = catalog.resolve_seekable_source(&ctx, View::over_retained(prefix), &mut Cursor::new(bytes), None);
-    let resolved = match resolved {
-        Ok(ResolvedSource::Unrecognized | ResolvedSource::Cadir) | Err(ResolveSourceError::Ambiguous(_)) => {
-            match forced_input(ext).map_err(|e| e.to_string())? {
-                Some(forced) => catalog.resolve_source(&ctx, View::over_retained(prefix), Some(forced)),
-                None => Ok(ResolvedSource::Unrecognized),
-            }
-        }
-        other => other,
-    };
+    let resolved = resolve_seekable(&ctx, View::over_retained(prefix), bytes).map_err(|e| e.to_string())?;
     ctx.finish_session().map_err(|e| e.to_string())?;
-    match resolved.map_err(|e| e.to_string())? {
-        ResolvedSource::Native { codec, .. } => Ok(Some(codec)),
-        _ => Ok(None),
-    }
+    Ok(match resolved {
+        DetectionOutcome::Detected(codec, _) => Some(codec),
+        DetectionOutcome::None | DetectionOutcome::Ambiguous(_) => forced_codec(ext),
+    })
 }
 
 /// The format `bytes` are, from the contents alone: `None` when they are none of [`Format`]'s.
 pub(crate) fn contents_format(bytes: &[u8]) -> Option<Format> {
-    let catalog = InputCatalog::with_builtins();
-    let codec = detect(&catalog, &policy(DEFAULT_MAX_BYTES), "", bytes).ok()??;
-    Format::of_codec(codec.id().as_str())
+    let codec = detect(&policy(DEFAULT_MAX_BYTES), "", bytes).ok()??;
+    Format::of_codec(codec.id())
 }
 
 /// Decode `bytes` (a file called `name`, extension `ext`) with the codec cadmpeg detects from the
@@ -85,46 +214,94 @@ pub(crate) fn decode_with_fcstd_depth(
     fcstd_depth: DecodeDepth,
 ) -> Result<(String, DecodeResult), ExchangeError> {
     let policy = policy(limit);
-    let catalog = InputCatalog::with_builtins();
-    let codec = detect(&catalog, &policy, ext, bytes)
+    let codec = detect(&policy, ext, bytes)
         .map_err(|e| ExchangeError::Unreadable(format!("{name}: {e}")))?
         .ok_or_else(|| ExchangeError::WrongFormat(format!("{name}: unrecognised file contents")))?;
-    let id = codec.id().as_str().to_string();
+    let id = codec.id().to_string();
     if !accepted.contains(&id.as_str()) {
         return Err(ExchangeError::WrongFormat(format!("{name}: {id} files are not supported here")));
     }
 
     let depth = if id == "fcstd" { fcstd_depth } else { DecodeDepth::Design };
     let options = DecodeOptions { demand: depth.into(), policy, strictness: Default::default() };
-    let decoded = codec.decode(&mut Cursor::new(bytes), &options).map_err(|e| {
-        ExchangeError::Unreadable(match e {
-            DecodeFailure::Codec(e) => format!("{name}: could not read this {id} file: {e}"),
-            other => format!("{name}: {other}"),
-        })
+    let decoded = codec.decode(bytes, &options).map_err(|error| match error {
+        DecodeFailure::Codec(codec) => decode_error(name, &id, codec, bytes, &options.policy),
+        other => ExchangeError::Unreadable(format!("{name}: {other}")),
     })?;
     Ok((id, decoded))
 }
 
-/// Mark hidden the shapes of FreeCAD's binders (a `ShapeBinder` or `SubShapeBinder`: a reference
-/// copy of other geometry for sketches to use), which the import leaves out. cadmpeg 0.7.0 hides a
-/// PartDesign body's members itself, a binder in a body among them, but not a binder outside one.
-/// A FreeCAD body's id names its object (`fcstd:model:body#<object>:...`).
-pub(crate) fn hide_binders(ir: &mut CadIr) {
-    let binders: std::collections::HashSet<String> = ir
-        .native
-        .namespace("fcstd")
-        .and_then(|n| n.arenas().get("objects"))
-        .into_iter()
-        .flatten()
-        .filter(|r| r.field("type_name").and_then(|t| t.as_str().map(|t| t.ends_with("ShapeBinder"))).unwrap_or(false))
-        .filter_map(|r| r.field("name").and_then(|n| n.as_str().map(str::to_string)))
-        .collect();
-    if binders.is_empty() {
+pub(crate) fn decode_error(name: &str, id: &str, codec: cadmpeg_core::CodecError, bytes: &[u8], policy: &DecodePolicy) -> ExchangeError {
+    use cadmpeg_core::decode::{LimitScope, ResourceDimension, ResourceFailure};
+    let detail = format!("{name}: could not read this {id} file: {codec}");
+    if let cadmpeg_core::CodecError::ResourceLimit(limit) = codec
+        && limit.dimension == ResourceDimension::RetainedBytes
+        && limit.reason == ResourceFailure::BudgetExceeded
+        && limit.scope == LimitScope::Session
+    {
+        let required = limit.used.saturating_add(limit.additional);
+        // Ask the codec for the allowance with just the policy cap raised. Its other
+        // bound depends on the input length, even when the policy cap was hit first.
+        let mut raised = *policy;
+        raised.limits.max_retained_bytes = required;
+        let arena = DecodeArena::new();
+        if limit.limit == policy.limits.max_retained_bytes
+            && DecodeContext::from_root_bytes(bytes, &arena, &raised).is_ok_and(|(ctx, _)| ctx.retained_bytes_available() >= required)
+        {
+            return ExchangeError::ImportMemory { detail, required };
+        }
+        return ExchangeError::Unreadable(format!("{detail}. The import setting cannot raise the memory allowance for this input size."));
+    }
+    ExchangeError::Unreadable(detail)
+}
+
+/// Mark hidden the shapes FreeCAD does not show though the file marks them visible, which the
+/// import leaves out: a binder's (a `ShapeBinder` or `SubShapeBinder`: a reference copy of other
+/// geometry for sketches to use), and a tool body's (a Body a PartDesign `Boolean` depends on,
+/// other than the one that holds the Boolean: FreeCAD shows the Boolean's result, and its "show the tools" display mode is a view setting,
+/// which the import does not follow). A tool an `App::Link` places is left as the file says:
+/// hiding its shape would hide the linked copy too. cadmpeg 0.7.0 hides a PartDesign body's
+/// members itself, a binder in a body among them, but not a binder outside one. A FreeCAD body's
+/// id names its object (`fcstd:model:body#<object>:...`).
+///
+/// The Boolean's `Group` names its tools, but cadmpeg keeps properties only when it decodes a
+/// design's history, so this reads each object's dependencies, which every decode keeps.
+pub(crate) fn hide_unshown(ir: &mut CadIr) {
+    use std::collections::{HashMap, HashSet};
+    let Some(native) = ir.native.namespace("fcstd") else { return };
+    let text = |r: &cadmpeg_ir::native::NativeRecord, field: &str| r.field(field).and_then(|v| v.as_str().map(str::to_string));
+    let (mut hidden, mut linked) = (HashSet::new(), HashSet::new());
+    // Each body's and each Boolean's dependencies.
+    let (mut bodies, mut booleans) = (HashMap::new(), Vec::new());
+    for object in native.arenas().get("objects").into_iter().flatten() {
+        let (Some(kind), Some(name)) = (text(object, "type_name"), text(object, "name")) else { continue };
+        // A dependency names its target object by name or by record id.
+        let depends = || {
+            let list = object.field("dependencies");
+            let list = list.as_ref().and_then(|v| v.as_array()).into_iter().flatten().filter_map(|d| d.as_str());
+            list.map(|d| d.rsplit_once('#').map_or(d, |(_, name)| name).to_string()).collect::<Vec<_>>()
+        };
+        if kind.ends_with("ShapeBinder") {
+            hidden.insert(name);
+        } else if kind == "PartDesign::Body" {
+            bodies.insert(name, depends());
+        } else if kind == "PartDesign::Boolean" {
+            booleans.push((name, depends()));
+        } else if kind == "App::Link" {
+            linked.extend(depends());
+        }
+    }
+    for (boolean, depends) in booleans {
+        // A body depends on its members, and a Boolean on the body that holds it too.
+        let tools = depends.into_iter().filter(|d| bodies.get(d).is_some_and(|members: &Vec<String>| !members.contains(&boolean)));
+        hidden.extend(tools.filter(|tool| !linked.contains(tool)));
+    }
+    if hidden.is_empty() {
         return;
     }
     let object = |id: &str| id.strip_prefix("fcstd:model:body#").and_then(|rest| rest.split(':').next()).map(str::to_string);
     for body in &mut ir.geometry.bodies {
-        if object(body.id.as_str()).is_some_and(|o| binders.contains(&o)) {
+        if object(body.id.as_str()).is_some_and(|o| hidden.contains(&o)) {
             body.visible = Some(false);
         }
     }
@@ -134,9 +311,11 @@ pub(crate) fn hide_binders(ir: &mut CadIr) {
 /// as one component, as before cadmpeg 0.7.2: 0.7.2 makes each Body a definition of its own,
 /// placed in the document by one occurrence. A definition the document places once that holds
 /// only bodies, and that no look, mesh or layer names, gives its bodies to the document, its
-/// placement put on each; anything else stays as cadmpeg read it.
+/// placement put on each, and a drawing view of it shows its first body; anything else stays as
+/// cadmpeg read it.
 pub(crate) fn fold_freecad_bodies(ir: &mut CadIr) {
     use cadmpeg_ir::appearance::AppearanceTarget;
+    use cadmpeg_ir::pmi::PmiTarget;
     use cadmpeg_ir::tessellation::Meshed;
     if ir.native.namespace("fcstd").is_none() {
         return;
@@ -166,13 +345,34 @@ pub(crate) fn fold_freecad_bodies(ir: &mut CadIr) {
             _ => false,
         }) || ir.model.tessellations.iter().any(|t| matches!(&t.of, Meshed::Definition { definition: x, .. } if *x == definition))
             || ir.model.presentation_layers.iter().any(|l| {
-                let items = format!("{:?}", l.items);
-                items.contains(definition.as_str()) || items.contains(occurrence.as_str())
+                l.items.iter().any(|item| {
+                    let path_hits = item.path.as_ref().is_some_and(|path| {
+                        path.0.iter().any(|step| match &step.occurrence {
+                            cadmpeg_ir::design::selection::StepRef::Occurrence(id) => *id == occurrence,
+                            cadmpeg_ir::design::selection::StepRef::Native(name) => match &name.value {
+                                cadmpeg_ir::design::names::NativeNameValue::Text(text) => {
+                                    text.as_str().contains(definition.as_str()) || text.as_str().contains(occurrence.as_str())
+                                }
+                                _ => false,
+                            },
+                        })
+                    });
+                    let entity_hits = match &item.entity {
+                        cadmpeg_ir::presentation::PresentationItem::Product { product } => *product == definition,
+                        cadmpeg_ir::presentation::PresentationItem::Occurrence { occurrence: id } => *id == occurrence,
+                        cadmpeg_ir::presentation::PresentationItem::Source { source_id } => {
+                            source_id.as_str().contains(definition.as_str()) || source_id.as_str().contains(occurrence.as_str())
+                        }
+                        _ => false,
+                    };
+                    path_hits || entity_hits
+                })
             });
         if !lone || named {
             continue;
         }
         let bodies = d.bodies.clone();
+        let first = bodies.first().cloned();
         // Each body placed where the occurrence put it.
         let mut placed_bodies = Vec::with_capacity(bodies.len());
         for id in &bodies {
@@ -201,6 +401,19 @@ pub(crate) fn fold_freecad_bodies(ir: &mut CadIr) {
         }
         ir.model.occurrences.retain(|x| x.id != occurrence);
         ir.model.product_definitions.retain(|d| d.id != definition);
+        // A drawing view, or a note, of the Body shows its solid instead (#37556): one that still
+        // named what is gone here would make the whole model invalid.
+        let shown = ir.model.drawings.iter_mut().filter_map(|d| d.shows_mut()).flatten();
+        for target in shown.chain(ir.model.pmi.iter_mut().flat_map(|a| &mut a.targets)) {
+            let gone = match &target.entity {
+                PmiTarget::Occurrence { occurrence: x } => *x == occurrence,
+                PmiTarget::Product { product: x } => *x == definition,
+                _ => false,
+            };
+            if gone && let Some(body) = &first {
+                target.entity = PmiTarget::Body { body: body.clone() };
+            }
+        }
         for f in &mut ir.design.features {
             // The document's own features name no component.
             if f.component.as_ref() == Some(&definition) {
@@ -208,6 +421,11 @@ pub(crate) fn fold_freecad_bodies(ir: &mut CadIr) {
             }
         }
     }
+}
+
+/// What an import of file `name` says when the file holds drawings: they do not come in.
+pub(crate) fn drawings_note(name: &str, ir: &CadIr) -> Option<String> {
+    (!ir.model.drawings.is_empty()).then(|| format!("{name}: the file's drawings are not imported, only its parts"))
 }
 
 /// Validate the neutral model `ir` decoded from `bytes` (file `name`, `format`), as cadmpeg's
@@ -241,6 +459,8 @@ pub(crate) fn validated(name: &str, format: &str, ir: &mut CadIr, bytes: &[u8], 
             )
         }));
     }
+    // First: the window names only the first warning, and this one says that something is missing.
+    warnings.splice(0..0, drawings_note(name, ir));
     let validation = check(ir)?;
     warnings.extend(validation.findings.iter().map(|f| format!("{}: {}", f.severity, f.message)));
     if !validation.is_ok() {

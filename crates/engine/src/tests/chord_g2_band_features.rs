@@ -152,19 +152,32 @@ fn a_g2_round_over_a_counterbore_whose_pin_touches_its_wall_builds() {
     }
 }
 
-/// #36692: a chord or G2 round over a pin taller than the round is refused, naming the pin, as
-/// the constant round is, and the part stays as it was. Both removed it with no message.
+/// #36692: a chord or G2 round keeps a pin taller than the round. A concave round adds material,
+/// so its result is the union of the bare rounded block and the pin, in either feature order.
 #[test]
-fn chord_and_g2_rounds_that_would_remove_a_pin_are_refused() {
+fn chord_and_g2_rounds_keep_a_tall_pin() {
     for off in [0.8, 1.0] {
         for (kind, size) in sizes() {
-            let mut s = Session::default();
-            block(&mut s, 0.0, "B");
-            pin(&mut s, off, 6.0);
-            let before = volume(&mut s);
-            let e = s.execute("solid.fillet", &json!({"edges": [[5, -10, 12]], "radius": size, "type": kind})).unwrap_err().to_string();
-            assert!(e.contains("boss inside its band"), "{kind}, {off} from the wall: {e}");
-            assert!((volume(&mut s) - before).abs() < 1e-9, "{kind}, {off} from the wall");
+            let built = |round_first: bool| {
+                let mut s = Session::default();
+                block(&mut s, 0.0, "B");
+                let round = |s: &mut Session| run(s, "solid.fillet", json!({"edges": [[5, -10, 12]], "radius": size, "type": kind}));
+                if round_first {
+                    round(&mut s);
+                    assert!((volume(&mut s) - 9000.0 - fill()).abs() < 1e-5);
+                }
+                pin(&mut s, off, 6.0);
+                if !round_first {
+                    round(&mut s);
+                }
+                volume(&mut s)
+            };
+            let (got, want) = (built(false), built(true));
+            assert!((got - want).abs() < 1e-5, "{kind}, {off} from the wall: {got} against {want}");
+            if kind == "chord" {
+                let by_hand = 9000.0 + fill() + 6.0 * PI * 0.25 - over_hole(off);
+                assert!((got - by_hand).abs() < 1e-5, "{off} from the wall: {got} against {by_hand}");
+            }
         }
     }
 }
@@ -483,8 +496,8 @@ fn a_round_0_69_0_lost_a_pinned_counterbore_to_says_so_when_opened() {
 /// (`solidcraft-cli run --save`): "Pinned", whose chord round removed its pin, and "Drilled",
 /// whose G2 round filled its hole, both saved with no error as the block with its round alone,
 /// `9000 + (1 - pi/4) 2.5^2 20`. Opened, both are shown as saved. The rebuild says both came out
-/// differently and keeps the saved ones. Undo shows the rebuild: the chord round refused, the pin
-/// there, and the G2 round with the hole through it.
+/// differently and keeps the saved ones. Undo shows the rebuild: the chord round with its pin
+/// standing in it, and the G2 round with the hole through it.
 #[test]
 fn rounds_0_69_0_lost_a_pin_and_a_hole_to_say_so_when_opened() {
     let lost = 9000.0 + fill();
@@ -500,16 +513,135 @@ fn rounds_0_69_0_lost_a_pin_and_a_hole_to_say_so_when_opened() {
         assert!((volume_of(&mut s, name) - lost).abs() < 1e-5, "{name} kept: {}", volume_of(&mut s, name));
     }
     run(&mut s, "edit.undo", json!({}));
-    let refused = error_of(&s, "Chord round");
-    assert!(refused.as_deref().is_some_and(|e| e.contains("boss inside its band")), "{refused:?}");
+    assert_eq!(error_of(&s, "Chord round"), None);
     assert_eq!(error_of(&s, "G2 round"), None);
     // the pin stands 6 over the block; the hole takes 4 of its circle below the block's top and
     // its piece of the round, which is not the circle's here but within 0.05 of it
     let circle = PI * 0.25;
     let pinned = volume_of(&mut s, "Pinned");
-    assert!((pinned - (9000.0 + 6.0 * circle)).abs() < 1e-5, "{pinned}");
+    assert!((pinned - (lost + 6.0 * circle - over_hole(1.0))).abs() < 1e-5, "{pinned}");
     let drilled = volume_of(&mut s, "Drilled");
     assert!((drilled - (lost - 4.0 * circle - over_hole(1.0))).abs() < 0.05, "{drilled}");
+}
+
+/// How much of a pin of radius 0.5, `height` high and `off` from the wall, lies under a circular
+/// round: the lower of the pin's height and the round's, `R - sqrt(R^2 - (R - t)^2)` at `t` from
+/// the wall (none past `R`), over the pin's circle, summed over its half angle.
+fn under_round(off: f64, height: f64) -> f64 {
+    let n = 20_000;
+    let step = PI / f64::from(n);
+    (0..n)
+        .map(|i| {
+            let a = (f64::from(i) + 0.5) * step;
+            let t = off - 0.5 * a.det_cos();
+            let round = if t < R { R - (R * R - (R - t) * (R - t)).sqrt() } else { 0.0 };
+            2.0 * 0.25 * a.det_sin() * a.det_sin() * height.min(round) * step
+        })
+        .sum()
+}
+
+/// #36825, #38335: a pin 0.5 high whose middle is 1 from the wall. The round of [`R`] is 0.5 high
+/// at the pin's middle and `R - sqrt(R^2 - 1)` = 0.209 at its far side, so a piece of the pin
+/// stands out of it. The piece was removed with no message. The round of a concave edge only adds
+/// material, so it keeps the piece: it adds its fill less the part of the pin under it, 26.486
+/// here (26.433 without the piece). A chord of `R sqrt(2)` is the same circle.
+#[test]
+fn rounds_keep_the_piece_of_a_short_pin_that_stands_out() {
+    for (kind, size) in [("constant", R), ("chord", R * 2f64.sqrt())] {
+        for (off, height) in [(1.0, 0.5), (1.0, 0.35), (1.3, 0.3)] {
+            let mut s = Session::default();
+            block(&mut s, 0.0, "B");
+            pin(&mut s, off, height);
+            let before = volume(&mut s);
+            run(&mut s, "solid.fillet", json!({"edges": [[5, -10, 12]], "radius": size, "type": kind}));
+            let added = volume(&mut s) - before;
+            let want = fill() - under_round(off, height);
+            assert!((added - want).abs() < 1e-5, "{kind}, {off} from the wall, {height} high: {added} against {want}");
+        }
+    }
+}
+
+/// #38335: the same on a part 400 long, whose curvature-continuous rounds came back up to 4200 mm³
+/// too small, with no message: the space between the pin's top and the round was left open. The
+/// round is refused, or the part is the one made with the round first and the pin joined after.
+#[test]
+fn a_wide_round_that_gets_a_pins_piece_back_loses_nothing_of_itself() {
+    let part = |s: &mut Session| {
+        run(s, "solid.box", json!({"corner": [0, -300, 0], "length": 400, "width": 300, "height": 120, "operation": "new", "body_name": "P"}));
+        run(s, "solid.box", json!({"corner": [0, -100, 120], "length": 400, "width": 100, "height": 140, "operation": "join", "targets": ["P"]}));
+    };
+    // the pin's radius, how far its middle is from the wall, its height over the step, the round
+    for (radius, off, height, size) in [(14.8153, 39.5536, 0.50655, 57.9), (12.3618, 21.9595, 9.59292, 56.5), (15.3808, 19.0833, 12.78538, 58.2)] {
+        let pin = json!({"base": [200, -100.0 - off, 100], "radius": radius, "height": 20.0 + height, "axis": [0, 0, 1], "operation": "join", "targets": ["P"]});
+        let round = json!({"edges": [[70, -100, 120]], "radius": size, "type": "curvature"});
+        let mut first = Session::default();
+        part(&mut first);
+        run(&mut first, "solid.fillet", round.clone());
+        run(&mut first, "solid.cylinder", pin.clone());
+        let want = volume(&mut first);
+        let mut s = Session::default();
+        part(&mut s);
+        run(&mut s, "solid.cylinder", pin);
+        let before = volume(&mut s);
+        match s.execute("solid.fillet", &round) {
+            Ok(_) => assert!((volume(&mut s) - want).abs() < 1e-7 * want, "a pin of {radius}: {} against {want}", volume(&mut s)),
+            Err(e) => {
+                assert!(e.to_string().contains("boss inside its band"), "a pin of {radius}: {e}");
+                assert!((volume(&mut s) - before).abs() < 1e-9 * before, "the part is as it was");
+            }
+        }
+    }
+}
+
+/// #36825: a pin 0.3 high and 1.6 from the wall, where the round is only 0.168 high at its middle:
+/// its top stands clear of the round there. The round adds its fill less the overlap with the pin.
+#[test]
+fn a_round_keeps_the_middle_of_a_short_pin() {
+    let mut s = Session::default();
+    block(&mut s, 0.0, "B");
+    pin(&mut s, 1.6, 0.3);
+    let before = volume(&mut s);
+    run(&mut s, "solid.fillet", json!({"edges": [[5, -10, 12]], "radius": R}));
+    let want = before + fill() - under_round(1.6, 0.3);
+    assert!((volume(&mut s) - want).abs() < 1e-5, "{} against {want}", volume(&mut s));
+}
+
+/// #36825: a pin the round covers all over builds as before with every type, however little the
+/// round clears its far side by: 0.18 high under 0.209 there, and 0.39 under 0.429. The round adds
+/// its fill less the pin.
+#[test]
+fn rounds_over_a_pin_they_cover_all_over_build_as_before() {
+    for (kind, size) in [("constant", R)].into_iter().chain(sizes()) {
+        for (off, height) in [(1.0, 0.18), (0.6, 0.39)] {
+            let mut s = Session::default();
+            block(&mut s, 0.0, "B");
+            pin(&mut s, off, height);
+            let before = volume(&mut s);
+            run(&mut s, "solid.fillet", json!({"edges": [[5, -10, 12]], "radius": size, "type": kind}));
+            let added = volume(&mut s) - before;
+            let want = fill() - PI * 0.25 * height;
+            assert!((added - want).abs() < 1e-5, "{kind}, {off} from the wall, {height} high: {added} against {want}");
+        }
+    }
+}
+
+/// `fillet-short-pin-piece-lost-0.69.0.sc`, saved by SolidCraft 0.69.0 (`solidcraft-cli run
+/// --save`): the pin of the tests above, 0.5 high and 1 from the wall, and a constant round, which
+/// removed its piece with no error, `9000 + (1 - pi/4) 2.5^2 20`. Opened, it is shown as saved.
+/// The rebuild says it came out differently and keeps the saved one. Undo shows the rebuild, with
+/// the piece: the pin's volume and what the round adds round it more.
+#[test]
+fn a_round_0_69_0_lost_a_piece_of_a_pin_to_says_so_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-short-pin-piece-lost-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!((volume(&mut s) - (9000.0 + fill())).abs() < 1e-5, "as saved: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Pinned") && said.contains("came out differently"), "{said}");
+    assert!((volume(&mut s) - (9000.0 + fill())).abs() < 1e-5, "kept: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    let want = 9000.0 + PI * 0.25 * 0.5 + fill() - under_round(1.0, 0.5);
+    assert!((volume(&mut s) - want).abs() < 1e-5, "the piece there: {} against {want}", volume(&mut s));
 }
 
 /// `fillet-pin-touches-counterbore-refused-0.69.0.sc`, saved by SolidCraft 0.69.0
@@ -529,9 +661,9 @@ fn a_g2_round_over_a_touching_pin_refused_by_0_69_0_builds_when_opened() {
     assert!(error_of(&s, "Fillet1").is_some_and(|e| e.contains("carried on")), "0.69.0 refused it: {:?}", error_of(&s, "Fillet1"));
     assert!((volume(&mut s) - sharp).abs() < 1e-5, "as saved: {} against {sharp}", volume(&mut s));
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut s, &said, "P");
     assert!((volume(&mut s) - sharp).abs() < 1e-5, "kept: {} against {sharp}", volume(&mut s));
-    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
     assert_eq!(error_of(&s, "Fillet1"), None);
     // as in the test of the three parts: the part with its hole and round alone, and the pin
     let round = 16_924.516_188 + pin;
