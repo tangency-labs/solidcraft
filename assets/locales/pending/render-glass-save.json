@@ -1,0 +1,58 @@
+{
+  "en": {
+    "render.glass_save_indirect": "Turn on Indirect lighting for advanced glass models or interior scattering.",
+    "render.glass_save_rough_sheet": "Turn off “Transmit straight shadow rays” for a rough sheet.",
+    "render.glass_save_sheet_shadows": "Turn on Indirect lighting or turn off “Transmit straight shadow rays” for this thin sheet.",
+    "render.glass_save_solid_shadows": "Turn off “Transmit straight shadow rays” for this solid.",
+    "render.glass_save_values": "Check the refractive index, thickness, absorption and advanced glass settings."
+  },
+  "ar": {
+    "render.glass_save_indirect": "فعّل «إضاءة غير مباشرة» لاستخدام نماذج الزجاج المتقدمة أو التشتت الداخلي.",
+    "render.glass_save_rough_sheet": "للصفيحة الخشنة، أوقف «تمرير أشعة الظل المستقيمة».",
+    "render.glass_save_sheet_shadows": "للصفيحة الرقيقة، فعّل «إضاءة غير مباشرة» أو أوقف «تمرير أشعة الظل المستقيمة».",
+    "render.glass_save_solid_shadows": "لهذا الجسم المصمت، أوقف «تمرير أشعة الظل المستقيمة».",
+    "render.glass_save_values": "تحقّق من معامل الانكسار والسماكة والامتصاص وإعدادات الزجاج المتقدمة."
+  },
+  "de": {
+    "render.glass_save_indirect": "Aktiviere für erweiterte Glasmodelle oder innere Streuung die indirekte Beleuchtung.",
+    "render.glass_save_rough_sheet": "Deaktiviere bei einer rauen Schicht „Gerade Schattenstrahlen durchlassen“.",
+    "render.glass_save_sheet_shadows": "Aktiviere bei einer dünnen Schicht „Indirekte Beleuchtung“ oder deaktiviere „Gerade Schattenstrahlen durchlassen“.",
+    "render.glass_save_solid_shadows": "Deaktiviere für diesen Körper „Gerade Schattenstrahlen durchlassen“.",
+    "render.glass_save_values": "Prüfe Brechungsindex, Dicke, Absorption und die erweiterten Glaseinstellungen."
+  },
+  "he": {
+    "render.glass_save_indirect": "למודלים מתקדמים של זכוכית או לפיזור פנימי יש להפעיל תאורה עקיפה.",
+    "render.glass_save_rough_sheet": "ליריעה מחוספסת יש לכבות את האפשרות „העברת קרני צל ישרות”.",
+    "render.glass_save_sheet_shadows": "ליריעה דקה יש להפעיל תאורה עקיפה או לכבות את האפשרות „העברת קרני צל ישרות”.",
+    "render.glass_save_solid_shadows": "לגוף מלא זה יש לכבות את האפשרות „העברת קרני צל ישרות”.",
+    "render.glass_save_values": "יש לבדוק את מקדם השבירה, העובי, הבליעה והגדרות הזכוכית המתקדמות."
+  },
+  "ja": {
+    "render.glass_save_indirect": "高度なガラスモデルまたは内部散乱を使うには、「間接照明」をオンにしてください。",
+    "render.glass_save_rough_sheet": "表面が粗い薄板では「直進するシャドウレイを透過」をオフにしてください。",
+    "render.glass_save_sheet_shadows": "薄板では「間接照明」をオンにするか、「直進するシャドウレイを透過」をオフにしてください。",
+    "render.glass_save_solid_shadows": "このソリッドでは「直進するシャドウレイを透過」をオフにしてください。",
+    "render.glass_save_values": "屈折率、厚さ、吸収、高度なガラス設定を確認してください。"
+  },
+  "ko": {
+    "render.glass_save_indirect": "고급 유리 모델이나 내부 산란을 사용하려면 간접 조명을 켜세요.",
+    "render.glass_save_rough_sheet": "표면이 거친 시트에서는 ‘직선 그림자 광선 투과’를 끄세요.",
+    "render.glass_save_sheet_shadows": "얇은 시트에서는 ‘간접 조명’을 켜거나 ‘직선 그림자 광선 투과’를 끄세요.",
+    "render.glass_save_solid_shadows": "이 솔리드에서는 ‘직선 그림자 광선 투과’를 끄세요.",
+    "render.glass_save_values": "굴절률, 두께, 흡수 및 고급 유리 설정을 확인하세요."
+  },
+  "vi": {
+    "render.glass_save_indirect": "Bật Chiếu sáng gián tiếp để dùng mô hình kính nâng cao hoặc tán xạ bên trong.",
+    "render.glass_save_rough_sheet": "Với tấm có bề mặt nhám, hãy tắt “Truyền các tia bóng đổ thẳng”.",
+    "render.glass_save_sheet_shadows": "Với tấm mỏng, hãy bật “Chiếu sáng gián tiếp” hoặc tắt “Truyền các tia bóng đổ thẳng”.",
+    "render.glass_save_solid_shadows": "Với khối đặc này, hãy tắt “Truyền các tia bóng đổ thẳng”.",
+    "render.glass_save_values": "Kiểm tra chiết suất, độ dày, độ hấp thụ và các thiết lập kính nâng cao."
+  },
+  "zh": {
+    "render.glass_save_indirect": "使用高级玻璃模型或内部散射时，请开启“间接照明”。",
+    "render.glass_save_rough_sheet": "对于表面粗糙的薄片，请关闭“透射直线阴影光线”。",
+    "render.glass_save_sheet_shadows": "对于薄片，请开启“间接照明”或关闭“透射直线阴影光线”。",
+    "render.glass_save_solid_shadows": "对于此实体，请关闭“透射直线阴影光线”。",
+    "render.glass_save_values": "请检查折射率、厚度、吸收和高级玻璃设置。"
+  }
+}
