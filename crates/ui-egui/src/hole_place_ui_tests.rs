@@ -920,6 +920,79 @@ fn edit_holes_on_a_folder_leaves_the_holes_of_a_moved_part_in_place() {
     }
 }
 
+/// #44892: a folder's holes stay where they are with a move that is not captured yet, with their
+/// part placed twice so that one placement has a face where the other's hole starts, and with a
+/// position captured after them. Written places stay written. The diameter and the type change.
+#[test]
+fn edit_holes_on_a_folder_keeps_the_saved_places() {
+    for case in ["pending move", "second placement", "later capture"] {
+        let mut h = Harness::new();
+        h.app.run("parameters.add", json!({"name": "u", "expression": "30 mm"})).unwrap();
+        h.app.run("component.create", json!({"name": "Drilled", "grounded": false})).unwrap();
+        let block = json!({"corner": [0, 0, 0], "length": 46, "width": 32, "height": 18, "operation": "new", "body_name": "Drill"});
+        h.app.run("solid.box", block).unwrap();
+        let down = json!([0, 0, -1]);
+        for (name, hole) in [
+            ("Picked", json!({"position": [13, 9, 18], "depth": 7})),
+            ("Free", json!({"position": [15, 23, 50], "direction": down, "depth": 40})),
+            ("Free written", json!({"position": ["u", "9 mm", "50 mm"], "direction": down, "depth": 40})),
+            ("Free to", json!({"position": ["u", "23 mm", "25 mm"], "direction": down, "to": [46, 16, 8]})),
+        ] {
+            let mut hole = hole;
+            hole["diameter"] = json!(5);
+            hole["targets"] = json!(["Drill"]);
+            hole["name"] = json!(name);
+            h.app.run("solid.hole", hole).unwrap();
+        }
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        match case {
+            "second placement" => {
+                // Its top is at z = 50, where the first placement's holes in free space start.
+                h.app.run("occurrence.copy", json!({"component": "Drilled", "translate": [5, 0, 32]})).unwrap();
+            }
+            _ => {
+                h.app.run("occurrence.move", json!({"occurrence": "Drilled:1", "translate": [5, 0, -5], "capture": false})).unwrap();
+                if case == "later capture" {
+                    h.app.run("component.capture_position", json!({})).unwrap();
+                }
+            }
+        }
+        let holes = ["Picked", "Free", "Free written", "Free to"];
+        h.app.run("timeline.group", json!({"name": "Holes", "features": holes})).unwrap();
+        h.settle();
+        // What each hole saves of its place.
+        let saved = |h: &Harness| -> Vec<serde_json::Value> {
+            let holes = h.app.session.doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::Hole { .. }));
+            let kinds = holes.map(|f| serde_json::to_value(&f.kind).unwrap());
+            kinds.map(|k| json!([k["position"], k["at"], k["direction"], k["position_in_component"], k["to"], k["depth"]])).collect()
+        };
+        let before = saved(&h);
+        assert_eq!(before.len(), 4, "{case}");
+        h.step(&json!({"call": "ui.editFolder", "params": {"folder": "Holes"}})).unwrap();
+        h.frames(3);
+        match h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            Some(Kind::Hole { diameter, kind, cb_diameter, cb_depth, .. }) => {
+                *diameter = "6 mm".into();
+                *kind = 1;
+                *cb_diameter = "9 mm".into();
+                *cb_depth = "2 mm".into();
+            }
+            _ => panic!("the Hole dialog is open"),
+        }
+        h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+        h.settle();
+        assert!(h.app.dialog.is_none(), "{case}: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+        assert_eq!(saved(&h), before, "{case}");
+        let wide = h.app.session.doc.features.iter().filter(|f| match &f.kind {
+            FeatureKind::Hole { diameter, hole, .. } => {
+                diameter.as_str().starts_with('6') && matches!(hole, solidcraft_engine::doc::HoleKind::Counterbore { .. })
+            }
+            _ => false,
+        });
+        assert_eq!(wide.count(), 4, "{case}: every hole took the new diameter and type");
+    }
+}
+
 /// #44892: a hole of the folder picked on a moved Lid it does not cut keeps its place on the Lid,
 /// not one where the Block it cuts would put it.
 #[test]

@@ -135,52 +135,49 @@ pub(crate) fn commands(app: &SolveApp, d: &Dialog, edited: Vec<(String, Value)>)
         let one = crate::dialogs::for_feature(app, id, None).ok_or("a hole in the folder can't be edited")?;
         let Some((cmd, mut redefine)) = crate::dialogs::apply_commands(app, &one)?.into_iter().next() else { continue };
         let Some(params) = redefine.get_mut("params").and_then(Value::as_object_mut) else { continue };
+        let mut keep = None;
         // A hole at a point keeps the point it was made at: its edit dialog finds the face there
         // in the model before the hole (History rolled back to it), which this one is not.
         if let Some(f) = app.session.doc.feature(id)
             && let FeatureKind::Hole { points: None, position, position_in_component, at, to, to_ref, .. } = &f.kind
         {
-            // The edit reads the place where the model shows it. The hole keeps it in the frame of
-            // the body it was picked on, or of its component for a place in free space.
+            // The edit needs a place where the model shows the hole now: on the body it was picked on,
+            // or in its component for a place in free space. The saved place is put back after it.
             let on = if *position_in_component { None } else { picked_on(app, f, position.0) };
             let frame = match &on {
                 Some((_, frame)) => *frame,
                 None if *position_in_component => crate::dialogs::feature_frame(&app.session, f.component),
                 None => solidcraft_engine::doc::IDENTITY,
             };
-            let place = match at {
-                Some(exprs) => {
-                    let mut exprs = exprs.clone();
-                    // Expressions picked on a body are read in its frame as they are.
-                    if *position_in_component {
-                        solidcraft_engine::doc::map_point_expr(&frame, &mut exprs);
-                    }
-                    json!(exprs.iter().map(|e| e.as_str()).collect::<Vec<_>>())
-                }
-                None => {
-                    let p = solidcraft_engine::doc::apply_point(&frame, position.0);
-                    json!([p.x, p.y, p.z])
-                }
+            let shown = |p: cad_values::Vec3| {
+                let p = solidcraft_engine::doc::apply_point(&frame, p);
+                json!([p.x, p.y, p.z])
             };
-            params.insert("position".into(), place);
-            // To Object is read in the frame the place is: shown with it, or as saved beside
-            // expressions picked on a body.
+            let now = at.as_ref().and_then(|exprs| app.session.doc.eval_point(exprs).ok()).unwrap_or(position.0);
+            params.insert("position".into(), shown(now));
+            let saved = |p: cad_values::Vec3| json!([p.x, p.y, p.z]);
+            let mut place = json!({"position": saved(now), "position_in_component": position_in_component});
+            if let Some(exprs) = at {
+                place["at"] = json!(exprs.iter().map(|e| e.as_str()).collect::<Vec<_>>());
+            }
+            // A To Object point the dialog changes, or takes away, is no longer the saved one.
             if let (Some(to), None) = (to, to_ref) {
-                let as_saved = at.is_some() && !*position_in_component;
-                let to = if as_saved { to.0 } else { solidcraft_engine::doc::apply_point(&frame, to.0) };
-                params.insert("to".into(), json!([to.x, to.y, to.z]));
+                params.insert("to".into(), shown(to.0));
+                if !changed.iter().any(|(key, _)| key.as_str() == "to") {
+                    place["to"] = saved(to.0);
+                }
             }
             // Another body can be at that place, as the hole's mouth is open in this model: the one
-            // it was picked on is named. Not for expressions of a body shown away from where it was
-            // made: a body named here is read where it is shown, and they are not.
+            // it was picked on is named.
             params.remove("face_body");
-            if let Some((body, _)) = on.filter(|(_, frame)| at.is_none() || *frame == solidcraft_engine::doc::IDENTITY) {
+            if let Some((body, _)) = on {
                 // `body` comes first where both are named: it stays only for the same one.
                 if params.get("body").is_some_and(|named| *named != json!(body)) {
                     params.remove("body");
                 }
                 params.insert("face_body".into(), json!(body));
             }
+            keep = Some(json!({"feature": id, "set": place}));
         }
         for (key, value) in &changed {
             match value {
@@ -224,6 +221,11 @@ pub(crate) fn commands(app: &SolveApp, d: &Dialog, edited: Vec<(String, Value)>)
             params.remove("allowance");
         }
         out.push((cmd, redefine));
+        // The edit works the place out again from where it is shown. That can be another one: on a
+        // second placement of the part at that spot, or with a position captured after the hole.
+        if let Some(keep) = keep {
+            out.push(("timeline.edit".into(), keep));
+        }
     }
     Ok(out)
 }
@@ -241,7 +243,12 @@ fn picked_on(app: &SolveApp, f: &Feature, p: cad_values::Vec3) -> Option<(String
         own.into_iter().chain(others).find(|b| solidcraft_engine::doc::naming::face_names(b).contains(name)).map(|b| b.name.clone())
     });
     let body = with_face.or_else(|| crate::dialogs::hole_cut_body(s, f, p).map(|(shown, _)| shown))?;
-    let frame = s.doc.body_frames(&st).into_iter().find(|(shown, ..)| *shown == body).map_or(solidcraft_engine::doc::IDENTITY, |(.., frame)| frame);
+    let frame = s
+        .placed_document()
+        .body_frames(&st)
+        .into_iter()
+        .find(|(shown, ..)| *shown == body)
+        .map_or(solidcraft_engine::doc::IDENTITY, |(.., frame)| frame);
     Some((body, frame))
 }
 
