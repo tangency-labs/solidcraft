@@ -8338,6 +8338,7 @@ fn chain_fingerprint_unsalted(
         // When frame members become patternable or mirrorable, fold `turns_digest` into the replay.
         let mut named_body_edit = false;
         let mut combines = false;
+        let mut sketch_holes = false;
         for g in replayed_sources(doc, features) {
             fingerprint(doc, 0, g, vals, false, steps).hash(&mut h);
             named_body_edit |= matches!(
@@ -8349,6 +8350,7 @@ fn chain_fingerprint_unsalted(
                     | FeatureKind::Chamfer { body: Some(_), .. }
             ) || matches!(&g.kind, FeatureKind::Thread { target_bodies, .. } if !target_bodies.is_empty());
             combines |= matches!(&g.kind, FeatureKind::Combine { operation, .. } if *operation != Operation::NewBody);
+            sketch_holes |= matches!(&g.kind, FeatureKind::Hole { points: Some(_), .. });
         }
         if named_body_edit {
             // Saved pattern/mirror results predating #31414's copied-body redirection rebuild once.
@@ -8358,6 +8360,11 @@ fn chain_fingerprint_unsalted(
             // Saved copies of a Combine predating #31067's fix rebuild once: with a skipped copy
             // or copies named by a template, a copy could be left uncut or cut the wrong body.
             "pattern-combine-copies-31067".hash(&mut h);
+        }
+        if sketch_holes {
+            // Saved pattern/mirror copies of a sketch-point Hole predating #35898's buried-copy
+            // direction fix rebuild once so copies that drilled the wrong side show as changed.
+            "pattern-sketch-hole-copies-35898".hash(&mut h);
         }
         fp = h.finish();
     }
@@ -24121,10 +24128,22 @@ fn classify_sketch_hole_side(st: &ModelState, spots: impl Iterator<Item = Vec3> 
 }
 
 fn sketch_hole_dir(st: &ModelState, spots: impl Iterator<Item = Vec3> + Clone, n: Vec3, scope: &[String]) -> Vec3 {
-    match classify_sketch_hole_side(st, spots, n, scope) {
-        SketchHoleSide::Dir(d) => d,
-        SketchHoleSide::Buried => -n,
+    let down = -n;
+    let mut any_up = false;
+    for p in spots.clone() {
+        for b in st.bodies.iter().filter(|b| in_hole_scope(scope, b)) {
+            let sides = spot_touch_sides(b, p, n);
+            if sides.negative {
+                return down;
+            }
+            any_up |= sides.positive;
+        }
     }
+    if any_up {
+        return n;
+    }
+    let any_ahead = |d: Vec3| spots.clone().any(|p| spot_has_body_ahead(st, p, d, scope));
+    if any_ahead(down) || !any_ahead(n) { down } else { n }
 }
 
 fn buried_sketch_warning(buried: usize, total: usize) -> String {
