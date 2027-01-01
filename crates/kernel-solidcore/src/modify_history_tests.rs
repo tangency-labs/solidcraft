@@ -2238,6 +2238,35 @@ mod smlib {
         }
     }
 
+    /// #45988: a recess 0.2 mm before the concave round of 5 at a wall's foot, its edge there and its two
+    /// sides' rounded by 1. The sides' rounds run on over the concave round, and a wall thicker than
+    /// 0.2 moves the hollow's corner past where they do. The certified run builds it with each such
+    /// round as one face; the fast run leaves that to it. The volumes are integrated from the rounds'
+    /// circles, as `solidcore-ops/tests/shell_narrow_faces.rs` does for this part. Refused before.
+    #[test]
+    fn a_recess_beside_a_concave_round_takes_a_wall_thicker_than_the_strip_between_them() {
+        use crate::rigor::{CertifiedRetry, Rigor, with_rigor};
+        let on = |x: f64, y: f64, z: f64| Vec3::new(x, y, z);
+        let plate = box_solid(on(-30.0, -18.0, -10.2), on(5.2, 18.0, 0.0)).unwrap();
+        let wall = box_solid(on(5.2, -18.0, -10.2), on(13.2, 18.0, 10.0)).unwrap();
+        let body = boolean(&plate, &wall, BoolOp::Union).unwrap().unwrap();
+        let body = crate::fillet(&body, &[on(5.2, 2.7, 0.0)], 5.0).unwrap();
+        let recess = box_solid(on(-6.0, -3.0, -3.0), on(0.0, 3.0, 1.0)).unwrap();
+        let body = boolean(&body, &recess, BoolOp::Cut).unwrap().unwrap();
+        let body = crate::fillet(&body, &[on(-3.0, 3.0, 0.0), on(-3.0, -3.0, 0.0), on(0.0, 0.0, 0.0)], 1.0).unwrap();
+        let bottom = [on(-27.0, 0.0, -10.2)];
+        let retry = CertifiedRetry::follows(true);
+        let e = with_rigor(Rigor::Fast, || offset_backend::shell(&body, &bottom, 0.5)).unwrap_err();
+        assert!(retry.worded_by_rigor(), "{e}");
+        drop(retry);
+        for (t, want) in [(0.3, 1194.45900), (0.5, 1968.33515)] {
+            let made = with_rigor(Rigor::Certified, || offset_backend::shell(&body, &bottom, t)).unwrap_or_else(|e| panic!("{t}: {e}"));
+            assert!(made.validity().is_empty(), "{t}: {:?}", made.validity());
+            let volume = crate::measure(&made).unwrap().volume;
+            assert!((volume - want).abs() < 1e-3, "{t}: {volume} for {want}");
+        }
+    }
+
     /// Two bars of radius `r` and length `h` from one point, the second leaning by `deg`, and a
     /// pick on the outer part of each far end.
     fn merging_bars(deg: f64, r: f64, h: f64) -> (Body, [Vec3; 2]) {

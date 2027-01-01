@@ -1863,6 +1863,38 @@ on there. Where that is refused too, the first refusal is the answer. The thinne
 SolidCraft tries for its message are not made again so, and its fast run leaves this try to the
 certified run.
 
+**A round carried on over a curved face** (`Kernel::with_carried_rounds_joined`,
+`offset_executive/carried_rounds.rs`). A round along a straight edge that runs on over a curved
+face is two faces: a cylinder, and the surface the ball sweeps once it rolls on the curved face.
+They meet in the ball's circle where it first touches that face. A recess whose corner lies just
+before that circle, with its three edges there rounded together, has such a round on each side.
+In an inward shell the corner moves towards the circle. Past it, the corner's edges would run
+between faces that do not meet in the body, and the shell is refused.
+
+On the private copy the cavity is made from, the two faces become one. Its surface is the swept
+one with its net run back along the cylinder: each column's first point goes back straight, square
+to the circle, so the added piece is a cylinder over that circle. Where the columns leave the
+circle straight and alike (a surface of revolution), one piece follows at their own speed. Else a
+short piece first takes the columns over to one speed, in which its control points slide along the
+circle by at most a thousandth of its size, and by no more than takes them a tenth of the tolerance
+off the cylinder. A cylinder carried on at both its ends is first parted along a circle halfway, and
+each half is joined at its own end. The join is made only where
+
+- the swept face has the definition of a round and its neighbour is a cylinder,
+- a face meets both of them in an edge that is not smooth, along which a corner can pass the circle
+  (beside a face that both run smoothly into, the corner already lies past it),
+- the net starts on that circle, within the body's tolerance, and every other corner of the
+  cylinder lies behind it, and
+- the joined face passes `check_face`.
+
+The body itself keeps both faces. The corners of a cavity made so are corners where a curved wall
+touches its neighbours, so the rules for a touching wall hold as well. Such a cavity has fewer
+faces than one made without the join, so it is for a shell refused every other way: `shell_with`
+makes it last (`ShellRules::CarriedRounds`), after the marches going on where branches meet.
+SolidCraft does the same, in a certified run alone and not for the thinner walls it tries for its
+message. A shell that builds without it keeps its result. Where nothing is joined, the try ends
+before it makes an offset. A cavity made in parts (`past_opening.rs`) joins them in each part.
+
 On a closed spline extrusion, a blind bore parallel to the rulings can break through the wall
 at its seam. The edge above the bore floor belongs to the spline and the bore; both uses of
 the edge below the floor belong to the spline alone. When the inward parallel of the old ruling

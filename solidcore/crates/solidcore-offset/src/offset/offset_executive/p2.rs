@@ -7414,6 +7414,15 @@ fn run_shell_offset_closing(
             crate::offset::offset_faces::sharpen_inside_rounds(kernel, &mut source, &open, t)
         })?;
         corners = sharpened.corners;
+        let one_round = kernel.joins_carried_rounds()
+            && super::carried_rounds::join(kernel, &mut source, &open)?;
+        // (nothing joined, the shell would only be made again as it was refused before)
+        if kernel.joins_carried_rounds() && !one_round {
+            return Err(SolidError::invalid_input(
+                "offset::offset_executive::carried_rounds",
+                "no round and its carried-on part are one face",
+            ));
+        }
         let seams = super::spline_seams::clear_crossed_seams(kernel, &mut source, &open, t)?;
         // A closed shell needs the planes too: offset as a net, a flat triangle drawn to a
         // point gives a wall that is too thin beside that point.
@@ -7437,6 +7446,7 @@ fn run_shell_offset_closing(
             || joined
             || trims.is_some()
             || sharpened.changed
+            || one_round
             || seams
             || triangles
             || again)

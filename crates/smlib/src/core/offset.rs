@@ -158,6 +158,14 @@ pub(crate) fn curved_wall_at_four_face_corner(body: &Body) -> Result<bool> {
     ops_as(CALL, &[], offset_error, || body.curved_wall_at_four_face_corner())
 }
 
+/// Whether a round of `body` runs on over a curved face in a face of its own
+/// ([`solidcore_ops::Body::carried_rounds`]).
+pub(crate) fn carried_rounds(body: &Body) -> Result<bool> {
+    const CALL: &str = "carried_rounds";
+    require_finished(CALL, body)?;
+    ops_as(CALL, &[], offset_error, || body.carried_rounds())
+}
+
 /// The parts of the flat ends a shell opens at the faces `open` of `body` (its own order) that are
 /// not open, and whether an inward wall of `wall` can hold no lid over them
 /// ([`solidcore_ops::Body::rest_of_flat_ends`]).

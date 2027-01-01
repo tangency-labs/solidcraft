@@ -43,6 +43,7 @@ use solidcore::offset::filled_holes::fill_narrow_holes;
 use solidcore::offset::offset_executive::by_shell::{
     offset_by_shell, offset_faces_by_shell, shell_by_shell,
 };
+use solidcore::offset::offset_executive::carried_rounds::has_carried_rounds;
 use solidcore::offset::offset_executive::closed_thicken::{
     orient_closed_sheet_outward, thicken_closed_symmetric,
 };
@@ -165,6 +166,16 @@ impl Body {
         read_body("curved_wall_at_four_face_corner", self, |_, b| {
             curved_wall_at_four_face_corner(b)
         })
+    }
+
+    /// Whether a round of this body runs on over a curved face in a face of its own, with a corner
+    /// beside it that can move past the line between the two: only then can
+    /// [`ShellRules::CarriedRounds`] shell it otherwise than [`ShellRules::Usual`].
+    ///
+    /// # Errors
+    /// The kernel's error; [`Error::Internal`] for a body a panic left unfinished.
+    pub fn carried_rounds(&self) -> Result<bool> {
+        read_body("carried_rounds", self, |k, b| has_carried_rounds(k, b, &[]))
     }
 
     /// Whether two faces of this body touch at an end of an edge they meet sharply along, as two
@@ -896,8 +907,9 @@ pub fn shell(body: &Body, order: &Order, open: &[usize], thickness: f64) -> Resu
 /// rules for such a wall ([`ShellRules::TouchingWalls`], solidcore#3776). Where those are refused
 /// too, and a march along a crossing curve turned aside where two branches meet, the shell is made
 /// once more by the usual rules with the marches going on there
-/// ([`crate::session::stepping_over_meetings`], solidcraft#41868). Where that is refused as well,
-/// the first refusal is the answer.
+/// ([`crate::session::stepping_over_meetings`], solidcraft#41868). One refused every way so far is
+/// made last with its carried-on rounds joined ([`ShellRules::CarriedRounds`], solidcraft#45988).
+/// Where that is refused as well, the first refusal is the answer.
 ///
 /// # Errors
 /// Those of [`shell`], the result's under `contract`; under [`Contract::Closed`] a closed
@@ -911,7 +923,7 @@ pub fn shell_with(
 ) -> Result<()> {
     let by = |rules| shell_noted(body, order, open, thickness, contract, rules).map(|_| ());
     let stands = |r: &Result<()>| matches!(r, Ok(()) | Err(Error::Cancelled));
-    let (first, turned_aside) = crate::session::noting_meetings(|| {
+    let (mut first, turned_aside) = crate::session::noting_meetings(|| {
         let left = shells_leaving_a_closing_hair();
         let mut first = by(ShellRules::Usual);
         let invalid = matches!(
@@ -923,11 +935,11 @@ pub fn shell_with(
         }
         crate::session::settling_by(first, || by(ShellRules::TouchingWalls), stands)
     });
-    if !turned_aside {
-        return first;
+    if turned_aside {
+        let over = || crate::session::stepping_over_meetings(|| by(ShellRules::Usual));
+        first = crate::session::settling_by(first, over, stands);
     }
-    let over = || crate::session::stepping_over_meetings(|| by(ShellRules::Usual));
-    crate::session::settling_by(first, over, stands)
+    crate::session::settling_by(first, || by(ShellRules::CarriedRounds), stands)
 }
 
 std::thread_local! {
@@ -957,13 +969,19 @@ pub enum ShellRules {
     /// [`Self::Usual`] refused, and only one that left such a hair
     /// ([`shells_leaving_a_closing_hair`]).
     ClosingHairs,
+    /// With each round and its part carried on over a curved face as one face of the hollow
+    /// ([`Kernel::with_carried_rounds_joined`], solidcraft#45988), and with the rules of
+    /// [`Self::TouchingWalls`]. The hollow has fewer faces then than the usual rules give it, so
+    /// it is for a shell refused every other way.
+    CarriedRounds,
 }
 
 /// [`shell_with`] by one set of `rules`, with what it made otherwise than asked ([`ShellNotes`]).
 ///
 /// # Errors
 /// Those of [`shell_with`]; [`Error::Unsupported`] by [`ShellRules::TouchingWalls`] for a body
-/// they shell as the usual rules do ([`Body::curved_wall_at_four_face_corner`]).
+/// they shell as the usual rules do ([`Body::curved_wall_at_four_face_corner`]), and by
+/// [`ShellRules::CarriedRounds`] for a shell with nothing to join ([`Body::carried_rounds`]).
 pub fn shell_noted(
     body: &Body,
     order: &Order,
@@ -988,6 +1006,12 @@ pub fn shell_noted(
             Ok(f) => f,
             Err(e) => return Ok(Err(e)),
         };
+        let carried = rules == ShellRules::CarriedRounds;
+        if carried && !(thickness < 0.0 && has_carried_rounds(k, b, &open)?) {
+            return Ok(Err(Error::Unsupported(
+                "the rules for a round carried on over a curved face, on a shell with none",
+            )));
+        }
         // (the input's proof taken where the body holds one that stands)
         let expect = Expect::under(k, b, proof, contract)?;
         // a closed manifold body that is no solid (facing in, or invalid) has no inside the
@@ -1029,6 +1053,11 @@ pub fn shell_noted(
         k.narrow_gaps.close(crate::session::gap_closing());
         let made = if touching {
             k.with_touching_wall_rules(|k| shell_brep_full_noted(k, b, thickness, &open))
+        } else if carried {
+            // (joined, the hollow's corners beside the round are where a curved wall touches)
+            k.with_carried_rounds_joined(|k| {
+                k.with_touching_wall_rules(|k| shell_brep_full_noted(k, b, thickness, &open))
+            })
         } else {
             let (made, hair_left) = k.with_closing_hairs(rules == ShellRules::ClosingHairs, |k| {
                 shell_brep_full_noted(k, b, thickness, &open)
@@ -2210,7 +2239,8 @@ pub fn thicken_lifting_exactly(body: &Body, thickness: f64, symmetric: bool) -> 
 /// # Errors
 /// Those of [`thicken`] and [`thicken_by_joints`]; [`Error::Unsupported`] by
 /// [`ShellRules::TouchingWalls`] for a sheet they thicken as the usual rules do
-/// ([`Body::faces_touch_at_edge_end`]), and by [`ShellRules::ClosingHairs`], which are a shell's.
+/// ([`Body::faces_touch_at_edge_end`]), and by [`ShellRules::ClosingHairs`] and
+/// [`ShellRules::CarriedRounds`], which are a shell's.
 pub fn thicken_with(
     body: &Body,
     thickness: f64,
@@ -2248,6 +2278,9 @@ fn thicken_sheet(
         ))),
         ShellRules::ClosingHairs => Ok(Err(Error::Unsupported(
             "the rules for closing hairs, on a sheet: they are a shell's",
+        ))),
+        ShellRules::CarriedRounds => Ok(Err(Error::Unsupported(
+            "the rules for a round carried on over a curved face, on a sheet: they are a shell's",
         ))),
     })?;
     if in_halves.get() {

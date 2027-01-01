@@ -17,6 +17,9 @@
 //!
 //! And a ball and a cone cut flat and opened there, with a wall so thick that the hollow closes
 //! before it reaches the opening (tangency-labs/solidcraft#13704).
+//!
+//! And a recess beside a concave round, its three edges there rounded together, with a wall thicker
+//! than the flat strip between the two is wide (tangency-labs/solidcraft#45988).
 
 #![allow(clippy::disallowed_methods)] // volumes in closed form, not ops geometry
 #![allow(
@@ -32,10 +35,10 @@ mod solidcraft_fixes;
 use solidcore::math::det;
 use solidcore_ops::affine::rotation;
 use solidcore_ops::boolean::boolean;
-use solidcore_ops::sweep::{loft, revolve, Curve};
+use solidcore_ops::sweep::{extrude, loft, revolve, Curve, DraftCorner};
 use solidcore_ops::{
-    make_box, make_cone, make_cylinder, make_sphere, session, shell, Body, BooleanOp, CheckLevel,
-    Contract, Error, OffsetRefusal, Order, PointClass,
+    blend, make_box, make_cone, make_cylinder, make_sphere, session, shell, Blend, Body, BooleanOp,
+    CheckLevel, Contract, Corners, Error, OffsetRefusal, Order, PointClass,
 };
 use solidcore_record::brep::Brep as Record;
 use std::f64::consts::{PI, TAU};
@@ -620,5 +623,254 @@ fn a_cone_with_a_hole_across_it_keeps_its_hollow_below_the_opening() {
             (got - want).abs() < 1e-8 * want,
             "wall {wall}: {got} for {want}"
         );
+    }
+}
+
+/// A plate 10.2 thick with its top at z = 0 and a wall 10 high on it, a concave round of 5 at the
+/// wall's foot that starts at x = `strip`, and a recess 3 deep from x = -6 to 0, `3` to each side of
+/// y = 0 at x = 0, whose sides lean outwards by `lean` degrees. The recess's edge at x = 0 and its two
+/// sides' top edges are rounded by 1 together. With `twice` the same wall, round and strip lie
+/// behind the recess too, mirrored about its middle, and its fourth edge is rounded as well.
+struct BesideARound {
+    strip: f64,
+    lean: f64,
+    twice: bool,
+}
+
+impl BesideARound {
+    const FOOT: f64 = 5.0;
+    const HALF: f64 = 3.0;
+    const LONG: f64 = 6.0;
+    const DEEP: f64 = 3.0;
+    const LOW: f64 = -10.2;
+    const HIGH: f64 = 10.0;
+    const WIDE: f64 = 36.0;
+    const ROUND: f64 = 1.0;
+
+    /// The cosine and the sine of the sides' angle.
+    fn lean(&self) -> (f64, f64) {
+        (
+            det::cos(self.lean.to_radians()),
+            det::sin(self.lean.to_radians()),
+        )
+    }
+
+    fn body(&self) -> Body {
+        let x = self.strip + Self::FOOT;
+        let low = [-30.0, -0.5 * Self::WIDE, Self::LOW];
+        let plate = make_box(low, [x + 30.0, Self::WIDE, -Self::LOW]).unwrap();
+        let size = [8.0, Self::WIDE, Self::HIGH - Self::LOW];
+        let wall = make_box([x, low[1], Self::LOW], size).unwrap();
+        let body = boolean(plate, wall, BooleanOp::Union).unwrap().unwrap();
+        let edge = |b: &Body, at: [f64; 3]| {
+            solidcore_ops::pick::edges(b, &[at], 1e-6)
+                .unwrap()
+                .expect("an edge")[0]
+        };
+        let foot = edge(&body, [x, 0.0, 0.0]);
+        blend(
+            &body,
+            Blend::Round,
+            &[foot],
+            &[Self::FOOT],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let body = if self.twice {
+            let x = -Self::LONG - x;
+            let wall = make_box([x - 8.0, low[1], Self::LOW], size).unwrap();
+            let body = boolean(body, wall, BooleanOp::Union).unwrap().unwrap();
+            let foot = edge(&body, [x, 0.0, 0.0]);
+            blend(
+                &body,
+                Blend::Round,
+                &[foot],
+                &[Self::FOOT],
+                &[],
+                Corners::Filled,
+            )
+            .unwrap();
+            body
+        } else {
+            body
+        };
+        let (cos, sin) = self.lean();
+        let far = Self::HALF + Self::LONG * sin / cos;
+        let corner = [
+            [0.0, -Self::HALF],
+            [0.0, Self::HALF],
+            [-Self::LONG, far],
+            [-Self::LONG, -far],
+        ];
+        let sides: Vec<Curve> = (0..4)
+            .map(|i| {
+                let ([ax, ay], [bx, by]) = (corner[i], corner[(i + 1) % 4]);
+                Curve::Line {
+                    start: [ax, ay, -Self::DEEP],
+                    end: [bx, by, -Self::DEEP],
+                }
+            })
+            .collect();
+        let up = [0.0, 0.0, 1.0];
+        let recess = extrude(
+            &sides,
+            up,
+            Self::DEEP + 1.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        );
+        let body = less(body, recess.unwrap());
+        let middle = 0.5 * (Self::HALF + far);
+        let mut edges = vec![
+            [0.0; 3],
+            [-0.5 * Self::LONG, middle, 0.0],
+            [-0.5 * Self::LONG, -middle, 0.0],
+        ];
+        if self.twice {
+            edges.push([-Self::LONG, 0.0, 0.0]);
+        }
+        let edges: Vec<usize> = edges.into_iter().map(|at| edge(&body, at)).collect();
+        let size = vec![Self::ROUND; edges.len()];
+        blend(&body, Blend::Round, &edges, &size, &[], Corners::Filled).unwrap();
+        body
+    }
+
+    /// The volume of the part with each of its faces but the bottom moved in by `t`.
+    ///
+    /// The recess grows by `t`, with sharp corners. The plate's top falls by `t`, and the foot's
+    /// round keeps its centre and has the radius `5 + t`. A round of the recess's edges keeps the
+    /// centres of its ball, 1 from the recess's side and 1 below the top, and has the radius
+    /// `rho = 1 - t`. Along a line square to the recess's side it takes off the height from the top
+    /// down to the highest of its balls, as far as its contact with the top. Past the corner both
+    /// rounds run on to where they cross, so the lower height of the two is taken off there.
+    /// Integrated with the midpoint rule, `n` lines across a round, set closer towards the recess's
+    /// side, where the height falls as a root. With `twice`, this is done for the half in front of the
+    /// recess's middle, and the plate behind the second wall is added.
+    fn moved_in(&self, t: f64, n: usize) -> f64 {
+        let rho = Self::ROUND - t;
+        // the height of a surface `d` below the top, and where the ball centred at `x` meets the top
+        let level = |x: f64, d: f64| {
+            let (out, r) = ((x - self.strip).max(0.0), Self::FOOT + d);
+            Self::FOOT - (r * r - out * out).sqrt()
+        };
+        let met = |x: f64| x - (x - self.strip).max(0.0) * rho / (Self::FOOT + Self::ROUND);
+        let (cos, sin) = self.lean();
+        let side = Self::HALF * cos + t;
+        let centres = Self::HALF * cos + Self::ROUND;
+        // what a side's round takes off at `across` from y = 0 and `along` the side
+        let by_side = |across: f64, along: f64| {
+            let x_of = |s: f64| s * cos + centres * sin;
+            let (mut low, mut high) = (along - 3.0, along + 3.0);
+            for _ in 0..50 {
+                let s = 0.5 * (low + high);
+                if s + (met(x_of(s)) - x_of(s)) * cos < along {
+                    low = s;
+                } else {
+                    high = s;
+                }
+            }
+            let x = x_of(0.5 * (low + high));
+            if across >= centres + (met(x) - x) * sin {
+                return 0.0;
+            }
+            let half = (rho * rho - (across - centres).powi(2)).max(0.0);
+            let ball = |s: f64| {
+                let up = (half - (s - along).powi(2)).max(0.0).sqrt();
+                level(x_of(s), Self::ROUND) + up
+            };
+            let (mut low, mut high) = (along - half.sqrt(), along + half.sqrt());
+            for _ in 0..60 {
+                let third = (high - low) / 3.0;
+                if ball(low + third) < ball(high - third) {
+                    low += third;
+                } else {
+                    high -= third;
+                }
+            }
+            (level(along * cos + across * sin, t) - ball(0.5 * (low + high))).max(0.0)
+        };
+        let end = met(Self::ROUND);
+        let by_front = |x: f64| {
+            let up = (rho * rho - (x - Self::ROUND).powi(2)).max(0.0).sqrt();
+            (level(x, t) - level(Self::ROUND, Self::ROUND) - up).max(0.0)
+        };
+        let middles = |n: usize| (0..n).map(move |i| (i as f64 + 0.5) / n as f64);
+        let y_of = |across: f64, x: f64| (across - x * sin) / cos;
+        // the top is flat up to the foot's round, then that round's arc up to the wall's side
+        let r = Self::FOOT + t;
+        let back = if self.twice {
+            assert!(self.lean == 0.0, "the two halves are mirrored");
+            -0.5 * Self::LONG
+        } else {
+            -30.0 + t
+        };
+        let plate = (self.strip - back) * (-t - Self::LOW);
+        let under = r * (Self::FOOT - Self::LOW) - 0.25 * PI * r * r;
+        let wall = (8.0 - 2.0 * t) * (Self::HIGH - t - Self::LOW);
+        let mut volume = (plate + under + wall) * (Self::WIDE - 2.0 * t);
+        let from = if self.twice { back } else { -Self::LONG - t };
+        let long = t - from;
+        for p in middles(20_000) {
+            let x = from + long * p;
+            let deep = level(x, t) + Self::DEEP + t;
+            volume -= 2.0 * y_of(side, x) * deep * long / 20_000.0;
+            let x = t + (end - t) * p * p;
+            let wide = (end - t) * 2.0 * p / 20_000.0;
+            volume -= 2.0 * by_front(x) * y_of(side, x) * wide;
+        }
+        // across a side's round, a little past its widest contact
+        let reach = 1.6 * rho;
+        for p in middles(n) {
+            let across = side + reach * p * p;
+            let wide = reach * 2.0 * p / n as f64 / cos;
+            let off = |x: f64| by_side(across, x * cos - y_of(across, x) * sin);
+            for q in middles(2 * n) {
+                volume -= 2.0 * off(from + long * q) * wide * long / (2 * n) as f64;
+            }
+            for q in middles(n) {
+                let x = t + (end - t) * q * q;
+                let step = (end - t) * 2.0 * q / n as f64;
+                volume -= 2.0 * off(x).min(by_front(x)) * wide * step;
+            }
+        }
+        if self.twice {
+            let behind = 30.0 - Self::LONG - self.strip - Self::FOOT - 8.0;
+            volume = 2.0 * volume + behind * (-t - Self::LOW) * (Self::WIDE - 2.0 * t);
+        }
+        volume
+    }
+}
+
+/// solidcraft#45988: the round on a recess's side is carried on over the concave round as a face of
+/// its own. Where the wall is thicker than the strip, the hollow's corner comes to lie beside that
+/// face. Refused before at each of these but the wall of 0.05 and that of 0.3 at 10 degrees, which
+/// build as they did. Between two walls the sides' rounds are carried on at both ends.
+#[test]
+fn a_recess_beside_a_concave_round_is_shelled_by_more_than_the_strip_between_them() {
+    all_fixes();
+    for (strip, lean, twice, walls) in [
+        (0.2, 0.0, false, &[0.21, 0.5, 0.75][..]),
+        (0.2, 10.0, false, &[0.05, 0.3]),
+        (0.2, -5.0, false, &[0.5]),
+        (0.6, 30.0, false, &[0.3]),
+        (0.2, 0.0, true, &[0.5]),
+    ] {
+        let part = BesideARound { strip, lean, twice };
+        let whole = part.moved_in(0.0, 80);
+        let bottom = [-29.0, 0.0, BesideARound::LOW];
+        for &t in walls {
+            let body = part.body();
+            assert!((body.volume(1e-8).unwrap() - whole).abs() < 2e-3);
+            let order = body.to_record().unwrap().1;
+            let open = body.face_at(&order, bottom, 1e-3).unwrap().expect("a face");
+            let what = format!("strip {strip}, lean {lean}, twice {twice}, wall {t}");
+            shell(&body, &order, &[open], -t).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let report = body.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{what}: {}", report.text);
+            let (got, want) = (body.volume(1e-8).unwrap(), whole - part.moved_in(t, 80));
+            assert!((got - want).abs() < 2e-3, "{what}: {got} for {want}");
+        }
     }
 }

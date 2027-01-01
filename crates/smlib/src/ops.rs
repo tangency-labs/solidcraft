@@ -1043,7 +1043,8 @@ impl Brep {
 
     /// [`Brep::shell_faces`], with what the shell made otherwise than asked: nothing for most
     /// shells. The offset is made by `rules`; [`crate::ShellRules::TouchingWalls`] is for a shell the usual
-    /// rules refused on a body with [`Brep::curved_wall_at_four_face_corner`].
+    /// rules refused on a body with [`Brep::curved_wall_at_four_face_corner`], and
+    /// [`crate::ShellRules::CarriedRounds`] for one refused by those too on a body with [`Brep::carried_rounds`].
     pub fn shell_faces_noted(&self, open: &[usize], thickness: f64, rules: crate::ShellRules) -> Result<(Brep, crate::ShellNotes)> {
         let mut notes = crate::ShellNotes::default();
         let r = core::offset::shell_faces(self.core(), open, thickness, rules).map(|(made, said)| {
@@ -1058,6 +1059,12 @@ impl Brep {
     /// [`crate::ShellRules::TouchingWalls`] shell it otherwise than the usual rules.
     pub fn curved_wall_at_four_face_corner(&self) -> Result<bool> {
         core::offset::curved_wall_at_four_face_corner(self.core())
+    }
+
+    /// Whether a round of this body runs on over a curved face in a face of its own, with a corner
+    /// beside it: only then can [`crate::ShellRules::CarriedRounds`] shell it otherwise than the usual rules.
+    pub fn carried_rounds(&self) -> Result<bool> {
+        core::offset::carried_rounds(self.core())
     }
 
     /// The flat faces that are parts of the ends opened by the faces at the given indices in this

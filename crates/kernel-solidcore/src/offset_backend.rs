@@ -566,7 +566,33 @@ pub(crate) fn shell_noted(b: &Body, open: &[Vec3], thickness: f64) -> Result<(Bo
             Box::new((crate::failure::remember(error, code), failure))
         })
     };
-    let ((r, h), notes) = match settled(first) {
+    // After every other way, a body with a round that runs on over a curved face is shelled with the
+    // two faces of that round as one face of the hollow (#45988): a corner beside the round can move
+    // past the line between them. Such a hollow has fewer faces than the one any other way gives, which
+    // later features of a saved design name, so what builds without it keeps its body. Not for the
+    // thinner walls a refusal tries; a fast run leaves it to the certified run, as above.
+    let with_carried_rounds = |first: std::result::Result<_, ShellRefusal>| -> Result<std::result::Result<_, ShellRefusal>> {
+        // (a body the check refuses has no kernel refusal beside it)
+        let for_want_of_room = first.as_ref().err().and_then(|refusal| refusal.1.as_ref()).is_some_and(|e| !room_was_left(e));
+        if stands(&first) || for_want_of_room {
+            return Ok(first);
+        }
+        match tagged.carried_rounds() {
+            Ok(true) => {}
+            Err(e) if crate::smlib_stopped(&e) => return Err(failed("shell", "carried-on rounds", e)),
+            Ok(false) | Err(_) => return Ok(first),
+        }
+        if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
+            crate::rigor::worded_by_rigor();
+            return Ok(first);
+        }
+        let code = first.as_ref().err().and_then(|refusal| crate::failure::code_for(&refusal.0));
+        Ok(solidcore_ops::session::settling_by(first, || by(thickness, ShellRules::CarriedRounds), stands).map_err(|refusal| {
+            let (error, failure) = *refusal;
+            Box::new((crate::failure::remember(error, code), failure))
+        }))
+    };
+    let ((r, h), notes) = match with_carried_rounds(settled(first))? {
         Ok(done) => done,
         Err(refusal) => {
             let (first, failure) = *refusal;

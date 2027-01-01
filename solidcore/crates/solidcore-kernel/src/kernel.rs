@@ -1629,6 +1629,11 @@ pub struct Caches {
     /// ([`Kernel::with_touching_wall_rules`]); every shell that builds without them keeps its
     /// result. A [`Cell`] as [`Self::refit_raising_trims`]. Crate-private: not a kernel option.
     pub(crate) touching_wall_rules: Cell<bool>,
+    /// Not upstream (tangency-labs/solidcraft#45988): whether a shell makes its hollow with each
+    /// round and its part carried on over a curved face as one face
+    /// ([`Kernel::with_carried_rounds_joined`]). A [`Cell`] as [`Self::refit_raising_trims`].
+    /// Crate-private: not a kernel option.
+    pub(crate) carried_rounds_joined: Cell<bool>,
     /// Not upstream (tangency-labs/solidcraft#38310): whether a round is run on past an end
     /// where a curved side comes back, and whether one was ([`Kernel::with_rim_reach`]).
     /// [`Cell`]s as [`Self::refit_raising_trims`]. Crate-private: not a kernel option.
@@ -1686,6 +1691,7 @@ impl Default for Caches {
             loose_vertex_reach: Cell::new(false),
             leaning_walls_apart: Cell::new(false),
             touching_wall_rules: Cell::new(false),
+            carried_rounds_joined: Cell::new(false),
             no_rim_reach: Cell::new(false),
             took_rim_reach: Cell::new(false),
             loft_walls_remade: Cell::new(false),
@@ -1721,6 +1727,7 @@ impl Caches {
             loose_vertex_reach: Cell::new(self.loose_vertex_reach.get()),
             leaning_walls_apart: Cell::new(self.leaning_walls_apart.get()),
             touching_wall_rules: Cell::new(self.touching_wall_rules.get()),
+            carried_rounds_joined: Cell::new(self.carried_rounds_joined.get()),
             no_rim_reach: Cell::new(self.no_rim_reach.get()),
             trace_ends: self.trace_ends.clone(),
             side_pieces: self.side_pieces.clone(),
@@ -5288,6 +5295,23 @@ impl Kernel {
         let r = f(self);
         self.caches.touching_wall_rules.set(held);
         r
+    }
+
+    /// Runs `f` with shells making their hollow with each round and its part carried on over a
+    /// curved face as one face ([`Caches::carried_rounds_joined`]), then restores the previous
+    /// mode, whether `f` returns a result or an error. The hollow has fewer faces then than one
+    /// made without it, so it is for a shell refused every other way.
+    pub fn with_carried_rounds_joined<T>(&mut self, f: impl FnOnce(&mut Kernel) -> T) -> T {
+        let held = self.caches.carried_rounds_joined.replace(true);
+        let r = f(self);
+        self.caches.carried_rounds_joined.set(held);
+        r
+    }
+
+    /// Whether a shell joins its carried-on rounds ([`Kernel::with_carried_rounds_joined`]).
+    #[must_use]
+    pub fn joins_carried_rounds(&self) -> bool {
+        self.caches.carried_rounds_joined.get()
     }
 
     /// Whether an offset takes the rules of [`Kernel::with_touching_wall_rules`].
