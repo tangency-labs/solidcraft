@@ -60,13 +60,12 @@ fn seats(ir: &CadIr) -> BTreeMap<String, FinitePoint3> {
     let mut stay: HashSet<&str> = HashSet::new();
     for edge in &ir.geometry.edges {
         let ends: Vec<&str> = edge.vertices().map(|v| v.as_str()).collect();
-        if let [a, b] = ends.as_slice() {
-            if a != b
-                && let (Some((_, p)), Some((_, q))) = (seats.get(a), seats.get(b))
-                && at(&model, a).is_some_and(|(_, own)| distance(*p, *q) <= own)
-            {
-                stay.extend([a, b]);
-            }
+        if let [a, b] = ends.as_slice()
+            && a != b
+            && let (Some((_, p)), Some((_, q))) = (seats.get(a), seats.get(b))
+            && at(&model, a).is_some_and(|(_, own)| distance(*p, *q) <= own)
+        {
+            stay.extend([a, b]);
         }
     }
     let mut moved: BTreeMap<String, FinitePoint3> = BTreeMap::new();
