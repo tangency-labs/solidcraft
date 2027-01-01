@@ -2223,9 +2223,10 @@ impl BSplineCurve {
     }
 
     /// Search for the minimum radius over the natural interval with the splitter's
-    /// threshold and spacing ([`bounded_scale`]). The derivative check's end criterion
-    /// also identifies whether the minimum is at an end (within `EFF_ZERO` scaled
-    /// by the interval).
+    /// threshold and spacing ([`bounded_scale`]). A stationary minimum at an end can
+    /// be returned just inside the interval. Treat it as an end turn only if the
+    /// entire intervening arc is proved to fit in one vertex zone. The cut still
+    /// has to preserve the curve and every piece must clear its own threshold.
     fn small_radius(&self, k: &Kernel) -> Result<SmallRadius> {
         let domain = self.natural_interval();
         let request = BoundingBoxRequest {
@@ -2257,12 +2258,48 @@ impl BSplineCurve {
             return Ok(SmallRadius::Nowhere);
         }
         let t = first.param(0)?;
-        let (on_end, other) = domain.is_value_on_boundary(t, EFF_ZERO * (1.0 + domain.length()));
-        Ok(match on_end {
-            false => SmallRadius::Elsewhere,
-            true if other == domain.max() => SmallRadius::End(0),
-            true => SmallRadius::End(1),
-        })
+        let (end, lo, hi) = if t < domain.mid() {
+            (0, domain.min(), t)
+        } else {
+            (1, t, domain.max())
+        };
+        let zone = zone_tol_3d(k, SmallTopoType::NormalSize);
+        if hi - lo < EFF_ZERO * (1.0 + domain.length())
+            || (self.end_has_min_radius(end, tol)?
+                && super::trim_image::sliver_within_space(k, self, lo, hi, zone)?)
+        {
+            Ok(SmallRadius::End(end))
+        } else {
+            Ok(SmallRadius::Elsewhere)
+        }
+    }
+
+    /// Whether end `end` (`0`: start, `1`: end) itself is a local minimum of the radius of
+    /// curvature below `tol` (not strictly decreasing moving into the domain). Distinguishes a
+    /// stationary endpoint minimum whose solver hit landed slightly inside the domain from a
+    /// genuine interior turn beside the endpoint.
+    fn end_has_min_radius(&self, end: usize, tol: f64) -> Result<bool> {
+        let domain = self.natural_interval();
+        let t_end = if end == 0 { domain.min() } else { domain.max() };
+        let mut pv = [Vec3::ZERO; 4];
+        self.evaluate_into(t_end, end != 0, false, &mut pv)?;
+        let [_, v, a, j] = pv;
+        let b = v.length();
+        if b <= EFF_ZERO {
+            return Ok(false);
+        }
+        let cross = v.cross(a);
+        let denom = cross.length();
+        if denom <= EFF_ZERO * b * b * b {
+            return Ok(false);
+        }
+        let r_end = b * b * b / denom;
+        if r_end.partial_cmp(&tol) != Some(std::cmp::Ordering::Less) {
+            return Ok(false);
+        }
+        let dln_r = 3.0 * v.dot(a) / (b * b) - cross.dot(v.cross(j)) / (denom * denom);
+        let inward_dln_r = if end == 0 { dln_r } else { -dln_r };
+        Ok(inward_dln_r.is_finite() && inward_dln_r >= -EFF_ZERO_SQRT)
     }
 
     /// This curve cut in two where the longest piece at end `end` (0: the start, 1: the

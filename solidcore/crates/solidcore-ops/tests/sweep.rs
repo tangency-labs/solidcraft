@@ -10497,6 +10497,314 @@ fn an_extruded_plate_with_uneven_touching_holes_is_valid() {
     }
 }
 
+fn sliver_cubic(points: [[f64; 2]; 4]) -> Curve {
+    Curve::Nurbs {
+        degree: 3,
+        points: points.map(|[x, y]| [x, y, 0.0, 1.0]).to_vec(),
+        knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+    }
+}
+
+fn check_sliver(profile: &[Curve], expected: f64) -> usize {
+    let b = extrude(profile, Z, 10.0, 0.0, DraftCorner::Tangent, true).unwrap();
+    // The engine checks the saved form, where an extrusion is a spline patch.
+    let (record, _) = b.to_record().unwrap();
+    let (saved, _) = Body::from_record(&record, true).unwrap();
+    for body in [b, saved] {
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{profile:?}: {}", report.text);
+        let v = body.volume(1e-9).unwrap();
+        assert!(rel(v, expected) < 1e-6, "{profile:?}: {v} vs {expected}");
+    }
+    record.faces.len()
+}
+
+#[test]
+fn extrude_two_spline_sliver() {
+    rig_fixes();
+    let profile = [
+        sliver_cubic([
+            [-12.7264, 17.0668],
+            [-13.2732, 17.2701],
+            [-13.5364, 17.3792],
+            [-13.5312, 17.3829],
+        ]),
+        sliver_cubic([
+            [-13.5312, 17.3829],
+            [-13.5261, 17.3866],
+            [-13.2526, 17.2849],
+            [-12.7264, 17.0668],
+        ]),
+    ];
+    // In units of 0.0001 mm, integrating x(t)y'(t) on both cubics gives
+    // -44_215_677 / 60 square units. Take the absolute area times the height.
+    for mut curves in [reversed(profile.to_vec()), profile.to_vec()] {
+        for _ in 0..2 {
+            let faces = check_sliver(&curves, 44_215_677.0 / 60.0 * 1e-8 * 10.0);
+            assert_eq!(faces, 4, "two intact spline walls and their caps");
+            curves.reverse();
+        }
+    }
+}
+
+/// Split x = a t(1-t)(1-2t), y = 4 h t(1-t) at t = 1/2. The width is
+/// a/(3 sqrt(3)), the half angle at the origin has tangent a/(4 h),
+/// and integrating x dy gives 2 a h / 15. The other end is a smooth turn.
+#[test]
+fn symmetric_spline_slivers_extrude_at_shallow_angles() {
+    rig_fixes();
+    for (i, (width, angle)) in [
+        (0.015, 1.0_f64),
+        (0.05, 1.5),
+        (0.15, 1.5),
+        (0.5, 1.5),
+        (1.5, 1.5),
+        (0.015, 1.5),
+        (0.15, 2.0),
+        (1.5, 2.6),
+        (0.015, 5.0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let a = 3.0 * 3.0_f64.sqrt() * width;
+        let h = a / (4.0 * det::tan(angle.to_radians() / 2.0));
+        let half = |x| {
+            [
+                [0.0, 0.0],
+                [x / 6.0, 2.0 * h / 3.0],
+                [x / 12.0, h],
+                [0.0, h],
+            ]
+        };
+        let place = |[x, y]: [f64; 2]| {
+            if i % 2 == 0 {
+                [x, y]
+            } else {
+                [17.0 + 0.6 * x - 0.8 * y, -21.0 + 0.8 * x + 0.6 * y]
+            }
+        };
+        let check = |front: [[f64; 2]; 4], mut back: [[f64; 2]; 4], area: f64| {
+            back.reverse();
+            let mut curves = vec![
+                sliver_cubic(front.map(place)),
+                sliver_cubic(back.map(place)),
+            ];
+            // Vary winding and starting vertex independently of placement.
+            if i & 2 != 0 {
+                curves = reversed(curves);
+            }
+            if i & 4 != 0 {
+                curves.reverse();
+            }
+            check_sliver(&curves, 10.0 * area);
+        };
+        check(half(a), half(-a), 2.0 * a * h / 15.0);
+
+        // Two shallow ends: x = ±2 w t(1-t), y = length * t.
+        let length = 2.0 * width / det::tan(angle.to_radians() / 2.0);
+        let bow = |w| {
+            [
+                [0.0, 0.0],
+                [2.0 * w / 3.0, length / 3.0],
+                [2.0 * w / 3.0, 2.0 * length / 3.0],
+                [0.0, length],
+            ]
+        };
+        check(bow(width), bow(-width), 2.0 * width * length / 3.0);
+    }
+}
+
+#[test]
+fn extrude_refuses_invalid_spline_slivers() {
+    rig_fixes();
+    let arch = [[0., 0.], [1., 1.], [2., 1.], [3., 0.]];
+    // The last pair crosses at x = 1, leaving unequal lobes and a nonzero signed area.
+    for (a, mut b) in [
+        (arch, arch),
+        ([[0., 0.]; 4], [[0., 0.]; 4]),
+        (arch, [[0., 0.], [1., 2.], [2., -1.], [3., 0.]]),
+    ] {
+        b.reverse();
+        let curves = [sliver_cubic(a), sliver_cubic(b)];
+        assert!(extrude(&curves, Z, 10., 0., DraftCorner::Tangent, true).is_err());
+    }
+
+    // The two sides have the same y(t) when traced from the origin. Their
+    // x difference changes sign at t = 2/3 (y ≈ 17.7778), or 3/5 when the
+    // return side starts half as wide. Both turn sharply enough to split.
+    let a = sliver_cubic([
+        [0., 0.],
+        [-0.0698138, 13.33333],
+        [0.0349069, 20.],
+        [0., 20.],
+    ]);
+    for x in [0.0698138, 0.0349069] {
+        let b = sliver_cubic([[0., 20.], [-0.0349069, 20.], [x, 13.33333], [0., 0.]]);
+        let pair = vec![a.clone(), b];
+        for mut curves in [pair.clone(), reversed(pair)] {
+            for _ in 0..2 {
+                assert!(matches!(
+                    extrude(&curves, Z, 10., 0., DraftCorner::Tangent, true),
+                    Err(Error::Argument)
+                ));
+                curves.reverse();
+            }
+        }
+    }
+}
+
+/// De Casteljau subdivision changes only how many edges describe the profile.
+fn quarter_split([a, b, c, d]: [[f64; 2]; 4]) -> [Curve; 2] {
+    let mix = |p: [f64; 2], q: [f64; 2]| std::array::from_fn(|i| (3.0 * p[i] + q[i]) / 4.0);
+    let (ab, bc, cd) = (mix(a, b), mix(b, c), mix(c, d));
+    let (abc, bcd) = (mix(ab, bc), mix(bc, cd));
+    let joint = mix(abc, bcd);
+    [
+        sliver_cubic([a, ab, abc, joint]),
+        sliver_cubic([joint, bcd, cd, d]),
+    ]
+}
+
+const CROSSED_A: [[f64; 2]; 4] = [
+    [0., 0.],
+    [-0.0698138, 13.33333],
+    [0.0349069, 20.],
+    [0., 20.],
+];
+const CROSSED_B: [[f64; 2]; 4] = [
+    [0., 20.],
+    [-0.0349069, 20.],
+    [0.0698138, 13.33333],
+    [0., 0.],
+];
+
+#[test]
+fn revolve_refuses_crossed_spline_sides() {
+    rig_fixes();
+    let pair = [sliver_cubic(CROSSED_A), sliver_cubic(CROSSED_B)];
+    for angle in [TAU, FRAC_PI_2] {
+        assert!(matches!(
+            revolve(&pair, [-50., 0., 0.], [0., 1., 0.], angle, true),
+            Err(Error::Argument)
+        ));
+    }
+}
+
+#[test]
+fn extrude_refuses_crossed_spline_pieces_and_interleaved_hole() {
+    rig_fixes();
+    let pair = [sliver_cubic(CROSSED_A), sliver_cubic(CROSSED_B)];
+    for (draft, cap) in [(0., false), (0.5_f64.to_radians(), true)] {
+        assert!(matches!(
+            extrude(&pair, Z, 10., draft, DraftCorner::Tangent, cap),
+            Err(Error::Argument)
+        ));
+    }
+    let [a, b] = quarter_split(CROSSED_A);
+    let [c, d] = quarter_split(CROSSED_B);
+    let mut hole = square(-15., -5., 30., 0.);
+    hole.insert(1, sliver_cubic(CROSSED_A));
+    hole.insert(4, sliver_cubic(CROSSED_B));
+    for profile in [
+        vec![a.clone(), b.clone(), sliver_cubic(CROSSED_B)],
+        vec![a, b, c, d],
+        hole,
+    ] {
+        assert!(matches!(
+            extrude(&profile, Z, 10., 0., DraftCorner::Tangent, true),
+            Err(Error::Argument)
+        ));
+    }
+}
+
+/// Two sides that cross a hair after the point they share still enclose what they are drawn
+/// round. By hand, from the integrals of the two curves: the area is 79.67871 mm², and its
+/// moment about x = 0 times 2 pi, the volume of the ring, 34,155.0662 mm³.
+#[test]
+fn a_profile_that_crosses_beside_a_corner_keeps_its_volume() {
+    rig_fixes();
+    let profile = [
+        sliver_cubic([
+            [80.0, 0.0],
+            [74.257038, 3.386291],
+            [60.456366, -7.198899],
+            [62.674808, 9.991882],
+        ]),
+        Curve::Line {
+            start: [62.674808, 9.991882, 0.0],
+            end: [80.0, 0.0, 0.0],
+        },
+    ];
+    let body = extrude(&profile, Z, 10.0, 0.0, DraftCorner::Tangent, true).unwrap();
+    let volume = body.volume(1e-9).unwrap();
+    assert!(rel(volume, 796.7871) < 1e-6, "{volume}");
+    // the walls alone are kept as well
+    extrude(&profile, Z, 10.0, 0.0, DraftCorner::Tangent, false).unwrap();
+    for angle in [TAU, FRAC_PI_2] {
+        let body = revolve(&profile, [0.0; 3], [0.0, 1.0, 0.0], angle, true).unwrap();
+        let volume = body.volume(1e-9).unwrap();
+        assert!(rel(volume, 34_155.066_2 * angle / TAU) < 1e-6, "{volume}");
+    }
+}
+
+#[test]
+fn extrude_and_revolve_split_spline_sliver() {
+    rig_fixes();
+    // The symmetric cubic above has area 2 a h / 15 and centroid on x = 0.
+    // Its centroid travels 50 times the angle when revolved about x = -50.
+    let (a, h) = (0.7, 20.);
+    let area = 2. * a * h / 15.;
+    let side = [[0., 0.], [a / 6., 2. * h / 3.], [a / 12., h], [0., h]];
+    let mut back = side.map(|[x, y]| [-x, y]);
+    back.reverse();
+    let [first, last] = quarter_split(side);
+    let profile = [first, last, sliver_cubic(back)];
+    check_sliver(&profile, 10. * area);
+    for angle in [TAU, FRAC_PI_2] {
+        let body = revolve(&profile, [-50., 0., 0.], [0., 1., 0.], angle, true).unwrap();
+        assert!(body.check(CheckLevel::All).unwrap().is_valid());
+        let volume = body.volume(1e-9).unwrap();
+        assert!(rel(volume, 50. * angle * area) < 1e-6, "{volume}");
+    }
+}
+
+#[test]
+fn extrude_touching_hole_at_interior_spline_knot() {
+    rig_fixes();
+    let outer = Curve::Nurbs {
+        degree: 1,
+        points: vec![
+            [0.0, 0.0, 0.0, 1.0],
+            [10.0, 0.0, 0.0, 1.0],
+            [10.0, 6.0, 0.0, 1.0],
+            [0.0, 6.0, 0.0, 1.0],
+            [0.0, 3.0, 0.0, 1.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        knots: vec![0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 6.0],
+    };
+    let hole = [
+        Curve::Line {
+            start: [0.0, 3.0, 0.0],
+            end: [2.0, 2.5, 0.0],
+        },
+        Curve::Line {
+            start: [2.0, 2.5, 0.0],
+            end: [2.0, 3.5, 0.0],
+        },
+        Curve::Line {
+            start: [2.0, 3.5, 0.0],
+            end: [0.0, 3.0, 0.0],
+        },
+    ];
+    let profile = [outer, hole[0].clone(), hole[1].clone(), hole[2].clone()];
+    let body = extrude(&profile, Z, 2.0, 0.0, DraftCorner::Tangent, true).unwrap();
+    assert!(body.check(CheckLevel::All).unwrap().is_valid());
+    let volume = body.volume(1e-9).unwrap();
+    assert!(rel(volume, 118.0) < 1e-6, "{volume}");
+}
+
 /// #41732: a closed profile (two lines and a cubic) swept along a cubic edge is the same solid
 /// from whichever corner its loop is drawn. The wall is skinned over the whole loop, so its two
 /// ends meet at that corner: a sample a rounding past the loop's end gave the last end another

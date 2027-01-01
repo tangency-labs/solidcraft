@@ -29415,3 +29415,115 @@ fn a_set_screw_in_a_hole_into_a_cross_bore_follows_the_plate() {
     let z = joint["a"]["frame"]["origin"][2].as_f64().unwrap_or(f64::NAN);
     assert!((z - 8.0).abs() < 1e-6, "the screw stays at z = {z}");
 }
+
+#[test]
+fn extrude_two_spline_sliver() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"S"}));
+    for points in [
+        [[-12.7264, 17.0668], [-13.2732, 17.2701], [-13.5364, 17.3792], [-13.5312, 17.3829]],
+        [[-13.5312, 17.3829], [-13.5261, 17.3866], [-13.2526, 17.2849], [-12.7264, 17.0668]],
+    ] {
+        run(&mut s, "sketch.spline.control_point", json!({"points":points,"degree":3}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"S","distance":10,"body_name":"B","operation":"new"}));
+    // The two cubic Béziers enclose |∮ x dy| = 0.0073692795 mm².
+    let v = volume(&mut s);
+    assert!(rel(v, 0.073_692_795) < 1e-6, "{v}");
+}
+
+/// Two splines that cross a hair after the corner they leave and again at x = 2.238 enclose two
+/// areas, 0.15159 and 27.58488 mm² by the integrals of the curves: both are extruded.
+#[test]
+fn splines_that_cross_beside_their_corner_and_again_extrude_to_both_areas() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"S"}));
+    for points in
+        [[[0.0, 0.0], [0.028_536_9, 0.056_943_9], [18.0, 7.0248], [30.0, 0.0]], [[30.0, 0.0], [18.0, 2.934], [1.485_554_9, 1.446_893], [0.0, 0.0]]]
+    {
+        run(&mut s, "sketch.spline.control_point", json!({"points":points,"degree":3}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"S","distance":14.8214,"body_name":"B","operation":"new"}));
+    let v = volume(&mut s);
+    assert!(rel(v, 411.0933) < 1e-4, "{v}");
+}
+
+/// The same where the second area is a sliver, 0.00014 mm² beside 2.24448 mm², both by the integrals of
+/// the curves: the hair cut off at the corner is a ten-thousandth of the sliver, and it is extruded too.
+#[test]
+fn a_sliver_beside_a_crossed_corner_is_extruded_with_the_rest() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"S"}));
+    for points in [
+        [[0.0, 0.0], [0.014837, 0.019921], [4.188773, 1.835583], [6.981288, 0.0]],
+        [[6.981288, 0.0], [4.188773, 0.629988], [0.257716, 0.199514], [0.0, 0.0]],
+    ] {
+        run(&mut s, "sketch.spline.control_point", json!({"points":points,"degree":3}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"S","distance":12.343,"body_name":"B","operation":"new"}));
+    // Without the sliver it is 27.703660, 6.4e-5 less.
+    let v = volume(&mut s);
+    assert!(rel(v, 27.705_434) < 1e-6, "{v}");
+}
+
+/// A box whose top is drawn twice with two shallowly crossing splines extrudes whole (including
+/// the small slivers between the two tops) when all profiles are extruded together.
+#[test]
+fn double_top_box_with_shallow_crossing_splines_extrudes_whole() {
+    let cases = [
+        (
+            [[0.0, 10.269388], [10.0, 13.062067], [20.0, 15.83253], [30.0, 9.61106]],
+            [[0.0, 10.269388], [10.046432, 13.094464], [20.030927, 15.785512], [30.0, 9.61106]],
+            731.668,
+        ),
+        (
+            [[0.0, 11.156517], [10.0, 15.68261], [20.0, 16.489406], [30.0, 10.843251]],
+            [[0.0, 11.156517], [9.984944, 15.648272], [19.969243, 16.507815], [30.0, 10.843251]],
+            812.576,
+        ),
+    ];
+    for (top1, top2, expected) in cases {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane":"XY","name":"S"}));
+        run(&mut s, "sketch.line", json!({"points":[[0.0, top1[0][1]], [0.0, 0.0], [30.0, 0.0], [30.0, top1[3][1]]]}));
+        run(&mut s, "sketch.spline.control_point", json!({"points":top1,"degree":3}));
+        run(&mut s, "sketch.spline.control_point", json!({"points":top2,"degree":3}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch":"S","distance":2,"body_name":"B","operation":"new"}));
+        let v = volume(&mut s);
+        assert!((v - expected).abs() < 0.01, "expected ~{expected}, got {v}");
+    }
+}
+
+/// A cubic turning sharply beside its end (`(0,0) (L/2,0) (L,0) (L,h)`) is not split at the
+/// endpoint, so cutting it into a plate or joining it onto a plate keeps a closed solid.
+#[test]
+fn cubic_turning_sharply_beside_its_end_cuts_and_joins_plate() {
+    let cases = [(10.0, &[0.0025, 0.00275, 0.003][..]), (24.0, &[0.0043, 0.0048, 0.0053][..])];
+    for (len, hs) in cases {
+        for &h in hs {
+            let area = 5.0 * len - len * h / 8.0;
+            for (op, dist, sign) in [("cut", 2.0, -1.0), ("join", 5.0, 1.0)] {
+                let mut s = Session::default();
+                let plate_v = (len + 20.0) * 20.0 * 10.0;
+                run(
+                    &mut s,
+                    "solid.box",
+                    json!({"length":len + 20.0,"width":20.0,"height":10.0,"corner":[-10.0, -5.0, -10.0],"operation":"new","body_name":"P"}),
+                );
+                run(&mut s, "sketch.create", json!({"plane":"XY","name":"S"}));
+                run(&mut s, "sketch.spline.control_point", json!({"points":[[0.0, 0.0], [len * 0.5, 0.0], [len, 0.0], [len, h]],"degree":3}));
+                run(&mut s, "sketch.line", json!({"points":[[len, h], [len, 5.0], [0.0, 5.0], [0.0, 0.0]]}));
+                run(&mut s, "sketch.finish", json!({}));
+                let direction = if op == "cut" { "reverse" } else { "positive" };
+                run(&mut s, "solid.extrude", json!({"sketch":"S","distance":dist,"direction":direction,"operation":op,"target":"P"}));
+                let expected = plate_v + sign * dist * area;
+                let v = volume(&mut s);
+                assert!(rel(v, expected) < 1e-5, "L={len} h={h} {op}: expected {expected}, got {v}");
+            }
+        }
+    }
+}

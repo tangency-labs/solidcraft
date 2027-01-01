@@ -424,15 +424,16 @@ fn a_new_loft_between_coaxial_circles_is_round_and_a_saved_one_stays_as_it_was()
     near(size(&mut again, "Anew"), PI * (33.25 + c * 5.0 / 21.0), "made again");
 }
 
-/// Lofts 0.69.0 builds, whose sections spaced by points on them give no valid body: the walls of
-/// the solids `Gaping` and `Sharp` gape at their edges, `Kinked` has a kink, `Inside out` has no
-/// volume (which no check said), and the skin of `Sheet` gets a weight that is not positive. Each
-/// is then made with the spacing of before #33625, so it is what 0.69.0 made: its volume (mm3; the
-/// sheet's area, mm2) is that release's own, as the walls have no closed form. A section of three
-/// points is an arc through them at its height, closed by its chord in the solids; of two, a
-/// line. `Kinked` and `Inside out` go through circles. The walls of `Sharp` meet at a shallow
-/// angle, and beside their edges cross by 0.0003 mm: it is still not taken for a solid that passes
-/// through itself.
+/// Lofts 0.69.0 builds, whose sections spaced by points on them give no valid body: `Kinked` has
+/// a kink, `Inside out` has no volume (which no check said), and the skin of `Sheet` gets a weight
+/// that is not positive. Each of those is then made with the spacing of before #33625, so it is
+/// what 0.69.0 made: its volume (mm3; the sheet's area, mm2) is that release's own, as the walls
+/// have no closed form. `Gaping` and `Sharp` now build cleanly with the new spacing once clamped
+/// spline boundary gaps are measured without a wrong local minimum, and every shared edge of both
+/// is verified to lie on both adjacent walls. A section of three points is an arc through them at
+/// its height, closed by its chord in the solids; of two, a line. `Kinked` and `Inside out` go
+/// through circles. The walls of `Sharp` meet at a shallow angle, and beside their edges cross by
+/// 0.0003 mm: it is still not taken for a solid that passes through itself.
 #[test]
 fn a_loft_the_new_spacing_cannot_make_is_made_with_the_old_one() {
     type Section = (f64, &'static [[f64; 2]]);
@@ -445,7 +446,7 @@ fn a_loft_the_new_spacing_cannot_make_is_made_with_the_old_one() {
                 (0.99, &[[17.14, -2.69], [19.54, 5.3], [17.14, 13.29]]),
                 (2.61, &[[37.88, -21.44], [54.15, -3.28], [37.88, 14.88]]),
             ],
-            290.15148666096314,
+            290.78460913727235,
         ),
         (
             "Sharp",
@@ -454,7 +455,7 @@ fn a_loft_the_new_spacing_cannot_make_is_made_with_the_old_one() {
                 (10.0, &[[514.8, -5.6], [515.3, -1.6], [514.8, 2.4]]),
                 (20.0, &[[495.8, -3.7], [510.7, -0.5], [495.8, 2.7]]),
             ],
-            2057.489316998236,
+            2016.3242916172187,
         ),
         (
             "Sheet",
@@ -517,8 +518,29 @@ fn a_loft_the_new_spacing_cannot_make_is_made_with_the_old_one() {
         for &(body, made) in &made {
             assert!(measured(s, &format!("{body} loft")), "{body} is a new loft");
             close(size(s, body), made, body);
-            let check = solidcraft_kernel::validity(&s.world_state().unwrap().body(body).unwrap().body);
+            let state = s.world_state().unwrap();
+            let brep = &state.body(body).unwrap().body;
+            let check = solidcraft_kernel::validity(brep);
             assert!(check.ok(), "{body}: {check:?}");
+            if matches!(body, "Gaping" | "Sharp") {
+                let q = solidcraft_kernel::query::Query::of(brep);
+                let edges = brep.edge_faces_and_points();
+                assert!(!edges.is_empty(), "{body} has edges");
+                for (edge_idx, (faces, pts)) in edges.iter().enumerate() {
+                    assert_eq!(faces.len(), 2, "{body} edge {edge_idx} shared by two walls");
+                    for &face in faces {
+                        for &pt in pts {
+                            let uv = q
+                                .face_uv(face as usize, pt, 1e-3)
+                                .unwrap_or_else(|| panic!("{body} edge {edge_idx} point {pt:?} not within 1e-3 mm of face {face}"));
+                            let on_face = q.face_point(face as usize, uv).unwrap();
+                            let [dx, dy, dz] = [pt.x - on_face.x, pt.y - on_face.y, pt.z - on_face.z];
+                            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                            assert!(dist < 1e-4, "{body} edge {edge_idx} gap {dist} mm on face {face}");
+                        }
+                    }
+                }
+            }
         }
     }
 

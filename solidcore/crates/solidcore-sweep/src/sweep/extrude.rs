@@ -54,8 +54,9 @@ pub struct ExtrudeTolerances {
 /// # Errors
 ///
 /// `InvalidInput` (operation [`OP`]) for a direction without a usable length, a
-/// distance not finite and positive, a drafted profile not proved one closed loop in
-/// the plane square to the direction, or one whose normal is not proved along it; those of [`create_linear_sweep`],
+/// distance not finite and positive, a drafted profile not
+/// proved one closed loop in the plane square to the direction, or one whose normal
+/// is not proved along it; those of [`create_linear_sweep`],
 /// [`compute_crvs_normal`] and [`create_taper_extrude_matching`].
 pub fn extrude(
     k: &mut Kernel,
