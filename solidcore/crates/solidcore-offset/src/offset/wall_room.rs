@@ -1182,7 +1182,7 @@ fn wall_kept_at(
     let mut hollow = FaceSet::new();
     for f in brep_p1::faces(made, None)? {
         k.check_cancelled(OP)?;
-        let Some(inside) = point_inside(k, made, &mut narrowed, f)? else {
+        let Some(inside) = point_well_inside(k, made, &mut narrowed, f)? else {
             return Ok(false);
         };
         if !all.clear_of(k, &objects, inside, on, usize::MAX)? {
@@ -1238,7 +1238,7 @@ fn wall_kept_at(
 ///
 /// # Errors
 /// Those of the topology and the trims but operation failures.
-fn point_inside(
+fn point_well_inside(
     k: &mut Kernel,
     made: &Brep,
     narrowed: &mut Brep,
@@ -1276,7 +1276,7 @@ pub(super) fn hollow_faces(k: &mut Kernel, b: &Brep, made: &Brep) -> Result<Opti
     let mut found = Vec::new();
     for f in brep_p1::faces(made, None)? {
         k.check_cancelled(OP)?;
-        let Some(inside) = point_inside(k, made, &mut narrowed, f)? else {
+        let Some(inside) = point_well_inside(k, made, &mut narrowed, f)? else {
             return Ok(None);
         };
         if all.clear_of(k, &objects, inside, on, usize::MAX)? {
