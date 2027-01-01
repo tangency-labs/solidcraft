@@ -1,0 +1,1 @@
+exchange: a STEP thread's faces are imported: edges of many turns are counted as they wind, and a rational curve with a very short span keeps its knots

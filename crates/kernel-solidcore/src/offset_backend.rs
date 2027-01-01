@@ -432,21 +432,36 @@ fn in_smlib_order(op: &str, faces: &[usize], order: &Order) -> Result<Vec<usize>
 /// [`crate::shell`] through SMLib: walls of `thickness` inside, open at the selected faces.
 #[cfg(test)]
 pub(crate) fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
-    shell_with_walls(b, open, thickness).map(|(made, _)| made)
+    shell_noted(b, open, thickness).map(|(made, _)| made)
+}
+
+/// What a refused shell does about thinner walls.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ThinnerWalls {
+    /// It tries some, each a whole shell, and its message names one that builds.
+    Tried,
+    /// It is refused at once, for a caller that shows nobody the message.
+    Left,
 }
 
 /// A shell's refusal, with the kernel's own where the shell itself was refused.
 type ShellRefusal = Box<(KernelError, Option<SmError>)>;
 
-/// [`crate::shell`] through SMLib, with each place where a feature it left solid leaves the wall
-/// thicker than asked.
-pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Result<(Body, Vec<solidcraft_kernel_api::ThickWall>)> {
+/// [`crate::shell`] through SMLib, with what it made otherwise than asked.
+pub(crate) fn shell_noted(b: &Body, open: &[Vec3], thickness: f64) -> Result<(Body, solidcraft_kernel_api::ShellNotes)> {
+    shell_and_thinner(b, open, thickness, ThinnerWalls::Tried)
+}
+
+/// [`shell_noted`], a refusal of it with or without the thinner walls it tries for its message.
+/// With [`ThinnerWalls::Left`] bars whose open ends part ([`crate::bar_ends`], which shells longer ones
+/// so) are refused as they are too.
+pub(crate) fn shell_and_thinner(b: &Body, open: &[Vec3], thickness: f64, thinner: ThinnerWalls) -> Result<(Body, solidcraft_kernel_api::ShellNotes)> {
     if !(thickness.is_finite() && thickness > 1e-6) {
         return Err(KernelError::Invalid("shell thickness must be positive".into()));
     }
     b.require_brep("shell")?;
     let (sb, order) = smlib_operand_ordered(b)?;
-    let opened = picked_faces("shell", b, &sb, order.as_ref(), open, true)?.smlib;
+    let PickedFaces { input: open_faces, smlib: opened } = picked_faces("shell", b, &sb, order.as_ref(), open, true)?;
     let tagged = sb.tagged(0).map_err(|e| failed("shell", "tag", e))?;
     // Each wall tried is checked as it is built, whatever the evaluation checks: a wall that
     // builds is one SMLib's check accepts, so the first wall stands or falls by it and a thinner
@@ -455,9 +470,9 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     // A refusal comes with the kernel's own, where the shell itself was refused.
     let once_open_at = |opened: &[usize], t: f64, rules: ShellRules| {
         crate::validation::validating(crate::Validation::EachStep, || {
-            let (result, walls) =
-                tagged.shell_faces_with_walls(opened, -t, rules).map_err(|e| Box::new((refused("shell", Some(t), e.clone()), Some(e))))?;
-            finish_run("shell", b, &sb, order.clone(), result).map(|made| (made, walls)).map_err(|e| Box::new((e, None)))
+            let (result, notes) =
+                tagged.shell_faces_noted(opened, -t, rules).map_err(|e| Box::new((refused("shell", Some(t), e.clone()), Some(e))))?;
+            finish_run("shell", b, &sb, order.clone(), result).map(|made| (made, notes)).map_err(|e| Box::new((e, None)))
         })
         .0
     };
@@ -567,7 +582,7 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
             Box::new((crate::failure::remember(error, code), failure))
         })
     };
-    let ((r, h), walls) = match settled(first) {
+    let ((r, h), notes) = match settled(first) {
         Ok(done) => done,
         Err(refusal) => {
             let (first, failure) = *refusal;
@@ -588,6 +603,7 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
             // rigor, left or tried, so the evaluation neither keeps nor settles that refusal
             // whatever its kind.
             let error = match failure {
+                _ if thinner == ThinnerWalls::Left => first,
                 // A fold the kernel bounds (the smallest radius the face curves at on the
                 // wall's side) is refused at once with that bound, as a fillet names the
                 // largest radius that fits: trying thinner walls instead cost a whole shell
@@ -605,6 +621,11 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
                     if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
                         crate::rigor::worded_by_rigor();
                     }
+                    // Two round bars whose open ends part inside the wall (#41434).
+                    if let Some((made, history)) = crate::bar_ends::shell(b, &open_faces, thickness)? {
+                        let history = with_offsets(&made, b, history, thickness);
+                        return Ok((made.with_checked_history(history, &record::counts(&[b])), solidcraft_kernel_api::ShellNotes::default()));
+                    }
                     gap_refusal(thickness, &f, first, |t| attempt(t).is_ok())
                 }
                 Some(f) if shell_may_be_thinner(&f) => {
@@ -619,15 +640,24 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
         }
     };
     let h = h.and_then(|h| with_offsets(&r, b, h, thickness));
-    Ok((r.with_checked_history(h, &record::counts(&[b])), thick_walls(b, walls, thickness)))
+    let point = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
+    let sharp_inside = notes.sharp_inside.into_iter().map(|c| solidcraft_kernel_api::SharpInside {
+        face: c.at.and_then(|p| b.nearest_face(point(p))).map(|(_, face)| face),
+        at: c.at.map(point),
+        radius: c.radius,
+        least: c.least,
+    });
+    let notes = solidcraft_kernel_api::ShellNotes { sharp_inside: sharp_inside.collect(), walls: thick_walls(b, notes.walls, thickness) };
+    Ok((r.with_checked_history(h, &record::counts(&[b])), notes))
 }
 
 /// The places `walls` where a shell of `b` left the wall thicker than the `thickness` asked, each
 /// with the face of `b` it is under.
 fn thick_walls(b: &Body, walls: Vec<solidcraft_smlib::ThickWall>, thickness: f64) -> Vec<solidcraft_kernel_api::ThickWall> {
     let point = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
+    let face_at = |p: [f64; 3]| b.nearest_face(point(p)).map(|(_, face)| face);
     let walls = walls.into_iter().map(|w| solidcraft_kernel_api::ThickWall {
-        face: b.nearest_face(point(w.outside)).map(|(_, face)| face),
+        face: face_at(w.outside),
         at: point(w.at),
         thickness: w.thickness,
         asked: thickness,
@@ -651,12 +681,14 @@ pub(crate) fn shell_outward(b: &Body, open: &[Vec3], thickness: f64) -> Result<(
     let ((r, h), walls) = crate::validation::validating(crate::Validation::EachStep, || {
         let made = solidcore_ops::session::settling_narrow_gaps(
             || {
-                let once = || tagged.shell_faces_with_walls(&opened.smlib, thickness, ShellRules::Usual);
+                let once = || tagged.shell_faces_noted(&opened.smlib, thickness, ShellRules::Usual);
                 solidcore_ops::session::settling_node_ends(once, std::result::Result::is_ok)
             },
             std::result::Result::is_ok,
         );
-        let (result, walls) = made.map_err(|e| refused("shell", Some(thickness), e))?;
+        // (corners are left sharp inside a wall grown inward only: here just in a cavity of the body,
+        // which is not said)
+        let (result, solidcraft_smlib::ShellNotes { walls, .. }) = made.map_err(|e| refused("shell", Some(thickness), e))?;
         finish_run("shell", b, &sb, order.clone(), result).map(|finished| (finished, walls))
     })
     .0?;
@@ -969,13 +1001,13 @@ fn shell_refusal_cause(failure: &SmError) -> String {
 }
 
 /// Whether the kernel refused a move because an edge beside the face closes to nothing on the way or
-/// crosses another, or because the faces beside it came to no solid: what it says also where the
-/// face goes past one of them.
+/// crosses another, because the faces beside it came to no solid, or because its new surface and a
+/// neighbour's meet nowhere near their edge (#41831): what it says also where the face goes past one
+/// of them.
 fn went_past(e: &SmError) -> bool {
-    use solidcore_ops::{Error as Ops, OffsetRefusal as Why};
+    use solidcore_ops::Error as Ops;
     let (SmError::Refused(refusal) | SmError::RefusedWithDiagnostic { refusal, .. }) = e else { return false };
-    let Ops::OffsetRefused { why, .. } = refusal else { return false };
-    matches!(why, Why::EdgeVanishes { .. } | Why::LoopsCross { .. } | Why::LoopGapUncertified | Why::ReachUncertified | Why::Unsound { .. })
+    matches!(refusal, Ops::OffsetRefused { why, .. } if why.may_pass_a_neighbour())
 }
 
 /// [`crate::offset_faces`] through SMLib: the faces picked at `at`, and those on one surface

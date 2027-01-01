@@ -619,7 +619,8 @@ fn update_links_and_open_linked_design_ask_before_a_network_location() {
 #[test]
 fn a_part_of_a_linked_design_opens_from_its_own_file() {
     use crate::network_prompt::{Answer, answer};
-    let dir = scratch("nested-part");
+    // The part opens by its resolved path, and macOS keeps its temporary folder behind a link.
+    let dir = scratch("nested-part").canonicalize().unwrap();
     let (plate, unit, case) = (dir.join("plate.sc"), dir.join("unit.sc"), dir.join("case.sc"));
     let save_unit = |link: Option<&str>| {
         let mut s = solidcraft_engine_app::session();
@@ -687,6 +688,39 @@ fn switching_designs_drops_a_pending_network_question() {
     assert_eq!(h.app.docs.active, 0);
     assert_eq!(h.app.network_prompt, None);
     assert!(h.app.file_load.idle());
+}
+
+/// W978: an extrusion stands on a sketch, so Delete of the sketch asks. The tab of a design with the
+/// same features comes up meanwhile: no question is left to answer there, and it deletes nothing. The question waits
+/// with the design it asked about (documents::tests::a_delete_confirmation_stays_with_the_design_it_asked_about).
+#[test]
+fn switching_designs_leaves_a_pending_delete_question_with_its_design_w978() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let sketch = h.app.session.doc.features.last().unwrap().id;
+    h.app.run("solid.extrude", json!({"sketch": sketch, "distance": 5})).unwrap();
+    let features = h.app.session.doc.features.len();
+    let twin = solidcraft_engine::Session::new((*h.app.session.doc).clone());
+    crate::documents::open_tab(&mut h.app, twin).unwrap();
+    crate::documents::switch(&mut h.app, 0);
+    h.app.run("select.set", json!({"items": [{"type": "feature", "id": sketch}]})).unwrap();
+    crate::delete::delete_selection(&mut h.app);
+    for _ in 0..200 {
+        if h.app.menu.confirm.is_some() {
+            break;
+        }
+        h.frames(1);
+    }
+    assert!(h.app.menu.confirm.is_some(), "the extrusion goes with its sketch: it asks");
+    crate::documents::switch(&mut h.app, 1);
+    assert!(!crate::delete::confirm(&mut h.app, true), "no question is left to answer");
+    assert_eq!(h.app.session.doc.features.len(), features, "the design that came up is whole");
+    crate::documents::switch(&mut h.app, 0);
+    assert_eq!(h.app.session.doc.features.len(), features, "and so is the one asked about");
+    assert!(crate::delete::confirm(&mut h.app, false), "its own question still waits");
+    assert_eq!(h.app.session.doc.features.len(), features, "and No keeps everything");
 }
 
 /// Reload from file on a cloud whose file a design names on another computer asks first, naming

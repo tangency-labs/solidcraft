@@ -13,7 +13,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use solidcraft_doc::point_cloud::{MAX_POINTS, UNITS};
 use solidcraft_io::Format;
-use solidcraft_kernel::Ap242Edition;
+use solidcraft_kernel::{Ap242Edition, LengthUnit};
 
 use super::check::whole;
 use super::sketch_import::{AngleDegrees, DrawingAlign};
@@ -212,10 +212,49 @@ pub struct ExportStepParams {
     /// and PMI records are the same in each. Default: 1.
     #[serde(default)]
     pub ap242_edition: Option<StepEditionParam>,
+    /// The unit the file states its lengths in, for a receiver that asks for one. The model is the
+    /// same size in each. Default: mm, whatever the design's own units.
+    #[serde(default)]
+    pub units: Option<StepUnitParam>,
     /// Read the final AP242 file before replacing the destination. Refuse duplicate
     /// uncertainty names within a context or an inconclusive check. Default: false.
     #[serde(default)]
     pub check_uncertainty: Option<bool>,
+}
+
+/// The length unit a STEP export is written in, by its symbol.
+#[derive(Clone, Copy, Debug)]
+pub struct StepUnitParam(pub LengthUnit);
+
+impl<'de> Deserialize<'de> for StepUnitParam {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let unit = step_units(Some(&Value::deserialize(d)?)).map_err(refuse::<D::Error>)?;
+        Ok(StepUnitParam(unit.unwrap_or_default()))
+    }
+}
+
+impl JsonSchema for StepUnitParam {
+    fn schema_name() -> Cow<'static, str> {
+        "StepUnitParam".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "Millimetre (the default), centimetre, metre, inch or foot",
+            "type": "string",
+            "enum": LengthUnit::ALL.map(LengthUnit::symbol)
+        })
+    }
+}
+
+/// `units` as `file.export_step` reads it: `None` when left out (the millimetre).
+pub(crate) fn step_units(value: Option<&Value>) -> Result<Option<LengthUnit>, String> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => match v.as_str().and_then(LengthUnit::from_symbol) {
+            Some(unit) => Ok(Some(unit)),
+            None => Err(format!("`units` must be mm, cm, m, in or ft, not {v}")),
+        },
+    }
 }
 
 /// The sketches an exact export writes the curves of.
@@ -348,8 +387,9 @@ pub struct PmiWritten {
     pub tolerances: usize,
     /// Dimensions written, with their ± tolerances.
     pub dimensions: usize,
-    /// Each datum, frame or dimension not written, with why, and one line with how many notes
-    /// were left out (notes are not written to STEP).
+    /// Each datum, frame or dimension not written, with why, and how many notes were left out
+    /// (notes are not written to STEP): one line for the notes that are part of the requirements,
+    /// one for the personal ones.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_written: Vec<String>,
 }
@@ -425,6 +465,11 @@ pub struct ExportStlParams {
     /// as it lies in the design.
     #[serde(default)]
     pub lay_on_print_faces: Option<bool>,
+    /// True lays the parts out beside each other in rows, 5 mm apart and each standing on Z = 0, so
+    /// none lies over another: on its print face if it has one, unless `lay_on_print_faces` is
+    /// false. The design itself is not changed. Default: false, every body where it lies.
+    #[serde(default)]
+    pub side_by_side: Option<bool>,
     /// True writes ASCII STL instead of binary. Default: false.
     #[serde(default)]
     pub ascii: Option<bool>,
@@ -484,6 +529,10 @@ pub struct Export3mfParams {
     /// its shape. Default: false.
     #[serde(default)]
     pub lay_on_print_faces: Option<bool>,
+    /// As `file.export_stl`'s: true lays the parts out beside each other. An object with parts
+    /// (`objects: component`) is laid out as one. Default: false.
+    #[serde(default)]
+    pub side_by_side: Option<bool>,
 }
 
 /// Export the whole assembly as a robot description (URDF), with an STL mesh for each link
@@ -815,6 +864,10 @@ pub struct ExportParams {
     /// `file.export_stl` has it; refused for the other formats. Default: false. Not read for URDF.
     #[serde(default)]
     pub lay_on_print_faces: Option<bool>,
+    /// STL and 3MF only: true lays the parts out beside each other, as `file.export_stl` and
+    /// `file.export_3mf` have it; refused for the other formats. Default: false. Not read for URDF.
+    #[serde(default)]
+    pub side_by_side: Option<bool>,
     /// STL, 3MF and OBJ only: how the faces on a plane are meshed, shaped (as every curved
     /// face) or compact (from the face's boundary alone; a box is 12 triangles); refused for the
     /// other formats. Default: shaped.
@@ -897,6 +950,11 @@ pub struct ExportParams {
     /// (`physxArticulation:enabledSelfCollisions`). Default: not written, the simulator decides.
     #[serde(default)]
     pub self_collision: Option<bool>,
+    /// OpenUSD physics only: read the written file again and say of each joint setting in
+    /// `joint_settings` whether the file holds it: the same, another number, or none. It reads the
+    /// file with SolidCraft's own reader and runs no simulator. Default: false.
+    #[serde(default)]
+    pub read_back: Option<bool>,
     /// OpenUSD only: `occurrence` names each placement as the design does (`Arm_1`); `component`
     /// names a component placed once after the component (`Arm`). Default: occurrence.
     #[serde(default)]
@@ -1163,6 +1221,7 @@ impl<'de> Deserialize<'de> for ExportParams {
             velocity: None,
             images: None,
             lay_on_print_faces: None,
+            side_by_side: None,
             flat_faces: None,
             curved_faces: None,
             face_ids: None,
@@ -1179,6 +1238,7 @@ impl<'de> Deserialize<'de> for ExportParams {
             follower_margin: None,
             link_names: None,
             self_collision: None,
+            read_back: None,
             base_frame: None,
             writer: None,
             name: None,
@@ -1280,6 +1340,7 @@ impl<'de> Deserialize<'de> for ExportParams {
         out.floating_base = usd_flag("floating_base")?;
         out.physics_scene = usd_flag("physics_scene")?;
         out.self_collision = usd_flag("self_collision")?;
+        out.read_back = usd_flag("read_back")?;
         out.base_frame = usd_key("base_frame")?
             .map(|v| v.as_str().map(str::to_string).ok_or_else(|| refuse("`base_frame` must name a joint origin")))
             .transpose()?;
@@ -1354,7 +1415,8 @@ impl<'de> Deserialize<'de> for ExportParams {
         }
         (out.quality, out.chord) = quality_or_chord::<D::Error>(&m)?;
         if format == Format::SDF {
-            // SDF reads its own keys and `quality`; `objects` and `lay_on_print_faces` are not read.
+            // SDF reads its own keys and `quality`; `objects`, `lay_on_print_faces` and
+            // `side_by_side` are not read.
             out.name = text::<D::Error>(&m, "name")?;
             out.is_static = flag::<D::Error>(&m, "static")?;
             out.gravity = flag::<D::Error>(&m, "gravity")?;
@@ -1392,13 +1454,8 @@ impl<'de> Deserialize<'de> for ExportParams {
                 Some(v) => Some(v.as_bool().ok_or_else(|| refuse::<D::Error>("`images` must be true or false"))?),
             };
         }
-        out.lay_on_print_faces = match m.get("lay_on_print_faces") {
-            None | Some(Value::Null) => None,
-            Some(Value::Bool(false)) => Some(false),
-            Some(Value::Bool(true)) if format.takes("lay_on_print_faces") => Some(true),
-            Some(Value::Bool(true)) => return Err(refuse("`lay_on_print_faces` is for STL and 3MF: other formats are not printed")),
-            Some(_) => return Err(refuse("`lay_on_print_faces` must be true or false")),
-        };
+        out.lay_on_print_faces = for_print_flag(m.get("lay_on_print_faces"), "lay_on_print_faces", format).map_err(refuse::<D::Error>)?;
+        out.side_by_side = for_print_flag(m.get("side_by_side"), "side_by_side", format).map_err(refuse::<D::Error>)?;
         out.flat_faces = match m.get("flat_faces") {
             None | Some(Value::Null) => None,
             Some(Value::String(v)) if v == "shaped" => Some(FlatFacesParam::Shaped),
@@ -1426,6 +1483,17 @@ impl<'de> Deserialize<'de> for ExportParams {
     }
 }
 
+/// `lay_on_print_faces` or `side_by_side` (`key`) as a call gave it: only the formats that are printed,
+/// STL and 3MF, take true.
+pub(crate) fn for_print_flag(given: Option<&Value>, key: &str, format: Format) -> Result<Option<bool>, String> {
+    match given {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(true)) if !format.takes(key) => Err(format!("`{key}` is for STL and 3MF: other formats are not printed")),
+        Some(Value::Bool(given)) => Ok(Some(*given)),
+        Some(_) => Err(format!("`{key}` must be true or false")),
+    }
+}
+
 /// What `file.export_step`, `file.export_stl`, `file.export_3mf` and `file.export_obj` return.
 #[derive(Debug, Default, Serialize, JsonSchema)]
 pub struct ExportResult {
@@ -1440,16 +1508,20 @@ pub struct ExportResult {
     /// OBJ only: every file written, the material library first and the mesh file last.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
-    /// With `lay_on_print_faces` only: the bodies that were written laid on their print face.
+    /// With `lay_on_print_faces` or `side_by_side` only: the bodies that were written laid on their
+    /// print face.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub print_faces: Vec<String>,
+    /// With `side_by_side` only: how the parts were laid out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side_by_side: Option<Box<super::print_face::SideBySide>>,
     /// Bodies that could not be meshed and were skipped in the export (#18780).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped: Vec<String>,
     /// STL, OBJ and 3MF: a warning for each face the mesh path left short of its smallest angle
     /// or chord tolerance (and each edge whose sampling stopped off it), led by its body's name.
-    /// With `lay_on_print_faces`, also one for each body that has a print face but was written
-    /// as it lies.
+    /// With `lay_on_print_faces` or `side_by_side`, also one for each body that has a print face but
+    /// was written as it lies, and for each part that was not laid out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     /// STEP with `stamp: true`: the provenance stamp its header carries.
@@ -1459,6 +1531,9 @@ pub struct ExportResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<StepEditionParam>")]
     pub ap242_edition: Option<u8>,
+    /// STEP with `units`: the unit the file states its lengths in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub units: Option<String>,
     /// STEP with `pmi: true`: the semantic PMI written and what was not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pmi: Option<PmiWritten>,
@@ -1467,6 +1542,10 @@ pub struct ExportResult {
     /// record its body).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modelled_threads: Option<usize>,
+    /// `file.export` of OpenUSD with `physics: true`, when it writes the physics: the saved settings
+    /// of the joints and where the file holds each.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joint_settings: Option<Box<super::joint_settings::JointSettingsReport>>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1501,6 +1580,9 @@ pub struct StepDryRun {
     /// With `ap242_edition`: the edition the file would declare.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ap242_edition: Option<u8>,
+    /// With `units`: the unit the file would state its lengths in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub units: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -2553,8 +2635,9 @@ pub struct RecoveryDiscardResult {
 #[derive(Debug, Serialize, JsonSchema)]
 #[serde(untagged)]
 pub enum FileExportResult {
+    // Boxed: it is far larger than the others (clippy::large_enum_variant).
     /// STL, OBJ, STEP, 3MF, GLB or design JSON.
-    File(ExportResult),
+    File(Box<ExportResult>),
     /// URDF.
     Urdf(UrdfExportResult),
     /// A format an exporter plugin writes.

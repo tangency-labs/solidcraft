@@ -78,6 +78,37 @@ pub(crate) fn expression(doc: &Document, text: &str, kind: Kind) -> String {
     }
 }
 
+/// Whether `text` is a number, or a sum of numbers, with no unit and no parameter: its size is
+/// that of the design it is read in.
+fn takes_design_unit(doc: &Document, text: &str) -> bool {
+    solidcraft_engine::doc::expr::references(text).is_empty() && doc.eval(text, Kind::Unitless).is_ok()
+}
+
+/// A typed length as it is remembered for a later dialog, perhaps in another design: one with no
+/// unit gets the unit it was typed in. Anything else stays as typed.
+pub(crate) fn with_unit(doc: &Document, text: &str) -> String {
+    let text = text.trim();
+    if !takes_design_unit(doc, text) {
+        text.into()
+    } else if solidcraft_engine::doc::expr::is_bare_number(text) {
+        in_design_unit(doc, text)
+    } else {
+        eval(doc, text, Kind::Length).map_or_else(|_| text.into(), |mm| model(doc, mm))
+    }
+}
+
+/// `text`, typed in a design whose length unit was `typed_in`, as it reads in this one: a length
+/// with no unit keeps its size (a remembered `3` typed in millimetres is not 3 in).
+pub(crate) fn carried(doc: &Document, typed_in: &str, text: &mut String) {
+    if typed_in == unit(doc) || !takes_design_unit(doc, text) {
+        return;
+    }
+    let scale = unit_info(typed_in).map(|(_, scale)| scale).unwrap_or(1.0);
+    if let Ok(value) = doc.eval(text, Kind::Unitless) {
+        *text = model(doc, value * scale);
+    }
+}
+
 /// For a field whose command takes only a number, which keeps no expression to name: a typed
 /// `name = value` is refused with the way to name it, rather than defining nothing (#4071).
 pub(crate) fn no_definition(text: &str, label: &str) -> Result<(), String> {
