@@ -4,7 +4,7 @@
 
 use solidcraft_kernel::{Body, Contour, FaceSurface, FillOptions};
 
-use super::{FACE_HEIGHT, GAP_SLACK, Picked, TOUCH, dot, face_as_faces, face_surface, over_corner, parts_beside, picked, vsub};
+use super::{FACE_HEIGHT, GAP_SLACK, Picked, TOUCH, dot, face_as_faces, face_surface, groove_shape_for, over_corner, parts_beside, picked, vsub};
 use crate::weld::{FLARE_GROOVES, WeldSettings};
 use crate::weld_flare::{FlareBead, OpenEnd, round_and_flat, rounds_side_by_side};
 
@@ -33,7 +33,20 @@ pub(super) fn rods(picks: &[Picked], parts: &[(&str, &Body)]) -> bool {
 /// them (the flanges of two bent channels back to back, B8-6), touching or no further apart than it bridges.
 pub(super) fn channel(picks: &[Picked], parts: &[(&str, &Body)]) -> bool {
     let [a, b] = picks else { return false };
-    !a.edge && !b.edge && between_rounds([*a, *b], parts).is_some()
+    let Some(gap) = between_rounds([*a, *b], parts).filter(|_| !a.edge && !b.edge) else { return false };
+    gap <= TOUCH || !through(picks, parts)
+}
+
+/// Whether two plates with rounded edges stand at the faces picked, which the plates' own reader takes for the walls of a U or a J:
+/// with a gap between them they are filled through it, not between their edges alone (W237).
+fn through(picks: &[Picked], parts: &[(&str, &Body)]) -> bool {
+    let named: Vec<_> = picks.iter().filter_map(|p| Some((parts.get(p.part)?.0, p.index, p.edge, p.at?))).collect();
+    curved(groove_shape_for(parts, &named))
+}
+
+/// Whether the plates' own reader made a groove with a round wall of the picks.
+fn curved(read: Option<&str>) -> bool {
+    matches!(read, Some("u" | "uu" | "j" | "jj"))
 }
 
 /// A flare weld's plain fill, to read its joint with.
@@ -90,7 +103,7 @@ pub(super) fn flare_shape(read: Option<&str>, picks: &[Picked], parts: &[(&str, 
     let round = |p: &Picked| !p.edge && matches!(face_surface(parts[p.part].1, p.index), Some(FaceSurface::Cylinder { .. }));
     // (one click names the round itself: a flat one may mean any seam beside it)
     let named = picks.len() > 1 || picks.iter().any(round);
-    let curved = matches!(read, Some("u" | "uu" | "j" | "jj"));
+    let curved = curved(read);
     // (plates with rounded edges and a gap are filled through the gap, not between their edges alone)
     let fits = |gap: f64| named && (read.is_none() || (curved && gap <= TOUCH));
     pairs(picks, parts).into_iter().find_map(|pair| {

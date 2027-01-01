@@ -648,6 +648,56 @@ fn a_butt_weld_on_two_channels_back_to_back_lies_where_it_was_picked_w421() {
     }
 }
 
+/// W237: two plates whose top edges are rounded by 4, butted with a gap: filled through the whole gap, as with a bevel, and not
+/// only between the roundings, as the flare-V of two bars side by side is. By hand the thickness times the gap, and outside each
+/// rounding 4² (1 - π/4), along 300. With no gap it is the flare-V between them.
+#[test]
+fn plates_with_rounded_edges_are_filled_through_their_gap_w237() {
+    use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+    let across = Plane { origin: Vec3::ZERO, x: Vec3::new(0.0, 1.0, 0.0), y: Vec3::new(0.0, 0.0, 1.0) };
+    // (`side` 1 or -1: the plate from its edge at `at` on out, the edge's top rounded)
+    let plate = |t: f64, at: f64, side: f64| {
+        let v = |y: f64, z: f64| Vec2::new(at + side * y, z);
+        let (start, sweep) = if side > 0.0 { (std::f64::consts::FRAC_PI_2, std::f64::consts::FRAC_PI_2) } else { (0.0, std::f64::consts::FRAC_PI_2) };
+        let arc = Seg2::Arc { center: v(4.0, t - 4.0), radius: 4.0, start, sweep };
+        let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+        let segs = if side > 0.0 {
+            vec![
+                line(v(0.0, 0.0), v(100.0, 0.0)),
+                line(v(100.0, 0.0), v(100.0, t)),
+                line(v(100.0, t), v(4.0, t)),
+                arc,
+                line(v(0.0, t - 4.0), v(0.0, 0.0)),
+            ]
+        } else {
+            vec![
+                line(v(100.0, 0.0), v(0.0, 0.0)),
+                line(v(0.0, 0.0), v(0.0, t - 4.0)),
+                arc,
+                line(v(4.0, t), v(100.0, t)),
+                line(v(100.0, t), v(100.0, 0.0)),
+            ]
+        };
+        solidcraft_kernel::extrude_planar_regions(&across, &[Region2 { outer: Loop2 { segs }, holes: Vec::new() }], 0.0, 300.0).unwrap()
+    };
+    let outside = 2.0 * 16.0 * (1.0 - std::f64::consts::FRAC_PI_4);
+    for (t, gap) in [(8.0, 0.0), (8.0, 0.5), (8.0, 1.0), (8.0, 3.0), (8.0, 3.1), (12.0, 2.0)] {
+        let (a, b) = (plate(t, gap / 2.0, 1.0), plate(t, -gap / 2.0, -1.0));
+        let parts = [("a", &a), ("b", &b)];
+        // (the walls picked, then the plates' tops)
+        for (way_a, p, way_b, q) in
+            [([0.0, -1.0, 0.0], [150.0, gap / 2.0, 2.0], [0.0, 1.0, 0.0], [150.0, -gap / 2.0, 2.0]), (UP, [150.0, 50.0, t], UP, [150.0, -50.0, t])]
+        {
+            let groove = vec![face("a", face_at(&a, way_a, p), p), face("b", face_at(&b, way_b, q), q)];
+            let mut s = saved("butt", &[("h", 1.0)], vec![("groove", groove)], |s| s.face = "flat".into());
+            s.groove = super::groove_shape_of(&s, &parts).unwrap_or_else(|| panic!("{t} thick, gap {gap}: no groove read")).into();
+            assert_eq!(s.groove, if gap == 0.0 { "flare_v" } else { "u" }, "{t} thick, gap {gap}");
+            let (got, want) = (volume_of(&built(&s, &parts)), (t * gap + outside) * 300.0);
+            assert!((got - want).abs() < 1e-5 * want, "{t} thick, gap {gap}: {got} against {want}");
+        }
+    }
+}
+
 /// W420 (B17-4): a 40 x 40 x 3 box section (corners r 6) lying 50 long on a plate, or on a wider box
 /// section, is a flare-bevel on both sides, whichever part is picked first, and by the tube's side wall
 /// as by its corner: 6² (1 - π/4) along the 50 in each lower corner, y from -20 to 20.
