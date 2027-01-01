@@ -18,6 +18,8 @@ pub struct Family {
     pub id: String,
     pub name: String,
     pub standard: String,
+    /// Other standards' numbers for the same part.
+    pub same_as: Vec<String>,
     /// `metric` or `inch`: the Unit system list shows the families of one at a time.
     pub system: String,
     /// Size names and their table rows.
@@ -63,6 +65,7 @@ pub fn families(v: &Value) -> Vec<Family> {
             Some(Family {
                 name: f.get("name").and_then(Value::as_str).unwrap_or(&id).to_string(),
                 standard: f.get("standard").and_then(Value::as_str).unwrap_or("").to_string(),
+                same_as: f.get("same_as").and_then(Value::as_array).into_iter().flatten().filter_map(|s| s.as_str().map(str::to_string)).collect(),
                 system: f.get("system").and_then(Value::as_str).unwrap_or("metric").to_string(),
                 sizes,
                 lengths: f.get("lengths").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_f64).collect()),
@@ -545,6 +548,9 @@ pub(crate) fn fields(app: &mut SolveApp, k: &mut Pt, inputs: &[SelInput], host: 
         })
         .collect();
     fields.extend(dimensions.iter().map(|(key, label, value)| Field::value(key, label, value)));
+    if !f.same_as.is_empty() {
+        fields.push(Field::hint("parts_same_as", tr!("parts.same_as", standards = f.same_as.join(", "))));
+    }
     if row.is_some_and(|row| row.get("in_standard") == Some(&Value::Bool(false))) {
         fields.push(Field::hint("parts_not_in_standard", tr!("parts.size_not_in_standard")));
     }
@@ -821,6 +827,7 @@ mod tests {
             id: "spring".into(),
             name: "Spring".into(),
             standard: String::new(),
+            same_as: Vec::new(),
             system: "metric".into(),
             sizes: vec![],
             lengths: None,

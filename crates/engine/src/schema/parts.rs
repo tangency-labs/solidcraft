@@ -445,6 +445,10 @@ pub struct PartFamily {
     pub name: String,
     /// The standard its sizes follow.
     pub standard: String,
+    /// Other standards' numbers for the same part, such as `DIN 912` for ISO 4762; left out for a
+    /// family with none listed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub same_as: Vec<String>,
     /// `metric` or `inch`.
     pub system: String,
     /// Each size with its dimensions in mm (which depend on the family), `default_length`

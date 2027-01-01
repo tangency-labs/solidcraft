@@ -161,6 +161,28 @@ const FAMILIES: &[(&str, &str, &str)] = &[
     ("lock_washer_inch", "Spring lock washer, regular (inch)", "ASME B18.21.1"),
 ];
 
+/// Other standards' numbers for the same part as a family's own: the same dimensions, not merely a
+/// near or substitute part. Insert Part lists them under the part. A standard whose equivalence we
+/// could not confirm is left out.
+const SAME_AS: &[(&str, &[&str])] = &[
+    ("socket_head_cap_screw", &["DIN 912", "GB/T 70.1", "JIS B 1176", "AS 1420", "IS 2269"]),
+    ("button_head_cap_screw", &["GB/T 70.2"]),
+    ("countersunk_socket_screw", &["GB/T 70.3"]),
+    ("pan_head_screw", &["GB/T 818"]),
+    ("hex_bolt", &["GB/T 5782", "GB/T 5783", "JIS B 1180", "AS 1110", "IS 1364-1"]),
+    ("hex_nut", &["GB/T 6170", "JIS B 1181", "AS 1112.1"]),
+    ("hex_nut_thin", &["GB/T 6172.1"]),
+    ("washer", &["GB/T 97.1"]),
+    ("washer_narrow", &["GB/T 848"]),
+    ("washer_large", &["GB/T 96.1"]),
+    ("washer_extra_large", &["GB/T 5287"]),
+    ("set_screw", &["DIN 913", "GB/T 77"]),
+    ("set_screw_cone", &["DIN 914", "GB/T 78"]),
+    ("set_screw_dog", &["DIN 915", "GB/T 79"]),
+    ("dowel_pin", &["DIN 6325", "GB/T 119.2"]),
+    ("parallel_pin_unhardened", &["DIN 7", "GB/T 119.1"]),
+];
+
 /// The ids other than a family's own that `parts.insert` and `parts.library` take for it: the
 /// standards' names and a common one, as (alias, family).
 const FAMILY_ALIASES: &[(&str, &str)] = &[
@@ -3132,7 +3154,18 @@ fn library(_s: &mut Session, p: &Value) -> Result<Value> {
         let system = if is_inch(id) { "inch" } else { "metric" };
         let threads = threaded(id).then(|| [ThreadMode::Cosmetic, ThreadMode::Modeled].map(|m| m.id().to_string()).to_vec());
         let materials = (!materials(id).is_empty()).then(|| materials(id).iter().map(|m| (*m).to_string()).collect());
-        PartFamily { family: id.into(), name: name.into(), standard: standard.into(), system: system.into(), sizes, lengths, threads, materials }
+        let same_as = SAME_AS.iter().find(|r| r.0 == id).map_or_else(Vec::new, |r| r.1.iter().map(|s| (*s).to_string()).collect());
+        PartFamily {
+            family: id.into(),
+            name: name.into(),
+            standard: standard.into(),
+            same_as,
+            system: system.into(),
+            sizes,
+            lengths,
+            threads,
+            materials,
+        }
     };
     match str_(p, "family") {
         Some(f) if FAMILIES.iter().any(|x| x.0 == canonical_family(f)) => {

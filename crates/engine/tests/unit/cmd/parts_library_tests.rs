@@ -814,3 +814,30 @@ fn iso_screws_bolts_nuts_and_washers_come_from_m1_6_to_m64() {
         assert_eq!(opens, ["M2"], "{family}");
     }
 }
+
+/// DIN 933 and DIN 934 heads are wider than ISO's at M10, M12 and M14 and narrower at M22.
+#[test]
+fn din_933_screws_and_din_934_nuts_have_their_own_widths() {
+    for (family, size, across, height) in [
+        ("hex_bolt_din", "M10", 17.0, 6.4 + 25.0),
+        ("din_933", "M22", 32.0, 14.0 + 55.0),
+        ("hex_nut_din", "M12", 19.0, 10.0),
+        ("din_934", "M64", 95.0, 51.0),
+    ] {
+        let mut s = crate::session();
+        let out = run(&mut s, "parts.insert", json!({"family": family, "size": size}));
+        let (lo, hi) = bounds(&s, out["name"].as_str().unwrap());
+        let w = hi[1] - lo[1];
+        assert!((w - across).abs() < 1e-6 && (hi[2] - lo[2] - height).abs() < 1e-6, "{family} {size}: {lo:?} {hi:?}");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{family} {size}");
+    }
+}
+
+/// `parts.library` names the other standards a family's part is the same in, and leaves the field out
+/// for a family with none.
+#[test]
+fn the_library_lists_the_same_part_in_other_standards() {
+    let listed = |family: &str| run(&mut crate::session(), "parts.library", json!({"family": family}))["family"]["same_as"].clone();
+    assert_eq!(listed("socket_head_cap_screw"), json!(["DIN 912", "GB/T 70.1", "JIS B 1176", "AS 1420", "IS 2269"]));
+    assert_eq!(listed("bearing"), serde_json::Value::Null);
+}
