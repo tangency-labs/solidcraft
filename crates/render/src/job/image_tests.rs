@@ -93,9 +93,8 @@ fn glass_is_sorted_back_to_front_independently_of_body_order() {
     let p = image.get_pixel(32, 32).0;
     assert!((i16::from(p[3]) - 192).abs() <= 1, "two half-transparent layers: {p:?}");
     assert!(p[2] > p[0] + 30, "the near blue layer contributes more: {p:?}");
-    // Each triangle is placed by its middle: the far square tilted so that both its triangles'
-    // first corners come in front of the near square while their middles, and its own middle,
-    // stay behind it.
+    // The far square tilted so that both its triangles' first corners come in front of the near
+    // square while its own middle, the pixel looked at, stays behind it.
     let mut tilted = (*far.mesh).clone();
     for p in &mut tilted.positions {
         *p += request.camera.back() * (-2.0 * p.z);
@@ -1037,4 +1036,321 @@ fn srgb_tables_give_the_formulas_codes() {
     for code in 0..=255u8 {
         assert_eq!(encode(decode(code)), code);
     }
+}
+
+/// Image plane x right, y down and depth (larger is farther) as paper on which pixel `(x, y)` has its
+/// only sample at exactly `(x, y)`: 13 × 13 pixels of 1 mm.
+fn sample_grid() -> Projection {
+    let frame = OrthoFrame { basis: Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z }, scale: 1.0, shift: Vec2::ZERO };
+    Projection::Ortho { frame, grid: PixelGrid { x0: -0.5, y0: -12.5, width: 13, height: 13, pitch: 1.0 } }
+}
+
+/// A body of triangles whose corners are `[x, y, depth]` on [`sample_grid`], one face each.
+fn sheets(name: &str, colour: [u8; 3], opacity: f64, corners: &[[[f64; 3]; 3]]) -> ProductMesh {
+    let positions: Vec<Vec3> = corners.iter().flatten().map(|&[x, y, depth]| Vec3::new(x, depth, -y)).collect();
+    let mesh = Mesh {
+        normals: vec![Vec3::new(0.0, -1.0, 0.0); positions.len()],
+        positions,
+        triangles: (0..corners.len() as u32).map(|i| [3 * i, 3 * i + 1, 3 * i + 2]).collect(),
+        tri_face: (0..corners.len() as u32).collect(),
+        ..Default::default()
+    };
+    ProductMesh { mesh: Arc::new(mesh), color: colour, opacity, ..square(name, colour, opacity, Vec3::ZERO) }
+}
+
+/// The triangle (0, 0), (12, 0), (0, 12) at depth `at + slope · x`.
+fn sloped(at: f64, slope: f64) -> [[f64; 3]; 3] {
+    [[0.0, 0.0, at], [12.0, 0.0, at + 12.0 * slope], [0.0, 12.0, at]]
+}
+
+/// Bodies painted without lighting on [`sample_grid`], one sample a pixel.
+fn unlit(meshes: Vec<ProductMesh>, background: Option<[u8; 3]>) -> Vec<u8> {
+    let roles = vec![BodyRole::Unlit; meshes.len()];
+    picture(scene(meshes), PictureRequest { projection: sample_grid(), tiles: tiles(13, 13, 1, 1), supersample: Supersample::One, roles, background })
+}
+
+/// The pixel at `(x, y)` holds a premultiplied linear colour and alpha, each to the rounding of two
+/// 8-bit sRGB blends: one code for the blend before, one for its own.
+#[track_caller]
+fn holds(rows: &[u8], (x, y): (usize, usize), premultiplied: [f64; 3], alpha: f64) {
+    let pixel = &rows[(y * 13 + x) * 4..][..4];
+    let want = premultiplied.map(|v| solidcraft_color::srgb::encode8(v / alpha));
+    let close = pixel.iter().zip(want).all(|(&got, want)| got.abs_diff(want) <= 2);
+    assert!(close && (f64::from(pixel[3]) - alpha * 255.0).abs() <= 1.0, "({x}, {y}): {pixel:?}, not {want:?} at alpha {alpha}");
+}
+
+const RED: [u8; 3] = [255, 0, 0];
+const BLUE: [u8; 3] = [0, 0, 255];
+const BLACK: Option<[u8; 3]> = Some([0; 3]);
+
+/// The reference case of #45682: red at depth 10 + x and blue at 18 − x cross at x = 4, and both
+/// triangles' middles are at depth 14, so no order of whole triangles is right on both sides. Nearer
+/// red over blue over black is 0.5 red + 0.5 · 0.5 blue, and the other way round past the crossing.
+#[test]
+fn crossing_see_through_triangles_are_blended_in_depth_order_at_each_sample() {
+    let red = sheets("Red", RED, 0.5, &[sloped(10.0, 1.0)]);
+    let blue = sheets("Blue", BLUE, 0.5, &[sloped(18.0, -1.0)]);
+    let rows = unlit(vec![red.clone(), blue.clone()], BLACK);
+    holds(&rows, (2, 2), [0.5, 0.0, 0.25], 1.0);
+    holds(&rows, (6, 2), [0.25, 0.0, 0.5], 1.0);
+    // The same colours on nothing, where the two layers cover three quarters.
+    let clear = unlit(vec![red.clone(), blue.clone()], None);
+    holds(&clear, (2, 2), [0.5, 0.0, 0.25], 0.75);
+    holds(&clear, (6, 2), [0.25, 0.0, 0.5], 0.75);
+    // Submitted the other way round, and with the colours swapped.
+    assert_eq!(unlit(vec![blue.clone(), red.clone()], BLACK), rows);
+    assert_eq!(unlit(vec![blue, red], None), clear);
+    let (red, blue) = (sheets("Red", RED, 0.5, &[sloped(18.0, -1.0)]), sheets("Blue", BLUE, 0.5, &[sloped(10.0, 1.0)]));
+    let swapped = unlit(vec![red.clone(), blue.clone()], BLACK);
+    holds(&swapped, (2, 2), [0.25, 0.0, 0.5], 1.0);
+    holds(&swapped, (6, 2), [0.5, 0.0, 0.25], 1.0);
+    assert_eq!(unlit(vec![blue, red], BLACK), swapped);
+}
+
+/// How a surface is cut into triangles is not its depth: red split at x = 6 gives the same picture,
+/// whichever body and whichever half comes first.
+#[test]
+fn splitting_a_crossing_triangle_leaves_the_picture() {
+    let blue = sheets("Blue", BLUE, 0.5, &[sloped(18.0, -1.0)]);
+    let whole = unlit(vec![sheets("Red", RED, 0.5, &[sloped(10.0, 1.0)]), blue.clone()], None);
+    let left = [[0.0, 0.0, 10.0], [6.0, 0.0, 16.0], [0.0, 12.0, 10.0]];
+    let right = [[6.0, 0.0, 16.0], [12.0, 0.0, 22.0], [0.0, 12.0, 10.0]];
+    for halves in [[left, right], [right, left]] {
+        let red = sheets("Red", RED, 0.5, &halves);
+        assert_eq!(unlit(vec![red.clone(), blue.clone()], None), whole);
+        assert_eq!(unlit(vec![blue.clone(), red], None), whole);
+    }
+}
+
+/// A solid sheet at depth 14 between the two: on each side it hides the one behind it and shows
+/// through the one in front (half of pure green), wherever it comes in the list.
+#[test]
+fn a_solid_surface_between_crossing_see_through_ones_hides_only_what_is_behind_it() {
+    let red = sheets("Red", RED, 0.5, &[sloped(10.0, 1.0)]);
+    let blue = sheets("Blue", BLUE, 0.5, &[sloped(18.0, -1.0)]);
+    let wall = sheets("Wall", [0, 255, 0], 1.0, &[sloped(14.0, 0.0)]);
+    let rows = unlit(vec![red.clone(), blue.clone(), wall.clone()], None);
+    holds(&rows, (2, 2), [0.5, 0.5, 0.0], 1.0);
+    holds(&rows, (6, 2), [0.0, 0.5, 0.5], 1.0);
+    for meshes in [vec![wall.clone(), blue.clone(), red.clone()], vec![blue.clone(), wall.clone(), red.clone()]] {
+        assert_eq!(unlit(meshes, None), rows);
+    }
+    // In front of both it hides both, behind both it shows through both.
+    let hidden = unlit(vec![red.clone(), sheets("Wall", [0, 255, 0], 1.0, &[sloped(9.0, 0.0)]), blue.clone()], None);
+    holds(&hidden, (2, 2), [0.0, 1.0, 0.0], 1.0);
+    holds(&hidden, (6, 2), [0.0, 1.0, 0.0], 1.0);
+    let behind = unlit(vec![red, sheets("Wall", [0, 255, 0], 1.0, &[sloped(23.0, 0.0)]), blue], None);
+    holds(&behind, (2, 2), [0.5, 0.25, 0.25], 1.0);
+    holds(&behind, (6, 2), [0.25, 0.25, 0.5], 1.0);
+}
+
+/// Colours given to faces are ordered like a body's own: one body, whose two faces cross.
+#[test]
+fn crossing_faces_of_one_body_keep_their_own_colours_in_depth_order() {
+    let mut body = sheets("Body", [90; 3], 1.0, &[sloped(10.0, 1.0), sloped(18.0, -1.0)]);
+    let face = |face, color| FaceAppearance { face, color, opacity: 0.5, surface: None, transmission: None };
+    body.faces = vec![face(0, RED), face(1, BLUE)];
+    let rows = unlit(vec![body.clone()], BLACK);
+    holds(&rows, (2, 2), [0.5, 0.0, 0.25], 1.0);
+    holds(&rows, (6, 2), [0.25, 0.0, 0.5], 1.0);
+    Arc::make_mut(&mut body.mesh).triangles.reverse();
+    Arc::make_mut(&mut body.mesh).tri_face.reverse();
+    assert_eq!(unlit(vec![body], BLACK), rows);
+}
+
+/// At one depth the more opaque layer is the one behind, then the one with more red, green and blue:
+/// red at the same opacity as blue, blue once it is more opaque. Neither the order of the bodies nor
+/// how a surface is cut into triangles counts.
+#[test]
+fn surfaces_at_one_depth_keep_one_order() {
+    let red = |corners: &[[[f64; 3]; 3]]| sheets("Red", RED, 0.5, corners);
+    let whole = [sloped(10.0, 1.0)];
+    let cut = [[[0.0, 0.0, 10.0], [6.0, 0.0, 16.0], [0.0, 12.0, 10.0]], [[6.0, 0.0, 16.0], [12.0, 0.0, 22.0], [0.0, 12.0, 10.0]]];
+    let blue = sheets("Blue", BLUE, 0.5, &whole);
+    let rows = unlit(vec![red(&whole), blue.clone()], BLACK);
+    for at in [(2, 2), (6, 2), (1, 9)] {
+        holds(&rows, at, [0.25, 0.0, 0.5], 1.0);
+    }
+    for meshes in [vec![blue.clone(), red(&whole)], vec![red(&cut), blue.clone()], vec![blue, red(&cut)]] {
+        assert_eq!(unlit(meshes, BLACK), rows);
+    }
+    let blue = sheets("Blue", BLUE, 0.75, &whole);
+    let rows = unlit(vec![red(&cut), blue.clone()], BLACK);
+    holds(&rows, (2, 2), [0.5, 0.0, 0.375], 1.0);
+    assert_eq!(unlit(vec![blue, red(&cut)], BLACK), rows);
+}
+
+/// Against layers sorted and blended here from the planes themselves: triangles at random places,
+/// slopes, colours and opacities, in two orders, drawn whole and in uneven tiles.
+#[test]
+fn random_see_through_triangles_match_their_layers_sorted_by_depth() {
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let (width, height) = (60u32, 40u32);
+    let frame = OrthoFrame { basis: Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z }, scale: 1.0, shift: Vec2::ZERO };
+    let projection = Projection::Ortho { frame, grid: PixelGrid { x0: -0.5, y0: 0.5 - f64::from(height), width, height, pitch: 1.0 } };
+    for _ in 0..8 {
+        let layers: Vec<([[f64; 3]; 3], [u8; 3], f64)> = (0..14)
+            .map(|_| {
+                let corner = |next: &mut dyn FnMut() -> f64| [next() * 90.0 - 15.0, next() * 70.0 - 15.0, next() * 50.0];
+                let corners = [corner(&mut next), corner(&mut next), corner(&mut next)];
+                (corners, [(next() * 255.0) as u8, (next() * 255.0) as u8, (next() * 255.0) as u8], 0.1 + 0.8 * next())
+            })
+            .collect();
+        let mut meshes: Vec<_> = layers.iter().map(|(corners, colour, opacity)| sheets("Sheet", *colour, *opacity, &[*corners])).collect();
+        let draw = |meshes: &[ProductMesh], tiles| {
+            let roles = vec![BodyRole::Unlit; meshes.len()];
+            picture(scene(meshes.to_vec()), PictureRequest { projection, tiles, supersample: Supersample::One, roles, background: Some([255; 3]) })
+        };
+        let rows = draw(&meshes, tiles(width, height, 1, 1));
+        meshes.reverse();
+        assert_eq!(draw(&meshes, tiles(width, height, 3, 4)), rows);
+        let mut compared = 0;
+        for (i, pixel) in rows.chunks_exact(4).enumerate() {
+            let (x, y) = ((i as u32 % width) as f64, (i as u32 / width) as f64);
+            let mut over = Vec::new();
+            let mut clear_cut = true;
+            for ([a, b, c], colour, opacity) in &layers {
+                let cross = |p: &[f64; 3], q: &[f64; 3]| (p[0] - x) * (q[1] - y) - (p[1] - y) * (q[0] - x);
+                let (wa, wb, wc) = (cross(b, c), cross(c, a), cross(a, b));
+                let area = wa + wb + wc;
+                let least = (wa / area).min(wb / area).min(wc / area);
+                // Left out: samples on an edge.
+                clear_cut &= least.abs() > 1e-6;
+                if least > 0.0 {
+                    over.push(((wa * a[2] + wb * b[2] + wc * c[2]) / area, colour, opacity));
+                }
+            }
+            over.sort_by(|p, q| q.0.total_cmp(&p.0));
+            // Left out: samples where two layers are as good as at one depth.
+            clear_cut &= over.windows(2).all(|w| w[0].0 - w[1].0 > 1e-4);
+            if !clear_cut {
+                continue;
+            }
+            compared += 1;
+            let mut want = [1.0; 3];
+            for (_, colour, opacity) in over {
+                for (w, c) in want.iter_mut().zip(colour) {
+                    *w = solidcraft_color::srgb::decode8(*c) * opacity + *w * (1.0 - opacity);
+                }
+            }
+            for (got, want) in pixel.iter().zip(want) {
+                // Each layer is rounded to 8 bits, at most half a code or 0.0045 in linear light.
+                let got = solidcraft_color::srgb::decode8(*got);
+                assert!((got - want).abs() < 0.01, "({x}, {y}): {got}, not {want}");
+            }
+        }
+        assert!(compared > 2000, "{compared}");
+    }
+}
+
+/// Three layers over each of 350,000 samples, more than a band holds and several batches' worth:
+/// every sample is in depth order, and the same in tiles.
+#[test]
+fn a_picture_of_crossing_layers_larger_than_the_work_memory_is_in_depth_order_throughout() {
+    let (width, height) = (700u32, 500u32);
+    const { assert!(700 * 500 > layers::BAND_SAMPLES && 3 * layers::BAND_SAMPLES > 2 * layers::MAX_FRAGMENTS) };
+    let frame = OrthoFrame { basis: Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z }, scale: 1.0, shift: Vec2::ZERO };
+    let projection = Projection::Ortho { frame, grid: PixelGrid { x0: -0.5, y0: 0.5 - f64::from(height), width, height, pitch: 1.0 } };
+    let (w, h) = (f64::from(width), f64::from(height));
+    // Over the whole picture and beyond, at a depth linear in x and y.
+    let sheet = |colour, depth: &dyn Fn(f64, f64) -> f64| {
+        let p = |x: f64, y: f64| [x, y, depth(x, y)];
+        let (a, b, c, d) = (p(-9.0, -9.0), p(w + 9.0, -9.0), p(w + 9.0, h + 9.0), p(-9.0, h + 9.0));
+        sheets("Sheet", colour, 0.5, &[[a, b, c], [a, c, d]])
+    };
+    // Red in front left of x = 349.5 and blue right of it; black comes from far behind them at the top to
+    // in front of them at the bottom.
+    let meshes = vec![sheet(RED, &|x, _| 1000.0 + x), sheet([0; 3], &|_, y| 2249.5 - 4.0 * y), sheet(BLUE, &|x, _| 1000.0 + 699.0 - x)];
+    let draw = |tiles| {
+        let roles = vec![BodyRole::Unlit; 3];
+        picture(scene(meshes.clone()), PictureRequest { projection, tiles, supersample: Supersample::One, roles, background: BLACK })
+    };
+    let rows = draw(tiles(width, height, 1, 1));
+    for (i, pixel) in rows.chunks_exact(4).enumerate() {
+        let (x, y) = (f64::from(i as u32 % width), f64::from(i as u32 / width));
+        let mut over = [(1000.0 + x, [1.0, 0.0]), (2249.5 - 4.0 * y, [0.0; 2]), (1699.0 - x, [0.0, 1.0])];
+        over.sort_by(|p, q| q.0.total_cmp(&p.0));
+        if over.windows(2).any(|w| w[0].0 - w[1].0 < 0.01) {
+            continue;
+        }
+        let [red, blue] = over.iter().fold([0.0; 2], |under, (_, c)| [0.5 * c[0] + 0.5 * under[0], 0.5 * c[1] + 0.5 * under[1]]);
+        let want = [solidcraft_color::srgb::encode8(red), 0, solidcraft_color::srgb::encode8(blue), 255];
+        assert!(pixel.iter().zip(want).all(|(&got, want)| got.abs_diff(want) <= 2), "({x}, {y}): {pixel:?}, not {want:?}");
+    }
+    assert_eq!(draw(tiles(width, height, 3, 2)), rows);
+}
+
+/// A sample with more layers than are put in order keeps the order of triangle middles, here of the
+/// bodies as the middles of red and blue are at one depth: blue over red on both sides. Black sheets
+/// behind them on black make up the number.
+#[test]
+fn a_sample_with_too_many_layers_keeps_the_order_of_its_triangles() {
+    let draw = |black: u16| {
+        let mut meshes = vec![sheets("Red", RED, 0.5, &[sloped(10.0, 1.0)]), sheets("Blue", BLUE, 0.5, &[sloped(18.0, -1.0)])];
+        meshes.extend((0..black).map(|i| sheets("Black", [0; 3], 0.5, &[sloped(30.0 + f64::from(i), 0.0)])));
+        unlit(meshes, BLACK)
+    };
+    let most = draw(layers::MAX_LAYERS - 2);
+    holds(&most, (2, 2), [0.5, 0.0, 0.25], 1.0);
+    holds(&most, (6, 2), [0.25, 0.0, 0.5], 1.0);
+    let over = draw(layers::MAX_LAYERS - 1);
+    holds(&over, (2, 2), [0.25, 0.0, 0.5], 1.0);
+    holds(&over, (6, 2), [0.25, 0.0, 0.5], 1.0);
+}
+
+/// The product image of two lit blocks through each other doesn't depend on which comes first, and a
+/// cancelled job stops in each part of putting them in order.
+#[test]
+fn a_product_image_of_crossing_blocks_is_the_same_in_either_order_and_can_be_cancelled() {
+    let glass = |name, colour, half| ProductMesh { opacity: 0.5, ..block(name, colour, Vec3::ZERO, half) };
+    let a = glass("A", [200, 40, 40], Vec3::new(14.0, 14.0, 2.0));
+    let b = glass("B", [40, 40, 200], Vec3::new(2.0, 14.0, 14.0));
+    for fov in [0.0, 0.6] {
+        let mut iso = Camera { distance: 60.0, fov, ..Default::default() };
+        iso.set_view(StandardView::Iso);
+        let request = ImageRequest { camera: iso, ..request() };
+        let draw = |meshes| finish(ImageTask::new(scene(meshes), request.clone(), CancelToken::default()).unwrap());
+        assert_eq!(draw(vec![a.clone(), b.clone()]), draw(vec![b.clone(), a.clone()]));
+        for stage in [Stage::Band, Stage::Glass, Stage::Batch, Stage::Layers, Stage::Blend] {
+            let cancel = CancelToken::default();
+            let mut task = ImageTask::new(scene(vec![a.clone(), b.clone()]), request.clone(), cancel.clone()).unwrap();
+            while task.stage() != stage {
+                assert!(matches!(task.step(1).unwrap(), TaskPoll::Pending(_)), "{stage:?} is never reached");
+            }
+            cancel.cancel();
+            assert_eq!(task.step(4096).err().unwrap().code, ErrorCode::Cancelled);
+        }
+    }
+}
+
+/// The memory that puts layers in order is admitted where two triangles are transparent, and no more
+/// for a larger picture than a band takes.
+#[test]
+fn ordering_memory_is_admitted_with_transparency_only_and_bounded() {
+    let (frame, _) = front_view();
+    let scratch = |opacity: f64, side: u32| {
+        let grid = PixelGrid { x0: -10.0, y0: -10.0, width: side, height: side, pitch: 20.0 / f64::from(side) };
+        let request = PictureRequest {
+            projection: Projection::Ortho { frame: OrthoFrame { shift: Vec2::ZERO, ..frame }, grid },
+            tiles: tiles(side, side, 1, 1),
+            supersample: Supersample::One,
+            roles: Vec::new(),
+            background: None,
+        };
+        let meshes = vec![square("One", [200; 3], opacity, Vec3::ZERO), square("Other", [90; 3], 1.0, Vec3::new(0.0, 1.0, 0.0))];
+        let a = admit_picture(&scene(meshes), &request).unwrap();
+        assert_eq!(a.estimated_total_bytes, a.geometry_bytes + a.preparation_bytes + a.pixel_scratch_bytes);
+        a.pixel_scratch_bytes
+    };
+    // Each sample 16 bytes and two layers of 24.
+    assert_eq!(scratch(0.5, 64) - scratch(1.0, 64), 64 * 64 * (16 + 2 * 24));
+    let most = (layers::BAND_SAMPLES * 16 + layers::MAX_FRAGMENTS * 24) as u64;
+    assert_eq!(scratch(0.5, 1024) - scratch(1.0, 1024), most);
+    assert_eq!(scratch(0.5, 2048) - scratch(1.0, 2048), most);
 }

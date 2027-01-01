@@ -191,8 +191,8 @@ Linear and sRGB GPU attachments have distinct output transfer paths.
 This fixed studio has no cast shadows, environment illumination, indirect bounces,
 emission, anisotropy, coating, absorption or transmission. Lighting magnitudes are
 relative preview values, not calibrated lux or spectral data. The single-scattering
-model can darken rough metals. Transparent legacy looks retain approximate sorted
-alpha blending, including when seen in front of an opaque PBR surface; that is not
+model can darken rough metals. Transparent legacy looks retain alpha blending, in depth
+order in raster images, including when seen in front of an opaque PBR surface; that is not
 glass optics. Nondefault exposure/environment controls remain explicitly unsupported.
 
 Scene uploads keep the product preview's vertex bound (512 MiB on 64-bit desktop, 128 MiB

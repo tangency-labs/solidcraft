@@ -105,10 +105,16 @@ The worker retains its bounded preparation check. Encoded PNG bytes have an addi
 operating-system memory quota. Limits fail with errors rather than allocating unbounded
 buffers. Completed frames keep their memory reservation while bytes are retained.
 
-The CPU path shades in linear light, blends sorted triangle alpha approximately, then
-encodes 8-bit sRGB with straight alpha and an sRGB PNG chunk. Transparent shared edges
-use a consistent fill rule. Intersecting transparent surfaces and triangle sorting
-remain raster approximations. This is not a glass/refraction renderer. Native GPU
+The CPU path shades in linear light, blends transparent surfaces back to front at each
+sample, then encodes 8-bit sRGB with straight alpha and an sRGB PNG chunk. Each layer's
+blend is rounded to 8 bits. Transparent shared edges use a consistent fill rule.
+Surfaces that cross change places where they cross, whatever the order of the bodies or
+the triangles. Depths are compared as 32-bit numbers; of layers at one depth the more
+opaque lies behind, then the one whose assigned colour has more red, then green, then
+blue. A sample under more than 1024 transparent layers keeps the order of its triangles'
+middles instead. Putting layers in order takes at most 10 MiB more, admitted when two or
+more triangles are transparent, and up to about three times as long as without crossings;
+progress stands still meanwhile. This is not a glass/refraction renderer. Native GPU
 preview and CPU export can differ in shading and transparency.
 
 PNG uses the already-transitive Rust `png` crate (MIT OR Apache-2.0), now an explicit

@@ -3,7 +3,8 @@
 //! One rasteriser draws both the product image ([`ImageTask`]: the product camera, one tile, then
 //! a PNG) and pictures ([`PictureTask`]: the product camera or an orthographic view frame, any
 //! pixel windows, each handed back as straight-alpha sRGB rows). It prepares once (appearances,
-//! projected triangles, glass sorted back to front) and then draws each tile.
+//! projected triangles, glass sorted back to front) and then draws each tile, putting glass that
+//! crosses in the order of depth at each sample.
 
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeMap;
@@ -18,6 +19,7 @@ use super::{CancelToken, ErrorCode, ImageRequest, JobError, Phase, Progress, Res
 use crate::{FaceAppearance, ProductScene, RenderFormat, RenderMode, RenderOperation, RenderRequest};
 use solidcraft_viewport::{Camera, Mat4};
 
+mod layers;
 #[cfg(test)]
 #[path = "image_tests.rs"]
 mod tests;
@@ -27,7 +29,7 @@ pub const MAX_GEOMETRY_BYTES: u64 = 128 * 1024 * 1024;
 pub const MAX_JOB_BYTES: u64 = 384 * 1024 * 1024;
 pub const MAX_PIXEL_TESTS: u64 = 128_000_000;
 /// A picture's, however large: a fixed bound on its time, about a minute at worst on one thread, when
-/// every test paints a surface.
+/// every test paints a surface, and up to about three when every one is of crossing glass ([`layers`]).
 pub const MAX_PICTURE_PIXEL_TESTS: u64 = 250_000_000;
 /// Each tile of a picture looks at every triangle again, projecting it to find its part in the tile: at most this
 /// many looks in all, a bound on that part of its time (1024 tiles at [`MAX_TRIANGLES`]).
@@ -159,7 +161,7 @@ pub(crate) fn admit_base(scene: &ProductScene, request: &ImageRequest) -> Result
     let projection = Projection::Camera { camera: request.camera, width: request.width, height: request.height };
     let view = projection.view(scene, Supersample::Two.factor())?;
     let whole = [PixelWindow { x0: 0, y0: 0, x1: request.width, y1: request.height }];
-    admission.projected_pixel_tests = Some(projected_pixel_tests(scene, &view, &[], &whole, Supersample::Two.factor(), MAX_PIXEL_TESTS)?);
+    admit_projected(&mut admission, scene, &view, &[], &whole, Supersample::Two.factor(), MAX_PIXEL_TESTS)?;
     Ok(admission)
 }
 
@@ -359,6 +361,13 @@ fn admit_source_with_limits(
     })
 }
 
+fn check_job_bytes(total: u64) -> Result<()> {
+    if total > MAX_JOB_BYTES {
+        return Err(limit("product job exceeds its 384 MiB admission estimate"));
+    }
+    Ok(())
+}
+
 /// The CPU raster scratch/preparation estimate and its 384 MiB per-job check.
 fn admit_raster(source: Source) -> Result<Admission> {
     let mut a = source.admission;
@@ -374,9 +383,7 @@ fn admit_raster(source: Source) -> Result<Admission> {
         .checked_add(preparation)
         .and_then(|n| n.checked_add(source.raster_scratch_bytes))
         .ok_or_else(|| limit("image memory overflow"))?;
-    if total > MAX_JOB_BYTES {
-        return Err(limit("product job exceeds its 384 MiB admission estimate"));
-    }
+    check_job_bytes(total)?;
     a.pixel_scratch_bytes = source.raster_scratch_bytes;
     a.preparation_bytes = preparation;
     a.estimated_total_bytes = total;
@@ -475,9 +482,18 @@ fn row_span([a, b, c]: &[[f64; 3]; 3], area: f64, [x0, x1]: [usize; 2], y: usize
     (from <= to).then_some([from as usize, to as usize])
 }
 
-/// A request's pixel tests, counted before a job starts as its raster will count them.
-fn projected_pixel_tests(scene: &ProductScene, view: &View, roles: &[BodyRole], tiles: &[PixelWindow], ss: usize, max: u64) -> Result<u64> {
-    let mut tests = 0;
+/// A request's pixel tests, counted before a job starts as its raster will count them, and the
+/// memory that puts its transparent triangles in order ([`layers`]).
+fn admit_projected(
+    admission: &mut Admission,
+    scene: &ProductScene,
+    view: &View,
+    roles: &[BodyRole],
+    tiles: &[PixelWindow],
+    ss: usize,
+    max: u64,
+) -> Result<()> {
+    let (mut tests, mut glass) = (0, 0);
     for (body_index, body) in scene.meshes.iter().enumerate() {
         let role = body_role(roles, body_index);
         let mut looks = BTreeMap::new();
@@ -489,14 +505,19 @@ fn projected_pixel_tests(scene: &ProductScene, view: &View, roles: &[BodyRole], 
         for index in 0..body.mesh.triangles.len() {
             let (world, normals) = corners(body, index)?;
             let face = body.mesh.tri_face.get(index).and_then(|face| looks.get(face)).copied();
-            if look(body, face, role, normals)?.is_some()
+            if let Some(look) = look(body, face, role, normals)?
                 && let Some(placed) = view.place(world)?
             {
                 add_pixel_tests(&mut tests, &placed, tiles, ss, max)?;
+                glass += usize::from(look.opacity < 1.0);
             }
         }
     }
-    Ok(tests)
+    let layers = layers::bytes(tiles, ss, glass);
+    admission.projected_pixel_tests = Some(tests);
+    admission.pixel_scratch_bytes += layers;
+    admission.estimated_total_bytes += layers;
+    check_job_bytes(admission.estimated_total_bytes)
 }
 
 fn reserve<T>(count: usize) -> Result<Vec<T>> {
@@ -708,7 +729,7 @@ pub fn admit_picture(scene: &ProductScene, request: &PictureRequest) -> Result<A
     }
     let view = request.projection.view(scene, request.supersample.factor())?;
     let ss = request.supersample.factor();
-    admission.projected_pixel_tests = Some(projected_pixel_tests(scene, &view, &request.roles, &request.tiles, ss, MAX_PICTURE_PIXEL_TESTS)?);
+    admit_projected(&mut admission, scene, &view, &request.roles, &request.tiles, ss, MAX_PICTURE_PIXEL_TESTS)?;
     Ok(admission)
 }
 
@@ -831,6 +852,8 @@ struct Triangle {
     world: [Vec3; 3],
     normals: [Vec3; 3],
     inv_w: [f64; 3],
+    /// Its assigned colour, and that in linear light.
+    assigned: [u8; 3],
     colour: [f64; 3],
     opacity: f64,
     surface: Option<solidcraft_viewport::surface::OpaqueSurface>,
@@ -849,8 +872,8 @@ impl Triangle {
     fn new(world: [Vec3; 3], look: Look, placed: Placed) -> Self {
         let Look { colour, opacity, surface, role, normals } = look;
         let Placed { points, inv_w, area, bounds } = placed;
-        let mut triangle =
-            Self { points, world, normals, inv_w, colour: colour.map(decode), opacity, surface, role, area, bounds, x: 0, y: 0, end: 0 };
+        let (assigned, colour) = (colour, colour.map(decode));
+        let mut triangle = Self { points, world, normals, inv_w, assigned, colour, opacity, surface, role, area, bounds, x: 0, y: 0, end: 0 };
         triangle.start_row(bounds[2]);
         triangle
     }
@@ -887,7 +910,14 @@ enum Stage {
     Sort,
     Clear,
     Opaque,
+    /// The glass of a tile, band by band ([`layers`]): a band is made ready and painted in the order
+    /// of triangle middles; then, where its layers cross, batch by batch, samples are chosen, their
+    /// layers kept and blended in the order of depth.
+    Band,
     Glass,
+    Batch,
+    Layers,
+    Blend,
     Downsample,
     Encode,
     Done,
@@ -911,7 +941,7 @@ pub enum PicturePoll {
 /// (appearances, projected triangles, glass sorted back to front), then draws each tile on a
 /// canvas of its own, sampling at the same whole-picture positions whichever tile a sample falls
 /// in, so tiles put side by side are the picture drawn whole.
-/// Transparency sorts triangle centres and blends in linear space; it is not refraction.
+/// Transparency blends in linear space, back to front at each sample ([`layers`]); it is not refraction.
 struct Raster {
     scene: ProductScene,
     admission: Admission,
@@ -945,6 +975,7 @@ struct Raster {
     pixel_done: u64,
     draw: usize,
     triangle: Option<Triangle>,
+    layers: layers::Layers,
     output: Vec<u8>,
 }
 
@@ -1004,6 +1035,7 @@ impl Raster {
             pixel_done: 0,
             draw: 0,
             triangle: None,
+            layers: layers::Layers::default(),
         })
     }
 
@@ -1023,13 +1055,14 @@ impl Raster {
                 done: self.prepare_done,
                 total: self.admission.face_appearances + self.admission.triangles + self.scene.meshes.len() as u64 + self.glass.len() as u64 * 19,
             },
-            Stage::Clear | Stage::Opaque | Stage::Glass | Stage::Downsample | Stage::Encode => {
+            Stage::Done => Progress { phase: Phase::Completed, done: 1, total: 1 },
+            // Putting crossed layers in order isn't known beforehand: the count stands still meanwhile.
+            _ => {
                 // In u64: a large picture's canvas outgrows a 32-bit usize.
                 let samples: u64 = self.tiles.iter().map(|t| (t.width() * t.height() * self.ss * self.ss) as u64).sum();
                 let total = self.pixel_tests + samples + samples / (self.ss * self.ss) as u64;
                 Progress { phase: Phase::Running, done: self.pixel_done.min(total), total }
             }
-            Stage::Done => Progress { phase: Phase::Completed, done: 1, total: 1 },
         }
     }
 
@@ -1044,7 +1077,10 @@ impl Raster {
                 Stage::Prepare => self.prepare_step().map(|()| 1)?,
                 Stage::Sort => self.sort_step().map(|()| 1)?,
                 Stage::Clear => self.clear_run(budget)?,
-                Stage::Opaque | Stage::Glass => self.draw_run(budget)?,
+                Stage::Opaque | Stage::Glass | Stage::Layers => self.draw_run(budget)?,
+                Stage::Band => self.band_run(budget)?,
+                Stage::Batch => self.batch_run(budget)?,
+                Stage::Blend => self.blend_run(budget)?,
                 Stage::Downsample => match self.downsample_run(budget)? {
                     Some(tile) => return Ok(tile),
                     None => budget,
@@ -1193,27 +1229,38 @@ impl Raster {
         Ok(left)
     }
 
-    /// Up to `budget` units of the tile's opaque or glass pass, each placing a triangle or testing
-    /// one of its samples; the units used.
+    /// Up to `budget` units of a pass over the tile's opaque triangles or the glass ones, each placing
+    /// a triangle or testing one of its samples; the units used.
     fn draw_run(&mut self, budget: usize) -> Result<usize> {
         let window = self.window()?;
         // The tile's canvas samples, in whole-canvas coordinates.
         let (cx0, cx1) = (window.x0 as usize * self.ss, window.x1 as usize * self.ss - 1);
         let (cy0, cy1) = (window.y0 as usize * self.ss, window.y1 as usize * self.ss - 1);
-        let (clear, tile) = (self.clear(), (cx0, cy0, cx1 - cx0 + 1));
+        let width = cx1 - cx0 + 1;
+        let (clear, tile) = (self.clear(), (cx0, cy0, width));
+        let [y0, y1] = match self.stage {
+            Stage::Glass => self.layers.rows,
+            Stage::Layers => self.layers.batch_rows(width),
+            _ => [cy0, cy1],
+        };
+        // The band's first sample on the tile's canvas.
+        let band = self.layers.rows[0].saturating_sub(cy0) * width;
         for used in 1..=budget {
             let Some(triangle) = self.triangle.as_mut() else {
                 let list = if self.stage == Stage::Opaque { &self.opaque } else { &self.glass };
                 let Some(draw) = list.get(self.draw).copied() else {
-                    self.stage = if self.stage == Stage::Opaque { Stage::Glass } else { Stage::Downsample };
-                    self.draw = 0;
+                    match self.stage {
+                        Stage::Opaque => self.start_band(cy0)?,
+                        Stage::Glass => self.band_painted()?,
+                        _ => self.batch_kept(),
+                    }
                     return Ok(used);
                 };
-                // Only the part of the triangle's bounds inside this tile; one outside it is passed
-                // over before it is painted.
+                // Only the part of the triangle's bounds inside this tile and the rows of the pass; one
+                // outside them is passed over before it is painted.
                 let (world, normals) = self.corners(draw)?;
                 let inside = self.view.place(world)?.and_then(|mut placed| {
-                    placed.bounds = narrowed(placed.bounds, [cx0, cx1, cy0, cy1])?;
+                    placed.bounds = narrowed(placed.bounds, [cx0, cx1, y0, y1])?;
                     Some(placed)
                 });
                 self.triangle = match inside {
@@ -1226,7 +1273,12 @@ impl Raster {
                 continue;
             };
             if triangle.x <= triangle.end {
-                raster_pixel(triangle, tile, &self.view, self.studio_weights, clear, &mut self.pixels, &mut self.depth)?;
+                let (view, weights) = (&self.view, self.studio_weights);
+                match self.stage {
+                    Stage::Opaque => raster_pixel(triangle, tile, view, weights, clear, &mut self.pixels, &mut self.depth)?,
+                    Stage::Glass => glass_pixel(triangle, tile, view, weights, &mut self.pixels, &self.depth, band, &mut self.layers)?,
+                    _ => keep_layer(triangle, tile, view, weights, &self.depth, band, &mut self.layers)?,
+                }
             }
             triangle.x += 1;
             if triangle.x > triangle.end {
@@ -1238,7 +1290,7 @@ impl Raster {
                     self.draw += 1;
                 }
             }
-            self.pixel_done += 1;
+            self.pixel_done += u64::from(self.stage != Stage::Layers);
         }
         Ok(budget)
     }
@@ -1274,6 +1326,7 @@ impl Raster {
                 self.opaque = Vec::new();
                 self.glass = Vec::new();
                 self.scratch = Vec::new();
+                self.layers = layers::Layers::default();
                 self.looks = Vec::new();
                 self.scene.meshes.clear();
                 self.stage = Stage::Done;
@@ -1401,40 +1454,117 @@ impl ImageTask {
     }
 }
 
-/// Shades and stores one sample: the triangle's at its cursor `(t.x, t.y)`, in a tile whose
-/// canvas starts at whole-canvas sample `(x0, y0)` and is `width` samples wide. A depth-only
-/// triangle in front puts back `clear`, so it hides what was drawn behind it in either order.
+/// A sample of a triangle that nothing solid hides.
+struct Hit {
+    /// On the tile's canvas.
+    index: usize,
+    depth: f32,
+    /// The weights of the triangle's corners.
+    weights: [f64; 3],
+}
+
+/// The triangle's sample at its cursor `(t.x, t.y)`, in a tile whose canvas starts at whole-canvas
+/// sample `(x0, y0)` and is `width` samples wide; `None` when it isn't the triangle's or lies behind
+/// `depth`.
+#[inline(always)]
+fn hit(t: &Triangle, (x0, y0, width): (usize, usize, usize), depth: &[f32]) -> Result<Option<Hit>> {
+    let [a, b, c] = t.points;
+    let Some([w0, w1, w2]) = sample_weights(&t.points, t.area, t.x, t.y) else {
+        return Ok(None);
+    };
+    let z = (w0 * a[2] + w1 * b[2] + w2 * c[2]) as f32;
+    let index = (t.y - y0) * width + (t.x - x0);
+    let solid = *depth.get(index).ok_or_else(|| invalid("missing pixel depth"))?;
+    Ok((z <= solid).then_some(Hit { index, depth: z, weights: [w0, w1, w2] }))
+}
+
+/// Shades and stores one sample of a solid triangle. A depth-only triangle in front puts back `clear`,
+/// so it hides what was drawn behind it in either order.
 fn raster_pixel(
     t: &Triangle,
-    (x0, y0, width): (usize, usize, usize),
+    tile: (usize, usize, usize),
     view: &View,
     studio_weights: Option<[f64; 3]>,
     clear: [u8; 4],
     pixels: &mut [[u8; 4]],
     depth: &mut [f32],
 ) -> Result<()> {
-    let [a, b, c] = t.points;
-    let Some([w0, w1, w2]) = sample_weights(&t.points, t.area, t.x, t.y) else {
+    let Some(hit) = hit(t, tile, depth)? else {
         return Ok(());
     };
-    let z = (w0 * a[2] + w1 * b[2] + w2 * c[2]) as f32;
-    let index = (t.y - y0) * width + (t.x - x0);
-    let old_depth = depth.get_mut(index).ok_or_else(|| invalid("missing pixel depth"))?;
-    if z > *old_depth {
+    let pixel = if t.role == BodyRole::DepthOnly {
+        clear
+    } else {
+        let Some(colour) = shaded(t, hit.weights, view, studio_weights)? else {
+            return Ok(());
+        };
+        [encode(colour[0]), encode(colour[1]), encode(colour[2]), 255]
+    };
+    *depth.get_mut(hit.index).ok_or_else(|| invalid("missing pixel depth"))? = hit.depth;
+    *pixels.get_mut(hit.index).ok_or_else(|| invalid("missing colour pixel"))? = pixel;
+    Ok(())
+}
+
+/// Paints one sample of a transparent triangle over what is there and notes it in the band, which
+/// starts at sample `band` of the tile's canvas.
+#[expect(clippy::too_many_arguments)]
+fn glass_pixel(
+    t: &Triangle,
+    tile: (usize, usize, usize),
+    view: &View,
+    studio_weights: Option<[f64; 3]>,
+    pixels: &mut [[u8; 4]],
+    depth: &[f32],
+    band: usize,
+    layers: &mut layers::Layers,
+) -> Result<()> {
+    let Some(hit) = hit(t, tile, depth)? else {
+        return Ok(());
+    };
+    let Some(colour) = shaded(t, hit.weights, view, studio_weights)? else {
+        return Ok(());
+    };
+    let pixel = pixels.get_mut(hit.index).ok_or_else(|| invalid("missing colour pixel"))?;
+    layers.paint(hit.index - band, hit.depth, *pixel)?;
+    blend(pixel, colour, t.opacity);
+    Ok(())
+}
+
+/// Keeps one sample of a transparent triangle, where the batch wants it.
+fn keep_layer(
+    t: &Triangle,
+    tile: (usize, usize, usize),
+    view: &View,
+    studio_weights: Option<[f64; 3]>,
+    depth: &[f32],
+    band: usize,
+    layers: &mut layers::Layers,
+) -> Result<()> {
+    let (x0, y0, width) = tile;
+    if !layers.keeps((t.y - y0) * width + (t.x - x0) - band) {
         return Ok(());
     }
+    let Some(hit) = hit(t, tile, depth)? else {
+        return Ok(());
+    };
+    let Some(colour) = shaded(t, hit.weights, view, studio_weights)? else {
+        return Ok(());
+    };
+    let (colour, opacity) = (colour.map(|v| v as f32), t.opacity as f32);
+    layers.keep(hit.index - band, layers::Fragment { depth: hit.depth, colour, opacity, assigned: t.assigned })
+}
+
+/// The linear colour of a triangle at a sample; `None` where there is none to draw.
+#[inline(always)]
+fn shaded(t: &Triangle, [w0, w1, w2]: [f64; 3], view: &View, studio_weights: Option<[f64; 3]>) -> Result<Option<[f64; 3]>> {
     let colour = match t.role {
-        BodyRole::DepthOnly => {
-            *old_depth = z;
-            *pixels.get_mut(index).ok_or_else(|| invalid("missing colour pixel"))? = clear;
-            return Ok(());
-        }
+        BodyRole::DepthOnly => return Ok(None),
         BodyRole::Unlit => t.colour,
         BodyRole::Painted => {
             let weights = [w0 * t.inv_w[0], w1 * t.inv_w[1], w2 * t.inv_w[2]];
             let sum: f64 = weights.iter().sum();
             if !sum.is_finite() || sum <= 1e-12 {
-                return Ok(());
+                return Ok(None);
             }
             let n = t.normals.iter().zip(weights).fold(Vec3::ZERO, |v, (n, w)| v + *n * (w / sum)).normalized().unwrap_or(Vec3::Z);
             if let Some(surface) = t.surface {
@@ -1459,19 +1589,17 @@ fn raster_pixel(
     if colour.iter().any(|v| !v.is_finite()) {
         return Err(invalid("non-finite shaded colour"));
     }
-    let pixel = pixels.get_mut(index).ok_or_else(|| invalid("missing colour pixel"))?;
-    if t.opacity >= 1.0 {
-        *old_depth = z;
-        *pixel = [encode(colour[0]), encode(colour[1]), encode(colour[2]), 255];
-    } else {
-        let old_alpha = f64::from(pixel[3]) / 255.0;
-        let alpha = t.opacity + old_alpha * (1.0 - t.opacity);
-        for (out, src) in pixel.iter_mut().take(3).zip(colour) {
-            *out = encode((src * t.opacity + decode(*out) * old_alpha * (1.0 - t.opacity)) / alpha);
-        }
-        pixel[3] = (alpha * 255.0).round() as u8;
+    Ok(Some(colour))
+}
+
+/// Blends a linear colour over a straight-alpha sRGB pixel.
+fn blend(pixel: &mut [u8; 4], colour: [f64; 3], opacity: f64) {
+    let old_alpha = f64::from(pixel[3]) / 255.0;
+    let alpha = opacity + old_alpha * (1.0 - opacity);
+    for (out, src) in pixel.iter_mut().take(3).zip(colour) {
+        *out = encode((src * opacity + decode(*out) * old_alpha * (1.0 - opacity)) / alpha);
     }
-    Ok(())
+    pixel[3] = (alpha * 255.0).round() as u8;
 }
 
 /// Each sRGB code's linear value, as [`srgb::decode8`] gives it.
