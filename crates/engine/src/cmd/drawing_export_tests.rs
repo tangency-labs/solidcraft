@@ -3114,6 +3114,17 @@ fn every_word_a_drawing_prints_comes_from_its_language() {
         }
     }
 
+    // The first sheet again, of the plate with a general tolerance: it goes before the template's note (#36553).
+    let plate = s.doc.components.iter().find(|c| c.name == "Plate").unwrap().id;
+    let sizes = json!({"ranges": [{"up_to": 30, "deviation": 0.2}, {"deviation": 0.3}], "angle_deg": 1});
+    let surface = json!({"tolerance_mm": 0.3, "except": [[50, 0, 10]]});
+    let all = json!({"component": plate, "sizes": sizes, "applies_to": ["sizes", "distances", "angles"], "surface": surface});
+    run(&mut s, "annotation.general.set", all);
+    run(&mut s, "drawing.sheet.set", json!({"sheet": sheet, "documents": {"source": source, "component": plate}}));
+    let d = s.drawing("test").unwrap().clone();
+    let scene = crate::drawing_scene::build(&s, &d, record.id).unwrap().scene;
+    walk(&format!("{} / {} (general tolerance)", d.name, record.name), scene.groups.as_slice());
+
     println!("G2: words still to translate, each a follow-up of #19884:");
     for (phrase, why) in &to_translate {
         println!("  {phrase:?}: {why}");

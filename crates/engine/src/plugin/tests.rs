@@ -1290,6 +1290,10 @@ fn sketch_insert_inline_text_needs_no_file_permission_but_path_does() {
         assert_eq!(command_group_for(cmd, &json!({"text": "data", "path": "a.dxf"})), Some("file"), "{cmd} text+path");
         assert_eq!(command_group_for(cmd, &json!({})), Some("file"), "{cmd} missing text");
     }
+    // A general tolerance's table is given, or read from a file (#36553).
+    for (params, group) in [(json!({"text": "x"}), None), (json!({"path": null}), None), (json!({"path": "table.csv"}), Some("file"))] {
+        assert_eq!(command_group_for("annotation.general.set", &params), group, "{params}");
+    }
 
     let mut m = manifest();
     m["runtime"]["commands"] = json!(["sketch.insert_dxf", "sketch.insert_svg", "sketch.insert_airfoil"]);
