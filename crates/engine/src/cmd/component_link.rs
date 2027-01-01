@@ -45,6 +45,7 @@ mod extract;
 mod link_parameters;
 #[path = "link_reads_cache.rs"]
 mod link_reads_cache;
+pub(super) use extract::attached_planes;
 pub(super) use extract::extract as extract_component;
 pub(super) use extract::extract_for_split;
 pub(super) use extract::file_in_use;

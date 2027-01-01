@@ -1143,6 +1143,309 @@ fn world_bodies(s: &Session) -> std::collections::BTreeMap<String, (u64, i64, [i
         .collect()
 }
 
+/// A pick at `at` on the flat face of `body` with outward normal `n`, as the frame commands take it.
+fn face_pick(s: &Session, body: &str, at: [f64; 3], n: [f64; 3]) -> Value {
+    let state = s.model.state();
+    let b = state.body(body).unwrap();
+    let (point, n) = (Vec3::new(at[0], at[1], at[2]), Vec3::new(n[0], n[1], n[2]));
+    let on = |i: &usize| b.body.planar_face(*i).is_some_and(|p| p.normal().dot(n) > 0.999 && (p.origin - point).dot(n).abs() < 1e-6);
+    let index = (0..b.body.face_count()).find(on).unwrap();
+    json!({"body": body, "index": index, "face": at})
+}
+
+/// The features without an error, which all of them should be.
+fn all_build(s: &Session) -> bool {
+    s.doc.features.iter().all(|f| s.model.result(f.id).is_some_and(|r| r.error.is_none()))
+}
+
+/// Construction plane `name` in the world: its origin, x direction and normal.
+fn world_plane(s: &Session, name: &str) -> [Vec3; 3] {
+    let f = s.doc.find_feature(name).unwrap();
+    let state = s.model.state();
+    let made = state.construct.iter().find(|c| c.feature == f.id).unwrap();
+    let solidcraft_doc::construct::ConstructGeom::Plane(p) = made.geom.placed(&s.doc.component_transform(f.component)) else {
+        panic!("{name} is a plane")
+    };
+    [p.origin, p.x, p.normal()]
+}
+
+fn same_plane(a: [Vec3; 3], b: [Vec3; 3]) -> bool {
+    a.iter().zip(b).all(|(a, b)| a.dist(b) < 1e-9)
+}
+
+/// A 40 x 30 x 10 box `Block` with the plane `Above`, 15 mm over its top face.
+fn block_and_plane() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Block", "name": "Block"}));
+    run(&mut s, "construct.plane.offset", json!({"base": {"face": [20, 15, 10]}, "offset": 15, "name": "Above"}));
+    s
+}
+
+/// A new component `Part`, 100 mm along X and a quarter turn about Z from the design when `elsewhere`.
+fn new_part(s: &mut Session, elsewhere: bool) -> u64 {
+    let part = run(s, "component.create", json!({"name": "Part", "activate": false}));
+    if elsewhere {
+        let place = json!({"occurrence": part["occurrence"], "translate": [100, 0, 0], "axis": [0, 0, 1], "angle": "90 deg",
+            "capture": true, "move_grounded": true});
+        run(s, "occurrence.move", place);
+    }
+    part["component"].as_u64().unwrap()
+}
+
+/// What stands on a face of a part moves with the part, as a sketch on the face does (#46518): a
+/// mirror across the face, a revolve that ends at it, and the frame parts and the surface that are
+/// made from one. Every body stays where it was in the world, and nothing fails.
+#[test]
+fn move_features_takes_what_stands_on_the_parts_faces() {
+    type Build = fn(&mut Session);
+    let tube = |s: &mut Session, name: &str, line: Value| {
+        let path = format!("{name} path");
+        run(s, "sketch.create", json!({"plane": "XY", "name": path}));
+        run(s, "sketch.line", json!({"points": line}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "frame.member", json!({"sketch": path, "profile": {"size": "SHS 100x100x5"}, "body_name": name}));
+    };
+    let mirror: Build = |s| {
+        run(s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Block"}));
+        run(s, "solid.box", json!({"corner": [50, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new", "body_name": "Nub"}));
+        run(s, "solid.mirror", json!({"bodies": ["Nub"], "plane": {"face": [40, 15, 5]}}));
+    };
+    let revolve: Build = |s| {
+        run(s, "solid.box", json!({"corner": [0, 0, -2], "length": 2, "width": 12, "height": 4, "body_name": "Fence"}));
+        run(s, "sketch.create", json!({"plane": "XZ", "name": "Ring"}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": [5, 0], "p1": [8, 4]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.revolve", json!({"sketch": "Ring", "axis": "Z", "operation": "new", "to": {"face": [0, 11, 0]}, "body_name": "Bend"}));
+    };
+    for (what, build, bodies) in [("mirror", mirror, 3), ("revolve", revolve, 2)] {
+        for elsewhere in [false, true] {
+            let mut s = Session::default();
+            build(&mut s);
+            moves_whole(s, elsewhere, bodies, what);
+        }
+    }
+
+    let end = |s: &Session| face_pick(s, "Tube", [0.0, 47.5, 0.0], [-1.0, 0.0, 0.0]);
+    let top = |s: &Session, x: f64| face_pick(s, "Tube", [x, 0.0, 50.0], [0.0, 0.0, 1.0]);
+    for what in ["frame.plate", "frame.end_cap", "frame.end_plate", "frame.gusset", "frame.joint_plate", "frame.trim"] {
+        let mut s = Session::default();
+        tube(&mut s, "Tube", json!([[0, 0], [500, 0]]));
+        let (params, bodies) = match what {
+            "frame.plate" => {
+                let mut p = end(&s);
+                for (key, value) in [("shape", json!("rectangle")), ("width", json!(150)), ("height", json!(150)), ("thickness", json!(8))] {
+                    p[key] = value;
+                }
+                (p, 2)
+            }
+            "frame.end_cap" => (json!({"faces": [end(&s)], "thickness": 6}), 2),
+            "frame.end_plate" => (json!({"faces": [end(&s)], "direction": "outward"}), 2),
+            "frame.gusset" => {
+                run(&mut s, "solid.box", json!({"corner": [200, -50, 50], "length": 40, "width": 100, "height": 200, "body_name": "Post"}));
+                let supports = json!([face_pick(&s, "Post", [200.0, 0.0, 150.0], [-1.0, 0.0, 0.0]), top(&s, 150.0)]);
+                (json!({"supports": supports, "leg1": 80, "leg2": 100, "thickness": 6}), 3)
+            }
+            "frame.joint_plate" => {
+                tube(&mut s, "Web", json!([[250, 0], [250, 300]]));
+                let joints = json!([{"face": top(&s, 250.0), "members": [{"body": "Tube"}, {"body": "Web"}]}]);
+                (json!({"joints": joints, "reach": 150, "thickness": 10}), 3)
+            }
+            _ => {
+                run(&mut s, "solid.box", json!({"corner": [600, -50, -50], "length": 40, "width": 100, "height": 100, "body_name": "Wall"}));
+                let wall = face_pick(&s, "Wall", [600.0, 0.0, 0.0], [-1.0, 0.0, 0.0]);
+                (json!({"members": ["Tube"], "to": {"plane": wall}, "end": "end"}), 2)
+            }
+        };
+        run(&mut s, what, params);
+        moves_whole(s, false, bodies, what);
+    }
+
+    #[cfg(feature = "solidcore")]
+    {
+        let mut s = Session::default();
+        let plane = json!({"origin": [0, 0, 0], "x_dir": [0, 0, 1], "y_dir": [1, 0, 0]});
+        run(&mut s, "sketch.create", json!({"plane": plane, "name": "Section"}));
+        let d = 200.0f64.sqrt();
+        run(&mut s, "sketch.line", json!({"points": [[d, d], [20, 0]], "ids": ["cut"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "Section", "curves": ["cut"], "distance": 30, "body_name": "Cap"}));
+        run(&mut s, "solid.box", json!({"corner": [-5, 0, 100], "length": 5, "width": 30, "height": 10, "body_name": "Stop"}));
+        run(&mut s, "surface.match", json!({"body": "Cap", "edges": [[0, 15, 20]], "order": "mirror", "plane": {"face": [0, 15, 105]}}));
+        // A surface has no volume: its area and its place are compared.
+        let shape = |s: &Session| {
+            let state = s.world_state().unwrap();
+            let b = state.body("Cap").unwrap();
+            let bounds = b.body.exact_bounds().unwrap();
+            (b.measure().unwrap().area, bounds.min, bounds.max)
+        };
+        let (area, min, max) = shape(&s);
+        let all: Vec<u64> = s.doc.features.iter().map(|f| f.id).collect();
+        let part = new_part(&mut s, false);
+        run(&mut s, "component.move_features", json!({"features": all, "component": part}));
+        assert!(all_build(&s), "surface match");
+        let now = shape(&s);
+        assert!((now.0 - area).abs() < 1e-6 && now.1.dist(min) < 1e-6 && now.2.dist(max) < 1e-6, "{now:?}");
+    }
+}
+
+/// Moves every feature of `s` into a new component, and checks that its `count` bodies are that
+/// component's and stay as they are in the world.
+fn moves_whole(mut s: Session, elsewhere: bool, count: usize, what: &str) {
+    let all: Vec<u64> = s.doc.features.iter().map(|f| f.id).collect();
+    let mut wanted = world_bodies(&s);
+    assert_eq!(wanted.len(), count, "{what}: {wanted:?}");
+    let part = new_part(&mut s, elsewhere);
+    run(&mut s, "component.move_features", json!({"features": all, "component": part}));
+    assert!(all_build(&s), "{what}");
+    for body in wanted.values_mut() {
+        body.0 = part;
+    }
+    assert_eq!(world_bodies(&s), wanted, "{what}, elsewhere: {elsewhere}");
+}
+
+/// An offset plane on a face of the part moves with the part (#46518), into the part's component,
+/// on to another and back to the design, also where the component stands elsewhere. It stays where
+/// it was, with its origin and axes, and still follows the face.
+#[test]
+fn move_features_takes_an_offset_plane_on_the_parts_face() {
+    for elsewhere in [false, true] {
+        let mut s = block_and_plane();
+        let before = world_plane(&s, "Above");
+        assert!(before[0].dist(Vec3::new(20.0, 15.0, 25.0)) < 1e-9, "{before:?}");
+        let other = run(&mut s, "component.create", json!({"name": "Other", "activate": false}))["component"].as_u64().unwrap();
+        let part = new_part(&mut s, elsewhere);
+        for to in [part, other, 0] {
+            run(&mut s, "component.move_features", json!({"features": ["Block", "Above"], "component": to}));
+            assert!(all_build(&s), "to {to}");
+            assert_eq!(s.doc.find_feature("Above").map(|f| f.component), Some(to));
+            let now = world_plane(&s, "Above");
+            assert!(same_plane(now, before), "to {to}, elsewhere {elsewhere}: {now:?}");
+            run(&mut s, "timeline.edit", json!({"feature": "Block", "set": {"height": "20 mm"}}));
+            assert!((world_plane(&s, "Above")[0].z - 35.0).abs() < 1e-9, "to {to}: it follows the face");
+            run(&mut s, "edit.undo", json!({}));
+        }
+    }
+}
+
+/// So does a plane at an angle to the face, turned about an edge of it (#46518).
+#[test]
+fn move_features_takes_a_plane_at_an_angle_to_the_parts_face() {
+    let mut s = block_and_plane();
+    let tilted = json!({"base": {"face": [20, 15, 10]}, "axis": {"edge": [20, 0, 10]}, "angle": "30 deg", "name": "Tilted"});
+    run(&mut s, "construct.plane.at_angle", tilted);
+    let before = world_plane(&s, "Tilted");
+    assert!((before[2].z - 30f64.to_radians().det_cos()).abs() < 1e-9, "{before:?}");
+    let part = new_part(&mut s, false);
+    run(&mut s, "component.move_features", json!({"features": ["Block", "Above", "Tilted"], "component": part}));
+    assert!(all_build(&s));
+    assert_eq!(s.doc.find_feature("Tilted").map(|f| f.component), Some(part));
+    assert!(same_plane(world_plane(&s, "Tilted"), before), "{:?}", world_plane(&s, "Tilted"));
+}
+
+/// The plane alone, or the part without it: the plane stays on the face, as a sketch does (#46518).
+#[test]
+fn move_features_keeps_a_plane_on_a_face_it_is_parted_from() {
+    for moved in ["Block", "Above"] {
+        for elsewhere in [false, true] {
+            let mut s = block_and_plane();
+            let before = world_plane(&s, "Above");
+            let part = new_part(&mut s, elsewhere);
+            run(&mut s, "component.move_features", json!({"features": [moved], "component": part}));
+            assert!(all_build(&s), "{moved}");
+            let now = world_plane(&s, "Above");
+            assert!(same_plane(now, before), "{moved}, elsewhere {elsewhere}: {now:?}");
+            run(&mut s, "timeline.edit", json!({"feature": "Block", "set": {"height": "20 mm"}}));
+            assert!((world_plane(&s, "Above")[0].z - 35.0).abs() < 1e-9, "{moved}: it follows the face");
+        }
+    }
+}
+
+/// A plane measured from where the design's origin falls on a box's face would not stay there in a
+/// component that stands elsewhere, nor would a sketch on it: the move is refused and nothing changes.
+#[test]
+fn move_features_refuses_to_shift_a_plane_on_a_moved_face() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Block", "name": "Block"}));
+    run(&mut s, "construct.plane.offset", json!({"base": {"face": [20, 15, 10]}, "offset": 15, "centred": false, "name": "Above"}));
+    let part = new_part(&mut s, true);
+    let before = s.doc.to_json();
+    let error = s.execute("component.move_features", &json!({"features": ["Block", "Above"], "component": part})).unwrap_err().to_string();
+    assert!(error.contains("moving would shift the plane Above"), "{error}");
+    assert_eq!(s.doc.to_json(), before);
+}
+
+/// A plane of the design on the part in the second of two subassemblies follows the part to its new
+/// component in that same subassembly, not in the first (#46518).
+#[test]
+fn move_features_keeps_a_plane_on_the_second_placement_it_was_picked_at() {
+    let mut s = Session::default();
+    let parent = run(&mut s, "component.create", json!({"name": "Parent", "activate": false}));
+    let a = run(&mut s, "component.create", json!({"name": "A", "parent": parent["component"], "activate": true}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "body_name": "Bar", "name": "Box1"}));
+    let b = run(&mut s, "component.create", json!({"name": "B", "parent": parent["component"], "activate": false}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let second = run(&mut s, "occurrence.copy", json!({"occurrence": parent["occurrence"], "translate": [100, 0, 0]}));
+    let second = second["occurrence"].as_u64().or_else(|| second["occurrences"][0].as_u64()).unwrap();
+    let face = json!({"face": [110, 5, 5], "path": [second, a["occurrence"]]});
+    run(&mut s, "construct.plane.offset", json!({"base": face, "offset": 15, "name": "Above"}));
+    let before = world_plane(&s, "Above");
+    assert!(before[0].dist(Vec3::new(110.0, 5.0, 20.0)) < 1e-9, "{before:?}");
+    run(&mut s, "component.move_features", json!({"features": ["Box1"], "component": b["component"]}));
+    assert!(all_build(&s));
+    assert!(same_plane(world_plane(&s, "Above"), before), "{:?}", world_plane(&s, "Above"));
+}
+
+/// A picture on the part's face and a part mirrored across it are no features: they stay in their
+/// component and keep following the face once the part's features have moved (#46518).
+#[test]
+fn move_features_keeps_a_picture_and_a_mirrored_part_on_the_moved_face() {
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbImage::from_pixel(4, 4, image::Rgb([200, 0, 0])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let picture = crate::tests::image_file(&png.into_inner());
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Block", "name": "Block"}));
+    run(&mut s, "canvas.insert", json!({"path": picture, "plane": {"face": [20, 15, 10]}, "width": 8}));
+    let foot = run(&mut s, "component.create", json!({"name": "Foot", "activate": true}))["component"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"corner": [60, 0, 0], "length": 5, "width": 5, "height": 5, "body_name": "Pad"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "solid.mirror", json!({"components": ["Foot:1"], "plane": {"face": [40, 15, 5]}}));
+    let part = new_part(&mut s, false);
+    run(&mut s, "component.move_features", json!({"features": ["Block"], "component": part}));
+    // The picture's height, and the lower end in X of the mirror image of the foot's box.
+    let stand = |s: &Session| {
+        let canvas = &s.doc.canvases[0];
+        let plane = s.doc.canvas_plane_local(&s.doc.param_values().0, canvas, &s.model.state());
+        let feet = s.doc.placements().into_iter().filter(|(c, ..)| *c == foot);
+        let ends = feet.flat_map(|(.., m)| [60.0, 65.0].map(|x| solidcraft_doc::apply_point(&m, Vec3::new(x, 0.0, 0.0)).x));
+        (plane.map(|p| p.origin.z), ends.fold(f64::INFINITY, f64::min))
+    };
+    let (height, image) = stand(&s);
+    assert!((height.unwrap() - 10.0).abs() < 1e-9 && (image - 15.0).abs() < 1e-9, "{image}");
+    run(&mut s, "timeline.edit", json!({"feature": "Block", "set": {"height": "20 mm", "length": "50 mm"}}));
+    let (height, image) = stand(&s);
+    assert!((height.unwrap() - 20.0).abs() < 1e-9, "the picture follows the top face");
+    assert!((image - 35.0).abs() < 1e-9, "the mirrored part follows the side face: {image}");
+}
+
+/// With `history`, a plane on the body's own face, and what is built from it back into the body, go
+/// along with it (#46518).
+#[test]
+fn from_bodies_takes_a_plane_on_the_bodys_own_face_along() {
+    let mut s = block_and_plane();
+    run(&mut s, "sketch.create", json!({"plane": "Above", "name": "Ring"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 4}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Ring", "distance": 15, "direction": "negative", "operation": "join", "name": "Post"}));
+    let before = world_bodies(&s);
+    let made = run(&mut s, "component.from_bodies", json!({"bodies": ["Block"], "history": true}));
+    assert!(made["notices"].is_null(), "{made}");
+    assert_eq!(made["components"][0]["history"], json!(["Block", "Above", "Ring", "Post"]), "{made}");
+    assert!(all_build(&s));
+    let after = world_bodies(&s);
+    assert_eq!(after["Block"].0, made["components"][0]["component"].as_u64().unwrap());
+    assert_eq!((after["Block"].1, after["Block"].2), (before["Block"].1, before["Block"].2));
+}
+
 /// A body pattern made in another component copies `Bar` from the root placement. Moving the
 /// box that makes `Bar` into `Dest` (alone or with the pattern) keeps the pattern copying it
 /// where `Dest` shows it: the move goes through and every body stays where it was in the world,
