@@ -6,7 +6,7 @@ members = ["crates/*", "crates/kernel/services", "apps/*", "xtask"]
 exclude = ["solidcore", "vendor"]
 
 [workspace.package]
-version = "0.79.0"
+version = "0.80.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.100"
@@ -180,6 +180,8 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 schemars = "1.2"
 serde_path_to_error = "0.1"
 log = "0.4"
+# UUID version 5 (RFC 9562) is defined on SHA-1; already in the tree through pgp.
+sha1 = "0.10"
 sha2 = "0.10"
 # A container part's CRC-32, to check a part copied on save holds what it is saved for; already in
 # the tree through zip.
@@ -385,8 +387,6 @@ debug-assertions = false
 # Dev builds only: the `ci` profile keeps opt-level 2 below.
 [profile.dev.package.cadmpeg-ir]
 opt-level = 1
-[profile.dev.package.cadmpeg-registry]
-opt-level = 1
 [profile.dev.package.cadmpeg-codec-freecad]
 opt-level = 1
 [profile.dev.package.cadmpeg-codec-iges]
@@ -396,8 +396,6 @@ opt-level = 1
 [profile.dev.package.cadmpeg-codec-step]
 opt-level = 1
 [profile.dev.package.cadmpeg-codec-usd]
-opt-level = 1
-[profile.dev.package.cadmpeg-measure]
 opt-level = 1
 
 [profile.dev]
@@ -430,8 +428,6 @@ opt-level = 0
 # The `ci` profile inherits dev's per-crate settings; CI keeps cadmpeg at opt-level 2, as before.
 [profile.ci.package.cadmpeg-ir]
 opt-level = 2
-[profile.ci.package.cadmpeg-registry]
-opt-level = 2
 [profile.ci.package.cadmpeg-codec-freecad]
 opt-level = 2
 [profile.ci.package.cadmpeg-codec-iges]
@@ -441,8 +437,6 @@ opt-level = 2
 [profile.ci.package.cadmpeg-codec-step]
 opt-level = 2
 [profile.ci.package.cadmpeg-codec-usd]
-opt-level = 2
-[profile.ci.package.cadmpeg-measure]
 opt-level = 2
 
 # The browser build of the merge check (ci.yml, "Compile WebAssembly and test browser startup"): `ci`
