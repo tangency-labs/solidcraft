@@ -12643,10 +12643,20 @@ fn blend_session(
         let mut unfinished = None;
         let before = (crate::session::note(), crate::session::failed_so_far());
         let ran = with_body("blend", body, |k, b| {
+            let asked = match kind {
+                Blend::Chamfer => Some(b.clone_standing_for_self()?),
+                _ => None,
+            };
             let made = blend_session_on(
                 k, b, order, kind, edges, each, edge_turns, setbacks, corners, options, crossing,
                 trim,
             )?;
+            // (not upstream, solidcraft#40576) refused, so the body is put back
+            if let (Some(asked), Ok(_)) = (&asked, &made) {
+                if only_cut_apart(k, asked, b)? {
+                    return Ok(Err(cut_apart()));
+                }
+            }
             let must_have = match &*trim.left_without.borrow() {
                 Some(left) if setbacks.is_empty() && corners == Corners::Filled => left.must_have,
                 _ => None,
@@ -12799,6 +12809,46 @@ fn blend_session(
         let made = whole_blend(sides, crossing);
         (made, kept.get())
     })
+}
+
+/// The share of a body's volume up to which [`only_cut_apart`] takes two volumes as the same.
+const SAME_VOLUME: f64 = 1e-9;
+
+/// Whether the chamfer `after` is the body `before` cut into more solids, with nothing taken off
+/// or filled in: the chamfer's face splits the body and the chip it should have taken stays
+/// beside it (solidcraft#40576). A chamfer that cuts a part in two takes its chip off, and is one.
+/// `false` where a volume can't be measured: the chamfer then stands as it was built.
+///
+/// # Errors
+/// Those of the count of solids; a cancellation.
+fn only_cut_apart(k: &Kernel, before: &Brep, after: &Brep) -> solidcore::Result<bool> {
+    use solidcore::mass::integrator::properties::brep_volume_default;
+    use solidcore::query::api_queries::brep_material_census;
+    if brep_material_census(after)?.0 <= brep_material_census(before)?.0 {
+        return Ok(false);
+    }
+    let mut volumes = [0.0; 2];
+    for (volume, body) in volumes.iter_mut().zip([before, after]) {
+        let measured = body
+            .clone_standing_for_self()
+            .and_then(|mut b| brep_volume_default(k, &mut b, 1e-10));
+        *volume = match measured {
+            Ok(measured) => measured,
+            Err(e) if e.is_cancelled() => return Err(e),
+            Err(_) => return Ok(false),
+        };
+    }
+    let [was, now] = volumes;
+    Ok((was - now).abs() <= SAME_VOLUME * was.abs())
+}
+
+/// The refusal of a chamfer that [`only_cut_apart`] finds.
+fn cut_apart() -> Error {
+    Error::BlendFailed {
+        class: solidcore::error::ErrorKind::Failed,
+        status: solidcore::error::SM_ERR,
+        phrase: "the chamfer's face would cut the body into pieces with nothing taken off".into(),
+    }
 }
 
 /// The refusal of a round that leaves the edge whose middle is `at` without its own.
