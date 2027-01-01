@@ -558,8 +558,7 @@ pub(crate) fn flat_past_round_sides(
         tol,
     };
     let AskedFeet::At(asked) = asked else {
-        let rolls = decided.iter().any(Option::is_some);
-        return Ok((!rolls).then_some((decided, None)));
+        return Ok(None);
     };
     let Some((into, feet)) = feet_in_section(k, target, &section, t_mid, faces, asked)? else {
         return Ok(Some((decided, None)));
@@ -598,8 +597,8 @@ pub(crate) type RolledFlat = ([Option<Rollover>; 2], Option<CarriedFlat>);
 /// edge, before its foot there: the chamfer would run through the part. And where the foot lies past a
 /// smooth far edge that the chamfer doesn't roll over, onto a face of another surface, unless the
 /// flat meets that face before it: the flat is built as far as its foot, and would end inside the part.
-/// A chamfer with both feet on the edge's own faces is not judged here where its offsets lie off the
-/// flat: its caller cuts it at its size, or names one that fits.
+/// A chamfer that leaves the edge's own faces over no smooth edge is not judged here where its offsets lie
+/// off the flat: its caller cuts it at its size, or says which face it is too long for.
 ///
 /// # Errors
 ///
@@ -649,7 +648,7 @@ fn held_on_the_flat(
         if through {
             return Ok(false);
         }
-        leaves |= rollover.is_some() || far.is_some_and(|far| reach > far.along + tol);
+        leaves |= rollover.is_some();
         let (support, offset, points) = if let Some(rollover) = rollover {
             let Some(curve) = edge::curve(target, rollover.edge)? else {
                 return Ok(false);
@@ -680,13 +679,12 @@ fn held_on_the_flat(
                     let goes_on =
                         prismatic_profile(k, target, beyond, far_point, m, [d, x, y], tol)?
                             .is_some_and(|beyond| same_profile(own, beyond, tol));
-                    let end = if goes_on {
-                        None
-                    } else {
-                        end_beyond(k, target, section, &far, beyond, (from, foot))?
-                    };
-                    if !goes_on && end.is_none_or(|end| (end.at - 1.0) * length > tol) {
-                        return Ok(false);
+                    if !goes_on {
+                        leaves = true;
+                        let end = end_beyond(k, target, section, &far, beyond, (from, foot))?;
+                        if end.is_none_or(|end| (end.at - 1.0) * length > tol) {
+                            return Ok(false);
+                        }
                     }
                 }
             }
