@@ -28,7 +28,9 @@ pub struct PartsLibraryParams {
 #[schemars(deny_unknown_fields)]
 pub struct PartsInsertParams {
     /// The family, as `parts.library` lists it: socket_head_cap_screw, button_head_cap_screw,
-    /// countersunk_socket_screw, pan_head_screw, hex_bolt, hex_nut, hex_nut_thin (ISO 4035; also taken
+    /// countersunk_socket_screw, pan_head_screw, socket_head_cap_screw_hexalobular (Torx, ISO 14579;
+    /// also taken as iso_14579), pan_head_screw_hexalobular (Torx, ISO 14583; also taken as
+    /// iso_14583), countersunk_screw_hexalobular (Torx, ISO 14581; also taken as iso_14581), hex_bolt, hex_nut, hex_nut_thin (ISO 4035; also taken
     /// as iso_4035), coupling_nut (DIN 6334; also taken as din_6334),
     /// hex_nut_flange (ISO 4161; also taken as iso_4161 or flange_nut),
     /// washer, set_screw, dowel_pin, parallel_pin_unhardened (ISO 2338; also taken as iso_2338),

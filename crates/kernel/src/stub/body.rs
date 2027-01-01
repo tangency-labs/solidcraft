@@ -912,6 +912,14 @@ impl Body {
         refused("classifying points with their normals")
     }
 
+    /// Where each of `points` lies against the body, with no face and no normal.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn locate_points(&self, _points: &[Vec3]) -> Result<Vec<solidcraft_kernel_api::points::PointLocation>> {
+        refused("locating points")
+    }
+
     /// The boxes of the body's edges' points, proved: none in the stub build, as for a body
     /// another kernel holds.
     #[must_use]
@@ -2103,6 +2111,14 @@ pub fn faces_closest(_a: &Body, _faces: &[usize], _b: &Body, _to: &[usize]) -> R
     refused("the closest points between faces")
 }
 
+/// Whether faces `faces` of `a` and faces `to` of `b` come within `reach` of each other.
+///
+/// # Errors
+/// Always, in the stub build: it measures no face.
+pub fn faces_within(_a: &Body, _faces: &[usize], _b: &Body, _to: &[usize], _reach: f64) -> Result<Option<bool>> {
+    refused("whether faces come within a distance of each other")
+}
+
 /// A body made ready for distance queries. The stub build keeps the body's mesh, where it is
 /// placed and its chord tolerance, which give the box around the body, and answers no exact query
 /// ([`body_distance`], [`overlap_witness`]).
@@ -2371,12 +2387,22 @@ pub fn body_distance(_a: &DistanceShape, _b: &DistanceShape, _limit: f64) -> Res
     refused("the distance between bodies")
 }
 
+/// Stub of a solid whose gaps are measured at many placements.
+pub struct GapSolid;
+
+impl GapSolid {
+    pub fn new(_body: &Body) -> Self {
+        Self
+    }
+}
+
 /// Stub of the bounded gap query between placed B-rep bodies.
 pub fn solid_gap_at(
-    _a: (&Body, &[[f64; 4]; 4]),
-    _b: (&Body, &[[f64; 4]; 4]),
+    _a: (&GapSolid, &[[f64; 4]; 4]),
+    _b: (&GapSolid, &[[f64; 4]; 4]),
     _precision: f64,
     _cutoff: f64,
+    _settle: (f64, usize),
     _remaining: &mut usize,
 ) -> Result<solidcraft_kernel_api::body_values::BodyGap> {
     refused("the gap between solids")
@@ -2927,6 +2953,12 @@ pub fn shared_brep_record(_body: &Body) -> Result<Arc<solidcraft_kernel_api::rec
 #[must_use]
 pub fn face_kinds(b: &Body) -> Vec<FaceKind> {
     unanswered("face_kinds", vec![FaceKind::Other; b.face_count()])
+}
+
+/// The cones faces of `b` lie on: counted, since the stub reads no face's surface.
+#[must_use]
+pub fn face_cones(_b: &Body) -> Vec<(usize, cad_geom::UnitVec3, f64)> {
+    unanswered("face_cones", Vec::new())
 }
 
 /// What the kernel keeps about face `face` of `b`: counted, since the stub reads no face.

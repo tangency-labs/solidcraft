@@ -92,6 +92,7 @@ pub mod dialogs_coupling;
 pub mod dialogs_dogbone;
 pub mod dialogs_end_cap;
 pub mod dialogs_end_plate;
+mod dialogs_fabrication_rules;
 pub mod dialogs_frame;
 pub mod dialogs_frame_plate;
 pub mod dialogs_gear;
@@ -102,6 +103,7 @@ mod dialogs_hole;
 pub mod dialogs_insert_airfoil;
 pub mod dialogs_insert_design;
 pub mod dialogs_insert_drawing;
+pub mod dialogs_joint_plate;
 pub mod dialogs_library;
 pub mod dialogs_living_hinge;
 pub mod dialogs_midsurface;
@@ -202,6 +204,7 @@ pub mod issue_report;
 pub mod joint_drag;
 pub(crate) mod joint_handles;
 pub(crate) mod joint_references;
+pub mod joint_rule_sets;
 pub(crate) mod joint_symbols;
 mod kept_measurements;
 pub(crate) mod keyboard_profiles;
@@ -940,6 +943,7 @@ pub struct Services {
     pub save_as_ended: Option<Box<dyn Fn(save_job::SaveAsEnd)>>,
     /// The system keychain, for API agents' keys; None: keys can't be stored.
     pub secrets: Option<std::sync::Arc<dyn agent_chat::backend::Secrets>>,
+    /// Show a file in its folder, in the system's file manager; a folder is opened itself.
     pub show_in_folder: Option<Box<dyn Fn(&str)>>,
     /// Where the ticket server's sign-in is kept: the system keyring (the browser's storage on
     /// the web). Never a plain file.
@@ -4051,6 +4055,13 @@ impl SolveApp {
         }
         // Form mode's header buttons start the Form panel's own tools.
         if forms_prototype::start_from_header(self, id) {
+            return;
+        }
+        // Undo and Redo from a menu, as from their keys: an open dialog's last pick or drag, or a
+        // spline's last point, goes back before the design does.
+        if matches!(id, "edit.undo" | "edit.redo")
+            && (dialog_drag_undo::button(self, id == "edit.undo") || (id == "edit.undo" && tools::undo_spline_point(self)))
+        {
             return;
         }
         self.viewport.edit_dimensions = None;

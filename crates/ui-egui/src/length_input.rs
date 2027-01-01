@@ -495,6 +495,44 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
     }
 }
 
+/// Lengths of dialogs whose own command reads a bare number, so [`fields`] leaves them alone, but
+/// that a remembered value must still carry to a design with another unit.
+pub(crate) fn remembered_only(kind: &mut crate::dialogs::Kind) -> Vec<&mut String> {
+    use crate::dialogs::Kind as D;
+    use crate::dialogs_sheet::Sm;
+    use crate::dialogs_surface::Surf;
+    match kind {
+        D::Dome { height, .. } => vec![height],
+        D::Sheet(Sm::Perforate { diameter, pitch, margin, .. }) => vec![diameter, pitch, margin],
+        D::EndCap(c) => vec![&mut c.thickness, &mut c.offset, &mut c.chamfer],
+        D::Section { thickness, .. } => vec![thickness],
+        D::Sheet(Sm::Path { radius }) => vec![radius],
+        D::Sheet(Sm::Flange { then, .. }) => then.iter_mut().map(|bend| &mut bend.1).collect(),
+        D::CellGrid(c) => vec![&mut c.corner_radius],
+        D::TabSlot(t) => vec![&mut t.thickness_clearance, &mut t.width_jitter],
+        D::Surface(Surf::Helix(o)) => vec![&mut o.pitch],
+        D::Surface(Surf::OffsetCurve(o)) => vec![&mut o.distance, &mut o.tolerance],
+        D::Frame(m) => {
+            let kinds = solidcraft_engine::doc::frame::profile_kinds();
+            let mut lengths: Vec<&mut String> = m.offset.iter_mut().collect();
+            lengths.push(&mut m.gap);
+            // Every profile's sizes: switching Profile shows the ones typed before.
+            for (values, profile) in m.dims.iter_mut().zip(kinds) {
+                let names = profile.required.iter().chain(profile.optional);
+                lengths.extend(
+                    values
+                        .iter_mut()
+                        .zip(names)
+                        .filter(|(_, name)| solidcraft_engine::doc::frame::dimension_kind(name) == Kind::Length)
+                        .map(|(value, _)| value),
+                );
+            }
+            lengths
+        }
+        _ => vec![],
+    }
+}
+
 /// Extra length expressions of variable fillets and surface extents. Geometric picks and
 /// direction vectors are already in model coordinates and must not be converted.
 pub(crate) fn extra(extra: &mut serde_json::Map<String, serde_json::Value>, mut convert: impl FnMut(&str) -> String) {
