@@ -2509,6 +2509,7 @@ fn convert_to_sheet(
     engrave: &[Vec3],
     direction: &str,
     keep_body: Option<bool>,
+    panel_clearance: bool,
 ) -> Result<()> {
     let mb = st.body(body).cloned().ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
     let r = doc.sheet_rule(rule.as_deref());
@@ -2568,6 +2569,7 @@ fn convert_to_sheet(
         direction == "outside",
         &to_world,
         require_all,
+        panel_clearance,
     )
     .and_then(|conversion| made(&conversion).map(|sheet| (conversion, sheet)));
     let (conversion, (sheet, solid)) = match read {
@@ -4996,22 +4998,22 @@ fn sheet_eval_ending(
         // every face a picked bend joins to them, however thin the body: each is a panel, and
         // the faces picked to engrave are engravings of the panels round them. Recognize alone
         // reads a body that is sheet metal already, one side of it.
-        FeatureKind::SheetSurfaceConvert { body, rule, bends, skip, engrave, direction, keep_body } => {
+        FeatureKind::SheetSurfaceConvert { body, rule, bends, skip, engrave, direction, keep_body, panel_clearance } => {
             let skip: Vec<Vec3> = skip.iter().map(|p| p.0).collect();
             let engrave: Vec<Vec3> = engrave.iter().map(|p| p.0).collect();
             let faces = crate::SheetFaces::AllBut(&skip);
-            convert_to_sheet(doc, vals, f, st, warning, body, rule, bends, faces, &engrave, direction, Some(*keep_body))
+            convert_to_sheet(doc, vals, f, st, warning, body, rule, bends, faces, &engrave, direction, Some(*keep_body), *panel_clearance)
         }
-        FeatureKind::SheetConvert { body, face, faces, rule, bends, engrave, direction, keep_body } => {
+        FeatureKind::SheetConvert { body, face, faces, rule, bends, engrave, direction, keep_body, panel_clearance } => {
             let picked: Vec<Vec3> = std::iter::once(face.0).chain(faces.iter().map(|p| p.0)).collect();
             let engrave: Vec<Vec3> = engrave.iter().map(|p| p.0).collect();
             let faces = crate::SheetFaces::Picked(&picked);
-            convert_to_sheet(doc, vals, f, st, warning, body, rule, bends, faces, &engrave, direction, Some(*keep_body))
+            convert_to_sheet(doc, vals, f, st, warning, body, rule, bends, faces, &engrave, direction, Some(*keep_body), *panel_clearance)
         }
         FeatureKind::SheetRecognize { body, face, skip, bends, rule, keep_radii } => {
             let skip: Vec<Vec3> = skip.iter().map(|p| p.0).collect();
             let faces = crate::SheetFaces::Sheet { face: face.as_ref().map(|p| p.0), skip: &skip, keep_radii: *keep_radii };
-            convert_to_sheet(doc, vals, f, st, warning, body, rule, bends, faces, &[], "", None)
+            convert_to_sheet(doc, vals, f, st, warning, body, rule, bends, faces, &[], "", None, false)
         }
         _ => Err(DocError::Invalid(format!("{} is not a sheet metal feature", f.name))),
     }

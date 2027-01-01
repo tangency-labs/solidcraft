@@ -623,7 +623,7 @@ fn up_to_schema(generator: &mut SchemaGenerator) -> Schema {
     });
     let plane = generator.subschema_for::<PlaneParam>();
     json_schema!({
-        "description": "Extend up to this instead of by `distance`: `bounds`, back to the surface's own bounds (natural mode only); `each_other`, two faces extended at each other (`edges` picks exactly two edges, the end edge of each of two faces at a corner they share, such as two law strips off a base's two edges at its corner: each face is continued in its own surface past its edge until it reaches the other's surface, both are cut where they meet and sewn, the joint running from the corner up to the shorter face's top and the taller keeping its part above it; natural, tangent or curvature mode, not law; refused with the reason when they don't meet past their end edges); a face, its surface extended; a whole body, where the surface first runs into any of its faces (natural mode, or an Angle strip (mode `law`), which stops there; where the body is smaller than the extension, the surfaces of the faces it meets first are extended for the cut; where the extension passes a surface body beside its border, the surfaces of the faces it passes; the warning then names the end that stays open past the body, or says that the end could not be checked for it); or a plane.",
+        "description": "Extend up to this instead of by `distance`: `bounds`, each picked edge's face back to its surface's own bounds (natural mode only; on a sheet of several faces each is sewn back to the faces it shared edges with; where its bounds no longer meet theirs, or would lie along an edge it was not sewn to, or where a face is held to the others by a corner alone, one face picked alone is left apart from them, with a warning, and several are refused); `each_other`, two faces extended at each other (`edges` picks exactly two edges, the end edge of each of two faces at a corner they share, such as two Angle strips off a base's two edges at its corner: each face is continued in its own surface past its edge until it reaches the other's surface, both are cut where they meet and sewn, the joint running from the corner up to the shorter face's top and the taller keeping its part above it; natural, tangent or curvature mode, not Angle mode, `law`; refused with the reason when they don't meet past their end edges); a face, its surface extended; a whole body, where the surface first runs into any of its faces (natural mode, or an Angle strip (mode `law`), which stops there; where the body is smaller than the extension, the surfaces of the faces it meets first are extended for the cut; where the extension passes a surface body beside its border, the surfaces of the faces it passes; the warning then names the end that stays open past the body, or says that the end could not be checked for it); or a plane.",
         "anyOf": [{"const": "bounds"}, {"const": "each_other"}, face, whole, plane]
     })
 }
@@ -1481,6 +1481,9 @@ fn patch_continuity_edges(list: &Value) -> Result<(), String> {
         if e.get("edge").and_then(params::vec3).is_none() {
             return Err(whole("a `continuity` entry's `edge` must be a point [x,y,z]"));
         }
+        if super::surface_mirror::mirror(e, "g", "a `continuity` entry").map_err(whole)? {
+            continue;
+        }
         params::continuity(PATCH, e.get("g"), "a patch's continuity", Construction::Patch).map_err(|e| whole(message(e)))?;
     }
     Ok(())
@@ -1519,12 +1522,16 @@ fn patch_continuity_schema(generator: &mut SchemaGenerator) -> Schema {
     let word = patch_word();
     let entry = json!({
         "type": "object",
-        "properties": {"edge": point_schema(generator), "g": word},
+        "properties": {
+            "edge": point_schema(generator),
+            "g": {"type": "string", "pattern": "^\\s*([gG][0-4]|[mM][iI][rR][rR][oO][rR])\\s*$"},
+            "plane": super::surface_mirror::plane_schema(generator)
+        },
         "required": ["edge", "g"],
         "additionalProperties": false
     });
     json_schema!({
-        "description": "How the patch meets the faces beside the loop (a patch on a loop of edges only): one word for every edge — g0 (the default), g1 their tangent planes, g2 also their curvature, g3 also its rate of change, g4 the change of that rate —, a list of {\"edge\": a point on it, \"g\": the word} for those edges (the rest g0), or {\"all\": the word, \"edges\": that list}.",
+        "description": "How the patch meets the faces beside the loop (a patch on a loop of edges only): one word for every edge — g0 (the default), g1 their tangent planes, g2 also their curvature, g3 also its rate of change, g4 the change of that rate —, a list of {\"edge\": a point on it, \"g\": the word} for those edges (the rest g0), where g may also be mirror (the edge lies in a mirror plane, `plane`, which the patch leaves at a right angle, so that its mirror image carries on from it smoothly), or {\"all\": the word, \"edges\": that list}.",
         "anyOf": [
             word,
             {"type": "array", "items": entry.clone(), "maxItems": MAX_PICKS},
@@ -1670,7 +1677,7 @@ pub struct PatchResult {
     /// How much fuller a fitted patch's middle was made (the call's `crown`, 0 by default).
     pub crown: f64,
     /// How the patch was asked to meet the faces beside its loop: `all` when it is not g0, and
-    /// the edges picked with their own `g`; `{}` when every edge is g0.
+    /// the edges picked with their own `g`, or in a `mirror` plane; `{}` when every edge is g0.
     #[schemars(schema_with = "patch_continuity_reply_schema")]
     pub continuity: solidcraft_doc::PatchContinuity,
     /// The corners near which the patch is only tangent (g1) although g2 or higher was asked:
@@ -1683,11 +1690,15 @@ pub struct PatchResult {
 fn patch_continuity_reply_schema(generator: &mut SchemaGenerator) -> Schema {
     let entry = json!({
         "type": "object",
-        "properties": {"edge": point_schema(generator), "g": patch_word()},
+        "properties": {
+            "edge": point_schema(generator),
+            "g": patch_word(),
+            "mirror": {"description": "The edge lies in a mirror plane: the plane picked, or {} where it is the one the edge lies in.", "type": "object"}
+        },
         "required": ["edge", "g"]
     });
     json_schema!({
-        "description": "How the patch was asked to meet the faces beside its loop: `all` when it is not g0, and the edges picked with their own `g`; `{}` when every edge is g0.",
+        "description": "How the patch was asked to meet the faces beside its loop: `all` when it is not g0, and the edges picked with their own `g`, or in a `mirror` plane; `{}` when every edge is g0.",
         "type": "object",
         "properties": {"all": patch_word(), "edges": {"type": "array", "items": entry}}
     })

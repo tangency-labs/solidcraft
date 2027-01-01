@@ -3551,6 +3551,21 @@ fn replace_body_names(v: &mut Value, renames: &BTreeMap<String, String>, names_b
     }
 }
 
+/// The names [`replace_body_names`] would look at in `v`, added to `names`.
+fn collect_body_names(v: Value, names_body: bool, depth: usize, names: &mut BTreeSet<String>) {
+    if depth > 64 {
+        return;
+    }
+    match v {
+        Value::String(s) if names_body => {
+            names.insert(s);
+        }
+        Value::Array(a) => a.into_iter().for_each(|x| collect_body_names(x, names_body, depth + 1, names)),
+        Value::Object(o) => o.into_iter().for_each(|(k, x)| collect_body_names(x, BODY_KEYS.contains(&k.as_str()), depth + 1, names)),
+        _ => {}
+    }
+}
+
 /// Like [`replace_body_names`], but compares against the pre-remap JSON `orig` and only updates
 /// strings that `remap_bodies` / anchor remapping left untouched (`orig == curr`). Prevents chained
 /// batch renames (`A -> X`, `B -> A`) from applying a second rename pass to already-remapped refs.
@@ -4880,6 +4895,10 @@ pub(super) fn rename_import_bodies_batch(
         }
     }
 
+    // A name the design keeps settings under for a body that is gone (one a Combine used up) is not
+    // free either: a body renamed to it would take or overwrite them (#42592).
+    let kept = super::clipboard::gone_body_names(s);
+
     // The bodies whose new name is free are renamed first, in order, and so is a body whose new
     // name a body renamed before it frees (a source whose names shift along its bodies). Next,
     // any body whose target is genuinely blocked outside the remaining batch (another body outside
@@ -4894,9 +4913,9 @@ pub(super) fn rename_import_bodies_batch(
     let mut planned: Vec<(String, String, String, Option<String>)> = Vec::new();
     let mut pending: Vec<&(String, usize, String)> = candidates.iter().collect();
     while !pending.is_empty() {
-        if let Some(at) =
-            pending.iter().position(|(_, _, target)| !live_names.contains(target.as_str()) && !remove_targets.contains_key(target.as_str()))
-        {
+        if let Some(at) = pending.iter().position(|(_, _, target)| {
+            !live_names.contains(target.as_str()) && !remove_targets.contains_key(target.as_str()) && !kept.contains(target)
+        }) {
             let (old, _slot, target) = pending.remove(at);
             if let Err(e) =
                 validate_body_rename(s, cmd, old, target, |n| live_names.contains(n), remove_targets.get(target.as_str()).map(String::as_str))
@@ -4914,19 +4933,21 @@ pub(super) fn rename_import_bodies_batch(
         }
 
         let pending_olds: HashSet<&str> = pending.iter().map(|(old, _, _)| old.as_str()).collect();
-        if let Some(at) =
-            pending.iter().position(|(_, _, target)| remove_targets.contains_key(target.as_str()) || !pending_olds.contains(target.as_str()))
-        {
+        if let Some(at) = pending.iter().position(|(_, _, target)| {
+            remove_targets.contains_key(target.as_str()) || kept.contains(target) || !pending_olds.contains(target.as_str())
+        }) {
             let (old, _slot, target) = pending.remove(at);
             let clash = if live_names.contains(target.as_str()) {
                 Some(format!("another body is called `{target}`"))
             } else {
-                remove_targets.get(target.as_str()).map(|remove| format!("`{target}` is still used by Remove feature `{remove}`"))
+                remove_targets.get(target.as_str()).map(|remove| format!("`{target}` is still used by Remove feature `{remove}`")).or_else(|| {
+                    kept.contains(target).then(|| format!("`{target}` still keeps the material or other settings of a body that is gone"))
+                })
             };
             let why = clash.as_deref().unwrap_or("");
-            let free = |c: &str| c == old || (!live_names.contains(c) && !remove_targets.contains_key(c) && !wanted.contains(c));
+            let free = |c: &str| c == old || (!live_names.contains(c) && !remove_targets.contains_key(c) && !kept.contains(c) && !wanted.contains(c));
             // Every taken name can rule out one candidate at most.
-            let tries = live_names.len() + remove_targets.len() + wanted.len() + 2;
+            let tries = live_names.len() + remove_targets.len() + kept.len() + wanted.len() + 2;
             let name = match (2..=tries).map(|k| format!("{target} ({k})")).find(|c| free(c)).filter(|c| c.chars().count() <= MAX_BODY_NAME) {
                 // Already the numbered name an earlier sync gave it.
                 Some(name) if name == *old => {
@@ -5107,16 +5128,19 @@ pub(super) fn rename_made_bodies(s: &mut Session, fid: u64, pairs: &[(String, St
     true
 }
 
-/// Whether a step after feature `fid` names body `name`.
-pub(super) fn later_steps_name(s: &Session, fid: u64, name: &str) -> bool {
-    let Some(at) = s.doc.feature_index(fid) else { return false };
-    let renames = BTreeMap::from([(name.to_string(), String::new())]);
-    s.doc.features.iter().skip(at + 1).any(|f| {
-        f.participants.iter().any(|b| b.as_str() == name)
-            // Those outside `BODY_KEYS` too, such as the body whose edges a pipe runs along (`path_body`).
-            || f.kind.input_bodies().iter().any(|b| b == name)
-            || serde_json::to_value(&f.kind).is_ok_and(|mut kind| replace_body_names(&mut kind, &renames, false, 0))
-    })
+/// The body names that the steps after feature `fid` use.
+pub(super) fn names_later_steps_use(s: &Session, fid: u64) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    let Some(at) = s.doc.feature_index(fid) else { return names };
+    for f in s.doc.features.iter().skip(at + 1) {
+        names.extend(f.participants.iter().cloned());
+        // Those outside `BODY_KEYS` too, such as the body whose edges a pipe runs along (`path_body`).
+        names.extend(f.kind.input_bodies());
+        if let Ok(kind) = serde_json::to_value(&f.kind) {
+            collect_body_names(kind, false, 0, &mut names);
+        }
+    }
+    names
 }
 
 /// Drop what is kept under `names`, of bodies that are gone and whose names new bodies take.

@@ -2630,6 +2630,80 @@ fn a_hole_whose_axis_misses_an_equal_crossing_holes_by_a_hair_cuts() {
     }
 }
 
+/// A round loft with a G3 end cut along its own axis (tangency-labs/solidcraft#38677): circles of
+/// radius 7 and 2, 12 apart, the wall leaving free and arriving at the last square to it. With
+/// u = (1 - t)⁴, S = 1 - u and the straight way's length c = √(5² + 12²) = 13, the wall is
+/// r = 2 + 5 u, z = 12 S + 13 (t - S), turned about the axis (z' ≥ 48 - 39 = 9 at the wide end, so
+/// it never turns back). Its volume is
+///
+/// π ∫ r² dz = π ((12 - 13) ∫ r² dS + 13 ∫ r² dt) = π (-(7³ - 2³)/15 + 13 (4 + 20/5 + 25/9))
+///           = π (-67/3 + 1261/9) = 1060 π/9.
+///
+/// A tool of radius 1 about the same axis lies inside the wall everywhere (r ≥ 2), so right
+/// through it takes 12 π and from 1 above the wide end 11 π. So does one 1e-7, 1e-3 or 0.1 beside
+/// the axis. Upright and leaning.
+#[test]
+fn a_round_loft_with_a_g3_end_is_cut_along_and_beside_its_axis() {
+    use solidcore_ops::sweep::{loft_with_ends, LoftEnd};
+    all_fixes();
+    let end = LoftEnd::Square {
+        weight: 1.0,
+        order: 3,
+        by_control_points: false,
+    };
+    for (axis, reference) in [
+        ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+        ([0.6, 0.0, 0.8], [0.8, 0.0, -0.6]),
+    ] {
+        let ring = |z: f64, beside: f64, radius: f64| {
+            let mut center = [0.0; 3];
+            for ((c, a), x) in center.iter_mut().zip(axis).zip(reference) {
+                *c = a * z + x * beside;
+            }
+            vec![Curve::Arc {
+                center,
+                axis,
+                reference,
+                radius,
+                start: 0.0,
+                end: TAU,
+            }]
+        };
+        let sections = [ring(0.0, 0.0, 7.0), ring(12.0, 0.0, 2.0)];
+        let loft = || loft_with_ends(&sections, true, [LoftEnd::Free, end], false).unwrap();
+        let whole = 1060.0 * PI / 9.0;
+        assert!(
+            near(volume(&loft()), whole),
+            "{axis:?}: {}",
+            volume(&loft())
+        );
+        for beside in [0.0, 1e-7, 1e-3, 0.1] {
+            for (from, taken) in [(-1.0, 12.0 * PI), (1.0, 11.0 * PI)] {
+                let case = format!("{axis:?}, {beside} beside, from {from}");
+                let tool = extrude(
+                    &ring(from, beside, 1.0),
+                    axis,
+                    14.0,
+                    0.0,
+                    DraftCorner::Curvature,
+                    true,
+                )
+                .unwrap();
+                let cut = boolean(loft(), tool, BooleanOp::Subtract)
+                    .unwrap_or_else(|e| panic!("{case}: {e:?}"))
+                    .unwrap();
+                let report = cut.check(CheckLevel::All).unwrap();
+                assert!(report.is_valid(), "{case}: {}", report.text);
+                assert!(
+                    near(volume(&cut), whole - taken),
+                    "{case}: {}",
+                    volume(&cut)
+                );
+            }
+        }
+    }
+}
+
 /// #38419: a box over the foot of a tube, its one side a gap g inside the wall of the bore, whose
 /// two rims are rounded. The side meets the lower round in two branches that end on the rim
 /// 2√(2 r g) apart, 0.005 to 0.006 mm for a gap of a millionth. The trace of one was ended on the other's end, the
@@ -30028,6 +30102,41 @@ fn a_hole_ending_a_hair_before_a_bore_s_wall_ends_keeps_its_rim_once() {
         // planes and cylinders are exact but for rounding, some 1e-14 here: 1e-9 is well clear of that,
         // and of the 1e-5 the bore's wall is off the flat end (a NaN distance fails)
         assert!(distance <= 1e-9, "{at:?} is {distance:e} off the result");
+    }
+}
+
+/// solidcraft#11296: a box joined to the sheet that is one of its walls, 30 x 20, lost that wall
+/// where the sheet faced into the box, and came out open: whether a union kept the wall depended
+/// on which way the sheet faced. The box is 30 x 11 x 20 = 6600 mm³ with a skin of
+/// 2 * (30 * 11 + 30 * 20 + 11 * 20) = 2300 mm², whichever way the sheet faces, on either side of
+/// it, in either order.
+#[test]
+fn a_box_joined_to_the_sheet_it_stands_on_keeps_that_wall_whichever_way_the_sheet_faces() {
+    all_fixes();
+    let line = |z: f64| RecordCurve::Spline {
+        knots: vec![0.0, 0.0, 1.0, 1.0],
+        points: vec![[0.0, 0.0, z], [30.0, 0.0, z]],
+    };
+    for turned in [false, true] {
+        let (low, high) = if turned { (20.0, 0.0) } else { (0.0, 20.0) };
+        let record = solidcore_ops::surface::ruled(&line(low), &line(high), false).unwrap();
+        for y in [0.0, -11.0] {
+            for sheet_first in [true, false] {
+                let case = format!("turned {turned}, box from y = {y}, sheet first {sheet_first}");
+                let sheet = Body::from_record(&record, true).unwrap().0;
+                let block = make_box([0.0, y, 0.0], [30.0, 11.0, 20.0]).unwrap();
+                let (a, b) = if sheet_first {
+                    (sheet, block)
+                } else {
+                    (block, sheet)
+                };
+                let joined = boolean(a, b, BooleanOp::Union).unwrap().unwrap();
+                assert!(joined.is_manifold_solid().unwrap(), "{case}");
+                assert!(near(volume(&joined), 6600.0), "{case}: {}", volume(&joined));
+                let area = joined.area(1e-8).unwrap();
+                assert!(near(area, 2300.0), "{case}: {area}");
+            }
+        }
     }
 }
 

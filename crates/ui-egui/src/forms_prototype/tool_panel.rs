@@ -5,6 +5,7 @@ mod bridge_panel;
 mod circular_panel;
 mod curve_panel;
 mod face_points_panel;
+mod inset_panel;
 mod interpolate_panel;
 mod merge_panel;
 mod mirror_panel;
@@ -28,6 +29,7 @@ pub(super) enum Mode {
     Extrude,
     Fill,
     Flatten,
+    Inset,
     Interpolate,
     MakeCircular,
     MakeSymmetric,
@@ -55,6 +57,7 @@ impl Mode {
             Self::Extrude => "cmd.form.extrude",
             Self::Fill => "forms.prototype.fill_hole",
             Self::Flatten => "forms.prototype.flatten",
+            Self::Inset => "forms.inset.inset_faces",
             Self::Interpolate => "forms.interpolate.interpolate",
             Self::MakeCircular => "forms.circular.make_circular",
             Self::MakeSymmetric => "forms.symmetry.make_symmetric",
@@ -134,6 +137,8 @@ pub(super) struct State {
     /// Add face's picked points, in order around the new face.
     face_points: Vec<usize>,
     bridge: Option<bridge_panel::Inputs>,
+    /// Inset faces: a border for each face on its own.
+    inset_each: bool,
     surface_partition: bool,
     surface_segments: [String; 2],
     match_adjacent: usize,
@@ -211,6 +216,7 @@ pub(super) fn topology_mode(tool: &str) -> Option<Mode> {
         "match" => Some(Mode::Match),
         "fill_hole" => Some(Mode::Fill),
         "bridge" => Some(Mode::Bridge),
+        "inset_faces" => Some(Mode::Inset),
         "weld" => Some(Mode::Weld),
         "merge_edge" => Some(Mode::MergeEdge),
         "unweld" => Some(Mode::Unweld),
@@ -260,10 +266,12 @@ fn form_state_unavailable(form: &solidcraft_engine::forms_prototype::Form, mode:
             return Some("forms.collapse.source_unavailable");
         }
     }
-    if form.hierarchy.is_some() && matches!(mode, Some(Mode::AddFace | Mode::MergeEdge | Mode::SlideEdge | Mode::Thicken | Mode::Weld)) {
+    if form.hierarchy.is_some()
+        && matches!(mode, Some(Mode::AddFace | Mode::Inset | Mode::MergeEdge | Mode::SlideEdge | Mode::Thicken | Mode::Weld))
+    {
         return Some("forms.prototype.base_tool_required");
     }
-    if mode == Some(Mode::AddFace) && form.matching.is_some() {
+    if matches!(mode, Some(Mode::AddFace | Mode::Inset)) && form.matching.is_some() {
         return Some("forms.symmetry.detach_match");
     }
     if mode == Some(Mode::Unweld)
@@ -343,7 +351,7 @@ pub(super) fn unavailable(app: &SolveApp, mode: Mode) -> Option<&'static str> {
     {
         return Some("forms.prototype.two_points_required");
     }
-    if mode == Mode::EraseFill {
+    if matches!(mode, Mode::EraseFill | Mode::Inset) {
         if surface::selected_faces(app).is_empty() {
             return Some("forms.prototype.select_faces_for_tool");
         }
@@ -436,7 +444,7 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
     let Some(form) = &app.session.forms_prototype else { return };
     let bounds: solidcraft_engine::geom::Aabb3 = form.cage.points.iter().copied().collect();
     let size = bounds.size();
-    let distance = (size.x.max(size.y).max(size.z) * 0.1).max(0.1).to_string();
+    let distance = if mode == Mode::Inset { inset_panel::START.to_owned() } else { (size.x.max(size.y).max(size.z) * 0.1).max(0.1).to_string() };
     let local_bridge = mode == Mode::Bridge && form.hierarchy.is_some();
     let mut vertices: Vec<usize> = if mode == Mode::Fill && form.hierarchy.is_some() {
         app.forms_prototype.elements.iter().filter_map(|element| if let Element::Vertex(id) = element { Some(*id) } else { None }).collect()
@@ -595,6 +603,7 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
         curve: (mode == Mode::EditCurve).then(|| curve_panel::Inputs::new(form, &edges)).flatten(),
         face_points: Vec::new(),
         bridge: (mode == Mode::Bridge).then(|| bridge_panel::Inputs::new(&first_openings, &edges, local_bridge)),
+        inset_each: false,
         surface_partition: form.profile.as_ref().map_or(app.preferences.forms_surface_partition, |p| p.partition),
         surface_segments: form.profile.as_ref().map_or(["2".into(), "2".into()], |p| p.segments.map(|v| v.to_string())),
         match_adjacent: usize::from(form.matching.as_ref().map_or(app.preferences.forms_match_adjacent, |m| m.adjacent_faces)),
@@ -697,6 +706,9 @@ fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value, String> {
     }
     if state.mode == Mode::AddFace {
         return face_points_panel::params(state);
+    }
+    if state.mode == Mode::Inset {
+        return inset_panel::params(app, state);
     }
     if state.mode == Mode::MergeEdge {
         return merge_panel::params(app, state);
@@ -1224,6 +1236,9 @@ fn show_body(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
     if state.mode == Mode::EraseFill && matches!(state.fill_choices, FillChoices::Refined { .. }) {
         ui.add(egui::Label::new(tr!(app, "forms.fill.erase_refined_help")).wrap());
     }
+    if state.mode == Mode::Inset {
+        inset_panel::show(app, ui, state);
+    }
     if state.mode == Mode::Bridge {
         bridge_panel::show(app, ui, state);
     }
@@ -1483,7 +1498,7 @@ fn compute(app: &mut SolveApp, ctx: &egui::Context, state: &mut State, given: se
         let wake = ctx.clone();
         let params = given.clone();
         let (tx, rx) = std::sync::mpsc::channel();
-        match std::thread::Builder::new().name("form-tool-preview".into()).spawn(move || {
+        match solidcraft_engine::kernel::kernel_thread("form-tool-preview").spawn(move || {
             let _permit = permit;
             let result = copy.compute_commands(&[("form.prototype.tool.preview".into(), params)], None).map_err(|e| e.to_string());
             let _ = tx.send(result);

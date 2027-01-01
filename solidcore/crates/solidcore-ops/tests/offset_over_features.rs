@@ -2,7 +2,8 @@
 //! it: the fillet is put back round the pin or hole, which stays. Each result is compared with
 //! the same shape made the other way round: moved first, filleted, and the pin joined or the
 //! hole cut last. So is a face moved away from the chamfer of a hole's slanted rim that ends on it.
-//! And a flat side moved along the round wall it ends on, as far as that wall goes.
+//! And a flat side moved along the round wall it ends on, as far as that wall goes. And a round
+//! wall moved in past the corner of a pocket under a lid.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -1071,4 +1072,69 @@ fn a_round_that_a_hole_opens_moves_when_it_is_picked_with_its_sides() {
         let grown = corner_rounded(grown, [40.0 + d, -d, DEEP / 2.0], 10.0 + d);
         same_volume(&format!("moved {d}"), &got, &drilled(grown, &[hole]));
     }
+}
+
+/// A disc of radius 20 and height 10, a pocket of radius 3 about (0, 20) cut through its rim, a
+/// round stop of radius 3 about (0, `at`) and height 8 in the pocket, and the pocket's part of
+/// the disc joined back above the stop: a lid. Between the pocket's wall and the stop's, a small
+/// piece of the lid's underside stays bare at each side.
+fn lid_over_a_stop(at: f64) -> Body {
+    let up = |outline: &[Curve], height: f64| {
+        let axis = [0.0, 0.0, 1.0];
+        extrude(outline, axis, height, 0.0, DraftCorner::default(), true).unwrap()
+    };
+    // the disc and the pocket meet where x² + y² = 400 and x² + (y - 20)² = 9
+    let y = 791.0 / 40.0;
+    let x = (400.0_f64 - y * y).sqrt();
+    let inner = |z: f64| {
+        let mut outline = [
+            arc([0.0, 0.0], 20.0, [x, y], [-x, y], 1.0),
+            arc([0.0, 20.0], 3.0, [-x, y], [x, y], 1.0),
+        ];
+        for curve in &mut outline {
+            if let Curve::Arc { center, .. } = curve {
+                center[2] = z;
+            }
+        }
+        up(&outline, 10.0 - z)
+    };
+    let round = |c: f64, r: f64, height: f64| {
+        let start = [r, c];
+        up(&[arc([0.0, c], r, start, start, 1.0)], height)
+    };
+    let b = joined(round(0.0, 20.0, 10.0), inner(0.0), BooleanOp::Subtract);
+    let b = joined(b, round(at, 3.0, 8.0), BooleanOp::Union);
+    joined(b, inner(8.0), BooleanOp::Union)
+}
+
+/// The area discs of radii `a` and `b` share, their middles `d` apart.
+fn shared(a: f64, b: f64, d: f64) -> f64 {
+    let x = (d * d + a * a - b * b) / (2.0 * d);
+    let cap = |r: f64, h: f64| r * r * (h / r).acos() - h * (r * r - h * h).sqrt();
+    cap(a, x) + cap(b, d - x)
+}
+
+/// The disc's wall moved in past the corner where the pocket's wall meets the stop's
+/// (tangency-labs/solidcraft#45104). The bare pieces of the lid's underside shrink to nothing at
+/// that corner, 0.025 to 0.075 inside the wall, and past it the stop fills the pocket. So there
+/// is the smaller disc, `10 π R²`, and 8 high what the stop has outside it. It was refused where
+/// the edge that closes to a point is on a circle found in two pieces.
+#[test]
+fn a_round_wall_moves_in_past_the_corner_under_a_lid() {
+    let mut wrong = Vec::new();
+    for at in [19.4, 19.45, 19.5] {
+        for d in [-0.1, -0.5, -1.0] {
+            let r = 20.0 + d;
+            let want = 10.0 * PI * r * r + 8.0 * (9.0 * PI - shared(r, 3.0, at));
+            let what = format!("stop at {at}");
+            wrong.extend(moves_to(
+                &what,
+                &lid_over_a_stop(at),
+                &[[0.0, 20.0, 9.0]],
+                d,
+                want,
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
