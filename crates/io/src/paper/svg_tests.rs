@@ -120,6 +120,28 @@ fn numbers_are_whole_nanometres() {
     assert_eq!(report.widths_snapped, 1);
 }
 
+/// Check decimal transitions, the fast range's edge and both limits without a floating-point conversion.
+#[test]
+fn svg_numbers_match_the_grid_at_digit_boundaries() {
+    for (n, text) in [
+        (0, "0"),
+        (-10, "-0.00001"),
+        (1010, "0.00101"),
+        (100_001, "0.100001"),
+        (10_000_000, "10"),
+        (-1_000_000_100, "-1000.0001"),
+        (999_999_999_999, "999999.999999"),
+        (1_000_000_000_000, "1000000"),
+        (-1_000_000_000_001, "-1000000.000001"),
+        (i64::MIN, "-9223372036854.775808"),
+        (i64::MAX, "9223372036854.775807"),
+    ] {
+        let mut out = String::from("M");
+        push_number(&mut out, n);
+        assert_eq!(out, format!("M{text}"), "{n} nm");
+    }
+}
+
 /// A closed path ends exactly on its first point, even when its end and start round apart; a
 /// sliver of a piece is merged into the next and reported; an open path's last piece is kept
 /// however short, since nothing follows it.

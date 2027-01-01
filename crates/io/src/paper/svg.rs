@@ -101,7 +101,65 @@ fn hex([r, g, b]: [u8; 3]) -> String {
 
 /// Nanometres written as millimetres onto `out`, with up to six decimals.
 fn push_number(out: &mut String, n: i64) {
-    NANOMETRES.push(out, n);
+    let magnitude = n.unsigned_abs();
+    if NANOMETRES.0 != 6 || magnitude >= 1_000_000_000_000 {
+        NANOMETRES.push(out, n);
+        return;
+    }
+    // Two groups of three digits on each side of the point cover values below a million millimetres.
+    let whole = (magnitude / 1_000_000) as usize;
+    let fraction = (magnitude % 1_000_000) as usize;
+    let (top, tail) = if whole < 1000 { (whole, None) } else { (whole / 1000, Some(whole % 1000)) };
+    let (hi, lo) = (fraction / 1000, fraction % 1000);
+    let start = out.len();
+    if n < 0 {
+        out.push('-');
+    }
+    let write_groups = |out: &mut String| -> Option<()> {
+        let skip = match top {
+            0..=9 => 3,
+            10..=99 => 2,
+            _ => 1,
+        };
+        out.push_str(decimal_group(top, skip)?);
+        if let Some(tail) = tail {
+            out.push_str(decimal_group(tail, 1)?);
+        }
+        if fraction != 0 {
+            out.push_str(decimal_group(hi, 0)?);
+            if lo != 0 {
+                out.push_str(decimal_group(lo, 1)?);
+            }
+            // The final nonzero group ends in at most two zeros.
+            let last = if lo == 0 { hi } else { lo };
+            if last.is_multiple_of(10) {
+                out.truncate(out.len() - 1 - usize::from(last.is_multiple_of(100)));
+            }
+        }
+        Some(())
+    };
+    if write_groups(out).is_none() {
+        out.truncate(start);
+        NANOMETRES.push(out, n);
+    }
+}
+
+/// Each four-byte group holds a decimal point and three ASCII digits.
+fn decimal_group(n: usize, skip: usize) -> Option<&'static str> {
+    const DIGITS: [u8; 4000] = {
+        let mut bytes = [b'0'; 4000];
+        let mut i = 0;
+        while i < 1000 {
+            bytes[i * 4] = b'.';
+            bytes[i * 4 + 1] += (i / 100) as u8;
+            bytes[i * 4 + 2] += (i / 10 % 10) as u8;
+            bytes[i * 4 + 3] += (i % 10) as u8;
+            i += 1;
+        }
+        bytes
+    };
+    const TEXT: std::result::Result<&str, std::str::Utf8Error> = std::str::from_utf8(&DIGITS);
+    TEXT.ok()?.get(4 * n + skip..4 * n + 4)
 }
 
 /// [`push_number`] as its own text, for the numbers written once per document.
@@ -227,10 +285,12 @@ impl Writer {
                 }
                 Piece::Arc { radius, clockwise, to } => {
                     self.out.push('A');
+                    let start = self.out.len();
                     push_number(&mut self.out, radius);
+                    let end = self.out.len();
                     self.out.push(' ');
-                    push_number(&mut self.out, radius);
-                    let _ = write!(self.out, " 0 0 {} ", u8::from(clockwise));
+                    self.out.extend_from_within(start..end);
+                    self.out.push_str(if clockwise { " 0 0 1 " } else { " 0 0 0 " });
                     self.point(to);
                 }
                 Piece::Cubic { c1, c2, to } => {
