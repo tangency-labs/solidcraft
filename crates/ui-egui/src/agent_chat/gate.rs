@@ -298,7 +298,8 @@ fn changes_the_app(id: &str) -> bool {
 fn sets_a_preference(id: &str) -> bool {
     matches!(
         id,
-        "select.dimensions_on_click"
+        "select.click_adds"
+            | "select.dimensions_on_click"
             | "sketch.auto_project"
             | "view.ambient_occlusion"
             | "view.angle_readout"
@@ -1328,6 +1329,7 @@ mod tests {
         }
         assert!(h.app.session.body_visible("Plate") && !h.app.session.body_visible("Post"), "isolated");
         for (id, p) in [
+            ("select.click_adds", json!({})),
             ("select.dimensions_on_click", json!({})),
             ("sketch.auto_project", json!({})),
             ("view.ambient_occlusion", json!({"enabled": false})),
