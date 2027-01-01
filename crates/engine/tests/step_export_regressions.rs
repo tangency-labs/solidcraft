@@ -972,8 +972,14 @@ fn a_step_file_marks_what_is_left_of_a_pocket_and_nothing_else() {
     for params in [json!({}), json!({"structure": "products"})] {
         let mut asked = params.clone();
         asked["identification_colors"] = json!(true);
-        let (off, _) = step_text(&mut s, "file.export_step", params);
-        let (on, _) = step_text(&mut s, "file.export_step", asked);
+        // What the view shows of the plate and the second body, which nobody marked, is not in the file.
+        let mut files = [true, false].into_iter().flat_map(|keep| [true, false].map(|shown| (keep, shown))).map(|(keep, shown)| {
+            s.execute("inspect.colored_components", &json!({"enabled": shown, "keep_original": keep})).unwrap();
+            assert_eq!((s.keep_original_looks, s.colored_components.is_some()), (keep, shown));
+            [&params, &asked].map(|params| step_text(&mut s, "file.export_step", params.clone()).0)
+        });
+        let [off, on] = files.next().unwrap();
+        assert!(files.all(|others| others == [off.as_str(), on.as_str()]), "{params}: the view changes the file");
         let (finish, marked) = (read_bodies(&off), read_bodies(&on));
         assert_eq!(finish.len(), 2);
         assert_eq!(finish[0].areas(BLUE).len(), finish[0].faces.len(), "{:?}", finish[0]);
