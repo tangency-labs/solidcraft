@@ -332,6 +332,7 @@ fn an_unknown_equation_field_stays_with_its_curve_when_the_list_moves() {
     use cad_values::Vec3;
     use solidcraft_sketch::{Coordinates, EquationCurve, Sketch};
     let equation_in = |coordinates: Coordinates, z: &str| EquationCurve {
+        law: None,
         curve: String::new(),
         x: Some("t".into()),
         y: "t".into(),

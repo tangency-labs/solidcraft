@@ -4143,6 +4143,7 @@ fn parameters_named_after_units_are_renamed_as_an_older_build_read_them() {
     let (x, y) = (Some("t".to_string()), "2 mm * t".to_string());
     let (start, end) = ("0".to_string(), "1".to_string());
     sketch.equations.push(solidcraft_sketch::EquationCurve {
+        law: None,
         curve: "c1".into(),
         x,
         y,

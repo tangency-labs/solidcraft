@@ -2,6 +2,27 @@
 
 [Goal](SolidCraft_Runtime_Laws_Goal.md) · [Plan](SolidCraft_Runtime_Laws_Plan.md) · [Implementation tracker](SolidCraft_Runtime_Laws_Implementation_Tracker.md)
 
+## Fitting editable sketch curves
+
+- The planar sketch interpolates on chord lengths. The 3D wire uses
+  centripetal Catmull–Rom. Checking an independently constructed
+  Hermite spline would say nothing about the actual saved curve.
+- Each fitted cubic corresponds to a uniform t interval even when
+  successive spline knot lengths differ. On that interval evaluate
+  the residual at 0, ¼, ¾ and 1. Its fourth derivative is the fourth
+  derivative of the equation because the Bezier piece is cubic.
+  The existing Law Patch interpolation estimate in one dimension gives
+  a component bound of twice the largest absolute nodal residual plus
+  1/64 of the fourth Taylor coefficient magnitude in local coordinates.
+  Use outward interval arithmetic and combine the three bounds in
+  Euclidean distance. This also counts any closure adjustment.
+- A law can be valid for point sampling at `sqrt(0)` and have no
+  differentiable fit there. Use `x = t*t` and `y = t` for a square-root
+  nose. The native NACA example uses this substitution on both branches.
+- Keep the law form and standard sketch form in separate draft fields.
+  Otherwise switching forms can reinterpret degrees as radians or capture
+  local coefficients when an unrelated design parameter is renamed.
+
 ## Starting observations
 
 - [Jet](solidcore/crates/cad-geom/src/law.rs) stores actual second partials.

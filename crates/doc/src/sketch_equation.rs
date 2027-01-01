@@ -519,6 +519,9 @@ fn formula_within(vals: &BTreeMap<String, Value>, e: &str, variable: &str, (from
 
 /// Check an equation's text and tolerance before any evaluation.
 pub fn check(eq: &EquationCurve) -> Result<()> {
+    if eq.law.is_some() && (eq.x.is_none() || !eq.coordinates.is_cartesian() || eq.variable_unit != VariableUnit::Number) {
+        return Err(DocError::Invalid("Law Curve needs Cartesian x(t), y(t) and optional z(t) with dimensionless t".into()));
+    }
     let [first, second, third] = eq.coordinates.names().map(|name| format!("{name}(t)"));
     if eq.x.is_none() && !eq.coordinates.is_cartesian() {
         return Err(DocError::Invalid("an explicit curve y = f(x) is in cartesian coordinates".into()));
@@ -544,9 +547,117 @@ pub fn check(eq: &EquationCurve) -> Result<()> {
     Ok(())
 }
 
+/// Curve laws use the same fit-point splines and wire interpolator as ordinary
+/// equation curves. Verify the control points those interpolators actually
+/// produce. Rebuilds must pass with the stored point identities and closure.
+fn law_fit(eq: &EquationCurve, fixed: Option<usize>, closure: Option<bool>) -> Result<EquationFit3> {
+    use cad_geom::law::runtime::{Error, Law, Parameter, Reason, ValidationError};
+    use solidcraft_sketch::CurveLaw;
+
+    check(eq)?;
+    let Some(CurveLaw::V1 { parameters }) = &eq.law else {
+        return Err(DocError::Invalid("Missing curve law".into()));
+    };
+    if parameters.len() > 16 {
+        return Err(DocError::Invalid("Law Curve accepts at most 16 coefficients".into()));
+    }
+    let limit = |s: &str| {
+        s.trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|x| x.abs() <= MAX_RANGE)
+            .ok_or_else(|| DocError::Invalid(format!("Law Curve needs numeric limits between −{MAX_RANGE} and {MAX_RANGE}")))
+    };
+    let domain = [limit(&eq.start)?, limit(&eq.end)?];
+    let bindings: Vec<_> = parameters.iter().map(|p| Parameter { name: &p.name, value: p.value, bounds: p.bounds }).collect();
+    let explain = |error| {
+        DocError::Invalid(match error {
+            Error::Domain(_) => "Law Curve needs a start smaller than the end".into(),
+            Error::Parameter(i) => format!("Check the name, value and limits of Law Curve parameter {}", i + 1),
+            Error::Expression { component, offset, reason } => {
+                let axis = match component {
+                    0 => "x",
+                    1 => "y",
+                    _ => "z",
+                };
+                let why = match reason {
+                    Reason::LogDomain => "ln needs a positive argument throughout the allowed ranges".into(),
+                    Reason::SqrtDomain => "sqrt needs a positive argument for a smooth spline. For a nose at zero, try x=t*t and y=t".into(),
+                    Reason::Unresolved => "cannot verify the expression over the allowed ranges".into(),
+                    _ => format!("{reason:?}"),
+                };
+                format!("Law Curve {axis}(t) at byte {offset}: {why}")
+            }
+            _ => format!("Invalid Law Curve ({error:?})"),
+        })
+    };
+    let source = [eq.x.as_deref().unwrap_or_default(), &eq.y, eq.z.as_deref().unwrap_or("0")];
+    let law = Law::parse(source, [domain], &bindings).map_err(explain)?;
+    law.validate_curve().map_err(|e| match e {
+        ValidationError::Invalid(error, _) | ValidationError::Unresolved(error, _) => explain(error),
+    })?;
+    let mut count = fixed.unwrap_or(FIRST_COUNT);
+    if !(2..=MAX_SPLINE_POINTS).contains(&count) {
+        return Err(DocError::Invalid("Invalid Law Curve fit point count".into()));
+    }
+    loop {
+        let samples = law.curve_points(count).map_err(explain)?;
+        if samples.iter().flatten().any(|x| x.abs() > MAX_COORD) {
+            return Err(DocError::Invalid("Law Curve lies outside the sketch coordinate limits".into()));
+        }
+        let mut points: Vec<_> = samples.into_iter().map(|[x, y, z]| Vec3::new(x, y, z)).collect();
+        let closed = closes3(&points);
+        if closure.is_some_and(|expected| expected != closed) {
+            return Err(DocError::Invalid("Law Curve endpoints disagree with the saved closure".into()));
+        }
+        if closed
+            && let Some(first) = points.first().copied()
+            && let Some(last) = points.last_mut()
+        {
+            *last = first;
+        }
+        check_samples3(&points, closed)?;
+        let net: Vec<_> = if eq.is_3d() {
+            pieces3(&points)?.into_iter().map(|piece| piece.map(|p| [p.x, p.y, p.z])).collect()
+        } else {
+            let xy: Vec<_> = points.iter().map(|p| Vec2::new(p.x, p.y)).collect();
+            fit_beziers_mode(&xy, closed)
+                .map_err(|e| DocError::Invalid(e.to_string()))?
+                .into_iter()
+                .map(|piece| piece.map(|p| [p.x, p.y, 0.]))
+                .collect()
+        };
+        if net.len() != count - 1 {
+            return Err(DocError::Invalid("Law Curve needs one cubic per parameter interval".into()));
+        }
+        let bound = law.curve_bound(&net);
+        if let Ok(deviation) = bound
+            && deviation <= eq.tolerance
+        {
+            return Ok(EquationFit3 { points, closed, deviation });
+        }
+        if fixed.is_some() || count == MAX_SPLINE_POINTS {
+            let achieved = bound.map_or_else(|_| "unresolved".to_string(), |d| format!("{d} mm"));
+            return Err(DocError::Invalid(format!(
+                "Law Curve could not establish {} mm tolerance with {count} points (bound {achieved}). Narrow the range or increase the tolerance.",
+                eq.tolerance
+            )));
+        }
+        count = (2 * count - 1).min(MAX_SPLINE_POINTS);
+    }
+}
+
+fn planar_law_fit(eq: &EquationCurve, fixed: Option<usize>, closure: Option<bool>) -> Result<EquationFit> {
+    let EquationFit3 { points, closed, deviation } = law_fit(eq, fixed, closure)?;
+    Ok(EquationFit { points: points.into_iter().map(|p| Vec2::new(p.x, p.y)).collect(), closed, deviation })
+}
+
 /// The points of `count` samples (a closed curve's last one is its first), whether it closes,
 /// and how far the spline through them strays.
 pub fn sample(vals: &BTreeMap<String, Value>, eq: &EquationCurve, count: usize, closed: Option<bool>) -> Result<EquationFit> {
+    if eq.law.is_some() {
+        return planar_law_fit(eq, Some(count), closed);
+    }
     check(eq)?;
     if !(2..=MAX_SPLINE_POINTS).contains(&count) {
         return Err(DocError::Invalid(format!("an equation curve takes 2 to {MAX_SPLINE_POINTS} points")));
@@ -569,6 +680,9 @@ pub fn sample(vals: &BTreeMap<String, Value>, eq: &EquationCurve, count: usize, 
 /// Whether `eq` was another curve while its plain numbers were in `units`, not in the unit the design has now: its
 /// points are compared, so one made of lengths with a unit is not. One marked with a unit of its own never is.
 pub fn differs_in(vals: &BTreeMap<String, Value>, eq: &EquationCurve, units: &str) -> bool {
+    if eq.law.is_some() {
+        return false;
+    }
     let points = |eq: &EquationCurve| -> Option<Vec<Vec3>> {
         let d = curve_defaults(vals, eq);
         let span = range(vals, eq, d).ok()?;
@@ -608,6 +722,9 @@ fn stray_from(vals: &BTreeMap<String, Value>, eq: &EquationCurve, fit: &Equation
 /// The points of an equation curve, as few as keep the spline within its tolerance of the
 /// formulas. Refused when even the most points a spline takes are not close enough.
 pub fn fit(vals: &BTreeMap<String, Value>, eq: &EquationCurve) -> Result<EquationFit> {
+    if eq.law.is_some() {
+        return planar_law_fit(eq, None, None);
+    }
     let mut count = FIRST_COUNT;
     for _ in 0..MAX_ROUNDS {
         let mut fit = sample(vals, eq, count, None)?;
@@ -636,6 +753,9 @@ pub fn fit(vals: &BTreeMap<String, Value>, eq: &EquationCurve) -> Result<Equatio
 /// The 3D points of `count` samples (#12662; a closed curve's last one is its first), whether it
 /// closes, and how far the 3D spline through them strays.
 pub fn sample3(vals: &BTreeMap<String, Value>, eq: &EquationCurve, count: usize, closed: Option<bool>) -> Result<EquationFit3> {
+    if eq.law.is_some() {
+        return law_fit(eq, Some(count), closed);
+    }
     check(eq)?;
     if eq.z.is_none() {
         return Err(DocError::Invalid("a 3D equation curve takes a z(t) formula".into()));
@@ -680,6 +800,9 @@ fn stray_from3(vals: &BTreeMap<String, Value>, eq: &EquationCurve, fit: &Equatio
 /// The 3D points of an equation curve, as few as keep the spline within its tolerance of the
 /// formulas. Refused when even the most points a spline takes are not close enough.
 pub fn fit3(vals: &BTreeMap<String, Value>, eq: &EquationCurve) -> Result<EquationFit3> {
+    if eq.law.is_some() {
+        return law_fit(eq, None, None);
+    }
     let mut count = FIRST_COUNT;
     for _ in 0..MAX_ROUNDS {
         let mut fit = sample3(vals, eq, count, None)?;
@@ -782,6 +905,7 @@ mod tests {
 
     fn eq(x: Option<&str>, y: &str, start: &str, end: &str) -> EquationCurve {
         EquationCurve {
+            law: None,
             curve: String::new(),
             x: x.map(str::to_string),
             y: y.into(),
@@ -793,6 +917,53 @@ mod tests {
             radians_trig: false,
             units: None,
             coordinates: Coordinates::Cartesian,
+        }
+    }
+
+    #[test]
+    fn law_curve_checks_the_actual_saved_resolution_and_seam() {
+        let mut curve = eq(Some("10*cos(t)"), "10*sin(t)", "0", "6.283185307179586");
+        curve.tolerance = 0.005;
+        curve.law = Some(solidcraft_sketch::CurveLaw::V1 { parameters: vec![] });
+        let vals = BTreeMap::new();
+        let fit = fit(&vals, &curve).unwrap();
+        assert!(fit.closed && fit.deviation <= curve.tolerance);
+        assert_eq!(fit.points.first(), fit.points.last());
+        assert!(sample(&vals, &curve, 9, Some(true)).is_err());
+        assert!(sample(&vals, &curve, fit.points.len(), Some(false)).is_err());
+        let replay = sample(&vals, &curve, fit.points.len(), Some(true)).unwrap();
+        assert_eq!(fit.points, replay.points);
+        assert_eq!(fit.deviation, replay.deviation);
+    }
+
+    #[test]
+    fn law_curve_camber_branches_meet_at_the_published_normal_offset_stations() {
+        // NACA 2412, c = 100 mm. PDAS paired station table, not ordinates
+        // interpolated at a common x: https://www.pdas.com/sections45.html
+        let split = 0.4_f64.sqrt().to_string();
+        let g = "(2*b*(0.4-t*t))";
+        let d = "0.6*t*(0.2969+t*(-0.126+t*t*(-0.3516+t*t*(0.2843-0.1015*t*t))))";
+        for (sign, join, end) in [("", 7.8030, [100.0084, 0.1257]), ("-", -3.8030, [99.9916, -0.1257])] {
+            let offset = format!("({sign}{d}*exp(-0.5*ln(1+{g}*{g})))");
+            let x = format!("100*(t*t-{g}*{offset})");
+            let y = format!("100*(0.02-b*(t*t-0.4)*(t*t-0.4)+{offset})");
+            let branch = |start: &str, end: &str, a: f64| {
+                let mut curve = eq(Some(&x), &y, start, end);
+                let b = 0.02 / (a * a);
+                curve.law = Some(solidcraft_sketch::CurveLaw::V1 {
+                    parameters: vec![solidcraft_sketch::LawParameter { name: "b".into(), value: b, bounds: [b, b] }],
+                });
+                curve.tolerance = 0.005;
+                let fit = fit(&BTreeMap::new(), &curve).unwrap();
+                assert!(fit.deviation <= curve.tolerance);
+                fit.points
+            };
+            let front = branch("0", &split, 0.4);
+            let aft = branch(&split, "1", 0.6);
+            assert!(front[0].dist(Vec2::new(0., 0.)) < 1e-12);
+            assert!(front.last().unwrap().dist(aft[0]) < 1e-12);
+            assert!(aft[0].dist(Vec2::new(40., join)) < 0.00006);
+            assert!(aft.last().unwrap().dist(Vec2::new(end[0], end[1])) < 0.00008);
         }
     }
 

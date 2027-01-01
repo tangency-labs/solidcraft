@@ -67,8 +67,78 @@ pub const MODIFIERS: &[ToolModifiers] = &[
     ToolModifiers { tool: "sketch.point.divide", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
 ];
 
-/// The equation curve's two forms: x(t) and y(t), or y = f(x).
-pub(crate) const EQUATION_FORMS: [&str; 2] = ["Parametric", "Explicit"];
+const LAW_FORM: usize = 2;
+
+/// Keep the bounded language separate from ordinary formula drafts. Switching
+/// forms must not silently reinterpret degrees, lengths or document parameters.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CurveFields {
+    coordinates: [String; 3],
+    limits: [String; 2],
+    tolerance: String,
+    parameters: crate::law_inputs::Parameters,
+}
+
+impl CurveFields {
+    fn new() -> Self {
+        Self {
+            coordinates: ["40*t".into(), "A*sin(6*t)".into(), String::new()],
+            limits: ["0".into(), "1".into()],
+            tolerance: "0.005".into(),
+            parameters: crate::law_inputs::Parameters(vec![["A".into(), "5".into(), "0".into(), "10".into()]]),
+        }
+    }
+
+    fn restore(eq: &solidcraft_engine::sketch::EquationCurve) -> Self {
+        let Some(solidcraft_engine::sketch::CurveLaw::V1 { parameters }) = &eq.law else { return Self::new() };
+        Self {
+            coordinates: [eq.x.clone().unwrap_or_default(), eq.y.clone(), eq.z.clone().unwrap_or_default()],
+            limits: [eq.start.clone(), eq.end.clone()],
+            tolerance: eq.tolerance.to_string(),
+            parameters: crate::law_inputs::Parameters::restore(parameters),
+        }
+    }
+
+    pub(crate) fn clear_z(&mut self) {
+        self.coordinates[2].clear();
+    }
+
+    fn rows(&mut self, host: &mut impl ToolBody, three_d: bool) -> bool {
+        let [x, y, z] = &mut self.coordinates;
+        let [lo, hi] = &mut self.limits;
+        let mut fields = vec![
+            Field::hint("law_help", tr!("law_curve.help")),
+            Field::text("law_x", "x(t) [mm]", x, "40*t"),
+            Field::text("law_y", "y(t) [mm]", y, "A*sin(6*t)"),
+        ];
+        if three_d || !z.is_empty() {
+            fields.push(Field::text("law_z", "z(t) [mm]", z, ""));
+        }
+        let tolerance = format!("{} [mm]", tr!("Tolerance"));
+        fields.extend([
+            Field::text("law_start", "Start", lo, "0"),
+            Field::text("law_end", "End", hi, "1"),
+            Field::text("law_tolerance", &tolerance, &mut self.tolerance, "0.005"),
+        ]);
+        let enter = render(host, fields);
+        self.parameters.rows(host) || enter
+    }
+
+    fn params(&self, edit: bool) -> Result<Value, String> {
+        use crate::law_inputs::number;
+        let [x, y, z] = &self.coordinates;
+        let [start, end] = &self.limits;
+        let law = solidcraft_engine::sketch::CurveLaw::V1 { parameters: self.parameters.values()? };
+        let mut params = json!({"law":law,"x":x,"y":y,"start":start,"end":end,
+            "coordinates":"cartesian","variable_unit":"number","tolerance":number(&self.tolerance)?});
+        if !z.trim().is_empty() {
+            params["z"] = json!(z);
+        } else if edit {
+            params["z"] = Value::Null;
+        }
+        Ok(params)
+    }
+}
 
 /// The parametric form's coordinates (#35574), in the order of [`EQUATION_COORDINATES`]. On the
 /// sketch plane cylindrical coordinates are polar ones, and there are no spherical ones.
@@ -196,13 +266,14 @@ pub enum Mod {
     /// lines, `flip` joins them at the other end (the half circle's side).
     Corner { chamfer: bool, ctype: usize, size: String, distance2: String, angle: String, flip: bool },
     /// `sketch.equation_curve` (or `.edit` on the curve the window's `curve` extra names): the
-    /// form (an index into [`EQUATION_FORMS`]), the parametric form's `coordinates` (an index into
+    /// form (parametric, explicit or law), the parametric form's `coordinates` (an index into
     /// [`EQUATION_COORDINATES`], which says what `x`, `y` and `z` give), x(t) and y(t) (or y(x)), z(t), the variable's
     /// range and how far the curve may stray from the formulas. `three_d` is the 3D Sketch
     /// option of the sketch being edited: only then is z(t) offered, and a formula there makes
     /// the curve a 3D one (#12662). `radians_trig` keeps an older curve's radians convention.
     Equation {
         form: usize,
+        law: Box<CurveFields>,
         coordinates: usize,
         x: String,
         y: String,
@@ -232,7 +303,8 @@ impl Mod {
     pub fn previews(&self) -> bool {
         matches!(
             self,
-            Self::Mirror
+            Self::Equation { form: LAW_FORM, .. }
+                | Self::Mirror
                 | Self::Move { .. }
                 | Self::Scale { .. }
                 | Self::PatternRect { .. }
@@ -417,6 +489,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         // A sine wave to start from: one period, 40 wide and 10 high in the design's unit.
         "sketch.equation_curve" => Mod::Equation {
             form: 0,
+            law: Box::new(CurveFields::new()),
             coordinates: 0,
             x: "t / 9".into(),
             y: "5 * sin(t)".into(),
@@ -485,7 +558,8 @@ pub fn edit_equation(app: &mut SolveApp, id: &str) -> bool {
     let Some(eq) = state.sketch(sid).and_then(|s| s.sketch.equation_of(id)).cloned() else { return false };
     let three_d = state.sketch(sid).is_some_and(|s| s.sketch.view.three_d);
     let kind = Mod::Equation {
-        form: usize::from(eq.x.is_none()),
+        form: if eq.law.is_some() { LAW_FORM } else { usize::from(eq.x.is_none()) },
+        law: Box::new(CurveFields::restore(&eq)),
         coordinates: EQUATION_COORDINATES.iter().position(|c| *c == eq.coordinates).unwrap_or_default(),
         x: eq.x.clone().unwrap_or_else(|| "t".into()),
         y: if eq.x.is_some() { eq.y.clone() } else { "5 * sin(t)".into() },
@@ -1185,6 +1259,7 @@ pub fn rows(
         }
         Mod::Equation {
             form,
+            law,
             coordinates,
             x,
             y,
@@ -1200,6 +1275,12 @@ pub fn rows(
             radians_trig,
             units,
         } => {
+            let label = tr!("law_curve.form");
+            let forms = ["Parametric", "Explicit", label.as_ref()];
+            if *form == LAW_FORM {
+                let enter = render(host, [Field::choice("equation_form", "Form", form, &forms)]);
+                return law.rows(host, *three_d) || enter;
+            }
             let note = if *radians_trig { "ui.equation_angles_legacy" } else { "ui.equation_angles_degrees" };
             let parametric = *form == 0;
             let (start_id, end_id, unit_id, start, end, range_unit) = if parametric {
@@ -1213,7 +1294,7 @@ pub fn rows(
             if let Some(unit_note) = &unit_note {
                 fields.push(Field::hint("number_units", unit_note));
             }
-            fields.push(Field::choice("equation_form", "Form", form, &EQUATION_FORMS));
+            fields.push(Field::choice("equation_form", "Form", form, &forms));
             let before = equation_coordinates(*coordinates);
             // A spherical curve keeps its rows in a sketch whose 3D option was turned off since.
             let space = *three_d || before == Coordinates::Spherical;
@@ -2228,6 +2309,10 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
                 _ => ("sketch.chamfer.equal_distance", p),
             }
         }
+        Mod::Equation { form: LAW_FORM, law, .. } => {
+            let edit = extra.contains_key("curve");
+            (if edit { "sketch.equation_curve.edit" } else { "sketch.equation_curve" }, law.params(edit)?)
+        }
         Mod::Equation {
             form,
             coordinates,
@@ -2268,6 +2353,9 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
                 }
             } else {
                 p["explicit"] = json!(true);
+            }
+            if extra.contains_key("curve") {
+                p["law"] = Value::Null;
             }
             p["variable_unit"] = json!(if *range_unit { "range" } else { "number" });
             (if extra.contains_key("curve") { "sketch.equation_curve.edit" } else { "sketch.equation_curve" }, p)

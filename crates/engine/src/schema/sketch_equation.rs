@@ -144,11 +144,28 @@ impl JsonSchema for CurveId {
     }
 }
 
+fn curve_law_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"type":"object","additionalProperties":false,"required":["version"],
+        "properties":{"version":{"const":"curve.v1"},"parameters":{"type":"array","maxItems":16,
+            "items":{"type":"object","additionalProperties":false,"required":["name","value","bounds"],
+                "properties":{"name":{"type":"string","minLength":1,"maxLength":1024},"value":{"type":"number"},
+                    "bounds":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}}}}}}})
+}
+
+fn edit_law_schema(generator: &mut SchemaGenerator) -> Schema {
+    let law = curve_law_schema(generator);
+    json_schema!({"anyOf":[law, {"type":"null"}]})
+}
+
 /// Draw a curve from formulas: x(t) and y(t) over a range of t, or y = f(x) over a range of x;
 /// with a `z` formula, a 3D curve of x(t), y(t) and z(t).
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct EquationCurveParams {
+    /// Bounded Cartesian law in mm, angles in radians. Omit to keep the current language.
+    #[serde(default)]
+    #[schemars(schema_with = "curve_law_schema")]
+    pub law: Option<solidcraft_sketch::CurveLaw>,
     /// x(t), a formula of t. Leave it out with `explicit: true`. Bare trig arguments read
     /// degrees; use `cos(t rad)` and `sin(t rad)` for a radian parameter.
     #[serde(default)]
@@ -195,6 +212,10 @@ pub struct EquationCurveParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct EquationEditParams {
+    /// Bounded Cartesian law in mm, angles in radians. Omit to keep the current language.
+    #[serde(default)]
+    #[schemars(schema_with = "edit_law_schema")]
+    pub law: Option<solidcraft_sketch::CurveLaw>,
     /// The equation curve. Required.
     #[serde(default)]
     pub curve: Option<CurveId>,

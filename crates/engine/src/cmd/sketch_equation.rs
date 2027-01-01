@@ -33,6 +33,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<EquationCurveResult>)
         .params(concat!(
             "x: x(t), y: y(t): formulas of t in the design's expression language and parameters (\"r * (cos(t rad) + t * sin(t rad))\"); or explicit: true and y: f(x) alone (no x); \
+             law?: {version: \"curve.v1\", parameters?: [{name,value,bounds:[min,max]}]} uses bounded Cartesian laws in mm, numeric start < end, radians, sin, cos, ln, exp, sqrt, default tolerance 0.005 mm. The returned deviation bounds spline position error. \
              z?: z(t): a formula of t too, lifting the curve off the sketch plane into a 3D curve through x(t), y(t) and z(t) in the sketch's own coordinates (as a 3D spline's points), which needs 3D Sketch on (sketch.options sketch_3d: true); the explicit form takes no z; \
              coordinates?: what the three formulas give: \"cartesian\" (default): x, y, z; \"cylindrical\": x is rho, the distance from the z axis, y is phi, the angle about it from x, and z the height (without z a plane curve in polar coordinates); \
              \"spherical\": x is r, the distance from the origin, y is theta, the angle from the z axis, and z is phi, the angle about it from x (z needed); a plain angle is in degrees, as in sin(); not with explicit; \
@@ -53,6 +54,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<EquationEditResult>)
         .params(concat!(
             "curve: an equation curve's id; x?, y?, z?, coordinates?, explicit?, start?, end?, tolerance?, variable_unit?: as in sketch.equation_curve, each kept when left out (explicit: true drops x, z and coordinates; false needs x). \
+             law?: replace the curve.v1 local coefficient list, or null to use ordinary sketch formulas. Leaving it out retains the stored law. \
              Giving z makes a 3D curve; z: null (or \"\") drops z and makes the curve a plane one, and explicit: true turns a 3D curve back into a plane curve; such a change makes a new curve, whose id the reply names. \
              Older curves keep their radians convention. The points are chosen again for the new formulas; the curve's start point (and the end point of an open curve) keeps its id, so geometry joined there stays joined. Returns curve, points, closed, deviation",
             sketch_target_doc!(),
@@ -148,14 +150,21 @@ fn equation(p: &Value, cmd: &str, old: Option<&EquationCurve>) -> Result<Equatio
             None => kept.cloned().ok_or_else(|| bad(cmd, format!("missing `{key}`"))),
         }
     };
+    let law = match p.get("law") {
+        None => old.and_then(|eq| eq.law.clone()),
+        Some(Value::Null) if old.is_some() => None,
+        Some(value) => Some(serde_json::from_value(value.clone()).map_err(|e| bad(cmd, format!("Invalid curve law: {e}")))?),
+    };
+    let default_tolerance = if law.is_some() { 0.005 } else { DEFAULT_TOLERANCE };
     let eq = EquationCurve {
+        law,
         curve: old.map(|o| o.curve.clone()).unwrap_or_default(),
         x,
         y: pick("y", old.map(|o| &o.y))?,
         z,
         start: pick("start", old.map(|o| &o.start))?,
         end: pick("end", old.map(|o| &o.end))?,
-        tolerance: tolerance(p, cmd)?.or(old.map(|o| o.tolerance)).unwrap_or(DEFAULT_TOLERANCE),
+        tolerance: tolerance(p, cmd)?.or(old.map(|o| o.tolerance)).unwrap_or(default_tolerance),
         variable_unit: variable_unit(p, cmd)?.or(old.map(|o| o.variable_unit)).unwrap_or_default(),
         // A curve saved before plain numbers read degrees keeps its mark through an edit
         // (#19630): its formulas were written for radians, and stay where they were.

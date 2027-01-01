@@ -1831,3 +1831,31 @@ fn include_3d_picks_and_includes_other_sketch_points_in_3d() {
         "included 3D point wire must be pickable under default preferences: {hits_after:?}"
     );
 }
+
+#[test]
+fn law_curve_form_creates_and_reopens_the_same_bounded_spline() {
+    let mut h = fixture();
+    h.app.start("sketch.equation_curve");
+    h.settle();
+    h.step(&json!({"click":{"handle":"dialog:Form"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:Form:Law Curve"}})).unwrap();
+    h.settle();
+    let create = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(create[0].1["law"]["version"], "curve.v1");
+    assert_eq!(create[0].1["law"]["parameters"][0]["bounds"], json!([0.0, 10.0]));
+    assert_eq!(create[0].1["tolerance"], 0.005);
+    h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+    h.settle();
+    let sid = h.app.session.active_sketch.unwrap();
+    let eq = h.app.session.doc.sketch(sid).unwrap().equations[0].clone();
+    assert!(crate::sketch_modify_ui::edit_equation(&mut h.app, &eq.curve));
+    h.settle();
+    let edit = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(edit[0].0, "sketch.equation_curve.edit");
+    for key in ["law", "x", "y", "start", "end", "tolerance"] {
+        assert_eq!(create[0].1[key], edit[0].1[key]);
+    }
+    h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+    h.settle();
+    assert_eq!(h.app.session.doc.sketch(sid).unwrap().equations, [eq]);
+}

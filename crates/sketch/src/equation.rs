@@ -93,6 +93,27 @@ impl Coordinates {
     }
 }
 
+/// A coefficient scoped to a single curve or patch, independent of design units.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LawParameter {
+    pub name: String,
+    pub value: f64,
+    pub bounds: [f64; 2],
+}
+
+/// Explicit opt-in to the bounded runtime language. Positions are in mm,
+/// angles in radians and t is a dimensionless number.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "version", deny_unknown_fields)]
+pub enum CurveLaw {
+    #[serde(rename = "curve.v1")]
+    V1 {
+        #[serde(default)]
+        parameters: Vec<LawParameter>,
+    },
+}
+
 /// A curve drawn from formulas: x(t) and y(t) over t from `start` to `end`, or (with `x` left
 /// out) the explicit y = f(x) over x from `start` to `end`. The formulas use the design's
 /// expression language and parameters. The variable is a plain number unless `variable_unit`
@@ -102,6 +123,9 @@ impl Coordinates {
 /// `coordinates` (#35574) the three formulas give distances and angles instead of x, y and z.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EquationCurve {
+    /// None uses the ordinary sketch expression language.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub law: Option<CurveLaw>,
     /// The fit point spline it places (a curve id of the sketch), or the drawn 3D curve it
     /// places when it has a `z` formula (a wire id of the sketch).
     pub curve: String,
@@ -150,6 +174,7 @@ pub(crate) mod saved_equations {
     #[derive(Serialize, Deserialize)]
     #[serde(untagged)]
     enum Saved<T> {
+        Law { law_curve: T },
         Degrees { degrees: T },
         Polar { polar: T },
         Radians(T),
@@ -157,6 +182,7 @@ pub(crate) mod saved_equations {
 
     pub fn serialize<S: Serializer>(curves: &[EquationCurve], s: S) -> Result<S::Ok, S::Error> {
         s.collect_seq(curves.iter().map(|curve| match curve {
+            EquationCurve { law: Some(_), .. } => Saved::Law { law_curve: curve },
             EquationCurve { coordinates, .. } if !coordinates.is_cartesian() => Saved::Polar { polar: curve },
             EquationCurve { radians_trig: true, .. } => Saved::Radians(curve),
             _ => Saved::Degrees { degrees: curve },
@@ -167,6 +193,7 @@ pub(crate) mod saved_equations {
         Ok(Vec::<Saved<EquationCurve>>::deserialize(d)?
             .into_iter()
             .map(|record| match record {
+                Saved::Law { law_curve } => law_curve,
                 Saved::Degrees { mut degrees } => {
                     degrees.radians_trig = false;
                     degrees
@@ -203,6 +230,10 @@ impl EquationCurve {
 
     /// The formulas, each with what it sets (for the parameters a sketch uses).
     pub fn list(&self) -> Vec<(&'static str, &String)> {
+        // Local law coefficients cannot be captured by document parameter renames.
+        if self.law.is_some() {
+            return Vec::new();
+        }
         let mut out = Vec::with_capacity(5);
         if let Some(x) = &self.x {
             out.push(("Curve X", x));
@@ -217,6 +248,9 @@ impl EquationCurve {
 
     /// Mutable view of [`EquationCurve::list`], for renaming the parameters they refer to.
     pub fn list_mut(&mut self) -> Vec<&mut String> {
+        if self.law.is_some() {
+            return Vec::new();
+        }
         let mut out: Vec<&mut String> = self.x.iter_mut().collect();
         out.push(&mut self.y);
         out.extend(self.z.iter_mut());

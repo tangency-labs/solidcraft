@@ -13,8 +13,9 @@ reusable findings in Learnings. Update these records with each increment.
 | R2 / R2a | Implemented and tested | `runtime-bounds.log` records 19 passes. Tests cover both mixed derivatives and domain checks across parameter edits. `runtime-face.log` includes fourth-order interval coefficients. |
 | R2b | Square root passed geometry, curve, CLI and headless UI checks | Shared function table, real value at zero, strictly positive arguments for derivatives and smooth surfaces. See the square root checks below. |
 | C1 / C2 | Core tests passed | `runtime-all-final.log` includes analytic line, circle, helix, spiral, stationary point, nose curvature, gap, area and chord scaling checks. |
-| C3 | Prototype passed | Sampled two branches, created a sketch and extruded it. Still need a certified sketch fit and editing of the original laws. |
-| C4–C5 | Planned | Camber, loft and sweep. |
+| C3 | Native implementation under test | Added curve.v1 to Equation Curve, checked the stored cubics against their own t intervals and added editable bindings to the UI and Python commands. |
+| C4 | Planned | Cambered sections with verified joins. |
+| C5 | Under test | Spatial curve and helix sweep. A tapered section loft remains to be checked. |
 | P1 | Core tests passed | Checked the lid, zero Jacobian, orientation reversal and a nonperiodic endpoint at 2π. A bound for the lid before stitching was 3.574 × 10⁻¹² mm, rounded up. Integrated volume 13,600 mm³. |
 | P2 / P3 | Sheet, stitching, pocket and trimmed tops passed | Tested flat net neighbours by sewing and native planes and cylinder by splitting stock. Independent sheet trimming, sections, gap rejection and general validity checks remain open. |
 | R3 | Optional | Symbolic comparison and bounded derivative display. |

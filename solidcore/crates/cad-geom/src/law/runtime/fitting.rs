@@ -228,3 +228,87 @@ fn distance(
     let upper = sq.sqrt_ulp().hi;
     upper.is_finite().then_some(upper).ok_or(FitError::Numeric)
 }
+
+impl super::Law<'_, 1, 3> {
+    /// Check the entire t domain and all permitted coefficient values before
+    /// fitting a differentiable spline, including the two endpoints.
+    pub fn validate_curve(&self) -> Result<(), super::ValidationError> {
+        self.validate_for(true)
+    }
+
+    /// Uniform parameter stations, including both exact domain limits.
+    /// The sketch interpolator needs one more point than cubic pieces.
+    pub fn curve_points(&self, count: usize) -> Result<Vec<[f64; 3]>, super::Error> {
+        if !(2..=500).contains(&count) {
+            return Err(super::Error::Dimension);
+        }
+        let [[a, b]] = self.domain;
+        let mut points = vec![self.point([a])?];
+        for i in 1..count - 1 {
+            let s = i as f64 / (count - 1) as f64;
+            points.push(self.point([a + (b - a) * s])?);
+        }
+        points.push(self.point([b])?);
+        Ok(points)
+    }
+
+    /// Bound distance to the actual cubic Bezier pieces returned by the
+    /// sketch interpolator. Piece i corresponds to the ith equal part of
+    /// the t interval, even when the spline uses nonuniform knots.
+    /// This bounds both directions, including endpoint snapping on loops.
+    /// No tangent, closure or self-intersection claim follows from it.
+    pub fn curve_bound(&self, pieces: &[[[f64; 3]; 4]]) -> Result<f64, FitError> {
+        if !(1..500).contains(&pieces.len()) {
+            return Err(FitError::Numeric);
+        }
+        let [[lo, hi]] = self.domain.map(|range| range.map(I::from));
+        let step = (hi - lo) / I::from(pieces.len() as f64);
+        let mut worst = 0.0_f64;
+        for (index, piece) in pieces.iter().enumerate() {
+            if piece.iter().flatten().any(|x| !x.is_finite()) {
+                return Err(FitError::Numeric);
+            }
+            let a = lo + I::from(index as f64) * step;
+            let t = Taylor4([a.hull(a + step), step, Z, Z, Z]);
+            let derivatives = self
+                .evaluate(
+                    [t],
+                    |i| self.parameters.get(i).map(|p| Taylor4::from(p.value)),
+                    true,
+                )
+                .map_err(|_| FitError::Numeric)?;
+            let net = piece.map(|p| p.map(I::from));
+            let mut residual = [Z; 3];
+            // Same interpolation remainder as distance(), in one variable.
+            // The fitted cubic contributes no fourth derivative.
+            for s in [0., 0.25, 0.75, 1.].map(I::from) {
+                let p = self
+                    .evaluate(
+                        [a + s * step],
+                        |i| self.parameters.get(i).map(|p| I::from(p.value)),
+                        true,
+                    )
+                    .map_err(|_| FitError::Numeric)?;
+                for (r, (x, y)) in residual.iter_mut().zip(p.into_iter().zip(curve(net, s))) {
+                    let e = x - y;
+                    if !e.is_finite() {
+                        return Err(FitError::Numeric);
+                    }
+                    *r = r.hull(e);
+                }
+            }
+            let mut sq = Z;
+            for (r, d) in residual.into_iter().zip(derivatives) {
+                let err =
+                    I::from(2.) * I::from(r.mag()) + I::from(d.0[4].mag()) * I::from(1. / 64.);
+                sq = sq + err.square();
+            }
+            let bound = sq.sqrt_ulp().hi;
+            if !bound.is_finite() {
+                return Err(FitError::Numeric);
+            }
+            worst = worst.max(bound);
+        }
+        Ok(worst)
+    }
+}

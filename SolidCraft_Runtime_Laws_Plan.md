@@ -308,6 +308,30 @@ this gate. Test a narrow bump between sample stations. Report tangency
 and closure separately. Distinguish an open curve, a smooth periodic loop,
 and a closed profile with a deliberate corner.
 
+### C3 and C5 — native sketch integration
+
+Use the existing `sketch.equation_curve` and `sketch.equation_curve.edit`
+commands. The optional `law` object selects `curve.v1` and supplies local
+coefficients. Omitting it during an edit retains the language and bindings.
+An explicit null on edit returns to ordinary sketch expressions. The law
+form reads coordinates in mm and angles in radians. It has no dependency
+on the document unit or similarly named design parameters.
+
+```python
+result = doc.call("sketch.equation_curve", x="40*t", y="A*sin(6*t)",
+                  start=0, end=1, tolerance=0.005,
+                  law={"version": "curve.v1", "parameters": [
+                      {"name": "A", "value": 5, "bounds": [0, 10]}]})
+```
+
+Start at nine uniform parameter stations. Construct the native fit spline
+or 3D wire and check each actual cubic piece over its own interval.
+Double the span count until the bound passes or the sketch limit of
+500 points is reached. Return the maximum position bound in `deviation`.
+On rebuild, recheck the stored point count and reject an invalid result.
+A position bound does not prove tangent agreement, absence of crossings
+or validity of a downstream solid. Check those separately in examples.
+
 ### C2 — remove the nose singularity by choosing the parameter
 
 Use the [NASA four-digit equations](https://ntrs.nasa.gov/citations/19970008124).

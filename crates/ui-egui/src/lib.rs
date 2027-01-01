@@ -207,6 +207,7 @@ pub mod keymap;
 mod kit_gallery_tests;
 #[cfg(test)]
 mod kit_host_tests;
+mod law_inputs;
 mod length_input;
 mod library_picks;
 mod library_places;

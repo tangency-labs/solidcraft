@@ -1115,3 +1115,72 @@ fn curves_copied_from_an_inch_design_keep_their_size() {
     let end = edited.points[*c.kind.point_ids().last().unwrap()].pos;
     assert!((end - Vec2::new(76.2, 101.6)).len() < 1e-9, "{end:?}");
 }
+
+#[test]
+fn bounded_law_circle_keeps_its_language_and_drives_the_extrusion_after_reopen() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"R","expression":"50 mm"}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"S"}));
+    let law = |r: f64| json!({"version":"curve.v1","parameters":[{"name":"R","value":r,"bounds":[4,12]}]});
+    let made = run(
+        &mut s,
+        "sketch.equation_curve",
+        json!({
+            "law":law(10.),"x":"R*cos(t)","y":"R*sin(t)","start":0,"end":std::f64::consts::TAU
+        }),
+    );
+    assert_eq!(made["closed"], true);
+    assert!(made["deviation"].as_f64().unwrap() <= 0.005);
+    let id = made["curve"].as_str().unwrap();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"S","distance":5}));
+    no_trouble(&s);
+    near(volume(&mut s), std::f64::consts::PI * 500., 1e-3);
+    run(&mut s, "parameters.rename", json!({"name":"R","new_name":"outer_radius"}));
+    let saved = s.doc.to_json();
+    assert!(saved.contains("law_curve"));
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    no_trouble(&s);
+    assert_eq!(solved(&s).equation_of(id).unwrap().y, "R*sin(t)");
+    run(&mut s, "sketch.edit", json!({"sketch":"S"}));
+    let changed = run(&mut s, "sketch.equation_curve.edit", json!({"curve":id,"law":law(8.)}));
+    assert_eq!(changed["curve"], id);
+    let before = s.doc.to_json();
+    for edit in [
+        json!({"curve":id,"law":law(13.)}),
+        json!({"curve":id,"start":7}),
+        json!({"curve":id,"y":"sqrt(t)"}),
+        json!({"curve":id,"x":"ln(t-0.01)"}),
+        json!({"curve":id,"x":"sin(20000*t)","y":"t","tolerance":0.0001}),
+        json!({"curve":id,"coordinates":"cylindrical"}),
+        json!({"curve":id,"law":{"version":"curve.v2"}}),
+    ] {
+        assert!(s.execute("sketch.equation_curve.edit", &edit).is_err(), "{edit}");
+        assert_eq!(s.doc.to_json(), before);
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    no_trouble(&s);
+    near(volume(&mut s), std::f64::consts::PI * 320., 1e-3);
+}
+
+#[test]
+fn bounded_law_helix_uses_a_spatial_wire_and_retains_its_equations() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"S"}));
+    let params = json!({"law":{"version":"curve.v1"},"x":"10*cos(t)","y":"10*sin(t)","z":"2*t",
+        "start":0,"end":std::f64::consts::TAU});
+    assert!(s.execute("sketch.equation_curve", &params).is_err());
+    run(&mut s, "sketch.options", json!({"sketch_3d":true}));
+    let made = run(&mut s, "sketch.equation_curve", params);
+    assert_eq!(made["closed"], false);
+    assert!(made["deviation"].as_f64().unwrap() <= 0.005);
+    let id = made["curve"].as_str().unwrap();
+    run(&mut s, "sketch.finish", json!({}));
+    let saved = s.doc.to_json();
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    no_trouble(&reopened);
+    let sk = solved(&reopened);
+    assert_eq!(sk.equation_of(id).unwrap().z.as_deref(), Some("2*t"));
+    let fit = &sk.wires[sk.wire_index(id).unwrap()].fit;
+    near(fit.last().unwrap().z, 2. * std::f64::consts::TAU, 1e-12);
+}

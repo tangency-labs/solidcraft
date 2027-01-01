@@ -560,3 +560,35 @@ fn seeded_runtime_torus_and_curve_match_independent_answers() {
         }
     }
 }
+
+#[test]
+fn curve_bound_checks_the_stored_cubic_and_the_unsampled_interior() {
+    let line = Law::parse(["3*t", "0", "0"], [[0., 1.]], &[]).unwrap();
+    let mut net = [[[0., 0., 0.], [1., 0., 0.], [2., 0., 0.], [3., 0., 0.]]];
+    assert!(line.curve_bound(&net).unwrap() < 1e-12);
+    assert_eq!(line.curve_points(3).unwrap()[1], [1.5, 0., 0.]);
+    assert!(line.curve_points(501).is_err());
+    assert!(line.curve_bound(&[]).is_err());
+    let bump = Law::parse(["3*t", "exp(-1000*(t-0.5)*(t-0.5))", "0"], [[0., 1.]], &[]).unwrap();
+    // The endpoints and both quarter points essentially lie on the line.
+    // A real proof must still see the 1 mm departure at the centre.
+    assert!(!matches!(bump.curve_bound(&net), Ok(error) if error < 1.));
+    net[0][1][2] = 9.;
+    assert!(line.curve_bound(&net).unwrap() >= 4.);
+    net[0][1][2] = f64::NAN;
+    assert!(line.curve_bound(&net).is_err());
+}
+
+#[test]
+fn curve_fit_checks_edit_ranges_and_requires_smooth_endpoints() {
+    let p = [Parameter {
+        name: "a",
+        value: 2.,
+        bounds: [0., 3.],
+    }];
+    let bad = Law::parse(["t", "0", "ln(a+t)"], [[0., 1.]], &p).unwrap();
+    assert!(bad.validate_curve().is_err());
+    let singular = Law::parse(["t", "sqrt(t)", "0"], [[0., 1.]], &[]).unwrap();
+    assert!(singular.validate_curve().is_err());
+    assert_eq!(singular.point([0.]).unwrap(), [0.; 3]);
+}

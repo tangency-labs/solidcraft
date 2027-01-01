@@ -10712,7 +10712,7 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
             *at = fresh_at.clone();
         }
         (
-            Kind::SketchModify(crate::sketch_modify_ui::Mod::Equation { three_d, coordinates, x, y, z, .. }),
+            Kind::SketchModify(crate::sketch_modify_ui::Mod::Equation { three_d, coordinates, x, y, z, law, .. }),
             Kind::SketchModify(crate::sketch_modify_ui::Mod::Equation {
                 three_d: fresh, coordinates: fresh_coordinates, x: fresh_x, y: fresh_y, ..
             }),
@@ -10722,6 +10722,7 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
             *three_d = *fresh;
             if !*fresh {
                 z.clear();
+                law.clear_z();
                 // Nor are there spherical coordinates on the plane (#35574).
                 if *coordinates == 2 {
                     *coordinates = *fresh_coordinates;

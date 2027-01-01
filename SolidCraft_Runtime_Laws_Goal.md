@@ -32,6 +32,19 @@ text and these settings should survive save and reopen. A user should
 be able to edit just one coefficient without supplying the other inputs
 again or rebuilding the software.
 
+## Editable law curves
+
+In a sketch, open **Create → Equation Curve** and select **Law Curve**
+under **Form**. Enter x(t), y(t), an increasing numeric t range, the
+position tolerance in mm and any named coefficients. Enable **3D Sketch**
+to enter z(t) as well. Use the same law syntax as Law Patch. Editing
+the equation curve should restore the exact source and coefficient limits.
+A planar curve can form a profile and a space curve can supply a path.
+
+The default example is `x = 40*t`, `y = A*sin(6*t)` over [0, 1], with
+A = 5 in [0, 10]. For a circular profile try `10*cos(t)`, `10*sin(t)`
+over [0, 6.283185307179586]. A third equation `2*t` gives a helix.
+
 ## Acceptance examples
 
 The shared language includes `sin`, `cos`, `ln`, `exp` and `sqrt`.

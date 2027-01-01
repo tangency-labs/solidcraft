@@ -2778,6 +2778,7 @@ fn sheet_sketch_equations_and_construction_centerlines_are_refused_before_solvin
             "centerline"
         } else {
             record.sketch.equations.push(solidcraft_sketch::EquationCurve {
+                law: None,
                 curve: record.sketch.curves[0].id.clone(),
                 x: None,
                 y: "x".into(),

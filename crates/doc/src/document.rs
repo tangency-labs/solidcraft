@@ -5685,14 +5685,7 @@ pub struct NetData {
     pub weights: Option<Vec<Vec<f64>>>,
 }
 
-/// One local, bounded coefficient. Its name is case sensitive.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct LawPatchParameter {
-    pub name: String,
-    pub value: f64,
-    pub bounds: [f64; 2],
-}
+pub use solidcraft_sketch::LawParameter as LawPatchParameter;
 
 /// Resolution and error bound of the local spline before placement and topology.
 #[derive(Clone, Copy, Debug, PartialEq)]

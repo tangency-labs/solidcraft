@@ -2910,6 +2910,7 @@ fn sheet_fill_profiles_refuse_equation_metadata_without_disabling_sketch_inspect
     let record = candidate.sketches.iter_mut().find(|record| record.id == sketch).unwrap();
     let record = Arc::make_mut(record);
     record.sketch.equations.push(solidcraft_sketch::EquationCurve {
+        law: None,
         curve: record.sketch.curves[0].id.clone(),
         x: None,
         y: "x".into(),

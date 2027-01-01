@@ -35,7 +35,7 @@ pub struct LawFields {
     tolerance: String,
     u: [String; 2],
     v: [String; 2],
-    parameters: Vec<[String; 4]>,
+    parameters: crate::law_inputs::Parameters,
 }
 
 impl LawFields {
@@ -46,7 +46,7 @@ impl LawFields {
             tolerance: "0.005".into(),
             u: ["0".into(), "40".into()],
             v: ["0".into(), "30".into()],
-            parameters: vec![["A".into(), "3".into(), "0".into(), "5".into()]],
+            parameters: crate::law_inputs::Parameters(vec![["A".into(), "3".into(), "0".into(), "5".into()]]),
         }
     }
 
@@ -62,22 +62,14 @@ impl LawFields {
             tolerance: tolerance.unwrap_or(0.005).to_string(),
             u: u.map(|x| x.to_string()),
             v: v.map(|x| x.to_string()),
-            parameters: parameters.iter().map(|p| {
-                let [lo, hi] = p.bounds;
-                [p.name.clone(), p.value.to_string(), lo.to_string(), hi.to_string()]
-            }).collect(),
+            parameters: crate::law_inputs::Parameters::restore(parameters),
         }
     }
 
     fn params(&self) -> Result<Value, String> {
-        let number = |s: &str| s.trim().parse::<f64>().ok().filter(|x| x.is_finite()).ok_or_else(|| tr!("law_patch.number").to_string());
+        use crate::law_inputs::number;
         let pair = |[lo, hi]: &[String; 2]| -> Result<_, String> { Ok([number(lo)?, number(hi)?]) };
-        let mut parameters = Vec::new();
-        for [name, value, lo, hi] in &self.parameters {
-            parameters.push(solidcraft_engine::doc::LawPatchParameter {
-                name: name.trim().to_owned(), value: number(value)?, bounds: [number(lo)?, number(hi)?],
-            });
-        }
+        let parameters = self.parameters.values()?;
         use solidcraft_engine::doc::LawPatchSpec;
         let (u, v) = (pair(&self.u)?, pair(&self.v)?);
         let law = if self.xyz {
@@ -108,28 +100,7 @@ impl LawFields {
                 Field::text(&format!("{axis}_max"), &format!("{axis} {}{unit}", tr!("Maximum")), hi, "1"),
             ]);
         }
-        let mut remove = None;
-        for (i, [name, value, lo, hi]) in self.parameters.iter_mut().enumerate() {
-            let mut clicked = false;
-            enter |= render(host, [
-                Field::text(&format!("name_{i}"), "Parameter", name, "A"),
-                Field::text(&format!("value_{i}"), "Value", value, "1"),
-                Field::text(&format!("min_{i}"), "Minimum", lo, "0"),
-                Field::text(&format!("max_{i}"), "Maximum", hi, "5"),
-                Field::action(&format!("remove_{i}"), tr!("law_patch.remove"), true, &mut clicked),
-            ]);
-            if clicked {
-                remove = Some(i);
-            }
-        }
-        if let Some(i) = remove {
-            self.parameters.remove(i);
-        }
-        let mut add = false;
-        render(host, [Field::action("add_parameter", tr!("ui.add_parameter"), self.parameters.len() < 16, &mut add)]);
-        if add {
-            self.parameters.push([String::new(), "1".into(), "0".into(), "5".into()]);
-        }
+        enter |= self.parameters.rows(host);
         enter
     }
 }
