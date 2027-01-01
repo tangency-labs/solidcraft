@@ -1218,7 +1218,8 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   axis and ending where it meets the round, as when the round is made after it. It is planned from
   the edges' curves before anything is built (`blend/rim_cone/past_flat.rs`), and refused where
   the material it takes is bounded by anything but the cone, the rim's wall, the flat and those
-  faces (`RailLeavesFace`). A face that rises from the flat (a cove), an open arc and a straight
+  faces (`RailLeavesFace`). A face that rises from the flat (a cove), also one that falls away
+  further on (the part then stands over the flat within the cone), an open arc and a straight
   edge roll as before. Tests: `solidcore-ops/tests/blend.rs`, module `rim_past_its_flat`.
 - **A concave blend whose end face stops at a rising one.** The End of a round or chamfer lies on
   the end face E carried on as far as the rails need. Where E stops at an inside edge short of a

@@ -45899,6 +45899,66 @@ mod rim_past_its_flat {
         assert_taken(&part, before, taken, "wide");
     }
 
+    /// A face that runs smoothly off the flat, rises and then falls away: the chamfer rolls on to
+    /// it as it did, and is not refused. The top is flat to x = 14 and goes on as the Bezier
+    /// curve of (14, 0), (15.2, 0), (16.6, h) and (19, -4.5), which rises by 0.004 for h = 0.3
+    /// and by 0.167 for h = 1.5, and is under the flat again at the chamfer's foot; a hole of
+    /// radius 2.5 at x = 8 leaves 3.5 of flat. The chamfer takes off more than its ring 3.5
+    /// wide, which is on the flat alone, and no more than the whole ring.
+    #[test]
+    fn a_face_that_rises_before_it_falls_away_is_rolled_on_to_as_before() {
+        all_fixes();
+        let ring = |d: f64| PI * d * d * (2.5 + d / 3.0);
+        for (h, d) in [(0.3, 3.8), (1.5, 3.8), (1.5, 4.4)] {
+            let line = |[a, b]: [f64; 2], [c, e]: [f64; 2]| Curve::Line {
+                start: [a, 0.0, b],
+                end: [c, 0.0, e],
+            };
+            let wave = Curve::Nurbs {
+                degree: 3,
+                points: [[14.0, 0.0], [15.2, 0.0], [16.6, h], [19.0, -4.5]]
+                    .map(|[x, z]| [x, 0.0, z, 1.0])
+                    .to_vec(),
+                knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            };
+            let outline = [
+                wave,
+                line([19.0, -4.5], [19.0, -HIGH]),
+                line([19.0, -HIGH], [0.0, -HIGH]),
+                line([0.0, -HIGH], [0.0, 0.0]),
+                line([0.0, 0.0], [14.0, 0.0]),
+            ];
+            let bar = extrude(
+                &outline,
+                [0.0, 1.0, 0.0],
+                40.0,
+                0.0,
+                DraftCorner::default(),
+                true,
+            )
+            .unwrap();
+            bar.transform(&[
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, -20.0, 0.0, 1.0],
+            ])
+            .unwrap();
+            let part = drilled(bar, 8.0, 2.5);
+            let before = part.volume(1e-10).unwrap();
+            let edge = circle(&part, 8.0, 2.5, 0.0);
+            chamfered(&part, &[edge], d).unwrap();
+            let report = part.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{h}, {d}: {report}");
+            let gone = before - part.volume(1e-10).unwrap();
+            assert!(
+                gone > ring(3.5) && gone < ring(d) * (1.0 + 1e-6),
+                "{h}, {d}: {gone} is gone of {}",
+                ring(d)
+            );
+        }
+    }
+
     /// A cone that would leave the round too is refused, the body as it was. A hole of radius 2,
     /// 5 from the side, the edge rounded at 1.5: at x = 0 on y = 0 a chamfer of 4.8 lies
     /// 2 + 4.8 - 5 = 1.8 under the top, below the round's far edge at 1.5, so it would cut the

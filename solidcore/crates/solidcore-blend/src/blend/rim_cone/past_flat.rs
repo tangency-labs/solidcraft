@@ -53,6 +53,11 @@ const SMOOTH: f64 = std::f64::consts::PI / 18.0;
 /// rim's ([`MARGIN`]): what stands within them is refused, and here a wall may stand near.
 const PAST_MARGIN: f64 = 0.25 * MARGIN;
 
+/// How near the rim's circle another arc of the flat counts as the rim's own in
+/// [`may_run_past`], as a share of its radius: rounding alone. An arc of its own just past the
+/// rim is left to [`plan`], which knows the body's tolerance.
+const OWN_ARC: f64 = 1e-12;
+
 /// A picked edge and its chamfer's size.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Pick {
@@ -293,7 +298,7 @@ pub fn may_run_past(k: &Kernel, b: &Brep, edges: &[(EdgeId, f64)]) -> Result<boo
         };
         for other in outlines.of(b, flat)? {
             // the rim's own arcs are at its radius, not past it
-            if other.edge == e || same_circle(&other.curve, &rim, 1e-6 * radius) {
+            if other.edge == e || same_circle(&other.curve, &rim, OWN_ARC * radius) {
                 continue;
             }
             if other.reached(k, &rim, reach, 0.0)?.is_some() {
@@ -311,6 +316,23 @@ fn same_circle(curve: &Curve, rim: &Rim, tol: f64) -> bool {
             && (centre - rim.centre).length() <= tol
             && (radius - rim.radius).abs() <= tol
     })
+}
+
+impl RimCone {
+    /// Whether face `f` of `b`, the part's material within the section turned about the axis, is
+    /// the section's top, over the flat: the part stands higher than the flat there, so a face
+    /// within the chamfer's reach rises before it falls away.
+    ///
+    /// # Errors
+    /// The kernel's errors reading the face.
+    pub fn is_over_the_flat(&self, b: &Brep, f: FaceId) -> Result<bool> {
+        let top = self.centre + self.axis * self.section[1][1];
+        Ok(matches!(
+            support_of(b, f)?,
+            Some(Support::Plane(o, n)) if n.cross(self.axis).length() <= SAME_AXIS
+                && (o - top).dot(self.axis).abs() <= self.zone
+        ))
+    }
 }
 
 /// How the face past an edge of the flat leaves it.
