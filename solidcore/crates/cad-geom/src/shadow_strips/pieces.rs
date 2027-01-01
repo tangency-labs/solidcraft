@@ -697,7 +697,8 @@ fn between(left: &Line, middle: &Line, right: &Line, flat: &Flat) -> bool {
 ///
 /// A corner exactly on that line belongs to both sides, so a triangle with no corner past it on
 /// one side is not cut. One with all three on it is a wall if it is level itself, and else looks the
-/// way it leans. What is no wider than a hair is left out: it has no direction of its own.
+/// way it leans. So does one between whose corners the surface leans further than at any of them, and
+/// it is not cut. What is no wider than a hair is left out: it has no direction of its own.
 ///
 /// A triangle with a number that can't be used, or an `up` without a direction, can't be told: it
 /// becomes a [`Shape::Box`], which [`shade`](super::shade) leaves unread. An `error` that is not
@@ -760,6 +761,27 @@ pub fn patches(
                 });
             }
         };
+        let lean = normal.dot(up);
+        // Between two corners the surface's normals are square to the way from one to the other in the
+        // mean. From the foot of a rib to its top those at the corners are not: the surface leans
+        // further on the way than at any corner, and looks the way the piece does, whichever way the
+        // corners turn by less. On an evenly round surface they are, however narrow the piece is, and an
+        // upright wall is level itself, however it bends.
+        let ends = corners.iter().zip([out_a, out_b, out_c]);
+        let ends: Vec<(Vec3, Vec3)> = ends.map(|(corner, out)| (corner.at, out)).collect();
+        let most = shares.iter().map(|(_, share)| share.abs());
+        let most = most.fold(0.0, f64::max);
+        let leans_further = lean.abs() > most + angle
+            && around(&ends).any(|((p, out_p), (q, out_q))| {
+                let way = (*q - *p).normalized().unwrap_or_default();
+                let out = (*out_p + *out_q) * 0.5;
+                let mean = (out - way * out.dot(way)).dot(up);
+                mean * lean > 0.0 && mean.abs() > most + angle
+            });
+        if leans_further {
+            add(normal, up * lean.signum(), corners.map(|c| c.at).to_vec());
+            continue;
+        }
         let mut edge_on = true;
         for side in [1.0, -1.0] {
             if shares.iter().any(|(_, share)| share * side > 0.0) {
@@ -769,7 +791,6 @@ pub fn patches(
         }
         if edge_on {
             let ring = corners.map(|corner| corner.at).to_vec();
-            let lean = normal.dot(up);
             if lean.abs() > angle {
                 // The surface can't be level all the way between corners that lie aslant: it is from
                 // the foot of a rib to its top, say, and looks the way the piece does.
@@ -1651,6 +1672,87 @@ mod tests {
             );
             near(above, 1203.0 / 64.0, 0.1);
             near(below, above, 1e-6);
+        }
+    }
+
+    /// A flank from the foot of a rib to its top whose corners are not quite level, as on a fitted curve:
+    /// it looks the way it leans, and a corner that looks the other way by a hair takes no half of it.
+    /// Where a corner leans as much as the piece, the surface turns over on the way, and it is cut.
+    #[test]
+    fn a_flank_that_leans_more_than_its_corners_is_whole() {
+        let up = v(0.0, 0.0, 1.0);
+        let leaning = |x: f64, y: f64, z: f64, share: f64| Corner {
+            at: v(x, y, z),
+            normal: v(det::sqrt(1.0 - share * share), 0.0, share),
+        };
+        for side in [1.0, -1.0] {
+            // It rises outwards by 0.5 over 10, so it leans by 0.05 / √1.0025 = 0.0499 against `side`.
+            // All of it is 50 × √1.0025.
+            for (foot, top, pieces) in [
+                (0.001, -0.001, 1),
+                (0.001, 0.001, 1),
+                (0.0, 0.001, 1),
+                (0.045, -0.045, 1),
+                (0.055, -0.045, 2),
+            ] {
+                let flank = [
+                    leaning(0.0, 0.0, 0.0, foot * side),
+                    leaning(0.0, 10.0, 0.0, foot * side),
+                    leaning(0.5, 0.0, 10.0 * side, top * side),
+                ];
+                let got = patches(0, 0, &[flank], up, CHORD, 1e-6);
+                assert_eq!(got.len(), pieces, "{foot}, {top}");
+                assert!(got.iter().any(|p| !faces_along(p, up * side)), "{got:?}");
+                near(patch_area(&got), 50.0 * det::sqrt(1.0025), 1e-9);
+            }
+        }
+    }
+
+    /// An upright wall that bends unevenly: its normals are square to no side that runs aslant, but all of
+    /// them are level, and so is the piece but for rounding.
+    #[test]
+    fn a_wall_that_bends_unevenly_stays_a_wall() {
+        let up = v(0.0, 0.0, 1.0);
+        for noise in [0.0, 1e-9, -1e-9] {
+            let corner = |x: f64, y: f64, z: f64, [along, across]: [f64; 2]| Corner {
+                at: v(x, y, z),
+                normal: v(along, across, 0.0),
+            };
+            let wall = [
+                corner(0.0, 0.0, 0.0, [1.0, 0.0]),
+                corner(-1.0, 5.0, 0.0, [0.8, 0.6]),
+                corner(noise, 0.0, 10.0, [1.0, 0.0]),
+            ];
+            let got = patches(0, 0, &[wall], up, CHORD, 1e-6);
+            assert_eq!(got.len(), 1);
+            let Shape::Piece { normal, faces } = got[0].shape else {
+                panic!("no piece")
+            };
+            // Square to (-1, 5).
+            let out = v(5.0, 1.0, 0.0) / det::sqrt(26.0);
+            assert!(normal.dist(out) < 1e-8 && faces.dist(out) < 1e-8, "{got:?}");
+        }
+    }
+
+    /// 32 ribs again, 0.45 high, so that each flank is one step from foot to top, and a little further along,
+    /// so that no corner is level.
+    #[test]
+    fn ribs_a_little_off_the_steps_are_covered() {
+        let up = v(0.0, 0.0, 1.0);
+        for shift in [0.0, 0.02, 0.05, -0.05, 0.1] {
+            let face = over_the_unit_square(move |p, q| {
+                let z = 600.0 * p;
+                let (wave, level) = det::sin_cos(PI * 32.0 * (z + shift) / 600.0);
+                let slope = 0.45 * 2.0 * wave * level * PI * 32.0 / 600.0;
+                let out = v(1.0, 0.0, -slope);
+                let at = v(0.45 * wave * wave, 2.0 * q, z);
+                (at, out / out.len(), 1200.0 * out.len())
+            });
+            // 2 × 600, and 0.14% longer on the ribs: the slope is 0.45 × 32 π / 600 = 0.0754 at most, so the
+            // mean of its square is 0.00284, and half of that is added. 62 flanks of 64 lie between two
+            // others.
+            let want = 1201.7 * 62.0 / 64.0;
+            near(shaded(face, up)[2], want, 0.005 * want);
         }
     }
 
