@@ -11190,3 +11190,72 @@ fn a_ring_with_a_bore_that_touches_its_wall_is_pulled() {
         }
     }
 }
+
+/// A join that leaves a thin gap out is refused whichever tool comes first (#43394). A plate's
+/// lower side, a spline, runs along the top of a box, rises 0.006 mm above it and then dips
+/// through it. The gap under the rise is 0.00427119 mm² (the integral of the side where it is
+/// above the box) over 20 mm: 0.085424 mm³, which a join with the box must leave empty. The
+/// plate is 2429.914576 mm³ with the box and 2469.914576 with a second body of 40 mm³ too. The
+/// join with the box gives the edges at the gap a width the check refuses the body by; with the
+/// second body joined after it in the same Combine, that join took the width for one its first
+/// body came with and proved it narrower, and the result was 2470.000000 mm³ with no message.
+/// Every row gives the right volume or is refused; a refused Combine leaves its tools.
+#[test]
+fn a_join_of_two_tools_never_fills_in_a_thin_gap() {
+    let built = || {
+        let mut s = crate::session();
+        for (command, params) in [
+            ("sketch.create", json!({"plane": "XY", "name": "S"})),
+            (
+                "sketch.spline.control_knots",
+                json!({
+                    "points": [[0.0, -0.01], [1.0, -0.01], [2.0, 0.0], [3.0, 0.0], [4.0, 0.0], [5.0, 0.0], [6.0, 0.0], [7.0, 0.0], [8.0, 0.0],
+                        [9.0, 0.03], [10.0, -0.3], [11.0, 0.0], [12.0, 0.0], [13.0, 0.0]],
+                    "degree": 4,
+                    "knots": [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 10.0, 10.0, 10.0, 10.0]
+                }),
+            ),
+            ("sketch.line", json!({"points": [[0.0, -0.01], [0, 3], [13, 3], [13.0, 0.0]]})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"sketch": "S", "distance": 20.0, "operation": "new", "body_name": "Plate"})),
+            ("solid.box", json!({"corner": [-1, -5, -1], "length": 15, "width": 5, "height": 22.0, "operation": "new", "body_name": "Box"})),
+            ("solid.box", json!({"corner": [2, 2, 0], "length": 2, "width": 2, "height": 20.0, "operation": "new", "body_name": "Second"})),
+        ] {
+            s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
+        }
+        s
+    };
+    let rows: [(&str, &[&[&str]], f64); 4] = [
+        ("Box, then Second, in one Combine", &[&["Box", "Second"]], 2469.914576),
+        ("Second, then Box, in one Combine", &[&["Second", "Box"]], 2469.914576),
+        ("Box alone", &[&["Box"]], 2429.914576),
+        ("Second and Box in two Combines", &[&["Second"], &["Box"]], 2469.914576),
+    ];
+    let mut wrong = Vec::new();
+    for (row, combines, want) in rows {
+        let mut s = built();
+        let mut refused = None;
+        for tools in combines {
+            let made = s.execute("solid.combine", &json!({"target": "Plate", "tools": tools, "operation": "join"}));
+            // A refused join uses no tool up.
+            let kept = tools.iter().any(|tool| s.model.state().body(tool).is_some());
+            match made {
+                Err(e) => refused = Some(e.to_string()),
+                Ok(_) if kept => refused = Some("the tools are still there".to_string()),
+                Ok(_) => {}
+            }
+            if refused.is_some() {
+                break;
+            }
+        }
+        let got = volume(&s, "Plate");
+        match &refused {
+            Some(why) => println!("#43394 {row}: refused ({why})"),
+            None => println!("#43394 {row}: {got:.6} mm³"),
+        }
+        if refused.is_none() && (got - want).abs() > 1e-6 {
+            wrong.push(format!("{row}: {got:.6} mm³, not {want:.6}"));
+        }
+    }
+    assert!(wrong.is_empty(), "a join filled a gap in or lost material: {wrong:#?}");
+}

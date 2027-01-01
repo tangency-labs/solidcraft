@@ -2662,6 +2662,54 @@ mod tests {
         }
     }
 
+    /// One union of a list of bodies takes the result of an earlier one as its primary. A wide
+    /// width that union gave says a gap was left out: it is none of the widths the list's
+    /// bodies came with, so it is not brought and stays. One of those widths is tightened.
+    #[test]
+    fn list_union_tightens_only_a_width_the_bodies_came_with() {
+        for (came_with, before) in [
+            (false, vec![]),
+            (false, vec![0.05]),
+            (true, vec![0.05, 0.1]),
+        ] {
+            let case = || -> Result<()> {
+                let mut k = Kernel::default();
+                let mut b = crate::primitive::api_primitives::create_box(
+                    &mut k,
+                    Point3::ZERO,
+                    10.0,
+                    10.0,
+                    10.0,
+                )?;
+                let e = b
+                    .edge_list()
+                    .first()
+                    .copied()
+                    .unwrap_or_else(|| panic!("{before:?}: no edge"));
+                edge::set_tolerance(&mut b, e, 0.1, false, true)?;
+                // as the merge's adapter takes what its primary brought, in a list
+                let mut brought = wide_edge_tolerances(&b);
+                brought.retain(|&width| is_width_among(width, &before));
+                assert_eq!(brought.is_empty(), !came_with, "{before:?}");
+                tighten_boolean_edge_tolerances(&mut k, &mut b, &BTreeSet::new(), &brought)?;
+                let width = b.edge(e)?.tolerance;
+                if came_with {
+                    assert!(width < 0.01, "{before:?}: width {width}");
+                } else {
+                    assert_eq!(
+                        width, 0.1,
+                        "{before:?}: the earlier union's width must stay"
+                    );
+                }
+                Ok(())
+            };
+            case().unwrap_or_else(|e| panic!("{before:?}: {e:?}"));
+        }
+        // the merge can take a body into its own scale and back
+        assert!(is_width_among(0.02 * (1.0 + 1e-12), &[0.02]));
+        assert!(!is_width_among(0.02, &[0.01, 0.1]));
+    }
+
     #[test]
     fn global_width_pass_tightens_a_body_wider_than_its_thin_faces() {
         let height = 0.001;
