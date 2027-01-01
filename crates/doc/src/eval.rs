@@ -8488,6 +8488,8 @@ fn appended_alone(doc: &Document, n: usize) -> bool {
 struct DesignRest {
     units: String,
     certify_geometry: bool,
+    /// A view that draws threads as symbols evaluates a copy of the design that only differs here.
+    threads_as_symbols: bool,
     reserved_body_names: std::collections::BTreeSet<String>,
     first_box_picks: std::collections::BTreeSet<u64>,
     components: crate::Components,
@@ -8511,6 +8513,7 @@ impl DesignRest {
         DesignRest {
             units: doc.units.clone(),
             certify_geometry: doc.certify_geometry,
+            threads_as_symbols: doc.threads_as_symbols,
             reserved_body_names: doc.reserved_body_names.clone(),
             first_box_picks: doc.first_box_picks.clone(),
             components: doc.components.clone(),
@@ -8531,6 +8534,7 @@ impl DesignRest {
     fn is_of(&self, doc: &Document) -> bool {
         self.units == doc.units
             && self.certify_geometry == doc.certify_geometry
+            && self.threads_as_symbols == doc.threads_as_symbols
             && self.reserved_body_names == doc.reserved_body_names
             && self.first_box_picks == doc.first_box_picks
             && self.components == doc.components
