@@ -267,6 +267,13 @@ pub(crate) struct Drawn {
     pub mark: Option<Rect>,
 }
 
+#[derive(Clone)]
+enum CachedThumb {
+    Ready(egui::TextureHandle, Vec2),
+    Failed(String),
+    Missing,
+}
+
 /// The window's review state; never saved in the design.
 #[derive(Default)]
 pub(crate) struct State {
@@ -296,7 +303,7 @@ pub(crate) struct State {
     stamp: Option<(u64, u128)>,
     /// Where the pointer is now (the viewport's own hover stops while a card or panel covers it).
     pointer: Option<Pos2>,
-    thumbs: HashMap<String, Option<(egui::TextureHandle, Vec2)>>,
+    thumbs: HashMap<String, CachedThumb>,
 }
 
 impl State {
@@ -1358,18 +1365,25 @@ fn pictures(app: &mut SolveApp, ui: &mut egui::Ui, row: &Row, out: &mut Option<D
     ui.horizontal_wrapped(|ui| {
         for (n, p) in row.images.iter().enumerate() {
             let (rect, resp) = ui.allocate_exact_size(THUMB, Sense::click());
-            match thumb(app, ui.ctx(), p) {
-                Some((tex, size)) => {
+            let hover = match thumb(app, ui.ctx(), p) {
+                CachedThumb::Ready(tex, size) => {
                     let fit = rect.center() - size / 2.0;
                     egui::Image::new(&tex).paint_at(ui, Rect::from_min_size(fit, size));
+                    p.name.clone()
                 }
-                None => {
+                CachedThumb::Failed(err) => {
                     ui.painter().rect_filled(rect, 6.0, t.panel);
+                    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "!", egui::FontId::proportional(t.font_page_heading), t.error);
+                    format!("{}\n{err}", p.name)
                 }
-            }
+                CachedThumb::Missing => {
+                    ui.painter().rect_filled(rect, 6.0, t.panel);
+                    p.name.clone()
+                }
+            };
             ui.painter().rect_stroke(rect, 6.0, Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
             solidcraft_ui_registry::publish_handle(&format!("review:picture:{n}"), rect.center());
-            resp.backing_on_hover_text(&p.name);
+            resp.backing_on_hover_text(hover);
         }
         if row.images.len() < solidcraft_engine::io::markups::MAX_IMAGES {
             let s = ui_kit::button(ui, app.tr("review.screenshot"), ui_kit::Button::Small).backing_on_hover_text(app.tr("review.screenshot_tip"));
@@ -1388,11 +1402,20 @@ fn pictures(app: &mut SolveApp, ui: &mut egui::Ui, row: &Row, out: &mut Option<D
     });
 }
 
+pub(crate) fn decode_review_thumb_checked(bytes: &[u8]) -> Result<image::DynamicImage, String> {
+    crate::ref_images::decode_bounded(bytes, &[image::ImageFormat::Png, image::ImageFormat::Jpeg])
+}
+
+#[cfg(test)]
+pub(crate) fn decode_review_thumb(bytes: &[u8]) -> Option<image::DynamicImage> {
+    decode_review_thumb_checked(bytes).ok()
+}
+
 /// A picture's small copy as a texture, made once from the design's bytes (at most [`THUMBS`]
 /// kept).
-fn thumb(app: &mut SolveApp, ctx: &egui::Context, picture: &Picture) -> Option<(egui::TextureHandle, Vec2)> {
+fn thumb(app: &mut SolveApp, ctx: &egui::Context, picture: &Picture) -> CachedThumb {
     if !picture.in_design {
-        return None;
+        return CachedThumb::Missing;
     }
     let path = picture.file.as_str();
     if let Some(kept) = app.review.thumbs.get(path) {
@@ -1401,15 +1424,23 @@ fn thumb(app: &mut SolveApp, ctx: &egui::Context, picture: &Picture) -> Option<(
     if app.review.thumbs.len() >= THUMBS {
         app.review.thumbs.clear();
     }
-    let made = app.session.doc.markup_images.get(path).and_then(|bytes| {
-        let img = image::load_from_memory(bytes).ok()?;
-        let small = img.thumbnail((THUMB.x * 2.0) as u32, (THUMB.y * 2.0) as u32).to_rgba8();
-        let (w, h) = (small.width() as usize, small.height() as usize);
-        let pixels = ColorImage::from_rgba_unmultiplied([w, h], small.as_raw());
-        let tex = ctx.load_texture(format!("review:{path}"), pixels, egui::TextureOptions::LINEAR);
-        let scale = (THUMB.x / w as f32).min(THUMB.y / h as f32);
-        Some((tex, vec2(w as f32, h as f32) * scale))
-    });
+    let made = match app.session.doc.markup_images.get(path) {
+        None => CachedThumb::Missing,
+        Some(bytes) => match decode_review_thumb_checked(bytes) {
+            Ok(img) => {
+                let small = img.thumbnail((THUMB.x * 2.0) as u32, (THUMB.y * 2.0) as u32).to_rgba8();
+                let (w, h) = (small.width() as usize, small.height() as usize);
+                let pixels = ColorImage::from_rgba_unmultiplied([w, h], small.as_raw());
+                let tex = ctx.load_texture(format!("review:{path}"), pixels, egui::TextureOptions::LINEAR);
+                let scale = (THUMB.x / w as f32).min(THUMB.y / h as f32);
+                CachedThumb::Ready(tex, vec2(w as f32, h as f32) * scale)
+            }
+            Err(e) => {
+                app.messages.push(&format!("{}: {e}", picture.name), true, crate::now_ms());
+                CachedThumb::Failed(e)
+            }
+        },
+    };
     app.review.thumbs.insert(path.to_owned(), made.clone());
     made
 }

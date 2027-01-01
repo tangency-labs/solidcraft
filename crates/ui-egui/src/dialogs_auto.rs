@@ -12,7 +12,7 @@
 
 use super::{
     AXES, Accept, CURVES, Dialog, EDGES, FACES, Kind, PLANES, SelInput, apply_commands, axis_input_takes, finished_sketch_pick, fits,
-    one_line_angle_plane, planar_face, selection,
+    one_line_angle_plane, planar_face, selection, takes_as_plane_or_cylinder,
 };
 use crate::SolveApp;
 use crate::dialogs::tool_body::{ToolBody, render};
@@ -302,8 +302,10 @@ pub(super) fn sync(app: &SolveApp, d: &mut Dialog) {
         d.attachment = Some(form);
         d.inputs.extend(was.inputs.into_iter().skip(support));
     }
-    // The same window, chosen again: its drags and picks still go back with Undo.
+    // The same window, chosen again: its drags and picks still go back with Undo, and its form
+    // stays where it was scrolled to.
     d.drag_undo = undo;
+    d.reset_scroll = was.reset_scroll;
 }
 
 /// Whether `inp` can hold `sel` too, as a pre-selection fills it.
@@ -317,6 +319,7 @@ fn takes(s: &Session, inp: &SelInput, sel: &Sel) -> bool {
         && !inp.rejects(sel)
         && planar_ok
         && (!inp.is_axis() || axis_input_takes(s, inp, sel))
+        && takes_as_plane_or_cylinder(s, inp, sel)
 }
 
 /// Put every one of `picks` in an input of `d` that takes it, the first way `good` accepts.

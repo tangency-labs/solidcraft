@@ -1,0 +1,98 @@
+{
+  "en": {
+    "parts.family.socket_head_cap_screw_hexalobular": "Socket head cap screw, hexalobular (Torx)",
+    "parts.family.pan_head_screw_hexalobular": "Pan head screw, hexalobular (Torx)",
+    "parts.family.countersunk_screw_hexalobular": "Countersunk screw, hexalobular (Torx)",
+    "parts.dimension.drive": "Driver size"
+  },
+  "ar": {
+    "parts.family.socket_head_cap_screw_hexalobular": "برغي برأس أسطواني بتجويف سداسي الفصوص (Torx)",
+    "parts.family.pan_head_screw_hexalobular": "برغي برأس مقلاة بتجويف سداسي الفصوص (Torx)",
+    "parts.family.countersunk_screw_hexalobular": "برغي برأس غاطس بتجويف سداسي الفصوص (Torx)",
+    "parts.dimension.drive": "مقاس المفك"
+  },
+  "de": {
+    "parts.family.socket_head_cap_screw_hexalobular": "Zylinderschraube mit Innensechsrund (Torx)",
+    "parts.family.pan_head_screw_hexalobular": "Flachkopfschraube mit Innensechsrund (Torx)",
+    "parts.family.countersunk_screw_hexalobular": "Senkschraube mit Innensechsrund (Torx)",
+    "parts.dimension.drive": "Antriebsgröße"
+  },
+  "es": {
+    "parts.family.socket_head_cap_screw_hexalobular": "Tornillo cilíndrico con hueco hexalobular (Torx)",
+    "parts.family.pan_head_screw_hexalobular": "Tornillo de cabeza alomada con hueco hexalobular (Torx)",
+    "parts.family.countersunk_screw_hexalobular": "Tornillo avellanado con hueco hexalobular (Torx)",
+    "parts.dimension.drive": "Tamaño de la punta"
+  },
+  "fr": {
+    "parts.family.socket_head_cap_screw_hexalobular": "Vis à tête cylindrique à six lobes internes (Torx)",
+    "parts.family.pan_head_screw_hexalobular": "Vis à tête cylindrique bombée à six lobes internes (Torx)",
+    "parts.family.countersunk_screw_hexalobular": "Vis à tête fraisée à six lobes internes (Torx)",
+    "parts.dimension.drive": "Taille de l'embout"
+  },
+  "he": {
+    "parts.family.socket_head_cap_screw_hexalobular": "בורג ראש גלילי עם שקע שש-אונתי (Torx)",
+    "parts.family.pan_head_screw_hexalobular": "בורג ראש מחבת עם שקע שש-אונתי (Torx)",
+    "parts.family.countersunk_screw_hexalobular": "בורג ראש שקוע עם שקע שש-אונתי (Torx)",
+    "parts.dimension.drive": "מידת המברג"
+  },
+  "it": {
+    "parts.family.socket_head_cap_screw_hexalobular": "Vite a testa cilindrica con esalobato incassato (Torx)",
+    "parts.family.pan_head_screw_hexalobular": "Vite a testa bombata con esalobato incassato (Torx)",
+    "parts.family.countersunk_screw_hexalobular": "Vite a testa svasata con esalobato incassato (Torx)",
+    "parts.dimension.drive": "Misura dell'inserto"
+  },
+  "ja": {
+    "parts.family.socket_head_cap_screw_hexalobular": "ヘクサロビュラ穴付きボルト (Torx)",
+    "parts.family.pan_head_screw_hexalobular": "ヘクサロビュラ穴付きなべ小ねじ (Torx)",
+    "parts.family.countersunk_screw_hexalobular": "ヘクサロビュラ穴付き皿小ねじ (Torx)",
+    "parts.dimension.drive": "ドライバーのサイズ"
+  },
+  "ko": {
+    "parts.family.socket_head_cap_screw_hexalobular": "육각 별모양 구멍붙이 볼트 (Torx)",
+    "parts.family.pan_head_screw_hexalobular": "육각 별모양 구멍붙이 팬 머리 나사 (Torx)",
+    "parts.family.countersunk_screw_hexalobular": "육각 별모양 구멍붙이 접시머리 나사 (Torx)",
+    "parts.dimension.drive": "드라이버 크기"
+  },
+  "nl": {
+    "parts.family.socket_head_cap_screw_hexalobular": "Cilinderkopschroef met zeslobbige aandrijving (Torx)",
+    "parts.family.pan_head_screw_hexalobular": "Pankopschroef met zeslobbige aandrijving (Torx)",
+    "parts.family.countersunk_screw_hexalobular": "Verzonken schroef met zeslobbige aandrijving (Torx)",
+    "parts.dimension.drive": "Bitmaat"
+  },
+  "pl": {
+    "parts.family.socket_head_cap_screw_hexalobular": "Śruba z łbem walcowym z gniazdem sześciokarbowym (Torx)",
+    "parts.family.pan_head_screw_hexalobular": "Wkręt z łbem walcowym wypukłym z gniazdem sześciokarbowym (Torx)",
+    "parts.family.countersunk_screw_hexalobular": "Śruba z łbem stożkowym z gniazdem sześciokarbowym (Torx)",
+    "parts.dimension.drive": "Rozmiar końcówki"
+  },
+  "pt-BR": {
+    "parts.family.socket_head_cap_screw_hexalobular": "Parafuso de cabeça cilíndrica com hexalobular interno (Torx)",
+    "parts.family.pan_head_screw_hexalobular": "Parafuso de cabeça panela com hexalobular interno (Torx)",
+    "parts.family.countersunk_screw_hexalobular": "Parafuso de cabeça cônica com hexalobular interno (Torx)",
+    "parts.dimension.drive": "Tamanho da ponteira"
+  },
+  "ru": {
+    "parts.family.socket_head_cap_screw_hexalobular": "Винт с цилиндрической головкой и звездообразным углублением (Torx)",
+    "parts.family.pan_head_screw_hexalobular": "Винт с полуцилиндрической головкой и звездообразным углублением (Torx)",
+    "parts.family.countersunk_screw_hexalobular": "Винт с потайной головкой и звездообразным углублением (Torx)",
+    "parts.dimension.drive": "Размер биты"
+  },
+  "vi": {
+    "parts.family.socket_head_cap_screw_hexalobular": "Vít đầu trụ, lỗ lục giác sao (Torx)",
+    "parts.family.pan_head_screw_hexalobular": "Vít đầu pan, lỗ lục giác sao (Torx)",
+    "parts.family.countersunk_screw_hexalobular": "Vít đầu chìm, lỗ lục giác sao (Torx)",
+    "parts.dimension.drive": "Cỡ đầu vặn"
+  },
+  "zh": {
+    "parts.family.socket_head_cap_screw_hexalobular": "内六角花形圆柱头螺钉 (Torx)",
+    "parts.family.pan_head_screw_hexalobular": "内六角花形盘头螺钉 (Torx)",
+    "parts.family.countersunk_screw_hexalobular": "内六角花形沉头螺钉 (Torx)",
+    "parts.dimension.drive": "旋具规格"
+  },
+  "zh-TW": {
+    "parts.family.socket_head_cap_screw_hexalobular": "內六角星形圓柱頭螺絲 (Torx)",
+    "parts.family.pan_head_screw_hexalobular": "內六角星形盤頭螺絲 (Torx)",
+    "parts.family.countersunk_screw_hexalobular": "內六角星形沉頭螺絲 (Torx)",
+    "parts.dimension.drive": "起子頭規格"
+  }
+}
